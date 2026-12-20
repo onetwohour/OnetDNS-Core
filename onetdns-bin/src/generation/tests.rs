@@ -1047,7 +1047,7 @@ fn a_view_finds_its_device_by_mac_from_the_start_and_after_a_hot_apply() {
         std::fs::write(&path, &text).unwrap();
         let cfg = Config::from_toml_str(&text).unwrap();
         let shared = ServeShared {
-            neighbors: crate::os::mac::NeighborCache::fixed(std::collections::HashMap::from([(
+            mac_cache: crate::os::mac::MacCache::fixed(std::collections::HashMap::from([(
                 "127.0.0.2".parse().unwrap(),
                 onetdns_core::mac::MacText::new([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x0f]),
             )])),

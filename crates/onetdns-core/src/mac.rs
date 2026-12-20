@@ -5,6 +5,12 @@ use std::fmt;
 use crate::from_hex_array;
 use crate::hex::DIGITS;
 
+/// Whether a hardware address names one device. The low bit of the first octet marks a group
+/// address: broadcast or multicast.
+pub fn names_device(mac: [u8; 6]) -> bool {
+    mac != [0; 6] && mac[0] & 1 == 0
+}
+
 /// Lowercase hex pairs split by colons, held inline so a copy never allocates.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct MacText([u8; 17]);

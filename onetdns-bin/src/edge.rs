@@ -750,6 +750,7 @@ pub(crate) fn reconcile_edge_services(
     services: &JobGroup,
     dhcp_slot: &Arc<Mutex<Option<Arc<Mutex<dhcp::LeasePool>>>>>,
     dhcp6_slot: &Arc<Mutex<Option<Arc<Mutex<dhcp6::Lease6Pool>>>>>,
+    mac_cache: &crate::os::mac::MacCache,
 ) -> Result<(), String> {
     let wanted = edge_service_keys(cfg);
     let mut running = services.lock();
@@ -783,6 +784,7 @@ pub(crate) fn reconcile_edge_services(
         );
     }
     if !wanted.iter().any(|key| key.starts_with("dhcp4:")) {
+        mac_cache.follow_leases(None);
         *dhcp_slot.lock_recover() = None;
     }
     if !wanted.iter().any(|key| key.starts_with("dhcp6:")) {
@@ -812,6 +814,7 @@ pub(crate) fn reconcile_edge_services(
                         pool
                     }
                 };
+                mac_cache.follow_leases(Some(pool.lock_recover().holders()));
                 dhcp::spawn_dhcp(dc, 67, pool, stop.clone()).map_err(|error| {
                     format!("Could not open the DHCP listening address; check permission for UDP port 67: {error}")
                 })?

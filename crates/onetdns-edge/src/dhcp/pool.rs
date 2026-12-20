@@ -5,9 +5,10 @@ use std::collections::HashMap;
 use std::net::Ipv4Addr;
 use std::sync::Arc;
 
-use onetdns_core::{shrink_if_sparse, uptime, Clocks};
+use onetdns_core::{shrink_if_sparse, uptime, Clocks, SnapshotCell};
 
 use super::addresses::AddressUse;
+use super::holders::LeaseHolders;
 use super::message::{valid_hostname, ClientIdentity};
 use super::names::{hostname_key, LeaseNameIndex, NameMap, MAX_HOSTNAME};
 use super::store::{
@@ -35,10 +36,14 @@ pub fn save_unlocked(pool: &std::sync::Mutex<LeasePool>) {
     }
 }
 
-/// The lease table. Changes go through these methods so the name index follows them.
+/// The lease table. Changes go through these methods so the name index and the holders follow
+/// them.
 struct Leases {
     map: HashMap<ClientIdentity, Lease>,
     names: LeaseNameIndex,
+    holders: Arc<SnapshotCell<LeaseHolders>>,
+    /// Whether an address changed hands since `holders` was last replaced.
+    moved: bool,
 }
 
 impl std::ops::Deref for Leases {
@@ -58,17 +63,26 @@ impl Leases {
                 index.learn(lease);
             }
         }
-        Self { map, names }
+        let holders = Arc::new(SnapshotCell::from_pointee(LeaseHolders::of(map.values())));
+        Self {
+            map,
+            names,
+            holders,
+            moved: false,
+        }
     }
 
     fn insert(&mut self, identity: ClientIdentity, lease: Lease) -> Option<Lease> {
-        self.names.write().replace(self.map.get(&identity), &lease);
+        let old = self.map.get(&identity);
+        self.moved |= old.is_none_or(|old| (old.ip, old.mac) != (lease.ip, lease.mac));
+        self.names.write().replace(old, &lease);
         self.map.insert(identity, lease)
     }
 
     fn remove(&mut self, identity: &ClientIdentity) -> Option<Lease> {
         let lease = self.map.remove(identity)?;
         self.names.write().forget(&lease);
+        self.moved = true;
         Some(lease)
     }
 
@@ -79,11 +93,19 @@ impl Leases {
             .extract_if(|identity, lease| !keep(identity, lease))
             .map(|(_, lease)| lease)
             .collect();
+        self.moved |= !removed.is_empty();
         if removed.iter().any(|lease| lease.hostname.is_some()) {
             let mut names = self.names.write();
             for lease in &removed {
                 names.forget(lease);
             }
+        }
+    }
+
+    fn publish_holders(&mut self) {
+        if std::mem::take(&mut self.moved) {
+            let holders = LeaseHolders::of(self.map.values());
+            self.holders.store(Arc::new(holders));
         }
     }
 
@@ -986,6 +1008,10 @@ impl LeasePool {
         self.leases.names.clone()
     }
 
+    pub fn holders(&self) -> Arc<SnapshotCell<LeaseHolders>> {
+        Arc::clone(&self.leases.holders)
+    }
+
     /// Live leases, by address. The dashboard shows them.
     pub fn snapshot(&self) -> Vec<LeaseInfo> {
         let clocks = Clocks::now();
@@ -1007,8 +1033,10 @@ impl LeasePool {
 
     /// The lease file contents when leases or the wall clock moved since the last call. The caller
     /// writes it after releasing the pool lock and before answering the clients those changes are
-    /// for.
+    /// for. The holders are replaced first, so DNS knows a device by its new address before the
+    /// device hears of it.
     pub(crate) fn take_save(&mut self) -> Option<crate::ordered_file::StagedWrite> {
+        self.leases.publish_holders();
         let clocks = Clocks::now();
         if !std::mem::take(&mut self.unsaved) && !clocks.wall_moved_since(self.written_with) {
             return None;

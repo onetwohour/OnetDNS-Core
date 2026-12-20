@@ -44,11 +44,9 @@ impl Table {
     }
 }
 
-/// Only a unicast six-byte hardware address names a device.
 fn device(hardware: &[u8]) -> Option<MacText> {
     let mac = <[u8; 6]>::try_from(hardware).ok()?;
-    // The low bit of the first octet marks a group address: broadcast or multicast.
-    (mac != [0; 6] && mac[0] & 1 == 0).then(|| MacText::new(mac))
+    onetdns_core::mac::names_device(mac).then(|| MacText::new(mac))
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]

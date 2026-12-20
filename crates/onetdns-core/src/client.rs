@@ -92,7 +92,8 @@ impl ClientInfo<'_> {
     pub fn detached(&self) -> Option<ClientInfo<'static>> {
         let client_id = match self.client_id {
             None => None,
-            Some(ClientId::Mac(mac)) => Some(ClientId::Mac(mac)),
+            Some(ClientId::Neighbor(mac)) => Some(ClientId::Neighbor(mac)),
+            Some(ClientId::Lease(mac)) => Some(ClientId::Lease(mac)),
             Some(ClientId::Certificate(_)) => return None,
         };
         Some(ClientInfo {
@@ -110,14 +111,18 @@ pub enum ClientId<'a> {
     /// connection.
     Certificate(&'a str),
     /// The hardware address the neighbor table gives for the source address.
-    Mac(MacText),
+    Neighbor(MacText),
+    /// The hardware address of the DHCPv4 lease the server gave the source address, which the
+    /// neighbor table does not list.
+    Lease(MacText),
 }
 
 impl ClientId<'_> {
     pub fn source(&self) -> ClientSource {
         match self {
             ClientId::Certificate(_) => ClientSource::Certificate,
-            ClientId::Mac(_) => ClientSource::Neighbor,
+            ClientId::Neighbor(_) => ClientSource::Neighbor,
+            ClientId::Lease(_) => ClientSource::Lease,
         }
     }
 }
@@ -128,7 +133,7 @@ impl Deref for ClientId<'_> {
     fn deref(&self) -> &str {
         match self {
             ClientId::Certificate(name) => name,
-            ClientId::Mac(mac) => mac.as_str(),
+            ClientId::Neighbor(mac) | ClientId::Lease(mac) => mac.as_str(),
         }
     }
 }
@@ -147,13 +152,16 @@ pub enum ClientSource {
     Certificate,
     /// The neighbor table's hardware address for its source address.
     Neighbor,
+    /// The hardware address of its source address's DHCPv4 lease.
+    Lease,
 }
 
 impl ClientSource {
-    const ALL: [ClientSource; 3] = [
+    const ALL: [ClientSource; 4] = [
         ClientSource::Address,
         ClientSource::Certificate,
         ClientSource::Neighbor,
+        ClientSource::Lease,
     ];
 
     /// What the query log keeps; changing one reads old logs as another source.
@@ -162,6 +170,7 @@ impl ClientSource {
             ClientSource::Address => 1,
             ClientSource::Certificate => 2,
             ClientSource::Neighbor => 3,
+            ClientSource::Lease => 4,
         }
     }
 
@@ -175,6 +184,7 @@ impl ClientSource {
             ClientSource::Address => "addr",
             ClientSource::Certificate => "mtls",
             ClientSource::Neighbor => "mac",
+            ClientSource::Lease => "dhcp",
         }
     }
 
@@ -300,7 +310,7 @@ mod tests {
         ] {
             assert_eq!(canonical_client_id(written), canonical, "{written:?}");
         }
-        let neighbor = ClientId::Mac(MacText::new([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x0f]));
+        let neighbor = ClientId::Neighbor(MacText::new([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x0f]));
         assert_eq!(
             canonical_client_id(&neighbor),
             &*neighbor,
@@ -324,7 +334,8 @@ mod tests {
             ClientId::Certificate("tv"),
             ClientId::Certificate("mtls:04ab"),
             ClientId::Certificate("laptop"),
-            ClientId::Mac(MacText::new([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x0f])),
+            ClientId::Neighbor(MacText::new([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x0f])),
+            ClientId::Lease(MacText::new([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x0f])),
         ] {
             assert!(ids.matches(&client(Some(id))), "{id:?}");
         }
@@ -373,7 +384,7 @@ mod tests {
         assert_eq!(
             first(
                 "203.0.113.1",
-                Some(ClientId::Mac(MacText::new([
+                Some(ClientId::Neighbor(MacText::new([
                     0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x0f
                 ])))
             ),
@@ -400,6 +411,16 @@ mod tests {
             "ID 가 뒤 항목에 맞으면 앞 항목에 맞은 주소를 출처로 해야 합니다"
         );
         assert_eq!(
+            matched(
+                "203.0.113.1",
+                Some(ClientId::Lease(MacText::new([
+                    0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x0f
+                ])))
+            ),
+            Some((2, ClientSource::Lease)),
+            "임대에서 찾은 MAC 은 임대를 출처로 해야 합니다"
+        );
+        assert_eq!(
             first("203.0.113.1", Some(ClientId::Certificate("laptop"))),
             None,
             "주소와 ID 가 모두 목록에 없으면 찾지 않아야 합니다"
@@ -415,12 +436,18 @@ mod tests {
             authenticated: true,
         };
         let device = ClientInfo {
-            client_id: Some(ClientId::Mac(MacText::new([
+            client_id: Some(ClientId::Neighbor(MacText::new([
                 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x0f,
             ]))),
             ..anonymous
         };
-        for client in [anonymous, device] {
+        let leased = ClientInfo {
+            client_id: Some(ClientId::Lease(MacText::new([
+                0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x0f,
+            ]))),
+            ..anonymous
+        };
+        for client in [anonymous, device, leased] {
             let kept = client
                 .detached()
                 .expect("빌린 ID 가 없는 클라이언트는 질의 뒤까지 둘 수 있어야 합니다");
@@ -428,12 +455,14 @@ mod tests {
                 (
                     kept.source_ip,
                     kept.client_id.as_deref(),
+                    kept.client_id.map(|id| id.source()),
                     kept.transport,
                     kept.authenticated
                 ),
                 (
                     client.source_ip,
                     client.client_id.as_deref(),
+                    client.client_id.map(|id| id.source()),
                     client.transport,
                     client.authenticated
                 ),

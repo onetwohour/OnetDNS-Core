@@ -2,6 +2,7 @@
 //! another client owns or that this server did not hand out.
 
 mod addresses;
+mod holders;
 /// Layer-2 delivery to DHCPv4 clients that have no address yet.
 mod l2;
 mod message;
@@ -14,6 +15,7 @@ mod store;
 mod testing;
 
 pub(crate) use addresses::FreeAddresses;
+pub use holders::LeaseHolders;
 pub use message::{valid_hostname, ClientIdentity};
 pub use names::{hostname_key, LeaseNameIndex, MAX_HOSTNAME};
 pub use pool::{save_unlocked, LeasePool};

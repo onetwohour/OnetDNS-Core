@@ -344,7 +344,7 @@ mod tests {
 
     fn device(octets: [u8; 6]) -> ClientInfo<'static> {
         ClientInfo {
-            client_id: Some(ClientId::Mac(onetdns_core::mac::MacText::new(octets))),
+            client_id: Some(ClientId::Neighbor(onetdns_core::mac::MacText::new(octets))),
             ..client("8.8.8.8")
         }
     }
@@ -367,15 +367,22 @@ mod tests {
     }
 
     #[test]
-    /// The neighbor table reports whatever MAC address a device sends, and anyone on the network
-    /// can send another's.
+    /// The neighbor table and a DHCP lease report whatever MAC address a device sends, and anyone
+    /// on the network can send another's.
     fn a_mac_address_never_allows() {
         let acl =
             IpAcl::new(vec![], vec![], false).with_ids(vec!["aa:bb:cc:dd:ee:0f".into()], vec![]);
-        assert_eq!(
-            acl.check(&device([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x0f])),
-            AclDecision::Deny,
-            "MAC 주소로는 허용 목록을 통과하지 못해야 합니다"
-        );
+        let mac = onetdns_core::mac::MacText::new([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x0f]);
+        for id in [ClientId::Neighbor(mac), ClientId::Lease(mac)] {
+            let device = ClientInfo {
+                client_id: Some(id),
+                ..client("8.8.8.8")
+            };
+            assert_eq!(
+                acl.check(&device),
+                AclDecision::Deny,
+                "MAC 주소로는 허용 목록을 통과하지 못해야 합니다: {id:?}"
+            );
+        }
     }
 }

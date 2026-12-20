@@ -13,8 +13,8 @@ use crate::keys::Config;
 pub const MAX_DYNAMIC_RECORD_VALUES: usize = 64;
 
 impl Config {
-    /// Whether a client profile, a view or `acl_deny_ids` names a device by MAC address, which only
-    /// the neighbor table can tell. `acl_allow_ids` does not count: a MAC address allows no one.
+    /// Whether a client profile, a view or `acl_deny_ids` names a device by MAC address, which the
+    /// neighbor table or a DHCPv4 lease tells. `acl_allow_ids` does not count: a MAC address allows no one.
     pub fn matches_by_mac(&self) -> bool {
         let names_mac = |id: &String| parse_mac(id).is_some();
         self.clients

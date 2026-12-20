@@ -19,6 +19,31 @@ fn infinite_lease_stays_infinite_in_the_pool() {
     assert_eq!(pool.leases.get(&identity).unwrap().expiry, u64::MAX);
 }
 
+#[test]
+fn the_holders_follow_an_address_changing_hands_when_the_batch_is_saved() {
+    let c = cfg();
+    let mut pool = LeasePool::new(&c);
+    let holders = pool.holders();
+    let (identity, mac, ip) = (identity_for(1), mac_for(1), u32::from(c.range_start));
+    let held = || holders.load().holder(Ipv4Addr::from(ip).into());
+    assert!(pool.commit(&identity, mac, ip, None));
+    assert_eq!(held(), None, "묶음을 저장하기 전에는 바꾸지 않아야 합니다");
+    pool.take_save();
+    assert_eq!(held(), Some(onetdns_core::mac::MacText::new(mac)));
+
+    let published = holders.load();
+    assert!(pool.commit(&identity, mac, ip, None));
+    pool.take_save();
+    assert!(
+        Arc::ptr_eq(published.as_arc(), holders.load().as_arc()),
+        "갱신만 했으면 다시 만들지 않아야 합니다"
+    );
+
+    pool.release(&identity, ip);
+    pool.take_save();
+    assert_eq!(held(), None);
+}
+
 fn name_of(pool: &LeasePool, identity: &ClientIdentity) -> Option<String> {
     pool.leases
         .get(identity)

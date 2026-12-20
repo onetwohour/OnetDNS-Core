@@ -440,7 +440,7 @@ mod linux {
                 if link.sll_halen >= 6 {
                     let mut mac = [0u8; 6];
                     mac.copy_from_slice(&link.sll_addr[..6]);
-                    if mac != [0; 6] && mac[0] & 1 == 0 {
+                    if onetdns_core::mac::names_device(mac) {
                         return Ok((index, mac));
                     }
                 }

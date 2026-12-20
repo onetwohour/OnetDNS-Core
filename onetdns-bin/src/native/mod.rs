@@ -948,7 +948,7 @@ pub struct NativeServer {
     pub local_ttl: Arc<AtomicU32>,
     pub features: Arc<NativeFeatureSwap>,
     recorder: Option<Recorder>,
-    mac_cache: Arc<crate::os::mac::NeighborCache>,
+    mac_cache: Arc<crate::os::mac::MacCache>,
     safe_search: Arc<AtomicBool>,
     /// Round-robin position.
     inflight: AtomicUsize,
@@ -1156,7 +1156,7 @@ impl NativeServer {
         self
     }
 
-    pub fn with_mac_cache(mut self, mac_cache: Arc<crate::os::mac::NeighborCache>) -> Self {
+    pub fn with_mac_cache(mut self, mac_cache: Arc<crate::os::mac::MacCache>) -> Self {
         self.mac_cache = mac_cache;
         self
     }

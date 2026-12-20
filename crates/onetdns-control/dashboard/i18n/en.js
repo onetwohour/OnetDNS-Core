@@ -202,6 +202,7 @@ I18N.en = {
   "이름": "Name",
   "값": "Value",
   "IPv4 임대": "IPv4 leases",
+  "DHCP 임대": "DHCP lease",
   "장치 제조사": "Device manufacturer",
   "호스트명": "Hostname",
   "남은 시간": "Time remaining",

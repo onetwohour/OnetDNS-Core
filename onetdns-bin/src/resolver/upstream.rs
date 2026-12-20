@@ -912,7 +912,7 @@ mod tests {
         );
         let device = |mac: [u8; 6]| ClientInfo {
             source_ip: "198.51.100.1".parse().unwrap(),
-            client_id: Some(ClientId::Mac(MacText::new(mac))),
+            client_id: Some(ClientId::Neighbor(MacText::new(mac))),
             transport: onetdns_core::Transport::Do53Udp,
             authenticated: false,
         };

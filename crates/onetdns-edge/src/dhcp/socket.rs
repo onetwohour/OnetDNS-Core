@@ -24,10 +24,6 @@ enum ReplyTarget {
     },
 }
 
-fn unicast_mac(mac: [u8; 6]) -> bool {
-    mac != [0; 6] && mac[0] & 1 == 0
-}
-
 /// Picks the RFC 2131 IP and link-layer destination from the request and the reply.
 fn reply_target(req: &DhcpMessage, reply: &DhcpMessage) -> ReplyTarget {
     if req.giaddr != Ipv4Addr::UNSPECIFIED {
@@ -38,7 +34,7 @@ fn reply_target(req: &DhcpMessage, reply: &DhcpMessage) -> ReplyTarget {
         ReplyTarget::Udp(std::net::SocketAddr::from((req.ciaddr, 68)))
     } else if req.flags & BROADCAST_FLAG != 0 {
         ReplyTarget::Udp(std::net::SocketAddr::from((Ipv4Addr::BROADCAST, 68)))
-    } else if unicast_mac(req.chaddr) {
+    } else if onetdns_core::mac::names_device(req.chaddr) {
         ReplyTarget::InitialUnicast {
             ip: reply.yiaddr,
             mac: req.chaddr,

@@ -264,7 +264,7 @@ pub(crate) struct ServeShared {
     start_failure: StartFailureSlot,
 
     pub(crate) links: Arc<handoff::Links>,
-    neighbors: Arc<mac::NeighborCache>,
+    mac_cache: Arc<mac::MacCache>,
 }
 
 /// Config text holding credentials, shared and zeroized on drop.
@@ -470,7 +470,7 @@ struct Parts {
     revocation_resolver_slot: Arc<Mutex<onetdns_http::HostResolver>>,
     filters: filters::runtime::FilterState,
     vendor_db: Arc<SnapshotCell<mac::VendorDb>>,
-    mac_cache: Arc<mac::NeighborCache>,
+    mac_cache: Arc<mac::MacCache>,
     acl_state: Arc<DynamicAccessControl>,
     rate_state: Arc<DynamicRateLimiter>,
     zones: ZoneState,
@@ -563,7 +563,7 @@ impl Generation {
             revocation_resolver_slot,
             filters,
             vendor_db,
-            mac_cache: shared.neighbors.clone(),
+            mac_cache: shared.mac_cache.clone(),
             acl_state,
             rate_state,
             zones,
@@ -615,13 +615,16 @@ impl Generation {
             );
         }
         shared
-            .neighbors
+            .mac_cache
             .follow(cfg.matches_by_mac())
             .with_context(|| "Could not start the MAC neighbor refresh thread")?;
         let edge_restart: RestartHook = {
             let services = self.jobs.edge.clone();
             let (dhcp, dhcp6) = (self.slots.dhcp.clone(), self.slots.dhcp6.clone());
-            Arc::new(move |next: &Config| reconcile_edge_services(next, &services, &dhcp, &dhcp6))
+            let mac_cache = shared.mac_cache.clone();
+            Arc::new(move |next: &Config| {
+                reconcile_edge_services(next, &services, &dhcp, &dhcp6, &mac_cache)
+            })
         };
         self.exclusive
             .install(&Arc::default(), edge_restart, cfg)

@@ -391,7 +391,7 @@ mod tests {
         });
         let engine = engine_for(&config);
         let device = |mac: [u8; 6]| ClientInfo {
-            client_id: Some(ClientId::Mac(MacText::new(mac))),
+            client_id: Some(ClientId::Neighbor(MacText::new(mac))),
             ..from_address("192.0.2.1")
         };
         assert!(

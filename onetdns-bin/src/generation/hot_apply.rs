@@ -141,7 +141,7 @@ pub(crate) struct HotApplyDeps {
     /// Where the `tls_self_signed_host` certificate is kept; `None` without a config file.
     pub(crate) self_signed_tls: Option<std::path::PathBuf>,
     pub(crate) vendor_db: Arc<SnapshotCell<mac::VendorDb>>,
-    pub(crate) mac_cache: Arc<mac::NeighborCache>,
+    pub(crate) mac_cache: Arc<mac::MacCache>,
     /// Resolves the host names in the server's own HTTP requests.
     pub(crate) blocklist_resolver_slot: Arc<Mutex<onetdns_http::HostResolver>>,
     /// Resolves the OCSP and CRL hosts of upstream certificates.
@@ -640,12 +640,15 @@ impl HotApplyDeps {
         undo.push(move || follow_mac(previous));
         undo.check(follow_mac(next))?;
         if groups.contains(&ApplyGroup::EdgeServices) {
-            undo.push(|| reconcile_edge_services(previous, edge_services, dhcp_slot, dhcp6_slot));
+            undo.push(|| {
+                reconcile_edge_services(previous, edge_services, dhcp_slot, dhcp6_slot, mac_cache)
+            });
             undo.check(reconcile_edge_services(
                 next,
                 edge_services,
                 dhcp_slot,
                 dhcp6_slot,
+                mac_cache,
             ))?;
             onetdns_core::info!(
                 event = "edge.reloaded",

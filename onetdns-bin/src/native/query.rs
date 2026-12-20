@@ -107,7 +107,7 @@ impl NativeServer {
             client_id: ctx
                 .auth_identity
                 .map(ClientId::Certificate)
-                .or_else(|| self.mac_cache.lookup(source_ip).map(ClientId::Mac)),
+                .or_else(|| self.mac_cache.lookup(source_ip)),
             transport: core_transport(ctx.transport),
             authenticated: ctx.auth_identity.is_some(),
         }

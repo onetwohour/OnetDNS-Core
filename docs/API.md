@@ -304,7 +304,7 @@ Reads the query log directory, or the recent query log while the directory is of
 | `client` | query | string | Client address or CIDR range |
 | `client_id` | query | string | Client ID, ignoring case; a MAC address may use colons or hyphens |
 | `profile` | query | string | Name of the client policy the query matched, as written |
-| `profile_by` | query | string | What matched the client policy: addr (the source address), mtls (a client certificate), or mac (the neighbor table) |
+| `profile_by` | query | string | What matched the client policy: addr (the source address), mtls (a client certificate), mac (the neighbor table), or dhcp (the DHCPv4 lease the server gave the source address) |
 | `action` | query | string | Comma-separated: resolved, blocked, rewritten, denied, throttled, servfail, refused |
 | `transport` | query | string | Comma-separated: do53-udp, do53-tcp, dot, doh, doh3, doq, dnscrypt |
 | `rcode` | query | string | Response code name, such as NXDOMAIN |

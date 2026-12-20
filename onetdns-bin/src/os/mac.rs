@@ -1,7 +1,9 @@
-//! Client hardware addresses and vendors. The system neighbor table gives the MAC address of a
-//! source on the server's own network, which client profiles, views and `acl_deny_ids` can name.
+//! Client hardware addresses and vendors. A source on the server's own network is named by the MAC
+//! address the system neighbor table gives, else by the DHCPv4 lease the server gave it; client
+//! profiles, views and `acl_deny_ids` can name it.
 //!
-//! A failed read leaves devices unnamed, so rules that name them match nothing until a read works.
+//! A failed read of the table leaves devices without a lease unnamed, so rules that name them match
+//! nothing until a read works.
 
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -9,8 +11,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
-use onetdns_core::mac::MacText;
+use onetdns_core::client::ClientId;
 use onetdns_core::{MutexExt, SnapshotCell};
+use onetdns_edge::dhcp::LeaseHolders;
 
 mod neighbors;
 mod vendors;
@@ -23,9 +26,11 @@ const REFRESH_SECS: u64 = 30;
 
 /// The process keeps one (`ServeShared`), so a generation that restarts keeps the table and its
 /// thread.
-pub struct NeighborCache {
+pub struct MacCache {
     /// Swapped as a whole on refresh.
     map: Arc<SnapshotCell<Neighbors>>,
+    /// The DHCPv4 pool's, while the server runs one.
+    leases: SnapshotCell<Option<Arc<SnapshotCell<LeaseHolders>>>>,
     /// Lookups answer only while the config names a MAC address.
     wanted: AtomicBool,
     refresh: Mutex<Refresh>,
@@ -33,10 +38,11 @@ pub struct NeighborCache {
     stop: Arc<AtomicBool>,
 }
 
-impl Default for NeighborCache {
+impl Default for MacCache {
     fn default() -> Self {
         Self {
             map: Arc::new(SnapshotCell::from_pointee(HashMap::new())),
+            leases: SnapshotCell::from_pointee(None),
             wanted: AtomicBool::new(false),
             refresh: Mutex::default(),
             stop: Arc::default(),
@@ -56,17 +62,29 @@ enum Refresh {
     Fixed,
 }
 
-impl NeighborCache {
-    pub fn lookup(&self, ip: IpAddr) -> Option<MacText> {
+impl MacCache {
+    /// The neighbor table decides an address it lists, even one it names no device for: the
+    /// device that sent is the one it saw.
+    pub fn lookup(&self, ip: IpAddr) -> Option<ClientId<'static>> {
         if !self.wanted.load(Ordering::Relaxed) {
             return None;
         }
-        self.map.load().get(&ip).copied().flatten()
+        if let Some(neighbor) = self.map.load().get(&ip) {
+            return neighbor.map(ClientId::Neighbor);
+        }
+        let leases = self.leases.load();
+        let mac = leases.as_ref()?.load().holder(ip)?;
+        Some(ClientId::Lease(mac))
+    }
+
+    /// Names devices by the leases these holders track, or by none once DHCPv4 stops.
+    pub(crate) fn follow_leases(&self, holders: Option<Arc<SnapshotCell<LeaseHolders>>>) {
+        self.leases.store(Arc::new(holders));
     }
 
     /// Names these neighbors and reads no table. Lookups answer once `follow` wants them.
     #[cfg(test)]
-    pub(crate) fn fixed(neighbors: HashMap<IpAddr, MacText>) -> Arc<Self> {
+    pub(crate) fn fixed(neighbors: HashMap<IpAddr, onetdns_core::mac::MacText>) -> Arc<Self> {
         let cache = Self::default();
         let neighbors = neighbors.into_iter().map(|(ip, mac)| (ip, Some(mac)));
         cache.map.store(Arc::new(neighbors.collect()));
@@ -148,13 +166,13 @@ fn store(map: &SnapshotCell<Neighbors>, healthy: &mut bool, read: std::io::Resul
             if *healthy {
                 *healthy = false;
                 map.store(Arc::new(HashMap::new()));
-                onetdns_core::warn!(event = "mac.neighbors_read_failed", %error, "Could not read the neighbor table; rules that name devices by MAC address match nothing until it can be read");
+                onetdns_core::warn!(event = "mac.neighbors_read_failed", %error, "Could not read the neighbor table; until it can be read, only devices with a DHCP lease from this server are named by MAC address");
             }
         }
     }
 }
 
-impl Drop for NeighborCache {
+impl Drop for MacCache {
     fn drop(&mut self) {
         let refresh = self
             .refresh
@@ -170,18 +188,19 @@ impl Drop for NeighborCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use onetdns_core::mac::MacText;
 
     #[test]
     /// A config that names a MAC address turns lookups on whenever it arrives, and off when it
     /// leaves.
     fn lookups_follow_the_config() {
-        let c = NeighborCache::fixed(HashMap::from([(
+        let c = MacCache::fixed(HashMap::from([(
             "192.168.1.5".parse().unwrap(),
             MacText::new([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff]),
         )]));
         let device = || {
             c.lookup("192.168.1.5".parse().unwrap())
-                .map(|mac| mac.as_str().to_owned())
+                .map(|id| (*id).to_owned())
         };
         assert_eq!(
             device(),
@@ -202,11 +221,55 @@ mod tests {
     }
 
     #[test]
+    fn a_lease_names_only_an_address_the_neighbor_table_does_not_list() {
+        use onetdns_core::client::ClientSource;
+        use std::net::Ipv4Addr;
+
+        let seen = MacText::new([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff]);
+        let [listed, disputed, quiet] = [5, 6, 7].map(|host| Ipv4Addr::new(192, 168, 1, host));
+        let c = MacCache::fixed(HashMap::new());
+        c.map.store(Arc::new(HashMap::from([
+            (listed.into(), Some(seen)),
+            (disputed.into(), None),
+        ])));
+        let holders: LeaseHolders = [listed, disputed, quiet]
+            .map(|ip| (ip, [0x02, 0, 0, 0, 0, 1]))
+            .into_iter()
+            .collect();
+        c.follow_leases(Some(Arc::new(SnapshotCell::from_pointee(holders))));
+        c.follow(true).unwrap();
+        let named = |ip: Ipv4Addr| {
+            c.lookup(ip.into())
+                .map(|id| (id.source(), (*id).to_owned()))
+        };
+        assert_eq!(
+            named(listed),
+            Some((ClientSource::Neighbor, seen.to_string())),
+            "이웃 표에 있는 주소는 이웃 표를 따라야 합니다"
+        );
+        assert_eq!(
+            named(disputed),
+            None,
+            "이웃 표가 기기를 정하지 못한 주소는 임대로도 정하지 않아야 합니다"
+        );
+        assert_eq!(
+            named(quiet),
+            Some((ClientSource::Lease, "02:00:00:00:00:01".to_owned()))
+        );
+        c.follow_leases(None);
+        assert_eq!(
+            named(quiet),
+            None,
+            "DHCP 를 끄면 임대로 기기를 정하지 않아야 합니다"
+        );
+    }
+
+    #[test]
     /// The first config that names a MAC address starts the refresh thread, no later one starts a
     /// second, and dropping the cache ends it.
     fn the_refresh_thread_runs_once_until_the_cache_is_dropped() {
-        let c = NeighborCache::default();
-        let running = |c: &NeighborCache| match &*c.refresh.lock_recover() {
+        let c = MacCache::default();
+        let running = |c: &MacCache| match &*c.refresh.lock_recover() {
             Refresh::Running(thread) => Some(thread.thread().id()),
             _ => None,
         };
