@@ -280,20 +280,22 @@ pub(crate) fn encode(out: &mut Vec<u8>, entry: &Entry<'_>) {
     out.extend_from_slice(name);
 
     let diag = entry.diag;
+    // Who asked goes before the fields the cap cuts, and a policy whole or not at all: a cut name
+    // could be another entry's.
+    put_text(out, start, Tag::ClientId, diag.client_id);
+    if let Some((policy, by)) = diag.profile {
+        if 3 + policy.len() + 4 <= room(out, start) {
+            out.push(Tag::Profile as u8);
+            out.extend_from_slice(&(policy.len() as u16).to_le_bytes());
+            out.extend_from_slice(policy.as_bytes());
+            out.extend_from_slice(&[Tag::ProfileBy as u8, 1, 0, by.code()]);
+        }
+    }
     put_text(out, start, Tag::Reason, diag.reason);
     put_text(out, start, Tag::Stage, diag.stage);
     put_text(out, start, Tag::Upstream, diag.upstream);
     put_text(out, start, Tag::Rule, diag.rule);
     put_text(out, start, Tag::List, diag.list);
-    put_text(out, start, Tag::ClientId, diag.client_id);
-    if let Some((name, by)) = diag.profile {
-        put_text(out, start, Tag::Profile, name);
-        if room(out, start) >= 4 {
-            out.push(Tag::ProfileBy as u8);
-            out.extend_from_slice(&1u16.to_le_bytes());
-            out.push(by.code());
-        }
-    }
     if diag.response_size != 0 && room(out, start) >= 5 {
         out.push(Tag::ResponseSize as u8);
         out.extend_from_slice(&2u16.to_le_bytes());
@@ -1091,6 +1093,41 @@ mod tests {
         assert!(
             RecordView::parse(&bytes).is_none(),
             "모르는 출처를 담은 레코드는 읽지 않아야 합니다"
+        );
+    }
+
+    #[test]
+    fn a_full_record_keeps_the_whole_policy_and_what_matched_it() {
+        let long = "u".repeat(MAX_TEXT);
+        for fill in 0..=MAX_TEXT {
+            let diag = EventDiag {
+                stage: &long,
+                upstream: &long[..fill],
+                rule: &long,
+                list: &long,
+                profile: Some(("Kids", ClientSource::Neighbor)),
+                ..diag()
+            };
+            let bytes = encode_one("ads.example", &diag);
+            let record = RecordView::parse(&bytes).unwrap();
+            assert_eq!(
+                (record.text(Tag::Profile), record.profile_by()),
+                ("Kids", Some(ClientSource::Neighbor)),
+                "업스트림 {fill}바이트"
+            );
+        }
+
+        let policy = "k".repeat(MAX_RECORD);
+        let diag = EventDiag {
+            profile: Some((policy.as_str(), ClientSource::Neighbor)),
+            ..diag()
+        };
+        let bytes = encode_one("ads.example", &diag);
+        let record = RecordView::parse(&bytes).unwrap();
+        assert_eq!(
+            (record.text(Tag::Profile), record.profile_by()),
+            ("", None),
+            "레코드에 다 들어가지 않는 정책 이름은 잘라 쓰지 않아야 합니다"
         );
     }
 
