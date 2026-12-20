@@ -44,13 +44,14 @@ Regex-heavy lists and high-concurrency encrypted DNS traffic may require additio
 
 ### Download and run
 
-Download the appropriate archive from [Releases](https://github.com/onetwohour/OnetDNS-Core/releases), extract it and run the executable on Linux, macOS or Windows:
+Download the file for your platform from [Releases](https://github.com/onetwohour/OnetDNS-Core/releases). Each file is the executable itself. On Linux and macOS, rename it to `OnetDNS`, make it executable and run it:
 
 ```sh
+chmod +x OnetDNS
 ./OnetDNS
 ```
 
-On Windows run `OnetDNS.exe`. Binding port 53 on Linux requires appropriate privileges. If no configuration exists, the program creates one in the user configuration directory.
+On Windows, rename it to `OnetDNS.exe` and run it. Binding port 53 on Linux requires appropriate privileges. If no configuration exists, the program creates one in the user configuration directory.
 
 ### Open the web interface
 

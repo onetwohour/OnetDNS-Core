@@ -4,7 +4,7 @@ Install the binary, choose a configuration path, and register a service with the
 
 ## Download and verify your platform
 
-Download an archive from [Releases](https://github.com/onetwohour/OnetDNS-Core/releases). Binaries are available for Linux, macOS, and Windows; select the archive for the host architecture. Extract the executable to a stable path readable by its service account.
+Download the file for the host's platform and architecture from [Releases](https://github.com/onetwohour/OnetDNS-Core/releases). Each file is the executable itself. Save it under the name in the table below, at a stable path readable by its service account, and on Linux and macOS run `chmod +x` on it.
 
 | Platform | Executable | Service manager |
 | --- | --- | --- |

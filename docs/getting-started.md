@@ -11,9 +11,10 @@ Start the server on loopback, test an ordinary DNS response, then add a local fi
 
 ## 1. Start locally
 
-Extract the archive and run:
+Rename the downloaded file to `OnetDNS` (`OnetDNS.exe` on Windows). On Linux and macOS, make it executable and run it:
 
 ```sh
+chmod +x OnetDNS
 ./OnetDNS
 ```
 

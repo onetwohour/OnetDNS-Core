@@ -207,36 +207,13 @@ jobs:
         run: |
           set -euo pipefail
           name="OnetDNS-$VERSION-$TARGET"
-          mkdir -p "pkg/$name" dist
-          # Each archive gets its bare executable alongside, the file self-update downloads.
+          mkdir -p dist
           if [ "$RUNNER_OS" = Windows ]; then
-            cp "target/$TARGET/release/OnetDNS.exe" LICENSE README.md "pkg/$name/"
-            (cd pkg && 7z a -tzip "../dist/$name.zip" "$name")
             cp "target/$TARGET/release/OnetDNS.exe" "dist/$name.exe"
           else
-            install -m 755 "target/$TARGET/release/OnetDNS" "pkg/$name/"
-            install -m 644 LICENSE README.md "pkg/$name/"
-            # Record root as the owner. If the runner's uid were recorded, extracting as root
-            # would let whichever local account has that uid replace the binary.
-            if [ "$RUNNER_OS" = macOS ]; then
-              owner=(--uid 0 --gid 0)
-            else
-              owner=(--owner=0 --group=0 --numeric-owner)
-            fi
-            tar "${owner[@]}" -C pkg -czf "dist/$name.tar.gz" "$name"
-            install -m 755 "target/$TARGET/release/OnetDNS" "dist/$name"
+            cp "target/$TARGET/release/OnetDNS" "dist/$name"
           fi
           ls -l dist
-
-      - name: Write the SBOM
-        shell: bash
-        run: |
-          set -euo pipefail
-          python=python3
-          exe=
-          if [ "$RUNNER_OS" = Windows ]; then python=python; exe=.exe; fi
-          name="OnetDNS-$VERSION-$TARGET"
-          "$python" tools/sbom.py "$TARGET" "dist/$name$exe" "dist/$name.cdx.json"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -287,18 +264,18 @@ jobs:
           manifest=OnetDNS-release.toml
           prefix="OnetDNS-$VERSION-"
           printf 'format = %s\nproduct = "OnetDNS"\nversion = "%s"\n' "$UPDATE_CONTRACT" "$VERSION" > "$manifest"
-          archives=("$prefix"*.tar.gz "$prefix"*.zip)
-          sboms=("$prefix"*.cdx.json)
           executables=0
           for file in "$prefix"*; do
-            case "$file" in
-              *.tar.gz | *.zip | *.cdx.json) continue ;;
-            esac
             target=${file#"$prefix"}
             target=${target%.exe}
             # Installations derive the file name from their target and reject a manifest
-            # that names any file differently.
+            # that names any file differently. A target name has no dot, so a file that
+            # is not a bare executable stops the release here.
             case "$target" in
+              *.*)
+                echo "::error::$file is not the executable of a target."
+                exit 1
+                ;;
               *-windows-*) expected="$prefix$target.exe" ;;
               *) expected="$prefix$target" ;;
             esac
@@ -310,8 +287,8 @@ jobs:
               "$target" "$file" "$(stat -c %s "$file")" "$(sha256sum "$file" | cut -d ' ' -f 1)" >> "$manifest"
             executables=$((executables + 1))
           done
-          if [ "$executables" -eq 0 ] || [ "$executables" -ne "${#archives[@]}" ] || [ "$executables" -ne "${#sboms[@]}" ]; then
-            echo "::error::Found $executables executables, ${#archives[@]} archives and ${#sboms[@]} SBOMs. Every target must publish all three."
+          if [ "$executables" -eq 0 ]; then
+            echo "::error::The build jobs produced no executables."
             exit 1
           fi
           cat "$manifest"
@@ -407,24 +384,24 @@ jobs:
           sed "s/@VERSION@/$VERSION/g" > "$notes" <<'EOF'
           ## Downloads
 
-          | Platform | Archive |
+          | Platform | File |
           |---|---|
-          | Linux x86-64 | `OnetDNS-@VERSION@-x86_64-unknown-linux-musl.tar.gz` |
-          | Linux x86 (32-bit) | `OnetDNS-@VERSION@-i686-unknown-linux-musl.tar.gz` |
-          | Linux ARM64 | `OnetDNS-@VERSION@-aarch64-unknown-linux-musl.tar.gz` |
-          | Linux ARMv7 | `OnetDNS-@VERSION@-armv7-unknown-linux-musleabihf.tar.gz` |
-          | Windows x64 | `OnetDNS-@VERSION@-x86_64-pc-windows-msvc.zip` |
-          | Windows x86 (32-bit) | `OnetDNS-@VERSION@-i686-pc-windows-msvc.zip` |
-          | macOS Apple silicon | `OnetDNS-@VERSION@-aarch64-apple-darwin.tar.gz` |
-          | macOS Intel | `OnetDNS-@VERSION@-x86_64-apple-darwin.tar.gz` |
+          | Linux x86-64 | `OnetDNS-@VERSION@-x86_64-unknown-linux-musl` |
+          | Linux x86 (32-bit) | `OnetDNS-@VERSION@-i686-unknown-linux-musl` |
+          | Linux ARM64 | `OnetDNS-@VERSION@-aarch64-unknown-linux-musl` |
+          | Linux ARMv7 | `OnetDNS-@VERSION@-armv7-unknown-linux-musleabihf` |
+          | Windows x64 | `OnetDNS-@VERSION@-x86_64-pc-windows-msvc.exe` |
+          | Windows x86 (32-bit) | `OnetDNS-@VERSION@-i686-pc-windows-msvc.exe` |
+          | macOS Apple silicon | `OnetDNS-@VERSION@-aarch64-apple-darwin` |
+          | macOS Intel | `OnetDNS-@VERSION@-x86_64-apple-darwin` |
+
+          Each file is the executable itself. On Linux and macOS, rename it to `OnetDNS` and run `chmod +x OnetDNS`.
 
           Check downloads against `SHA256SUMS`:
 
           ```sh
           sha256sum -c SHA256SUMS --ignore-missing
           ```
-
-          `OnetDNS-@VERSION@-<target>.cdx.json` is the CycloneDX SBOM of that target's executable.
 
           EOF
           args=(--repo "$GITHUB_REPOSITORY" --verify-tag --title "OnetDNS $VERSION" --notes-file "$notes" --generate-notes)
