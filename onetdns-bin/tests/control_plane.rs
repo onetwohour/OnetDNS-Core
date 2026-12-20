@@ -75,8 +75,8 @@ const API_REQUIRED: &[&str] = &[
     "CONTROL_MUTATION_LOCK",
     "fn is_state_changing_request(method: &str, path: &str) -> bool",
     "diagnostic_post_requests_do_not_take_the_mutation_lock",
-    "json::escape(&e.actor)",
-    "json::escape(&e.detail)",
+    "json::escape(&self.actor)",
+    "json::escape(&self.detail)",
     "pub struct SessionCheckpoint",
     "pub fn checkpoint(&self) -> SessionCheckpoint",
     "DNS service settings are being applied. Try again when they are ready",
@@ -91,7 +91,7 @@ const PERSIST_REQUIRED: &[&str] = &[
     "event = \"stats.restore_invalid_value\"",
     "fn parse_stats_snapshot(",
     "invalid_stats_file_is_not_partially_applied",
-    "querylog_accepts_only_the_complete_current_shape",
+    "a_carried_state_with_a_malformed_value_is_rejected_whole",
 ];
 
 const DASHBOARD_REQUIRED: &[&str] = &[
