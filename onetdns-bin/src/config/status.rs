@@ -1,6 +1,7 @@
 //! Whether the config file holds the settings that run.
 
 use onetdns_config::Config;
+use onetdns_control::SavedConfig;
 use onetdns_core::{MutexExt, SecretString};
 
 use super::{
@@ -9,18 +10,39 @@ use super::{
 };
 use crate::generation::StartFailureSlot;
 
-/// The config as written in the file.
-pub(crate) fn desired_config_json(path: Option<&std::path::Path>, runtime: &Config) -> String {
+/// The config as written in the file, tagged with the text it was read from.
+pub(crate) fn saved_config(path: Option<&std::path::Path>, runtime: &Config) -> SavedConfig {
     let Some(path) = path else {
-        return runtime.effective_json();
+        return SavedConfig {
+            json: runtime.effective_json(),
+            etag: None,
+        };
     };
-    match read(path).and_then(|text| Config::from_toml_str(&text).map_err(|e| e.to_string())) {
-        Ok(config) => config.effective_json(),
-        Err(error) => format!(
+    let invalid = |error: &str| {
+        format!(
             "{{\"_valid\":false,\"_source\":\"disk\",\"_error\":{}}}",
-            onetdns_core::json::escape(&error)
-        ),
+            onetdns_core::json::escape(error)
+        )
+    };
+    match read(path) {
+        Ok(text) => SavedConfig {
+            json: Config::from_toml_str(&text).map_or_else(
+                |error| invalid(&error.to_string()),
+                |config| config.effective_json(),
+            ),
+            etag: Some(onetdns_control::config_etag(&text)),
+        },
+        Err(error) => SavedConfig {
+            json: invalid(&error),
+            etag: None,
+        },
     }
+}
+
+/// The tag `saved_config` gives the file as it is now.
+pub(crate) fn saved_config_etag(path: Option<&std::path::Path>) -> Option<String> {
+    let text = read(path?).ok()?;
+    Some(onetdns_control::config_etag(&text))
 }
 
 /// Keys applying the file would change, and those among them that restart the service. Normalized
@@ -150,11 +172,35 @@ mod tests {
         let runtime =
             Config::from_toml_str("backend = \"forward\"\nupstreams = [\"1.1.1.1\"]\n").unwrap();
 
-        let desired = desired_config_json(Some(&file.path), &runtime);
+        let desired = saved_config(Some(&file.path), &runtime).json;
 
         assert!(desired.contains("\"_valid\":false"));
         assert!(desired.contains("\"_source\":\"disk\""));
         assert!(!desired.contains("\"upstreams\":[\"1.1.1.1\"]"));
+    }
+
+    #[test]
+    fn the_saved_config_is_tagged_with_the_text_it_was_read_from() {
+        let file = ConfigFile::new("cache_size = 4096\n");
+        let runtime =
+            Config::from_toml_str("backend = \"forward\"\nupstreams = [\"1.1.1.1\"]\n").unwrap();
+        let tag = || saved_config_etag(Some(&file.path));
+
+        let saved = saved_config(Some(&file.path), &runtime);
+        assert!(saved.etag.is_some());
+        assert_eq!(saved.etag, tag());
+        file.write("cache_size = 8192\n");
+        assert_ne!(tag(), saved.etag);
+        file.write("backend = [broken");
+        let broken = saved_config(Some(&file.path), &runtime);
+        assert!(broken.json.contains("\"_valid\":false"));
+        assert_eq!(
+            broken.etag,
+            tag(),
+            "a file that does not parse can still be fixed in place"
+        );
+        assert_eq!(saved_config(None, &runtime).etag, None);
+        assert_eq!(saved_config_etag(None), None);
     }
 
     #[test]

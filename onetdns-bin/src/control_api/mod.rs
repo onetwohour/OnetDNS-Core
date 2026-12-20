@@ -258,6 +258,7 @@ pub(crate) fn build(deps: ControlDeps) -> onetdns_control::Controls {
         zone_record_delete: bind!(deps.zone_record_delete(origin: &str, body: &str)),
         zone_dnssec: bind!(deps.zone_dnssec(origin: &str)),
         config_desired: bind!(deps.config_desired()),
+        config_etag: bind!(deps.config_etag()),
         config_effective: bind!(deps.config_effective()),
         config_status: bind!(deps.config_status()),
         config_reload: bind!(deps.config_reload()),

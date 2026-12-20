@@ -180,17 +180,17 @@ fn client_setup_is_admin_only_and_the_profile_keeps_its_media_type() {
             &st,
         )
     };
-    let (status, ctype, body) = profile("{\"protocol\":\"doh\"}");
-    assert_eq!(status_code(status), 200);
-    assert_eq!(ctype, "application/x-apple-aspen-config");
-    assert!(body.starts_with(b"<plist"));
-    let (status, ctype, body) = profile("{\"protocol\":\"dot\"}");
-    assert_eq!(status_code(status), 400);
+    let signed = profile("{\"protocol\":\"doh\"}");
+    assert_eq!(status_code(signed.status), 200);
+    assert_eq!(signed.ctype, "application/x-apple-aspen-config");
+    assert!(signed.body.starts_with(b"<plist"));
+    let refused = profile("{\"protocol\":\"dot\"}");
+    assert_eq!(status_code(refused.status), 400);
     assert_eq!(
-        ctype, "application/json",
+        refused.ctype, "application/json",
         "오류가 프로필 형식으로 나갔습니다"
     );
-    assert!(body.starts_with(b"{\"error\""));
+    assert!(refused.body.starts_with(b"{\"error\""));
 
     assert_eq!(
         call(&st, "POST", "/v1/client-setup/stamps", "adm", "{}").0,
@@ -484,7 +484,7 @@ fn a_wrong_current_password_counts_as_a_wrong_password() {
     let body =
         "{\"current_password\":\"a wrong password\",\"new_password\":\"a brand new passphrase\"}";
     let status = loop {
-        let (status, _, _) = route(
+        let status = route(
             "POST",
             "/v1/password",
             "",
@@ -492,7 +492,8 @@ fn a_wrong_current_password_counts_as_a_wrong_password() {
             body,
             &Caller::direct(None),
             &st,
-        );
+        )
+        .status;
         // Another test checking a password from loopback holds this network's KDF slot.
         if status_code(status) != 503 {
             break status_code(status);

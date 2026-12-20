@@ -14,6 +14,7 @@ use super::caller::{control_caller, Caller, HostRejection};
 use super::controls::FilterApply;
 use super::failures::record_control_error;
 use super::login::{handle_auth, handle_login, handle_logout, handle_setup};
+use super::precondition::IfMatch;
 use super::route::{refuse_unlisted_field, route};
 use super::serve::{ConnectionEnd, CONTROL_WRITE_TIMEOUT_SECS};
 use super::websocket::{handle_dashboard_websocket, Handshake};
@@ -121,7 +122,7 @@ pub(super) fn handle_conn_inner(
     // The CA sends the domain being issued as Host. This read-only GET returns only values meant
     // to be public, so rebinding gains nothing and the Host check is skipped.
     if head.method == "GET" && head.path().starts_with("/.well-known/acme-challenge/") {
-        let (status, content_type, body) = route(
+        let answer = route(
             &head.method,
             head.path(),
             "",
@@ -130,7 +131,7 @@ pub(super) fn handle_conn_inner(
             &Caller::direct(peer),
             st,
         );
-        return write_simple(stream, status, content_type, "", &body);
+        return write_simple(stream, answer.status, answer.ctype, "", &answer.body);
     }
     match accept(head, &mut reader, peer, local_port, stream.is_tls(), st) {
         Ok(request) => request.serve(stream, st, end),
@@ -182,6 +183,7 @@ struct Head {
     cookie: String,
     csrf: Option<String>,
     respond_async: bool,
+    if_match: Option<String>,
     /// The dashboard marks the requests it makes on its own.
     background: bool,
     websocket: Handshake,
@@ -230,6 +232,12 @@ impl Head {
             append_list(&mut self.forwarded_for, value);
         } else if is("prefer") {
             self.respond_async |= prefers_respond_async(value);
+        } else if is("if-match") {
+            once(
+                &mut self.if_match,
+                value,
+                "If-Match header sent more than once",
+            )?;
         } else if is("authorization") {
             once(
                 &mut self.authorization,
@@ -395,6 +403,12 @@ fn accept<R: Read>(
     if head.respond_async {
         caller.filter_apply = FilterApply::Background;
     }
+    if let Some(field) = &head.if_match {
+        let Some(condition) = IfMatch::parse(field) else {
+            return bad_request("Malformed If-Match header");
+        };
+        caller.if_match = Some(condition);
+    }
     if head.transfer_encoding {
         return bad_request("Transfer-Encoding requests are not supported");
     }
@@ -515,9 +529,12 @@ impl Request {
                 handle_dashboard_websocket(stream, auth, session, &head.websocket, caller, st, end)
             }
             _ => {
-                let (status, ctype, resp) =
-                    route(&head.method, &head.target, auth, session, body, caller, st);
-                write_simple(stream, status, ctype, "", &resp)
+                let answer = route(&head.method, &head.target, auth, session, body, caller, st);
+                let etag = answer
+                    .etag
+                    .map(|tag| format!("ETag: \"{tag}\"\r\n"))
+                    .unwrap_or_default();
+                write_simple(stream, answer.status, answer.ctype, &etag, &answer.body)
             }
         }
     }
@@ -900,7 +917,7 @@ mod tests {
             "틀린 베어러 뒤에서 세션으로 인증됨"
         );
         assert_eq!(st.auth.resolve("", &session), Some(Role::Admin));
-        let (with_wrong_bearer, _, _) = route(
+        let with_wrong_bearer = route(
             "POST",
             "/v1/cache/flush",
             "Bearer garbage",
@@ -909,7 +926,7 @@ mod tests {
             &Caller::direct(None),
             &st,
         );
-        assert_eq!(status_code(with_wrong_bearer), 401);
+        assert_eq!(status_code(with_wrong_bearer.status), 401);
 
         let request = format!(
             "POST /v1/cache/flush HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer garbage\r\n\

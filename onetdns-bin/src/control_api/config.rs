@@ -2,8 +2,8 @@
 
 use super::*;
 use crate::config::{
-    conditional_hot_reload_keys, config_changed_keys, config_status_json, desired_config_json,
-    normalize_config_for_comparison, service_restart_keys,
+    conditional_hot_reload_keys, config_changed_keys, config_status_json,
+    normalize_config_for_comparison, saved_config, saved_config_etag, service_restart_keys,
 };
 use onetdns_control::FilterApply;
 
@@ -109,8 +109,12 @@ impl ControlDeps {
         Ok(format!("{{\"rolled_back\":true,{}}}", result.json_fields()))
     }
 
-    pub(super) fn config_desired(&self) -> String {
-        desired_config_json(self.config_path.as_deref(), &self.runtime_cfg.load())
+    pub(super) fn config_desired(&self) -> onetdns_control::SavedConfig {
+        saved_config(self.config_path.as_deref(), &self.runtime_cfg.load())
+    }
+
+    pub(super) fn config_etag(&self) -> Option<String> {
+        saved_config_etag(self.config_path.as_deref())
     }
 
     pub(super) fn config_effective(&self) -> String {

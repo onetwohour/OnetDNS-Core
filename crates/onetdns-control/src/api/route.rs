@@ -191,10 +191,10 @@ pub(super) fn route(
     body: &str,
     caller: &Caller,
     st: &AppState,
-) -> (&'static str, &'static str, Vec<u8>) {
+) -> Answer {
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
-    if let Some(answer) = public_route(method, path, auth, session, caller, st) {
-        return answer;
+    if let Some((status, ctype, body)) = public_route(method, path, auth, session, caller, st) {
+        return Answer::bytes(status, ctype, body);
     }
     let peer_s = caller.label();
     let token = auth.strip_prefix("Bearer ").unwrap_or("");
@@ -203,20 +203,16 @@ pub(super) fn route(
     let Some(role) = role else {
         st.audit
             .record_actor(None, &actor, method, path, &peer_s, 401);
-        return (
-            "401 Unauthorized",
-            "text/plain",
-            "Authentication required".into(),
-        );
+        return Answer::bytes("401 Unauthorized", "text/plain", "Authentication required");
     };
 
     if !role.allows(method, path) {
         st.audit
             .record_actor(Some(role), &actor, method, path, &peer_s, 403);
-        return (
+        return Answer::bytes(
             "403 Forbidden",
             "text/plain",
-            "Read-only access cannot perform this action".into(),
+            "Read-only access cannot perform this action",
         );
     }
 
@@ -225,47 +221,26 @@ pub(super) fn route(
     {
         st.audit
             .record_actor(Some(role), &actor, method, path, &peer_s, 503);
-        return (
+        return Answer::bytes(
             "503 Service Unavailable",
             "text/plain",
-            "DNS service settings are being applied. Try again when they are ready".into(),
+            "DNS service settings are being applied. Try again when they are ready",
         );
     }
 
     let _mutation_guard = requires_control_mutation_lock(method, path)
         .then(|| control_mutation_lock().lock_recover());
+    let out = respond(&Request {
+        method,
+        path,
+        query,
+        session,
+        body,
+        caller,
+        st,
+    });
 
-    let out = if let Some((status, ctype, text)) = refuse_unlisted_field(method, path, body) {
-        (status, ctype, text.into_bytes())
-    } else if (method, path) == ("POST", "/v1/client-setup/apple-profile") {
-        // A signed profile is DER, the one body that is not text.
-        match (st.controls.client_apple_profile)(body) {
-            Ok(profile) => ("200 OK", "application/x-apple-aspen-config", profile),
-            Err(error) => {
-                let (status, ctype, text) = result_resp(Err(error));
-                (status, ctype, text.into_bytes())
-            }
-        }
-    } else {
-        let request = Request {
-            method,
-            path,
-            query,
-            session,
-            body,
-            caller,
-            st,
-        };
-        let mut dispatch = || route_dispatch(&request);
-        let (status, ctype, text) = if requires_control_mutation_lock(method, path) {
-            (st.controls.cluster_write)(method, path, body, &mut dispatch)
-        } else {
-            dispatch()
-        };
-        (status, ctype, text.into_bytes())
-    };
-
-    let code = status_code(out.0);
+    let code = status_code(out.status);
     if method != "GET" || code >= 400 {
         st.audit.record_request_actor(
             AuditContext {
@@ -277,7 +252,7 @@ pub(super) fn route(
                 status: code,
             },
             body,
-            &out.2,
+            &out.body,
         );
     }
     out
@@ -345,6 +320,86 @@ struct Request<'a> {
     body: &'a str,
     caller: &'a Caller,
     st: &'a AppState,
+}
+
+/// What `route` sends back.
+pub(super) struct Answer {
+    pub(super) status: &'static str,
+    pub(super) ctype: &'static str,
+    pub(super) body: Vec<u8>,
+    /// The `ETag` of the config file the body shows.
+    pub(super) etag: Option<String>,
+}
+
+impl Answer {
+    fn bytes(status: &'static str, ctype: &'static str, body: impl Into<Vec<u8>>) -> Self {
+        Self {
+            status,
+            ctype,
+            body: body.into(),
+            etag: None,
+        }
+    }
+}
+
+impl From<ApiResponse> for Answer {
+    fn from((status, ctype, text): ApiResponse) -> Self {
+        Self::bytes(status, ctype, text)
+    }
+}
+
+/// Runs with the change lock held when the request takes it.
+fn respond(r: &Request) -> Answer {
+    if let Some(refusal) = refuse_precondition(r) {
+        return refusal.into();
+    }
+    if let Some(refusal) = refuse_unlisted_field(r.method, r.path, r.body) {
+        return refusal.into();
+    }
+    let controls = &r.st.controls;
+    match (r.method, r.path) {
+        // A signed profile is DER, the one body that is not text.
+        ("POST", "/v1/client-setup/apple-profile") => {
+            match (controls.client_apple_profile)(r.body) {
+                Ok(profile) => Answer::bytes("200 OK", "application/x-apple-aspen-config", profile),
+                Err(error) => result_resp(Err(error)).into(),
+            }
+        }
+        // The tag must come from the text the values were read from.
+        ("GET", "/v1/config") => {
+            let saved = (controls.config_desired)();
+            Answer {
+                etag: saved.etag,
+                ..Answer::from(ok_json(saved.json))
+            }
+        }
+        _ if requires_control_mutation_lock(r.method, r.path) => {
+            (controls.cluster_write)(r.method, r.path, r.body, &mut || route_dispatch(r)).into()
+        }
+        _ => route_dispatch(r).into(),
+    }
+}
+
+/// A change whose `If-Match` names another state of the config file gets 412. The tags are compared
+/// under the change lock, so no other change made through this API lands between the comparison
+/// and the change. A change that saves outside that lock cannot be made conditional.
+fn refuse_precondition(r: &Request) -> Option<ApiResponse> {
+    let condition = r.caller.if_match.as_ref()?;
+    if !is_state_changing_request(r.method, r.path) {
+        return None;
+    }
+    if !requires_control_mutation_lock(r.method, r.path) {
+        return Some(json_error(
+            "400 Bad Request",
+            "This request does not take If-Match",
+        ));
+    }
+    (!condition.holds((r.st.controls.config_etag)().as_deref())).then(|| {
+        json_error(
+            "412 Precondition Failed",
+            "The configuration file changed after it was read. Read it again and repeat the change",
+        )
+    })
 }
 
 /// The caller writes the audit record, since cluster consensus can turn the result into a failure
@@ -425,7 +480,6 @@ fn job(id: &str, st: &AppState) -> ApiResponse {
 fn settings_route(r: &Request) -> Option<ApiResponse> {
     let (controls, body) = (&r.st.controls, r.body);
     Some(match (r.method, r.path) {
-        ("GET", "/v1/config") => ok_json((controls.config_desired)()),
         ("GET", "/v1/config/effective") => ok_json((controls.config_effective)()),
         ("GET", "/v1/config/status") => ok_json((controls.config_status)()),
         ("GET", "/v1/config/schema") => ok_json((controls.config_schema)()),

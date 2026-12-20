@@ -56,6 +56,14 @@ impl From<&str> for ChangeError {
 pub type ClusterWrite =
     dyn Fn(&str, &str, &str, &mut dyn FnMut() -> ApiResponse) -> ApiResponse + Send + Sync;
 
+/// The config file as `GET /v1/config` shows it.
+pub struct SavedConfig {
+    /// The values in the file, or why it cannot be read or parsed.
+    pub json: String,
+    /// The `ETag` of the text `json` came from; `None` when no file was read.
+    pub etag: Option<String>,
+}
+
 /// Callbacks into the data path, so the control plane and the data path do not depend on each
 /// other's types.
 pub struct Controls {
@@ -160,7 +168,10 @@ pub struct Controls {
     pub zone_dnssec: Box<dyn Fn(&str) -> Result<String, String> + Send + Sync>,
 
     /// Config as written in the file.
-    pub config_desired: Box<dyn Fn() -> String + Send + Sync>,
+    pub config_desired: Box<dyn Fn() -> SavedConfig + Send + Sync>,
+
+    /// The `ETag` of the config file as saved now; `None` when it cannot be read.
+    pub config_etag: Box<dyn Fn() -> Option<String> + Send + Sync>,
 
     /// Config in effect.
     pub config_effective: Box<dyn Fn() -> String + Send + Sync>,
@@ -380,7 +391,11 @@ impl Controls {
                 Err("Authoritative DNS is not available".to_string())
             }),
             zone_dnssec: Box::new(|_| Err("Authoritative DNS is not available".to_string())),
-            config_desired: Box::new(|| "{}".to_string()),
+            config_desired: Box::new(|| SavedConfig {
+                json: "{}".to_string(),
+                etag: None,
+            }),
+            config_etag: Box::new(|| None),
             config_effective: Box::new(|| "{}".to_string()),
             config_status: Box::new(|| "{\"in_sync\":true,\"changed_keys\":[]}".to_string()),
             config_reload: Box::new(|| Ok("{\"accepted\":true}".to_string())),

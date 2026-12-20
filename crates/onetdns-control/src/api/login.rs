@@ -471,8 +471,11 @@ mod tests {
     }
 
     fn call_session(st: &AppState, m: &str, p: &str, session: &str, body: &str) -> (u16, String) {
-        let (s, _ct, b) = route(m, p, "", session, body, &Caller::direct(None), st);
-        (status_code(s), String::from_utf8(b).expect("텍스트 응답"))
+        let answer = route(m, p, "", session, body, &Caller::direct(None), st);
+        (
+            status_code(answer.status),
+            String::from_utf8(answer.body).expect("텍스트 응답"),
+        )
     }
 
     #[test]
@@ -550,6 +553,7 @@ mod tests {
                 peer: None,
                 route,
                 filter_apply: FilterApply::Wait,
+                if_match: None,
             };
             let body = auth_status_body(&st, &caller, false, "none", "");
             assert!(body.contains(&format!("\"route\":\"{name}\"")), "{body}");

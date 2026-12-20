@@ -932,6 +932,7 @@ mod tests {
                 client: Some(client.parse().unwrap()),
             },
             filter_apply: FilterApply::Wait,
+            if_match: None,
         };
         assert_eq!(
             caller("2001:db8:1:2::1").login_source(),

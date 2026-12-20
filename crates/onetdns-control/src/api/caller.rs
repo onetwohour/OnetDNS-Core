@@ -6,6 +6,7 @@ use onetdns_core::{HttpsOrigin, IpNet};
 
 use super::controls::FilterApply;
 use super::http::{SECURE_SESSION_COOKIE, SESSION_COOKIE};
+use super::precondition::IfMatch;
 
 #[derive(Default)]
 /// Access from other machines. On the plain listener only `trusted` peers may use an `origins`
@@ -51,6 +52,7 @@ pub(super) struct Caller {
     pub(super) route: Route,
     /// `Background` when the request carries `Prefer: respond-async`.
     pub(super) filter_apply: FilterApply,
+    pub(super) if_match: Option<IfMatch>,
 }
 
 /// How a request reached this server.
@@ -81,6 +83,7 @@ impl Caller {
             peer,
             route: Route::Local,
             filter_apply: FilterApply::Wait,
+            if_match: None,
         }
     }
 
@@ -278,6 +281,7 @@ pub(super) fn control_caller(
         peer,
         route,
         filter_apply: FilterApply::Wait,
+        if_match: None,
     })
 }
 

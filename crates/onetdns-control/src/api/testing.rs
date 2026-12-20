@@ -12,7 +12,7 @@ use crate::api::admission::SharedTcp;
 use crate::api::audit::AuditLog;
 use crate::api::auth::{Auth, Refusal, Role};
 use crate::api::caller::{Caller, ProxyPolicy};
-use crate::api::controls::{ChangeError, Controls, FilterApply, ListCounts};
+use crate::api::controls::{ChangeError, Controls, FilterApply, ListCounts, SavedConfig};
 use crate::api::http::handle_conn_inner;
 use crate::api::route::{result_resp, route, status_code};
 use crate::api::serve::{ConnectionEnd, CONTROL_READ_TIMEOUT_SECS};
@@ -266,7 +266,11 @@ pub(super) fn test_state(admin: &str, readonly: &str) -> AppState {
                 "{{\"origin\":\"{origin}\",\"signed\":true,\"dnskeys\":[],\"ds\":null}}"
             ))
         }),
-        config_desired: Box::new(|| "{\"mode\":\"personal\"}".to_string()),
+        config_desired: Box::new(|| SavedConfig {
+            json: "{\"mode\":\"personal\"}".to_string(),
+            etag: None,
+        }),
+        config_etag: Box::new(|| None),
         config_effective: Box::new(|| "{\"mode\":\"personal\"}".to_string()),
         config_status: Box::new(|| "{\"in_sync\":true,\"changed_keys\":[]}".to_string()),
         config_reload: Box::new(|| Ok("{\"accepted\":true}".to_string())),
@@ -471,8 +475,11 @@ pub(super) fn call(st: &AppState, m: &str, p: &str, tok: &str, body: &str) -> (u
     } else {
         format!("Bearer {tok}")
     };
-    let (s, _ct, b) = route(m, p, &auth, "", body, &Caller::direct(None), st);
-    (status_code(s), String::from_utf8(b).expect("텍스트 응답"))
+    let answer = route(m, p, &auth, "", body, &Caller::direct(None), st);
+    (
+        status_code(answer.status),
+        String::from_utf8(answer.body).expect("텍스트 응답"),
+    )
 }
 
 pub(super) fn test_certificate() -> Arc<onetdns_tls::ServerConfig> {
