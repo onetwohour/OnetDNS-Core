@@ -3,7 +3,7 @@
 mod disk;
 
 use std::collections::VecDeque;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use onetdns_core::{json, unix_now_ms, MutexExt};
@@ -199,21 +199,42 @@ struct Rings {
 struct Ring {
     entries: VecDeque<AuditEntry>,
     /// `None` keeps the entries in memory only.
+    path: Option<PathBuf>,
+    /// Open while this process saves the entries.
     file: Option<disk::AuditFile>,
 }
 
 impl Ring {
-    fn open(path: &Path, cap: usize) -> Mutex<Self> {
-        let (entries, file) = disk::AuditFile::open(path, cap);
+    fn new(path: Option<PathBuf>) -> Mutex<Self> {
         Mutex::new(Ring {
-            entries,
-            file: Some(file),
+            entries: VecDeque::new(),
+            path,
+            file: None,
         })
     }
 
+    fn start_saving(&mut self, cap: usize) {
+        if let (Some(path), None) = (&self.path, &self.file) {
+            let (entries, file) = disk::AuditFile::open(path, cap);
+            (self.entries, self.file) = (entries, Some(file));
+        }
+    }
+
     fn push(&mut self, entry: AuditEntry, cap: usize) {
-        if let Some(file) = &mut self.file {
-            file.append(&entry, cap);
+        match (&mut self.file, &self.path) {
+            (Some(file), _) => file.append(&entry, cap),
+            (None, Some(path)) => onetdns_core::warn!(
+                event = "audit.not_saved",
+                path = %path.display(),
+                actor = %entry.actor,
+                role = role_name(entry.role),
+                method = %entry.method,
+                request = %entry.path,
+                peer = %entry.peer,
+                status = entry.status,
+                "Recorded an audit entry while another process saves the audit log; it is not saved"
+            ),
+            (None, None) => {}
         }
         if self.entries.len() >= cap {
             self.entries.pop_front();
@@ -224,32 +245,41 @@ impl Ring {
 
 impl AuditLog {
     pub fn new(cap: usize) -> Self {
-        let ring = || {
-            Mutex::new(Ring {
-                entries: VecDeque::new(),
-                file: None,
-            })
-        };
-        Self::with(cap.max(1), ring(), ring())
+        Self::with(cap, None, None)
     }
 
-    /// Starts from the entries kept in `dir` and keeps every new one there too.
-    pub fn open(dir: &Path, cap: usize) -> Self {
-        let cap = cap.max(1);
+    /// Keeps the entries in `dir` from `start_saving` on.
+    pub fn in_dir(dir: &Path, cap: usize) -> Self {
         Self::with(
             cap,
-            Ring::open(&dir.join("audit.jsonl"), cap),
-            Ring::open(&dir.join("audit-unauthenticated.jsonl"), cap),
+            Some(dir.join("audit.jsonl")),
+            Some(dir.join("audit-unauthenticated.jsonl")),
         )
     }
 
-    fn with(cap: usize, authenticated: Mutex<Ring>, unauthenticated: Mutex<Ring>) -> Self {
+    /// Reads the saved entries, then saves each new one until `stop_saving`. Only the process
+    /// serving the management API saves, and it reads first, so it goes on from what the process
+    /// before it wrote.
+    pub fn start_saving(&self) {
+        for ring in [&self.rings.authenticated, &self.rings.unauthenticated] {
+            ring.lock_recover().start_saving(self.cap);
+        }
+    }
+
+    /// Closes the files so the process taking over the management API saves from here on.
+    pub fn stop_saving(&self) {
+        for ring in [&self.rings.authenticated, &self.rings.unauthenticated] {
+            ring.lock_recover().file = None;
+        }
+    }
+
+    fn with(cap: usize, authenticated: Option<PathBuf>, unauthenticated: Option<PathBuf>) -> Self {
         AuditLog {
             rings: Arc::new(Rings {
-                authenticated,
-                unauthenticated,
+                authenticated: Ring::new(authenticated),
+                unauthenticated: Ring::new(unauthenticated),
             }),
-            cap,
+            cap: cap.max(1),
         }
     }
 

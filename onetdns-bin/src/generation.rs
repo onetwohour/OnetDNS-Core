@@ -453,6 +453,7 @@ struct Slots {
 /// What the management API leaves to the listeners and to the running generation.
 struct Control {
     auth: Arc<onetdns_control::Auth>,
+    audit: onetdns_control::AuditLog,
     /// Served by the DoH listener when it shares the dashboard address.
     dashboard: doh::DashboardSlot,
     hot_apply: Arc<hot_apply::HotApplyDeps>,
@@ -733,6 +734,7 @@ impl Generation {
         let dashboard = doh::DashboardSlot::default();
         *self.slots.console_auth.lock_recover() = Some(state.auth.clone());
         let auth = state.auth.clone();
+        let audit = state.audit.clone();
         if !self.exclusive.deferred() {
             issue_setup_code(&auth, self.config_path.as_deref());
         }
@@ -748,6 +750,7 @@ impl Generation {
         self.start_raft(shared, hot_appliers.wait)?;
         Ok(Control {
             auth,
+            audit,
             dashboard,
             hot_apply: hot_appliers.handles,
         })
@@ -887,6 +890,7 @@ impl Generation {
     ) -> BoxResult<Running> {
         let Control {
             auth,
+            audit,
             dashboard,
             hot_apply,
         } = control;
@@ -902,6 +906,7 @@ impl Generation {
             recorder: parts.recorder.clone(),
             stats: parts.stats.clone(),
             auth: auth.clone(),
+            audit,
             jobs: shared.jobs.clone(),
             tls_slots: self.slots.tls.clone(),
             forward_stats: self.slots.forward_stats.clone(),

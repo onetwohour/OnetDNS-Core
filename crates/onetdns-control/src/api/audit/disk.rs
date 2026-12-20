@@ -60,12 +60,7 @@ impl AuditFile {
 
     fn write(&mut self, entry: &AuditEntry, cap: usize) -> io::Result<()> {
         if self.lines >= cap {
-            // The other process of a handoff may have rotated the file already; then the one at
-            // `path` is its new file, and this process carries on in it.
             self.file = None;
-            (self.lines, self.torn) = count(&self.path)?;
-        }
-        if self.lines >= cap {
             std::fs::rename(&self.path, previous(&self.path))?;
             (self.lines, self.torn) = (0, false);
         }
@@ -92,29 +87,6 @@ fn previous(path: &Path) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
     name.push(".1");
     PathBuf::from(name)
-}
-
-/// How many lines the file at `path` holds and whether its last one is torn, as `read` counts them.
-fn count(path: &Path) -> io::Result<(usize, bool)> {
-    let file = match File::open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok((0, false)),
-        Err(error) => return Err(error),
-    };
-    let mut reader = BufReader::new(file);
-    let (mut ends, mut last) = (0, None);
-    loop {
-        let chunk = reader.fill_buf()?;
-        let Some(&end) = chunk.last() else {
-            break;
-        };
-        ends += chunk.iter().filter(|&&byte| byte == b'\n').count();
-        last = Some(end);
-        let read = chunk.len();
-        reader.consume(read);
-    }
-    let torn = last.is_some_and(|byte| byte != b'\n');
-    Ok((ends + usize::from(torn), torn))
 }
 
 /// Adds the entries in `path` to `kept`, keeping the newest `cap`. Returns how many lines the file
@@ -222,16 +194,32 @@ mod tests {
         paths(&log.rings.authenticated)
     }
 
+    fn saving(dir: &Path, cap: usize) -> AuditLog {
+        let log = AuditLog::in_dir(dir, cap);
+        log.start_saving();
+        log
+    }
+
+    /// Each authenticated file, older first, as its lines run.
+    fn saved(dir: &Path) -> [Vec<String>; 2] {
+        let path = dir.join("audit.jsonl");
+        [previous(&path), path].map(|path| {
+            let mut kept = VecDeque::new();
+            read(&path, usize::MAX, &mut kept);
+            kept.into_iter().map(|entry| entry.path).collect()
+        })
+    }
+
     #[test]
     fn a_reopened_log_shows_the_entries_it_kept() {
         let dir = ScratchDir::new();
-        let log = AuditLog::open(&dir, 10);
+        let log = saving(&dir, 10);
         record(&log, "/v1/block");
         record_as(&log, None, "/v1/setup");
         record(&log, "/v1/allow");
         drop(log);
 
-        let log = AuditLog::open(&dir, 10);
+        let log = saving(&dir, 10);
         assert_eq!(authenticated(&log), ["/v1/block", "/v1/allow"]);
         assert_eq!(paths(&log.rings.unauthenticated), ["/v1/setup"]);
         let shown = log.json();
@@ -243,7 +231,7 @@ mod tests {
     /// Two files of `cap` lines each hold the last `cap` entries whenever there were that many.
     fn the_files_hold_what_the_ring_shows_and_no_more() {
         let dir = ScratchDir::new();
-        let log = AuditLog::open(&dir, 2);
+        let log = saving(&dir, 2);
         for name in ["/v1/a", "/v1/b", "/v1/c", "/v1/d", "/v1/e"] {
             record(&log, name);
         }
@@ -255,14 +243,14 @@ mod tests {
             .collect();
         files.sort();
         assert_eq!(files, ["audit.jsonl", "audit.jsonl.1"]);
-        assert_eq!(authenticated(&AuditLog::open(&dir, 2)), ["/v1/d", "/v1/e"]);
+        assert_eq!(authenticated(&saving(&dir, 2)), ["/v1/d", "/v1/e"]);
     }
 
     #[test]
     /// A crash during a write leaves part of a line; the entries around it still load.
     fn a_torn_line_loses_only_itself() {
         let dir = ScratchDir::new();
-        let log = AuditLog::open(&dir, 10);
+        let log = saving(&dir, 10);
         record(&log, "/v1/block");
         drop(log);
         let mut file = std::fs::OpenOptions::new()
@@ -272,42 +260,50 @@ mod tests {
         file.write_all(b"{\"ts_ms\":1,\"actor\":\"oper").unwrap();
         drop(file);
 
-        let log = AuditLog::open(&dir, 10);
+        let log = saving(&dir, 10);
         record(&log, "/v1/allow");
         drop(log);
+        assert_eq!(authenticated(&saving(&dir, 10)), ["/v1/block", "/v1/allow"]);
+    }
+
+    #[test]
+    /// A handoff that fails after the new process rotated the file. Each process reads the files
+    /// when it starts saving, so neither appends to a file the other moved away.
+    fn whoever_starts_saving_goes_on_from_what_the_other_saved() {
+        let dir = ScratchDir::new();
+        let old = saving(&dir, 3);
+        let new = AuditLog::in_dir(&dir, 3);
+        record(&old, "/v1/a1");
+        record(&old, "/v1/a2");
+        old.stop_saving();
+        new.start_saving();
+        assert_eq!(authenticated(&new), ["/v1/a1", "/v1/a2"]);
+        for name in ["/v1/b1", "/v1/b2", "/v1/b3"] {
+            record(&new, name);
+        }
+        new.stop_saving();
+        old.start_saving();
+        record(&old, "/v1/a3");
+        assert_eq!(authenticated(&old), ["/v1/b2", "/v1/b3", "/v1/a3"]);
         assert_eq!(
-            authenticated(&AuditLog::open(&dir, 10)),
-            ["/v1/block", "/v1/allow"]
+            saved(&dir),
+            [
+                vec!["/v1/a1", "/v1/a2", "/v1/b1"],
+                vec!["/v1/b2", "/v1/b3", "/v1/a3"]
+            ]
         );
     }
 
     #[test]
-    /// During a handoff both processes append to one file, and each counts only its own lines.
-    fn a_writer_does_not_rotate_away_what_the_other_already_rotated() {
+    fn a_log_that_is_not_saving_leaves_the_files_alone() {
         let dir = ScratchDir::new();
-        let old = AuditLog::open(&dir, 3);
-        let new = AuditLog::open(&dir, 3);
-        for name in ["/v1/a1", "/v1/a2", "/v1/a3"] {
-            record(&old, name);
-        }
-        record(&new, "/v1/b1");
-        // Rotates; the new process's handle follows the file to `audit.jsonl.1`.
-        record(&old, "/v1/a4");
-        for name in ["/v1/b2", "/v1/b3", "/v1/b4"] {
-            record(&new, name);
-        }
-        drop((old, new));
-
-        let path = dir.join("audit.jsonl");
-        let mut kept = VecDeque::new();
-        read(&previous(&path), 10, &mut kept);
-        read(&path, 10, &mut kept);
-        let mut saved: Vec<&str> = kept.iter().map(|entry| entry.path.as_str()).collect();
-        saved.sort_unstable();
-        assert_eq!(
-            saved,
-            ["/v1/a1", "/v1/a2", "/v1/a3", "/v1/a4", "/v1/b1", "/v1/b2", "/v1/b3", "/v1/b4"]
-        );
+        let log = AuditLog::in_dir(&dir, 3);
+        record(&log, "/v1/before");
+        log.start_saving();
+        record(&log, "/v1/saved");
+        log.stop_saving();
+        record(&log, "/v1/after");
+        assert_eq!(saved(&dir), [vec![], vec!["/v1/saved"]]);
     }
 
     #[test]

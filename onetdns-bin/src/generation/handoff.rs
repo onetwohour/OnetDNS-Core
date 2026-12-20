@@ -417,6 +417,7 @@ pub(crate) struct Handoff {
     pub(crate) recorder: Recorder,
     pub(crate) stats: Stats,
     pub(crate) auth: Arc<onetdns_control::Auth>,
+    pub(crate) audit: onetdns_control::AuditLog,
     pub(crate) jobs: Arc<crate::control_api::JobRegistry>,
     pub(crate) tls_slots: Arc<Mutex<Option<Arc<TlsSlots>>>>,
     pub(crate) forward_stats: Arc<Mutex<Option<onetdns_forward::ForwardStats>>>,
@@ -588,7 +589,8 @@ impl Handoff {
     }
 
     /// Exports the statistics, which counts everything still queued, then stops saving them, which
-    /// writes that last state. Saving resumes with the exclusive part if the handoff fails.
+    /// writes that last state, and the audit log. Saving resumes with the exclusive part if the
+    /// handoff fails.
     fn carry_out(&self) -> Carried {
         let upstreams = self.forward_stats.lock_recover().as_ref().map(|forward| {
             crate::resolver::upstream::stats::upstream_stats_json(&forward.snapshot())
@@ -611,6 +613,7 @@ impl Handoff {
         if let Err(error) = self.stats.reconfigure_persist(PersistOpts::default()) {
             onetdns_core::warn!(event = "handoff.stats_not_saved", %error, "Could not save the last statistics and query log before handing them over");
         }
+        self.audit.stop_saving();
         carried
     }
 

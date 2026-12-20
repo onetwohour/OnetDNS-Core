@@ -35,7 +35,7 @@ fn reuse_control_listener(
 fn audit_log(config_path: Option<&Path>) -> onetdns_control::AuditLog {
     const ENTRIES: usize = 1000;
     match config_path.and_then(Path::parent) {
-        Some(dir) => onetdns_control::AuditLog::open(dir, ENTRIES),
+        Some(dir) => onetdns_control::AuditLog::in_dir(dir, ENTRIES),
         None => onetdns_control::AuditLog::new(ENTRIES),
     }
 }
@@ -95,6 +95,8 @@ impl ServeShared {
         let https_slot = self.control_https_listener.clone();
         let generation = CONTROL_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Arc::new(move |next: &Config| -> Result<(), String> {
+            // Before any request adds an entry, so the new ones go after the saved ones.
+            state.audit.start_saving();
             match next.control_listen {
                 None => close_control_listener(&jobs, &http_slot, ControlListener::Http),
                 Some(addr) => {
