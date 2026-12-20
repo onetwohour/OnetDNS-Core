@@ -16,7 +16,7 @@ const BIN_REQUIRED: &[&str] = &[
     "state.audit.start_saving();",
     "self.audit.stop_saving();",
     "event = \"stats.channel_reused\"",
-    "desired_config_json(self.config_path.as_deref(), &self.runtime_cfg.load())",
+    "saved_config(self.config_path.as_deref(), &self.runtime_cfg.load())",
     "self.runtime_cfg.load().effective_json()",
     "config_status_json(file, &self.runtime_cfg.load(), &self.start_failure)",
     r#"\"effective_changed\":[{}]"#,
@@ -193,8 +193,8 @@ fn every_control_plane_safeguard_is_present() {
 fn an_invalid_desired_file_is_reported_rather_than_replaced() {
     let source = bin_source();
     let start = source
-        .find("fn desired_config_json(")
-        .expect("desired_config_json 을 찾지 못했습니다");
+        .find("fn saved_config(")
+        .expect("saved_config 를 찾지 못했습니다");
     let end = source[start..]
         .find("fn config_status_json(")
         .map(|offset| start + offset)
