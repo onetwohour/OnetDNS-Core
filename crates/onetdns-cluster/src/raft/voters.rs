@@ -1,7 +1,7 @@
-//! The voters: this node and its peers. Each node's config lists them, outside the log, so a node
-//! refuses to start with voters more than one node away from those it last started with. Any
-//! majority of one set then overlaps any majority of the other, and one term cannot elect two
-//! leaders.
+//! The voters: this node and its peers. Each node's config lists them, outside the log, and a node
+//! refuses to start with voters more than one node away from those it last started with. Old and
+//! new majorities overlap only if every node takes the same change before the next one. No node can
+//! check that, so configs that disagree can still elect two leaders in one term.
 
 use super::{NodeId, RaftNode};
 
