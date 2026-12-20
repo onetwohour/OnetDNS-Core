@@ -711,7 +711,7 @@ Per-client policies, and the path tokens that tell DoH clients apart.
 | Method | Path | Access | Summary |
 |---|---|---|---|
 | GET | `/v1/clients` | read-only | Per-client policies |
-| POST | `/v1/clients` | admin | Add a client policy (admin only): ordinary block and allow policies apply without dropping connections; a dedicated upstream DNS server or a new MAC match restarts the DNS service |
+| POST | `/v1/clients` | admin | Add a client policy (admin only): ordinary block and allow policies apply without dropping connections; a client with its own upstream DNS servers restarts the DNS service |
 | PATCH | `/v1/clients` | admin | Turn filtering on or off for a client (admin only) |
 | DELETE | `/v1/clients` | admin | Delete a client policy (admin only) |
 | POST | `/v1/clients/tokens` | admin | Issue a path token to a client (admin only). A DoH or DoH3 client that puts the token after the DoH path, as in /dns-query/{token}, is that client. The token is returned only once, in this response; the client entry lists only `id`, the identity of the token, in its client_ids |
