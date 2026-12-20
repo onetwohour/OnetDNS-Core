@@ -397,8 +397,6 @@ I18N.en = {
   "권한": "Access",
   "상태": "Status",
   "기록된 관리 작업이 없습니다.": "No administrative activity has been recorded.",
-  "인증 실패 기록": "Authentication failures",
-  "기록된 인증 실패가 없습니다.": "No authentication failures have been recorded.",
   "아직 집계된 질의가 없습니다.": "No queries have been counted yet.",
   "변경 항목": "Changed settings",
   "요청 항목": "Request fields",
