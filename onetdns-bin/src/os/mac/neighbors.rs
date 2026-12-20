@@ -235,7 +235,7 @@ mod system {
         let socket = open()?;
         // A dump that outlasts the time between reads is stuck; giving up lets the cache stop.
         let timeout = libc::timeval {
-            tv_sec: super::super::REFRESH_SECS as libc::time_t,
+            tv_sec: super::super::REFRESH_SECS as _,
             tv_usec: 0,
         };
         // SAFETY: optval points to a timeval that lives for the call, and its size goes with it.
