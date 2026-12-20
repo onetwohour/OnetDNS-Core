@@ -3,7 +3,7 @@
 use onetdns_core::{json, MutexExt};
 
 use super::admission::SharedTcp;
-use super::audit::{audit_identity, bearer_actor};
+use super::audit::{audit_identity, bearer_actor, login_actor};
 use super::auth::{Refusal, Role, SESSION_ABSOLUTE_TTL_MS};
 use super::caller::Caller;
 use super::http::{session_cookie_header, write_simple};
@@ -257,7 +257,7 @@ pub(super) fn handle_login(
                 None,
                 "{\"ok\":false,\"error\":\"Incorrect username or password\"}".to_string(),
             ));
-            let actor = audit_identity(&user, "anonymous");
+            let actor = login_actor(&st.auth, &user);
             st.audit.record_actor(
                 None,
                 &actor,

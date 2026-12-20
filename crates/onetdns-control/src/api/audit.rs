@@ -41,6 +41,18 @@ pub(super) fn bearer_actor(token: &str) -> String {
     credential_fingerprint("token", &[token])
 }
 
+/// A name that is not an account may be a password typed into the wrong field, so the log keeps
+/// only its keyed fingerprint.
+pub(super) fn login_actor(auth: &Auth, name: &str) -> String {
+    if name.trim().is_empty() {
+        "anonymous".to_string()
+    } else if auth.is_account(name) {
+        audit_identity(name, "anonymous")
+    } else {
+        credential_fingerprint("name", &[name])
+    }
+}
+
 pub(super) fn audit_actor(auth: &Auth, bearer: &str, session: &str) -> String {
     if !bearer.is_empty() {
         return if auth.role_for(bearer).is_some() {
@@ -347,6 +359,28 @@ impl Default for AuditLog {
 mod tests {
     use super::*;
     use crate::api::testing::{call, test_state};
+
+    #[test]
+    fn a_failed_login_keeps_only_the_fingerprint_of_a_name_that_is_not_an_account() {
+        let auth = Auth::new(vec![], vec![]).with_users(vec![crate::api::auth::UserCred {
+            name: "alice".into(),
+            hash: "unused".into(),
+            role: Role::Admin,
+        }]);
+        assert_eq!(login_actor(&auth, "alice"), "alice");
+        assert_eq!(login_actor(&auth, " "), "anonymous");
+        let typed = "correct horse battery staple";
+        let actor = login_actor(&auth, typed);
+        assert!(
+            actor.starts_with("name-") && !actor.contains("horse"),
+            "{actor}"
+        );
+        assert_eq!(
+            actor,
+            login_actor(&auth, typed),
+            "같은 이름은 같은 지문으로 묶여야 합니다"
+        );
+    }
 
     #[test]
     /// Values can hold secrets.

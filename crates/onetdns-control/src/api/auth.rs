@@ -341,6 +341,13 @@ impl Auth {
         !self.users.lock_recover().is_empty()
     }
 
+    pub(super) fn is_account(&self, name: &str) -> bool {
+        self.users
+            .lock_recover()
+            .iter()
+            .any(|user| user.name == name)
+    }
+
     /// Reaching the dashboard does not mean being allowed to edit the config file: anyone can
     /// reach a public origin, and on a shared machine other users' programs reach loopback too. So
     /// the first account needs a code that only someone who can read the file next to the config
