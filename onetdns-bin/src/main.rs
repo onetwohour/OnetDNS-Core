@@ -49,7 +49,7 @@ use error::BoxResult;
 use generation::serve_directly;
 use tls_material::gen_cert;
 
-#[cfg(all(target_os = "linux", target_env = "musl"))]
+#[cfg(all(target_os = "linux", target_env = "musl", not(test)))]
 #[global_allocator]
 /// Per-thread caching allocator. The default allocator of static builds contends as threads grow,
 /// and query handling makes many short allocations per thread, so contention becomes latency.

@@ -1225,6 +1225,6 @@ pub(crate) fn warn_advisories(advisories: Vec<String>) {
 }
 
 #[cfg(test)]
-mod testing;
+pub(crate) mod testing;
 #[cfg(test)]
 mod tests;

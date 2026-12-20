@@ -1,4 +1,4 @@
-//! A generation serving in its own thread, for tests.
+//! A generation serving in its own thread, and the query handler a generation builds, for tests.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -7,7 +7,7 @@ use std::thread::JoinHandle;
 
 use onetdns_config::Config;
 
-use super::{serve, ServeShared, StartFile};
+use super::{serve, Generation, Parts, ServeShared, StartFile};
 use crate::error::BoxResult;
 
 /// Dropping it stops the generation and waits for it, so its files are closed even when an
@@ -104,5 +104,37 @@ impl Drop for Running {
             let _ = thread.join();
         }
         self.shared.control_jobs.retire_all();
+    }
+}
+
+/// The query handler a generation builds from its config, without the listeners and the management
+/// API. Dropping it stops the threads its parts started.
+pub(crate) struct QueryHandler {
+    server: Arc<crate::native::NativeServer>,
+    _parts: Parts,
+    _generation: Generation,
+    _shared: ServeShared,
+}
+
+impl QueryHandler {
+    pub(crate) fn build(cfg: Config) -> Self {
+        let shared = ServeShared::default();
+        let mut generation = Generation::new(cfg, None, None, &shared, None);
+        let parts = generation
+            .start_parts(&shared)
+            .expect("the parts of the generation start");
+        let server = generation
+            .start_native(&parts)
+            .expect("the query handler builds");
+        Self {
+            server,
+            _parts: parts,
+            _generation: generation,
+            _shared: shared,
+        }
+    }
+
+    pub(crate) fn server(&self) -> &crate::native::NativeServer {
+        &self.server
     }
 }

@@ -164,7 +164,7 @@ fn single_worker<H: Handler>(
 /// Packets with the response bit set are dropped at once, or two servers could answer each other's
 /// responses forever. Each packet runs inside a fault isolation boundary, so a panic from crafted
 /// input does not kill the worker. Returns true when `writer` holds a response to send.
-fn process_datagram<H: Handler>(
+pub fn process_datagram<H: Handler>(
     handler: &H,
     packet: &[u8],
     src: std::net::SocketAddr,

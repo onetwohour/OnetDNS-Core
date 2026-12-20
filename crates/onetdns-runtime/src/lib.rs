@@ -11,6 +11,7 @@ mod tcp;
 mod udp;
 
 pub use udp::encode_limited;
+pub use udp::process_datagram;
 pub use udp::recv_batch_counters;
 pub use udp::Datagram;
 pub use udp::MAX_UDP_REQUEST;

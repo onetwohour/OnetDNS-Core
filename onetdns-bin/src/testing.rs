@@ -1,5 +1,7 @@
 //! Sockets, servers, and DNS clients that the tests of several modules share.
 
+pub(crate) mod allocations;
+
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
