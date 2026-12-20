@@ -228,6 +228,16 @@ jobs:
           fi
           ls -l dist
 
+      - name: Write the SBOM
+        shell: bash
+        run: |
+          set -euo pipefail
+          python=python3
+          exe=
+          if [ "$RUNNER_OS" = Windows ]; then python=python; exe=.exe; fi
+          name="OnetDNS-$VERSION-$TARGET"
+          "$python" tools/sbom.py "$TARGET" "dist/$name$exe" "dist/$name.cdx.json"
+
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.target }}
@@ -278,10 +288,11 @@ jobs:
           prefix="OnetDNS-$VERSION-"
           printf 'format = %s\nproduct = "OnetDNS"\nversion = "%s"\n' "$UPDATE_CONTRACT" "$VERSION" > "$manifest"
           archives=("$prefix"*.tar.gz "$prefix"*.zip)
+          sboms=("$prefix"*.cdx.json)
           executables=0
           for file in "$prefix"*; do
             case "$file" in
-              *.tar.gz | *.zip) continue ;;
+              *.tar.gz | *.zip | *.cdx.json) continue ;;
             esac
             target=${file#"$prefix"}
             target=${target%.exe}
@@ -299,8 +310,8 @@ jobs:
               "$target" "$file" "$(stat -c %s "$file")" "$(sha256sum "$file" | cut -d ' ' -f 1)" >> "$manifest"
             executables=$((executables + 1))
           done
-          if [ "$executables" -eq 0 ] || [ "$executables" -ne "${#archives[@]}" ]; then
-            echo "::error::Found $executables executables for ${#archives[@]} archives. Every target must publish both."
+          if [ "$executables" -eq 0 ] || [ "$executables" -ne "${#archives[@]}" ] || [ "$executables" -ne "${#sboms[@]}" ]; then
+            echo "::error::Found $executables executables, ${#archives[@]} archives and ${#sboms[@]} SBOMs. Every target must publish all three."
             exit 1
           fi
           cat "$manifest"
@@ -412,6 +423,8 @@ jobs:
           ```sh
           sha256sum -c SHA256SUMS --ignore-missing
           ```
+
+          `OnetDNS-@VERSION@-<target>.cdx.json` is the CycloneDX SBOM of that target's executable.
 
           EOF
           args=(--repo "$GITHUB_REPOSITORY" --verify-tag --title "OnetDNS $VERSION" --notes-file "$notes" --generate-notes)
