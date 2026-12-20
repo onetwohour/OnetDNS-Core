@@ -243,6 +243,8 @@ pub(crate) fn build(deps: ControlDeps) -> onetdns_control::Controls {
         client_add: bind!(deps.client_add(body: &str, apply: FilterApply)),
         client_remove: bind!(deps.client_remove(name: &str, apply: FilterApply)),
         client_update: bind!(deps.client_update(body: &str, apply: FilterApply)),
+        client_token_issue: bind!(deps.client_token_issue(name: &str, apply: FilterApply)),
+        client_token_revoke: bind!(deps.client_token_revoke(id: &str, apply: FilterApply)),
         password_change: bind!(deps.password_change(name: &str, hash: &str)),
         user_create: bind!(deps.user_create(name: &str, hash: &str)),
         upstream_add: bind!(deps.upstream_add(entry: &str)),

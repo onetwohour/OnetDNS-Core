@@ -19,6 +19,11 @@ use crate::api::serve::{ConnectionEnd, CONTROL_READ_TIMEOUT_SECS};
 use crate::api::AppState;
 use crate::metrics::{channel, PersistOpts, RecorderOpts};
 
+/// The path token the fake issues to `kid`, and its identity.
+pub(super) const ISSUED_TOKEN: &str = "000102030405060708090a0b0c0d0e0f";
+pub(super) const ISSUED_ID: &str =
+    "token:be45cb2605bf36bebde684841a28f0fd43c69850a3dce5fedba69928ee3a8991";
+
 pub(super) fn handle_conn(stream: TcpStream, st: &AppState) -> std::io::Result<()> {
     handle_conn_until(stream, st, &ConnectionEnd::default())
 }
@@ -358,6 +363,22 @@ pub(super) fn test_state(admin: &str, readonly: &str) -> AppState {
             }
         }),
         client_update: Box::new(|_, _| Ok("{\"updated\":true}".to_string())),
+        client_token_issue: Box::new(|name, _| {
+            if name == "kid" {
+                Ok(format!(
+                    "{{\"created\":true,\"name\":\"kid\",\"token\":\"{ISSUED_TOKEN}\",\"id\":\"{ISSUED_ID}\"}}"
+                ))
+            } else {
+                Err("클라이언트를 찾을 수 없습니다".to_string())
+            }
+        }),
+        client_token_revoke: Box::new(|id, _| {
+            if id == ISSUED_ID {
+                Ok("{\"removed\":1}".to_string())
+            } else {
+                Err("이 토큰을 나열한 클라이언트가 없습니다".to_string())
+            }
+        }),
         password_change: Box::new(|_, _| Ok("{\"changed\":true}".to_string())),
         user_create: Box::new(|_, _| Ok("{\"created\":true}".to_string())),
         upstream_add: Box::new(|u| {

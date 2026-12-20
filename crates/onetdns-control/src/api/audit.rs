@@ -67,12 +67,25 @@ pub(super) fn audit_actor(auth: &Auth, bearer: &str, session: &str) -> String {
     }
 }
 
-/// The body may hold passwords or tokens, so it is filtered, not logged as is.
-fn audit_request_detail(method: &str, path: &str, body: &str) -> String {
-    if method == "GET" || body.trim().is_empty() {
+/// The body may hold passwords or tokens, so it is filtered, not logged as is. `id` names what the
+/// request acted on: the one its body gives, else the one its answer gives what it created. No
+/// endpoint puts a secret in an `id`, even beside one, as an answer with a new token does.
+fn audit_request_detail(method: &str, path: &str, body: &str, answer: &[u8]) -> String {
+    if method == "GET" {
         return String::new();
     }
+    let mut parts = body_detail(method, path, body);
+    if !parts.iter().any(|part| part.starts_with("id=")) {
+        parts.extend(answer_id(answer).map(|id| format!("id={id}")));
+    }
+    parts.join(" ")
+}
+
+fn body_detail(method: &str, path: &str, body: &str) -> Vec<String> {
     let mut parts = Vec::new();
+    if body.trim().is_empty() {
+        return parts;
+    }
     if let Ok(json::Json::Obj(fields)) = json::parse(body) {
         let mut keys: Vec<&str> = fields.iter().map(|(key, _)| key.as_str()).collect();
         keys.sort_unstable();
@@ -91,21 +104,14 @@ fn audit_request_detail(method: &str, path: &str, body: &str) -> String {
         // Values are logged only for these keys; any other may hold a secret.
         const SAFE_TARGETS: [&str; 7] = ["name", "id", "service", "kind", "mac", "adapter", "port"];
         for target in SAFE_TARGETS {
-            let Some(value) = fields
+            let Some(text) = fields
                 .iter()
                 .find(|(key, _)| key == target)
-                .map(|(_, value)| value)
+                .and_then(|(_, value)| logged_value(value))
             else {
                 continue;
             };
-            let text = match value {
-                json::Json::Str(value) => value.clone(),
-                json::Json::Num(value) => value.to_string(),
-                json::Json::Bool(value) => value.to_string(),
-                _ => continue,
-            };
-            let shortened: String = text.chars().take(160).collect();
-            parts.push(format!("{target}={shortened}"));
+            parts.push(format!("{target}={text}"));
         }
     } else {
         parts.push(format!("body_bytes={}", body.len()));
@@ -113,7 +119,23 @@ fn audit_request_detail(method: &str, path: &str, body: &str) -> String {
     if path.starts_with("/v1/config") && parts.is_empty() {
         parts.push(format!("body_bytes={}", body.len()));
     }
-    parts.join(" ")
+    parts
+}
+
+fn answer_id(answer: &[u8]) -> Option<String> {
+    let answer = json::parse(std::str::from_utf8(answer).ok()?).ok()?;
+    logged_value(answer.get("id")?)
+}
+
+/// None unless a scalar.
+fn logged_value(value: &json::Json) -> Option<String> {
+    let text = match value {
+        json::Json::Str(value) => value.clone(),
+        json::Json::Num(value) => value.to_string(),
+        json::Json::Bool(value) => value.to_string(),
+        _ => return None,
+    };
+    Some(text.chars().take(160).collect())
 }
 
 fn role_name(role: Option<Role>) -> &'static str {
@@ -251,8 +273,13 @@ impl AuditLog {
         );
     }
 
-    pub(super) fn record_request_actor(&self, context: AuditContext<'_>, body: &str) {
-        let detail = audit_request_detail(context.method, context.path, body);
+    pub(super) fn record_request_actor(
+        &self,
+        context: AuditContext<'_>,
+        body: &str,
+        answer: &[u8],
+    ) {
+        let detail = audit_request_detail(context.method, context.path, body, answer);
         self.record_detail(context, detail);
     }
 
@@ -358,7 +385,7 @@ impl Default for AuditLog {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::testing::{call, test_state};
+    use crate::api::testing::{call, test_state, ISSUED_ID, ISSUED_TOKEN};
 
     #[test]
     fn a_failed_login_keeps_only_the_fingerprint_of_a_name_that_is_not_an_account() {
@@ -389,6 +416,7 @@ mod tests {
             "POST",
             "/v1/config/set",
             r#"{"password":"do-not-log","safe_search":true,"port":53,"url":"https://user:secret@example.test/path?token=hidden"}"#,
+            b"",
         );
         assert!(detail.contains("changed_keys=password,port,safe_search,url"));
         assert!(detail.contains("port=53"));
@@ -401,16 +429,50 @@ mod tests {
     #[test]
     /// Recording a connection test or validation as changed keys would read as a config change.
     fn audit_detail_labels_diagnostic_request_fields_separately() {
-        let detail = audit_request_detail("POST", "/v1/upstreams/test", r#"{"addr":"1.1.1.1"}"#);
+        let body = r#"{"addr":"1.1.1.1"}"#;
+        let detail = audit_request_detail("POST", "/v1/upstreams/test", body, b"");
         assert_eq!(detail, "request_keys=addr");
-        let detail = audit_request_detail("POST", "/v1/upstreams", r#"{"addr":"1.1.1.1"}"#);
+        let detail = audit_request_detail("POST", "/v1/upstreams", body, b"");
         assert_eq!(detail, "changed_keys=addr");
     }
 
     #[test]
     fn audit_detail_reports_non_json_body_size() {
-        let detail = audit_request_detail("POST", "/v1/config/apply", "mode = \"public\"");
+        let detail = audit_request_detail("POST", "/v1/config/apply", "mode = \"public\"", b"");
         assert!(detail.starts_with("body_bytes="));
+    }
+
+    #[test]
+    /// An answer that carries a new token names it by an `id` beside it.
+    fn audit_detail_names_what_a_change_created_by_its_id_and_never_by_its_secret() {
+        let st = test_state("adm", "ro");
+        call(
+            &st,
+            "POST",
+            "/v1/clients/tokens",
+            "adm",
+            r#"{"name":"kid"}"#,
+        );
+        let (_, audit) = call(&st, "GET", "/v1/audit", "adm", "");
+        assert!(
+            audit.contains(&format!("changed_keys=name name=kid id={ISSUED_ID}")),
+            "{audit}"
+        );
+        assert!(!audit.contains(ISSUED_TOKEN), "{audit}");
+
+        let named = r#"{"id":"token-1"}"#;
+        assert_eq!(
+            audit_request_detail("DELETE", "/v1/tokens", named, br#"{"id":"token-2"}"#),
+            "changed_keys=id id=token-1",
+            "요청이 가리킨 id 가 응답의 id 보다 앞서야 합니다"
+        );
+        let profile = audit_request_detail(
+            "POST",
+            "/v1/client-setup/apple-profile",
+            r#"{"protocol":"doh"}"#,
+            &[0x30, 0x82, 0x01],
+        );
+        assert_eq!(profile, "request_keys=protocol");
     }
 
     fn shown(log: &AuditLog, list: &str) -> Vec<(String, u64)> {

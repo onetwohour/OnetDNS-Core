@@ -21,7 +21,10 @@ pub struct TokenIdentity([u8; IDENTITY_LEN]);
 impl TokenIdentity {
     /// None unless `token` is 32 hex digits, in either case.
     pub fn of(token: &str) -> Option<Self> {
-        let token = crate::from_hex_array::<TOKEN_BYTES>(token)?;
+        crate::from_hex_array::<TOKEN_BYTES>(token).map(|token| Self::of_bytes(&token))
+    }
+
+    fn of_bytes(token: &[u8; TOKEN_BYTES]) -> Self {
         let mut text = [0u8; IDENTITY_LEN];
         let (prefix, hex) = text.split_at_mut(TOKEN_PREFIX.len());
         prefix.copy_from_slice(TOKEN_PREFIX.as_bytes());
@@ -32,11 +35,11 @@ impl TokenIdentity {
             pair[0] = DIGITS[usize::from(byte >> 4)];
             pair[1] = DIGITS[usize::from(byte & 0x0f)];
         }
-        Some(Self(text))
+        Self(text)
     }
 
     pub fn as_str(&self) -> &str {
-        // SAFETY: `of` writes only the ASCII prefix and hex digits.
+        // SAFETY: `of_bytes` writes only the ASCII prefix and hex digits.
         unsafe { std::str::from_utf8_unchecked(&self.0) }
     }
 }
@@ -45,6 +48,13 @@ impl fmt::Debug for TokenIdentity {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Debug::fmt(self.as_str(), f)
     }
+}
+
+/// A new token from the OS random source, and the identity a client entry lists it by. The server
+/// keeps only the identity, so the token can be shown once.
+pub fn new_token() -> std::io::Result<(String, TokenIdentity)> {
+    let token = crate::rng::try_random_array::<TOKEN_BYTES>()?;
+    Ok((crate::to_hex(&token), TokenIdentity::of_bytes(&token)))
 }
 
 /// Whether `id`, spelled as `canonical_client_id` spells it, is a token's identity.
@@ -79,6 +89,14 @@ mod tests {
             identity.as_str(),
             "설정에 적힌 신원과 문자열로 비교하므로 이미 정규 표기여야 합니다"
         );
+    }
+
+    #[test]
+    fn a_new_token_is_listed_by_the_identity_it_comes_with() {
+        let (token, identity) = new_token().unwrap();
+        assert_eq!(TokenIdentity::of(&token), Some(identity));
+        assert_eq!(token, token.to_ascii_lowercase());
+        assert_ne!(new_token().unwrap().0, token, "토큰마다 새 난수여야 합니다");
     }
 
     #[test]

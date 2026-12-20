@@ -357,6 +357,7 @@ fn snapshot_tables_reject_duplicate_keys() {
 #[test]
 fn cluster_follower_rejects_only_shared_config_writes() {
     assert!(cluster_follower_must_reject("/v1/block", ""));
+    assert!(cluster_follower_must_reject("/v1/clients/tokens", ""));
     assert!(cluster_follower_must_reject(
         "/v1/config/set",
         r#"{"listen":["127.0.0.1:53"],"cache_size":1}"#

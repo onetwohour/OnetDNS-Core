@@ -469,6 +469,7 @@ fn cluster_follower_must_reject(path: &str, body: &str) -> bool {
         | "/v1/filter/rules"
         | "/v1/filter/subscriptions"
         | "/v1/clients"
+        | "/v1/clients/tokens"
         | "/v1/upstreams"
         | "/v1/config/rollback" => true,
         "/v1/config/set" => match onetdns_core::json::parse(body) {

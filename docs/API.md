@@ -44,8 +44,8 @@ A request without valid credentials gets 401, and a read-only caller gets 403 fr
 - Responses are JSON unless an endpoint lists otherwise. Most endpoints reject a request with a 4xx status and `{"error":"..."}`. Authentication and access failures (401, 403) come back as plain text.
 - Later releases may add fields to a response and new values to a field such as `status`. Ignore the ones you do not know.
 - While the server applies new settings, requests that change anything get 503. Retry once `/readyz` returns 200.
-- Every request that changes something, and every authentication or access failure, goes to the audit log (`GET /v1/audit`). Requests that fail to authenticate are kept apart in `unauthenticated`, so however many there are, they cannot push out `entries`. With a configuration file, the log is also kept in `audit.jsonl` and `audit-unauthenticated.jsonl` beside it, so it survives restarts and updates.
-- A change that rebuilds the filter answers after the rebuild, and a failed rebuild undoes it. Send `Prefer: respond-async` to get the answer once the change is saved; the filter catches up in the background, and `GET /v1/filter/apply` reports when it has. If that rebuild fails, the change stays saved and the previous filter keeps running. The header applies to `POST /v1/services`, `POST /v1/config/set`, `POST` and `DELETE /v1/rewrites`, `PATCH` and `DELETE /v1/filter/subscriptions`, `POST /v1/filter/subscriptions/refresh`, `POST` and `DELETE /v1/filter/rules`, and `POST`, `PATCH`, and `DELETE /v1/clients`. A `/v1/config/set` that changes `blocklists` or `allowlists` still waits, because only a rebuild can check those files.
+- Every request that changes something, and every authentication or access failure, goes to the audit log (`GET /v1/audit`). An entry lists the fields a change sent but keeps only values that cannot be secret, such as `name` and `id`; a change that creates something, such as a token, is logged with the `id` from its answer, never the token. Requests that fail to authenticate are kept apart in `unauthenticated`, so however many there are, they cannot push out `entries`. With a configuration file, the log is also kept in `audit.jsonl` and `audit-unauthenticated.jsonl` beside it, so it survives restarts and updates.
+- A change that rebuilds the filter answers after the rebuild, and a failed rebuild undoes it. Send `Prefer: respond-async` to get the answer once the change is saved; the filter catches up in the background, and `GET /v1/filter/apply` reports when it has. If that rebuild fails, the change stays saved and the previous filter keeps running. The header applies to `POST /v1/services`, `POST /v1/config/set`, `POST` and `DELETE /v1/rewrites`, `PATCH` and `DELETE /v1/filter/subscriptions`, `POST /v1/filter/subscriptions/refresh`, `POST` and `DELETE /v1/filter/rules`, `POST`, `PATCH`, and `DELETE /v1/clients`, and `POST` and `DELETE /v1/clients/tokens`. A `/v1/config/set` that changes `blocklists` or `allowlists` still waits, because only a rebuild can check those files.
 
 ## Jobs
 
@@ -706,7 +706,7 @@ Request body (`application/json`):
 
 ### Clients
 
-Per-client policies.
+Per-client policies, and the path tokens that tell DoH clients apart.
 
 | Method | Path | Access | Summary |
 |---|---|---|---|
@@ -714,6 +714,8 @@ Per-client policies.
 | POST | `/v1/clients` | admin | Add a client policy (admin only): ordinary block and allow policies apply without dropping connections; a dedicated upstream DNS server or a new MAC match restarts the DNS service |
 | PATCH | `/v1/clients` | admin | Turn filtering on or off for a client (admin only) |
 | DELETE | `/v1/clients` | admin | Delete a client policy (admin only) |
+| POST | `/v1/clients/tokens` | admin | Issue a path token to a client (admin only). A DoH or DoH3 client that puts the token after the DoH path, as in /dns-query/{token}, is that client. The token is returned only once, in this response; the client entry lists only `id`, the identity of the token, in its client_ids |
+| DELETE | `/v1/clients/tokens` | admin | Revoke a path token (admin only): its identity leaves every client entry, so the server refuses the token |
 
 #### `GET /v1/clients`
 
@@ -768,6 +770,32 @@ Request body (`application/json`):
 |---|---|
 | 200 | `{removed,reloading}` |
 | 400 | `{error}` |
+
+#### `POST /v1/clients/tokens`
+
+Request body (`application/json`):
+
+| Field | Type | Required |
+|---|---|---|
+| `name` | string | yes |
+
+| Status | Response |
+|---|---|
+| 200 | `{created,name,token,id,reloading}` |
+| 400 | `{error}` |
+
+#### `DELETE /v1/clients/tokens`
+
+Request body (`application/json`):
+
+| Field | Type | Required |
+|---|---|---|
+| `id` | string | yes |
+
+| Status | Response |
+|---|---|
+| 200 | `{removed,reloading}` |
+| 404 | `{error}` |
 
 ### Resolution
 

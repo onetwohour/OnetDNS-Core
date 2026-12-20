@@ -696,37 +696,100 @@ pub(crate) fn remove_client_block(text: &str, name: &str) -> Option<String> {
     Some(splice_config_edits(text, edits))
 }
 
-fn client_to_toml(client: &onetdns_config::ClientConfig) -> String {
-    let mut out = String::from("\n[[clients]]\n");
-    out.push_str(&format!("name = {}\n", toml_quote(&client.name)));
-    let ids: Vec<String> = client.ids.iter().map(ToString::to_string).collect();
-    for (key, values) in [
-        ("ids", ids),
-        ("client_ids", client.client_ids.clone()),
-        ("mac", client.mac.clone()),
-        ("tags", client.tags.clone()),
-        ("block", client.block.clone()),
-        ("allow", client.allow.clone()),
-        ("blocked_services", client.blocked_services.clone()),
-        ("upstreams", client.upstreams.clone()),
-    ] {
-        if !values.is_empty() {
-            out.push_str(&format!("{key} = {}\n", toml_string_array(&values)));
+/// One table of a `[[root]]` array, as the text writes it.
+struct ArrayTable<'a> {
+    entries: &'a [TomlEntry],
+    header: usize,
+}
+
+impl ArrayTable<'_> {
+    /// A table's keys follow its header up to the next one.
+    fn assigned(&self, wanted: &str) -> Option<(usize, usize, &onetdns_config::toml::Value)> {
+        self.entries[self.header + 1..]
+            .iter()
+            .map_while(|entry| match entry {
+                TomlEntry::Assign {
+                    key,
+                    start,
+                    end,
+                    value,
+                    ..
+                } => Some((key, *start, *end, value)),
+                TomlEntry::Header { .. } => None,
+            })
+            .find(|(key, ..)| *key == wanted)
+            .map(|(_, start, end, value)| (start, end, value))
+    }
+
+    fn is_named(&self, name: &str) -> bool {
+        self.assigned("name")
+            .is_some_and(|(_, _, value)| value.as_str() == Some(name))
+    }
+
+    /// Empty when the key is absent.
+    fn strings(&self, key: &str) -> Vec<&str> {
+        self.assigned(key)
+            .and_then(|(_, _, value)| value.as_array())
+            .map(|values| values.iter().filter_map(|value| value.as_str()).collect())
+            .unwrap_or_default()
+    }
+}
+
+/// Sets (`Some`, the TOML text of the value) or removes (`None`) keys of `[[root]]` tables in
+/// place, so their comments stay and so does their order, which decides the client entry a client
+/// matches first. `edit` sees each table and returns its edits. Returns the new text and how many
+/// tables `edit` changed.
+fn edit_array_tables(
+    text: &str,
+    root: &str,
+    mut edit: impl FnMut(&ArrayTable<'_>) -> Vec<(&'static str, Option<String>)>,
+) -> Result<(String, usize), String> {
+    let entries = onetdns_config::toml::top_entries(text)?;
+    let mut splices = Vec::new();
+    let mut changed = 0;
+    for block in toml_blocks(&entries) {
+        if !(block.is_array && block.root == root) {
+            continue;
+        }
+        let table = ArrayTable {
+            entries: &entries,
+            header: block.header_idx,
+        };
+        let edits = edit(&table);
+        changed += usize::from(!edits.is_empty());
+        for (key, value) in edits {
+            let line = value.map(|value| format!("{key} = {value}\n"));
+            match (table.assigned(key), line) {
+                (Some((start, end, _)), line) => {
+                    splices.push((start, end, line.unwrap_or_default()));
+                }
+                // The last line of a file may have no newline to follow.
+                (None, Some(line)) if !text[..block.end].ends_with('\n') => {
+                    splices.push((block.end, block.end, format!("\n{line}")));
+                }
+                (None, Some(line)) => splices.push((block.end, block.end, line)),
+                (None, None) => {}
+            }
         }
     }
-    if client.disable_filtering {
-        out.push_str("disable_filtering = true\n");
-    }
-    if let Some(value) = client.safe_search {
-        out.push_str(&format!("safe_search = {value}\n"));
-    }
-    if client.ignore_querylog {
-        out.push_str("ignore_querylog = true\n");
-    }
-    if client.ignore_stats {
-        out.push_str("ignore_stats = true\n");
-    }
-    out
+    Ok((splice_config_edits(text, splices), changed))
+}
+
+/// `edit_array_tables` on the `[[root]]` tables named `name`; `None` when there is none.
+fn edit_named_tables(
+    text: &str,
+    root: &str,
+    name: &str,
+    edit: impl Fn(&ArrayTable<'_>) -> Vec<(&'static str, Option<String>)>,
+) -> Result<Option<String>, String> {
+    let (out, changed) = edit_array_tables(text, root, |table| {
+        if table.is_named(name) {
+            edit(table)
+        } else {
+            Vec::new()
+        }
+    })?;
+    Ok((changed > 0).then_some(out))
 }
 
 pub(crate) fn update_client_disable(
@@ -734,17 +797,41 @@ pub(crate) fn update_client_disable(
     name: &str,
     disable: bool,
 ) -> Result<String, String> {
-    let cfg = onetdns_config::Config::from_toml_str(text).map_err(|e| e.to_string())?;
-    let mut client = cfg
-        .clients
-        .into_iter()
-        .find(|c| c.name == name)
-        .ok_or_else(|| format!("Client not found: {name}"))?;
-    client.disable_filtering = disable;
-    let mut updated =
-        remove_client_block(text, name).ok_or_else(|| format!("Client not found: {name}"))?;
-    updated.push_str(&client_to_toml(&client));
-    Ok(updated)
+    edit_named_tables(text, "clients", name, |_| {
+        vec![("disable_filtering", disable.then(|| "true".to_string()))]
+    })?
+    .ok_or_else(|| format!("Client not found: {name}"))
+}
+
+/// Lists `id` in the `client_ids` of the client entries named `name`.
+pub(crate) fn add_client_id(text: &str, name: &str, id: &str) -> Result<String, String> {
+    edit_named_tables(text, "clients", name, |client| {
+        let mut ids = client.strings("client_ids");
+        ids.push(id);
+        vec![("client_ids", Some(toml_string_array(&ids)))]
+    })?
+    .ok_or_else(|| format!("Client not found: {name}"))
+}
+
+/// Removes `id`, however it is spelled, from the `client_ids` of every client entry, and returns
+/// the new text and how many entries listed it.
+pub(crate) fn remove_client_id(text: &str, id: &str) -> Result<(String, usize), String> {
+    let id = onetdns_core::canonical_client_id(id);
+    edit_array_tables(text, "clients", |client| {
+        let listed = client.strings("client_ids");
+        let kept: Vec<&str> = listed
+            .iter()
+            .copied()
+            .filter(|listed| onetdns_core::canonical_client_id(listed) != id)
+            .collect();
+        if kept.len() == listed.len() {
+            return Vec::new();
+        }
+        vec![(
+            "client_ids",
+            (!kept.is_empty()).then(|| toml_string_array(&kept)),
+        )]
+    })
 }
 
 /// Appends the first admin account at the end of the text: a table array entry inserted midway
@@ -777,47 +864,13 @@ pub(crate) fn rewrite_user_password_hash(
     name: &str,
     hash: &str,
 ) -> Result<String, String> {
-    let entries = onetdns_config::toml::top_entries(text)?;
-    let line = format!("password_hash = {}\n", toml_quote(hash));
-    let mut edits: Vec<(usize, usize, String)> = Vec::new();
-    let mut found = false;
-    for block in toml_blocks(&entries) {
-        if !(block.is_array && block.root == "users") {
-            continue;
-        }
-        let members = || {
-            entries.iter().filter_map(|entry| match entry {
-                TomlEntry::Assign {
-                    key,
-                    table: Some(header),
-                    start,
-                    end,
-                    value,
-                } if *header == block.header_idx => Some((key, *start, *end, value)),
-                _ => None,
-            })
-        };
-        if !members().any(|(key, _, _, value)| key == "name" && value.as_str() == Some(name)) {
-            continue;
-        }
-        found = true;
-        let mut wrote = false;
-        for (key, start, end, _) in members() {
-            if key == "password_hash" {
-                edits.push((start, end, line.clone()));
-                wrote = true;
-            } else if key == "password" {
-                edits.push((start, end, String::new()));
-            }
-        }
-        if !wrote {
-            edits.push((block.end, block.end, line.clone()));
-        }
-    }
-    if !found {
-        return Err(format!("User not found: {name}"));
-    }
-    Ok(splice_config_edits(text, edits))
+    edit_named_tables(text, "users", name, |_| {
+        vec![
+            ("password_hash", Some(toml_quote(hash))),
+            ("password", None),
+        ]
+    })?
+    .ok_or_else(|| format!("User not found: {name}"))
 }
 
 pub(crate) fn toml_string_array<T: AsRef<str>>(values: &[T]) -> String {
@@ -1036,6 +1089,66 @@ mod tests {
         let removed = remove_client_block(&full, name).expect("escape된 이름 삭제");
         assert!(!removed.contains("[[clients]]"));
         assert!(removed.contains("listen"));
+    }
+
+    const TWO_CLIENTS: &str = "[[clients]]\nname = \"a\"\n# 아이 방\nids = [\"10.0.0.0/8\"]\n\n[[clients]]\nname = \"b\"\nids = [\"10.1.0.0/16\"]\n";
+
+    #[test]
+    /// The first entry a client matches decides its policy.
+    fn turning_filtering_off_leaves_the_client_entry_in_place() {
+        let off = update_client_disable(TWO_CLIENTS, "a", true).unwrap();
+        assert_eq!(
+            off,
+            "[[clients]]\nname = \"a\"\n# 아이 방\nids = [\"10.0.0.0/8\"]\ndisable_filtering = true\n\n[[clients]]\nname = \"b\"\nids = [\"10.1.0.0/16\"]\n"
+        );
+        assert_eq!(
+            update_client_disable(&off, "a", false).unwrap(),
+            TWO_CLIENTS
+        );
+        assert!(update_client_disable(TWO_CLIENTS, "c", true).is_err());
+    }
+
+    #[test]
+    fn a_client_id_is_listed_and_unlisted_in_place() {
+        let token = "token:".to_string() + &"a".repeat(64);
+        let listed = add_client_id(TWO_CLIENTS, "b", &token).unwrap();
+        let listed = add_client_id(&listed, "a", "mtls:04ab").unwrap();
+        let listed = add_client_id(&listed, "a", &token.to_ascii_uppercase()).unwrap();
+        let cfg = Config::from_toml_str(&listed).unwrap();
+        let ids: Vec<_> = cfg.clients.iter().map(|c| c.client_ids.clone()).collect();
+        assert_eq!(
+            ids,
+            [
+                vec!["mtls:04ab".to_string(), token.to_ascii_uppercase()],
+                vec![token.clone()]
+            ]
+        );
+        assert!(listed.contains("# 아이 방"), "{listed}");
+
+        let (unlisted, count) = remove_client_id(&listed, &token).unwrap();
+        assert_eq!(
+            count, 2,
+            "표기와 상관없이 나열한 항목에서 모두 빠져야 합니다"
+        );
+        let cfg = Config::from_toml_str(&unlisted).unwrap();
+        assert_eq!(cfg.clients[0].client_ids, ["mtls:04ab"]);
+        assert!(
+            !unlisted.contains("client_ids = []"),
+            "마지막 ID 가 빠지면 키도 빠져야 합니다: {unlisted}"
+        );
+        assert_eq!(remove_client_id(&unlisted, &token).unwrap().1, 0);
+        assert!(add_client_id(TWO_CLIENTS, "c", &token).is_err());
+    }
+
+    #[test]
+    fn a_new_password_hash_replaces_the_password_even_after_a_last_line_without_a_newline() {
+        let text = "[[users]]\nname = \"admin\"\npassword = \"plain\"\nrole = \"admin\"";
+        let out = rewrite_user_password_hash(text, "admin", "$argon2id$x").unwrap();
+        assert_eq!(
+            out,
+            "[[users]]\nname = \"admin\"\nrole = \"admin\"\npassword_hash = \"$argon2id$x\"\n"
+        );
+        assert!(rewrite_user_password_hash(text, "ghost", "h").is_err());
     }
 
     #[test]

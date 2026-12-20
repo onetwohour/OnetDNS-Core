@@ -247,6 +247,12 @@ pub struct Controls {
     /// Changes a client group.
     pub client_update: Box<dyn Fn(&str, FilterApply) -> Result<String, String> + Send + Sync>,
 
+    /// Issues a path token to the named client group.
+    pub client_token_issue: Box<dyn Fn(&str, FilterApply) -> Result<String, String> + Send + Sync>,
+
+    /// Revokes the path token with the given identity.
+    pub client_token_revoke: Box<dyn Fn(&str, FilterApply) -> Result<String, String> + Send + Sync>,
+
     /// Changes the dashboard sign-in password.
     pub password_change: Box<dyn Fn(&str, &str) -> Result<String, String> + Send + Sync>,
 
@@ -418,6 +424,8 @@ impl Controls {
             client_add: Box::new(|_, _| Err("No config file path".to_string())),
             client_remove: Box::new(|_, _| Err("No config file path".to_string())),
             client_update: Box::new(|_, _| Err("No config file path".to_string())),
+            client_token_issue: Box::new(|_, _| Err("No config file path".to_string())),
+            client_token_revoke: Box::new(|_, _| Err("No config file path".to_string())),
             password_change: Box::new(|_, _| Err("No config file path".to_string())),
             user_create: Box::new(|_, _| Err("No config file path".to_string())),
             upstream_add: Box::new(|_| Err("No config file path".to_string())),

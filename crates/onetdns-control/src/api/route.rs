@@ -277,6 +277,7 @@ pub(super) fn route(
                 status: code,
             },
             body,
+            &out.2,
         );
     }
     out
@@ -547,6 +548,13 @@ fn filtering_route(r: &Request) -> Option<ApiResponse> {
         ("PATCH", "/v1/clients") => result_resp((controls.client_update)(body, apply)),
         ("DELETE", "/v1/clients") => {
             result_resp((controls.client_remove)(&body_str(body, "name"), apply))
+        }
+        ("POST", "/v1/clients/tokens") => result_resp((controls.client_token_issue)(
+            &body_str(body, "name"),
+            apply,
+        )),
+        ("DELETE", "/v1/clients/tokens") => {
+            lookup_resp((controls.client_token_revoke)(&body_str(body, "id"), apply))
         }
         ("GET", "/v1/services") => ok_json((controls.services_catalog)()),
         ("POST", "/v1/services") => counts_resp((controls.service_set)(
