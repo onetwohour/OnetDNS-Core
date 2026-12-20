@@ -29,6 +29,7 @@ impl ScratchDir {
         let base = PathBuf::from(
             base.to_str()
                 .and_then(|path| path.strip_prefix(r"\\?\"))
+                .filter(|path| Path::new(path).is_absolute())
                 .expect("a temporary directory that starts with a drive letter"),
         );
         let dir = base.join(format!(
