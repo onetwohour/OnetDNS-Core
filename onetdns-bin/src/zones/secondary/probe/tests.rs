@@ -197,6 +197,27 @@ fn an_unanswered_query_is_resent_as_it_was_and_hands_its_place_on() {
     );
 }
 
+/// A query whose deadline comes before its first resend was lost all the same.
+#[test]
+fn a_query_failing_before_its_first_resend_still_shrinks_the_window() {
+    let silent = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
+    let quiet = silent.local_addr().unwrap();
+    let mut prober =
+        SecondarySoaProber::new(&[zone_entry("gone.test", quiet)], INITIAL_TIMEOUT / 5).unwrap();
+    prober.start(job("gone.test", quiet, false));
+    let until = Instant::now() + INITIAL_TIMEOUT;
+    let mut finished = prober.poll(&Default::default(), |_| 1);
+    while finished.is_empty() && Instant::now() < until {
+        finished = poll_when_due(&mut prober, until);
+    }
+    assert_eq!(finished.len(), 1, "마감 시각에 실패로 끝나야 합니다");
+    assert_eq!(
+        prober.queries.primaries[&quiet].window.limit(),
+        Some(1),
+        "답 없이 끝난 질의는 다시 보내지 않았어도 창을 줄여야 합니다"
+    );
+}
+
 /// An unanswered query goes out again each time its timeout passes, the timeout doubling each
 /// time, until its check fails at its deadline: from the 1s initial timeout, at 0, 1 and 3s within
 /// a 4s deadline.

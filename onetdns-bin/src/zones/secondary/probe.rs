@@ -241,9 +241,9 @@ impl SecondarySoaProber {
     }
 
     /// Resends each query whose answer did not come within its primary's timeout, and fails those
-    /// at their deadline or that cannot be resent, as a first send that cannot go out fails. The
-    /// first resend gives up the query's place in the window: a query that needed one is likely
-    /// lost, and holding the place would hold back the zones behind it.
+    /// at their deadline or that cannot be resent, as a first send that cannot go out fails. A query
+    /// first due unanswered gives up its place in the window and shrinks it, whether it goes again
+    /// or fails: it is likely lost, and holding the place would hold back the zones behind it.
     fn resend_due(&mut self, now: Instant, completed: &mut Vec<SecondarySoaProbeResult>) {
         let mut later = Vec::new();
         while self.queries.due.first().is_some_and(|&(due, _)| due <= now) {
@@ -255,6 +255,11 @@ impl SecondarySoaProber {
             };
             let window = &mut self.queries.primaries.entry(key.source).or_default().window;
             window.expired(now.saturating_duration_since(probe.sent), INITIAL_TIMEOUT);
+            if !probe.resent {
+                probe.resent = true;
+                window.lost(probe.sent, now);
+                self.queries.touched.insert(key.source);
+            }
             let socket = if key.source.is_ipv4() {
                 self.ipv4.as_ref()
             } else {
@@ -273,11 +278,6 @@ impl SecondarySoaProber {
                     });
                 }
                 continue;
-            }
-            if !probe.resent {
-                probe.resent = true;
-                window.lost(probe.sent, now);
-                self.queries.touched.insert(key.source);
             }
             probe.sent = now;
             probe.due = (now + window.timeout(INITIAL_TIMEOUT)).min(probe.deadline);
