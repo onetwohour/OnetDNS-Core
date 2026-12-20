@@ -8,6 +8,7 @@ use std::sync::Arc;
 use onetdns_core::{shrink_if_sparse, uptime, Clocks, SnapshotCell};
 
 use super::addresses::AddressUse;
+use super::departed::Departed;
 use super::holders::LeaseHolders;
 use super::message::{valid_hostname, ClientIdentity};
 use super::names::{hostname_key, LeaseNameIndex, NameMap, MAX_HOSTNAME};
@@ -27,6 +28,14 @@ fn lease_expiry(now: u64, lease: u32) -> u64 {
     }
 }
 
+/// The most leases the dynamic range holds at once: its addresses, under the cap on dynamic state.
+fn range_len(cfg: &DhcpConfig) -> usize {
+    usize::try_from(u32::from(cfg.range_end).saturating_sub(u32::from(cfg.range_start)))
+        .unwrap_or(usize::MAX)
+        .saturating_add(1)
+        .min(MAX_STATE_ENTRIES)
+}
+
 /// Writes pending lease changes without holding the pool lock during the write.
 pub fn save_unlocked(pool: &std::sync::Mutex<LeasePool>) {
     use onetdns_core::MutexExt;
@@ -44,6 +53,7 @@ struct Leases {
     holders: Arc<SnapshotCell<LeaseHolders>>,
     /// Whether an address changed hands since `holders` was last replaced.
     moved: bool,
+    departed: Departed,
 }
 
 impl std::ops::Deref for Leases {
@@ -55,7 +65,7 @@ impl std::ops::Deref for Leases {
 }
 
 impl Leases {
-    fn new(map: HashMap<ClientIdentity, Lease>) -> Self {
+    fn new(map: HashMap<ClientIdentity, Lease>, range_len: usize) -> Self {
         let names = LeaseNameIndex::default();
         {
             let mut index = names.write();
@@ -69,12 +79,18 @@ impl Leases {
             names,
             holders,
             moved: false,
+            departed: Departed::new(range_len),
         }
     }
 
+    /// A client that keeps its identity under a new hardware address leaves the old one behind.
     fn insert(&mut self, identity: ClientIdentity, lease: Lease) -> Option<Lease> {
         let old = self.map.get(&identity);
         self.moved |= old.is_none_or(|old| (old.ip, old.mac) != (lease.ip, lease.mac));
+        if let Some(old) = old.filter(|old| old.mac != lease.mac) {
+            self.departed.note(old, uptime().as_secs());
+        }
+        self.departed.returned(lease.mac);
         self.names.write().replace(old, &lease);
         self.map.insert(identity, lease)
     }
@@ -82,6 +98,7 @@ impl Leases {
     fn remove(&mut self, identity: &ClientIdentity) -> Option<Lease> {
         let lease = self.map.remove(identity)?;
         self.names.write().forget(&lease);
+        self.departed.note(&lease, uptime().as_secs());
         self.moved = true;
         Some(lease)
     }
@@ -99,6 +116,11 @@ impl Leases {
             for lease in &removed {
                 names.forget(lease);
             }
+            drop(names);
+            let now = uptime().as_secs();
+            for lease in &removed {
+                self.departed.note(lease, now);
+            }
         }
     }
 
@@ -112,6 +134,7 @@ impl Leases {
     fn shrink_if_sparse(&mut self) {
         shrink_if_sparse(&mut self.map);
         self.names.write().shrink_if_sparse();
+        self.departed.shrink_if_sparse();
     }
 }
 
@@ -193,7 +216,7 @@ impl LeasePool {
             start: u32::from(cfg.range_start),
             end: u32::from(cfg.range_end),
             lease_secs: cfg.lease_secs,
-            leases: Leases::new(leases),
+            leases: Leases::new(leases, range_len(cfg)),
             persist: cfg.lease_file.clone().map(OrderedFile::new),
             unsaved: false,
             written_with: Clocks::now(),
@@ -239,6 +262,7 @@ impl LeasePool {
         }
         self.start = u32::from(cfg.range_start);
         self.end = u32::from(cfg.range_end);
+        self.leases.departed.set_limit(range_len(cfg));
         self.lease_secs = cfg.lease_secs;
         if self.persist.as_ref().map(|file| file.path()) != cfg.lease_file.as_deref() {
             self.persist = cfg
@@ -284,7 +308,8 @@ impl LeasePool {
         }
     }
 
-    /// Leases, offers and declines share one budget for remote input.
+    /// Leases, offers and declines share one budget for remote input; departed devices keep only
+    /// the room these leave.
     fn dynamic_entries(&self) -> usize {
         self.leases
             .len()
@@ -292,10 +317,25 @@ impl LeasePool {
             .saturating_add(self.declined.len())
     }
 
-    /// Reserves one dynamic slot, not counting the entries this transition removes.
+    /// Reserves one dynamic slot, not counting the entries this transition removes; departed devices
+    /// give it up first.
     fn admit_dynamic_after_removing(&mut self, removing: usize) -> bool {
         let entries = self.dynamic_entries().saturating_sub(removing);
-        Self::admit_state(&mut self.dynamic_limited, "dynamic", entries)
+        if !Self::admit_state(&mut self.dynamic_limited, "dynamic", entries) {
+            return false;
+        }
+        let room = MAX_STATE_ENTRIES.saturating_sub(entries.saturating_add(1));
+        self.leases.departed.fit(room);
+        true
+    }
+
+    /// A client that keeps its identity under a new hardware address leaves the old one departed
+    /// without freeing room for it.
+    fn put_lease(&mut self, identity: &ClientIdentity, lease: Lease) -> Option<Lease> {
+        let old = self.leases.insert(identity.clone(), lease);
+        let room = MAX_STATE_ENTRIES.saturating_sub(self.dynamic_entries());
+        self.leases.departed.fit(room);
+        old
     }
 
     /// How many of this client's leases, offers and static assignments point at `ip`.
@@ -831,8 +871,8 @@ impl LeasePool {
         if let Some((offer_ip, _, _)) = self.offers.remove(identity) {
             self.address_use.vacate(offer_ip);
         }
-        match self.leases.insert(
-            identity.clone(),
+        match self.put_lease(
+            identity,
             Lease {
                 mac,
                 ip,
@@ -961,8 +1001,8 @@ impl LeasePool {
         if let Some((offer_ip, _, _)) = self.offers.remove(identity) {
             self.address_use.vacate(offer_ip);
         }
-        match self.leases.insert(
-            identity.clone(),
+        match self.put_lease(
+            identity,
             Lease {
                 mac,
                 ip,
@@ -1010,6 +1050,15 @@ impl LeasePool {
 
     pub fn holders(&self) -> Arc<SnapshotCell<LeaseHolders>> {
         Arc::clone(&self.leases.holders)
+    }
+
+    /// The name the last lease of the made-up address `mac` had and the Unix second it ended, until
+    /// `mac` takes a lease again or the pool forgets it.
+    pub fn departed(&self, mac: [u8; 6]) -> Option<(String, u64)> {
+        let (name, at) = self.leases.departed.get(mac)?;
+        let clocks = Clocks::now();
+        let ago = clocks.uptime.saturating_sub(at);
+        Some((name.to_owned(), clocks.wall.saturating_sub(ago)))
     }
 
     /// Live leases, by address. The dashboard shows them.

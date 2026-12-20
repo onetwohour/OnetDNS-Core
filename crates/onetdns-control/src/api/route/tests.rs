@@ -669,6 +669,26 @@ fn schema_upstream_test_cache_flush_endpoints() {
 }
 
 #[test]
+/// The body of a client change is closed, so it lists the fields that replace a MAC address.
+fn a_client_change_takes_a_new_mac_address() {
+    let st = test_state("adm", "ro");
+    let body = r#"{"name":"kid","mac":"da:a1:19:00:00:01","new_mac":"06:a1:19:00:00:02"}"#;
+    assert_eq!(call(&st, "PATCH", "/v1/clients", "adm", body).0, 200);
+    assert_eq!(call(&st, "PATCH", "/v1/clients", "ro", body).0, 403);
+    assert_eq!(
+        call(
+            &st,
+            "PATCH",
+            "/v1/clients",
+            "adm",
+            r#"{"name":"kid","macs":[]}"#
+        )
+        .0,
+        400
+    );
+}
+
+#[test]
 fn token_crud_endpoints() {
     let st = test_state("adm", "ro");
 

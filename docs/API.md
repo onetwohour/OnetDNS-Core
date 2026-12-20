@@ -710,9 +710,9 @@ Per-client policies, and the path tokens that tell DoH clients apart.
 
 | Method | Path | Access | Summary |
 |---|---|---|---|
-| GET | `/v1/clients` | read-only | Per-client policies |
+| GET | `/v1/clients` | read-only | Per-client policies. `mac_candidates` pairs each random MAC address the client lists whose DHCP lease ended with the random address no client lists that now holds the host name that lease had: likely the same device under a new address, though any device can ask for a name. `PATCH /v1/clients` writes the new address in place of the old |
 | POST | `/v1/clients` | admin | Add a client policy (admin only): ordinary block and allow policies apply without dropping connections; a client with its own upstream DNS servers restarts the DNS service |
-| PATCH | `/v1/clients` | admin | Turn filtering on or off for a client (admin only) |
+| PATCH | `/v1/clients` | admin | Change a client (admin only): turn its filtering on or off, or write `new_mac` in place of `mac`, a MAC address it lists, as when one of its `mac_candidates` is confirmed. One request may do both |
 | DELETE | `/v1/clients` | admin | Delete a client policy (admin only) |
 | POST | `/v1/clients/tokens` | admin | Issue a path token to a client (admin only). A DoH or DoH3 client that puts the token after the DoH path, as in /dns-query/{token}, is that client. The token is returned only once, in this response; the client entry lists only `id`, the identity of the token, in its client_ids |
 | DELETE | `/v1/clients/tokens` | admin | Revoke a path token (admin only): its identity leaves every client entry, so the server refuses the token |
@@ -721,7 +721,7 @@ Per-client policies, and the path tokens that tell DoH clients apart.
 
 | Status | Response |
 |---|---|
-| 200 | `[{name,nets,client_ids,mac,tags,block_rules,disable_filtering}]` |
+| 200 | `[{name,nets,client_ids,mac,tags,block_rules,disable_filtering,mac_candidates:[{mac,new_mac,hostname,left_at}]}]` |
 
 #### `POST /v1/clients`
 
@@ -752,11 +752,13 @@ Request body (`application/json`):
 | Field | Type | Required |
 |---|---|---|
 | `name` | string | yes |
-| `disable_filtering` | boolean | yes |
+| `disable_filtering` | boolean | no |
+| `mac` | string | no |
+| `new_mac` | string | no |
 
 | Status | Response |
 |---|---|
-| 200 | `{updated,disable_filtering,reloading}` |
+| 200 | `{updated,name,disable_filtering?,mac?,new_mac?,reloading}` |
 
 #### `DELETE /v1/clients`
 
@@ -1113,7 +1115,7 @@ DHCP leases and static assignments.
 
 | Method | Path | Access | Summary |
 |---|---|---|---|
-| GET | `/v1/dhcp/leases` | read-only | Active DHCP leases. IPv4 entries include the binding identity, last MAC, and the vendor and hostname when known |
+| GET | `/v1/dhcp/leases` | read-only | Active DHCP leases. IPv4 entries include the binding identity, last MAC, the vendor and hostname when known, and `random`: whether the device made the MAC up, which is locally administered and in no vendor block the server knows |
 | POST | `/v1/dhcp/leases` | admin | Apply DHCP leases sent by the peer node in a high-availability setup (admin only). Accepts one object or a snapshot array with identity and last MAC; rejects the whole request if any entry is malformed |
 | GET | `/v1/dhcp/static` | read-only | DHCP static assignments (fixed IP per mac:&lt;hex&gt; or id:&lt;hex&gt; identity) |
 | POST | `/v1/dhcp/static` | admin | Add or change a DHCP static assignment (admin only). Applies to the pool immediately and saves to file |
@@ -1123,7 +1125,7 @@ DHCP leases and static assignments.
 
 | Status | Response |
 |---|---|
-| 200 | `{v4:[{ip,identity,mac,vendor,hostname,expires,remaining}],v6:[{ip,duid,expires,remaining}]}` |
+| 200 | `{v4:[{ip,identity,mac,vendor,random,hostname,expires,remaining,infinite}],v6:[{ip,duid,iaid,expires,remaining,infinite}]}` |
 
 #### `POST /v1/dhcp/leases`
 

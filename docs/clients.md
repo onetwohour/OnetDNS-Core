@@ -45,6 +45,14 @@ Send a query from the device, inspect its identity in Query log, and match that 
 
 Client IDs match regardless of case, and a MAC address may be written with colons or hyphens (`aa:bb:cc:dd:ee:ff` or `AA-BB-CC-DD-EE-FF`). A `mac` value in any other form is refused: the configuration does not load, and `OnetDNS --cli check` reports where the value is.
 
+### Devices that change their MAC address
+
+For privacy, phones and computers make up a MAC address for each network (Private Wi-Fi Address on Apple devices, randomized MAC on Android, random hardware addresses on Windows), and some make up a new one later. A profile that lists the old address no longer matches the device. When this server gives out DHCPv4 leases, the DHCP page marks such an address as a random MAC: it is locally administered and in no vendor block the server knows.
+
+When a random address a profile lists has no lease, and a random address no profile lists holds a lease under the host name the old address last had, the Clients page shows the pair under that profile. **Use the new address** writes the new address in place of the old one in the profile's `mac` or `client_ids`. Any device can ask for any host name, so the server never makes this change itself: check that it is the same device first. The API offers the same pairs as `mac_candidates` in `GET /v1/clients` and makes the change with `PATCH /v1/clients`.
+
+The pair appears only after the old lease has ended and the device has asked for its host name again, because two live leases never share a name; a device that leaves without releasing its lease keeps the old one until it expires. The server remembers ended leases only until it restarts, and no more of them than its DHCP range has addresses.
+
 ## Client profile syntax
 
 ```toml

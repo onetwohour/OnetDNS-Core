@@ -511,6 +511,7 @@
                   <button onClick="{{ c.onRemove }}" aria-label="{{ c.removeLabel }}" class="od-btn" style="width:32px;height:32px;padding:0;display:flex;align-items:center;justify-content:center;color:var(--muted)"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M3 6h18M8 6V4h8v2m-9 0v14a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1V6"></path></svg></button>
                 </div>
               </div>
+              <sc-for list="{{ c.candidates }}" as="m" key="{{ m.key }}"><div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px 12px;padding:10px 20px;border-bottom:1px solid var(--border);background:var(--warn-bg);min-width:660px"><span style="font-size:12.5px;font-weight:600;color:var(--warn)">새 MAC 주소 후보</span><span class="od-mono" style="font-size:12px;color:var(--fg2)">{{ m.pair }}</span><span style="flex:1;min-width:0;font-size:12px;color:var(--muted)">{{ m.detail }}</span><button onClick="{{ m.onReplace }}" aria-label="{{ m.replaceLabel }}" class="od-btn">새 주소로 바꾸기</button></div></sc-for>
             </sc-for>
             <sc-if value="{{ !hasClients }}"><div class="od-empty">등록한 클라이언트가 없습니다.</div></sc-if>
           </div>

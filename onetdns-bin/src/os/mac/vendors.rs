@@ -95,6 +95,12 @@ impl VendorDb {
         self.blocks.insert(block.key(), name.into());
     }
 
+    /// Whether `mac` is one a phone or computer made up for privacy: locally administered, and in
+    /// no block this database names, as a virtual machine's may be.
+    pub fn is_random(&self, mac: [u8; 6]) -> bool {
+        onetdns_core::mac::locally_administered(mac) && self.lookup(mac).is_none()
+    }
+
     pub fn lookup(&self, mac: [u8; 6]) -> Option<&str> {
         let [a, b, c, d, e, f] = mac;
         let address = u64::from_be_bytes([0, 0, a, b, c, d, e, f]);

@@ -102,7 +102,9 @@ fn body_detail(method: &str, path: &str, body: &str) -> Vec<String> {
         }
 
         // Values are logged only for these keys; any other may hold a secret.
-        const SAFE_TARGETS: [&str; 7] = ["name", "id", "service", "kind", "mac", "adapter", "port"];
+        const SAFE_TARGETS: [&str; 8] = [
+            "name", "id", "service", "kind", "mac", "new_mac", "adapter", "port",
+        ];
         for target in SAFE_TARGETS {
             let Some(text) = fields
                 .iter()
@@ -459,6 +461,19 @@ mod tests {
             "{audit}"
         );
         assert!(!audit.contains(ISSUED_TOKEN), "{audit}");
+
+        call(
+            &st,
+            "PATCH",
+            "/v1/clients",
+            "adm",
+            r#"{"name":"kid","mac":"da:a1:19:00:00:01","new_mac":"06:a1:19:00:00:02"}"#,
+        );
+        let (_, audit) = call(&st, "GET", "/v1/audit", "adm", "");
+        assert!(
+            audit.contains("mac=da:a1:19:00:00:01 new_mac=06:a1:19:00:00:02"),
+            "어느 주소를 어느 주소로 바꿨는지 남아야 합니다: {audit}"
+        );
 
         let named = r#"{"id":"token-1"}"#;
         assert_eq!(

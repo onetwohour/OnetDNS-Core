@@ -70,6 +70,77 @@ fn an_expired_lease_stops_naming_its_device_at_the_next_save() {
     );
 }
 
+#[test]
+/// A device that makes up a new address comes back as a new client, and the name its old lease had
+/// is the only hint that it is the same one.
+fn a_made_up_address_is_remembered_by_name_once_its_lease_ends() {
+    let c = cfg();
+    let mut pool = LeasePool::new(&c);
+    let start = u32::from(c.range_start);
+    let [phone, printer, laptop] = [[0xda, 0, 0, 0, 0, 1], mac_for(2), [0x02, 0, 0, 0, 0, 3]];
+    for (mac, ip, name) in [(phone, start, "phone"), (printer, start + 1, "printer")] {
+        assert!(pool.commit(&ClientIdentity::Hardware(mac), mac, ip, Some(name.into())));
+    }
+    assert_eq!(
+        pool.departed(phone),
+        None,
+        "임대를 가진 주소는 떠나지 않았습니다"
+    );
+
+    pool.release(&ClientIdentity::Hardware(phone), start);
+    pool.release(&ClientIdentity::Hardware(printer), start + 1);
+    let (name, left) = pool
+        .departed(phone)
+        .expect("임대가 끝난 무작위 주소는 이름과 함께 남아야 합니다");
+    assert_eq!(name, "phone");
+    assert!(left.abs_diff(unix_now()) <= 2, "{left}");
+    assert_eq!(
+        pool.departed(printer),
+        None,
+        "제조사가 준 주소는 바뀌지 않으므로 남기지 않습니다"
+    );
+
+    assert!(pool.commit(&ClientIdentity::Hardware(phone), phone, start, None));
+    assert_eq!(
+        pool.departed(phone),
+        None,
+        "다시 임대를 받은 주소는 떠난 것이 아닙니다"
+    );
+
+    let kept = ClientIdentity::Opaque(Arc::from(&b"\x01kept"[..]));
+    assert!(pool.commit(&kept, laptop, start + 2, Some("laptop".into())));
+    assert!(pool.commit(&kept, [0x06, 0, 0, 0, 0, 4], start + 2, None));
+    assert_eq!(
+        pool.departed(laptop).map(|(name, _)| name).as_deref(),
+        Some("laptop"),
+        "같은 클라이언트가 주소를 바꾸면 옛 주소가 떠난 것입니다"
+    );
+}
+
+#[test]
+fn an_expired_lease_leaves_its_address_as_of_its_expiry() {
+    let c = cfg();
+    let mut pool = LeasePool::new(&c);
+    let mac = [0xda, 0, 0, 0, 0, 1];
+    let expiry = uptime().as_secs().saturating_sub(60);
+    let lease = Lease {
+        mac,
+        ip: u32::from(c.range_start),
+        expiry,
+        hostname: Some("phone".into()),
+    };
+    pool.leases.insert(ClientIdentity::Hardware(mac), lease);
+    pool.rebuild_indexes();
+    pool.take_save();
+    let (_, left) = pool
+        .departed(mac)
+        .expect("만료된 임대도 떠난 주소로 남아야 합니다");
+    assert!(
+        left.abs_diff(unix_now().saturating_sub(60)) <= 2,
+        "임대가 끝난 시각은 정리한 시각이 아니라 만료 시각이어야 합니다: {left}"
+    );
+}
+
 fn name_of(pool: &LeasePool, identity: &ClientIdentity) -> Option<String> {
     pool.leases
         .get(identity)
@@ -286,6 +357,59 @@ fn runtime_offer_state_has_a_hard_cardinality_limit() {
         pool.offers.get(&identity_for(0)).map(|offer| offer.1),
         Some(3)
     );
+}
+
+/// Offers for clients that never come back, leaving `free` places in the shared budget.
+fn fill_offers(pool: &mut LeasePool, free: usize) {
+    let taken = MAX_STATE_ENTRIES - free - pool.dynamic_entries();
+    pool.offers.reserve(taken);
+    for index in 0..taken {
+        pool.offers.insert(
+            identity_for(index + 16),
+            (u32::try_from(index).unwrap(), 1, u64::MAX),
+        );
+    }
+    pool.rebuild_indexes();
+}
+
+#[test]
+/// A departed device is only a hint, so live state takes its place in the budget, oldest first.
+fn departed_devices_give_their_place_to_live_state() {
+    let c = cfg();
+    let mut pool = LeasePool::new(&c);
+    let start = u32::from(c.range_start);
+    let [first, second] = [[0xda, 0, 0, 0, 0, 1], [0xda, 0, 0, 0, 0, 2]];
+    for (mac, name) in [(first, "phone"), (second, "tablet")] {
+        assert!(pool.commit(
+            &ClientIdentity::Hardware(mac),
+            mac,
+            start,
+            Some(name.into())
+        ));
+        pool.release(&ClientIdentity::Hardware(mac), start);
+    }
+    assert_eq!(pool.leases.departed.len(), 2);
+
+    fill_offers(&mut pool, 2);
+    assert!(pool.hold_offer(&identity_for(1), 2, start + 1));
+    assert_eq!(pool.departed(first), None);
+    assert!(pool.departed(second).is_some());
+    assert_eq!(
+        pool.dynamic_entries() + pool.leases.departed.len(),
+        MAX_STATE_ENTRIES
+    );
+
+    let mut pool = LeasePool::new(&c);
+    let kept = ClientIdentity::Opaque(Arc::from(&b"\xffduid"[..]));
+    assert!(pool.commit(&kept, first, start, Some("laptop".into())));
+    fill_offers(&mut pool, 0);
+    assert!(pool.commit(&kept, second, start, None));
+    assert_eq!(
+        pool.leases.departed.len(),
+        0,
+        "주소만 바꾼 임대는 자리를 비우지 않으므로, 예산이 찼으면 남길 자리가 없습니다"
+    );
+    assert_eq!(pool.dynamic_entries(), MAX_STATE_ENTRIES);
 }
 
 #[test]

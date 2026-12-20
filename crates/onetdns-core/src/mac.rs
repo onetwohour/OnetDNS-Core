@@ -11,6 +11,13 @@ pub fn names_device(mac: [u8; 6]) -> bool {
     mac != [0; 6] && mac[0] & 1 == 0
 }
 
+/// Whether the device made `mac` up instead of taking it from its vendor's block: the second-lowest
+/// bit of the first octet marks a locally administered address. Phones and computers make one up
+/// per network for privacy and may change it; virtual machines use them too.
+pub fn locally_administered(mac: [u8; 6]) -> bool {
+    mac[0] & 0b10 != 0
+}
+
 /// Lowercase hex pairs split by colons, held inline so a copy never allocates.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct MacText([u8; 17]);
@@ -64,6 +71,19 @@ mod tests {
             MacText::new([0xaa, 0xbb, 0x0c, 0xdd, 0xee, 0x0f]).as_str(),
             "aa:bb:0c:dd:ee:0f"
         );
+    }
+
+    #[test]
+    fn a_made_up_address_has_the_locally_administered_bit() {
+        for first in [0x02, 0x52, 0xda, 0xfe] {
+            assert!(locally_administered([first, 0, 0, 0, 0, 1]), "{first:#04x}");
+        }
+        for first in [0x00, 0x3c, 0xb8, 0xfc] {
+            assert!(
+                !locally_administered([first, 0, 0, 0, 0, 1]),
+                "{first:#04x}"
+            );
+        }
     }
 
     #[test]

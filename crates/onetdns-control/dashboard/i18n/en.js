@@ -915,4 +915,12 @@ I18N.en = {
   "질의 처리 방식과 서버": "How queries are resolved and where they go",
   "권한 서버 암호화": "Authoritative server encryption",
   "DoT나 DoQ를 지원하는 권한 서버에는 암호화해서 질의": "Encrypt queries to authoritative servers that support DoT or DoQ",
+  "무작위 MAC": "Random MAC",
+  "새 MAC 주소 후보": "Possible new MAC address",
+  "새 주소로 바꾸기": "Use the new address",
+  "호스트 이름 {hostname} · 이전 주소 임대 종료 {when}": "Host name {hostname} · lease of the old address ended {when}",
+  "{name} 클라이언트의 {mac} 주소를 {newMac} 주소로 바꾸기": "Replace {mac} with {newMac} for {name}",
+  "{name} 클라이언트의 {mac} 주소를 {newMac} 주소로 바꾸시겠습니까?": "Replace {mac} with {newMac} for client {name}?",
+  "두 주소의 호스트 이름({hostname})이 같습니다. 호스트 이름은 어느 기기든 정할 수 있으므로, 같은 기기가 맞을 때만 바꾸십시오.": "Both addresses have the same host name ({hostname}). Any device can choose a host name, so replace the address only if this is the same device.",
+  "MAC 주소를 바꿨습니다": "MAC address replaced",
 };

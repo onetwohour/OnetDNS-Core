@@ -834,6 +834,55 @@ pub(crate) fn remove_client_id(text: &str, id: &str) -> Result<(String, usize), 
     })
 }
 
+/// Writes `to` where the client entries named `name` list `from`, in `mac` or `client_ids`, however
+/// it is spelled: a device that made up a new hardware address keeps its policy.
+pub(crate) fn replace_client_mac(
+    text: &str,
+    name: &str,
+    from: [u8; 6],
+    to: [u8; 6],
+) -> Result<String, String> {
+    use onetdns_core::mac::{parse_mac, MacText};
+    let to_text = MacText::new(to);
+    let mut named = false;
+    let (out, changed) = edit_array_tables(text, "clients", |client| {
+        if !client.is_named(name) {
+            return Vec::new();
+        }
+        named = true;
+        ["mac", "client_ids"]
+            .into_iter()
+            .filter_map(|key| {
+                let listed = client.strings(key);
+                let mut placed =
+                    from != to && listed.iter().any(|value| parse_mac(value) == Some(to));
+                let mut replaced = false;
+                let written: Vec<&str> = listed
+                    .iter()
+                    .filter_map(|&value| {
+                        if parse_mac(value) != Some(from) {
+                            return Some(value);
+                        }
+                        replaced = true;
+                        (!std::mem::replace(&mut placed, true)).then_some(to_text.as_str())
+                    })
+                    .collect();
+                replaced.then(|| (key, Some(toml_string_array(&written))))
+            })
+            .collect()
+    })?;
+    if !named {
+        return Err(format!("Client not found: {name}"));
+    }
+    if changed == 0 {
+        return Err(format!(
+            "Client {name} does not list {}",
+            MacText::new(from)
+        ));
+    }
+    Ok(out)
+}
+
 /// Appends the first admin account at the end of the text: a table array entry inserted midway
 /// would capture the keys after it. Fails when a `users` entry already exists, so it is only for
 /// creating the first account.
@@ -1138,6 +1187,40 @@ mod tests {
         );
         assert_eq!(remove_client_id(&unlisted, &token).unwrap().1, 0);
         assert!(add_client_id(TWO_CLIENTS, "c", &token).is_err());
+    }
+
+    #[test]
+    fn a_new_hardware_address_takes_the_place_of_the_old_one() {
+        let text = "[[clients]]\nname = \"a\"\n# 아이 방\nmac = [\"AA-BB-CC-DD-EE-0F\", \"02:00:00:00:00:01\"]\nclient_ids = [\"aa:bb:cc:dd:ee:0f\", \"mtls:04ab\"]\n\n[[clients]]\nname = \"b\"\nmac = [\"aa:bb:cc:dd:ee:0f\"]\n";
+        let (from, to) = ([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x0f], [0xda, 0, 0, 0, 0, 2]);
+        let replaced = replace_client_mac(text, "a", from, to).unwrap();
+        let cfg = Config::from_toml_str(&replaced).unwrap();
+        assert_eq!(
+            cfg.clients[0].mac,
+            ["da:00:00:00:00:02", "02:00:00:00:00:01"]
+        );
+        assert_eq!(
+            cfg.clients[0].client_ids,
+            ["da:00:00:00:00:02", "mtls:04ab"]
+        );
+        assert_eq!(
+            cfg.clients[1].mac,
+            ["aa:bb:cc:dd:ee:0f"],
+            "다른 항목은 그대로 두어야 합니다"
+        );
+        assert!(replaced.contains("# 아이 방"), "{replaced}");
+
+        let merged = replace_client_mac(&replaced, "a", [0x02, 0, 0, 0, 0, 1], to).unwrap();
+        assert_eq!(
+            Config::from_toml_str(&merged).unwrap().clients[0].mac,
+            ["da:00:00:00:00:02"],
+            "이미 적힌 주소로 바꾸면 하나만 남아야 합니다"
+        );
+        assert!(replace_client_mac(text, "c", from, to).is_err());
+        assert!(
+            replace_client_mac(text, "a", [0x06, 0, 0, 0, 0, 9], to).is_err(),
+            "적히지 않은 주소는 바꿀 수 없어야 합니다"
+        );
     }
 
     #[test]

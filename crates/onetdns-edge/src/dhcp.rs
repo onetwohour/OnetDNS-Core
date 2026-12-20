@@ -2,6 +2,7 @@
 //! another client owns or that this server did not hand out.
 
 mod addresses;
+mod departed;
 mod holders;
 /// Layer-2 delivery to DHCPv4 clients that have no address yet.
 mod l2;

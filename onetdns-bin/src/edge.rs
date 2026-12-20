@@ -375,10 +375,11 @@ pub(crate) fn leases_json(
             let identity = esc(&l.identity.to_text());
             let mac = MacText::new(l.mac);
             let vn = vendor.lookup(l.mac).map(esc).unwrap_or_else(|| "null".to_string());
+            let random = vendor.is_random(l.mac);
             let host = l.hostname.as_deref().map(esc).unwrap_or_else(|| "null".to_string());
             let time = lease_time_json(l.expiry_unix, now);
             format!(
-                "{{\"ip\":\"{}\",\"identity\":{identity},\"mac\":\"{mac}\",\"vendor\":{vn},\"hostname\":{host},{time}}}",
+                "{{\"ip\":\"{}\",\"identity\":{identity},\"mac\":\"{mac}\",\"vendor\":{vn},\"random\":{random},\"hostname\":{host},{time}}}",
                 l.ip
             )
         })

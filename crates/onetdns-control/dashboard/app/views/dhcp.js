@@ -11,7 +11,7 @@ class DhcpView extends View {
   opened(){ this.loadLeases();this.loadReservations(); }
   async loadLeases(){
     const r=await this.apiGet('/v1/dhcp/leases');if(!(r.ok&&r.body))return false;const rem=l=>l.infinite===true?this.t('무기한'):(l.remaining==null?'—':this.app.language.duration(l.remaining));
-    this.setState({leases:{v4:(Array.isArray(r.body.v4)?r.body.v4:[]).map(l=>({ip:l.ip,identity:l.identity||'',mac:l.mac||'',vendor:l.vendor||'',hostname:l.hostname||'',remaining:rem(l)})),v6:(Array.isArray(r.body.v6)?r.body.v6:[]).map(l=>({ip:l.ip,duid:l.duid||'',iaid:l.iaid||'',remaining:rem(l)}))}});return true;
+    this.setState({leases:{v4:(Array.isArray(r.body.v4)?r.body.v4:[]).map(l=>({ip:l.ip,identity:l.identity||'',mac:l.mac||'',vendor:l.vendor||(l.random===true?this.t('무작위 MAC'):''),hostname:l.hostname||'',remaining:rem(l)})),v6:(Array.isArray(r.body.v6)?r.body.v6:[]).map(l=>({ip:l.ip,duid:l.duid||'',iaid:l.iaid||'',remaining:rem(l)}))}});return true;
   }
   async loadReservations(){const fresh=this.app.api.writeGuard('reservations');const r=await this.apiGet('/v1/dhcp/static');if(!(r.ok&&r.body&&Array.isArray(r.body.reservations))||!fresh())return false;this.setState({reservationsAvailable:r.body.available===true,reservations:r.body.reservations.map(x=>({identity:x.identity||'',ip:x.ip||'',hostname:x.hostname||''}))});return true;}
   addReservation=()=>{ const f=this.state.forms; const identity=(f.resIdentity||'').trim().toLowerCase(), ip=(f.resIp||'').trim(); if(!(/^(?:mac:[0-9a-f]{12}|id:(?:[0-9a-f]{2}){2,255})$/.test(identity))||!validIp(ip)) return this.toastMsg('유효한 클라이언트 식별자와 IP를 입력하세요',true);
