@@ -15,13 +15,15 @@ Depending on transport and network topology, OnetDNS may see:
   `openssl x509 -in client.pem -noout -pubkey | openssl pkey -pubin -outform DER | openssl dgst -sha256`
   prints the same hash; OpenSSL re-encodes the key, so an unusually encoded one can hash differently.
 - on DoH and DoH3, a token after the DoH path, as in `https://dns.example/dns-query/<token>`. A token
-  is 32 hex digits, 128 random bits. `POST /v1/clients/tokens` with a client entry's `name` makes
-  one and shows it only in its answer: the entry lists just the token's identity in `client_ids`,
-  `token:` followed by the hex SHA-256 of those 16 bytes, so a leaked configuration gives away no
-  token. Passed as `token` to `POST /v1/client-setup/stamps` or `/v1/client-setup/apple-profile`,
-  it goes into the DoH stamp or Apple profile a device is set up with. Give each device its own
-  token, so one can go without the others:
-  `DELETE /v1/clients/tokens` with the identity as `id` takes it out of every client entry. The
+  is 32 hex digits, 128 random bits. A client entry lists only the token's identity in
+  `client_ids`, `token:` followed by the hex SHA-256 of those 16 bytes, so a leaked configuration
+  gives away no token. Under **Clients** in the dashboard, the key button of a client entry issues
+  a token and shows it once, and **Set up a device** opens client setup with it, where the DoH URL,
+  stamp and Apple profile carry it. In the API, `POST /v1/clients/tokens` with a client entry's
+  `name` issues one, and `token` in `POST /v1/client-setup/stamps` or
+  `/v1/client-setup/apple-profile` puts it in the setup. Give each device its own token, so one
+  can go without the others: the × next to a token under **Clients**, or
+  `DELETE /v1/clients/tokens` with the identity as `id`, takes it out of every client entry. The
   audit log records who issued and revoked each identity. To write an entry by hand,
   `openssl rand -hex 16` makes a token and `printf %s <token> | xxd -r -p | sha256sum` prints the
   hash of its identity.

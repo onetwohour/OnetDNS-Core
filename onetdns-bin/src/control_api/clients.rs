@@ -138,7 +138,7 @@ impl ControlDeps {
             let (text, listed) = remove_client_id(text, &id)?;
             removed = listed;
             if listed == 0 {
-                return Err("No client lists this token".to_string());
+                return Err("No client entry lists this token".to_string());
             }
             Ok(text)
         })?;

@@ -76,4 +76,6 @@ class View extends Part {
   updated(prevState){}
   /** What the template shows of it. */
   vals(){ return {}; }
+  /** Whether `text` was copied. A page served over plain HTTP has no clipboard. */
+  async copy(text){try{await navigator.clipboard.writeText(text);return true;}catch(e){this.toastMsg('클립보드 복사 권한이 없습니다',true);return false;}}
 }

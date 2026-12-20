@@ -17,6 +17,8 @@ const DOT_PORT: u16 = 853;
 
 const STAMP_PROP_DNSSEC: u64 = 1;
 
+const NO_HOSTNAME: &str = "The served certificate names no host to connect to";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Transport {
     Plain,
@@ -235,6 +237,16 @@ impl Endpoints {
             .map(|cert| (cert.trusted, cert.ephemeral))
     }
 
+    /// The URL DoH clients are given for the listener on `port`.
+    pub(crate) fn doh_url(&self, port: u16) -> Option<String> {
+        let hostname = self.hostname.as_deref()?;
+        Some(format!(
+            "https://{}{}",
+            with_port(hostname, port, 443),
+            self.doh_path
+        ))
+    }
+
     /// The endpoints that name a client by its path token: only DoH carries one, after its path.
     pub(crate) fn with_token(mut self, token: &str) -> Self {
         self.doh_path = format!("{}/{token}", self.doh_path);
@@ -351,10 +363,7 @@ impl Endpoints {
             .certificate
             .as_ref()
             .ok_or("No DoH or DoT listener is open")?;
-        let hostname = self
-            .hostname
-            .as_deref()
-            .ok_or("The served certificate names no host to connect to")?;
+        let hostname = self.hostname.as_deref().ok_or(NO_HOSTNAME)?;
         if cert.ephemeral {
             return Err("The tls_self_signed_host certificate could not be kept in a file, so it changes at every start and a profile made from it would stop working after a restart. Run with a config file, or create a certificate with `OnetDNS --cli cert --host <name>` and set tls_cert and tls_key".to_string());
         }
@@ -385,11 +394,7 @@ impl Endpoints {
                 } else {
                     *ports.first().ok_or("No DoH listener is open")?
                 };
-                let url = format!(
-                    "https://{}{}",
-                    with_port(hostname, port, 443),
-                    self.doh_path
-                );
+                let url = self.doh_url(port).ok_or(NO_HOSTNAME)?;
                 (
                     port,
                     plist_entries(&[("DNSProtocol", "HTTPS"), ("ServerURL", &url)]),
@@ -963,6 +968,10 @@ mod tests {
     fn a_path_token_goes_only_where_doh_carries_it() {
         const TOKEN: &str = "000102030405060708090a0b0c0d0e0f";
         let (e, _) = profile_endpoints(&[("doh", "0.0.0.0:8443"), ("dot", "0.0.0.0:853")]);
+        assert_eq!(
+            e.doh_url(443).as_deref(),
+            Some("https://dns.example/dns-query")
+        );
         let e = e.with_token(TOKEN);
         let profile = e.apple_profile(Transport::Doh, &[]).unwrap();
         assert!(profile.contains(&format!(
@@ -973,6 +982,10 @@ mod tests {
             stamps.iter().map(|stamp| stamp.0).collect::<Vec<_>>(),
             [Transport::Doh],
             "토큰을 싣지 못하는 stamp 는 그 클라이언트를 가리키지 못합니다"
+        );
+        assert_eq!(
+            e.doh_url(8443).as_deref(),
+            Some(format!("https://dns.example:8443/dns-query/{TOKEN}").as_str())
         );
         let path = format!("/dns-query/{TOKEN}");
         let length = u8::try_from(path.len()).unwrap();

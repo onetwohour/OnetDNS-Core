@@ -488,21 +488,26 @@
             <input class="od-input" aria-label="클라이언트 식별자" data-k="clId" value="{{ forms.clId }}" onInput="{{ onForm }}" placeholder="IP 주소, CIDR 또는 클라이언트 ID(쉼표로 구분)">
             <button type="button" data-enter-submit="" onClick="{{ addClient }}" class="od-btn-primary" style="display:flex;align-items:center;gap:6px"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M12 5v14M5 12h14"></path></svg>추가</button>
           </div>
+          <sc-if value="{{ hasClientToken }}"><div style="padding:12px 20px;border-bottom:1px solid var(--border);background:var(--warn-bg)"><div style="font-size:12.5px;font-weight:600;color:var(--warn);margin-bottom:6px">{{ clientTokenTitle }}</div><div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap"><code class="od-mono" title="{{ clientTokenId }}" style="flex:1;min-width:0;font-size:12.5px;word-break:break-all">{{ clientTokenValue }}</code><button onClick="{{ copyClientToken }}" class="od-btn">복사</button><button onClick="{{ setUpDevice }}" class="od-btn-primary">기기 설정</button><button onClick="{{ closeClientToken }}" class="od-btn">닫기</button></div></div></sc-if>
           <div class="od-scroll">
-            <div class="od-th" style="grid-template-columns:1.4fr 1.6fr 1fr 110px 80px;min-width:620px">
+            <div class="od-th" style="grid-template-columns:1.4fr 1.6fr 1fr 110px 120px;min-width:660px">
               <span>클라이언트</span><span>식별자</span><span>차단 서비스</span><span>필터</span><span></span>
             </div>
             <sc-for list="{{ clients }}" as="c" hint-placeholder-count="3">
-              <div class="od-tr" style="grid-template-columns:1.4fr 1.6fr 1fr 110px 80px;min-width:620px">
+              <div class="od-tr" style="grid-template-columns:1.4fr 1.6fr 1fr 110px 120px;min-width:660px">
                 <div style="display:flex;align-items:center;gap:10px;min-width:0">
                   <span style="width:30px;height:30px;border-radius:4px;background:var(--accent-bg);display:flex;align-items:center;justify-content:center;color:var(--accent);flex:0 0 30px"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="2" width="14" height="20" rx="2"></rect><path d="M11 18h2"></path></svg></span>
                   <span class="od-label">{{ c.name }}</span><sc-if value="{{ c.applying }}"><span class="od-sub" style="margin:0 0 0 8px">적용 중…</span></sc-if>
                 </div>
-                <span class="od-mono" style="font-size:12px;color:var(--fg2)">{{ c.idsStr }}</span>
+                <div style="display:flex;flex-wrap:wrap;align-items:center;gap:4px 6px;min-width:0">
+                  <span class="od-mono" style="font-size:12px;color:var(--fg2)">{{ c.idsStr }}</span>
+                  <sc-for list="{{ c.tokens }}" as="k" key="{{ k.id }}"><span title="{{ k.id }}" style="display:inline-flex;align-items:center;gap:2px;border:1px solid var(--border);border-radius:4px;background:var(--surface2);padding:1px 2px 1px 6px"><span class="od-mono" style="font-size:11.5px;color:var(--fg2)">{{ k.label }}</span><button onClick="{{ k.onRevoke }}" aria-label="{{ k.revokeLabel }}" style="background:none;border:0;cursor:pointer;color:var(--faint);padding:2px;display:flex"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18"></path></svg></button></span></sc-for>
+                </div>
                 <span style="font-size:12.5px;color:var(--muted)">{{ c.blockStr }}</span>
                 <div><span style="font-size:12.5px;font-weight:600;color:{{ c.statusColor }}">{{ c.statusLabel }}</span></div>
                 <div style="display:flex;gap:8px;align-items:center;justify-content:flex-end">
                   <button onClick="{{ c.onToggle }}" role="switch" aria-checked="{{ c.filteringEnabled }}" aria-label="{{ c.toggleLabel }}" style="{{ c.track }}"><span style="{{ c.knob }}"></span></button>
+                  <button onClick="{{ c.onIssue }}" aria-label="{{ c.issueLabel }}" title="{{ c.issueLabel }}" class="od-btn" style="width:32px;height:32px;padding:0;display:flex;align-items:center;justify-content:center;color:var(--muted)"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M21 2 15 8m-2 2-3 3m-3.5 7a4.5 4.5 0 1 1 0-9 4.5 4.5 0 0 1 0 9Zm9-12 3 3"></path></svg></button>
                   <button onClick="{{ c.onRemove }}" aria-label="{{ c.removeLabel }}" class="od-btn" style="width:32px;height:32px;padding:0;display:flex;align-items:center;justify-content:center;color:var(--muted)"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M3 6h18M8 6V4h8v2m-9 0v14a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1V6"></path></svg></button>
                 </div>
               </div>
@@ -705,6 +710,7 @@
           <div data-submit-enter="" style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:14px 20px;border-bottom:1px solid var(--border);background:var(--surface2)">
             <input data-k="setupAddress" value="{{ forms.setupAddress }}" onInput="{{ onForm }}" aria-label="클라이언트가 접속할 IP 주소" placeholder="192.168.0.10" class="od-input od-mono" style="flex:1 1 140px;min-width:0">
             <input data-k="setupHost" value="{{ forms.setupHost }}" onInput="{{ onForm }}" aria-label="인증서 호스트명" placeholder="인증서 호스트명" class="od-input od-mono" style="flex:1 1 170px;min-width:0">
+            <input data-k="setupToken" value="{{ forms.setupToken }}" onInput="{{ onForm }}" autocomplete="off" aria-label="클라이언트 경로 토큰" placeholder="경로 토큰(선택)" class="od-input od-mono" style="flex:1 1 170px;min-width:0">
             <div class="od-actions">
               <button data-enter-submit="" onClick="{{ makeStamps }}" class="od-btn-primary">스탬프 만들기</button>
             </div>
@@ -713,7 +719,7 @@
           <sc-for list="{{ clientSetup.rows }}" as="s" hint-placeholder-count="3">
             <div style="display:flex;align-items:center;gap:12px;padding:11px 20px;border-bottom:1px solid var(--border)">
               <span style="font-family:var(--font-mono);font-size:12px;font-weight:700;color:var(--fg2);border:1px solid var(--border);border-radius:4px;padding:2px 6px;flex:0 0 auto;white-space:nowrap">{{ s.label }}</span>
-              <span title="{{ s.stamp }}" style="font-family:var(--font-mono);font-size:12px;color:var(--fg);flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">{{ s.stamp }}</span>
+              <span title="{{ s.value }}" style="font-family:var(--font-mono);font-size:12px;color:var(--fg);flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">{{ s.value }}</span>
               <button onClick="{{ s.onCopy }}" aria-label="{{ s.copyLabel }}" class="od-btn" style="flex:0 0 auto">복사</button>
             </div>
           </sc-for>

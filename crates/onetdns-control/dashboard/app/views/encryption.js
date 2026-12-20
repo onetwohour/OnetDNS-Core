@@ -24,11 +24,12 @@ class EncryptionView extends View {
     return {
       listeners:[],listenerStatus:[],cert:{configured:false,domain:'미설정',daysLeft:null,daysLeftLabel:'—',valid:null},clientSetup:null,
       revocation:null,lnEdit:null,
-      forms:{acmeMethod:'DNS-01',acmeDomain:'',certPem:'',keyPem:'',certFileName:'fullchain.pem 선택…',keyFileName:'privkey.pem 선택…',revocationPem:'',revocationFileName:'fullchain.pem 선택…',...clientSetupForms()}
+      forms:{acmeMethod:'DNS-01',acmeDomain:'',certPem:'',keyPem:'',certFileName:'fullchain.pem 선택…',keyFileName:'privkey.pem 선택…',revocationPem:'',revocationFileName:'fullchain.pem 선택…',...clientSetupForms(),setupToken:''}
     };
   }
   load(){ return [this.loadTls()]; }
-  loadOpen(){ if(this.state.authRole==='admin')return this.loadClientSetup(true); }
+  // A path token in the form means a device is being set up, so a failure is shown.
+  loadOpen(){ if(this.state.authRole==='admin')return this.loadClientSetup(!this.clientSetupBody().token); }
   opened(){ this.loadListenerStatus();this.loadOpen(); }
   configRead(){ this.loadListenerStatus(); }
   fromConfig(c){
@@ -47,14 +48,21 @@ class EncryptionView extends View {
       if(x.material_valid!==true){const problems=[x.all_times_valid===false&&this.t('유효 기간 밖'),x.chain_links_valid===false&&this.t('체인 연결 불일치'),x.chain_constraints_valid===false&&this.t('체인 제약 위반')].filter(Boolean).join(', ');this.toastMsg(this.tr('인증서 문제: {problems}',{problems}),true);}
     }else{this.setState(s=>({cert:{...s.cert,valid:false,domain:'검증 실패',daysLeft:null,daysLeftLabel:'—'}}));this.toastMsg(this.tr('인증서 검증 실패: {error}',{error:this.errorText(r)}),true);}
   };
-  clientSetupBody(){const f=this.state.forms;return {address:String(f.setupAddress||'').trim(),hostname:String(f.setupHost||'').trim()};}
+  // The path token is sent when given, and rememberClientSetup never keeps it.
+  clientSetupBody(){const f=this.state.forms,token=String(f.setupToken||'').trim();return {address:String(f.setupAddress||'').trim(),hostname:String(f.setupHost||'').trim(),...(token?{token}:{})};}
+  /** Client setup for the device a path token is issued to. */
+  setUpWithToken(token){this._focusToken=true;this.app.setForm('setupToken',token);this.app.go('encryption')();}
+  updated(){if(!this._focusToken)return;this._focusToken=false;const input=document.querySelector('[data-k="setupToken"]');if(input)input.focus();}
   rememberClientSetup(){
     const f=this.state.forms;
     try{localStorage.setItem(CLIENT_SETUP_KEY,JSON.stringify({address:String(f.setupAddress||''),hostname:String(f.setupHost||''),ssids:String(f.setupSsids||'')}));}catch(e){}
   }
   // `quiet` is for opening the page: a failure then leaves the section empty instead of raising a toast.
   async loadClientSetup(quiet){
-    const r=await this.apiSend('/v1/client-setup/stamps','POST',this.clientSetupBody());
+    const body=this.clientSetupBody();
+    // A token just issued is listed once its change reaches the filter.
+    if(body.token)await this.app.api.filterSettled();
+    const r=await this.apiSend('/v1/client-setup/stamps','POST',body);
     if(r.stale)return;
     if(!(r.ok&&r.body&&typeof r.body==='object')){if(!quiet)this.toastMsg(this.tr('스탬프를 만들지 못했습니다: {error}',{error:this.errorText(r)}),true);return;}
     if(quiet&&!(Array.isArray(r.body.stamps)&&r.body.stamps.length))return;
@@ -62,7 +70,8 @@ class EncryptionView extends View {
     this.setState({clientSetup:r.body});
   }
   makeStamps=()=>this.loadClientSetup(false);
-  copyStamp=async(stamp)=>{try{await navigator.clipboard.writeText(stamp);this.toastMsg('스탬프를 복사했습니다');}catch(e){this.toastMsg('클립보드 복사 권한이 없습니다',true);}};
+  copyStamp=async(stamp)=>{if(await this.copy(stamp))this.toastMsg('스탬프를 복사했습니다');};
+  copyUrl=async(url)=>{if(await this.copy(url))this.toastMsg('주소를 복사했습니다');};
   appleProfile=async(protocol)=>{
     const ssids=String(this.state.forms.setupSsids||'').split(',').map(name=>name.trim()).filter(Boolean);
     const r=await this.apiSend('/v1/client-setup/apple-profile','POST',{...this.clientSetupBody(),protocol,ssids},{binary:true});
@@ -81,11 +90,13 @@ class EncryptionView extends View {
   clientSetupView(c){
     if(!c)return {notice:'',rows:[]};
     const names={dns:'DNS',dnscrypt:'DNSCrypt','dnscrypt-relay':this.t('DNSCrypt 릴레이'),doh:'DoH',dot:'DoT',doq:'DoQ'};
-    const rows=(Array.isArray(c.stamps)?c.stamps:[]).map(x=>{
+    const entries=Array.isArray(c.stamps)?c.stamps:[];
+    const urls=[...new Set(entries.map(x=>x.url).filter(url=>typeof url==='string'&&url))];
+    const rows=[...urls.map(url=>({label:'DoH URL',value:url,onCopy:()=>this.copyUrl(url),copyLabel:this.t('DoH URL 복사')})),...entries.map(x=>{
       const name=names[x.protocol]||String(x.protocol),address=typeof x.address==='string'?x.address:'';
       const at=address?(address.includes(':')?'['+address+']':address)+':'+x.port:':'+x.port;
-      return {label:name+' '+at,stamp:x.stamp,onCopy:()=>this.copyStamp(x.stamp),copyLabel:this.tr('{name} 스탬프 복사',{name})};
-    });
+      return {label:name+' '+at,value:x.stamp,onCopy:()=>this.copyStamp(x.stamp),copyLabel:this.tr('{name} 스탬프 복사',{name})};
+    })];
     const cert=c.certificate;
     const notice=!rows.length?this.t('만들 수 있는 스탬프가 없습니다')
       :cert&&cert.changes_on_restart?this.t('다시 시작한 뒤에는 DoH, DoT, DoQ 스탬프를 새로 만들어야 합니다.'):'';

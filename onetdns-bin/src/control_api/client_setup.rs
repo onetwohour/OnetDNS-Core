@@ -78,11 +78,15 @@ impl ControlDeps {
             .stamps()?
             .into_iter()
             .map(|(transport, port, address, stamp)| {
+                let url = (transport == Transport::Doh)
+                    .then(|| endpoints.doh_url(port))
+                    .flatten();
                 format!(
-                    "{{\"protocol\":\"{}\",\"port\":{port},\"address\":{},\"stamp\":{}}}",
+                    "{{\"protocol\":\"{}\",\"port\":{port},\"address\":{},\"stamp\":{},\"url\":{}}}",
                     transport.name(),
                     address.map_or("null".to_string(), |ip| esc(&ip.to_string())),
-                    esc(&stamp)
+                    esc(&stamp),
+                    url.map_or("null".to_string(), |url| esc(&url))
                 )
             })
             .collect();

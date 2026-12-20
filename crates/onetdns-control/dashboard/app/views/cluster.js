@@ -14,7 +14,7 @@ class ClusterView extends View {
     else if(fd.kind==='array'){pv=v.split(',').map(x=>x.trim()).filter(Boolean);if(fd.items==='int'){pv=pv.map(Number);if(!pv.every(Number.isSafeInteger))return this.toastMsg('정수를 입력하세요',true);}}
     const patch={[k]:pv};
     this.apiSend('/v1/cluster/propose','POST',{patch}).then(r=>this.toastMsg(r.ok?this.tr('클러스터 설정 동기화 요청을 보냈습니다 (인덱스 {index})',{index:(r.body&&r.body.index)||'?'}):(this.t('제안 실패: ')+this.errorText(r)),!r.ok)); };
-  copyRaftPeerEntry=async()=>{const id=this.state.cluster.identity;if(!id||!id.peer_entry)return;try{await navigator.clipboard.writeText(id.peer_entry);this.toastMsg('피어 항목을 복사했습니다');}catch(e){this.toastMsg('클립보드 복사 권한이 없습니다',true);}};
+  copyRaftPeerEntry=async()=>{const id=this.state.cluster.identity;if(id&&id.peer_entry&&await this.copy(id.peer_entry))this.toastMsg('피어 항목을 복사했습니다');};
   vals(){
     const s=this.state;
     const cself=s.cluster.self;
