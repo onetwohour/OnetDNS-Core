@@ -44,6 +44,32 @@ fn the_holders_follow_an_address_changing_hands_when_the_batch_is_saved() {
     assert_eq!(held(), None);
 }
 
+#[test]
+fn an_expired_lease_stops_naming_its_device_at_the_next_save() {
+    let c = cfg();
+    let mut pool = LeasePool::new(&c);
+    let holders = pool.holders();
+    let (mac, ip) = (mac_for(1), u32::from(c.range_start));
+    let lease = Lease {
+        mac,
+        ip,
+        expiry: uptime().as_secs(),
+        hostname: None,
+    };
+    pool.leases.insert(identity_for(1), lease);
+    pool.leases.publish_holders();
+    pool.rebuild_indexes();
+    let held = || holders.load().holder(Ipv4Addr::from(ip).into());
+    assert_eq!(held(), Some(onetdns_core::mac::MacText::new(mac)));
+
+    pool.take_save();
+    assert_eq!(
+        held(),
+        None,
+        "DHCP 요청이 없어도 끝난 임대로는 기기를 찾지 않아야 합니다"
+    );
+}
+
 fn name_of(pool: &LeasePool, identity: &ClientIdentity) -> Option<String> {
     pool.leases
         .get(identity)

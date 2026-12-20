@@ -1034,8 +1034,9 @@ impl LeasePool {
     /// The lease file contents when leases or the wall clock moved since the last call. The caller
     /// writes it after releasing the pool lock and before answering the clients those changes are
     /// for. The holders are replaced first, so DNS knows a device by its new address before the
-    /// device hears of it.
+    /// device hears of it, and stops naming it once the lease ends.
     pub(crate) fn take_save(&mut self) -> Option<crate::ordered_file::StagedWrite> {
+        self.cleanup_expired(uptime().as_secs());
         self.leases.publish_holders();
         let clocks = Clocks::now();
         if !std::mem::take(&mut self.unsaved) && !clocks.wall_moved_since(self.written_with) {
