@@ -202,6 +202,41 @@ fn congestion_window_grows_only_while_full() {
 }
 
 #[test]
+/// An answer that spends the last of the burst credit leaves nothing held back, so the window was
+/// underused all the same.
+fn only_data_the_burst_credit_holds_back_grows_an_underused_window() {
+    let (mut client, mut server) = established_doq_pair();
+    let window = 4 * INITIAL_WINDOW;
+    let deliver = |client: &mut Connection, server: &mut Connection| {
+        let sent: Vec<Vec<u8>> = std::iter::from_fn(|| server.next_datagram()).collect();
+        server.burst_credit = 0;
+        for datagram in &sent {
+            client.recv_datagram(datagram).unwrap();
+        }
+        while let Some(ack) = client.next_datagram() {
+            server.recv_datagram(&ack).unwrap();
+        }
+    };
+
+    deliver_query(&mut client, &mut server, 0);
+    server.cwnd = window;
+    server.send_dns_message(0, &[0x5a; 200]).unwrap();
+    deliver(&mut client, &mut server);
+    assert_eq!(
+        server.cwnd, window,
+        "보낼 것을 다 보낸 답은 버스트 한도를 다 썼어도 윈도우를 키우지 않습니다"
+    );
+
+    deliver_query(&mut client, &mut server, 4);
+    server.send_stream(4, &vec![0x5a; 200_000], true).unwrap();
+    deliver(&mut client, &mut server);
+    assert!(
+        server.cwnd > window,
+        "버스트 한도가 붙잡은 데이터가 있으면 윈도우를 키웁니다"
+    );
+}
+
+#[test]
 /// Reducing it more than once would be overly conservative.
 fn congestion_window_is_reduced_once_per_recovery_period() {
     let mut conn = Connection::new_server(
@@ -670,6 +705,29 @@ fn only_the_application_pto_waits_for_the_peers_ack_delay() {
     let (_, mut server) = established_doq_pair();
     server.peer_tp.as_mut().unwrap().max_ack_delay = 200;
     assert_eq!(server.base_pto_ms(), server.space_pto_ms(INITIAL) + 200);
+}
+
+#[test]
+/// RFC 9002 doubles the PTO without a cap; the idle timeout ends the probing.
+fn the_pto_keeps_doubling_until_the_idle_timeout() {
+    let (mut client, mut server) = established_doq_pair();
+    deliver_query(&mut client, &mut server, 0);
+    server.set_now(1_000);
+    server.send_dns_message(0, b"\x00\x00 RESPONSE").unwrap();
+    while server.next_datagram().is_some() {}
+
+    let base = server.base_pto_ms();
+    let mut probe_at = 1_000;
+    for doubling in 0..8 {
+        probe_at += base << doubling;
+        assert_eq!(
+            server.next_timeout_ms(),
+            Some(probe_at),
+            "{doubling}번 두 배로 늘린 PTO"
+        );
+        server.on_timeout(probe_at);
+        while server.next_datagram().is_some() {}
+    }
 }
 
 #[test]

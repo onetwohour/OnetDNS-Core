@@ -265,6 +265,18 @@ impl Connection {
         self.flush_packets(0);
     }
 
+    /// Ack-eliciting data that waits only for the congestion window or the burst credit, as far as
+    /// the queues tell without building a packet.
+    pub(super) fn has_unsent(&self) -> bool {
+        self.spaces
+            .iter()
+            .any(|space| !space.rtx.is_empty() || !space.out_crypto.is_empty())
+            || !self.out_limits.is_empty()
+            || !self.out_frames_app.is_empty()
+            || !self.out_frames_early.is_empty()
+            || self.send_total < self.peer_max_data && self.pending_stream_sends.has_turn()
+    }
+
     /// `probe` is how many packets may exceed the congestion window; only PTO probes pass a nonzero
     /// value. A probe blocked by the window would stall recovery: the window opens only on
     /// acknowledgments, which come only after a probe goes out.

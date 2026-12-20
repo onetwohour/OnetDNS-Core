@@ -187,6 +187,15 @@ impl PendingSends {
         })
     }
 
+    /// Some stream waits only for its turn, not for the peer.
+    pub(super) fn has_turn(&self) -> bool {
+        self.turns.iter().any(|id| {
+            self.streams
+                .get(id)
+                .is_some_and(|pending| pending.turn == Turn::Queued)
+        })
+    }
+
     /// The stream whose turn it is waits until the peer raises its flow control limit.
     pub(super) fn wait_for_credit(&mut self, id: u64) {
         debug_assert_eq!(self.turns.front(), Some(&id));

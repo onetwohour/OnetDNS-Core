@@ -105,7 +105,8 @@ impl Connection {
             return Ok(());
         }
         let prior_in_flight = self.bytes_in_flight;
-        let burst_limited = self.burst_credit == 0;
+        // A packet that spends the last of the credit may also carry the last of the data.
+        let burst_limited = self.burst_credit == 0 && self.has_unsent();
         self.leave_flight(acked_bytes);
         if let Some(t) = newly_largest_time {
             let ack_delay_ms = if space == APP {
@@ -210,7 +211,7 @@ impl Connection {
     }
 
     fn pto_deadline(&self) -> Option<u64> {
-        let backoff = 1u64 << self.pto_count.min(6);
+        let backoff = 1u64.checked_shl(self.pto_count).unwrap_or(u64::MAX);
         [INITIAL, HANDSHAKE, APP]
             .into_iter()
             .filter(|&space| self.pto_armed(space))
@@ -303,7 +304,8 @@ impl Connection {
                 self.queue_probe(space);
             }
         }
-        self.pto_count = (self.pto_count + 1).min(8);
+        // The idle timeout, which probes do not restart, ends probing a peer that is gone.
+        self.pto_count = self.pto_count.saturating_add(1);
         self.flush_packets(PROBE_PACKETS);
         true
     }
