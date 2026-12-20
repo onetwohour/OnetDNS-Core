@@ -619,6 +619,60 @@ fn time_threshold_loss_fires_without_another_ack() {
 }
 
 #[test]
+/// Probes to a peer that is gone must not keep the connection open.
+fn only_the_first_packet_sent_after_a_receive_restarts_the_idle_timer() {
+    let (mut client, mut server) = established_doq_pair();
+    deliver_query(&mut client, &mut server, 0);
+
+    server.set_now(1_000);
+    server.send_dns_message(0, b"\x00\x00 RESPONSE").unwrap();
+    while server.next_datagram().is_some() {}
+    let deadline = server.idle_deadline_ms().unwrap();
+    let idle = deadline - server.last_activity_ms;
+
+    server.on_timeout(1_000 + server.base_pto_ms());
+    assert!(
+        server.next_datagram().is_some(),
+        "PTO 에 프로브가 나가야 합니다"
+    );
+    while server.next_datagram().is_some() {}
+    assert_eq!(
+        server.idle_deadline_ms(),
+        Some(deadline),
+        "프로브가 유휴 기한을 늦추면 사라진 상대와의 연결이 닫히지 않습니다"
+    );
+
+    server.set_now(5_000);
+    deliver_query(&mut client, &mut server, 4);
+    assert_eq!(server.idle_deadline_ms(), Some(5_000 + idle));
+}
+
+#[test]
+/// The peer acknowledges Initial and Handshake packets at once, and Application Data within the
+/// `max_ack_delay` it announced.
+fn only_the_application_pto_waits_for_the_peers_ack_delay() {
+    let mut client = Connection::new_client(
+        client_cfg(vec![b"doq".to_vec()]),
+        b"INITDCID".to_vec(),
+        b"CLIENTID".to_vec(),
+        TransportParams::server_defaults(),
+    )
+    .unwrap();
+    client.set_now(1_000);
+    assert!(client.next_datagram().is_some());
+    while client.next_datagram().is_some() {}
+    assert_eq!(
+        client.next_timeout_ms(),
+        Some(1_000 + client.base_pto_ms() - DEFAULT_MAX_ACK_DELAY_MS),
+        "Initial 의 PTO 에는 ACK 지연을 더하지 않습니다"
+    );
+
+    let (_, mut server) = established_doq_pair();
+    server.peer_tp.as_mut().unwrap().max_ack_delay = 200;
+    assert_eq!(server.base_pto_ms(), server.space_pto_ms(INITIAL) + 200);
+}
+
+#[test]
 fn negotiated_idle_timeout_closes_and_discards_pending_output() {
     let mut tp = TransportParams::server_defaults();
     tp.max_idle_timeout = 100;
@@ -629,14 +683,16 @@ fn negotiated_idle_timeout_closes_and_discards_pending_output() {
     conn.send_stream(1, b"pending", true).unwrap();
     assert!(!conn.pending_stream_sends.is_empty());
 
+    let idle = 3 * conn.base_pto_ms();
+    assert!(idle > 100);
     assert_eq!(
         conn.next_timeout_ms(),
-        Some(100),
-        "유휴 기한을 가리켜야 합니다"
+        Some(idle),
+        "3 PTO 보다 짧은 유휴 시간은 3 PTO 로 늘려야 합니다"
     );
-    conn.on_timeout(99);
+    conn.on_timeout(idle - 1);
     assert!(!conn.is_closed(), "유휴 기한 전에 닫혔습니다");
-    assert!(!conn.on_timeout(100));
+    assert!(!conn.on_timeout(idle));
     assert!(conn.is_closed());
     assert!(
         conn.is_terminated(),

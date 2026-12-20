@@ -219,6 +219,10 @@ pub struct Connection {
 
     last_activity_ms: u64,
 
+    /// An ack-eliciting packet went out since the last packet received. Only the first one
+    /// restarts the idle timer, so probes to a peer that is gone cannot keep the connection open.
+    sent_since_receive: bool,
+
     srtt_ms: u64,
 
     rttvar_ms: u64,
@@ -355,6 +359,7 @@ impl Connection {
             initial_crypto: Vec::new(),
             now_ms: 0,
             last_activity_ms: 0,
+            sent_since_receive: false,
             srtt_ms: 333,
             rttvar_ms: 166,
             first_rtt_sample_ms: None,
@@ -472,6 +477,7 @@ impl Connection {
             initial_crypto: Vec::new(),
             now_ms: 0,
             last_activity_ms: 0,
+            sent_since_receive: false,
             srtt_ms: 333,
             rttvar_ms: 166,
             first_rtt_sample_ms: None,

@@ -5,6 +5,7 @@ use super::limits::{MAX_DATAGRAM, MAX_PACKET_PAYLOAD};
 use super::queue::SentPacket;
 use super::{Connection, APP, HANDSHAKE, INITIAL};
 use crate::frame::Frame;
+use crate::params::DEFAULT_MAX_ACK_DELAY_MS;
 
 /// Packets a PTO may send beyond the congestion window, the two RFC 9002 allows: one lost datagram
 /// need not wait for the next PTO, and the overshoot stays bounded.
@@ -37,7 +38,9 @@ impl Connection {
         // Credit runs out only with bytes in flight, like a full window, and `leave_flight` returns
         // it wherever the window reopens.
         self.burst_credit = self.burst_credit.saturating_sub(size);
-        self.last_activity_ms = self.now_ms;
+        if !std::mem::replace(&mut self.sent_since_receive, true) {
+            self.last_activity_ms = self.now_ms;
+        }
         self.spaces[space].last_ack_eliciting_ms = self.now_ms;
         self.spaces[space].sent.push(SentPacket {
             pn,
@@ -207,14 +210,14 @@ impl Connection {
     }
 
     fn pto_deadline(&self) -> Option<u64> {
-        let period = self.pto_ms();
+        let backoff = 1u64 << self.pto_count.min(6);
         [INITIAL, HANDSHAKE, APP]
             .into_iter()
             .filter(|&space| self.pto_armed(space))
             .map(|space| {
                 self.spaces[space]
                     .last_ack_eliciting_ms
-                    .saturating_add(period)
+                    .saturating_add(self.space_pto_ms(space).saturating_mul(backoff))
             })
             .min()
     }
@@ -329,6 +332,8 @@ impl Connection {
             (local, 0) => local,
             (local, peer) => local.min(peer),
         };
+        // A shorter timeout would close a connection that is still probing a lost packet.
+        let idle_timeout = idle_timeout.max(self.base_pto_ms().saturating_mul(3));
         Some(self.last_activity_ms.saturating_add(idle_timeout))
     }
 
@@ -345,15 +350,23 @@ impl Connection {
         self.bytes_in_flight
     }
 
-    /// Without the exponential backoff.
+    /// The Application Data PTO without the exponential backoff.
     pub fn base_pto_ms(&self) -> u64 {
-        self.srtt_ms + (4 * self.rttvar_ms).max(1) + 25
+        self.space_pto_ms(APP)
     }
 
-    /// Doubles with each consecutive PTO.
-    fn pto_ms(&self) -> u64 {
-        self.base_pto_ms()
-            .saturating_mul(1u64 << self.pto_count.min(6))
+    /// The peer may hold an acknowledgment of Application Data for its `max_ack_delay`, and
+    /// acknowledges Initial and Handshake packets at once.
+    fn space_pto_ms(&self, space: usize) -> u64 {
+        let pto = self.srtt_ms + (4 * self.rttvar_ms).max(1);
+        if space != APP {
+            return pto;
+        }
+        let max_ack_delay = self
+            .peer_tp
+            .as_ref()
+            .map_or(DEFAULT_MAX_ACK_DELAY_MS, |tp| tp.max_ack_delay);
+        pto + max_ack_delay
     }
 
     /// The peer's reported ACK delay is subtracted.

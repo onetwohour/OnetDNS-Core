@@ -382,6 +382,7 @@ impl Connection {
             st.ack_pending = true;
         }
         self.last_activity_ms = self.now_ms;
+        self.sent_since_receive = false;
         Ok(())
     }
 }

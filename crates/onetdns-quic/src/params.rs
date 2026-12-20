@@ -94,6 +94,9 @@ pub struct TransportParams {
     pub preferred_address: Option<PreferredAddress>,
 }
 
+/// RFC 9000's `max_ack_delay` for a peer that does not send one.
+pub const DEFAULT_MAX_ACK_DELAY_MS: u64 = 25;
+
 impl Default for TransportParams {
     /// RFC 9000 defaults, used for parameters the peer omits.
     fn default() -> Self {
@@ -111,7 +114,7 @@ impl Default for TransportParams {
             initial_max_streams_bidi: 0,
             initial_max_streams_uni: 0,
             ack_delay_exponent: 3,
-            max_ack_delay: 25,
+            max_ack_delay: DEFAULT_MAX_ACK_DELAY_MS,
             active_connection_id_limit: 2,
             disable_active_migration: false,
             preferred_address: None,
