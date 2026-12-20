@@ -63,8 +63,6 @@
     [data-mfield]{ flex-wrap:wrap !important; row-gap:8px !important; }
     [data-mfield] > :not(:first-child):not([role=switch]){ flex:1 1 100% !important; max-width:none !important; }
     [data-mfield] > span > input{ flex:1 1 auto !important; }
-    [data-query-actions]{ overflow-x:auto !important; flex-wrap:nowrap !important; justify-content:flex-start !important; }
-    [data-query-actions] > button{ flex:0 0 auto !important; width:auto !important; white-space:nowrap !important; }
     [data-querylog-table]{ overflow:visible !important; }
     [data-querylog-inner]{ min-width:0 !important; }
     [data-querylog-header]{ display:none !important; }
@@ -329,20 +327,23 @@
       <div class="od-page">
         <section class="od-card">
           <div class="od-band" data-mform="" style="align-items:center;border-bottom:0;padding-bottom:0">
-            <div data-readonly-safe="" class="od-input" style="display:flex;align-items:center;gap:8px;min-width:200px;padding:8px 12px">
+            <div data-readonly-safe="" class="od-input" style="flex:999 1 0%;display:flex;align-items:center;gap:8px;min-width:200px;padding:8px 12px">
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="var(--muted)" stroke-width="1.7" stroke-linecap="round"><circle cx="11" cy="11" r="7"></circle><path d="m20 20-3.5-3.5"></path></svg>
               <input aria-label="질의 로그 검색" data-k="qlText" value="{{ forms.qlText }}" onInput="{{ onForm }}" placeholder="도메인 또는 클라이언트 검색" style="flex:1;min-width:0;border:0;background:none;outline:none;font:inherit;font-size:13px;color:var(--fg)">
             </div>
-            <div data-readonly-safe="" data-query-actions="" style="display:flex;flex-wrap:wrap;gap:4px;background:var(--surface);border:1px solid var(--border);border-radius:4px;padding:3px">
-              <sc-for list="{{ actionFilters }}" as="f" hint-placeholder-count="4"><button onClick="{{ f.onClick }}" style="{{ f.style }}">{{ f.label }}</button></sc-for>
+            <div data-mform="" style="flex:1 1 auto;display:flex;flex-wrap:wrap;align-items:center;gap:8px;min-width:0">
+              <div data-readonly-safe="" style="flex:999 1 auto;display:flex;gap:4px;min-width:0;overflow-x:auto;background:var(--surface);border:1px solid var(--border);border-radius:4px;padding:3px">
+                <sc-for list="{{ actionFilters }}" as="f" hint-placeholder-count="4"><button onClick="{{ f.onClick }}" style="{{ f.style }}">{{ f.label }}</button></sc-for>
+              </div>
+              <button onClick="{{ clearLog }}" class="od-btn" style="flex:1 0 auto;display:flex;align-items:center;justify-content:center;gap:6px"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M3 6h18M8 6V4h8v2m-9 0v14a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1V6"></path></svg>비우기</button>
             </div>
-            <button onClick="{{ clearLog }}" class="od-btn" style="display:flex;align-items:center;gap:6px"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M3 6h18M8 6V4h8v2m-9 0v14a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1V6"></path></svg>비우기</button>
           </div>
           <div class="od-band" data-readonly-safe="" style="align-items:center;padding-top:8px">
-            <input aria-label="클라이언트 ID" data-k="qlClientId" value="{{ forms.qlClientId }}" onInput="{{ onForm }}" placeholder="클라이언트 ID" class="od-input" style="flex:0 1 150px;min-width:120px;font-size:12.5px">
-            <sc-for list="{{ qlDropdowns }}" as="d" hint-placeholder-count="5"><div onClick="{{ d.toggle }}" onKeyDown="{{ d.keyDown }}" role="button" tabIndex="0" aria-haspopup="listbox" aria-expanded="{{ d.open }}" aria-label="{{ d.ariaLabel }}" class="od-input" style="flex:0 0 auto;min-width:118px;display:flex;align-items:center;gap:8px;cursor:pointer;font-size:12.5px;font-weight:500"><span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">{{ d.label }}</span><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="var(--muted)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"></path></svg></div></sc-for>
-            <sc-if value="{{ qlCustomRange }}"><input type="datetime-local" aria-label="시작 시각" data-k="qlSince" value="{{ forms.qlSince }}" onInput="{{ onForm }}" class="od-input" style="flex:0 0 auto;min-width:0;font-size:12.5px"></sc-if>
-            <sc-if value="{{ qlCustomRange }}"><input type="datetime-local" aria-label="끝 시각" data-k="qlUntil" value="{{ forms.qlUntil }}" onInput="{{ onForm }}" class="od-input" style="flex:0 0 auto;min-width:0;font-size:12.5px"></sc-if>
+            <input aria-label="클라이언트 ID" data-k="qlClientId" value="{{ forms.qlClientId }}" onInput="{{ onForm }}" placeholder="클라이언트 ID" class="od-input" style="flex:1 1 120px;min-width:120px;font-size:12.5px">
+            <input aria-label="클라이언트 정책" data-k="qlProfile" value="{{ forms.qlProfile }}" onInput="{{ onForm }}" placeholder="클라이언트 정책" class="od-input" style="flex:1 1 120px;min-width:120px;font-size:12.5px">
+            <sc-for list="{{ qlDropdowns }}" as="d" hint-placeholder-count="5"><div onClick="{{ d.toggle }}" onKeyDown="{{ d.keyDown }}" role="button" tabIndex="0" aria-haspopup="listbox" aria-expanded="{{ d.open }}" aria-label="{{ d.ariaLabel }}" class="od-input" style="flex:1 1 auto;min-width:118px;display:flex;align-items:center;gap:8px;cursor:pointer;font-size:12.5px;font-weight:500"><span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">{{ d.label }}</span><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="var(--muted)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"></path></svg></div></sc-for>
+            <sc-if value="{{ qlCustomRange }}"><input type="datetime-local" aria-label="시작 시각" data-k="qlSince" value="{{ forms.qlSince }}" onInput="{{ onForm }}" class="od-input" style="flex:1 1 auto;min-width:0;font-size:12.5px"></sc-if>
+            <sc-if value="{{ qlCustomRange }}"><input type="datetime-local" aria-label="끝 시각" data-k="qlUntil" value="{{ forms.qlUntil }}" onInput="{{ onForm }}" class="od-input" style="flex:1 1 auto;min-width:0;font-size:12.5px"></sc-if>
           </div>
           <div data-querylog-table="" class="od-scroll">
             <div data-querylog-inner="" style="min-width:724px">

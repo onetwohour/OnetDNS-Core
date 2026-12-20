@@ -11,7 +11,7 @@ class QueryLogView extends View {
   initial(){
     return {
       qlSearch:null,qlWindow:100,
-      forms:{qlText:'',qlAction:'all',qlTransport:'all',qlRcode:'all',qlQtype:'all',qlFlag:'all',qlRange:'all',qlSince:'',qlUntil:'',qlClientId:''}
+      forms:{qlText:'',qlAction:'all',qlTransport:'all',qlRcode:'all',qlQtype:'all',qlFlag:'all',qlRange:'all',qlSince:'',qlUntil:'',qlClientId:'',qlProfile:''}
     };
   }
   updated(prevState){
@@ -32,7 +32,7 @@ class QueryLogView extends View {
   qlFilter(f){
     const p={},put=(k,v)=>{if(v&&v!=='all')p[k]=String(v);};
     put('q',f.qlText.trim());put('action',f.qlAction);put('transport',f.qlTransport);
-    put('rcode',f.qlRcode);put('qtype',f.qlQtype);put('client_id',f.qlClientId.trim());
+    put('rcode',f.qlRcode);put('qtype',f.qlQtype);put('client_id',f.qlClientId.trim());put('profile',f.qlProfile.trim());
     if(f.qlFlag.startsWith('!'))put('not_flags',f.qlFlag.slice(1));else put('flags',f.qlFlag);
     if(f.qlRange==='custom'){put('since',Date.parse(f.qlSince));put('until',Date.parse(f.qlUntil));}
     else put('range',f.qlRange);
@@ -45,7 +45,7 @@ class QueryLogView extends View {
   qlRowFilter(p){
     const since=Number(p.since||0),until=p.until?Number(p.until):Infinity,q=(p.q||'').toLowerCase(),has=s=>s.toLowerCase().includes(q);
     return r=>(!p.action||r.action===p.action)&&(!p.transport||r.transport===p.transport)
-      &&(!p.rcode||r.rcode===p.rcode)&&(!p.qtype||r.qtype===p.qtype)&&(!p.client_id||r.clientId===p.client_id)
+      &&(!p.rcode||r.rcode===p.rcode)&&(!p.qtype||r.qtype===p.qtype)&&(!p.client_id||r.clientId===p.client_id)&&(!p.profile||r.profile===p.profile)
       &&(!p.flags||r.flags.includes(p.flags))&&!(p.not_flags&&r.flags.includes(p.not_flags))
       &&r.tsMs>=since&&r.tsMs<until&&(!q||has(r.name)||has(r.client)||has(r.profile)||has(r.answers)||has(r.rule));
   }
@@ -125,7 +125,7 @@ class QueryLogView extends View {
     const actionFilters=[['all','전체'],['resolved','해석'],['blocked','차단'],['rewritten','재작성'],['denied','거부'],['throttled','속도 제한'],['servfail','실패'],['refused','거절']].map(([k,label])=>{
       const on=f.qlAction===k;
       return {key:k,label:this.t(label),onClick:this.setQlAction(k),
-        style:`padding:6px 12px;border-radius:2px;border:0;cursor:pointer;font:inherit;font-size:12px;font-weight:${on?'700':'500'};background:${on?'var(--surface)':'transparent'};color:${on?'var(--accent)':'var(--muted)'};box-shadow:${on?'var(--shadow)':'none'}`};
+        style:`flex:1 0 auto;white-space:nowrap;padding:6px 12px;border-radius:2px;border:0;cursor:pointer;font:inherit;font-size:12px;font-weight:${on?'700':'500'};background:${on?'var(--surface)':'transparent'};color:${on?'var(--accent)':'var(--muted)'};box-shadow:${on?'var(--shadow)':'none'}`};
     });
     return {
       isQuerylog:true,
