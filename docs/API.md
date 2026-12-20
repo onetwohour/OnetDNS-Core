@@ -300,7 +300,7 @@ Reads the query log directory, or the recent query log while the directory is of
 
 | Parameter | In | Type | Description |
 |---|---|---|---|
-| `q` | query | string | Text in the name, client, answers, or rule, ignoring case |
+| `q` | query | string | Text in the name, client, client policy, answers, or rule, ignoring case |
 | `domain` | query | string | This name and names below it |
 | `client` | query | string | Client address or CIDR range |
 | `client_id` | query | string | Client ID, ignoring case; a MAC address may use colons or hyphens |

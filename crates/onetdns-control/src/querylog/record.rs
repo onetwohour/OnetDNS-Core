@@ -1081,11 +1081,14 @@ mod tests {
             "항목 이름은 적은 그대로 찾아야 합니다"
         );
         assert!(!found("profile_by=addr", &record));
+        assert!(
+            found("q=KID", &record),
+            "검색어는 질의가 맞은 정책 이름에서도 찾아야 합니다"
+        );
         let unmatched = encode_one("ads.example", &self::diag());
-        assert!(!found(
-            "profile_by=mac",
-            &RecordView::parse(&unmatched).unwrap()
-        ));
+        let unmatched = RecordView::parse(&unmatched).unwrap();
+        assert!(!found("profile_by=mac", &unmatched));
+        assert!(!found("q=KID", &unmatched));
 
         let by = [Tag::ProfileBy as u8, 1, 0, ClientSource::Neighbor.code()];
         let at = bytes.windows(4).position(|field| field == by).unwrap();

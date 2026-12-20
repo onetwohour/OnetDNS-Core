@@ -218,6 +218,7 @@ impl LogQuery {
         record::name_text(record.name_wire(), scratch);
         if contains_folded(scratch, needle)
             || contains_folded(record.text(Tag::Rule).as_bytes(), needle)
+            || contains_folded(record.text(Tag::Profile).as_bytes(), needle)
         {
             return true;
         }
