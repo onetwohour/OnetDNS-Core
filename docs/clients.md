@@ -18,7 +18,9 @@ Depending on transport and network topology, OnetDNS may see:
   is 32 hex digits, 128 random bits. `POST /v1/clients/tokens` with a client entry's `name` makes
   one and shows it only in its answer: the entry lists just the token's identity in `client_ids`,
   `token:` followed by the hex SHA-256 of those 16 bytes, so a leaked configuration gives away no
-  token. Give each device its own token, so one can go without the others:
+  token. Passed as `token` to `POST /v1/client-setup/stamps` or `/v1/client-setup/apple-profile`,
+  it goes into the DoH stamp or Apple profile a device is set up with. Give each device its own
+  token, so one can go without the others:
   `DELETE /v1/clients/tokens` with the identity as `id` takes it out of every client entry. The
   audit log records who issued and revoked each identity. To write an entry by hand,
   `openssl rand -hex 16` makes a token and `printf %s <token> | xxd -r -p | sha256sum` prints the

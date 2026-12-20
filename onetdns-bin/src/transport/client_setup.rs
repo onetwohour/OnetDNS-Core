@@ -235,6 +235,14 @@ impl Endpoints {
             .map(|cert| (cert.trusted, cert.ephemeral))
     }
 
+    /// The endpoints that name a client by its path token: only DoH carries one, after its path.
+    pub(crate) fn with_token(mut self, token: &str) -> Self {
+        self.doh_path = format!("{}/{token}", self.doh_path);
+        self.listeners
+            .retain(|&(transport, ..)| transport == Transport::Doh);
+        self
+    }
+
     /// The address clients use for a listener bound to `bound`, which is `None` for every address.
     /// A listener on a loopback address is reached only there. Any other takes the requested
     /// address, which may be a NAT front for it.
@@ -949,6 +957,26 @@ mod tests {
         assert!(profile.contains("<string>192.0.2.1</string>"));
         assert!(profile.contains("<string>Home &amp; Co</string>"));
         assert!(profile.contains("<string>onetdns.dns.example.dns</string>"));
+    }
+
+    #[test]
+    fn a_path_token_goes_only_where_doh_carries_it() {
+        const TOKEN: &str = "000102030405060708090a0b0c0d0e0f";
+        let (e, _) = profile_endpoints(&[("doh", "0.0.0.0:8443"), ("dot", "0.0.0.0:853")]);
+        let e = e.with_token(TOKEN);
+        let profile = e.apple_profile(Transport::Doh, &[]).unwrap();
+        assert!(profile.contains(&format!(
+            "<string>https://dns.example:8443/dns-query/{TOKEN}</string>"
+        )));
+        let stamps = e.stamps().unwrap();
+        assert_eq!(
+            stamps.iter().map(|stamp| stamp.0).collect::<Vec<_>>(),
+            [Transport::Doh],
+            "토큰을 싣지 못하는 stamp 는 그 클라이언트를 가리키지 못합니다"
+        );
+        let path = format!("/dns-query/{TOKEN}");
+        let length = u8::try_from(path.len()).unwrap();
+        assert!(decode(&stamps[0].3).ends_with(&[&[length], path.as_bytes()].concat()));
     }
 
     #[test]

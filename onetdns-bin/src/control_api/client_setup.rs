@@ -2,9 +2,13 @@
 
 use super::*;
 use crate::transport::client_setup::{parse_address, Endpoints, Served, Transport};
+use onetdns_core::json::Json;
+use onetdns_core::token::TokenIdentity;
 
 impl ControlDeps {
-    fn endpoints(&self, request: &onetdns_core::json::Json) -> Result<Endpoints, String> {
+    /// With a `token`, the endpoints name the client that token belongs to.
+    fn endpoints(&self, request: &Json) -> Result<Endpoints, String> {
+        let token = self.listed_token(request)?;
         let text = |key: &str| {
             request
                 .get(key)
@@ -34,14 +38,36 @@ impl ControlDeps {
             signer,
             dnscrypt: self.dnscrypt_identity.lock_recover().clone(),
         };
-        Endpoints::new(
+        let endpoints = Endpoints::new(
             &cfg,
             served,
             address,
             text("hostname"),
             &onetdns_tls::TrustStore::system(),
             onetdns_core::unix_now() as i64,
-        )
+        )?;
+        Ok(match token {
+            Some(token) => endpoints.with_token(&token),
+            None => endpoints,
+        })
+    }
+
+    /// A token no client entry lists would make a profile or stamp that the server refuses.
+    fn listed_token(&self, request: &Json) -> Result<Option<String>, String> {
+        let Some(token) = request.get("token") else {
+            return Ok(None);
+        };
+        let token = token.as_str().unwrap_or_default();
+        let identity = TokenIdentity::of(token).ok_or("`token` must be 32 hex digits")?;
+        if !self
+            .filters
+            .filter
+            .load()
+            .lists_client_id(identity.as_str())
+        {
+            return Err("No client entry lists this token".to_string());
+        }
+        Ok(Some(token.to_ascii_lowercase()))
     }
 
     pub(super) fn client_stamps(&self, body: &str) -> Result<String, String> {
@@ -87,6 +113,9 @@ impl ControlDeps {
         let transport = Transport::parse(protocol)
             .filter(|transport| matches!(transport, Transport::Doh | Transport::Dot))
             .ok_or_else(|| format!("`protocol` must be doh or dot: {protocol}"))?;
+        if transport == Transport::Dot && request.get("token").is_some() {
+            return Err("A token goes in the DoH path, so a DoT profile cannot carry one".into());
+        }
         let ssids = match request.get("ssids") {
             None => Vec::new(),
             Some(value) => value
@@ -103,9 +132,9 @@ impl ControlDeps {
     }
 }
 
-fn parse_body(body: &str) -> Result<onetdns_core::json::Json, String> {
+fn parse_body(body: &str) -> Result<Json, String> {
     if body.trim().is_empty() {
-        return Ok(onetdns_core::json::Json::Obj(Vec::new()));
+        return Ok(Json::Obj(Vec::new()));
     }
     onetdns_core::json::parse(body)
         .map_err(|error| format!("Could not parse the JSON request body: {error}"))
