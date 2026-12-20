@@ -1,10 +1,12 @@
 //! Security keys: access lists, rate limits, cookies, rebinding protection, identity answers, and
 //! the account the server runs as.
 
+use onetdns_core::canonical_client_id;
 use onetdns_core::mac::parse_mac;
+use onetdns_core::token::is_token_identity;
 
 use super::choices::AclUnlisted;
-use super::formats::valid_dns_name;
+use super::formats::{valid_client_id, valid_dns_name, TOKEN_IDENTITY_HINT};
 use super::load::ConfigError;
 use crate::keys::Config;
 
@@ -48,8 +50,21 @@ impl Config {
             }
             (None, None) => {}
         }
+        for (key, ids) in [
+            ("acl_allow_ids", &self.acl_allow_ids),
+            ("acl_deny_ids", &self.acl_deny_ids),
+        ] {
+            if let Some(at) = ids.iter().position(|id| !valid_client_id(id)) {
+                return Err(ConfigError::Invalid(format!(
+                    "{key}[{at}]: expected {TOKEN_IDENTITY_HINT}"
+                )));
+            }
+        }
         if let Some(mac) = self.acl_allow_ids.iter().find(|id| parse_mac(id).is_some()) {
             soft.push(format!("`acl_allow_ids` has the MAC address '{mac}', which allows no client: anyone on the network can forge one"));
+        }
+        if let Some((key, id)) = self.tokens_no_client_lists() {
+            soft.push(format!("`{key}` has the token identity '{id}', which no client lists; the server refuses a token until a client entry lists it"));
         }
         if self.acl_unlisted == AclUnlisted::Drop && self.acl_default_allow() {
             soft.push("`acl_unlisted = \"drop\"` applies to clients outside `acl_allow` and `acl_allow_ids`; both are empty, so every client is allowed and nothing is dropped".into());
@@ -85,6 +100,26 @@ impl Config {
         }
 
         Ok(())
+    }
+
+    /// A token identity that `acl_allow_ids` or a view lists and no client entry does, so the rule
+    /// never applies.
+    fn tokens_no_client_lists(&self) -> Option<(&'static str, String)> {
+        let listed: Vec<String> = self
+            .clients
+            .iter()
+            .flat_map(|client| &client.client_ids)
+            .map(|id| canonical_client_id(id))
+            .collect();
+        let allowed = self.acl_allow_ids.iter().map(|id| ("acl_allow_ids", id));
+        let viewed = self
+            .views
+            .iter()
+            .flat_map(|view| view.clients.iter().map(|id| ("views", id)));
+        allowed
+            .chain(viewed)
+            .map(|(key, id)| (key, canonical_client_id(id)))
+            .find(|(_, id)| is_token_identity(id) && !listed.contains(id))
     }
 
     pub fn acl_default_allow(&self) -> bool {

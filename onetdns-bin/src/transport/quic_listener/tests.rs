@@ -302,6 +302,7 @@ fn a_query_no_worker_takes_gets_the_servers_ra() {
             peer,
             transport: onetdns_runtime::Transport::DoQ,
             auth_identity: None,
+            token: None,
         };
         assert!(intake.submit::<Probe>(&mut server, &query, job));
         pump(&mut client, &mut server);

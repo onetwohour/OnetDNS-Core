@@ -98,7 +98,7 @@ impl NativeServer {
         Some(m)
     }
 
-    /// The ID is the connection's verified identity, else the hardware address of the source. A
+    /// The ID is the identity the transport verified, else the hardware address of the source. A
     /// dual-stack socket sees IPv4 clients as IPv4-mapped IPv6, which IPv4 rules would not match.
     pub(crate) fn identify<'a>(&self, ctx: &RequestCtx<'a>) -> ClientInfo<'a> {
         let source_ip = ctx.src.ip().to_canonical();
@@ -106,7 +106,7 @@ impl NativeServer {
             source_ip,
             client_id: ctx
                 .auth_identity
-                .map(ClientId::Certificate)
+                .map(ClientId::from)
                 .or_else(|| self.mac_cache.lookup(source_ip)),
             transport: core_transport(ctx.transport),
             authenticated: ctx.auth_identity.is_some(),

@@ -54,6 +54,7 @@ pub mod tcp;
 pub mod test_scratch;
 #[cfg(any(test, feature = "test-sockets"))]
 pub mod test_sockets;
+pub mod token;
 /// UDP sockets that ICMP errors cannot break.
 pub mod udp;
 #[cfg(windows)]

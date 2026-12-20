@@ -287,7 +287,7 @@ disable_filtering = false
 | --- | --- | --- |
 | `name` | `"Laptop"` | profile name, required |
 | `ids` | `["192.168.1.50/32"]` | client source addresses |
-| `client_ids` | `["laptop"]` | encrypted DNS identities |
+| `client_ids` | `["mtls:<hex>", "token:<hex>"]` | identities a client certificate or a DoH path token proves; see [Identify the actual client](../clients.md#identify-the-actual-client) |
 | `mac` | `["aa:bb:cc:dd:ee:ff"]` | MAC addresses where available, with colons or hyphens |
 | `tags` | `["home"]` | labels |
 | `block` | `["\|\|ads.example.com^"]` | domains blocked for this client, with their subdomains |

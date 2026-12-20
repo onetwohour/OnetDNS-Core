@@ -51,6 +51,30 @@ fn a_match_names_its_entry_and_what_matched_it() {
 }
 
 #[test]
+fn a_listed_token_is_known_and_credited_as_a_token() {
+    let identity =
+        onetdns_core::token::TokenIdentity::of("000102030405060708090a0b0c0d0e0f").unwrap();
+    let engine = crate::build_from_str("", "", BlockResponse::NxDomain).with_clients(vec![policy(
+        "kids",
+        vec![],
+        ids(&[&identity.as_str().to_ascii_uppercase()]),
+    )
+    .named("Kids")]);
+    assert!(
+        engine.lists_client_id(identity.as_str()),
+        "대문자로 적은 토큰 신원도 나열한 것으로 봐야 합니다"
+    );
+    let other = onetdns_core::token::TokenIdentity::of("f0e0d0c0b0a090807060504030201000").unwrap();
+    assert!(!engine.lists_client_id(other.as_str()));
+    assert_eq!(
+        engine
+            .client(asking("198.51.100.1", Some(identity.as_str())))
+            .profile(),
+        Some(("Kids", ClientSource::Token))
+    );
+}
+
+#[test]
 fn the_first_listed_policy_wins_by_address_or_id() {
     let policies = ClientPolicies::new(vec![
         policy("wide", nets(&["10.1.0.0/16"]), ids(&[])),

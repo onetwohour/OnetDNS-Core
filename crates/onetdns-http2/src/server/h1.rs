@@ -122,8 +122,8 @@ where
 
     let path_only = head.target.split(|&b| b == b'?').next().unwrap_or(b"");
     let is_configs = head.method == b"GET" && path_only == ODOH_CONFIGS_PATH.as_bytes();
-    let client_id = match_doh_path(path_only, expected_path);
-    if client_id.is_none()
+    let token = match_doh_path(path_only, expected_path);
+    if token.is_none()
         && !is_configs
         && path_only != OHTTP_GATEWAY_PATH.as_bytes()
         && !ohttp.is_some_and(|ohttp| ohttp.relays(path_only))
@@ -178,12 +178,12 @@ where
         Route::Respond(response) => return write_h1_app_response(stream, response),
         Route::Drop => return Ok(()),
     }
-    let Some(client_id) = client_id else {
+    let Some(token) = token else {
         return write_h1_status(stream, "404 Not Found");
     };
 
     match query {
-        Some(q) if !q.is_empty() => match handler(&q, client_id.as_deref()) {
+        Some(q) if !q.is_empty() => match handler(&q, token) {
             Ok(Some(answer)) if answer.body.len() <= MAX_H2_RESPONSE => {
                 write_h1_response(stream, &answer.body, answer.max_age)
             }

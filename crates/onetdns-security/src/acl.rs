@@ -1,7 +1,7 @@
 use std::net::IpAddr;
 
 use onetdns_core::{
-    AccessControl, AclDecision, ClientId, ClientIds, ClientInfo, DropReason, IpNet, NetIndex,
+    AccessControl, AclDecision, ClientIds, ClientInfo, DropReason, IpNet, NetIndex,
 };
 
 /// Drop beats deny and deny beats allow, whatever order the rules were added in. Without this,
@@ -90,7 +90,7 @@ impl AccessControl for IpAcl {
         }
         // Any ID can refuse, but only one the transport verified can allow: anyone on the network
         // can forge a MAC address.
-        let verified = matches!(client.client_id, Some(ClientId::Certificate(_)));
+        let verified = client.client_id.is_some_and(|id| id.is_verified());
         if Self::contained(&self.allow, ip) || (verified && self.allow_ids.matches(client)) {
             return AclDecision::Allow;
         }
@@ -127,7 +127,7 @@ impl AccessControl for IpAcl {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use onetdns_core::Transport;
+    use onetdns_core::{ClientId, Transport};
 
     fn client(ip: &str) -> ClientInfo {
         ClientInfo {
@@ -384,5 +384,17 @@ mod tests {
                 "MAC 주소로는 허용 목록을 통과하지 못해야 합니다: {id:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_token_allows_as_a_certificate_does() {
+        let token =
+            onetdns_core::token::TokenIdentity::of("000102030405060708090a0b0c0d0e0f").unwrap();
+        let acl = IpAcl::new(vec![], vec![], false).with_ids(vec![token.as_str().into()], vec![]);
+        assert_eq!(
+            acl.check(&client_id("8.8.8.8", token.as_str())),
+            AclDecision::Allow,
+            "클라이언트 항목이 나열한 토큰은 전송 계층이 검증했으므로 허용 목록을 통과해야 합니다"
+        );
     }
 }

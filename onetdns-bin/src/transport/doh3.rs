@@ -29,7 +29,10 @@ pub fn serve_doh3(
     reset_key: ResetKey,
 ) -> io::Result<QuicListener> {
     quic_listener::serve(
-        Doh3 { doh_path },
+        Doh3 {
+            doh_path,
+            handler: Arc::clone(&handler),
+        },
         socket,
         tls,
         handler,
@@ -39,14 +42,16 @@ pub fn serve_doh3(
     )
 }
 
-/// The HTTP/1.1 and HTTP/2 rule, so one client gets the same path identity on every transport.
-fn match_doh_path(path: &[u8], expected: &str) -> Option<Option<String>> {
+/// The HTTP/1.1 and HTTP/2 rule, so a client's token reads the same on every transport.
+fn match_doh_path<'p>(path: &'p [u8], expected: &str) -> Option<Option<&'p str>> {
     let path_only = path.split(|&b| b == b'?').next().unwrap_or(path);
     onetdns_http2::server::match_doh_path(path_only, expected)
 }
 
 pub(crate) struct Doh3 {
     doh_path: String,
+    /// Knows which path tokens a client entry lists.
+    handler: Arc<NativeServer>,
 }
 
 impl QuicService for Doh3 {
@@ -55,11 +60,25 @@ impl QuicService for Doh3 {
 
     fn dispatch(&self, h3: &mut H3Connection, intake: &mut Intake<'_>) {
         for r in h3.take_requests_meta() {
-            let Some(path_identity) = match_doh_path(&r.path, &self.doh_path) else {
+            let Some(token) = match_doh_path(&r.path, &self.doh_path) else {
                 if !send_status(h3, intake.peer(), r.stream_id, b"404") {
                     return;
                 }
                 continue;
+            };
+            let token = match token {
+                None => None,
+                Some(token) => {
+                    match super::doh::path_token(&self.handler, Self::NAME, intake.peer(), token) {
+                        Some(identity) => Some(identity),
+                        None => {
+                            if !send_status(h3, intake.peer(), r.stream_id, b"403") {
+                                return;
+                            }
+                            continue;
+                        }
+                    }
+                }
             };
             let req = match Message::parse(&r.wire) {
                 Ok(req) if !req.header.response => req,
@@ -86,22 +105,6 @@ impl QuicService for Doh3 {
                     continue;
                 }
             };
-            let auth_identity = h3.client_auth_identity().cloned();
-            if super::doh::path_identity_conflicts(
-                path_identity.as_deref(),
-                auth_identity.as_deref(),
-            ) {
-                onetdns_core::warn!(event = "doh3.client_id_mismatch",
-                    peer = %intake.peer(),
-                    path_identity = %path_identity.as_deref().unwrap_or(""),
-                    auth_identity = %auth_identity.as_deref().unwrap_or(""),
-                    "Client ID in the DoH3 URL does not match the client ID in the mTLS certificate"
-                );
-                if !send_status(h3, intake.peer(), r.stream_id, b"403") {
-                    return;
-                }
-                continue;
-            }
             let job = QueryJob {
                 conn_key: intake.key(),
                 epoch: intake.epoch(),
@@ -109,7 +112,8 @@ impl QuicService for Doh3 {
                 query: r.wire,
                 peer: intake.peer(),
                 transport: RtTransport::DoH3,
-                auth_identity,
+                auth_identity: h3.client_auth_identity().cloned(),
+                token,
             };
             if !intake.submit::<Self>(h3, &req, job) {
                 return;
@@ -161,7 +165,7 @@ mod tests {
     use onetdns_tls::{ClientCert, ClientConfig};
 
     use crate::native::NativeBackend;
-    use crate::testing::CertifiedClients;
+    use crate::testing::{CertifiedClients, PathTokens};
     use crate::transport::quic_listener::random_cid;
 
     fn mock_upstream() -> SocketAddr {
@@ -220,13 +224,13 @@ mod tests {
     }
 
     #[test]
-    fn the_path_identity_comes_from_the_configured_doh_path() {
-        let kids = Some(Some("kids".to_string()));
-        assert_eq!(match_doh_path(b"/q/kids?dns=AAAB", "/q"), kids);
-        assert_eq!(match_doh_path(b"/q/kids/extra", "/q"), kids);
-        assert_eq!(match_doh_path(b"/q?client_id=kids", "/q"), Some(None));
-        assert_eq!(match_doh_path(b"/?client=kids", "/q"), Some(None));
-        assert_eq!(match_doh_path(b"/dns-query/kids", "/q"), None);
+    fn the_token_comes_from_the_configured_doh_path() {
+        let token = Some(Some("0123abcd"));
+        assert_eq!(match_doh_path(b"/q/0123abcd?dns=AAAB", "/q"), token);
+        assert_eq!(match_doh_path(b"/q/0123abcd/extra", "/q"), token);
+        assert_eq!(match_doh_path(b"/q?token=0123abcd", "/q"), Some(None));
+        assert_eq!(match_doh_path(b"/?token=0123abcd", "/q"), Some(None));
+        assert_eq!(match_doh_path(b"/dns-query/0123abcd", "/q"), None);
     }
 
     #[test]
@@ -409,7 +413,24 @@ mod tests {
     }
 
     #[test]
-    /// A URL may repeat the client ID of the connection's certificate, but not name another client.
+    fn a_path_token_names_the_doh3_client_only_while_a_client_entry_lists_it() {
+        let l = serve_doh3(
+            onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap(),
+            Arc::new(onetdns_core::SnapshotCell::new(self_signed_h3())),
+            PathTokens::server(),
+            "/dns-query".into(),
+            Arc::new(AtomicBool::new(false)),
+            memory_budget(),
+            ResetKey::generate(),
+        )
+        .unwrap();
+        PathTokens::assert_checked(|path| {
+            doh3_post(l.addr(), path, PathTokens::BLOCKED, RecordType::A, None)
+        });
+    }
+
+    #[test]
+    /// The certificate names the client even beside a path token, which must still be listed.
     fn a_client_certificate_identifies_the_doh3_client() {
         let clients = CertifiedClients::new();
         let tls = ServerConfig::clone(&self_signed_h3()).with_client_ca(clients.ca.clone());
@@ -434,19 +455,19 @@ mod tests {
             )
         });
         clients.assert_told_apart(|name, client| {
-            let path = format!("/dns-query/{}", client.id);
+            let path = format!("/dns-query/{}", PathTokens::LISTED);
             doh3_query(l.addr(), &path, name, RecordType::A, Some(&client.cert))
         });
         let (status, _) = doh3_post(
             l.addr(),
-            &format!("/dns-query/{}", clients.other.id),
+            &format!("/dns-query/{}", PathTokens::UNLISTED),
             "printer.test",
             RecordType::A,
             Some(&clients.known.cert),
         );
         assert_eq!(
             status, "403",
-            "URL 이 다른 클라이언트의 ID 를 대면 거절해야 합니다"
+            "인증서가 있어도 어느 항목도 나열하지 않은 토큰은 거절해야 합니다"
         );
     }
 }

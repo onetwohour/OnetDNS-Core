@@ -257,3 +257,56 @@ fn mac_addresses_anywhere_turn_on_mac_lookup() {
         "대조군이 무효입니다: 맞출 MAC 주소가 없으면 이웃 표가 필요 없습니다"
     );
 }
+
+const TOKEN_ID: &str = "token:e0d4e7c8b47e1e3af0e3dbc0e7d60b2e0e3bc5d1cf5a0e5b4ad7d12c2b2b3f15";
+
+#[test]
+/// The error names where the ID is, never what it is: someone who wrote the token itself there
+/// would otherwise see it in the log.
+fn a_malformed_token_identity_is_refused_wherever_it_is_listed() {
+    let raw = "token:000102030405060708090a0b0c0d0e0f";
+    for (toml, place) in [
+        (format!("acl_allow_ids = [\"{TOKEN_ID}\", \"{raw}\"]\n"), "acl_allow_ids[1]"),
+        (format!("acl_deny_ids = [\"{raw}\"]\n"), "acl_deny_ids[0]"),
+        (
+            format!("[[clients]]\nname = \"tv\"\nclient_ids = [\"{raw}\"]\n"),
+            ".client_ids[0]",
+        ),
+        (
+            format!("[[views]]\nname = \"home\"\nclients = [\"192.0.2.0/24\", \"{raw}\"]\nlocal_a = [[\"nas.home.example\", \"192.0.2.20\"]]\n"),
+            ".clients[1]",
+        ),
+    ] {
+        let error = Config::from_toml_str(&toml).unwrap_err().to_string();
+        assert!(error.contains(place), "{error}");
+        assert!(!error.contains(raw), "오류에 값을 적지 않아야 합니다: {error}");
+    }
+    assert!(
+        Config::from_toml_str(&format!(
+            "[[clients]]\nname = \"tv\"\nclient_ids = [\"{}\", \"mtls:04ab\"]\n",
+            TOKEN_ID.to_ascii_uppercase()
+        ))
+        .is_ok(),
+        "대조군이 무효입니다: 대문자로 적은 토큰 신원과 인증서 신원은 받아야 합니다"
+    );
+}
+
+#[test]
+fn a_token_no_client_lists_is_advised() {
+    let advised = |toml: &str| {
+        Config::from_toml_str(toml)
+            .unwrap()
+            .advisories()
+            .iter()
+            .any(|line| line.contains("which no client lists"))
+    };
+    let client = format!("[[clients]]\nname = \"tv\"\nclient_ids = [\"{TOKEN_ID}\"]\n");
+    let allowed = format!("acl_allow_ids = [\"{TOKEN_ID}\"]\n");
+    let viewed = format!("[[views]]\nname = \"home\"\nclients = [\"{TOKEN_ID}\"]\nlocal_a = [[\"nas.home.example\", \"192.0.2.20\"]]\n");
+    assert!(advised(&allowed));
+    assert!(advised(&viewed));
+    assert!(
+        !advised(&format!("{allowed}{viewed}{client}")),
+        "대조군이 무효입니다: 클라이언트 항목이 나열한 토큰에는 권고하지 않아야 합니다"
+    );
+}

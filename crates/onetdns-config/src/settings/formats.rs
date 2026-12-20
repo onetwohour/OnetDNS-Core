@@ -30,6 +30,16 @@ pub(super) fn valid_doh_path(path: &str) -> bool {
             .any(|b| b.is_ascii_whitespace() || b.is_ascii_control() || b == b'?' || b == b'#')
 }
 
+/// What a client ID that fails `valid_client_id` should be.
+pub(super) const TOKEN_IDENTITY_HINT: &str = "token: and the 64 hex digits of a SHA-256";
+
+/// A client ID that starts with `token:` must be a whole token identity.
+pub(super) fn valid_client_id(raw: &str) -> bool {
+    let id = onetdns_core::canonical_client_id(raw);
+    !id.starts_with(onetdns_core::token::TOKEN_PREFIX)
+        || onetdns_core::token::is_token_identity(&id)
+}
+
 /// Accepts one trailing dot; labels up to 63 octets, the whole name up to 255.
 pub(crate) fn valid_dns_name(raw: &str) -> bool {
     let trimmed = raw.strip_suffix('.').unwrap_or(raw);

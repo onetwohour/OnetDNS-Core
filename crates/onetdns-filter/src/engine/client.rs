@@ -291,6 +291,11 @@ impl BlockEngine {
             info,
         }
     }
+
+    /// Whether a client entry lists `id`, written as `canonical_client_id` writes it.
+    pub fn lists_client_id(&self, id: &str) -> bool {
+        self.clients.index.lists(id)
+    }
 }
 
 impl<'e> FilterClient<'e, '_> {

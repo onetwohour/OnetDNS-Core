@@ -90,7 +90,7 @@ fn run(use_get: bool) {
     let addr = listener.local_addr().unwrap();
     let server = thread::spawn(move || {
         let mut s = deadline_accept(&listener);
-        serve_doh(&mut s, "/dns-query", |q, _client_id| {
+        serve_doh(&mut s, "/dns-query", |q, _token| {
             let mut r = q.to_vec();
             r.reverse();
             answer(r)

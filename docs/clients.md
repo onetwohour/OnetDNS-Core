@@ -14,12 +14,19 @@ Depending on transport and network topology, OnetDNS may see:
   ordinary key,
   `openssl x509 -in client.pem -noout -pubkey | openssl pkey -pubin -outform DER | openssl dgst -sha256`
   prints the same hash; OpenSSL re-encodes the key, so an unusually encoded one can hash differently.
-  A client ID written in a DoH URL is never used as the identity; a URL naming a client other than
-  the certificate's gets 403.
+- on DoH and DoH3, a token after the DoH path, as in `https://dns.example/dns-query/<token>`. A token
+  is 32 hex digits, 128 random bits, which `openssl rand -hex 16` makes. A client entry lists it in
+  `client_ids` as `token:` followed by the hex SHA-256 of those 16 bytes, which
+  `printf %s <token> | xxd -r -p | sha256sum` prints, so a leaked configuration gives away no token.
+  Anyone can make up a token, so a request whose token no client entry lists, or whose path holds
+  anything else after the DoH path, gets 403. The server log names a refused token by its identity,
+  never by the token. With a client certificate as well, the certificate names the client, and the
+  token must still be listed. To let a token's client past [`acl_allow`](reference/access-and-tls.md#acl_allow),
+  list its identity in [`acl_allow_ids`](reference/access-and-tls.md#acl_allow_ids) too.
 
 A NAT router, VPN gateway or proxy may hide the individual device address. Oblivious DoH hides it by design: a query relayed by an ODoH proxy shows only the proxy's address, so profiles, ACLs, rate limits and the query log apply to the proxy (see [Oblivious DoH](encrypted-dns.md#oblivious-doh)). An Ethernet MAC address is generally not preserved across routed networks. Do not assume a DHCP lease name, hostname or friendly dashboard label provides authenticated client identity. Nor does a MAC address: any device on the network can send another's, so a MAC address can deny a device in [`acl_deny_ids`](reference/access-and-tls.md#acl_deny_ids) but never allows one in [`acl_allow_ids`](reference/access-and-tls.md#acl_allow_ids).
 
-Send a query from the device, inspect its identity in Query log, and match that identity with `ids`, `client_ids`, or `mac`. Once a query matches a profile, Query log shows the profile's name and what matched it: the source address, a client certificate, the MAC address from the neighbor table, or the MAC address of the DHCPv4 lease this server gave the device. The lease counts only for an address the neighbor table does not list, such as a device that joined since the table was last read. Search by either with the `profile` and `profile_by` parameters of `GET /v1/querylog/search`.
+Send a query from the device, inspect its identity in Query log, and match that identity with `ids`, `client_ids`, or `mac`. Once a query matches a profile, Query log shows the profile's name and what matched it: the source address, a client certificate, a path token, the MAC address from the neighbor table, or the MAC address of the DHCPv4 lease this server gave the device. The lease counts only for an address the neighbor table does not list, such as a device that joined since the table was last read. Search by either with the `profile` and `profile_by` parameters of `GET /v1/querylog/search`.
 
 Client IDs match regardless of case, and a MAC address may be written with colons or hyphens (`aa:bb:cc:dd:ee:ff` or `AA-BB-CC-DD-EE-FF`). A `mac` value in any other form matches no device; `OnetDNS --cli check` and the server log warn about it.
 

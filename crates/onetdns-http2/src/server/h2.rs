@@ -104,9 +104,10 @@ fn concurrent_streams(
     streams.len().saturating_add(pending.len())
 }
 
-/// Serves one DoH connection over HTTP/2. Path segments under `expected_path` become the client ID.
+/// Serves one DoH connection over HTTP/2. A path segment under `expected_path` is the client's
+/// token.
 ///
-/// `handler` turns the query wire and client ID into a response. `None` means no answer: the
+/// `handler` turns the query wire and token into a response. `None` means no answer: the
 /// connection closes without sending anything, since a 5xx would make the client resend the query.
 pub fn serve_doh<S, H>(stream: &mut S, expected_path: &str, handler: H) -> Result<(), H2Error>
 where
@@ -940,8 +941,8 @@ where
         Route::Respond(response) => return Ok(Some(response)),
         Route::Drop => return Ok(None),
     }
-    let client_id = match match_doh_path(path_only, expected_path) {
-        Some(cid) => cid,
+    let token = match match_doh_path(path_only, expected_path) {
+        Some(token) => token,
         None => return Ok(Some(AppResponse::Status("404"))),
     };
     let query = match method {
@@ -950,7 +951,7 @@ where
         _ => None,
     };
     Ok(Some(match query {
-        Some(q) if !q.is_empty() => match handler(&q, client_id.as_deref()) {
+        Some(q) if !q.is_empty() => match handler(&q, token) {
             Ok(Some(answer)) if answer.body.len() <= MAX_H2_RESPONSE => AppResponse::Dns(answer),
             // An answer that cannot be sent is a server problem, so it stays 5xx.
             Ok(Some(_)) => AppResponse::Status(STATUS_BAD_GATEWAY),

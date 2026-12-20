@@ -102,8 +102,9 @@ pub struct RequestCtx<'a> {
     /// The wire bytes before parsing, for paths that need them.
     pub raw: Option<&'a [u8]>,
 
-    /// The identity the client's certificate proved; None for a client the transport did not
-    /// authenticate.
+    /// The identity the transport verified: the `mtls:` one a client certificate proved, else the
+    /// `token:` one of a DoH path token a client entry lists. None for a client the transport did
+    /// not authenticate.
     pub auth_identity: Option<&'a str>,
 }
 

@@ -100,6 +100,7 @@ impl QuicService for Doq {
                 peer: intake.peer(),
                 transport: RtTransport::DoQ,
                 auth_identity: conn.client_auth_identity().cloned(),
+                token: None,
             };
             if !intake.submit::<Self>(conn, &req, job) {
                 return;

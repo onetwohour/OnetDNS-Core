@@ -7,6 +7,7 @@ use std::ops::Deref;
 
 use crate::ipnet::{IpNet, NetIndex};
 use crate::mac::{parse_mac, MacText};
+use crate::token::TOKEN_PREFIX;
 
 /// Not onetdns_runtime::Transport: same name, different variants, and neither re-exports the other.
 /// Do not swap them.
@@ -83,7 +84,7 @@ pub struct ClientInfo<'a> {
 
     pub transport: Transport,
 
-    /// Verified at the transport by a client certificate or pre-shared credential.
+    /// Verified at the transport by a client certificate or a token a client entry lists.
     pub authenticated: bool,
 }
 
@@ -94,7 +95,7 @@ impl ClientInfo<'_> {
             None => None,
             Some(ClientId::Neighbor(mac)) => Some(ClientId::Neighbor(mac)),
             Some(ClientId::Lease(mac)) => Some(ClientId::Lease(mac)),
-            Some(ClientId::Certificate(_)) => return None,
+            Some(ClientId::Certificate(_) | ClientId::Token(_)) => return None,
         };
         Some(ClientInfo {
             source_ip: self.source_ip,
@@ -110,6 +111,9 @@ pub enum ClientId<'a> {
     /// `mtls:` and the SHA-256 of the public key a client certificate proved, borrowed from the
     /// connection.
     Certificate(&'a str),
+    /// `token:` and the SHA-256 of the token a DoH or DoH3 request path carried, borrowed from the
+    /// request.
+    Token(&'a str),
     /// The hardware address the neighbor table gives for the source address.
     Neighbor(MacText),
     /// The hardware address of the DHCPv4 lease the server gave the source address, which the
@@ -121,9 +125,16 @@ impl ClientId<'_> {
     pub fn source(&self) -> ClientSource {
         match self {
             ClientId::Certificate(_) => ClientSource::Certificate,
+            ClientId::Token(_) => ClientSource::Token,
             ClientId::Neighbor(_) => ClientSource::Neighbor,
             ClientId::Lease(_) => ClientSource::Lease,
         }
+    }
+
+    /// Whether the transport verified this ID. Anyone on the network can send another device's MAC
+    /// address.
+    pub fn is_verified(&self) -> bool {
+        matches!(self, ClientId::Certificate(_) | ClientId::Token(_))
     }
 }
 
@@ -132,15 +143,20 @@ impl Deref for ClientId<'_> {
 
     fn deref(&self) -> &str {
         match self {
-            ClientId::Certificate(name) => name,
+            ClientId::Certificate(name) | ClientId::Token(name) => name,
             ClientId::Neighbor(mac) | ClientId::Lease(mac) => mac.as_str(),
         }
     }
 }
 
 impl<'a> From<&'a str> for ClientId<'a> {
+    /// An identity a transport verified: a token's by its prefix, else a certificate's.
     fn from(name: &'a str) -> Self {
-        ClientId::Certificate(name)
+        if name.starts_with(TOKEN_PREFIX) {
+            ClientId::Token(name)
+        } else {
+            ClientId::Certificate(name)
+        }
     }
 }
 
@@ -150,6 +166,8 @@ pub enum ClientSource {
     /// Its source address, not an ID.
     Address,
     Certificate,
+    /// A token in the DoH or DoH3 request path.
+    Token,
     /// The neighbor table's hardware address for its source address.
     Neighbor,
     /// The hardware address of its source address's DHCPv4 lease.
@@ -157,9 +175,10 @@ pub enum ClientSource {
 }
 
 impl ClientSource {
-    const ALL: [ClientSource; 4] = [
+    const ALL: [ClientSource; 5] = [
         ClientSource::Address,
         ClientSource::Certificate,
+        ClientSource::Token,
         ClientSource::Neighbor,
         ClientSource::Lease,
     ];
@@ -171,6 +190,7 @@ impl ClientSource {
             ClientSource::Certificate => 2,
             ClientSource::Neighbor => 3,
             ClientSource::Lease => 4,
+            ClientSource::Token => 5,
         }
     }
 
@@ -183,6 +203,7 @@ impl ClientSource {
         match self {
             ClientSource::Address => "addr",
             ClientSource::Certificate => "mtls",
+            ClientSource::Token => "token",
             ClientSource::Neighbor => "mac",
             ClientSource::Lease => "dhcp",
         }
@@ -293,6 +314,13 @@ impl ClientIndex {
             .into_iter()
             .chain(by_address)
             .min_by_key(|(at, _)| *at)
+    }
+
+    /// Whether some entry lists `id`.
+    pub fn lists(&self, id: &str) -> bool {
+        self.ids
+            .binary_search_by(|(key, _)| (**key).cmp(id))
+            .is_ok()
     }
 }
 

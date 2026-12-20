@@ -9,7 +9,10 @@ use onetdns_core::IpNet;
 
 use super::authority::validate_update_policy_values;
 use super::entries::{garr, listed_domain, WhenDown};
-use super::formats::{parse_hhmm_checked, valid_qtype, validate_optional_time_pair};
+use super::formats::{
+    parse_hhmm_checked, valid_client_id, valid_qtype, validate_optional_time_pair,
+    TOKEN_IDENTITY_HINT,
+};
 use super::load::ConfigError;
 use super::upstream::valid_upstream_spec;
 use crate::toml::Value;
@@ -133,6 +136,7 @@ fn check_client(entry: &Entry) -> Result<(), ConfigError> {
         entry.strings(field, false)?;
     }
     entry.parsed::<IpNet>("ids", "CIDR (for example 192.168.0.0/24)", false)?;
+    entry.each("client_ids", TOKEN_IDENTITY_HINT, false, valid_client_id)?;
     entry.each(
         "mac",
         "an address like aa:bb:cc:dd:ee:ff or aa-bb-cc-dd-ee-ff",
@@ -246,6 +250,7 @@ fn check_view(entry: &Entry) -> Result<(), ConfigError> {
             "{entry}.clients needs at least one target"
         )));
     }
+    entry.each("clients", TOKEN_IDENTITY_HINT, false, valid_client_id)?;
     entry.named_ips::<Ipv4Addr>("local_a", "IPv4")?;
     entry.named_ips::<Ipv6Addr>("local_aaaa", "IPv6")
 }

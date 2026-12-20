@@ -143,6 +143,8 @@ impl CertifiedClients {
     }
 
     /// A server whose view answers the known client alone; the other gets the upstream's address.
+    /// Its one client entry, named by [`PathTokens::LISTED`], blocks the view's name, so a token
+    /// that named a client in place of its certificate would show.
     pub(crate) fn server(&self) -> Arc<crate::native::NativeServer> {
         let view = crate::native::NativeView {
             ids: [self.known.id.as_str()].into_iter().collect(),
@@ -154,10 +156,10 @@ impl CertifiedClients {
             )],
             ..Default::default()
         };
-        Arc::new(
-            handler_answering(Self::UPSTREAM_ADDRESS)
-                .with_views(crate::native::Views::new(vec![view])),
-        )
+        let server = handler_answering(Self::UPSTREAM_ADDRESS)
+            .with_views(crate::native::Views::new(vec![view]));
+        server.filter.store(PathTokens::filter());
+        Arc::new(server)
     }
 
     /// Asks through `ask`, as each client, for the name the view answers.
@@ -184,6 +186,78 @@ impl CertifiedClients {
             Some(Self::UPSTREAM_ADDRESS),
             "뷰는 다른 인증서를 낸 클라이언트에게 답하지 않아야 합니다"
         );
+    }
+}
+
+/// DoH path tokens: one a client entry lists, whose entry blocks one name, and one none lists.
+pub(crate) struct PathTokens;
+
+impl PathTokens {
+    pub(crate) const LISTED: &str = "000102030405060708090a0b0c0d0e0f";
+    pub(crate) const UNLISTED: &str = "f0e0d0c0b0a090807060504030201000";
+    /// The name the listed token's entry blocks.
+    pub(crate) const BLOCKED: &str = CertifiedClients::VIEW_NAME;
+
+    fn filter() -> Arc<onetdns_filter::BlockEngine> {
+        let identity = onetdns_core::token::TokenIdentity::of(Self::LISTED).unwrap();
+        let entry = onetdns_filter::ClientPolicy::with_options(
+            vec![],
+            vec![identity.as_str().to_string()],
+            vec![],
+            &[Self::BLOCKED.to_string()],
+            &[],
+            false,
+            None,
+        );
+        Arc::new(
+            onetdns_filter::build_from_str("", "", onetdns_core::BlockResponse::NxDomain)
+                .with_clients(vec![entry]),
+        )
+    }
+
+    /// A server that answers the blocked name unless the listed token asks.
+    pub(crate) fn server() -> Arc<crate::native::NativeServer> {
+        let server = handler_answering(CertifiedClients::UPSTREAM_ADDRESS);
+        server.filter.store(Self::filter());
+        Arc::new(server)
+    }
+
+    /// Posts a query for the blocked name to each path through `post`, which returns the status and
+    /// the answer.
+    pub(crate) fn assert_checked(post: impl Fn(&str) -> (String, Option<onetdns_proto::Message>)) {
+        let rcode = |path: &str| {
+            let (status, answer) = post(path);
+            assert_eq!(status, "200", "{path}");
+            answer
+                .expect("200 응답에는 DNS 답이 있어야 합니다")
+                .header
+                .rcode
+        };
+        let nxdomain = onetdns_proto::ResponseCode::NXDomain.0;
+        assert_eq!(
+            rcode("/dns-query"),
+            onetdns_proto::ResponseCode::NoError.0,
+            "토큰이 없는 질의는 기본 정책으로 답해야 합니다"
+        );
+        assert_eq!(
+            rcode(&format!("/dns-query/{}", Self::LISTED)),
+            nxdomain,
+            "클라이언트 항목이 나열한 토큰은 그 항목의 정책을 받아야 합니다"
+        );
+        assert_eq!(
+            rcode(&format!("/dns-query/{}", Self::LISTED.to_ascii_uppercase())),
+            nxdomain,
+            "대문자로 적은 토큰도 같은 토큰입니다"
+        );
+        for (token, why) in [
+            (
+                Self::UNLISTED,
+                "어느 항목도 나열하지 않은 토큰은 거절해야 합니다",
+            ),
+            ("kids-tablet", "토큰이 아닌 경로 구간은 거절해야 합니다"),
+        ] {
+            assert_eq!(post(&format!("/dns-query/{token}")).0, "403", "{why}");
+        }
     }
 }
 

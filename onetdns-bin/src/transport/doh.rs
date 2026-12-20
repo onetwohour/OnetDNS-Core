@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use onetdns_core::tcp::DeadlineTcp;
+use onetdns_core::token::TokenIdentity;
 use onetdns_proto::Message;
 use onetdns_runtime::{Handler, RequestCtx, Transmit, Transport as RtTransport};
 use onetdns_tls::{server_handshake, ServerConfig, TlsStream};
@@ -182,16 +183,41 @@ pub(crate) fn serve_doh(
     )
 }
 
-/// A query's client ID is the identity its connection authenticated, never the one in the path;
-/// otherwise anyone could write another client's ID there and get its policy. A path naming a
-/// client other than the authenticated one is refused; case does not tell clients apart.
-pub(crate) fn path_identity_conflicts(
-    path_identity: Option<&str>,
-    auth_identity: Option<&str>,
-) -> bool {
-    path_identity
-        .zip(auth_identity)
-        .is_some_and(|(path, auth)| !path.eq_ignore_ascii_case(auth))
+/// The identity of a client's path token, if a client entry lists it: anyone can make one up. A
+/// refused token is logged by its identity, never by the token.
+pub(crate) fn path_token(
+    handler: &NativeServer,
+    transport: &'static str,
+    peer: SocketAddr,
+    token: &str,
+) -> Option<TokenIdentity> {
+    let Some(identity) = TokenIdentity::of(token) else {
+        observe::record_error(
+            transport,
+            "path_token_malformed",
+            Some(peer),
+            "not 32 hex digits",
+        );
+        return None;
+    };
+    if handler.filter.load().lists_client_id(identity.as_str()) {
+        return Some(identity);
+    }
+    observe::record_error(
+        transport,
+        "path_token_unknown",
+        Some(peer),
+        identity.as_str(),
+    );
+    None
+}
+
+/// What names the client: its certificate, which proves a private key, over a bearer token.
+pub(crate) fn auth_identity<'a>(
+    certificate: Option<&'a str>,
+    token: Option<&'a TokenIdentity>,
+) -> Option<&'a str> {
+    certificate.or(token.map(TokenIdentity::as_str))
 }
 
 #[expect(clippy::too_many_lines)]
@@ -216,7 +242,9 @@ fn serve_conn(
     // Failures are HTTP statuses. An unreadable body is the request's fault, so it gets a 4xx; a
     // 5xx means a server fault, and clients would resend to the same server. A query the handler
     // chose not to answer gets no status; the connection just ends.
-    let resolve = |q: &[u8]| -> Result<Option<onetdns_http2::DohAnswer>, &'static str> {
+    let answer = |q: &[u8],
+                  auth_identity: Option<&str>|
+     -> Result<Option<onetdns_http2::DohAnswer>, &'static str> {
         let request = match Message::parse(q) {
             Ok(request) => request,
             Err(error) => {
@@ -237,32 +265,23 @@ fn serve_conn(
             src,
             transport: RtTransport::DoH,
             raw: Some(q),
-            auth_identity: tls_auth_identity.as_deref(),
+            auth_identity,
         };
         let mut body = Body(None);
         handler.respond(&request, &ctx, &mut body);
         body.0.transpose()
     };
-    let dns = |q: &[u8],
-               path_client_id: Option<&str>|
-     -> Result<Option<onetdns_http2::DohAnswer>, &'static str> {
-        if path_identity_conflicts(path_client_id, tls_auth_identity.as_deref()) {
-            observe::record_error(
-                "doh",
-                "client_identity_mismatch",
-                Some(src),
-                "path identity does not match authenticated identity",
-            );
-            onetdns_core::warn!(event = "doh.client_id_mismatch",
-                peer = %src,
-                path_identity = path_client_id.unwrap_or(""),
-                auth_identity = tls_auth_identity.as_deref().unwrap_or(""),
-                "Client ID in the DoH URL does not match the client ID in the mTLS certificate"
-            );
-            return Err("403");
-        }
-        resolve(q)
-    };
+    let resolve = |q: &[u8]| answer(q, tls_auth_identity.as_deref());
+    let dns =
+        |q: &[u8], token: Option<&str>| -> Result<Option<onetdns_http2::DohAnswer>, &'static str> {
+            let token = token
+                .map(|token| path_token(handler, "doh", src, token).ok_or("403"))
+                .transpose()?;
+            answer(
+                q,
+                auth_identity(tls_auth_identity.as_deref(), token.as_ref()),
+            )
+        };
     let admit_relay = || {
         handler.admit_relay(&RequestCtx {
             src,
@@ -459,7 +478,7 @@ mod tests {
     use onetdns_tls::{client_handshake, ClientCert, ClientConfig, TlsStream, TrustStore};
 
     use crate::native::NativeBackend;
-    use crate::testing::{CertifiedClient, CertifiedClients};
+    use crate::testing::{CertifiedClient, CertifiedClients, PathTokens};
 
     fn mock_upstream() -> SocketAddr {
         let sock = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
@@ -602,21 +621,27 @@ mod tests {
     }
 
     #[test]
-    fn a_path_identity_is_refused_only_when_it_names_another_authenticated_client() {
-        assert!(
-            !path_identity_conflicts(Some("admin"), None),
-            "인증하지 않은 연결의 경로 ID 는 거절하지 않고 무시해야 합니다"
-        );
-        assert!(!path_identity_conflicts(Some("device-a"), Some("device-a")));
-        assert!(
-            !path_identity_conflicts(Some("MTLS:04AB"), Some("mtls:04ab")),
-            "대소문자만 다른 경로 ID 는 같은 클라이언트로 봐야 합니다"
-        );
-        assert!(!path_identity_conflicts(None, Some("device-a")));
-        assert!(
-            path_identity_conflicts(Some("admin"), Some("device-a")),
-            "mTLS 신원과 다른 경로 ID 는 거절해야 합니다"
-        );
+    fn a_path_token_names_the_doh_client_only_while_a_client_entry_lists_it() {
+        let (tls, trust) = self_signed();
+        let l = serve_doh(
+            std::net::TcpListener::bind("127.0.0.1:0").unwrap(),
+            Arc::new(onetdns_core::SnapshotCell::new(tls)),
+            PathTokens::server(),
+            "/dns-query".to_string(),
+            None,
+            Arc::new(ConnectionLimiter::default()),
+            Arc::new(AtomicBool::new(false)),
+            None,
+        )
+        .unwrap();
+        let query = crate::testing::query(0, PathTokens::BLOCKED);
+        PathTokens::assert_checked(|path| {
+            let (status, body) = doh_post(l.addr(), trust.clone(), path, None, &query);
+            (
+                status,
+                (!body.is_empty()).then(|| Message::parse(&body).unwrap()),
+            )
+        });
     }
 
     #[test]
@@ -661,7 +686,7 @@ mod tests {
     }
 
     #[test]
-    /// A URL may repeat the client ID of the connection's certificate, but not name another client.
+    /// The certificate names the client even beside a path token, which must still be listed.
     fn a_client_certificate_identifies_the_doh_client() {
         let clients = CertifiedClients::new();
         let (tls, trust) = self_signed();
@@ -690,16 +715,16 @@ mod tests {
 
         clients.assert_told_apart(|name, client| answer("/dns-query", name, client));
         clients.assert_told_apart(|name, client| {
-            answer(&format!("/dns-query/{}", client.id), name, client)
+            answer(&format!("/dns-query/{}", PathTokens::LISTED), name, client)
         });
         let (status, _) = post(
-            &format!("/dns-query/{}", clients.other.id),
+            &format!("/dns-query/{}", PathTokens::UNLISTED),
             "printer.test",
             &clients.known,
         );
         assert_eq!(
             status, "403",
-            "URL 이 다른 클라이언트의 ID 를 대면 거절해야 합니다"
+            "인증서가 있어도 어느 항목도 나열하지 않은 토큰은 거절해야 합니다"
         );
     }
 

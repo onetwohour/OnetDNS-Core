@@ -1,25 +1,21 @@
-//! The request target of a DoH query (RFC 8484): the configured path with the client ID
+//! The request target of a DoH query (RFC 8484): the configured path with a client's token
 //! after it, and the `dns` parameter of a GET.
 
-/// Length cap of the client ID taken from the path.
-const MAX_CLIENT_ID: usize = 256;
-
-/// Matches the configured DoH path and extracts the client ID after it. `None` when the path does
-/// not match; `Some(None)` when it matches without an ID. `/` matches too, for clients given only
+/// Matches the configured DoH path and takes the token after it. `None` when the path does not
+/// match; `Some(None)` when it matches without a token. `/` matches too, for clients given only
 /// the server's host name.
-pub fn match_doh_path(path_only: &[u8], expected: &str) -> Option<Option<String>> {
+pub fn match_doh_path<'p>(path_only: &'p [u8], expected: &str) -> Option<Option<&'p str>> {
     if path_only == expected.as_bytes() || path_only == b"/" {
         return Some(None);
     }
-    let mut prefix = expected.as_bytes().to_vec();
-    prefix.push(b'/');
-    let rest = path_only.strip_prefix(prefix.as_slice())?;
-
+    let rest = path_only
+        .strip_prefix(expected.as_bytes())?
+        .strip_prefix(b"/")?;
     let segment = rest.split(|&b| b == b'/').next().unwrap_or(b"");
-    if segment.is_empty() || segment.len() > MAX_CLIENT_ID {
+    if segment.is_empty() {
         return None;
     }
-    Some(Some(std::str::from_utf8(segment).ok()?.to_string()))
+    Some(Some(std::str::from_utf8(segment).ok()?))
 }
 
 /// Decoded value of the `dns` query parameter; DoH3 reads GET requests through it too.
@@ -70,17 +66,17 @@ mod tests {
     use crate::server::testing::base64url_encode;
 
     #[test]
-    fn doh_path_extracts_client_id() {
+    fn doh_path_takes_the_token() {
         assert_eq!(match_doh_path(b"/dns-query", "/dns-query"), Some(None));
         assert_eq!(match_doh_path(b"/", "/dns-query"), Some(None));
         assert_eq!(
-            match_doh_path(b"/dns-query/kids-tablet", "/dns-query"),
-            Some(Some("kids-tablet".to_string()))
+            match_doh_path(b"/dns-query/0123abcd", "/dns-query"),
+            Some(Some("0123abcd"))
         );
 
         assert_eq!(
-            match_doh_path(b"/dns-query/laptop/extra", "/dns-query"),
-            Some(Some("laptop".to_string()))
+            match_doh_path(b"/dns-query/0123abcd/extra", "/dns-query"),
+            Some(Some("0123abcd"))
         );
 
         assert_eq!(match_doh_path(b"/other", "/dns-query"), None);

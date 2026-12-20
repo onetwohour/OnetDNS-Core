@@ -12,6 +12,7 @@ use std::thread::JoinHandle;
 use std::time::Instant;
 
 use onetdns_config::BackendKind;
+use onetdns_core::token::TokenIdentity;
 use onetdns_proto::{Message, ResponseCode};
 use onetdns_runtime::{Handler, RequestCtx, Transmit, Transport as RtTransport};
 
@@ -32,6 +33,8 @@ pub struct QueryJob {
     pub transport: RtTransport,
     /// The identity the client's certificate proved, shared with the connection.
     pub auth_identity: Option<Arc<str>>,
+    /// The identity of a DoH3 path token a client entry lists.
+    pub token: Option<TokenIdentity>,
 }
 
 #[derive(Debug)]
@@ -316,7 +319,10 @@ impl Resolve for NativeServer {
             src: job.peer,
             transport: job.transport,
             raw: Some(job.query.as_slice()),
-            auth_identity: job.auth_identity.as_deref(),
+            auth_identity: super::doh::auth_identity(
+                job.auth_identity.as_deref(),
+                job.token.as_ref(),
+            ),
         };
         let mut reply = Reply(None);
         self.respond(&req, &ctx, &mut reply);
@@ -396,6 +402,7 @@ mod tests {
             peer: "127.0.0.1:0".parse().unwrap(),
             transport: RtTransport::DoQ,
             auth_identity: None,
+            token: None,
         }
     }
 
@@ -755,9 +762,18 @@ mod tests {
             server.resolve(&verified).is_some(),
             "연결이 인증한 신원이 질의의 클라이언트 ID 가 되어야 합니다"
         );
+        let both = QueryJob {
+            token: TokenIdentity::of("000102030405060708090a0b0c0d0e0f"),
+            ..verified
+        };
+        assert!(
+            server.resolve(&both).is_some(),
+            "인증서와 토큰이 함께 있으면 인증서가 클라이언트를 정해야 합니다"
+        );
         let anonymous = QueryJob {
             auth_identity: None,
-            ..verified
+            token: None,
+            ..both
         };
         assert!(
             server.resolve(&anonymous).is_none(),

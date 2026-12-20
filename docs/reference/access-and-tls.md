@@ -83,7 +83,7 @@ When an allow list is set, whether clients that match no access rule get a refus
 acl_allow_ids = ["mtls:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"]
 ```
 
-Identities proven by a client certificate, allowed on encrypted transports. An identity is `mtls:` followed by the hex SHA-256 of the certificate's public key (see [Identify the actual client](../clients.md#identify-the-actual-client)). A MAC address here allows no one, since anyone on the network can forge one.
+Identities a transport verified, allowed on encrypted transports: a client certificate's, `mtls:` followed by the hex SHA-256 of its public key, or a DoH path token's, `token:` followed by the hex SHA-256 of the token, which a client entry must also list (see [Identify the actual client](../clients.md#identify-the-actual-client)). A MAC address here allows no one, since anyone on the network can forge one.
 
 ### `acl_deny_ids`
 

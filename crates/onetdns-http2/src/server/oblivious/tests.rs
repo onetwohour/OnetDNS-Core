@@ -259,11 +259,11 @@ fn h1_routes_oblivious_messages_to_the_target() {
 }
 
 #[test]
-/// A client ID in the path means nothing for a relayed message, and a listener that is not a
+/// A token in the path means nothing for a relayed message, and a listener that is not a
 /// target treats the type like any other it does not take.
 fn h1_refuses_oblivious_messages_it_cannot_serve() {
-    let with_id = h1_oblivious_post("/dns-query/laptop", b"abc", TARGET);
-    assert!(with_id.starts_with("HTTP/1.1 404 "), "{with_id}");
+    let with_token = h1_oblivious_post("/dns-query/0123abcd", b"abc", TARGET);
+    assert!(with_token.starts_with("HTTP/1.1 404 "), "{with_token}");
     let other_path = h1_oblivious_post("/other", b"abc", TARGET);
     assert!(other_path.starts_with("HTTP/1.1 404 "), "{other_path}");
     let no_service = h1_oblivious_post("/dns-query", b"abc", None);
