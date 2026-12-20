@@ -14,8 +14,8 @@ pub mod suffix_map;
 pub mod wire;
 
 pub use message::{
-    ede_code, Edns, Header, Message, Question, ResponseCode, EDE_OPTION, EDNS_CLIENT_SUBNET,
-    EDNS_PADDING, EDNS_TCP_KEEPALIVE, UNFRAGMENTED_UDP_PAYLOAD,
+    ede_code, Edns, Header, Message, Question, ResponseCode, EDE_OPTION, EDNS_CLIENT_MAC,
+    EDNS_CLIENT_SUBNET, EDNS_PADDING, EDNS_TCP_KEEPALIVE, UNFRAGMENTED_UDP_PAYLOAD,
 };
 pub use name::Name;
 pub use rdata::{normalize_ttls, DnsClass, Naptr, RData, Record, RecordType, Soa, MAX_TTL};

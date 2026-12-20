@@ -616,7 +616,7 @@ impl Generation {
         }
         shared
             .mac_cache
-            .follow(cfg.matches_by_mac())
+            .follow(cfg)
             .with_context(|| "Could not start the MAC neighbor refresh thread")?;
         let edge_restart: RestartHook = {
             let services = self.jobs.edge.clone();

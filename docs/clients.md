@@ -8,6 +8,12 @@ Depending on transport and network topology, OnetDNS may see:
 
 - the source IP address or subnet of the DNS connection;
 - an available MAC address on directly observable networks;
+- the MAC address of the device a DNS relay forwards for, when the relay is in
+  [`edns_mac_trusted`](reference/access-and-tls.md#edns_mac_trusted) and puts it in the query as
+  dnsmasq `--add-mac` does (EDNS option 65001). Run dnsmasq with `--strip-mac` as well; without it
+  dnsmasq passes on an option a device put in its own query, so the device can name itself by any
+  MAC address. The option from any other source names no one, and no query to an upstream carries
+  it;
 - on DoT, DoH, DoQ and DoH3, the identity a client certificate proves when
   [`tls_client_ca`](reference/access-and-tls.md#tls_client_ca) is set. It reads `mtls:` followed by
   the hex SHA-256 of the public key as the certificate encodes it (its SubjectPublicKeyInfo). For an
@@ -35,9 +41,9 @@ Depending on transport and network topology, OnetDNS may see:
 
 A NAT router, VPN gateway or proxy may hide the individual device address. Oblivious DoH hides it by design: a query relayed by an ODoH proxy shows only the proxy's address, so profiles, ACLs, rate limits and the query log apply to the proxy (see [Oblivious DoH](encrypted-dns.md#oblivious-doh)). An Ethernet MAC address is generally not preserved across routed networks. Do not assume a DHCP lease name, hostname or friendly dashboard label provides authenticated client identity. Nor does a MAC address: any device on the network can send another's, so a MAC address can deny a device in [`acl_deny_ids`](reference/access-and-tls.md#acl_deny_ids) but never allows one in [`acl_allow_ids`](reference/access-and-tls.md#acl_allow_ids).
 
-Send a query from the device, inspect its identity in Query log, and match that identity with `ids`, `client_ids`, or `mac`. Once a query matches a profile, Query log shows the profile's name and what matched it: the source address, a client certificate, a path token, the MAC address from the neighbor table, or the MAC address of the DHCPv4 lease this server gave the device. The lease counts only for an address the neighbor table does not list, such as a device that joined since the table was last read. Search by either with the `profile` and `profile_by` parameters of `GET /v1/querylog/search`.
+Send a query from the device, inspect its identity in Query log, and match that identity with `ids`, `client_ids`, or `mac`. Once a query matches a profile, Query log shows the profile's name and what matched it: the source address, a client certificate, a path token, the MAC address from the neighbor table, the MAC address of the DHCPv4 lease this server gave the device, or the MAC address a trusted relay put in the query. The lease counts only for an address the neighbor table does not list, such as a device that joined since the table was last read. Search by either with the `profile` and `profile_by` parameters of `GET /v1/querylog/search`.
 
-Client IDs match regardless of case, and a MAC address may be written with colons or hyphens (`aa:bb:cc:dd:ee:ff` or `AA-BB-CC-DD-EE-FF`). A `mac` value in any other form matches no device; `OnetDNS --cli check` and the server log warn about it.
+Client IDs match regardless of case, and a MAC address may be written with colons or hyphens (`aa:bb:cc:dd:ee:ff` or `AA-BB-CC-DD-EE-FF`). A `mac` value in any other form is refused: the configuration does not load, and `OnetDNS --cli check` reports where the value is.
 
 ## Client profile syntax
 

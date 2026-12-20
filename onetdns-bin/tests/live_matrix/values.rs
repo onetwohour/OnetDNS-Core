@@ -256,6 +256,7 @@ pub static DOMAINS: &[Domain] = &[
     d!("acl_unlisted", [r#""deny""#, r#""drop""#]),
     d!("acl_allow_ids", [UNSET, r#"["live-client"]"#]),
     d!("acl_deny_ids", [UNSET, r#"["blocked-client"]"#]),
+    d!("edns_mac_trusted", [UNSET, r#"["127.0.0.1/32"]"#]),
     d!("rate_limit_per_sec", [UNSET, "1000"]),
     d!("rate_limit_burst", [UNSET, "2000"]),
     d!("rate_limit_allow", [UNSET, r#"["127.0.0.1/32"]"#]),

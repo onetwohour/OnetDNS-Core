@@ -155,6 +155,7 @@ Top-level keys are indexed alphabetically below.
 [`ecs_custom_ip`](core.md#ecs_custom_ip)
 [`ecs_mode`](core.md#ecs_mode)
 [`edns_buffer_size`](core.md#edns_buffer_size)
+[`edns_mac_trusted`](access-and-tls.md#edns_mac_trusted)
 [`edns_padding_block`](core.md#edns_padding_block)
 [`edns_tcp_keepalive_secs`](core.md#edns_tcp_keepalive_secs)
 [`empty_zones`](filtering.md#empty_zones)

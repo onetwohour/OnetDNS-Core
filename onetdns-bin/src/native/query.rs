@@ -8,6 +8,7 @@ use std::sync::atomic::Ordering;
 use std::time::SystemTime;
 
 use onetdns_control::Action;
+use onetdns_core::mac::MacText;
 use onetdns_core::{
     AclDecision, ClientId, ClientInfo, FilterExplanation, FilterVerdict, RateDecision, RateLimiter,
     RewriteTarget, Transport,
@@ -98,16 +99,22 @@ impl NativeServer {
         Some(m)
     }
 
-    /// The ID is the identity the transport verified, else the hardware address of the source. A
-    /// dual-stack socket sees IPv4 clients as IPv4-mapped IPv6, which IPv4 rules would not match.
-    pub(crate) fn identify<'a>(&self, ctx: &RequestCtx<'a>) -> ClientInfo<'a> {
+    /// The ID is the identity the transport verified, else the hardware address of the device: the
+    /// one a trusted relay puts in `query`, else the source's. Paths that read only the wire pass
+    /// no `query`, and they take no query with an option other than padding. A dual-stack socket
+    /// sees IPv4 clients as IPv4-mapped IPv6, which IPv4 rules would not match.
+    pub(crate) fn identify<'a>(
+        &self,
+        ctx: &RequestCtx<'a>,
+        query: Option<&Message>,
+    ) -> ClientInfo<'a> {
         let source_ip = ctx.src.ip().to_canonical();
         ClientInfo {
             source_ip,
-            client_id: ctx
-                .auth_identity
-                .map(ClientId::from)
-                .or_else(|| self.mac_cache.lookup(source_ip)),
+            client_id: ctx.auth_identity.map(ClientId::from).or_else(|| {
+                self.mac_cache
+                    .lookup(source_ip, query.and_then(relayed_mac))
+            }),
             transport: core_transport(ctx.transport),
             authenticated: ctx.auth_identity.is_some(),
         }
@@ -130,8 +137,12 @@ impl NativeServer {
     /// drops_source, this also checks the client ID. With ID rules, the ID decides whether a client
     /// is listed, so clients the address check could not drop reach this point. Called after the
     /// query is read and before any response goes out.
-    pub(crate) fn access<'a>(&self, ctx: &RequestCtx<'a>) -> Option<(ClientInfo<'a>, AclDecision)> {
-        let client = self.identify(ctx);
+    pub(crate) fn access<'a>(
+        &self,
+        ctx: &RequestCtx<'a>,
+        request: &Message,
+    ) -> Option<(ClientInfo<'a>, AclDecision)> {
+        let client = self.identify(ctx, Some(request));
         match self.acl.check(&client) {
             AclDecision::Drop(reason) => {
                 note_dropped(client.source_ip, reason);
@@ -144,7 +155,7 @@ impl NativeServer {
     /// The ACL and rate limits for a message an Oblivious DoH proxy relays. The query inside is
     /// sealed, so nothing else applies, and the query log has nothing to record.
     pub(crate) fn admit_relay(&self, ctx: &RequestCtx) -> RelayAdmission {
-        let client = self.identify(ctx);
+        let client = self.identify(ctx, None);
         match self.acl.check(&client) {
             AclDecision::Drop(reason) => {
                 note_dropped(client.source_ip, reason);
@@ -1129,7 +1140,14 @@ pub(crate) fn dnstap_proto(t: RtTransport) -> onetdns_control::DnstapProtocol {
     }
 }
 
-pub(crate) fn read_cookie(request: &Message) -> Option<Vec<u8>> {
+/// The MAC address a forwarder put in `query` for the device it relays for.
+fn relayed_mac(query: &Message) -> Option<MacText> {
+    let (_, mac) =
+        Edns::options_in(query.opt()?).find(|&(code, _)| code == onetdns_proto::EDNS_CLIENT_MAC)?;
+    Some(MacText::new(mac.try_into().ok()?))
+}
+
+fn read_cookie(request: &Message) -> Option<Vec<u8>> {
     let opt = request.opt()?;
     let edns = Edns::from_record(opt)?;
     edns.options
@@ -1158,6 +1176,7 @@ fn strip_client_hop_edns(request: &mut Message) {
                     | OPT_NSID
                     | onetdns_proto::EDNS_TCP_KEEPALIVE
                     | onetdns_proto::EDNS_PADDING
+                    | onetdns_proto::EDNS_CLIENT_MAC
             )
         });
         *record = edns
@@ -1213,15 +1232,19 @@ mod tests {
     #[test]
     /// Stripping more would change the response.
     fn client_hop_edns_is_stripped_before_resolver_and_semantic_options_remain() {
-        fn request(cookie: u8) -> Message {
+        fn request(client: u8) -> Message {
             let mut request = q("edns-hop.example");
             let mut edns = Edns {
                 udp_payload: 1232,
                 dnssec_ok: true,
                 ..Default::default()
             };
-            edns.options.push((OPT_COOKIE, vec![cookie; 8]));
+            edns.options.push((OPT_COOKIE, vec![client; 8]));
             edns.options.push((OPT_NSID, Vec::new()));
+            edns.options.push((
+                onetdns_proto::EDNS_CLIENT_MAC,
+                vec![0xaa, 0xbb, 0xcc, 0xdd, 0xee, client],
+            ));
             edns.options
                 .push((onetdns_proto::EDNS_TCP_KEEPALIVE, vec![0, 10]));
             edns.options
@@ -1246,7 +1269,7 @@ mod tests {
         assert_eq!(
             first.try_encode().unwrap(),
             second.try_encode().unwrap(),
-            "client cookie must not split cache keys"
+            "client cookies and relayed MAC addresses must not split cache keys"
         );
         let edns = first.opt().and_then(Edns::from_record).unwrap();
         assert!(edns.dnssec_ok, "DO is resolver-semantic");

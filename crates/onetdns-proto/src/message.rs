@@ -551,6 +551,41 @@ pub const EDNS_CLIENT_SUBNET: u16 = 8;
 /// RFC 7830.
 pub const EDNS_PADDING: u16 = 12;
 
+/// The 6-byte hardware address of the device a forwarder relays for, as dnsmasq `--add-mac` adds
+/// it, under a code RFC 6891 leaves for local use.
+pub const EDNS_CLIENT_MAC: u16 = 65001;
+
+/// The options in OPT RDATA as (code, data), borrowed from it. A cut option header or a length past
+/// the remaining bytes ends them with an error, so validating, copying and reading share one parser
+/// and cannot disagree on strictness.
+struct EdnsOptions<'a> {
+    raw: &'a [u8],
+}
+
+impl<'a> Iterator for EdnsOptions<'a> {
+    type Item = Result<(u16, &'a [u8]), ProtoError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.raw.is_empty() {
+            return None;
+        }
+        let Some((&[c0, c1, l0, l1], rest)) = std::mem::take(&mut self.raw).split_first_chunk()
+        else {
+            return Some(Err(ProtoError::Message(
+                "EDNS option header is truncated".into(),
+            )));
+        };
+        let Some((data, rest)) = rest.split_at_checked(usize::from(u16::from_be_bytes([l0, l1])))
+        else {
+            return Some(Err(ProtoError::Message(
+                "EDNS option data is truncated".into(),
+            )));
+        };
+        self.raw = rest;
+        Some(Ok((u16::from_be_bytes([c0, c1]), data)))
+    }
+}
+
 /// Extended DNS Error info codes this server sends; only those in use. An rcode alone does not say
 /// why, so clients could not tell a block from an outage.
 pub mod ede_code {
@@ -629,44 +664,30 @@ impl Edns {
         }
     }
 
-    /// Calls `visit` for each (code, data). Validation and collection share this, so they cannot
-    /// disagree on strictness. Errors on a cut option header or a length past the remaining bytes.
-    fn visit_options(raw: &[u8], mut visit: impl FnMut(u16, &[u8])) -> Result<(), ProtoError> {
-        let mut i = 0usize;
-        while i < raw.len() {
-            if raw.len() - i < 4 {
-                return Err(ProtoError::Message(
-                    "EDNS option header is truncated".into(),
-                ));
-            }
-            let code = u16::from_be_bytes([raw[i], raw[i + 1]]);
-            let len = u16::from_be_bytes([raw[i + 2], raw[i + 3]]) as usize;
-            i += 4;
-            let end = i
-                .checked_add(len)
-                .ok_or_else(|| ProtoError::Message("EDNS option length overflowed".into()))?;
-            if end > raw.len() {
-                return Err(ProtoError::Message("EDNS option data is truncated".into()));
-            }
-            visit(code, &raw[i..end]);
-            i = end;
-        }
-        Ok(())
-    }
-
     /// Validates without copying options and returns the extended rcode's high 8 bits, which
     /// combine with the header rcode into 12.
     fn validate_record(rec: &Record) -> Result<u8, ProtoError> {
         let (ttl, raw) = Self::record_parts(rec)?;
-        Self::visit_options(raw, |_, _| {})?;
+        for option in (EdnsOptions { raw }) {
+            option?;
+        }
         Ok(((ttl >> 24) & 0xff) as u8)
+    }
+
+    /// The options of an OPT record as (code, data), without copying them. Parsing refuses an OPT
+    /// record with a malformed option, so those of a parsed message come out whole; a record built
+    /// otherwise ends at its first malformed one.
+    pub fn options_in(rec: &Record) -> impl Iterator<Item = (u16, &[u8])> + '_ {
+        let raw = Self::record_parts(rec).map_or(&[][..], |(_, raw)| raw);
+        EdnsOptions { raw }.map_while(Result::ok)
     }
 
     /// Copies the options too.
     pub fn try_from_record(rec: &Record) -> Result<Edns, ProtoError> {
         let (ttl, raw) = Self::record_parts(rec)?;
-        let mut options = vec![];
-        Self::visit_options(raw, |code, data| options.push((code, data.to_vec())))?;
+        let options = EdnsOptions { raw }
+            .map(|option| option.map(|(code, data)| (code, data.to_vec())))
+            .collect::<Result<_, _>>()?;
         Ok(Edns {
             udp_payload: rec.class.0,
             extended_rcode: ((ttl >> 24) & 0xff) as u8,
@@ -925,6 +946,35 @@ mod edns_option_tests {
             .find(|(c, _)| *c == EDNS_TCP_KEEPALIVE)
             .unwrap();
         assert_eq!(kv.1, vec![0x00, 0x64]);
+    }
+
+    #[test]
+    fn options_are_read_in_place_up_to_the_first_malformed_one() {
+        const MAC: [u8; 6] = [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x0f];
+        let mut edns = Edns::default();
+        edns.options.push((EDNS_PADDING, vec![0; 3]));
+        edns.options.push((EDNS_CLIENT_MAC, MAC.to_vec()));
+        let mut query = Message::query(1, Name::from_str("x.test").unwrap(), RecordType::A);
+        query.additionals.push(edns.try_to_record().unwrap());
+        let parsed = Message::parse(&query.try_encode().unwrap()).unwrap();
+        assert_eq!(
+            Edns::options_in(parsed.opt().unwrap()).collect::<Vec<_>>(),
+            [(EDNS_PADDING, &[0; 3][..]), (EDNS_CLIENT_MAC, &MAC[..])]
+        );
+
+        let mut cut = edns.try_to_record().unwrap();
+        if let crate::rdata::RData::Unknown(_, raw) = &mut cut.rdata {
+            raw.pop();
+        }
+        assert_eq!(
+            Edns::options_in(&cut).collect::<Vec<_>>(),
+            [(EDNS_PADDING, &[0; 3][..])],
+            "reading stops before the cut option"
+        );
+        assert!(
+            Edns::from_record(&cut).is_none(),
+            "copying the options refuses the same record"
+        );
     }
 }
 

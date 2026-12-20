@@ -34,6 +34,8 @@ pub(crate) enum ApplyGroup {
     Listeners,
     LocalTtl,
     Log,
+    /// Swaps nothing itself: `MacCache::follow` takes every config that is applied.
+    MacCache,
     MacVendor,
     /// Only what is shown on screen changes.
     Metadata,
@@ -607,6 +609,7 @@ static KEYS: &[KeySpec] = &[
     key!(acl_unlisted, Hot(Acl), Shared, Lanes::OPEN),
     key!(acl_allow_ids, Hot(Acl), Shared, Lanes::OPEN),
     key!(acl_deny_ids, Hot(Acl), Shared, Lanes::OPEN),
+    key!(edns_mac_trusted, Hot(MacCache), Shared, Lanes::OPEN),
     key!(rate_limit_per_sec, Hot(RateLimit), Shared, Lanes::OPEN),
     key!(rate_limit_burst, Hot(RateLimit), Shared, Lanes::OPEN),
     key!(run_as_user, NewGeneration, Node, Lanes::OPEN),

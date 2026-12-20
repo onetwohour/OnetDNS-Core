@@ -1,6 +1,7 @@
 //! Client hardware addresses and vendors. A source on the server's own network is named by the MAC
-//! address the system neighbor table gives, else by the DHCPv4 lease the server gave it; client
-//! profiles, views and `acl_deny_ids` can name it.
+//! address the system neighbor table gives, else by the DHCPv4 lease the server gave it, and a
+//! relay in `edns_mac_trusted` names the device it relays for by the MAC address it puts in the
+//! query; client profiles, views and `acl_deny_ids` can name it.
 //!
 //! A failed read of the table leaves devices without a lease unnamed, so rules that name them match
 //! nothing until a read works.
@@ -11,8 +12,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
+use onetdns_config::Config;
 use onetdns_core::client::ClientId;
-use onetdns_core::{MutexExt, SnapshotCell};
+use onetdns_core::mac::MacText;
+use onetdns_core::{MutexExt, NetIndex, SnapshotCell};
 use onetdns_edge::dhcp::LeaseHolders;
 
 mod neighbors;
@@ -31,6 +34,8 @@ pub struct MacCache {
     map: Arc<SnapshotCell<Neighbors>>,
     /// The DHCPv4 pool's, while the server runs one.
     leases: SnapshotCell<Option<Arc<SnapshotCell<LeaseHolders>>>>,
+    /// Sources trusted to name the device they relay for (`edns_mac_trusted`).
+    relays: SnapshotCell<NetIndex>,
     /// Lookups answer only while the config names a MAC address.
     wanted: AtomicBool,
     refresh: Mutex<Refresh>,
@@ -43,6 +48,7 @@ impl Default for MacCache {
         Self {
             map: Arc::new(SnapshotCell::from_pointee(HashMap::new())),
             leases: SnapshotCell::from_pointee(None),
+            relays: SnapshotCell::from_pointee(NetIndex::default()),
             wanted: AtomicBool::new(false),
             refresh: Mutex::default(),
             stop: Arc::default(),
@@ -63,9 +69,13 @@ enum Refresh {
 }
 
 impl MacCache {
-    /// The neighbor table decides an address it lists, even one it names no device for: the
-    /// device that sent is the one it saw.
-    pub fn lookup(&self, ip: IpAddr) -> Option<ClientId<'static>> {
+    /// `relayed`, the MAC address in the query, if `ip` is a trusted relay; else the device the
+    /// neighbor table or a lease names for `ip`. The neighbor table decides an address it lists,
+    /// even one it names no device for: the device that sent is the one it saw.
+    pub fn lookup(&self, ip: IpAddr, relayed: Option<MacText>) -> Option<ClientId<'static>> {
+        if let Some(mac) = relayed.filter(|_| self.relays.load().contains(&ip)) {
+            return Some(ClientId::Relay(mac));
+        }
         if !self.wanted.load(Ordering::Relaxed) {
             return None;
         }
@@ -92,9 +102,10 @@ impl MacCache {
         Arc::new(cache)
     }
 
-    /// Looks clients up while `wanted`, which is whether the config names a MAC address
-    /// (`Config::matches_by_mac`). The first time, starts the refresh thread.
-    pub(crate) fn follow(&self, wanted: bool) -> std::io::Result<()> {
+    /// Looks clients up while `cfg` names a MAC address (`Config::matches_by_mac`), the first time
+    /// starting the refresh thread, and trusts the relays it lists in `edns_mac_trusted`.
+    pub(crate) fn follow(&self, cfg: &Config) -> std::io::Result<()> {
+        let wanted = cfg.matches_by_mac();
         if wanted {
             let mut refresh = self.refresh.lock_recover();
             if matches!(*refresh, Refresh::Idle) {
@@ -105,6 +116,8 @@ impl MacCache {
                 );
             }
         }
+        self.relays
+            .store(Arc::new(NetIndex::new(&cfg.edns_mac_trusted)));
         self.wanted.store(wanted, Ordering::Relaxed);
         Ok(())
     }
@@ -188,7 +201,15 @@ impl Drop for MacCache {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use onetdns_core::mac::MacText;
+    use onetdns_core::client::ClientSource;
+
+    /// Names a MAC address, so lookups answer, and trusts `relays`.
+    fn naming_mac(relays: &[&str]) -> Config {
+        let mut cfg = Config::default();
+        cfg.acl_deny_ids.push("02:00:00:00:00:00".into());
+        cfg.edns_mac_trusted = relays.iter().map(|net| net.parse().unwrap()).collect();
+        cfg
+    }
 
     #[test]
     /// A config that names a MAC address turns lookups on whenever it arrives, and off when it
@@ -199,7 +220,7 @@ mod tests {
             MacText::new([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff]),
         )]));
         let device = || {
-            c.lookup("192.168.1.5".parse().unwrap())
+            c.lookup("192.168.1.5".parse().unwrap(), None)
                 .map(|id| (*id).to_owned())
         };
         assert_eq!(
@@ -207,22 +228,65 @@ mod tests {
             None,
             "MAC 주소를 적지 않은 설정에서는 조회하지 않아야 합니다"
         );
-        c.follow(true).unwrap();
+        c.follow(&naming_mac(&[])).unwrap();
         assert_eq!(device().as_deref(), Some("aa:bb:cc:dd:ee:ff"));
-        assert!(c.lookup("10.0.0.1".parse().unwrap()).is_none());
-        c.follow(false).unwrap();
+        assert!(c.lookup("10.0.0.1".parse().unwrap(), None).is_none());
+        c.follow(&Config::default()).unwrap();
         assert_eq!(
             device(),
             None,
             "MAC 주소가 설정에서 빠지면 조회를 멈춰야 합니다"
         );
-        c.follow(true).unwrap();
+        c.follow(&naming_mac(&[])).unwrap();
         assert_eq!(device().as_deref(), Some("aa:bb:cc:dd:ee:ff"));
     }
 
     #[test]
+    /// A relay the config trusts names the device it relays for whether or not the config names a
+    /// MAC address; any other source is named by its own.
+    fn only_a_trusted_relay_names_the_device_it_relays_for() {
+        let [relay, other]: [IpAddr; 2] =
+            ["192.168.1.1", "192.168.1.5"].map(|ip| ip.parse().unwrap());
+        let own = MacText::new([0x02, 0, 0, 0, 0, 1]);
+        let behind = MacText::new([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x0f]);
+        let c = MacCache::fixed(HashMap::from([(relay, own), (other, own)]));
+        let named = |ip, relayed| {
+            c.lookup(ip, relayed)
+                .map(|id| (id.source(), (*id).to_owned()))
+        };
+        let relaying = Config {
+            edns_mac_trusted: vec!["192.168.1.1/32".parse().unwrap()],
+            ..Config::default()
+        };
+        c.follow(&relaying).unwrap();
+        assert_eq!(
+            named(relay, Some(behind)),
+            Some((ClientSource::Relay, behind.to_string())),
+            "MAC 주소를 적지 않은 설정에서도 중계기가 알린 MAC 으로 기기를 찾아야 합니다"
+        );
+        assert_eq!(named(other, Some(behind)), None);
+
+        c.follow(&naming_mac(&["192.168.1.1/32"])).unwrap();
+        assert_eq!(
+            named(other, Some(behind)),
+            Some((ClientSource::Neighbor, own.to_string())),
+            "믿지 않는 주소는 질의가 알린 MAC 대신 자기 MAC 으로 찾아야 합니다"
+        );
+        assert_eq!(
+            named(relay, None),
+            Some((ClientSource::Neighbor, own.to_string())),
+            "MAC 을 알리지 않은 중계기의 질의는 중계기 자신의 것이어야 합니다"
+        );
+        c.follow(&naming_mac(&[])).unwrap();
+        assert_eq!(
+            named(relay, Some(behind)),
+            Some((ClientSource::Neighbor, own.to_string())),
+            "설정에서 빠진 중계기는 더 믿지 않아야 합니다"
+        );
+    }
+
+    #[test]
     fn a_lease_names_only_an_address_the_neighbor_table_does_not_list() {
-        use onetdns_core::client::ClientSource;
         use std::net::Ipv4Addr;
 
         let seen = MacText::new([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff]);
@@ -237,9 +301,9 @@ mod tests {
             .into_iter()
             .collect();
         c.follow_leases(Some(Arc::new(SnapshotCell::from_pointee(holders))));
-        c.follow(true).unwrap();
+        c.follow(&naming_mac(&[])).unwrap();
         let named = |ip: Ipv4Addr| {
-            c.lookup(ip.into())
+            c.lookup(ip.into(), None)
                 .map(|id| (id.source(), (*id).to_owned()))
         };
         assert_eq!(
@@ -273,20 +337,20 @@ mod tests {
             Refresh::Running(thread) => Some(thread.thread().id()),
             _ => None,
         };
-        c.follow(false).unwrap();
+        c.follow(&Config::default()).unwrap();
         assert_eq!(
             running(&c),
             None,
             "MAC 주소를 적지 않은 설정은 갱신 스레드를 시작하지 않아야 합니다"
         );
-        c.follow(true).unwrap();
+        c.follow(&naming_mac(&[])).unwrap();
         let first = running(&c);
         assert!(
             first.is_some(),
             "처음 MAC 주소를 적은 설정이 갱신 스레드를 시작해야 합니다"
         );
-        c.follow(false).unwrap();
-        c.follow(true).unwrap();
+        c.follow(&Config::default()).unwrap();
+        c.follow(&naming_mac(&[])).unwrap();
         assert_eq!(running(&c), first, "갱신 스레드는 한 번만 시작해야 합니다");
         let map = Arc::clone(&c.map);
         drop(c);

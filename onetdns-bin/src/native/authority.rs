@@ -103,7 +103,8 @@ impl NativeServer {
         let edns = has_opt.then_some(features.edns_buffer.0);
         let acl_trivially_allows = self.acl.is_trivially_allow();
         let rate_limiters_active = self.rate_limiters.is_active();
-        let client = (!acl_trivially_allows || rate_limiters_active).then(|| self.identify(ctx));
+        let client =
+            (!acl_trivially_allows || rate_limiters_active).then(|| self.identify(ctx, None));
         if !acl_trivially_allows
             && self
                 .acl
@@ -176,7 +177,7 @@ impl NativeServer {
         }
         let client = match client {
             Some(client) => client,
-            None => self.identify(ctx),
+            None => self.identify(ctx, None),
         };
         let filter = self.filter.load();
         let client = filter.client(client);

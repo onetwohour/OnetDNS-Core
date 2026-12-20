@@ -415,19 +415,26 @@ impl NativeServer {
 pub(super) fn note_rejection(action: Action, client: &ClientInfo) {
     static DENIED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     static THROTTLED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let (counter, denied) = match action {
-        Action::Denied => (&DENIED, true),
-        Action::Throttled => (&THROTTLED, false),
+    let counter = match action {
+        Action::Denied => &DENIED,
+        Action::Throttled => &THROTTLED,
         _ => return,
     };
     let count = counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
     if !count.is_power_of_two() {
         return;
     }
-    if denied {
-        onetdns_core::warn!(event = "dns.client_rejected", reason = "acl", client = %client.source_ip, count = count, "Blocked a query from an address that is not allowed");
-    } else {
-        onetdns_core::warn!(event = "dns.client_rejected", reason = "rate_limit", client = %client.source_ip, count = count, "Blocked a rate-limited query");
+    match (action, client.client_id) {
+        (Action::Throttled, _) => {
+            onetdns_core::warn!(event = "dns.client_rejected", reason = "rate_limit", client = %client.source_ip, count = count, "Blocked a rate-limited query");
+        }
+        // A relay's address stands for every device behind it, so the ID names the one refused.
+        (_, Some(id)) => {
+            onetdns_core::warn!(event = "dns.client_rejected", reason = "acl", client = %client.source_ip, client_id = %&*id, client_id_from = id.source().name(), count = count, "Blocked a query from a client that is not allowed");
+        }
+        (_, None) => {
+            onetdns_core::warn!(event = "dns.client_rejected", reason = "acl", client = %client.source_ip, count = count, "Blocked a query from an address that is not allowed");
+        }
     }
 }
 

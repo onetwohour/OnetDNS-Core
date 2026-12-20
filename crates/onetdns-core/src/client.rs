@@ -95,6 +95,7 @@ impl ClientInfo<'_> {
             None => None,
             Some(ClientId::Neighbor(mac)) => Some(ClientId::Neighbor(mac)),
             Some(ClientId::Lease(mac)) => Some(ClientId::Lease(mac)),
+            Some(ClientId::Relay(mac)) => Some(ClientId::Relay(mac)),
             Some(ClientId::Certificate(_) | ClientId::Token(_)) => return None,
         };
         Some(ClientInfo {
@@ -119,6 +120,9 @@ pub enum ClientId<'a> {
     /// The hardware address of the DHCPv4 lease the server gave the source address, which the
     /// neighbor table does not list.
     Lease(MacText),
+    /// The hardware address a relay in `edns_mac_trusted` put in the query, for the device it relays
+    /// for.
+    Relay(MacText),
 }
 
 impl ClientId<'_> {
@@ -128,6 +132,7 @@ impl ClientId<'_> {
             ClientId::Token(_) => ClientSource::Token,
             ClientId::Neighbor(_) => ClientSource::Neighbor,
             ClientId::Lease(_) => ClientSource::Lease,
+            ClientId::Relay(_) => ClientSource::Relay,
         }
     }
 
@@ -144,7 +149,7 @@ impl Deref for ClientId<'_> {
     fn deref(&self) -> &str {
         match self {
             ClientId::Certificate(name) | ClientId::Token(name) => name,
-            ClientId::Neighbor(mac) | ClientId::Lease(mac) => mac.as_str(),
+            ClientId::Neighbor(mac) | ClientId::Lease(mac) | ClientId::Relay(mac) => mac.as_str(),
         }
     }
 }
@@ -172,15 +177,18 @@ pub enum ClientSource {
     Neighbor,
     /// The hardware address of its source address's DHCPv4 lease.
     Lease,
+    /// The hardware address a trusted relay put in the query.
+    Relay,
 }
 
 impl ClientSource {
-    const ALL: [ClientSource; 5] = [
+    const ALL: [ClientSource; 6] = [
         ClientSource::Address,
         ClientSource::Certificate,
         ClientSource::Token,
         ClientSource::Neighbor,
         ClientSource::Lease,
+        ClientSource::Relay,
     ];
 
     /// What the query log keeps; changing one reads old logs as another source.
@@ -191,6 +199,7 @@ impl ClientSource {
             ClientSource::Neighbor => 3,
             ClientSource::Lease => 4,
             ClientSource::Token => 5,
+            ClientSource::Relay => 6,
         }
     }
 
@@ -206,6 +215,7 @@ impl ClientSource {
             ClientSource::Token => "token",
             ClientSource::Neighbor => "mac",
             ClientSource::Lease => "dhcp",
+            ClientSource::Relay => "edns-mac",
         }
     }
 
@@ -456,6 +466,20 @@ mod tests {
     }
 
     #[test]
+    fn every_source_reads_back_from_its_code_and_name() {
+        for source in ClientSource::ALL {
+            assert_eq!(
+                (
+                    ClientSource::from_code(source.code()),
+                    ClientSource::from_name(source.name())
+                ),
+                (Some(source), Some(source)),
+                "출처마다 코드와 이름이 달라야 질의 로그가 다른 출처로 읽히지 않습니다"
+            );
+        }
+    }
+
+    #[test]
     fn only_a_client_without_a_borrowed_id_outlives_its_query() {
         let anonymous = ClientInfo {
             source_ip: "192.0.2.1".parse().unwrap(),
@@ -475,7 +499,13 @@ mod tests {
             ]))),
             ..anonymous
         };
-        for client in [anonymous, device, leased] {
+        let relayed = ClientInfo {
+            client_id: Some(ClientId::Relay(MacText::new([
+                0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x0f,
+            ]))),
+            ..anonymous
+        };
+        for client in [anonymous, device, leased, relayed] {
             let kept = client
                 .detached()
                 .expect("빌린 ID 가 없는 클라이언트는 질의 뒤까지 둘 수 있어야 합니다");

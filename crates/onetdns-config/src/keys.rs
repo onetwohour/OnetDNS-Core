@@ -182,6 +182,7 @@ keys! {
         acl_unlisted: AclUnlisted = AclUnlisted::Deny;
         acl_allow_ids: Vec<String> = vec![];
         acl_deny_ids: Vec<String> = vec![];
+        edns_mac_trusted: Vec<IpNet> = vec![], meta: "192.168.1.1/32";
         rate_limit_per_sec: u32 = 0, meta: "qps";
         rate_limit_burst: u32 = 0;
         run_as_user: Option<String> = None;

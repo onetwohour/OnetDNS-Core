@@ -151,8 +151,9 @@ fn hot_apply_redecides_whether_to_collect() {
 }
 
 #[test]
-/// A hot-applied change starts no generation, so the advisories it brings (a `mac` that is no
-/// address, a client entry that names no domain) would reach the log only at the next restart.
+/// A hot-applied change starts no generation, so the advisories it brings (a MAC address in
+/// `acl_allow_ids`, a path token no client entry lists) would reach the log only at the next
+/// restart.
 ///
 /// Removing this call loses them silently; nothing else fails.
 fn hot_apply_logs_the_advisories_a_change_brings() {

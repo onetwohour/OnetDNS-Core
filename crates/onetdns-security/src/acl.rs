@@ -367,13 +367,17 @@ mod tests {
     }
 
     #[test]
-    /// The neighbor table and a DHCP lease report whatever MAC address a device sends, and anyone
-    /// on the network can send another's.
+    /// The neighbor table, a DHCP lease and a relay report whatever MAC address a device sends, and
+    /// anyone on the network can send another's.
     fn a_mac_address_never_allows() {
         let acl =
             IpAcl::new(vec![], vec![], false).with_ids(vec!["aa:bb:cc:dd:ee:0f".into()], vec![]);
         let mac = onetdns_core::mac::MacText::new([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x0f]);
-        for id in [ClientId::Neighbor(mac), ClientId::Lease(mac)] {
+        for id in [
+            ClientId::Neighbor(mac),
+            ClientId::Lease(mac),
+            ClientId::Relay(mac),
+        ] {
             let device = ClientInfo {
                 client_id: Some(id),
                 ..client("8.8.8.8")

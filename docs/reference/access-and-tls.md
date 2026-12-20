@@ -96,7 +96,20 @@ Identities a transport verified, allowed on encrypted transports: a client certi
 acl_deny_ids = ["mtls:fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210", "aa:bb:cc:dd:ee:ff"]
 ```
 
-Clients denied by identity: a client certificate's, written as in `acl_allow_ids`, or the MAC address of a device on the server's own network. A device can change its MAC address to get past such an entry.
+Clients denied by identity: a client certificate's, written as in `acl_allow_ids`, or the MAC address of a device on the server's own network or behind a relay in [`edns_mac_trusted`](#edns_mac_trusted). A device can change its MAC address to get past such an entry.
+
+### `edns_mac_trusted`
+
+**Type:** array  
+**Default:** `[]`
+
+**TOML:**
+
+```toml
+edns_mac_trusted = ["192.168.1.1/32"]
+```
+
+Address ranges of DNS relays whose queries name the device they forward for by the MAC address in EDNS option 65001, as dnsmasq `--add-mac` writes it. Client profiles, views and [`acl_deny_ids`](#acl_deny_ids) then see that device, and the query log shows its MAC address; a query without the option is the relay's own. Anyone who can send from these addresses can name any device, so list only relays you run, and run dnsmasq with `--strip-mac` too (see [Identify the actual client](../clients.md#identify-the-actual-client)). No query to an upstream carries the option. Rate limits still count the relay's own address, which all the devices behind it share; list a busy relay in [`rate_limit_allow`](#rate_limit_allow).
 
 ### `rate_limit_per_sec`
 

@@ -26,8 +26,6 @@ use crate::native::lane::{reactor_response_edns, LaneClient, LaneState, LANE, MA
 use crate::native::observe::note_dropped;
 use crate::native::observe::FilterRuleLabel;
 use crate::native::observe::Tap;
-#[cfg(unix)]
-use crate::native::query::read_cookie;
 use crate::native::response::{
     block_rcode, edns_error_resp, error_resp, finalize, postprocess, with_ede, write_block_wire,
 };
@@ -215,10 +213,13 @@ impl Handler for NativeServer {
         if request.header.recursion_available || request.header.rcode != 0 {
             return R::Fallback;
         }
-        // With lenient cookies only cookie-less queries come here. A COOKIE query needs the normal
-        // path to issue and verify server cookies; answering here would look as if cookies were
-        // off.
-        if f.cookies.keeper.is_some() && read_cookie(&request).is_some() {
+        // Like the wire scanner, this lane takes no option but padding. The normal path reads the
+        // others or strips them before keying the cache: a COOKIE to issue and verify, NSID to
+        // answer, the MAC address a trusted relay names its device by. Answered here, they would go
+        // unread and split the cache key.
+        if request.opt().is_some_and(|opt| {
+            Edns::options_in(opt).any(|(code, _)| code != onetdns_proto::EDNS_PADDING)
+        }) {
             return R::Fallback;
         }
         // This lane skips handle_inner's EDNS version negotiation. RFC 6891 requires BADVERS for an
@@ -247,7 +248,7 @@ impl Handler for NativeServer {
             return R::Fallback;
         }
         // The lane keeps the client until the answer arrives.
-        let Some(client) = self.identify(ctx).detached() else {
+        let Some(client) = self.identify(ctx, Some(&request)).detached() else {
             return R::Fallback;
         };
         if self.acl.check(&client) != AclDecision::Allow {
@@ -536,7 +537,7 @@ impl NativeServer {
         // Ahead of TSIG errors, which go out before admission, so a dropped client gets no response
         // at all. With client-ID rules the ID decides whether a client is listed, not just the
         // address.
-        let (client, acl) = self.access(ctx)?;
+        let (client, acl) = self.access(ctx, request)?;
         let filter = self.filter.load();
         let client = filter.client(client);
         let timer = onetdns_control::RequestTimer::start();
@@ -597,7 +598,7 @@ impl NativeServer {
     /// For paths that answer before resolving. Responses outside the pipeline must also pass access
     /// control and rate limits, or that path becomes an open amplifier.
     pub fn client_allowed(&self, ctx: &RequestCtx) -> bool {
-        let client = self.identify(ctx);
+        let client = self.identify(ctx, None);
         match self.acl.check(&client) {
             AclDecision::Allow => {}
             AclDecision::Deny => return false,
@@ -709,7 +710,7 @@ impl NativeServer {
         out: &mut onetdns_proto::Writer,
         now: std::time::Instant,
     ) -> Wire {
-        let client = self.identify(ctx);
+        let client = self.identify(ctx, None);
         if self.acl.check(&client) != AclDecision::Allow {
             return Wire::Fallback;
         }
@@ -779,7 +780,7 @@ impl NativeServer {
         if filter.has_client_specific_rules() {
             return ControlFlow::Break(Wire::Fallback);
         }
-        let client = filter.client(self.identify(ctx));
+        let client = filter.client(self.identify(ctx, None));
         if client.safe_search().unwrap_or(false) {
             return ControlFlow::Break(Wire::Fallback);
         }
@@ -844,7 +845,7 @@ impl NativeServer {
         if !is_xfr {
             return emit(self.answer(features, request, ctx)?.0).then_some(());
         }
-        let client = self.identify(ctx);
+        let client = self.identify(ctx, Some(request));
         let acl = self.acl.check(&client);
         if let AclDecision::Drop(reason) = acl {
             note_dropped(client.source_ip, reason);

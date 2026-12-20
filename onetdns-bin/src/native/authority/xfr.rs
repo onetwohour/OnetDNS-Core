@@ -42,7 +42,7 @@ impl NativeServer {
         if features.dnstap.is_some() {
             return None;
         }
-        let client = self.identify(ctx);
+        let client = self.identify(ctx, Some(request));
         if self.acl.check(&client) != AclDecision::Allow
             || !authority.xfr_allow.contains(&ctx.src.ip())
         {

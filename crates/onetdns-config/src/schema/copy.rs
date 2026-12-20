@@ -1197,6 +1197,17 @@ pub(super) static FIELD_COPY: &[FieldCopy] = &[
         description_zh: "要拒绝的客户端证书身份或 MAC 地址。",
     },
     FieldCopy {
+        key: "edns_mac_trusted",
+        label_ko: "MAC 주소를 믿고 받을 중계 서버",
+        label_en: "Relays trusted for MAC addresses",
+        label_ja: "MAC アドレスを信頼して受け取る中継サーバー",
+        label_zh: "可信任其转发 MAC 地址的中继服务器",
+        description_ko: "질의에 붙인 MAC 주소로 기기를 알리는 DNS 중계 서버(dnsmasq --add-mac)의 주소 대역이며, 이 대역에서는 어느 기기로든 질의할 수 있습니다.",
+        description_en: "DNS relays that name the device behind each query by the MAC address they add (dnsmasq --add-mac), so these addresses can query as any device.",
+        description_ja: "クエリに付けた MAC アドレスで機器を伝える DNS 中継サーバー (dnsmasq --add-mac) のアドレス範囲で、この範囲からはどの機器としてもクエリできます。",
+        description_zh: "以附加的 MAC 地址告知查询来自哪台设备的 DNS 中继服务器（dnsmasq --add-mac）的地址范围，这些地址可以以任何设备的身份查询。",
+    },
+    FieldCopy {
         key: "rate_limit_per_sec",
         label_ko: "클라이언트당 초당 질의 한도",
         label_en: "Queries per client per second",

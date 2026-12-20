@@ -253,7 +253,9 @@ fn ddr_only_preempts_its_owner_in_the_reactor_lane() {
 }
 
 #[test]
-fn lenient_cookie_keeps_plain_reactor_and_defers_cookie_requests() {
+/// The normal path reads every option but padding or strips it before keying the cache, so the lane
+/// leaves those queries to it whether cookies are on or off.
+fn the_reactor_lane_leaves_a_query_with_an_option_but_padding_to_the_normal_path() {
     use onetdns_runtime::ReactorDisposition;
 
     let (backend, cache) = lane_backend_and_cache();
@@ -274,32 +276,55 @@ fn lenient_cookie_keeps_plain_reactor_and_defers_cookie_requests() {
         60,
     )
     .with_reactor_lane(recursor, cache, 32);
-    update_features(&server, |features| {
-        features.cookies = CookiePolicy {
-            keeper: Some(Arc::new(CookieKeeper::from_secret(&[3; 16]))),
-            strict: false,
-        };
-    });
-
-    let mut with_cookie = q("cookie-reactor.example");
-    let mut edns = Edns::default();
-    edns.options.push((OPT_COOKIE, vec![1; 8]));
-    with_cookie.additionals.push(edns.try_to_record().unwrap());
+    let with_option = |name: &str, code: u16, data: Vec<u8>| {
+        let mut query = q(name);
+        let mut edns = Edns::default();
+        edns.options.push((code, data));
+        query.additionals.push(edns.try_to_record().unwrap());
+        query
+    };
     let submit = |request: &Message| {
         let packet = request.try_encode().unwrap();
         let mut out = onetdns_proto::Writer::with_limit(1232);
         server.reactor_submit(&packet, &ctx(), &mut out, Instant::now())
     };
-    assert_eq!(
-        submit(&with_cookie),
-        ReactorDisposition::Fallback,
-        "COOKIE 질의는 서버 쿠키를 발급하는 구조적 경로가 맡습니다"
-    );
-    assert_eq!(
-        submit(&q("plain-reactor.example")),
-        ReactorDisposition::Submitted,
-        "쿠키 없는 질의는 lenient 때문에 콜드 경로를 잃지 않습니다"
-    );
+    for keeper in [None, Some(Arc::new(CookieKeeper::from_secret(&[3; 16])))] {
+        let cookies = keeper.is_some();
+        update_features(&server, |features| {
+            features.cookies = CookiePolicy {
+                keeper: keeper.clone(),
+                strict: false,
+            };
+        });
+        for (code, data) in [
+            (OPT_COOKIE, vec![1; 8]),
+            (OPT_NSID, vec![]),
+            (onetdns_proto::EDNS_CLIENT_MAC, vec![0xaa; 6]),
+        ] {
+            assert_eq!(
+                submit(&with_option("option-reactor.example", code, data)),
+                ReactorDisposition::Fallback,
+                "옵션 {code} 이 붙은 질의는 그 옵션을 읽는 일반 경로가 맡아야 합니다(쿠키 {cookies})"
+            );
+        }
+        for (name, query) in [
+            (
+                "padded",
+                with_option(
+                    &format!("padded-{cookies}.example"),
+                    onetdns_proto::EDNS_PADDING,
+                    vec![0; 8],
+                ),
+            ),
+            ("plain", q(&format!("plain-{cookies}.example"))),
+        ] {
+            assert_eq!(
+                submit(&query),
+                ReactorDisposition::Submitted,
+                "{name} 질의는 레인이 맡아야 합니다(쿠키 {cookies})"
+            );
+        }
+    }
 }
 
 #[test]

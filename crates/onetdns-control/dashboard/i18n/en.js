@@ -203,6 +203,7 @@ I18N.en = {
   "값": "Value",
   "IPv4 임대": "IPv4 leases",
   "DHCP 임대": "DHCP lease",
+  "중계 서버가 알린 MAC 주소": "MAC address from a relay",
   "경로 토큰": "Path token",
   "장치 제조사": "Device manufacturer",
   "호스트명": "Hostname",

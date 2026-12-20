@@ -341,7 +341,9 @@ fn the_client_id_is_the_verified_identity_else_the_hardware_address_of_the_sourc
         "127.0.0.1".parse().unwrap(),
         onetdns_core::mac::MacText::new([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x0f]),
     )]));
-    neighbors.follow(true).unwrap();
+    let mut naming_mac = onetdns_config::Config::default();
+    naming_mac.acl_deny_ids.push("02:00:00:00:00:00".into());
+    neighbors.follow(&naming_mac).unwrap();
     let s = server("").with_mac_cache(neighbors);
     let identity = String::from("laptop");
     let verified = RequestCtx {
@@ -350,7 +352,7 @@ fn the_client_id_is_the_verified_identity_else_the_hardware_address_of_the_sourc
         ..ctx()
     };
 
-    let client = s.identify(&verified);
+    let client = s.identify(&verified, None);
     assert!(
         client.authenticated,
         "신원을 증명한 클라이언트는 인증된 클라이언트여야 합니다"
@@ -368,10 +370,13 @@ fn the_client_id_is_the_verified_identity_else_the_hardware_address_of_the_sourc
         "인증한 신원은 복사하지 않고 연결의 것을 빌려야 합니다"
     );
 
-    let anonymous = s.identify(&RequestCtx {
-        auth_identity: None,
-        ..verified
-    });
+    let anonymous = s.identify(
+        &RequestCtx {
+            auth_identity: None,
+            ..verified
+        },
+        None,
+    );
     assert_eq!(
         (anonymous.client_id.as_deref(), anonymous.authenticated),
         (Some("aa:bb:cc:dd:ee:0f"), false),
@@ -382,8 +387,78 @@ fn the_client_id_is_the_verified_identity_else_the_hardware_address_of_the_sourc
         ..ctx()
     };
     assert!(
-        s.identify(&unknown).client_id.is_none(),
+        s.identify(&unknown, None).client_id.is_none(),
         "이웃 표에 없는 주소에는 ID 가 없어야 합니다"
+    );
+}
+
+#[test]
+/// Anyone can put a MAC address in a query, so it names the device only in a query a trusted relay
+/// forwards; elsewhere the source's own counts. It is no proof of identity either way.
+fn a_trusted_relay_names_the_device_it_forwards_for() {
+    let mut cfg = onetdns_config::Config::default();
+    cfg.acl_deny_ids = vec!["aa:bb:cc:dd:ee:0f".into()];
+    cfg.edns_mac_trusted = vec!["127.0.0.1/32".parse().unwrap()];
+    let relay_mac = onetdns_core::mac::MacText::new([0x02, 0, 0, 0, 0, 1]);
+    let neighbors = crate::os::mac::MacCache::fixed(std::collections::HashMap::from([
+        ("127.0.0.1".parse().unwrap(), relay_mac),
+        ("127.0.0.2".parse().unwrap(), relay_mac),
+    ]));
+    neighbors.follow(&cfg).unwrap();
+    let mut s = server("").with_mac_cache(neighbors);
+    s.acl = Arc::new(IpAcl::allow_all().with_ids(vec![], cfg.acl_deny_ids.clone()));
+    let naming = |mac: &[u8]| {
+        let mut query = q("x.test");
+        let mut edns = Edns::default();
+        edns.options
+            .push((onetdns_proto::EDNS_CLIENT_MAC, mac.to_vec()));
+        query.additionals.push(edns.try_to_record().unwrap());
+        query
+    };
+    let denied = naming(&[0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x0f]);
+    let from_relay = ctx();
+    let elsewhere = RequestCtx {
+        src: "127.0.0.2:5555".parse().unwrap(),
+        ..ctx()
+    };
+
+    let client = s.identify(&from_relay, Some(&denied));
+    assert_eq!(
+        (
+            client.client_id.as_deref(),
+            client.client_id.map(|id| id.source()),
+            client.authenticated
+        ),
+        (
+            Some("aa:bb:cc:dd:ee:0f"),
+            Some(onetdns_core::client::ClientSource::Relay),
+            false
+        ),
+        "중계기가 알린 MAC 은 기기를 정하지만 인증된 신원은 아니어야 합니다"
+    );
+    let refused = s
+        .handle(&denied, &from_relay)
+        .expect("거부한 기기에도 응답 코드는 보내야 합니다");
+    assert_eq!(
+        refused.header.rcode,
+        ResponseCode::Refused.0,
+        "중계기가 전달한 질의는 중계기가 알린 기기의 규칙을 따라야 합니다"
+    );
+    assert_eq!(
+        s.identify(&elsewhere, Some(&denied)).client_id.as_deref(),
+        Some("02:00:00:00:00:01"),
+        "믿지 않는 주소에서 온 질의는 출발지의 MAC 으로 찾아야 합니다"
+    );
+    let answered = s
+        .handle(&denied, &elsewhere)
+        .expect("믿지 않는 주소가 적은 MAC 때문에 질의를 버렸습니다");
+    assert_eq!(answered.header.rcode, ResponseCode::NoError.0);
+    assert_eq!(
+        s.identify(&from_relay, Some(&naming(&[0xaa; 8])))
+            .client_id
+            .as_deref(),
+        Some("02:00:00:00:00:01"),
+        "6바이트가 아닌 옵션은 기기를 정하지 않아야 합니다"
     );
 }
 
