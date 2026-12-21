@@ -684,6 +684,12 @@ fn decline_requires_our_server_and_the_owned_requested_address() {
     assert!(pool.offers.contains_key(&identity));
 
     decline.options.last_mut().unwrap().1 = c.server_ip.octets().to_vec();
+    decline.options[1].1 = Ipv4Addr::from(ip + 1).octets().to_vec();
+    assert!(handle(&decline, &mut pool, &c).is_none());
+    assert!(pool.offers.contains_key(&identity));
+    assert!(pool.declined.is_empty());
+
+    decline.options[1].1 = Ipv4Addr::from(ip).octets().to_vec();
     let before = uptime().as_secs();
     assert!(handle(&decline, &mut pool, &c).is_none());
     let after = uptime().as_secs();

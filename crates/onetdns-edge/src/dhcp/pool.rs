@@ -606,7 +606,10 @@ impl LeasePool {
                 .leases
                 .get(identity)
                 .is_some_and(|lease| lease.ip == ip && lease.expiry > now);
-        if owns && !self.declined.contains_key(&ip) {
+        if !owns {
+            return;
+        }
+        if !self.declined.contains_key(&ip) {
             let removing = usize::from(self.leases.contains_key(identity))
                 .saturating_add(usize::from(self.offers.contains_key(identity)));
             if !self.admit_dynamic_after_removing(removing) {
@@ -620,7 +623,7 @@ impl LeasePool {
         if let Some((removed_ip, _, _)) = self.offers.remove(identity) {
             self.address_use.vacate(removed_ip);
         }
-        if owns && self.in_dynamic_range(ip) {
+        if self.in_dynamic_range(ip) {
             let expiry = lease_expiry(now, self.lease_secs);
             if self.declined.insert(ip, expiry).is_none() {
                 self.address_use.occupy(ip);
