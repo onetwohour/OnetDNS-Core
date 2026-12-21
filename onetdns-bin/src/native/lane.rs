@@ -31,6 +31,9 @@ pub(crate) const MAX_FALLBACK_QUEUE: usize = 256;
 
 #[cfg(unix)]
 pub(crate) struct LaneState {
+    /// Tells this lane's poll entries from those of a lane it replaced between collecting and
+    /// pumping, whose slots this lane does not have.
+    id: usize,
     /// The cache and recursion generation taken when this lane started.
     pub(crate) runtime: Arc<LaneRuntime>,
     pub(crate) reactor: onetdns_recurse::reactor::Reactor,
@@ -49,6 +52,10 @@ struct LaneFallback {
     /// Failures keep their kind. Collapsing them to None would report permanent failures as
     /// transport failures, and the client would get the wrong reason.
     done: LaneFallbackResults,
+    /// Rung for every answer put in `done`, which nothing else would wake the lane for. The thread
+    /// holds it too, so the port it rings stays this bell's until its last ring. None when the
+    /// thread did not start.
+    bell: Option<Arc<onetdns_core::poll::Bell>>,
 }
 
 #[cfg(unix)]
@@ -56,32 +63,40 @@ type LaneFallbackResults = Arc<std::sync::Mutex<Vec<(u64, Result<Message, Resolv
 
 #[cfg(unix)]
 impl LaneFallback {
+    /// Without a bell or a thread, `jobs` is closed from the start, and the receive loop resolves
+    /// those queries itself.
     fn new(chain: Arc<dyn Resolver>) -> Self {
         let (jobs, rx) = std::sync::mpsc::sync_channel::<(u64, Message, ClientInfo<'static>)>(
             MAX_FALLBACK_QUEUE,
         );
-        let done: LaneFallbackResults = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let done = LaneFallbackResults::default();
         let sink = done.clone();
-
-        if let Err(error) = std::thread::Builder::new()
-            .name("onetdns-lane-fallback".into())
-            .spawn(move || {
-                while let Ok((token, request, client)) = rx.recv() {
-                    let answer = onetdns_core::isolation::catch_request(|| {
-                        chain_resolve(&chain, &request, &client)
+        let started = onetdns_core::poll::Bell::new()
+            .map(Arc::new)
+            .and_then(|bell| {
+                let ringer = bell.clone();
+                std::thread::Builder::new()
+                    .name("onetdns-lane-fallback".into())
+                    .spawn(move || {
+                        while let Ok((token, request, client)) = rx.recv() {
+                            let answer = onetdns_core::isolation::catch_request(|| {
+                                chain_resolve(&chain, &request, &client)
+                            })
+                            .unwrap_or(Err(ResolveFailure::Permanent(None)));
+                            sink.lock_recover().push((token, answer));
+                            onetdns_core::poll::ring(ringer.addr());
+                        }
                     })
-                    .unwrap_or(Err(ResolveFailure::Permanent(None)));
-                    sink.lock_recover().push((token, answer));
-                }
-            })
-        {
-            onetdns_core::error!(event = "reactor.fallback_worker_start_failed", %error, "Could not start the reactor fallback thread; queries a lane cannot resolve are handled directly on the receive loop");
-            return Self {
-                jobs,
-                done: Arc::new(std::sync::Mutex::new(Vec::new())),
-            };
-        }
-        Self { jobs, done }
+                    .map(|_| bell)
+            });
+        let bell = match started {
+            Ok(bell) => Some(bell),
+            Err(error) => {
+                onetdns_core::error!(event = "reactor.fallback_worker_start_failed", %error, "Could not start the reactor fallback thread; queries a lane cannot resolve are handled directly on the receive loop");
+                None
+            }
+        };
+        Self { jobs, done, bell }
     }
 
     fn take_done(&self) -> Vec<(u64, Result<Message, ResolveFailure>)> {
@@ -130,7 +145,9 @@ pub(crate) struct LaneClient {
 #[cfg(unix)]
 impl LaneState {
     pub(crate) fn new(chain: Arc<dyn Resolver>, runtime: Arc<LaneRuntime>) -> Self {
+        static NEXT_ID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         Self {
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             runtime,
             reactor: onetdns_recurse::reactor::Reactor::new(
                 onetdns_recurse::reactor::ReactorConfig::default(),
@@ -139,6 +156,56 @@ impl LaneState {
             next: 0,
             fallback: LaneFallback::new(chain),
         }
+    }
+
+    /// The fallback bell under this lane's id, then the reactor's sockets; nothing while no client
+    /// waits and no resolution runs, so an idle lane gives its thread nothing to wait for.
+    pub(crate) fn collect_pollfds(&self, fds: &mut Vec<libc::pollfd>, map: &mut Vec<usize>) {
+        use std::os::fd::AsRawFd;
+        if self.clients.is_empty() && self.reactor.live() == 0 {
+            return;
+        }
+        fds.push(libc::pollfd {
+            // Without a bell the entry still carries the id; poll skips a negative descriptor.
+            fd: self
+                .fallback
+                .bell
+                .as_ref()
+                .map_or(-1, |bell| bell.socket().as_raw_fd()),
+            events: libc::POLLIN,
+            revents: 0,
+        });
+        map.push(self.id);
+        self.reactor.collect_pollfds(fds, map);
+    }
+
+    /// Reads the replies the poll found for the entries `collect_pollfds` added from `base`, unless
+    /// another lane added them.
+    pub(crate) fn pump(
+        &mut self,
+        fds: &[libc::pollfd],
+        base: usize,
+        map: &[usize],
+        now: std::time::Instant,
+        out: &mut Vec<onetdns_recurse::reactor::Completion>,
+    ) {
+        let Some((&id, slots)) = map.split_first() else {
+            return;
+        };
+        if id != self.id {
+            return;
+        }
+        if let Some(bell) = &self.fallback.bell {
+            if fds[base].revents & libc::POLLIN != 0 {
+                bell.drain();
+            }
+        }
+        let recursor = self
+            .runtime
+            .recursor
+            .as_ref()
+            .expect("The in-flight lane generation has a recursive resolver");
+        self.reactor.pump(recursor, fds, base + 1, slots, now, out);
     }
 }
 

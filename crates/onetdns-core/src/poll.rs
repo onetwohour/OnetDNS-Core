@@ -288,7 +288,7 @@ pub fn ring(addr: SocketAddr) {
 }
 
 /// Rounds up, so a short timeout does not become a zero-length poll that never waits.
-fn poll_millis(timeout: Duration) -> i32 {
+pub fn poll_millis(timeout: Duration) -> i32 {
     i32::try_from(timeout.as_nanos().div_ceil(1_000_000)).unwrap_or(i32::MAX)
 }
 

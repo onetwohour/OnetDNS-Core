@@ -64,17 +64,17 @@ thread_local! {
     static RECV_BUFFER: std::cell::RefCell<Vec<u8>> = std::cell::RefCell::new(vec![0; 65_535]);
 }
 
-/// Non-blocking socket bound for the target's address family.
-fn bind_outgoing(target: SocketAddr) -> Option<UdpSocket> {
-    let sock = match onetdns_core::udp::bind(onetdns_forward::outgoing_bind(target)) {
+/// Non-blocking socket for the target's address family.
+fn open_outgoing(target: SocketAddr) -> Option<UdpSocket> {
+    let sock = match onetdns_core::udp::outgoing(onetdns_forward::outgoing_bind(target)) {
         Ok(sock) => sock,
         Err(error) => {
-            record_bind_failure(&error);
+            record_open_failure(&error);
             return None;
         }
     };
     if let Err(error) = sock.set_nonblocking(true) {
-        record_bind_failure(&error);
+        record_open_failure(&error);
         return None;
     }
     Some(sock)
@@ -82,7 +82,7 @@ fn bind_outgoing(target: SocketAddr) -> Option<UdpSocket> {
 
 /// Running out of file descriptors fails here first. This runs per query, so only power-of-two
 /// counts are logged.
-fn record_bind_failure(error: &std::io::Error) {
+fn record_open_failure(error: &std::io::Error) {
     static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let count = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
     if count.is_power_of_two() {
@@ -137,7 +137,7 @@ impl Session {
         let state = IterationState::start(start);
         let step_cap = r.max_referrals + qname.num_labels() + 2;
 
-        let sock = bind_outgoing((std::net::Ipv4Addr::UNSPECIFIED, 0).into())?;
+        let sock = open_outgoing((std::net::Ipv4Addr::UNSPECIFIED, 0).into())?;
         let mut s = Self {
             qname,
             qtype,
@@ -233,7 +233,7 @@ impl Session {
         if self.sock_v6 == target.is_ipv6() {
             return true;
         }
-        match bind_outgoing(target) {
+        match open_outgoing(target) {
             Some(sock) => {
                 self.sock = sock;
                 self.sock_v6 = target.is_ipv6();

@@ -146,8 +146,7 @@ impl Handler for NativeServer {
             slot.borrow()
                 .as_ref()
                 .and_then(|st| st.reactor.next_deadline_in(now))
-                .map(|d| (d.as_millis() as i32).clamp(1, 50))
-                .unwrap_or(50)
+                .map_or(i32::MAX, onetdns_core::poll::poll_millis)
         })
     }
 
@@ -155,7 +154,7 @@ impl Handler for NativeServer {
     fn reactor_collect(&self, fds: &mut Vec<libc::pollfd>, map: &mut Vec<usize>) {
         LANE.with(|slot| {
             if let Some(st) = slot.borrow().as_ref() {
-                st.reactor.collect_pollfds(fds, map);
+                st.collect_pollfds(fds, map);
             }
         })
     }
@@ -399,17 +398,7 @@ impl Handler for NativeServer {
             let mut st = slot.borrow_mut();
             let Some(st) = st.as_mut() else { return };
             let mut comps = Vec::new();
-            st.reactor.pump(
-                st.runtime
-                    .recursor
-                    .as_ref()
-                    .expect("The in-flight lane generation has a recursive resolver"),
-                fds,
-                base,
-                map,
-                now,
-                &mut comps,
-            );
+            st.pump(fds, base, map, now, &mut comps);
             self.lane_drain_fallback(st, out);
             self.lane_finish(st, comps, out);
         })

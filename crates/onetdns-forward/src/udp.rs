@@ -118,7 +118,7 @@ fn pooled_udp_socket(bind: SocketAddr) -> std::io::Result<PooledUdpSocket> {
     if let Some(socket) = reused {
         return Ok(socket);
     }
-    let sock = onetdns_core::udp::bind(bind)?;
+    let sock = onetdns_core::udp::outgoing(bind)?;
     let kept = UDP_SOCKET_POOL.with(|pool| {
         let mut pool = pool.borrow_mut();
         let entry = pool.entry(bind).or_default();

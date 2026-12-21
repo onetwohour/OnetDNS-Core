@@ -832,6 +832,111 @@ fn reactor_lane_retry_is_resolved_by_the_sync_chain_not_servfail() {
 }
 
 #[test]
+/// The fallback thread rings the lane's bell, so a loop that waits without a deadline still wakes
+/// for its answer; and a lane with nothing left gives the loop nothing to wait for, or a shutdown
+/// would wait out its whole drain budget.
+fn a_fallback_answer_wakes_a_poll_without_a_deadline() {
+    use onetdns_runtime::ReactorDisposition;
+
+    let authority = spawn_truncating_authority();
+    let (backend, cache) = lane_backend_and_cache();
+    let recursor = Arc::new(
+        onetdns_recurse::Recursor::new(vec![authority], std::time::Duration::from_millis(500))
+            .with_server_acl(vec![], vec!["127.0.0.0/8".parse().unwrap()]),
+    );
+    let server = NativeServer::new(
+        shared_filter(SnapshotCell::from_pointee(
+            onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),
+        )),
+        Arc::new(IpAcl::allow_all()),
+        vec![],
+        backend,
+        60,
+    )
+    .with_reactor_lane(recursor, cache, 32);
+
+    let packet = Message::query(0x22, ApName::from_str("tcwake.").unwrap(), ApRt::A)
+        .try_encode()
+        .unwrap();
+    let mut w = onetdns_proto::Writer::with_limit(1232);
+    assert_eq!(
+        server.reactor_submit(&packet, &ctx(), &mut w, Instant::now()),
+        ReactorDisposition::Submitted
+    );
+
+    let mut out = Vec::new();
+    while out.is_empty() {
+        let (mut fds, mut map) = (Vec::new(), Vec::new());
+        server.reactor_collect(&mut fds, &mut map);
+        assert!(
+            !fds.is_empty(),
+            "답을 기다리는 레인은 기다릴 소켓을 내야 한다"
+        );
+        let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, 10_000) };
+        assert!(
+            ready > 0,
+            "답이 poll을 깨워야 한다. 0이면 시한까지 잠들었다"
+        );
+        let now = Instant::now();
+        server.reactor_pump(&fds, 0, &map, now, &mut out);
+        server.reactor_tick(now, &mut out);
+    }
+    assert_eq!(out.len(), 1, "질의 하나에 응답 하나");
+
+    let (mut fds, mut map) = (Vec::new(), Vec::new());
+    server.reactor_collect(&mut fds, &mut map);
+    assert!(fds.is_empty(), "할 일이 없는 레인이 소켓을 냈다");
+}
+
+#[test]
+/// A lane replaced between collecting and pumping leaves entries for slots the new lane does not
+/// have.
+fn a_lane_does_not_pump_entries_another_lane_collected() {
+    use crate::native::lane::LaneState;
+
+    let (backend, cache) = lane_backend_and_cache();
+    let recursor = Arc::new(
+        onetdns_recurse::Recursor::new(
+            vec!["127.0.0.1:5399".parse().unwrap()],
+            std::time::Duration::from_millis(50),
+        )
+        .with_server_acl(vec![], vec!["127.0.0.0/8".parse().unwrap()]),
+    );
+    let runtime = Arc::new(LaneRuntime {
+        factory: None,
+        cache,
+        recursor: Some(recursor.clone()),
+    });
+    let now = Instant::now();
+    let mut first = LaneState::new(backend.clone(), runtime.clone());
+    assert!(matches!(
+        first.reactor.submit(
+            &recursor,
+            ApName::from_str("replaced.example.").unwrap(),
+            ApRt::A,
+            0,
+            now,
+            false
+        ),
+        onetdns_recurse::reactor::SubmitOutcome::Accepted
+    ));
+    let (mut fds, mut map) = (Vec::new(), Vec::new());
+    first.collect_pollfds(&mut fds, &mut map);
+    assert!(
+        fds.len() > 1,
+        "먼저 있던 레인의 슬롯이 poll 집합에 들어가야 한다"
+    );
+    for fd in &mut fds {
+        fd.revents = libc::POLLIN;
+    }
+
+    let mut second = LaneState::new(backend, runtime);
+    let mut out = Vec::new();
+    second.pump(&fds, 0, &map, now, &mut out);
+    assert!(out.is_empty(), "다른 레인이 모은 항목으로 완료를 냈다");
+}
+
+#[test]
 /// Folding the fallback result into None would make a permanent failure look like a transport
 /// failure, and the client would get a false network error reason.
 fn reactor_lane_fallback_failure_keeps_its_reason() {

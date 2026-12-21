@@ -28,6 +28,17 @@ pub fn connect(target: SocketAddr) -> io::Result<UdpSocket> {
     Ok(socket)
 }
 
+/// Opens a socket for queries to leave from `source`, on a random port. On Unix an unspecified
+/// source is left to the first send, which picks the port as bind would, so the socket costs one
+/// call fewer.
+pub fn outgoing(source: SocketAddr) -> io::Result<UdpSocket> {
+    #[cfg(unix)]
+    if source.ip().is_unspecified() && source.port() == 0 {
+        return unix::unbound(source);
+    }
+    bind(source)
+}
+
 /// `dual_stack` is for the unspecified IPv6 address only; see `crate::listen`.
 #[allow(clippy::disallowed_methods)]
 pub(crate) fn open(addr: SocketAddr, dual_stack: bool) -> io::Result<UdpSocket> {
@@ -210,6 +221,39 @@ mod windows {
     }
 }
 
+#[cfg(unix)]
+mod unix {
+    use std::io;
+    use std::net::{SocketAddr, UdpSocket};
+    use std::os::fd::FromRawFd;
+
+    use crate::posix;
+
+    /// A socket of `family_of`'s family, bound by nothing yet.
+    pub(super) fn unbound(family_of: SocketAddr) -> io::Result<UdpSocket> {
+        let family = if family_of.is_ipv4() {
+            libc::AF_INET
+        } else {
+            libc::AF_INET6
+        };
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let kind = libc::SOCK_DGRAM | libc::SOCK_CLOEXEC;
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let kind = libc::SOCK_DGRAM;
+        // SAFETY: every argument is a plain value.
+        let fd = unsafe { libc::socket(family, kind, 0) };
+        posix::check(fd)?;
+        // SAFETY: the socket was just opened and nothing else owns it; `socket` closes it.
+        let socket = unsafe { UdpSocket::from_raw_fd(fd) };
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        {
+            // SAFETY: a live socket.
+            posix::check(unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) })?;
+        }
+        Ok(socket)
+    }
+}
+
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod linux {
     use std::io;
@@ -343,6 +387,33 @@ mod tests {
             return;
         }
         assert!(ports_in_sequence("::1".parse().unwrap()) < 4);
+    }
+
+    #[test]
+    fn an_outgoing_socket_leaves_from_an_unpredictable_port_and_hears_the_reply() {
+        let peer = bind(([127, 0, 0, 1], 0)).unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let target = peer.local_addr().unwrap();
+        let mut ports = Vec::new();
+        let mut buf = [0u8; 8];
+        let sockets: Vec<UdpSocket> = (0..16)
+            .map(|_| outgoing((std::net::Ipv4Addr::UNSPECIFIED, 0).into()).expect("open"))
+            .collect();
+        for socket in &sockets {
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            socket.send_to(b"q", target).unwrap();
+            let (_, from) = peer.recv_from(&mut buf).unwrap();
+            peer.send_to(b"a", from).unwrap();
+            assert_eq!(socket.recv(&mut buf).unwrap(), 1);
+            ports.push(from.port());
+        }
+        let in_sequence = ports
+            .windows(2)
+            .filter(|pair| pair[1] == pair[0].wrapping_add(1))
+            .count();
+        assert!(in_sequence < 4, "{ports:?}");
     }
 
     #[test]
