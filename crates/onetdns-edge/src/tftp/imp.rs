@@ -3,15 +3,19 @@
 //! the root directory. Reopening by path would let the root change between check and use.
 
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use onetdns_core::log::sampled;
+use onetdns_core::poll::{AsSocket, Interest, PacedPoll};
 use onetdns_core::IpNet;
+
+mod transfer;
+
+use transfer::Transfer;
 
 const OP_RRQ: u16 = 1;
 const OP_WRQ: u16 = 2;
@@ -24,16 +28,14 @@ const BLOCK: usize = 512;
 const MAX_CLASSIC_TRANSFER: u64 = (u16::MAX as u64) * (BLOCK as u64) - 1;
 const MAX_WRITE: u64 = MAX_CLASSIC_TRANSFER;
 const MAX_READ: u64 = MAX_CLASSIC_TRANSFER;
-const MAX_TRANSFERS: usize = 16;
+/// How long the server waits at most before it checks for shutdown again.
+const SHUTDOWN_POLL: Duration = Duration::from_millis(500);
 /// Keeps temporary file names unique.
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
-struct TransferGuard(Arc<AtomicUsize>);
-
-impl Drop for TransferGuard {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
-    }
+/// An eighth of the descriptor limit, at two a transfer: its socket and its file.
+fn transfer_limit() -> usize {
+    (onetdns_core::udp::descriptor_limit() / 16).max(1)
 }
 
 /// The served directory, held as a handle so the path cannot be swapped after the check.
@@ -349,16 +351,8 @@ pub fn parse_request(buf: &[u8]) -> Result<(Op, String), &'static str> {
     Ok((op, name.to_string()))
 }
 
-pub fn data_packet(block: u16, data: &[u8]) -> Vec<u8> {
-    let mut p = Vec::with_capacity(4 + data.len());
-    p.extend_from_slice(&OP_DATA.to_be_bytes());
-    p.extend_from_slice(&block.to_be_bytes());
-    p.extend_from_slice(data);
-    p
-}
-
 /// Cuts a long message at a character boundary.
-pub fn error_packet(code: u16, msg: &str) -> Vec<u8> {
+fn error_packet(code: u16, msg: &str) -> Vec<u8> {
     let mut end = msg.len().min(256);
     while end > 0 && !msg.is_char_boundary(end) {
         end -= 1;
@@ -370,21 +364,6 @@ pub fn error_packet(code: u16, msg: &str) -> Vec<u8> {
     p.extend_from_slice(safe.as_bytes());
     p.push(0);
     p
-}
-
-pub fn ack_packet(block: u16) -> Vec<u8> {
-    let mut p = Vec::with_capacity(4);
-    p.extend_from_slice(&OP_ACK.to_be_bytes());
-    p.extend_from_slice(&block.to_be_bytes());
-    p
-}
-
-fn parse_ack(buf: &[u8]) -> Option<u16> {
-    if buf.len() == 4 && u16::from_be_bytes([buf[0], buf[1]]) == OP_ACK {
-        Some(u16::from_be_bytes([buf[2], buf[3]]))
-    } else {
-        None
-    }
 }
 
 /// Refuses path separators and parent references, which would reach outside the root.
@@ -403,202 +382,15 @@ fn safe_file_name(name: &str) -> Option<&str> {
     Some(name)
 }
 
-/// Stops at the size limit; only a complete upload is renamed into place.
-#[expect(clippy::too_many_lines)]
-fn serve_write(
-    sock: &UdpSocket,
-    client: SocketAddr,
-    root: Arc<RootHandle>,
-    name: &str,
-    shutdown: &AtomicBool,
-    allow_overwrite: bool,
-) -> std::io::Result<u64> {
-    let mut upload = TempUpload::create(root, name, allow_overwrite)?;
-    let mut written = 0u64;
-    let mut last_block: u16 = 0;
-    let mut last_ack = ack_packet(0);
-    sock.send_to(&last_ack, client)?;
-
-    let mut buf = [0u8; 4 + BLOCK];
-    loop {
-        if shutdown.load(Ordering::Relaxed) {
-            return Err(std::io::ErrorKind::ConnectionAborted.into());
-        }
-        let mut got = None;
-        for _ in 0..6 {
-            if shutdown.load(Ordering::Relaxed) {
-                return Err(std::io::ErrorKind::ConnectionAborted.into());
-            }
-            match sock.recv_from(&mut buf) {
-                Ok((n, from)) if from == client => {
-                    got = Some(n);
-                    break;
-                }
-                Ok(_) => {}
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                    ) =>
-                {
-                    let _ = sock.send_to(&last_ack, client);
-                }
-                Err(error) => return Err(error),
-            }
-        }
-        let Some(n) = got else {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                "TFTP write request did not finish in time",
-            ));
-        };
-        if n < 4 {
-            continue;
-        }
-        let op = u16::from_be_bytes([buf[0], buf[1]]);
-        if op == OP_ERROR {
-            return Err(std::io::Error::other("Client sent ERROR"));
-        }
-        if op != OP_DATA {
-            continue;
-        }
-        let block = u16::from_be_bytes([buf[2], buf[3]]);
-        if block == last_block.wrapping_add(1) {
-            let payload = &buf[4..n];
-            let next = written
-                .checked_add(payload.len() as u64)
-                .filter(|size| *size <= MAX_WRITE);
-            let Some(next) = next else {
-                let _ = sock.send_to(&error_packet(3, "Disk full or allocation exceeded"), client);
-                return Err(std::io::Error::other(
-                    "TFTP write request exceeds the file size limit",
-                ));
-            };
-            upload.file_mut()?.write_all(payload)?;
-            written = next;
-            last_block = block;
-            last_ack = ack_packet(block);
-            if payload.len() == BLOCK && last_block == u16::MAX {
-                let _ = sock.send_to(
-                    &error_packet(3, "Classic TFTP block limit exceeded"),
-                    client,
-                );
-                return Err(std::io::Error::other(
-                    "TFTP write requests whose block number wraps around are not allowed",
-                ));
-            }
-            if payload.len() < BLOCK {
-                if let Err(error) = upload.commit() {
-                    let _ = sock.send_to(&error_packet(2, "Access denied"), client);
-                    return Err(error);
-                }
-                sock.send_to(&last_ack, client)?;
-
-                for _ in 0..4 {
-                    if shutdown.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    match sock.recv_from(&mut buf) {
-                        Ok((m, from)) if from == client && m >= 4 => {
-                            let rop = u16::from_be_bytes([buf[0], buf[1]]);
-                            let rblk = u16::from_be_bytes([buf[2], buf[3]]);
-                            if rop == OP_DATA && rblk == last_block {
-                                let _ = sock.send_to(&last_ack, client);
-                            } else {
-                                break;
-                            }
-                        }
-                        Ok(_) => {}
-                        Err(error)
-                            if matches!(
-                                error.kind(),
-                                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                            ) =>
-                        {
-                            break;
-                        }
-                        Err(_) => break,
-                    }
-                }
-                return Ok(written);
-            }
-
-            sock.send_to(&last_ack, client)?;
-        } else {
-            let _ = sock.send_to(&ack_packet(last_block), client);
-        }
-    }
-}
-
-/// Gives up after a few retransmissions without an ACK.
-fn serve_read(sock: &UdpSocket, client: SocketAddr, file: &mut File, shutdown: &AtomicBool) {
-    static ABORTED: AtomicU64 = AtomicU64::new(0);
-    let mut block: u16 = 1;
-    let mut buf = [0u8; BLOCK];
-    loop {
-        if shutdown.load(Ordering::Relaxed) {
-            return;
-        }
-        let n = match file.read(&mut buf) {
-            Ok(n) => n,
-            Err(error) => {
-                if let Some(count) = sampled(&ABORTED) {
-                    onetdns_core::warn!(event = "tftp.read_aborted", %client, block = block, count = count, %error, "Failed to read the boot file; aborted the transfer");
-                }
-                return;
-            }
-        };
-        let pkt = data_packet(block, &buf[..n]);
-        let mut acked = false;
-        for _ in 0..5 {
-            if shutdown.load(Ordering::Relaxed) {
-                return;
-            }
-            if let Err(error) = sock.send_to(&pkt, client) {
-                if let Some(count) = sampled(&ABORTED) {
-                    onetdns_core::warn!(event = "tftp.read_aborted", %client, block = block, count = count, %error, "Could not send a boot file block; aborted the transfer");
-                }
-                return;
-            }
-            let mut ack = [0u8; 64];
-            match sock.recv_from(&mut ack) {
-                Ok((len, from)) if from == client && parse_ack(&ack[..len]) == Some(block) => {
-                    acked = true;
-                    break;
-                }
-                _ => {}
-            }
-        }
-        if !acked {
-            if let Some(count) = sampled(&ABORTED) {
-                onetdns_core::warn!(event = "tftp.read_aborted", %client, block = block, count = count, "No response after five retries; aborted the transfer, so this device cannot finish network boot");
-            }
-            return;
-        }
-        if n < BLOCK {
-            break;
-        }
-        if block == u16::MAX {
-            let _ = sock.send_to(
-                &error_packet(0, "Classic TFTP block limit exceeded"),
-                client,
-            );
-            return;
-        }
-        block += 1;
-    }
-}
-
 /// Loopback, or an address inside one of `nets`.
 fn source_allowed(source: IpAddr, nets: &[IpNet]) -> bool {
     let source = source.to_canonical();
     source.is_loopback() || nets.iter().any(|net| net.contains(&source))
 }
 
-/// Each request gets its own transfer socket. A request from outside the list for its operation
-/// is dropped without a reply before it takes a transfer slot, since the source of a UDP request
-/// can be forged.
-#[expect(clippy::too_many_lines)]
+/// Each request gets its own transfer socket, and this one thread serves every transfer. A request
+/// from outside the list for its operation is dropped without a reply before it takes a transfer
+/// slot, since the source of a UDP request can be forged.
 pub fn spawn_tftp(
     root: PathBuf,
     listen: SocketAddr,
@@ -608,161 +400,198 @@ pub fn spawn_tftp(
     allow_overwrite: bool,
     shutdown: Arc<AtomicBool>,
 ) -> std::io::Result<std::thread::JoinHandle<()>> {
-    let root = Arc::new(RootHandle::open(&root)?);
-    let sock = onetdns_core::listen::udp(listen)?;
-    sock.set_read_timeout(Some(Duration::from_millis(500)))?;
-    let transfer_bind = SocketAddr::new(sock.local_addr()?.ip(), 0);
-    let active = Arc::new(AtomicUsize::new(0));
-    std::thread::Builder::new().name("tftp".into()).spawn(move || {
-        let mut buf = [0u8; 1024];
-        let mut transfers = Vec::new();
-        while !shutdown.load(Ordering::Relaxed) {
-            reap_transfers(&mut transfers);
-            let (n, client) = match sock.recv_from(&mut buf) {
-                Ok(x) => x,
-                Err(error) => {
-                    if !matches!(
-                        error.kind(),
-                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                    ) {
-                        onetdns_core::warn!(event = "tftp.recv_failed", %error, "Failed to receive a TFTP request");
-                    }
-                    continue;
-                }
-            };
-            let may_read = source_allowed(client.ip(), &read_allow);
-            let may_write = source_allowed(client.ip(), &write_allow);
-            let request = match parse_request(&buf[..n]) {
-                Ok(request) => request,
-                Err(error) => {
-                    onetdns_core::debug!(event = "tftp.request_invalid", %client, %error, "Rejected a malformed TFTP request");
-                    if may_read || may_write {
-                        let _ = sock.send_to(&error_packet(4, "Unsupported TFTP request"), client);
-                    }
-                    continue;
-                }
-            };
-            let (allowed, operation, list) = match request.0 {
-                Op::Read => (may_read, "read", "tftp_read_allow"),
-                Op::Write => (may_write, "write", "tftp_write_allow"),
-            };
-            if !allowed {
-                static SOURCE_REFUSED: AtomicU64 = AtomicU64::new(0);
-                if let Some(count) = sampled(&SOURCE_REFUSED) {
-                    onetdns_core::warn!(event = "tftp.source_refused", %client, operation = operation, list = list, count = count, "Dropped a TFTP request from an address outside the allowed list");
-                }
-                continue;
-            }
-            if active
-                .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |n| {
-                    (n < MAX_TRANSFERS).then_some(n + 1)
-                })
-                .is_err()
-            {
-                static BUSY: AtomicU64 = AtomicU64::new(0);
-                if let Some(count) = sampled(&BUSY) {
-                    onetdns_core::warn!(event = "tftp.busy", %client, limit = MAX_TRANSFERS, count = count, "Rejected a TFTP request because the concurrent transfer limit was reached");
-                }
-                let _ = sock.send_to(&error_packet(0, "Server busy"), client);
-                continue;
-            }
-
-            let xfer = match onetdns_core::listen::udp(transfer_bind) {
-                Ok(s) => s,
-                Err(error) => {
-                    onetdns_core::warn!(event = "tftp.transfer_bind_failed", %client, %error, "Could not open a transfer socket; TFTP request not handled");
-                    active.fetch_sub(1, Ordering::AcqRel);
-                    continue;
-                }
-            };
-            if let Err(error) = xfer.set_read_timeout(Some(Duration::from_secs(2))) {
-                onetdns_core::warn!(event = "tftp.transfer_timeout_failed", %client, %error, "Could not set a timeout on the transfer socket; an unresponsive peer can hold it for a long time");
-            }
-            let root = root.clone();
-            let active_worker = active.clone();
-            let transfer_shutdown = shutdown.clone();
-            let spawn = std::thread::Builder::new()
-                .name("tftp-transfer".into())
-                .spawn(move || {
-                    let _guard = TransferGuard(active_worker);
-                    match request {
-                        (Op::Read, name) => match root.open_read(&name).and_then(|file| {
-                            let meta = file.metadata()?;
-                            if !meta.is_file() || meta.len() > MAX_READ {
-                                return Err(std::io::Error::other("File size or type limit"));
-                            }
-                            Ok(file)
-                        }) {
-                            Ok(mut file) => {
-                                let bytes = file.metadata().map(|m| m.len()).unwrap_or(0);
-                                onetdns_core::debug!(event = "tftp.sent", %client, file = %name, bytes, "Sent TFTP file");
-                                serve_read(&xfer, client, &mut file, &transfer_shutdown);
-                            }
-                            Err(error) => {
-                                static READ_REJECTED: AtomicU64 = AtomicU64::new(0);
-                                if let Some(count) = sampled(&READ_REJECTED) {
-                                    onetdns_core::warn!(event = "tftp.read_rejected", %client, file = %name, count = count, %error, "Could not serve the requested boot file; this device will fail to network boot");
-                                }
-                                let _ = xfer.send_to(&error_packet(1, "File not found"), client);
-                            }
-                        },
-                        (Op::Write, name) => {
-                            if !writable {
-                                static WRITE_REJECTED: AtomicU64 = AtomicU64::new(0);
-                                if let Some(count) = sampled(&WRITE_REJECTED) {
-                                    onetdns_core::warn!(event = "tftp.write_rejected", %client, file = %name, count = count, "Rejected a TFTP write request because tftp_writable is off");
-                                }
-                                let _ = xfer.send_to(&error_packet(2, "Write not permitted"), client);
-                            } else {
-                                match serve_write(
-                                    &xfer,
-                                    client,
-                                    root.clone(),
-                                    &name,
-                                    &transfer_shutdown,
-                                    allow_overwrite,
-                                ) {
-                                    Ok(bytes) => {
-                                        onetdns_core::debug!(event = "tftp.received", %client, file = %name, bytes, "Received TFTP file");
-                                    }
-                                    Err(error)
-                                        if error.kind()
-                                            == std::io::ErrorKind::ConnectionAborted => {}
-                                    Err(error) => {
-                                        static RECEIVE_FAILED: AtomicU64 = AtomicU64::new(0);
-                                        let _ = xfer.send_to(&error_packet(2, "Access denied"), client);
-                                        if let Some(count) = sampled(&RECEIVE_FAILED) {
-                                            onetdns_core::warn!(event = "tftp.receive_failed", %client, file = %name, count = count, %error, "Failed to receive TFTP file");
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                });
-            match spawn {
-                Ok(thread) => transfers.push(thread),
-                Err(error) => {
-                    onetdns_core::warn!(event = "tftp.transfer_spawn_failed", %client, %error, "Could not start a transfer thread; TFTP request not handled");
-                    active.fetch_sub(1, Ordering::AcqRel);
-                }
-            }
-        }
-        for thread in transfers {
-            let _ = thread.join();
-        }
-    })
+    let server = Server::open(
+        &root,
+        listen,
+        read_allow,
+        writable,
+        write_allow,
+        allow_overwrite,
+    )?;
+    std::thread::Builder::new()
+        .name("tftp".into())
+        .spawn(move || server.run(&shutdown))
 }
 
-/// Joins finished transfer threads so their handles do not pile up.
-fn reap_transfers(transfers: &mut Vec<std::thread::JoinHandle<()>>) {
-    let mut index = 0;
-    while index < transfers.len() {
-        if transfers[index].is_finished() {
-            let thread = transfers.swap_remove(index);
-            let _ = thread.join();
-        } else {
-            index += 1;
+struct Server {
+    root: Arc<RootHandle>,
+    sock: UdpSocket,
+    /// The listening address with port 0, so each transfer gets a port of its own.
+    transfer_bind: SocketAddr,
+    read_allow: Vec<IpNet>,
+    writable: bool,
+    write_allow: Vec<IpNet>,
+    allow_overwrite: bool,
+    /// Transfers at once; more are refused as busy.
+    limit: usize,
+}
+
+impl Server {
+    fn open(
+        root: &Path,
+        listen: SocketAddr,
+        read_allow: Vec<IpNet>,
+        writable: bool,
+        write_allow: Vec<IpNet>,
+        allow_overwrite: bool,
+    ) -> std::io::Result<Self> {
+        let root = Arc::new(RootHandle::open(root)?);
+        let sock = onetdns_core::listen::udp(listen)?;
+        sock.set_nonblocking(true)?;
+        Ok(Server {
+            root,
+            transfer_bind: SocketAddr::new(sock.local_addr()?.ip(), 0),
+            sock,
+            read_allow,
+            writable,
+            write_allow,
+            allow_overwrite,
+            limit: transfer_limit(),
+        })
+    }
+
+    fn run(&self, shutdown: &AtomicBool) {
+        let mut transfers: Vec<Transfer> = Vec::new();
+        let mut poll = PacedPoll::default();
+        // Holds a request, which RFC 2347 keeps within 512 bytes, and a DATA packet.
+        let mut buf = [0u8; 4 + BLOCK];
+        while !shutdown.load(Ordering::Relaxed) {
+            let now = Instant::now();
+            let wait = transfers
+                .iter()
+                .map(|transfer| transfer.due.saturating_duration_since(now))
+                .fold(SHUTDOWN_POLL, Duration::min);
+            let sockets = std::iter::once(&self.sock)
+                .chain(transfers.iter().map(|transfer| &transfer.sock))
+                .map(|sock| (sock as &dyn AsSocket, Interest::Read));
+            if let Err(error) = poll.wait(sockets, wait) {
+                static WAIT_FAILED: AtomicU64 = AtomicU64::new(0);
+                if let Some(count) = sampled(&WAIT_FAILED) {
+                    onetdns_core::warn!(event = "tftp.wait_failed", count = count, %error, "Could not wait for TFTP packets; trying every socket instead");
+                }
+            }
+            let now = Instant::now();
+            let mut index = 0;
+            transfers.retain_mut(|transfer| {
+                index += 1;
+                transfer.step(poll.ready(index), &mut buf, now)
+            });
+            if poll.ready(0) {
+                self.accept(&mut transfers, &mut buf, now);
+            }
+        }
+    }
+
+    /// Takes one request and starts its transfer, unless it is refused.
+    fn accept(&self, transfers: &mut Vec<Transfer>, buf: &mut [u8], now: Instant) {
+        let (len, client) = match self.sock.recv_from(buf) {
+            Ok(received) => received,
+            Err(error) => {
+                if error.kind() != std::io::ErrorKind::WouldBlock {
+                    onetdns_core::warn!(event = "tftp.recv_failed", %error, "Failed to receive a TFTP request");
+                }
+                return;
+            }
+        };
+        let Some((op, name)) = self.admit(&buf[..len], client) else {
+            return;
+        };
+        if transfers.len() >= self.limit {
+            static BUSY: AtomicU64 = AtomicU64::new(0);
+            if let Some(count) = sampled(&BUSY) {
+                onetdns_core::warn!(event = "tftp.busy", %client, limit = self.limit, count = count, "Rejected a TFTP request because the concurrent transfer limit was reached");
+            }
+            let _ = self.sock.send_to(&error_packet(0, "Server busy"), client);
+            return;
+        }
+        if let Some(transfer) = self.start(op, name, client, now) {
+            transfers.push(transfer);
+        }
+    }
+
+    /// The request, when it parses and its source may make it.
+    fn admit(&self, packet: &[u8], client: SocketAddr) -> Option<(Op, String)> {
+        let may_read = source_allowed(client.ip(), &self.read_allow);
+        let may_write = source_allowed(client.ip(), &self.write_allow);
+        let request = match parse_request(packet) {
+            Ok(request) => request,
+            Err(error) => {
+                onetdns_core::debug!(event = "tftp.request_invalid", %client, %error, "Rejected a malformed TFTP request");
+                if may_read || may_write {
+                    let _ = self
+                        .sock
+                        .send_to(&error_packet(4, "Unsupported TFTP request"), client);
+                }
+                return None;
+            }
+        };
+        let (allowed, operation, list) = match request.0 {
+            Op::Read => (may_read, "read", "tftp_read_allow"),
+            Op::Write => (may_write, "write", "tftp_write_allow"),
+        };
+        if !allowed {
+            static SOURCE_REFUSED: AtomicU64 = AtomicU64::new(0);
+            if let Some(count) = sampled(&SOURCE_REFUSED) {
+                onetdns_core::warn!(event = "tftp.source_refused", %client, operation = operation, list = list, count = count, "Dropped a TFTP request from an address outside the allowed list");
+            }
+            return None;
+        }
+        Some(request)
+    }
+
+    /// Opens the transfer's socket and its file. A refusal goes out from that socket, as the first
+    /// packet of the transfer would have.
+    fn start(&self, op: Op, name: String, client: SocketAddr, now: Instant) -> Option<Transfer> {
+        let opened = onetdns_core::listen::udp(self.transfer_bind)
+            .and_then(|sock| sock.set_nonblocking(true).map(|()| sock));
+        let sock = match opened {
+            Ok(sock) => sock,
+            Err(error) => {
+                onetdns_core::warn!(event = "tftp.transfer_bind_failed", %client, %error, "Could not open a transfer socket; TFTP request not handled");
+                return None;
+            }
+        };
+        let refuse = |code, message| {
+            let _ = sock.send_to(&error_packet(code, message), client);
+            None
+        };
+        match op {
+            Op::Read => match self.root.open_read(&name).and_then(|file| {
+                let bytes = file.metadata()?.len();
+                if bytes > MAX_READ {
+                    return Err(std::io::Error::other("File size limit"));
+                }
+                Ok((file, bytes))
+            }) {
+                Ok((file, bytes)) => {
+                    onetdns_core::debug!(event = "tftp.sent", %client, file = %name, bytes, "Sent TFTP file");
+                    Transfer::send_file(sock, client, name, file, now)
+                }
+                Err(error) => {
+                    static READ_REJECTED: AtomicU64 = AtomicU64::new(0);
+                    if let Some(count) = sampled(&READ_REJECTED) {
+                        onetdns_core::warn!(event = "tftp.read_rejected", %client, file = %name, count = count, %error, "Could not serve the requested boot file; this device will fail to network boot");
+                    }
+                    refuse(1, "File not found")
+                }
+            },
+            Op::Write if !self.writable => {
+                static WRITE_REJECTED: AtomicU64 = AtomicU64::new(0);
+                if let Some(count) = sampled(&WRITE_REJECTED) {
+                    onetdns_core::warn!(event = "tftp.write_rejected", %client, file = %name, count = count, "Rejected a TFTP write request because tftp_writable is off");
+                }
+                refuse(2, "Write not permitted")
+            }
+            Op::Write => match TempUpload::create(self.root.clone(), &name, self.allow_overwrite) {
+                Ok(upload) => Transfer::receive_file(sock, client, name, upload, now),
+                Err(error) => {
+                    static RECEIVE_FAILED: AtomicU64 = AtomicU64::new(0);
+                    if let Some(count) = sampled(&RECEIVE_FAILED) {
+                        onetdns_core::warn!(event = "tftp.receive_failed", %client, file = %name, count = count, %error, "Failed to receive TFTP file");
+                    }
+                    refuse(2, "Access denied")
+                }
+            },
         }
     }
 }
@@ -771,6 +600,7 @@ fn reap_transfers(transfers: &mut Vec<std::thread::JoinHandle<()>>) {
 mod tests {
     use super::*;
     use onetdns_core::test_scratch::ScratchDir;
+    use std::io::{Read, Write};
 
     #[test]
     fn parse_rrq_and_wrq() {
@@ -808,19 +638,202 @@ mod tests {
     }
 
     #[test]
-    fn ack_packet_format() {
-        let a = ack_packet(5);
-        assert_eq!(a, vec![0, OP_ACK as u8, 0, 5]);
-    }
-
-    #[test]
-    fn data_and_error_packets() {
-        let d = data_packet(7, b"abc");
-        assert_eq!(&d[..4], &[0, OP_DATA as u8, 0, 7]);
-        assert_eq!(&d[4..], b"abc");
+    fn error_packets_end_with_nul() {
         let e = error_packet(1, "파일을 찾을 수 없습니다");
         assert_eq!(&e[..4], &[0, OP_ERROR as u8, 0, 1]);
         assert_eq!(e.last(), Some(&0u8));
+    }
+
+    /// A server on a loopback port, stopped and joined on drop.
+    struct Running {
+        addr: SocketAddr,
+        stop: Arc<AtomicBool>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Drop for Running {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            if let Some(thread) = self.thread.take() {
+                thread.join().unwrap();
+            }
+        }
+    }
+
+    fn serve(root: &Path, configure: impl FnOnce(&mut Server)) -> Running {
+        let listen = "127.0.0.1:0".parse().unwrap();
+        let mut server = Server::open(root, listen, Vec::new(), false, Vec::new(), false).unwrap();
+        configure(&mut server);
+        let addr = server.sock.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let running = stop.clone();
+        let thread = std::thread::spawn(move || server.run(&running));
+        Running {
+            addr,
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    fn peer() -> UdpSocket {
+        let sock = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        sock
+    }
+
+    fn request(op: u16, name: &str) -> Vec<u8> {
+        [&op.to_be_bytes(), name.as_bytes(), b"\0octet\0"].concat()
+    }
+
+    fn packet(op: u16, number: u16, payload: &[u8]) -> Vec<u8> {
+        [&op.to_be_bytes(), &number.to_be_bytes(), payload].concat()
+    }
+
+    /// The opcode, number and rest of the next packet, and where it came from.
+    fn receive(sock: &UdpSocket) -> Option<(u16, u16, Vec<u8>, SocketAddr)> {
+        let mut buf = [0u8; 1024];
+        let (len, from) = sock.recv_from(&mut buf).ok()?;
+        let op = u16::from_be_bytes([buf[0], buf[1]]);
+        let number = u16::from_be_bytes([buf[2], buf[3]]);
+        Some((op, number, buf[4..len].to_vec(), from))
+    }
+
+    fn header(sock: &UdpSocket) -> Option<(u16, u16)> {
+        receive(sock).map(|(op, number, ..)| (op, number))
+    }
+
+    #[test]
+    /// Each block waits for the ACK of the one before, a short block ends the file, and an empty
+    /// one ends a file whose size is a multiple of the block.
+    fn a_file_goes_out_block_by_block_from_its_own_port() {
+        let root = ScratchDir::new();
+        let odd: Vec<u8> = (0..1200u32).map(|i| i as u8).collect();
+        let even = vec![7u8; 2 * BLOCK];
+        std::fs::write(root.join("odd.bin"), &odd).unwrap();
+        std::fs::write(root.join("even.bin"), &even).unwrap();
+        let server = serve(&root, |_| {});
+        let client = peer();
+        for (name, expected) in [("odd.bin", odd), ("even.bin", even)] {
+            client.send_to(&request(OP_RRQ, name), server.addr).unwrap();
+            let mut received = Vec::new();
+            for block in 1.. {
+                let (op, number, data, from) = receive(&client).expect("다음 블록이 오지 않았다");
+                assert_eq!((op, number), (OP_DATA, block));
+                assert_ne!(from, server.addr, "전송은 자기 포트에서 보낸다");
+                received.extend_from_slice(&data);
+                client.send_to(&packet(OP_ACK, block, b""), from).unwrap();
+                if data.len() < BLOCK {
+                    break;
+                }
+            }
+            assert_eq!(received, expected, "{name}");
+        }
+    }
+
+    #[test]
+    /// A late ACK brings the block again; a repeated ACK does not, or every later block would go
+    /// out twice.
+    fn a_late_ack_brings_the_block_again_and_a_repeated_one_does_not() {
+        let root = ScratchDir::new();
+        std::fs::write(root.join("boot.bin"), vec![1u8; 3 * BLOCK]).unwrap();
+        let server = serve(&root, |_| {});
+        let client = peer();
+        client
+            .send_to(&request(OP_RRQ, "boot.bin"), server.addr)
+            .unwrap();
+        let (_, first, _, from) = receive(&client).unwrap();
+        assert_eq!(first, 1);
+        assert_eq!(
+            header(&client),
+            Some((OP_DATA, 1)),
+            "늦은 ACK 의 블록을 다시 보내지 않았다"
+        );
+        let ack = packet(OP_ACK, 1, b"");
+        client.send_to(&ack, from).unwrap();
+        client.send_to(&ack, from).unwrap();
+        assert_eq!(header(&client), Some((OP_DATA, 2)));
+        client
+            .set_read_timeout(Some(transfer::RETRANSMIT / 2))
+            .unwrap();
+        assert_eq!(header(&client), None, "되풀이한 ACK 에 블록을 또 보냈다");
+    }
+
+    #[test]
+    /// The upload takes its name only once complete, and a repeated block gets its ACK again.
+    fn an_upload_lands_whole_under_its_name() {
+        let root = ScratchDir::new();
+        let server = serve(&root, |server| server.writable = true);
+        let client = peer();
+        client
+            .send_to(&request(OP_WRQ, "up.bin"), server.addr)
+            .unwrap();
+        let (op, number, _, from) = receive(&client).unwrap();
+        assert_eq!((op, number), (OP_ACK, 0));
+        let first = packet(OP_DATA, 1, &[3u8; BLOCK]);
+        client.send_to(&first, from).unwrap();
+        assert_eq!(header(&client), Some((OP_ACK, 1)));
+        client.send_to(&first, from).unwrap();
+        assert_eq!(
+            header(&client),
+            Some((OP_ACK, 1)),
+            "되풀이한 블록에 ACK 가 없다"
+        );
+        assert!(
+            !root.join("up.bin").exists(),
+            "끝나지 않은 업로드가 제 이름으로 보였다"
+        );
+        client.send_to(&packet(OP_DATA, 2, b"end"), from).unwrap();
+        assert_eq!(header(&client), Some((OP_ACK, 2)));
+        let written = std::fs::read(root.join("up.bin")).unwrap();
+        assert_eq!(written, [&[3u8; BLOCK][..], b"end"].concat());
+    }
+
+    #[test]
+    /// A request past the limit is refused, and the transfers within it all move on the one thread.
+    fn transfers_share_the_server_thread_up_to_the_limit() {
+        let root = ScratchDir::new();
+        std::fs::write(root.join("boot.bin"), vec![9u8; BLOCK + 100]).unwrap();
+        let server = serve(&root, |server| server.limit = 3);
+        let clients: Vec<UdpSocket> = (0..4).map(|_| peer()).collect();
+        let mut ports = Vec::new();
+        for client in &clients[..3] {
+            client
+                .send_to(&request(OP_RRQ, "boot.bin"), server.addr)
+                .unwrap();
+            let (op, number, _, from) = receive(client).unwrap();
+            assert_eq!((op, number), (OP_DATA, 1));
+            ports.push(from);
+        }
+        clients[3]
+            .send_to(&request(OP_RRQ, "boot.bin"), server.addr)
+            .unwrap();
+        let (op, code, message, from) = receive(&clients[3]).unwrap();
+        assert_eq!((op, code, from), (OP_ERROR, 0, server.addr));
+        assert!(message.starts_with(b"Server busy"));
+        for (client, port) in clients.iter().zip(&ports).rev() {
+            client.send_to(&packet(OP_ACK, 1, b""), *port).unwrap();
+            let (op, number, data, _) = receive(client).unwrap();
+            assert_eq!((op, number, data.len()), (OP_DATA, 2, 100));
+        }
+    }
+
+    #[test]
+    /// Stopping the server ends its transfers, and an unfinished upload leaves nothing behind.
+    fn stopping_leaves_no_partial_upload() {
+        let root = ScratchDir::new();
+        let server = serve(&root, |server| server.writable = true);
+        let client = peer();
+        client
+            .send_to(&request(OP_WRQ, "up.bin"), server.addr)
+            .unwrap();
+        let (_, _, _, from) = receive(&client).unwrap();
+        client
+            .send_to(&packet(OP_DATA, 1, &[3u8; BLOCK]), from)
+            .unwrap();
+        assert_eq!(header(&client), Some((OP_ACK, 1)));
+        assert_eq!(std::fs::read_dir(&*root).unwrap().count(), 1);
+        drop(server);
+        assert_eq!(std::fs::read_dir(&*root).unwrap().count(), 0);
     }
 
     #[test]
