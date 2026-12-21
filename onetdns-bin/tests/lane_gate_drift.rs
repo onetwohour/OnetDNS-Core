@@ -83,8 +83,7 @@ fn layer_stack_order_is_pinned() {
         "계층 조립 순서가 바뀌었습니다. 상대 순서가 동작을 결정합니다. 캐시가 ECS보다 \
          안쪽으로 가면 클라이언트 서브넷이 키에서 빠지고, 권한 계층이 캐시 안쪽으로 가면 \
          로컬 영역이 가려지며, LocalOnlyLayer가 권한·DHCP 계층 바깥으로 가면 이 서버의 \
-         home.arpa 영역을 NXDOMAIN으로 덮습니다. 의도한 변경이면 \
-         docs/architecture/layer-order.md의 계층 표와 이 목록을 함께 갱신하십시오."
+         home.arpa 영역을 NXDOMAIN으로 덮습니다. 의도한 변경이면 이 목록을 함께 갱신하십시오."
     );
 }
 

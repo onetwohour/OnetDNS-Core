@@ -1,8 +1,6 @@
 //! Keeps external crates to the allowlist: the networking and protocol stack uses none besides the
 //! allowed crypto crates and Unix bindings. Checked both ways: an unlisted crate fails, and so does
 //! a listed crate nobody declares.
-//!
-//! The lists match docs/principles/constraints.md; change both together.
 
 mod common;
 
@@ -154,8 +152,8 @@ fn no_crate_enters_outside_the_allowlist() {
     }
     assert!(
         problems.is_empty(),
-        "허용 목록에 없는 외부 크레이트가 선언됐습니다. 트리 안에서 만들 수 없는 이유를 적고 \
-         docs/principles/constraints.md 의 목록을 같은 커밋에서 갱신하십시오:\n  - {}",
+        "허용 목록에 없는 외부 크레이트가 선언됐습니다. 프로젝트 소유자의 확인을 받고, 트리 \
+         안에서 만들 수 없는 까닭과 함께 이 파일의 목록에 더하십시오:\n  - {}",
         problems.join("\n  - ")
     );
 }
