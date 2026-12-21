@@ -325,7 +325,7 @@ fn memory_of(pid: &str) -> Option<(u64, u64)> {
     ))
 }
 
-/// A field in kB from /proc/meminfo or /proc/<pid>/status.
+/// A field in kB from `/proc/meminfo` or `/proc/<pid>/status`.
 #[cfg(target_os = "linux")]
 fn kib(text: &str, field: &str) -> Option<u64> {
     text.lines()

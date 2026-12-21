@@ -15,8 +15,8 @@ use super::zonemd::{zonemd_ok, ZonemdPolicy};
 /// A store built from the config, served only through [`ZoneBuild::into_served`].
 pub(crate) struct ZoneBuild {
     store: onetdns_authority::ZoneStore,
-    /// For [`ZoneState::reconcile_watchers`], so a new watcher continues from this read instead of
-    /// reading again.
+    /// For [`ZoneState::reconcile_watchers`](super::ZoneState::reconcile_watchers), so a new watcher
+    /// continues from this read instead of reading again.
     sources: Vec<ZoneSourceSpec>,
     /// Zones signed under a serial their files lack, with those files.
     resigned: Vec<(onetdns_proto::Name, std::path::PathBuf)>,

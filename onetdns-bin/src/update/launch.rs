@@ -110,7 +110,7 @@ pub(crate) fn restart_requested() -> bool {
 }
 
 #[cfg(unix)]
-/// The installed binary with this process's arguments and argv[0].
+/// The installed binary with this process's arguments and `argv[0]`.
 pub(crate) fn installed_command(install: &Install) -> std::process::Command {
     use std::os::unix::process::CommandExt;
 

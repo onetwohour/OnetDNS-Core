@@ -30,9 +30,9 @@ jobs:
           done
 
   # Style and static-analysis gate. Platform independent, so it runs once on Ubuntu.
-  # A failure in either fmt or clippy blocks CI.
+  # A failure in fmt, clippy or rustdoc blocks CI.
   lint:
-    name: fmt · clippy (gated)
+    name: fmt · clippy · rustdoc (gated)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -57,6 +57,11 @@ jobs:
       # the groups that catch real bugs stay denied.
       - name: clippy (deny warnings)
         run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: rustdoc (deny warnings)
+        run: cargo doc --workspace --no-deps
+        env:
+          RUSTDOCFLAGS: "-D warnings"
 
   # Build and test gate on every OS: no compiler warnings, whole workspace test suite green.
   test:
