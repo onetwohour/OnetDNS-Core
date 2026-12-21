@@ -143,11 +143,15 @@ class Fixtures:
         return self._made(self.root / "bench.test.zone", write_zone, UPSTREAM)
 
     def upstream(self) -> Path:
-        """The authority the forwarding engines ask."""
+        """The authority the forwarding engines ask, on the standard port of every transport."""
         path = self.root / "upstream.toml"
+        cert, key, _ = self.certificate()
         path.write_text(
             'mode = "personal"\nbackend = "forward"\n'
             f'listen = ["{UPSTREAM}:53"]\nworkers = {self.workers}\n'
+            f'listen_dot = ["{UPSTREAM}:853"]\nlisten_doq = ["{UPSTREAM}:853"]\n'
+            f'listen_doh = ["{UPSTREAM}:443"]\nlisten_doh3 = ["{UPSTREAM}:443"]\n'
+            f'tls_cert = "{cert}"\ntls_key = "{key}"\n'
             f'acl_allow = ["{NETWORK}"]\n'
             'cache_enabled = false\nquerylog = false\nquerylog_dir = ""\nrelease_check = false\n'
             'log_level = "warn"\n'

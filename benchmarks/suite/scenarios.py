@@ -30,6 +30,7 @@ class Scenario:
     rates: tuple[int | None, ...] = (None,)
     rtt_ms: float = 0.0  # round trip to the upstream servers
     loss: float = 0.0  # percent of upstream exchanges lost
+    upstream: str = "udp"  # how forwarding engines ask the upstream: udp, dot, doh, doq, or doh3
     rules: int = 0  # blocklist size
     # The engine's own cache size, query log, and statistics instead of the shared settings.
     defaults: bool = False
@@ -50,6 +51,8 @@ SCENARIOS = (
     Scenario("miss", MISS, queries="unique", cores=(1, 4)),
     Scenario("miss-rtt", MISS, queries="unique", rates=(OFFICE, BUSY), rtt_ms=20),
     Scenario("miss-loss", MISS, queries="unique", rates=(OFFICE,), rtt_ms=20, loss=1),
+    *(Scenario(f"miss-{upstream}", MISS, queries="unique", rates=(OFFICE, BUSY), rtt_ms=20,
+               upstream=upstream) for upstream in ("dot", "doh", "doq", "doh3")),
     Scenario("block", BLOCK, queries="blocked", rules=100_000, expect=ANSWERED),
     Scenario("block-1m", BLOCK, queries="blocked", rules=1_000_000, expect=ANSWERED),
     Scenario("mix", MIXED, queries="mix", warm="mix", rates=(HOME, OFFICE, BUSY), rtt_ms=20,

@@ -41,6 +41,7 @@ class Setup:
     blocklist: Path | None = None  # a fixtures.blocklist directory
     lists_url: str = ""  # where the same directory is served over HTTP
     hierarchy: Path | None = None  # a fixtures.hierarchy directory, for recursion
+    upstream: str = "udp"  # how a forwarding engine asks the upstream
     defaults: bool = False
 
 
@@ -48,13 +49,15 @@ class Engine:
     kind = ""
     roles = frozenset({"forward"})
     transports = frozenset({"udp", "tcp"})
+    # How the harness can have it ask the upstream; an encrypted one must trust `Setup.cert`.
+    upstreams = frozenset({"udp"})
 
     def __init__(self, label: str, path: Path):
         self.label = label
         self.path = path
 
-    def supports(self, role: str, transport: str) -> bool:
-        return role in self.roles and transport in self.transports
+    def supports(self, role: str, transport: str, upstream: str) -> bool:
+        return role in self.roles and transport in self.transports and upstream in self.upstreams
 
     def environment(self, work: Path, setup: Setup) -> dict[str, str]:
         """Variables added to the environment the engine starts in."""
@@ -96,6 +99,15 @@ class OnetDNS(Engine):
     kind = "onetdns"
     roles = frozenset({"forward", "recurse", "validate"})
     transports = frozenset({"udp", "tcp", "dot", "doh"})
+    # `#` names the server the certificate was made for.
+    UPSTREAM_URLS = {"udp": f"udp://{UPSTREAM}:53", "dot": f"tls://{UPSTREAM}#{ZONE}",
+                     "doh": f"https://{UPSTREAM}/dns-query#{ZONE}",
+                     "doq": f"quic://{UPSTREAM}#{ZONE}",
+                     "doh3": f"h3://{UPSTREAM}/dns-query#{ZONE}"}
+    upstreams = frozenset(UPSTREAM_URLS)
+
+    def environment(self, work: Path, setup: Setup) -> dict[str, str]:
+        return {"SSL_CERT_FILE": str(setup.cert)}
 
     def launch(self, work: Path, setup: Setup) -> list[str]:
         config = {
@@ -111,7 +123,8 @@ class OnetDNS(Engine):
         if not setup.defaults:
             config |= {"cache_size": CACHE_ENTRIES, "querylog": False}
         if setup.role == "forward":
-            config |= {"backend": "forward", "upstream_urls": [f"udp://{UPSTREAM}:53"]}
+            config |= {"backend": "forward",
+                       "upstream_urls": [self.UPSTREAM_URLS[setup.upstream]]}
         else:
             config |= {"backend": "recurse", "root_hints": [ROOT],
                        "recurse_allow_server": [NETWORK]}

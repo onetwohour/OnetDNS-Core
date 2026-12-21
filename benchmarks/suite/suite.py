@@ -261,7 +261,7 @@ def leg(ctx: Context, engine: engines.Engine, scenario: Scenario, transport: str
         lists_url=f"{ctx.lists_url}/{blocklist.name}" if blocklist else "",
         hierarchy=(ctx.data.hierarchy(scenario.role == "validate")
                    if scenario.role != "forward" else None),
-        defaults=scenario.defaults)
+        upstream=scenario.upstream, defaults=scenario.defaults)
     process = None
     try:
         # Only the measured load crosses the scenario's network. Under its delay, an engine slow
@@ -313,7 +313,7 @@ def leg(ctx: Context, engine: engines.Engine, scenario: Scenario, transport: str
 
 def legs(scenario: Scenario, engine: engines.Engine):
     for transport in scenario.transports:
-        if engine.supports(scenario.role, transport):
+        if engine.supports(scenario.role, transport, scenario.upstream):
             for cores in scenario.cores:
                 for rate in scenario.rates:
                     yield transport, cores, rate
@@ -421,6 +421,7 @@ def main() -> None:
                         # for the next recursion leg.
                         world.require(HIERARCHY.get(scenario.role, world.hierarchy))
                         record |= {"rtt_ms": scenario.rtt_ms, "loss": scenario.loss,
+                                   "upstream": scenario.upstream,
                                    "rules": scenario.rules, "defaults": scenario.defaults,
                                    "expect": sorted(scenario.expect),
                                    "world_cpus": len(cpus.world), **host,

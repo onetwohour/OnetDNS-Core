@@ -22,6 +22,7 @@ OnetDNS와 경쟁 DNS 서버를 같은 조건에서 경로, 전송, 코어 수, 
 | `miss` | 매번 처음 보는 이름, upstream 왕복 0 ms | 포워딩 경로 자체의 비용 |
 | `miss-rtt` | 같은 이름 집합, upstream 왕복 20 ms, 1,000·10,000 qps | 대기 중인 질의가 많을 때의 지연과 메모리 |
 | `miss-loss` | upstream 왕복 20 ms, 교환의 1% 유실 | 재전송 정책이 꼬리 지연에 주는 영향 |
+| `miss-dot`, `miss-doh`, `miss-doq`, `miss-doh3` | `miss-rtt`와 같고, upstream에 DoT·DoH·DoQ·DoH3로 묻는다 | 암호화 upstream이 대기 중인 질의의 지연과 처리량에 주는 영향 |
 | `block` | 차단 목록 10만 규칙, 목록 안의 이름만 질의 | 질의당 필터 비용 |
 | `block-1m` | 차단 목록 100만 규칙 | 목록 크기가 질의당 비용과 메모리에 주는 영향 |
 | `mix` | 현실형 혼합, upstream 왕복 20 ms, 100·1,000·10,000 qps | 실제 트래픽에 가까운 조건의 지연 |
@@ -33,7 +34,8 @@ OnetDNS와 경쟁 DNS 서버를 같은 조건에서 경로, 전송, 코어 수, 
 
 엔진이 지원하지 않는 조건은 건너뛴다. dnsmasq와 PowerDNS Recursor는 DoT·DoH를 받지 않는다. 재귀
 시나리오는 하네스가 시험용 루트를 지정하는 방법을 아는 OnetDNS, Unbound, BIND, PowerDNS Recursor,
-Knot Resolver, Numa만 재고, 검증 시나리오는 그중 시험용 신뢰 앵커까지 받는 앞의 다섯만 잰다.
+Knot Resolver, Numa만 재고, 검증 시나리오는 그중 시험용 신뢰 앵커까지 받는 앞의 다섯만 잰다. 암호화
+upstream 시나리오는 하네스가 upstream 인증서를 믿게 하는 방법을 아는 OnetDNS만 잰다.
 
 ### 같은 조건
 
@@ -79,6 +81,8 @@ Knot Resolver, Numa만 재고, 검증 시나리오는 그중 시험용 신뢰 �
 - 패키지: `--root`로 준 디렉터리를 마운트 네임스페이스 안에서 `/` 위에 overlay로 얹는다.
   `dpkg -x`로 풀기만 한 패키지가 설치된 것처럼 라이브러리와 데이터를 찾는다.
 - upstream과 재귀 계층은 OnetDNS 권한 서버가 맡는다. 비교 대상과 무관하게 같은 바이너리를 쓴다.
+  upstream은 UDP·TCP 53번 외에 DoT·DoQ 853번과 DoH·DoH3 443번에서도 답하고, 엔진의 리스너와 같은
+  인증서를 쓴다. OnetDNS 엔진은 `SSL_CERT_FILE`로 받은 이 인증서를 시스템 루트 인증서 대신 믿는다.
 
 ### 부하 발생기
 
