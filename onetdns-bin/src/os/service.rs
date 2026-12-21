@@ -9,6 +9,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use crate::error::BoxResult;
+use crate::supervisor::Ended;
+use crate::update::launch::UPDATE_EXIT_CODE;
 
 const SERVICE_NAME: &str = "OnetDNS";
 const SERVICE_DISPLAY: &str = "OnetDNS ad-blocking DNS";
@@ -664,7 +666,7 @@ fn service_run() -> BoxResult<()> {
     start_pending(1)?;
 
     let mut checkpoint = 1;
-    let result = crate::supervisor::run_service(
+    let ended = crate::supervisor::run_service(
         CONFIG_PATH.get().cloned().flatten(),
         stop,
         &mut || {
@@ -685,15 +687,25 @@ fn service_run() -> BoxResult<()> {
             }
         }),
     );
-    // Stopping with an error lets the recovery action start the service again.
-    status_handle.report(
-        win32::SERVICE_STOPPED,
-        0,
-        result.is_err().then_some(1),
-        0,
-        0,
-    )?;
-    result
+    if matches!(ended, Ok(Ended::Superseded)) {
+        onetdns_core::info!(
+            event = "service.superseded",
+            "Stopping the service with the update exit code, so its recovery action starts the installed version"
+        );
+    }
+    status_handle.report(win32::SERVICE_STOPPED, 0, stop_code(&ended), 0, 0)?;
+    ended.map(drop)
+}
+
+/// The service-specific code the service stops with. A code lets the recovery action start the
+/// service again: after an error, and when only the installed version's supervisor can run its
+/// workers.
+fn stop_code(ended: &BoxResult<Ended>) -> Option<u32> {
+    match ended {
+        Ok(Ended::Stopped) => None,
+        Ok(Ended::Superseded) => Some(UPDATE_EXIT_CODE.unsigned_abs()),
+        Err(_) => Some(1),
+    }
 }
 
 #[cfg(test)]
@@ -754,6 +766,14 @@ mod tests {
     #[test]
     fn the_elevation_of_this_process_can_be_read() {
         is_elevated().expect("token elevation");
+    }
+
+    #[test]
+    /// The recovery action starts only a service that stopped with a code.
+    fn a_service_superseded_by_the_installed_version_stops_with_the_update_code() {
+        assert_eq!(stop_code(&Ok(Ended::Stopped)), None);
+        assert_eq!(stop_code(&Ok(Ended::Superseded)), Some(75));
+        assert_eq!(stop_code(&Err(crate::anyhow!("failed"))), Some(1));
     }
 
     #[test]

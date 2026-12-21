@@ -87,14 +87,7 @@ impl Worker {
 
     fn handle(&mut self, frame: Frame) -> Result<(), String> {
         if !self.answered && self.hello.is_none() {
-            let hello = Hello::read(&frame).map_err(|error| error.to_string())?;
-            if hello.protocol != PROTOCOL {
-                return Err(format!(
-                    "It is version {} with handoff protocol {}, not {PROTOCOL}",
-                    hello.version, hello.protocol
-                ));
-            }
-            self.hello = Some(hello);
+            self.hello = Some(Hello::read(&frame).map_err(|error| error.to_string())?);
             return Ok(());
         }
         if self.answered && !self.ready && channel::is_bare(&frame, channel::READY) {
@@ -108,11 +101,15 @@ impl Worker {
         Err(format!("It sent message kind {} out of turn", frame.kind))
     }
 
-    /// Lets a worker that does not take over run on its own. Returns the version it said it is.
-    fn answer_run(&mut self) -> Result<Option<String>, String> {
+    /// Lets a worker that does not take over run on its own, unless it speaks another handoff
+    /// protocol.
+    fn answer_run(&mut self) -> Result<Option<Answer>, String> {
         let Some(hello) = self.hello.take() else {
             return Ok(None);
         };
+        if hello.protocol != PROTOCOL {
+            return Ok(Some(Answer::Foreign(hello)));
+        }
         // Started from this supervisor's own image, so it must be this version.
         #[cfg(target_os = "linux")]
         if hello.version != crate::update::VERSION {
@@ -125,7 +122,7 @@ impl Worker {
         self.answered = true;
         wire::send(&self.channel, &Frame::new(channel::RUN))
             .map_err(|error| format!("Could not answer it: {error}"))?;
-        Ok(Some(hello.version))
+        Ok(Some(Answer::Run(hello.version)))
     }
 
     pub(super) fn tell(&self, frame: &Frame) {
@@ -133,6 +130,14 @@ impl Worker {
             onetdns_core::warn!(event = "supervisor.send_failed", pid = self.process.id(), kind = frame.kind, %error, "Could not tell the DNS service process how the update went");
         }
     }
+}
+
+/// What the supervisor made of a worker's hello.
+enum Answer {
+    /// Told it to run on its own; the version it said it is.
+    Run(String),
+    /// Left it unanswered, since it speaks another handoff protocol.
+    Foreign(Hello),
 }
 
 /// Starts `image` as a worker.
@@ -248,6 +253,12 @@ impl Successor {
             )));
         }
         if let Some(hello) = worker.hello.take() {
+            if hello.protocol != PROTOCOL {
+                return Some(Failure::Refused(format!(
+                    "The new version speaks handoff protocol {}, not {PROTOCOL}",
+                    hello.protocol
+                )));
+            }
             worker.answered = true;
             match crate::update::trial::for_successor(&hello.version) {
                 Ok(trial) => self.trial = Some(trial),
@@ -375,6 +386,10 @@ fn terminate_child(child: &Worker, console: Option<&ChildConsole>) {
             }
         }
     }
+    kill_child(child, console);
+}
+
+fn kill_child(child: &Worker, console: Option<&ChildConsole>) {
     child.process.kill();
     match child.process.wait() {
         Ok(status) => {
@@ -417,13 +432,16 @@ pub fn run(config_path: Option<PathBuf>, no_web: bool) -> BoxResult<()> {
         None if !no_web => crate::config::auto::ensure_auto_config()?,
         given => given,
     };
-    supervise(
+    match supervise(
         config_path,
         no_web,
         crate::os::shutdown::install_shutdown_handler(),
         &mut || {},
         None,
-    )
+    )? {
+        Ended::Stopped => Ok(()),
+        Ended::Superseded => Err(crate::anyhow!(sys::supersede())),
+    }
 }
 
 /// Run by the Windows service, which creates no config file: without `--config` it runs on
@@ -435,8 +453,16 @@ pub fn run_service(
     stop: Arc<AtomicBool>,
     starting: &mut dyn FnMut(),
     ready: Box<dyn FnOnce()>,
-) -> BoxResult<()> {
+) -> BoxResult<Ended> {
     supervise(config_path, false, stop, starting, Some(ready))
+}
+
+/// How supervising ended.
+pub enum Ended {
+    Stopped,
+    /// A worker started from the install path speaks another handoff protocol, so the installed
+    /// version has to supervise in this supervisor's place.
+    Superseded,
 }
 
 /// Supervises workers until `stop` is set. Also settles updates: a new version that exits before
@@ -449,7 +475,7 @@ fn supervise(
     stop: Arc<AtomicBool>,
     starting: &mut dyn FnMut(),
     ready: Option<Box<dyn FnOnce()>>,
-) -> BoxResult<()> {
+) -> BoxResult<Ended> {
     let mut next = sys::adopted()?.map(|(process, channel)| Worker {
         answered: true,
         ready: true,
@@ -501,18 +527,19 @@ fn supervise(
     };
     loop {
         if supervisor.stop.load(Ordering::Acquire) {
-            return Ok(());
+            return Ok(Ended::Stopped);
         }
         let child = match next.take() {
             Some(child) => child,
             None => supervisor.spawn()?,
         };
         match supervisor.watch(child)? {
-            Watched::Stopped => return Ok(()),
+            Watched::Stopped => return Ok(Ended::Stopped),
+            Watched::Superseded => return Ok(Ended::Superseded),
             Watched::Reverted => {}
             Watched::Exited(exit) => {
                 if !supervisor.after_exit(exit)? {
-                    return Ok(());
+                    return Ok(Ended::Stopped);
                 }
             }
         }
@@ -543,6 +570,8 @@ struct Supervisor {
 enum Watched {
     /// `stop` was set and the workers are stopped.
     Stopped,
+    /// The worker spoke another handoff protocol and was killed.
+    Superseded,
     /// The worker was stopped to put the previous version back; the next one starts at once.
     Reverted,
     Exited(Exit),
@@ -586,9 +615,14 @@ impl Supervisor {
                 return Ok(Watched::Stopped);
             }
             match child.poll().and_then(|()| child.answer_run()) {
-                Ok(Some(version)) if self.after_update => {
+                Ok(Some(Answer::Run(version))) if self.after_update => {
                     self.after_update = false;
                     self.trial = trial_after_update(&version);
+                }
+                Ok(Some(Answer::Foreign(hello))) => {
+                    onetdns_core::info!(event = "supervisor.superseded", version = %hello.version, protocol = hello.protocol, "The installed version speaks another handoff protocol, so its own supervisor takes over from this one");
+                    kill_child(&child, self.console.as_ref());
+                    return Ok(Watched::Superseded);
                 }
                 Ok(_) => {}
                 Err(error) => {
@@ -795,5 +829,83 @@ impl Supervisor {
                 Ok(sleep_until(delay, &self.stop))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::generation::handoff::wire::Writer;
+
+    /// A worker that said hello with `protocol`, and the far end of its channel. Its process is
+    /// this test binary listing no test, which exits at once.
+    fn introduced(protocol: u32) -> (Worker, Stream) {
+        let (ours, theirs) = wire::pair().unwrap();
+        ours.set_nonblocking(true).unwrap();
+        let mut hello = Frame::new(channel::HELLO);
+        let mut out = Writer(&mut hello.payload);
+        out.u32(protocol);
+        out.bytes(b"9.9.9");
+        wire::send(&theirs, &hello).unwrap();
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--list", "--exact", "no test has this name"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        (Worker::new(Process::from(child), ours), theirs)
+    }
+
+    /// The next thing the supervisor sent, or None once it closed its end.
+    fn heard(theirs: &Stream) -> Option<u8> {
+        match wire::recv(theirs, Instant::now() + Duration::from_secs(5), &|| false) {
+            Ok(frame) => Some(frame.kind),
+            Err(LinkError::Gone) => None,
+            Err(error) => panic!("{error}"),
+        }
+    }
+
+    #[test]
+    fn a_worker_of_another_protocol_supersedes_the_supervisor() {
+        let mut supervisor = Supervisor {
+            config_path: None,
+            no_web: true,
+            stop: Arc::new(AtomicBool::new(false)),
+            program: PathBuf::new(),
+            console: None,
+            ready: None,
+            trial: None,
+            policy: RestartPolicy::default(),
+            restarts: 0,
+            after_update: false,
+            #[cfg(target_os = "linux")]
+            run_as: None,
+        };
+        let (child, theirs) = introduced(PROTOCOL + 1);
+        assert!(matches!(
+            supervisor.watch(child).unwrap(),
+            Watched::Superseded
+        ));
+        assert_eq!(
+            heard(&theirs),
+            None,
+            "다른 규약의 작업 프로세스에는 답하지 않습니다"
+        );
+    }
+
+    #[test]
+    fn a_successor_of_another_protocol_is_refused() {
+        let (current, told) = introduced(PROTOCOL);
+        let (worker, theirs) = introduced(PROTOCOL + 1);
+        let mut successor = Successor {
+            worker,
+            trial: None,
+        };
+        let failure = successor.step(&current, &mut None).expect("거절");
+        assert!(matches!(&failure, Failure::Refused(reason) if reason.contains("protocol")));
+        successor.give_up(Some(&current), failure);
+        assert_eq!(heard(&theirs), None, "후속 프로세스를 잇지 않습니다");
+        assert_eq!(heard(&told), Some(channel::NO_SUCCESSOR));
     }
 }

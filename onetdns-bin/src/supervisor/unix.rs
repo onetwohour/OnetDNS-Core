@@ -94,6 +94,16 @@ impl Process {
     }
 }
 
+/// The standard library does not reap a child it drops, so this value does.
+#[cfg(test)]
+impl From<std::process::Child> for Process {
+    fn from(child: std::process::Child) -> Self {
+        Process {
+            pid: child.id() as libc::pid_t,
+        }
+    }
+}
+
 /// A worker restarted after a crash runs this supervisor's own version.
 #[cfg(target_os = "linux")]
 pub(super) fn worker_image() -> BoxResult<PathBuf> {
@@ -203,17 +213,22 @@ pub(super) fn exec_adopting(worker: &Worker, console: Option<&ChildConsole>) -> 
     format!("Could not start {}: {error}", install.path().display())
 }
 
-/// Replaces this process with the installed version. Returns only when exec failed, with the
-/// reason.
+/// A Unix supervisor follows every update by replacing itself.
 pub(super) fn follow_install() -> Result<(), String> {
-    Err(match crate::update::install::current() {
+    Err(supersede())
+}
+
+/// Execs the installed version in this process's place. Returns only when exec failed, with the
+/// reason.
+pub(super) fn supersede() -> String {
+    match crate::update::install::current() {
         Ok(install) => format!(
             "Could not start {}: {}",
             install.path().display(),
             crate::update::launch::exec_installed(install)
         ),
         Err(reason) => reason,
-    })
+    }
 }
 
 /// Workers inherit the core limit.

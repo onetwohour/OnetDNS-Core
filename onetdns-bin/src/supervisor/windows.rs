@@ -1,13 +1,13 @@
 //! Windows workers start from the install path: a running process cannot change its image, so the
-//! supervisor stays the version it started as until the service or console starts again. Workers
-//! sit in a job object that ends them with the supervisor, so no orphan keeps the ports.
+//! supervisor stays the version it started as while it speaks the workers' handoff protocol.
+//! Workers sit in a job object that ends them with the supervisor, so no orphan keeps the ports.
 
 use std::ffi::{c_void, OsStr, OsString};
 use std::io;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
 use std::os::windows::process::ExitStatusExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 use std::sync::atomic::Ordering;
 use std::sync::OnceLock;
@@ -221,6 +221,8 @@ mod win32 {
             length: u32,
         ) -> i32;
         pub fn AssignProcessToJobObject(job: HANDLE, process: HANDLE) -> i32;
+        #[cfg(test)]
+        pub fn IsProcessInJob(process: HANDLE, job: HANDLE, result: *mut i32) -> i32;
         pub fn GlobalMemoryStatusEx(status: *mut MEMORYSTATUSEX) -> i32;
         pub fn K32GetProcessMemoryInfo(
             process: HANDLE,
@@ -267,31 +269,11 @@ impl Process {
     }
 
     pub(super) fn try_wait(&self) -> io::Result<Option<ExitStatus>> {
-        self.wait_for(0)
+        wait_for(&self.handle, 0)
     }
 
     pub(super) fn wait(&self) -> io::Result<ExitStatus> {
-        loop {
-            if let Some(status) = self.wait_for(win32::INFINITE)? {
-                return Ok(status);
-            }
-        }
-    }
-
-    fn wait_for(&self, milliseconds: u32) -> io::Result<Option<ExitStatus>> {
-        // SAFETY: Waits on a process handle this value owns.
-        match unsafe { win32::WaitForSingleObject(raw(&self.handle), milliseconds) } {
-            win32::WAIT_OBJECT_0 => {
-                let mut code = 0u32;
-                // SAFETY: `code` is valid for writing.
-                if unsafe { win32::GetExitCodeProcess(raw(&self.handle), &raw mut code) } == 0 {
-                    return last_error();
-                }
-                Ok(Some(ExitStatus::from_raw(code)))
-            }
-            win32::WAIT_TIMEOUT => Ok(None),
-            _ => last_error(),
-        }
+        wait(&self.handle)
     }
 
     /// Asks it to shut down.
@@ -314,6 +296,42 @@ impl Process {
     }
 }
 
+#[cfg(test)]
+impl From<std::process::Child> for Process {
+    fn from(child: std::process::Child) -> Self {
+        let id = child.id();
+        Process {
+            handle: child.into(),
+            id,
+            stop_event: inheritable_event().unwrap(),
+        }
+    }
+}
+
+fn wait(process: &OwnedHandle) -> io::Result<ExitStatus> {
+    loop {
+        if let Some(status) = wait_for(process, win32::INFINITE)? {
+            return Ok(status);
+        }
+    }
+}
+
+fn wait_for(process: &OwnedHandle, milliseconds: u32) -> io::Result<Option<ExitStatus>> {
+    // SAFETY: Waits on an open process handle.
+    match unsafe { win32::WaitForSingleObject(raw(process), milliseconds) } {
+        win32::WAIT_OBJECT_0 => {
+            let mut code = 0u32;
+            // SAFETY: `code` is valid for writing.
+            if unsafe { win32::GetExitCodeProcess(raw(process), &raw mut code) } == 0 {
+                return last_error();
+            }
+            Ok(Some(ExitStatus::from_raw(code)))
+        }
+        win32::WAIT_TIMEOUT => Ok(None),
+        _ => last_error(),
+    }
+}
+
 /// Every worker runs the installed executable.
 pub(super) fn worker_image() -> BoxResult<PathBuf> {
     crate::update::install::current()
@@ -321,8 +339,7 @@ pub(super) fn worker_image() -> BoxResult<PathBuf> {
         .map_err(|reason| crate::anyhow!(reason))
 }
 
-/// The worker inherits its end of the channel, its stop event, and copies of the standard handles,
-/// and no other handle: the list in its attributes limits inheritance to these.
+/// The worker inherits its end of the channel, its stop event, and copies of the standard handles.
 pub(super) fn spawn(command: &WorkerCommand) -> BoxResult<(Process, Stream)> {
     let (channel, worker_end) =
         wire::pair().with_context(|| "Could not create the channel to the DNS service process")?;
@@ -340,93 +357,122 @@ pub(super) fn spawn(command: &WorkerCommand) -> BoxResult<(Process, Stream)> {
             return last_error();
         }
         let stop_event = inheritable_event()?;
-        let standard = [
-            win32::STD_INPUT_HANDLE,
-            win32::STD_OUTPUT_HANDLE,
-            win32::STD_ERROR_HANDLE,
-        ]
-        .map(inheritable_copy_of_standard);
-        let mut inherited = vec![raw(&worker_end), raw(&stop_event)];
-        inherited.extend(standard.iter().flatten().map(raw));
-
         let mut env = command.env.clone();
         env.push((CHANNEL_ENV, raw(&worker_end).to_string().into()));
         env.push((STOP_ENV, raw(&stop_event).to_string().into()));
-        let environment = environment_block(&env);
-        let mut line = Vec::new();
-        push_quoted(&mut line, command.program.as_os_str());
-        for arg in &command.args {
-            line.push(u16::from(b' '));
-            push_quoted(&mut line, arg);
-        }
-        line.push(0);
-        let image: Vec<u16> = command.image.as_os_str().encode_wide().chain([0]).collect();
-
-        let mut attributes = HandleList::new(&inherited)?;
-        // SAFETY: All-zero bits are a valid STARTUPINFOEXW to fill in.
-        let mut startup: win32::STARTUPINFOEXW = unsafe { std::mem::zeroed() };
-        startup.StartupInfo.cb = std::mem::size_of::<win32::STARTUPINFOEXW>() as u32;
-        startup.StartupInfo.dwFlags = win32::STARTF_USESTDHANDLES;
-        let [input, output, error] = standard.each_ref().map(|copy| copy.as_ref().map_or(0, raw));
-        startup.StartupInfo.hStdInput = input;
-        startup.StartupInfo.hStdOutput = output;
-        startup.StartupInfo.hStdError = error;
-        startup.lpAttributeList = attributes.list();
-        // SAFETY: All-zero bits are a valid PROCESS_INFORMATION for the call to fill.
-        let mut information: win32::PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
-        // SAFETY: The strings are NUL-terminated, the environment block ends in two NULs, and the
-        // attribute list and the handles it names outlive the call.
-        if unsafe {
-            win32::CreateProcessW(
-                image.as_ptr(),
-                line.as_mut_ptr(),
-                std::ptr::null(),
-                std::ptr::null(),
-                1,
-                win32::CREATE_SUSPENDED
-                    | win32::CREATE_UNICODE_ENVIRONMENT
-                    | win32::EXTENDED_STARTUPINFO_PRESENT
-                    | console_flags(),
-                environment.as_ptr().cast(),
-                std::ptr::null(),
-                &raw const startup.StartupInfo,
-                &raw mut information,
-            )
-        } == 0
-        {
-            return last_error();
-        }
-        // SAFETY: Both handles came from the call that just succeeded.
-        let (process, thread) =
-            unsafe { (owned(information.hProcess), owned(information.hThread)) };
+        let (handle, id) = start(
+            command.image,
+            command.program,
+            &command.args,
+            &env,
+            &standard_handles(),
+            &[raw(&worker_end), raw(&stop_event)],
+        )?;
+        // SAFETY: Changes a flag of a handle `stop_event` owns.
+        unsafe { win32::SetHandleInformation(raw(&stop_event), win32::HANDLE_FLAG_INHERIT, 0) };
         let process = Process {
-            handle: process,
-            id: information.dwProcessId,
+            handle,
+            id,
             stop_event,
-        };
-        // Suspended until it is in the job, so nothing it starts escapes it.
-        let resumed = job().and_then(|job| {
-            // SAFETY: Both handles are open.
-            if unsafe { win32::AssignProcessToJobObject(job, raw(&process.handle)) } == 0 {
-                return last_error();
-            }
-            // SAFETY: The thread handle is open.
-            if unsafe { win32::ResumeThread(raw(&thread)) } == u32::MAX {
-                return last_error();
-            }
-            Ok(())
-        });
-        if let Err(error) = resumed {
-            process.kill();
-            return Err(error);
-        }
-        // SAFETY: Changes a flag of a handle `process` owns.
-        unsafe {
-            win32::SetHandleInformation(raw(&process.stop_event), win32::HANDLE_FLAG_INHERIT, 0)
         };
         Ok((process, channel))
     })();
     started.with_context(|| "Could not create the supervised DNS child process")
+}
+
+/// Copies of this process's standard handles for a child, None for each it lacks.
+fn standard_handles() -> [Option<OwnedHandle>; 3] {
+    [
+        win32::STD_INPUT_HANDLE,
+        win32::STD_OUTPUT_HANDLE,
+        win32::STD_ERROR_HANDLE,
+    ]
+    .map(inheritable_copy_of_standard)
+}
+
+/// Starts `image` with this process's environment and `env`. It inherits `standard` as its
+/// standard handles, `inherited`, and no other handle: the list in its attributes limits
+/// inheritance to these. It runs once it is in the job, so nothing it starts escapes the job.
+fn start(
+    image: &Path,
+    program: &Path,
+    args: &[OsString],
+    env: &[(&str, OsString)],
+    standard: &[Option<OwnedHandle>; 3],
+    inherited: &[win32::HANDLE],
+) -> io::Result<(OwnedHandle, u32)> {
+    let mut handles = inherited.to_vec();
+    handles.extend(standard.iter().flatten().map(raw));
+    // Windows rejects an empty list, so a child with nothing to inherit starts without inheritance.
+    let inherit = !handles.is_empty();
+    let environment = environment_block(env);
+    let mut line = Vec::new();
+    push_quoted(&mut line, program.as_os_str());
+    for arg in args {
+        line.push(u16::from(b' '));
+        push_quoted(&mut line, arg);
+    }
+    line.push(0);
+    let image: Vec<u16> = image.as_os_str().encode_wide().chain([0]).collect();
+
+    let mut attributes = inherit.then(|| HandleList::new(&handles)).transpose()?;
+    // SAFETY: All-zero bits are a valid STARTUPINFOEXW to fill in.
+    let mut startup: win32::STARTUPINFOEXW = unsafe { std::mem::zeroed() };
+    startup.StartupInfo.cb = std::mem::size_of::<win32::STARTUPINFOEXW>() as u32;
+    if inherit {
+        startup.StartupInfo.dwFlags = win32::STARTF_USESTDHANDLES;
+    }
+    let [input, output, error] = standard.each_ref().map(|copy| copy.as_ref().map_or(0, raw));
+    startup.StartupInfo.hStdInput = input;
+    startup.StartupInfo.hStdOutput = output;
+    startup.StartupInfo.hStdError = error;
+    startup.lpAttributeList = attributes
+        .as_mut()
+        .map_or(std::ptr::null_mut(), HandleList::list);
+    // SAFETY: All-zero bits are a valid PROCESS_INFORMATION for the call to fill.
+    let mut information: win32::PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: The strings are NUL-terminated, the environment block ends in two NULs, and the
+    // attribute list and the handles it names outlive the call.
+    if unsafe {
+        win32::CreateProcessW(
+            image.as_ptr(),
+            line.as_mut_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            i32::from(inherit),
+            win32::CREATE_SUSPENDED
+                | win32::CREATE_UNICODE_ENVIRONMENT
+                | win32::EXTENDED_STARTUPINFO_PRESENT
+                | console_flags(),
+            environment.as_ptr().cast(),
+            std::ptr::null(),
+            &raw const startup.StartupInfo,
+            &raw mut information,
+        )
+    } == 0
+    {
+        return last_error();
+    }
+    // SAFETY: Both handles came from the call that just succeeded.
+    let (process, thread) = unsafe { (owned(information.hProcess), owned(information.hThread)) };
+    // Suspended until it is in the job, so nothing it starts escapes it.
+    let resumed = job().and_then(|job| {
+        // SAFETY: Both handles are open.
+        if unsafe { win32::AssignProcessToJobObject(job, raw(&process)) } == 0 {
+            return last_error();
+        }
+        // SAFETY: The thread handle is open.
+        if unsafe { win32::ResumeThread(raw(&thread)) } == u32::MAX {
+            return last_error();
+        }
+        Ok(())
+    });
+    if let Err(error) = resumed {
+        // SAFETY: Ends the process just created, which has not run.
+        unsafe { win32::TerminateProcess(raw(&process), KILLED) };
+        return Err(error);
+    }
+    Ok((process, information.dwProcessId))
 }
 
 /// A supervisor with no console, such as the service, starts workers without a console window;
@@ -806,9 +852,44 @@ pub(super) fn until_released(link: &Stream) -> BoxResult<crate::tui::Wait> {
     }))
 }
 
-/// Workers start from the install path anyway; this supervisor stays the version it started as.
+/// Workers start from the install path anyway; this supervisor stays the version it started as
+/// while it speaks their handoff protocol.
 pub(super) fn follow_install() -> Result<(), String> {
     Ok(())
+}
+
+/// Windows has no exec, so the installed version runs in this process's place as its child: with
+/// its arguments, console and standard handles, and in the job so it ends with this process. This
+/// process then exits with its exit code. Returns only when the installed version could not run,
+/// with the reason.
+pub(super) fn supersede() -> String {
+    let install = match crate::update::install::current() {
+        Ok(install) => install,
+        Err(reason) => return reason,
+    };
+    let console = ChildConsole::capture();
+    let mut args = std::env::args_os();
+    let program = args
+        .next()
+        .map_or_else(|| install.path().to_path_buf(), PathBuf::from);
+    let args: Vec<OsString> = args.collect();
+    let started = start(
+        install.path(),
+        &program,
+        &args,
+        &[],
+        &standard_handles(),
+        &[],
+    );
+    match started.and_then(|(process, _)| wait(&process)) {
+        Ok(status) => {
+            if let Some(console) = &console {
+                console.child_exited(status);
+            }
+            std::process::exit(status.code().unwrap_or(1))
+        }
+        Err(error) => format!("Could not run {}: {error}", install.path().display()),
+    }
 }
 
 /// Nothing is handed down: this supervisor never replaces itself.
@@ -874,6 +955,26 @@ mod tests {
         assert!(take_stream(Frame::new(LINK)).is_err());
         assert!(adopt("0").is_err());
         assert!(adopt("x").is_err());
+    }
+
+    #[test]
+    /// The installed version runs in a supervisor's place this way, also where there is no standard
+    /// handle to pass on.
+    fn a_child_runs_in_the_job_with_or_without_handles_to_inherit() {
+        let image = std::env::current_exe().unwrap();
+        let args = ["--list", "--quiet", "--exact", "no test has this name"].map(OsString::from);
+        for standard in [standard_handles(), [None, None, None]] {
+            let (process, _) = start(&image, &image, &args, &[], &standard, &[]).unwrap();
+            let mut in_job = 0;
+            // SAFETY: Both handles are open, and `in_job` is valid for writing.
+            let checked =
+                unsafe { win32::IsProcessInJob(raw(&process), job().unwrap(), &raw mut in_job) };
+            assert!(
+                checked != 0 && in_job != 0,
+                "잡 밖에서 돌면 이 프로세스와 함께 끝나지 않습니다"
+            );
+            assert!(wait(&process).unwrap().success());
+        }
     }
 
     #[test]

@@ -17,7 +17,7 @@ use crate::update::VERSION;
 pub(super) const CHANNEL_ENV: &str = "ONETDNS_SUPERVISOR_CHANNEL";
 
 /// Worker to supervisor. Its fixed fields stay the same in every protocol, so a supervisor can
-/// turn away a worker that speaks another one.
+/// tell a worker that speaks another one.
 pub(super) const HELLO: u8 = 0x10;
 pub(super) const READY: u8 = 0x11;
 /// Asks for a successor to take over, after an update was swapped in.

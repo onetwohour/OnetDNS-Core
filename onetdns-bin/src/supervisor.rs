@@ -99,7 +99,7 @@ pub(crate) use sys::{own_cpu_time, own_memory};
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub use supervise::run;
 #[cfg(windows)]
-pub use supervise::run_service;
+pub use supervise::{run_service, Ended};
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub use worker::{handing_over, join, settle};
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
