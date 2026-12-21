@@ -93,6 +93,7 @@ pub(crate) fn persist_opts(
 }
 
 /// Unset: `querylog` beside the config file, skipped with a warning if it cannot be opened.
+/// Open with the query log off too: the writer still deletes what passes the retention period.
 fn querylog_store(
     cfg: &Config,
     config_path: Option<&std::path::Path>,
@@ -1184,5 +1185,14 @@ mod tests {
         );
         assert_eq!(store(Some(""), config), None);
         assert_eq!(store(None, None), None, "설정 파일이 없는데 폴더를 정했다");
+    }
+
+    #[test]
+    /// Closing the store would leave what is stored on disk past the retention period.
+    fn the_store_stays_open_with_the_query_log_off() {
+        let mut cfg = onetdns_config::Config::default();
+        cfg.querylog = false;
+        let config = std::path::Path::new("/etc/onetdns/OnetDNS.toml");
+        assert!(super::querylog_store(&cfg, Some(config)).is_some());
     }
 }

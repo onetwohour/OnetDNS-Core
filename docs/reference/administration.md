@@ -205,6 +205,8 @@ querylog = false
 
 Records query name, client, transport, and result in the recent query log.
 
+Turning it off stops recording only. The query-log directory stays open, so what is already stored can still be searched and cleared and is still deleted after `querylog_retention_secs`. An empty `querylog_dir` keeps no query log on disk.
+
 ### `querylog_size`
 
 **Type:** integer  
