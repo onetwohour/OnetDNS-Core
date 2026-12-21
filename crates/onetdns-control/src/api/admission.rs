@@ -369,7 +369,7 @@ pub(super) fn acquire_stream_slot() -> Option<StreamSlotGuard> {
 }
 
 pub(super) const CONTROL_ADMISSION_READ_BYTES: usize = 16 * 1024;
-/// Unauthenticated request bytes held across the whole process.
+/// Unauthenticated request bytes one listener holds.
 const MAX_CONTROL_ADMISSION_BYTES: usize = 8 * 1024 * 1024;
 
 /// A control connection held without a thread until its request is complete.

@@ -169,7 +169,7 @@ pub(crate) enum CloakedBlock {
 /// subnet, so every client gets the same answer, and a nonzero scope would make downstream caches
 /// store it as specific to that subnet.
 ///
-/// None when the first 4 bytes are missing or the address does not cover SOURCE.
+/// None when the first 4 bytes are missing or ADDRESS is not the length SOURCE PREFIX-LENGTH gives.
 fn echoed_client_subnet(raw: &[u8]) -> Option<Vec<u8>> {
     if raw.len() < 4 {
         return None;

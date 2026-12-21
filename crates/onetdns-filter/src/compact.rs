@@ -71,9 +71,8 @@ impl CompactDomainMap {
         (0..self.len()).filter_map(|index| self.source(index).map(|source| (index, source)))
     }
 
-    /// Rebuilds every name the automaton accepts, in rank order. This is a cold path, used only to
-    /// turn the set back into a table for edits or to name hits in reports; the query path uses
-    /// slices of its input and never walks this.
+    /// Rebuilds every name the automaton accepts, in rank order. Thawing for edits, naming hits,
+    /// filling the prefilter, and checking a decoded map walk it; the query path never does.
     ///
     /// Not recursive: a corrupt cache or a long test key must not exhaust the call stack.
     pub(crate) fn for_each_entry(

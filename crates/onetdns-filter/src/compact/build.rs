@@ -78,7 +78,7 @@ fn staging_beats_direct(
 }
 
 impl CompactDomainMap {
-    /// After building, checks that every entry is found again at its own rank. If any is not,
+    /// After building, checks that the automaton accepts every entry. If one is missing,
     /// compaction is abandoned and the table is returned as is: using more memory beats silently
     /// using a wrong set.
     pub(crate) fn try_from_table(table: DomainTable) -> Result<Self, DomainTable> {

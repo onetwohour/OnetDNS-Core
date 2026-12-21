@@ -1005,8 +1005,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     /// Reactor use changes when the config is replaced: reading it once at thread start would keep
-    /// queries away from a reactor turned on later. Going back to the synchronous loop without
-    /// making the socket blocking again would make receives spin.
+    /// queries away from a reactor turned on later. A reactor loop that left the socket
+    /// non-blocking would make the synchronous loop's receives spin.
     fn udp_worker_follows_the_reactor_switch_at_runtime() {
         let handler = Arc::new(SwitchingReactor {
             active: std::sync::atomic::AtomicBool::new(false),

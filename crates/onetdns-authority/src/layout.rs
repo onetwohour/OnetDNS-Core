@@ -32,7 +32,7 @@ struct RecordRange {
     len: u16,
 }
 
-/// 8 bytes, so several fit in a cache line. The key is not stored here: the tag filters most
+/// 12 bytes, so several fit in a cache line. The key is not stored here: the tag filters most
 /// mismatches, and only survivors fetch the key from metadata for comparison.
 #[derive(Clone, Copy)]
 struct OwnerSlot {

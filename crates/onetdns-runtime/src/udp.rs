@@ -213,8 +213,7 @@ const REACTOR_DRAIN_BUDGET: std::time::Duration = std::time::Duration::from_mill
 
 /// Polls the listener and the upstream exchanges in progress in one loop. A new query is answered
 /// at once on a cache hit and otherwise submitted, and the loop moves on; unlike the blocking
-/// worker, the thread never stalls on upstream. When the handler turns the reactor off, the socket
-/// goes back to blocking and the function returns.
+/// worker, the thread never stalls on upstream. Returns when the handler turns the reactor off.
 ///
 /// At most 64 queries are accepted per round, or polling of submitted exchanges would keep
 /// slipping; it also stops at once when the reactor has no free slot.
