@@ -8,7 +8,7 @@ use std::path::Path;
 use std::sync::{Mutex, Once};
 use std::time::Duration;
 
-use onetdns_config::UpdateChannel;
+use onetdns_config::{Config, UpdateChannel};
 use onetdns_core::{MutexExt, Uptime};
 use onetdns_http::HostResolver;
 
@@ -234,9 +234,12 @@ fn json_text(value: Option<&str>) -> String {
     value.map_or_else(|| "null".to_string(), onetdns_core::json::escape)
 }
 
-/// `release_check` and `channel` come from the running config. Executable hashes are not
-/// computed, since the dashboard asks often; applying and rolling back check them.
-pub(crate) fn status_json(release_check: bool, channel: UpdateChannel) -> String {
+/// For the running config `cfg`. Executable hashes are not computed, since the dashboard asks
+/// often; applying and rolling back check them.
+pub(crate) fn status_json(cfg: &Config) -> String {
+    let channel = cfg.update_channel;
+    // A node on another version is kept out of its Raft cluster until the others match it.
+    let clustered = cfg.cluster_raft && !cfg.cluster_raft_peers.is_empty();
     let reason = participation().err();
     let task = *RUNNING.lock_recover();
     let (checked_at, result, new_version, detail) = match LAST
@@ -276,14 +279,14 @@ pub(crate) fn status_json(release_check: bool, channel: UpdateChannel) -> String
             },
         );
     format!(
-        "{{\"version\":{},\"target\":{},\"participating\":{},\"reason\":{},\"launch\":\"{}\",\"handoff\":{},\"release_check\":{},\"channel\":\"{}\",\"task\":{},\"checked_at\":{},\"result\":{},\"new_version\":{},\"release_url\":{},\"detail\":{},\"record\":{},\"rollback\":{}}}",
+        "{{\"version\":{},\"target\":{},\"participating\":{},\"reason\":{},\"launch\":\"{}\",\"handoff\":{},\"release_check\":{},\"channel\":\"{}\",\"task\":{},\"checked_at\":{},\"result\":{},\"new_version\":{},\"release_url\":{},\"detail\":{},\"record\":{},\"rollback\":{},\"clustered\":{clustered}}}",
         json_text(Some(VERSION)),
         json_text(RELEASE_TARGET),
         reason.is_none(),
         json_text(reason.as_deref()),
         launch::current().name(),
         launch::current() == launch::Launch::SupervisedChild && crate::supervisor::successor_fits(),
-        release_check,
+        cfg.release_check,
         channel.as_str(),
         json_text(task.map(Task::name)),
         checked_at.map_or_else(|| "null".to_string(), |at| at.to_string()),
@@ -415,6 +418,15 @@ mod tests {
     use super::*;
     use crate::update::manifest::Asset;
 
+    fn status_for(release_check: bool, channel: UpdateChannel) -> onetdns_core::json::Json {
+        let cfg = Config {
+            release_check,
+            update_channel: channel,
+            ..Config::default()
+        };
+        onetdns_core::json::parse(&status_json(&cfg)).expect("상태 JSON")
+    }
+
     fn found(version: &str) {
         *LAST.lock_recover() = Some(Checked {
             at: 1,
@@ -440,11 +452,10 @@ mod tests {
             .err()
             .expect("두 번째 작업은 거절해야 합니다");
         assert!(refused.contains("check"), "{refused}");
-        let status: onetdns_core::json::Json =
-            onetdns_core::json::parse(&status_json(true, UpdateChannel::Stable))
-                .expect("상태 JSON");
         assert_eq!(
-            status.get("task").and_then(|task| task.as_str()),
+            status_for(true, UpdateChannel::Stable)
+                .get("task")
+                .and_then(|task| task.as_str()),
             Some("check")
         );
         drop(check);
@@ -464,10 +475,8 @@ mod tests {
             confirmed("0.2.0", UpdateChannel::Alpha).is_err(),
             "다른 채널에서 확인한 결과"
         );
-        let status =
-            onetdns_core::json::parse(&status_json(true, UpdateChannel::Alpha)).expect("상태 JSON");
         assert!(matches!(
-            status.get("result"),
+            status_for(true, UpdateChannel::Alpha).get("result"),
             Some(onetdns_core::json::Json::Null)
         ));
         let other = confirmed("0.3.0", UpdateChannel::Stable).expect_err("다른 버전");
@@ -483,8 +492,7 @@ mod tests {
         );
 
         found("0.2.0");
-        let status = onetdns_core::json::parse(&status_json(false, UpdateChannel::Stable))
-            .expect("상태 JSON");
+        let status = status_for(false, UpdateChannel::Stable);
         assert_eq!(
             status.get("result").and_then(|value| value.as_str()),
             Some("available")
@@ -514,6 +522,25 @@ mod tests {
             Some(onetdns_core::json::Json::Null)
         ));
         *LAST.lock_recover() = None;
+    }
+
+    #[test]
+    /// Updating one node of a Raft cluster keeps it apart from the others until they match it, so
+    /// the dashboard says so before it asks to apply.
+    fn the_status_says_whether_raft_peers_share_this_nodes_settings() {
+        let clustered = |cfg: &Config| {
+            let status = onetdns_core::json::parse(&status_json(cfg)).expect("상태 JSON");
+            match status.get("clustered") {
+                Some(onetdns_core::json::Json::Bool(clustered)) => *clustered,
+                other => panic!("clustered 가 참거짓이 아닙니다: {other:?}"),
+            }
+        };
+        let mut cfg = Config::default();
+        assert!(!clustered(&cfg), "Raft 를 켜지 않은 노드");
+        cfg.cluster_raft = true;
+        assert!(!clustered(&cfg), "다른 노드가 없는 Raft 노드");
+        cfg.cluster_raft_peers = vec![format!("2@192.0.2.20:7002#{}", "0".repeat(64))];
+        assert!(clustered(&cfg), "다른 Raft 노드가 있는 노드");
     }
 
     #[test]

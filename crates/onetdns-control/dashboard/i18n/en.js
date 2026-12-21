@@ -850,6 +850,7 @@ I18N.en = {
   "{version} 버전으로 되돌리기": "Roll back to {version}",
   "{version} 버전으로 업데이트할까요?": "Update to version {version}?",
   "{version} 버전으로 되돌릴까요?": "Roll back to version {version}?",
+  "이 노드는 클러스터에 속해 있습니다. 버전이 다른 노드끼리는 묶이지 않으므로, 모든 노드가 같은 버전이 될 때까지는 같은 버전의 노드가 과반인 쪽에서만 공유 설정을 바꿀 수 있습니다. 노드의 버전은 한 번에 하나씩 바꾸십시오.": "This node is in a cluster. Nodes on different versions do not form a cluster together, so until every node runs the same version, shared settings can be changed only on the side where nodes on the same version are a majority. Change the version of one node at a time.",
   "새 버전으로 전환하는 중…": "Switching to the new version…",
   "현재 주소를 지울까요?": "Remove the current address?",
   "현재 주소를 바꿀까요?": "Change the current address?",

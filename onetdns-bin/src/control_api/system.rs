@@ -85,8 +85,7 @@ impl ControlDeps {
     }
 
     pub(super) fn update_status(&self) -> String {
-        let cfg = self.runtime_cfg.load();
-        crate::update::task::status_json(cfg.release_check, cfg.update_channel)
+        crate::update::task::status_json(&self.runtime_cfg.load())
     }
 
     pub(super) fn update_check(&self) -> Result<String, String> {

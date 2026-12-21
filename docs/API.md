@@ -1324,7 +1324,7 @@ Self-update of this node: release checks, installation, and rollback.
 
 | Method | Path | Access | Summary |
 |---|---|---|---|
-| GET | `/v1/system/update` | read-only | Self-update status of this node: its version, whether this build updates itself and why not, how a new version is started, the last release check, the update record, and the version a rollback would reinstall |
+| GET | `/v1/system/update` | read-only | Self-update status of this node: its version, whether this build updates itself and why not, how a new version is started, the last release check, the update record, the version a rollback would reinstall, and whether other Raft nodes share its settings |
 | POST | `/v1/system/update/check` | admin | Start a job that checks GitHub for a newer release (admin only) |
 | POST | `/v1/system/update/apply` | admin | Start a job that installs the release found by the last check and starts it (admin only). version must be the version the last check found |
 | POST | `/v1/system/update/rollback` | admin | Start a job that reinstalls the version replaced by the last committed update and starts it (admin only) |
@@ -1333,7 +1333,7 @@ Self-update of this node: release checks, installation, and rollback.
 
 | Status | Response |
 |---|---|
-| 200 | `{version,target,participating,reason,launch,handoff,release_check,channel,task,checked_at,result,new_version,release_url,detail,record,rollback}` |
+| 200 | `{version,target,participating,reason,launch,handoff,release_check,channel,task,checked_at,result,new_version,release_url,detail,record,rollback,clustered}` |
 
 #### `POST /v1/system/update/check`
 
