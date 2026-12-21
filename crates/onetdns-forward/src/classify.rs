@@ -80,14 +80,11 @@ pub(crate) fn observe_non_final(
     }
 }
 
-pub(crate) fn keep_best(best: &mut Option<(RespClass, Message)>, cls: RespClass, resp: Message) {
-    let replace = match best {
-        None => true,
-        Some((RespClass::Incomplete, _)) => cls == RespClass::Retryable,
-        _ => false,
-    };
-    if replace {
-        *best = Some((cls, resp));
+impl RespClass {
+    /// Whether an answer of this class is kept over one of `kept`'s when none is final: an error
+    /// beats an empty answer, which would be cached as a false "does not exist".
+    pub(crate) fn outranks(self, kept: RespClass) -> bool {
+        self == RespClass::Retryable && kept == RespClass::Incomplete
     }
 }
 

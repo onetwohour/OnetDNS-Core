@@ -146,10 +146,13 @@ impl Forwarder {
         }
         let query = UpstreamQuery::of(request)?;
         let walk = Walk::start(self);
-        if self.strategy == Strategy::Parallel {
-            return self.resolve_parallel(request, &query, walk);
-        }
-        self.resolve_in_turn(request, &query, walk)
+        let (answer, upstream) = if self.strategy == Strategy::Parallel {
+            self.resolve_parallel(request, &query, walk)
+        } else {
+            self.resolve_in_turn(request, &query, walk)
+        }?;
+        note_response_source(&self.labels[upstream]);
+        Ok(answer)
     }
 
     /// Only final answers count as success. Counting referrals or empty answers would keep an
@@ -164,12 +167,12 @@ impl Forwarder {
         request: &Message,
         query: &UpstreamQuery,
         mut walk: Walk,
-    ) -> Result<Message, ForwardError> {
+    ) -> Result<(Message, usize), ForwardError> {
         let trust = self.trust();
         while let Some((positions, timeout)) = walk.take(1, 1) {
             let upstream = walk.upstream(positions.start);
             if let Some(answer) = self.ask(&mut walk, upstream, request, query, timeout, &trust) {
-                return Ok(answer);
+                return Ok((answer, upstream));
             }
         }
         walk.finish()
@@ -194,9 +197,7 @@ impl Forwarder {
             timeout,
             trust,
         );
-        let answer = walk.settle(self, upstream, started.elapsed(), result, request)?;
-        note_response_source(&self.labels[upstream]);
-        Some(answer)
+        walk.settle(self, upstream, started.elapsed(), result, request)
     }
 
     /// Asks a batch at a time on pool threads. A final answer ends the walk even when it arrives
@@ -206,7 +207,7 @@ impl Forwarder {
         request: &Message,
         query: &UpstreamQuery,
         mut walk: Walk,
-    ) -> Result<Message, ForwardError> {
+    ) -> Result<(Message, usize), ForwardError> {
         use std::sync::mpsc;
 
         let batch = self.batch();
@@ -224,7 +225,7 @@ impl Forwarder {
                 };
                 let upstream = walk.upstream(positions.start);
                 match self.ask(&mut walk, upstream, request, query, timeout, &trust) {
-                    Some(answer) => return Ok(answer),
+                    Some(answer) => return Ok((answer, upstream)),
                     None => continue,
                 }
             }
@@ -280,8 +281,7 @@ impl Forwarder {
 
             for (index, elapsed, result) in synchronous {
                 if let Some(answer) = walk.settle(self, index, elapsed, result, request) {
-                    note_response_source(&self.labels[index]);
-                    return Ok(answer);
+                    return Ok((answer, index));
                 }
             }
             for _ in 0..submitted {
@@ -293,8 +293,7 @@ impl Forwarder {
                     break;
                 };
                 if let Some(answer) = walk.settle(self, index, elapsed, result, request) {
-                    note_response_source(&self.labels[index]);
-                    return Ok(answer);
+                    return Ok((answer, index));
                 }
             }
         }

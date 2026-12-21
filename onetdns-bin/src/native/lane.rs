@@ -361,9 +361,7 @@ impl LaneState {
                 Settled::Answer(answer)
             }
             LaneCompletion::Forward(Forwarded::Answer(_, answer, upstream)) => {
-                if let (Some(upstream), Engine::Forward { forwarder, .. }) =
-                    (upstream, &self.engine)
-                {
+                if let Engine::Forward { forwarder, .. } = &self.engine {
                     onetdns_forward::note_response_source(forwarder.label(upstream));
                 }
                 Settled::Answer(forwarded_answer(answer))

@@ -28,9 +28,8 @@ use crate::{io_err, validate_response, ForwardError};
 pub type Token = u64;
 
 pub enum Completion {
-    /// The answer, with the index of the upstream that gave it among the forwarder's upstreams when
-    /// the answer is final.
-    Answer(Token, Message, Option<usize>),
+    /// The answer, with the index of the upstream that gave it among the forwarder's upstreams.
+    Answer(Token, Message, usize),
 
     Fail(Token, ForwardError),
 }
@@ -155,12 +154,7 @@ impl ForwardReactor {
             attempts: Vec::new(),
         };
         if !exchange.ask_next(now) {
-            deliver(
-                exchange.tokens,
-                exchange.walk.finish(),
-                None,
-                &mut self.done,
-            );
+            deliver(exchange.tokens, exchange.walk.finish(), &mut self.done);
             return Submit::Accepted;
         }
         let key = exchange.key.clone();
@@ -276,22 +270,21 @@ impl ForwardReactor {
                     .walk
                     .settle(&exchange.forwarder, upstream, elapsed, result, request)
             {
-                self.finish(index, Ok(answer), Some(upstream), out);
+                self.finish(index, Some((answer, upstream)), out);
                 return;
             }
         }
         if exchange.attempts.is_empty() && !exchange.ask_next(now) {
-            self.finish(index, Err(ForwardError::Timeout), None, out);
+            self.finish(index, None, out);
         }
     }
 
-    /// Ends exchange `index` for every query that asked: with `answer` when it is final, otherwise
-    /// with the walk's outcome. Tries still out are given up.
+    /// Ends exchange `index` for every query that asked: with `answer`, a final one and the
+    /// upstream that gave it, otherwise with the walk's outcome. Tries still out are given up.
     fn finish(
         &mut self,
         index: usize,
-        answer: Result<Message, ForwardError>,
-        upstream: Option<usize>,
+        answer: Option<(Message, usize)>,
         out: &mut Vec<Completion>,
     ) {
         let Some(exchange) = self.exchanges[index].take() else {
@@ -305,10 +298,10 @@ impl ForwardReactor {
             attempt.close(&Err(ForwardError::Timeout));
         }
         let outcome = match answer {
-            Ok(answer) => Ok(answer),
-            Err(_) => exchange.walk.finish(),
+            Some(answer) => Ok(answer),
+            None => exchange.walk.finish(),
         };
-        deliver(exchange.tokens, outcome, upstream, out);
+        deliver(exchange.tokens, outcome, out);
     }
 }
 
@@ -471,11 +464,10 @@ fn read_answer(
     })
 }
 
-/// Hands `outcome` to every query in `tokens`.
+/// Hands `outcome`, an answer and the upstream that gave it, to every query in `tokens`.
 fn deliver(
     tokens: Vec<Token>,
-    outcome: Result<Message, ForwardError>,
-    upstream: Option<usize>,
+    outcome: Result<(Message, usize), ForwardError>,
     out: &mut Vec<Completion>,
 ) {
     let Some((&last, others)) = tokens.split_last() else {
@@ -483,12 +475,12 @@ fn deliver(
     };
     for &token in others {
         out.push(match &outcome {
-            Ok(answer) => Completion::Answer(token, answer.clone(), upstream),
+            Ok((answer, upstream)) => Completion::Answer(token, answer.clone(), *upstream),
             Err(error) => Completion::Fail(token, error.clone()),
         });
     }
     out.push(match outcome {
-        Ok(answer) => Completion::Answer(last, answer, upstream),
+        Ok((answer, upstream)) => Completion::Answer(last, answer, upstream),
         Err(error) => Completion::Fail(last, error),
     });
 }

@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use onetdns_proto::{RData, ResponseCode};
 
 use crate::forwarder::Strategy;
+use crate::source::{clear_response_source, take_response_source, ResponseSource};
 use crate::testing::{answer_for, mock_udp, query, spawn_udp_tcp_upstream};
 use crate::upstream::Upstream;
 
@@ -29,7 +30,7 @@ fn run(reactor: &mut ForwardReactor, want: usize, limit: Duration) -> Vec<Comple
 }
 
 /// The token, the first A record and the upstream noted for an answer.
-fn answer(completion: &Completion) -> (Token, Option<Ipv4Addr>, Option<usize>) {
+fn answer(completion: &Completion) -> (Token, Option<Ipv4Addr>, usize) {
     match completion {
         Completion::Answer(token, message, upstream) => {
             let address = message
@@ -95,9 +96,15 @@ fn scripted_upstream(
 }
 
 fn servfail(request: &Message) -> Message {
+    let mut reply = empty(request);
+    reply.header.rcode = ResponseCode::ServFail.0;
+    reply
+}
+
+/// NOERROR with no records, which is not final either.
+fn empty(request: &Message) -> Message {
     let mut reply = answer_for(request, Ipv4Addr::UNSPECIFIED);
     reply.answers.clear();
-    reply.header.rcode = ResponseCode::ServFail.0;
     reply
 }
 
@@ -172,7 +179,7 @@ fn a_servfail_moves_on_to_the_next_upstream() {
     let done = run(&mut reactor, 1, Duration::from_secs(2));
     assert_eq!(
         done.iter().map(answer).collect::<Vec<_>>(),
-        [(7, Some(Ipv4Addr::new(10, 0, 0, 3)), Some(1))]
+        [(7, Some(Ipv4Addr::new(10, 0, 0, 3)), 1)]
     );
     let stats = forwarder.stats_handle().snapshot();
     assert_eq!((stats[0].ok, stats[0].fail), (0, 1));
@@ -197,7 +204,7 @@ fn a_silent_upstream_moves_on_after_its_share_of_the_time() {
     let done = run(&mut reactor, 1, Duration::from_secs(3));
     assert_eq!(
         done.iter().map(answer).collect::<Vec<_>>(),
-        [(1, Some(Ipv4Addr::new(10, 0, 0, 4)), Some(1))]
+        [(1, Some(Ipv4Addr::new(10, 0, 0, 4)), 1)]
     );
     let waited = started.elapsed();
     assert!(
@@ -207,23 +214,29 @@ fn a_silent_upstream_moves_on_after_its_share_of_the_time() {
 }
 
 #[test]
+/// The error from the middle upstream beats the empty answers around it, and both paths name the
+/// upstream that gave it.
 fn every_upstream_failing_gives_the_best_answer_like_the_blocking_path() {
-    let (first, _) = scripted_upstream(Duration::ZERO, servfail);
-    let (second, _) = scripted_upstream(Duration::ZERO, servfail);
-    let forwarder = forwarder(
-        vec![Upstream::udp(first), Upstream::udp(second)],
-        Strategy::Sequential,
-    );
+    let upstreams = [empty, servfail, empty]
+        .into_iter()
+        .map(|reply| Upstream::udp(scripted_upstream(Duration::ZERO, reply).0))
+        .collect();
+    let forwarder = forwarder(upstreams, Strategy::Sequential);
     let mut reactor = ForwardReactor::default();
     reactor.submit(&forwarder, &query("servfail.test"), 3, Instant::now());
 
     let done = run(&mut reactor, 1, Duration::from_secs(2));
-    let Some(Completion::Answer(3, message, None)) = done.first() else {
-        panic!("최종이 아닌 답 중 가장 나은 것을 출처 없이 돌려줘야 합니다");
+    let Some(Completion::Answer(3, message, 1)) = done.first() else {
+        panic!("가장 나은 답과 그 답을 준 업스트림을 함께 돌려줘야 합니다");
     };
-    let blocking = forwarder.resolve(&query("servfail.test")).unwrap();
-    assert_eq!(message.header.rcode, blocking.header.rcode);
     assert_eq!(message.header.rcode, ResponseCode::ServFail.0);
+    clear_response_source();
+    let blocking = forwarder.resolve(&query("servfail.test")).unwrap();
+    assert_eq!(blocking.header.rcode, message.header.rcode);
+    let Some(ResponseSource::Label(label)) = take_response_source() else {
+        panic!("blocking 경로가 가장 나은 답의 업스트림을 적지 않았습니다");
+    };
+    assert_eq!(&*label, forwarder.label(1));
 }
 
 #[test]
@@ -241,7 +254,7 @@ fn a_truncated_answer_is_asked_again_over_tcp() {
     let done = run(&mut reactor, 1, Duration::from_secs(2));
     assert_eq!(
         done.iter().map(answer).collect::<Vec<_>>(),
-        [(1, Some(Ipv4Addr::new(9, 9, 9, 9)), Some(0))],
+        [(1, Some(Ipv4Addr::new(9, 9, 9, 9)), 0)],
         "잘린 UDP 답 대신 TCP 로 다시 받은 답이 나가야 합니다"
     );
 }
@@ -271,7 +284,7 @@ fn a_datagram_from_another_address_is_not_the_answer() {
     let done = run(&mut reactor, 1, Duration::from_secs(2));
     assert_eq!(
         done.iter().map(answer).collect::<Vec<_>>(),
-        [(1, Some(Ipv4Addr::new(10, 0, 0, 6)), Some(0))]
+        [(1, Some(Ipv4Addr::new(10, 0, 0, 6)), 0)]
     );
 }
 
@@ -292,7 +305,7 @@ fn the_parallel_strategy_asks_its_batch_at_once() {
     let done = run(&mut reactor, 1, Duration::from_secs(2));
     assert_eq!(
         done.iter().map(answer).collect::<Vec<_>>(),
-        [(1, Some(Ipv4Addr::new(10, 0, 0, 8)), Some(1))]
+        [(1, Some(Ipv4Addr::new(10, 0, 0, 8)), 1)]
     );
     assert!(started.elapsed() < Duration::from_millis(600));
 }

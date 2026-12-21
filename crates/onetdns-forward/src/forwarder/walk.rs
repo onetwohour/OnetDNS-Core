@@ -9,7 +9,7 @@ use std::time::Duration;
 use onetdns_proto::Message;
 
 use super::{Forwarder, Strategy};
-use crate::classify::{keep_best, observe_non_final, response_class, RespClass};
+use crate::classify::{observe_non_final, response_class, RespClass};
 use crate::deadline::{attempt_timeout, deadline_after};
 use crate::stats::UpstreamStat;
 use crate::ForwardError;
@@ -88,8 +88,15 @@ pub(crate) struct Walk {
     /// Positions handed out so far.
     taken: usize,
     deadline: std::time::Instant,
-    best: Option<(RespClass, Message)>,
+    best: Option<Best>,
     last: ForwardError,
+}
+
+/// The best answer so far that was not final.
+struct Best {
+    class: RespClass,
+    answer: Message,
+    upstream: usize,
 }
 
 impl Walk {
@@ -161,7 +168,17 @@ impl Walk {
                     request,
                     &response,
                 );
-                keep_best(&mut self.best, class, response);
+                if self
+                    .best
+                    .as_ref()
+                    .is_none_or(|best| class.outranks(best.class))
+                {
+                    self.best = Some(Best {
+                        class,
+                        answer: response,
+                        upstream,
+                    });
+                }
             }
             Err(error) => {
                 forwarder.record_upstream_result(upstream, elapsed, false);
@@ -171,8 +188,10 @@ impl Walk {
         None
     }
 
-    /// The best answer that was not final, or the last failure.
-    pub(crate) fn finish(self) -> Result<Message, ForwardError> {
-        self.best.map(|(_, message)| message).ok_or(self.last)
+    /// The best answer that was not final and the upstream that gave it, or the last failure.
+    pub(crate) fn finish(self) -> Result<(Message, usize), ForwardError> {
+        self.best
+            .map(|best| (best.answer, best.upstream))
+            .ok_or(self.last)
     }
 }

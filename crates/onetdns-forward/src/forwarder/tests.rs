@@ -353,6 +353,36 @@ fn every_strategy_notes_the_upstream_that_answered() {
 }
 
 #[test]
+/// With no final answer, the upstream noted is the one whose answer goes out: the error, not the
+/// empty answers asked before and after it.
+fn every_strategy_notes_the_upstream_of_the_best_answer() {
+    let empty = || mock_udp_empty(ResponseCode::NoError.0, Duration::ZERO);
+    let failing = mock_udp_empty(ResponseCode::ServFail.0, Duration::ZERO);
+    let upstreams = vec![empty(), failing, empty()];
+    for strategy in [
+        Strategy::Sequential,
+        Strategy::RoundRobin,
+        Strategy::QueryStatistics,
+        Strategy::Parallel,
+    ] {
+        let fwd = Forwarder::new(upstreams.clone(), Duration::from_secs(2)).with_strategy(strategy);
+        clear_response_source();
+        let answer = fwd.resolve(&query("best.example.com")).unwrap();
+        assert_eq!(
+            answer.header.rcode,
+            ResponseCode::ServFail.0,
+            "{strategy:?}"
+        );
+        match take_response_source() {
+            Some(ResponseSource::Label(label)) => {
+                assert_eq!(&*label, failing.to_string(), "{strategy:?}")
+            }
+            _ => panic!("{strategy:?}: 가장 나은 답을 준 업스트림이 기록되지 않았다"),
+        }
+    }
+}
+
+#[test]
 fn parallel_picks_fastest() {
     let slow = mock_udp_slow(Ipv4Addr::new(2, 2, 2, 2), Duration::from_millis(600));
     let fast = mock_udp(Ipv4Addr::new(1, 1, 1, 1));
