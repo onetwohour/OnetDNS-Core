@@ -606,7 +606,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "타이밍 측정 전용: cargo test --release -- --ignored --nocapture"]
+    #[ignore = "타이밍 측정 전용: cargo test -p onetdns-dnssec --release p256fast::tests::timing -- --ignored --nocapture"]
     fn timing() {
         use p256::ecdsa::signature::hazmat::PrehashSigner;
         use p256::ecdsa::{Signature, SigningKey, VerifyingKey};

@@ -222,7 +222,7 @@ fn dhcp6_expiry_releases_high_water_capacity() {
 }
 
 #[test]
-#[ignore = "마이크로벤치: cargo test -p onetdns --release bench_dhcp6_new_client_allocation_scaling -- --ignored --nocapture"]
+#[ignore = "마이크로벤치: cargo test -p onetdns-edge --release bench_dhcp6_new_client_allocation_scaling -- --ignored --nocapture"]
 /// Whether new-client allocation cost grows with the lease count.
 fn bench_dhcp6_new_client_allocation_scaling() {
     const OPS: usize = 256;

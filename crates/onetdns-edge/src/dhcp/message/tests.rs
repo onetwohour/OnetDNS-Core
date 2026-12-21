@@ -67,7 +67,7 @@ fn unknown_option_flood_is_ignored_without_storage_amplification() {
 }
 
 #[test]
-#[ignore = "마이크로벤치: cargo test -p onetdns --release bench_dhcp4_unknown_option_flood_parse -- --ignored --nocapture"]
+#[ignore = "마이크로벤치: cargo test -p onetdns-edge --release bench_dhcp4_unknown_option_flood_parse -- --ignored --nocapture"]
 /// Measures validating a 64 KiB unknown-option flood without keeping it.
 fn bench_dhcp4_unknown_option_flood_parse() {
     const OPS: usize = 64;

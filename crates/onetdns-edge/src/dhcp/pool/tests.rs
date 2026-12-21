@@ -545,7 +545,7 @@ fn decline_transition_stays_inside_shared_cardinality_limit() {
 }
 
 #[test]
-#[ignore = "마이크로벤치: cargo test -p onetdns --release bench_dhcp4_new_client_allocation_scaling -- --ignored --nocapture"]
+#[ignore = "마이크로벤치: cargo test -p onetdns-edge --release bench_dhcp4_new_client_allocation_scaling -- --ignored --nocapture"]
 /// Measures whether picking an address for a new client scales with the state size.
 fn bench_dhcp4_new_client_allocation_scaling() {
     const OPS: usize = 256;
@@ -721,7 +721,7 @@ fn reservation_does_not_override_a_conflicting_request_target() {
 }
 
 #[test]
-#[ignore = "마이크로벤치: cargo test -p onetdns --release bench_dhcp4_init_reboot_request_scaling -- --ignored --nocapture"]
+#[ignore = "마이크로벤치: cargo test -p onetdns-edge --release bench_dhcp4_init_reboot_request_scaling -- --ignored --nocapture"]
 /// Measures whether checking a REQUEST without an offer scales with the leases and assignments.
 fn bench_dhcp4_init_reboot_request_scaling() {
     const OPS: usize = 256;

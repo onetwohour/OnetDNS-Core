@@ -56,7 +56,7 @@ fn an_oversized_datagram_is_rejected() {
 }
 
 #[test]
-#[ignore = "마이크로벤치: cargo test -p onetdns --release bench_dhcp6_request_parse -- --ignored --nocapture"]
+#[ignore = "마이크로벤치: cargo test -p onetdns-edge --release bench_dhcp6_request_parse -- --ignored --nocapture"]
 /// The largest datagrams of options to ignore, and of IAs whose IAIDs must differ.
 fn bench_dhcp6_request_parse() {
     const OPS: usize = 64;
