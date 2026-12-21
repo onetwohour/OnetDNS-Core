@@ -741,6 +741,16 @@ mod tests {
     }
 
     #[test]
+    /// The 73 addresses `ra_dns` allows assume these options; another always-sent one fails here.
+    fn the_most_dns_servers_the_config_allows_fill_an_advertisement() {
+        let mut c = cfg();
+        c.dns = (1..=73)
+            .map(|i| Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, i))
+            .collect();
+        assert_eq!(build_ra(&c).len(), MAX_RA_LEN);
+    }
+
+    #[test]
     /// Without it, hosts that do not use DHCPv6 learn no DNS server from this router.
     fn rdnss_carries_the_servers_for_three_intervals() {
         assert!(option(&build_ra(&cfg()), 25).is_none());
