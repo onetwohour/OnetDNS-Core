@@ -38,14 +38,13 @@ use crate::resolver::upstream::stats::{load_upstream_stats, upstream_stats_path}
 use crate::resolver::upstream::{build_forward_backend, ensure_resolution_sources_not_self};
 use crate::threads::{JobGroup, ServiceCleanup};
 use crate::tls_material::install_upstream_tls_policy;
-use crate::transport::{
-    reconcile_dnscrypt, reconcile_listeners, spawn_tls_cert_watch, ListenerSet, TlsSlots,
-};
+use crate::transport::dnscrypt::{reconcile_dnscrypt, DnscryptIdentitySlot};
+use crate::transport::{reconcile_listeners, spawn_tls_cert_watch, ListenerSet, TlsSlots};
 use crate::zones::signing::rollover_restart;
 use crate::zones::{spawn_zone_file_watch, ZoneState};
 use crate::{
-    cache, control_api, filters, native, os::mac, supervisor, tls_material, transport,
-    transport::doh, transport::odoh, tui, update, zones::tsig,
+    cache, control_api, filters, native, os::mac, supervisor, tls_material, transport::doh,
+    transport::odoh, tui, update, zones::tsig,
 };
 use handler::{build_native_server, NativeDeps};
 use hot_apply::slot_host_resolver;
@@ -435,7 +434,7 @@ struct Slots {
     forward_stats: Arc<Mutex<Option<onetdns_forward::ForwardStats>>>,
     /// The listeners the dashboard and console show.
     listener_reg: Arc<Mutex<Vec<(&'static str, String, String)>>>,
-    dnscrypt_identity: transport::DnscryptIdentitySlot,
+    dnscrypt_identity: DnscryptIdentitySlot,
     /// `None` while DHCPv4 is off.
     dhcp: Arc<Mutex<Option<Arc<Mutex<dhcp::LeasePool>>>>>,
     /// `None` while DHCPv6 is off.

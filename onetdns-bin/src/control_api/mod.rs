@@ -101,7 +101,7 @@ pub(crate) struct ControlDeps {
     pub(crate) listener_reg: Arc<Mutex<Vec<(&'static str, String, String)>>>,
     /// `None` without an encrypted listener.
     pub(crate) tls_slot_handle: Arc<Mutex<Option<Arc<TlsSlots>>>>,
-    pub(crate) dnscrypt_identity: crate::transport::DnscryptIdentitySlot,
+    pub(crate) dnscrypt_identity: crate::transport::dnscrypt::DnscryptIdentitySlot,
     pub(crate) jobs: Arc<JobRegistry>,
     /// Threads to join when this generation ends.
     pub(crate) service_threads: Arc<Mutex<Vec<std::thread::JoinHandle<()>>>>,

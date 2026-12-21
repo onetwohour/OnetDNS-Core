@@ -10,7 +10,7 @@ use onetdns_config::Config;
 use onetdns_tls::{TrustStore, X509};
 use sha2::{Digest, Sha256};
 
-use super::DnscryptIdentity;
+use super::dnscrypt::DnscryptIdentity;
 
 /// Apple devices have no port setting for DNS over TLS.
 const DOT_PORT: u16 = 853;

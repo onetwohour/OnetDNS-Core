@@ -326,7 +326,7 @@ fn a_dnscrypt_address_keeps_its_resolver_key_when_reopened_from_its_export() {
         ..Config::default()
     };
     let open = |generation: &Generation| {
-        reconcile_dnscrypt(
+        dnscrypt::reconcile_dnscrypt(
             &cfg,
             &generation.set,
             &generation.handler,
@@ -352,22 +352,6 @@ fn a_dnscrypt_address_keeps_its_resolver_key_when_reopened_from_its_export() {
         served
     );
     new.close();
-}
-
-#[test]
-fn dnscrypt_provider_identity_survives_reload() {
-    let dir = ScratchDir::new();
-    let config_path = Some(dir.join(CONFIG_FILE_NAME));
-    let cfg = Config::default();
-
-    let first = load_or_create_dnscrypt_provider(&cfg, &config_path, 86_400).unwrap();
-    let public_key = first.provider_public_key();
-    let key_path = dnscrypt_provider_key_path(&config_path).unwrap();
-    let persisted = zeroize::Zeroizing::new(std::fs::read_to_string(&key_path).unwrap());
-    assert_eq!(persisted.len(), 64, "개인키 파일은 정확한 32바이트 hex");
-
-    let restored = load_or_create_dnscrypt_provider(&cfg, &config_path, 86_400).unwrap();
-    assert_eq!(restored.provider_public_key(), public_key);
 }
 
 #[test]
