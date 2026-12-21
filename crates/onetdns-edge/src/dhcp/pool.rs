@@ -367,6 +367,13 @@ impl LeasePool {
         self.leases.contains_key(identity)
     }
 
+    pub(super) fn holds_lease(&mut self, identity: &ClientIdentity, ip: u32) -> bool {
+        self.cleanup_expired(uptime().as_secs());
+        self.leases
+            .get(identity)
+            .is_some_and(|lease| lease.ip == ip)
+    }
+
     pub(super) fn address_used_by_other(&mut self, identity: &ClientIdentity, ip: u32) -> bool {
         self.cleanup_expired(uptime().as_secs());
         self.address_used_by_other_inner(identity, ip)

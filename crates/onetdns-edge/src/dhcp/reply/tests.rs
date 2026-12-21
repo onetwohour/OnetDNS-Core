@@ -116,20 +116,19 @@ fn release_uses_client_identifier_instead_of_mac() {
 }
 
 #[test]
-fn selecting_request_cannot_substitute_an_existing_lease_for_its_offer() {
+/// The lease already holds its address, so selecting it needs no offer; any other address does.
+fn a_selecting_request_for_the_leased_address_needs_no_offer() {
     let c = cfg();
     let mac = [1, 2, 3, 4, 5, 6];
     let ip = Ipv4Addr::new(192, 168, 1, 100);
     let mut pool = LeasePool::new(&c);
     assert!(pool.commit(&ClientIdentity::Hardware(mac), mac, u32::from(ip), None,));
 
-    let reply = handle(
-        &request(mac, ip.octets(), Some(c.server_ip.octets())),
-        &mut pool,
-        &c,
-    )
-    .unwrap();
-    assert_eq!(reply.msg_type(), Some(NAK));
+    let server = Some(c.server_ip.octets());
+    let ack = handle(&request(mac, ip.octets(), server), &mut pool, &c).unwrap();
+    assert_eq!((ack.msg_type(), ack.yiaddr), (Some(ACK), ip));
+    let other = handle(&request(mac, [192, 168, 1, 101], server), &mut pool, &c).unwrap();
+    assert_eq!(other.msg_type(), Some(NAK));
 }
 
 #[test]

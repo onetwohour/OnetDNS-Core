@@ -1,6 +1,6 @@
 use super::*;
 use crate::dhcp::message::{
-    ACK, DECLINE, NAK, OPT_MSG_TYPE, OPT_REQUESTED_IP, OPT_SERVER_ID, RELEASE, REQUEST,
+    ACK, DECLINE, NAK, OFFER, OPT_MSG_TYPE, OPT_REQUESTED_IP, OPT_SERVER_ID, RELEASE, REQUEST,
 };
 use crate::dhcp::reply::handle;
 use crate::dhcp::store::RESERVATION_HEADER;
@@ -469,6 +469,25 @@ fn runtime_dynamic_state_has_one_shared_cardinality_limit() {
         pool.leases.get(&identity_for(0)).map(|lease| lease.ip),
         Some(7)
     );
+}
+
+#[test]
+/// Renewing takes no new place, so a client that holds a lease is answered when the budget is full.
+fn a_full_table_still_answers_a_client_renewing_its_lease() {
+    let c = cfg();
+    let mut pool = LeasePool::new(&c);
+    let mac = mac_for(0);
+    let held = Ipv4Addr::new(192, 168, 1, 100);
+    assert!(pool.commit(&identity_for(0), mac, u32::from(held), None));
+    fill_offers(&mut pool, 0);
+
+    let offer =
+        handle(&discover(mac), &mut pool, &c).expect("임대를 가진 클라이언트에 답하지 않았다");
+    assert_eq!((offer.msg_type(), offer.yiaddr), (Some(OFFER), held));
+    let selecting = request(mac, held.octets(), Some(c.server_ip.octets()));
+    let ack = handle(&selecting, &mut pool, &c).unwrap();
+    assert_eq!((ack.msg_type(), ack.yiaddr), (Some(ACK), held));
+    assert_eq!(pool.dynamic_entries(), MAX_STATE_ENTRIES);
 }
 
 #[test]

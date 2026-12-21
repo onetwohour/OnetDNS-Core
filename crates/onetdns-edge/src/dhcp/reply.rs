@@ -97,14 +97,18 @@ pub fn handle(req: &DhcpMessage, pool: &mut LeasePool, cfg: &DhcpConfig) -> Opti
     match classify_client_action(req, cfg.server_ip)? {
         ClientAction::Discover => {
             let ip = pool.allocate(&identity)?;
-            if !pool.hold_offer(&identity, req.xid, ip) {
+            // The client's lease already holds its address; an offer would take a second place.
+            if !pool.holds_lease(&identity, ip) && !pool.hold_offer(&identity, req.xid, ip) {
                 return None;
             }
             Some(build_reply(req, OFFER, Ipv4Addr::from(ip), cfg))
         }
         ClientAction::Request { target, selecting } => {
             let want_u = u32::from(target);
-            if selecting && !pool.consume_offer(&identity, req.xid, want_u) {
+            if selecting
+                && !pool.consume_offer(&identity, req.xid, want_u)
+                && !pool.holds_lease(&identity, want_u)
+            {
                 onetdns_core::debug!(event = "dhcp4.request_rejected", identity = %identity.to_text(), requested = %target, reason = "no_matching_offer", "Declined a request to confirm an address this server never offered");
                 return Some(build_reply(req, NAK, Ipv4Addr::UNSPECIFIED, cfg));
             }
