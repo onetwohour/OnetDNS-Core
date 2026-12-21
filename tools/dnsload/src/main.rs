@@ -1,29 +1,49 @@
-//! DNS load generator that runs on every platform. dnsperf does not exist on Windows, and from WSL
-//! the virtual switch saturates before the server does, so it measures the switch instead of the
-//! server. The query list and summary output match dnsperf, so existing harnesses read them.
+//! DNS load generator that runs on every platform. dnsperf does not exist on Windows, and its
+//! threads sleep until an answer arrives, so a server on the same host spends its own CPU time
+//! waking them. These threads poll their sockets instead, so the server pays only to deliver its
+//! answers, as it would to a network card. The query list and the summary match dnsperf, so
+//! existing harnesses read them.
 //!
 //! Built separately, like tls-diff, outside the root workspace.
 
-use std::net::UdpSocket;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::collections::VecDeque;
+use std::net::{SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
 
-use onetdns_proto::{Message, Name, RecordType};
+use onetdns_proto::{Edns, Message, Name, RecordType};
 
 /// Large enough that truncated responses are still counted.
 const RECV_BUF: usize = 4096;
 
-/// A longer wait makes shutdown slow.
-const RECV_TIMEOUT: Duration = Duration::from_millis(500);
+/// dnsperf's -e advertises this payload size, so the two generators send the same queries.
+const EDNS_PAYLOAD: u16 = 4096;
 
-/// Reading the clock on every send would skew the measurement.
-const DEADLINE_CHECK_EVERY: u64 = 256;
+/// A thread tells its queries apart by transaction ID, so it keeps at most this many in flight.
+const ID_SPACE: usize = 1 << 16;
+
+/// Lost queries are looked for this often: far finer than a timeout needs, and rare enough that
+/// the scan costs nothing next to the queries.
+const EXPIRY_SCAN: Duration = Duration::from_millis(10);
+
+/// Latencies below 2^SUB_BITS microseconds get a bucket each; above that, every doubling splits
+/// into 2^SUB_BITS buckets, so a bucket's bounds are within 1/2^SUB_BITS of each other.
+const SUB_BITS: u32 = 5;
+const BUCKETS: usize = (64 - SUB_BITS as usize + 1) << SUB_BITS;
+
+const RCODES: [&str; 11] = [
+    "NOERROR", "FORMERR", "SERVFAIL", "NXDOMAIN", "NOTIMP", "REFUSED", "YXDOMAIN", "YXRRSET",
+    "NXRRSET", "NOTAUTH", "NOTZONE",
+];
+
+const USAGE: &str =
+    "사용법: dnsload -s IP:PORT -d 질의목록 [-l 초] [-T 스레드] [-c 스레드당 미회수]
+               [--sockets 스레드당 소켓] [-Q 초당 질의] [-n 회독] [-t 대기 초] [-e]
+       dnsload --serve-echo [포트] [스레드]";
 
 /// Minimal echo server for this host's UDP round-trip floor. It does no DNS work, so no DNS server
 /// can answer faster; comparing against it separates server cost from platform UDP cost.
 fn serve_echo(port: u16, workers: usize) -> Result<(), String> {
-    let sock = UdpSocket::bind(("127.0.0.1", port))
+    let sock = onetdns_core::udp::bind(([127, 0, 0, 1], port))
         .map_err(|e| format!("{port} 포트를 열지 못했습니다: {e}"))?;
     let mut handles = Vec::with_capacity(workers);
     for _ in 0..workers {
@@ -32,13 +52,8 @@ fn serve_echo(port: u16, workers: usize) -> Result<(), String> {
             .map_err(|e| format!("소켓을 복제하지 못했습니다: {e}"))?;
         handles.push(std::thread::spawn(move || {
             let mut buf = [0u8; RECV_BUF];
-            loop {
-                match sock.recv_from(&mut buf) {
-                    Ok((len, from)) => {
-                        let _ = sock.send_to(&buf[..len], from);
-                    }
-                    Err(_) => break,
-                }
+            while let Ok((len, from)) = sock.recv_from(&mut buf) {
+                let _ = sock.send_to(&buf[..len], from);
             }
         }));
     }
@@ -49,79 +64,108 @@ fn serve_echo(port: u16, workers: usize) -> Result<(), String> {
     Ok(())
 }
 
-struct Args {
-    server: String,
+struct Plan {
+    server: SocketAddr,
     /// One `name type` per line.
     queries: String,
-    seconds: u64,
-    /// One socket per thread.
+    /// Sending stops after this long; none leaves the end to `passes`.
+    deadline: Option<Duration>,
     threads: usize,
-    /// Unanswered queries allowed per thread.
+    /// Each socket is a source port, so a server's SO_REUSEPORT sockets share the load as they
+    /// would among many clients.
+    sockets: usize,
+    /// Unanswered queries allowed per thread: the pressure on the server in a closed loop.
     outstanding: usize,
+    /// Queries a second from all threads together; none sends as fast as answers return.
+    rate: Option<f64>,
+    /// Times through the list; zero cycles through it until the deadline.
+    passes: u64,
+    /// An unanswered query counts as lost after this long.
+    timeout: Duration,
+    edns: bool,
 }
 
-fn parse_args() -> Result<Args, String> {
-    let mut args = Args {
-        server: "127.0.0.1:15353".to_string(),
+fn parsed<T: std::str::FromStr>(flag: &str, text: &str) -> Result<T, String> {
+    text.parse()
+        .map_err(|_| format!("{flag}의 값 {text}을 읽지 못했습니다"))
+}
+
+fn seconds(flag: &str, text: &str) -> Result<Duration, String> {
+    Duration::try_from_secs_f64(parsed(flag, text)?)
+        .map_err(|_| format!("{flag}의 값 {text}은 0 이상의 초여야 합니다"))
+}
+
+fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Plan, String> {
+    let mut plan = Plan {
+        server: SocketAddr::from(([127, 0, 0, 1], 15353)),
         queries: String::new(),
-        seconds: 10,
+        deadline: Some(Duration::from_secs(10)),
         threads: 4,
+        sockets: 1,
         outstanding: 64,
+        rate: None,
+        passes: 0,
+        timeout: Duration::from_secs(5),
+        edns: false,
     };
-    let mut it = std::env::args().skip(1);
-    while let Some(flag) = it.next() {
-        let mut value = || {
-            it.next()
-                .ok_or_else(|| format!("{flag} 뒤에 값이 없습니다"))
-        };
+    while let Some(flag) = args.next() {
+        if flag == "-e" || flag == "--edns" {
+            plan.edns = true;
+            continue;
+        }
+        let value = args
+            .next()
+            .ok_or_else(|| format!("{flag} 뒤에 값이 없습니다"))?;
         match flag.as_str() {
-            "-s" | "--server" => args.server = value()?,
-            "-d" | "--queries" => args.queries = value()?,
+            "-s" | "--server" => plan.server = parsed(&flag, &value)?,
+            "-d" | "--queries" => plan.queries = value,
             "-l" | "--seconds" => {
-                args.seconds = value()?
-                    .parse()
-                    .map_err(|_| "초는 숫자여야 합니다".to_string())?
+                plan.deadline = Some(seconds(&flag, &value)?).filter(|limit| !limit.is_zero())
             }
-            "-T" | "--threads" => {
-                args.threads = value()?
-                    .parse()
-                    .map_err(|_| "스레드 수는 숫자여야 합니다".to_string())?
-            }
-            "-c" | "--outstanding" => {
-                args.outstanding = value()?
-                    .parse()
-                    .map_err(|_| "미회수 상한은 숫자여야 합니다".to_string())?
-            }
+            "-T" | "--threads" => plan.threads = parsed(&flag, &value)?,
+            "--sockets" => plan.sockets = parsed(&flag, &value)?,
+            "-c" | "--outstanding" => plan.outstanding = parsed(&flag, &value)?,
+            "-Q" | "--rate" => plan.rate = Some(parsed(&flag, &value)?),
+            "-n" | "--passes" => plan.passes = parsed(&flag, &value)?,
+            "-t" | "--timeout" => plan.timeout = seconds(&flag, &value)?,
             other => return Err(format!("모르는 인자입니다: {other}")),
         }
     }
-    if args.queries.is_empty() {
-        return Err("-d 로 질의 목록 파일을 주어야 합니다".to_string());
+    if plan.queries.is_empty() {
+        return Err("-d로 질의 목록 파일을 주어야 합니다".to_string());
     }
-    if args.threads == 0 || args.outstanding == 0 {
-        return Err("스레드 수와 미회수 상한은 1 이상이어야 합니다".to_string());
+    if plan.threads == 0 || plan.sockets == 0 || plan.sockets > usize::from(u16::MAX) {
+        return Err(format!(
+            "스레드는 1 이상, 스레드당 소켓은 1~{}이어야 합니다",
+            u16::MAX
+        ));
     }
-    Ok(args)
+    if plan.outstanding == 0 || plan.outstanding > ID_SPACE {
+        return Err(format!("스레드당 미회수는 1~{ID_SPACE}이어야 합니다"));
+    }
+    if plan.deadline.is_none() && plan.passes == 0 {
+        return Err("-l이 0이면 -n으로 끝을 정해야 합니다".to_string());
+    }
+    if plan
+        .rate
+        .is_some_and(|rate| !rate.is_finite() || rate <= 0.0)
+        || plan.timeout.is_zero()
+    {
+        return Err("-Q와 -t는 0보다 커야 합니다".to_string());
+    }
+    Ok(plan)
 }
 
-/// Types not listed map to A.
-fn record_type(text: &str) -> RecordType {
-    match text.to_ascii_uppercase().as_str() {
-        "AAAA" => RecordType::AAAA,
-        "NS" => RecordType::NS,
-        "MX" => RecordType::MX,
-        "TXT" => RecordType::TXT,
-        "SOA" => RecordType::SOA,
-        "PTR" => RecordType::PTR,
-        _ => RecordType::A,
-    }
-}
-
-/// Encodes the list up front: encoding on every send would bottleneck the generator. Responses are
-/// only counted, so a fixed transaction ID per position is fine.
-fn bake_queries(path: &str) -> Result<Vec<Vec<u8>>, String> {
+/// Encodes the list up front so a send only copies bytes and stamps a transaction ID.
+fn bake_queries(path: &str, edns: bool) -> Result<Vec<Vec<u8>>, String> {
     let text =
         std::fs::read_to_string(path).map_err(|e| format!("{path}를 읽지 못했습니다: {e}"))?;
+    let opt = Edns {
+        udp_payload: EDNS_PAYLOAD,
+        ..Edns::default()
+    }
+    .try_to_record()
+    .map_err(|e| format!("EDNS 레코드를 만들지 못했습니다: {e:?}"))?;
     let mut out = Vec::new();
     for (index, line) in text.lines().enumerate() {
         let line = line.trim();
@@ -132,13 +176,19 @@ fn bake_queries(path: &str) -> Result<Vec<Vec<u8>>, String> {
         let Some(name_text) = parts.next() else {
             continue;
         };
-        let qtype = record_type(parts.next().unwrap_or("A"));
-        let name = Name::from_str(name_text).map_err(|e| format!("{name_text}: {e:?}"))?;
-        let message = Message::query((index & 0xffff) as u16, name, qtype);
+        let type_text = parts.next().unwrap_or("A");
+        let qtype = RecordType::from_name(type_text)
+            .ok_or_else(|| format!("{path}:{}: 모르는 타입 {type_text}", index + 1))?;
+        let name = Name::from_str(name_text)
+            .map_err(|e| format!("{path}:{}: {name_text}: {e:?}", index + 1))?;
+        let mut message = Message::query(0, name, qtype);
+        if edns {
+            message.additionals.push(opt.clone());
+        }
         out.push(
             message
                 .try_encode()
-                .map_err(|e| format!("{name_text} 인코딩 실패: {e:?}"))?,
+                .map_err(|e| format!("{path}:{}: 인코딩 실패: {e:?}", index + 1))?,
         );
     }
     if out.is_empty() {
@@ -147,58 +197,303 @@ fn bake_queries(path: &str) -> Result<Vec<Vec<u8>>, String> {
     Ok(out)
 }
 
-/// Keeps up to `outstanding` queries in flight and sends one for each answer; that cap is the
-/// pressure on the server. When a receive times out, the queries in flight count as lost and are
-/// refilled, or the cap would stay full forever. Returns (sent, received).
-fn run_thread(
-    server: &str,
-    queries: &[Vec<u8>],
-    start_index: usize,
-    outstanding: usize,
-    deadline: Instant,
-) -> Result<(u64, u64), String> {
-    let sock = UdpSocket::bind("0.0.0.0:0").map_err(|e| format!("소켓을 열지 못했습니다: {e}"))?;
-    sock.connect(server)
-        .map_err(|e| format!("{server}에 연결하지 못했습니다: {e}"))?;
-    sock.set_read_timeout(Some(RECV_TIMEOUT))
-        .map_err(|e| format!("수신 데드라인을 걸지 못했습니다: {e}"))?;
+fn bucket(micros: u64) -> usize {
+    let sub = 1u64 << SUB_BITS;
+    if micros < sub {
+        return micros as usize;
+    }
+    let shift = 63 - micros.leading_zeros() - SUB_BITS;
+    (((shift + 1) as usize) << SUB_BITS) + ((micros >> shift) - sub) as usize
+}
 
-    let mut buf = [0u8; RECV_BUF];
-    let mut sent = 0u64;
-    let mut completed = 0u64;
-    let mut in_flight = 0usize;
-    let mut index = start_index;
-    let mut since_check = 0u64;
+/// The microseconds a bucket covers, lower bound included; the last one ends at `u64::MAX`.
+fn bucket_bounds(index: usize) -> (u64, u64) {
+    let sub = 1usize << SUB_BITS;
+    if index < sub {
+        return (index as u64, index as u64 + 1);
+    }
+    let shift = (index >> SUB_BITS) - 1;
+    let lower = ((sub + (index & (sub - 1))) as u64) << shift;
+    (lower, lower.saturating_add(1 << shift))
+}
 
-    loop {
-        while in_flight < outstanding {
-            if sock.send(&queries[index % queries.len()]).is_err() {
-                break;
-            }
-            index += 1;
-            sent += 1;
-            in_flight += 1;
-            since_check += 1;
+struct Tally {
+    sent: u64,
+    completed: u64,
+    lost: u64,
+    unmatched: u64,
+    rcodes: [u64; 16],
+    latency_ns: u128,
+    min_ns: u64,
+    max_ns: u64,
+    buckets: Vec<u64>,
+    /// When sending stopped, from the common start.
+    stopped: Duration,
+}
+
+impl Tally {
+    fn new() -> Self {
+        Tally {
+            sent: 0,
+            completed: 0,
+            lost: 0,
+            unmatched: 0,
+            rcodes: [0; 16],
+            latency_ns: 0,
+            min_ns: u64::MAX,
+            max_ns: 0,
+            buckets: vec![0; BUCKETS],
+            stopped: Duration::ZERO,
         }
-        match sock.recv(&mut buf) {
-            Ok(_) => {
-                completed += 1;
-                in_flight -= 1;
-            }
-            Err(_) => {
-                // Queries past the deadline will not come back; free their slots.
-                in_flight = 0;
-            }
+    }
+
+    fn answer(&mut self, rcode: u8, latency_ns: u64) {
+        self.completed += 1;
+        self.rcodes[usize::from(rcode & 0xF)] += 1;
+        self.latency_ns += u128::from(latency_ns);
+        self.min_ns = self.min_ns.min(latency_ns);
+        self.max_ns = self.max_ns.max(latency_ns);
+        self.buckets[bucket(latency_ns / 1000)] += 1;
+    }
+
+    fn merge(&mut self, other: Tally) {
+        self.sent += other.sent;
+        self.completed += other.completed;
+        self.lost += other.lost;
+        self.unmatched += other.unmatched;
+        for (mine, theirs) in self.rcodes.iter_mut().zip(other.rcodes) {
+            *mine += theirs;
         }
-        since_check += 1;
-        if since_check >= DEADLINE_CHECK_EVERY {
-            since_check = 0;
-            if Instant::now() >= deadline {
-                break;
+        self.latency_ns += other.latency_ns;
+        self.min_ns = self.min_ns.min(other.min_ns);
+        self.max_ns = self.max_ns.max(other.max_ns);
+        for (mine, theirs) in self.buckets.iter_mut().zip(other.buckets) {
+            *mine += theirs;
+        }
+        self.stopped = self.stopped.max(other.stopped);
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Slot {
+    sent_ns: u64,
+    id: u16,
+    socket: u16,
+    /// Advances on every reuse, so a late answer to a lost query does not match its successor.
+    generation: u16,
+    busy: bool,
+}
+
+/// One thread's share of the load. Its queries are list positions `first`, `first + step`, ...,
+/// so the threads together send the list in order. Each slot keeps to one socket, and freed slots
+/// are reused oldest first: a closed loop asks again on the socket that just answered, so every
+/// source port keeps its share in flight as separate clients would, and a fixed rate rotates
+/// through all of them.
+struct Driver<'a> {
+    queries: &'a [Vec<u8>],
+    sockets: Vec<UdpSocket>,
+    in_flight: Vec<u32>,
+    slots: Vec<Slot>,
+    free: VecDeque<u32>,
+    /// An ID is `generation * slots + slot`; this many generations fit in its 16 bits.
+    generations: u32,
+    position: u64,
+    step: u64,
+    end: u64,
+    /// Queries a second for this thread, or none for a closed loop.
+    rate: Option<f64>,
+    start: Instant,
+    timeout_ns: u64,
+    scratch: Vec<u8>,
+    tally: Tally,
+}
+
+fn nanos(duration: Duration) -> u64 {
+    u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
+}
+
+impl<'a> Driver<'a> {
+    fn new(
+        plan: &Plan,
+        queries: &'a [Vec<u8>],
+        sockets: Vec<UdpSocket>,
+        first: u64,
+        start: Instant,
+    ) -> Self {
+        let slots: Vec<Slot> = (0..plan.outstanding)
+            .map(|index| Slot {
+                socket: (index % sockets.len()) as u16,
+                ..Slot::default()
+            })
+            .collect();
+        Driver {
+            queries,
+            in_flight: vec![0; sockets.len()],
+            sockets,
+            free: (0..slots.len() as u32).collect(),
+            generations: (ID_SPACE / slots.len()) as u32,
+            slots,
+            position: first,
+            step: plan.threads as u64,
+            end: match plan.passes {
+                0 => u64::MAX,
+                passes => (queries.len() as u64).saturating_mul(passes),
+            },
+            rate: plan.rate.map(|rate| rate / plan.threads as f64),
+            start,
+            timeout_ns: nanos(plan.timeout),
+            scratch: Vec::with_capacity(queries.iter().map(Vec::len).max().unwrap_or(0)),
+            tally: Tally::new(),
+        }
+    }
+
+    /// Sends the next query; false when no slot is free or the socket refused it.
+    fn send(&mut self) -> bool {
+        let Some(index) = self.free.pop_front() else {
+            return false;
+        };
+        let capacity = self.slots.len() as u32;
+        let slot = &mut self.slots[index as usize];
+        let socket = usize::from(slot.socket);
+        let generation = (u32::from(slot.generation) + 1) % self.generations;
+        let id = (generation * capacity + index) as u16;
+        let query = &self.queries[(self.position % self.queries.len() as u64) as usize];
+        self.scratch.clear();
+        self.scratch.extend_from_slice(query);
+        self.scratch[..2].copy_from_slice(&id.to_be_bytes());
+        let sent_ns = nanos(self.start.elapsed());
+        if self.sockets[socket].send(&self.scratch).is_err() {
+            self.free.push_front(index);
+            return false;
+        }
+        slot.generation = generation as u16;
+        slot.sent_ns = sent_ns;
+        slot.id = id;
+        slot.busy = true;
+        self.in_flight[socket] += 1;
+        self.tally.sent += 1;
+        self.position += self.step;
+        true
+    }
+
+    fn release(&mut self, index: usize) {
+        let slot = &mut self.slots[index];
+        slot.busy = false;
+        self.in_flight[usize::from(slot.socket)] -= 1;
+        self.free.push_back(index as u32);
+    }
+
+    /// Reads every answer waiting on a socket that has queries in flight.
+    fn receive(&mut self) {
+        let mut buf = [0u8; RECV_BUF];
+        for socket in 0..self.sockets.len() {
+            while self.in_flight[socket] > 0 {
+                // WouldBlock ends the socket's turn, and so does an ICMP error an earlier send
+                // left behind; the next pass reads on.
+                let Ok(len) = self.sockets[socket].recv(&mut buf) else {
+                    break;
+                };
+                let now = nanos(self.start.elapsed());
+                let id = u16::from_be_bytes([buf[0], buf[1]]);
+                let index = usize::from(id) % self.slots.len();
+                let slot = self.slots[index];
+                if len < 4 || !slot.busy || slot.id != id || usize::from(slot.socket) != socket {
+                    self.tally.unmatched += 1;
+                    continue;
+                }
+                self.tally.answer(buf[3], now.saturating_sub(slot.sent_ns));
+                self.release(index);
             }
         }
     }
-    Ok((sent, completed))
+
+    fn expire(&mut self, now_ns: u64) {
+        for index in 0..self.slots.len() {
+            let slot = self.slots[index];
+            if slot.busy && now_ns.saturating_sub(slot.sent_ns) >= self.timeout_ns {
+                self.tally.lost += 1;
+                self.release(index);
+            }
+        }
+    }
+
+    /// Queries this thread may have sent by now.
+    fn allowed(&self, now: Duration) -> u64 {
+        match self.rate {
+            Some(rate) => (now.as_secs_f64() * rate) as u64,
+            None => u64::MAX,
+        }
+    }
+
+    /// Sends until `deadline` or the end of its positions, then waits for what is in flight to
+    /// be answered or lost.
+    fn run(mut self, deadline: Option<Duration>) -> Tally {
+        let mut sending = true;
+        let mut next_scan = EXPIRY_SCAN;
+        loop {
+            let now = self.start.elapsed();
+            if sending && (deadline.is_some_and(|end| now >= end) || self.position >= self.end) {
+                sending = false;
+                self.tally.stopped = now;
+            }
+            let before = (self.tally.sent, self.tally.completed);
+            if sending {
+                let allowed = self.allowed(now);
+                while self.tally.sent < allowed && self.position < self.end && self.send() {}
+            }
+            self.receive();
+            if now >= next_scan {
+                self.expire(nanos(now));
+                next_scan = now + EXPIRY_SCAN;
+            }
+            if !sending && self.free.len() == self.slots.len() {
+                return self.tally;
+            }
+            if before == (self.tally.sent, self.tally.completed) {
+                std::hint::spin_loop();
+            }
+        }
+    }
+}
+
+fn open_sockets(server: SocketAddr, count: usize) -> Result<Vec<UdpSocket>, String> {
+    (0..count)
+        .map(|_| {
+            let sock = onetdns_core::udp::connect(server)
+                .map_err(|e| format!("{server}에 연결하지 못했습니다: {e}"))?;
+            sock.set_nonblocking(true)
+                .map_err(|e| format!("소켓을 논블로킹으로 바꾸지 못했습니다: {e}"))?;
+            Ok(sock)
+        })
+        .collect()
+}
+
+/// Runs the plan on its threads and adds up what they saw.
+fn drive(plan: &Plan, queries: &[Vec<u8>]) -> Result<Tally, String> {
+    let mut groups = Vec::with_capacity(plan.threads);
+    for _ in 0..plan.threads {
+        groups.push(open_sockets(plan.server, plan.sockets)?);
+    }
+    let start = Instant::now();
+    let tallies = std::thread::scope(|scope| {
+        let handles: Vec<_> = groups
+            .into_iter()
+            .enumerate()
+            .map(|(thread, sockets)| {
+                let driver = Driver::new(plan, queries, sockets, thread as u64, start);
+                scope.spawn(move || driver.run(plan.deadline))
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().expect("load thread panicked"))
+            .collect::<Vec<_>>()
+    });
+    let mut total = Tally::new();
+    for tally in tallies {
+        total.merge(tally);
+    }
+    Ok(total)
 }
 
 fn percent(part: u64, whole: u64) -> f64 {
@@ -206,6 +501,72 @@ fn percent(part: u64, whole: u64) -> f64 {
         return 0.0;
     }
     part as f64 * 100.0 / whole as f64
+}
+
+fn report(tally: &Tally) {
+    let run = tally.stopped.as_secs_f64();
+    let rate = if run > 0.0 {
+        tally.completed as f64 / run
+    } else {
+        0.0
+    };
+    let codes: Vec<String> = (0..16)
+        .filter(|&code| tally.rcodes[code] > 0)
+        .map(|code| {
+            let name = RCODES
+                .get(code)
+                .map_or_else(|| format!("RCODE{code}"), |name| (*name).to_string());
+            let count = tally.rcodes[code];
+            format!("{name} {count} ({:.2}%)", percent(count, tally.completed))
+        })
+        .collect();
+    let (mean, min) = if tally.completed > 0 {
+        (
+            tally.latency_ns as f64 / tally.completed as f64,
+            tally.min_ns as f64,
+        )
+    } else {
+        (0.0, 0.0)
+    };
+    println!("Statistics:");
+    println!();
+    println!("  Queries sent:         {}", tally.sent);
+    println!(
+        "  Queries completed:    {} ({:.2}%)",
+        tally.completed,
+        percent(tally.completed, tally.sent)
+    );
+    println!(
+        "  Queries lost:         {} ({:.2}%)",
+        tally.lost,
+        percent(tally.lost, tally.sent)
+    );
+    if tally.unmatched > 0 {
+        println!("  Unmatched answers:    {}", tally.unmatched);
+    }
+    println!();
+    println!("  Response codes:       {}", codes.join(", "));
+    println!("  Run time (s):         {run:.6}");
+    println!("  Queries per second:   {rate:.6}");
+    println!();
+    println!(
+        "  Average Latency (s):  {:.6} (min {:.6}, max {:.6})",
+        mean / 1e9,
+        min / 1e9,
+        tally.max_ns as f64 / 1e9
+    );
+    println!();
+    println!("Latency bucket (s): count");
+    for (index, &count) in tally.buckets.iter().enumerate() {
+        if count > 0 {
+            let (lower, upper) = bucket_bounds(index);
+            println!(
+                "{:.6} - {:.6}: {count}",
+                lower as f64 / 1e6,
+                upper as f64 / 1e6
+            );
+        }
+    }
 }
 
 fn main() {
@@ -224,74 +585,22 @@ fn main() {
         }
         return;
     }
-
-    let args = match parse_args() {
-        Ok(args) => args,
+    let plan = match parse_args(raw.into_iter().skip(1)) {
+        Ok(plan) => plan,
         Err(message) => {
             eprintln!("{message}");
-            eprintln!("사용법: dnsload -s IP:PORT -d 질의목록 [-l 초] [-T 스레드] [-c 미회수]");
+            eprintln!("{USAGE}");
             std::process::exit(2);
         }
     };
-    let queries = match bake_queries(&args.queries) {
-        Ok(queries) => Arc::new(queries),
+    match bake_queries(&plan.queries, plan.edns).and_then(|queries| drive(&plan, &queries)) {
+        Ok(tally) => report(&tally),
         Err(message) => {
             eprintln!("{message}");
-            std::process::exit(2);
+            std::process::exit(1);
         }
-    };
-
-    let sent = Arc::new(AtomicU64::new(0));
-    let completed = Arc::new(AtomicU64::new(0));
-    let deadline = Instant::now() + Duration::from_secs(args.seconds);
-    let started = Instant::now();
-
-    let mut handles = Vec::with_capacity(args.threads);
-    for worker in 0..args.threads {
-        let queries = Arc::clone(&queries);
-        let sent = Arc::clone(&sent);
-        let completed = Arc::clone(&completed);
-        let server = args.server.clone();
-        let outstanding = args.outstanding;
-        // Each thread starts at a different point in the list so they do not pile onto the same
-        // name.
-        let start = worker.wrapping_mul(queries.len() / args.threads.max(1));
-        handles.push(std::thread::spawn(move || {
-            match run_thread(&server, &queries, start, outstanding, deadline) {
-                Ok((s, c)) => {
-                    sent.fetch_add(s, Ordering::Relaxed);
-                    completed.fetch_add(c, Ordering::Relaxed);
-                }
-                Err(message) => eprintln!("{message}"),
-            }
-        }));
     }
-    for handle in handles {
-        let _ = handle.join();
-    }
-
-    let elapsed = started.elapsed().as_secs_f64();
-    let sent = sent.load(Ordering::Relaxed);
-    let completed = completed.load(Ordering::Relaxed);
-    let lost = sent.saturating_sub(completed);
-    let rate = if elapsed > 0.0 {
-        completed as f64 / elapsed
-    } else {
-        0.0
-    };
-
-    println!("Statistics:");
-    println!();
-    println!("  Queries sent:         {sent}");
-    println!(
-        "  Queries completed:    {completed} ({:.2}%)",
-        percent(completed, sent)
-    );
-    println!(
-        "  Queries lost:         {lost} ({:.2}%)",
-        percent(lost, sent)
-    );
-    println!();
-    println!("  Run time (s):         {elapsed:.6}");
-    println!("  Queries per second:   {rate:.6}");
 }
+
+#[cfg(test)]
+mod tests;

@@ -5,7 +5,11 @@ edition = "2021"
 publish = false
 
 [dependencies]
+onetdns-core = { path = "../../crates/onetdns-core" }
 onetdns-proto = { path = "../../crates/onetdns-proto" }
+
+[dev-dependencies]
+onetdns-core = { path = "../../crates/onetdns-core", features = ["test-scratch"] }
 
 [profile.release]
 opt-level = 3
