@@ -12,7 +12,7 @@
 /*.md
 !/README.md
 
-/onetdns-bin/tests/docs_drift.rs
+/tools/evidence/
 
 # BEGIN OnetDNS public documentation
 # Keep internal docs ignored; only explicitly published pages are visible to Git.

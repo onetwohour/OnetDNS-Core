@@ -7,7 +7,7 @@ use onetdns_config::Config;
 
 const EXAMPLE_DIRS: &[&str] = &["benchmarks", "examples", "docs"];
 /// TOML files that are not server configs; the scan reads every TOML it finds as one.
-/// architecture.toml registers document ownership, and docs_drift reads it.
+/// architecture.toml is the document manifest.
 const SKIP_FILE_NAMES: &[&str] = &["Cargo.toml", "deny.toml", "architecture.toml"];
 
 fn collect_tomls(dir: &Path, out: &mut Vec<PathBuf>) {
