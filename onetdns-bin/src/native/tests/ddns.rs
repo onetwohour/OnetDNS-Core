@@ -905,6 +905,52 @@ fn ddns_reports_a_foreign_zone_class_as_notauth() {
 }
 
 #[test]
+/// A zone from a directory, a database or a transfer would be put back by its source's next read.
+fn ddns_refuses_a_zone_it_has_no_file_for() {
+    let tcp = RequestCtx {
+        src: "127.0.0.1:5555".parse().unwrap(),
+        transport: RtTransport::Do53Tcp,
+        raw: None,
+        auth_identity: None,
+    };
+    let (file, listed) = UpdateZoneFile::new(
+        "$ORIGIN skip.test.\n$TTL 300\n@ IN SOA ns admin 10 300 60 86400 60\n@ IN NS ns\nns IN A 10.0.0.1\n",
+        "skip.test",
+    );
+    let unlisted = onetdns_authority::parse_zone(
+        "$ORIGIN other.test.\n$TTL 300\n@ IN SOA ns admin 10 300 60 86400 60\n@ IN NS ns\nns IN A 10.0.0.1\n",
+        "other.test",
+    )
+    .unwrap();
+    let store = Arc::new(SnapshotCell::new(Arc::new(
+        onetdns_authority::ZoneStore::from_iter([listed, unlisted]),
+    )));
+    let srv = server("")
+        .with_xfr(store.clone(), vec!["127.0.0.0/8".parse().unwrap()])
+        .with_ddns(
+            vec!["127.0.0.0/8".parse().unwrap()],
+            false,
+            vec![file.target.clone()],
+        );
+
+    let update = ddns_update_to(
+        "other.test",
+        vec![ApRecord::new(
+            ApName::from_str("x.other.test").unwrap(),
+            60,
+            ApRData::A(Ipv4Addr::new(10, 0, 0, 9)),
+        )],
+    );
+    assert_eq!(srv.handle(&update, &tcp).unwrap().header.rcode, 9);
+    let other = ApName::from_str("other.test").unwrap();
+    let zone = store.load().zone_exact(&other).unwrap().clone();
+    assert!(zone
+        .query(&ApName::from_str("x.other.test").unwrap(), ApRt::A)
+        .answers
+        .is_empty());
+}
+
+#[test]
 /// RFC 2136 ignores only an SOA replacement that goes backward, and when an update sets the serial
 /// itself, the server must not bump it again. Comparison uses RFC 1982 serial arithmetic.
 fn ddns_keeps_an_explicit_soa_serial() {
