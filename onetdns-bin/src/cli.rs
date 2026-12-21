@@ -96,7 +96,8 @@ Usage:
   OnetDNS [--config PATH] [--no-web] [--no-supervisor]
                                       # Default: start the DNS server and web dashboard (127.0.0.1:8553)
   OnetDNS --cli <command> [...]       # Run a management command (below)
-  OnetDNS run [--config PATH] [--no-web]   # Same as the default, stated explicitly
+  OnetDNS run [--config PATH] [--no-web] [--no-supervisor]
+                                      # Same as the default, stated explicitly
   OnetDNS licenses                    # Print the license of OnetDNS and of the software it contains
 
 Management commands (require --cli):
