@@ -216,7 +216,8 @@ const REACTOR_DRAIN_BUDGET: std::time::Duration = std::time::Duration::from_mill
 /// worker, the thread never stalls on upstream. Returns when the handler turns the reactor off.
 ///
 /// At most 64 queries are accepted per round, or polling of submitted exchanges would keep
-/// slipping; it also stops at once when the reactor has no free slot.
+/// slipping. While the reactor has no free slot the listener is not polled: the queries left
+/// queued would end every poll at once, and the loop would spin on a core other workers share.
 ///
 /// Receives and sends do not block, but the socket itself stays blocking: its mode is shared by
 /// every handle to it, including the synchronous workers and a process the socket was handed to.
@@ -237,8 +238,13 @@ fn reactor_worker<H: Handler>(sock: &UdpSocket, handler: &H, shutdown: &AtomicBo
         }
         fds.clear();
         map.clear();
+        // poll skips a negative descriptor.
         fds.push(libc::pollfd {
-            fd: listener_fd,
+            fd: if handler.reactor_has_capacity() {
+                listener_fd
+            } else {
+                -1
+            },
             events: libc::POLLIN,
             revents: 0,
         });
@@ -974,5 +980,87 @@ mod tests {
         assert!(batch::received_message_is_truncated(
             libc::MSG_TRUNC | libc::MSG_CTRUNC
         ));
+    }
+
+    #[cfg(unix)]
+    struct FullReactor {
+        room: AtomicBool,
+        rounds: AtomicU64,
+        submitted: AtomicU64,
+    }
+
+    #[cfg(unix)]
+    impl Handler for FullReactor {
+        fn handle(&self, _request: &Message, _ctx: &RequestCtx<'_>) -> Option<Message> {
+            None
+        }
+
+        fn begin_round(&self) {
+            self.rounds.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn reactor_active(&self) -> bool {
+            true
+        }
+
+        fn reactor_has_capacity(&self) -> bool {
+            self.room.load(Ordering::SeqCst)
+        }
+
+        fn reactor_submit(
+            &self,
+            _packet: &[u8],
+            _ctx: &RequestCtx<'_>,
+            _out: &mut Writer,
+            _now: Instant,
+        ) -> crate::ReactorDisposition {
+            self.submitted.fetch_add(1, Ordering::SeqCst);
+            crate::ReactorDisposition::Submitted
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    /// A full reactor leaves queries queued in the socket. Polling the listener for them anyway
+    /// returns at once, and the worker spins on a core the other workers share.
+    fn a_full_reactor_waits_for_room_instead_of_spinning() {
+        let local = std::net::SocketAddr::from(([127, 0, 0, 1], 0));
+        let sock = onetdns_core::udp::bind(local).unwrap();
+        let addr = sock.local_addr().unwrap();
+        let handler = Arc::new(FullReactor {
+            room: AtomicBool::new(false),
+            rounds: AtomicU64::new(0),
+            submitted: AtomicU64::new(0),
+        });
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let worker = std::thread::spawn({
+            let (handler, shutdown) = (handler.clone(), shutdown.clone());
+            move || reactor_worker(&sock, handler.as_ref(), &shutdown)
+        });
+        let query = Message::query(1, Name::from_str("full.example").unwrap(), RecordType::A);
+        let client = onetdns_core::udp::bind(local).unwrap();
+        client.send_to(&query.try_encode().unwrap(), addr).unwrap();
+
+        // The default deadline wakes the loop every 50 ms, so a pause takes a few rounds; spinning
+        // takes tens of thousands.
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let rounds = handler.rounds.load(Ordering::SeqCst);
+        assert!(
+            rounds < 50,
+            "자리가 없는 동안 루프를 {rounds}번 돌았습니다. 기다리지 않고 헛돕니다"
+        );
+        assert_eq!(handler.submitted.load(Ordering::SeqCst), 0);
+
+        handler.room.store(true, Ordering::SeqCst);
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while handler.submitted.load(Ordering::SeqCst) == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "자리가 생긴 뒤에도 쌓인 질의를 받지 않았습니다"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        shutdown.store(true, Ordering::SeqCst);
+        worker.join().unwrap();
     }
 }
