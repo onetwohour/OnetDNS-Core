@@ -149,6 +149,51 @@ fn a_refused_pre_vote_passes_on_the_higher_term() {
 }
 
 #[test]
+/// A grant that arrives after the leader is heard from would start an election against it.
+fn hearing_the_leader_drops_the_pre_vote_under_way() {
+    let mut cluster = Cluster::new(3);
+    let leader = elect(&mut cluster);
+    let term = cluster.node(leader).term();
+    let node = (1..=3).find(|id| *id != leader).unwrap();
+    let voter = (1..=3).find(|id| *id != leader && *id != node).unwrap();
+    for _ in 0..=cluster.node(node).election_timeout_ceiling() {
+        if !cluster.node_mut(node).tick().is_empty() {
+            break;
+        }
+    }
+    let Some((asked, _)) = cluster.node(node).pre_votes.clone() else {
+        panic!("선거 시한 안에 사전 투표를 묻지 않았다");
+    };
+    let mut heartbeat = None;
+    for _ in 0..=cluster.node(leader).election_timeout_ceiling() {
+        heartbeat = cluster
+            .node_mut(leader)
+            .tick()
+            .into_iter()
+            .find(|output| output.to == node);
+        if heartbeat.is_some() {
+            break;
+        }
+    }
+    let heartbeat = heartbeat.expect("리더가 하트비트를 보내지 않았다");
+    cluster.node_mut(node).step(leader, heartbeat.msg);
+
+    let replies = cluster.node_mut(node).step(
+        voter,
+        Msg::PreVoteResp {
+            term: asked,
+            granted: true,
+        },
+    );
+    assert!(
+        replies.is_empty(),
+        "늦게 온 동의로 선거를 시작했다: {replies:?}"
+    );
+    assert_eq!(cluster.node(node).term(), term);
+    assert_eq!(cluster.node(node).leader(), Some(leader));
+}
+
+#[test]
 /// Otherwise the inherited entry would never commit.
 fn new_leader_noop_commits_inherited_entry_without_client_proposal() {
     let mut candidate = RaftNode::new(1, vec![1, 2, 3], Config::default());
