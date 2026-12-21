@@ -1,6 +1,9 @@
 #!/bin/sh
 # 가짜 루트 위임 계층과 질의 파일을 생성한다.
 # 인자: 출력 디렉터리 [존 수=2000] [존당 이름 수=10] [KEYDIR] [FIXTURES_BIN]
+# 환경 변수 ROOT_ADDR·TLD_ADDR·LEAF_ADDR로 각 계층의 주소를 바꾼다(기본 127.0.1.1·127.0.2.1·127.0.3.1).
+# 환경 변수 WORKERS는 계층마다의 워커 수(기본 1), ALLOW_NET은 질의를 받을 대역이다(기본은 personal
+# 모드의 사설·루프백 대역).
 # KEYDIR·FIXTURES_BIN을 주면 DNSSEC 모드: 전 계층 서명(dnssec_sign) + 부모
 # 존에 자식 DS 주입 + 루트 앵커 파일(onetdns-root-anchor.txt) 생성.
 # KEYDIR에는 root-zsk/root-ksk/sub-zsk/sub-ksk .pem(P-256 PKCS#8)이 필요하다.
@@ -11,6 +14,11 @@ ZONES=${2:-2000}
 NAMES_PER_ZONE=${3:-10}
 KEYDIR=${4:-}
 FIXTURES=${5:-}
+ROOT_ADDR=${ROOT_ADDR:-127.0.1.1}
+TLD_ADDR=${TLD_ADDR:-127.0.2.1}
+LEAF_ADDR=${LEAF_ADDR:-127.0.3.1}
+WORKERS=${WORKERS:-1}
+ALLOW_NET=${ALLOW_NET:-}
 DNSSEC=0
 if [ -n "$KEYDIR" ] && [ -n "$FIXTURES" ]; then
   DNSSEC=1
@@ -42,9 +50,9 @@ cat >"$OUT/zones/root.zone" <<EOF
 \$TTL 3600
 . IN SOA ns.root. host.root. 1 3600 900 604800 3600
 . IN NS ns.root.
-ns.root. IN A 127.0.1.1
+ns.root. IN A $ROOT_ADDR
 test. IN NS ns.test.
-ns.test. IN A 127.0.2.1
+ns.test. IN A $TLD_ADDR
 EOF
 if [ "$DNSSEC" = 1 ]; then
   "$FIXTURES" ds "$KEYDIR/sub-zsk.pem" "$KEYDIR/sub-ksk.pem" test. >>"$OUT/zones/root.zone"
@@ -57,11 +65,11 @@ fi
   printf '$TTL 3600\n'
   printf 'test. IN SOA ns.test. host.test. 1 3600 900 604800 3600\n'
   printf 'test. IN NS ns.test.\n'
-  printf 'ns.test. IN A 127.0.2.1\n'
+  printf 'ns.test. IN A %s\n' "$TLD_ADDR"
   awk -v zones="$ZONES" 'BEGIN {
     for (i=0; i<zones; i++) printf "z%04d.test. IN NS ns-leaf.test.\n", i
   }'
-  printf 'ns-leaf.test. IN A 127.0.3.1\n'
+  printf 'ns-leaf.test. IN A %s\n' "$LEAF_ADDR"
   if [ "$DNSSEC" = 1 ]; then
     awk -v zones="$ZONES" 'BEGIN {
       for (i=0; i<zones; i++) printf "z%04d.test.\n", i
@@ -71,7 +79,11 @@ fi
 
 # 위임 추적을 실제로 강제하려면 각 계층이 자기 존만 아는 별도 프로세스여야 한다.
 # 한 서버가 모든 존을 가지면 root 주소로 깊은 이름을 물어도 위임 없이 즉답한다.
-COMMON='mode = "personal"\nbackend = "forward"\nworkers = 1\ndo_udp = true\ndo_tcp = false\ncache_enabled = false\nquerylog = false\nlog_level = "warn"\n'
+# 세 계층이 설정 디렉터리 하나를 함께 쓰므로 질의 로그 저장소(querylog_dir)를 열지 않는다.
+COMMON="mode = \"personal\"\nbackend = \"forward\"\nworkers = $WORKERS\ndo_udp = true\ndo_tcp = false\ncache_enabled = false\nquerylog = false\nquerylog_dir = \"\"\nlog_level = \"warn\"\n"
+if [ -n "$ALLOW_NET" ]; then
+  COMMON="${COMMON}acl_allow = [\"$ALLOW_NET\"]\n"
+fi
 SIGNROOT=""
 SIGNSUB=""
 if [ "$DNSSEC" = 1 ]; then
@@ -82,14 +94,14 @@ fi
 # root 계층: root.zone만 서빙(test. 위임)
 {
   printf '%b' "$COMMON"
-  printf 'listen = ["127.0.1.1:53"]\n'
+  printf 'listen = ["%s:53"]\n' "$ROOT_ADDR"
   printf 'zones = [ { origin = ".", file = "%s/zones/root.zone"%s } ]\n' "$OUT" "$SIGNROOT"
 } >"$OUT/authority-root.toml"
 
 # TLD 계층: test.zone만 서빙(zNNNN.test. 위임)
 {
   printf '%b' "$COMMON"
-  printf 'listen = ["127.0.2.1:53"]\n'
+  printf 'listen = ["%s:53"]\n' "$TLD_ADDR"
   printf 'zones = [ { origin = "test", file = "%s/zones/test.zone"%s } ]\n' "$OUT" "$SIGNSUB"
 } >"$OUT/authority-tld.toml"
 
@@ -98,7 +110,7 @@ fi
 LEAF="$OUT/authority-leaf.toml"
 {
   printf '%b' "$COMMON"
-  printf 'listen = ["127.0.3.1:53"]\n'
+  printf 'listen = ["%s:53"]\n' "$LEAF_ADDR"
 } >"$LEAF"
 if [ "$DNSSEC" = 1 ]; then
   printf 'zones = [\n' >>"$LEAF"
@@ -107,7 +119,7 @@ else
 \$TTL 3600
 test. IN SOA ns-leaf.test. host.test. 1 3600 900 604800 3600
 test. IN NS ns-leaf.test.
-ns-leaf.test. IN A 127.0.3.1
+ns-leaf.test. IN A $LEAF_ADDR
 EOF
   printf 'zones = [ { origin = "test", file = "%s/zones/leaf.test.zone" } ]\n' "$OUT" >>"$LEAF"
 fi
