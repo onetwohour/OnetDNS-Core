@@ -45,7 +45,7 @@ pub(super) fn client_cfg(alpn: Vec<Vec<u8>>) -> ClientConfig {
     }
 }
 
-pub(super) fn pump(client: &mut Connection, server: &mut Connection) {
+pub(crate) fn pump(client: &mut Connection, server: &mut Connection) {
     for _ in 0..20 {
         let mut moved = false;
         while let Some(dg) = client.next_datagram() {
@@ -233,7 +233,7 @@ pub(super) fn install_application_keys(conn: &mut Connection, secret: &[u8]) {
     });
 }
 
-pub(super) fn established_doq_pair() -> (Connection, Connection) {
+pub(crate) fn established_doq_pair() -> (Connection, Connection) {
     let mut server = Connection::new_server(
         server_cfg(vec![b"doq".to_vec()]),
         b"SERVERID".to_vec(),

@@ -21,6 +21,7 @@ pub use conn::{
     ClosePeriod, Connection, PeerClose, QuicDiagnostic, QuicError, Role, MAX_RECV_UDP_PAYLOAD,
     MIN_INITIAL_DATAGRAM,
 };
+pub use doq::{DoqClient, DoqResponse};
 pub use h3::{H3Client, H3Connection, H3Error, H3Response};
 
 use onetdns_tls::keyschedule::{hkdf_expand_label, hkdf_extract, Hash};

@@ -2,35 +2,31 @@
 //! transports one stalled query does not hold up the others.
 
 use std::cell::RefCell;
-#[cfg(test)]
-use std::collections::HashMap;
 use std::net::{SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
 
 use onetdns_core::BoundedMap;
 use onetdns_proto::Message;
-use onetdns_quic::{doq, Connection};
-use onetdns_tls::{KeyExchangePolicy, TrustStore};
+use onetdns_quic::{doq, Connection, DoqClient, DoqResponse};
+use onetdns_tls::TrustStore;
 
 use crate::quicdrive::{
     check_peer_revocation, feed, flush_out, handshake_failed, harvest_sessions,
-    new_client_connection, pump_handshake, recv_once, silence_limit_ms, QuicSocket,
+    new_client_connection, pump_handshake, read_answer, recv_once, silence_limit_ms, QuicSocket,
+    READS_PER_PUMP,
 };
-use crate::{io_err, validate_response, ForwardError};
+use crate::trust::TlsCacheScope;
+use crate::{io_err, ForwardError};
 
-/// Datagrams read per `pump`, so a flood cannot hold the caller.
-const READS_PER_PUMP: usize = 64;
-
+/// One query at a time.
 pub(crate) struct DoqConn {
     sock: QuicSocket,
-    conn: Connection,
+    client: DoqClient,
 
-    next_bidi: u64,
-
-    /// Too old connections are dropped.
+    /// The zero of the connection's clock.
     created: Instant,
     server_name: String,
-    /// Checked once per connection.
+    /// Checked once per connection; from the start when the policy it was made under checks none.
     revocation_checked: bool,
 }
 
@@ -41,15 +37,15 @@ impl Drop for DoqConn {
     /// the closing period. Without the notice, the server holds the connection until its own idle
     /// deadline.
     fn drop(&mut self) {
-        if !self.conn.is_closed() {
-            self.conn.close(doq::NO_ERROR, "");
+        if !self.client.conn().is_closed() {
+            self.client.conn_mut().close(doq::NO_ERROR, "");
         }
-        let _ = flush_out(&self.sock, &mut self.conn);
+        let _ = flush_out(&self.sock, &mut self.client);
     }
 }
 
 thread_local! {
-    static POOL: RefCell<BoundedMap<(SocketAddr, String, crate::trust::TlsCacheScope), DoqConn>> =
+    static POOL: RefCell<BoundedMap<(SocketAddr, String, TlsCacheScope), DoqConn>> =
         RefCell::new(BoundedMap::new(MAX_POOLED_CONNECTIONS));
 }
 
@@ -65,16 +61,13 @@ pub(crate) fn exchange(
 ) -> Result<Message, ForwardError> {
     let deadline = crate::deadline::deadline_after(timeout);
     POOL.with(|pool| {
-        let key = (
-            addr,
-            server_name.to_string(),
-            crate::trust::tls_cache_scope(trust),
-        );
+        let scope = crate::trust::tls_cache_scope(trust);
+        let key = (addr, server_name.to_string(), scope);
 
         for attempt in 0..2 {
             let reused = { pool.borrow().contains_key(&key) };
             if !reused {
-                let c = connect(addr, server_name, deadline, trust, key.2.key_exchange())?;
+                let c = connect(addr, server_name, deadline, trust, scope)?;
                 pool.borrow_mut().put(key.clone(), c);
             }
             let res = {
@@ -82,7 +75,7 @@ pub(crate) fn exchange(
                 let conn = p.get_mut(&key).expect("Just inserted");
                 let r = roundtrip(conn, wire, request, deadline);
                 if r.is_ok() {
-                    harvest_sessions(&mut conn.conn, addr, server_name, b"doq", trust);
+                    harvest_sessions(conn.client.conn_mut(), addr, server_name, b"doq", scope);
                 }
                 r
             };
@@ -113,7 +106,7 @@ fn connect(
     server_name: &str,
     deadline: Instant,
     trust: &TrustStore,
-    key_exchange: KeyExchangePolicy,
+    scope: TlsCacheScope,
 ) -> Result<DoqConn, ForwardError> {
     let timeout = deadline
         .checked_duration_since(Instant::now())
@@ -121,33 +114,41 @@ fn connect(
         .ok_or(ForwardError::Timeout)?;
     let created = Instant::now();
     let (sock, conn) =
-        new_client_connection(addr, server_name, b"doq", timeout, trust, key_exchange)?;
-    DoqConn::establish(sock, conn, created, server_name.to_string(), deadline).inspect_err(
-        |error| {
-            crate::note_upstream_connect_failure("doq", addr, server_name, error);
-        },
+        new_client_connection(addr, server_name, b"doq", Some(timeout), trust, scope)?;
+    let checks_revocation = scope.checks_revocation();
+    DoqConn::establish(
+        sock,
+        conn,
+        created,
+        server_name,
+        checks_revocation,
+        deadline,
     )
+    .inspect_err(|error| {
+        crate::note_upstream_connect_failure("doq", addr, server_name, error);
+    })
 }
 
 impl DoqConn {
     pub(crate) fn take_new_sessions(&mut self) -> Vec<onetdns_tls::TlsSession> {
-        self.conn.take_new_sessions()
+        self.client.conn_mut().take_new_sessions()
     }
 
-    /// `created` is when `conn` was made, its clock's zero.
+    /// `created` is when `conn` was made, its clock's zero. `checks_revocation` is whether the
+    /// policy it was made under checks the server's certificate for revocation.
     pub(crate) fn new(
         sock: QuicSocket,
         conn: Connection,
         created: Instant,
-        server_name: String,
+        server_name: &str,
+        checks_revocation: bool,
     ) -> Self {
         DoqConn {
             sock,
-            conn,
-            next_bidi: 0,
+            client: DoqClient::new(conn),
             created,
-            server_name,
-            revocation_checked: false,
+            server_name: server_name.to_string(),
+            revocation_checked: !checks_revocation,
         }
     }
 
@@ -156,12 +157,13 @@ impl DoqConn {
         sock: QuicSocket,
         conn: Connection,
         created: Instant,
-        server_name: String,
+        server_name: &str,
+        checks_revocation: bool,
         deadline: Instant,
     ) -> Result<Self, ForwardError> {
-        let mut c = DoqConn::new(sock, conn, created, server_name);
-        if !c.conn.can_send_early() {
-            pump_handshake(&c.sock, &mut c.conn, created, deadline)?;
+        let mut c = DoqConn::new(sock, conn, created, server_name, checks_revocation);
+        if !c.client.conn().can_send_early() {
+            pump_handshake(&c.sock, &mut c.client, created, deadline)?;
         }
         Ok(c)
     }
@@ -176,14 +178,14 @@ impl DoqConn {
 
     /// When the connection's timers next need running, if any is set.
     pub(crate) fn next_timer(&self) -> Option<Instant> {
-        let due = self.conn.next_timeout_ms()?;
+        let due = self.client.conn().next_timeout_ms()?;
         self.created.checked_add(Duration::from_millis(due))
     }
 
     /// True once a query can go out: the handshake is done, or the query can ride in early data.
     fn can_ask(&self) -> bool {
-        self.conn.can_send_early()
-            || (self.conn.is_handshake_complete() && self.conn.can_send_app())
+        let conn = self.client.conn();
+        conn.can_send_early() || (conn.is_handshake_complete() && conn.can_send_app())
     }
 
     /// Reads what a non-blocking socket holds, runs the timers that are due, and sends what is
@@ -191,86 +193,77 @@ impl DoqConn {
     fn pump(&mut self) -> Result<bool, ForwardError> {
         let mut buf = [0u8; onetdns_quic::MAX_RECV_UDP_PAYLOAD as usize];
         let mut got = false;
-        self.conn.set_now(self.now_ms());
+        let now = self.now_ms();
+        self.client.conn_mut().set_now(now);
         for _ in 0..READS_PER_PUMP {
             let Some(n) = self.sock.try_recv(&mut buf).map_err(io_err)? else {
                 break;
             };
-            feed(&mut self.conn, &buf[..n])?;
+            feed(&mut self.client, &buf[..n])?;
             got = true;
         }
         let now = self.now_ms();
-        if self.conn.next_timeout_ms().is_some_and(|due| now >= due) {
-            self.conn.on_timeout(now);
+        let conn = self.client.conn_mut();
+        if conn.next_timeout_ms().is_some_and(|due| now >= due) {
+            conn.on_timeout(now);
         }
-        flush_out(&self.sock, &mut self.conn)?;
+        flush_out(&self.sock, &mut self.client)?;
         Ok(got)
     }
 
-    /// Sends with transaction ID 0, as RFC 9250 requires: the stream already pairs query and
-    /// response, and a kept ID would fingerprint the connection. Returns the query's stream.
+    /// Returns the query's stream.
     fn send_query(&mut self, wire: &[u8]) -> Result<u64, ForwardError> {
         if wire.len() > 0xffff {
             return Err(ForwardError::BadResponse);
         }
-        let mut q = wire.to_vec();
-        q[0] = 0;
-        q[1] = 0;
-
         let now = self.now_ms();
-        self.conn.set_now(now);
-        self.conn.on_timeout(now);
-        if self.conn.is_closed() {
+        let conn = self.client.conn_mut();
+        conn.set_now(now);
+        conn.on_timeout(now);
+        if conn.is_closed() {
             return Err(ForwardError::Io("Idle DoQ connection closed".into()));
         }
-        check_peer_revocation(
-            &mut self.conn,
-            &self.server_name,
-            &mut self.revocation_checked,
-        )?;
+        check_peer_revocation(conn, &self.server_name, &mut self.revocation_checked)?;
 
-        let sid = self.next_bidi << 2;
-        if let Err(error) = self.conn.send_dns_message(sid, &q) {
-            self.conn
-                .close(doq::INTERNAL_ERROR, "Could not send the DNS query");
-            return Err(ForwardError::Io(format!(
-                "Could not send DoQ request: {error}"
-            )));
-        }
-        self.next_bidi += 1;
-        flush_out(&self.sock, &mut self.conn)?;
+        let sid = match self.client.send_query(wire) {
+            Ok(sid) => sid,
+            Err(error) => {
+                self.client
+                    .conn_mut()
+                    .close(doq::INTERNAL_ERROR, "Could not send the DNS query");
+                return Err(ForwardError::Io(format!(
+                    "Could not send DoQ request: {error}"
+                )));
+            }
+        };
+        flush_out(&self.sock, &mut self.client)?;
         Ok(sid)
     }
 
     /// The answer on stream `sid`, once it has come or the stream has failed.
     fn answer(&mut self, sid: u64, request: &Message) -> Option<Result<Message, ForwardError>> {
         if let Err(error) = check_peer_revocation(
-            &mut self.conn,
+            self.client.conn_mut(),
             &self.server_name,
             &mut self.revocation_checked,
         ) {
             return Some(Err(error));
         }
-        if self
-            .conn
-            .take_resets()
-            .iter()
-            .any(|(stream_id, _)| *stream_id == sid)
-        {
+        let (_, response) = self
+            .client
+            .take_responses()
+            .into_iter()
+            .find(|(stream_id, _)| *stream_id == sid)?;
+        let DoqResponse::Dns(dns) = response else {
             return Some(Err(ForwardError::Io(
                 "DoQ server reset the request stream".into(),
             )));
-        }
-        let (_, dns) = self
-            .conn
-            .take_stream_requests()
-            .into_iter()
-            .find(|(stream_id, _)| *stream_id == sid)?;
-        let resp = Message::parse(&dns)
-            .map_err(|_| ForwardError::BadResponse)
-            .and_then(|resp| validate_response(request, &resp, Some(0)).map(|()| resp));
+        };
+        let resp = read_answer(&dns, request);
         if resp.is_err() {
-            self.conn.close(doq::PROTOCOL_ERROR, "Invalid DNS response");
+            self.client
+                .conn_mut()
+                .close(doq::PROTOCOL_ERROR, "Invalid DNS response");
         }
         Some(resp)
     }
@@ -280,8 +273,8 @@ impl DoqConn {
     pub(crate) fn try_ask(&mut self, wire: &[u8]) -> Result<Option<Asked>, ForwardError> {
         if !self.can_ask() {
             self.pump()?;
-            if self.conn.is_closed() {
-                return Err(handshake_failed(&mut self.conn));
+            if self.client.conn().is_closed() {
+                return Err(handshake_failed(self.client.conn()));
             }
             if !self.can_ask() {
                 return Ok(None);
@@ -291,7 +284,7 @@ impl DoqConn {
         Ok(Some(Asked {
             sid,
             last_rx: Instant::now(),
-            silence: Duration::from_millis(silence_limit_ms(self.conn.base_pto_ms())),
+            silence: Duration::from_millis(silence_limit_ms(self.client.conn().base_pto_ms())),
         }))
     }
 
@@ -309,7 +302,7 @@ impl DoqConn {
         if let Some(result) = self.answer(asked.sid, request) {
             return Some(result);
         }
-        if self.conn.is_closed() {
+        if self.client.conn().is_closed() {
             return Some(Err(closed_by_server()));
         }
         if asked.last_rx.elapsed() >= asked.silence {
@@ -350,23 +343,25 @@ fn roundtrip(
     deadline: Instant,
 ) -> Result<Message, ForwardError> {
     let sid = c.send_query(wire)?;
-    let silence_limit = Duration::from_millis(silence_limit_ms(c.conn.base_pto_ms()));
+    let silence_limit = Duration::from_millis(silence_limit_ms(c.client.conn().base_pto_ms()));
     let mut last_rx = Instant::now();
     let mut buf = [0u8; onetdns_quic::MAX_RECV_UDP_PAYLOAD as usize];
     while Instant::now() < deadline {
-        if c.conn.is_closed() {
+        if c.client.conn().is_closed() {
             return Err(closed_by_server());
         }
-        c.conn.set_now(c.now_ms());
-        if recv_once(&c.sock, &mut c.conn, &mut buf)? {
+        let now = c.now_ms();
+        c.client.conn_mut().set_now(now);
+        if recv_once(&c.sock, &mut c.client, &mut buf)? {
             last_rx = Instant::now();
         } else {
-            c.conn.on_timeout(c.now_ms());
+            let now = c.now_ms();
+            c.client.conn_mut().on_timeout(now);
             if last_rx.elapsed() >= silence_limit {
                 return Err(silent());
             }
         }
-        flush_out(&c.sock, &mut c.conn)?;
+        flush_out(&c.sock, &mut c.client)?;
         if let Some(result) = c.answer(sid, request) {
             return result;
         }
@@ -381,15 +376,13 @@ mod tests {
     use std::sync::Arc;
     use std::thread;
 
-    use std::collections::HashSet;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use onetdns_proto::{Name, RData, Record, RecordType};
-    use onetdns_quic::params::TransportParams;
-    use onetdns_tls::{signer_from_pkcs8_der, ServerConfig};
+    use onetdns_proto::{Name, RData, RecordType};
 
     use crate::forwarder::Forwarder;
-    use crate::quicdrive::random_cid;
+    use crate::testing::answer_for;
+    use crate::testing::quic::{quic_upstream, Act};
     use crate::upstream::Upstream;
 
     fn doq_server(ip: Ipv4Addr) -> (SocketAddr, Arc<TrustStore>) {
@@ -397,85 +390,22 @@ mod tests {
         (addr, trust)
     }
 
-    /// DoQ server config with a self-signed certificate, and a trust store that trusts only it.
-    fn doq_server_config(name: &str) -> (Arc<ServerConfig>, Arc<TrustStore>) {
-        let ck = rcgen::generate_simple_self_signed(vec![name.to_string()]).unwrap();
-        let cert_der = ck.cert.der().to_vec();
-        let key_der = ck.key_pair.serialize_der();
-        let trust = Arc::new(TrustStore::from_ders([cert_der.as_slice()]));
-        let (scheme, sign) = signer_from_pkcs8_der(&key_der).unwrap();
-        let scfg = Arc::new(ServerConfig {
-            cert_chain: vec![cert_der],
-            sign_scheme: scheme,
-            sign,
-            alpn: vec![b"doq".to_vec()],
-            client_ca: None,
-
-            resumption: Some(onetdns_tls::ServerResumption::secure_default()),
-            key_exchange: Default::default(),
-        });
-        (scfg, trust)
-    }
-
-    /// Counts connections.
+    /// Answers with `ip`; with `one_shot`, once per connection and then nothing more. Also returns
+    /// the number of connections made.
     fn doq_server_ex(
         ip: Ipv4Addr,
         one_shot: bool,
         name: &str,
     ) -> (SocketAddr, Arc<TrustStore>, Arc<AtomicUsize>) {
-        let (scfg, trust) = doq_server_config(name);
-
-        let sock = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
-        let addr = sock.local_addr().unwrap();
-        sock.set_read_timeout(Some(Duration::from_millis(200)))
-            .unwrap();
-        let peers = Arc::new(AtomicUsize::new(0));
-        let peers_ret = peers.clone();
-        thread::spawn(move || {
-            let mut conns: HashMap<SocketAddr, Connection> = HashMap::new();
-            let mut spent: HashSet<SocketAddr> = HashSet::new();
-            let base_tp = TransportParams::server_defaults();
-            let mut buf = [0u8; onetdns_quic::MAX_RECV_UDP_PAYLOAD as usize];
-            loop {
-                let (n, peer) = match sock.recv_from(&mut buf) {
-                    Ok(x) => x,
-                    Err(_) => continue,
-                };
-                if one_shot && spent.contains(&peer) {
-                    continue;
-                }
-                let conn = conns.entry(peer).or_insert_with(|| {
-                    peers.fetch_add(1, Ordering::Relaxed);
-                    Connection::new_server(scfg.clone(), random_cid(), base_tp.clone())
-                });
-                if conn.recv_datagram(&buf[..n]).is_err() {
-                    conns.remove(&peer);
-                    continue;
-                }
-                for (sid, q) in conn.take_stream_requests() {
-                    if let Ok(req) = Message::parse(&q) {
-                        let mut m = Message::default();
-                        m.header.id = req.header.id;
-                        m.header.response = true;
-                        m.header.recursion_available = true;
-                        m.questions = req.questions.clone();
-                        if let Some(qq) = req.questions.first() {
-                            m.answers
-                                .push(Record::new(qq.name.clone(), 60, RData::A(ip)));
-                        }
-                        conn.send_dns_message(sid, &m.try_encode().unwrap())
-                            .unwrap();
-                        if one_shot {
-                            spent.insert(peer);
-                        }
-                    }
-                }
-                while let Some(dg) = conn.next_datagram() {
-                    let _ = sock.send_to(&dg, peer);
-                }
+        let upstream = quic_upstream(b"doq", name, move |query, _| {
+            let answer = answer_for(query, ip);
+            if one_shot {
+                Act::AnswerAndVanish(answer)
+            } else {
+                Act::Answer(answer)
             }
         });
-        (addr, trust, peers_ret)
+        (upstream.addr, upstream.trust, upstream.connections)
     }
 
     fn q(id: u16, name: &str) -> Message {
@@ -643,49 +573,8 @@ mod tests {
         Arc<TrustStore>,
         std::sync::mpsc::Receiver<onetdns_quic::PeerClose>,
     ) {
-        let (scfg, trust) = doq_server_config(name);
-        let sock = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
-        let addr = sock.local_addr().unwrap();
-        sock.set_read_timeout(Some(Duration::from_millis(200)))
-            .unwrap();
-        let (closes, reported) = std::sync::mpsc::channel();
-        thread::spawn(move || {
-            let mut conns: HashMap<SocketAddr, Connection> = HashMap::new();
-            let mut buf = [0u8; onetdns_quic::MAX_RECV_UDP_PAYLOAD as usize];
-            loop {
-                let Ok((n, peer)) = sock.recv_from(&mut buf) else {
-                    continue;
-                };
-                let conn = conns.entry(peer).or_insert_with(|| {
-                    Connection::new_server(
-                        scfg.clone(),
-                        random_cid(),
-                        TransportParams::server_defaults(),
-                    )
-                });
-                let received = conn.recv_datagram(&buf[..n]);
-                if let Some(close) = conn.peer_close().cloned() {
-                    conns.remove(&peer);
-                    if closes.send(close).is_err() {
-                        return;
-                    }
-                    continue;
-                }
-                if received.is_err() {
-                    conns.remove(&peer);
-                    continue;
-                }
-                for (sid, query) in conn.take_stream_requests() {
-                    if let Ok(req) = Message::parse(&query) {
-                        let _ = conn.send_dns_message(sid, &answer(&req).try_encode().unwrap());
-                    }
-                }
-                while let Some(dg) = conn.next_datagram() {
-                    let _ = sock.send_to(&dg, peer);
-                }
-            }
-        });
-        (addr, trust, reported)
+        let upstream = quic_upstream(b"doq", name, move |query, _| Act::Answer(answer(query)));
+        (upstream.addr, upstream.trust, upstream.closes)
     }
 
     #[test]
@@ -736,15 +625,10 @@ mod tests {
     fn doq_unsendable_query_closes_with_internal_error() {
         let (addr, trust, closes) = doq_close_recorder("dns.test", answer_in_kind);
         let deadline = Instant::now() + Duration::from_secs(5);
-        let mut conn = connect(
-            addr,
-            "dns.test",
-            deadline,
-            &trust,
-            KeyExchangePolicy::PreferHybrid,
-        )
-        .expect("업스트림에 연결하지 못했습니다");
-        crate::quicdrive::fill_send_buffer(&mut conn.conn);
+        let scope = crate::trust::tls_cache_scope(&trust);
+        let mut conn = connect(addr, "dns.test", deadline, &trust, scope)
+            .expect("업스트림에 연결하지 못했습니다");
+        crate::quicdrive::fill_send_buffer(conn.client.conn_mut());
         let request = q(1, "stuck.test");
         let wire = request.try_encode().unwrap();
         let result = roundtrip(&mut conn, &wire, &request, deadline);
@@ -841,7 +725,13 @@ mod tests {
         let r1 = fwd.resolve(&q(0x1001, "first.test")).unwrap();
         assert_eq!(r1.answers.len(), 1);
         assert!(
-            crate::quicdrive::cached_session(addr, "dns.test", b"doq", trust.as_ref()).is_some(),
+            crate::quicdrive::cached_session(
+                addr,
+                "dns.test",
+                b"doq",
+                crate::trust::tls_cache_scope(&trust)
+            )
+            .is_some(),
             "첫 연결에서 세션 티켓이 캐시되어야"
         );
 

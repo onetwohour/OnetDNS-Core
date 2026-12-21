@@ -102,13 +102,13 @@ fn malformed_request_receives_immediate_bad_request_response() {
     let (mut client, mut server) = h3_pair();
     pump_h3(&mut client, &mut server);
 
-    client
-        .conn_mut()
-        .send_stream(0, &request_without_path(), true)
-        .unwrap();
+    let stream = client.send_raw_request(&request_without_path()).unwrap();
     pump_h3(&mut client, &mut server);
 
-    assert_eq!(client.take_responses(), vec![(0, H3Response::NotDns(400))]);
+    assert_eq!(
+        client.take_responses(),
+        vec![(stream, H3Response::NotDns(400))]
+    );
     assert!(!server.is_closed());
 }
 

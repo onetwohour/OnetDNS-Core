@@ -104,15 +104,22 @@ fn reactor_lane_caps_pending_clients() {
 }
 
 #[test]
-/// The lane keeps on one thread only exchanges it can drive: recursion, and forwarding over plain
-/// DNS. Split resolution picks its resolver by name, which the lane does not.
+/// The lane keeps on one thread only exchanges it can drive: recursion, and forwarding in plain DNS
+/// or over QUIC. Split resolution picks its resolver by name, which the lane does not.
 fn the_lane_takes_a_resolver_only_where_it_can_drive_it() {
     use onetdns_config::BackendKind;
     use onetdns_forward::Upstream;
 
     let local = |port| std::net::SocketAddr::from(([127, 0, 0, 1], port));
     let plain = Arc::new(Forwarder::new(vec![local(5399)], Duration::from_secs(1)));
-    let encrypted = Arc::new(Forwarder::with_upstreams(
+    let quic = Arc::new(Forwarder::with_upstreams(
+        vec![
+            Upstream::doq(local(853), "dns.test"),
+            Upstream::doh3(local(443), "dns.test", "/dns-query"),
+        ],
+        Duration::from_secs(1),
+    ));
+    let over_tcp = Arc::new(Forwarder::with_upstreams(
         vec![
             Upstream::udp(local(5399)),
             Upstream::dot(local(853), "dns.test"),
@@ -130,12 +137,16 @@ fn the_lane_takes_a_resolver_only_where_it_can_drive_it() {
         of(BackendKind::Forward, &plain),
         Some(LaneResolver::Forward(forwarder)) if Arc::ptr_eq(&forwarder, &plain)
     ));
+    assert!(matches!(
+        of(BackendKind::Forward, &quic),
+        Some(LaneResolver::Forward(forwarder)) if Arc::ptr_eq(&forwarder, &quic)
+    ));
     assert!(
-        of(BackendKind::Forward, &encrypted).is_none(),
-        "암호화 업스트림이 섞인 포워더는 레인이 몰 수 없다"
+        of(BackendKind::Forward, &over_tcp).is_none(),
+        "TCP 위 TLS 업스트림이 섞인 포워더는 레인이 몰 수 없다"
     );
     assert!(matches!(
-        of(BackendKind::Recurse, &encrypted),
+        of(BackendKind::Recurse, &over_tcp),
         Some(LaneResolver::Recurse(_))
     ));
     assert!(of(BackendKind::Split, &plain).is_none());

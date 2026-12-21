@@ -9,6 +9,20 @@ use crate::params::TransportParams;
 use crate::varint;
 
 #[test]
+fn a_request_goes_out_with_transaction_id_0() {
+    let (mut client, mut server) = h3_pair();
+    pump_h3(&mut client, &mut server);
+    let stream = client
+        .send_request("dns.example", "/dns-query", b"\x12\x34 query")
+        .unwrap();
+    pump_h3(&mut client, &mut server);
+    assert_eq!(
+        server.take_requests(),
+        vec![(stream, b"\x00\x00 query".to_vec())]
+    );
+}
+
+#[test]
 /// A 404 only means that request failed; closing the connection would lose its other requests.
 fn answer_without_a_dns_message_keeps_the_connection() {
     let (mut client, mut server) = h3_pair();
@@ -182,10 +196,13 @@ fn queued_responses_count_toward_in_progress_client_buffer_limit() {
     let (mut client, mut server) = h3_pair();
     pump_h3(&mut client, &mut server);
     let stream_id = client
-        .send_request("dns.example", "/dns-query", b"query")
+        .send_request("dns.example", "/dns-query", b"\x00\x00 query")
         .unwrap();
     pump_h3(&mut client, &mut server);
-    assert_eq!(server.take_requests(), vec![(stream_id, b"query".to_vec())]);
+    assert_eq!(
+        server.take_requests(),
+        vec![(stream_id, b"\x00\x00 query".to_vec())]
+    );
     client.ready.push((
         100,
         H3Response::Dns(vec![0; MAX_H3_CONNECTION_BUFFER - 512]),
@@ -225,6 +242,37 @@ fn reset_response_stream_leaves_its_request_unanswered() {
         client.take_responses(),
         vec![(reset, H3Response::Unanswered)]
     );
+    assert!(!client.is_closed() && !server.is_closed());
+}
+
+#[test]
+/// The server learns it need not answer, and a response already on its way is dropped. Nothing is
+/// kept for the request meanwhile: a server that never ends its streams would grow it per query.
+fn a_cancelled_request_asks_the_server_to_stop_and_gives_no_result() {
+    let (mut client, mut server) = h3_pair();
+    pump_h3(&mut client, &mut server);
+    let unanswered = client
+        .send_request("dns.example", "/dns-query", b"\x00\x00 unanswered")
+        .unwrap();
+    let late = client
+        .send_request("dns.example", "/dns-query", b"\x00\x00 late")
+        .unwrap();
+    pump_h3(&mut client, &mut server);
+    assert_eq!(server.take_requests().len(), 2);
+
+    server.send_response(late, b"\x00\x00 answer", 0).unwrap();
+    client.cancel(unanswered);
+    client.cancel(late);
+    assert!(client.resp.is_empty(), "취소한 요청의 상태가 남았습니다");
+    pump_h3(&mut client, &mut server);
+    assert!(
+        server
+            .send_response(unanswered, b"\x00\x00 answer", 0)
+            .is_err(),
+        "서버가 취소를 받지 못했습니다"
+    );
+    pump_h3(&mut client, &mut server);
+    assert_eq!(client.take_responses(), []);
     assert!(!client.is_closed() && !server.is_closed());
 }
 
@@ -397,7 +445,8 @@ fn one_byte_initial_stream_window_progresses_large_h3_request() {
     let (mut client, mut server) = h3_pair_with_server_tp(None, None, server_tp);
     pump_h3(&mut client, &mut server);
 
-    let dns = vec![0x5a; 4096];
+    let mut dns = vec![0x5a; 4096];
+    dns[..2].fill(0);
     let stream_id = client
         .send_request("dns.example", "/dns-query", &dns)
         .unwrap();

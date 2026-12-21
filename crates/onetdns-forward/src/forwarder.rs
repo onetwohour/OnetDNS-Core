@@ -50,8 +50,10 @@ pub struct Forwarder {
     /// None uses the system store.
     trust: Option<Arc<TrustStore>>,
     stats: Arc<Vec<UpstreamStat>>,
-    /// Every upstream is asked in plain DNS straight at its address, over UDP or TCP.
-    plain: bool,
+    /// The reactor can ask every upstream: each straight at its address, in plain DNS or over QUIC.
+    reactor: bool,
+    /// Some upstream is asked over QUIC.
+    quic: bool,
 }
 
 impl Forwarder {
@@ -66,12 +68,15 @@ impl Forwarder {
                 .map(|_| UpstreamStat::default())
                 .collect::<Vec<_>>(),
         );
+        let quic =
+            |up: &Upstream| matches!(up.transport, Transport::Doq { .. } | Transport::Doh3 { .. });
         Self {
             labels: upstreams.iter().map(|up| up.label().into()).collect(),
-            plain: upstreams.iter().all(|up| {
+            reactor: upstreams.iter().all(|up| {
                 matches!(up.endpoint, Endpoint::Direct(_))
-                    && matches!(up.transport, Transport::Udp | Transport::Tcp)
+                    && (matches!(up.transport, Transport::Udp | Transport::Tcp) || quic(up))
             }),
+            quic: upstreams.iter().any(quic),
             upstreams,
             timeout,
             strategy: Strategy::Sequential,
@@ -116,10 +121,11 @@ impl Forwarder {
         &self.labels[upstream]
     }
 
-    /// Whether every upstream is asked in plain DNS straight at its address, the only way the
-    /// reactor asks.
-    pub fn plain_dns_only(&self) -> bool {
-        self.plain
+    /// Whether the event-driven reactor can ask every upstream now: each straight at its address,
+    /// in plain DNS or over QUIC, and no QUIC connection needs its certificate checked for
+    /// revocation, a check that may wait on the network.
+    pub fn reactor_can_ask(&self) -> bool {
+        self.reactor && !(self.quic && crate::trust::checks_revocation())
     }
 
     /// Upstreams asked at once: under Parallel all of them or `parallel_limit`, otherwise one.
@@ -134,7 +140,12 @@ impl Forwarder {
     }
 
     fn trust(&self) -> Arc<TrustStore> {
-        self.trust.clone().unwrap_or_else(system_trust)
+        self.trust.clone().unwrap_or_else(|| system_trust().clone())
+    }
+
+    /// Borrowed, so a caller per query does not write the shared count.
+    pub(crate) fn trust_store(&self) -> &TrustStore {
+        self.trust.as_deref().unwrap_or_else(|| system_trust())
     }
 
     /// Picks a fresh outgoing transaction ID and restores the original on the response: reusing the
@@ -168,10 +179,10 @@ impl Forwarder {
         query: &UpstreamQuery,
         mut walk: Walk,
     ) -> Result<(Message, usize), ForwardError> {
-        let trust = self.trust();
+        let trust = self.trust_store();
         while let Some((positions, timeout)) = walk.take(1, 1) {
             let upstream = walk.upstream(positions.start);
-            if let Some(answer) = self.ask(&mut walk, upstream, request, query, timeout, &trust) {
+            if let Some(answer) = self.ask(&mut walk, upstream, request, query, timeout, trust) {
                 return Ok((answer, upstream));
             }
         }

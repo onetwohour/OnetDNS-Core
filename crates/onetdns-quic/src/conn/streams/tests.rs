@@ -625,6 +625,27 @@ fn stop_sending_skips_streams_that_already_ended() {
 }
 
 #[test]
+/// Data on a stream past the limit waits for MAX_STREAMS, but STOP_SENDING would go out at once
+/// and name a stream the peer has not allowed.
+fn stop_sending_skips_our_streams_past_the_peer_limit() {
+    let (mut client, _server) = established_doq_pair();
+    client.peer_max_streams_bidi = 1;
+    for id in [0, 4] {
+        client.send_stream(id, b"query", true).unwrap();
+        client.stop_sending(id, 0x3);
+    }
+    let stopped: Vec<u64> = client
+        .out_frames_app
+        .iter()
+        .filter_map(|frame| match frame {
+            Frame::StopSending { id, .. } => Some(*id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(stopped, [0]);
+}
+
+#[test]
 /// These frames can also open a peer's bidirectional stream. STOP_SENDING is answered with
 /// RESET_STREAM.
 fn send_side_frames_follow_stream_direction_and_limits() {

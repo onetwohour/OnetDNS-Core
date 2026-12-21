@@ -9,22 +9,24 @@ use std::time::{Duration, Instant};
 use onetdns_core::BoundedMap;
 use onetdns_proto::Message;
 use onetdns_quic::{H3Client, H3Error, H3Response};
-use onetdns_tls::{KeyExchangePolicy, TrustStore};
+use onetdns_tls::TrustStore;
 
 use crate::quicdrive::{
     check_peer_revocation, flush_out, harvest_sessions, new_client_connection, pump_handshake,
-    recv_once, silence_limit_ms, QuicSocket,
+    read_answer, recv_once, silence_limit_ms, QuicSocket,
 };
-use crate::{validate_response, ForwardError};
+use crate::trust::TlsCacheScope;
+use crate::ForwardError;
 
+/// One query at a time.
 struct Doh3Conn {
     sock: QuicSocket,
     h3: H3Client,
 
-    /// Too old connections are dropped.
+    /// The zero of the connection's clock.
     created: Instant,
     server_name: String,
-    /// Checked once per connection.
+    /// Checked once per connection; from the start when the policy it was made under checks none.
     revocation_checked: bool,
 }
 
@@ -44,7 +46,7 @@ impl Drop for Doh3Conn {
 
 thread_local! {
     /// Keyed by address, server name, path, and security policy.
-    static POOL: RefCell<BoundedMap<(SocketAddr, String, String, crate::trust::TlsCacheScope), Doh3Conn>> =
+    static POOL: RefCell<BoundedMap<(SocketAddr, String, String, TlsCacheScope), Doh3Conn>> =
         RefCell::new(BoundedMap::new(MAX_POOLED_CONNECTIONS));
 }
 
@@ -67,17 +69,13 @@ pub(crate) fn exchange(
 ) -> Result<Message, ForwardError> {
     let deadline = crate::deadline::deadline_after(timeout);
     POOL.with(|pool| {
-        let key = (
-            addr,
-            server_name.to_string(),
-            path.to_string(),
-            crate::trust::tls_cache_scope(trust),
-        );
+        let scope = crate::trust::tls_cache_scope(trust);
+        let key = (addr, server_name.to_string(), path.to_string(), scope);
 
         for attempt in 0..2 {
             let reused = { pool.borrow().contains_key(&key) };
             if !reused {
-                let c = connect(addr, server_name, deadline, trust, key.3.key_exchange())?;
+                let c = connect(addr, server_name, deadline, trust, scope)?;
                 pool.borrow_mut().put(key.clone(), c);
             }
             let res = {
@@ -85,7 +83,7 @@ pub(crate) fn exchange(
                 let conn = p.get_mut(&key).expect("Just inserted");
                 let r = roundtrip(conn, server_name, path, wire, request, deadline);
                 if r.is_ok() {
-                    harvest_sessions(conn.h3.conn_mut(), addr, server_name, b"h3", trust);
+                    harvest_sessions(conn.h3.conn_mut(), addr, server_name, b"h3", scope);
                 }
                 r
             };
@@ -118,7 +116,7 @@ fn connect(
     server_name: &str,
     deadline: Instant,
     trust: &TrustStore,
-    key_exchange: KeyExchangePolicy,
+    scope: TlsCacheScope,
 ) -> Result<Doh3Conn, ForwardError> {
     let timeout = deadline
         .checked_duration_since(Instant::now())
@@ -126,13 +124,13 @@ fn connect(
         .ok_or(ForwardError::Timeout)?;
     let created = Instant::now();
     let (sock, conn) =
-        new_client_connection(addr, server_name, b"h3", timeout, trust, key_exchange)?;
+        new_client_connection(addr, server_name, b"h3", Some(timeout), trust, scope)?;
     let mut c = Doh3Conn {
         sock,
         h3: H3Client::new(conn),
         created,
         server_name: server_name.to_string(),
-        revocation_checked: false,
+        revocation_checked: !scope.checks_revocation(),
     };
     if !c.h3.can_send_early() {
         pump_handshake(&c.sock, &mut c.h3, created, deadline).inspect_err(|error| {
@@ -156,10 +154,6 @@ fn roundtrip(
         return Err(ForwardError::BadResponse);
     }
 
-    let mut q = wire.to_vec();
-    q[0] = 0;
-    q[1] = 0;
-
     c.h3.set_now(c.created.elapsed().as_millis() as u64);
     c.h3.on_timeout(c.created.elapsed().as_millis() as u64);
     if c.h3.is_closed() {
@@ -175,7 +169,7 @@ fn roundtrip(
     check_peer_revocation(c.h3.conn_mut(), &c.server_name, &mut c.revocation_checked)?;
 
     c.h3.set_now(c.created.elapsed().as_millis() as u64);
-    let sid = match c.h3.send_request(authority, path, &q) {
+    let sid = match c.h3.send_request(authority, path, wire) {
         Ok(sid) => sid,
         Err(error) => {
             c.h3.close(H3Error::Internal);
@@ -213,9 +207,7 @@ fn roundtrip(
             // violation like an unparsable DNS body and closes the connection; other statuses fail
             // only this query.
             let resp = match response {
-                H3Response::Dns(body) => Message::parse(&body)
-                    .map_err(|_| ForwardError::BadResponse)
-                    .and_then(|resp| validate_response(request, &resp, Some(0)).map(|()| resp)),
+                H3Response::Dns(body) => read_answer(&body, request),
                 H3Response::NotDns(200) => Err(ForwardError::BadResponse),
                 H3Response::NotDns(status) => {
                     return Ok(Err(ForwardError::Io(format!(
@@ -244,16 +236,16 @@ mod tests {
     use std::sync::Arc;
     use std::thread;
 
-    use std::collections::HashSet;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use onetdns_proto::{Name, RData, Record, RecordType};
+    use onetdns_proto::{Name, RData, RecordType};
     use onetdns_quic::params::TransportParams;
     use onetdns_quic::{Connection, H3Connection};
-    use onetdns_tls::{signer_from_pkcs8_der, ServerConfig};
 
     use crate::forwarder::Forwarder;
     use crate::quicdrive::random_cid;
+    use crate::testing::answer_for;
+    use crate::testing::quic::{quic_server_config, quic_upstream, send_goaway, Act};
     use crate::upstream::Upstream;
 
     /// Upstream with a self-signed certificate.
@@ -262,86 +254,21 @@ mod tests {
         (addr, trust)
     }
 
-    /// DoH3 server config with a self-signed dns.test certificate, and a trust store that trusts
-    /// only it.
-    fn doh3_server_config() -> (Arc<ServerConfig>, Arc<TrustStore>) {
-        let ck = rcgen::generate_simple_self_signed(vec!["dns.test".to_string()]).unwrap();
-        let cert_der = ck.cert.der().to_vec();
-        let key_der = ck.key_pair.serialize_der();
-        let trust = Arc::new(TrustStore::from_ders([cert_der.as_slice()]));
-        let (scheme, sign) = signer_from_pkcs8_der(&key_der).unwrap();
-        let scfg = Arc::new(ServerConfig {
-            cert_chain: vec![cert_der],
-            sign_scheme: scheme,
-            sign,
-            alpn: vec![b"h3".to_vec()],
-            client_ca: None,
-            resumption: None,
-            key_exchange: Default::default(),
-        });
-        (scfg, trust)
-    }
-
-    /// Counts connections.
+    /// Answers with `ip`; with `one_shot`, once per connection and then nothing more. Also returns
+    /// the number of connections made.
     fn doh3_server_ex(
         ip: Ipv4Addr,
         one_shot: bool,
     ) -> (SocketAddr, Arc<TrustStore>, Arc<AtomicUsize>) {
-        let (scfg, trust) = doh3_server_config();
-        let sock = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
-        let addr = sock.local_addr().unwrap();
-        sock.set_read_timeout(Some(Duration::from_millis(200)))
-            .unwrap();
-        let peers = Arc::new(AtomicUsize::new(0));
-        let peers_ret = peers.clone();
-        thread::spawn(move || {
-            let mut conns: HashMap<SocketAddr, H3Connection> = HashMap::new();
-            let mut spent: HashSet<SocketAddr> = HashSet::new();
-            let base_tp = TransportParams::server_defaults();
-            let mut buf = [0u8; onetdns_quic::MAX_RECV_UDP_PAYLOAD as usize];
-            loop {
-                let (n, peer) = match sock.recv_from(&mut buf) {
-                    Ok(x) => x,
-                    Err(_) => continue,
-                };
-                if one_shot && spent.contains(&peer) {
-                    continue;
-                }
-                let h3c = conns.entry(peer).or_insert_with(|| {
-                    peers.fetch_add(1, Ordering::Relaxed);
-                    H3Connection::new(Connection::new_server(
-                        scfg.clone(),
-                        random_cid(),
-                        base_tp.clone(),
-                    ))
-                });
-                if h3c.recv_datagram(&buf[..n]).is_err() {
-                    conns.remove(&peer);
-                    continue;
-                }
-                for (sid, qbytes) in h3c.take_requests() {
-                    if let Ok(req) = Message::parse(&qbytes) {
-                        let mut m = Message::default();
-                        m.header.id = req.header.id;
-                        m.header.response = true;
-                        m.header.recursion_available = true;
-                        m.questions = req.questions.clone();
-                        if let Some(qq) = req.questions.first() {
-                            m.answers
-                                .push(Record::new(qq.name.clone(), 60, RData::A(ip)));
-                        }
-                        h3c.send_response(sid, &m.try_encode().unwrap(), 0).unwrap();
-                        if one_shot {
-                            spent.insert(peer);
-                        }
-                    }
-                }
-                while let Some(dg) = h3c.next_datagram() {
-                    let _ = sock.send_to(&dg, peer);
-                }
+        let upstream = quic_upstream(b"h3", "dns.test", move |query, _| {
+            let answer = answer_for(query, ip);
+            if one_shot {
+                Act::AnswerAndVanish(answer)
+            } else {
+                Act::Answer(answer)
             }
         });
-        (addr, trust, peers_ret)
+        (upstream.addr, upstream.trust, upstream.connections)
     }
 
     fn q(id: u16, name: &str) -> Message {
@@ -374,10 +301,10 @@ mod tests {
         Arc<TrustStore>,
         std::sync::mpsc::Receiver<onetdns_quic::PeerClose>,
     ) {
-        let (addr, trust, _peers, closes) = doh3_close_recorder_with(move |h3c, sid, req| {
-            let _ = h3c.send_response(sid, &answer(req).try_encode().unwrap(), 0);
+        let upstream = quic_upstream(b"h3", "dns.test", move |query, _| {
+            Act::Answer(answer(query))
         });
-        (addr, trust, closes)
+        (upstream.addr, upstream.trust, upstream.closes)
     }
 
     const DATA_FRAME: u64 = 0x00;
@@ -407,7 +334,7 @@ mod tests {
         Arc<AtomicUsize>,
         std::sync::mpsc::Receiver<onetdns_quic::PeerClose>,
     ) {
-        let (scfg, trust) = doh3_server_config();
+        let (scfg, trust) = quic_server_config(b"h3", "dns.test");
         let sock = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
         let addr = sock.local_addr().unwrap();
         sock.set_read_timeout(Some(Duration::from_millis(200)))
@@ -455,22 +382,6 @@ mod tests {
         (addr, trust, peers_ret, reported)
     }
 
-    /// The first unidirectional stream this server implementation opens: the HTTP/3 control stream.
-    const SERVER_CONTROL_STREAM: u64 = 3;
-    const GOAWAY_FRAME: u64 = 0x07;
-
-    /// This server implementation never sends GOAWAY itself, so it is written to the control stream
-    /// directly.
-    fn send_goaway(h3c: &mut H3Connection, first_unprocessed: u64) {
-        let mut payload = Vec::new();
-        onetdns_quic::varint::write(&mut payload, first_unprocessed);
-        let mut frame = Vec::new();
-        onetdns_quic::h3::encode_frame(&mut frame, GOAWAY_FRAME, &payload);
-        h3c.conn_mut()
-            .send_stream(SERVER_CONTROL_STREAM, &frame, false)
-            .unwrap();
-    }
-
     /// Upstream that sends GOAWAY while answering. With `refuse_later`, it answers only the first
     /// query on a connection; later queries get no answer but a GOAWAY saying processing stops at
     /// that stream, resent whenever the socket is quiet to keep the connection alive. Without it,
@@ -484,7 +395,7 @@ mod tests {
         Arc<AtomicUsize>,
         std::sync::mpsc::Receiver<onetdns_quic::PeerClose>,
     ) {
-        let (scfg, trust) = doh3_server_config();
+        let (scfg, trust) = quic_server_config(b"h3", "dns.test");
         let sock = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
         let addr = sock.local_addr().unwrap();
         sock.set_read_timeout(Some(Duration::from_millis(100)))
@@ -614,14 +525,9 @@ mod tests {
     fn doh3_unsendable_request_closes_with_internal_error() {
         let (addr, trust, closes) = doh3_close_recorder(answer_in_kind);
         let deadline = Instant::now() + Duration::from_secs(5);
-        let mut conn = connect(
-            addr,
-            "dns.test",
-            deadline,
-            &trust,
-            KeyExchangePolicy::PreferHybrid,
-        )
-        .expect("업스트림에 연결하지 못했습니다");
+        let scope = crate::trust::tls_cache_scope(&trust);
+        let mut conn = connect(addr, "dns.test", deadline, &trust, scope)
+            .expect("업스트림에 연결하지 못했습니다");
         crate::quicdrive::fill_send_buffer(conn.h3.conn_mut());
         let request = q(1, "stuck.test");
         let wire = request.try_encode().unwrap();

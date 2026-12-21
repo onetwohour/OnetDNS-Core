@@ -487,7 +487,14 @@ fn connect_doq(
     let created = Instant::now();
     let server_name = cfg.server_name.clone();
     let (sock, conn) = crate::quicdrive::open_client_connection(endpoint, bind, cfg, None)?;
-    Ok(Box::new(DoqConn::new(sock, conn, created, server_name)))
+    // No certificate is verified, so there is none to check for revocation.
+    Ok(Box::new(DoqConn::new(
+        sock,
+        conn,
+        created,
+        &server_name,
+        false,
+    )))
 }
 
 /// Records the outcome for `route` and the next probe. A kept connection that fails is taken as

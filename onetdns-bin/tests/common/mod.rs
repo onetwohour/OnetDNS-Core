@@ -94,9 +94,26 @@ pub fn is_test_module_file(path: &Path) -> bool {
             return false;
         };
         text.match_indices(&declaration).any(|(at, _)| {
-            text[..at].trim_end().ends_with("#[cfg(test)]") || is_test_module_file(parent)
+            without_visibility(text[..at].trim_end())
+                .trim_end()
+                .ends_with("#[cfg(test)]")
+                || is_test_module_file(parent)
         })
     })
+}
+
+/// `before` without a trailing `pub`, `pub(crate)`, `pub(super)` or `pub(in path)`.
+fn without_visibility(before: &str) -> &str {
+    let Some(at) = before.rfind("pub") else {
+        return before;
+    };
+    let (head, tail) = (&before[..at], &before[at + 3..]);
+    let restricted = tail.starts_with('(') && tail.ends_with(')') && !tail.contains('\n');
+    if (tail.is_empty() || restricted) && (head.is_empty() || head.ends_with(char::is_whitespace)) {
+        head
+    } else {
+        before
+    }
 }
 
 pub fn production_files(bases: &[&str]) -> Vec<PathBuf> {

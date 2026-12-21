@@ -1,39 +1,40 @@
 use std::collections::HashMap;
-use std::net::{Ipv6Addr, SocketAddr, UdpSocket};
+use std::net::{SocketAddr, UdpSocket};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use onetdns_core::udp::RecvWait;
+use onetdns_proto::Message;
 use onetdns_quic::params::TransportParams;
-use onetdns_quic::{Connection, QuicError};
-use onetdns_tls::{ClientConfig, KeyExchangePolicy, TlsSession, TrustStore};
+use onetdns_quic::{Connection, DoqClient, H3Client, QuicError};
+use onetdns_tls::{ClientConfig, TlsSession, TrustStore};
 
-use crate::{io_err, ForwardError};
+use crate::connect::outgoing_bind;
+use crate::trust::TlsCacheScope;
+use crate::{io_err, validate_response, ForwardError};
 
 const POLL: Duration = Duration::from_millis(200);
+
+/// Datagrams read from a non-blocking socket per call, so a flood cannot hold the caller; poll
+/// reports the socket again while more wait.
+pub(crate) const READS_PER_PUMP: usize = 64;
 
 /// Session tickets kept for resumption.
 const MAX_CACHED_SESSIONS: usize = 256;
 
 /// Keyed by address, server name, ALPN, and security policy; shared across workers.
-static SESSIONS: Mutex<
-    Option<HashMap<(SocketAddr, String, Vec<u8>, crate::trust::TlsCacheScope), TlsSession>>,
-> = Mutex::new(None);
+static SESSIONS: Mutex<Option<HashMap<(SocketAddr, String, Vec<u8>, TlsCacheScope), TlsSession>>> =
+    Mutex::new(None);
 
 pub(crate) fn cached_session(
     addr: SocketAddr,
     server_name: &str,
     alpn: &[u8],
-    trust: &TrustStore,
+    scope: TlsCacheScope,
 ) -> Option<TlsSession> {
     let mut guard = SESSIONS.lock().ok()?;
     let map = guard.as_mut()?;
-    let key = (
-        addr,
-        server_name.to_string(),
-        alpn.to_vec(),
-        crate::trust::tls_cache_scope(trust),
-    );
+    let key = (addr, server_name.to_string(), alpn.to_vec(), scope);
     let now_ms = onetdns_core::unix_now_ms();
     if map.get(&key).is_some_and(|s| !s.is_fresh(now_ms)) {
         map.remove(&key);
@@ -44,8 +45,8 @@ pub(crate) fn cached_session(
 
 /// Evicts the oldest past the limit.
 fn cache_session(
-    map: &mut HashMap<(SocketAddr, String, Vec<u8>, crate::trust::TlsCacheScope), TlsSession>,
-    key: (SocketAddr, String, Vec<u8>, crate::trust::TlsCacheScope),
+    map: &mut HashMap<(SocketAddr, String, Vec<u8>, TlsCacheScope), TlsSession>,
+    key: (SocketAddr, String, Vec<u8>, TlsCacheScope),
     session: TlsSession,
     now_ms: u64,
 ) {
@@ -62,12 +63,14 @@ fn cache_session(
     map.insert(key, session);
 }
 
+/// Filed under `scope`, the policy the connection was made under: a resumed connection presents no
+/// certificate, so a ticket from one made under another policy would skip that policy's checks.
 pub(crate) fn harvest_sessions(
     conn: &mut Connection,
     addr: SocketAddr,
     server_name: &str,
     alpn: &[u8],
-    trust: &TrustStore,
+    scope: TlsCacheScope,
 ) {
     let new = conn.take_new_sessions();
     if new.is_empty() {
@@ -78,12 +81,7 @@ pub(crate) fn harvest_sessions(
         if let Some(last) = new.into_iter().last() {
             cache_session(
                 map,
-                (
-                    addr,
-                    server_name.to_string(),
-                    alpn.to_vec(),
-                    crate::trust::tls_cache_scope(trust),
-                ),
+                (addr, server_name.to_string(), alpn.to_vec(), scope),
                 last,
                 onetdns_core::unix_now_ms(),
             );
@@ -92,75 +90,44 @@ pub(crate) fn harvest_sessions(
 }
 
 /// Drives a QUIC state machine built without sockets. onetdns-quic is sans-IO and cannot send or
-/// receive datagrams itself; this trait connects it to a real socket, implemented by DoQ
-/// connections and the DoH3 client.
+/// receive datagrams itself; this trait connects its DoQ and DoH3 clients to a real socket.
 pub(crate) trait QuicDriven {
+    /// Takes a datagram in, with what the protocol above QUIC does with it.
     fn recv_datagram(&mut self, dg: &[u8]) -> Result<(), QuicError>;
-    fn next_datagram(&mut self) -> Option<Vec<u8>>;
-    fn is_handshake_complete(&self) -> bool;
-    fn can_send_app(&self) -> bool;
-    fn is_closed(&self) -> bool;
-    fn close_detail(&mut self) -> Option<String>;
-
-    /// Sans-IO, so the clock comes from outside too.
-    fn set_now(&mut self, now_ms: u64);
-
-    /// Retransmission and idle close happen here.
-    fn on_timeout(&mut self, now_ms: u64);
+    fn conn(&self) -> &Connection;
+    fn conn_mut(&mut self) -> &mut Connection;
 }
 
-impl QuicDriven for Connection {
+impl QuicDriven for DoqClient {
     fn recv_datagram(&mut self, dg: &[u8]) -> Result<(), QuicError> {
-        Connection::recv_datagram(self, dg)
+        self.conn_mut().recv_datagram(dg)
     }
-    fn next_datagram(&mut self) -> Option<Vec<u8>> {
-        Connection::next_datagram(self)
+    fn conn(&self) -> &Connection {
+        DoqClient::conn(self)
     }
-    fn is_handshake_complete(&self) -> bool {
-        Connection::is_handshake_complete(self)
-    }
-    fn can_send_app(&self) -> bool {
-        Connection::can_send_app(self)
-    }
-    fn is_closed(&self) -> bool {
-        Connection::is_closed(self)
-    }
-    fn close_detail(&mut self) -> Option<String> {
-        Connection::close_detail(self)
-    }
-    fn set_now(&mut self, now_ms: u64) {
-        Connection::set_now(self, now_ms)
-    }
-    fn on_timeout(&mut self, now_ms: u64) {
-        Connection::on_timeout(self, now_ms);
+    fn conn_mut(&mut self) -> &mut Connection {
+        DoqClient::conn_mut(self)
     }
 }
 
-impl QuicDriven for onetdns_quic::H3Client {
+impl QuicDriven for H3Client {
     fn recv_datagram(&mut self, dg: &[u8]) -> Result<(), QuicError> {
-        onetdns_quic::H3Client::recv_datagram(self, dg)
+        H3Client::recv_datagram(self, dg)
     }
-    fn next_datagram(&mut self) -> Option<Vec<u8>> {
-        onetdns_quic::H3Client::next_datagram(self)
+    fn conn(&self) -> &Connection {
+        H3Client::conn(self)
     }
-    fn is_handshake_complete(&self) -> bool {
-        onetdns_quic::H3Client::is_handshake_complete(self)
+    fn conn_mut(&mut self) -> &mut Connection {
+        H3Client::conn_mut(self)
     }
-    fn can_send_app(&self) -> bool {
-        onetdns_quic::H3Client::can_send_app(self)
-    }
-    fn is_closed(&self) -> bool {
-        onetdns_quic::H3Client::is_closed(self)
-    }
-    fn close_detail(&mut self) -> Option<String> {
-        self.conn_mut().close_detail()
-    }
-    fn set_now(&mut self, now_ms: u64) {
-        self.conn_mut().set_now(now_ms)
-    }
-    fn on_timeout(&mut self, now_ms: u64) {
-        self.conn_mut().on_timeout(now_ms);
-    }
+}
+
+/// A DoQ or DoH3 answer: a DNS message that answers `request`, with the ID 0 the query went out
+/// with.
+pub(crate) fn read_answer(body: &[u8], request: &Message) -> Result<Message, ForwardError> {
+    let answer = Message::parse(body).map_err(|_| ForwardError::BadResponse)?;
+    validate_response(request, &answer, Some(0))?;
+    Ok(answer)
 }
 
 /// How long total silence lasts before giving up, as a multiple of the PTO.
@@ -187,16 +154,16 @@ pub(crate) fn client_tls_config(
     server_name: &str,
     alpn: &[u8],
     trust: &TrustStore,
-    key_exchange: KeyExchangePolicy,
+    scope: TlsCacheScope,
 ) -> ClientConfig {
     ClientConfig {
         server_name: server_name.to_string(),
         verify_name: true,
         roots: Some(trust.clone()),
         alpn: vec![alpn.to_vec()],
-        session: cached_session(addr, server_name, alpn, trust),
+        session: cached_session(addr, server_name, alpn, scope),
         enable_early_data: false,
-        key_exchange,
+        key_exchange: scope.key_exchange(),
         ..Default::default()
     }
 }
@@ -241,22 +208,18 @@ impl QuicSocket {
     }
 }
 
-/// Resumes when a session ticket exists.
+/// Made under the policy `scope` names, and resumed when that policy has a session ticket for the
+/// server.
 pub(crate) fn new_client_connection(
     addr: SocketAddr,
     server_name: &str,
     alpn: &[u8],
-    read_timeout: Duration,
+    read_timeout: Option<Duration>,
     trust: &TrustStore,
-    key_exchange: KeyExchangePolicy,
+    scope: TlsCacheScope,
 ) -> Result<(QuicSocket, Connection), ForwardError> {
-    let bind: SocketAddr = if addr.is_ipv4() {
-        ([0, 0, 0, 0], 0).into()
-    } else {
-        (Ipv6Addr::UNSPECIFIED, 0).into()
-    };
-    let cfg = client_tls_config(addr, server_name, alpn, trust, key_exchange);
-    open_client_connection(addr, bind, cfg, Some(read_timeout))
+    let cfg = client_tls_config(addr, server_name, alpn, trust, scope);
+    open_client_connection(addr, outgoing_bind(addr), cfg, read_timeout)
 }
 
 /// `read_timeout` None leaves the socket non-blocking.
@@ -314,7 +277,7 @@ pub(crate) fn check_peer_revocation(
 /// A non-blocking socket with a full send buffer drops the datagram, as the network might; loss
 /// recovery sends it again.
 pub(crate) fn flush_out<D: QuicDriven>(sock: &QuicSocket, d: &mut D) -> Result<(), ForwardError> {
-    while let Some(dg) = d.next_datagram() {
+    while let Some(dg) = d.conn_mut().next_datagram() {
         match sock.sock.send(&dg) {
             Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
@@ -349,8 +312,8 @@ pub(crate) fn feed<D: QuicDriven>(d: &mut D, datagram: &[u8]) -> Result<(), Forw
         .map_err(|error| ForwardError::Io(format!("Could not process QUIC datagram: {error}")))
 }
 
-pub(crate) fn handshake_failed<D: QuicDriven>(d: &mut D) -> ForwardError {
-    let detail = d
+pub(crate) fn handshake_failed(conn: &Connection) -> ForwardError {
+    let detail = conn
         .close_detail()
         .unwrap_or_else(|| "Closed without a reason".into());
     ForwardError::Io(format!("QUIC handshake failed: {detail}"))
@@ -365,21 +328,22 @@ pub(crate) fn pump_handshake<D: QuicDriven>(
     deadline: Instant,
 ) -> Result<(), ForwardError> {
     let mut buf = [0u8; onetdns_quic::MAX_RECV_UDP_PAYLOAD as usize];
-    d.set_now(created.elapsed().as_millis() as u64);
+    let clock = || created.elapsed().as_millis() as u64;
+    d.conn_mut().set_now(clock());
     flush_out(sock, d)?;
     while Instant::now() < deadline {
-        if d.is_closed() {
-            return Err(handshake_failed(d));
+        let conn = d.conn();
+        if conn.is_closed() {
+            return Err(handshake_failed(conn));
         }
-        if d.is_handshake_complete() && d.can_send_app() {
-            d.set_now(created.elapsed().as_millis() as u64);
+        if conn.is_handshake_complete() && conn.can_send_app() {
+            d.conn_mut().set_now(clock());
             flush_out(sock, d)?;
             return Ok(());
         }
-        d.set_now(created.elapsed().as_millis() as u64);
-        let got = recv_once(sock, d, &mut buf)?;
-        if !got {
-            d.on_timeout(created.elapsed().as_millis() as u64);
+        d.conn_mut().set_now(clock());
+        if !recv_once(sock, d, &mut buf)? {
+            d.conn_mut().on_timeout(clock());
         }
         flush_out(sock, d)?;
     }
@@ -433,7 +397,7 @@ mod tests {
                 "dns.example",
                 alpn,
                 &trust,
-                KeyExchangePolicy::PreferHybrid,
+                crate::trust::tls_cache_scope(&trust),
             );
             assert!(
                 !cfg.enable_early_data,

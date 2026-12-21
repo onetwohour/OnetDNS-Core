@@ -955,7 +955,7 @@ pub(crate) enum LaneResolver {
 
 impl LaneResolver {
     /// The resolver of a `backend` chain, if the lane can drive it: split resolution picks per name,
-    /// which the lane does not, and the lane asks upstreams only in plain DNS.
+    /// which the lane does not, and the lane forwards only where `Forwarder::reactor_can_ask` says.
     pub(crate) fn of(
         backend: onetdns_config::BackendKind,
         recursor: Option<Arc<Recursor>>,
@@ -965,7 +965,7 @@ impl LaneResolver {
         match backend {
             BackendKind::Recurse => recursor.map(LaneResolver::Recurse),
             BackendKind::Forward => forwarder
-                .filter(|forwarder| forwarder.plain_dns_only())
+                .filter(|forwarder| forwarder.reactor_can_ask())
                 .map(LaneResolver::Forward),
             BackendKind::Split => None,
         }

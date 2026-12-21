@@ -348,7 +348,9 @@ impl LaneState {
             LaneCompletion::Recurse(
                 Recursed::Answer(token, _) | Recursed::Retry(token) | Recursed::Fail(token, _),
             )
-            | LaneCompletion::Forward(Forwarded::Answer(token, ..) | Forwarded::Fail(token, _))
+            | LaneCompletion::Forward(
+                Forwarded::Answer(token, ..) | Forwarded::Retry(token) | Forwarded::Fail(token, _),
+            )
             | LaneCompletion::Chain(token, _) => *token,
         };
         let client = self.clients.remove(&token)?;
@@ -367,7 +369,8 @@ impl LaneState {
                 Settled::Answer(forwarded_answer(answer))
             }
             LaneCompletion::Chain(_, Ok(answer)) => Settled::Answer(answer),
-            LaneCompletion::Recurse(Recursed::Retry(_)) => Settled::Retry,
+            LaneCompletion::Recurse(Recursed::Retry(_))
+            | LaneCompletion::Forward(Forwarded::Retry(_)) => Settled::Retry,
             LaneCompletion::Recurse(Recursed::Fail(_, error)) => {
                 self.runtime
                     .cache

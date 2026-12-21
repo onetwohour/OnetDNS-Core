@@ -342,9 +342,10 @@ impl Connection {
     }
 
     /// The peer then resets its sending part with RESET_STREAM. Data it sent before that still
-    /// arrives, and the caller drops it. Not sent for a stream already fully received or reset.
+    /// arrives, and the caller drops it. Not sent for a stream already fully received or reset, nor
+    /// for one of ours past the peer's stream limit: the peer would take that as a limit violation.
     pub fn stop_sending(&mut self, id: u64, error_code: u64) {
-        if self.closed || self.recv_stream_closed(id) {
+        if self.closed || self.recv_stream_closed(id) || !self.peer_allows_stream(id) {
             return;
         }
         self.queue_app_frame(Frame::StopSending { id, error_code });

@@ -3,9 +3,11 @@ use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use onetdns_proto::{RData, ResponseCode};
+use onetdns_tls::TrustStore;
 
 use crate::forwarder::Strategy;
 use crate::source::{clear_response_source, take_response_source, ResponseSource};
+use crate::testing::quic::{quic_upstream, Act};
 use crate::testing::{answer_for, mock_udp, query, spawn_udp_tcp_upstream};
 use crate::upstream::Upstream;
 
@@ -43,6 +45,7 @@ fn answer(completion: &Completion) -> (Token, Option<Ipv4Addr>, usize) {
             (*token, address, *upstream)
         }
         Completion::Fail(token, error) => panic!("질의 {token} 실패: {error}"),
+        Completion::Retry(token) => panic!("질의 {token}을 동기 경로로 넘겼습니다"),
     }
 }
 
@@ -310,8 +313,390 @@ fn the_parallel_strategy_asks_its_batch_at_once() {
     assert!(started.elapsed() < Duration::from_millis(600));
 }
 
+fn quic_forwarder(
+    upstream: Upstream,
+    trust: &Arc<TrustStore>,
+    timeout: Duration,
+) -> Arc<Forwarder> {
+    Arc::new(Forwarder::with_upstreams(vec![upstream], timeout).with_trust(trust.clone()))
+}
+
+fn asks_for(query: &Message, label: &str) -> bool {
+    let name = query
+        .questions
+        .first()
+        .map(|question| question.name.to_string());
+    name.is_some_and(|name| name.starts_with(label))
+}
+
+/// Asks several queries at once. The upstream answers only once all of them have arrived, so a link
+/// that asked one at a time would get no answer, and a connection per query would show in the
+/// count. The idle link then carries one more query.
+fn queries_share_one_connection(alpn: &'static [u8], upstream_at: fn(SocketAddr) -> Upstream) {
+    const QUERIES: usize = 8;
+    let address = Ipv4Addr::new(10, 0, 1, 1);
+    let upstream = quic_upstream(alpn, "dns.test", move |query, arrival| {
+        if arrival.queries < QUERIES {
+            Act::Hold
+        } else {
+            Act::Answer(answer_for(query, address))
+        }
+    });
+    let forwarder = quic_forwarder(
+        upstream_at(upstream.addr),
+        &upstream.trust,
+        Duration::from_secs(2),
+    );
+    let mut reactor = ForwardReactor::default();
+    let now = Instant::now();
+    for token in 0..QUERIES as Token {
+        let request = query(&format!("q{token}.quic.test"));
+        assert!(matches!(
+            reactor.submit(&forwarder, &request, token, now),
+            Submit::Accepted
+        ));
+    }
+    let done = run(&mut reactor, QUERIES, Duration::from_secs(3));
+    let mut tokens: Vec<Token> = done.iter().map(|completion| answer(completion).0).collect();
+    tokens.sort_unstable();
+    assert_eq!(tokens, (0..QUERIES as Token).collect::<Vec<_>>());
+
+    reactor.submit(&forwarder, &query("later.quic.test"), 99, Instant::now());
+    let done = run(&mut reactor, 1, Duration::from_secs(2));
+    assert_eq!(
+        done.iter().map(answer).collect::<Vec<_>>(),
+        [(99, Some(address), 0)]
+    );
+    assert_eq!(
+        upstream.connections.load(Ordering::Relaxed),
+        1,
+        "질의마다 연결을 열었거나, 쉬던 연결을 다시 쓰지 않았습니다"
+    );
+}
+
 #[test]
-fn a_forwarder_with_an_encrypted_upstream_is_not_taken() {
+fn queries_to_a_doq_upstream_share_one_connection() {
+    queries_share_one_connection(b"doq", |addr| Upstream::doq(addr, "dns.test"));
+}
+
+#[test]
+fn queries_to_a_doh3_upstream_share_one_connection() {
+    queries_share_one_connection(b"h3", |addr| Upstream::doh3(addr, "dns.test", "/dns-query"));
+}
+
+#[test]
+/// The query is queued before the handshake, yet goes out only once the server's certificate is
+/// verified; the rejection is reported to the server.
+fn a_query_never_reaches_a_server_whose_certificate_fails() {
+    let asked = Arc::new(AtomicUsize::new(0));
+    let counter = asked.clone();
+    let upstream = quic_upstream(b"doq", "dns.test", move |query, _| {
+        counter.fetch_add(1, Ordering::Relaxed);
+        Act::Answer(answer_for(query, Ipv4Addr::new(10, 0, 1, 2)))
+    });
+    let forwarder = quic_forwarder(
+        Upstream::doq(upstream.addr, "dns.test"),
+        &Arc::new(TrustStore::empty()),
+        Duration::from_secs(2),
+    );
+    let mut reactor = ForwardReactor::default();
+    reactor.submit(&forwarder, &query("untrusted.test"), 1, Instant::now());
+    let done = run(&mut reactor, 1, Duration::from_secs(3));
+    assert!(matches!(done.as_slice(), [Completion::Fail(1, _)]));
+    assert_eq!(
+        asked.load(Ordering::Relaxed),
+        0,
+        "인증서를 검증하지 못한 서버에 질의가 나갔습니다"
+    );
+    let close = upstream
+        .closes
+        .recv_timeout(Duration::from_secs(5))
+        .expect("클라이언트가 거부 사유를 서버에 보내지 않았습니다");
+    assert_eq!(
+        close.error_code,
+        0x100 + 48,
+        "unknown_ca 경고를 담은 CRYPTO_ERROR 여야 합니다"
+    );
+}
+
+#[test]
+/// A connection kept idle can die without a word. The query that finds it silent is asked once more
+/// on a new connection, well before its deadline.
+fn a_link_that_died_while_idle_is_asked_again_on_a_new_one() {
+    let address = Ipv4Addr::new(10, 0, 1, 3);
+    let upstream = quic_upstream(b"doq", "dns.test", move |query, arrival| {
+        let answer = answer_for(query, address);
+        if arrival.connection == 1 {
+            Act::AnswerAndVanish(answer)
+        } else {
+            Act::Answer(answer)
+        }
+    });
+    let forwarder = quic_forwarder(
+        Upstream::doq(upstream.addr, "dns.test"),
+        &upstream.trust,
+        Duration::from_secs(3),
+    );
+    let mut reactor = ForwardReactor::default();
+    reactor.submit(&forwarder, &query("first.test"), 1, Instant::now());
+    let done = run(&mut reactor, 1, Duration::from_secs(2));
+    assert_eq!(
+        done.iter().map(answer).collect::<Vec<_>>(),
+        [(1, Some(address), 0)]
+    );
+
+    let started = Instant::now();
+    reactor.submit(&forwarder, &query("second.test"), 2, started);
+    let done = run(&mut reactor, 1, Duration::from_secs(4));
+    assert_eq!(
+        done.iter().map(answer).collect::<Vec<_>>(),
+        [(2, Some(address), 0)]
+    );
+    assert_eq!(upstream.connections.load(Ordering::Relaxed), 2);
+    let waited = started.elapsed();
+    assert!(
+        waited < Duration::from_secs(2),
+        "죽은 연결에서 질의 시간을 다 썼습니다: {waited:?}"
+    );
+}
+
+#[test]
+/// Otherwise a connection its server closed, or one past its idle deadline, would hold its socket
+/// until the next query to that server, and forever once the server leaves the config.
+fn an_idle_link_stays_polled_and_keeps_its_timers() {
+    let address = Ipv4Addr::new(10, 0, 1, 8);
+    let upstream = quic_upstream(b"doq", "dns.test", move |query, _| {
+        Act::Answer(answer_for(query, address))
+    });
+    let forwarder = quic_forwarder(
+        Upstream::doq(upstream.addr, "dns.test"),
+        &upstream.trust,
+        Duration::from_secs(2),
+    );
+    let mut reactor = ForwardReactor::default();
+    reactor.submit(&forwarder, &query("idle.test"), 1, Instant::now());
+    let done = run(&mut reactor, 1, Duration::from_secs(2));
+    assert_eq!(
+        done.iter().map(answer).collect::<Vec<_>>(),
+        [(1, Some(address), 0)]
+    );
+    let (mut fds, mut map) = (Vec::new(), Vec::new());
+    reactor.collect_pollfds(&mut fds, &mut map);
+    assert_eq!(fds.len(), 1, "쉬는 연결의 소켓을 poll 하지 않습니다");
+    assert!(
+        reactor.next_deadline_in(Instant::now()).is_some(),
+        "쉬는 연결의 타이머를 돌리지 않습니다"
+    );
+}
+
+#[test]
+/// A DoH3 server going away names the first request it will not process. That query is asked again
+/// at once on a new connection; on the old one it would wait for an answer that never comes.
+fn a_query_refused_by_goaway_is_asked_again_at_once() {
+    let address = Ipv4Addr::new(10, 0, 1, 4);
+    let upstream = quic_upstream(b"h3", "dns.test", move |query, arrival| {
+        if arrival.queries < 2 {
+            Act::Hold
+        } else if arrival.connection == 1 && asks_for(query, "refused") {
+            Act::Refuse
+        } else {
+            Act::Answer(answer_for(query, address))
+        }
+    });
+    let forwarder = quic_forwarder(
+        Upstream::doh3(upstream.addr, "dns.test", "/dns-query"),
+        &upstream.trust,
+        Duration::from_secs(3),
+    );
+    let mut reactor = ForwardReactor::default();
+    let now = Instant::now();
+    reactor.submit(&forwarder, &query("kept.test"), 1, now);
+    reactor.submit(&forwarder, &query("refused.test"), 2, now);
+    let done = run(&mut reactor, 2, Duration::from_secs(3));
+    let mut answered = done.iter().map(answer).collect::<Vec<_>>();
+    answered.sort_unstable();
+    assert_eq!(answered, [(1, Some(address), 0), (2, Some(address), 0)]);
+    assert_eq!(upstream.connections.load(Ordering::Relaxed), 2);
+    let close = upstream
+        .closes
+        .recv_timeout(Duration::from_secs(5))
+        .expect("버린 연결이 서버에 종료를 알리지 않았습니다");
+    assert_eq!((close.error_code, close.frame_type), (0x100, None));
+}
+
+#[test]
+/// The query is cancelled on its own stream; the connection stays up for the next one.
+fn a_query_that_times_out_leaves_the_link_up() {
+    let address = Ipv4Addr::new(10, 0, 1, 5);
+    let upstream = quic_upstream(b"doq", "dns.test", move |query, _| {
+        if asks_for(query, "held") {
+            Act::Hold
+        } else {
+            Act::Answer(answer_for(query, address))
+        }
+    });
+    let doq = || Upstream::doq(upstream.addr, "dns.test");
+    let patient = quic_forwarder(doq(), &upstream.trust, Duration::from_secs(2));
+    // Shorter than the silence limit, so the deadline ends the query, not a failed link.
+    let hasty = quic_forwarder(doq(), &upstream.trust, Duration::from_millis(400));
+    let mut reactor = ForwardReactor::default();
+    reactor.submit(&patient, &query("warm.test"), 1, Instant::now());
+    let done = run(&mut reactor, 1, Duration::from_secs(2));
+    assert_eq!(
+        done.iter().map(answer).collect::<Vec<_>>(),
+        [(1, Some(address), 0)]
+    );
+
+    reactor.submit(&hasty, &query("held.test"), 2, Instant::now());
+    let done = run(&mut reactor, 1, Duration::from_secs(2));
+    assert!(
+        matches!(done.as_slice(), [Completion::Fail(2, _)]),
+        "답이 없는 질의는 시간이 다 되면 실패해야 합니다"
+    );
+
+    reactor.submit(&patient, &query("after.test"), 3, Instant::now());
+    let done = run(&mut reactor, 1, Duration::from_secs(2));
+    assert_eq!(
+        done.iter().map(answer).collect::<Vec<_>>(),
+        [(3, Some(address), 0)]
+    );
+    assert_eq!(
+        upstream.connections.load(Ordering::Relaxed),
+        1,
+        "시간이 다 된 질의 하나 때문에 연결을 버렸습니다"
+    );
+}
+
+#[test]
+/// A status is the server's answer to that request alone.
+fn a_doh3_error_status_fails_only_that_query() {
+    let address = Ipv4Addr::new(10, 0, 1, 9);
+    let upstream = quic_upstream(b"h3", "dns.test", move |query, _| {
+        if asks_for(query, "busy") {
+            Act::Status(b"503")
+        } else {
+            Act::Answer(answer_for(query, address))
+        }
+    });
+    let forwarder = quic_forwarder(
+        Upstream::doh3(upstream.addr, "dns.test", "/dns-query"),
+        &upstream.trust,
+        Duration::from_secs(2),
+    );
+    let mut reactor = ForwardReactor::default();
+    reactor.submit(&forwarder, &query("busy.test"), 1, Instant::now());
+    let done = run(&mut reactor, 1, Duration::from_secs(2));
+    assert!(matches!(done.as_slice(), [Completion::Fail(1, _)]));
+
+    reactor.submit(&forwarder, &query("after.test"), 2, Instant::now());
+    let done = run(&mut reactor, 1, Duration::from_secs(2));
+    assert_eq!(
+        done.iter().map(answer).collect::<Vec<_>>(),
+        [(2, Some(address), 0)]
+    );
+    assert_eq!(
+        upstream.connections.load(Ordering::Relaxed),
+        1,
+        "오류 상태 하나 때문에 연결을 버렸습니다"
+    );
+}
+
+#[test]
+/// An answer to another question means nothing on that connection can be trusted.
+fn a_wrong_answer_closes_the_link_with_a_protocol_error() {
+    let upstream = quic_upstream(b"doq", "dns.test", |query, _| {
+        let mut answer = answer_for(query, Ipv4Addr::new(10, 0, 1, 6));
+        answer.questions = crate::testing::query("other.test").questions;
+        Act::Answer(answer)
+    });
+    let forwarder = quic_forwarder(
+        Upstream::doq(upstream.addr, "dns.test"),
+        &upstream.trust,
+        Duration::from_secs(2),
+    );
+    let mut reactor = ForwardReactor::default();
+    reactor.submit(&forwarder, &query("asked.test"), 1, Instant::now());
+    let done = run(&mut reactor, 1, Duration::from_secs(2));
+    assert!(matches!(done.as_slice(), [Completion::Fail(1, _)]));
+    let close = upstream
+        .closes
+        .recv_timeout(Duration::from_secs(5))
+        .expect("클라이언트가 종료를 알리지 않았습니다");
+    assert_eq!((close.error_code, close.frame_type), (0x2, None));
+}
+
+#[test]
+fn an_unreachable_quic_upstream_moves_on_after_its_share_of_the_time() {
+    let silent = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
+    let good = mock_udp(Ipv4Addr::new(10, 0, 1, 7));
+    let forwarder = forwarder(
+        vec![
+            Upstream::doq(silent.local_addr().unwrap(), "dns.test"),
+            Upstream::udp(good),
+        ],
+        Strategy::Sequential,
+    );
+    let mut reactor = ForwardReactor::default();
+    let started = Instant::now();
+    reactor.submit(&forwarder, &query("unreachable.test"), 1, started);
+
+    let done = run(&mut reactor, 1, Duration::from_secs(3));
+    assert_eq!(
+        done.iter().map(answer).collect::<Vec<_>>(),
+        [(1, Some(Ipv4Addr::new(10, 0, 1, 7)), 1)]
+    );
+    let waited = started.elapsed();
+    assert!(
+        waited < Duration::from_millis(1_800),
+        "닿지 않는 업스트림이 전체 시간을 다 썼습니다: {waited:?}"
+    );
+}
+
+#[test]
+/// The check may fetch over the network, which would stall every query on the reactor's thread.
+fn a_policy_that_checks_revocation_keeps_quic_upstreams_on_the_blocking_path() {
+    let forwarder = forwarder(
+        vec![Upstream::doq(
+            SocketAddr::from(([127, 0, 0, 1], 853)),
+            "dns.test",
+        )],
+        Strategy::Sequential,
+    );
+    let mut reactor = ForwardReactor::default();
+    crate::trust::set_revocation_hook(Box::new(|_, _| Ok(())));
+    let submitted = reactor.submit(&forwarder, &query("revocation.test"), 1, Instant::now());
+    crate::trust::clear_revocation_hook();
+    assert!(matches!(submitted, Submit::Rejected));
+    assert_eq!(reactor.live(), 0);
+}
+
+#[test]
+/// The policy arrives while the query waits on a plain upstream, so the QUIC upstream after it is
+/// left to the blocking path, which runs the check.
+fn a_query_whose_next_upstream_needs_a_revocation_check_goes_to_the_blocking_path() {
+    let silent = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
+    let forwarder = forwarder(
+        vec![
+            Upstream::udp(silent.local_addr().unwrap()),
+            Upstream::doq(SocketAddr::from(([127, 0, 0, 1], 853)), "dns.test"),
+        ],
+        Strategy::Sequential,
+    );
+    let mut reactor = ForwardReactor::default();
+    let submitted = reactor.submit(&forwarder, &query("handoff.test"), 1, Instant::now());
+    assert!(matches!(submitted, Submit::Accepted));
+    crate::trust::set_revocation_hook(Box::new(|_, _| Ok(())));
+    let done = run(&mut reactor, 1, Duration::from_secs(3));
+    crate::trust::clear_revocation_hook();
+    assert!(
+        matches!(done.as_slice(), [Completion::Retry(1)]),
+        "폐기 확인이 필요한 업스트림을 리액터가 물었습니다"
+    );
+    assert_eq!(reactor.live(), 0);
+}
+
+#[test]
+fn a_forwarder_with_a_dot_upstream_is_not_taken() {
     let forwarder = forwarder(
         vec![
             Upstream::udp(SocketAddr::from(([127, 0, 0, 1], 53))),

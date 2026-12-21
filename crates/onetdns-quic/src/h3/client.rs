@@ -18,9 +18,6 @@ pub(super) const H3_REQUEST_CANCELLED: u64 = 0x010c;
 struct RespBuf {
     buf: Vec<u8>,
     done: bool,
-    /// The result is out and reading stopped. Data the server sent before seeing STOP_SENDING still
-    /// arrives and is dropped; the entry goes when the server ends or resets the stream.
-    stopped: bool,
 }
 
 pub struct H3Client {
@@ -71,19 +68,21 @@ impl H3Client {
         self.conn.can_send_early()
     }
 
-    /// GoingAway after the server's GOAWAY; RFC 9114 forbids new requests then.
+    /// Sends the DNS message `query` as a POST to `path` on a new stream, with transaction ID 0 as
+    /// RFC 8484 recommends: the stream pairs query and answer. GoingAway after the server's GOAWAY;
+    /// RFC 9114 forbids new requests then. Returns the stream.
     pub fn send_request(
         &mut self,
         authority: &str,
         path: &str,
-        body: &[u8],
+        query: &[u8],
     ) -> Result<u64, QuicError> {
         if self.is_going_away() {
             return Err(QuicError::GoingAway);
         }
         self.maybe_send_setup()?;
         let id = self.next_bidi << 2;
-        let len_s = body.len().to_string();
+        let len_s = query.len().to_string();
         let headers: [(&[u8], &[u8]); 6] = [
             (b":method", b"POST"),
             (b":scheme", b"https"),
@@ -92,8 +91,24 @@ impl H3Client {
             (b"content-type", b"application/dns-message"),
             (b"content-length", len_s.as_bytes()),
         ];
-        self.conn
-            .send_stream_owned(id, encode_message(&headers, body), true)?;
+        let mut message = encode_message(&headers, query);
+        // The DATA frame ends the message and carries the query as it is.
+        let id_at = message.len() - query.len();
+        if let Some(header_id) = message.get_mut(id_at..id_at + 2) {
+            header_id.fill(0);
+        }
+        self.conn.send_stream_owned(id, message, true)?;
+        self.next_bidi += 1;
+        self.in_flight.insert(id);
+        Ok(id)
+    }
+
+    /// Sends `message` as it is as a request on a new stream, for tests of the requests a server
+    /// refuses, which `send_request` does not make.
+    #[cfg(test)]
+    pub(crate) fn send_raw_request(&mut self, message: &[u8]) -> Result<u64, QuicError> {
+        let id = self.next_bidi << 2;
+        self.conn.send_stream(id, message, true)?;
         self.next_bidi += 1;
         self.in_flight.insert(id);
         Ok(id)
@@ -182,20 +197,20 @@ impl H3Client {
             if self.control.peer.goaway.is_some_and(|first| id >= first) {
                 continue;
             }
+            // Its result is out, or it was cancelled: what the server sent before seeing
+            // STOP_SENDING still arrives, and no state is kept for it.
+            if !self.in_flight.contains(&id) {
+                continue;
+            }
             if !self.resp.contains_key(&id) && self.resp.len() >= MAX_H3_STREAMS {
                 return Err(H3Error::ExcessiveLoad.into());
             }
             let rb = self.resp.entry(id).or_default();
-            if rb.stopped {
-                rb.done |= fin;
-                continue;
-            }
             if rb.buf.len().saturating_add(data.len()) > MAX_H3_STREAM_BUFFER {
                 let mut received = std::mem::take(&mut rb.buf);
                 buffered = buffered.saturating_sub(received.len());
                 received.extend_from_slice(&data);
-                rb.stopped = true;
-                rb.done |= fin;
+                rb.done = true;
                 self.stop_oversized_response(id, &received)?;
                 continue;
             }
@@ -236,9 +251,18 @@ impl H3Client {
         }
     }
 
-    /// One result for each request sent with send_request.
+    /// One result for each request sent with send_request and not cancelled before it ended.
     pub fn take_responses(&mut self) -> Vec<(u64, H3Response)> {
         std::mem::take(&mut self.ready)
+    }
+
+    /// Stops waiting for the response to request `id`. STOP_SENDING with H3_REQUEST_CANCELLED asks
+    /// the server to stop, and what still arrives on the stream is dropped.
+    pub fn cancel(&mut self, id: u64) {
+        if self.in_flight.remove(&id) {
+            self.resp.remove(&id);
+            self.conn.stop_sending(id, H3_REQUEST_CANCELLED);
+        }
     }
 
     pub fn next_datagram(&mut self) -> Option<Vec<u8>> {
@@ -260,6 +284,10 @@ impl H3Client {
     /// An already closed connection keeps its first reason.
     pub fn close(&mut self, error: H3Error) {
         self.conn.close(error.code(), error.reason());
+    }
+
+    pub fn conn(&self) -> &Connection {
+        &self.conn
     }
 
     pub fn conn_mut(&mut self) -> &mut Connection {

@@ -413,7 +413,7 @@ impl std::fmt::Display for RelayError {
 
 impl Default for Relay {
     fn default() -> Self {
-        Self::with_trust(crate::trust::system_trust())
+        Self::with_trust(crate::trust::system_trust().clone())
     }
 }
 

@@ -8,9 +8,9 @@ use onetdns_tls::{KeyExchangePolicy, TrustStore};
 use crate::ForwardError;
 
 /// Read once and shared by every TLS upstream.
-pub(crate) fn system_trust() -> Arc<TrustStore> {
+pub(crate) fn system_trust() -> &'static Arc<TrustStore> {
     static S: OnceLock<Arc<TrustStore>> = OnceLock::new();
-    S.get_or_init(|| Arc::new(TrustStore::system())).clone()
+    S.get_or_init(|| Arc::new(TrustStore::system()))
 }
 
 type RevocationHook = Arc<dyn Fn(&[onetdns_tls::X509], &str) -> Result<(), String> + Send + Sync>;
@@ -20,7 +20,7 @@ type RevocationHook = Arc<dyn Fn(&[onetdns_tls::X509], &str) -> Result<(), Strin
 pub(crate) struct TlsCacheScope {
     /// Identifies the trust store contents.
     trust: [u8; 32],
-    /// Bumped whenever the revocation hook changes.
+    /// Identifies the revocation hook; 0 when none is installed.
     revocation_generation: u64,
     key_exchange: KeyExchangePolicy,
 }
@@ -30,39 +30,64 @@ impl TlsCacheScope {
     pub(crate) fn key_exchange(self) -> KeyExchangePolicy {
         self.key_exchange
     }
+
+    /// Whether a connection made under this scope has its certificate checked for revocation.
+    pub(crate) fn checks_revocation(self) -> bool {
+        self.revocation_generation != 0
+    }
 }
 
+#[derive(Clone)]
 struct Policy {
     revocation: Option<RevocationHook>,
     revocation_generation: u64,
     key_exchange: KeyExchangePolicy,
 }
 
-/// Per thread in tests, so a policy one test installs does not reach the exchanges of tests running
-/// beside it.
-fn with_policy<R>(f: impl FnOnce(&mut Policy) -> R) -> R {
-    const UNSET: Policy = Policy {
-        revocation: None,
-        revocation_generation: 0,
-        key_exchange: KeyExchangePolicy::PreferHybrid,
-    };
+const UNSET: Policy = Policy {
+    revocation: None,
+    revocation_generation: 0,
+    key_exchange: KeyExchangePolicy::PreferHybrid,
+};
+
+/// Read for every connection and replaced only with the config, so a read takes no lock another
+/// thread holds.
+#[cfg(not(test))]
+static POLICY: std::sync::LazyLock<onetdns_core::SnapshotCell<Policy>> =
+    std::sync::LazyLock::new(|| onetdns_core::SnapshotCell::from_pointee(UNSET));
+
+#[cfg(test)]
+thread_local! {
+    /// Per thread in tests, so a policy one test installs does not reach the exchanges of tests
+    /// running beside it.
+    static POLICY: std::cell::RefCell<Policy> = const { std::cell::RefCell::new(UNSET) };
+}
+
+fn read_policy<R>(f: impl FnOnce(&Policy) -> R) -> R {
     #[cfg(not(test))]
-    {
-        static POLICY: std::sync::Mutex<Policy> = std::sync::Mutex::new(UNSET);
-        f(&mut POLICY.lock().unwrap_or_else(|error| error.into_inner()))
-    }
+    return f(&POLICY.load());
     #[cfg(test)]
-    {
-        thread_local! {
-            static POLICY: std::cell::RefCell<Policy> = const { std::cell::RefCell::new(UNSET) };
-        }
-        POLICY.with(|policy| f(&mut policy.borrow_mut()))
-    }
+    POLICY.with(|policy| f(&policy.borrow()))
+}
+
+fn change_policy(f: impl FnOnce(&Policy) -> Policy) {
+    #[cfg(not(test))]
+    POLICY.update(f);
+    #[cfg(test)]
+    POLICY.with(|policy| {
+        let next = f(&policy.borrow());
+        *policy.borrow_mut() = next;
+    });
+}
+
+/// Whether connections made now have their certificate checked for revocation.
+pub(crate) fn checks_revocation() -> bool {
+    read_policy(|policy| policy.revocation.is_some())
 }
 
 pub(crate) fn tls_cache_scope(trust: &TrustStore) -> TlsCacheScope {
     let trust = trust.cache_key();
-    with_policy(|policy| TlsCacheScope {
+    read_policy(|policy| TlsCacheScope {
         trust,
         revocation_generation: policy
             .revocation
@@ -78,16 +103,19 @@ pub(crate) fn tls_cache_scope(trust: &TrustStore) -> TlsCacheScope {
 pub fn set_revocation_hook(
     f: Box<dyn Fn(&[onetdns_tls::X509], &str) -> Result<(), String> + Send + Sync>,
 ) {
-    with_policy(|policy| {
-        policy.revocation_generation = next_generation(policy.revocation_generation);
-        policy.revocation = Some(Arc::from(f));
+    let hook: RevocationHook = Arc::from(f);
+    change_policy(|policy| Policy {
+        revocation: Some(hook),
+        revocation_generation: next_generation(policy.revocation_generation),
+        ..policy.clone()
     });
 }
 
 pub fn clear_revocation_hook() {
-    with_policy(|policy| {
-        policy.revocation_generation = next_generation(policy.revocation_generation);
-        policy.revocation = None;
+    change_policy(|policy| Policy {
+        revocation: None,
+        revocation_generation: next_generation(policy.revocation_generation),
+        ..policy.clone()
     });
 }
 
@@ -99,12 +127,15 @@ fn next_generation(generation: u64) -> u64 {
 
 /// Connections and tickets cached under another policy are not used again.
 pub fn set_key_exchange_policy(key_exchange: KeyExchangePolicy) {
-    with_policy(|policy| policy.key_exchange = key_exchange);
+    change_policy(|policy| Policy {
+        key_exchange,
+        ..policy.clone()
+    });
 }
 
 /// For a connection that is not cached; a cached one takes its scope's.
 pub(crate) fn key_exchange_policy() -> KeyExchangePolicy {
-    with_policy(|policy| policy.key_exchange)
+    read_policy(|policy| policy.key_exchange)
 }
 
 /// Passes when no hook is installed: revocation checking is optional and enforced only when on.
@@ -112,7 +143,7 @@ pub(crate) fn check_revocation(
     verified_chain: &[onetdns_tls::X509],
     host: &str,
 ) -> Result<(), ForwardError> {
-    let hook = with_policy(|policy| policy.revocation.clone());
+    let hook = read_policy(|policy| policy.revocation.clone());
     if let Some(hook) = hook {
         hook(verified_chain, host)
             .map_err(|e| ForwardError::Io(format!("Certificate revocation check failed: {e}")))?;

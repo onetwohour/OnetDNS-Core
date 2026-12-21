@@ -1,4 +1,4 @@
-//! Fake upstreams over UDP and TCP, and the queries the tests of several modules send them.
+//! Fake upstreams over UDP, TCP and QUIC, and the queries the tests of several modules send them.
 
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, UdpSocket};
@@ -7,6 +7,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use onetdns_proto::{Message, Name, RData, Record, RecordType};
+
+pub(crate) mod quic;
 
 /// TLS-over-TCP upstream that reports its first read after the handshake, to see how the client
 /// ended the connection: PeerAlert when it sent a fatal alert, another error when it closed without
