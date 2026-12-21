@@ -11,14 +11,11 @@ use std::ptr::NonNull;
 use std::sync::atomic::{fence, AtomicU32, Ordering};
 
 use onetdns_core::Uptime;
-use onetdns_proto::{Message, Writer};
+use onetdns_proto::{Message, RecordType, Writer, EDNS_PADDING};
 
-/// Longest cache key the wire lane handles without allocating; the same as the structured cache's
-/// inline key. Longer valid queries take the structured path.
-const INLINE_KEY_CAPACITY: usize = 64;
-const OPT_TYPE: u16 = 41;
-/// Carries no content, so it does not change the response.
-const EDNS_PADDING: u16 = 12;
+/// Longest cache key the wire lane handles without allocating. Longer valid queries take the
+/// structured path.
+const INLINE_KEY_CAPACITY: usize = super::key::INLINE_REQUEST_KEY_CAPACITY;
 
 pub struct ScannedQuery<'a> {
     /// Echoed in the response.
@@ -197,7 +194,7 @@ pub fn scan_query(packet: &[u8]) -> Option<ScannedQuery<'_>> {
             return None;
         }
         let rtype = u16::from_be_bytes([*packet.get(pos + 1)?, *packet.get(pos + 2)?]);
-        if rtype != OPT_TYPE {
+        if rtype != RecordType::OPT.0 {
             return None;
         }
         let udp_payload = u16::from_be_bytes([*packet.get(pos + 3)?, *packet.get(pos + 4)?]);
@@ -648,7 +645,7 @@ fn walk_response(wire: &[u8]) -> Option<(Vec<(u32, u32)>, u32)> {
             return None;
         }
 
-        if rtype == OPT_TYPE {
+        if rtype == RecordType::OPT.0 {
             continue;
         }
         ttl_offsets.push((ttl_at as u32, ttl));

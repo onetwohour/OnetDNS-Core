@@ -217,11 +217,6 @@ fn rfc3110_public_key_parser_rejects_noncanonical_encodings() {
     zero_prefixed_modulus.extend_from_slice(n);
     assert!(parse_rfc3110(&zero_prefixed_modulus).is_none());
 
-    // The floor is 1024 bits: sizes in real use pass, smaller ones fail.
-    let mut short_modulus = vec![3, 1, 0, 1];
-    short_modulus.extend_from_slice(&[0x81; MIN_RSA_MODULUS_BYTES - 1]);
-    assert!(parse_rfc3110(&short_modulus).is_none());
-
     let mut even_exponent = vec![1, 2];
     even_exponent.extend_from_slice(n);
     assert!(parse_rfc3110(&even_exponent).is_none());
@@ -235,6 +230,18 @@ fn rfc3110_public_key_parser_rejects_noncanonical_encodings() {
     assert!(parse_rfc3110(&even_modulus).is_none());
     assert!(parse_rfc3110(&[]).is_none());
     assert!(parse_rfc3110(&[0, 1]).is_none());
+}
+
+#[test]
+/// org, nl and other zones still sign with 1024-bit ZSKs.
+fn a_1024_bit_modulus_is_the_smallest_accepted() {
+    let key = |modulus_bytes: usize| {
+        let mut key = vec![3, 1, 0, 1];
+        key.extend_from_slice(&vec![0x81; modulus_bytes]);
+        key
+    };
+    assert!(parse_rfc3110(&key(1024 / 8)).is_some());
+    assert!(parse_rfc3110(&key(1024 / 8 - 1)).is_none());
 }
 
 #[test]

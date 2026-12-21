@@ -122,9 +122,7 @@ fn verify_rsa(pubkey: &[u8], msg: &[u8], sig: &[u8], sha512: bool) -> Result<(),
     })
 }
 
-/// 1024 bits. org, nl and other zones still sign with 1024-bit ZSKs; a 2048-bit floor as in TLS
-/// would make them all bogus. Raising this breaks every zone that signs at that size.
-const MIN_RSA_MODULUS_BYTES: usize = 128;
+const MIN_RSA_MODULUS_BYTES: usize = onetdns_core::rsa::MIN_MODULUS_BITS_DNSSEC as usize / 8;
 
 /// RFC 3110: an exponent length that does not fit one byte comes as 0 and two bytes. A zero length
 /// or one past the end is rejected.
