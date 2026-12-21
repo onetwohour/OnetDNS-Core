@@ -1,0 +1,250 @@
+Third-party software in OnetDNS
+
+The OnetDNS release executables contain the software below. Each entry names its license
+and the copyright notices it carries, and the license texts follow the list. Some crates are
+linked only into the executables of some platforms.
+
+Rust standard library 1.88.0, MIT License
+    Copyright The Rust Project Developers (see https://thanks.rust-lang.org)
+    The notices of the crates it contains are in COPYRIGHT-library.html of Rust 1.88.0.
+musl libc, in the Linux executables, MIT License
+    Copyright © 2005-2020 Rich Felker, et al.
+React 18.3.1, in the dashboard, MIT License
+    Copyright (c) Facebook, Inc. and its affiliates.
+    react-dom contains code from Modernizr 3.0.0pre, under the MIT License.
+aead 0.5.2, MIT License
+    Copyright (c) 2019 The RustCrypto Project Developers
+    Copyright (c) 2019 MobileCoin, LLC
+aes 0.8.4, MIT License
+    Copyright (c) 2018 Artyom Pavlov
+aes-gcm 0.10.3, MIT License
+    Copyright (c) 2019 The RustCrypto Project Developers
+base16ct 1.0.0, MIT License
+    Copyright (c) 2014 Steve "Sc00bz" Thomas (steve at tobtu dot com)
+    Copyright (c) 2022-2025 The RustCrypto Project Developers
+base64ct 1.8.3, MIT License
+    Copyright (c) 2014 Steve "Sc00bz" Thomas (steve at tobtu dot com)
+    Copyright (c) 2021-2025 The RustCrypto Project Developers
+block-buffer 0.10.4, MIT License
+    Copyright (c) 2018-2019 The RustCrypto Project Developers
+block-buffer 0.12.1, MIT License
+    Copyright (c) 2018-2025 The RustCrypto Project Developers
+cfg-if 1.0.4, MIT License
+    Copyright (c) 2014 Alex Crichton
+chacha20 0.9.1, MIT License
+    Copyright (c) 2019-2023 The RustCrypto Project Developers
+chacha20poly1305 0.10.1, MIT License
+    Copyright (c) 2019 The RustCrypto Project Developers
+cipher 0.4.4, MIT License
+    Copyright (c) 2016-2020 RustCrypto Developers
+cmov 0.5.4, MIT License
+    Copyright (c) 2022-2026 The RustCrypto Project Developers
+const-oid 0.9.6, MIT License
+    Copyright (c) 2020-2022 The RustCrypto Project Developers
+const-oid 0.10.2, MIT License
+    Copyright (c) 2020-2026 The RustCrypto Project Developers
+cpubits 0.1.1, MIT License
+    Copyright (c) 2023-2026 The RustCrypto Project Developers
+cpufeatures 0.2.17, MIT License
+    Copyright (c) 2020-2025 The RustCrypto Project Developers
+cpufeatures 0.3.0, MIT License
+    Copyright (c) 2020-2025 The RustCrypto Project Developers
+crypto-bigint 0.7.10, MIT License
+    Copyright (c) 2021-2026 The RustCrypto Project Developers
+crypto-common 0.1.7, MIT License
+    Copyright (c) 2021 RustCrypto Developers
+crypto-common 0.2.2, MIT License
+    Copyright (c) 2021-2026 RustCrypto Developers
+ctr 0.9.2, MIT License
+    Copyright (c) 2018-2022 RustCrypto Developers
+    Copyright (c) 2018 Artyom Pavlov
+ctutils 0.4.8, MIT License
+    Copyright (c) 2025-2026 The RustCrypto Project Developers
+curve25519-dalek 5.1.0, BSD 3-Clause License
+    Copyright (c) 2016-2021 isis agora lovecruft. All rights reserved.
+    Copyright (c) 2016-2021 Henry de Valence. All rights reserved.
+    Copyright (c) 2025-2026 The Beneficial AI Foundation. All rights reserved.
+der 0.8.3, MIT License
+    Copyright (c) 2020-2026 The RustCrypto Project Developers
+digest 0.10.7, MIT License
+    Copyright (c) 2017 Artyom Pavlov
+digest 0.11.3, MIT License
+    Copyright (c) 2017-2025 RustCrypto Developers
+    Copyright (c) 2017 Artyom Pavlov
+ecdsa 0.17.0, MIT License
+    Copyright (c) 2018-2026 RustCrypto Developers
+ed25519 3.0.0, MIT License
+    Copyright (c) 2018-2026 RustCrypto Developers
+ed25519-dalek 3.0.0, BSD 3-Clause License
+    Copyright (c) 2017-2019 isis agora lovecruft. All rights reserved.
+elliptic-curve 0.14.3, MIT License
+    Copyright (c) 2020-2026 RustCrypto Developers
+ff 0.14.0, MIT License
+    Copyright (c) 2017 Sean Bowe
+generic-array 0.14.7, MIT License
+    Copyright (c) 2015 Bartłomiej Kamiński
+getrandom 0.2.17, MIT License
+    Copyright (c) 2018-2024 The rust-random Project Developers
+    Copyright (c) 2014 The Rust Project Developers
+getrandom 0.4.2, MIT License
+    Copyright (c) 2018-2026 The rust-random Project Developers
+    Copyright (c) 2014 The Rust Project Developers
+ghash 0.5.1, MIT License
+    Copyright (c) 2019 RustCrypto Developers
+group 0.14.0, MIT License
+    Copyrights in the "group" library are retained by their contributors.
+hkdf 0.12.4, MIT License
+    Copyright (c) 2015-2018 Vlad Filippov
+    Copyright (c) 2018-2021 RustCrypto Developers
+hkdf 0.13.0, MIT License
+    Copyright (c) 2015-2018 Vlad Filippov
+    Copyright (c) 2018-2021 RustCrypto Developers
+hmac 0.12.1, MIT License
+    Copyright (c) 2017 Artyom Pavlov
+hmac 0.13.0, MIT License
+    Copyright (c) 2017 Artyom Pavlov
+hybrid-array 0.4.15, MIT License
+    Copyright (c) 2022-2026 The RustCrypto Project Developers
+inout 0.1.4, MIT License
+    Copyright (c) 2022 The RustCrypto Project Developers
+    Copyright (c) 2022 Artyom Pavlov
+keccak 0.2.2, MIT License
+    Copyright (c) 2018-2026 The RustCrypto Project Developers
+kem 0.3.0, MIT License
+    Copyright (c) 2021-2026 RustCrypto Developers
+libc 0.2.186, MIT License
+    Copyright (c) The Rust Project Developers
+ml-dsa 0.1.2, MIT License
+    Copyright (c) 2024-2026 RustCrypto Developers
+ml-kem 0.3.4, MIT License
+    Copyright (c) 2024-2026 RustCrypto Developers
+module-lattice 0.2.4, MIT License
+    Copyright (c) 2024-2026 RustCrypto Developers
+num-traits 0.2.19, MIT License
+    Copyright (c) 2014 The Rust Project Developers
+opaque-debug 0.3.1, MIT License
+    Copyright (c) 2018-2024 The RustCrypto Project Developers
+p256 0.14.0, MIT License
+    Copyright (c) 2020-2026 RustCrypto Developers
+p384 0.14.0, MIT License
+    Copyright (c) 2020-2021 RustCrypto Developers
+pem-rfc7468 1.0.0, MIT License
+    Copyright (c) 2021-2025 The RustCrypto Project Developers
+pkcs8 0.11.0, MIT License
+    Copyright (c) 2020-2026 The RustCrypto Project Developers
+poly1305 0.8.0, MIT License
+    Copyright (c) 2015-2019 RustCrypto Developers
+polyval 0.6.2, MIT License
+    Copyright (c) 2019-2023 RustCrypto Developers
+primefield 0.14.0, MIT License
+    Copyright (c) 2024-2026 RustCrypto Developers
+primeorder 0.14.0, MIT License
+    Copyright (c) 2020-2023 RustCrypto Developers
+rand_core 0.6.4, MIT License
+    Copyright 2018 Developers of the Rand project
+    Copyright (c) 2014 The Rust Project Developers
+rand_core 0.10.1, MIT License
+    Copyright (c) 2018-2026 The Rand Project Developers
+rfc6979 0.6.0, MIT License
+    Copyright (c) 2018-2026 RustCrypto Developers
+sec1 0.8.1, MIT License
+    Copyright (c) 2021-2026 The RustCrypto Project Developers
+sha1 0.10.6, MIT License
+    Copyright (c) 2006-2009 Graydon Hoare
+    Copyright (c) 2009-2013 Mozilla Foundation
+    Copyright (c) 2016 Artyom Pavlov
+sha2 0.10.9, MIT License
+    Copyright (c) 2006-2009 Graydon Hoare
+    Copyright (c) 2009-2013 Mozilla Foundation
+    Copyright (c) 2016 Artyom Pavlov
+sha2 0.11.1, MIT License
+    Copyright (c) 2016-2026 The RustCrypto Project Developers
+    Copyright (c) 2016 Artyom Pavlov
+    Copyright (c) 2009-2013 Mozilla Foundation
+    Copyright (c) 2006-2009 Graydon Hoare
+sha3 0.12.0, MIT License
+    Copyright (c) 2020-2026 The RustCrypto Project Developers
+    Copyright (c) 2016-2023 Artyom Pavlov, Marek Kotewicz
+    Copyright (c) 2014 Sébastien Martini
+    Copyright (c) 2009-2013 Mozilla Foundation
+    Copyright (c) 2006-2009 Graydon Hoare
+shake 0.1.0, MIT License
+    Copyright (c) 2026 The RustCrypto Project Developers
+signature 3.0.0, MIT License
+    Copyright (c) 2018-2026 RustCrypto Developers
+spki 0.8.1, MIT License
+    Copyright (c) 2021-2026 The RustCrypto Project Developers
+sponge-cursor 0.1.0, MIT License
+    Copyright (c) 2026 The RustCrypto Project Developers
+subtle 2.6.1, BSD 3-Clause License
+    Copyright (c) 2016-2017 Isis Agora Lovecruft, Henry de Valence. All rights reserved.
+    Copyright (c) 2016-2024 Isis Agora Lovecruft. All rights reserved.
+typenum 1.20.1, MIT License
+    Copyright (c) 2014 Paho Lurie-Gregg
+universal-hash 0.5.1, MIT License
+    Copyright (c) 2019-2020 RustCrypto Developers
+wnaf 0.14.1, MIT License
+    Copyright (c) 2026 RustCrypto Developers
+    Copyright (c) 2018-2025 `group` crate developers
+x25519-dalek 3.0.0, BSD 3-Clause License
+    Copyright (c) 2017-2021 isis agora lovecruft. All rights reserved.
+    Copyright (c) 2019-2021 DebugSteven. All rights reserved.
+zeroize 1.8.2, MIT License
+    Copyright (c) 2018-2021 The RustCrypto Project Developers
+
+-------------------------------------------------------------------------------
+MIT License
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+-------------------------------------------------------------------------------
+BSD 3-Clause License
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
+
+1. Redistributions of source code must retain the above copyright
+notice, this list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright
+notice, this list of conditions and the following disclaimer in the
+documentation and/or other materials provided with the distribution.
+
+3. Neither the name of the copyright holder nor the names of its
+contributors may be used to endorse or promote products derived from
+this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS
+IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED
+TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A
+PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED
+TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF
+LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
+NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.

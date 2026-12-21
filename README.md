@@ -109,4 +109,4 @@ The output binary is `target/release/OnetDNS`. For a headless build without the 
 
 ## License and issues
 
-Licensed under [GPL-3.0-only](LICENSE). Report issues in [GitHub Issues](https://github.com/onetwohour/OnetDNS-Core/issues).
+Licensed under [GPL-3.0-only](LICENSE). `OnetDNS licenses` prints this license and the notices of the third-party software in the executable. Report issues in [GitHub Issues](https://github.com/onetwohour/OnetDNS-Core/issues).

@@ -49,6 +49,7 @@ pub(crate) enum Command {
         ctl: CtlArgs,
     },
     Services,
+    Licenses,
     Passwd {
         name: Option<String>,
     },
@@ -96,6 +97,7 @@ Usage:
                                       # Default: start the DNS server and web dashboard (127.0.0.1:8553)
   OnetDNS --cli <command> [...]       # Run a management command (below)
   OnetDNS run [--config PATH] [--no-web]   # Same as the default, stated explicitly
+  OnetDNS licenses                    # Print the license of OnetDNS and of the software it contains
 
 Management commands (require --cli):
   OnetDNS --cli query NAME [--type TYPE] [--config PATH]
@@ -157,6 +159,7 @@ const COMMAND_FLAGS: &[(&str, &[&str])] = &[
     ("allow", CTL_FLAGS),
     ("check", &["--config"]),
     ("services", &[]),
+    ("licenses", &[]),
     ("passwd", &["--name"]),
     ("service", &["--config"]),
     ("update", &["--config"]),
@@ -262,7 +265,7 @@ pub(crate) fn parse_argv(argv: &[String]) -> Result<Command, String> {
 
     if matches!(
         first,
-        "-h" | "--help" | "help" | "-V" | "--version" | "version" | "run" | "service"
+        "-h" | "--help" | "help" | "-V" | "--version" | "version" | "licenses" | "run" | "service"
     ) {
         return parse_subcommand(first, &argv[1..]);
     }
@@ -326,6 +329,7 @@ fn parse_subcommand(sub: &str, rest: &[String]) -> Result<Command, String> {
             config: opt_path(rest, "--config"),
         }),
         "services" => Ok(Command::Services),
+        "licenses" => Ok(Command::Licenses),
         "passwd" => {
             if positional(rest).is_some() {
                 return Err(
@@ -391,6 +395,18 @@ mod tests {
             ]),
             Ok(Command::Query { .. })
         ));
+    }
+
+    #[test]
+    fn licenses_needs_no_cli_prefix() {
+        let parse =
+            |argv: &[&str]| parse_argv(&argv.iter().map(|arg| arg.to_string()).collect::<Vec<_>>());
+        assert!(matches!(parse(&["licenses"]), Ok(Command::Licenses)));
+        assert!(matches!(
+            parse(&["--cli", "licenses"]),
+            Ok(Command::Licenses)
+        ));
+        assert!(parse(&["licenses", "--config", "x.toml"]).is_err());
     }
 
     #[test]

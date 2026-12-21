@@ -1,6 +1,8 @@
 //! Commands that run in this process and exit: checking a config, hashing a dashboard
-//! password, asking the upstreams, listing blockable services, and installing the service.
+//! password, asking the upstreams, listing blockable services, printing the licenses, and
+//! installing the service.
 
+use std::io::Write;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -264,6 +266,25 @@ pub(crate) fn list_services() -> BoxResult<()> {
         println!("  {:12} {}", service.id, service.name);
     }
     Ok(())
+}
+
+const LICENSE: &str = include_str!("../../../LICENSE");
+/// Written by tools/third_party_licenses.py.
+const THIRD_PARTY_LICENSES: &str = include_str!("../../third-party-licenses.txt");
+
+/// The release executables carry no other copy of these texts.
+pub(crate) fn print_licenses() -> BoxResult<()> {
+    let written = write!(
+        std::io::stdout().lock(),
+        "OnetDNS is licensed under the GNU General Public License version 3.\nIts text follows \
+         the notices below.\n\n{THIRD_PARTY_LICENSES}\n{:-<79}\n{LICENSE}",
+        ""
+    );
+    match written {
+        // A reader that stops early, such as `head`, is not an error.
+        Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        written => Ok(written?),
+    }
 }
 
 /// Asks the upstreams in `config` directly, not the running server, so access control, filters,

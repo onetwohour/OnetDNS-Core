@@ -41,7 +41,7 @@ mod zones;
 
 use std::net::{Ipv4Addr, SocketAddr};
 
-use cli::commands::{check_config, gen_passwd, list_services, query, run_service};
+use cli::commands::{check_config, gen_passwd, list_services, print_licenses, query, run_service};
 use cli::ctl::{ctl_add, ctl_reload, ctl_stats, ctl_top};
 use cli::{parse_args, Command};
 use config::auto::existing_auto_config;
@@ -140,6 +140,7 @@ fn main() -> BoxResult<()> {
         }
         Command::Top { ctl } => ctl_top(&ctl),
         Command::Services => list_services(),
+        Command::Licenses => print_licenses(),
         Command::Passwd { name } => gen_passwd(name),
     }
 }

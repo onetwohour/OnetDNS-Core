@@ -10,6 +10,7 @@ The executable starts a DNS server with `run` and provides administration comman
 | `OnetDNS run --config PATH` | Start using an explicit TOML file. |
 | `OnetDNS --no-web` | Headless mode when no explicit control listener overrides it. |
 | `OnetDNS --help` | Show command syntax and switches. |
+| `OnetDNS licenses` | Print the license of OnetDNS and the notices of the third-party software in the executable. |
 | `OnetDNS service install --config PATH` | Register a service at boot, appropriate privileges required. |
 | `OnetDNS service uninstall` | Remove the service registration. |
 

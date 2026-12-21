@@ -169,6 +169,9 @@ jobs:
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
           command: check advisories licenses sources bans
+      # The release executables carry these notices, so they must list every crate they link.
+      - name: Third-party license notices
+        run: python3 tools/third_party_licenses.py --check
 
   parser-panic-sweep:
     name: std-only parser panic sweep (1M)
