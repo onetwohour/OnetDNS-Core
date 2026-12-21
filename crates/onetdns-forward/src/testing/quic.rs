@@ -1,10 +1,11 @@
 //! A DoQ or DoH3 upstream on loopback, for the tests of the QUIC clients and of the reactor.
 
 use std::collections::{HashMap, HashSet};
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use onetdns_proto::Message;
 use onetdns_quic::params::TransportParams;
@@ -56,6 +57,9 @@ pub(crate) enum Act {
     Answer(Message),
     /// Answers, then ignores whatever the client sends, as a server that went away would.
     AnswerAndVanish(Message),
+    /// Ignores whatever the client sends from now on. The datagram that brought the query is still
+    /// acknowledged.
+    Vanish,
     /// Sends nothing for now. The query is offered again with each datagram that arrives.
     Hold,
     /// DoH3 only: GOAWAY saying the query's stream will not be processed.
@@ -203,6 +207,7 @@ pub(crate) fn quic_upstream(
                         server.answer(*stream, &answer);
                         vanishing.push(*peer);
                     }
+                    Act::Vanish => vanishing.push(*peer),
                     Act::Hold => return true,
                     Act::Refuse => server.refuse(*stream),
                     Act::Status(status) => server.send_status(*stream, status),
@@ -226,4 +231,18 @@ pub(crate) fn quic_upstream(
         connections,
         closes,
     }
+}
+
+/// An upstream for `alpn` that acknowledges each query at once, and answers with `address` the
+/// first time the client sends anything after longer than any silence limit has passed.
+pub(crate) fn slow_upstream(alpn: &'static [u8], address: Ipv4Addr) -> QuicUpstream {
+    const SLOW: Duration = Duration::from_millis(1600);
+    let mut first = None;
+    quic_upstream(alpn, "dns.test", move |query, _| {
+        if first.get_or_insert_with(Instant::now).elapsed() < SLOW {
+            Act::Hold
+        } else {
+            Act::Answer(super::answer_for(query, address))
+        }
+    })
 }

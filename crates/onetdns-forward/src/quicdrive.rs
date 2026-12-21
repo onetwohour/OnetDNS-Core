@@ -135,6 +135,36 @@ pub(crate) fn silence_limit_ms(base_pto_ms: u64) -> u64 {
     (3 * base_pto_ms).clamp(500, 1500)
 }
 
+/// While a query waits on `conn`, tells a server slow to answer from one that is gone; false once
+/// it is gone. Silence counts from the connection's last activity. A server that has acknowledged
+/// everything is alive, and once quiet for a third of the silence limit it gets a PING to
+/// acknowledge. One silent for the whole limit while a packet of ours waits for acknowledgment is
+/// gone. A live server is waited for until the query's deadline.
+pub(crate) fn check_liveness(conn: &mut Connection, now_ms: u64) -> bool {
+    if liveness_due_ms(conn).is_none_or(|due| now_ms < due) {
+        return true;
+    }
+    if conn.bytes_in_flight() > 0 {
+        return false;
+    }
+    conn.ping();
+    true
+}
+
+/// When `check_liveness` next has work, on the connection's clock. None while everything is
+/// acknowledged and the connection cannot carry a PING yet.
+pub(crate) fn liveness_due_ms(conn: &Connection) -> Option<u64> {
+    let limit = silence_limit_ms(conn.base_pto_ms());
+    let quiet = if conn.bytes_in_flight() > 0 {
+        limit
+    } else if conn.can_send_app() {
+        limit / 3
+    } else {
+        return None;
+    };
+    Some(conn.last_activity_ms().saturating_add(quiet))
+}
+
 /// A predictable connection ID lets an off-path attacker impersonate the connection.
 pub(crate) fn random_cid() -> Vec<u8> {
     let mut cid = [0u8; 8];
@@ -287,17 +317,20 @@ pub(crate) fn flush_out<D: QuicDriven>(sock: &QuicSocket, d: &mut D) -> Result<(
     Ok(())
 }
 
-/// Receives one datagram into the state. A connection error there queues a close frame and closes
-/// the state; the frame goes out when the owning DoqConn or Doh3Conn is dropped. True when a
-/// datagram arrived, false when nothing came within the receive limit.
+/// Receives one datagram into the state, at the time it arrived on the connection's clock, which
+/// starts at `created`. A connection error there queues a close frame and closes the state; the
+/// frame goes out when the owning DoqConn or Doh3Conn is dropped. True when a datagram arrived,
+/// false when nothing came within the receive limit.
 pub(crate) fn recv_once<D: QuicDriven>(
     sock: &QuicSocket,
     d: &mut D,
+    created: Instant,
     buf: &mut [u8],
 ) -> Result<bool, ForwardError> {
     use std::io::ErrorKind;
     match sock.recv(buf) {
         Ok(n) => {
+            d.conn_mut().set_now(created.elapsed().as_millis() as u64);
             feed(d, &buf[..n])?;
             Ok(true)
         }
@@ -341,8 +374,7 @@ pub(crate) fn pump_handshake<D: QuicDriven>(
             flush_out(sock, d)?;
             return Ok(());
         }
-        d.conn_mut().set_now(clock());
-        if !recv_once(sock, d, &mut buf)? {
+        if !recv_once(sock, d, created, &mut buf)? {
             d.conn_mut().on_timeout(clock());
         }
         flush_out(sock, d)?;

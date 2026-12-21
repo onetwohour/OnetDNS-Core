@@ -12,8 +12,8 @@ use onetdns_quic::{H3Client, H3Error, H3Response};
 use onetdns_tls::TrustStore;
 
 use crate::quicdrive::{
-    check_peer_revocation, flush_out, harvest_sessions, new_client_connection, pump_handshake,
-    read_answer, recv_once, silence_limit_ms, QuicSocket,
+    check_liveness, check_peer_revocation, flush_out, harvest_sessions, new_client_connection,
+    pump_handshake, read_answer, recv_once, QuicSocket,
 };
 use crate::trust::TlsCacheScope;
 use crate::ForwardError;
@@ -178,23 +178,18 @@ fn roundtrip(
     };
     flush_out(&c.sock, &mut c.h3)?;
 
-    let silence_limit = Duration::from_millis(silence_limit_ms(c.h3.conn_mut().base_pto_ms()));
-    let mut last_rx = Instant::now();
     let mut buf = [0u8; onetdns_quic::MAX_RECV_UDP_PAYLOAD as usize];
     while Instant::now() < deadline {
         if c.h3.is_closed() {
             return Err(ForwardError::Io("DoH3 connection closed".into()));
         }
-        c.h3.set_now(c.created.elapsed().as_millis() as u64);
-        if recv_once(&c.sock, &mut c.h3, &mut buf)? {
-            last_rx = Instant::now();
-        } else {
+        if !recv_once(&c.sock, &mut c.h3, c.created, &mut buf)? {
             c.h3.on_timeout(c.created.elapsed().as_millis() as u64);
-            if last_rx.elapsed() >= silence_limit {
-                return Err(ForwardError::Io(
-                    "DoH3 transport unresponsive; path considered dead".into(),
-                ));
-            }
+        }
+        if !check_liveness(c.h3.conn_mut(), c.created.elapsed().as_millis() as u64) {
+            return Err(ForwardError::Io(
+                "DoH3 transport unresponsive; path considered dead".into(),
+            ));
         }
         flush_out(&c.sock, &mut c.h3)?;
 
@@ -245,7 +240,9 @@ mod tests {
     use crate::forwarder::Forwarder;
     use crate::quicdrive::random_cid;
     use crate::testing::answer_for;
-    use crate::testing::quic::{quic_server_config, quic_upstream, send_goaway, Act};
+    use crate::testing::quic::{
+        quic_server_config, quic_upstream, send_goaway, slow_upstream, Act,
+    };
     use crate::upstream::Upstream;
 
     /// Upstream with a self-signed certificate.
@@ -728,6 +725,26 @@ mod tests {
         assert!(
             elapsed < Duration::from_secs(2),
             "5초 데드라인을 소진하지 않아야 함: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    /// The server acknowledges the PINGs sent while it is slow, so the query waits for the answer
+    /// on the same connection.
+    fn doh3_slow_answer_arrives_on_the_same_connection() {
+        let address = Ipv4Addr::new(9, 9, 9, 2);
+        let upstream = slow_upstream(b"h3", address);
+        let fwd = Forwarder::with_upstreams(
+            vec![Upstream::doh3(upstream.addr, "dns.test", "/dns-query")],
+            Duration::from_secs(5),
+        )
+        .with_trust(upstream.trust);
+        let r = fwd.resolve(&q(0x1, "slow.test")).unwrap();
+        assert_eq!(r.answers[0].rdata, RData::A(address));
+        assert_eq!(
+            upstream.connections.load(Ordering::Relaxed),
+            1,
+            "느리게 답하는 서버의 연결을 버렸습니다"
         );
     }
 

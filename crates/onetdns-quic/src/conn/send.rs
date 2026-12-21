@@ -369,6 +369,13 @@ impl Connection {
         self.out_datagrams.pop_front()
     }
 
+    /// Queues a PING, which the peer must acknowledge, for the next 1-RTT packet.
+    pub fn ping(&mut self) {
+        if !self.closed {
+            self.out_frames_app.push(Frame::Ping);
+        }
+    }
+
     /// Replaces the queued frame the new one makes stale. While a peer withholds acknowledgments
     /// the queue does not drain, and appending would grow it with every frame the peer sends.
     pub(super) fn queue_superseding(&mut self, frame: Frame) {

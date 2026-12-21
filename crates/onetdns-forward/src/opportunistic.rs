@@ -651,8 +651,8 @@ impl DoqExchange {
         if let Some(timer) = self.conn.next_timer() {
             at = at.min(timer);
         }
-        if let Some(asked) = &self.asked {
-            at = at.min(asked.wake_by());
+        if let Some(due) = self.asked.as_ref().and(self.conn.liveness_due()) {
+            at = at.min(due);
         }
         at
     }
@@ -690,7 +690,7 @@ impl DoqExchange {
                 Err(error) => return Some(Err(error)),
             }
         }
-        let asked = self.asked.as_mut()?;
+        let asked = self.asked.as_ref()?;
         self.conn.poll_answer(asked, request)
     }
 

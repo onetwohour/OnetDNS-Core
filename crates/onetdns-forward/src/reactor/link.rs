@@ -20,8 +20,8 @@ use onetdns_tls::TrustStore;
 
 use super::{Ask, NotAsked};
 use crate::quicdrive::{
-    feed, flush_out, handshake_failed, harvest_sessions, new_client_connection, read_answer,
-    silence_limit_ms, QuicDriven, QuicSocket, READS_PER_PUMP,
+    check_liveness, feed, flush_out, handshake_failed, harvest_sessions, liveness_due_ms,
+    new_client_connection, read_answer, QuicDriven, QuicSocket, READS_PER_PUMP,
 };
 use crate::trust::{tls_cache_scope, TlsCacheScope};
 use crate::upstream::{Endpoint, Transport, Upstream};
@@ -219,8 +219,6 @@ struct Link {
     client: Client,
     /// The zero of the connection's clock.
     created: Instant,
-    /// When a datagram last arrived, or when a query went out while none was in flight.
-    heard: Instant,
     /// The queries in flight, and the replies not yet taken, by stream.
     streams: HashMap<u64, Stream>,
     /// Why the link takes no more queries. Every exchange on it was woken to learn so.
@@ -266,7 +264,6 @@ impl Link {
             sock,
             client,
             created: now,
-            heard: now,
             streams: HashMap::new(),
             failure: None,
             noted_connect_failure: false,
@@ -290,22 +287,20 @@ impl Link {
         now.saturating_duration_since(self.created).as_millis() as u64
     }
 
-    /// How long the server may stay silent while a query waits.
-    fn silence(&self) -> Duration {
-        Duration::from_millis(silence_limit_ms(self.client.conn().base_pto_ms()))
+    fn waiting(&self) -> bool {
+        self.is_up() && !self.streams.is_empty()
     }
 
     /// When the link has something to do though no datagram arrives: its connection's timers, which
-    /// close an idle one at its idle deadline, and the silence limit while a query waits.
+    /// close an idle one at its idle deadline, and the check on the server while a query waits.
     fn wake_by(&self) -> Option<Instant> {
         if self.failure.is_some() {
             return None;
         }
-        let timer = self.client.conn().next_timeout_ms();
-        let timer = timer.and_then(|due| self.created.checked_add(Duration::from_millis(due)));
-        let waiting = self.is_up() && !self.streams.is_empty();
-        let silent = waiting.then(|| self.heard.checked_add(self.silence()));
-        timer.into_iter().chain(silent.flatten()).min()
+        let conn = self.client.conn();
+        let liveness = self.waiting().then(|| liveness_due_ms(conn)).flatten();
+        let due = conn.next_timeout_ms().into_iter().chain(liveness).min()?;
+        self.created.checked_add(Duration::from_millis(due))
     }
 
     /// Queues `ask`'s query on a new stream. A query that cannot be queued closes the link.
@@ -316,9 +311,6 @@ impl Link {
         now: Instant,
         woken: &mut Vec<usize>,
     ) -> Result<u64, ForwardError> {
-        if self.streams.is_empty() {
-            self.heard = now;
-        }
         let clock = self.clock(now);
         self.client.conn_mut().set_now(clock);
         let stream = match self.client.send(&ask.query.wire, server) {
@@ -350,13 +342,15 @@ impl Link {
         }
     }
 
-    /// Reads what arrived, runs the timers that are due, and sends what is queued. Wakes the
-    /// exchanges a reply came for, or every exchange on the link once it fails.
+    /// Reads what arrived, runs the timers that are due, checks on the server while a query waits,
+    /// and sends what is queued. Wakes the exchanges a reply came for, or every exchange on the
+    /// link once it fails.
     fn drive(&mut self, now: Instant, woken: &mut Vec<usize>) {
         if self.failure.is_some() {
             return;
         }
-        let io = self.exchange_datagrams(now);
+        let clock = self.clock(now);
+        let io = self.take_datagrams(clock);
         let streams = &mut self.streams;
         self.client.replies(|stream, reply| {
             if let Some(entry) = streams.get_mut(&stream) {
@@ -364,7 +358,11 @@ impl Link {
                 woken.push(entry.exchange);
             }
         });
-        match io.err().or_else(|| self.down(now)) {
+        let failure = io
+            .err()
+            .or_else(|| self.down(clock))
+            .or_else(|| flush_out(&self.sock, &mut self.client).err());
+        match failure {
             Some(error) => self.fail(error, woken),
             None => {
                 let alpn = self.protocol.alpn();
@@ -374,8 +372,8 @@ impl Link {
         }
     }
 
-    fn exchange_datagrams(&mut self, now: Instant) -> Result<(), ForwardError> {
-        let clock = self.clock(now);
+    /// Reads what arrived and runs the timers that are due.
+    fn take_datagrams(&mut self, clock: u64) -> Result<(), ForwardError> {
         self.client.conn_mut().set_now(clock);
         let mut buf = [0u8; MAX_RECV_UDP_PAYLOAD as usize];
         for _ in 0..READS_PER_PUMP {
@@ -383,17 +381,17 @@ impl Link {
                 break;
             };
             feed(&mut self.client, &buf[..n])?;
-            self.heard = now;
         }
         let conn = self.client.conn_mut();
         if conn.next_timeout_ms().is_some_and(|due| clock >= due) {
             conn.on_timeout(clock);
         }
-        flush_out(&self.sock, &mut self.client)
+        Ok(())
     }
 
-    /// Why the link can carry no more queries, if it cannot: closed, or silent while one waits.
-    fn down(&self, now: Instant) -> Option<ForwardError> {
+    /// Why the link can carry no more queries, if it cannot: closed, or its server gone while a
+    /// query waits.
+    fn down(&mut self, clock: u64) -> Option<ForwardError> {
         let conn = self.client.conn();
         let name = self.protocol.name();
         if let Some(detail) = conn.close_detail() {
@@ -404,9 +402,12 @@ impl Link {
                 "{name} connection closed: {detail}"
             )));
         }
-        let waiting = self.is_up() && !self.streams.is_empty();
-        (waiting && now.saturating_duration_since(self.heard) >= self.silence())
-            .then(|| ForwardError::Io(format!("No response on the {name} connection")))
+        if !self.waiting() || check_liveness(self.client.conn_mut(), clock) {
+            return None;
+        }
+        Some(ForwardError::Io(format!(
+            "No response on the {name} connection"
+        )))
     }
 
     /// Takes no more queries, and wakes every exchange on the link to learn why.
@@ -575,7 +576,7 @@ impl Links {
         }
     }
 
-    /// Moves on the links whose timers are due or whose server has been silent too long.
+    /// Moves on the links whose timers, or check on a quiet server, are due.
     pub(super) fn on_tick(&mut self, now: Instant) {
         for link in self.links.iter_mut().flatten() {
             if link.wake_by().is_some_and(|at| at <= now) {

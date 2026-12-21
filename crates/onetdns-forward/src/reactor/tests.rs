@@ -7,7 +7,7 @@ use onetdns_tls::TrustStore;
 
 use crate::forwarder::Strategy;
 use crate::source::{clear_response_source, take_response_source, ResponseSource};
-use crate::testing::quic::{quic_upstream, Act};
+use crate::testing::quic::{quic_upstream, slow_upstream, Act};
 use crate::testing::{answer_for, mock_udp, query, spawn_udp_tcp_upstream};
 use crate::upstream::Upstream;
 
@@ -537,7 +537,6 @@ fn a_query_that_times_out_leaves_the_link_up() {
     });
     let doq = || Upstream::doq(upstream.addr, "dns.test");
     let patient = quic_forwarder(doq(), &upstream.trust, Duration::from_secs(2));
-    // Shorter than the silence limit, so the deadline ends the query, not a failed link.
     let hasty = quic_forwarder(doq(), &upstream.trust, Duration::from_millis(400));
     let mut reactor = ForwardReactor::default();
     reactor.submit(&patient, &query("warm.test"), 1, Instant::now());
@@ -564,6 +563,55 @@ fn a_query_that_times_out_leaves_the_link_up() {
         upstream.connections.load(Ordering::Relaxed),
         1,
         "시간이 다 된 질의 하나 때문에 연결을 버렸습니다"
+    );
+}
+
+#[test]
+/// The server acknowledges the PINGs sent while it is slow, so the link waits for the answer.
+fn a_slow_answer_arrives_on_the_link_that_asked() {
+    let address = Ipv4Addr::new(10, 0, 1, 10);
+    let upstream = slow_upstream(b"doq", address);
+    let forwarder = quic_forwarder(
+        Upstream::doq(upstream.addr, "dns.test"),
+        &upstream.trust,
+        Duration::from_secs(4),
+    );
+    let mut reactor = ForwardReactor::default();
+    reactor.submit(&forwarder, &query("slow.test"), 1, Instant::now());
+    let done = run(&mut reactor, 1, Duration::from_secs(5));
+    assert_eq!(
+        done.iter().map(answer).collect::<Vec<_>>(),
+        [(1, Some(address), 0)]
+    );
+    assert_eq!(
+        upstream.connections.load(Ordering::Relaxed),
+        1,
+        "느리게 답하는 서버의 연결을 버렸습니다"
+    );
+}
+
+#[test]
+/// The server acknowledges the query and goes away. With nothing left in flight, only a PING it
+/// never acknowledges shows it gone before the deadline.
+fn a_server_gone_after_acknowledging_fails_its_query_early() {
+    let upstream = quic_upstream(b"doq", "dns.test", |_, _| Act::Vanish);
+    let forwarder = quic_forwarder(
+        Upstream::doq(upstream.addr, "dns.test"),
+        &upstream.trust,
+        Duration::from_secs(4),
+    );
+    let mut reactor = ForwardReactor::default();
+    let started = Instant::now();
+    reactor.submit(&forwarder, &query("gone.test"), 1, started);
+    let done = run(&mut reactor, 1, Duration::from_secs(5));
+    assert!(
+        matches!(done.as_slice(), [Completion::Fail(1, _)]),
+        "답이 없는 질의는 실패해야 합니다"
+    );
+    let waited = started.elapsed();
+    assert!(
+        waited < Duration::from_secs(2),
+        "사라진 서버를 데드라인까지 기다렸습니다: {waited:?}"
     );
 }
 

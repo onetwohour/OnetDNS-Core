@@ -2,7 +2,7 @@ use super::*;
 use crate::conn::limits::MAX_RECV_UDP_PAYLOAD;
 use crate::conn::recovery::ack_ranges;
 use crate::conn::testing::{
-    client_after_longest_retry, client_cfg, packet_kinds, pump, server_cfg,
+    client_after_longest_retry, client_cfg, established_doq_pair, packet_kinds, pump, server_cfg,
 };
 use crate::frame;
 use crate::params::TransportParams;
@@ -318,4 +318,39 @@ fn initial_with_the_longest_retry_token_fits_the_datagram_limit() {
             datagram.len()
         );
     }
+}
+
+#[test]
+/// With nothing else outstanding, a PING still draws an acknowledgment, which tells a live peer
+/// from one that is gone. The acknowledgment restarts the idle timer.
+fn a_ping_is_acknowledged() {
+    let (mut client, mut server) = established_doq_pair();
+    assert_eq!(client.bytes_in_flight(), 0);
+    client.set_now(1_000);
+    client.ping();
+    let ping = client.next_datagram().expect("PING 을 실은 패킷");
+    assert!(
+        client.bytes_in_flight() > 0,
+        "PING 이 ACK 를 요구하지 않았습니다"
+    );
+    server.recv_datagram(&ping).unwrap();
+    let ack = server
+        .next_datagram()
+        .expect("서버가 PING 에 ACK 하지 않았습니다");
+    client.set_now(1_040);
+    client.recv_datagram(&ack).unwrap();
+    assert_eq!(client.bytes_in_flight(), 0);
+    assert_eq!(client.last_activity_ms(), 1_040);
+}
+
+#[test]
+/// A closed connection never sends its queued frames; a PING queued there would only hold memory.
+fn a_closed_connection_queues_no_ping() {
+    let (mut client, _server) = established_doq_pair();
+    client.close(0, "done");
+    client.ping();
+    assert!(
+        client.out_frames_app.is_empty(),
+        "닫힌 연결에 PING 을 넣었습니다"
+    );
 }

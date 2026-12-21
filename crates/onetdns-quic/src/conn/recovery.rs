@@ -352,6 +352,12 @@ impl Connection {
         self.bytes_in_flight
     }
 
+    /// When the idle timer last restarted: the last packet received, or the first ack-eliciting
+    /// packet sent after it.
+    pub fn last_activity_ms(&self) -> u64 {
+        self.last_activity_ms
+    }
+
     /// The Application Data PTO without the exponential backoff.
     pub fn base_pto_ms(&self) -> u64 {
         self.space_pto_ms(APP)

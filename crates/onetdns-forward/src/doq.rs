@@ -11,8 +11,8 @@ use onetdns_quic::{doq, Connection, DoqClient, DoqResponse};
 use onetdns_tls::TrustStore;
 
 use crate::quicdrive::{
-    check_peer_revocation, feed, flush_out, handshake_failed, harvest_sessions,
-    new_client_connection, pump_handshake, read_answer, recv_once, silence_limit_ms, QuicSocket,
+    check_liveness, check_peer_revocation, feed, flush_out, handshake_failed, harvest_sessions,
+    liveness_due_ms, new_client_connection, pump_handshake, read_answer, recv_once, QuicSocket,
     READS_PER_PUMP,
 };
 use crate::trust::TlsCacheScope;
@@ -182,6 +182,12 @@ impl DoqConn {
         self.created.checked_add(Duration::from_millis(due))
     }
 
+    /// When a query waiting on the connection next checks on the server.
+    pub(crate) fn liveness_due(&self) -> Option<Instant> {
+        let due = liveness_due_ms(self.client.conn())?;
+        self.created.checked_add(Duration::from_millis(due))
+    }
+
     /// True once a query can go out: the handshake is done, or the query can ride in early data.
     fn can_ask(&self) -> bool {
         let conn = self.client.conn();
@@ -189,10 +195,9 @@ impl DoqConn {
     }
 
     /// Reads what a non-blocking socket holds, runs the timers that are due, and sends what is
-    /// queued. True when a datagram arrived.
-    fn pump(&mut self) -> Result<bool, ForwardError> {
+    /// queued.
+    fn pump(&mut self) -> Result<(), ForwardError> {
         let mut buf = [0u8; onetdns_quic::MAX_RECV_UDP_PAYLOAD as usize];
-        let mut got = false;
         let now = self.now_ms();
         self.client.conn_mut().set_now(now);
         for _ in 0..READS_PER_PUMP {
@@ -200,15 +205,13 @@ impl DoqConn {
                 break;
             };
             feed(&mut self.client, &buf[..n])?;
-            got = true;
         }
         let now = self.now_ms();
         let conn = self.client.conn_mut();
         if conn.next_timeout_ms().is_some_and(|due| now >= due) {
             conn.on_timeout(now);
         }
-        flush_out(&self.sock, &mut self.client)?;
-        Ok(got)
+        flush_out(&self.sock, &mut self.client)
     }
 
     /// Returns the query's stream.
@@ -281,23 +284,17 @@ impl DoqConn {
             }
         }
         let sid = self.send_query(wire)?;
-        Ok(Some(Asked {
-            sid,
-            last_rx: Instant::now(),
-            silence: Duration::from_millis(silence_limit_ms(self.client.conn().base_pto_ms())),
-        }))
+        Ok(Some(Asked { sid }))
     }
 
     /// On a non-blocking socket, moves `asked` on. Some once it is over.
     pub(crate) fn poll_answer(
         &mut self,
-        asked: &mut Asked,
+        asked: &Asked,
         request: &Message,
     ) -> Option<Result<Message, ForwardError>> {
-        match self.pump() {
-            Ok(true) => asked.last_rx = Instant::now(),
-            Ok(false) => {}
-            Err(error) => return Some(Err(error)),
+        if let Err(error) = self.pump() {
+            return Some(Err(error));
         }
         if let Some(result) = self.answer(asked.sid, request) {
             return Some(result);
@@ -305,26 +302,17 @@ impl DoqConn {
         if self.client.conn().is_closed() {
             return Some(Err(closed_by_server()));
         }
-        if asked.last_rx.elapsed() >= asked.silence {
+        let now = self.now_ms();
+        if !check_liveness(self.client.conn_mut(), now) {
             return Some(Err(silent()));
         }
-        None
+        flush_out(&self.sock, &mut self.client).err().map(Err)
     }
 }
 
-/// A query sent over a non-blocking connection. Total silence after it ends the query before the
-/// deadline: a server gone mid-query would otherwise hold it to the end.
+/// A query sent over a non-blocking connection.
 pub(crate) struct Asked {
     sid: u64,
-    last_rx: Instant,
-    silence: Duration,
-}
-
-impl Asked {
-    /// When the silence limit runs out.
-    pub(crate) fn wake_by(&self) -> Instant {
-        self.last_rx + self.silence
-    }
 }
 
 fn closed_by_server() -> ForwardError {
@@ -343,23 +331,18 @@ fn roundtrip(
     deadline: Instant,
 ) -> Result<Message, ForwardError> {
     let sid = c.send_query(wire)?;
-    let silence_limit = Duration::from_millis(silence_limit_ms(c.client.conn().base_pto_ms()));
-    let mut last_rx = Instant::now();
     let mut buf = [0u8; onetdns_quic::MAX_RECV_UDP_PAYLOAD as usize];
     while Instant::now() < deadline {
         if c.client.conn().is_closed() {
             return Err(closed_by_server());
         }
-        let now = c.now_ms();
-        c.client.conn_mut().set_now(now);
-        if recv_once(&c.sock, &mut c.client, &mut buf)? {
-            last_rx = Instant::now();
-        } else {
+        if !recv_once(&c.sock, &mut c.client, c.created, &mut buf)? {
             let now = c.now_ms();
             c.client.conn_mut().on_timeout(now);
-            if last_rx.elapsed() >= silence_limit {
-                return Err(silent());
-            }
+        }
+        let now = c.now_ms();
+        if !check_liveness(c.client.conn_mut(), now) {
+            return Err(silent());
         }
         flush_out(&c.sock, &mut c.client)?;
         if let Some(result) = c.answer(sid, request) {
@@ -382,7 +365,7 @@ mod tests {
 
     use crate::forwarder::Forwarder;
     use crate::testing::answer_for;
-    use crate::testing::quic::{quic_upstream, Act};
+    use crate::testing::quic::{quic_upstream, slow_upstream, Act};
     use crate::upstream::Upstream;
 
     fn doq_server(ip: Ipv4Addr) -> (SocketAddr, Arc<TrustStore>) {
@@ -472,6 +455,46 @@ mod tests {
         assert!(
             elapsed < Duration::from_secs(2),
             "5초 데드라인을 소진하지 않아야 함: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    /// The server acknowledges the PINGs sent while it is slow, so the query waits for the answer
+    /// on the same connection.
+    fn doq_slow_answer_arrives_on_the_same_connection() {
+        let address = Ipv4Addr::new(9, 9, 9, 1);
+        let upstream = slow_upstream(b"doq", address);
+        let fwd = Forwarder::with_upstreams(
+            vec![Upstream::doq(upstream.addr, "dns.test")],
+            Duration::from_secs(5),
+        )
+        .with_trust(upstream.trust);
+        let r = fwd.resolve(&q(0x1, "slow.test")).unwrap();
+        assert_eq!(r.answers[0].rdata, RData::A(address));
+        assert_eq!(
+            upstream.connections.load(Ordering::Relaxed),
+            1,
+            "느리게 답하는 서버의 연결을 버렸습니다"
+        );
+    }
+
+    #[test]
+    /// The server acknowledges the query and goes away. With nothing left in flight, only a PING
+    /// it never acknowledges shows it gone before the deadline.
+    fn doq_server_gone_after_acknowledging_fails_fast() {
+        let upstream = quic_upstream(b"doq", "dns.test", |_, _| Act::Vanish);
+        let fwd = Forwarder::with_upstreams(
+            vec![Upstream::doq(upstream.addr, "dns.test")],
+            Duration::from_secs(5),
+        )
+        .with_trust(upstream.trust);
+        let start = Instant::now();
+        let result = fwd.resolve(&q(0x1, "gone.test"));
+        let elapsed = start.elapsed();
+        assert!(result.is_err(), "{result:?}");
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "사라진 서버를 데드라인까지 기다렸습니다: {elapsed:?}"
         );
     }
 
