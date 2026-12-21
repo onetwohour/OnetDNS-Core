@@ -12,7 +12,7 @@ mod store;
 #[cfg(test)]
 mod testing;
 
-pub use message::{make_server_duid, valid_duid};
+pub use message::{make_server_duid, valid_duid, MAX_DUID_LEN};
 pub use pool::{save_unlocked, Lease6Pool};
 pub use socket::spawn_dhcp6;
 

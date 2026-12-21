@@ -312,6 +312,9 @@ pub(crate) fn edge_service_preflight(cfg: &Config) -> Result<(), String> {
     Ok(())
 }
 
+/// The hex this server writes for the longest DUID, and a line ending an editor may add.
+const DUID_FILE_MAX: u64 = 2 * dhcp6::MAX_DUID_LEN as u64 + 2;
+
 /// Clients recognize this server by its identifier, so the same one must survive restarts.
 fn load_or_create_server_duid6(lease_file: Option<&str>) -> Result<Vec<u8>, String> {
     let generate = || {
@@ -322,15 +325,27 @@ fn load_or_create_server_duid6(lease_file: Option<&str>) -> Result<Vec<u8>, Stri
     let Some(lease_file) = lease_file else {
         return Ok(generate());
     };
+    use std::io::ErrorKind;
+
     let path = std::path::PathBuf::from(format!("{lease_file}.duid"));
-    match read_text_limited(&path, 4096) {
+    let corrupted = || onetdns_core::warn!(event = "dhcp6.duid_regenerated", path = %path.display(), "DHCPv6 DUID file was corrupted; created a new identifier");
+    match read_text_limited(&path, DUID_FILE_MAX) {
         Ok(text) => {
             if let Some(duid) = from_hex(text.trim()).filter(|duid| dhcp6::valid_duid(duid)) {
                 return Ok(duid);
             }
-            onetdns_core::warn!(event = "dhcp6.duid_regenerated", path = %path.display(), "DHCPv6 DUID file was corrupted; created a new identifier");
+            corrupted();
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        // Too large or not text: corrupted like bad hex.
+        Err(error)
+            if matches!(
+                error.kind(),
+                ErrorKind::FileTooLarge | ErrorKind::InvalidData
+            ) =>
+        {
+            corrupted();
+        }
         Err(error) => {
             return Err(format!(
                 "Could not read the DHCPv6 DUID file ({}): {error}",
@@ -939,6 +954,27 @@ mod tests {
         let regenerated = load_or_create_server_duid6(lease_path.to_str()).unwrap();
         assert!((3..=130).contains(&regenerated.len()));
         assert_ne!(regenerated.len(), 131);
+    }
+
+    #[test]
+    /// A file too large to hold a DUID or not text is corrupted like bad hex, not an error.
+    fn an_oversized_or_binary_duid_file_is_replaced() {
+        let dir = ScratchDir::new();
+        let lease_path = dir.join("dhcp6-duid");
+        let duid_path = std::path::PathBuf::from(format!("{}.duid", lease_path.display()));
+        let longest = "ab".repeat(dhcp6::MAX_DUID_LEN);
+
+        std::fs::write(&duid_path, format!("{longest}\r\n")).unwrap();
+        assert_eq!(
+            load_or_create_server_duid6(lease_path.to_str()).unwrap(),
+            vec![0xab; dhcp6::MAX_DUID_LEN]
+        );
+        for corrupted in [format!("{longest}\r\n ").into_bytes(), vec![0xff; 4]] {
+            std::fs::write(&duid_path, corrupted).unwrap();
+            let replaced = load_or_create_server_duid6(lease_path.to_str()).unwrap();
+            assert!(dhcp6::valid_duid(&replaced));
+            assert_ne!(replaced, vec![0xab; dhcp6::MAX_DUID_LEN]);
+        }
     }
 
     fn lease_sync_pool() -> Arc<Mutex<dhcp::LeasePool>> {

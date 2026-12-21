@@ -5,7 +5,7 @@ use std::net::Ipv6Addr;
 /// 2-byte DUID type plus at least a 1-byte identifier.
 const MIN_DUID_LEN: usize = 3;
 /// 2-byte DUID type plus at most a 128-byte identifier.
-pub(super) const MAX_DUID_LEN: usize = 130;
+pub const MAX_DUID_LEN: usize = 130;
 /// Without extension headers.
 pub(super) const MAX_STANDARD_IPV6_UDP_PAYLOAD: usize = u16::MAX as usize - 8;
 /// One byte past the largest standard payload, to tell an oversized datagram apart.
