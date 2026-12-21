@@ -570,10 +570,11 @@ fn cache_decoder_never_panics_on_resealed_mutations() {
         out
     };
 
+    // Never below the default: a few mutations may all be rejected and fail the acceptance check.
     let iters = std::env::var("ONETDNS_SWEEP_ITERS")
         .ok()
         .and_then(|value| value.parse::<u64>().ok())
-        .map(|value| (value / 200).clamp(1, 20_000))
+        .map(|value| (value / 200).clamp(200, 20_000))
         .unwrap_or(200);
 
     let mut state = 0x243F_6A88_85A3_08D3u64;
