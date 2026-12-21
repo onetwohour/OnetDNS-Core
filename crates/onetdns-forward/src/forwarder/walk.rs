@@ -1,0 +1,178 @@
+//! One query's way through a forwarder's upstreams: which to ask next, how long each try may take,
+//! and what each answer means. The blocking path and the reactor both drive a `Walk`, so they ask
+//! the same upstreams in the same order and settle on the same answer.
+
+use std::ops::Range;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use onetdns_proto::Message;
+
+use super::{Forwarder, Strategy};
+use crate::classify::{keep_best, observe_non_final, response_class, RespClass};
+use crate::deadline::{attempt_timeout, deadline_after};
+use crate::stats::UpstreamStat;
+use crate::ForwardError;
+
+/// Upstreams ranked without allocating; past this many, the ranking goes on the heap. An index
+/// below it fits in a byte.
+const RANKED_ON_STACK: usize = 16;
+
+/// Which upstream is asked at each position.
+enum Order {
+    /// `(start + position) % len`.
+    Rotated {
+        start: usize,
+        len: usize,
+    },
+    /// Best rank first.
+    Ranked {
+        len: usize,
+        upstreams: [u8; RANKED_ON_STACK],
+    },
+    RankedLong(Box<[usize]>),
+}
+
+impl Order {
+    /// Orders upstreams by latency average and consecutive failures. Failing upstreams sink but are
+    /// never excluded, so they keep a chance to show recovery.
+    fn ranked(forwarder: &Forwarder) -> Self {
+        let stats = forwarder.stats.as_slice();
+        let len = stats.len();
+        // The shared counter is written only while some upstream still lacks samples.
+        let probe_start = if stats.iter().any(UpstreamStat::unmeasured) {
+            forwarder.rr.fetch_add(1, Ordering::Relaxed)
+        } else {
+            0
+        };
+        let rank = |index: usize| stats[index].rank(index, len, probe_start);
+        // Ranks are read once each: they change under other queries, and a sort comparing values
+        // that move may panic.
+        let by_rank = |a: &(f64, usize), b: &(f64, usize)| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1));
+        if len <= RANKED_ON_STACK {
+            let mut ranked = [(0.0, 0); RANKED_ON_STACK];
+            for (index, entry) in ranked[..len].iter_mut().enumerate() {
+                *entry = (rank(index), index);
+            }
+            ranked[..len].sort_unstable_by(by_rank);
+            let mut upstreams = [0; RANKED_ON_STACK];
+            for (slot, &(_, index)) in upstreams.iter_mut().zip(&ranked[..len]) {
+                *slot = index as u8;
+            }
+            Order::Ranked { len, upstreams }
+        } else {
+            let mut ranked: Vec<_> = (0..len).map(|index| (rank(index), index)).collect();
+            ranked.sort_unstable_by(by_rank);
+            Order::RankedLong(ranked.into_iter().map(|(_, index)| index).collect())
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Order::Rotated { len, .. } | Order::Ranked { len, .. } => *len,
+            Order::RankedLong(upstreams) => upstreams.len(),
+        }
+    }
+
+    fn at(&self, position: usize) -> usize {
+        match self {
+            Order::Rotated { start, len } => (start + position) % len,
+            Order::Ranked { upstreams, .. } => usize::from(upstreams[position]),
+            Order::RankedLong(upstreams) => upstreams[position],
+        }
+    }
+}
+
+pub(crate) struct Walk {
+    order: Order,
+    /// Positions handed out so far.
+    taken: usize,
+    deadline: std::time::Instant,
+    best: Option<(RespClass, Message)>,
+    last: ForwardError,
+}
+
+impl Walk {
+    /// Starts at the upstream the forwarder's strategy picks. The forwarder has at least one.
+    pub(crate) fn start(forwarder: &Forwarder) -> Self {
+        let len = forwarder.upstreams.len();
+        let rotated = |step: usize| Order::Rotated {
+            start: forwarder.rr.fetch_add(step, Ordering::Relaxed) % len,
+            len,
+        };
+        let order = match forwarder.strategy {
+            Strategy::Sequential => Order::Rotated { start: 0, len },
+            Strategy::RoundRobin => rotated(1),
+            Strategy::Parallel => rotated(forwarder.batch()),
+            Strategy::QueryStatistics => Order::ranked(forwarder),
+        };
+        Walk {
+            order,
+            taken: 0,
+            deadline: deadline_after(forwarder.timeout),
+            best: None,
+            last: ForwardError::Timeout,
+        }
+    }
+
+    /// Upstreams not yet asked.
+    pub(crate) fn left(&self) -> usize {
+        self.order.len() - self.taken
+    }
+
+    /// The positions of the next `count` upstreams to ask at once, and how long their tries may
+    /// take: the time left, split evenly across the batches of `batch` it takes to ask every
+    /// upstream left. None once every upstream was asked or no time is left.
+    pub(crate) fn take(&mut self, count: usize, batch: usize) -> Option<(Range<usize>, Duration)> {
+        let left = self.left();
+        let timeout = attempt_timeout(self.deadline, left.div_ceil(batch.max(1)))?;
+        let positions = self.taken..self.taken + count.clamp(1, left);
+        self.taken = positions.end;
+        Some((positions, timeout))
+    }
+
+    /// The upstream asked at `position`.
+    pub(crate) fn upstream(&self, position: usize) -> usize {
+        self.order.at(position)
+    }
+
+    /// Takes `upstream`'s result. Some once it is the final answer, which ends the walk; other
+    /// answers are kept in case no upstream does better.
+    pub(crate) fn settle(
+        &mut self,
+        forwarder: &Forwarder,
+        upstream: usize,
+        elapsed: Duration,
+        result: Result<Message, ForwardError>,
+        request: &Message,
+    ) -> Option<Message> {
+        match result {
+            Ok(mut response) => {
+                response.header.id = request.header.id;
+                let class = response_class(request, &response);
+                forwarder.record_upstream_result(upstream, elapsed, class == RespClass::Final);
+                if class == RespClass::Final {
+                    return Some(response);
+                }
+                observe_non_final(
+                    &forwarder.upstreams[upstream],
+                    &forwarder.stats[upstream],
+                    class,
+                    request,
+                    &response,
+                );
+                keep_best(&mut self.best, class, response);
+            }
+            Err(error) => {
+                forwarder.record_upstream_result(upstream, elapsed, false);
+                self.last = error;
+            }
+        }
+        None
+    }
+
+    /// The best answer that was not final, or the last failure.
+    pub(crate) fn finish(self) -> Result<Message, ForwardError> {
+        self.best.map(|(_, message)| message).ok_or(self.last)
+    }
+}

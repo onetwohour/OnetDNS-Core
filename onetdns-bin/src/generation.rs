@@ -461,7 +461,7 @@ struct Control {
 
 /// What a generation starts before its management API and query handler.
 struct Parts {
-    forward_slot: native::ResolverSlot,
+    forward_slot: native::ForwardSlot,
     /// What the forward backend was seeded with from the saved upstream statistics.
     upstream_seed: Vec<onetdns_forward::UpstreamStatReport>,
     /// Resolves the host names in the server's own HTTP requests.
@@ -579,14 +579,13 @@ impl Generation {
     fn start_forward(
         &self,
     ) -> BoxResult<(
-        native::ResolverSlot,
+        native::ForwardSlot,
         Vec<onetdns_forward::UpstreamStatReport>,
     )> {
         if !backend_uses_forward(self.cfg.backend) {
-            let unbuilt = native::ResolverSlot::new(Arc::new(native::UnbuiltForward));
-            return Ok((unbuilt, Vec::new()));
+            return Ok((native::ForwardSlot::default(), Vec::new()));
         }
-        let (resolver, stats) =
+        let (forwarder, stats) =
             build_forward_backend(&self.cfg).map_err(|error| crate::anyhow!(error))?;
         let mut upstream_seed = Vec::new();
         if let Some(path) = upstream_stats_path(self.config_path.as_deref()) {
@@ -594,7 +593,7 @@ impl Generation {
             stats.seed(&upstream_seed);
         }
         *self.slots.forward_stats.lock_recover() = Some(stats);
-        Ok((native::ResolverSlot::new(resolver), upstream_seed))
+        Ok((native::ForwardSlot::new(Some(forwarder)), upstream_seed))
     }
 
     /// Loads the MAC vendor database, follows the neighbor table, and starts the edge services

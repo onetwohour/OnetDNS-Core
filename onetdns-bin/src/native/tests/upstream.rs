@@ -55,7 +55,7 @@ fn mock_upstream_with_untrusted_ad() -> SocketAddr {
 
 #[test]
 fn forward_backend_never_reasserts_unvalidated_ad() {
-    let backend = NativeBackend::Forward(Forwarder::new(
+    let backend = NativeBackend::forward(Forwarder::new(
         vec![mock_upstream_with_untrusted_ad()],
         Duration::from_secs(2),
     ));
@@ -77,7 +77,7 @@ fn forward_backend_never_reasserts_unvalidated_ad() {
 /// server does not serve, and since cache hits lose the bit, two paths of one server would answer
 /// differently. The authority layer above sets it for this server's zones.
 fn the_forward_backend_does_not_echo_the_upstream_authoritative_bit() {
-    let backend = NativeBackend::Forward(Forwarder::new(
+    let backend = NativeBackend::forward(Forwarder::new(
         vec![mock_upstream_authoritative()],
         Duration::from_secs(2),
     ));
@@ -307,7 +307,7 @@ fn ede_passthrough_from_upstream() {
         )),
         Arc::new(IpAcl::allow_all()),
         vec![],
-        Arc::new(NativeBackend::Forward(Forwarder::new(
+        Arc::new(NativeBackend::forward(Forwarder::new(
             vec![mock_upstream_ede()],
             Duration::from_secs(2),
         ))),
@@ -417,7 +417,7 @@ fn per_client_upstream_match_prefers_specific_resolver() {
         ))),
         Arc::new(IpAcl::allow_all()),
         vec![],
-        Arc::new(NativeBackend::Forward(Forwarder::new(
+        Arc::new(NativeBackend::forward(Forwarder::new(
             vec![default],
             Duration::from_secs(2),
         ))),
@@ -427,7 +427,7 @@ fn per_client_upstream_match_prefers_specific_resolver() {
         vec!["127.0.0.1/32".parse().unwrap()],
         vec![],
         vec![specific.to_string()],
-        Arc::new(NativeBackend::Forward(Forwarder::new(
+        Arc::new(NativeBackend::forward(Forwarder::new(
             vec![specific],
             Duration::from_secs(2),
         ))),
@@ -611,7 +611,7 @@ fn dns64_synthesizes_aaaa() {
         shared_filter(SnapshotCell::from_pointee(engine)),
         Arc::new(IpAcl::allow_all()),
         vec![],
-        Arc::new(NativeBackend::Forward(Forwarder::new(
+        Arc::new(NativeBackend::forward(Forwarder::new(
             vec![dns64_upstream()],
             Duration::from_secs(2),
         ))),
@@ -673,7 +673,7 @@ fn dns64_does_not_mask_servfail() {
         shared_filter(SnapshotCell::from_pointee(engine)),
         Arc::new(IpAcl::allow_all()),
         vec![],
-        Arc::new(NativeBackend::Forward(Forwarder::new(
+        Arc::new(NativeBackend::forward(Forwarder::new(
             vec![dns64_servfail_aaaa_upstream()],
             Duration::from_secs(2),
         ))),

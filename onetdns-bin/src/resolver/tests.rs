@@ -8,7 +8,7 @@ fn default_chain() -> DefaultChain {
     let shutdown = Arc::new(AtomicBool::new(false));
     DefaultChain {
         base: ResolverBase {
-            forward_slot: native::ResolverSlot::new(Arc::new(native::UnbuiltForward)),
+            forward_slot: native::ForwardSlot::default(),
             recurse: RecursiveBase {
                 block_ttl: block_ttl.clone(),
                 filter: Arc::new(SharedFilter::from_pointee(

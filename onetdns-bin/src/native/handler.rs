@@ -120,7 +120,7 @@ impl Handler for NativeServer {
     /// the worker left the loop, those exchanges would stall and their clients get no answer.
     fn reactor_active(&self) -> bool {
         self.reactor_lane.is_some()
-            && (self.features.load().lanes.reactor
+            && (self.features.load().reactor_resolves()
                 || LANE.with(|slot| {
                     slot.borrow()
                         .as_ref()
@@ -136,7 +136,7 @@ impl Handler for NativeServer {
         LANE.with(|slot| {
             slot.borrow()
                 .as_ref()
-                .is_none_or(|st| st.reactor.live() < lane.inflight)
+                .is_none_or(|st| st.live() < lane.inflight)
         })
     }
 
@@ -145,7 +145,7 @@ impl Handler for NativeServer {
         LANE.with(|slot| {
             slot.borrow()
                 .as_ref()
-                .and_then(|st| st.reactor.next_deadline_in(now))
+                .and_then(|st| st.next_deadline_in(now))
                 .map_or(i32::MAX, onetdns_core::poll::poll_millis)
         })
     }
@@ -170,21 +170,15 @@ impl Handler for NativeServer {
         out: &mut onetdns_proto::Writer,
         now: std::time::Instant,
     ) -> onetdns_runtime::ReactorDisposition {
-        use onetdns_recurse::reactor::SubmitOutcome;
         use onetdns_runtime::ReactorDisposition as R;
         let Some(lane) = &self.reactor_lane else {
             return R::Fallback;
         };
         let f = self.features.load();
-        if !f.lanes.reactor {
+        if !f.reactor_resolves() {
             return R::Fallback;
         }
-        let Some(runtime) = f
-            .lane_runtime
-            .as_ref()
-            .filter(|runtime| runtime.recursor.is_some())
-            .cloned()
-        else {
+        let Some(runtime) = f.lane_runtime.clone() else {
             return R::Fallback;
         };
         let epoch = runtime.cache.epoch();
@@ -310,7 +304,6 @@ impl Handler for NativeServer {
             return R::Respond;
         }
 
-        let qname = request.questions[0].name.clone();
         LANE.with(|slot| {
             let mut st = slot.borrow_mut();
             if st.as_ref().is_some_and(|state| {
@@ -339,46 +332,38 @@ impl Handler for NativeServer {
             if self.rate_limiters.check(&client) == RateDecision::Throttle {
                 return R::Fallback;
             }
-            let st = st.get_or_insert_with(|| LaneState::new(lane.chain.clone(), runtime.clone()));
-            let token = st.next;
-            match st.reactor.submit(
-                runtime
-                    .recursor
-                    .as_ref()
-                    .expect("Only generations with a recursive resolver passed the check above"),
-                qname,
-                qtype,
-                token,
-                now,
-                request.header.checking_disabled,
-            ) {
-                SubmitOutcome::Accepted | SubmitOutcome::Merged => {
-                    // The completion counts the CNAME chain.
-                    Self::count_fast_answer(&client, &request.questions[0].name, qtype, &[]);
-                    st.next = st.next.wrapping_add(1);
-                    if let Some(recorder) = self.events() {
-                        recorder.record_cache(false);
-                    }
-                    st.clients.insert(
-                        token,
-                        LaneClient {
-                            src: ctx.src,
-                            raw: packet.to_vec(),
-                            request,
-                            client: *client,
-                            submitted: now,
-                            epoch,
-                            features: f.as_arc().clone(),
-                            filter: filter.as_arc().clone(),
-                        },
-                    );
-                    R::Submitted
-                }
-                SubmitOutcome::Rejected | SubmitOutcome::Failed => {
-                    self.rate_limiters.refund(&client);
-                    R::Fallback
-                }
+            if st.is_none() {
+                *st = LaneState::new(lane.chain.clone(), runtime.clone());
             }
+            let Some(st) = st.as_mut() else {
+                self.rate_limiters.refund(&client);
+                return R::Fallback;
+            };
+            let token = st.next;
+            if !st.submit(&request, token, now) {
+                self.rate_limiters.refund(&client);
+                return R::Fallback;
+            }
+            // The completion counts the CNAME chain.
+            Self::count_fast_answer(&client, &request.questions[0].name, qtype, &[]);
+            st.next = st.next.wrapping_add(1);
+            if let Some(recorder) = self.events() {
+                recorder.record_cache(false);
+            }
+            st.clients.insert(
+                token,
+                LaneClient {
+                    src: ctx.src,
+                    raw: packet.to_vec(),
+                    request,
+                    client: *client,
+                    submitted: now,
+                    epoch,
+                    features: f.as_arc().clone(),
+                    filter: filter.as_arc().clone(),
+                },
+            );
+            R::Submitted
         })
     }
 
@@ -397,10 +382,8 @@ impl Handler for NativeServer {
         LANE.with(|slot| {
             let mut st = slot.borrow_mut();
             let Some(st) = st.as_mut() else { return };
-            let mut comps = Vec::new();
-            st.pump(fds, base, map, now, &mut comps);
-            self.lane_drain_fallback(st, out);
-            self.lane_finish(st, comps, out);
+            st.pump(fds, base, map, now);
+            self.lane_finish(st, out);
         })
     }
 
@@ -416,17 +399,8 @@ impl Handler for NativeServer {
         LANE.with(|slot| {
             let mut st = slot.borrow_mut();
             let Some(st) = st.as_mut() else { return };
-            let mut comps = Vec::new();
-            st.reactor.on_tick(
-                st.runtime
-                    .recursor
-                    .as_ref()
-                    .expect("The in-flight lane generation has a recursive resolver"),
-                now,
-                &mut comps,
-            );
-            self.lane_drain_fallback(st, out);
-            self.lane_finish(st, comps, out);
+            st.on_tick(now);
+            self.lane_finish(st, out);
         })
     }
 

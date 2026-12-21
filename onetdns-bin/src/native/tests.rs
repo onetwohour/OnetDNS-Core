@@ -145,23 +145,46 @@ fn spawn_parity_authority() -> std::net::SocketAddr {
     addr
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// How the parity server resolves a miss: by recursion from the parity authority, or by forwarding
+/// to it.
+enum Parity {
+    Recurse,
+    #[cfg_attr(not(unix), allow(dead_code))]
+    Forward,
+}
+
 fn parity_server_with(
     authority: std::net::SocketAddr,
+    parity: Parity,
     with_lane: bool,
     recorder: Option<onetdns_control::Recorder>,
 ) -> NativeServer {
-    let recursor = Arc::new(
-        onetdns_recurse::Recursor::new(vec![authority], std::time::Duration::from_millis(800))
-            .with_server_acl(vec![], vec!["127.0.0.0/8".parse().unwrap()]),
-    );
-    let backend = Arc::new(NativeBackend::Recurse {
-        recursor: recursor.clone(),
-        ns_rpz: None,
-        block_ttl: Arc::new(AtomicU32::new(60)),
-        local_ttl: Arc::new(AtomicU32::new(60)),
-    });
-    let layer =
-        crate::cache::CacheLayer::new(backend, 64, 1, 0, 86_400, 0, 86_400).with_recorder(recorder);
+    let timeout = std::time::Duration::from_millis(800);
+    let (backend, lane) = match parity {
+        Parity::Recurse => {
+            let recursor = Arc::new(
+                onetdns_recurse::Recursor::new(vec![authority], timeout)
+                    .with_server_acl(vec![], vec!["127.0.0.0/8".parse().unwrap()]),
+            );
+            let backend = NativeBackend::Recurse {
+                recursor: recursor.clone(),
+                ns_rpz: None,
+                block_ttl: Arc::new(AtomicU32::new(60)),
+                local_ttl: Arc::new(AtomicU32::new(60)),
+            };
+            (backend, LaneResolver::Recurse(recursor))
+        }
+        Parity::Forward => {
+            let forwarder = Arc::new(Forwarder::new(vec![authority], timeout));
+            (
+                NativeBackend::Forward(forwarder.clone()),
+                LaneResolver::Forward(forwarder),
+            )
+        }
+    };
+    let layer = crate::cache::CacheLayer::new(Arc::new(backend), 64, 1, 0, 86_400, 0, 86_400)
+        .with_recorder(recorder);
     let cache = layer.handle();
     let server = NativeServer::new(
         shared_filter(SnapshotCell::from_pointee(
@@ -173,7 +196,7 @@ fn parity_server_with(
         60,
     );
     if with_lane {
-        server.with_reactor_lane(recursor, cache, 32)
+        server.with_reactor_lane_runtime(Some(lane), cache, 32)
     } else {
         server
     }
@@ -181,6 +204,7 @@ fn parity_server_with(
 
 fn parity_server_recording(
     authority: std::net::SocketAddr,
+    parity: Parity,
     with_lane: bool,
 ) -> (NativeServer, onetdns_control::Stats) {
     let (recorder, stats) = onetdns_control::channel(
@@ -195,7 +219,7 @@ fn parity_server_recording(
         },
         onetdns_control::PersistOpts::default(),
     );
-    let server = parity_server_with(authority, with_lane, Some(recorder.clone()));
+    let server = parity_server_with(authority, parity, with_lane, Some(recorder.clone()));
     (server.with_recorder(Some(recorder)), stats)
 }
 
@@ -210,7 +234,7 @@ fn server_with_chain(
     wrap: impl FnOnce(Arc<dyn Resolver>) -> Arc<dyn Resolver>,
 ) -> NativeServer {
     let engine = onetdns_filter::build_from_str(block_list, "", BlockResponse::NxDomain);
-    let base: Arc<dyn Resolver> = Arc::new(NativeBackend::Forward(Forwarder::new(
+    let base: Arc<dyn Resolver> = Arc::new(NativeBackend::forward(Forwarder::new(
         vec![mock_upstream()],
         Duration::from_secs(2),
     )));
@@ -424,7 +448,7 @@ fn server_with_upstream(upstream: SocketAddr) -> NativeServer {
         )),
         Arc::new(IpAcl::allow_all()),
         vec![],
-        Arc::new(NativeBackend::Forward(Forwarder::new(
+        Arc::new(NativeBackend::forward(Forwarder::new(
             vec![upstream],
             Duration::from_secs(2),
         ))),

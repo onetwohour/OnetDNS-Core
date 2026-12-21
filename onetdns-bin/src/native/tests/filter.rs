@@ -139,7 +139,7 @@ fn rpz_ip_blocks_resolved_answer_unless_a_higher_trigger_matched() {
         shared_filter(SnapshotCell::from_pointee(engine)),
         Arc::new(IpAcl::allow_all()),
         vec![],
-        Arc::new(NativeBackend::Forward(Forwarder::new(
+        Arc::new(NativeBackend::forward(Forwarder::new(
             vec![mock_upstream()],
             Duration::from_secs(2),
         ))),
@@ -422,7 +422,7 @@ fn an_rpz_wildcard_target_puts_the_query_name_before_the_garden() {
         shared_filter(SnapshotCell::from_pointee(engine)),
         Arc::new(IpAcl::allow_all()),
         vec![],
-        Arc::new(NativeBackend::Forward(Forwarder::new(
+        Arc::new(NativeBackend::forward(Forwarder::new(
             vec![mock_upstream()],
             Duration::from_secs(2),
         ))),
@@ -560,7 +560,7 @@ fn filter_block_records_the_subscription_list() {
         )),
         Arc::new(IpAcl::allow_all()),
         vec![],
-        Arc::new(NativeBackend::Forward(Forwarder::new(
+        Arc::new(NativeBackend::forward(Forwarder::new(
             vec![mock_upstream()],
             Duration::from_secs(2),
         ))),
@@ -606,7 +606,7 @@ fn rewrite_uses_local_ttl_instead_of_block_ttl() {
         shared_filter(SnapshotCell::from_pointee(engine)),
         Arc::new(IpAcl::allow_all()),
         vec![],
-        Arc::new(NativeBackend::Forward(Forwarder::new(
+        Arc::new(NativeBackend::forward(Forwarder::new(
             vec![mock_upstream()],
             Duration::from_secs(2),
         ))),
@@ -1087,7 +1087,7 @@ fn local_answers_win_over_the_local_only_cut() {
         true, true, true,
     ));
     let ttl = Arc::new(std::sync::atomic::AtomicU32::new(60));
-    let base: Arc<dyn Resolver> = Arc::new(NativeBackend::Forward(Forwarder::new(
+    let base: Arc<dyn Resolver> = Arc::new(NativeBackend::forward(Forwarder::new(
         vec![mock_upstream()],
         Duration::from_secs(2),
     )));

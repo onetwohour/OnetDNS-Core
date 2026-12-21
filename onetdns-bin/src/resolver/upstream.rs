@@ -404,7 +404,7 @@ pub(crate) fn build_client_upstream_routes(
         let fwd = onetdns_forward::Forwarder::with_upstreams(ups, timeout)
             .with_strategy(forward_strategy(cfg.upstream_strategy))
             .with_parallel_limit(cfg.upstream_concurrency);
-        let backend: Arc<dyn native::Resolver> = Arc::new(native::NativeBackend::Forward(fwd));
+        let backend: Arc<dyn native::Resolver> = Arc::new(native::NativeBackend::forward(fwd));
         routes.push(native::ClientUpstream::new(
             c.ids.clone(),
             ids,
@@ -417,7 +417,13 @@ pub(crate) fn build_client_upstream_routes(
 
 pub(crate) fn build_forward_backend(
     cfg: &Config,
-) -> Result<(Arc<dyn native::Resolver>, onetdns_forward::ForwardStats), String> {
+) -> Result<
+    (
+        Arc<onetdns_forward::Forwarder>,
+        onetdns_forward::ForwardStats,
+    ),
+    String,
+> {
     ensure_resolution_sources_not_self(cfg)?;
     let upstreams = native_upstreams(
         &cfg.upstreams,
@@ -453,7 +459,7 @@ pub(crate) fn build_forward_backend(
     .with_strategy(forward_strategy(cfg.upstream_strategy))
     .with_parallel_limit(cfg.upstream_concurrency);
     let stats = forwarder.stats_handle();
-    Ok((Arc::new(native::NativeBackend::Forward(forwarder)), stats))
+    Ok((Arc::new(forwarder), stats))
 }
 
 pub(crate) fn forward_strategy(s: UpstreamStrategy) -> onetdns_forward::Strategy {

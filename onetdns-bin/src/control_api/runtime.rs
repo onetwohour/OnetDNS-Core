@@ -321,7 +321,7 @@ mod tests {
             Arc::new(SharedFilter::from_pointee(engine)),
             Arc::new(acl),
             vec![],
-            Arc::new(native::NativeBackend::Forward(
+            Arc::new(native::NativeBackend::forward(
                 onetdns_forward::Forwarder::new(vec![], Duration::from_secs(1)),
             )),
             60,

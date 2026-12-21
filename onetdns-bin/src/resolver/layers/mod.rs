@@ -129,7 +129,7 @@ fn nsec3_has_optout(records: &[Record]) -> bool {
 /// answers to requests without DO, and most clients do not set it, so asking as is would learn no
 /// proofs. After learning, the response is stripped again to match the original request.
 fn with_dnssec_records(req: &Message) -> std::borrow::Cow<'_, Message> {
-    if crate::native::wants_dnssec(req) {
+    if req.dnssec_ok() {
         return std::borrow::Cow::Borrowed(req);
     }
     let mut asked = req.clone();

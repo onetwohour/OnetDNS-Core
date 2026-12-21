@@ -121,7 +121,7 @@ pub(crate) struct HotApplyDeps {
     pub(crate) acl_state: Arc<DynamicAccessControl>,
     pub(crate) rate_state: Arc<DynamicRateLimiter>,
     pub(crate) recorder: onetdns_control::Recorder,
-    pub(crate) forward_slot: native::ResolverSlot,
+    pub(crate) forward_slot: native::ForwardSlot,
     /// `None` while not forwarding.
     pub(crate) forward_stats: Arc<Mutex<Option<onetdns_forward::ForwardStats>>>,
     /// `None` until the query handler is built.
@@ -164,7 +164,10 @@ struct Prepared {
     chain: Option<ChainRebuild>,
     tls: Option<(PreparedTls, Arc<TlsSlots>)>,
     filter: Option<onetdns_filter::BlockEngine>,
-    forward: Option<(Arc<dyn native::Resolver>, onetdns_forward::ForwardStats)>,
+    forward: Option<(
+        Arc<onetdns_forward::Forwarder>,
+        onetdns_forward::ForwardStats,
+    )>,
     native: PreparedNative,
     users: Option<Vec<onetdns_control::UserCred>>,
     /// Taken by `run_effects`.
@@ -555,17 +558,23 @@ impl HotApplyDeps {
         previous: &Config,
         next: &Config,
         groups: &[ApplyGroup],
-    ) -> Result<Option<(Arc<dyn native::Resolver>, onetdns_forward::ForwardStats)>, String> {
+    ) -> Result<
+        Option<(
+            Arc<onetdns_forward::Forwarder>,
+            onetdns_forward::ForwardStats,
+        )>,
+        String,
+    > {
         let rebuilt = backend_uses_forward(next.backend)
             && (groups.contains(&ApplyGroup::Forward) || !backend_uses_forward(previous.backend));
         if !rebuilt {
             return Ok(None);
         }
-        let (resolver, stats) = build_forward_backend(next)?;
+        let (forwarder, stats) = build_forward_backend(next)?;
         if let Some(previous) = self.forward_stats.lock_recover().as_ref() {
             stats.seed(&previous.snapshot());
         }
-        Ok(Some((resolver, stats)))
+        Ok(Some((forwarder, stats)))
     }
 
     /// The zone store and NOTIFY targets of a changed authority config.
@@ -899,7 +908,10 @@ impl HotApplyDeps {
         &self,
         next: &Config,
         groups: &[ApplyGroup],
-        forward: Option<(Arc<dyn native::Resolver>, onetdns_forward::ForwardStats)>,
+        forward: Option<(
+            Arc<onetdns_forward::Forwarder>,
+            onetdns_forward::ForwardStats,
+        )>,
     ) {
         if groups
             .iter()
@@ -908,8 +920,8 @@ impl HotApplyDeps {
             *self.blocklist_resolver_slot.lock_recover() = blocklist_host_resolver(next);
             *self.revocation_resolver_slot.lock_recover() = revocation_host_resolver(next);
         }
-        if let Some((resolver, stats)) = forward {
-            self.forward_slot.replace(resolver);
+        if let Some((forwarder, stats)) = forward {
+            self.forward_slot.replace(forwarder);
             *self.forward_stats.lock_recover() = Some(stats);
         }
         if groups.contains(&ApplyGroup::DnssecClock) {
@@ -1034,13 +1046,20 @@ impl HotApplyDeps {
         }
         let current = state.features.load();
         let mut features = rebuilt.unwrap_or_else(|| (*current).clone());
+        // The forward slot was swapped above, so the lane takes the forwarder the chain now asks.
+        let forwarder = self.forward_slot.forwarder();
         match chain_generation {
             Some((cache, recursor)) => features.adopt_chain(
                 cache::wire::WireEntryFactory::new(next.min_ttl, next.max_ttl),
                 cache,
-                recursor,
+                native::LaneResolver::of(next.backend, recursor, forwarder),
             ),
-            None => features.lane_runtime = current.lane_runtime.clone(),
+            None => {
+                features.lane_runtime = current.lane_runtime.as_ref().map(|runtime| {
+                    let recursor = runtime.recursor().cloned();
+                    runtime.resolved_by(native::LaneResolver::of(next.backend, recursor, forwarder))
+                })
+            }
         }
         features.lanes = evaluate_lane_gates(
             next,

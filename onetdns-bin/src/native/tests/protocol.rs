@@ -36,7 +36,7 @@ fn an_unparsable_query_is_answered_with_formerr_behind_the_usual_gates() {
         ))),
         Arc::new(IpAcl::new(vec![], vec![], false)),
         vec![],
-        Arc::new(NativeBackend::Forward(Forwarder::new(
+        Arc::new(NativeBackend::forward(Forwarder::new(
             vec![mock_upstream()],
             Duration::from_secs(2),
         ))),
@@ -102,7 +102,7 @@ fn dnssec_records_go_only_to_clients_that_asked_for_them() {
             .try_to_record()
             .expect("OPT를 만들 수 있어야 합니다"),
     );
-    assert!(!wants_dnssec(&plain_request));
+    assert!(!plain_request.dnssec_ok());
     let mut plain = signed_response();
     strip_dnssec_unless_requested(&plain_request, &mut plain);
     assert_eq!(count(&plain, ApRt::RRSIG), 0, "서명을 걷어내지 않았습니다");
@@ -130,7 +130,7 @@ fn dnssec_records_go_only_to_clients_that_asked_for_them() {
     do_request
         .additionals
         .push(edns.try_to_record().expect("OPT를 만들 수 있어야 합니다"));
-    assert!(wants_dnssec(&do_request));
+    assert!(do_request.dnssec_ok());
     let mut asked = signed_response();
     strip_dnssec_unless_requested(&do_request, &mut asked);
     assert_eq!(

@@ -25,7 +25,7 @@ pub(super) struct NativeDeps<'a> {
     pub(super) cfg: &'a Config,
     /// Receives the handle that rebuilds the default chain.
     pub(super) chain_restart: &'a Mutex<Option<ChainRebuild>>,
-    pub(super) forward_slot: native::ResolverSlot,
+    pub(super) forward_slot: native::ForwardSlot,
     pub(super) filters: &'a filters::runtime::FilterState,
     pub(super) zones: &'a ZoneState,
     /// `None` while the service is off.
@@ -84,7 +84,7 @@ pub(super) fn build_native_server(
 
     let default_chain = Arc::new(resolver::DefaultChain {
         base: resolver::ResolverBase {
-            forward_slot,
+            forward_slot: forward_slot.clone(),
             recurse: resolver::RecursiveBase {
                 block_ttl: block_ttl.clone(),
                 filter: filters.filter.clone(),
@@ -209,7 +209,9 @@ pub(super) fn build_native_server(
         }));
     }
     if let Some(ch) = cache_slot.lock_recover().clone() {
-        native_server = native_server.with_reactor_lane_runtime(lane_recursor, ch, 32);
+        let resolver =
+            native::LaneResolver::of(cfg.backend, lane_recursor, forward_slot.forwarder());
+        native_server = native_server.with_reactor_lane_runtime(resolver, ch, 32);
     }
     let native_server = Arc::new(native_server);
     let hot_state = NativeHotState {

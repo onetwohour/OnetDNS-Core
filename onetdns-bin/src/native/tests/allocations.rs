@@ -17,7 +17,8 @@ const RUN: usize = 64;
 fn each_answer_path_allocates_as_often_as_pinned() {
     let open = handler("");
     let structured = handler("min_ttl = 1\n");
-    let (recursing, _stats) = parity_server_recording(spawn_parity_authority(), true);
+    let (recursing, _stats) =
+        parity_server_recording(spawn_parity_authority(), Parity::Recurse, true);
     let counts = [
         ("wire hit", fewest(open.server(), &same("hit.test"))),
         ("wire block", fewest(open.server(), &same("blocked.test"))),
@@ -51,11 +52,17 @@ fn each_answer_path_allocates_as_often_as_pinned() {
 
 #[cfg(unix)]
 #[test]
-fn a_recursion_miss_in_the_reactor_lane_allocates_as_often_as_pinned() {
-    let (server, _stats) = parity_server_recording(spawn_parity_authority(), true);
+fn a_miss_in_the_reactor_lane_allocates_as_often_as_pinned() {
+    let lane = |parity| {
+        let (server, _stats) = parity_server_recording(spawn_parity_authority(), parity, true);
+        fewest_in_lane(&server, &fresh("l"))
+    };
     assert_eq!(
-        fewest_in_lane(&server, &fresh("l")),
-        50,
+        [
+            ("recursion", lane(Parity::Recurse)),
+            ("forwarding", lane(Parity::Forward)),
+        ],
+        [("recursion", 49), ("forwarding", 35)],
         "늘었으면 새 할당을 없애고, 줄었으면 고정값을 낮춥니다"
     );
 }
@@ -101,8 +108,8 @@ fn fewest(server: &NativeServer, packets: &[Vec<u8>]) -> u64 {
         .unwrap()
 }
 
-/// Answers each packet as the reactor worker answers a recursion miss: the lane takes the query in
-/// one round and sends its answer in a later one.
+/// Answers each packet as the reactor worker answers a miss: the lane takes the query in one round
+/// and sends its answer in a later one.
 #[cfg(unix)]
 fn fewest_in_lane(server: &NativeServer, packets: &[Vec<u8>]) -> u64 {
     use onetdns_runtime::ReactorDisposition;
@@ -112,7 +119,7 @@ fn fewest_in_lane(server: &NativeServer, packets: &[Vec<u8>]) -> u64 {
         .iter()
         .map(|packet| {
             let ctx = udp_ctx(packet);
-            // The recursor gives up after its timeout and the lane then answers SERVFAIL.
+            // The resolver gives up after its timeout and the lane then answers SERVFAIL.
             let deadline = Instant::now() + Duration::from_secs(5);
             let before = on_this_thread();
             server.begin_round();

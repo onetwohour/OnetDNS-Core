@@ -447,6 +447,11 @@ impl Message {
         self.additionals.iter().find(|r| r.rtype == RecordType::OPT)
     }
 
+    /// The DO bit of the OPT record (RFC 3225), read without parsing the options.
+    pub fn dnssec_ok(&self) -> bool {
+        self.opt().is_some_and(|opt| opt.ttl & 0x0000_8000 != 0)
+    }
+
     /// Bytes the message holds in memory, itself and its allocations, each record counted as
     /// `Record::footprint` counts it.
     pub fn footprint(&self) -> usize {

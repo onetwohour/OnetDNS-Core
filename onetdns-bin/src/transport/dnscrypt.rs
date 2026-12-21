@@ -327,7 +327,7 @@ mod tests {
             )),
             Arc::new(acl),
             vec![],
-            Arc::new(crate::native::NativeBackend::Forward(
+            Arc::new(crate::native::NativeBackend::forward(
                 onetdns_forward::Forwarder::new(vec![upstream], Duration::from_secs(1)),
             )),
             60,

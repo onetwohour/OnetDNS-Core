@@ -717,7 +717,7 @@ mod tests {
             )),
             Arc::new(only_vip),
             vec![],
-            Arc::new(crate::native::NativeBackend::Forward(
+            Arc::new(crate::native::NativeBackend::forward(
                 onetdns_forward::Forwarder::new(
                     vec!["127.0.0.1:9".parse().unwrap()],
                     std::time::Duration::from_secs(1),

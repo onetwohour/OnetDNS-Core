@@ -104,6 +104,44 @@ fn reactor_lane_caps_pending_clients() {
 }
 
 #[test]
+/// The lane keeps on one thread only exchanges it can drive: recursion, and forwarding over plain
+/// DNS. Split resolution picks its resolver by name, which the lane does not.
+fn the_lane_takes_a_resolver_only_where_it_can_drive_it() {
+    use onetdns_config::BackendKind;
+    use onetdns_forward::Upstream;
+
+    let local = |port| std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let plain = Arc::new(Forwarder::new(vec![local(5399)], Duration::from_secs(1)));
+    let encrypted = Arc::new(Forwarder::with_upstreams(
+        vec![
+            Upstream::udp(local(5399)),
+            Upstream::dot(local(853), "dns.test"),
+        ],
+        Duration::from_secs(1),
+    ));
+    let recursor = Arc::new(onetdns_recurse::Recursor::new(
+        vec![local(5399)],
+        Duration::from_secs(1),
+    ));
+    let of = |backend, forwarder: &Arc<Forwarder>| {
+        LaneResolver::of(backend, Some(recursor.clone()), Some(forwarder.clone()))
+    };
+    assert!(matches!(
+        of(BackendKind::Forward, &plain),
+        Some(LaneResolver::Forward(forwarder)) if Arc::ptr_eq(&forwarder, &plain)
+    ));
+    assert!(
+        of(BackendKind::Forward, &encrypted).is_none(),
+        "암호화 업스트림이 섞인 포워더는 레인이 몰 수 없다"
+    );
+    assert!(matches!(
+        of(BackendKind::Recurse, &encrypted),
+        Some(LaneResolver::Recurse(_))
+    ));
+    assert!(of(BackendKind::Split, &plain).is_none());
+}
+
+#[test]
 /// Otherwise answers would go out as if the feature did not exist. Which settings close the gate is
 /// checked by the config key table tests.
 fn reactor_lane_defers_closed_gate_and_ns_rpz_to_sync_path() {
@@ -417,8 +455,8 @@ fn reactor_submit_charges_rate_limit_once_across_fallback() {
     );
 }
 
-fn parity_server(authority: std::net::SocketAddr, with_lane: bool) -> NativeServer {
-    parity_server_with(authority, with_lane, None)
+fn parity_server(authority: std::net::SocketAddr, parity: Parity, with_lane: bool) -> NativeServer {
+    parity_server_with(authority, parity, with_lane, None)
 }
 
 fn lane_answer(server: &NativeServer, request: &Message) -> Message {
@@ -453,25 +491,33 @@ fn lane_answer(server: &NativeServer, request: &Message) -> Message {
 /// Otherwise answers would depend on which path took the query.
 fn reactor_lane_answers_match_the_sync_path() {
     let authority = spawn_parity_authority();
-    for (name, qtype) in [
-        ("ok.", ApRt::A),
-        ("nodata.", ApRt::A),
-        ("nx.", ApRt::A),
-        ("alias.", ApRt::A),
-        ("alias2.", ApRt::A),
-        ("extra.", ApRt::A),
-        ("forgedad.", ApRt::A),
-        ("dead.", ApRt::A),
-    ] {
-        let mut request = Message::query(0x33, ApName::from_str(name).unwrap(), qtype);
+    let names = [
+        "ok.",
+        "nodata.",
+        "nx.",
+        "alias.",
+        "alias2.",
+        "extra.",
+        "forgedad.",
+        "dead.",
+    ];
+    for (parity, name) in [Parity::Recurse, Parity::Forward]
+        .into_iter()
+        .flat_map(|parity| names.map(|name| (parity, name)))
+    {
+        let mut request = Message::query(0x33, ApName::from_str(name).unwrap(), ApRt::A);
 
         request
             .additionals
             .push(onetdns_proto::Edns::default().try_to_record().unwrap());
-        let sync = parity_server(authority, false)
+        let sync = parity_server(authority, parity, false)
             .handle(&request, &ctx())
-            .unwrap_or_else(|| panic!("{name}: 동기 응답이 없다"));
-        let lane = lane_answer(&parity_server(authority, true), &request);
+            .unwrap_or_else(|| panic!("{parity:?} {name}: 동기 응답이 없다"));
+        let lane = lane_answer(&parity_server(authority, parity, true), &request);
+        if parity == Parity::Recurse && name == "alias2." {
+            assert_eq!(lane.answers.len(), 3, "2홉 추적의 답 누적이 어긋났다");
+        }
+        let name = format!("{parity:?} {name}");
 
         assert_eq!(lane.header.rcode, sync.header.rcode, "{name}: rcode 불일치");
         assert_eq!(
@@ -494,9 +540,6 @@ fn reactor_lane_answers_match_the_sync_path() {
             record_keys(&sync.answers),
             "{name}: 답변 구획 불일치"
         );
-        if name == "alias2." {
-            assert_eq!(lane.answers.len(), 3, "2홉 추적의 답 누적이 어긋났다");
-        }
         assert_eq!(
             record_keys(&lane.authorities),
             record_keys(&sync.authorities),
@@ -533,10 +576,13 @@ fn drain_recent(stats: &onetdns_control::Stats) -> Vec<onetdns_control::QueryEve
 fn reactor_lane_records_query_events_like_the_sync_path() {
     let authority = spawn_parity_authority();
 
-    for qname in ["ok.", "dead."] {
+    for (parity, qname) in [Parity::Recurse, Parity::Forward]
+        .into_iter()
+        .flat_map(|parity| ["ok.", "alias.", "dead."].map(|qname| (parity, qname)))
+    {
         let request = Message::query(0x44, ApName::from_str(qname).unwrap(), ApRt::A);
 
-        let (sync_server, sync_stats) = parity_server_recording(authority, false);
+        let (sync_server, sync_stats) = parity_server_recording(authority, parity, false);
         let mut w = onetdns_proto::Writer::new();
         let responded = sync_server.respond(
             &request,
@@ -546,7 +592,7 @@ fn reactor_lane_records_query_events_like_the_sync_path() {
         assert!(responded, "동기 응답");
         let sync_events = drain_recent(&sync_stats);
 
-        let (lane_server, lane_stats) = parity_server_recording(authority, true);
+        let (lane_server, lane_stats) = parity_server_recording(authority, parity, true);
         lane_answer(&lane_server, &request);
         let lane_events = drain_recent(&lane_stats);
 
@@ -570,9 +616,20 @@ fn reactor_lane_records_query_events_like_the_sync_path() {
                 s.qtype.as_str(),
                 s.rcode.as_str()
             ),
-            "레인 이벤트가 동기 경로와 다르다"
+            "{parity:?} {qname}: 레인 이벤트가 동기 경로와 다르다"
         );
         assert_eq!(l.answers, s.answers, "답변 요약 불일치");
+        assert_eq!(
+            l.upstream, s.upstream,
+            "{parity:?} {qname}: 응답 출처 불일치"
+        );
+        if parity == Parity::Forward && qname == "ok." {
+            assert_eq!(
+                s.upstream,
+                authority.to_string(),
+                "최종 답은 답한 업스트림을 출처로 남겨야 대조가 의미 있다"
+            );
+        }
         assert!(
             s.response_size > 0,
             "동기 경로가 보낸 응답 크기를 남기지 않았다"
@@ -894,46 +951,46 @@ fn a_fallback_answer_wakes_a_poll_without_a_deadline() {
 fn a_lane_does_not_pump_entries_another_lane_collected() {
     use crate::native::lane::LaneState;
 
-    let (backend, cache) = lane_backend_and_cache();
+    let silent: std::net::SocketAddr = "127.0.0.1:5399".parse().unwrap();
     let recursor = Arc::new(
-        onetdns_recurse::Recursor::new(
-            vec!["127.0.0.1:5399".parse().unwrap()],
-            std::time::Duration::from_millis(50),
-        )
-        .with_server_acl(vec![], vec!["127.0.0.0/8".parse().unwrap()]),
+        onetdns_recurse::Recursor::new(vec![silent], std::time::Duration::from_millis(50))
+            .with_server_acl(vec![], vec!["127.0.0.0/8".parse().unwrap()]),
     );
-    let runtime = Arc::new(LaneRuntime {
-        factory: None,
-        cache,
-        recursor: Some(recursor.clone()),
-    });
-    let now = Instant::now();
-    let mut first = LaneState::new(backend.clone(), runtime.clone());
-    assert!(matches!(
-        first.reactor.submit(
-            &recursor,
-            ApName::from_str("replaced.example.").unwrap(),
-            ApRt::A,
-            0,
-            now,
-            false
-        ),
-        onetdns_recurse::reactor::SubmitOutcome::Accepted
+    let forwarder = Arc::new(Forwarder::new(
+        vec![silent],
+        std::time::Duration::from_millis(50),
     ));
-    let (mut fds, mut map) = (Vec::new(), Vec::new());
-    first.collect_pollfds(&mut fds, &mut map);
-    assert!(
-        fds.len() > 1,
-        "먼저 있던 레인의 슬롯이 poll 집합에 들어가야 한다"
-    );
-    for fd in &mut fds {
-        fd.revents = libc::POLLIN;
-    }
+    for resolver in [
+        LaneResolver::Recurse(recursor),
+        LaneResolver::Forward(forwarder),
+    ] {
+        let (backend, cache) = lane_backend_and_cache();
+        let runtime = Arc::new(LaneRuntime {
+            factory: None,
+            cache,
+            resolver: Some(resolver),
+        });
+        let now = Instant::now();
+        let mut first = LaneState::new(backend.clone(), runtime.clone()).expect("레인 엔진");
+        let request = Message::query(1, ApName::from_str("replaced.example.").unwrap(), ApRt::A);
+        assert!(first.submit(&request, 0, now), "레인이 질의를 받아야 한다");
+        let (mut fds, mut map) = (Vec::new(), Vec::new());
+        first.collect_pollfds(&mut fds, &mut map);
+        assert!(
+            fds.len() > 1,
+            "먼저 있던 레인의 슬롯이 poll 집합에 들어가야 한다"
+        );
+        for fd in &mut fds {
+            fd.revents = libc::POLLIN;
+        }
 
-    let mut second = LaneState::new(backend, runtime);
-    let mut out = Vec::new();
-    second.pump(&fds, 0, &map, now, &mut out);
-    assert!(out.is_empty(), "다른 레인이 모은 항목으로 완료를 냈다");
+        let mut second = LaneState::new(backend, runtime).expect("레인 엔진");
+        second.pump(&fds, 0, &map, now);
+        assert!(
+            second.done.is_empty(),
+            "다른 레인이 모은 항목으로 완료를 냈다"
+        );
+    }
 }
 
 #[test]

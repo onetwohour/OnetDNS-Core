@@ -1,16 +1,16 @@
 //! Forwarding a query: the strategy that picks upstreams, failing over, and racing them in
 //! parallel.
 
+mod walk;
+
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::AtomicUsize;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use onetdns_proto::{Message, RecordType};
 use onetdns_tls::TrustStore;
 
-use crate::classify::{keep_best, observe_non_final, response_class, RespClass};
-use crate::deadline::{attempt_timeout, deadline_after};
 use crate::parallel::{
     acquire_parallel_slots, release_parallel_slot, submit_parallel_job, ParallelSlot,
 };
@@ -18,8 +18,9 @@ use crate::source::note_response_source;
 use crate::stats::{ForwardStats, UpstreamStat};
 use crate::trust::system_trust;
 use crate::udp::UPSTREAM_UDP_PAYLOAD;
-use crate::upstream::{exchange_one, Upstream};
+use crate::upstream::{exchange_one, Endpoint, Transport, Upstream};
 use crate::{next_id, ForwardError};
+pub(crate) use walk::Walk;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Strategy {
@@ -36,9 +37,6 @@ pub enum Strategy {
     Parallel,
 }
 
-/// Upstreams ranked without allocating; past this many, the ranking goes on the heap.
-const RANKED_ON_STACK: usize = 16;
-
 pub struct Forwarder {
     upstreams: Vec<Upstream>,
     /// Each upstream's [`Upstream::label`], built once since every answer notes one.
@@ -52,6 +50,8 @@ pub struct Forwarder {
     /// None uses the system store.
     trust: Option<Arc<TrustStore>>,
     stats: Arc<Vec<UpstreamStat>>,
+    /// Every upstream is asked in plain DNS straight at its address, over UDP or TCP.
+    plain: bool,
 }
 
 impl Forwarder {
@@ -68,6 +68,10 @@ impl Forwarder {
         );
         Self {
             labels: upstreams.iter().map(|up| up.label().into()).collect(),
+            plain: upstreams.iter().all(|up| {
+                matches!(up.endpoint, Endpoint::Direct(_))
+                    && matches!(up.transport, Transport::Udp | Transport::Tcp)
+            }),
             upstreams,
             timeout,
             strategy: Strategy::Sequential,
@@ -107,6 +111,28 @@ impl Forwarder {
         &self.upstreams
     }
 
+    /// The label of upstream `upstream`, an index into [`Forwarder::upstreams`].
+    pub fn label(&self, upstream: usize) -> &str {
+        &self.labels[upstream]
+    }
+
+    /// Whether every upstream is asked in plain DNS straight at its address, the only way the
+    /// reactor asks.
+    pub fn plain_dns_only(&self) -> bool {
+        self.plain
+    }
+
+    /// Upstreams asked at once: under Parallel all of them or `parallel_limit`, otherwise one.
+    pub(crate) fn batch(&self) -> usize {
+        match self.strategy {
+            Strategy::Parallel if self.parallel_limit != 0 => {
+                self.parallel_limit.min(self.upstreams.len()).max(1)
+            }
+            Strategy::Parallel => self.upstreams.len(),
+            _ => 1,
+        }
+    }
+
     fn trust(&self) -> Arc<TrustStore> {
         self.trust.clone().unwrap_or_else(system_trust)
     }
@@ -115,100 +141,15 @@ impl Forwarder {
     /// client's ID upstream would make it predictable and spoofing easier. Clears AD: relaying an
     /// authenticity flag this server did not check would make clients take the answer as validated.
     pub fn resolve(&self, request: &Message) -> Result<Message, ForwardError> {
-        let n = self.upstreams.len();
-        if n == 0 {
+        if self.upstreams.is_empty() {
             return Err(ForwardError::NoUpstream);
         }
-
-        let mut wire = upstream_wire(request)?;
-        let wire_id = next_id();
-        wire[0..2].copy_from_slice(&wire_id.to_be_bytes());
-        let deadline = deadline_after(self.timeout);
-
+        let query = UpstreamQuery::of(request)?;
+        let walk = Walk::start(self);
         if self.strategy == Strategy::Parallel {
-            return self.resolve_parallel(request, &wire, wire_id, deadline);
+            return self.resolve_parallel(request, &query, walk);
         }
-        if self.strategy == Strategy::QueryStatistics {
-            return self.resolve_by_statistics(request, &wire, wire_id, deadline);
-        }
-
-        let start = match self.strategy {
-            Strategy::RoundRobin => self.rr.fetch_add(1, Ordering::Relaxed) % n,
-            _ => 0,
-        };
-        self.resolve_sequential(start, request, &wire, wire_id, deadline)
-    }
-
-    /// Orders upstreams by latency EWMA and consecutive failures. Failing upstreams sink but are
-    /// never excluded, so they keep a chance to show recovery.
-    fn resolve_by_statistics(
-        &self,
-        request: &Message,
-        wire: &[u8],
-        wire_id: u16,
-        deadline: Instant,
-    ) -> Result<Message, ForwardError> {
-        let n = self.upstreams.len();
-        // The shared counter is written only while some upstream still lacks samples.
-        let probe_start = if self.stats.iter().any(|stat| stat.unmeasured()) {
-            self.rr.fetch_add(1, Ordering::Relaxed)
-        } else {
-            0
-        };
-        let mut on_stack = [(0.0, 0); RANKED_ON_STACK];
-        let mut on_heap = Vec::new();
-        let order = if n <= RANKED_ON_STACK {
-            &mut on_stack[..n]
-        } else {
-            on_heap.resize(n, (0.0, 0));
-            &mut on_heap[..]
-        };
-        for (index, (rank, slot)) in order.iter_mut().enumerate() {
-            *rank = self.stats[index].rank(index, n, probe_start);
-            *slot = index;
-        }
-        order.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-
-        let mut last = ForwardError::Timeout;
-        let mut best: Option<(RespClass, Message)> = None;
-        let trust = self.trust();
-        let total = order.len();
-        for (position, &(_, idx)) in order.iter().enumerate() {
-            let Some(remaining) = attempt_timeout(deadline, total - position) else {
-                break;
-            };
-            let started = Instant::now();
-            match exchange_one(
-                &self.upstreams[idx],
-                wire,
-                wire_id,
-                request,
-                remaining,
-                &trust,
-            ) {
-                Ok(mut resp) => {
-                    resp.header.id = request.header.id;
-                    let class = response_class(request, &resp);
-
-                    self.record_upstream_result(idx, started.elapsed(), class == RespClass::Final);
-                    match class {
-                        RespClass::Final => {
-                            note_response_source(&self.labels[idx]);
-                            return Ok(resp);
-                        }
-                        cls => {
-                            observe_non_final(&self.upstreams[idx], cls, request, &resp);
-                            keep_best(&mut best, cls, resp);
-                        }
-                    }
-                }
-                Err(error) => {
-                    self.record_upstream_result(idx, started.elapsed(), false);
-                    last = error;
-                }
-            }
-        }
-        best.map(|(_, message)| message).ok_or(last)
+        self.resolve_in_turn(request, &query, walk)
     }
 
     /// Only final answers count as success. Counting referrals or empty answers would keep an
@@ -217,129 +158,87 @@ impl Forwarder {
         self.stats[index].record(elapsed, success);
     }
 
-    /// Splits the total deadline across the attempts left.
-    fn resolve_sequential(
+    /// Asks one upstream at a time.
+    fn resolve_in_turn(
         &self,
-        start: usize,
         request: &Message,
-        wire: &[u8],
-        wire_id: u16,
-        deadline: Instant,
+        query: &UpstreamQuery,
+        mut walk: Walk,
     ) -> Result<Message, ForwardError> {
-        let n = self.upstreams.len();
-        let mut last = ForwardError::Timeout;
-        let mut best: Option<(RespClass, Message)> = None;
         let trust = self.trust();
-        for k in 0..n {
-            let Some(remaining) = attempt_timeout(deadline, n - k) else {
-                break;
-            };
-            let idx = (start + k) % n;
-            let up = &self.upstreams[idx];
-            let started = Instant::now();
-            match exchange_one(up, wire, wire_id, request, remaining, &trust) {
-                Ok(mut resp) => {
-                    resp.header.id = request.header.id;
-                    let cls = response_class(request, &resp);
-                    self.record_upstream_result(idx, started.elapsed(), cls == RespClass::Final);
-                    match cls {
-                        RespClass::Final => {
-                            note_response_source(&self.labels[idx]);
-                            return Ok(resp);
-                        }
-
-                        cls => {
-                            observe_non_final(up, cls, request, &resp);
-                            keep_best(&mut best, cls, resp);
-                        }
-                    }
-                }
-                Err(e) => {
-                    self.record_upstream_result(idx, started.elapsed(), false);
-                    last = e;
-                }
+        while let Some((positions, timeout)) = walk.take(1, 1) {
+            let upstream = walk.upstream(positions.start);
+            if let Some(answer) = self.ask(&mut walk, upstream, request, query, timeout, &trust) {
+                return Ok(answer);
             }
         }
-        best.map(|(_, m)| m).ok_or(last)
+        walk.finish()
     }
 
-    /// Picks by response class, not arrival: a final answer beats a referral or empty answer even
-    /// when it arrives later. A fast "don't know" must not become the answer.
-    #[expect(clippy::too_many_lines)]
+    /// Asks `upstream` on this thread; Some with the final answer.
+    fn ask(
+        &self,
+        walk: &mut Walk,
+        upstream: usize,
+        request: &Message,
+        query: &UpstreamQuery,
+        timeout: Duration,
+        trust: &TrustStore,
+    ) -> Option<Message> {
+        let started = Instant::now();
+        let result = exchange_one(
+            &self.upstreams[upstream],
+            &query.wire,
+            query.id,
+            request,
+            timeout,
+            trust,
+        );
+        let answer = walk.settle(self, upstream, started.elapsed(), result, request)?;
+        note_response_source(&self.labels[upstream]);
+        Some(answer)
+    }
+
+    /// Asks a batch at a time on pool threads. A final answer ends the walk even when it arrives
+    /// after a faster one that was not final: a fast "don't know" must not become the answer.
     fn resolve_parallel(
         &self,
         request: &Message,
-        wire: &[u8],
-        wire_id: u16,
-        deadline: Instant,
+        query: &UpstreamQuery,
+        mut walk: Walk,
     ) -> Result<Message, ForwardError> {
         use std::sync::mpsc;
 
-        let n = self.upstreams.len();
-        let batch_size = if self.parallel_limit == 0 {
-            n
-        } else {
-            self.parallel_limit.min(n).max(1)
-        };
-        let start = self.rr.fetch_add(batch_size, Ordering::Relaxed) % n;
-        let mut attempted = 0usize;
-        let mut last = ForwardError::Timeout;
-        let mut best: Option<(RespClass, Message)> = None;
+        let batch = self.batch();
         let trust = self.trust();
-        let shared_wire: Arc<[u8]> = Arc::from(wire);
+        let wire_id = query.id;
+        let shared_wire: Arc<[u8]> = Arc::from(query.wire.as_slice());
         let shared_request = Arc::new(request.clone());
 
-        while attempted < n {
-            let batches_left = (n - attempted).div_ceil(batch_size);
-            let Some(batch_timeout) = attempt_timeout(deadline, batches_left) else {
-                break;
-            };
-            let batch_deadline = deadline_after(batch_timeout);
-            let wanted = batch_size.min(n - attempted);
-            let granted = acquire_parallel_slots(wanted);
-
+        while walk.left() > 0 {
+            let granted = acquire_parallel_slots(batch.min(walk.left()));
             if granted == 0 {
-                let idx = (start + attempted) % n;
-                let upstream = &self.upstreams[idx];
-                let Some(remaining) = attempt_timeout(deadline, n - attempted) else {
+                // No pool thread is free, so this thread asks one upstream itself.
+                let Some((positions, timeout)) = walk.take(1, 1) else {
                     break;
                 };
-                attempted += 1;
-                let started = Instant::now();
-                match exchange_one(upstream, wire, wire_id, request, remaining, &trust) {
-                    Ok(mut response) => {
-                        response.header.id = request.header.id;
-                        let class = response_class(request, &response);
-                        self.record_upstream_result(
-                            idx,
-                            started.elapsed(),
-                            class == RespClass::Final,
-                        );
-                        match class {
-                            RespClass::Final => {
-                                note_response_source(&self.labels[idx]);
-                                return Ok(response);
-                            }
-                            class => {
-                                observe_non_final(upstream, class, request, &response);
-                                keep_best(&mut best, class, response);
-                            }
-                        }
-                    }
-                    Err(error) => {
-                        self.record_upstream_result(idx, started.elapsed(), false);
-                        last = error;
-                    }
+                let upstream = walk.upstream(positions.start);
+                match self.ask(&mut walk, upstream, request, query, timeout, &trust) {
+                    Some(answer) => return Ok(answer),
+                    None => continue,
                 }
-                continue;
             }
-
+            let Some((positions, timeout)) = walk.take(granted, batch) else {
+                (0..granted).for_each(|_| release_parallel_slot());
+                break;
+            };
+            let batch_deadline = crate::deadline::deadline_after(timeout);
             type JobResult = (usize, Duration, Result<Message, ForwardError>);
             let (tx, rx) = mpsc::channel::<JobResult>();
             let mut submitted = 0usize;
             let mut synchronous = Vec::new();
-            for offset in 0..granted {
-                let index = (start + attempted + offset) % n;
+            for position in positions.clone() {
+                let index = walk.upstream(position);
                 let job_upstream = self.upstreams[index].clone();
                 let job_wire = shared_wire.clone();
                 let job_request = shared_request.clone();
@@ -372,45 +271,17 @@ impl Forwarder {
                         Err(ForwardError::Timeout)
                     } else {
                         let upstream = &self.upstreams[index];
-                        exchange_one(upstream, wire, wire_id, request, remaining, &trust)
+                        exchange_one(upstream, &query.wire, wire_id, request, remaining, &trust)
                     };
                     synchronous.push((index, started.elapsed(), result));
                 }
             }
             drop(tx);
-            attempted += granted;
 
-            let mut handle_result = |index: usize,
-                                     elapsed: Duration,
-                                     result: Result<Message, ForwardError>|
-             -> Option<Message> {
-                match result {
-                    Ok(mut response) => {
-                        response.header.id = request.header.id;
-                        let class = response_class(request, &response);
-                        self.record_upstream_result(index, elapsed, class == RespClass::Final);
-                        match class {
-                            RespClass::Final => {
-                                note_response_source(&self.labels[index]);
-                                return Some(response);
-                            }
-                            class => {
-                                let upstream = &self.upstreams[index];
-                                observe_non_final(upstream, class, request, &response);
-                                keep_best(&mut best, class, response);
-                            }
-                        }
-                    }
-                    Err(error) => {
-                        self.record_upstream_result(index, elapsed, false);
-                        last = error;
-                    }
-                }
-                None
-            };
             for (index, elapsed, result) in synchronous {
-                if let Some(response) = handle_result(index, elapsed, result) {
-                    return Ok(response);
+                if let Some(answer) = walk.settle(self, index, elapsed, result, request) {
+                    note_response_source(&self.labels[index]);
+                    return Ok(answer);
                 }
             }
             for _ in 0..submitted {
@@ -418,19 +289,33 @@ impl Forwarder {
                 if remaining.is_zero() {
                     break;
                 }
-                match rx.recv_timeout(remaining) {
-                    Ok((index, elapsed, result)) => {
-                        if let Some(response) = handle_result(index, elapsed, result) {
-                            return Ok(response);
-                        }
-                    }
-                    Err(mpsc::RecvTimeoutError::Timeout) => break,
-                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                let Ok((index, elapsed, result)) = rx.recv_timeout(remaining) else {
+                    break;
+                };
+                if let Some(answer) = walk.settle(self, index, elapsed, result, request) {
+                    note_response_source(&self.labels[index]);
+                    return Ok(answer);
                 }
             }
         }
+        walk.finish()
+    }
+}
 
-        best.map(|(_, message)| message).ok_or(last)
+/// A query as sent upstream.
+pub(crate) struct UpstreamQuery {
+    pub(crate) wire: Vec<u8>,
+    /// The transaction ID in `wire`, which an answer must carry.
+    pub(crate) id: u16,
+}
+
+impl UpstreamQuery {
+    /// Under a fresh random ID: reusing the client's would make it predictable and spoofing easier.
+    pub(crate) fn of(request: &Message) -> Result<Self, ForwardError> {
+        let mut wire = upstream_wire(request)?;
+        let id = next_id();
+        wire[0..2].copy_from_slice(&id.to_be_bytes());
+        Ok(UpstreamQuery { wire, id })
     }
 }
 

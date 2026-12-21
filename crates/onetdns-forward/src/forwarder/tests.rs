@@ -1,5 +1,6 @@
 use super::*;
 use std::net::Ipv4Addr;
+use std::sync::atomic::Ordering;
 
 use onetdns_proto::{Name, RData, Record, ResponseCode};
 

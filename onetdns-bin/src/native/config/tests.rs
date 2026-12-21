@@ -621,7 +621,14 @@ fn hot_settings_that_break_a_lane_close_that_lane() {
                 servers: vec!["10.0.0.1".to_string()],
             })
         }),
-        ("backend", |c: &mut Config| c.backend = BackendKind::Forward),
+        ("backend", |c: &mut Config| c.backend = BackendKind::Split),
+        ("fallback_upstreams", |c: &mut Config| {
+            c.fallback_upstreams = vec!["9.9.9.9".to_string()]
+        }),
+        ("dnssec", |c: &mut Config| {
+            c.backend = BackendKind::Forward;
+            c.dnssec = true;
+        }),
         ("rebind_protection", |c: &mut Config| {
             c.rebind_protection = true
         }),
@@ -780,6 +787,63 @@ fn cookie_secret_survives_reloads_that_keep_its_root() {
             .keeper
             .is_none(),
         "쿠키를 껐는데 비밀이 남았습니다"
+    );
+}
+
+#[test]
+/// Forwarding adds none of the layers only recursion adds, so their keys leave its reactor lane
+/// open; validating forwarded answers is a layer the lane would skip, so it closes the lane.
+fn the_reactor_lane_closes_only_for_layers_the_backend_adds() {
+    if !cfg!(unix) {
+        return;
+    }
+    let facts = LaneFacts {
+        views_present: false,
+        policy_present: false,
+    };
+    let forwarding = Config {
+        backend: BackendKind::Forward,
+        cache_enabled: true,
+        cache_size: 1000,
+        min_ttl: 0,
+        ..Config::default()
+    };
+    let open = |cfg: &Config| evaluate_lane_gates(cfg, &facts).reactor;
+    assert!(
+        open(&forwarding),
+        "forward 백엔드도 리액터 레인을 열어야 합니다"
+    );
+    for (key, recursion_only) in [
+        (
+            "harden_below_nxdomain",
+            (|c: &mut Config| c.harden_below_nxdomain = true) as fn(&mut Config),
+        ),
+        ("aggressive_nsec", |c: &mut Config| c.aggressive_nsec = true),
+        ("recurse_opportunistic_encryption", |c: &mut Config| {
+            c.recurse_opportunistic_encryption = true
+        }),
+    ] {
+        let mut cfg = forwarding.clone();
+        recursion_only(&mut cfg);
+        assert!(
+            open(&cfg),
+            "{key}는 재귀에만 계층을 더하므로 forward 레인을 닫지 않아야 합니다"
+        );
+    }
+    let validating = Config {
+        dnssec: true,
+        ..forwarding.clone()
+    };
+    assert!(
+        !open(&validating),
+        "forward 답을 검증하는 계층을 레인이 건너뛰면 안 됩니다"
+    );
+    assert!(
+        open(&Config {
+            backend: BackendKind::Recurse,
+            ..validating
+        }),
+        "재귀는 recursor 안에서 검증하므로 레인을 닫지 않아야 합니다"
     );
 }
 

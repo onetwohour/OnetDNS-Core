@@ -1,16 +1,14 @@
-//! Whether a response ends the query or another upstream should be asked, and counts of the
+//! Whether a response ends the query or another upstream should be asked, and the log of the
 //! responses that did not.
-
-use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
 
 use onetdns_proto::alias::{answers_question, chain_end};
 use onetdns_proto::{Message, RecordType, ResponseCode};
 
-use crate::upstream::{Endpoint, Upstream};
+use crate::stats::UpstreamStat;
+use crate::upstream::Upstream;
 
 /// Decides whether a response becomes the answer or other upstreams are tried.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RespClass {
     /// Actually answers the question; the only class counted as success.
     Final,
@@ -46,40 +44,17 @@ pub(crate) fn response_class(request: &Message, resp: &Message) -> RespClass {
     }
 }
 
-static NON_FINAL_COUNTS: OnceLock<Mutex<HashMap<(Endpoint, RespClass), u64>>> = OnceLock::new();
-/// Bounds memory however many servers send such responses.
-const MAX_NON_FINAL_COUNTERS: usize = 1024;
-
-fn increment_non_final_count(
-    counts: &mut HashMap<(Endpoint, RespClass), u64>,
-    key: (Endpoint, RespClass),
-) -> u64 {
-    if !counts.contains_key(&key) && counts.len() >= MAX_NON_FINAL_COUNTERS {
-        if let Some(victim) = counts.keys().next().cloned() {
-            counts.remove(&victim);
-        }
-    }
-    let count = counts.entry(key).or_insert(0);
-    *count = count.saturating_add(1);
-    *count
-}
-
-/// Counters are bounded and logging is rate-limited, so an upstream that keeps sending incomplete
-/// answers does not turn the log into load.
+/// Logs only every power-of-two such answer from an upstream, so one that keeps sending them does
+/// not turn the log into load.
 pub(crate) fn observe_non_final(
     upstream: &Upstream,
+    stat: &UpstreamStat,
     class: RespClass,
     request: &Message,
     response: &Message,
 ) {
-    let count = {
-        let mut counts = NON_FINAL_COUNTS
-            .get_or_init(|| Mutex::new(HashMap::new()))
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        increment_non_final_count(&mut counts, (upstream.endpoint.clone(), class))
-    };
-    if count == 1 || count.is_power_of_two() {
+    let count = stat.note_non_final(class);
+    if count.is_power_of_two() {
         let (qname, qtype) = request
             .questions
             .first()
@@ -139,33 +114,11 @@ fn has_negative_soa(request: &Message, resp: &Message) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::{Ipv4Addr, SocketAddr};
+    use std::net::Ipv4Addr;
 
     use onetdns_proto::{Name, RData, Record};
 
     use crate::testing::query;
-
-    #[test]
-    fn non_final_observation_counters_stay_bounded() {
-        let mut counts = HashMap::new();
-        for port in 1..=MAX_NON_FINAL_COUNTERS as u16 {
-            increment_non_final_count(
-                &mut counts,
-                (
-                    Endpoint::Direct(SocketAddr::from(([192, 0, 2, 1], port))),
-                    RespClass::Retryable,
-                ),
-            );
-        }
-        assert_eq!(counts.len(), MAX_NON_FINAL_COUNTERS);
-        let new_key = (
-            Endpoint::Direct(SocketAddr::from(([192, 0, 2, 2], 53))),
-            RespClass::Incomplete,
-        );
-        assert_eq!(increment_non_final_count(&mut counts, new_key.clone()), 1);
-        assert_eq!(counts.len(), MAX_NON_FINAL_COUNTERS);
-        assert_eq!(increment_non_final_count(&mut counts, new_key), 2);
-    }
 
     #[test]
     fn final_response_requires_relevant_class_and_negative_soa() {

@@ -168,6 +168,11 @@ impl Lanes {
     };
 }
 
+/// The backend resolves names by recursion, so the layers only recursion adds are in the chain.
+fn recurses(cfg: &Config) -> bool {
+    !matches!(cfg.backend, BackendKind::Forward)
+}
+
 /// The reactor lane needs the wire path open, so it closes too.
 const fn wire(blocks: Blocks) -> Lanes {
     Lanes {
@@ -352,7 +357,7 @@ static KEYS: &[KeySpec] = &[
         backend,
         Hot(Chain),
         Shared,
-        reactor(|c, _| !matches!(c.backend, BackendKind::Recurse)),
+        reactor(|c, _| matches!(c.backend, BackendKind::Split)),
     ),
     key!(workers, Hot(Listeners), Node, Lanes::OPEN),
     key!(do_udp, Hot(Listeners), Shared, Lanes::OPEN),
@@ -383,7 +388,12 @@ static KEYS: &[KeySpec] = &[
     key!(upstream_urls, Hot(Forward), Shared, Lanes::OPEN),
     key!(bootstrap, Hot(Chain), Shared, Lanes::OPEN),
     key!(root_hints, Hot(Chain), Shared, Lanes::OPEN),
-    key!(fallback_upstreams, Hot(Chain), Shared, Lanes::OPEN),
+    key!(
+        fallback_upstreams,
+        Hot(Chain),
+        Shared,
+        reactor(|c, _| !c.fallback_upstreams.is_empty()),
+    ),
     key!(
         upstream_strategy,
         HotWhile(Forward, without_client_routes),
@@ -512,7 +522,7 @@ static KEYS: &[KeySpec] = &[
         harden_below_nxdomain,
         Hot(Chain),
         Shared,
-        reactor(|c, _| c.harden_below_nxdomain),
+        reactor(|c, _| c.harden_below_nxdomain && recurses(c)),
     ),
     key!(recurse_deny_server, Hot(Chain), Shared, Lanes::OPEN),
     key!(recurse_allow_server, Hot(Chain), Shared, Lanes::OPEN),
@@ -520,7 +530,7 @@ static KEYS: &[KeySpec] = &[
         recurse_opportunistic_encryption,
         Hot(Chain),
         Shared,
-        reactor(|c, _| c.recurse_opportunistic_encryption),
+        reactor(|c, _| c.recurse_opportunistic_encryption && recurses(c)),
     ),
     key!(
         recurse_deny_answers,
@@ -646,7 +656,12 @@ static KEYS: &[KeySpec] = &[
     key!(nsid, Hot(Native), Node, Lanes::OPEN),
     key!(identity, Hot(Native), Node, Lanes::OPEN),
     key!(version, Hot(Native), Shared, Lanes::OPEN),
-    key!(dnssec, Hot(Chain), Shared, Lanes::OPEN),
+    key!(
+        dnssec,
+        Hot(Chain),
+        Shared,
+        reactor(|c, _| c.dnssec && super::backend_uses_forward(c.backend)),
+    ),
     key!(dnssec_strict, Hot(Chain), Shared, Lanes::OPEN),
     key!(val_permissive_mode, Hot(Chain), Shared, Lanes::OPEN),
     key!(dnssec_accept_expired, Hot(DnssecClock), Shared, Lanes::OPEN,),
@@ -665,7 +680,7 @@ static KEYS: &[KeySpec] = &[
         aggressive_nsec,
         Hot(Chain),
         Shared,
-        reactor(|c, _| c.aggressive_nsec),
+        reactor(|c, _| c.aggressive_nsec && recurses(c)),
     ),
     key!(val_nsec3_max_iterations, Hot(Chain), Shared, Lanes::OPEN),
     key!(domain_insecure, Hot(Chain), Shared, Lanes::OPEN),
@@ -970,6 +985,7 @@ mod tests {
             blockers(Lane::Reactor),
             [
                 "backend",
+                "fallback_upstreams",
                 "serve_stale_secs",
                 "harden_below_nxdomain",
                 "recurse_opportunistic_encryption",
@@ -978,6 +994,7 @@ mod tests {
                 "bogus_nxdomain",
                 "name_ratelimit_per_sec",
                 "rebind_protection",
+                "dnssec",
                 "aggressive_nsec",
                 "cachedb_redis_host",
             ]

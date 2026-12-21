@@ -898,7 +898,7 @@ impl RecursiveBase {
 
 /// Builds the base resolver for the plan's backend.
 pub(crate) struct ResolverBase {
-    pub(crate) forward_slot: native::ResolverSlot,
+    pub(crate) forward_slot: native::ForwardSlot,
     pub(crate) recurse: RecursiveBase,
 }
 
@@ -1099,7 +1099,7 @@ impl ChainLayers {
         if let Some(fallback) = &plan.fallback {
             let upstreams = fallback.upstreams("fallback_upstreams")?;
             if !upstreams.is_empty() {
-                let fallback: Arc<dyn native::Resolver> = Arc::new(native::NativeBackend::Forward(
+                let fallback: Arc<dyn native::Resolver> = Arc::new(native::NativeBackend::forward(
                     fallback.forwarder(upstreams),
                 ));
                 base = Arc::new(layers::FallbackLayer::new(base, fallback));
@@ -1376,7 +1376,7 @@ fn stub_resolvers(plan: &ChainPlan) -> Result<Vec<(String, Arc<dyn native::Resol
                 ));
             }
             let guarded: Arc<dyn native::Resolver> = Arc::new(cache::CacheLayer::failure_guard(
-                Arc::new(native::NativeBackend::Forward(zone.forwarder(ups))),
+                Arc::new(native::NativeBackend::forward(zone.forwarder(ups))),
                 64,
             ));
             Ok((suffix.clone(), guarded))

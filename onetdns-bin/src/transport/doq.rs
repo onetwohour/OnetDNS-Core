@@ -197,7 +197,7 @@ mod tests {
             Arc::new(SharedFilter::from_pointee(engine)),
             Arc::new(acl),
             vec![],
-            Arc::new(NativeBackend::Forward(Forwarder::new(
+            Arc::new(NativeBackend::forward(Forwarder::new(
                 vec![upstream],
                 Duration::from_secs(2),
             ))),

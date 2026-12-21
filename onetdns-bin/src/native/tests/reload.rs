@@ -325,3 +325,41 @@ fn resolver_slot_replaces_new_requests_without_invalidating_old_handles() {
         ResponseCode::NoError.0
     );
 }
+
+#[test]
+/// A lane with queries in flight sends new ones to the blocking path until it drains, so a reload
+/// that keeps the resolver must keep the lane's runtime too.
+fn lane_runtime_stays_while_its_resolver_stays() {
+    let forwarder = || {
+        Arc::new(Forwarder::new(
+            vec![SocketAddr::from(([127, 0, 0, 1], 5399))],
+            Duration::from_secs(1),
+        ))
+    };
+    let first = forwarder();
+    let layer = crate::cache::CacheLayer::new(Arc::new(FixedAnswer), 16, 1, 0, 300, 0, 300);
+    let runtime = Arc::new(LaneRuntime {
+        factory: None,
+        cache: layer.handle(),
+        resolver: Some(LaneResolver::Forward(first.clone())),
+    });
+
+    let kept = runtime.resolved_by(Some(LaneResolver::Forward(first)));
+    assert!(
+        Arc::ptr_eq(&kept, &runtime),
+        "같은 포워더인데 런타임을 바꿨다"
+    );
+
+    let second = forwarder();
+    let swapped = runtime.resolved_by(Some(LaneResolver::Forward(second.clone())));
+    assert!(!Arc::ptr_eq(&swapped, &runtime));
+    assert!(
+        swapped.cache.ptr_eq(&runtime.cache),
+        "캐시 세대는 그대로여야 한다"
+    );
+    assert!(matches!(
+        &swapped.resolver,
+        Some(LaneResolver::Forward(now)) if Arc::ptr_eq(now, &second)
+    ));
+    assert!(runtime.resolved_by(None).resolver.is_none());
+}

@@ -28,9 +28,8 @@ use crate::native::response::{
     strip_private_records, synthesize_dns64, with_ede, CloakedBlock,
 };
 use crate::native::{
-    failure_diagnosis, normalized_text_name, policy_transport, wants_dnssec, EdnsBuffer,
-    InflightGuard, NativeFeatures, NativeServer, ResolveOutcome, MAX_LARGE_QUERY_BYTES, OPT_COOKIE,
-    OPT_NSID,
+    failure_diagnosis, normalized_text_name, policy_transport, EdnsBuffer, InflightGuard,
+    NativeFeatures, NativeServer, ResolveOutcome, MAX_LARGE_QUERY_BYTES, OPT_COOKIE, OPT_NSID,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1088,7 +1087,7 @@ impl QueryScope<'_> {
     /// answer instead: a signed zone needs RRSIGs, and a synthesized record has none to attach. The
     /// conventional answer is the standard algorithm.
     fn minimal_any(&self, f: &NativeFeatures) -> bool {
-        self.qtype == ApRt::ANY && !f.allow_any && !wants_dnssec(self.request)
+        self.qtype == ApRt::ANY && !f.allow_any && !self.request.dnssec_ok()
     }
 }
 

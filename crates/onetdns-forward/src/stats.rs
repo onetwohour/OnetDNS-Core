@@ -5,6 +5,8 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::classify::RespClass;
+
 /// Every finished exchange writes it and every ranked query reads it, so it is atomics; a lock
 /// would serialize all workers on each upstream.
 #[derive(Default)]
@@ -16,6 +18,9 @@ pub(crate) struct UpstreamStat {
     pub(crate) samples: AtomicU64,
     ok: AtomicU64,
     fail: AtomicU64,
+    /// Answers that were not final, by class, so the log of them can thin out.
+    incomplete: AtomicU64,
+    retryable: AtomicU64,
 }
 
 pub(crate) fn saturating_add(counter: &AtomicU64, n: u64) {
@@ -64,6 +69,15 @@ impl UpstreamStat {
         } else {
             self.fail.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    /// How many answers of this class the upstream has now sent that were not final.
+    pub(crate) fn note_non_final(&self, class: RespClass) -> u64 {
+        let counter = match class {
+            RespClass::Incomplete => &self.incomplete,
+            RespClass::Retryable | RespClass::Final => &self.retryable,
+        };
+        counter.fetch_add(1, Ordering::Relaxed).saturating_add(1)
     }
 
     /// Lower ranks first. An upstream with no samples yet goes before every measured one, in

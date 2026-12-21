@@ -260,23 +260,32 @@ impl NativeFeatures {
                 .is_some_and(|names| names.covers(qname))
     }
 
+    /// The reactor lane is open and this generation has a resolver it can drive.
+    #[cfg(unix)]
+    pub(crate) fn reactor_resolves(&self) -> bool {
+        self.lanes.reactor
+            && self
+                .lane_runtime
+                .as_ref()
+                .is_some_and(|runtime| runtime.resolver.is_some())
+    }
+
     /// Equal only when both the block engine and the config generation match.
     pub(crate) fn wire_tag(&self, filter: &onetdns_filter::BlockEngine) -> u64 {
         (filter.id() << 32) | u64::from(self.wire_epoch)
     }
 
-    /// Moves the fast paths to the new chain generation's cache and recursive resolver; `recursor`
-    /// is None for a forward-only chain.
+    /// Moves the fast paths to the new chain generation's cache and resolver.
     pub(crate) fn adopt_chain(
         &mut self,
         factory: crate::cache::wire::WireEntryFactory,
         cache: crate::cache::CacheHandle,
-        recursor: Option<Arc<Recursor>>,
+        resolver: Option<LaneResolver>,
     ) {
         self.lane_runtime = Some(Arc::new(LaneRuntime {
             factory: Some(factory),
             cache,
-            recursor,
+            resolver,
         }));
     }
 }
@@ -506,13 +515,48 @@ pub trait Resolver: Send + Sync {
     }
 }
 
-/// Forward resolver not yet built. The slot exists even when the backend does not forward, so
-/// switching the backend to forward or split replaces it without a restart.
-pub struct UnbuiltForward;
+#[derive(Clone)]
+/// The forward backend, swapped on reload without rebuilding the chain. The chain and the reactor
+/// lane both take the forwarder from here. Empty while the backend does not forward, so switching
+/// it to forward or split fills the slot without a restart. Queries already holding a forwarder
+/// finish on it.
+pub struct ForwardSlot {
+    inner: Arc<SnapshotCell<Option<Arc<Forwarder>>>>,
+}
 
-impl Resolver for UnbuiltForward {
-    fn resolve(&self, _request: &Message) -> Option<Message> {
-        None
+impl Default for ForwardSlot {
+    fn default() -> Self {
+        Self::new(None)
+    }
+}
+
+impl ForwardSlot {
+    pub fn new(forwarder: Option<Arc<Forwarder>>) -> Self {
+        Self {
+            inner: Arc::new(SnapshotCell::from_pointee(forwarder)),
+        }
+    }
+
+    pub fn forwarder(&self) -> Option<Arc<Forwarder>> {
+        (*self.inner.load()).clone()
+    }
+
+    /// The next query uses the new one.
+    pub fn replace(&self, forwarder: Arc<Forwarder>) {
+        self.inner.store(Arc::new(Some(forwarder)));
+    }
+}
+
+impl Resolver for ForwardSlot {
+    fn resolve(&self, request: &Message) -> Option<Message> {
+        crate::resolver::layers::outcome_to_option(self.resolve_outcome(request))
+    }
+
+    fn resolve_outcome(&self, request: &Message) -> ResolveOutcome {
+        match &*self.inner.load() {
+            Some(forwarder) => forward(forwarder, request),
+            None => ResolveOutcome::Failure(ResolveFailure::Permanent(None)),
+        }
     }
 }
 
@@ -670,7 +714,8 @@ fn note_dnssec_bogus(qname: &onetdns_proto::Name) {
 }
 
 pub enum NativeBackend {
-    Forward(Forwarder),
+    /// Shared with the reactor lane, which asks the same upstreams in the same order.
+    Forward(Arc<Forwarder>),
 
     Recurse {
         recursor: Arc<Recursor>,
@@ -680,32 +725,20 @@ pub enum NativeBackend {
     },
 }
 
+impl NativeBackend {
+    pub fn forward(forwarder: Forwarder) -> Self {
+        NativeBackend::Forward(Arc::new(forwarder))
+    }
+}
+
 impl Resolver for NativeBackend {
     fn resolve(&self, request: &Message) -> Option<Message> {
         crate::resolver::layers::outcome_to_option(self.resolve_outcome(request))
     }
 
-    /// When forwarding, clears AD: this server must not pass on as validated what it did not
-    /// validate. Clears AA too, since the upstream is the authority, not this server; the authority
-    /// layer above sets it for this server's zones.
     fn resolve_outcome(&self, request: &Message) -> ResolveOutcome {
         match self {
-            NativeBackend::Forward(forwarder) => match forwarder.resolve(request) {
-                Ok(mut response) => {
-                    response.header.authentic_data = false;
-                    response.header.authoritative = false;
-                    normalize_response_ttls(&mut response);
-                    ResolveOutcome::Response(response)
-                }
-                Err(onetdns_forward::ForwardError::Timeout)
-                | Err(onetdns_forward::ForwardError::Io(_))
-                | Err(onetdns_forward::ForwardError::BadResponse) => {
-                    ResolveOutcome::Failure(ResolveFailure::TransportExhausted)
-                }
-                Err(onetdns_forward::ForwardError::NoUpstream) => {
-                    ResolveOutcome::Failure(ResolveFailure::Permanent(None))
-                }
-            },
+            NativeBackend::Forward(forwarder) => forward(forwarder, request),
             NativeBackend::Recurse {
                 recursor,
                 ns_rpz,
@@ -750,6 +783,32 @@ impl Resolver for NativeBackend {
     }
 }
 
+fn forward(forwarder: &Forwarder, request: &Message) -> ResolveOutcome {
+    match forwarder.resolve(request) {
+        Ok(response) => ResolveOutcome::Response(forwarded_answer(response)),
+        Err(error) => ResolveOutcome::Failure(forward_failure(&error)),
+    }
+}
+
+/// A forwarder's answer as the chain passes it on, from the blocking path and the reactor lane
+/// alike. Clears AD: this server must not pass on as validated what it did not validate. Clears AA
+/// too, since the upstream is the authority, not this server; the authority layer above sets it
+/// for this server's zones.
+pub(crate) fn forwarded_answer(mut response: Message) -> Message {
+    response.header.authentic_data = false;
+    response.header.authoritative = false;
+    normalize_response_ttls(&mut response);
+    response
+}
+
+pub(crate) fn forward_failure(error: &onetdns_forward::ForwardError) -> ResolveFailure {
+    use onetdns_forward::ForwardError as E;
+    match error {
+        E::Timeout | E::Io(_) | E::BadResponse => ResolveFailure::TransportExhausted,
+        E::NoUpstream => ResolveFailure::Permanent(None),
+    }
+}
+
 /// Normalizes TTLs per RFC 2181 before the response splits into the cache, the wire fast path, and
 /// the client, so all of them use the same values. Doing it on output would miss the path that
 /// sends prebuilt wire bytes.
@@ -767,14 +826,6 @@ fn is_dnssec_only_type(rtype: ApRt) -> bool {
     matches!(rtype, ApRt::RRSIG | ApRt::NSEC | ApRt::NSEC3 | NSEC3PARAM)
 }
 
-/// Reads DO from the OPT TTL without parsing the options, since this runs on every query.
-pub(crate) fn wants_dnssec(request: &Message) -> bool {
-    request
-        .additionals
-        .iter()
-        .any(|record| record.rtype == ApRt::OPT && (record.ttl & 0x0000_8000) != 0)
-}
-
 /// The recursive resolver always asks upstream with DO set, so it holds signatures for clients that
 /// want them; clients that did not ask get none, since they would only grow the response toward
 /// truncation.
@@ -790,7 +841,7 @@ pub(crate) fn strip_dnssec_unless_requested(request: &Message, response: &mut Me
     {
         return;
     }
-    if wants_dnssec(request) {
+    if request.dnssec_ok() {
         return;
     }
     let keep = |record: &ApRecord| !is_dnssec_only_type(record.rtype);
@@ -890,11 +941,68 @@ pub(crate) struct LaneRuntime {
     factory: Option<crate::cache::wire::WireEntryFactory>,
     /// Shared by the wire path and the reactor lane.
     cache: crate::cache::CacheHandle,
-    /// None for a forward-only generation.
-    recursor: Option<Arc<Recursor>>,
+    /// None when the reactor lane cannot resolve for this generation.
+    resolver: Option<LaneResolver>,
+}
+
+/// What resolves the reactor lane's queries: the chain's own recursive resolver or forwarder, so
+/// the lane asks the same servers the blocking path does.
+#[derive(Clone)]
+pub(crate) enum LaneResolver {
+    Recurse(Arc<Recursor>),
+    Forward(Arc<Forwarder>),
+}
+
+impl LaneResolver {
+    /// The resolver of a `backend` chain, if the lane can drive it: split resolution picks per name,
+    /// which the lane does not, and the lane asks upstreams only in plain DNS.
+    pub(crate) fn of(
+        backend: onetdns_config::BackendKind,
+        recursor: Option<Arc<Recursor>>,
+        forwarder: Option<Arc<Forwarder>>,
+    ) -> Option<Self> {
+        use onetdns_config::BackendKind;
+        match backend {
+            BackendKind::Recurse => recursor.map(LaneResolver::Recurse),
+            BackendKind::Forward => forwarder
+                .filter(|forwarder| forwarder.plain_dns_only())
+                .map(LaneResolver::Forward),
+            BackendKind::Split => None,
+        }
+    }
 }
 
 impl LaneRuntime {
+    /// The same cache and wire entries, resolved by `resolver` from now on. Kept as is while the
+    /// resolver stays, so the lanes on it keep their exchanges.
+    pub(crate) fn resolved_by(self: &Arc<Self>, resolver: Option<LaneResolver>) -> Arc<Self> {
+        let unchanged = match (&self.resolver, &resolver) {
+            (Some(LaneResolver::Recurse(now)), Some(LaneResolver::Recurse(next))) => {
+                Arc::ptr_eq(now, next)
+            }
+            (Some(LaneResolver::Forward(now)), Some(LaneResolver::Forward(next))) => {
+                Arc::ptr_eq(now, next)
+            }
+            (None, None) => true,
+            _ => false,
+        };
+        if unchanged {
+            return self.clone();
+        }
+        Arc::new(LaneRuntime {
+            factory: self.factory,
+            cache: self.cache.clone(),
+            resolver,
+        })
+    }
+
+    pub(crate) fn recursor(&self) -> Option<&Arc<Recursor>> {
+        match &self.resolver {
+            Some(LaneResolver::Recurse(recursor)) => Some(recursor),
+            _ => None,
+        }
+    }
+
     /// Stores a sent response for the fast path to reuse, when it can be stored.
     ///
     /// `epoch` is the cache generation taken before the resolution that built this response
@@ -1046,14 +1154,14 @@ impl NativeServer {
         cache: crate::cache::CacheHandle,
         inflight: usize,
     ) -> Self {
-        self.with_reactor_lane_runtime(Some(recursor), cache, inflight)
+        self.with_reactor_lane_runtime(Some(LaneResolver::Recurse(recursor)), cache, inflight)
     }
 
-    /// Attaches the slot even to a generation without a recursive resolver, so the lane can be
+    /// Attaches the slot even to a generation the lane cannot resolve for, so the lane can be
     /// enabled later.
-    pub fn with_reactor_lane_runtime(
+    pub(crate) fn with_reactor_lane_runtime(
         mut self,
-        recursor: Option<Arc<Recursor>>,
+        resolver: Option<LaneResolver>,
         cache: crate::cache::CacheHandle,
         inflight: usize,
     ) -> Self {
@@ -1065,7 +1173,7 @@ impl NativeServer {
         features.lane_runtime = Some(Arc::new(LaneRuntime {
             factory,
             cache,
-            recursor,
+            resolver,
         }));
         self.features.store(Arc::new(features));
         self.reactor_lane = Some(ReactorLaneShared {
@@ -1098,13 +1206,13 @@ impl NativeServer {
             Some((factory, cache)) => Some(Arc::new(LaneRuntime {
                 factory: Some(factory),
                 cache,
-                recursor: previous.and_then(|runtime| runtime.recursor.clone()),
+                resolver: previous.and_then(|runtime| runtime.resolver.clone()),
             })),
             None => previous.map(|runtime| {
                 Arc::new(LaneRuntime {
                     factory: None,
                     cache: runtime.cache.clone(),
-                    recursor: runtime.recursor.clone(),
+                    resolver: runtime.resolver.clone(),
                 })
             }),
         };

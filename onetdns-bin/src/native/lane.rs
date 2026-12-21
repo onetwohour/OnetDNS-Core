@@ -13,8 +13,9 @@ use crate::native::response::{
     block_resp, ede_text, error_resp, finalize, postprocess, with_ede, CloakedBlock,
 };
 use crate::native::{
-    failure_diagnosis, recurse_failure, strip_dnssec_unless_requested, LaneRuntime, NativeFeatures,
-    NativeServer, ResolveFailure, ResolveOutcome, Resolver,
+    failure_diagnosis, forward_failure, forwarded_answer, recurse_failure,
+    strip_dnssec_unless_requested, LaneResolver, LaneRuntime, NativeFeatures, NativeServer,
+    ResolveFailure, ResolveOutcome, Resolver,
 };
 
 #[cfg(unix)]
@@ -34,13 +35,48 @@ pub(crate) struct LaneState {
     /// Tells this lane's poll entries from those of a lane it replaced between collecting and
     /// pumping, whose slots this lane does not have.
     id: usize,
-    /// The cache and recursion generation taken when this lane started.
+    /// The cache and resolver generation taken when this lane started.
     pub(crate) runtime: Arc<LaneRuntime>,
-    pub(crate) reactor: onetdns_recurse::reactor::Reactor,
+    engine: Engine,
     pub(crate) clients: std::collections::HashMap<u64, LaneClient>,
     pub(crate) next: u64,
 
     fallback: LaneFallback,
+    /// What ended since the lane last settled, kept so the buffer is reused.
+    pub(crate) done: Vec<LaneCompletion>,
+}
+
+#[cfg(unix)]
+/// The resolver of the lane's generation, the reactor that keeps its exchanges in flight, and
+/// the buffer the reactor ends them into.
+enum Engine {
+    Recurse {
+        recursor: Arc<onetdns_recurse::Recursor>,
+        reactor: onetdns_recurse::reactor::Reactor,
+        ended: Vec<onetdns_recurse::reactor::Completion>,
+    },
+    Forward {
+        forwarder: Arc<onetdns_forward::Forwarder>,
+        reactor: onetdns_forward::reactor::ForwardReactor,
+        ended: Vec<onetdns_forward::reactor::Completion>,
+    },
+}
+
+#[cfg(unix)]
+/// How a lane query ended, from the reactor that ran it or from the chain it was handed to.
+pub(crate) enum LaneCompletion {
+    Recurse(onetdns_recurse::reactor::Completion),
+    Forward(onetdns_forward::reactor::Completion),
+    Chain(u64, Result<Message, ResolveFailure>),
+}
+
+#[cfg(unix)]
+/// What a query came to before the lane shapes the client's answer.
+enum Settled {
+    Answer(Message),
+    /// The lane could not resolve it, so the chain gets it.
+    Retry,
+    Fail(ResolveFailure),
 }
 
 #[cfg(unix)]
@@ -144,17 +180,80 @@ pub(crate) struct LaneClient {
 
 #[cfg(unix)]
 impl LaneState {
-    pub(crate) fn new(chain: Arc<dyn Resolver>, runtime: Arc<LaneRuntime>) -> Self {
+    /// None when the generation has no resolver the lane can drive.
+    pub(crate) fn new(chain: Arc<dyn Resolver>, runtime: Arc<LaneRuntime>) -> Option<Self> {
         static NEXT_ID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        Self {
+        let engine = match runtime.resolver.as_ref()? {
+            LaneResolver::Recurse(recursor) => Engine::Recurse {
+                recursor: recursor.clone(),
+                reactor: onetdns_recurse::reactor::Reactor::new(
+                    onetdns_recurse::reactor::ReactorConfig::default(),
+                ),
+                ended: Vec::new(),
+            },
+            LaneResolver::Forward(forwarder) => Engine::Forward {
+                forwarder: forwarder.clone(),
+                reactor: onetdns_forward::reactor::ForwardReactor::default(),
+                ended: Vec::new(),
+            },
+        };
+        Some(Self {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             runtime,
-            reactor: onetdns_recurse::reactor::Reactor::new(
-                onetdns_recurse::reactor::ReactorConfig::default(),
-            ),
+            engine,
             clients: std::collections::HashMap::new(),
             next: 0,
             fallback: LaneFallback::new(chain),
+            done: Vec::new(),
+        })
+    }
+
+    /// Resolutions in flight, counting merged queries once.
+    pub(crate) fn live(&self) -> usize {
+        match &self.engine {
+            Engine::Recurse { reactor, .. } => reactor.live(),
+            Engine::Forward { reactor, .. } => reactor.live(),
+        }
+    }
+
+    pub(crate) fn next_deadline_in(&self, now: std::time::Instant) -> Option<std::time::Duration> {
+        match &self.engine {
+            Engine::Recurse { reactor, .. } => reactor.next_deadline_in(now),
+            Engine::Forward { reactor, .. } => reactor.next_deadline_in(now),
+        }
+    }
+
+    /// Whether the reactor took `request`, alone or merged into an identical one in flight.
+    pub(crate) fn submit(
+        &mut self,
+        request: &Message,
+        token: u64,
+        now: std::time::Instant,
+    ) -> bool {
+        use onetdns_recurse::reactor::SubmitOutcome;
+        match &mut self.engine {
+            Engine::Recurse {
+                recursor, reactor, ..
+            } => {
+                let question = &request.questions[0];
+                matches!(
+                    reactor.submit(
+                        recursor,
+                        question.name.clone(),
+                        question.qtype,
+                        token,
+                        now,
+                        request.header.checking_disabled,
+                    ),
+                    SubmitOutcome::Accepted | SubmitOutcome::Merged
+                )
+            }
+            Engine::Forward {
+                forwarder, reactor, ..
+            } => matches!(
+                reactor.submit(forwarder, request, token, now),
+                onetdns_forward::reactor::Submit::Accepted
+            ),
         }
     }
 
@@ -162,7 +261,7 @@ impl LaneState {
     /// waits and no resolution runs, so an idle lane gives its thread nothing to wait for.
     pub(crate) fn collect_pollfds(&self, fds: &mut Vec<libc::pollfd>, map: &mut Vec<usize>) {
         use std::os::fd::AsRawFd;
-        if self.clients.is_empty() && self.reactor.live() == 0 {
+        if self.clients.is_empty() && self.live() == 0 {
             return;
         }
         fds.push(libc::pollfd {
@@ -176,7 +275,10 @@ impl LaneState {
             revents: 0,
         });
         map.push(self.id);
-        self.reactor.collect_pollfds(fds, map);
+        match &self.engine {
+            Engine::Recurse { reactor, .. } => reactor.collect_pollfds(fds, map),
+            Engine::Forward { reactor, .. } => reactor.collect_pollfds(fds, map),
+        }
     }
 
     /// Reads the replies the poll found for the entries `collect_pollfds` added from `base`, unless
@@ -187,9 +289,8 @@ impl LaneState {
         base: usize,
         map: &[usize],
         now: std::time::Instant,
-        out: &mut Vec<onetdns_recurse::reactor::Completion>,
     ) {
-        let Some((&id, slots)) = map.split_first() else {
+        let Some((&id, entries)) = map.split_first() else {
             return;
         };
         if id != self.id {
@@ -200,12 +301,104 @@ impl LaneState {
                 bell.drain();
             }
         }
-        let recursor = self
-            .runtime
-            .recursor
-            .as_ref()
-            .expect("The in-flight lane generation has a recursive resolver");
-        self.reactor.pump(recursor, fds, base + 1, slots, now, out);
+        match &mut self.engine {
+            Engine::Recurse {
+                recursor,
+                reactor,
+                ended,
+            } => {
+                reactor.pump(recursor, fds, base + 1, entries, now, ended);
+                self.done
+                    .extend(ended.drain(..).map(LaneCompletion::Recurse));
+            }
+            Engine::Forward { reactor, ended, .. } => {
+                reactor.pump(fds, base + 1, entries, now, ended);
+                self.done
+                    .extend(ended.drain(..).map(LaneCompletion::Forward));
+            }
+        }
+    }
+
+    /// Ends the exchanges whose time is up and moves the rest on.
+    pub(crate) fn on_tick(&mut self, now: std::time::Instant) {
+        match &mut self.engine {
+            Engine::Recurse {
+                recursor,
+                reactor,
+                ended,
+            } => {
+                reactor.on_tick(recursor, now, ended);
+                self.done
+                    .extend(ended.drain(..).map(LaneCompletion::Recurse));
+            }
+            Engine::Forward { reactor, ended, .. } => {
+                reactor.on_tick(now, ended);
+                self.done
+                    .extend(ended.drain(..).map(LaneCompletion::Forward));
+            }
+        }
+    }
+
+    /// Takes the client `completion` is for, with what its query came to. A forwarded answer notes
+    /// the upstream that gave it, which the query log reads when the answer goes out.
+    fn settle(&mut self, completion: LaneCompletion) -> Option<(u64, LaneClient, Settled)> {
+        use onetdns_forward::reactor::Completion as Forwarded;
+        use onetdns_recurse::reactor::Completion as Recursed;
+        let token = match &completion {
+            LaneCompletion::Recurse(
+                Recursed::Answer(token, _) | Recursed::Retry(token) | Recursed::Fail(token, _),
+            )
+            | LaneCompletion::Forward(Forwarded::Answer(token, ..) | Forwarded::Fail(token, _))
+            | LaneCompletion::Chain(token, _) => *token,
+        };
+        let client = self.clients.remove(&token)?;
+        onetdns_forward::clear_response_source();
+        let settled = match completion {
+            LaneCompletion::Recurse(Recursed::Answer(_, mut answer)) => {
+                // The lane skips the recursive backend, which strips DNSSEC records nobody asked
+                // for. DO is part of the cache key, so the two shapes never mix.
+                strip_dnssec_unless_requested(&client.request, &mut answer);
+                Settled::Answer(answer)
+            }
+            LaneCompletion::Forward(Forwarded::Answer(_, answer, upstream)) => {
+                if let (Some(upstream), Engine::Forward { forwarder, .. }) =
+                    (upstream, &self.engine)
+                {
+                    onetdns_forward::note_response_source(forwarder.label(upstream));
+                }
+                Settled::Answer(forwarded_answer(answer))
+            }
+            LaneCompletion::Chain(_, Ok(answer)) => Settled::Answer(answer),
+            LaneCompletion::Recurse(Recursed::Retry(_)) => Settled::Retry,
+            LaneCompletion::Recurse(Recursed::Fail(_, error)) => {
+                self.runtime
+                    .cache
+                    .lane_remember_failure(client.epoch, &client.request);
+                let question = &client.request.questions[0];
+                if let (
+                    onetdns_recurse::RecurseError::NoResponse,
+                    Engine::Recurse { recursor, .. },
+                ) = (&error, &self.engine)
+                {
+                    // As on the synchronous path, a resolution that ran out of time keeps going in
+                    // the background.
+                    recursor.complete_in_background(
+                        question.name.clone(),
+                        question.qtype,
+                        client.request.header.checking_disabled,
+                    );
+                }
+                Settled::Fail(recurse_failure(error, &question.name))
+            }
+            LaneCompletion::Forward(Forwarded::Fail(_, error)) => {
+                self.runtime
+                    .cache
+                    .lane_remember_failure(client.epoch, &client.request);
+                Settled::Fail(forward_failure(&error))
+            }
+            LaneCompletion::Chain(_, Err(failure)) => Settled::Fail(failure),
+        };
+        Some((token, client, settled))
     }
 }
 
@@ -215,33 +408,6 @@ thread_local! {
 }
 
 impl NativeServer {
-    #[cfg(unix)]
-    pub(crate) fn lane_drain_fallback(
-        &self,
-        st: &mut LaneState,
-        out: &mut Vec<(std::net::SocketAddr, Vec<u8>)>,
-    ) {
-        use onetdns_recurse::reactor::Completion;
-        let finished = st.fallback.take_done();
-        if finished.is_empty() {
-            return;
-        }
-        let mut comps = Vec::with_capacity(finished.len());
-        let mut failures = Vec::new();
-        for (token, answer) in finished {
-            match answer {
-                Ok(response) => comps.push(Completion::Answer(token, response)),
-                Err(failure) => failures.push((token, failure)),
-            }
-        }
-        self.lane_finish(st, comps, out);
-        for (token, failure) in failures {
-            if let Some(cl) = st.clients.remove(&token) {
-                self.lane_fail(cl, &failure, out);
-            }
-        }
-    }
-
     #[cfg(unix)]
     /// `failure` decides the extended DNS error sent to the client.
     fn lane_fail(
@@ -286,49 +452,27 @@ impl NativeServer {
 
     #[cfg(unix)]
     #[expect(clippy::too_many_lines)]
+    /// Answers the clients of every query that ended, the chain's answers included.
     pub(crate) fn lane_finish(
         &self,
         st: &mut LaneState,
-        comps: Vec<onetdns_recurse::reactor::Completion>,
         out: &mut Vec<(std::net::SocketAddr, Vec<u8>)>,
     ) {
-        use onetdns_recurse::reactor::Completion;
-        if comps.is_empty() {
+        st.done.extend(
+            st.fallback
+                .take_done()
+                .into_iter()
+                .map(|(token, answer)| LaneCompletion::Chain(token, answer)),
+        );
+        if st.done.is_empty() {
             return;
         }
         let runtime = st.runtime.clone();
         let mut w = onetdns_proto::Writer::with_limit(onetdns_runtime::SERVER_UDP_MAX);
-        for comp in comps {
-            let (token, lane_answer) = match comp {
-                Completion::Answer(token, resp) => (token, Some(resp)),
-                Completion::Retry(token) => (token, None),
-                Completion::Fail(token, error) => {
-                    let Some(cl) = st.clients.remove(&token) else {
-                        continue;
-                    };
-                    runtime.cache.lane_remember_failure(cl.epoch, &cl.request);
-                    if let (onetdns_recurse::RecurseError::NoResponse, Some(recursor), Some(q)) = (
-                        &error,
-                        runtime.recursor.as_ref(),
-                        cl.request.questions.first(),
-                    ) {
-                        // As on the synchronous path, a resolution that ran out of time keeps going
-                        // in the background.
-                        recursor.complete_in_background(
-                            q.name.clone(),
-                            q.qtype,
-                            cl.request.header.checking_disabled,
-                        );
-                    }
-                    let failure = match cl.request.questions.first() {
-                        Some(question) => recurse_failure(error, &question.name),
-                        None => ResolveFailure::Permanent(None),
-                    };
-                    self.lane_fail(cl, &failure, out);
-                    continue;
-                }
-            };
-            let Some(cl) = st.clients.remove(&token) else {
+        // Settling needs the lane, so the buffer is lent out and returned with its capacity.
+        let mut done = std::mem::take(&mut st.done);
+        for completion in done.drain(..) {
+            let Some((token, cl, settled)) = st.settle(completion) else {
                 continue;
             };
             let req = &cl.request;
@@ -336,34 +480,33 @@ impl NativeServer {
             let filter = &cl.filter;
 
             let timer = onetdns_control::RequestTimer::start_at(cl.submitted);
-            let mut resp = match lane_answer {
-                Some(mut resp) => {
-                    onetdns_forward::clear_response_source();
-                    // The lane skips the chain, so DNSSEC records are stripped here. DO is part of
-                    // the cache key, so the two shapes never mix.
-                    strip_dnssec_unless_requested(req, &mut resp);
-                    resp
+            let mut resp = match settled {
+                Settled::Answer(resp) => resp,
+                Settled::Fail(failure) => {
+                    self.lane_fail(cl, &failure, out);
+                    continue;
                 }
-                None => match st.fallback.jobs.try_send((token, req.clone(), cl.client)) {
-                    Ok(()) => {
-                        st.clients.insert(token, cl);
-                        continue;
-                    }
+                Settled::Retry => {
+                    match st.fallback.jobs.try_send((token, req.clone(), cl.client)) {
+                        Ok(()) => {
+                            st.clients.insert(token, cl);
+                            continue;
+                        }
 
-                    Err(_) => {
-                        reactor_fallback_unavailable();
-                        onetdns_forward::clear_response_source();
-                        match self.resolve_for(req, &cl.client) {
-                            // As in `chain_resolve`, a name server rule is the newer filter's.
-                            ResolveOutcome::Response(response)
-                            | ResolveOutcome::NsRule(response, _) => response,
-                            ResolveOutcome::Failure(failure) => {
-                                self.lane_fail(cl, &failure, out);
-                                continue;
+                        Err(_) => {
+                            reactor_fallback_unavailable();
+                            match self.resolve_for(req, &cl.client) {
+                                // As in `chain_resolve`, a name server rule is the newer filter's.
+                                ResolveOutcome::Response(response)
+                                | ResolveOutcome::NsRule(response, _) => response,
+                                ResolveOutcome::Failure(failure) => {
+                                    self.lane_fail(cl, &failure, out);
+                                    continue;
+                                }
                             }
                         }
                     }
-                },
+                }
             };
             resp.header.id = req.header.id;
             resp.header.response = true;
@@ -448,6 +591,7 @@ impl NativeServer {
             }
             out.push((cl.src, w.buf.clone()));
         }
+        st.done = done;
     }
 }
 
