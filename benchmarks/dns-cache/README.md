@@ -111,7 +111,7 @@ cp benchmarks/dns-cache/unbound.conf benchmarks/dns-cache/AdGuardHome.yaml \
 
 RUSTFLAGS='-D warnings -C linker=rust-lld -C link-self-contained=yes' \
   cargo build -p onetdns --release --target x86_64-unknown-linux-musl
-cp target/x86_64-unknown-linux-musl/release/onetdns /home/ubuntu/onetdns-bench/
+cp target/x86_64-unknown-linux-musl/release/OnetDNS /home/ubuntu/onetdns-bench/
 ```
 
 런타임 의존성에 C/asm 코드가 없으므로 위 명령만으로 크로스빌드가 끝난다
@@ -122,7 +122,7 @@ dev-dependency라 `cargo build`에는 들어오지 않지만, musl 타깃에서
 먼저 권한 서버를 CPU 0에 시작한다.
 
 ```sh
-taskset -c 0 /home/ubuntu/onetdns-bench/onetdns \
+taskset -c 0 /home/ubuntu/onetdns-bench/OnetDNS \
   --config /home/ubuntu/onetdns-bench/onetdns-authority.toml \
   --no-web --no-supervisor
 ```
@@ -131,7 +131,7 @@ taskset -c 0 /home/ubuntu/onetdns-bench/onetdns \
 
 ```sh
 # OnetDNS, port 15353
-taskset -c 2 /home/ubuntu/onetdns-bench/onetdns \
+taskset -c 2 /home/ubuntu/onetdns-bench/OnetDNS \
   --config /home/ubuntu/onetdns-bench/onetdns-cache.toml \
   --no-web --no-supervisor
 

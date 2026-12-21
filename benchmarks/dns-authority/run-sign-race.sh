@@ -32,8 +32,8 @@ upstreams = ["1.1.1.1"]
 listen = ["127.0.0.1:$port"]
 zones = [{ origin = "bench.test", file = "$d/z.zone", dnssec_sign = true, dnssec_algorithm = "$alg" }]
 TOML
-  local bin="$HOME/ci-target-rel/release/onetdns"
-  [ -x "$bin" ] || bin="$HOME/ci-target-test/debug/onetdns"
+  local bin="$HOME/ci-target-rel/release/OnetDNS"
+  [ -x "$bin" ] || bin="$HOME/ci-target-test/debug/OnetDNS"
   local s e
   s=$(date +%s%N)
   "$bin" run --config "$d/c.toml" --no-web --no-supervisor > "$d/srv.log" 2>&1 &
