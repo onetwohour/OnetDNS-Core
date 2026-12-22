@@ -1,6 +1,7 @@
 //! Host name lookups for the server's own HTTP requests, made apart from the resolver that answers
 //! clients and without its filters.
 
+use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -12,7 +13,6 @@ use super::recursion::{new_recursor, recursor_roots};
 use super::upstream;
 use crate::native;
 
-const HOST_RESOLVER_CACHE_CAPACITY: usize = 512;
 const HOST_RESOLVER_CACHE_TTL_MAX_SECS: u32 = 300;
 const HOST_RESOLVER_FAILURE_CACHE_TTL: Duration = Duration::from_secs(10);
 
@@ -175,16 +175,23 @@ fn resolve_host_addresses(
     Ok((addresses, ttl.unwrap_or(0)))
 }
 
+/// When it was stored, how long it holds, and the lookup's result.
+type HostEntry = (onetdns_core::Uptime, Duration, Result<Vec<IpAddr>, String>);
+
+/// Only the server's own requests name hosts, so dropping what expired keeps the cache to the hosts
+/// those requests named while their answers hold.
+fn remember(cache: &mut HashMap<String, HostEntry>, host: String, entry: HostEntry) {
+    cache.retain(|_, (stored_at, ttl, _)| stored_at.elapsed() < *ttl);
+    cache.insert(host, entry);
+}
+
 /// Keeps an answer for its TTL, capped by `max_ttl` and five minutes, and a failure briefly.
 fn cached_host_resolver(
     max_ttl: u32,
     lookup: impl Fn(&str, Duration) -> Result<(Vec<IpAddr>, u32), String> + Send + Sync + 'static,
 ) -> onetdns_http::HostResolver {
     let success_ttl_cap_secs = max_ttl.min(HOST_RESOLVER_CACHE_TTL_MAX_SECS);
-    let cache = Mutex::new(onetdns_core::BoundedMap::<
-        String,
-        (onetdns_core::Uptime, Duration, Result<Vec<IpAddr>, String>),
-    >::new(HOST_RESOLVER_CACHE_CAPACITY));
+    let cache = Mutex::new(HashMap::<String, HostEntry>::new());
     Arc::new(move |host: &str, timeout: Duration| {
         let cache_key = host.trim_end_matches('.').to_ascii_lowercase();
         if let Some((stored_at, ttl, result)) = cache.lock_recover().get(&cache_key).cloned() {
@@ -200,7 +207,8 @@ fn cached_host_resolver(
             Err(error) => (HOST_RESOLVER_FAILURE_CACHE_TTL, Err(error)),
         };
         if !ttl.is_zero() {
-            cache.lock_recover().put(
+            remember(
+                &mut cache.lock_recover(),
                 cache_key,
                 (onetdns_core::Uptime::now(), ttl, result.clone()),
             );
@@ -215,6 +223,24 @@ mod tests {
     use std::net::Ipv4Addr;
 
     use crate::resolver::upstream::ensure_resolution_sources_not_self;
+
+    #[test]
+    fn the_host_cache_drops_what_expired_when_it_stores() {
+        let mut cache = HashMap::new();
+        let minute = Duration::from_secs(60);
+        let now = onetdns_core::Uptime::now();
+        remember(
+            &mut cache,
+            "old".into(),
+            (now - minute, minute / 2, Ok(Vec::new())),
+        );
+        remember(&mut cache, "fresh".into(), (now, minute, Ok(Vec::new())));
+        assert_eq!(
+            cache.keys().collect::<Vec<_>>(),
+            ["fresh"],
+            "만료한 호스트가 캐시에 남았습니다"
+        );
+    }
 
     #[test]
     /// Asking this machine would loop while the server is starting.
