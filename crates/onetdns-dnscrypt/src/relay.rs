@@ -7,8 +7,8 @@
 use std::collections::VecDeque;
 use std::io::{self, ErrorKind};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr, UdpSocket};
-use std::sync::atomic::{fence, AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
+use std::sync::atomic::{fence, AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -35,12 +35,6 @@ const MIN_QUERY: usize = MIN_RESPONSE;
 
 /// Clients give up on a server after about this long.
 const RELAY_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// Relayed UDP queries waiting at once. Each holds a socket and no thread, so descriptors bound it.
-const MAX_WAITING: usize = 1024;
-
-/// Relayed UDP queries handed to the relay thread and not yet taken.
-const QUEUE: usize = 256;
 
 /// How long the relay thread sleeps with nothing to wait for, in case a ring was lost.
 const IDLE_WAIT: Duration = Duration::from_secs(1);
@@ -73,7 +67,11 @@ pub fn wrap(target: SocketAddr, packet: &[u8]) -> Vec<u8> {
 
 pub struct Relay {
     allow_target: Box<dyn Fn(SocketAddr) -> bool + Send + Sync>,
-    queue: SyncSender<Waiting>,
+    queue: Sender<Waiting>,
+    /// Queries handed to the relay thread and not yet taken, counted in before their sockets open.
+    queued: Arc<AtomicUsize>,
+    /// The most sockets the queue may hold, and the relay thread may wait on.
+    limit: usize,
     bell: SocketAddr,
     /// Set while the relay thread waits, so only a query handed over then rings it.
     parked: Arc<AtomicBool>,
@@ -112,13 +110,27 @@ struct Waiting {
     reply: Option<Box<dyn FnOnce(&[u8]) + Send>>,
 }
 
+/// The relay thread's end of the queue.
+struct Handed {
+    queries: Receiver<Waiting>,
+    queued: Arc<AtomicUsize>,
+}
+
+impl Handed {
+    fn take(&self) -> Result<Waiting, TryRecvError> {
+        let query = self.queries.try_recv()?;
+        self.queued.fetch_sub(1, Ordering::Relaxed);
+        Ok(query)
+    }
+}
+
 impl Relay {
     /// Starts the relay thread, which waits on every relayed UDP query at once. It ends within
     /// `RELAY_TIMEOUT` of the relay being dropped.
     pub fn new(
         allow_target: impl Fn(SocketAddr) -> bool + Send + Sync + 'static,
     ) -> io::Result<Self> {
-        Self::start(allow_target, waiting_limit())
+        Self::start(allow_target, socket_limit())
     }
 
     fn start(
@@ -127,7 +139,13 @@ impl Relay {
     ) -> io::Result<Self> {
         let bell = Bell::new()?;
         let addr = bell.addr();
-        let (queue, handed) = mpsc::sync_channel(QUEUE);
+        // `queued` bounds it; a bounded channel would allocate all `limit` slots up front.
+        let (queue, queries) = mpsc::channel();
+        let queued = Arc::new(AtomicUsize::new(0));
+        let handed = Handed {
+            queries,
+            queued: queued.clone(),
+        };
         let parked = Arc::new(AtomicBool::new(false));
         let thread_parked = parked.clone();
         std::thread::Builder::new()
@@ -137,6 +155,8 @@ impl Relay {
         Ok(Relay {
             allow_target: Box::new(allow_target),
             queue,
+            queued,
+            limit,
             bell: addr,
             parked,
         })
@@ -161,25 +181,31 @@ impl Relay {
     /// For UDP, whose listener cannot wait: sends the packet on and leaves the wait to the relay
     /// thread, which passes the answer to `reply`. Dropped when that thread has fallen behind.
     pub fn send(&self, forward: Forward, reply: impl FnOnce(&[u8]) + Send + 'static) {
-        let Some(socket) = forward.open() else {
-            return;
-        };
-        if socket.set_nonblocking(true).is_err() || socket.send(&forward.packet).is_err() {
+        let room = self
+            .queued
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |queued| {
+                (queued < self.limit).then_some(queued + 1)
+            });
+        if room.is_err() {
+            onetdns_core::debug!(event = "dnscrypt.relay_busy", target = %forward.target, "The relay thread has fallen behind; dropped this relayed DNSCrypt query");
             return;
         }
+        let sent = forward.open().filter(|socket| {
+            socket.set_nonblocking(true).is_ok() && socket.send(&forward.packet).is_ok()
+        });
+        let Some(socket) = sent else {
+            self.queued.fetch_sub(1, Ordering::Relaxed);
+            return;
+        };
         let query = Waiting {
             socket,
             forward,
             deadline: Instant::now() + RELAY_TIMEOUT,
             reply: Some(Box::new(reply)),
         };
-        match self.queue.try_send(query) {
-            Ok(()) => {}
-            Err(TrySendError::Full(query)) => {
-                onetdns_core::debug!(event = "dnscrypt.relay_busy", target = %query.forward.target, "The relay thread has fallen behind; dropped this relayed DNSCrypt query");
-                return;
-            }
-            Err(TrySendError::Disconnected(_)) => return,
+        if self.queue.send(query).is_err() {
+            self.queued.fetch_sub(1, Ordering::Relaxed);
+            return;
         }
         // Pairs with the fence in `wait_for_answers`: this sees the thread parked, or the thread
         // sees the query.
@@ -190,15 +216,15 @@ impl Relay {
     }
 }
 
-/// An eighth of the descriptor limit; the forward socket pool takes a quarter.
-fn waiting_limit() -> usize {
-    MAX_WAITING
-        .min(onetdns_core::udp::descriptor_limit() / 8)
-        .max(1)
+/// Each query holds a socket from before it is handed over until it is done, so the queue and the
+/// relay thread's table get half each of an eighth of the descriptor limit. The forward socket
+/// pool takes a quarter.
+fn socket_limit() -> usize {
+    (onetdns_core::udp::descriptor_limit() / 16).max(1)
 }
 
 /// The relay thread. When the table is full, the query that has waited longest gives way.
-fn wait_for_answers(handed: &Receiver<Waiting>, bell: &Bell, parked: &AtomicBool, limit: usize) {
+fn wait_for_answers(handed: &Handed, bell: &Bell, parked: &AtomicBool, limit: usize) {
     let mut waiting = VecDeque::new();
     let mut set = PollSet::default();
     let mut buf = vec![0u8; MAX_PACKET + 1];
@@ -213,7 +239,7 @@ fn wait_for_answers(handed: &Receiver<Waiting>, bell: &Bell, parked: &AtomicBool
     };
     loop {
         loop {
-            match handed.try_recv() {
+            match handed.take() {
                 Ok(query) => admit(&mut waiting, query),
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => return,
@@ -224,7 +250,7 @@ fn wait_for_answers(handed: &Receiver<Waiting>, bell: &Bell, parked: &AtomicBool
         parked.store(true, Ordering::Relaxed);
         // Pairs with the fence in `Relay::send`.
         fence(Ordering::SeqCst);
-        match handed.try_recv() {
+        match handed.take() {
             Ok(query) => {
                 parked.store(false, Ordering::Relaxed);
                 admit(&mut waiting, query);
@@ -610,6 +636,18 @@ mod tests {
         })
     }
 
+    /// Waits until the relay thread has taken every query handed to it.
+    fn taken(relay: &Relay) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while relay.queued.load(Ordering::Relaxed) > 0 {
+            assert!(
+                Instant::now() < deadline,
+                "릴레이 스레드가 넘긴 질의를 가져가지 않았습니다"
+            );
+            std::thread::yield_now();
+        }
+    }
+
     #[test]
     /// A flood to silent targets cannot shut the relay: when the table is full, the query that has
     /// waited longest gives way to the new one.
@@ -624,6 +662,7 @@ mod tests {
                 .unwrap();
             relay.send(forward, |_| {});
         }
+        taken(&relay);
         let (tx, rx) = std::sync::mpsc::channel();
         let forward = relay.accept(&wrap(answering, &query)).unwrap();
         relay.send(forward, move |answer| {
@@ -633,6 +672,55 @@ mod tests {
             rx.recv_timeout(Duration::from_secs(2)),
             Ok(query.len()),
             "답하지 않는 대상이 릴레이를 막았습니다"
+        );
+    }
+
+    #[test]
+    /// While the relay thread is held up, the queries handed to it hold no more sockets than its
+    /// share, and the next one is dropped before its socket opens.
+    fn a_stalled_relay_thread_is_handed_no_more_than_its_share() {
+        let (answering, _server) = answering_target();
+        let silent = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
+        let relay = Relay::start(|_target| true, 2).unwrap();
+        let send = |target, reply: Box<dyn FnOnce(&[u8]) + Send>| {
+            let forward = relay.accept(&wrap(target, &[0x11; 256])).unwrap();
+            relay.send(forward, reply);
+        };
+        let (stalled, held) = std::sync::mpsc::channel();
+        let (release, gate) = std::sync::mpsc::channel::<()>();
+        send(
+            answering,
+            Box::new(move |_| {
+                let _ = stalled.send(());
+                let _ = gate.recv();
+            }),
+        );
+        held.recv_timeout(Duration::from_secs(2))
+            .expect("릴레이 스레드가 답을 넘기지 않았습니다");
+
+        let (tx, answers) = std::sync::mpsc::channel();
+        for _ in 0..2 {
+            send(silent.local_addr().unwrap(), Box::new(|_| {}));
+        }
+        let over = tx.clone();
+        send(
+            answering,
+            Box::new(move |_| {
+                let _ = over.send("몫을 넘은 질의");
+            }),
+        );
+        release.send(()).unwrap();
+        taken(&relay);
+        send(
+            answering,
+            Box::new(move |_| {
+                let _ = tx.send("자리가 난 뒤의 질의");
+            }),
+        );
+        assert_eq!(
+            answers.recv_timeout(Duration::from_secs(2)),
+            Ok("자리가 난 뒤의 질의"),
+            "몫을 넘어 넘긴 질의가 소켓을 쥐었습니다"
         );
     }
 
