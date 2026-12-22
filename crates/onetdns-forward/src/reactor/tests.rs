@@ -7,10 +7,11 @@ use onetdns_tls::TrustStore;
 
 use crate::forwarder::Strategy;
 use crate::source::{clear_response_source, take_response_source, ResponseSource};
-use crate::testing::dot::{dot_upstream, Script};
 use crate::testing::quic::{quic_upstream, slow_upstream, Act};
+use crate::testing::tls::{doh_upstream, dot_upstream, DohReply, Script, TlsUpstream};
 use crate::testing::{answer_for, mock_udp, query, spawn_udp_tcp_upstream};
 use crate::upstream::Upstream;
+use crate::Socks5Proxy;
 
 /// Drives the reactor on this thread until `want` queries have ended or `limit` has passed.
 fn run(reactor: &mut ForwardReactor, want: usize, limit: Duration) -> Vec<Completion> {
@@ -745,15 +746,12 @@ fn a_query_whose_next_upstream_needs_a_revocation_check_goes_to_the_blocking_pat
 }
 
 #[test]
-fn a_forwarder_with_a_doh_upstream_is_not_taken() {
+fn a_forwarder_with_an_upstream_behind_a_proxy_is_not_taken() {
+    let proxy = Arc::new(Socks5Proxy::new(SocketAddr::from(([127, 0, 0, 1], 1080))));
     let forwarder = forwarder(
         vec![
             Upstream::udp(SocketAddr::from(([127, 0, 0, 1], 53))),
-            Upstream::doh(
-                SocketAddr::from(([127, 0, 0, 1], 443)),
-                "dns.test",
-                "/dns-query",
-            ),
+            Upstream::doh_via(proxy, "dns.test", 443, "dns.test", "/dns-query"),
         ],
         Strategy::Sequential,
     );
@@ -763,6 +761,201 @@ fn a_forwarder_with_a_doh_upstream_is_not_taken() {
         Submit::Rejected
     ));
     assert_eq!(reactor.live(), 0);
+}
+
+fn doh_at(addr: SocketAddr) -> Upstream {
+    Upstream::doh(addr, "dns.test", "/dns-query")
+}
+
+/// A DoH upstream that answers each query with an A record of `address`.
+fn answering_doh_upstream(address: Ipv4Addr) -> TlsUpstream {
+    doh_upstream(move |query| DohReply::Answer(answer_for(query, address)))
+}
+
+#[test]
+/// HTTP/2 carries each query on a stream of its own, so all of them ride the one connection.
+fn queries_to_a_doh_upstream_share_one_connection() {
+    const QUERIES: usize = 8;
+    let address = Ipv4Addr::new(10, 0, 3, 1);
+    let upstream = answering_doh_upstream(address);
+    let forwarder = encrypted_forwarder(
+        doh_at(upstream.addr),
+        &upstream.trust,
+        Duration::from_secs(5),
+    );
+    let mut reactor = ForwardReactor::default();
+    let now = Instant::now();
+    for token in 0..QUERIES as Token {
+        let name = format!("q{token}.doh.test");
+        let submitted = reactor.submit(&forwarder, &query(&name), token, now);
+        assert!(matches!(submitted, Submit::Accepted));
+    }
+    let done = run(&mut reactor, QUERIES, Duration::from_secs(5));
+    let mut answers: Vec<_> = done.iter().map(answer).collect();
+    answers.sort_unstable_by_key(|(token, ..)| *token);
+    let expected: Vec<_> = (0..QUERIES as Token)
+        .map(|token| (token, Some(address), 0))
+        .collect();
+    assert_eq!(answers, expected);
+
+    reactor.submit(&forwarder, &query("later.doh.test"), 99, Instant::now());
+    let done = run(&mut reactor, 1, Duration::from_secs(5));
+    assert_eq!(
+        done.iter().map(answer).collect::<Vec<_>>(),
+        [(99, Some(address), 0)]
+    );
+    assert_eq!(
+        upstream.accepts.load(Ordering::Relaxed),
+        1,
+        "질의마다 연결을 열었거나, 쉬던 연결을 다시 쓰지 않았습니다"
+    );
+}
+
+#[test]
+/// A kept connection whose server hung acknowledges no PING, so the query goes out again on a new
+/// one after a few round trips, sooner than a kept DoT connection, which cannot be asked, is given.
+fn a_kept_doh_connection_that_went_silent_gives_way_to_a_new_one() {
+    let address = Ipv4Addr::new(10, 0, 3, 2);
+    let upstream = doh_upstream(move |query| DohReply::LastAnswer(answer_for(query, address)));
+    let forwarder = encrypted_forwarder(
+        doh_at(upstream.addr),
+        &upstream.trust,
+        Duration::from_secs(5),
+    );
+    let mut reactor = ForwardReactor::default();
+    reactor.submit(&forwarder, &query("first.test"), 1, Instant::now());
+    let first = run(&mut reactor, 1, Duration::from_secs(5));
+    let started = Instant::now();
+    reactor.submit(&forwarder, &query("second.test"), 2, started);
+    let second = run(&mut reactor, 1, Duration::from_secs(5));
+    let waited = started.elapsed();
+    assert_eq!(
+        first.iter().chain(&second).map(answer).collect::<Vec<_>>(),
+        [(1, Some(address), 0), (2, Some(address), 0)]
+    );
+    assert_eq!(upstream.accepts.load(Ordering::Relaxed), 2);
+    assert!(
+        waited < crate::deadline::first_try_cap(),
+        "PING 에 답하지 않는 연결을 DoT 만큼 기다렸습니다: {waited:?}"
+    );
+}
+
+#[test]
+/// The server here works on one request at a time. It acknowledges the PING ahead of the slow query
+/// before it works on the query, and the query behind, which it cannot answer sooner, does not
+/// check the link: both answers come on the link that asked, though each takes longer than a hung
+/// server is given.
+fn the_query_behind_a_slow_doh_answer_waits_its_turn() {
+    let address = Ipv4Addr::new(10, 0, 3, 6);
+    let upstream = doh_upstream(move |query| {
+        if asks_for(query, "slow") {
+            std::thread::sleep(Duration::from_millis(800));
+        }
+        DohReply::Answer(answer_for(query, address))
+    });
+    let forwarder = encrypted_forwarder(
+        doh_at(upstream.addr),
+        &upstream.trust,
+        Duration::from_secs(5),
+    );
+    let mut reactor = ForwardReactor::default();
+    reactor.submit(&forwarder, &query("first.test"), 1, Instant::now());
+    let mut done = run(&mut reactor, 1, Duration::from_secs(5));
+    reactor.submit(&forwarder, &query("slow.test"), 2, Instant::now());
+    // Long enough for the PING to be acknowledged, so the query behind sends one of its own if it
+    // checks the link.
+    assert!(run(&mut reactor, 1, Duration::from_millis(100)).is_empty());
+    reactor.submit(&forwarder, &query("behind.test"), 3, Instant::now());
+    done.extend(run(&mut reactor, 2, Duration::from_secs(5)));
+    let mut answers: Vec<_> = done.iter().map(answer).collect();
+    answers.sort_unstable_by_key(|(token, ..)| *token);
+    assert_eq!(
+        answers,
+        [
+            (1, Some(address), 0),
+            (2, Some(address), 0),
+            (3, Some(address), 0)
+        ]
+    );
+    assert_eq!(
+        upstream.accepts.load(Ordering::Relaxed),
+        1,
+        "서버가 답하는 중인 링크를 버리고 새 연결로 다시 물었습니다"
+    );
+}
+
+#[test]
+/// The server is stuck on one query and answers nothing behind it. The query behind gives the link
+/// up once it has heard nothing for its whole time, so the one after it asks again on a new
+/// connection rather than waiting out its time too.
+fn a_doh_link_silent_for_a_whole_try_gives_way_to_a_new_one() {
+    let address = Ipv4Addr::new(10, 0, 3, 7);
+    let upstream = doh_upstream(move |query| {
+        if asks_for(query, "stuck") {
+            std::thread::sleep(Duration::from_secs(3));
+        }
+        DohReply::Answer(answer_for(query, address))
+    });
+    let forwarder = encrypted_forwarder(
+        doh_at(upstream.addr),
+        &upstream.trust,
+        Duration::from_secs(1),
+    );
+    let mut reactor = ForwardReactor::default();
+    reactor.submit(&forwarder, &query("first.test"), 1, Instant::now());
+    let first = run(&mut reactor, 1, Duration::from_secs(1));
+    reactor.submit(&forwarder, &query("stuck.test"), 2, Instant::now());
+    // The server acknowledges the PING ahead of the stuck query, so what is sent after this hears
+    // nothing more.
+    assert!(run(&mut reactor, 1, Duration::from_millis(100)).is_empty());
+    reactor.submit(&forwarder, &query("behind.test"), 3, Instant::now());
+    assert!(run(&mut reactor, 1, Duration::from_millis(300)).is_empty());
+    reactor.submit(&forwarder, &query("after.test"), 4, Instant::now());
+    let rest = run(&mut reactor, 3, Duration::from_secs(2));
+    let answered: Vec<_> = first
+        .iter()
+        .chain(&rest)
+        .filter(|completion| matches!(completion, Completion::Answer(..)))
+        .map(answer)
+        .collect();
+    assert_eq!(answered, [(1, Some(address), 0), (4, Some(address), 0)]);
+    assert_eq!(upstream.accepts.load(Ordering::Relaxed), 2);
+}
+
+#[test]
+/// The status answers that query alone, so the connection carries the next one.
+fn a_doh_error_status_fails_only_that_query() {
+    let address = Ipv4Addr::new(10, 0, 3, 3);
+    let upstream = doh_upstream(move |query| {
+        if asks_for(query, "busy") {
+            DohReply::Status("503")
+        } else {
+            DohReply::Answer(answer_for(query, address))
+        }
+    });
+    let forwarder = encrypted_forwarder(
+        doh_at(upstream.addr),
+        &upstream.trust,
+        Duration::from_secs(5),
+    );
+    let mut reactor = ForwardReactor::default();
+    reactor.submit(&forwarder, &query("busy.test"), 1, Instant::now());
+    let first = run(&mut reactor, 1, Duration::from_secs(5));
+    reactor.submit(&forwarder, &query("next.test"), 2, Instant::now());
+    let second = run(&mut reactor, 1, Duration::from_secs(5));
+    assert!(
+        matches!(first.as_slice(), [Completion::Fail(1, _)]),
+        "오류 상태를 답으로 받아들였습니다"
+    );
+    assert_eq!(
+        second.iter().map(answer).collect::<Vec<_>>(),
+        [(2, Some(address), 0)]
+    );
+    assert_eq!(
+        upstream.accepts.load(Ordering::Relaxed),
+        1,
+        "오류 상태를 받은 연결을 버리고 새로 맺었습니다"
+    );
 }
 
 #[test]
@@ -821,17 +1014,14 @@ fn a_late_dot_answer_to_a_query_that_left_is_not_taken_for_the_next() {
     assert_eq!(upstream.accepts.load(Ordering::Relaxed), 1);
 }
 
-#[test]
 /// The check may wait on the network, so the thread that makes the connection runs it and the
 /// reactor still takes the query.
-fn a_dot_connection_has_its_certificate_checked_off_the_reactor_thread() {
-    let address = Ipv4Addr::new(10, 0, 2, 2);
-    let upstream = dot_upstream(address, Script::Each);
-    let forwarder = encrypted_forwarder(
-        Upstream::dot(upstream.addr, "dns.test"),
-        &upstream.trust,
-        Duration::from_secs(5),
-    );
+fn certificate_checked_off_the_reactor_thread(
+    upstream: TlsUpstream,
+    at: fn(SocketAddr) -> Upstream,
+    address: Ipv4Addr,
+) {
+    let forwarder = encrypted_forwarder(at(upstream.addr), &upstream.trust, Duration::from_secs(5));
     let reactor_thread = std::thread::current().id();
     let checks = Arc::new(std::sync::Mutex::new(Vec::new()));
     let seen = checks.clone();
@@ -852,6 +1042,23 @@ fn a_dot_connection_has_its_certificate_checked_off_the_reactor_thread() {
         [(1, Some(address), 0)]
     );
     assert_eq!(*checks.lock().unwrap(), [("dns.test".to_string(), true)]);
+}
+
+#[test]
+fn a_dot_connection_has_its_certificate_checked_off_the_reactor_thread() {
+    let address = Ipv4Addr::new(10, 0, 2, 2);
+    let upstream = dot_upstream(address, Script::Each);
+    certificate_checked_off_the_reactor_thread(
+        upstream,
+        |addr| Upstream::dot(addr, "dns.test"),
+        address,
+    );
+}
+
+#[test]
+fn a_doh_connection_has_its_certificate_checked_off_the_reactor_thread() {
+    let address = Ipv4Addr::new(10, 0, 3, 4);
+    certificate_checked_off_the_reactor_thread(answering_doh_upstream(address), doh_at, address);
 }
 
 #[test]
@@ -916,20 +1123,17 @@ fn a_kept_dot_connection_that_went_silent_gives_way_to_a_new_one() {
     );
 }
 
-#[test]
 /// Servers drop idle connections, and one dropped silently would cost a query its first try.
-fn a_dot_connection_idle_past_the_reuse_limit_is_replaced_by_a_resumed_one() {
+fn idle_past_the_reuse_limit_is_replaced_by_a_resumed_one(
+    upstream: TlsUpstream,
+    at: fn(SocketAddr) -> Upstream,
+    address: Ipv4Addr,
+) {
     crate::deadline::set_reuse_caps_for_test(
         Duration::from_millis(1500),
         Duration::from_millis(30),
     );
-    let address = Ipv4Addr::new(10, 0, 2, 4);
-    let upstream = dot_upstream(address, Script::Each);
-    let forwarder = encrypted_forwarder(
-        Upstream::dot(upstream.addr, "dns.test"),
-        &upstream.trust,
-        Duration::from_secs(5),
-    );
+    let forwarder = encrypted_forwarder(at(upstream.addr), &upstream.trust, Duration::from_secs(5));
     let mut reactor = ForwardReactor::default();
     reactor.submit(&forwarder, &query("before.test"), 1, Instant::now());
     let first = run(&mut reactor, 1, Duration::from_secs(5));
@@ -946,6 +1150,26 @@ fn a_dot_connection_idle_past_the_reuse_limit_is_replaced_by_a_resumed_one() {
         upstream.signatures.load(Ordering::Relaxed),
         1,
         "새 연결이 세션을 재개하지 않고 핸드셰이크를 처음부터 했습니다"
+    );
+}
+
+#[test]
+fn a_dot_connection_idle_past_the_reuse_limit_is_replaced_by_a_resumed_one() {
+    let address = Ipv4Addr::new(10, 0, 2, 4);
+    idle_past_the_reuse_limit_is_replaced_by_a_resumed_one(
+        dot_upstream(address, Script::Each),
+        |addr| Upstream::dot(addr, "dns.test"),
+        address,
+    );
+}
+
+#[test]
+fn a_doh_connection_idle_past_the_reuse_limit_is_replaced_by_a_resumed_one() {
+    let address = Ipv4Addr::new(10, 0, 3, 5);
+    idle_past_the_reuse_limit_is_replaced_by_a_resumed_one(
+        answering_doh_upstream(address),
+        doh_at,
+        address,
     );
 }
 

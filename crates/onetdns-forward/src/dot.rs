@@ -7,15 +7,12 @@ use std::time::{Duration, Instant};
 use onetdns_core::tcp::DeadlineTcp;
 use onetdns_core::{BoundedMap, Uptime};
 use onetdns_proto::Message;
-use onetdns_tls::{client_handshake, ClientConfig, TlsConnection, TlsSession, TrustStore};
+use onetdns_tls::{ClientConfig, TlsConnection, TlsSession, TrustStore};
 
-use crate::trust::{tls_cache_scope, RevocationCheck, TlsCacheScope};
+use crate::connect::{connect_tls, Connected, TlsFailure, TlsKey};
+use crate::trust::{tls_cache_scope, RevocationCheck};
 use crate::upstream::Endpoint;
 use crate::{validate_response, ForwardError};
-
-/// What kept connections and sessions are found by: where a connection goes and the policy it is
-/// made under.
-pub(crate) type Key = (Endpoint, String, TlsCacheScope);
 
 pub(crate) struct DotConn {
     tcp: DeadlineTcp,
@@ -41,19 +38,13 @@ impl DotConn {
             last_used: Uptime::now(),
         }
     }
-
-    /// The socket and the TLS state, for a caller that reads and writes them itself.
-    #[cfg(unix)]
-    pub(crate) fn into_parts(self) -> (std::net::TcpStream, TlsConnection) {
-        (self.tcp.into_inner(), self.tls)
-    }
 }
 
 thread_local! {
-    static POOL: RefCell<BoundedMap<Key, DotConn>> =
+    static POOL: RefCell<BoundedMap<TlsKey, DotConn>> =
         RefCell::new(BoundedMap::new(MAX_POOLED_CONNECTIONS));
     /// Recent sessions for resuming dropped connections with PSK-DHE.
-    static SESSIONS: RefCell<BoundedMap<Key, TlsSession>> =
+    static SESSIONS: RefCell<BoundedMap<TlsKey, TlsSession>> =
         RefCell::new(BoundedMap::new(MAX_CACHED_SESSIONS));
 }
 
@@ -61,12 +52,12 @@ const MAX_POOLED_CONNECTIONS: usize = 256;
 const MAX_CACHED_SESSIONS: usize = 64;
 
 /// The session this thread kept for resuming a connection to `key`.
-pub(crate) fn kept_session(key: &Key) -> Option<TlsSession> {
+pub(crate) fn kept_session(key: &TlsKey) -> Option<TlsSession> {
     SESSIONS.with(|sessions| sessions.borrow().peek(key).cloned())
 }
 
 /// Keeps the newest session `tls` received, for this thread's next connection to `key`.
-pub(crate) fn keep_session(key: &Key, tls: &mut TlsConnection) {
+pub(crate) fn keep_session(key: &TlsKey, tls: &mut TlsConnection) {
     if let Some(session) = tls.take_sessions().pop() {
         SESSIONS.with(|sessions| sessions.borrow_mut().put(key.clone(), session));
     }
@@ -106,8 +97,9 @@ pub(crate) fn exchange(
             let reused = { pool.borrow().contains_key(&key) };
             if !reused {
                 let revocation = RevocationCheck::current();
-                let c = connect(&key, trust, &revocation, kept_session(&key), deadline)?;
-                pool.borrow_mut().put(key.clone(), c);
+                let (tcp, tls, _) =
+                    connect(&key, trust, &revocation, kept_session(&key), deadline)?;
+                pool.borrow_mut().put(key.clone(), DotConn::new(tcp, tls));
             }
             let rt_deadline = if reused && attempt == 0 {
                 crate::deadline::bounded_first_try(deadline)
@@ -146,18 +138,15 @@ pub(crate) fn exchange(
     })
 }
 
-/// Runs `revocation` right after the TLS handshake, before a query is sent; the other order would
-/// send the query to a server with a revoked certificate. A certificate it rejects is reported to
-/// the server with a fatal alert, as when TLS rejects it.
+/// Connects to the DoT server `key` names as [`connect_tls`] does.
 pub(crate) fn connect(
-    key: &Key,
+    key: &TlsKey,
     trust: &TrustStore,
     revocation: &RevocationCheck,
     session: Option<TlsSession>,
     deadline: Instant,
-) -> Result<DotConn, ForwardError> {
+) -> Result<Connected, ForwardError> {
     let (endpoint, server_name, scope) = key;
-    let mut tcp = crate::connect::connect_stream(endpoint, deadline)?;
     let cfg = ClientConfig {
         server_name: server_name.clone(),
         verify_name: true,
@@ -167,16 +156,13 @@ pub(crate) fn connect(
         key_exchange: scope.key_exchange(),
         ..Default::default()
     };
-    let mut tls = client_handshake(&mut tcp, &cfg).map_err(|e| {
-        crate::note_upstream_connect_failure("dot", endpoint, server_name, &e);
-        ForwardError::Io(format!("DoT handshake failed: {e}"))
-    })?;
-    if !tls.is_resumed() {
-        revocation
-            .run(tls.verified_chain(), server_name)
-            .inspect_err(|_| tls.reject_peer_certificate(&mut tcp))?;
-    }
-    Ok(DotConn::new(tcp, tls))
+    connect_tls(endpoint, &cfg, revocation, deadline).map_err(|failure| match failure {
+        TlsFailure::Handshake(e) => {
+            crate::note_upstream_connect_failure("dot", endpoint, server_name, &e);
+            ForwardError::Io(format!("DoT handshake failed: {e}"))
+        }
+        TlsFailure::Tcp(e) | TlsFailure::Revoked(e) => e,
+    })
 }
 
 /// 2-byte length framing.
@@ -237,7 +223,7 @@ mod tests {
 
     use crate::forwarder::Forwarder;
     use crate::socks5::test_proxy::{self, Mode, Request};
-    use crate::testing::dot::{dot_upstream, Script};
+    use crate::testing::tls::{dot_upstream, Script};
     use crate::upstream::Upstream;
     use crate::Socks5Proxy;
 

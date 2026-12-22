@@ -5,7 +5,7 @@ mod connection;
 
 use std::io::{Read, Write};
 
-use crate::frame::{flags, frame_type};
+use crate::frame::frame_type;
 use crate::wire::read_frame_into;
 use crate::H2Error;
 pub use connection::{H2Connection, H2Response};
@@ -56,8 +56,8 @@ impl<S: Read + Write> H2Client<S> {
         self.response(stream, false, |_| {})
     }
 
-    /// Sends a PING with the query for a two-stage deadline. A reused connection may be dead, and
-    /// that is unknown until something is sent. A PING reply proves it alive, so `on_alive` can
+    /// Sends a PING ahead of the query for a two-stage deadline. A reused connection may be dead,
+    /// and that is unknown until something is sent. A PING reply proves it alive, so `on_alive` can
     /// extend the deadline to give the upstream time to resolve; without one the connection is dead
     /// and the query gives up early.
     pub fn query_probed(
@@ -67,6 +67,7 @@ impl<S: Read + Write> H2Client<S> {
         dns_wire: &[u8],
         on_alive: impl FnOnce(&mut S),
     ) -> Result<Vec<u8>, H2Error> {
+        self.conn.ping();
         let stream = self.conn.query(authority, path, dns_wire)?;
         self.response(stream, true, on_alive)
     }
@@ -95,7 +96,7 @@ impl<S: Read + Write> H2Client<S> {
         self.request(authority, path, None, KEY_CONFIGS, false, |_| {})
     }
 
-    /// POSTs `body`, or GETs without one.
+    /// POSTs `body`, or GETs without one, with a PING ahead of it if `probe`.
     fn request(
         &mut self,
         authority: &str,
@@ -105,6 +106,9 @@ impl<S: Read + Write> H2Client<S> {
         probe: bool,
         on_alive: impl FnOnce(&mut S),
     ) -> Result<Vec<u8>, H2Error> {
+        if probe {
+            self.conn.ping();
+        }
         let stream = self.conn.request(authority, path, body, payload)?;
         self.response(stream, probe, on_alive)
     }
@@ -124,8 +128,10 @@ impl<S: Read + Write> H2Client<S> {
         sent.map_err(|_| H2Error::Io)
     }
 
-    /// Reads frames until `stream`'s response ends, with a PING sent first if `probe`. Answers what
-    /// the server asks on the way, such as SETTINGS and PING, before each read.
+    /// Reads frames until `stream`'s response ends, and runs `on_alive` once the server shows it is
+    /// there: the response starts, or if `probe`, the PING sent ahead of the request is
+    /// acknowledged. Answers what the server asks on the way, such as SETTINGS and PING, before
+    /// each read.
     ///
     /// `H2Error::BadStatus` means the final status was not 200. Only that stream is reset, without
     /// reading the body, so the connection stays usable. The reset goes out at once, not with the
@@ -136,10 +142,6 @@ impl<S: Read + Write> H2Client<S> {
         probe: bool,
         on_alive: impl FnOnce(&mut S),
     ) -> Result<Vec<u8>, H2Error> {
-        let token = u64::from(stream).to_be_bytes();
-        if probe {
-            self.conn.ping(token);
-        }
         let mut on_alive = Some(on_alive);
         let mut ended = None;
         loop {
@@ -148,21 +150,18 @@ impl<S: Read + Write> H2Client<S> {
                 return answer(response);
             }
             let h = read_frame_into(&mut self.stream, &mut self.frame)?;
-            let fresh = (h.stream_id == stream
-                && matches!(h.frame_type, frame_type::HEADERS | frame_type::DATA))
-                || (h.frame_type == frame_type::PING
-                    && h.has_flag(flags::ACK)
-                    && self.frame == token);
-            if fresh {
-                if let Some(alive) = on_alive.take() {
-                    alive(&mut self.stream);
-                }
-            }
+            let started = h.stream_id == stream
+                && matches!(h.frame_type, frame_type::HEADERS | frame_type::DATA);
             self.conn.receive(h, &self.frame, |id, response| {
                 if id == stream {
                     ended = Some(response);
                 }
             })?;
+            if started || (probe && !self.conn.awaits_ping()) {
+                if let Some(alive) = on_alive.take() {
+                    alive(&mut self.stream);
+                }
+            }
         }
     }
 }
@@ -181,7 +180,9 @@ fn answer(response: H2Response) -> Result<Vec<u8>, H2Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::frame::{error_code, settings, FrameHeader, DEFAULT_MAX_FRAME, FRAME_HEADER_LEN};
+    use crate::frame::{
+        error_code, flags, settings, FrameHeader, DEFAULT_MAX_FRAME, FRAME_HEADER_LEN,
+    };
     use crate::hpack;
     use crate::serve_doh;
     use crate::wire::{read_frame, send_frame};
@@ -695,9 +696,9 @@ mod tests {
     }
 
     #[test]
-    /// Each write is a TLS record and a system call. A request leaves in one write, and the window
-    /// update for the last DATA of an answer waits for the next request instead of taking a write
-    /// of its own before the answer comes back.
+    /// Each write is a TLS record and a system call. A request leaves in one write, after the PING
+    /// that probes the server, and the window update for the last DATA of an answer waits for the
+    /// next request instead of taking a write of its own before the answer comes back.
     fn a_request_leaves_in_one_write_with_the_window_it_owes() {
         let head = hpack::encode_response(&[
             (":status", "200"),
@@ -730,17 +731,17 @@ mod tests {
                 .map(|w| frame_types(w))
                 .collect::<Vec<_>>(),
             [
-                vec![frame_type::HEADERS, frame_type::DATA, frame_type::PING],
+                vec![frame_type::PING, frame_type::HEADERS, frame_type::DATA],
                 vec![frame_type::SETTINGS],
                 vec![
+                    frame_type::PING,
                     frame_type::WINDOW_UPDATE,
                     frame_type::HEADERS,
                     frame_type::DATA,
-                    frame_type::PING,
                 ],
             ]
         );
-        let (window, increment) = frames_in(&writes[3])[0];
+        let (window, increment) = frames_in(&writes[3])[1];
         assert_eq!(
             (window.stream_id, increment),
             (0, &6u32.to_be_bytes()[..]),
@@ -860,6 +861,37 @@ mod tests {
             .unwrap();
         assert_eq!(r2, [0x55, 0x44, 0x33, 0x00, 0x00]);
 
+        drop(client);
+        server.join().ok();
+    }
+
+    #[test]
+    /// The server here works on one request at a time and holds the query until the client has
+    /// heard from it, so only a PING that went ahead of the query can be answered in time.
+    fn a_probe_is_answered_before_the_query_it_goes_with() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (alive, heard) = std::sync::mpsc::channel();
+        let server = thread::spawn(move || {
+            let mut s = deadline_accept(&listener);
+            serve_doh(&mut s, "/dns-query", |q, _cid| {
+                heard
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .map_err(|_| "503")?;
+                answer(q.to_vec())
+            })
+            .ok();
+        });
+
+        let tcp = deadline_connect(addr);
+        let mut client = H2Client::connect(tcp).unwrap();
+        let answered = client.query_probed("dns.test", "/dns-query", b"query", |_| {
+            alive.send(()).unwrap();
+        });
+        assert!(
+            matches!(&answered, Ok(body) if body == b"\0\0ery"),
+            "{answered:?}"
+        );
         drop(client);
         server.join().ok();
     }

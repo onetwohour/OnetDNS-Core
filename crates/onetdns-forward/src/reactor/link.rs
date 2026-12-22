@@ -1,10 +1,11 @@
-//! Connections from one reactor to its DoT, DoQ and DoH3 upstreams. The queries to one server share
-//! a link, so the reactor holds one connection per server however many queries are in flight: over
-//! QUIC each query rides a stream of its own, and over TLS the queries go out back to back.
+//! Connections from one reactor to its DoT, DoH, DoQ and DoH3 upstreams. The queries to one server
+//! share a link, so the reactor holds one connection per server however many queries are in flight:
+//! DoH, DoQ and DoH3 give each query a stream of its own, and DoT sends them back to back. A DoH
+//! server that takes no more streams at once gets another link.
 //!
 //! A query is queued as soon as it is asked: the link holds it until the connection has
 //! authenticated the server. No QUIC link checks certificates for revocation, so a QUIC try under a
-//! policy that does is left to the blocking path. A DoT link is made on a thread of its own, which
+//! policy that does is left to the blocking path. A TLS link is made on a thread of its own, which
 //! runs the check as the blocking path does.
 
 mod quic;
@@ -18,7 +19,6 @@ use std::time::Instant;
 use onetdns_proto::Message;
 
 use super::{Ask, NotAsked};
-use crate::deadline::bounded_first_try;
 use crate::trust::{tls_cache_scope, TlsCacheScope};
 use crate::upstream::{Endpoint, Transport, Upstream};
 use crate::{note_upstream_connect_failure, validate_response, ForwardError};
@@ -28,12 +28,12 @@ use tls::TlsConn;
 /// Marks a poll entry as a link's rather than an exchange's.
 pub(super) const LINK: usize = 1 << (usize::BITS - 1);
 
-/// A DoT, DoQ or DoH3 upstream asked straight at its address.
+/// A DoT, DoH, DoQ or DoH3 upstream asked straight at its address.
 #[derive(Clone, Copy)]
 struct LinkServer<'a> {
     addr: SocketAddr,
     name: &'a str,
-    /// Where DoH3 requests go; empty otherwise.
+    /// Where DoH and DoH3 requests go; empty otherwise.
     path: &'a str,
     protocol: Protocol,
 }
@@ -46,6 +46,7 @@ impl<'a> LinkServer<'a> {
         };
         let (name, path, protocol) = match &upstream.transport {
             Transport::Dot { server_name } => (server_name, "", Protocol::Dot),
+            Transport::Doh { server_name, path } => (server_name, path.as_str(), Protocol::Doh),
             Transport::Doq { server_name } => (server_name, "", Protocol::Doq),
             Transport::Doh3 { server_name, path } => (server_name, path.as_str(), Protocol::Doh3),
             _ => return None,
@@ -62,6 +63,7 @@ impl<'a> LinkServer<'a> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Protocol {
     Dot,
+    Doh,
     Doq,
     Doh3,
 }
@@ -70,6 +72,7 @@ impl Protocol {
     fn alpn(self) -> &'static [u8] {
         match self {
             Protocol::Dot => b"dot",
+            Protocol::Doh => b"h2",
             Protocol::Doq => b"doq",
             Protocol::Doh3 => b"h3",
         }
@@ -79,6 +82,7 @@ impl Protocol {
     fn label(self) -> &'static str {
         match self {
             Protocol::Dot => "dot",
+            Protocol::Doh => "doh",
             Protocol::Doq => "doq",
             Protocol::Doh3 => "doh3",
         }
@@ -87,13 +91,14 @@ impl Protocol {
     fn name(self) -> &'static str {
         match self {
             Protocol::Dot => "DoT",
+            Protocol::Doh => "DoH",
             Protocol::Doq => "DoQ",
             Protocol::Doh3 => "DoH3",
         }
     }
 
-    /// The ID an answer must carry: QUIC queries go out with 0, and a DoT answer was matched to its
-    /// query by ID already.
+    /// The ID an answer must carry: the other protocols send queries with 0, and a DoT answer was
+    /// matched to its query by ID already.
     fn answer_id(self) -> Option<u16> {
         (self != Protocol::Dot).then_some(0)
     }
@@ -107,7 +112,8 @@ enum Reply {
     Status(u16),
     /// The server reset the stream.
     Reset,
-    /// The server is going away and left the query unprocessed, for another connection to take.
+    /// The server left the query unprocessed, for another connection to take: it refused the
+    /// stream, or is going away.
     Refused,
 }
 
@@ -162,7 +168,9 @@ impl Link {
         now: Instant,
     ) -> Result<Self, ForwardError> {
         let conn = match server.protocol {
-            Protocol::Dot => Conn::Tls(TlsConn::open(&ask.forwarder, server, scope)?),
+            Protocol::Dot | Protocol::Doh => {
+                Conn::Tls(TlsConn::open(&ask.forwarder, server, scope)?)
+            }
             Protocol::Doq | Protocol::Doh3 => {
                 let trust = ask.forwarder.trust_store();
                 Conn::Quic(QuicConn::open(server, scope, trust, now)?)
@@ -202,7 +210,25 @@ impl Link {
             }
     }
 
-    /// Whether the next query could use the link: it takes queries and is up, or is a DoT link
+    /// Whether a query of `len` bytes fits on the link now. Only HTTP/2 limits what a connection
+    /// carries at once.
+    fn has_room(&self, len: usize) -> bool {
+        match &self.conn {
+            Conn::Quic(_) => true,
+            Conn::Tls(tls) => tls.has_room(len),
+        }
+    }
+
+    /// Readies the check of a link up from before, and returns when the query sent next checks that
+    /// the link heard from its server. QUIC checks on its server itself.
+    fn probe(&mut self, deadline: Instant) -> Option<Instant> {
+        match &mut self.conn {
+            Conn::Quic(_) => None,
+            Conn::Tls(tls) => Some(tls.probe(deadline)),
+        }
+    }
+
+    /// Whether the next query could use the link: it takes queries and is up, or is a TLS link
     /// still connecting, whose thread connects whether or not a query waits.
     fn worth_keeping(&self) -> bool {
         self.takes_queries()
@@ -220,7 +246,7 @@ impl Link {
     fn wake_by(&self) -> Option<Instant> {
         match &self.conn {
             Conn::Quic(quic) if self.failure.is_none() => quic.wake_by(!self.streams.is_empty()),
-            // Its thread hanging up, or its socket, wakes a DoT link.
+            // Its thread hanging up, or its socket, wakes a TLS link.
             _ => None,
         }
     }
@@ -237,7 +263,9 @@ impl Link {
             Conn::Quic(quic) => quic.send(&ask.query.wire, server, now),
             Conn::Tls(tls) => {
                 let streams = &self.streams;
-                tls.send(&ask.query.wire, |id| streams.contains_key(&u64::from(id)))
+                tls.send(&ask.query.wire, server, |id| {
+                    streams.contains_key(&u64::from(id))
+                })
             }
         };
         let stream = match sent {
@@ -270,7 +298,7 @@ impl Link {
         }
     }
 
-    /// Tells a QUIC server why this side closes the connection. A DoT link tells its server with
+    /// Tells a QUIC server why this side closes the connection. A TLS link tells its server with
     /// close_notify once it is dropped.
     fn close(&mut self, why: Close, now: Instant, woken: &mut Vec<usize>) {
         if let Conn::Quic(quic) = &mut self.conn {
@@ -312,7 +340,7 @@ impl Link {
         self.failure = Some(error);
     }
 
-    /// Logs `error` as a failure to connect, if the QUIC handshake has not completed. A DoT link's
+    /// Logs `error` as a failure to connect, if the QUIC handshake has not completed. A TLS link's
     /// thread logs its own, as the blocking path does.
     fn note_connect_failure(&mut self, error: &ForwardError) {
         let Conn::Quic(quic) = &self.conn else {
@@ -335,22 +363,25 @@ pub(super) struct Links {
     woken: Vec<usize>,
 }
 
-/// Where a query went: the link, its stream, and whether the link was up already.
+/// Where a query went: the link, its stream, whether the link was up already, and when the try
+/// checks that the link still hears from its server, if it found the link idle.
 struct Sent {
     link: usize,
     stream: u64,
     reused: bool,
+    check_by: Option<Instant>,
 }
 
 impl Links {
-    /// Queues `ask`'s query on a link to `server` under `scope`: one up or starting, else a new
-    /// one.
+    /// Queues `ask`'s query, due by `deadline`, on a link to `server` under `scope`: one up or
+    /// starting with room for it, else a new one.
     fn send(
         &mut self,
         server: LinkServer<'_>,
         scope: TlsCacheScope,
         ask: &Ask,
         now: Instant,
+        deadline: Instant,
     ) -> Result<Sent, ForwardError> {
         for index in 0..self.links.len() {
             let Some(link) = self.links[index]
@@ -359,22 +390,33 @@ impl Links {
             else {
                 continue;
             };
-            if link.streams.is_empty() {
+            let idle = link.streams.is_empty();
+            if idle {
                 // Catches up on what the server sent since the last poll, a close perhaps, before a
                 // query rides an idle link.
                 link.drive(now, &mut self.woken);
             }
-            if link.takes_queries() {
+            if link.takes_queries() && link.has_room(ask.query.wire.len()) {
                 let reused = link.is_up();
+                // A link that sat idle may have died unnoticed. One carrying queries is not
+                // checked: a server that works on one request at a time says nothing until it
+                // answers them.
+                let check_by = if reused && idle {
+                    link.probe(deadline)
+                } else {
+                    None
+                };
                 let stream = link.send(ask, server, now, &mut self.woken)?;
                 return Ok(Sent {
                     link: index,
                     stream,
                     reused,
+                    check_by,
                 });
             }
         }
-        // An idle link to this server made under another policy will not be used again.
+        // An idle link to this server that did not take the query will not take the next one
+        // either: it was made under another policy, or takes no more queries.
         for slot in &mut self.links {
             if slot
                 .as_ref()
@@ -397,6 +439,7 @@ impl Links {
             link: index,
             stream,
             reused: false,
+            check_by: None,
         })
     }
 
@@ -412,12 +455,15 @@ impl Links {
         Some(taken)
     }
 
-    /// A try on `link` ran out of time. A link that has not connected by then failed to connect, as
-    /// the blocking path counts a handshake that outlasts the query.
-    fn time_out(&mut self, link: usize) {
+    /// A try on `link`, sent at `sent`, ran out of time. A link that has not connected by then
+    /// failed to connect, as the blocking path counts a handshake that outlasts the query. A link
+    /// silent all that time is dead or stuck on a query ahead, so the queries left on it go to a
+    /// new one.
+    fn time_out(&mut self, link: usize, sent: Instant) {
         if let Some(link) = self.links.get_mut(link).and_then(Option::as_mut) {
             link.note_connect_failure(&ForwardError::Timeout);
         }
+        self.fail_if_silent(link, sent);
     }
 
     /// Fails `link` if its server has sent nothing since `since`. A kept TLS connection that went
@@ -433,8 +479,8 @@ impl Links {
         }
     }
 
-    /// Stops waiting for the reply on `stream`, and asks a QUIC server to stop too. A query sent
-    /// over TLS cannot be called back; its answer is dropped when it comes.
+    /// Stops waiting for the reply on `stream`, and asks the server to stop too where a stream can
+    /// be reset. A DoT query cannot be called back; its answer is dropped when it comes.
     fn leave(&mut self, link: usize, stream: u64, now: Instant) {
         let Some(link) = self.links.get_mut(link).and_then(Option::as_mut) else {
             return;
@@ -442,10 +488,11 @@ impl Links {
         if link.streams.remove(&stream).is_none() || link.failure.is_some() {
             return;
         }
-        if let Conn::Quic(quic) = &mut link.conn {
-            quic.cancel(stream, now);
-            link.flush(&mut self.woken);
+        match &mut link.conn {
+            Conn::Quic(quic) => quic.cancel(stream, now),
+            Conn::Tls(tls) => tls.cancel(stream),
         }
+        link.flush(&mut self.woken);
     }
 
     /// Closes `link` after its server broke the protocol. Its other queries learn of it.
@@ -535,9 +582,9 @@ pub(super) struct LinkTry {
     retried: bool,
     /// When the query went out.
     sent: Instant,
-    /// When a try on a DoT link that was up already checks that the server has sent anything since
-    /// the query went out. TLS cannot ask a server whether it is there, so silence that long is
-    /// taken for a dead connection, as on the blocking path; QUIC checks on its server itself.
+    /// When a try that found a TLS link up and idle checks that the server has sent anything since
+    /// the query went out. A connection kept idle may have died unnoticed, so silence that long is
+    /// taken for a dead one.
     check_by: Option<Instant>,
 }
 
@@ -553,10 +600,10 @@ impl LinkTry {
     ) -> Result<Self, NotAsked> {
         let server = LinkServer::of(upstream).ok_or(ForwardError::NoUpstream)?;
         let scope = tls_cache_scope(ask.forwarder.trust_store());
-        if server.protocol != Protocol::Dot && scope.checks_revocation() {
+        if matches!(server.protocol, Protocol::Doq | Protocol::Doh3) && scope.checks_revocation() {
             return Err(NotAsked::Elsewhere);
         }
-        let sent = links.send(server, scope, ask, now)?;
+        let sent = links.send(server, scope, ask, now, deadline)?;
         Ok(LinkTry {
             link: sent.link,
             stream: Some(sent.stream),
@@ -565,7 +612,7 @@ impl LinkTry {
             reused: sent.reused,
             retried: false,
             sent: now,
-            check_by: check_by(server.protocol, sent.reused, deadline),
+            check_by: sent.check_by,
         })
     }
 
@@ -591,7 +638,7 @@ impl LinkTry {
             if now < deadline {
                 return None;
             }
-            links.time_out(self.link);
+            links.time_out(self.link, self.sent);
             self.leave(links, now);
             return Some(Err(ForwardError::Timeout));
         };
@@ -611,7 +658,7 @@ impl LinkTry {
             }
             // The server's answer to this query alone, which a new connection would not change.
             Ok(Reply::Status(status)) => {
-                let error = format!("DoH3 non-200 status: {status}");
+                let error = format!("{} non-200 status: {status}", self.protocol.name());
                 return Some(Err(ForwardError::Io(error)));
             }
             Ok(Reply::Reset) => {
@@ -619,7 +666,10 @@ impl LinkTry {
                 return Some(Err(ForwardError::Io(error)));
             }
             Ok(Reply::Refused) => {
-                let error = "DoH3 server refused the request with GOAWAY".to_string();
+                let error = format!(
+                    "{} server left the request unprocessed",
+                    self.protocol.name()
+                );
                 (ForwardError::Io(error), true)
             }
             Err(error) => (error, self.reused),
@@ -638,13 +688,13 @@ impl LinkTry {
             "Could not reuse the existing connection; retrying on a new one"
         );
         self.retried = true;
-        match links.send(server, self.scope, ask, now) {
+        match links.send(server, self.scope, ask, now, deadline) {
             Ok(sent) => {
                 self.link = sent.link;
                 self.stream = Some(sent.stream);
                 self.reused = sent.reused;
                 self.sent = now;
-                self.check_by = check_by(server.protocol, sent.reused, deadline);
+                self.check_by = sent.check_by;
                 None
             }
             Err(error) => Some(Err(error)),
@@ -657,12 +707,6 @@ impl LinkTry {
             links.leave(self.link, stream, now);
         }
     }
-}
-
-/// When a try that joined a link checks that the link still hears from its server: only over TLS,
-/// and only on a link that was up already, which may have died while kept.
-fn check_by(protocol: Protocol, reused: bool, deadline: Instant) -> Option<Instant> {
-    (protocol == Protocol::Dot && reused).then(|| bounded_first_try(deadline))
 }
 
 /// The answer in `body`: a DNS message that answers `request`, with the ID `protocol` sends.

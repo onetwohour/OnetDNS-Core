@@ -77,7 +77,10 @@ impl Forwarder {
                 matches!(up.endpoint, Endpoint::Direct(_))
                     && (matches!(
                         up.transport,
-                        Transport::Udp | Transport::Tcp | Transport::Dot { .. }
+                        Transport::Udp
+                            | Transport::Tcp
+                            | Transport::Dot { .. }
+                            | Transport::Doh { .. }
                     ) || quic(up))
             }),
             quic: upstreams.iter().any(quic),
@@ -127,8 +130,8 @@ impl Forwarder {
 
     /// Whether the event-driven reactor can ask every upstream now: each straight at its address,
     /// in plain DNS, over TLS or over QUIC, and no QUIC connection needs its certificate checked
-    /// for revocation. The check may wait on the network, so the reactor runs it only for DoT, on
-    /// the thread that makes the connection.
+    /// for revocation. The check may wait on the network, so the reactor runs it only for DoT and
+    /// DoH, on the thread that makes the connection.
     pub fn reactor_can_ask(&self) -> bool {
         self.reactor && !(self.quic && crate::trust::checks_revocation())
     }

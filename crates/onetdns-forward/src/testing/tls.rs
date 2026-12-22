@@ -1,30 +1,21 @@
-//! A fake DoT upstream.
+//! Fake DoT and DoH upstreams.
 
+use std::cell::Cell;
+use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
+use onetdns_http2::{serve_doh, DohAnswer};
 use onetdns_proto::Message;
 use onetdns_tls::{
     server_handshake, signer_from_pkcs8_der, ServerConfig, ServerResumption, TlsConnection,
-    TlsError, TrustStore,
+    TlsError, TlsStream, TrustStore,
 };
 
 use super::answer_for;
 
-/// What the upstream does with the queries on a connection.
-#[derive(Clone, Copy)]
-#[cfg_attr(not(unix), allow(dead_code))]
-pub(crate) enum Script {
-    /// Answers each query as it comes.
-    Each,
-    /// Waits for this many queries, then answers them last first.
-    Reversed(usize),
-    /// Answers the first query and no other, though it goes on reading.
-    FirstOnly,
-}
-
-pub(crate) struct DotUpstream {
+pub(crate) struct TlsUpstream {
     pub(crate) addr: SocketAddr,
     /// Trusts only the upstream's certificate, which is for dns.test.
     pub(crate) trust: Arc<TrustStore>,
@@ -34,8 +25,12 @@ pub(crate) struct DotUpstream {
     pub(crate) signatures: Arc<AtomicUsize>,
 }
 
-/// Answers each question with an A record of `ip`, as `script` says.
-pub(crate) fn dot_upstream(ip: Ipv4Addr, script: Script) -> DotUpstream {
+/// A TLS server for dns.test that offers `alpn` and resumes sessions. Each connection goes to
+/// `serve` on a thread of its own.
+fn tls_upstream(
+    alpn: &[u8],
+    serve: impl Fn(TlsConnection, TcpStream) + Send + Sync + 'static,
+) -> TlsUpstream {
     let ck = rcgen::generate_simple_self_signed(vec!["dns.test".to_string()]).unwrap();
     let cert_der = ck.cert.der().to_vec();
     let trust = Arc::new(TrustStore::from_ders([cert_der.as_slice()]));
@@ -49,7 +44,7 @@ pub(crate) fn dot_upstream(ip: Ipv4Addr, script: Script) -> DotUpstream {
             signed.fetch_add(1, Ordering::Relaxed);
             sign(content)
         }),
-        alpn: vec![b"dot".to_vec()],
+        alpn: vec![alpn.to_vec()],
         client_ca: None,
         resumption: Some(ServerResumption::secure_default()),
         key_exchange: Default::default(),
@@ -58,21 +53,22 @@ pub(crate) fn dot_upstream(ip: Ipv4Addr, script: Script) -> DotUpstream {
     let addr = listener.local_addr().unwrap();
     let accepts = Arc::new(AtomicUsize::new(0));
     let accepted = accepts.clone();
+    let serve = Arc::new(serve);
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else {
                 continue;
             };
             accepted.fetch_add(1, Ordering::Relaxed);
-            let config = config.clone();
+            let (config, serve) = (config.clone(), serve.clone());
             std::thread::spawn(move || {
-                if let Ok(mut conn) = server_handshake(&mut stream, &config) {
-                    serve(&mut conn, &mut stream, ip, script);
+                if let Ok(conn) = server_handshake(&mut stream, &config) {
+                    serve(conn, stream);
                 }
             });
         }
     });
-    DotUpstream {
+    TlsUpstream {
         addr,
         trust,
         accepts,
@@ -80,8 +76,91 @@ pub(crate) fn dot_upstream(ip: Ipv4Addr, script: Script) -> DotUpstream {
     }
 }
 
+/// What the DoT upstream does with the queries on a connection.
+#[derive(Clone, Copy)]
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) enum Script {
+    /// Answers each query as it comes.
+    Each,
+    /// Waits for this many queries, then answers them last first.
+    Reversed(usize),
+    /// Answers the first query and no other, though it goes on reading.
+    FirstOnly,
+}
+
+/// A DoT upstream that answers each question with an A record of `ip`, as `script` says.
+pub(crate) fn dot_upstream(ip: Ipv4Addr, script: Script) -> TlsUpstream {
+    tls_upstream(b"dot", move |mut conn, mut stream| {
+        serve_dot(&mut conn, &mut stream, ip, script);
+    })
+}
+
+/// What the DoH upstream sends back for a query.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) enum DohReply {
+    Answer(Message),
+    /// An HTTP status and no message.
+    Status(&'static str),
+    /// Answers, then reads nothing more on the connection, as a server that hung would.
+    LastAnswer(Message),
+}
+
+/// A DoH upstream at /dns-query that replies to each query as `reply` says. It works on one
+/// request at a time, as [`serve_doh`] does.
+pub(crate) fn doh_upstream(
+    reply: impl Fn(&Message) -> DohReply + Send + Sync + 'static,
+) -> TlsUpstream {
+    tls_upstream(b"h2", move |conn, stream| {
+        let hung = Cell::new(false);
+        let mut stream = Hangs {
+            stream: TlsStream::new(conn, stream),
+            hung: &hung,
+        };
+        let _ = serve_doh(&mut stream, "/dns-query", |query, _| {
+            let query = Message::parse(query).map_err(|_| "400")?;
+            let message = match reply(&query) {
+                DohReply::Answer(message) => message,
+                DohReply::Status(status) => return Err(status),
+                DohReply::LastAnswer(message) => {
+                    hung.set(true);
+                    message
+                }
+            };
+            Ok(Some(DohAnswer {
+                body: message.try_encode().unwrap(),
+                max_age: 0,
+            }))
+        });
+    })
+}
+
+/// A stream that reads nothing once `hung` is set.
+struct Hangs<'a, S> {
+    stream: S,
+    hung: &'a Cell<bool>,
+}
+
+impl<S: Read> Read for Hangs<'_, S> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        while self.hung.get() {
+            std::thread::park();
+        }
+        self.stream.read(buf)
+    }
+}
+
+impl<S: Write> Write for Hangs<'_, S> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.stream.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.stream.flush()
+    }
+}
+
 /// Answers the queries on one connection until the client closes it.
-fn serve(conn: &mut TlsConnection, stream: &mut TcpStream, ip: Ipv4Addr, script: Script) {
+fn serve_dot(conn: &mut TlsConnection, stream: &mut TcpStream, ip: Ipv4Addr, script: Script) {
     let mut received = Vec::new();
     let mut held = Vec::new();
     let mut answered = 0;

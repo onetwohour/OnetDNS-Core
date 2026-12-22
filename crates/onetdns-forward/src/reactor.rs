@@ -1,9 +1,9 @@
 //! Event-driven forwarding: one thread keeps many queries to upstream servers in flight, where the
 //! blocking path holds a thread per query. It asks in plain DNS, over UDP and over TCP for an
-//! answer that came back truncated, and in DoT, DoQ and DoH3, where the queries to one server share
-//! a connection; a forwarder with any other upstream stays on the blocking path. Which upstream to
-//! ask, how long to wait and what an answer means come from the `Walk` the blocking path drives
-//! too.
+//! answer that came back truncated, and in DoT, DoH, DoQ and DoH3, where the queries to one server
+//! share a connection; a forwarder with any other upstream stays on the blocking path. Which
+//! upstream to ask, how long to wait and what an answer means come from the `Walk` the blocking
+//! path drives too.
 
 mod link;
 

@@ -7,10 +7,10 @@ use onetdns_core::tcp::DeadlineTcp;
 use onetdns_core::BoundedMap;
 use onetdns_http2::{H2Client, H2Error};
 use onetdns_proto::Message;
-use onetdns_tls::{
-    client_handshake, ClientConfig, KeyExchangePolicy, TlsSession, TlsStream, TrustStore,
-};
+use onetdns_tls::{ClientConfig, KeyExchangePolicy, TlsSession, TlsStream, TrustStore};
 
+use crate::connect::{connect_tls, TlsFailure, TlsKey};
+use crate::trust::RevocationCheck;
 use crate::upstream::Endpoint;
 use crate::{validate_response, ForwardError};
 
@@ -30,19 +30,46 @@ pub(crate) enum ConnectError {
     Preface,
 }
 
+impl From<TlsFailure> for ConnectError {
+    fn from(failure: TlsFailure) -> Self {
+        match failure {
+            TlsFailure::Tcp(error) => ConnectError::Tcp(error),
+            TlsFailure::Handshake(error) => ConnectError::Tls(error),
+            TlsFailure::Revoked(error) => ConnectError::Revoked(error),
+        }
+    }
+}
+
 thread_local! {
     static POOL: RefCell<BoundedMap<(Endpoint, String, String, crate::trust::TlsCacheScope), DohConn>> =
         RefCell::new(BoundedMap::new(MAX_POOLED_CONNECTIONS));
     /// Sessions for resuming dropped HTTP/2 connections quickly.
-    static SESSIONS: RefCell<BoundedMap<(Endpoint, String, crate::trust::TlsCacheScope), TlsSession>> =
+    static SESSIONS: RefCell<BoundedMap<TlsKey, TlsSession>> =
         RefCell::new(BoundedMap::new(MAX_CACHED_SESSIONS));
 }
 
 const MAX_POOLED_CONNECTIONS: usize = 256;
 const MAX_CACHED_SESSIONS: usize = 64;
 
-/// Sends a PING with the query on a kept connection, giving a two-stage deadline: a dead connection
-/// is given up quickly, a live one gets the upstream's resolution time. On connection failure,
+/// The session this thread kept for resuming a connection to `key`.
+pub(crate) fn kept_session(key: &TlsKey) -> Option<TlsSession> {
+    SESSIONS.with(|sessions| sessions.borrow().peek(key).cloned())
+}
+
+fn keep(key: &TlsKey, session: TlsSession) {
+    SESSIONS.with(|sessions| sessions.borrow_mut().put(key.clone(), session));
+}
+
+/// Keeps the newest session `tls` received, for this thread's next connection to `key`.
+#[cfg(unix)]
+pub(crate) fn keep_session(key: &TlsKey, tls: &mut onetdns_tls::TlsConnection) {
+    if let Some(session) = tls.take_sessions().pop() {
+        keep(key, session);
+    }
+}
+
+/// Sends a PING ahead of the query, giving a two-stage deadline: a dead connection is given up
+/// quickly, a live one gets the upstream's resolution time. On connection failure,
 /// drops the connection from the pool and retries once on a new one. An error status from the
 /// server leaves the connection in place and is not retried: it is the server's answer, a new
 /// connection would not change it, and 429 and 503 also ask clients not to retry at once.
@@ -86,17 +113,15 @@ pub(crate) fn with_pooled<T>(
         for attempt in 0..2 {
             let reused = { pool.borrow().contains_key(&key) };
             if !reused {
-                let session =
-                    SESSIONS.with(|sessions| sessions.borrow().peek(&session_key).cloned());
-                let key_exchange = scope.key_exchange();
-                let c = connect(
+                let c = connect_h2(
                     endpoint,
                     server_name,
                     deadline,
                     trust,
-                    key_exchange,
-                    session,
-                )?;
+                    scope.key_exchange(),
+                    kept_session(&session_key),
+                )
+                .map_err(|error| forward_error(endpoint, server_name, error))?;
                 pool.borrow_mut().put(key.clone(), c);
             }
             let (res, session) = {
@@ -107,7 +132,7 @@ pub(crate) fn with_pooled<T>(
                 (result, session)
             };
             if let Some(session) = session {
-                SESSIONS.with(|sessions| sessions.borrow_mut().put(session_key.clone(), session));
+                keep(&session_key, session);
             }
             match res {
                 Ok(answer) => return Ok(answer),
@@ -132,35 +157,19 @@ pub(crate) fn with_pooled<T>(
     })
 }
 
-fn connect(
-    endpoint: &Endpoint,
-    server_name: &str,
-    deadline: Instant,
-    trust: &TrustStore,
-    key_exchange: KeyExchangePolicy,
-    session: Option<TlsSession>,
-) -> Result<DohConn, ForwardError> {
-    connect_h2(
-        endpoint,
-        server_name,
-        deadline,
-        trust,
-        key_exchange,
-        session,
-    )
-    .map_err(|error| match error {
-        ConnectError::Tcp(e) => e,
+/// `error` as a query reports it. A failed handshake is logged too.
+fn forward_error(endpoint: &Endpoint, server_name: &str, error: ConnectError) -> ForwardError {
+    match error {
+        ConnectError::Tcp(e) | ConnectError::Revoked(e) => e,
         ConnectError::Tls(e) => {
             crate::note_upstream_connect_failure("doh", endpoint, server_name, &e);
             ForwardError::Io(format!("DoH handshake: {e}"))
         }
-        ConnectError::Revoked(e) => e,
         ConnectError::Preface => ForwardError::Io("DoH HTTP/2 preface".into()),
-    })
+    }
 }
 
-/// Checks revocation right after the handshake, before a query. A certificate the hook rejects is
-/// reported to the server with a fatal alert, as when TLS rejects it.
+/// Connects and starts HTTP/2, with the revocation check in force run as [`connect_tls`] runs it.
 pub(crate) fn connect_h2(
     endpoint: &Endpoint,
     server_name: &str,
@@ -169,12 +178,35 @@ pub(crate) fn connect_h2(
     key_exchange: KeyExchangePolicy,
     session: Option<TlsSession>,
 ) -> Result<DohConn, ConnectError> {
-    let started = Instant::now();
-    // Through a proxy this spans the tunnel setup, which the proxy completes only after reaching
-    // the server, so it still approximates the round trip to the server.
-    let mut tcp = crate::connect::connect_stream(endpoint, deadline).map_err(ConnectError::Tcp)?;
-    let rtt_hint = started.elapsed();
-    let cfg = ClientConfig {
+    let cfg = client_config(server_name, trust, key_exchange, session);
+    let (tcp, tls, rtt_hint) = connect_tls(endpoint, &cfg, &RevocationCheck::current(), deadline)?;
+    let client = H2Client::connect(TlsStream::new(tls, tcp)).map_err(|_| ConnectError::Preface)?;
+    Ok(DohConn { client, rtt_hint })
+}
+
+/// Connects to the DoH server `key` names as [`connect_tls`] does, for a caller that runs HTTP/2
+/// itself.
+#[cfg(unix)]
+pub(crate) fn connect(
+    key: &TlsKey,
+    trust: &TrustStore,
+    revocation: &RevocationCheck,
+    session: Option<TlsSession>,
+    deadline: Instant,
+) -> Result<crate::connect::Connected, ForwardError> {
+    let (endpoint, server_name, scope) = key;
+    let cfg = client_config(server_name, trust, scope.key_exchange(), session);
+    connect_tls(endpoint, &cfg, revocation, deadline)
+        .map_err(|failure| forward_error(endpoint, server_name, failure.into()))
+}
+
+fn client_config(
+    server_name: &str,
+    trust: &TrustStore,
+    key_exchange: KeyExchangePolicy,
+    session: Option<TlsSession>,
+) -> ClientConfig {
+    ClientConfig {
         server_name: server_name.to_string(),
         verify_name: true,
         roots: Some(trust.clone()),
@@ -182,26 +214,22 @@ pub(crate) fn connect_h2(
         session,
         key_exchange,
         ..Default::default()
-    };
-    let mut tls = client_handshake(&mut tcp, &cfg).map_err(ConnectError::Tls)?;
-    if !tls.is_resumed() {
-        crate::trust::check_revocation(tls.verified_chain(), server_name)
-            .inspect_err(|_| tls.reject_peer_certificate(&mut tcp))
-            .map_err(ConnectError::Revoked)?;
     }
-    let stream = TlsStream::new(tls, tcp);
-    let client = H2Client::connect(stream).map_err(|_| ConnectError::Preface)?;
-    Ok(DohConn { client, rtt_hint })
+}
+
+/// When a probed request on a connection whose round trip is about `rtt` gives up unless the
+/// server has sent something since: a live server acknowledges the PING sent with it at once.
+pub(crate) fn probe_deadline(rtt: Duration, deadline: Instant) -> Instant {
+    let rtt_ms = u64::try_from(rtt.as_millis()).unwrap_or(u64::MAX);
+    let silence = Duration::from_millis(crate::quicdrive::silence_limit_ms(rtt_ms));
+    Instant::now()
+        .checked_add(silence)
+        .map_or(deadline, |at| at.min(deadline))
 }
 
 /// Sets the short deadline a probed request starts with; its `on_alive` moves it out to `deadline`.
 pub(crate) fn arm_probe(conn: &mut DohConn, deadline: Instant) {
-    let silence = Duration::from_millis(crate::quicdrive::silence_limit_ms(
-        conn.rtt_hint.as_millis() as u64,
-    ));
-    let probe_deadline = Instant::now()
-        .checked_add(silence)
-        .map_or(deadline, |d| d.min(deadline));
+    let probe_deadline = probe_deadline(conn.rtt_hint, deadline);
     conn.client
         .stream_mut()
         .inner_mut()
@@ -250,102 +278,37 @@ fn roundtrip(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::{Ipv4Addr, SocketAddr, TcpListener};
+    use std::net::{Ipv4Addr, SocketAddr};
     use std::sync::Arc;
     use std::thread;
 
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::Ordering;
 
-    use onetdns_http2::serve_doh;
-    use onetdns_proto::{Name, RData, Record, RecordType};
-    use onetdns_tls::ServerResumption;
-    use onetdns_tls::{server_handshake, signer_from_pkcs8_der, ServerConfig as TlsServerConfig};
+    use onetdns_proto::{Name, RData, RecordType};
 
     use crate::forwarder::Forwarder;
     use crate::socks5::test_proxy::{self, Mode, Request};
+    use crate::testing::answer_for;
+    use crate::testing::tls::{doh_upstream, DohReply, TlsUpstream};
     use crate::upstream::Upstream;
     use crate::Socks5Proxy;
 
     fn doh_server(ip: Ipv4Addr) -> (SocketAddr, Arc<TrustStore>) {
-        let (addr, trust, _accepts, _signatures) = doh_server_ex(ip, false);
-        (addr, trust)
+        let upstream = doh_server_ex(ip, false);
+        (upstream.addr, upstream.trust)
     }
 
-    /// Counts connections and full-handshake signatures.
-    fn doh_server_ex(
-        ip: Ipv4Addr,
-        one_shot: bool,
-    ) -> (
-        SocketAddr,
-        Arc<TrustStore>,
-        Arc<AtomicUsize>,
-        Arc<AtomicUsize>,
-    ) {
-        let ck = rcgen::generate_simple_self_signed(vec!["dns.test".to_string()]).unwrap();
-        let cert_der = ck.cert.der().to_vec();
-        let key_der = ck.key_pair.serialize_der();
-        let trust = Arc::new(TrustStore::from_ders([cert_der.as_slice()]));
-        let (scheme, sign) = signer_from_pkcs8_der(&key_der).unwrap();
-        let signatures = Arc::new(AtomicUsize::new(0));
-        let signatures_for_signer = Arc::clone(&signatures);
-        let counted_sign = Arc::new(move |content: &[u8]| {
-            signatures_for_signer.fetch_add(1, Ordering::Relaxed);
-            sign(content)
-        });
-
-        let server_cfg = Arc::new(TlsServerConfig {
-            cert_chain: vec![cert_der],
-            sign_scheme: scheme,
-            sign: counted_sign,
-            alpn: vec![b"h2".to_vec()],
-            client_ca: None,
-            resumption: Some(ServerResumption::secure_default()),
-            key_exchange: Default::default(),
-        });
-
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let accepts = Arc::new(AtomicUsize::new(0));
-        let accepts_ret = accepts.clone();
-        thread::spawn(move || {
-            for stream in listener.incoming() {
-                let Ok(mut s) = stream else { continue };
-                accepts.fetch_add(1, Ordering::Relaxed);
-                let cfg = server_cfg.clone();
-                thread::spawn(move || {
-                    let Ok(tls) = server_handshake(&mut s, &cfg) else {
-                        return;
-                    };
-                    let mut tstream = TlsStream::new(tls, s);
-
-                    let answered = std::cell::Cell::new(false);
-                    serve_doh(&mut tstream, "/dns-query", move |q, _cid| {
-                        if one_shot && answered.get() {
-                            loop {
-                                thread::park();
-                            }
-                        }
-                        answered.set(true);
-                        let req = Message::parse(q).map_err(|_| "400")?;
-                        let mut m = Message::default();
-                        m.header.id = req.header.id;
-                        m.header.response = true;
-                        m.header.recursion_available = true;
-                        m.questions = req.questions.clone();
-                        if let Some(qq) = req.questions.first() {
-                            m.answers
-                                .push(Record::new(qq.name.clone(), 60, RData::A(ip)));
-                        }
-                        Ok(Some(onetdns_http2::DohAnswer {
-                            body: m.try_encode().map_err(|_| "502")?,
-                            max_age: 0,
-                        }))
-                    })
-                    .ok();
-                });
+    /// Answers each query with an A record of `ip`; a `one_shot` server hangs after the first
+    /// answer on a connection.
+    fn doh_server_ex(ip: Ipv4Addr, one_shot: bool) -> TlsUpstream {
+        doh_upstream(move |query| {
+            let answer = answer_for(query, ip);
+            if one_shot {
+                DohReply::LastAnswer(answer)
+            } else {
+                DohReply::Answer(answer)
             }
-        });
-        (addr, trust, accepts_ret, signatures)
+        })
     }
 
     fn q(id: u16, name: &str) -> Message {
@@ -412,7 +375,12 @@ mod tests {
 
     #[test]
     fn doh_idle_alive_connection_is_reused() {
-        let (addr, trust, accepts, _signatures) = doh_server_ex(Ipv4Addr::new(7, 7, 7, 7), false);
+        let TlsUpstream {
+            addr,
+            trust,
+            accepts,
+            ..
+        } = doh_server_ex(Ipv4Addr::new(7, 7, 7, 7), false);
         let fwd = Forwarder::with_upstreams(
             vec![Upstream::doh(addr, "dns.test", "/dns-query")],
             Duration::from_secs(5),
@@ -428,7 +396,12 @@ mod tests {
 
     #[test]
     fn doh_reused_zombie_fails_fast_then_reconnects() {
-        let (addr, trust, accepts, signatures) = doh_server_ex(Ipv4Addr::new(8, 8, 8, 8), true);
+        let TlsUpstream {
+            addr,
+            trust,
+            accepts,
+            signatures,
+        } = doh_server_ex(Ipv4Addr::new(8, 8, 8, 8), true);
         let fwd = Forwarder::with_upstreams(
             vec![Upstream::doh(addr, "dns.test", "/dns-query")],
             Duration::from_secs(5),
@@ -452,6 +425,39 @@ mod tests {
         assert!(
             elapsed < Duration::from_secs(2),
             "5초 데드라인을 소진하지 않아야 함: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    /// The PING ahead of the query is acknowledged before the server works on the query, so an
+    /// answer that takes longer than a dead connection is given still comes on the connection.
+    fn doh_slow_answer_arrives_on_the_same_connection() {
+        let ip = Ipv4Addr::new(8, 8, 4, 4);
+        let TlsUpstream {
+            addr,
+            trust,
+            accepts,
+            ..
+        } = doh_upstream(move |query| {
+            let name = query.questions.first().map(|q| q.name.to_string());
+            if name.is_some_and(|name| name.starts_with("slow.")) {
+                thread::sleep(Duration::from_millis(800));
+            }
+            DohReply::Answer(answer_for(query, ip))
+        });
+        let fwd = Forwarder::with_upstreams(
+            vec![Upstream::doh(addr, "dns.test", "/dns-query")],
+            Duration::from_secs(5),
+        )
+        .with_trust(trust);
+
+        fwd.resolve(&q(0x1, "first.test")).unwrap();
+        let r = fwd.resolve(&q(0x2, "slow.test")).unwrap();
+        assert_eq!(r.answers.len(), 1);
+        assert_eq!(
+            accepts.load(Ordering::Relaxed),
+            1,
+            "답이 늦은 연결을 버리고 새 연결로 다시 물었습니다"
         );
     }
 
@@ -514,7 +520,12 @@ mod tests {
     /// An error status is the server's answer to this query; dropping the connection and resending
     /// would repeat the handshake to get the same answer.
     fn doh_error_status_fails_only_that_query() {
-        let (addr, trust, accepts, _signatures) = doh_server_ex(Ipv4Addr::new(6, 6, 6, 7), false);
+        let TlsUpstream {
+            addr,
+            trust,
+            accepts,
+            ..
+        } = doh_server_ex(Ipv4Addr::new(6, 6, 6, 7), false);
         let results = thread::spawn(move || {
             let request = q(1, "page.test");
             let wire = request.try_encode().unwrap();
@@ -548,7 +559,12 @@ mod tests {
     #[test]
     /// Nothing on this machine can resolve dns.test, so an answer means the proxy did.
     fn doh_through_socks5_lets_the_proxy_resolve_the_name() {
-        let (addr, trust, accepts, _signatures) = doh_server_ex(Ipv4Addr::new(9, 9, 8, 1), false);
+        let TlsUpstream {
+            addr,
+            trust,
+            accepts,
+            ..
+        } = doh_server_ex(Ipv4Addr::new(9, 9, 8, 1), false);
         let proxy = test_proxy::spawn(Mode::Open, &[("dns.test", addr.ip())]);
         let fwd = Forwarder::with_upstreams(
             vec![Upstream::doh_via(
@@ -581,7 +597,7 @@ mod tests {
 
     #[test]
     fn doh_through_socks5_authenticates_and_sends_an_address_as_an_address() {
-        let (addr, trust, _accepts, _signatures) = doh_server_ex(Ipv4Addr::new(9, 9, 8, 2), false);
+        let (addr, trust) = doh_server(Ipv4Addr::new(9, 9, 8, 2));
         let proxy = test_proxy::spawn(Mode::Password("user", "secret"), &[]);
         let resolve = |password: &str| {
             Forwarder::with_upstreams(

@@ -1,15 +1,33 @@
-//! Outgoing connections: the source address a query leaves from, and TCP to an upstream directly or
-//! through SOCKS5.
+//! Outgoing connections: the source address a query leaves from, TCP to an upstream directly or
+//! through SOCKS5, and TLS over that TCP.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use onetdns_core::tcp::DeadlineTcp;
+use onetdns_tls::{client_handshake, ClientConfig, TlsConnection, TlsError};
 
 use crate::socks5;
+use crate::trust::{RevocationCheck, TlsCacheScope};
 use crate::upstream::Endpoint;
 use crate::{io_err, ForwardError};
+
+/// What kept TLS connections and sessions are found by: where a connection goes and the policy it
+/// is made under.
+pub(crate) type TlsKey = (Endpoint, String, TlsCacheScope);
+
+/// A connection [`connect_tls`] made: TCP to the upstream, TLS over it, and how long TCP took to
+/// connect.
+pub(crate) type Connected = (DeadlineTcp, TlsConnection, Duration);
+
+/// Where making a TLS connection to an upstream failed.
+pub(crate) enum TlsFailure {
+    Tcp(ForwardError),
+    Handshake(TlsError),
+    /// The revocation check refused the certificate.
+    Revoked(ForwardError),
+}
 
 type QuerySource = (Option<std::net::Ipv4Addr>, Option<std::net::Ipv6Addr>);
 
@@ -54,22 +72,42 @@ pub(crate) fn connect_upstream(
     Ok(DeadlineTcp::new(stream, deadline))
 }
 
-/// The TCP connection a DoT or DoH upstream runs over.
-pub(crate) fn connect_stream(
+/// TCP to `endpoint`, then the TLS handshake under `cfg`, then `revocation` on the chain it
+/// verified, before anything is sent: the other order would send a query to a server whose
+/// certificate is revoked. A certificate the check rejects is reported to the server with a fatal
+/// alert, as when TLS rejects it. A resumed session carries no certificate; the one it came from
+/// was checked.
+///
+/// Also how long TCP took to connect: about one round trip. Through a proxy this spans the tunnel
+/// setup, which the proxy completes only after reaching the server, so it still approximates the
+/// round trip to the server.
+pub(crate) fn connect_tls(
     endpoint: &Endpoint,
+    cfg: &ClientConfig,
+    revocation: &RevocationCheck,
     deadline: Instant,
-) -> Result<DeadlineTcp, ForwardError> {
-    match endpoint {
+) -> Result<Connected, TlsFailure> {
+    let started = Instant::now();
+    let mut tcp = match endpoint {
         Endpoint::Direct(addr) => connect_upstream(*addr, deadline).map_err(io_err),
         Endpoint::Socks5 { proxy, host, port } => socks5::connect(proxy, host, *port, deadline),
     }
+    .map_err(TlsFailure::Tcp)?;
+    let rtt = started.elapsed();
+    let mut tls = client_handshake(&mut tcp, cfg).map_err(TlsFailure::Handshake)?;
+    if !tls.is_resumed() {
+        revocation
+            .run(tls.verified_chain(), &cfg.server_name)
+            .inspect_err(|_| tls.reject_peer_certificate(&mut tcp))
+            .map_err(TlsFailure::Revoked)?;
+    }
+    Ok((tcp, tls, rtt))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::net::{Ipv4Addr, Ipv6Addr, TcpListener};
-    use std::time::Duration;
 
     #[test]
     fn upstream_connections_send_without_waiting_for_acks() {

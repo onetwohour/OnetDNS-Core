@@ -481,11 +481,17 @@ fn data_past_the_window_given_breaks_the_protocol() {
 #[test]
 fn a_probe_is_answered_by_its_own_acknowledgement() {
     let mut conn = connected(&[]);
-    conn.ping(*b"probe-01");
+    conn.ping();
+    conn.ping();
+    let pings = frames(conn.output());
+    let [(frame_type::PING, 0, 0, first), (frame_type::PING, 0, 0, last)] = pings.as_slice() else {
+        panic!("{pings:?}");
+    };
+    assert_ne!(first, last, "두 PING 이 같은 값을 실었습니다");
     assert!(conn.awaits_ping());
-    feed(&mut conn, frame_type::PING, flags::ACK, 0, b"probe-00").unwrap();
-    assert!(conn.awaits_ping(), "다른 PING 의 응답을 받아들였습니다");
-    feed(&mut conn, frame_type::PING, flags::ACK, 0, b"probe-01").unwrap();
+    feed(&mut conn, frame_type::PING, flags::ACK, 0, first).unwrap();
+    assert!(conn.awaits_ping(), "앞선 PING 의 응답을 받아들였습니다");
+    feed(&mut conn, frame_type::PING, flags::ACK, 0, last).unwrap();
     assert!(!conn.awaits_ping());
 
     conn.output().clear();

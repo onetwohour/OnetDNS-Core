@@ -198,8 +198,10 @@ pub struct H2Connection {
     open: Vec<Open>,
     /// Connection window the server's DATA took that this side has not returned.
     owed: u32,
-    /// The PING sent to learn whether the server is there, until it is acknowledged.
-    probe: Option<[u8; 8]>,
+    /// PINGs sent. Each carries its count, so an acknowledgement names the one it answers.
+    pings: u64,
+    /// The last PING has not been acknowledged.
+    awaiting_ping: bool,
 }
 
 impl Default for H2Connection {
@@ -231,7 +233,8 @@ impl H2Connection {
             stream_window: i64::from(INITIAL_WINDOW),
             open: Vec::new(),
             owed: 0,
-            probe: None,
+            pings: 0,
+            awaiting_ping: false,
         }
     }
 
@@ -349,16 +352,23 @@ impl H2Connection {
         Ok((id, body_at))
     }
 
-    /// Sends a PING, whose acknowledgement shows the server is there. `token` tells the
-    /// acknowledgement apart from those of earlier ones.
-    pub fn ping(&mut self, token: [u8; 8]) {
-        write_frame(&mut self.out, frame_type::PING, 0, 0, &token);
-        self.probe = Some(token);
+    /// Sends a PING, whose acknowledgement shows the server is there. Sent ahead of a request, it
+    /// is acknowledged before the server works on the request, however long that takes.
+    pub fn ping(&mut self) {
+        self.pings = self.pings.wrapping_add(1);
+        write_frame(
+            &mut self.out,
+            frame_type::PING,
+            0,
+            0,
+            &self.pings.to_be_bytes(),
+        );
+        self.awaiting_ping = true;
     }
 
     /// Whether the last PING `ping` sent waits for its acknowledgement.
     pub fn awaits_ping(&self) -> bool {
-        self.probe.is_some()
+        self.awaiting_ping
     }
 
     /// Stops waiting on `stream` and resets it, so the server stops sending on it. What the server
@@ -483,8 +493,8 @@ impl H2Connection {
         }
         if !header.has_flag(flags::ACK) {
             write_frame(&mut self.out, frame_type::PING, flags::ACK, 0, &token);
-        } else if self.probe == Some(token) {
-            self.probe = None;
+        } else if token == self.pings.to_be_bytes() {
+            self.awaiting_ping = false;
         }
         Ok(())
     }

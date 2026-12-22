@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 
 use onetdns_proto::{Message, Name, RData, Record, RecordType};
 
-pub(crate) mod dot;
 pub(crate) mod quic;
+pub(crate) mod tls;
 
 /// TLS-over-TCP upstream that reports its first read after the handshake, to see how the client
 /// ended the connection: PeerAlert when it sent a fatal alert, another error when it closed without
