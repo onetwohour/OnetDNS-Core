@@ -34,10 +34,6 @@ const COMMAND_TIMEOUT: Duration = Duration::from_secs(1);
 const ROUNDTRIP_TIMEOUT: Duration = Duration::from_millis(100);
 /// Trying a dead cache on every query is slower than skipping it.
 const FAILURE_COOLDOWN: Duration = Duration::from_secs(5);
-/// With every connection busy, the next command is skipped rather than waiting; waiting would turn
-/// shared cache latency into query latency. The cap also bounds the sockets each server opens to
-/// the shared cache.
-const MAX_CONNECTIONS: usize = 64;
 /// Writes occupy only this many connections, leaving the rest for the reads queries wait on.
 const WRITE_WORKERS: usize = 8;
 /// Holds writes while every worker is busy and drops the overflow. Each write holds a response, so
@@ -160,14 +156,22 @@ enum Exchange {
     Failed(std::io::Error),
 }
 
-/// A place under the connection cap, returned on drop.
+/// Each connection is a socket, so they come out of the upstream socket share. With every one busy,
+/// the next command is skipped rather than waiting; waiting would turn shared cache latency into
+/// query latency.
+fn connection_limit() -> usize {
+    onetdns_core::udp::upstream_socket_limit()
+}
+
+/// A place under the connection limit, returned on drop.
 struct Slot(Arc<AtomicUsize>);
 
 impl Slot {
-    /// None at the cap.
+    /// None at the limit.
     fn acquire(open: &Arc<AtomicUsize>) -> Option<Slot> {
+        let limit = connection_limit();
         open.fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
-            (count < MAX_CONNECTIONS).then_some(count + 1)
+            (count < limit).then_some(count + 1)
         })
         .ok()?;
         Some(Slot(open.clone()))
@@ -919,12 +923,12 @@ mod tests {
     }
 
     #[test]
-    /// Skips without waiting and does not count it as a failure. Holding slots up to the cap mimics
-    /// other commands having borrowed every connection.
+    /// Skips without waiting and does not count it as a failure. Holding slots up to the limit
+    /// mimics other commands having borrowed every connection.
     fn exhausted_pool_skips_instead_of_waiting() {
         let fake = FakeRedis::start(Behavior::default());
         let client = plain_client(fake.addr);
-        let held: Vec<Slot> = (0..MAX_CONNECTIONS)
+        let held: Vec<Slot> = (0..connection_limit())
             .map(|_| Slot::acquire(&client.open).unwrap())
             .collect();
         assert!(Slot::acquire(&client.open).is_none());
