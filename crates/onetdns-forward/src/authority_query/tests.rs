@@ -17,27 +17,7 @@ use crate::testing::{
     AfterAnswer,
 };
 use crate::udp::{udp_pool_counts, UDP_SOCKET_POOL_SIZE};
-use crate::{authority_query, ForwardError};
-
-#[test]
-fn exchange_threads_stop_at_the_bound_and_free_their_slot() {
-    static THREADS: AtomicUsize = AtomicUsize::new(0);
-    let (release, hold) = std::sync::mpsc::channel::<()>();
-    assert!(authority_query::spawn_exchange(&THREADS, 1, move || {
-        let _ = hold.recv();
-    }));
-    assert!(
-        !authority_query::spawn_exchange(&THREADS, 1, || {}),
-        "상한을 넘어 교환 스레드를 띄웠습니다"
-    );
-    drop(release);
-    assert!(
-        wait_until(Duration::from_secs(5), || THREADS.load(Ordering::Relaxed)
-            == 0),
-        "끝난 교환 스레드가 자리를 돌려주지 않았습니다"
-    );
-    assert!(authority_query::spawn_exchange(&THREADS, 1, || {}));
-}
+use crate::ForwardError;
 
 fn run_authority_query(query: &mut AuthorityQuery) -> Result<Message, ForwardError> {
     loop {
@@ -421,8 +401,7 @@ fn a_dropped_tcp_query_others_joined_is_finished_for_them() {
 }
 
 #[test]
-fn dot_past_the_thread_cap_fails_at_once_instead_of_holding_the_caller() {
-    static FULL: AtomicUsize = AtomicUsize::new(0);
+fn dot_without_a_thread_place_fails_at_once_instead_of_holding_the_caller() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let request = Arc::new(Message::query(
         1,
@@ -436,11 +415,11 @@ fn dot_past_the_thread_cap_fails_at_once_instead_of_holding_the_caller() {
         Duration::from_secs(5),
         AuthorityTransport::Encrypted(Encryption::Dot),
         false,
-        (&FULL, 0),
+        None,
     );
     assert!(
         started.elapsed() < Duration::from_secs(1),
-        "스레드 상한에서 호출한 스레드가 교환을 기다렸습니다"
+        "스레드 자리가 없는데 호출한 스레드가 교환을 기다렸습니다"
     );
     assert!(matches!(leg, Leg::Ready(Err(ForwardError::Io(_)))));
 }

@@ -6,13 +6,13 @@
 use std::cell::RefCell;
 use std::io::ErrorKind;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use onetdns_core::flight::{FlightLeader, Follower, Joined};
 use onetdns_core::poll::{AsSocket, Bell, Interest};
+use onetdns_core::workers::{self, Extra};
 use onetdns_proto::Message;
 
 use crate::authority::{
@@ -28,7 +28,7 @@ use crate::udp::{
     discard_pooled_udp_socket, return_pooled_udp_socket, take_pooled_udp_socket, unpool_udp_socket,
     PooledUdpSocket, UDP_RECV_BUFFER,
 };
-use crate::{io_err, next_id, reserve_within, validate_response, ForwardError};
+use crate::{io_err, next_id, validate_response, ForwardError};
 
 /// Datagrams read per call, so forged answers flooding the socket cannot hold the caller.
 const READS_PER_POLL: usize = 64;
@@ -122,7 +122,7 @@ impl AuthorityQuery {
                 timeout,
                 transport,
                 merge_case,
-                (&EXCHANGE_THREADS, MAX_EXCHANGE_THREADS),
+                Extra::try_new(),
             ),
             _ => start_here(server, request, policy, transport, deadline, timeout),
         };
@@ -299,45 +299,29 @@ fn failed(flight: Option<Led>, error: ForwardError) -> Leg {
     Leg::Ready(result)
 }
 
-/// Exchange threads alive at once. An authority that holds its connections open would otherwise
-/// keep one thread per query until the timeout; past the cap, DoT is not asked and the query moves
-/// on, rather than holding the caller.
-static EXCHANGE_THREADS: AtomicUsize = AtomicUsize::new(0);
-const MAX_EXCHANGE_THREADS: usize = 256;
-
-/// False when `threads` is at `max` or no thread starts; `work` then does not run.
-pub(super) fn spawn_exchange(
-    threads: &'static AtomicUsize,
-    max: usize,
-    work: impl FnOnce() + Send + 'static,
-) -> bool {
-    struct Release(&'static AtomicUsize);
-    impl Drop for Release {
-        fn drop(&mut self) {
-            self.0.fetch_sub(1, Ordering::Relaxed);
-        }
-    }
-    if !reserve_within(threads, max) {
-        return false;
-    }
-    let release = Release(threads);
+/// Runs `work` on a thread that keeps `place` until `work` ends. An authority that holds its
+/// connections open keeps such a thread until the timeout, so the threads take places the whole
+/// process shares. False when no thread starts; `work` then does not run.
+fn spawn_exchange(place: Extra, work: impl FnOnce() + Send + 'static) -> bool {
     std::thread::Builder::new()
         .name("authority-exchange".into())
+        .stack_size(workers::STACK_BYTES)
         .spawn(move || {
-            let _release = release;
+            let _place = place;
             work();
         })
         .is_ok()
 }
 
-/// `cap`: the thread count and its limit.
+/// Without a `place` DoT is not asked and the query moves on at once, rather than holding the
+/// caller.
 fn start_on_thread(
     server: SocketAddr,
     request: &Arc<Message>,
     timeout: Duration,
     transport: AuthorityTransport,
     merge_case: bool,
-    cap: (&'static AtomicUsize, usize),
+    place: Option<Extra>,
 ) -> Leg {
     let (answer, answered) = sync_channel(1);
     let bell = wake_addr();
@@ -351,9 +335,9 @@ fn start_on_thread(
             }
         }
     };
-    if !spawn_exchange(cap.0, cap.1, exchange) {
+    if !place.is_some_and(|place| spawn_exchange(place, exchange)) {
         return Leg::Ready(Err(ForwardError::Io(
-            "Too many encrypted exchanges in flight".into(),
+            "Too many threads already wait on upstreams".into(),
         )));
     }
     Leg::Thread(answered)
@@ -508,10 +492,10 @@ fn hand_off(
     let Some(led) = led.and_then(FlightLeader::close) else {
         return;
     };
-    // Past the thread cap the leader drops unfinished, which fails its followers.
-    spawn_exchange(&EXCHANGE_THREADS, MAX_EXCHANGE_THREADS, move || {
-        led.finish(&finish());
-    });
+    // Without a place the leader drops unfinished, which fails its followers.
+    if let Some(place) = Extra::try_new() {
+        spawn_exchange(place, move || led.finish(&finish()));
+    }
 }
 
 /// Waits until one of `queries` may have moved on, or until `until`; `poll` each afterwards.

@@ -38,7 +38,7 @@ pub enum Holder {
     ForwardChains,
     /// Keys shared with DNSCrypt clients.
     DnscryptKeys,
-    /// The stacks of worker threads started while every worker of their pool was busy.
+    /// The stacks of the threads `workers::Extra` places count.
     ExtraWorkers,
 }
 

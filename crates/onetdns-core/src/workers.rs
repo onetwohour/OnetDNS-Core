@@ -1,6 +1,6 @@
-//! Worker threads a pool starts beyond its base while every worker it has is busy, as when all
-//! wait on upstreams. Outsiders decide how many queries wait, so the process bounds these threads
-//! together.
+//! Threads started to wait on upstreams: workers a pool adds while all of its own are busy, and
+//! threads that run one exchange each. Outsiders decide how many queries wait, so the process
+//! bounds these threads together.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::OnceLock;
