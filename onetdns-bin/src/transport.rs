@@ -651,13 +651,12 @@ impl ListenerSet {
     }
 }
 
-fn plain_listener_key(cfg: &Config, addr: &SocketAddr, workers: usize, acceptors: usize) -> String {
+fn plain_listener_key(cfg: &Config, addr: &SocketAddr, workers: usize) -> String {
     format!(
-        "{addr}|{}|{}|{}|{}|{:?}",
+        "{addr}|{}|{}|{}|{:?}",
         cfg.do_udp,
         cfg.do_tcp,
         workers,
-        acceptors,
         (
             cfg.proxy_protocol_ports.contains(&addr.port()),
             &cfg.proxy_protocol_trusted
@@ -727,22 +726,13 @@ pub(crate) fn reconcile_listeners(
     config_path: Option<&std::path::Path>,
     lookup: &odoh::TargetLookup,
 ) -> Result<(), String> {
-    let available_cpus = std::thread::available_parallelism()
-        .map(|count| count.get())
-        .unwrap_or(1);
-    let (udp_workers, tcp_acceptors) =
-        qworker::plain_dns_worker_counts(cfg.workers, cfg.backend, available_cpus);
+    let workers = qworker::base_workers(cfg.workers);
 
     let mut plain = set.plain.lock_recover();
     let wanted_plain: Vec<(String, SocketAddr)> = cfg
         .listen
         .iter()
-        .map(|addr| {
-            (
-                plain_listener_key(cfg, addr, udp_workers, tcp_acceptors),
-                *addr,
-            )
-        })
+        .map(|addr| (plain_listener_key(cfg, addr, workers), *addr))
         .collect();
     let mut fresh_plain = Vec::new();
     for (key, addr) in &wanted_plain {
@@ -764,7 +754,7 @@ pub(crate) fn reconcile_listeners(
             }
             !replaced
         });
-        let server = plain_sockets(cfg, set, *addr, udp_workers, tcp_acceptors)
+        let server = plain_sockets(cfg, set, *addr, workers)
             .and_then(|sockets| {
                 onetdns_runtime::Server::serve(
                     sockets,
@@ -774,8 +764,8 @@ pub(crate) fn reconcile_listeners(
                         trusted_proxies: cfg.proxy_protocol_trusted.clone(),
                         udp: cfg.do_udp,
                         tcp: cfg.do_tcp,
-                        udp_workers,
-                        tcp_acceptors,
+                        udp_workers: workers,
+                        tcp_acceptors: workers,
                         udp_reactor: true,
                         tcp_connections: set.tcp_connections.clone(),
                         ..Default::default()
@@ -783,7 +773,15 @@ pub(crate) fn reconcile_listeners(
                 )
             })
             .map_err(|error| listener_open_error("Plain DNS", *addr, &error))?;
-        onetdns_core::info!(event = "do53.started", %addr, udp_workers, tcp_acceptors, udp = cfg.do_udp, tcp = cfg.do_tcp, backend = ?cfg.backend, "Listening for plain DNS");
+        onetdns_core::info!(
+            event = "do53.started",
+            %addr,
+            workers,
+            udp = cfg.do_udp,
+            tcp = cfg.do_tcp,
+            backend = ?cfg.backend,
+            "Listening for plain DNS"
+        );
         if let Some(bound) = server.udp_addr() {
             registry
                 .lock_recover()
@@ -829,8 +827,7 @@ fn plain_sockets(
     cfg: &Config,
     set: &ListenerSet,
     addr: SocketAddr,
-    udp_workers: usize,
-    tcp_acceptors: usize,
+    workers: usize,
 ) -> std::io::Result<onetdns_runtime::ServerSockets> {
     let mut sockets = onetdns_runtime::ServerSockets::default();
     if cfg.do_udp {
@@ -839,7 +836,7 @@ fn plain_sockets(
             .lock_recover()
             .take_udp(SocketRole::Do53, addr);
         if sockets.udp.is_empty() {
-            sockets.udp = onetdns_runtime::bind_udp(addr, udp_workers)?;
+            sockets.udp = onetdns_runtime::bind_udp(addr, workers)?;
         }
     }
     if cfg.do_tcp {
@@ -848,7 +845,7 @@ fn plain_sockets(
             .lock_recover()
             .take_tcp(SocketRole::Do53, addr);
         if sockets.tcp.is_empty() {
-            sockets.tcp = onetdns_runtime::bind_tcp(addr, tcp_acceptors)?;
+            sockets.tcp = onetdns_runtime::bind_tcp(addr, workers)?;
         }
     }
     Ok(sockets)
@@ -892,7 +889,7 @@ fn reconcile_encrypted(
     const NEED_TLS: &str = "Encrypted DNS needs queries to be forwarded to upstream servers or resolved recursively, plus an ECDSA P-256 or ML-DSA certificate and private key";
     let self_signed_file = crate::tls_material::self_signed_file(config_path);
     let self_signed_file = self_signed_file.as_deref();
-    let quic_workers = qworker::pool_workers(cfg.backend);
+    let quic_workers = qworker::base_workers(0);
     let quic_common = |reset_key: &onetdns_quic::reset::ResetKey| quic_listener::QuicCommon {
         memory: set.quic_memory.clone(),
         reset_key: reset_key.clone(),

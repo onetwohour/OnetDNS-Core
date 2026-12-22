@@ -80,12 +80,17 @@ impl Handler for NativeServer {
         out: &mut onetdns_proto::Writer,
         now: onetdns_runtime::Now,
     ) -> Wire {
-        let packet = WirePacket::new(packet, &self.features);
-        let authority = self.authority_wire_dispatch(&packet, ctx, out, now.instant);
-        if authority != Wire::Fallback {
-            return authority;
-        }
-        self.wire_dispatch(&packet, ctx, out, now, false)
+        self.udp_wire(packet, ctx, out, now, Reach::Resolve)
+    }
+
+    fn handle_udp_wire_local(
+        &self,
+        packet: &[u8],
+        ctx: &RequestCtx,
+        out: &mut onetdns_proto::Writer,
+        now: onetdns_runtime::Now,
+    ) -> Wire {
+        self.udp_wire(packet, ctx, out, now, Reach::Local)
     }
 
     /// Tries the authority fast path before parsing.
@@ -119,7 +124,7 @@ impl Handler for NativeServer {
         now: onetdns_runtime::Now,
     ) -> Wire {
         let packet = WirePacket::new(packet, &self.features);
-        self.wire_dispatch(&packet, ctx, out, now, true)
+        self.wire_dispatch(&packet, ctx, out, now, Reach::Hit)
     }
     #[cfg(unix)]
     /// True while exchanges handed to this thread remain, even after the lane conditions close; if
@@ -483,6 +488,17 @@ impl<'a> WirePacket<'a> {
     }
 }
 
+/// How far the UDP wire path goes before it leaves a query to the caller.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reach {
+    /// Cache hits only; the reactor submits the rest.
+    #[cfg(unix)]
+    Hit,
+    /// Everything that waits on no upstream.
+    Local,
+    Resolve,
+}
+
 impl NativeServer {
     /// Also tells whether the pipeline ran to its end. Only such a response may go to the wire
     /// cache: a hit checks the query name again but not the answer.
@@ -568,6 +584,22 @@ impl NativeServer {
         self.rate_limiters.check(&client) == RateDecision::Permit
     }
 
+    fn udp_wire(
+        &self,
+        packet: &[u8],
+        ctx: &RequestCtx,
+        out: &mut onetdns_proto::Writer,
+        now: onetdns_runtime::Now,
+        reach: Reach,
+    ) -> Wire {
+        let packet = WirePacket::new(packet, &self.features);
+        let authority = self.authority_wire_dispatch(&packet, ctx, out, now.instant);
+        if authority != Wire::Fallback {
+            return authority;
+        }
+        self.wire_dispatch(&packet, ctx, out, now, reach)
+    }
+
     /// Sends a cached UDP answer without parsing. Access control, rate limits, and blocking are
     /// still checked against the current generation even on a hit; failing that, the query takes
     /// the normal path.
@@ -577,7 +609,7 @@ impl NativeServer {
         ctx: &RequestCtx,
         out: &mut onetdns_proto::Writer,
         now: onetdns_runtime::Now,
-        hit_only: bool,
+        reach: Reach,
     ) -> Wire {
         if !self.features.lanes_hint().wire {
             return Wire::Fallback;
@@ -615,7 +647,8 @@ impl NativeServer {
         {
             return self.answer_wire_hit(&filter, scanned, hit, ctx, out, now.instant);
         }
-        if hit_only {
+        #[cfg(unix)]
+        if reach == Reach::Hit {
             return Wire::Fallback;
         }
         if !filter.is_trivially_allow() {
@@ -624,6 +657,9 @@ impl NativeServer {
             {
                 return sent;
             }
+        }
+        if reach == Reach::Local {
+            return Wire::Fallback;
         }
 
         let Ok(request) = Message::parse(packet.bytes) else {

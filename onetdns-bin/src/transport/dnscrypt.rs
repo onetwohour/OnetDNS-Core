@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use onetdns_config::Config;
+use onetdns_config::{BackendKind, Config};
 use onetdns_core::tcp::DeadlineTcp;
 use onetdns_core::MutexExt;
 use onetdns_dnscrypt::relay::{self, Relay};
@@ -69,7 +69,7 @@ pub(crate) fn reconcile_dnscrypt(
     } else {
         String::new()
     };
-    let workers = qworker::pool_workers(cfg.backend);
+    let workers = readers(cfg.backend);
     let wanted: Vec<(String, SocketAddr)> = cfg
         .listen_dnscrypt
         .iter()
@@ -276,6 +276,17 @@ impl Drop for Listener {
     fn drop(&mut self) {
         self.stop_reading();
     }
+}
+
+/// DNSCrypt UDP readers resolve what they read, so a query waiting on its upstream holds its
+/// reader, and recursion waits longest. Until they leave such queries to spares as the Do53 readers
+/// do, each core gets several.
+fn readers(backend: BackendKind) -> usize {
+    let per_core = match backend {
+        BackendKind::Forward => 4,
+        BackendKind::Recurse | BackendKind::Split => 5,
+    };
+    qworker::base_workers(0) * per_core
 }
 
 fn provider_key_path(config_path: &Option<PathBuf>) -> Option<PathBuf> {

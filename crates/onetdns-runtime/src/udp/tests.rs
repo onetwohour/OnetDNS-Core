@@ -252,7 +252,14 @@ fn a_full_reactor_waits_for_room_instead_of_spinning() {
     let shutdown = Arc::new(AtomicBool::new(false));
     let worker = std::thread::spawn({
         let (handler, shutdown) = (handler.clone(), shutdown.clone());
-        move || reactor_worker(&sock, handler.as_ref(), &shutdown, &Fallbacks::new(0, 0))
+        move || {
+            reactor_worker(
+                &sock,
+                handler.as_ref(),
+                &shutdown,
+                &Arc::new(Fallbacks::new(0, None)),
+            )
+        }
     });
     let query = Message::query(1, Name::from_str("full.example").unwrap(), RecordType::A);
     let client = onetdns_core::udp::bind(local).unwrap();
@@ -281,37 +288,34 @@ fn a_full_reactor_waits_for_room_instead_of_spinning() {
     worker.join().unwrap();
 }
 
-/// A reactor server whose `workers` workers all read one loopback socket, and a client for it.
-#[cfg(unix)]
-fn reactor_server<H: Handler>(
+/// A server whose `workers` workers all read one loopback socket, and a client for it.
+fn server<H: Handler>(
     handler: Arc<H>,
     workers: usize,
+    reactor: bool,
 ) -> (crate::Server, UdpSocket, std::net::SocketAddr) {
     // Port 0 gets a single socket whatever the worker count.
-    let server = crate::Server::bind(LOOPBACK, handler, reactor_config(workers)).unwrap();
+    let server = crate::Server::bind(LOOPBACK, handler, config(workers, reactor)).unwrap();
     let addr = server.udp_addr().unwrap();
     (server, loopback_client(), addr)
 }
 
-#[cfg(unix)]
 const LOOPBACK: std::net::SocketAddr = std::net::SocketAddr::V4(std::net::SocketAddrV4::new(
     std::net::Ipv4Addr::LOCALHOST,
     0,
 ));
 
-#[cfg(unix)]
-fn reactor_config(workers: usize) -> crate::ServerConfig {
+fn config(workers: usize, reactor: bool) -> crate::ServerConfig {
     crate::ServerConfig {
         tcp: false,
         udp_workers: workers,
         pin_cores: false,
         poll_interval: std::time::Duration::from_millis(100),
-        udp_reactor: true,
+        udp_reactor: reactor,
         ..Default::default()
     }
 }
 
-#[cfg(unix)]
 fn loopback_client() -> UdpSocket {
     let client = onetdns_core::udp::bind(LOOPBACK).unwrap();
     client
@@ -320,7 +324,6 @@ fn loopback_client() -> UdpSocket {
     client
 }
 
-#[cfg(unix)]
 fn query_wire(id: u16, name: &str) -> Vec<u8> {
     let query = Message::query(id, Name::from_str(name).unwrap(), RecordType::A);
     query.try_encode().unwrap()
@@ -377,7 +380,7 @@ impl Handler for EchoReactor {
 /// workers would only wake for every datagram.
 fn one_worker_per_socket_drives_the_reactor() {
     let handler = Arc::new(EchoReactor::default());
-    let (server, client, addr) = reactor_server(handler.clone(), 3);
+    let (server, client, addr) = server(handler.clone(), 3, true);
     for id in 0..20 {
         client
             .send_to(&query_wire(id, "spare.example"), addr)
@@ -406,7 +409,7 @@ fn every_handed_over_socket_is_read() {
         udp,
         ..Default::default()
     };
-    let server = crate::Server::serve(sockets, handler.clone(), reactor_config(1)).unwrap();
+    let server = crate::Server::serve(sockets, handler.clone(), config(1, true)).unwrap();
     let client = loopback_client();
     let mut answered = 0;
     for (id, addr) in (0u16..).zip(&addrs) {
@@ -470,7 +473,7 @@ impl Handler for PanickyReactor {
 /// raised it.
 fn a_panic_in_the_reactor_loop_spares_the_socket() {
     let handler = Arc::new(PanickyReactor::default());
-    let (server, client, addr) = reactor_server(handler.clone(), 1);
+    let (server, client, addr) = server(handler.clone(), 1, true);
     let deadline = Instant::now() + std::time::Duration::from_secs(5);
     while handler.passes.load(Ordering::SeqCst) == 0 {
         assert!(Instant::now() < deadline, "리액터 루프가 돌지 않았습니다");
@@ -489,16 +492,14 @@ fn a_panic_in_the_reactor_loop_spares_the_socket() {
     assert_eq!(Message::parse(&wire[..n]).unwrap().header.id, 2);
 }
 
-/// Leaves `slow.example` to the synchronous path, where it waits until `open` is called, and
-/// answers the rest on the reactor path.
-#[cfg(unix)]
+/// Waits on `slow.example` until `open` is called, as on an upstream, and answers the rest at
+/// once. Its reactor leaves `slow.example` to the synchronous path and answers the rest.
 #[derive(Default)]
 struct SlowFallback {
     open: std::sync::Mutex<bool>,
     opened: std::sync::Condvar,
 }
 
-#[cfg(unix)]
 impl SlowFallback {
     fn open(&self) {
         *self.open.lock().unwrap() = true;
@@ -506,25 +507,33 @@ impl SlowFallback {
     }
 }
 
-#[cfg(unix)]
+fn is_slow(packet: &[u8]) -> bool {
+    packet.windows(5).any(|label| label == b"\x04slow")
+}
+
 impl Handler for SlowFallback {
-    fn handle(&self, request: &Message, _ctx: &RequestCtx<'_>) -> Option<Message> {
-        let open = self.open.lock().unwrap();
-        let wait = std::time::Duration::from_secs(5);
-        drop(self.opened.wait_timeout_while(open, wait, |open| !*open));
+    fn handle(&self, request: &Message, ctx: &RequestCtx<'_>) -> Option<Message> {
+        if ctx.raw.is_some_and(is_slow) {
+            let open = self.open.lock().unwrap();
+            let wait = std::time::Duration::from_secs(5);
+            drop(self.opened.wait_timeout_while(open, wait, |open| !*open));
+        }
         let mut response = request.clone();
         response.header.response = true;
         Some(response)
     }
 
+    #[cfg(unix)]
     fn reactor_active(&self) -> bool {
         true
     }
 
+    #[cfg(unix)]
     fn reactor_has_capacity(&self) -> bool {
         true
     }
 
+    #[cfg(unix)]
     fn reactor_submit(
         &self,
         packet: &[u8],
@@ -532,46 +541,86 @@ impl Handler for SlowFallback {
         out: &mut Writer,
         _now: Instant,
     ) -> crate::ReactorDisposition {
-        if packet.windows(5).any(|label| label == b"\x04slow") {
+        if is_slow(packet) {
             return crate::ReactorDisposition::Fallback;
         }
         echo(packet, out)
     }
 }
 
-#[cfg(unix)]
 #[test]
-/// The synchronous path may wait on an upstream, and the reactor loop is the only reader of its
-/// socket, so it must not wait along.
-fn a_slow_fallback_leaves_the_socket_answering() {
-    let handler = Arc::new(SlowFallback::default());
-    let (server, client, addr) = reactor_server(handler.clone(), 2);
-    client
-        .send_to(&query_wire(1, "slow.example"), addr)
-        .unwrap();
-    client
-        .send_to(&query_wire(2, "fast.example"), addr)
-        .unwrap();
-    let mut wire = [0u8; 512];
-    let mut answered = || {
-        let (n, _) = client.recv_from(&mut wire).ok()?;
-        Some(Message::parse(&wire[..n]).ok()?.header.id)
-    };
-    let first = answered();
-    handler.open();
-    let second = answered();
-    server.shutdown();
-    assert_eq!(first, Some(2), "느린 동기 질의가 소켓을 막았습니다");
-    assert_eq!(second, Some(1));
+/// The synchronous path may wait on an upstream, so no reader waits along: a single worker reads,
+/// and its queue starts a spare for each query the others are busy with.
+fn a_slow_query_leaves_the_socket_answering() {
+    for reactor in [false, true] {
+        let handler = Arc::new(SlowFallback::default());
+        let (server, client, addr) = server(handler.clone(), 1, reactor);
+        client
+            .send_to(&query_wire(1, "slow.example"), addr)
+            .unwrap();
+        client
+            .send_to(&query_wire(2, "fast.example"), addr)
+            .unwrap();
+        let mut wire = [0u8; 512];
+        let mut answered = || {
+            let (n, _) = client.recv_from(&mut wire).ok()?;
+            Some(Message::parse(&wire[..n]).ok()?.header.id)
+        };
+        let first = answered();
+        handler.open();
+        let second = answered();
+        server.shutdown();
+        assert_eq!(
+            first,
+            Some(2),
+            "리액터 {reactor}: 느린 질의가 소켓을 막았습니다"
+        );
+        assert_eq!(
+            second,
+            Some(1),
+            "리액터 {reactor}: 느린 질의에 답하지 않았습니다"
+        );
+    }
 }
 
-#[cfg(unix)]
 #[test]
-/// The queue holds no more than the socket's receive buffer, as the kernel would, and a socket
-/// without spares keeps its fallbacks on the reactor loop.
+/// A spare `hold` started answers, and leaves once its idle time passes with nothing held.
+fn a_started_spare_answers_and_leaves_when_idle() {
+    let handler = Arc::new(SlowFallback::default());
+    let sock = onetdns_core::udp::bind(LOOPBACK).unwrap();
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let idle = Duration::from_millis(50);
+    let fallbacks = Fallbacks::for_socket(&sock, 1, &handler, &shutdown, idle).unwrap();
+    let client = loopback_client();
+    let query = query_wire(1, "fast.example");
+    assert!(fallbacks.hold(&query, client.local_addr().unwrap()));
+    let mut wire = [0u8; 512];
+    let (n, _) = client
+        .recv_from(&mut wire)
+        .expect("띄운 spare 가 답하지 않았습니다");
+    assert_eq!(Message::parse(&wire[..n]).unwrap().header.id, 1);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while fallbacks.lock().spares > 0 {
+        assert!(
+            Instant::now() < deadline,
+            "일이 없는 spare 가 떠나지 않았습니다"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(fallbacks.close(), 0);
+}
+
+#[test]
+/// The queue holds no more than its share of the socket's receive buffer, as the kernel would, and
+/// a reader no spare can serve resolves the query itself.
 fn fallbacks_beyond_the_receive_buffer_are_dropped() {
     let packet = query_wire(1, "held.example");
-    let fallbacks = Fallbacks::new(1, 2 * Fallback::bytes(packet.len()));
+    let fallbacks = Arc::new(Fallbacks::new(2 * Fallback::bytes(packet.len()), None));
+    assert!(
+        !fallbacks.hold(&packet, LOOPBACK),
+        "받을 spare 가 없는데 질의를 쥐었습니다"
+    );
+    fallbacks.lock().spares = 1;
     let dropped = fallbacks_dropped();
     for _ in 0..3 {
         assert!(fallbacks.hold(&packet, LOOPBACK));
@@ -579,71 +628,19 @@ fn fallbacks_beyond_the_receive_buffer_are_dropped() {
     assert_eq!(fallbacks.lock().queries.len(), 2);
     assert!(fallbacks_dropped() > dropped);
 
-    assert!(fallbacks.take(std::time::Duration::ZERO).is_some());
+    assert!(fallbacks.take(Duration::ZERO).is_some());
     assert!(fallbacks.hold(&packet, LOOPBACK));
     assert_eq!(fallbacks.lock().queries.len(), 2);
-    assert!(!Fallbacks::new(0, usize::MAX).hold(&packet, LOOPBACK));
 }
 
-/// Leaves every query to the synchronous path while its reactor is on.
-#[cfg(unix)]
-struct Switched {
-    active: AtomicBool,
-}
-
-#[cfg(unix)]
-impl Handler for Switched {
-    fn handle(&self, request: &Message, _ctx: &RequestCtx<'_>) -> Option<Message> {
-        let mut response = request.clone();
-        response.header.response = true;
-        Some(response)
-    }
-
-    fn reactor_active(&self) -> bool {
-        self.active.load(Ordering::SeqCst)
-    }
-
-    fn reactor_has_capacity(&self) -> bool {
-        true
-    }
-}
-
-#[cfg(unix)]
 #[test]
-/// A spare that saw the reactor stop may leave before the reactor loop's last round hands it a
-/// query, so the loop's own thread resolves what is still held.
-fn queries_held_when_the_reactor_stops_are_answered() {
-    let sock = onetdns_core::udp::bind(LOOPBACK).unwrap();
-    let poll = std::time::Duration::from_millis(100);
-    sock.set_read_timeout(Some(poll)).unwrap();
-    let addr = sock.local_addr().unwrap();
-    let handler = Arc::new(Switched {
-        active: AtomicBool::new(true),
-    });
-    let shutdown = Arc::new(AtomicBool::new(false));
-    // The spare this queue counts never comes, so what is handed over stays held.
-    let fallbacks = Arc::new(Fallbacks::new(1, usize::MAX));
-    let drive = std::thread::spawn({
-        let (handler, shutdown) = (handler.clone(), shutdown.clone());
-        let role = Reactor::Drive(fallbacks.clone());
-        move || worker(sock, handler, shutdown, FULL_UDP_BATCH, role, poll)
-    });
-    let client = loopback_client();
-    client
-        .send_to(&query_wire(1, "held.example"), addr)
-        .unwrap();
-    let deadline = Instant::now() + std::time::Duration::from_secs(5);
-    while fallbacks.lock().queries.is_empty() {
-        assert!(
-            Instant::now() < deadline,
-            "리액터가 질의를 동기 경로에 넘기지 않았습니다"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(1));
-    }
-
-    handler.active.store(false, Ordering::SeqCst);
-    let answer = client.recv_from(&mut [0u8; 512]);
-    shutdown.store(true, Ordering::SeqCst);
-    drive.join().unwrap();
-    answer.expect("리액터가 멈출 때 남아 있던 질의에 답하지 않았습니다");
+/// Whatever is held keeps a spare to take it, however late the spare decides to go.
+fn a_spare_leaves_only_while_nothing_is_held() {
+    let fallbacks = Arc::new(Fallbacks::new(usize::MAX, None));
+    fallbacks.lock().spares = 1;
+    assert!(fallbacks.hold(&query_wire(1, "held.example"), LOOPBACK));
+    assert!(!fallbacks.leave(), "질의가 남아 있는데 spare 가 떠났습니다");
+    assert!(fallbacks.take(Duration::ZERO).is_some());
+    assert!(fallbacks.leave());
+    assert_eq!(fallbacks.lock().spares, 0);
 }

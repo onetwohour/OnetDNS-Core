@@ -1,6 +1,7 @@
 //! Query worker pool, so one slow query does not hold up the fast ones behind it. The receiver only
 //! queues; workers resolve and report completion. The queue takes every query: a connection has no
-//! more in flight than the streams it is allowed, and each query and answer is charged to it.
+//! more in flight than the streams it is allowed, and each query and answer is charged to it. While
+//! every worker is busy, as when all wait on upstreams, the pool starts another.
 //!
 //! A panic fails only its own query: it is caught and turned into a minimal failure response, and
 //! the worker moves on.
@@ -10,10 +11,10 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use onetdns_config::BackendKind;
 use onetdns_core::token::TokenIdentity;
+use onetdns_core::workers::{self, Extra};
 use onetdns_proto::{Message, ResponseCode};
 use onetdns_runtime::{Handler, RequestCtx, Transmit, Transport as RtTransport};
 
@@ -133,6 +134,8 @@ struct Queue {
     closed: bool,
     /// Workers that have not left their loop.
     live: usize,
+    /// Workers waiting for a job or still starting.
+    idle: usize,
 }
 
 struct Shared {
@@ -161,6 +164,7 @@ impl WorkerPool {
                 jobs: VecDeque::new(),
                 closed: false,
                 live: 0,
+                idle: 0,
             }),
             not_empty: Condvar::new(),
             exited: Condvar::new(),
@@ -172,7 +176,7 @@ impl WorkerPool {
             let worker_shared = shared.clone();
             let handle = match std::thread::Builder::new()
                 .name(format!("qworker-{i}"))
-                .spawn(move || worker_loop(&worker_shared))
+                .spawn(move || worker_loop(&worker_shared, None))
             {
                 Ok(handle) => handle,
                 Err(error) => {
@@ -195,15 +199,55 @@ impl WorkerPool {
         })
     }
 
-    /// A stopped pool drops the job; the listener stops it only after it stops reading.
+    /// A stopped pool drops the job; the listener stops it only after it stops reading. Starts a
+    /// worker when every idle one already has a job coming.
     pub fn submit(&self, job: QueryJob) {
         let mut q = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
         if q.closed {
             return;
         }
+        let extra = (q.idle <= q.jobs.len()).then(Extra::try_new).flatten();
         q.jobs.push_back(job);
+        if extra.is_some() {
+            q.live += 1;
+            q.idle += 1;
+        }
         drop(q);
-        self.shared.not_empty.notify_one();
+        match extra {
+            Some(extra) => self.start_extra(extra),
+            None => self.shared.not_empty.notify_one(),
+        }
+    }
+
+    /// The worker keeps its place until it leaves. If it cannot start, its job waits for the
+    /// others.
+    fn start_extra(&self, extra: Extra) {
+        let shared = self.shared.clone();
+        let started = std::thread::Builder::new()
+            .name("qworker-extra".into())
+            .stack_size(workers::STACK_BYTES)
+            .spawn(move || {
+                shared.arrive();
+                worker_loop(&shared, Some(workers::IDLE));
+                drop(extra);
+            });
+        if let Err(error) = started {
+            let mut q = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
+            q.live -= 1;
+            q.idle -= 1;
+            drop(q);
+            // Only every power-of-two failure, so running out of threads does not flood the log.
+            static FAILURES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let count = FAILURES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if count.is_power_of_two() {
+                onetdns_core::warn!(
+                    event = "worker.start_failed",
+                    %error,
+                    count,
+                    "Could not start a query worker; queries wait for the busy ones"
+                );
+            }
+        }
     }
 
     pub fn drain_done(&self, out: &mut Vec<QueryDone>) {
@@ -250,24 +294,51 @@ impl Drop for WorkerPool {
     }
 }
 
-/// Catches panics: an uncaught one would kill the worker over a single query and shrink the pool.
-fn worker_loop(shared: &Arc<Shared>) {
-    let resolver = shared.resolver.as_ref();
-    loop {
-        let job = {
-            let mut q = shared.queue.lock().unwrap_or_else(|e| e.into_inner());
-            loop {
-                if let Some(job) = q.jobs.pop_front() {
-                    break job;
-                }
-                if q.closed {
-                    q.live -= 1;
-                    shared.exited.notify_all();
-                    return;
-                }
-                q = shared.not_empty.wait(q).unwrap_or_else(|e| e.into_inner());
+impl Shared {
+    /// A worker started for a busy pool is ready to take jobs.
+    fn arrive(&self) {
+        self.queue.lock().unwrap_or_else(|e| e.into_inner()).idle -= 1;
+    }
+
+    /// The next job, or None once the worker leaves: the pool closed, or `idle` passed without one.
+    fn next_job(&self, idle: Option<Duration>) -> Option<QueryJob> {
+        let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(job) = q.jobs.pop_front() {
+                return Some(job);
             }
-        };
+            if q.closed {
+                break;
+            }
+            q.idle += 1;
+            let timed_out = match idle {
+                None => {
+                    q = self.not_empty.wait(q).unwrap_or_else(|e| e.into_inner());
+                    false
+                }
+                Some(idle) => {
+                    let waited = self.not_empty.wait_timeout(q, idle);
+                    let (next, waited) = waited.unwrap_or_else(|e| e.into_inner());
+                    q = next;
+                    waited.timed_out()
+                }
+            };
+            q.idle -= 1;
+            if timed_out && q.jobs.is_empty() {
+                break;
+            }
+        }
+        q.live -= 1;
+        self.exited.notify_all();
+        None
+    }
+}
+
+/// Catches panics: an uncaught one would kill the worker over a single query and shrink the pool.
+/// A worker given `idle` leaves once that passes without a job.
+fn worker_loop(shared: &Arc<Shared>, idle: Option<Duration>) {
+    let resolver = shared.resolver.as_ref();
+    while let Some(job) = shared.next_job(idle) {
         let answer = match onetdns_core::isolation::catch_request(|| resolver.resolve(&job)) {
             Ok(answer) => answer,
             Err(_) => servfail_wire_from_raw(&job.query, resolver)
@@ -351,32 +422,14 @@ fn servfail_wire_from_raw(query: &[u8], resolver: &dyn Resolve) -> Option<Vec<u8
     Some(wire)
 }
 
-const RECURSIVE_UDP_WORKERS_PER_CPU: usize = 5;
-const FORWARD_UDP_WORKERS_PER_CPU: usize = 4;
-
-/// UDP and TCP worker counts. Recursion waits longer for answers, so it gets more UDP workers.
-pub(crate) fn plain_dns_worker_counts(
-    configured: usize,
-    backend: BackendKind,
-    available_cpus: usize,
-) -> (usize, usize) {
+/// Workers a listener starts with: `configured`, or one per core when that is 0. Each starts more
+/// while all of its workers are busy, so waiting on upstreams needs none in advance. DNSCrypt and
+/// QUIC listeners pass 0, since `workers` names plain DNS only.
+pub(crate) fn base_workers(configured: usize) -> usize {
     if configured != 0 {
-        return (configured, configured);
+        return configured;
     }
-    let cpus = available_cpus.max(1);
-    let per_cpu = if matches!(backend, BackendKind::Recurse | BackendKind::Split) {
-        RECURSIVE_UDP_WORKERS_PER_CPU
-    } else {
-        FORWARD_UDP_WORKERS_PER_CPU
-    };
-    (cpus.saturating_mul(per_cpu), cpus)
-}
-
-/// Workers for each DNSCrypt and QUIC listener. They wait on upstreams as the plain DNS workers
-/// do, so they are counted the same way; `workers` names plain DNS only and is not applied.
-pub(crate) fn pool_workers(backend: BackendKind) -> usize {
-    let cpus = std::thread::available_parallelism().map_or(1, |count| count.get());
-    plain_dns_worker_counts(0, backend, cpus).0
+    std::thread::available_parallelism().map_or(1, |count| count.get())
 }
 
 #[cfg(test)]
@@ -455,6 +508,7 @@ mod tests {
     }
 
     #[test]
+    /// One worker waits on the slow job, so the pool starts another for the rest.
     fn slow_job_does_not_stall_fast_jobs() {
         let resolve = resolver(false, |j: &QueryJob| {
             if j.conn_key == [0xFF; 8] {
@@ -465,7 +519,7 @@ mod tests {
                 max_age: 0,
             })
         });
-        let pool = WorkerPool::new(resolve, 2, None).unwrap();
+        let pool = WorkerPool::new(resolve, 1, None).unwrap();
         pool.submit(QueryJob {
             conn_key: [0xFF; 8],
             ..job(1)
@@ -642,12 +696,12 @@ mod tests {
     }
 
     #[test]
-    /// The SERVFAIL still says whether the server recurses.
-    fn panicking_job_returns_servfail_and_worker_processes_next_job() {
+    /// The SERVFAIL still says whether the server recurses. Either worker may take either job, so
+    /// the job itself decides whether it panics.
+    fn a_panicking_job_gets_servfail_and_the_pool_goes_on() {
         for recursion in [false, true] {
-            let calls = std::sync::atomic::AtomicUsize::new(0);
-            let resolve = resolver(recursion, move |job: &QueryJob| {
-                if calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+            let resolve = resolver(recursion, |job: &QueryJob| {
+                if job.query[..2] == [0x11, 0x11] {
                     panic!("simulated resolver panic");
                 }
                 Some(ResolvedAnswer {
@@ -656,48 +710,32 @@ mod tests {
                 })
             });
             let pool = WorkerPool::new(resolve, 1, None).unwrap();
-            let request1 = Message::query(
-                0x1111,
-                onetdns_proto::Name::from_str("panic.example").unwrap(),
-                onetdns_proto::RecordType::A,
-            );
-            let request2 = Message::query(
-                0x2222,
-                onetdns_proto::Name::from_str("healthy.example").unwrap(),
-                onetdns_proto::RecordType::A,
-            );
-            let mut first = job(1);
-            first.query = request1.try_encode().unwrap();
-            let mut second = job(2);
-            second.query = request2.try_encode().unwrap();
-            pool.submit(first);
-            pool.submit(second);
+            for (n, id, name) in [(1, 0x1111, "panic.example"), (2, 0x2222, "healthy.example")] {
+                let mut next = job(n);
+                next.query = Message::query(
+                    id,
+                    onetdns_proto::Name::from_str(name).unwrap(),
+                    onetdns_proto::RecordType::A,
+                )
+                .try_encode()
+                .unwrap();
+                pool.submit(next);
+            }
 
-            let done = collect_done(&pool, 2);
+            let mut done: Vec<Message> = collect_done(&pool, 2)
+                .iter()
+                .map(|done| Message::parse(done.wire.as_deref().unwrap()).unwrap())
+                .collect();
+            done.sort_by_key(|message| message.header.id);
             assert_eq!(done.len(), 2);
-            let failed = Message::parse(done[0].wire.as_deref().unwrap()).unwrap();
+            let (failed, healthy) = (&done[0], &done[1]);
             assert_eq!(failed.header.id, 0x1111);
             assert_eq!(failed.header.rcode, ResponseCode::ServFail.0);
             assert_eq!(failed.header.recursion_available, recursion);
-            let healthy = Message::parse(done[1].wire.as_deref().unwrap()).unwrap();
             assert_eq!(healthy.header.id, 0x2222);
             assert!(!healthy.header.response);
             pool.shutdown_by(Instant::now() + std::time::Duration::from_secs(5));
         }
-    }
-
-    #[test]
-    fn automatic_plain_dns_workers_separate_recursive_udp_from_tcp() {
-        assert_eq!(plain_dns_worker_counts(0, BackendKind::Forward, 1), (4, 1));
-        assert_eq!(plain_dns_worker_counts(0, BackendKind::Forward, 4), (16, 4));
-        assert_eq!(plain_dns_worker_counts(0, BackendKind::Recurse, 1), (5, 1));
-        assert_eq!(plain_dns_worker_counts(0, BackendKind::Split, 4), (20, 4));
-        assert_eq!(plain_dns_worker_counts(7, BackendKind::Recurse, 1), (7, 7));
-        assert_eq!(
-            plain_dns_worker_counts(0, BackendKind::Forward, 128),
-            (512, 128),
-            "코어가 많아도 코어마다 같은 수의 워커를 둬야 합니다"
-        );
     }
 
     /// Answers only the client ID `vip`, and blocks `blocked.test`.

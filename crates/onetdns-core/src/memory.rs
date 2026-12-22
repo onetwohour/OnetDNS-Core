@@ -38,6 +38,8 @@ pub enum Holder {
     ForwardChains,
     /// Keys shared with DNSCrypt clients.
     DnscryptKeys,
+    /// The stacks of worker threads started while every worker of their pool was busy.
+    ExtraWorkers,
 }
 
 impl Holder {
@@ -48,7 +50,8 @@ impl Holder {
             Self::QuicConnections
             | Self::RecursionCaches
             | Self::ForwardChains
-            | Self::DnscryptKeys => 4,
+            | Self::DnscryptKeys
+            | Self::ExtraWorkers => 5,
         };
         limit() / 2 / holders
     }
@@ -197,6 +200,7 @@ mod tests {
             RecursionCaches,
             ForwardChains,
             DnscryptKeys,
+            ExtraWorkers,
         ];
         assert!(holders.iter().all(|holder| holder.bytes() > 0));
         assert!(

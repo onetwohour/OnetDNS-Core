@@ -7,8 +7,6 @@ use std::time::Duration;
 
 type ParallelJob = Box<dyn FnOnce() + Send + 'static>;
 
-/// How long an idle parallel worker stays.
-const PARALLEL_WORKER_IDLE: Duration = Duration::from_secs(30);
 static PARALLEL_INFLIGHT: AtomicUsize = AtomicUsize::new(0);
 static PARALLEL_EXECUTOR: OnceLock<ParallelExecutor> = OnceLock::new();
 
@@ -131,7 +129,7 @@ fn parallel_worker_loop(shared: Arc<ParallelExecutorShared>, idle_timeout: Durat
 }
 
 fn parallel_executor() -> &'static ParallelExecutor {
-    PARALLEL_EXECUTOR.get_or_init(|| ParallelExecutor::new(PARALLEL_WORKER_IDLE))
+    PARALLEL_EXECUTOR.get_or_init(|| ParallelExecutor::new(onetdns_core::workers::IDLE))
 }
 
 /// False when no worker could start; the caller runs the job itself.

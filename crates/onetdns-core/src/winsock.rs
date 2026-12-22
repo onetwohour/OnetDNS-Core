@@ -13,6 +13,7 @@ pub(crate) const IPPROTO_IPV6: i32 = 41;
 pub(crate) const IPV6_V6ONLY: i32 = 27;
 pub(crate) const SOL_SOCKET: i32 = 0xffff;
 pub(crate) const SO_RANDOMIZE_PORT: i32 = 0x3005;
+pub(crate) const SO_RCVBUF: i32 = 0x1002;
 
 const SO_LINGER: i32 = 0x0080;
 const AF_INET: i32 = 2;
@@ -36,6 +37,7 @@ unsafe extern "system" {
         flags: u32,
     ) -> usize;
     fn setsockopt(socket: usize, level: i32, name: i32, value: *const u8, len: i32) -> i32;
+    fn getsockopt(socket: usize, level: i32, name: i32, value: *mut u8, len: *mut i32) -> i32;
     #[link_name = "bind"]
     fn bind_socket(socket: usize, name: *const u8, len: i32) -> i32;
     #[link_name = "connect"]
@@ -83,6 +85,25 @@ pub(crate) fn open(addr: &SocketAddr, kind: i32, protocol: i32) -> io::Result<us
 
 pub(crate) fn set_option(socket: usize, level: i32, name: i32, value: u32) -> io::Result<()> {
     set(socket, level, name, &value)
+}
+
+pub(crate) fn get_option(socket: usize, level: i32, name: i32) -> io::Result<u32> {
+    let mut value = 0u32;
+    let mut len = std::mem::size_of::<u32>() as i32;
+    // SAFETY: a live socket, and `value` and `len` outlive the call with `len` holding its size.
+    let rc = unsafe {
+        getsockopt(
+            socket,
+            level,
+            name,
+            (&mut value as *mut u32).cast(),
+            &mut len,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(value)
 }
 
 /// See `tcp::reset_on_close`.

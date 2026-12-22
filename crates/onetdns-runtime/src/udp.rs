@@ -1,15 +1,17 @@
-//! Do53 UDP workers. On Linux recvmmsg and sendmmsg move several datagrams per system call; other
-//! platforms use a single-datagram loop. Both share `process_datagram`, so the order of the
-//! pre-parse fast paths cannot drift between them.
+//! Do53 UDP workers. Readers answer cache hits and hold the rest for spares, so a query that waits
+//! on an upstream never leaves its socket unread. On Linux recvmmsg and sendmmsg move several
+//! datagrams per system call; other platforms use a single-datagram loop. Every path resolves
+//! through `process_datagram`, so the order of the pre-parse fast paths cannot drift between them.
 
 #[cfg(not(target_os = "linux"))]
 use std::io::ErrorKind;
 use std::net::UdpSocket;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
-#[cfg(unix)]
-use std::time::Instant;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
+use onetdns_core::workers::{self, Extra};
 use onetdns_proto::{Edns, Message, Writer};
 
 use crate::{Handler, Now, RequestCtx, Transmit, Transport};
@@ -75,40 +77,41 @@ pub enum Reactor {
     Off,
     /// Runs the reactor loop over its socket.
     #[cfg(unix)]
-    Drive(Arc<Fallbacks>),
+    Drive,
     /// Resolves the queries the reactor of its socket leaves to the synchronous path. A second
     /// reactor loop over the socket would only wake for every datagram.
     #[cfg(unix)]
-    Spare(Arc<Fallbacks>),
+    Spare,
 }
 
 /// One role for each handle in `socks`, dealt round-robin over the `sockets` distinct sockets as
-/// `sys::fan_out_udp` deals them. The first worker on a socket drives its reactor and the others
-/// are its spares.
-pub(crate) fn roles(
+/// `sys::fan_out_udp` deals them, and the queues worker `i` takes as `queues[i % queues.len()]`.
+/// While a reactor runs only the first worker on a socket reads it, and the others are its spares;
+/// otherwise every worker reads. Each reader holds into a queue of its own, so readers share no
+/// lock, and the queues of a socket split its receive buffer.
+pub(crate) fn roles<H: Handler>(
     socks: &[UdpSocket],
     sockets: usize,
     reactor: bool,
-) -> std::io::Result<Vec<Reactor>> {
+    handler: &Arc<H>,
+    shutdown: &Arc<AtomicBool>,
+) -> std::io::Result<(Vec<Reactor>, Vec<Arc<Fallbacks>>)> {
+    let reactor = cfg!(unix) && reactor;
+    let readers = if reactor { sockets } else { socks.len() };
+    let share = readers.div_ceil(sockets);
+    let queues = socks[..readers]
+        .iter()
+        .map(|sock| Fallbacks::for_socket(sock, share, handler, shutdown, workers::IDLE))
+        .collect::<std::io::Result<_>>()?;
     #[cfg(unix)]
-    if reactor {
-        let mut queues = Vec::with_capacity(sockets);
-        for (first, sock) in socks.iter().take(sockets).enumerate() {
-            let spares = (socks.len() - first - 1) / sockets;
-            queues.push(Arc::new(Fallbacks::new(spares, receive_buffer(sock)?)));
-        }
-        let role = |i: usize| {
-            let queue = queues[i % sockets].clone();
-            if i < sockets {
-                Reactor::Drive(queue)
-            } else {
-                Reactor::Spare(queue)
-            }
-        };
-        return Ok((0..socks.len()).map(role).collect());
-    }
-    let _ = (sockets, reactor);
-    Ok(socks.iter().map(|_| Reactor::Off).collect())
+    let role = |i| match (reactor, i < sockets) {
+        (false, _) => Reactor::Off,
+        (true, true) => Reactor::Drive,
+        (true, false) => Reactor::Spare,
+    };
+    #[cfg(not(unix))]
+    let role = |_| Reactor::Off;
+    Ok(((0..socks.len()).map(role).collect(), queues))
 }
 
 /// In a reactor server the worker switches loops whenever the handler's answer changes. That
@@ -121,25 +124,24 @@ pub fn worker<H: Handler>(
     shutdown: Arc<AtomicBool>,
     batch_size: usize,
     reactor: Reactor,
-    poll_interval: std::time::Duration,
+    fallbacks: Arc<Fallbacks>,
+    poll_interval: Duration,
 ) {
+    let handler = handler.as_ref();
     #[cfg(unix)]
-    if let Reactor::Drive(fallbacks) | Reactor::Spare(fallbacks) = &reactor {
-        let drives = matches!(reactor, Reactor::Drive(_));
-        let handler = handler.as_ref();
+    if !matches!(reactor, Reactor::Off) {
         while !shutdown.load(Ordering::Relaxed) {
             if !handler.reactor_active() {
-                blocking_worker(&sock, handler, &shutdown, batch_size, || {
+                read(&sock, handler, &shutdown, batch_size, &fallbacks, || {
                     handler.reactor_active()
                 });
-            } else if drives {
-                reactor_worker(&sock, handler, &shutdown, fallbacks);
+            } else if matches!(reactor, Reactor::Drive) {
+                reactor_worker(&sock, handler, &shutdown, &fallbacks);
+                // So the spares see at once that the reactor loop stopped.
                 fallbacks.wake_spares();
-                // A spare that saw the reactor stop may have left before the loop's last round.
-                let no_wait = std::time::Duration::ZERO;
-                resolve_fallbacks(&sock, handler, &shutdown, fallbacks, no_wait, || true);
             } else {
-                resolve_fallbacks(&sock, handler, &shutdown, fallbacks, poll_interval, || {
+                fallbacks.enlist();
+                resolve_fallbacks(&sock, handler, &shutdown, &fallbacks, poll_interval, || {
                     !handler.reactor_active()
                 });
             }
@@ -147,141 +149,260 @@ pub fn worker<H: Handler>(
         return;
     }
     let _ = (reactor, poll_interval);
-    blocking_worker(&sock, handler.as_ref(), &shutdown, batch_size, || false);
+    read(&sock, handler, &shutdown, batch_size, &fallbacks, || false);
 }
 
 static FALLBACKS_DROPPED: AtomicU64 = AtomicU64::new(0);
 
-/// UDP queries dropped because the queue of their socket's synchronous path was full.
+/// UDP queries dropped because the queue of their reader was full or no spare could take them.
 pub fn fallbacks_dropped() -> u64 {
     FALLBACKS_DROPPED.load(Ordering::Relaxed)
 }
 
-/// The queries a socket's reactor leaves to the synchronous path, waiting for one of the socket's
-/// spare workers. The synchronous path may wait on an upstream, and the reactor loop is the only
-/// reader of its socket.
-#[cfg(unix)]
+/// The queries a reader leaves to the synchronous path until a spare takes them. The synchronous
+/// path may wait on an upstream, and a reader that waited along would leave its socket unread. The
+/// spares are the socket's other workers while its reactor runs, and threads `hold` starts while
+/// none is free, which leave after `workers::IDLE` without work.
 pub struct Fallbacks {
-    held: std::sync::Mutex<Held>,
-    arrived: std::sync::Condvar,
-    spares: usize,
+    held: Mutex<Held>,
+    arrived: Condvar,
+    /// None for a queue only enlisted workers serve, as in tests.
+    start: Option<StartSpare>,
+    /// The spares `hold` started, joined at shutdown.
+    started: Mutex<Vec<JoinHandle<()>>>,
 }
 
-#[cfg(unix)]
+/// Starts a spare for the queue; the spare keeps the place until it leaves.
+type StartSpare =
+    Box<dyn Fn(&Arc<Fallbacks>, Extra) -> std::io::Result<JoinHandle<()>> + Send + Sync>;
+
 struct Held {
     queries: std::collections::VecDeque<Fallback>,
     bytes: usize,
-    /// The socket's receive buffer: the memory the kernel would have spent on these datagrams had
-    /// the reactor left them unread. Like a full receive buffer, a full queue drops what arrives.
+    /// The reader's share of its socket's receive buffer: the memory the kernel would have spent on
+    /// these datagrams had they stayed unread. Like a full receive buffer, a full queue drops what
+    /// arrives.
     capacity: usize,
+    /// Spares that will take what is held.
+    spares: usize,
+    /// Spares waiting for a query or still starting.
+    idle: usize,
+    closed: bool,
 }
 
-#[cfg(unix)]
 struct Fallback {
     packet: Box<[u8]>,
     src: std::net::SocketAddr,
 }
 
-#[cfg(unix)]
 impl Fallback {
     fn bytes(packet: usize) -> usize {
         packet + std::mem::size_of::<Self>()
     }
 }
 
-#[cfg(unix)]
 impl Fallbacks {
-    fn new(spares: usize, capacity: usize) -> Self {
+    /// A queue of a reader of `sock`, one of `share` that split the socket's receive buffer. Its
+    /// spares answer through `sock` with `handler`, and leave after `idle` without work.
+    fn for_socket<H: Handler>(
+        sock: &UdpSocket,
+        share: usize,
+        handler: &Arc<H>,
+        shutdown: &Arc<AtomicBool>,
+        idle: Duration,
+    ) -> std::io::Result<Arc<Self>> {
+        let capacity = onetdns_core::udp::receive_buffer(sock)? / share;
+        let sock = Arc::new(sock.try_clone()?);
+        let (handler, shutdown) = (handler.clone(), shutdown.clone());
+        let start = move |queue: &Arc<Fallbacks>, extra: Extra| {
+            let (sock, handler) = (sock.clone(), handler.clone());
+            let (shutdown, queue) = (shutdown.clone(), queue.clone());
+            std::thread::Builder::new()
+                .name("onetdns-udp-spare".into())
+                .stack_size(workers::STACK_BYTES)
+                .spawn(move || {
+                    extra_spare(&sock, handler.as_ref(), &shutdown, &queue, extra, idle);
+                })
+        };
+        Ok(Arc::new(Self::new(capacity, Some(Box::new(start)))))
+    }
+
+    fn new(capacity: usize, start: Option<StartSpare>) -> Self {
         Fallbacks {
-            held: std::sync::Mutex::new(Held {
+            held: Mutex::new(Held {
                 queries: std::collections::VecDeque::new(),
                 bytes: 0,
                 capacity,
+                spares: 0,
+                idle: 0,
+                closed: false,
             }),
-            arrived: std::sync::Condvar::new(),
-            spares,
+            arrived: Condvar::new(),
+            start,
+            started: Mutex::new(Vec::new()),
         }
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, Held> {
+    fn lock(&self) -> MutexGuard<'_, Held> {
         self.held.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Holds the query for a spare, or drops it when the queue is full. False when the socket has
-    /// no spare, so the reactor loop resolves the query itself.
-    fn hold(&self, packet: &[u8], src: std::net::SocketAddr) -> bool {
-        if self.spares == 0 {
-            return false;
-        }
+    /// Holds the query for a spare, starting one when every idle spare already has a query coming,
+    /// or drops it when the queue is full. False when no spare can take it, so the reader resolves
+    /// the query itself.
+    fn hold(self: &Arc<Self>, packet: &[u8], src: std::net::SocketAddr) -> bool {
         let bytes = Fallback::bytes(packet.len());
         let mut held = self.lock();
-        if held.bytes + bytes > held.capacity {
+        if held.bytes + bytes > held.capacity || held.closed {
             FALLBACKS_DROPPED.fetch_add(1, Ordering::Relaxed);
             return true;
+        }
+        let free = held.idle > held.queries.len();
+        let extra = (!free && self.start.is_some())
+            .then(Extra::try_new)
+            .flatten();
+        if held.spares == 0 && extra.is_none() {
+            return false;
         }
         held.bytes += bytes;
         held.queries.push_back(Fallback {
             packet: packet.into(),
             src,
         });
+        let Some(extra) = extra else {
+            drop(held);
+            self.arrived.notify_one();
+            return true;
+        };
+        held.spares += 1;
+        held.idle += 1;
         drop(held);
-        self.arrived.notify_one();
+        self.start_spare(extra);
         true
     }
 
+    fn start_spare(self: &Arc<Self>, extra: Extra) {
+        let Some(start) = &self.start else {
+            return;
+        };
+        match start(self, extra) {
+            Ok(spare) => {
+                let mut started = self.started.lock().unwrap_or_else(|e| e.into_inner());
+                started.retain(|spare| !spare.is_finished());
+                started.push(spare);
+            }
+            Err(error) => {
+                record_spare_error(&error);
+                let mut held = self.lock();
+                held.spares -= 1;
+                held.idle -= 1;
+                if held.spares == 0 {
+                    // Nothing is left to take them.
+                    let dropped = held.queries.len() as u64;
+                    FALLBACKS_DROPPED.fetch_add(dropped, Ordering::Relaxed);
+                    held.queries.clear();
+                    held.bytes = 0;
+                }
+            }
+        }
+    }
+
+    /// A worker of the socket resolves held queries while its reactor runs.
+    #[cfg(unix)]
+    fn enlist(&self) {
+        self.lock().spares += 1;
+    }
+
+    /// A spare `hold` started is ready to take queries.
+    fn arrive(&self) {
+        self.lock().idle -= 1;
+    }
+
     /// The oldest query held, after waiting up to `wait` for one.
-    fn take(&self, wait: std::time::Duration) -> Option<Fallback> {
+    fn take(&self, wait: Duration) -> Option<Fallback> {
         let mut held = self.lock();
-        if held.queries.is_empty() && !wait.is_zero() {
+        if held.queries.is_empty() && !held.closed && !wait.is_zero() {
+            held.idle += 1;
             held = self
                 .arrived
-                .wait_timeout(held, wait)
+                .wait_timeout_while(held, wait, |held| held.queries.is_empty() && !held.closed)
                 .unwrap_or_else(|e| e.into_inner())
                 .0;
+            held.idle -= 1;
         }
         let query = held.queries.pop_front()?;
         held.bytes -= Fallback::bytes(query.packet.len());
         Some(query)
     }
 
+    /// Lets a spare go only while nothing is held, so whatever is held keeps a spare to take it.
+    fn leave(&self) -> bool {
+        let mut held = self.lock();
+        if !held.queries.is_empty() {
+            return false;
+        }
+        held.spares -= 1;
+        true
+    }
+
     /// So the spares see at once that the reactor loop stopped.
+    #[cfg(unix)]
     fn wake_spares(&self) {
         self.arrived.notify_all();
     }
+
+    /// For shutdown, once the readers are gone: wakes the spares and joins those `hold` started.
+    /// Returns how many ended outside a request boundary.
+    pub(crate) fn close(&self) -> usize {
+        self.lock().closed = true;
+        self.arrived.notify_all();
+        let started = std::mem::take(&mut *self.started.lock().unwrap_or_else(|e| e.into_inner()));
+        started
+            .into_iter()
+            .map(JoinHandle::join)
+            .filter(Result::is_err)
+            .count()
+    }
 }
 
-/// The receive buffer the kernel gives the socket.
-#[cfg(unix)]
-fn receive_buffer(sock: &UdpSocket) -> std::io::Result<usize> {
-    use std::os::fd::AsRawFd;
-    let mut size: libc::c_int = 0;
-    let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
-    // SAFETY: `size` and `len` outlive the call, and `len` holds the size of `size`.
-    let rc = unsafe {
-        libc::getsockopt(
-            sock.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_RCVBUF,
-            (&mut size as *mut libc::c_int).cast(),
-            &mut len,
-        )
-    };
-    if rc != 0 {
-        return Err(std::io::Error::last_os_error());
+/// Logs only every power-of-two failure: a flood that leaves the process without threads would
+/// otherwise flood the log too.
+fn record_spare_error(error: &std::io::Error) {
+    static SPARE_ERRORS: AtomicU64 = AtomicU64::new(0);
+    let count = SPARE_ERRORS.fetch_add(1, Ordering::Relaxed) + 1;
+    if count.is_power_of_two() {
+        onetdns_core::warn!(
+            event = "dns.udp_spare_start_failed",
+            %error,
+            count,
+            "Could not start a thread to resolve held UDP queries"
+        );
     }
-    Ok(usize::try_from(size).unwrap_or(0))
+}
+
+/// The loop of a spare `hold` started, which leaves once `idle` passes with nothing held.
+fn extra_spare<H: Handler>(
+    sock: &UdpSocket,
+    handler: &H,
+    shutdown: &AtomicBool,
+    fallbacks: &Fallbacks,
+    extra: Extra,
+    idle: Duration,
+) {
+    fallbacks.arrive();
+    resolve_fallbacks(sock, handler, shutdown, fallbacks, idle, || true);
+    drop(extra);
 }
 
 /// Resolves held queries, one round each as the synchronous loop has, waiting up to `wait` for
 /// each, until none is held and `leave` returns true. At shutdown it stops within the drain budget
 /// the reactor loop has.
-#[cfg(unix)]
 fn resolve_fallbacks<H: Handler>(
     sock: &UdpSocket,
     handler: &H,
     shutdown: &AtomicBool,
     fallbacks: &Fallbacks,
-    wait: std::time::Duration,
+    wait: Duration,
     leave: impl Fn() -> bool,
 ) {
     let mut writer = Writer::with_limit(SERVER_UDP_MAX);
@@ -294,7 +415,7 @@ fn resolve_fallbacks<H: Handler>(
             }
         }
         let Some(query) = fallbacks.take(wait) else {
-            if shutdown.load(Ordering::Relaxed) || leave() {
+            if (shutdown.load(Ordering::Relaxed) || leave()) && fallbacks.leave() {
                 return;
             }
             continue;
@@ -307,22 +428,71 @@ fn resolve_fallbacks<H: Handler>(
     }
 }
 
-/// Returns when `leave` returns true.
-fn blocking_worker<H: Handler>(
+/// Reads the socket until `leave` returns true.
+fn read<H: Handler>(
     sock: &UdpSocket,
     handler: &H,
     shutdown: &AtomicBool,
     batch_size: usize,
+    fallbacks: &Arc<Fallbacks>,
     leave: impl Fn() -> bool,
 ) {
     #[cfg(target_os = "linux")]
-    batch::worker(sock, handler, shutdown, batch_size, leave);
+    batch::worker(sock, handler, shutdown, batch_size, fallbacks, leave);
     #[cfg(not(target_os = "linux"))]
-    single_worker(sock, handler, shutdown, batch_size, leave);
+    {
+        let _ = batch_size;
+        single_worker(sock, handler, shutdown, fallbacks, leave);
+    }
+}
+
+/// One datagram a reader received. Contains a panic as `process_datagram` does. True when `writer`
+/// holds a response to send.
+fn read_datagram<H: Handler>(
+    handler: &H,
+    packet: &[u8],
+    src: std::net::SocketAddr,
+    now: Now,
+    writer: &mut Writer,
+    fallbacks: &Arc<Fallbacks>,
+) -> bool {
+    writer.clear();
+    if packet.len() > MAX_UDP_REQUEST || packet.len() < 12 || packet[2] & 0x80 != 0 {
+        return false;
+    }
+    let handled = onetdns_core::isolation::catch_request(|| {
+        let ctx = RequestCtx {
+            src,
+            transport: Transport::Do53Udp,
+            raw: Some(packet),
+            auth_identity: None,
+        };
+        answer_or_hold(handler, packet, &ctx, now, writer, fallbacks)
+    });
+    handled == Ok(true)
+}
+
+/// Answers what waits on no upstream and holds the rest for a spare: resolving it here would leave
+/// the socket unread while it waits. Resolves it here only when no spare can take it.
+fn answer_or_hold<H: Handler>(
+    handler: &H,
+    packet: &[u8],
+    ctx: &RequestCtx<'_>,
+    now: Now,
+    writer: &mut Writer,
+    fallbacks: &Arc<Fallbacks>,
+) -> bool {
+    writer.clear();
+    match handler.handle_udp_wire_local(packet, ctx, writer, now) {
+        crate::WireDisposition::Respond => return !writer.buf.is_empty(),
+        crate::WireDisposition::Drop => return false,
+        crate::WireDisposition::Fallback => {}
+    }
+    !fallbacks.hold(packet, ctx.src) && process_datagram(handler, packet, ctx.src, now, writer)
 }
 
 #[cfg(not(target_os = "linux"))]
-const RECV_ERROR_PAUSE: std::time::Duration = std::time::Duration::from_millis(10);
+const RECV_ERROR_PAUSE: Duration = Duration::from_millis(10);
 
 /// Checks the shutdown flag and `leave` after every receive. Unix wakes up on the receive timeout;
 /// Windows wakes on the datagram the server sends at shutdown.
@@ -331,7 +501,7 @@ fn single_worker<H: Handler>(
     sock: &UdpSocket,
     handler: &H,
     shutdown: &AtomicBool,
-    _batch_size: usize,
+    fallbacks: &Arc<Fallbacks>,
     leave: impl Fn() -> bool,
 ) {
     let mut recv = [0u8; MAX_UDP_REQUEST + 1];
@@ -361,7 +531,14 @@ fn single_worker<H: Handler>(
         }
 
         handler.begin_round();
-        if process_datagram(handler, &recv[..n], src, Now::read(), &mut writer) {
+        if read_datagram(
+            handler,
+            &recv[..n],
+            src,
+            Now::read(),
+            &mut writer,
+            fallbacks,
+        ) {
             if let Err(error) = sock.send_to(&writer.buf, src) {
                 record_send_error(src, writer.buf.len(), &error);
             }
@@ -418,8 +595,7 @@ pub fn process_datagram<H: Handler>(
 }
 
 /// Longest wait at shutdown for exchanges in progress to finish.
-#[cfg(unix)]
-const REACTOR_DRAIN_BUDGET: std::time::Duration = std::time::Duration::from_millis(1000);
+const REACTOR_DRAIN_BUDGET: Duration = Duration::from_millis(1000);
 
 /// Polls the listener and the upstream exchanges in progress in one loop. A new query is answered
 /// at once on a cache hit and otherwise submitted, and the loop moves on; unlike the blocking
@@ -437,7 +613,7 @@ fn reactor_worker<H: Handler>(
     sock: &UdpSocket,
     handler: &H,
     shutdown: &AtomicBool,
-    fallbacks: &Fallbacks,
+    fallbacks: &Arc<Fallbacks>,
 ) {
     use std::os::fd::AsRawFd;
     let listener_fd = sock.as_raw_fd();
@@ -561,8 +737,8 @@ fn reactor_advance<H: Handler>(
     });
 }
 
-/// One datagram of the reactor loop: answered from the cache, handed to the reactor, or left to
-/// the synchronous path. Contains a panic as `process_datagram` does, since one loop serves the
+/// One datagram of the reactor loop: answered from the cache, handed to the reactor, or answered or
+/// held as any reader does. Contains a panic as `process_datagram` does, since one loop serves the
 /// whole socket. True when `writer` holds a response to send.
 #[cfg(unix)]
 fn reactor_datagram<H: Handler>(
@@ -571,7 +747,7 @@ fn reactor_datagram<H: Handler>(
     src: std::net::SocketAddr,
     now: Now,
     writer: &mut Writer,
-    fallbacks: &Fallbacks,
+    fallbacks: &Arc<Fallbacks>,
 ) -> bool {
     let handled = onetdns_core::isolation::catch_request(|| {
         let ctx = RequestCtx {
@@ -591,7 +767,7 @@ fn reactor_datagram<H: Handler>(
             crate::ReactorDisposition::Respond => !writer.buf.is_empty(),
             crate::ReactorDisposition::Drop | crate::ReactorDisposition::Submitted => false,
             crate::ReactorDisposition::Fallback => {
-                !fallbacks.hold(packet, src) && process_datagram(handler, packet, src, now, writer)
+                answer_or_hold(handler, packet, &ctx, now, writer, fallbacks)
             }
         }
     });
@@ -641,10 +817,14 @@ fn record_send_error(src: std::net::SocketAddr, bytes: usize, error: &std::io::E
     }
 }
 
-#[cfg(unix)]
-/// So the reactor path shares the same counters.
+/// So the reactor path and the spares share the same counters. Windows has no flag to send one
+/// datagram without waiting.
 fn send_or_record(sock: &UdpSocket, wire: &[u8], dst: std::net::SocketAddr) {
-    if let Err(error) = send_to_now(sock, wire, dst) {
+    #[cfg(unix)]
+    let sent = send_to_now(sock, wire, dst);
+    #[cfg(not(unix))]
+    let sent = sock.send_to(wire, dst);
+    if let Err(error) = sent {
         record_send_error(dst, wire.len(), &error);
     }
 }
@@ -776,6 +956,7 @@ mod batch {
         handler: &H,
         shutdown: &AtomicBool,
         batch_size: usize,
+        fallbacks: &Arc<Fallbacks>,
         leave: impl Fn() -> bool,
     ) {
         debug_assert!(matches!(batch_size, SHARED_UDP_BATCH | FULL_UDP_BATCH));
@@ -847,7 +1028,8 @@ mod batch {
                     continue;
                 };
                 let writer = &mut writers[out];
-                if !process_datagram(handler, &recv_bufs[slot][..len], src, batch_now, writer) {
+                let packet = &recv_bufs[slot][..len];
+                if !read_datagram(handler, packet, src, batch_now, writer, fallbacks) {
                     continue;
                 }
                 send_iovs[out].iov_base = writer.buf.as_mut_ptr().cast();

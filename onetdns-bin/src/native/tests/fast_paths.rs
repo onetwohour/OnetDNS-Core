@@ -1261,6 +1261,61 @@ fn wire_lane_block_answers_match_the_normal_path() {
 }
 
 #[test]
+/// A UDP reader answers through this what waits on no upstream, and leaves a miss unresolved for a
+/// spare.
+fn the_local_wire_path_answers_what_needs_no_upstream() {
+    use onetdns_runtime::WireDisposition;
+
+    let (backend, cache) = fixed_answer_cache();
+    let engine = onetdns_filter::build_from_str("||blocked.example^", "", BlockResponse::NxDomain);
+    let server = NativeServer::new(
+        shared_filter(SnapshotCell::from_pointee(engine)),
+        Arc::new(IpAcl::allow_all()),
+        vec![],
+        backend,
+        60,
+    )
+    .with_wire_fast_path(Some((
+        crate::cache::wire::WireEntryFactory::new(0, 86_400),
+        cache,
+    )));
+    let query = |name: &str| {
+        Message::query(0x4242, ApName::from_str(name).unwrap(), ApRt::A)
+            .try_encode()
+            .unwrap()
+    };
+    let answer = |packet: &[u8], resolve: bool| {
+        let mut out = onetdns_proto::Writer::with_limit(1232);
+        let now = onetdns_runtime::Now::read();
+        if resolve {
+            server.handle_udp_wire(packet, &ctx(), &mut out, now)
+        } else {
+            server.handle_udp_wire_local(packet, &ctx(), &mut out, now)
+        }
+    };
+
+    assert_eq!(
+        answer(&query("blocked.example"), false),
+        WireDisposition::Respond,
+        "차단한 이름을 spare 에 넘겼습니다"
+    );
+    let miss = query("ok.example");
+    for _ in 0..2 {
+        assert_eq!(
+            answer(&miss, false),
+            WireDisposition::Fallback,
+            "상위 서버를 기다릴 미스를 읽는 워커가 직접 풀었습니다"
+        );
+    }
+    assert_eq!(answer(&miss, true), WireDisposition::Respond);
+    assert_eq!(
+        answer(&miss, false),
+        WireDisposition::Respond,
+        "캐시 적중을 spare 에 넘겼습니다"
+    );
+}
+
+#[test]
 /// A wire entry carries the tag of the engine that judged it, and a hit does not redo the CNAME
 /// check. The allocator can build a later engine in a freed one's memory, so a tag taken from the
 /// address would let entries the old engine judged hit under the new one.

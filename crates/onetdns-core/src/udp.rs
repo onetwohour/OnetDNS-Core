@@ -299,7 +299,8 @@ mod linux {
 }
 
 /// The process's soft limit on open descriptors, which budgets for sockets are shares of. Windows
-/// has no small descriptor table, so it gets a fixed figure.
+/// has no small descriptor table; its sockets run out of the dynamic port range instead, 16384
+/// ports by default.
 pub fn descriptor_limit() -> usize {
     static LIMIT: OnceLock<usize> = OnceLock::new();
     *LIMIT.get_or_init(|| {
@@ -326,6 +327,38 @@ pub fn descriptor_limit() -> usize {
 /// rest to client connections, listeners and files.
 pub fn upstream_socket_limit() -> usize {
     descriptor_limit() / 4
+}
+
+/// The receive buffer the kernel gives `sock`: how much it holds unread before it drops what
+/// arrives.
+pub fn receive_buffer(sock: &UdpSocket) -> io::Result<usize> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        let mut size: libc::c_int = 0;
+        let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        // SAFETY: `size` and `len` outlive the call, and `len` holds the size of `size`.
+        let rc = unsafe {
+            libc::getsockopt(
+                sock.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_RCVBUF,
+                (&mut size as *mut libc::c_int).cast(),
+                &mut len,
+            )
+        };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(usize::try_from(size).unwrap_or(0))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawSocket;
+        let (level, name) = (crate::winsock::SOL_SOCKET, crate::winsock::SO_RCVBUF);
+        let size = crate::winsock::get_option(sock.as_raw_socket() as usize, level, name)?;
+        Ok(size as usize)
+    }
 }
 
 #[cfg(test)]
