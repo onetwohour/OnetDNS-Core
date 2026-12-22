@@ -139,6 +139,10 @@ def notes(records: list[dict], median: dict | None) -> list[str]:
     overflowed = sum(record.get("netem_dropped", 0) for record in records if not record["loss"])
     if overflowed:
         noted.append(f"netem 큐 넘침 {overflowed:,}개")
+    for key, side in (("engines_overflowed", "엔진 쪽"), ("world_overflowed", "upstream 쪽")):
+        overflowed = sum(record.get(key, 0) for record in records)
+        if overflowed:
+            noted.append(f"{side} UDP 수신 버퍼 넘침 {overflowed:,}개")
     for key, label in RATIOS:
         if median and median.get(key, 0) > NOTED:
             noted.append(f"{label} {median[key]:.2%}")

@@ -294,6 +294,7 @@ def leg(ctx: Context, engine: engines.Engine, scenario: Scenario, transport: str
                        "warm_whole": warmed.sent == count_lines(warm)}
         ctx.network.condition(scenario.rtt_ms, scenario.loss)
         dropped = ctx.network.dropped()
+        overflowed = ctx.network.overflowed()
         load = measure.Load(
             queries(ctx, scenario, setup), transport, rate,
             seconds=SECONDS if rate is None else max(SECONDS, SAMPLES / rate),
@@ -302,6 +303,8 @@ def leg(ctx: Context, engine: engines.Engine, scenario: Scenario, transport: str
             per_connection=scenario.per_connection)
         record |= asdict(generate(ctx, load, PORTS[transport], process, cores))
         record["netem_dropped"] = ctx.network.dropped() - dropped
+        record["engines_overflowed"], record["world_overflowed"] = (
+            after - before for after, before in zip(ctx.network.overflowed(), overflowed))
     except Exception as error:
         log = work / "engine.log"
         lines = log.read_text(errors="replace").splitlines() if log.exists() else []

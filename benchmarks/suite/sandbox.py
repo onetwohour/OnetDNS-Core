@@ -110,6 +110,22 @@ class Network:
             raise RuntimeError(f"tc shows no drop count: {shown!r}")
         return int(counted.group(1))
 
+    def overflowed(self) -> tuple[int, int]:
+        """Datagrams the kernel has dropped so far for want of room in a receiving socket's buffer:
+        in the engines' namespace, where the engines and the load generator read, and in the
+        world's."""
+        engines = rcvbuf_errors()
+        with self.world_side():
+            return engines, rcvbuf_errors()
+
+
+def rcvbuf_errors() -> int:
+    """The UDP RcvbufErrors counter of the calling thread's network namespace."""
+    header, values = [line.split()[1:] for line in
+                      Path("/proc/thread-self/net/snmp").read_text().splitlines()
+                      if line.startswith("Udp:")]
+    return int(dict(zip(header, values))["RcvbufErrors"])
+
 
 def install(root: Path, scratch: Path) -> None:
     """Lays each directory under `root` over its place under /, so programs unpacked there with
