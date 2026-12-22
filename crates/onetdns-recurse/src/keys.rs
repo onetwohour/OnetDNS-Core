@@ -29,8 +29,6 @@ impl DnskeyEntry {
     }
 }
 
-pub(crate) const DNSKEY_CACHE_MAX: usize = 4_096;
-
 #[derive(Clone)]
 /// Holds the anchors used; once they change the entry is stale.
 pub(crate) struct ValidatedKeyEntry {
@@ -58,8 +56,6 @@ pub(crate) enum ZoneTrust {
     /// The parent proved the DS absent with signatures, so signatures here are not validated.
     Insecure,
 }
-
-pub(crate) const VALIDATED_KEY_CACHE_MAX: usize = 4_096;
 
 /// The shortest of the chain's record TTLs and its signatures' remaining lifetimes: using a result
 /// past signature expiry would keep trusting a revoked key. Expiry uses serial arithmetic; an

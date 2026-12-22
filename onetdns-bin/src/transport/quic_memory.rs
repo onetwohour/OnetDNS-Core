@@ -57,10 +57,8 @@ impl QuicRunControl {
 }
 
 impl Default for QuicMemoryBudget {
-    /// A quarter of the memory the process may use; the rest stays for the caches, filters, zones
-    /// and the other transports.
     fn default() -> Self {
-        Self::new(onetdns_core::memory::limit() / 4)
+        Self::new(onetdns_core::memory::Holder::QuicConnections.bytes())
     }
 }
 

@@ -19,7 +19,11 @@ use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const CHAIN_CACHE_ENTRIES: usize = 4096;
+/// Chains the forward chains' share of memory holds, each charged as the response cache charges an
+/// answer.
+fn chain_cache_entries() -> usize {
+    onetdns_core::memory::Holder::ForwardChains.bytes() / crate::cache::ENTRY_ALLOWANCE
+}
 
 const CHAIN_CACHE_MAX_TTL: u32 = 3600;
 
@@ -266,7 +270,7 @@ impl ForwardValidateLayer {
         ForwardValidateLayer {
             inner,
             anchors,
-            chains: BoundedReadMostly::new(CHAIN_CACHE_ENTRIES),
+            chains: BoundedReadMostly::new(chain_cache_entries()),
             next_id: AtomicU16::new(1),
             policy,
             max_queries: MAX_CHAIN_QUERIES,

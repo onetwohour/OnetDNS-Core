@@ -4,20 +4,27 @@ use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 
+use onetdns_core::memory::Holder;
 use onetdns_core::{is_globally_routable, BoundedMap, IpNet, Sharded};
 use onetdns_proto::{Message, Name, RecordType, ResponseCode};
 
 use crate::exchange::{lowercase_name, randomize_name_case};
-use crate::infra::MAX_INFRA;
-use crate::keys::{DNSKEY_CACHE_MAX, VALIDATED_KEY_CACHE_MAX};
-use crate::nameservers::{DELEGATION_CACHE_MAX, NS_ADDR_CACHE_MAX};
+use crate::infra::{InfraKey, InfraStat, INFRA_KEY_MAX};
 use crate::response::is_within;
 use crate::Recursor;
 
+/// What a zone cache charges an entry on average: one datagram's largest answer.
+const ZONE_ENTRY_ALLOWANCE: usize = onetdns_forward::UPSTREAM_UDP_PAYLOAD as usize;
+
 /// A cache of zone data. The zone decides how big an entry gets, so entries are charged their
-/// memory against a budget of one datagram's largest answer per entry.
+/// memory against a budget of `ZONE_ENTRY_ALLOWANCE` per entry.
 fn zone_cache<V>(entries: usize) -> Sharded<BoundedMap<Vec<u8>, V>> {
-    Sharded::weighted_maps(entries, usize::from(onetdns_forward::UPSTREAM_UDP_PAYLOAD))
+    Sharded::weighted_maps(entries, ZONE_ENTRY_ALLOWANCE)
+}
+
+/// Each of the six caches gets an equal part of the recursion caches' memory.
+fn cache_part() -> usize {
+    Holder::RecursionCaches.bytes() / 6
 }
 
 /// The zone sets the iteration count and the validator must hash that often, so without a cap one
@@ -59,12 +66,14 @@ impl Recursor {
             root_key_sentinel: true,
             nsec3_max_iterations: DEFAULT_NSEC3_MAX_ITERATIONS,
             recursive_cache_ttl_max: u32::MAX,
-            infra: Sharded::maps(MAX_INFRA),
-            rtt: Sharded::maps(MAX_INFRA),
-            ns_addr_cache: zone_cache(NS_ADDR_CACHE_MAX),
-            deleg_cache: zone_cache(DELEGATION_CACHE_MAX),
-            dnskey_cache: zone_cache(DNSKEY_CACHE_MAX),
-            validated_keys: zone_cache(VALIDATED_KEY_CACHE_MAX),
+            infra: Sharded::maps(
+                cache_part() / (BoundedMap::<InfraKey, InfraStat>::ENTRY_BYTES + INFRA_KEY_MAX),
+            ),
+            rtt: Sharded::maps(cache_part() / BoundedMap::<IpAddr, u32>::ENTRY_BYTES),
+            ns_addr_cache: zone_cache(cache_part() / ZONE_ENTRY_ALLOWANCE),
+            deleg_cache: zone_cache(cache_part() / ZONE_ENTRY_ALLOWANCE),
+            dnskey_cache: zone_cache(cache_part() / ZONE_ENTRY_ALLOWANCE),
+            validated_keys: zone_cache(cache_part() / ZONE_ENTRY_ALLOWANCE),
             background: std::sync::Mutex::new(HashSet::new()),
         }
     }
@@ -367,6 +376,32 @@ mod tests {
     use std::net::Ipv4Addr;
 
     use onetdns_proto::{RData, Record};
+
+    fn entries<K: std::hash::Hash + Eq, V>(cache: &Sharded<BoundedMap<K, V>>) -> usize {
+        cache.each().map(|map| map.cap()).sum()
+    }
+
+    #[test]
+    fn default_caches_fill_the_recursion_share_and_no_more() {
+        let r = Recursor::new(Vec::new(), Duration::from_secs(1));
+        let zone_entries = entries(&r.ns_addr_cache)
+            + entries(&r.deleg_cache)
+            + entries(&r.dnskey_cache)
+            + entries(&r.validated_keys);
+        let held = entries(&r.infra)
+            * (BoundedMap::<InfraKey, InfraStat>::ENTRY_BYTES + INFRA_KEY_MAX)
+            + entries(&r.rtt) * BoundedMap::<IpAddr, u32>::ENTRY_BYTES
+            + zone_entries * ZONE_ENTRY_ALLOWANCE;
+        let share = Holder::RecursionCaches.bytes();
+        assert!(
+            held <= share,
+            "재귀 캐시가 몫을 넘었습니다: {held} > {share}"
+        );
+        assert!(
+            held > share - share / 100,
+            "재귀 캐시가 몫을 다 쓰지 않습니다: {held} / {share}"
+        );
+    }
 
     #[test]
     fn ip_family_filter_and_prefer() {

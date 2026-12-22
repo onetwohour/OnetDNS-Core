@@ -1326,10 +1326,12 @@ fn an_any_answer_is_checked_rrset_by_rrset() {
 /// set it holds and keeps no more than its count of datagram-sized entries would.
 fn chain_cache_charges_the_key_set_each_name_holds() {
     const KEY: usize = 512;
-    let layer = layer_without_anchors(Arc::new(Canned {
+    const CHAINS: usize = 4096;
+    let mut layer = layer_without_anchors(Arc::new(Canned {
         answers: std::collections::HashMap::new(),
         asked: std::sync::atomic::AtomicUsize::new(0),
     }));
+    layer.chains = BoundedReadMostly::new(CHAINS);
     let key = Dnskey {
         flags: 257,
         protocol: 3,
@@ -1347,7 +1349,7 @@ fn chain_cache_charges_the_key_set_each_name_holds() {
     let held = layer.chains.len();
     assert!(held > 0, "예산 안에 드는 체인도 저장하지 않았습니다");
     assert!(
-        held * 8 * KEY <= CHAIN_CACHE_ENTRIES * crate::cache::ENTRY_ALLOWANCE,
+        held * 8 * KEY <= CHAINS * crate::cache::ENTRY_ALLOWANCE,
         "무거운 체인이 예산을 넘게 남았습니다: {held}"
     );
 }

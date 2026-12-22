@@ -13,7 +13,7 @@ use crate::Recursor;
 pub(crate) struct InfraKey(Box<[u8]>);
 
 /// A family tag, an IPv6 address, and the longest zone key.
-const INFRA_KEY_MAX: usize = 1 + 16 + 255;
+pub(crate) const INFRA_KEY_MAX: usize = 1 + 16 + 255;
 
 impl InfraKey {
     #[cfg(test)]
@@ -128,8 +128,6 @@ const SERVER_DOWN_MAX: Duration = Duration::from_secs(300);
 const INFRA_FAIL_PENALTY_MS: u64 = 100_000;
 /// Lighter than a timeout.
 const INFRA_PROTOCOL_PENALTY_MS: u64 = 10_000;
-
-pub(crate) const MAX_INFRA: usize = 50_000;
 
 impl Recursor {
     /// Sorts by preferred family and score. Recently failed servers get a penalty but stay listed,

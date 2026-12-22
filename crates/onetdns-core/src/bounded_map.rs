@@ -132,9 +132,13 @@ pub struct BoundedMap<K, V> {
     ghost: Box<[Digest]>,
 }
 
-/// The configured capacity is not reserved up front, so a server with a large cache does not hold
-/// all that memory before filling it.
-const INITIAL_RESERVE: usize = 1024;
+impl<K, V> BoundedMap<K, V> {
+    /// What one entry takes in the map's own arrays: its node, its index slot and its ghost slot.
+    /// Memory its key or value points to is extra.
+    pub const ENTRY_BYTES: usize = std::mem::size_of::<Option<Node<K, V>>>()
+        + std::mem::size_of::<(Digest, NodeIndex)>()
+        + std::mem::size_of::<Digest>();
+}
 
 impl<K: Hash + Eq, V> BoundedMap<K, V> {
     /// `cap` 0 becomes 1. Panics unless cap < u32::MAX: silently truncating a bad setting would
@@ -150,7 +154,8 @@ impl<K: Hash + Eq, V> BoundedMap<K, V> {
     }
 
     /// `with_hasher` for values of varying size: the entries also hold at most `budget` bytes
-    /// together, each charged what `put_weighted` gave it.
+    /// together, each charged what `put_weighted` gave it. Nothing is allocated until entries
+    /// arrive, so a map sized for a busy server costs an idle one nothing.
     pub fn weighted(cap: usize, budget: usize, hasher: RandomState) -> Self {
         let cap = cap.max(1);
         assert!(
@@ -158,15 +163,14 @@ impl<K: Hash + Eq, V> BoundedMap<K, V> {
             "map capacity must be less than u32::MAX"
         );
         let budget = (budget / UNIT).max(1);
-        let reserve = cap.min(INITIAL_RESERVE);
         Self {
             cap,
             budget,
             small_cap: (cap / 10).max(1),
             small_budget: (budget / 10).max(budget / cap).max(1),
-            map: HashMap::with_capacity_and_hasher(reserve, BuildHasherDefault::default()),
+            map: HashMap::default(),
             hash_builder: hasher,
-            nodes: Vec::with_capacity(reserve),
+            nodes: Vec::new(),
             free: Vec::new(),
             small: Queue::EMPTY,
             main: Queue::EMPTY,

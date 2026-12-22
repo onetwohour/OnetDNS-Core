@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use chacha20::cipher::{KeyIvInit, StreamCipher};
 use chacha20::ChaCha20Legacy;
 use ed25519_dalek::{Signer, SigningKey};
-use onetdns_core::BoundedMap;
+use onetdns_core::{BoundedMap, Sharded};
 use poly1305::universal_hash::KeyInit as _;
 use poly1305::Poly1305;
 use x25519_dalek::{PublicKey, StaticSecret};
@@ -32,9 +32,13 @@ pub const CLIENT_NONCE_LEN: usize = 12;
 
 pub const PUBKEY_LEN: usize = 32;
 
-/// Clients whose shared key is kept. A client seals every query to the same key pair, and the key
-/// exchange costs far more than decrypting the query.
-const SHARED_KEYS: usize = 4096;
+/// Clients whose shared key is kept: as many as fit the DNSCrypt keys' share of memory. A client
+/// seals every query to the same key pair, and the key exchange costs far more than decrypting the
+/// query.
+fn shared_key_capacity() -> usize {
+    onetdns_core::memory::Holder::DnscryptKeys.bytes()
+        / BoundedMap::<[u8; 32], Zeroizing<[u8; 32]>>::ENTRY_BYTES
+}
 
 /// The keys never change. Clones share the certificate, which reissuing replaces, and the shared
 /// keys of recent clients.
@@ -51,7 +55,7 @@ pub struct Provider {
     cert: Arc<Mutex<Vec<u8>>>,
     pub provider_name: String,
 
-    shared_keys: Arc<Mutex<BoundedMap<[u8; 32], Zeroizing<[u8; 32]>>>>,
+    shared_keys: Arc<Sharded<BoundedMap<[u8; 32], Zeroizing<[u8; 32]>>>>,
 }
 
 /// Signs the resolver public key, client magic, serial and validity window, so only the holder of
@@ -138,7 +142,7 @@ impl Provider {
             client_magic,
             cert: Arc::new(Mutex::new(cert)),
             provider_name: provider_name.to_string(),
-            shared_keys: Arc::new(Mutex::new(BoundedMap::new(SHARED_KEYS))),
+            shared_keys: Arc::new(Sharded::maps(shared_key_capacity())),
         }
     }
 
@@ -178,11 +182,11 @@ impl Provider {
     /// (libsodium's crypto_box_beforenm). Without that step no standard client derives the same
     /// key.
     pub fn shared_key(&self, client_pk: &[u8; 32]) -> Zeroizing<[u8; 32]> {
+        let hash = self.shared_keys.hash(client_pk);
         let cached = self
             .shared_keys
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(client_pk)
+            .lock_hashed(hash)
+            .get_hashed(hash, client_pk)
             .cloned();
         if let Some(key) = cached {
             return key;
@@ -194,8 +198,7 @@ impl Provider {
         );
         let key = Zeroizing::new(box_beforenm(&raw));
         self.shared_keys
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
+            .lock_hashed(hash)
             .put(*client_pk, key.clone());
         key
     }
@@ -569,7 +572,14 @@ mod tests {
         for _ in 0..2 {
             assert_eq!(*provider.clone().shared_key(&client_pk), expected);
         }
-        assert_eq!(provider.shared_keys.lock().unwrap().len(), 1);
+        assert_eq!(
+            provider
+                .shared_keys
+                .each()
+                .map(|keys| keys.len())
+                .sum::<usize>(),
+            1
+        );
 
         let rotated = provider.with_resolver_secret(&[5u8; 32], 86400);
         let rotated_expected = box_beforenm(

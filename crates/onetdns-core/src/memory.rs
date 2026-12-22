@@ -25,6 +25,35 @@ pub fn limit() -> usize {
     })
 }
 
+/// What outsiders decide how much of the process holds. An attacker can fill every holder at once,
+/// so each may keep an equal part of half of `limit()`; the other half is left for what the
+/// operator sizes, such as the answer cache, filters and zones.
+#[derive(Clone, Copy, Debug)]
+pub enum Holder {
+    /// DoQ and DoH3 connections.
+    QuicConnections,
+    /// What recursion learns about zones and their name servers.
+    RecursionCaches,
+    /// DNSSEC chains validated for forwarded answers.
+    ForwardChains,
+    /// Keys shared with DNSCrypt clients.
+    DnscryptKeys,
+}
+
+impl Holder {
+    /// Bytes this holder may keep.
+    pub fn bytes(self) -> usize {
+        // Naming every holder makes a new one fail to compile until it is counted here.
+        let holders = match self {
+            Self::QuicConnections
+            | Self::RecursionCaches
+            | Self::ForwardChains
+            | Self::DnscryptKeys => 4,
+        };
+        limit() / 2 / holders
+    }
+}
+
 #[cfg(unix)]
 fn physical() -> Option<u64> {
     // SAFETY: sysconf only reads a system value.
@@ -158,5 +187,21 @@ mod tests {
         let physical = super::physical().expect("이 시스템의 물리 메모리를 읽지 못했다");
         let limit = super::limit();
         assert!(limit > 0 && limit as u64 <= physical);
+    }
+
+    #[test]
+    fn the_holders_together_keep_at_most_half() {
+        use super::Holder::*;
+        let holders = [
+            QuicConnections,
+            RecursionCaches,
+            ForwardChains,
+            DnscryptKeys,
+        ];
+        assert!(holders.iter().all(|holder| holder.bytes() > 0));
+        assert!(
+            holders.iter().map(|holder| holder.bytes()).sum::<usize>() <= super::limit() / 2,
+            "외부 입력이 채우는 몫의 합이 운영자 몫을 침범했다"
+        );
     }
 }

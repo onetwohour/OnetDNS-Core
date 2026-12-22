@@ -24,8 +24,6 @@ impl NsAddrEntry {
     }
 }
 
-pub(crate) const NS_ADDR_CACHE_MAX: usize = 4_096;
-
 /// An answer packed with addresses keeps this many in the cache, rather than being refused for
 /// what it would hold.
 pub(crate) const MAX_CACHED_NS_ADDRS: usize = 64;
@@ -42,8 +40,6 @@ impl DelegationEntry {
         std::mem::size_of::<Self>() + onetdns_proto::heap_block(servers)
     }
 }
-
-pub(crate) const DELEGATION_CACHE_MAX: usize = 4_096;
 
 impl Recursor {
     /// Glue comes from the parent and deserves less trust than child data, so only glue for names
