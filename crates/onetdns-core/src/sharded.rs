@@ -77,6 +77,11 @@ impl<T> Sharded<T> {
         Self::with_hasher(capacity, |part, _| make(part))
     }
 
+    /// A few shards per core, for state with no capacity to split among them.
+    pub fn per_core(mut make: impl FnMut() -> T) -> Self {
+        Self::with_hasher(usize::MAX, |_, _| make())
+    }
+
     /// `new` that also hands `make` the shards' hasher, so a shard can find a key by the hash that
     /// picked it.
     pub fn with_hasher(capacity: usize, mut make: impl FnMut(usize, &RandomState) -> T) -> Self {

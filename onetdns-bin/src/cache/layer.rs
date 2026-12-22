@@ -14,8 +14,6 @@ use crate::native::{ResolveFailure, ResolveOutcome, Resolver};
 
 /// Followers still waiting after this answer SERVFAIL.
 const CLIENT_FLIGHT_TIMEOUT: Duration = Duration::from_secs(15);
-/// Past it, queries go upstream without coalescing.
-const MAX_CLIENT_FLIGHTS: usize = 4_096;
 
 /// Caches answers and coalesces identical queries.
 pub struct CacheLayer {
@@ -45,9 +43,7 @@ impl CacheLayer {
             positive_enabled: true,
             recorder: None,
             // A leader that panics fails its followers as a failed resolution would.
-            flights: FlightTable::new(MAX_CLIENT_FLIGHTS, || {
-                ResolveOutcome::Failure(ResolveFailure::Permanent(None))
-            }),
+            flights: FlightTable::new(|| ResolveOutcome::Failure(ResolveFailure::Permanent(None))),
         }
     }
 

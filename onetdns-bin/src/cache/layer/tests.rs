@@ -4,28 +4,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Barrier, Mutex};
 use std::time::Duration;
 
-use onetdns_core::flight::FlightLeader;
 use onetdns_core::{FilterVerdict, MutexExt};
 use onetdns_proto::{Name, RData, Record, RecordType, ResponseCode};
 
 use crate::cache::testing::{rec, soa};
 use crate::cache::{FlightKey, MAX_CACHED_REQUEST_WIRE};
-
-type Flights = FlightTable<FlightKey, ResolveOutcome>;
-
-/// Leads distinct flights until every shard is full.
-fn fill(flights: &Flights) -> Vec<FlightLeader<'_, FlightKey, ResolveOutcome>> {
-    let mut leaders = Vec::with_capacity(MAX_CLIENT_FLIGHTS);
-    let mut index = 0usize;
-    while leaders.len() < MAX_CLIENT_FLIGHTS {
-        let key = FlightKey::from_normalized_bytes(Box::new(index.to_be_bytes()));
-        if let Joined::Leader(leader) = flights.join(key) {
-            leaders.push(leader);
-        }
-        index += 1;
-    }
-    leaders
-}
 
 struct AlwaysFails {
     calls: Arc<AtomicUsize>,
@@ -472,33 +455,6 @@ fn non_query_envelopes_bypass_cache_state() {
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     assert_eq!(layer.cache.len(), 0);
     assert_eq!(layer.flights.in_flight(), 0);
-}
-
-#[test]
-fn client_singleflight_table_is_bounded_and_overflow_bypasses_it() {
-    let calls = Arc::new(AtomicUsize::new(0));
-    let layer = CacheLayer::new(
-        Arc::new(SlowAnswer {
-            calls: calls.clone(),
-        }),
-        128,
-        1,
-        0,
-        86_400,
-        0,
-        60,
-    )
-    .with_positive_cache(false);
-    let _leaders = fill(&layer.flights);
-
-    let request = Message::query(
-        7,
-        Name::from_str("overflow.example").unwrap(),
-        RecordType::A,
-    );
-    assert!(layer.resolve(&request).is_some());
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
-    assert_eq!(layer.flights.in_flight(), MAX_CLIENT_FLIGHTS);
 }
 
 #[test]

@@ -9,17 +9,12 @@ use std::time::Duration;
 
 use crate::{Hashed, HashedMap, MutexExt, Sharded};
 
-/// Every flight, found by its key.
+/// Every flight, found by its key. It has no limit of its own: each flight's leader holds a thread
+/// or a socket until it lands, so the limits on those bound it.
 pub struct FlightTable<K, V> {
-    shards: Sharded<Flights<K, V>>,
+    shards: Sharded<HashedMap<K, Arc<Flight<V>>>>,
     /// What followers get from a leader that ends without a result, as one that panics does.
     abandoned: fn() -> V,
-}
-
-struct Flights<K, V> {
-    /// This shard's part of the table's capacity.
-    cap: usize,
-    map: HashedMap<K, Arc<Flight<V>>>,
 }
 
 struct Flight<V> {
@@ -43,19 +38,14 @@ pub enum Joined<'a, K: Eq, V> {
     Leader(FlightLeader<'a, K, V>),
     /// Waits for the leader's result.
     Follower(Follower<V>),
-    /// Makes the request without sharing: the table is full, or this thread leads the flight and
-    /// would wait on itself.
+    /// Makes the request without sharing: this thread leads the flight and would wait on itself.
     Alone,
 }
 
 impl<K: Hash + Eq + Clone, V> FlightTable<K, V> {
-    /// Past `capacity` flights, new requests go alone.
-    pub fn new(capacity: usize, abandoned: fn() -> V) -> Self {
+    pub fn new(abandoned: fn() -> V) -> Self {
         Self {
-            shards: Sharded::new(capacity, |cap| Flights {
-                cap,
-                map: HashedMap::default(),
-            }),
+            shards: Sharded::per_core(HashedMap::default),
             abandoned,
         }
     }
@@ -63,7 +53,7 @@ impl<K: Hash + Eq + Clone, V> FlightTable<K, V> {
     pub fn join(&self, key: K) -> Joined<'_, K, V> {
         let key = self.shards.hashed(key);
         let mut flights = self.shards.lock_for(&key);
-        if let Some(flight) = flights.map.get(&key) {
+        if let Some(flight) = flights.get(&key) {
             if flight.leader == std::thread::current().id() {
                 return Joined::Alone;
             }
@@ -72,9 +62,6 @@ impl<K: Hash + Eq + Clone, V> FlightTable<K, V> {
                 flight: flight.clone(),
                 bell: None,
             });
-        }
-        if flights.map.len() >= flights.cap {
-            return Joined::Alone;
         }
         let flight = Arc::new(Flight {
             landing: Mutex::new(Landing {
@@ -85,7 +72,7 @@ impl<K: Hash + Eq + Clone, V> FlightTable<K, V> {
             followers: AtomicUsize::new(0),
             leader: std::thread::current().id(),
         });
-        flights.map.insert(key.clone(), flight.clone());
+        flights.insert(key.clone(), flight.clone());
         Joined::Leader(FlightLeader {
             table: self,
             key,
@@ -96,13 +83,13 @@ impl<K: Hash + Eq + Clone, V> FlightTable<K, V> {
     }
 
     pub fn in_flight(&self) -> usize {
-        self.shards.each().map(|flights| flights.map.len()).sum()
+        self.shards.each().map(|flights| flights.len()).sum()
     }
 
     /// Whether a request follows a flight whose key `matches`.
     pub fn is_followed(&self, matches: impl Fn(&K) -> bool) -> bool {
         self.shards.each().any(|flights| {
-            flights.map.iter().any(|(key, flight)| {
+            flights.iter().any(|(key, flight)| {
                 matches(key.key()) && flight.followers.load(Ordering::SeqCst) > 0
             })
         })
@@ -138,7 +125,7 @@ impl<K: Eq, V> FlightLeader<'_, K, V> {
     /// Joining takes the shard lock, so a follower counted before the removal is seen after it.
     fn leave_table(&mut self) {
         if std::mem::take(&mut self.joinable) {
-            self.table.shards.lock_for(&self.key).map.remove(&self.key);
+            self.table.shards.lock_for(&self.key).remove(&self.key);
         }
     }
 
@@ -250,18 +237,15 @@ mod tests {
     use crate::poll::{readable, Bell};
 
     type Answer = Result<u16, ()>;
-    type Table = FlightTable<u8, Answer>;
+    type Table = FlightTable<u16, Answer>;
 
-    const KEY: u8 = 7;
-
-    /// One shard, so a table of this size fills with its first keys.
-    const CAPACITY: usize = 64;
+    const KEY: u16 = 7;
 
     fn table() -> Table {
-        FlightTable::new(CAPACITY, || Err(()))
+        FlightTable::new(|| Err(()))
     }
 
-    fn lead(table: &Table) -> FlightLeader<'_, u8, Answer> {
+    fn lead(table: &Table) -> FlightLeader<'_, u16, Answer> {
         match table.join(KEY) {
             Joined::Leader(leader) => leader,
             _ => panic!("첫 요청은 리더여야 합니다"),
@@ -317,25 +301,21 @@ mod tests {
     }
 
     #[test]
-    fn a_full_table_sends_new_requests_alone_and_still_shares_its_flights() {
+    fn a_new_key_leads_however_many_flights_are_in_the_air() {
         let table = table();
-        let leaders: Vec<_> = (0..CAPACITY as u8)
+        let leaders: Vec<_> = (0..=u16::MAX)
             .map(|key| match table.join(key) {
                 Joined::Leader(leader) => leader,
-                _ => panic!("테이블이 차기 전의 새 요청은 리더여야 합니다"),
+                _ => panic!("새 키의 요청은 리더여야 합니다"),
             })
             .collect();
-        assert!(matches!(table.join(u8::MAX), Joined::Alone));
         let shared = std::thread::scope(|scope| {
             scope
                 .spawn(|| matches!(table.join(0), Joined::Follower(_)))
                 .join()
                 .unwrap()
         });
-        assert!(
-            shared,
-            "테이블이 가득 차도 이미 진행 중인 요청에는 합류시켜야 합니다"
-        );
+        assert!(shared, "진행 중인 요청에는 합류시켜야 합니다");
         assert_eq!(table.in_flight(), leaders.len());
     }
 

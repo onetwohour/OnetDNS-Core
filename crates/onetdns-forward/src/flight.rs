@@ -114,8 +114,6 @@ impl AuthorityQueryKey {
 /// Without it, a cold cache would pass every concurrent query for a name straight upstream.
 static AUTHORITY_FLIGHTS: OnceLock<FlightTable<AuthorityQueryKey, Result<Message, ForwardError>>> =
     OnceLock::new();
-/// Past this, new queries go out ungrouped.
-const MAX_AUTHORITY_FLIGHTS: usize = 1024;
 
 /// Keeps large queries from bloating the key map.
 const MAX_AUTHORITY_FLIGHT_KEY_BYTES: usize = 4_096;
@@ -123,8 +121,7 @@ const MAX_AUTHORITY_FLIGHT_KEY_BYTES: usize = 4_096;
 /// A leader that ends without an answer gives its followers the timeout they would have waited out.
 pub(crate) fn authority_flights(
 ) -> &'static FlightTable<AuthorityQueryKey, Result<Message, ForwardError>> {
-    AUTHORITY_FLIGHTS
-        .get_or_init(|| FlightTable::new(MAX_AUTHORITY_FLIGHTS, || Err(ForwardError::Timeout)))
+    AUTHORITY_FLIGHTS.get_or_init(|| FlightTable::new(|| Err(ForwardError::Timeout)))
 }
 
 /// Whether a query follows a flight to `server`.
