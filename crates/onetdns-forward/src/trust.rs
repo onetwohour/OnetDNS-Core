@@ -138,15 +138,33 @@ pub(crate) fn key_exchange_policy() -> KeyExchangePolicy {
     read_policy(|policy| policy.key_exchange)
 }
 
-/// Passes when no hook is installed: revocation checking is optional and enforced only when on.
 pub(crate) fn check_revocation(
     verified_chain: &[onetdns_tls::X509],
     host: &str,
 ) -> Result<(), ForwardError> {
-    let hook = read_policy(|policy| policy.revocation.clone());
-    if let Some(hook) = hook {
-        hook(verified_chain, host)
-            .map_err(|e| ForwardError::Io(format!("Certificate revocation check failed: {e}")))?;
+    RevocationCheck::current().run(verified_chain, host)
+}
+
+/// The revocation hook in force where a connection is decided on, so a thread that makes the
+/// connection for it runs that hook rather than whatever its own read of the policy finds.
+pub(crate) struct RevocationCheck(Option<RevocationHook>);
+
+impl RevocationCheck {
+    pub(crate) fn current() -> Self {
+        RevocationCheck(read_policy(|policy| policy.revocation.clone()))
     }
-    Ok(())
+
+    /// Passes when no hook is installed: revocation checking is optional and enforced only when on.
+    pub(crate) fn run(
+        &self,
+        verified_chain: &[onetdns_tls::X509],
+        host: &str,
+    ) -> Result<(), ForwardError> {
+        if let Some(hook) = &self.0 {
+            hook(verified_chain, host).map_err(|e| {
+                ForwardError::Io(format!("Certificate revocation check failed: {e}"))
+            })?;
+        }
+        Ok(())
+    }
 }

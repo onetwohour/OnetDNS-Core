@@ -1,7 +1,7 @@
 //! Event-driven forwarding: one thread keeps many queries to upstream servers in flight, where the
 //! blocking path holds a thread per query. It asks in plain DNS, over UDP and over TCP for an
-//! answer that came back truncated, and in DoQ and DoH3, where the queries to one server share a
-//! connection; a forwarder with any other upstream stays on the blocking path. Which upstream to
+//! answer that came back truncated, and in DoT, DoQ and DoH3, where the queries to one server share
+//! a connection; a forwarder with any other upstream stays on the blocking path. Which upstream to
 //! ask, how long to wait and what an answer means come from the `Walk` the blocking path drives
 //! too.
 
@@ -26,7 +26,7 @@ use crate::udp::{
 };
 use crate::upstream::{Endpoint, Transport};
 use crate::{io_err, validate_response, ForwardError};
-use link::{Links, QuicTry, LINK};
+use link::{LinkTry, Links, LINK};
 
 /// Identifies a submitted query. The caller picks it and gets it back in the completion.
 pub type Token = u64;
@@ -59,7 +59,7 @@ pub struct ForwardReactor {
     /// Ended as they were submitted, when no upstream could be asked; handed out with the next pump
     /// or tick.
     done: Vec<Completion>,
-    /// QUIC connections to the upstreams, shared by every exchange.
+    /// Connections to the DoT, DoQ and DoH3 upstreams, shared by every exchange.
     links: Links,
 }
 
@@ -125,16 +125,16 @@ enum Io {
     },
     /// Asked again after a truncated answer, or the upstream speaks only TCP.
     Tcp(TcpExchange),
-    /// DoQ or DoH3, on a link other exchanges may share.
-    Quic(QuicTry),
+    /// DoT, DoQ or DoH3, on a link other exchanges may share.
+    Link(LinkTry),
 }
 
 /// Why an upstream was not asked.
 enum NotAsked {
     /// A failure, which only moves the walk on.
     Failed(ForwardError),
-    /// Only the blocking path can ask it now: its connection would need the certificate checked
-    /// for revocation, and the check may wait on the network.
+    /// Only the blocking path can ask it now: its QUIC connection would need the certificate
+    /// checked for revocation, and the check may wait on the network.
     Elsewhere,
 }
 
@@ -168,7 +168,7 @@ enum Ended {
 enum Due {
     /// The one whose socket the poll found ready.
     Socket(RawFd),
-    /// Those over QUIC, after something happened on a link.
+    /// Those on a link, after something happened on one.
     Link,
     /// Those whose time is up.
     Time,
@@ -247,8 +247,8 @@ impl ForwardReactor {
     }
 
     /// The sockets of every upstream being asked, for the caller to poll in one call. Each `map`
-    /// value is the slot of the exchange the socket belongs to, or for a QUIC link its index
-    /// tagged with LINK.
+    /// value is the slot of the exchange the socket belongs to, or for a link its index tagged
+    /// with LINK.
     pub fn collect_pollfds(&self, fds: &mut Vec<libc::pollfd>, map: &mut Vec<usize>) {
         for (slot, exchange) in self.exchanges.iter().enumerate() {
             let attempts = exchange.iter().flat_map(|exchange| &exchange.attempts);
@@ -454,7 +454,7 @@ impl Attempt {
                 Io::Udp { socket, bind }
             }
             Transport::Tcp => Io::Tcp(TcpExchange::start(to, &query.wire, query.id, deadline)?),
-            _ => Io::Quic(QuicTry::start(server, ask, links, now)?),
+            _ => Io::Link(LinkTry::start(server, ask, deadline, links, now)?),
         };
         Ok(Attempt {
             upstream,
@@ -465,19 +465,19 @@ impl Attempt {
         })
     }
 
-    /// The socket to poll and what for; None over QUIC, where the link's socket is polled.
+    /// The socket to poll and what for; None on a link, whose own socket is polled.
     fn polled(&self) -> Option<(RawFd, Interest)> {
         match &self.io {
             Io::Udp { socket, .. } => Some((socket.sock.as_raw_fd(), Interest::Read)),
             Io::Tcp(tcp) => Some((tcp.stream().as_raw_fd(), tcp.interest())),
-            Io::Quic(_) => None,
+            Io::Link(_) => None,
         }
     }
 
     fn is_due(&self, due: Due, now: Instant) -> bool {
         match due {
             Due::Socket(fd) => self.polled().is_some_and(|(polled, _)| polled == fd),
-            Due::Link => matches!(self.io, Io::Quic(_)),
+            Due::Link => matches!(self.io, Io::Link(_)),
             Due::Time => self.wake_by() <= now,
         }
     }
@@ -485,8 +485,9 @@ impl Attempt {
     /// When `advance` has something to do even if the socket stays quiet.
     fn wake_by(&self) -> Instant {
         match &self.io {
-            Io::Udp { .. } | Io::Quic(_) => self.deadline,
+            Io::Udp { .. } => self.deadline,
             Io::Tcp(tcp) => tcp.wake_by(),
+            Io::Link(link) => link.wake_by(self.deadline),
         }
     }
 
@@ -500,9 +501,9 @@ impl Attempt {
         let (request, query) = (&ask.request, &ask.query);
         let answer = match &mut self.io {
             Io::Tcp(tcp) => return tcp.advance(request),
-            Io::Quic(quic) => {
+            Io::Link(link) => {
                 let upstream = &ask.forwarder.upstreams()[self.upstream];
-                return quic.advance(upstream, ask, self.deadline, links, now);
+                return link.advance(upstream, ask, self.deadline, links, now);
             }
             Io::Udp { socket, .. } => match read_answer(&socket.sock, self.to, request, query.id) {
                 Some(Ok(answer)) => answer,
@@ -528,13 +529,13 @@ impl Attempt {
 
     /// A UDP socket goes back to the pool only after the answer it waited for: a port that saw a
     /// failed or spoofed exchange should not send the next query. A TCP connection is kept only
-    /// after an answer read in full. A QUIC stream still waiting is cancelled.
+    /// after an answer read in full. A query still waiting on a link stops waiting.
     fn close(self, result: &Result<Message, ForwardError>, links: &mut Links, now: Instant) {
         match self.io {
             Io::Udp { socket, bind } if result.is_ok() => return_pooled_udp_socket(bind, socket),
             Io::Udp { socket, bind } => discard_pooled_udp_socket(bind, socket),
             Io::Tcp(tcp) => tcp.close(result),
-            Io::Quic(mut quic) => quic.leave(links, now),
+            Io::Link(mut link) => link.leave(links, now),
         }
     }
 }

@@ -1,57 +1,56 @@
-//! QUIC connections from one reactor to its DoQ and DoH3 upstreams. The queries to one server share
-//! a link, each on a stream of its own, so the reactor holds one connection per server however
-//! many queries are in flight.
+//! Connections from one reactor to its DoT, DoQ and DoH3 upstreams. The queries to one server share
+//! a link, so the reactor holds one connection per server however many queries are in flight: over
+//! QUIC each query rides a stream of its own, and over TLS the queries go out back to back.
 //!
-//! A query is queued as soon as it is asked: the connection holds it until the handshake has
-//! authenticated the server. No link checks certificates for revocation, so a try under a policy
-//! that does is left to the blocking path.
+//! A query is queued as soon as it is asked: the link holds it until the connection has
+//! authenticated the server. No QUIC link checks certificates for revocation, so a QUIC try under a
+//! policy that does is left to the blocking path. A DoT link is made on a thread of its own, which
+//! runs the check as the blocking path does.
+
+mod quic;
+mod tls;
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::os::fd::AsRawFd;
-use std::time::{Duration, Instant};
+use std::os::fd::RawFd;
+use std::time::Instant;
 
 use onetdns_proto::Message;
-use onetdns_quic::{
-    doq, Connection, DoqClient, DoqResponse, H3Client, H3Error, H3Response, QuicError,
-    MAX_RECV_UDP_PAYLOAD,
-};
-use onetdns_tls::TrustStore;
 
 use super::{Ask, NotAsked};
-use crate::quicdrive::{
-    check_liveness, feed, flush_out, handshake_failed, harvest_sessions, liveness_due_ms,
-    new_client_connection, read_answer, QuicDriven, QuicSocket, READS_PER_PUMP,
-};
+use crate::deadline::bounded_first_try;
 use crate::trust::{tls_cache_scope, TlsCacheScope};
 use crate::upstream::{Endpoint, Transport, Upstream};
-use crate::{io_err, note_upstream_connect_failure, ForwardError};
+use crate::{note_upstream_connect_failure, validate_response, ForwardError};
+use quic::QuicConn;
+use tls::TlsConn;
 
 /// Marks a poll entry as a link's rather than an exchange's.
 pub(super) const LINK: usize = 1 << (usize::BITS - 1);
 
-/// A DoQ or DoH3 upstream asked straight at its address.
+/// A DoT, DoQ or DoH3 upstream asked straight at its address.
 #[derive(Clone, Copy)]
-struct QuicServer<'a> {
+struct LinkServer<'a> {
     addr: SocketAddr,
     name: &'a str,
-    /// Where DoH3 requests go; empty for DoQ.
+    /// Where DoH3 requests go; empty otherwise.
     path: &'a str,
     protocol: Protocol,
 }
 
-impl<'a> QuicServer<'a> {
+impl<'a> LinkServer<'a> {
     /// None for an upstream asked any other way.
     fn of(upstream: &'a Upstream) -> Option<Self> {
         let Endpoint::Direct(addr) = upstream.endpoint else {
             return None;
         };
         let (name, path, protocol) = match &upstream.transport {
+            Transport::Dot { server_name } => (server_name, "", Protocol::Dot),
             Transport::Doq { server_name } => (server_name, "", Protocol::Doq),
             Transport::Doh3 { server_name, path } => (server_name, path.as_str(), Protocol::Doh3),
             _ => return None,
         };
-        Some(QuicServer {
+        Some(LinkServer {
             addr,
             name,
             path,
@@ -62,6 +61,7 @@ impl<'a> QuicServer<'a> {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Protocol {
+    Dot,
     Doq,
     Doh3,
 }
@@ -69,6 +69,7 @@ enum Protocol {
 impl Protocol {
     fn alpn(self) -> &'static [u8] {
         match self {
+            Protocol::Dot => b"dot",
             Protocol::Doq => b"doq",
             Protocol::Doh3 => b"h3",
         }
@@ -77,6 +78,7 @@ impl Protocol {
     /// The transport as logs name it.
     fn label(self) -> &'static str {
         match self {
+            Protocol::Dot => "dot",
             Protocol::Doq => "doq",
             Protocol::Doh3 => "doh3",
         }
@@ -84,9 +86,16 @@ impl Protocol {
 
     fn name(self) -> &'static str {
         match self {
+            Protocol::Dot => "DoT",
             Protocol::Doq => "DoQ",
             Protocol::Doh3 => "DoH3",
         }
+    }
+
+    /// The ID an answer must carry: QUIC queries go out with 0, and a DoT answer was matched to its
+    /// query by ID already.
+    fn answer_id(self) -> Option<u16> {
+        (self != Protocol::Dot).then_some(0)
     }
 }
 
@@ -113,113 +122,25 @@ enum Close {
     Internal,
 }
 
-enum Client {
-    Doq(Box<DoqClient>),
-    Doh3(Box<H3Client>),
-}
-
-impl Client {
-    /// Queues `query` on a new stream and returns the stream.
-    fn send(&mut self, query: &[u8], server: QuicServer<'_>) -> Result<u64, QuicError> {
-        match self {
-            Client::Doq(doq) => doq.send_query(query),
-            Client::Doh3(h3) => h3.send_request(server.name, server.path, query),
-        }
-    }
-
-    fn cancel(&mut self, stream: u64) {
-        match self {
-            Client::Doq(doq) => doq.cancel(stream),
-            Client::Doh3(h3) => h3.cancel(stream),
-        }
-    }
-
-    /// Whether the server asked for no new queries here, with an HTTP/3 GOAWAY.
-    fn going_away(&self) -> bool {
-        matches!(self, Client::Doh3(h3) if h3.is_going_away())
-    }
-
-    /// Hands each reply that came since the last call to `each`.
-    fn replies(&mut self, mut each: impl FnMut(u64, Reply)) {
-        match self {
-            Client::Doq(doq) => {
-                for (stream, response) in doq.take_responses() {
-                    let reply = match response {
-                        DoqResponse::Dns(message) => Reply::Dns(message),
-                        DoqResponse::Unanswered => Reply::Reset,
-                    };
-                    each(stream, reply);
-                }
-            }
-            Client::Doh3(h3) => {
-                let refused = h3.is_going_away();
-                for (stream, response) in h3.take_responses() {
-                    let reply = match response {
-                        H3Response::Dns(body) => Reply::Dns(body),
-                        H3Response::NotDns(status) => Reply::Status(status),
-                        H3Response::Unanswered if refused => Reply::Refused,
-                        H3Response::Unanswered => Reply::Reset,
-                    };
-                    each(stream, reply);
-                }
-            }
-        }
-    }
-
-    fn close(&mut self, why: Close) {
-        match self {
-            Client::Doq(doq) => {
-                let (code, reason) = match why {
-                    Close::NoError => (doq::NO_ERROR, ""),
-                    Close::Protocol => (doq::PROTOCOL_ERROR, "Invalid DNS response"),
-                    Close::Internal => (doq::INTERNAL_ERROR, "Could not send the DNS query"),
-                };
-                doq.conn_mut().close(code, reason);
-            }
-            Client::Doh3(h3) => h3.close(match why {
-                Close::NoError => H3Error::NoError,
-                Close::Protocol => H3Error::GeneralProtocol,
-                Close::Internal => H3Error::Internal,
-            }),
-        }
-    }
-}
-
-impl QuicDriven for Client {
-    fn recv_datagram(&mut self, dg: &[u8]) -> Result<(), QuicError> {
-        match self {
-            Client::Doq(doq) => doq.conn_mut().recv_datagram(dg),
-            Client::Doh3(h3) => h3.recv_datagram(dg),
-        }
-    }
-
-    fn conn(&self) -> &Connection {
-        match self {
-            Client::Doq(doq) => doq.conn(),
-            Client::Doh3(h3) => h3.conn(),
-        }
-    }
-
-    fn conn_mut(&mut self) -> &mut Connection {
-        match self {
-            Client::Doq(doq) => doq.conn_mut(),
-            Client::Doh3(h3) => h3.conn_mut(),
-        }
-    }
-}
-
-/// One QUIC connection to an upstream, shared by the queries the reactor asks it.
-struct Link {
+/// Who a link talks to, and the policy its connection was made under.
+struct Peer {
     addr: SocketAddr,
     name: Box<str>,
     protocol: Protocol,
-    /// The policy the connection was made under.
     scope: TlsCacheScope,
-    sock: QuicSocket,
-    client: Client,
-    /// The zero of the connection's clock.
-    created: Instant,
-    /// The queries in flight, and the replies not yet taken, by stream.
+}
+
+enum Conn {
+    Quic(QuicConn),
+    Tls(TlsConn),
+}
+
+/// One connection to an upstream, shared by the queries the reactor asks it.
+struct Link {
+    peer: Peer,
+    conn: Conn,
+    /// The queries in flight, and the replies not yet taken, by stream: the QUIC stream, or over
+    /// TLS the DNS ID the query went out with.
     streams: HashMap<u64, Stream>,
     /// Why the link takes no more queries. Every exchange on it was woken to learn so.
     failure: Option<ForwardError>,
@@ -233,93 +154,96 @@ struct Stream {
     reply: Option<Reply>,
 }
 
-impl Drop for Link {
-    /// Tells the server the connection is going away; without the notice, the server holds it
-    /// until its own idle deadline.
-    fn drop(&mut self) {
-        self.client.close(Close::NoError);
-        let _ = flush_out(&self.sock, &mut self.client);
-    }
-}
-
 impl Link {
     fn open(
-        server: QuicServer<'_>,
+        server: LinkServer<'_>,
         scope: TlsCacheScope,
-        trust: &TrustStore,
+        ask: &Ask,
         now: Instant,
     ) -> Result<Self, ForwardError> {
-        let alpn = server.protocol.alpn();
-        let (sock, conn) =
-            new_client_connection(server.addr, server.name, alpn, None, trust, scope)?;
-        let client = match server.protocol {
-            Protocol::Doq => Client::Doq(Box::new(DoqClient::new(conn))),
-            Protocol::Doh3 => Client::Doh3(Box::new(H3Client::new(conn))),
+        let conn = match server.protocol {
+            Protocol::Dot => Conn::Tls(TlsConn::open(&ask.forwarder, server, scope)?),
+            Protocol::Doq | Protocol::Doh3 => {
+                let trust = ask.forwarder.trust_store();
+                Conn::Quic(QuicConn::open(server, scope, trust, now)?)
+            }
         };
         Ok(Link {
-            addr: server.addr,
-            name: server.name.into(),
-            protocol: server.protocol,
-            scope,
-            sock,
-            client,
-            created: now,
+            peer: Peer {
+                addr: server.addr,
+                name: server.name.into(),
+                protocol: server.protocol,
+                scope,
+            },
+            conn,
             streams: HashMap::new(),
             failure: None,
             noted_connect_failure: false,
         })
     }
 
-    fn reaches(&self, server: QuicServer<'_>) -> bool {
-        self.addr == server.addr && self.protocol == server.protocol && *self.name == *server.name
+    fn reaches(&self, server: LinkServer<'_>) -> bool {
+        let peer = &self.peer;
+        peer.addr == server.addr && peer.protocol == server.protocol && *peer.name == *server.name
     }
 
     fn is_up(&self) -> bool {
-        let conn = self.client.conn();
-        conn.is_handshake_complete() && conn.can_send_app()
+        match &self.conn {
+            Conn::Quic(quic) => quic.is_up(),
+            Conn::Tls(tls) => tls.is_up(),
+        }
     }
 
     fn takes_queries(&self) -> bool {
-        self.failure.is_none() && !self.client.going_away() && !self.client.conn().is_closed()
+        self.failure.is_none()
+            && match &self.conn {
+                Conn::Quic(quic) => quic.takes_queries(),
+                Conn::Tls(tls) => tls.takes_queries(),
+            }
     }
 
-    fn clock(&self, now: Instant) -> u64 {
-        now.saturating_duration_since(self.created).as_millis() as u64
+    /// Whether the next query could use the link: it takes queries and is up, or is a DoT link
+    /// still connecting, whose thread connects whether or not a query waits.
+    fn worth_keeping(&self) -> bool {
+        self.takes_queries()
+            && (self.is_up() || matches!(&self.conn, Conn::Tls(tls) if tls.connecting()))
     }
 
-    fn waiting(&self) -> bool {
-        self.is_up() && !self.streams.is_empty()
-    }
-
-    /// When the link has something to do though no datagram arrives: its connection's timers, which
-    /// close an idle one at its idle deadline, and the check on the server while a query waits.
-    fn wake_by(&self) -> Option<Instant> {
-        if self.failure.is_some() {
-            return None;
+    fn polled(&self) -> (RawFd, i16) {
+        match &self.conn {
+            Conn::Quic(quic) => quic.polled(),
+            Conn::Tls(tls) => tls.polled(),
         }
-        let conn = self.client.conn();
-        let liveness = self.waiting().then(|| liveness_due_ms(conn)).flatten();
-        let due = conn.next_timeout_ms().into_iter().chain(liveness).min()?;
-        self.created.checked_add(Duration::from_millis(due))
     }
 
-    /// Queues `ask`'s query on a new stream. A query that cannot be queued closes the link.
+    /// When the link has something to do though nothing arrives.
+    fn wake_by(&self) -> Option<Instant> {
+        match &self.conn {
+            Conn::Quic(quic) if self.failure.is_none() => quic.wake_by(!self.streams.is_empty()),
+            // Its thread hanging up, or its socket, wakes a DoT link.
+            _ => None,
+        }
+    }
+
+    /// Queues `ask`'s query on the link. A query that cannot be queued fails the link.
     fn send(
         &mut self,
         ask: &Ask,
-        server: QuicServer<'_>,
+        server: LinkServer<'_>,
         now: Instant,
         woken: &mut Vec<usize>,
     ) -> Result<u64, ForwardError> {
-        let clock = self.clock(now);
-        self.client.conn_mut().set_now(clock);
-        let stream = match self.client.send(&ask.query.wire, server) {
+        let sent = match &mut self.conn {
+            Conn::Quic(quic) => quic.send(&ask.query.wire, server, now),
+            Conn::Tls(tls) => {
+                let streams = &self.streams;
+                tls.send(&ask.query.wire, |id| streams.contains_key(&u64::from(id)))
+            }
+        };
+        let stream = match sent {
             Ok(stream) => stream,
             Err(error) => {
-                self.client.close(Close::Internal);
-                let name = self.protocol.name();
-                let error = ForwardError::Io(format!("Could not send the {name} query: {error}"));
-                self.flush(woken);
+                self.close(Close::Internal, now, woken);
                 self.fail(error.clone(), woken);
                 return Err(error);
             }
@@ -337,77 +261,45 @@ impl Link {
 
     /// Sends what the connection has queued. A socket that cannot send fails the link.
     fn flush(&mut self, woken: &mut Vec<usize>) {
-        if let Err(error) = flush_out(&self.sock, &mut self.client) {
+        let flushed = match &mut self.conn {
+            Conn::Quic(quic) => quic.flush(),
+            Conn::Tls(tls) => tls.flush(),
+        };
+        if let Err(error) = flushed {
             self.fail(error, woken);
         }
     }
 
-    /// Reads what arrived, runs the timers that are due, checks on the server while a query waits,
-    /// and sends what is queued. Wakes the exchanges a reply came for, or every exchange on the
-    /// link once it fails.
+    /// Tells a QUIC server why this side closes the connection. A DoT link tells its server with
+    /// close_notify once it is dropped.
+    fn close(&mut self, why: Close, now: Instant, woken: &mut Vec<usize>) {
+        if let Conn::Quic(quic) = &mut self.conn {
+            quic.close(why, now);
+            self.flush(woken);
+        }
+    }
+
+    /// Reads what arrived, runs what is due, and sends what is queued. Wakes the exchanges a reply
+    /// came for, or every exchange on the link once it fails.
     fn drive(&mut self, now: Instant, woken: &mut Vec<usize>) {
         if self.failure.is_some() {
             return;
         }
-        let clock = self.clock(now);
-        let io = self.take_datagrams(clock);
+        let has_streams = !self.streams.is_empty();
         let streams = &mut self.streams;
-        self.client.replies(|stream, reply| {
+        let arrived = |stream: u64, reply: Reply| {
             if let Some(entry) = streams.get_mut(&stream) {
                 entry.reply = Some(reply);
                 woken.push(entry.exchange);
             }
-        });
-        let failure = io
-            .err()
-            .or_else(|| self.down(clock))
-            .or_else(|| flush_out(&self.sock, &mut self.client).err());
-        match failure {
-            Some(error) => self.fail(error, woken),
-            None => {
-                let alpn = self.protocol.alpn();
-                let conn = self.client.conn_mut();
-                harvest_sessions(conn, self.addr, &self.name, alpn, self.scope);
-            }
+        };
+        let driven = match &mut self.conn {
+            Conn::Quic(quic) => quic.drive(now, &self.peer, has_streams, arrived),
+            Conn::Tls(tls) => tls.drive(now, arrived),
+        };
+        if let Err(error) = driven {
+            self.fail(error, woken);
         }
-    }
-
-    /// Reads what arrived and runs the timers that are due.
-    fn take_datagrams(&mut self, clock: u64) -> Result<(), ForwardError> {
-        self.client.conn_mut().set_now(clock);
-        let mut buf = [0u8; MAX_RECV_UDP_PAYLOAD as usize];
-        for _ in 0..READS_PER_PUMP {
-            let Some(n) = self.sock.try_recv(&mut buf).map_err(io_err)? else {
-                break;
-            };
-            feed(&mut self.client, &buf[..n])?;
-        }
-        let conn = self.client.conn_mut();
-        if conn.next_timeout_ms().is_some_and(|due| clock >= due) {
-            conn.on_timeout(clock);
-        }
-        Ok(())
-    }
-
-    /// Why the link can carry no more queries, if it cannot: closed, or its server gone while a
-    /// query waits.
-    fn down(&mut self, clock: u64) -> Option<ForwardError> {
-        let conn = self.client.conn();
-        let name = self.protocol.name();
-        if let Some(detail) = conn.close_detail() {
-            if !conn.is_handshake_complete() {
-                return Some(handshake_failed(conn));
-            }
-            return Some(ForwardError::Io(format!(
-                "{name} connection closed: {detail}"
-            )));
-        }
-        if !self.waiting() || check_liveness(self.client.conn_mut(), clock) {
-            return None;
-        }
-        Some(ForwardError::Io(format!(
-            "No response on the {name} connection"
-        )))
     }
 
     /// Takes no more queries, and wakes every exchange on the link to learn why.
@@ -420,13 +312,18 @@ impl Link {
         self.failure = Some(error);
     }
 
-    /// Logs `error` as a failure to connect, if the handshake has not completed.
+    /// Logs `error` as a failure to connect, if the QUIC handshake has not completed. A DoT link's
+    /// thread logs its own, as the blocking path does.
     fn note_connect_failure(&mut self, error: &ForwardError) {
-        if self.noted_connect_failure || self.client.conn().is_handshake_complete() {
+        let Conn::Quic(quic) = &self.conn else {
+            return;
+        };
+        if self.noted_connect_failure || quic.handshake_complete() {
             return;
         }
         self.noted_connect_failure = true;
-        note_upstream_connect_failure(self.protocol.label(), self.addr, &self.name, error);
+        let peer = &self.peer;
+        note_upstream_connect_failure(peer.protocol.label(), peer.addr, &peer.name, error);
     }
 }
 
@@ -450,7 +347,7 @@ impl Links {
     /// one.
     fn send(
         &mut self,
-        server: QuicServer<'_>,
+        server: LinkServer<'_>,
         scope: TlsCacheScope,
         ask: &Ask,
         now: Instant,
@@ -458,7 +355,7 @@ impl Links {
         for index in 0..self.links.len() {
             let Some(link) = self.links[index]
                 .as_mut()
-                .filter(|link| link.scope == scope && link.reaches(server))
+                .filter(|link| link.peer.scope == scope && link.reaches(server))
             else {
                 continue;
             };
@@ -486,7 +383,7 @@ impl Links {
                 *slot = None;
             }
         }
-        let mut link = Link::open(server, scope, ask.forwarder.trust_store(), now)?;
+        let mut link = Link::open(server, scope, ask, now)?;
         let stream = link.send(ask, server, now, &mut self.woken)?;
         let index = match self.links.iter().position(Option::is_none) {
             Some(index) => index,
@@ -523,7 +420,21 @@ impl Links {
         }
     }
 
-    /// Stops waiting for the reply on `stream`, and asks the server to stop too.
+    /// Fails `link` if its server has sent nothing since `since`. A kept TLS connection that went
+    /// quiet may be dead, so its queries are asked again on a new one, as on the blocking path.
+    fn fail_if_silent(&mut self, link: usize, since: Instant) {
+        let Some(link) = self.links.get_mut(link).and_then(Option::as_mut) else {
+            return;
+        };
+        if matches!(&link.conn, Conn::Tls(tls) if !tls.heard_since(since)) {
+            let name = link.peer.protocol.name();
+            let error = ForwardError::Io(format!("No response on the {name} connection"));
+            link.fail(error, &mut self.woken);
+        }
+    }
+
+    /// Stops waiting for the reply on `stream`, and asks a QUIC server to stop too. A query sent
+    /// over TLS cannot be called back; its answer is dropped when it comes.
     fn leave(&mut self, link: usize, stream: u64, now: Instant) {
         let Some(link) = self.links.get_mut(link).and_then(Option::as_mut) else {
             return;
@@ -531,10 +442,10 @@ impl Links {
         if link.streams.remove(&stream).is_none() || link.failure.is_some() {
             return;
         }
-        let clock = link.clock(now);
-        link.client.conn_mut().set_now(clock);
-        link.client.cancel(stream);
-        link.flush(&mut self.woken);
+        if let Conn::Quic(quic) = &mut link.conn {
+            quic.cancel(stream, now);
+            link.flush(&mut self.woken);
+        }
     }
 
     /// Closes `link` after its server broke the protocol. Its other queries learn of it.
@@ -545,23 +456,21 @@ impl Links {
         if link.failure.is_some() {
             return;
         }
-        let clock = link.clock(now);
-        link.client.conn_mut().set_now(clock);
-        link.client.close(Close::Protocol);
-        link.flush(&mut self.woken);
-        let name = link.protocol.name();
+        link.close(Close::Protocol, now, &mut self.woken);
+        let name = link.peer.protocol.name();
         let error = ForwardError::Io(format!("{name} server sent an invalid response"));
         link.fail(error, &mut self.woken);
     }
 
-    /// The sockets of the links that have not failed, each `map` value the link's index tagged with
-    /// LINK. An idle link is polled too, so it hears its server close it.
+    /// The descriptors of the links that have not failed, each `map` value the link's index tagged
+    /// with LINK. An idle link is polled too, so it hears its server close it.
     pub(super) fn collect_pollfds(&self, fds: &mut Vec<libc::pollfd>, map: &mut Vec<usize>) {
         for (index, link) in self.links.iter().enumerate() {
             if let Some(link) = link.as_ref().filter(|link| link.failure.is_none()) {
+                let (fd, events) = link.polled();
                 fds.push(libc::pollfd {
-                    fd: link.sock.socket().as_raw_fd(),
-                    events: libc::POLLIN,
+                    fd,
+                    events,
                     revents: 0,
                 });
                 map.push(LINK | index);
@@ -569,7 +478,7 @@ impl Links {
         }
     }
 
-    /// Moves link `link` on after the poll found its socket ready.
+    /// Moves link `link` on after the poll found its descriptor ready.
     pub(super) fn drive(&mut self, link: usize, now: Instant) {
         if let Some(link) = self.links.get_mut(link).and_then(Option::as_mut) {
             link.drive(now, &mut self.woken);
@@ -597,56 +506,72 @@ impl Links {
         !self.woken.is_empty()
     }
 
-    /// Drops the links no query uses that the next one could not use either: failed, closed,
-    /// going away, or never up. Dropping one tells its server.
+    /// Drops the links no query uses that the next one could not use either: failed, closed, going
+    /// away, idle too long, or never up and not connecting. Dropping one tells its server.
     pub(super) fn sweep(&mut self) {
         for slot in &mut self.links {
-            if slot.as_ref().is_some_and(|link| {
-                link.streams.is_empty() && !(link.takes_queries() && link.is_up())
-            }) {
+            if slot
+                .as_ref()
+                .is_some_and(|link| link.streams.is_empty() && !link.worth_keeping())
+            {
                 *slot = None;
             }
         }
     }
 }
 
-/// A try over QUIC: the query rides a stream of a link other exchanges may share.
-pub(super) struct QuicTry {
+/// A try on a link other exchanges may share.
+pub(super) struct LinkTry {
     link: usize,
     /// None once the reply is taken or the try left.
     stream: Option<u64>,
     protocol: Protocol,
     /// The policy the try started under. It is asked again only under that one: a policy since
-    /// may check what no link does.
+    /// may check what no QUIC link does.
     scope: TlsCacheScope,
     /// The link was up when the query joined it. A connection kept idle may have died unnoticed,
     /// so when it fails the query is asked once more on a new one.
     reused: bool,
     retried: bool,
+    /// When the query went out.
+    sent: Instant,
+    /// When a try on a DoT link that was up already checks that the server has sent anything since
+    /// the query went out. TLS cannot ask a server whether it is there, so silence that long is
+    /// taken for a dead connection, as on the blocking path; QUIC checks on its server itself.
+    check_by: Option<Instant>,
 }
 
-impl QuicTry {
-    /// Elsewhere when the policy in force checks certificates for revocation.
+impl LinkTry {
+    /// Elsewhere when the try would go over QUIC and the policy in force checks certificates for
+    /// revocation.
     pub(super) fn start(
         upstream: &Upstream,
         ask: &Ask,
+        deadline: Instant,
         links: &mut Links,
         now: Instant,
     ) -> Result<Self, NotAsked> {
-        let server = QuicServer::of(upstream).ok_or(ForwardError::NoUpstream)?;
+        let server = LinkServer::of(upstream).ok_or(ForwardError::NoUpstream)?;
         let scope = tls_cache_scope(ask.forwarder.trust_store());
-        if scope.checks_revocation() {
+        if server.protocol != Protocol::Dot && scope.checks_revocation() {
             return Err(NotAsked::Elsewhere);
         }
         let sent = links.send(server, scope, ask, now)?;
-        Ok(QuicTry {
+        Ok(LinkTry {
             link: sent.link,
             stream: Some(sent.stream),
             protocol: server.protocol,
             scope,
             reused: sent.reused,
             retried: false,
+            sent: now,
+            check_by: check_by(server.protocol, sent.reused, deadline),
         })
+    }
+
+    /// When `advance` has something to do though the link stays quiet.
+    pub(super) fn wake_by(&self, deadline: Instant) -> Instant {
+        self.check_by.map_or(deadline, |at| at.min(deadline))
     }
 
     /// Moves the try on after its link was driven or its time ran out. Some once it is over.
@@ -658,6 +583,10 @@ impl QuicTry {
         links: &mut Links,
         now: Instant,
     ) -> Option<Result<Message, ForwardError>> {
+        if self.check_by.is_some_and(|at| at <= now) {
+            self.check_by = None;
+            links.fail_if_silent(self.link, self.sent);
+        }
         let Some(taken) = self.stream.and_then(|stream| links.take(self.link, stream)) else {
             if now < deadline {
                 return None;
@@ -669,7 +598,7 @@ impl QuicTry {
         self.stream = None;
         let (error, again) = match taken {
             Ok(Reply::Dns(message)) => {
-                let answer = read_answer(&message, &ask.request);
+                let answer = read_answer(&message, &ask.request, self.protocol);
                 if answer.is_err() {
                     links.reject(self.link, now);
                 }
@@ -699,7 +628,7 @@ impl QuicTry {
             && !self.retried
             && now < deadline
             && tls_cache_scope(ask.forwarder.trust_store()) == self.scope;
-        let Some(server) = QuicServer::of(upstream).filter(|_| retry) else {
+        let Some(server) = LinkServer::of(upstream).filter(|_| retry) else {
             return Some(Err(error));
         };
         onetdns_core::debug!(event = "forward.conn_retry",
@@ -714,6 +643,8 @@ impl QuicTry {
                 self.link = sent.link;
                 self.stream = Some(sent.stream);
                 self.reused = sent.reused;
+                self.sent = now;
+                self.check_by = check_by(server.protocol, sent.reused, deadline);
                 None
             }
             Err(error) => Some(Err(error)),
@@ -726,4 +657,21 @@ impl QuicTry {
             links.leave(self.link, stream, now);
         }
     }
+}
+
+/// When a try that joined a link checks that the link still hears from its server: only over TLS,
+/// and only on a link that was up already, which may have died while kept.
+fn check_by(protocol: Protocol, reused: bool, deadline: Instant) -> Option<Instant> {
+    (protocol == Protocol::Dot && reused).then(|| bounded_first_try(deadline))
+}
+
+/// The answer in `body`: a DNS message that answers `request`, with the ID `protocol` sends.
+fn read_answer(
+    body: &[u8],
+    request: &Message,
+    protocol: Protocol,
+) -> Result<Message, ForwardError> {
+    let answer = Message::parse(body).map_err(|_| ForwardError::BadResponse)?;
+    validate_response(request, &answer, protocol.answer_id())?;
+    Ok(answer)
 }

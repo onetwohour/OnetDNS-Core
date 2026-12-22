@@ -7,12 +7,15 @@ use std::time::{Duration, Instant};
 use onetdns_core::tcp::DeadlineTcp;
 use onetdns_core::{BoundedMap, Uptime};
 use onetdns_proto::Message;
-use onetdns_tls::{
-    client_handshake, ClientConfig, KeyExchangePolicy, TlsConnection, TlsSession, TrustStore,
-};
+use onetdns_tls::{client_handshake, ClientConfig, TlsConnection, TlsSession, TrustStore};
 
+use crate::trust::{tls_cache_scope, RevocationCheck, TlsCacheScope};
 use crate::upstream::Endpoint;
 use crate::{validate_response, ForwardError};
+
+/// What kept connections and sessions are found by: where a connection goes and the policy it is
+/// made under.
+pub(crate) type Key = (Endpoint, String, TlsCacheScope);
 
 pub(crate) struct DotConn {
     tcp: DeadlineTcp,
@@ -38,18 +41,36 @@ impl DotConn {
             last_used: Uptime::now(),
         }
     }
+
+    /// The socket and the TLS state, for a caller that reads and writes them itself.
+    #[cfg(unix)]
+    pub(crate) fn into_parts(self) -> (std::net::TcpStream, TlsConnection) {
+        (self.tcp.into_inner(), self.tls)
+    }
 }
 
 thread_local! {
-    static POOL: RefCell<BoundedMap<(Endpoint, String, crate::trust::TlsCacheScope), DotConn>> =
+    static POOL: RefCell<BoundedMap<Key, DotConn>> =
         RefCell::new(BoundedMap::new(MAX_POOLED_CONNECTIONS));
     /// Recent sessions for resuming dropped connections with PSK-DHE.
-    static SESSIONS: RefCell<BoundedMap<(Endpoint, String, crate::trust::TlsCacheScope), TlsSession>> =
+    static SESSIONS: RefCell<BoundedMap<Key, TlsSession>> =
         RefCell::new(BoundedMap::new(MAX_CACHED_SESSIONS));
 }
 
 const MAX_POOLED_CONNECTIONS: usize = 256;
 const MAX_CACHED_SESSIONS: usize = 64;
+
+/// The session this thread kept for resuming a connection to `key`.
+pub(crate) fn kept_session(key: &Key) -> Option<TlsSession> {
+    SESSIONS.with(|sessions| sessions.borrow().peek(key).cloned())
+}
+
+/// Keeps the newest session `tls` received, for this thread's next connection to `key`.
+pub(crate) fn keep_session(key: &Key, tls: &mut TlsConnection) {
+    if let Some(session) = tls.take_sessions().pop() {
+        SESSIONS.with(|sessions| sessions.borrow_mut().put(key.clone(), session));
+    }
+}
 
 /// Tries a kept connection first with a short deadline, so a dead one does not use up the budget
 /// before moving to a new connection.
@@ -67,7 +88,7 @@ pub(crate) fn exchange(
         let key = (
             endpoint.clone(),
             server_name.to_string(),
-            crate::trust::tls_cache_scope(trust),
+            tls_cache_scope(trust),
         );
 
         let idle = { pool.borrow().peek(&key).map(|c| c.last_used.elapsed()) };
@@ -84,16 +105,8 @@ pub(crate) fn exchange(
         for attempt in 0..2 {
             let reused = { pool.borrow().contains_key(&key) };
             if !reused {
-                let session = SESSIONS.with(|sessions| sessions.borrow().peek(&key).cloned());
-                let key_exchange = key.2.key_exchange();
-                let c = connect(
-                    endpoint,
-                    server_name,
-                    deadline,
-                    trust,
-                    key_exchange,
-                    session,
-                )?;
+                let revocation = RevocationCheck::current();
+                let c = connect(&key, trust, &revocation, kept_session(&key), deadline)?;
                 pool.borrow_mut().put(key.clone(), c);
             }
             let rt_deadline = if reused && attempt == 0 {
@@ -101,18 +114,16 @@ pub(crate) fn exchange(
             } else {
                 deadline
             };
-            let (res, session) = {
+            let res = {
                 let mut p = pool.borrow_mut();
                 let conn = p.get_mut(&key).expect("Just inserted");
                 let r = roundtrip(conn, wire, wire_id, request, rt_deadline);
                 if r.is_ok() {
                     conn.last_used = Uptime::now();
                 }
-                (r, conn.tls.take_sessions().pop())
+                keep_session(&key, &mut conn.tls);
+                r
             };
-            if let Some(session) = session {
-                SESSIONS.with(|sessions| sessions.borrow_mut().put(key.clone(), session));
-            }
             match res {
                 Ok(resp) => return Ok(resp),
                 Err(e) => {
@@ -135,25 +146,25 @@ pub(crate) fn exchange(
     })
 }
 
-/// Calls the revocation hook right after the TLS handshake, before a query is sent; the other order
-/// would send the query to a server with a revoked certificate. A certificate the hook rejects is
-/// reported to the server with a fatal alert, as when TLS rejects it.
-fn connect(
-    endpoint: &Endpoint,
-    server_name: &str,
-    deadline: Instant,
+/// Runs `revocation` right after the TLS handshake, before a query is sent; the other order would
+/// send the query to a server with a revoked certificate. A certificate it rejects is reported to
+/// the server with a fatal alert, as when TLS rejects it.
+pub(crate) fn connect(
+    key: &Key,
     trust: &TrustStore,
-    key_exchange: KeyExchangePolicy,
+    revocation: &RevocationCheck,
     session: Option<TlsSession>,
+    deadline: Instant,
 ) -> Result<DotConn, ForwardError> {
+    let (endpoint, server_name, scope) = key;
     let mut tcp = crate::connect::connect_stream(endpoint, deadline)?;
     let cfg = ClientConfig {
-        server_name: server_name.to_string(),
+        server_name: server_name.clone(),
         verify_name: true,
         roots: Some(trust.clone()),
         alpn: vec![b"dot".to_vec()],
         session,
-        key_exchange,
+        key_exchange: scope.key_exchange(),
         ..Default::default()
     };
     let mut tls = client_handshake(&mut tcp, &cfg).map_err(|e| {
@@ -161,7 +172,8 @@ fn connect(
         ForwardError::Io(format!("DoT handshake failed: {e}"))
     })?;
     if !tls.is_resumed() {
-        crate::trust::check_revocation(tls.verified_chain(), server_name)
+        revocation
+            .run(tls.verified_chain(), server_name)
             .inspect_err(|_| tls.reject_peer_certificate(&mut tcp))?;
     }
     Ok(DotConn::new(tcp, tls))
@@ -208,31 +220,30 @@ fn read_n(conn: &mut DotConn, n: usize, deadline: Instant) -> Result<Vec<u8>, Fo
 
 /// Keeps the detailed reason inside: if which check failed showed in the response, a peer could use
 /// it as an oracle.
-fn tls_io(_e: onetdns_tls::TlsError) -> ForwardError {
+pub(crate) fn tls_io(_e: onetdns_tls::TlsError) -> ForwardError {
     ForwardError::Io("I/O error on the DoT TLS connection".into())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
     use std::sync::Arc;
-    use std::thread;
 
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use onetdns_proto::{Name, RData, Record, RecordType};
-    use onetdns_tls::ServerResumption;
-    use onetdns_tls::{server_handshake, signer_from_pkcs8_der, ServerConfig as TlsServerConfig};
+    use onetdns_proto::{Name, RData, RecordType};
+    use onetdns_tls::KeyExchangePolicy;
 
     use crate::forwarder::Forwarder;
     use crate::socks5::test_proxy::{self, Mode, Request};
+    use crate::testing::dot::{dot_upstream, Script};
     use crate::upstream::Upstream;
     use crate::Socks5Proxy;
 
     fn dot_server(ip: Ipv4Addr) -> (SocketAddr, Arc<TrustStore>) {
-        let (addr, trust, _accepts, _signatures) = dot_server_ex(ip);
-        (addr, trust)
+        let upstream = dot_upstream(ip, Script::Each);
+        (upstream.addr, upstream.trust)
     }
 
     /// Counts connections and full-handshake signatures.
@@ -244,82 +255,13 @@ mod tests {
         Arc<AtomicUsize>,
         Arc<AtomicUsize>,
     ) {
-        let ck = rcgen::generate_simple_self_signed(vec!["dns.test".to_string()]).unwrap();
-        let cert_der = ck.cert.der().to_vec();
-        let key_der = ck.key_pair.serialize_der();
-        let trust = Arc::new(TrustStore::from_ders([cert_der.as_slice()]));
-        let (scheme, sign) = signer_from_pkcs8_der(&key_der).unwrap();
-        let signatures = Arc::new(AtomicUsize::new(0));
-        let signatures_for_signer = Arc::clone(&signatures);
-        let counted_sign = Arc::new(move |content: &[u8]| {
-            signatures_for_signer.fetch_add(1, Ordering::Relaxed);
-            sign(content)
-        });
-        let server_cfg = Arc::new(TlsServerConfig {
-            cert_chain: vec![cert_der],
-            sign_scheme: scheme,
-            sign: counted_sign,
-            alpn: vec![b"dot".to_vec()],
-            client_ca: None,
-            resumption: Some(ServerResumption::secure_default()),
-            key_exchange: Default::default(),
-        });
-
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let accepts = Arc::new(AtomicUsize::new(0));
-        let accepts_ret = accepts.clone();
-        thread::spawn(move || {
-            for stream in listener.incoming() {
-                let Ok(mut s) = stream else { continue };
-                accepts.fetch_add(1, Ordering::Relaxed);
-                let cfg = server_cfg.clone();
-                thread::spawn(move || {
-                    let Ok(mut conn) = server_handshake(&mut s, &cfg) else {
-                        return;
-                    };
-                    let mut buf: Vec<u8> = Vec::new();
-                    loop {
-                        if !fill(&mut conn, &mut s, &mut buf, 2) {
-                            return;
-                        }
-                        let len = u16::from_be_bytes([buf[0], buf[1]]) as usize;
-                        buf.drain(..2);
-                        if !fill(&mut conn, &mut s, &mut buf, len) {
-                            return;
-                        }
-                        let q: Vec<u8> = buf.drain(..len).collect();
-                        let Ok(req) = Message::parse(&q) else { return };
-                        let mut m = Message::default();
-                        m.header.id = req.header.id;
-                        m.header.response = true;
-                        m.header.recursion_available = true;
-                        m.questions = req.questions.clone();
-                        if let Some(qq) = req.questions.first() {
-                            m.answers
-                                .push(Record::new(qq.name.clone(), 60, RData::A(ip)));
-                        }
-                        let out = m.try_encode().unwrap();
-                        let mut framed = (out.len() as u16).to_be_bytes().to_vec();
-                        framed.extend_from_slice(&out);
-                        if conn.write_app(&mut s, &framed).is_err() {
-                            return;
-                        }
-                    }
-                });
-            }
-        });
-        (addr, trust, accepts_ret, signatures)
-    }
-
-    fn fill(conn: &mut TlsConnection, s: &mut TcpStream, buf: &mut Vec<u8>, n: usize) -> bool {
-        while buf.len() < n {
-            match conn.read_app(s) {
-                Ok(c) if !c.is_empty() => buf.extend_from_slice(&c),
-                _ => return false,
-            }
-        }
-        true
+        let upstream = dot_upstream(ip, Script::Each);
+        (
+            upstream.addr,
+            upstream.trust,
+            upstream.accepts,
+            upstream.signatures,
+        )
     }
 
     fn q(id: u16, name: &str) -> Message {
