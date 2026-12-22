@@ -42,11 +42,6 @@ impl Drop for Alive {
 }
 
 #[cfg(unix)]
-/// Cap on queued fallback jobs. When full, the reactor thread resolves the query itself; an
-/// unbounded channel would let jobs pile up while the fallback worker is slow.
-pub(crate) const MAX_FALLBACK_QUEUE: usize = 256;
-
-#[cfg(unix)]
 pub(crate) struct LaneState {
     /// Tells this lane's poll entries from those of a lane it replaced between collecting and
     /// pumping, whose slots this lane does not have.
@@ -100,8 +95,9 @@ enum Settled {
 /// Finishes on the normal chain what the lane could not; otherwise that query alone would get no
 /// answer.
 struct LaneFallback {
-    /// Bounded; submission fails when full.
-    jobs: std::sync::mpsc::SyncSender<(u64, Message, ClientInfo<'static>)>,
+    /// Holds no more jobs than the lane keeps clients waiting, since each job's client waits in
+    /// `clients` until its answer comes back.
+    jobs: std::sync::mpsc::Sender<(u64, Message, ClientInfo<'static>)>,
     /// Failures keep their kind. Collapsing them to None would report permanent failures as
     /// transport failures, and the client would get the wrong reason.
     done: LaneFallbackResults,
@@ -119,9 +115,7 @@ impl LaneFallback {
     /// Without a bell or a thread, `jobs` is closed from the start, and the receive loop resolves
     /// those queries itself.
     fn new(chain: Arc<dyn Resolver>) -> Self {
-        let (jobs, rx) = std::sync::mpsc::sync_channel::<(u64, Message, ClientInfo<'static>)>(
-            MAX_FALLBACK_QUEUE,
-        );
+        let (jobs, rx) = std::sync::mpsc::channel::<(u64, Message, ClientInfo<'static>)>();
         let done = LaneFallbackResults::default();
         let sink = done.clone();
         let started = onetdns_core::poll::Bell::new()
@@ -525,7 +519,7 @@ impl NativeServer {
                     continue;
                 }
                 Settled::Retry => {
-                    match st.fallback.jobs.try_send((token, req.clone(), cl.client)) {
+                    match st.fallback.jobs.send((token, req.clone(), cl.client)) {
                         Ok(()) => {
                             st.clients.insert(token, cl);
                             continue;
@@ -634,7 +628,7 @@ impl NativeServer {
 }
 
 #[cfg(unix)]
-/// With the fallback path blocked, the reactor resolves queries itself and the receive loop stalls
+/// Without the fallback thread, the reactor resolves queries itself and the receive loop stalls
 /// meanwhile. Called per query, so only powers of two are logged.
 fn reactor_fallback_unavailable() {
     static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

@@ -845,6 +845,111 @@ fn reactor_lane_retry_is_resolved_by_the_sync_chain_not_servfail() {
 }
 
 #[test]
+/// A retry waits for the fallback thread however many wait before it. Their clients count against
+/// the lane's share, and a query resolved on the receive loop holds up every other query of the
+/// socket.
+fn a_retry_waits_for_the_fallback_thread_however_many_queue() {
+    use crate::native::lane::{LaneState, LANE};
+    use onetdns_runtime::ReactorDisposition;
+
+    /// Holds the fallback thread until opened, and counts the queries resolved on the receive loop.
+    struct Gate {
+        receive_loop: std::thread::ThreadId,
+        inline: AtomicUsize,
+        open: std::sync::Mutex<bool>,
+        opened: std::sync::Condvar,
+    }
+    impl Resolver for Gate {
+        fn resolve(&self, request: &Message) -> Option<Message> {
+            if std::thread::current().id() == self.receive_loop {
+                self.inline.fetch_add(1, Ordering::Relaxed);
+            } else {
+                let open = self.open.lock().unwrap();
+                drop(self.opened.wait_while(open, |open| !*open).unwrap());
+            }
+            FixedAnswer.resolve(request)
+        }
+    }
+
+    let gate = Arc::new(Gate {
+        receive_loop: std::thread::current().id(),
+        inline: AtomicUsize::new(0),
+        open: std::sync::Mutex::new(false),
+        opened: std::sync::Condvar::new(),
+    });
+    let layer = crate::cache::CacheLayer::new(gate.clone(), 64, 1, 0, 86_400, 0, 86_400);
+    let cache = layer.handle();
+    let recursor = Arc::new(
+        onetdns_recurse::Recursor::new(
+            vec![spawn_truncating_authority()],
+            Duration::from_millis(500),
+        )
+        .with_server_acl(vec![], vec!["127.0.0.0/8".parse().unwrap()]),
+    );
+    let server = NativeServer::new(
+        shared_filter(SnapshotCell::from_pointee(BlockEngine::empty(
+            BlockResponse::NxDomain,
+        ))),
+        Arc::new(IpAcl::allow_all()),
+        vec![],
+        Arc::new(layer),
+        60,
+    )
+    .with_reactor_lane(recursor, cache);
+    let drive = |out: &mut Vec<(SocketAddr, Vec<u8>)>| {
+        let (mut fds, mut map) = (Vec::new(), Vec::new());
+        server.reactor_collect(&mut fds, &mut map);
+        // SAFETY: `fds` outlives the call and holds the number of entries passed.
+        unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, 100) };
+        let now = Instant::now();
+        server.reactor_pump(&fds, 0, &map, now, out);
+        server.reactor_tick(now, out);
+    };
+
+    let retries: u16 = 512;
+    let mut out = Vec::new();
+    let mut w = onetdns_proto::Writer::with_limit(1232);
+    for id in 0..retries {
+        let name = ApName::from_str(&format!("tcqueue{id}.")).unwrap();
+        let packet = Message::query(id, name, ApRt::A).try_encode().unwrap();
+        assert_eq!(
+            server.reactor_submit(&packet, &ctx(), &mut w, Instant::now()),
+            ReactorDisposition::Submitted
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while LANE.with(|slot| slot.borrow().as_ref().map_or(0, LaneState::live)) > 0 {
+            assert!(
+                Instant::now() < deadline,
+                "레인이 질의 {id}를 넘기지 않았다"
+            );
+            drive(&mut out);
+        }
+    }
+    let waiting = LANE.with(|slot| slot.borrow().as_ref().map_or(0, |st| st.clients.len()));
+    let inline = gate.inline.load(Ordering::Relaxed);
+    *gate.open.lock().unwrap() = true;
+    gate.opened.notify_all();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while out.len() < usize::from(retries) && Instant::now() < deadline {
+        drive(&mut out);
+    }
+    assert_eq!(
+        inline, 0,
+        "fallback 스레드가 살아 있는데 수신 루프가 질의를 직접 풀었다"
+    );
+    assert_eq!(
+        waiting,
+        usize::from(retries),
+        "넘긴 질의가 모두 fallback 스레드를 기다려야 한다"
+    );
+    assert_eq!(
+        out.len(),
+        usize::from(retries),
+        "넘긴 질의마다 답이 나가야 한다"
+    );
+}
+
+#[test]
 /// The fallback thread rings the lane's bell, so a loop that waits without a deadline still wakes
 /// for its answer; and a lane with nothing left gives the loop nothing to wait for, or a shutdown
 /// would wait out its whole drain budget.
