@@ -46,7 +46,9 @@ pub enum SubmitOutcome {
 }
 
 pub struct ReactorConfig {
-    pub inflight_max: usize,
+    /// Upstream sockets the reactor may hold at once. Its slots are as many as fit, each slot
+    /// waiting on at most `MAX_EXCHANGES_PER_QUERY` exchanges of a socket each.
+    pub sockets: usize,
 
     /// Total deadline of one resolution, shared with its children.
     pub session_budget: Duration,
@@ -58,7 +60,7 @@ pub struct ReactorConfig {
 impl Default for ReactorConfig {
     fn default() -> Self {
         Self {
-            inflight_max: 32,
+            sockets: onetdns_core::udp::upstream_socket_limit(),
             session_budget: Duration::from_secs(5),
             singleflight: true,
         }
@@ -190,13 +192,20 @@ impl Reactor {
         self.slots.len() - self.free.len()
     }
 
+    /// New resolutions take at most half the slots, so the children they wait on find the rest.
     pub fn has_capacity(&self) -> bool {
-        self.live() < self.cfg.inflight_max
+        self.live() < self.slot_max() / 2
     }
 
-    /// Slot limit including children: twice the client limit.
+    /// For a caller whose share of sockets changes; resolutions already over it run to the end.
+    pub fn set_sockets(&mut self, sockets: usize) {
+        self.cfg.sockets = sockets;
+    }
+
+    /// Slots for resolutions and their children together. Never fewer than a resolution and one
+    /// child, so a share too small for that still resolves one query at a time.
     fn slot_max(&self) -> usize {
-        self.cfg.inflight_max.saturating_mul(2)
+        (self.cfg.sockets / crate::exchange::MAX_EXCHANGES_PER_QUERY).max(2)
     }
 
     /// Checked against `slot_max`, not the client limit. With one shared limit, parents fill every

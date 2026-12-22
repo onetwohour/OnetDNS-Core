@@ -166,6 +166,80 @@ fn reactor_refuses_checking_disabled_only_when_cd_is_honored() {
     assert_eq!(guarded.live(), 0, "거절된 제출은 세션을 만들지 않는다");
 }
 
+#[test]
+fn new_resolutions_take_half_the_slots_their_sockets_allow() {
+    let root = spawn_mock_authority();
+    let recursor = Recursor::new(vec![root], Duration::from_millis(200))
+        .with_server_acl(vec![], vec!["127.0.0.0/8".parse().unwrap()]);
+    let mut reactor = Reactor::new(ReactorConfig {
+        sockets: 8,
+        ..ReactorConfig::default()
+    });
+    let submit = |reactor: &mut Reactor, token, name: &str| {
+        reactor.submit(
+            &recursor,
+            Name::from_str(name).unwrap(),
+            RecordType::A,
+            token,
+            Instant::now(),
+            false,
+        )
+    };
+
+    assert_eq!(reactor.slot_max(), 4, "슬롯 하나가 교환을 둘까지 건다");
+    assert!(matches!(
+        submit(&mut reactor, 1, "a.example."),
+        SubmitOutcome::Accepted
+    ));
+    assert!(matches!(
+        submit(&mut reactor, 2, "b.example."),
+        SubmitOutcome::Accepted
+    ));
+    assert!(
+        matches!(
+            submit(&mut reactor, 3, "c.example."),
+            SubmitOutcome::Rejected
+        ),
+        "나머지 슬롯은 자식 몫이다"
+    );
+
+    reactor.set_sockets(12);
+    assert!(
+        matches!(
+            submit(&mut reactor, 4, "d.example."),
+            SubmitOutcome::Accepted
+        ),
+        "몫이 늘면 바로 더 받는다"
+    );
+}
+
+#[test]
+fn a_share_below_one_resolution_still_takes_one_at_a_time() {
+    let root = spawn_mock_authority();
+    let recursor = Recursor::new(vec![root], Duration::from_millis(200))
+        .with_server_acl(vec![], vec!["127.0.0.0/8".parse().unwrap()]);
+    let mut reactor = Reactor::new(ReactorConfig {
+        sockets: 1,
+        ..ReactorConfig::default()
+    });
+    let mut submit = |token, name: &str| {
+        reactor.submit(
+            &recursor,
+            Name::from_str(name).unwrap(),
+            RecordType::A,
+            token,
+            Instant::now(),
+            false,
+        )
+    };
+
+    assert!(matches!(submit(1, "a.example."), SubmitOutcome::Accepted));
+    assert!(
+        matches!(submit(2, "b.example."), SubmitOutcome::Rejected),
+        "남은 슬롯은 그 해석의 자식 몫이다"
+    );
+}
+
 fn spawn_mock_authority_injecting_extras() -> SocketAddr {
     let sock = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).expect("mock bind");
     let addr = sock.local_addr().unwrap();
@@ -641,7 +715,7 @@ fn reactor_bounds_glueless_ns_chain_depth() {
         "글루 없는 NS 연쇄에서 살아 있는 슬롯이 {peak}개까지 늘었다. 깊이 예산이 없다"
     );
     assert!(
-        peak <= ReactorConfig::default().inflight_max * 2,
+        peak <= reactor.slot_max(),
         "슬롯 총합이 자식 몫까지 합한 상한을 넘었다: {peak}"
     );
 }

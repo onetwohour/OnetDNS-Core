@@ -322,6 +322,12 @@ pub fn descriptor_limit() -> usize {
     })
 }
 
+/// Upstream sockets the process may hold at once: a quarter of the descriptor limit, leaving the
+/// rest to client connections, listeners and files.
+pub fn upstream_socket_limit() -> usize {
+    descriptor_limit() / 4
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

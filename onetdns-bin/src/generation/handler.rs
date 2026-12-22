@@ -211,7 +211,7 @@ pub(super) fn build_native_server(
     if let Some(ch) = cache_slot.lock_recover().clone() {
         let resolver =
             native::LaneResolver::of(cfg.backend, lane_recursor, forward_slot.forwarder());
-        native_server = native_server.with_reactor_lane_runtime(resolver, ch, 32);
+        native_server = native_server.with_reactor_lane_runtime(resolver, ch);
     }
     let native_server = Arc::new(native_server);
     let hot_state = NativeHotState {

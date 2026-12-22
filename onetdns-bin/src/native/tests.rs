@@ -196,7 +196,7 @@ fn parity_server_with(
         60,
     );
     if with_lane {
-        server.with_reactor_lane_runtime(Some(lane), cache, 32)
+        server.with_reactor_lane_runtime(Some(lane), cache)
     } else {
         server
     }

@@ -22,7 +22,7 @@ use onetdns_runtime::{Handler, RequestCtx, Transmit, WireDisposition as Wire};
 #[cfg(unix)]
 use crate::native::ddr_owner;
 #[cfg(unix)]
-use crate::native::lane::{reactor_response_edns, LaneClient, LaneState, LANE, MAX_LANE_PENDING};
+use crate::native::lane::{reactor_response_edns, LaneClient, LaneState, LANE};
 use crate::native::observe::note_dropped;
 use crate::native::observe::FilterRuleLabel;
 use crate::native::observe::Tap;
@@ -130,14 +130,12 @@ impl Handler for NativeServer {
 
     #[cfg(unix)]
     fn reactor_has_capacity(&self) -> bool {
-        let Some(lane) = &self.reactor_lane else {
-            return false;
-        };
-        LANE.with(|slot| {
-            slot.borrow()
-                .as_ref()
-                .is_none_or(|st| st.live() < lane.inflight)
-        })
+        self.reactor_lane.is_some()
+            && LANE.with(|slot| {
+                slot.borrow_mut()
+                    .as_mut()
+                    .is_none_or(LaneState::has_capacity)
+            })
     }
 
     #[cfg(unix)]
@@ -316,15 +314,6 @@ impl Handler for NativeServer {
                 .is_some_and(|state| !Arc::ptr_eq(&state.runtime, &runtime))
             {
                 *st = None;
-            }
-            // Past the waiting-client cap, queries go to the synchronous path. Checked before
-            // submitting, so neither slots nor followers grow, and a flood on one name cannot grow
-            // this map without bound.
-            if st
-                .as_ref()
-                .is_some_and(|state| state.clients.len() >= MAX_LANE_PENDING)
-            {
-                return R::Fallback;
             }
             // Last before the lane takes the query: every path above hands it to the synchronous
             // path, which checks the limits itself. Before the lane is built, so a throttled

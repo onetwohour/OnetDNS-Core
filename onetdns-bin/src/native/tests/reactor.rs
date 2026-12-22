@@ -23,7 +23,7 @@ fn reactor_lane_defers_dropped_clients_to_sync_path() {
         backend,
         60,
     )
-    .with_reactor_lane(recursor, cache, 32);
+    .with_reactor_lane(recursor, cache);
     let packet = Message::query(0x7, ApName::from_str("ok.example").unwrap(), ApRt::A)
         .try_encode()
         .unwrap();
@@ -36,76 +36,9 @@ fn reactor_lane_defers_dropped_clients_to_sync_path() {
 }
 
 #[test]
-fn reactor_lane_caps_pending_clients() {
-    use onetdns_runtime::ReactorDisposition;
-
-    // The thread-local lane may hold leftovers from an earlier test.
-    crate::native::lane::LANE.with(|slot| *slot.borrow_mut() = None);
-
-    let (backend, cache) = lane_backend_and_cache();
-    let recursor = Arc::new(
-        onetdns_recurse::Recursor::new(
-            vec!["127.0.0.1:5399".parse().unwrap()],
-            std::time::Duration::from_millis(50),
-        )
-        .with_server_acl(vec![], vec!["127.0.0.0/8".parse().unwrap()]),
-    );
-    let limiter = Arc::new(CountingLimiter(AtomicUsize::new(0)));
-    let server = NativeServer::new(
-        shared_filter(SnapshotCell::from_pointee(onetdns_filter::build_from_str(
-            "",
-            "",
-            BlockResponse::NxDomain,
-        ))),
-        Arc::new(IpAcl::allow_all()),
-        vec![limiter.clone()],
-        backend,
-        60,
-    )
-    .with_reactor_lane(recursor, cache, 32);
-
-    let packet = Message::query(0x7, ApName::from_str("slow.example").unwrap(), ApRt::A)
-        .try_encode()
-        .unwrap();
-    let submit = || {
-        let mut out = onetdns_proto::Writer::with_limit(1232);
-        server.reactor_submit(&packet, &ctx(), &mut out, std::time::Instant::now())
-    };
-
-    // Repeated submits of one name take one slot, and the rest become singleflight followers that
-    // pile up in the pending map while nothing pumps. The lane accepts them up to the cap.
-    for _ in 0..crate::native::lane::MAX_LANE_PENDING {
-        assert_eq!(submit(), ReactorDisposition::Submitted);
-    }
-    crate::native::lane::LANE.with(|slot| {
-        assert_eq!(
-            slot.borrow().as_ref().unwrap().clients.len(),
-            crate::native::lane::MAX_LANE_PENDING,
-            "대기 맵은 상한까지 찬다"
-        );
-    });
-
-    assert_eq!(submit(), ReactorDisposition::Fallback);
-    crate::native::lane::LANE.with(|slot| {
-        assert_eq!(
-            slot.borrow().as_ref().unwrap().clients.len(),
-            crate::native::lane::MAX_LANE_PENDING,
-            "넘친 질의는 대기 맵을 늘리지 않는다"
-        );
-    });
-    assert_eq!(
-        limiter.0.load(Ordering::Relaxed),
-        crate::native::lane::MAX_LANE_PENDING,
-        "넘친 질의는 동기 경로가 과금하므로 레인에서 토큰을 쓰지 않아야 한다"
-    );
-
-    // Leaving 1024 behind would block the lane in later tests.
-    crate::native::lane::LANE.with(|slot| *slot.borrow_mut() = None);
-}
-
-#[test]
-/// The lane keeps on one thread only exchanges it can drive: recursion, and forwarding in plain DNS
-/// or over QUIC. Split resolution picks its resolver by name, which the lane does not.
+/// The lane keeps on one thread only exchanges it can drive: recursion, and forwarding straight to
+/// upstreams in plain DNS, over TLS or over QUIC. Split resolution picks its resolver by name,
+/// which the lane does not.
 fn the_lane_takes_a_resolver_only_where_it_can_drive_it() {
     use onetdns_config::BackendKind;
     use onetdns_forward::Upstream;
@@ -123,6 +56,14 @@ fn the_lane_takes_a_resolver_only_where_it_can_drive_it() {
         vec![
             Upstream::udp(local(5399)),
             Upstream::dot(local(853), "dns.test"),
+            Upstream::doh(local(443), "dns.test", "/dns-query"),
+        ],
+        Duration::from_secs(1),
+    ));
+    let dnscrypt = Arc::new(Forwarder::with_upstreams(
+        vec![
+            Upstream::udp(local(5399)),
+            Upstream::dnscrypt(local(5443), "2.dnscrypt-cert.dns.test", [0; 32], None),
         ],
         Duration::from_secs(1),
     ));
@@ -141,12 +82,16 @@ fn the_lane_takes_a_resolver_only_where_it_can_drive_it() {
         of(BackendKind::Forward, &quic),
         Some(LaneResolver::Forward(forwarder)) if Arc::ptr_eq(&forwarder, &quic)
     ));
+    assert!(matches!(
+        of(BackendKind::Forward, &over_tcp),
+        Some(LaneResolver::Forward(forwarder)) if Arc::ptr_eq(&forwarder, &over_tcp)
+    ));
     assert!(
-        of(BackendKind::Forward, &over_tcp).is_none(),
-        "TCP 위 TLS 업스트림이 섞인 포워더는 레인이 몰 수 없다"
+        of(BackendKind::Forward, &dnscrypt).is_none(),
+        "DNSCrypt 업스트림이 섞인 포워더는 레인이 몰 수 없다"
     );
     assert!(matches!(
-        of(BackendKind::Recurse, &over_tcp),
+        of(BackendKind::Recurse, &dnscrypt),
         Some(LaneResolver::Recurse(_))
     ));
     assert!(of(BackendKind::Split, &plain).is_none());
@@ -174,7 +119,7 @@ fn reactor_lane_defers_closed_gate_and_ns_rpz_to_sync_path() {
             backend,
             60,
         )
-        .with_reactor_lane(recursor, cache, 32)
+        .with_reactor_lane(recursor, cache)
     };
     let plain = || onetdns_filter::build_from_str("", "", BlockResponse::NxDomain);
     let packet = Message::query(0x7, ApName::from_str("ok.example").unwrap(), ApRt::A)
@@ -235,7 +180,7 @@ fn chain_only_names_skip_the_reactor_lane_and_other_names_keep_it() {
         backend,
         60,
     )
-    .with_reactor_lane(recursor, cache, 32);
+    .with_reactor_lane(recursor, cache);
     update_features(&server, |features| {
         features.lease_names = Some(lan_lease_scope());
         features.ipset_names = Some(video_names());
@@ -287,7 +232,7 @@ fn ddr_only_preempts_its_owner_in_the_reactor_lane() {
         backend,
         60,
     )
-    .with_reactor_lane(recursor, cache, 32);
+    .with_reactor_lane(recursor, cache);
     update_features(&server, |features| features.ddr_enabled = true);
 
     let submit = |name: &str| {
@@ -324,7 +269,7 @@ fn the_reactor_lane_leaves_a_query_with_an_option_but_padding_to_the_normal_path
         backend,
         60,
     )
-    .with_reactor_lane(recursor, cache, 32);
+    .with_reactor_lane(recursor, cache);
     let with_option = |name: &str, code: u16, data: Vec<u8>| {
         let mut query = q(name);
         let mut edns = Edns::default();
@@ -400,7 +345,7 @@ fn reactor_submit_charges_rate_limit_once_across_fallback() {
             backend,
             60,
         )
-        .with_reactor_lane(recursor, cache, 32)
+        .with_reactor_lane(recursor, cache)
     };
 
     let mut parts = onetdns_filter::EngineParts::default();
@@ -778,7 +723,7 @@ fn probe_lane_retry_fallback_head_of_line_delay() {
         Arc::new(layer),
         60,
     )
-    .with_reactor_lane(recursor, cache, 32);
+    .with_reactor_lane(recursor, cache);
 
     let names = ["tc0.", "ok1.", "ok2.", "ok3.", "ok4."];
     let start = std::time::Instant::now();
@@ -856,7 +801,7 @@ fn reactor_lane_retry_is_resolved_by_the_sync_chain_not_servfail() {
         backend,
         60,
     )
-    .with_reactor_lane(recursor, cache, 32);
+    .with_reactor_lane(recursor, cache);
 
     let packet = Message::query(0x21, ApName::from_str("tcexample.").unwrap(), ApRt::A)
         .try_encode()
@@ -921,7 +866,7 @@ fn a_fallback_answer_wakes_a_poll_without_a_deadline() {
         backend,
         60,
     )
-    .with_reactor_lane(recursor, cache, 32);
+    .with_reactor_lane(recursor, cache);
 
     let packet = Message::query(0x22, ApName::from_str("tcwake.").unwrap(), ApRt::A)
         .try_encode()
@@ -1039,7 +984,7 @@ fn reactor_lane_fallback_failure_keeps_its_reason() {
         Arc::new(layer),
         60,
     )
-    .with_reactor_lane(recursor, cache, 32);
+    .with_reactor_lane(recursor, cache);
 
     let mut request = Message::query(0x22, ApName::from_str("tcfail.").unwrap(), ApRt::A);
     request
@@ -1104,7 +1049,7 @@ fn reactor_lane_answer_does_not_land_in_a_cache_cleared_after_submit() {
         backend,
         60,
     )
-    .with_reactor_lane(recursor, cache.clone(), 32);
+    .with_reactor_lane(recursor, cache.clone());
 
     let resolve = |name: &str, clear_after_submit: bool| {
         let request = Message::query(0x31, ApName::from_str(name).unwrap(), ApRt::A);
@@ -1182,7 +1127,7 @@ fn reactor_lane_answer_carries_the_generation_it_was_submitted_under() {
         crate::cache::wire::WireEntryFactory::new(0, 86_400),
         cache.clone(),
     )))
-    .with_reactor_lane(recursor, cache, 32);
+    .with_reactor_lane(recursor, cache);
 
     let resolve = |name: &str, reload_after_submit: fn(&NativeServer)| {
         let packet = Message::query(0x32, ApName::from_str(name).unwrap(), ApRt::A)
@@ -1281,7 +1226,7 @@ fn reactor_lane_applies_cname_uncloaking_to_resolved_answers() {
         backend,
         60,
     )
-    .with_reactor_lane(recursor, cache, 32);
+    .with_reactor_lane(recursor, cache);
 
     let packet = Message::query(
         0x11,
@@ -1347,7 +1292,7 @@ fn reactor_lane_answers_nothing_when_a_cname_target_has_noresponse() {
         backend,
         60,
     )
-    .with_reactor_lane(recursor, cache, 32)
+    .with_reactor_lane(recursor, cache)
     .with_recorder(Some(recorder));
 
     let packet = Message::query(

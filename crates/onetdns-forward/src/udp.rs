@@ -26,13 +26,13 @@ thread_local! {
 
 pub(crate) const UDP_SOCKET_POOL_SIZE: usize = 16;
 
-/// Sockets kept by every thread's pool together. Each is a file descriptor and the threads that
-/// exchange are many, so past the limit a socket serves one exchange and is closed.
+/// Sockets kept by every thread's pool together, at most `upstream_socket_limit`. Each is a file
+/// descriptor and the threads that exchange are many, so past the limit a socket serves one
+/// exchange and is closed.
 static UDP_SOCKETS_KEPT: AtomicUsize = AtomicUsize::new(0);
 
-/// A quarter of the descriptor limit, leaving the rest to listeners and connections.
 fn udp_sockets_kept_max() -> usize {
-    onetdns_core::udp::descriptor_limit() / 4
+    onetdns_core::udp::upstream_socket_limit()
 }
 
 /// Source port randomization is one leg of the cache poisoning defense. Reusing a socket

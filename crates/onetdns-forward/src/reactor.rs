@@ -180,6 +180,12 @@ impl ForwardReactor {
         self.exchanges.len() - self.free.len()
     }
 
+    /// Whether another query to `forwarder` fits in `sockets`: an exchange holds one for each
+    /// upstream it asks at once.
+    pub fn has_capacity(&self, forwarder: &Forwarder, sockets: usize) -> bool {
+        self.live().saturating_mul(forwarder.batch()) < sockets
+    }
+
     /// Asks `forwarder`'s upstreams for `request`, unless an identical query to the same forwarder
     /// is already in flight, which this one then joins.
     pub fn submit(

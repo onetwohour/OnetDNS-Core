@@ -929,8 +929,6 @@ impl<T: GatePresence> GatedSwap<T> {
 #[cfg_attr(not(unix), allow(dead_code))]
 /// For the lane that does not hold a thread while recursion waits.
 struct ReactorLaneShared {
-    inflight: usize,
-
     /// Finishes what the lane could not.
     chain: Arc<dyn Resolver>,
 }
@@ -1152,9 +1150,8 @@ impl NativeServer {
         self,
         recursor: Arc<Recursor>,
         cache: crate::cache::CacheHandle,
-        inflight: usize,
     ) -> Self {
-        self.with_reactor_lane_runtime(Some(LaneResolver::Recurse(recursor)), cache, inflight)
+        self.with_reactor_lane_runtime(Some(LaneResolver::Recurse(recursor)), cache)
     }
 
     /// Attaches the slot even to a generation the lane cannot resolve for, so the lane can be
@@ -1163,7 +1160,6 @@ impl NativeServer {
         mut self,
         resolver: Option<LaneResolver>,
         cache: crate::cache::CacheHandle,
-        inflight: usize,
     ) -> Self {
         let mut features = (*self.features.load()).clone();
         let factory = features
@@ -1177,7 +1173,6 @@ impl NativeServer {
         }));
         self.features.store(Arc::new(features));
         self.reactor_lane = Some(ReactorLaneShared {
-            inflight,
             chain: self.backend.clone(),
         });
         self

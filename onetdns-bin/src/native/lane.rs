@@ -19,11 +19,27 @@ use crate::native::{
 };
 
 #[cfg(unix)]
-/// Cap on waiting clients per lane. Each one holds the raw packet and the parsed query, so without
-/// a cap, queries piling up on a slow name would grow memory without bound. Slot leaders,
-/// followers, and fallback waits all live in this map, so this one number bounds all three. Past
-/// it, queries take the synchronous path.
-pub(crate) const MAX_LANE_PENDING: usize = 1024;
+/// Lanes alive. They split the upstream socket limit evenly.
+static LANES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(unix)]
+/// Counts its lane in `LANES` while the lane lives.
+struct Alive;
+
+#[cfg(unix)]
+impl Alive {
+    fn new() -> Self {
+        LANES.fetch_add(1, Ordering::Relaxed);
+        Self
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Alive {
+    fn drop(&mut self) {
+        LANES.fetch_sub(1, Ordering::Relaxed);
+    }
+}
 
 #[cfg(unix)]
 /// Cap on queued fallback jobs. When full, the reactor thread resolves the query itself; an
@@ -44,6 +60,7 @@ pub(crate) struct LaneState {
     fallback: LaneFallback,
     /// What ended since the lane last settled, kept so the buffer is reused.
     pub(crate) done: Vec<LaneCompletion>,
+    _alive: Alive,
 }
 
 #[cfg(unix)]
@@ -205,6 +222,7 @@ impl LaneState {
             next: 0,
             fallback: LaneFallback::new(chain),
             done: Vec::new(),
+            _alive: Alive::new(),
         })
     }
 
@@ -214,6 +232,25 @@ impl LaneState {
             Engine::Recurse { reactor, .. } => reactor.live(),
             Engine::Forward { reactor, .. } => reactor.live(),
         }
+    }
+
+    /// Whether the lane can take another query. The lanes alive split the upstream socket limit,
+    /// and each keeps within its part both the sockets its exchanges may hold and the clients it
+    /// keeps waiting, each of which holds about the memory the kernel spends on a socket. A lane
+    /// with no one waiting takes a query regardless, as a blocking worker would.
+    pub(crate) fn has_capacity(&mut self) -> bool {
+        let sockets =
+            onetdns_core::udp::upstream_socket_limit() / LANES.load(Ordering::Relaxed).max(1);
+        let room = match &mut self.engine {
+            Engine::Recurse { reactor, .. } => {
+                reactor.set_sockets(sockets);
+                reactor.has_capacity()
+            }
+            Engine::Forward {
+                forwarder, reactor, ..
+            } => reactor.has_capacity(forwarder, sockets),
+        };
+        self.clients.is_empty() || (room && self.clients.len() < sockets)
     }
 
     pub(crate) fn next_deadline_in(&self, now: std::time::Instant) -> Option<std::time::Duration> {
