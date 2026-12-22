@@ -13,10 +13,10 @@ use onetdns_core::log::sampled;
 use onetdns_core::poll::{AsSocket, Bell, Interest, PacedPoll};
 use onetdns_core::IpNet;
 
-mod install;
+mod disk;
 mod transfer;
 
-use install::Installer;
+use disk::Disk;
 use transfer::Transfer;
 
 const OP_RRQ: u16 = 1;
@@ -65,7 +65,8 @@ impl RootHandle {
         Ok(Self { dir })
     }
 
-    /// Does not follow symlinks, which could point outside the root.
+    /// Does not follow symlinks, which could point outside the root, and refuses a file larger than
+    /// a classic transfer carries.
     fn open_read(&self, name: &str) -> std::io::Result<File> {
         let name =
             safe_file_name(name).ok_or_else(|| std::io::Error::other("Unsafe TFTP file name"))?;
@@ -86,8 +87,12 @@ impl RootHandle {
             return Err(std::io::Error::last_os_error());
         }
         let file = unsafe { File::from_raw_fd(fd) };
-        if !file.metadata()?.is_file() {
+        let metadata = file.metadata()?;
+        if !metadata.is_file() {
             return Err(std::io::Error::other("TFTP target is not a regular file"));
+        }
+        if metadata.len() > MAX_READ {
+            return Err(std::io::Error::other("File size limit"));
         }
         Ok(file)
     }
@@ -421,10 +426,15 @@ struct Server {
     /// The listening address with port 0, so each transfer gets a port of its own.
     transfer_bind: SocketAddr,
     read_allow: Vec<IpNet>,
-    /// Present when uploads are allowed.
-    installer: Option<Installer>,
     write_allow: Vec<IpNet>,
     allow_overwrite: bool,
+    /// Opens and reads the files sent.
+    reads: Disk,
+    /// Creates, writes and puts in place the files received; present when uploads are allowed.
+    /// Apart from `reads`, so an upload held up by the disk holds up no boot.
+    uploads: Option<Disk>,
+    /// Wakes the server thread when a disk job is done.
+    bell: Bell,
     /// Transfers at once; more are refused as busy.
     limit: usize,
 }
@@ -441,14 +451,21 @@ impl Server {
         let root = Arc::new(RootHandle::open(root)?);
         let sock = onetdns_core::listen::udp(listen)?;
         sock.set_nonblocking(true)?;
+        let bell = Bell::new()?;
+        let reads = Disk::start("tftp-read", bell.addr())?;
+        let uploads = writable
+            .then(|| Disk::start("tftp-upload", bell.addr()))
+            .transpose()?;
         Ok(Server {
             root,
             transfer_bind: SocketAddr::new(sock.local_addr()?.ip(), 0),
             sock,
             read_allow,
-            installer: writable.then(Installer::start).transpose()?,
             write_allow,
             allow_overwrite,
+            reads,
+            uploads,
+            bell,
             limit: transfer_limit(),
         })
     }
@@ -458,7 +475,6 @@ impl Server {
         let mut poll = PacedPoll::default();
         // Holds a request, which RFC 2347 keeps within 512 bytes, and a DATA packet.
         let mut buf = [0u8; 4 + BLOCK];
-        let bell = self.installer.as_ref().map(Installer::bell);
         while !shutdown.load(Ordering::Relaxed) {
             let now = Instant::now();
             let wait = transfers
@@ -466,8 +482,8 @@ impl Server {
                 .filter_map(|transfer| transfer.due)
                 .map(|due| due.saturating_duration_since(now))
                 .fold(SHUTDOWN_POLL, Duration::min);
-            let sockets = std::iter::once(&self.sock)
-                .chain(bell.map(Bell::socket))
+            let sockets = [&self.sock, self.bell.socket()]
+                .into_iter()
                 .chain(transfers.iter().map(|transfer| &transfer.sock))
                 .map(|sock| (sock as &dyn AsSocket, Interest::Read));
             if let Err(error) = poll.wait(sockets, wait) {
@@ -476,26 +492,23 @@ impl Server {
                     onetdns_core::warn!(event = "tftp.wait_failed", count = count, %error, "Could not wait for TFTP packets; trying every socket instead");
                 }
             }
-            let mut index = 0;
-            if let Some(bell) = bell {
-                index += 1;
-                if poll.ready(index) {
-                    bell.drain();
-                }
+            if poll.ready(1) {
+                self.bell.drain();
             }
             let now = Instant::now();
+            let mut index = 1;
             transfers.retain_mut(|transfer| {
                 index += 1;
                 transfer.step(poll.ready(index), &mut buf, now)
             });
             if poll.ready(0) {
-                self.accept(&mut transfers, &mut buf, now);
+                self.accept(&mut transfers, &mut buf);
             }
         }
     }
 
     /// Takes one request and starts its transfer, unless it is refused.
-    fn accept<'s>(&'s self, transfers: &mut Vec<Transfer<'s>>, buf: &mut [u8], now: Instant) {
+    fn accept<'s>(&'s self, transfers: &mut Vec<Transfer<'s>>, buf: &mut [u8]) {
         let (len, client) = match self.sock.recv_from(buf) {
             Ok(received) => received,
             Err(error) => {
@@ -516,7 +529,7 @@ impl Server {
             let _ = self.sock.send_to(&error_packet(0, "Server busy"), client);
             return;
         }
-        if let Some(transfer) = self.start(op, name, client, now) {
+        if let Some(transfer) = self.start(op, name, client) {
             transfers.push(transfer);
         }
     }
@@ -551,15 +564,9 @@ impl Server {
         Some(request)
     }
 
-    /// Opens the transfer's socket and its file. A refusal goes out from that socket, as the first
-    /// packet of the transfer would have.
-    fn start(
-        &self,
-        op: Op,
-        name: String,
-        client: SocketAddr,
-        now: Instant,
-    ) -> Option<Transfer<'_>> {
+    /// Opens the transfer's socket, and hands opening its file to a disk thread. A refusal goes out
+    /// from that socket, as the first packet of the transfer would have.
+    fn start(&self, op: Op, name: String, client: SocketAddr) -> Option<Transfer<'_>> {
         let opened = onetdns_core::listen::udp(self.transfer_bind)
             .and_then(|sock| sock.set_nonblocking(true).map(|()| sock));
         let sock = match opened {
@@ -569,50 +576,21 @@ impl Server {
                 return None;
             }
         };
-        let refuse = |code, message| {
-            let _ = sock.send_to(&error_packet(code, message), client);
-            None
-        };
-        match (op, &self.installer) {
-            (Op::Read, _) => match self.root.open_read(&name).and_then(|file| {
-                let bytes = file.metadata()?.len();
-                if bytes > MAX_READ {
-                    return Err(std::io::Error::other("File size limit"));
-                }
-                Ok((file, bytes))
-            }) {
-                Ok((file, bytes)) => {
-                    onetdns_core::debug!(event = "tftp.sent", %client, file = %name, bytes, "Sent TFTP file");
-                    Transfer::send_file(sock, client, name, file, now)
-                }
-                Err(error) => {
-                    static READ_REJECTED: AtomicU64 = AtomicU64::new(0);
-                    if let Some(count) = sampled(&READ_REJECTED) {
-                        onetdns_core::warn!(event = "tftp.read_rejected", %client, file = %name, count = count, %error, "Could not serve the requested boot file; this device will fail to network boot");
-                    }
-                    refuse(1, "File not found")
-                }
-            },
+        let root = self.root.clone();
+        match (op, &self.uploads) {
+            (Op::Read, _) => Some(Transfer::send_file(sock, client, name, root, &self.reads)),
+            (Op::Write, Some(uploads)) => {
+                let overwrite = self.allow_overwrite;
+                let transfer = Transfer::receive_file(sock, client, name, root, overwrite, uploads);
+                Some(transfer)
+            }
             (Op::Write, None) => {
                 static WRITE_REJECTED: AtomicU64 = AtomicU64::new(0);
                 if let Some(count) = sampled(&WRITE_REJECTED) {
                     onetdns_core::warn!(event = "tftp.write_rejected", %client, file = %name, count = count, "Rejected a TFTP write request because tftp_writable is off");
                 }
-                refuse(2, "Write not permitted")
-            }
-            (Op::Write, Some(installer)) => {
-                match TempUpload::create(self.root.clone(), &name, self.allow_overwrite) {
-                    Ok(upload) => {
-                        Transfer::receive_file(sock, client, name, upload, installer, now)
-                    }
-                    Err(error) => {
-                        static RECEIVE_FAILED: AtomicU64 = AtomicU64::new(0);
-                        if let Some(count) = sampled(&RECEIVE_FAILED) {
-                            onetdns_core::warn!(event = "tftp.receive_failed", %client, file = %name, count = count, %error, "Failed to receive TFTP file");
-                        }
-                        refuse(2, "Access denied")
-                    }
-                }
+                let _ = sock.send_to(&error_packet(2, "Write not permitted"), client);
+                None
             }
         }
     }
@@ -669,8 +647,19 @@ mod tests {
     /// A server on a loopback port, stopped and joined on drop.
     struct Running {
         addr: SocketAddr,
+        server: Arc<Server>,
         stop: Arc<AtomicBool>,
         thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Running {
+        fn reads(&self) -> &Disk {
+            &self.server.reads
+        }
+
+        fn uploads(&self) -> &Disk {
+            self.server.uploads.as_ref().unwrap()
+        }
     }
 
     impl Drop for Running {
@@ -683,19 +672,21 @@ mod tests {
     }
 
     fn writable(server: &mut Server) {
-        server.installer = Some(Installer::start().unwrap());
+        server.uploads = Some(Disk::start("tftp-upload", server.bell.addr()).unwrap());
     }
 
     fn serve(root: &Path, configure: impl FnOnce(&mut Server)) -> Running {
         let listen = "127.0.0.1:0".parse().unwrap();
         let mut server = Server::open(root, listen, Vec::new(), false, Vec::new(), false).unwrap();
         configure(&mut server);
+        let server = Arc::new(server);
         let addr = server.sock.local_addr().unwrap();
         let stop = Arc::new(AtomicBool::new(false));
-        let running = stop.clone();
-        let thread = std::thread::spawn(move || server.run(&running));
+        let (serving, running) = (server.clone(), stop.clone());
+        let thread = std::thread::spawn(move || serving.run(&running));
         Running {
             addr,
+            server,
             stop,
             thread: Some(thread),
         }
@@ -757,8 +748,8 @@ mod tests {
     }
 
     #[test]
-    /// A late ACK brings the block again; a repeated ACK does not, or every later block would go
-    /// out twice.
+    /// A late ACK brings the block again, without waiting on the disk; a repeated ACK does not, or
+    /// every later block would go out twice.
     fn a_late_ack_brings_the_block_again_and_a_repeated_one_does_not() {
         let root = ScratchDir::new();
         std::fs::write(root.join("boot.bin"), vec![1u8; 3 * BLOCK]).unwrap();
@@ -769,11 +760,13 @@ mod tests {
             .unwrap();
         let (_, first, _, from) = receive(&client).unwrap();
         assert_eq!(first, 1);
+        let release = server.reads().hold();
         assert_eq!(
             header(&client),
             Some((OP_DATA, 1)),
-            "늦은 ACK 의 블록을 다시 보내지 않았다"
+            "디스크 스레드가 바쁜 동안 늦은 ACK 의 블록을 다시 보내지 않았다"
         );
+        drop(release);
         let ack = packet(OP_ACK, 1, b"");
         client.send_to(&ack, from).unwrap();
         client.send_to(&ack, from).unwrap();
@@ -782,6 +775,62 @@ mod tests {
             .set_read_timeout(Some(transfer::RETRANSMIT / 2))
             .unwrap();
         assert_eq!(header(&client), None, "되풀이한 ACK 에 블록을 또 보냈다");
+    }
+
+    /// Whether the kernel reads `file` from the page cache without waiting on the disk. glibc
+    /// answers apart from the code under test; elsewhere the code under test answers.
+    fn reads_without_waiting(file: &File) -> bool {
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        {
+            use std::os::fd::AsRawFd;
+            let mut byte = [0u8; 1];
+            let iov = libc::iovec {
+                iov_base: byte.as_mut_ptr().cast(),
+                iov_len: 1,
+            };
+            // SAFETY: the one iovec covers `byte`, which outlives the call.
+            unsafe { libc::preadv2(file.as_raw_fd(), &iov, 1, 0, libc::RWF_NOWAIT) == 1 }
+        }
+        #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+        transfer::read_cached(file, &mut [0; 1], 0).is_ok()
+    }
+
+    #[test]
+    /// A block the page cache holds goes out while the disk thread is busy, where the kernel can
+    /// read without waiting on the disk; elsewhere it waits for the disk thread.
+    fn a_cached_block_goes_out_while_the_disk_is_busy() {
+        let root = ScratchDir::new();
+        let path = root.join("boot.bin");
+        std::fs::write(&path, vec![5u8; BLOCK + 10]).unwrap();
+        let in_place = reads_without_waiting(&File::open(&path).unwrap());
+        let server = serve(&root, |_| {});
+        let client = peer();
+        client
+            .send_to(&request(OP_RRQ, "boot.bin"), server.addr)
+            .unwrap();
+        let (_, _, _, from) = receive(&client).unwrap();
+        let release = server.reads().hold();
+        client.send_to(&packet(OP_ACK, 1, b""), from).unwrap();
+        if !in_place {
+            client
+                .set_read_timeout(Some(Duration::from_millis(200)))
+                .unwrap();
+            assert_eq!(
+                header(&client),
+                None,
+                "캐시를 바로 읽을 수 없는데 디스크 스레드를 거치지 않았다"
+            );
+            drop(release);
+            client
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+        }
+        let next = receive(&client).map(|(op, number, data, _)| (op, number, data.len()));
+        assert_eq!(
+            next,
+            Some((OP_DATA, 2, 10)),
+            "캐시에 있는 블록이 디스크 스레드를 기다렸다"
+        );
     }
 
     #[test]
@@ -863,25 +912,19 @@ mod tests {
     }
 
     #[test]
-    /// An install that takes long holds up no other transfer and sends the last ACK only once the
-    /// upload is in place. It keeps its slot even after the peer gives up, so the transfer limit
-    /// also bounds the installs queued.
+    /// An install that takes long holds up no other transfer, and the last ACK goes out only once
+    /// the upload is in place.
     fn a_slow_install_holds_up_no_other_transfer() {
         let root = ScratchDir::new();
         std::fs::write(root.join("boot.bin"), [9u8; 100]).unwrap();
-        let mut release = None;
-        let server = serve(&root, |server| {
-            writable(server);
-            server.limit = 2;
-            release = server.installer.as_ref().map(Installer::hold);
-        });
+        let server = serve(&root, writable);
         let uploader = peer();
         uploader
             .send_to(&request(OP_WRQ, "up.bin"), server.addr)
             .unwrap();
         let (_, _, _, from) = receive(&uploader).unwrap();
+        let release = server.uploads().hold();
         uploader.send_to(&packet(OP_DATA, 1, b"end"), from).unwrap();
-        uploader.send_to(&packet(OP_ERROR, 0, b"\0"), from).unwrap();
         let reader = peer();
         reader
             .send_to(&request(OP_RRQ, "boot.bin"), server.addr)
@@ -891,15 +934,6 @@ mod tests {
             Some((OP_DATA, 1)),
             "옮기는 동안 다른 전송이 멈췄다"
         );
-        let third = peer();
-        third
-            .send_to(&request(OP_RRQ, "boot.bin"), server.addr)
-            .unwrap();
-        assert_eq!(
-            header(&third),
-            Some((OP_ERROR, 0)),
-            "옮기는 중인 전송이 자리를 내줬다"
-        );
         uploader.set_nonblocking(true).unwrap();
         assert_eq!(header(&uploader), None, "옮기기 전에 마지막 ACK 를 보냈다");
         assert!(!root.join("up.bin").exists());
@@ -907,6 +941,61 @@ mod tests {
         drop(release);
         assert_eq!(header(&uploader), Some((OP_ACK, 1)));
         assert_eq!(std::fs::read(root.join("up.bin")).unwrap(), b"end");
+    }
+
+    #[test]
+    /// A transfer keeps its slot while its disk job is held up, even once the peer gives up, so
+    /// the transfer limit also bounds the jobs queued. Once the job is done it sends nothing more,
+    /// and an upload it held leaves no file behind.
+    fn a_transfer_holds_its_slot_until_its_disk_job_is_done() {
+        let root = ScratchDir::new();
+        std::fs::write(root.join("boot.bin"), [9u8; 100]).unwrap();
+        let server = serve(&root, |server| {
+            writable(server);
+            server.limit = 2;
+        });
+        let uploader = peer();
+        uploader
+            .send_to(&request(OP_WRQ, "up.bin"), server.addr)
+            .unwrap();
+        let (_, _, _, from) = receive(&uploader).unwrap();
+        let release = server.uploads().hold();
+        uploader
+            .send_to(&packet(OP_DATA, 1, &[3u8; BLOCK]), from)
+            .unwrap();
+        uploader.send_to(&packet(OP_ERROR, 0, b"\0"), from).unwrap();
+        let reader = peer();
+        reader
+            .send_to(&request(OP_RRQ, "boot.bin"), server.addr)
+            .unwrap();
+        assert_eq!(header(&reader), Some((OP_DATA, 1)));
+        let third = peer();
+        third
+            .send_to(&request(OP_RRQ, "boot.bin"), server.addr)
+            .unwrap();
+        assert_eq!(
+            header(&third),
+            Some((OP_ERROR, 0)),
+            "디스크 일을 기다리는 전송이 자리를 내줬다"
+        );
+        drop(release);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            third
+                .send_to(&request(OP_RRQ, "boot.bin"), server.addr)
+                .unwrap();
+            match header(&third) {
+                Some((OP_DATA, 1)) => break,
+                Some((OP_ERROR, 0)) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                other => panic!("디스크 일을 마친 전송이 자리를 비우지 않았다: {other:?}"),
+            }
+        }
+        let left = std::fs::read_dir(&*root).unwrap().count();
+        assert_eq!(left, 1, "상대가 포기한 업로드의 임시 파일이 남았다");
+        uploader.set_nonblocking(true).unwrap();
+        assert_eq!(header(&uploader), None, "포기한 상대에게 ACK 를 보냈다");
     }
 
     #[test]
