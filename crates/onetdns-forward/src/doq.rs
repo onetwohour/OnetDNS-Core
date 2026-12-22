@@ -51,6 +51,11 @@ thread_local! {
 
 const MAX_POOLED_CONNECTIONS: usize = 256;
 
+/// A failed connection leaves the pool. The query is asked once more on a new one if the failed
+/// one was kept from before, as [`Lost::asks_again`] has it; DoQ has no GOAWAY to leave a query
+/// unprocessed.
+///
+/// [`Lost::asks_again`]: crate::Lost::asks_again
 pub(crate) fn exchange(
     addr: SocketAddr,
     server_name: &str,
@@ -64,7 +69,7 @@ pub(crate) fn exchange(
         let scope = crate::trust::tls_cache_scope(trust);
         let key = (addr, server_name.to_string(), scope);
 
-        for attempt in 0..2 {
+        loop {
             let reused = { pool.borrow().contains_key(&key) };
             if !reused {
                 let c = connect(addr, server_name, deadline, trust, scope)?;
@@ -79,25 +84,21 @@ pub(crate) fn exchange(
                 }
                 r
             };
-            match res {
+            let error = match res {
                 Ok(resp) => return Ok(resp),
-                Err(e) => {
-                    pool.borrow_mut().pop(&key);
-                    if reused && attempt == 0 {
-                        onetdns_core::debug!(event = "forward.conn_retry",
-                            transport = "doq",
-                            addr = %addr,
-                            reason = ?e,
-                            "Could not reuse the existing connection; retrying on a new one"
-                        );
-                    }
-                    if attempt == 1 {
-                        return Err(e);
-                    }
-                }
+                Err(error) => error,
+            };
+            pool.borrow_mut().pop(&key);
+            if !reused {
+                return Err(error);
             }
+            onetdns_core::debug!(event = "forward.conn_retry",
+                transport = "doq",
+                addr = %addr,
+                reason = ?error,
+                "Could not reuse the existing connection; retrying on a new one"
+            );
         }
-        Err(ForwardError::Timeout)
     })
 }
 
@@ -455,6 +456,26 @@ mod tests {
         assert!(
             elapsed < Duration::from_secs(2),
             "5초 데드라인을 소진하지 않아야 함: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    /// A connection opened for the query that loses it shows the server failing: asking again
+    /// would only cost the server another connection and handshake.
+    fn doq_query_lost_on_a_new_connection_is_not_asked_again() {
+        let upstream = quic_upstream(b"doq", "dns.test", |query, _| {
+            Act::Answer(answer_other_question(query))
+        });
+        let fwd = Forwarder::with_upstreams(
+            vec![Upstream::doq(upstream.addr, "dns.test")],
+            Duration::from_secs(5),
+        )
+        .with_trust(upstream.trust);
+        assert!(fwd.resolve(&q(0x1, "asked.test")).is_err());
+        assert_eq!(
+            upstream.connections.load(Ordering::Relaxed),
+            1,
+            "새 연결이 잃은 질의를 다시 물었습니다"
         );
     }
 

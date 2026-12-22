@@ -12,13 +12,28 @@ use onetdns_tls::{ClientConfig, KeyExchangePolicy, TlsSession, TlsStream, TrustS
 use crate::connect::{connect_tls, TlsFailure, TlsKey};
 use crate::trust::RevocationCheck;
 use crate::upstream::Endpoint;
-use crate::{validate_response, ForwardError};
+use crate::{validate_response, ForwardError, Lost};
 
 pub(crate) struct DohConn {
     pub(crate) client: H2Client<TlsStream<DeadlineTcp>>,
 
     /// Observed round-trip time; sets the PING wait on reuse.
     pub(crate) rtt_hint: Duration,
+}
+
+/// The status `peer` answered a request with, or the request lost with the connection.
+pub(crate) fn status_or_lost(peer: &str, error: H2Error) -> Result<u16, Lost> {
+    let error = match error {
+        H2Error::BadStatus(status) => return Ok(status),
+        H2Error::Refused => {
+            let error = ForwardError::Io(format!("{peer} left the request unprocessed"));
+            return Err(Lost::unprocessed(error));
+        }
+        H2Error::Closed => ForwardError::Io(format!("{peer} closed the connection")),
+        H2Error::Protocol => ForwardError::BadResponse,
+        H2Error::Io => ForwardError::Io(format!("I/O error on the {peer} connection")),
+    };
+    Err(error.into())
 }
 
 /// Where opening an HTTP/2 connection over TLS failed.
@@ -69,10 +84,10 @@ pub(crate) fn keep_session(key: &TlsKey, tls: &mut onetdns_tls::TlsConnection) {
 }
 
 /// Sends a PING ahead of the query, giving a two-stage deadline: a dead connection is given up
-/// quickly, a live one gets the upstream's resolution time. On connection failure,
-/// drops the connection from the pool and retries once on a new one. An error status from the
-/// server leaves the connection in place and is not retried: it is the server's answer, a new
-/// connection would not change it, and 429 and 503 also ask clients not to retry at once.
+/// quickly, a live one gets the upstream's resolution time. A failed connection is dropped, and
+/// the query asked again as [`with_pooled`] does. An error status from the server leaves the
+/// connection in place and is not retried: it is the server's answer, a new connection would not
+/// change it, and 429 and 503 also ask clients not to retry at once.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn exchange(
     endpoint: &Endpoint,
@@ -89,16 +104,16 @@ pub(crate) fn exchange(
     })?
 }
 
-/// Runs `roundtrip` on this thread's connection for `endpoint`, `server_name` and `path`. An error
-/// from `roundtrip` means the connection is unusable: it leaves the pool, and a reused one is
-/// replaced once.
+/// Runs `roundtrip` on this thread's connection for `endpoint`, `server_name` and `path`. A
+/// request `roundtrip` lost takes the connection out of the pool, and is asked once more on a new
+/// connection if [`Lost::asks_again`].
 pub(crate) fn with_pooled<T>(
     endpoint: &Endpoint,
     server_name: &str,
     path: &str,
     deadline: Instant,
     trust: &TrustStore,
-    mut roundtrip: impl FnMut(&mut DohConn) -> Result<T, ForwardError>,
+    mut roundtrip: impl FnMut(&mut DohConn) -> Result<T, Lost>,
 ) -> Result<T, ForwardError> {
     POOL.with(|pool| {
         let scope = crate::trust::tls_cache_scope(trust);
@@ -110,7 +125,8 @@ pub(crate) fn with_pooled<T>(
         );
         let session_key = (endpoint.clone(), server_name.to_string(), scope);
 
-        for attempt in 0..2 {
+        let mut retried = false;
+        loop {
             let reused = { pool.borrow().contains_key(&key) };
             if !reused {
                 let c = connect_h2(
@@ -134,26 +150,23 @@ pub(crate) fn with_pooled<T>(
             if let Some(session) = session {
                 keep(&session_key, session);
             }
-            match res {
+            let lost = match res {
                 Ok(answer) => return Ok(answer),
-                Err(e) => {
-                    pool.borrow_mut().pop(&key);
-                    if reused && attempt == 0 {
-                        onetdns_core::debug!(event = "forward.conn_retry",
-                            transport = "doh",
-                            addr = %endpoint,
-                            path = path,
-                            reason = ?e,
-                            "Could not reuse the existing connection; retrying on a new one"
-                        );
-                    }
-                    if attempt == 1 {
-                        return Err(e);
-                    }
-                }
+                Err(lost) => lost,
+            };
+            pool.borrow_mut().pop(&key);
+            if retried || !lost.asks_again(reused) {
+                return Err(lost.error);
             }
+            retried = true;
+            onetdns_core::debug!(event = "forward.conn_retry",
+                transport = "doh",
+                addr = %endpoint,
+                path = path,
+                reason = ?lost.error,
+                "Could not reuse the existing connection; retrying on a new one"
+            );
         }
-        Err(ForwardError::Timeout)
     })
 }
 
@@ -245,9 +258,9 @@ fn roundtrip(
     wire: &[u8],
     request: &Message,
     deadline: Instant,
-) -> Result<Result<Message, ForwardError>, ForwardError> {
+) -> Result<Result<Message, ForwardError>, Lost> {
     if wire.len() > 0xffff {
-        return Err(ForwardError::BadResponse);
+        return Err(ForwardError::BadResponse.into());
     }
 
     arm_probe(conn, deadline);
@@ -256,17 +269,11 @@ fn roundtrip(
     });
     let body = match answer {
         Ok(body) => body,
-        Err(H2Error::BadStatus(_)) => {
-            return Ok(Err(ForwardError::Io("DoH non-200 status".into())))
-        }
-        Err(H2Error::Closed | H2Error::Refused) => {
-            return Err(ForwardError::Io("DoH server closed the connection".into()))
-        }
-        Err(H2Error::Protocol) => return Err(ForwardError::BadResponse),
-        Err(H2Error::Io) => {
-            return Err(ForwardError::Io(
-                "I/O error on the DoH HTTP/2 connection".into(),
-            ))
+        Err(error) => {
+            let status = status_or_lost("DoH server", error)?;
+            return Ok(Err(ForwardError::Io(format!(
+                "DoH non-200 status: {status}"
+            ))));
         }
     };
     let resp = Message::parse(&body).map_err(|_| ForwardError::BadResponse)?;
@@ -282,7 +289,7 @@ mod tests {
     use std::sync::Arc;
     use std::thread;
 
-    use std::sync::atomic::Ordering;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use onetdns_proto::{Name, RData, RecordType};
 
@@ -429,6 +436,57 @@ mod tests {
     }
 
     #[test]
+    /// A connection opened for the query that loses it shows the server failing: asking again
+    /// would only cost the server another connection and handshake.
+    fn doh_query_lost_on_a_new_connection_is_not_asked_again() {
+        let TlsUpstream {
+            addr,
+            trust,
+            accepts,
+            ..
+        } = doh_upstream(|query| {
+            let other = q(query.header.id, "other.test");
+            DohReply::Answer(answer_for(&other, Ipv4Addr::new(8, 8, 4, 4)))
+        });
+        let fwd = Forwarder::with_upstreams(
+            vec![Upstream::doh(addr, "dns.test", "/dns-query")],
+            Duration::from_secs(5),
+        )
+        .with_trust(trust);
+        assert!(fwd.resolve(&q(0x1, "asked.test")).is_err());
+        assert_eq!(
+            accepts.load(Ordering::Relaxed),
+            1,
+            "새 연결이 잃은 질의를 다시 물었습니다"
+        );
+    }
+
+    #[test]
+    /// The server processed nothing of the query, so a new connection may still answer it.
+    fn doh_query_left_unprocessed_on_a_new_connection_is_asked_again() {
+        let refused = AtomicBool::new(false);
+        let TlsUpstream {
+            addr,
+            trust,
+            accepts,
+            ..
+        } = doh_upstream(move |query| {
+            if refused.swap(true, Ordering::Relaxed) {
+                DohReply::Answer(answer_for(query, Ipv4Addr::new(8, 8, 4, 4)))
+            } else {
+                DohReply::Refuse
+            }
+        });
+        let fwd = Forwarder::with_upstreams(
+            vec![Upstream::doh(addr, "dns.test", "/dns-query")],
+            Duration::from_secs(5),
+        )
+        .with_trust(trust);
+        assert_eq!(fwd.resolve(&q(0x1, "again.test")).unwrap().header.id, 0x1);
+        assert_eq!(accepts.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
     /// The PING ahead of the query is acknowledged before the server works on the query, so an
     /// answer that takes longer than a dead connection is given still comes on the connection.
     fn doh_slow_answer_arrives_on_the_same_connection() {
@@ -546,7 +604,7 @@ mod tests {
         for result in results {
             assert_eq!(
                 result.err(),
-                Some(ForwardError::Io("DoH non-200 status".into()))
+                Some(ForwardError::Io("DoH non-200 status: 404".into()))
             );
         }
         assert_eq!(

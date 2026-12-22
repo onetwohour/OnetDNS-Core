@@ -101,6 +101,38 @@ impl std::fmt::Display for ForwardError {
 
 impl std::error::Error for ForwardError {}
 
+/// A request whose connection failed, or whose server left it unprocessed.
+pub(crate) struct Lost {
+    pub(crate) error: ForwardError,
+    /// The server left the request unprocessed, so a new connection may still answer it.
+    unprocessed: bool,
+}
+
+impl Lost {
+    pub(crate) fn unprocessed(error: ForwardError) -> Self {
+        Lost {
+            error,
+            unprocessed: true,
+        }
+    }
+
+    /// Whether to ask the request again on a new connection: the lost connection was `kept` from
+    /// before and may have died while idle, or the server left the request unprocessed. A
+    /// connection opened for the request that loses it shows the server failing.
+    pub(crate) fn asks_again(&self, kept: bool) -> bool {
+        kept || self.unprocessed
+    }
+}
+
+impl From<ForwardError> for Lost {
+    fn from(error: ForwardError) -> Self {
+        Lost {
+            error,
+            unprocessed: false,
+        }
+    }
+}
+
 pub(crate) fn question_matches(req: &Message, resp: &Message) -> bool {
     req.questions.len() == resp.questions.len()
         && req.questions.iter().zip(&resp.questions).all(|(a, b)| {

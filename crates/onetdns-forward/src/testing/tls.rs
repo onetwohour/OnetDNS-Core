@@ -6,6 +6,7 @@ use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
+use onetdns_http2::frame::{frame_type, write_frame};
 use onetdns_http2::{serve_doh, DohAnswer};
 use onetdns_proto::Message;
 use onetdns_tls::{
@@ -86,6 +87,8 @@ pub(crate) enum Script {
     Reversed(usize),
     /// Answers the first query and no other, though it goes on reading.
     FirstOnly,
+    /// Closes the connection at the first query, without answering it.
+    Drops,
 }
 
 /// A DoT upstream that answers each question with an A record of `ip`, as `script` says.
@@ -103,6 +106,8 @@ pub(crate) enum DohReply {
     Status(&'static str),
     /// Answers, then reads nothing more on the connection, as a server that hung would.
     LastAnswer(Message),
+    /// Ends the connection with a GOAWAY that leaves every request on it unprocessed.
+    Refuse,
 }
 
 /// A DoH upstream at /dns-query that replies to each query as `reply` says. It works on one
@@ -111,7 +116,7 @@ pub(crate) fn doh_upstream(
     reply: impl Fn(&Message) -> DohReply + Send + Sync + 'static,
 ) -> TlsUpstream {
     tls_upstream(b"h2", move |conn, stream| {
-        let hung = Cell::new(false);
+        let (hung, refused) = (Cell::new(false), Cell::new(false));
         let mut stream = Hangs {
             stream: TlsStream::new(conn, stream),
             hung: &hung,
@@ -125,13 +130,36 @@ pub(crate) fn doh_upstream(
                     hung.set(true);
                     message
                 }
+                // serve_doh stops without a word, for the GOAWAY to follow.
+                DohReply::Refuse => {
+                    refused.set(true);
+                    return Ok(None);
+                }
             };
             Ok(Some(DohAnswer {
                 body: message.try_encode().unwrap(),
                 max_age: 0,
             }))
         });
+        if refused.get() {
+            refuse_all(&mut stream);
+        }
     })
+}
+
+/// Sends a GOAWAY naming stream 0 as the last one processed, then reads until the client closes,
+/// so the GOAWAY is not lost to a reset.
+fn refuse_all(stream: &mut (impl Read + Write)) {
+    let mut goaway = Vec::new();
+    write_frame(&mut goaway, frame_type::GOAWAY, 0, 0, &[0; 8]);
+    if stream
+        .write_all(&goaway)
+        .and_then(|()| stream.flush())
+        .is_ok()
+    {
+        let mut buf = [0; 512];
+        while matches!(stream.read(&mut buf), Ok(read) if read > 0) {}
+    }
 }
 
 /// A stream that reads nothing once `hung` is set.
@@ -179,6 +207,7 @@ fn serve_dot(conn: &mut TlsConnection, stream: &mut TcpStream, ip: Ipv4Addr, scr
             }
             Script::FirstOnly if answered == 0 => held.push(answer),
             Script::FirstOnly => continue,
+            Script::Drops => return,
         }
         for answer in held.drain(..) {
             if write_message(conn, stream, &answer).is_err() {

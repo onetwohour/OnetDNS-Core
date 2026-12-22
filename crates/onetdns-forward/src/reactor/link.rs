@@ -21,7 +21,7 @@ use onetdns_proto::Message;
 use super::{Ask, NotAsked};
 use crate::trust::{tls_cache_scope, TlsCacheScope};
 use crate::upstream::{Endpoint, Transport, Upstream};
-use crate::{note_upstream_connect_failure, validate_response, ForwardError};
+use crate::{note_upstream_connect_failure, validate_response, ForwardError, Lost};
 use quic::QuicConn;
 use tls::TlsConn;
 
@@ -643,7 +643,7 @@ impl LinkTry {
             return Some(Err(ForwardError::Timeout));
         };
         self.stream = None;
-        let (error, again) = match taken {
+        let lost = match taken {
             Ok(Reply::Dns(message)) => {
                 let answer = read_answer(&message, &ask.request, self.protocol);
                 if answer.is_err() {
@@ -670,21 +670,21 @@ impl LinkTry {
                     "{} server left the request unprocessed",
                     self.protocol.name()
                 );
-                (ForwardError::Io(error), true)
+                Lost::unprocessed(ForwardError::Io(error))
             }
-            Err(error) => (error, self.reused),
+            Err(error) => error.into(),
         };
-        let retry = again
+        let retry = lost.asks_again(self.reused)
             && !self.retried
             && now < deadline
             && tls_cache_scope(ask.forwarder.trust_store()) == self.scope;
         let Some(server) = LinkServer::of(upstream).filter(|_| retry) else {
-            return Some(Err(error));
+            return Some(Err(lost.error));
         };
         onetdns_core::debug!(event = "forward.conn_retry",
             transport = server.protocol.label(),
             addr = %server.addr,
-            reason = ?error,
+            reason = ?lost.error,
             "Could not reuse the existing connection; retrying on a new one"
         );
         self.retried = true;

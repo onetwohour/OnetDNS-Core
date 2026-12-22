@@ -758,14 +758,7 @@ pub(crate) fn post(
                 });
             match sent {
                 Ok(body) => Ok(Ok(body)),
-                Err(H2Error::BadStatus(status)) => Ok(Err(status)),
-                Err(H2Error::Closed | H2Error::Refused) => {
-                    Err(ForwardError::Io(format!("{peer} closed the connection")))
-                }
-                Err(H2Error::Protocol) => Err(ForwardError::BadResponse),
-                Err(H2Error::Io) => Err(ForwardError::Io(format!(
-                    "I/O error on the {peer} connection"
-                ))),
+                Err(error) => doh::status_or_lost(peer, error).map(Err),
             }
         },
     )

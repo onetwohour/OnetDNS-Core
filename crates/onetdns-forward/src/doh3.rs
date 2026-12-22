@@ -16,7 +16,7 @@ use crate::quicdrive::{
     pump_handshake, read_answer, recv_once, QuicSocket,
 };
 use crate::trust::TlsCacheScope;
-use crate::ForwardError;
+use crate::{ForwardError, Lost};
 
 /// One query at a time.
 struct Doh3Conn {
@@ -53,10 +53,10 @@ thread_local! {
 /// Per thread.
 const MAX_POOLED_CONNECTIONS: usize = 256;
 
-/// On connection failure, drops the connection from the pool and retries once on a new one. An
-/// error status from the server leaves the connection in place and is not retried: it is the
-/// server's answer, a new connection would not change it, and 429 and 503 also ask clients not to
-/// retry at once.
+/// A failed connection leaves the pool, and the query is asked once more on a new one if
+/// [`Lost::asks_again`]. An error status from the server leaves the connection in place and is not
+/// retried: it is the server's answer, a new connection would not change it, and 429 and 503 also
+/// ask clients not to retry at once.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn exchange(
     addr: SocketAddr,
@@ -72,7 +72,8 @@ pub(crate) fn exchange(
         let scope = crate::trust::tls_cache_scope(trust);
         let key = (addr, server_name.to_string(), path.to_string(), scope);
 
-        for attempt in 0..2 {
+        let mut retried = false;
+        loop {
             let reused = { pool.borrow().contains_key(&key) };
             if !reused {
                 let c = connect(addr, server_name, deadline, trust, scope)?;
@@ -87,26 +88,23 @@ pub(crate) fn exchange(
                 }
                 r
             };
-            match res {
+            let lost = match res {
                 Ok(answer) => return answer,
-                Err(e) => {
-                    pool.borrow_mut().pop(&key);
-                    if reused && attempt == 0 {
-                        onetdns_core::debug!(event = "forward.conn_retry",
-                            transport = "doh3",
-                            addr = %addr,
-                            path = path,
-                            reason = ?e,
-                            "Could not reuse the existing connection; retrying on a new one"
-                        );
-                    }
-                    if attempt == 1 {
-                        return Err(e);
-                    }
-                }
+                Err(lost) => lost,
+            };
+            pool.borrow_mut().pop(&key);
+            if retried || !lost.asks_again(reused) {
+                return Err(lost.error);
             }
+            retried = true;
+            onetdns_core::debug!(event = "forward.conn_retry",
+                transport = "doh3",
+                addr = %addr,
+                path = path,
+                reason = ?lost.error,
+                "Could not reuse the existing connection; retrying on a new one"
+            );
         }
-        Err(ForwardError::Timeout)
     })
 }
 
@@ -149,21 +147,22 @@ fn roundtrip(
     wire: &[u8],
     request: &Message,
     deadline: Instant,
-) -> Result<Result<Message, ForwardError>, ForwardError> {
+) -> Result<Result<Message, ForwardError>, Lost> {
     if wire.len() > 0xffff {
-        return Err(ForwardError::BadResponse);
+        return Err(ForwardError::BadResponse.into());
     }
 
     c.h3.set_now(c.created.elapsed().as_millis() as u64);
     c.h3.on_timeout(c.created.elapsed().as_millis() as u64);
     if c.h3.is_closed() {
-        return Err(ForwardError::Io("DoH3 connection closed after idle".into()));
+        return Err(ForwardError::Io("DoH3 connection closed after idle".into()).into());
     }
     // A connection that got GOAWAY cannot open new requests. Returning here drops it from the pool
     // with H3_NO_ERROR and retries the query on a new connection; going through the send-failure
     // path would report the server's graceful close as our internal failure.
     if c.h3.is_going_away() {
-        return Err(ForwardError::Io("DoH3 server sent GOAWAY".into()));
+        let error = ForwardError::Io("DoH3 server sent GOAWAY".into());
+        return Err(Lost::unprocessed(error));
     }
 
     check_peer_revocation(c.h3.conn_mut(), &c.server_name, &mut c.revocation_checked)?;
@@ -173,7 +172,7 @@ fn roundtrip(
         Ok(sid) => sid,
         Err(error) => {
             c.h3.close(H3Error::Internal);
-            return Err(ForwardError::Io(format!("DoH3 request send: {error}")));
+            return Err(ForwardError::Io(format!("DoH3 request send: {error}")).into());
         }
     };
     flush_out(&c.sock, &mut c.h3)?;
@@ -181,19 +180,20 @@ fn roundtrip(
     let mut buf = [0u8; onetdns_quic::MAX_RECV_UDP_PAYLOAD as usize];
     while Instant::now() < deadline {
         if c.h3.is_closed() {
-            return Err(ForwardError::Io("DoH3 connection closed".into()));
+            return Err(ForwardError::Io("DoH3 connection closed".into()).into());
         }
         if !recv_once(&c.sock, &mut c.h3, c.created, &mut buf)? {
             c.h3.on_timeout(c.created.elapsed().as_millis() as u64);
         }
         if !check_liveness(c.h3.conn_mut(), c.created.elapsed().as_millis() as u64) {
-            return Err(ForwardError::Io(
-                "DoH3 transport unresponsive; path considered dead".into(),
-            ));
+            let error =
+                ForwardError::Io("DoH3 transport unresponsive; path considered dead".into());
+            return Err(error.into());
         }
         flush_out(&c.sock, &mut c.h3)?;
 
         check_peer_revocation(c.h3.conn_mut(), &c.server_name, &mut c.revocation_checked)?;
+        let refused = c.h3.is_going_away();
         for (rid, response) in c.h3.take_responses() {
             if rid != sid {
                 continue;
@@ -209,19 +209,22 @@ fn roundtrip(
                         "DoH3 non-200 status: {status}"
                     ))))
                 }
+                H3Response::Unanswered if refused => {
+                    let error = ForwardError::Io("DoH3 server left the request unprocessed".into());
+                    return Err(Lost::unprocessed(error));
+                }
                 H3Response::Unanswered => {
-                    return Err(ForwardError::Io(
-                        "DoH3 request reset or refused by server".into(),
-                    ))
+                    let error = ForwardError::Io("DoH3 server reset the request stream".into());
+                    return Err(error.into());
                 }
             };
             if resp.is_err() {
                 c.h3.close(H3Error::GeneralProtocol);
             }
-            return resp.map(Ok);
+            return Ok(Ok(resp?));
         }
     }
-    Err(ForwardError::Timeout)
+    Err(ForwardError::Timeout.into())
 }
 
 #[cfg(test)]
@@ -535,7 +538,8 @@ mod tests {
             &wire,
             &request,
             deadline,
-        );
+        )
+        .map_err(|lost| lost.error);
         assert!(matches!(result, Err(ForwardError::Io(_))), "{result:?}");
         drop(conn);
         let close = closes
@@ -726,6 +730,45 @@ mod tests {
             elapsed < Duration::from_secs(2),
             "5초 데드라인을 소진하지 않아야 함: {elapsed:?}"
         );
+    }
+
+    #[test]
+    /// A connection opened for the query that loses it shows the server failing: asking again
+    /// would only cost the server another connection and handshake.
+    fn doh3_query_lost_on_a_new_connection_is_not_asked_again() {
+        let upstream = quic_upstream(b"h3", "dns.test", |query, _| {
+            Act::Answer(answer_other_question(query))
+        });
+        let fwd = Forwarder::with_upstreams(
+            vec![Upstream::doh3(upstream.addr, "dns.test", "/dns-query")],
+            Duration::from_secs(5),
+        )
+        .with_trust(upstream.trust);
+        assert!(fwd.resolve(&q(0x1, "asked.test")).is_err());
+        assert_eq!(
+            upstream.connections.load(Ordering::Relaxed),
+            1,
+            "새 연결이 잃은 질의를 다시 물었습니다"
+        );
+    }
+
+    #[test]
+    /// The server processed nothing of the query, so a new connection may still answer it.
+    fn doh3_query_left_unprocessed_on_a_new_connection_is_asked_again() {
+        let upstream = quic_upstream(b"h3", "dns.test", |query, arrival| {
+            if arrival.connection == 1 {
+                Act::Refuse
+            } else {
+                Act::Answer(answer_for(query, Ipv4Addr::new(8, 8, 4, 4)))
+            }
+        });
+        let fwd = Forwarder::with_upstreams(
+            vec![Upstream::doh3(upstream.addr, "dns.test", "/dns-query")],
+            Duration::from_secs(5),
+        )
+        .with_trust(upstream.trust);
+        assert_eq!(fwd.resolve(&q(0x1, "again.test")).unwrap().header.id, 0x1);
+        assert_eq!(upstream.connections.load(Ordering::Relaxed), 2);
     }
 
     #[test]

@@ -64,7 +64,11 @@ pub(crate) fn keep_session(key: &TlsKey, tls: &mut TlsConnection) {
 }
 
 /// Tries a kept connection first with a short deadline, so a dead one does not use up the budget
-/// before moving to a new connection.
+/// before moving to a new connection. A failed connection leaves the pool. The query is asked
+/// once more on a new one if the failed one was kept from before, as [`Lost::asks_again`] has it;
+/// a DoT server cannot leave a query unprocessed.
+///
+/// [`Lost::asks_again`]: crate::Lost::asks_again
 pub(crate) fn exchange(
     endpoint: &Endpoint,
     server_name: &str,
@@ -93,7 +97,7 @@ pub(crate) fn exchange(
             );
         }
 
-        for attempt in 0..2 {
+        loop {
             let reused = { pool.borrow().contains_key(&key) };
             if !reused {
                 let revocation = RevocationCheck::current();
@@ -101,7 +105,7 @@ pub(crate) fn exchange(
                     connect(&key, trust, &revocation, kept_session(&key), deadline)?;
                 pool.borrow_mut().put(key.clone(), DotConn::new(tcp, tls));
             }
-            let rt_deadline = if reused && attempt == 0 {
+            let rt_deadline = if reused {
                 crate::deadline::bounded_first_try(deadline)
             } else {
                 deadline
@@ -116,25 +120,21 @@ pub(crate) fn exchange(
                 keep_session(&key, &mut conn.tls);
                 r
             };
-            match res {
+            let error = match res {
                 Ok(resp) => return Ok(resp),
-                Err(e) => {
-                    pool.borrow_mut().pop(&key);
-                    if reused && attempt == 0 {
-                        onetdns_core::debug!(event = "forward.conn_retry",
-                            transport = "dot",
-                            addr = %endpoint,
-                            reason = ?e,
-                            "Could not reuse the existing connection; retrying on a new one"
-                        );
-                    }
-                    if attempt == 1 {
-                        return Err(e);
-                    }
-                }
+                Err(error) => error,
+            };
+            pool.borrow_mut().pop(&key);
+            if !reused {
+                return Err(error);
             }
+            onetdns_core::debug!(event = "forward.conn_retry",
+                transport = "dot",
+                addr = %endpoint,
+                reason = ?error,
+                "Could not reuse the existing connection; retrying on a new one"
+            );
         }
-        Err(ForwardError::Timeout)
     })
 }
 
@@ -344,6 +344,45 @@ mod tests {
             "두 번째 연결은 TLS 1.3 PSK-DHE 재개라 인증서 서명이 없어야 함"
         );
         crate::deadline::clear_reuse_caps_for_test();
+    }
+
+    #[test]
+    /// A kept connection may have died while idle, so the query it lost goes to a new one.
+    fn dot_query_lost_on_a_kept_connection_is_asked_again() {
+        crate::deadline::set_reuse_caps_for_test(
+            Duration::from_millis(200),
+            Duration::from_secs(60),
+        );
+        let upstream = dot_upstream(Ipv4Addr::new(7, 7, 7, 8), Script::FirstOnly);
+        let fwd = Forwarder::with_upstreams(
+            vec![Upstream::dot(upstream.addr, "dns.test")],
+            Duration::from_secs(5),
+        )
+        .with_trust(upstream.trust);
+
+        fwd.resolve(&q(0x1, "a.test")).unwrap();
+        let second = fwd.resolve(&q(0x2, "b.test"));
+        crate::deadline::clear_reuse_caps_for_test();
+        assert_eq!(second.unwrap().header.id, 0x2);
+        assert_eq!(upstream.accepts.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    /// A connection opened for the query that loses it shows the server failing: asking again
+    /// would only cost the server another connection and handshake.
+    fn dot_query_lost_on_a_new_connection_is_not_asked_again() {
+        let upstream = dot_upstream(Ipv4Addr::new(7, 7, 7, 9), Script::Drops);
+        let fwd = Forwarder::with_upstreams(
+            vec![Upstream::dot(upstream.addr, "dns.test")],
+            Duration::from_secs(5),
+        )
+        .with_trust(upstream.trust);
+        assert!(fwd.resolve(&q(0x1, "a.test")).is_err());
+        assert_eq!(
+            upstream.accepts.load(Ordering::Relaxed),
+            1,
+            "새 연결이 잃은 질의를 다시 물었습니다"
+        );
     }
 
     #[test]
