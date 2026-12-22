@@ -1,4 +1,4 @@
-//! Worker threads that ask several upstreams at once, with a cap on jobs in flight.
+//! Worker threads that ask several upstreams at once.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -7,7 +7,6 @@ use std::time::Duration;
 
 type ParallelJob = Box<dyn FnOnce() + Send + 'static>;
 
-const MAX_PARALLEL_INFLIGHT: usize = 512;
 /// How long an idle parallel worker stays.
 const PARALLEL_WORKER_IDLE: Duration = Duration::from_secs(30);
 static PARALLEL_INFLIGHT: AtomicUsize = AtomicUsize::new(0);
@@ -27,18 +26,16 @@ struct ParallelExecutorShared {
     next_worker: AtomicUsize,
 }
 
-/// Bounded dynamic worker pool for the Parallel strategy.
+/// Worker pool for the Parallel strategy. Every job holds a slot, so the slots bound its queue and
+/// its workers.
 struct ParallelExecutor {
     shared: Arc<ParallelExecutorShared>,
-    /// Queue length limit.
-    capacity: usize,
-    max_workers: usize,
     idle_timeout: Duration,
 }
 
 impl ParallelExecutor {
     /// No threads until the first job.
-    fn new(max_workers: usize, capacity: usize, idle_timeout: Duration) -> Self {
+    fn new(idle_timeout: Duration) -> Self {
         Self {
             shared: Arc::new(ParallelExecutorShared {
                 queue: Mutex::new(ParallelQueue {
@@ -49,8 +46,6 @@ impl ParallelExecutor {
                 idle: AtomicUsize::new(0),
                 next_worker: AtomicUsize::new(0),
             }),
-            capacity: capacity.max(1),
-            max_workers: max_workers.max(1),
             idle_timeout,
         }
     }
@@ -81,26 +76,20 @@ impl ParallelExecutor {
         }
     }
 
-    /// Adds workers only as far as the current backlog needs.
+    /// Starts a worker for each queued job no idle worker is left for. False when no worker runs.
     fn try_submit(&self, job: ParallelJob) -> bool {
         let mut queue = self
             .shared
             .queue
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        if queue.jobs.len() >= self.capacity {
-            return false;
-        }
         if self.shared.live.load(Ordering::Relaxed) == 0 && !self.spawn_worker_locked() {
             return false;
         }
         queue.jobs.push_back(job);
         let queued = queue.jobs.len();
         let idle = self.shared.idle.load(Ordering::Relaxed);
-        let room = self
-            .max_workers
-            .saturating_sub(self.shared.live.load(Ordering::Relaxed));
-        for _ in 0..queued.saturating_sub(idle).min(room) {
+        for _ in 0..queued.saturating_sub(idle) {
             if !self.spawn_worker_locked() {
                 break;
             }
@@ -141,24 +130,11 @@ fn parallel_worker_loop(shared: Arc<ParallelExecutorShared>, idle_timeout: Durat
     }
 }
 
-fn parallel_worker_count() -> usize {
-    std::thread::available_parallelism()
-        .map(|n| n.get().saturating_mul(4))
-        .unwrap_or(32)
-        .clamp(8, 128)
-}
-
 fn parallel_executor() -> &'static ParallelExecutor {
-    PARALLEL_EXECUTOR.get_or_init(|| {
-        ParallelExecutor::new(
-            parallel_worker_count(),
-            MAX_PARALLEL_INFLIGHT,
-            PARALLEL_WORKER_IDLE,
-        )
-    })
+    PARALLEL_EXECUTOR.get_or_init(|| ParallelExecutor::new(PARALLEL_WORKER_IDLE))
 }
 
-/// False when the queue is full; the caller runs the job serially.
+/// False when no worker could start; the caller runs the job itself.
 pub(crate) fn submit_parallel_job<F>(job: F) -> bool
 where
     F: FnOnce() + Send + 'static,
@@ -166,13 +142,14 @@ where
     parallel_executor().try_submit(Box::new(job))
 }
 
-/// Returns how many were granted. The global cap keeps upstream load bounded however many queries
-/// run at once.
+/// Returns how many were granted. A job holds an upstream socket until it lands, so the slots are
+/// the upstream socket share, as in the forward reactor.
 pub(crate) fn acquire_parallel_slots(want: usize) -> usize {
+    let limit = onetdns_core::udp::upstream_socket_limit();
     let mut granted = 0;
     for _ in 0..want {
         let prev = PARALLEL_INFLIGHT.fetch_add(1, Ordering::Relaxed);
-        if prev >= MAX_PARALLEL_INFLIGHT {
+        if prev >= limit {
             PARALLEL_INFLIGHT.fetch_sub(1, Ordering::Relaxed);
             break;
         }
@@ -199,39 +176,35 @@ mod tests {
     use crate::testing::wait_until;
 
     #[test]
-    fn parallel_executor_scales_on_demand_and_retires_idle_workers() {
-        let executor = ParallelExecutor::new(16, 32, Duration::from_millis(20));
-        let active = Arc::new(AtomicUsize::new(0));
-        let peak = Arc::new(AtomicUsize::new(0));
+    fn every_waiting_job_gets_a_worker_and_idle_ones_retire() {
+        const JOBS: usize = 256;
+        let executor = ParallelExecutor::new(Duration::from_millis(20));
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let running = Arc::new(AtomicUsize::new(0));
         let completed = Arc::new(AtomicUsize::new(0));
-        let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
-
-        for _ in 0..4 {
-            let active = active.clone();
-            let peak = peak.clone();
-            let completed = completed.clone();
-            let release = release.clone();
+        for _ in 0..JOBS {
+            let (gate, running, completed) = (gate.clone(), running.clone(), completed.clone());
             assert!(executor.try_submit(Box::new(move || {
-                let now = active.fetch_add(1, Ordering::SeqCst) + 1;
-                peak.fetch_max(now, Ordering::SeqCst);
-                while !release.load(Ordering::SeqCst) {
-                    std::thread::yield_now();
-                }
-                active.fetch_sub(1, Ordering::SeqCst);
+                running.fetch_add(1, Ordering::SeqCst);
+                let (open, opened) = &*gate;
+                let open = open.lock().unwrap_or_else(|error| error.into_inner());
+                let _ = opened.wait_timeout_while(open, Duration::from_secs(5), |open| !*open);
                 completed.fetch_add(1, Ordering::SeqCst);
             })));
         }
 
-        assert!(wait_until(Duration::from_secs(1), || {
-            active.load(Ordering::SeqCst) == 4
+        let all_at_once = wait_until(Duration::from_secs(5), || {
+            running.load(Ordering::SeqCst) == JOBS
+        });
+        let live = executor.shared.live.load(Ordering::SeqCst);
+        *gate.0.lock().unwrap() = true;
+        gate.1.notify_all();
+        assert!(all_at_once, "기다리는 작업마다 워커가 하나씩 붙어야 합니다");
+        assert_eq!(live, JOBS, "작업보다 워커를 더 띄우면 안 됩니다");
+        assert!(wait_until(Duration::from_secs(5), || {
+            completed.load(Ordering::SeqCst) == JOBS
         }));
-        assert_eq!(peak.load(Ordering::SeqCst), 4);
-        assert_eq!(executor.shared.live.load(Ordering::SeqCst), 4);
-        release.store(true, Ordering::SeqCst);
-        assert!(wait_until(Duration::from_secs(1), || {
-            completed.load(Ordering::SeqCst) == 4
-        }));
-        assert!(wait_until(Duration::from_secs(1), || {
+        assert!(wait_until(Duration::from_secs(5), || {
             executor.shared.live.load(Ordering::SeqCst) == 0
         }));
         assert_eq!(executor.shared.idle.load(Ordering::SeqCst), 0);
@@ -249,9 +222,17 @@ mod tests {
 
     #[test]
     fn parallel_executor_isolates_job_panics() {
-        let executor = ParallelExecutor::new(1, 4, Duration::from_secs(1));
+        let executor = ParallelExecutor::new(Duration::from_secs(1));
+        let panicked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let job_panicked = panicked.clone();
+        assert!(executor.try_submit(Box::new(move || {
+            job_panicked.store(true, Ordering::SeqCst);
+            panic!("parallel job");
+        })));
+        assert!(wait_until(Duration::from_secs(1), || {
+            panicked.load(Ordering::SeqCst) && executor.shared.idle.load(Ordering::SeqCst) == 1
+        }));
         let completed = Arc::new(AtomicUsize::new(0));
-        assert!(executor.try_submit(Box::new(|| panic!("parallel job"))));
         let job_completed = completed.clone();
         assert!(executor.try_submit(Box::new(move || {
             job_completed.fetch_add(1, Ordering::SeqCst);
@@ -259,6 +240,6 @@ mod tests {
         assert!(wait_until(Duration::from_secs(1), || {
             completed.load(Ordering::SeqCst) == 1
         }));
-        assert!(executor.shared.live.load(Ordering::SeqCst) <= 1);
+        assert_eq!(executor.shared.live.load(Ordering::SeqCst), 1);
     }
 }
