@@ -66,6 +66,12 @@ impl Handler for NativeServer {
         true
     }
 
+    /// The timeout `postprocess` advertises in EDNS TCP Keepalive.
+    fn stream_idle_timeout(&self) -> Option<std::time::Duration> {
+        let timeout = self.features.load().tcp_keepalive_100ms?;
+        Some(std::time::Duration::from_millis(u64::from(timeout) * 100))
+    }
+
     /// Tries the fast path before parsing.
     fn handle_udp_wire(
         &self,

@@ -175,9 +175,10 @@ mod sys {
     }
 }
 
-/// The deadline covers all work on the connection until set_deadline moves it, not one read. Past
-/// it, reads and writes fail with TimedOut; once a stop flag is set, with ConnectionAborted. With
-/// no flag to watch, the whole remaining time goes into one wait.
+/// The deadline covers all work on the connection, not one read, until set_deadline moves it or a
+/// request awaited with await_request starts arriving. Past it, reads and writes fail with
+/// TimedOut; once a stop flag is set, with ConnectionAborted. With no flag to watch, the whole
+/// remaining time goes into one wait.
 pub struct DeadlineTcp<S = TcpStream> {
     stream: S,
     deadline: Instant,
@@ -188,6 +189,8 @@ pub struct DeadlineTcp<S = TcpStream> {
     received: bool,
     /// When the deadline was last set.
     since: Instant,
+    /// While waiting for a request: the time it has from its first byte.
+    request: Option<Duration>,
 }
 
 impl DeadlineTcp {
@@ -206,6 +209,7 @@ impl<S> DeadlineTcp<S> {
             drain: None,
             received: false,
             since: Instant::now(),
+            request: None,
         }
     }
 
@@ -225,11 +229,20 @@ impl<S> DeadlineTcp<S> {
         self
     }
 
-    /// For waiting on the next request after finishing one.
+    /// For the next exchange after finishing one.
     pub fn set_deadline(&mut self, deadline: Instant) {
         self.deadline = deadline;
         self.received = false;
         self.since = Instant::now();
+        self.request = None;
+    }
+
+    /// For waiting on the next request after finishing one: the connection may stay idle until
+    /// `idle_until`, which a server advertises to clients, and the request has `request` from its
+    /// first byte.
+    pub fn await_request(&mut self, idle_until: Instant, request: Duration) {
+        self.set_deadline(idle_until);
+        self.request = Some(request);
     }
 
     /// Whether the deadline passed with nothing read since it was set. With the deadline set to
@@ -301,7 +314,12 @@ impl<S: Read + SocketTimeouts> Read for DeadlineTcp<S> {
             match self.stream.read(buf) {
                 Err(error) if self.waits_again(&error, self.read_deadline()) => {}
                 result => {
-                    self.received |= matches!(result, Ok(n) if n > 0);
+                    if matches!(result, Ok(n) if n > 0) {
+                        if let Some(request) = self.request.take() {
+                            self.deadline = Instant::now() + request;
+                        }
+                        self.received = true;
+                    }
                     return result;
                 }
             }
@@ -670,6 +688,48 @@ mod tests {
             "데드라인을 다시 잡았는데 앞 대기에서 받은 기록이 남았습니다"
         );
         drop(client);
+    }
+
+    #[test]
+    /// A server advertises its idle limit to clients, so the limit ends where a request starts
+    /// arriving, and the request has its own time from that byte.
+    fn an_awaited_request_gets_its_time_from_its_first_byte() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        let mut stream = DeadlineTcp::new(server, Instant::now());
+        // Only the ratios matter: the first byte comes within the idle limit, the second after both
+        // the idle limit and the request time counted from the start, and the request time runs
+        // out well before it would counted from the second byte.
+        let started = Instant::now();
+        let ms = Duration::from_millis;
+        stream.await_request(started + ms(400), ms(600));
+        let sender = std::thread::spawn(move || {
+            std::thread::sleep(ms(200));
+            client.write_all(&[1]).unwrap();
+            std::thread::sleep(ms(500));
+            client.write_all(&[2]).unwrap();
+            client
+        });
+        let mut request = [0u8; 2];
+        stream
+            .read_exact(&mut request)
+            .expect("유휴 한도 안에 시작한 요청을 첫 바이트 전부터 잰 시간으로 끊었습니다");
+        assert_eq!(request, [1, 2]);
+        assert!(stream.read(&mut [0u8; 1]).is_err());
+        assert!(!stream.idle_expired());
+        assert!(
+            started.elapsed() < ms(1050),
+            "요청 시간을 첫 바이트가 아니라 마지막 바이트부터 쟀습니다"
+        );
+
+        stream.await_request(Instant::now() + ms(100), Duration::from_secs(30));
+        assert!(stream.read(&mut [0u8; 1]).is_err());
+        assert!(
+            stream.idle_expired(),
+            "아무것도 오지 않은 대기를 쉬다가 끝난 것으로 보지 않았습니다"
+        );
+        drop(sender.join().unwrap());
     }
 
     #[test]

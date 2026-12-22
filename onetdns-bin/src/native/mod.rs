@@ -218,7 +218,8 @@ pub struct NativeFeatures {
     pub minimal_responses: bool,
     /// So the size does not reveal the content.
     pub padding_block: usize,
-    /// None does not advertise it.
+    /// How long DNS over TCP and DoT connections stay idle, advertised in EDNS TCP Keepalive. None
+    /// advertises nothing and leaves each transport its own idle limit.
     pub tcp_keepalive_100ms: Option<u16>,
     /// ECS is in use, so responses echo the client's option.
     pub ecs_in_use: bool,

@@ -330,6 +330,13 @@ pub trait Handler: Send + Sync + 'static {
     ) -> Option<bool> {
         None
     }
+
+    /// How long a stream connection stays open waiting for its next query. A handler that
+    /// advertises an EDNS TCP Keepalive timeout returns it here, since RFC 7828 has the server
+    /// advertise the timeout the connection keeps. None keeps the transport's own.
+    fn stream_idle_timeout(&self) -> Option<Duration> {
+        None
+    }
 }
 
 #[derive(Debug, Clone)]

@@ -24,8 +24,9 @@ use super::connection_limit::{
 use super::observe;
 use crate::native::NativeServer;
 
-/// Time for one handshake, or for one query and its answer; also the idle limit between queries. A
-/// connection silent this long is idle and closed.
+/// Time for one handshake, or for one query and its answer from the query's first byte; also the
+/// idle limit between queries when the handler sets none. A connection silent this long is idle and
+/// closed.
 const DOT_IO_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Serves DoT on `listener`, already bound.
@@ -93,7 +94,8 @@ impl From<TlsError> for ConnError {
     }
 }
 
-/// `io_timeout` bounds the handshake and each query, and is the idle limit between queries.
+/// `io_timeout` bounds the handshake and each query, and is the idle limit between queries unless
+/// the handler sets one.
 fn serve_conn(
     stream: PrefixedTcp,
     tls: &ServerConfig,
@@ -139,7 +141,13 @@ fn serve_queries(
     let mut writer = Writer::new();
     let mut framed = Vec::with_capacity(2050);
     loop {
-        stream.set_deadline(Instant::now() + io_timeout);
+        if buf.is_empty() {
+            let idle = handler.stream_idle_timeout().unwrap_or(io_timeout);
+            stream.await_request(Instant::now() + idle, io_timeout);
+        } else {
+            // The record that carried the last query also carried part of this one.
+            stream.set_deadline(Instant::now() + io_timeout);
+        }
         let len_bytes = match read_n(conn, stream, &mut buf, 2) {
             Ok(bytes) => bytes,
             // Closed between length-prefixed messages, so no query was lost. Many clients close
@@ -598,6 +606,15 @@ mod tests {
         shutdown: Arc<AtomicBool>,
         stop: Arc<AtomicBool>,
     ) -> (TcpStream, thread::JoinHandle<Result<(), ConnError>>) {
+        served_connection_with(native_handler(), io_timeout, shutdown, stop)
+    }
+
+    fn served_connection_with(
+        handler: Arc<NativeServer>,
+        io_timeout: Duration,
+        shutdown: Arc<AtomicBool>,
+        stop: Arc<AtomicBool>,
+    ) -> (TcpStream, thread::JoinHandle<Result<(), ConnError>>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         client
@@ -605,7 +622,6 @@ mod tests {
             .unwrap();
         let (server, _) = listener.accept().unwrap();
         let tls = self_signed_tls();
-        let handler = native_handler();
         let signals = ConnectionSignals {
             shutdown: Some(shutdown),
             stop,
@@ -643,6 +659,28 @@ mod tests {
         assert!(
             serving.join().unwrap().is_ok(),
             "쉬던 연결을 닫은 것을 오류로 돌려주었습니다"
+        );
+    }
+
+    #[test]
+    /// A client reuses a connection for as long as the server advertised in EDNS TCP Keepalive, so
+    /// that timeout, not the transport's own, closes an idle connection.
+    fn dot_idle_limit_is_the_advertised_keepalive() {
+        let handler = native_handler();
+        let mut features = (*handler.features.load()).clone();
+        features.tcp_keepalive_100ms = Some(3);
+        handler.features.store(Arc::new(features));
+        let io_timeout = Duration::from_secs(10);
+        let (mut client, serving) = served_connection_with(handler, io_timeout, calm(), calm());
+        let mut conn = client_handshake(&mut client, &client_config()).expect("클라 핸드셰이크");
+        exchange(&mut conn, &mut client);
+        let answered = Instant::now();
+        assert_eq!(conn.read_app(&mut client), Err(TlsError::CloseNotify));
+        let lasted = answered.elapsed();
+        assert!(serving.join().unwrap().is_ok());
+        assert!(
+            lasted >= Duration::from_millis(250) && lasted < Duration::from_secs(5),
+            "알린 유휴 한도가 300ms 인데 연결이 {lasted:?} 동안 열려 있었습니다"
         );
     }
 

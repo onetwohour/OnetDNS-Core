@@ -396,7 +396,7 @@ Padding block size for encrypted DNS messages. Zero disables padding.
 edns_tcp_keepalive_secs = 0
 ```
 
-TCP connection lifetime advertised through the EDNS TCP Keepalive option.
+How long a TCP or DoT connection stays open waiting for the next query, advertised through the EDNS TCP Keepalive option. Zero advertises nothing and leaves each transport its own idle limit.
 
 **Unit:** seconds.
 

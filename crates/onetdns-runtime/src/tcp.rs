@@ -18,8 +18,11 @@ use crate::{Handler, Now, RequestCtx, Transmit, Transport, WireDisposition};
 
 const PROXY_HEADER_DEADLINE: Duration = Duration::from_secs(5);
 
-/// Bounds how long a slow connection can take to send one message.
+/// Bounds how long a slow connection can take to send one message, from its first byte.
 const DNS_MESSAGE_DEADLINE: Duration = Duration::from_secs(10);
+
+/// How long a connection waits for its next query when the handler sets no idle timeout.
+const TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Sends each response as a length-prefixed message; one that cannot be encoded becomes a
 /// SERVFAIL.
@@ -258,10 +261,10 @@ fn handle_conn<H: Handler>(
             return;
         }
 
-        let idle_since = Instant::now();
-        let deadline = idle_since + DNS_MESSAGE_DEADLINE;
+        let idle = handler.stream_idle_timeout().unwrap_or(TCP_IDLE_TIMEOUT);
+        let mut wait = Wait::idle(idle, DNS_MESSAGE_DEADLINE);
         let mut lenb = [0u8; 2];
-        if !read_exact_until(&mut stream, &mut lenb, stop, deadline, Some(idle_since)) {
+        if !read_exact_until(&mut stream, &mut lenb, stop, &mut wait) {
             return;
         }
         let len = usize::from(u16::from_be_bytes(lenb));
@@ -269,7 +272,7 @@ fn handle_conn<H: Handler>(
             return;
         }
         body.resize(len, 0);
-        if !read_exact_until(&mut stream, &mut body, stop, deadline, None) {
+        if !read_exact_until(&mut stream, &mut body, stop, &mut wait) {
             return;
         }
         let ctx = RequestCtx {
@@ -444,33 +447,67 @@ fn header_io(
     }
 }
 
-/// Fills `buf` by `deadline`. Each read timeout rechecks the deadline and shutdown, so a
+/// When a connection gives up on the message it waits for: idle until the message's first byte,
+/// then the message's own deadline counted from that byte.
+enum Wait {
+    /// No byte of the message yet, since `since`: the connection closes at `until`, and DRAIN_IDLE
+    /// after `since` at shutdown. The message gets `message` from its first byte.
+    Idle {
+        since: Instant,
+        until: Instant,
+        message: Duration,
+    },
+    /// The message started arriving and must be complete by then.
+    Message(Instant),
+}
+
+impl Wait {
+    fn idle(idle: Duration, message: Duration) -> Self {
+        let since = Instant::now();
+        Wait::Idle {
+            since,
+            until: since + idle,
+            message,
+        }
+    }
+
+    fn deadline(&self) -> Instant {
+        match *self {
+            Wait::Idle { until, .. } => until,
+            Wait::Message(deadline) => deadline,
+        }
+    }
+}
+
+/// Fills `buf` within `wait`. Each read timeout rechecks the deadline and shutdown, so a
 /// connection sending a byte at a time is still cut off. False on deadline, shutdown, EOF or error.
-/// `idle_since` is set when no part of the message has arrived yet: the time the connection last
-/// finished a request, or was accepted.
 fn read_exact_until(
     stream: &mut TcpStream,
     buf: &mut [u8],
     stop: &ConnectionStop,
-    deadline: Instant,
-    idle_since: Option<Instant>,
+    wait: &mut Wait,
 ) -> bool {
     let mut got = 0;
     while got < buf.len() {
-        if stop.aborted() || Instant::now() >= deadline {
+        if stop.aborted() || Instant::now() >= wait.deadline() {
             return false;
         }
         match stream.read(&mut buf[got..]) {
             Ok(0) => return false,
             Ok(k) => {
-                if Instant::now() >= deadline {
-                    return false;
+                let now = Instant::now();
+                match *wait {
+                    Wait::Idle { message, .. } => *wait = Wait::Message(now + message),
+                    Wait::Message(deadline) if now >= deadline => return false,
+                    Wait::Message(_) => {}
                 }
                 got += k;
             }
             Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-                if got == 0 && idle_since.is_some_and(|since| stop.drained(since)) {
-                    return false;
+                if let Wait::Idle { since, .. } = *wait {
+                    if stop.drained(since) {
+                        return false;
+                    }
                 }
             }
             Err(_) => return false,
@@ -906,43 +943,105 @@ mod limit_tests {
         );
     }
 
-    #[test]
-    fn length_and_body_share_one_absolute_deadline() {
+    /// A connected pair whose server end reads with a short timeout, as a connection's does.
+    fn connected() -> (TcpStream, TcpStream) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        let (mut server, _) = listener.accept().unwrap();
-        // Only the ratios matter: the length arrives before the deadline and the body after it.
-        // Scale every value together so a slow machine cannot reorder them.
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
         server
             .set_read_timeout(Some(Duration::from_millis(50)))
             .unwrap();
+        (client, server)
+    }
+
+    #[test]
+    /// The idle timeout ends at the message's first byte, and the length and the body share the
+    /// message's deadline counted from that byte.
+    fn a_message_gets_its_deadline_at_its_first_byte() {
+        let (mut client, mut server) = connected();
+        // Only the ratios matter: the first byte comes within the idle timeout, the second after
+        // both the idle timeout and the message time counted from the start, and the body after
+        // the message deadline. Scale every value together so a slow machine cannot reorder them.
         let sender = std::thread::spawn(move || {
-            client.write_all(&[0]).unwrap();
             std::thread::sleep(Duration::from_millis(200));
+            client.write_all(&[0]).unwrap();
+            std::thread::sleep(Duration::from_millis(300));
             client.write_all(&[1]).unwrap();
             std::thread::sleep(Duration::from_millis(400));
             let _ = client.write_all(&[0]);
         });
         let stop = ConnectionStop::default();
         let started = Instant::now();
-        let deadline = started + Duration::from_millis(450);
+        let mut wait = Wait::idle(Duration::from_millis(400), Duration::from_millis(400));
         let mut length = [0u8; 2];
-        assert!(read_exact_until(
-            &mut server,
-            &mut length,
-            &stop,
-            deadline,
-            Some(started),
-        ));
+        assert!(
+            read_exact_until(&mut server, &mut length, &stop, &mut wait),
+            "A message that started within the idle timeout must get its time from its first byte"
+        );
         assert_eq!(u16::from_be_bytes(length), 1);
-        assert!(!read_exact_until(
-            &mut server,
-            &mut [0u8; 1],
-            &stop,
-            deadline,
-            None,
-        ));
-        assert!(started.elapsed() < Duration::from_millis(800));
+        assert!(
+            !read_exact_until(&mut server, &mut [0u8; 1], &stop, &mut wait),
+            "A body that came after the message deadline must not be taken"
+        );
+        assert!(started.elapsed() < Duration::from_millis(1200));
         sender.join().unwrap();
+    }
+
+    /// Answers every query, and keeps an idle connection for the time it holds.
+    struct Idle(Duration);
+
+    impl Handler for Idle {
+        fn handle(&self, request: &Message, _ctx: &RequestCtx<'_>) -> Option<Message> {
+            let mut response = request.clone();
+            response.header.response = true;
+            Some(response)
+        }
+
+        fn stream_idle_timeout(&self) -> Option<Duration> {
+            Some(self.0)
+        }
+    }
+
+    #[test]
+    /// A client reuses a connection for as long as the server advertised in EDNS TCP Keepalive,
+    /// so the connection stays open that long and no longer.
+    fn an_idle_connection_stays_as_long_as_the_handler_says() {
+        let (mut client, server) = connected();
+        let peer = client.local_addr().unwrap();
+        let idle = Duration::from_millis(300);
+        let serving = std::thread::spawn(move || {
+            let handler = Arc::new(Idle(idle));
+            handle_conn(
+                server,
+                peer,
+                &handler,
+                &ConnectionStop::default(),
+                &config(Duration::from_millis(50)),
+            );
+        });
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let name = onetdns_proto::Name::from_str("idle.test").unwrap();
+        let query = Message::query(1, name, onetdns_proto::RecordType::A);
+        write_dns_frame(&mut client, &query.try_encode().unwrap()).unwrap();
+        let mut length = [0u8; 2];
+        client.read_exact(&mut length).unwrap();
+        let mut answer = vec![0u8; usize::from(u16::from_be_bytes(length))];
+        client.read_exact(&mut answer).unwrap();
+        let answered = Instant::now();
+        let closed = client.read(&mut [0u8; 1]).is_ok_and(|read| read == 0);
+        let lasted = answered.elapsed();
+        serving.join().unwrap();
+        assert!(
+            closed,
+            "An idle connection must close after its idle timeout"
+        );
+        // The server starts its wait once it has sent the answer, which can be before it is read.
+        let earliest = idle - Duration::from_millis(50);
+        assert!(
+            lasted >= earliest && lasted < Duration::from_secs(2),
+            "The idle timeout is {idle:?}, but the connection stayed open for {lasted:?}"
+        );
     }
 }
