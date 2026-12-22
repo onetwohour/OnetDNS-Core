@@ -57,14 +57,17 @@ pub(crate) fn tls_first_read_recorder(
 }
 
 /// TCP upstream that reports the supported groups of each connection's ClientHello, then closes the
-/// connection.
+/// connection. The report comes first, so a client that sees the close finds it already sent.
 pub(crate) fn client_hello_groups_recorder() -> (SocketAddr, std::sync::mpsc::Receiver<Vec<u16>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let (groups, received) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         for stream in listener.incoming() {
-            let Some(hello) = stream.ok().and_then(read_client_hello) else {
+            let Ok(mut stream) = stream else {
+                continue;
+            };
+            let Some(hello) = read_client_hello(&mut stream) else {
                 continue;
             };
             let offered = hello
@@ -79,7 +82,7 @@ pub(crate) fn client_hello_groups_recorder() -> (SocketAddr, std::sync::mpsc::Re
     (addr, received)
 }
 
-fn read_client_hello(mut stream: std::net::TcpStream) -> Option<onetdns_tls::ClientHello> {
+fn read_client_hello(stream: &mut std::net::TcpStream) -> Option<onetdns_tls::ClientHello> {
     stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
     let mut wire = Vec::new();
     let mut buf = [0; 4096];
