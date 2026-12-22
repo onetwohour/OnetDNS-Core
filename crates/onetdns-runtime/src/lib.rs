@@ -19,7 +19,7 @@ pub use udp::MAX_UDP_REQUEST;
 pub use udp::NON_EDNS_UDP_MAX;
 pub use udp::SERVER_UDP_MAX;
 
-pub use sys::{bind_tcp, bind_udp, MAX_WORKERS};
+pub use sys::{bind_tcp, bind_udp};
 pub use tcp::TcpDrop;
 
 use std::io;
@@ -1463,13 +1463,14 @@ mod tests {
     fn worker_count_logic() {
         assert_eq!(sys::worker_count(4), 4);
         assert_eq!(
-            sys::worker_count(0),
-            std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(1)
-                .min(sys::MAX_WORKERS)
+            sys::worker_count(1024),
+            1024,
+            "설정한 수는 그대로 써야 합니다"
         );
-        assert_eq!(sys::worker_count(usize::MAX), sys::MAX_WORKERS);
+        assert_eq!(
+            sys::worker_count(0),
+            std::thread::available_parallelism().map_or(1, |n| n.get())
+        );
     }
 
     #[test]

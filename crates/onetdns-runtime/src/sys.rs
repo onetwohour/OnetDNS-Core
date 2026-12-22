@@ -7,9 +7,6 @@ use std::io;
 use std::net::{SocketAddr, TcpListener, UdpSocket};
 use std::time::Duration;
 
-/// Keeps a config typo from exploding into threads.
-pub const MAX_WORKERS: usize = 256;
-
 /// Shorter wakes up for nothing and burns CPU.
 const MIN_POLL_INTERVAL: Duration = Duration::from_millis(1);
 
@@ -19,12 +16,9 @@ const MAX_POLL_INTERVAL: Duration = Duration::from_secs(1);
 /// Zero derives the count from the available parallelism.
 pub fn worker_count(requested: usize) -> usize {
     if requested != 0 {
-        return requested.min(MAX_WORKERS);
+        return requested;
     }
-    std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1)
-        .min(MAX_WORKERS)
+    std::thread::available_parallelism().map_or(1, |n| n.get())
 }
 
 pub fn poll_interval(requested: Duration) -> Duration {
@@ -379,7 +373,6 @@ mod tests {
         assert_eq!(udp_socket_groups(1), 1);
         assert_eq!(udp_socket_groups(cpus), cpus);
         assert_eq!(udp_socket_groups(cpus * 4), cpus);
-        assert_eq!(udp_socket_groups(MAX_WORKERS), cpus.min(MAX_WORKERS));
     }
 
     #[test]

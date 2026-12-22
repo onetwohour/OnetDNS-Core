@@ -354,26 +354,22 @@ fn servfail_wire_from_raw(query: &[u8], resolver: &dyn Resolve) -> Option<Vec<u8
 const RECURSIVE_UDP_WORKERS_PER_CPU: usize = 5;
 const FORWARD_UDP_WORKERS_PER_CPU: usize = 4;
 
-/// UDP and TCP worker counts. Recursion waits longer for answers, so it gets more UDP workers. A
-/// configured count was already held to `onetdns_runtime::MAX_WORKERS` when the config loaded.
+/// UDP and TCP worker counts. Recursion waits longer for answers, so it gets more UDP workers.
 pub(crate) fn plain_dns_worker_counts(
     configured: usize,
     backend: BackendKind,
     available_cpus: usize,
 ) -> (usize, usize) {
-    use onetdns_runtime::MAX_WORKERS;
-
     if configured != 0 {
         return (configured, configured);
     }
-    let cpus = available_cpus.clamp(1, MAX_WORKERS);
+    let cpus = available_cpus.max(1);
     let per_cpu = if matches!(backend, BackendKind::Recurse | BackendKind::Split) {
         RECURSIVE_UDP_WORKERS_PER_CPU
     } else {
         FORWARD_UDP_WORKERS_PER_CPU
     };
-    let udp_workers = cpus.saturating_mul(per_cpu).min(MAX_WORKERS);
-    (udp_workers, cpus)
+    (cpus.saturating_mul(per_cpu), cpus)
 }
 
 /// Workers for each DNSCrypt and QUIC listener. They wait on upstreams as the plain DNS workers
@@ -698,8 +694,9 @@ mod tests {
         assert_eq!(plain_dns_worker_counts(0, BackendKind::Split, 4), (20, 4));
         assert_eq!(plain_dns_worker_counts(7, BackendKind::Recurse, 1), (7, 7));
         assert_eq!(
-            plain_dns_worker_counts(0, BackendKind::Recurse, usize::MAX),
-            (onetdns_runtime::MAX_WORKERS, onetdns_runtime::MAX_WORKERS)
+            plain_dns_worker_counts(0, BackendKind::Forward, 128),
+            (512, 128),
+            "코어가 많아도 코어마다 같은 수의 워커를 둬야 합니다"
         );
     }
 

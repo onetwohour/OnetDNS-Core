@@ -2,7 +2,7 @@
 
 use std::net::Ipv6Addr;
 
-use onetdns_runtime::{MAX_UDP_REQUEST, MAX_WORKERS, NON_EDNS_UDP_MAX};
+use onetdns_runtime::{MAX_UDP_REQUEST, NON_EDNS_UDP_MAX};
 
 use super::choices::EcsMode;
 use super::invalid;
@@ -33,11 +33,6 @@ impl Config {
             return Err(ConfigError::Invalid(
                 "Set `query_timeout_secs` between 1 and 3,600 seconds".into(),
             ));
-        }
-        if self.workers > MAX_WORKERS {
-            return Err(ConfigError::Invalid(format!(
-                "Set `workers` to at most {MAX_WORKERS}"
-            )));
         }
         if self.max_inflight > 1_000_000 {
             return Err(ConfigError::Invalid(
