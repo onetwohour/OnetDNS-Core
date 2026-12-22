@@ -24,6 +24,7 @@ pub mod listen;
 pub mod lock;
 pub mod log;
 pub mod mac;
+pub mod memory;
 /// ML-DSA signing and verification.
 pub mod ml_dsa;
 /// The HTTPS origin the dashboard is published under.

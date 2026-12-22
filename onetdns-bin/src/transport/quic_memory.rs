@@ -11,8 +11,6 @@
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
-pub(crate) const QUIC_MEMORY_BUDGET: usize = 64 * 1024 * 1024;
-
 /// Cost outside payload accounting: connection state, map buckets, crypto state. It also makes the
 /// budget a cap on connections across all listeners.
 pub(crate) const QUIC_CONNECTION_BASE_CHARGE: usize = 32 * 1024;
@@ -59,8 +57,10 @@ impl QuicRunControl {
 }
 
 impl Default for QuicMemoryBudget {
+    /// A quarter of the memory the process may use; the rest stays for the caches, filters, zones
+    /// and the other transports.
     fn default() -> Self {
-        Self::new(QUIC_MEMORY_BUDGET)
+        Self::new(onetdns_core::memory::limit() / 4)
     }
 }
 
