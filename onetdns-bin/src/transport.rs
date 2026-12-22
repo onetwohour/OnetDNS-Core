@@ -892,15 +892,22 @@ fn reconcile_encrypted(
     const NEED_TLS: &str = "Encrypted DNS needs queries to be forwarded to upstream servers or resolved recursively, plus an ECDSA P-256 or ML-DSA certificate and private key";
     let self_signed_file = crate::tls_material::self_signed_file(config_path);
     let self_signed_file = self_signed_file.as_deref();
+    let quic_workers = qworker::pool_workers(cfg.backend);
+    let quic_common = |reset_key: &onetdns_quic::reset::ResetKey| quic_listener::QuicCommon {
+        memory: set.quic_memory.clone(),
+        reset_key: reset_key.clone(),
+        workers: quic_workers,
+    };
 
-    // The DoH path and Oblivious DoH are fixed when the listener opens, so they are part of its key.
-    // The same address reopens only after the old listener is taken down.
+    // The DoH path, Oblivious DoH, and the QUIC worker count are fixed when the listener opens, so
+    // they are part of its key. The same address reopens only after the old listener is taken down.
     macro_rules! sync_one {
         ($field:ident, $addrs:expr, $kind:literal, $open:expr) => {{
             let mut live = set.$field.lock_recover();
             let path_part = match $kind {
                 "doh" => doh_listener_variant(cfg),
-                "doh3" => cfg.doh_path.clone(),
+                "doh3" => format!("{}|{quic_workers}", cfg.doh_path),
+                "doq" => quic_workers.to_string(),
                 _ => String::new(),
             };
             let wanted: Vec<(String, SocketAddr)> = $addrs
@@ -1013,8 +1020,7 @@ fn reconcile_encrypted(
             tls_cfg.clone(),
             handler.clone(),
             shutdown.clone(),
-            set.quic_memory.clone(),
-            reset.clone()
+            quic_common(reset)
         ))
         .map_err(|error| listener_open_error("DoQ", addr, &error)));
     }
@@ -1032,8 +1038,7 @@ fn reconcile_encrypted(
             handler.clone(),
             cfg.doh_path.clone(),
             shutdown.clone(),
-            set.quic_memory.clone(),
-            reset.clone()
+            quic_common(reset)
         ))
         .map_err(|error| listener_open_error("DoH3", addr, &error)));
     }

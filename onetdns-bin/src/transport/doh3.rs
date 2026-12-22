@@ -7,26 +7,23 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use onetdns_proto::Message;
-use onetdns_quic::reset::ResetKey;
 use onetdns_quic::{H3Connection, H3Error, QuicError};
 use onetdns_runtime::Transport as RtTransport;
 use onetdns_tls::ServerConfig;
 
 use super::observe;
-use super::quic_listener::{self, Abandon, Intake, QuicListener, QuicService};
-use super::quic_memory::QuicMemoryBudget;
+use super::quic_listener::{self, Abandon, Intake, QuicCommon, QuicListener, QuicService};
 use super::qworker::QueryJob;
 use crate::native::NativeServer;
 
 /// Serves DoH3 on `socket`, already bound.
-pub fn serve_doh3(
+pub(crate) fn serve_doh3(
     socket: UdpSocket,
     tls: Arc<onetdns_core::SnapshotCell<ServerConfig>>,
     handler: Arc<NativeServer>,
     doh_path: String,
     shutdown: Arc<AtomicBool>,
-    memory_budget: Arc<QuicMemoryBudget>,
-    reset_key: ResetKey,
+    common: QuicCommon,
 ) -> io::Result<QuicListener> {
     quic_listener::serve(
         Doh3 {
@@ -37,8 +34,7 @@ pub fn serve_doh3(
         tls,
         handler,
         shutdown,
-        memory_budget,
-        reset_key,
+        common,
     )
 }
 
@@ -80,8 +76,8 @@ impl QuicService for Doh3 {
                     }
                 }
             };
-            let req = match Message::parse(&r.wire) {
-                Ok(req) if !req.header.response => req,
+            match Message::parse(&r.wire) {
+                Ok(req) if !req.header.response => {}
                 Ok(_) => {
                     observe::record_error(
                         Self::NAME,
@@ -104,7 +100,7 @@ impl QuicService for Doh3 {
                     }
                     continue;
                 }
-            };
+            }
             let job = QueryJob {
                 conn_key: intake.key(),
                 epoch: intake.epoch(),
@@ -114,8 +110,9 @@ impl QuicService for Doh3 {
                 transport: RtTransport::DoH3,
                 auth_identity: h3.client_auth_identity().cloned(),
                 token,
+                charge: intake.charge(),
             };
-            if !intake.submit::<Self>(h3, &req, job) {
+            if !intake.submit::<Self>(h3, job) {
                 return;
             }
         }
@@ -223,8 +220,12 @@ mod tests {
         )
     }
 
-    fn memory_budget() -> Arc<QuicMemoryBudget> {
-        Arc::new(QuicMemoryBudget::default())
+    fn common() -> QuicCommon {
+        QuicCommon {
+            memory: Arc::new(crate::transport::quic_memory::QuicMemoryBudget::default()),
+            reset_key: onetdns_quic::reset::ResetKey::generate(),
+            workers: 2,
+        }
     }
 
     #[test]
@@ -245,8 +246,7 @@ mod tests {
             native_handler(),
             "/dns-query".to_string(),
             Arc::new(AtomicBool::new(false)),
-            memory_budget(),
-            ResetKey::generate(),
+            common(),
         )
         .unwrap();
         let started = Instant::now();
@@ -386,8 +386,7 @@ mod tests {
             native_handler(),
             "/dns-query".into(),
             Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            memory_budget(),
-            ResetKey::generate(),
+            common(),
         )
         .unwrap();
         let resp = doh3_query(l.addr(), "/dns-query", "allowed.test", RecordType::A, None);
@@ -407,8 +406,7 @@ mod tests {
             native_handler(),
             "/dns-query".into(),
             Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            memory_budget(),
-            ResetKey::generate(),
+            common(),
         )
         .unwrap();
         let resp = doh3_query(l.addr(), "/dns-query", "blocked.test", RecordType::A, None);
@@ -424,8 +422,7 @@ mod tests {
             PathTokens::server(),
             "/dns-query".into(),
             Arc::new(AtomicBool::new(false)),
-            memory_budget(),
-            ResetKey::generate(),
+            common(),
         )
         .unwrap();
         PathTokens::assert_checked(|path| {
@@ -444,8 +441,7 @@ mod tests {
             clients.server(),
             "/dns-query".into(),
             Arc::new(AtomicBool::new(false)),
-            memory_budget(),
-            ResetKey::generate(),
+            common(),
         )
         .unwrap();
 

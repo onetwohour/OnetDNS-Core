@@ -1,6 +1,6 @@
 use super::*;
 
-use onetdns_proto::{Name, RecordType};
+use onetdns_proto::{Message, Name, RecordType};
 use onetdns_tls::ClientConfig;
 
 use crate::transport::doq::Doq;
@@ -132,11 +132,10 @@ impl qworker::Resolve for Idle {
 }
 
 /// Holds its worker on the first query it takes until the sender of `release` is dropped, so the
-/// queue behind it fills. Reports on `taken` once it holds the query.
+/// queries behind it wait in the queue. Reports on `taken` once it holds the query.
 struct Held {
     taken: std::sync::Mutex<std::sync::mpsc::Sender<()>>,
     release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
-    offered: bool,
 }
 
 impl qworker::Resolve for Held {
@@ -146,8 +145,24 @@ impl qworker::Resolve for Held {
         None
     }
 
-    fn recursion_available(&self, opcode: u8) -> bool {
-        self.offered && opcode == 0
+    fn recursion_available(&self, _: u8) -> bool {
+        false
+    }
+}
+
+/// What a worker hands back for a query on the connection [`conn_table`] makes.
+fn done_for<S: QuicService>(
+    table: &ConnTable<S>,
+    stream_id: u64,
+    wire: Option<Vec<u8>>,
+) -> QueryDone {
+    QueryDone {
+        conn_key: SERVER_KEY,
+        epoch: 7,
+        stream_id,
+        wire,
+        max_age: 0,
+        charge: QueryCharge::new(table.conns[&SERVER_KEY].memory.clone()),
     }
 }
 
@@ -179,7 +194,7 @@ fn listener_with<S: QuicService>(service: S, table: ConnTable<S>) -> Listener<S>
         service,
         socket: onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap(),
         tls: Arc::new(onetdns_core::SnapshotCell::new(server_config(b"doq"))),
-        pool: WorkerPool::new(Arc::new(Idle(false)), 1, 1, None).unwrap(),
+        pool: WorkerPool::new(Arc::new(Idle(false)), 1, None).unwrap(),
         wake_source: "127.0.0.1:9".parse().unwrap(),
         drops: Box::new(|_| false),
         control: QuicRunControl::new(
@@ -254,13 +269,7 @@ fn late_answer_to_a_closed_stream_keeps_the_connection() {
     );
     let mut done: Vec<QueryDone> = [0, 4]
         .into_iter()
-        .map(|stream_id| QueryDone {
-            conn_key: SERVER_KEY,
-            epoch: 7,
-            stream_id,
-            wire: Some(answer.clone()),
-            max_age: 0,
-        })
+        .map(|stream_id| done_for(&table, stream_id, Some(answer.clone())))
         .collect();
     table.apply_completions(&socket, &mut done, 0);
     let entry = table
@@ -307,13 +316,7 @@ fn an_unanswered_query_resets_only_its_stream() {
         Arc::new(QuicMemoryBudget::default()),
         1,
     );
-    let mut done = vec![QueryDone {
-        conn_key: SERVER_KEY,
-        epoch: 7,
-        stream_id: 0,
-        wire: None,
-        max_age: 0,
-    }];
+    let mut done = vec![done_for(&table, 0, None)];
     table.apply_completions(&socket, &mut done, 0);
     assert_eq!(
         table.conns.get(&SERVER_KEY).map(|entry| entry.inflight),
@@ -335,60 +338,119 @@ fn an_unanswered_query_resets_only_its_stream() {
     assert!(!client.is_closed());
 }
 
-#[test]
-/// A query no worker takes is answered at once, and the SERVFAIL says what the server offers like
-/// every other answer.
-fn a_query_no_worker_takes_gets_the_servers_ra() {
-    let peer: SocketAddr = "127.0.0.1:9".parse().unwrap();
-    for offered in [false, true] {
-        let (mut client, mut server) = handshaked_pair(b"doq");
-        let query = Message::query(0, Name::from_str("busy.test").unwrap(), RecordType::A);
-        client
-            .send_dns_message(0, &query.try_encode().unwrap())
-            .unwrap();
-        pump(&mut client, &mut server);
-        let (stream_id, raw) = server.take_stream_requests().pop().unwrap();
-        let (taken, held) = std::sync::mpsc::channel();
-        let (release, released) = std::sync::mpsc::channel();
-        let resolver = Held {
-            taken: taken.into(),
-            release: released.into(),
-            offered,
-        };
-        let pool = WorkerPool::new(Arc::new(resolver), 1, 1, None).unwrap();
-        let job = |stream_id, query| QueryJob {
-            conn_key: SERVER_KEY,
-            epoch: 7,
-            stream_id,
-            query,
-            peer,
-            transport: onetdns_runtime::Transport::DoQ,
-            auth_identity: None,
-            token: None,
-        };
-        pool.submit(job(100, Vec::new())).unwrap();
-        held.recv_timeout(Duration::from_secs(5)).unwrap();
-        pool.submit(job(104, Vec::new())).unwrap();
-        let mut inflight = 0;
-        let mut intake = Intake {
-            key: SERVER_KEY,
-            peer,
-            epoch: 7,
-            inflight: &mut inflight,
-            pool: &pool,
-        };
-        assert!(intake.submit::<Probe>(&mut server, &query, job(stream_id, raw)));
-        assert_eq!(inflight, 0, "대기열이 찼는데 질의를 받았습니다");
-        drop(release);
-        pump(&mut client, &mut server);
-        let answered = client.take_stream_requests();
-        let header = Message::parse(&answered[0].1).unwrap().header;
-        assert_eq!(header.rcode, onetdns_proto::ResponseCode::ServFail.0);
-        assert_eq!(
-            header.recursion_available, offered,
-            "작업자가 받지 못한 질의의 SERVFAIL 이 서버의 RA 를 따라야 합니다"
-        );
+fn query_job(intake: &Intake<'_>, stream_id: u64) -> QueryJob {
+    QueryJob {
+        conn_key: intake.key(),
+        epoch: intake.epoch(),
+        stream_id,
+        query: vec![0; 64],
+        peer: intake.peer(),
+        transport: onetdns_runtime::Transport::DoQ,
+        auth_identity: None,
+        token: None,
+        charge: intake.charge(),
     }
+}
+
+#[test]
+/// However many queries wait for the one worker, each is taken and charged to its connection, and
+/// the charge outlasts the connection until the queries are answered.
+fn waiting_queries_hold_their_connections_charge_until_answered() {
+    let peer: SocketAddr = "127.0.0.1:9".parse().unwrap();
+    let (_client, server) = handshaked_pair(b"doq");
+    let budget = Arc::new(QuicMemoryBudget::default());
+    let mut table = conn_table::<Probe>(server, peer, budget.clone(), 0);
+    let (taken, held) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel();
+    let resolver = Held {
+        taken: taken.into(),
+        release: released.into(),
+    };
+    let pool = WorkerPool::new(Arc::new(resolver), 1, None).unwrap();
+    let connection = budget.used_bytes();
+    let mut charged = 0;
+    let entry = table.conns.get_mut(&SERVER_KEY).unwrap();
+    let ConnState::Open(conn) = &mut entry.state else {
+        unreachable!()
+    };
+    let mut intake = Intake {
+        key: SERVER_KEY,
+        peer,
+        epoch: 7,
+        inflight: &mut entry.inflight,
+        lease: &entry.memory,
+        pool: &pool,
+    };
+    for stream_id in (0..512).map(|n| n * 4) {
+        let job = query_job(&intake, stream_id);
+        charged += job.held();
+        assert!(intake.submit::<Probe>(conn, job), "질의를 받지 않았습니다");
+        if stream_id == 0 {
+            held.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
+    }
+    assert_eq!(entry.inflight, 512);
+    assert_eq!(
+        budget.used_bytes(),
+        connection + charged,
+        "기다리는 질의의 바이트가 연결에 청구되어야 합니다"
+    );
+
+    table.clear();
+    assert_eq!(
+        budget.used_bytes(),
+        connection + charged,
+        "연결이 없어져도 기다리는 질의가 쥔 몫은 남아야 합니다"
+    );
+    drop(release);
+    let mut done = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while done.len() < 512 && Instant::now() < deadline {
+        pool.drain_done(&mut done);
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(done.len(), 512, "기다린 질의마다 답이 나와야 합니다");
+    drop(done);
+    assert_eq!(
+        budget.used_bytes(),
+        0,
+        "답이 모두 돌아온 뒤에도 연결의 몫이 남았습니다"
+    );
+}
+
+#[test]
+/// A query that would take its connection past its share of a full budget closes the connection,
+/// as any other growth past it does.
+fn a_query_past_its_share_of_a_full_budget_closes_the_connection() {
+    let peer: SocketAddr = "127.0.0.1:9".parse().unwrap();
+    let (mut client, server) = handshaked_pair(b"doq");
+    let base = crate::transport::quic_memory::QUIC_CONNECTION_BASE_CHARGE;
+    let budget = Arc::new(QuicMemoryBudget::new(base));
+    let mut table = conn_table::<Probe>(server, peer, budget.clone(), 0);
+    let pool = WorkerPool::new(Arc::new(Idle(false)), 1, None).unwrap();
+    let entry = table.conns.get_mut(&SERVER_KEY).unwrap();
+    let ConnState::Open(conn) = &mut entry.state else {
+        unreachable!()
+    };
+    let mut intake = Intake {
+        key: SERVER_KEY,
+        peer,
+        epoch: 7,
+        inflight: &mut entry.inflight,
+        lease: &entry.memory,
+        pool: &pool,
+    };
+    let job = query_job(&intake, 0);
+    assert!(
+        !intake.submit::<Probe>(conn, job),
+        "몫을 넘는 질의를 받았습니다"
+    );
+    assert_eq!(entry.inflight, 0);
+    assert_eq!(budget.used_bytes(), base);
+    assert_eq!(
+        delivered_close(conn, &mut client),
+        Some((onetdns_quic::doq::EXCESSIVE_LOAD, None))
+    );
 }
 
 #[test]
@@ -502,13 +564,7 @@ fn late_answer_to_a_closed_connection_keeps_its_closing_period() {
     );
     let mut answer = Message::query(0, Name::from_str("late.test").unwrap(), RecordType::A);
     answer.header.response = true;
-    let mut done = vec![QueryDone {
-        conn_key: SERVER_KEY,
-        epoch: 7,
-        stream_id: 0,
-        wire: Some(answer.try_encode().unwrap()),
-        max_age: 0,
-    }];
+    let mut done = vec![done_for(&table, 0, Some(answer.try_encode().unwrap()))];
     table.apply_completions(&socket, &mut done, 0);
     let entry = table
         .conns
@@ -706,7 +762,7 @@ fn a_full_budget_spares_a_connection_within_its_share() {
         Probe::default(),
         conn_table(server, peer, budget.clone(), 0),
     );
-    let mut other = QuicMemoryLease::try_new(budget.clone()).unwrap();
+    let other = QuicMemoryLease::try_new(budget.clone()).unwrap();
     assert!(other.refresh(base * 6));
 
     listener.table.drive_timeouts(&listener.socket, 0);

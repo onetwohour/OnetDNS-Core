@@ -1,10 +1,11 @@
 //! Connection memory budget shared by every DoQ and DoH3 listener. With only a per-connection cap,
 //! an attacker multiplies it by the connection count. All QUIC listeners share one atomic counter,
-//! and a connection returns its charge when it goes.
+//! and a connection returns its charge once it and its queries in flight are gone.
 //!
 //! Every connection may hold its share, the budget divided by the connection count, even when the
-//! budget is spent. Beyond its share a connection grows only into room left, and while the total is
-//! over the budget it closes at its next refresh. A few large connections therefore cannot get the
+//! budget is spent; what its queries and their answers hold on the way to a worker and back counts
+//! as its own. Beyond its share a connection grows only into room left, and while the total is over
+//! the budget it closes at its next refresh. A few large connections therefore cannot get the
 //! others closed.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -115,53 +116,100 @@ impl QuicMemoryBudget {
     }
 }
 
-/// One connection's charge; Drop returns it on every removal path.
+/// One connection's charge. Its queries in flight and their answers hold it too, so it is returned
+/// when the last of them is gone, which may be after the connection.
 pub(crate) struct QuicMemoryLease {
     budget: Arc<QuicMemoryBudget>,
-    charged: usize,
+    /// What the connection holds; only the listener that holds the connection changes it.
+    connection: AtomicUsize,
+    /// What its queries and their answers hold outside the connection; see [`QueryCharge`].
+    queries: AtomicUsize,
 }
 
 impl QuicMemoryLease {
     /// None when the budget is full and one more connection would leave each a share smaller than
     /// the base charge; the connection is then refused.
-    pub(crate) fn try_new(budget: Arc<QuicMemoryBudget>) -> Option<Self> {
+    pub(crate) fn try_new(budget: Arc<QuicMemoryBudget>) -> Option<Arc<Self>> {
         budget.leases.fetch_add(1, Ordering::Relaxed);
-        let mut lease = Self { budget, charged: 0 };
-        if lease.charge(QUIC_CONNECTION_BASE_CHARGE) {
-            Some(lease)
-        } else {
-            None
+        let lease = Self {
+            budget,
+            connection: AtomicUsize::new(0),
+            queries: AtomicUsize::new(0),
+        };
+        lease.refresh(0).then(|| Arc::new(lease))
+    }
+
+    /// Grows or shrinks the connection's charge to match the payload it holds. False when the
+    /// connection must close: with its queries it holds more than its share while the budget is
+    /// full.
+    pub(crate) fn refresh(&self, payload_bytes: usize) -> bool {
+        let current = self.connection.load(Ordering::Relaxed);
+        let target = QUIC_CONNECTION_BASE_CHARGE.saturating_add(payload_bytes);
+        if !self.resize(&self.connection, current, target) {
+            return false;
         }
+        !self.budget.overrun() || self.held() <= self.budget.share()
     }
 
-    /// Grows or shrinks the charge to match the payload held. False when the connection must close:
-    /// it holds more than its share while the budget is full.
-    pub(crate) fn refresh(&mut self, payload_bytes: usize) -> bool {
-        self.charge(QUIC_CONNECTION_BASE_CHARGE.saturating_add(payload_bytes))
+    fn held(&self) -> usize {
+        self.connection
+            .load(Ordering::Relaxed)
+            .saturating_add(self.queries.load(Ordering::Relaxed))
     }
 
-    /// Growth the budget refuses leaves the existing charge, which Drop returns.
-    fn charge(&mut self, target: usize) -> bool {
-        if target > self.charged {
-            let additional = target - self.charged;
+    /// Moves the `current` bytes the caller holds in `part` to `target`. Growth the budget refuses
+    /// fails, leaving `part` as it was, when it would take the lease past its share.
+    fn resize(&self, part: &AtomicUsize, current: usize, target: usize) -> bool {
+        if target > current {
+            let additional = target - current;
             if !self.budget.try_reserve(additional) {
-                if target > self.budget.share() {
+                if self.held().saturating_add(additional) > self.budget.share() {
                     return false;
                 }
                 self.budget.reserve_past_limit(additional);
             }
+            part.fetch_add(additional, Ordering::Relaxed);
         } else {
-            self.budget.release(self.charged - target);
+            part.fetch_sub(current - target, Ordering::Relaxed);
+            self.budget.release(current - target);
         }
-        self.charged = target;
-        !self.budget.overrun() || target <= self.budget.share()
+        true
     }
 }
 
 impl Drop for QuicMemoryLease {
     fn drop(&mut self) {
-        self.budget.release(self.charged);
+        self.budget.release(*self.connection.get_mut());
         self.budget.leases.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// The bytes one query or its answer holds outside its connection, on the way to a worker and
+/// back. The connection's lease carries them until the charge is dropped.
+pub(crate) struct QueryCharge {
+    lease: Arc<QuicMemoryLease>,
+    bytes: usize,
+}
+
+impl QueryCharge {
+    pub(crate) fn new(lease: Arc<QuicMemoryLease>) -> Self {
+        Self { lease, bytes: 0 }
+    }
+
+    /// False, leaving the charge as it was, when the connection would then hold more than its
+    /// share of a full budget.
+    pub(crate) fn set(&mut self, bytes: usize) -> bool {
+        let fits = self.lease.resize(&self.lease.queries, self.bytes, bytes);
+        if fits {
+            self.bytes = bytes;
+        }
+        fits
+    }
+}
+
+impl Drop for QueryCharge {
+    fn drop(&mut self) {
+        self.set(0);
     }
 }
 
@@ -174,7 +222,7 @@ mod tests {
     #[test]
     fn leases_share_one_limit_and_release_exactly_once() {
         let budget = Arc::new(QuicMemoryBudget::new(BASE * 2 + 10));
-        let mut first = QuicMemoryLease::try_new(budget.clone()).unwrap();
+        let first = QuicMemoryLease::try_new(budget.clone()).unwrap();
         let second = QuicMemoryLease::try_new(budget.clone()).unwrap();
         assert!(
             QuicMemoryLease::try_new(budget.clone()).is_none(),
@@ -195,9 +243,9 @@ mod tests {
     #[test]
     fn a_full_budget_closes_the_connection_above_its_share() {
         let budget = Arc::new(QuicMemoryBudget::new(BASE * 4));
-        let mut large = QuicMemoryLease::try_new(budget.clone()).unwrap();
+        let large = QuicMemoryLease::try_new(budget.clone()).unwrap();
         assert!(large.refresh(BASE * 3));
-        let mut small = QuicMemoryLease::try_new(budget.clone())
+        let small = QuicMemoryLease::try_new(budget.clone())
             .expect("a new connection gets its share of a full budget");
         assert!(small.refresh(100), "growth within the share is kept");
         assert!(budget.used_bytes() > budget.limit_bytes());
@@ -216,7 +264,7 @@ mod tests {
     fn a_connection_within_its_share_stays_and_one_sweep_ends_an_overrun() {
         let limit = BASE * 8;
         let budget = Arc::new(QuicMemoryBudget::new(limit));
-        let mut leases: Vec<(QuicMemoryLease, usize)> = Vec::new();
+        let mut leases: Vec<(Arc<QuicMemoryLease>, usize)> = Vec::new();
         let mut state = 0x9e37_79b9_7f4a_7c15_u64;
         for round in 0..20_000 {
             state ^= state << 13;
@@ -250,12 +298,12 @@ mod tests {
                 }
                 _ => {}
             }
-            let charged: usize = leases.iter().map(|(lease, _)| lease.charged).sum();
+            let charged: usize = leases.iter().map(|(lease, _)| lease.held()).sum();
             assert_eq!(budget.used_bytes(), charged);
             if round % 64 == 0 {
                 let mut i = 0;
                 while i < leases.len() {
-                    let (lease, payload) = &mut leases[i];
+                    let (lease, payload) = &leases[i];
                     if lease.refresh(*payload) {
                         i += 1;
                     } else {

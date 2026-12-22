@@ -13,7 +13,6 @@ use std::time::{Duration, Instant};
 
 use onetdns_core::tcp::DRAIN_LIMIT;
 use onetdns_core::udp::RecvWait;
-use onetdns_proto::Message;
 use onetdns_quic::params::TransportParams;
 use onetdns_quic::reset::ResetKey;
 use onetdns_quic::retry::{build_retry, parse_initial_header, InitialHeader, RetryKey};
@@ -21,7 +20,7 @@ use onetdns_quic::{packet, ClosePeriod, Connection, H3Connection, QuicDiagnostic
 use onetdns_tls::ServerConfig;
 
 use super::observe;
-use super::quic_memory::{QuicMemoryBudget, QuicMemoryLease, QuicRunControl};
+use super::quic_memory::{QueryCharge, QuicMemoryBudget, QuicMemoryLease, QuicRunControl};
 use super::qworker::{self, QueryDone, QueryJob, WorkerPool};
 use crate::native::NativeServer;
 use table::{ConnEntry, ConnState, ConnTable};
@@ -180,6 +179,7 @@ pub(crate) struct Intake<'a> {
     peer: SocketAddr,
     epoch: u64,
     inflight: &'a mut usize,
+    lease: &'a Arc<QuicMemoryLease>,
     pool: &'a WorkerPool,
 }
 
@@ -196,28 +196,28 @@ impl Intake<'_> {
         self.peer
     }
 
-    /// Answers SERVFAIL at once when no worker takes the query. False when the connection can no
-    /// longer be used. The stream limit the connection advertises bounds the queries in flight on
-    /// it, since a stream returns to the peer only with its answer.
-    pub(crate) fn submit<S: QuicService>(
-        &mut self,
-        conn: &mut S::Conn,
-        req: &Message,
-        job: QueryJob,
-    ) -> bool {
-        let stream_id = job.stream_id;
-        if self.pool.submit(job).is_ok() {
-            *self.inflight += 1;
-            return true;
+    /// Charges nothing until [`Intake::submit`] sizes it.
+    pub(crate) fn charge(&self) -> QueryCharge {
+        QueryCharge::new(self.lease.clone())
+    }
+
+    /// False when the connection would hold more than its share of a full budget; it is then
+    /// closed and the query dropped. The stream limit the connection advertises bounds the queries
+    /// in flight on it, since a stream returns to the peer only with its answer.
+    pub(crate) fn submit<S: QuicService>(&mut self, conn: &mut S::Conn, mut job: QueryJob) -> bool {
+        if !job.charge.set(job.held()) {
+            observe::record_error(
+                S::NAME,
+                "memory_budget",
+                Some(self.peer),
+                "QUIC connection holds more than its share of the full memory budget",
+            );
+            S::abandon(conn, Abandon::ExcessiveLoad);
+            return false;
         }
-        observe::record_error(
-            S::NAME,
-            "worker_queue_full",
-            Some(self.peer),
-            "query worker queue is saturated",
-        );
-        let sent = S::send_answer(conn, stream_id, self.pool.servfail(req), 0);
-        connection_survives::<S>(conn, self.peer, sent)
+        *self.inflight += 1;
+        self.pool.submit(job);
+        true
     }
 }
 
@@ -266,6 +266,15 @@ impl Drop for QuicListener {
     }
 }
 
+/// What the process gives each of its QUIC listeners alike.
+pub(crate) struct QuicCommon {
+    /// One budget for all of them, so their count does not multiply it.
+    pub(crate) memory: Arc<QuicMemoryBudget>,
+    pub(crate) reset_key: ResetKey,
+    /// Workers in each listener's pool.
+    pub(crate) workers: usize,
+}
+
 /// Serves on `socket`, already bound.
 pub(crate) fn serve<S: QuicService>(
     service: S,
@@ -273,8 +282,7 @@ pub(crate) fn serve<S: QuicService>(
     tls: Arc<onetdns_core::SnapshotCell<ServerConfig>>,
     handler: Arc<NativeServer>,
     shutdown: Arc<AtomicBool>,
-    memory_budget: Arc<QuicMemoryBudget>,
-    reset_key: ResetKey,
+    common: QuicCommon,
 ) -> io::Result<QuicListener> {
     let kept = socket.try_clone()?;
     let bound = socket.local_addr()?;
@@ -282,9 +290,8 @@ pub(crate) fn serve<S: QuicService>(
     let listener_stop = stop.clone();
     let wait = RecvWait::new(TIMER_INTERVAL);
     wait.install(&socket)?;
-    let workers = qworker::default_worker_count();
     let (done_notify, wake_source) = qworker::udp_completion_notifier(bound)?;
-    let pool = WorkerPool::new(handler.clone(), workers, workers * 64, Some(done_notify))?;
+    let pool = WorkerPool::new(handler.clone(), common.workers, Some(done_notify))?;
     let thread = thread::Builder::new()
         .name(format!("{}-listener", S::NAME))
         .spawn(move || {
@@ -295,11 +302,11 @@ pub(crate) fn serve<S: QuicService>(
                 pool,
                 wake_source,
                 drops: Box::new(move |source| handler.drops_source(source)),
-                control: QuicRunControl::new(shutdown, listener_stop, memory_budget),
+                control: QuicRunControl::new(shutdown, listener_stop, common.memory),
                 table: ConnTable::new(),
                 base_tp: TransportParams::server_defaults(),
                 retry_key: RetryKey::generate(),
-                reset_key,
+                reset_key: common.reset_key,
                 next_epoch: 0,
                 clock: Instant::now(),
                 last_timer: Instant::now(),
@@ -560,6 +567,7 @@ impl<S: QuicService> Listener<S> {
                     peer: entry.peer,
                     epoch: entry.epoch,
                     inflight: &mut entry.inflight,
+                    lease: &entry.memory,
                     pool: &self.pool,
                 };
                 self.service.dispatch(conn, &mut intake);

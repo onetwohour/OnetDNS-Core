@@ -7,35 +7,24 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use onetdns_proto::Message;
-use onetdns_quic::reset::ResetKey;
 use onetdns_quic::{doq, Connection, QuicError};
 use onetdns_runtime::Transport as RtTransport;
 use onetdns_tls::ServerConfig;
 
 use super::observe;
-use super::quic_listener::{self, Abandon, Intake, QuicListener, QuicService};
-use super::quic_memory::QuicMemoryBudget;
+use super::quic_listener::{self, Abandon, Intake, QuicCommon, QuicListener, QuicService};
 use super::qworker::QueryJob;
 use crate::native::NativeServer;
 
 /// Serves DoQ on `socket`, already bound.
-pub fn serve_doq(
+pub(crate) fn serve_doq(
     socket: UdpSocket,
     tls: Arc<onetdns_core::SnapshotCell<ServerConfig>>,
     handler: Arc<NativeServer>,
     shutdown: Arc<AtomicBool>,
-    memory_budget: Arc<QuicMemoryBudget>,
-    reset_key: ResetKey,
+    common: QuicCommon,
 ) -> io::Result<QuicListener> {
-    quic_listener::serve(
-        Doq,
-        socket,
-        tls,
-        handler,
-        shutdown,
-        memory_budget,
-        reset_key,
-    )
+    quic_listener::serve(Doq, socket, tls, handler, shutdown, common)
 }
 
 /// The reason to close the connection with DOQ_PROTOCOL_ERROR, or None. RFC 9250 makes a non-zero
@@ -101,8 +90,9 @@ impl QuicService for Doq {
                 transport: RtTransport::DoQ,
                 auth_identity: conn.client_auth_identity().cloned(),
                 token: None,
+                charge: intake.charge(),
             };
-            if !intake.submit::<Self>(conn, &req, job) {
+            if !intake.submit::<Self>(conn, job) {
                 return;
             }
         }
@@ -221,8 +211,12 @@ mod tests {
         Arc::new(cfg)
     }
 
-    fn memory_budget() -> Arc<QuicMemoryBudget> {
-        Arc::new(QuicMemoryBudget::default())
+    fn common() -> QuicCommon {
+        QuicCommon {
+            memory: Arc::new(crate::transport::quic_memory::QuicMemoryBudget::default()),
+            reset_key: onetdns_quic::reset::ResetKey::generate(),
+            workers: 2,
+        }
     }
 
     #[test]
@@ -232,8 +226,7 @@ mod tests {
             std::sync::Arc::new(onetdns_core::SnapshotCell::new(self_signed_doq())),
             native_handler(),
             Arc::new(AtomicBool::new(false)),
-            memory_budget(),
-            ResetKey::generate(),
+            common(),
         )
         .unwrap();
         let started = Instant::now();
@@ -349,8 +342,7 @@ mod tests {
             std::sync::Arc::new(onetdns_core::SnapshotCell::new(self_signed_doq())),
             native_handler(),
             Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            memory_budget(),
-            ResetKey::generate(),
+            common(),
         )
         .unwrap();
         let resp = doq_query(l.addr(), "allowed.test", RecordType::A, None);
@@ -369,8 +361,7 @@ mod tests {
             Arc::new(onetdns_core::SnapshotCell::new(self_signed_doq())),
             native_handler_with(acl),
             Arc::new(AtomicBool::new(false)),
-            memory_budget(),
-            ResetKey::generate(),
+            common(),
         )
         .unwrap();
         let cfg = ClientConfig {
@@ -433,8 +424,7 @@ mod tests {
             Arc::new(onetdns_core::SnapshotCell::new(Arc::new(tls))),
             native_handler(),
             Arc::new(AtomicBool::new(false)),
-            memory_budget(),
-            ResetKey::generate(),
+            common(),
         )
         .unwrap();
 
@@ -497,8 +487,7 @@ mod tests {
                 mock_upstream_after(Duration::from_millis(400)),
             ),
             Arc::new(AtomicBool::new(false)),
-            memory_budget(),
-            ResetKey::generate(),
+            common(),
         )
         .unwrap();
         let server = listener.addr();
@@ -596,8 +585,7 @@ mod tests {
             std::sync::Arc::new(onetdns_core::SnapshotCell::new(self_signed_doq())),
             native_handler(),
             Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            memory_budget(),
-            ResetKey::generate(),
+            common(),
         )
         .unwrap();
         let resp = doq_query(l.addr(), "blocked.test", RecordType::A, None);
@@ -613,8 +601,7 @@ mod tests {
             std::sync::Arc::new(onetdns_core::SnapshotCell::new(self_signed_doq())),
             native_handler(),
             Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            memory_budget(),
-            ResetKey::generate(),
+            common(),
         )
         .unwrap();
         let resp = doq_query_with_blackout(
@@ -637,8 +624,7 @@ mod tests {
             std::sync::Arc::new(onetdns_core::SnapshotCell::new(self_signed_doq())),
             native_handler(),
             Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            memory_budget(),
-            ResetKey::generate(),
+            common(),
         )
         .unwrap();
         let resp = doq_query_with_blackout(
@@ -661,8 +647,7 @@ mod tests {
             Arc::new(onetdns_core::SnapshotCell::new(Arc::new(tls))),
             clients.server(),
             Arc::new(AtomicBool::new(false)),
-            memory_budget(),
-            ResetKey::generate(),
+            common(),
         )
         .unwrap();
 

@@ -69,12 +69,7 @@ pub(crate) fn reconcile_dnscrypt(
     } else {
         String::new()
     };
-    // Sized like the plain DNS workers, as they wait on upstreams the same way; `workers` names
-    // plain DNS only, so it is not applied here.
-    let available_cpus = std::thread::available_parallelism()
-        .map(|count| count.get())
-        .unwrap_or(1);
-    let (workers, _) = qworker::plain_dns_worker_counts(0, cfg.backend, available_cpus);
+    let workers = qworker::pool_workers(cfg.backend);
     let wanted: Vec<(String, SocketAddr)> = cfg
         .listen_dnscrypt
         .iter()

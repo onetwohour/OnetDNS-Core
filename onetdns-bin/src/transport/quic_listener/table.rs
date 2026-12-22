@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::net::{SocketAddr, UdpSocket};
+use std::sync::Arc;
 use std::time::Instant;
 
 use onetdns_core::shrink_if_sparse;
@@ -31,8 +32,9 @@ pub(super) struct ConnEntry<C> {
     /// Tells late answers of a finished connection apart.
     pub(super) epoch: u64,
     pub(super) inflight: usize,
-    /// This connection's share of the global QUIC memory budget.
-    pub(super) memory: QuicMemoryLease,
+    /// This connection's share of the global QUIC memory budget, which its queries in flight and
+    /// their answers hold too.
+    pub(super) memory: Arc<QuicMemoryLease>,
 }
 
 fn flush<C: ServerConn>(
@@ -169,6 +171,8 @@ impl<S: QuicService> ConnTable<S> {
                 Some(wire) => S::send_answer(conn, d.stream_id, wire, d.max_age),
                 None => S::cancel(conn, d.stream_id),
             };
+            // The answer now counts in the connection's payload, which `settle` charges.
+            drop(d.charge);
             connection_survives::<S>(conn, entry.peer, sent);
             if !entry.settle::<S>(socket, "send_datagram") {
                 closed.push(d.conn_key);

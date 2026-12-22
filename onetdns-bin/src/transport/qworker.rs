@@ -1,5 +1,6 @@
 //! Query worker pool, so one slow query does not hold up the fast ones behind it. The receiver only
-//! queues; workers resolve and report completion.
+//! queues; workers resolve and report completion. The queue takes every query: a connection has no
+//! more in flight than the streams it is allowed, and each query and answer is charged to it.
 //!
 //! A panic fails only its own query: it is caught and turned into a minimal failure response, and
 //! the worker moves on.
@@ -17,9 +18,9 @@ use onetdns_proto::{Message, ResponseCode};
 use onetdns_runtime::{Handler, RequestCtx, Transmit, Transport as RtTransport};
 
 use super::quic_listener::ConnKey;
+use super::quic_memory::QueryCharge;
 use crate::native::NativeServer;
 
-#[derive(Debug)]
 pub struct QueryJob {
     pub conn_key: ConnKey,
     /// Tells late answers for a finished connection apart.
@@ -33,17 +34,25 @@ pub struct QueryJob {
     pub auth_identity: Option<Arc<str>>,
     /// The identity of a DoH3 path token a client entry lists.
     pub token: Option<TokenIdentity>,
+    /// Charges the job's bytes, and then its answer's, to the connection.
+    pub charge: QueryCharge,
 }
 
-#[derive(Debug)]
+impl QueryJob {
+    pub fn held(&self) -> usize {
+        std::mem::size_of::<Self>() + self.query.capacity()
+    }
+}
+
 pub struct QueryDone {
     pub conn_key: ConnKey,
     pub epoch: u64,
     pub stream_id: u64,
-    /// None when no answer could be made.
+    /// None when no answer could be made, or the connection could not hold it.
     pub wire: Option<Vec<u8>>,
     /// HTTP cache freshness lifetime; DoH3 uses it, DoQ ignores it.
     pub max_age: u32,
+    pub charge: QueryCharge,
 }
 
 /// Only the code that built the response has the Message, so the lifetime, which only HTTP
@@ -131,7 +140,6 @@ struct Shared {
     queue: Mutex<Queue>,
     not_empty: Condvar,
     exited: Condvar,
-    capacity: usize,
     done: Mutex<VecDeque<QueryDone>>,
     done_notify: Option<DoneNotify>,
 }
@@ -145,7 +153,6 @@ impl WorkerPool {
     pub fn new(
         resolver: Arc<dyn Resolve>,
         workers: usize,
-        capacity: usize,
         done_notify: Option<DoneNotify>,
     ) -> io::Result<Self> {
         let shared = Arc::new(Shared {
@@ -157,7 +164,6 @@ impl WorkerPool {
             }),
             not_empty: Condvar::new(),
             exited: Condvar::new(),
-            capacity: capacity.max(1),
             done: Mutex::new(VecDeque::new()),
             done_notify,
         });
@@ -189,31 +195,15 @@ impl WorkerPool {
         })
     }
 
-    /// Returns the job when the queue is full or closed.
-    pub fn submit(&self, job: QueryJob) -> Result<(), Box<QueryJob>> {
+    /// A stopped pool drops the job; the listener stops it only after it stops reading.
+    pub fn submit(&self, job: QueryJob) {
         let mut q = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
-        if q.closed || q.jobs.len() >= self.shared.capacity {
-            return Err(Box::new(job));
+        if q.closed {
+            return;
         }
         q.jobs.push_back(job);
         drop(q);
         self.shared.not_empty.notify_one();
-        Ok(())
-    }
-
-    /// SERVFAIL for a query no worker will take.
-    pub fn servfail(&self, req: &Message) -> Vec<u8> {
-        let mut m = Message::default();
-        m.header.id = req.header.id;
-        m.header.response = true;
-        m.header.opcode = req.header.opcode;
-        m.header.recursion_desired = req.header.recursion_desired;
-        m.header.recursion_available = self.shared.resolver.recursion_available(req.header.opcode);
-        m.header.checking_disabled = req.header.checking_disabled;
-        m.header.rcode = ResponseCode::ServFail.0;
-        m.questions = req.questions.clone();
-        m.try_encode()
-            .expect("A minimal SERVFAIL built from a parsed request can always be encoded")
     }
 
     pub fn drain_done(&self, out: &mut Vec<QueryDone>) {
@@ -283,10 +273,15 @@ fn worker_loop(shared: &Arc<Shared>) {
             Err(_) => servfail_wire_from_raw(&job.query, resolver)
                 .map(|wire| ResolvedAnswer { wire, max_age: 0 }),
         };
-        let (wire, max_age) = match answer {
+        let (mut wire, max_age) = match answer {
             Some(answer) => (Some(answer.wire), answer.max_age),
             None => (None, 0),
         };
+        let mut charge = job.charge;
+        let held = std::mem::size_of::<QueryDone>() + wire.as_ref().map_or(0, Vec::capacity);
+        if !charge.set(held) {
+            wire = None;
+        }
         let should_notify = {
             let mut done = shared.done.lock().unwrap_or_else(|e| e.into_inner());
             let was_empty = done.is_empty();
@@ -296,6 +291,7 @@ fn worker_loop(shared: &Arc<Shared>) {
                 stream_id: job.stream_id,
                 wire,
                 max_age,
+                charge,
             });
             was_empty
         };
@@ -355,13 +351,6 @@ fn servfail_wire_from_raw(query: &[u8], resolver: &dyn Resolve) -> Option<Vec<u8
     Some(wire)
 }
 
-pub fn default_worker_count() -> usize {
-    std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-        .clamp(2, 16)
-}
-
 const RECURSIVE_UDP_WORKERS_PER_CPU: usize = 5;
 const FORWARD_UDP_WORKERS_PER_CPU: usize = 4;
 
@@ -387,11 +376,20 @@ pub(crate) fn plain_dns_worker_counts(
     (udp_workers, cpus)
 }
 
+/// Workers for each DNSCrypt and QUIC listener. They wait on upstreams as the plain DNS workers
+/// do, so they are counted the same way; `workers` names plain DNS only and is not applied.
+pub(crate) fn pool_workers(backend: BackendKind) -> usize {
+    let cpus = std::thread::available_parallelism().map_or(1, |count| count.get());
+    plain_dns_worker_counts(0, backend, cpus).0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::transport::quic_memory::{QuicMemoryBudget, QuicMemoryLease};
 
     fn job(id: u8) -> QueryJob {
+        let budget = Arc::new(QuicMemoryBudget::default());
         QueryJob {
             conn_key: [id; 8],
             epoch: 1,
@@ -401,6 +399,7 @@ mod tests {
             transport: RtTransport::DoQ,
             auth_identity: None,
             token: None,
+            charge: QueryCharge::new(QuicMemoryLease::try_new(budget).unwrap()),
         }
     }
 
@@ -447,9 +446,9 @@ mod tests {
                 max_age: 0,
             })
         });
-        let pool = WorkerPool::new(resolve, 3, 16, None).unwrap();
+        let pool = WorkerPool::new(resolve, 3, None).unwrap();
         for i in 0..8 {
-            pool.submit(job(i)).expect("submit");
+            pool.submit(job(i));
         }
         let done = collect_done(&pool, 8);
         assert_eq!(done.len(), 8);
@@ -470,14 +469,13 @@ mod tests {
                 max_age: 0,
             })
         });
-        let pool = WorkerPool::new(resolve, 2, 32, None).unwrap();
+        let pool = WorkerPool::new(resolve, 2, None).unwrap();
         pool.submit(QueryJob {
             conn_key: [0xFF; 8],
             ..job(1)
-        })
-        .expect("submit slow");
+        });
         for i in 2..6 {
-            pool.submit(job(i)).expect("submit fast");
+            pool.submit(job(i));
         }
         let start = std::time::Instant::now();
         let mut fast = 0;
@@ -499,7 +497,9 @@ mod tests {
     }
 
     #[test]
-    fn pool_rejects_when_full() {
+    /// The queue takes every query while the workers are busy, and each gets its answer once they
+    /// are free.
+    fn pool_queues_every_query_while_its_workers_are_busy() {
         let gate = Arc::new((Mutex::new(false), Condvar::new()));
         let g = gate.clone();
         let resolve = resolver(false, move |j: &QueryJob| {
@@ -513,24 +513,50 @@ mod tests {
                 max_age: 0,
             })
         });
-        let pool = WorkerPool::new(resolve, 1, 2, None).unwrap();
-
-        let mut accepted = 0;
-        let mut rejected = 0;
-        for i in 0..10 {
-            match pool.submit(job(i)) {
-                Ok(()) => accepted += 1,
-                Err(_) => rejected += 1,
-            }
+        let pool = WorkerPool::new(resolve, 1, None).unwrap();
+        for i in 0..=u8::MAX {
+            pool.submit(job(i));
         }
-        assert!(rejected > 0, "포화 시 일부는 반려되어야");
-        assert!(accepted >= 1);
-
         {
             let (lock, cv) = &*gate;
             *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
             cv.notify_all();
         }
+        assert_eq!(
+            collect_done(&pool, 256).len(),
+            256,
+            "워커가 바쁜 동안 받은 질의마다 답이 나와야 한다"
+        );
+        pool.shutdown_by(Instant::now() + std::time::Duration::from_secs(5));
+    }
+
+    #[test]
+    /// The listener then resets the answer's stream, as for any query left unanswered.
+    fn an_answer_past_its_share_of_a_full_budget_is_dropped() {
+        let base = crate::transport::quic_memory::QUIC_CONNECTION_BASE_CHARGE;
+        let resolve = resolver(false, |j: &QueryJob| {
+            Some(ResolvedAnswer {
+                wire: vec![0; j.query.len()],
+                max_age: 0,
+            })
+        });
+        let pool = WorkerPool::new(resolve, 1, None).unwrap();
+        let budget = Arc::new(QuicMemoryBudget::new(base + 4096));
+        let lease = QuicMemoryLease::try_new(budget.clone()).unwrap();
+        for (len, answered) in [(1024, true), (8192, false)] {
+            pool.submit(QueryJob {
+                query: vec![0; len],
+                charge: QueryCharge::new(lease.clone()),
+                ..job(1)
+            });
+            let done = collect_done(&pool, 1);
+            assert_eq!(
+                done[0].wire.is_some(),
+                answered,
+                "{len} 바이트 답을 연결의 몫에 맞게 다루지 않았다"
+            );
+        }
+        assert_eq!(budget.used_bytes(), base, "답의 몫이 돌아오지 않았다");
         pool.shutdown_by(Instant::now() + std::time::Duration::from_secs(5));
     }
 
@@ -548,8 +574,8 @@ mod tests {
             let _ = cv.wait_timeout_while(open, Duration::from_secs(3), |open| !*open);
             None
         });
-        let pool = WorkerPool::new(resolve, 1, 4, None).unwrap();
-        pool.submit(job(1)).unwrap();
+        let pool = WorkerPool::new(resolve, 1, None).unwrap();
+        pool.submit(job(1));
         started_rx
             .recv_timeout(Duration::from_secs(2))
             .expect("작업자가 질의를 맡아야 합니다");
@@ -566,29 +592,6 @@ mod tests {
             elapsed < Duration::from_secs(1),
             "해석 중인 작업자를 기한이 지나도록 기다렸습니다: {elapsed:?}"
         );
-    }
-
-    #[test]
-    /// RA follows the resolver, since it says what the server offers. RFC 4035 has a server copy
-    /// CD into every response.
-    fn servfail_echoes_id_and_question() {
-        let mut req = Message::query(
-            0xBEEF,
-            onetdns_proto::Name::from_str("x.test").unwrap(),
-            onetdns_proto::RecordType::A,
-        );
-        for (recursion, checking_disabled) in [(false, true), (true, false)] {
-            req.header.checking_disabled = checking_disabled;
-            let pool =
-                WorkerPool::new(resolver(recursion, |_: &QueryJob| None), 1, 1, None).unwrap();
-            let parsed = Message::parse(&pool.servfail(&req)).unwrap();
-            assert_eq!(parsed.header.id, 0xBEEF);
-            assert!(parsed.header.response);
-            assert_eq!(parsed.header.rcode, ResponseCode::ServFail.0);
-            assert_eq!(parsed.header.recursion_available, recursion);
-            assert_eq!(parsed.header.checking_disabled, checking_disabled);
-            assert_eq!(parsed.questions.len(), 1);
-        }
     }
 
     #[test]
@@ -630,8 +633,8 @@ mod tests {
                 max_age: 0,
             })
         });
-        let pool = WorkerPool::new(resolve, 1, 4, Some(notify)).unwrap();
-        pool.submit(job(7)).unwrap();
+        let pool = WorkerPool::new(resolve, 1, Some(notify)).unwrap();
+        pool.submit(job(7));
 
         let mut packet = [0u8; 8];
         let (n, source) = listener.recv_from(&mut packet).unwrap();
@@ -656,7 +659,7 @@ mod tests {
                     max_age: 0,
                 })
             });
-            let pool = WorkerPool::new(resolve, 1, 4, None).unwrap();
+            let pool = WorkerPool::new(resolve, 1, None).unwrap();
             let request1 = Message::query(
                 0x1111,
                 onetdns_proto::Name::from_str("panic.example").unwrap(),
@@ -671,8 +674,8 @@ mod tests {
             first.query = request1.try_encode().unwrap();
             let mut second = job(2);
             second.query = request2.try_encode().unwrap();
-            pool.submit(first).unwrap();
-            pool.submit(second).unwrap();
+            pool.submit(first);
+            pool.submit(second);
 
             let done = collect_done(&pool, 2);
             assert_eq!(done.len(), 2);
