@@ -180,7 +180,6 @@ impl Reactor {
         let AwaitingKeys {
             msg,
             terminal,
-            fetches,
             tried,
         } = *awaiting;
         let ns_budget = pslot.ns_budget;
@@ -190,7 +189,6 @@ impl Reactor {
             root,
             msg,
             terminal,
-            fetches,
             tried,
             ns_budget,
             now,

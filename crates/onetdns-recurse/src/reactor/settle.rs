@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use onetdns_proto::{Message, Name, RData, RecordType};
 
 use super::session::{Session, SessionEnd};
-use super::{AwaitingKeys, Completion, Parked, Reactor, RootCtx, Slot, SlotKind, MAX_KEY_FETCHES};
+use super::{AwaitingKeys, Completion, Parked, Reactor, RootCtx, Slot, SlotKind};
 use crate::response::{sanitize_terminal_response, Terminal};
 use crate::validate::{bogus_servfail, SecurityStatus};
 use crate::Recursor;
@@ -148,7 +148,6 @@ impl Reactor {
                             root,
                             final_msg,
                             terminal,
-                            0,
                             Vec::new(),
                             ns_budget,
                             now,
@@ -226,7 +225,6 @@ impl Reactor {
         mut root: RootCtx,
         mut msg: Message,
         terminal: Terminal,
-        fetches: usize,
         tried: Vec<Vec<u8>>,
         ns_budget: usize,
         now: Instant,
@@ -241,7 +239,7 @@ impl Reactor {
             if let Some((zone, servers)) = r.first_chain_zone_missing_dnskey(chain, &tried) {
                 let key = zone.canonical_key();
                 let in_flight = self.key_fetches.get(&key).copied();
-                if fetches < MAX_KEY_FETCHES && (in_flight.is_some() || self.has_child_capacity()) {
+                if in_flight.is_some() || self.has_child_capacity() {
                     let mut tried = tried;
                     tried.push(key);
                     let sf_key = root.sf_key.clone();
@@ -252,7 +250,6 @@ impl Reactor {
                         awaiting: Some(Box::new(AwaitingKeys {
                             msg,
                             terminal,
-                            fetches: fetches + 1,
                             tried,
                         })),
                         ns_budget,

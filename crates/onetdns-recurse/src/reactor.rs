@@ -115,10 +115,8 @@ struct AwaitingKeys {
     msg: Message,
     terminal: crate::response::Terminal,
 
-    /// DNSKEY sets fetched so far; capped by `MAX_KEY_FETCHES`.
-    fetches: usize,
-
-    /// Zones already tried, so none is fetched twice.
+    /// Zones already tried, so none is fetched twice. They lie on the referral path, which only
+    /// goes deeper, so the name's labels bound the fetches.
     tried: Vec<Vec<u8>>,
 }
 
@@ -145,9 +143,6 @@ struct Slot {
     /// Side-resolution budget left, inherited from the parent and shared with children.
     ns_budget: usize,
 }
-
-/// DNSKEY sets one validation may fetch, so a long chain cannot pin this server.
-const MAX_KEY_FETCHES: usize = 20;
 
 /// One event-driven lane running many resolutions at once, one per worker thread. It takes no
 /// locks, so it is never shared between threads.
