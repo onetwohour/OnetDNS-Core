@@ -691,7 +691,7 @@ fn h2_client_fetches_configs_and_sends_oblivious_messages() {
     ));
     assert_eq!(
         client.query("dns.test", "/dns-query", b"dns").unwrap(),
-        b"dns",
+        b"\0\0s",
         "the connection stays usable after an error status"
     );
     drop(client);

@@ -17,13 +17,21 @@ pub(crate) fn read_frame_into<S: Read>(
         Err(_) => return Err(H2Error::Io),
     }
     let h = FrameHeader::parse(&hdr).ok_or(H2Error::Protocol)?;
-    if h.length as usize > DEFAULT_MAX_FRAME {
-        return Err(H2Error::Protocol);
-    }
-    reserve_within(payload, h.length as usize, DEFAULT_MAX_FRAME);
-    payload.resize(h.length as usize, 0);
+    let len = payload_len(&h)?;
+    reserve_within(payload, len, DEFAULT_MAX_FRAME);
+    payload.resize(len, 0);
     read_exact(stream, payload)?;
     Ok(h)
+}
+
+/// The payload length `header` declares. This side never advertises a larger frame size than the
+/// default, so a longer frame breaks the protocol.
+pub(crate) fn payload_len(header: &FrameHeader) -> Result<usize, H2Error> {
+    let len = header.length as usize;
+    if len > DEFAULT_MAX_FRAME {
+        return Err(H2Error::Protocol);
+    }
+    Ok(len)
 }
 
 #[cfg(test)]

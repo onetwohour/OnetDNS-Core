@@ -222,12 +222,8 @@ fn roundtrip(
         return Err(ForwardError::BadResponse);
     }
 
-    let mut q = wire.to_vec();
-    q[0] = 0;
-    q[1] = 0;
-
     arm_probe(conn, deadline);
-    let answer = conn.client.query_probed(server_name, path, &q, |stream| {
+    let answer = conn.client.query_probed(server_name, path, wire, |stream| {
         stream.inner_mut().set_deadline(deadline);
     });
     let body = match answer {

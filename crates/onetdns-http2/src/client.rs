@@ -1,49 +1,15 @@
+//! The HTTP/2 client: [`H2Connection`] speaks the protocol, and [`H2Client`] runs one over a
+//! blocking stream.
+
+mod connection;
+
 use std::io::{Read, Write};
 
-use crate::frame::{error_code, flags, frame_type, settings, DEFAULT_MAX_FRAME};
-use crate::hpack::{self, Decoder};
-use crate::wire::{read_frame_into, send_frame, strip_headers, strip_padding, Outgoing};
-use crate::{
-    is_connection_specific_field, valid_header_field, valid_trailer_section, Fields, H2Error,
-};
-
-/// The largest DNS message.
-const MAX_DNS_RESPONSE: usize = u16::MAX as usize;
-
-/// The media type a POST carries, the one a 200 response must carry back, and the body cap. A GET
-/// without a response media type takes any.
-#[derive(Clone, Copy)]
-struct Payload {
-    request_type: Option<&'static str>,
-    response_type: Option<&'static str>,
-    max_body: usize,
-}
-
-const DNS: Payload = Payload {
-    request_type: Some("application/dns-message"),
-    response_type: Some("application/dns-message"),
-    max_body: MAX_DNS_RESPONSE,
-};
-
-const OBLIVIOUS: Payload = Payload {
-    request_type: Some(crate::server::ODOH_MEDIA_TYPE),
-    response_type: Some(crate::server::ODOH_MEDIA_TYPE),
-    max_body: crate::server::MAX_ODOH_MESSAGE,
-};
-
-const OHTTP: Payload = Payload {
-    request_type: Some(crate::server::OHTTP_REQUEST_MEDIA_TYPE),
-    response_type: Some(crate::server::OHTTP_RESPONSE_MEDIA_TYPE),
-    max_body: crate::server::MAX_OHTTP_RESPONSE,
-};
-
-/// ObliviousDoHConfigs, a list with a 16-bit length, or Oblivious HTTP key configurations. Targets
-/// serve them with differing media types.
-const KEY_CONFIGS: Payload = Payload {
-    request_type: None,
-    response_type: None,
-    max_body: 2 + u16::MAX as usize,
-};
+use crate::frame::{flags, frame_type};
+use crate::wire::read_frame_into;
+use crate::H2Error;
+pub use connection::{H2Connection, H2Response};
+use connection::{Payload, KEY_CONFIGS, OBLIVIOUS, OHTTP};
 
 /// What an opaque relayed POST carries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,156 +20,40 @@ pub enum ObliviousMedia {
     Ohttp,
 }
 
-/// Also advertised to the peer in SETTINGS.
-const MAX_RESPONSE_HEADERS: usize = 32 * 1024;
-
-/// Cancelled streams remembered. RFC 9113 lets an endpoint bound how long it drops frames for
-/// streams it reset. The server stops sending on a stream once it reads RST_STREAM, so late frames
-/// arrive within a few queries; a frame for a forgotten stream is a protocol error, like one for an
-/// unknown stream.
-const MAX_CANCELLED_STREAMS: usize = 8;
-
-/// Extracts status and content length from response headers. Exactly one :status is allowed; with a
-/// duplicate pseudo-header, implementations disagree on which value counts. Interim 1xx and final
-/// responses follow the same rules, and HTTP/2 has no 101.
-///
-/// A 200 must carry one content-type, the request's, and a body within its cap. Other statuses are
-/// not read, so neither is checked: rejecting a 404 text/html here would turn a status error into a
-/// protocol error.
-///
-/// `None` means a rule was broken; the caller treats it as a protocol error.
-fn response_metadata(headers: &Fields, payload: Payload) -> Option<(u16, Option<usize>)> {
-    let mut status = None;
-    let mut content_length = None;
-    let mut content_types = 0usize;
-    let mut expected_type = false;
-    let mut regular_seen = false;
-
-    if headers.list_size() > MAX_RESPONSE_HEADERS {
-        return None;
-    }
-    for (name, value) in headers.iter() {
-        if !valid_header_field(name, value) {
-            return None;
-        }
-        if name.starts_with(b":") {
-            if regular_seen || name != b":status" || status.is_some() {
-                return None;
-            }
-            if value.len() != 3 || !value.iter().all(u8::is_ascii_digit) {
-                return None;
-            }
-            let parsed = ((value[0] - b'0') as u16) * 100
-                + ((value[1] - b'0') as u16) * 10
-                + (value[2] - b'0') as u16;
-            if !(100..=599).contains(&parsed) || parsed == 101 {
-                return None;
-            }
-            status = Some(parsed);
-            continue;
-        }
-
-        regular_seen = true;
-        if is_connection_specific_field(name) || name == b"te" {
-            return None;
-        }
-        if name == b"content-length" {
-            if value.is_empty() || !value.iter().all(u8::is_ascii_digit) {
-                return None;
-            }
-            let length = std::str::from_utf8(value).ok()?.parse::<usize>().ok()?;
-            if content_length.replace(length).is_some() {
-                return None;
-            }
-        } else if name == b"content-type" {
-            content_types += 1;
-            expected_type = payload
-                .response_type
-                .is_none_or(|media_type| value.eq_ignore_ascii_case(media_type.as_bytes()));
-        }
-    }
-
-    let status = status?;
-    let typed = match payload.response_type {
-        Some(_) => content_types == 1 && expected_type,
-        None => content_types <= 1,
-    };
-    if status == 200 && (!typed || content_length.is_some_and(|length| length > payload.max_body)) {
-        return None;
-    }
-    Some((status, content_length))
-}
-
-/// A body that differs from the announced length is a protocol error.
-fn complete_body(body: Vec<u8>, content_length: Option<usize>) -> Result<Vec<u8>, H2Error> {
-    if content_length.is_some_and(|length| length != body.len()) {
-        return Err(H2Error::Protocol);
-    }
-    Ok(body)
-}
-
-/// HTTP/2 client for a DoH upstream. `S` provides the transport (TLS); this type handles only
-/// framing and headers.
+/// HTTP/2 client for a DoH upstream, a request at a time. `S` provides the transport (TLS);
+/// [`H2Connection`] does the HTTP/2.
 pub struct H2Client<S> {
-    /// Frames wait here until the client next reads. What an answer leaves queued, such as the
-    /// window update for its last DATA, goes out with the next request.
-    out: Outgoing<S>,
-
-    dec: Decoder,
-
-    /// Clients use only odd stream IDs.
-    next_id: u32,
-
-    peer_settings_seen: bool,
-
-    /// Streams reset without reading the body. Frames the server sent before it saw the reset are
-    /// dropped while the stream is listed.
-    cancelled: Vec<u32>,
-
-    /// The last frame read and the last header block decoded, kept so reading a response allocates
-    /// neither.
+    stream: S,
+    conn: H2Connection,
+    /// The last frame read, kept so reading a response does not allocate for it.
     frame: Vec<u8>,
-    fields: Fields,
 }
 
 impl<S: Read + Write> H2Client<S> {
-    /// Sends the preface and initial SETTINGS. Server push is disabled: this client does not handle
-    /// it, and a push it did not disable is a protocol error that drops the connection. The header
-    /// list cap is advertised too, so the peer does not send oversized headers.
+    /// Sends the preface and SETTINGS in one write.
     pub fn connect(stream: S) -> Result<Self, H2Error> {
-        let mut out = Outgoing::new(stream);
-        out.write_all(crate::frame::PREFACE)
-            .map_err(|_| H2Error::Io)?;
-
-        let mut settings_payload = Vec::with_capacity(12);
-        settings_payload.extend_from_slice(&settings::ENABLE_PUSH.to_be_bytes());
-        settings_payload.extend_from_slice(&0u32.to_be_bytes());
-        settings_payload.extend_from_slice(&settings::MAX_HEADER_LIST_SIZE.to_be_bytes());
-        settings_payload.extend_from_slice(&(MAX_RESPONSE_HEADERS as u32).to_be_bytes());
-        send_frame(&mut out, frame_type::SETTINGS, 0, 0, &settings_payload)?;
-        out.send()?;
-        Ok(H2Client {
-            out,
-            dec: Decoder::new(4096),
-            next_id: 1,
-            peer_settings_seen: false,
-            cancelled: Vec::new(),
+        let mut client = H2Client {
+            stream,
+            conn: H2Connection::new(),
             frame: Vec::new(),
-            fields: Fields::default(),
-        })
+        };
+        client.send()?;
+        Ok(client)
     }
 
     pub fn stream_mut(&mut self) -> &mut S {
-        self.out.stream()
+        &mut self.stream
     }
 
+    /// POSTs DNS `dns_wire` with ID 0, as [`H2Connection::query`] does.
     pub fn query(
         &mut self,
         authority: &str,
         path: &str,
         dns_wire: &[u8],
     ) -> Result<Vec<u8>, H2Error> {
-        self.query_inner(authority, path, Some(dns_wire), DNS, false, |_| {})
+        let stream = self.conn.query(authority, path, dns_wire)?;
+        self.response(stream, false, |_| {})
     }
 
     /// Sends a PING with the query for a two-stage deadline. A reused connection may be dead, and
@@ -217,7 +67,8 @@ impl<S: Read + Write> H2Client<S> {
         dns_wire: &[u8],
         on_alive: impl FnOnce(&mut S),
     ) -> Result<Vec<u8>, H2Error> {
-        self.query_inner(authority, path, Some(dns_wire), DNS, true, on_alive)
+        let stream = self.conn.query(authority, path, dns_wire)?;
+        self.response(stream, true, on_alive)
     }
 
     /// `query_probed` for an ObliviousDoHMessage or an Encapsulated Request. A non-200 status comes
@@ -235,17 +86,17 @@ impl<S: Read + Write> H2Client<S> {
             ObliviousMedia::Odoh => OBLIVIOUS,
             ObliviousMedia::Ohttp => OHTTP,
         };
-        self.query_inner(authority, path, Some(message), payload, true, on_alive)
+        self.request(authority, path, Some(message), payload, true, on_alive)
     }
 
     /// GETs the key configurations at `path`: an Oblivious DoH target's ObliviousDoHConfigs or an
     /// Oblivious HTTP gateway's keys.
     pub fn key_configs(&mut self, authority: &str, path: &str) -> Result<Vec<u8>, H2Error> {
-        self.query_inner(authority, path, None, KEY_CONFIGS, false, |_| {})
+        self.request(authority, path, None, KEY_CONFIGS, false, |_| {})
     }
 
     /// POSTs `body`, or GETs without one.
-    fn query_inner(
+    fn request(
         &mut self,
         authority: &str,
         path: &str,
@@ -254,429 +105,89 @@ impl<S: Read + Write> H2Client<S> {
         probe: bool,
         on_alive: impl FnOnce(&mut S),
     ) -> Result<Vec<u8>, H2Error> {
-        let sid = self.allocate_stream_id()?;
-
-        let clen = body.map(|body| body.len().to_string());
-        let mut headers: Vec<(&str, &str)> = vec![
-            (":method", if body.is_some() { "POST" } else { "GET" }),
-            (":scheme", "https"),
-            (":authority", authority),
-            (":path", path),
-        ];
-        if let Some(media_type) = payload.response_type {
-            headers.push(("accept", media_type));
-        }
-        if let (Some(media_type), Some(clen)) = (payload.request_type, &clen) {
-            headers.push(("content-type", media_type));
-            headers.push(("content-length", clen));
-        }
-
-        let block = hpack::encode_response(&headers);
-        let end = if body.is_some() { 0 } else { flags::END_STREAM };
-        send_frame(
-            &mut self.out,
-            frame_type::HEADERS,
-            flags::END_HEADERS | end,
-            sid,
-            &block,
-        )?;
-
-        match body {
-            None => {}
-            Some([]) => send_frame(&mut self.out, frame_type::DATA, flags::END_STREAM, sid, &[])?,
-            Some(body) => {
-                const INITIAL_CONNECTION_WINDOW: usize = 65_535;
-                if body.len() > INITIAL_CONNECTION_WINDOW {
-                    return Err(H2Error::Protocol);
-                }
-                let mut chunks = body.chunks(DEFAULT_MAX_FRAME).peekable();
-                while let Some(chunk) = chunks.next() {
-                    let fl = if chunks.peek().is_none() {
-                        flags::END_STREAM
-                    } else {
-                        0
-                    };
-                    send_frame(&mut self.out, frame_type::DATA, fl, sid, chunk)?;
-                }
-            }
-        }
-        let ping_token = u64::from(sid).to_be_bytes();
-        if probe {
-            send_frame(&mut self.out, frame_type::PING, 0, 0, &ping_token)?;
-        }
-
-        self.read_response(sid, ping_token, payload, on_alive)
+        let stream = self.conn.request(authority, path, body, payload)?;
+        self.response(stream, probe, on_alive)
     }
 
-    /// Errors past 31 bits, which would enter the reserved bit; wrapping around would reuse old IDs
-    /// and mix up responses. The connection must then be replaced.
-    fn allocate_stream_id(&mut self) -> Result<u32, H2Error> {
-        let sid = self.next_id;
-        if sid == 0 || sid > 0x7fff_ffff {
-            return Err(H2Error::Refused);
-        }
-        self.next_id = sid
-            .checked_add(2)
-            .filter(|next| *next <= 0x7fff_ffff)
-            .unwrap_or(0);
-        Ok(sid)
-    }
-
-    /// Returns consumed window to both the connection and the stream. Opening only one stalls a
-    /// large response midway, because the peer cannot send the rest.
-    fn replenish_receive_window(
-        &mut self,
-        sid: u32,
-        amount: usize,
-        stream_open: bool,
-    ) -> Result<(), H2Error> {
-        if amount == 0 {
+    /// Writes what the connection has queued. A write that fails leaves nothing to send again: the
+    /// server may have taken part of a frame.
+    fn send(&mut self) -> Result<(), H2Error> {
+        let out = self.conn.output();
+        if out.is_empty() {
             return Ok(());
         }
-        let increment = u32::try_from(amount)
-            .ok()
-            .filter(|increment| *increment <= 0x7fff_ffff)
-            .ok_or(H2Error::Protocol)?
-            .to_be_bytes();
-        send_frame(&mut self.out, frame_type::WINDOW_UPDATE, 0, 0, &increment)?;
-        if stream_open {
-            send_frame(&mut self.out, frame_type::WINDOW_UPDATE, 0, sid, &increment)?;
-        }
-        Ok(())
+        let sent = self
+            .stream
+            .write_all(out)
+            .and_then(|()| self.stream.flush());
+        out.clear();
+        sent.map_err(|_| H2Error::Io)
     }
 
-    /// Resets a stream whose body will not be read, and remembers it. The reset goes out at once,
-    /// not with the next request: until it arrives the server keeps sending a body nobody reads, and
-    /// once the stream window fills it holds the stream open, taking a concurrent-stream slot.
-    fn cancel(&mut self, sid: u32) -> Result<(), H2Error> {
-        send_frame(
-            &mut self.out,
-            frame_type::RST_STREAM,
-            0,
-            sid,
-            &error_code::CANCEL.to_be_bytes(),
-        )?;
-        self.out.send()?;
-        if self.cancelled.len() == MAX_CANCELLED_STREAMS {
-            self.cancelled.remove(0);
-        }
-        self.cancelled.push(sid);
-        Ok(())
-    }
-
-    /// Reads frames until this stream's response is complete, handling other streams' frames and
-    /// control frames (SETTINGS, PING, WINDOW_UPDATE) on the way. A response is any number of 1xx
-    /// interim responses, the final response, the body, and at most one trailer section. The body
-    /// is capped at content-length, or at the absolute cap without one, so an endless upstream
-    /// cannot eat memory.
+    /// Reads frames until `stream`'s response ends, with a PING sent first if `probe`. Answers what
+    /// the server asks on the way, such as SETTINGS and PING, before each read.
     ///
     /// `H2Error::BadStatus` means the final status was not 200. Only that stream is reset, without
-    /// reading the body, so the connection stays usable.
-    #[expect(clippy::too_many_lines)]
-    fn read_response(
+    /// reading the body, so the connection stays usable. The reset goes out at once, not with the
+    /// next request: until it arrives the server keeps sending a body nobody reads.
+    fn response(
         &mut self,
-        sid: u32,
-        ping_token: [u8; 8],
-        expected: Payload,
+        stream: u32,
+        probe: bool,
         on_alive: impl FnOnce(&mut S),
     ) -> Result<Vec<u8>, H2Error> {
-        let mut body = Vec::new();
-        let mut final_seen = false;
-        let mut content_length: Option<usize> = None;
+        let token = u64::from(stream).to_be_bytes();
+        if probe {
+            self.conn.ping(token);
+        }
         let mut on_alive = Some(on_alive);
+        let mut ended = None;
         loop {
-            self.out.send()?;
-            let h = read_frame_into(self.out.stream(), &mut self.frame)?;
-            let payload = self.frame.as_slice();
-
-            let fresh = (h.stream_id == sid
+            self.send()?;
+            if let Some(response) = ended {
+                return answer(response);
+            }
+            let h = read_frame_into(&mut self.stream, &mut self.frame)?;
+            let fresh = (h.stream_id == stream
                 && matches!(h.frame_type, frame_type::HEADERS | frame_type::DATA))
                 || (h.frame_type == frame_type::PING
                     && h.has_flag(flags::ACK)
-                    && payload == ping_token);
+                    && self.frame == token);
             if fresh {
                 if let Some(alive) = on_alive.take() {
-                    alive(self.out.stream());
+                    alive(&mut self.stream);
                 }
             }
-            if !self.peer_settings_seen {
-                if h.frame_type != frame_type::SETTINGS || h.has_flag(flags::ACK) {
-                    return Err(H2Error::Protocol);
+            self.conn.receive(h, &self.frame, |id, response| {
+                if id == stream {
+                    ended = Some(response);
                 }
-                self.peer_settings_seen = true;
-            }
-            match h.frame_type {
-                frame_type::SETTINGS if !h.has_flag(flags::ACK) => {
-                    if h.stream_id != 0 || payload.len() % 6 != 0 {
-                        return Err(H2Error::Protocol);
-                    }
-                    for setting in payload.chunks_exact(6) {
-                        let id = u16::from_be_bytes([setting[0], setting[1]]);
-                        let value =
-                            u32::from_be_bytes([setting[2], setting[3], setting[4], setting[5]]);
-                        match id {
-                            settings::ENABLE_PUSH if value != 0 => return Err(H2Error::Protocol),
-                            settings::INITIAL_WINDOW_SIZE if value > 0x7fff_ffff => {
-                                return Err(H2Error::Protocol)
-                            }
-                            settings::MAX_FRAME_SIZE if !(16_384..=16_777_215).contains(&value) => {
-                                return Err(H2Error::Protocol)
-                            }
-                            _ => {}
-                        }
-                    }
-                    send_frame(&mut self.out, frame_type::SETTINGS, flags::ACK, 0, &[])?;
-                }
-                frame_type::SETTINGS if h.stream_id != 0 || !payload.is_empty() => {
-                    return Err(H2Error::Protocol)
-                }
-                frame_type::SETTINGS => {}
-                frame_type::PING if !h.has_flag(flags::ACK) => {
-                    if h.stream_id != 0 || payload.len() != 8 {
-                        return Err(H2Error::Protocol);
-                    }
-                    send_frame(&mut self.out, frame_type::PING, flags::ACK, 0, payload)?;
-                }
-                frame_type::PING if h.stream_id != 0 || payload.len() != 8 => {
-                    return Err(H2Error::Protocol)
-                }
-                frame_type::PING => {}
-                frame_type::GOAWAY => {
-                    if h.stream_id != 0 || payload.len() < 8 {
-                        return Err(H2Error::Protocol);
-                    }
-                    // RFC 9113: the server answers streams up to the one it names and processed
-                    // none after it. Either way this connection opens no more.
-                    self.next_id = 0;
-                    let last =
-                        u32::from_be_bytes(payload[..4].try_into().map_err(|_| H2Error::Protocol)?)
-                            & 0x7fff_ffff;
-                    if sid > last {
-                        return Err(H2Error::Refused);
-                    }
-                }
-                frame_type::RST_STREAM => {
-                    if h.stream_id == 0 || payload.len() != 4 {
-                        return Err(H2Error::Protocol);
-                    }
-                    if h.stream_id == sid {
-                        return Err(if payload[..] == error_code::REFUSED_STREAM.to_be_bytes() {
-                            H2Error::Refused
-                        } else {
-                            H2Error::Protocol
-                        });
-                    }
-                }
-                frame_type::WINDOW_UPDATE => {
-                    if payload.len() != 4 {
-                        return Err(H2Error::Protocol);
-                    }
-                    let increment =
-                        u32::from_be_bytes(payload[..4].try_into().map_err(|_| H2Error::Protocol)?)
-                            & 0x7fff_ffff;
-                    if increment == 0 {
-                        return Err(H2Error::Protocol);
-                    }
-                }
-                frame_type::PRIORITY if h.stream_id == 0 || payload.len() != 5 => {
-                    return Err(H2Error::Protocol)
-                }
-                frame_type::PRIORITY => {}
-                frame_type::HEADERS if h.stream_id == sid => {
-                    if !h.has_flag(flags::END_HEADERS) {
-                        return Err(H2Error::Protocol);
-                    }
-                    let blk = strip_headers(payload, h.flags)?;
-                    self.dec
-                        .decode(blk, &mut self.fields)
-                        .ok_or(H2Error::Protocol)?;
-                    let end_stream = h.has_flag(flags::END_STREAM);
-                    if final_seen {
-                        // HEADERS after the final response are trailers, and trailers end the
-                        // stream.
-                        if !end_stream || !valid_trailer_section(&self.fields) {
-                            return Err(H2Error::Protocol);
-                        }
-                        return complete_body(body, content_length);
-                    }
-                    let (status, length) =
-                        response_metadata(&self.fields, expected).ok_or(H2Error::Protocol)?;
-                    match status {
-                        // An interim response only delays the final one: it has no body and does
-                        // not end the stream.
-                        100..=199 if end_stream => return Err(H2Error::Protocol),
-                        100..=199 => {}
-                        200 => {
-                            final_seen = true;
-                            content_length = length;
-                            if end_stream {
-                                return complete_body(body, content_length);
-                            }
-                        }
-                        _ => {
-                            // A stream the server ended is already closed; there is nothing to
-                            // reset.
-                            if !end_stream {
-                                self.cancel(sid)?;
-                            }
-                            return Err(H2Error::BadStatus(status));
-                        }
-                    }
-                }
-                frame_type::DATA if h.stream_id == sid => {
-                    if !final_seen {
-                        return Err(H2Error::Protocol);
-                    }
-                    let data = strip_padding(payload, h.flags)?;
-                    if body.len().saturating_add(data.len()) > expected.max_body {
-                        return Err(H2Error::Protocol);
-                    }
-                    body.extend_from_slice(data);
-
-                    let _ = self.replenish_receive_window(
-                        sid,
-                        payload.len(),
-                        !h.has_flag(flags::END_STREAM),
-                    );
-                    if h.has_flag(flags::END_STREAM) {
-                        return complete_body(body, content_length);
-                    }
-                }
-                frame_type::DATA if self.cancelled.contains(&h.stream_id) => {
-                    // Bodies of reset streams use connection window too. Not returning what was
-                    // dropped shrinks the window with every error response until responses stall.
-                    self.replenish_receive_window(h.stream_id, payload.len(), false)?;
-                }
-                frame_type::HEADERS if self.cancelled.contains(&h.stream_id) => {
-                    // Dropped headers still have to be decoded to keep the HPACK dynamic table in
-                    // sync with the server.
-                    if !h.has_flag(flags::END_HEADERS) {
-                        return Err(H2Error::Protocol);
-                    }
-                    let blk = strip_headers(payload, h.flags)?;
-                    self.dec
-                        .decode(blk, &mut self.fields)
-                        .ok_or(H2Error::Protocol)?;
-                }
-                frame_type::HEADERS
-                | frame_type::DATA
-                | frame_type::PUSH_PROMISE
-                | frame_type::CONTINUATION => return Err(H2Error::Protocol),
-                _ => {}
-            }
+            })?;
         }
+    }
+}
+
+/// What the one request a blocking caller waits on comes to.
+fn answer(response: H2Response) -> Result<Vec<u8>, H2Error> {
+    match response {
+        H2Response::Body(body) => Ok(body),
+        H2Response::Status(status) => Err(H2Error::BadStatus(status)),
+        H2Response::Refused => Err(H2Error::Refused),
+        // The connection is replaced rather than trusted after its server reset a request.
+        H2Response::Reset => Err(H2Error::Protocol),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::frame::{FrameHeader, FRAME_HEADER_LEN};
+    use crate::frame::{error_code, settings, FrameHeader, DEFAULT_MAX_FRAME, FRAME_HEADER_LEN};
+    use crate::hpack;
     use crate::serve_doh;
-    use crate::wire::read_frame;
+    use crate::wire::{read_frame, send_frame};
     use onetdns_core::test_sockets::{deadline_accept, deadline_connect};
     use std::net::{TcpListener, TcpStream};
     use std::thread;
-
-    fn owned_headers(headers: &[(&[u8], &[u8])]) -> Fields {
-        headers.iter().copied().collect()
-    }
-
-    #[test]
-    fn response_headers_reject_duplicate_status_bad_type_and_oversized_length() {
-        let duplicate: [(&[u8], &[u8]); 3] = [
-            (b":status", b"200"),
-            (b":status", b"200"),
-            (b"content-type", b"application/dns-message"),
-        ];
-        assert!(response_metadata(&owned_headers(&duplicate), DNS).is_none());
-
-        let bad_type: [(&[u8], &[u8]); 2] =
-            [(b":status", b"200"), (b"content-type", b"text/plain")];
-        assert!(response_metadata(&owned_headers(&bad_type), DNS).is_none());
-
-        let two_types = owned_headers(&[
-            (b":status", b"200"),
-            (b"content-type", b"application/dns-message"),
-            (b"content-type", b"application/dns-message"),
-        ]);
-        assert!(response_metadata(&two_types, DNS).is_none());
-
-        let oversized = (MAX_DNS_RESPONSE + 1).to_string();
-        let oversized_headers = owned_headers(&[
-            (b":status", b"200"),
-            (b"content-type", b"application/dns-message"),
-            (b"content-length", oversized.as_bytes()),
-        ]);
-        assert!(response_metadata(&oversized_headers, DNS).is_none());
-    }
-
-    #[test]
-    /// An ODoH request takes back only its own media type, within the ObliviousDoHMessage cap.
-    fn oblivious_responses_carry_their_own_media_type() {
-        let dns_typed = owned_headers(&[
-            (b":status", b"200"),
-            (b"content-type", b"application/dns-message"),
-        ]);
-        assert!(response_metadata(&dns_typed, OBLIVIOUS).is_none());
-
-        let largest = crate::server::MAX_ODOH_MESSAGE.to_string();
-        let message = owned_headers(&[
-            (b":status", b"200"),
-            (b"content-type", b"application/oblivious-dns-message"),
-            (b"content-length", largest.as_bytes()),
-        ]);
-        assert_eq!(
-            response_metadata(&message, OBLIVIOUS),
-            Some((200, Some(crate::server::MAX_ODOH_MESSAGE)))
-        );
-        assert!(
-            response_metadata(&message, DNS).is_none(),
-            "a DoH query must not take an ODoH message for an answer"
-        );
-
-        let encapsulated = owned_headers(&[
-            (b":status", b"200"),
-            (b"content-type", b"message/ohttp-res"),
-        ]);
-        assert_eq!(response_metadata(&encapsulated, OHTTP), Some((200, None)));
-        let request_typed = owned_headers(&[
-            (b":status", b"200"),
-            (b"content-type", b"message/ohttp-req"),
-        ]);
-        assert!(
-            response_metadata(&request_typed, OHTTP).is_none(),
-            "a relay must not pass on a request as a response"
-        );
-        let too_long = (crate::server::MAX_OHTTP_RESPONSE + 1).to_string();
-        let too_long = owned_headers(&[
-            (b":status", b"200"),
-            (b"content-type", b"message/ohttp-res"),
-            (b"content-length", too_long.as_bytes()),
-        ]);
-        assert!(response_metadata(&too_long, OHTTP).is_none());
-    }
-
-    #[test]
-    /// Rejecting them would turn a status error into a protocol error.
-    fn error_status_is_not_judged_as_a_dns_answer() {
-        let html = owned_headers(&[(b":status", b"404"), (b"content-type", b"text/html")]);
-        assert_eq!(response_metadata(&html, DNS), Some((404, None)));
-
-        let page_length = (MAX_DNS_RESPONSE + 1).to_string();
-        let long_page = owned_headers(&[
-            (b":status", b"404"),
-            (b"content-type", b"text/html"),
-            (b"content-length", page_length.as_bytes()),
-        ]);
-        assert_eq!(
-            response_metadata(&long_page, DNS),
-            Some((404, Some(MAX_DNS_RESPONSE + 1)))
-        );
-
-        let bare = owned_headers(&[(b":status", b"503")]);
-        assert_eq!(response_metadata(&bare, DNS), Some((503, None)));
-    }
 
     #[test]
     fn error_page_yields_bad_status() {
@@ -695,31 +206,6 @@ mod tests {
             ],
         );
         assert!(matches!(result, Err(H2Error::BadStatus(404))), "{result:?}");
-    }
-
-    #[test]
-    fn response_headers_reject_invalid_field_syntax() {
-        let valid: [(&[u8], &[u8]); 2] = [
-            (b":status", b"200"),
-            (b"content-type", b"application/dns-message"),
-        ];
-        for (name, value) in [
-            (&b"bad\0name"[..], &b"value"[..]),
-            (&b"x-test"[..], &b"bad\rvalue"[..]),
-            (&b"x-test"[..], &b" leading"[..]),
-            (&b"te"[..], &b"trailers"[..]),
-        ] {
-            let mut headers = owned_headers(&valid);
-            headers.push(name, value);
-            assert!(
-                response_metadata(&headers, DNS).is_none(),
-                "{name:?}: {value:?}"
-            );
-        }
-
-        let mut bad_length = owned_headers(&valid);
-        bad_length.push(b"content-length", b"+3");
-        assert!(response_metadata(&bad_length, DNS).is_none());
     }
 
     #[test]
@@ -1315,29 +801,6 @@ mod tests {
     }
 
     #[test]
-    fn stream_ids_never_wrap_into_the_reserved_bit() {
-        let mut client = H2Client::connect(std::io::Cursor::new(Vec::new())).unwrap();
-        client.next_id = 0x7fff_ffff;
-        assert!(matches!(client.allocate_stream_id(), Ok(0x7fff_ffff)));
-        assert!(matches!(client.allocate_stream_id(), Err(H2Error::Refused)));
-    }
-
-    #[test]
-    /// A long-lived connection to a server that only returns errors would grow the list by one per
-    /// query.
-    fn cancelled_streams_are_bounded() {
-        let mut client = H2Client::connect(std::io::Cursor::new(Vec::new())).unwrap();
-        for sid in (1..).step_by(2).take(MAX_CANCELLED_STREAMS + 1) {
-            client.cancel(sid).unwrap();
-        }
-        assert_eq!(client.cancelled.len(), MAX_CANCELLED_STREAMS);
-        assert!(
-            !client.cancelled.contains(&1),
-            "가장 오래전에 끊은 스트림을 잊지 않았습니다"
-        );
-    }
-
-    #[test]
     /// Left on, the peer fills resources this client never uses.
     fn client_preface_disables_unsupported_server_push() {
         let mut client = H2Client::connect(std::io::Cursor::new(Vec::new())).unwrap();
@@ -1387,17 +850,15 @@ mod tests {
         let tcp = deadline_connect(addr);
         let mut client = H2Client::connect(tcp).unwrap();
 
-        let q1 = vec![0xAB, 0xCD, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00];
-        let r1 = client.query("dns.test", "/dns-query", &q1).unwrap();
-        let mut e1 = q1.clone();
-        e1.reverse();
-        assert_eq!(r1, e1);
-
-        let q2 = vec![0x11, 0x22, 0x33, 0x44, 0x55];
-        let r2 = client.query("dns.test", "/dns-query", &q2).unwrap();
-        let mut e2 = q2.clone();
-        e2.reverse();
-        assert_eq!(r2, e2);
+        // The server sees each query with ID 0 and sends it back reversed.
+        let r1 = client
+            .query("dns.test", "/dns-query", &[0xAB, 0xCD, 0x01, 0x02])
+            .unwrap();
+        assert_eq!(r1, [0x02, 0x01, 0x00, 0x00]);
+        let r2 = client
+            .query("dns.test", "/dns-query", &[0x11, 0x22, 0x33, 0x44, 0x55])
+            .unwrap();
+        assert_eq!(r2, [0x55, 0x44, 0x33, 0x00, 0x00]);
 
         drop(client);
         server.join().ok();

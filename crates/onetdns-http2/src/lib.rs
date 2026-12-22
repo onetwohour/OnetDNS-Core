@@ -14,7 +14,7 @@ pub mod server;
 pub(crate) mod table;
 pub(crate) mod wire;
 
-pub use client::{H2Client, ObliviousMedia};
+pub use client::{H2Client, H2Connection, H2Response, ObliviousMedia};
 pub use fields::Fields;
 pub use server::{
     serve_doh, serve_doh_h1, serve_doh_h1_with_deadline_reset, serve_doh_with_deadline_reset,
