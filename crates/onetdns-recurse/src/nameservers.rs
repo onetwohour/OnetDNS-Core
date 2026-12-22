@@ -334,10 +334,10 @@ impl Recursor {
 fn ipv6_route_available() -> bool {
     use std::sync::atomic::{AtomicU64, Ordering};
     const RECHECK_SECS: u64 = 30;
-    /// The last check time (Unix seconds) in the upper bits, the result in the lowest bit; 0 means
-    /// not checked yet.
+    /// The last check time (seconds of uptime, which the wall clock cannot move) in the upper bits,
+    /// the result in the lowest bit; 0 means not checked yet.
     static LAST: AtomicU64 = AtomicU64::new(0);
-    let now = onetdns_core::unix_now();
+    let now = onetdns_core::uptime().as_secs();
     let last = LAST.load(Ordering::Relaxed);
     if last != 0 && now.saturating_sub(last >> 1) < RECHECK_SECS {
         return last & 1 == 1;
