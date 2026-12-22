@@ -1377,7 +1377,7 @@ fn stub_resolvers(plan: &ChainPlan) -> Result<Vec<(String, Arc<dyn native::Resol
             }
             let guarded: Arc<dyn native::Resolver> = Arc::new(cache::CacheLayer::failure_guard(
                 Arc::new(native::NativeBackend::forward(zone.forwarder(ups))),
-                64,
+                plan.cache_size,
             ));
             Ok((suffix.clone(), guarded))
         })

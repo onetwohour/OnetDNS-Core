@@ -277,6 +277,35 @@ fn servfail_not_cached() {
 }
 
 #[test]
+fn failures_are_remembered_for_as_many_questions_as_answers() {
+    const CAPACITY: usize = 10_000;
+    let cache = NativeCache::new(CAPACITY, 1, 0, 1, 0, 1);
+    // Half, so that no shard overflows from keys hashing unevenly.
+    let requests: Vec<_> = (0..CAPACITY / 2)
+        .map(|i| {
+            let name = Name::from_str(&format!("n{i}.failure.test")).unwrap();
+            Message::query(1, name, RecordType::A)
+        })
+        .collect();
+    for request in &requests {
+        let key = FailureKey::from_request(request).unwrap();
+        cache.remember_failure(cache.epoch(), key);
+    }
+    let remembered = requests
+        .iter()
+        .filter(|request| {
+            let key = FailureKey::from_request(request).unwrap();
+            cache.failure(key.as_slice(), request).is_some()
+        })
+        .count();
+    assert_eq!(
+        remembered,
+        requests.len(),
+        "응답 캐시 용량 안의 실패를 잊었습니다"
+    );
+}
+
+#[test]
 fn repeated_failures_increase_backoff_after_expiry() {
     let cache = NativeCache::new(64, 1, 0, 1, 0, 1);
     let request = Message::query(

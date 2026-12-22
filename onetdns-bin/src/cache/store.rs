@@ -65,7 +65,7 @@ impl NativeCache {
     ) -> Self {
         Self {
             table: Table::new(capacity, shards, ENTRY_ALLOWANCE),
-            failures: Sharded::maps(capacity.clamp(64, 4096)),
+            failures: Sharded::maps(capacity),
             epoch: AtomicU64::new(0),
             min_ttl,
             max_ttl,
