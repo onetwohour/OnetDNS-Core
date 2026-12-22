@@ -68,23 +68,52 @@ pub(crate) fn worker_batch_size(workers: usize) -> usize {
     batch_size_for(workers, cpus)
 }
 
-/// What a UDP worker does while its handler resolves through the reactor. Ignored outside Unix.
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// What a UDP worker does while its handler resolves through the reactor. Only Unix has one.
 pub enum Reactor {
-    /// The listener has no reactor: every query takes the synchronous loop.
+    /// Every query takes the synchronous loop.
     Off,
     /// Runs the reactor loop over its socket.
-    Drive,
-    /// Waits while another worker drives the reactor over the same socket. The reactor never
-    /// stalls on upstreams, so a second loop over the socket adds only wake-ups: every loop polling
-    /// it wakes for each datagram.
-    Spare,
+    #[cfg(unix)]
+    Drive(Arc<Fallbacks>),
+    /// Resolves the queries the reactor of its socket leaves to the synchronous path. A second
+    /// reactor loop over the socket would only wake for every datagram.
+    #[cfg(unix)]
+    Spare(Arc<Fallbacks>),
+}
+
+/// One role for each handle in `socks`, dealt round-robin over the `sockets` distinct sockets as
+/// `sys::fan_out_udp` deals them. The first worker on a socket drives its reactor and the others
+/// are its spares.
+pub(crate) fn roles(
+    socks: &[UdpSocket],
+    sockets: usize,
+    reactor: bool,
+) -> std::io::Result<Vec<Reactor>> {
+    #[cfg(unix)]
+    if reactor {
+        let mut queues = Vec::with_capacity(sockets);
+        for (first, sock) in socks.iter().take(sockets).enumerate() {
+            let spares = (socks.len() - first - 1) / sockets;
+            queues.push(Arc::new(Fallbacks::new(spares, receive_buffer(sock)?)));
+        }
+        let role = |i: usize| {
+            let queue = queues[i % sockets].clone();
+            if i < sockets {
+                Reactor::Drive(queue)
+            } else {
+                Reactor::Spare(queue)
+            }
+        };
+        return Ok((0..socks.len()).map(role).collect());
+    }
+    let _ = (sockets, reactor);
+    Ok(socks.iter().map(|_| Reactor::Off).collect())
 }
 
 /// In a reactor server the worker switches loops whenever the handler's answer changes. That
 /// answer changes when the config is replaced, so reading it once at thread start would keep
-/// queries away from a reactor enabled later. A spare asks again every `poll_interval`, as the
-/// synchronous loop does while idle.
+/// queries away from a reactor enabled later. A spare with nothing to resolve asks again every
+/// `poll_interval`, as the synchronous loop does while idle.
 pub fn worker<H: Handler>(
     sock: UdpSocket,
     handler: Arc<H>,
@@ -94,23 +123,187 @@ pub fn worker<H: Handler>(
     poll_interval: std::time::Duration,
 ) {
     #[cfg(unix)]
-    if reactor != Reactor::Off {
+    if let Reactor::Drive(fallbacks) | Reactor::Spare(fallbacks) = &reactor {
+        let drives = matches!(reactor, Reactor::Drive(_));
+        let handler = handler.as_ref();
         while !shutdown.load(Ordering::Relaxed) {
             if !handler.reactor_active() {
-                blocking_worker(&sock, handler.as_ref(), &shutdown, batch_size, || {
+                blocking_worker(&sock, handler, &shutdown, batch_size, || {
                     handler.reactor_active()
                 });
-            } else if reactor == Reactor::Drive {
-                reactor_worker(&sock, handler.as_ref(), &shutdown);
+            } else if drives {
+                reactor_worker(&sock, handler, &shutdown, fallbacks);
+                fallbacks.wake_spares();
+                // A spare that saw the reactor stop may have left before the loop's last round.
+                let no_wait = std::time::Duration::ZERO;
+                resolve_fallbacks(&sock, handler, &shutdown, fallbacks, no_wait, || true);
             } else {
-                std::thread::sleep(poll_interval);
+                resolve_fallbacks(&sock, handler, &shutdown, fallbacks, poll_interval, || {
+                    !handler.reactor_active()
+                });
             }
         }
         return;
     }
-    #[cfg(not(unix))]
     let _ = (reactor, poll_interval);
     blocking_worker(&sock, handler.as_ref(), &shutdown, batch_size, || false);
+}
+
+static FALLBACKS_DROPPED: AtomicU64 = AtomicU64::new(0);
+
+/// UDP queries dropped because the queue of their socket's synchronous path was full.
+pub fn fallbacks_dropped() -> u64 {
+    FALLBACKS_DROPPED.load(Ordering::Relaxed)
+}
+
+/// The queries a socket's reactor leaves to the synchronous path, waiting for one of the socket's
+/// spare workers. The synchronous path may wait on an upstream, and the reactor loop is the only
+/// reader of its socket.
+#[cfg(unix)]
+pub struct Fallbacks {
+    held: std::sync::Mutex<Held>,
+    arrived: std::sync::Condvar,
+    spares: usize,
+}
+
+#[cfg(unix)]
+struct Held {
+    queries: std::collections::VecDeque<Fallback>,
+    bytes: usize,
+    /// The socket's receive buffer: the memory the kernel would have spent on these datagrams had
+    /// the reactor left them unread. Like a full receive buffer, a full queue drops what arrives.
+    capacity: usize,
+}
+
+#[cfg(unix)]
+struct Fallback {
+    packet: Box<[u8]>,
+    src: std::net::SocketAddr,
+}
+
+#[cfg(unix)]
+impl Fallback {
+    fn bytes(packet: usize) -> usize {
+        packet + std::mem::size_of::<Self>()
+    }
+}
+
+#[cfg(unix)]
+impl Fallbacks {
+    fn new(spares: usize, capacity: usize) -> Self {
+        Fallbacks {
+            held: std::sync::Mutex::new(Held {
+                queries: std::collections::VecDeque::new(),
+                bytes: 0,
+                capacity,
+            }),
+            arrived: std::sync::Condvar::new(),
+            spares,
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Held> {
+        self.held.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Holds the query for a spare, or drops it when the queue is full. False when the socket has
+    /// no spare, so the reactor loop resolves the query itself.
+    fn hold(&self, packet: &[u8], src: std::net::SocketAddr) -> bool {
+        if self.spares == 0 {
+            return false;
+        }
+        let bytes = Fallback::bytes(packet.len());
+        let mut held = self.lock();
+        if held.bytes + bytes > held.capacity {
+            FALLBACKS_DROPPED.fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
+        held.bytes += bytes;
+        held.queries.push_back(Fallback {
+            packet: packet.into(),
+            src,
+        });
+        drop(held);
+        self.arrived.notify_one();
+        true
+    }
+
+    /// The oldest query held, after waiting up to `wait` for one.
+    fn take(&self, wait: std::time::Duration) -> Option<Fallback> {
+        let mut held = self.lock();
+        if held.queries.is_empty() && !wait.is_zero() {
+            held = self
+                .arrived
+                .wait_timeout(held, wait)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        let query = held.queries.pop_front()?;
+        held.bytes -= Fallback::bytes(query.packet.len());
+        Some(query)
+    }
+
+    /// So the spares see at once that the reactor loop stopped.
+    fn wake_spares(&self) {
+        self.arrived.notify_all();
+    }
+}
+
+/// The receive buffer the kernel gives the socket.
+#[cfg(unix)]
+fn receive_buffer(sock: &UdpSocket) -> std::io::Result<usize> {
+    use std::os::fd::AsRawFd;
+    let mut size: libc::c_int = 0;
+    let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: `size` and `len` outlive the call, and `len` holds the size of `size`.
+    let rc = unsafe {
+        libc::getsockopt(
+            sock.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_RCVBUF,
+            (&mut size as *mut libc::c_int).cast(),
+            &mut len,
+        )
+    };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(usize::try_from(size).unwrap_or(0))
+}
+
+/// Resolves held queries, one round each as the synchronous loop has, waiting up to `wait` for
+/// each, until none is held and `leave` returns true. At shutdown it stops within the drain budget
+/// the reactor loop has.
+#[cfg(unix)]
+fn resolve_fallbacks<H: Handler>(
+    sock: &UdpSocket,
+    handler: &H,
+    shutdown: &AtomicBool,
+    fallbacks: &Fallbacks,
+    wait: std::time::Duration,
+    leave: impl Fn() -> bool,
+) {
+    let mut writer = Writer::with_limit(SERVER_UDP_MAX);
+    let mut drain_until = None;
+    loop {
+        if shutdown.load(Ordering::Relaxed) {
+            let until = *drain_until.get_or_insert_with(|| Instant::now() + REACTOR_DRAIN_BUDGET);
+            if Instant::now() >= until {
+                return;
+            }
+        }
+        let Some(query) = fallbacks.take(wait) else {
+            if shutdown.load(Ordering::Relaxed) || leave() {
+                return;
+            }
+            continue;
+        };
+        handler.begin_round();
+        if process_datagram(handler, &query.packet, query.src, Now::read(), &mut writer) {
+            send_or_record(sock, &writer.buf, query.src);
+        }
+        handler.end_round();
+    }
 }
 
 /// Returns when `leave` returns true.
@@ -229,7 +422,8 @@ const REACTOR_DRAIN_BUDGET: std::time::Duration = std::time::Duration::from_mill
 
 /// Polls the listener and the upstream exchanges in progress in one loop. A new query is answered
 /// at once on a cache hit and otherwise submitted, and the loop moves on; unlike the blocking
-/// worker, the thread never stalls on upstream. Returns when the handler turns the reactor off.
+/// worker, the thread never stalls on upstream. A query the reactor cannot take goes to
+/// `fallbacks`. Returns when the handler turns the reactor off.
 ///
 /// At most 64 queries are accepted per round, or polling of submitted exchanges would keep
 /// slipping. While the reactor has no free slot the listener is not polled: the queries left
@@ -238,7 +432,12 @@ const REACTOR_DRAIN_BUDGET: std::time::Duration = std::time::Duration::from_mill
 /// Receives and sends do not block, but the socket itself stays blocking: its mode is shared by
 /// every handle to it, including the synchronous workers and a process the socket was handed to.
 #[cfg(unix)]
-fn reactor_worker<H: Handler>(sock: &UdpSocket, handler: &H, shutdown: &AtomicBool) {
+fn reactor_worker<H: Handler>(
+    sock: &UdpSocket,
+    handler: &H,
+    shutdown: &AtomicBool,
+    fallbacks: &Fallbacks,
+) {
     use std::os::fd::AsRawFd;
     let listener_fd = sock.as_raw_fd();
     let mut recv = [0u8; MAX_UDP_REQUEST + 1];
@@ -293,7 +492,7 @@ fn reactor_worker<H: Handler>(sock: &UdpSocket, handler: &H, shutdown: &AtomicBo
                 if packet.len() < 12 || packet[2] & 0x80 != 0 {
                     continue;
                 }
-                if reactor_datagram(handler, packet, src, now, &mut writer) {
+                if reactor_datagram(handler, packet, src, now, &mut writer, fallbacks) {
                     send_or_record(sock, &writer.buf, src);
                 }
             }
@@ -361,8 +560,8 @@ fn reactor_advance<H: Handler>(
     });
 }
 
-/// One datagram of the reactor loop: answered from the cache, handed to the reactor, or resolved
-/// on the synchronous path. Contains a panic as `process_datagram` does, since one loop serves the
+/// One datagram of the reactor loop: answered from the cache, handed to the reactor, or left to
+/// the synchronous path. Contains a panic as `process_datagram` does, since one loop serves the
 /// whole socket. True when `writer` holds a response to send.
 #[cfg(unix)]
 fn reactor_datagram<H: Handler>(
@@ -371,6 +570,7 @@ fn reactor_datagram<H: Handler>(
     src: std::net::SocketAddr,
     now: Now,
     writer: &mut Writer,
+    fallbacks: &Fallbacks,
 ) -> bool {
     let handled = onetdns_core::isolation::catch_request(|| {
         let ctx = RequestCtx {
@@ -390,7 +590,7 @@ fn reactor_datagram<H: Handler>(
             crate::ReactorDisposition::Respond => !writer.buf.is_empty(),
             crate::ReactorDisposition::Drop | crate::ReactorDisposition::Submitted => false,
             crate::ReactorDisposition::Fallback => {
-                process_datagram(handler, packet, src, now, writer)
+                !fallbacks.hold(packet, src) && process_datagram(handler, packet, src, now, writer)
             }
         }
     });
@@ -816,496 +1016,4 @@ fn truncated(req: &Message, original: &Message) -> Message {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use onetdns_proto::{Edns, Name, Question, RecordType};
-
-    struct CountingWireHandler(AtomicU64);
-
-    impl Handler for CountingWireHandler {
-        fn handle(&self, _request: &Message, _ctx: &RequestCtx<'_>) -> Option<Message> {
-            None
-        }
-
-        fn handle_udp_wire(
-            &self,
-            _packet: &[u8],
-            _ctx: &RequestCtx<'_>,
-            _out: &mut Writer,
-            _now: Now,
-        ) -> crate::WireDisposition {
-            self.0.fetch_add(1, Ordering::Relaxed);
-            crate::WireDisposition::Drop
-        }
-    }
-
-    struct FormErrHandler;
-
-    impl Handler for FormErrHandler {
-        fn handle(&self, _request: &Message, _ctx: &RequestCtx<'_>) -> Option<Message> {
-            None
-        }
-
-        fn handle_unparsable(&self, packet: &[u8], _ctx: &RequestCtx<'_>) -> Option<Message> {
-            let mut response = Message::default();
-            response.header.id = u16::from_be_bytes([packet[0], packet[1]]);
-            response.header.response = true;
-            response.header.rcode = 1;
-            Some(response)
-        }
-    }
-
-    #[test]
-    /// Without this the client gets no response, the failure RFC 8906 points out. Handler unit
-    /// tests cannot see this wiring, so the worker side is checked here.
-    fn an_unparsable_datagram_reaches_the_handler_instead_of_being_dropped() {
-        // A header that announces two questions but carries one.
-        let mut packet = vec![0u8; 12];
-        packet[0..2].copy_from_slice(&0x0abcu16.to_be_bytes());
-        packet[4..6].copy_from_slice(&2u16.to_be_bytes());
-        packet.extend_from_slice(&[2, b'n', b's', 0, 0, 1, 0, 1]);
-        assert!(Message::parse(&packet).is_err(), "대조군이 무효입니다");
-
-        let mut writer = Writer::with_limit(SERVER_UDP_MAX);
-        assert!(process_datagram(
-            &FormErrHandler,
-            &packet,
-            "192.0.2.1:53000".parse().unwrap(),
-            Now::read(),
-            &mut writer,
-        ));
-        let response = Message::parse(&writer.buf).expect("응답을 읽지 못했습니다");
-        assert_eq!(response.header.id, 0x0abc);
-        assert_eq!(response.header.rcode, 1);
-    }
-
-    #[test]
-    fn udp_batch_shrinks_only_when_workers_outnumber_cpus() {
-        assert_eq!(batch_size_for(1, 1), FULL_UDP_BATCH);
-        assert_eq!(batch_size_for(4, 4), FULL_UDP_BATCH);
-        assert_eq!(batch_size_for(5, 4), SHARED_UDP_BATCH);
-        assert_eq!(batch_size_for(112, 28), SHARED_UDP_BATCH);
-        assert_eq!(batch_size_for(1, 0), FULL_UDP_BATCH);
-    }
-
-    #[test]
-    fn oversized_udp_payload_is_dropped_before_the_wire_handler() {
-        let handler = CountingWireHandler(AtomicU64::new(0));
-        let packet = vec![0u8; MAX_UDP_REQUEST + 1];
-        let mut writer = Writer::with_limit(SERVER_UDP_MAX);
-
-        assert!(!process_datagram(
-            &handler,
-            &packet,
-            "192.0.2.1:53000".parse().unwrap(),
-            Now::read(),
-            &mut writer,
-        ));
-        assert_eq!(handler.0.load(Ordering::Relaxed), 0);
-
-        let max_sized_packet = vec![0u8; MAX_UDP_REQUEST];
-        assert!(!process_datagram(
-            &handler,
-            &max_sized_packet,
-            "192.0.2.1:53000".parse().unwrap(),
-            Now::read(),
-            &mut writer,
-        ));
-        assert_eq!(handler.0.load(Ordering::Relaxed), 1);
-    }
-
-    #[test]
-    fn truncated_response_never_exceeds_negotiated_udp_limit() {
-        let mut request = Message::default();
-        request.header.id = 7;
-        for index in 0..40 {
-            request.questions.push(Question {
-                name: Name::from_str(&format!(
-                    "question-{index:02}-aaaaaaaaaaaaaaaa.unique-{index:02}-bbbbbbbbbbbbbbbb"
-                ))
-                .unwrap(),
-                qtype: RecordType::A,
-                qclass: onetdns_proto::DnsClass::IN,
-            });
-        }
-        let mut response = request.clone();
-        response.header.response = true;
-        response.answers = Vec::new();
-        let mut writer = Writer::with_limit(SERVER_UDP_MAX);
-        let wire = encode_limited(&request, &response, &mut writer);
-
-        assert!(wire.len() <= 512);
-        let parsed = Message::parse(wire).unwrap();
-        assert!(parsed.header.truncated);
-        assert!(parsed.questions.is_empty(), "과대 question section 제거");
-    }
-
-    #[test]
-    fn a_response_that_fits_goes_out_whole() {
-        let request = Message::query(5, Name::from_str("fits.example").unwrap(), RecordType::A);
-        let mut response = request.clone();
-        response.header.response = true;
-        let mut writer = Writer::with_limit(SERVER_UDP_MAX);
-        let wire = encode_limited(&request, &response, &mut writer);
-        assert_eq!(wire, response.try_encode().unwrap());
-    }
-
-    #[test]
-    fn truncated_response_preserves_small_opt() {
-        let mut request =
-            Message::query(9, Name::from_str("large.example").unwrap(), RecordType::A);
-        request.additionals.push(
-            Edns {
-                udp_payload: 1232,
-                dnssec_ok: true,
-                ..Default::default()
-            }
-            .try_to_record()
-            .unwrap(),
-        );
-        let mut response = request.clone();
-        response.header.response = true;
-        response.header.truncated = false;
-        response.additionals.push(onetdns_proto::Record::new(
-            Name::root(),
-            0,
-            onetdns_proto::RData::Unknown(16, vec![0; 2000]),
-        ));
-        let mut writer = Writer::with_limit(SERVER_UDP_MAX);
-        encode_limited(&request, &response, &mut writer);
-
-        assert!(writer.buf.len() <= 1232);
-        let parsed = Message::parse(&writer.buf).unwrap();
-        assert!(parsed.header.truncated);
-        assert!(parsed.opt().is_some(), "작은 OPT 협상 정보 유지");
-    }
-
-    #[test]
-    /// The SERVFAIL keeps the RA the handler set, since it says what the server offers.
-    fn invalid_internal_response_never_emits_an_empty_datagram() {
-        let request = Message::query(
-            11,
-            Name::from_str("invalid.example").unwrap(),
-            RecordType::A,
-        );
-        for recursion_available in [false, true] {
-            let mut response = request.clone();
-            response.header.response = true;
-            response.header.recursion_available = recursion_available;
-            response.header.rcode = 0x1fff;
-            let mut writer = Writer::with_limit(SERVER_UDP_MAX);
-
-            let wire = encode_limited(&request, &response, &mut writer);
-
-            assert!(wire.len() <= 512);
-            let parsed = Message::parse(wire).unwrap();
-            assert!(parsed.header.response && !parsed.header.truncated);
-            assert_eq!(parsed.header.rcode, onetdns_proto::ResponseCode::ServFail.0);
-            assert_eq!(
-                parsed.header.recursion_available, recursion_available,
-                "the SERVFAIL changed RA"
-            );
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn linux_batch_receiver_rejects_truncated_payload_or_control_data() {
-        assert!(!batch::received_message_is_truncated(0));
-        assert!(batch::received_message_is_truncated(libc::MSG_TRUNC));
-        assert!(batch::received_message_is_truncated(libc::MSG_CTRUNC));
-        assert!(batch::received_message_is_truncated(
-            libc::MSG_TRUNC | libc::MSG_CTRUNC
-        ));
-    }
-
-    #[cfg(unix)]
-    struct FullReactor {
-        room: AtomicBool,
-        rounds: AtomicU64,
-        submitted: AtomicU64,
-    }
-
-    #[cfg(unix)]
-    impl Handler for FullReactor {
-        fn handle(&self, _request: &Message, _ctx: &RequestCtx<'_>) -> Option<Message> {
-            None
-        }
-
-        fn begin_round(&self) {
-            self.rounds.fetch_add(1, Ordering::SeqCst);
-        }
-
-        fn reactor_active(&self) -> bool {
-            true
-        }
-
-        fn reactor_has_capacity(&self) -> bool {
-            self.room.load(Ordering::SeqCst)
-        }
-
-        fn reactor_submit(
-            &self,
-            _packet: &[u8],
-            _ctx: &RequestCtx<'_>,
-            _out: &mut Writer,
-            _now: Instant,
-        ) -> crate::ReactorDisposition {
-            self.submitted.fetch_add(1, Ordering::SeqCst);
-            crate::ReactorDisposition::Submitted
-        }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    /// A full reactor leaves queries queued in the socket. Polling the listener for them anyway
-    /// returns at once, and the worker spins on a core the other workers share.
-    fn a_full_reactor_waits_for_room_instead_of_spinning() {
-        let local = std::net::SocketAddr::from(([127, 0, 0, 1], 0));
-        let sock = onetdns_core::udp::bind(local).unwrap();
-        let addr = sock.local_addr().unwrap();
-        let handler = Arc::new(FullReactor {
-            room: AtomicBool::new(false),
-            rounds: AtomicU64::new(0),
-            submitted: AtomicU64::new(0),
-        });
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let worker = std::thread::spawn({
-            let (handler, shutdown) = (handler.clone(), shutdown.clone());
-            move || reactor_worker(&sock, handler.as_ref(), &shutdown)
-        });
-        let query = Message::query(1, Name::from_str("full.example").unwrap(), RecordType::A);
-        let client = onetdns_core::udp::bind(local).unwrap();
-        client.send_to(&query.try_encode().unwrap(), addr).unwrap();
-
-        // The default deadline wakes the loop every 50 ms, so a pause takes a few rounds; spinning
-        // takes tens of thousands.
-        std::thread::sleep(std::time::Duration::from_millis(500));
-        let rounds = handler.rounds.load(Ordering::SeqCst);
-        assert!(
-            rounds < 50,
-            "자리가 없는 동안 루프를 {rounds}번 돌았습니다. 기다리지 않고 헛돕니다"
-        );
-        assert_eq!(handler.submitted.load(Ordering::SeqCst), 0);
-
-        handler.room.store(true, Ordering::SeqCst);
-        let deadline = Instant::now() + std::time::Duration::from_secs(5);
-        while handler.submitted.load(Ordering::SeqCst) == 0 {
-            assert!(
-                Instant::now() < deadline,
-                "자리가 생긴 뒤에도 쌓인 질의를 받지 않았습니다"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-        shutdown.store(true, Ordering::SeqCst);
-        worker.join().unwrap();
-    }
-
-    /// A reactor server whose `workers` workers all read one loopback socket, and a client for it.
-    #[cfg(unix)]
-    fn reactor_server<H: Handler>(
-        handler: Arc<H>,
-        workers: usize,
-    ) -> (crate::Server, UdpSocket, std::net::SocketAddr) {
-        // Port 0 gets a single socket whatever the worker count.
-        let server = crate::Server::bind(LOOPBACK, handler, reactor_config(workers)).unwrap();
-        let addr = server.udp_addr().unwrap();
-        (server, loopback_client(), addr)
-    }
-
-    #[cfg(unix)]
-    const LOOPBACK: std::net::SocketAddr = std::net::SocketAddr::V4(std::net::SocketAddrV4::new(
-        std::net::Ipv4Addr::LOCALHOST,
-        0,
-    ));
-
-    #[cfg(unix)]
-    fn reactor_config(workers: usize) -> crate::ServerConfig {
-        crate::ServerConfig {
-            tcp: false,
-            udp_workers: workers,
-            pin_cores: false,
-            poll_interval: std::time::Duration::from_millis(100),
-            udp_reactor: true,
-            ..Default::default()
-        }
-    }
-
-    #[cfg(unix)]
-    fn loopback_client() -> UdpSocket {
-        let client = onetdns_core::udp::bind(LOOPBACK).unwrap();
-        client
-            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
-            .unwrap();
-        client
-    }
-
-    #[cfg(unix)]
-    fn query_wire(id: u16, name: &str) -> Vec<u8> {
-        let query = Message::query(id, Name::from_str(name).unwrap(), RecordType::A);
-        query.try_encode().unwrap()
-    }
-
-    /// Answers `packet` with itself, the response bit set.
-    #[cfg(unix)]
-    fn echo(packet: &[u8], out: &mut Writer) -> crate::ReactorDisposition {
-        out.clear();
-        out.push_bytes(packet);
-        out.buf[2] |= 0x80;
-        crate::ReactorDisposition::Respond
-    }
-
-    /// Answers every query on the reactor path and notes the threads that run the reactor loop.
-    #[cfg(unix)]
-    #[derive(Default)]
-    struct EchoReactor {
-        loops: std::sync::Mutex<std::collections::HashSet<std::thread::ThreadId>>,
-    }
-
-    #[cfg(unix)]
-    impl Handler for EchoReactor {
-        fn handle(&self, _request: &Message, _ctx: &RequestCtx<'_>) -> Option<Message> {
-            None
-        }
-
-        fn reactor_active(&self) -> bool {
-            true
-        }
-
-        fn reactor_has_capacity(&self) -> bool {
-            self.loops
-                .lock()
-                .unwrap()
-                .insert(std::thread::current().id());
-            true
-        }
-
-        fn reactor_submit(
-            &self,
-            packet: &[u8],
-            _ctx: &RequestCtx<'_>,
-            out: &mut Writer,
-            _now: Instant,
-        ) -> crate::ReactorDisposition {
-            echo(packet, out)
-        }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    /// The reactor never waits on upstreams, so one loop keeps up with a socket; the socket's other
-    /// workers would only wake for every datagram.
-    fn one_worker_per_socket_drives_the_reactor() {
-        let handler = Arc::new(EchoReactor::default());
-        let (server, client, addr) = reactor_server(handler.clone(), 3);
-        for id in 0..20 {
-            client
-                .send_to(&query_wire(id, "spare.example"), addr)
-                .unwrap();
-            client.recv_from(&mut [0u8; 512]).unwrap();
-        }
-        server.shutdown();
-        let loops = handler.loops.lock().unwrap().len();
-        assert_eq!(
-            loops, 1,
-            "소켓 하나를 읽는 워커 {loops}개가 리액터 루프를 돌았습니다"
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    /// A handed-over reuseport group may hold more sockets than this process has workers, and the
-    /// group keeps routing datagrams to every one of them.
-    fn every_handed_over_socket_is_read() {
-        let handler = Arc::new(EchoReactor::default());
-        let udp: Vec<UdpSocket> = (0..2)
-            .map(|_| onetdns_core::udp::bind(LOOPBACK).unwrap())
-            .collect();
-        let addrs: Vec<_> = udp.iter().map(|sock| sock.local_addr().unwrap()).collect();
-        let sockets = crate::ServerSockets {
-            udp,
-            ..Default::default()
-        };
-        let server = crate::Server::serve(sockets, handler.clone(), reactor_config(1)).unwrap();
-        let client = loopback_client();
-        let mut answered = 0;
-        for (id, addr) in (0u16..).zip(&addrs) {
-            client
-                .send_to(&query_wire(id, "group.example"), addr)
-                .unwrap();
-            answered += usize::from(client.recv_from(&mut [0u8; 512]).is_ok());
-        }
-        server.shutdown();
-        assert_eq!(
-            answered, 2,
-            "넘겨받은 소켓 2개 가운데 {answered}개만 질의에 답했습니다"
-        );
-        assert_eq!(handler.loops.lock().unwrap().len(), 2);
-    }
-
-    /// Panics on a query for `panic.example` and in its first pass over the exchanges.
-    #[cfg(unix)]
-    #[derive(Default)]
-    struct PanickyReactor {
-        passes: AtomicU64,
-    }
-
-    #[cfg(unix)]
-    impl Handler for PanickyReactor {
-        fn handle(&self, _request: &Message, _ctx: &RequestCtx<'_>) -> Option<Message> {
-            None
-        }
-
-        fn reactor_active(&self) -> bool {
-            true
-        }
-
-        fn reactor_has_capacity(&self) -> bool {
-            true
-        }
-
-        fn reactor_submit(
-            &self,
-            packet: &[u8],
-            _ctx: &RequestCtx<'_>,
-            out: &mut Writer,
-            _now: Instant,
-        ) -> crate::ReactorDisposition {
-            if packet.windows(6).any(|label| label == b"\x05panic") {
-                panic!("crafted query");
-            }
-            echo(packet, out)
-        }
-
-        fn reactor_tick(&self, _now: Instant, _out: &mut Vec<(std::net::SocketAddr, Vec<u8>)>) {
-            if self.passes.fetch_add(1, Ordering::SeqCst) == 0 {
-                panic!("crafted reply");
-            }
-        }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    /// One loop serves the whole socket, so a panic must cost only the query or the pass that
-    /// raised it.
-    fn a_panic_in_the_reactor_loop_spares_the_socket() {
-        let handler = Arc::new(PanickyReactor::default());
-        let (server, client, addr) = reactor_server(handler.clone(), 1);
-        let deadline = Instant::now() + std::time::Duration::from_secs(5);
-        while handler.passes.load(Ordering::SeqCst) == 0 {
-            assert!(Instant::now() < deadline, "리액터 루프가 돌지 않았습니다");
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-        client
-            .send_to(&query_wire(1, "panic.example"), addr)
-            .unwrap();
-        client
-            .send_to(&query_wire(2, "healthy.example"), addr)
-            .unwrap();
-        let mut wire = [0u8; 512];
-        let answer = client.recv_from(&mut wire);
-        server.shutdown();
-        let (n, _) = answer.expect("패닉 뒤에 소켓이 질의에 답하지 않았습니다");
-        assert_eq!(Message::parse(&wire[..n]).unwrap().header.id, 2);
-    }
-}
+mod tests;

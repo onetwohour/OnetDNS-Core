@@ -11,6 +11,7 @@ mod tcp;
 mod udp;
 
 pub use udp::encode_limited;
+pub use udp::fallbacks_dropped;
 pub use udp::process_datagram;
 pub use udp::recv_batch_counters;
 pub use udp::Datagram;
@@ -501,7 +502,8 @@ impl Server {
     /// number of listening sockets, so platforms with a single listening socket such as Windows
     /// keep the same connection capacity.
     ///
-    /// The first worker on each of the `udp_sockets` distinct sockets drives the reactor.
+    /// The first worker on each of the `udp_sockets` distinct sockets drives the reactor, and the
+    /// socket's other workers resolve what its reactor leaves to the synchronous path.
     #[allow(clippy::too_many_arguments)]
     fn start_workers<H: Handler>(
         workers: &mut Workers,
@@ -517,17 +519,13 @@ impl Server {
         if let Some(socks) = udp_socks {
             *udp_addr = Some(socks[0].local_addr()?);
             let batch_size = udp::worker_batch_size(socks.len());
-            for (i, sock) in socks.into_iter().enumerate() {
+            let roles = udp::roles(&socks, udp_sockets, cfg.udp_reactor)?;
+            for (i, (sock, reactor)) in socks.into_iter().zip(roles).enumerate() {
                 sock.set_read_timeout(onetdns_core::udp::shared_read_timeout(cfg.poll_interval))?;
                 let h = handler.clone();
                 let sd = stop.shutdown.clone();
                 let pin = cfg.pin_cores;
                 let poll = cfg.poll_interval;
-                let reactor = match (cfg.udp_reactor, i < udp_sockets) {
-                    (false, _) => udp::Reactor::Off,
-                    (true, true) => udp::Reactor::Drive,
-                    (true, false) => udp::Reactor::Spare,
-                };
                 let builder = std::thread::Builder::new().name(format!("onetdns-udp-{i}"));
                 workers.udp.push(builder.spawn(move || {
                     if pin {
