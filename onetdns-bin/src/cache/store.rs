@@ -17,6 +17,7 @@ use crate::native::ResolveOutcome;
 
 /// Doubles with each repeated failure, up to `FAILURE_CACHE_MAX_TTL`.
 const FAILURE_CACHE_BASE_TTL: Duration = Duration::from_secs(5);
+/// RFC 9520 remembers a resolution failure no longer than five minutes.
 const FAILURE_CACHE_MAX_TTL: Duration = Duration::from_secs(300);
 
 /// What an entry of a cache holding answers may hold on average: the largest answer one datagram

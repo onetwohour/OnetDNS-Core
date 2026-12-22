@@ -33,7 +33,7 @@ const MIN_RESPONSE: usize = RESOLVER_MAGIC.len() + 24 + 16 + 12 + 1;
 /// No answer fits a shorter query.
 const MIN_QUERY: usize = MIN_RESPONSE;
 
-/// Clients give up on a server after about this long.
+/// Clients give up on a server after about this long: dnscrypt-proxy's default query timeout.
 const RELAY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How long the relay thread sleeps with nothing to wait for, in case a ring was lost.
