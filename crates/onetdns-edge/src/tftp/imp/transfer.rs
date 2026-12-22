@@ -8,10 +8,12 @@ use std::io::{self, Write};
 use std::net::{SocketAddr, UdpSocket};
 use std::os::unix::fs::FileExt;
 use std::sync::atomic::AtomicU64;
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 use onetdns_core::log::sampled;
 
+use super::install::Installer;
 use super::{error_packet, TempUpload, BLOCK, MAX_WRITE, OP_ACK, OP_DATA, OP_ERROR};
 
 /// A peer that does not answer gets the last packet this many times in all.
@@ -22,31 +24,39 @@ pub(super) const RETRANSMIT: Duration = Duration::from_secs(2);
 static READ_ABORTED: AtomicU64 = AtomicU64::new(0);
 static RECEIVE_FAILED: AtomicU64 = AtomicU64::new(0);
 
-pub(super) struct Transfer {
+pub(super) struct Transfer<'s> {
     pub(super) sock: UdpSocket,
     client: SocketAddr,
     name: String,
-    stage: Stage,
+    stage: Stage<'s>,
     /// Times the last packet went out.
     sends: u8,
-    /// When it goes out again, or the transfer ends.
-    pub(super) due: Instant,
+    /// When it goes out again, or the transfer ends; none while an upload is being installed.
+    pub(super) due: Option<Instant>,
 }
 
-enum Stage {
+enum Stage<'s> {
     /// `block` waits for its ACK and holds `len` bytes; a shorter block than `BLOCK` ends the file.
     Sending { file: File, block: u16, len: usize },
     /// `block` is the last one acknowledged.
     Receiving {
         upload: TempUpload,
+        installer: &'s Installer,
         block: u16,
         written: u64,
+    },
+    /// The last block, `block`, completed an upload of `bytes`, which is being put in place. Its
+    /// ACK waits for the outcome.
+    Installing {
+        outcome: Receiver<io::Result<()>>,
+        block: u16,
+        bytes: u64,
     },
     /// The upload is in place; a repeated last block gets its ACK again until the peer is quiet.
     Closing { block: u16 },
 }
 
-impl Transfer {
+impl<'s> Transfer<'s> {
     /// Starts by sending the first block; `None` if it could not go out.
     pub(super) fn send_file(
         sock: UdpSocket,
@@ -69,10 +79,12 @@ impl Transfer {
         client: SocketAddr,
         name: String,
         upload: TempUpload,
+        installer: &'s Installer,
         now: Instant,
     ) -> Option<Self> {
         let stage = Stage::Receiving {
             upload,
+            installer,
             block: 0,
             written: 0,
         };
@@ -83,7 +95,7 @@ impl Transfer {
         sock: UdpSocket,
         client: SocketAddr,
         name: String,
-        stage: Stage,
+        stage: Stage<'s>,
         now: Instant,
     ) -> Option<Self> {
         let mut transfer = Transfer {
@@ -92,13 +104,14 @@ impl Transfer {
             name,
             stage,
             sends: 0,
-            due: now,
+            due: None,
         };
         let sent = transfer.send(now);
         sent.then_some(transfer)
     }
 
-    /// Reads a packet if one came, then sends again or ends if the peer is late; false once over.
+    /// Reads a packet if one came, takes the outcome of an install if it is in, then sends again or
+    /// ends if the peer is late; false once over.
     pub(super) fn step(&mut self, ready: bool, buf: &mut [u8], now: Instant) -> bool {
         // Packets from anywhere else are not for this transfer, and a failed read brings none.
         let received = if ready {
@@ -111,7 +124,7 @@ impl Transfer {
                 return false;
             }
         }
-        now < self.due || self.expire(now)
+        self.settle(now) && (self.due.is_none_or(|due| now < due) || self.expire(now))
     }
 
     fn answer(&mut self, packet: &[u8], now: Instant) -> bool {
@@ -120,11 +133,12 @@ impl Transfer {
         };
         let op = u16::from_be_bytes([*op0, *op1]);
         let number = u16::from_be_bytes([*number0, *number1]);
-        // The peer gave up, and an ERROR is never answered (RFC 1350).
-        if op == OP_ERROR {
-            return false;
-        }
         match &mut self.stage {
+            // Keeps its slot until the install is done, even once the peer gives up, so the limit
+            // on transfers also bounds the installs queued.
+            Stage::Installing { .. } => true,
+            // The peer gave up, and an ERROR is never answered (RFC 1350).
+            _ if op == OP_ERROR => false,
             Stage::Sending { block, len, .. } => {
                 // A repeated ACK gets nothing: answering it would send every later block twice
                 // (RFC 1123).
@@ -150,10 +164,11 @@ impl Transfer {
         }
     }
 
-    /// Writes the next block of an upload and acknowledges it; the last one installs the upload.
+    /// Writes the next block of an upload and acknowledges it; the last one goes to the installer.
     fn take(&mut self, number: u16, payload: &[u8], now: Instant) -> bool {
         let Stage::Receiving {
             upload,
+            installer,
             block,
             written,
         } = &mut self.stage
@@ -181,14 +196,49 @@ impl Transfer {
         if payload.len() == BLOCK {
             return self.send(now);
         }
+        let installer = *installer;
         let closing = Stage::Closing { block: number };
         let Stage::Receiving { upload, .. } = std::mem::replace(&mut self.stage, closing) else {
             return false;
         };
-        if let Err(error) = upload.commit() {
+        match installer.install(upload) {
+            Ok(outcome) => {
+                self.stage = Stage::Installing {
+                    outcome,
+                    block: number,
+                    bytes: size,
+                };
+                self.due = None;
+                true
+            }
+            Err(error) => self.refuse(2, "Access denied", &error),
+        }
+    }
+
+    /// Once the install is done, acknowledges the last block, or refuses the upload; false once
+    /// over.
+    fn settle(&mut self, now: Instant) -> bool {
+        let Stage::Installing {
+            outcome,
+            block,
+            bytes,
+        } = &self.stage
+        else {
+            return true;
+        };
+        let installed = match outcome.try_recv() {
+            Err(TryRecvError::Empty) => return true,
+            Ok(installed) => installed,
+            Err(TryRecvError::Disconnected) => {
+                Err(io::Error::other("the TFTP install thread has stopped"))
+            }
+        };
+        let (block, bytes) = (*block, *bytes);
+        if let Err(error) = installed {
             return self.refuse(2, "Access denied", &error);
         }
-        onetdns_core::debug!(event = "tftp.received", client = %self.client, file = %self.name, bytes = size, "Received TFTP file");
+        onetdns_core::debug!(event = "tftp.received", client = %self.client, file = %self.name, bytes, "Received TFTP file");
+        self.stage = Stage::Closing { block };
         self.send(now)
     }
 
@@ -196,6 +246,7 @@ impl Transfer {
     fn expire(&mut self, now: Instant) -> bool {
         match self.stage {
             Stage::Closing { .. } => false,
+            Stage::Installing { .. } => true,
             _ if self.sends < SENDS => self.send(now),
             Stage::Sending { block, .. } => {
                 if let Some(count) = sampled(&READ_ABORTED) {
@@ -228,6 +279,8 @@ impl Transfer {
                 }
             },
             Stage::Receiving { block, .. } | Stage::Closing { block } => (OP_ACK, *block, 0),
+            // The last block's ACK waits for the install.
+            Stage::Installing { .. } => return true,
         };
         packet[..2].copy_from_slice(&op.to_be_bytes());
         packet[2..4].copy_from_slice(&block.to_be_bytes());
@@ -239,12 +292,12 @@ impl Transfer {
                     }
                 }
                 Stage::Receiving { .. } => self.failed(&error),
-                Stage::Closing { .. } => {}
+                Stage::Installing { .. } | Stage::Closing { .. } => {}
             }
             return false;
         }
         self.sends += 1;
-        self.due = now + RETRANSMIT;
+        self.due = Some(now + RETRANSMIT);
         true
     }
 

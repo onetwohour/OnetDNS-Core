@@ -10,11 +10,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use onetdns_core::log::sampled;
-use onetdns_core::poll::{AsSocket, Interest, PacedPoll};
+use onetdns_core::poll::{AsSocket, Bell, Interest, PacedPoll};
 use onetdns_core::IpNet;
 
+mod install;
 mod transfer;
 
+use install::Installer;
 use transfer::Transfer;
 
 const OP_RRQ: u16 = 1;
@@ -419,7 +421,8 @@ struct Server {
     /// The listening address with port 0, so each transfer gets a port of its own.
     transfer_bind: SocketAddr,
     read_allow: Vec<IpNet>,
-    writable: bool,
+    /// Present when uploads are allowed.
+    installer: Option<Installer>,
     write_allow: Vec<IpNet>,
     allow_overwrite: bool,
     /// Transfers at once; more are refused as busy.
@@ -443,7 +446,7 @@ impl Server {
             transfer_bind: SocketAddr::new(sock.local_addr()?.ip(), 0),
             sock,
             read_allow,
-            writable,
+            installer: writable.then(Installer::start).transpose()?,
             write_allow,
             allow_overwrite,
             limit: transfer_limit(),
@@ -451,17 +454,20 @@ impl Server {
     }
 
     fn run(&self, shutdown: &AtomicBool) {
-        let mut transfers: Vec<Transfer> = Vec::new();
+        let mut transfers: Vec<Transfer<'_>> = Vec::new();
         let mut poll = PacedPoll::default();
         // Holds a request, which RFC 2347 keeps within 512 bytes, and a DATA packet.
         let mut buf = [0u8; 4 + BLOCK];
+        let bell = self.installer.as_ref().map(Installer::bell);
         while !shutdown.load(Ordering::Relaxed) {
             let now = Instant::now();
             let wait = transfers
                 .iter()
-                .map(|transfer| transfer.due.saturating_duration_since(now))
+                .filter_map(|transfer| transfer.due)
+                .map(|due| due.saturating_duration_since(now))
                 .fold(SHUTDOWN_POLL, Duration::min);
             let sockets = std::iter::once(&self.sock)
+                .chain(bell.map(Bell::socket))
                 .chain(transfers.iter().map(|transfer| &transfer.sock))
                 .map(|sock| (sock as &dyn AsSocket, Interest::Read));
             if let Err(error) = poll.wait(sockets, wait) {
@@ -470,8 +476,14 @@ impl Server {
                     onetdns_core::warn!(event = "tftp.wait_failed", count = count, %error, "Could not wait for TFTP packets; trying every socket instead");
                 }
             }
-            let now = Instant::now();
             let mut index = 0;
+            if let Some(bell) = bell {
+                index += 1;
+                if poll.ready(index) {
+                    bell.drain();
+                }
+            }
+            let now = Instant::now();
             transfers.retain_mut(|transfer| {
                 index += 1;
                 transfer.step(poll.ready(index), &mut buf, now)
@@ -483,7 +495,7 @@ impl Server {
     }
 
     /// Takes one request and starts its transfer, unless it is refused.
-    fn accept(&self, transfers: &mut Vec<Transfer>, buf: &mut [u8], now: Instant) {
+    fn accept<'s>(&'s self, transfers: &mut Vec<Transfer<'s>>, buf: &mut [u8], now: Instant) {
         let (len, client) = match self.sock.recv_from(buf) {
             Ok(received) => received,
             Err(error) => {
@@ -541,7 +553,13 @@ impl Server {
 
     /// Opens the transfer's socket and its file. A refusal goes out from that socket, as the first
     /// packet of the transfer would have.
-    fn start(&self, op: Op, name: String, client: SocketAddr, now: Instant) -> Option<Transfer> {
+    fn start(
+        &self,
+        op: Op,
+        name: String,
+        client: SocketAddr,
+        now: Instant,
+    ) -> Option<Transfer<'_>> {
         let opened = onetdns_core::listen::udp(self.transfer_bind)
             .and_then(|sock| sock.set_nonblocking(true).map(|()| sock));
         let sock = match opened {
@@ -555,8 +573,8 @@ impl Server {
             let _ = sock.send_to(&error_packet(code, message), client);
             None
         };
-        match op {
-            Op::Read => match self.root.open_read(&name).and_then(|file| {
+        match (op, &self.installer) {
+            (Op::Read, _) => match self.root.open_read(&name).and_then(|file| {
                 let bytes = file.metadata()?.len();
                 if bytes > MAX_READ {
                     return Err(std::io::Error::other("File size limit"));
@@ -575,23 +593,27 @@ impl Server {
                     refuse(1, "File not found")
                 }
             },
-            Op::Write if !self.writable => {
+            (Op::Write, None) => {
                 static WRITE_REJECTED: AtomicU64 = AtomicU64::new(0);
                 if let Some(count) = sampled(&WRITE_REJECTED) {
                     onetdns_core::warn!(event = "tftp.write_rejected", %client, file = %name, count = count, "Rejected a TFTP write request because tftp_writable is off");
                 }
                 refuse(2, "Write not permitted")
             }
-            Op::Write => match TempUpload::create(self.root.clone(), &name, self.allow_overwrite) {
-                Ok(upload) => Transfer::receive_file(sock, client, name, upload, now),
-                Err(error) => {
-                    static RECEIVE_FAILED: AtomicU64 = AtomicU64::new(0);
-                    if let Some(count) = sampled(&RECEIVE_FAILED) {
-                        onetdns_core::warn!(event = "tftp.receive_failed", %client, file = %name, count = count, %error, "Failed to receive TFTP file");
+            (Op::Write, Some(installer)) => {
+                match TempUpload::create(self.root.clone(), &name, self.allow_overwrite) {
+                    Ok(upload) => {
+                        Transfer::receive_file(sock, client, name, upload, installer, now)
                     }
-                    refuse(2, "Access denied")
+                    Err(error) => {
+                        static RECEIVE_FAILED: AtomicU64 = AtomicU64::new(0);
+                        if let Some(count) = sampled(&RECEIVE_FAILED) {
+                            onetdns_core::warn!(event = "tftp.receive_failed", %client, file = %name, count = count, %error, "Failed to receive TFTP file");
+                        }
+                        refuse(2, "Access denied")
+                    }
                 }
-            },
+            }
         }
     }
 }
@@ -658,6 +680,10 @@ mod tests {
                 thread.join().unwrap();
             }
         }
+    }
+
+    fn writable(server: &mut Server) {
+        server.installer = Some(Installer::start().unwrap());
     }
 
     fn serve(root: &Path, configure: impl FnOnce(&mut Server)) -> Running {
@@ -762,7 +788,7 @@ mod tests {
     /// The upload takes its name only once complete, and a repeated block gets its ACK again.
     fn an_upload_lands_whole_under_its_name() {
         let root = ScratchDir::new();
-        let server = serve(&root, |server| server.writable = true);
+        let server = serve(&root, writable);
         let client = peer();
         client
             .send_to(&request(OP_WRQ, "up.bin"), server.addr)
@@ -821,7 +847,7 @@ mod tests {
     /// Stopping the server ends its transfers, and an unfinished upload leaves nothing behind.
     fn stopping_leaves_no_partial_upload() {
         let root = ScratchDir::new();
-        let server = serve(&root, |server| server.writable = true);
+        let server = serve(&root, writable);
         let client = peer();
         client
             .send_to(&request(OP_WRQ, "up.bin"), server.addr)
@@ -834,6 +860,53 @@ mod tests {
         assert_eq!(std::fs::read_dir(&*root).unwrap().count(), 1);
         drop(server);
         assert_eq!(std::fs::read_dir(&*root).unwrap().count(), 0);
+    }
+
+    #[test]
+    /// An install that takes long holds up no other transfer and sends the last ACK only once the
+    /// upload is in place. It keeps its slot even after the peer gives up, so the transfer limit
+    /// also bounds the installs queued.
+    fn a_slow_install_holds_up_no_other_transfer() {
+        let root = ScratchDir::new();
+        std::fs::write(root.join("boot.bin"), [9u8; 100]).unwrap();
+        let mut release = None;
+        let server = serve(&root, |server| {
+            writable(server);
+            server.limit = 2;
+            release = server.installer.as_ref().map(Installer::hold);
+        });
+        let uploader = peer();
+        uploader
+            .send_to(&request(OP_WRQ, "up.bin"), server.addr)
+            .unwrap();
+        let (_, _, _, from) = receive(&uploader).unwrap();
+        uploader.send_to(&packet(OP_DATA, 1, b"end"), from).unwrap();
+        uploader.send_to(&packet(OP_ERROR, 0, b"\0"), from).unwrap();
+        let reader = peer();
+        reader
+            .send_to(&request(OP_RRQ, "boot.bin"), server.addr)
+            .unwrap();
+        assert_eq!(
+            header(&reader),
+            Some((OP_DATA, 1)),
+            "옮기는 동안 다른 전송이 멈췄다"
+        );
+        let third = peer();
+        third
+            .send_to(&request(OP_RRQ, "boot.bin"), server.addr)
+            .unwrap();
+        assert_eq!(
+            header(&third),
+            Some((OP_ERROR, 0)),
+            "옮기는 중인 전송이 자리를 내줬다"
+        );
+        uploader.set_nonblocking(true).unwrap();
+        assert_eq!(header(&uploader), None, "옮기기 전에 마지막 ACK 를 보냈다");
+        assert!(!root.join("up.bin").exists());
+        uploader.set_nonblocking(false).unwrap();
+        drop(release);
+        assert_eq!(header(&uploader), Some((OP_ACK, 1)));
+        assert_eq!(std::fs::read(root.join("up.bin")).unwrap(), b"end");
     }
 
     #[test]
