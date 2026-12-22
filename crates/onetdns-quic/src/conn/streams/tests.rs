@@ -304,8 +304,8 @@ fn loopback_doq_query_response() {
 }
 
 #[test]
-/// The credit a finished request frees goes in the packet that acknowledges the request, together
-/// with the response when that is ready in the same step.
+/// The flow control credit a finished request frees goes in the packet that acknowledges the
+/// request, and the stream it held goes with the response.
 fn request_credit_is_never_sent_alone() {
     let mut server = Connection::new_server(
         server_cfg(vec![b"doq".to_vec()]),
@@ -320,12 +320,8 @@ fn request_credit_is_never_sent_alone() {
     )
     .unwrap();
     pump(&mut client, &mut server);
-    let credit_sent = |server: &Connection| {
-        server.spaces[APP]
-            .sent
-            .iter()
-            .flat_map(|packet| &packet.frames)
-            .any(|frame| matches!(frame, Frame::MaxStreams { uni: false, .. }))
+    let sent = |server: &Connection, wanted: fn(&Frame) -> bool| {
+        sent_frames(server).into_iter().any(wanted)
     };
 
     client.send_dns_message(0, b"query").unwrap();
@@ -339,9 +335,23 @@ fn request_credit_is_never_sent_alone() {
         1,
         "확인과 흐름 제어 갱신은 한 패킷이어야 한다"
     );
-    assert!(credit_sent(&server), "흐름 제어 갱신을 보내지 않았다");
+    assert!(
+        sent(&server, |frame| matches!(frame, Frame::MaxData(_))),
+        "흐름 제어 갱신을 보내지 않았다"
+    );
+    assert!(
+        !sent(&server, |frame| matches!(frame, Frame::MaxStreams { .. })),
+        "답하기 전에 스트림을 돌려주었다"
+    );
     server.send_dns_message(0, b"response").unwrap();
     assert_eq!(std::iter::from_fn(|| server.next_datagram()).count(), 1);
+    assert!(
+        sent(&server, |frame| matches!(
+            frame,
+            Frame::MaxStreams { uni: false, .. }
+        )),
+        "응답과 함께 스트림을 돌려주지 않았다"
+    );
     pump(&mut client, &mut server);
 
     client.send_dns_message(4, b"query").unwrap();
@@ -392,6 +402,110 @@ fn completed_stream_replenishes_stream_and_connection_credit() {
     assert_eq!(server.local_max_streams_bidi, 3);
     assert!(server.local_max_data > 32);
     assert_eq!(server.recv_buffered, 0);
+}
+
+#[test]
+/// A request holds its stream until its answer is queued or its stream reset, so the stream limit
+/// bounds the requests waiting for answers, not only those still arriving.
+fn a_stream_returns_to_the_peer_only_with_its_answer() {
+    let mut server_tp = TransportParams::server_defaults();
+    server_tp.initial_max_streams_bidi = 1;
+    let mut server = Connection::new_server(
+        server_cfg(vec![b"doq".to_vec()]),
+        b"SERVERID".to_vec(),
+        server_tp,
+    );
+    let mut client = Connection::new_client(
+        client_cfg(vec![b"doq".to_vec()]),
+        b"INITDCID".to_vec(),
+        b"CLIENTID".to_vec(),
+        TransportParams::server_defaults(),
+    )
+    .unwrap();
+    pump(&mut client, &mut server);
+
+    client.send_dns_message(0, b"first").unwrap();
+    pump(&mut client, &mut server);
+    assert_eq!(server.take_stream_requests(), vec![(0, b"first".to_vec())]);
+    client.send_dns_message(4, b"second").unwrap();
+    pump(&mut client, &mut server);
+    assert!(
+        server.take_stream_requests().is_empty(),
+        "답하기 전에 다음 스트림을 열게 했습니다"
+    );
+
+    server.send_dns_message(0, b"answer").unwrap();
+    pump(&mut client, &mut server);
+    assert_eq!(server.take_stream_requests(), vec![(4, b"second".to_vec())]);
+    client.send_dns_message(8, b"third").unwrap();
+    pump(&mut client, &mut server);
+    assert!(server.take_stream_requests().is_empty());
+
+    server
+        .reset_stream(4, crate::doq::UNSPECIFIED_ERROR)
+        .unwrap();
+    pump(&mut client, &mut server);
+    assert_eq!(server.take_stream_requests(), vec![(8, b"third".to_vec())]);
+    assert_eq!(
+        server.reset_stream(4, crate::doq::UNSPECIFIED_ERROR),
+        Err(QuicError::StreamClosed)
+    );
+}
+
+#[test]
+/// The stream returned with the answer; STOP_SENDING arriving after it ends nothing more.
+fn stop_sending_after_the_answer_returns_no_second_stream() {
+    let mut conn = Connection::new_server(
+        server_cfg(vec![b"doq".to_vec()]),
+        b"SERVERID".to_vec(),
+        TransportParams::server_defaults(),
+    );
+    let initial_streams = conn.local_max_streams_bidi;
+    conn.on_stream(0, 0, true, b"\x00\x05query".to_vec())
+        .unwrap();
+    assert_eq!(conn.take_stream_requests(), vec![(0, b"query".to_vec())]);
+    assert_eq!(conn.local_max_streams_bidi, initial_streams);
+
+    conn.send_dns_message(0, b"answer").unwrap();
+    assert_eq!(conn.local_max_streams_bidi, initial_streams + 1);
+    conn.on_stop_sending(0, 0x3).unwrap();
+    assert_eq!(conn.local_max_streams_bidi, initial_streams + 1);
+}
+
+#[test]
+/// RESET_STREAM may be the first frame of a stream. The server answers it with its own reset,
+/// which the client must take as a frame for a stream it opened.
+fn a_stream_opened_by_its_reset_takes_the_peers_reset() {
+    let (mut client, mut server) = established_doq_pair();
+    client.reset_stream(0, 0x3).unwrap();
+    pump(&mut client, &mut server);
+    assert_eq!(server.take_resets(), vec![(0, 0x3)]);
+    assert_eq!(client.take_resets(), vec![(0, 0x3)]);
+    assert!(!client.is_closed() && !server.is_closed());
+}
+
+#[test]
+/// RFC 9250 makes a DoQ message whose length prefix disagrees with its stream a connection error.
+/// Skipping it instead would leave its stream unanswered, holding a place under the stream limit.
+fn a_doq_length_that_disagrees_with_the_stream_closes_the_connection() {
+    for message in [
+        &b"\x00"[..],
+        b"\x00\x00",
+        b"\x00\x05four",
+        b"\x00\x05sixsix",
+    ] {
+        let (mut client, mut server) = established_doq_pair();
+        client.send_stream(0, message, true).unwrap();
+        pump(&mut client, &mut server);
+        assert!(server.take_stream_requests().is_empty());
+        assert!(server.is_closed());
+        pump(&mut client, &mut server);
+        assert_eq!(
+            client.peer_close().map(|close| close.error_code),
+            Some(crate::doq::PROTOCOL_ERROR),
+            "{message:?}"
+        );
+    }
 }
 
 #[test]
@@ -495,6 +609,8 @@ fn retransmitted_stream_after_application_release_is_not_delivered_twice() {
 }
 
 #[test]
+/// A request reset before its end never gets an answer, so this side resets its part too, once,
+/// and the stream returns to the peer whether or not STOP_SENDING follows.
 fn reset_stream_releases_credit_once_and_reports_cancellation() {
     let mut conn = Connection::new_server(
         server_cfg(vec![b"doq".to_vec()]),
@@ -503,6 +619,21 @@ fn reset_stream_releases_credit_once_and_reports_cancellation() {
     );
     let initial_data = conn.local_max_data;
     let initial_streams = conn.local_max_streams_bidi;
+    let resets_sent = |conn: &Connection| {
+        conn.out_frames_app
+            .iter()
+            .filter(|frame| {
+                matches!(
+                    frame,
+                    Frame::ResetStream {
+                        id: 0,
+                        error_code: 0x10,
+                        ..
+                    }
+                )
+            })
+            .count()
+    };
 
     conn.on_stream(0, 0, false, b"partial".to_vec()).unwrap();
     conn.on_reset_stream(0, 0x10, 12).unwrap();
@@ -511,10 +642,14 @@ fn reset_stream_releases_credit_once_and_reports_cancellation() {
     assert_eq!(conn.recv_buffered, 0);
     assert_eq!(conn.local_max_data, initial_data + 12);
     assert_eq!(conn.local_max_streams_bidi, initial_streams + 1);
+    assert_eq!(resets_sent(&conn), 1);
 
     conn.on_reset_stream(0, 0x10, 12).unwrap();
+    conn.on_stop_sending(0, 0x10).unwrap();
     assert!(conn.take_resets().is_empty());
     assert_eq!(conn.local_max_data, initial_data + 12);
+    assert_eq!(conn.local_max_streams_bidi, initial_streams + 1);
+    assert_eq!(resets_sent(&conn), 1);
     assert!(conn.on_stream(0, 0, true, b"duplicate".to_vec()).is_ok());
     assert!(conn.take_stream_requests().is_empty());
 }
@@ -728,45 +863,32 @@ fn flow_control_updates_are_retransmittable() {
 }
 
 #[test]
-/// Each reset returns its stream's credit, so an acknowledging peer can keep opening and
-/// resetting streams. What the closed streams leave behind must not grow with the cycles.
+/// Each cancelled request returns its stream, so an acknowledging peer can keep opening and
+/// cancelling streams. What the closed streams leave behind must not grow with the cycles.
 fn reset_cycles_leave_no_per_stream_state() {
     let (mut client, mut server) = established_doq_pair();
     let cycles = MAX_STREAMS_HARD as u64 * 4;
     for number in 0..cycles {
         let id = number << 2;
-        let mut payload = Vec::new();
-        frame::encode(
-            &mut payload,
-            &Frame::Stream {
-                id,
-                offset: 0,
-                fin: false,
-                data: b"\x00\x40partial".to_vec(),
-            },
-        );
-        frame::encode(
-            &mut payload,
-            &Frame::ResetStream {
-                id,
-                error_code: 0x10,
-                final_size: 9,
-            },
-        );
-        server
-            .recv_datagram(&forge_packet(&mut client, APP, &payload))
-            .unwrap();
-        assert_eq!(server.take_resets(), vec![(id, 0x10)]);
+        client.send_stream(id, b"\x00\x40partial", false).unwrap();
         pump(&mut client, &mut server);
+        client.reset_stream(id, 0x10).unwrap();
+        client.stop_sending(id, 0x10);
+        pump(&mut client, &mut server);
+        assert_eq!(server.take_resets(), vec![(id, 0x10)]);
+        assert_eq!(client.take_resets(), vec![(id, 0x10)]);
     }
     assert!(server.streams.is_empty(), "끊은 스트림의 상태가 남았습니다");
     assert!(server.local_stream_max.is_empty());
+    assert!(server.send_offsets.is_empty());
     assert_eq!(server.recv_buffered, 0);
-    assert_eq!(
-        server.closed_recv_ranges.ranges(0),
-        vec![(0, cycles - 1)],
-        "닫힌 스트림 기록이 범위 하나로 합쳐지지 않았습니다"
-    );
+    for ranges in [&server.closed_recv_ranges, &server.stopped_send_ranges] {
+        assert_eq!(
+            ranges.ranges(0),
+            vec![(0, cycles - 1)],
+            "닫힌 스트림 기록이 범위 하나로 합쳐지지 않았습니다"
+        );
+    }
 }
 
 #[test]

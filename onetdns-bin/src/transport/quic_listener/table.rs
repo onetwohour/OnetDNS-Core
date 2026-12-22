@@ -156,9 +156,6 @@ impl<S: QuicService> ConnTable<S> {
                 continue;
             }
             entry.inflight = entry.inflight.saturating_sub(1);
-            let Some(wire) = d.wire else {
-                continue;
-            };
             // A closed connection has nowhere to put an answer; trying would log a normal close as
             // a send failure.
             let ConnState::Open(conn) = &mut entry.state else {
@@ -168,7 +165,10 @@ impl<S: QuicService> ConnTable<S> {
                 continue;
             }
             conn.set_now(now_ms);
-            let sent = S::send_answer(conn, d.stream_id, wire, d.max_age);
+            let sent = match d.wire {
+                Some(wire) => S::send_answer(conn, d.stream_id, wire, d.max_age),
+                None => S::cancel(conn, d.stream_id),
+            };
             connection_survives::<S>(conn, entry.peer, sent);
             if !entry.settle::<S>(socket, "send_datagram") {
                 closed.push(d.conn_key);

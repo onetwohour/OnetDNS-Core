@@ -1,5 +1,4 @@
 use super::*;
-use crate::h3::client::H3_REQUEST_CANCELLED;
 use crate::h3::frames::{FRAME_DATA, FRAME_HEADERS};
 use crate::h3::testing::{h3_pair, pump_h3, request_without_path, send_second_control_stream};
 use crate::h3::{H3Response, MAX_H3_CONNECTION_BUFFER};
@@ -182,6 +181,27 @@ fn go_away_names_the_first_request_not_seen() {
         vec![(kept, H3Response::Dns(b"\x00\x00 kept".to_vec()))]
     );
     assert!(!client.is_closed() && !server.is_closed());
+}
+
+#[test]
+/// RFC 9114 has the server cancel the requests its GOAWAY refused, freeing their streams.
+fn requests_refused_by_go_away_are_rejected() {
+    let (mut client, mut server) = h3_pair();
+    pump_h3(&mut client, &mut server);
+    server.go_away().unwrap();
+    let raced = client
+        .send_request("dns.example", "/dns-query", b"\x00\x00 raced")
+        .unwrap();
+    while let Some(datagram) = client.next_datagram() {
+        server.recv_datagram(&datagram).unwrap();
+    }
+    while let Some(datagram) = server.next_datagram() {
+        client.conn_mut().recv_datagram(&datagram).unwrap();
+    }
+    assert_eq!(
+        client.conn_mut().take_resets(),
+        vec![(raced, H3_REQUEST_REJECTED)]
+    );
 }
 
 #[test]

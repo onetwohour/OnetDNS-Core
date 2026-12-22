@@ -19,8 +19,6 @@ use onetdns_runtime::{Handler, RequestCtx, Transmit, Transport as RtTransport};
 use super::quic_listener::ConnKey;
 use crate::native::NativeServer;
 
-pub const MAX_INFLIGHT_PER_CONN: usize = 256;
-
 #[derive(Debug)]
 pub struct QueryJob {
     pub conn_key: ConnKey,

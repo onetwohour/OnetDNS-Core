@@ -42,7 +42,7 @@ fn a_reset_stream_ends_only_its_query() {
     pump(client.conn_mut(), &mut server);
     assert_eq!(server.take_stream_requests().len(), 2);
 
-    server.send_reset_stream_for_test(refused, REQUEST_CANCELLED);
+    server.reset_stream(refused, UNSPECIFIED_ERROR).unwrap();
     server
         .send_dns_message(answered, b"\x00\x00 answer")
         .unwrap();

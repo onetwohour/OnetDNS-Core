@@ -130,6 +130,10 @@ impl QuicService for Doh3 {
         h3.send_response_owned(stream_id, wire, max_age)
     }
 
+    fn cancel(h3: &mut H3Connection, stream_id: u64) -> Result<(), QuicError> {
+        h3.cancel_request(stream_id)
+    }
+
     fn go_away(h3: &mut H3Connection) -> Result<(), QuicError> {
         h3.go_away()
     }

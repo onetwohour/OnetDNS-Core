@@ -22,7 +22,7 @@ use onetdns_tls::ServerConfig;
 
 use super::observe;
 use super::quic_memory::{QuicMemoryBudget, QuicMemoryLease, QuicRunControl};
-use super::qworker::{self, QueryDone, QueryJob, WorkerPool, MAX_INFLIGHT_PER_CONN};
+use super::qworker::{self, QueryDone, QueryJob, WorkerPool};
 use crate::native::NativeServer;
 use table::{ConnEntry, ConnState, ConnTable};
 
@@ -137,6 +137,9 @@ pub(crate) trait QuicService: Send + 'static {
         wire: Vec<u8>,
         max_age: u32,
     ) -> Result<(), QuicError>;
+    /// Ends a request that gets no answer, which frees its stream for the peer's next query.
+    /// Called on open connections only.
+    fn cancel(conn: &mut Self::Conn, stream_id: u64) -> Result<(), QuicError>;
     /// Keeps the first reason on a connection already closed. Dropping without notice would leave
     /// the peer waiting for its own idle timeout.
     fn abandon(conn: &mut Self::Conn, why: Abandon);
@@ -194,7 +197,8 @@ impl Intake<'_> {
     }
 
     /// Answers SERVFAIL at once when no worker takes the query. False when the connection can no
-    /// longer be used.
+    /// longer be used. The stream limit the connection advertises bounds the queries in flight on
+    /// it, since a stream returns to the peer only with its answer.
     pub(crate) fn submit<S: QuicService>(
         &mut self,
         conn: &mut S::Conn,
@@ -202,24 +206,16 @@ impl Intake<'_> {
         job: QueryJob,
     ) -> bool {
         let stream_id = job.stream_id;
-        if *self.inflight >= MAX_INFLIGHT_PER_CONN {
-            observe::record_error(
-                S::NAME,
-                "inflight_limit",
-                Some(self.peer),
-                "connection has too many queries in flight",
-            );
-        } else if self.pool.submit(job).is_ok() {
+        if self.pool.submit(job).is_ok() {
             *self.inflight += 1;
             return true;
-        } else {
-            observe::record_error(
-                S::NAME,
-                "worker_queue_full",
-                Some(self.peer),
-                "query worker queue is saturated",
-            );
         }
+        observe::record_error(
+            S::NAME,
+            "worker_queue_full",
+            Some(self.peer),
+            "query worker queue is saturated",
+        );
         let sent = S::send_answer(conn, stream_id, self.pool.servfail(req), 0);
         connection_survives::<S>(conn, self.peer, sent)
     }

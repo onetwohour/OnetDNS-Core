@@ -92,7 +92,9 @@ impl Connection {
         }
     }
 
-    /// Drops buffered data and settles flow control.
+    /// Drops buffered data and settles flow control. Neither DoQ nor DoH3 hands on a request
+    /// before its stream ends, so a request reset before then gets no answer, and this side resets
+    /// its own sending part with the peer's code.
     pub(super) fn on_reset_stream(
         &mut self,
         id: u64,
@@ -102,7 +104,7 @@ impl Connection {
         if self.recv_stream_closed(id) {
             return Ok(());
         }
-        let (initiated_by_peer, unidirectional, stream_limit) = self.recv_stream_properties(id)?;
+        let (_, _, stream_limit) = self.recv_stream_properties(id)?;
         if final_size > stream_limit {
             return Err(QuicError::FlowControl);
         }
@@ -140,24 +142,56 @@ impl Connection {
         self.completed_streams
             .retain(|(stream_id, _)| *stream_id != id);
         self.mark_recv_stream_closed(id);
-        self.replenish_recv_credit(
-            final_size.saturating_sub(app_consumed),
-            initiated_by_peer,
-            unidirectional,
-        );
+        self.replenish_connection_credit(final_size.saturating_sub(app_consumed));
+        let request = !self.initiated_locally(id) && id & 0x02 == 0;
+        if request && !self.send_part_ended(id) {
+            self.abort_send(id, error_code);
+        }
+        self.retire_peer_stream(id);
         self.reset_streams.push((id, error_code));
         Ok(())
     }
 
-    /// Answers with RESET_STREAM, even for a peer stream that has carried no data yet. Data not yet
-    /// framed goes now; frames already cut go when next sent or resent, so a packet full of
-    /// STOP_SENDING frames walks none of them. RFC 9000 makes the final size the bytes framed,
-    /// which the peer counts against flow control, not the bytes queued.
+    /// Answers with RESET_STREAM, even for a peer stream that has carried no data yet.
     pub(super) fn on_stop_sending(&mut self, id: u64, error_code: u64) -> Result<(), QuicError> {
         self.check_send_stream_frame(id)?;
         if self.stopped_send_ranges.contains(id) || self.closed_send_ranges.contains(id) {
             return Ok(());
         }
+        let sealed = self.sealed_send_ranges.contains(id);
+        self.abort_send(id, error_code);
+        if !sealed {
+            self.retire_peer_stream(id);
+        }
+        Ok(())
+    }
+
+    /// Ends this side's sending part of stream `id` with RESET_STREAM, for an answer that will
+    /// never come. StreamClosed when that part has already ended.
+    pub fn reset_stream(&mut self, id: u64, error_code: u64) -> Result<(), QuicError> {
+        if self.closed {
+            return Err(QuicError::Closed);
+        }
+        if self.send_part_ended(id) {
+            return Err(QuicError::StreamClosed);
+        }
+        self.check_send_stream(id)?;
+        if !self.peer_allows_stream(id) {
+            return Err(QuicError::StreamLimit);
+        }
+        // RESET_STREAM may be the first frame of a stream this side opens.
+        if self.initiated_locally(id) {
+            self.opened_send_ranges.insert(id);
+        }
+        self.abort_send(id, error_code);
+        self.retire_peer_stream(id);
+        Ok(())
+    }
+
+    /// Data not yet framed goes now; frames already cut go when next sent or resent, so a packet
+    /// full of STOP_SENDING frames walks none of them. RFC 9000 makes the final size the bytes
+    /// framed, which the peer counts against flow control, not the bytes queued.
+    fn abort_send(&mut self, id: u64, error_code: u64) {
         let queued = self.send_offsets.remove(&id).unwrap_or(0);
         let final_size = self
             .pending_stream_sends
@@ -171,7 +205,37 @@ impl Connection {
             error_code,
             final_size,
         });
-        Ok(())
+    }
+
+    /// Its last data queued, or reset.
+    fn send_part_ended(&self, id: u64) -> bool {
+        self.sealed_send_ranges.contains(id) || self.stopped_send_ranges.contains(id)
+    }
+
+    /// Lets the peer open another stream in place of one it opened that is done both ways. A
+    /// bidirectional stream stays counted until this side has queued its answer or reset it, so
+    /// the stream limit bounds the requests waiting for answers, not only those still arriving.
+    /// Called once as each part ends; the later call frees the stream.
+    fn retire_peer_stream(&mut self, id: u64) {
+        if self.initiated_locally(id) {
+            return;
+        }
+        // A peer's unidirectional stream has no part this side sends.
+        let unidirectional = id & 0x02 != 0;
+        if !(self.recv_stream_closed(id) && (unidirectional || self.send_part_ended(id))) {
+            return;
+        }
+        let max = if unidirectional {
+            &mut self.local_max_streams_uni
+        } else {
+            &mut self.local_max_streams_bidi
+        };
+        *max = max.saturating_add(1).min(MAX_FLOW_CONTROL);
+        let max = *max;
+        self.queue_superseding(Frame::MaxStreams {
+            uni: unidirectional,
+            max,
+        });
     }
 
     /// Whether STOP_SENDING or MAX_STREAM_DATA, which refer to this side's sending part, may arrive
@@ -297,6 +361,9 @@ impl Connection {
         Ok(())
     }
 
+    /// The DoQ messages whose streams have ended, without their length prefix. A stream whose
+    /// length prefix does not match what it carried closes the connection with DOQ_PROTOCOL_ERROR,
+    /// as RFC 9250 asks; it would otherwise hold its place under the stream limit unanswered.
     pub fn take_stream_requests(&mut self) -> Vec<(u64, Vec<u8>)> {
         let mut out = Vec::new();
         let completed = std::mem::take(&mut self.completed_streams);
@@ -306,12 +373,15 @@ impl Connection {
             .retain(|(id, _, _)| !completed_ids.contains(id));
         for (id, raw) in completed {
             self.release_recv_stream(id);
-            if raw.len() < 2 {
-                continue;
-            }
-            let len = u16::from_be_bytes([raw[0], raw[1]]) as usize;
-            if len == 0 || raw.len() != 2 + len {
-                continue;
+            let framed = raw
+                .get(..2)
+                .map(|len| u16::from_be_bytes([len[0], len[1]]) as usize);
+            if framed.is_none_or(|len| len == 0 || raw.len() != 2 + len) {
+                self.close(
+                    crate::doq::PROTOCOL_ERROR,
+                    "DoQ message length does not match",
+                );
+                return Vec::new();
             }
             out.push((id, raw[2..].to_vec()));
         }
@@ -349,18 +419,6 @@ impl Connection {
             return;
         }
         self.queue_app_frame(Frame::StopSending { id, error_code });
-    }
-
-    #[cfg(test)]
-    /// This implementation never resets its own sending streams; tests use this to simulate a peer
-    /// that does. The final size is the bytes queued on the stream so far.
-    pub(crate) fn send_reset_stream_for_test(&mut self, id: u64, error_code: u64) {
-        let final_size = self.send_offsets.get(&id).copied().unwrap_or(0);
-        self.queue_app_frame(Frame::ResetStream {
-            id,
-            error_code,
-            final_size,
-        });
     }
 
     /// What the send limit counts: everything the send side holds until acknowledged, and the
@@ -427,11 +485,8 @@ impl Connection {
         self.recv_buffered = self.recv_buffered.saturating_sub(remaining);
         self.local_stream_max.remove(&id);
         self.mark_recv_stream_closed(id);
-        let peer_initiator = match self.role {
-            Role::Server => 0u64,
-            Role::Client => 1u64,
-        };
-        self.replenish_recv_credit(remaining, id & 0x01 == peer_initiator, id & 0x02 != 0);
+        self.replenish_connection_credit(remaining);
+        self.retire_peer_stream(id);
     }
 
     /// Sent only once enough has accumulated; updating on every read would send too many frames.
@@ -457,37 +512,6 @@ impl Connection {
         if next > *current {
             *current = next;
             self.queue_superseding(Frame::MaxStreamData { id, max: next });
-        }
-    }
-
-    fn replenish_recv_credit(
-        &mut self,
-        consumed: u64,
-        initiated_by_peer: bool,
-        unidirectional: bool,
-    ) {
-        self.replenish_connection_credit(consumed);
-        if !initiated_by_peer {
-            return;
-        }
-        if unidirectional {
-            self.local_max_streams_uni = self
-                .local_max_streams_uni
-                .saturating_add(1)
-                .min(MAX_FLOW_CONTROL);
-            self.queue_superseding(Frame::MaxStreams {
-                uni: true,
-                max: self.local_max_streams_uni,
-            });
-        } else {
-            self.local_max_streams_bidi = self
-                .local_max_streams_bidi
-                .saturating_add(1)
-                .min(MAX_FLOW_CONTROL);
-            self.queue_superseding(Frame::MaxStreams {
-                uni: false,
-                max: self.local_max_streams_bidi,
-            });
         }
     }
 
@@ -647,13 +671,14 @@ impl Connection {
             return Err(QuicError::FlowControl);
         }
         self.send_offsets.insert(id, end);
-        if fin {
-            self.sealed_send_ranges.insert(id);
-        }
         if self.initiated_locally(id) {
             self.opened_send_ranges.insert(id);
         }
         self.pending_stream_sends.add(id, offset, data, fin);
+        if fin {
+            self.sealed_send_ranges.insert(id);
+            self.retire_peer_stream(id);
+        }
         Ok(())
     }
 

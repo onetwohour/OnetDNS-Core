@@ -12,7 +12,7 @@ use super::message::{
 };
 use super::{
     close_on_stream_error, fits_connection_buffer, hash_map_retained_bytes, H3Error,
-    MAX_H3_STREAMS, MAX_H3_STREAM_BUFFER,
+    H3_REQUEST_CANCELLED, H3_REQUEST_REJECTED, MAX_H3_STREAM_BUFFER,
 };
 use crate::conn::{ClosePeriod, Connection, QuicError, Role};
 use crate::{qpack, varint};
@@ -60,9 +60,8 @@ impl H3Connection {
     }
 
     /// Sends GOAWAY naming the first request stream not seen yet. Requests on it or later streams
-    /// are then dropped unprocessed, which the client learns from the frame; requests already
-    /// started are still taken. Fails when the control stream cannot be opened, as before the
-    /// handshake has keys for application data.
+    /// are then rejected unprocessed; requests already started are still taken. Fails when the
+    /// control stream cannot be opened, as before the handshake has keys for application data.
     pub fn go_away(&mut self) -> Result<(), QuicError> {
         if self.goaway.is_some() {
             return Ok(());
@@ -116,9 +115,7 @@ impl H3Connection {
     fn try_extract(&mut self, id: u64, buf: &[u8]) -> Result<(), QuicError> {
         let status = match extract_dns_request(&mut self.decoder, id, buf) {
             Extracted::Done(q) => {
-                if self.ready.len() >= MAX_H3_STREAMS
-                    || !fits_connection_buffer(self.buffered_bytes(), q.wire.len())
-                {
+                if !fits_connection_buffer(self.buffered_bytes(), q.wire.len()) {
                     return Err(H3Error::ExcessiveLoad.into());
                 }
                 self.ready.push(q);
@@ -172,12 +169,14 @@ impl H3Connection {
                 continue;
             }
             if self.goaway.is_some_and(|refused| id >= refused) {
+                // RFC 9114 has the server cancel the requests its GOAWAY refused, freeing their
+                // streams.
+                if self.conn.reset_stream(id, H3_REQUEST_REJECTED).is_ok() {
+                    self.conn.stop_sending(id, H3_REQUEST_REJECTED);
+                }
                 continue;
             }
             self.next_request = self.next_request.max(id + 4);
-            if !self.requests.contains_key(&id) && self.requests.len() >= MAX_H3_STREAMS {
-                return Err(H3Error::ExcessiveLoad.into());
-            }
             if !fits_connection_buffer(buffered, data.len()) {
                 return Err(H3Error::ExcessiveLoad.into());
             }
@@ -236,6 +235,12 @@ impl H3Connection {
         ];
         self.conn
             .send_stream_owned(id, encode_message_owned(&headers, dns), true)
+    }
+
+    /// Ends request `id` without a response, as RFC 9114 has a server end a request it processed
+    /// and then abandoned.
+    pub fn cancel_request(&mut self, id: u64) -> Result<(), QuicError> {
+        self.conn.reset_stream(id, H3_REQUEST_CANCELLED)
     }
 
     pub fn send_status(&mut self, id: u64, status: &[u8]) -> Result<(), QuicError> {

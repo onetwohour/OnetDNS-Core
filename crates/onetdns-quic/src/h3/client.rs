@@ -7,12 +7,11 @@ use super::message::{
     encode_message, extract_dns_response, oversized_response_status, Extracted, H3Response,
 };
 use super::{
-    close_on_stream_error, fits_connection_buffer, H3Error, MAX_H3_STREAMS, MAX_H3_STREAM_BUFFER,
+    close_on_stream_error, fits_connection_buffer, H3Error, H3_REQUEST_CANCELLED, MAX_H3_STREAMS,
+    MAX_H3_STREAM_BUFFER,
 };
 use crate::conn::{Connection, QuicError, Role};
 use crate::qpack;
-
-pub(super) const H3_REQUEST_CANCELLED: u64 = 0x010c;
 
 #[derive(Default)]
 struct RespBuf {

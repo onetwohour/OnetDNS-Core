@@ -1,5 +1,5 @@
 //! DNS over QUIC (RFC 9250): the client side, and the application error codes sent in a
-//! CONNECTION_CLOSE or STOP_SENDING.
+//! CONNECTION_CLOSE, STOP_SENDING, or RESET_STREAM.
 
 use std::collections::HashSet;
 
@@ -10,6 +10,7 @@ pub const INTERNAL_ERROR: u64 = 0x1;
 pub const PROTOCOL_ERROR: u64 = 0x2;
 pub const REQUEST_CANCELLED: u64 = 0x3;
 pub const EXCESSIVE_LOAD: u64 = 0x4;
+pub const UNSPECIFIED_ERROR: u64 = 0x5;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DoqResponse {

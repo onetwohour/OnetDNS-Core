@@ -234,9 +234,7 @@ fn reset_response_stream_leaves_its_request_unanswered() {
     pump_h3(&mut client, &mut server);
     assert_eq!(server.take_requests().len(), 1);
 
-    server
-        .conn_mut()
-        .send_reset_stream_for_test(reset, H3_REQUEST_CANCELLED);
+    server.cancel_request(reset).unwrap();
     pump_h3(&mut client, &mut server);
     assert_eq!(
         client.take_responses(),
@@ -343,7 +341,7 @@ fn reset_qpack_stream_closes_with_closed_critical_stream() {
         .send_stream(encoder, &[0x02], false)
         .unwrap();
     pump_h3(&mut client, &mut server);
-    client.conn_mut().send_reset_stream_for_test(encoder, 0);
+    client.conn_mut().reset_stream(encoder, 0).unwrap();
     let mut rejected = None;
     while let Some(dg) = client.next_datagram() {
         if let Err(error) = server.recv_datagram(&dg) {

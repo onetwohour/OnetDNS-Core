@@ -190,8 +190,8 @@ pub struct Connection {
     sealed_send_ranges: StreamRanges,
     opened_send_ranges: StreamRanges,
     closed_send_ranges: StreamRanges,
-    /// Streams the peer sent STOP_SENDING for. Their frames already queued or in flight are
-    /// dropped when next sent or resent.
+    /// Streams whose sending part ended in RESET_STREAM. Their frames already queued or in flight
+    /// are dropped when next sent or resent.
     stopped_send_ranges: StreamRanges,
     send_total: u64,
     peer_max_data: u64,

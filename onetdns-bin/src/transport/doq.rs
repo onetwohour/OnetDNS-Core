@@ -121,6 +121,12 @@ impl QuicService for Doq {
         conn.send_dns_message_owned(stream_id, wire)
     }
 
+    /// A query the server chose not to answer is no internal error, so its stream ends with
+    /// DOQ_UNSPECIFIED_ERROR.
+    fn cancel(conn: &mut Connection, stream_id: u64) -> Result<(), QuicError> {
+        conn.reset_stream(stream_id, doq::UNSPECIFIED_ERROR)
+    }
+
     fn abandon(conn: &mut Connection, why: Abandon) {
         let (code, reason) = match why {
             Abandon::Shutdown => (doq::NO_ERROR, ""),

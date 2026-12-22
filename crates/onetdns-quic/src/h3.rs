@@ -21,6 +21,10 @@ use crate::conn::{Connection, QuicError};
 
 const MAX_H3_STREAMS: usize = 128;
 const MAX_H3_STREAM_BUFFER: usize = 128 * 1024;
+/// RFC 9114's code for a request the server refused before processing it.
+const H3_REQUEST_REJECTED: u64 = 0x010b;
+/// RFC 9114's code for a request or response abandoned after processing began.
+const H3_REQUEST_CANCELLED: u64 = 0x010c;
 /// Per-stream caps alone could be bypassed by opening many streams.
 const MAX_H3_CONNECTION_BUFFER: usize = 1024 * 1024;
 
