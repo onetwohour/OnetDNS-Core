@@ -67,7 +67,8 @@ fn udp_socket_groups(n: usize) -> usize {
     n.min(cpus).max(1)
 }
 
-/// Gives each of `n` workers a handle, round-robin over the distinct sockets.
+/// Gives each of `n` workers a handle, round-robin over the distinct sockets, so the first handle
+/// of every socket comes before any second one.
 pub(crate) fn fan_out_udp(groups: &[UdpSocket], n: usize) -> io::Result<Vec<UdpSocket>> {
     if groups.is_empty() {
         return Err(io::Error::other("no UDP socket to serve"));

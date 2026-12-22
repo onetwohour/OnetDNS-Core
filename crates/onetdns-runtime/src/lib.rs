@@ -442,13 +442,15 @@ impl Server {
 
     /// Serves sockets that are already open, such as ones handed over by the process this one
     /// replaces. Each protocol is served when it has a socket, whatever `cfg.udp` and `cfg.tcp`
-    /// say. On Linux, one reuseport group of TCP sockets gets one acceptor per socket.
+    /// say. On Linux, one reuseport group of TCP sockets gets one acceptor per socket, and every
+    /// UDP socket gets a worker even beyond `cfg.udp_workers`: the group keeps routing datagrams to
+    /// a socket nobody reads.
     pub fn serve<H: Handler>(
         sockets: ServerSockets,
         handler: Arc<H>,
         mut cfg: ServerConfig,
     ) -> io::Result<Server> {
-        let udp_workers = sys::worker_count(cfg.udp_workers);
+        let udp_workers = sys::worker_count(cfg.udp_workers).max(sockets.udp.len());
         let tcp_acceptors = sys::worker_count(cfg.tcp_acceptors);
         cfg.poll_interval = sys::poll_interval(cfg.poll_interval);
         let stop = tcp::ConnectionStop::default();
@@ -472,6 +474,7 @@ impl Server {
             &mut udp_addr,
             &mut tcp_addr,
             udp_socks,
+            sockets.udp.len(),
             tcp_listeners,
             &handler,
             &cfg,
@@ -497,12 +500,15 @@ impl Server {
     /// TCP connection threads and the queue size follow the requested acceptor count, not the
     /// number of listening sockets, so platforms with a single listening socket such as Windows
     /// keep the same connection capacity.
+    ///
+    /// The first worker on each of the `udp_sockets` distinct sockets drives the reactor.
     #[allow(clippy::too_many_arguments)]
     fn start_workers<H: Handler>(
         workers: &mut Workers,
         udp_addr: &mut Option<SocketAddr>,
         tcp_addr: &mut Option<SocketAddr>,
         udp_socks: Option<Vec<std::net::UdpSocket>>,
+        udp_sockets: usize,
         tcp_listeners: Option<Vec<std::net::TcpListener>>,
         handler: &Arc<H>,
         cfg: &ServerConfig,
@@ -516,13 +522,18 @@ impl Server {
                 let h = handler.clone();
                 let sd = stop.shutdown.clone();
                 let pin = cfg.pin_cores;
-                let reactor = cfg.udp_reactor;
+                let poll = cfg.poll_interval;
+                let reactor = match (cfg.udp_reactor, i < udp_sockets) {
+                    (false, _) => udp::Reactor::Off,
+                    (true, true) => udp::Reactor::Drive,
+                    (true, false) => udp::Reactor::Spare,
+                };
                 let builder = std::thread::Builder::new().name(format!("onetdns-udp-{i}"));
                 workers.udp.push(builder.spawn(move || {
                     if pin {
                         sys::pin_to_core(i);
                     }
-                    udp::worker(sock, h, sd, batch_size, reactor);
+                    udp::worker(sock, h, sd, batch_size, reactor, poll);
                 })?);
             }
         }
