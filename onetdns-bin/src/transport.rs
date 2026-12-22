@@ -466,8 +466,8 @@ pub(crate) struct ListenerSet {
     doh3: Mutex<Vec<(String, quic_listener::QuicListener)>>,
     /// Shared by DoQ and DoH3 connections on every address.
     quic_memory: Arc<quic_memory::QuicMemoryBudget>,
-    /// Admission shared by DoH, DoT, and DNSCrypt TCP connections on every address.
-    encrypted_tcp_admission: Arc<connection_limit::ConnectionLimiter>,
+    /// Admission shared by Do53 TCP, DoH, DoT, and DNSCrypt TCP connections on every address.
+    tcp_connections: Arc<connection_limit::ConnectionLimiter>,
     dnscrypt: Mutex<Vec<dnscrypt::Listener>>,
     /// Open sockets that listeners take before binding their address.
     inherited: Mutex<SocketPool>,
@@ -777,6 +777,7 @@ pub(crate) fn reconcile_listeners(
                         udp_workers,
                         tcp_acceptors,
                         udp_reactor: true,
+                        tcp_connections: set.tcp_connections.clone(),
                         ..Default::default()
                     },
                 )
@@ -958,7 +959,7 @@ fn reconcile_encrypted(
             socket,
             tls_cfg.clone(),
             handler.clone(),
-            set.encrypted_tcp_admission.clone(),
+            set.tcp_connections.clone(),
             shutdown.clone()
         ))
         .map_err(|error| listener_open_error("DoT", addr, &error)));
@@ -991,7 +992,7 @@ fn reconcile_encrypted(
                         handler.clone(),
                         cfg.doh_path.clone(),
                         oblivious,
-                        set.encrypted_tcp_admission.clone(),
+                        set.tcp_connections.clone(),
                         shutdown.clone(),
                         Some(set.dashboard.at(addr)),
                     )

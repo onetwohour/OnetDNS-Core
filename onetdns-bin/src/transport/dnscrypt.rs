@@ -193,7 +193,7 @@ pub(crate) fn reconcile_dnscrypt(
                     handler.clone(),
                     provider.clone(),
                     relay.clone(),
-                    set.encrypted_tcp_admission.clone(),
+                    set.tcp_connections.clone(),
                 )
             })
         })

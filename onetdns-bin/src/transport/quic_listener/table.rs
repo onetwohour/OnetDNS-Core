@@ -1,17 +1,15 @@
-//! The connections one listener holds: open ones, closing ones that still answer late packets, and
-//! the connection count per client.
+//! The connections one listener holds: open ones, and closing ones that still answer late packets.
 
 use std::collections::HashMap;
 use std::net::{SocketAddr, UdpSocket};
 use std::time::Instant;
 
-use onetdns_core::admission::ClientCounts;
 use onetdns_core::shrink_if_sparse;
 use onetdns_quic::ClosePeriod;
 
 use super::{
     connection_survives, random_cid, send_datagram, Abandon, ConnKey, QuicService, ServerConn,
-    IDLE_TIMEOUT, MAX_CONNECTIONS, MAX_CONNECTIONS_PER_IP,
+    IDLE_TIMEOUT,
 };
 use crate::transport::observe;
 use crate::transport::quic_memory::QuicMemoryLease;
@@ -76,30 +74,24 @@ impl<C: ServerConn> ConnEntry<C> {
     }
 }
 
-/// `clients` counts the peers in `conns`, so the two are always updated together.
 pub(super) struct ConnTable<S: QuicService> {
     pub(super) conns: HashMap<ConnKey, ConnEntry<S::Conn>>,
-    pub(super) clients: ClientCounts,
 }
 
 impl<S: QuicService> ConnTable<S> {
     pub(super) fn new() -> Self {
         Self {
             conns: HashMap::new(),
-            clients: ClientCounts::new(MAX_CONNECTIONS_PER_IP, MAX_CONNECTIONS),
         }
     }
 
     pub(super) fn insert(&mut self, key: ConnKey, entry: ConnEntry<S::Conn>) {
-        self.clients.add(entry.peer.ip());
         self.conns.insert(key, entry);
     }
 
     pub(super) fn remove(&mut self, key: ConnKey) {
-        if let Some(entry) = self.conns.remove(&key) {
-            self.clients.remove(entry.peer.ip());
-        }
-        self.shrink();
+        self.conns.remove(&key);
+        shrink_if_sparse(&mut self.conns);
     }
 
     /// Keeps only the closing or draining state, or removes the connection once that is over too.
@@ -115,8 +107,7 @@ impl<S: QuicService> ConnTable<S> {
             ConnState::Closing(period) => Some(period),
         };
         let Some(period) = period else {
-            self.clients.remove(entry.peer.ip());
-            self.shrink();
+            shrink_if_sparse(&mut self.conns);
             return;
         };
         entry.memory.refresh(period.retained_bytes());
@@ -130,23 +121,13 @@ impl<S: QuicService> ConnTable<S> {
         let now = Instant::now();
         self.conns
             .retain(|_, entry| now.duration_since(entry.last) < IDLE_TIMEOUT);
-        self.clients.clear();
-        for entry in self.conns.values() {
-            self.clients.add(entry.peer.ip());
-        }
-        self.shrink();
+        shrink_if_sparse(&mut self.conns);
     }
 
     /// Drops everything without notice. Used after a panic, when close frames built from the state
     /// could not be trusted.
     pub(super) fn clear(&mut self) {
         self.conns.clear();
-        self.clients.clear();
-    }
-
-    fn shrink(&mut self) {
-        shrink_if_sparse(&mut self.conns);
-        self.clients.shrink();
     }
 
     pub(super) fn unique_cid(&self) -> ConnKey {

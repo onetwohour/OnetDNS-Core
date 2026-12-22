@@ -28,6 +28,7 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use onetdns_core::admission::ConnectionLimiter;
 use onetdns_core::IpNet;
 
 pub use onetdns_proto::Message;
@@ -356,6 +357,9 @@ pub struct ServerConfig {
 
     /// With PROXY on and this empty, anyone can forge the source address and the ACL means nothing.
     pub trusted_proxies: Vec<IpNet>,
+
+    /// Shared with every other TCP listener of the process.
+    pub tcp_connections: Arc<ConnectionLimiter>,
 }
 
 impl Default for ServerConfig {
@@ -370,6 +374,7 @@ impl Default for ServerConfig {
             udp_reactor: false,
             proxy_protocol: false,
             trusted_proxies: Vec::new(),
+            tcp_connections: Arc::default(),
         }
     }
 }
@@ -524,34 +529,19 @@ impl Server {
 
         if let Some(listeners) = tcp_listeners {
             *tcp_addr = Some(listeners[0].local_addr()?);
-            let acceptors = sys::worker_count(cfg.tcp_acceptors);
-            let connection_workers = tcp::connection_worker_count(acceptors);
-            let queue_capacity = tcp::connection_queue_capacity(acceptors);
-            let limiter =
-                tcp::connection_limiter(connection_workers, queue_capacity, cfg.proxy_protocol);
-            let trusted_proxies = Arc::new(cfg.trusted_proxies.clone());
-            let (connections, connection_handles) = tcp::spawn_connection_workers(
-                handler.clone(),
-                stop.clone(),
-                tcp::ConnectionPoolConfig {
-                    poll: cfg.poll_interval,
-                    proxy_protocol: cfg.proxy_protocol,
-                    trusted_proxies,
-                    workers: connection_workers,
-                    queue_capacity,
-                    pin_cores: cfg.pin_cores,
-                    pin_span: acceptors,
-                },
-            )?;
-            workers.connections.extend(connection_handles);
+            let config = Arc::new(tcp::ConnectionConfig {
+                poll: cfg.poll_interval,
+                proxy_protocol: cfg.proxy_protocol,
+                trusted_proxies: cfg.trusted_proxies.clone(),
+            });
             for (i, listener) in listeners.into_iter().enumerate() {
                 let bell = onetdns_core::poll::Bell::new()?;
                 workers.bells.push(bell.addr());
-                let sd = stop.shutdown.clone();
+                let stop = stop.clone();
                 let pin = cfg.pin_cores;
-                let poll = cfg.poll_interval;
-                let limiter = limiter.clone();
-                let connections = connections.clone();
+                let limiter = cfg.tcp_connections.clone();
+                let handler = handler.clone();
+                let config = config.clone();
                 workers.acceptors.push(
                     std::thread::Builder::new()
                         .name(format!("onetdns-tcp-{i}"))
@@ -559,7 +549,7 @@ impl Server {
                             if pin {
                                 sys::pin_to_core(i);
                             }
-                            tcp::accept_worker(listener, bell, sd, poll, limiter, connections);
+                            tcp::accept_worker(listener, bell, stop, limiter, handler, config);
                         })?,
                 );
             }
@@ -598,7 +588,7 @@ impl Server {
 
     /// After `stop_reading`, whether every TCP connection this server accepted has closed.
     pub fn drained(&self) -> bool {
-        self.workers.connections.iter().all(JoinHandle::is_finished)
+        self.stop.open() == 0
     }
 
     /// Joining is required: otherwise a worker still alive holds the port when the next generation
@@ -624,7 +614,6 @@ struct Workers {
     acceptors: Vec<JoinHandle<()>>,
     /// One per acceptor, which waits on it along with its listening socket.
     bells: Vec<SocketAddr>,
-    connections: Vec<JoinHandle<()>>,
     /// When the listening sockets stopped being read.
     draining_since: Option<Instant>,
 }
@@ -651,17 +640,21 @@ impl Workers {
         joined_with_panic(self.udp.drain(..).chain(self.acceptors.drain(..)))
     }
 
-    /// TCP connections already accepted, queued ones included, answer what they receive until
-    /// idle, and are closed DRAIN_LIMIT after the listening sockets stopped being read.
+    /// TCP connections already accepted answer what they receive until idle, and are closed
+    /// DRAIN_LIMIT after the listening sockets stopped being read. Returns once every one has
+    /// closed.
     fn stop(&mut self, stop: &tcp::ConnectionStop, udp_addr: Option<SocketAddr>) -> usize {
         let panicked = self.stop_reading(stop, udp_addr);
         let deadline =
             self.draining_since.unwrap_or_else(Instant::now) + onetdns_core::tcp::DRAIN_LIMIT;
-        while Instant::now() < deadline && self.connections.iter().any(|w| !w.is_finished()) {
+        while Instant::now() < deadline && stop.open() > 0 {
             std::thread::sleep(Duration::from_millis(10));
         }
         stop.abort.store(true, Ordering::SeqCst);
-        panicked + joined_with_panic(self.connections.drain(..))
+        while stop.open() > 0 {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panicked
     }
 }
 
@@ -1167,34 +1160,36 @@ mod tests {
     }
 
     #[test]
-    fn slow_tcp_clients_cannot_starve_a_normal_client() {
+    fn every_open_connection_is_answered_while_the_others_stay_open() {
         let mut cfg = test_cfg();
         cfg.udp = false;
         cfg.tcp_acceptors = 1;
         let server = Server::bind(local(0), EchoA::new(), cfg).unwrap();
         let address = server.tcp_addr().unwrap();
 
-        let idle: Vec<_> = (0..4)
-            .map(|_| TcpStream::connect(address).unwrap())
+        let mut clients: Vec<_> = (0..64u16)
+            .map(|id| {
+                let mut client = TcpStream::connect(address).unwrap();
+                client
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let query = query_bytes(id, "open.example");
+                client
+                    .write_all(&(query.len() as u16).to_be_bytes())
+                    .unwrap();
+                client.write_all(&query).unwrap();
+                (id, client)
+            })
             .collect();
-        std::thread::sleep(Duration::from_millis(150));
+        for (id, client) in &mut clients {
+            let mut length = [0u8; 2];
+            client.read_exact(&mut length).unwrap();
+            let mut wire = vec![0; u16::from_be_bytes(length) as usize];
+            client.read_exact(&mut wire).unwrap();
+            assert_eq!(Message::parse(&wire).unwrap().header.id, *id);
+        }
 
-        let mut client = TcpStream::connect(address).unwrap();
-        client
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
-        let query = query_bytes(0x7171, "fairness.example");
-        client
-            .write_all(&(query.len() as u16).to_be_bytes())
-            .unwrap();
-        client.write_all(&query).unwrap();
-        let mut length = [0u8; 2];
-        client.read_exact(&mut length).unwrap();
-        let mut wire = vec![0; u16::from_be_bytes(length) as usize];
-        client.read_exact(&mut wire).unwrap();
-        assert_eq!(Message::parse(&wire).unwrap().header.id, 0x7171);
-
-        drop((client, idle));
+        drop(clients);
         server.shutdown();
     }
 

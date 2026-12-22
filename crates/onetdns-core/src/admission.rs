@@ -1,68 +1,55 @@
-use std::collections::HashMap;
-use std::hash::Hash;
 use std::net::{IpAddr, Ipv6Addr};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
-use crate::shrink_if_sparse;
-
-/// Concurrent connections per client, limited per address and per IPv6 /64. One IPv6 host usually
-/// holds a whole /64, so with only a per-address limit it could take every slot by changing
-/// addresses. A /64 is held to half the capacity rather than to the per-address limit, since the
-/// hosts of one LAN share a /64. An IPv4-mapped address counts as its IPv4 address.
-pub struct ClientCounts {
-    per_address: usize,
-    per_prefix: usize,
-    addresses: HashMap<IpAddr, usize>,
-    prefixes: HashMap<u64, usize>,
+/// Client connections open at once over every TCP transport of a process. Each holds a descriptor,
+/// so by default they may take half the descriptor limit and leave the rest to upstream sockets,
+/// listeners and files.
+#[derive(Debug)]
+pub struct ConnectionLimiter {
+    max: usize,
+    open: AtomicUsize,
 }
 
-impl ClientCounts {
-    /// `capacity` is the total number of connections the owner admits.
-    pub fn new(per_address: usize, capacity: usize) -> Self {
+/// A taken slot, returned on drop however the connection ends.
+pub struct ConnectionGuard {
+    limiter: Arc<ConnectionLimiter>,
+}
+
+impl Default for ConnectionLimiter {
+    fn default() -> Self {
+        Self::with_max(crate::udp::descriptor_limit() / 2)
+    }
+}
+
+impl ConnectionLimiter {
+    pub fn new(max: usize) -> Arc<Self> {
+        Arc::new(Self::with_max(max))
+    }
+
+    fn with_max(max: usize) -> Self {
         Self {
-            per_address,
-            per_prefix: (capacity / 2).max(per_address),
-            addresses: HashMap::new(),
-            prefixes: HashMap::new(),
+            max,
+            open: AtomicUsize::new(0),
         }
     }
 
-    pub fn allows(&self, ip: IpAddr) -> bool {
-        let ip = ip.to_canonical();
-        self.addresses.get(&ip).copied().unwrap_or(0) < self.per_address
-            && prefix64(ip).is_none_or(|prefix| {
-                self.prefixes.get(&prefix).copied().unwrap_or(0) < self.per_prefix
+    /// `None` at the limit; the caller closes the connection.
+    pub fn try_acquire(self: &Arc<Self>) -> Option<ConnectionGuard> {
+        self.open
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |open| {
+                (open < self.max).then_some(open + 1)
+            })
+            .ok()
+            .map(|_| ConnectionGuard {
+                limiter: self.clone(),
             })
     }
+}
 
-    pub fn add(&mut self, ip: IpAddr) {
-        let ip = ip.to_canonical();
-        *self.addresses.entry(ip).or_default() += 1;
-        if let Some(prefix) = prefix64(ip) {
-            *self.prefixes.entry(prefix).or_default() += 1;
-        }
-    }
-
-    /// Drops entries that reach 0, so the maps hold only clients with open connections.
-    pub fn remove(&mut self, ip: IpAddr) {
-        let ip = ip.to_canonical();
-        decrement(&mut self.addresses, ip);
-        if let Some(prefix) = prefix64(ip) {
-            decrement(&mut self.prefixes, prefix);
-        }
-    }
-
-    pub fn clear(&mut self) {
-        self.addresses.clear();
-        self.prefixes.clear();
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.addresses.is_empty()
-    }
-
-    pub fn shrink(&mut self) {
-        shrink_if_sparse(&mut self.addresses);
-        shrink_if_sparse(&mut self.prefixes);
+impl Drop for ConnectionGuard {
+    fn drop(&mut self) {
+        self.limiter.open.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -76,22 +63,6 @@ pub fn client_network(ip: IpAddr) -> IpAddr {
     }
 }
 
-fn prefix64(ip: IpAddr) -> Option<u64> {
-    match ip {
-        IpAddr::V6(v6) => Some((u128::from(v6) >> 64) as u64),
-        IpAddr::V4(_) => None,
-    }
-}
-
-fn decrement<K: Eq + Hash>(map: &mut HashMap<K, usize>, key: K) {
-    if let Some(count) = map.get_mut(&key) {
-        *count = count.saturating_sub(1);
-        if *count == 0 {
-            map.remove(&key);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -101,47 +72,26 @@ mod tests {
     }
 
     #[test]
-    fn one_ipv6_prefix_cannot_take_more_than_half_by_changing_addresses() {
-        let mut counts = ClientCounts::new(2, 8);
-        for host in 1..=4 {
-            let address = ip(&format!("2001:db8::{host}"));
-            assert!(counts.allows(address));
-            counts.add(address);
-        }
-        assert!(
-            !counts.allows(ip("2001:db8::ffff:5")),
-            "같은 /64 의 다른 주소로 절반을 넘겨 받으면 안 됩니다"
-        );
-        assert!(counts.allows(ip("2001:db8:0:1::1")));
+    fn a_full_limiter_refuses_until_a_connection_closes() {
+        let limiter = ConnectionLimiter::new(2);
+        let first = limiter.try_acquire().unwrap();
+        let second = limiter.try_acquire().unwrap();
+        assert!(limiter.try_acquire().is_none(), "한도를 넘겨 받았습니다");
 
-        counts.remove(ip("2001:db8::4"));
-        assert!(counts.allows(ip("2001:db8::ffff:5")));
+        drop(first);
+        assert!(
+            limiter.try_acquire().is_some(),
+            "닫힌 연결의 자리를 돌려받지 못했습니다"
+        );
+        drop(second);
     }
 
     #[test]
-    fn each_address_keeps_its_own_limit() {
-        let mut counts = ClientCounts::new(2, 8);
-        counts.add(ip("2001:db8::1"));
-        counts.add(ip("2001:db8::1"));
-        assert!(!counts.allows(ip("2001:db8::1")));
-        assert!(counts.allows(ip("2001:db8::2")), "같은 LAN 의 다른 호스트");
-
-        counts.add(ip("192.0.2.1"));
-        counts.add(ip("::ffff:192.0.2.1"));
-        assert!(
-            !counts.allows(ip("192.0.2.1")),
-            "IPv4 사상 표기로 몫을 하나 더 얻으면 안 됩니다"
+    fn connections_take_half_the_descriptor_limit() {
+        assert_eq!(
+            ConnectionLimiter::default().max,
+            crate::udp::descriptor_limit() / 2
         );
-    }
-
-    #[test]
-    fn removing_the_last_connection_forgets_the_client() {
-        let mut counts = ClientCounts::new(2, 8);
-        counts.add(ip("2001:db8::1"));
-        counts.add(ip("192.0.2.1"));
-        counts.remove(ip("2001:db8::1"));
-        counts.remove(ip("192.0.2.1"));
-        assert!(counts.is_empty() && counts.prefixes.is_empty());
     }
 
     #[test]

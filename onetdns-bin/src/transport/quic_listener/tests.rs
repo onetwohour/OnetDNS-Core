@@ -1,17 +1,12 @@
 use super::*;
 
-use onetdns_core::admission::ClientCounts;
 use onetdns_proto::{Name, RecordType};
 use onetdns_tls::ClientConfig;
 
 use crate::transport::doq::Doq;
 
 #[test]
-fn initial_admission_requires_rfc_size_and_preserves_fair_share() {
-    assert!(!initial_connection_allowed(1199, 0, true));
-    assert!(initial_connection_allowed(1200, 0, true));
-    assert!(!initial_connection_allowed(1200, MAX_CONNECTIONS, true));
-    assert!(!initial_connection_allowed(1200, 0, false));
+fn a_validated_path_takes_no_packets_from_another_port() {
     assert!(!same_validated_path(
         "127.0.0.1:1000".parse().unwrap(),
         "127.0.0.1:1001".parse().unwrap()
@@ -26,10 +21,7 @@ fn base_charge_covers_sparse_listener_table_slots() {
     let connection_slot = std::mem::size_of::<ConnKey>()
         .saturating_add(entry)
         .saturating_add(1);
-    let peer_slot = std::mem::size_of::<(IpAddr, usize)>()
-        .saturating_add(std::mem::size_of::<(u64, usize)>())
-        .saturating_add(2);
-    let conservative = connection_slot.saturating_add(peer_slot).saturating_mul(4);
+    let conservative = connection_slot.saturating_mul(4);
     assert!(
         conservative <= crate::transport::quic_memory::QUIC_CONNECTION_BASE_CHARGE,
         "sparse listener tables need {conservative}B per active connection"
@@ -410,7 +402,6 @@ fn closed_connection_stays_until_its_closing_period_ends() {
         table.conns.is_empty(),
         "closing 기간이 끝난 연결이 남았습니다"
     );
-    assert!(table.clients.is_empty());
     assert_eq!(budget.used_bytes(), 0, "버린 연결의 메모리 몫이 남았습니다");
 }
 
@@ -706,43 +697,35 @@ fn dropped_peer_gets_no_datagram_and_loses_its_connection() {
 }
 
 #[test]
-fn an_ipv6_prefix_shares_one_connection_budget() {
-    let budget = Arc::new(QuicMemoryBudget::default());
-    let (_first_client, first) = handshaked_pair(b"doq");
-    let mut table = conn_table::<Probe>(
-        first,
-        "[2001:db8::1]:4433".parse().unwrap(),
-        budget.clone(),
-        0,
+/// RFC 9000 has a server drop an Initial datagram smaller than its minimum, so a small spoofed
+/// packet cannot draw a larger Retry.
+fn an_initial_below_the_minimum_gets_no_retry() {
+    let client_socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
+    let peer = client_socket.local_addr().unwrap();
+    let initial = client_connection(b"doq")
+        .next_datagram()
+        .expect("클라이언트가 첫 패킷을 만들지 않았습니다");
+
+    let mut listener = listener_with(Probe::default(), ConnTable::new());
+    listener.on_datagram(
+        &initial[..onetdns_quic::MIN_INITIAL_DATAGRAM - 1],
+        peer,
+        &mut None,
     );
-    let (_second_client, second) = handshaked_pair(b"doq");
-    table.insert(
-        *b"SECONDID",
-        ConnEntry {
-            state: ConnState::Open(second),
-            peer: "[2001:db8::2]:4433".parse().unwrap(),
-            last: Instant::now(),
-            epoch: 7,
-            inflight: 0,
-            memory: QuicMemoryLease::try_new(budget).unwrap(),
-        },
-    );
-    table.clients = ClientCounts::new(1, 4);
-    for entry in table.conns.values() {
-        table.clients.add(entry.peer.ip());
-    }
     assert!(
-        !table.clients.allows("2001:db8::ffff:3".parse().unwrap()),
-        "같은 /64 의 다른 주소로 절반을 넘겨 받으면 안 됩니다"
+        stays_silent(&client_socket, &listener.socket),
+        "최소 크기보다 작은 첫 패킷에 Retry 를 보냈습니다"
     );
-    assert!(table.clients.allows("2001:db8:0:1::1".parse().unwrap()));
-    table.remove(*b"SECONDID");
-    assert!(table.clients.allows("2001:db8::ffff:3".parse().unwrap()));
+    listener.on_datagram(&initial, peer, &mut None);
+    assert!(
+        next_datagram_on(&client_socket, &listener.socket).is_some(),
+        "대조군이 무효입니다. 온전한 첫 패킷에 Retry 가 나가지 않았습니다"
+    );
 }
 
 #[test]
-/// A connection idle for IDLE_TIMEOUT goes with its client count and its memory share; one idle
-/// for just under it stays.
+/// A connection idle for IDLE_TIMEOUT goes with its memory share; one idle for just under it
+/// stays.
 fn idle_sweep_drops_stale_connections_with_all_their_state() {
     let budget = Arc::new(QuicMemoryBudget::default());
     let stale_peer: SocketAddr = "192.0.2.1:4433".parse().unwrap();
@@ -765,14 +748,6 @@ fn idle_sweep_drops_stale_connections_with_all_their_state() {
             memory: QuicMemoryLease::try_new(budget.clone()).unwrap(),
         },
     );
-    table.clients = ClientCounts::new(1, 4);
-    for entry in table.conns.values() {
-        table.clients.add(entry.peer.ip());
-    }
-    assert!(
-        !table.clients.allows(stale_peer.ip()),
-        "대조군이 무효입니다. 오래 쉰 연결이 클라이언트 몫을 잡지 않았습니다"
-    );
 
     table.evict_idle();
     assert_eq!(
@@ -780,11 +755,6 @@ fn idle_sweep_drops_stale_connections_with_all_their_state() {
         vec![*b"RECENTID"],
         "오래 쉰 연결만 버려야 합니다"
     );
-    assert!(
-        table.clients.allows(stale_peer.ip()),
-        "버린 연결의 클라이언트 몫이 남았습니다"
-    );
-    assert!(!table.clients.allows(recent_peer.ip()));
     assert_eq!(
         budget.used_bytes(),
         crate::transport::quic_memory::QUIC_CONNECTION_BASE_CHARGE,
@@ -824,10 +794,6 @@ fn quiet_peer_with_unfinished_streams_is_dropped_at_the_idle_deadline() {
     assert!(
         listener.table.conns.is_empty(),
         "쉬는 시간이 지난 연결이 남았습니다"
-    );
-    assert!(
-        listener.table.clients.is_empty(),
-        "버린 연결의 클라이언트 몫이 남았습니다"
     );
     assert_eq!(budget.used_bytes(), 0, "버린 연결의 메모리 몫이 남았습니다");
 }

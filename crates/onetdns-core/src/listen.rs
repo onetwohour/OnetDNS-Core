@@ -11,8 +11,9 @@ pub const LISTEN_BACKLOG: i32 = 128;
 
 /// How long an accept loop pauses after an accept fails for want of descriptors or buffers. The
 /// failure lasts until something is freed while the listener stays readable, so the loop would
-/// spin. The pause is ten times the slowest failed round, a WSAPoll wait over the most connections
-/// a loop admits, so a lasting failure takes under a tenth of a core.
+/// spin. The wait is the longest part of a failed round: a loop that watches many connections
+/// already spaces its waits with `PacedPoll`, and one that watches a few waits about a
+/// microsecond, so a lasting failure takes under a tenth of a core.
 pub const ACCEPT_RETRY: Duration = Duration::from_millis(2);
 
 /// Whether an accept loop may take the next connection at once after `error`: a signal came, or

@@ -1,5 +1,4 @@
-//! Connection admission for encrypted TCP. Total and per-client counts are bounded together:
-//! with only a total, one client could take every slot.
+//! Connection admission for encrypted TCP.
 
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
@@ -8,7 +7,7 @@ use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use onetdns_core::admission::ClientCounts;
+pub(crate) use onetdns_core::admission::{ConnectionGuard, ConnectionLimiter};
 use onetdns_core::listen::{accept_may_continue, ACCEPT_RETRY, LISTEN_BACKLOG};
 use onetdns_core::poll::{AsSocket, Bell, Interest, PacedPoll};
 use onetdns_core::tcp::{DeadlineTcp, DRAIN_IDLE, DRAIN_LIMIT};
@@ -18,10 +17,6 @@ use onetdns_tls::record::{ClientHelloScan, MAX_CLIENT_HELLO_PREFIX};
 
 use super::observe;
 use crate::threads;
-
-pub(crate) const MAX_ENCRYPTED_TCP_CONNECTIONS: usize = 512;
-/// Shared by every encrypted TCP transport.
-pub(crate) const MAX_ENCRYPTED_TCP_CONNECTIONS_PER_IP: usize = 64;
 
 /// Set explicitly so a connection does not reserve the OS default stack. The handshake verifies
 /// client certificates, and ML-DSA-87 verification alone needs most of this in unoptimized builds;
@@ -151,7 +146,7 @@ impl PendingEncryptedConnection {
         limiter: &Arc<ConnectionLimiter>,
         protocol: AdmissionProtocol,
     ) -> io::Result<Option<Self>> {
-        let Some(guard) = limiter.try_acquire(peer.ip()) else {
+        let Some(guard) = limiter.try_acquire() else {
             return Ok(None);
         };
         Self::new(stream, peer, guard, protocol).map(Some)
@@ -350,22 +345,6 @@ where
         .spawn(body)
 }
 
-pub struct ConnectionLimiter {
-    max_total: usize,
-    state: Mutex<State>,
-}
-
-struct State {
-    total: usize,
-    clients: ClientCounts,
-}
-
-/// A taken slot, returned on drop.
-pub struct ConnectionGuard {
-    limiter: Arc<ConnectionLimiter>,
-    ip: IpAddr,
-}
-
 /// Tracks only the connections of one listener.
 pub struct ConnectionTracker {
     active: Mutex<usize>,
@@ -375,47 +354,6 @@ pub struct ConnectionTracker {
 /// Wakes the listener's shutdown wait on drop.
 pub struct ConnectionActivity {
     tracker: Arc<ConnectionTracker>,
-}
-
-impl Default for ConnectionLimiter {
-    /// The process-wide limits shared by every encrypted TCP transport.
-    fn default() -> Self {
-        Self::with_limits(
-            MAX_ENCRYPTED_TCP_CONNECTIONS,
-            MAX_ENCRYPTED_TCP_CONNECTIONS_PER_IP,
-        )
-    }
-}
-
-impl ConnectionLimiter {
-    fn with_limits(max_total: usize, max_per_ip: usize) -> Self {
-        let max_total = max_total.max(1);
-        Self {
-            max_total,
-            state: Mutex::new(State {
-                total: 0,
-                clients: ClientCounts::new(max_per_ip.max(1), max_total),
-            }),
-        }
-    }
-
-    #[cfg(test)]
-    pub fn new(max_total: usize, max_per_ip: usize) -> Arc<Self> {
-        Arc::new(Self::with_limits(max_total, max_per_ip))
-    }
-
-    pub fn try_acquire(self: &Arc<Self>, ip: IpAddr) -> Option<ConnectionGuard> {
-        let mut state = self.state.lock_recover();
-        if state.total >= self.max_total || !state.clients.allows(ip) {
-            return None;
-        }
-        state.total += 1;
-        state.clients.add(ip);
-        Some(ConnectionGuard {
-            limiter: self.clone(),
-            ip,
-        })
-    }
 }
 
 impl ConnectionTracker {
@@ -453,14 +391,6 @@ impl ConnectionTracker {
             .wait_timeout_while(active, timeout, |active| *active != 0)
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         *active == 0
-    }
-}
-
-impl Drop for ConnectionGuard {
-    fn drop(&mut self) {
-        let mut state = self.limiter.state.lock_recover();
-        state.total = state.total.saturating_sub(1);
-        state.clients.remove(self.ip);
     }
 }
 
@@ -961,60 +891,6 @@ mod tests {
     }
 
     #[test]
-    fn enforces_total_and_per_ip_and_recovers_on_drop() {
-        let limiter = ConnectionLimiter::new(3, 2);
-        let ip1 = "192.0.2.1".parse().unwrap();
-        let ip2 = "192.0.2.2".parse().unwrap();
-        let a = limiter.try_acquire(ip1).unwrap();
-        let b = limiter.try_acquire(ip1).unwrap();
-        assert!(limiter.try_acquire(ip1).is_none(), "IP별 상한");
-        let c = limiter.try_acquire(ip2).unwrap();
-        assert!(limiter.try_acquire(ip2).is_none(), "전역 상한");
-
-        drop(a);
-        assert!(
-            limiter.try_acquire(ip1).is_some(),
-            "guard 해제 후 즉시 회복"
-        );
-        drop((b, c));
-    }
-
-    #[test]
-    fn mapped_ipv4_cannot_take_a_second_per_ip_budget() {
-        let limiter = ConnectionLimiter::new(2, 1);
-        let plain = limiter.try_acquire("192.0.2.1".parse().unwrap()).unwrap();
-        assert!(
-            limiter
-                .try_acquire("::ffff:192.0.2.1".parse().unwrap())
-                .is_none(),
-            "mapped 표현으로 동일 IP 상한을 우회하면 안 됩니다"
-        );
-        drop(plain);
-    }
-
-    #[test]
-    fn one_ipv6_prefix_cannot_take_every_slot_by_changing_addresses() {
-        let limiter = ConnectionLimiter::new(8, 2);
-        let held: Vec<_> = (1..=4)
-            .map(|host| {
-                limiter
-                    .try_acquire(format!("2001:db8::{host}").parse().unwrap())
-                    .unwrap()
-            })
-            .collect();
-        assert!(
-            limiter
-                .try_acquire("2001:db8::ffff:5".parse().unwrap())
-                .is_none(),
-            "같은 /64 의 다른 주소로 절반을 넘겨 받으면 안 됩니다"
-        );
-        assert!(limiter
-            .try_acquire("2001:db8:0:1::1".parse().unwrap())
-            .is_some());
-        drop(held);
-    }
-
-    #[test]
     fn encrypted_connection_threads_have_an_explicit_stack_bound() {
         assert_eq!(CONNECTION_THREAD_STACK_BYTES, 1024 * 1024);
         let thread = spawn_bounded_connection_thread("bounded-connection-test", || {
@@ -1052,33 +928,6 @@ mod tests {
         first.wait_until_idle();
         drop(second_activity);
         second.wait_until_idle();
-    }
-
-    #[test]
-    fn default_admission_has_one_cross_transport_budget() {
-        let limiter = Arc::new(ConnectionLimiter::default());
-        let ip = "192.0.2.1".parse().unwrap();
-        let mut connections = Vec::new();
-        for _ in 0..MAX_ENCRYPTED_TCP_CONNECTIONS_PER_IP {
-            connections.push(limiter.try_acquire(ip).unwrap());
-        }
-        assert!(
-            limiter.try_acquire(ip).is_none(),
-            "다른 전송 이름으로 들어와도 동일 IP 상한을 더 얻으면 안 됩니다"
-        );
-        for octet in 2..=8 {
-            let ip = format!("192.0.2.{octet}").parse().unwrap();
-            for _ in 0..MAX_ENCRYPTED_TCP_CONNECTIONS_PER_IP {
-                connections.push(limiter.try_acquire(ip).unwrap());
-            }
-        }
-        assert_eq!(connections.len(), MAX_ENCRYPTED_TCP_CONNECTIONS);
-        assert!(
-            limiter
-                .try_acquire("198.51.100.1".parse().unwrap())
-                .is_none(),
-            "수신 주소나 전송이 달라도 프로세스 전체 상한을 넘으면 안 됩니다"
-        );
     }
 
     fn tls_record(payload: &[u8]) -> Vec<u8> {
@@ -1140,8 +989,8 @@ mod tests {
             !server.nodelay().unwrap(),
             "대조군: 받은 소켓은 Nagle 이 켜져 있습니다"
         );
-        let limiter = ConnectionLimiter::new(1, 1);
-        let guard = limiter.try_acquire(peer.ip()).unwrap();
+        let limiter = ConnectionLimiter::new(1);
+        let guard = limiter.try_acquire().unwrap();
         let pending =
             PendingEncryptedConnection::new(server, peer, guard, AdmissionProtocol::Tls).unwrap();
         assert!(pending.stream.nodelay().unwrap());
@@ -1154,8 +1003,8 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (server, peer) = listener.accept().unwrap();
-        let limiter = ConnectionLimiter::new(1, 1);
-        let guard = limiter.try_acquire(peer.ip()).unwrap();
+        let limiter = ConnectionLimiter::new(1);
+        let guard = limiter.try_acquire().unwrap();
         let mut pending =
             PendingEncryptedConnection::new(server, peer, guard, AdmissionProtocol::Dnscrypt)
                 .unwrap();
@@ -1182,8 +1031,8 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (server, peer) = listener.accept().unwrap();
-        let limiter = ConnectionLimiter::new(1, 1);
-        let guard = limiter.try_acquire(peer.ip()).unwrap();
+        let limiter = ConnectionLimiter::new(1);
+        let guard = limiter.try_acquire().unwrap();
         let mut pending = vec![PendingEncryptedConnection::with_deadline(
             server,
             peer,
@@ -1218,8 +1067,8 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (server, peer) = listener.accept().unwrap();
-        let limiter = ConnectionLimiter::new(1, 1);
-        let guard = limiter.try_acquire(peer.ip()).unwrap();
+        let limiter = ConnectionLimiter::new(1);
+        let guard = limiter.try_acquire().unwrap();
         let connection = PendingEncryptedConnection::with_deadline(
             server,
             peer,
@@ -1230,7 +1079,7 @@ mod tests {
         .unwrap();
         let mut pending = vec![connection];
         assert!(
-            limiter.try_acquire(peer.ip()).is_none(),
+            limiter.try_acquire().is_none(),
             "대조군이 무효입니다. 기다리는 연결이 자리를 잡지 않았습니다"
         );
 
@@ -1256,7 +1105,7 @@ mod tests {
         drop(client.join().unwrap());
         assert!(pending.is_empty());
         assert!(
-            limiter.try_acquire(peer.ip()).is_some(),
+            limiter.try_acquire().is_some(),
             "실패한 연결이 자리를 돌려주지 않았습니다"
         );
         failure.unwrap()
@@ -1305,7 +1154,7 @@ mod tests {
         let listener = tagging_listener(
             TcpListener::bind("127.0.0.1:0").unwrap(),
             1,
-            ConnectionLimiter::new(1, 1),
+            ConnectionLimiter::new(1),
         );
         let addr = listener.addr();
         let ask_until_answered = || {

@@ -27,8 +27,6 @@ use crate::native::NativeServer;
 use table::{ConnEntry, ConnState, ConnTable};
 
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
-const MAX_CONNECTIONS: usize = 2048;
-const MAX_CONNECTIONS_PER_IP: usize = 64;
 const SWEEP_INTERVAL: Duration = Duration::from_secs(5);
 const TIMER_INTERVAL: Duration = Duration::from_millis(100);
 /// Length of the connection IDs this server issues; short header packets do not carry it.
@@ -329,11 +327,6 @@ pub(crate) fn random_cid() -> ConnKey {
     cid
 }
 
-/// The datagram must meet the RFC minimum and the total and per-client limits must have room.
-fn initial_connection_allowed(datagram_len: usize, total: usize, client_has_room: bool) -> bool {
-    datagram_len >= onetdns_quic::MIN_INITIAL_DATAGRAM && total < MAX_CONNECTIONS && client_has_room
-}
-
 /// Taking packets from another address would let a spoofed migration aim this server's traffic
 /// at someone else.
 fn same_validated_path(existing: SocketAddr, incoming: SocketAddr) -> bool {
@@ -594,13 +587,12 @@ impl<S: QuicService> Listener<S> {
             self.reset_unknown(bytes, peer, dcid);
             return None;
         }
-        let client_has_room = self.table.clients.allows(peer.ip());
-        if !initial_connection_allowed(bytes.len(), self.table.conns.len(), client_has_room) {
+        if bytes.len() < onetdns_quic::MIN_INITIAL_DATAGRAM {
             observe::record_error(
                 S::NAME,
-                "connection_limit",
+                "initial_size",
                 Some(peer),
-                "initial datagram rejected by size or connection limit",
+                "initial datagram below the RFC 9000 minimum",
             );
             return None;
         }

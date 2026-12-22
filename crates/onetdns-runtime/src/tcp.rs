@@ -1,13 +1,13 @@
-//! Do53 TCP listener and connection workers. Accepting only queues connections and workers
-//! serve them, so a slow client cannot stop new connections from being accepted.
+//! Do53 TCP listener. Each connection is served on a thread of its own, so a slow client holds up
+//! only its own connection.
 
 use std::io::{self, ErrorKind, IoSlice, Read, Write};
-use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use onetdns_core::admission::ClientCounts;
+use onetdns_core::admission::{ConnectionGuard, ConnectionLimiter};
 use onetdns_core::listen::{accept_may_continue, ACCEPT_RETRY};
 use onetdns_core::poll::{AsSocket, Bell, Interest, PollSet};
 use onetdns_core::tcp::DRAIN_IDLE;
@@ -18,21 +18,8 @@ use crate::{Handler, Now, RequestCtx, Transmit, Transport, WireDisposition};
 
 const PROXY_HEADER_DEADLINE: Duration = Duration::from_secs(5);
 
-/// Bounds how long a slow connection can hold a worker for one message.
+/// Bounds how long a slow connection can take to send one message.
 const DNS_MESSAGE_DEADLINE: Duration = Duration::from_secs(10);
-
-const MIN_CONNECTION_WORKERS: usize = 8;
-
-const MAX_CONNECTION_WORKERS: usize = 64;
-
-const MIN_CONNECTION_QUEUE: usize = 256;
-
-/// Past this, new connections are refused instead of queued in memory.
-const MAX_CONNECTION_QUEUE: usize = 4096;
-
-/// Behind a proxy every connection comes from the proxy's address, so the per-client limit is
-/// raised.
-const MAX_PROXY_CONNECTIONS_PER_IP: usize = 64;
 
 /// Sends each response as a length-prefixed message; one that cannot be encoded becomes a
 /// SERVFAIL.
@@ -84,15 +71,23 @@ fn write_dns_frame<W: Write>(stream: &mut W, payload: &[u8]) -> io::Result<()> {
     }
 }
 
-/// The stream, its peer, and the guard holding its slot.
-pub(crate) type Accepted = (TcpStream, SocketAddr, ConnectionGuard);
-
 /// Once `shutdown` is set, nothing new is accepted and a connection answers what it receives, then
 /// closes after DRAIN_IDLE without a request. `abort` closes it at the next check.
 #[derive(Clone, Default)]
 pub(crate) struct ConnectionStop {
     pub(crate) shutdown: Arc<AtomicBool>,
     pub(crate) abort: Arc<AtomicBool>,
+    /// Connections accepted and not yet closed.
+    open: Arc<AtomicUsize>,
+}
+
+/// Counts its connection as open until dropped.
+struct Open(Arc<AtomicUsize>);
+
+impl Drop for Open {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
 }
 
 impl ConnectionStop {
@@ -104,222 +99,40 @@ impl ConnectionStop {
     fn drained(&self, idle_since: Instant) -> bool {
         self.shutdown.load(Ordering::Relaxed) && idle_since.elapsed() >= DRAIN_IDLE
     }
+
+    pub(crate) fn open(&self) -> usize {
+        self.open.load(Ordering::Acquire)
+    }
+
+    fn opened(&self) -> Open {
+        self.open.fetch_add(1, Ordering::Relaxed);
+        Open(self.open.clone())
+    }
 }
 
-pub(crate) struct ConnectionPoolConfig {
+pub(crate) struct ConnectionConfig {
     pub poll: Duration,
     pub proxy_protocol: bool,
-    pub trusted_proxies: Arc<Vec<IpNet>>,
-    pub workers: usize,
-    pub queue_capacity: usize,
-    pub pin_cores: bool,
-    /// Cores to pin to, shared with the accept threads.
-    pub pin_span: usize,
+    pub trusted_proxies: Vec<IpNet>,
 }
 
-/// Bounds concurrent connections in total and per client, so one client cannot starve the rest.
-pub(crate) struct ConnectionLimiter {
-    max_total: usize,
-    state: Mutex<LimitState>,
-}
-
-struct LimitState {
-    total: usize,
-    clients: ClientCounts,
-}
-
-/// Returns the slot on drop, however the connection ends, panic included.
-pub(crate) struct ConnectionGuard {
-    limiter: Arc<ConnectionLimiter>,
-    ip: IpAddr,
-}
-
-impl ConnectionLimiter {
-    /// Both limits are raised to at least 1.
-    fn new(max_total: usize, max_per_ip: usize) -> Arc<Self> {
-        let max_total = max_total.max(1);
-        Arc::new(Self {
-            max_total,
-            state: Mutex::new(LimitState {
-                total: 0,
-                clients: ClientCounts::new(max_per_ip.max(1), max_total),
-            }),
-        })
-    }
-
-    /// `None` when either limit is reached; the caller closes the connection.
-    fn try_acquire(self: &Arc<Self>, ip: IpAddr) -> Option<ConnectionGuard> {
-        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-        if state.total >= self.max_total || !state.clients.allows(ip) {
-            return None;
-        }
-        state.total += 1;
-        state.clients.add(ip);
-        Some(ConnectionGuard {
-            limiter: self.clone(),
-            ip,
-        })
-    }
-}
-
-impl ConnectionGuard {
-    /// Moves the slot to the client named in the PROXY header; otherwise the per-client limit would
-    /// apply to the proxy only. False when that client is at its limit, and the connection must be
-    /// refused.
-    fn reassign_ip(&mut self, ip: IpAddr) -> bool {
-        if self.ip == ip {
-            return true;
-        }
-        let mut state = self
-            .limiter
-            .state
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        state.clients.remove(self.ip);
-        if !state.clients.allows(ip) {
-            state.clients.add(self.ip);
-            return false;
-        }
-        state.clients.add(ip);
-        self.ip = ip;
-        true
-    }
-}
-
-impl Drop for ConnectionGuard {
-    fn drop(&mut self) {
-        let mut state = self
-            .limiter
-            .state
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        state.total = state.total.saturating_sub(1);
-        state.clients.remove(self.ip);
-    }
-}
-
-/// More than the accept threads, so serving never blocks accepting.
-pub(crate) fn connection_worker_count(acceptors: usize) -> usize {
-    acceptors
-        .max(1)
-        .saturating_mul(2)
-        .clamp(MIN_CONNECTION_WORKERS, MAX_CONNECTION_WORKERS)
-}
-
-pub(crate) fn connection_queue_capacity(acceptors: usize) -> usize {
-    acceptors
-        .max(1)
-        .saturating_mul(64)
-        .clamp(MIN_CONNECTION_QUEUE, MAX_CONNECTION_QUEUE)
-}
-
-/// The total is workers plus queue length: beyond that a connection can be neither served nor
-/// queued.
-pub(crate) fn connection_limiter(
-    workers: usize,
-    queue_capacity: usize,
-    proxy_protocol: bool,
-) -> Arc<ConnectionLimiter> {
-    let max_per_ip = if proxy_protocol {
-        MAX_PROXY_CONNECTIONS_PER_IP
-    } else {
-        workers.saturating_sub(2).clamp(4, 16)
-    };
-    ConnectionLimiter::new(workers.saturating_add(queue_capacity), max_per_ip)
-}
-
-/// Workers share one receiver, so a burst of connections cannot become a burst of threads.
-/// Each connection is a fault isolation boundary. After shutdown, workers keep taking connections
-/// until the accept threads are gone and the queue is empty. Fails only when no worker starts.
-pub(crate) fn spawn_connection_workers<H: Handler>(
-    handler: Arc<H>,
-    stop: ConnectionStop,
-    config: ConnectionPoolConfig,
-) -> io::Result<(mpsc::SyncSender<Accepted>, Vec<std::thread::JoinHandle<()>>)> {
-    let (tx, rx) = mpsc::sync_channel::<Accepted>(config.queue_capacity);
-    let rx = Arc::new(Mutex::new(rx));
-    let mut workers = Vec::with_capacity(config.workers);
-    for idx in 0..config.workers {
-        let rx = rx.clone();
-        let handler = handler.clone();
-        let stop = stop.clone();
-        let trusted = config.trusted_proxies.clone();
-        let poll = config.poll;
-        let proxy_protocol = config.proxy_protocol;
-        let pin_cores = config.pin_cores;
-        let pin_span = config.pin_span;
-        match std::thread::Builder::new()
-            .name(format!("onetdns-tcp-conn-{idx}"))
-            .spawn(move || {
-                if pin_cores {
-                    crate::sys::pin_to_core(idx % pin_span.max(1));
-                }
-                loop {
-                    if stop.aborted() {
-                        break;
-                    }
-                    let next = {
-                        let receiver = rx.lock().unwrap_or_else(|poisoned| {
-                            onetdns_core::error!(
-                                event = "tcp.accept_queue_poisoned",
-                                worker = idx,
-                                "Connection queue lock was poisoned; recovered and continuing"
-                            );
-                            poisoned.into_inner()
-                        });
-                        receiver.recv_timeout(poll)
-                    };
-                    match next {
-                        Ok(accepted) => {
-                            let _ = onetdns_core::isolation::catch_request(|| {
-                                handle_conn(
-                                    accepted,
-                                    &handler,
-                                    &stop,
-                                    poll,
-                                    proxy_protocol,
-                                    &trusted,
-                                )
-                            });
-                        }
-                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                    }
-                }
-            }) {
-            Ok(worker) => workers.push(worker),
-            Err(error) => {
-                onetdns_core::error!(event = "tcp.worker_spawn_failed", %error, worker = idx, "Could not start the DNS/TCP connection thread");
-                break;
-            }
-        }
-    }
-    if workers.is_empty() {
-        return Err(io::Error::other(
-            "Could not start the DNS/TCP connection thread",
-        ));
-    }
-    Ok((tx, workers))
-}
-
-/// Accepts and queues; requests are served elsewhere. A full queue closes the connection: waiting
-/// here would stop accepting and push the backlog into the kernel. A stop rings `bell`; `poll`
-/// bounds the wait should the ring be lost.
-pub(crate) fn accept_worker(
+/// Accepts connections and serves each on a thread of its own. A connection past `limiter` is
+/// closed at once. A stop rings `bell`; `config.poll` bounds the wait should the ring be lost.
+pub(crate) fn accept_worker<H: Handler>(
     listener: TcpListener,
     bell: Bell,
-    shutdown: Arc<AtomicBool>,
-    poll: Duration,
+    stop: ConnectionStop,
     limiter: Arc<ConnectionLimiter>,
-    tx: mpsc::SyncSender<Accepted>,
+    handler: Arc<H>,
+    config: Arc<ConnectionConfig>,
 ) {
     let mut waiting = PollSet::default();
-    while !shutdown.load(Ordering::Relaxed) {
+    while !stop.shutdown.load(Ordering::Relaxed) {
         let watched = [
             (&listener as &dyn AsSocket, Interest::Read),
             (bell.socket() as &dyn AsSocket, Interest::Read),
         ];
-        match waiting.wait(watched, poll) {
+        match waiting.wait(watched, config.poll) {
             Ok(()) => {
                 if waiting.ready(1) {
                     bell.drain();
@@ -335,23 +148,14 @@ pub(crate) fn accept_worker(
             }
         }
         match listener.accept() {
-            Ok((stream, peer)) => {
-                let Some(guard) = limiter.try_acquire(peer.ip()) else {
-                    note_tcp_drop(
-                        TcpDrop::ConnectionLimit,
-                        peer,
-                        "maximum concurrent connections reached",
-                    );
-                    continue;
-                };
-                if tx.try_send((stream, peer, guard)).is_err() {
-                    note_tcp_drop(
-                        TcpDrop::ConnectionQueue,
-                        peer,
-                        "no connection thread can take it",
-                    );
-                }
-            }
+            Ok((stream, peer)) => match limiter.try_acquire() {
+                Some(slot) => serve(stream, peer, slot, &handler, &stop, &config),
+                None => note_tcp_drop(
+                    TcpDrop::ConnectionLimit,
+                    peer,
+                    "maximum concurrent connections reached",
+                ),
+            },
             // Another reader of the socket took the connection.
             Err(error) if error.kind() == ErrorKind::WouldBlock => {}
             Err(error) if accept_may_continue(&error) => {}
@@ -373,6 +177,31 @@ fn record_accept_error(stage: &'static str, error: &io::Error) {
     }
 }
 
+/// Starts the connection's thread, which holds `slot` until the connection closes. A connection
+/// whose thread cannot start is closed. Each connection is a fault isolation boundary.
+fn serve<H: Handler>(
+    stream: TcpStream,
+    peer: SocketAddr,
+    slot: ConnectionGuard,
+    handler: &Arc<H>,
+    stop: &ConnectionStop,
+    config: &Arc<ConnectionConfig>,
+) {
+    let open = stop.opened();
+    let (handler, stop, config) = (handler.clone(), stop.clone(), config.clone());
+    let started = std::thread::Builder::new()
+        .name("onetdns-tcp-conn".into())
+        .spawn(move || {
+            let _held = (open, slot);
+            let _ = onetdns_core::isolation::catch_request(|| {
+                handle_conn(stream, peer, &handler, &stop, &config);
+            });
+        });
+    if let Err(error) = started {
+        note_tcp_drop(TcpDrop::ConnectionThread, peer, &error.to_string());
+    }
+}
+
 fn trusted_peer(peer: SocketAddr, trusted: &[IpNet]) -> bool {
     trusted.iter().any(|net| net.contains(&peer.ip()))
 }
@@ -382,17 +211,15 @@ fn trusted_peer(peer: SocketAddr, trusted: &[IpNet]) -> bool {
 /// bit set closes the connection, since servers answering each other would loop.
 #[expect(clippy::too_many_lines)]
 fn handle_conn<H: Handler>(
-    accepted: Accepted,
+    mut stream: TcpStream,
+    mut peer: SocketAddr,
     handler: &Arc<H>,
     stop: &ConnectionStop,
-    poll: Duration,
-    proxy_protocol: bool,
-    trusted_proxies: &[IpNet],
+    config: &ConnectionConfig,
 ) {
-    let (mut stream, mut peer, mut guard) = accepted;
     if let Err(error) = stream
         .set_nonblocking(false)
-        .and_then(|()| stream.set_read_timeout(Some(poll)))
+        .and_then(|()| stream.set_read_timeout(Some(config.poll)))
         .and_then(|()| stream.set_write_timeout(Some(DNS_MESSAGE_DEADLINE)))
     {
         note_tcp_drop(TcpDrop::SocketOptions, peer, &error.to_string());
@@ -400,8 +227,8 @@ fn handle_conn<H: Handler>(
     }
     let _ = stream.set_nodelay(true);
 
-    if proxy_protocol {
-        if !trusted_peer(peer, trusted_proxies) {
+    if config.proxy_protocol {
+        if !trusted_peer(peer, &config.trusted_proxies) {
             note_tcp_drop(
                 TcpDrop::UntrustedProxy,
                 peer,
@@ -410,15 +237,7 @@ fn handle_conn<H: Handler>(
             return;
         }
         match read_proxy_header(&mut stream, &stop.abort) {
-            Some(Some(real)) if guard.reassign_ip(real.ip()) => peer = real,
-            Some(Some(_)) => {
-                note_tcp_drop(
-                    TcpDrop::ClientConnectionLimit,
-                    peer,
-                    "Client named in the PROXY header is already at its connection limit",
-                );
-                return;
-            }
+            Some(Some(real)) => peer = real,
             Some(None) => {}
             None => {
                 note_tcp_drop(
@@ -519,13 +338,12 @@ fn handle_conn<H: Handler>(
 /// Why a connection was closed right after accept.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TcpDrop {
-    /// The client, or all clients together, already hold as many connections as allowed.
+    /// The process already holds as many client connections as it allows.
     ConnectionLimit,
-    ConnectionQueue,
+    /// No thread could be started to serve it.
+    ConnectionThread,
     SocketOptions,
     UntrustedProxy,
-    /// The client named in the PROXY header is at its limit.
-    ClientConnectionLimit,
     ProxyHeader,
 }
 
@@ -533,22 +351,20 @@ static TCP_DROPS: [AtomicU64; TcpDrop::ALL.len()] =
     [const { AtomicU64::new(0) }; TcpDrop::ALL.len()];
 
 impl TcpDrop {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 5] = [
         Self::ConnectionLimit,
-        Self::ConnectionQueue,
+        Self::ConnectionThread,
         Self::SocketOptions,
         Self::UntrustedProxy,
-        Self::ClientConnectionLimit,
         Self::ProxyHeader,
     ];
 
     pub fn name(self) -> &'static str {
         match self {
             Self::ConnectionLimit => "connection_limit",
-            Self::ConnectionQueue => "connection_queue",
+            Self::ConnectionThread => "connection_thread",
             Self::SocketOptions => "socket_options",
             Self::UntrustedProxy => "untrusted_proxy",
-            Self::ClientConnectionLimit => "client_connection_limit",
             Self::ProxyHeader => "proxy_header",
         }
     }
@@ -865,17 +681,17 @@ mod malformed_tests {
         });
 
         let (stream, peer) = listener.accept().expect("Did not receive");
-        let limiter = ConnectionLimiter::new(4, 4);
-        let guard = limiter
-            .try_acquire(peer.ip())
-            .expect("Could not take a slot");
+        let config = ConnectionConfig {
+            poll: Duration::from_millis(200),
+            proxy_protocol: false,
+            trusted_proxies: Vec::new(),
+        };
         handle_conn(
-            (stream, peer, guard),
+            stream,
+            peer,
             &Arc::new(TwoAnswerHandler),
             &ConnectionStop::default(),
-            Duration::from_millis(200),
-            false,
-            &[],
+            &config,
         );
 
         let (first, second) = client.join().expect("Client died");
@@ -985,40 +801,59 @@ mod limit_tests {
         }
     }
 
+    /// Answers nothing; these tests look only at which connections are taken.
+    struct Silent;
+
+    impl Handler for Silent {
+        fn handle(&self, _request: &Message, _ctx: &RequestCtx<'_>) -> Option<Message> {
+            None
+        }
+    }
+
+    fn config(poll: Duration) -> Arc<ConnectionConfig> {
+        Arc::new(ConnectionConfig {
+            poll,
+            proxy_protocol: false,
+            trusted_proxies: Vec::new(),
+        })
+    }
+
     #[test]
-    fn idle_acceptor_delivers_new_connection_without_poll_interval_delay() {
+    fn idle_acceptor_serves_a_new_connection_without_poll_interval_delay() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let address = listener.local_addr().unwrap();
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let limiter = ConnectionLimiter::new(8, 8);
-        let (tx, rx) = mpsc::sync_channel(1);
+        let stop = ConnectionStop::default();
         let bell = Bell::new().unwrap();
         let ring_at = bell.addr();
-        let worker_shutdown = shutdown.clone();
-        let worker_limiter = limiter.clone();
-        let worker = std::thread::spawn(move || {
-            accept_worker(
-                listener,
-                bell,
-                worker_shutdown,
-                Duration::from_millis(500),
-                worker_limiter,
-                tx,
-            )
-        });
+        let worker = {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                accept_worker(
+                    listener,
+                    bell,
+                    stop,
+                    ConnectionLimiter::new(8),
+                    Arc::new(Silent),
+                    config(Duration::from_millis(500)),
+                )
+            })
+        };
 
         std::thread::sleep(Duration::from_millis(20));
         let started = Instant::now();
         let client = TcpStream::connect(address).unwrap();
-        let accepted = rx
-            .recv_timeout(Duration::from_millis(400))
-            .expect("500ms poll interval must not delay a ready TCP listener");
-        assert!(started.elapsed() < Duration::from_millis(400));
-        drop(accepted);
+        while stop.open() == 0 && started.elapsed() < Duration::from_millis(400) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(
+            stop.open(),
+            1,
+            "500ms poll interval must not delay a ready TCP listener"
+        );
         drop(client);
 
-        shutdown.store(true, Ordering::Relaxed);
+        stop.shutdown.store(true, Ordering::Relaxed);
         onetdns_core::poll::ring(ring_at);
         worker.join().unwrap();
     }
@@ -1028,22 +863,23 @@ mod limit_tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let address = listener.local_addr().unwrap();
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let limiter = ConnectionLimiter::new(1, 1);
-        let held = limiter.try_acquire(address.ip()).unwrap();
+        let limiter = ConnectionLimiter::new(1);
+        let held = limiter.try_acquire().unwrap();
         let refused = TcpDrop::ConnectionLimit.count();
-        let (tx, rx) = mpsc::sync_channel(1);
-        let worker_shutdown = shutdown.clone();
-        let worker = std::thread::spawn(move || {
-            accept_worker(
-                listener,
-                Bell::new().unwrap(),
-                worker_shutdown,
-                Duration::from_millis(50),
-                limiter,
-                tx,
-            )
-        });
+        let stop = ConnectionStop::default();
+        let worker = {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                accept_worker(
+                    listener,
+                    Bell::new().unwrap(),
+                    stop,
+                    limiter,
+                    Arc::new(Silent),
+                    config(Duration::from_millis(50)),
+                )
+            })
+        };
 
         let mut client = TcpStream::connect(address).unwrap();
         client
@@ -1051,7 +887,7 @@ mod limit_tests {
             .unwrap();
         let closed = client.read(&mut [0u8; 1]).is_ok_and(|read| read == 0);
         // Unrung, the acceptor sees the stop within its poll interval.
-        shutdown.store(true, Ordering::Relaxed);
+        stop.shutdown.store(true, Ordering::Relaxed);
         worker.join().unwrap();
         drop(held);
 
@@ -1059,9 +895,10 @@ mod limit_tests {
             closed,
             "A connection over the limit must be closed, not left waiting"
         );
-        assert!(
-            rx.try_recv().is_err(),
-            "A connection over the limit must not be queued"
+        assert_eq!(
+            stop.open(),
+            0,
+            "A connection over the limit must not be served"
         );
         assert!(
             TcpDrop::ConnectionLimit.count() > refused,
@@ -1107,64 +944,5 @@ mod limit_tests {
         ));
         assert!(started.elapsed() < Duration::from_millis(800));
         sender.join().unwrap();
-    }
-
-    #[test]
-    fn shared_limiter_caps_ip_and_reassigns_trusted_proxy_clients() {
-        let limiter = ConnectionLimiter::new(512, 64);
-        let ip = "192.0.2.1".parse().unwrap();
-        let guards: Vec<_> = (0..64).map(|_| limiter.try_acquire(ip).unwrap()).collect();
-        assert!(limiter.try_acquire(ip).is_none());
-
-        let proxy_ip = "192.0.2.2".parse().unwrap();
-        let mut proxy = limiter.try_acquire(proxy_ip).unwrap();
-        assert!(!proxy.reassign_ip(ip));
-        drop(guards);
-        assert!(proxy.reassign_ip(ip));
-        assert!(limiter.try_acquire(proxy_ip).is_some());
-        drop(proxy);
-    }
-
-    #[test]
-    fn a_proxied_ipv6_client_counts_against_its_prefix() {
-        let limiter = ConnectionLimiter::new(8, 2);
-        let held: Vec<_> = (1..=4)
-            .map(|host| {
-                limiter
-                    .try_acquire(format!("2001:db8::{host}").parse().unwrap())
-                    .unwrap()
-            })
-            .collect();
-        assert!(limiter
-            .try_acquire("2001:db8::ffff:5".parse().unwrap())
-            .is_none());
-
-        let mut proxied = limiter.try_acquire("192.0.2.2".parse().unwrap()).unwrap();
-        assert!(
-            !proxied.reassign_ip("2001:db8::6".parse().unwrap()),
-            "an address announced in a PROXY header must respect the /64 limit"
-        );
-        assert!(
-            limiter.try_acquire("192.0.2.2".parse().unwrap()).is_some(),
-            "a refused reassignment must keep the original address's share"
-        );
-        assert!(proxied.reassign_ip("2001:db8:0:1::1".parse().unwrap()));
-        drop((held, proxied));
-    }
-
-    #[test]
-    fn global_pool_bounds_threads_and_reserves_capacity_from_one_ip() {
-        assert_eq!(connection_worker_count(1), 8);
-        assert_eq!(connection_worker_count(16), 32);
-        assert_eq!(connection_worker_count(usize::MAX), 64);
-        assert_eq!(connection_queue_capacity(1), 256);
-        assert_eq!(connection_queue_capacity(usize::MAX), 4096);
-
-        let limiter = connection_limiter(8, 256, false);
-        let ip = "192.0.2.10".parse().unwrap();
-        let guards: Vec<_> = (0..6).map(|_| limiter.try_acquire(ip).unwrap()).collect();
-        assert!(limiter.try_acquire(ip).is_none());
-        assert!(limiter.try_acquire("192.0.2.11".parse().unwrap()).is_some());
-        drop(guards);
     }
 }
