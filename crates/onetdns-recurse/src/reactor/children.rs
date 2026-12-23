@@ -28,15 +28,13 @@ impl Reactor {
             .unwrap_or(0)
             .checked_sub(1)
             .filter(|_| self.has_child_capacity());
-        let started = depth_left
-            .zip(self.child_budget(parent, now))
-            .and_then(|(_, budget)| Session::start(r, qname, RecordType::A, budget, now))
-            .map(|mut session| {
-                session.collect_ds = false;
-                session
-            });
+        let started = match depth_left.zip(self.child_budget(parent, now)) {
+            Some((_, budget)) => Session::start(r, qname, RecordType::A, budget, now),
+            None => Err(crate::RecurseError::NoReachableNs),
+        };
         match started {
-            Some(session) => {
+            Ok(mut session) => {
+                session.collect_ds = false;
                 self.insert(Slot {
                     session,
                     kind: SlotKind::NsAddr { parent },
@@ -45,16 +43,9 @@ impl Reactor {
                     ns_budget: depth_left.unwrap_or(0),
                 });
             }
-            None => {
+            Err(error) => {
                 if let Some(pslot) = self.slots[parent].take() {
-                    self.finish(
-                        r,
-                        parent,
-                        pslot,
-                        Settled::Failed(crate::RecurseError::NoReachableNs),
-                        now,
-                        out,
-                    );
+                    self.finish(r, parent, pslot, Settled::Failed(error), now, out);
                 }
             }
         }
@@ -84,6 +75,7 @@ impl Reactor {
                 budget,
                 now,
             )
+            .ok()
         });
         let Some(session) = session else {
             return false;

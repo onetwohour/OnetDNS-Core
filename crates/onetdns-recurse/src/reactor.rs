@@ -269,7 +269,7 @@ impl Reactor {
             return SubmitOutcome::Rejected;
         }
         match Session::start(r, qname, qtype, self.cfg.session_budget, now) {
-            Some(session) => {
+            Ok(session) => {
                 let qname = session.qname.clone();
                 let idx = self.insert(Slot {
                     session,
@@ -294,7 +294,7 @@ impl Reactor {
                 self.fetch_keys_ahead(r, idx, now);
                 SubmitOutcome::Accepted
             }
-            None => SubmitOutcome::Failed,
+            Err(_) => SubmitOutcome::Failed,
         }
     }
 
@@ -362,15 +362,11 @@ impl Reactor {
                     continue;
                 }
                 if now >= slot.session.session_deadline {
-                    end = Some(SessionEnd::Failed(crate::RecurseError::NoResponse));
+                    end = Some(SessionEnd::Failed(
+                        slot.session.failure(crate::RecurseError::NoResponse),
+                    ));
                 } else if slot.session.on_timers(r, now).is_err() {
-                    end = Some(if slot.session.state.unresolved_ns.is_empty() {
-                        SessionEnd::Failed(crate::RecurseError::NoResponse)
-                    } else {
-                        // Every server of this zone failed and some names still lack addresses. The
-                        // lane cannot go back and resolve them, so the sync path takes over.
-                        SessionEnd::NeedsSync
-                    });
+                    end = Some(slot.session.exhausted());
                 }
             }
             if let Some(e) = end {

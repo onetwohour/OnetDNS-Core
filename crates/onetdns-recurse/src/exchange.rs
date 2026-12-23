@@ -56,6 +56,9 @@ impl Recursor {
     /// Servers known to answer over encryption are asked that way before any server is asked in
     /// plaintext, which follows once they fail or outlast their patience; both count against the
     /// same deadline and in-flight cap.
+    ///
+    /// A server left unasked for want of a socket is not held against it, and without an answer
+    /// the query fails with `Busy`: the others failing then proves nothing about the name.
     #[expect(clippy::too_many_lines)]
     pub(crate) fn query_any_reserving(
         &self,
@@ -81,6 +84,7 @@ impl Recursor {
             MAX_EXCHANGES_PER_QUERY] = [const { None }; MAX_EXCHANGES_PER_QUERY];
         let mut started: Vec<Option<Instant>> = vec![None; rungs.len()];
         let mut skipped = vec![false; rungs.len()];
+        let mut unasked = false;
         let mut next = 0;
         let mut ask_next_at = Instant::now();
 
@@ -208,7 +212,7 @@ impl Recursor {
                 }
                 Err(error) => {
                     rtrace!(
-                        "Asked {} but got no answer: name={}, type={:?}, error={:?}",
+                        "No answer from {}: name={}, type={:?}, error={:?}",
                         target,
                         request
                             .questions
@@ -218,9 +222,11 @@ impl Recursor {
                         request.questions.first().map(|q| q.qtype),
                         error
                     );
-                    // A failed encryption says nothing about the server in plaintext, which is
-                    // asked next.
-                    if rung.encrypted.is_none() {
+                    if error == onetdns_forward::ForwardError::Busy {
+                        unasked = true;
+                    } else if rung.encrypted.is_none() {
+                        // A failed encryption says nothing about the server in plaintext, which is
+                        // asked next.
                         self.infra_fail(s.ip(), zone);
                     }
                     ask_next_at = Instant::now();
@@ -228,7 +234,11 @@ impl Recursor {
             }
         }
         self.record_unanswered(&rungs, &started);
-        fallback.ok_or(RecurseError::NoResponse)
+        fallback.ok_or(if unasked {
+            RecurseError::Busy
+        } else {
+            RecurseError::NoResponse
+        })
     }
 
     /// The servers known to answer over encryption, asked that way, then every server in

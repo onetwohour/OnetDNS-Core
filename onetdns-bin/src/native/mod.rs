@@ -695,6 +695,7 @@ fn recurse_failure(error: onetdns_recurse::RecurseError, qname: &ApName) -> Reso
         E::TooManyReferrals | E::TooManyCnames | E::TooManyDnames | E::TooManyQueries => {
             ResolveFailure::Permanent(Some(onetdns_proto::ede_code::OTHER))
         }
+        E::Busy => ResolveFailure::Busy,
     }
 }
 

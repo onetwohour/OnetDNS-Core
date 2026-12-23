@@ -324,8 +324,11 @@ impl Recursor {
                     Err(e) => e,
                 };
                 // No server of this zone answered; ask again with the addresses of the name servers
-                // left unresolved.
-                if budget.queries > 0 && self.resolve_more_ns_addrs(&mut state, budget) {
+                // left unresolved. Without a free socket those would go unasked too.
+                if error != RecurseError::Busy
+                    && budget.queries > 0
+                    && self.resolve_more_ns_addrs(&mut state, budget)
+                {
                     budget.queries -= 1;
                     continue;
                 }

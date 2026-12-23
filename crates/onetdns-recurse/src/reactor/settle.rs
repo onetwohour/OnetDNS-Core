@@ -357,7 +357,7 @@ impl Reactor {
             return;
         }
         match Session::start(r, qname, root.sf_key.1, budget, now) {
-            Some(session) => {
+            Ok(session) => {
                 let sf_key = root.sf_key.clone();
                 let idx = self.insert(Slot {
                     session,
@@ -371,7 +371,7 @@ impl Reactor {
                 }
                 self.fetch_keys_ahead(r, idx, now);
             }
-            None => self.fail_root(&root, &crate::RecurseError::NoReachableNs, out),
+            Err(error) => self.fail_root(&root, &error, out),
         }
     }
 }

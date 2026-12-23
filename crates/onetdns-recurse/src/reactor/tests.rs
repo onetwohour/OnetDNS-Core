@@ -1211,3 +1211,45 @@ fn reactor_waits_on_at_most_two_exchanges_at_once() {
         "앞의 두 왕복이 답을 기다리는 동안 셋째 서버에도 물었습니다: {asked:?}"
     );
 }
+
+#[test]
+/// A server skipped because no socket was free for its address family says nothing about the
+/// server, and the step it was skipped in then fails as `Busy`.
+fn a_server_skipped_for_want_of_a_socket_is_not_held_against_it() {
+    let recursor = Recursor::new(vec![spawn_mock_authority()], Duration::from_millis(800))
+        .with_server_acl(vec![], vec!["127.0.0.0/8".parse().unwrap()]);
+    let mut session = Session::start(
+        &recursor,
+        Name::from_str("example.").unwrap(),
+        RecordType::A,
+        Duration::from_secs(1),
+        Instant::now(),
+    )
+    .expect("세션을 시작하지 못했습니다");
+    let skipped: SocketAddr = "[2001:db8::1]:53".parse().unwrap();
+    let unreachable: SocketAddr = "[2001:db8::2]:53".parse().unwrap();
+
+    // Three failures in a row take a server out of rotation.
+    for _ in 0..3 {
+        session.not_sent(
+            &recursor,
+            skipped,
+            &std::io::ErrorKind::QuotaExceeded.into(),
+        );
+        session.not_sent(
+            &recursor,
+            unreachable,
+            &std::io::ErrorKind::NetworkUnreachable.into(),
+        );
+    }
+    assert_eq!(
+        recursor.order_by_infra(&[skipped, unreachable], &Name::root()),
+        vec![skipped],
+        "소켓이 없어 건너뛴 서버를 실패로 셌거나, 닿지 않는 서버를 세지 않았습니다"
+    );
+    assert_eq!(
+        session.failure(crate::RecurseError::NoResponse),
+        crate::RecurseError::Busy,
+        "건너뛴 서버가 있는 단계를 다른 실패로 끝냈습니다"
+    );
+}

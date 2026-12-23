@@ -55,6 +55,10 @@ pub enum RecurseError {
 
     /// DNSSEC validation failed; the answer must not go out.
     Bogus,
+
+    /// A server went unasked because no socket was free, so the failure says nothing about the
+    /// name or its servers.
+    Busy,
 }
 
 impl std::fmt::Display for RecurseError {
@@ -68,6 +72,7 @@ impl std::fmt::Display for RecurseError {
             RecurseError::TooManyDnames => "Followed too many DNAMEs",
             RecurseError::NoReachableNs => "No reachable name server",
             RecurseError::Bogus => "DNSSEC validation failed",
+            RecurseError::Busy => "No socket was free to ask the authoritative servers",
         };
         write!(f, "{s}")
     }

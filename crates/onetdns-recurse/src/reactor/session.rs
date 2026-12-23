@@ -39,6 +39,9 @@ pub(super) struct Session {
     attempts: Vec<Attempt>,
     /// Ask the next server too if nothing usable has arrived by then.
     ask_next_at: Instant,
+    /// A server of this step was skipped because no socket was free for its address family, so
+    /// failing the step proves nothing about the name.
+    unasked: bool,
     /// Socket for this resolution alone, which randomizes the source port.
     pub(super) sock: upstream::Socket<UdpSocket>,
 
@@ -65,24 +68,19 @@ thread_local! {
     static RECV_BUFFER: std::cell::RefCell<Vec<u8>> = std::cell::RefCell::new(vec![0; 65_535]);
 }
 
-/// Non-blocking socket for the target's address family.
-fn open_outgoing(target: SocketAddr) -> Option<upstream::Socket<UdpSocket>> {
-    let sock = match upstream::udp(onetdns_forward::outgoing_bind(target)) {
-        Ok(sock) => sock,
-        Err(error) => {
-            record_open_failure(&error);
-            return None;
-        }
-    };
-    if let Err(error) = sock.set_nonblocking(true) {
-        record_open_failure(&error);
-        return None;
+/// Non-blocking socket for the target's address family. `QuotaExceeded` means no upstream socket
+/// was free.
+fn open_outgoing(target: SocketAddr) -> std::io::Result<upstream::Socket<UdpSocket>> {
+    let opened = upstream::udp(onetdns_forward::outgoing_bind(target))
+        .and_then(|sock| sock.set_nonblocking(true).map(|()| sock));
+    if let Err(error) = &opened {
+        record_open_failure(error);
     }
-    Some(sock)
+    opened
 }
 
-/// Running out of file descriptors fails here first. This runs per query, so only power-of-two
-/// counts are logged.
+/// Running out of upstream sockets or file descriptors fails here first. This runs per query, so
+/// only power-of-two counts are logged.
 fn record_open_failure(error: &std::io::Error) {
     static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let count = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
@@ -120,13 +118,15 @@ impl Session {
         qtype: RecordType,
         budget: Duration,
         now: Instant,
-    ) -> Option<Self> {
+    ) -> Result<Self, crate::RecurseError> {
         let start = r
             .cached_walk_start(&qname, qtype, true)
             .unwrap_or_else(|| crate::walk::WalkStart::root(r.roots.clone()));
         Self::start_at(r, qname, qtype, start, budget, now)
     }
 
+    /// Fails with `Busy` when no socket was free to ask with, else with `NoReachableNs`: no server
+    /// could be asked.
     pub(super) fn start_at(
         r: &Recursor,
         qname: Name,
@@ -134,11 +134,17 @@ impl Session {
         start: crate::walk::WalkStart,
         budget: Duration,
         now: Instant,
-    ) -> Option<Self> {
+    ) -> Result<Self, crate::RecurseError> {
         let state = IterationState::start(start);
         let step_cap = r.max_referrals + qname.num_labels() + 2;
 
-        let sock = open_outgoing((std::net::Ipv4Addr::UNSPECIFIED, 0).into())?;
+        let sock = match open_outgoing((std::net::Ipv4Addr::UNSPECIFIED, 0).into()) {
+            Ok(sock) => sock,
+            Err(error) if error.kind() == ErrorKind::QuotaExceeded => {
+                return Err(crate::RecurseError::Busy)
+            }
+            Err(_) => return Err(crate::RecurseError::NoReachableNs),
+        };
         let mut s = Self {
             qname,
             qtype,
@@ -154,6 +160,7 @@ impl Session {
             per_server: Duration::ZERO,
             attempts: Vec::new(),
             ask_next_at: now,
+            unasked: false,
             sock,
             sock_v6: false,
             session_deadline: now + budget,
@@ -163,10 +170,11 @@ impl Session {
             keys_seen: 0,
             keys_ahead: None,
         };
-        if s.send_next(r, now).is_err() {
-            return None;
+        match s.send_next(r, now) {
+            Ok(()) => Ok(s),
+            Err(crate::RecurseError::Busy) => Err(crate::RecurseError::Busy),
+            Err(_) => Err(crate::RecurseError::NoReachableNs),
         }
-        Some(s)
     }
 
     /// Sends the next query; an error means no server is left.
@@ -183,13 +191,33 @@ impl Session {
         self.ladder = ladder;
         self.next_idx = 0;
         self.attempts.clear();
+        self.unasked = false;
         self.fire_next(r, now)
-            .map_err(|()| crate::RecurseError::NoReachableNs)
+            .map_err(|()| self.failure(crate::RecurseError::NoReachableNs))
     }
 
-    /// Sends to the next server in `ladder`, recording a server that cannot be sent to as failed
-    /// and moving on. Running out of servers is not an error while exchanges are pending. 0x20 case
-    /// mixing happens here.
+    /// `otherwise`, or `Busy` when a server of this step was skipped for want of a socket.
+    pub(super) fn failure(&self, otherwise: crate::RecurseError) -> crate::RecurseError {
+        if self.unasked {
+            crate::RecurseError::Busy
+        } else {
+            otherwise
+        }
+    }
+
+    /// How the session ends once every server of this step failed.
+    pub(super) fn exhausted(&self) -> SessionEnd {
+        if self.unasked || self.state.unresolved_ns.is_empty() {
+            SessionEnd::Failed(self.failure(crate::RecurseError::NoResponse))
+        } else {
+            // Some names still lack addresses. The lane cannot go back and resolve them, so the
+            // sync path takes over.
+            SessionEnd::NeedsSync
+        }
+    }
+
+    /// Sends to the next server in `ladder`, moving on past one that cannot be sent to. Running out
+    /// of servers is not an error while exchanges are pending. 0x20 case mixing happens here.
     fn fire_next(&mut self, r: &Recursor, now: Instant) -> Result<(), ()> {
         while let Some(&target) = self.ladder.get(self.next_idx) {
             if !self.attempts.is_empty() && self.sock_v6 != target.is_ipv6() {
@@ -209,8 +237,11 @@ impl Session {
             q.header.id = u16::from_le_bytes(onetdns_core::rng::ephemeral_random_array::<2>());
             r.apply_outgoing_case(&mut q);
             let wire = q.try_encode().map_err(|_| ())?;
-            if !self.use_socket_for(target) || self.sock.send_to(&wire, target).is_err() {
-                r.infra_fail(target.ip(), &self.state.zone);
+            if let Err(error) = self
+                .use_socket_for(target)
+                .and_then(|()| self.sock.send_to(&wire, target))
+            {
+                self.not_sent(r, target, &error);
                 continue;
             }
             self.attempts.push(Attempt {
@@ -229,19 +260,23 @@ impl Session {
         }
     }
 
-    /// Reopens `sock` when the target's family differs; false if that fails.
-    fn use_socket_for(&mut self, target: SocketAddr) -> bool {
-        if self.sock_v6 == target.is_ipv6() {
-            return true;
+    /// Holds a failed send against `target`, unless no socket was free for it, which says nothing
+    /// about the server.
+    pub(super) fn not_sent(&mut self, r: &Recursor, target: SocketAddr, error: &std::io::Error) {
+        if error.kind() == ErrorKind::QuotaExceeded {
+            self.unasked = true;
+        } else {
+            r.infra_fail(target.ip(), &self.state.zone);
         }
-        match open_outgoing(target) {
-            Some(sock) => {
-                self.sock = sock;
-                self.sock_v6 = target.is_ipv6();
-                true
-            }
-            None => false,
+    }
+
+    /// Reopens `sock` when the target's family differs.
+    fn use_socket_for(&mut self, target: SocketAddr) -> std::io::Result<()> {
+        if self.sock_v6 != target.is_ipv6() {
+            self.sock = open_outgoing(target)?;
+            self.sock_v6 = target.is_ipv6();
         }
+        Ok(())
     }
 
     /// Drops timed-out exchanges as failures, then asks the next server when nothing is pending or

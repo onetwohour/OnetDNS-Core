@@ -8,6 +8,17 @@ use onetdns_proto::{Edns, RData, Record};
 use crate::testing::{a_answer, base, dnskey_rec, ecdsa_key, referral, rrsig_rec, spawn_server};
 
 #[test]
+/// Finishing a resolution that found no free socket would need sockets too.
+fn a_resolution_short_of_sockets_is_not_finished_in_the_background() {
+    let passed = Instant::now();
+    assert!(unfinished(&Err(RecurseError::NoResponse), passed));
+    assert!(
+        !unfinished(&Err(RecurseError::Busy), passed),
+        "소켓이 없어 실패한 해석을 뒤에서 마저 풀려고 했습니다"
+    );
+}
+
+#[test]
 fn honor_cd_scope_restores_after_request_isolation_unwind() {
     HONOR_CD.with(|state| state.set(false));
     let result = onetdns_core::isolation::catch_request(|| {

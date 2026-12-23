@@ -52,10 +52,12 @@ fn with_honor_cd<T>(honor: bool, f: impl FnOnce() -> T) -> T {
 const MAX_BACKGROUND_COMPLETIONS: usize = 16;
 
 /// No server answered, or the resolution hit its deadline; past the deadline the keys for
-/// validation may be missing, which can also end in SERVFAIL.
+/// validation may be missing, which can also end in SERVFAIL. A resolution short of sockets is
+/// not finished later, which would need sockets too.
 fn unfinished(result: &Result<(Message, NsContext), RecurseError>, deadline: Instant) -> bool {
     match result {
         Err(RecurseError::NoResponse) => true,
+        Err(RecurseError::Busy) => false,
         Err(_) => Instant::now() >= deadline,
         Ok((message, _)) => {
             message.header.rcode == ResponseCode::ServFail.0 && Instant::now() >= deadline

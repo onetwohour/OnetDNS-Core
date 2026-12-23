@@ -442,7 +442,7 @@ impl Recursor {
                 // signature is broken is unknown, and claiming so would send operators looking at
                 // the wrong zone.
                 return Err(SecurityStatus::Bogus(match error {
-                    RecurseError::NoResponse | RecurseError::NoReachableNs => {
+                    RecurseError::NoResponse | RecurseError::NoReachableNs | RecurseError::Busy => {
                         ede_code::NO_REACHABLE_AUTHORITY
                     }
                     _ => ede_code::DNSSEC_BOGUS,
