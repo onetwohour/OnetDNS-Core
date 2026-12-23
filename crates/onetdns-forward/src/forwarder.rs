@@ -11,9 +11,8 @@ use std::time::{Duration, Instant};
 use onetdns_proto::{Message, RecordType};
 use onetdns_tls::TrustStore;
 
-use crate::parallel::{
-    acquire_parallel_slots, release_parallel_slot, submit_parallel_job, ParallelSlot,
-};
+use crate::deadline::attempt_timeout;
+use crate::parallel::submit_parallel_job;
 use crate::source::note_response_source;
 use crate::stats::{ForwardStats, UpstreamStat};
 use crate::trust::system_trust;
@@ -225,8 +224,10 @@ impl Forwarder {
         walk.settle(self, upstream, started.elapsed(), result, request)
     }
 
-    /// Asks a batch at a time on pool threads. A final answer ends the walk even when it arrives
-    /// after a faster one that was not final: a fast "don't know" must not become the answer.
+    /// Asks a batch at a time on pool threads; this thread asks the upstreams no pool thread is
+    /// free for. An upstream left unasked when the batch runs out of time is not held against it.
+    /// A final answer ends the walk even when it arrives after a faster one that was not final: a
+    /// fast "don't know" must not become the answer.
     fn resolve_parallel(
         &self,
         request: &Message,
@@ -241,29 +242,13 @@ impl Forwarder {
         let shared_wire: Arc<[u8]> = Arc::from(query.wire.as_slice());
         let shared_request = Arc::new(request.clone());
 
-        while walk.left() > 0 {
-            let granted = acquire_parallel_slots(batch.min(walk.left()));
-            if granted == 0 {
-                // No pool thread is free, so this thread asks one upstream itself.
-                let Some((positions, timeout)) = walk.take(1, 1) else {
-                    break;
-                };
-                let upstream = walk.upstream(positions.start);
-                match self.ask(&mut walk, upstream, request, query, timeout, &trust) {
-                    Some(answer) => return Ok((answer, upstream)),
-                    None => continue,
-                }
-            }
-            let Some((positions, timeout)) = walk.take(granted, batch) else {
-                (0..granted).for_each(|_| release_parallel_slot());
-                break;
-            };
+        while let Some((positions, timeout)) = walk.take(batch, batch) {
             let batch_deadline = crate::deadline::deadline_after(timeout);
             type JobResult = (usize, Duration, Result<Message, ForwardError>);
             let (tx, rx) = mpsc::channel::<JobResult>();
             let mut submitted = 0usize;
-            let mut synchronous = Vec::new();
-            for position in positions.clone() {
+            let mut unsent = Vec::new();
+            for position in positions {
                 let index = walk.upstream(position);
                 let job_upstream = self.upstreams[index].clone();
                 let job_wire = shared_wire.clone();
@@ -271,41 +256,33 @@ impl Forwarder {
                 let job_trust = trust.clone();
                 let tx = tx.clone();
                 if submit_parallel_job(move || {
-                    let _guard = ParallelSlot;
                     let remaining = batch_deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return;
+                    }
                     let started = Instant::now();
-                    let result = if remaining.is_zero() {
-                        Err(ForwardError::Timeout)
-                    } else {
-                        exchange_one(
-                            &job_upstream,
-                            &job_wire,
-                            wire_id,
-                            &job_request,
-                            remaining,
-                            &job_trust,
-                        )
-                    };
+                    let result = exchange_one(
+                        &job_upstream,
+                        &job_wire,
+                        wire_id,
+                        &job_request,
+                        remaining,
+                        &job_trust,
+                    );
                     let _ = tx.send((index, started.elapsed(), result));
                 }) {
                     submitted += 1;
                 } else {
-                    release_parallel_slot();
-                    let remaining = batch_deadline.saturating_duration_since(Instant::now());
-                    let started = Instant::now();
-                    let result = if remaining.is_zero() {
-                        Err(ForwardError::Timeout)
-                    } else {
-                        let upstream = &self.upstreams[index];
-                        exchange_one(upstream, &query.wire, wire_id, request, remaining, &trust)
-                    };
-                    synchronous.push((index, started.elapsed(), result));
+                    unsent.push(index);
                 }
             }
             drop(tx);
 
-            for (index, elapsed, result) in synchronous {
-                if let Some(answer) = walk.settle(self, index, elapsed, result, request) {
+            for (asked, &index) in unsent.iter().enumerate() {
+                let Some(timeout) = attempt_timeout(batch_deadline, unsent.len() - asked) else {
+                    break;
+                };
+                if let Some(answer) = self.ask(&mut walk, index, request, query, timeout, &trust) {
                     return Ok((answer, index));
                 }
             }
