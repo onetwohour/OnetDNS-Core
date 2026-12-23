@@ -171,6 +171,40 @@ mod tests {
     }
 
     #[test]
+    /// Each kind a config names reads as that kind, and a name no kind has is refused rather than
+    /// read as refuse.
+    fn local_zone_kinds_read_as_named() {
+        for (name, kind, records) in [
+            ("refuse", LocalZoneKind::Refuse, ""),
+            ("deny", LocalZoneKind::Deny, ""),
+            (
+                "static",
+                LocalZoneKind::Static,
+                ", records = [\"corp.example 192.0.2.1\"]",
+            ),
+            (
+                "redirect",
+                LocalZoneKind::Redirect,
+                ", records = [\"192.0.2.1\"]",
+            ),
+            ("always_null", LocalZoneKind::AlwaysNull, ""),
+            ("transparent", LocalZoneKind::Transparent, ""),
+        ] {
+            let text = format!(
+                "local_zones = [{{ name = \"corp.example\", kind = \"{name}\"{records} }}]\n"
+            );
+            let cfg =
+                Config::from_toml_str(&text).unwrap_or_else(|error| panic!("{name}: {error:?}"));
+            assert_eq!(cfg.local_zones[0].kind, kind, "{name}");
+        }
+        let unknown = "local_zones = [{ name = \"corp.example\", kind = \"nxdomain\" }]\n";
+        assert!(
+            Config::from_toml_str(unknown).is_err(),
+            "모르는 종류를 받아들였다"
+        );
+    }
+
+    #[test]
     /// A bare value in static, or a name outside the zone, has no name to answer for. A name on a
     /// redirect value suggests per-name answers, but the whole zone gets the same one.
     fn static_and_redirect_records_follow_their_kind() {

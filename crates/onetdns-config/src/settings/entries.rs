@@ -121,6 +121,20 @@ pub enum LocalZoneKind {
     Transparent,
 }
 
+impl LocalZoneKind {
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        Some(match value {
+            "refuse" => Self::Refuse,
+            "deny" => Self::Deny,
+            "static" => Self::Static,
+            "redirect" => Self::Redirect,
+            "always_null" => Self::AlwaysNull,
+            "transparent" => Self::Transparent,
+            _ => return None,
+        })
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LocalZone {
     pub name: String,
@@ -428,17 +442,6 @@ fn gnamed_ip<T: FromStr>(r: &Value, k: &str) -> Vec<(String, T)> {
 /// Fail open, or fail closed in two ways.
 pub(crate) const WASM_FAIL_MODE_VALUES: [&str; 3] = ["closed-refuse", "closed-block", "open"];
 
-fn dec_lzkind(s: &str) -> LocalZoneKind {
-    match s {
-        "deny" => LocalZoneKind::Deny,
-        "static" => LocalZoneKind::Static,
-        "redirect" => LocalZoneKind::Redirect,
-        "always_null" => LocalZoneKind::AlwaysNull,
-        "transparent" => LocalZoneKind::Transparent,
-        _ => LocalZoneKind::Refuse,
-    }
-}
-
 impl Item for ClientConfig {
     const KIND: Kind = Kind::Table;
 
@@ -576,7 +579,9 @@ impl Item for LocalZone {
         let t = table(value)?;
         Ok(LocalZone {
             name: gstr(t, "name").unwrap_or_default(),
-            kind: dec_lzkind(gstr(t, "kind").as_deref().unwrap_or("refuse")),
+            kind: gstr(t, "kind")
+                .and_then(|value| LocalZoneKind::parse(&value))
+                .unwrap_or_default(),
             records: gstrvec(t, "records"),
         })
     }

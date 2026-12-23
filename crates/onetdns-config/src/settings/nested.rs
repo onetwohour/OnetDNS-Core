@@ -8,7 +8,7 @@ use onetdns_core::mac::parse_mac;
 use onetdns_core::IpNet;
 
 use super::authority::validate_update_policy_values;
-use super::entries::{garr, listed_domain, WhenDown};
+use super::entries::{garr, listed_domain, LocalZoneKind, WhenDown};
 use super::formats::{
     parse_hhmm_checked, valid_client_id, valid_qtype, validate_optional_time_pair,
     TOKEN_IDENTITY_HINT,
@@ -264,15 +264,12 @@ fn check_rewrite(entry: &Entry) -> Result<(), ConfigError> {
 fn check_local_zone(entry: &Entry) -> Result<(), ConfigError> {
     entry.required_str("name")?;
     let kind = entry.str("kind")?.unwrap_or("refuse");
-    if !matches!(
-        kind,
-        "deny" | "refuse" | "static" | "redirect" | "always_null" | "transparent"
-    ) {
+    let Some(kind) = LocalZoneKind::parse(kind) else {
         return Err(ConfigError::Invalid(format!(
             "{entry}.kind has an unknown value: '{kind}'"
         )));
-    }
-    let records_required = matches!(kind, "static" | "redirect");
+    };
+    let records_required = matches!(kind, LocalZoneKind::Static | LocalZoneKind::Redirect);
     if entry.strings("records", records_required)?.is_none() && records_required {
         return Err(ConfigError::Invalid(format!(
             "{entry}.records needs at least one answer value"
