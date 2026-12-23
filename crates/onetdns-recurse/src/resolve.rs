@@ -1,7 +1,9 @@
 //! Entry points, the per-query budget, and finishing an abandoned walk in the background.
 
+use std::sync::Arc;
 use std::time::Instant;
 
+use onetdns_core::workers::{self, Extra};
 use onetdns_core::MutexExt;
 use onetdns_proto::{Message, Name, Question, RecordType, ResponseCode};
 
@@ -47,9 +49,19 @@ fn with_honor_cd<T>(honor: bool, f: impl FnOnce() -> T) -> T {
     f()
 }
 
-/// More unfinished queries than this means the authorities' network is jammed; more threads would
-/// spend queries without filling the cache.
-const MAX_BACKGROUND_COMPLETIONS: usize = 16;
+/// A query finishing in the background. Dropping it, also when the run panics or its thread never
+/// starts, lets the query be handed on again and gives the thread's place back.
+struct BackgroundRun {
+    recursor: Arc<Recursor>,
+    key: (Vec<u8>, RecordType),
+    _place: Extra,
+}
+
+impl Drop for BackgroundRun {
+    fn drop(&mut self) {
+        self.recursor.background.lock_recover().remove(&self.key);
+    }
+}
 
 /// No server answered, or the resolution hit its deadline; past the deadline the keys for
 /// validation may be missing, which can also end in SERVFAIL. A resolution short of sockets is
@@ -121,7 +133,7 @@ impl Recursor {
     /// Unfinished resolutions continue in the background (`complete_in_background`), filling this
     /// recursor's cache so the client's retry needs only the remaining steps.
     pub fn resolve_with_ns_cd(
-        self: &std::sync::Arc<Self>,
+        self: &Arc<Self>,
         qname: &Name,
         qtype: RecordType,
         cd: bool,
@@ -145,38 +157,33 @@ impl Recursor {
         with_honor_cd(honor, || self.resolve_collect(qname, qtype))
     }
 
-    /// The result is dropped; only the cache is kept. A query runs at most once at a time, at most
-    /// `MAX_BACKGROUND_COMPLETIONS` run together, and a failed background run is not handed on
-    /// again.
-    pub fn complete_in_background(
-        self: &std::sync::Arc<Self>,
-        qname: Name,
-        qtype: RecordType,
-        cd: bool,
-    ) {
+    /// The result is dropped; only the cache is kept. The run takes a thread of its own in an
+    /// `Extra` place and is dropped when none is free. A query runs at most once at a time, and a
+    /// failed background run is not handed on again.
+    pub fn complete_in_background(self: &Arc<Self>, qname: Name, qtype: RecordType, cd: bool) {
+        let Some(place) = Extra::try_new() else {
+            return;
+        };
         let key = (qname.canonical_key(), qtype);
-        {
-            let mut running = self.background.lock_recover();
-            if running.len() >= MAX_BACKGROUND_COMPLETIONS || !running.insert(key.clone()) {
-                return;
-            }
+        if !self.background.lock_recover().insert(key.clone()) {
+            return;
         }
-        let this = std::sync::Arc::clone(self);
-        let task_key = key.clone();
-        let spawned = std::thread::Builder::new()
+        let run = BackgroundRun {
+            recursor: Arc::clone(self),
+            key,
+            _place: place,
+        };
+        let _ = std::thread::Builder::new()
             .name("recurse-complete".into())
+            .stack_size(workers::STACK_BYTES)
             .spawn(move || {
                 rtrace!(
                     "Finishing an unfinished recursion in the background: name={}, type={:?}",
                     qname.to_ascii_lower(),
                     qtype
                 );
-                let _ = this.resolve_once_cd(&qname, qtype, cd);
-                this.background.lock_recover().remove(&task_key);
+                let _ = run.recursor.resolve_once_cd(&qname, qtype, cd);
             });
-        if spawned.is_err() {
-            self.background.lock_recover().remove(&key);
-        }
     }
 
     pub fn resolve_with_ns(

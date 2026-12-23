@@ -1,18 +1,22 @@
-//! Resolution with every upstream socket taken. Taking them all leaves none for anything else in
-//! the process, so this binary holds only these tests and runs them one at a time.
+//! Resolution with every upstream socket, or every extra worker place, taken. Taking them all
+//! leaves none for anything else in the process, so this binary holds only these tests and runs
+//! them one at a time.
 #![cfg(unix)]
 
+use std::collections::HashSet;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
-use std::sync::{Mutex, MutexGuard, Once, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, Once, PoisonError};
 use std::time::{Duration, Instant};
 
 use onetdns_core::upstream;
+use onetdns_core::workers::{self, Extra};
 use onetdns_proto::{Header, Message, Name, RData, Record, RecordType};
 use onetdns_recurse::reactor::{Completion, Reactor, ReactorConfig, SubmitOutcome};
 use onetdns_recurse::{RecurseError, Recursor};
 
-/// Lowers the soft descriptor limit first, since the process reads it once: upstream sockets are
-/// capped at a quarter of it, so taking every place then costs a few sockets.
+/// Lowers the soft descriptor limit first, since the process reads it once: upstream sockets, and
+/// with them extra worker places, are capped at a quarter of it, so taking every place then costs
+/// a few sockets or threads.
 fn alone() -> MutexGuard<'static, ()> {
     static LOWER: Once = Once::new();
     static ALONE: Mutex<()> = Mutex::new(());
@@ -49,69 +53,103 @@ fn every_place() -> Vec<upstream::Socket<UdpSocket>> {
     }
 }
 
-/// The root. It delegates `deleg.` to `ns.other.` without glue and `v6.` to `ns.v6.` at `::1`
-/// alone, points `alias.` at `target.`, and answers any other name itself.
+/// The root, answering each query as it comes.
 fn spawn_root() -> SocketAddr {
     let sock = onetdns_core::udp::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let addr = sock.local_addr().unwrap();
     std::thread::spawn(move || {
         let mut buf = [0u8; 1500];
         while let Ok((n, from)) = sock.recv_from(&mut buf) {
-            let Ok(request) = Message::parse(&buf[..n]) else {
-                continue;
-            };
-            let Some(question) = request.questions.first().cloned() else {
-                continue;
-            };
-            let mut response = Message {
-                header: Header {
-                    id: request.header.id,
-                    response: true,
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
-            let asked = question.name.to_ascii_lower();
-            let under = |zone: &str| asked == zone || asked.ends_with(&format!(".{zone}"));
-            if under("deleg") {
-                response.authorities.push(Record::new(
-                    Name::from_str("deleg.").unwrap(),
-                    3600,
-                    RData::Ns(Name::from_str("ns.other.").unwrap()),
-                ));
-            } else if under("v6") {
-                response.authorities.push(Record::new(
-                    Name::from_str("v6.").unwrap(),
-                    3600,
-                    RData::Ns(Name::from_str("ns.v6.").unwrap()),
-                ));
-                response.additionals.push(Record::new(
-                    Name::from_str("ns.v6.").unwrap(),
-                    3600,
-                    RData::Aaaa(Ipv6Addr::LOCALHOST),
-                ));
-            } else if asked == "alias" {
-                response.header.authoritative = true;
-                response.answers.push(Record::new(
-                    question.name.clone(),
-                    60,
-                    RData::Cname(Name::from_str("target.").unwrap()),
-                ));
-            } else {
-                response.header.authoritative = true;
-                if question.qtype == RecordType::A {
-                    response.answers.push(Record::new(
-                        question.name.clone(),
-                        60,
-                        RData::A(Ipv4Addr::new(192, 0, 2, 7)),
-                    ));
-                }
+            if let Some(response) = answer(&buf[..n]) {
+                let _ = sock.send_to(&response, from);
             }
-            response.questions.push(question);
-            let _ = sock.send_to(&response.try_encode().unwrap(), from);
         }
     });
     addr
+}
+
+/// A root that holds every query until an empty datagram reaches it, then answers the held ones and
+/// every later one. The names it is asked collect in the set returned.
+fn spawn_holding_root() -> (SocketAddr, Arc<Mutex<HashSet<String>>>) {
+    let sock = onetdns_core::udp::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let addr = sock.local_addr().unwrap();
+    let asked = Arc::new(Mutex::new(HashSet::new()));
+    let names = Arc::clone(&asked);
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 1500];
+        let mut held = Vec::new();
+        let mut released = false;
+        while let Ok((n, from)) = sock.recv_from(&mut buf) {
+            released |= n == 0;
+            if let Ok(request) = Message::parse(&buf[..n]) {
+                let lowered = request.questions.iter().map(|q| q.name.to_ascii_lower());
+                names.lock().unwrap().extend(lowered);
+                held.push((buf[..n].to_vec(), from));
+            }
+            if !released {
+                continue;
+            }
+            for (query, from) in held.drain(..) {
+                if let Some(response) = answer(&query) {
+                    let _ = sock.send_to(&response, from);
+                }
+            }
+        }
+    });
+    (addr, asked)
+}
+
+/// The root's answer to `query`. It delegates `deleg.` to `ns.other.` without glue and `v6.` to
+/// `ns.v6.` at `::1` alone, points `alias.` at `target.`, and answers any other name itself.
+fn answer(query: &[u8]) -> Option<Vec<u8>> {
+    let request = Message::parse(query).ok()?;
+    let question = request.questions.first().cloned()?;
+    let mut response = Message {
+        header: Header {
+            id: request.header.id,
+            response: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let asked = question.name.to_ascii_lower();
+    let under = |zone: &str| asked == zone || asked.ends_with(&format!(".{zone}"));
+    if under("deleg") {
+        response.authorities.push(Record::new(
+            Name::from_str("deleg.").unwrap(),
+            3600,
+            RData::Ns(Name::from_str("ns.other.").unwrap()),
+        ));
+    } else if under("v6") {
+        response.authorities.push(Record::new(
+            Name::from_str("v6.").unwrap(),
+            3600,
+            RData::Ns(Name::from_str("ns.v6.").unwrap()),
+        ));
+        response.additionals.push(Record::new(
+            Name::from_str("ns.v6.").unwrap(),
+            3600,
+            RData::Aaaa(Ipv6Addr::LOCALHOST),
+        ));
+    } else if asked == "alias" {
+        response.header.authoritative = true;
+        response.answers.push(Record::new(
+            question.name.clone(),
+            60,
+            RData::Cname(Name::from_str("target.").unwrap()),
+        ));
+    } else {
+        response.header.authoritative = true;
+        if question.qtype == RecordType::A {
+            response.answers.push(Record::new(
+                question.name.clone(),
+                60,
+                RData::A(Ipv4Addr::new(192, 0, 2, 7)),
+            ));
+        }
+    }
+    response.questions.push(question);
+    Some(response.try_encode().unwrap())
 }
 
 fn recursor(root: SocketAddr) -> Recursor {
@@ -233,6 +271,58 @@ fn a_lane_follows_an_alias_without_a_second_socket() {
         Completion::Answer(_, message) => assert_eq!(message.answers.len(), 2),
         Completion::Fail(_, error) => panic!("별칭을 따라가다 실패했습니다: {error}"),
         Completion::Retry(_) => panic!("별칭을 따라가지 않고 동기 경로로 넘겼습니다"),
+    }
+}
+
+#[test]
+/// The root holds every query, so each run keeps its place until the root is released.
+fn background_runs_start_while_worker_places_are_free() {
+    let _alone = alone();
+    let (root, asked) = spawn_holding_root();
+    // Long enough that no run gives up before the root answers.
+    let recursor = Arc::new(
+        Recursor::new(vec![root], Duration::from_secs(60))
+            .with_server_acl(vec![], vec!["127.0.0.0/8".parse().unwrap()]),
+    );
+    // A run holds a socket, and there are no more places than sockets: the place kept back leaves
+    // a socket for a run that would start without a place.
+    let _kept = Extra::try_new().expect("늘려 띄울 워커의 자리가 없습니다");
+    let free = workers::limit() - 1;
+    let name = |index: usize| format!("held-{index}");
+    for index in 0..=free {
+        let qname = Name::from_str(&name(index)).unwrap();
+        recursor.complete_in_background(qname, RecordType::A, false);
+    }
+    assert!(
+        Extra::try_new().is_none(),
+        "뒤에서 마저 푸는 해석이 빈 워커 자리를 모두 쓰지 않았습니다"
+    );
+    wait_until(
+        "뒤에서 마저 푸는 해석이 루트에 묻지 않았습니다",
+        || asked.lock().unwrap().len() >= free,
+    );
+
+    onetdns_core::udp::bind((Ipv4Addr::LOCALHOST, 0))
+        .unwrap()
+        .send_to(&[], root)
+        .unwrap();
+    // Each run holds its socket until its thread ends, and the next test needs them all.
+    wait_until(
+        "뒤에서 마저 푼 해석이 끝나지 않았습니다",
+        || every_place().len() == upstream::limit(),
+    );
+    assert!(
+        !asked.lock().unwrap().contains(&name(free)),
+        "빈 워커 자리가 없을 때 넘긴 해석을 돌렸습니다"
+    );
+}
+
+/// Polls `done` until it holds; past half a minute the test fails rather than hangs.
+fn wait_until(failure: &str, done: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !done() {
+        assert!(Instant::now() < deadline, "{failure}");
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
 
