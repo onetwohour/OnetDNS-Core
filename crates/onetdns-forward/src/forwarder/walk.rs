@@ -181,7 +181,9 @@ impl Walk {
                 }
             }
             Err(error) => {
-                forwarder.record_upstream_result(upstream, elapsed, false);
+                if error != ForwardError::Busy {
+                    forwarder.record_upstream_result(upstream, elapsed, false);
+                }
                 self.last = error;
             }
         }

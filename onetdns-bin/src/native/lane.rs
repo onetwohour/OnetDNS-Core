@@ -402,9 +402,6 @@ impl LaneState {
             LaneCompletion::Recurse(Recursed::Retry(_))
             | LaneCompletion::Forward(Forwarded::Retry(_)) => Settled::Retry,
             LaneCompletion::Recurse(Recursed::Fail(_, error)) => {
-                self.runtime
-                    .cache
-                    .lane_remember_failure(client.epoch, &client.request);
                 let question = &client.request.questions[0];
                 if let (
                     onetdns_recurse::RecurseError::NoResponse,
@@ -419,13 +416,22 @@ impl LaneState {
                         client.request.header.checking_disabled,
                     );
                 }
-                Settled::Fail(recurse_failure(error, &question.name))
+                let failure = recurse_failure(error, &question.name);
+                if failure.is_remembered() {
+                    self.runtime
+                        .cache
+                        .lane_remember_failure(client.epoch, &client.request);
+                }
+                Settled::Fail(failure)
             }
             LaneCompletion::Forward(Forwarded::Fail(_, error)) => {
-                self.runtime
-                    .cache
-                    .lane_remember_failure(client.epoch, &client.request);
-                Settled::Fail(forward_failure(&error))
+                let failure = forward_failure(&error);
+                if failure.is_remembered() {
+                    self.runtime
+                        .cache
+                        .lane_remember_failure(client.epoch, &client.request);
+                }
+                Settled::Fail(failure)
             }
             LaneCompletion::Chain(_, Err(failure)) => Settled::Fail(failure),
         };

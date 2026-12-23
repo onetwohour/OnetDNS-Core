@@ -421,5 +421,5 @@ fn dot_without_a_thread_place_fails_at_once_instead_of_holding_the_caller() {
         started.elapsed() < Duration::from_secs(1),
         "스레드 자리가 없는데 호출한 스레드가 교환을 기다렸습니다"
     );
-    assert!(matches!(leg, Leg::Ready(Err(ForwardError::Io(_)))));
+    assert!(matches!(leg, Leg::Ready(Err(ForwardError::Busy))));
 }

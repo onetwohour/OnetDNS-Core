@@ -336,9 +336,7 @@ fn start_on_thread(
         }
     };
     if !place.is_some_and(|place| spawn_exchange(place, exchange)) {
-        return Leg::Ready(Err(ForwardError::Io(
-            "Too many threads already wait on upstreams".into(),
-        )));
+        return Leg::Ready(Err(ForwardError::Busy));
     }
     Leg::Thread(answered)
 }

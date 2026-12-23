@@ -481,6 +481,18 @@ pub enum ResolveFailure {
 
     /// Asking again gives the same; carries the reason code for the client.
     Permanent(Option<u16>),
+
+    /// No socket was free to ask upstream. Another way would need one too, and the name may
+    /// resolve once one is free.
+    Busy,
+}
+
+impl ResolveFailure {
+    /// Whether the failure is about the question, so the same question may be failed again for a
+    /// while without asking.
+    pub(crate) fn is_remembered(self) -> bool {
+        self != Self::Busy
+    }
 }
 
 #[derive(Clone)]
@@ -697,6 +709,8 @@ pub(crate) fn failure_diagnosis(
             Some(onetdns_proto::ede_code::NETWORK_ERROR),
         ),
         ResolveFailure::Permanent(ede) => ("RESOLVER_PERMANENT_FAILURE", "permanent", *ede),
+        // No extended DNS error code fits.
+        ResolveFailure::Busy => ("UPSTREAM_SOCKET_LIMIT", "busy", None),
     }
 }
 
@@ -807,6 +821,7 @@ pub(crate) fn forward_failure(error: &onetdns_forward::ForwardError) -> ResolveF
     match error {
         E::Timeout | E::Io(_) | E::BadResponse => ResolveFailure::TransportExhausted,
         E::NoUpstream => ResolveFailure::Permanent(None),
+        E::Busy => ResolveFailure::Busy,
     }
 }
 

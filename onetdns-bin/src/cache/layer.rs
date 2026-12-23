@@ -97,8 +97,10 @@ impl CacheLayer {
         let (response, rule) = match &mut outcome {
             ResolveOutcome::Response(response) => (response, None),
             ResolveOutcome::NsRule(response, rule) => (response, Some(&*rule)),
-            ResolveOutcome::Failure(_) => {
-                self.cache.remember_failure(epoch, key.clone());
+            ResolveOutcome::Failure(failure) => {
+                if failure.is_remembered() {
+                    self.cache.remember_failure(epoch, key.clone());
+                }
                 return outcome;
             }
         };

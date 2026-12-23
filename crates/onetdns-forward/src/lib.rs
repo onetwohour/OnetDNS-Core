@@ -81,6 +81,10 @@ pub enum ForwardError {
 
     /// The response does not match the query, which may also mean spoofing.
     BadResponse,
+
+    /// No socket or thread was free to ask with, so the upstream was not asked. Says nothing about
+    /// the upstream.
+    Busy,
 }
 
 impl std::fmt::Display for ForwardError {
@@ -95,6 +99,7 @@ impl std::fmt::Display for ForwardError {
                     "Upstream DNS server sent a response that does not match the query"
                 )
             }
+            ForwardError::Busy => write!(f, "No socket was free to ask the upstream DNS server"),
         }
     }
 }
@@ -156,11 +161,12 @@ pub(crate) fn validate_response(
     Ok(())
 }
 
+/// `QuotaExceeded` is the upstream socket limit: `onetdns_core::upstream` opened nothing.
 pub(crate) fn io_err(e: std::io::Error) -> ForwardError {
-    if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) {
-        ForwardError::Timeout
-    } else {
-        ForwardError::Io(e.to_string())
+    match e.kind() {
+        ErrorKind::WouldBlock | ErrorKind::TimedOut => ForwardError::Timeout,
+        ErrorKind::QuotaExceeded => ForwardError::Busy,
+        _ => ForwardError::Io(e.to_string()),
     }
 }
 

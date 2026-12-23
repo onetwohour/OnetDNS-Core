@@ -340,6 +340,7 @@ fn resolver_failure_carries_diagnostic_ede() {
             ResolveOutcome::Failure(match self.0 {
                 ResolveFailure::TransportExhausted => ResolveFailure::TransportExhausted,
                 ResolveFailure::Permanent(code) => ResolveFailure::Permanent(code),
+                ResolveFailure::Busy => ResolveFailure::Busy,
             })
         }
     }
@@ -384,6 +385,15 @@ fn resolver_failure_carries_diagnostic_ede() {
     let s = srv(ResolveFailure::TransportExhausted);
     let resp = s.handle(&req, &ctx()).unwrap();
     assert_eq!(ede_of(&resp), Some(onetdns_proto::ede_code::NETWORK_ERROR));
+
+    let s = srv(ResolveFailure::Busy);
+    let resp = s.handle(&req, &ctx()).unwrap();
+    assert_eq!(resp.header.rcode, ResponseCode::ServFail.0);
+    assert_eq!(
+        ede_of(&resp),
+        None,
+        "소켓이 없어 묻지 못한 것을 망 오류로 알리면 안 됩니다"
+    );
 
     let s = srv(ResolveFailure::Permanent(Some(
         onetdns_proto::ede_code::OTHER,

@@ -255,6 +255,34 @@ fn query_statistics_penalizes_parseable_servfail() {
 }
 
 #[test]
+/// Not asking for want of a socket says nothing about the upstream, so it must not sink in the
+/// ranking.
+fn an_upstream_not_asked_for_want_of_a_socket_keeps_its_record() {
+    let forwarder = Forwarder::new(
+        vec!["192.0.2.1:53".parse().unwrap()],
+        Duration::from_secs(2),
+    );
+    let request = query("busy.example.com");
+    let mut walk = Walk::start(&forwarder);
+    let settled = walk.settle(
+        &forwarder,
+        0,
+        Duration::ZERO,
+        Err(ForwardError::Busy),
+        &request,
+    );
+    assert!(settled.is_none());
+    let stat = &forwarder.stats[0];
+    assert_eq!(
+        stat.samples.load(Ordering::Relaxed),
+        0,
+        "묻지 못한 상위 서버의 기록이 바뀌었습니다"
+    );
+    assert_eq!(stat.failures.load(Ordering::Relaxed), 0);
+    assert!(matches!(walk.finish(), Err(ForwardError::Busy)));
+}
+
+#[test]
 fn fails_over_on_empty_noerror() {
     let lame = mock_udp_empty(ResponseCode::NoError.0, Duration::ZERO);
     let healthy = mock_udp(Ipv4Addr::new(6, 5, 4, 3));

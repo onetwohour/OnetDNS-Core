@@ -500,6 +500,38 @@ fn transient_failure_cache_returns_servfail_instead_of_silence() {
 }
 
 #[test]
+/// A failure for want of a socket says nothing about the question; remembering it would answer
+/// SERVFAIL after sockets are free again.
+fn a_failure_for_want_of_a_socket_is_not_remembered() {
+    struct NoSocket(Arc<AtomicUsize>);
+    impl Resolver for NoSocket {
+        fn resolve(&self, _request: &Message) -> Option<Message> {
+            None
+        }
+        fn resolve_outcome(&self, _request: &Message) -> ResolveOutcome {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            ResolveOutcome::Failure(ResolveFailure::Busy)
+        }
+    }
+    let calls = Arc::new(AtomicUsize::new(0));
+    let layer = CacheLayer::new(Arc::new(NoSocket(calls.clone())), 128, 1, 0, 86400, 0, 60)
+        .with_positive_cache(false);
+    let request = Message::query(7, Name::from_str("busy.test").unwrap(), RecordType::A);
+
+    for _ in 0..2 {
+        assert!(matches!(
+            layer.resolve_outcome(&request),
+            ResolveOutcome::Failure(ResolveFailure::Busy)
+        ));
+    }
+    assert_eq!(
+        calls.load(Ordering::Relaxed),
+        2,
+        "소켓이 없어 실패한 질문을 실패로 기억했습니다"
+    );
+}
+
+#[test]
 /// Stub zones go through this layer; capping to its own limit would make every stub zone answer
 /// a 1-second one that barely stays in downstream caches.
 fn failure_guard_keeps_successful_answer_ttls() {

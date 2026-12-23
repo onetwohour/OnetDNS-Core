@@ -526,6 +526,7 @@ I18N.en = {
   "상태 변경 실패: ": "Status update failed: ",
   "만료 응답 TTL": "Expired-response TTL",
   "업스트림 DNS 서버 응답 없음": "No upstream response",
+  "업스트림 소켓 한도 도달": "Upstream socket limit reached",
   "예약을 삭제했습니다": "Reservation deleted",
   "임대 현황과 고정 할당": "Leases and fixed assignments",
   "정책 및 필터 적용 결과": "Policy and filtering results",

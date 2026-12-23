@@ -31,7 +31,9 @@ impl Resolver for FallbackLayer {
         match self.primary.resolve_outcome(req) {
             outcome @ (ResolveOutcome::Response(_)
             | ResolveOutcome::NsRule(..)
-            | ResolveOutcome::Failure(ResolveFailure::Permanent(_))) => outcome,
+            | ResolveOutcome::Failure(
+                ResolveFailure::Permanent(_) | ResolveFailure::Busy,
+            )) => outcome,
             ResolveOutcome::Failure(ResolveFailure::TransportExhausted) => {
                 let mut fallback_req = req.clone();
                 fallback_req.header.response = false;

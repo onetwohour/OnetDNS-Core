@@ -27,7 +27,7 @@ class Detail extends Part {
       UPSTREAM_SERVFAIL:'업스트림 DNS 서버 SERVFAIL',RESOLVER_TRANSPORT_EXHAUSTED:'업스트림 DNS 서버 응답 없음',
       RESOLVER_PERMANENT_FAILURE:'해석 실패',EMPTY_NOERROR_RESPONSE:'빈 NOERROR 응답',
       UNSPECIFIED_SERVFAIL:'서버 오류',POLICY_REFUSED:'정책 거부',FILTER_BLOCKED:'필터 차단',
-      MAX_INFLIGHT:'처리량 초과',RATE_LIMITED:'속도 제한'
+      MAX_INFLIGHT:'처리량 초과',RATE_LIMITED:'속도 제한',UPSTREAM_SOCKET_LIMIT:'업스트림 소켓 한도 도달'
     };
     return labels[code]||code||'기록 없음';
   }
