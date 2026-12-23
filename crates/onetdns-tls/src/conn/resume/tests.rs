@@ -260,6 +260,73 @@ fn blocking_tls13_ticket_is_bound_to_server_name() {
 }
 
 #[test]
+/// A client whose clock puts the ticket a minute younger than the server does still resumes.
+fn only_the_lifetime_retires_a_ticket() {
+    let ck = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    let ticketer = Arc::new(crate::session::Ticketer::from_key([0x6b; 32]));
+    let server_cfg = ServerConfig::from_pkcs8(
+        ck.cert.der().as_ref().to_vec(),
+        &ck.key_pair.serialize_der(),
+    )
+    .unwrap()
+    .with_resumption(ServerResumption {
+        ticketer: ticketer.clone(),
+        lifetime_secs: 120,
+        max_early_data: 0,
+    });
+    let kx = KeyExchange::from_seed(X25519, &[0x22; 32]).unwrap();
+    let now = onetdns_core::unix_now_ms();
+    let resumes = |issued_ms: u64| {
+        let psk = vec![0x66; Hash::Sha256.len()];
+        let ticket = ticketer
+            .seal(&crate::session::ResumptionState {
+                server_name: Some("localhost".to_string()),
+                suite: TLS_AES_128_GCM_SHA256,
+                psk: psk.clone(),
+                alpn: None,
+                issued_ms,
+                age_add: 11,
+                lifetime_secs: 120,
+                max_early_data: 0,
+            })
+            .unwrap();
+        let client_cfg = ClientConfig {
+            server_name: "localhost".to_string(),
+            roots: None,
+            insecure_verifier: Some(
+                InsecureVerifier::dangerously_disable_certificate_verification(),
+            ),
+            session: Some(crate::session::TlsSession {
+                server_name: "localhost".to_string(),
+                suite: TLS_AES_128_GCM_SHA256,
+                psk,
+                ticket,
+                lifetime_secs: 120,
+                age_add: 11,
+                max_early_data: 0,
+                alpn: None,
+                server_transport_params: Vec::new(),
+                obtained_at_ms: now,
+            }),
+            ..Default::default()
+        };
+        let session = fresh_client_session(&client_cfg);
+        let hello = build_client_hello(&client_cfg, std::slice::from_ref(&kx), None, session);
+        let wire = encode_client_hello(&hello, session, &[]).unwrap();
+        let message = parse_exact_handshake(&wire).unwrap();
+        let parsed = ClientHello::from_handshake(&message).unwrap();
+        accept_client_psk(&server_cfg, &parsed, &message, Hash::Sha256, &None, &[])
+            .unwrap()
+            .is_some()
+    };
+    assert!(
+        resumes(now - 60_000),
+        "클라이언트 시계가 다르다고 수명 안의 티켓을 거절했습니다"
+    );
+    assert!(!resumes(now - 121_000), "수명이 지난 티켓으로 재개했습니다");
+}
+
+#[test]
 /// A resumption does not sign with the certificate. An empty key share can still finish as a
 /// resumption, so a retry must be requested.
 fn resumption_does_not_need_the_certificate_signature_scheme() {

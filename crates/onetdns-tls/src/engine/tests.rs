@@ -306,6 +306,38 @@ fn quic_engine_psk_resumption_and_zero_rtt() {
 }
 
 #[test]
+/// A client whose clock puts the ticket a minute older than the server does still resumes.
+fn quic_engine_resumes_whatever_age_the_client_reports() {
+    use crate::config::ServerResumption;
+
+    let resumption = ServerResumption::secure_default();
+    let make = || make_server_cfg(vec![b"doq".to_vec()]).with_resumption(resumption.clone());
+    let client_cfg = |session| ClientConfig {
+        verify_name: true,
+        alpn: vec![b"doq".to_vec()],
+        session,
+        ..insecure_test_client("localhost")
+    };
+
+    let mut server = ServerHandshake::new(Arc::new(make()), b"stp".to_vec());
+    let mut client = ClientHandshake::new(client_cfg(None), b"ctp".to_vec()).unwrap();
+    let (_, _, tickets) = run_handshake(&mut server, &mut client);
+    for (level, data) in tickets {
+        client.provide(level, &data).unwrap();
+    }
+    let mut session = client.take_sessions().pop().unwrap();
+    session.obtained_at_ms -= 60_000;
+
+    let mut server = ServerHandshake::new(Arc::new(make()), b"stp".to_vec());
+    let mut client = ClientHandshake::new(client_cfg(Some(session)), b"ctp".to_vec()).unwrap();
+    run_handshake(&mut server, &mut client);
+    assert!(
+        server.is_resumed(),
+        "클라이언트 시계가 다르다고 수명 안의 티켓을 거절했습니다"
+    );
+}
+
+#[test]
 /// The binder is recomputed after the retry, and a tampered second binder is rejected.
 fn quic_engine_psk_resumption_survives_hello_retry_request() {
     use crate::config::ServerResumption;

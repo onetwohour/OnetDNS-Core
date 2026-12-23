@@ -286,7 +286,7 @@ impl ServerHandshake {
         let Some((ids, binders)) = ext.as_pre_shared_key_client() else {
             return Ok(None);
         };
-        let (Some((identity, obf_age)), Some(binder)) = (ids.first(), binders.first()) else {
+        let (Some((identity, _)), Some(binder)) = (ids.first(), binders.first()) else {
             return Ok(None);
         };
 
@@ -315,11 +315,7 @@ impl ServerHandshake {
             return Err(TlsError::BadSignature);
         }
 
-        let server_age = onetdns_core::unix_now_ms().saturating_sub(state.issued_ms);
-        let client_age = obf_age.wrapping_sub(state.age_add) as u64;
-        if server_age > state.lifetime_secs as u64 * 1000
-            || client_age.abs_diff(server_age) > 10_000
-        {
+        if state.expired(onetdns_core::unix_now_ms()) {
             return Ok(None);
         }
 

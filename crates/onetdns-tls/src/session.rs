@@ -89,6 +89,12 @@ impl ResumptionState {
         crate::keyschedule::suite_params(self.suite).map(|(hash, _)| hash)
     }
 
+    /// Past its lifetime. The ticket age the client reports serves only 0-RTT freshness checks
+    /// (RFC 8446), which this crate does not make.
+    pub(crate) fn expired(&self, now_ms: u64) -> bool {
+        now_ms.saturating_sub(self.issued_ms) > u64::from(self.lifetime_secs) * 1000
+    }
+
     fn serialize(&self) -> Option<Vec<u8>> {
         if self.psk.is_empty() || self.psk.len() > u8::MAX as usize {
             return None;

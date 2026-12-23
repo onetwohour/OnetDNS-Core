@@ -74,8 +74,7 @@ pub(super) fn accept_client_psk(
     else {
         return Ok(None);
     };
-    let (Some((identity, obfuscated_age)), Some(binder)) = (identities.first(), binders.first())
-    else {
+    let (Some((identity, _)), Some(binder)) = (identities.first(), binders.first()) else {
         return Ok(None);
     };
     let Some(state) = resumption.ticketer.open(identity) else {
@@ -106,10 +105,7 @@ pub(super) fn accept_client_psk(
         return Err(TlsError::BadSignature);
     }
 
-    let now = onetdns_core::unix_now_ms();
-    let server_age = now.saturating_sub(state.issued_ms);
-    let client_age = obfuscated_age.wrapping_sub(state.age_add) as u64;
-    if server_age > state.lifetime_secs as u64 * 1000 || client_age.abs_diff(server_age) > 10_000 {
+    if state.expired(onetdns_core::unix_now_ms()) {
         return Ok(None);
     }
     Ok(Some(state))
