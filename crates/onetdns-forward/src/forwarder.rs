@@ -8,11 +8,11 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use onetdns_core::workers::Pool;
 use onetdns_proto::{Message, RecordType};
 use onetdns_tls::TrustStore;
 
 use crate::deadline::attempt_timeout;
-use crate::parallel::submit_parallel_job;
 use crate::source::note_response_source;
 use crate::stats::{ForwardStats, UpstreamStat};
 use crate::trust::system_trust;
@@ -20,6 +20,9 @@ use crate::udp::UPSTREAM_UDP_PAYLOAD;
 use crate::upstream::{exchange_one, Endpoint, Transport, Upstream};
 use crate::{next_id, ForwardError};
 pub(crate) use walk::Walk;
+
+/// Threads the Parallel strategy asks upstreams on.
+static PARALLEL: Pool = Pool::new("onetdns-forward-parallel");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Strategy {
@@ -224,8 +227,8 @@ impl Forwarder {
         walk.settle(self, upstream, started.elapsed(), result, request)
     }
 
-    /// Asks a batch at a time on pool threads; this thread asks the upstreams no pool thread is
-    /// free for. An upstream left unasked when the batch runs out of time is not held against it.
+    /// Asks a batch at a time on `PARALLEL` threads; this thread asks the upstreams none is free
+    /// for. An upstream left unasked when the batch runs out of time is not held against it.
     /// A final answer ends the walk even when it arrives after a faster one that was not final: a
     /// fast "don't know" must not become the answer.
     fn resolve_parallel(
@@ -255,7 +258,7 @@ impl Forwarder {
                 let job_request = shared_request.clone();
                 let job_trust = trust.clone();
                 let tx = tx.clone();
-                if submit_parallel_job(move || {
+                let ran = PARALLEL.try_run(move || {
                     let remaining = batch_deadline.saturating_duration_since(Instant::now());
                     if remaining.is_zero() {
                         return;
@@ -270,10 +273,10 @@ impl Forwarder {
                         &job_trust,
                     );
                     let _ = tx.send((index, started.elapsed(), result));
-                }) {
-                    submitted += 1;
-                } else {
-                    unsent.push(index);
+                });
+                match ran {
+                    Ok(()) => submitted += 1,
+                    Err(_) => unsent.push(index),
                 }
             }
             drop(tx);

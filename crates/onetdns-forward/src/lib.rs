@@ -23,7 +23,6 @@ mod idle;
 pub mod odoh;
 pub mod ohttp;
 mod opportunistic;
-mod parallel;
 mod quicdrive;
 #[cfg(unix)]
 pub mod reactor;
