@@ -170,7 +170,7 @@ fn done_for<S: QuicService>(
 fn conn_table<S: QuicService<Conn = Connection>>(
     server: Connection,
     peer: SocketAddr,
-    budget: Arc<QuicMemoryBudget>,
+    budget: Arc<Budget>,
     inflight: usize,
 ) -> ConnTable<S> {
     let mut table = ConnTable::<S>::new();
@@ -200,7 +200,7 @@ fn listener_with<S: QuicService>(service: S, table: ConnTable<S>) -> Listener<S>
         control: QuicRunControl::new(
             Arc::new(AtomicBool::new(false)),
             Arc::new(AtomicBool::new(false)),
-            Arc::new(QuicMemoryBudget::default()),
+            crate::transport::quic_memory::budget(),
         ),
         table,
         base_tp: TransportParams::server_defaults(),
@@ -264,7 +264,7 @@ fn late_answer_to_a_closed_stream_keeps_the_connection() {
     let mut table = conn_table::<Doq>(
         server,
         client_socket.local_addr().unwrap(),
-        Arc::new(QuicMemoryBudget::default()),
+        crate::transport::quic_memory::budget(),
         2,
     );
     let mut done: Vec<QueryDone> = [0, 4]
@@ -313,7 +313,7 @@ fn an_unanswered_query_resets_only_its_stream() {
     let mut table = conn_table::<Doq>(
         server,
         client_socket.local_addr().unwrap(),
-        Arc::new(QuicMemoryBudget::default()),
+        crate::transport::quic_memory::budget(),
         1,
     );
     let mut done = vec![done_for(&table, 0, None)];
@@ -358,7 +358,7 @@ fn query_job(intake: &Intake<'_>, stream_id: u64) -> QueryJob {
 fn waiting_queries_hold_their_connections_charge_until_answered() {
     let peer: SocketAddr = "127.0.0.1:9".parse().unwrap();
     let (_client, server) = handshaked_pair(b"doq");
-    let budget = Arc::new(QuicMemoryBudget::default());
+    let budget = crate::transport::quic_memory::budget();
     let mut table = conn_table::<Probe>(server, peer, budget.clone(), 0);
     let (taken, held) = std::sync::mpsc::channel();
     let (release, released) = std::sync::mpsc::channel();
@@ -367,7 +367,7 @@ fn waiting_queries_hold_their_connections_charge_until_answered() {
         release: released.into(),
     };
     let pool = WorkerPool::new(Arc::new(resolver), 1, None).unwrap();
-    let connection = budget.used_bytes();
+    let connection = budget.used();
     let mut charged = 0;
     let entry = table.conns.get_mut(&SERVER_KEY).unwrap();
     let ConnState::Open(conn) = &mut entry.state else {
@@ -391,14 +391,14 @@ fn waiting_queries_hold_their_connections_charge_until_answered() {
     }
     assert_eq!(entry.inflight, 512);
     assert_eq!(
-        budget.used_bytes(),
+        budget.used(),
         connection + charged,
         "기다리는 질의의 바이트가 연결에 청구되어야 합니다"
     );
 
     table.clear();
     assert_eq!(
-        budget.used_bytes(),
+        budget.used(),
         connection + charged,
         "연결이 없어져도 기다리는 질의가 쥔 몫은 남아야 합니다"
     );
@@ -412,7 +412,7 @@ fn waiting_queries_hold_their_connections_charge_until_answered() {
     assert_eq!(done.len(), 512, "기다린 질의마다 답이 나와야 합니다");
     drop(done);
     assert_eq!(
-        budget.used_bytes(),
+        budget.used(),
         0,
         "답이 모두 돌아온 뒤에도 연결의 몫이 남았습니다"
     );
@@ -425,7 +425,7 @@ fn a_query_past_its_share_of_a_full_budget_closes_the_connection() {
     let peer: SocketAddr = "127.0.0.1:9".parse().unwrap();
     let (mut client, server) = handshaked_pair(b"doq");
     let base = crate::transport::quic_memory::QUIC_CONNECTION_BASE_CHARGE;
-    let budget = Arc::new(QuicMemoryBudget::new(base));
+    let budget = Arc::new(Budget::new(base));
     let mut table = conn_table::<Probe>(server, peer, budget.clone(), 0);
     let pool = WorkerPool::new(Arc::new(Idle(false)), 1, None).unwrap();
     let entry = table.conns.get_mut(&SERVER_KEY).unwrap();
@@ -446,7 +446,7 @@ fn a_query_past_its_share_of_a_full_budget_closes_the_connection() {
         "몫을 넘는 질의를 받았습니다"
     );
     assert_eq!(entry.inflight, 0);
-    assert_eq!(budget.used_bytes(), base);
+    assert_eq!(budget.used(), base);
     assert_eq!(
         delivered_close(conn, &mut client),
         Some((onetdns_quic::doq::EXCESSIVE_LOAD, None))
@@ -517,7 +517,7 @@ fn closed_connection_stays_until_its_closing_period_ends() {
     Doq::abandon(&mut server, Abandon::Internal);
     let socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     let client_socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
-    let budget = Arc::new(QuicMemoryBudget::default());
+    let budget = crate::transport::quic_memory::budget();
     let mut table = conn_table::<Doq>(
         server,
         client_socket.local_addr().unwrap(),
@@ -535,11 +535,11 @@ fn closed_connection_stays_until_its_closing_period_ends() {
         "닫힌 연결의 키와 버퍼를 closing 기간에도 쥐고 있습니다"
     );
     assert!(
-        budget.used_bytes()
+        budget.used()
             <= crate::transport::quic_memory::QUIC_CONNECTION_BASE_CHARGE
                 + onetdns_quic::MAX_RECV_UDP_PAYLOAD as usize,
         "closing 기간의 연결이 종료 데이터그램보다 많은 몫을 쥐고 있습니다: {}",
-        budget.used_bytes()
+        budget.used()
     );
 
     table.drive_timeouts(&socket, 60_000);
@@ -547,7 +547,7 @@ fn closed_connection_stays_until_its_closing_period_ends() {
         table.conns.is_empty(),
         "closing 기간이 끝난 연결이 남았습니다"
     );
-    assert_eq!(budget.used_bytes(), 0, "버린 연결의 메모리 몫이 남았습니다");
+    assert_eq!(budget.used(), 0, "버린 연결의 메모리 몫이 남았습니다");
 }
 
 #[test]
@@ -559,7 +559,7 @@ fn late_answer_to_a_closed_connection_keeps_its_closing_period() {
     let mut table = conn_table::<Probe>(
         server,
         client_socket.local_addr().unwrap(),
-        Arc::new(QuicMemoryBudget::default()),
+        crate::transport::quic_memory::budget(),
         1,
     );
     let mut answer = Message::query(0, Name::from_str("late.test").unwrap(), RecordType::A);
@@ -589,7 +589,7 @@ fn late_packet_to_a_closing_connection_gets_the_close_again() {
     let peer = client_socket.local_addr().unwrap();
     let mut listener = listener_with(
         Probe::default(),
-        conn_table(server, peer, Arc::new(QuicMemoryBudget::default()), 0),
+        conn_table(server, peer, crate::transport::quic_memory::budget(), 0),
     );
     let query = Message::query(0, Name::from_str("late.test").unwrap(), RecordType::A)
         .try_encode()
@@ -705,7 +705,7 @@ fn memory_budget_overrun_keeps_only_the_closing_period() {
     let (mut client, server) = handshaked_pair(b"doq");
     let client_socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     let peer = client_socket.local_addr().unwrap();
-    let budget = Arc::new(QuicMemoryBudget::new(
+    let budget = Arc::new(Budget::new(
         crate::transport::quic_memory::QUIC_CONNECTION_BASE_CHARGE,
     ));
     let mut listener = listener_with(
@@ -747,7 +747,7 @@ fn memory_budget_overrun_keeps_only_the_closing_period() {
         listener.table.conns.is_empty(),
         "closing 기간이 끝난 연결이 남았습니다"
     );
-    assert_eq!(budget.used_bytes(), 0, "버린 연결의 메모리 몫이 남았습니다");
+    assert_eq!(budget.used(), 0, "버린 연결의 메모리 몫이 남았습니다");
 }
 
 #[test]
@@ -757,7 +757,7 @@ fn a_full_budget_spares_a_connection_within_its_share() {
     let client_socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     let peer = client_socket.local_addr().unwrap();
     let base = crate::transport::quic_memory::QUIC_CONNECTION_BASE_CHARGE;
-    let budget = Arc::new(QuicMemoryBudget::new(base * 8));
+    let budget = Arc::new(Budget::new(base * 8));
     let mut listener = listener_with(
         Probe::default(),
         conn_table(server, peer, budget.clone(), 0),
@@ -771,7 +771,7 @@ fn a_full_budget_spares_a_connection_within_its_share() {
         "몫 안에서 자란 연결을 닫았습니다"
     );
     assert!(
-        budget.used_bytes() > budget.limit_bytes(),
+        budget.used() > budget.limit(),
         "연결이 자라지 않아 예산을 넘기지 않았습니다"
     );
     assert!(
@@ -810,7 +810,7 @@ fn dropped_peer_gets_no_datagram_and_loses_its_connection() {
     let (mut client, server) = handshaked_pair(b"doq");
     let mut listener = listener_with(
         Probe::default(),
-        conn_table(server, peer, Arc::new(QuicMemoryBudget::default()), 0),
+        conn_table(server, peer, crate::transport::quic_memory::budget(), 0),
     );
     listener.drops = Box::new(|source| source.is_loopback());
     let query = Message::query(0, Name::from_str("drop.test").unwrap(), RecordType::A)
@@ -866,7 +866,7 @@ fn an_initial_below_the_minimum_gets_no_retry() {
 /// A connection idle for IDLE_TIMEOUT goes with its memory share; one idle for just under it
 /// stays.
 fn idle_sweep_drops_stale_connections_with_all_their_state() {
-    let budget = Arc::new(QuicMemoryBudget::default());
+    let budget = crate::transport::quic_memory::budget();
     let stale_peer: SocketAddr = "192.0.2.1:4433".parse().unwrap();
     let recent_peer: SocketAddr = "192.0.2.2:4433".parse().unwrap();
     let now = Instant::now();
@@ -895,7 +895,7 @@ fn idle_sweep_drops_stale_connections_with_all_their_state() {
         "오래 쉰 연결만 버려야 합니다"
     );
     assert_eq!(
-        budget.used_bytes(),
+        budget.used(),
         crate::transport::quic_memory::QUIC_CONNECTION_BASE_CHARGE,
         "버린 연결의 메모리 몫이 남았습니다"
     );
@@ -908,12 +908,12 @@ fn quiet_peer_with_unfinished_streams_is_dropped_at_the_idle_deadline() {
     let (mut client, server) = handshaked_pair(b"doq");
     let client_socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     let peer = client_socket.local_addr().unwrap();
-    let budget = Arc::new(QuicMemoryBudget::default());
+    let budget = crate::transport::quic_memory::budget();
     let mut listener = listener_with(
         Probe::default(),
         conn_table(server, peer, budget.clone(), 0),
     );
-    let before = budget.used_bytes();
+    let before = budget.used();
 
     // The length prefix asks for far more than follows.
     let unfinished = [0xff; 32];
@@ -925,7 +925,7 @@ fn quiet_peer_with_unfinished_streams_is_dropped_at_the_idle_deadline() {
         listener.on_datagram(&datagram, peer, &mut None);
     }
     assert!(
-        budget.used_bytes() >= before + streams as usize * unfinished.len(),
+        budget.used() >= before + streams as usize * unfinished.len(),
         "대조군이 무효입니다. 끝나지 않은 요청이 메모리 몫에 잡히지 않았습니다"
     );
 
@@ -934,5 +934,5 @@ fn quiet_peer_with_unfinished_streams_is_dropped_at_the_idle_deadline() {
         listener.table.conns.is_empty(),
         "쉬는 시간이 지난 연결이 남았습니다"
     );
-    assert_eq!(budget.used_bytes(), 0, "버린 연결의 메모리 몫이 남았습니다");
+    assert_eq!(budget.used(), 0, "버린 연결의 메모리 몫이 남았습니다");
 }

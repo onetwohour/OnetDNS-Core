@@ -2,13 +2,17 @@ use std::net::{IpAddr, Ipv6Addr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
-/// Client connections open at once over every TCP transport of a process. Each holds a descriptor,
-/// so by default they may take half the descriptor limit and leave the rest to upstream sockets,
-/// listeners and files.
+use crate::memory::{Budget, Holder, Share};
+
+/// Client connections open at once over every TCP transport of a process, and the memory those
+/// without a thread hold of their first frame. Each connection holds a descriptor, so by default
+/// they may take half the descriptor limit and leave the rest to upstream sockets, listeners and
+/// files.
 #[derive(Debug)]
 pub struct ConnectionLimiter {
     max: usize,
     open: AtomicUsize,
+    first_frames: Arc<Budget>,
 }
 
 /// A taken slot, returned on drop however the connection ends.
@@ -31,7 +35,13 @@ impl ConnectionLimiter {
         Self {
             max,
             open: AtomicUsize::new(0),
+            first_frames: Arc::new(Budget::new(Holder::FirstFrames.bytes())),
         }
+    }
+
+    /// A share of the memory connections may hold of their first frame before a thread takes them.
+    pub fn first_frame_share(&self) -> Share {
+        Share::new(self.first_frames.clone())
     }
 
     /// `None` at the limit; the caller closes the connection.

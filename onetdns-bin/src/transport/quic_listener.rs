@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use onetdns_core::memory::Budget;
 use onetdns_core::tcp::DRAIN_LIMIT;
 use onetdns_core::udp::RecvWait;
 use onetdns_quic::params::TransportParams;
@@ -20,7 +21,7 @@ use onetdns_quic::{packet, ClosePeriod, Connection, H3Connection, QuicDiagnostic
 use onetdns_tls::ServerConfig;
 
 use super::observe;
-use super::quic_memory::{QueryCharge, QuicMemoryBudget, QuicMemoryLease, QuicRunControl};
+use super::quic_memory::{QueryCharge, QuicMemoryLease, QuicRunControl};
 use super::qworker::{self, QueryDone, QueryJob, WorkerPool};
 use crate::native::NativeServer;
 use table::{ConnEntry, ConnState, ConnTable};
@@ -269,7 +270,7 @@ impl Drop for QuicListener {
 /// What the process gives each of its QUIC listeners alike.
 pub(crate) struct QuicCommon {
     /// One budget for all of them, so their count does not multiply it.
-    pub(crate) memory: Arc<QuicMemoryBudget>,
+    pub(crate) memory: Arc<Budget>,
     pub(crate) reset_key: ResetKey,
     /// Workers in each listener's pool.
     pub(crate) workers: usize,
@@ -668,8 +669,8 @@ impl<S: QuicService> Listener<S> {
                 Some(peer),
                 format!(
                     "Total QUIC connection memory budget is full: {} / {} bytes",
-                    self.control.memory_budget().used_bytes(),
-                    self.control.memory_budget().limit_bytes()
+                    self.control.memory_budget().used(),
+                    self.control.memory_budget().limit()
                 ),
             );
             return false;

@@ -629,7 +629,7 @@ mod tests {
         };
         let serving = thread::spawn(move || {
             serve_conn(
-                PrefixedTcp::new(server, Vec::new()),
+                PrefixedTcp::new(server, Vec::new(), None),
                 &tls,
                 &handler,
                 &signals,
@@ -780,7 +780,10 @@ mod tests {
             .unwrap();
 
         let started = Instant::now();
-        send_close_notify_without_waiting(&mut conn, &mut PrefixedTcp::new(socket, Vec::new()));
+        send_close_notify_without_waiting(
+            &mut conn,
+            &mut PrefixedTcp::new(socket, Vec::new(), None),
+        );
         assert!(
             started.elapsed() < Duration::from_secs(1),
             "송신 버퍼가 찬 연결에서 close_notify 를 기다렸습니다"

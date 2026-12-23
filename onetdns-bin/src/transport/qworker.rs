@@ -435,10 +435,11 @@ pub(crate) fn base_workers(configured: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::transport::quic_memory::{QuicMemoryBudget, QuicMemoryLease};
+    use crate::transport::quic_memory::{self, QuicMemoryLease};
+    use onetdns_core::memory::Budget;
 
     fn job(id: u8) -> QueryJob {
-        let budget = Arc::new(QuicMemoryBudget::default());
+        let budget = quic_memory::budget();
         QueryJob {
             conn_key: [id; 8],
             epoch: 1,
@@ -591,7 +592,7 @@ mod tests {
             })
         });
         let pool = WorkerPool::new(resolve, 1, None).unwrap();
-        let budget = Arc::new(QuicMemoryBudget::new(base + 4096));
+        let budget = Arc::new(Budget::new(base + 4096));
         let lease = QuicMemoryLease::try_new(budget.clone()).unwrap();
         for (len, answered) in [(1024, true), (8192, false)] {
             pool.submit(QueryJob {
@@ -606,7 +607,7 @@ mod tests {
                 "{len} 바이트 답을 연결의 몫에 맞게 다루지 않았다"
             );
         }
-        assert_eq!(budget.used_bytes(), base, "답의 몫이 돌아오지 않았다");
+        assert_eq!(budget.used(), base, "답의 몫이 돌아오지 않았다");
         pool.shutdown_by(Instant::now() + std::time::Duration::from_secs(5));
     }
 

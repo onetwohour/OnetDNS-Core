@@ -641,7 +641,7 @@ mod tests {
         let (server, _) = listener.accept().unwrap();
         let signals = crate::transport::connection_limit::ConnectionSignals::default();
         let mut server = signals.watch(DeadlineTcp::new(
-            PrefixedTcp::new(server, Vec::new()),
+            PrefixedTcp::new(server, Vec::new(), None),
             std::time::Instant::now() + IO_TIMEOUT,
         ));
         let worker = std::thread::spawn(move || {

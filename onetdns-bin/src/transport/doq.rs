@@ -213,7 +213,7 @@ mod tests {
 
     fn common() -> QuicCommon {
         QuicCommon {
-            memory: Arc::new(crate::transport::quic_memory::QuicMemoryBudget::default()),
+            memory: crate::transport::quic_memory::budget(),
             reset_key: onetdns_quic::reset::ResetKey::generate(),
             workers: 2,
         }

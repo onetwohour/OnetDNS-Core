@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 pub(crate) use onetdns_core::admission::{ConnectionGuard, ConnectionLimiter};
 use onetdns_core::listen::{accept_may_continue, ACCEPT_RETRY, LISTEN_BACKLOG};
+use onetdns_core::memory::Share;
 use onetdns_core::poll::{AsSocket, Bell, Interest, PacedPoll};
 use onetdns_core::tcp::{DeadlineTcp, DRAIN_IDLE, DRAIN_LIMIT};
 use onetdns_core::MutexExt;
@@ -44,8 +45,10 @@ pub(crate) enum AdmissionState {
 /// Replays the bytes admission already read, then reads the socket.
 pub(crate) struct PrefixedTcp {
     stream: TcpStream,
-    prefix: Box<[u8]>,
+    prefix: Vec<u8>,
     offset: usize,
+    /// What `prefix` holds of the memory for first frames, let go with it once it is replayed.
+    share: Option<Share>,
 }
 
 /// A connection collecting its first encrypted frame without a thread.
@@ -53,6 +56,8 @@ pub(crate) struct PendingEncryptedConnection {
     stream: TcpStream,
     peer: SocketAddr,
     prefix: Vec<u8>,
+    /// What `prefix` holds of the memory every waiting connection shares.
+    share: Share,
     /// Held while pending, so waiting connections count against the limits too.
     guard: ConnectionGuard,
     frame: FirstFrame,
@@ -61,11 +66,12 @@ pub(crate) struct PendingEncryptedConnection {
 }
 
 impl PrefixedTcp {
-    pub(crate) fn new(stream: TcpStream, prefix: Vec<u8>) -> Self {
+    pub(crate) fn new(stream: TcpStream, prefix: Vec<u8>, share: Option<Share>) -> Self {
         Self {
             stream,
-            prefix: prefix.into_boxed_slice(),
+            prefix,
             offset: 0,
+            share,
         }
     }
 
@@ -82,9 +88,9 @@ impl PrefixedTcp {
     }
 
     /// The socket and the admission bytes not yet replayed.
-    pub(crate) fn into_parts(self) -> (TcpStream, Vec<u8>) {
-        let unread = self.prefix[self.offset..].to_vec();
-        (self.stream, unread)
+    pub(crate) fn into_parts(mut self) -> (TcpStream, Vec<u8>) {
+        self.prefix.drain(..self.offset);
+        (self.stream, self.prefix)
     }
 }
 
@@ -99,8 +105,9 @@ impl onetdns_core::tcp::SocketTimeouts for PrefixedTcp {
 }
 
 /// Reads the pending connections `readable` picks by index and hands the complete ones to
-/// `ready`; `failed` sees rejections, deadlines and socket errors. It goes from the back, so a
-/// `swap_remove` moves only a connection already handled.
+/// `ready`; `failed` sees rejections, deadlines, socket errors, and connections the memory for
+/// first frames lets go. It goes from the back, so a `swap_remove` moves only a connection already
+/// handled.
 pub(crate) fn poll_pending_encrypted_connections<F, E>(
     pending: &mut Vec<PendingEncryptedConnection>,
     readable: impl Fn(usize) -> bool,
@@ -114,6 +121,8 @@ pub(crate) fn poll_pending_encrypted_connections<F, E>(
     for index in (0..pending.len()).rev() {
         let state = if now >= pending[index].deadline {
             Err(io::ErrorKind::TimedOut.into())
+        } else if !pending[index].share.fits() {
+            Err(first_frames_overspent())
         } else if readable(index) {
             pending[index].read_available()
         } else {
@@ -149,28 +158,16 @@ impl PendingEncryptedConnection {
         let Some(guard) = limiter.try_acquire() else {
             return Ok(None);
         };
-        Self::new(stream, peer, guard, protocol).map(Some)
-    }
-
-    pub(crate) fn new(
-        stream: TcpStream,
-        peer: SocketAddr,
-        guard: ConnectionGuard,
-        protocol: AdmissionProtocol,
-    ) -> io::Result<Self> {
-        Self::with_deadline(
-            stream,
-            peer,
-            guard,
-            protocol,
-            Instant::now() + ENCRYPTED_PREFIX_TIMEOUT,
-        )
+        let deadline = Instant::now() + ENCRYPTED_PREFIX_TIMEOUT;
+        let share = limiter.first_frame_share();
+        Self::with_deadline(stream, peer, guard, share, protocol, deadline).map(Some)
     }
 
     fn with_deadline(
         stream: TcpStream,
         peer: SocketAddr,
         guard: ConnectionGuard,
+        share: Share,
         protocol: AdmissionProtocol,
         deadline: Instant,
     ) -> io::Result<Self> {
@@ -182,6 +179,7 @@ impl PendingEncryptedConnection {
             stream,
             peer,
             prefix: Vec::new(),
+            share,
             guard,
             frame: FirstFrame::new(protocol),
             accepted: Instant::now(),
@@ -223,9 +221,7 @@ impl PendingEncryptedConnection {
             match self.stream.read(&mut scratch[..read_limit]) {
                 Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
                 Ok(read) => {
-                    self.prefix
-                        .try_reserve_exact(read)
-                        .map_err(|_| io::ErrorKind::OutOfMemory)?;
+                    self.make_room(read)?;
                     self.prefix.extend_from_slice(&scratch[..read]);
                     if self.frame.state(&self.prefix)? == AdmissionState::Ready {
                         return Ok(AdmissionState::Ready);
@@ -240,14 +236,40 @@ impl PendingEncryptedConnection {
         }
     }
 
+    /// Makes room for `more` bytes of the frame and charges it to the connection's share. The
+    /// buffer doubles, so a peer sending a byte at a time does not cost a copy of the frame per
+    /// byte.
+    fn make_room(&mut self, more: usize) -> io::Result<()> {
+        let needed = self.prefix.len() + more;
+        if needed <= self.prefix.capacity() {
+            return Ok(());
+        }
+        let target = (self.prefix.capacity() * 2).clamp(needed, self.frame.limit());
+        if !self.share.resize(self.share.held(), target) {
+            return Err(first_frames_overspent());
+        }
+        self.prefix
+            .try_reserve_exact(target - self.prefix.len())
+            .map_err(|_| io::ErrorKind::OutOfMemory.into())
+    }
+
     pub(crate) fn into_ready(self) -> io::Result<(PrefixedTcp, SocketAddr, ConnectionGuard)> {
         self.stream.set_nonblocking(false)?;
         Ok((
-            PrefixedTcp::new(self.stream, self.prefix),
+            PrefixedTcp::new(self.stream, self.prefix, Some(self.share)),
             self.peer,
             self.guard,
         ))
     }
+}
+
+/// For a waiting connection that keeps more than its part, or would need to, when the first frames
+/// of all of them hold all the memory they may.
+fn first_frames_overspent() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::OutOfMemory,
+        "First frames of waiting connections hold all the memory they may",
+    )
 }
 
 impl Read for PrefixedTcp {
@@ -257,6 +279,11 @@ impl Read for PrefixedTcp {
             let count = available.len().min(output.len());
             output[..count].copy_from_slice(&available[..count]);
             self.offset += count;
+            if self.offset == self.prefix.len() {
+                self.prefix = Vec::new();
+                self.offset = 0;
+                self.share = None;
+            }
             return Ok(count);
         }
         self.stream.read(output)
@@ -974,7 +1001,7 @@ mod tests {
         let (server, _) = listener.accept().unwrap();
         client.write_all(b"tail").unwrap();
 
-        let mut stream = PrefixedTcp::new(server, b"prefix-".to_vec());
+        let mut stream = PrefixedTcp::new(server, b"prefix-".to_vec(), None);
         let mut bytes = [0u8; 11];
         stream.read_exact(&mut bytes).unwrap();
         assert_eq!(&bytes, b"prefix-tail");
@@ -990,9 +1017,10 @@ mod tests {
             "대조군: 받은 소켓은 Nagle 이 켜져 있습니다"
         );
         let limiter = ConnectionLimiter::new(1);
-        let guard = limiter.try_acquire().unwrap();
         let pending =
-            PendingEncryptedConnection::new(server, peer, guard, AdmissionProtocol::Tls).unwrap();
+            PendingEncryptedConnection::admit(server, peer, &limiter, AdmissionProtocol::Tls)
+                .unwrap()
+                .unwrap();
         assert!(pending.stream.nodelay().unwrap());
     }
 
@@ -1004,9 +1032,9 @@ mod tests {
         let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (server, peer) = listener.accept().unwrap();
         let limiter = ConnectionLimiter::new(1);
-        let guard = limiter.try_acquire().unwrap();
         let mut pending =
-            PendingEncryptedConnection::new(server, peer, guard, AdmissionProtocol::Dnscrypt)
+            PendingEncryptedConnection::admit(server, peer, &limiter, AdmissionProtocol::Dnscrypt)
+                .unwrap()
                 .unwrap();
 
         client.write_all(&[0, 3, 1, 2]).unwrap();
@@ -1032,11 +1060,11 @@ mod tests {
         let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (server, peer) = listener.accept().unwrap();
         let limiter = ConnectionLimiter::new(1);
-        let guard = limiter.try_acquire().unwrap();
         let mut pending = vec![PendingEncryptedConnection::with_deadline(
             server,
             peer,
-            guard,
+            limiter.try_acquire().unwrap(),
+            limiter.first_frame_share(),
             AdmissionProtocol::Tls,
             Instant::now(),
         )
@@ -1068,11 +1096,11 @@ mod tests {
         let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (server, peer) = listener.accept().unwrap();
         let limiter = ConnectionLimiter::new(1);
-        let guard = limiter.try_acquire().unwrap();
         let connection = PendingEncryptedConnection::with_deadline(
             server,
             peer,
-            guard,
+            limiter.try_acquire().unwrap(),
+            limiter.first_frame_share(),
             protocol,
             Instant::now() + deadline,
         )
@@ -1144,6 +1172,131 @@ mod tests {
 
         let silent = failed_admission(AdmissionProtocol::Tls, Duration::from_millis(100), |_| {});
         assert_eq!(silent.kind(), io::ErrorKind::TimedOut);
+    }
+
+    /// Polls until `done`, keeping who failed and why.
+    fn poll_until(
+        pending: &mut Vec<PendingEncryptedConnection>,
+        failed: &mut Vec<(SocketAddr, io::Error)>,
+        done: impl Fn(&[PendingEncryptedConnection], &[(SocketAddr, io::Error)]) -> bool,
+    ) {
+        let give_up = Instant::now() + Duration::from_secs(5);
+        while !done(pending, failed) {
+            assert!(
+                Instant::now() < give_up,
+                "기다리는 연결이 기대한 상태에 이르지 않았습니다"
+            );
+            thread::sleep(Duration::from_millis(5));
+            poll_pending_encrypted_connections(
+                pending,
+                |_| true,
+                |_, _, _| panic!("받아들이면 안 되는 연결을 받아들였습니다"),
+                |peer, error| failed.push((peer, error)),
+            );
+        }
+    }
+
+    #[test]
+    /// A frame arriving a byte at a time moves to a larger buffer a logarithmic number of times,
+    /// not once a byte, and the share holds what the buffer holds.
+    fn a_first_frame_buffer_grows_by_doubling() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, peer) = listener.accept().unwrap();
+        let limiter = ConnectionLimiter::new(1);
+        let mut pending =
+            PendingEncryptedConnection::admit(server, peer, &limiter, AdmissionProtocol::Tls)
+                .unwrap()
+                .unwrap();
+        let mut moves = 0;
+        while pending.prefix.len() < MAX_CLIENT_HELLO_PREFIX {
+            let capacity = pending.prefix.capacity();
+            pending.make_room(1).unwrap();
+            pending.prefix.push(0);
+            moves += usize::from(pending.prefix.capacity() != capacity);
+        }
+        assert!(
+            moves <= MAX_CLIENT_HELLO_PREFIX.ilog2() as usize + 1,
+            "버퍼를 {moves}번 옮겼습니다"
+        );
+        assert_eq!(pending.share.held(), pending.prefix.capacity());
+    }
+
+    #[test]
+    /// A waiting connection keeps its part of the memory for first frames however full that is,
+    /// and one keeping more is let go while it is overspent. A frame's memory comes back once the
+    /// frame is replayed.
+    fn waiting_connections_share_the_memory_for_first_frames() {
+        // The largest DNSCrypt frame fits with room to spare, so growing to it needs no room past
+        // the limit.
+        let budget = Arc::new(onetdns_core::memory::Budget::new(MAX_TCP_QUERY + 2 + 1000));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let limiter = ConnectionLimiter::new(2);
+        let open = || {
+            let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (server, peer) = listener.accept().unwrap();
+            let pending = PendingEncryptedConnection::with_deadline(
+                server,
+                peer,
+                limiter.try_acquire().unwrap(),
+                Share::new(budget.clone()),
+                AdmissionProtocol::Dnscrypt,
+                Instant::now() + Duration::from_secs(30),
+            )
+            .unwrap();
+            (client, pending)
+        };
+        let (mut large, large_pending) = open();
+        let (mut small, small_pending) = open();
+        let large_peer = large_pending.peer();
+        let mut pending = vec![large_pending, small_pending];
+        let mut failed = Vec::new();
+
+        // Claims the largest frame and holds back its last bytes, keeping more than half.
+        large.write_all(&[0x20, 0x00]).unwrap();
+        large.write_all(&[0; 8000]).unwrap();
+        poll_until(&mut pending, &mut failed, |pending, _| {
+            pending.iter().any(|waiting| waiting.prefix.len() == 8002)
+        });
+        assert!(failed.is_empty(), "남은 자리에서 자라는 연결을 놓았습니다");
+
+        // Within its half, but past the room the large one left.
+        small.write_all(&[0x0f, 0x9e]).unwrap();
+        small.write_all(&[0; 1998]).unwrap();
+        poll_until(&mut pending, &mut failed, |_, failed| !failed.is_empty());
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].0, large_peer, "몫 안에 있는 연결을 놓았습니다");
+        assert_eq!(failed[0].1.kind(), io::ErrorKind::OutOfMemory);
+        assert!(budget.used() <= budget.limit());
+
+        small.write_all(&[0; 2000]).unwrap();
+        let mut admitted = None;
+        let give_up = Instant::now() + Duration::from_secs(5);
+        while admitted.is_none() {
+            assert!(
+                Instant::now() < give_up,
+                "완성된 프레임을 넘기지 않았습니다"
+            );
+            thread::sleep(Duration::from_millis(5));
+            poll_pending_encrypted_connections(
+                &mut pending,
+                |_| true,
+                |stream, _, guard| admitted = Some((stream, guard)),
+                |_, error| panic!("몫 안에 있는 연결을 놓았습니다: {error}"),
+            );
+        }
+        let (mut stream, _guard) = admitted.unwrap();
+        assert!(
+            budget.used() > 0,
+            "대조군이 무효입니다. 넘긴 프레임이 몫을 쥐지 않았습니다"
+        );
+        let mut frame = [0u8; 4000];
+        stream.read_exact(&mut frame).unwrap();
+        assert_eq!(
+            budget.used(),
+            0,
+            "다시 읽은 프레임의 메모리를 돌려주지 않았습니다"
+        );
     }
 
     #[test]

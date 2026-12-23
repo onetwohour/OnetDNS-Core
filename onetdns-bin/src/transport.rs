@@ -457,7 +457,6 @@ pub(crate) fn tls_configs_from(
 ///
 /// New listeners all open before the old ones close; the other way around would leave a gap with
 /// nobody receiving. On Linux, SO_REUSEPORT lets the same address be opened twice.
-#[derive(Default)]
 pub(crate) struct ListenerSet {
     plain: Mutex<Vec<(String, onetdns_runtime::Server)>>,
     dot: Mutex<Vec<(String, EncryptedTcpListener)>>,
@@ -465,7 +464,7 @@ pub(crate) struct ListenerSet {
     doq: Mutex<Vec<(String, quic_listener::QuicListener)>>,
     doh3: Mutex<Vec<(String, quic_listener::QuicListener)>>,
     /// Shared by DoQ and DoH3 connections on every address.
-    quic_memory: Arc<quic_memory::QuicMemoryBudget>,
+    quic_memory: Arc<onetdns_core::memory::Budget>,
     /// Admission shared by Do53 TCP, DoH, DoT, and DNSCrypt TCP connections on every address.
     tcp_connections: Arc<connection_limit::ConnectionLimiter>,
     dnscrypt: Mutex<Vec<dnscrypt::Listener>>,
@@ -473,6 +472,23 @@ pub(crate) struct ListenerSet {
     inherited: Mutex<SocketPool>,
     /// The management server, for the DoH listener on the shared address.
     dashboard: doh::DashboardSlot,
+}
+
+impl Default for ListenerSet {
+    fn default() -> Self {
+        Self {
+            plain: Mutex::default(),
+            dot: Mutex::default(),
+            doh: Mutex::default(),
+            doq: Mutex::default(),
+            doh3: Mutex::default(),
+            quic_memory: quic_memory::budget(),
+            tcp_connections: Arc::default(),
+            dnscrypt: Mutex::default(),
+            inherited: Mutex::default(),
+            dashboard: doh::DashboardSlot::default(),
+        }
+    }
 }
 
 /// Listeners that no longer read their sockets. Dropping them waits until the connections they
