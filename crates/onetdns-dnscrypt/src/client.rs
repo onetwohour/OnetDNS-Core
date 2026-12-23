@@ -281,12 +281,10 @@ mod tests {
             &provider,
             &packet,
             "127.0.0.1:5353".parse().unwrap(),
-            true,
-            &|received: Vec<u8>, _src, _budget| {
+            &crate::server::tests::Answering::new(|received: &[u8]| {
                 assert_eq!(received, query);
                 Some(answer.to_vec())
-            },
-            &|_src| true,
+            }),
         )
         .unwrap();
         assert_eq!(session.open(&reply, &nonce).as_deref(), Some(answer));

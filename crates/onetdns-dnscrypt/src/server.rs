@@ -1,9 +1,13 @@
+use std::convert::Infallible;
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Sender;
 use std::sync::Arc;
 use std::time::Duration;
 
 use onetdns_core::udp::{shared_read_timeout, wake_readers};
+use onetdns_core::workers::Pool;
+use zeroize::Zeroizing;
 
 use crate::relay::{self, Relay};
 use crate::{
@@ -35,21 +39,75 @@ const TCP_RESPONSE_BUDGET: usize = u16::MAX as usize - RESPONSE_OVERHEAD - PAD_B
 /// let the sender choose how much memory we allocate.
 pub const MAX_TCP_QUERY: usize = 8192;
 
+/// The DNS server behind a listener. It sees plain DNS messages, never their envelopes, and answers
+/// within `budget` bytes.
+pub trait Handler {
+    /// Answers what needs no upstream, on the thread that read the query.
+    fn local(&self, query: &[u8], src: SocketAddr, budget: usize) -> Local;
+
+    /// Answers anything, waiting on upstreams if it must.
+    fn resolve(&self, query: &[u8], src: SocketAddr, budget: usize) -> Option<Vec<u8>>;
+
+    /// Whether `src` may have what bypasses the pipeline: a certificate, which anyone can ask for
+    /// without encryption, and a relayed answer. Without this check both would be amplification
+    /// paths past access control and rate limiting.
+    fn allowed(&self, src: SocketAddr) -> bool;
+
+    /// Asked first about every UDP packet: a source dropped by address gets nothing whatever the
+    /// packet holds, so it must not cost a key exchange.
+    fn drops(&self, src: SocketAddr) -> bool;
+}
+
+/// What `Handler::local` made of a query.
+pub enum Local {
+    Answer(Vec<u8>),
+    /// Nothing goes back.
+    Drop,
+    /// It waits on upstreams, so `Handler::resolve` answers it.
+    Resolve,
+}
+
+/// A query out of its envelope, with the key and nonce that seal its answer.
+struct Query {
+    message: Vec<u8>,
+    src: SocketAddr,
+    budget: usize,
+    key: Zeroizing<[u8; 32]>,
+    nonce: [u8; CLIENT_NONCE_LEN],
+}
+
+impl Query {
+    /// None when the answer is over the budget.
+    fn seal(&self, answer: &[u8]) -> Option<Vec<u8>> {
+        if answer.len() > self.budget {
+            onetdns_core::debug!(event = "dnscrypt.response_over_budget", client = %self.src, len = answer.len(), budget = self.budget, "Response exceeds the size budget; not sent");
+            return None;
+        }
+        let (nonce, ct) = encrypt_response(&self.key, &self.nonce, answer);
+        let mut out = Vec::with_capacity(RESOLVER_MAGIC.len() + nonce.len() + ct.len());
+        out.extend_from_slice(&RESOLVER_MAGIC);
+        out.extend_from_slice(&nonce);
+        out.extend_from_slice(&ct);
+        Some(out)
+    }
+}
+
+enum Packet {
+    Query(Query),
+    /// The answer to a certificate lookup.
+    Certificate(Vec<u8>),
+}
+
 /// Shared by UDP and TCP. The first 8 bytes tell an encrypted query (client magic) from a possible
-/// certificate lookup; anything else gets no answer. Over UDP the answer is cut to fit the query
-/// length. The returned payload has no TCP length prefix.
-pub fn respond<H, A>(
+/// certificate lookup; anything else gets nothing. Over UDP the budget keeps the answer within the
+/// query length.
+fn open<H: Handler>(
     provider: &Provider,
     packet: &[u8],
     src: SocketAddr,
     over_udp: bool,
     handler: &H,
-    allowed: &A,
-) -> Option<Vec<u8>>
-where
-    H: Fn(Vec<u8>, SocketAddr, usize) -> Option<Vec<u8>>,
-    A: Fn(SocketAddr) -> bool,
-{
+) -> Option<Packet> {
     if packet.len() >= CLIENT_MAGIC_LEN && packet[..CLIENT_MAGIC_LEN] == provider.client_magic {
         if packet.len() < HEADER_LEN + AEAD_TAG_LEN {
             return None;
@@ -64,42 +122,49 @@ where
         if budget == 0 {
             return None;
         }
-        let mut client_pk = [0u8; 32];
+        let mut client_pk = [0u8; PUBKEY_LEN];
         client_pk.copy_from_slice(&packet[CLIENT_MAGIC_LEN..CLIENT_MAGIC_LEN + PUBKEY_LEN]);
-        let mut client_nonce = [0u8; 12];
-        client_nonce.copy_from_slice(&packet[CLIENT_MAGIC_LEN + PUBKEY_LEN..HEADER_LEN]);
+        let mut nonce = [0u8; CLIENT_NONCE_LEN];
+        nonce.copy_from_slice(&packet[CLIENT_MAGIC_LEN + PUBKEY_LEN..HEADER_LEN]);
 
         let key = provider.shared_key(&client_pk);
-        let dns_query = match decrypt_query(&key, &client_nonce, &packet[HEADER_LEN..]) {
-            Some(query) => query,
-            None => {
-                onetdns_core::trace!(%src, "Could not decrypt DNSCrypt request");
-                return None;
-            }
-        };
-
-        let dns_response = handler(dns_query, src, budget)?;
-        if dns_response.len() > budget {
-            onetdns_core::debug!(event = "dnscrypt.response_over_budget", client = %src, len = dns_response.len(), budget = budget, "Response exceeds the size budget; not sent");
+        let Some(message) = decrypt_query(&key, &nonce, &packet[HEADER_LEN..]) else {
+            onetdns_core::trace!(%src, "Could not decrypt DNSCrypt request");
             return None;
-        }
-        let (nonce, ct) = encrypt_response(&key, &client_nonce, &dns_response);
-        let mut out = Vec::with_capacity(RESOLVER_MAGIC.len() + nonce.len() + ct.len());
-        out.extend_from_slice(&RESOLVER_MAGIC);
-        out.extend_from_slice(&nonce);
-        out.extend_from_slice(&ct);
-        Some(out)
-    } else if allowed(src) {
-        provider.cert_txt_response(packet)
+        };
+        Some(Packet::Query(Query {
+            message,
+            src,
+            budget,
+            key,
+            nonce,
+        }))
+    } else if handler.allowed(src) {
+        provider.cert_txt_response(packet).map(Packet::Certificate)
     } else {
         None
+    }
+}
+
+/// One TCP transaction. The returned payload has no length prefix.
+pub fn respond<H: Handler>(
+    provider: &Provider,
+    packet: &[u8],
+    src: SocketAddr,
+    handler: &H,
+) -> Option<Vec<u8>> {
+    match open(provider, packet, src, false, handler)? {
+        Packet::Query(query) => {
+            query.seal(&handler.resolve(&query.message, query.src, query.budget)?)
+        }
+        Packet::Certificate(answer) => Some(answer),
     }
 }
 
 /// Logs only every power-of-two failure: an unreachable client sending many queries would otherwise
 /// turn logging into load.
 fn record_send_error(src: SocketAddr, error: &std::io::Error) {
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::AtomicU64;
     static COUNT: AtomicU64 = AtomicU64::new(0);
     let count = COUNT.fetch_add(1, Ordering::Relaxed) + 1;
     if count.is_power_of_two() {
@@ -107,58 +172,65 @@ fn record_send_error(src: SocketAddr, error: &std::io::Error) {
     }
 }
 
+fn send(socket: &UdpSocket, packet: &[u8], to: SocketAddr) {
+    if let Err(error) = socket.send_to(packet, to) {
+        record_send_error(to, &error);
+    }
+}
+
+/// Seals `answer` and sends it to whoever asked.
+fn reply(socket: &UdpSocket, query: &Query, answer: &[u8]) {
+    if let Some(sealed) = query.seal(answer) {
+        send(socket, &sealed, query.src);
+    }
+}
+
+/// Threads that resolve what waits on upstreams, so the readers go on reading.
+static SPARES: Pool = Pool::new("dnscrypt-spare");
+
+/// The listener socket, shared by the readers and the spares answering for them. Dropping the last
+/// holder closes the socket and then `_closed`, which `serve` waits on.
+struct Socket {
+    udp: UdpSocket,
+    _closed: Sender<Infallible>,
+}
+
 /// How often a reader on Unix, or the waiting thread on Windows, looks at the shutdown signal.
 const SHUTDOWN_POLL: Duration = Duration::from_millis(500);
 
-/// `allowed` guards the certificate lookup too: anyone can call it without encryption or
-/// authentication, so without this check it would be an amplification path past access control and
-/// rate limiting. It guards relayed packets as well, which never reach the pipeline. `drops` is
-/// checked first on every packet: a source dropped by address gets no answer whatever the packet
-/// holds, so it must not cost a key exchange.
+/// `workers` threads read the socket. A reader answers what needs no upstream itself and hands the
+/// rest to a spare, so a query waiting on its upstreams does not leave the socket unread; it
+/// resolves one itself only when no spare is free. Each packet runs inside a fault isolation
+/// boundary, so a panic from a crafted packet cannot kill a thread.
 ///
-/// `workers` threads read the socket and answer what they read, as the Do53 UDP workers do, so a
-/// query waiting on its upstream holds up only its own thread. Each packet runs inside a fault
-/// isolation boundary, so a panic from a crafted packet cannot kill a thread. Every thread must end
-/// on shutdown, or the socket stays bound after a reload: on Unix they see the signal through the
-/// socket's receive timeout, and on Windows this thread wakes them.
-#[allow(clippy::too_many_arguments)]
-pub fn serve<H, A, D>(
+/// Returns once every query read has been answered. Every reader must end on shutdown, or the
+/// socket stays bound after a reload: on Unix they see the signal through the socket's receive
+/// timeout, and on Windows this thread wakes them.
+pub fn serve<H: Handler + Send + Sync + 'static>(
     provider: Provider,
     socket: UdpSocket,
-    handler: H,
-    allowed: A,
-    drops: D,
+    handler: Arc<H>,
     relay: Option<Arc<Relay>>,
     workers: usize,
     shutdown: &AtomicBool,
-) -> std::io::Result<()>
-where
-    H: Fn(Vec<u8>, SocketAddr, usize) -> Option<Vec<u8>> + Sync,
-    A: Fn(SocketAddr) -> bool + Sync,
-    D: Fn(SocketAddr) -> bool + Sync,
-{
+) -> std::io::Result<()> {
     let timeout = shared_read_timeout(SHUTDOWN_POLL);
     if let Err(error) = socket.set_read_timeout(timeout) {
         onetdns_core::error!(event = "dnscrypt.read_timeout_failed", %error, "Could not set a receive timeout; the DNSCrypt workers will not exit on reload and will keep the port bound");
     }
     let addr = socket.local_addr();
-    // The relay thread holds it weakly, so a late answer cannot keep the port bound after shutdown.
-    let socket = Arc::new(socket);
-    std::thread::scope(|scope| {
+    let (closed, all_closed) = std::sync::mpsc::channel();
+    let socket = Arc::new(Socket {
+        udp: socket,
+        _closed: closed,
+    });
+    let served = std::thread::scope(|scope| {
         let mut readers = Vec::new();
         for index in 0..workers.max(1) {
             let spawned = std::thread::Builder::new()
                 .name(format!("dnscrypt-worker-{index}"))
                 .spawn_scoped(scope, || {
-                    read_and_answer(
-                        &socket,
-                        &provider,
-                        &handler,
-                        &allowed,
-                        &drops,
-                        relay.as_ref(),
-                        shutdown,
-                    )
+                    read_and_answer(&socket, &provider, &handler, relay.as_ref(), shutdown)
                 });
             match spawned {
                 Ok(reader) => readers.push(reader),
@@ -184,26 +256,24 @@ where
             }
         }
         Ok(())
-    })
+    });
+    drop(socket);
+    // Nothing is ever sent; this returns once the spares answering what the readers read let go.
+    let _ = all_closed.recv();
+    served
 }
 
-fn read_and_answer<H, A, D>(
-    socket: &Arc<UdpSocket>,
+fn read_and_answer<H: Handler + Send + Sync + 'static>(
+    socket: &Arc<Socket>,
     provider: &Provider,
-    handler: &H,
-    allowed: &A,
-    drops: &D,
+    handler: &Arc<H>,
     relay: Option<&Arc<Relay>>,
     shutdown: &AtomicBool,
-) where
-    H: Fn(Vec<u8>, SocketAddr, usize) -> Option<Vec<u8>>,
-    A: Fn(SocketAddr) -> bool,
-    D: Fn(SocketAddr) -> bool,
-{
+) {
     let mut buf = vec![0u8; relay::MAX_ANONYMIZED];
     // Checked before receiving, not after: a query read during a handoff must still be answered.
     while !shutdown.load(Ordering::Relaxed) {
-        let (n, src) = match socket.recv_from(&mut buf) {
+        let (n, src) = match socket.udp.recv_from(&mut buf) {
             Ok(x) => x,
             Err(ref e)
                 if e.kind() == std::io::ErrorKind::WouldBlock
@@ -219,34 +289,95 @@ fn read_and_answer<H, A, D>(
         let packet = &buf[..n];
 
         let _ = onetdns_core::isolation::catch_request(|| {
-            if drops(src) {
+            if handler.drops(src) {
                 return;
             }
             if let Some(relay) = relay.filter(|_| relay::is_anonymized(packet)) {
-                if let Some(forward) = relay.accept(packet).filter(|_| allowed(src)) {
+                if let Some(forward) = relay.accept(packet).filter(|_| handler.allowed(src)) {
+                    // Weakly, so a late answer cannot keep the port bound after shutdown.
                     let socket = Arc::downgrade(socket);
                     relay.send(forward, move |answer| {
                         if let Some(socket) = socket.upgrade() {
-                            if let Err(error) = socket.send_to(answer, src) {
-                                record_send_error(src, &error);
-                            }
+                            send(&socket.udp, answer, src);
                         }
                     });
                 }
                 return;
             }
-            if let Some(out) = respond(provider, packet, src, true, handler, allowed) {
-                if let Err(error) = socket.send_to(&out, src) {
-                    record_send_error(src, &error);
-                }
+            match open(provider, packet, src, true, handler.as_ref()) {
+                Some(Packet::Query(query)) => answer_or_hand_off(socket, handler, query),
+                Some(Packet::Certificate(answer)) => send(&socket.udp, &answer, src),
+                None => {}
             }
         });
     }
 }
 
+/// Answers on this thread what needs no upstream and leaves the rest to a spare.
+fn answer_or_hand_off<H: Handler + Send + Sync + 'static>(
+    socket: &Arc<Socket>,
+    handler: &Arc<H>,
+    query: Query,
+) {
+    match handler.local(&query.message, query.src, query.budget) {
+        Local::Answer(answer) => reply(&socket.udp, &query, &answer),
+        Local::Drop => {}
+        Local::Resolve => {
+            let (socket, handler) = (Arc::clone(socket), Arc::clone(handler));
+            let resolve = move || {
+                if let Some(answer) = handler.resolve(&query.message, query.src, query.budget) {
+                    reply(&socket.udp, &query, &answer);
+                }
+            };
+            // With no spare free the socket waits here, as it does behind a busy Do53 reader.
+            if let Err(resolve) = SPARES.try_run(resolve) {
+                resolve();
+            }
+        }
+    }
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use std::sync::mpsc::{self, Receiver};
+    use std::sync::Mutex;
+
+    /// Leaves every query to `resolve`, which `answer` answers.
+    pub(crate) struct Answering<F> {
+        answer: F,
+        allow: Arc<AtomicBool>,
+        drop: bool,
+    }
+
+    impl<F: Fn(&[u8]) -> Option<Vec<u8>>> Answering<F> {
+        /// Gating nothing.
+        pub(crate) fn new(answer: F) -> Self {
+            Answering {
+                answer,
+                allow: Arc::new(AtomicBool::new(true)),
+                drop: false,
+            }
+        }
+    }
+
+    impl<F: Fn(&[u8]) -> Option<Vec<u8>>> Handler for Answering<F> {
+        fn local(&self, _query: &[u8], _src: SocketAddr, _budget: usize) -> Local {
+            Local::Resolve
+        }
+
+        fn resolve(&self, query: &[u8], _src: SocketAddr, _budget: usize) -> Option<Vec<u8>> {
+            (self.answer)(query)
+        }
+
+        fn allowed(&self, _src: SocketAddr) -> bool {
+            self.allow.load(Ordering::Relaxed)
+        }
+
+        fn drops(&self, _src: SocketAddr) -> bool {
+            self.drop
+        }
+    }
 
     #[test]
     /// The budget is the DNS message length; magic, nonce, tag and padding to a multiple of 64 make
@@ -270,25 +401,29 @@ mod tests {
         }
     }
 
-    fn ask_for_cert(allow: bool, drop: bool) -> bool {
-        use std::sync::atomic::{AtomicBool, Ordering};
+    const QUERY: &[u8] =
+        b"\x00\x09\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x01a\x04test\x00\x00\x01\x00\x01";
 
+    /// The query itself, flagged as a response.
+    fn echo(query: &[u8]) -> Option<Vec<u8>> {
+        let mut answer = query.to_vec();
+        answer[2] |= 0x80;
+        Some(answer)
+    }
+
+    fn ask_for_cert(allow: bool, drop: bool) -> bool {
         let provider = Provider::generate("2.dnscrypt-cert.test", 86_400);
         let server = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
         let addr = server.local_addr().unwrap();
-        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = stop.clone();
+        let handler = Arc::new(Answering {
+            answer: echo,
+            allow: Arc::new(AtomicBool::new(allow)),
+            drop,
+        });
         let thread = std::thread::spawn(move || {
-            let _ = serve(
-                provider,
-                server,
-                |_query, _src, _budget| None,
-                move |_src| allow,
-                move |_src| drop,
-                None,
-                2,
-                &worker_stop,
-            );
+            let _ = serve(provider, server, handler, None, 2, &worker_stop);
         });
 
         let mut query = vec![0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
@@ -302,7 +437,7 @@ mod tests {
         // not taken for an answer.
         let client = onetdns_core::udp::connect(addr).unwrap();
         client.send(&query).unwrap();
-        let wait = onetdns_core::udp::RecvWait::new(std::time::Duration::from_millis(700));
+        let wait = onetdns_core::udp::RecvWait::new(Duration::from_millis(700));
         wait.install(&client).unwrap();
         let mut buf = [0u8; 4096];
         let answered = wait.recv(&client, &mut buf).is_ok();
@@ -341,38 +476,29 @@ mod tests {
         packet
     }
 
+    /// The budget `packet` opens with; None when it does not open as a query.
+    fn budget(provider: &Provider, packet: &[u8], over_udp: bool) -> Option<usize> {
+        let src: SocketAddr = "127.0.0.1:1234".parse().unwrap();
+        match open(provider, packet, src, over_udp, &Answering::new(echo))? {
+            Packet::Query(query) => Some(query.budget),
+            Packet::Certificate(_) => None,
+        }
+    }
+
     #[test]
     /// TCP sources are confirmed by the handshake, so answers keep their full size; shrinking them
     /// would leave large answers no way through.
     fn tcp_does_not_shrink_the_answer_to_the_query() {
         let provider = Provider::generate("2.dnscrypt-cert.test", 86_400);
-        let dns: &[u8] =
-            b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x01a\x04test\x00\x00\x01\x00\x01";
-        let packet = build_query(&provider, dns, 256);
-
-        let seen = std::sync::Mutex::new(Vec::new());
-        let handler = |_q: Vec<u8>, _src: SocketAddr, budget: usize| -> Option<Vec<u8>> {
-            seen.lock().unwrap().push(budget);
-            None
-        };
-        let allow = |_src: SocketAddr| true;
-        let src: SocketAddr = "127.0.0.1:1234".parse().unwrap();
-
-        respond(&provider, &packet, src, true, &handler, &allow);
-        respond(&provider, &packet, src, false, &handler, &allow);
-        let budgets = seen.lock().unwrap().clone();
-        assert_eq!(budgets.len(), 2, "두 번 다 핸들러에 닿아야 합니다");
+        let packet = build_query(&provider, QUERY, 256);
+        let udp = budget(&provider, &packet, true).expect("UDP 로 열려야 합니다");
+        let tcp = budget(&provider, &packet, false).expect("TCP 로 열려야 합니다");
         assert!(
-            budgets[0] < packet.len(),
-            "UDP 예산 {}은 질의 {}보다 작아야 합니다",
-            budgets[0],
+            udp < packet.len(),
+            "UDP 예산 {udp}은 질의 {}보다 작아야 합니다",
             packet.len()
         );
-        assert!(
-            budgets[1] > 4096,
-            "TCP 예산 {}이 질의 길이에 묶여 있습니다",
-            budgets[1]
-        );
+        assert!(tcp > 4096, "TCP 예산 {tcp}이 질의 길이에 묶여 있습니다");
     }
 
     #[test]
@@ -380,58 +506,35 @@ mod tests {
     /// UDP must refuse them by length alone; TCP keeps answering them.
     fn short_udp_queries_are_refused_before_they_reach_the_handler() {
         let provider = Provider::generate("2.dnscrypt-cert.test", 86_400);
-        let dns: &[u8] =
-            b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x01a\x04test\x00\x00\x01\x00\x01";
-        let calls = std::sync::atomic::AtomicUsize::new(0);
-        let handler = |_q: Vec<u8>, _src: SocketAddr, _budget: usize| -> Option<Vec<u8>> {
-            calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            None
-        };
-        let allow = |_src: SocketAddr| true;
-        let src: SocketAddr = "127.0.0.1:1234".parse().unwrap();
-        let shortest = HEADER_LEN + AEAD_TAG_LEN + dns.len() + 1;
-        for pad_to in dns.len() + 1..=111 - HEADER_LEN - AEAD_TAG_LEN {
-            let packet = build_query(&provider, dns, pad_to);
+        let shortest = HEADER_LEN + AEAD_TAG_LEN + QUERY.len() + 1;
+        for pad_to in QUERY.len() + 1..=111 - HEADER_LEN - AEAD_TAG_LEN {
+            let packet = build_query(&provider, QUERY, pad_to);
             assert!((shortest..=111).contains(&packet.len()));
-            assert!(respond(&provider, &packet, src, true, &handler, &allow).is_none());
+            assert_eq!(budget(&provider, &packet, true), None, "{}B", packet.len());
         }
-        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 0);
-
-        let packet = build_query(&provider, dns, dns.len() + 1);
-        respond(&provider, &packet, src, false, &handler, &allow);
-        assert_eq!(
-            calls.load(std::sync::atomic::Ordering::Relaxed),
-            1,
-            "the same packet decrypts over TCP"
+        let packet = build_query(&provider, QUERY, QUERY.len() + 1);
+        assert!(
+            budget(&provider, &packet, false).is_some(),
+            "같은 패킷이 TCP 로는 열려야 합니다"
         );
     }
 
-    /// A listener on loopback that answers queries with the query itself, flagged as a response.
+    /// A listener on loopback that echoes every query.
     fn spawn_listener(
         provider: Provider,
-        allowed: impl Fn(SocketAddr) -> bool + Send + Sync + 'static,
+        allow: Arc<AtomicBool>,
         relay: Option<Arc<Relay>>,
-    ) -> (SocketAddr, Arc<std::sync::atomic::AtomicBool>) {
+    ) -> (SocketAddr, Arc<AtomicBool>) {
         let socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
         let addr = socket.local_addr().unwrap();
-        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = stop.clone();
-        std::thread::spawn(move || {
-            serve(
-                provider,
-                socket,
-                |query: Vec<u8>, _src, _budget| {
-                    let mut answer = query;
-                    answer[2] |= 0x80;
-                    Some(answer)
-                },
-                allowed,
-                |_src| false,
-                relay,
-                2,
-                &worker_stop,
-            )
+        let handler = Arc::new(Answering {
+            answer: echo,
+            allow,
+            drop: false,
         });
+        std::thread::spawn(move || serve(provider, socket, handler, relay, 2, &worker_stop));
         (addr, stop)
     }
 
@@ -439,8 +542,6 @@ mod tests {
     /// The relay passes a sealed query on to an allowed target and its answer back; another target
     /// or a client the gate refuses gets nothing.
     fn the_listener_relays_anonymized_queries_to_allowed_targets() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-
         let server = Provider::generate("2.dnscrypt-cert.server", 3_600);
         let cert = crate::client::Certificate::verify(
             &server.cert_bytes(),
@@ -448,12 +549,12 @@ mod tests {
             crate::unix_now(),
         )
         .unwrap();
-        let (server_addr, server_stop) = spawn_listener(server, |_src| true, None);
+        let (server_addr, server_stop) =
+            spawn_listener(server, Arc::new(AtomicBool::new(true)), None);
         let gate_open = Arc::new(AtomicBool::new(true));
-        let gate = gate_open.clone();
         let (relay_addr, relay_stop) = spawn_listener(
             Provider::generate("2.dnscrypt-cert.relay", 3_600),
-            move |_src| gate.load(Ordering::Relaxed),
+            gate_open.clone(),
             Some(Arc::new(
                 Relay::new(move |target| target == server_addr).unwrap(),
             )),
@@ -462,13 +563,10 @@ mod tests {
         let session = crate::client::Session::new(&cert).unwrap();
         let client = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
         client
-            .set_read_timeout(Some(std::time::Duration::from_millis(700)))
+            .set_read_timeout(Some(Duration::from_millis(700)))
             .unwrap();
         let ask_padded = |target: SocketAddr, len: usize| {
-            let (sealed, nonce) = session.seal(
-                b"\x00\x09\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x01a\x04test\x00\x00\x01\x00\x01",
-                len,
-            );
+            let (sealed, nonce) = session.seal(QUERY, len);
             client
                 .send_to(&relay::wrap(target, &sealed), relay_addr)
                 .unwrap();
@@ -512,5 +610,85 @@ mod tests {
             !ask_for_cert(true, true),
             "주소로 버리는 클라이언트에게는 아무것도 보내면 안 됩니다"
         );
+    }
+
+    /// Leaves every query to `resolve`, which echoes it once the test lets it go.
+    struct Held {
+        entered: Mutex<Sender<()>>,
+        release: Mutex<Receiver<()>>,
+    }
+
+    impl Handler for Held {
+        fn local(&self, _query: &[u8], _src: SocketAddr, _budget: usize) -> Local {
+            Local::Resolve
+        }
+
+        fn resolve(&self, query: &[u8], _src: SocketAddr, _budget: usize) -> Option<Vec<u8>> {
+            self.entered.lock().unwrap().send(()).unwrap();
+            self.release.lock().unwrap().recv().unwrap();
+            echo(query)
+        }
+
+        fn allowed(&self, _src: SocketAddr) -> bool {
+            true
+        }
+
+        fn drops(&self, _src: SocketAddr) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    /// A successor reads the socket once this listener stops, so a query this one read is still its
+    /// to answer: the spare keeps the socket open, and `serve` waits for it.
+    fn a_query_read_before_shutdown_is_answered_before_serve_returns() {
+        let provider = Provider::generate("2.dnscrypt-cert.test", 3_600);
+        let cert = crate::client::Certificate::verify(
+            &provider.cert_bytes(),
+            &provider.provider_public_key(),
+            crate::unix_now(),
+        )
+        .unwrap();
+        let (entered, resolving) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        let handler = Arc::new(Held {
+            entered: Mutex::new(entered),
+            release: Mutex::new(released),
+        });
+        let socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
+        let addr = socket.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let serving = {
+            let stop = stop.clone();
+            std::thread::spawn(move || serve(provider, socket, handler, None, 1, &stop))
+        };
+
+        let session = crate::client::Session::new(&cert).unwrap();
+        let client = onetdns_core::udp::connect(addr).unwrap();
+        let (sealed, nonce) = session.seal(QUERY, 256);
+        client.send(&sealed).unwrap();
+        resolving
+            .recv_timeout(Duration::from_secs(5))
+            .expect("예비 워커가 질의를 받지 않았습니다");
+
+        stop.store(true, Ordering::Release);
+        // Wakes the reader at once; it answers nothing to this and then ends.
+        client.send(&[0]).unwrap();
+        std::thread::sleep(SHUTDOWN_POLL * 2);
+        assert!(
+            !serving.is_finished(),
+            "읽은 질의에 답하기 전에 serve 가 돌아왔습니다"
+        );
+
+        release.send(()).unwrap();
+        let wait = onetdns_core::udp::RecvWait::new(Duration::from_secs(5));
+        wait.install(&client).unwrap();
+        let mut buf = [0u8; 4096];
+        let len = wait
+            .recv(&client, &mut buf)
+            .expect("멈춘 뒤에도 읽은 질의의 답이 와야 합니다");
+        let answer = session.open(&buf[..len], &nonce).expect("봉인한 답");
+        assert_eq!(&answer[..3], &[0x00, 0x09, 0x81]);
+        serving.join().unwrap().unwrap();
     }
 }

@@ -295,6 +295,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::forwarder::Forwarder;
     use crate::upstream::Upstream;
+    use onetdns_dnscrypt::server::{Handler, Local};
     use onetdns_dnscrypt::Provider;
     use onetdns_proto::Record;
     use std::net::{TcpListener, UdpSocket};
@@ -331,6 +332,48 @@ pub(crate) mod tests {
         panic!("UDP 와 TCP 가 함께 비어 있는 포트를 찾지 못했습니다");
     }
 
+    /// Answers A queries with `answers` addresses, truncating what does not fit the budget, and
+    /// counts certificate lookups.
+    struct Answers {
+        answers: usize,
+        lookups: Arc<AtomicUsize>,
+        refuse: Arc<AtomicBool>,
+    }
+
+    impl Handler for Answers {
+        fn local(&self, _query: &[u8], _src: SocketAddr, _budget: usize) -> Local {
+            Local::Resolve
+        }
+
+        fn resolve(&self, query: &[u8], _src: SocketAddr, budget: usize) -> Option<Vec<u8>> {
+            let mut response = Message::parse(query).ok()?;
+            response.header.response = true;
+            let name = response.questions[0].name.clone();
+            for index in 0..self.answers {
+                let ip = std::net::Ipv4Addr::new(192, 0, 2, index as u8);
+                response
+                    .answers
+                    .push(Record::new(name.clone(), 60, RData::A(ip)));
+            }
+            let wire = response.try_encode().ok()?;
+            if wire.len() <= budget {
+                return Some(wire);
+            }
+            response.answers.clear();
+            response.header.truncated = true;
+            response.try_encode().ok()
+        }
+
+        fn allowed(&self, _src: SocketAddr) -> bool {
+            self.lookups.fetch_add(1, Ordering::Relaxed);
+            !self.refuse.load(Ordering::Relaxed)
+        }
+
+        fn drops(&self, _src: SocketAddr) -> bool {
+            false
+        }
+    }
+
     /// A DNSCrypt server on one loopback port, UDP and TCP, answering A queries with `answers`
     /// addresses and truncating what does not fit the UDP budget.
     pub(crate) fn spawn_server(answers: usize) -> TestServer {
@@ -346,44 +389,16 @@ pub(crate) mod tests {
             refuse_certificates: Arc::new(AtomicBool::new(false)),
             stop: Arc::new(AtomicBool::new(false)),
         };
-        let handler = move |query: Vec<u8>, _src: SocketAddr, budget: usize| {
-            let mut response = Message::parse(&query).ok()?;
-            response.header.response = true;
-            let name = response.questions[0].name.clone();
-            for index in 0..answers {
-                let ip = std::net::Ipv4Addr::new(192, 0, 2, index as u8);
-                response
-                    .answers
-                    .push(Record::new(name.clone(), 60, RData::A(ip)));
-            }
-            let wire = response.try_encode().ok()?;
-            if wire.len() <= budget {
-                return Some(wire);
-            }
-            response.answers.clear();
-            response.header.truncated = true;
-            response.try_encode().ok()
-        };
-        let lookups = server.cert_lookups.clone();
-        let refuse = server.refuse_certificates.clone();
-        let allowed = move |_src: SocketAddr| {
-            lookups.fetch_add(1, Ordering::Relaxed);
-            !refuse.load(Ordering::Relaxed)
-        };
+        let handler = Arc::new(Answers {
+            answers,
+            lookups: server.cert_lookups.clone(),
+            refuse: server.refuse_certificates.clone(),
+        });
 
-        let (udp_provider, udp_allowed, stop) =
-            (provider.clone(), allowed.clone(), server.stop.clone());
+        let (udp_provider, udp_handler, stop) =
+            (provider.clone(), handler.clone(), server.stop.clone());
         std::thread::spawn(move || {
-            onetdns_dnscrypt::server::serve(
-                udp_provider,
-                udp,
-                handler,
-                udp_allowed,
-                |_src| false,
-                None,
-                2,
-                &stop,
-            )
+            onetdns_dnscrypt::server::serve(udp_provider, udp, udp_handler, None, 2, &stop)
         });
         let (tcp_queries, stop) = (server.tcp_queries.clone(), server.stop.clone());
         std::thread::spawn(move || {
@@ -400,9 +415,8 @@ pub(crate) mod tests {
                 if packet[..8] == provider.client_magic {
                     tcp_queries.fetch_add(1, Ordering::Relaxed);
                 }
-                let reply = onetdns_dnscrypt::server::respond(
-                    &provider, &packet, peer, false, &handler, &allowed,
-                );
+                let reply =
+                    onetdns_dnscrypt::server::respond(&provider, &packet, peer, handler.as_ref());
                 if let Some(reply) = reply {
                     let mut framed = (reply.len() as u16).to_be_bytes().to_vec();
                     framed.extend_from_slice(&reply);
@@ -457,6 +471,27 @@ pub(crate) mod tests {
         );
     }
 
+    /// A listener that answers nothing of its own and relays for anyone.
+    struct RelayOnly;
+
+    impl Handler for RelayOnly {
+        fn local(&self, _query: &[u8], _src: SocketAddr, _budget: usize) -> Local {
+            Local::Drop
+        }
+
+        fn resolve(&self, _query: &[u8], _src: SocketAddr, _budget: usize) -> Option<Vec<u8>> {
+            None
+        }
+
+        fn allowed(&self, _src: SocketAddr) -> bool {
+            true
+        }
+
+        fn drops(&self, _src: SocketAddr) -> bool {
+            false
+        }
+    }
+
     #[test]
     /// The relay counts what it passes on; the certificate lookup and the query must both be there.
     fn a_relayed_upstream_reaches_its_server_only_through_the_relay() {
@@ -469,9 +504,7 @@ pub(crate) mod tests {
             onetdns_dnscrypt::server::serve(
                 Provider::generate("2.dnscrypt-cert.relay", 3_600),
                 relay_socket,
-                |_query, _src, _budget| None,
-                |_src| true,
-                |_src| false,
+                Arc::new(RelayOnly),
                 Some(Arc::new(
                     relay::Relay::new(move |to| {
                         count.fetch_add(1, Ordering::Relaxed);

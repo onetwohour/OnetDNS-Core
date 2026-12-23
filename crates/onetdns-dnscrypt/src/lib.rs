@@ -621,12 +621,10 @@ mod tests {
             &restarted,
             &packet,
             "127.0.0.1:5353".parse().unwrap(),
-            true,
-            &|received: Vec<u8>, _src, _budget| {
+            &crate::server::tests::Answering::new(|received: &[u8]| {
                 assert_eq!(received, query);
                 Some(answer.to_vec())
-            },
-            &|_src| true,
+            }),
         )
         .expect("재시작한 서버는 이전 인증서로 봉한 질의에 답해야 합니다");
         let mut response_nonce = [0u8; 24];
@@ -726,12 +724,10 @@ mod tests {
             crate::server::serve(
                 provider,
                 server_socket,
-                |query: Vec<u8>, _src, _budget| {
+                Arc::new(crate::server::tests::Answering::new(|query: &[u8]| {
                     assert_eq!(&query[12..], b"\x07example\x03com\x00\x00\x01\x00\x01");
                     Some(answer.to_vec())
-                },
-                |_src| true,
-                |_src| false,
+                })),
                 None,
                 2,
                 &listener_shutdown,

@@ -1128,7 +1128,9 @@ pub fn encode_limited<'w>(
     encode_within(request, response, writer, max_udp(request))
 }
 
-fn encode_within<'w>(
+/// `encode_limited` within `limit` rather than the size the request negotiated: DNSCrypt limits an
+/// answer by its query packet.
+pub fn encode_within<'w>(
     request: &Message,
     response: &Message,
     writer: &'w mut Writer,
@@ -1168,9 +1170,10 @@ fn encode_response(response: &Message, writer: &mut Writer) -> bool {
     response.try_encode_into(writer).is_ok()
 }
 
-/// 512 without EDNS. A larger size the client advertises is capped at the server limit: large
-/// responses fragment and get lost on the path, and raise the amplification factor.
-fn max_udp(req: &Message) -> usize {
+/// The size a Do53 request negotiated: 512 without EDNS. A larger size the client advertises is
+/// capped at the server limit: large responses fragment and get lost on the path, and raise the
+/// amplification factor.
+pub fn max_udp(req: &Message) -> usize {
     req.opt()
         .and_then(Edns::from_record)
         .map(|e| usize::from(e.udp_payload.max(NON_EDNS_UDP_MAX as u16)).min(SERVER_UDP_MAX))

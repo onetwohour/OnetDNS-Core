@@ -470,6 +470,11 @@ impl WireEntry {
         Message::parse(&wire).ok()
     }
 
+    /// What `emit_at_age` writes.
+    pub(crate) fn wire_len(&self) -> usize {
+        self.wire().len()
+    }
+
     /// Patches only the query ID, the name's original spelling, and the TTLs. Names are not
     /// recompressed, so the length stays the same.
     pub(crate) fn emit_at_age(

@@ -12,13 +12,16 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use onetdns_config::{BackendKind, Config};
+use onetdns_config::Config;
 use onetdns_core::tcp::DeadlineTcp;
 use onetdns_core::MutexExt;
 use onetdns_dnscrypt::relay::{self, Relay};
+use onetdns_dnscrypt::server::{Handler, Local};
 use onetdns_dnscrypt::Provider;
 use onetdns_proto::{Message, Writer};
-use onetdns_runtime::{Datagram, Handler, RequestCtx, Transport as RtTransport};
+use onetdns_runtime::{
+    Datagram, Handler as _, Now, RequestCtx, Transport as RtTransport, WireDisposition,
+};
 
 use super::connection_limit::{
     spawn_bounded_connection_thread, AdmissionProtocol, AdmittedConnection, ConnectionLimiter,
@@ -69,7 +72,7 @@ pub(crate) fn reconcile_dnscrypt(
     } else {
         String::new()
     };
-    let workers = readers(cfg.backend);
+    let workers = qworker::base_workers(0);
     let wanted: Vec<(String, SocketAddr)> = cfg
         .listen_dnscrypt
         .iter()
@@ -278,17 +281,6 @@ impl Drop for Listener {
     }
 }
 
-/// DNSCrypt UDP readers resolve what they read, so a query waiting on its upstream holds its
-/// reader, and recursion waits longest. Until they leave such queries to spares as the Do53 readers
-/// do, each core gets several.
-fn readers(backend: BackendKind) -> usize {
-    let per_core = match backend {
-        BackendKind::Forward => 4,
-        BackendKind::Recurse | BackendKind::Split => 5,
-    };
-    qworker::base_workers(0) * per_core
-}
-
 fn provider_key_path(config_path: &Option<PathBuf>) -> Option<PathBuf> {
     let p = config_path.as_ref()?;
     let dir = p.parent()?;
@@ -324,40 +316,78 @@ fn load_or_create_provider(
     ))
 }
 
-fn make_handler(
-    handler: Arc<NativeServer>,
+/// The pipeline as a DNSCrypt listener sees it.
+struct Pipeline {
+    server: Arc<NativeServer>,
     transport: RtTransport,
-) -> impl Fn(Vec<u8>, SocketAddr, usize) -> Option<Vec<u8>> {
-    move |dns_query: Vec<u8>, src: SocketAddr, budget: usize| {
-        let request = Message::parse(&dns_query).ok()?;
-        if request.header.response {
-            return None;
-        }
-        let ctx = RequestCtx {
+}
+
+impl Pipeline {
+    fn ctx<'a>(&self, src: SocketAddr, raw: Option<&'a [u8]>) -> RequestCtx<'a> {
+        RequestCtx {
             src,
-            transport,
-            raw: Some(dns_query.as_slice()),
+            transport: self.transport,
+            raw,
             auth_identity: None,
-        };
-        let mut writer = Writer::new();
-        let sent = handler.respond(
-            &request,
-            &ctx,
-            &mut Datagram::within(&request, &mut writer, budget),
-        );
-        sent.then(|| writer.finish().ok()).flatten()
+        }
     }
 }
 
-/// Whether a source address may be answered.
-fn make_gate(handler: Arc<NativeServer>, transport: RtTransport) -> impl Fn(SocketAddr) -> bool {
-    move |src: SocketAddr| {
-        handler.client_allowed(&RequestCtx {
-            src,
-            transport,
-            raw: None,
-            auth_identity: None,
-        })
+/// Long enough for a header, with QR clear.
+fn is_query(message: &[u8]) -> bool {
+    message.len() >= 12 && message[2] & 0x80 == 0
+}
+
+impl Handler for Pipeline {
+    fn local(&self, query: &[u8], src: SocketAddr, budget: usize) -> Local {
+        if !is_query(query) {
+            return Local::Drop;
+        }
+        let mut out = Writer::with_limit(budget);
+        let ctx = self.ctx(src, Some(query));
+        match self
+            .server
+            .handle_udp_wire_local(query, &ctx, &mut out, Now::read())
+        {
+            WireDisposition::Respond if !out.buf.is_empty() => Local::Answer(out.buf),
+            WireDisposition::Respond | WireDisposition::Drop => Local::Drop,
+            WireDisposition::Fallback => Local::Resolve,
+        }
+    }
+
+    /// Over UDP the wire path goes first, so what it resolves lands in the wire cache and the
+    /// reader answers it next time.
+    fn resolve(&self, query: &[u8], src: SocketAddr, budget: usize) -> Option<Vec<u8>> {
+        if !is_query(query) {
+            return None;
+        }
+        let mut out = Writer::with_limit(budget);
+        let ctx = self.ctx(src, Some(query));
+        if self.transport == RtTransport::DnsCryptUdp {
+            match self
+                .server
+                .handle_udp_wire(query, &ctx, &mut out, Now::read())
+            {
+                WireDisposition::Respond => return (!out.buf.is_empty()).then_some(out.buf),
+                WireDisposition::Drop => return None,
+                WireDisposition::Fallback => out.clear(),
+            }
+        }
+        let request = Message::parse(query).ok()?;
+        let sent = self.server.respond(
+            &request,
+            &ctx,
+            &mut Datagram::within(&request, &mut out, budget),
+        );
+        sent.then(|| out.finish().ok()).flatten()
+    }
+
+    fn allowed(&self, src: SocketAddr) -> bool {
+        self.server.client_allowed(&self.ctx(src, None))
+    }
+
+    fn drops(&self, src: SocketAddr) -> bool {
+        self.server.drops_source(src.ip())
     }
 }
 
@@ -388,9 +418,6 @@ fn relay(cfg: &Config) -> Option<Arc<Relay>> {
 /// Serves DNSCrypt over UDP through the shared pipeline. A response larger than the query packet
 /// allows is truncated with TC set, as Do53 does, and the client retries over TCP or with more
 /// padding.
-///
-/// Certificate lookups and relayed queries bypass the pipeline, so access control and rate limits
-/// are applied here.
 fn serve(
     handler: Arc<NativeServer>,
     socket: UdpSocket,
@@ -399,13 +426,11 @@ fn serve(
     workers: usize,
     shutdown: Arc<AtomicBool>,
 ) -> io::Result<()> {
-    let gate = make_gate(handler.clone(), RtTransport::DnsCryptUdp);
-    let drops = {
-        let handler = handler.clone();
-        move |src: SocketAddr| handler.drops_source(src.ip())
-    };
-    let h = make_handler(handler, RtTransport::DnsCryptUdp);
-    onetdns_dnscrypt::server::serve(provider, socket, h, gate, drops, relay, workers, &shutdown)
+    let pipeline = Arc::new(Pipeline {
+        server: handler,
+        transport: RtTransport::DnsCryptUdp,
+    });
+    onetdns_dnscrypt::server::serve(provider, socket, pipeline, relay, workers, &shutdown)
 }
 
 /// Serves DNSCrypt over TCP on `listener`, already bound, one transaction per connection as the
@@ -484,9 +509,12 @@ fn serve_conn(
     let mut packet = vec![0u8; len];
     stream.read_exact(&mut packet)?;
 
-    let gate = make_gate(handler.clone(), RtTransport::DnsCryptTcp);
+    let pipeline = Pipeline {
+        server: handler.clone(),
+        transport: RtTransport::DnsCryptTcp,
+    };
     if let Some(relay) = relay.filter(|_| relay::is_anonymized(&packet)) {
-        return match relay.accept(&packet).filter(|_| gate(peer)) {
+        return match relay.accept(&packet).filter(|_| pipeline.allowed(peer)) {
             Some(forward) => match forward.exchange() {
                 Some(answer) => write_framed(&mut stream, &answer),
                 None => Ok(()),
@@ -494,9 +522,7 @@ fn serve_conn(
             None => Ok(()),
         };
     }
-    let respond_to = make_handler(handler.clone(), RtTransport::DnsCryptTcp);
-    let Some(payload) =
-        onetdns_dnscrypt::server::respond(provider, &packet, peer, false, &respond_to, &gate)
+    let Some(payload) = onetdns_dnscrypt::server::respond(provider, &packet, peer, &pipeline)
     else {
         return Ok(());
     };
@@ -943,6 +969,7 @@ mod tests {
     }
 
     #[test]
+    /// One reader: queries waiting on the upstream go to spares, so the socket goes on being read.
     fn a_slow_upstream_answer_does_not_hold_up_other_queries() {
         const DELAY: Duration = Duration::from_millis(200);
         const CLIENTS: u16 = 8;
@@ -952,16 +979,7 @@ mod tests {
         let server = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
         let addr = server.local_addr().unwrap();
         let (server_provider, server_stop) = (provider.clone(), stop.clone());
-        std::thread::spawn(move || {
-            serve(
-                handler,
-                server,
-                server_provider,
-                None,
-                usize::from(CLIENTS),
-                server_stop,
-            )
-        });
+        std::thread::spawn(move || serve(handler, server, server_provider, None, 1, server_stop));
 
         let key = provider.provider_public_key();
         let started = std::time::Instant::now();
@@ -1002,6 +1020,107 @@ mod tests {
         assert!(
             elapsed < DELAY * 4,
             "업스트림을 기다리는 질의 {CLIENTS}개가 차례로 처리됐습니다: {elapsed:?}"
+        );
+    }
+
+    /// Answers every query with `.0` A records.
+    struct Addresses(u8);
+
+    impl crate::native::Resolver for Addresses {
+        fn resolve(&self, request: &Message) -> Option<Message> {
+            let mut response = request.clone();
+            response.header.response = true;
+            response.additionals.clear();
+            let name = response.questions.first()?.name.clone();
+            for index in 0..self.0 {
+                response.answers.push(onetdns_proto::Record::new(
+                    name.clone(),
+                    60,
+                    onetdns_proto::RData::A(std::net::Ipv4Addr::new(192, 0, 2, index)),
+                ));
+            }
+            Some(response)
+        }
+    }
+
+    /// A UDP pipeline whose answers go through the response cache, which the wire path reads too.
+    fn cached_pipeline(addresses: u8) -> Pipeline {
+        let layer = crate::cache::CacheLayer::new(
+            Arc::new(Addresses(addresses)),
+            64,
+            1,
+            0,
+            86_400,
+            0,
+            86_400,
+        );
+        let cache = layer.handle();
+        let server = NativeServer::new(
+            Arc::new(onetdns_filter::SharedFilter::from_pointee(
+                onetdns_filter::build_from_str("", "", onetdns_core::BlockResponse::NxDomain),
+            )),
+            Arc::new(onetdns_security::IpAcl::allow_all()),
+            vec![],
+            Arc::new(layer),
+            60,
+        )
+        .with_wire_fast_path(Some((
+            crate::cache::wire::WireEntryFactory::new(0, 86_400),
+            cache,
+        )));
+        Pipeline {
+            server: Arc::new(server),
+            transport: RtTransport::DnsCryptUdp,
+        }
+    }
+
+    fn query_for(name: &str) -> Vec<u8> {
+        Message::query(
+            0x0101,
+            onetdns_proto::Name::from_str(name).unwrap(),
+            onetdns_proto::RecordType::A,
+        )
+        .try_encode()
+        .unwrap()
+    }
+
+    #[test]
+    /// A spare's answer lands in the wire cache, so only the first query for a name is handed off.
+    fn the_reader_answers_what_a_spare_resolved_before() {
+        let pipeline = cached_pipeline(1);
+        let src: SocketAddr = "192.0.2.10:5353".parse().unwrap();
+        let query = query_for("cached.test");
+        assert!(
+            matches!(pipeline.local(&query, src, 400), Local::Resolve),
+            "처음 묻는 이름을 리더가 답했습니다"
+        );
+        let resolved = pipeline.resolve(&query, src, 400).expect("예비 워커의 답");
+        let Local::Answer(hit) = pipeline.local(&query, src, 400) else {
+            panic!("예비 워커가 푼 답을 리더가 캐시에서 내주지 않았습니다");
+        };
+        let (hit, resolved) = (
+            Message::parse(&hit).unwrap(),
+            Message::parse(&resolved).unwrap(),
+        );
+        assert_eq!(hit.answers.len(), 1);
+        assert_eq!(hit.answers[0].rdata, resolved.answers[0].rdata);
+    }
+
+    #[test]
+    /// Without EDNS a Do53 client takes 512 bytes. DNSCrypt sends a longer answer whole when the
+    /// query packet allows it, and keeps it out of the wire cache Do53 clients hit too.
+    fn an_answer_too_long_for_do53_is_sent_whole_but_not_cached() {
+        let pipeline = cached_pipeline(40);
+        let src: SocketAddr = "192.0.2.10:5353".parse().unwrap();
+        let query = query_for("many.test");
+        let answer = pipeline.resolve(&query, src, 1000).expect("답");
+        assert!(answer.len() > 512, "{}B", answer.len());
+        let answer = Message::parse(&answer).unwrap();
+        assert!(!answer.header.truncated, "예산 안에 드는 답을 잘랐습니다");
+        assert_eq!(answer.answers.len(), 40);
+        assert!(
+            matches!(pipeline.local(&query, src, 1000), Local::Resolve),
+            "Do53 클라이언트가 받을 수 없는 답을 wire 캐시에 담았습니다"
         );
     }
 }

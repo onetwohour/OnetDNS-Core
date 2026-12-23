@@ -543,13 +543,11 @@ mod tests {
                 &server_provider,
                 packet,
                 "127.0.0.1:1".parse().unwrap(),
-                true,
-                &|query: Vec<u8>, _src, _budget| {
-                    let mut answer = query;
+                &crate::server::tests::Answering::new(|query: &[u8]| {
+                    let mut answer = query.to_vec();
                     answer[2] |= 0x80;
                     Some(answer)
-                },
-                &|_src| true,
+                }),
             )
             .unwrap();
             let mut unsealed = real.clone();

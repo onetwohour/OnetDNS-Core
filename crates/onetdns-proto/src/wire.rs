@@ -105,6 +105,11 @@ impl Writer {
         }
     }
 
+    /// The most bytes the message may take.
+    pub fn limit(&self) -> usize {
+        self.limit
+    }
+
     /// Keeps the allocation. Compression offsets are valid for one message only, so `names` is
     /// cleared too; otherwise the next message would carry pointers into the previous one.
     pub fn clear(&mut self) {

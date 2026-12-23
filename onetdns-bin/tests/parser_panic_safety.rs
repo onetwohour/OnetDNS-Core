@@ -324,6 +324,32 @@ fn run_wasm_exports(bytes: &[u8]) {
     }
 }
 
+/// Answers nothing, so only the packet handling runs.
+struct Silent;
+
+impl onetdns_dnscrypt::server::Handler for Silent {
+    fn local(
+        &self,
+        _: &[u8],
+        _: std::net::SocketAddr,
+        _: usize,
+    ) -> onetdns_dnscrypt::server::Local {
+        onetdns_dnscrypt::server::Local::Drop
+    }
+
+    fn resolve(&self, _: &[u8], _: std::net::SocketAddr, _: usize) -> Option<Vec<u8>> {
+        None
+    }
+
+    fn allowed(&self, _: std::net::SocketAddr) -> bool {
+        true
+    }
+
+    fn drops(&self, _: std::net::SocketAddr) -> bool {
+        false
+    }
+}
+
 const RPZ_SEED: &str = "$ORIGIN rpz.example.\n@ SOA ns1.rpz.example. a.rpz.example. 1 2 3 4 5\nbad.example CNAME .\nnodata.example CNAME *.\npassthru.example CNAME rpz-passthru.\n32.1.0.0.127.rpz-client-ip CNAME .\n24.0.0.0.10.rpz-ip CNAME .\nrewrite.example A 127.0.0.1\n";
 
 #[test]
@@ -527,15 +553,9 @@ fn parsers_never_panic_on_malformed_input() {
                     *slot = *byte;
                 }
                 let _ = onetdns_dnscrypt::decrypt_query(&[0x5a; 32], &nonce, dd);
-                // Sorts packet kinds; UDP and TCP both call it, with different size budgets.
+                // Sorts packet kinds as UDP does; UDP only refuses short packets first, by length.
                 let peer: std::net::SocketAddr = "127.0.0.1:1".parse().expect("고정 주소");
-                let answer = |_query: Vec<u8>, _src: std::net::SocketAddr, _budget: usize| None;
-                let allow = |_src: std::net::SocketAddr| true;
-                for over_udp in [true, false] {
-                    let _ = onetdns_dnscrypt::server::respond(
-                        &provider, dd, peer, over_udp, &answer, &allow,
-                    );
-                }
+                let _ = onetdns_dnscrypt::server::respond(&provider, dd, peer, &Silent);
             });
         }
 

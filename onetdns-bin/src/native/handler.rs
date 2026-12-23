@@ -17,7 +17,9 @@ use onetdns_filter::BlockEngine;
 #[cfg(unix)]
 use onetdns_proto::Edns;
 use onetdns_proto::{DnsClass, Message, Name as ApName, RecordType as ApRt, ResponseCode};
-use onetdns_runtime::{Handler, RequestCtx, Transmit, WireDisposition as Wire};
+use onetdns_runtime::{
+    Handler, RequestCtx, Transmit, Transport as RtTransport, WireDisposition as Wire,
+};
 
 #[cfg(unix)]
 use crate::native::ddr_owner;
@@ -670,11 +672,20 @@ impl NativeServer {
         let Some((response, completed)) = self.answer(f, &request, ctx) else {
             return Wire::Drop;
         };
-        pending.sent(onetdns_runtime::encode_limited(&request, &response, out));
+        let negotiated = onetdns_runtime::max_udp(&request);
+        // DNSCrypt limits an answer by its query packet, which `out` is limited to, not by EDNS.
+        let limit = match ctx.transport {
+            RtTransport::DnsCryptUdp => out.limit(),
+            _ => negotiated,
+        };
+        pending.sent(onetdns_runtime::encode_within(
+            &request, &response, out, limit,
+        ));
         if out.buf.is_empty() {
             return Wire::Fallback;
         }
-        if !completed {
+        // Do53 clients hit what is stored, so it must fit the size they negotiate.
+        if !completed || out.buf.len() > negotiated {
             return Wire::Respond;
         }
 
@@ -704,6 +715,10 @@ impl NativeServer {
         out: &mut onetdns_proto::Writer,
         now: std::time::Instant,
     ) -> Wire {
+        // The structured path truncates what does not fit; deciding it first charges no limiter.
+        if hit.entry().wire_len() > out.limit() {
+            return Wire::Fallback;
+        }
         let client = self.identify(ctx, None);
         if self.acl.check(&client) != AclDecision::Allow {
             return Wire::Fallback;
@@ -790,9 +805,7 @@ impl NativeServer {
         };
         // Before the filter, the normal path changes nothing for the queries this lane scans except
         // by access control and rate limits.
-        if self.acl.check(&client) != AclDecision::Allow
-            || self.rate_limiters.check(&client) == RateDecision::Throttle
-        {
+        if self.acl.check(&client) != AclDecision::Allow {
             return ControlFlow::Break(Wire::Fallback);
         }
         write_block_wire(
@@ -804,6 +817,13 @@ impl NativeServer {
             f.edns_buffer,
             out,
         );
+        // As for a hit: the structured path truncates it, and no limiter is charged yet.
+        if out.buf.len() > out.limit()
+            || self.rate_limiters.check(&client) == RateDecision::Throttle
+        {
+            out.clear();
+            return ControlFlow::Break(Wire::Fallback);
+        }
         Self::count_fast_answer(&client, &qname, qtype, &[]);
         if let Some(recorder) = self.events() {
             let timer = onetdns_control::RequestTimer::start_at(now);
