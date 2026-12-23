@@ -68,8 +68,8 @@ thread_local! {
     static RECV_BUFFER: std::cell::RefCell<Vec<u8>> = std::cell::RefCell::new(vec![0; 65_535]);
 }
 
-/// Non-blocking socket for the target's address family. `QuotaExceeded` means no upstream socket
-/// was free.
+/// Non-blocking socket for the target's address family. `QuotaExceeded` means no socket was to be
+/// had, so the server goes unasked.
 fn open_outgoing(target: SocketAddr) -> std::io::Result<upstream::Socket<UdpSocket>> {
     let opened = upstream::udp(onetdns_forward::outgoing_bind(target))
         .and_then(|sock| sock.set_nonblocking(true).map(|()| sock));

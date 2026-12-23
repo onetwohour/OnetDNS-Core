@@ -45,8 +45,8 @@ pub struct Socket<S> {
 }
 
 impl<S> Socket<S> {
-    /// Runs `open` in a free place; while none is free it opens nothing and fails with
-    /// `QuotaExceeded`.
+    /// Runs `open` in a free place. It fails with `QuotaExceeded` while no place is free, opening
+    /// nothing, and when the host has no socket to give: either way no server was asked.
     fn open(open: impl FnOnce() -> io::Result<S>) -> io::Result<Self> {
         let place = OPEN.take(limit()).ok_or_else(|| {
             io::Error::new(
@@ -54,11 +54,31 @@ impl<S> Socket<S> {
                 "Too many sockets to upstream servers are already open",
             )
         })?;
+        let socket = open().map_err(|error| {
+            if host_out_of_sockets(&error) {
+                io::Error::new(io::ErrorKind::QuotaExceeded, error)
+            } else {
+                error
+            }
+        })?;
         Ok(Self {
-            socket: open()?,
+            socket,
             _place: place,
         })
     }
+}
+
+/// Out of descriptors, in the process or the system, or of kernel memory for socket buffers.
+fn host_out_of_sockets(error: &io::Error) -> bool {
+    #[cfg(unix)]
+    const CODES: [i32; 3] = [libc::EMFILE, libc::ENFILE, libc::ENOBUFS];
+    // WSAEMFILE and WSAENOBUFS.
+    #[cfg(windows)]
+    const CODES: [i32; 2] = [10024, 10055];
+    error.kind() == io::ErrorKind::OutOfMemory
+        || error
+            .raw_os_error()
+            .is_some_and(|code| CODES.contains(&code))
 }
 
 impl<S> Deref for Socket<S> {

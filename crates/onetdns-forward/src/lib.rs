@@ -161,7 +161,7 @@ pub(crate) fn validate_response(
     Ok(())
 }
 
-/// `QuotaExceeded` is the upstream socket limit: `onetdns_core::upstream` opened nothing.
+/// `QuotaExceeded` means `onetdns_core::upstream` had no socket to give, so nothing was sent.
 pub(crate) fn io_err(e: std::io::Error) -> ForwardError {
     match e.kind() {
         ErrorKind::WouldBlock | ErrorKind::TimedOut => ForwardError::Timeout,
