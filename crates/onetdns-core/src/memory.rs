@@ -45,6 +45,8 @@ pub enum Holder {
     SharedCacheWrites,
     /// First frames of encrypted TCP connections, read before a thread takes the connection.
     FirstFrames,
+    /// Management API requests, read before a thread takes the connection.
+    ControlRequests,
 }
 
 impl Holder {
@@ -58,7 +60,8 @@ impl Holder {
             | Self::DnscryptKeys
             | Self::ExtraWorkers
             | Self::SharedCacheWrites
-            | Self::FirstFrames => 7,
+            | Self::FirstFrames
+            | Self::ControlRequests => 8,
         };
         limit() / 2 / holders
     }
@@ -158,6 +161,103 @@ impl Drop for Share {
             .used
             .fetch_sub(*self.held.get_mut(), Ordering::Relaxed);
         self.budget.shares.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Bytes whose memory a [`Share`] pays for. The buffer doubles as it grows, so bytes that arrive
+/// one at a time are not each copied with all that came before.
+#[derive(Debug)]
+pub struct Buffer {
+    bytes: Vec<u8>,
+    share: Share,
+}
+
+impl Buffer {
+    pub fn new(share: Share) -> Self {
+        Self {
+            bytes: Vec::new(),
+            share,
+        }
+    }
+
+    pub fn share(&self) -> &Share {
+        &self.share
+    }
+
+    /// Appends `more`, doubling the buffer no further than `limit`, the most it is meant to hold.
+    /// False, appending nothing, when the share or the allocator refuses the room.
+    pub fn extend(&mut self, more: &[u8], limit: usize) -> bool {
+        let needed = self.bytes.len() + more.len();
+        let capacity = self.bytes.capacity();
+        if needed > capacity {
+            let target = (capacity * 2).min(limit).max(needed);
+            if !self.share.resize(capacity, target) {
+                return false;
+            }
+            if self
+                .bytes
+                .try_reserve_exact(target - self.bytes.len())
+                .is_err()
+            {
+                self.share.resize(target, capacity);
+                return false;
+            }
+        }
+        self.bytes.extend_from_slice(more);
+        true
+    }
+
+    /// The bytes, and the share that pays for them until its owner lets it go.
+    pub fn into_parts(self) -> (Vec<u8>, Share) {
+        (self.bytes, self.share)
+    }
+}
+
+impl std::ops::Deref for Buffer {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+/// Bytes read ahead of a reader, handed to it first. They and the share that pays for them go once
+/// they are read.
+#[derive(Debug, Default)]
+pub struct Replay {
+    bytes: Vec<u8>,
+    offset: usize,
+    _share: Option<Share>,
+}
+
+impl Replay {
+    pub fn new(bytes: Vec<u8>, share: Option<Share>) -> Self {
+        Self {
+            bytes,
+            offset: 0,
+            _share: share,
+        }
+    }
+
+    /// Copies what is left into `output` and says how much; zero once all of it is read.
+    pub fn read(&mut self, output: &mut [u8]) -> usize {
+        let left = &self.bytes[self.offset..];
+        let count = left.len().min(output.len());
+        output[..count].copy_from_slice(&left[..count]);
+        self.offset += count;
+        if self.offset == self.bytes.len() {
+            *self = Self::default();
+        }
+        count
+    }
+
+    pub fn unread(&self) -> &[u8] {
+        &self.bytes[self.offset..]
+    }
+
+    pub fn into_unread(mut self) -> Vec<u8> {
+        self.bytes.drain(..self.offset);
+        self.bytes
     }
 }
 
@@ -291,7 +391,70 @@ mod cgroup {
 mod tests {
     use std::sync::Arc;
 
-    use super::{Budget, Share};
+    use super::{Budget, Buffer, Replay, Share};
+
+    #[test]
+    /// Replayed bytes come out in order across reads, and their share goes once the last is read.
+    fn a_replay_lets_its_share_go_once_read() {
+        let budget = Arc::new(Budget::new(100));
+        let share = Share::new(budget.clone());
+        assert!(share.resize(0, 10));
+        let mut replay = Replay::new(b"abcdef".to_vec(), Some(share));
+        let mut output = [0; 4];
+        assert_eq!(replay.read(&mut output), 4);
+        assert_eq!(&output, b"abcd");
+        assert_eq!(replay.unread(), b"ef");
+        assert_eq!(budget.used(), 10, "다 읽기 전에 몫을 놓았습니다");
+        assert_eq!(replay.read(&mut output), 2);
+        assert_eq!(budget.used(), 0, "다 읽은 뒤에도 몫을 쥐고 있습니다");
+        assert_eq!(replay.read(&mut output), 0);
+    }
+
+    #[test]
+    /// Bytes arriving one at a time move the buffer a logarithmic number of times, not once each.
+    /// The buffer stops doubling at its limit, the share pays for what it holds, and the payment
+    /// goes back with the share.
+    fn a_buffer_doubles_up_to_its_limit() {
+        const LIMIT: usize = 100_000;
+        let budget = Arc::new(Budget::new(LIMIT));
+        let mut buffer = Buffer::new(Share::new(budget.clone()));
+        let mut moves = 0;
+        while buffer.len() < LIMIT {
+            let capacity = buffer.bytes.capacity();
+            assert!(buffer.extend(&[0], LIMIT));
+            moves += usize::from(buffer.bytes.capacity() != capacity);
+        }
+        assert!(
+            moves <= LIMIT.next_power_of_two().ilog2() as usize + 1,
+            "버퍼를 {moves}번 옮겼습니다"
+        );
+        assert_eq!(
+            buffer.bytes.capacity(),
+            LIMIT,
+            "한도를 넘어 두 배로 자랐습니다"
+        );
+        assert_eq!(budget.used(), LIMIT);
+        let (bytes, share) = buffer.into_parts();
+        assert_eq!(bytes.len(), LIMIT);
+        drop(share);
+        assert_eq!(budget.used(), 0, "몫이 치른 것을 돌려주지 않았습니다");
+    }
+
+    #[test]
+    /// A buffer whose share may not grow keeps what it had.
+    fn a_refused_buffer_appends_nothing() {
+        let budget = Arc::new(Budget::new(100));
+        let other = Share::new(budget.clone());
+        assert!(other.resize(0, 100));
+        let mut buffer = Buffer::new(Share::new(budget.clone()));
+        assert!(buffer.extend(&[1; 40], 1000), "몫 안의 증가를 거절했습니다");
+        assert!(
+            !buffer.extend(&[2; 20], 1000),
+            "찬 예산에서 몫을 넘는 증가를 내줬습니다"
+        );
+        assert_eq!(&*buffer, &[1; 40]);
+        assert_eq!(buffer.share().held(), 40);
+    }
 
     #[test]
     fn a_share_past_the_room_left_grows_only_within_its_part() {
@@ -385,6 +548,7 @@ mod tests {
             ExtraWorkers,
             SharedCacheWrites,
             FirstFrames,
+            ControlRequests,
         ];
         assert!(holders.iter().all(|holder| holder.bytes() > 0));
         assert!(

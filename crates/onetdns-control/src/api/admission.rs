@@ -2,9 +2,10 @@
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use onetdns_core::memory::{Budget, Buffer, Holder, Replay, Share};
 use onetdns_core::poll::{AsSocket, Interest};
 use onetdns_core::MutexExt;
 use onetdns_tls::record::{ClientHelloScan, MAX_CLIENT_HELLO_PREFIX};
@@ -207,45 +208,30 @@ impl Write for SharedTcp {
 /// shutdown are enforced by the wrapping `DeadlineTcp`.
 pub(super) struct AdmittedTcp {
     stream: SharedTcp,
-    /// Request bytes admission already read.
-    prefix: Vec<u8>,
-    prefix_offset: usize,
-    /// Returns the global admission byte budget when the prefix is dropped.
-    _admission_bytes: Option<AdmissionBytesGuard>,
+    prefix: Replay,
 }
 
 impl AdmittedTcp {
-    pub(super) fn new(
-        stream: SharedTcp,
-        prefix: Vec<u8>,
-        admission_bytes: Option<AdmissionBytesGuard>,
-    ) -> Self {
+    /// `share` pays for `prefix` until it is read.
+    pub(super) fn new(stream: SharedTcp, prefix: Vec<u8>, share: Option<Share>) -> Self {
         Self {
             stream,
-            prefix,
-            prefix_offset: 0,
-            _admission_bytes: admission_bytes,
+            prefix: Replay::new(prefix, share),
         }
+    }
+
+    /// Admission bytes not read yet.
+    pub(super) fn unread_prefix(&self) -> &[u8] {
+        self.prefix.unread()
     }
 }
 
 impl Read for AdmittedTcp {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        if self.prefix_offset < self.prefix.len() {
-            let available = &self.prefix[self.prefix_offset..];
-            let copied = available.len().min(buf.len());
-            buf[..copied].copy_from_slice(&available[..copied]);
-            self.prefix_offset += copied;
-            return Ok(copied);
+        match self.prefix.read(buf) {
+            0 => self.stream.read(buf),
+            copied => Ok(copied),
         }
-        self.stream.read(buf)
-    }
-}
-
-impl AdmittedTcp {
-    /// Admission bytes not read yet.
-    pub(super) fn unread_prefix(&self) -> &[u8] {
-        &self.prefix[self.prefix_offset..]
     }
 }
 
@@ -279,58 +265,13 @@ impl Drop for ActiveConnectionGuard {
     }
 }
 
-/// This connection's share of the global memory budget for unauthenticated request bytes.
-pub(super) struct AdmissionBytesGuard {
-    /// Bytes reserved by every pending or active connection.
-    total: Arc<std::sync::atomic::AtomicUsize>,
-    held: usize,
-}
-
-impl AdmissionBytesGuard {
-    pub(super) fn new(total: Arc<std::sync::atomic::AtomicUsize>) -> Self {
-        Self { total, held: 0 }
-    }
-
-    /// Reserves as much as fits under the global limit, atomically.
-    fn reserve(&mut self, wanted: usize) -> usize {
-        use std::sync::atomic::Ordering;
-        let mut current = self.total.load(Ordering::Acquire);
-        loop {
-            let granted = wanted.min(MAX_CONTROL_ADMISSION_BYTES.saturating_sub(current));
-            if granted == 0 {
-                return 0;
-            }
-            match self.total.compare_exchange_weak(
-                current,
-                current + granted,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => {
-                    self.held += granted;
-                    return granted;
-                }
-                Err(observed) => current = observed,
-            }
-        }
-    }
-
-    /// Returns reserved bytes that were not read.
-    fn release(&mut self, bytes: usize) {
-        if bytes == 0 {
-            return;
-        }
-        debug_assert!(bytes <= self.held);
-        self.held -= bytes;
-        self.total
-            .fetch_sub(bytes, std::sync::atomic::Ordering::AcqRel);
-    }
-}
-
-impl Drop for AdmissionBytesGuard {
-    fn drop(&mut self) {
-        self.release(self.held);
-    }
+/// The memory the requests of every management listener may hold before a thread takes them. It is
+/// apart from that of the DNS listeners, so filling a DNS port does not keep anyone off this API.
+pub(super) fn request_budget() -> Arc<Budget> {
+    static BUDGET: OnceLock<Arc<Budget>> = OnceLock::new();
+    BUDGET
+        .get_or_init(|| Arc::new(Budget::new(Holder::ControlRequests.bytes())))
+        .clone()
 }
 
 /// Takes a slot atomically; `None` when all are taken.
@@ -369,8 +310,6 @@ pub(super) fn acquire_stream_slot() -> Option<StreamSlotGuard> {
 }
 
 pub(super) const CONTROL_ADMISSION_READ_BYTES: usize = 16 * 1024;
-/// Unauthenticated request bytes one listener holds.
-const MAX_CONTROL_ADMISSION_BYTES: usize = 8 * 1024 * 1024;
 
 /// A control connection held without a thread until its request is complete.
 pub(super) struct PendingControlConnection {
@@ -380,9 +319,8 @@ pub(super) struct PendingControlConnection {
     pub(super) accepted: Instant,
     /// Counted from accept.
     pub(super) deadline: Instant,
-    /// Request bytes admission read so far.
-    pub(super) received: Vec<u8>,
-    pub(super) admission_bytes: AdmissionBytesGuard,
+    /// Request bytes admission read so far, paid for by a share of `request_budget`.
+    pub(super) received: Buffer,
     /// Counts toward the connection limit while pending.
     pub(super) guard: ActiveConnectionGuard,
     pub(super) awaiting: Awaiting,
@@ -460,7 +398,7 @@ pub(super) enum ControlAdmissionState {
     Ready,
     /// The peer closed before completing the request.
     Closed,
-    /// The global unauthenticated byte budget is full.
+    /// The memory for requests is spent, and this one keeps more than its part or would need to.
     Overloaded,
 }
 
@@ -529,18 +467,12 @@ pub(super) fn control_admission_state(
             return Ok(ControlAdmissionState::Ready);
         }
         let read_len = (required - pending.received.len()).min(scratch.len());
-        let reserved = pending.admission_bytes.reserve(read_len);
-        if reserved == 0 {
-            return Ok(ControlAdmissionState::Overloaded);
-        }
-        match pending.stream.read(&mut scratch[..reserved]) {
-            Ok(0) => {
-                pending.admission_bytes.release(reserved);
-                return Ok(ControlAdmissionState::Closed);
-            }
+        match pending.stream.read(&mut scratch[..read_len]) {
+            Ok(0) => return Ok(ControlAdmissionState::Closed),
             Ok(read) => {
-                pending.admission_bytes.release(reserved - read);
-                pending.received.extend_from_slice(&scratch[..read]);
+                if !pending.received.extend(&scratch[..read], required) {
+                    return Ok(ControlAdmissionState::Overloaded);
+                }
             }
             Err(error)
                 if matches!(
@@ -548,13 +480,9 @@ pub(super) fn control_admission_state(
                     std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
                 ) =>
             {
-                pending.admission_bytes.release(reserved);
                 return Ok(ControlAdmissionState::Pending);
             }
-            Err(error) => {
-                pending.admission_bytes.release(reserved);
-                return Err(error);
-            }
+            Err(error) => return Err(error),
         }
     }
 }
@@ -758,14 +686,13 @@ mod tests {
         let (server, peer) = listener.accept().unwrap();
         server.set_nonblocking(true).unwrap();
         let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let admission_total = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let budget = Arc::new(Budget::new(1 << 20));
         let mut pending = PendingControlConnection {
             stream: server,
             peer,
             accepted: Instant::now(),
             deadline: Instant::now() + Duration::from_secs(1),
-            received: Vec::new(),
-            admission_bytes: AdmissionBytesGuard::new(admission_total),
+            received: Buffer::new(Share::new(budget.clone())),
             guard: acquire_connection_slot(&active).unwrap(),
             awaiting: Awaiting::new(None),
         };
@@ -816,18 +743,23 @@ mod tests {
             stream,
             received,
             deadline,
-            admission_bytes,
             ..
         } = pending;
         stream.set_nonblocking(false).unwrap();
+        let (received, share) = received.into_parts();
         let mut reader = DeadlineTcp::new(
-            AdmittedTcp::new(SharedTcp::new(stream), received, Some(admission_bytes)),
+            AdmittedTcp::new(SharedTcp::new(stream), received, Some(share)),
             deadline,
         )
         .stop_on(Arc::new(std::sync::atomic::AtomicBool::new(false)));
         let mut received = vec![0u8; request.len()];
         reader.read_exact(&mut received).unwrap();
         assert_eq!(received, request, "기존 파서가 원래 요청을 그대로 봅니다");
+        assert_eq!(
+            budget.used(),
+            0,
+            "다 흘려 준 요청의 메모리를 연결이 끝날 때까지 쥡니다"
+        );
     }
 
     #[test]
@@ -836,14 +768,12 @@ mod tests {
         let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (server, peer) = listener.accept().unwrap();
         let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let admission_total = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let mut pending = PendingControlConnection {
             stream: server,
             peer,
             accepted: Instant::now(),
             deadline: Instant::now() + Duration::from_secs(1),
-            received: Vec::new(),
-            admission_bytes: AdmissionBytesGuard::new(admission_total),
+            received: Buffer::new(Share::new(request_budget())),
             guard: acquire_connection_slot(&active).unwrap(),
             awaiting: Awaiting::new(None),
         };
@@ -866,81 +796,66 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(5));
         }
-        assert_eq!(pending.received, b"G");
+        assert_eq!(&*pending.received, b"G");
     }
 
     #[test]
-    fn admission_byte_budget_is_bounded_and_released() {
-        use std::sync::atomic::Ordering;
-
-        let total = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let mut first = AdmissionBytesGuard::new(total.clone());
-        let mut second = AdmissionBytesGuard::new(total.clone());
-        let mut denied = AdmissionBytesGuard::new(total.clone());
-        assert_eq!(
-            first.reserve(MAX_CONTROL_ADMISSION_BYTES - 1),
-            MAX_CONTROL_ADMISSION_BYTES - 1
-        );
-        assert_eq!(second.reserve(2), 1);
-        assert_eq!(denied.reserve(1), 0);
-        assert_eq!(total.load(Ordering::Acquire), MAX_CONTROL_ADMISSION_BYTES);
-
-        drop(second);
-        assert_eq!(denied.reserve(1), 1);
-        drop(first);
-        drop(denied);
-        assert_eq!(total.load(Ordering::Acquire), 0);
-    }
-
-    #[test]
-    fn control_admission_reports_full_global_byte_budget() {
+    /// A request keeps its part of the memory for requests however full that is, and is turned
+    /// away once it would need more with no room left.
+    fn a_request_keeps_its_part_of_a_full_budget() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (server, peer) = listener.accept().unwrap();
+        server.set_nonblocking(true).unwrap();
         let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let admission_total = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let mut blocker = AdmissionBytesGuard::new(admission_total.clone());
-        assert_eq!(
-            blocker.reserve(MAX_CONTROL_ADMISSION_BYTES),
-            MAX_CONTROL_ADMISSION_BYTES
-        );
+        // Two shares make a part of 32 bytes, and the other share holds all 64.
+        let budget = Arc::new(Budget::new(64));
+        let other = Share::new(budget.clone());
+        assert!(other.resize(0, 64));
         let mut pending = PendingControlConnection {
             stream: server,
             peer,
             accepted: Instant::now(),
             deadline: Instant::now() + Duration::from_secs(1),
-            received: Vec::new(),
-            admission_bytes: AdmissionBytesGuard::new(admission_total),
+            received: Buffer::new(Share::new(budget.clone())),
             guard: acquire_connection_slot(&active).unwrap(),
             awaiting: Awaiting::new(None),
         };
-        pending.stream.set_nonblocking(true).unwrap();
-        client.write_all(b"G").unwrap();
-
         let mut scratch = [0u8; CONTROL_ADMISSION_READ_BYTES];
-        assert!(matches!(
-            control_admission_state(&mut pending, &mut scratch, TEST_MAX_BODY).unwrap(),
-            ControlAdmissionState::Overloaded
-        ));
-        assert!(pending.received.is_empty());
-        drop(blocker);
         // `write_all` only fills the send buffer; a single read may still find the socket empty.
         let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            assert!(matches!(
-                control_admission_state(&mut pending, &mut scratch, TEST_MAX_BODY).unwrap(),
-                ControlAdmissionState::Pending
-            ));
-            if !pending.received.is_empty() {
-                break;
-            }
+        client.write_all(b"GET / HTTP/1.1\r\n").unwrap();
+        while pending.received.len() < 16 {
+            assert!(
+                matches!(
+                    control_admission_state(&mut pending, &mut scratch, TEST_MAX_BODY).unwrap(),
+                    ControlAdmissionState::Pending
+                ),
+                "찬 예산에서 몫 안의 요청을 돌려보냈습니다"
+            );
             assert!(
                 Instant::now() < deadline,
                 "보낸 바이트가 받는 쪽에 도착하지 않았습니다"
             );
             std::thread::sleep(Duration::from_millis(1));
         }
-        assert_eq!(pending.received, b"G");
+        client.write_all(b"Host: localhost\r\nX: y\r\n").unwrap();
+        loop {
+            match control_admission_state(&mut pending, &mut scratch, TEST_MAX_BODY).unwrap() {
+                ControlAdmissionState::Overloaded => break,
+                ControlAdmissionState::Pending => {}
+                _ => panic!("몫을 넘는 요청을 돌려보내지 않았습니다"),
+            }
+            assert!(
+                Instant::now() < deadline,
+                "몫을 넘는 요청을 돌려보내지 않았습니다"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            pending.received.share().held() <= 32,
+            "몫을 넘어 쥐었습니다"
+        );
     }
 
     #[test]

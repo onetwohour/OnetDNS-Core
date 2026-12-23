@@ -6,9 +6,10 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use onetdns_core::memory::Share;
 use onetdns_core::tcp::DeadlineTcp;
 
-use super::admission::{AdmissionBytesGuard, AdmittedTcp, SharedTcp};
+use super::admission::{AdmittedTcp, SharedTcp};
 use super::auth::Auth;
 use super::caller::{control_caller, Caller, HostRejection};
 use super::controls::FilterApply;
@@ -72,13 +73,13 @@ pub(super) fn handle_conn_until_shutdown(
     shutdown: Arc<std::sync::atomic::AtomicBool>,
     request_deadline: Instant,
     prefix: Vec<u8>,
-    admission_bytes: Option<AdmissionBytesGuard>,
+    share: Option<Share>,
 ) -> std::io::Result<()> {
     let end = ConnectionEnd {
         drain: Some(shutdown),
         stop: Vec::new(),
     };
-    handle_conn_inner(stream, st, &end, request_deadline, prefix, admission_bytes)
+    handle_conn_inner(stream, st, &end, request_deadline, prefix, share)
 }
 
 /// Whether a `Prefer` header value contains `respond-async` (RFC 7240).
@@ -93,19 +94,20 @@ fn prefers_respond_async(value: &str) -> bool {
 
 /// Reads the request line and headers within limits, checks Host and Origin, reads the body,
 /// authenticates, then routes. State-changing requests take the mutation lock, or concurrent
-/// config applies overwrite each other.
+/// config applies overwrite each other. `share` pays for `prefix`, the bytes admission already
+/// read, until the request is read past them.
 pub(super) fn handle_conn_inner(
     stream: SharedTcp,
     st: &AppState,
     end: &ConnectionEnd,
     request_deadline: Instant,
     prefix: Vec<u8>,
-    admission_bytes: Option<AdmissionBytesGuard>,
+    share: Option<Share>,
 ) -> std::io::Result<()> {
     let peer = stream.peer_addr().ok();
     let local_port = stream.local_addr()?.port();
     let mut deadline_stream = DeadlineTcp::new(
-        AdmittedTcp::new(stream.clone(), prefix, admission_bytes),
+        AdmittedTcp::new(stream.clone(), prefix, share),
         request_deadline,
     );
     if let Some(drain) = &end.drain {

@@ -5,12 +5,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use onetdns_core::listen::{accept_may_continue, ACCEPT_RETRY};
+use onetdns_core::memory::{Budget, Buffer, Share};
 use onetdns_core::poll::{AsSocket, Bell, Interest, PacedPoll};
 use onetdns_core::tcp::{DeadlineTcp, DRAIN_IDLE};
 use onetdns_core::MutexExt;
 
 use super::admission::{
-    acquire_connection_slot, control_admission_state, AdmissionBytesGuard, AdmittedTcp, Awaiting,
+    acquire_connection_slot, control_admission_state, request_budget, AdmittedTcp, Awaiting,
     ControlAdmissionState, PendingControlConnection, SharedTcp, CONTROL_ADMISSION_READ_BYTES,
 };
 use super::failures::record_control_error;
@@ -64,7 +65,6 @@ fn spawn_control_connection(
         accepted: _,
         deadline,
         received,
-        admission_bytes,
         guard,
         awaiting,
     } = pending;
@@ -72,6 +72,7 @@ fn spawn_control_connection(
         record_control_error("socket_blocking", Some(peer), error);
         return;
     }
+    let (received, share) = received.into_parts();
     let stream = SharedTcp::new(stream);
     let st = state.clone();
     let connection_shutdown = shutdown.clone();
@@ -87,10 +88,10 @@ fn spawn_control_connection(
                     connection_shutdown,
                     deadline,
                     received,
-                    Some(admission_bytes),
+                    Some(share),
                 ),
                 Awaiting::Hello { config, .. } => {
-                    match accept_tls(stream, received, admission_bytes, &config, deadline) {
+                    match accept_tls(stream, received, share, &config, deadline) {
                         Ok(mut stream) => {
                             let served = handle_conn_until_shutdown(
                                 stream.clone(),
@@ -146,16 +147,16 @@ fn record_connection_end(peer: SocketAddr, served: std::io::Result<()>) {
 }
 
 /// Runs the TLS handshake within the request deadline, starting with the ClientHello admission read.
-/// The admission budget for the ClientHello is returned once the handshake ends.
+/// `share` pays for the ClientHello until the handshake has read it.
 fn accept_tls(
     stream: SharedTcp,
     client_hello: Vec<u8>,
-    admission_bytes: AdmissionBytesGuard,
+    share: Share,
     config: &onetdns_tls::ServerConfig,
     deadline: Instant,
 ) -> Result<SharedTcp, onetdns_tls::TlsError> {
     let mut handshake = DeadlineTcp::new(
-        AdmittedTcp::new(stream.clone(), client_hello, Some(admission_bytes)),
+        AdmittedTcp::new(stream.clone(), client_hello, Some(share)),
         deadline,
     );
     let conn = onetdns_tls::server_handshake(&mut handshake, config)?;
@@ -163,8 +164,9 @@ fn accept_tls(
 }
 
 /// Reads the pending connections `readable` picks by index, hands over those whose request is
-/// complete, and cuts those past their deadline. It goes from the back, so a `swap_remove` moves
-/// only a connection already handled.
+/// complete, and cuts those past their deadline or, while the memory for requests is overspent,
+/// past their part of it. It goes from the back, so a `swap_remove` moves only a connection already
+/// handled.
 fn promote_control_connections(
     pending: &mut Vec<PendingControlConnection>,
     readable: impl Fn(usize) -> bool,
@@ -190,10 +192,14 @@ fn promote_control_connections(
             }
             continue;
         }
-        if !readable(index) {
+        let admission = if !pending[index].received.share().fits() {
+            Ok(ControlAdmissionState::Overloaded)
+        } else if readable(index) {
+            control_admission_state(&mut pending[index], scratch, state.max_body)
+        } else {
             continue;
-        }
-        match control_admission_state(&mut pending[index], scratch, state.max_body) {
+        };
+        match admission {
             Ok(ControlAdmissionState::Pending) => {}
             Ok(ControlAdmissionState::Closed) => {
                 pending.swap_remove(index);
@@ -229,8 +235,8 @@ struct Intake {
     certificate: Option<CertificateSource>,
     /// Connections pending or served, against the connection limit.
     active: Arc<std::sync::atomic::AtomicUsize>,
-    /// Request bytes the pending connections hold, against the admission budget.
-    admission_bytes: Arc<std::sync::atomic::AtomicUsize>,
+    /// What pending requests are read into.
+    requests: Arc<Budget>,
 }
 
 impl Intake {
@@ -302,8 +308,7 @@ impl Intake {
             peer,
             accepted,
             deadline: accepted + Duration::from_secs(CONTROL_READ_TIMEOUT_SECS),
-            received: Vec::new(),
-            admission_bytes: AdmissionBytesGuard::new(self.admission_bytes.clone()),
+            received: Buffer::new(Share::new(self.requests.clone())),
             guard,
             awaiting: Awaiting::new(tls),
         })
@@ -484,7 +489,7 @@ fn serve_listener_with(
     let intake = Intake {
         certificate,
         active: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-        admission_bytes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        requests: request_budget(),
     };
     let mut connections = Vec::new();
     let mut pending: Vec<PendingControlConnection> = Vec::new();
@@ -661,30 +666,83 @@ mod tests {
         server.join().unwrap();
     }
 
-    #[test]
-    fn tls_admission_rejects_a_client_hello_longer_than_the_protocol_allows() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    /// `bytes` read so far, paid for by a share of `budget`.
+    fn received(budget: &Arc<Budget>, bytes: &[u8]) -> Buffer {
+        let mut received = Buffer::new(Share::new(budget.clone()));
+        assert!(received.extend(bytes, bytes.len()));
+        received
+    }
+
+    /// A connection waiting in admission with `received` read, and its client end.
+    fn waiting(
+        listener: &TcpListener,
+        active: &Arc<std::sync::atomic::AtomicUsize>,
+        received: Buffer,
+        tls: Option<Arc<onetdns_tls::ServerConfig>>,
+    ) -> (TcpStream, PendingControlConnection) {
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (server, peer) = listener.accept().unwrap();
         server.set_nonblocking(true).unwrap();
-        let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let mut pending = PendingControlConnection {
+        let pending = PendingControlConnection {
             stream: server,
             peer,
             accepted: Instant::now(),
-            deadline: Instant::now() + Duration::from_secs(1),
-            received: vec![22, 3, 1, 0, 4, 1, 3, 0, 0],
-            admission_bytes: AdmissionBytesGuard::new(Arc::new(
-                std::sync::atomic::AtomicUsize::new(0),
-            )),
-            guard: acquire_connection_slot(&active).unwrap(),
-            awaiting: Awaiting::new(Some(test_certificate())),
+            deadline: Instant::now() + Duration::from_secs(30),
+            received,
+            guard: acquire_connection_slot(active).unwrap(),
+            awaiting: Awaiting::new(tls),
         };
+        (client, pending)
+    }
+
+    #[test]
+    fn tls_admission_rejects_a_client_hello_longer_than_the_protocol_allows() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hello = received(&request_budget(), &[22, 3, 1, 0, 4, 1, 3, 0, 0]);
+        let (_client, mut pending) = waiting(&listener, &active, hello, Some(test_certificate()));
         let mut scratch = [0u8; CONTROL_ADMISSION_READ_BYTES];
         let error = control_admission_state(&mut pending, &mut scratch, TEST_MAX_BODY)
             .err()
             .expect("프로토콜보다 긴 ClientHello를 기다림");
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    /// While the memory for requests is overspent, a waiting request that keeps more than its part
+    /// is turned away though it sends nothing more, and one within its part stays.
+    fn an_overspent_budget_turns_away_the_request_past_its_part() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let budget = Arc::new(Budget::new(64));
+        // The first grows into room left. The second, within its part of 32, overspends.
+        let large = received(&budget, &[b'G'; 60]);
+        let (mut large_client, large) = waiting(&listener, &active, large, None);
+        let small = received(&budget, &[b'G'; 30]);
+        let (_small_client, small) = waiting(&listener, &active, small, None);
+        let small_peer = small.peer;
+        let mut pending = vec![large, small];
+        promote_control_connections(
+            &mut pending,
+            |_| false,
+            &test_state("adm", "ro"),
+            &Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            &mut Vec::new(),
+            &mut [0u8; CONTROL_ADMISSION_READ_BYTES],
+        );
+        assert_eq!(
+            pending.len(),
+            1,
+            "몫을 넘게 쥔 요청을 돌려보내지 않았습니다"
+        );
+        assert_eq!(pending[0].peer, small_peer, "몫 안의 요청을 돌려보냈습니다");
+        assert!(budget.used() <= budget.limit());
+        let mut response = String::new();
+        large_client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        large_client.read_to_string(&mut response).unwrap();
+        assert!(response.starts_with("HTTP/1.1 503"), "{response}");
     }
 
     fn https_client() -> onetdns_tls::ClientConfig {
