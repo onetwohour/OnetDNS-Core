@@ -1,2 +1,2 @@
-# 벤치 스크립트는 WSL sh로 실행된다. CRLF로 체크아웃되면 `sh -n`부터 실패한다.
-*.sh text eol=lf
+# Tests read the sources as text and WSL runs the shell scripts, so every checkout keeps LF.
+* text=auto eol=lf
