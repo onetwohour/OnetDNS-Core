@@ -3,7 +3,7 @@
 
 use std::io;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -17,6 +17,9 @@ pub(super) struct Disk {
     jobs: Option<Sender<Job>>,
     stopping: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
+    /// Transfers whose file work this thread does, counted by the transfers themselves. Each has
+    /// at most one job here at a time.
+    pub(super) transfers: AtomicUsize,
 }
 
 impl Disk {
@@ -41,6 +44,7 @@ impl Disk {
             jobs: Some(jobs),
             stopping,
             thread: Some(thread),
+            transfers: AtomicUsize::new(0),
         })
     }
 

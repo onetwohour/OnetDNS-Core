@@ -76,11 +76,13 @@ impl RootHandle {
 
         let name = CString::new(std::ffi::OsStr::new(name).as_bytes())
             .map_err(|_| std::io::Error::other("TFTP file name contains NUL"))?;
+        // Without O_NONBLOCK, a FIFO or device under this name would hold the disk thread in open,
+        // before the check below. Reading a regular file ignores the flag.
         let fd = unsafe {
             libc::openat(
                 self.dir.as_raw_fd(),
                 name.as_ptr(),
-                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
             )
         };
         if fd < 0 {
@@ -435,7 +437,8 @@ struct Server {
     uploads: Option<Disk>,
     /// Wakes the server thread when a disk job is done.
     bell: Bell,
-    /// Transfers at once; more are refused as busy.
+    /// Transfers at once; more are refused as busy. Uploads take at most half, so uploads held up
+    /// by their disk leave boots the other half.
     limit: usize,
 }
 
@@ -521,10 +524,15 @@ impl Server {
         let Some((op, name)) = self.admit(&buf[..len], client) else {
             return;
         };
-        if transfers.len() >= self.limit {
+        let uploads_full = op == Op::Write
+            && self
+                .uploads
+                .as_ref()
+                .is_some_and(|uploads| uploads.transfers.load(Ordering::Relaxed) >= self.limit / 2);
+        if transfers.len() >= self.limit || uploads_full {
             static BUSY: AtomicU64 = AtomicU64::new(0);
             if let Some(count) = sampled(&BUSY) {
-                onetdns_core::warn!(event = "tftp.busy", %client, limit = self.limit, count = count, "Rejected a TFTP request because the concurrent transfer limit was reached");
+                onetdns_core::warn!(event = "tftp.busy", %client, limit = self.limit, count = count, "Rejected a TFTP request because the concurrent transfer limit was reached; uploads take at most half of it");
             }
             let _ = self.sock.send_to(&error_packet(0, "Server busy"), client);
             return;
@@ -996,6 +1004,93 @@ mod tests {
         assert_eq!(left, 1, "상대가 포기한 업로드의 임시 파일이 남았다");
         uploader.set_nonblocking(true).unwrap();
         assert_eq!(header(&uploader), None, "포기한 상대에게 ACK 를 보냈다");
+    }
+
+    #[test]
+    /// Boots take the whole limit while nothing uploads, and uploads take at most half of it, so
+    /// uploads held up by their disk leave boots the rest.
+    fn held_up_uploads_leave_boots_the_rest() {
+        let root = ScratchDir::new();
+        std::fs::write(root.join("boot.bin"), [9u8; 100]).unwrap();
+        let server = serve(&root, |server| {
+            writable(server);
+            server.limit = 2;
+        });
+        let readers = [peer(), peer()];
+        let mut ports = Vec::new();
+        for reader in &readers {
+            reader
+                .send_to(&request(OP_RRQ, "boot.bin"), server.addr)
+                .unwrap();
+            let (op, number, _, from) = receive(reader).unwrap();
+            assert_eq!(
+                (op, number),
+                (OP_DATA, 1),
+                "업로드가 없는데 부팅이 한도를 다 쓰지 못했다"
+            );
+            ports.push(from);
+        }
+        for (reader, port) in readers.iter().zip(ports) {
+            reader.send_to(&packet(OP_ACK, 1, b""), port).unwrap();
+        }
+
+        let _held = server.uploads().hold();
+        let (first, second) = (peer(), peer());
+        first
+            .send_to(&request(OP_WRQ, "one.bin"), server.addr)
+            .unwrap();
+        second
+            .send_to(&request(OP_WRQ, "two.bin"), server.addr)
+            .unwrap();
+        assert_eq!(
+            header(&second),
+            Some((OP_ERROR, 0)),
+            "업로드가 한도의 절반을 넘게 차지했다"
+        );
+        let reader = peer();
+        reader
+            .send_to(&request(OP_RRQ, "boot.bin"), server.addr)
+            .unwrap();
+        assert_eq!(
+            header(&reader),
+            Some((OP_DATA, 1)),
+            "막힌 업로드가 부팅의 자리를 차지했다"
+        );
+    }
+
+    #[test]
+    /// A FIFO under the name asked for is refused at once, so it holds up no boot after it.
+    fn a_fifo_holds_up_no_boot() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let root = ScratchDir::new();
+        std::fs::write(root.join("boot.bin"), [9u8; 100]).unwrap();
+        let fifo = root.join("pipe");
+        let path = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: mkfifo reads only the NUL-terminated path, which outlives the call.
+        let made = unsafe { libc::mkfifo(path.as_ptr(), 0o600) };
+        assert_eq!(made, 0, "{}", std::io::Error::last_os_error());
+        let server = serve(&root, |_| {});
+        let client = peer();
+        client
+            .send_to(&request(OP_RRQ, "pipe"), server.addr)
+            .unwrap();
+        let answer = header(&client);
+        // A writer frees a disk thread held in open, so a failure here ends instead of hanging.
+        let _writer = OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&fifo);
+        assert_eq!(
+            answer,
+            Some((OP_ERROR, 1)),
+            "FIFO 를 여는 데서 디스크 스레드가 멈췄다"
+        );
+        client
+            .send_to(&request(OP_RRQ, "boot.bin"), server.addr)
+            .unwrap();
+        assert_eq!(header(&client), Some((OP_DATA, 1)));
     }
 
     #[test]

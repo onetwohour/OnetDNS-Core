@@ -8,7 +8,7 @@ use std::fs::File;
 use std::io::{self, Write};
 use std::net::{SocketAddr, UdpSocket};
 use std::os::unix::fs::FileExt;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -116,6 +116,7 @@ impl<'s> Transfer<'s> {
         disk: &'s Disk,
         job: Receiver<Done>,
     ) -> Self {
+        disk.transfers.fetch_add(1, Ordering::Relaxed);
         Transfer {
             sock,
             client,
@@ -432,6 +433,12 @@ impl<'s> Transfer<'s> {
     /// The number of the block after it.
     fn next(&self) -> u16 {
         self.number().wrapping_add(1)
+    }
+}
+
+impl Drop for Transfer<'_> {
+    fn drop(&mut self) {
+        self.disk.transfers.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
