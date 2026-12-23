@@ -67,7 +67,7 @@ impl RevocationChecker {
     /// `chain` must be the path TLS verification built; the certificate after the leaf is taken as
     /// its issuer. The chain the peer sent will not do: when a root issued the leaf directly, its
     /// second certificate is unverified, and a forged response signed with that key would pass.
-    pub fn check_chain(&self, chain: &[X509], now: i64) -> Result<RevocationStatus, String> {
+    pub fn check_chain(&self, chain: &[X509]) -> Result<RevocationStatus, String> {
         if self.mode == RevocationMode::Off {
             return Ok(RevocationStatus::Good);
         }
@@ -79,13 +79,13 @@ impl RevocationChecker {
         };
 
         let status = match self.mode {
-            RevocationMode::Ocsp => self.via_ocsp(leaf, issuer, now),
-            RevocationMode::Crl => self.via_crl(leaf, issuer, now),
+            RevocationMode::Ocsp => self.via_ocsp(leaf, issuer),
+            RevocationMode::Crl => self.via_crl(leaf, issuer),
             RevocationMode::Auto => {
-                let o = self.via_ocsp(leaf, issuer, now);
+                let o = self.via_ocsp(leaf, issuer);
                 match o {
                     Some(RevocationStatus::Good) | Some(RevocationStatus::Revoked) => o,
-                    _ => self.via_crl(leaf, issuer, now).or(o),
+                    _ => self.via_crl(leaf, issuer).or(o),
                 }
             }
             RevocationMode::Off => unreachable!(),
@@ -115,19 +115,20 @@ impl RevocationChecker {
         }
     }
 
-    fn via_ocsp(&self, leaf: &X509, issuer: &X509, now: i64) -> Option<RevocationStatus> {
+    fn via_ocsp(&self, leaf: &X509, issuer: &X509) -> Option<RevocationStatus> {
         first_definitive(&leaf.ocsp_urls, self.timeout, |url, remaining| {
-            self.ocsp_once(url, remaining, leaf, issuer, now)
+            self.ocsp_once(url, remaining, leaf, issuer)
         })
     }
 
+    /// Judges the answer by the clock after it arrived: a responder that signs on request stamps
+    /// the time it signed, which the clock before the request has not reached.
     fn ocsp_once(
         &self,
         url: &str,
         timeout: Duration,
         leaf: &X509,
         issuer: &X509,
-        now: i64,
     ) -> Option<RevocationStatus> {
         let mut request = onetdns_http::post(url)
             .header("Content-Type", "application/ocsp-request")
@@ -150,6 +151,7 @@ impl RevocationChecker {
             onetdns_core::debug!(event = "tls.ocsp_status_unexpected", url = %url, status = resp.status, "OCSP responder returned a non-200 status");
             return None;
         }
+        let now = onetdns_core::unix_now() as i64;
         match check_ocsp_response(&resp.body, issuer, &leaf.serial, now) {
             Ok(status) => Some(status),
             Err(e) => {
@@ -159,9 +161,9 @@ impl RevocationChecker {
         }
     }
 
-    fn via_crl(&self, leaf: &X509, issuer: &X509, now: i64) -> Option<RevocationStatus> {
+    fn via_crl(&self, leaf: &X509, issuer: &X509) -> Option<RevocationStatus> {
         first_definitive(&leaf.crl_urls, self.timeout, |url, remaining| {
-            self.crl_once(url, remaining, leaf, issuer, now)
+            self.crl_once(url, remaining, leaf, issuer)
         })
     }
 
@@ -171,7 +173,6 @@ impl RevocationChecker {
         timeout: Duration,
         leaf: &X509,
         issuer: &X509,
-        now: i64,
     ) -> Option<RevocationStatus> {
         let mut request = onetdns_http::get(url)
             .timeout(timeout)
@@ -201,7 +202,7 @@ impl RevocationChecker {
         if !crl.covers(leaf) {
             onetdns_core::debug!(event = "tls.crl_out_of_scope", url = %url, "The revocation list at this address does not cover the certificate");
         }
-        Some(crl.status(leaf, now))
+        Some(crl.status(leaf, onetdns_core::unix_now() as i64))
     }
 }
 
@@ -283,7 +284,6 @@ fn b64_decode(s: &str) -> Option<Vec<u8>> {
 /// For the dashboard.
 pub fn check_pem_chain_json(
     pem: &str,
-    now: i64,
     timeout: Duration,
     resolver: onetdns_http::HostResolver,
 ) -> Result<String, String> {
@@ -303,8 +303,8 @@ pub fn check_pem_chain_json(
         RevocationChecker::new(RevocationMode::Ocsp, true, timeout).with_resolver(resolver.clone());
     let crl_checker =
         RevocationChecker::new(RevocationMode::Crl, true, timeout).with_resolver(resolver);
-    let ocsp = ocsp_checker.via_ocsp(&leaf, &issuer, now);
-    let crl = crl_checker.via_crl(&leaf, &issuer, now);
+    let ocsp = ocsp_checker.via_ocsp(&leaf, &issuer);
+    let crl = crl_checker.via_crl(&leaf, &issuer);
 
     let revoked = ocsp == Some(RevocationStatus::Revoked) || crl == Some(RevocationStatus::Revoked);
     Ok(format!(
@@ -338,9 +338,7 @@ pub(crate) fn install_revocation_policy(cfg: &Config, resolver: onetdns_http::Ho
         RevocationChecker::new(mode, cfg.tls_revocation_softfail, Duration::from_secs(10))
             .with_resolver(resolver);
     onetdns_forward::set_revocation_hook(Box::new(move |chain, _host| {
-        checker
-            .check_chain(chain, onetdns_core::unix_now() as i64)
-            .map(|_| ())
+        checker.check_chain(chain).map(|_| ())
     }));
     onetdns_core::info!(event = "tls.revocation_check_enabled",
         mode = ?mode,
@@ -365,7 +363,7 @@ mod tests {
     #[test]
     fn off_mode_passes() {
         let c = RevocationChecker::new(RevocationMode::Off, false, Duration::from_secs(1));
-        assert_eq!(c.check_chain(&[], 0).unwrap(), RevocationStatus::Good);
+        assert_eq!(c.check_chain(&[]).unwrap(), RevocationStatus::Good);
     }
 
     #[test]
@@ -375,11 +373,11 @@ mod tests {
         let leaf = X509::parse(&certs[0]).unwrap();
         let soft = RevocationChecker::new(RevocationMode::Ocsp, true, Duration::from_secs(1));
         assert_eq!(
-            soft.check_chain(std::slice::from_ref(&leaf), 0).unwrap(),
+            soft.check_chain(std::slice::from_ref(&leaf)).unwrap(),
             RevocationStatus::Unknown
         );
         let hard = RevocationChecker::new(RevocationMode::Ocsp, false, Duration::from_secs(1));
-        assert!(hard.check_chain(std::slice::from_ref(&leaf), 0).is_err());
+        assert!(hard.check_chain(std::slice::from_ref(&leaf)).is_err());
     }
 
     fn urls(names: &[&str]) -> Vec<String> {

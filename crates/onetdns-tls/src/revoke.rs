@@ -1,8 +1,9 @@
 //! Certificate revocation checks over OCSP responses and CRLs. Either must be signed by the issuer,
 //! and this side verifies that signature itself.
 //!
-//! A response without a next update time cannot be trusted forever; reusing a stale one makes a
-//! revoked certificate look alive.
+//! A revoked status counts whatever its times say. A good status counts only from its this update
+//! time to its next update time, so a replayed stale one cannot make a revoked certificate look
+//! alive.
 
 use crate::der::{self, bit_string_bytes, Der, Tlv};
 use crate::x509::{extensions, parse_time, scheme_from_sig_algid, Extension, X509};
@@ -17,9 +18,9 @@ const OID_SHA1: &[u8] = &[0x2b, 0x0e, 0x03, 0x02, 0x1a];
 const OID_DELTA_CRL_INDICATOR: &[u8] = &[0x55, 0x1d, 0x1b];
 /// Sets which of the issuer's certificates a CRL covers.
 const OID_ISSUING_DISTRIBUTION_POINT: &[u8] = &[0x55, 0x1d, 0x1c];
-const OCSP_CLOCK_SKEW_SECS: i64 = 300;
-/// Without a limit a stale response would stay valid forever.
-const OCSP_MAX_AGE_WITHOUT_NEXT_UPDATE_SECS: i64 = 24 * 60 * 60;
+/// Response and list times are whole seconds, so two clocks that agree within a second can still
+/// read a second apart.
+const CLOCK_TOLERANCE_SECS: i64 = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RevocationStatus {
@@ -188,8 +189,7 @@ fn parse_basic_ocsp(
         return Err(TlsError::BadCert);
     }
 
-    let (responder_id, produced_at, status) =
-        parse_response_data(tbs_tlv.value, issuer, leaf_serial, now)?;
+    let (responder_id, status) = parse_response_data(tbs_tlv.value, issuer, leaf_serial, now)?;
 
     let issuer_signed = responder_id_matches(&responder_id, issuer)
         && issuer.allows_digital_signature()
@@ -208,10 +208,6 @@ fn parse_basic_ocsp(
     if !issuer_signed && !delegated_signed {
         return Err(TlsError::BadSignature);
     }
-
-    if produced_at > now + OCSP_CLOCK_SKEW_SECS {
-        return Ok(RevocationStatus::Unknown);
-    }
     Ok(status)
 }
 
@@ -222,7 +218,7 @@ fn parse_response_data(
     issuer: &X509,
     leaf_serial: &[u8],
     now: i64,
-) -> Result<(ResponderId, i64, RevocationStatus), TlsError> {
+) -> Result<(ResponderId, RevocationStatus), TlsError> {
     let mut d = Der::new(tbs);
     let mut responder = d.next()?;
 
@@ -255,10 +251,10 @@ fn parse_response_data(
         let single = rs.expect(der::SEQUENCE)?;
         if let Some(status) = parse_single_response(single, issuer, leaf_serial, produced_at, now)?
         {
-            return Ok((responder_id, produced_at, status));
+            return Ok((responder_id, status));
         }
     }
-    Ok((responder_id, produced_at, RevocationStatus::Unknown))
+    Ok((responder_id, RevocationStatus::Unknown))
 }
 
 fn parse_responder_id(value: Tlv<'_>) -> Result<ResponderId, TlsError> {
@@ -295,8 +291,8 @@ fn responder_id_matches(id: &ResponderId, certificate: &X509) -> bool {
     }
 }
 
-/// Also checks the time window. A critical extension on the single response for this certificate
-/// makes the response unused, since single extensions are not interpreted either.
+/// Also checks that a good status is current. A critical extension on the single response for this
+/// certificate makes the response unused, since single extensions are not interpreted either.
 fn parse_single_response(
     single: &[u8],
     issuer: &X509,
@@ -332,7 +328,7 @@ fn parse_single_response(
         0x80 if cs.value.is_empty() => RevocationStatus::Good,
         0xA1 => {
             let mut revoked = Der::new(cs.value);
-            let revocation_time = parse_time(revoked.next()?)?;
+            parse_time(revoked.next()?)?;
             if !revoked.is_empty() {
                 let reason = revoked.next()?;
                 if reason.tag != der::context(0) || !revoked.is_empty() {
@@ -344,11 +340,7 @@ fn parse_single_response(
                     return Err(TlsError::BadCert);
                 }
             }
-            if revocation_time > now + OCSP_CLOCK_SKEW_SECS {
-                RevocationStatus::Unknown
-            } else {
-                RevocationStatus::Revoked
-            }
+            RevocationStatus::Revoked
         }
         0x82 if cs.value.is_empty() => RevocationStatus::Unknown,
         _ => return Err(TlsError::BadCert),
@@ -378,28 +370,19 @@ fn parse_single_response(
         }
     }
 
-    if this > now + OCSP_CLOCK_SKEW_SECS
-        || produced_at + OCSP_CLOCK_SKEW_SECS < this
-        || next.is_some_and(|next_update| next_update < this)
-    {
-        return Ok(Some(RevocationStatus::Unknown));
+    if status != RevocationStatus::Good {
+        return Ok(Some(status));
     }
-
-    if status == RevocationStatus::Revoked {
-        return Ok(Some(RevocationStatus::Revoked));
-    }
-
-    match next {
-        Some(next_update) if next_update < now - OCSP_CLOCK_SKEW_SECS => {
-            Ok(Some(RevocationStatus::Unknown))
-        }
-        None if this < now - OCSP_MAX_AGE_WITHOUT_NEXT_UPDATE_SECS
-            || produced_at < now - OCSP_MAX_AGE_WITHOUT_NEXT_UPDATE_SECS =>
-        {
-            Ok(Some(RevocationStatus::Unknown))
-        }
-        _ => Ok(Some(status)),
-    }
+    // Without a next update time the responder says newer information is always available
+    // (RFC 6960), so nothing says how long the status holds.
+    let current = next.is_some_and(|next| this <= next && now <= next + CLOCK_TOLERANCE_SECS)
+        && this.max(produced_at) <= now + CLOCK_TOLERANCE_SECS
+        && this <= produced_at + CLOCK_TOLERANCE_SECS;
+    Ok(Some(if current {
+        RevocationStatus::Good
+    } else {
+        RevocationStatus::Unknown
+    }))
 }
 
 /// Another hash would not match the request this side built.
@@ -423,7 +406,7 @@ fn normalize_positive_integer(value: &[u8]) -> &[u8] {
 
 /// A CRL whose signature has been verified.
 pub struct Crl {
-    revoked: Vec<(Vec<u8>, i64)>,
+    revoked: Vec<Vec<u8>>,
     pub this_update: i64,
     pub next_update: Option<i64>,
     scope: CrlScope,
@@ -604,7 +587,7 @@ impl Crl {
     /// A critical entry extension that cannot be interpreted makes the whole CRL unused. Other
     /// extensions, such as reason codes and invalidity dates, do not change whether a certificate
     /// is revoked, so they are skipped.
-    fn collect_revoked(seq_of: &[u8], out: &mut Vec<(Vec<u8>, i64)>) -> Result<(), TlsError> {
+    fn collect_revoked(seq_of: &[u8], out: &mut Vec<Vec<u8>>) -> Result<(), TlsError> {
         let mut entries = Der::new(seq_of);
         while !entries.is_empty() {
             let entry = entries.next()?;
@@ -613,7 +596,7 @@ impl Crl {
             }
             let mut fields = Der::new(entry.value);
             let serial = fields.expect(der::INTEGER)?.to_vec();
-            let revoked_at = parse_time(fields.next()?)?;
+            parse_time(fields.next()?)?;
             if !fields.is_empty() {
                 let entry_extensions = fields.expect(der::SEQUENCE)?;
                 if !fields.is_empty()
@@ -622,7 +605,7 @@ impl Crl {
                     return Err(TlsError::BadCert);
                 }
             }
-            out.push((serial, revoked_at));
+            out.push(serial);
         }
         Ok(())
     }
@@ -633,33 +616,28 @@ impl Crl {
         self.scope.covers(cert)
     }
 
-    /// Unknown when the CRL does not cover the certificate or is itself stale. Serials are compared
-    /// with leading zeros stripped, as in OCSP.
+    /// Unknown when the CRL does not cover the certificate, or does not list it and is not current.
+    /// Serials are compared with leading zeros stripped, as in OCSP.
     pub fn status(&self, cert: &X509, now: i64) -> RevocationStatus {
         if !self.covers(cert) {
             return RevocationStatus::Unknown;
         }
         let serial = normalize_positive_integer(&cert.serial);
-        if let Some((_, revoked_at)) = self
+        if self
             .revoked
             .iter()
-            .find(|(value, _)| normalize_positive_integer(value) == serial)
+            .any(|value| normalize_positive_integer(value) == serial)
         {
-            return if *revoked_at <= now + OCSP_CLOCK_SKEW_SECS {
-                RevocationStatus::Revoked
-            } else {
-                RevocationStatus::Unknown
-            };
+            return RevocationStatus::Revoked;
         }
-
-        if self.this_update > now + 300 {
-            return RevocationStatus::Unknown;
-        }
-        match self.next_update {
-            Some(nu) if nu < now - 300 => RevocationStatus::Unknown,
-
-            None => RevocationStatus::Unknown,
-            _ => RevocationStatus::Good,
+        let current = self.this_update <= now + CLOCK_TOLERANCE_SECS
+            && self
+                .next_update
+                .is_some_and(|next| now <= next + CLOCK_TOLERANCE_SECS);
+        if current {
+            RevocationStatus::Good
+        } else {
+            RevocationStatus::Unknown
         }
     }
 }
@@ -875,29 +853,94 @@ mod tests {
         );
     }
 
-    #[test]
-    fn ocsp_good_without_next_update_expires() {
+    /// The status at `now` of a response for `leaf` with these times.
+    fn ocsp_status_at(
+        status_tag: u8,
+        produced_at: i64,
+        this: i64,
+        next: Option<i64>,
+        now: i64,
+    ) -> RevocationStatus {
         let (ca, leaf, sk, _) = gen_ca_and_leaf();
-        let now = 1_700_000_000i64;
         let response = build_basic_ocsp_custom(
             &sk,
             &ca,
             &leaf,
-            0,
-            now - OCSP_MAX_AGE_WITHOUT_NEXT_UPDATE_SECS - 1,
+            status_tag,
+            produced_at,
             sha1(&ca.subject_raw),
             sha1(&ca.public_key),
             leaf.serial.clone(),
-            now - OCSP_MAX_AGE_WITHOUT_NEXT_UPDATE_SECS - 1,
-            None,
+            this,
+            next,
             ca.subject_raw.clone(),
             &[],
             &[],
         );
+        check_ocsp_response(&wrap_ocsp(&response), &ca, &leaf.serial, now).unwrap()
+    }
+
+    #[test]
+    /// From the this update time to the next update time, with a second of clock difference either
+    /// way. Without a next update time, never.
+    fn ocsp_good_counts_only_between_its_update_times() {
+        use RevocationStatus::{Good, Unknown};
+        let now = 1_700_000_000i64;
+        let good = |produced_at, this, next| ocsp_status_at(0, produced_at, this, next, now);
+        assert_eq!(good(now, now - 60, Some(now + 60)), Good);
         assert_eq!(
-            check_ocsp_response(&wrap_ocsp(&response), &ca, &leaf.serial, now).unwrap(),
-            RevocationStatus::Unknown
+            good(now + 1, now + 1, Some(now + 60)),
+            Good,
+            "1초 앞선 응답자 시계를 받지 않았습니다"
         );
+        assert_eq!(
+            good(now + 2, now + 2, Some(now + 60)),
+            Unknown,
+            "2초 뒤에 시작하는 정상을 받았습니다"
+        );
+        assert_eq!(
+            good(now + 2, now - 60, Some(now + 60)),
+            Unknown,
+            "2초 뒤에 서명한 응답을 받았습니다"
+        );
+        assert_eq!(
+            good(now - 60, now - 30, Some(now + 60)),
+            Unknown,
+            "서명한 뒤의 상태라고 적힌 응답을 받았습니다"
+        );
+        assert_eq!(
+            good(now - 60, now - 60, Some(now - 1)),
+            Good,
+            "1초 뒤진 응답자 시계를 받지 않았습니다"
+        );
+        assert_eq!(
+            good(now - 60, now - 60, Some(now - 2)),
+            Unknown,
+            "2초 전에 끝난 정상을 받았습니다"
+        );
+        assert_eq!(
+            good(now, now, None),
+            Unknown,
+            "다음 갱신 시각이 없는 정상을 받았습니다"
+        );
+    }
+
+    #[test]
+    fn ocsp_revoked_counts_whatever_its_times() {
+        let now = 1_700_000_000i64;
+        let revoked = |produced_at, this, next| ocsp_status_at(1, produced_at, this, next, now);
+        for (produced_at, this, next) in [
+            (now + 3600, now + 3600, Some(now + 7200)),
+            (now - 7200, now - 7200, Some(now - 3600)),
+            (now - 60, now, Some(now - 30)),
+            (now, now, None),
+        ] {
+            assert_eq!(
+                revoked(produced_at, this, next),
+                RevocationStatus::Revoked,
+                "시각 때문에 폐기를 알 수 없음으로 바꿨습니다: {produced_at} {this} {next:?}"
+            );
+        }
     }
 
     #[test]
@@ -1071,6 +1114,39 @@ mod tests {
         let mut other = leaf.clone();
         other.serial = vec![0x99, 0x88];
         assert_eq!(crl.status(&other, now), RevocationStatus::Good);
+    }
+
+    #[test]
+    /// A good status needs the list current, with a second of clock difference either way; a
+    /// listed certificate is revoked whatever the list's times.
+    fn crl_good_needs_a_current_list_and_revoked_does_not() {
+        use RevocationStatus::{Good, Revoked, Unknown};
+        let (ca, leaf, sk, _) = gen_ca_and_leaf();
+        let now = 1_700_000_000i64;
+        let crl = Crl::parse(&build_crl(&sk, &ca, &[&leaf.serial], now), &ca).unwrap();
+        let mut other = leaf.clone();
+        other.serial = vec![0x99, 0x88];
+        let (this_update, next_update) = (now - 600, now + 86400);
+
+        assert_eq!(crl.status(&other, this_update - 1), Good);
+        assert_eq!(
+            crl.status(&other, this_update - 2),
+            Unknown,
+            "2초 뒤에 나올 목록을 받았습니다"
+        );
+        assert_eq!(crl.status(&other, next_update + 1), Good);
+        assert_eq!(
+            crl.status(&other, next_update + 2),
+            Unknown,
+            "2초 전에 끝난 목록을 받았습니다"
+        );
+        for at in [this_update - 3600, next_update + 3600] {
+            assert_eq!(
+                crl.status(&leaf, at),
+                Revoked,
+                "목록의 시각 때문에 폐기를 알 수 없음으로 바꿨습니다"
+            );
+        }
     }
 
     #[test]

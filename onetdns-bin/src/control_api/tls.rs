@@ -83,7 +83,6 @@ impl ControlDeps {
             .ok_or("`certificate_chain` is required")?;
         revoke::check_pem_chain_json(
             pem,
-            onetdns_core::unix_now() as i64,
             Duration::from_secs(10),
             self.blocklist_resolver.clone(),
         )
