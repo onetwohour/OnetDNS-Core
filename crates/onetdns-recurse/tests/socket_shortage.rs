@@ -50,7 +50,7 @@ fn every_place() -> Vec<upstream::Socket<UdpSocket>> {
 }
 
 /// The root. It delegates `deleg.` to `ns.other.` without glue and `v6.` to `ns.v6.` at `::1`
-/// alone, and answers any other name itself.
+/// alone, points `alias.` at `target.`, and answers any other name itself.
 fn spawn_root() -> SocketAddr {
     let sock = onetdns_core::udp::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let addr = sock.local_addr().unwrap();
@@ -89,6 +89,13 @@ fn spawn_root() -> SocketAddr {
                     Name::from_str("ns.v6.").unwrap(),
                     3600,
                     RData::Aaaa(Ipv6Addr::LOCALHOST),
+                ));
+            } else if asked == "alias" {
+                response.header.authoritative = true;
+                response.answers.push(Record::new(
+                    question.name.clone(),
+                    60,
+                    RData::Cname(Name::from_str("target.").unwrap()),
                 ));
             } else {
                 response.header.authoritative = true;
@@ -210,8 +217,27 @@ fn a_lane_without_a_socket_for_the_other_address_family_fails_as_busy() {
     );
 }
 
-/// Runs the reactor until its first completion, which must be a failure.
-fn failure(reactor: &mut Reactor, recursor: &Recursor) -> RecurseError {
+#[test]
+fn a_lane_follows_an_alias_without_a_second_socket() {
+    let _alone = alone();
+    let recursor = recursor(spawn_root());
+    let mut reactor = Reactor::new(ReactorConfig::default());
+    let name = Name::from_str("alias.").unwrap();
+    assert!(matches!(
+        reactor.submit(&recursor, name, RecordType::A, 1, Instant::now(), false),
+        SubmitOutcome::Accepted
+    ));
+    // The resolution holds the last socket; `target.` is asked with it.
+    let _held = every_place();
+    match complete(&mut reactor, &recursor) {
+        Completion::Answer(_, message) => assert_eq!(message.answers.len(), 2),
+        Completion::Fail(_, error) => panic!("별칭을 따라가다 실패했습니다: {error}"),
+        Completion::Retry(_) => panic!("별칭을 따라가지 않고 동기 경로로 넘겼습니다"),
+    }
+}
+
+/// Runs the reactor until its first completion.
+fn complete(reactor: &mut Reactor, recursor: &Recursor) -> Completion {
     let deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < deadline {
         let (mut fds, mut map) = (Vec::new(), Vec::new());
@@ -225,12 +251,18 @@ fn failure(reactor: &mut Reactor, recursor: &Recursor) -> RecurseError {
             reactor.pump(recursor, &fds, 0, &map, now, &mut out);
         }
         reactor.on_tick(recursor, now, &mut out);
-        match out.into_iter().next() {
-            Some(Completion::Fail(_, error)) => return error,
-            Some(Completion::Answer(..)) => panic!("소켓이 없는데 답했습니다"),
-            Some(Completion::Retry(_)) => panic!("소켓이 없는데 동기 경로로 넘겼습니다"),
-            None => {}
+        if let Some(completion) = out.into_iter().next() {
+            return completion;
         }
     }
     panic!("해석이 시간 안에 끝나지 않았습니다");
+}
+
+/// The failure the reactor's first completion reports.
+fn failure(reactor: &mut Reactor, recursor: &Recursor) -> RecurseError {
+    match complete(reactor, recursor) {
+        Completion::Fail(_, error) => error,
+        Completion::Answer(..) => panic!("소켓이 없는데 답했습니다"),
+        Completion::Retry(_) => panic!("소켓이 없는데 동기 경로로 넘겼습니다"),
+    }
 }

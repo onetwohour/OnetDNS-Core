@@ -132,6 +132,8 @@ impl Reactor {
                                 let remaining =
                                     slot.session.session_deadline.saturating_duration_since(now);
                                 let ns_budget = slot.ns_budget;
+                                // Closing this socket first lets the alias's target take its place.
+                                drop(slot.session);
                                 self.restart_root(
                                     r, root, hop.target, remaining, ns_budget, now, out,
                                 );
