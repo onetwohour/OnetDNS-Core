@@ -1,9 +1,10 @@
 //! RFC 8767 serve-stale: answers with expired responses when the backend fails.
 
 use std::collections::HashSet;
-use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::Duration;
 
+use onetdns_core::workers::Pool;
 use onetdns_core::{BoundedMap, MutexExt, Sharded, Uptime};
 use onetdns_proto::{ede_code, Edns, Message, Record, RecordType, ResponseCode};
 
@@ -33,13 +34,12 @@ impl StaleEntry {
 /// Keyed like the response cache below it.
 type StaleKey = FlightKey;
 type StaleStore = Arc<Sharded<BoundedMap<StaleKey, StaleEntry>>>;
-/// Cap on refreshes in flight; also the queue length.
-const MAX_STALE_REFRESHES: usize = 32;
-type StaleRefreshJob = Box<dyn FnOnce() + Send + 'static>;
-const STALE_REFRESH_WORKERS: usize = 8;
-static STALE_REFRESH_EXECUTOR: OnceLock<mpsc::SyncSender<StaleRefreshJob>> = OnceLock::new();
 /// Running refresh count, and the condvar waiting for it to reach 0.
 type StaleJobs = Arc<(Mutex<usize>, Condvar)>;
+
+/// A refresh resolves what the query that started it would have, so its thread comes out of the
+/// budget the query's would.
+static REFRESHES: Pool = Pool::new("onetdns-stale-refresh");
 
 /// Clears the in-flight mark and wakes waiters when a refresh ends.
 struct StaleRefreshGuard {
@@ -59,43 +59,18 @@ impl Drop for StaleRefreshGuard {
     }
 }
 
-/// Started on first use.
-fn stale_refresh_executor() -> &'static mpsc::SyncSender<StaleRefreshJob> {
-    STALE_REFRESH_EXECUTOR.get_or_init(|| {
-        let (tx, rx) = mpsc::sync_channel::<StaleRefreshJob>(MAX_STALE_REFRESHES);
-        let rx = Arc::new(Mutex::new(rx));
-        for index in 0..STALE_REFRESH_WORKERS {
-            let rx = rx.clone();
-            if let Err(error) = std::thread::Builder::new()
-                .name(format!("onetdns-stale-refresh-{index}"))
-                .spawn(move || loop {
-                    let job = rx.lock_recover().recv();
-                    match job {
-                        Ok(job) => job(),
-                        Err(_) => break,
-                    }
-                })
-            {
-                onetdns_core::warn!(event = "cache.stale_refresh_worker_start_failed", %error, index, "Could not start the stale-answer refresh thread; part of serve-stale is disabled");
-                break;
-            }
-        }
-        tx
-    })
-}
-
-/// Skips this refresh when the queue is full.
+/// False when no thread is free for the refresh; the job is dropped then.
 fn submit_stale_refresh(job: impl FnOnce() + Send + 'static) -> bool {
-    stale_refresh_executor().try_send(Box::new(job)).is_ok()
+    REFRESHES.try_run(job).is_ok()
 }
 
-/// Persistent failures mean the stale answer is served unrefreshed for the whole grace period. Runs
-/// per query, so only powers of two are logged.
+/// The stale answer goes out unrefreshed until a later query finds a thread free. Runs per query,
+/// so only powers of two are logged.
 fn stale_refresh_not_submitted() {
     static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let count = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
     if count.is_power_of_two() {
-        onetdns_core::warn!(event = "cache.stale_refresh_dropped", count = count, "Refresh queue is full, so a stale answer was not refreshed; the old answer is served until the grace period ends");
+        onetdns_core::warn!(event = "cache.stale_refresh_dropped", count = count, "No thread was free to refresh a stale answer; it is served as it is until a later query refreshes it");
     }
 }
 
@@ -378,7 +353,8 @@ impl ServeStaleLayer {
         }
     }
 
-    /// False while stopping, when the name is already refreshing, or at the in-flight cap.
+    /// False while stopping, or when the name is already refreshing. A mark lasts only as long as
+    /// its refresh holds a thread, so the threads bound the marks.
     fn begin_refresh(&self, key: &StaleKey) -> bool {
         if self.stop.load(std::sync::atomic::Ordering::Relaxed)
             || self.shutdown.load(std::sync::atomic::Ordering::Relaxed)
@@ -386,7 +362,7 @@ impl ServeStaleLayer {
             return false;
         }
         let mut inflight = self.inflight.lock_recover();
-        if inflight.len() >= MAX_STALE_REFRESHES || !inflight.insert(key.clone()) {
+        if !inflight.insert(key.clone()) {
             return false;
         }
         let (count, _) = &*self.jobs;
@@ -853,6 +829,86 @@ mod tests {
         *released.lock_recover() = true;
         wake.notify_all();
         dropped_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refreshes_run_at_once_up_to_the_thread_budget() {
+        crate::testing::run_alone(
+            "resolver::layers::serve_stale::tests::refreshes_fill_the_thread_budget",
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    /// Each refresh holds its thread until released. Runs only in the child process, where the
+    /// budget is small and nothing else takes from it.
+    fn refreshes_fill_the_thread_budget() {
+        /// Blocks every call until released.
+        struct Held {
+            entered: AtomicU32,
+            release: Arc<(Mutex<bool>, Condvar)>,
+        }
+        impl Resolver for Held {
+            fn resolve(&self, _req: &Message) -> Option<Message> {
+                self.entered.fetch_add(1, Ordering::SeqCst);
+                let (released, wake) = &*self.release;
+                let mut released = released.lock_recover();
+                while !*released {
+                    released = wake
+                        .wait(released)
+                        .unwrap_or_else(|error| error.into_inner());
+                }
+                None
+            }
+        }
+        /// Releases the held calls when dropped, so that a failed assertion does not leave the
+        /// layer's drop waiting on them forever.
+        struct Release(Arc<(Mutex<bool>, Condvar)>);
+        impl Drop for Release {
+            fn drop(&mut self) {
+                let (released, wake) = &*self.0;
+                *released.lock_recover() = true;
+                wake.notify_all();
+            }
+        }
+        if !crate::testing::in_child() {
+            return;
+        }
+        crate::testing::lower_descriptor_limit();
+        let budget = onetdns_core::workers::limit();
+        assert!(budget > 0, "스레드 예산이 없습니다");
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let inner = Arc::new(Held {
+            entered: AtomicU32::new(0),
+            release: release.clone(),
+        });
+        let layer = ServeStaleLayer::new(
+            inner.clone(),
+            Duration::from_secs(60),
+            8,
+            0,
+            86_400,
+            30,
+            false,
+            None,
+            false,
+        );
+        // Dropped before the layer.
+        let _release = Release(release);
+        for index in 0..=budget {
+            let request = query(&format!("held-{index}.test"), RecordType::A);
+            let key = key(&request);
+            layer.spawn_refresh(request, key);
+        }
+        crate::testing::wait_until("예산만큼의 갱신이 함께 돌지 않았다", || {
+            inner.entered.load(Ordering::SeqCst) as usize == budget
+        });
+        assert_eq!(
+            layer.inflight.lock_recover().len(),
+            budget,
+            "스레드가 없어 시작하지 못한 갱신이 표시를 남겼다"
+        );
     }
 
     #[test]
