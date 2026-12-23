@@ -662,25 +662,18 @@ mod tests {
     }
 
     #[test]
-    fn tls_admission_rejects_a_client_hello_that_does_not_end_within_the_limit() {
+    fn tls_admission_rejects_a_client_hello_longer_than_the_protocol_allows() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (server, peer) = listener.accept().unwrap();
         server.set_nonblocking(true).unwrap();
         let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let limit = onetdns_tls::record::MAX_CLIENT_HELLO_PREFIX;
-        // A 60000-byte ClientHello sent one byte per record does not end within the limit.
-        let mut received = vec![22, 3, 1, 0, 4, 1, 0, 0xea, 0x60];
-        while received.len() < limit {
-            received.extend_from_slice(&[22, 3, 1, 0, 1, 0]);
-        }
-        received.truncate(limit);
         let mut pending = PendingControlConnection {
             stream: server,
             peer,
             accepted: Instant::now(),
             deadline: Instant::now() + Duration::from_secs(1),
-            received,
+            received: vec![22, 3, 1, 0, 4, 1, 3, 0, 0],
             admission_bytes: AdmissionBytesGuard::new(Arc::new(
                 std::sync::atomic::AtomicUsize::new(0),
             )),
@@ -690,7 +683,7 @@ mod tests {
         let mut scratch = [0u8; CONTROL_ADMISSION_READ_BYTES];
         let error = control_admission_state(&mut pending, &mut scratch, TEST_MAX_BODY)
             .err()
-            .expect("한도를 넘는 ClientHello를 기다림");
+            .expect("프로토콜보다 긴 ClientHello를 기다림");
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
     }
 

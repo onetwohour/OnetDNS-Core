@@ -15,7 +15,7 @@ pub enum Hash {
 }
 
 impl Hash {
-    pub fn len(&self) -> usize {
+    pub const fn len(&self) -> usize {
         match self {
             Hash::Sha256 => 32,
             Hash::Sha384 => 48,

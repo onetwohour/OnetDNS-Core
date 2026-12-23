@@ -2,6 +2,7 @@
 //!
 //! Lengths are capped; otherwise one length field could hold this side's memory.
 
+use crate::handshake::HandshakeType;
 use crate::TlsError;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,8 +96,9 @@ impl TlsRecord {
     }
 }
 
-/// Bound on a buffered first ClientHello, which may span records.
-pub const MAX_CLIENT_HELLO_PREFIX: usize = 64 * 1024;
+/// The most bytes a first ClientHello can fill: the longest the protocol allows, sent one byte a
+/// record. [`ClientHelloScan`] refuses a record that carries none of it or anything past it.
+pub const MAX_CLIENT_HELLO_PREFIX: usize = (5 + 1) * (4 + HandshakeType::ClientHello.max_len());
 
 #[cfg(test)]
 thread_local! {
@@ -122,11 +124,11 @@ pub struct ClientHelloScan {
 
 impl ClientHelloScan {
     /// Whether `prefix` holds the whole ClientHello. Each call passes the prefix of the last one
-    /// with any new bytes after it. The error says what is wrong with the prefix.
+    /// with any new bytes after it. The error says what is wrong with the prefix. A ClientHello
+    /// longer than the protocol allows, or a record running past its end, fails on its header, so
+    /// one not refused ends within [`MAX_CLIENT_HELLO_PREFIX`].
     pub fn complete(&mut self, prefix: &[u8]) -> Result<bool, &'static str> {
-        if prefix.len() > MAX_CLIENT_HELLO_PREFIX {
-            return Err("TLS ClientHello prefix exceeds 64 KiB");
-        }
+        const PAST_THE_END: &str = "A TLS record runs past the end of the ClientHello";
         loop {
             if self
                 .total
@@ -145,6 +147,12 @@ impl ClientHelloScan {
             if record_len == 0 || record_len > MAX_FRAGMENT {
                 return Err("TLS record length is out of range");
             }
+            if self
+                .total
+                .is_some_and(|total| self.handshake_bytes + record_len > total)
+            {
+                return Err(PAST_THE_END);
+            }
             let Some(payload) = prefix.get(start + 5..start + 5 + record_len) else {
                 return Ok(false);
             };
@@ -161,9 +169,13 @@ impl ClientHelloScan {
                 if kind != 1 {
                     return Err("The first TLS handshake message must be a ClientHello");
                 }
-                let total = self.handshake_header.len() + ((high << 16) | (middle << 8) | low);
-                if total + 5 > MAX_CLIENT_HELLO_PREFIX {
-                    return Err("TLS ClientHello length exceeds 64 KiB");
+                let len = (high << 16) | (middle << 8) | low;
+                if len > HandshakeType::ClientHello.max_len() {
+                    return Err("TLS ClientHello is longer than the protocol allows");
+                }
+                let total = self.handshake_header.len() + len;
+                if self.handshake_bytes > total {
+                    return Err(PAST_THE_END);
                 }
                 self.total = Some(total);
             }
@@ -249,24 +261,62 @@ mod tests {
     }
 
     #[test]
-    /// A ClientHello cut into one-byte records and sent a byte at a time is checked once per
-    /// record, not once per record per arrival.
-    fn each_record_of_a_client_hello_is_checked_once() {
-        let mut wire = handshake_record(&[1, 0, 0xea, 0x60]);
-        let mut records = 1;
-        while wire.len() + 6 <= MAX_CLIENT_HELLO_PREFIX {
-            wire.extend(handshake_record(&[0]));
-            records += 1;
-        }
+    /// The longest ClientHello the protocol allows, cut into one-byte records and sent a byte at a
+    /// time, ends exactly at the prefix limit, and each record is checked once rather than once
+    /// per arrival.
+    fn the_longest_client_hello_in_one_byte_records_fills_the_prefix() {
+        let body = HandshakeType::ClientHello.max_len();
+        let [_, high, middle, low] = u32::try_from(body).unwrap().to_be_bytes();
+        let wire: Vec<u8> = [1, high, middle, low]
+            .into_iter()
+            .chain(std::iter::repeat_n(0, body))
+            .flat_map(|byte| handshake_record(&[byte]))
+            .collect();
+        assert_eq!(wire.len(), MAX_CLIENT_HELLO_PREFIX);
         RECORDS_CHECKED.with(|checked| checked.set(0));
         let mut scan = ClientHelloScan::default();
-        for end in 0..=wire.len() {
-            assert_eq!(scan.complete(&wire[..end]), Ok(false));
+        for end in 0..wire.len() {
+            assert_eq!(
+                scan.complete(&wire[..end]),
+                Ok(false),
+                "{end}바이트까지 받았을 때"
+            );
         }
+        assert_eq!(scan.complete(&wire), Ok(true));
         assert_eq!(
             RECORDS_CHECKED.with(std::cell::Cell::get),
-            records,
+            4 + body,
             "레코드마다 한 번만 검사해야 합니다"
         );
+    }
+
+    #[test]
+    /// A ClientHello longer than the protocol allows, or a record running past the end of the
+    /// ClientHello, fails on its header before the bytes it announces arrive.
+    fn a_header_past_the_client_hello_is_refused() {
+        let longest = HandshakeType::ClientHello.max_len();
+        for (len, expected) in [
+            (longest, Ok(false)),
+            (
+                longest + 1,
+                Err("TLS ClientHello is longer than the protocol allows"),
+            ),
+        ] {
+            let [_, high, middle, low] = u32::try_from(len).unwrap().to_be_bytes();
+            let header = handshake_record(&[1, high, middle, low]);
+            assert_eq!(
+                ClientHelloScan::default().complete(&header),
+                expected,
+                "{len}바이트 ClientHello"
+            );
+        }
+        let past_the_end = Err("A TLS record runs past the end of the ClientHello");
+        // Two bytes of body follow the header, and the next record announces three.
+        let mut wire = handshake_record(&[1, 0, 0, 2]);
+        wire.extend_from_slice(&[22, 3, 1, 0, 3]);
+        assert_eq!(ClientHelloScan::default().complete(&wire), past_the_end);
+        // The record that completes the header holds a byte past the one-byte body.
+        let wire = handshake_record(&[1, 0, 0, 1, 0, 0]);
+        assert_eq!(ClientHelloScan::default().complete(&wire), past_the_end);
     }
 }

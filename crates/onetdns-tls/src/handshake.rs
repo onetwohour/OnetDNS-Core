@@ -42,7 +42,7 @@ impl HandshakeType {
     /// The longest body of this type, with every field at its longest in RFC 8446, or in RFC 5246
     /// and RFC 8422 for the TLS 1.2 forms; a Certificate has this side's limit instead. Zero for a
     /// type this side never reads.
-    fn max_len(self) -> usize {
+    pub(crate) const fn max_len(self) -> usize {
         match self {
             Self::ClientHello => 2 + 32 + (1 + 32) + (2 + 0xfffe) + (1 + 0xff) + (2 + 0xffff),
             Self::ServerHello => 2 + 32 + (1 + 32) + 2 + 1 + (2 + 0xffff),

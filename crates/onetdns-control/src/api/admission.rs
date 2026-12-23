@@ -519,7 +519,7 @@ pub(super) fn control_admission_state(
                 Ok(false) if pending.received.len() < MAX_CLIENT_HELLO_PREFIX => {
                     Ok(MAX_CLIENT_HELLO_PREFIX)
                 }
-                Ok(false) => Err("TLS ClientHello did not end within 64 KiB"),
+                Ok(false) => Err("TLS ClientHello did not end within the prefix limit"),
                 Err(message) => Err(message),
             }
             .map_err(|message| std::io::Error::new(std::io::ErrorKind::InvalidData, message))?,

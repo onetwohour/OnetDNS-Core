@@ -978,7 +978,7 @@ mod tests {
     fn tls_admission_rejects_oversized_lengths() {
         let tls = |prefix: &[u8]| FirstFrame::new(AdmissionProtocol::Tls).state(prefix);
         assert!(tls(&[22, 3, 1, 0x40, 0x01]).is_err());
-        assert!(tls(&tls_record(&[1, 1, 0, 1])).is_err());
+        assert!(tls(&tls_record(&[1, 3, 0, 0])).is_err());
     }
 
     #[test]
@@ -1157,17 +1157,12 @@ mod tests {
             "DNSCrypt TCP frame length is out of range"
         );
 
-        // A ClientHello cut into one-byte records never completes within the prefix limit.
-        let flood = failed_admission(AdmissionProtocol::Tls, long, |client| {
-            let mut bytes = tls_record(&[1, 0, 0x75, 0x30]);
-            while bytes.len() <= onetdns_tls::record::MAX_CLIENT_HELLO_PREFIX {
-                bytes.extend_from_slice(&tls_record(&[0]));
-            }
-            let _ = client.write_all(&bytes);
+        let long_hello = failed_admission(AdmissionProtocol::Tls, long, |client| {
+            client.write_all(&tls_record(&[1, 3, 0, 0])).unwrap();
         });
         assert_eq!(
-            flood.to_string(),
-            "Frame did not end within the encrypted TCP prefix limit"
+            long_hello.to_string(),
+            "TLS ClientHello is longer than the protocol allows"
         );
 
         let silent = failed_admission(AdmissionProtocol::Tls, Duration::from_millis(100), |_| {});
@@ -1216,7 +1211,7 @@ mod tests {
             moves += usize::from(pending.prefix.capacity() != capacity);
         }
         assert!(
-            moves <= MAX_CLIENT_HELLO_PREFIX.ilog2() as usize + 1,
+            moves <= MAX_CLIENT_HELLO_PREFIX.next_power_of_two().ilog2() as usize + 1,
             "버퍼를 {moves}번 옮겼습니다"
         );
         assert_eq!(pending.share.held(), pending.prefix.capacity());
