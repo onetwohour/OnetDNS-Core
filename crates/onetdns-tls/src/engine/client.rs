@@ -39,6 +39,21 @@ enum CFlightState {
     Finished,
 }
 
+impl CFlightState {
+    fn accepts(self) -> &'static [HandshakeType] {
+        match self {
+            CFlightState::EncryptedExtensions => &[HandshakeType::EncryptedExtensions],
+            CFlightState::CertificateOrRequest => &[
+                HandshakeType::CertificateRequest,
+                HandshakeType::Certificate,
+            ],
+            CFlightState::Certificate => &[HandshakeType::Certificate],
+            CFlightState::CertificateVerify => &[HandshakeType::CertificateVerify],
+            CFlightState::Finished => &[HandshakeType::Finished],
+        }
+    }
+}
+
 pub struct ClientHandshake {
     cfg: ClientConfig,
     /// The key shares the last hello sent.
@@ -236,7 +251,7 @@ impl ClientHandshake {
             return Err(TlsError::UnexpectedMessage);
         }
         self.hr.feed(data);
-        while let Some(msg) = self.hr.next_message()? {
+        while let Some(msg) = self.hr.next_message(self.accepts())? {
             match self.state {
                 CState::ExpectServerHello => self.on_server_hello(&msg)?,
                 CState::ExpectFlight => self.on_flight_msg(&msg)?,
@@ -248,6 +263,15 @@ impl ClientHandshake {
             }
         }
         Ok(())
+    }
+
+    /// A QUIC server sends only tickets after its Finished: RFC 9001 forbids KeyUpdate.
+    fn accepts(&self) -> &'static [HandshakeType] {
+        match self.state {
+            CState::ExpectServerHello => &[HandshakeType::ServerHello],
+            CState::ExpectFlight => self.flight_state.accepts(),
+            CState::Done => &[HandshakeType::NewSessionTicket],
+        }
     }
 
     pub fn receive_level(&self) -> Level {
@@ -414,9 +438,6 @@ impl ClientHandshake {
         let transcript = self.transcript.as_mut().ok_or(TlsError::Internal)?;
         match msg.msg_type {
             HandshakeType::EncryptedExtensions => {
-                if self.flight_state != CFlightState::EncryptedExtensions {
-                    return Err(TlsError::UnexpectedMessage);
-                }
                 let mut peer_tp = None;
                 for extension in Extension::parse_vector(&msg.body)? {
                     match extension.ext_type {
@@ -471,9 +492,6 @@ impl ClientHandshake {
                 Ok(())
             }
             HandshakeType::CertificateRequest => {
-                if self.flight_state != CFlightState::CertificateOrRequest {
-                    return Err(TlsError::UnexpectedMessage);
-                }
                 let request = crate::cert::CertificateRequestMsg::parse(&msg.body)?;
                 self.requested_schemes = Some(request.handshake_signature_algorithms()?);
                 self.flight_state = CFlightState::Certificate;
@@ -481,12 +499,6 @@ impl ClientHandshake {
                 Ok(())
             }
             HandshakeType::Certificate => {
-                if !matches!(
-                    self.flight_state,
-                    CFlightState::CertificateOrRequest | CFlightState::Certificate
-                ) {
-                    return Err(TlsError::UnexpectedMessage);
-                }
                 let cert = CertificateMsg::parse(&msg.body)?;
                 let leaf = cert.leaf().ok_or(TlsError::Decode)?;
                 let x = X509::parse(leaf)?;
@@ -521,9 +533,6 @@ impl ClientHandshake {
                 Ok(())
             }
             HandshakeType::CertificateVerify => {
-                if self.flight_state != CFlightState::CertificateVerify {
-                    return Err(TlsError::UnexpectedMessage);
-                }
                 let th_before_cv = transcript.hash();
                 let cv = CertificateVerify::parse(&msg.body)?;
                 let certificate = self.leaf_cert.as_ref().ok_or(TlsError::Internal)?;
@@ -535,9 +544,7 @@ impl ClientHandshake {
                 Ok(())
             }
             HandshakeType::Finished => {
-                if self.flight_state != CFlightState::Finished
-                    || (!self.psk_accepted && !self.seen_cert_verify)
-                {
+                if !self.psk_accepted && !self.seen_cert_verify {
                     return Err(TlsError::UnexpectedMessage);
                 }
                 let sfk = Zeroizing::new(finished_key(self.hash, &self.server_hs_secret));

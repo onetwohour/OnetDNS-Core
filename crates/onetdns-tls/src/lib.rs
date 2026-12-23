@@ -277,11 +277,12 @@ mod tests {
     fn handshake_reader_spans_records() {
         let msg = HandshakeMsg::new(HandshakeType::ServerHello, vec![7; 50]);
         let full = msg.encode();
+        let accepts = [HandshakeType::ServerHello];
         let mut hr = HandshakeReader::new();
         hr.feed(&full[..20]);
-        assert!(hr.next_message().unwrap().is_none());
+        assert!(hr.next_message(&accepts).unwrap().is_none());
         hr.feed(&full[20..]);
-        assert_eq!(hr.next_message().unwrap().unwrap(), msg);
+        assert_eq!(hr.next_message(&accepts).unwrap().unwrap(), msg);
     }
 
     #[test]

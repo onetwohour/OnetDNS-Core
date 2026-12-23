@@ -4,7 +4,7 @@ use crate::engine::testing::{make_server_cfg, rewrite_messages, run_handshake, t
 use crate::engine::ClientHandshake;
 use crate::kx::KeyExchange;
 use crate::msg::ServerHello;
-use crate::testing::insecure_test_client;
+use crate::testing::{handshake_messages, insecure_test_client};
 
 #[test]
 fn kdig_gnutls_client_hello_produces_server_hello() {
@@ -48,9 +48,7 @@ fn quic_server_answers_only_acceptable_client_hellos() {
     };
     let mut client = ClientHandshake::new(client_cfg, b"ctp".to_vec()).unwrap();
     let initial = client.take_crypto();
-    let mut reader = HandshakeReader::new();
-    reader.feed(&initial[0].1);
-    let hello = ClientHello::parse(&reader.next_message().unwrap().unwrap().body).unwrap();
+    let hello = ClientHello::parse(&handshake_messages(&initial[0].1)[0].body).unwrap();
 
     let cfg = Arc::new(make_server_cfg(vec![b"doq".to_vec()]));
     let answer = |hello: &ClientHello| {
@@ -119,6 +117,31 @@ fn quic_server_answers_only_acceptable_client_hellos() {
         (true, true),
         "서명 방식 목록과 무관하게 다시 시도를 요청해야 한다"
     );
+}
+
+#[test]
+/// A server that has not asked for a certificate takes only Finished from the client. The header of
+/// another message, or of a longer one, fails before its body arrives.
+fn a_refused_header_fails_before_its_body() {
+    for (header, expected) in [
+        (
+            [HandshakeType::Certificate.0, 0x10, 0, 0],
+            TlsError::UnexpectedMessage,
+        ),
+        ([HandshakeType::Finished.0, 0x10, 0, 0], TlsError::Decode),
+    ] {
+        let cfg = Arc::new(make_server_cfg(vec![b"doq".to_vec()]));
+        let mut server = ServerHandshake::new(cfg, b"stp".to_vec());
+        let mut client = test_client(&[b"doq"]);
+        for (level, data) in client.take_crypto() {
+            server.provide(level, &data).unwrap();
+        }
+        assert_eq!(
+            server.provide(Level::Handshake, &header),
+            Err(expected),
+            "{header:?}"
+        );
+    }
 }
 
 #[test]

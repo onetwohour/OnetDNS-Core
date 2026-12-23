@@ -7,7 +7,7 @@ use crate::engine::testing::{
     make_server_cfg, resumable_pair, resuming_client, rewrite_messages, run_handshake, test_client,
 };
 use crate::engine::ServerHandshake;
-use crate::testing::insecure_test_client;
+use crate::testing::{handshake_messages, insecure_test_client};
 use crate::wire::Writer;
 
 #[test]
@@ -32,16 +32,11 @@ fn encrypted_extensions_are_canonical_and_first() {
     }
     let flight = server.take_crypto();
     client.provide(flight[0].0, &flight[0].1).unwrap();
-    let mut reader = HandshakeReader::new();
-    reader.feed(&flight[1].1);
-    let mut certificate_message = None;
-    while let Some(message) = reader.next_message().unwrap() {
-        if message.msg_type == HandshakeType::Certificate {
-            certificate_message = Some(message);
-            break;
-        }
-    }
-    let certificate_message = certificate_message.unwrap().encode();
+    let certificate_message = handshake_messages(&flight[1].1)
+        .into_iter()
+        .find(|message| message.msg_type == HandshakeType::Certificate)
+        .unwrap()
+        .encode();
     assert_eq!(
         client.provide(Level::Handshake, &certificate_message),
         Err(TlsError::UnexpectedMessage),
@@ -64,9 +59,7 @@ fn server_name_reply_requires_an_offered_name() {
         };
         let mut client = ClientHandshake::new(client_cfg, b"ctp".to_vec()).unwrap();
         let initial = client.take_crypto();
-        let mut reader = HandshakeReader::new();
-        reader.feed(&initial[0].1);
-        let hello = ClientHello::parse(&reader.next_message().unwrap().unwrap().body).unwrap();
+        let hello = ClientHello::parse(&handshake_messages(&initial[0].1)[0].body).unwrap();
         assert_eq!(
             hello.ext(EXT_SERVER_NAME).is_some(),
             offered,
@@ -78,9 +71,7 @@ fn server_name_reply_requires_an_offered_name() {
         let flight = server.take_crypto();
         client.provide(flight[0].0, &flight[0].1).unwrap();
 
-        let mut reader = HandshakeReader::new();
-        reader.feed(&flight[1].1);
-        let ee = reader.next_message().unwrap().unwrap();
+        let ee = handshake_messages(&flight[1].1).remove(0);
         assert_eq!(ee.msg_type, HandshakeType::EncryptedExtensions);
         let mut extensions = Extension::parse_vector(&ee.body).unwrap();
         extensions.push(Extension::new(EXT_SERVER_NAME, Vec::new()));
@@ -120,9 +111,7 @@ fn encrypted_extensions_rejections_name_the_matching_alert() {
         }
         let flight = server.take_crypto();
         client.provide(flight[0].0, &flight[0].1).unwrap();
-        let mut reader = HandshakeReader::new();
-        reader.feed(&flight[1].1);
-        let ee = reader.next_message().unwrap().unwrap();
+        let ee = handshake_messages(&flight[1].1).remove(0);
         let mut extensions = Extension::parse_vector(&ee.body).unwrap();
         edit(&mut extensions);
         let mut body = Writer::new();

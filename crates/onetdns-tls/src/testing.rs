@@ -1,9 +1,22 @@
-//! A test client, ML-DSA certificates and AEAD output the tests of several modules share.
+//! A test client, ML-DSA certificates, AEAD output and handshake flights the tests of several
+//! modules share.
 
 use onetdns_core::ml_dsa::ParameterSet;
 
 use crate::aead::Aead;
 use crate::config::{ClientConfig, InsecureVerifier};
+use crate::handshake::HandshakeMsg;
+
+/// The messages of a flight, which holds whole handshake messages only.
+pub(crate) fn handshake_messages(mut flight: &[u8]) -> Vec<HandshakeMsg> {
+    let mut messages = Vec::new();
+    while let Some((message, used)) = HandshakeMsg::parse(flight).unwrap() {
+        messages.push(message);
+        flight = &flight[used..];
+    }
+    assert!(flight.is_empty(), "끝에 온전하지 않은 메시지가 남았습니다");
+    messages
+}
 
 /// What the AEAD crates' own allocating interface makes, to check the in-place sealing against.
 pub(crate) fn library_seal(

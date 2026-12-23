@@ -5,7 +5,7 @@ use std::io::{Read, Write};
 
 use super::TlsConnection;
 use crate::aead::RecordCrypto;
-use crate::handshake::{HandshakeMsg, HandshakeReader};
+use crate::handshake::{HandshakeMsg, HandshakeReader, HandshakeType};
 use crate::record::{ContentType, TlsRecord, MAX_CIPHERTEXT, MAX_FRAGMENT};
 use crate::tls12::Tls12RecordCrypto;
 use crate::TlsError;
@@ -232,9 +232,14 @@ impl PlainHsReader {
         }
     }
 
-    pub(super) fn next<S: Read + ?Sized>(&mut self, s: &mut S) -> Result<HandshakeMsg, TlsError> {
+    /// The next message, of one of the types in `accepts`.
+    pub(super) fn next<S: Read + ?Sized>(
+        &mut self,
+        s: &mut S,
+        accepts: &[HandshakeType],
+    ) -> Result<HandshakeMsg, TlsError> {
         loop {
-            if let Some(m) = self.hr.next_message()? {
+            if let Some(m) = self.hr.next_message(accepts)? {
                 return Ok(m);
             }
             let rec = read_record(s)?;
@@ -267,8 +272,9 @@ impl PlainHsReader {
     pub(super) fn next_at_boundary<S: Read + ?Sized>(
         &mut self,
         s: &mut S,
+        accepts: &[HandshakeType],
     ) -> Result<HandshakeMsg, TlsError> {
-        let message = self.next(s)?;
+        let message = self.next(s, accepts)?;
         self.ensure_boundary()?;
         Ok(message)
     }
@@ -294,15 +300,17 @@ impl EncReader {
         }
     }
 
-    /// Accepts plaintext alerts too: a peer failing on this side's ServerHello has no handshake
-    /// keys yet. A compatibility ChangeCipherSpec may come any time before the peer's Finished.
+    /// The next message, of one of the types in `accepts`. Takes plaintext alerts too: a peer
+    /// failing on this side's ServerHello has no handshake keys yet. A compatibility
+    /// ChangeCipherSpec may come any time before the peer's Finished.
     pub(super) fn next<S: Read + ?Sized>(
         &mut self,
         s: &mut S,
         c: &mut RecordCrypto,
+        accepts: &[HandshakeType],
     ) -> Result<HandshakeMsg, TlsError> {
         loop {
-            if let Some(m) = self.hr.next_message()? {
+            if let Some(m) = self.hr.next_message(accepts)? {
                 return Ok(m);
             }
             let rec = read_record(s)?;
@@ -345,8 +353,9 @@ impl EncReader {
         &mut self,
         s: &mut S,
         c: &mut RecordCrypto,
+        accepts: &[HandshakeType],
     ) -> Result<HandshakeMsg, TlsError> {
-        let message = self.next(s, c)?;
+        let message = self.next(s, c, accepts)?;
         if self.hr.has_pending() {
             return Err(TlsError::UnexpectedMessage);
         }
@@ -429,7 +438,6 @@ mod tests {
     use super::*;
     use crate::aead::Aead;
     use crate::conn::testing::{encrypted_records, test_peer_crypto};
-    use crate::handshake::HandshakeType;
     use crate::keyschedule::{traffic_keys, Hash};
 
     #[test]
@@ -510,8 +518,39 @@ mod tests {
             assert_eq!(
                 reader.next(
                     &mut encrypted_records(&[(content_type, plaintext)]),
-                    &mut crypto
+                    &mut crypto,
+                    &[HandshakeType::Finished]
                 ),
+                Err(expected)
+            );
+        }
+    }
+
+    #[test]
+    /// A header the read does not take ends it before the next record, whose absence would
+    /// otherwise show as Eof.
+    fn a_refused_header_ends_the_read_before_the_next_record() {
+        for (header, expected) in [
+            (
+                [HandshakeType::Certificate.0, 0x10, 0, 0],
+                TlsError::UnexpectedMessage,
+            ),
+            ([HandshakeType::Finished.0, 0x10, 0, 0], TlsError::Decode),
+        ] {
+            let records = &[(ContentType::Handshake, &header[..])];
+            assert_eq!(
+                EncReader::new().next(
+                    &mut encrypted_records(records),
+                    &mut test_peer_crypto(),
+                    &[HandshakeType::Finished]
+                ),
+                Err(expected.clone())
+            );
+            let mut plain = Vec::new();
+            write_plain_handshake(&mut plain, &header).unwrap();
+            assert_eq!(
+                PlainHsReader::new(false)
+                    .next(&mut std::io::Cursor::new(plain), &[HandshakeType::Finished]),
                 Err(expected)
             );
         }

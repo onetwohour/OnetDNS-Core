@@ -38,6 +38,7 @@ fn user_canceled_does_not_end_the_read() {
             .next(
                 &mut encrypted_records(&[canceled, (ContentType::Handshake, &finished)]),
                 &mut test_peer_crypto(),
+                &[HandshakeType::Finished],
             )
             .map(|message| message.msg_type == HandshakeType::Finished),
         Ok(true)
@@ -50,7 +51,10 @@ fn user_canceled_does_not_end_the_read() {
     .concat();
     assert_eq!(
         PlainHsReader::new(false)
-            .next(&mut std::io::Cursor::new(plaintext))
+            .next(
+                &mut std::io::Cursor::new(plaintext),
+                &[HandshakeType::ClientHello]
+            )
             .err(),
         Some(TlsError::CloseNotify)
     );
@@ -166,6 +170,40 @@ fn post_handshake_ticket_is_validated_across_records() {
         )])),
         Err(TlsError::UnexpectedMessage)
     );
+}
+
+#[test]
+/// After the handshake a server takes only KeyUpdate, and a client also NewSessionTicket. The
+/// header of another message, or of a longer one, ends the read before the next record.
+fn post_handshake_messages_are_refused_on_their_header() {
+    let server = TlsConnection {
+        is_client: false,
+        ..test_tls13_connection()
+    };
+    for (mut conn, header, expected) in [
+        (
+            server,
+            [HandshakeType::NewSessionTicket.0, 0, 0, 8],
+            TlsError::UnexpectedMessage,
+        ),
+        (
+            test_tls13_connection(),
+            [HandshakeType::Certificate.0, 0x10, 0, 0],
+            TlsError::UnexpectedMessage,
+        ),
+        (
+            test_tls13_connection(),
+            [HandshakeType::NewSessionTicket.0, 0x10, 0, 0],
+            TlsError::Decode,
+        ),
+    ] {
+        assert_eq!(
+            conn.read_app(&mut encrypted_records(&[(ContentType::Handshake, &header)])),
+            Err(expected),
+            "클라이언트={}, 헤더={header:?}",
+            conn.is_client
+        );
+    }
 }
 
 #[test]

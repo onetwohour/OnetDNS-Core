@@ -183,7 +183,7 @@ fn run_client_handshake(
     w.send(s, &ch_bytes)?;
 
     let mut server_hs = PlainHsReader::new(true);
-    let sh_msg = server_hs.next(s)?;
+    let sh_msg = server_hs.next(s, &[HandshakeType::ServerHello])?;
     let sh = ServerHello::from_handshake(&sh_msg)?;
 
     let server_chose_13 = sh
@@ -286,7 +286,8 @@ impl<'c> Hellos<'c> {
         w.send(s, &hello_bytes)?;
         transcript.update(&hello_bytes);
 
-        let server_msg = PlainHsReader::new(true).next_at_boundary(s)?;
+        let server_msg =
+            PlainHsReader::new(true).next_at_boundary(s, &[HandshakeType::ServerHello])?;
         let server = ServerHello::from_handshake(&server_msg)?;
         if server.random == crate::msg::HRR_RANDOM {
             return Err(TlsError::UnexpectedMessage);
@@ -391,8 +392,12 @@ impl<'c> Tls13Client<'c> {
         })
     }
 
-    fn next(&mut self, s: &mut dyn ReadWrite) -> Result<HandshakeMsg, TlsError> {
-        self.reader.next(s, &mut self.read)
+    fn next(
+        &mut self,
+        s: &mut dyn ReadWrite,
+        accepts: &[HandshakeType],
+    ) -> Result<HandshakeMsg, TlsError> {
+        self.reader.next(s, &mut self.read, accepts)
     }
 
     /// Sends `message` and adds it to the transcript.
@@ -410,10 +415,7 @@ impl<'c> Tls13Client<'c> {
 
     /// Returns the server's ALPN choice, which a resumed session must repeat.
     fn encrypted_extensions(&mut self, s: &mut dyn ReadWrite) -> Result<Option<Vec<u8>>, TlsError> {
-        let ee = self.next(s)?;
-        if ee.msg_type != HandshakeType::EncryptedExtensions {
-            return Err(TlsError::UnexpectedMessage);
-        }
+        let ee = self.next(s, &[HandshakeType::EncryptedExtensions])?;
         let mut alpn = None;
         for extension in Extension::parse_vector(&ee.body)? {
             match extension.ext_type {
@@ -446,26 +448,26 @@ impl<'c> Tls13Client<'c> {
         &mut self,
         s: &mut dyn ReadWrite,
     ) -> Result<(Vec<X509>, Option<Vec<u16>>), TlsError> {
-        let mut message = self.next(s)?;
+        let mut message = self.next(
+            s,
+            &[
+                HandshakeType::CertificateRequest,
+                HandshakeType::Certificate,
+            ],
+        )?;
         let mut requested = None;
         if message.msg_type == HandshakeType::CertificateRequest {
             let request = crate::cert::CertificateRequestMsg::parse(&message.body)?;
             requested = Some(request.handshake_signature_algorithms()?);
             self.transcript.update(&message.encode());
-            message = self.next(s)?;
-        }
-        if message.msg_type != HandshakeType::Certificate {
-            return Err(TlsError::UnexpectedMessage);
+            message = self.next(s, &[HandshakeType::Certificate])?;
         }
         let certificate = CertificateMsg::parse(&message.body)?;
         let (leaf, verified_chain) = server_certificate(self.cfg, &certificate)?;
         self.transcript.update(&message.encode());
 
         let signed = self.transcript.hash();
-        let message = self.next(s)?;
-        if message.msg_type != HandshakeType::CertificateVerify {
-            return Err(TlsError::UnexpectedMessage);
-        }
+        let message = self.next(s, &[HandshakeType::CertificateVerify])?;
         let cv = CertificateVerify::parse(&message.body)?;
         let content = certificate_verify_content(&signed, true);
         cv.verify_tls13(&leaf, &self.hello.signature_algorithms(), &content)?;
@@ -477,7 +479,9 @@ impl<'c> Tls13Client<'c> {
     /// come from.
     fn server_finished(&mut self, s: &mut dyn ReadWrite) -> Result<Vec<u8>, TlsError> {
         let signed = self.transcript.hash();
-        let message = self.reader.next_at_boundary(s, &mut self.read)?;
+        let message =
+            self.reader
+                .next_at_boundary(s, &mut self.read, &[HandshakeType::Finished])?;
         let key = Zeroizing::new(finished_key(self.hash, &self.server_secret));
         message.verify_finished(&finished_verify_data(self.hash, &key, &signed))?;
         self.transcript.update(&message.encode());
@@ -627,33 +631,27 @@ pub(super) fn client_handshake_tls12(
     transcript.extend_from_slice(&sh_msg.encode());
     phr.drop_ccs = false;
 
-    let cert_message = phr.next(s)?;
-    if cert_message.msg_type != HandshakeType::Certificate {
-        return Err(TlsError::UnexpectedMessage);
-    }
+    let cert_message = phr.next(s, &[HandshakeType::Certificate])?;
     let cert_chain = tls12::parse_certificate(&cert_message.body)?;
     transcript.extend_from_slice(&cert_message.encode());
 
-    let ske_message = phr.next(s)?;
-    if ske_message.msg_type != HandshakeType::ServerKeyExchange {
-        return Err(TlsError::UnexpectedMessage);
-    }
+    let ske_message = phr.next(s, &[HandshakeType::ServerKeyExchange])?;
     let (group, server_pub, params_bytes, sig_scheme, signature) =
         tls12::parse_server_key_exchange(&ske_message.body)?;
     transcript.extend_from_slice(&ske_message.encode());
 
-    let mut next = phr.next(s)?;
+    let mut next = phr.next(
+        s,
+        &[
+            HandshakeType::CertificateRequest,
+            HandshakeType::ServerHelloDone,
+        ],
+    )?;
     let mut certificate_request = None;
     if next.msg_type == HandshakeType::CertificateRequest {
         certificate_request = Some(tls12::parse_certificate_request(&next.body)?);
         transcript.extend_from_slice(&next.encode());
-        next = phr.next(s)?;
-    }
-    if next.msg_type != HandshakeType::ServerHelloDone {
-        return Err(TlsError::UnexpectedMessage);
-    }
-    if !next.body.is_empty() {
-        return Err(TlsError::Decode);
+        next = phr.next(s, &[HandshakeType::ServerHelloDone])?;
     }
     phr.ensure_boundary()?;
     transcript.extend_from_slice(&next.encode());

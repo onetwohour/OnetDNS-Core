@@ -6,10 +6,10 @@ use crate::config::{ClientConfig, ServerConfig};
 use crate::engine::testing::{
     make_server_cfg, resumable_pair, resuming_client, rewrite_messages, run_handshake, test_client,
 };
-use crate::handshake::{HandshakeMsg, HandshakeReader, HandshakeType};
+use crate::handshake::{HandshakeMsg, HandshakeType};
 use crate::msg::consts::*;
 use crate::msg::ClientHello;
-use crate::testing::insecure_test_client;
+use crate::testing::{handshake_messages, insecure_test_client};
 use crate::TlsError;
 
 fn pump(from: &mut Vec<(Level, Vec<u8>)>, to_provide: &mut dyn FnMut(Level, &[u8])) {
@@ -742,19 +742,14 @@ fn quic_engine_client_certificate_rules() {
         client.provide(level, &data).unwrap();
     }
     let flight = client.take_crypto();
-    let mut reader = HandshakeReader::new();
-    reader.feed(&flight[0].1);
-    let certificate = reader.next_message().unwrap().unwrap();
-    assert_eq!(certificate.msg_type, HandshakeType::Certificate);
-    assert!(CertificateMsg::parse(&certificate.body)
+    let messages = handshake_messages(&flight[0].1);
+    assert_eq!(messages[0].msg_type, HandshakeType::Certificate);
+    assert!(CertificateMsg::parse(&messages[0].body)
         .unwrap()
         .entries
         .is_empty());
     assert_eq!(
-        reader
-            .next_message()
-            .unwrap()
-            .map(|message| message.msg_type),
+        messages.get(1).map(|message| message.msg_type),
         Some(HandshakeType::Finished),
         "빈 Certificate 뒤에는 CertificateVerify 없이 Finished 가 온다"
     );

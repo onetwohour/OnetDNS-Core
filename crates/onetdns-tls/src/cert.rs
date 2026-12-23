@@ -22,7 +22,7 @@ pub(crate) fn certificate_chain_is_valid(chain: &[Vec<u8>], allow_empty: bool) -
         .try_fold(4usize, |size, certificate| {
             size.checked_add(5)?.checked_add(certificate.len())
         })
-        .is_some_and(|size| size <= crate::handshake::MAX_HANDSHAKE_MESSAGE)
+        .is_some_and(|size| size <= crate::handshake::MAX_CERTIFICATE_MESSAGE)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

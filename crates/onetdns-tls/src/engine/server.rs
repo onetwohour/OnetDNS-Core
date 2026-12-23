@@ -53,6 +53,19 @@ enum SState {
     Done,
 }
 
+impl SState {
+    /// A QUIC client sends nothing after its Finished: RFC 9001 forbids KeyUpdate.
+    fn accepts(&self) -> &'static [HandshakeType] {
+        match self {
+            SState::ExpectClientHello => &[HandshakeType::ClientHello],
+            SState::ExpectClientCertificate => &[HandshakeType::Certificate],
+            SState::ExpectClientCertVerify => &[HandshakeType::CertificateVerify],
+            SState::ExpectClientFinished => &[HandshakeType::Finished],
+            SState::Done => &[],
+        }
+    }
+}
+
 /// What a HelloRetryRequest asked for, kept to check the retried hello and go on from it.
 struct HelloRetry {
     first: ClientHello,
@@ -208,7 +221,7 @@ impl ServerHandshake {
             return Err(TlsError::UnexpectedMessage);
         }
         self.hr.feed(data);
-        while let Some(msg) = self.hr.next_message()? {
+        while let Some(msg) = self.hr.next_message(self.state.accepts())? {
             match self.state {
                 SState::ExpectClientHello => self.on_client_hello(&msg)?,
                 SState::ExpectClientCertificate => self.on_client_certificate(&msg)?,
@@ -497,9 +510,6 @@ impl ServerHandshake {
     }
 
     fn on_client_certificate(&mut self, msg: &HandshakeMsg) -> Result<(), TlsError> {
-        if msg.msg_type != HandshakeType::Certificate {
-            return Err(TlsError::UnexpectedMessage);
-        }
         let ccert = CertificateMsg::parse(&msg.body)?;
 
         if ccert.entries.is_empty() {
@@ -520,9 +530,6 @@ impl ServerHandshake {
     }
 
     fn on_client_cert_verify(&mut self, msg: &HandshakeMsg) -> Result<(), TlsError> {
-        if msg.msg_type != HandshakeType::CertificateVerify {
-            return Err(TlsError::UnexpectedMessage);
-        }
         let transcript = self.transcript.as_mut().ok_or(TlsError::Internal)?;
         let th_before_cv = transcript.hash();
         let cv = CertificateVerify::parse(&msg.body)?;

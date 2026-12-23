@@ -8,7 +8,7 @@ use crate::conn::client::client_handshake_tls12;
 use crate::conn::io::{iv12, HandshakeWrite, PlainHsReader, RecordLayer};
 use crate::conn::server::server_handshake;
 use crate::conn::{Consecutive, ReadWrite, Tls13Traffic, TlsConnection};
-use crate::handshake::{HandshakeMsg, HandshakeReader};
+use crate::handshake::{HandshakeMsg, HandshakeReader, HandshakeType};
 use crate::keyschedule::{traffic_keys, Hash};
 use crate::msg::consts::*;
 use crate::msg::{ClientHello, Extension, ServerHello};
@@ -205,7 +205,7 @@ pub(super) fn client_handshake_force_tls12(
         let ch_bytes = ch.to_handshake().encode();
         w.send(s, &ch_bytes)?;
         let mut phr = PlainHsReader::new(true);
-        let sh_msg = phr.next(s)?;
+        let sh_msg = phr.next(s, &[HandshakeType::ServerHello])?;
         let sh = ServerHello::from_handshake(&sh_msg)?;
         client_handshake_tls12(s, cfg, ch, ch_bytes, sh, sh_msg, phr, w)
     })

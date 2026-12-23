@@ -96,7 +96,7 @@ fn run_server_handshake(
     cfg: &ServerConfig,
     w: &mut HandshakeWrite,
 ) -> Result<TlsConnection, TlsError> {
-    let ch_msg = PlainHsReader::new(false).next_at_boundary(s)?;
+    let ch_msg = PlainHsReader::new(false).next_at_boundary(s, &[HandshakeType::ClientHello])?;
     let ch = ClientHello::from_handshake(&ch_msg)?;
 
     let offers_13 = ch.offers_version(TLS13)?;
@@ -150,7 +150,7 @@ fn retry(
     w.send(s, &encoded)?;
     transcript.update(&encoded);
 
-    let message = PlainHsReader::new(true).next_at_boundary(s)?;
+    let message = PlainHsReader::new(true).next_at_boundary(s, &[HandshakeType::ClientHello])?;
     let hello = ClientHello::from_handshake(&message)?;
     hello.validate_tls13()?;
     check_retried_hello(&hello, first, &cookie)?;
@@ -250,8 +250,12 @@ impl<'c> Tls13Server<'c> {
         self.cfg.client_ca.is_some() && !self.resumed
     }
 
-    fn next(&mut self, s: &mut dyn ReadWrite) -> Result<HandshakeMsg, TlsError> {
-        self.reader.next(s, &mut self.read)
+    fn next(
+        &mut self,
+        s: &mut dyn ReadWrite,
+        kind: HandshakeType,
+    ) -> Result<HandshakeMsg, TlsError> {
+        self.reader.next(s, &mut self.read, &[kind])
     }
 
     /// Sends `message` and adds it to the transcript.
@@ -331,10 +335,7 @@ impl<'c> Tls13Server<'c> {
     /// Reads the client's certificate and its signature over the transcript; returns the client's
     /// identity.
     fn authenticate_client(&mut self, s: &mut dyn ReadWrite) -> Result<String, TlsError> {
-        let message = self.next(s)?;
-        if message.msg_type != HandshakeType::Certificate {
-            return Err(TlsError::UnexpectedMessage);
-        }
+        let message = self.next(s, HandshakeType::Certificate)?;
         let certificate = CertificateMsg::parse(&message.body)?;
         if certificate.entries.is_empty() {
             return Err(TlsError::CertificateRequired);
@@ -351,10 +352,7 @@ impl<'c> Tls13Server<'c> {
         self.transcript.update(&message.encode());
 
         let signed = self.transcript.hash();
-        let message = self.next(s)?;
-        if message.msg_type != HandshakeType::CertificateVerify {
-            return Err(TlsError::UnexpectedMessage);
-        }
+        let message = self.next(s, HandshakeType::CertificateVerify)?;
         let cv = CertificateVerify::parse(&message.body)?;
         let content = certificate_verify_content(&signed, false);
         cv.verify_tls13(leaf, &crate::cert::REQUESTED_SIGNATURE_SCHEMES, &content)?;
@@ -364,7 +362,9 @@ impl<'c> Tls13Server<'c> {
 
     fn client_finished(&mut self, s: &mut dyn ReadWrite) -> Result<(), TlsError> {
         let signed = self.transcript.hash();
-        let message = self.reader.next_at_boundary(s, &mut self.read)?;
+        let message =
+            self.reader
+                .next_at_boundary(s, &mut self.read, &[HandshakeType::Finished])?;
         let key = Zeroizing::new(finished_key(self.hash, &self.client_secret));
         message.verify_finished(&finished_verify_data(self.hash, &key, &signed))?;
         self.transcript.update(&message.encode());
@@ -534,10 +534,7 @@ fn server_handshake_tls12(
     w.send(s, &shd_msg.encode())?;
     transcript.extend_from_slice(&shd_msg.encode());
 
-    let cke = PlainHsReader::new(false).next_at_boundary(s)?;
-    if cke.msg_type != HandshakeType::ClientKeyExchange {
-        return Err(TlsError::UnexpectedMessage);
-    }
+    let cke = PlainHsReader::new(false).next_at_boundary(s, &[HandshakeType::ClientKeyExchange])?;
     let client_pub = tls12::parse_client_key_exchange(&cke.body)?;
     transcript.extend_from_slice(&cke.encode());
     let shared = kx

@@ -356,13 +356,18 @@ impl TlsConnection {
                 }
                 let had_pending = self.post_handshake.has_pending();
                 self.post_handshake.feed(&pt);
-                while let Some(msg) = self.post_handshake.next_message()? {
+                let accepts: &[HandshakeType] = if self.is_client {
+                    &[HandshakeType::NewSessionTicket, HandshakeType::KeyUpdate]
+                } else {
+                    &[HandshakeType::KeyUpdate]
+                };
+                while let Some(msg) = self.post_handshake.next_message(accepts)? {
                     self.consecutive.post_handshake_messages += 1;
                     if self.consecutive.post_handshake_messages > MAX_CONSECUTIVE_IGNORED_RECORDS {
                         return Err(TlsError::UnexpectedMessage);
                     }
                     match msg.msg_type {
-                        HandshakeType::NewSessionTicket if self.is_client => {
+                        HandshakeType::NewSessionTicket => {
                             let ticket = crate::msg::NewSessionTicket::parse(&msg.body)?;
                             if ticket.lifetime_secs > 0 {
                                 let Some(resumption) = &self.resumption else {

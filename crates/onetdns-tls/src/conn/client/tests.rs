@@ -506,7 +506,7 @@ fn handshake_messages_before_a_key_change_end_at_a_record_boundary() {
     let read = |wire: &mut std::io::Cursor<Vec<u8>>| {
         let mut crypto = RecordCrypto::new(Aead::Aes128Gcm, key.clone(), iv12(iv.clone()));
         EncReader::new()
-            .next_at_boundary(wire, &mut crypto)
+            .next_at_boundary(wire, &mut crypto, &[HandshakeType::Finished])
             .map(|message| message.msg_type)
     };
     assert_eq!(
@@ -650,7 +650,10 @@ fn tcp_client_follows_retry_requests_for_another_group_or_a_cookie() {
         let request = retry.clone();
         let server = thread::spawn(move || {
             let mut s = deadline_accept(&listener);
-            let first = PlainHsReader::new(false).next_at_boundary(&mut s).unwrap();
+            let hello = [HandshakeType::ClientHello];
+            let first = PlainHsReader::new(false)
+                .next_at_boundary(&mut s, &hello)
+                .unwrap();
             let first = ClientHello::from_handshake(&first).unwrap();
             let hrr = ServerHello {
                 legacy_version: TLS12,
@@ -664,7 +667,9 @@ fn tcp_client_follows_retry_requests_for_another_group_or_a_cookie() {
                 &TlsRecord::new(ContentType::Handshake, hrr.to_handshake().encode()),
             )
             .unwrap();
-            let second = PlainHsReader::new(true).next_at_boundary(&mut s).unwrap();
+            let second = PlainHsReader::new(true)
+                .next_at_boundary(&mut s, &hello)
+                .unwrap();
             (first, ClientHello::from_handshake(&second).unwrap())
         });
         let mut c = deadline_connect(addr);

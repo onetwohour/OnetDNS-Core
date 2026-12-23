@@ -1,12 +1,15 @@
 //! Handshake message framing. Messages ignore record boundaries: one can span several records, and
 //! one record can hold several.
 //!
-//! Message size is capped; otherwise one length field could hold this side's memory.
+//! Each read names the types it takes, and a message of another type, or one longer than its type
+//! allows, fails on its header; otherwise one length field could hold this side's memory.
 
+use crate::keyschedule::Hash;
 use crate::wire::Writer;
 use crate::TlsError;
 
-pub const MAX_HANDSHAKE_MESSAGE: usize = 1024 * 1024;
+/// The longest Certificate this side reads. Its 24-bit length would let one message hold 16 MiB.
+pub(crate) const MAX_CERTIFICATE_MESSAGE: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HandshakeType(pub u8);
@@ -35,6 +38,29 @@ impl HandshakeType {
     /// Confirms the whole handshake transcript; the last check against a forged handshake.
     pub const Finished: HandshakeType = HandshakeType(20);
     pub const KeyUpdate: HandshakeType = HandshakeType(24);
+
+    /// The longest body of this type, with every field at its longest in RFC 8446, or in RFC 5246
+    /// and RFC 8422 for the TLS 1.2 forms; a Certificate has this side's limit instead. Zero for a
+    /// type this side never reads.
+    fn max_len(self) -> usize {
+        match self {
+            Self::ClientHello => 2 + 32 + (1 + 32) + (2 + 0xfffe) + (1 + 0xff) + (2 + 0xffff),
+            Self::ServerHello => 2 + 32 + (1 + 32) + 2 + 1 + (2 + 0xffff),
+            Self::NewSessionTicket => 4 + 4 + (1 + 0xff) + (2 + 0xffff) + (2 + 0xfffe),
+            Self::EncryptedExtensions => 2 + 0xffff,
+            Self::Certificate => MAX_CERTIFICATE_MESSAGE,
+            // ECDHE parameters and their signature, the only key exchange of the suites here.
+            Self::ServerKeyExchange => 3 + (1 + 0xff) + 2 + (2 + 0xffff),
+            // The TLS 1.2 form: types, signature schemes, authorities. The TLS 1.3 form is shorter.
+            Self::CertificateRequest => (1 + 0xff) + (2 + 0xffff) + (2 + 0xffff),
+            Self::CertificateVerify => 2 + (2 + 0xffff),
+            Self::ClientKeyExchange => 1 + 0xff,
+            // The suites here hash with SHA-384 at the longest; TLS 1.2 sends 12 bytes.
+            Self::Finished => Hash::Sha384.len(),
+            Self::KeyUpdate => 1,
+            _ => 0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,16 +87,16 @@ impl HandshakeMsg {
         v
     }
 
-    /// None when the message is incomplete. IllegalParameter when the length exceeds this side's
-    /// limit; not record_overflow, since the value has nothing to do with record size.
+    /// None when the message is incomplete. Decode when the length is past what the type allows,
+    /// which the four header bytes show.
     pub fn parse(buf: &[u8]) -> Result<Option<(HandshakeMsg, usize)>, TlsError> {
         if buf.len() < 4 {
             return Ok(None);
         }
         let msg_type = HandshakeType(buf[0]);
         let len = ((buf[1] as usize) << 16) | ((buf[2] as usize) << 8) | buf[3] as usize;
-        if len > MAX_HANDSHAKE_MESSAGE {
-            return Err(TlsError::IllegalParameter);
+        if len > msg_type.max_len() {
+            return Err(TlsError::Decode);
         }
         if buf.len() < 4 + len {
             return Ok(None);
@@ -123,10 +149,16 @@ impl HandshakeReader {
         !self.buf.is_empty()
     }
 
-    pub fn next_message(&mut self) -> Result<Option<HandshakeMsg>, TlsError> {
-        if self.buf.len() > MAX_HANDSHAKE_MESSAGE + 4 {
-            self.buf.clear();
-            return Err(TlsError::IllegalParameter);
+    /// The next message once it is whole, when its type is one of `accepts`. Another type fails on
+    /// its first byte, so the reader never buffers toward a message this side would refuse.
+    pub fn next_message(
+        &mut self,
+        accepts: &[HandshakeType],
+    ) -> Result<Option<HandshakeMsg>, TlsError> {
+        if let Some(&kind) = self.buf.first() {
+            if !accepts.contains(&HandshakeType(kind)) {
+                return Err(TlsError::UnexpectedMessage);
+            }
         }
         match HandshakeMsg::parse(&self.buf)? {
             Some((msg, consumed)) => {
@@ -142,29 +174,48 @@ impl HandshakeReader {
 mod tests {
     use super::*;
 
-    fn header(len: usize) -> Vec<u8> {
+    fn header(kind: HandshakeType, len: usize) -> Vec<u8> {
         let len = u32::try_from(len).unwrap().to_be_bytes();
-        vec![HandshakeType::Certificate.0, len[1], len[2], len[3]]
+        vec![kind.0, len[1], len[2], len[3]]
     }
 
     #[test]
-    /// A length past the cap fails on the four header bytes, so the reader never buffers toward
-    /// it; one at the cap waits for its body.
-    fn handshake_length_past_the_cap_fails_on_the_header() {
-        let mut at_cap = HandshakeReader::new();
-        at_cap.feed(&header(MAX_HANDSHAKE_MESSAGE));
+    /// A type the read does not take fails on its first byte, and a length past what the type
+    /// allows on the four header bytes, so the reader never buffers toward either; a length at the
+    /// limit waits for its body.
+    fn a_refused_message_fails_before_its_body() {
+        let mut other_type = HandshakeReader::new();
+        other_type.feed(&[HandshakeType::Certificate.0]);
         assert_eq!(
-            at_cap.next_message(),
-            Ok(None),
-            "상한 안의 메시지를 기다리지 않았습니다"
+            other_type.next_message(&[HandshakeType::Finished]),
+            Err(TlsError::UnexpectedMessage),
+            "받지 않는 종류의 첫 바이트를 받아들였습니다"
         );
 
-        let mut past_cap = HandshakeReader::new();
-        past_cap.feed(&header(MAX_HANDSHAKE_MESSAGE + 1));
-        assert_eq!(
-            past_cap.next_message(),
-            Err(TlsError::IllegalParameter),
-            "상한을 넘는 길이를 받아들였습니다"
-        );
+        for (kind, longest) in [
+            (HandshakeType::ClientHello, 131_396),
+            (HandshakeType::Certificate, MAX_CERTIFICATE_MESSAGE),
+            (HandshakeType::Finished, 48),
+            (HandshakeType::KeyUpdate, 1),
+            (HandshakeType::ServerHelloDone, 0),
+        ] {
+            let mut at_limit = HandshakeReader::new();
+            at_limit.feed(&header(kind, longest));
+            assert_eq!(
+                at_limit
+                    .next_message(&[kind])
+                    .map(|message| message.is_some()),
+                Ok(longest == 0),
+                "{kind:?}: 상한 안의 길이를 거절했습니다"
+            );
+
+            let mut past_limit = HandshakeReader::new();
+            past_limit.feed(&header(kind, longest + 1));
+            assert_eq!(
+                past_limit.next_message(&[kind]),
+                Err(TlsError::Decode),
+                "{kind:?}: 상한을 넘는 길이를 받아들였습니다"
+            );
+        }
     }
 }

@@ -6,9 +6,9 @@ use p256::pkcs8::DecodePrivateKey;
 
 use crate::config::{ClientConfig, ServerConfig};
 use crate::engine::{ClientHandshake, Level, SecretPair, ServerHandshake};
-use crate::handshake::{HandshakeMsg, HandshakeReader};
+use crate::handshake::HandshakeMsg;
 use crate::msg::consts::*;
-use crate::testing::insecure_test_client;
+use crate::testing::{handshake_messages, insecure_test_client};
 
 pub(super) fn make_server_cfg(alpn: Vec<Vec<u8>>) -> ServerConfig {
     let ck = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
@@ -51,14 +51,11 @@ pub(super) fn run_handshake(
 }
 
 pub(super) fn rewrite_messages(data: &[u8], edit: &dyn Fn(&mut HandshakeMsg)) -> Vec<u8> {
-    let mut reader = HandshakeReader::new();
-    reader.feed(data);
     let mut out = Vec::new();
-    while let Some(mut message) = reader.next_message().unwrap() {
+    for mut message in handshake_messages(data) {
         edit(&mut message);
-        out.extend_from_slice(&message.encode());
+        message.encode_into(&mut out);
     }
-    assert!(!reader.has_pending());
     out
 }
 
