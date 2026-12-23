@@ -33,6 +33,7 @@ pub enum Completion {
 }
 
 pub enum SubmitOutcome {
+    /// Taken. One that found no socket to start with fails as `Busy` at the next tick.
     Accepted,
 
     /// Joined an identical resolution already in flight.
@@ -157,6 +158,9 @@ pub struct Reactor {
     /// DNSKEY fetches in flight: zone key to slot. A zone is asked once at a time.
     key_fetches: HashMap<Vec<u8>, usize>,
 
+    /// Resolutions that failed as they were submitted, handed out at the next tick.
+    done: Vec<Completion>,
+
     pub merged: u64,
     pub completed: u64,
     pub failed: u64,
@@ -173,6 +177,7 @@ impl Reactor {
             free: Vec::new(),
             inflight: HashMap::new(),
             key_fetches: HashMap::new(),
+            done: Vec::new(),
             merged: 0,
             completed: 0,
             failed: 0,
@@ -294,6 +299,13 @@ impl Reactor {
                 self.fetch_keys_ahead(r, idx, now);
                 SubmitOutcome::Accepted
             }
+            // The sync path would fail the same way, after taking a blocking worker.
+            Err(crate::RecurseError::Busy) => {
+                self.failed += 1;
+                self.done
+                    .push(Completion::Fail(token, crate::RecurseError::Busy));
+                SubmitOutcome::Accepted
+            }
             Err(_) => SubmitOutcome::Failed,
         }
     }
@@ -353,8 +365,10 @@ impl Reactor {
         }
     }
 
-    /// Expires timed-out exchanges and resolutions past their deadline.
+    /// Hands out resolutions that failed as they were submitted, then expires timed-out exchanges
+    /// and resolutions past their deadline.
     pub fn on_tick(&mut self, r: &Recursor, now: Instant, out: &mut Vec<Completion>) {
+        out.append(&mut self.done);
         for i in 0..self.slots.len() {
             let mut end: Option<SessionEnd> = None;
             if let Some(slot) = self.slots[i].as_mut() {
@@ -377,6 +391,9 @@ impl Reactor {
 
     /// Time until the nearest deadline; sets the caller's poll timeout.
     pub fn next_deadline_in(&self, now: Instant) -> Option<Duration> {
+        if !self.done.is_empty() {
+            return Some(Duration::ZERO);
+        }
         self.slots
             .iter()
             .flatten()

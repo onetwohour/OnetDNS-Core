@@ -143,6 +143,36 @@ fn without_a_free_socket_a_resolution_fails_at_once_and_blames_no_server() {
 }
 
 #[test]
+fn a_lane_without_a_socket_to_start_with_fails_as_busy_at_the_next_tick() {
+    let _alone = alone();
+    let recursor = recursor(spawn_root());
+    let mut reactor = Reactor::new(ReactorConfig::default());
+    let _held = every_place();
+    let now = Instant::now();
+    assert!(
+        matches!(
+            reactor.submit(
+                &recursor,
+                Name::from_str("busy.").unwrap(),
+                RecordType::A,
+                1,
+                now,
+                false
+            ),
+            SubmitOutcome::Accepted
+        ),
+        "소켓이 없어 시작하지 못한 해석을 동기 경로로 넘겼습니다"
+    );
+    assert_eq!(reactor.next_deadline_in(now), Some(Duration::ZERO));
+    let mut out = Vec::new();
+    reactor.on_tick(&recursor, now, &mut out);
+    assert!(
+        matches!(out.as_slice(), [Completion::Fail(1, RecurseError::Busy)]),
+        "소켓이 없어 시작하지 못한 해석을 다음 틱에 Busy 로 끝내지 않았습니다"
+    );
+}
+
+#[test]
 fn a_lane_without_a_socket_for_a_name_server_address_fails_as_busy() {
     let _alone = alone();
     let recursor = recursor(spawn_root());
