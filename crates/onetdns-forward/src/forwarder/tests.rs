@@ -283,6 +283,31 @@ fn an_upstream_not_asked_for_want_of_a_socket_keeps_its_record() {
 }
 
 #[test]
+/// The upstreams that were asked failing proves nothing about the name while one went unasked.
+fn a_walk_with_an_upstream_unasked_fails_as_busy_whatever_the_others_did() {
+    let forwarder = Forwarder::new(
+        vec![
+            "192.0.2.1:53".parse().unwrap(),
+            "192.0.2.2:53".parse().unwrap(),
+        ],
+        Duration::from_secs(2),
+    );
+    let request = query("busy.example.com");
+    for (first, second) in [
+        (ForwardError::Busy, ForwardError::Timeout),
+        (ForwardError::Timeout, ForwardError::Busy),
+    ] {
+        let mut walk = Walk::start(&forwarder);
+        walk.settle(&forwarder, 0, Duration::ZERO, Err(first), &request);
+        walk.settle(&forwarder, 1, Duration::ZERO, Err(second), &request);
+        assert!(
+            matches!(walk.finish(), Err(ForwardError::Busy)),
+            "묻지 못한 상위 서버가 있는데 다른 실패로 끝냈습니다"
+        );
+    }
+}
+
+#[test]
 fn fails_over_on_empty_noerror() {
     let lame = mock_udp_empty(ResponseCode::NoError.0, Duration::ZERO);
     let healthy = mock_udp(Ipv4Addr::new(6, 5, 4, 3));

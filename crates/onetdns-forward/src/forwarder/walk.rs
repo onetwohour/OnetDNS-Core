@@ -89,7 +89,9 @@ pub(crate) struct Walk {
     taken: usize,
     deadline: std::time::Instant,
     best: Option<Best>,
-    last: ForwardError,
+    /// What the walk fails with when no upstream answers: `Busy` once an upstream went unasked,
+    /// since the others failing then proves nothing about the name, else the latest failure.
+    failure: ForwardError,
 }
 
 /// The best answer so far that was not final.
@@ -118,7 +120,7 @@ impl Walk {
             taken: 0,
             deadline: deadline_after(forwarder.timeout),
             best: None,
-            last: ForwardError::Timeout,
+            failure: ForwardError::Timeout,
         }
     }
 
@@ -184,16 +186,18 @@ impl Walk {
                 if error != ForwardError::Busy {
                     forwarder.record_upstream_result(upstream, elapsed, false);
                 }
-                self.last = error;
+                if self.failure != ForwardError::Busy {
+                    self.failure = error;
+                }
             }
         }
         None
     }
 
-    /// The best answer that was not final and the upstream that gave it, or the last failure.
+    /// The best answer that was not final and the upstream that gave it, or the walk's failure.
     pub(crate) fn finish(self) -> Result<(Message, usize), ForwardError> {
         self.best
             .map(|best| (best.answer, best.upstream))
-            .ok_or(self.last)
+            .ok_or(self.failure)
     }
 }
