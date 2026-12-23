@@ -17,17 +17,12 @@ jobs:
     name: repository regression verifiers
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - name: Verify control plane, dashboard, copy, structure, and schema
-        shell: bash
-        run: |
-          set -euo pipefail
-          for script in \
-            tools/verify_dashboard.py \
-            tools/verify_rust_structure.py
-          do
-            python3 "$script"
-          done
+      - uses: actions/checkout@v7
+      - name: Verify the dashboard
+        run: python3 tools/verify_dashboard.py
+      - name: Verify the Rust structure
+        if: ${{ !cancelled() }}
+        run: python3 tools/verify_rust_structure.py
 
   # Style and static-analysis gate. Platform independent, so it runs once on Ubuntu.
   # A failure in fmt, clippy or rustdoc blocks CI.
@@ -35,7 +30,7 @@ jobs:
     name: fmt · clippy · rustdoc (gated)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.88.0
         with:
           components: rustfmt, clippy
@@ -47,6 +42,7 @@ jobs:
       # The tools are separate workspaces, so the steps above skip them. Their lockfiles record
       # the version of the onetdns crates they use and must follow each version bump.
       - name: tool workspaces (rustfmt, lockfile)
+        if: ${{ !cancelled() }}
         run: |
           for tool in tools/dnsload tools/tls-diff; do
             cargo fmt --check --manifest-path "$tool/Cargo.toml"
@@ -56,9 +52,11 @@ jobs:
       # Zero clippy warnings. Subjective lints are allowed in [workspace.lints.clippy];
       # the groups that catch real bugs stay denied.
       - name: clippy (deny warnings)
+        if: ${{ !cancelled() }}
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: rustdoc (deny warnings)
+        if: ${{ !cancelled() }}
         run: cargo doc --workspace --no-deps
         env:
           RUSTDOCFLAGS: "-D warnings"
@@ -72,7 +70,7 @@ jobs:
         os: [ubuntu-latest, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.88.0
       - uses: Swatinem/rust-cache@v2
 
@@ -89,11 +87,12 @@ jobs:
           ifconfig lo0 | grep -c 'inet 127\.'
 
       - name: Test (deny compiler warnings)
-        run: cargo test --workspace
+        run: cargo test --workspace --no-fail-fast
         env:
           RUSTFLAGS: "-D warnings"
 
       - name: Build release
+        if: ${{ !cancelled() }}
         run: cargo build --workspace --release
         env:
           RUSTFLAGS: "-D warnings"
@@ -103,7 +102,7 @@ jobs:
     name: minimal build (no dashboard)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.88.0
       - uses: Swatinem/rust-cache@v2
       - name: Build minimal
@@ -122,7 +121,7 @@ jobs:
             target: i686-pc-windows-msvc
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install 32-bit Linux linker and libc
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y gcc-multilib libc6-dev-i386
@@ -133,7 +132,7 @@ jobs:
         with:
           key: ${{ matrix.target }}
       - name: Test 32-bit workspace
-        run: cargo test --workspace --target ${{ matrix.target }}
+        run: cargo test --workspace --no-fail-fast --target ${{ matrix.target }}
         env:
           RUSTFLAGS: "-D warnings"
 
@@ -144,7 +143,7 @@ jobs:
     name: release target check (musl)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.88.0
         with:
           targets: x86_64-unknown-linux-musl, i686-unknown-linux-musl, aarch64-unknown-linux-musl, armv7-unknown-linux-musleabihf
@@ -162,27 +161,25 @@ jobs:
   # Supply-chain gate: RustSec advisories, yanked crates, licenses and sources, checked
   # against the deny.toml policy.
   supply-chain:
-    name: cargo-audit · cargo-deny
+    name: cargo-deny · license notices
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.88.0
-      - name: Install cargo-audit
-        run: cargo install cargo-audit --version 0.22.2 --locked
-      - name: Cargo Audit (RustSec)
-        run: cargo audit
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
+          rust-version: 1.88.0
           command: check advisories licenses sources bans
       # The release executables carry these notices, so they must list every crate they link.
       - name: Third-party license notices
+        if: ${{ !cancelled() }}
         run: python3 tools/third_party_licenses.py --check
 
   parser-panic-sweep:
     name: std-only parser panic sweep (1M)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.88.0
       - uses: Swatinem/rust-cache@v2
       - name: Sweep malformed parser inputs
@@ -193,6 +190,7 @@ jobs:
       # body parser is only reached when a mutated file is resealed; that sweep lives in the
       # filter crate and runs separately.
       - name: Sweep resealed compiled-filter-cache mutations
+        if: ${{ !cancelled() }}
         run: cargo test -p onetdns-filter --release cache_decoder_never_panics -- --nocapture
         env:
           ONETDNS_SWEEP_ITERS: "1000000"
@@ -206,7 +204,7 @@ jobs:
     env:
       TESTSUITE_COMMIT: 4f4d692897d0fafc4cdd1c2c79f87e33f7cd12ba
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.88.0
       - uses: Swatinem/rust-cache@v2
       - name: Fetch WebAssembly/testsuite
@@ -229,7 +227,7 @@ jobs:
     name: TLS parser differential (rustls, 10M)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.88.0
       - uses: Swatinem/rust-cache@v2
         with:
@@ -245,7 +243,7 @@ jobs:
     name: protocol interop (dig · kdig · dnsperf)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.88.0
       - uses: Swatinem/rust-cache@v2
 
@@ -502,13 +500,14 @@ jobs:
     runs-on: ubuntu-latest
     continue-on-error: true
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.88.0
       - name: DoH/DoH3/DoQ against public resolvers
         run: |
           cargo test -p onetdns-forward --release -- --ignored --nocapture \
             doh_live_cloudflare doh3_live_cloudflare doq_live_adguard
       - name: Config matrix against public upstreams, checked with kdig
+        if: ${{ !cancelled() }}
         run: |
           sudo apt-get update
           sudo apt-get install -y knot-dnsutils
