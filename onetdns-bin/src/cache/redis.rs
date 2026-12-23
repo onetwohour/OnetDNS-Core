@@ -5,17 +5,17 @@
 //!
 //! A slow or dead cache must never stall query handling: a query waits only on a read, and stores
 //! and deletes go to workers. Each command has a short deadline, a slow reply counts as a failure,
-//! a command that finds no free connection is skipped rather than waiting, and after a failure the
-//! cache is skipped for a while.
+//! a command that finds no idle connection and no upstream socket to open is skipped rather than
+//! waiting, and after a failure the cache is skipped for a while.
 
 use std::io::{BufReader, Read, Write};
-use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use onetdns_core::tcp::DeadlineTcp;
-use onetdns_core::{MutexExt, SecretString};
+use onetdns_core::tcp::{time_left, DeadlineTcp};
+use onetdns_core::{upstream, MutexExt, SecretString};
 use onetdns_tls::{client_handshake, ClientConfig, TlsStream, TrustStore};
 use zeroize::Zeroizing;
 
@@ -68,11 +68,14 @@ fn write_executor() -> &'static mpsc::SyncSender<WriteJob> {
     })
 }
 
+/// TCP to the cache. It holds an upstream socket place, like the sockets toward DNS servers.
+type CacheTcp = DeadlineTcp<upstream::Socket<TcpStream>>;
+
 enum Connection {
     /// Reply lines are read a byte at a time, so without buffering every byte would be a socket
     /// read. TLS buffers decrypted records already.
-    Plain(BufReader<DeadlineTcp>),
-    Tls(Box<TlsStream<DeadlineTcp>>),
+    Plain(BufReader<CacheTcp>),
+    Tls(Box<TlsStream<CacheTcp>>),
 }
 
 impl Connection {
@@ -151,43 +154,9 @@ enum Admission {
 }
 
 enum Exchange {
-    /// Every connection was busy, so nothing was sent; not a cache failure.
+    /// No upstream socket was to be had, so nothing was sent; not a cache failure.
     Busy,
     Failed(std::io::Error),
-}
-
-/// Each connection is a socket, so they come out of the upstream socket share. With every one busy,
-/// the next command is skipped rather than waiting; waiting would turn shared cache latency into
-/// query latency.
-fn connection_limit() -> usize {
-    onetdns_core::upstream::limit()
-}
-
-/// A place under the connection limit, returned on drop.
-struct Slot(Arc<AtomicUsize>);
-
-impl Slot {
-    /// None at the limit.
-    fn acquire(open: &Arc<AtomicUsize>) -> Option<Slot> {
-        let limit = connection_limit();
-        open.fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
-            (count < limit).then_some(count + 1)
-        })
-        .ok()?;
-        Some(Slot(open.clone()))
-    }
-}
-
-impl Drop for Slot {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
-    }
-}
-
-/// A connection with its slot; they drop together so the count stays right.
-struct Pooled {
-    connection: Connection,
-    _slot: Slot,
 }
 
 pub struct RedisClient {
@@ -196,9 +165,7 @@ pub struct RedisClient {
     /// connection. None connects in plain text.
     tls: Option<ClientConfig>,
     auth: Option<RedisAuth>,
-    idle: Mutex<Vec<Pooled>>,
-    /// Idle and checked-out connections alike.
-    open: Arc<AtomicUsize>,
+    idle: Mutex<Vec<Connection>>,
     circuit: Mutex<Circuit>,
     /// Error replies from the server; logged at powers of two.
     rejected: AtomicU64,
@@ -206,7 +173,7 @@ pub struct RedisClient {
     dropped_writes: AtomicU64,
     #[cfg(test)]
     /// Queued writes not yet finished, for tests waiting on them.
-    pending_writes: AtomicUsize,
+    pending_writes: std::sync::atomic::AtomicUsize,
 }
 
 /// Applies one command's result to the circuit. If a probe vanished without a result, the circuit
@@ -224,7 +191,7 @@ impl Outcome<'_> {
         self.client.on_success(self.admission);
     }
 
-    /// No connection was free.
+    /// No upstream socket was to be had.
     fn skipped(mut self) {
         self.settled = true;
         self.client.on_skip(self.admission);
@@ -268,12 +235,11 @@ impl RedisClient {
             tls,
             auth,
             idle: Mutex::new(Vec::new()),
-            open: Arc::new(AtomicUsize::new(0)),
             circuit: Mutex::new(Circuit::Closed),
             rejected: AtomicU64::new(0),
             dropped_writes: AtomicU64::new(0),
             #[cfg(test)]
-            pending_writes: AtomicUsize::new(0),
+            pending_writes: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -341,9 +307,15 @@ impl RedisClient {
         }
     }
 
-    /// Includes TLS and authentication.
+    /// Includes TLS and authentication. `QuotaExceeded` means no upstream socket was to be had.
     fn connect(&self, deadline: Instant) -> std::io::Result<Connection> {
-        let mut tcp = DeadlineTcp::connect(self.addr, deadline)?;
+        let any = if self.addr.is_ipv4() {
+            IpAddr::from(Ipv4Addr::UNSPECIFIED)
+        } else {
+            IpAddr::from(Ipv6Addr::UNSPECIFIED)
+        };
+        let stream = upstream::connect(self.addr, (any, 0).into(), time_left(deadline)?)?;
+        let mut tcp = DeadlineTcp::new(stream, deadline);
         // A command is one small write followed by a wait for the reply, so Nagle delay would
         // become query delay.
         let _ = tcp.get_ref().set_nodelay(true);
@@ -367,21 +339,17 @@ impl RedisClient {
 
     /// `fresh` skips idle connections and connects anew. Returns the connection and whether it was
     /// idle.
-    fn checkout(&self, deadline: Instant, fresh: bool) -> Result<(Pooled, bool), Exchange> {
+    fn checkout(&self, deadline: Instant, fresh: bool) -> Result<(Connection, bool), Exchange> {
         if !fresh {
-            if let Some(pooled) = self.idle.lock_recover().pop() {
-                return Ok((pooled, true));
+            if let Some(connection) = self.idle.lock_recover().pop() {
+                return Ok((connection, true));
             }
         }
-        let slot = Slot::acquire(&self.open).ok_or(Exchange::Busy)?;
-        let connection = self.connect(deadline).map_err(Exchange::Failed)?;
-        Ok((
-            Pooled {
-                connection,
-                _slot: slot,
-            },
-            false,
-        ))
+        match self.connect(deadline) {
+            Ok(connection) => Ok((connection, false)),
+            Err(error) if error.kind() == std::io::ErrorKind::QuotaExceeded => Err(Exchange::Busy),
+            Err(error) => Err(Exchange::Failed(error)),
+        }
     }
 
     /// When an idle connection fails, the command is sent once more on a new one: after the cache
@@ -392,18 +360,19 @@ impl RedisClient {
     /// read the previous command's reply as the next one's.
     fn exchange(&self, args: &[&[u8]]) -> Result<RespValue, Exchange> {
         let deadline = Instant::now() + COMMAND_TIMEOUT;
-        let (mut pooled, reused) = self.checkout(deadline, false)?;
-        match roundtrip(&mut pooled.connection, args, deadline) {
+        let (mut connection, reused) = self.checkout(deadline, false)?;
+        match roundtrip(&mut connection, args, deadline) {
             Ok(value) => {
-                self.idle.lock_recover().push(pooled);
+                self.idle.lock_recover().push(connection);
                 return Ok(value);
             }
             Err(error) if !reused => return Err(Exchange::Failed(error)),
-            Err(_) => drop(pooled),
+            // Closing it first frees its socket place for the new connection.
+            Err(_) => drop(connection),
         }
-        let (mut pooled, _) = self.checkout(deadline, true)?;
-        let value = roundtrip(&mut pooled.connection, args, deadline).map_err(Exchange::Failed)?;
-        self.idle.lock_recover().push(pooled);
+        let (mut connection, _) = self.checkout(deadline, true)?;
+        let value = roundtrip(&mut connection, args, deadline).map_err(Exchange::Failed)?;
+        self.idle.lock_recover().push(connection);
         Ok(value)
     }
 
@@ -922,16 +891,53 @@ mod tests {
         );
     }
 
+    /// Set in the child process `a_command_without_a_socket_is_skipped` starts.
+    #[cfg(unix)]
+    const CHILD: &str = "ONETDNS_REDIS_TEST_CHILD";
+
+    #[cfg(unix)]
     #[test]
-    /// Skips without waiting and does not count it as a failure. Holding slots up to the limit
-    /// mimics other commands having borrowed every connection.
-    fn exhausted_pool_skips_instead_of_waiting() {
+    /// Taking every upstream socket place would starve the tests running beside it, so a child
+    /// process of this binary takes them and runs `skips_without_a_socket` alone.
+    fn a_command_without_a_socket_is_skipped() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "cache::redis::tests::skips_without_a_socket"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("test result: ok. 1 passed"),
+            "자식 프로세스의 시험이 통과하지 않았습니다:\n{stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    /// Skips without waiting and does not count it as a failure. Runs only in the child process.
+    fn skips_without_a_socket() {
+        if std::env::var_os(CHILD).is_none() {
+            return;
+        }
+        // Upstream sockets are capped at a quarter of the soft descriptor limit, which the process
+        // reads once, so lowering it first makes taking every place cost a few sockets.
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: getrlimit and setrlimit only read and write the struct passed.
+        unsafe {
+            assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit), 0);
+            limit.rlim_cur = limit.rlim_cur.min(64);
+            assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &limit), 0);
+        }
         let fake = FakeRedis::start(Behavior::default());
         let client = plain_client(fake.addr);
-        let held: Vec<Slot> = (0..connection_limit())
-            .map(|_| Slot::acquire(&client.open).unwrap())
-            .collect();
-        assert!(Slot::acquire(&client.open).is_none());
+        let any = (Ipv4Addr::UNSPECIFIED, 0).into();
+        let held: Vec<_> = std::iter::from_fn(|| upstream::udp(any).ok()).collect();
+        let refused = upstream::udp(any).unwrap_err();
+        assert_eq!(refused.kind(), std::io::ErrorKind::QuotaExceeded);
 
         let started = Instant::now();
         assert!(client.get(b"busy").is_none());
@@ -940,11 +946,9 @@ mod tests {
         assert_eq!(fake.connections.load(Ordering::Acquire), 0);
 
         drop(held);
-        assert_eq!(client.open.load(Ordering::Acquire), 0);
         client.setex(b"busy".to_vec(), 60, b"v".to_vec());
         client.wait_for_writes();
         assert_eq!(client.get(b"busy").as_deref(), Some(b"v".as_slice()));
-        assert_eq!(client.open.load(Ordering::Acquire), 1);
     }
 
     #[test]
