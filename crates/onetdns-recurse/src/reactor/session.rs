@@ -5,6 +5,7 @@ use std::io::ErrorKind;
 use std::net::{SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
 
+use onetdns_core::upstream;
 use onetdns_proto::{Message, Name, RecordType};
 
 use crate::exchange::{make_query, questions_case_exact, MAX_EXCHANGES_PER_QUERY};
@@ -39,7 +40,7 @@ pub(super) struct Session {
     /// Ask the next server too if nothing usable has arrived by then.
     ask_next_at: Instant,
     /// Socket for this resolution alone, which randomizes the source port.
-    pub(super) sock: UdpSocket,
+    pub(super) sock: upstream::Socket<UdpSocket>,
 
     /// Family of `sock`; a target in the other family needs a new socket.
     sock_v6: bool,
@@ -65,8 +66,8 @@ thread_local! {
 }
 
 /// Non-blocking socket for the target's address family.
-fn open_outgoing(target: SocketAddr) -> Option<UdpSocket> {
-    let sock = match onetdns_core::udp::outgoing(onetdns_forward::outgoing_bind(target)) {
+fn open_outgoing(target: SocketAddr) -> Option<upstream::Socket<UdpSocket>> {
+    let sock = match upstream::udp(onetdns_forward::outgoing_bind(target)) {
         Ok(sock) => sock,
         Err(error) => {
             record_open_failure(&error);

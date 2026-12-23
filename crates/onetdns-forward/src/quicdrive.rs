@@ -202,7 +202,7 @@ pub(crate) fn client_tls_config(
 /// relying on the socket's own receive timeout drops datagrams arriving at the moment it fires on
 /// Windows.
 pub(crate) struct QuicSocket {
-    sock: UdpSocket,
+    sock: onetdns_core::upstream::Socket<UdpSocket>,
     /// None for a non-blocking socket, which its owner waits on with poll and reads with
     /// `try_recv`.
     wait: Option<RecvWait>,
@@ -259,7 +259,7 @@ pub(crate) fn open_client_connection(
     cfg: ClientConfig,
     read_timeout: Option<Duration>,
 ) -> Result<(QuicSocket, Connection), ForwardError> {
-    let sock = onetdns_core::udp::bind(bind).map_err(io_err)?;
+    let sock = onetdns_core::upstream::udp(bind).map_err(io_err)?;
     sock.connect(addr).map_err(io_err)?;
     let wait = match read_timeout {
         Some(timeout) => {

@@ -4,18 +4,17 @@
 use std::cell::RefCell;
 use std::time::{Duration, Instant};
 
-use onetdns_core::tcp::DeadlineTcp;
 use onetdns_core::{BoundedMap, Uptime};
 use onetdns_proto::Message;
 use onetdns_tls::{ClientConfig, TlsConnection, TlsSession, TrustStore};
 
-use crate::connect::{connect_tls, Connected, TlsFailure, TlsKey};
+use crate::connect::{connect_tls, Connected, TlsFailure, TlsKey, UpstreamTcp};
 use crate::trust::{tls_cache_scope, RevocationCheck};
 use crate::upstream::Endpoint;
 use crate::{validate_response, ForwardError};
 
 pub(crate) struct DotConn {
-    tcp: DeadlineTcp,
+    tcp: UpstreamTcp,
     tls: TlsConnection,
 
     /// Lives with the connection, so it is not reallocated per query.
@@ -30,7 +29,7 @@ impl DotConn {
         crate::idle::peer_open(self.tcp.get_ref())
     }
 
-    pub(crate) fn new(tcp: DeadlineTcp, tls: TlsConnection) -> Self {
+    pub(crate) fn new(tcp: UpstreamTcp, tls: TlsConnection) -> Self {
         Self {
             tcp,
             tls,

@@ -1,11 +1,12 @@
 //! Outgoing connections: the source address a query leaves from, TCP to an upstream directly or
 //! through SOCKS5, and TLS over that TCP.
 
-use std::net::SocketAddr;
+use std::net::{SocketAddr, TcpStream};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use onetdns_core::tcp::DeadlineTcp;
+use onetdns_core::upstream;
 use onetdns_tls::{client_handshake, ClientConfig, TlsConnection, TlsError};
 
 use crate::socks5;
@@ -17,9 +18,12 @@ use crate::{io_err, ForwardError};
 /// is made under.
 pub(crate) type TlsKey = (Endpoint, String, TlsCacheScope);
 
+/// TCP to an upstream, read and written within a deadline.
+pub(crate) type UpstreamTcp = DeadlineTcp<upstream::Socket<TcpStream>>;
+
 /// A connection [`connect_tls`] made: TCP to the upstream, TLS over it, and how long TCP took to
 /// connect.
-pub(crate) type Connected = (DeadlineTcp, TlsConnection, Duration);
+pub(crate) type Connected = (UpstreamTcp, TlsConnection, Duration);
 
 /// Where making a TLS connection to an upstream failed.
 pub(crate) enum TlsFailure {
@@ -63,9 +67,9 @@ pub fn outgoing_bind(upstream: SocketAddr) -> SocketAddr {
 pub(crate) fn connect_upstream(
     addr: SocketAddr,
     deadline: Instant,
-) -> std::io::Result<DeadlineTcp> {
+) -> std::io::Result<UpstreamTcp> {
     let left = onetdns_core::tcp::time_left(deadline)?;
-    let stream = onetdns_core::tcp::connect_from(addr, outgoing_bind(addr), left)?;
+    let stream = upstream::connect(addr, outgoing_bind(addr), left)?;
     // With Nagle on, a query written while the previous one is unacknowledged waits for the
     // server's delayed ACK.
     let _ = stream.set_nodelay(true);

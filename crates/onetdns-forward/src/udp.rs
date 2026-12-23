@@ -5,16 +5,16 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::net::{SocketAddr, UdpSocket};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use onetdns_core::upstream;
 use onetdns_proto::Message;
 
 use crate::authority::questions_case_exact;
 use crate::connect::outgoing_bind;
 use crate::deadline::deadline_after;
 use crate::tcp_query::tcp_exchange;
-use crate::{io_err, reserve_within, validate_response, ForwardError};
+use crate::{io_err, validate_response, ForwardError};
 
 thread_local! {
     /// Reused per thread instead of allocated per query.
@@ -26,22 +26,13 @@ thread_local! {
 
 pub(crate) const UDP_SOCKET_POOL_SIZE: usize = 16;
 
-/// Sockets kept by every thread's pool together, at most `upstream_socket_limit`. Each is a file
-/// descriptor and the threads that exchange are many, so past the limit a socket serves one
-/// exchange and is closed.
-static UDP_SOCKETS_KEPT: AtomicUsize = AtomicUsize::new(0);
-
-fn udp_sockets_kept_max() -> usize {
-    onetdns_core::udp::upstream_socket_limit()
-}
-
 /// Source port randomization is one leg of the cache poisoning defense. Reusing a socket
 /// indefinitely exposes one port for long and weakens it, so sockets are reopened after this many
 /// uses.
 const UDP_SOCKET_POOL_MAX_USES: u32 = 16;
 
 pub(crate) struct PooledUdpSocket {
-    pub(crate) sock: UdpSocket,
+    pub(crate) sock: upstream::Socket<UdpSocket>,
     uses: u32,
 
     /// The receive timeout currently set.
@@ -49,7 +40,7 @@ pub(crate) struct PooledUdpSocket {
 
     nonblocking: bool,
 
-    /// Counted by this thread's pool and `UDP_SOCKETS_KEPT`; otherwise closed after one exchange.
+    /// Counted by this thread's pool; otherwise closed after one exchange.
     kept: bool,
 }
 
@@ -71,12 +62,6 @@ struct UdpSocketPool {
     owned: usize,
 }
 
-impl Drop for UdpSocketPool {
-    fn drop(&mut self) {
-        UDP_SOCKETS_KEPT.fetch_sub(self.owned, Ordering::Relaxed);
-    }
-}
-
 /// In the mode asked for; a socket is switched only when its last user wanted the other.
 pub(crate) fn take_pooled_udp_socket(
     bind: SocketAddr,
@@ -94,14 +79,40 @@ pub(crate) fn take_pooled_udp_socket(
 }
 
 fn pooled_udp_socket(bind: SocketAddr) -> std::io::Result<PooledUdpSocket> {
-    let reused = UDP_SOCKET_POOL.with(|pool| {
+    // Grows to its full size first, so queries spread over distinct ports.
+    if let Some(socket) = idle_udp_socket(bind, true) {
+        return Ok(socket);
+    }
+    let sock = match upstream::udp(bind) {
+        Ok(sock) => sock,
+        // An idle socket still serves when another cannot be opened, as at the upstream socket
+        // limit.
+        Err(error) => return idle_udp_socket(bind, false).ok_or(error),
+    };
+    let kept = UDP_SOCKET_POOL.with(|pool| {
         let mut pool = pool.borrow_mut();
         let entry = pool.entry(bind).or_default();
+        let kept = entry.owned < UDP_SOCKET_POOL_SIZE;
+        entry.owned += usize::from(kept);
+        kept
+    });
+    Ok(PooledUdpSocket {
+        sock,
+        uses: 1,
+        rcv_timeout: None,
+        nonblocking: false,
+        kept,
+    })
+}
+
+/// An idle socket of this thread's pool under its use limit; worn-out ones met on the way are
+/// closed. While `grow`, a pool short of its full size gives none, so a new port is opened.
+fn idle_udp_socket(bind: SocketAddr, grow: bool) -> Option<PooledUdpSocket> {
+    UDP_SOCKET_POOL.with(|pool| {
+        let mut pool = pool.borrow_mut();
+        let entry = pool.get_mut(&bind)?;
         loop {
-            // Grows to its full size first, so queries spread over distinct ports.
-            let growing = entry.owned < UDP_SOCKET_POOL_SIZE
-                && UDP_SOCKETS_KEPT.load(Ordering::Relaxed) < udp_sockets_kept_max();
-            if growing || entry.idle.is_empty() {
+            if (grow && entry.owned < UDP_SOCKET_POOL_SIZE) || entry.idle.is_empty() {
                 return None;
             }
             let index = u64::from_le_bytes(onetdns_core::ephemeral_random_array::<8>()) as usize
@@ -112,27 +123,7 @@ fn pooled_udp_socket(bind: SocketAddr) -> std::io::Result<PooledUdpSocket> {
                 return Some(picked);
             }
             entry.owned -= 1;
-            UDP_SOCKETS_KEPT.fetch_sub(1, Ordering::Relaxed);
         }
-    });
-    if let Some(socket) = reused {
-        return Ok(socket);
-    }
-    let sock = onetdns_core::udp::outgoing(bind)?;
-    let kept = UDP_SOCKET_POOL.with(|pool| {
-        let mut pool = pool.borrow_mut();
-        let entry = pool.entry(bind).or_default();
-        let kept = entry.owned < UDP_SOCKET_POOL_SIZE
-            && reserve_within(&UDP_SOCKETS_KEPT, udp_sockets_kept_max());
-        entry.owned += usize::from(kept);
-        kept
-    });
-    Ok(PooledUdpSocket {
-        sock,
-        uses: 1,
-        rcv_timeout: None,
-        nonblocking: false,
-        kept,
     })
 }
 
@@ -148,7 +139,6 @@ pub(crate) fn return_pooled_udp_socket(bind: SocketAddr, socket: PooledUdpSocket
             entry.idle.push(socket);
         } else {
             entry.owned = entry.owned.saturating_sub(1);
-            UDP_SOCKETS_KEPT.fetch_sub(1, Ordering::Relaxed);
         }
     });
 }
@@ -169,7 +159,6 @@ pub(crate) fn unpool_udp_socket(bind: SocketAddr, socket: &mut PooledUdpSocket) 
         let entry = pool.entry(bind).or_default();
         entry.owned = entry.owned.saturating_sub(1);
     });
-    UDP_SOCKETS_KEPT.fetch_sub(1, Ordering::Relaxed);
 }
 
 /// The EDNS UDP size advertised to upstream and authoritative servers. OPT is hop by hop (RFC

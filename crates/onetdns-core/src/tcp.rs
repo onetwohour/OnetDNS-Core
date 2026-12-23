@@ -63,7 +63,7 @@ pub fn connect_done(stream: &TcpStream) -> io::Result<bool> {
 }
 
 /// Like `start_connect`, waiting up to `timeout` for the connect; the stream it returns blocks.
-pub fn connect_from(
+pub(crate) fn connect_from(
     addr: SocketAddr,
     source: SocketAddr,
     timeout: Duration,

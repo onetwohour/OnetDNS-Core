@@ -233,8 +233,7 @@ impl LaneState {
     /// keeps waiting, each of which holds about the memory the kernel spends on a socket. A lane
     /// with no one waiting takes a query regardless, as a blocking worker would.
     pub(crate) fn has_capacity(&mut self) -> bool {
-        let sockets =
-            onetdns_core::udp::upstream_socket_limit() / LANES.load(Ordering::Relaxed).max(1);
+        let sockets = onetdns_core::upstream::limit() / LANES.load(Ordering::Relaxed).max(1);
         let room = match &mut self.engine {
             Engine::Recurse { reactor, .. } => {
                 reactor.set_sockets(sockets);

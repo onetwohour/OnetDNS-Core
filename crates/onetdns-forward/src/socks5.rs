@@ -7,9 +7,9 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-use onetdns_core::tcp::DeadlineTcp;
 use onetdns_core::{SecretBytes, SecretString};
 
+use crate::connect::UpstreamTcp;
 use crate::ForwardError;
 
 const VERSION: u8 = 5;
@@ -86,7 +86,7 @@ pub(crate) fn connect(
     host: &str,
     port: u16,
     deadline: Instant,
-) -> Result<DeadlineTcp, ForwardError> {
+) -> Result<UpstreamTcp, ForwardError> {
     let result = open(proxy, host, port, deadline);
     if let Err(error) = &result {
         note_failure(proxy, host, port, error);
@@ -99,7 +99,7 @@ fn open(
     host: &str,
     port: u16,
     deadline: Instant,
-) -> Result<DeadlineTcp, ForwardError> {
+) -> Result<UpstreamTcp, ForwardError> {
     let request = connect_request(host, port)
         .ok_or_else(|| proxy.error("takes a host name of 1 to 255 bytes"))?;
     if proxy.credentials.as_ref().is_some_and(|(user, password)| {

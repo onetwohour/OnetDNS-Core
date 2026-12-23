@@ -60,7 +60,7 @@ pub struct ReactorConfig {
 impl Default for ReactorConfig {
     fn default() -> Self {
         Self {
-            sockets: onetdns_core::udp::upstream_socket_limit(),
+            sockets: onetdns_core::upstream::limit(),
             session_budget: Duration::from_secs(5),
             singleflight: true,
         }

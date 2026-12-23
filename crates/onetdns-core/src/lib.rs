@@ -29,6 +29,7 @@ pub mod memory;
 pub mod ml_dsa;
 /// The HTTPS origin the dashboard is published under.
 pub mod origin;
+pub mod places;
 /// What ACLs, rate limits and blocking must guarantee.
 pub mod policy;
 /// Waiting for sockets to become readable or writable.
@@ -58,6 +59,7 @@ pub mod test_sockets;
 pub mod token;
 /// UDP sockets that ICMP errors cannot break.
 pub mod udp;
+pub mod upstream;
 #[cfg(windows)]
 mod winsock;
 pub mod workers;

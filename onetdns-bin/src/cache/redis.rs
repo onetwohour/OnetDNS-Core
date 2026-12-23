@@ -160,7 +160,7 @@ enum Exchange {
 /// the next command is skipped rather than waiting; waiting would turn shared cache latency into
 /// query latency.
 fn connection_limit() -> usize {
-    onetdns_core::udp::upstream_socket_limit()
+    onetdns_core::upstream::limit()
 }
 
 /// A place under the connection limit, returned on drop.

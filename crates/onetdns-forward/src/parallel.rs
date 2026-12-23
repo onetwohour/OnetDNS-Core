@@ -143,7 +143,7 @@ where
 /// Returns how many were granted. A job holds an upstream socket until it lands, so the slots are
 /// the upstream socket share, as in the forward reactor.
 pub(crate) fn acquire_parallel_slots(want: usize) -> usize {
-    let limit = onetdns_core::udp::upstream_socket_limit();
+    let limit = onetdns_core::upstream::limit();
     let mut granted = 0;
     for _ in 0..want {
         let prev = PARALLEL_INFLIGHT.fetch_add(1, Ordering::Relaxed);

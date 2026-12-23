@@ -31,7 +31,7 @@ pub fn connect(target: SocketAddr) -> io::Result<UdpSocket> {
 /// Opens a socket for queries to leave from `source`, on a random port. On Unix an unspecified
 /// source is left to the first send, which picks the port as bind would, so the socket costs one
 /// call fewer.
-pub fn outgoing(source: SocketAddr) -> io::Result<UdpSocket> {
+pub(crate) fn outgoing(source: SocketAddr) -> io::Result<UdpSocket> {
     #[cfg(unix)]
     if source.ip().is_unspecified() && source.port() == 0 {
         return unix::unbound(source);
@@ -321,12 +321,6 @@ pub fn descriptor_limit() -> usize {
             16384
         }
     })
-}
-
-/// Upstream sockets the process may hold at once: a quarter of the descriptor limit, leaving the
-/// rest to client connections, listeners and files.
-pub fn upstream_socket_limit() -> usize {
-    descriptor_limit() / 4
 }
 
 /// The receive buffer the kernel gives `sock`: how much it holds unread before it drops what

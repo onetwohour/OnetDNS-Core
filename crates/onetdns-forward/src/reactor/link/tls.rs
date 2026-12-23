@@ -59,7 +59,7 @@ enum State {
 }
 
 struct Up {
-    stream: TcpStream,
+    stream: onetdns_core::upstream::Socket<TcpStream>,
     tls: TlsConnection,
     /// About one round trip to the server: how long TCP took to connect.
     rtt: Duration,

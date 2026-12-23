@@ -3,19 +3,18 @@
 use std::cell::RefCell;
 use std::time::{Duration, Instant};
 
-use onetdns_core::tcp::DeadlineTcp;
 use onetdns_core::BoundedMap;
 use onetdns_http2::{H2Client, H2Error};
 use onetdns_proto::Message;
 use onetdns_tls::{ClientConfig, KeyExchangePolicy, TlsSession, TlsStream, TrustStore};
 
-use crate::connect::{connect_tls, TlsFailure, TlsKey};
+use crate::connect::{connect_tls, TlsFailure, TlsKey, UpstreamTcp};
 use crate::trust::RevocationCheck;
 use crate::upstream::Endpoint;
 use crate::{validate_response, ForwardError, Lost};
 
 pub(crate) struct DohConn {
-    pub(crate) client: H2Client<TlsStream<DeadlineTcp>>,
+    pub(crate) client: H2Client<TlsStream<UpstreamTcp>>,
 
     /// Observed round-trip time; sets the PING wait on reuse.
     pub(crate) rtt_hint: Duration,
