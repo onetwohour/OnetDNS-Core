@@ -2,12 +2,12 @@
 //! sync path, and a child hands its result to its parent.
 
 use std::net::{IpAddr, SocketAddr};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use onetdns_proto::{Message, Name, RData, RecordType};
 
 use super::session::{Session, SessionEnd};
-use super::{AwaitingKeys, Completion, Parked, Reactor, RootCtx, Slot, SlotKind};
+use super::{AwaitingKeys, Completion, Parked, QueryBudget, Reactor, RootCtx, Slot, SlotKind};
 use crate::response::{sanitize_terminal_response, Terminal};
 use crate::validate::{bogus_servfail, SecurityStatus};
 use crate::Recursor;
@@ -52,7 +52,6 @@ impl Reactor {
                     next_missing: 1,
                     addrs: vec![],
                     addr_ttl: None,
-                    children_spawned: 1,
                 });
                 self.slots[idx] = Some(slot);
                 self.spawn_child(r, idx, first, now, out);
@@ -129,14 +128,11 @@ impl Reactor {
                                     root.cname_hops += 1;
                                 }
 
-                                let remaining =
-                                    slot.session.session_deadline.saturating_duration_since(now);
+                                let budget = slot.session.budget.clone();
                                 let ns_budget = slot.ns_budget;
                                 // Closing this socket first lets the alias's target take its place.
                                 drop(slot.session);
-                                self.restart_root(
-                                    r, root, hop.target, remaining, ns_budget, now, out,
-                                );
+                                self.restart_root(r, root, hop.target, budget, ns_budget, now, out);
                                 return;
                             }
                             self.fail_root(&root, &over, out);
@@ -349,12 +345,12 @@ impl Reactor {
         r: &Recursor,
         root: RootCtx,
         qname: Name,
-        budget: Duration,
+        budget: QueryBudget,
         ns_budget: usize,
         now: Instant,
         out: &mut Vec<Completion>,
     ) {
-        if budget.is_zero() {
+        if now >= budget.deadline {
             self.fail_root(&root, &crate::RecurseError::NoResponse, out);
             return;
         }

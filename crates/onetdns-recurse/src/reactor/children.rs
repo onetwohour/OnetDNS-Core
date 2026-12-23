@@ -51,7 +51,7 @@ impl Reactor {
         }
     }
 
-    /// Fetches `zone`'s DNSKEY in a child slot with the deadline and side-resolution budget of slot
+    /// Fetches `zone`'s DNSKEY in a child slot with the budget and name server lookup depth of slot
     /// `from`. Without waiters it runs ahead for `from`. False when it cannot start.
     pub(super) fn spawn_key_child(
         &mut self,
@@ -217,11 +217,9 @@ impl Reactor {
         // Once a usable address exists, descend without resolving the remaining names. If those
         // addresses all fail, the sync path resolves the rest.
         let have_usable = parked.addrs.iter().any(|addr| r.usable_server(addr.ip()));
-        if !have_usable && parked.next_missing < parked.missing.len() && parked.children_spawned < 8
-        {
+        if !have_usable && parked.next_missing < parked.missing.len() {
             let next = parked.missing[parked.next_missing].clone();
             parked.next_missing += 1;
-            parked.children_spawned += 1;
             pslot.parked = Some(parked);
             self.slots[parent] = Some(pslot);
             self.spawn_child(r, parent, next, now, out);

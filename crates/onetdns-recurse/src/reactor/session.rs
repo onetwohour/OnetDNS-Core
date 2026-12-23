@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use onetdns_core::upstream;
 use onetdns_proto::{Message, Name, RecordType};
 
+use super::budget::QueryBudget;
 use crate::exchange::{make_query, questions_case_exact, MAX_EXCHANGES_PER_QUERY};
 use crate::response::response_usable_for_iteration;
 use crate::walk::{IterationContext, IterationState, NextQuery, PendingReferral, StepOutcome};
@@ -47,7 +48,7 @@ pub(super) struct Session {
 
     /// Family of `sock`; a target in the other family needs a new socket.
     sock_v6: bool,
-    pub(super) session_deadline: Instant,
+    pub(super) budget: QueryBudget,
     steps: usize,
     /// Stops the walk even when referrals loop.
     step_cap: usize,
@@ -116,7 +117,7 @@ impl Session {
         r: &Recursor,
         qname: Name,
         qtype: RecordType,
-        budget: Duration,
+        budget: QueryBudget,
         now: Instant,
     ) -> Result<Self, crate::RecurseError> {
         let start = r
@@ -125,14 +126,15 @@ impl Session {
         Self::start_at(r, qname, qtype, start, budget, now)
     }
 
-    /// Fails with `Busy` when no socket was free to ask with, else with `NoReachableNs`: no server
-    /// could be asked.
+    /// Fails with `Busy` when no socket was free to ask with, with `TooManyQueries` when the
+    /// client query has asked as many as it may, else with `NoReachableNs`: no server could be
+    /// asked.
     pub(super) fn start_at(
         r: &Recursor,
         qname: Name,
         qtype: RecordType,
         start: crate::walk::WalkStart,
-        budget: Duration,
+        budget: QueryBudget,
         now: Instant,
     ) -> Result<Self, crate::RecurseError> {
         let state = IterationState::start(start);
@@ -163,7 +165,7 @@ impl Session {
             unasked: false,
             sock,
             sock_v6: false,
-            session_deadline: now + budget,
+            budget,
             steps: 0,
             step_cap,
             collect_ds: r.is_validating(),
@@ -172,7 +174,9 @@ impl Session {
         };
         match s.send_next(r, now) {
             Ok(()) => Ok(s),
-            Err(crate::RecurseError::Busy) => Err(crate::RecurseError::Busy),
+            Err(error @ (crate::RecurseError::Busy | crate::RecurseError::TooManyQueries)) => {
+                Err(error)
+            }
             Err(_) => Err(crate::RecurseError::NoReachableNs),
         }
     }
@@ -182,6 +186,9 @@ impl Session {
         self.steps += 1;
         if self.steps > self.step_cap {
             return Err(crate::RecurseError::NoReachableNs);
+        }
+        if !self.budget.take_query() {
+            return Err(crate::RecurseError::TooManyQueries);
         }
         let ctx = make_ctx(&self.qname, self.qtype, self.collect_ds);
         self.plan = self.state.next_query(&ctx);
@@ -247,7 +254,7 @@ impl Session {
             self.attempts.push(Attempt {
                 sent: q,
                 target,
-                deadline: (now + self.per_server).min(self.session_deadline),
+                deadline: (now + self.per_server).min(self.budget.deadline),
                 sent_at: now,
             });
             self.ask_next_at = now + r.server_patience(target.ip()).min(self.per_server);

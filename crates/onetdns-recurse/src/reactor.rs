@@ -5,6 +5,7 @@
 //! Bugs here come from lifetimes, not decisions: if slots, deadlines, or budgets are not handed
 //! correctly between parent and child, resolutions leak or starve each other.
 
+mod budget;
 mod children;
 mod session;
 mod settle;
@@ -18,6 +19,7 @@ use onetdns_proto::{Message, Name, Record, RecordType};
 
 use crate::walk::PendingReferral;
 use crate::Recursor;
+use budget::{Budgets, QueryBudget};
 use session::{Session, SessionEnd};
 
 /// Identifies a submitted resolution. The caller picks it and gets it back in the completion.
@@ -130,8 +132,6 @@ struct Parked {
     addrs: Vec<SocketAddr>,
 
     addr_ttl: Option<u32>,
-    /// Children started for this referral; they count against the budget.
-    children_spawned: usize,
 }
 
 struct Slot {
@@ -141,7 +141,7 @@ struct Slot {
 
     awaiting: Option<Box<AwaitingKeys>>,
 
-    /// Side-resolution budget left, inherited from the parent and shared with children.
+    /// Levels of name server address lookups that may still nest below this slot.
     ns_budget: usize,
 }
 
@@ -157,6 +157,8 @@ pub struct Reactor {
 
     /// DNSKEY fetches in flight: zone key to slot. A zone is asked once at a time.
     key_fetches: HashMap<Vec<u8>, usize>,
+
+    budgets: Budgets,
 
     /// Resolutions that failed as they were submitted, handed out at the next tick.
     done: Vec<Completion>,
@@ -177,6 +179,7 @@ impl Reactor {
             free: Vec::new(),
             inflight: HashMap::new(),
             key_fetches: HashMap::new(),
+            budgets: Budgets::default(),
             done: Vec::new(),
             merged: 0,
             completed: 0,
@@ -214,14 +217,10 @@ impl Reactor {
         self.live() < self.slot_max()
     }
 
-    /// Time left for a child; never past the parent's deadline.
-    fn child_budget(&self, parent: usize, now: Instant) -> Option<Duration> {
-        let remaining = self.slots[parent]
-            .as_ref()?
-            .session
-            .session_deadline
-            .saturating_duration_since(now);
-        (!remaining.is_zero()).then_some(remaining)
+    /// The parent's budget, for a child, unless its time is up.
+    fn child_budget(&self, parent: usize, now: Instant) -> Option<QueryBudget> {
+        let budget = &self.slots[parent].as_ref()?.session.budget;
+        (now < budget.deadline).then(|| budget.clone())
     }
 
     fn insert(&mut self, slot: Slot) -> usize {
@@ -273,7 +272,8 @@ impl Reactor {
         if !self.has_capacity() {
             return SubmitOutcome::Rejected;
         }
-        match Session::start(r, qname, qtype, self.cfg.session_budget, now) {
+        let budget = QueryBudget::new(&self.budgets, now + self.cfg.session_budget);
+        match Session::start(r, qname, qtype, budget, now) {
             Ok(session) => {
                 let qname = session.qname.clone();
                 let idx = self.insert(Slot {
@@ -375,7 +375,7 @@ impl Reactor {
                 if slot.parked.is_some() || slot.awaiting.is_some() {
                     continue;
                 }
-                if now >= slot.session.session_deadline {
+                if now >= slot.session.budget.deadline {
                     end = Some(SessionEnd::Failed(
                         slot.session.failure(crate::RecurseError::NoResponse),
                     ));

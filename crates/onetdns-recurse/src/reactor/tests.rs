@@ -721,6 +721,192 @@ fn reactor_bounds_glueless_ns_chain_depth() {
 }
 
 #[test]
+/// Every referral names eight servers in a new zone without glue, and finding any one's address
+/// meets another such referral, so the children multiply as in NXNSAttack.
+fn reactor_bounds_total_queries_like_sync_path() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let sock = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).expect("mock bind");
+    let root = sock.local_addr().unwrap();
+    let asked = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&asked);
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 1500];
+        while let Ok((n, from)) = sock.recv_from(&mut buf) {
+            let Ok(req) = Message::parse(&buf[..n]) else {
+                continue;
+            };
+            let Some(q) = req.questions.first().cloned() else {
+                continue;
+            };
+            let serial = counter.fetch_add(1, Ordering::Relaxed);
+            let mut resp = Message {
+                header: Header {
+                    id: req.header.id,
+                    response: true,
+                    ..Default::default()
+                },
+                questions: vec![q.clone()],
+                ..Default::default()
+            };
+            for index in 0..8 {
+                let server = Name::from_str(&format!("ns{index}.tld{serial}.")).unwrap();
+                resp.authorities
+                    .push(Record::new(q.name.clone(), 3600, RData::Ns(server)));
+            }
+            let _ = sock.send_to(&resp.try_encode().unwrap(), from);
+        }
+    });
+
+    let recursor = Recursor::new(vec![root], Duration::from_secs(1))
+        .with_server_acl(vec![], vec!["127.0.0.0/8".parse().unwrap()]);
+    let mut reactor = Reactor::new(ReactorConfig::default());
+    let name = Name::from_str("victim.attack.").unwrap();
+    assert!(matches!(
+        reactor.submit(&recursor, name, RecordType::A, 1, Instant::now(), false),
+        SubmitOutcome::Accepted
+    ));
+    let completion = first_completion(&mut reactor, &recursor, Duration::from_secs(10));
+
+    // Children run one at a time, so the query that used the budget up was answered before the
+    // failure, and the mock has counted it.
+    let asked = asked.load(Ordering::Relaxed);
+    assert!(
+        matches!(
+            completion,
+            Some(Completion::Fail(1, crate::RecurseError::TooManyQueries))
+        ),
+        "질의 예산을 다 쓴 해석이 그 실패로 끝나지 않았다(질의 {asked}회)"
+    );
+    assert_eq!(
+        asked,
+        crate::MAX_TOTAL_QUERIES,
+        "해석 트리 전체가 물은 수가 동기 경로의 질의 예산과 다르다"
+    );
+}
+
+#[test]
+/// A key fetch can outlive the query that started it, so a budget is reused only once the last
+/// session holding it has ended.
+fn a_query_budget_is_not_reused_while_a_session_holds_it() {
+    let budgets = Budgets::default();
+    let deadline = Instant::now();
+    let root = QueryBudget::new(&budgets, deadline);
+    let child = root.clone();
+    drop(root);
+    let next = QueryBudget::new(&budgets, deadline);
+    while child.take_query() {}
+    assert!(next.take_query(), "세션이 쥔 예산을 새 질의에 넘겼다");
+    drop(child);
+    let reused = QueryBudget::new(&budgets, deadline);
+    assert!(
+        reused.take_query(),
+        "다시 쓰는 예산을 처음 값으로 되돌리지 않았다"
+    );
+}
+
+#[test]
+/// Names of a referral are resolved one at a time until one gives an address, however many come
+/// before it. Here only the last name has one.
+fn reactor_resolves_glueless_names_until_one_has_an_address() {
+    const NAMES: usize = 13;
+    let target = std::net::Ipv4Addr::new(192, 0, 2, 9);
+
+    let sock = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).expect("mock bind");
+    let root = sock.local_addr().unwrap();
+    let last = format!("ns{}.other", NAMES - 1);
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 1500];
+        // Once the last name has its address, this mock also serves `example.` from it.
+        let mut delegated = false;
+        while let Ok((n, from)) = sock.recv_from(&mut buf) {
+            let Ok(req) = Message::parse(&buf[..n]) else {
+                continue;
+            };
+            let Some(q) = req.questions.first().cloned() else {
+                continue;
+            };
+            let mut resp = Message {
+                header: Header {
+                    id: req.header.id,
+                    response: true,
+                    authoritative: true,
+                    ..Default::default()
+                },
+                questions: vec![q.clone()],
+                ..Default::default()
+            };
+            let asked = q.name.to_ascii_lower();
+            let address = if asked.ends_with("other") {
+                delegated |= asked == last && q.qtype == RecordType::A;
+                (asked == last).then_some(std::net::Ipv4Addr::LOCALHOST)
+            } else if delegated {
+                Some(target)
+            } else {
+                resp.header.authoritative = false;
+                let zone = Name::from_str("example.").unwrap();
+                for index in 0..NAMES {
+                    let server = Name::from_str(&format!("ns{index}.other.")).unwrap();
+                    resp.authorities
+                        .push(Record::new(zone.clone(), 3600, RData::Ns(server)));
+                }
+                None
+            };
+            if let Some(ip) = address.filter(|_| q.qtype == RecordType::A) {
+                resp.answers.push(Record::new(q.name, 60, RData::A(ip)));
+            }
+            let _ = sock.send_to(&resp.try_encode().unwrap(), from);
+        }
+    });
+
+    let recursor = Recursor::new(vec![root], Duration::from_secs(1))
+        .with_port(root.port())
+        .with_server_acl(vec![], vec!["127.0.0.0/8".parse().unwrap()]);
+    let mut reactor = Reactor::new(ReactorConfig::default());
+    let name = Name::from_str("www.example.").unwrap();
+    assert!(matches!(
+        reactor.submit(&recursor, name, RecordType::A, 1, Instant::now(), false),
+        SubmitOutcome::Accepted
+    ));
+    match first_completion(&mut reactor, &recursor, Duration::from_secs(10)) {
+        Some(Completion::Answer(_, msg)) => assert!(
+            msg.answers
+                .iter()
+                .any(|record| matches!(record.rdata, RData::A(ip) if ip == target)),
+            "마지막 네임서버 이름으로 받은 답이 아니다: {msg:?}"
+        ),
+        Some(Completion::Fail(_, error)) => {
+            panic!("주소가 있는 이름을 풀기 전에 해석을 실패로 끝냈다: {error:?}")
+        }
+        Some(Completion::Retry(_)) => panic!("남은 네임서버 이름을 동기 경로로 넘겼다"),
+        None => panic!("10초 안에 끝나지 않았다"),
+    }
+}
+
+/// Drives the reactor until it completes a query, or for `within`.
+fn first_completion(
+    reactor: &mut Reactor,
+    recursor: &Recursor,
+    within: Duration,
+) -> Option<Completion> {
+    let deadline = Instant::now() + within;
+    let mut out = Vec::new();
+    while out.is_empty() && Instant::now() < deadline {
+        let (mut fds, mut map) = (Vec::new(), Vec::new());
+        reactor.collect_pollfds(&mut fds, &mut map);
+        // SAFETY: `fds` holds `fds.len()` initialized entries for the whole call.
+        let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, 50) };
+        let now = Instant::now();
+        if rc > 0 {
+            reactor.pump(recursor, &fds, 0, &map, now, &mut out);
+        }
+        reactor.on_tick(recursor, now, &mut out);
+    }
+    out.into_iter().next()
+}
+
+#[test]
 fn reactor_shares_one_deadline_across_the_alias_chain() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
@@ -1218,12 +1404,13 @@ fn reactor_waits_on_at_most_two_exchanges_at_once() {
 fn a_server_skipped_for_want_of_a_socket_is_not_held_against_it() {
     let recursor = Recursor::new(vec![spawn_mock_authority()], Duration::from_millis(800))
         .with_server_acl(vec![], vec!["127.0.0.0/8".parse().unwrap()]);
+    let now = Instant::now();
     let mut session = Session::start(
         &recursor,
         Name::from_str("example.").unwrap(),
         RecordType::A,
-        Duration::from_secs(1),
-        Instant::now(),
+        QueryBudget::new(&Budgets::default(), now + Duration::from_secs(1)),
+        now,
     )
     .expect("세션을 시작하지 못했습니다");
     let skipped: SocketAddr = "[2001:db8::1]:53".parse().unwrap();
