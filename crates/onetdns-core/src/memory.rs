@@ -40,6 +40,8 @@ pub enum Holder {
     DnscryptKeys,
     /// The stacks of the threads `workers::Extra` places count.
     ExtraWorkers,
+    /// Answers waiting to be written to the shared cache.
+    SharedCacheWrites,
 }
 
 impl Holder {
@@ -51,7 +53,8 @@ impl Holder {
             | Self::RecursionCaches
             | Self::ForwardChains
             | Self::DnscryptKeys
-            | Self::ExtraWorkers => 5,
+            | Self::ExtraWorkers
+            | Self::SharedCacheWrites => 6,
         };
         limit() / 2 / holders
     }
@@ -201,6 +204,7 @@ mod tests {
             ForwardChains,
             DnscryptKeys,
             ExtraWorkers,
+            SharedCacheWrites,
         ];
         assert!(holders.iter().all(|holder| holder.bytes() > 0));
         assert!(

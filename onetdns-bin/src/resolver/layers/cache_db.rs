@@ -356,8 +356,7 @@ impl Resolver for CacheDbLayer {
     }
 
     /// An unusable cached value is overwritten by the new answer, or deleted when that answer
-    /// cannot be stored. Writes are queued without waiting, and one key never gets both a delete
-    /// and a store queued.
+    /// cannot be stored. Writes are queued without waiting.
     ///
     /// Nothing is stored when the trust anchors change during resolution: which anchors validated
     /// the answer is unknown, so it could land in the old anchors' namespace or the reverse.

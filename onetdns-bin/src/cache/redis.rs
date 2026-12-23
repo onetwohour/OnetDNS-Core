@@ -4,19 +4,20 @@
 //! outside it.
 //!
 //! A slow or dead cache must never stall query handling: a query waits only on a read, and stores
-//! and deletes go to workers. Each command has a short deadline, a slow reply counts as a failure,
-//! a command that finds no idle connection and no upstream socket to open is skipped rather than
-//! waiting, and after a failure the cache is skipped for a while.
+//! and deletes go to one writer thread. Each command has a short deadline, a slow reply counts as a
+//! failure, a command that finds no idle connection and no upstream socket to open is skipped
+//! rather than waiting, and after a failure the cache is skipped for a while.
 
 use std::io::{BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use onetdns_core::memory::Holder;
 use onetdns_core::tcp::{time_left, DeadlineTcp};
 use onetdns_core::{upstream, MutexExt, SecretString};
-use onetdns_tls::{client_handshake, ClientConfig, TlsStream, TrustStore};
+use onetdns_tls::{client_handshake, ClientConfig, TlsStream, TrustStore, MAX_FRAGMENT};
 use zeroize::Zeroizing;
 
 const MAX_RESP_LINE: usize = 4 * 1024;
@@ -27,45 +28,144 @@ const MAX_BULK_REPLY: usize = 128 * 1024;
 /// Covers connecting, TLS, authentication, and resending on a new connection after an idle one
 /// dropped.
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(1);
-/// Send-to-reply limit on an established connection; past it the command fails and the circuit
-/// opens. Without it, a cache that answers slowly would never open the circuit, and every query
-/// would wait that long. The shared cache is only useful if faster than asking upstream again, so
-/// this is far shorter than a connect, which takes several trips.
+/// What each step on an established connection may take: writing a TLS record's worth of the
+/// request, or reading one reply. Past it the command fails and the circuit opens. Without it, a
+/// cache that answers slowly would never open the circuit, and every query would wait that long.
+/// The shared cache is only useful if faster than asking upstream again, so this is far shorter
+/// than a connect, which takes several trips.
 const ROUNDTRIP_TIMEOUT: Duration = Duration::from_millis(100);
 /// Trying a dead cache on every query is slower than skipping it.
 const FAILURE_COOLDOWN: Duration = Duration::from_secs(5);
-/// Writes occupy only this many connections, leaving the rest for the reads queries wait on.
-const WRITE_WORKERS: usize = 8;
-/// Holds writes while every worker is busy and drops the overflow. Each write holds a response, so
-/// an unbounded queue would grow without limit while the cache lags.
-const WRITE_QUEUE: usize = 64;
-type WriteJob = Box<dyn FnOnce() + Send + 'static>;
-/// Shared by every client.
-static WRITE_EXECUTOR: OnceLock<mpsc::SyncSender<WriteJob>> = OnceLock::new();
 
-/// Started on first use.
-fn write_executor() -> &'static mpsc::SyncSender<WriteJob> {
-    WRITE_EXECUTOR.get_or_init(|| {
-        let (tx, rx) = mpsc::sync_channel::<WriteJob>(WRITE_QUEUE);
-        let rx = Arc::new(Mutex::new(rx));
-        for index in 0..WRITE_WORKERS {
-            let rx = rx.clone();
-            if let Err(error) = std::thread::Builder::new()
-                .name(format!("onetdns-cachedb-write-{index}"))
-                .spawn(move || loop {
-                    let job = rx.lock_recover().recv();
-                    match job {
-                        Ok(job) => job(),
-                        Err(_) => break,
-                    }
-                })
-            {
-                onetdns_core::warn!(event = "cachedb.write_worker_start_failed", %error, index, "Could not start a shared cache write thread; answers this server resolves may not reach the shared cache");
+/// A store or delete waiting for the writer thread.
+enum WriteCommand {
+    Setex {
+        key: Vec<u8>,
+        secs: u64,
+        value: Vec<u8>,
+    },
+    Del {
+        key: Vec<u8>,
+    },
+}
+
+type Queued = (Arc<RedisClient>, WriteCommand);
+
+impl WriteCommand {
+    fn name(&self) -> &'static str {
+        match self {
+            WriteCommand::Setex { .. } => "SETEX",
+            WriteCommand::Del { .. } => "DEL",
+        }
+    }
+
+    /// What it holds while it waits.
+    fn held(&self) -> usize {
+        size_of::<Queued>()
+            + match self {
+                WriteCommand::Setex { key, value, .. } => key.len() + value.len(),
+                WriteCommand::Del { key } => key.len(),
+            }
+    }
+
+    fn append_to(self, request: &mut Vec<u8>) {
+        match self {
+            WriteCommand::Setex { key, secs, value } => {
+                encode(
+                    request,
+                    &[b"SETEX", &key, secs.to_string().as_bytes(), &value],
+                );
+            }
+            WriteCommand::Del { key } => encode(request, &[b"DEL", &key]),
+        }
+    }
+}
+
+/// Writes from every client wait here for one thread, which sends them in the order queued.
+struct WriteQueue {
+    sender: mpsc::Sender<Queued>,
+    /// Bytes the writes queued or being sent hold.
+    held: Arc<AtomicUsize>,
+    /// Bytes they may hold together.
+    share: usize,
+}
+
+impl WriteQueue {
+    fn start(share: usize) -> std::io::Result<Self> {
+        let (sender, waiting) = mpsc::channel();
+        let held = Arc::new(AtomicUsize::new(0));
+        let sent = Arc::clone(&held);
+        std::thread::Builder::new()
+            .name("onetdns-cachedb-write".into())
+            .spawn(move || send_in_order(&waiting, &sent))?;
+        Ok(WriteQueue {
+            sender,
+            held,
+            share,
+        })
+    }
+
+    /// False when the writes waiting already hold the share, or the thread is gone.
+    fn push(&self, client: &Arc<RedisClient>, command: WriteCommand) -> bool {
+        let bytes = command.held();
+        let fits = self
+            .held
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |held| {
+                held.checked_add(bytes).filter(|held| *held <= self.share)
+            })
+            .is_ok();
+        if !fits {
+            return false;
+        }
+        #[cfg(test)]
+        client.pending_writes.fetch_add(1, Ordering::AcqRel);
+        if self.sender.send((Arc::clone(client), command)).is_ok() {
+            return true;
+        }
+        self.held.fetch_sub(bytes, Ordering::Relaxed);
+        #[cfg(test)]
+        client.pending_writes.fetch_sub(1, Ordering::AcqRel);
+        false
+    }
+}
+
+/// Started on first use; None when its thread could not start.
+fn write_queue() -> Option<&'static WriteQueue> {
+    static QUEUE: OnceLock<Option<WriteQueue>> = OnceLock::new();
+    QUEUE
+        .get_or_init(|| match WriteQueue::start(Holder::SharedCacheWrites.bytes()) {
+            Ok(queue) => Some(queue),
+            Err(error) => {
+                onetdns_core::warn!(event = "cachedb.write_worker_start_failed", %error, "Could not start the shared cache write thread; answers this server resolves will not reach the shared cache");
+                None
+            }
+        })
+        .as_ref()
+}
+
+/// Takes what is waiting as runs of one client's writes and sends each run on one connection.
+fn send_in_order(waiting: &mpsc::Receiver<Queued>, held: &AtomicUsize) {
+    let mut next = waiting.recv().ok();
+    while let Some((client, command)) = next.take() {
+        let mut run = vec![command];
+        while let Ok((other, command)) = waiting.try_recv() {
+            if !Arc::ptr_eq(&other, &client) {
+                next = Some((other, command));
                 break;
             }
+            run.push(command);
         }
-        tx
-    })
+        let bytes = run.iter().map(WriteCommand::held).sum::<usize>();
+        #[cfg(test)]
+        let count = run.len();
+        client.send_writes(run);
+        held.fetch_sub(bytes, Ordering::Relaxed);
+        #[cfg(test)]
+        client.pending_writes.fetch_sub(count, Ordering::AcqRel);
+        if next.is_none() {
+            next = waiting.recv().ok();
+        }
+    }
 }
 
 /// TCP to the cache. It holds an upstream socket place, like the sockets toward DNS servers.
@@ -352,50 +452,59 @@ impl RedisClient {
         }
     }
 
-    /// When an idle connection fails, the command is sent once more on a new one: after the cache
-    /// restarts, or when the peer closed it while idle, the idle connection is already dead. All
-    /// three commands are safe to resend.
+    /// When an idle connection fails, the request is sent once more on a new one: after the cache
+    /// restarts, or when the peer closed it while idle, the idle connection is already dead. Reads,
+    /// stores and deletes are all safe to resend, and resending a run of writes in order leaves
+    /// every key as sending it once would.
     ///
     /// A failed connection is never returned to the pool: reusing an out-of-step connection would
     /// read the previous command's reply as the next one's.
-    fn exchange(&self, args: &[&[u8]]) -> Result<RespValue, Exchange> {
-        let deadline = Instant::now() + COMMAND_TIMEOUT;
-        let (mut connection, reused) = self.checkout(deadline, false)?;
-        match roundtrip(&mut connection, args, deadline) {
-            Ok(value) => {
+    fn exchange(
+        &self,
+        request: &[u8],
+        replies: usize,
+        deadline: Option<Instant>,
+        read: &mut dyn FnMut(usize, RespValue),
+    ) -> Result<(), Exchange> {
+        let connect_by = || deadline.unwrap_or_else(|| Instant::now() + COMMAND_TIMEOUT);
+        let (mut connection, reused) = self.checkout(connect_by(), false)?;
+        match pipeline(&mut connection, request, replies, deadline, read) {
+            Ok(()) => {
                 self.idle.lock_recover().push(connection);
-                return Ok(value);
+                return Ok(());
             }
             Err(error) if !reused => return Err(Exchange::Failed(error)),
             // Closing it first frees its socket place for the new connection.
             Err(_) => drop(connection),
         }
-        let (mut connection, _) = self.checkout(deadline, true)?;
-        let value = roundtrip(&mut connection, args, deadline).map_err(Exchange::Failed)?;
+        let (mut connection, _) = self.checkout(connect_by(), true)?;
+        pipeline(&mut connection, request, replies, deadline, read).map_err(Exchange::Failed)?;
         self.idle.lock_recover().push(connection);
-        Ok(value)
+        Ok(())
     }
 
-    /// None when not sent or failed.
-    fn command(&self, args: &[&[u8]]) -> Option<RespValue> {
+    /// Builds the request only when the cache is not being skipped, sends it, and passes each of
+    /// its `replies` replies to `read`. With no `deadline`, nothing waits on the command, so only
+    /// connecting and each step are timed.
+    fn command(
+        &self,
+        request: impl FnOnce() -> Vec<u8>,
+        replies: usize,
+        deadline: Option<Instant>,
+        read: &mut dyn FnMut(usize, RespValue),
+    ) {
+        let Some(admission) = self.admit() else {
+            return;
+        };
         let outcome = Outcome {
             client: self,
-            admission: self.admit()?,
+            admission,
             settled: false,
         };
-        match self.exchange(args) {
-            Ok(value) => {
-                outcome.succeeded();
-                Some(value)
-            }
-            Err(Exchange::Busy) => {
-                outcome.skipped();
-                None
-            }
-            Err(Exchange::Failed(error)) => {
-                outcome.failed(&error);
-                None
-            }
+        match self.exchange(&request(), replies, deadline, read) {
+            Ok(()) => outcome.succeeded(),
+            Err(Exchange::Busy) => outcome.skipped(),
+            Err(Exchange::Failed(error)) => outcome.failed(&error),
         }
     }
 
@@ -413,7 +522,17 @@ impl RedisClient {
 
     /// A failure reads as absent.
     pub fn get(&self, key: &[u8]) -> Option<Vec<u8>> {
-        let value = self.command(&[b"GET", key])?;
+        let request = || {
+            let mut request = Vec::new();
+            encode(&mut request, &[b"GET", key]);
+            request
+        };
+        let mut value = None;
+        let deadline = Instant::now() + COMMAND_TIMEOUT;
+        self.command(request, 1, Some(deadline), &mut |_, reply| {
+            value = Some(reply)
+        });
+        let value = value?;
         self.note_reply("GET", &value);
         match value {
             RespValue::Bulk(b) => Some(b),
@@ -423,38 +542,40 @@ impl RedisClient {
 
     /// Queued; the reply is not awaited and failures are ignored.
     pub fn setex(self: &Arc<Self>, key: Vec<u8>, secs: u64, value: Vec<u8>) {
-        let secs = secs.max(1).to_string().into_bytes();
-        self.write_later("SETEX", vec![b"SETEX".to_vec(), key, secs, value]);
+        let secs = secs.max(1);
+        self.write_later(WriteCommand::Setex { key, secs, value });
     }
 
     /// Queued; the reply is not awaited and failures are ignored.
     pub fn del(self: &Arc<Self>, key: Vec<u8>) {
-        self.write_later("DEL", vec![b"DEL".to_vec(), key]);
+        self.write_later(WriteCommand::Del { key });
     }
 
     /// Query answers never depend on a store or delete, so queries have no reason to wait on the
-    /// round trip. Dropped when the queue is full.
-    ///
-    /// Workers send queued writes in parallel, so they finish out of order: a query must queue at
-    /// most one write per key, since a delete queued with a store could remove the newly stored
-    /// value.
-    fn write_later(self: &Arc<Self>, name: &'static str, args: Vec<Vec<u8>>) {
-        #[cfg(test)]
-        self.pending_writes.fetch_add(1, Ordering::AcqRel);
-        let client = Arc::clone(self);
-        let job: WriteJob = Box::new(move || {
-            let args: Vec<&[u8]> = args.iter().map(Vec::as_slice).collect();
-            if let Some(value) = client.command(&args) {
-                client.note_reply(name, &value);
-            }
-            #[cfg(test)]
-            client.pending_writes.fetch_sub(1, Ordering::AcqRel);
-        });
-        if write_executor().try_send(job).is_err() {
-            #[cfg(test)]
-            self.pending_writes.fetch_sub(1, Ordering::AcqRel);
+    /// round trip. Dropped when the writes waiting already hold their memory share.
+    fn write_later(self: &Arc<Self>, command: WriteCommand) {
+        let Some(queue) = write_queue() else {
+            return;
+        };
+        if !queue.push(self, command) {
             self.note_write_dropped();
         }
+    }
+
+    /// Sends a run in order on one connection and reads the replies only after writing the last,
+    /// since a write's reply says no more than whether it was stored.
+    fn send_writes(&self, commands: Vec<WriteCommand>) {
+        let names: Vec<&str> = commands.iter().map(WriteCommand::name).collect();
+        let request = || {
+            let mut request = Vec::new();
+            for command in commands {
+                command.append_to(&mut request);
+            }
+            request
+        };
+        self.command(request, names.len(), None, &mut |index, reply| {
+            self.note_reply(names[index], &reply);
+        });
     }
 
     /// Writes pile up faster than the shared cache takes them; answers still go out but are not
@@ -504,15 +625,30 @@ enum RespValue {
     Error(String),
 }
 
-/// `deadline` is for the whole command; the round trip itself is cut earlier at
-/// `ROUNDTRIP_TIMEOUT`.
-fn roundtrip(
+/// Writes `request`, then reads `replies` replies. Each step, a TLS record's worth of the request
+/// or one reply, gets ROUNDTRIP_TIMEOUT and none runs past `deadline`, so a long run of writes is
+/// timed by its progress.
+fn pipeline(
     connection: &mut Connection,
-    args: &[&[u8]],
-    deadline: Instant,
-) -> std::io::Result<RespValue> {
-    connection.set_deadline(deadline.min(Instant::now() + ROUNDTRIP_TIMEOUT));
-    write_and_read(connection, args)
+    request: &[u8],
+    replies: usize,
+    deadline: Option<Instant>,
+    read: &mut dyn FnMut(usize, RespValue),
+) -> std::io::Result<()> {
+    let step = || {
+        let step = Instant::now() + ROUNDTRIP_TIMEOUT;
+        deadline.map_or(step, |deadline| deadline.min(step))
+    };
+    for record in request.chunks(MAX_FRAGMENT) {
+        connection.set_deadline(step());
+        connection.write_all(record)?;
+    }
+    connection.flush()?;
+    for index in 0..replies {
+        connection.set_deadline(step());
+        read(index, read_reply(connection)?);
+    }
+    Ok(())
 }
 
 /// The request buffer is wiped after writing, since AUTH carries the password. It is sized to the
@@ -520,15 +656,20 @@ fn roundtrip(
 fn write_and_read<S: Read + Write>(stream: &mut S, args: &[&[u8]]) -> std::io::Result<RespValue> {
     let capacity = 32 + args.iter().map(|a| a.len() + 32).sum::<usize>();
     let mut req = Zeroizing::new(Vec::with_capacity(capacity));
-    req.extend_from_slice(format!("*{}\r\n", args.len()).as_bytes());
-    for a in args {
-        req.extend_from_slice(format!("${}\r\n", a.len()).as_bytes());
-        req.extend_from_slice(a);
-        req.extend_from_slice(b"\r\n");
-    }
+    encode(&mut req, args);
     stream.write_all(&req)?;
     stream.flush()?;
     read_reply(stream)
+}
+
+/// A RESP array of bulk strings, the form the server reads commands in.
+fn encode(request: &mut Vec<u8>, args: &[&[u8]]) {
+    let _ = write!(request, "*{}\r\n", args.len());
+    for arg in args {
+        let _ = write!(request, "${}\r\n", arg.len());
+        request.extend_from_slice(arg);
+        request.extend_from_slice(b"\r\n");
+    }
 }
 
 /// With a length cap.
@@ -631,6 +772,9 @@ pub(crate) mod fake {
         pub(crate) close_after_reply: bool,
         /// Data commands get no reply until this turns true.
         pub(crate) hold: Option<Arc<AtomicBool>>,
+        /// Replies wait until this many commands have arrived and then go out together, so a
+        /// client waiting for each reply before sending the next command never gets one.
+        pub(crate) replies_after: usize,
     }
 
     /// Stops accepting when dropped.
@@ -729,6 +873,8 @@ pub(crate) mod fake {
         behavior: &Behavior,
     ) {
         let mut authenticated = behavior.credentials.is_none();
+        let mut owed = Vec::new();
+        let mut owed_replies = 0;
         while let Some(args) = read_command(stream) {
             std::thread::sleep(behavior.delay);
             let name = args[0].to_ascii_uppercase();
@@ -778,9 +924,16 @@ pub(crate) mod fake {
                     _ => b"-ERR unknown command\r\n".to_vec(),
                 }
             };
-            if stream.write_all(&reply).is_err() || behavior.close_after_reply {
+            owed.extend_from_slice(&reply);
+            owed_replies += 1;
+            if owed_replies < behavior.replies_after {
+                continue;
+            }
+            if stream.write_all(&owed).is_err() || behavior.close_after_reply {
                 return;
             }
+            owed.clear();
+            owed_replies = 0;
         }
     }
 
@@ -1018,6 +1171,86 @@ mod tests {
         assert_eq!(fake.value(b"k").as_deref(), Some(b"v".as_slice()));
         assert_eq!(*client.circuit.lock_recover(), Circuit::Closed);
         assert_eq!(fake.commands.load(Ordering::Acquire), 2);
+    }
+
+    #[test]
+    /// Held replies keep the writer busy with the first write while the rest wait in the queue.
+    fn writes_to_a_key_land_in_the_order_queued() {
+        let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fake = FakeRedis::start(Behavior {
+            hold: Some(release.clone()),
+            ..Behavior::default()
+        });
+        let client = plain_client(fake.addr);
+        client.setex(b"kept".to_vec(), 60, b"first".to_vec());
+        client.del(b"kept".to_vec());
+        client.setex(b"kept".to_vec(), 60, b"last".to_vec());
+        client.setex(b"gone".to_vec(), 60, b"v".to_vec());
+        client.del(b"gone".to_vec());
+        release.store(true, Ordering::Release);
+        client.wait_for_writes();
+        assert_eq!(
+            fake.value(b"kept").as_deref(),
+            Some(b"last".as_slice()),
+            "나중에 넣은 쓰기가 먼저 닿았습니다"
+        );
+        assert_eq!(
+            fake.value(b"gone"),
+            None,
+            "지우기가 담기보다 먼저 닿았습니다"
+        );
+    }
+
+    #[test]
+    /// The fake replies only once three commands have arrived, so a writer waiting for each reply
+    /// before sending the next command would time out on the first.
+    fn a_run_of_writes_goes_out_before_any_reply_is_read() {
+        let fake = FakeRedis::start(Behavior {
+            replies_after: 3,
+            ..Behavior::default()
+        });
+        let client = plain_client(fake.addr);
+        let setex = |key: &[u8]| WriteCommand::Setex {
+            key: key.to_vec(),
+            secs: 60,
+            value: b"v".to_vec(),
+        };
+        let del = WriteCommand::Del { key: b"a".to_vec() };
+        client.send_writes(vec![setex(b"a"), del, setex(b"b")]);
+        assert_eq!(*client.circuit.lock_recover(), Circuit::Closed);
+        assert_eq!(
+            fake.keys(),
+            [b"b".to_vec()],
+            "몰아 보낸 쓰기가 다 닿지 않았습니다"
+        );
+    }
+
+    #[test]
+    /// Writes waiting to be sent are held in memory, so past the share a write is refused until
+    /// the thread has sent the ones before it.
+    fn the_write_queue_holds_no_more_than_its_share() {
+        let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fake = FakeRedis::start(Behavior {
+            hold: Some(release.clone()),
+            ..Behavior::default()
+        });
+        let client = plain_client(fake.addr);
+        let del = |key: &[u8]| WriteCommand::Del { key: key.to_vec() };
+        let queue = WriteQueue::start(del(b"a").held() * 2).unwrap();
+        assert!(queue.push(&client, del(b"a")));
+        assert!(queue.push(&client, del(b"b")));
+        assert!(
+            !queue.push(&client, del(b"c")),
+            "몫을 넘는 쓰기를 받았습니다"
+        );
+        release.store(true, Ordering::Release);
+        client.wait_for_writes();
+        assert!(
+            queue.push(&client, del(b"d")),
+            "보낸 쓰기의 몫이 돌아오지 않았습니다"
+        );
+        client.wait_for_writes();
+        assert_eq!(fake.commands.load(Ordering::Acquire), 3);
     }
 
     #[test]
