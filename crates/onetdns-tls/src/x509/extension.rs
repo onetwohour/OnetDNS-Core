@@ -108,7 +108,7 @@ pub(super) fn parse_extensions(ext_data: &[u8]) -> Result<ParsedExt, TlsError> {
         } else if oid == OID_AIA {
             collect_ocsp_urls(value, &mut out.ocsp_urls)?;
         } else if oid == OID_CRL_DP {
-            collect_uris(value, &mut out.crl_urls);
+            collect_crl_urls(value, &mut out.crl_urls);
         } else if critical {
             return Err(TlsError::BadCert);
         }
@@ -229,27 +229,30 @@ fn collect_ocsp_urls(value: &[u8], out: &mut Vec<String>) -> Result<(), TlsError
     Ok(())
 }
 
-fn collect_uris(data: &[u8], out: &mut Vec<String>) {
-    collect_uris_depth(data, out, 0);
-}
-
-fn collect_uris_depth(data: &[u8], out: &mut Vec<String>, depth: usize) {
-    /// Deeply wrapped certificates would otherwise overflow the stack.
-    const MAX_DER_DEPTH: usize = 32;
-    if depth >= MAX_DER_DEPTH {
+/// The http URIs in the full names of the CRL distribution points (RFC 5280). The CRL issuer field
+/// names who signs the list, not where to fetch it.
+fn collect_crl_urls(value: &[u8], out: &mut Vec<String>) {
+    let Ok(points) = only_value(value, der::SEQUENCE) else {
         return;
-    }
-    let mut d = Der::new(data);
-    while !d.is_empty() {
-        let Ok(tlv) = d.next() else { break };
-        if tlv.tag == 0x86 {
-            if let Ok(s) = std::str::from_utf8(tlv.value) {
-                if s.starts_with("http") {
-                    out.push(s.to_string());
+    };
+    let mut points = Der::new(points);
+    while let Ok(point) = points.expect(der::SEQUENCE) {
+        let Ok(name) = Der::new(point).expect(der::context(0)) else {
+            continue;
+        };
+        let Ok(full_name) = Der::new(name).expect(der::context(0)) else {
+            continue;
+        };
+        let mut names = Der::new(full_name);
+        while let Ok(general_name) = names.next() {
+            if general_name.tag != 0x86 {
+                continue;
+            }
+            if let Ok(uri) = std::str::from_utf8(general_name.value) {
+                if uri.starts_with("http") {
+                    out.push(uri.to_string());
                 }
             }
-        } else if tlv.tag & 0x20 != 0 {
-            collect_uris_depth(tlv.value, out, depth + 1);
         }
     }
 }
@@ -547,5 +550,28 @@ mod tests {
             ["example.com"]
         );
         assert!(parse_extensions(&san("예시.com".as_bytes())).is_err());
+    }
+
+    #[test]
+    /// A URI in the CRL issuer field names who signs the list, not where to fetch it.
+    fn crl_urls_come_from_full_names_only() {
+        let uri = |text: &str| tlv(0x86, text.as_bytes());
+        let name = |choice: u8, text: &str| tlv(der::context(0), &tlv(choice, &uri(text)));
+        let mut signed_elsewhere = name(der::context(0), "http://a.test/crl");
+        signed_elsewhere.extend(tlv(der::context(2), &uri("http://issuer.test/")));
+        let points = [
+            tlv(der::SEQUENCE, &signed_elsewhere),
+            tlv(
+                der::SEQUENCE,
+                &name(der::context(1), "http://relative.test/crl"),
+            ),
+            tlv(der::SEQUENCE, &name(der::context(0), "ldap://b.test/crl")),
+        ]
+        .concat();
+        let crl_dp = one_extension(OID_CRL_DP, None, &tlv(der::SEQUENCE, &points));
+        assert_eq!(
+            parse_extensions(&crl_dp).unwrap().crl_urls,
+            ["http://a.test/crl"]
+        );
     }
 }
