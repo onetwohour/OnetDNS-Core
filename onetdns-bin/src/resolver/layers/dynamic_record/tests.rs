@@ -40,7 +40,7 @@ fn probes(layer: &DynamicRecordLayer) -> &Arc<Probes> {
     }
 }
 
-/// Records a round as the probe workers do. A round started now or later keeps queries from
+/// Records a round as the probe thread does. A round started now or later keeps queries from
 /// starting another.
 fn probed(layer: &DynamicRecordLayer, round: u64, results: &[bool]) {
     let probes = probes(layer);
@@ -118,18 +118,99 @@ fn failover_without_probing_answers_every_value() {
     assert_eq!(resp.answers.len(), 3, "탐침이 없으면 모든 값을 답해야 한다");
 }
 
+/// A failover record with one address, probed at `target`.
+fn probing(target: SocketAddr) -> DynamicRecordLayer {
+    let record = onetdns_config::DynamicRecord {
+        probe_port: target.port(),
+        values: vec![target.ip().to_string()],
+        ..dynrec("failover", &[])
+    };
+    DynamicRecordLayer::new(Mock::new(7, 0), &[record]).unwrap()
+}
+
+/// What the round a query starts finds.
+fn first_result(layer: &DynamicRecordLayer) -> u64 {
+    answered(layer);
+    let last = || probes(layer).addresses[0].last.load(Ordering::Relaxed);
+    crate::testing::wait_until("탐침 결과가 오지 않았다", || last() != 0);
+    last()
+}
+
 #[test]
-/// Otherwise probe threads would grow without bound.
-fn dynamic_failover_health_checks_use_bounded_executor() {
+fn a_query_does_not_wait_for_its_probes() {
     let (layer, _) = failover(64, WhenDown::First);
     let started = Instant::now();
     let response = layer.resolve(&query("dyn.test", RecordType::A)).unwrap();
-    assert!(started.elapsed() < Duration::from_millis(500));
+    assert!(started.elapsed() < PROBE_TIMEOUT, "질의가 탐침을 기다렸다");
     assert_eq!(first_a(&response), Ipv4Addr::new(192, 0, 2, 1));
+}
 
-    std::thread::sleep(Duration::from_millis(20));
-    let peak = HEALTH_PROBE_PEAK.load(std::sync::atomic::Ordering::SeqCst);
-    assert!(peak > 0 && peak <= HEALTH_PROBE_WORKERS, "peak={peak}");
+#[test]
+/// A closed loopback port refuses once the connect has started; Linux refuses a TCP connect to a
+/// multicast address as it starts.
+fn a_probe_finds_a_listening_port_up_and_the_rest_down() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let open = listener.local_addr().unwrap();
+    let closed = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let multicast = SocketAddr::from((Ipv4Addr::new(224, 0, 0, 1), open.port()));
+    assert_ne!(
+        first_result(&probing(open)) & UP,
+        0,
+        "듣고 있는 포트를 죽었다고 봤다"
+    );
+    assert_eq!(
+        first_result(&probing(closed)) & UP,
+        0,
+        "닫힌 포트를 살았다고 봤다"
+    );
+    assert_eq!(
+        first_result(&probing(multicast)) & UP,
+        0,
+        "연결할 수 없는 주소를 살았다고 봤다"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_probe_without_a_socket_is_skipped() {
+    crate::testing::run_alone("resolver::layers::dynamic_record::tests::skips_without_a_socket");
+}
+
+#[cfg(unix)]
+#[test]
+/// Runs only in the child process.
+fn skips_without_a_socket() {
+    if !crate::testing::in_child() {
+        return;
+    }
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let layer = probing(listener.local_addr().unwrap());
+    let round = || Round {
+        probes: Arc::clone(probes(&layer)),
+        at: uptime_ns(),
+    };
+    crate::testing::lower_descriptor_limit();
+    let held: Vec<_> = std::iter::from_fn(|| std::fs::File::open("/dev/null").ok()).collect();
+    let refused = std::fs::File::open("/dev/null").unwrap_err();
+    assert_eq!(refused.raw_os_error(), Some(libc::EMFILE), "{refused}");
+    let mut connecting = Vec::new();
+    start(round(), &mut connecting);
+    assert!(connecting.is_empty());
+    assert_eq!(
+        probes(&layer).addresses[0].last.load(Ordering::Relaxed),
+        0,
+        "소켓이 모자라 탐침하지 못한 주소를 죽었다고 봤다"
+    );
+    drop(held);
+    start(round(), &mut connecting);
+    assert_eq!(
+        connecting.len(),
+        1,
+        "서술자가 돌아온 뒤에도 탐침을 시작하지 않았다"
+    );
 }
 
 #[test]

@@ -1,13 +1,14 @@
-//! Records that choose their answer by mode and health, and the executor for their health probes.
+//! Records that choose their answer by mode and health, and the thread that probes their health.
 
 use std::collections::HashMap;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::sync::{mpsc, Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use onetdns_config::{WhenDown, MAX_DYNAMIC_RECORD_VALUES};
-use onetdns_core::MutexExt;
+use onetdns_core::poll::{AsSocket, Interest, PacedPoll};
+use onetdns_core::upstream;
 use onetdns_proto::{Message, Name, RData, Record, RecordType};
 
 use super::{answer_message, configured_name_key, outcome_to_option};
@@ -54,7 +55,7 @@ impl DynRec {
             Pick::Weighted(total) => one(self.weighted(*total)),
             Pick::RoundRobin(next) => one(next.fetch_add(1, Ordering::Relaxed) % count),
             Pick::Every => Selection::Values(u64::MAX >> (u64::BITS as usize - count)),
-            Pick::Failover(probes) => probes.select(&self.values),
+            Pick::Failover(probes) => probes.select(),
         }
     }
 
@@ -87,10 +88,9 @@ impl DynRec {
 }
 
 /// What failover knows about its addresses, in atomics so that queries never wait on each other or
-/// on the probe workers.
+/// on the probe thread.
 struct Probes {
     name: String,
-    port: u16,
     when_down: WhenDown,
     /// When the last round of probes started; 0 before the first.
     round: AtomicU64,
@@ -99,20 +99,30 @@ struct Probes {
 
 /// Times are when the round started, in nanoseconds of uptime, so the addresses one round found up
 /// share one `up_at`.
-#[derive(Default)]
 struct Probe {
+    target: SocketAddr,
     /// The last round's result, with `UP` set if the address was up; 0 before the first.
     last: AtomicU64,
     /// The last round that found the address up; 0 before one has.
     up_at: AtomicU64,
 }
 
+impl Probe {
+    fn new(target: SocketAddr) -> Self {
+        Probe {
+            target,
+            last: AtomicU64::new(0),
+            up_at: AtomicU64::new(0),
+        }
+    }
+}
+
 impl Probes {
     /// Answers from what the last rounds found, counting an address not probed yet as up, and
     /// starts the next round once the last is old enough; queries never wait for a probe.
-    fn select(self: &Arc<Self>, values: &[(IpAddr, u32)]) -> Selection {
+    fn select(self: &Arc<Self>) -> Selection {
         let up = self.up();
-        self.probe_if_due(values, uptime_ns());
+        self.probe_if_due(uptime_ns());
         if up != 0 {
             return Selection::Values(up);
         }
@@ -153,7 +163,7 @@ impl Probes {
         set
     }
 
-    fn probe_if_due(self: &Arc<Self>, values: &[(IpAddr, u32)], now: u64) {
+    fn probe_if_due(self: &Arc<Self>, now: u64) {
         let last = self.round.load(Ordering::Relaxed);
         let due = last == 0 || Duration::from_nanos(now.saturating_sub(last)) > PROBE_AFTER;
         if !due
@@ -164,24 +174,17 @@ impl Probes {
         {
             return;
         }
-        let mut skipped = 0usize;
-        for (index, &(address, _)) in values.iter().enumerate() {
-            let probes = self.clone();
-            let queued = submit_health_probe(move || {
-                let up = tcp_reachable(address, probes.port);
-                if let Some(previous) = probes.record(index, up, now) {
-                    probes.report(address, previous, up);
-                }
+        if let Some(prober) = prober() {
+            let _ = prober.send(Round {
+                probes: Arc::clone(self),
+                at: now,
             });
-            skipped += usize::from(!queued);
         }
-        if skipped > 0 {
-            onetdns_core::debug!(
-                event = "dynamic_records.probe_queue_full",
-                name = %self.name,
-                skipped,
-                "The health check queue is full; skipping some checks"
-            );
+    }
+
+    fn settle(&self, index: usize, up: bool, round: u64) {
+        if let Some(previous) = self.record(index, up, round) {
+            self.report(index, previous, up);
         }
     }
 
@@ -201,25 +204,149 @@ impl Probes {
             .ok()
     }
 
-    fn report(&self, address: IpAddr, previous: u64, up: bool) {
+    fn report(&self, index: usize, previous: u64, up: bool) {
+        let target = self.addresses[index].target;
         let was_up = previous & UP != 0;
         if up && previous != 0 && !was_up {
             onetdns_core::info!(
                 event = "dynamic_records.address_up",
                 name = %self.name,
-                address = %address,
-                port = self.port,
+                address = %target.ip(),
+                port = target.port(),
                 "A dynamic record address accepts health check connections again"
             );
         } else if !up && (previous == 0 || was_up) {
             onetdns_core::warn!(
                 event = "dynamic_records.address_down",
                 name = %self.name,
-                address = %address,
-                port = self.port,
+                address = %target.ip(),
+                port = target.port(),
                 "A dynamic record address did not accept the health check connection"
             );
         }
+    }
+}
+
+/// A round of probes a query started, one for each address of a record. A record starts one at
+/// most every `PROBE_AFTER`, so the configuration bounds how many wait.
+struct Round {
+    probes: Arc<Probes>,
+    /// When it started, as `Probes::round` holds it.
+    at: u64,
+}
+
+/// A probe whose connect is in flight.
+struct Connecting {
+    probes: Arc<Probes>,
+    index: usize,
+    round: u64,
+    socket: TcpStream,
+    until: Instant,
+}
+
+impl Connecting {
+    /// Up once the connect succeeds, down once it fails or runs out of time; None meanwhile.
+    fn result(&self, ready: bool, now: Instant) -> Option<bool> {
+        if ready {
+            match onetdns_core::tcp::connect_done(&self.socket) {
+                Ok(true) => return Some(true),
+                Ok(false) => {}
+                Err(_) => return Some(false),
+            }
+        }
+        (now >= self.until).then_some(false)
+    }
+}
+
+/// Started on first use; None when its thread could not start.
+fn prober() -> Option<&'static mpsc::Sender<Round>> {
+    static ROUNDS: OnceLock<Option<mpsc::Sender<Round>>> = OnceLock::new();
+    ROUNDS
+        .get_or_init(|| {
+            let (rounds, waiting) = mpsc::channel();
+            match std::thread::Builder::new()
+                .name("onetdns-health-probe".into())
+                .spawn(move || probe(&waiting))
+            {
+                Ok(_) => Some(rounds),
+                Err(error) => {
+                    onetdns_core::warn!(event = "dynamic_records.probe_worker_start_failed", %error, "Could not start the health check thread for dynamic records; their addresses are answered as if up");
+                    None
+                }
+            }
+        })
+        .as_ref()
+}
+
+/// Waits on every connect in flight at once, so probing takes one thread however many addresses
+/// the records list.
+fn probe(rounds: &mpsc::Receiver<Round>) {
+    let mut connecting = Vec::new();
+    let mut poll = PacedPoll::default();
+    loop {
+        if connecting.is_empty() {
+            let Ok(round) = rounds.recv() else {
+                return;
+            };
+            start(round, &mut connecting);
+        }
+        for round in rounds.try_iter() {
+            start(round, &mut connecting);
+        }
+        let Some(until) = connecting.iter().map(|connect| connect.until).min() else {
+            continue;
+        };
+        // A round arriving during the wait starts when it ends, at most PROBE_TIMEOUT later.
+        let sockets = connecting
+            .iter()
+            .map(|connect| (&connect.socket as &dyn AsSocket, Interest::Write));
+        if let Err(error) = poll.wait(sockets, until.saturating_duration_since(Instant::now())) {
+            onetdns_core::debug!(event = "dynamic_records.probe_wait_failed", %error, "Could not wait on the health check connections; checking each once their time is up");
+        }
+        let now = Instant::now();
+        let mut position = 0;
+        connecting.retain(|connect| {
+            let ready = poll.ready(position);
+            position += 1;
+            let Some(up) = connect.result(ready, now) else {
+                return true;
+            };
+            connect.probes.settle(connect.index, up, connect.round);
+            false
+        });
+    }
+}
+
+/// The records set how many probes run at once, so their sockets take no upstream socket place. An
+/// address the host had no socket for keeps its last result.
+fn start(round: Round, connecting: &mut Vec<Connecting>) {
+    let until = Instant::now() + PROBE_TIMEOUT;
+    let mut skipped = 0usize;
+    for (index, probe) in round.probes.addresses.iter().enumerate() {
+        let any = if probe.target.is_ipv4() {
+            IpAddr::from(Ipv4Addr::UNSPECIFIED)
+        } else {
+            IpAddr::from(Ipv6Addr::UNSPECIFIED)
+        };
+        match onetdns_core::tcp::start_connect(probe.target, (any, 0).into()) {
+            Ok(socket) => connecting.push(Connecting {
+                probes: Arc::clone(&round.probes),
+                index,
+                round: round.at,
+                socket,
+                until,
+            }),
+            Err(error) if upstream::host_out_of_sockets(&error) => skipped += 1,
+            Err(_) => round.probes.settle(index, false, round.at),
+        }
+    }
+    if skipped > 0 {
+        onetdns_core::warn!(
+            event = "dynamic_records.probe_skipped",
+            name = %round.probes.name,
+            skipped,
+            "The host had no socket for some health checks; those addresses keep their last result"
+        );
     }
 }
 
@@ -243,76 +370,6 @@ fn random_u64() -> u64 {
 
 fn uptime_ns() -> u64 {
     u64::try_from(onetdns_core::uptime().as_nanos()).unwrap_or(u64::MAX) & !UP
-}
-
-fn tcp_reachable(ip: IpAddr, port: u16) -> bool {
-    std::net::TcpStream::connect_timeout(&std::net::SocketAddr::new(ip, port), PROBE_TIMEOUT)
-        .is_ok()
-}
-
-type HealthProbeJob = Box<dyn FnOnce() + Send + 'static>;
-
-const HEALTH_PROBE_WORKERS: usize = 8;
-/// Without a cap, backed-up probes would pile up without bound.
-const HEALTH_PROBE_QUEUE: usize = 256;
-static HEALTH_PROBE_EXECUTOR: OnceLock<mpsc::SyncSender<HealthProbeJob>> = OnceLock::new();
-#[cfg(test)]
-static HEALTH_PROBE_ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-#[cfg(test)]
-static HEALTH_PROBE_PEAK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-#[cfg(test)]
-struct HealthProbeActivity;
-
-#[cfg(test)]
-impl HealthProbeActivity {
-    fn enter() -> Self {
-        use std::sync::atomic::Ordering;
-        let active = HEALTH_PROBE_ACTIVE.fetch_add(1, Ordering::SeqCst) + 1;
-        HEALTH_PROBE_PEAK.fetch_max(active, Ordering::SeqCst);
-        Self
-    }
-}
-
-#[cfg(test)]
-impl Drop for HealthProbeActivity {
-    fn drop(&mut self) {
-        HEALTH_PROBE_ACTIVE.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-    }
-}
-
-/// Started on first use.
-fn health_probe_executor() -> &'static mpsc::SyncSender<HealthProbeJob> {
-    HEALTH_PROBE_EXECUTOR.get_or_init(|| {
-        let (tx, rx) = mpsc::sync_channel::<HealthProbeJob>(HEALTH_PROBE_QUEUE);
-        let rx = Arc::new(Mutex::new(rx));
-        for index in 0..HEALTH_PROBE_WORKERS {
-            let rx = rx.clone();
-            if let Err(error) = std::thread::Builder::new()
-                .name(format!("onetdns-health-probe-{index}"))
-                .spawn(move || loop {
-                    let job = rx.lock_recover().recv();
-                    match job {
-                        Ok(job) => {
-                            #[cfg(test)]
-                            let _activity = HealthProbeActivity::enter();
-                            job();
-                        }
-                        Err(_) => break,
-                    }
-                })
-            {
-                onetdns_core::warn!(event = "dynamic_records.probe_worker_start_failed", %error, index, "Could not start a health check thread for dynamic records; fewer checks run at once");
-                break;
-            }
-        }
-        tx
-    })
-}
-
-/// A full queue skips this probe.
-fn submit_health_probe(job: impl FnOnce() + Send + 'static) -> bool {
-    health_probe_executor().try_send(Box::new(job)).is_ok()
 }
 
 pub struct DynamicRecordLayer {
@@ -382,10 +439,12 @@ fn dyn_rec(index: usize, r: &onetdns_config::DynamicRecord) -> Result<DynRec, St
         "failover" if r.probe_port == 0 => Pick::Every,
         "failover" => Pick::Failover(Arc::new(Probes {
             name: r.name.clone(),
-            port: r.probe_port,
             when_down: r.when_down,
             round: AtomicU64::new(0),
-            addresses: values.iter().map(|_| Probe::default()).collect(),
+            addresses: values
+                .iter()
+                .map(|&(address, _)| Probe::new(SocketAddr::new(address, r.probe_port)))
+                .collect(),
         })),
         other => {
             return Err(format!(

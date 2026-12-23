@@ -1044,47 +1044,20 @@ mod tests {
         );
     }
 
-    /// Set in the child process `a_command_without_a_socket_is_skipped` starts.
-    #[cfg(unix)]
-    const CHILD: &str = "ONETDNS_REDIS_TEST_CHILD";
-
     #[cfg(unix)]
     #[test]
-    /// Taking every upstream socket place would starve the tests running beside it, so a child
-    /// process of this binary takes them and runs `skips_without_a_socket` alone.
     fn a_command_without_a_socket_is_skipped() {
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "cache::redis::tests::skips_without_a_socket"])
-            .env(CHILD, "1")
-            .output()
-            .unwrap();
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(
-            output.status.success() && stdout.contains("test result: ok. 1 passed"),
-            "자식 프로세스의 시험이 통과하지 않았습니다:\n{stdout}{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        crate::testing::run_alone("cache::redis::tests::skips_without_a_socket");
     }
 
     #[cfg(unix)]
     #[test]
     /// Skips without waiting and does not count it as a failure. Runs only in the child process.
     fn skips_without_a_socket() {
-        if std::env::var_os(CHILD).is_none() {
+        if !crate::testing::in_child() {
             return;
         }
-        // Upstream sockets are capped at a quarter of the soft descriptor limit, which the process
-        // reads once, so lowering it first makes taking every place cost a few sockets.
-        let mut limit = libc::rlimit {
-            rlim_cur: 0,
-            rlim_max: 0,
-        };
-        // SAFETY: getrlimit and setrlimit only read and write the struct passed.
-        unsafe {
-            assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit), 0);
-            limit.rlim_cur = limit.rlim_cur.min(64);
-            assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &limit), 0);
-        }
+        crate::testing::lower_descriptor_limit();
         let fake = FakeRedis::start(Behavior::default());
         let client = plain_client(fake.addr);
         let any = (Ipv4Addr::UNSPECIFIED, 0).into();

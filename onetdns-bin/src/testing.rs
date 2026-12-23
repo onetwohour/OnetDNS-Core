@@ -376,6 +376,54 @@ pub(crate) fn wait_until(failure: &str, done: impl Fn() -> bool) {
     }
 }
 
+/// Set in the child process `run_alone` starts.
+#[cfg(unix)]
+const CHILD: &str = "ONETDNS_TEST_CHILD";
+
+/// Runs the test `name` alone in a child process of this test binary and fails unless it passed.
+/// For a test that takes what the whole process shares, such as every descriptor, which would
+/// starve the tests running beside it. That test returns at once unless `in_child`.
+#[cfg(unix)]
+pub(crate) fn run_alone(name: &str) {
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name])
+        .env(CHILD, "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("test result: ok. 1 passed"),
+        "자식 프로세스의 시험이 통과하지 않았습니다:\n{stdout}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[cfg(unix)]
+pub(crate) fn in_child() -> bool {
+    std::env::var_os(CHILD).is_some()
+}
+
+/// Lowers the soft descriptor limit to 64 at most, so that a test can take every descriptor, or
+/// every upstream socket place (a quarter of the limit, which the process reads once), with a few
+/// dozen sockets or files. Only for a test `run_alone` started.
+#[cfg(unix)]
+pub(crate) fn lower_descriptor_limit() {
+    assert!(
+        in_child(),
+        "자식 프로세스 밖에서 서술자 한도를 낮추려 했습니다"
+    );
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: getrlimit and setrlimit only read and write the struct passed.
+    unsafe {
+        assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit), 0);
+        limit.rlim_cur = limit.rlim_cur.min(64);
+        assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &limit), 0);
+    }
+}
+
 /// Four clients asking a server over UDP and TCP in turn until finished, each asking again as soon
 /// as it has an answer, so queries are in flight whenever the server changes hands. An answer is
 /// counted by the address it carries; a query that gets another address or none is described, so a

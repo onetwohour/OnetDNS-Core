@@ -68,8 +68,9 @@ impl<S> Socket<S> {
     }
 }
 
-/// Out of descriptors, in the process or the system, or of kernel memory for socket buffers.
-fn host_out_of_sockets(error: &io::Error) -> bool {
+/// Out of descriptors, in the process or the system, or of kernel memory for socket buffers: the
+/// host had no socket to give, which says nothing about the server it was meant for.
+pub fn host_out_of_sockets(error: &io::Error) -> bool {
     #[cfg(unix)]
     const CODES: [i32; 3] = [libc::EMFILE, libc::ENFILE, libc::ENOBUFS];
     // WSAEMFILE and WSAENOBUFS.
