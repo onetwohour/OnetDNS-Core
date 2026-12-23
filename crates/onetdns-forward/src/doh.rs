@@ -77,7 +77,7 @@ fn keep(key: &TlsKey, session: TlsSession) {
 /// Keeps the newest session `tls` received, for this thread's next connection to `key`.
 #[cfg(unix)]
 pub(crate) fn keep_session(key: &TlsKey, tls: &mut onetdns_tls::TlsConnection) {
-    if let Some(session) = tls.take_sessions().pop() {
+    if let Some(session) = tls.take_session() {
         keep(key, session);
     }
 }
@@ -143,7 +143,7 @@ pub(crate) fn with_pooled<T>(
                 let mut p = pool.borrow_mut();
                 let conn = p.get_mut(&key).expect("Just inserted");
                 let result = roundtrip(conn);
-                let session = conn.client.stream_mut().take_sessions().pop();
+                let session = conn.client.stream_mut().take_session();
                 (result, session)
             };
             if let Some(session) = session {

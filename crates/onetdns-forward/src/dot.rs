@@ -57,7 +57,7 @@ pub(crate) fn kept_session(key: &TlsKey) -> Option<TlsSession> {
 
 /// Keeps the newest session `tls` received, for this thread's next connection to `key`.
 pub(crate) fn keep_session(key: &TlsKey, tls: &mut TlsConnection) {
-    if let Some(session) = tls.take_sessions().pop() {
+    if let Some(session) = tls.take_session() {
         SESSIONS.with(|sessions| sessions.borrow_mut().put(key.clone(), session));
     }
 }

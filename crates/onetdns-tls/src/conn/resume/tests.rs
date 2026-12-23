@@ -146,17 +146,17 @@ fn resume_roundtrip(policy: KeyExchangePolicy) {
     assert!(!first.is_resumed());
     first.write_app(&mut first_socket, b"first").unwrap();
     assert_eq!(first.read_app(&mut first_socket).unwrap(), b"one");
-    let mut sessions = first.take_sessions();
-    assert_eq!(sessions.len(), 1);
+    let session = first.take_session();
+    assert!(session.is_some());
 
     let mut second_cfg = base_client();
-    second_cfg.session = sessions.pop();
+    second_cfg.session = session;
     let mut second_socket = deadline_connect(addr);
     let mut second = client_handshake(&mut second_socket, &second_cfg).unwrap();
     assert!(second.is_resumed());
     second.write_app(&mut second_socket, b"second").unwrap();
     assert_eq!(second.read_app(&mut second_socket).unwrap(), b"two");
-    assert_eq!(second.take_sessions().len(), 1);
+    assert!(second.take_session().is_some());
     server.join().unwrap();
 }
 

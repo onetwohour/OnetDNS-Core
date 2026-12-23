@@ -612,12 +612,12 @@ fn the_job_list_carries_over_to_the_successor() {
     new.stop().expect("the successor failed");
 }
 
-/// One DoT query, resuming `session` when given. Returns whether it resumed and the tickets the
-/// server sent.
+/// One DoT query, resuming `session` when given. Returns whether it resumed and the session from
+/// the newest ticket the server sent.
 fn ask_dot(
     dot: SocketAddr,
     session: Option<onetdns_tls::TlsSession>,
-) -> (bool, Vec<onetdns_tls::TlsSession>) {
+) -> (bool, Option<onetdns_tls::TlsSession>) {
     let mut socket = std::net::TcpStream::connect_timeout(&dot, Duration::from_secs(5)).unwrap();
     socket
         .set_read_timeout(Some(Duration::from_secs(10)))
@@ -638,7 +638,7 @@ fn ask_dot(
     framed.extend_from_slice(&wire);
     conn.write_app(&mut socket, &framed).unwrap();
     assert!(!conn.read_app(&mut socket).unwrap().is_empty());
-    (conn.is_resumed(), conn.take_sessions())
+    (conn.is_resumed(), conn.take_session())
 }
 
 #[test]
@@ -662,11 +662,9 @@ fn the_keys_clients_hold_carry_over_to_the_successor() {
     let old_shared = crate::generation::ServeShared::default();
     let old_links = old_shared.links.clone();
     let old = Running::serving(config(), None, Some(config_path.clone()), old_shared);
-    let (resumed, mut tickets) = ask_dot(dot, None);
+    let (resumed, ticket) = ask_dot(dot, None);
     assert!(!resumed);
-    let ticket = tickets
-        .pop()
-        .expect("the running generation sent no ticket");
+    let ticket = ticket.expect("the running generation sent no ticket");
     let served = crate::testing::dnscrypt_resolver_key(dnscrypt, &provider_name);
 
     let new = start_successor(

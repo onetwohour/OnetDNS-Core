@@ -40,8 +40,8 @@ impl<S: Read + Write> TlsStream<S> {
         self.conn.is_resumed()
     }
 
-    pub fn take_sessions(&mut self) -> Vec<crate::session::TlsSession> {
-        self.conn.take_sessions()
+    pub fn take_session(&mut self) -> Option<crate::session::TlsSession> {
+        self.conn.take_session()
     }
 
     pub fn inner_mut(&mut self) -> &mut S {

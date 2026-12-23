@@ -58,29 +58,76 @@ fn user_canceled_does_not_end_the_read() {
             .err(),
         Some(TlsError::CloseNotify)
     );
-
-    let endless = vec![canceled; MAX_CONSECUTIVE_IGNORED_RECORDS + 1];
-    assert_eq!(
-        test_tls13_connection().read_app(&mut encrypted_records(&endless)),
-        Err(TlsError::UnexpectedMessage),
-        "무시하는 레코드는 무한히 받지 않는다"
-    );
 }
 
 #[test]
-fn consecutive_empty_application_records_are_bounded() {
-    let mut allowed = vec![(ContentType::ApplicationData, &[][..]); 32];
-    allowed.push((ContentType::ApplicationData, b"dns"));
+/// Records that carry nothing upward are dropped however many come: RFC 8446 has a receiver drop
+/// compatibility ChangeCipherSpec and allows zero-length application data as padding.
+fn records_without_data_are_dropped_however_many_come() {
+    let canceled = (ContentType::Alert, &[1, ALERT_USER_CANCELED][..]);
+    let empty = (ContentType::ApplicationData, &[][..]);
+    for nothing in [canceled, empty] {
+        let mut records = vec![nothing; 1000];
+        records.push((ContentType::ApplicationData, b"dns"));
+        assert_eq!(
+            test_tls13_connection().read_app(&mut encrypted_records(&records)),
+            Ok(b"dns".to_vec())
+        );
+    }
+
+    let finished = HandshakeMsg::new(HandshakeType::Finished, vec![1; 32]).encode();
+    let mut wire = TlsRecord::new(ContentType::ChangeCipherSpec, vec![1])
+        .encode()
+        .repeat(1000);
+    wire.extend_from_slice(&TlsRecord::new(ContentType::Handshake, finished).encode());
+    assert!(PlainHsReader::new(true)
+        .next(&mut std::io::Cursor::new(wire), &[HandshakeType::Finished])
+        .is_ok());
+}
+
+#[test]
+/// A client keeps only the newest ticket, and derives a PSK only for the one taken.
+fn a_newer_ticket_replaces_the_one_before() {
+    let mut conn = TlsConnection {
+        resumption: Some(ClientResumption {
+            server_name: "example.test".to_string(),
+            hash: Hash::Sha256,
+            suite: TLS_AES_128_GCM_SHA256,
+            master: vec![7; 32],
+        }),
+        ..test_tls13_connection()
+    };
+    let ticket = |id: u8| {
+        let body = crate::msg::NewSessionTicket {
+            lifetime_secs: 60,
+            age_add: 7,
+            nonce: vec![id],
+            ticket: vec![id],
+            extensions: vec![],
+        };
+        HandshakeMsg::new(HandshakeType::NewSessionTicket, body.encode()).encode()
+    };
+    let tickets = [ticket(1), ticket(2)].concat();
     assert_eq!(
-        test_tls13_connection().read_app(&mut encrypted_records(&allowed)),
+        conn.read_app(&mut encrypted_records(&[
+            (ContentType::Handshake, &tickets),
+            (ContentType::ApplicationData, b"dns"),
+        ])),
         Ok(b"dns".to_vec())
     );
-
-    let denied = vec![(ContentType::ApplicationData, &[][..]); 33];
+    let session = conn
+        .take_session()
+        .expect("티켓으로 세션을 만들지 않았습니다");
     assert_eq!(
-        test_tls13_connection().read_app(&mut encrypted_records(&denied)),
-        Err(TlsError::UnexpectedMessage)
+        session.ticket,
+        [2],
+        "새 티켓이 앞 티켓을 대신하지 않았습니다"
     );
+    assert_eq!(
+        session.psk,
+        crate::keyschedule::resumption_psk(Hash::Sha256, &[7; 32], &[2])
+    );
+    assert!(conn.take_session().is_none(), "꺼낸 세션이 남아 있습니다");
 }
 
 #[test]
@@ -326,9 +373,9 @@ fn application_writes_are_fragmented_to_tls_plaintext_limits() {
         traffic: None,
         resumed: false,
         resumption: None,
-        new_sessions: Vec::new(),
+        ticket: None,
         failed: None,
-        consecutive: Consecutive::default(),
+        answered_key_update: false,
     };
     let plaintext = vec![0x5a; MAX_FRAGMENT * 2 + 17];
     let mut wire = Vec::new();

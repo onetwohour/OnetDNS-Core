@@ -8,8 +8,7 @@ use super::io::{
 };
 use super::resume::{encode_client_hello, fresh_client_session};
 use super::{
-    ClientResumption, Consecutive, ReadWrite, Tls13Traffic, TlsConnection, DOWNGRADE_TLS11,
-    DOWNGRADE_TLS12,
+    ClientResumption, ReadWrite, Tls13Traffic, TlsConnection, DOWNGRADE_TLS11, DOWNGRADE_TLS12,
 };
 use crate::aead::{aead_for_suite, Aead, RecordCrypto};
 use crate::cert::{
@@ -570,9 +569,9 @@ impl<'c> Tls13Client<'c> {
                 suite: self.suite,
                 master,
             }),
-            new_sessions: Vec::new(),
+            ticket: None,
             failed: None,
-            consecutive: Consecutive::default(),
+            answered_key_update: false,
         }
     }
 }
@@ -765,9 +764,9 @@ pub(super) fn client_handshake_tls12(
         traffic: None,
         resumed: false,
         resumption: None,
-        new_sessions: Vec::new(),
+        ticket: None,
         failed: None,
-        consecutive: Consecutive::default(),
+        answered_key_update: false,
     })
 }
 

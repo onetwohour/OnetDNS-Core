@@ -7,7 +7,7 @@ use super::io::{
     PlainHsReader, RecordLayer,
 };
 use super::resume::accept_client_psk;
-use super::{Consecutive, ReadWrite, Tls13Traffic, TlsConnection, DOWNGRADE_TLS12};
+use super::{ReadWrite, Tls13Traffic, TlsConnection, DOWNGRADE_TLS12};
 use crate::aead::{aead_for_suite, Aead, RecordCrypto};
 use crate::cert::{
     certificate_message, certificate_request_message, certificate_verify_content,
@@ -450,9 +450,9 @@ impl<'c> Tls13Server<'c> {
             }),
             resumed: self.resumed,
             resumption: None,
-            new_sessions: Vec::new(),
+            ticket: None,
             failed: None,
-            consecutive: Consecutive::default(),
+            answered_key_update: false,
         })
     }
 }
@@ -580,9 +580,9 @@ fn server_handshake_tls12(
         traffic: None,
         resumed: false,
         resumption: None,
-        new_sessions: Vec::new(),
+        ticket: None,
         failed: None,
-        consecutive: Consecutive::default(),
+        answered_key_update: false,
     })
 }
 

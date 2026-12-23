@@ -10,11 +10,6 @@ use crate::record::{ContentType, TlsRecord, MAX_CIPHERTEXT, MAX_FRAGMENT};
 use crate::tls12::Tls12RecordCrypto;
 use crate::TlsError;
 
-/// Consecutive records that carry nothing upward: empty application data, compatibility
-/// ChangeCipherSpec, user_canceled. A peer can send them for free, so without a cap a read never
-/// ends.
-pub(super) const MAX_CONSECUTIVE_IGNORED_RECORDS: usize = 32;
-
 const ALERT_LEVEL_FATAL: u8 = 2;
 
 const ALERT_LEVEL_WARNING: u8 = 1;
@@ -204,15 +199,6 @@ fn write_plain_handshake<S: Write + ?Sized>(s: &mut S, encoded: &[u8]) -> Result
     Ok(())
 }
 
-/// Past the cap of consecutive ignored records, unexpected_message.
-fn skip_ignored_record(ignored: &mut usize) -> Result<(), TlsError> {
-    *ignored += 1;
-    if *ignored > MAX_CONSECUTIVE_IGNORED_RECORDS {
-        return Err(TlsError::UnexpectedMessage);
-    }
-    Ok(())
-}
-
 /// Enforces the plaintext record rules: at most 2^14 bytes, no empty handshake record.
 /// Compatibility ChangeCipherSpec is allowed only after the first ClientHello (RFC 8446), so only
 /// readers created after it drop one; TLS 1.2 never allows it here.
@@ -220,7 +206,6 @@ pub(super) struct PlainHsReader {
     hr: HandshakeReader,
     /// When false, a ChangeCipherSpec is unexpected_message.
     pub(super) drop_ccs: bool,
-    ignored: usize,
 }
 
 impl PlainHsReader {
@@ -228,7 +213,6 @@ impl PlainHsReader {
         Self {
             hr: HandshakeReader::new(),
             drop_ccs,
-            ignored: 0,
         }
     }
 
@@ -250,17 +234,13 @@ impl PlainHsReader {
                 ContentType::Handshake if rec.fragment.is_empty() => {
                     return Err(TlsError::UnexpectedMessage)
                 }
-                ContentType::Handshake => {
-                    self.ignored = 0;
-                    self.hr.feed(&rec.fragment);
+                ContentType::Handshake => self.hr.feed(&rec.fragment),
+                ContentType::ChangeCipherSpec if self.drop_ccs && valid_ccs_record(&rec) => {}
+                ContentType::Alert => {
+                    if let Some(error) = alert_error(&rec.fragment) {
+                        return Err(error);
+                    }
                 }
-                ContentType::ChangeCipherSpec if self.drop_ccs && valid_ccs_record(&rec) => {
-                    skip_ignored_record(&mut self.ignored)?
-                }
-                ContentType::Alert => match alert_error(&rec.fragment) {
-                    Some(error) => return Err(error),
-                    None => skip_ignored_record(&mut self.ignored)?,
-                },
                 _ => return Err(TlsError::UnexpectedMessage),
             }
         }
@@ -289,14 +269,12 @@ impl PlainHsReader {
 
 pub(super) struct EncReader {
     hr: HandshakeReader,
-    ignored: usize,
 }
 
 impl EncReader {
     pub(super) fn new() -> Self {
         Self {
             hr: HandshakeReader::new(),
-            ignored: 0,
         }
     }
 
@@ -315,34 +293,26 @@ impl EncReader {
             }
             let rec = read_record(s)?;
             match rec.content_type {
-                ContentType::ChangeCipherSpec if valid_ccs_record(&rec) => {
-                    skip_ignored_record(&mut self.ignored)?;
-                    continue;
-                }
+                ContentType::ChangeCipherSpec if valid_ccs_record(&rec) => continue,
                 ContentType::ChangeCipherSpec => return Err(TlsError::UnexpectedMessage),
                 ContentType::Alert if rec.fragment.len() > MAX_FRAGMENT => {
                     return Err(TlsError::RecordOverflow)
                 }
                 ContentType::Alert => match alert_error(&rec.fragment) {
                     Some(error) => return Err(error),
-                    None => {
-                        skip_ignored_record(&mut self.ignored)?;
-                        continue;
-                    }
+                    None => continue,
                 },
                 _ => {}
             }
             let (ct, pt) = c.open(rec)?;
             match ct {
                 ContentType::Handshake if pt.is_empty() => return Err(TlsError::UnexpectedMessage),
-                ContentType::Handshake => {
-                    self.ignored = 0;
-                    self.hr.feed(&pt);
+                ContentType::Handshake => self.hr.feed(&pt),
+                ContentType::Alert => {
+                    if let Some(error) = tls13_alert_error(&pt) {
+                        return Err(error);
+                    }
                 }
-                ContentType::Alert => match tls13_alert_error(&pt) {
-                    Some(error) => return Err(error),
-                    None => skip_ignored_record(&mut self.ignored)?,
-                },
                 _ => return Err(TlsError::UnexpectedMessage),
             }
         }
@@ -371,7 +341,6 @@ pub(super) fn iv12(v: Vec<u8>) -> [u8; 12] {
 
 /// An alert in its place is the peer's failure.
 pub(super) fn expect_ccs<S: Read + ?Sized>(s: &mut S) -> Result<(), TlsError> {
-    let mut ignored = 0;
     loop {
         let rec = read_record(s)?;
         if rec.fragment.len() > MAX_FRAGMENT {
@@ -383,9 +352,8 @@ pub(super) fn expect_ccs<S: Read + ?Sized>(s: &mut S) -> Result<(), TlsError> {
         if rec.content_type != ContentType::Alert {
             return Err(TlsError::UnexpectedMessage);
         }
-        match alert_error(&rec.fragment) {
-            Some(error) => return Err(error),
-            None => skip_ignored_record(&mut ignored)?,
+        if let Some(error) = alert_error(&rec.fragment) {
+            return Err(error);
         }
     }
 }
@@ -395,7 +363,6 @@ pub(super) fn read_tls12_finished<S: Read + ?Sized>(
     s: &mut S,
     read_c: &mut Tls12RecordCrypto,
 ) -> Result<HandshakeMsg, TlsError> {
-    let mut ignored = 0;
     loop {
         let record = read_record(s)?;
         if record.version != crate::record::LEGACY_VERSION {
@@ -403,10 +370,11 @@ pub(super) fn read_tls12_finished<S: Read + ?Sized>(
         }
         match record.content_type {
             ContentType::Handshake => return parse_exact_handshake(&read_c.open(record)?),
-            ContentType::Alert => match alert_error(&read_c.open(record)?) {
-                Some(error) => return Err(error),
-                None => skip_ignored_record(&mut ignored)?,
-            },
+            ContentType::Alert => {
+                if let Some(error) = alert_error(&read_c.open(record)?) {
+                    return Err(error);
+                }
+            }
             _ => return Err(TlsError::UnexpectedMessage),
         }
     }

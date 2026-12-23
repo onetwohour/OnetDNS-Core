@@ -23,9 +23,7 @@ use crate::msg::consts::*;
 use crate::record::{ContentType, TlsRecord, MAX_FRAGMENT};
 use crate::x509::X509;
 use crate::TlsError;
-use io::{
-    alert_error, iv12, read_record, tls13_alert_error, RecordLayer, MAX_CONSECUTIVE_IGNORED_RECORDS,
-};
+use io::{alert_error, iv12, read_record, tls13_alert_error, RecordLayer};
 
 /// What a handshake runs over, as a trait object so the binary holds one copy of each handshake.
 pub trait ReadWrite: Read + Write {}
@@ -63,26 +61,21 @@ pub struct TlsConnection {
 
     resumed: bool,
 
-    /// Derives the PSK of the next ticket the server sends.
+    /// Derives the PSK of the ticket taken.
     resumption: Option<ClientResumption>,
 
-    /// Sessions received after the handshake and not yet taken.
-    new_sessions: Vec<crate::session::TlsSession>,
+    /// The newest ticket the server sent and when it came, until taken. A client resumes with one
+    /// session, so a newer ticket replaces the one before.
+    ticket: Option<(crate::msg::NewSessionTicket, u64)>,
 
-    consecutive: Consecutive,
+    /// A requested KeyUpdate was answered since the last application data. RFC 8446 lets one answer
+    /// cover every request that came while this side sent nothing.
+    answered_key_update: bool,
 
     /// Set after a fatal alert was sent or received, or a record was only partly written. RFC 8446
     /// allows nothing more on such a connection, and after a partial record the peer cannot parse
     /// anything, so reads, writes and close_notify all fail with this reason.
     failed: Option<TlsError>,
-}
-
-/// Records since the last application data; a peer could otherwise send them without end.
-#[derive(Default)]
-struct Consecutive {
-    ignored_records: usize,
-    post_handshake_messages: usize,
-    answered_key_update: bool,
 }
 
 struct Tls13Traffic {
@@ -141,8 +134,28 @@ impl TlsConnection {
         self.resumed
     }
 
-    pub fn take_sessions(&mut self) -> Vec<crate::session::TlsSession> {
-        std::mem::take(&mut self.new_sessions)
+    /// The session from the newest ticket the server sent since the last call.
+    pub fn take_session(&mut self) -> Option<crate::session::TlsSession> {
+        let (ticket, obtained_at_ms) = self.ticket.take()?;
+        let resumption = self.resumption.as_ref()?;
+        Some(crate::session::TlsSession {
+            server_name: resumption.server_name.clone(),
+            suite: resumption.suite,
+            psk: crate::keyschedule::resumption_psk(
+                resumption.hash,
+                &resumption.master,
+                &ticket.nonce,
+            ),
+            lifetime_secs: ticket
+                .lifetime_secs
+                .min(crate::session::MAX_TICKET_LIFETIME_SECS),
+            age_add: ticket.age_add,
+            max_early_data: ticket.max_early_data(),
+            ticket: ticket.ticket,
+            alpn: self.alpn.clone(),
+            server_transport_params: Vec::new(),
+            obtained_at_ms,
+        })
     }
 
     fn update_read_key(&mut self) -> Result<(), TlsError> {
@@ -320,7 +333,6 @@ impl TlsConnection {
     }
 
     /// `None` when the record carried no application data.
-    #[expect(clippy::too_many_lines)]
     fn open_record<S: Write>(
         &mut self,
         rec: TlsRecord,
@@ -332,10 +344,7 @@ impl TlsConnection {
         let (ct, pt) = self.read.open(rec)?;
         match ct {
             ContentType::ApplicationData if pt.is_empty() => {
-                self.consecutive.ignored_records += 1;
-                if self.consecutive.ignored_records > MAX_CONSECUTIVE_IGNORED_RECORDS
-                    || self.post_handshake.has_pending()
-                {
+                if self.post_handshake.has_pending() {
                     return Err(TlsError::UnexpectedMessage);
                 }
             }
@@ -343,15 +352,12 @@ impl TlsConnection {
                 if self.post_handshake.has_pending() {
                     return Err(TlsError::UnexpectedMessage);
                 }
-                self.consecutive = Consecutive::default();
+                self.answered_key_update = false;
                 return Ok(Some(pt));
             }
             ContentType::Handshake if pt.is_empty() => return Err(TlsError::UnexpectedMessage),
             ContentType::Handshake => {
-                self.consecutive.ignored_records += 1;
-                if self.consecutive.ignored_records > MAX_CONSECUTIVE_IGNORED_RECORDS
-                    || self.version != TLS13
-                {
+                if self.version != TLS13 {
                     return Err(TlsError::UnexpectedMessage);
                 }
                 let had_pending = self.post_handshake.has_pending();
@@ -362,37 +368,11 @@ impl TlsConnection {
                     &[HandshakeType::KeyUpdate]
                 };
                 while let Some(msg) = self.post_handshake.next_message(accepts)? {
-                    self.consecutive.post_handshake_messages += 1;
-                    if self.consecutive.post_handshake_messages > MAX_CONSECUTIVE_IGNORED_RECORDS {
-                        return Err(TlsError::UnexpectedMessage);
-                    }
                     match msg.msg_type {
                         HandshakeType::NewSessionTicket => {
                             let ticket = crate::msg::NewSessionTicket::parse(&msg.body)?;
-                            if ticket.lifetime_secs > 0 {
-                                let Some(resumption) = &self.resumption else {
-                                    continue;
-                                };
-                                let max_early_data = ticket.max_early_data();
-                                let psk = crate::keyschedule::resumption_psk(
-                                    resumption.hash,
-                                    &resumption.master,
-                                    &ticket.nonce,
-                                );
-                                self.new_sessions.push(crate::session::TlsSession {
-                                    server_name: resumption.server_name.clone(),
-                                    suite: resumption.suite,
-                                    psk,
-                                    ticket: ticket.ticket,
-                                    lifetime_secs: ticket
-                                        .lifetime_secs
-                                        .min(crate::session::MAX_TICKET_LIFETIME_SECS),
-                                    age_add: ticket.age_add,
-                                    max_early_data,
-                                    alpn: self.alpn.clone(),
-                                    server_transport_params: Vec::new(),
-                                    obtained_at_ms: onetdns_core::unix_now_ms(),
-                                });
+                            if ticket.lifetime_secs > 0 && self.resumption.is_some() {
+                                self.ticket = Some((ticket, onetdns_core::unix_now_ms()));
                             }
                         }
                         HandshakeType::KeyUpdate => {
@@ -407,11 +387,11 @@ impl TlsConnection {
                             }
                             self.update_read_key()?;
                             if msg.body[0] == 1
-                                && !self.consecutive.answered_key_update
+                                && !self.answered_key_update
                                 && self.can_update_write_key()
                             {
                                 self.send_key_update(s, false)?;
-                                self.consecutive.answered_key_update = true;
+                                self.answered_key_update = true;
                             }
                         }
                         _ => return Err(TlsError::UnexpectedMessage),
@@ -427,10 +407,7 @@ impl TlsConnection {
                 if let Some(error) = error {
                     return Err(error);
                 }
-                self.consecutive.ignored_records += 1;
-                if self.consecutive.ignored_records > MAX_CONSECUTIVE_IGNORED_RECORDS
-                    || self.post_handshake.has_pending()
-                {
+                if self.post_handshake.has_pending() {
                     return Err(TlsError::UnexpectedMessage);
                 }
             }

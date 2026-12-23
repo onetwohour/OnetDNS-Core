@@ -7,7 +7,7 @@ use crate::config::{ClientConfig, ServerConfig};
 use crate::conn::client::client_handshake_tls12;
 use crate::conn::io::{iv12, HandshakeWrite, PlainHsReader, RecordLayer};
 use crate::conn::server::server_handshake;
-use crate::conn::{Consecutive, ReadWrite, Tls13Traffic, TlsConnection};
+use crate::conn::{ReadWrite, Tls13Traffic, TlsConnection};
 use crate::handshake::{HandshakeMsg, HandshakeReader, HandshakeType};
 use crate::keyschedule::{traffic_keys, Hash};
 use crate::msg::consts::*;
@@ -43,9 +43,9 @@ pub(super) fn test_tls13_connection() -> TlsConnection {
         }),
         resumed: false,
         resumption: None,
-        new_sessions: Vec::new(),
+        ticket: None,
         failed: None,
-        consecutive: Consecutive::default(),
+        answered_key_update: false,
     }
 }
 
