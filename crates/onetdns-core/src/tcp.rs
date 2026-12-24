@@ -2,7 +2,7 @@
 //! lets a peer sending one byte at a time get a fresh timeout on every read and hold the connection
 //! forever, so each read sets the time left until the deadline. A send timeout cannot bound a
 //! write even so: BSD restarts it on every wait inside one send, so a peer reading a little at a
-//! time keeps a large write going. Writes go through [`send_by`] instead. A connection watching
+//! time keeps a large write going. Writes go through `send_by` instead. A connection watching
 //! stop flags checks them every STOP_POLL while waiting, so stopping the server does not wait for
 //! the deadline. `start_connect` opens a connection without holding the thread for the handshake.
 
