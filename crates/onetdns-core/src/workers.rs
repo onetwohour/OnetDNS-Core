@@ -1,10 +1,11 @@
-//! Threads started to wait on upstreams: workers a pool adds while all of its own are busy, and
-//! threads that run one exchange each. Outsiders decide how many queries wait, so the process
-//! bounds these threads together.
+//! Threads that resolve what waits on upstreams. A pool belongs to one owner, such as the reader of
+//! a socket or a listener, so owners share no lock. Outsiders decide how many queries wait, so the
+//! process bounds together the threads that pools start when all of theirs are busy.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::places::{Place, Places};
@@ -41,101 +42,298 @@ impl Extra {
     }
 }
 
-type Job = Box<dyn FnOnce() + Send>;
+/// What the threads of a pool do with its jobs.
+pub trait Work: Send + Sync + 'static {
+    type Job: Send + 'static;
+    /// What a thread keeps from one job to the next.
+    type Local;
 
-/// Threads that start in free `Extra` places while none of them is idle, and leave after `IDLE`
-/// without work. A job no thread is free for goes back to its caller rather than into a queue:
-/// queued behind busy threads, it could start after whoever waits on it stopped waiting.
-pub struct Pool {
-    name: &'static str,
-    idle_for: Duration,
-    place: fn() -> Option<Extra>,
-    state: Mutex<State>,
-    ready: Condvar,
+    fn local(&self) -> Self::Local;
+
+    fn run(&self, local: &mut Self::Local, job: Self::Job);
 }
 
-struct State {
-    /// Handed to idle threads that have not taken them yet.
-    jobs: VecDeque<Job>,
-    /// Threads waiting for a job, and ones still starting.
-    idle: usize,
+/// Work whose jobs are closures.
+pub struct Closures;
+
+impl Work for Closures {
+    type Job = Box<dyn FnOnce() + Send>;
+    type Local = ();
+
+    fn local(&self) {}
+
+    fn run(&self, (): &mut (), job: Self::Job) {
+        job();
+    }
 }
 
-impl Pool {
-    /// No threads until the first job.
-    pub const fn new(name: &'static str) -> Self {
-        Self::taking(name, IDLE, Extra::try_new)
+/// What a pool gives back when it does not take a job.
+#[derive(Debug)]
+pub enum Refused<T> {
+    /// Every thread is busy and what waits leaves no room for the job, or the pool has closed.
+    Full(T),
+    /// No thread serves the pool and none can start.
+    Unserved(T),
+}
+
+impl<T> Refused<T> {
+    pub fn into_inner(self) -> T {
+        match self {
+            Self::Full(value) | Self::Unserved(value) => value,
+        }
     }
 
-    /// Threads take their places from `place` and leave after `idle_for` without work.
-    const fn taking(name: &'static str, idle_for: Duration, place: fn() -> Option<Extra>) -> Self {
-        Self {
+    fn map<U>(self, f: impl FnOnce(T) -> U) -> Refused<U> {
+        match self {
+            Self::Full(value) => Refused::Full(f(value)),
+            Self::Unserved(value) => Refused::Unserved(f(value)),
+        }
+    }
+}
+
+/// The threads serving one owner: base threads it starts, threads its owner lends, and extra
+/// threads that start in free `Extra` places while none is idle and leave after `IDLE` without
+/// work. A job waits behind busy threads only while what waits fits in the pool's capacity.
+pub struct Pool<W: Work> {
+    work: W,
+    name: &'static str,
+    /// Bytes of jobs that may wait while every thread is busy.
+    capacity: usize,
+    idle_for: Duration,
+    place: fn() -> Option<Extra>,
+    state: Mutex<State<W::Job>>,
+    ready: Condvar,
+    left: Condvar,
+}
+
+struct State<J> {
+    /// Each with the bytes it was counted as.
+    jobs: VecDeque<(J, usize)>,
+    bytes: usize,
+    threads: usize,
+    /// Threads waiting for a job, and ones still starting.
+    idle: usize,
+    /// Threads the pool started that may still run, joined when it closes.
+    started: Vec<JoinHandle<()>>,
+    closed: bool,
+}
+
+impl<W: Work> Pool<W> {
+    /// No threads until the first job.
+    pub fn new(name: &'static str, work: W, capacity: usize) -> Arc<Self> {
+        Self::taking(name, work, capacity, IDLE, Extra::try_new)
+    }
+
+    /// Served only by threads that lend themselves, so the jobs that wait can be counted.
+    #[cfg(any(test, feature = "test-workers"))]
+    pub fn without_extras(name: &'static str, work: W, capacity: usize) -> Arc<Self> {
+        Self::taking(name, work, capacity, IDLE, || None)
+    }
+
+    /// Extra threads take their places from `place` and leave after `idle_for` without work.
+    fn taking(
+        name: &'static str,
+        work: W,
+        capacity: usize,
+        idle_for: Duration,
+        place: fn() -> Option<Extra>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            work,
             name,
+            capacity,
             idle_for,
             place,
             state: Mutex::new(State {
                 jobs: VecDeque::new(),
+                bytes: 0,
+                threads: 0,
                 idle: 0,
+                started: Vec::new(),
+                closed: false,
             }),
             ready: Condvar::new(),
-        }
+            left: Condvar::new(),
+        })
     }
 
-    /// Runs `job` on an idle thread, or on a new one in a free `Extra` place. Gives `job` back when
-    /// neither is to be had.
-    pub fn try_run<F>(&'static self, job: F) -> Result<(), F>
+    pub fn work(&self) -> &W {
+        &self.work
+    }
+
+    /// Starts `count` base threads, which stay until the pool closes. On an error the ones started
+    /// before it stay as well.
+    pub fn start(self: &Arc<Self>, count: usize) -> std::io::Result<()> {
+        let mut state = self.lock();
+        for _ in 0..count {
+            self.spawn(&mut state, None, None)?;
+        }
+        Ok(())
+    }
+
+    /// Hands a job to an idle thread, or to a new one in a free `Extra` place; with neither, the
+    /// job waits behind the busy threads if `bytes` more fit. `make` builds the job only once the
+    /// pool takes it, so a refused job is never built.
+    pub fn submit_with<F>(self: &Arc<Self>, bytes: usize, make: F) -> Result<(), Refused<F>>
     where
-        F: FnOnce() + Send + 'static,
+        F: FnOnce() -> W::Job,
     {
         let mut state = self.lock();
-        if state.idle <= state.jobs.len() {
-            let Some(extra) = (self.place)() else {
-                return Err(job);
-            };
-            if !self.start(extra) {
-                return Err(job);
-            }
-            state.idle += 1;
+        if state.closed {
+            return Err(Refused::Full(make));
         }
-        state.jobs.push_back(Box::new(job));
+        if state.idle <= state.jobs.len() {
+            let started = (self.place)().is_some_and(|extra| {
+                self.spawn(&mut state, Some(self.idle_for), Some(extra))
+                    .is_ok()
+            });
+            if !started && state.threads == 0 {
+                return Err(Refused::Unserved(make));
+            }
+            if !started && state.bytes.saturating_add(bytes) > self.capacity {
+                return Err(Refused::Full(make));
+            }
+        }
+        state.bytes += bytes;
+        state.jobs.push_back((make(), bytes));
         drop(state);
         self.ready.notify_one();
         Ok(())
     }
 
-    /// The caller holds the lock, so the thread counts as idle before it can look for work.
-    fn start(&'static self, extra: Extra) -> bool {
-        let started = std::thread::Builder::new()
+    /// `submit_with` for a job already built, counted as its inline size.
+    pub fn submit(self: &Arc<Self>, job: W::Job) -> Result<(), Refused<W::Job>> {
+        self.submit_with(std::mem::size_of::<W::Job>(), || job)
+            .map_err(|refused| refused.map(|job| job()))
+    }
+
+    /// Lends the calling thread to the pool until `stay` turns false while no job waits, or the
+    /// pool closes. Asks `stay` whenever it wakes without a job, and at least every `poll`.
+    pub fn serve(&self, local: &mut W::Local, poll: Duration, stay: impl Fn() -> bool) {
+        let mut state = self.lock();
+        state.threads += 1;
+        state.idle += 1;
+        drop(state);
+        self.serve_jobs(local, Some(poll), |_| !stay());
+    }
+
+    /// Wakes the threads waiting for a job, so a lent one asks its owner again whether to stay.
+    pub fn wake(&self) {
+        // Under the lock, so a lent thread between asking and waiting does not miss it.
+        drop(self.lock());
+        self.ready.notify_all();
+    }
+
+    /// Takes no more jobs; the threads finish what waits and leave. Joins the threads the pool
+    /// started, or with a `deadline` only those that have left by then, and returns how many of
+    /// them ended outside a request boundary. Threads lent to the pool are their owner's to join.
+    pub fn close(&self, deadline: Option<Instant>) -> usize {
+        let mut state = self.lock();
+        state.closed = true;
+        self.ready.notify_all();
+        if let Some(deadline) = deadline {
+            while state.threads > 0 {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                state = self
+                    .left
+                    .wait_timeout(state, left)
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0;
+            }
+        }
+        let all_left = deadline.is_none() || state.threads == 0;
+        let started = std::mem::take(&mut state.started);
+        drop(state);
+        started
+            .into_iter()
+            .filter(|thread| all_left || thread.is_finished())
+            .map(JoinHandle::join)
+            .filter(Result::is_err)
+            .count()
+    }
+
+    /// Starts a thread that serves until the pool closes, or until `rest` passes without a job.
+    /// The caller holds `state`, so the thread counts as idle before it can look for work.
+    fn spawn(
+        self: &Arc<Self>,
+        state: &mut State<W::Job>,
+        rest: Option<Duration>,
+        extra: Option<Extra>,
+    ) -> std::io::Result<()> {
+        let pool = Arc::clone(self);
+        let spawned = std::thread::Builder::new()
             .name(self.name.into())
             .stack_size(STACK_BYTES)
             .spawn(move || {
-                self.work();
+                let mut local = pool.work.local();
+                pool.serve_jobs(&mut local, rest, |rested| rested);
                 drop(extra);
             });
-        let Err(error) = started else {
-            return true;
-        };
-        // Only every power-of-two failure, so running out of threads does not flood the log.
-        static FAILURES: AtomicU64 = AtomicU64::new(0);
-        let count = FAILURES.fetch_add(1, Ordering::Relaxed) + 1;
-        if count.is_power_of_two() {
-            crate::warn!(event = "workers.start_failed", pool = self.name, count, %error, "Could not start a worker thread; its job went back to the caller");
+        match spawned {
+            Ok(thread) => {
+                state.started.retain(|thread| !thread.is_finished());
+                state.started.push(thread);
+                state.threads += 1;
+                state.idle += 1;
+                Ok(())
+            }
+            Err(error) => {
+                // Only every power-of-two failure, so running out of threads does not flood the
+                // log.
+                static FAILURES: AtomicU64 = AtomicU64::new(0);
+                let count = FAILURES.fetch_add(1, Ordering::Relaxed) + 1;
+                if count.is_power_of_two() {
+                    crate::warn!(
+                        event = "workers.start_failed",
+                        pool = self.name,
+                        count,
+                        %error,
+                        "Could not start a worker thread"
+                    );
+                }
+                Err(error)
+            }
         }
-        false
     }
 
-    /// Takes jobs until none comes for `idle_for`. A job's panic ends only that job.
-    fn work(&self) {
+    /// Takes jobs until the pool closes with none waiting, or until `leave` lets the thread go; it
+    /// never leaves a job waiting. Without `rest` the thread stays until the pool closes; with it,
+    /// `leave` is asked whenever the thread wakes without a job, told whether `rest` has passed
+    /// since the last one. The thread counts among the pool's threads and idle ones until it
+    /// returns. A job's panic ends only that job.
+    fn serve_jobs(
+        &self,
+        local: &mut W::Local,
+        rest: Option<Duration>,
+        leave: impl Fn(bool) -> bool,
+    ) {
         let mut state = self.lock();
         loop {
-            let leave_at = Instant::now() + self.idle_for;
+            let mut leave_at = rest.map(|rest| Instant::now() + rest);
             let job = loop {
                 if let Some(job) = state.jobs.pop_front() {
                     break Some(job);
                 }
-                let left = leave_at.saturating_duration_since(Instant::now());
-                if left.is_zero() {
+                if state.closed {
                     break None;
+                }
+                let Some(at) = leave_at else {
+                    state = self
+                        .ready
+                        .wait(state)
+                        .unwrap_or_else(PoisonError::into_inner);
+                    continue;
+                };
+                let left = at.saturating_duration_since(Instant::now());
+                if leave(left.is_zero()) {
+                    break None;
+                }
+                if left.is_zero() {
+                    leave_at = rest.map(|rest| Instant::now() + rest);
+                    continue;
                 }
                 state = self
                     .ready
@@ -144,152 +342,24 @@ impl Pool {
                     .0;
             };
             state.idle -= 1;
-            let Some(job) = job else {
+            let Some((job, bytes)) = job else {
+                state.threads -= 1;
+                drop(state);
+                self.left.notify_all();
                 return;
             };
+            state.bytes -= bytes;
             drop(state);
-            let _ = crate::isolation::catch_request(job);
+            let _ = crate::isolation::catch_request(|| self.work.run(local, job));
             state = self.lock();
             state.idle += 1;
         }
     }
 
-    fn lock(&self) -> MutexGuard<'_, State> {
+    fn lock(&self) -> MutexGuard<'_, State<W::Job>> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use std::sync::atomic::AtomicUsize;
-    use std::sync::Arc;
-
-    use super::*;
-
-    /// Pools here take their places from their own `Places`, so they share none with other tests.
-    const PLACES: usize = 4;
-
-    /// True once `done` holds, false after five seconds.
-    fn eventually(done: impl Fn() -> bool) -> bool {
-        let give_up = Instant::now() + Duration::from_secs(5);
-        while !done() {
-            if Instant::now() >= give_up {
-                return false;
-            }
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        true
-    }
-
-    /// Holds the jobs that wait on it until it opens.
-    #[derive(Default)]
-    struct Gate {
-        open: Mutex<bool>,
-        opened: Condvar,
-    }
-
-    impl Gate {
-        fn wait(&self) {
-            let open = self.open.lock().unwrap();
-            let _ = self
-                .opened
-                .wait_timeout_while(open, Duration::from_secs(5), |open| !*open);
-        }
-
-        fn open(&self) {
-            *self.open.lock().unwrap() = true;
-            self.opened.notify_all();
-        }
-    }
-
-    static BUSY_PLACES: Places = Places::new();
-    static BUSY: Pool = Pool::taking("test-busy", IDLE, || {
-        BUSY_PLACES
-            .take(PLACES)
-            .map(|place| Extra { _place: place })
-    });
-
-    #[test]
-    /// Queued behind a busy thread, a job could start after whoever waits on it stopped waiting.
-    fn a_job_finding_every_thread_busy_gets_a_new_one_or_goes_back() {
-        let gate = Arc::new(Gate::default());
-        let running = Arc::new(AtomicUsize::new(0));
-        for _ in 0..PLACES {
-            let (gate, running) = (gate.clone(), running.clone());
-            let ran = BUSY.try_run(move || {
-                running.fetch_add(1, Ordering::SeqCst);
-                gate.wait();
-            });
-            assert!(ran.is_ok(), "빈 자리가 있는데 작업을 돌려줬습니다");
-        }
-        let at_once = eventually(|| running.load(Ordering::SeqCst) == PLACES);
-        let handed_back = BUSY.try_run(|| {}).is_err();
-        let queued = BUSY.lock().jobs.len();
-        gate.open();
-        assert!(at_once, "기다리는 작업마다 스레드가 하나씩 붙지 않았습니다");
-        assert!(handed_back, "쉬는 스레드도 자리도 없는데 작업을 받았습니다");
-        assert_eq!(queued, 0, "받지 않은 작업이 대기열에 남았습니다");
-    }
-
-    static RESTING_PLACES: Places = Places::new();
-    static RESTING: Pool = Pool::taking("test-resting", Duration::from_millis(20), || {
-        RESTING_PLACES
-            .take(PLACES)
-            .map(|place| Extra { _place: place })
-    });
-
-    #[test]
-    fn threads_leave_after_idling_and_start_again_for_new_work() {
-        let done = Arc::new(AtomicUsize::new(0));
-        for _ in 0..PLACES {
-            let done = done.clone();
-            let ran = RESTING.try_run(move || {
-                done.fetch_add(1, Ordering::SeqCst);
-            });
-            assert!(ran.is_ok());
-        }
-        assert!(eventually(|| done.load(Ordering::SeqCst) == PLACES));
-        let every_place_back = || {
-            let held: Vec<_> = std::iter::from_fn(|| RESTING_PLACES.take(PLACES)).collect();
-            held.len() == PLACES
-        };
-        assert!(
-            eventually(every_place_back),
-            "쉬는 스레드가 떠나지 않았습니다"
-        );
-
-        let again = done.clone();
-        assert!(RESTING
-            .try_run(move || {
-                again.fetch_add(1, Ordering::SeqCst);
-            })
-            .is_ok());
-        assert!(eventually(|| done.load(Ordering::SeqCst) == PLACES + 1));
-    }
-
-    static LONE_PLACE: Places = Places::new();
-    static LONE: Pool = Pool::taking("test-lone", IDLE, || {
-        LONE_PLACE.take(1).map(|place| Extra { _place: place })
-    });
-
-    #[test]
-    fn a_job_that_panics_ends_only_itself() {
-        let ran_on = Arc::new(Mutex::new(Vec::new()));
-        let record = ran_on.clone();
-        let ran = LONE.try_run(move || {
-            record.lock().unwrap().push(std::thread::current().id());
-            panic!("시험용 패닉");
-        });
-        assert!(ran.is_ok());
-        assert!(eventually(|| {
-            LONE.lock().idle == 1 && ran_on.lock().unwrap().len() == 1
-        }));
-
-        let record = ran_on.clone();
-        let ran = LONE.try_run(move || record.lock().unwrap().push(std::thread::current().id()));
-        assert!(ran.is_ok());
-        assert!(eventually(|| ran_on.lock().unwrap().len() == 2));
-        let ran_on = ran_on.lock().unwrap();
-        assert_eq!(ran_on[0], ran_on[1], "패닉한 작업이 스레드를 끝냈습니다");
-    }
-}
+mod tests;

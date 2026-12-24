@@ -679,7 +679,7 @@ impl Workers {
         let mut panicked = joined_with_panic(self.udp.drain(..).chain(self.acceptors.drain(..)));
         // Only the readers hold queries, so with them gone no queue starts another spare.
         for queue in self.queues.drain(..) {
-            panicked += queue.close();
+            panicked += queue.close(None);
         }
         panicked
     }

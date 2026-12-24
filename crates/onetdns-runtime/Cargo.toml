@@ -12,5 +12,8 @@ onetdns-core.workspace = true
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
 
+[dev-dependencies]
+onetdns-core = { workspace = true, features = ["test-workers"] }
+
 [lints]
 workspace = true

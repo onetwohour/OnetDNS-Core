@@ -22,6 +22,8 @@ fuzz = []
 test-sockets = []
 # 시험이 어떻게 끝나든 지워지는 임시 디렉터리(test_scratch)를 외부 크레이트 테스트에 노출한다.
 test-scratch = []
+# 스레드를 따로 띄우지 않는 작업 풀(workers::Pool::without_extras)을 외부 크레이트 테스트에 노출한다.
+test-workers = []
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }

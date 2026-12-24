@@ -457,6 +457,25 @@ fn parallel_picks_fastest() {
 }
 
 #[test]
+/// A reload drops the forwarder it replaced, and its parallel threads must not outlive it idle.
+fn a_dropped_forwarder_closes_its_parallel_threads() {
+    let fwd = Forwarder::new(
+        vec![mock_udp(Ipv4Addr::new(1, 1, 1, 1))],
+        Duration::from_secs(3),
+    )
+    .with_strategy(Strategy::Parallel);
+    let parallel = Arc::clone(&fwd.parallel);
+    drop(fwd);
+    assert!(
+        matches!(
+            parallel.submit(Box::new(|| {})),
+            Err(onetdns_core::workers::Refused::Full(_))
+        ),
+        "버린 forwarder 의 풀이 닫히지 않았습니다"
+    );
+}
+
+#[test]
 /// Looking only at speed, the error would win.
 fn parallel_prefers_final_over_fast_servfail() {
     let failing = mock_udp_empty(ResponseCode::ServFail.0, Duration::ZERO);

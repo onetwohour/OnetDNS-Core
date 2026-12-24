@@ -1,12 +1,12 @@
 use std::convert::Infallible;
 use std::net::{SocketAddr, UdpSocket};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
 use std::time::Duration;
 
 use onetdns_core::udp::{shared_read_timeout, wake_readers};
-use onetdns_core::workers::Pool;
+use onetdns_core::workers::{Pool, Refused, Work};
 use zeroize::Zeroizing;
 
 use crate::relay::{self, Relay};
@@ -77,6 +77,11 @@ struct Query {
 }
 
 impl Query {
+    /// The memory it holds while it waits for a spare.
+    fn bytes(&self) -> usize {
+        std::mem::size_of::<Self>() + self.message.capacity()
+    }
+
     /// None when the answer is over the budget.
     fn seal(&self, answer: &[u8]) -> Option<Vec<u8>> {
         if answer.len() > self.budget {
@@ -185,8 +190,41 @@ fn reply(socket: &UdpSocket, query: &Query, answer: &[u8]) {
     }
 }
 
-/// Threads that resolve what waits on upstreams, so the readers go on reading.
-static SPARES: Pool = Pool::new("dnscrypt-spare");
+static DROPPED: AtomicU64 = AtomicU64::new(0);
+
+/// UDP queries dropped because every spare of their reader was busy and its queue was full.
+pub fn dropped() -> u64 {
+    DROPPED.load(Ordering::Relaxed)
+}
+
+/// What the spares of one reader do: resolve what waits on upstreams, so the reader goes on
+/// reading, and answer through the socket.
+struct Spares<H> {
+    socket: Arc<Socket>,
+    handler: Arc<H>,
+}
+
+impl<H: Handler> Spares<H> {
+    fn resolve(&self, query: &Query) {
+        if let Some(answer) = self
+            .handler
+            .resolve(&query.message, query.src, query.budget)
+        {
+            reply(&self.socket.udp, query, &answer);
+        }
+    }
+}
+
+impl<H: Handler + Send + Sync + 'static> Work for Spares<H> {
+    type Job = Query;
+    type Local = ();
+
+    fn local(&self) {}
+
+    fn run(&self, (): &mut (), query: Query) {
+        self.resolve(&query);
+    }
+}
 
 /// The listener socket, shared by the readers and the spares answering for them. Dropping the last
 /// holder closes the socket and then `_closed`, which `serve` waits on.
@@ -199,9 +237,11 @@ struct Socket {
 const SHUTDOWN_POLL: Duration = Duration::from_millis(500);
 
 /// `workers` threads read the socket. A reader answers what needs no upstream itself and hands the
-/// rest to a spare, so a query waiting on its upstreams does not leave the socket unread; it
-/// resolves one itself only when no spare is free. Each packet runs inside a fault isolation
-/// boundary, so a panic from a crafted packet cannot kill a thread.
+/// rest to its spares, so a query waiting on its upstreams does not leave the socket unread. While
+/// every spare is busy the query waits in the reader's share of the receive buffer, and a full
+/// share drops it as a full buffer would; the reader resolves a query itself only when it has no
+/// spare at all. Each packet runs inside a fault isolation boundary, so a panic from a crafted
+/// packet cannot kill a thread.
 ///
 /// Returns once every query read has been answered. Every reader must end on shutdown, or the
 /// socket stays bound after a reload: on Unix they see the signal through the socket's receive
@@ -219,18 +259,25 @@ pub fn serve<H: Handler + Send + Sync + 'static>(
         onetdns_core::error!(event = "dnscrypt.read_timeout_failed", %error, "Could not set a receive timeout; the DNSCrypt workers will not exit on reload and will keep the port bound");
     }
     let addr = socket.local_addr();
+    let share = onetdns_core::udp::receive_buffer(&socket)? / workers.max(1);
     let (closed, all_closed) = std::sync::mpsc::channel();
     let socket = Arc::new(Socket {
         udp: socket,
         _closed: closed,
     });
+    let spares: Vec<_> = (0..workers.max(1))
+        .map(|_| {
+            let (socket, handler) = (socket.clone(), handler.clone());
+            Pool::new("dnscrypt-spare", Spares { socket, handler }, share)
+        })
+        .collect();
     let served = std::thread::scope(|scope| {
         let mut readers = Vec::new();
-        for index in 0..workers.max(1) {
+        for (index, spares) in spares.iter().enumerate() {
             let spawned = std::thread::Builder::new()
                 .name(format!("dnscrypt-worker-{index}"))
                 .spawn_scoped(scope, || {
-                    read_and_answer(&socket, &provider, &handler, relay.as_ref(), shutdown)
+                    read_and_answer(spares, &provider, relay.as_ref(), shutdown)
                 });
             match spawned {
                 Ok(reader) => readers.push(reader),
@@ -257,19 +304,29 @@ pub fn serve<H: Handler + Send + Sync + 'static>(
         }
         Ok(())
     });
+    // With the readers gone no query is handed over; the spares answer what they hold.
+    let panicked: usize = spares.iter().map(|spares| spares.close(None)).sum();
+    if panicked > 0 {
+        onetdns_core::error!(
+            event = "dnscrypt.spare_panicked",
+            spares = panicked,
+            "A DNSCrypt spare thread exited outside a request boundary"
+        );
+    }
+    drop(spares);
     drop(socket);
-    // Nothing is ever sent; this returns once the spares answering what the readers read let go.
+    // Nothing is ever sent; this returns once a relayed answer being sent lets the socket go too.
     let _ = all_closed.recv();
     served
 }
 
 fn read_and_answer<H: Handler + Send + Sync + 'static>(
-    socket: &Arc<Socket>,
+    spares: &Arc<Pool<Spares<H>>>,
     provider: &Provider,
-    handler: &Arc<H>,
     relay: Option<&Arc<Relay>>,
     shutdown: &AtomicBool,
 ) {
+    let Spares { socket, handler } = spares.work();
     let mut buf = vec![0u8; relay::MAX_ANONYMIZED];
     // Checked before receiving, not after: a query read during a handoff must still be answered.
     while !shutdown.load(Ordering::Relaxed) {
@@ -305,7 +362,7 @@ fn read_and_answer<H: Handler + Send + Sync + 'static>(
                 return;
             }
             match open(provider, packet, src, true, handler.as_ref()) {
-                Some(Packet::Query(query)) => answer_or_hand_off(socket, handler, query),
+                Some(Packet::Query(query)) => answer_or_hand_off(spares, query),
                 Some(Packet::Certificate(answer)) => send(&socket.udp, &answer, src),
                 None => {}
             }
@@ -315,25 +372,21 @@ fn read_and_answer<H: Handler + Send + Sync + 'static>(
 
 /// Answers on this thread what needs no upstream and leaves the rest to a spare.
 fn answer_or_hand_off<H: Handler + Send + Sync + 'static>(
-    socket: &Arc<Socket>,
-    handler: &Arc<H>,
+    spares: &Arc<Pool<Spares<H>>>,
     query: Query,
 ) {
-    match handler.local(&query.message, query.src, query.budget) {
-        Local::Answer(answer) => reply(&socket.udp, &query, &answer),
+    let work = spares.work();
+    match work.handler.local(&query.message, query.src, query.budget) {
+        Local::Answer(answer) => reply(&work.socket.udp, &query, &answer),
         Local::Drop => {}
-        Local::Resolve => {
-            let (socket, handler) = (Arc::clone(socket), Arc::clone(handler));
-            let resolve = move || {
-                if let Some(answer) = handler.resolve(&query.message, query.src, query.budget) {
-                    reply(&socket.udp, &query, &answer);
-                }
-            };
-            // With no spare free the socket waits here, as it does behind a busy Do53 reader.
-            if let Err(resolve) = SPARES.try_run(resolve) {
-                resolve();
+        Local::Resolve => match spares.submit_with(query.bytes(), || query) {
+            Ok(()) => {}
+            Err(Refused::Full(_)) => {
+                DROPPED.fetch_add(1, Ordering::Relaxed);
             }
-        }
+            // With no spare at all the socket waits here, as it does behind a busy Do53 reader.
+            Err(Refused::Unserved(query)) => work.resolve(&query()),
+        },
     }
 }
 
@@ -409,6 +462,88 @@ pub(crate) mod tests {
         let mut answer = query.to_vec();
         answer[2] |= 0x80;
         Some(answer)
+    }
+
+    /// True once `done` holds, false after five seconds.
+    fn eventually(done: impl Fn() -> bool) -> bool {
+        let give_up = std::time::Instant::now() + Duration::from_secs(5);
+        while !done() {
+            if std::time::Instant::now() >= give_up {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        true
+    }
+
+    #[test]
+    /// A reader whose spares are all busy keeps what fits in its share of the receive buffer and
+    /// drops the rest, as a full buffer would; with no spare at all it resolves the query itself.
+    fn a_reader_drops_what_its_busy_spares_have_no_room_for() {
+        let client = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
+        let (closed, _all_closed) = mpsc::channel();
+        let socket = Arc::new(Socket {
+            udp: onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap(),
+            _closed: closed,
+        });
+        let held = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let entered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let handler = Arc::new(Answering::new({
+            let (held, entered) = (held.clone(), entered.clone());
+            move |query: &[u8]| {
+                entered.fetch_add(1, Ordering::SeqCst);
+                let (hold, released) = &*held;
+                let hold = hold.lock().unwrap();
+                let _ = released.wait_timeout_while(hold, Duration::from_secs(5), |hold| *hold);
+                echo(query)
+            }
+        }));
+        let query = || Query {
+            message: QUERY.to_vec(),
+            src: client.local_addr().unwrap(),
+            budget: 256,
+            key: Zeroizing::new([7; 32]),
+            nonce: [0; CLIENT_NONCE_LEN],
+        };
+        let room = query().bytes();
+        let spares = Pool::without_extras("test-spares", Spares { socket, handler }, room);
+
+        answer_or_hand_off(&spares, query());
+        assert_eq!(
+            entered.load(Ordering::SeqCst),
+            1,
+            "예비 워커가 하나도 없는데 리더가 직접 풀지 않았습니다"
+        );
+
+        *held.0.lock().unwrap() = true;
+        let stay = Arc::new(AtomicBool::new(true));
+        let lent = std::thread::spawn({
+            let (spares, stay) = (spares.clone(), stay.clone());
+            move || {
+                spares.serve(&mut (), Duration::from_millis(5), || {
+                    stay.load(Ordering::SeqCst)
+                })
+            }
+        });
+        while let Err(Refused::Unserved(_)) = spares.submit_with(room, query) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(eventually(|| entered.load(Ordering::SeqCst) == 2));
+        let before = dropped();
+        answer_or_hand_off(&spares, query());
+        answer_or_hand_off(&spares, query());
+        assert!(dropped() > before, "넘치는 질의를 세지 않았습니다");
+
+        stay.store(false, Ordering::SeqCst);
+        *held.0.lock().unwrap() = false;
+        held.1.notify_all();
+        lent.join().unwrap();
+        assert_eq!(
+            entered.load(Ordering::SeqCst),
+            3,
+            "자리에 든 질의만 풀어야 합니다"
+        );
+        assert_eq!(spares.close(None), 0);
     }
 
     fn ask_for_cert(allow: bool, drop: bool) -> bool {

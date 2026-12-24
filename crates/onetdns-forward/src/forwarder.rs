@@ -8,7 +8,7 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use onetdns_core::workers::Pool;
+use onetdns_core::workers::{Closures, Pool};
 use onetdns_proto::{Message, RecordType};
 use onetdns_tls::TrustStore;
 
@@ -20,9 +20,6 @@ use crate::udp::UPSTREAM_UDP_PAYLOAD;
 use crate::upstream::{exchange_one, Endpoint, Transport, Upstream};
 use crate::{next_id, ForwardError};
 pub(crate) use walk::Walk;
-
-/// Threads the Parallel strategy asks upstreams on.
-static PARALLEL: Pool = Pool::new("onetdns-forward-parallel");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Strategy {
@@ -49,6 +46,8 @@ pub struct Forwarder {
     rr: AtomicUsize,
     /// Upstreams tried at once under Parallel.
     parallel_limit: usize,
+    /// Threads the Parallel strategy asks upstreams on.
+    parallel: Arc<Pool<Closures>>,
     /// None uses the system store.
     trust: Option<Arc<TrustStore>>,
     stats: Arc<Vec<UpstreamStat>>,
@@ -57,6 +56,14 @@ pub struct Forwarder {
     reactor: bool,
     /// Some upstream is asked over QUIC.
     quic: bool,
+}
+
+impl Drop for Forwarder {
+    /// The parallel threads leave with the forwarder rather than after `workers::IDLE`, so the
+    /// one a reload replaced does not keep their places; a thread still asking finishes alone.
+    fn drop(&mut self) {
+        self.parallel.close(Some(Instant::now()));
+    }
 }
 
 impl Forwarder {
@@ -91,6 +98,7 @@ impl Forwarder {
             strategy: Strategy::Sequential,
             rr: AtomicUsize::new(0),
             parallel_limit: 0,
+            parallel: Pool::new("onetdns-forward-parallel", Closures, 0),
             trust: None,
             stats,
         }
@@ -227,7 +235,7 @@ impl Forwarder {
         walk.settle(self, upstream, started.elapsed(), result, request)
     }
 
-    /// Asks a batch at a time on `PARALLEL` threads; this thread asks the upstreams none is free
+    /// Asks a batch at a time on `parallel` threads; this thread asks the upstreams none is free
     /// for. An upstream left unasked when the batch runs out of time is not held against it.
     /// A final answer ends the walk even when it arrives after a faster one that was not final: a
     /// fast "don't know" must not become the answer.
@@ -258,7 +266,7 @@ impl Forwarder {
                 let job_request = shared_request.clone();
                 let job_trust = trust.clone();
                 let tx = tx.clone();
-                let ran = PARALLEL.try_run(move || {
+                let ran = self.parallel.submit(Box::new(move || {
                     let remaining = batch_deadline.saturating_duration_since(Instant::now());
                     if remaining.is_zero() {
                         return;
@@ -273,7 +281,7 @@ impl Forwarder {
                         &job_trust,
                     );
                     let _ = tx.send((index, started.elapsed(), result));
-                });
+                }));
                 match ran {
                     Ok(()) => submitted += 1,
                     Err(_) => unsent.push(index),

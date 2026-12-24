@@ -1,10 +1,10 @@
 //! RFC 8767 serve-stale: answers with expired responses when the backend fails.
 
 use std::collections::HashSet;
-use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
-use onetdns_core::workers::Pool;
+use onetdns_core::workers::{Closures, Pool};
 use onetdns_core::{BoundedMap, MutexExt, Sharded, Uptime};
 use onetdns_proto::{ede_code, Edns, Message, Record, RecordType, ResponseCode};
 
@@ -34,34 +34,18 @@ impl StaleEntry {
 /// Keyed like the response cache below it.
 type StaleKey = FlightKey;
 type StaleStore = Arc<Sharded<BoundedMap<StaleKey, StaleEntry>>>;
-/// Running refresh count, and the condvar waiting for it to reach 0.
-type StaleJobs = Arc<(Mutex<usize>, Condvar)>;
 
-/// A refresh resolves what the query that started it would have, so its thread comes out of the
-/// budget the query's would.
-static REFRESHES: Pool = Pool::new("onetdns-stale-refresh");
-
-/// Clears the in-flight mark and wakes waiters when a refresh ends.
+/// Clears the in-flight mark when a refresh ends.
 struct StaleRefreshGuard {
     inflight: Arc<Mutex<HashSet<StaleKey>>>,
     key: StaleKey,
-    jobs: StaleJobs,
 }
 
 impl Drop for StaleRefreshGuard {
     /// A mark left behind would keep that name from ever refreshing again.
     fn drop(&mut self) {
         self.inflight.lock_recover().remove(&self.key);
-        let (count, wake) = &*self.jobs;
-        let mut count = count.lock_recover();
-        *count = count.saturating_sub(1);
-        wake.notify_all();
     }
-}
-
-/// False when no thread is free for the refresh; the job is dropped then.
-fn submit_stale_refresh(job: impl FnOnce() + Send + 'static) -> bool {
-    REFRESHES.try_run(job).is_ok()
 }
 
 /// The stale answer goes out unrefreshed until a later query finds a thread free. Runs per query,
@@ -113,7 +97,9 @@ pub struct ServeStaleLayer {
     stop: Arc<std::sync::atomic::AtomicBool>,
     /// Set while the whole server shuts down.
     shutdown: Arc<std::sync::atomic::AtomicBool>,
-    jobs: StaleJobs,
+    /// A refresh resolves what the query that started it would have, so its thread comes out of
+    /// the budget the query's would.
+    refreshes: Arc<Pool<Closures>>,
 }
 
 impl ServeStaleLayer {
@@ -146,8 +132,13 @@ impl ServeStaleLayer {
             inflight: Arc::new(Mutex::new(HashSet::new())),
             stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             shutdown: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            jobs: Arc::new((Mutex::new(0), Condvar::new())),
+            refreshes: Pool::new("onetdns-stale-refresh", Closures, 0),
         }
+    }
+
+    /// False when no thread is free for the refresh; the job is dropped then.
+    fn submit_refresh(&self, job: impl FnOnce() + Send + 'static) -> bool {
+        self.refreshes.submit(Box::new(job)).is_ok()
     }
 
     /// So refreshes do not hold up shutdown.
@@ -361,14 +352,7 @@ impl ServeStaleLayer {
         {
             return false;
         }
-        let mut inflight = self.inflight.lock_recover();
-        if !inflight.insert(key.clone()) {
-            return false;
-        }
-        let (count, _) = &*self.jobs;
-        let mut count = count.lock_recover();
-        *count = count.saturating_add(1);
-        true
+        self.inflight.lock_recover().insert(key.clone())
     }
 
     fn spawn_refresh(&self, request: Message, key: StaleKey) {
@@ -378,7 +362,6 @@ impl ServeStaleLayer {
         let inner = self.inner.clone();
         let store = self.store.clone();
         let inflight = self.inflight.clone();
-        let jobs = self.jobs.clone();
         let stop = self.stop.clone();
         let shutdown = self.shutdown.clone();
         let max_stale = self.max_stale;
@@ -387,9 +370,8 @@ impl ServeStaleLayer {
         let guard = StaleRefreshGuard {
             inflight,
             key: key.clone(),
-            jobs,
         };
-        let submitted = submit_stale_refresh(move || {
+        let submitted = self.submit_refresh(move || {
             let _guard = guard;
             if stop.load(std::sync::atomic::Ordering::Relaxed)
                 || shutdown.load(std::sync::atomic::Ordering::Relaxed)
@@ -432,7 +414,6 @@ impl ServeStaleLayer {
         let request_owned = request.clone();
         let store = self.store.clone();
         let inflight = self.inflight.clone();
-        let jobs = self.jobs.clone();
         let stop = self.stop.clone();
         let shutdown = self.shutdown.clone();
         let key_owned = key.clone();
@@ -442,9 +423,8 @@ impl ServeStaleLayer {
         let guard = StaleRefreshGuard {
             inflight,
             key: key_owned.clone(),
-            jobs,
         };
-        if !submit_stale_refresh(move || {
+        if !self.submit_refresh(move || {
             let _guard = guard;
             if stop.load(std::sync::atomic::Ordering::Relaxed)
                 || shutdown.load(std::sync::atomic::Ordering::Relaxed)
@@ -489,14 +469,11 @@ fn failed(outcome: &ResolveOutcome) -> bool {
 }
 
 impl Drop for ServeStaleLayer {
-    /// Waits for running refreshes; otherwise a refresh would touch what is already gone.
+    /// Waits for running refreshes; otherwise a refresh would touch what is already gone. The
+    /// refresh threads leave with the layer, so their places come back at once.
     fn drop(&mut self) {
         self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        let (count, wake) = &*self.jobs;
-        let mut count = count.lock_recover();
-        while *count != 0 {
-            count = wake.wait(count).unwrap_or_else(|error| error.into_inner());
-        }
+        self.refreshes.close(None);
     }
 }
 

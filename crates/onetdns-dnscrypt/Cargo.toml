@@ -15,5 +15,8 @@ hkdf.workspace = true
 sha2.workspace = true
 zeroize.workspace = true
 
+[dev-dependencies]
+onetdns-core = { workspace = true, features = ["test-workers"] }
+
 [lints]
 workspace = true
