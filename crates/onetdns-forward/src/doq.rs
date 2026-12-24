@@ -131,8 +131,8 @@ fn connect(
 }
 
 impl DoqConn {
-    pub(crate) fn take_new_sessions(&mut self) -> Vec<onetdns_tls::TlsSession> {
-        self.client.conn_mut().take_new_sessions()
+    pub(crate) fn take_new_session(&mut self) -> Option<onetdns_tls::TlsSession> {
+        self.client.conn_mut().take_new_session()
     }
 
     /// `created` is when `conn` was made, its clock's zero. `checks_revocation` is whether the

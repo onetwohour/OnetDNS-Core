@@ -72,20 +72,16 @@ pub(crate) fn harvest_sessions(
     alpn: &[u8],
     scope: TlsCacheScope,
 ) {
-    let new = conn.take_new_sessions();
-    if new.is_empty() {
+    let Some(session) = conn.take_new_session() else {
         return;
-    }
+    };
     if let Ok(mut guard) = SESSIONS.lock() {
-        let map = guard.get_or_insert_with(HashMap::new);
-        if let Some(last) = new.into_iter().last() {
-            cache_session(
-                map,
-                (addr, server_name.to_string(), alpn.to_vec(), scope),
-                last,
-                onetdns_core::unix_now_ms(),
-            );
-        }
+        cache_session(
+            guard.get_or_insert_with(HashMap::new),
+            (addr, server_name.to_string(), alpn.to_vec(), scope),
+            session,
+            onetdns_core::unix_now_ms(),
+        );
     }
 }
 

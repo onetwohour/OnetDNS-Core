@@ -7,9 +7,7 @@ use super::io::{
     PlainHsReader, RecordLayer,
 };
 use super::resume::{encode_client_hello, fresh_client_session};
-use super::{
-    ClientResumption, ReadWrite, Tls13Traffic, TlsConnection, DOWNGRADE_TLS11, DOWNGRADE_TLS12,
-};
+use super::{ReadWrite, Tls13Traffic, TlsConnection, DOWNGRADE_TLS11, DOWNGRADE_TLS12};
 use crate::aead::{aead_for_suite, Aead, RecordCrypto};
 use crate::cert::{
     certificate_message, certificate_verify_content, certificate_verify_message, CertificateMsg,
@@ -27,7 +25,7 @@ use crate::negotiate::{
     client_key_shares, client_shared_secret, new_key_exchange, server_resumes,
     CLIENT_SIGNATURE_SCHEMES, TLS13_SUITES,
 };
-use crate::session::TlsSession;
+use crate::session::{ClientResumption, TlsSession};
 use crate::sys::{now_epoch, random_32};
 use crate::tls12::{self, Tls12RecordCrypto};
 use crate::wire::Reader;
@@ -563,13 +561,12 @@ impl<'c> Tls13Client<'c> {
                 write_updates: 0,
             }),
             resumed: self.resumed,
-            resumption: Some(ClientResumption {
-                server_name: self.cfg.server_name.clone(),
+            resumption: Some(ClientResumption::new(
+                self.cfg.server_name.clone(),
                 hash,
-                suite: self.suite,
+                self.suite,
                 master,
-            }),
-            ticket: None,
+            )),
             failed: None,
             answered_key_update: false,
         }
@@ -764,7 +761,6 @@ pub(super) fn client_handshake_tls12(
         traffic: None,
         resumed: false,
         resumption: None,
-        ticket: None,
         failed: None,
         answered_key_update: false,
     })

@@ -450,7 +450,6 @@ impl<'c> Tls13Server<'c> {
             }),
             resumed: self.resumed,
             resumption: None,
-            ticket: None,
             failed: None,
             answered_key_update: false,
         })
@@ -580,7 +579,6 @@ fn server_handshake_tls12(
         traffic: None,
         resumed: false,
         resumption: None,
-        ticket: None,
         failed: None,
         answered_key_update: false,
     })

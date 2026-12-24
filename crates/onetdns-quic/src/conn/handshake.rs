@@ -435,12 +435,9 @@ impl Connection {
         }
     }
 
-    /// For resuming the next connection.
-    pub fn take_new_sessions(&mut self) -> Vec<onetdns_tls::TlsSession> {
-        self.tls_client
-            .as_mut()
-            .map(|e| e.take_sessions())
-            .unwrap_or_default()
+    /// For resuming the next connection: the session from the newest ticket since the last call.
+    pub fn take_new_session(&mut self) -> Option<onetdns_tls::TlsSession> {
+        self.tls_client.as_mut()?.take_session()
     }
 
     /// Empty on a server-side connection.

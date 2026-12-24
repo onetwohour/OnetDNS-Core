@@ -266,11 +266,12 @@ fn quic_engine_psk_resumption_and_zero_rtt() {
     for (lvl, d) in post {
         client.provide(lvl, &d).unwrap();
     }
-    let sessions = client.take_sessions();
-    assert_eq!(sessions.len(), 1, "세션 1개 보관");
-    let session = sessions.into_iter().next().unwrap();
+    let session = client
+        .take_session()
+        .expect("티켓으로 세션을 만들지 않았습니다");
     assert_eq!(session.max_early_data, 0xffff_ffff);
     assert_eq!(session.alpn.as_deref(), Some(b"doq".as_slice()));
+    assert_eq!(session.server_transport_params, b"stp");
 
     let mut server2 = ServerHandshake::new(Arc::new(make()), b"stp".to_vec());
     let client_cfg2 = ClientConfig {
@@ -306,6 +307,50 @@ fn quic_engine_psk_resumption_and_zero_rtt() {
 }
 
 #[test]
+/// A server may send tickets for as long as the connection lasts; the client keeps only the newest.
+fn quic_engine_client_keeps_only_the_newest_ticket() {
+    let mut server = ServerHandshake::new(
+        Arc::new(
+            make_server_cfg(vec![b"doq".to_vec()])
+                .with_resumption(crate::config::ServerResumption::secure_default()),
+        ),
+        b"stp".to_vec(),
+    );
+    let mut client = ClientHandshake::new(
+        ClientConfig {
+            verify_name: true,
+            alpn: vec![b"doq".to_vec()],
+            ..insecure_test_client("localhost")
+        },
+        b"ctp".to_vec(),
+    )
+    .unwrap();
+    run_handshake(&mut server, &mut client);
+    for id in 1..=3 {
+        let ticket = crate::msg::NewSessionTicket {
+            lifetime_secs: 60,
+            age_add: 7,
+            nonce: vec![id],
+            ticket: vec![id],
+            extensions: vec![],
+        };
+        let message = HandshakeMsg::new(HandshakeType::NewSessionTicket, ticket.encode());
+        client
+            .provide(Level::Application, &message.encode())
+            .unwrap();
+    }
+    let session = client
+        .take_session()
+        .expect("티켓으로 세션을 만들지 않았습니다");
+    assert_eq!(
+        session.ticket,
+        [3],
+        "새 티켓이 앞 티켓을 대신하지 않았습니다"
+    );
+    assert!(client.take_session().is_none(), "꺼낸 세션이 남아 있습니다");
+}
+
+#[test]
 /// A client whose clock puts the ticket a minute older than the server does still resumes.
 fn quic_engine_resumes_whatever_age_the_client_reports() {
     use crate::config::ServerResumption;
@@ -325,7 +370,7 @@ fn quic_engine_resumes_whatever_age_the_client_reports() {
     for (level, data) in tickets {
         client.provide(level, &data).unwrap();
     }
-    let mut session = client.take_sessions().pop().unwrap();
+    let mut session = client.take_session().unwrap();
     session.obtained_at_ms -= 60_000;
 
     let mut server = ServerHandshake::new(Arc::new(make()), b"stp".to_vec());
@@ -359,7 +404,7 @@ fn quic_engine_psk_resumption_survives_hello_retry_request() {
     for (level, data) in tickets {
         first_client.provide(level, &data).unwrap();
     }
-    let session = first_client.take_sessions().pop().unwrap();
+    let session = first_client.take_session().unwrap();
 
     let retry_flight = |session| {
         let mut server = ServerHandshake::new(Arc::new(make()), b"stp".to_vec());
@@ -441,7 +486,7 @@ fn quic_engine_unknown_ticket_falls_back_to_full() {
     for (lvl, d) in post {
         client.provide(lvl, &d).unwrap();
     }
-    let session = client.take_sessions().into_iter().next().unwrap();
+    let session = client.take_session().unwrap();
 
     let res_b = ServerResumption::secure_default();
     let mut server2 = ServerHandshake::new(

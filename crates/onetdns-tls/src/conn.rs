@@ -21,6 +21,7 @@ use crate::handshake::{HandshakeMsg, HandshakeReader, HandshakeType};
 use crate::keyschedule::{traffic_keys, traffic_update, Hash};
 use crate::msg::consts::*;
 use crate::record::{ContentType, TlsRecord, MAX_FRAGMENT};
+use crate::session::ClientResumption;
 use crate::x509::X509;
 use crate::TlsError;
 use io::{alert_error, iv12, read_record, tls13_alert_error, RecordLayer};
@@ -61,12 +62,8 @@ pub struct TlsConnection {
 
     resumed: bool,
 
-    /// Derives the PSK of the ticket taken.
+    /// On a client, the tickets the server sends.
     resumption: Option<ClientResumption>,
-
-    /// The newest ticket the server sent and when it came, until taken. A client resumes with one
-    /// session, so a newer ticket replaces the one before.
-    ticket: Option<(crate::msg::NewSessionTicket, u64)>,
 
     /// A requested KeyUpdate was answered since the last application data. RFC 8446 lets one answer
     /// cover every request that came while this side sent nothing.
@@ -92,21 +89,6 @@ impl Drop for Tls13Traffic {
         use zeroize::Zeroize;
         self.read_secret.zeroize();
         self.write_secret.zeroize();
-    }
-}
-
-struct ClientResumption {
-    server_name: String,
-    hash: Hash,
-    suite: u16,
-    /// Covers the handshake through the server Finished.
-    master: Vec<u8>,
-}
-
-impl Drop for ClientResumption {
-    fn drop(&mut self) {
-        use zeroize::Zeroize;
-        self.master.zeroize();
     }
 }
 
@@ -136,26 +118,9 @@ impl TlsConnection {
 
     /// The session from the newest ticket the server sent since the last call.
     pub fn take_session(&mut self) -> Option<crate::session::TlsSession> {
-        let (ticket, obtained_at_ms) = self.ticket.take()?;
-        let resumption = self.resumption.as_ref()?;
-        Some(crate::session::TlsSession {
-            server_name: resumption.server_name.clone(),
-            suite: resumption.suite,
-            psk: crate::keyschedule::resumption_psk(
-                resumption.hash,
-                &resumption.master,
-                &ticket.nonce,
-            ),
-            lifetime_secs: ticket
-                .lifetime_secs
-                .min(crate::session::MAX_TICKET_LIFETIME_SECS),
-            age_add: ticket.age_add,
-            max_early_data: ticket.max_early_data(),
-            ticket: ticket.ticket,
-            alpn: self.alpn.clone(),
-            server_transport_params: Vec::new(),
-            obtained_at_ms,
-        })
+        self.resumption
+            .as_mut()?
+            .take_session(self.alpn.as_deref(), &[])
     }
 
     fn update_read_key(&mut self) -> Result<(), TlsError> {
@@ -371,8 +336,8 @@ impl TlsConnection {
                     match msg.msg_type {
                         HandshakeType::NewSessionTicket => {
                             let ticket = crate::msg::NewSessionTicket::parse(&msg.body)?;
-                            if ticket.lifetime_secs > 0 && self.resumption.is_some() {
-                                self.ticket = Some((ticket, onetdns_core::unix_now_ms()));
+                            if let Some(resumption) = &mut self.resumption {
+                                resumption.receive(ticket);
                             }
                         }
                         HandshakeType::KeyUpdate => {

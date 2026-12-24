@@ -403,9 +403,9 @@ fn obtain_session(res: &onetdns_tls::ServerResumption) -> onetdns_tls::TlsSessio
     .unwrap();
     pump(&mut client, &mut server);
     assert!(client.is_handshake_complete() && server.is_handshake_complete());
-    let sessions = client.take_new_sessions();
-    assert!(!sessions.is_empty(), "NewSessionTicket로 세션을 받아야");
-    sessions.into_iter().next().unwrap()
+    client
+        .take_new_session()
+        .expect("NewSessionTicket로 세션을 받아야")
 }
 
 #[test]

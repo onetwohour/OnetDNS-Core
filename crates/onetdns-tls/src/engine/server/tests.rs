@@ -218,7 +218,7 @@ fn quic_engine_psk_forged_binder_rejected() {
     for (lvl, d) in post {
         client.provide(lvl, &d).unwrap();
     }
-    let mut session = client.take_sessions().into_iter().next().unwrap();
+    let mut session = client.take_session().unwrap();
 
     session.psk[0] ^= 0xFF;
     let mut server2 = ServerHandshake::new(Arc::new(make()), b"stp".to_vec());

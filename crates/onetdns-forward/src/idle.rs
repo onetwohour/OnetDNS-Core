@@ -86,7 +86,7 @@ struct IdlePool<K, C> {
 }
 
 /// As many as concurrent queries to one server need.
-const IDLE_PER_SERVER: usize = 2;
+pub(crate) const IDLE_PER_SERVER: usize = 2;
 
 /// Some servers acknowledge a second query on a connection and never answer it. Each query
 /// would then wait out the first-try deadline before asking on a new connection.

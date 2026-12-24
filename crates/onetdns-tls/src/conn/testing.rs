@@ -43,7 +43,6 @@ pub(super) fn test_tls13_connection() -> TlsConnection {
         }),
         resumed: false,
         resumption: None,
-        ticket: None,
         failed: None,
         answered_key_update: false,
     }

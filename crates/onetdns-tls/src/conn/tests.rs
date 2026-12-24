@@ -89,12 +89,12 @@ fn records_without_data_are_dropped_however_many_come() {
 /// A client keeps only the newest ticket, and derives a PSK only for the one taken.
 fn a_newer_ticket_replaces_the_one_before() {
     let mut conn = TlsConnection {
-        resumption: Some(ClientResumption {
-            server_name: "example.test".to_string(),
-            hash: Hash::Sha256,
-            suite: TLS_AES_128_GCM_SHA256,
-            master: vec![7; 32],
-        }),
+        resumption: Some(ClientResumption::new(
+            "example.test".to_string(),
+            Hash::Sha256,
+            TLS_AES_128_GCM_SHA256,
+            vec![7; 32],
+        )),
         ..test_tls13_connection()
     };
     let ticket = |id: u8| {
@@ -373,7 +373,6 @@ fn application_writes_are_fragmented_to_tls_plaintext_limits() {
         traffic: None,
         resumed: false,
         resumption: None,
-        ticket: None,
         failed: None,
         answered_key_update: false,
     };

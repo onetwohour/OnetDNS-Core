@@ -19,6 +19,7 @@ use crate::negotiate::{
     client_key_shares, client_shared_secret, new_key_exchange, server_resumes,
     CLIENT_SIGNATURE_SCHEMES, TLS13_SUITES,
 };
+use crate::session::ClientResumption;
 use crate::sys::{now_epoch, random_32};
 use crate::x509::X509;
 use crate::TlsError;
@@ -89,9 +90,8 @@ pub struct ClientHandshake {
 
     early_secret_out: Option<Secret>,
 
-    res_master: Vec<u8>,
-
-    new_sessions: Vec<crate::session::TlsSession>,
+    /// Set once the handshake completes, for the tickets the server sends.
+    resumption: Option<ClientResumption>,
 
     /// A second HelloRetryRequest would loop forever.
     hrr_done: bool,
@@ -108,7 +108,6 @@ impl Drop for ClientHandshake {
         use zeroize::Zeroize;
         self.client_hs_secret.zeroize();
         self.server_hs_secret.zeroize();
-        self.res_master.zeroize();
     }
 }
 
@@ -230,8 +229,7 @@ impl ClientHandshake {
             early_offered,
             early_accepted: false,
             early_secret_out,
-            res_master: Vec::new(),
-            new_sessions: Vec::new(),
+            resumption: None,
             hrr_done: false,
             out_handshake: Vec::new(),
             pending_secrets: Vec::new(),
@@ -588,7 +586,12 @@ impl ClientHandshake {
                 let cap = ks.client_application_traffic_secret(&th_after);
                 let sap = ks.server_application_traffic_secret(&th_after);
 
-                self.res_master = ks.resumption_master_secret(&th_client_fin);
+                self.resumption = Some(ClientResumption::new(
+                    self.cfg.server_name.clone(),
+                    self.hash,
+                    self.suite,
+                    ks.resumption_master_secret(&th_client_fin),
+                ));
                 self.pending_secrets.push(SecretPair {
                     level: Level::Application,
                     client: Secret {
@@ -611,26 +614,10 @@ impl ClientHandshake {
     fn on_post_handshake(&mut self, msg: &HandshakeMsg) -> Result<(), TlsError> {
         match msg.msg_type {
             HandshakeType::NewSessionTicket => {
-                let nst = crate::msg::NewSessionTicket::parse(&msg.body)?;
-                if self.res_master.is_empty() || nst.lifetime_secs == 0 {
-                    return Ok(());
+                let ticket = crate::msg::NewSessionTicket::parse(&msg.body)?;
+                if let Some(resumption) = &mut self.resumption {
+                    resumption.receive(ticket);
                 }
-                let psk =
-                    crate::keyschedule::resumption_psk(self.hash, &self.res_master, &nst.nonce);
-                self.new_sessions.push(crate::session::TlsSession {
-                    server_name: self.cfg.server_name.clone(),
-                    suite: self.suite,
-                    psk,
-                    ticket: nst.ticket.clone(),
-                    lifetime_secs: nst
-                        .lifetime_secs
-                        .min(crate::session::MAX_TICKET_LIFETIME_SECS),
-                    age_add: nst.age_add,
-                    max_early_data: nst.max_early_data(),
-                    alpn: self.alpn.clone(),
-                    server_transport_params: self.peer_tp.clone().unwrap_or_default(),
-                    obtained_at_ms: onetdns_core::unix_now_ms(),
-                });
                 Ok(())
             }
             _ => Err(TlsError::UnexpectedMessage),
@@ -664,8 +651,12 @@ impl ClientHandshake {
         self.early_accepted
     }
 
-    pub fn take_sessions(&mut self) -> Vec<crate::session::TlsSession> {
-        std::mem::take(&mut self.new_sessions)
+    /// The session from the newest ticket the server sent since the last call.
+    pub fn take_session(&mut self) -> Option<crate::session::TlsSession> {
+        self.resumption.as_mut()?.take_session(
+            self.alpn.as_deref(),
+            self.peer_tp.as_deref().unwrap_or_default(),
+        )
     }
 
     pub fn peer_transport_params(&self) -> Option<&[u8]> {

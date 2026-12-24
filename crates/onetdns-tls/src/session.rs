@@ -61,6 +61,71 @@ impl TlsSession {
     }
 }
 
+/// What a client keeps to resume: the secret its handshake ended with and the newest ticket the
+/// server sent. It resumes with one session, so a newer ticket replaces the one before, and only
+/// the ticket taken costs a PSK derivation.
+pub(crate) struct ClientResumption {
+    server_name: String,
+    hash: crate::keyschedule::Hash,
+    suite: u16,
+    /// Covers the handshake through the server Finished.
+    master: Vec<u8>,
+    /// The newest ticket and when it came, until taken.
+    ticket: Option<(crate::msg::NewSessionTicket, u64)>,
+}
+
+impl Drop for ClientResumption {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.master.zeroize();
+    }
+}
+
+impl ClientResumption {
+    pub(crate) fn new(
+        server_name: String,
+        hash: crate::keyschedule::Hash,
+        suite: u16,
+        master: Vec<u8>,
+    ) -> Self {
+        Self {
+            server_name,
+            hash,
+            suite,
+            master,
+            ticket: None,
+        }
+    }
+
+    /// A ticket without a lifetime resumes nothing, so the one before stays.
+    pub(crate) fn receive(&mut self, ticket: crate::msg::NewSessionTicket) {
+        if ticket.lifetime_secs > 0 {
+            self.ticket = Some((ticket, onetdns_core::unix_now_ms()));
+        }
+    }
+
+    /// The session from the newest ticket since the last call.
+    pub(crate) fn take_session(
+        &mut self,
+        alpn: Option<&[u8]>,
+        server_transport_params: &[u8],
+    ) -> Option<TlsSession> {
+        let (ticket, obtained_at_ms) = self.ticket.take()?;
+        Some(TlsSession {
+            server_name: self.server_name.clone(),
+            suite: self.suite,
+            psk: crate::keyschedule::resumption_psk(self.hash, &self.master, &ticket.nonce),
+            lifetime_secs: ticket.lifetime_secs.min(MAX_TICKET_LIFETIME_SECS),
+            age_add: ticket.age_add,
+            max_early_data: ticket.max_early_data(),
+            ticket: ticket.ticket,
+            alpn: alpn.map(<[u8]>::to_vec),
+            server_transport_params: server_transport_params.to_vec(),
+            obtained_at_ms,
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 /// Resumption state carried inside a ticket.
 pub struct ResumptionState {

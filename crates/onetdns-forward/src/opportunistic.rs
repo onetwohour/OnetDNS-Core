@@ -38,8 +38,8 @@ const MAX_SERVERS: usize = 50_000;
 /// Each probe is a thread holding a socket for up to `PROBE_TIMEOUT` per encryption it tries.
 const MAX_PROBES: usize = 16;
 
-/// Each new connection uses one; a server sends one or two per handshake.
-const TICKETS_PER_SERVER: usize = 2;
+/// Each new connection uses one, and the pool keeps this many connections to a server.
+const TICKETS_PER_SERVER: usize = crate::idle::IDLE_PER_SERVER;
 
 /// Only servers that answer over DoQ have tickets, far fewer than `MAX_SERVERS`.
 const MAX_TICKET_SERVERS: usize = 4096;
@@ -437,17 +437,18 @@ fn take_ticket(endpoint: SocketAddr) -> Option<TlsSession> {
     ticket
 }
 
-fn keep_tickets(endpoint: SocketAddr, new: Vec<TlsSession>) {
-    if new.is_empty() {
+fn keep_ticket(endpoint: SocketAddr, new: Option<TlsSession>) {
+    let Some(new) = new else {
         return;
-    }
+    };
     let mut tickets = tickets()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut stack = tickets.pop(&endpoint).unwrap_or_default();
-    stack.extend(new);
-    let excess = stack.len().saturating_sub(TICKETS_PER_SERVER);
-    stack.drain(..excess);
+    if stack.len() == TICKETS_PER_SERVER {
+        stack.remove(0);
+    }
+    stack.push(new);
     tickets.put(endpoint, stack);
 }
 
@@ -578,10 +579,10 @@ fn ask_dot(
     Ok(response)
 }
 
-/// Tickets arrive after the handshake, so any answered exchange may bring some.
+/// Tickets arrive after the handshake, so any answered exchange may bring one.
 fn put_idle(key: PoolKey, mut conn: EncryptedConn) {
     if let EncryptedConn::Doq(doq) = &mut conn {
-        keep_tickets(key.1, doq.take_new_sessions());
+        keep_ticket(key.1, doq.take_new_session());
     }
     pool().put(key, conn);
 }

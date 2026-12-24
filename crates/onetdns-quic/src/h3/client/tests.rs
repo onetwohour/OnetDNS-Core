@@ -483,12 +483,7 @@ fn h3_first_request_rides_zero_rtt() {
     s1.send_response(r[0].0, b"\x00\x00 warm-resp", 0).unwrap();
     pump_h3(&mut c1, &mut s1);
     assert_eq!(c1.take_responses()[0].0, sid);
-    let session = c1
-        .conn_mut()
-        .take_new_sessions()
-        .into_iter()
-        .next()
-        .expect("세션 티켓");
+    let session = c1.conn_mut().take_new_session().expect("세션 티켓");
     assert_eq!(session.alpn.as_deref(), Some(b"h3".as_slice()));
 
     let (mut c2, mut s2) = h3_pair_with(Some(res), Some(session));
@@ -530,12 +525,7 @@ fn h3_zero_rtt_rejected_still_succeeds() {
     pump_h3(&mut c1, &mut s1);
     let _ = c1.take_responses();
     let _ = sid;
-    let session = c1
-        .conn_mut()
-        .take_new_sessions()
-        .into_iter()
-        .next()
-        .unwrap();
+    let session = c1.conn_mut().take_new_session().unwrap();
 
     let res_b = onetdns_tls::ServerResumption::secure_default();
     let (mut c2, mut s2) = h3_pair_with(Some(res_b), Some(session));
