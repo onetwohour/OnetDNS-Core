@@ -85,14 +85,20 @@ impl Action {
 }
 
 struct RecorderRuntime {
+    /// Ends the sampler.
     stop: Arc<AtomicBool>,
     sampler: Mutex<Option<std::thread::JoinHandle<()>>>,
+    /// Ends the collector with `Stop`, which it takes after what is already queued.
+    collector_events: mpsc::SyncSender<CollectorEvent>,
     collector: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 impl Drop for RecorderRuntime {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        // Waits only while the queue is full, which the collector empties; a collector that has
+        // ended refuses it at once.
+        let _ = self.collector_events.send(CollectorEvent::Stop);
         if let Some(thread) = self
             .sampler
             .get_mut()
@@ -147,19 +153,13 @@ pub fn channel(
     opts: RecorderOpts,
     persist: PersistOpts,
 ) -> (Recorder, Stats) {
-    let stats = Stats::open(persist, log_cap, retention_secs, &opts);
     let (tx, rx) = mpsc::sync_channel(queue.max(1));
+    let stats = Stats::open(persist, log_cap, retention_secs, &opts, tx.clone());
     let log_cap = Arc::new(AtomicUsize::new(log_cap.max(1)));
     let idle = Arc::new(AtomicBool::new(false));
     let stop = Arc::new(AtomicBool::new(false));
     let sampler = sampler::spawn(Arc::downgrade(&stats.metrics), stop.clone());
-    let collector = collector::spawn(
-        stats.clone(),
-        log_cap.clone(),
-        idle.clone(),
-        stop.clone(),
-        rx,
-    );
+    let collector = collector::spawn(stats.clone(), log_cap.clone(), idle.clone(), rx);
     // Files saved while whole addresses were kept.
     if let Some(prefixes) = opts.anonymize {
         let _ = tx.send(CollectorEvent::Anonymize(prefixes));
@@ -167,6 +167,7 @@ pub fn channel(
     let runtime = Arc::new(RecorderRuntime {
         stop,
         sampler: Mutex::new(sampler),
+        collector_events: tx.clone(),
         collector: Mutex::new(collector),
     });
     let recorder = Recorder::new(&stats, &opts, tx, idle, log_cap, runtime);

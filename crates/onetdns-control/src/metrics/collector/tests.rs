@@ -254,7 +254,8 @@ fn bench_record_path() {
             anonymize: Some(AnonymizePrefixes { v4: 24, v6: 56 }),
             ..RecorderOpts::default()
         };
-        let stats = Stats::open(PersistOpts::default(), 2 * PER_ROUND, 0, &opts);
+        let unattended = mpsc::sync_channel(1).0;
+        let stats = Stats::open(PersistOpts::default(), 2 * PER_ROUND, 0, &opts, unattended);
         let mut collector =
             Collector::new(stats.clone(), Arc::new(AtomicUsize::new(2 * PER_ROUND)));
         let mut subscriber = stats.subscribe_after(None);
@@ -359,9 +360,17 @@ fn last_recorder_drop_drains_events_and_joins_metrics_threads() {
     drop(recorder);
     assert!(runtime.upgrade().is_some());
 
-    let started = Instant::now();
-    drop(clone);
-    assert!(started.elapsed() < Duration::from_secs(1));
+    // Dropped on another thread, so a collector that never stops fails the test instead of
+    // hanging it.
+    let (dropped, done) = mpsc::channel();
+    std::thread::spawn(move || {
+        drop(clone);
+        let _ = dropped.send(());
+    });
+    assert!(
+        done.recv_timeout(Duration::from_secs(1)).is_ok(),
+        "마지막 기록기를 놓았는데 수집기가 멈추지 않았습니다"
+    );
     assert!(runtime.upgrade().is_none());
     assert_eq!(
         stats.recent(1)[0].name.as_ref().map(Name::to_string),
@@ -369,6 +378,54 @@ fn last_recorder_drop_drains_events_and_joins_metrics_threads() {
     );
     let persisted = std::fs::read_to_string(&stats_file).unwrap();
     assert!(persisted.contains("drain.example."));
+}
+
+#[test]
+/// Idle, the collector sleeps until a record or a request wakes it, or until the stats file is due.
+/// A change to the stats file settings moves that time, so it wakes the collector too.
+fn an_idle_collector_sleeps_until_woken_or_a_save_is_due() {
+    let dir = ScratchDir::new();
+    let persist = PersistOpts {
+        stats_file: Some(dir.join("stats.json")),
+        flush_secs: 60,
+        ..PersistOpts::default()
+    };
+    let (wake, woken) = mpsc::sync_channel(1);
+    let stats = Stats::open(persist.clone(), 8, 60, &RecorderOpts::default(), wake);
+    let mut collector = Collector::new(stats.clone(), Arc::new(AtomicUsize::new(8)));
+    assert_eq!(collector.wait(true), Some(BUSY_DRAIN_INTERVAL));
+    assert_eq!(
+        collector.wait(false),
+        None,
+        "저장할 것이 없는데 수집기가 정해진 때에 깹니다"
+    );
+
+    collector.dirty = true;
+    let due = collector
+        .wait(false)
+        .expect("저장할 것이 있는데 저장할 때를 기다리지 않습니다");
+    assert!(due <= Duration::from_secs(60) && due > Duration::from_secs(30));
+
+    stats
+        .reconfigure_persist(PersistOpts {
+            flush_secs: 5,
+            ..persist
+        })
+        .unwrap();
+    assert!(
+        matches!(woken.try_recv(), Ok(CollectorEvent::Ready)),
+        "저장 주기가 바뀌었는데 수집기를 깨우지 않습니다"
+    );
+    assert!(collector
+        .wait(false)
+        .is_some_and(|due| due <= Duration::from_secs(5)));
+
+    stats.reconfigure_persist(PersistOpts::default()).unwrap();
+    assert_eq!(
+        collector.wait(false),
+        None,
+        "통계 파일이 없는데 수집기가 저장하려고 깹니다"
+    );
 }
 
 #[test]

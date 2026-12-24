@@ -2,11 +2,13 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::{mpsc, Arc, Condvar, Mutex, RwLock};
+use std::time::Duration;
 
 use onetdns_core::{MutexExt, SnapshotCell};
 
 use super::anonymize::AnonymizeState;
+use super::collector::CollectorEvent;
 use super::event::QueryEvent;
 use super::recorder::RecorderOpts;
 use super::save::PersistOpts;
@@ -36,6 +38,8 @@ pub struct Stats {
     pub(super) anonymize: Arc<AnonymizeState>,
 
     persist: Arc<RwLock<PersistOpts>>,
+    /// Told when `persist` changes, as it schedules the saves.
+    collector: mpsc::SyncSender<CollectorEvent>,
 
     /// Disk writer while the store is open. Lock after `recent`; clone out before blocking calls.
     pub(super) disk: Arc<Mutex<Option<Arc<DiskLog>>>>,
@@ -51,6 +55,7 @@ impl Stats {
         log_cap: usize,
         retention_secs: u64,
         opts: &RecorderOpts,
+        collector: mpsc::SyncSender<CollectorEvent>,
     ) -> Self {
         let metrics = Arc::new(Metrics::default());
         metrics.set_history_retention(opts.stats_retention_secs);
@@ -96,6 +101,7 @@ impl Stats {
             retention_ms,
             anonymize: Arc::new(AnonymizeState::new(opts.anonymize)),
             persist: Arc::new(RwLock::new(persist)),
+            collector,
             disk: Arc::new(Mutex::new(disk)),
             catalog,
         }
@@ -182,6 +188,16 @@ impl Stats {
             .clone()
     }
 
+    /// How often the stats file is saved, if one is named.
+    pub(super) fn save_period(&self) -> Option<Duration> {
+        let persist = self
+            .persist
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let period = Duration::from_secs(persist.flush_secs.max(1));
+        persist.stats_file.is_some().then_some(period)
+    }
+
     /// If deleting on disk fails, memory is kept too; clearing only one would bring back records
     /// thought deleted at restart.
     pub fn clear_recent(&self) -> std::io::Result<()> {
@@ -247,6 +263,10 @@ impl Stats {
             }
         }
         *current_guard = persist;
+        drop(current_guard);
+        // A full queue means the collector already has work and reads the new period on its next
+        // loop.
+        let _ = self.collector.try_send(CollectorEvent::Ready);
         Ok(())
     }
 

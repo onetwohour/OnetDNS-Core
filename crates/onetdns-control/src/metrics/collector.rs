@@ -1,6 +1,7 @@
 //! The collector thread: taking the shards' records into the top lists, the recent log and the disk
 //! writer, answering the recorder's requests, and saving the stats file.
 
+use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread::JoinHandle;
@@ -16,9 +17,9 @@ use super::{records, retention_cutoff_us};
 use crate::querylog::recent::mask_records;
 use crate::querylog::record::flag;
 
-/// A wake signal for the shards, or a request the collector answers.
+/// A wake signal, or a request the collector answers.
 pub(super) enum CollectorEvent {
-    /// A record entered an empty shard.
+    /// A record entered an empty shard, or the stats file settings changed.
     Ready,
     /// Counts everything still queued, then replies with the state for a successor, at most this
     /// many bytes.
@@ -29,27 +30,25 @@ pub(super) enum CollectorEvent {
     Save(mpsc::SyncSender<()>),
     /// Masks the clients already recorded, in memory and on disk.
     Anonymize(AnonymizePrefixes),
+    /// Counts what the shards still hold, saves the stats file, and ends the collector.
+    Stop,
 }
 
 /// Under load, shards keep draining at this interval.
 const BUSY_DRAIN_INTERVAL: Duration = Duration::from_millis(1);
-/// The drain period when idle. Too long and shards overflow, turning stats into a sample: total
-/// shard capacity must exceed the queries arriving in this time.
-const IDLE_DRAIN_INTERVAL: Duration = Duration::from_millis(20);
 
-/// Starts the collector thread. It runs until `stop` is set or every sender of `events` is gone,
-/// then counts what the shards still hold and saves the stats file.
+/// Starts the collector thread. It runs until `Stop` comes, then counts what the shards still hold
+/// and saves the stats file.
 pub(super) fn spawn(
     stats: Stats,
     log_cap: Arc<AtomicUsize>,
     idle: Arc<AtomicBool>,
-    stop: Arc<AtomicBool>,
     events: mpsc::Receiver<CollectorEvent>,
 ) -> Option<JoinHandle<()>> {
     let collector = Collector::new(stats, log_cap);
     let spawned = std::thread::Builder::new()
         .name("onetdns-metrics-collector".into())
-        .spawn(move || collector.run(&events, &idle, &stop));
+        .spawn(move || collector.run(&events, &idle));
     match spawned {
         Ok(thread) => Some(thread),
         Err(error) => {
@@ -83,12 +82,7 @@ impl Collector {
         }
     }
 
-    fn run(
-        mut self,
-        events: &mpsc::Receiver<CollectorEvent>,
-        idle: &AtomicBool,
-        stop: &AtomicBool,
-    ) {
+    fn run(mut self, events: &mpsc::Receiver<CollectorEvent>, idle: &AtomicBool) {
         loop {
             let mut busy = self.drain();
             if !busy {
@@ -101,33 +95,41 @@ impl Collector {
             if busy {
                 idle.store(false, Ordering::Release);
             }
-            // If the shards had work, look again almost at once; draining only on the period lets
-            // shards overflow under load.
-            let wait = if busy {
-                BUSY_DRAIN_INTERVAL
-            } else {
-                IDLE_DRAIN_INTERVAL
+            let event = match self.wait(busy) {
+                Some(wait) => events.recv_timeout(wait),
+                None => events.recv().map_err(mpsc::RecvTimeoutError::from),
             };
-            match events.recv_timeout(wait) {
-                Ok(event) => self.answer(event),
+            match event {
+                Ok(event) => {
+                    if self.answer(event).is_break() {
+                        break;
+                    }
+                }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
-            if stop.load(Ordering::Acquire) {
-                break;
-            }
             self.save_if_due();
         }
-        // Even with every sender gone, what remains in the shards is counted before exiting.
         self.drain();
         let persist = self.stats.persist_opts();
         self.save(&persist);
     }
 
+    /// How long to sleep before draining again. While the shards have work, records do not wake
+    /// the collector, so it looks again shortly. Idle, it sleeps until a record or a request wakes
+    /// it, or until the stats file is due.
+    fn wait(&self, busy: bool) -> Option<Duration> {
+        if busy {
+            return Some(BUSY_DRAIN_INTERVAL);
+        }
+        self.save_due()
+    }
+
     /// A request that waits for a reply first counts what the shards hold, as records may have
     /// entered them since the last drain.
-    fn answer(&mut self, event: CollectorEvent) {
+    fn answer(&mut self, event: CollectorEvent) -> ControlFlow<()> {
         match event {
+            CollectorEvent::Stop => return ControlFlow::Break(()),
             CollectorEvent::Ready => {}
             CollectorEvent::Export(max_bytes, reply) => {
                 self.drain();
@@ -163,6 +165,7 @@ impl Collector {
                 self.save(&persist);
             }
         }
+        ControlFlow::Continue(())
     }
 
     /// Empties every shard into the top lists and the query log, then wakes subscribers. True if any
@@ -300,13 +303,19 @@ impl Collector {
 
     /// Saves the stats file once the period has passed since the last save, if anything changed.
     fn save_if_due(&mut self) {
-        if !self.dirty {
-            return;
-        }
-        let persist = self.stats.persist_opts();
-        if self.last_save.elapsed() >= Duration::from_secs(persist.flush_secs.max(1)) {
+        if self.save_due() == Some(Duration::ZERO) {
+            let persist = self.stats.persist_opts();
             self.save(&persist);
         }
+    }
+
+    /// Time left until the stats file is due, if anything changed and a file is named.
+    fn save_due(&self) -> Option<Duration> {
+        if !self.dirty {
+            return None;
+        }
+        let period = self.stats.save_period()?;
+        Some(period.saturating_sub(self.last_save.elapsed()))
     }
 
     /// Writes the stats file, if `persist` names one.
