@@ -1,6 +1,5 @@
 use super::*;
 use crate::dhcp::message::{DISCOVER, OFFER, OPT_MSG_TYPE};
-use crate::dhcp::names::MAX_HOSTNAME;
 use crate::dhcp::reply::handle;
 use crate::dhcp::testing::{cfg, discover, identity_for, mac_for};
 use crate::dhcp::LeasePool;
@@ -204,20 +203,6 @@ fn lease_and_static_lines_skip_options_they_do_not_know() {
         assert!(leases(malformed).is_empty(), "{malformed}");
         assert!(assignments(malformed).is_err(), "{malformed}");
     }
-}
-
-#[test]
-fn a_lease_file_with_every_entry_is_read_back() {
-    let longest = Lease {
-        mac: [0xff; 6],
-        ip: u32::MAX,
-        expiry: u64::MAX,
-        hostname: Some("h".repeat(MAX_HOSTNAME)),
-    };
-    let identity = ClientIdentity::Opaque([0xff; 255].into());
-    let text = lease_file_text(Clocks::now(), &HashMap::from([(identity, longest)]));
-    let line = text.len() - LEASE_HEADER.len();
-    assert!(MAX_PERSIST_FILE >= (LEASE_HEADER.len() + MAX_STATE_ENTRIES * line) as u64);
 }
 
 #[test]

@@ -56,6 +56,8 @@ pub enum Holder {
     QueryLogWrites,
     /// Token buckets the query rate limits keep, one per source or subnet.
     RateLimitBuckets,
+    /// Leases, offers and declined addresses DHCPv4 and DHCPv6 clients make the server keep.
+    DhcpLeases,
 }
 
 impl Holder {
@@ -74,7 +76,8 @@ impl Holder {
             | Self::AuthorityServers
             | Self::HandshakeMessages
             | Self::QueryLogWrites
-            | Self::RateLimitBuckets => 12,
+            | Self::RateLimitBuckets
+            | Self::DhcpLeases => 13,
         };
         limit() / 2 / holders
     }
@@ -578,6 +581,7 @@ mod tests {
             HandshakeMessages,
             QueryLogWrites,
             RateLimitBuckets,
+            DhcpLeases,
         ];
         assert!(holders.iter().all(|holder| holder.bytes() > 0));
         assert!(

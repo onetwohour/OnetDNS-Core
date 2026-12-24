@@ -328,12 +328,32 @@ fn address_index_releases_high_water_capacity_after_expiry() {
     );
 }
 
+/// Small enough to fill in a test.
+const CAP: usize = 32;
+
+/// A pool whose dynamic state stops at `CAP`.
+fn capped(c: &DhcpConfig) -> LeasePool {
+    let mut pool = LeasePool::new(c);
+    pool.cap = CAP;
+    pool
+}
+
+#[test]
+/// A pool full of the largest leases keeps DHCPv4's half of the DHCP share, and no more.
+fn a_full_pool_keeps_dhcpv4s_half_of_the_share() {
+    let half = Holder::DhcpLeases.bytes() / 2;
+    let full = LeasePool::new(&cfg()).cap * ENTRY_BYTES;
+    assert!(full <= half, "몫을 넘었습니다 {full} > {half}");
+    assert!(
+        full > half - ENTRY_BYTES,
+        "몫을 다 쓰지 않습니다 {full} / {half}"
+    );
+}
+
 #[test]
 fn runtime_offer_state_has_a_hard_cardinality_limit() {
-    let c = cfg();
-    let mut pool = LeasePool::new(&c);
-    pool.offers.reserve(MAX_STATE_ENTRIES);
-    for index in 0..MAX_STATE_ENTRIES {
+    let mut pool = capped(&cfg());
+    for index in 0..CAP {
         pool.offers.insert(
             identity_for(index),
             (u32::try_from(index).unwrap(), 1, u64::MAX),
@@ -341,18 +361,14 @@ fn runtime_offer_state_has_a_hard_cardinality_limit() {
     }
     pool.rebuild_indexes();
 
-    assert!(!pool.hold_offer(
-        &identity_for(MAX_STATE_ENTRIES),
-        2,
-        u32::try_from(MAX_STATE_ENTRIES).unwrap(),
-    ));
+    assert!(!pool.hold_offer(&identity_for(CAP), 2, u32::try_from(CAP).unwrap()));
     assert_eq!(
         pool.offers.len(),
-        MAX_STATE_ENTRIES,
+        CAP,
         "공격자가 고른 식별자 수만큼 DHCPv4 제안 상태가 계속 자라면 안 됩니다"
     );
     assert!(pool.hold_offer(&identity_for(0), 3, 7));
-    assert_eq!(pool.offers.len(), MAX_STATE_ENTRIES);
+    assert_eq!(pool.offers.len(), CAP);
     assert_eq!(
         pool.offers.get(&identity_for(0)).map(|offer| offer.1),
         Some(3)
@@ -361,8 +377,7 @@ fn runtime_offer_state_has_a_hard_cardinality_limit() {
 
 /// Offers for clients that never come back, leaving `free` places in the shared budget.
 fn fill_offers(pool: &mut LeasePool, free: usize) {
-    let taken = MAX_STATE_ENTRIES - free - pool.dynamic_entries();
-    pool.offers.reserve(taken);
+    let taken = pool.cap - free - pool.dynamic_entries();
     for index in 0..taken {
         pool.offers.insert(
             identity_for(index + 16),
@@ -376,7 +391,7 @@ fn fill_offers(pool: &mut LeasePool, free: usize) {
 /// A departed device is only a hint, so live state takes its place in the budget, oldest first.
 fn departed_devices_give_their_place_to_live_state() {
     let c = cfg();
-    let mut pool = LeasePool::new(&c);
+    let mut pool = capped(&c);
     let start = u32::from(c.range_start);
     let [first, second] = [[0xda, 0, 0, 0, 0, 1], [0xda, 0, 0, 0, 0, 2]];
     for (mac, name) in [(first, "phone"), (second, "tablet")] {
@@ -394,12 +409,9 @@ fn departed_devices_give_their_place_to_live_state() {
     assert!(pool.hold_offer(&identity_for(1), 2, start + 1));
     assert_eq!(pool.departed(first), None);
     assert!(pool.departed(second).is_some());
-    assert_eq!(
-        pool.dynamic_entries() + pool.leases.departed.len(),
-        MAX_STATE_ENTRIES
-    );
+    assert_eq!(pool.dynamic_entries() + pool.leases.departed.len(), CAP);
 
-    let mut pool = LeasePool::new(&c);
+    let mut pool = capped(&c);
     let kept = ClientIdentity::Opaque(Arc::from(&b"\xffduid"[..]));
     assert!(pool.commit(&kept, first, start, Some("laptop".into())));
     fill_offers(&mut pool, 0);
@@ -409,15 +421,14 @@ fn departed_devices_give_their_place_to_live_state() {
         0,
         "주소만 바꾼 임대는 자리를 비우지 않으므로, 예산이 찼으면 남길 자리가 없습니다"
     );
-    assert_eq!(pool.dynamic_entries(), MAX_STATE_ENTRIES);
+    assert_eq!(pool.dynamic_entries(), CAP);
 }
 
 #[test]
 fn runtime_dynamic_state_has_one_shared_cardinality_limit() {
     let c = cfg();
-    let mut pool = LeasePool::new(&c);
-    let lease_count = MAX_STATE_ENTRIES / 2;
-    pool.leases.map.reserve(lease_count);
+    let mut pool = capped(&c);
+    let lease_count = CAP / 2;
     for index in 0..lease_count {
         let mac = mac_for(index);
         pool.leases.insert(
@@ -434,8 +445,7 @@ fn runtime_dynamic_state_has_one_shared_cardinality_limit() {
             },
         );
     }
-    pool.offers.reserve(MAX_STATE_ENTRIES - lease_count);
-    for index in lease_count..MAX_STATE_ENTRIES {
+    for index in lease_count..CAP {
         pool.offers.insert(
             identity_for(index),
             (u32::try_from(index).unwrap(), 1, u64::MAX),
@@ -449,12 +459,12 @@ fn runtime_dynamic_state_has_one_shared_cardinality_limit() {
     renewal.options = vec![(OPT_MSG_TYPE, vec![REQUEST])];
     let renewal_ack = handle(&renewal, &mut pool, &c).unwrap();
     assert_eq!(renewal_ack.msg_type(), Some(ACK));
-    assert_eq!(pool.dynamic_entries(), MAX_STATE_ENTRIES);
+    assert_eq!(pool.dynamic_entries(), CAP);
 
-    let extra = mac_for(MAX_STATE_ENTRIES);
+    let extra = mac_for(CAP);
     let nak = handle(&request(extra, [192, 168, 1, 101], None), &mut pool, &c).unwrap();
     assert_eq!(nak.msg_type(), Some(NAK));
-    assert_eq!(pool.dynamic_entries(), MAX_STATE_ENTRIES);
+    assert_eq!(pool.dynamic_entries(), CAP);
     assert!(!pool.insert(&ClientIdentity::Hardware(extra), extra, 1, u64::MAX, None,));
 
     assert!(pool.commit(&identity_for(0), mac_for(0), 7, Some("renewed".into())));
@@ -464,7 +474,7 @@ fn runtime_dynamic_state_has_one_shared_cardinality_limit() {
         8,
         Some("offered".into()),
     ));
-    assert_eq!(pool.dynamic_entries(), MAX_STATE_ENTRIES);
+    assert_eq!(pool.dynamic_entries(), CAP);
     assert_eq!(
         pool.leases.get(&identity_for(0)).map(|lease| lease.ip),
         Some(7)
@@ -475,7 +485,7 @@ fn runtime_dynamic_state_has_one_shared_cardinality_limit() {
 /// Renewing takes no new place, so a client that holds a lease is answered when the budget is full.
 fn a_full_table_still_answers_a_client_renewing_its_lease() {
     let c = cfg();
-    let mut pool = LeasePool::new(&c);
+    let mut pool = capped(&c);
     let mac = mac_for(0);
     let held = Ipv4Addr::new(192, 168, 1, 100);
     assert!(pool.commit(&identity_for(0), mac, u32::from(held), None));
@@ -487,62 +497,33 @@ fn a_full_table_still_answers_a_client_renewing_its_lease() {
     let selecting = request(mac, held.octets(), Some(c.server_ip.octets()));
     let ack = handle(&selecting, &mut pool, &c).unwrap();
     assert_eq!((ack.msg_type(), ack.yiaddr), (Some(ACK), held));
-    assert_eq!(pool.dynamic_entries(), MAX_STATE_ENTRIES);
+    assert_eq!(pool.dynamic_entries(), CAP);
 }
 
 #[test]
-/// Set-aside assignments stay in the file, so they count toward the cap the file is read with.
-fn runtime_reservation_state_has_a_hard_cardinality_limit() {
-    let c = cfg();
-    let mut pool = LeasePool::new(&c);
-    let half = MAX_STATE_ENTRIES / 2;
-    pool.reservations.reserve(half);
-    pool.unapplied.reserve(MAX_STATE_ENTRIES - half);
-    for index in 0..MAX_STATE_ENTRIES {
-        let listed = if index < half {
-            &mut pool.reservations
-        } else {
-            &mut pool.unapplied
-        };
-        listed.insert(
-            identity_for(index),
-            (u32::from(Ipv4Addr::new(10, 0, 0, 1)), None),
-        );
+/// Static assignments come from the operator, so clients that fill the dynamic state cannot keep
+/// them out, and the cap on that state does not count them.
+fn clients_filling_the_state_do_not_keep_static_assignments_out() {
+    let mut pool = capped(&cfg());
+    fill_offers(&mut pool, 0);
+    for index in 0..=CAP {
+        let ip = u32::from(Ipv4Addr::new(192, 168, 1, 10)) + u32::try_from(index).unwrap();
+        let added = pool.add_reservation(identity_for(1_000 + index), ip, None);
+        assert!(added.is_ok(), "{index}: {:?}", added.err());
     }
-    pool.rebuild_indexes();
-    let listed = |pool: &LeasePool| pool.reservations.len() + pool.unapplied.len();
-
-    let valid_ip = u32::from(Ipv4Addr::new(192, 168, 1, 50));
-    assert!(pool
-        .add_reservation(identity_for(MAX_STATE_ENTRIES), valid_ip, None)
-        .is_err());
-    assert_eq!(listed(&pool), MAX_STATE_ENTRIES);
-
-    assert!(pool
-        .add_reservation(identity_for(0), valid_ip, Some("updated".into()))
-        .is_ok());
-    assert!(
-        pool.add_reservation(
-            identity_for(MAX_STATE_ENTRIES - 1),
-            u32::from(Ipv4Addr::new(192, 168, 1, 51)),
-            None
-        )
-        .is_ok(),
-        "따로 둔 예약을 바꾸는 것은 새 예약이 아니므로 상한에 걸리지 않아야 합니다"
-    );
-    assert_eq!(listed(&pool), MAX_STATE_ENTRIES);
+    assert_eq!(pool.reservations.len(), CAP + 1);
+    assert_eq!(pool.dynamic_entries(), CAP);
 }
 
 #[test]
 fn decline_transition_stays_inside_shared_cardinality_limit() {
     let c = cfg();
-    let mut pool = LeasePool::new(&c);
-    pool.declined.reserve(MAX_STATE_ENTRIES - 1);
-    for index in 0..MAX_STATE_ENTRIES - 1 {
+    let mut pool = capped(&c);
+    for index in 0..CAP - 1 {
         pool.declined
             .insert(u32::try_from(index).unwrap(), u64::MAX);
     }
-    let mac = mac_for(MAX_STATE_ENTRIES);
+    let mac = mac_for(CAP);
     let identity = ClientIdentity::Hardware(mac);
     let ip = u32::from(Ipv4Addr::new(192, 168, 1, 100));
     pool.leases.insert(
@@ -557,10 +538,10 @@ fn decline_transition_stays_inside_shared_cardinality_limit() {
     pool.rebuild_indexes();
 
     pool.decline(&identity, ip);
-    assert_eq!(pool.declined.len(), MAX_STATE_ENTRIES);
-    assert_eq!(pool.dynamic_entries(), MAX_STATE_ENTRIES);
+    assert_eq!(pool.declined.len(), CAP);
+    assert_eq!(pool.dynamic_entries(), CAP);
     assert!(!pool.leases.contains_key(&identity));
-    assert_eq!(pool.allocate(&identity_for(MAX_STATE_ENTRIES + 1)), None);
+    assert_eq!(pool.allocate(&identity_for(CAP + 1)), None);
 }
 
 #[test]
@@ -969,10 +950,10 @@ fn synced_batch_preflights_the_whole_state_budget() {
     c.range_end = Ipv4Addr::new(10, 255, 255, 254);
     c.subnet_mask = Ipv4Addr::new(255, 0, 0, 0);
     c.router = c.server_ip;
-    let mut pool = LeasePool::new(&c);
+    let mut pool = capped(&c);
     let clocks = Clocks::now();
     let first = u32::from(c.range_start);
-    for index in 0..MAX_STATE_ENTRIES {
+    for index in 0..CAP {
         let mac = mac_for(index);
         pool.leases.insert(
             ClientIdentity::Hardware(mac),
@@ -990,13 +971,13 @@ fn synced_batch_preflights_the_whole_state_budget() {
         .validate_synced_batch([
             (identity_for(0), first, clocks.wall + 7_200),
             (
-                identity_for(MAX_STATE_ENTRIES),
-                first + u32::try_from(MAX_STATE_ENTRIES).unwrap(),
+                identity_for(CAP),
+                first + u32::try_from(CAP).unwrap(),
                 clocks.wall + 7_200,
             ),
         ])
         .is_err());
-    assert_eq!(pool.dynamic_entries(), MAX_STATE_ENTRIES);
+    assert_eq!(pool.dynamic_entries(), CAP);
     assert_eq!(
         pool.leases.get(&identity_for(0)).unwrap().expiry,
         clocks.uptime + 3_600

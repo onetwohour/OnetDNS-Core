@@ -5,18 +5,19 @@ use std::collections::HashMap;
 use std::net::Ipv4Addr;
 use std::sync::Arc;
 
+use onetdns_core::memory::Holder;
 use onetdns_core::{shrink_if_sparse, uptime, Clocks, SnapshotCell};
 
 use super::addresses::AddressUse;
 use super::departed::Departed;
 use super::holders::LeaseHolders;
 use super::message::{valid_hostname, ClientIdentity};
-use super::names::{hostname_key, LeaseNameIndex, NameMap, MAX_HOSTNAME};
+use super::names::{hostname_key, LeaseNameIndex, LeaseNames, NameMap, MAX_HOSTNAME};
 use super::store::{
     lease_file_text, load_leases, read_edited_reservations, read_reservations,
     reservation_file_text, write_leases, ReservationSave,
 };
-use super::{DhcpConfig, Lease, MAX_STATE_ENTRIES};
+use super::{DhcpConfig, Lease};
 use crate::ordered_file::OrderedFile;
 
 /// An infinite lease on the wire stays infinite here.
@@ -28,12 +29,26 @@ fn lease_expiry(now: u64, lease: u32) -> u64 {
     }
 }
 
-/// The most leases the dynamic range holds at once: its addresses, under the cap on dynamic state.
+/// The most leases the dynamic range holds at once: its addresses.
 fn range_len(cfg: &DhcpConfig) -> usize {
     usize::try_from(u32::from(cfg.range_end).saturating_sub(u32::from(cfg.range_start)))
         .unwrap_or(usize::MAX)
         .saturating_add(1)
-        .min(MAX_STATE_ENTRIES)
+}
+
+/// The most one lease, offer or declined address holds. A lease holds the most: the identity and
+/// hostname its client chose, and what it adds to the name, holder and address tables.
+const ENTRY_BYTES: usize = size_of::<(ClientIdentity, Lease)>()
+    + ClientIdentity::MAX_HEAP
+    + MAX_HOSTNAME
+    + LeaseNames::LEASE_BYTES
+    + LeaseHolders::LEASE_BYTES
+    + AddressUse::ADDRESS_BYTES;
+
+/// How many leases, offers and declined addresses clients may make the pool keep: DHCPv4's half of
+/// the DHCP share.
+fn dynamic_cap() -> usize {
+    Holder::DhcpLeases.bytes() / 2 / ENTRY_BYTES
 }
 
 /// Writes pending lease changes without holding the pool lock during the write.
@@ -65,7 +80,7 @@ impl std::ops::Deref for Leases {
 }
 
 impl Leases {
-    fn new(map: HashMap<ClientIdentity, Lease>, range_len: usize) -> Self {
+    fn new(map: HashMap<ClientIdentity, Lease>, departed: usize) -> Self {
         let names = LeaseNameIndex::default();
         {
             let mut index = names.write();
@@ -79,7 +94,7 @@ impl Leases {
             names,
             holders,
             moved: false,
-            departed: Departed::new(range_len),
+            departed: Departed::new(departed),
         }
     }
 
@@ -185,10 +200,11 @@ pub struct LeasePool {
     router: u32,
     /// Whether the exhausted-range warning was logged, so it is not repeated per request.
     exhausted: bool,
-    /// Whether reaching the dynamic state cap was logged.
+    /// How many leases, offers and declines clients may make the pool keep. Static assignments come
+    /// from the operator and do not count.
+    cap: usize,
+    /// Whether reaching `cap` was logged.
     dynamic_limited: bool,
-    /// Whether reaching the static assignment cap was logged.
-    reservations_limited: bool,
     /// Earliest expiry among leases, offers and declines.
     next_expiry: u64,
 }
@@ -212,11 +228,12 @@ impl LeasePool {
             }
             None => HashMap::new(),
         };
+        let cap = dynamic_cap();
         let mut pool = LeasePool {
             start: u32::from(cfg.range_start),
             end: u32::from(cfg.range_end),
             lease_secs: cfg.lease_secs,
-            leases: Leases::new(leases, range_len(cfg)),
+            leases: Leases::new(leases, range_len(cfg).min(cap)),
             persist: cfg.lease_file.clone().map(OrderedFile::new),
             unsaved: false,
             written_with: Clocks::now(),
@@ -231,8 +248,8 @@ impl LeasePool {
             server_ip: u32::from(cfg.server_ip),
             router: u32::from(cfg.router),
             exhausted: false,
+            cap,
             dynamic_limited: false,
-            reservations_limited: false,
             next_expiry: u64::MAX,
         };
         pool.revalidate_loaded_state();
@@ -262,7 +279,7 @@ impl LeasePool {
         }
         self.start = u32::from(cfg.range_start);
         self.end = u32::from(cfg.range_end);
-        self.leases.departed.set_limit(range_len(cfg));
+        self.leases.departed.set_limit(range_len(cfg).min(self.cap));
         self.lease_secs = cfg.lease_secs;
         if self.persist.as_ref().map(|file| file.path()) != cfg.lease_file.as_deref() {
             self.persist = cfg
@@ -281,27 +298,25 @@ impl LeasePool {
         Ok(self.stage_reservations())
     }
 
-    /// Keeps state under its cap and logs reaching and leaving the cap once each.
-    fn admit_state(limited: &mut bool, kind: &'static str, entries: usize) -> bool {
-        if entries < MAX_STATE_ENTRIES {
-            if std::mem::replace(limited, false) {
+    /// Keeps dynamic state under `cap` and logs reaching and leaving it once each.
+    fn under_cap(&mut self, entries: usize) -> bool {
+        if entries < self.cap {
+            if std::mem::replace(&mut self.dynamic_limited, false) {
                 onetdns_core::info!(
                     event = "dhcp4.state_available",
-                    kind = kind,
                     entries,
-                    limit = MAX_STATE_ENTRIES,
-                    "DHCPv4 state is back under its limit"
+                    limit = self.cap,
+                    "DHCPv4 state is back under its share of memory"
                 );
             }
             true
         } else {
-            if !std::mem::replace(limited, true) {
+            if !std::mem::replace(&mut self.dynamic_limited, true) {
                 onetdns_core::warn!(
                     event = "dhcp4.state_limit",
-                    kind = kind,
                     entries,
-                    limit = MAX_STATE_ENTRIES,
-                    "DHCPv4 state reached its limit; not accepting new entries"
+                    limit = self.cap,
+                    "DHCPv4 state fills its share of memory; new clients get no address"
                 );
             }
             false
@@ -321,10 +336,10 @@ impl LeasePool {
     /// give it up first.
     fn admit_dynamic_after_removing(&mut self, removing: usize) -> bool {
         let entries = self.dynamic_entries().saturating_sub(removing);
-        if !Self::admit_state(&mut self.dynamic_limited, "dynamic", entries) {
+        if !self.under_cap(entries) {
             return false;
         }
-        let room = MAX_STATE_ENTRIES.saturating_sub(entries.saturating_add(1));
+        let room = self.cap.saturating_sub(entries.saturating_add(1));
         self.leases.departed.fit(room);
         true
     }
@@ -333,7 +348,7 @@ impl LeasePool {
     /// without freeing room for it.
     fn put_lease(&mut self, identity: &ClientIdentity, lease: Lease) -> Option<Lease> {
         let old = self.leases.insert(identity.clone(), lease);
-        let room = MAX_STATE_ENTRIES.saturating_sub(self.dynamic_entries());
+        let room = self.cap.saturating_sub(self.dynamic_entries());
         self.leases.departed.fit(room);
         old
     }
@@ -734,15 +749,6 @@ impl LeasePool {
                 Ipv4Addr::from(ip)
             ));
         }
-        let listed = self.reservations.len() + self.unapplied.len();
-        if !self.reservations.contains_key(&identity)
-            && !self.unapplied.contains_key(&identity)
-            && !Self::admit_state(&mut self.reservations_limited, "reservations", listed)
-        {
-            return Err(format!(
-                "At most {MAX_STATE_ENTRIES} DHCPv4 static assignments are allowed"
-            ));
-        }
         let now = uptime().as_secs();
         let stale: Vec<ClientIdentity> = self
             .leases
@@ -962,9 +968,10 @@ impl LeasePool {
                 projected =
                     projected.saturating_sub(usize::from(self.offers.contains_key(&identity)));
             } else if !self.offers.contains_key(&identity) {
-                if projected >= MAX_STATE_ENTRIES {
+                if projected >= self.cap {
                     return Err(format!(
-                        "At most {MAX_STATE_ENTRIES} DHCPv4 dynamic entries are allowed"
+                        "At most {} DHCPv4 dynamic entries fit in this server's share of memory",
+                        self.cap
                     ));
                 }
                 projected += 1;

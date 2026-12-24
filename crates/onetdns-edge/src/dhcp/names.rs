@@ -144,6 +144,11 @@ fn count_name(present: &KeyCounts, name: &str, count: fn(&KeyCounts, &[u8])) {
 }
 
 impl LeaseNames {
+    /// The most one lease adds: its name as a key and as a value, and their slots.
+    pub(super) const LEASE_BYTES: usize = 2 * MAX_HOSTNAME
+        + size_of::<(Box<[u8]>, Holders<u32>)>()
+        + size_of::<(u32, (Box<str>, u64))>();
+
     /// The lowest address whose lease holds `key` and is live at `now`, with its expiry. `key` is
     /// a `hostname_key`.
     #[inline]

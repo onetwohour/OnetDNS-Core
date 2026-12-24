@@ -5,20 +5,16 @@ use std::net::Ipv6Addr;
 
 use onetdns_core::{from_hex, from_hex_array, push_hex, state_line, Clocks};
 
-use super::message::MAX_DUID_LEN;
-use super::pool::{split_key, Binding, Ia, MAX_LEASES};
+use super::pool::{split_key, Binding, Ia};
 
 /// A file with another first line is not read. It changes only for a change a reader must not
 /// skip; options come and go under the same header.
 const LEASE_HEADER: &str = "ONETDNS-DHCP6-LEASES-V1\n";
-/// DUID, IAID, IP address and expiry, each with the byte after it.
-const MAX_LINE: usize = (2 * MAX_DUID_LEN + 1) + 9 + 40 + 21;
-/// A full lease file can be read back.
-const MAX_PERSIST_FILE: u64 = (LEASE_HEADER.len() + MAX_LEASES * MAX_LINE) as u64;
 
-/// `None` when there is nothing to restore.
+/// `None` when there is nothing to restore. The file holds what the pool held when it was written,
+/// so all of it is read.
 fn read_persist_text(path: &std::path::Path) -> Option<String> {
-    match onetdns_core::fs::read_text_limited(path, MAX_PERSIST_FILE) {
+    match onetdns_core::fs::read_regular_text(path) {
         Ok(text) => Some(text),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => {
@@ -64,10 +60,6 @@ pub(super) fn load_leases6(path: &std::path::Path) -> HashMap<Box<[u8]>, Binding
     let clocks = Clocks::now();
     let mut malformed = 0u64;
     for line in text.lines() {
-        if out.len() >= MAX_LEASES {
-            malformed = malformed.saturating_add(1);
-            continue;
-        }
         let mut toks = line.split_whitespace();
         let (Some(duid_s), Some(iaid_s), Some(ip_s), Some(exp_s)) =
             (toks.next(), toks.next(), toks.next(), toks.next())

@@ -5,9 +5,8 @@ use std::net::Ipv4Addr;
 
 use onetdns_core::{from_hex_array, push_hex, state_line, Clocks};
 
-use super::message::{valid_hostname, ClientIdentity, MAX_IDENTITY_TEXT};
-use super::names::MAX_HOSTNAME;
-use super::{Lease, MAX_STATE_ENTRIES};
+use super::message::{valid_hostname, ClientIdentity};
+use super::Lease;
 use crate::ordered_file::{OrderedFile, StagedWrite};
 
 /// A file that does not start with its header is not read. A header changes only for a change a
@@ -16,16 +15,10 @@ const LEASE_HEADER: &str = "ONETDNS-DHCP4-LEASES-V2\n";
 pub(super) const RESERVATION_HEADER: &str = "ONETDNS-DHCP4-RESERVATIONS-V2\n";
 const HOSTNAME: &str = "hostname";
 
-/// Identity, hardware address, IP address, expiry and the hostname option, each with the byte
-/// after it.
-const MAX_LINE: usize =
-    (MAX_IDENTITY_TEXT + 1) + 13 + 16 + 21 + (HOSTNAME.len() + 1 + MAX_HOSTNAME + 1);
-/// A full state file can be read back.
-const MAX_PERSIST_FILE: u64 = (RESERVATION_HEADER.len() + MAX_STATE_ENTRIES * MAX_LINE) as u64;
-
-/// `None` when there is nothing to restore.
+/// `None` when there is nothing to restore. The file holds what the pool held when it was written,
+/// so all of it is read.
 fn read_persist_text(path: &std::path::Path) -> Option<String> {
-    match onetdns_core::fs::read_text_limited(path, MAX_PERSIST_FILE) {
+    match onetdns_core::fs::read_regular_text(path) {
         Ok(text) => Some(text),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => {
@@ -149,13 +142,9 @@ pub(super) fn read_edited_reservations(
 /// `None` when the file is missing.
 fn read_reservation_bytes(path: &std::path::Path) -> Result<Option<Vec<u8>>, String> {
     let shown = path.display();
-    match onetdns_core::fs::read_bytes_limited(path, MAX_PERSIST_FILE) {
+    match onetdns_core::fs::read_regular(path) {
         Ok(bytes) => Ok(Some(bytes)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) if error.kind() == std::io::ErrorKind::FileTooLarge => Err(format!(
-            "DHCP static assignment file exceeds the {} MiB limit ({shown})",
-            MAX_PERSIST_FILE / (1024 * 1024)
-        )),
         Err(error) => Err(format!(
             "Could not read the DHCP static assignment file ({shown}): {error}"
         )),
@@ -178,11 +167,6 @@ fn parse_reservations(
     let mut out = HashMap::new();
     for (index, line) in body.lines().enumerate() {
         let line_no = index + 2;
-        if out.len() >= MAX_STATE_ENTRIES {
-            return Err(format!(
-                "DHCP static assignment file ({shown}) has more than {MAX_STATE_ENTRIES} entries"
-            ));
-        }
         let bad =
             || format!("Line {line_no} of the DHCP static assignment file ({shown}) is malformed");
         let mut toks = line.split_whitespace();
@@ -220,10 +204,6 @@ pub(super) fn load_leases(path: &std::path::Path) -> HashMap<ClientIdentity, Lea
     let clocks = Clocks::now();
     let mut malformed = 0u64;
     for line in text.lines() {
-        if out.len() >= MAX_STATE_ENTRIES {
-            malformed = malformed.saturating_add(1);
-            continue;
-        }
         let mut toks = line.split_whitespace();
         let (Some(identity_s), Some(mac_s), Some(ip_s), Some(exp_s)) =
             (toks.next(), toks.next(), toks.next(), toks.next())

@@ -27,9 +27,6 @@ pub use store::{read_reservations, ReservationSave};
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
 
-/// Cap on entries held in memory and in the state files.
-const MAX_STATE_ENTRIES: usize = 100_000;
-
 #[derive(Clone)]
 struct Lease {
     /// Hardware address last seen for this client.

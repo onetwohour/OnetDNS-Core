@@ -16,6 +16,9 @@ pub(crate) struct FreeAddresses {
 }
 
 impl FreeAddresses {
+    /// What one address in use adds at most: the run it splits off.
+    pub(crate) const TAKEN_BYTES: usize = size_of::<(u128, u128)>();
+
     /// All addresses from `first` to `last`; none when they are the other way round.
     pub(crate) fn new(first: u128, last: u128) -> Self {
         Self {
@@ -88,6 +91,9 @@ pub(super) struct AddressUse {
 }
 
 impl AddressUse {
+    /// What one address in use adds at most: its count of references and the run it splits off.
+    pub(super) const ADDRESS_BYTES: usize = size_of::<(u32, u32)>() + FreeAddresses::TAKEN_BYTES;
+
     pub(super) fn new(first: u32, last: u32, capacity: usize) -> Self {
         Self {
             references: HashMap::with_capacity(capacity),

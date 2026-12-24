@@ -40,14 +40,28 @@ fn the_ias_of_a_client_end_independently() {
 }
 
 #[test]
+/// A pool full of the largest bindings keeps DHCPv6's half of the DHCP share, and no more.
+fn a_full_pool_keeps_dhcpv6s_half_of_the_share() {
+    let half = Holder::DhcpLeases.bytes() / 2;
+    let full = Lease6Pool::new(&cfg()).cap * ENTRY_BYTES;
+    assert!(full <= half, "몫을 넘었습니다 {full} > {half}");
+    assert!(
+        full > half - ENTRY_BYTES,
+        "몫을 다 쓰지 않습니다 {full} / {half}"
+    );
+}
+
+#[test]
 /// Leases and offers share one cap, and expired offers free their addresses.
 fn dhcp6_offers_share_the_state_cap_and_expire() {
+    const CAP: usize = 32;
     let mut c = cfg();
     c.range_start = "2001:db8::10".parse().unwrap();
     c.range_end = "2001:db8::ffff:ffff".parse().unwrap();
     let mut pool = Lease6Pool::new(&c);
+    pool.cap = CAP;
     let first = u128::from(c.range_start);
-    for index in 0..MAX_LEASES {
+    for index in 0..CAP {
         bind(
             &mut pool,
             &ia(&duid_for(index), [0; 4]),
@@ -56,11 +70,11 @@ fn dhcp6_offers_share_the_state_cap_and_expire() {
             index % 2 == 0,
         );
     }
-    assert!(pool.offer(&ia(&duid_for(MAX_LEASES), [0; 4])).is_none());
+    assert!(pool.offer(&ia(&duid_for(CAP), [0; 4])).is_none());
     assert!(pool.offer(&ia(&duid_for(0), [0; 4])).is_some());
     assert!(pool.decline(&ia(&duid_for(0), [0; 4]), |_| true));
     assert!(
-        pool.offer(&ia(&duid_for(MAX_LEASES), [0; 4])).is_none(),
+        pool.offer(&ia(&duid_for(CAP), [0; 4])).is_none(),
         "보류한 주소도 같은 상한에 듭니다"
     );
 

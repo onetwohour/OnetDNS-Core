@@ -16,6 +16,9 @@ pub struct LeaseHolders {
 }
 
 impl LeaseHolders {
+    /// What one lease adds: the device on its address.
+    pub(super) const LEASE_BYTES: usize = size_of::<(u32, Option<MacText>)>();
+
     pub(super) fn of<'a>(leases: impl Iterator<Item = &'a Lease>) -> Self {
         leases
             .map(|lease| (Ipv4Addr::from(lease.ip), lease.mac))

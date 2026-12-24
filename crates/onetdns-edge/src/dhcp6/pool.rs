@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::net::Ipv6Addr;
 
+use onetdns_core::memory::Holder;
 use onetdns_core::shrink_if_sparse;
 use onetdns_core::{to_hex, uptime, Clocks};
 
@@ -12,7 +13,18 @@ use super::store::{lease_file_text, load_leases6};
 use super::Dhcp6Config;
 use crate::dhcp::FreeAddresses;
 
-pub(super) const MAX_LEASES: usize = 100_000;
+/// The most one binding or declined address holds. A binding holds the most: the key of its IA,
+/// which the client chose, and the run of free addresses its address splits off.
+const ENTRY_BYTES: usize = size_of::<(Box<[u8]>, Binding)>()
+    + MAX_DUID_LEN
+    + size_of::<[u8; 4]>()
+    + FreeAddresses::TAKEN_BYTES;
+
+/// How many bindings and declined addresses clients may make the pool keep: DHCPv6's half of the
+/// DHCP share.
+fn state_cap() -> usize {
+    Holder::DhcpLeases.bytes() / 2 / ENTRY_BYTES
+}
 
 /// How long an advertised address is kept for the IA.
 const OFFER_SECS: u64 = 60;
@@ -77,7 +89,7 @@ pub struct Lease6Pool {
     start: Ipv6Addr,
     end: Ipv6Addr,
     lease_secs: u32,
-    /// By the key of the IA. At most `MAX_LEASES` with `declined`: any client can add to them.
+    /// By the key of the IA. At most `cap` with `declined`: any client can add to them.
     bindings: HashMap<Box<[u8]>, Binding>,
     /// Addresses clients found in use by another device, with the uptime second each may go out
     /// again.
@@ -94,6 +106,8 @@ pub struct Lease6Pool {
     written_with: Clocks,
     /// Whether exhaustion was already reported, so each request does not repeat the warning.
     exhausted: bool,
+    /// How many bindings and declines clients may make the pool keep.
+    cap: usize,
 }
 
 impl Lease6Pool {
@@ -114,6 +128,7 @@ impl Lease6Pool {
             unsaved: false,
             written_with: Clocks::now(),
             exhausted: false,
+            cap: state_cap(),
         };
         pool.reconfigure(cfg);
         pool.unsaved = false;
@@ -193,7 +208,7 @@ impl Lease6Pool {
         shrink_if_sparse(&mut self.declined);
     }
 
-    /// Bindings and declined addresses, which share `MAX_LEASES`.
+    /// Bindings and declined addresses, which share `cap`.
     fn entries(&self) -> usize {
         self.bindings.len() + self.declined.len()
     }
@@ -203,7 +218,7 @@ impl Lease6Pool {
     fn note_availability(&mut self, available: bool) {
         match (available, self.exhausted) {
             (false, false) => {
-                onetdns_core::warn!(event = "dhcp6.pool_exhausted", range_start = %self.start, range_end = %self.end, entries = self.entries(), "DHCPv6 address range is full; new devices cannot get an address");
+                onetdns_core::warn!(event = "dhcp6.pool_exhausted", range_start = %self.start, range_end = %self.end, entries = self.entries(), limit = self.cap, "DHCPv6 address range is full or its state fills its share of memory; new devices cannot get an address");
             }
             (true, true) => {
                 onetdns_core::info!(event = "dhcp6.pool_available", range_start = %self.start, range_end = %self.end, "DHCPv6 address range has free addresses again");
@@ -225,7 +240,7 @@ impl Lease6Pool {
             }
             return Some(binding.ip);
         }
-        let ip = if self.entries() < MAX_LEASES {
+        let ip = if self.entries() < self.cap {
             self.free.find()
         } else {
             None
