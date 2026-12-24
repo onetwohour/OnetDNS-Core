@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use onetdns_core::{json, unix_now_ms, MutexExt};
 
 use super::auth::{credential_fingerprint, Auth, Role};
-use super::failures::{repeated_failure_count, should_log_repeated_failure};
+use super::failures::{should_log_repeated_failure, RequestFailures};
 use super::openapi::LONGEST_PATH;
 use super::route::is_state_changing_request;
 
@@ -194,6 +194,7 @@ pub struct AuditLog {
 struct Rings {
     authenticated: Mutex<Ring>,
     unauthenticated: Mutex<Ring>,
+    failures: RequestFailures,
 }
 
 struct Ring {
@@ -278,9 +279,15 @@ impl AuditLog {
             rings: Arc::new(Rings {
                 authenticated: Ring::new(authenticated),
                 unauthenticated: Ring::new(unauthenticated),
+                failures: RequestFailures::default(),
             }),
             cap: cap.max(1),
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn failures(&self) -> &RequestFailures {
+        &self.rings.failures
     }
 
     pub(super) fn record_actor(
@@ -352,7 +359,7 @@ impl AuditLog {
             if status >= 400 {
                 // Failures are logged on the 1st, 2nd, 4th, ... occurrence with the count, so one
                 // client retrying a wrong token many times a second does not flood the log.
-                let count = repeated_failure_count(method, path, status);
+                let count = self.rings.failures.count(method, path, status);
                 if should_log_repeated_failure(count) {
                     match detail {
                         Some(detail) => onetdns_core::warn!(

@@ -173,57 +173,73 @@ pub(super) fn fields(value: Option<&Json>) -> &[(String, Json)] {
     }
 }
 
-/// An operation whose JSON body may hold only the fields its schema lists.
-struct ClosedBody {
+struct Operation {
     /// Uppercase.
     method: String,
     /// Path template.
     path: String,
-    fields: Vec<String>,
+    /// The only fields its JSON body may hold, when its schema closes them.
+    closed: Option<Vec<String>>,
 }
 
-fn closed_bodies() -> &'static [ClosedBody] {
-    static CLOSED: OnceLock<Vec<ClosedBody>> = OnceLock::new();
-    CLOSED.get_or_init(|| {
+impl Operation {
+    fn serves(&self, method: &str, path: &str) -> bool {
+        self.method == method && fills_template(&self.path, path)
+    }
+}
+
+/// In document order.
+fn operations() -> &'static [Operation] {
+    static OPERATIONS: OnceLock<Vec<Operation>> = OnceLock::new();
+    OPERATIONS.get_or_init(|| {
         let spec = json::parse(SPEC).expect("the OpenAPI document is JSON");
-        let mut closed = Vec::new();
+        let mut operations = Vec::new();
         for (path, item) in fields(spec.get("paths")) {
             for (method, operation) in fields(Some(item)) {
-                let schema = ["requestBody", "content", "application/json", "schema"]
+                let closed = ["requestBody", "content", "application/json", "schema"]
                     .iter()
                     .try_fold(operation, |value, key| value.get(key))
                     .filter(|schema| {
                         matches!(schema.get("additionalProperties"), Some(Json::Bool(false)))
-                    });
-                if let Some(schema) = schema {
-                    closed.push(ClosedBody {
-                        method: method.to_ascii_uppercase(),
-                        path: path.clone(),
-                        fields: fields(schema.get("properties"))
+                    })
+                    .map(|schema| {
+                        fields(schema.get("properties"))
                             .iter()
                             .map(|(name, _)| name.clone())
-                            .collect(),
+                            .collect()
                     });
-                }
+                operations.push(Operation {
+                    method: method.to_ascii_uppercase(),
+                    path: path.clone(),
+                    closed,
+                });
             }
         }
-        closed
+        operations
     })
+}
+
+/// The place in the document of the first operation that serves the request.
+pub(super) fn operation(method: &str, path: &str) -> Option<usize> {
+    operations()
+        .iter()
+        .position(|operation| operation.serves(method, path))
 }
 
 /// The first field of a JSON body that its operation's schema does not list, when the schema
 /// closes its fields.
 pub(super) fn unlisted_field(method: &str, path: &str, body: &str) -> Option<String> {
-    let closed = closed_bodies()
+    let closed = operations()
         .iter()
-        .find(|closed| closed.method == method && fills_template(&closed.path, path))?;
+        .filter(|operation| operation.serves(method, path))
+        .find_map(|operation| operation.closed.as_ref())?;
     let Ok(Json::Obj(fields)) = json::parse(body) else {
         return None;
     };
     fields
         .into_iter()
         .map(|(name, _)| name)
-        .find(|name| !closed.fields.contains(name))
+        .find(|name| !closed.contains(name))
 }
 
 /// True when `path` is `template` with each `{name}` segment filled.
@@ -366,7 +382,10 @@ mod tests {
                 }
             }
         }
-        assert_eq!(closed_bodies().len(), listed);
+        let closed = operations()
+            .iter()
+            .filter(|operation| operation.closed.is_some());
+        assert_eq!(closed.count(), listed);
     }
 
     #[test]
