@@ -80,7 +80,7 @@ fn add_capped<K: Eq + std::hash::Hash + Ord>(
     map.extend(pairs);
 }
 
-/// Bounds memory under high-cardinality traffic.
+/// Keys each list counts. Not sized to memory: the stats file rewrites every list each flush.
 pub(crate) const TOP_CAP: usize = 10_000;
 
 /// Rebuilt when lazily deleted entries pile up.
