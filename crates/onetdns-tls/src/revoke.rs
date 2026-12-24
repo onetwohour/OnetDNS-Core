@@ -191,21 +191,28 @@ fn parse_basic_ocsp(
 
     let (responder_id, status) = parse_response_data(tbs_tlv.value, issuer, leaf_serial, now)?;
 
-    let issuer_signed = responder_id_matches(&responder_id, issuer)
-        && issuer.allows_digital_signature()
-        && issuer.verify_signature(scheme, tbs_raw, &signature).is_ok();
-    let delegated_signed = responder_certs.iter().any(|responder| {
-        responder.issuer_raw == issuer.subject_raw
-            && responder.allows_ocsp_signing()
-            && responder.allows_digital_signature()
-            && responder.valid_at(now)
-            && responder.verify_signed_by(issuer).is_ok()
-            && responder_id_matches(&responder_id, responder)
-            && responder
-                .verify_signature(scheme, tbs_raw, &signature)
-                .is_ok()
-    });
-    if !issuer_signed && !delegated_signed {
+    let could_sign = |signer: &X509| {
+        responder_id_matches(&responder_id, signer) && signer.allows_digital_signature()
+    };
+    let signed_by = |signer: &X509| signer.verify_signature(scheme, tbs_raw, &signature).is_ok();
+    // The issuer certifies its responder directly (RFC 6960), so one certificate is enough, and
+    // only the first that could be it costs signature checks: trying each would let a response
+    // carry thousands for this side to verify.
+    let delegated_signed = || {
+        responder_certs
+            .iter()
+            .find(|responder| {
+                could_sign(responder)
+                    && responder.issuer_raw == issuer.subject_raw
+                    && responder.allows_ocsp_signing()
+                    && responder.valid_at(now)
+            })
+            .is_some_and(|responder| {
+                responder.verify_signed_by(issuer).is_ok() && signed_by(responder)
+            })
+    };
+    let issuer_signed = could_sign(issuer) && signed_by(issuer);
+    if !issuer_signed && !delegated_signed() {
         return Err(TlsError::BadSignature);
     }
     Ok(status)
@@ -964,6 +971,80 @@ mod tests {
             &[],
         );
         assert!(check_ocsp_response(&wrap_ocsp(&response), &ca, &leaf.serial, now).is_err());
+    }
+
+    /// A responder certificate `issuer` authorized for OCSP signing, and the key it signs with.
+    fn ocsp_responder(issuer: &CrlIssuer) -> (Vec<u8>, X509, SigningKey) {
+        let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "responder.test");
+        params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::OcspSigning];
+        params.key_usages = vec![rcgen::KeyUsagePurpose::DigitalSignature];
+        let key = rcgen::KeyPair::generate().unwrap();
+        let der = params
+            .signed_by(&key, &issuer.cert, &issuer.key)
+            .unwrap()
+            .der()
+            .to_vec();
+        use p256::pkcs8::DecodePrivateKey;
+        let secret = p256::SecretKey::from_pkcs8_der(&key.serialize_der()).unwrap();
+        let x509 = X509::parse(&der).unwrap();
+        (der, x509, SigningKey::from(secret))
+    }
+
+    /// A good response for serial 7 that `responder` signed, carrying `certs`.
+    fn delegated_response(
+        issuer: &X509,
+        responder: &X509,
+        key: &SigningKey,
+        certs: &[Vec<u8>],
+        now: i64,
+    ) -> Vec<u8> {
+        let basic = build_basic_ocsp_custom(
+            key,
+            issuer,
+            responder,
+            0,
+            now,
+            sha1(&issuer.subject_raw),
+            sha1(&issuer.public_key),
+            vec![7],
+            now - 60,
+            Some(now + 3600),
+            responder.subject_raw.clone(),
+            &[],
+            &[],
+        );
+        let mut fields = Der::new(&basic).expect(der::SEQUENCE).unwrap().to_vec();
+        fields.extend(tlv(der::context(0), &seq(&certs.concat())));
+        wrap_ocsp(&seq(&fields))
+    }
+
+    #[test]
+    fn ocsp_delegated_responder_signs_for_its_issuer() {
+        let issuer = crl_issuer();
+        let (der, responder, key) = ocsp_responder(&issuer);
+        let now = 1_700_000_000i64;
+        let response = delegated_response(&issuer.x509, &responder, &key, &[der], now);
+        assert_eq!(
+            check_ocsp_response(&response, &issuer.x509, &[7], now).unwrap(),
+            RevocationStatus::Good
+        );
+    }
+
+    #[test]
+    /// An impostor under the same names, put first, is the only certificate tried.
+    fn ocsp_tries_only_the_first_certificate_naming_the_responder() {
+        let issuer = crl_issuer();
+        let (der, responder, key) = ocsp_responder(&issuer);
+        let (impostor, _, _) = ocsp_responder(&crl_issuer());
+        let now = 1_700_000_000i64;
+        let response = delegated_response(&issuer.x509, &responder, &key, &[impostor, der], now);
+        assert!(
+            check_ocsp_response(&response, &issuer.x509, &[7], now).is_err(),
+            "응답자 이름이 맞는 두 번째 인증서까지 서명을 검증했습니다"
+        );
     }
 
     #[test]
