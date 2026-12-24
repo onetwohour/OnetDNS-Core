@@ -196,7 +196,7 @@ pub(super) fn metrics_extra() -> String {
     let dropped = onetdns_dnscrypt::server::dropped();
     if dropped > 0 {
         s.push_str(
-            "# TYPE onetdns_dnscrypt_dropped_total counter\n# HELP onetdns_dnscrypt_dropped_total DNSCrypt UDP queries dropped because every spare of their reader was busy and its queue was full\n",
+            "# TYPE onetdns_dnscrypt_dropped_total counter\n# HELP onetdns_dnscrypt_dropped_total DNSCrypt UDP queries dropped because every spare of their reader was busy and its queue was full, or still waited once the drain budget at shutdown ran out\n",
         );
         s.push_str(&format!("onetdns_dnscrypt_dropped_total {dropped}\n"));
     }

@@ -698,3 +698,43 @@ fn fallbacks_beyond_the_receive_buffer_are_dropped() {
     );
     assert_eq!(fallbacks.close(None), 0);
 }
+
+#[test]
+/// At shutdown a held query is still answered within the drain limit, and dropped once it passes.
+fn a_held_query_is_dropped_once_the_drain_limit_passes() {
+    let sock = onetdns_core::udp::bind(LOOPBACK).unwrap();
+    let spares = |drain_until| Spares {
+        sock: sock.try_clone().unwrap(),
+        handler: Arc::new(SlowFallback::default()),
+        shutdown: Arc::new(AtomicBool::new(true)),
+        drain_until,
+    };
+    let client = loopback_client();
+    let src = client.local_addr().unwrap();
+    let held = |id| Fallback {
+        packet: query_wire(id, "fast.example").into(),
+        src,
+    };
+    let mut writer = Writer::with_limit(SERVER_UDP_MAX);
+    let mut wire = [0u8; 512];
+
+    spares(OnceLock::new()).run(&mut writer, held(1));
+    let (n, _) = client
+        .recv_from(&mut wire)
+        .expect("유예 안에 꺼낸 질의에 답하지 않았습니다");
+    assert_eq!(Message::parse(&wire[..n]).unwrap().header.id, 1);
+
+    let dropped = fallbacks_dropped();
+    spares(OnceLock::from(Instant::now())).run(&mut writer, held(2));
+    assert!(
+        fallbacks_dropped() > dropped,
+        "유예가 지나 버린 질의를 세지 않았습니다"
+    );
+    client
+        .set_read_timeout(Some(Duration::from_millis(50)))
+        .unwrap();
+    assert!(
+        client.recv_from(&mut wire).is_err(),
+        "유예가 지난 질의에 답했습니다"
+    );
+}

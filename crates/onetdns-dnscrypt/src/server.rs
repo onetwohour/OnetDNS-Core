@@ -2,10 +2,10 @@ use std::convert::Infallible;
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
-use onetdns_core::udp::{shared_read_timeout, wake_readers};
+use onetdns_core::udp::{shared_read_timeout, wake_readers, DRAIN_LIMIT};
 use onetdns_core::workers::{Pool, Refused, Work};
 use zeroize::Zeroizing;
 
@@ -192,7 +192,8 @@ fn reply(socket: &UdpSocket, query: &Query, answer: &[u8]) {
 
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 
-/// UDP queries dropped because every spare of their reader was busy and its queue was full.
+/// UDP queries dropped because every spare of their reader was busy and its queue was full, or
+/// because they still waited once `DRAIN_LIMIT` had passed after the readers stopped.
 pub fn dropped() -> u64 {
     DROPPED.load(Ordering::Relaxed)
 }
@@ -202,6 +203,8 @@ pub fn dropped() -> u64 {
 struct Spares<H> {
     socket: Arc<Socket>,
     handler: Arc<H>,
+    /// Set when the readers stop; what still waits past it is dropped.
+    drain_until: OnceLock<Instant>,
 }
 
 impl<H: Handler> Spares<H> {
@@ -222,6 +225,14 @@ impl<H: Handler + Send + Sync + 'static> Work for Spares<H> {
     fn local(&self) {}
 
     fn run(&self, (): &mut (), query: Query) {
+        if self
+            .drain_until
+            .get()
+            .is_some_and(|until| Instant::now() >= *until)
+        {
+            DROPPED.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         self.resolve(&query);
     }
 }
@@ -243,9 +254,10 @@ const SHUTDOWN_POLL: Duration = Duration::from_millis(500);
 /// spare at all. Each packet runs inside a fault isolation boundary, so a panic from a crafted
 /// packet cannot kill a thread.
 ///
-/// Returns once every query read has been answered. Every reader must end on shutdown, or the
-/// socket stays bound after a reload: on Unix they see the signal through the socket's receive
-/// timeout, and on Windows this thread wakes them.
+/// Returns once every query read has been answered, or dropped for still waiting `DRAIN_LIMIT`
+/// after the readers stopped. Every reader must end on shutdown, or the socket stays bound after a
+/// reload: on Unix they see the signal through the socket's receive timeout, and on Windows this
+/// thread wakes them.
 pub fn serve<H: Handler + Send + Sync + 'static>(
     provider: Provider,
     socket: UdpSocket,
@@ -267,8 +279,12 @@ pub fn serve<H: Handler + Send + Sync + 'static>(
     });
     let spares: Vec<_> = (0..workers.max(1))
         .map(|_| {
-            let (socket, handler) = (socket.clone(), handler.clone());
-            Pool::new("dnscrypt-spare", Spares { socket, handler }, share)
+            let spares = Spares {
+                socket: socket.clone(),
+                handler: handler.clone(),
+                drain_until: OnceLock::new(),
+            };
+            Pool::new("dnscrypt-spare", spares, share)
         })
         .collect();
     let served = std::thread::scope(|scope| {
@@ -305,6 +321,10 @@ pub fn serve<H: Handler + Send + Sync + 'static>(
         Ok(())
     });
     // With the readers gone no query is handed over; the spares answer what they hold.
+    let drain_until = Instant::now() + DRAIN_LIMIT;
+    for spares in &spares {
+        let _ = spares.work().drain_until.set(drain_until);
+    }
     let panicked: usize = spares.iter().map(|spares| spares.close(None)).sum();
     if panicked > 0 {
         onetdns_core::error!(
@@ -326,7 +346,9 @@ fn read_and_answer<H: Handler + Send + Sync + 'static>(
     relay: Option<&Arc<Relay>>,
     shutdown: &AtomicBool,
 ) {
-    let Spares { socket, handler } = spares.work();
+    let Spares {
+        socket, handler, ..
+    } = spares.work();
     let mut buf = vec![0u8; relay::MAX_ANONYMIZED];
     // Checked before receiving, not after: a query read during a handoff must still be answered.
     while !shutdown.load(Ordering::Relaxed) {
@@ -506,7 +528,12 @@ pub(crate) mod tests {
             nonce: [0; CLIENT_NONCE_LEN],
         };
         let room = query().bytes();
-        let spares = Pool::without_extras("test-spares", Spares { socket, handler }, room);
+        let spares = Spares {
+            socket,
+            handler,
+            drain_until: OnceLock::new(),
+        };
+        let spares = Pool::without_extras("test-spares", spares, room);
 
         answer_or_hand_off(&spares, query());
         assert_eq!(
@@ -544,6 +571,53 @@ pub(crate) mod tests {
             "자리에 든 질의만 풀어야 합니다"
         );
         assert_eq!(spares.close(None), 0);
+    }
+
+    #[test]
+    /// Once the readers stop, a spare answers what waits within the drain limit and drops the rest.
+    fn a_query_still_waiting_past_the_drain_limit_is_dropped() {
+        let client = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let (closed, _all_closed) = mpsc::channel();
+        let socket = Arc::new(Socket {
+            udp: onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap(),
+            _closed: closed,
+        });
+        let spares = |drain_until| Spares {
+            socket: socket.clone(),
+            handler: Arc::new(Answering::new(echo)),
+            drain_until,
+        };
+        let query = || Query {
+            message: QUERY.to_vec(),
+            src: client.local_addr().unwrap(),
+            budget: 256,
+            key: Zeroizing::new([7; 32]),
+            nonce: [0; CLIENT_NONCE_LEN],
+        };
+        let mut buf = [0u8; 512];
+
+        spares(OnceLock::from(Instant::now() + DRAIN_LIMIT)).run(&mut (), query());
+        assert!(
+            client.recv_from(&mut buf).is_ok(),
+            "유예 안에 꺼낸 질의에 답하지 않았습니다"
+        );
+
+        let before = dropped();
+        spares(OnceLock::from(Instant::now())).run(&mut (), query());
+        assert!(
+            dropped() > before,
+            "유예가 지나 버린 질의를 세지 않았습니다"
+        );
+        client
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        assert!(
+            client.recv_from(&mut buf).is_err(),
+            "유예가 지난 질의에 답했습니다"
+        );
     }
 
     fn ask_for_cert(allow: bool, drop: bool) -> bool {

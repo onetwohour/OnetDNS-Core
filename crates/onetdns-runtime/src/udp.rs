@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
+use onetdns_core::udp::DRAIN_LIMIT;
 use onetdns_core::workers::{Pool, Refused, Work};
 use onetdns_proto::{Edns, Message, Writer};
 
@@ -171,7 +172,7 @@ pub(crate) struct Spares {
     sock: UdpSocket,
     handler: Arc<dyn Handler>,
     shutdown: Arc<AtomicBool>,
-    /// Past it, what is still held at shutdown is dropped: the drain budget the reactor loop has.
+    /// `DRAIN_LIMIT` after the first query taken at shutdown; what is held past it is dropped.
     drain_until: OnceLock<Instant>,
 }
 
@@ -198,7 +199,7 @@ impl Work for Spares {
         if self.shutdown.load(Ordering::Relaxed) {
             let until = *self
                 .drain_until
-                .get_or_init(|| Instant::now() + REACTOR_DRAIN_BUDGET);
+                .get_or_init(|| Instant::now() + DRAIN_LIMIT);
             if Instant::now() >= until {
                 FALLBACKS_DROPPED.fetch_add(1, Ordering::Relaxed);
                 return;
@@ -409,9 +410,6 @@ pub fn process_datagram<H: Handler + ?Sized>(
     handled == Ok(true)
 }
 
-/// Longest wait at shutdown for exchanges in progress to finish.
-const REACTOR_DRAIN_BUDGET: Duration = Duration::from_millis(1000);
-
 /// Polls the listener and the upstream exchanges in progress in one loop. A new query is answered
 /// at once on a cache hit and otherwise submitted, and the loop moves on; unlike the blocking
 /// worker, the thread never stalls on upstream. A query the reactor cannot take goes to
@@ -498,7 +496,7 @@ fn reactor_worker<H: Handler>(
         handler.end_round();
     }
 
-    let drain_until = Instant::now() + REACTOR_DRAIN_BUDGET;
+    let drain_until = Instant::now() + DRAIN_LIMIT;
 
     let mut idle_passes = 0u32;
     while Instant::now() < drain_until {

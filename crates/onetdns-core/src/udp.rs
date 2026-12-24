@@ -6,6 +6,9 @@ use std::net::{SocketAddr, UdpSocket};
 use std::sync::OnceLock;
 use std::time::Duration;
 
+/// Once its server stops, a query the server already read is answered within this or dropped.
+pub const DRAIN_LIMIT: Duration = Duration::from_secs(1);
+
 /// Opens a UDP socket. On Windows, ICMP errors no longer fail later receives, and port 0 gets a
 /// random port instead of the next one in sequence.
 pub fn bind(addr: impl Into<SocketAddr>) -> io::Result<UdpSocket> {
