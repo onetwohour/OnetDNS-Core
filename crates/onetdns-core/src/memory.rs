@@ -83,6 +83,14 @@ impl Holder {
     }
 }
 
+/// The most a std `HashMap` or `HashSet` keeps per entry of type `T`, a key and value pair for a
+/// map: each of its slots holds a `T` and a control byte. Removed entries leave tombstones, and a
+/// table over 7/16 full of entries doubles rather than clear them, so it can reach nearly 32/7
+/// slots per entry.
+pub const fn map_entry_bytes<T>() -> usize {
+    (32 * (size_of::<T>() + 1)).div_ceil(7)
+}
+
 /// Bytes that many shares draw on, such as the connections of every listener. A share may keep the
 /// limit divided by the number of shares even when the budget is spent; past that it grows only
 /// into room left, so a few large shares cannot get the others refused.

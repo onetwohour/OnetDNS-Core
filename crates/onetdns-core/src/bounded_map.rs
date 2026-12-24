@@ -82,6 +82,14 @@ struct Node<K, V> {
     main: bool,
 }
 
+/// A place in the arena. Free places link into a list through themselves, so freeing takes no
+/// memory beyond the arena.
+enum Slot<K, V> {
+    Node(Node<K, V>),
+    /// The next free place, or NIL.
+    Free(NodeIndex),
+}
+
 /// head is the newest node and tail the oldest; both are NIL or active nodes.
 #[derive(Clone, Copy)]
 struct Queue {
@@ -109,7 +117,8 @@ impl Queue {
 /// Digests are 32 bits, so collisions do happen; lookups walk the chain comparing full keys.
 /// Trusting the digest alone would let two names share one cache entry.
 ///
-/// Every index in free is None in nodes.
+/// The arena never holds more than `cap` places, and every place the free list reaches is
+/// `Slot::Free`.
 pub struct BoundedMap<K, V> {
     cap: usize,
     /// What the entries may weigh together, in units.
@@ -122,8 +131,9 @@ pub struct BoundedMap<K, V> {
     small_budget: usize,
     map: HashIndex,
     hash_builder: RandomState,
-    nodes: Vec<Option<Node<K, V>>>,
-    free: Vec<NodeIndex>,
+    nodes: Vec<Slot<K, V>>,
+    /// The first free place, or NIL.
+    free: NodeIndex,
     small: Queue,
     main: Queue,
     /// Digests of keys recently evicted from the small queue, one per slot; empty until the first
@@ -133,11 +143,11 @@ pub struct BoundedMap<K, V> {
 }
 
 impl<K, V> BoundedMap<K, V> {
-    /// What one entry takes in the map's own arrays: its node, its index slot and its ghost slot.
-    /// Memory its key or value points to is extra.
-    pub const ENTRY_BYTES: usize = std::mem::size_of::<Option<Node<K, V>>>()
-        + std::mem::size_of::<(Digest, NodeIndex)>()
-        + std::mem::size_of::<Digest>();
+    /// The most one entry takes in the map's own arrays: its place in the arena, the index's slots
+    /// for it, and its ghost slot. Memory its key or value points to is extra.
+    pub const ENTRY_BYTES: usize = size_of::<Slot<K, V>>()
+        + crate::memory::map_entry_bytes::<(Digest, NodeIndex)>()
+        + size_of::<Digest>();
 }
 
 impl<K: Hash + Eq, V> BoundedMap<K, V> {
@@ -171,7 +181,7 @@ impl<K: Hash + Eq, V> BoundedMap<K, V> {
             map: HashMap::default(),
             hash_builder: hasher,
             nodes: Vec::new(),
-            free: Vec::new(),
+            free: NIL,
             small: Queue::EMPTY,
             main: Queue::EMPTY,
             ghost: Box::default(),
@@ -228,17 +238,17 @@ impl<K: Hash + Eq, V> BoundedMap<K, V> {
 
     /// In no particular order, and without counting as a use.
     pub fn iter(&self) -> impl Iterator<Item = (&K, &V)> {
-        self.nodes
-            .iter()
-            .flatten()
-            .map(|node| (&node.key, &node.val))
+        self.nodes.iter().filter_map(|slot| match slot {
+            Slot::Node(node) => Some((&node.key, &node.val)),
+            Slot::Free(_) => None,
+        })
     }
 
     /// Keeps the arena and ghost allocations so a reload does not allocate again.
     pub fn clear(&mut self) {
         self.map.clear();
         self.nodes.clear();
-        self.free.clear();
+        self.free = NIL;
         self.small = Queue::EMPTY;
         self.main = Queue::EMPTY;
         self.ghost.fill(0);
@@ -283,16 +293,18 @@ impl<K: Hash + Eq, V> BoundedMap<K, V> {
     /// structure is already corrupt.
     #[inline]
     fn node(&self, idx: NodeIndex) -> &Node<K, V> {
-        self.nodes[idx as usize]
-            .as_ref()
-            .expect("Active map node must exist")
+        let Slot::Node(node) = &self.nodes[idx as usize] else {
+            panic!("Active map node must exist");
+        };
+        node
     }
 
     #[inline]
     fn node_mut(&mut self, idx: NodeIndex) -> &mut Node<K, V> {
-        self.nodes[idx as usize]
-            .as_mut()
-            .expect("Active map node must exist")
+        let Slot::Node(node) = &mut self.nodes[idx as usize] else {
+            panic!("Active map node must exist");
+        };
+        node
     }
 
     fn queue_mut(&mut self, main: bool) -> &mut Queue {
@@ -402,11 +414,11 @@ impl<K: Hash + Eq, V> BoundedMap<K, V> {
     }
 
     /// Inserts, or overwrites and counts a use, charging the value `bytes` of memory. It evicts
-    /// until the entry fits the count and the budget; if growing the arena then fails to allocate,
-    /// it evicts once more to make room. With still no slot it returns without inserting: a missed
-    /// cache insert is not a correctness problem, but panicking under memory pressure kills the
-    /// server. A value heavier than the small queue's share is not stored, and the key's old value
-    /// is removed with it.
+    /// until the entry fits the count and the budget; if growing the arena or the index then fails
+    /// to allocate, it evicts once more to make room. With still no room it returns without
+    /// inserting: a missed cache insert is not a correctness problem, but panicking under memory
+    /// pressure kills the server. A value heavier than the small queue's share is not stored, and
+    /// the key's old value is removed with it.
     pub fn put_weighted(&mut self, key: K, val: V, bytes: usize) {
         self.put_weighted_with(key, val, bytes, |_, _| false, |_, _| {});
     }
@@ -447,17 +459,17 @@ impl<K: Hash + Eq, V> BoundedMap<K, V> {
             gone(old_key, old_val);
         }
 
-        if self.free.is_empty() && self.try_grow_one().is_err() {
+        if self.try_grow_one().is_err() {
             if let Some((old_key, old_val)) = self.evict_with(&mut used) {
                 gone(old_key, old_val);
             }
-            if self.free.is_empty() {
+            if !self.has_room() {
                 gone(key, val);
                 return;
             }
         }
         let hash_next = self.map.get(&hash).copied().unwrap_or(NIL);
-        let node = Node {
+        let node = Slot::Node(Node {
             key,
             val,
             prev: NIL,
@@ -466,14 +478,18 @@ impl<K: Hash + Eq, V> BoundedMap<K, V> {
             weight,
             uses: 0,
             main,
-        };
-        let idx = if let Some(i) = self.free.pop() {
-            self.nodes[i as usize] = Some(node);
-            i
-        } else {
+        });
+        let idx = if self.free == NIL {
             let index = NodeIndex::try_from(self.nodes.len())
                 .expect("Map node index must fit the u32 range checked at construction");
-            self.nodes.push(Some(node));
+            self.nodes.push(node);
+            index
+        } else {
+            let index = self.free;
+            let Slot::Free(next) = std::mem::replace(&mut self.nodes[index as usize], node) else {
+                panic!("Map free list must reach only free places");
+            };
+            self.free = next;
             index
         };
         self.map.insert(hash, idx);
@@ -576,9 +592,9 @@ impl<K: Hash + Eq, V> BoundedMap<K, V> {
         F: FnMut(&K, &mut V) -> bool,
     {
         for slot in 0..self.nodes.len() {
-            let kept = match self.nodes[slot].as_mut() {
-                Some(node) => keep(&node.key, &mut node.val),
-                None => continue,
+            let kept = match &mut self.nodes[slot] {
+                Slot::Node(node) => keep(&node.key, &mut node.val),
+                Slot::Free(_) => continue,
             };
             if !kept {
                 let index = NodeIndex::try_from(slot)
@@ -594,15 +610,19 @@ impl<K: Hash + Eq, V> BoundedMap<K, V> {
     /// chain cannot be repaired, so this panics.
     fn remove_index(&mut self, index: NodeIndex, hash: Digest) -> Node<K, V> {
         let hash_next = self.node(index).hash_next;
-        let head = *self.map.get(&hash).expect("Map hash chain head must exist");
-        if head == index {
+        let head = self
+            .map
+            .get_mut(&hash)
+            .expect("Map hash chain head must exist");
+        if *head == index {
             if hash_next == NIL {
                 self.map.remove(&hash);
             } else {
-                self.map.insert(hash, hash_next);
+                // Not insert, which reserves room first: removing must not allocate.
+                *head = hash_next;
             }
         } else {
-            let mut previous = head;
+            let mut previous = *head;
             loop {
                 let next = self.node(previous).hash_next;
                 assert!(next != NIL, "Map hash collision chain is broken");
@@ -614,10 +634,13 @@ impl<K: Hash + Eq, V> BoundedMap<K, V> {
             }
         }
         self.unlink(index);
-        self.free.push(index);
-        self.nodes[index as usize]
-            .take()
-            .expect("Map node to remove must exist")
+        let Slot::Node(node) =
+            std::mem::replace(&mut self.nodes[index as usize], Slot::Free(self.free))
+        else {
+            panic!("Map node to remove must exist");
+        };
+        self.free = index;
+        node
     }
 
     /// Multiply-shift maps the seeded digest onto the slots without a division.
@@ -653,14 +676,27 @@ impl<K: Hash + Eq, V> BoundedMap<K, V> {
         remembered
     }
 
-    /// Makes room for one more entry; a no-op while reserved space remains. Grows with try_reserve,
-    /// so running out of memory is an Err, which the caller answers by evicting.
+    /// Whether one more entry fits without allocating. The index needs room even for a digest it
+    /// holds already, since its insert reserves room first.
+    fn has_room(&self) -> bool {
+        (self.free != NIL || self.nodes.len() < self.nodes.capacity())
+            && self.map.len() < self.map.capacity()
+    }
+
+    /// Makes room for one more entry; a no-op while there is room. The arena doubles, but never
+    /// past `cap`. Grows with try_reserve, so running out of memory is an Err, which the caller
+    /// answers by evicting.
     fn try_grow_one(&mut self) -> Result<(), ()> {
-        if self.nodes.len() < self.nodes.capacity() && self.map.len() < self.map.capacity() {
-            return Ok(());
+        if self.free == NIL && self.nodes.len() == self.nodes.capacity() {
+            let len = self.nodes.len();
+            self.nodes
+                .try_reserve_exact(len.max(1).min(self.cap - len))
+                .map_err(|_| ())?;
         }
-        self.nodes.try_reserve(1).map_err(|_| ())?;
-        self.map.try_reserve(1).map_err(|_| ())
+        if self.map.len() == self.map.capacity() {
+            self.map.try_reserve(1).map_err(|_| ())?;
+        }
+        Ok(())
     }
 }
 
@@ -729,12 +765,12 @@ mod tests {
 
     #[cfg(target_pointer_width = "64")]
     #[test]
-    /// Larger indexes would cost more memory per entry.
+    /// Larger indexes, or a free link beside the node, would cost more memory per entry.
     fn node_links_stay_compact() {
         assert_eq!(
-            std::mem::size_of::<Option<Node<Box<[u8]>, [u8; 16]>>>(),
+            size_of::<Slot<Box<[u8]>, [u8; 16]>>(),
             48,
-            "노드 링크나 불변 키 헤더가 다시 넓어졌습니다"
+            "노드 링크나 불변 키 헤더, 빈 자리 링크가 다시 넓어졌습니다"
         );
     }
 

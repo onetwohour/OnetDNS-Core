@@ -63,3 +63,12 @@ pub fn peak<T>(run: impl FnOnce() -> T) -> usize {
     drop(result);
     peak
 }
+
+/// What `run` leaves held beyond what was held before it, which is what it returns.
+pub fn kept<T>(run: impl FnOnce() -> T) -> usize {
+    let before = HELD.load(Ordering::Relaxed);
+    let result = run();
+    let kept = HELD.load(Ordering::Relaxed).saturating_sub(before);
+    drop(result);
+    kept
+}
