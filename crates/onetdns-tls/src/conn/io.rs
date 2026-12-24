@@ -234,7 +234,7 @@ impl PlainHsReader {
                 ContentType::Handshake if rec.fragment.is_empty() => {
                     return Err(TlsError::UnexpectedMessage)
                 }
-                ContentType::Handshake => self.hr.feed(&rec.fragment),
+                ContentType::Handshake => self.hr.feed(&rec.fragment)?,
                 ContentType::ChangeCipherSpec if self.drop_ccs && valid_ccs_record(&rec) => {}
                 ContentType::Alert => {
                     if let Some(error) = alert_error(&rec.fragment) {
@@ -307,7 +307,7 @@ impl EncReader {
             let (ct, pt) = c.open(rec)?;
             match ct {
                 ContentType::Handshake if pt.is_empty() => return Err(TlsError::UnexpectedMessage),
-                ContentType::Handshake => self.hr.feed(&pt),
+                ContentType::Handshake => self.hr.feed(&pt)?,
                 ContentType::Alert => {
                     if let Some(error) = tls13_alert_error(&pt) {
                         return Err(error);

@@ -4,12 +4,13 @@
 //! Each read names the types it takes, and a message of another type, or one longer than its type
 //! allows, fails on its header; otherwise one length field could hold this side's memory.
 
+use std::sync::{Arc, OnceLock};
+
+use onetdns_core::memory::{Budget, Buffer, Holder, Share};
+
 use crate::keyschedule::Hash;
 use crate::wire::Writer;
 use crate::TlsError;
-
-/// The longest Certificate this side reads. Its 24-bit length would let one message hold 16 MiB.
-pub(crate) const MAX_CERTIFICATE_MESSAGE: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HandshakeType(pub u8);
@@ -40,15 +41,15 @@ impl HandshakeType {
     pub const KeyUpdate: HandshakeType = HandshakeType(24);
 
     /// The longest body of this type, with every field at its longest in RFC 8446, or in RFC 5246
-    /// and RFC 8422 for the TLS 1.2 forms; a Certificate has this side's limit instead. Zero for a
-    /// type this side never reads.
+    /// and RFC 8422 for the TLS 1.2 forms. Zero for a type this side never reads.
     pub(crate) const fn max_len(self) -> usize {
         match self {
             Self::ClientHello => 2 + 32 + (1 + 32) + (2 + 0xfffe) + (1 + 0xff) + (2 + 0xffff),
             Self::ServerHello => 2 + 32 + (1 + 32) + 2 + 1 + (2 + 0xffff),
             Self::NewSessionTicket => 4 + 4 + (1 + 0xff) + (2 + 0xffff) + (2 + 0xfffe),
             Self::EncryptedExtensions => 2 + 0xffff,
-            Self::Certificate => MAX_CERTIFICATE_MESSAGE,
+            // Its fields could hold more than the 24-bit length of a message.
+            Self::Certificate => 0xff_ffff,
             // ECDHE parameters and their signature, the only key exchange of the suites here.
             Self::ServerKeyExchange => 3 + (1 + 0xff) + 2 + (2 + 0xffff),
             // The TLS 1.2 form: types, signature schemes, authorities. The TLS 1.3 form is shorter.
@@ -90,11 +91,10 @@ impl HandshakeMsg {
     /// None when the message is incomplete. Decode when the length is past what the type allows,
     /// which the four header bytes show.
     pub fn parse(buf: &[u8]) -> Result<Option<(HandshakeMsg, usize)>, TlsError> {
-        if buf.len() < 4 {
+        let Some(len) = body_len(buf) else {
             return Ok(None);
-        }
+        };
         let msg_type = HandshakeType(buf[0]);
-        let len = ((buf[1] as usize) << 16) | ((buf[2] as usize) << 8) | buf[3] as usize;
         if len > msg_type.max_len() {
             return Err(TlsError::Decode);
         }
@@ -126,27 +126,73 @@ impl HandshakeMsg {
     }
 }
 
-#[derive(Default)]
-/// Needed because messages ignore record boundaries.
+/// The body length the header at the front of `buf` gives, once the header is in.
+fn body_len(buf: &[u8]) -> Option<usize> {
+    let header = buf.get(..4)?;
+    Some(usize::from(header[1]) << 16 | usize::from(header[2]) << 8 | usize::from(header[3]))
+}
+
+/// What the messages still arriving at every reader hold together.
+fn shared_budget() -> Arc<Budget> {
+    static BUDGET: OnceLock<Arc<Budget>> = OnceLock::new();
+    BUDGET
+        .get_or_init(|| Arc::new(Budget::new(Holder::HandshakeMessages.bytes())))
+        .clone()
+}
+
+/// Needed because messages ignore record boundaries. The bytes of messages still arriving draw on
+/// a share of one budget, so a peer holds what the budget gives rather than what a length field
+/// allows; the share goes back once every message that arrived is taken.
 pub struct HandshakeReader {
-    buf: Vec<u8>,
+    pending: Option<Buffer>,
+    budget: Arc<Budget>,
+}
+
+impl Default for HandshakeReader {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl HandshakeReader {
     pub fn new() -> Self {
-        Self::default()
+        Self::drawing_on(shared_budget())
+    }
+
+    fn drawing_on(budget: Arc<Budget>) -> Self {
+        Self {
+            pending: None,
+            budget,
+        }
     }
 
     pub(crate) fn retained_payload_bytes(&self) -> usize {
-        self.buf.capacity()
+        self.pending
+            .as_ref()
+            .map_or(0, |pending| pending.share().held())
     }
 
-    pub fn feed(&mut self, fragment: &[u8]) {
-        self.buf.extend_from_slice(fragment);
+    /// Internal when the budget refuses the room.
+    pub fn feed(&mut self, fragment: &[u8]) -> Result<(), TlsError> {
+        if fragment.is_empty() {
+            return Ok(());
+        }
+        let pending = self
+            .pending
+            .get_or_insert_with(|| Buffer::new(Share::new(self.budget.clone())));
+        // Once the header is in, the room doubles no further than the message.
+        let message = body_len(pending).map_or(0, |len| 4 + len);
+        if pending.extend(fragment, message) {
+            Ok(())
+        } else {
+            Err(TlsError::Internal)
+        }
     }
 
     pub(crate) fn has_pending(&self) -> bool {
-        !self.buf.is_empty()
+        self.pending
+            .as_ref()
+            .is_some_and(|pending| !pending.is_empty())
     }
 
     /// The next message once it is whole, when its type is one of `accepts`. Another type fails on
@@ -155,18 +201,23 @@ impl HandshakeReader {
         &mut self,
         accepts: &[HandshakeType],
     ) -> Result<Option<HandshakeMsg>, TlsError> {
-        if let Some(&kind) = self.buf.first() {
+        let Some(pending) = &mut self.pending else {
+            return Ok(None);
+        };
+        if let Some(&kind) = pending.first() {
             if !accepts.contains(&HandshakeType(kind)) {
                 return Err(TlsError::UnexpectedMessage);
             }
         }
-        match HandshakeMsg::parse(&self.buf)? {
-            Some((msg, consumed)) => {
-                self.buf.drain(..consumed);
-                Ok(Some(msg))
-            }
-            None => Ok(None),
+        let Some((msg, consumed)) = HandshakeMsg::parse(pending)? else {
+            return Ok(None);
+        };
+        if consumed == pending.len() {
+            self.pending = None;
+        } else {
+            pending.consume(consumed);
         }
+        Ok(Some(msg))
     }
 }
 
@@ -185,7 +236,7 @@ mod tests {
     /// limit waits for its body.
     fn a_refused_message_fails_before_its_body() {
         let mut other_type = HandshakeReader::new();
-        other_type.feed(&[HandshakeType::Certificate.0]);
+        other_type.feed(&[HandshakeType::Certificate.0]).unwrap();
         assert_eq!(
             other_type.next_message(&[HandshakeType::Finished]),
             Err(TlsError::UnexpectedMessage),
@@ -194,13 +245,12 @@ mod tests {
 
         for (kind, longest) in [
             (HandshakeType::ClientHello, 131_396),
-            (HandshakeType::Certificate, MAX_CERTIFICATE_MESSAGE),
             (HandshakeType::Finished, 48),
             (HandshakeType::KeyUpdate, 1),
             (HandshakeType::ServerHelloDone, 0),
         ] {
             let mut at_limit = HandshakeReader::new();
-            at_limit.feed(&header(kind, longest));
+            at_limit.feed(&header(kind, longest)).unwrap();
             assert_eq!(
                 at_limit
                     .next_message(&[kind])
@@ -210,12 +260,48 @@ mod tests {
             );
 
             let mut past_limit = HandshakeReader::new();
-            past_limit.feed(&header(kind, longest + 1));
+            past_limit.feed(&header(kind, longest + 1)).unwrap();
             assert_eq!(
                 past_limit.next_message(&[kind]),
                 Err(TlsError::Decode),
                 "{kind:?}: 상한을 넘는 길이를 받아들였습니다"
             );
         }
+    }
+
+    #[test]
+    /// Even the longest Certificate the length field allows holds only what the budget gives, and
+    /// a message taken whole gives its room back.
+    fn a_message_still_arriving_holds_only_what_its_budget_gives() {
+        let budget = Arc::new(Budget::new(64 * 1024));
+        let mut reader = HandshakeReader::drawing_on(budget.clone());
+        reader
+            .feed(&header(HandshakeType::Certificate, 0xff_ffff))
+            .unwrap();
+        assert_eq!(reader.next_message(&[HandshakeType::Certificate]), Ok(None));
+        let record = [0; crate::record::MAX_FRAGMENT];
+        let refused = (0..0xff_ffff / record.len()).find_map(|_| reader.feed(&record).err());
+        assert_eq!(
+            refused,
+            Some(TlsError::Internal),
+            "예산이 주지 않은 만큼 메시지를 모았습니다"
+        );
+        assert!(budget.used() <= budget.limit());
+        drop(reader);
+        assert_eq!(budget.used(), 0, "읽기를 버려도 몫이 남았습니다");
+
+        let mut reader = HandshakeReader::drawing_on(budget.clone());
+        reader.feed(&header(HandshakeType::KeyUpdate, 1)).unwrap();
+        reader.feed(&[0]).unwrap();
+        assert!(budget.used() > 0);
+        assert!(reader
+            .next_message(&[HandshakeType::KeyUpdate])
+            .unwrap()
+            .is_some());
+        assert_eq!(
+            budget.used(),
+            0,
+            "다 꺼낸 메시지의 몫을 돌려주지 않았습니다"
+        );
     }
 }

@@ -326,7 +326,7 @@ impl TlsConnection {
                     return Err(TlsError::UnexpectedMessage);
                 }
                 let had_pending = self.post_handshake.has_pending();
-                self.post_handshake.feed(&pt);
+                self.post_handshake.feed(&pt)?;
                 let accepts: &[HandshakeType] = if self.is_client {
                     &[HandshakeType::NewSessionTicket, HandshakeType::KeyUpdate]
                 } else {

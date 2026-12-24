@@ -58,7 +58,8 @@ pub use x509::X509;
 /// certificate at 64 characters a line.
 pub const MAX_CHAIN_PEM: u64 = {
     let entries = cert::MAX_CERTIFICATE_ENTRIES as u64;
-    let base64 = (4 * (handshake::MAX_CERTIFICATE_MESSAGE as u64 + 2 * entries)).div_ceil(3);
+    let message = handshake::HandshakeType::Certificate.max_len() as u64;
+    let base64 = (4 * (message + 2 * entries)).div_ceil(3);
     let lines = base64 / 64 + entries;
     let armor = "-----BEGIN CERTIFICATE-----\r\n-----END CERTIFICATE-----\r\n\r\n".len() as u64;
     base64 + 2 * lines + entries * armor
@@ -284,9 +285,9 @@ mod tests {
         let full = msg.encode();
         let accepts = [HandshakeType::ServerHello];
         let mut hr = HandshakeReader::new();
-        hr.feed(&full[..20]);
+        hr.feed(&full[..20]).unwrap();
         assert!(hr.next_message(&accepts).unwrap().is_none());
-        hr.feed(&full[20..]);
+        hr.feed(&full[20..]).unwrap();
         assert_eq!(hr.next_message(&accepts).unwrap().unwrap(), msg);
     }
 

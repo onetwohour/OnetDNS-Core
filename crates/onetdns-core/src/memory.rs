@@ -49,6 +49,8 @@ pub enum Holder {
     ControlRequests,
     /// Tickets for resuming encrypted connections to authoritative servers.
     AuthorityTickets,
+    /// TLS handshake messages still arriving.
+    HandshakeMessages,
 }
 
 impl Holder {
@@ -64,7 +66,8 @@ impl Holder {
             | Self::SharedCacheWrites
             | Self::FirstFrames
             | Self::ControlRequests
-            | Self::AuthorityTickets => 9,
+            | Self::AuthorityTickets
+            | Self::HandshakeMessages => 10,
         };
         limit() / 2 / holders
     }
@@ -208,6 +211,11 @@ impl Buffer {
         }
         self.bytes.extend_from_slice(more);
         true
+    }
+
+    /// Drops the first `count` bytes. Their room stays, paid for, for the bytes that come next.
+    pub fn consume(&mut self, count: usize) {
+        self.bytes.drain(..count);
     }
 
     /// The bytes, and the share that pays for them until its owner lets it go.
@@ -553,6 +561,7 @@ mod tests {
             FirstFrames,
             ControlRequests,
             AuthorityTickets,
+            HandshakeMessages,
         ];
         assert!(holders.iter().all(|holder| holder.bytes() > 0));
         assert!(

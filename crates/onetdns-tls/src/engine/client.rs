@@ -248,7 +248,7 @@ impl ClientHandshake {
         if self.stranded_input || level != self.receive_level() {
             return Err(TlsError::UnexpectedMessage);
         }
-        self.hr.feed(data);
+        self.hr.feed(data)?;
         while let Some(msg) = self.hr.next_message(self.accepts())? {
             match self.state {
                 CState::ExpectServerHello => self.on_server_hello(&msg)?,
