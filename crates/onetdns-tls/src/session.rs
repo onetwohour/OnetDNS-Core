@@ -54,6 +54,16 @@ impl TlsSession {
         age_secs < self.lifetime_secs.min(MAX_TICKET_LIFETIME_SECS) as u64
     }
 
+    /// Bytes the session holds in memory, itself and its allocations, counted by capacity.
+    pub fn footprint(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self.server_name.capacity()
+            + self.psk.capacity()
+            + self.ticket.capacity()
+            + self.alpn.as_ref().map_or(0, Vec::capacity)
+            + self.server_transport_params.capacity()
+    }
+
     /// None for an unknown suite. RFC 8446 lets a PSK be used with another suite that has the same
     /// hash.
     pub(crate) fn hash(&self) -> Option<crate::keyschedule::Hash> {

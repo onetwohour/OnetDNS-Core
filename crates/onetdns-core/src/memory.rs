@@ -47,6 +47,8 @@ pub enum Holder {
     FirstFrames,
     /// Management API requests, read before a thread takes the connection.
     ControlRequests,
+    /// Tickets for resuming encrypted connections to authoritative servers.
+    AuthorityTickets,
 }
 
 impl Holder {
@@ -61,7 +63,8 @@ impl Holder {
             | Self::ExtraWorkers
             | Self::SharedCacheWrites
             | Self::FirstFrames
-            | Self::ControlRequests => 8,
+            | Self::ControlRequests
+            | Self::AuthorityTickets => 9,
         };
         limit() / 2 / holders
     }
@@ -549,6 +552,7 @@ mod tests {
             SharedCacheWrites,
             FirstFrames,
             ControlRequests,
+            AuthorityTickets,
         ];
         assert!(holders.iter().all(|holder| holder.bytes() > 0));
         assert!(

@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
+use onetdns_core::memory::Holder;
 use onetdns_core::{BoundedMap, Sharded};
 use onetdns_proto::Message;
 use onetdns_tls::{
@@ -40,9 +41,6 @@ const MAX_PROBES: usize = 16;
 
 /// Each new connection uses one, and the pool keeps this many connections to a server.
 const TICKETS_PER_SERVER: usize = crate::idle::IDLE_PER_SERVER;
-
-/// Only servers that answer over DoQ have tickets, far fewer than `MAX_SERVERS`.
-const MAX_TICKET_SERVERS: usize = 4096;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Encryption {
@@ -408,7 +406,11 @@ fn unauthenticated_config(endpoint: SocketAddr, encryption: Encryption) -> Clien
         insecure_verifier: Some(InsecureVerifier::dangerously_disable_certificate_verification()),
         alpn: vec![encryption.alpn().to_vec()],
         client_cert: None,
-        session: if resumes { take_ticket(endpoint) } else { None },
+        session: if resumes {
+            tickets().take(endpoint, onetdns_core::unix_now_ms())
+        } else {
+            None
+        },
         enable_early_data: resumes,
         send_key_share: true,
         key_exchange: KeyExchangePolicy::PreferHybrid,
@@ -417,39 +419,57 @@ fn unauthenticated_config(endpoint: SocketAddr, encryption: Encryption) -> Clien
 
 /// Kept apart from the upstreams' tickets: resuming skips the certificate check, and these
 /// handshakes checked none.
-fn tickets() -> &'static Mutex<BoundedMap<SocketAddr, Vec<TlsSession>>> {
-    static TICKETS: OnceLock<Mutex<BoundedMap<SocketAddr, Vec<TlsSession>>>> = OnceLock::new();
-    TICKETS.get_or_init(|| Mutex::new(BoundedMap::new(MAX_TICKET_SERVERS)))
+fn tickets() -> MutexGuard<'static, Tickets> {
+    static TICKETS: OnceLock<Mutex<Tickets>> = OnceLock::new();
+    TICKETS
+        .get_or_init(|| Mutex::new(Tickets::new(Holder::AuthorityTickets.bytes())))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// Each ticket is used once (RFC 9539), newest first.
-fn take_ticket(endpoint: SocketAddr) -> Option<TlsSession> {
-    let now = onetdns_core::unix_now_ms();
-    let mut tickets = tickets()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let stack = tickets.get_mut(&endpoint)?;
-    stack.retain(|ticket| ticket.is_fresh(now));
-    let ticket = stack.pop();
-    if stack.is_empty() {
-        tickets.pop(&endpoint);
-    }
-    ticket
-}
+/// The tickets of each server. A server picks how big its tickets are and an attacker picks the
+/// servers, so each server is charged what its tickets hold.
+struct Tickets(BoundedMap<SocketAddr, Vec<TlsSession>>);
 
-fn keep_ticket(endpoint: SocketAddr, new: Option<TlsSession>) {
-    let Some(new) = new else {
-        return;
-    };
-    let mut tickets = tickets()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let mut stack = tickets.pop(&endpoint).unwrap_or_default();
-    if stack.len() == TICKETS_PER_SERVER {
-        stack.remove(0);
+impl Tickets {
+    /// What a server takes in the table apart from its tickets.
+    const PLACE: usize = BoundedMap::<SocketAddr, Vec<TlsSession>>::ENTRY_BYTES;
+
+    /// No server weighs less than its place and one session, so the count never binds before the
+    /// bytes do.
+    fn new(bytes: usize) -> Self {
+        let lightest = Self::PLACE + std::mem::size_of::<TlsSession>();
+        Self(BoundedMap::weighted(
+            bytes / lightest,
+            bytes,
+            RandomState::new(),
+        ))
     }
-    stack.push(new);
-    tickets.put(endpoint, stack);
+
+    /// Each ticket is used once (RFC 9539), newest first.
+    fn take(&mut self, endpoint: SocketAddr, now_ms: u64) -> Option<TlsSession> {
+        let stack = self.0.get_mut(&endpoint)?;
+        stack.retain(|ticket| ticket.is_fresh(now_ms));
+        let ticket = stack.pop();
+        if stack.is_empty() {
+            self.0.pop(&endpoint);
+        }
+        ticket
+    }
+
+    fn keep(&mut self, endpoint: SocketAddr, new: TlsSession) {
+        let mut stack = self
+            .0
+            .peek_mut(&endpoint)
+            .map(std::mem::take)
+            .unwrap_or_default();
+        if stack.len() == TICKETS_PER_SERVER {
+            stack.remove(0);
+        }
+        stack.push(new);
+        let bytes = Self::PLACE + stack.iter().map(TlsSession::footprint).sum::<usize>();
+        self.0.put_weighted(endpoint, stack, bytes);
+    }
 }
 
 impl EncryptedConn {
@@ -582,7 +602,9 @@ fn ask_dot(
 /// Tickets arrive after the handshake, so any answered exchange may bring one.
 fn put_idle(key: PoolKey, mut conn: EncryptedConn) {
     if let EncryptedConn::Doq(doq) = &mut conn {
-        keep_ticket(key.1, doq.take_new_session());
+        if let Some(ticket) = doq.take_new_session() {
+            tickets().keep(key.1, ticket);
+        }
     }
     pool().put(key, conn);
 }
@@ -1119,6 +1141,41 @@ mod tests {
         assert_eq!(response.answers[0].rdata, RData::A(ANSWER));
         assert_eq!(peers.load(Ordering::SeqCst), 2);
         assert_eq!(early.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn tickets_hold_no_more_than_their_bytes() {
+        let bytes = 4 << 20;
+        let mut tickets = Tickets::new(bytes);
+        let largest = TlsSession {
+            server_name: String::new(),
+            suite: 0,
+            psk: Vec::new(),
+            ticket: vec![0; usize::from(u16::MAX)],
+            lifetime_secs: 3600,
+            age_add: 0,
+            max_early_data: 0,
+            alpn: None,
+            server_transport_params: vec![0; usize::from(u16::MAX)],
+            obtained_at_ms: onetdns_core::unix_now_ms(),
+        };
+        let servers = u8::try_from(2 * bytes / (TICKETS_PER_SERVER * largest.footprint())).unwrap();
+        for server in 0..servers {
+            for _ in 0..TICKETS_PER_SERVER {
+                tickets.keep(([192, 0, 2, server], 853).into(), largest.clone());
+            }
+        }
+        let held: usize = tickets
+            .0
+            .iter()
+            .flat_map(|(_, stack)| stack)
+            .map(TlsSession::footprint)
+            .sum();
+        assert!(held > 0, "티켓을 하나도 쥐지 않았습니다");
+        assert!(
+            held <= bytes,
+            "티켓이 받은 바이트보다 많이 쥐었습니다: {held} > {bytes}"
+        );
     }
 
     fn doq_query(endpoint: SocketAddr, name: &str) -> crate::AuthorityQuery {
