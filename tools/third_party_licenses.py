@@ -68,8 +68,8 @@ def fail(message: str) -> NoReturn:
 
 
 def cargo(*args: str) -> str:
-    return subprocess.run(["cargo", *args, "--locked"], cwd=ROOT, check=True, stdout=subprocess.PIPE,
-                          text=True, encoding="utf-8").stdout
+    return subprocess.run(["cargo", "--color=never", *args, "--locked"], cwd=ROOT, check=True,
+                          stdout=subprocess.PIPE, text=True, encoding="utf-8").stdout
 
 
 def release_targets() -> list[str]:

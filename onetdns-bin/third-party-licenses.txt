@@ -71,7 +71,7 @@ digest 0.10.7, MIT License
 digest 0.11.3, MIT License
     Copyright (c) 2017-2025 RustCrypto Developers
     Copyright (c) 2017 Artyom Pavlov
-ecdsa 0.17.0, MIT License
+ecdsa 0.17.1, MIT License
     Copyright (c) 2018-2026 RustCrypto Developers
 ed25519 3.0.0, MIT License
     Copyright (c) 2018-2026 RustCrypto Developers
