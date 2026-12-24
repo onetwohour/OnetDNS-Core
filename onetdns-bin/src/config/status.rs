@@ -1,5 +1,8 @@
 //! Whether the config file holds the settings that run.
 
+use std::ops::Deref;
+use std::sync::{Mutex, MutexGuard};
+
 use onetdns_config::Config;
 use onetdns_control::SavedConfig;
 use onetdns_core::{MutexExt, SecretString};
@@ -9,6 +12,47 @@ use super::{
     service_restart_keys,
 };
 use crate::generation::StartFailureSlot;
+
+/// The config text as a request that does not edit it holds it. Such requests take turns for as
+/// long as they hold the text: each also holds the config it builds from the text, which its
+/// request memory does not count and nothing bounds, so one at a time keeps that to one config's
+/// worth however many arrive at once. Edits take the config write lock instead, so a run of reads
+/// cannot hold them up.
+pub(crate) struct SavedText {
+    text: SecretString,
+    _turn: MutexGuard<'static, ()>,
+}
+
+impl SavedText {
+    fn turn() -> MutexGuard<'static, ()> {
+        static TURN: Mutex<()> = Mutex::new(());
+        TURN.lock_recover()
+    }
+
+    /// Reads the file at `path` once the requests before have let their text go.
+    pub(crate) fn read(path: &std::path::Path) -> Result<Self, String> {
+        let turn = Self::turn();
+        let text = Config::read_text(path).map_err(|error| error.to_string())?;
+        Ok(Self {
+            text: SecretString::from(text),
+            _turn: turn,
+        })
+    }
+
+    /// `text`, for a server that started without a config file.
+    pub(crate) fn started(text: SecretString) -> Self {
+        let turn = Self::turn();
+        Self { text, _turn: turn }
+    }
+}
+
+impl Deref for SavedText {
+    type Target = SecretString;
+
+    fn deref(&self) -> &SecretString {
+        &self.text
+    }
+}
 
 /// The config as written in the file, tagged with the text it was read from.
 pub(crate) fn saved_config(path: Option<&std::path::Path>, runtime: &Config) -> SavedConfig {
@@ -24,7 +68,7 @@ pub(crate) fn saved_config(path: Option<&std::path::Path>, runtime: &Config) -> 
             onetdns_core::json::escape(error)
         )
     };
-    match read(path) {
+    match SavedText::read(path) {
         Ok(text) => SavedConfig {
             json: Config::from_toml_str(&text).map_or_else(
                 |error| invalid(&error.to_string()),
@@ -41,7 +85,7 @@ pub(crate) fn saved_config(path: Option<&std::path::Path>, runtime: &Config) -> 
 
 /// The tag `saved_config` gives the file as it is now.
 pub(crate) fn saved_config_etag(path: Option<&std::path::Path>) -> Option<String> {
-    let text = read(path?).ok()?;
+    let text = SavedText::read(path?).ok()?;
     Some(onetdns_control::config_etag(&text))
 }
 
@@ -56,12 +100,6 @@ fn config_changed_keys_for_status(
     let changed = config_changed_keys(runtime, &desired);
     let restart = service_restart_keys(runtime, &desired, &changed);
     (changed, restart)
-}
-
-fn read(path: &std::path::Path) -> Result<SecretString, String> {
-    Config::read_text(path)
-        .map(SecretString::from)
-        .map_err(|error| error.to_string())
 }
 
 fn pending(text: &str, runtime: &Config) -> Result<(Vec<String>, Vec<String>), String> {
@@ -90,9 +128,9 @@ pub(crate) fn config_status_json(
         None => ("runtime", Ok((Vec::new(), Vec::new()))),
         Some(path) => (
             "disk",
-            read(path).and_then(|text| {
+            SavedText::read(path).and_then(|text| {
                 if let Some(failure) = failed.lock_recover().as_ref() {
-                    if failure.text == text {
+                    if failure.text == *text {
                         start_error = escape(&failure.error);
                     }
                 }
@@ -124,7 +162,7 @@ pub(crate) fn file_runs(path: Option<&std::path::Path>, runtime: &Config) -> Res
     let Some(path) = path else {
         return Ok(());
     };
-    let (changed, _) = read(path)
+    let (changed, _) = SavedText::read(path)
         .and_then(|text| pending(&text, runtime))
         .map_err(|error| {
             format!("Fix the configuration file before restarting into another version: {error}")

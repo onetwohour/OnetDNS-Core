@@ -13,7 +13,9 @@ pub(crate) mod preflight;
 mod status;
 mod write_lock;
 
-pub(crate) use status::{config_status_json, file_runs, saved_config, saved_config_etag};
+pub(crate) use status::{
+    config_status_json, file_runs, saved_config, saved_config_etag, SavedText,
+};
 pub(crate) use write_lock::{config_write_lock, ConfigWriteGuard};
 
 use std::net::SocketAddr;

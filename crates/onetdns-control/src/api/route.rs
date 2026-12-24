@@ -26,8 +26,7 @@ pub fn control_mutation_lock() -> &'static Mutex<()> {
     CONTROL_MUTATION_LOCK.get_or_init(|| Mutex::new(()))
 }
 
-/// Some POSTs, such as validation and dry runs, change nothing; locking them would make
-/// read-only requests wait on each other.
+/// Some POSTs, such as validation and dry runs, change nothing, so they do not wait for changes.
 pub(super) fn is_state_changing_request(method: &str, path: &str) -> bool {
     match method {
         "PUT" | "PATCH" | "DELETE" => true,
