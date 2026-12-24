@@ -12,5 +12,8 @@ onetdns-runtime.workspace = true
 onetdns-dnssec.workspace = true
 zeroize.workspace = true
 
+[dev-dependencies]
+onetdns-core = { workspace = true, features = ["test-scratch"] }
+
 [lints]
 workspace = true

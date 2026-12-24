@@ -165,8 +165,8 @@ fn an_entry_whose_state_the_snapshot_cannot_hold_is_refused() {
 }
 
 #[test]
-/// One that fills the config file and deletes every other shared key is as long as a change gets.
-fn the_longest_change_that_applies_fits_in_an_entry() {
+/// One that writes `MAX_CHANGE_BYTES` and deletes every other shared key.
+fn the_largest_change_fits_in_an_entry() {
     let dir = ScratchDir::new();
     use onetdns_core::json::Json;
     let (_, context) = applying_to_file(&dir, "");
@@ -182,7 +182,7 @@ fn the_longest_change_that_applies_fits_in_an_entry() {
         assert_eq!(patch.len(), MAX_RAFT_KEYS);
         raft_command(Json::Obj(patch))
     };
-    let filled = onetdns_config::MAX_CONFIG_BYTES - "block_rules = [\"\"]\n".len();
+    let filled = crate::config::edit::MAX_CHANGE_BYTES - "block_rules = [\"\"]\n".len();
 
     let longest = change(filled);
     context.config_after(&longest).unwrap();
@@ -191,7 +191,6 @@ fn the_longest_change_that_applies_fits_in_an_entry() {
         "{} > {MAX_RAFT_COMMAND_BYTES}",
         longest.len()
     );
-    assert!(context.config_after(&change(filled + 1)).is_err());
 
     let mut too_many = vec![("cache_size".to_string(), Json::Num(1.0))];
     too_many.extend((0..MAX_RAFT_KEYS).map(|n| (format!("key{n}"), Json::Null)));
@@ -300,7 +299,7 @@ fn raft_snapshot_rejects_nested_null_and_excessive_depth() {
 }
 
 #[test]
-/// The cluster must replicate any value the config file accepts, however many items it has.
+/// An entry carries a value of any number of items that fits its bytes.
 fn a_long_array_of_short_values_replicates() {
     use onetdns_core::json::Json;
     let rules = vec![Json::Str("a".to_string()); 150_000];
@@ -308,7 +307,7 @@ fn a_long_array_of_short_values_replicates() {
         "block_rules".to_string(),
         Json::Arr(rules.clone()),
     )]));
-    assert!(command.len() < onetdns_config::MAX_CONFIG_BYTES);
+    assert!(command.len() <= MAX_RAFT_COMMAND_BYTES);
     let mut state = RaftConfigSnapshot::default();
     state.merge(decode_raft_command_patch(&command).unwrap());
     let restored = RaftConfigSnapshot::decode(&state.encode().unwrap()).unwrap();
@@ -666,15 +665,6 @@ fn an_entry_that_would_not_apply_here_is_refused_before_it_is_proposed() {
     assert!(context(None, RaftConfigSnapshot::default())
         .config_after(br#"{"patch":{"blocked_response_ttl":11}}"#)
         .is_err());
-
-    // A request wrote this rule raw and it fits; applying escapes each character, six bytes for
-    // two, and the file no longer fits.
-    let rule = "\u{85}".repeat(200_000);
-    std::fs::write(&file_path, format!("block_rules = [\"{rule}\"]\n")).unwrap();
-    let error = with_file
-        .config_after(rules_entry(&rule).as_bytes())
-        .unwrap_err();
-    assert!(error.contains("size limit"), "{error}");
 }
 
 #[test]

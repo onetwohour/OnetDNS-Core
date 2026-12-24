@@ -892,7 +892,8 @@ pub(crate) fn parse_cluster_proposal(body: &str) -> Result<onetdns_core::json::J
 /// check any other name. The agreed state merges changes by key, so it holds no more.
 const MAX_RAFT_KEYS: usize = keys::SHARED.count;
 
-/// The longest change that can apply, wrapped as the log entry `raft_command` writes.
+/// Room for a change to shared settings that writes at most `MAX_CHANGE_BYTES`, wrapped as the log
+/// entry `raft_command` writes.
 const MAX_RAFT_COMMAND_BYTES: usize =
     crate::config::edit::max_patch_bytes(&keys::SHARED) + r#"{"patch":}"#.len();
 

@@ -8,8 +8,6 @@ use crate::keys::{Config, KEYS};
 use crate::mode::Mode;
 use crate::toml::Value;
 
-pub const MAX_CONFIG_BYTES: usize = 1024 * 1024;
-
 impl Config {
     /// Refuses unknown keys.
     pub fn from_toml_str(s: &str) -> Result<Self, ConfigError> {
@@ -18,11 +16,10 @@ impl Config {
         Ok(cfg)
     }
 
-    /// `from_toml_str` without `validate`: the size, the TOML and the type of every key, which is
-    /// all a config needs to be stored and read back. For a caller that keeps a config whose values
-    /// do not fit together.
+    /// `from_toml_str` without `validate`: the TOML and the type of every key, which is all a
+    /// config needs to be stored and read back. For a caller that keeps a config whose values do
+    /// not fit together.
     pub fn from_toml_str_unvalidated(s: &str) -> Result<Self, ConfigError> {
-        check_size(s)?;
         let value = crate::toml::parse(s).map_err(ConfigError::Parse)?;
         decode_config(&value)
     }
@@ -33,7 +30,6 @@ impl Config {
         current: &str,
         proposed: &str,
     ) -> Result<(Vec<String>, Vec<String>, Vec<String>), ConfigError> {
-        check_size(proposed)?;
         let cur = crate::toml::parse(current)
             .unwrap_or(crate::toml::Value::Table(std::collections::BTreeMap::new()));
         let new = crate::toml::parse(proposed).map_err(ConfigError::Parse)?;
@@ -72,16 +68,10 @@ impl Config {
         }
     }
 
-    /// Checks the size limit before parsing.
+    /// Read whatever its size, since the operator writes it.
     pub fn read_text(path: &std::path::Path) -> Result<String, ConfigError> {
-        let limit = MAX_CONFIG_BYTES as u64;
-        let bytes = onetdns_core::fs::read_bytes_limited(path, limit).map_err(|e| {
-            if e.kind() == std::io::ErrorKind::FileTooLarge {
-                ConfigError::Invalid("The configuration file exceeds the size limit".into())
-            } else {
-                ConfigError::Io(format!("{}: {e}", path.display()))
-            }
-        })?;
+        let bytes = onetdns_core::fs::read_regular(path)
+            .map_err(|e| ConfigError::Io(format!("{}: {e}", path.display())))?;
         String::from_utf8(bytes)
             .map_err(|_| ConfigError::Parse("The configuration file is not valid UTF-8".into()))
     }
@@ -105,15 +95,6 @@ impl std::fmt::Display for ConfigError {
 }
 
 impl std::error::Error for ConfigError {}
-
-fn check_size(text: &str) -> Result<(), ConfigError> {
-    if text.len() > MAX_CONFIG_BYTES {
-        return Err(ConfigError::Invalid(
-            "The configuration file exceeds the size limit".into(),
-        ));
-    }
-    Ok(())
-}
 
 /// Refuses negative values in unsigned slots.
 fn reject_negative_ints(v: &Value, path: &str) -> Result<(), ConfigError> {
@@ -304,9 +285,19 @@ blocked_services = ["youtube"]
     }
 
     #[test]
-    fn rejects_oversized_config_before_parsing() {
-        let oversized = " ".repeat(MAX_CONFIG_BYTES + 1);
-        assert!(Config::from_toml_str(&oversized).is_err());
+    /// The operator writes the config, and a zone with thousands of signed children takes
+    /// megabytes.
+    fn a_config_of_any_size_reads() {
+        let rules: Vec<_> = (0..100_000)
+            .map(|n| format!("\"blocked{n}.example\""))
+            .collect();
+        let text = format!("block_rules = [{}]\n", rules.join(", "));
+        assert!(text.len() > 2 << 20);
+        let dir = onetdns_core::test_scratch::ScratchDir::new();
+        let path = dir.join("OnetDNS.toml");
+        std::fs::write(&path, &text).unwrap();
+        let cfg = Config::load_or_default(Some(&path)).unwrap();
+        assert_eq!(cfg.block_rules.len(), rules.len());
     }
 
     #[test]
@@ -324,8 +315,6 @@ blocked_services = ["youtube"]
             ["no_such_key"],
             "키를 판단하지 않고 비교만 해야 합니다"
         );
-        let oversized = format!("min_ttl = 5\n{}", " ".repeat(MAX_CONFIG_BYTES));
-        assert!(Config::diff_toml(cur, &oversized).is_err());
     }
 
     #[test]
@@ -336,17 +325,10 @@ blocked_services = ["youtube"]
         assert!(Config::from_toml_str(looping).is_err());
         let cfg = Config::from_toml_str_unvalidated(looping).unwrap();
         assert_eq!(cfg.upstreams, [std::net::IpAddr::from([127, 0, 0, 1])]);
-        let oversized = format!("{looping}{}", " ".repeat(MAX_CONFIG_BYTES));
-        for text in [
-            "no_such_key = 1\n",
-            "listen = 1\n",
-            "listen = [\n",
-            oversized.as_str(),
-        ] {
+        for text in ["no_such_key = 1\n", "listen = 1\n", "listen = [\n"] {
             assert!(
                 Config::from_toml_str_unvalidated(text).is_err(),
-                "읽을 수 없는 텍스트를 받아들였습니다: {}",
-                &text[..text.len().min(40)]
+                "읽을 수 없는 텍스트를 받아들였습니다: {text}"
             );
         }
     }

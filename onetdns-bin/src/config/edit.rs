@@ -510,14 +510,14 @@ pub(crate) fn json_to_toml_literal(v: &onetdns_core::json::Json) -> Result<Strin
     })
 }
 
-/// The longest compact JSON patch over `keys` whose result fits the config file's limit. Applying
-/// writes each value as a `key = value` line, never shorter than the `"key":value,` the patch
-/// carries, so the values fit in `MAX_CONFIG_BYTES`; only deleted keys add `"key":null,` beyond it.
+/// The config lines one change through the management API or the cluster is sized to carry.
+pub(crate) const MAX_CHANGE_BYTES: usize = 1024 * 1024;
+
+/// Long enough for every compact JSON patch over `keys` that writes at most `MAX_CHANGE_BYTES`.
+/// Applying writes each value as a `key = value` line, never shorter than the `"key":value,` the
+/// patch carries; only deleted keys add `"key":null,` beyond it.
 pub(crate) const fn max_patch_bytes(keys: &KeyTotals) -> usize {
-    onetdns_config::MAX_CONFIG_BYTES
-        + "{}".len()
-        + keys.name_bytes
-        + keys.count * r#""":null,"#.len()
+    MAX_CHANGE_BYTES + "{}".len() + keys.name_bytes + keys.count * r#""":null,"#.len()
 }
 
 /// No config value nests deeper.

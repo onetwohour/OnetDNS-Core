@@ -25,11 +25,10 @@ ABSENT = 100_000
 HOT = 10_000
 # Names a miss scenario asks once each: 20 seconds at 100k queries a second.
 UNIQUE = 2_000_000
-# Zones in each delegation hierarchy and names in each: 200,000 names keep a recursion leg cold.
-# The signed leaf's config lists every zone, so the zone count keeps it under OnetDNS's 1 MiB
-# config limit.
-ZONES = 2_000
-NAMES_PER_ZONE = 100
+# Zones in each delegation hierarchy and names in each: 200,000 names keep a recursion leg cold,
+# and one name in ten is the first of its zone.
+ZONES = 20_000
+NAMES_PER_ZONE = 10
 SEED = 20261209
 
 
@@ -210,7 +209,8 @@ class Fixtures:
 
         made_by = hashlib.sha256(script.read_bytes()).hexdigest()
         return self._made(self.root / ("hierarchy-dnssec" if dnssec else "hierarchy"), make,
-                          f"{ROOT} {TLD} {LEAF} {NETWORK} {self.workers} {made_by}")
+                          f"{ROOT} {TLD} {LEAF} {NETWORK} {self.workers} {ZONES} "
+                          f"{NAMES_PER_ZONE} {made_by}")
 
     def certificate(self) -> tuple[Path, Path, Path]:
         """PEM certificate and key, and the two in PKCS #12 for engines that read only that."""

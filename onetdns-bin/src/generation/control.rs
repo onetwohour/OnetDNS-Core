@@ -75,7 +75,7 @@ impl ServeShared {
             controls: Arc::new(controls),
             readiness,
             proxy,
-            // The longest request is a config change; a TOML fragment is no longer than the file.
+            // The longest request is a config change.
             max_body: crate::config::edit::max_patch_bytes(&crate::config::keys::ALL),
         })
     }
