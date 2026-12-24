@@ -1,12 +1,13 @@
 //! Admission: a connection gets a thread only once its request header is complete, within the connection and byte budgets.
 
-use std::io::{Read, Write};
+use std::io::{IoSlice, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use onetdns_core::memory::{Budget, Buffer, Holder, Replay, Share};
 use onetdns_core::poll::{AsSocket, Interest};
+use onetdns_core::tcp::send_by;
 use onetdns_core::MutexExt;
 use onetdns_tls::record::{ClientHelloScan, MAX_CLIENT_HELLO_PREFIX};
 
@@ -59,11 +60,10 @@ impl Write for RawTcp {
         match self {
             Self::Socket(socket) => {
                 let deadline = *socket.write_deadline.lock_recover();
-                if let Some(deadline) = deadline {
-                    let left = onetdns_core::tcp::time_left(deadline)?;
-                    socket.stream.set_write_timeout(Some(left))?;
+                match deadline {
+                    Some(deadline) => send_by(&socket.stream, &[IoSlice::new(buf)], deadline),
+                    None => (&socket.stream).write(buf),
                 }
-                (&socket.stream).write(buf)
             }
             Self::Relayed(relayed) => {
                 relayed.response.lock_recover().extend_from_slice(buf);
@@ -169,9 +169,16 @@ impl SharedTcp {
             .map_or(Ok(()), |stream| stream.set_read_timeout(timeout))
     }
 
-    fn set_write_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()> {
-        self.socket()
-            .map_or(Ok(()), |stream| stream.set_write_timeout(timeout))
+    /// Writes below any TLS layer, by `deadline`.
+    fn send_by(&self, bufs: &[IoSlice<'_>], deadline: Instant) -> std::io::Result<usize> {
+        match &self.socket {
+            RawTcp::Socket(socket) => send_by(&socket.stream, bufs, deadline),
+            RawTcp::Relayed(relayed) => {
+                let mut response = relayed.response.lock_recover();
+                bufs.iter().for_each(|buf| response.extend_from_slice(buf));
+                Ok(bufs.iter().map(|buf| buf.len()).sum())
+            }
+        }
     }
 
     pub(super) fn shutdown(&self, how: std::net::Shutdown) -> std::io::Result<()> {
@@ -251,8 +258,8 @@ impl onetdns_core::tcp::SocketTimeouts for AdmittedTcp {
         self.stream.set_read_timeout(timeout)
     }
 
-    fn set_write_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()> {
-        self.stream.set_write_timeout(timeout)
+    fn send_by(&self, bufs: &[IoSlice<'_>], deadline: Instant) -> std::io::Result<usize> {
+        self.stream.send_by(bufs, deadline)
     }
 }
 

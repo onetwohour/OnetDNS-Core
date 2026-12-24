@@ -3,10 +3,10 @@
 //! holds one of `limit` places, and together they cannot take the descriptors client connections,
 //! listeners and files need.
 
-use std::io::{self, Read, Write};
+use std::io::{self, IoSlice, Read, Write};
 use std::net::{SocketAddr, TcpStream, UdpSocket};
 use std::ops::{Deref, DerefMut};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::places::{Place, Places};
 
@@ -117,8 +117,8 @@ impl<S: crate::tcp::SocketTimeouts> crate::tcp::SocketTimeouts for Socket<S> {
         self.socket.set_read_timeout(timeout)
     }
 
-    fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
-        self.socket.set_write_timeout(timeout)
+    fn send_by(&self, bufs: &[IoSlice<'_>], deadline: Instant) -> io::Result<usize> {
+        self.socket.send_by(bufs, deadline)
     }
 }
 

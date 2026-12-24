@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use onetdns_core::admission::{ConnectionGuard, ConnectionLimiter};
 use onetdns_core::listen::{accept_may_continue, ACCEPT_RETRY};
 use onetdns_core::poll::{AsSocket, Bell, Interest, PollSet};
-use onetdns_core::tcp::DRAIN_IDLE;
+use onetdns_core::tcp::{WriteBy, DRAIN_IDLE};
 use onetdns_core::IpNet;
 use onetdns_proto::{Message, Writer};
 
@@ -18,21 +18,22 @@ use crate::{Handler, Now, RequestCtx, Transmit, Transport, WireDisposition};
 
 const PROXY_HEADER_DEADLINE: Duration = Duration::from_secs(5);
 
-/// Bounds how long a slow connection can take to send one message, from its first byte.
+/// Bounds how long a slow connection can take to send one message from its first byte, and to
+/// take one response.
 const DNS_MESSAGE_DEADLINE: Duration = Duration::from_secs(10);
 
 /// How long a connection waits for its next query when the handler sets no idle timeout.
 const TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Sends each response as a length-prefixed message; one that cannot be encoded becomes a
-/// SERVFAIL.
-struct Frames<'a, S> {
+/// Sends each response as a length-prefixed message through `send_frame`; one that cannot be
+/// encoded becomes a SERVFAIL.
+struct Frames<'a, F> {
     request: &'a Message,
     writer: &'a mut Writer,
-    stream: &'a mut S,
+    send_frame: F,
 }
 
-impl<S: Write> Transmit for Frames<'_, S> {
+impl<F: FnMut(&[u8]) -> io::Result<()>> Transmit for Frames<'_, F> {
     fn send(&mut self, response: &Message) -> Option<&[u8]> {
         self.writer.clear();
         if response.try_encode_into(self.writer).is_err() {
@@ -41,9 +42,17 @@ impl<S: Write> Transmit for Frames<'_, S> {
                 .try_encode_into(self.writer)
                 .ok()?;
         }
-        write_dns_frame(self.stream, &self.writer.buf).ok()?;
+        (self.send_frame)(&self.writer.buf).ok()?;
         Some(&self.writer.buf)
     }
+}
+
+/// Each response has its own DNS_MESSAGE_DEADLINE, however slowly the client reads.
+fn send_response(stream: &TcpStream, payload: &[u8]) -> io::Result<()> {
+    write_dns_frame(
+        &mut WriteBy::new(stream, Instant::now() + DNS_MESSAGE_DEADLINE),
+        payload,
+    )
 }
 
 /// Sends the length prefix and body in one vectored write, so the prefix does not leave in a
@@ -223,7 +232,6 @@ fn handle_conn<H: Handler>(
     if let Err(error) = stream
         .set_nonblocking(false)
         .and_then(|()| stream.set_read_timeout(Some(config.poll)))
-        .and_then(|()| stream.set_write_timeout(Some(DNS_MESSAGE_DEADLINE)))
     {
         note_tcp_drop(TcpDrop::SocketOptions, peer, &error.to_string());
         return;
@@ -284,7 +292,7 @@ fn handle_conn<H: Handler>(
         writer.clear();
         match handler.handle_tcp_wire(&body, &ctx, &mut writer, Now::read()) {
             WireDisposition::Respond => {
-                if write_dns_frame(&mut stream, &writer.buf).is_err() {
+                if send_response(&stream, &writer.buf).is_err() {
                     return;
                 }
                 continue;
@@ -302,7 +310,7 @@ fn handle_conn<H: Handler>(
                     if let Some(response) = handler.handle_unparsable(&body, &ctx) {
                         writer.clear();
                         if response.try_encode_into(&mut writer).is_ok()
-                            && write_dns_frame(&mut stream, &writer.buf).is_err()
+                            && send_response(&stream, &writer.buf).is_err()
                         {
                             return;
                         }
@@ -317,7 +325,7 @@ fn handle_conn<H: Handler>(
 
         if let Some(completed) =
             handler.handle_preencoded_stream(&request, &ctx, &mut writer, &mut |wire| {
-                write_dns_frame(&mut stream, wire).is_ok()
+                send_response(&stream, wire).is_ok()
             })
         {
             if !completed {
@@ -329,7 +337,7 @@ fn handle_conn<H: Handler>(
         let mut out = Frames {
             request: &request,
             writer: &mut writer,
-            stream: &mut stream,
+            send_frame: |wire: &[u8]| send_response(&stream, wire),
         };
         let completed = handler.handle_stream(&request, &ctx, &mut out);
         if !completed {
@@ -818,7 +826,7 @@ mod limit_tests {
             let mut out = Frames {
                 request: &request,
                 writer: &mut writer,
-                stream: &mut stream,
+                send_frame: |wire: &[u8]| write_dns_frame(&mut stream, wire),
             };
             let wire = out
                 .send(&response)

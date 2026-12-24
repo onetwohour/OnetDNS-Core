@@ -1,10 +1,12 @@
 //! TCP connections that read and write only within an absolute deadline. A fixed socket timeout
 //! lets a peer sending one byte at a time get a fresh timeout on every read and hold the connection
-//! forever, so each read and write sets the time left until the deadline. A connection watching
+//! forever, so each read sets the time left until the deadline. A send timeout cannot bound a
+//! write even so: BSD restarts it on every wait inside one send, so a peer reading a little at a
+//! time keeps a large write going. Writes go through [`send_by`] instead. A connection watching
 //! stop flags checks them every STOP_POLL while waiting, so stopping the server does not wait for
 //! the deadline. `start_connect` opens a connection without holding the thread for the handshake.
 
-use std::io::{self, Read, Write};
+use std::io::{self, IoSlice, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -22,7 +24,8 @@ pub const DRAIN_LIMIT: Duration = Duration::from_secs(3);
 
 pub trait SocketTimeouts {
     fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()>;
-    fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()>;
+    /// [`send_by`] on the socket under any wrapping.
+    fn send_by(&self, bufs: &[IoSlice<'_>], deadline: Instant) -> io::Result<usize>;
 }
 
 impl SocketTimeouts for TcpStream {
@@ -30,8 +33,8 @@ impl SocketTimeouts for TcpStream {
         TcpStream::set_read_timeout(self, timeout)
     }
 
-    fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
-        TcpStream::set_write_timeout(self, timeout)
+    fn send_by(&self, bufs: &[IoSlice<'_>], deadline: Instant) -> io::Result<usize> {
+        send_by(self, bufs, deadline)
     }
 }
 
@@ -41,6 +44,38 @@ pub fn time_left(deadline: Instant) -> io::Result<Duration> {
         .checked_duration_since(Instant::now())
         .filter(|left| !left.is_zero())
         .ok_or_else(|| io::ErrorKind::TimedOut.into())
+}
+
+/// Sends what the socket takes of `bufs`, waiting for room until `deadline`. TimedOut once the
+/// deadline has passed, even with room to spare.
+pub fn send_by(stream: &TcpStream, bufs: &[IoSlice<'_>], deadline: Instant) -> io::Result<usize> {
+    sys::send_by(stream, bufs, deadline)
+}
+
+/// A socket whose writes each end by one deadline, however slowly the peer reads.
+pub struct WriteBy<'a> {
+    stream: &'a TcpStream,
+    deadline: Instant,
+}
+
+impl<'a> WriteBy<'a> {
+    pub fn new(stream: &'a TcpStream, deadline: Instant) -> Self {
+        Self { stream, deadline }
+    }
+}
+
+impl Write for WriteBy<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        send_by(self.stream, &[IoSlice::new(buf)], self.deadline)
+    }
+
+    fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
+        send_by(self.stream, bufs, self.deadline)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 /// Starts connecting to `addr` and returns at once with a non-blocking socket that child processes
@@ -90,9 +125,10 @@ pub fn reset_on_close(stream: &TcpStream) -> io::Result<()> {
 
 #[cfg(unix)]
 mod sys {
-    use std::io;
+    use std::io::{self, IoSlice};
     use std::net::{SocketAddr, TcpStream};
-    use std::os::fd::FromRawFd;
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::time::Instant;
 
     use crate::posix;
 
@@ -144,13 +180,52 @@ mod sys {
     pub(super) fn reset_on_close(stream: &TcpStream) -> io::Result<()> {
         posix::reset_on_close(stream)
     }
+
+    /// macOS has no MSG_NOSIGNAL. The Rust runtime ignores SIGPIPE, so a closed peer is an EPIPE
+    /// error there too.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    const SEND_FLAGS: libc::c_int = libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL;
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    const SEND_FLAGS: libc::c_int = libc::MSG_DONTWAIT;
+
+    /// The send never waits, so only the poll does, and only until the deadline.
+    pub(super) fn send_by(
+        stream: &TcpStream,
+        bufs: &[IoSlice<'_>],
+        deadline: Instant,
+    ) -> io::Result<usize> {
+        // SAFETY: All-zero bits are a valid initial msghdr.
+        let mut message: libc::msghdr = unsafe { std::mem::zeroed() };
+        // IoSlice has the layout of iovec, and sendmsg only reads through the pointer.
+        message.msg_iov = bufs.as_ptr().cast_mut().cast();
+        message.msg_iovlen = bufs.len() as _;
+        loop {
+            let left = super::time_left(deadline)?;
+            // SAFETY: `message` points at `bufs`, which outlive the call.
+            let sent = unsafe { libc::sendmsg(stream.as_raw_fd(), &raw const message, SEND_FLAGS) };
+            if let Ok(sent) = usize::try_from(sent) {
+                return Ok(sent);
+            }
+            let error = io::Error::last_os_error();
+            match error.kind() {
+                io::ErrorKind::Interrupted => {}
+                io::ErrorKind::WouldBlock => {
+                    if !crate::poll::writable(stream, left)? {
+                        return Err(io::ErrorKind::TimedOut.into());
+                    }
+                }
+                _ => return Err(error),
+            }
+        }
+    }
 }
 
 #[cfg(windows)]
 mod sys {
-    use std::io;
+    use std::io::{self, IoSlice, Write};
     use std::net::{SocketAddr, TcpStream};
     use std::os::windows::io::{AsRawSocket, FromRawSocket, RawSocket};
+    use std::time::Instant;
 
     use crate::winsock;
 
@@ -172,6 +247,16 @@ mod sys {
 
     pub(super) fn reset_on_close(stream: &TcpStream) -> io::Result<()> {
         winsock::reset_on_close(stream.as_raw_socket() as usize)
+    }
+
+    /// Windows times out a blocking send as a whole, not each wait inside it.
+    pub(super) fn send_by(
+        mut stream: &TcpStream,
+        bufs: &[IoSlice<'_>],
+        deadline: Instant,
+    ) -> io::Result<usize> {
+        stream.set_write_timeout(Some(super::time_left(deadline)?))?;
+        stream.write_vectored(bufs)
     }
 }
 
@@ -331,8 +416,10 @@ impl<S: Write + SocketTimeouts> Write for DeadlineTcp<S> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         loop {
             let wait = self.wait(self.deadline)?;
-            self.stream.set_write_timeout(Some(wait))?;
-            match self.stream.write(buf) {
+            match self
+                .stream
+                .send_by(&[IoSlice::new(buf)], Instant::now() + wait)
+            {
                 Err(error) if self.waits_again(&error, self.deadline) => {}
                 result => return result,
             }
@@ -531,6 +618,48 @@ mod tests {
         peer.join().unwrap();
     }
 
+    /// `write` sends 64 MiB with 500 ms to go while the peer reads 256 KiB every 25 ms, so no wait
+    /// for room runs long and only a deadline on the whole write ends it in time. Windows loopback
+    /// takes the whole write at once.
+    #[cfg(unix)]
+    fn assert_a_slow_reader_cannot_stretch(
+        write: impl FnOnce(TcpStream, Instant, &[u8]) -> io::Result<()>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        let reader = std::thread::spawn(move || {
+            let mut chunk = vec![0u8; 256 * 1024];
+            while matches!(peer.read(&mut chunk), Ok(1..)) {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        });
+        let started = Instant::now();
+        let written = write(
+            server,
+            started + Duration::from_millis(500),
+            &vec![0u8; 64 * 1024 * 1024],
+        );
+        let took = started.elapsed();
+        reader.join().unwrap();
+        assert!(
+            matches!(&written, Err(error) if error.kind() == io::ErrorKind::TimedOut)
+                && took < Duration::from_secs(3),
+            "조금씩 읽는 상대가 쓰기를 기한 뒤로 늘림: {written:?}, {took:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_slow_reader_cannot_stretch_a_write_past_the_deadline() {
+        assert_a_slow_reader_cannot_stretch(|server, deadline, data| {
+            DeadlineTcp::new(server, deadline).write_all(data)
+        });
+        assert_a_slow_reader_cannot_stretch(|server, deadline, data| {
+            WriteBy::new(&server, deadline).write_all(data)
+        });
+    }
+
     #[test]
     /// Callers tell a timeout from other failures by the deadline having passed.
     fn a_socket_timeout_ending_before_the_deadline_waits_again() {
@@ -549,8 +678,8 @@ mod tests {
             fn set_read_timeout(&self, _: Option<Duration>) -> io::Result<()> {
                 Ok(())
             }
-            fn set_write_timeout(&self, _: Option<Duration>) -> io::Result<()> {
-                Ok(())
+            fn send_by(&self, _: &[IoSlice<'_>], _: Instant) -> io::Result<usize> {
+                Err(io::ErrorKind::Unsupported.into())
             }
         }
         let deadline = Instant::now() + Duration::from_secs(30);

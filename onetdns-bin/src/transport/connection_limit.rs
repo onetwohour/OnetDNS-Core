@@ -1,6 +1,6 @@
 //! Connection admission for encrypted TCP.
 
-use std::io::{self, Read, Write};
+use std::io::{self, IoSlice, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
@@ -93,8 +93,8 @@ impl onetdns_core::tcp::SocketTimeouts for PrefixedTcp {
         self.stream.set_read_timeout(timeout)
     }
 
-    fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
-        self.stream.set_write_timeout(timeout)
+    fn send_by(&self, bufs: &[IoSlice<'_>], deadline: Instant) -> io::Result<usize> {
+        onetdns_core::tcp::send_by(&self.stream, bufs, deadline)
     }
 }
 
