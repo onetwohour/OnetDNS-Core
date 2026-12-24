@@ -8,13 +8,12 @@ use std::net::IpAddr;
 
 use onetdns_core::mac::MacText;
 
-/// Bounds memory on large networks.
-const MAX_NEIGHBORS: usize = 65_536;
-
 /// The device behind each address. None marks an address two links give different hardware
 /// addresses, which names no device: link-local addresses repeat across links.
 pub(super) type Neighbors = HashMap<IpAddr, Option<MacText>>;
 
+/// Holds as many neighbors as the kernel's table, which the kernel bounds and spends more on per
+/// neighbor than this copy does.
 pub(super) fn read() -> io::Result<Neighbors> {
     let mut table = Table::default();
     system::read(&mut table)?;
@@ -29,17 +28,15 @@ impl Table {
         let Some(mac) = device(hardware) else {
             return;
         };
-        let full = self.0.len() >= MAX_NEIGHBORS;
         match self.0.entry(ip) {
             Entry::Occupied(mut known) => {
                 if *known.get() != Some(mac) {
                     known.insert(None);
                 }
             }
-            Entry::Vacant(slot) if !full => {
+            Entry::Vacant(slot) => {
                 slot.insert(Some(mac));
             }
-            Entry::Vacant(_) => {}
         }
     }
 }
@@ -283,7 +280,7 @@ mod netlink {
 
     use onetdns_core::mac::MacText;
 
-    use super::{device, Neighbors, Table, MAX_NEIGHBORS};
+    use super::{device, Neighbors, Table};
 
     const NLMSG_HDRLEN: usize = 16;
     const NDMSG_LEN: usize = 12;
@@ -363,7 +360,7 @@ mod netlink {
             // One of the links that disagreed may be gone.
             Some(None) => true,
             Some(Some(mac)) => now != Some(*mac),
-            None => now.is_some() && known.len() < MAX_NEIGHBORS,
+            None => now.is_some(),
         }
     }
 

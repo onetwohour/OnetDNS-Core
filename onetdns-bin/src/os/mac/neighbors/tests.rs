@@ -50,15 +50,6 @@ fn an_address_two_links_disagree_on_names_no_device() {
     );
 }
 
-#[test]
-fn the_table_stops_growing_at_its_limit() {
-    let mut table = Table::default();
-    for index in 0..=MAX_NEIGHBORS as u32 {
-        table.add(IpAddr::from((0x0a00_0000 + index).to_be_bytes()), &A);
-    }
-    assert_eq!(table.0.len(), MAX_NEIGHBORS);
-}
-
 /// A netlink message: header, then body, padded to four bytes.
 fn message(kind: u16, body: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
@@ -170,14 +161,6 @@ fn only_a_report_that_may_change_the_reading_counts() {
     assert!(
         changes(&whole[..whole.len() - 4]),
         "잘린 알림은 세야 합니다"
-    );
-
-    let full: Neighbors = (0..MAX_NEIGHBORS as u32)
-        .map(|index| (IpAddr::from((0x0a00_0000 + index).to_be_bytes()), None))
-        .collect();
-    assert!(
-        !netlink::changes(&whole, &full),
-        "표가 가득 찼으면 새 이웃은 세지 않아야 합니다"
     );
 }
 
