@@ -134,10 +134,14 @@ pub fn escape(s: &str) -> String {
 struct P<'a> {
     s: &'a [u8],
     i: usize,
+    /// Items of each container still to open, in the order they open.
+    sizes: std::vec::IntoIter<usize>,
+    /// Room to sort one object's keys, as many as the widest object has.
+    keys: Vec<usize>,
 }
 
 /// The parser is recursive, so this bound is the stack overflow defense: a few kilobytes of [[[[
-/// would overflow the stack without it.
+/// would overflow the stack without it. A container nested deeper is refused.
 const MAX_JSON_DEPTH: usize = 128;
 
 impl<'a> P<'a> {
@@ -146,11 +150,8 @@ impl<'a> P<'a> {
             self.i += 1;
         }
     }
-    /// Errors instead of recursing once depth passes MAX_JSON_DEPTH.
+    /// `depth` is how many containers hold the value.
     fn value(&mut self, depth: usize) -> Result<Json, String> {
-        if depth > MAX_JSON_DEPTH {
-            return Err("JSON nesting is too deep".into());
-        }
         self.ws();
         match self.s.get(self.i) {
             Some(b'{') => self.object(depth + 1),
@@ -185,10 +186,11 @@ impl<'a> P<'a> {
     /// Unescapes and checks surrogate pairs fully: a lone high or low surrogate is not a valid
     /// scalar value and would corrupt the string later. Unescaped control characters are rejected
     /// (RFC 8259). Text between escapes is copied a run at a time; a run ends before an ASCII byte,
-    /// so it holds whole characters.
+    /// so it holds whole characters. An escape is longer than what it stands for, so the string
+    /// never outgrows its text.
     fn string(&mut self) -> Result<String, String> {
         self.i += 1;
-        let mut out = String::new();
+        let mut out = String::with_capacity(closing_quote(self.s, self.i) - self.i);
         loop {
             let rest = &self.s[self.i..];
             let run = rest
@@ -307,9 +309,17 @@ impl<'a> P<'a> {
             .ok_or_else(|| "JSON number is out of range".to_string())?;
         Ok(Json::Num(number))
     }
-    fn array(&mut self, depth: usize) -> Result<Json, String> {
+    /// Steps into the container opening here, `depth` containers deep counting itself, and returns
+    /// how many items the scan found in it.
+    fn open(&mut self, depth: usize) -> Result<usize, String> {
+        if depth > MAX_JSON_DEPTH {
+            return Err("JSON nesting is too deep".into());
+        }
         self.i += 1;
-        let mut out = vec![];
+        Ok(self.sizes.next().unwrap_or(0))
+    }
+    fn array(&mut self, depth: usize) -> Result<Json, String> {
+        let mut out = Vec::with_capacity(self.open(depth)?);
         loop {
             self.ws();
             if self.s.get(self.i) == Some(&b']') {
@@ -331,8 +341,7 @@ impl<'a> P<'a> {
     /// Rejects duplicate keys. Taking the last value would let implementations disagree on which
     /// value counts, a path for config injection.
     fn object(&mut self, depth: usize) -> Result<Json, String> {
-        self.i += 1;
-        let mut out = vec![];
+        let mut out = Vec::with_capacity(self.open(depth)?);
         loop {
             self.ws();
             if self.s.get(self.i) == Some(&b'}') {
@@ -357,29 +366,156 @@ impl<'a> P<'a> {
             }
         }
         self.i += 1;
-        if has_duplicate_key(&out) {
+        if has_duplicate_key(&mut self.keys, &out) {
             return Err("JSON object has a duplicate key".into());
         }
         Ok(Json::Obj(out))
     }
 }
 
-/// Sorts references to the keys, so no key is copied.
-fn has_duplicate_key(entries: &[(String, Json)]) -> bool {
+/// Sorts the places of the entries by key in `order`, so no key is copied and no list is allocated.
+fn has_duplicate_key(order: &mut Vec<usize>, entries: &[(String, Json)]) -> bool {
     if entries.len() < 2 {
         return false;
     }
-    let mut keys: Vec<&str> = entries.iter().map(|(key, _)| key.as_str()).collect();
-    keys.sort_unstable();
-    keys.windows(2).any(|pair| pair[0] == pair[1])
+    order.clear();
+    order.extend(0..entries.len());
+    order.sort_unstable_by(|&a, &b| entries[a].0.cmp(&entries[b].0));
+    order
+        .windows(2)
+        .any(|pair| entries[pair[0]].0 == entries[pair[1]].0)
+}
+
+/// A container as the parser reads it.
+#[derive(Clone, Copy)]
+struct Container {
+    /// Its place among the containers, in the order they open.
+    order: usize,
+    object: bool,
+    items: usize,
+}
+
+/// What a scan finds besides each container.
+struct Scanned {
+    containers: usize,
+    /// Bytes of text inside strings, keys included.
+    string_bytes: usize,
+    /// The most entries one object holds.
+    widest_object: usize,
+}
+
+/// Reads `s` as the parser does without building anything, and calls `each` for every container
+/// the parser can allocate, once its items are counted. Brackets and commas inside strings do not
+/// count, and an item counts from its first byte, so a trailing comma adds none. The scan stops at
+/// the first container nested deeper than `MAX_JSON_DEPTH`, which the parser refuses before it
+/// allocates. A container still open where the scan ends counts the items begun in it, all the
+/// parser can read there.
+fn scan(s: &[u8], mut each: impl FnMut(Container)) -> Scanned {
+    let (mut string_bytes, mut widest_object) = (0, 0);
+    let mut close = |container: Container| {
+        if container.object {
+            widest_object = widest_object.max(container.items);
+        }
+        each(container);
+    };
+    // Each open container, and whether it is past its opening bracket or a comma and waiting for
+    // an item.
+    let mut stack = [(
+        Container {
+            order: 0,
+            object: false,
+            items: 0,
+        },
+        false,
+    ); MAX_JSON_DEPTH];
+    let (mut depth, mut opened, mut i) = (0usize, 0, 0);
+    while let Some(&byte) = s.get(i) {
+        i += 1;
+        match byte {
+            b' ' | b'\t' | b'\n' | b'\r' => continue,
+            b',' => {
+                if let Some(top) = depth.checked_sub(1) {
+                    stack[top].1 = true;
+                }
+                continue;
+            }
+            b']' | b'}' => {
+                if let Some(top) = depth.checked_sub(1) {
+                    depth = top;
+                    close(stack[top].0);
+                }
+                continue;
+            }
+            _ => {}
+        }
+        if let Some((container, waiting)) = depth.checked_sub(1).map(|top| &mut stack[top]) {
+            if *waiting {
+                *waiting = false;
+                container.items += 1;
+            }
+        }
+        match byte {
+            b'"' => {
+                let end = closing_quote(s, i);
+                string_bytes += end - i;
+                i = end + 1;
+            }
+            b'[' | b'{' if depth == MAX_JSON_DEPTH => break,
+            b'[' | b'{' => {
+                let object = byte == b'{';
+                stack[depth] = (
+                    Container {
+                        order: opened,
+                        object,
+                        items: 0,
+                    },
+                    true,
+                );
+                opened += 1;
+                depth += 1;
+            }
+            _ => {}
+        }
+    }
+    for (container, _) in stack[..depth].iter().rev() {
+        close(*container);
+    }
+    Scanned {
+        containers: opened,
+        string_bytes,
+        widest_object,
+    }
+}
+
+/// Where the string whose text starts at `i` ends: at its closing quote, or at the end of `s` if
+/// it has none. The byte after a backslash is skipped, as the parser reads escapes.
+fn closing_quote(s: &[u8], mut i: usize) -> usize {
+    while let Some(offset) = s
+        .get(i..)
+        .and_then(|rest| rest.iter().position(|&b| b == b'"' || b == b'\\'))
+    {
+        i += offset;
+        if s[i] == b'"' {
+            return i;
+        }
+        i += 2;
+    }
+    s.len()
 }
 
 /// Rejects anything but whitespace after the value: accepting trailing data lets implementations
-/// read one body differently. The size of `s` is bounded where it was read.
+/// read one body differently. The size of `s` is bounded where it was read. Every container and
+/// string is allocated at its final size: one scan of `s` counts the containers, and another their
+/// items.
 pub fn parse(s: &str) -> Result<Json, String> {
+    let s = s.as_bytes();
+    let mut sizes = vec![0; scan(s, |_| {}).containers];
+    let found = scan(s, |container| sizes[container.order] = container.items);
     let mut p = P {
-        s: s.as_bytes(),
+        s,
         i: 0,
+        sizes: sizes.into_iter(),
+        keys: Vec::with_capacity(found.widest_object),
     };
     let value = p.value(0)?;
     p.ws();
@@ -401,28 +537,21 @@ pub fn parse_with_limit(s: &str, max_bytes: usize) -> Result<Json, String> {
 const ERROR_BYTES: u128 = 128;
 
 /// The most heap `parse` holds at once for `text`, its result included, so a caller can pay for
-/// the parse before it runs. Counts the bytes that can make it take a slot, wherever they are.
+/// the parse before it runs. It is what the parse of valid text holds, plus room for an error.
 pub fn memory_bound(text: &str) -> usize {
-    let (mut arrays, mut objects, mut commas, mut colons) = (0usize, 0usize, 0usize, 0usize);
-    for byte in text.bytes() {
-        match byte {
-            b'[' => arrays += 1,
-            b'{' => objects += 1,
-            b',' => commas += 1,
-            b':' => colons += 1,
-            _ => {}
-        }
-    }
-    let [arrays, objects, commas, colons, length] =
-        [arrays, objects, commas, colons, text.len()].map(|count| count as u128);
-    let value = std::mem::size_of::<Json>() as u128;
-    let entry = std::mem::size_of::<(String, Json)>() as u128;
-    let key = std::mem::size_of::<&str>() as u128;
-    // A container holds at most two slots per element plus two, and while it grows its old slots
-    // as well, half again as many. A string holds at most two bytes per byte of its text, and while
-    // it grows its old bytes as well, three. The duplicate check holds a reference per key.
-    let containers = 4 * value * arrays + 2 * value * commas + 2 * entry * (objects + colons);
-    let total = containers * 3 / 2 + key * colons + 3 * length + ERROR_BYTES;
+    let s = text.as_bytes();
+    let mut slots = 0u128;
+    let found = scan(s, |container| {
+        let slot = if container.object {
+            size_of::<(String, Json)>()
+        } else {
+            size_of::<Json>()
+        };
+        slots += container.items as u128 * slot as u128;
+    });
+    let places = found.containers as u128 + found.widest_object as u128;
+    let total =
+        slots + places * size_of::<usize>() as u128 + found.string_bytes as u128 + ERROR_BYTES;
     usize::try_from(total).unwrap_or(usize::MAX)
 }
 
@@ -489,15 +618,20 @@ mod tests {
     }
 
     #[test]
-    /// Without the depth bound the stack overflows.
+    /// Without the depth bound the stack overflows. A container past it is refused even empty.
     fn rejects_excessive_depth_and_duplicate_keys() {
-        let nested = format!(
-            "{}null{}",
-            "[".repeat(MAX_JSON_DEPTH + 1),
-            "]".repeat(MAX_JSON_DEPTH + 1)
-        );
-        assert!(parse(&nested).is_err());
+        let nested = |depth: usize| format!("{}{}", "[".repeat(depth), "]".repeat(depth));
+        assert!(parse(&nested(MAX_JSON_DEPTH)).is_ok());
+        assert!(parse(&nested(MAX_JSON_DEPTH + 1)).is_err());
         assert!(parse(r#"{"same":1,"same":2}"#).is_err());
+    }
+
+    #[test]
+    /// Brackets in a string open no containers, so they cost what any other text costs.
+    fn brackets_in_a_string_cost_what_other_text_costs() {
+        let text = |byte: &str| format!("[\"{}\"]", byte.repeat(1000));
+        assert_eq!(memory_bound(&text("[")), memory_bound(&text("a")));
+        assert_eq!(memory_bound(&text("{")), memory_bound(&text("a")));
     }
 
     #[test]
