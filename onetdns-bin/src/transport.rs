@@ -25,7 +25,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use onetdns_config::Config;
-use onetdns_core::fs::{read_bytes_limited, read_text_limited};
+use onetdns_core::fs::{read_regular, read_regular_text};
 use onetdns_core::MutexExt;
 use onetdns_forward::ohttp::GatewayKey;
 use zeroize::Zeroizing;
@@ -174,7 +174,7 @@ enum KeyFileError {
 /// A 32-byte secret kept as hex in `path`, made on first use. Clients trust the public key derived
 /// from it, so a corrupt file is an error and is never replaced.
 fn load_or_create_key_seed(path: &std::path::Path) -> Result<Zeroizing<[u8; 32]>, KeyFileError> {
-    match read_text_limited(path, 4096) {
+    match read_regular_text(path) {
         Ok(text) => {
             let text = Zeroizing::new(text);
             let bytes = onetdns_core::from_hex(text.trim())
@@ -226,14 +226,12 @@ struct LiveTlsFiles {
 
 fn live_tls_files(cfg: &Config, certs: Vec<Vec<u8>>) -> Result<LiveTlsFiles, String> {
     let client_ca = match &cfg.tls_client_ca {
-        Some(path) => Some(read_bytes_limited(path, onetdns_tls::MAX_CERT_PEM).map_err(
-            |error| {
-                format!(
-                    "Could not read the mTLS CA file ({}): {error}",
-                    path.display()
-                )
-            },
-        )?),
+        Some(path) => Some(read_regular(path).map_err(|error| {
+            format!(
+                "Could not read the mTLS CA file ({}): {error}",
+                path.display()
+            )
+        })?),
         None => None,
     };
     Ok(LiveTlsFiles { certs, client_ca })

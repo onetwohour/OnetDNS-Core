@@ -6,10 +6,9 @@ mod rollover;
 use std::sync::Arc;
 
 use onetdns_config::Config;
-use onetdns_core::fs::read_text_limited;
+use onetdns_core::fs::{read_regular_text, read_text_limited};
 use onetdns_core::MutexExt;
 use onetdns_dnssec::sign::SignAlgorithm;
-use onetdns_tls::MAX_KEY_PEM;
 use zeroize::Zeroizing;
 
 use super::{apply_zone_mutation_locked, configured_zone_files, StoreReload, ZoneState};
@@ -434,7 +433,7 @@ fn load_or_create_key_pem(
     label: &str,
     algorithm: SignAlgorithm,
 ) -> Result<Zeroizing<String>, String> {
-    match read_text_limited(path, MAX_KEY_PEM) {
+    match read_regular_text(path) {
         Ok(pem) => return Ok(Zeroizing::new(pem)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => {
@@ -516,7 +515,7 @@ pub(crate) fn load_zone_signer(zc: &onetdns_config::ZoneConfig) -> Result<ZoneSi
         }
     };
     if let Some(next_path) = &zc.dnssec_key_next {
-        let pem = Zeroizing::new(read_text_limited(next_path, MAX_KEY_PEM).map_err(|error| {
+        let pem = Zeroizing::new(read_regular_text(next_path).map_err(|error| {
             format!(
                 "Could not read the next ZSK '{}': {error}",
                 next_path.display()
@@ -528,7 +527,7 @@ pub(crate) fn load_zone_signer(zc: &onetdns_config::ZoneConfig) -> Result<ZoneSi
         rollover::next_path(&zsk_path),
         rollover::prev_path(&zsk_path),
     ] {
-        match read_text_limited(&slot, MAX_KEY_PEM) {
+        match read_regular_text(&slot) {
             Ok(pem) => {
                 let pem = Zeroizing::new(pem);
                 add(pem.as_str(), "rollover slot key published in DNSKEY")?;
@@ -804,14 +803,10 @@ mod tests {
     /// A new key would change every signature.
     fn unreadable_dnssec_key_is_not_silently_replaced() {
         let dir = ScratchDir::new();
-        let path = dir.join("oversized-key");
-        let original = vec![b'x'; MAX_KEY_PEM as usize + 1];
-        std::fs::write(&path, &original).unwrap();
+        let path = dir.join("binary-key");
+        std::fs::write(&path, [0xff; 64]).unwrap();
 
         assert!(load_or_create_key_pem(&path, "test key", Default::default()).is_err());
-        assert_eq!(
-            std::fs::metadata(&path).unwrap().len(),
-            original.len() as u64
-        );
+        assert_eq!(std::fs::read(&path).unwrap(), [0xff; 64]);
     }
 }

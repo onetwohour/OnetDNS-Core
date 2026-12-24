@@ -368,9 +368,8 @@ pub enum Provision<'a> {
     Http01(&'a dyn Fn(&str, &str)),
 }
 
-/// No ACME response is larger than the certificate chain, which is kept only if it fits what is
-/// read back.
-const MAX_RESPONSE: u64 = onetdns_tls::MAX_CERT_PEM;
+/// No ACME response is larger than the certificate chain, and no longer chain could be served.
+const MAX_RESPONSE: u64 = onetdns_tls::MAX_CHAIN_PEM;
 
 pub struct AcmeClient {
     key: AccountKey,

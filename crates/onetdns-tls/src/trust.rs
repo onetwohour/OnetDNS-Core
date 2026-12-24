@@ -222,10 +222,9 @@ fn load_system_root_ders() -> Vec<Vec<u8>> {
         .unwrap_or_default()
 }
 
-/// Empty when the file cannot be read, is too large, or holds no certificate.
+/// Empty when the file cannot be read or holds no certificate.
 fn read_pem_bundle(path: &Path) -> Vec<Vec<u8>> {
-    const MAX_ROOT_BUNDLE: u64 = 16 * 1024 * 1024;
-    onetdns_core::fs::read_bytes_limited(path, MAX_ROOT_BUNDLE)
+    onetdns_core::fs::read_regular(path)
         .map(|pem| pem_certs(&pem))
         .unwrap_or_default()
 }

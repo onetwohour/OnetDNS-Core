@@ -4,7 +4,7 @@
 use std::sync::{Arc, Mutex};
 
 use onetdns_config::Config;
-use onetdns_core::fs::read_bytes_limited;
+use onetdns_core::fs::read_regular;
 use onetdns_core::MutexExt;
 
 use super::notify::NotifySender;
@@ -183,7 +183,7 @@ fn build_etcd_source(cfg: &Config) -> Option<onetdns_authority::EtcdZoneSource> 
     };
     src = src.with_connect_ip(ip);
     if let Some(ca) = &cfg.zones_etcd_ca {
-        match read_bytes_limited(ca, onetdns_tls::MAX_CERT_PEM) {
+        match read_regular(ca) {
             Ok(pem) => {
                 let store = match onetdns_tls::TrustStore::try_from_pem(&pem) {
                     Ok(store) => store,

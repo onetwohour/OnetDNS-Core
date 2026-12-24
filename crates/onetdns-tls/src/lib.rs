@@ -53,11 +53,16 @@ pub use trust::{verify_chain, verify_client_chain, TrustStore};
 pub use wire::{Reader, Writer};
 pub use x509::X509;
 
-/// Largest certificate PEM file read from disk: a chain or a CA bundle.
-pub const MAX_CERT_PEM: u64 = 4 * 1024 * 1024;
-
-/// Largest private key PEM file read from disk.
-pub const MAX_KEY_PEM: u64 = 1024 * 1024;
+/// The longest chain this side can send, as strict PEM (RFC 7468) with CRLF line ends and at most
+/// one more CRLF between certificates: what fits one Certificate message, in base64 padded per
+/// certificate at 64 characters a line.
+pub const MAX_CHAIN_PEM: u64 = {
+    let entries = cert::MAX_CERTIFICATE_ENTRIES as u64;
+    let base64 = (4 * (handshake::MAX_CERTIFICATE_MESSAGE as u64 + 2 * entries)).div_ceil(3);
+    let lines = base64 / 64 + entries;
+    let armor = "-----BEGIN CERTIFICATE-----\r\n-----END CERTIFICATE-----\r\n\r\n".len() as u64;
+    base64 + 2 * lines + entries * armor
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 /// Each reason maps to exactly one fatal alert, chosen by `alert`. The rejecting site does not pick

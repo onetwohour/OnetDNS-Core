@@ -5,8 +5,7 @@ pub(crate) use onetdns_core::fs::{
     atomic_write, atomic_write_private, atomic_write_with, replace_file, replaced_before_error,
 };
 
-use onetdns_core::fs::read_bytes_limited;
-use onetdns_tls::{MAX_CERT_PEM, MAX_KEY_PEM};
+use onetdns_core::fs::read_regular;
 use zeroize::Zeroizing;
 
 #[cfg(windows)]
@@ -22,7 +21,7 @@ pub(crate) struct FileBackup {
 
 impl FileBackup {
     pub(crate) fn capture(path: &std::path::Path, secret: bool) -> std::io::Result<Self> {
-        match read_bytes_limited(path, MAX_CERT_PEM.max(MAX_KEY_PEM)) {
+        match read_regular(path) {
             Ok(data) => Ok(Self {
                 data: Some(Zeroizing::new(data)),
                 secret,

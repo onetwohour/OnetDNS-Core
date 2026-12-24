@@ -349,33 +349,24 @@ pub fn verify_key_matches_cert(cert_der: &[u8], key_pkcs8_der: &[u8]) -> Result<
     Ok(())
 }
 
-/// Regular files only: a device or FIFO has no real length, and opening a FIFO blocks.
-fn read_pem_limited(path: &Path, max: u64) -> Result<String, TlsError> {
+fn read_pem(path: &Path) -> Result<String, TlsError> {
     let shown = path.display();
-    let io = |message: String| TlsError::Io(format!("{shown}: {message}"));
-    if !std::fs::metadata(path)
-        .map_err(|e| io(e.to_string()))?
-        .is_file()
-    {
-        return Err(io("PEM file is not a regular file".into()));
-    }
-    let bytes = onetdns_core::fs::read_bytes_limited(path, max).map_err(|e| {
-        io(if e.kind() == std::io::ErrorKind::FileTooLarge {
-            "PEM file is too large".into()
+    onetdns_core::fs::read_regular_text(path).map_err(|error| {
+        TlsError::Io(if error.kind() == std::io::ErrorKind::InvalidData {
+            format!("{shown}: PEM is not valid UTF-8")
         } else {
-            e.to_string()
+            format!("{shown}: {error}")
         })
-    })?;
-    String::from_utf8(bytes).map_err(|_| io("PEM is not valid UTF-8".into()))
+    })
 }
 
 pub fn load_pem(cert_path: &Path, key_path: &Path) -> Result<(Vec<Vec<u8>>, Vec<u8>), TlsError> {
-    let cert_pem = read_pem_limited(cert_path, onetdns_tls::MAX_CERT_PEM)?;
+    let cert_pem = read_pem(cert_path)?;
     let certs = pem_blocks(&cert_pem, "CERTIFICATE");
     if certs.is_empty() {
         return Err(TlsError::NoCert(cert_path.display().to_string()));
     }
-    let key_pem = read_pem_limited(key_path, onetdns_tls::MAX_KEY_PEM)?;
+    let key_pem = read_pem(key_path)?;
     let key = key_der_from_pem(&key_pem)
         .ok_or_else(|| TlsError::NoKey(key_path.display().to_string()))?;
     Ok((certs, key))

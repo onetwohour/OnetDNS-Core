@@ -1,6 +1,7 @@
 //! Creates files whose access is settled at creation: private files for secrets, query logs and
 //! dnstap output, and replacements that keep the ACL of the file they replace. Replaces files
-//! whole, so a crash never leaves one half-written. Reads files only up to a size cap.
+//! whole, so a crash never leaves one half-written. Reads files only up to a size cap, or whole
+//! when the operator chose the file.
 //!
 //! On Windows the ACL goes into the `CreateFileW` call itself. A file restricted after it is
 //! created can be opened by another account in between, and that handle keeps reading whatever
@@ -235,6 +236,37 @@ pub fn read_limited(file: File, max_bytes: u64) -> io::Result<Vec<u8>> {
 pub fn read_text_limited(path: &Path, max_bytes: u64) -> io::Result<String> {
     let bytes = read_bytes_limited(path, max_bytes)?;
     String::from_utf8(bytes).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
+
+/// Reads a whole file the operator chose, whatever its size. Only a regular file is read: a FIFO
+/// or a device can block or never end.
+pub fn read_regular(path: &Path) -> io::Result<Vec<u8>> {
+    use std::io::Read;
+
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Opening a FIFO waits for a writer without it; reads of a regular file ignore it.
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let mut file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Not a regular file",
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// Like [`read_regular`], and fails with `InvalidData` on text that is not UTF-8.
+pub fn read_regular_text(path: &Path) -> io::Result<String> {
+    String::from_utf8(read_regular(path)?)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
 #[cfg(all(unix, any(test, feature = "fs-test-faults")))]
@@ -1122,5 +1154,60 @@ mod tests {
         assert_eq!(read_bytes_limited(&path, u64::MAX).unwrap(), b"12345");
         std::fs::write(&path, [0xff]).unwrap();
         assert!(read_text_limited(&path, 5).is_err());
+    }
+
+    #[test]
+    fn operator_files_are_read_only_when_regular() {
+        let dir = ScratchDir::new();
+        let path = dir.join("operator");
+        std::fs::write(&path, b"12345").unwrap();
+        assert_eq!(read_regular(&path).unwrap(), b"12345");
+        assert_eq!(read_regular_text(&path).unwrap(), "12345");
+        assert_eq!(
+            read_regular(&dir.join("missing")).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        assert!(read_regular(&dir).is_err(), "디렉터리를 파일로 읽었습니다");
+        std::fs::write(&path, [0xff]).unwrap();
+        assert_eq!(
+            read_regular_text(&path).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    /// A writer comes two seconds late, so an open that waits for one ends instead of hanging, and
+    /// shows in the time taken.
+    fn operator_files_refuse_fifos_and_devices_without_waiting() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::time::{Duration, Instant};
+
+        let dir = ScratchDir::new();
+        let fifo = dir.join("fifo");
+        let name = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: mkfifo reads only the NUL-terminated path, which outlives the call.
+        let made = unsafe { libc::mkfifo(name.as_ptr(), 0o600) };
+        assert_eq!(made, 0, "{}", io::Error::last_os_error());
+        let late_writer = fifo.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(2));
+            let _ = std::fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(late_writer);
+        });
+        let started = Instant::now();
+        let error = read_regular(&fifo).unwrap_err();
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "FIFO 를 여는 데서 쓰는 쪽을 기다렸습니다"
+        );
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(
+            read_regular(Path::new("/dev/null")).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
     }
 }
