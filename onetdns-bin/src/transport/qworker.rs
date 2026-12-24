@@ -9,12 +9,11 @@
 use std::collections::VecDeque;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::{Arc, Condvar, Mutex};
-use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use onetdns_core::token::TokenIdentity;
-use onetdns_core::workers::{self, Extra};
+use onetdns_core::workers::{Pool, Work};
 use onetdns_proto::{Message, ResponseCode};
 use onetdns_runtime::{Handler, RequestCtx, Transmit, Transport as RtTransport};
 
@@ -129,216 +128,22 @@ pub fn is_completion_wake(source: SocketAddr, expected: SocketAddr, packet: &[u8
     source == expected && packet == COMPLETION_WAKE
 }
 
-struct Queue {
-    jobs: VecDeque<QueryJob>,
-    closed: bool,
-    /// Workers that have not left their loop.
-    live: usize,
-    /// Workers waiting for a job or still starting.
-    idle: usize,
-}
-
-struct Shared {
+/// Resolves one listener's queries and keeps the answers until its receive loop takes them.
+struct Queries {
     resolver: Arc<dyn Resolve>,
-    queue: Mutex<Queue>,
-    not_empty: Condvar,
-    exited: Condvar,
     done: Mutex<VecDeque<QueryDone>>,
     done_notify: Option<DoneNotify>,
 }
 
-pub struct WorkerPool {
-    shared: Arc<Shared>,
-    workers: Vec<JoinHandle<()>>,
-}
+impl Work for Queries {
+    type Job = QueryJob;
+    type Local = ();
 
-impl WorkerPool {
-    pub fn new(
-        resolver: Arc<dyn Resolve>,
-        workers: usize,
-        done_notify: Option<DoneNotify>,
-    ) -> io::Result<Self> {
-        let shared = Arc::new(Shared {
-            resolver,
-            queue: Mutex::new(Queue {
-                jobs: VecDeque::new(),
-                closed: false,
-                live: 0,
-                idle: 0,
-            }),
-            not_empty: Condvar::new(),
-            exited: Condvar::new(),
-            done: Mutex::new(VecDeque::new()),
-            done_notify,
-        });
-        let mut handles: Vec<JoinHandle<()>> = Vec::new();
-        for i in 0..workers.max(1) {
-            let worker_shared = shared.clone();
-            let handle = match std::thread::Builder::new()
-                .name(format!("qworker-{i}"))
-                .spawn(move || worker_loop(&worker_shared, None))
-            {
-                Ok(handle) => handle,
-                Err(error) => {
-                    let mut queue = shared.queue.lock().unwrap_or_else(|e| e.into_inner());
-                    queue.closed = true;
-                    drop(queue);
-                    shared.not_empty.notify_all();
-                    for handle in handles {
-                        let _ = handle.join();
-                    }
-                    return Err(error);
-                }
-            };
-            shared.queue.lock().unwrap_or_else(|e| e.into_inner()).live += 1;
-            handles.push(handle);
-        }
-        Ok(WorkerPool {
-            shared,
-            workers: handles,
-        })
-    }
+    fn local(&self) {}
 
-    /// A stopped pool drops the job; the listener stops it only after it stops reading. Starts a
-    /// worker when every idle one already has a job coming.
-    pub fn submit(&self, job: QueryJob) {
-        let mut q = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
-        if q.closed {
-            return;
-        }
-        let extra = (q.idle <= q.jobs.len()).then(Extra::try_new).flatten();
-        q.jobs.push_back(job);
-        if extra.is_some() {
-            q.live += 1;
-            q.idle += 1;
-        }
-        drop(q);
-        match extra {
-            Some(extra) => self.start_extra(extra),
-            None => self.shared.not_empty.notify_one(),
-        }
-    }
-
-    /// The worker keeps its place until it leaves. If it cannot start, its job waits for the
-    /// others.
-    fn start_extra(&self, extra: Extra) {
-        let shared = self.shared.clone();
-        let started = std::thread::Builder::new()
-            .name("qworker-extra".into())
-            .stack_size(workers::STACK_BYTES)
-            .spawn(move || {
-                shared.arrive();
-                worker_loop(&shared, Some(workers::IDLE));
-                drop(extra);
-            });
-        if let Err(error) = started {
-            let mut q = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
-            q.live -= 1;
-            q.idle -= 1;
-            drop(q);
-            // Only every power-of-two failure, so running out of threads does not flood the log.
-            static FAILURES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-            let count = FAILURES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-            if count.is_power_of_two() {
-                onetdns_core::warn!(
-                    event = "worker.start_failed",
-                    %error,
-                    count,
-                    "Could not start a query worker; queries wait for the busy ones"
-                );
-            }
-        }
-    }
-
-    pub fn drain_done(&self, out: &mut Vec<QueryDone>) {
-        let mut done = self.shared.done.lock().unwrap_or_else(|e| e.into_inner());
-        out.extend(done.drain(..));
-    }
-
-    /// Drops the queued jobs and waits for busy workers until `deadline`. A worker still resolving
-    /// after that is left to finish on its own, and its answer is dropped.
-    fn stop(&mut self, deadline: Instant) {
-        let mut q = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
-        q.closed = true;
-        q.jobs.clear();
-        self.shared.not_empty.notify_all();
-        while q.live > 0 {
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                break;
-            }
-            q = self
-                .shared
-                .exited
-                .wait_timeout(q, left)
-                .unwrap_or_else(|e| e.into_inner())
-                .0;
-        }
-        let all_left = q.live == 0;
-        drop(q);
-        for handle in self.workers.drain(..) {
-            if all_left || handle.is_finished() {
-                let _ = handle.join();
-            }
-        }
-    }
-
-    pub fn shutdown_by(mut self, deadline: Instant) {
-        self.stop(deadline);
-    }
-}
-
-impl Drop for WorkerPool {
-    fn drop(&mut self) {
-        self.stop(Instant::now());
-    }
-}
-
-impl Shared {
-    /// A worker started for a busy pool is ready to take jobs.
-    fn arrive(&self) {
-        self.queue.lock().unwrap_or_else(|e| e.into_inner()).idle -= 1;
-    }
-
-    /// The next job, or None once the worker leaves: the pool closed, or `idle` passed without one.
-    fn next_job(&self, idle: Option<Duration>) -> Option<QueryJob> {
-        let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-        loop {
-            if let Some(job) = q.jobs.pop_front() {
-                return Some(job);
-            }
-            if q.closed {
-                break;
-            }
-            q.idle += 1;
-            let timed_out = match idle {
-                None => {
-                    q = self.not_empty.wait(q).unwrap_or_else(|e| e.into_inner());
-                    false
-                }
-                Some(idle) => {
-                    let waited = self.not_empty.wait_timeout(q, idle);
-                    let (next, waited) = waited.unwrap_or_else(|e| e.into_inner());
-                    q = next;
-                    waited.timed_out()
-                }
-            };
-            q.idle -= 1;
-            if timed_out && q.jobs.is_empty() {
-                break;
-            }
-        }
-        q.live -= 1;
-        self.exited.notify_all();
-        None
-    }
-}
-
-/// Catches panics: an uncaught one would kill the worker over a single query and shrink the pool.
-/// A worker given `idle` leaves once that passes without a job.
-fn worker_loop(shared: &Arc<Shared>, idle: Option<Duration>) {
-    let resolver = shared.resolver.as_ref();
-    while let Some(job) = shared.next_job(idle) {
+    fn run(&self, (): &mut (), job: QueryJob) {
+        let resolver = self.resolver.as_ref();
+        // The pool would catch the panic as well, but the query would get no answer.
         let answer = match onetdns_core::isolation::catch_request(|| resolver.resolve(&job)) {
             Ok(answer) => answer,
             Err(_) => servfail_wire_from_raw(&job.query, resolver)
@@ -353,8 +158,8 @@ fn worker_loop(shared: &Arc<Shared>, idle: Option<Duration>) {
         if !charge.set(held) {
             wire = None;
         }
-        let should_notify = {
-            let mut done = shared.done.lock().unwrap_or_else(|e| e.into_inner());
+        let was_empty = {
+            let mut done = self.done.lock().unwrap_or_else(|e| e.into_inner());
             let was_empty = done.is_empty();
             done.push_back(QueryDone {
                 conn_key: job.conn_key,
@@ -366,11 +171,56 @@ fn worker_loop(shared: &Arc<Shared>, idle: Option<Duration>) {
             });
             was_empty
         };
-        if should_notify {
-            if let Some(notify) = &shared.done_notify {
+        if was_empty {
+            if let Some(notify) = &self.done_notify {
                 notify();
             }
         }
+    }
+}
+
+pub struct WorkerPool(Arc<Pool<Queries>>);
+
+impl WorkerPool {
+    /// Starts `workers` base workers, at least one, so a query always has a worker to wait for.
+    pub fn new(
+        resolver: Arc<dyn Resolve>,
+        workers: usize,
+        done_notify: Option<DoneNotify>,
+    ) -> io::Result<Self> {
+        let work = Queries {
+            resolver,
+            done: Mutex::new(VecDeque::new()),
+            done_notify,
+        };
+        // Each connection bounds and pays for its own queries, so the pool bounds none.
+        let pool = Self(Pool::new("qworker", work, usize::MAX));
+        pool.0.start(workers.max(1))?;
+        Ok(pool)
+    }
+
+    /// A stopped pool drops the job; the listener stops it only after it stops reading. Base
+    /// workers stay until then, so nothing else refuses a job.
+    pub fn submit(&self, job: QueryJob) {
+        let _ = self.0.submit(job);
+    }
+
+    pub fn drain_done(&self, out: &mut Vec<QueryDone>) {
+        let mut done = self.0.work().done.lock().unwrap_or_else(|e| e.into_inner());
+        out.extend(done.drain(..));
+    }
+
+    /// Drops the queued jobs, whose connections are closed, and waits for busy workers until
+    /// `deadline`. A worker still resolving after that is left to finish on its own, and its
+    /// answer is dropped.
+    pub fn shutdown_by(self, deadline: Instant) {
+        self.0.abandon(Some(deadline));
+    }
+}
+
+impl Drop for WorkerPool {
+    fn drop(&mut self) {
+        self.0.abandon(Some(Instant::now()));
     }
 }
 
@@ -437,6 +287,7 @@ mod tests {
     use super::*;
     use crate::transport::quic_memory::{self, QuicMemoryLease};
     use onetdns_core::memory::Budget;
+    use std::sync::Condvar;
 
     fn job(id: u8) -> QueryJob {
         let budget = quic_memory::budget();

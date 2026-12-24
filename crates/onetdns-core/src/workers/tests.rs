@@ -261,3 +261,28 @@ fn closing_waits_until_its_deadline_and_takes_no_more_jobs() {
     );
     assert!(eventually(|| pool.lock().threads == 0));
 }
+
+#[test]
+/// What waits is gone by the time `abandon` returns; the job already running still finishes.
+fn abandoning_drops_what_waits_and_finishes_what_runs() {
+    let pool = Pool::taking("test-abandoning", Closures, usize::MAX, IDLE, || None);
+    pool.start(1).unwrap();
+    let gate = Arc::new(Gate::default());
+    let running = Arc::new(AtomicUsize::new(0));
+    assert!(pool.submit(blocked(&gate, &running)).is_ok());
+    assert!(eventually(|| running.load(Ordering::SeqCst) == 1));
+    let done = Arc::new(AtomicUsize::new(0));
+    assert!(pool.submit(counting(&done)).is_ok());
+
+    assert_eq!(pool.abandon(Some(Instant::now())), 0);
+    let dropped = Arc::strong_count(&done) == 1;
+    let refused = matches!(pool.submit(counting(&done)), Err(Refused::Full(_)));
+    gate.open();
+    assert!(dropped, "기다리던 작업을 버리지 않았습니다");
+    assert!(refused, "버린 풀이 작업을 받았습니다");
+    assert!(
+        eventually(|| pool.lock().threads == 0),
+        "돌던 작업을 마치고 떠나지 않았습니다"
+    );
+    assert_eq!(done.load(Ordering::SeqCst), 0, "버린 작업을 풀었습니다");
+}

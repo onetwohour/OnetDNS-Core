@@ -255,6 +255,19 @@ impl<W: Work> Pool<W> {
             .count()
     }
 
+    /// `close`, except that the jobs still waiting are dropped rather than run: for an owner that
+    /// can no longer use what they would produce.
+    pub fn abandon(&self, deadline: Option<Instant>) -> usize {
+        let waiting = {
+            let mut state = self.lock();
+            state.closed = true;
+            state.bytes = 0;
+            std::mem::take(&mut state.jobs)
+        };
+        drop(waiting);
+        self.close(deadline)
+    }
+
     /// Starts a thread that serves until the pool closes, or until `rest` passes without a job.
     /// The caller holds `state`, so the thread counts as idle before it can look for work.
     fn spawn(
