@@ -1,72 +1,10 @@
-//! The heap `json::parse` holds, measured against `json::memory_bound`. The allocator counts every
-//! allocation in this binary, so it holds only this test.
-
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicUsize, Ordering};
+//! The heap `json::parse` holds, measured against `json::memory_bound`.
 
 use onetdns_core::json;
-
-static HELD: AtomicUsize = AtomicUsize::new(0);
-static PEAK: AtomicUsize = AtomicUsize::new(0);
-
-fn hold(bytes: usize) {
-    let held = HELD.fetch_add(bytes, Ordering::Relaxed) + bytes;
-    PEAK.fetch_max(held, Ordering::Relaxed);
-}
-
-/// Counts what is held and the most held at once. A realloc may move the block, holding the old one
-/// and the new one together for a moment, so it counts both.
-struct Counting;
-
-// SAFETY: only counts; every call goes to the system allocator unchanged.
-unsafe impl GlobalAlloc for Counting {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        // SAFETY: the caller's layout, passed on.
-        let pointer = unsafe { System.alloc(layout) };
-        if !pointer.is_null() {
-            hold(layout.size());
-        }
-        pointer
-    }
-
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        // SAFETY: the caller's layout, passed on.
-        let pointer = unsafe { System.alloc_zeroed(layout) };
-        if !pointer.is_null() {
-            hold(layout.size());
-        }
-        pointer
-    }
-
-    unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
-        HELD.fetch_sub(layout.size(), Ordering::Relaxed);
-        // SAFETY: the caller's block and layout, passed on.
-        unsafe { System.dealloc(pointer, layout) };
-    }
-
-    unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        // SAFETY: the caller's block, layout and size, passed on.
-        let moved = unsafe { System.realloc(pointer, layout, new_size) };
-        if !moved.is_null() {
-            hold(new_size);
-            HELD.fetch_sub(layout.size(), Ordering::Relaxed);
-        }
-        moved
-    }
-}
+use onetdns_core::test_alloc::{self, Counting};
 
 #[global_allocator]
 static ALLOCATOR: Counting = Counting;
-
-/// The most `parse` held at once for `text`, its result included.
-fn peak_while_parsing(text: &str) -> usize {
-    let before = HELD.load(Ordering::Relaxed);
-    PEAK.store(before, Ordering::Relaxed);
-    let parsed = json::parse(text);
-    let peak = PEAK.load(Ordering::Relaxed) - before;
-    drop(parsed);
-    peak
-}
 
 fn nested(open: &str, inner: &str, close: &str, depth: usize) -> String {
     format!("{}{inner}{}", open.repeat(depth), close.repeat(depth))
@@ -127,7 +65,7 @@ fn parse_holds_no_more_than_its_memory_bound() {
         ("빈 입력", String::new()),
     ];
     for (name, text) in cases {
-        let peak = peak_while_parsing(&text);
+        let peak = test_alloc::peak(|| json::parse(&text));
         let bound = json::memory_bound(&text);
         assert!(
             peak <= bound,

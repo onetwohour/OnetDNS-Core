@@ -1017,6 +1017,7 @@ version = "0.2.0"
 dependencies = [
  "libc",
  "ml-dsa",
+ "onetdns-core",
  "onetdns-proto",
  "sha2 0.10.9",
  "zeroize",

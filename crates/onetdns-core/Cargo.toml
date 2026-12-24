@@ -24,9 +24,14 @@ test-sockets = []
 test-scratch = []
 # 스레드를 따로 띄우지 않는 작업 풀(workers::Pool::without_extras)을 외부 크레이트 테스트에 노출한다.
 test-workers = []
+# 힙의 최고점을 세는 시험용 전역 할당기(test_alloc)를 테스트에 노출한다.
+test-alloc = []
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
+
+[dev-dependencies]
+onetdns-core = { workspace = true, features = ["test-alloc"] }
 
 [lints]
 workspace = true
