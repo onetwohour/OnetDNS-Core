@@ -1,16 +1,18 @@
 //! dnstap query log: protobuf messages in a Frame Streams file, encoding only the fields
-//! this server writes. Queries hand frames to one writer thread through a bounded queue, so a slow
-//! or stalled file never holds them up; a frame that does not fit is dropped and counted.
+//! this server writes. Queries hand frames to one writer thread through a queue that a share of
+//! the query log's budget pays for, so a slow or stalled file never holds them up; a frame the
+//! share cannot pay for is dropped and counted.
 
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{Receiver, SyncSender};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::SystemTime;
 
+use onetdns_core::memory::{Budget, Share};
 use onetdns_core::MutexExt;
 
 const CONTENT_TYPE: &[u8] = b"protobuf:dnstap.Dnstap";
@@ -19,9 +21,6 @@ const CONTENT_TYPE: &[u8] = b"protobuf:dnstap.Dnstap";
 const CONTROL_START: u32 = 0x02;
 const CONTROL_STOP: u32 = 0x03;
 const FIELD_CONTENT_TYPE: u32 = 0x01;
-/// Frames waiting for the writer; past either bound a frame is dropped.
-const QUEUE_FRAMES: usize = 4096;
-const QUEUE_BYTES: usize = 4 << 20;
 /// Frames written between flushes at most.
 const BATCH_FRAMES: usize = 256;
 
@@ -62,14 +61,14 @@ impl DnstapProtocol {
 /// second stream's stop frame would land in the middle of the first, and the collector drops what
 /// follows.
 struct Stream {
-    frames: SyncSender<Vec<u8>>,
+    frames: Sender<Vec<u8>>,
     backlog: Arc<Backlog>,
     path: PathBuf,
 }
 
-#[derive(Default)]
 struct Backlog {
-    bytes: AtomicUsize,
+    /// Pays for the frames waiting for the writer.
+    share: Share,
     /// Frames that did not reach the file: dropped at a full queue or lost to a failed write.
     lost: AtomicU64,
 }
@@ -82,17 +81,25 @@ impl Backlog {
     }
 }
 
+/// What a frame holds while it waits: its bytes and its place in the queue.
+fn held(frame: &Vec<u8>) -> usize {
+    size_of::<Vec<u8>>() + frame.capacity()
+}
+
 /// Files whose writer thread is still running.
 static OPEN: Mutex<Vec<(PathBuf, Weak<Stream>)>> = Mutex::new(Vec::new());
 
 impl Stream {
-    fn start(path: &Path) -> io::Result<Self> {
+    fn start(path: &Path, budget: &Arc<Budget>) -> io::Result<Self> {
         let file = onetdns_core::fs::open_private(path, onetdns_core::fs::PrivateOpen::Append)?;
         let mut out = BufWriter::new(file);
         write_control_start(&mut out)?;
         out.flush()?;
-        let (frames, queue) = std::sync::mpsc::sync_channel(QUEUE_FRAMES);
-        let backlog = Arc::new(Backlog::default());
+        let (frames, queue) = std::sync::mpsc::channel();
+        let backlog = Arc::new(Backlog {
+            share: Share::new(budget.clone()),
+            lost: AtomicU64::new(0),
+        });
         let (writer_backlog, writer_path) = (backlog.clone(), path.to_path_buf());
         std::thread::Builder::new()
             .name("dnstap-writer".into())
@@ -118,11 +125,11 @@ fn write_frames(
         let mut frames = 0u64;
         let batch = std::iter::once(first).chain(std::iter::from_fn(|| queue.try_recv().ok()));
         for frame in batch.take(BATCH_FRAMES) {
-            backlog.bytes.fetch_sub(frame.len(), Ordering::Relaxed);
             frames += 1;
             if result.is_ok() {
                 result = write_data_frame(&mut out, &frame);
             }
+            backlog.share.resize(held(&frame), 0);
         }
         if let Err(error) = result.and_then(|()| out.flush()) {
             if backlog.lose(frames) {
@@ -148,13 +155,18 @@ impl DnstapWriter {
     /// Opens the file and writes the start frame, or joins the stream already writing it. A new
     /// file is readable only by the owner, since it records client addresses and every query.
     pub fn create(path: &Path, identity: &str) -> io::Result<Self> {
+        Self::create_with_budget(path, identity, &crate::querylog::writer::waiting())
+    }
+
+    /// `create`, with the frames of a new stream paid for by a share of `budget`.
+    fn create_with_budget(path: &Path, identity: &str, budget: &Arc<Budget>) -> io::Result<Self> {
         let mut open = OPEN.lock_recover();
         let stream = match open.iter().find(|(open, _)| open == path) {
             Some((_, stream)) => stream.upgrade().ok_or_else(|| {
                 io::Error::other("the previous dnstap stream to this file is still being written")
             })?,
             None => {
-                let stream = Arc::new(Stream::start(path)?);
+                let stream = Arc::new(Stream::start(path, budget)?);
                 open.push((path.to_path_buf(), Arc::downgrade(&stream)));
                 stream
             }
@@ -186,7 +198,7 @@ impl DnstapWriter {
     }
 
     /// Records a response sent to a client just now, for a query that arrived at `received`.
-    /// Never waits: a frame the queue cannot take is dropped and counted.
+    /// Never waits: a frame the stream's share cannot pay for is dropped and counted.
     pub fn log_client_response(
         &self,
         client: SocketAddr,
@@ -197,18 +209,19 @@ impl DnstapWriter {
         let msg = encode_message(client, proto, received, SystemTime::now(), response_wire);
         let frame = encode_dnstap(&self.identity, &self.version, &msg);
         let backlog = &self.stream.backlog;
-        let len = frame.len();
-        if backlog.bytes.fetch_add(len, Ordering::Relaxed) + len > QUEUE_BYTES
-            || self.stream.frames.try_send(frame).is_err()
-        {
-            backlog.bytes.fetch_sub(len, Ordering::Relaxed);
-            if backlog.lose(1) {
-                onetdns_core::warn!(
-                    event = "dnstap.queue_full",
-                    lost = backlog.lost.load(Ordering::Relaxed),
-                    "The dnstap writer is behind; dropping frames and counting them"
-                );
+        let bytes = held(&frame);
+        if backlog.share.resize(0, bytes) {
+            if self.stream.frames.send(frame).is_ok() {
+                return;
             }
+            backlog.share.resize(bytes, 0);
+        }
+        if backlog.lose(1) {
+            onetdns_core::warn!(
+                event = "dnstap.queue_full",
+                lost = backlog.lost.load(Ordering::Relaxed),
+                "The dnstap writer is behind; dropping frames and counting them"
+            );
         }
     }
 }
@@ -347,6 +360,9 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    /// While the collector does not read, frames wait as far as the stream's share pays and the
+    /// rest are dropped rather than waited for. Once it reads, the frames written give the share
+    /// back.
     fn a_stalled_reader_does_not_hold_up_queries() {
         let dir = ScratchDir::new();
         let path = dir.join("dnstap_fifo");
@@ -357,12 +373,14 @@ mod tests {
         );
         let reader_path = path.clone();
         let reader = std::thread::spawn(move || File::open(reader_path).unwrap());
-        let writer = DnstapWriter::create(&path, "a").unwrap();
-        let reader = reader.join().unwrap();
+        let budget = Arc::new(Budget::new(1 << 16));
+        let writer = DnstapWriter::create_with_budget(&path, "a", &budget).unwrap();
+        let mut reader = reader.join().unwrap();
+        let kept = writer.with_identity("a");
 
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            for _ in 0..QUEUE_FRAMES * 2 {
+            while writer.failures() == 0 {
                 writer.log_client_response(
                     "192.0.2.1:1234".parse().unwrap(),
                     DnstapProtocol::Udp,
@@ -370,13 +388,20 @@ mod tests {
                     &[0u8; 512],
                 );
             }
-            let _ = done_tx.send(writer.failures());
+            let _ = done_tx.send(());
         });
-        let lost = done_rx.recv_timeout(Duration::from_secs(5));
-        drop(reader);
+        let stalled = done_rx.recv_timeout(Duration::from_secs(5));
+        let drained = std::thread::spawn(move || io::copy(&mut reader, &mut io::sink()));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while budget.used() > 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let used = budget.used();
+        drop(kept);
         finished(&path);
-        let lost = lost.expect("읽지 않는 수집기가 질의를 붙잡았습니다");
-        assert!(lost > 0, "큐에 들어가지 못한 프레임을 세야 합니다");
+        drained.join().unwrap().unwrap();
+        stalled.expect("읽지 않는 수집기가 질의를 붙잡았습니다");
+        assert_eq!(used, 0, "파일에 쓴 프레임이 몫을 돌려주지 않았습니다");
     }
 
     #[test]

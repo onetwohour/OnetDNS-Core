@@ -3,6 +3,8 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
+use onetdns_core::memory::{Budget, Share};
+
 use super::record::{self, RecordView};
 use super::writer;
 use crate::metrics::{AnonymizePrefixes, Metrics};
@@ -40,25 +42,24 @@ struct Held {
     /// Records numbered from here are held; the store has the ones below.
     from: u64,
     log: RecentLog,
-    bytes: usize,
+    /// Pays for the bytes of the records in `log`.
+    share: Share,
     metrics: Arc<Metrics>,
 }
 
 impl Held {
-    fn new(from: u64, metrics: Arc<Metrics>) -> Box<Self> {
+    fn new(from: u64, metrics: Arc<Metrics>, share: Share) -> Box<Self> {
         Box::new(Held {
             from,
             log: RecentLog::default(),
-            bytes: 0,
+            share,
             metrics,
         })
     }
 
     fn keep(&mut self, id: u64, record: &[u8]) {
-        if id >= self.from {
+        if id >= self.from && self.pay(record.len(), 1) {
             self.log.push(id, record, 1);
-            self.bytes += record.len();
-            self.limit();
         }
     }
 
@@ -66,12 +67,12 @@ impl Held {
     /// are gone.
     fn keep_chunk(&mut self, chunk: Chunk, skip: usize, skip_at: usize) {
         if skip == 0 && chunk.first_id >= self.from {
-            self.bytes += chunk.bytes.len();
-            self.log.len += chunk.count;
-            self.log
-                .advance_to(chunk.first_id.saturating_add(chunk.count as u64));
-            self.log.chunks.push_back(chunk);
-            self.limit();
+            if self.pay(chunk.bytes.len(), chunk.count) {
+                self.log.len += chunk.count;
+                self.log
+                    .advance_to(chunk.first_id.saturating_add(chunk.count as u64));
+                self.log.chunks.push_back(chunk);
+            }
             return;
         }
         let (mut at, mut id) = (skip_at, chunk.first_id.saturating_add(skip as u64));
@@ -84,16 +85,28 @@ impl Held {
         }
     }
 
-    /// Past the disk queue's limit, drops the oldest and counts them.
-    fn limit(&mut self) {
-        while self.bytes > writer::QUEUE_BYTES {
-            let Some(chunk) = self.log.chunks.pop_front() else {
-                return;
+    /// Pays for `bytes` more, of `count` records, letting the oldest go while the share refuses.
+    /// False, counting the records dropped, when it refuses with nothing held.
+    fn pay(&mut self, bytes: usize, count: usize) -> bool {
+        loop {
+            let held = self.share.held();
+            if self.share.resize(held, held + bytes) {
+                return true;
+            }
+            let Some(oldest) = self.log.chunks.pop_front() else {
+                writer::count_dropped(&self.metrics, count as u64);
+                return false;
             };
-            self.bytes -= chunk.bytes.len();
-            self.log.len -= chunk.count;
-            writer::count_dropped(&self.metrics, chunk.count as u64);
+            self.share.resize(held, held - oldest.bytes.len());
+            self.log.len -= oldest.count;
+            writer::count_dropped(&self.metrics, oldest.count as u64);
         }
+    }
+
+    fn clear(&mut self) {
+        self.log = RecentLog::default();
+        let held = self.share.held();
+        self.share.resize(held, 0);
     }
 }
 
@@ -275,7 +288,10 @@ impl RecentLog {
         while !self.chunks.is_empty() {
             self.pop_chunk();
         }
-        self.held = held.map(|held| Held::new(held.from, held.metrics));
+        self.held = held.map(|mut held| {
+            held.clear();
+            held
+        });
     }
 
     /// Oldest first, with their IDs.
@@ -351,11 +367,12 @@ impl RecentLog {
         }
     }
 
-    /// Holds the records numbered from `from` that trimming drops, until `release`. A hold already
-    /// in place stays as it is.
-    pub(crate) fn hold_from(&mut self, from: u64, metrics: &Arc<Metrics>) {
+    /// Holds the records numbered from `from` that trimming drops, until `release`, in a share of
+    /// `budget`. A hold already in place stays as it is.
+    pub(crate) fn hold_from(&mut self, from: u64, metrics: &Arc<Metrics>, budget: &Arc<Budget>) {
         if self.held.is_none() {
-            self.held = Some(Held::new(from, metrics.clone()));
+            let share = Share::new(budget.clone());
+            self.held = Some(Held::new(from, metrics.clone(), share));
         }
     }
 
@@ -401,33 +418,12 @@ pub(crate) fn mask_records(bytes: &mut [u8], prefixes: AnonymizePrefixes) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::metrics::Action;
-    use crate::querylog::record::{encode, Entry, EventDiag};
-    use onetdns_core::Transport;
-    use onetdns_proto::Name;
+    use crate::querylog::testing::batch;
     use std::sync::atomic::Ordering;
 
-    /// `count` records from `first_id`; name and timestamp come from the ID.
-    fn batch(first_id: u64, count: u64) -> Vec<u8> {
-        let mut out = Vec::new();
-        for id in first_id..first_id + count {
-            let name = Name::from_str(&format!("q{id}.example")).unwrap();
-            encode(
-                &mut out,
-                &Entry {
-                    ts_us: id,
-                    latency_us: 0,
-                    transport: Transport::Do53Udp,
-                    action: Action::Resolved,
-                    client: "192.0.2.1".parse().unwrap(),
-                    qname: Some(name.as_uncompressed_wire()),
-                    qtype: None,
-                    stat: false,
-                    diag: &EventDiag::default(),
-                },
-            );
-        }
-        out
+    /// A budget no hold in these tests fills.
+    fn room() -> Arc<Budget> {
+        Arc::new(Budget::new(usize::MAX))
     }
 
     fn ids(log: &RecentLog) -> Vec<u64> {
@@ -546,7 +542,7 @@ mod tests {
     fn masking_reaches_every_kept_record() {
         let metrics = Arc::new(Metrics::default());
         let mut log = RecentLog::default();
-        log.hold_from(1, &metrics);
+        log.hold_from(1, &metrics, &room());
         log.push(1, &batch(1, 3), 3);
         log.trim(1, 0);
         log.mask(AnonymizePrefixes { v4: 24, v6: 48 });
@@ -569,7 +565,7 @@ mod tests {
         let metrics = Arc::new(Metrics::default());
         let mut log = RecentLog::default();
         log.push(1, &batch(1, 2), 2);
-        log.hold_from(2, &metrics);
+        log.hold_from(2, &metrics, &room());
         // Gaps start new chunks, so the trim takes part of one, a whole one and a single record.
         log.push(5, &batch(5, 2), 2);
         log.push(9, &batch(9, 2), 2);
@@ -596,7 +592,7 @@ mod tests {
     fn a_hold_keeps_its_order_behind_older_records() {
         let metrics = Arc::new(Metrics::default());
         let mut ours = RecentLog::default();
-        ours.hold_from(1, &metrics);
+        ours.hold_from(1, &metrics, &room());
         ours.push(1, &batch(1, 4), 4);
         ours.trim(1, 0);
         ours.shift_ids(3);
@@ -612,19 +608,31 @@ mod tests {
     }
 
     #[test]
-    fn a_hold_drops_its_oldest_past_the_disk_queue_limit() {
+    /// The hold lets its oldest go only as far as the share needs, so it keeps all of the share but
+    /// a chunk.
+    fn a_hold_drops_its_oldest_past_its_share() {
         let metrics = Arc::new(Metrics::default());
         let dropped = || metrics.dropped_store_events.load(Ordering::Relaxed);
+        let budget = Arc::new(Budget::new(4 * CHUNK_TARGET));
         let mut log = RecentLog::default();
-        log.hold_from(1, &metrics);
+        log.hold_from(1, &metrics, &budget);
         let records = batch(1, 1000);
         let mut next = 1;
         while dropped() == 0 {
             log.push(next, &records, 1000);
             log.trim(1, 0);
             next += 1000;
+            assert!(budget.used() <= budget.limit(), "몫보다 많이 들고 있다");
         }
-        let kept = released(&mut log, 1);
+        let (mut kept, mut kept_bytes) = (Vec::new(), 0);
+        log.release(1, |id, record| {
+            kept.push(id);
+            kept_bytes += record.bytes().len();
+        });
+        assert!(
+            kept_bytes > budget.limit() - CHUNK_TARGET,
+            "몫이 남았는데 레코드를 버렸다: {kept_bytes}바이트만 남았다"
+        );
         assert_eq!(
             kept.first(),
             Some(&(dropped() + 1)),
@@ -635,16 +643,23 @@ mod tests {
             kept.windows(2).all(|pair| pair[1] == pair[0] + 1),
             "남긴 레코드 사이가 비었다"
         );
+        assert_eq!(
+            budget.used(),
+            0,
+            "저장소에 넘긴 레코드가 몫을 돌려주지 않았다"
+        );
     }
 
     #[test]
     fn clearing_drops_what_is_held_and_keeps_holding() {
         let metrics = Arc::new(Metrics::default());
+        let budget = room();
         let mut log = RecentLog::default();
-        log.hold_from(1, &metrics);
+        log.hold_from(1, &metrics, &budget);
         log.push(1, &batch(1, 3), 3);
         log.trim(1, 0);
         log.clear();
+        assert_eq!(budget.used(), 0, "지운 레코드가 몫을 돌려주지 않았다");
         log.push(4, &batch(4, 2), 2);
         log.trim(1, 0);
         assert_eq!(

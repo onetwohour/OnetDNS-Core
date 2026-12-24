@@ -2,17 +2,26 @@
 
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use onetdns_core::memory::{Budget, Buffer, Holder, Share};
 use onetdns_core::{unix_now_us, MutexExt};
 
 use super::store::{Limits, Store};
 use crate::metrics::{AnonymizePrefixes, Metrics};
 
-/// Bytes of records that may wait for the disk; the rest are dropped and counted.
-pub(crate) const QUEUE_BYTES: usize = 8 << 20;
+/// What query log records and dnstap frames waiting to be written may hold together. Queries add
+/// them as fast as they arrive and only a disk or a collector takes them, so what does not fit is
+/// dropped and counted. Each queue holds a share, so one whose output stalls leaves the others
+/// their part.
+pub(crate) fn waiting() -> Arc<Budget> {
+    static BUDGET: OnceLock<Arc<Budget>> = OnceLock::new();
+    BUDGET
+        .get_or_init(|| Arc::new(Budget::new(Holder::QueryLogWrites.bytes())))
+        .clone()
+}
 
 /// Handle to the writer thread. Closing or dropping it flushes the queue and syncs.
 pub(crate) struct DiskLog {
@@ -23,14 +32,15 @@ pub(crate) struct DiskLog {
 struct Shared {
     queue: Mutex<Queue>,
     wake: Condvar,
+    /// Pays for the records queued and for those being written.
+    budget: Arc<Budget>,
     max_bytes: AtomicU64,
     flush_secs: AtomicU64,
     metrics: Arc<Metrics>,
 }
 
-#[derive(Default)]
 struct Queue {
-    bytes: Vec<u8>,
+    bytes: Buffer,
     items: Vec<Item>,
     closing: bool,
     /// Takes no more records; other items still go through.
@@ -52,17 +62,24 @@ enum Item {
 }
 
 impl DiskLog {
-    /// `retention_ms` is re-read at every sync.
+    /// `retention_ms` is re-read at every sync. Records wait in a share of `budget`.
     pub(crate) fn start(
         store: Store,
         max_bytes: u64,
         flush_secs: u64,
         retention_ms: Arc<AtomicU64>,
         metrics: Arc<Metrics>,
+        budget: Arc<Budget>,
     ) -> io::Result<Self> {
         let shared = Arc::new(Shared {
-            queue: Mutex::new(Queue::default()),
+            queue: Mutex::new(Queue {
+                bytes: Buffer::new(Share::new(budget.clone())),
+                items: Vec::new(),
+                closing: false,
+                sealed: false,
+            }),
             wake: Condvar::new(),
+            budget,
             max_bytes: AtomicU64::new(max_bytes),
             flush_secs: AtomicU64::new(flush_secs),
             metrics,
@@ -79,30 +96,14 @@ impl DiskLog {
         })
     }
 
-    /// Queues `count` records starting at `first_id`, with clients masked to `masked`.
+    /// Queues `count` records starting at `first_id`, with clients masked to `masked`. Records the
+    /// queue's share cannot pay for are dropped and counted.
     pub(crate) fn push(
         &self,
         first_id: u64,
         bytes: &[u8],
         count: usize,
         masked: Option<AnonymizePrefixes>,
-    ) {
-        self.queue(first_id, bytes, count, masked, QUEUE_BYTES);
-    }
-
-    /// Queues a record the store missed while it was closed. What is in memory is bounded
-    /// already, so the queue limit does not apply.
-    pub(crate) fn catch_up(&self, id: u64, record: &[u8], masked: Option<AnonymizePrefixes>) {
-        self.queue(id, record, 1, masked, usize::MAX);
-    }
-
-    fn queue(
-        &self,
-        first_id: u64,
-        bytes: &[u8],
-        count: usize,
-        masked: Option<AnonymizePrefixes>,
-        limit: usize,
     ) {
         if count == 0 {
             return;
@@ -111,13 +112,12 @@ impl DiskLog {
         if queue.closing || queue.sealed {
             return;
         }
-        if queue.bytes.len() + bytes.len() > limit {
+        if !queue.bytes.extend(bytes, self.shared.budget.limit()) {
             drop(queue);
             count_dropped(&self.shared.metrics, count as u64);
             return;
         }
         let was_empty = queue.items.is_empty();
-        queue.bytes.extend_from_slice(bytes);
         let end = queue.bytes.len();
         match queue.items.last_mut() {
             Some(Item::Records {
@@ -233,7 +233,6 @@ fn gone() -> io::Error {
 
 fn run(shared: &Shared, mut store: Store, retention_ms: &AtomicU64) {
     let metrics = &shared.metrics;
-    let mut bytes = Vec::new();
     let mut items = Vec::new();
     let mut last_sync = Instant::now();
     let mut failures = 0u64;
@@ -255,7 +254,7 @@ fn run(shared: &Shared, mut store: Store, retention_ms: &AtomicU64) {
     };
     loop {
         let period = Duration::from_secs(shared.flush_secs.load(Ordering::Relaxed).max(1));
-        let closing = {
+        let (bytes, closing) = {
             let mut queue = shared.queue.lock_recover();
             while queue.items.is_empty() && !queue.closing {
                 let left = period.saturating_sub(last_sync.elapsed());
@@ -267,9 +266,9 @@ fn run(shared: &Shared, mut store: Store, retention_ms: &AtomicU64) {
                     Err(poisoned) => poisoned.into_inner().0,
                 };
             }
-            std::mem::swap(&mut queue.bytes, &mut bytes);
             std::mem::swap(&mut queue.items, &mut items);
-            queue.closing
+            let empty = Buffer::new(Share::new(shared.budget.clone()));
+            (std::mem::replace(&mut queue.bytes, empty), queue.closing)
         };
         let mut start = 0;
         for item in items.drain(..) {
@@ -297,7 +296,8 @@ fn run(shared: &Shared, mut store: Store, retention_ms: &AtomicU64) {
                 }
             }
         }
-        bytes.clear();
+        // The records give their memory back before a sync, which can take long.
+        drop(bytes);
         if closing || last_sync.elapsed() >= period {
             store.set_limits(Limits {
                 max_bytes: shared.max_bytes.load(Ordering::Relaxed),
@@ -316,10 +316,13 @@ fn run(shared: &Shared, mut store: Store, retention_ms: &AtomicU64) {
 mod tests {
     use super::*;
     use crate::querylog::store::Catalog;
+    use crate::querylog::testing::batch;
     use onetdns_core::test_scratch::ScratchDir;
 
     #[test]
-    fn records_the_disk_cannot_take_are_counted_in_the_metrics() {
+    /// Records the queue's share cannot pay for are dropped and counted. Those written give their
+    /// memory back, so a disk that fell behind leaves nothing held once it catches up.
+    fn the_queue_keeps_what_its_share_pays_for() {
         let scratch = ScratchDir::new();
         let dir = scratch.join("qlog-behind");
         let limits = Limits {
@@ -329,14 +332,34 @@ mod tests {
         let (store, _) = Store::open(&dir, limits, Catalog::cell()).unwrap();
         let metrics = Arc::new(Metrics::default());
         let retention_ms = Arc::new(AtomicU64::new(0));
-        let disk = DiskLog::start(store, 1 << 30, 3_600, retention_ms, metrics.clone()).unwrap();
-        // Past the queue limit even with the queue empty, so dropped whatever the writer does.
-        disk.push(1, &vec![0; QUEUE_BYTES + 1], 3, None);
+        let budget = Arc::new(Budget::new(1 << 16));
+        let disk = DiskLog::start(
+            store,
+            1 << 30,
+            3_600,
+            retention_ms,
+            metrics.clone(),
+            budget.clone(),
+        )
+        .unwrap();
+        // Past the budget even with the queue empty, so dropped whatever the writer does.
+        disk.push(1, &vec![0; budget.limit() + 1], 3, None);
         assert_eq!(
             metrics.snapshot().dropped_store_events,
             3,
             "디스크가 받지 못한 레코드를 세지 않았다"
         );
+        disk.push(4, &batch(4, 100), 100, None);
+        disk.sync().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while budget.used() > 0 {
+            assert!(
+                Instant::now() < deadline,
+                "디스크에 쓴 레코드가 메모리를 돌려주지 않았다"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(metrics.snapshot().dropped_store_events, 3);
         disk.close().unwrap();
     }
 }

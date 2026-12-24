@@ -18,7 +18,7 @@ use super::top::{TopCounters, TopLists};
 use super::totals::Metrics;
 use crate::querylog::recent::RecentLog;
 use crate::querylog::store::{search, Catalog, Hits, Scan, Store};
-use crate::querylog::writer::DiskLog;
+use crate::querylog::writer::{self, DiskLog};
 use crate::querylog::LogQuery;
 
 /// Most one search reads from disk; past it, the page ends early with a cursor.
@@ -88,6 +88,7 @@ impl Stats {
                 persist.flush_secs,
                 retention_ms.clone(),
                 metrics.clone(),
+                writer::waiting(),
             ) {
                 Ok(writer) => disk = Some(Arc::new(writer)),
                 Err(error) => warn_store_unusable(opts, &error),
@@ -275,7 +276,7 @@ impl Stats {
     pub fn hold_for_store(&self) {
         let mut recent = self.recent.lock_recover();
         let from = recent.next_id();
-        recent.hold_from(from, &self.metrics);
+        recent.hold_from(from, &self.metrics, &writer::waiting());
     }
 
     /// Reopens the store only when its directory changes. What is logged while none is open
@@ -326,11 +327,12 @@ impl Stats {
             flush_secs,
             self.retention_ms.clone(),
             self.metrics.clone(),
+            writer::waiting(),
         )?;
         let mut recent = self.recent.lock_recover();
         // Records in memory are already masked when anonymization is on.
         let masked = self.anonymize.load();
-        recent.release(base, |id, record| disk.catch_up(id, record.bytes(), masked));
+        recent.release(base, |id, record| disk.push(id, record.bytes(), 1, masked));
         recent.advance_to(base);
         *self.disk.lock_recover() = Some(Arc::new(disk));
         Ok(())

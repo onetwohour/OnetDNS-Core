@@ -3,6 +3,8 @@
 pub(crate) mod recent;
 pub mod record;
 pub(crate) mod store;
+#[cfg(test)]
+mod testing;
 pub(crate) mod writer;
 
 use std::io::Write;

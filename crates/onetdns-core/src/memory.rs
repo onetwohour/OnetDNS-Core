@@ -51,6 +51,8 @@ pub enum Holder {
     AuthorityTickets,
     /// TLS handshake messages still arriving.
     HandshakeMessages,
+    /// Query log records and dnstap frames waiting to be written.
+    QueryLogWrites,
 }
 
 impl Holder {
@@ -67,7 +69,8 @@ impl Holder {
             | Self::FirstFrames
             | Self::ControlRequests
             | Self::AuthorityTickets
-            | Self::HandshakeMessages => 10,
+            | Self::HandshakeMessages
+            | Self::QueryLogWrites => 11,
         };
         limit() / 2 / holders
     }
@@ -569,6 +572,7 @@ mod tests {
             ControlRequests,
             AuthorityTickets,
             HandshakeMessages,
+            QueryLogWrites,
         ];
         assert!(holders.iter().all(|holder| holder.bytes() > 0));
         assert!(
