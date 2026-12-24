@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use onetdns_core::json;
-use onetdns_core::memory::{Budget, Buffer, Share};
+use onetdns_core::memory::{Buffer, Share};
 use onetdns_core::tcp::DeadlineTcp;
 
 use super::admission::{RequestScan, SharedTcp, CONTROL_ADMISSION_READ_BYTES};
@@ -518,7 +518,7 @@ fn accept(
     if bearer.is_empty() && !head.background && head.path() != "/v1/dashboard/ws" {
         st.auth.note_activity(&session);
     }
-    let (body, paid) = take_body(&head, received, head_len, length, peer, &st.requests)?;
+    let (body, paid) = take_body(&head, received, head_len, length, peer, st)?;
     Ok(Request {
         head,
         caller,
@@ -557,16 +557,15 @@ fn host_refusal(rejection: HostRejection, peer: Option<SocketAddr>) -> Halt {
 
 /// Takes the body of `length` bytes that follows the head in `received`, once its content type is
 /// one the path takes, so it stays in the memory its share pays for. That share then also pays for
-/// the most the JSON parser can hold for a JSON body, since its handler parses it. A request
-/// without a body gives its memory back at once: the dashboard stream is one, and it stays open
-/// for hours.
+/// the most its handler's parser can hold for a JSON body or a config fragment. A request without
+/// a body gives its memory back at once: the dashboard stream is one, and it stays open for hours.
 fn take_body(
     head: &Head,
     received: Buffer,
     head_len: usize,
     length: usize,
     peer: Option<SocketAddr>,
-    requests: &Budget,
+    st: &AppState,
 ) -> Result<(String, Option<Share>), Halt> {
     if length == 0 {
         return Ok((String::new(), None));
@@ -590,15 +589,17 @@ fn take_body(
     bytes.drain(..head_len);
     let text =
         String::from_utf8(bytes).or_else(|_| bad_request("Request body must be valid UTF-8"))?;
-    if media_type(head.content_type.as_deref()) == "application/json" {
-        let parse = json::memory_bound(&text);
-        if !paid.resize(0, parse) {
-            if paid.held().saturating_add(parse) > requests.limit() {
-                return Err(too_large(peer, length));
-            }
-            record_overloaded(peer);
-            return Err(Halt::Overloaded);
+    let parse = match media_type(head.content_type.as_deref()) {
+        "application/json" => json::memory_bound(&text),
+        _ if takes_config_fragment(head.path()) => (st.controls.config_parse_memory)(&text),
+        _ => 0,
+    };
+    if !paid.resize(0, parse) {
+        if paid.held().saturating_add(parse) > st.requests.limit() {
+            return Err(too_large(peer, length));
         }
+        record_overloaded(peer);
+        return Err(Halt::Overloaded);
     }
     Ok((text, Some(paid)))
 }
@@ -675,13 +676,18 @@ fn content_type_allowed(method: &str, path: &str, value: Option<&str>) -> bool {
     if path == "/v1/restore" || path == "/v1/config/set" {
         return media_type == "application/json";
     }
-    if matches!(
-        path,
-        "/v1/config/validate" | "/v1/config/diff" | "/v1/config/apply"
-    ) {
+    if takes_config_fragment(path) {
         return matches!(media_type, "text/plain" | "application/toml");
     }
     media_type == "application/json"
+}
+
+/// Paths whose body is a fragment of the config file.
+fn takes_config_fragment(path: &str) -> bool {
+    matches!(
+        path,
+        "/v1/config/validate" | "/v1/config/diff" | "/v1/config/apply"
+    )
 }
 
 /// Joins repeated Cookie headers.
@@ -776,6 +782,7 @@ mod tests {
     use super::*;
     use std::net::{TcpListener, TcpStream};
 
+    use onetdns_core::memory::Budget;
     use onetdns_core::test_sockets::{deadline_accept, deadline_connect};
 
     use crate::api::auth::{Role, UserCred};
@@ -785,6 +792,7 @@ mod tests {
         exchange, handle_conn, hash_eventually, login_eventually, raw_control_request, test_state,
         TEST_REQUEST_BYTES,
     };
+    use crate::api::Controls;
 
     #[test]
     /// However many writes a response takes, a client reading slowly cannot hold it past the limit.
@@ -1142,23 +1150,35 @@ mod tests {
         received
     }
 
+    /// The test server's state with `bytes` of memory for requests.
+    fn state_with(bytes: usize) -> AppState {
+        AppState {
+            requests: Arc::new(Budget::new(bytes)),
+            ..test_state("adm", "ro")
+        }
+    }
+
     #[test]
     /// The dashboard stream has no body and stays open for hours, so its request memory goes before
     /// it is served.
     fn a_request_without_a_body_holds_no_memory() {
-        let budget = Arc::new(Budget::new(1 << 20));
+        let st = test_state("adm", "ro");
         let request = b"GET /v1/dashboard/ws HTTP/1.1\r\nHost: localhost\r\n\r\n";
         let head = Head {
             method: "GET".into(),
             target: "/v1/dashboard/ws".into(),
             ..Head::default()
         };
-        let received = paid(&budget, request);
-        let Ok((body, share)) = take_body(&head, received, request.len(), 0, None, &budget) else {
+        let received = paid(&st.requests, request);
+        let Ok((body, share)) = take_body(&head, received, request.len(), 0, None, &st) else {
             panic!("본문 없는 요청을 거절했습니다");
         };
         assert!(body.is_empty() && share.is_none());
-        assert_eq!(budget.used(), 0, "본문 없는 요청이 메모리를 쥐었습니다");
+        assert_eq!(
+            st.requests.used(),
+            0,
+            "본문 없는 요청이 메모리를 쥐었습니다"
+        );
     }
 
     #[test]
@@ -1179,32 +1199,82 @@ mod tests {
             content_type: Some("application/json".into()),
             ..Head::default()
         };
-        let take = |budget: &Arc<Budget>| {
-            let received = paid(budget, request.as_bytes());
-            take_body(&head, received, head_len, body.len(), None, budget)
+        let take = |st: &AppState| {
+            let received = paid(&st.requests, request.as_bytes());
+            take_body(&head, received, head_len, body.len(), None, st)
         };
 
-        let budget = Arc::new(Budget::new(needed));
-        let Ok((text, Some(share))) = take(&budget) else {
+        let st = state_with(needed);
+        let Ok((text, Some(share))) = take(&st) else {
             panic!("요청 메모리에 맞는 본문을 거절했습니다");
         };
         assert_eq!(text, body);
         assert_eq!(share.held(), needed);
         drop(share);
 
-        let small = Arc::new(Budget::new(needed - 1));
+        let small = state_with(needed - 1);
         assert!(matches!(
             take(&small),
             Err(Halt::Refused("413 Payload Too Large", _))
         ));
-        assert_eq!(small.used(), 0);
+        assert_eq!(small.requests.used(), 0);
 
-        let other = Share::new(budget.clone());
+        let other = Share::new(st.requests.clone());
         assert!(other.resize(0, request.len()));
         let before = control_error_count("request_budget");
-        assert!(matches!(take(&budget), Err(Halt::Overloaded)));
+        assert!(matches!(take(&st), Err(Halt::Overloaded)));
         assert!(control_error_count("request_budget") > before);
         drop(other);
-        assert_eq!(budget.used(), 0, "거절한 요청의 메모리를 놓지 않았습니다");
+        assert_eq!(
+            st.requests.used(),
+            0,
+            "거절한 요청의 메모리를 놓지 않았습니다"
+        );
+    }
+
+    #[test]
+    /// A config fragment's share also pays for the most its parse can hold, whichever of its types
+    /// it comes as. A zone's text pays only for itself: what its parse builds is the zone, which
+    /// the zone budget counts.
+    fn a_config_fragment_pays_for_its_parse() {
+        let body = "cache_size = 4096\n";
+        let parse: fn(&str) -> usize = |text| 7 * text.len();
+        let st = AppState {
+            controls: Arc::new(Controls {
+                config_parse_memory: parse,
+                ..Controls::noop()
+            }),
+            ..test_state("adm", "ro")
+        };
+        for (path, media, pays) in [
+            ("/v1/config/validate", "text/plain", true),
+            ("/v1/config/diff", "application/toml", true),
+            ("/v1/config/apply", "text/plain; charset=utf-8", true),
+            ("/v1/zones/example.test", "text/plain", false),
+        ] {
+            let request = format!(
+                "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: {media}\r\n\
+                 Content-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            let head = Head {
+                method: "POST".into(),
+                target: path.into(),
+                content_type: Some(media.into()),
+                ..Head::default()
+            };
+            let received = paid(&st.requests, request.as_bytes());
+            let head_len = request.len() - body.len();
+            let Ok((_, Some(share))) = take_body(&head, received, head_len, body.len(), None, &st)
+            else {
+                panic!("{path}: 요청 메모리에 맞는 본문을 거절했습니다");
+            };
+            let parsed = if pays { parse(body) } else { 0 };
+            assert_eq!(
+                share.held(),
+                request.len() + parsed,
+                "{path}: 본문의 몫이 파싱에 치를 메모리와 맞지 않습니다"
+            );
+        }
     }
 }

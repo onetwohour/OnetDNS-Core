@@ -60,6 +60,8 @@ struct Parser<'a> {
 type PResult<T> = Result<T, String>;
 /// Deeper documents are rejected so nesting cannot overflow the stack.
 const MAX_NESTING: usize = 64;
+/// Bytes of an unrecognized value its error quotes.
+const EXCERPT_BYTES: usize = 40;
 
 impl<'a> Parser<'a> {
     fn new(s: &'a str) -> Self {
@@ -276,7 +278,7 @@ impl<'a> Parser<'a> {
                     .iter()
                     .position(|b| matches!(b, b'\n' | b'\r' | b',' | b']' | b'}' | b'#'))
                     .unwrap_or(rest.len())
-                    .min(40);
+                    .min(EXCERPT_BYTES);
                 let text = String::from_utf8_lossy(&rest[..end]);
                 let text = text.trim();
                 if text.is_empty() {
@@ -598,6 +600,124 @@ impl<'a> Parser<'a> {
         }
         Ok(entries)
     }
+}
+
+/// What a parse error holds besides the tokens it quotes. `format!` holds up to three times what it
+/// writes, and every message has under 128 bytes of its own. An unrecognized value quotes
+/// `EXCERPT_BYTES` of input, which `{:?}` escapes to at most 10 bytes a character and which, made
+/// lossy, holds up to 4 bytes a byte while it is quoted.
+const ERROR_BYTES: usize = 3 * (128 + 10 * EXCERPT_BYTES) + 4 * EXCERPT_BYTES;
+
+/// A string's first buffer.
+const STRING_START: usize = 8;
+
+/// What std's `BTreeMap` from `K` to `V` holds when only inserted into: n entries hold at most
+/// `first + n * each`. A node holds up to 11 entries beside a parent pointer and two `u16`s, and an
+/// inner node adds 12 child pointers. The first 11 entries fit one leaf. A split leaves at least 5
+/// entries on each side, so after it every node but the root holds at least 5, and the inner nodes
+/// hold one entry fewer than there are leaves: n entries fill at most (n + 1)/6 leaves and
+/// (n + 19)/30 inner nodes.
+const fn btree<K, V>() -> (usize, usize) {
+    let mut align = align_of::<usize>();
+    if align_of::<K>() > align {
+        align = align_of::<K>();
+    }
+    if align_of::<V>() > align {
+        align = align_of::<V>();
+    }
+    let leaf =
+        (size_of::<usize>() + 4 + 11 * (size_of::<K>() + size_of::<V>())).next_multiple_of(align);
+    let inner = (leaf + 12 * size_of::<usize>()).next_multiple_of(align);
+    let split = (5 * leaf + 19 * inner).div_ceil(30);
+    let first = if split > leaf { split } else { leaf };
+    (first, (5 * leaf + inner).div_ceil(30))
+}
+
+fn token_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.' | b'+')
+}
+
+/// Where a string opened by `quote` just before `i` ends: past its closing quote, or at the end of
+/// its line, since a string cannot hold a newline. Only `"` strings have escapes.
+fn string_end(s: &[u8], mut i: usize, quote: u8) -> usize {
+    while let Some(&byte) = s.get(i) {
+        match byte {
+            b'\n' => break,
+            b'\\' if quote == b'"' && s.get(i + 1) != Some(&b'\n') => i += 2,
+            _ if byte == quote => return i + 1,
+            _ => i += 1,
+        }
+    }
+    i.min(s.len())
+}
+
+/// The most heap `parse` or `top_entries` holds at once for `text`, its result included, so a
+/// caller can pay for the parse before it runs. Reads strings, comments and headers as the parser
+/// does and counts the slots each byte can make.
+pub fn memory_bound(text: &str) -> usize {
+    let s = text.strip_prefix(UTF8_BOM).unwrap_or(text).as_bytes();
+    let (table, entry) = btree::<String, Value>();
+    let (set, set_entry) = btree::<String, ()>();
+    let (value, top) = (size_of::<Value>(), size_of::<TopEntry>());
+    // `parse` fills tables, and `top_entries` a list of entries and sets of keys; a slot costs what
+    // the dearer of the two pays for it. A header's table gets its first leaf with its first key.
+    let header = (table + entry).max(3 * top + set_entry);
+    let key = entry.max(3 * top + set_entry);
+    // A list starts with four slots, and when it grows past c items it holds its c old slots beside
+    // 2c new ones; n items take n - 1 commas.
+    let (array, item) = (4 * value, 3 * value);
+    let (mut held, mut depth, mut line_start, mut longest) = (0u128, 0usize, true, 0usize);
+    let mut i = 0;
+    while let Some(&byte) = s.get(i) {
+        let start = i;
+        i += 1;
+        let slot = match byte {
+            b'\n' => {
+                line_start = true;
+                continue;
+            }
+            b' ' | b'\t' | b'\r' => continue,
+            b'#' => {
+                i += s[i..]
+                    .iter()
+                    .position(|&b| b == b'\n')
+                    .unwrap_or(s.len() - i);
+                continue;
+            }
+            b'"' | b'\'' => {
+                i = string_end(s, i, byte);
+                STRING_START
+            }
+            b'[' if depth == 0 && line_start => header,
+            b'[' => array,
+            b'{' => table,
+            b'=' if depth == 0 => key,
+            b'=' => entry,
+            b',' => item,
+            _ if token_byte(byte) => {
+                i += s[i..]
+                    .iter()
+                    .position(|&b| !token_byte(b))
+                    .unwrap_or(s.len() - i);
+                0
+            }
+            _ => 0,
+        };
+        match byte {
+            b'[' | b'{' => depth += 1,
+            b']' | b'}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        line_start = false;
+        longest = longest.max(i - start);
+        held += slot as u128;
+    }
+    // Text costs three bytes a byte: a string holds at most two, and the one being read its old
+    // buffer too; a key or header name is copied once more. An error quotes at most two tokens and
+    // joins one of them again first; a number is read into a buffer of its own.
+    let fixed = (table + 2 * size_of::<String>()).max(3 * set + top) + ERROR_BYTES;
+    let total = held + 3 * s.len() as u128 + 7 * longest as u128 + fixed as u128;
+    usize::try_from(total).unwrap_or(usize::MAX)
 }
 
 #[cfg(test)]

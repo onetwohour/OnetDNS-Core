@@ -92,6 +92,10 @@ pub struct Controls {
     /// Applies a config by swapping it in or restarting.
     pub config_apply: Box<dyn Fn(&str) -> Result<String, String> + Send + Sync>,
 
+    /// The most heap parsing a config fragment can hold, which its request pays for before a
+    /// handler takes the fragment.
+    pub config_parse_memory: fn(&str) -> usize,
+
     /// Changes a few config keys.
     pub config_set: Box<dyn Fn(&str, FilterApply) -> Result<String, String> + Send + Sync>,
 
@@ -351,6 +355,7 @@ impl Controls {
                 Ok("{\"added\":[],\"removed\":[],\"changed\":[]}".to_string())
             }),
             config_apply: Box::new(|_| Err("No config file path".to_string())),
+            config_parse_memory: |_| 0,
             config_set: Box::new(|_, _| Err("No config file path".to_string())),
             config_set_diff: Box::new(|_| {
                 Ok("{\"added\":[],\"removed\":[],\"changed\":[]}".to_string())

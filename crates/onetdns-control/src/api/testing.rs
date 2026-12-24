@@ -120,6 +120,7 @@ pub(super) fn test_state(admin: &str, readonly: &str) -> AppState {
                 Ok("{\"applied\":true,\"restart_required\":true}".to_string())
             }
         }),
+        config_parse_memory: |_| 0,
         config_set: Box::new(|b, _| {
             if b.contains("\"bad\"") {
                 Err("알 수 없는 설정 키".to_string())

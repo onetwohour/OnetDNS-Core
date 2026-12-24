@@ -177,6 +177,7 @@ pub(crate) fn build(deps: ControlDeps) -> onetdns_control::Controls {
         config_diff: bind!(deps.config_diff(proposed: &str)),
         config_set_diff: bind!(deps.config_set_diff(body: &str)),
         config_apply: bind!(deps.config_apply(toml: &str)),
+        config_parse_memory: onetdns_config::toml::memory_bound,
         config_set: bind!(deps.config_set(body: &str, apply: FilterApply)),
         config_schema: bind!(deps.config_schema()),
         upstream_test: bind!(deps.upstream_test(body: &str)),
