@@ -8,6 +8,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use onetdns_core::memory::{Budget, Buffer};
 use onetdns_core::tcp::DeadlineTcp;
 use onetdns_core::token::TokenIdentity;
 use onetdns_proto::Message;
@@ -79,11 +80,11 @@ struct DashboardConn<'a> {
 }
 
 impl onetdns_http2::Web for DashboardConn<'_> {
-    fn max_body(&self) -> usize {
-        self.web.max_body()
+    fn requests(&self) -> &Arc<Budget> {
+        self.web.requests()
     }
 
-    fn answer(&self, request: Vec<u8>) -> Vec<u8> {
+    fn answer(&self, request: Buffer) -> Vec<u8> {
         self.web.answer(request, self.peer, self.local)
     }
 }

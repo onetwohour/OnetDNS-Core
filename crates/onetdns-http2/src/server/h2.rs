@@ -7,6 +7,8 @@ use std::io::{Read, Write};
 use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use onetdns_core::memory::{Buffer, Share};
+
 use super::headers::{valid_doh_request_headers, MAX_H2_BODY};
 use super::oblivious::{route_oblivious, route_ohttp, Oblivious, ObliviousHttp, Route};
 use super::target::{get_dns_param, match_doh_path};
@@ -25,13 +27,15 @@ use crate::H2Error;
 
 struct StreamState {
     headers: Fields,
+    /// A DNS request's body.
     body: Vec<u8>,
     have_headers: bool,
     end_stream: bool,
     /// Receive window left on this stream; consumed bytes are returned with WINDOW_UPDATE.
     recv_window: i64,
-    /// Goes to the web server; set when the headers are complete.
-    web: bool,
+    /// The body of a request that goes to the web server, paid for by a share of its requests;
+    /// set when the headers are complete.
+    web: Option<Buffer>,
 }
 
 impl Default for StreamState {
@@ -42,14 +46,14 @@ impl Default for StreamState {
             have_headers: false,
             end_stream: false,
             recv_window: INITIAL_WINDOW,
-            web: false,
+            web: None,
         }
     }
 }
 
 impl StreamState {
     /// A new stream's state in this one's buffers, so the new stream need not allocate them. A
-    /// body buffer larger than any DNS request held a web request, and is not kept.
+    /// body buffer larger than any DNS request is not kept.
     fn reused(mut self) -> Self {
         self.headers.clear();
         self.body.clear();
@@ -585,7 +589,10 @@ where
             send_rst_stream(stream, sid, error_code::CANCEL)?;
             return Ok(ControlFlow::Continue(()));
         }
-        st.web = self.web.is_some() && !h2_serves_dns(&st.headers, self.expected_path, self.ohttp);
+        st.web = self
+            .web
+            .filter(|_| !h2_serves_dns(&st.headers, self.expected_path, self.ohttp))
+            .map(|web| Buffer::new(Share::new(web.requests().clone())));
         st.have_headers = true;
         if !st.end_stream {
             return Ok(ControlFlow::Continue(()));
@@ -619,6 +626,7 @@ where
         let buffered_requests = self.streams.values().fold(0usize, |size, stream| {
             size.saturating_add(stream.body.len())
         });
+        let web_limit = self.web.map_or(0, |web| web.requests().limit());
         let Some(st) = self.streams.get_mut(&h.stream_id) else {
             if h.stream_id & 1 == 0 || h.stream_id > self.last_client_stream {
                 return Err(H2Error::Protocol);
@@ -634,17 +642,21 @@ where
             return Err(H2Error::Protocol);
         }
         let data = strip_padding(payload, h.flags)?;
-        let web_body = self.web.map_or(0, Web::max_body);
-        let max_body = if st.web { web_body } else { MAX_H2_BODY };
-        // Per connection: the DNS buffer plus one web body.
-        let too_large = st.body.len().saturating_add(data.len()) > max_body
-            || buffered_requests.saturating_add(data.len()) > MAX_H2_BUFFERED_REQUESTS + web_body;
-        if !too_large {
-            st.body.extend_from_slice(data);
-        }
+        let refused = match &mut st.web {
+            // Paid for as it arrives, so it has no limit of its own.
+            Some(body) => !body.extend(data, web_limit),
+            None => {
+                let too_large = st.body.len().saturating_add(data.len()) > MAX_H2_BODY
+                    || buffered_requests.saturating_add(data.len()) > MAX_H2_BUFFERED_REQUESTS;
+                if !too_large {
+                    st.body.extend_from_slice(data);
+                }
+                too_large
+            }
+        };
         restore_receive_credit(stream, 0, flow, &mut self.recv_conn_window)?;
         restore_receive_credit(stream, h.stream_id, flow, &mut st.recv_window)?;
-        if too_large {
+        if refused {
             self.close_stream(h.stream_id);
             self.pending.remove(&h.stream_id);
             send_rst_stream(stream, h.stream_id, error_code::CANCEL)?;
@@ -659,11 +671,11 @@ where
     /// Answers the complete request on `sid`. Breaks when the handler chose not to answer: the
     /// connection then closes with nothing sent.
     fn answer<S: Write>(&mut self, stream: &mut S, sid: u32) -> Result<ControlFlow<()>, H2Error> {
-        let Some(st) = self.streams.remove(&sid) else {
+        let Some(mut st) = self.streams.remove(&sid) else {
             return Ok(ControlFlow::Continue(()));
         };
         let response = process_request(
-            &st,
+            &mut st,
             self.expected_path,
             &self.handler,
             self.oblivious,
@@ -895,7 +907,7 @@ fn send_rst_stream<S: Write>(stream: &mut S, sid: u32, code: u32) -> Result<(), 
 /// GET decodes the base64url `dns` parameter; POST uses the body as is. `None` means the handler
 /// chose not to answer.
 fn process_request<H>(
-    st: &StreamState,
+    st: &mut StreamState,
     expected_path: &str,
     handler: &H,
     oblivious: Option<&dyn Oblivious>,
@@ -908,9 +920,9 @@ where
     if !st.have_headers {
         return Err(H2Error::Protocol);
     }
-    if let Some(web) = web.filter(|_| st.web) {
+    if let (Some(web), Some(body)) = (web, st.web.take()) {
         return Ok(Some(
-            match web_request(&st.headers, &st.body, web.max_body()) {
+            match web_request(&st.headers, body, web.requests().limit()) {
                 Ok(request) => match web_reply(&web.answer(request)) {
                     Some(reply) => AppResponse::Web(reply),
                     None => AppResponse::Status(STATUS_BAD_GATEWAY),

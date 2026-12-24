@@ -184,11 +184,24 @@ impl<'a> P<'a> {
     }
     /// Unescapes and checks surrogate pairs fully: a lone high or low surrogate is not a valid
     /// scalar value and would corrupt the string later. Unescaped control characters are rejected
-    /// (RFC 8259).
+    /// (RFC 8259). Text between escapes is copied a run at a time; a run ends before an ASCII byte,
+    /// so it holds whole characters.
     fn string(&mut self) -> Result<String, String> {
         self.i += 1;
         let mut out = String::new();
-        while let Some(&c) = self.s.get(self.i) {
+        loop {
+            let rest = &self.s[self.i..];
+            let run = rest
+                .iter()
+                .position(|&c| c == b'"' || c == b'\\' || c < 0x20)
+                .unwrap_or(rest.len());
+            out.push_str(
+                std::str::from_utf8(&rest[..run]).map_err(|_| "JSON string is not valid UTF-8")?,
+            );
+            self.i += run;
+            let Some(&c) = self.s.get(self.i) else {
+                return Err("String is missing its closing quote".into());
+            };
             self.i += 1;
             match c {
                 b'"' => return Ok(out),
@@ -229,22 +242,9 @@ impl<'a> P<'a> {
                         _ => return Err("Unsupported JSON escape".into()),
                     }
                 }
-                0x00..=0x1f => return Err("JSON string contains a control character".into()),
-                c if c.is_ascii() => out.push(c as char),
-                _ => {
-                    self.i -= 1;
-                    let tail = std::str::from_utf8(&self.s[self.i..])
-                        .map_err(|_| "JSON string is not valid UTF-8")?;
-                    let ch = tail
-                        .chars()
-                        .next()
-                        .ok_or("JSON string is not valid UTF-8")?;
-                    self.i += ch.len_utf8();
-                    out.push(ch);
-                }
+                _ => return Err("JSON string contains a control character".into()),
             }
         }
-        Err("String is missing its closing quote".into())
     }
     /// Exactly 4 hex digits after the escape, or an error.
     fn hex4(&mut self) -> Result<u16, String> {
@@ -333,14 +333,11 @@ impl<'a> P<'a> {
     fn object(&mut self, depth: usize) -> Result<Json, String> {
         self.i += 1;
         let mut out = vec![];
-        let mut seen = std::collections::HashSet::new();
         loop {
             self.ws();
             if self.s.get(self.i) == Some(&b'}') {
-                self.i += 1;
-                return Ok(Json::Obj(out));
+                break;
             }
-            self.ws();
             if self.s.get(self.i) != Some(&b'"') {
                 return Err("Object keys must be strings".into());
             }
@@ -351,21 +348,30 @@ impl<'a> P<'a> {
             }
             self.i += 1;
             let val = self.value(depth)?;
-            if !seen.insert(key.clone()) {
-                return Err("JSON object has a duplicate key".into());
-            }
             out.push((key, val));
             self.ws();
             match self.s.get(self.i) {
                 Some(b',') => self.i += 1,
-                Some(b'}') => {
-                    self.i += 1;
-                    return Ok(Json::Obj(out));
-                }
+                Some(b'}') => break,
                 _ => return Err("Expected ',' or '}' in JSON object".into()),
             }
         }
+        self.i += 1;
+        if has_duplicate_key(&out) {
+            return Err("JSON object has a duplicate key".into());
+        }
+        Ok(Json::Obj(out))
     }
+}
+
+/// Sorts references to the keys, so no key is copied.
+fn has_duplicate_key(entries: &[(String, Json)]) -> bool {
+    if entries.len() < 2 {
+        return false;
+    }
+    let mut keys: Vec<&str> = entries.iter().map(|(key, _)| key.as_str()).collect();
+    keys.sort_unstable();
+    keys.windows(2).any(|pair| pair[0] == pair[1])
 }
 
 /// Rejects anything but whitespace after the value: accepting trailing data lets implementations
@@ -389,6 +395,35 @@ pub fn parse_with_limit(s: &str, max_bytes: usize) -> Result<Json, String> {
         return Err("JSON input is too large".into());
     }
     parse(s)
+}
+
+/// More than the error `parse` returns holds: `format!` reserves twice its literal text.
+const ERROR_BYTES: u128 = 128;
+
+/// The most heap `parse` holds at once for `text`, its result included, so a caller can pay for
+/// the parse before it runs. Counts the bytes that can make it take a slot, wherever they are.
+pub fn memory_bound(text: &str) -> usize {
+    let (mut arrays, mut objects, mut commas, mut colons) = (0usize, 0usize, 0usize, 0usize);
+    for byte in text.bytes() {
+        match byte {
+            b'[' => arrays += 1,
+            b'{' => objects += 1,
+            b',' => commas += 1,
+            b':' => colons += 1,
+            _ => {}
+        }
+    }
+    let [arrays, objects, commas, colons, length] =
+        [arrays, objects, commas, colons, text.len()].map(|count| count as u128);
+    let value = std::mem::size_of::<Json>() as u128;
+    let entry = std::mem::size_of::<(String, Json)>() as u128;
+    let key = std::mem::size_of::<&str>() as u128;
+    // A container holds at most two slots per element plus two, and while it grows its old slots
+    // as well, half again as many. A string holds at most two bytes per byte of its text, and while
+    // it grows its old bytes as well, three. The duplicate check holds a reference per key.
+    let containers = 4 * value * arrays + 2 * value * commas + 2 * entry * (objects + colons);
+    let total = containers * 3 / 2 + key * colons + 3 * length + ERROR_BYTES;
+    usize::try_from(total).unwrap_or(usize::MAX)
 }
 
 #[cfg(test)]
@@ -437,6 +472,20 @@ mod tests {
     fn preserves_utf8_and_rejects_trailing_data() {
         assert_eq!(parse(r#""한글""#).unwrap().as_str(), Some("한글"));
         assert!(parse("null true").is_err());
+    }
+
+    #[test]
+    /// Reading each character by checking all the text after it takes time growing with the square
+    /// of the length; this string then takes tens of seconds.
+    fn a_long_string_of_wide_characters_parses_in_one_pass() {
+        let text = format!("\"{}\"", "한".repeat(200_000));
+        let started = std::time::Instant::now();
+        assert_eq!(parse(&text).unwrap().as_str().map(str::len), Some(600_000));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "긴 문자열을 읽는 데 {:?} 걸렸습니다",
+            started.elapsed()
+        );
     }
 
     #[test]

@@ -299,27 +299,22 @@ pub(crate) struct KeyTotals {
     pub(crate) name_bytes: usize,
 }
 
-impl KeyTotals {
-    const fn of(shared_only: bool) -> Self {
-        let mut totals = Self {
-            count: 0,
-            name_bytes: 0,
-        };
-        let mut index = 0;
-        while index < KEYS.len() {
-            if !shared_only || matches!(KEYS[index].scope, Scope::Shared) {
-                totals.count += 1;
-                totals.name_bytes += KEYS[index].key.len();
-            }
-            index += 1;
-        }
-        totals
-    }
-}
-
 /// The keys the cluster replicates.
-pub(crate) const SHARED: KeyTotals = KeyTotals::of(true);
-pub(crate) const ALL: KeyTotals = KeyTotals::of(false);
+pub(crate) const SHARED: KeyTotals = {
+    let mut totals = KeyTotals {
+        count: 0,
+        name_bytes: 0,
+    };
+    let mut index = 0;
+    while index < KEYS.len() {
+        if matches!(KEYS[index].scope, Scope::Shared) {
+            totals.count += 1;
+            totals.name_bytes += KEYS[index].key.len();
+        }
+        index += 1;
+    }
+    totals
+};
 
 #[derive(Clone, Copy)]
 pub(crate) enum Lane {

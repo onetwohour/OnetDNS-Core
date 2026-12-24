@@ -38,7 +38,7 @@ A request without valid credentials gets 401, and a read-only caller gets 403 fr
 
 ## Requests and responses
 
-- Request bodies are JSON unless an endpoint lists another type. Send a matching `Content-Type`; a missing or different one gets 415. A body longer than the longest settings change gets 413: 1 MiB of settings, plus room to delete every key. The config file itself has no size limit.
+- Request bodies are JSON unless an endpoint lists another type. Send a matching `Content-Type`; a missing or different one gets 415. Requests in progress share a part of the memory the server may use, so how long one can be grows with the machine. A request longer than all of that memory gets 413. One that fits once other requests are answered gets 503 with `Retry-After: 1`; send it again. The config file itself has no size limit.
 - A JSON body may hold only the fields its endpoint lists; any other field gets 400.
 - A method other than GET, HEAD, OPTIONS, POST, PUT, PATCH, and DELETE gets 501.
 - Responses are JSON unless an endpoint lists otherwise. Most endpoints reject a request with a 4xx status and `{"error":"..."}`. Authentication and access failures (401, 403) come back as plain text.

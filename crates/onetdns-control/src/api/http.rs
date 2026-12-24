@@ -1,15 +1,16 @@
 //! HTTP/1.1 on a control connection: requests, cookies, and responses.
 
 use std::borrow::Cow;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, Read, Write};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use onetdns_core::memory::Share;
+use onetdns_core::json;
+use onetdns_core::memory::{Budget, Buffer, Share};
 use onetdns_core::tcp::DeadlineTcp;
 
-use super::admission::{AdmittedTcp, SharedTcp};
+use super::admission::{RequestScan, SharedTcp, CONTROL_ADMISSION_READ_BYTES};
 use super::auth::Auth;
 use super::caller::{control_caller, Caller, HostRejection};
 use super::controls::FilterApply;
@@ -72,14 +73,13 @@ pub(super) fn handle_conn_until_shutdown(
     st: &AppState,
     shutdown: Arc<std::sync::atomic::AtomicBool>,
     request_deadline: Instant,
-    prefix: Vec<u8>,
-    share: Option<Share>,
+    received: Buffer,
 ) -> std::io::Result<()> {
     let end = ConnectionEnd {
         drain: Some(shutdown),
         stop: Vec::new(),
     };
-    handle_conn_inner(stream, st, &end, request_deadline, prefix, share)
+    handle_conn_inner(stream, st, &end, request_deadline, received)
 }
 
 /// Whether a `Prefer` header value contains `respond-async` (RFC 7240).
@@ -92,35 +92,35 @@ fn prefers_respond_async(value: &str) -> bool {
     })
 }
 
-/// Reads the request line and headers within limits, checks Host and Origin, reads the body,
-/// authenticates, then routes. State-changing requests take the mutation lock, or concurrent
-/// config applies overwrite each other. `share` pays for `prefix`, the bytes admission already
-/// read, until the request is read past them.
+/// Reads the rest of the request into `received`, the bytes read so far in memory a share of
+/// `st.requests` pays for, then parses it there. Checks the request line and headers within limits,
+/// Host and Origin, takes the body, authenticates, then routes. State-changing requests take the
+/// mutation lock, or concurrent config applies overwrite each other.
 pub(super) fn handle_conn_inner(
     stream: SharedTcp,
     st: &AppState,
     end: &ConnectionEnd,
     request_deadline: Instant,
-    prefix: Vec<u8>,
-    share: Option<Share>,
+    mut received: Buffer,
 ) -> std::io::Result<()> {
     let peer = stream.peer_addr().ok();
     let local_port = stream.local_addr()?.port();
-    let mut deadline_stream = DeadlineTcp::new(
-        AdmittedTcp::new(stream.clone(), prefix, share),
-        request_deadline,
-    );
+    let mut reader = DeadlineTcp::new(stream.clone(), request_deadline);
     if let Some(drain) = &end.drain {
-        deadline_stream = deadline_stream.drain_on(drain.clone());
+        reader = reader.drain_on(drain.clone());
     }
     for stop in &end.stop {
-        deadline_stream = deadline_stream.stop_on(stop.clone());
+        reader = reader.stop_on(stop.clone());
     }
-    let mut reader = BufReader::new(deadline_stream);
-    let head = match read_head(&mut reader) {
+    if let Err(halt) = read_request(&mut reader, &mut received, st.requests.limit(), peer) {
+        return halt.end(stream);
+    }
+    let mut rest: &[u8] = &received;
+    let head = match read_head(&mut rest) {
         Ok(head) => head,
         Err(halt) => return halt.end(stream),
     };
+    let head_len = received.len() - rest.len();
     // The CA sends the domain being issued as Host. This read-only GET returns only values meant
     // to be public, so rebinding gains nothing and the Host check is skipped.
     if head.method == "GET" && head.path().starts_with("/.well-known/acme-challenge/") {
@@ -135,9 +135,45 @@ pub(super) fn handle_conn_inner(
         );
         return write_simple(stream, answer.status, answer.ctype, "", &answer.body);
     }
-    match accept(head, &mut reader, peer, local_port, stream.is_tls(), st) {
+    match accept(
+        head,
+        received,
+        head_len,
+        peer,
+        local_port,
+        stream.is_tls(),
+        st,
+    ) {
         Ok(request) => request.serve(stream, st, end),
         Err(halt) => halt.end(stream),
+    }
+}
+
+/// Reads into `received` until it holds every byte the parser will read, as admission does for a
+/// plain connection; a request already whole reads nothing more. A peer that stops early leaves the
+/// parser to find what is missing.
+fn read_request<R: Read>(
+    reader: &mut R,
+    received: &mut Buffer,
+    limit: usize,
+    peer: Option<SocketAddr>,
+) -> Result<(), Halt> {
+    let mut scan = RequestScan::Head { searched: 0 };
+    let mut scratch = [0u8; CONTROL_ADMISSION_READ_BYTES];
+    loop {
+        let required = scan.required(received, limit);
+        if received.len() >= required {
+            return Ok(());
+        }
+        let wanted = (required - received.len()).min(scratch.len());
+        let read = reader.read(&mut scratch[..wanted])?;
+        if read == 0 {
+            return Ok(());
+        }
+        if !received.extend(&scratch[..read], required) {
+            record_overloaded(peer);
+            return Err(Halt::Overloaded);
+        }
     }
 }
 
@@ -147,6 +183,8 @@ enum Halt {
     Closed,
     /// The request is refused with this status and reason.
     Refused(&'static str, &'static str),
+    /// The memory for requests cannot hold this one now.
+    Overloaded,
     Failed(std::io::Error),
 }
 
@@ -161,9 +199,36 @@ impl Halt {
         match self {
             Self::Closed => Ok(()),
             Self::Refused(status, reason) => write_simple(stream, status, "text/plain", "", reason),
+            Self::Overloaded => write_overloaded(stream),
             Self::Failed(error) => Err(error),
         }
     }
+}
+
+/// Turns away a request while the memory for requests is spent; it fits once others are answered.
+pub(super) fn write_overloaded(stream: SharedTcp) -> std::io::Result<()> {
+    write_simple(
+        stream,
+        "503 Service Unavailable",
+        "text/plain",
+        "Retry-After: 1\r\n",
+        "Management request buffer limit reached",
+    )
+}
+
+/// Recorded each time a request is turned away for want of memory.
+pub(super) fn record_overloaded(peer: Option<SocketAddr>) {
+    record_control_error(
+        "request_budget",
+        peer,
+        "Management requests hold all the memory they may use",
+    );
+}
+
+/// Refuses a request too large for the memory requests may hold even when no other holds any.
+fn too_large(peer: Option<SocketAddr>, bytes: usize) -> Halt {
+    record_control_error("body_too_large", peer, bytes);
+    Halt::Refused("413 Payload Too Large", "Request body is too large")
 }
 
 fn bad_request<T>(reason: &'static str) -> Result<T, Halt> {
@@ -381,12 +446,16 @@ struct Request {
     sessions: Vec<String>,
     session: String,
     body: String,
+    /// Pays for `body`, and for the JSON its handler parses from it, until the request is answered.
+    _paid: Option<Share>,
 }
 
-/// Checks who sent the request, the size of its body, and its CSRF token, then reads the body.
-fn accept<R: Read>(
+/// Checks who sent the request, its size, and its CSRF token, then takes the body from `received`,
+/// the whole request, whose head is its first `head_len` bytes.
+fn accept(
     head: Head,
-    reader: &mut R,
+    received: Buffer,
+    head_len: usize,
     peer: Option<SocketAddr>,
     local_port: u16,
     https: bool,
@@ -415,12 +484,8 @@ fn accept<R: Read>(
         return bad_request("Transfer-Encoding requests are not supported");
     }
     let length = head.content_length.unwrap_or(0);
-    if length > st.max_body {
-        record_control_error("body_too_large", peer, length);
-        return Err(Halt::Refused(
-            "413 Payload Too Large",
-            "Request body is too large",
-        ));
+    if head_len.saturating_add(length) > st.requests.limit() {
+        return Err(too_large(peer, length));
     }
     let sessions = cookie_values(&head.cookie, caller.session_cookie());
     let session = select_session_cookie(&sessions, &st.auth);
@@ -444,13 +509,14 @@ fn accept<R: Read>(
     if bearer.is_empty() && !head.background && head.path() != "/v1/dashboard/ws" {
         st.auth.note_activity(&session);
     }
-    let body = read_body(&head, reader, length, peer)?;
+    let (body, paid) = take_body(&head, received, head_len, length, peer, &st.requests)?;
     Ok(Request {
         head,
         caller,
         sessions,
         session,
         body,
+        _paid: paid,
     })
 }
 
@@ -480,15 +546,23 @@ fn host_refusal(rejection: HostRejection, peer: Option<SocketAddr>) -> Halt {
     Halt::Refused(status, reason)
 }
 
-/// Reads a body of `length` bytes once its content type is one the path takes.
-fn read_body<R: Read>(
+/// Takes the body of `length` bytes that follows the head in `received`, once its content type is
+/// one the path takes, so it stays in the memory its share pays for. That share then also pays for
+/// the most the JSON parser can hold for a JSON body, since its handler parses it. A request
+/// without a body gives its memory back at once: the dashboard stream is one, and it stays open
+/// for hours.
+fn take_body(
     head: &Head,
-    reader: &mut R,
+    received: Buffer,
+    head_len: usize,
     length: usize,
     peer: Option<SocketAddr>,
-) -> Result<String, Halt> {
-    if length > 0 && !content_type_allowed(&head.method, head.path(), head.content_type.as_deref())
-    {
+    requests: &Budget,
+) -> Result<(String, Option<Share>), Halt> {
+    if length == 0 {
+        return Ok((String::new(), None));
+    }
+    if !content_type_allowed(&head.method, head.path(), head.content_type.as_deref()) {
         record_control_error(
             "content_type",
             peer,
@@ -499,9 +573,25 @@ fn read_body<R: Read>(
             "Content-Type header is missing or unsupported",
         ));
     }
-    let mut body = vec![0u8; length];
-    reader.read_exact(&mut body)?;
-    String::from_utf8(body).or_else(|_| bad_request("Request body must be valid UTF-8"))
+    let (mut bytes, paid) = received.into_parts();
+    if bytes.len() < head_len + length {
+        return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+    }
+    bytes.truncate(head_len + length);
+    bytes.drain(..head_len);
+    let text =
+        String::from_utf8(bytes).or_else(|_| bad_request("Request body must be valid UTF-8"))?;
+    if media_type(head.content_type.as_deref()) == "application/json" {
+        let parse = json::memory_bound(&text);
+        if !paid.resize(0, parse) {
+            if paid.held().saturating_add(parse) > requests.limit() {
+                return Err(too_large(peer, length));
+            }
+            record_overloaded(peer);
+            return Err(Halt::Overloaded);
+        }
+    }
+    Ok((text, Some(paid)))
 }
 
 impl Request {
@@ -513,6 +603,7 @@ impl Request {
             sessions,
             session,
             body,
+            _paid: _,
         } = self;
         let auth = head.authorization();
         let (method, path) = (head.method.as_str(), head.path());
@@ -542,15 +633,23 @@ impl Request {
     }
 }
 
+/// A Content-Type value without its parameters; empty when there is none.
+fn media_type(value: Option<&str>) -> &str {
+    value
+        .and_then(|raw| raw.split(';').next())
+        .unwrap_or("")
+        .trim()
+}
+
 /// Refusing content types a browser can send without a preflight is the CSRF defense.
 fn content_type_allowed(method: &str, path: &str, value: Option<&str>) -> bool {
     if matches!(method, "GET" | "HEAD" | "OPTIONS") {
         return true;
     }
-    let Some(raw) = value else {
+    if value.is_none() {
         return false;
-    };
-    let media_type = raw.split(';').next().unwrap_or("").trim();
+    }
+    let media_type = media_type(value);
     if path.starts_with("/v1/zones/") {
         if path.ends_with("/records") {
             return match method {
@@ -675,7 +774,7 @@ mod tests {
     use crate::api::route::status_code;
     use crate::api::testing::{
         exchange, handle_conn, hash_eventually, login_eventually, raw_control_request, test_state,
-        TEST_MAX_BODY,
+        TEST_REQUEST_BYTES,
     };
 
     #[test]
@@ -837,9 +936,10 @@ mod tests {
         let _ = raw_control_request(
             b"GET /v1/auth HTTP/1.1\r\nHost: localhost\r\nOrigin: https://evil.example\r\n\r\n",
         );
+        // The head counts too, so a body as long as all the memory for requests is too large.
         let oversized = format!(
-            "POST /v1/config/validate HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n",
-            TEST_MAX_BODY + 1
+            "POST /v1/config/validate HTTP/1.1\r\nHost: localhost\r\n\
+             Content-Length: {TEST_REQUEST_BYTES}\r\n\r\n"
         );
         let _ = raw_control_request(oversized.as_bytes());
         let _ = raw_control_request(
@@ -979,5 +1079,123 @@ mod tests {
             st.auth.idle_expiry_ms(&session).unwrap() > signed_in,
             "사람이 보낸 요청은 비활성 시간을 다시 시작해야 합니다"
         );
+    }
+
+    /// Gives a byte a read, as a peer sending slowly does.
+    struct Trickle<'a>(&'a [u8]);
+
+    impl Read for Trickle<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let Some((&first, rest)) = self.0.split_first() else {
+                return Ok(0);
+            };
+            buf[0] = first;
+            self.0 = rest;
+            Ok(1)
+        }
+    }
+
+    #[test]
+    /// A request is read until its head and Content-Length say it is whole, and no further. One the
+    /// memory for requests cannot hold beside the others is turned away, and that is recorded.
+    fn a_request_is_read_whole_into_memory_its_share_pays_for() {
+        let request =
+            b"POST /v1/login HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\n{}{}";
+        let budget = Arc::new(Budget::new(1 << 20));
+        let mut received = Buffer::new(Share::new(budget.clone()));
+        let sent = [request.as_slice(), b"next"].concat();
+        assert!(read_request(&mut Trickle(&sent), &mut received, budget.limit(), None).is_ok());
+        assert_eq!(&*received, request);
+        drop(received);
+
+        let other = Share::new(budget.clone());
+        assert!(other.resize(0, budget.limit()));
+        let mut large = format!(
+            "POST /v1/config/validate HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n",
+            budget.limit() / 2
+        )
+        .into_bytes();
+        large.resize(large.len() + budget.limit() / 2, b'x');
+        let mut received = Buffer::new(Share::new(budget.clone()));
+        let before = control_error_count("request_budget");
+        assert!(matches!(
+            read_request(&mut large.as_slice(), &mut received, budget.limit(), None),
+            Err(Halt::Overloaded)
+        ));
+        assert!(control_error_count("request_budget") > before);
+        assert!(received.share().held() <= budget.limit() / 2);
+    }
+
+    /// `request` in a buffer just its length, paid for by a share of `budget`.
+    fn paid(budget: &Arc<Budget>, request: &[u8]) -> Buffer {
+        let mut received = Buffer::new(Share::new(budget.clone()));
+        assert!(received.extend(request, request.len()));
+        received
+    }
+
+    #[test]
+    /// The dashboard stream has no body and stays open for hours, so its request memory goes before
+    /// it is served.
+    fn a_request_without_a_body_holds_no_memory() {
+        let budget = Arc::new(Budget::new(1 << 20));
+        let request = b"GET /v1/dashboard/ws HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        let head = Head {
+            method: "GET".into(),
+            target: "/v1/dashboard/ws".into(),
+            ..Head::default()
+        };
+        let received = paid(&budget, request);
+        let Ok((body, share)) = take_body(&head, received, request.len(), 0, None, &budget) else {
+            panic!("본문 없는 요청을 거절했습니다");
+        };
+        assert!(body.is_empty() && share.is_none());
+        assert_eq!(budget.used(), 0, "본문 없는 요청이 메모리를 쥐었습니다");
+    }
+
+    #[test]
+    /// A JSON body's share also pays for the most its parse can hold. A body the memory for
+    /// requests cannot hold even alone is too large; one it cannot hold beside the others waits.
+    fn a_json_body_pays_for_its_parse() {
+        let body = r#"{"username":"alice","password":"s3cret-passphrase"}"#;
+        let request = format!(
+            "POST /v1/login HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n\
+             Content-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let head_len = request.len() - body.len();
+        let needed = request.len() + json::memory_bound(body);
+        let head = Head {
+            method: "POST".into(),
+            target: "/v1/login".into(),
+            content_type: Some("application/json".into()),
+            ..Head::default()
+        };
+        let take = |budget: &Arc<Budget>| {
+            let received = paid(budget, request.as_bytes());
+            take_body(&head, received, head_len, body.len(), None, budget)
+        };
+
+        let budget = Arc::new(Budget::new(needed));
+        let Ok((text, Some(share))) = take(&budget) else {
+            panic!("요청 메모리에 맞는 본문을 거절했습니다");
+        };
+        assert_eq!(text, body);
+        assert_eq!(share.held(), needed);
+        drop(share);
+
+        let small = Arc::new(Budget::new(needed - 1));
+        assert!(matches!(
+            take(&small),
+            Err(Halt::Refused("413 Payload Too Large", _))
+        ));
+        assert_eq!(small.used(), 0);
+
+        let other = Share::new(budget.clone());
+        assert!(other.resize(0, request.len()));
+        let before = control_error_count("request_budget");
+        assert!(matches!(take(&budget), Err(Halt::Overloaded)));
+        assert!(control_error_count("request_budget") > before);
+        drop(other);
+        assert_eq!(budget.used(), 0, "거절한 요청의 메모리를 놓지 않았습니다");
     }
 }

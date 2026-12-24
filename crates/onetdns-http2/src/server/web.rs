@@ -2,22 +2,29 @@
 //! server reads and writes.
 
 use std::borrow::Cow;
+use std::sync::Arc;
+
+use onetdns_core::memory::{Budget, Buffer};
 
 use super::headers::request_head;
 use super::oblivious::{ObliviousHttp, ODOH_CONFIGS_PATH, OHTTP_GATEWAY_PATH};
 use super::target::{get_dns_param, match_doh_path};
-use super::{find_sub, HttpReply, Media, STATUS_BAD_REQUEST};
+use super::{
+    find_sub, HttpReply, Media, STATUS_BAD_REQUEST, STATUS_PAYLOAD_TOO_LARGE,
+    STATUS_SERVICE_UNAVAILABLE,
+};
 use crate::{token_byte, valid_header_field, Fields};
 
 /// A web server sharing a DoH listener. It gets non-DNS requests as HTTP/1.1; its HTTP/1.1
 /// response is sent in the client's protocol.
 pub trait Web {
-    /// Request body limit; a larger body resets the stream.
-    fn max_body(&self) -> usize;
+    /// Pays for a request from its first body byte until it is answered; a body it cannot pay for
+    /// resets the stream.
+    fn requests(&self) -> &Arc<Budget>;
 
-    /// `request` is a complete HTTP/1.1 request with Content-Length. An empty or unparsable
-    /// response becomes 502.
-    fn answer(&self, request: Vec<u8>) -> Vec<u8>;
+    /// `request` is a complete HTTP/1.1 request with Content-Length, paid for by a share of
+    /// `requests`. An empty or unparsable response becomes 502.
+    fn answer(&self, request: Buffer) -> Vec<u8>;
 }
 
 /// Whether a request on a shared listener is DNS: `doh_path` and below, and the Oblivious paths.
@@ -61,14 +68,15 @@ pub(super) fn h2_serves_dns(
     )
 }
 
-/// Converts an HTTP/2 request to HTTP/1.1. Cookies are joined with "; " (RFC 9113). Method and
-/// path go into the request line, so spaces and control bytes are rejected.
+/// Converts an HTTP/2 request to HTTP/1.1 in the buffer that already holds its body, so the body is
+/// never held twice; `limit` is all the memory for web requests. Cookies are joined with "; "
+/// (RFC 9113). Method and path go into the request line, so spaces and control bytes are rejected.
 pub(super) fn web_request(
     headers: &Fields,
-    body: &[u8],
-    max_body: usize,
-) -> Result<Vec<u8>, &'static str> {
-    let head = request_head(headers, max_body)?;
+    mut body: Buffer,
+    limit: usize,
+) -> Result<Buffer, &'static str> {
+    let head = request_head(headers, limit)?;
     if head
         .content_length
         .is_some_and(|length| length != body.len())
@@ -78,7 +86,7 @@ pub(super) fn web_request(
     {
         return Err(STATUS_BAD_REQUEST);
     }
-    let mut out = Vec::with_capacity(512 + body.len());
+    let mut out = Vec::new();
     for part in [
         head.method,
         b" ",
@@ -115,8 +123,16 @@ pub(super) fn web_request(
         out.extend_from_slice(format!("content-length: {}\r\n", body.len()).as_bytes());
     }
     out.extend_from_slice(b"\r\n");
-    out.extend_from_slice(body);
-    Ok(out)
+    let length = body.len() + out.len();
+    if length > limit {
+        return Err(STATUS_PAYLOAD_TOO_LARGE);
+    }
+    // Appended, then turned to the front.
+    if !body.extend(&out, length) {
+        return Err(STATUS_SERVICE_UNAVAILABLE);
+    }
+    body.rotate_right(out.len());
+    Ok(body)
 }
 
 /// Converts the web server's HTTP/1.1 response for HTTP/2: drops connection-specific headers and

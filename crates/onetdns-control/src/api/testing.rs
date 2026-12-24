@@ -5,6 +5,7 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use onetdns_core::memory::{Budget, Buffer, Share};
 use onetdns_core::test_sockets::{deadline_accept, deadline_connect};
 use onetdns_core::{json, HttpsOrigin, MutexExt, SnapshotCell};
 
@@ -39,13 +40,13 @@ pub(super) fn handle_conn_until(
         st,
         end,
         Instant::now() + Duration::from_secs(CONTROL_READ_TIMEOUT_SECS),
-        Vec::new(),
-        None,
+        Buffer::new(Share::new(st.requests.clone())),
     )
 }
 
-/// The bin derives the real limit from the config file's; tests only need one.
-pub(super) const TEST_MAX_BODY: usize = 1024 * 1024;
+/// The memory one test's requests may hold together. The server's comes from the machine, and every
+/// test would share it.
+pub(super) const TEST_REQUEST_BYTES: usize = 1024 * 1024;
 
 #[expect(clippy::too_many_lines)]
 pub(super) fn test_state(admin: &str, readonly: &str) -> AppState {
@@ -449,7 +450,7 @@ pub(super) fn test_state(admin: &str, readonly: &str) -> AppState {
         controls: Arc::new(controls),
         readiness: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         proxy: Arc::new(SnapshotCell::from_pointee(ProxyPolicy::default())),
-        max_body: TEST_MAX_BODY,
+        requests: Arc::new(Budget::new(TEST_REQUEST_BYTES)),
     }
 }
 

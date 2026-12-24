@@ -3,8 +3,10 @@
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 use std::thread;
 
+use onetdns_core::memory::{Budget, Buffer};
 use onetdns_core::test_sockets::{deadline_accept, deadline_connect};
 
 use crate::frame::{self, flags, frame_type};
@@ -157,28 +159,35 @@ pub(super) fn h1_request(addr: std::net::SocketAddr, raw: &[u8]) -> Vec<u8> {
 pub(super) struct FixedWeb {
     pub(super) seen: std::sync::Mutex<Vec<Vec<u8>>>,
     response: Vec<u8>,
+    pub(super) requests: Arc<Budget>,
 }
 
 impl Web for FixedWeb {
-    fn max_body(&self) -> usize {
-        1 << 20
+    fn requests(&self) -> &Arc<Budget> {
+        &self.requests
     }
 
-    fn answer(&self, request: Vec<u8>) -> Vec<u8> {
-        self.seen.lock().unwrap().push(request);
+    fn answer(&self, request: Buffer) -> Vec<u8> {
+        self.seen.lock().unwrap().push(request.into_parts().0);
         self.response.clone()
     }
 }
 
-pub(super) fn fixed_web(response: Vec<u8>) -> std::sync::Arc<FixedWeb> {
-    std::sync::Arc::new(FixedWeb {
+pub(super) fn fixed_web(response: Vec<u8>) -> Arc<FixedWeb> {
+    fixed_web_holding(response, 1 << 20)
+}
+
+/// Its requests may hold `request_bytes` together.
+pub(super) fn fixed_web_holding(response: Vec<u8>, request_bytes: usize) -> Arc<FixedWeb> {
+    Arc::new(FixedWeb {
         seen: std::sync::Mutex::new(Vec::new()),
         response,
+        requests: Arc::new(Budget::new(request_bytes)),
     })
 }
 
 pub(super) fn spawn_shared(
-    web: std::sync::Arc<FixedWeb>,
+    web: Arc<FixedWeb>,
 ) -> (
     std::net::SocketAddr,
     thread::JoinHandle<Result<(), H2Error>>,

@@ -45,7 +45,7 @@ pub enum Holder {
     SharedCacheWrites,
     /// First frames of encrypted TCP connections, read before a thread takes the connection.
     FirstFrames,
-    /// Management API requests, read before a thread takes the connection.
+    /// Management API requests, from their first byte until they are answered.
     ControlRequests,
     /// Tickets for resuming encrypted connections to authoritative servers.
     AuthorityTickets,
@@ -229,6 +229,13 @@ impl std::ops::Deref for Buffer {
 
     fn deref(&self) -> &[u8] {
         &self.bytes
+    }
+}
+
+/// Changes bytes in place; only `extend` can grow what the share pays for.
+impl std::ops::DerefMut for Buffer {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        &mut self.bytes
     }
 }
 

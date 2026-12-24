@@ -510,7 +510,7 @@ pub(crate) fn json_to_toml_literal(v: &onetdns_core::json::Json) -> Result<Strin
     })
 }
 
-/// The config lines one change through the management API or the cluster is sized to carry.
+/// The config lines one change through the cluster is sized to carry.
 pub(crate) const MAX_CHANGE_BYTES: usize = 1024 * 1024;
 
 /// Long enough for every compact JSON patch over `keys` that writes at most `MAX_CHANGE_BYTES`.

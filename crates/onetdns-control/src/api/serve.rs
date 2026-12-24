@@ -11,11 +11,14 @@ use onetdns_core::tcp::{DeadlineTcp, DRAIN_IDLE};
 use onetdns_core::MutexExt;
 
 use super::admission::{
-    acquire_connection_slot, control_admission_state, request_budget, AdmittedTcp, Awaiting,
-    ControlAdmissionState, PendingControlConnection, SharedTcp, CONTROL_ADMISSION_READ_BYTES,
+    acquire_connection_slot, control_admission_state, AdmittedTcp, Awaiting, ControlAdmissionState,
+    PendingControlConnection, SharedTcp, CONTROL_ADMISSION_READ_BYTES,
 };
 use super::failures::record_control_error;
-use super::http::{handle_conn_inner, handle_conn_until_shutdown, write_simple, MAX_REQUEST_HEAD};
+use super::http::{
+    handle_conn_inner, handle_conn_until_shutdown, record_overloaded, write_overloaded,
+    write_simple, MAX_REQUEST_HEAD,
+};
 use super::AppState;
 
 /// The connection thread applies config itself, including blocklist compilation and zone
@@ -72,7 +75,6 @@ fn spawn_control_connection(
         record_control_error("socket_blocking", Some(peer), error);
         return;
     }
-    let (received, share) = received.into_parts();
     let stream = SharedTcp::new(stream);
     let st = state.clone();
     let connection_shutdown = shutdown.clone();
@@ -82,24 +84,19 @@ fn spawn_control_connection(
         .spawn(move || {
             let _guard = guard;
             let served = match awaiting {
-                Awaiting::Request(_) => handle_conn_until_shutdown(
-                    stream,
-                    &st,
-                    connection_shutdown,
-                    deadline,
-                    received,
-                    Some(share),
-                ),
+                Awaiting::Request(_) => {
+                    handle_conn_until_shutdown(stream, &st, connection_shutdown, deadline, received)
+                }
                 Awaiting::Hello { config, .. } => {
-                    match accept_tls(stream, received, share, &config, deadline) {
+                    let (client_hello, share) = received.into_parts();
+                    match accept_tls(stream, client_hello, share, &config, deadline) {
                         Ok(mut stream) => {
                             let served = handle_conn_until_shutdown(
                                 stream.clone(),
                                 &st,
                                 connection_shutdown,
                                 deadline,
-                                Vec::new(),
-                                None,
+                                Buffer::new(Share::new(st.requests.clone())),
                             );
                             stream.finish();
                             served
@@ -156,7 +153,7 @@ fn accept_tls(
     deadline: Instant,
 ) -> Result<SharedTcp, onetdns_tls::TlsError> {
     let mut handshake = DeadlineTcp::new(
-        AdmittedTcp::new(stream.clone(), client_hello, Some(share)),
+        AdmittedTcp::new(stream.clone(), client_hello, share),
         deadline,
     );
     let conn = onetdns_tls::server_handshake(&mut handshake, config)?;
@@ -195,7 +192,7 @@ fn promote_control_connections(
         let admission = if !pending[index].received.share().fits() {
             Ok(ControlAdmissionState::Overloaded)
         } else if readable(index) {
-            control_admission_state(&mut pending[index], scratch, state.max_body)
+            control_admission_state(&mut pending[index], scratch, state.requests.limit())
         } else {
             continue;
         };
@@ -206,16 +203,11 @@ fn promote_control_connections(
             }
             Ok(ControlAdmissionState::Overloaded) => {
                 let overloaded = pending.swap_remove(index);
+                record_overloaded(Some(overloaded.peer));
                 if matches!(overloaded.awaiting, Awaiting::Request(_))
                     && overloaded.stream.set_nonblocking(false).is_ok()
                 {
-                    let _ = write_simple(
-                        SharedTcp::new(overloaded.stream),
-                        "503 Service Unavailable",
-                        "text/plain",
-                        "Retry-After: 1\r\n",
-                        "Management request buffer limit reached",
-                    );
+                    let _ = write_overloaded(SharedTcp::new(overloaded.stream));
                 }
             }
             Ok(ControlAdmissionState::Ready) => {
@@ -374,9 +366,9 @@ impl SharedWeb {
         }
     }
 
-    /// Request body limit.
-    pub fn max_body(&self) -> usize {
-        self.state.max_body
+    /// What pays for a request from its first byte until it is answered.
+    pub fn requests(&self) -> &Arc<Budget> {
+        &self.state.requests
     }
 
     /// The longest request head read, its blank line included.
@@ -423,6 +415,14 @@ impl SharedWeb {
             stream.finish();
             return;
         };
+        let mut received = Buffer::new(Share::new(self.state.requests.clone()));
+        if !received.extend(&request, request.len()) {
+            record_overloaded(Some(peer));
+            let _ = write_overloaded(stream.clone());
+            stream.finish();
+            return;
+        }
+        drop(request);
         let mut stop = signals.stop;
         stop.push(self.retired.clone());
         let end = ConnectionEnd {
@@ -434,8 +434,7 @@ impl SharedWeb {
             &self.state,
             &end,
             Instant::now() + Duration::from_secs(CONTROL_READ_TIMEOUT_SECS),
-            request,
-            None,
+            received,
         );
         stream.finish();
         record_connection_end(peer, served);
@@ -443,7 +442,7 @@ impl SharedWeb {
 
     /// Answers one HTTP/2 request that DoH converted to HTTP/1.1 and returns the HTTP/1.1 response.
     /// No WebSocket here: HTTP/2 has no Upgrade.
-    pub fn answer(&self, request: Vec<u8>, peer: SocketAddr, local: SocketAddr) -> Vec<u8> {
+    pub fn answer(&self, request: Buffer, peer: SocketAddr, local: SocketAddr) -> Vec<u8> {
         let (stream, relayed) = SharedTcp::relayed(peer, local);
         let served = match acquire_connection_slot(&self.active) {
             Some(_slot) => handle_conn_inner(
@@ -452,7 +451,6 @@ impl SharedWeb {
                 &ConnectionEnd::default(),
                 Instant::now() + Duration::from_secs(CONTROL_READ_TIMEOUT_SECS),
                 request,
-                None,
             ),
             None => {
                 record_control_error(
@@ -489,7 +487,7 @@ fn serve_listener_with(
     let intake = Intake {
         certificate,
         active: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-        requests: request_budget(),
+        requests: state.requests.clone(),
     };
     let mut connections = Vec::new();
     let mut pending: Vec<PendingControlConnection> = Vec::new();
@@ -610,13 +608,14 @@ mod tests {
     use onetdns_core::test_sockets::deadline_accept;
     use onetdns_core::{HttpsOrigin, SnapshotCell};
 
+    use crate::api::admission::request_budget;
     use crate::api::audit::AuditLog;
     use crate::api::auth::Auth;
     use crate::api::caller::{control_caller, HostRejection, ProxyPolicy, Route};
     use crate::api::controls::Controls;
     use crate::api::failures::control_error_count;
     use crate::api::http::SECURE_SESSION_COOKIE;
-    use crate::api::testing::{proxied_policy, test_certificate, test_state, TEST_MAX_BODY};
+    use crate::api::testing::{proxied_policy, test_certificate, test_state, TEST_REQUEST_BYTES};
     use crate::metrics::{channel, PersistOpts, RecorderOpts};
 
     /// Stops a listener the way the server's job group does: sets the flag, then rings the bell.
@@ -702,7 +701,7 @@ mod tests {
         let hello = received(&request_budget(), &[22, 3, 1, 0, 4, 1, 3, 0, 0]);
         let (_client, mut pending) = waiting(&listener, &active, hello, Some(test_certificate()));
         let mut scratch = [0u8; CONTROL_ADMISSION_READ_BYTES];
-        let error = control_admission_state(&mut pending, &mut scratch, TEST_MAX_BODY)
+        let error = control_admission_state(&mut pending, &mut scratch, TEST_REQUEST_BYTES)
             .err()
             .expect("프로토콜보다 긴 ClientHello를 기다림");
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
@@ -998,14 +997,15 @@ mod tests {
     }
 
     #[test]
-    /// HTTP/2 requests get the HTTPS listener's checks: public origin and control_allow.
+    /// HTTP/2 requests get the HTTPS listener's checks: public origin and control_allow. Their
+    /// memory goes back once they are answered.
     fn a_relayed_request_gets_the_https_listeners_answer() {
         let (web, _) = shared_web();
         let local: SocketAddr = "127.0.0.1:443".parse().unwrap();
         let ask = |host: &str, peer: &str| {
             let request = format!("GET /v1/auth HTTP/1.1\r\nhost: {host}\r\n\r\n");
-            String::from_utf8(web.answer(request.into_bytes(), peer.parse().unwrap(), local))
-                .unwrap()
+            let request = received(web.requests(), request.as_bytes());
+            String::from_utf8(web.answer(request, peer.parse().unwrap(), local)).unwrap()
         };
         let answered = ask("admin.example.com", "127.0.0.9:50000");
         assert!(answered.starts_with("HTTP/1.1 200 OK"), "{answered}");
@@ -1014,6 +1014,11 @@ mod tests {
         assert!(loopback.starts_with("HTTP/1.1 421 "), "{loopback}");
         let outside = ask("admin.example.com", "203.0.113.5:50000");
         assert!(outside.starts_with("HTTP/1.1 403 "), "{outside}");
+        assert_eq!(
+            web.requests().used(),
+            0,
+            "답한 요청의 메모리를 놓지 않았습니다"
+        );
     }
 
     #[test]
@@ -1035,7 +1040,7 @@ mod tests {
             controls: Arc::new(controls),
             readiness: Arc::new(AtomicBool::new(true)),
             proxy: Arc::new(SnapshotCell::from_pointee(ProxyPolicy::default())),
-            max_body: TEST_MAX_BODY,
+            requests: Arc::new(Budget::new(TEST_REQUEST_BYTES)),
         };
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();

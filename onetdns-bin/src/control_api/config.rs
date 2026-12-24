@@ -304,32 +304,4 @@ mod tests {
         assert_eq!(cfg.querylog_retention_secs, 90 * 86_400);
         assert_eq!(cfg.querylog_max_bytes, 512 << 20);
     }
-
-    #[test]
-    /// One that writes `MAX_CHANGE_BYTES` and deletes every other key.
-    fn the_largest_config_change_fits_the_request_body_limit() {
-        use onetdns_core::json::Json;
-
-        let change = |rule_len: usize| {
-            let mut patch: Vec<_> = onetdns_config::KEYS
-                .iter()
-                .map(|key| key.name)
-                .filter(|&name| name != "block_rules")
-                .map(|name| (name.to_string(), Json::Null))
-                .collect();
-            let rule = Json::Str("x".repeat(rule_len));
-            patch.push(("block_rules".to_string(), Json::Arr(vec![rule])));
-            Json::Obj(patch).to_text()
-        };
-        let applied = |body: &str| {
-            let text = super::apply_config_patch("", &super::config_patch(body).unwrap()).unwrap();
-            onetdns_config::Config::from_toml_str(&text)
-        };
-        let limit = crate::config::edit::max_patch_bytes(&crate::config::keys::ALL);
-        let filled = crate::config::edit::MAX_CHANGE_BYTES - "block_rules = [\"\"]\n".len();
-
-        let longest = change(filled);
-        assert!(longest.len() <= limit, "{} > {limit}", longest.len());
-        applied(&longest).expect("가장 긴 변경이 적용되지 않았습니다");
-    }
 }

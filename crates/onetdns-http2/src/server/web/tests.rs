@@ -3,13 +3,15 @@ use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::thread;
 
+use onetdns_core::memory::Share;
 use onetdns_core::test_sockets::{deadline_accept, deadline_connect};
 
-use crate::frame::{flags, frame_type};
+use crate::frame::{error_code, flags, frame_type};
+use crate::hpack;
 use crate::server::serve_shared_h1_with_deadline_reset;
 use crate::server::testing::{
-    answer, answered_on, barrier, doh_post_header_block, fixed_web, get_block, h2_connect,
-    open_stream, owned_headers, response_headers, spawn_shared,
+    answer, answered_on, barrier, doh_post_header_block, fixed_web, fixed_web_holding, get_block,
+    h2_connect, open_stream, owned_headers, resets, response_headers, spawn_shared,
 };
 use crate::wire::send_frame;
 
@@ -76,6 +78,37 @@ fn a_shared_listener_passes_other_requests_to_the_web_server() {
 }
 
 #[test]
+/// A web body grows in the memory for web requests as it arrives. One that memory cannot hold
+/// resets its stream, and an answered request gives its memory back.
+fn a_web_body_is_paid_for_as_it_arrives() {
+    let web = fixed_web_holding(b"HTTP/1.1 204 No Content\r\n\r\n".to_vec(), 256);
+    let (addr, server) = spawn_shared(web.clone());
+    let mut client = h2_connect(addr);
+    let post = |path| {
+        hpack::encode_response(&[
+            (":method", "POST"),
+            (":scheme", "https"),
+            (":authority", "dns.test"),
+            (":path", path),
+            ("content-type", "application/json"),
+        ])
+    };
+    open_stream(&mut client, 1, &post("/v1/login"));
+    send_frame(&mut client, frame_type::DATA, flags::END_STREAM, 1, b"{}").unwrap();
+    open_stream(&mut client, 3, &post("/v1/setup"));
+    send_frame(&mut client, frame_type::DATA, 0, 3, &[b' '; 257]).unwrap();
+    let frames = barrier(&mut client);
+
+    assert_eq!(resets(&frames), [(3, error_code::CANCEL)]);
+    let seen = web.seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert!(seen[0].starts_with(b"POST /v1/login "), "{seen:?}");
+    assert_eq!(web.requests.used(), 0, "요청의 메모리를 놓지 않았습니다");
+    drop(client);
+    let _ = server.join();
+}
+
+#[test]
 fn only_dns_queries_at_the_root_are_kept_from_the_web_server() {
     let dns =
         |method: &[u8], target: &[u8], media| serves_dns(method, target, media, "/dns-query", None);
@@ -107,12 +140,12 @@ fn web_requests_keep_the_request_line_and_header_rules() {
         owned_headers(&fields)
     };
     assert_eq!(
-        web_request(
+        &*web_request(
             &with(&[
                 (b":path", b"/v1/login"),
                 (b"content-type", b"application/json")
             ]),
-            b"{}",
+            paid(b"{}"),
             1 << 20
         )
         .unwrap(),
@@ -139,7 +172,7 @@ fn web_requests_keep_the_request_line_and_header_rules() {
         ),
     ] {
         assert_eq!(
-            web_request(&fields, b"", 1 << 20).err(),
+            web_request(&fields, paid(b""), 1 << 20).err(),
             Some(STATUS_BAD_REQUEST),
             "{why}"
         );
@@ -147,13 +180,62 @@ fn web_requests_keep_the_request_line_and_header_rules() {
     assert_eq!(
         web_request(
             &with(&[(b":path", b"/"), (b"content-length", b"9")]),
-            b"123456789",
+            paid(b"123456789"),
             8
         )
         .err(),
         Some(STATUS_BAD_REQUEST),
-        "웹 서버 한도를 넘는 본문"
+        "요청 메모리보다 길다고 밝힌 본문"
     );
+}
+
+/// `bytes` in a buffer that a budget of its own pays for.
+fn paid(bytes: &[u8]) -> Buffer {
+    let mut body = Buffer::new(Share::new(Arc::new(Budget::new(1 << 20))));
+    assert!(body.extend(bytes, bytes.len()));
+    body
+}
+
+#[test]
+/// The head goes in front of the body in the buffer that pays for it. A request the memory for web
+/// requests cannot hold even alone is too large; one it cannot hold beside the others waits.
+fn a_web_request_is_built_in_the_memory_of_its_body() {
+    let login = owned_headers(&[
+        (b":method", b"POST"),
+        (b":scheme", b"https"),
+        (b":authority", b"dns.test"),
+        (b":path", b"/v1/login"),
+    ]);
+    let head = b"POST /v1/login HTTP/1.1\r\nhost: dns.test\r\ncontent-length: 2\r\n\r\n".len();
+    let budget = Arc::new(Budget::new(head + 2));
+    let body = |budget: &Arc<Budget>| {
+        let mut body = Buffer::new(Share::new(budget.clone()));
+        assert!(body.extend(b"{}", 2));
+        body
+    };
+
+    let request = web_request(&login, body(&budget), head + 2).unwrap();
+    assert!(request.ends_with(b"\r\n\r\n{}"), "{request:?}");
+    assert_eq!(
+        budget.used(),
+        head + 2,
+        "본문 버퍼 밖에 요청을 만들었습니다"
+    );
+    drop(request);
+
+    assert_eq!(
+        web_request(&login, body(&budget), head + 1).err(),
+        Some(STATUS_PAYLOAD_TOO_LARGE)
+    );
+    let other = Share::new(budget.clone());
+    assert!(other.resize(0, head));
+    assert_eq!(
+        web_request(&login, body(&budget), head + 2).err(),
+        Some(STATUS_SERVICE_UNAVAILABLE),
+        "다른 요청이 쥔 메모리를 기다려야 하는 요청을 거절하지 않았습니다"
+    );
+    drop(other);
+    assert_eq!(budget.used(), 0, "거절한 요청의 메모리를 놓지 않았습니다");
 }
 
 #[test]

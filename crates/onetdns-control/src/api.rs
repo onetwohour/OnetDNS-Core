@@ -20,6 +20,7 @@ mod stats;
 mod testing;
 mod websocket;
 
+pub use admission::request_budget;
 pub use audit::AuditLog;
 pub use auth::{
     adopt_credential_key, credential_key, Auth, Role, SessionCheckpoint, SessionStore, UserCred,
@@ -38,6 +39,7 @@ pub use serve::{
 
 use std::sync::Arc;
 
+use onetdns_core::memory::Budget;
 use onetdns_core::SnapshotCell;
 
 use crate::metrics::Stats;
@@ -59,6 +61,7 @@ pub struct AppState {
     /// Replaced whole on config reload.
     pub proxy: Arc<SnapshotCell<ProxyPolicy>>,
 
-    /// The longest request body read; it is held in memory before the request is authenticated.
-    pub max_body: usize,
+    /// Pays for requests from the first byte read until they are answered, their bodies and the
+    /// JSON parsed from them included; `request_budget` in production.
+    pub requests: Arc<Budget>,
 }

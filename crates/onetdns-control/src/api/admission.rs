@@ -195,6 +195,16 @@ impl Read for SharedTcp {
     }
 }
 
+impl onetdns_core::tcp::SocketTimeouts for SharedTcp {
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()> {
+        SharedTcp::set_read_timeout(self, timeout)
+    }
+
+    fn send_by(&self, bufs: &[IoSlice<'_>], deadline: Instant) -> std::io::Result<usize> {
+        SharedTcp::send_by(self, bufs, deadline)
+    }
+}
+
 impl Write for SharedTcp {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         match &mut self.tls {
@@ -211,8 +221,8 @@ impl Write for SharedTcp {
     }
 }
 
-/// A connection with the request bytes admission already read put in front. Deadlines and
-/// shutdown are enforced by the wrapping `DeadlineTcp`.
+/// A connection with the ClientHello admission already read put in front, for the TLS handshake.
+/// Deadlines and shutdown are enforced by the wrapping `DeadlineTcp`.
 pub(super) struct AdmittedTcp {
     stream: SharedTcp,
     prefix: Replay,
@@ -220,10 +230,10 @@ pub(super) struct AdmittedTcp {
 
 impl AdmittedTcp {
     /// `share` pays for `prefix` until it is read.
-    pub(super) fn new(stream: SharedTcp, prefix: Vec<u8>, share: Option<Share>) -> Self {
+    pub(super) fn new(stream: SharedTcp, prefix: Vec<u8>, share: Share) -> Self {
         Self {
             stream,
-            prefix: Replay::new(prefix, share),
+            prefix: Replay::new(prefix, Some(share)),
         }
     }
 
@@ -255,11 +265,11 @@ impl Write for AdmittedTcp {
 
 impl onetdns_core::tcp::SocketTimeouts for AdmittedTcp {
     fn set_read_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()> {
-        self.stream.set_read_timeout(timeout)
+        SharedTcp::set_read_timeout(&self.stream, timeout)
     }
 
     fn send_by(&self, bufs: &[IoSlice<'_>], deadline: Instant) -> std::io::Result<usize> {
-        self.stream.send_by(bufs, deadline)
+        SharedTcp::send_by(&self.stream, bufs, deadline)
     }
 }
 
@@ -272,9 +282,9 @@ impl Drop for ActiveConnectionGuard {
     }
 }
 
-/// The memory the requests of every management listener may hold before a thread takes them. It is
+/// The memory the requests of every management listener may hold until they are answered. It is
 /// apart from that of the DNS listeners, so filling a DNS port does not keep anyone off this API.
-pub(super) fn request_budget() -> Arc<Budget> {
+pub fn request_budget() -> Arc<Budget> {
     static BUDGET: OnceLock<Arc<Budget>> = OnceLock::new();
     BUDGET
         .get_or_init(|| Arc::new(Budget::new(Holder::ControlRequests.bytes())))
@@ -374,7 +384,7 @@ pub(super) enum RequestScan {
 impl RequestScan {
     /// Total bytes the parser will read, as far as `received` tells; `received` extends what the
     /// last call saw. Only new bytes are searched for the end of the head.
-    fn required(&mut self, received: &[u8], max_body: usize) -> usize {
+    pub(super) fn required(&mut self, received: &[u8], limit: usize) -> usize {
         const END: &[u8] = b"\r\n\r\n";
         match *self {
             Self::Body { required } => required,
@@ -387,11 +397,11 @@ impl RequestScan {
                     *self = Self::Head {
                         searched: received.len().saturating_sub(END.len() - 1),
                     };
-                    // A head this long without its end is already too long; the parser answers it.
-                    return MAX_REQUEST_HEAD;
+                    // A byte past the longest head without its end shows the parser a limit passed.
+                    return MAX_REQUEST_HEAD + 1;
                 };
                 let required =
-                    control_request_required_bytes(received, searched + at + END.len(), max_body);
+                    control_request_required_bytes(received, searched + at + END.len(), limit);
                 *self = Self::Body { required };
                 required
             }
@@ -411,9 +421,9 @@ pub(super) enum ControlAdmissionState {
 
 /// Total bytes the parser will read for a request whose headers are complete. Admits nothing:
 /// only a single valid Content-Length is waited for; duplicates, malformed values,
-/// Transfer-Encoding and bodies over `max_body` count as ready at the headers, so the parser
+/// Transfer-Encoding and requests longer than `limit` count as ready at the headers, so the parser
 /// rejects them at once.
-fn control_request_required_bytes(header: &[u8], header_end: usize, max_body: usize) -> usize {
+fn control_request_required_bytes(header: &[u8], header_end: usize, limit: usize) -> usize {
     let Ok(text) = std::str::from_utf8(&header[..header_end]) else {
         return header_end;
     };
@@ -441,13 +451,11 @@ fn control_request_required_bytes(header: &[u8], header_end: usize, max_body: us
         let Ok(length) = value.parse::<usize>() else {
             return header_end;
         };
-        if length > max_body {
-            return header_end;
-        }
         content_length = Some(length);
     }
     header_end
         .checked_add(content_length.unwrap_or(0))
+        .filter(|&required| required <= limit)
         .unwrap_or(header_end)
 }
 
@@ -455,7 +463,7 @@ fn control_request_required_bytes(header: &[u8], header_end: usize, max_body: us
 pub(super) fn control_admission_state(
     pending: &mut PendingControlConnection,
     scratch: &mut [u8],
-    max_body: usize,
+    limit: usize,
 ) -> std::io::Result<ControlAdmissionState> {
     loop {
         let required = match &mut pending.awaiting {
@@ -468,7 +476,7 @@ pub(super) fn control_admission_state(
                 Err(message) => Err(message),
             }
             .map_err(|message| std::io::Error::new(std::io::ErrorKind::InvalidData, message))?,
-            Awaiting::Request(request) => request.required(&pending.received, max_body),
+            Awaiting::Request(request) => request.required(&pending.received, limit),
         };
         if pending.received.len() >= required {
             return Ok(ControlAdmissionState::Ready);
@@ -503,7 +511,7 @@ mod tests {
     use onetdns_core::tcp::DeadlineTcp;
 
     use crate::api::serve::CONTROL_CONNECTION_STACK_BYTES;
-    use crate::api::testing::TEST_MAX_BODY;
+    use crate::api::testing::TEST_REQUEST_BYTES;
 
     #[test]
     fn stream_slots_are_bounded_and_released() {
@@ -673,7 +681,7 @@ mod tests {
         let started = Instant::now();
         let stream = TcpStream::connect(addr).unwrap();
         let mut reader = BufReader::new(DeadlineTcp::new(
-            AdmittedTcp::new(SharedTcp::new(stream), Vec::new(), None),
+            SharedTcp::new(stream),
             started + Duration::from_millis(120),
         ));
         let mut line = String::new();
@@ -687,7 +695,7 @@ mod tests {
     }
 
     #[test]
-    fn control_admission_waits_for_complete_request_and_replays_it() {
+    fn control_admission_waits_for_the_complete_request() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (server, peer) = listener.accept().unwrap();
@@ -715,7 +723,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             assert!(matches!(
-                control_admission_state(&mut pending, &mut scratch, TEST_MAX_BODY).unwrap(),
+                control_admission_state(&mut pending, &mut scratch, TEST_REQUEST_BYTES).unwrap(),
                 ControlAdmissionState::Pending
             ));
             if !pending.received.is_empty() {
@@ -734,7 +742,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             if matches!(
-                control_admission_state(&mut pending, &mut scratch, TEST_MAX_BODY).unwrap(),
+                control_admission_state(&mut pending, &mut scratch, TEST_REQUEST_BYTES).unwrap(),
                 ControlAdmissionState::Ready
             ) {
                 break;
@@ -745,28 +753,11 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(1));
         }
-
-        let PendingControlConnection {
-            stream,
-            received,
-            deadline,
-            ..
-        } = pending;
-        stream.set_nonblocking(false).unwrap();
-        let (received, share) = received.into_parts();
-        let mut reader = DeadlineTcp::new(
-            AdmittedTcp::new(SharedTcp::new(stream), received, Some(share)),
-            deadline,
-        )
-        .stop_on(Arc::new(std::sync::atomic::AtomicBool::new(false)));
-        let mut received = vec![0u8; request.len()];
-        reader.read_exact(&mut received).unwrap();
-        assert_eq!(received, request, "기존 파서가 원래 요청을 그대로 봅니다");
         assert_eq!(
-            budget.used(),
-            0,
-            "다 흘려 준 요청의 메모리를 연결이 끝날 때까지 쥡니다"
+            &*pending.received, request,
+            "파서가 받을 요청이 보낸 것과 다릅니다"
         );
+        assert_eq!(budget.used(), pending.received.share().held());
     }
 
     #[test]
@@ -792,7 +783,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             if matches!(
-                control_admission_state(&mut pending, &mut scratch, TEST_MAX_BODY).unwrap(),
+                control_admission_state(&mut pending, &mut scratch, TEST_REQUEST_BYTES).unwrap(),
                 ControlAdmissionState::Closed
             ) {
                 break;
@@ -835,7 +826,8 @@ mod tests {
         while pending.received.len() < 16 {
             assert!(
                 matches!(
-                    control_admission_state(&mut pending, &mut scratch, TEST_MAX_BODY).unwrap(),
+                    control_admission_state(&mut pending, &mut scratch, TEST_REQUEST_BYTES)
+                        .unwrap(),
                     ControlAdmissionState::Pending
                 ),
                 "찬 예산에서 몫 안의 요청을 돌려보냈습니다"
@@ -848,7 +840,7 @@ mod tests {
         }
         client.write_all(b"Host: localhost\r\nX: y\r\n").unwrap();
         loop {
-            match control_admission_state(&mut pending, &mut scratch, TEST_MAX_BODY).unwrap() {
+            match control_admission_state(&mut pending, &mut scratch, TEST_REQUEST_BYTES).unwrap() {
                 ControlAdmissionState::Overloaded => break,
                 ControlAdmissionState::Pending => {}
                 _ => panic!("몫을 넘는 요청을 돌려보내지 않았습니다"),
@@ -869,7 +861,7 @@ mod tests {
     fn control_admission_defers_malformed_framing_to_the_authoritative_parser() {
         let oversize = format!(
             "POST / HTTP/1.1\r\nContent-Length: {}\r\n\r\n",
-            TEST_MAX_BODY + 1
+            TEST_REQUEST_BYTES + 1
         );
         for request in [
             b"POST / HTTP/1.1\r\nContent-Length: 4\r\nContent-Length: 4\r\n\r\n".as_slice(),
@@ -883,7 +875,7 @@ mod tests {
                 .unwrap()
                 + 4;
             assert_eq!(
-                control_request_required_bytes(request, header_end, TEST_MAX_BODY),
+                control_request_required_bytes(request, header_end, TEST_REQUEST_BYTES),
                 header_end
             );
         }
@@ -898,12 +890,12 @@ mod tests {
         let mut scan = RequestScan::Head { searched: 0 };
         for end in 0..=request.len() {
             let expected = if end < head_end {
-                MAX_REQUEST_HEAD
+                MAX_REQUEST_HEAD + 1
             } else {
                 request.len()
             };
             assert_eq!(
-                scan.required(&request[..end], TEST_MAX_BODY),
+                scan.required(&request[..end], TEST_REQUEST_BYTES),
                 expected,
                 "{end}바이트까지 받았을 때"
             );

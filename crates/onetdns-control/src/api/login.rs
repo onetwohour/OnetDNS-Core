@@ -340,6 +340,7 @@ mod tests {
     use std::net::TcpListener;
     use std::sync::Arc;
 
+    use onetdns_core::memory::Budget;
     use onetdns_core::test_sockets::{deadline_accept, deadline_connect};
     use onetdns_core::SnapshotCell;
 
@@ -350,7 +351,7 @@ mod tests {
     use crate::api::route::route;
     use crate::api::testing::{
         call, exchange, handle_conn, hash_eventually, login_eventually, proxied_policy, test_state,
-        TEST_MAX_BODY,
+        TEST_REQUEST_BYTES,
     };
     use crate::metrics::{channel, PersistOpts, RecorderOpts};
 
@@ -503,7 +504,7 @@ mod tests {
             controls: Arc::new(Controls::noop()),
             readiness: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             proxy: Arc::new(SnapshotCell::from_pointee(ProxyPolicy::default())),
-            max_body: TEST_MAX_BODY,
+            requests: Arc::new(Budget::new(TEST_REQUEST_BYTES)),
         };
         let Ok((session, _, _)) = login_eventually(st.auth.as_ref(), "alice", "s3cret-passphrase")
         else {
