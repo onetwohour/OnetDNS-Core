@@ -1,6 +1,7 @@
 use std::hash::Hash;
 use std::time::Instant;
 
+use onetdns_core::memory::Holder;
 use onetdns_core::{BoundedMap, Sharded};
 
 /// Refilled lazily on lookup: no thread sweeps all keys, so the cost does not grow with the number
@@ -10,9 +11,12 @@ struct Bucket {
     last: Instant,
 }
 
-/// This cap is the memory defence: an attacker querying from a new source each time would grow the
-/// keys without bound, so keys seen once are evicted first.
-const MAX_KEYS: usize = 65_536;
+/// The buckets one limiter keeps. An attacker querying from a new source each time adds a key per
+/// query, so the keys fill what memory allows and keys seen once are evicted first. The two
+/// limiters, per source and per subnet, each take half of the rate limits' share.
+fn capacity<K>() -> usize {
+    Holder::RateLimitBuckets.bytes() / 2 / BoundedMap::<K, Bucket>::ENTRY_BYTES
+}
 
 pub struct TokenBucket<K> {
     rate: f64,
@@ -24,13 +28,18 @@ impl<K: Hash + Eq + Clone> TokenBucket<K> {
     /// Returns `None` for `per_second` 0, meaning no limit. A `burst` below the rate is raised to
     /// it, or queries at the normal rate would be throttled.
     pub fn new(per_second: u32, burst: u32) -> Option<Self> {
+        Self::with_capacity(per_second, burst, capacity::<K>())
+    }
+
+    /// `new` with room for `capacity` buckets.
+    fn with_capacity(per_second: u32, burst: u32, capacity: usize) -> Option<Self> {
         if per_second == 0 {
             return None;
         }
         Some(Self {
             rate: per_second as f64,
             burst: burst.max(per_second) as f64,
-            buckets: Sharded::maps(MAX_KEYS),
+            buckets: Sharded::maps(capacity),
         })
     }
 
@@ -106,12 +115,29 @@ mod tests {
 
     #[test]
     fn unique_keys_remain_bounded() {
-        let tb: TokenBucket<u32> = TokenBucket::new(1, 1).unwrap();
+        let capacity = 1000;
+        let tb: TokenBucket<u32> = TokenBucket::with_capacity(1, 1, capacity).unwrap();
         for key in 0..100_000u32 {
             assert!(tb.check(&key), "처음 보는 키는 토큰이 남아 있어야 합니다");
         }
         let kept: usize = tb.buckets.each().map(|map| map.len()).sum();
-        assert!(kept <= MAX_KEYS, "키 {kept}개가 남았습니다");
+        assert!(kept <= capacity, "키 {kept}개가 남았습니다");
+    }
+
+    #[test]
+    fn two_full_limiters_fill_their_share_and_no_more() {
+        let tb: TokenBucket<IpAddr> = TokenBucket::new(1, 1).unwrap();
+        let entry = BoundedMap::<IpAddr, Bucket>::ENTRY_BYTES;
+        let held = 2 * entry * tb.buckets.each().map(|map| map.cap()).sum::<usize>();
+        let share = Holder::RateLimitBuckets.bytes();
+        assert!(
+            held <= share,
+            "두 제한기가 몫을 넘었습니다: {held} > {share}"
+        );
+        assert!(
+            held + 2 * entry >= share,
+            "두 제한기가 몫을 다 쓰지 않습니다: {held} / {share}"
+        );
     }
 
     #[test]

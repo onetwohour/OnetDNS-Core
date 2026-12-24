@@ -53,6 +53,8 @@ pub enum Holder {
     HandshakeMessages,
     /// Query log records and dnstap frames waiting to be written.
     QueryLogWrites,
+    /// Token buckets the query rate limits keep, one per source or subnet.
+    RateLimitBuckets,
 }
 
 impl Holder {
@@ -70,7 +72,8 @@ impl Holder {
             | Self::ControlRequests
             | Self::AuthorityTickets
             | Self::HandshakeMessages
-            | Self::QueryLogWrites => 11,
+            | Self::QueryLogWrites
+            | Self::RateLimitBuckets => 12,
         };
         limit() / 2 / holders
     }
@@ -573,6 +576,7 @@ mod tests {
             AuthorityTickets,
             HandshakeMessages,
             QueryLogWrites,
+            RateLimitBuckets,
         ];
         assert!(holders.iter().all(|holder| holder.bytes() > 0));
         assert!(
