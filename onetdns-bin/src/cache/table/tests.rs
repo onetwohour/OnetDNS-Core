@@ -103,7 +103,8 @@ fn every_key_the_order_holds_stays_findable_through_evictions() {
 
 #[test]
 fn clear_removes_every_entry() {
-    let table = Table::new(64, 4, ENTRY_ALLOWANCE);
+    // Each shard holds every key, so none is evicted wherever the hash puts it.
+    let table = Table::new(4 * 40, 4, ENTRY_ALLOWANCE);
     for index in 0..40 {
         put(&table, index, answer(index));
     }
