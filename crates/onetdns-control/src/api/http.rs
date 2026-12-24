@@ -231,6 +231,15 @@ fn too_large(peer: Option<SocketAddr>, bytes: usize) -> Halt {
     Halt::Refused("413 Payload Too Large", "Request body is too large")
 }
 
+/// Records a request as `too_large` does and writes its refusal to `stream`.
+pub(super) fn write_too_large(
+    stream: SharedTcp,
+    peer: Option<SocketAddr>,
+    bytes: usize,
+) -> std::io::Result<()> {
+    too_large(peer, bytes).end(stream)
+}
+
 fn bad_request<T>(reason: &'static str) -> Result<T, Halt> {
     Err(Halt::Refused("400 Bad Request", reason))
 }

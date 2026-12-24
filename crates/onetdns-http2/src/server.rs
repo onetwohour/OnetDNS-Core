@@ -19,7 +19,7 @@ pub use oblivious::{
     OHTTP_REQUEST_MEDIA_TYPE, OHTTP_RESPONSE_MEDIA_TYPE,
 };
 pub use target::{get_dns_param, match_doh_path};
-pub use web::Web;
+pub use web::{Refusal, Web};
 
 use std::borrow::Cow;
 
@@ -27,8 +27,6 @@ enum AppResponse {
     Status(&'static str),
     Dns(DohAnswer),
     Http(HttpReply),
-    /// Web server response; may exceed the response buffer limit when nothing else is queued.
-    Web(HttpReply),
     /// No answer for this request alone: HTTP/2 resets its stream and keeps the connection.
     Reset,
 }
@@ -186,10 +184,6 @@ pub const STATUS_BAD_REQUEST: &str = "400";
 
 /// An answer exists but cannot be sent as is: a server problem, not a bad request.
 pub(crate) const STATUS_BAD_GATEWAY: &str = "502";
-/// A web request the memory for web requests cannot hold even when no other holds any.
-pub(crate) const STATUS_PAYLOAD_TOO_LARGE: &str = "413";
-/// The memory for web requests is spent; the same request fits once others are answered.
-pub(crate) const STATUS_SERVICE_UNAVAILABLE: &str = "503";
 pub const STATUS_METHOD_NOT_ALLOWED: &str = "405";
 /// RFC 8484 names this code for a body type the server does not handle.
 pub const STATUS_UNSUPPORTED_MEDIA_TYPE: &str = "415";

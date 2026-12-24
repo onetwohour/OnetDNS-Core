@@ -11,7 +11,8 @@ use crate::hpack;
 use crate::server::serve_shared_h1_with_deadline_reset;
 use crate::server::testing::{
     answer, answered_on, barrier, doh_post_header_block, fixed_web, fixed_web_holding, get_block,
-    h2_connect, open_stream, owned_headers, resets, response_headers, spawn_shared,
+    h2_connect, h2_connect_with, initial_window, open_stream, owned_headers, resets,
+    response_headers, spawn_shared,
 };
 use crate::wire::send_frame;
 
@@ -77,33 +78,129 @@ fn a_shared_listener_passes_other_requests_to_the_web_server() {
     let _ = server.join();
 }
 
+/// A JSON POST to `path`, its body to follow.
+fn json_post(path: &str) -> Vec<u8> {
+    hpack::encode_response(&[
+        (":method", "POST"),
+        (":scheme", "https"),
+        (":authority", "dns.test"),
+        (":path", path),
+        ("content-type", "application/json"),
+    ])
+}
+
 #[test]
-/// A web body grows in the memory for web requests as it arrives. One that memory cannot hold
-/// resets its stream, and an answered request gives its memory back.
+/// A web body grows in the memory for web requests as it arrives, and an answered request gives
+/// that memory back. A body the memory cannot hold even alone gets the web server's refusal whole,
+/// then RST_STREAM NO_ERROR to stop the upload (RFC 9113).
 fn a_web_body_is_paid_for_as_it_arrives() {
     let web = fixed_web_holding(b"HTTP/1.1 204 No Content\r\n\r\n".to_vec(), 256);
     let (addr, server) = spawn_shared(web.clone());
     let mut client = h2_connect(addr);
-    let post = |path| {
-        hpack::encode_response(&[
-            (":method", "POST"),
-            (":scheme", "https"),
-            (":authority", "dns.test"),
-            (":path", path),
-            ("content-type", "application/json"),
-        ])
-    };
-    open_stream(&mut client, 1, &post("/v1/login"));
+    open_stream(&mut client, 1, &json_post("/v1/login"));
     send_frame(&mut client, frame_type::DATA, flags::END_STREAM, 1, b"{}").unwrap();
-    open_stream(&mut client, 3, &post("/v1/setup"));
+    open_stream(&mut client, 3, &json_post("/v1/setup"));
     send_frame(&mut client, frame_type::DATA, 0, 3, &[b' '; 257]).unwrap();
     let frames = barrier(&mut client);
 
-    assert_eq!(resets(&frames), [(3, error_code::CANCEL)]);
+    assert_eq!(*web.refused.lock().unwrap(), [Refusal::TooLarge(257)]);
+    assert_eq!(
+        response_headers(&frames, 3).get(b":status"),
+        Some(b"413".as_slice())
+    );
+    assert_eq!(answered_on(&frames, 3), b"large");
+    assert_eq!(resets(&frames), [(3, error_code::NO_ERROR)]);
+    let position = |kind| {
+        frames
+            .iter()
+            .position(|(h, _)| h.stream_id == 3 && h.frame_type == kind)
+            .unwrap()
+    };
+    assert!(
+        position(frame_type::DATA) < position(frame_type::RST_STREAM),
+        "응답을 끝내기 전에 업로드를 멈추게 했습니다"
+    );
+    assert!(
+        !frames
+            .iter()
+            .any(|(h, _)| h.frame_type == frame_type::WINDOW_UPDATE && h.stream_id == 3),
+        "거절한 스트림에 수신 창을 돌려주었습니다"
+    );
     let seen = web.seen.lock().unwrap().clone();
     assert_eq!(seen.len(), 1, "{seen:?}");
     assert!(seen[0].starts_with(b"POST /v1/login "), "{seen:?}");
     assert_eq!(web.requests.used(), 0, "요청의 메모리를 놓지 않았습니다");
+    drop(client);
+    let _ = server.join();
+}
+
+#[test]
+/// A body that fits only once other requests are answered is refused for now. While the refusal
+/// waits for the client's window, the body still arriving is dropped without resetting the stream.
+/// RST_STREAM NO_ERROR follows the refusal's last byte unless the request ended meanwhile.
+fn a_refusal_waiting_for_its_window_drops_the_body_still_arriving() {
+    let web = fixed_web_holding(b"HTTP/1.1 204 No Content\r\n\r\n".to_vec(), 256);
+    let (addr, server) = spawn_shared(web.clone());
+    let mut client = h2_connect_with(addr, &initial_window(0));
+    open_stream(&mut client, 1, &json_post("/v1/login"));
+    send_frame(&mut client, frame_type::DATA, 0, 1, &[b' '; 150]).unwrap();
+    let mut waiting = Vec::new();
+    for (sid, rest, flags) in [
+        (3, b"still uploading".as_slice(), 0),
+        (5, b"and the end".as_slice(), flags::END_STREAM),
+    ] {
+        open_stream(&mut client, sid, &json_post("/v1/setup"));
+        // Beside stream 1 a stream's part is 128 bytes, and 106 are left.
+        send_frame(&mut client, frame_type::DATA, 0, sid, &[b' '; 129]).unwrap();
+        let refused = barrier(&mut client);
+        assert_eq!(
+            response_headers(&refused, sid).get(b":status"),
+            Some(b"503".as_slice()),
+            "대조군이 무효입니다. 본문의 첫 프레임에서 거절하지 않았습니다"
+        );
+        send_frame(&mut client, frame_type::DATA, flags, sid, rest).unwrap();
+        waiting.extend(refused);
+    }
+    waiting.extend(barrier(&mut client));
+
+    assert_eq!(
+        *web.refused.lock().unwrap(),
+        [Refusal::Overloaded, Refusal::Overloaded]
+    );
+    for sid in [3, 5] {
+        let headers = response_headers(&waiting, sid);
+        assert_eq!(headers.get(b":status"), Some(b"503".as_slice()));
+        assert_eq!(headers.get(b"retry-after"), Some(b"1".as_slice()));
+    }
+    assert!(
+        resets(&waiting).is_empty(),
+        "창을 기다리는 거절 응답의 스트림을 끊었습니다: {:?}",
+        resets(&waiting)
+    );
+    assert_eq!(
+        web.requests.used(),
+        150,
+        "거절한 요청의 메모리를 응답을 보내기 전에 놓지 않았습니다"
+    );
+
+    for sid in [3, 5] {
+        send_frame(
+            &mut client,
+            frame_type::WINDOW_UPDATE,
+            0,
+            sid,
+            &64u32.to_be_bytes(),
+        )
+        .unwrap();
+    }
+    let sent = barrier(&mut client);
+    assert_eq!(answered_on(&sent, 3), b"busy");
+    assert_eq!(answered_on(&sent, 5), b"busy");
+    assert_eq!(
+        resets(&sent),
+        [(3, error_code::NO_ERROR)],
+        "응답을 다 보낸 뒤에는 아직 오는 요청만 멈추게 해야 합니다"
+    );
     drop(client);
     let _ = server.join();
 }
@@ -173,7 +270,7 @@ fn web_requests_keep_the_request_line_and_header_rules() {
     ] {
         assert_eq!(
             web_request(&fields, paid(b""), 1 << 20).err(),
-            Some(STATUS_BAD_REQUEST),
+            Some(NotRelayed::Malformed),
             "{why}"
         );
     }
@@ -184,7 +281,7 @@ fn web_requests_keep_the_request_line_and_header_rules() {
             8
         )
         .err(),
-        Some(STATUS_BAD_REQUEST),
+        Some(NotRelayed::Malformed),
         "요청 메모리보다 길다고 밝힌 본문"
     );
 }
@@ -225,13 +322,13 @@ fn a_web_request_is_built_in_the_memory_of_its_body() {
 
     assert_eq!(
         web_request(&login, body(&budget), head + 1).err(),
-        Some(STATUS_PAYLOAD_TOO_LARGE)
+        Some(NotRelayed::Refused(Refusal::TooLarge(2)))
     );
     let other = Share::new(budget.clone());
     assert!(other.resize(0, head));
     assert_eq!(
         web_request(&login, body(&budget), head + 2).err(),
-        Some(STATUS_SERVICE_UNAVAILABLE),
+        Some(NotRelayed::Refused(Refusal::Overloaded)),
         "다른 요청이 쥔 메모리를 기다려야 하는 요청을 거절하지 않았습니다"
     );
     drop(other);

@@ -17,7 +17,7 @@ use super::admission::{
 use super::failures::record_control_error;
 use super::http::{
     handle_conn_inner, handle_conn_until_shutdown, record_overloaded, write_overloaded,
-    write_simple, MAX_REQUEST_HEAD,
+    write_simple, write_too_large, MAX_REQUEST_HEAD,
 };
 use super::AppState;
 
@@ -443,34 +443,58 @@ impl SharedWeb {
     /// Answers one HTTP/2 request that DoH converted to HTTP/1.1 and returns the HTTP/1.1 response.
     /// No WebSocket here: HTTP/2 has no Upgrade.
     pub fn answer(&self, request: Buffer, peer: SocketAddr, local: SocketAddr) -> Vec<u8> {
-        let (stream, relayed) = SharedTcp::relayed(peer, local);
-        let served = match acquire_connection_slot(&self.active) {
-            Some(_slot) => handle_conn_inner(
-                stream,
-                &self.state,
-                &ConnectionEnd::default(),
-                Instant::now() + Duration::from_secs(CONTROL_READ_TIMEOUT_SECS),
-                request,
-            ),
-            None => {
-                record_control_error(
-                    "connection_limit",
-                    Some(peer),
-                    "Too many concurrent management connections",
-                );
-                write_simple(
+        relayed_response(peer, local, |stream| {
+            let served = match acquire_connection_slot(&self.active) {
+                Some(_slot) => handle_conn_inner(
                     stream,
-                    "503 Service Unavailable",
-                    "text/plain",
-                    "Retry-After: 1\r\n",
-                    "Too many management requests. Try again shortly",
-                )
-            }
-        };
-        record_connection_end(peer, served);
-        let response = std::mem::take(&mut *relayed.response.lock_recover());
-        response
+                    &self.state,
+                    &ConnectionEnd::default(),
+                    Instant::now() + Duration::from_secs(CONTROL_READ_TIMEOUT_SECS),
+                    request,
+                ),
+                None => {
+                    record_control_error(
+                        "connection_limit",
+                        Some(peer),
+                        "Too many concurrent management connections",
+                    );
+                    write_simple(
+                        stream,
+                        "503 Service Unavailable",
+                        "text/plain",
+                        "Retry-After: 1\r\n",
+                        "Too many management requests. Try again shortly",
+                    )
+                }
+            };
+            record_connection_end(peer, served);
+        })
     }
+
+    /// The response to an HTTP/2 request too large for `requests` even when no other request holds
+    /// any; its body has at least `bytes`. It is recorded as an HTTP/1.1 one would be.
+    pub fn too_large(&self, bytes: usize, peer: SocketAddr, local: SocketAddr) -> Vec<u8> {
+        relayed_response(peer, local, |stream| {
+            let _ = write_too_large(stream, Some(peer), bytes);
+        })
+    }
+
+    /// The response to an HTTP/2 request `requests` cannot hold while other requests hold the
+    /// rest. It is recorded as an HTTP/1.1 one would be.
+    pub fn overloaded(&self, peer: SocketAddr, local: SocketAddr) -> Vec<u8> {
+        record_overloaded(Some(peer));
+        relayed_response(peer, local, |stream| {
+            let _ = write_overloaded(stream);
+        })
+    }
+}
+
+/// What `write` sends on a stream that keeps it for DoH to relay.
+fn relayed_response(peer: SocketAddr, local: SocketAddr, write: impl FnOnce(SharedTcp)) -> Vec<u8> {
+    let (stream, relayed) = SharedTcp::relayed(peer, local);
+    write(stream);
+    let response = std::mem::take(&mut *relayed.response.lock_recover());
+    response
 }
 
 /// Waits on the listener, the bell, and every pending connection at once, so the loop runs only
@@ -1018,6 +1042,31 @@ mod tests {
             web.requests().used(),
             0,
             "답한 요청의 메모리를 놓지 않았습니다"
+        );
+    }
+
+    #[test]
+    /// An HTTP/2 request DoH could not hold is answered and recorded as an HTTP/1.1 request turned
+    /// away for the same reason.
+    fn a_relayed_refusal_is_recorded_as_on_the_https_listener() {
+        let (web, _) = shared_web();
+        let peer: SocketAddr = "127.0.0.9:50000".parse().unwrap();
+        let local: SocketAddr = "127.0.0.1:443".parse().unwrap();
+        let too_large = control_error_count("body_too_large");
+        let overloaded = control_error_count("request_budget");
+
+        let response = String::from_utf8(web.too_large(1 << 20, peer, local)).unwrap();
+        assert!(response.starts_with("HTTP/1.1 413 "), "{response}");
+        assert!(
+            control_error_count("body_too_large") > too_large,
+            "너무 큰 요청을 기록하지 않았습니다"
+        );
+        let response = String::from_utf8(web.overloaded(peer, local)).unwrap();
+        assert!(response.starts_with("HTTP/1.1 503 "), "{response}");
+        assert!(response.contains("Retry-After: 1\r\n"), "{response}");
+        assert!(
+            control_error_count("request_budget") > overloaded,
+            "메모리가 모자라 거절한 요청을 기록하지 않았습니다"
         );
     }
 

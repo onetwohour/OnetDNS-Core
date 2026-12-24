@@ -19,8 +19,8 @@ pub use fields::Fields;
 pub use server::{
     serve_doh, serve_doh_h1, serve_doh_h1_with_deadline_reset, serve_doh_with_deadline_reset,
     serve_shared_h1_with_deadline_reset, serve_shared_with_deadline_reset, DohAnswer,
-    DohCacheControl, GatewayReply, Oblivious, ObliviousHttp, ObliviousReply, Web, MAX_ODOH_MESSAGE,
-    MAX_OHTTP_RESPONSE, ODOH_CONFIGS_PATH, ODOH_MEDIA_TYPE, OHTTP_GATEWAY_PATH,
+    DohCacheControl, GatewayReply, Oblivious, ObliviousHttp, ObliviousReply, Refusal, Web,
+    MAX_ODOH_MESSAGE, MAX_OHTTP_RESPONSE, ODOH_CONFIGS_PATH, ODOH_MEDIA_TYPE, OHTTP_GATEWAY_PATH,
     OHTTP_KEYS_MEDIA_TYPE, OHTTP_REQUEST_MEDIA_TYPE, OHTTP_RESPONSE_MEDIA_TYPE,
 };
 

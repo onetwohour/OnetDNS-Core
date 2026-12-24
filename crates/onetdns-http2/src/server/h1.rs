@@ -354,7 +354,7 @@ fn write_h1_app_response<S: Write>(stream: &mut S, response: AppResponse) -> Res
     match response {
         AppResponse::Status(status) => write_h1_status(stream, &h1_status_line(status)),
         AppResponse::Dns(answer) => write_h1_response(stream, &answer.body, answer.max_age),
-        AppResponse::Http(reply) | AppResponse::Web(reply) => write_h1_reply(stream, reply),
+        AppResponse::Http(reply) => write_h1_reply(stream, reply),
         // Every HTTP/1.1 response here closes the connection, which then carries nothing else.
         AppResponse::Reset => Ok(()),
     }

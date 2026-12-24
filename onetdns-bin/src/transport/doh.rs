@@ -87,6 +87,15 @@ impl onetdns_http2::Web for DashboardConn<'_> {
     fn answer(&self, request: Buffer) -> Vec<u8> {
         self.web.answer(request, self.peer, self.local)
     }
+
+    fn refuse(&self, refusal: onetdns_http2::Refusal) -> Vec<u8> {
+        match refusal {
+            onetdns_http2::Refusal::TooLarge(bytes) => {
+                self.web.too_large(bytes, self.peer, self.local)
+            }
+            onetdns_http2::Refusal::Overloaded => self.web.overloaded(self.peer, self.local),
+        }
+    }
 }
 
 /// max-age for the response. RFC 8484 caps it at the smallest answer TTL, or the SOA MINIMUM for an

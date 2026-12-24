@@ -9,22 +9,41 @@ use onetdns_core::memory::{Budget, Buffer};
 use super::headers::request_head;
 use super::oblivious::{ObliviousHttp, ODOH_CONFIGS_PATH, OHTTP_GATEWAY_PATH};
 use super::target::{get_dns_param, match_doh_path};
-use super::{
-    find_sub, HttpReply, Media, STATUS_BAD_REQUEST, STATUS_PAYLOAD_TOO_LARGE,
-    STATUS_SERVICE_UNAVAILABLE,
-};
+use super::{find_sub, AppResponse, HttpReply, Media, STATUS_BAD_GATEWAY};
 use crate::{token_byte, valid_header_field, Fields};
 
 /// A web server sharing a DoH listener. It gets non-DNS requests as HTTP/1.1; its HTTP/1.1
 /// response is sent in the client's protocol.
 pub trait Web {
-    /// Pays for a request from its first body byte until it is answered; a body it cannot pay for
-    /// resets the stream.
+    /// Pays for a request from its first body byte until it is answered; a request it cannot pay
+    /// for goes to `refuse` instead of `answer`.
     fn requests(&self) -> &Arc<Budget>;
 
     /// `request` is a complete HTTP/1.1 request with Content-Length, paid for by a share of
     /// `requests`. An empty or unparsable response becomes 502.
     fn answer(&self, request: Buffer) -> Vec<u8>;
+
+    /// The HTTP/1.1 response to a request `requests` cannot pay for, which the web server records
+    /// as it records an HTTP/1.1 request it turns away for the same reason.
+    fn refuse(&self, refusal: Refusal) -> Vec<u8>;
+}
+
+/// Why `requests` cannot pay for a web request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// It needs more than all of it; the body has at least this many bytes.
+    TooLarge(usize),
+    /// Other requests hold what it needs; it fits once they are answered.
+    Overloaded,
+}
+
+/// Why a complete web request did not reach the web server.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum NotRelayed {
+    /// HTTP/1.1 cannot carry it as it is: 400.
+    Malformed,
+    /// For the web server to answer.
+    Refused(Refusal),
 }
 
 /// Whether a request on a shared listener is DNS: `doh_path` and below, and the Oblivious paths.
@@ -75,8 +94,8 @@ pub(super) fn web_request(
     headers: &Fields,
     mut body: Buffer,
     limit: usize,
-) -> Result<Buffer, &'static str> {
-    let head = request_head(headers, limit)?;
+) -> Result<Buffer, NotRelayed> {
+    let head = request_head(headers, limit).map_err(|_| NotRelayed::Malformed)?;
     if head
         .content_length
         .is_some_and(|length| length != body.len())
@@ -84,7 +103,7 @@ pub(super) fn web_request(
         || !head.path.starts_with(b"/")
         || !head.path.iter().all(u8::is_ascii_graphic)
     {
-        return Err(STATUS_BAD_REQUEST);
+        return Err(NotRelayed::Malformed);
     }
     let mut out = Vec::new();
     for part in [
@@ -125,14 +144,19 @@ pub(super) fn web_request(
     out.extend_from_slice(b"\r\n");
     let length = body.len() + out.len();
     if length > limit {
-        return Err(STATUS_PAYLOAD_TOO_LARGE);
+        return Err(NotRelayed::Refused(Refusal::TooLarge(body.len())));
     }
     // Appended, then turned to the front.
     if !body.extend(&out, length) {
-        return Err(STATUS_SERVICE_UNAVAILABLE);
+        return Err(NotRelayed::Refused(Refusal::Overloaded));
     }
     body.rotate_right(out.len());
     Ok(body)
+}
+
+/// The web server's HTTP/1.1 response as HTTP/2 sends it; one `web_reply` cannot convert is 502.
+pub(super) fn relayed(response: &[u8]) -> AppResponse {
+    web_reply(response).map_or(AppResponse::Status(STATUS_BAD_GATEWAY), AppResponse::Http)
 }
 
 /// Converts the web server's HTTP/1.1 response for HTTP/2: drops connection-specific headers and

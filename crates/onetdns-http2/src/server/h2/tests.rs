@@ -8,8 +8,8 @@ use crate::frame;
 use crate::hpack;
 use crate::server::testing::{
     answer, answered_on, barrier, base64url_encode, doh_post_header_block, fixed_web, get_block,
-    h2_connect, h2_connect_with, h2_exchange_on, open_stream, resets, response_headers,
-    spawn_shared,
+    h2_connect, h2_connect_with, h2_exchange_on, initial_window, open_stream, resets,
+    response_headers, spawn_shared,
 };
 use crate::wire::read_frame;
 
@@ -601,13 +601,6 @@ fn opening_and_answering_a_request_move_the_deadline() {
     );
 }
 
-/// A SETTINGS payload that sets the client's initial stream window.
-fn initial_window(value: u32) -> Vec<u8> {
-    let mut payload = settings::INITIAL_WINDOW_SIZE.to_be_bytes().to_vec();
-    payload.extend_from_slice(&value.to_be_bytes());
-    payload
-}
-
 /// Sends `len` body bytes without ending the stream.
 fn send_body(client: &mut TcpStream, sid: u32, len: usize) {
     let chunk = vec![0u8; DEFAULT_MAX_FRAME];
@@ -935,7 +928,12 @@ fn idle_connection(
 fn doh_body_rejections_are_client_errors_not_server_errors() {
     let mut output = Vec::new();
     idle_connection()
-        .queue_response(&mut output, 1, AppResponse::Status(STATUS_BAD_REQUEST))
+        .queue_response(
+            &mut output,
+            1,
+            AppResponse::Status(STATUS_BAD_REQUEST),
+            false,
+        )
         .unwrap();
     let mut wire = std::io::Cursor::new(output);
     let (frame_header, payload) = read_frame(&mut wire).unwrap();
@@ -946,6 +944,44 @@ fn doh_body_rejections_are_client_errors_not_server_errors() {
         Some(b"400".as_slice()),
         "HTTP/2 경로가 다른 상태를 냈습니다"
     );
+}
+
+#[test]
+/// A response without a body is whole once its HEADERS go out. If its request is still arriving,
+/// RST_STREAM NO_ERROR then stops it (RFC 9113); a request that ended is left alone.
+fn a_bodiless_response_stops_a_request_still_arriving() {
+    for request_open in [true, false] {
+        for response in [
+            AppResponse::Status(STATUS_BAD_REQUEST),
+            relayed(b"HTTP/1.1 413 Payload Too Large\r\n\r\n"),
+        ] {
+            let mut output = Vec::new();
+            idle_connection()
+                .queue_response(&mut output, 1, response, request_open)
+                .unwrap();
+            let mut wire = std::io::Cursor::new(output);
+            let mut frames = Vec::new();
+            while let Ok((header, payload)) = read_frame(&mut wire) {
+                frames.push((header, payload));
+            }
+            assert_eq!(frames[0].0.frame_type, frame_type::HEADERS);
+            assert!(frames[0].0.has_flag(flags::END_STREAM));
+            let stopped = frames[1..]
+                .iter()
+                .map(|(header, payload)| (header.frame_type, header.stream_id, payload.as_slice()))
+                .collect::<Vec<_>>();
+            let expected: &[_] = if request_open {
+                &[(
+                    frame_type::RST_STREAM,
+                    1,
+                    &error_code::NO_ERROR.to_be_bytes()[..],
+                )]
+            } else {
+                &[]
+            };
+            assert_eq!(stopped, expected, "요청이 아직 오는 중인지: {request_open}");
+        }
+    }
 }
 
 #[test]
@@ -1009,6 +1045,7 @@ fn doh_responses_declare_their_freshness() {
                 body: vec![1, 2, 3],
                 max_age,
             }),
+            false,
         )
         .unwrap();
         let mut wire = std::io::Cursor::new(output);
@@ -1040,6 +1077,7 @@ fn pending_responses_consume_concurrent_stream_budget() {
                 PendingBody {
                     body: vec![0],
                     offset: 0,
+                    request_open: false,
                 },
             )
         })
@@ -1055,6 +1093,7 @@ fn pending_response_bytes_are_connection_bounded() {
         PendingBody {
             body: vec![0; MAX_H2_BUFFERED_RESPONSES],
             offset: 0,
+            request_open: false,
         },
     );
     conn.send_stream_windows.insert(3, INITIAL_WINDOW);
@@ -1066,6 +1105,7 @@ fn pending_response_bytes_are_connection_bounded() {
             body: vec![1],
             max_age: 0,
         }),
+        false,
     )
     .unwrap();
     assert!(!conn.pending.contains_key(&3));

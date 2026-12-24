@@ -9,9 +9,9 @@ use std::thread;
 use onetdns_core::memory::{Budget, Buffer};
 use onetdns_core::test_sockets::{deadline_accept, deadline_connect};
 
-use crate::frame::{self, flags, frame_type};
+use crate::frame::{self, flags, frame_type, settings};
 use crate::hpack::{self, Decoder};
-use crate::server::{serve_shared_with_deadline_reset, DohAnswer, Web};
+use crate::server::{serve_shared_with_deadline_reset, DohAnswer, Refusal, Web};
 use crate::wire::{read_frame, send_frame, strip_headers, strip_padding};
 use crate::{Fields, H2Error};
 
@@ -55,6 +55,13 @@ pub(super) fn doh_post_header_block() -> Vec<u8> {
 
 pub(super) fn h2_connect(addr: std::net::SocketAddr) -> TcpStream {
     h2_connect_with(addr, &[])
+}
+
+/// A SETTINGS payload that sets the client's initial stream window.
+pub(super) fn initial_window(value: u32) -> Vec<u8> {
+    let mut payload = settings::INITIAL_WINDOW_SIZE.to_be_bytes().to_vec();
+    payload.extend_from_slice(&value.to_be_bytes());
+    payload
 }
 
 /// `peer_settings` is the payload of the client's first SETTINGS.
@@ -158,9 +165,15 @@ pub(super) fn h1_request(addr: std::net::SocketAddr, raw: &[u8]) -> Vec<u8> {
 
 pub(super) struct FixedWeb {
     pub(super) seen: std::sync::Mutex<Vec<Vec<u8>>>,
+    pub(super) refused: std::sync::Mutex<Vec<Refusal>>,
     response: Vec<u8>,
     pub(super) requests: Arc<Budget>,
 }
+
+// What `FixedWeb` answers when told to refuse a request.
+const TOO_LARGE: &[u8] = b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 5\r\n\r\nlarge";
+const OVERLOADED: &[u8] =
+    b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 1\r\nContent-Length: 4\r\n\r\nbusy";
 
 impl Web for FixedWeb {
     fn requests(&self) -> &Arc<Budget> {
@@ -170,6 +183,15 @@ impl Web for FixedWeb {
     fn answer(&self, request: Buffer) -> Vec<u8> {
         self.seen.lock().unwrap().push(request.into_parts().0);
         self.response.clone()
+    }
+
+    fn refuse(&self, refusal: Refusal) -> Vec<u8> {
+        self.refused.lock().unwrap().push(refusal);
+        match refusal {
+            Refusal::TooLarge(_) => TOO_LARGE,
+            Refusal::Overloaded => OVERLOADED,
+        }
+        .to_vec()
     }
 }
 
@@ -181,6 +203,7 @@ pub(super) fn fixed_web(response: Vec<u8>) -> Arc<FixedWeb> {
 pub(super) fn fixed_web_holding(response: Vec<u8>, request_bytes: usize) -> Arc<FixedWeb> {
     Arc::new(FixedWeb {
         seen: std::sync::Mutex::new(Vec::new()),
+        refused: std::sync::Mutex::new(Vec::new()),
         response,
         requests: Arc::new(Budget::new(request_bytes)),
     })

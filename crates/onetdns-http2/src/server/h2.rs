@@ -12,7 +12,7 @@ use onetdns_core::memory::{Buffer, Share};
 use super::headers::{valid_doh_request_headers, MAX_H2_BODY};
 use super::oblivious::{route_oblivious, route_ohttp, Oblivious, ObliviousHttp, Route};
 use super::target::{get_dns_param, match_doh_path};
-use super::web::{h2_serves_dns, web_reply, web_request, Web};
+use super::web::{h2_serves_dns, relayed, web_request, NotRelayed, Refusal, Web};
 use super::{
     AppResponse, DohAnswer, DohCacheControl, Media, StackStr, ALLOWED_METHODS, MAX_H2_RESPONSE,
     STATUS_BAD_GATEWAY, STATUS_BAD_REQUEST, STATUS_METHOD_NOT_ALLOWED,
@@ -68,12 +68,23 @@ impl StreamState {
     }
 }
 
+/// A request body the connection will not hold, and what becomes of its stream.
+enum Overflow {
+    /// A DNS body past its limits: the stream is reset.
+    Reset,
+    /// A web body the memory for web requests cannot pay for: the web server refuses it.
+    Refused(Refusal),
+}
+
 /// Response body the peer's flow-control window has not let through yet; the rest goes out when the
 /// window opens.
 struct PendingBody {
     body: Vec<u8>,
     /// Bytes of `body` already sent.
     offset: usize,
+    /// The request is still arriving, though the response does not need the rest: its DATA is
+    /// dropped, and RST_STREAM NO_ERROR after the response stops it (RFC 9113).
+    request_open: bool,
 }
 
 const MAX_H2_STREAMS: usize = 128;
@@ -632,9 +643,18 @@ where
                 return Err(H2Error::Protocol);
             }
             restore_receive_credit(stream, 0, flow, &mut self.recv_conn_window)?;
-            self.pending.remove(&h.stream_id);
-            self.send_stream_windows.remove(&h.stream_id);
-            send_rst_stream(stream, h.stream_id, error_code::STREAM_CLOSED)?;
+            match self.pending.get_mut(&h.stream_id) {
+                // Sent before the client heard of the refusal; a request that ends here needs no
+                // stopping.
+                Some(response) if response.request_open => {
+                    response.request_open = !h.has_flag(flags::END_STREAM);
+                }
+                _ => {
+                    self.pending.remove(&h.stream_id);
+                    self.send_stream_windows.remove(&h.stream_id);
+                    send_rst_stream(stream, h.stream_id, error_code::STREAM_CLOSED)?;
+                }
+            }
             return Ok(ControlFlow::Continue(()));
         };
         st.recv_window -= flow;
@@ -642,30 +662,65 @@ where
             return Err(H2Error::Protocol);
         }
         let data = strip_padding(payload, h.flags)?;
-        let refused = match &mut st.web {
+        let overflow = match &mut st.web {
             // Paid for as it arrives, so it has no limit of its own.
-            Some(body) => !body.extend(data, web_limit),
+            Some(body) => (!body.extend(data, web_limit)).then(|| {
+                let bytes = body.len() + data.len();
+                Overflow::Refused(if bytes > web_limit {
+                    Refusal::TooLarge(bytes)
+                } else {
+                    Refusal::Overloaded
+                })
+            }),
             None => {
                 let too_large = st.body.len().saturating_add(data.len()) > MAX_H2_BODY
                     || buffered_requests.saturating_add(data.len()) > MAX_H2_BUFFERED_REQUESTS;
                 if !too_large {
                     st.body.extend_from_slice(data);
                 }
-                too_large
+                too_large.then_some(Overflow::Reset)
             }
         };
         restore_receive_credit(stream, 0, flow, &mut self.recv_conn_window)?;
-        restore_receive_credit(stream, h.stream_id, flow, &mut st.recv_window)?;
-        if refused {
-            self.close_stream(h.stream_id);
-            self.pending.remove(&h.stream_id);
-            send_rst_stream(stream, h.stream_id, error_code::CANCEL)?;
-            return Ok(ControlFlow::Continue(()));
+        let ended = h.has_flag(flags::END_STREAM);
+        match overflow {
+            None => {
+                restore_receive_credit(stream, h.stream_id, flow, &mut st.recv_window)?;
+                if ended {
+                    return self.answer(stream, h.stream_id);
+                }
+            }
+            Some(Overflow::Reset) => {
+                self.close_stream(h.stream_id);
+                self.pending.remove(&h.stream_id);
+                send_rst_stream(stream, h.stream_id, error_code::CANCEL)?;
+            }
+            // The stream's window stays spent, so little more of the body comes.
+            Some(Overflow::Refused(refusal)) => {
+                self.refuse_web(stream, h.stream_id, refusal, !ended)?;
+            }
         }
-        if !h.has_flag(flags::END_STREAM) {
-            return Ok(ControlFlow::Continue(()));
+        Ok(ControlFlow::Continue(()))
+    }
+
+    /// Answers a web request whose body the memory for web requests cannot pay for with the web
+    /// server's refusal, which it records.
+    fn refuse_web<S: Write>(
+        &mut self,
+        stream: &mut S,
+        sid: u32,
+        refusal: Refusal,
+        request_open: bool,
+    ) -> Result<(), H2Error> {
+        if let Some(st) = self.streams.remove(&sid) {
+            self.spare = st.reused();
         }
-        self.answer(stream, h.stream_id)
+        let response = self
+            .web
+            .map_or(AppResponse::Status(STATUS_BAD_GATEWAY), |web| {
+                relayed(&web.refuse(refusal))
+            });
+        self.queue_response(stream, sid, response, request_open)
     }
 
     /// Answers the complete request on `sid`. Breaks when the handler chose not to answer: the
@@ -687,18 +742,19 @@ where
             return Ok(ControlFlow::Break(()));
         };
         self.progressed = true;
-        self.queue_response(stream, sid, response)?;
+        self.queue_response(stream, sid, response, false)?;
         Ok(ControlFlow::Continue(()))
     }
 
     /// Sends the response headers and as much body as the windows allow; the rest stays pending.
+    /// `request_open`: the request has not ended, and the response stops it once sent.
     fn queue_response<S: Write>(
         &mut self,
         stream: &mut S,
         sid: u32,
         response: AppResponse,
+        request_open: bool,
     ) -> Result<(), H2Error> {
-        let alone_any_size = matches!(response, AppResponse::Web(_));
         match response {
             AppResponse::Status(status) => {
                 self.block.clear();
@@ -717,6 +773,9 @@ where
                 )?;
                 self.pending.remove(&sid);
                 self.send_stream_windows.remove(&sid);
+                if request_open {
+                    send_rst_stream(stream, sid, error_code::NO_ERROR)?;
+                }
             }
             AppResponse::Dns(answer) => {
                 let cache_control = DohCacheControl(answer.max_age).value();
@@ -730,10 +789,10 @@ where
                     "200",
                     fields.into_iter(),
                     answer.body,
-                    false,
+                    request_open,
                 );
             }
-            AppResponse::Http(reply) | AppResponse::Web(reply) => {
+            AppResponse::Http(reply) => {
                 let fields = reply
                     .fields
                     .iter()
@@ -744,7 +803,7 @@ where
                     &reply.status,
                     fields,
                     reply.body,
-                    alone_any_size,
+                    request_open,
                 );
             }
             AppResponse::Reset => {
@@ -756,8 +815,7 @@ where
         Ok(())
     }
 
-    /// `alone_any_size`: a web response may exceed the buffer limit, so it is refused only when
-    /// other responses are queued.
+    /// Refused only when other responses are queued: alone, a response of any size is sent.
     fn queue_reply<'f, S: Write>(
         &mut self,
         stream: &mut S,
@@ -765,13 +823,13 @@ where
         status: &str,
         fields: impl Iterator<Item = (&'f str, &'f str)>,
         body: Vec<u8>,
-        alone_any_size: bool,
+        request_open: bool,
     ) -> Result<(), H2Error> {
         let buffered_responses = self.pending.values().fold(0usize, |size, response| {
             size.saturating_add(response.body.len().saturating_sub(response.offset))
         });
-        if buffered_responses.saturating_add(body.len()) > MAX_H2_BUFFERED_RESPONSES
-            && !(alone_any_size && buffered_responses == 0)
+        if buffered_responses > 0
+            && buffered_responses.saturating_add(body.len()) > MAX_H2_BUFFERED_RESPONSES
         {
             self.pending.remove(&sid);
             self.send_stream_windows.remove(&sid);
@@ -791,10 +849,18 @@ where
             flags::END_HEADERS
         };
         send_frame(stream, frame_type::HEADERS, flags, sid, &self.block)?;
-        if body.is_empty() {
-            self.send_stream_windows.remove(&sid);
-        } else {
-            self.pending.insert(sid, PendingBody { body, offset: 0 });
+        if !body.is_empty() {
+            let pending = PendingBody {
+                body,
+                offset: 0,
+                request_open,
+            };
+            self.pending.insert(sid, pending);
+            return Ok(());
+        }
+        self.send_stream_windows.remove(&sid);
+        if request_open {
+            send_rst_stream(stream, sid, error_code::NO_ERROR)?;
         }
         Ok(())
     }
@@ -867,11 +933,15 @@ fn flush_pending<S: Write>(
         if let Some(window) = stream_windows.get_mut(&sid) {
             *window -= used;
         }
-        if last {
-            pending.remove(&sid);
-            stream_windows.remove(&sid);
-        } else if let Some(body) = pending.get_mut(&sid) {
-            body.offset += sent;
+        if !last {
+            if let Some(body) = pending.get_mut(&sid) {
+                body.offset += sent;
+            }
+            continue;
+        }
+        stream_windows.remove(&sid);
+        if pending.remove(&sid).is_some_and(|body| body.request_open) {
+            send_rst_stream(stream, sid, error_code::NO_ERROR)?;
         }
     }
     Ok(())
@@ -923,11 +993,9 @@ where
     if let (Some(web), Some(body)) = (web, st.web.take()) {
         return Ok(Some(
             match web_request(&st.headers, body, web.requests().limit()) {
-                Ok(request) => match web_reply(&web.answer(request)) {
-                    Some(reply) => AppResponse::Web(reply),
-                    None => AppResponse::Status(STATUS_BAD_GATEWAY),
-                },
-                Err(status) => AppResponse::Status(status),
+                Ok(request) => relayed(&web.answer(request)),
+                Err(NotRelayed::Refused(refusal)) => relayed(&web.refuse(refusal)),
+                Err(NotRelayed::Malformed) => AppResponse::Status(STATUS_BAD_REQUEST),
             },
         ));
     }
