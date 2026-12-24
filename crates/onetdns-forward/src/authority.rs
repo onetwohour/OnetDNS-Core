@@ -5,6 +5,7 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use onetdns_core::flight::Joined;
+use onetdns_core::memory::Holder;
 use onetdns_proto::Message;
 
 use crate::flight::{authority_flights, AuthorityQueryKey};
@@ -13,6 +14,13 @@ use crate::source::note_response_addr;
 use crate::tcp_query::tcp_exchange;
 use crate::udp::udp_exchange;
 use crate::{next_id, ForwardError};
+
+/// The bytes each table about authoritative servers may hold. Delegations let an attacker pick the
+/// servers, so four tables split the share: RFC 9539 statuses, resumption tickets, and the servers
+/// whose connections are not reused, one table for TCP and one for encryption.
+pub(crate) fn server_table_bytes() -> usize {
+    Holder::AuthorityServers.bytes() / 4
+}
 
 #[derive(Clone, Copy, PartialEq)]
 /// Mixed case in queries makes spoofed answers harder to match, but the answer must echo the mix

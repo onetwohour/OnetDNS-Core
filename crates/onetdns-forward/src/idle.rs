@@ -1,12 +1,14 @@
 //! Idle connections kept per server for reuse under a total cap, and servers whose kept connections
 //! went unanswered.
 
+use std::collections::hash_map::RandomState;
 use std::net::TcpStream;
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use onetdns_core::{Hashed, HashedMap, Sharded, Uptime};
+use onetdns_core::{BoundedMap, Hashed, HashedMap, Sharded, Uptime};
 
+use crate::authority::server_table_bytes;
 use crate::deadline::tcp_idle_reuse_max;
 
 struct Idle<C> {
@@ -27,9 +29,10 @@ pub(crate) struct SharedIdle<K, C> {
 
 impl<K: std::hash::Hash + Eq + Clone, C> SharedIdle<K, C> {
     fn new(open: fn(&C) -> bool) -> Self {
+        let no_reuse = server_table_bytes() / BoundedMap::<K, Uptime>::ENTRY_BYTES;
         Self {
-            shards: Sharded::new(IDLE_TOTAL, |cap| {
-                IdlePool::new(cap, cap * NO_REUSE_MAX / IDLE_TOTAL)
+            shards: Sharded::with_hasher(IDLE_TOTAL, |cap, hasher| {
+                IdlePool::new(cap, cap * no_reuse / IDLE_TOTAL, hasher)
             }),
             open,
         }
@@ -80,9 +83,8 @@ struct IdlePool<K, C> {
     idle: HashedMap<K, Vec<Idle<C>>>,
     total: usize,
     cap: usize,
-    /// Servers whose connections are not kept, and until when.
-    no_reuse: HashedMap<K, Uptime>,
-    no_reuse_max: usize,
+    /// Servers whose connections are not kept, and until when. Built with the shards' hasher.
+    no_reuse: BoundedMap<K, Uptime>,
 }
 
 /// As many as concurrent queries to one server need.
@@ -92,8 +94,6 @@ pub(crate) const IDLE_PER_SERVER: usize = 2;
 /// would then wait out the first-try deadline before asking on a new connection.
 const NO_REUSE_FOR: Duration = Duration::from_secs(24 * 60 * 60);
 
-const NO_REUSE_MAX: usize = 4096;
-
 /// Recursion goes through hundreds of servers; without a cap idle connections would use up file
 /// descriptors.
 const IDLE_TOTAL: usize = 256;
@@ -102,14 +102,13 @@ const IDLE_TOTAL: usize = 256;
 /// Without it they would hold descriptors until their server is asked again.
 const IDLE_SWEEP_EVERY: Duration = Duration::from_secs(10);
 
-impl<K: Eq + Clone, C> IdlePool<K, C> {
-    fn new(cap: usize, no_reuse_max: usize) -> Self {
+impl<K: std::hash::Hash + Eq + Clone, C> IdlePool<K, C> {
+    fn new(cap: usize, no_reuse: usize, hasher: &RandomState) -> Self {
         Self {
             idle: HashedMap::default(),
             total: 0,
             cap,
-            no_reuse: HashedMap::default(),
-            no_reuse_max,
+            no_reuse: BoundedMap::with_hasher(no_reuse, hasher.clone()),
         }
     }
 
@@ -117,21 +116,8 @@ impl<K: Eq + Clone, C> IdlePool<K, C> {
     fn stop_reusing(&mut self, key: &Hashed<K>) -> Vec<Idle<C>> {
         let dropped = self.idle.remove(key).unwrap_or_default();
         self.total -= dropped.len();
-        let now = Uptime::now();
-        if self.no_reuse.len() >= self.no_reuse_max {
-            self.no_reuse.retain(|_, until| now < *until);
-        }
-        if self.no_reuse.len() >= self.no_reuse_max {
-            let earliest = self
-                .no_reuse
-                .iter()
-                .min_by_key(|(_, until)| **until)
-                .map(|(key, _)| key.clone());
-            if let Some(earliest) = earliest {
-                self.no_reuse.remove(&earliest);
-            }
-        }
-        self.no_reuse.insert(key.clone(), now + NO_REUSE_FOR);
+        self.no_reuse
+            .put(key.key().clone(), Uptime::now() + NO_REUSE_FOR);
         dropped
     }
 
@@ -176,7 +162,7 @@ impl<K: Eq + Clone, C> IdlePool<K, C> {
             .is_some_and(|conns| conns.len() >= IDLE_PER_SERVER)
             || self
                 .no_reuse
-                .get(&key)
+                .get_hashed(key.hash_value(), key.key())
                 .is_some_and(|until| Uptime::now() < *until)
         {
             return Some(conn);
@@ -262,11 +248,17 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Instant;
 
+    /// A pool of one shard, so every key hashed by it lands in that shard.
+    fn one_shard(no_reuse: usize) -> Sharded<IdlePool<usize, usize>> {
+        Sharded::with_hasher(1, |_, hasher| IdlePool::new(IDLE_TOTAL, no_reuse, hasher))
+    }
+
     #[test]
     fn idle_pool_keeps_no_connection_for_a_server_that_left_one_unanswered() {
-        let shards = Sharded::new(1, |_| ());
+        let no_reuse = 64;
+        let shards = one_shard(no_reuse);
         let key = |key: usize| shards.hashed(key);
-        let mut pool: IdlePool<usize, usize> = IdlePool::new(IDLE_TOTAL, NO_REUSE_MAX);
+        let mut pool = shards.lock_hashed(0);
         pool.put(key(1), 10);
         pool.put(key(2), 20);
         assert_eq!(pool.stop_reusing(&key(1)).len(), 1);
@@ -275,7 +267,7 @@ mod tests {
         assert!(pool.pop(&key(1)).is_none());
         assert_eq!(pool.pop(&key(2)).map(|idle| idle.conn), Some(20));
 
-        let until = pool.no_reuse.get_mut(&key(1)).unwrap();
+        let until = pool.no_reuse.peek_mut(&1).unwrap();
         *until = *until - NO_REUSE_FOR;
         pool.sweep(|_| true);
         assert_eq!(pool.put(key(1), 12), None);
@@ -285,10 +277,28 @@ mod tests {
             "기한이 지나면 다시 보관합니다"
         );
 
-        for server in 0..NO_REUSE_MAX + 10 {
+        for server in 0..no_reuse + 10 {
             pool.stop_reusing(&key(server));
         }
-        assert_eq!(pool.no_reuse.len(), NO_REUSE_MAX);
+        assert_eq!(pool.no_reuse.len(), no_reuse);
+    }
+
+    #[test]
+    fn servers_not_reused_take_their_part_of_the_share() {
+        let shared: SharedIdle<usize, usize> = SharedIdle::new(|_| true);
+        let entry = BoundedMap::<usize, Uptime>::ENTRY_BYTES;
+        let shards = shared.shards.each().count();
+        let held = entry
+            * shared
+                .shards
+                .each()
+                .map(|shard| shard.no_reuse.cap())
+                .sum::<usize>();
+        let part = server_table_bytes();
+        assert!(
+            held <= part && held + (shards + 1) * entry > part,
+            "재사용하지 않을 서버가 제 몫을 쓰지 않습니다: {held} / {part}"
+        );
     }
 
     #[test]
@@ -328,9 +338,9 @@ mod tests {
 
     #[test]
     fn idle_pool_at_its_cap_drops_the_connection_unused_longest() {
-        let shards = Sharded::new(1, |_| ());
+        let shards = one_shard(1);
         let key = |key: usize| shards.hashed(key);
-        let mut pool: IdlePool<usize, usize> = IdlePool::new(IDLE_TOTAL, NO_REUSE_MAX);
+        let mut pool = shards.lock_hashed(0);
         for server in 0..IDLE_TOTAL {
             assert_eq!(pool.put(key(server), server), None);
         }

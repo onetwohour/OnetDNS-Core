@@ -30,6 +30,11 @@ impl<K> Hashed<K> {
     pub fn key(&self) -> &K {
         &self.key
     }
+
+    /// For the `_hashed` lookups of a [`BoundedMap`] built with the shards' hasher.
+    pub fn hash_value(&self) -> u64 {
+        self.hash
+    }
 }
 
 impl<K: PartialEq> PartialEq for Hashed<K> {

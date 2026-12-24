@@ -47,8 +47,9 @@ pub enum Holder {
     FirstFrames,
     /// Management API requests, from their first byte until they are answered.
     ControlRequests,
-    /// Tickets for resuming encrypted connections to authoritative servers.
-    AuthorityTickets,
+    /// What is kept about authoritative servers between queries: which answer over encryption,
+    /// tickets to resume with them, and which leave reused connections unanswered.
+    AuthorityServers,
     /// TLS handshake messages still arriving.
     HandshakeMessages,
     /// Query log records and dnstap frames waiting to be written.
@@ -70,7 +71,7 @@ impl Holder {
             | Self::SharedCacheWrites
             | Self::FirstFrames
             | Self::ControlRequests
-            | Self::AuthorityTickets
+            | Self::AuthorityServers
             | Self::HandshakeMessages
             | Self::QueryLogWrites
             | Self::RateLimitBuckets => 12,
@@ -573,7 +574,7 @@ mod tests {
             SharedCacheWrites,
             FirstFrames,
             ControlRequests,
-            AuthorityTickets,
+            AuthorityServers,
             HandshakeMessages,
             QueryLogWrites,
             RateLimitBuckets,

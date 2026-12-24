@@ -10,14 +10,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
-use onetdns_core::memory::Holder;
 use onetdns_core::{BoundedMap, Sharded};
 use onetdns_proto::Message;
 use onetdns_tls::{
     client_handshake, ClientConfig, InsecureVerifier, KeyExchangePolicy, TlsSession,
 };
 
-use crate::authority::AuthorityTransport;
+use crate::authority::{server_table_bytes, AuthorityTransport};
 use crate::doq::{self, DoqConn};
 use crate::dot::{self, DotConn};
 use crate::idle::SharedIdle;
@@ -32,9 +31,6 @@ const DAMPING: Duration = Duration::from_secs(24 * 60 * 60);
 /// The RFC 9539 default. A query's own exchange usually has less; a timeout there only drops a
 /// success, so a probe with this timeout decides.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(4);
-
-/// Same bound as the recursor's per-server records.
-const MAX_SERVERS: usize = 50_000;
 
 /// Each probe is a thread holding a socket for up to `PROBE_TIMEOUT` per encryption it tries.
 const MAX_PROBES: usize = 16;
@@ -303,7 +299,10 @@ impl Memory {
 /// Split by server, so resolver threads asking different servers rarely take the same lock.
 fn memory() -> &'static Sharded<Memory> {
     static MEMORY: OnceLock<Sharded<Memory>> = OnceLock::new();
-    MEMORY.get_or_init(|| Sharded::with_hasher(MAX_SERVERS, Memory::with_hasher))
+    MEMORY.get_or_init(|| {
+        let statuses = server_table_bytes() / BoundedMap::<ByServer, Status>::ENTRY_BYTES;
+        Sharded::with_hasher(statuses, Memory::with_hasher)
+    })
 }
 
 /// A server's endpoints share a shard, so a decision about the server takes one lock.
@@ -422,7 +421,7 @@ fn unauthenticated_config(endpoint: SocketAddr, encryption: Encryption) -> Clien
 fn tickets() -> MutexGuard<'static, Tickets> {
     static TICKETS: OnceLock<Mutex<Tickets>> = OnceLock::new();
     TICKETS
-        .get_or_init(|| Mutex::new(Tickets::new(Holder::AuthorityTickets.bytes())))
+        .get_or_init(|| Mutex::new(Tickets::new(server_table_bytes())))
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
@@ -1175,6 +1174,27 @@ mod tests {
         assert!(
             held <= bytes,
             "티켓이 받은 바이트보다 많이 쥐었습니다: {held} > {bytes}"
+        );
+    }
+
+    #[test]
+    fn statuses_and_tickets_take_their_parts() {
+        let part = server_table_bytes();
+        let entry = BoundedMap::<ByServer, Status>::ENTRY_BYTES;
+        let statuses = entry
+            * memory()
+                .each()
+                .map(|shard| shard.status.cap())
+                .sum::<usize>();
+        assert!(
+            statuses <= part && statuses + entry > part,
+            "상태가 제 몫을 쓰지 않습니다: {statuses} / {part}"
+        );
+        let lightest = Tickets::PLACE + std::mem::size_of::<TlsSession>();
+        assert_eq!(
+            tickets().0.cap(),
+            part / lightest,
+            "티켓이 제 몫을 쓰지 않습니다"
         );
     }
 
