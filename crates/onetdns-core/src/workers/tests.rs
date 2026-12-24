@@ -186,11 +186,7 @@ fn a_lent_thread_leaves_only_while_no_job_waits() {
     let stay = Arc::new(AtomicBool::new(true));
     let lent = std::thread::spawn({
         let (pool, stay) = (pool.clone(), stay.clone());
-        move || {
-            pool.serve(&mut (), Duration::from_millis(5), || {
-                stay.load(Ordering::SeqCst)
-            })
-        }
+        move || pool.serve(&mut (), || stay.load(Ordering::SeqCst))
     });
     assert!(eventually(|| pool.lock().idle == 1));
     let gate = Arc::new(Gate::default());
@@ -211,17 +207,13 @@ fn a_lent_thread_leaves_only_while_no_job_waits() {
 }
 
 #[test]
-/// A lent thread that waits out a long poll still leaves as soon as its owner wakes it.
+/// A lent thread waits without a period, so only its owner's wake makes it ask again.
 fn a_woken_lent_thread_asks_its_owner_again() {
     let pool = Pool::taking("test-woken", Closures, 0, IDLE, || None);
     let stay = Arc::new(AtomicBool::new(true));
     let lent = std::thread::spawn({
         let (pool, stay) = (pool.clone(), stay.clone());
-        move || {
-            pool.serve(&mut (), Duration::from_secs(60), || {
-                stay.load(Ordering::SeqCst)
-            })
-        }
+        move || pool.serve(&mut (), || stay.load(Ordering::SeqCst))
     });
     assert!(eventually(|| pool.lock().idle == 1));
     stay.store(false, Ordering::SeqCst);

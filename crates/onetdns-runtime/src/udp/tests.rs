@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use super::*;
 use onetdns_proto::{Edns, Name, Question, RecordType};
 
@@ -420,6 +422,70 @@ fn every_handed_over_socket_is_read() {
     assert_eq!(handler.loops.lock().unwrap().len(), 2);
 }
 
+/// Keeps the reader of the socket, worker 0, in its synchronous loop while its spares wait for
+/// work, as between a config switch and the reader's next receive.
+#[cfg(unix)]
+#[derive(Default)]
+struct ReaderAside {
+    reader_asked: AtomicBool,
+    /// How often each spare asked whether the reactor runs.
+    spares_asked: std::sync::Mutex<std::collections::HashMap<std::thread::ThreadId, usize>>,
+}
+
+#[cfg(unix)]
+impl Handler for ReaderAside {
+    fn handle(&self, _request: &Message, _ctx: &RequestCtx<'_>) -> Option<Message> {
+        None
+    }
+
+    fn reactor_active(&self) -> bool {
+        let thread = std::thread::current();
+        if thread.name() == Some("onetdns-udp-0") {
+            self.reader_asked.store(true, Ordering::SeqCst);
+            return false;
+        }
+        *self
+            .spares_asked
+            .lock()
+            .unwrap()
+            .entry(thread.id())
+            .or_default() += 1;
+        true
+    }
+}
+
+#[cfg(unix)]
+#[test]
+/// A spare waits for work without a period. Its reader wakes it on leaving the reactor loop, but a
+/// reader in its synchronous loop at the stop leaves without waking it, so the stop itself must.
+fn a_stop_wakes_the_spares_waiting_for_work() {
+    let handler = Arc::new(ReaderAside::default());
+    let (server, _, _) = server(handler.clone(), 3, true);
+    // A spare asks once before it lends itself to the queue and again before it waits for work.
+    let lent = || {
+        let asked = handler.spares_asked.lock().unwrap();
+        let waiting = asked.values().filter(|&&times| times >= 2).count();
+        handler.reader_asked.load(Ordering::SeqCst) && waiting == 2
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !lent() {
+        assert!(
+            Instant::now() < deadline,
+            "예비 워커가 대기열에 스레드를 빌려주지 않았습니다"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let stopping = std::thread::spawn(move || server.shutdown());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !stopping.is_finished() {
+        assert!(
+            Instant::now() < deadline,
+            "멈춤 신호가 일을 기다리는 예비 워커에 닿지 않았습니다"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
 /// Panics on a query for `panic.example` and in its first pass over the exchanges.
 #[cfg(unix)]
 #[derive(Default)]
@@ -655,9 +721,7 @@ fn fallbacks_beyond_the_receive_buffer_are_dropped() {
         let (fallbacks, stay) = (fallbacks.clone(), stay.clone());
         move || {
             let mut writer = fallbacks.work().local();
-            fallbacks.serve(&mut writer, Duration::from_millis(5), || {
-                stay.load(Ordering::SeqCst)
-            });
+            fallbacks.serve(&mut writer, || stay.load(Ordering::SeqCst));
         }
     });
     let src = client.local_addr().unwrap();

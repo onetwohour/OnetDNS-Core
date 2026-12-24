@@ -208,13 +208,14 @@ impl<W: Work> Pool<W> {
     }
 
     /// Lends the calling thread to the pool until `stay` turns false while no job waits, or the
-    /// pool closes. Asks `stay` whenever it wakes without a job, and at least every `poll`.
-    pub fn serve(&self, local: &mut W::Local, poll: Duration, stay: impl Fn() -> bool) {
+    /// pool closes. Asks `stay` only when it wakes without a job, so whoever changes the answer
+    /// calls `wake`.
+    pub fn serve(&self, local: &mut W::Local, stay: impl Fn() -> bool) {
         let mut state = self.lock();
         state.threads += 1;
         state.idle += 1;
         drop(state);
-        self.serve_jobs(local, Some(poll), |_| !stay());
+        self.serve_jobs(local, None, stay);
     }
 
     /// Wakes the threads waiting for a job, so a lent one asks its owner again whether to stay.
@@ -282,7 +283,7 @@ impl<W: Work> Pool<W> {
             .stack_size(STACK_BYTES)
             .spawn(move || {
                 let mut local = pool.work.local();
-                pool.serve_jobs(&mut local, rest, |rested| rested);
+                pool.serve_jobs(&mut local, rest, || true);
                 drop(extra);
             });
         match spawned {
@@ -312,47 +313,37 @@ impl<W: Work> Pool<W> {
         }
     }
 
-    /// Takes jobs until the pool closes with none waiting, or until `leave` lets the thread go; it
-    /// never leaves a job waiting. Without `rest` the thread stays until the pool closes; with it,
-    /// `leave` is asked whenever the thread wakes without a job, told whether `rest` has passed
-    /// since the last one. The thread counts among the pool's threads and idle ones until it
+    /// Takes jobs until the pool closes with none waiting, until `rest` passes without a job, or
+    /// until `stay` turns false; it never leaves a job waiting. `stay` is asked whenever the thread
+    /// wakes without a job. The thread counts among the pool's threads and idle ones until it
     /// returns. A job's panic ends only that job.
-    fn serve_jobs(
-        &self,
-        local: &mut W::Local,
-        rest: Option<Duration>,
-        leave: impl Fn(bool) -> bool,
-    ) {
+    fn serve_jobs(&self, local: &mut W::Local, rest: Option<Duration>, stay: impl Fn() -> bool) {
         let mut state = self.lock();
         loop {
-            let mut leave_at = rest.map(|rest| Instant::now() + rest);
+            let leave_at = rest.map(|rest| Instant::now() + rest);
             let job = loop {
                 if let Some(job) = state.jobs.pop_front() {
                     break Some(job);
                 }
-                if state.closed {
+                if state.closed || !stay() {
                     break None;
                 }
-                let Some(at) = leave_at else {
-                    state = self
+                state = match leave_at {
+                    None => self
                         .ready
                         .wait(state)
-                        .unwrap_or_else(PoisonError::into_inner);
-                    continue;
+                        .unwrap_or_else(PoisonError::into_inner),
+                    Some(at) => {
+                        let left = at.saturating_duration_since(Instant::now());
+                        if left.is_zero() {
+                            break None;
+                        }
+                        self.ready
+                            .wait_timeout(state, left)
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .0
+                    }
                 };
-                let left = at.saturating_duration_since(Instant::now());
-                if leave(left.is_zero()) {
-                    break None;
-                }
-                if left.is_zero() {
-                    leave_at = rest.map(|rest| Instant::now() + rest);
-                    continue;
-                }
-                state = self
-                    .ready
-                    .wait_timeout(state, left)
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .0;
             };
             state.idle -= 1;
             let Some((job, bytes)) = job else {

@@ -8,7 +8,9 @@ use std::io::ErrorKind;
 use std::net::UdpSocket;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant};
+#[cfg(not(target_os = "linux"))]
+use std::time::Duration;
+use std::time::Instant;
 
 use onetdns_core::udp::DRAIN_LIMIT;
 use onetdns_core::workers::{Pool, Refused, Work};
@@ -116,8 +118,8 @@ pub(crate) fn roles<H: Handler>(
 
 /// In a reactor server the worker switches loops whenever the handler's answer changes. That
 /// answer changes when the config is replaced, so reading it once at thread start would keep
-/// queries away from a reactor enabled later. A spare with nothing to resolve asks again every
-/// `poll_interval`, as the synchronous loop does while idle.
+/// queries away from a reactor enabled later. A spare with nothing to resolve waits without a
+/// period: the reactor loop wakes it when it stops, and so does the server's stop.
 pub fn worker<H: Handler>(
     sock: UdpSocket,
     handler: Arc<H>,
@@ -125,7 +127,6 @@ pub fn worker<H: Handler>(
     batch_size: usize,
     reactor: Reactor,
     fallbacks: Arc<Fallbacks>,
-    poll_interval: Duration,
 ) {
     let handler = handler.as_ref();
     #[cfg(unix)]
@@ -141,14 +142,14 @@ pub fn worker<H: Handler>(
                 fallbacks.wake();
             } else {
                 let mut writer = fallbacks.work().local();
-                fallbacks.serve(&mut writer, poll_interval, || {
+                fallbacks.serve(&mut writer, || {
                     !shutdown.load(Ordering::Relaxed) && handler.reactor_active()
                 });
             }
         }
         return;
     }
-    let _ = (reactor, poll_interval);
+    let _ = reactor;
     read(&sock, handler, &shutdown, batch_size, &fallbacks, || false);
 }
 

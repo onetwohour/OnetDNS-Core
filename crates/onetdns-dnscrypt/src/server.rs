@@ -546,11 +546,7 @@ pub(crate) mod tests {
         let stay = Arc::new(AtomicBool::new(true));
         let lent = std::thread::spawn({
             let (spares, stay) = (spares.clone(), stay.clone());
-            move || {
-                spares.serve(&mut (), Duration::from_millis(5), || {
-                    stay.load(Ordering::SeqCst)
-                })
-            }
+            move || spares.serve(&mut (), || stay.load(Ordering::SeqCst))
         });
         while let Err(Refused::Unserved(_)) = spares.submit_with(room, query) {
             std::thread::sleep(Duration::from_millis(1));

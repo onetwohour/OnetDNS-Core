@@ -553,13 +553,12 @@ impl Server {
                 let sd = stop.shutdown.clone();
                 let queue = workers.queues[i % workers.queues.len()].clone();
                 let pin = cfg.pin_cores;
-                let poll = cfg.poll_interval;
                 let builder = std::thread::Builder::new().name(format!("onetdns-udp-{i}"));
                 workers.udp.push(builder.spawn(move || {
                     if pin {
                         sys::pin_to_core(i);
                     }
-                    udp::worker(sock, h, sd, batch_size, reactor, queue, poll);
+                    udp::worker(sock, h, sd, batch_size, reactor, queue);
                 })?);
             }
         }
@@ -662,6 +661,9 @@ impl Workers {
         if !stop.shutdown.swap(true, Ordering::SeqCst) {
             for bell in &self.bells {
                 onetdns_core::poll::ring(*bell);
+            }
+            for queue in &self.queues {
+                queue.wake();
             }
         }
         self.draining_since.get_or_insert_with(Instant::now);
