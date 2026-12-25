@@ -106,9 +106,8 @@ struct UniIn {
 pub(super) struct Control {
     /// Decides which frames and streams the peer may send.
     role: Role,
+    /// Set once SETTINGS is on the control stream, so other frames may follow it.
     sid: Option<u64>,
-    /// SETTINGS is on the control stream, so other frames may follow it.
-    sent: bool,
     peer_ctrl_sid: Option<u64>,
     peer_enc_sid: Option<u64>,
     peer_dec_sid: Option<u64>,
@@ -122,7 +121,6 @@ impl Control {
         Control {
             role,
             sid: None,
-            sent: false,
             peer_ctrl_sid: None,
             peer_enc_sid: None,
             peer_dec_sid: None,
@@ -140,30 +138,23 @@ impl Control {
         )
     }
 
-    /// Opens the control stream and sends SETTINGS on it, once. A full send buffer leaves SETTINGS
-    /// for the next call, on the stream already opened.
+    /// Opens the control stream and sends SETTINGS on it, once.
     pub(super) fn send_setup(&mut self, conn: &mut Connection) -> Result<(), QuicError> {
-        if self.sent {
+        if self.sid.is_some() {
             return Ok(());
         }
-        let sid = match self.sid {
-            Some(sid) => sid,
-            None => *self.sid.insert(conn.open_uni_stream()?),
-        };
+        let sid = conn.open_uni_stream()?;
         let mut data = Vec::new();
         varint::write(&mut data, UNI_CONTROL);
         encode_frame(&mut data, FRAME_SETTINGS, &our_settings());
-        match send_critical(conn, sid, &data) {
-            Ok(()) => self.sent = true,
-            Err(QuicError::FlowControl) => {}
-            Err(error) => return Err(error),
-        }
+        send_critical(conn, sid, &data)?;
+        self.sid = Some(sid);
         Ok(())
     }
 
     /// The control stream once SETTINGS is on it.
     pub(super) fn stream(&self) -> Option<u64> {
-        self.sid.filter(|_| self.sent)
+        self.sid
     }
 
     /// There is one control stream per connection; a second one, or one not starting with SETTINGS,

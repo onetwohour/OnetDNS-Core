@@ -483,19 +483,58 @@ fn failed_answer_decides_whether_the_connection_survives() {
         "끝난 스트림 하나 때문에 연결을 닫았습니다"
     );
 
-    for (error, code) in [(QuicError::FlowControl, 0x4), (QuicError::StreamState, 0x1)] {
-        let (mut client, mut server) = handshaked_pair(b"doq");
-        assert!(!connection_survives::<Doq>(
-            &mut server,
-            peer,
-            Err(error.clone())
-        ));
-        assert_eq!(
-            delivered_close(&mut server, &mut client),
-            Some((code, None)),
-            "{error:?} 에 맞는 DoQ 오류 코드가 아닙니다"
-        );
+    let (mut client, mut server) = handshaked_pair(b"doq");
+    assert!(!connection_survives::<Doq>(
+        &mut server,
+        peer,
+        Err(QuicError::StreamState)
+    ));
+    assert_eq!(
+        delivered_close(&mut server, &mut client),
+        Some((0x1, None)),
+        "실을 수 없는 답은 DoQ 내부 오류로 닫아야 합니다"
+    );
+}
+
+#[test]
+/// Answers a peer does not read wait on its connection, charged to its lease, for as long as the
+/// budget has room. No fixed size closes the connection and loses them.
+fn answers_a_peer_does_not_read_wait_on_its_connection() {
+    let (mut client, mut server) = handshaked_pair(b"doq");
+    let query = Message::query(0, Name::from_str("unread.test").unwrap(), RecordType::A);
+    let query = query.try_encode().unwrap();
+    let streams: Vec<u64> = (0..32).map(|n| n * 4).collect();
+    for &id in &streams {
+        client.send_dns_message(id, &query).unwrap();
     }
+    pump(&mut client, &mut server);
+    assert_eq!(server.take_stream_requests().len(), streams.len());
+
+    let socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
+    let client_socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
+    let budget = crate::transport::quic_memory::budget();
+    let peer = client_socket.local_addr().unwrap();
+    let mut table = conn_table::<Doq>(server, peer, budget.clone(), streams.len());
+    let before = budget.used();
+    let answer = vec![0x5a; usize::from(u16::MAX)];
+    let mut done: Vec<QueryDone> = streams
+        .iter()
+        .map(|&id| done_for(&table, id, Some(answer.clone())))
+        .collect();
+    table.apply_completions(&socket, &mut done, 0);
+
+    assert!(
+        table
+            .conns
+            .get(&SERVER_KEY)
+            .is_some_and(|entry| matches!(entry.state, ConnState::Open(_))),
+        "읽지 않는 상대에게 쌓인 답 때문에 연결을 닫았습니다"
+    );
+    let waiting = streams.len() * answer.len();
+    assert!(
+        budget.used() - before >= waiting,
+        "기다리는 답 {waiting} 바이트를 연결에 청구하지 않았습니다"
+    );
 }
 
 #[test]

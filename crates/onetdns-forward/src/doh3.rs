@@ -520,15 +520,15 @@ mod tests {
     }
 
     #[test]
-    /// The server has acknowledged nothing, so the send buffer is full. The connection is dropped
-    /// and the server is told of an internal failure, distinct from a normal close.
+    /// The request's stream has already ended, so the request cannot go on it. The connection is
+    /// dropped and the server is told of an internal failure, distinct from a normal close.
     fn doh3_unsendable_request_closes_with_internal_error() {
         let (addr, trust, closes) = doh3_close_recorder(answer_in_kind);
         let deadline = Instant::now() + Duration::from_secs(5);
         let scope = crate::trust::tls_cache_scope(&trust);
         let mut conn = connect(addr, "dns.test", deadline, &trust, scope)
             .expect("업스트림에 연결하지 못했습니다");
-        crate::quicdrive::fill_send_buffer(conn.h3.conn_mut());
+        crate::quicdrive::end_first_query_stream(conn.h3.conn_mut());
         let request = q(1, "stuck.test");
         let wire = request.try_encode().unwrap();
         let result = roundtrip(

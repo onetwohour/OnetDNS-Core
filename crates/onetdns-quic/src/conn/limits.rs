@@ -45,7 +45,6 @@ pub(super) const MAX_CRYPTO_REASSEMBLY: u64 = 1 << 20;
 pub(super) const MAX_STREAM_REASSEMBLY: u64 = 1 << 18;
 /// Per-stream caps alone could be bypassed by opening many streams.
 pub(super) const MAX_CONNECTION_REASSEMBLY: u64 = 1 << 20;
-pub(super) const MAX_CONNECTION_SEND_BUFFER: usize = 1 << 20;
 pub(super) const MAX_PENDING_FRAGMENTS: usize = 256;
 /// Applies whatever the configuration says.
 pub(super) const MAX_STREAMS_HARD: usize = 256;

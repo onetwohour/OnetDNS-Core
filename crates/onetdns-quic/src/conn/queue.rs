@@ -107,12 +107,6 @@ impl FrameQueue {
         self.frames.iter()
     }
 
-    /// Against the send limit: the entries and what they own, without the spare capacity a
-    /// drained queue keeps.
-    pub(super) fn charged_bytes(&self) -> usize {
-        self.frames.len() * size_of::<Frame>() + self.heap
-    }
-
     pub(super) fn retained_bytes(&self) -> usize {
         self.frames.capacity() * size_of::<Frame>() + self.heap
     }
@@ -283,12 +277,6 @@ impl SentPackets {
 
     pub(super) fn clear(&mut self) {
         *self = SentPackets::default();
-    }
-
-    /// Against the send limit: the slots and what the packets own, without the spare capacity a
-    /// drained list keeps.
-    pub(super) fn charged_bytes(&self) -> usize {
-        self.slots.len() * size_of::<Slot>() + self.heap
     }
 
     pub(super) fn retained_bytes(&self) -> usize {

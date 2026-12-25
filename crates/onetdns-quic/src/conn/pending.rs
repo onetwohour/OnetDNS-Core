@@ -6,9 +6,7 @@ use std::collections::hash_map::Entry;
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::mem::size_of;
 
-use super::memory::{
-    btree_entry_bytes, btree_retained_bytes, hash_map_entry_bytes, hash_map_retained_bytes,
-};
+use super::memory::{btree_retained_bytes, hash_map_retained_bytes};
 use crate::frame::Frame;
 
 /// Where a stream waits for its turn.
@@ -58,28 +56,9 @@ pub(super) struct PendingSends {
     over_limit: [BTreeSet<u64>; 2],
     /// Heap the pending data owns.
     heap: usize,
-    /// Bytes not yet framed.
-    unframed: usize,
 }
 
-/// An entry and its place in the turn queue or the over-limit set, as `retained_bytes` counts them:
-/// the map's room for growth, and the costlier of the two places.
-const ENTRY: usize =
-    hash_map_entry_bytes::<u64, PendingStreamSend>() + btree_entry_bytes(size_of::<u64>());
-
 impl PendingSends {
-    /// Against the send limit for a new entry of `len` bytes in a buffer of `capacity`, each byte
-    /// framed `copies` times.
-    pub(super) fn charge(len: usize, capacity: usize, copies: usize) -> usize {
-        ENTRY + capacity + len * copies
-    }
-
-    /// Against the send limit: the entries, the data, and the frames it will become, `copies`
-    /// frames for each byte.
-    pub(super) fn charged_bytes(&self, copies: usize) -> usize {
-        self.streams.len() * ENTRY + self.heap + self.unframed * copies
-    }
-
     pub(super) fn retained_bytes(&self) -> usize {
         hash_map_retained_bytes(&self.streams)
             + self.turns.capacity() * size_of::<u64>()
@@ -107,7 +86,6 @@ impl PendingSends {
     /// Queues `data`, which starts at stream offset `offset`, after what the stream has pending. A
     /// stream with nothing pending takes the last turn.
     pub(super) fn add(&mut self, id: u64, offset: u64, data: Vec<u8>, fin: bool) {
-        self.unframed += data.len();
         match self.streams.entry(id) {
             Entry::Occupied(mut entry) => {
                 let pending = entry.get_mut();
@@ -160,7 +138,6 @@ impl PendingSends {
         self.turns.pop_front();
         let offset = pending.next_offset();
         let len = len.min(pending.remaining());
-        self.unframed -= len;
         if len < pending.remaining() {
             let data = pending.data[pending.cursor..pending.cursor + len].to_vec();
             pending.cursor += len;
@@ -258,7 +235,6 @@ impl PendingSends {
             return;
         };
         self.heap -= pending.data.capacity();
-        self.unframed -= pending.remaining();
         match pending.turn {
             Turn::Queued => {
                 pending.data = Vec::new();

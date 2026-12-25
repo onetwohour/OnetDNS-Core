@@ -65,35 +65,28 @@ fn max_stream_data_state_is_connection_bounded() {
 }
 
 #[test]
-/// The limit counts frames and packets too, so small answers a peer never acknowledges stay within
-/// it rather than a multiple of it.
-fn unacknowledged_small_answers_stay_within_the_send_limit() {
+/// Answers a peer never acknowledges are all taken, and the frames that carry them count in what
+/// the connection holds, so the listener's memory lease bounds them.
+fn unacknowledged_answers_are_taken_and_counted() {
     let (mut client, _server) = established_doq_pair();
     client.cwnd = 1 << 40;
+    client.burst_credit = u64::MAX;
     client.peer_max_streams_bidi = 1 << 40;
     client.peer_max_data = MAX_FLOW_CONTROL;
     let before = client.retained_payload_bytes();
-    let mut accepted = 0u64;
-    'fill: loop {
-        for _ in 0..64 {
-            match client.send_stream(accepted << 2, &[0x5a; 30], true) {
-                Ok(()) => accepted += 1,
-                Err(error) => {
-                    assert_eq!(error, QuicError::FlowControl);
-                    break 'fill;
-                }
-            }
-        }
+    let answers = 4096u64;
+    for id in (0..answers).map(|n| n << 2) {
+        client.send_stream(id, &[0x5a; 30], true).unwrap();
         while client.next_datagram().is_some() {}
     }
 
+    assert!(client.pending_stream_sends.is_empty());
     assert!(!client.is_closed());
-    assert!(accepted > 1000, "{accepted}개만 받았다");
-    assert!(client.send_buffered_bytes() <= MAX_CONNECTION_SEND_BUFFER);
     let grown = client.retained_payload_bytes() - before;
+    let carried = answers as usize * (size_of::<Frame>() + 30);
     assert!(
-        grown <= 2 * MAX_CONNECTION_SEND_BUFFER,
-        "확인받지 못한 답이 {grown} 바이트를 잡고 있다"
+        grown >= carried,
+        "확인받지 못한 답 {answers}개 가운데 {grown} 바이트만 셌다"
     );
 }
 
@@ -238,30 +231,28 @@ fn stop_sending_resets_at_the_framed_size_and_drops_the_rest() {
 }
 
 #[test]
-/// Entries count against the send limit, so sends of nothing but a FIN stop there too.
-fn empty_sends_stop_at_the_send_limit() {
+/// A send of nothing but a FIN holds entries without data, and they count in what the connection
+/// holds too.
+fn empty_sends_are_counted() {
     let mut conn = Connection::new_server(
         server_cfg(vec![b"h3".to_vec()]),
         b"SERVERID".to_vec(),
         TransportParams::server_defaults(),
     );
     let before = conn.retained_payload_bytes();
-    let mut accepted = 0u64;
-    let refused = loop {
-        match conn.send_stream((accepted << 2) | 1, &[], true) {
-            Ok(()) => accepted += 1,
-            Err(error) => break error,
-        }
-    };
+    let sends = 4096u64;
+    for id in (0..sends).map(|n| (n << 2) | 1) {
+        conn.send_stream(id, &[], true).unwrap();
+    }
 
-    assert_eq!(refused, QuicError::FlowControl);
-    assert!(conn.send_buffered_bytes() <= MAX_CONNECTION_SEND_BUFFER);
+    assert_eq!(conn.pending_stream_sends.len(), sends as usize);
     let grown = conn.retained_payload_bytes() - before;
+    let entries = sends as usize
+        * (size_of::<(u64, PendingStreamSend)>() + size_of::<u64>() + size_of::<(u64, u64)>());
     assert!(
-        grown <= 4 * MAX_CONNECTION_SEND_BUFFER,
-        "빈 송신 {accepted}개가 {grown} 바이트를 잡고 있다"
+        grown >= entries,
+        "빈 송신 {sends}개 가운데 {grown} 바이트만 셌다"
     );
-    assert!(!conn.is_closed());
 }
 
 #[test]

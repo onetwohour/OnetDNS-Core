@@ -118,7 +118,7 @@ impl ServerConn for H3Connection {
 pub(crate) enum Abandon {
     Shutdown,
     Internal,
-    /// The memory budget or send buffer ran out.
+    /// The memory budget ran out.
     ExcessiveLoad,
 }
 
@@ -151,8 +151,7 @@ pub(crate) trait QuicService: Send + 'static {
 
 /// Whether the connection stays usable after a failed send, closing it if not. A stream the peer
 /// stopped or that already ended loses only that answer; dropping the connection would lose the
-/// other answers on it. A full send buffer means the peer sends queries without reading answers,
-/// so it is reported as excessive load.
+/// other answers on it.
 pub(crate) fn connection_survives<S: QuicService>(
     conn: &mut S::Conn,
     peer: SocketAddr,
@@ -162,13 +161,8 @@ pub(crate) fn connection_survives<S: QuicService>(
         Ok(()) | Err(QuicError::StreamClosed) => return true,
         Err(error) => error,
     };
-    let why = if error == QuicError::FlowControl {
-        Abandon::ExcessiveLoad
-    } else {
-        Abandon::Internal
-    };
     observe::record_error(S::NAME, "send_response", Some(peer), &error);
-    S::abandon(conn, why);
+    S::abandon(conn, Abandon::Internal);
     false
 }
 

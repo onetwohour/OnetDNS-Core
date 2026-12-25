@@ -29,16 +29,16 @@ fn frame_queue_counts_what_its_frames_own() {
     let mut other: FrameQueue = [stream(9, 7), Frame::Ping].into_iter().collect();
     queue.append(&mut other);
     assert!(other.is_empty());
-    assert_eq!(other.charged_bytes(), 0);
-    assert_eq!(queue.charged_bytes(), 5 * size_of::<Frame>() + 137);
+    assert_eq!(other.heap, 0);
+    assert_eq!((queue.len(), queue.heap), (5, 137));
 
     assert!(matches!(
         queue.pop_front(),
         Some(Frame::Stream { id: 5, .. })
     ));
-    assert_eq!(queue.charged_bytes(), 4 * size_of::<Frame>() + 107);
+    assert_eq!((queue.len(), queue.heap), (4, 107));
     queue.clear();
-    assert_eq!(queue.charged_bytes(), 0);
+    assert_eq!(queue.heap, 0);
     assert!(
         queue.retained_bytes() >= 5 * size_of::<Frame>(),
         "비운 큐의 용량은 남는다"
@@ -173,7 +173,7 @@ fn a_probe_moves_the_oldest_frames_and_keeps_the_packets() {
     sent.requeue_oldest(&mut rtx, |_| true, keep);
     assert_eq!(ids(&rtx), [0, 1, 2, 3], "옮긴 패킷은 건너뛴다");
     assert_eq!(sent.heap, 0);
-    assert_eq!(rtx.charged_bytes(), 4 * (size_of::<Frame>() + 10));
+    assert_eq!(rtx.heap, 4 * 10);
 
     let mut sent = SentPackets::default();
     sent.push(packet(0, vec![stream(0, 10), Frame::Ping]));

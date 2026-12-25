@@ -25,25 +25,13 @@ pub(super) fn hash_map_retained_bytes<K, V>(map: &HashMap<K, V>) -> usize {
         .saturating_add(64)
 }
 
-/// What a limit charges for one entry of a map, so the entries it admits stay within what
-/// `hash_map_retained_bytes` counts: a map grown to hold its entries has at most twice their number
-/// in capacity.
-pub(super) const fn hash_map_entry_bytes<K, V>() -> usize {
-    2 * 2 * (std::mem::size_of::<(K, V)>() + 1)
-}
-
 /// Above what a std B-tree of `len` entries of `entry` bytes allocates. A node holds at most 11
 /// entries, 12 edges and its parent link, and every node below the root holds at least 5 entries.
 pub(super) fn btree_retained_bytes(len: usize, entry: usize) -> usize {
     if len == 0 {
         return 0;
     }
-    len * btree_entry_bytes(entry) + btree_node_bytes(entry)
-}
-
-/// What `btree_retained_bytes` counts for each entry.
-pub(super) const fn btree_entry_bytes(entry: usize) -> usize {
-    btree_node_bytes(entry).div_ceil(5)
+    len * btree_node_bytes(entry).div_ceil(5) + btree_node_bytes(entry)
 }
 
 const fn btree_node_bytes(entry: usize) -> usize {

@@ -104,12 +104,11 @@ fn close_with(conn: &mut Connection, error: H3Error) -> QuicError {
     error.into()
 }
 
-/// A full send buffer means the peer kept sending requests without reading replies, so it is
-/// H3_EXCESSIVE_LOAD. An already closed connection keeps its first reason.
+/// HTTP/3 errors keep their code, and anything else is H3_INTERNAL_ERROR. An already closed
+/// connection keeps its first reason.
 fn close_on_stream_error(conn: &mut Connection, error: QuicError) -> QuicError {
     let error = match error {
         QuicError::Application { .. } => error,
-        QuicError::FlowControl => H3Error::ExcessiveLoad.into(),
         _ => H3Error::Internal.into(),
     };
     if let QuicError::Application { code, reason } = &error {
@@ -148,11 +147,8 @@ mod tests {
     }
 
     #[test]
-    /// HTTP/3 errors keep their code, a full send buffer is H3_EXCESSIVE_LOAD, and anything else is
-    /// internal.
     fn stream_processing_failures_close_with_matching_codes() {
         for (error, expected) in [
-            (QuicError::FlowControl, H3Error::ExcessiveLoad),
             (QuicError::StreamLimit, H3Error::Internal),
             (H3Error::FrameError.into(), H3Error::FrameError),
         ] {

@@ -379,19 +379,9 @@ pub(crate) fn pump_handshake<D: QuicDriven>(
 }
 
 #[cfg(test)]
-/// Fills the send buffer to the end as if the peer had acknowledged nothing, on stream numbers
-/// beyond what the peer allows, so nothing actually goes out. After this, not one more byte can be
-/// sent.
-pub(crate) fn fill_send_buffer(conn: &mut Connection) {
-    let mut id = 1u64 << 40;
-    let mut size = 64 * 1024;
-    while size > 0 {
-        if conn.send_stream(id, &vec![0; size], false).is_ok() {
-            id += 4;
-        } else {
-            size /= 2;
-        }
-    }
+/// Ends stream 0, which a new connection's first query takes, so that query cannot go on it.
+pub(crate) fn end_first_query_stream(conn: &mut Connection) {
+    conn.send_stream(0, &[], true).unwrap();
 }
 
 #[cfg(test)]

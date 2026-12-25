@@ -4,18 +4,13 @@ use std::collections::HashMap;
 
 use super::error::QuicError;
 use super::limits::{
-    MAX_CONNECTION_REASSEMBLY, MAX_CONNECTION_SEND_BUFFER, MAX_FLOW_CONTROL, MAX_STREAMS_HARD,
-    MAX_STREAM_REASSEMBLY,
+    MAX_CONNECTION_REASSEMBLY, MAX_FLOW_CONTROL, MAX_STREAMS_HARD, MAX_STREAM_REASSEMBLY,
 };
-use super::memory::hash_map_entry_bytes;
-use super::pending::{PendingSends, PendingStreamSend};
+use super::pending::PendingStreamSend;
 use super::reassembly::Reasm;
 use super::{Connection, Role};
 use crate::frame::{self, Frame};
 use crate::varint;
-
-/// A stream's entry in `send_offsets`, against the send limit.
-const OFFSET_ENTRY: usize = hash_map_entry_bytes::<u64, u64>();
 
 #[derive(Default)]
 pub(super) struct StreamRecv {
@@ -424,20 +419,6 @@ impl Connection {
         self.queue_app_frame(Frame::StopSending { id, error_code });
     }
 
-    /// What the send limit counts: everything the send side holds until acknowledged, and the
-    /// frames pending data will still become.
-    fn send_buffered_bytes(&self) -> usize {
-        self.spaces.iter().fold(
-            self.pending_stream_sends.charged_bytes(self.frame_copies())
-                + self.send_offsets.len() * OFFSET_ENTRY
-                + self.out_frames_app.charged_bytes()
-                + self.out_limits.charged_bytes()
-                + self.out_frames_early.charged_bytes()
-                + self.early_backup.charged_bytes(),
-            |total, space| total + space.rtx.charged_bytes() + space.sent.charged_bytes(),
-        )
-    }
-
     pub fn take_readable(&mut self) -> Vec<(u64, Vec<u8>, bool)> {
         let mut events = std::mem::take(&mut self.readable);
         self.recv_payload -= events
@@ -578,15 +559,6 @@ impl Connection {
         !self.initiated_locally(id) || id >> 2 < allowed
     }
 
-    /// Frames each pending byte becomes: a 0-RTT frame also keeps a copy to resend in 1-RTT.
-    fn frame_copies(&self) -> usize {
-        if self.can_send_early() {
-            2
-        } else {
-            1
-        }
-    }
-
     /// Cuts STREAM frames from pending data into the room left in the packet, streams taking
     /// turns. A stream short of credit waits out of turn until the peer raises its limit; without
     /// connection credit, nothing more is cut.
@@ -659,9 +631,6 @@ impl Connection {
         if self.closed {
             return Err(QuicError::Closed);
         }
-        if data.len() > MAX_STREAM_REASSEMBLY as usize {
-            return Err(QuicError::FlowControl);
-        }
         if self.stopped_send_ranges.contains(id)
             || self.closed_send_ranges.contains(id)
             || self.sealed_send_ranges.contains(id)
@@ -676,11 +645,6 @@ impl Connection {
         let end = offset
             .checked_add(data.len() as u64)
             .ok_or(QuicError::FlowControl)?;
-        let charge =
-            PendingSends::charge(data.len(), data.capacity(), self.frame_copies()) + OFFSET_ENTRY;
-        if self.send_buffered_bytes() + charge > MAX_CONNECTION_SEND_BUFFER {
-            return Err(QuicError::FlowControl);
-        }
         self.send_offsets.insert(id, end);
         if self.initiated_locally(id) {
             self.opened_send_ranges.insert(id);

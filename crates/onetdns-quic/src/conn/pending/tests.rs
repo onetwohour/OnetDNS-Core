@@ -21,12 +21,7 @@ fn drain(pending: &mut PendingSends) -> Vec<u64> {
 /// The counters match the entries, and each entry is in exactly the place its turn says.
 fn check(pending: &PendingSends) {
     let heap: usize = pending.streams.values().map(|p| p.data.capacity()).sum();
-    let unframed: usize = pending
-        .streams
-        .values()
-        .map(PendingStreamSend::remaining)
-        .sum();
-    assert_eq!((pending.heap, pending.unframed), (heap, unframed));
+    assert_eq!(pending.heap, heap);
     let mut places: HashMap<u64, usize> = HashMap::new();
     for &id in &pending.turns {
         *places.entry(id).or_default() += 1;
@@ -91,7 +86,7 @@ fn streams_take_turns_and_a_whole_frame_takes_the_buffer() {
     );
     assert!(pending.is_empty());
     assert_eq!(pending.first_turn(), None);
-    assert_eq!(pending.charged_bytes(2), 0);
+    assert_eq!(pending.heap, 0);
 }
 
 #[test]
@@ -153,8 +148,8 @@ fn a_stopped_stream_frees_its_data_at_once() {
     }
     check(&pending);
     assert_eq!(
-        pending.charged_bytes(2),
-        ENTRY,
+        (pending.len(), pending.heap),
+        (1, 0),
         "차례를 기다리는 자리만 남는다"
     );
     assert_eq!(pending.first_turn(), None);
@@ -251,7 +246,7 @@ fn pending_data_comes_out_whole_in_any_order() {
     pending.limits_changed(u64::MAX, u64::MAX);
     while frame_of(&mut pending, &mut model, usize::MAX).is_some() {}
     assert!(pending.is_empty());
-    assert_eq!(pending.charged_bytes(1), 0);
+    assert_eq!(pending.heap, 0);
     for (id, stream) in model {
         if !stream.stopped {
             assert_eq!(stream.framed, stream.queued, "{id}번 스트림");
