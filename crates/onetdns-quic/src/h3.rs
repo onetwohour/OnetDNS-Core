@@ -17,7 +17,6 @@ pub use server::H3Connection;
 
 use crate::conn::{hash_map_retained_bytes, Connection, QuicError};
 
-const MAX_H3_STREAMS: usize = 128;
 const MAX_H3_STREAM_BUFFER: usize = 128 * 1024;
 /// RFC 9114's code for a request the server refused before processing it.
 const H3_REQUEST_REJECTED: u64 = 0x010b;

@@ -192,6 +192,35 @@ fn malformed_response_is_reported_without_waiting_for_timeout() {
 }
 
 #[test]
+/// Answers come only to requests this side sent, so however many arrive before the caller takes
+/// them, their number does not close the connection.
+fn many_answers_arriving_at_once_keep_the_connection() {
+    let (mut client, mut server) = h3_pair();
+    pump_h3(&mut client, &mut server);
+    let requests = 2 * TransportParams::server_defaults().initial_max_streams_bidi;
+    server.conn_mut().allow_peer_streams(requests);
+    pump_h3(&mut client, &mut server);
+    for _ in 0..requests {
+        client
+            .send_request("dns.example", "/dns-query", b"\x00\x00 query")
+            .unwrap();
+    }
+    pump_h3(&mut client, &mut server);
+    let asked = server.take_requests();
+    assert_eq!(
+        asked.len() as u64,
+        requests,
+        "대조군이 무효입니다. 서버가 요청을 모두 받지 못했습니다"
+    );
+    for (stream, _) in asked {
+        server.send_response(stream, b"\x00\x00 answer", 0).unwrap();
+    }
+    pump_h3(&mut client, &mut server);
+    assert!(!client.is_closed(), "쌓인 답의 수 때문에 연결이 닫혔습니다");
+    assert_eq!(client.take_responses().len() as u64, requests);
+}
+
+#[test]
 fn queued_responses_count_toward_in_progress_client_buffer_limit() {
     let (mut client, mut server) = h3_pair();
     pump_h3(&mut client, &mut server);

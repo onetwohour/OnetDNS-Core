@@ -7,7 +7,7 @@ use super::message::{
     encode_message, extract_dns_response, oversized_response_status, Extracted, H3Response,
 };
 use super::{
-    close_on_stream_error, fits_connection_buffer, H3Error, H3_REQUEST_CANCELLED, MAX_H3_STREAMS,
+    close_on_stream_error, fits_connection_buffer, H3Error, H3_REQUEST_CANCELLED,
     MAX_H3_STREAM_BUFFER,
 };
 use crate::conn::{Connection, QuicError, Role};
@@ -127,9 +127,7 @@ impl H3Client {
     fn try_extract(&mut self, id: u64, buf: &[u8]) -> Result<(), QuicError> {
         match extract_dns_response(&mut self.decoder, buf) {
             Extracted::Done(response) => {
-                if self.ready.len() >= MAX_H3_STREAMS
-                    || !fits_connection_buffer(self.buffered_bytes(), response.held_bytes())
-                {
+                if !fits_connection_buffer(self.buffered_bytes(), response.held_bytes()) {
                     return Err(H3Error::ExcessiveLoad.into());
                 }
                 self.in_flight.remove(&id);
@@ -152,9 +150,6 @@ impl H3Client {
         let Some(status) = oversized_response_status(&mut self.decoder, received)? else {
             return Err(H3Error::ExcessiveLoad.into());
         };
-        if self.ready.len() >= MAX_H3_STREAMS {
-            return Err(H3Error::ExcessiveLoad.into());
-        }
         self.in_flight.remove(&id);
         self.ready.push((id, H3Response::NotDns(status)));
         self.conn.stop_sending(id, H3_REQUEST_CANCELLED);
@@ -201,9 +196,6 @@ impl H3Client {
             // STOP_SENDING still arrives, and no state is kept for it.
             if !self.in_flight.contains(&id) {
                 continue;
-            }
-            if !self.resp.contains_key(&id) && self.resp.len() >= MAX_H3_STREAMS {
-                return Err(H3Error::ExcessiveLoad.into());
             }
             let rb = self.resp.entry(id).or_default();
             if rb.buf.len().saturating_add(data.len()) > MAX_H3_STREAM_BUFFER {
