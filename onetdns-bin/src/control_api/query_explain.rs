@@ -233,7 +233,7 @@ pub(crate) fn explain_query(
     let backend = backend_label(cfg.backend);
     let authority = cfg
         .has_zone_sources()
-        .then(|| zones.zone_for(&name))
+        .then(|| zones.zone_answering(&name, onetdns_proto::RecordType(qtype)))
         .flatten()
         .map(|zone| zone.origin().to_ascii_lower());
     // The stub layer wraps the server's chain and every client route; the longest suffix wins.

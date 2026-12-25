@@ -390,8 +390,23 @@ impl ZoneStore {
         None
     }
 
+    /// The zone that answers `qtype` at `qname`: the deepest one holding the name, except that DS
+    /// at a zone apex is data of the parent (RFC 4035), so a parent zone served here answers it.
+    pub fn zone_answering(&self, qname: &Name, qtype: RecordType) -> Option<&Zone> {
+        let mut storage = [0u8; 255];
+        let key = qname.canonical_key_into(&mut storage)?;
+        let zone = self.zone_for_key(key)?;
+        if qtype != RecordType::DS || !zone.origin().eq_ignore_case(qname) {
+            return Some(zone);
+        }
+        parent_canonical_key(key)
+            .and_then(|parent| self.zone_for_key(parent))
+            .or(Some(zone))
+    }
+
     pub fn query(&self, qname: &Name, qtype: RecordType) -> Option<Response> {
-        self.zone_for(qname).map(|z| z.query(qname, qtype))
+        self.zone_answering(qname, qtype)
+            .map(|z| z.query(qname, qtype))
     }
 
     pub fn query_minimal_any(&self, qname: &Name) -> Option<Response> {
@@ -418,6 +433,39 @@ mod tests {
             origin,
         )
         .unwrap()
+    }
+
+    #[test]
+    /// A DS RRset sits on the parent side of the cut, so the parent answers it although the child
+    /// zone holds the name.
+    fn ds_at_a_child_apex_is_answered_by_the_parent() {
+        let parent = parse_zone(
+            "$ORIGIN example.\n@ 60 IN SOA ns hostmaster 1 60 60 3600 60\n@ 60 IN NS ns\nns 60 IN A 192.0.2.1\nchild 60 IN NS ns.child\nns.child 60 IN A 192.0.2.2\nchild 60 IN TYPE43 \\# 4 000d0200\n",
+            "example",
+        )
+        .unwrap();
+        let child = tiny("child.example", 1);
+        let apex = n("child.example");
+        let answered = |store: &ZoneStore, qtype| {
+            let response = store.query(&apex, qtype).unwrap();
+            response
+                .answers
+                .iter()
+                .map(|record| record.rtype)
+                .collect::<Vec<_>>()
+        };
+        let both = ZoneStore::from_iter([parent, child.clone()]);
+        assert_eq!(
+            answered(&both, RecordType::DS),
+            [RecordType::DS],
+            "부모가 가진 DS 대신 자식 존이 답했습니다"
+        );
+        assert_eq!(answered(&both, RecordType::SOA), [RecordType::SOA]);
+        let alone = ZoneStore::from_iter([child]);
+        assert!(
+            answered(&alone, RecordType::DS).is_empty(),
+            "부모 존이 없으면 자식 존이 DS 가 없다고 답해야 합니다"
+        );
     }
 
     fn listed(store: &ZoneStore) -> Vec<(String, u32)> {

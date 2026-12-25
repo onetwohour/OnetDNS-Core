@@ -43,7 +43,7 @@ impl Resolver for AuthorityLayer {
                     .map(|e| e.dnssec_ok)
                     .unwrap_or(false);
                 if dnssec_ok {
-                    if let Some(zone) = store.zone_for(&q.name) {
+                    if let Some(zone) = store.zone_answering(&q.name, q.qtype) {
                         attach_dnssec(&mut m, zone, &q.name);
                     }
                 }
