@@ -1,7 +1,7 @@
 //! The address pool: leases, offers not yet confirmed, declined addresses and static
 //! assignments.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::Ipv4Addr;
 use std::sync::Arc;
 
@@ -128,8 +128,11 @@ impl Leases {
         Some(lease)
     }
 
-    /// Takes the index lock once, for the removed leases only.
-    fn retain(&mut self, mut keep: impl FnMut(&ClientIdentity, &Lease) -> bool) {
+    /// Takes the index lock once, for the removed leases only, and returns them.
+    fn retain(
+        &mut self,
+        mut keep: impl FnMut(&ClientIdentity, &Lease) -> bool,
+    ) -> Vec<(ClientIdentity, Lease)> {
         let removed: Vec<(ClientIdentity, Lease)> = self
             .map
             .extract_if(|identity, lease| !keep(identity, lease))
@@ -151,6 +154,7 @@ impl Leases {
                 self.departed.note(lease, now);
             }
         }
+        removed
     }
 
     fn publish_holders(&mut self) {
@@ -188,6 +192,9 @@ pub struct LeasePool {
     end: u32,
     lease_secs: u32,
     leases: Leases,
+    /// Live leases the last check against the settings removed. The next reconfigure looks at
+    /// them again, so going back to the settings before, as a failed reload does, brings them back.
+    set_aside: Vec<(ClientIdentity, Lease)>,
 
     /// Offered but not yet confirmed: address, transaction ID, expiry.
     offers: HashMap<ClientIdentity, (u32, u32, u64)>,
@@ -246,6 +253,7 @@ impl LeasePool {
                 range_len(cfg).min(cap),
                 cfg.lease_file.clone().map(LeaseLog::new),
             ),
+            set_aside: Vec::new(),
             offers: HashMap::new(),
             declined: HashMap::new(),
             reservations,
@@ -297,9 +305,21 @@ impl LeasePool {
         self.router = u32::from(cfg.router);
         self.offers.clear();
         self.exhausted = false;
+        self.take_back_set_aside();
         self.revalidate_loaded_state();
         self.rebuild_indexes();
         Ok(self.stage_reservations())
+    }
+
+    /// Puts back the leases the last check set aside, unless their client or address has taken
+    /// another lease since; the check that follows decides on them again.
+    fn take_back_set_aside(&mut self) {
+        let held: HashSet<u32> = self.leases.values().map(|lease| lease.ip).collect();
+        for (identity, lease) in std::mem::take(&mut self.set_aside) {
+            if !self.leases.contains_key(&identity) && !held.contains(&lease.ip) {
+                self.leases.insert(identity, lease);
+            }
+        }
     }
 
     /// Keeps dynamic state under `cap` and logs reaching and leaving it once each.
@@ -556,8 +576,8 @@ impl LeasePool {
         let router = self.router;
         let net = server_ip & self.subnet_mask;
         let bcast = net | !self.subnet_mask;
-        let mut lease_ips = std::collections::HashSet::new();
-        self.leases.retain(|identity, lease| {
+        let mut lease_ips = HashSet::new();
+        let removed = self.leases.retain(|identity, lease| {
             let reserved_by_other = reservation_owners
                 .get(&lease.ip)
                 .is_some_and(|owner| owner != identity);
@@ -581,6 +601,10 @@ impl LeasePool {
             }
             valid
         });
+        self.set_aside = removed
+            .into_iter()
+            .filter(|(_, lease)| lease.expiry > now)
+            .collect();
     }
 
     pub(crate) fn hold_offer(&mut self, identity: &ClientIdentity, xid: u32, ip: u32) -> bool {

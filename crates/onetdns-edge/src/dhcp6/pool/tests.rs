@@ -164,6 +164,37 @@ fn a_narrower_range_drops_the_leases_outside_it() {
 }
 
 #[test]
+/// A reload that fails puts the settings before back. The leases a narrower range left out come
+/// back with them, or their addresses would look free while clients still use them.
+fn going_back_to_a_wider_range_brings_its_dhcp6_leases_back() {
+    let mut c = cfg();
+    let mut pool = Lease6Pool::new(&c);
+    let first = u128::from(c.range_start);
+    bind(
+        &mut pool,
+        &ia(b"outside", [0; 4]),
+        first,
+        uptime().as_secs() + 3_600,
+        true,
+    );
+    let wide = c.clone();
+    c.range_start = Ipv6Addr::from(first + 1);
+    pool.reconfigure(&c);
+    assert!(
+        pool.bindings.is_empty(),
+        "대조군이 무효입니다: 좁힌 범위가 임대를 남겼습니다"
+    );
+
+    pool.reconfigure(&wide);
+    assert_eq!(
+        pool.snapshot()[0].duid,
+        b"outside",
+        "되돌린 범위의 임대가 사라졌습니다"
+    );
+    assert_ne!(pool.offer(&ia(b"new", [0; 4])), Some(first));
+}
+
+#[test]
 /// A declined address goes to no IA for a lease time, then is free again.
 fn a_declined_address_is_held_back_for_a_lease_time() {
     let mut c = cfg();

@@ -1,7 +1,7 @@
 //! The address pool: what each identity association holds, leased or only offered, and the
 //! addresses clients declined.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::Ipv6Addr;
 
 use onetdns_core::memory::{map_entry_bytes, Holder};
@@ -94,6 +94,9 @@ pub struct Lease6Pool {
     lease_secs: u32,
     /// By the key of the IA. At most `cap` with `declined`: any client can add to them.
     bindings: HashMap<Box<[u8]>, Binding>,
+    /// Live leases the last reconfigure removed. The next one looks at them again, so going back
+    /// to the settings before, as a failed reload does, brings them back.
+    set_aside: Vec<(Box<[u8]>, Binding)>,
     /// Addresses clients found in use by another device, with the uptime second each may go out
     /// again.
     declined: HashMap<u128, u64>,
@@ -119,6 +122,7 @@ impl Lease6Pool {
                 .as_deref()
                 .map(load_leases6)
                 .unwrap_or_default(),
+            set_aside: Vec::new(),
             declined: HashMap::new(),
             free: FreeAddresses::new(cfg.range_start.into(), cfg.range_end.into()),
             next_expiry: u64::MAX,
@@ -134,32 +138,47 @@ impl Lease6Pool {
     }
 
     /// Keeps the leases across a service restart; a fresh table would give addresses already out to
-    /// other devices. Offers go, and so do leases outside the new range, whose addresses reach
-    /// nowhere.
+    /// other devices. Offers go, and leases outside the new range are set aside, since their
+    /// addresses reach nowhere; leases set aside before, unless their client or address has moved
+    /// on, are judged again.
     pub fn reconfigure(&mut self, cfg: &Dhcp6Config) {
         if self.log.as_ref().map(LeaseLog::path) != cfg.lease_file.as_deref() {
             self.log = cfg.lease_file.clone().map(LeaseLog::new);
         }
         let now = uptime().as_secs();
+        let held: HashSet<u128> = self.bindings.values().map(|binding| binding.ip).collect();
+        for (key, binding) in std::mem::take(&mut self.set_aside) {
+            if !self.bindings.contains_key(&key) && !held.contains(&binding.ip) {
+                if let Some(log) = &mut self.log {
+                    log.note(|text, clocks| push_lease_line(text, clocks, &key, &binding));
+                }
+                self.bindings.insert(key, binding);
+            }
+        }
         let mut free = FreeAddresses::new(cfg.range_start.into(), cfg.range_end.into());
         let mut next_expiry = u64::MAX;
-        self.bindings.retain(|key, binding| {
-            if !binding.leased {
-                return false;
-            }
-            let live = binding.expiry > now;
-            let fits = live && free.take(binding.ip);
-            if fits {
-                next_expiry = next_expiry.min(binding.expiry);
-            } else {
-                if live {
-                    let (duid, iaid) = split_key(key);
-                    onetdns_core::warn!(event = "dhcp6.stale_lease_dropped", duid = %to_hex(duid), iaid = %to_hex(&iaid), ip = %Ipv6Addr::from(binding.ip), "Removed saved leases outside the current DHCPv6 address range");
+        let removed: Vec<(Box<[u8]>, Binding)> = self
+            .bindings
+            .extract_if(|_, binding| {
+                let fits = binding.leased && binding.expiry > now && free.take(binding.ip);
+                if fits {
+                    next_expiry = next_expiry.min(binding.expiry);
                 }
-                note_removal(&mut self.log, key);
+                !fits
+            })
+            .collect();
+        for (key, binding) in removed {
+            // An offer was never logged.
+            if !binding.leased {
+                continue;
             }
-            fits
-        });
+            note_removal(&mut self.log, &key);
+            if binding.expiry > now {
+                let (duid, iaid) = split_key(&key);
+                onetdns_core::warn!(event = "dhcp6.stale_lease_dropped", duid = %to_hex(duid), iaid = %to_hex(&iaid), ip = %Ipv6Addr::from(binding.ip), "Removed saved leases outside the current DHCPv6 address range");
+                self.set_aside.push((key, binding));
+            }
+        }
         shrink_if_sparse(&mut self.bindings);
         self.declined.retain(|ip, expiry| {
             let kept = *expiry > now && free.take(*ip);

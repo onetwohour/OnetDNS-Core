@@ -1080,6 +1080,30 @@ fn reconfigure_keeps_issued_leases_without_a_lease_file() {
 }
 
 #[test]
+/// A reload that fails puts the settings before back. The leases a narrower range left out come
+/// back with them, or their addresses would look free while clients still use them.
+fn going_back_to_a_wider_range_brings_its_leases_back() {
+    let c = cfg();
+    let mut pool = LeasePool::new(&c);
+    let mac = [0xaa, 0, 0, 0, 0, 1];
+    let ip = u32::from(c.range_end);
+    assert!(pool.commit(&ClientIdentity::Hardware(mac), mac, ip, None));
+    let mut narrow = c.clone();
+    narrow.range_end = c.range_start;
+    pool.reconfigure(&narrow).unwrap().write().unwrap();
+    assert_eq!(
+        pool.active(),
+        0,
+        "대조군이 무효입니다: 좁힌 범위가 임대를 남겼습니다"
+    );
+
+    pool.reconfigure(&c).unwrap().write().unwrap();
+    assert_eq!(pool.active(), 1, "되돌린 범위의 임대가 사라졌습니다");
+    let other = ClientIdentity::Hardware([0xbb, 0, 0, 0, 0, 2]);
+    assert_ne!(pool.allocate(&other), Some(ip));
+}
+
+#[test]
 fn reconfigure_reads_the_new_reservation_file() {
     let dir = ScratchDir::new();
     let path = dir.join("static-switch.txt");
