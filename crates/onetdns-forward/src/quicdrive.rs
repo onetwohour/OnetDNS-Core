@@ -379,9 +379,10 @@ pub(crate) fn pump_handshake<D: QuicDriven>(
 }
 
 #[cfg(test)]
-/// Ends stream 0, which a new connection's first query takes, so that query cannot go on it.
-pub(crate) fn end_first_query_stream(conn: &mut Connection) {
-    conn.send_stream(0, &[], true).unwrap();
+/// Cancels stream 0, which a new connection's first query takes, so that query cannot go on it.
+/// Ending it empty would be a malformed DoQ query, which RFC 9250 has the server close over.
+pub(crate) fn cancel_first_query_stream(conn: &mut Connection, error_code: u64) {
+    conn.reset_stream(0, error_code).unwrap();
 }
 
 #[cfg(test)]

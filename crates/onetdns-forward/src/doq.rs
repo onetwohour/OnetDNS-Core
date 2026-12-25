@@ -664,7 +664,7 @@ mod tests {
     }
 
     #[test]
-    /// The query's stream has already ended, so the query cannot go on it. The connection is
+    /// The query's stream has been cancelled, so the query cannot go on it. The connection is
     /// dropped and the server is told of an internal failure, distinct from a normal close.
     fn doq_unsendable_query_closes_with_internal_error() {
         let (addr, trust, closes) = doq_close_recorder("dns.test", answer_in_kind);
@@ -672,7 +672,7 @@ mod tests {
         let scope = crate::trust::tls_cache_scope(&trust);
         let mut conn = connect(addr, "dns.test", deadline, &trust, scope)
             .expect("업스트림에 연결하지 못했습니다");
-        crate::quicdrive::end_first_query_stream(conn.client.conn_mut());
+        crate::quicdrive::cancel_first_query_stream(conn.client.conn_mut(), doq::REQUEST_CANCELLED);
         let request = q(1, "stuck.test");
         let wire = request.try_encode().unwrap();
         let result = roundtrip(&mut conn, &wire, &request, deadline);
