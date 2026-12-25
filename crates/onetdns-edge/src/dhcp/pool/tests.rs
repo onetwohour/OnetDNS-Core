@@ -122,7 +122,11 @@ fn an_expired_lease_leaves_its_address_as_of_its_expiry() {
     let c = cfg();
     let mut pool = LeasePool::new(&c);
     let mac = [0xda, 0, 0, 0, 0, 1];
-    let expiry = uptime().as_secs().saturating_sub(60);
+    // The uptime clock starts at boot, so a machine up for less than a minute holds no expiry a
+    // minute old.
+    let now = uptime().as_secs();
+    let ago = now.min(60);
+    let expiry = now - ago;
     let lease = Lease {
         mac,
         ip: u32::from(c.range_start),
@@ -136,7 +140,7 @@ fn an_expired_lease_leaves_its_address_as_of_its_expiry() {
         .departed(mac)
         .expect("만료된 임대도 떠난 주소로 남아야 합니다");
     assert!(
-        left.abs_diff(unix_now().saturating_sub(60)) <= 2,
+        left.abs_diff(unix_now() - ago) <= 2,
         "임대가 끝난 시각은 정리한 시각이 아니라 만료 시각이어야 합니다: {left}"
     );
 }
