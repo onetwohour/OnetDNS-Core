@@ -9,9 +9,12 @@ use onetdns_core::shrink_if_sparse;
 use onetdns_core::{to_hex, uptime, Clocks};
 
 use super::message::{valid_duid, MAX_DUID_LEN};
-use super::store::{lease_file_text, load_leases6};
+use super::store::{
+    lease_file_text, load_leases6, push_lease_line, push_removal_line, write_leases,
+};
 use super::Dhcp6Config;
 use crate::dhcp::FreeAddresses;
+use crate::lease_log::LeaseLog;
 
 /// The most one binding or declined address holds. A binding holds the most: its slots, the key of
 /// its IA, which the client chose, and the run of free addresses its address splits off.
@@ -98,12 +101,7 @@ pub struct Lease6Pool {
     free: FreeAddresses,
     /// No binding or decline expires before it.
     next_expiry: u64,
-    persist: Option<std::sync::Arc<crate::ordered_file::OrderedFile>>,
-    /// Lease changes not yet taken by `take_save`.
-    unsaved: bool,
-    /// The clocks the lease file was last written or read with. The file holds wall-clock times,
-    /// which go wrong when the wall clock moves against uptime.
-    written_with: Clocks,
+    log: Option<LeaseLog>,
     /// Whether exhaustion was already reported, so each request does not repeat the warning.
     exhausted: bool,
     /// How many bindings and declines clients may make the pool keep.
@@ -124,14 +122,14 @@ impl Lease6Pool {
             declined: HashMap::new(),
             free: FreeAddresses::new(cfg.range_start.into(), cfg.range_end.into()),
             next_expiry: u64::MAX,
-            persist: None,
-            unsaved: false,
-            written_with: Clocks::now(),
+            log: None,
             exhausted: false,
             cap: state_cap(),
         };
         pool.reconfigure(cfg);
-        pool.unsaved = false;
+        if let Some(save) = pool.take_save() {
+            write_leases(&save);
+        }
         pool
     }
 
@@ -139,19 +137,26 @@ impl Lease6Pool {
     /// other devices. Offers go, and so do leases outside the new range, whose addresses reach
     /// nowhere.
     pub fn reconfigure(&mut self, cfg: &Dhcp6Config) {
+        if self.log.as_ref().map(LeaseLog::path) != cfg.lease_file.as_deref() {
+            self.log = cfg.lease_file.clone().map(LeaseLog::new);
+        }
         let now = uptime().as_secs();
         let mut free = FreeAddresses::new(cfg.range_start.into(), cfg.range_end.into());
         let mut next_expiry = u64::MAX;
         self.bindings.retain(|key, binding| {
-            if !binding.leased || binding.expiry <= now {
+            if !binding.leased {
                 return false;
             }
-            let fits = free.take(binding.ip);
+            let live = binding.expiry > now;
+            let fits = live && free.take(binding.ip);
             if fits {
                 next_expiry = next_expiry.min(binding.expiry);
             } else {
-                let (duid, iaid) = split_key(key);
-                onetdns_core::warn!(event = "dhcp6.stale_lease_dropped", duid = %to_hex(duid), iaid = %to_hex(&iaid), ip = %Ipv6Addr::from(binding.ip), "Removed saved leases outside the current DHCPv6 address range");
+                if live {
+                    let (duid, iaid) = split_key(key);
+                    onetdns_core::warn!(event = "dhcp6.stale_lease_dropped", duid = %to_hex(duid), iaid = %to_hex(&iaid), ip = %Ipv6Addr::from(binding.ip), "Removed saved leases outside the current DHCPv6 address range");
+                }
+                note_removal(&mut self.log, key);
             }
             fits
         });
@@ -169,14 +174,7 @@ impl Lease6Pool {
         self.start = cfg.range_start;
         self.end = cfg.range_end;
         self.lease_secs = cfg.lease_secs;
-        if self.persist.as_ref().map(|file| file.path()) != cfg.lease_file.as_deref() {
-            self.persist = cfg
-                .lease_file
-                .clone()
-                .map(crate::ordered_file::OrderedFile::new);
-        }
         self.exhausted = false;
-        self.unsaved = true;
     }
 
     /// Drops expired bindings and declines once the earliest of them expires.
@@ -185,12 +183,15 @@ impl Lease6Pool {
             return;
         }
         let mut next_expiry = u64::MAX;
-        self.bindings.retain(|_, binding| {
+        self.bindings.retain(|key, binding| {
             let live = binding.expiry > now;
             if live {
                 next_expiry = next_expiry.min(binding.expiry);
             } else {
                 self.free.give_back(binding.ip);
+                if binding.leased {
+                    note_removal(&mut self.log, key);
+                }
             }
             live
         });
@@ -271,7 +272,9 @@ impl Lease6Pool {
         binding.leased = true;
         binding.expiry = lease_expiry(now, self.lease_secs);
         self.next_expiry = self.next_expiry.min(binding.expiry);
-        self.unsaved = true;
+        if let Some(log) = &mut self.log {
+            log.note(|text, clocks| push_lease_line(text, clocks, ia.key(), binding));
+        }
         Some(binding.ip)
     }
 
@@ -304,10 +307,12 @@ impl Lease6Pool {
         if !self.bindings.get(ia.key()).is_some_and(may) {
             return None;
         }
-        let ip = self.bindings.remove(ia.key())?.ip;
+        let binding = self.bindings.remove(ia.key())?;
         shrink_if_sparse(&mut self.bindings);
-        self.unsaved = true;
-        Some(ip)
+        if binding.leased {
+            note_removal(&mut self.log, ia.key());
+        }
+        Some(binding.ip)
     }
 
     /// Live leases by the key of their IA, without offers.
@@ -348,17 +353,20 @@ impl Lease6Pool {
         out
     }
 
-    /// The lease file contents when leases or the wall clock moved since the last call. The caller
-    /// writes it after releasing the pool lock and before answering the clients those changes are
-    /// for.
+    /// The lease file write for the changes since the last call. The caller writes it after
+    /// releasing the pool lock and before answering the clients those changes are for.
     pub(crate) fn take_save(&mut self) -> Option<crate::ordered_file::StagedWrite> {
-        let clocks = Clocks::now();
-        if !std::mem::take(&mut self.unsaved) && !clocks.wall_moved_since(self.written_with) {
-            return None;
-        }
-        self.written_with = clocks;
-        let file = self.persist.as_ref()?;
-        Some(file.stage(lease_file_text(clocks, self.leases())))
+        let bindings = &self.bindings;
+        self.log
+            .as_mut()?
+            .stage(bindings.len(), |clocks| lease_file_text(clocks, bindings))
+    }
+}
+
+/// For a binding that was leased; offers are not in the file.
+fn note_removal(log: &mut Option<LeaseLog>, key: &[u8]) {
+    if let Some(log) = log {
+        log.note(|text, _| push_removal_line(text, key));
     }
 }
 
@@ -367,9 +375,7 @@ pub fn save_unlocked(pool: &std::sync::Mutex<Lease6Pool>) {
     use onetdns_core::MutexExt;
     let save = pool.lock_recover().take_save();
     if let Some(save) = save {
-        if let Err(e) = save.write() {
-            onetdns_core::warn!(event = "dhcp6.lease_save_failed", path = ?save.path(), error = %e, "Could not save DHCPv6 leases to file");
-        }
+        write_leases(&save);
     }
 }
 

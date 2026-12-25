@@ -21,6 +21,35 @@ fn persisted_duplicate_ip_rejects_the_whole_dhcp6_file() {
 }
 
 #[test]
+/// A line says what one IA holds now, replacing what earlier lines said. An append cut short leaves
+/// a last line without its newline, whose client was not answered.
+fn the_lease_file_replays_its_lines_in_order() {
+    let dir = ScratchDir::new();
+    let path = dir.join("lease6-replay.txt");
+    let expiry = unix_now() + 3_600;
+    let lease = |client: u8, host: u16| {
+        format!("0{client}0{client}0{client} 00000001 2001:db8::{host} {expiry}\n")
+    };
+    let text = [
+        lease(1, 100),
+        lease(1, 101),
+        lease(2, 100),
+        lease(3, 102),
+        "030303 00000001\n".into(),
+        lease(4, 102),
+        "050505 00000001 2001:db8".into(),
+    ]
+    .concat();
+    std::fs::write(&path, format!("{LEASE_HEADER}{text}")).unwrap();
+    let mut held: Vec<(u8, u16)> = load_leases6(&path)
+        .into_iter()
+        .map(|(key, binding)| (key[0], Ipv6Addr::from(binding.ip).segments()[7]))
+        .collect();
+    held.sort_unstable();
+    assert_eq!(held, [(1, 0x101), (2, 0x100), (4, 0x102)]);
+}
+
+#[test]
 /// Options a later release adds, and tokens no release writes.
 fn lease_lines_skip_options_they_do_not_know() {
     let dir = ScratchDir::new();

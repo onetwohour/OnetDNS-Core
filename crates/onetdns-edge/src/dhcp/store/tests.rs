@@ -124,6 +124,38 @@ fn persisted_duplicate_ip_rejects_the_whole_lease_file() {
 }
 
 #[test]
+/// A line says what one client holds now, replacing what earlier lines said. An append cut short
+/// leaves a last line without its newline, whose client was not answered.
+fn the_lease_file_replays_its_lines_in_order() {
+    let dir = ScratchDir::new();
+    let path = dir.join("lease-replay.txt");
+    let expiry = unix_now() + 3_600;
+    let lease = |client: u8, host: u8| {
+        format!("mac:aabbccddee0{client} aabbccddee0{client} 192.168.1.{host} {expiry}\n")
+    };
+    let text = [
+        lease(1, 100),
+        lease(1, 101),
+        lease(2, 100),
+        lease(3, 102),
+        "mac:aabbccddee03\n".into(),
+        lease(4, 102),
+        "mac:aabbccddee05 aabbccddee05 192.168".into(),
+    ]
+    .concat();
+    std::fs::write(&path, format!("{LEASE_HEADER}{text}")).unwrap();
+    let mut held: Vec<(u8, u8)> = load_leases(&path)
+        .into_iter()
+        .map(|(identity, lease)| {
+            let client = identity.hardware().unwrap()[5];
+            (client, Ipv4Addr::from(lease.ip).octets()[3])
+        })
+        .collect();
+    held.sort_unstable();
+    assert_eq!(held, [(1, 101), (2, 100), (4, 102)]);
+}
+
+#[test]
 /// The file keeps wall-clock time, which outlives a restart; the pool counts uptime, which setting
 /// the wall clock does not move.
 fn lease_times_are_wall_clock_on_disk_and_uptime_in_memory() {

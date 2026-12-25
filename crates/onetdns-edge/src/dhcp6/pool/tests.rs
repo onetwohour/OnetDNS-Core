@@ -292,35 +292,6 @@ fn allocate_prunes_expired_leases() {
 }
 
 #[test]
-fn a_wall_clock_moved_against_uptime_writes_the_lease_file_again() {
-    let dir = ScratchDir::new();
-    let path = dir.join("lease6-moved.txt");
-    let mut c = cfg();
-    c.lease_file = Some(path.clone());
-    let mut pool = Lease6Pool::new(&c);
-    let ia = ia(b"client", [0; 4]);
-    pool.offer(&ia);
-    pool.lease(&ia, |_| true);
-    pool.take_save().unwrap().write().unwrap();
-    assert!(
-        pool.take_save().is_none(),
-        "바뀐 것이 없으면 임대 파일을 다시 쓰지 않습니다"
-    );
-
-    // As if the wall clock was an hour behind when the file was written.
-    let now = Clocks::now();
-    pool.written_with = Clocks {
-        wall: now.wall - 3_600,
-        ..now
-    };
-    pool.take_save()
-        .expect("벽시계가 움직이면 파일에 쓴 시각이 틀리므로 다시 써야 합니다")
-        .write()
-        .unwrap();
-    assert!(pool.take_save().is_none());
-}
-
-#[test]
 fn persistence_roundtrip_and_snapshot() {
     let dir = ScratchDir::new();
     let path = dir.join("lease6-persist.txt");
@@ -370,4 +341,43 @@ fn persistence_roundtrip_and_snapshot() {
     )
     .unwrap();
     assert!(Lease6Pool::new(&c).snapshot().is_empty());
+}
+
+#[test]
+/// The file holds a lease until a line says it ended, so its address cannot go to another IA
+/// before that line.
+fn a_released_or_expired_lease_is_logged_gone_before_its_address_moves() {
+    let dir = ScratchDir::new();
+    let path = dir.join("lease6-log.txt");
+    let mut c = cfg();
+    c.range_end = "2001:db8::103".parse().unwrap();
+    c.lease_file = Some(path.clone());
+    let mut pool = Lease6Pool::new(&c);
+    let clients: Vec<Ia> = (0..6).map(|n| ia(b"client", [0, 0, 0, n])).collect();
+    for client in &clients[..4] {
+        let ip = pool.offer(client);
+        assert_eq!(pool.lease(client, |_| true), ip);
+    }
+    pool.take_save().unwrap().write().unwrap();
+    assert!(pool.release(&clients[0], |_| true));
+    // As if the second lease ran out.
+    let now = uptime().as_secs();
+    pool.bindings.get_mut(clients[1].key()).unwrap().expiry = now;
+    pool.next_expiry = now;
+    let start = u128::from(c.range_start);
+    for (client, ip) in clients[4..].iter().zip(start..) {
+        assert_eq!(pool.offer(client), Some(ip));
+        assert_eq!(pool.lease(client, |_| true), Some(ip));
+    }
+    pool.take_save().unwrap().write().unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap().lines().count(),
+        9,
+        "바뀐 임대만 줄로 덧붙여야 합니다"
+    );
+    assert_eq!(
+        Lease6Pool::new(&c).snapshot().len(),
+        4,
+        "끝난 임대의 주소를 받은 임대가 파일 전체를 버리게 하면 안 됩니다"
+    );
 }

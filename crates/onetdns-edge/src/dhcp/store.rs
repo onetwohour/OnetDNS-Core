@@ -7,11 +7,12 @@ use onetdns_core::{from_hex_array, push_hex, state_line, Clocks};
 
 use super::message::{valid_hostname, ClientIdentity};
 use super::Lease;
+use crate::lease_log::complete_lines;
 use crate::ordered_file::{OrderedFile, StagedWrite};
 
 /// A file that does not start with its header is not read. A header changes only for a change a
 /// reader must not skip; options come and go under the same header.
-const LEASE_HEADER: &str = "ONETDNS-DHCP4-LEASES-V2\n";
+const LEASE_HEADER: &str = "ONETDNS-DHCP4-LEASES-V3\n";
 pub(super) const RESERVATION_HEADER: &str = "ONETDNS-DHCP4-RESERVATIONS-V2\n";
 const HOSTNAME: &str = "hostname";
 
@@ -34,20 +35,35 @@ pub(super) fn write_leases(save: &StagedWrite) {
     }
 }
 
-/// Expiries go out in wall-clock seconds, the clock that outlives a restart.
 pub(super) fn lease_file_text(clocks: Clocks, leases: &HashMap<ClientIdentity, Lease>) -> String {
-    use std::fmt::Write;
     let mut text = String::with_capacity(LEASE_HEADER.len() + leases.len() * 64);
     text.push_str(LEASE_HEADER);
-    for (identity, l) in leases.iter().filter(|(_, l)| l.expiry > clocks.uptime) {
-        identity.push_text(&mut text);
-        text.push(' ');
-        push_hex(&mut text, &l.mac);
-        let expiry = clocks.wall_of(l.expiry);
-        let _ = write!(text, " {} {expiry}", Ipv4Addr::from(l.ip));
-        push_hostname(&mut text, l.hostname.as_deref());
+    for (identity, lease) in leases.iter().filter(|(_, l)| l.expiry > clocks.uptime) {
+        push_lease_line(&mut text, clocks, identity, lease);
     }
     text
+}
+
+/// The expiry goes out in wall-clock seconds, the clock that outlives a restart.
+pub(super) fn push_lease_line(
+    text: &mut String,
+    clocks: Clocks,
+    identity: &ClientIdentity,
+    lease: &Lease,
+) {
+    use std::fmt::Write;
+    identity.push_text(text);
+    text.push(' ');
+    push_hex(text, &lease.mac);
+    let expiry = clocks.wall_of(lease.expiry);
+    let _ = write!(text, " {} {expiry}", Ipv4Addr::from(lease.ip));
+    push_hostname(text, lease.hostname.as_deref());
+}
+
+/// The identity alone: the client holds no lease.
+pub(super) fn push_removal_line(text: &mut String, identity: &ClientIdentity) {
+    identity.push_text(text);
+    text.push('\n');
 }
 
 // Ends a line with its hostname option, if it has one.
@@ -189,11 +205,13 @@ fn parse_reservations(
     Ok(out)
 }
 
-/// Drops the whole file on any malformed line: a partial read loses which addresses are out,
-/// and the same address goes to two clients.
+/// Replays the file: each line says what one client holds now, a lease or, with the identity
+/// alone, nothing. Drops the whole file on a malformed line, or on a line giving an address another
+/// client holds: a partial read loses which addresses are out, and the same address goes to two
+/// clients.
 pub(super) fn load_leases(path: &std::path::Path) -> HashMap<ClientIdentity, Lease> {
-    let mut out = HashMap::new();
-    let mut seen_ips = std::collections::HashSet::new();
+    let mut out: HashMap<ClientIdentity, Lease> = HashMap::new();
+    let mut held = std::collections::HashSet::new();
     let Some(text) = read_persist_text(path) else {
         return out;
     };
@@ -203,38 +221,37 @@ pub(super) fn load_leases(path: &std::path::Path) -> HashMap<ClientIdentity, Lea
     };
     let clocks = Clocks::now();
     let mut malformed = 0u64;
-    for line in text.lines() {
+    for line in complete_lines(text) {
         let mut toks = line.split_whitespace();
-        let (Some(identity_s), Some(mac_s), Some(ip_s), Some(exp_s)) =
-            (toks.next(), toks.next(), toks.next(), toks.next())
-        else {
+        let Some(identity) = toks.next().and_then(ClientIdentity::from_text) else {
             malformed = malformed.saturating_add(1);
             continue;
         };
-        let (Some(identity), Some(mac), Ok(ip), Ok(expiry), Some(hostname)) = (
-            ClientIdentity::from_text(identity_s),
-            from_hex_array(mac_s),
-            ip_s.parse::<Ipv4Addr>(),
-            exp_s.parse::<u64>(),
+        if let Some(old) = out.remove(&identity) {
+            held.remove(&old.ip);
+        }
+        let Some(mac) = toks.next() else {
+            continue;
+        };
+        let (Some(mac), Some(Ok(ip)), Some(Ok(expiry)), Some(hostname)) = (
+            from_hex_array(mac),
+            toks.next().map(str::parse::<Ipv4Addr>),
+            toks.next().map(str::parse::<u64>),
             read_hostname(toks),
         ) else {
             malformed = malformed.saturating_add(1);
             continue;
         };
-        let expiry = clocks.uptime_of(expiry);
-        if expiry <= clocks.uptime {
-            continue;
-        }
         let ip = u32::from(ip);
         if identity
             .hardware()
             .is_some_and(|identity_mac| identity_mac != mac)
-            || out.contains_key(&identity)
-            || !seen_ips.insert(ip)
+            || !held.insert(ip)
         {
             malformed = malformed.saturating_add(1);
             continue;
         }
+        let expiry = clocks.uptime_of(expiry);
         out.insert(
             identity,
             Lease {
@@ -254,6 +271,7 @@ pub(super) fn load_leases(path: &std::path::Path) -> HashMap<ClientIdentity, Lea
         );
         return HashMap::new();
     }
+    out.retain(|_, lease| lease.expiry > clocks.uptime);
     out
 }
 

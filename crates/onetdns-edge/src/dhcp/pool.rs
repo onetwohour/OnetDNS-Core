@@ -14,10 +14,11 @@ use super::holders::LeaseHolders;
 use super::message::{valid_hostname, ClientIdentity};
 use super::names::{hostname_key, LeaseNameIndex, LeaseNames, NameMap, MAX_HOSTNAME};
 use super::store::{
-    lease_file_text, load_leases, read_edited_reservations, read_reservations,
-    reservation_file_text, write_leases, ReservationSave,
+    lease_file_text, load_leases, push_lease_line, push_removal_line, read_edited_reservations,
+    read_reservations, reservation_file_text, write_leases, ReservationSave,
 };
 use super::{DhcpConfig, Lease};
+use crate::lease_log::LeaseLog;
 use crate::ordered_file::OrderedFile;
 
 /// An infinite lease on the wire stays infinite here.
@@ -61,8 +62,8 @@ pub fn save_unlocked(pool: &std::sync::Mutex<LeasePool>) {
     }
 }
 
-/// The lease table. Changes go through these methods so the name index and the holders follow
-/// them.
+/// The lease table. Changes go through these methods so the name index, the holders and the lease
+/// file follow them.
 struct Leases {
     map: HashMap<ClientIdentity, Lease>,
     names: LeaseNameIndex,
@@ -70,6 +71,7 @@ struct Leases {
     /// Whether an address changed hands since `holders` was last replaced.
     moved: bool,
     departed: Departed,
+    log: Option<LeaseLog>,
 }
 
 impl std::ops::Deref for Leases {
@@ -81,7 +83,7 @@ impl std::ops::Deref for Leases {
 }
 
 impl Leases {
-    fn new(map: HashMap<ClientIdentity, Lease>, departed: usize) -> Self {
+    fn new(map: HashMap<ClientIdentity, Lease>, departed: usize, log: Option<LeaseLog>) -> Self {
         let names = LeaseNameIndex::default();
         {
             let mut index = names.write();
@@ -96,11 +98,15 @@ impl Leases {
             holders,
             moved: false,
             departed: Departed::new(departed),
+            log,
         }
     }
 
     /// A client that keeps its identity under a new hardware address leaves the old one behind.
     fn insert(&mut self, identity: ClientIdentity, lease: Lease) -> Option<Lease> {
+        if let Some(log) = &mut self.log {
+            log.note(|text, clocks| push_lease_line(text, clocks, &identity, &lease));
+        }
         let old = self.map.get(&identity);
         self.moved |= old.is_none_or(|old| (old.ip, old.mac) != (lease.ip, lease.mac));
         if let Some(old) = old.filter(|old| old.mac != lease.mac) {
@@ -113,6 +119,9 @@ impl Leases {
 
     fn remove(&mut self, identity: &ClientIdentity) -> Option<Lease> {
         let lease = self.map.remove(identity)?;
+        if let Some(log) = &mut self.log {
+            log.note(|text, _| push_removal_line(text, identity));
+        }
         self.names.write().forget(&lease);
         self.departed.note(&lease, uptime().as_secs());
         self.moved = true;
@@ -121,20 +130,24 @@ impl Leases {
 
     /// Takes the index lock once, for the removed leases only.
     fn retain(&mut self, mut keep: impl FnMut(&ClientIdentity, &Lease) -> bool) {
-        let removed: Vec<Lease> = self
+        let removed: Vec<(ClientIdentity, Lease)> = self
             .map
             .extract_if(|identity, lease| !keep(identity, lease))
-            .map(|(_, lease)| lease)
             .collect();
         self.moved |= !removed.is_empty();
-        if removed.iter().any(|lease| lease.hostname.is_some()) {
+        if let Some(log) = &mut self.log {
+            for (identity, _) in &removed {
+                log.note(|text, _| push_removal_line(text, identity));
+            }
+        }
+        if removed.iter().any(|(_, lease)| lease.hostname.is_some()) {
             let mut names = self.names.write();
-            for lease in &removed {
+            for (_, lease) in &removed {
                 names.forget(lease);
             }
             drop(names);
             let now = uptime().as_secs();
-            for lease in &removed {
+            for (_, lease) in &removed {
                 self.departed.note(lease, now);
             }
         }
@@ -175,12 +188,6 @@ pub struct LeasePool {
     end: u32,
     lease_secs: u32,
     leases: Leases,
-    persist: Option<Arc<OrderedFile>>,
-    /// Lease changes not yet taken by `take_save`.
-    unsaved: bool,
-    /// The clocks the lease file was last written with. The file holds wall-clock times, which go
-    /// wrong when the wall clock moves against uptime.
-    written_with: Clocks,
 
     /// Offered but not yet confirmed: address, transaction ID, expiry.
     offers: HashMap<ClientIdentity, (u32, u32, u64)>,
@@ -234,10 +241,11 @@ impl LeasePool {
             start: u32::from(cfg.range_start),
             end: u32::from(cfg.range_end),
             lease_secs: cfg.lease_secs,
-            leases: Leases::new(leases, range_len(cfg).min(cap)),
-            persist: cfg.lease_file.clone().map(OrderedFile::new),
-            unsaved: false,
-            written_with: Clocks::now(),
+            leases: Leases::new(
+                leases,
+                range_len(cfg).min(cap),
+                cfg.lease_file.clone().map(LeaseLog::new),
+            ),
             offers: HashMap::new(),
             declined: HashMap::new(),
             reservations,
@@ -257,7 +265,6 @@ impl LeasePool {
         pool.rebuild_indexes();
 
         pool.stage_reservations().write_or_warn();
-        pool.unsaved = true;
         pool.save();
         pool
     }
@@ -282,11 +289,8 @@ impl LeasePool {
         self.end = u32::from(cfg.range_end);
         self.leases.departed.set_limit(range_len(cfg).min(self.cap));
         self.lease_secs = cfg.lease_secs;
-        if self.persist.as_ref().map(|file| file.path()) != cfg.lease_file.as_deref() {
-            self.persist = cfg
-                .lease_file
-                .clone()
-                .map(crate::ordered_file::OrderedFile::new);
+        if self.leases.log.as_ref().map(LeaseLog::path) != cfg.lease_file.as_deref() {
+            self.leases.log = cfg.lease_file.clone().map(LeaseLog::new);
         }
         self.subnet_mask = u32::from(cfg.subnet_mask);
         self.server_ip = u32::from(cfg.server_ip);
@@ -295,7 +299,6 @@ impl LeasePool {
         self.exhausted = false;
         self.revalidate_loaded_state();
         self.rebuild_indexes();
-        self.unsaved = true;
         Ok(self.stage_reservations())
     }
 
@@ -641,7 +644,6 @@ impl LeasePool {
         }
         if let Some(lease) = self.leases.remove(identity) {
             self.address_use.vacate(lease.ip);
-            self.unsaved = true;
         }
         if let Some((removed_ip, _, _)) = self.offers.remove(identity) {
             self.address_use.vacate(removed_ip);
@@ -783,7 +785,6 @@ impl LeasePool {
         }
         if freed {
             self.leases.shrink_if_sparse();
-            self.unsaved = true;
         }
         Ok(self.stage_reservations())
     }
@@ -905,7 +906,6 @@ impl LeasePool {
             _ => {}
         }
         self.next_expiry = self.next_expiry.min(expiry);
-        self.unsaved = true;
         true
     }
 
@@ -1036,7 +1036,6 @@ impl LeasePool {
             _ => {}
         }
         self.next_expiry = self.next_expiry.min(expiry);
-        self.unsaved = true;
         true
     }
 
@@ -1051,7 +1050,6 @@ impl LeasePool {
                 self.address_use.vacate(lease.ip);
                 self.leases.shrink_if_sparse();
                 self.address_use.shrink_if_sparse();
-                self.unsaved = true;
             }
         }
     }
@@ -1098,20 +1096,18 @@ impl LeasePool {
         out
     }
 
-    /// The lease file contents when leases or the wall clock moved since the last call. The caller
-    /// writes it after releasing the pool lock and before answering the clients those changes are
-    /// for. The holders are replaced first, so DNS knows a device by its new address before the
-    /// device hears of it, and stops naming it once the lease ends.
+    /// The lease file write for the changes since the last call. The caller writes it after
+    /// releasing the pool lock and before answering the clients those changes are for. The holders
+    /// are replaced first, so DNS knows a device by its new address before the device hears of it,
+    /// and stops naming it once the lease ends.
     pub(crate) fn take_save(&mut self) -> Option<crate::ordered_file::StagedWrite> {
         self.cleanup_expired(uptime().as_secs());
         self.leases.publish_holders();
-        let clocks = Clocks::now();
-        if !std::mem::take(&mut self.unsaved) && !clocks.wall_moved_since(self.written_with) {
-            return None;
-        }
-        self.written_with = clocks;
-        let file = self.persist.as_ref()?;
-        Some(file.stage(lease_file_text(clocks, &self.leases)))
+        let leases = &self.leases.map;
+        self.leases
+            .log
+            .as_mut()?
+            .stage(leases.len(), |clocks| lease_file_text(clocks, leases))
     }
 
     /// Writes pending changes while the caller holds the pool.
@@ -1124,7 +1120,7 @@ impl LeasePool {
     /// Called under the pool lock, like `take_save`, so concurrent saves land in order.
     fn stage_reservations(&self) -> ReservationSave {
         ReservationSave(self.static_persist.as_ref().map(|file| {
-            file.stage(reservation_file_text(
+            file.replace(reservation_file_text(
                 self.reservations.iter().chain(&self.unapplied),
             ))
         }))

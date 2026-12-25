@@ -844,30 +844,39 @@ fn pool_distinct_ips_and_exhaustion() {
 }
 
 #[test]
-fn a_wall_clock_moved_against_uptime_writes_the_lease_file_again() {
+/// The file holds a lease until a line says it ended, so its address cannot go to another client
+/// before that line.
+fn a_released_or_expired_lease_is_logged_gone_before_its_address_moves() {
     let dir = ScratchDir::new();
-    let path = dir.join("lease-moved.txt");
+    let path = dir.join("lease-log.txt");
     let mut c = cfg();
+    c.range_end = Ipv4Addr::new(192, 168, 1, 103);
     c.lease_file = Some(path.clone());
     let mut pool = LeasePool::new(&c);
-    assert!(pool.commit(&identity_for(1), mac_for(1), u32::from(c.range_start), None));
+    let start = u32::from(c.range_start);
+    for (n, ip) in (0..4).zip(start..) {
+        assert!(pool.commit(&identity_for(n), mac_for(n), ip, None));
+    }
     pool.save();
-    assert!(
-        pool.take_save().is_none(),
-        "바뀐 것이 없으면 임대 파일을 다시 쓰지 않습니다"
+    pool.release(&identity_for(0), start);
+    // As if the second lease ran out.
+    let now = uptime().as_secs();
+    pool.leases.map.get_mut(&identity_for(1)).unwrap().expiry = now;
+    pool.next_expiry = now;
+    for (n, ip) in [(4, start), (5, start + 1)] {
+        assert!(pool.commit(&identity_for(n), mac_for(n), ip, None));
+    }
+    pool.save();
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap().lines().count(),
+        9,
+        "바뀐 임대만 줄로 덧붙여야 합니다"
     );
-
-    // As if the wall clock was an hour behind when the file was written.
-    let now = Clocks::now();
-    pool.written_with = Clocks {
-        wall: now.wall - 3_600,
-        ..now
-    };
-    pool.take_save()
-        .expect("벽시계가 움직이면 파일에 쓴 시각이 틀리므로 다시 써야 합니다")
-        .write()
-        .unwrap();
-    assert!(pool.take_save().is_none());
+    assert_eq!(
+        LeasePool::new(&c).snapshot().len(),
+        4,
+        "끝난 임대의 주소를 받은 임대가 파일 전체를 버리게 하면 안 됩니다"
+    );
 }
 
 #[test]
