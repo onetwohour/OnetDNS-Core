@@ -62,30 +62,22 @@ impl NativeServer {
         Some(vec![ApRecord::new(qname.clone(), ttl, rdata)])
     }
 
-    /// Answers CHAOS name and version queries, unless they are configured hidden.
+    /// Answers CHAOS name and version queries, and refuses them when they are configured hidden.
     fn handle_chaos(
         &self,
         request: &Message,
         qname: &ApName,
         f: &NativeFeatures,
-    ) -> Option<Message> {
+    ) -> Option<(Message, Action)> {
         let name = qname.to_ascii_lower();
-        let txt: Option<&[u8]> = match name.as_str() {
-            "id.server" | "hostname.bind" => {
-                if f.hide_identity {
-                    return Some(error_resp(request, ResponseCode::Refused));
-                }
-                Some(&f.server_identity)
-            }
-            "version.server" | "version.bind" => {
-                if f.hide_version {
-                    return Some(error_resp(request, ResponseCode::Refused));
-                }
-                Some(&f.server_version)
-            }
-            _ => None,
+        let (hidden, txt): (bool, &[u8]) = match name.as_str() {
+            "id.server" | "hostname.bind" => (f.hide_identity, &f.server_identity),
+            "version.server" | "version.bind" => (f.hide_version, &f.server_version),
+            _ => return None,
         };
-        let txt = txt?;
+        if hidden {
+            return Some((error_resp(request, ResponseCode::Refused), Action::Refused));
+        }
         let mut m = base_response(request);
         m.header.authoritative = true;
         m.answers.push(ApRecord {
@@ -95,7 +87,7 @@ impl NativeServer {
             ttl: 0,
             rdata: ApRData::Txt(vec![txt.to_vec()]),
         });
-        Some(m)
+        Some((m, Action::Resolved))
     }
 
     /// The ID is the identity the transport verified, else the hardware address of the device: the
@@ -449,8 +441,8 @@ impl NativeServer {
 
         let qclass = request.questions[0].qclass;
         if qclass.0 == 3 && qtype == ApRt::TXT {
-            if let Some(resp) = self.handle_chaos(request, qname, f) {
-                self.rec(&scope.client, Action::Resolved, Some(qname), Some(qtype));
+            if let Some((resp, action)) = self.handle_chaos(request, qname, f) {
+                self.rec(&scope.client, action, Some(qname), Some(qtype));
                 return ControlFlow::Break(scope.reply(resp, None));
             }
         }

@@ -316,7 +316,21 @@ fn chaos_id_version_respects_hide_flags() {
     let mut hidden = feat.clone();
     hidden.hide_identity = true;
     hidden.hide_version = true;
-    let srv_hidden = server("").with_features(hidden);
+    let (recorder, stats) = onetdns_control::channel(
+        256,
+        256,
+        0,
+        onetdns_control::RecorderOpts {
+            querylog: true,
+            anonymize: None,
+            ignored: Vec::new(),
+            stats_retention_secs: 0,
+        },
+        onetdns_control::PersistOpts::default(),
+    );
+    let srv_hidden = server("")
+        .with_features(hidden)
+        .with_recorder(Some(recorder));
     assert_eq!(
         srv_hidden
             .handle(&ch("version.server"), &ctx())
@@ -334,6 +348,18 @@ fn chaos_id_version_respects_hide_flags() {
             .rcode,
         ResponseCode::Refused.0,
         "hide_identity → REFUSED"
+    );
+    for _ in 0..200 {
+        if stats.metrics.snapshot().total >= 2 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let snapshot = stats.metrics.snapshot();
+    assert_eq!(
+        (snapshot.refused, snapshot.resolved),
+        (2, 0),
+        "숨긴 CHAOS 질의를 거절로 세지 않았습니다"
     );
 }
 
