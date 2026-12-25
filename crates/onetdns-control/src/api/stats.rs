@@ -91,7 +91,7 @@ pub(super) fn metrics_text(st: &AppState) -> String {
     line(
         &mut s,
         "onetdns_resolved_total",
-        "Resolved or rewritten responses",
+        "Resolved responses; rewritten ones count in onetdns_rewritten_total",
         m.resolved,
     );
     line(
