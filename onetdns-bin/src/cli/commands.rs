@@ -41,15 +41,19 @@ pub(crate) fn gen_passwd(name: Option<String>) -> BoxResult<()> {
 
     eprintln!();
     eprintln!(
-        "Paste the three lines below at the end of the configuration file ({CONFIG_FILE_NAME}) and restart the server."
+        "Paste the lines below at the end of the configuration file ({CONFIG_FILE_NAME}) and restart the server."
     );
     eprintln!("If you can open the dashboard, you can create the account on its first screen without this command.");
     eprintln!();
-    println!("[[users]]");
-    println!("name = \"{login}\"");
-    println!("password_hash = \"{hash}\"");
-    println!("role = \"admin\"");
+    print!("{}", user_snippet(&login, &hash));
     Ok(())
+}
+
+/// The `[[users]]` entry `gen_passwd` prints. The name is quoted, since a login may hold any
+/// character.
+fn user_snippet(login: &str, hash: &str) -> String {
+    let name = crate::config::edit::toml_quote(login);
+    format!("[[users]]\nname = {name}\npassword_hash = \"{hash}\"\nrole = \"admin\"\n")
 }
 
 /// Also lists settings that are valid but will not work under current conditions; otherwise
@@ -365,6 +369,19 @@ mod tests {
             asked.join().unwrap().as_deref(),
             Some("asked.test."),
             "설정 파일의 upstream 에 묻지 않았습니다"
+        );
+    }
+
+    #[test]
+    fn a_printed_account_reads_back_whatever_its_name_holds() {
+        let login = "a\"b\\c\td";
+        let parsed = onetdns_config::toml::parse(&user_snippet(login, "hash")).unwrap();
+        let users = parsed.get("users").and_then(|users| users.as_array());
+        let name = users.and_then(|users| users.first()?.get("name")?.as_str());
+        assert_eq!(
+            name,
+            Some(login),
+            "출력한 계정의 이름이 그대로 읽히지 않습니다"
         );
     }
 }
