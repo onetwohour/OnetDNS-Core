@@ -51,6 +51,10 @@ pub(crate) trait ServerConn {
     fn into_close_period(self) -> Option<ClosePeriod>;
     /// What the connection holds against the global memory budget.
     fn retained_payload_bytes(&self) -> usize;
+    /// What a stream the peer opens makes the connection keep at the least.
+    const PEER_STREAM_BYTES: usize;
+    /// See [`Connection::allow_peer_streams`].
+    fn allow_peer_streams(&mut self, more: u64);
     /// For logging only.
     fn take_diagnostic(&mut self) -> Option<QuicDiagnostic>;
 }
@@ -79,6 +83,10 @@ impl ServerConn for Connection {
     }
     fn retained_payload_bytes(&self) -> usize {
         Connection::retained_payload_bytes(self)
+    }
+    const PEER_STREAM_BYTES: usize = Connection::PEER_STREAM_BYTES;
+    fn allow_peer_streams(&mut self, more: u64) {
+        Connection::allow_peer_streams(self, more);
     }
     fn take_diagnostic(&mut self) -> Option<QuicDiagnostic> {
         Connection::take_diagnostic(self)
@@ -109,6 +117,10 @@ impl ServerConn for H3Connection {
     }
     fn retained_payload_bytes(&self) -> usize {
         H3Connection::retained_payload_bytes(self)
+    }
+    const PEER_STREAM_BYTES: usize = H3Connection::PEER_STREAM_BYTES;
+    fn allow_peer_streams(&mut self, more: u64) {
+        self.conn_mut().allow_peer_streams(more);
     }
     fn take_diagnostic(&mut self) -> Option<QuicDiagnostic> {
         self.conn_mut().take_diagnostic()
@@ -200,8 +212,9 @@ impl Intake<'_> {
     }
 
     /// False when the connection would hold more than its share of a full budget; it is then
-    /// closed and the query dropped. The stream limit the connection advertises bounds the queries
-    /// in flight on it, since a stream returns to the peer only with its answer.
+    /// closed and the query dropped. Streams are allowed by the room their least takes
+    /// ([`ConnEntry::settle`]), so this happens when queries hold more than that least, or when
+    /// the budget filled after the streams were allowed.
     pub(crate) fn submit<S: QuicService>(&mut self, conn: &mut S::Conn, mut job: QueryJob) -> bool {
         if !job.charge.set(job.held()) {
             observe::record_error(
@@ -652,7 +665,8 @@ impl<S: QuicService> Listener<S> {
         send_datagram(&self.socket, &retry, peer, S::NAME, "send_retry");
     }
 
-    /// Opens the connection a Retry token admitted. False when the memory budget is full.
+    /// Opens the connection a Retry token admitted, with as many streams as its lease has room
+    /// for. False when the memory budget cannot hold it with one stream.
     fn open(
         &mut self,
         key: ConnKey,
@@ -663,7 +677,8 @@ impl<S: QuicService> Listener<S> {
         let Some(memory) = QuicMemoryLease::try_new(
             self.control.memory_budget().clone(),
             ConnEntry::<S::Conn>::OPENING,
-        ) else {
+        )
+        .filter(|lease| lease.room() >= ConnEntry::<S::Conn>::STREAM) else {
             observe::record_error(
                 S::NAME,
                 "memory_budget",
@@ -677,6 +692,7 @@ impl<S: QuicService> Listener<S> {
             return false;
         };
         let mut transport = self.base_tp.clone();
+        transport.initial_max_streams_bidi = ConnEntry::<S::Conn>::streams_room(&memory);
         transport.original_destination_connection_id = Some(original_dcid);
         transport.retry_source_connection_id = Some(key.to_vec());
         transport.stateless_reset_token = Some(self.reset_key.token(&key));

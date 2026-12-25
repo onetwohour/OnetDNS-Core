@@ -11,17 +11,21 @@ use super::Connection;
 use crate::params::TransportParams;
 use crate::protect::PacketKeys;
 
-/// A conservative charge for HashMap's reserved buckets. `capacity` counts entries that fit without
-/// reallocating, which is fewer than the buckets, so this takes twice entry plus control byte, plus
-/// a small constant, to stay above the current SwissTable layout. An upper bound an attacker can
-/// drive, not an RSS estimate.
-pub(super) fn hash_map_retained_bytes<K, V>(map: &HashMap<K, V>) -> usize {
+/// Twice an entry and its control byte. `capacity` counts entries that fit without reallocating,
+/// which is fewer than the buckets, so this stays above the current SwissTable layout.
+pub(crate) const fn hash_map_entry_bytes<K, V>() -> usize {
+    2 * (size_of::<(K, V)>() + 1)
+}
+
+/// A conservative charge for HashMap's reserved buckets: [`hash_map_entry_bytes`] for each entry
+/// it has room for, plus a small constant. An upper bound an attacker can drive, not an RSS
+/// estimate.
+pub(crate) fn hash_map_retained_bytes<K, V>(map: &HashMap<K, V>) -> usize {
     if map.capacity() == 0 {
         return 0;
     }
     map.capacity()
-        .saturating_mul(std::mem::size_of::<(K, V)>().saturating_add(1))
-        .saturating_mul(2)
+        .saturating_mul(hash_map_entry_bytes::<K, V>())
         .saturating_add(64)
 }
 

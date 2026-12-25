@@ -19,6 +19,7 @@ pub(crate) mod testing;
 pub use close::{ClosePeriod, PeerClose};
 pub use error::{QuicDiagnostic, QuicError};
 pub use limits::{MAX_RECV_UDP_PAYLOAD, MIN_INITIAL_DATAGRAM};
+pub(crate) use memory::{hash_map_entry_bytes, hash_map_retained_bytes};
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
@@ -180,6 +181,10 @@ pub struct Connection {
     local_stream_max: HashMap<u64, u64>,
     local_max_streams_bidi: u64,
     local_max_streams_uni: u64,
+    /// The peer's bidirectional streams: those opened, one past the highest number seen, and
+    /// those done both ways.
+    peer_opened_bidi: u64,
+    peer_retired_bidi: u64,
     /// The stream limits the peer has been sent, which RFC 9000 holds it to. They trail the
     /// local ones while a MAX_STREAMS frame waits behind a full congestion window.
     sent_max_streams_bidi: u64,
@@ -343,6 +348,8 @@ impl Connection {
             local_stream_max: HashMap::new(),
             local_max_streams_bidi,
             local_max_streams_uni,
+            peer_opened_bidi: 0,
+            peer_retired_bidi: 0,
             sent_max_streams_bidi: local_max_streams_bidi,
             sent_max_streams_uni: local_max_streams_uni,
             readable: Vec::new(),
@@ -459,6 +466,8 @@ impl Connection {
             local_stream_max: HashMap::new(),
             local_max_streams_bidi,
             local_max_streams_uni,
+            peer_opened_bidi: 0,
+            peer_retired_bidi: 0,
             sent_max_streams_bidi: local_max_streams_bidi,
             sent_max_streams_uni: local_max_streams_uni,
             readable: Vec::new(),

@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use onetdns_core::memory::map_entry_bytes;
 use onetdns_core::shrink_if_sparse;
-use onetdns_core::workers::Flow;
+use onetdns_core::workers::{waiting_bytes, Flow};
 use onetdns_quic::ClosePeriod;
 
 use super::{
@@ -16,7 +16,7 @@ use super::{
 };
 use crate::transport::observe;
 use crate::transport::quic_memory::{QuicMemoryLease, LEASE_BYTES};
-use crate::transport::qworker::QueryDone;
+use crate::transport::qworker::{QueryDone, QueryJob};
 
 /// A closed connection stays in the table until its closing or draining period ends, to answer
 /// late packets with the close again and to keep its connection IDs known; RFC 9000 does not let a
@@ -59,10 +59,19 @@ impl<C: ServerConn> ConnEntry<C> {
     pub(super) const KEPT: usize = map_entry_bytes::<(ConnKey, Self)>() + LEASE_BYTES;
     /// What a connection holds once made, before it keeps any buffer: its entry and its state.
     pub(super) const OPENING: usize = Self::KEPT + size_of::<C>();
+    /// What a stream of the peer's holds at the least: its state on the connection and its query's
+    /// place in the workers' queue.
+    pub(super) const STREAM: usize = C::PEER_STREAM_BYTES + waiting_bytes::<QueryJob>();
 
-    /// Sends the output of an open connection and charges its lease what it holds, closing it
-    /// with excessive load if that is more than its share of a full budget. False when closed;
-    /// the caller then retires it.
+    /// The streams the lease has room for.
+    pub(super) fn streams_room(memory: &QuicMemoryLease) -> u64 {
+        (memory.room() / Self::STREAM) as u64
+    }
+
+    /// Lets the peer open as many more streams as the lease had room for at its last charge, sends
+    /// the output of an open connection with that credit in it, and charges its lease what it
+    /// holds, closing it with excessive load if that is more than its share of a full budget.
+    /// False when closed; the caller then retires it.
     pub(super) fn settle<S: QuicService<Conn = C>>(
         &mut self,
         socket: &UdpSocket,
@@ -71,6 +80,7 @@ impl<C: ServerConn> ConnEntry<C> {
         let ConnState::Open(conn) = &mut self.state else {
             return false;
         };
+        conn.allow_peer_streams(Self::streams_room(&self.memory));
         flush(&mut **conn, self.peer, socket, S::NAME, stage);
         if !self
             .memory

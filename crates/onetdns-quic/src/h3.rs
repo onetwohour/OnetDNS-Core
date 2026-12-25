@@ -15,9 +15,7 @@ pub use frames::{encode_frame, parse_frames, FRAME_DATA, FRAME_HEADERS, FRAME_SE
 pub use message::{H3DnsRequest, H3Response};
 pub use server::H3Connection;
 
-use std::collections::HashMap;
-
-use crate::conn::{Connection, QuicError};
+use crate::conn::{hash_map_retained_bytes, Connection, QuicError};
 
 const MAX_H3_STREAMS: usize = 128;
 const MAX_H3_STREAM_BUFFER: usize = 128 * 1024;
@@ -121,17 +119,6 @@ fn fits_connection_buffer(buffered: usize, incoming: usize) -> bool {
     buffered
         .checked_add(incoming)
         .is_some_and(|total| total <= MAX_H3_CONNECTION_BUFFER)
-}
-
-/// `HashMap::capacity` is below the real bucket count, so this estimates on the high side.
-fn hash_map_retained_bytes<K, V>(map: &HashMap<K, V>) -> usize {
-    if map.capacity() == 0 {
-        return 0;
-    }
-    map.capacity()
-        .saturating_mul(std::mem::size_of::<(K, V)>().saturating_add(1))
-        .saturating_mul(2)
-        .saturating_add(64)
 }
 
 #[cfg(test)]

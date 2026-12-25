@@ -75,6 +75,11 @@ impl QuicMemoryLease {
         lease.refresh(bytes).then(|| Arc::new(lease))
     }
 
+    /// What the connection and its queries may still grow by ([`Share::room`]).
+    pub(crate) fn room(&self) -> usize {
+        self.share.room()
+    }
+
     /// Sets the connection's charge to `bytes`, what it holds now. False when the connection must
     /// close: with its queries it holds more than its share while the budget is full.
     pub(crate) fn refresh(&self, bytes: usize) -> bool {

@@ -1,7 +1,7 @@
 //! Query worker pool, so one slow query does not hold up the fast ones behind it. The receiver only
 //! queues; workers resolve and report completion. The queue takes every query: a connection has no
-//! more in flight than the streams it is allowed, and each query and answer is charged to it. While
-//! every worker is busy, as when all wait on upstreams, the pool starts another.
+//! more in flight than the streams its memory share allows, and each query and answer is charged
+//! to it. While every worker is busy, as when all wait on upstreams, the pool starts another.
 //!
 //! A panic fails only its own query: it is caught and turned into a minimal failure response, and
 //! the worker moves on.

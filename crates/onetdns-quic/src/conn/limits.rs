@@ -1,6 +1,6 @@
 //! Bounds on datagram sizes and on what a peer can make a connection buffer.
 
-use crate::params::TransportParams;
+use crate::params::{TransportParams, MAX_STREAMS_LIMIT};
 
 /// RFC 9000 floor for a datagram that carries an Initial packet. Servers drop smaller ones, so a
 /// small spoofed datagram cannot draw a larger reply; this side pads its own up to it.
@@ -46,8 +46,6 @@ pub(super) const MAX_STREAM_REASSEMBLY: u64 = 1 << 18;
 /// Per-stream caps alone could be bypassed by opening many streams.
 pub(super) const MAX_CONNECTION_REASSEMBLY: u64 = 1 << 20;
 pub(super) const MAX_PENDING_FRAGMENTS: usize = 256;
-/// Applies whatever the configuration says.
-pub(super) const MAX_STREAMS_HARD: usize = 256;
 pub(super) const MAX_ACK_RANGES: usize = 32;
 /// Packet numbers remembered for duplicate detection; one u128 bitmap.
 pub(super) const MAX_RECV_PACKET_HISTORY: usize = u128::BITS as usize;
@@ -68,8 +66,8 @@ pub(super) fn normalize_local_transport_params(mut tp: TransportParams) -> Trans
     tp.initial_max_stream_data_uni = tp
         .initial_max_stream_data_uni
         .clamp(1, MAX_STREAM_REASSEMBLY);
-    tp.initial_max_streams_bidi = tp.initial_max_streams_bidi.min(MAX_STREAMS_HARD as u64);
-    tp.initial_max_streams_uni = tp.initial_max_streams_uni.min(MAX_STREAMS_HARD as u64);
+    tp.initial_max_streams_bidi = tp.initial_max_streams_bidi.min(MAX_STREAMS_LIMIT);
+    tp.initial_max_streams_uni = tp.initial_max_streams_uni.min(MAX_STREAMS_LIMIT);
     tp
 }
 
@@ -99,7 +97,7 @@ mod tests {
         tp.initial_max_stream_data_bidi_local = 0;
         tp.initial_max_stream_data_bidi_remote = MAX_STREAM_REASSEMBLY + 1;
         tp.initial_max_stream_data_uni = u64::MAX;
-        tp.initial_max_streams_bidi = MAX_STREAMS_HARD as u64 + 1;
+        tp.initial_max_streams_bidi = u64::MAX;
         tp.initial_max_streams_uni = u64::MAX;
 
         let conn =
@@ -115,13 +113,7 @@ mod tests {
             conn.base_tp.initial_max_stream_data_uni,
             MAX_STREAM_REASSEMBLY
         );
-        assert_eq!(
-            conn.base_tp.initial_max_streams_bidi,
-            MAX_STREAMS_HARD as u64
-        );
-        assert_eq!(
-            conn.base_tp.initial_max_streams_uni,
-            MAX_STREAMS_HARD as u64
-        );
+        assert_eq!(conn.base_tp.initial_max_streams_bidi, MAX_STREAMS_LIMIT);
+        assert_eq!(conn.base_tp.initial_max_streams_uni, MAX_STREAMS_LIMIT);
     }
 }

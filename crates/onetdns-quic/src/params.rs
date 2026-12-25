@@ -26,6 +26,9 @@ pub mod id {
     pub const PREFERRED_ADDRESS: u64 = 0x0d;
 }
 
+/// RFC 9000 makes a stream limit above 2^60 an error.
+pub(crate) const MAX_STREAMS_LIMIT: u64 = 1 << 60;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 /// This side never moves to the preferred address. Its connection ID is still the server's sequence
 /// number 1, so it counts toward the peer's connection ID limit and sequence collisions.
@@ -219,16 +222,10 @@ impl TransportParams {
     /// the same reason.
     ///
     /// None on malformed input or an out-of-range value.
-    #[expect(clippy::too_many_lines)]
     pub fn decode(buf: &[u8]) -> Option<TransportParams> {
         const MAX_CID_LEN: usize = 20;
-        /// Peer stream limits above this are clamped.
-        const MAX_STREAMS: u64 = 1 << 20;
         /// Peer flow control limits above this are clamped.
         const MAX_FLOW_CREDIT: u64 = 1 << 40;
-
-        /// RFC 9000 makes a stream limit above 2^60 an error.
-        const MAX_STREAMS_LIMIT: u64 = 1 << 60;
 
         let mut tp = TransportParams::default();
         let mut pos = 0usize;
@@ -289,14 +286,14 @@ impl TransportParams {
                     if v > MAX_STREAMS_LIMIT {
                         return None;
                     }
-                    tp.initial_max_streams_bidi = v.min(MAX_STREAMS);
+                    tp.initial_max_streams_bidi = v;
                 }
                 id::INITIAL_MAX_STREAMS_UNI => {
                     let v = as_int()?;
                     if v > MAX_STREAMS_LIMIT {
                         return None;
                     }
-                    tp.initial_max_streams_uni = v.min(MAX_STREAMS);
+                    tp.initial_max_streams_uni = v;
                 }
                 id::ACK_DELAY_EXPONENT => {
                     let v = as_int()?;
@@ -384,8 +381,8 @@ mod tests {
         assert_eq!(tp.initial_max_stream_data_bidi_remote, 1 << 40);
         assert_eq!(tp.initial_max_stream_data_uni, 1 << 40);
 
-        assert_eq!(tp.initial_max_streams_bidi, 1 << 20);
-        assert_eq!(tp.initial_max_streams_uni, 1 << 20);
+        assert_eq!(tp.initial_max_streams_bidi, stream_max);
+        assert_eq!(tp.initial_max_streams_uni, stream_max);
 
         let mut over = Vec::new();
         put_int(&mut over, id::INITIAL_MAX_STREAMS_BIDI, (1u64 << 60) + 1);

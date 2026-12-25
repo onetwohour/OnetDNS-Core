@@ -43,25 +43,76 @@ fn sent_frames(conn: &Connection) -> Vec<&Frame> {
 }
 
 #[test]
-fn max_stream_data_state_is_connection_bounded() {
+/// What each stream the peer opens makes the connection keep is at least
+/// [`Connection::PEER_STREAM_BYTES`].
+fn a_peer_stream_keeps_at_least_its_stream_bytes() {
     let mut conn = Connection::new_server(
         server_cfg(vec![b"doq".to_vec()]),
         b"SERVERID".to_vec(),
         TransportParams::server_defaults(),
     );
-    for number in 0..MAX_STREAMS_HARD as u64 {
-        let id = (number << 2) | 1;
-        conn.opened_send_ranges.insert(id);
-        conn.on_max_stream_data(id, 1).unwrap();
+    let before = conn.retained_payload_bytes();
+    // Fills a map to its capacity, so no slack hides an overcount.
+    let streams = 56;
+    for number in 0..streams {
+        conn.on_stream(number << 2, 0, false, b"\x00".to_vec())
+            .unwrap();
     }
-    let next = (MAX_STREAMS_HARD as u64) << 2 | 1;
-    conn.opened_send_ranges.insert(next);
-
-    assert_eq!(
-        conn.on_max_stream_data(next, 1),
-        Err(QuicError::StreamLimit)
+    let kept = conn.retained_payload_bytes() - before;
+    assert!(
+        kept >= streams as usize * Connection::PEER_STREAM_BYTES,
+        "스트림 하나가 쥐는 양을 실제보다 많게 셌습니다: 스트림 {streams}개가 {kept} 바이트"
     );
-    assert_eq!(conn.peer_stream_max.len(), MAX_STREAMS_HARD);
+}
+
+#[test]
+/// The peer may open `more` streams past those it has opened, and one once all are done. The
+/// limit goes up only once the peer has used half of what it may have, never goes down, and stops
+/// at what RFC 9000 allows.
+fn peer_stream_credit_follows_the_room_it_is_given() {
+    // (opened, done, limit, more, limit after)
+    let cases = [
+        (0, 0, 10, 20, 20),
+        (0, 0, 10, 19, 10),
+        (6, 0, 10, 8, 14),
+        (6, 6, 10, 4, 10),
+        (10, 10, 10, 0, 11),
+        (10, 9, 10, 0, 10),
+        (3, 3, 10, 0, 10),
+        (0, 0, 10, u64::MAX, MAX_STREAMS_LIMIT),
+    ];
+    for (opened, done, limit, more, after) in cases {
+        let mut conn = keyed_server();
+        conn.peer_opened_bidi = opened;
+        conn.peer_retired_bidi = done;
+        conn.local_max_streams_bidi = limit;
+        conn.allow_peer_streams(more);
+        let queued: Vec<_> = conn
+            .out_limits
+            .iter()
+            .filter(|frame| matches!(frame, Frame::MaxStreams { .. }))
+            .cloned()
+            .collect();
+        let raised = (after > limit).then_some(Frame::MaxStreams {
+            uni: false,
+            max: after,
+        });
+        assert_eq!(
+            (conn.local_max_streams_bidi, queued),
+            (after, raised.into_iter().collect()),
+            "{opened}개를 열고 {done}개를 마친 상대의 한도 {limit}에 {more}개를 더 허락한 결과가 \
+             틀렸습니다"
+        );
+    }
+
+    let mut closed = keyed_server();
+    let limit = closed.local_max_streams_bidi;
+    closed.close(0, "");
+    closed.allow_peer_streams(limit);
+    assert_eq!(
+        closed.local_max_streams_bidi, limit,
+        "닫힌 연결이 스트림을 더 허락했습니다"
+    );
 }
 
 #[test]
@@ -296,12 +347,14 @@ fn loopback_doq_query_response() {
 
 #[test]
 /// The flow control credit a finished request frees goes in the packet that acknowledges the
-/// request, and the stream it held goes with the response.
+/// request. With no room for more streams, the stream it held goes back with the response.
 fn request_credit_is_never_sent_alone() {
+    let mut server_tp = TransportParams::server_defaults();
+    server_tp.initial_max_streams_bidi = 1;
     let mut server = Connection::new_server(
         server_cfg(vec![b"doq".to_vec()]),
         b"SERVERID".to_vec(),
-        TransportParams::server_defaults(),
+        server_tp,
     );
     let mut client = Connection::new_client(
         client_cfg(vec![b"doq".to_vec()]),
@@ -320,6 +373,7 @@ fn request_credit_is_never_sent_alone() {
         server.recv_datagram(&datagram).unwrap();
     }
     assert_eq!(server.take_stream_requests(), vec![(0, b"query".to_vec())]);
+    server.allow_peer_streams(0);
     let acknowledgment: Vec<_> = std::iter::from_fn(|| server.next_datagram()).collect();
     assert_eq!(
         acknowledgment.len(),
@@ -335,7 +389,9 @@ fn request_credit_is_never_sent_alone() {
         "답하기 전에 스트림을 돌려주었다"
     );
     server.send_dns_message(0, b"response").unwrap();
-    assert_eq!(std::iter::from_fn(|| server.next_datagram()).count(), 1);
+    server.allow_peer_streams(0);
+    let response: Vec<_> = std::iter::from_fn(|| server.next_datagram()).collect();
+    assert_eq!(response.len(), 1);
     assert!(
         sent(&server, |frame| matches!(
             frame,
@@ -343,6 +399,9 @@ fn request_credit_is_never_sent_alone() {
         )),
         "응답과 함께 스트림을 돌려주지 않았다"
     );
+    for datagram in acknowledgment.iter().chain(&response) {
+        client.recv_datagram(datagram).unwrap();
+    }
     pump(&mut client, &mut server);
 
     client.send_dns_message(4, b"query").unwrap();
@@ -351,6 +410,7 @@ fn request_credit_is_never_sent_alone() {
     }
     assert_eq!(server.take_stream_requests(), vec![(4, b"query".to_vec())]);
     server.send_dns_message(4, b"response").unwrap();
+    server.allow_peer_streams(0);
     assert_eq!(
         std::iter::from_fn(|| server.next_datagram()).count(),
         1,
@@ -383,6 +443,7 @@ fn completed_stream_replenishes_stream_and_connection_credit() {
         let requests = server.take_stream_requests();
         assert_eq!(requests, vec![(stream_id, query.to_vec())]);
         server.send_dns_message(stream_id, b"response").unwrap();
+        server.allow_peer_streams(0);
         pump(&mut client, &mut server);
         assert_eq!(
             client.take_stream_requests(),
@@ -396,8 +457,8 @@ fn completed_stream_replenishes_stream_and_connection_credit() {
 }
 
 #[test]
-/// A request holds its stream until its answer is queued or its stream reset, so the stream limit
-/// bounds the requests waiting for answers, not only those still arriving.
+/// With no room for more streams, the peer gets one back only once its requests are answered or
+/// reset: a request waiting for its answer still holds its stream.
 fn a_stream_returns_to_the_peer_only_with_its_answer() {
     let mut server_tp = TransportParams::server_defaults();
     server_tp.initial_max_streams_bidi = 1;
@@ -419,6 +480,7 @@ fn a_stream_returns_to_the_peer_only_with_its_answer() {
     pump(&mut client, &mut server);
     assert_eq!(server.take_stream_requests(), vec![(0, b"first".to_vec())]);
     client.send_dns_message(4, b"second").unwrap();
+    server.allow_peer_streams(0);
     pump(&mut client, &mut server);
     assert!(
         server.take_stream_requests().is_empty(),
@@ -426,15 +488,18 @@ fn a_stream_returns_to_the_peer_only_with_its_answer() {
     );
 
     server.send_dns_message(0, b"answer").unwrap();
+    server.allow_peer_streams(0);
     pump(&mut client, &mut server);
     assert_eq!(server.take_stream_requests(), vec![(4, b"second".to_vec())]);
     client.send_dns_message(8, b"third").unwrap();
+    server.allow_peer_streams(0);
     pump(&mut client, &mut server);
     assert!(server.take_stream_requests().is_empty());
 
     server
         .reset_stream(4, crate::doq::UNSPECIFIED_ERROR)
         .unwrap();
+    server.allow_peer_streams(0);
     pump(&mut client, &mut server);
     assert_eq!(server.take_stream_requests(), vec![(8, b"third".to_vec())]);
     assert_eq!(
@@ -444,23 +509,22 @@ fn a_stream_returns_to_the_peer_only_with_its_answer() {
 }
 
 #[test]
-/// The stream returned with the answer; STOP_SENDING arriving after it ends nothing more.
+/// The stream is done with the answer; STOP_SENDING arriving after it does not count it again.
 fn stop_sending_after_the_answer_returns_no_second_stream() {
     let mut conn = Connection::new_server(
         server_cfg(vec![b"doq".to_vec()]),
         b"SERVERID".to_vec(),
         TransportParams::server_defaults(),
     );
-    let initial_streams = conn.local_max_streams_bidi;
     conn.on_stream(0, 0, true, b"\x00\x05query".to_vec())
         .unwrap();
     assert_eq!(conn.take_stream_requests(), vec![(0, b"query".to_vec())]);
-    assert_eq!(conn.local_max_streams_bidi, initial_streams);
+    assert_eq!(conn.peer_retired_bidi, 0);
 
     conn.send_dns_message(0, b"answer").unwrap();
-    assert_eq!(conn.local_max_streams_bidi, initial_streams + 1);
+    assert_eq!(conn.peer_retired_bidi, 1);
     conn.on_stop_sending(0, 0x3).unwrap();
-    assert_eq!(conn.local_max_streams_bidi, initial_streams + 1);
+    assert_eq!(conn.peer_retired_bidi, 1);
 }
 
 #[test]
@@ -718,7 +782,7 @@ fn a_stream_reset_before_it_is_taken_is_not_handed_on() {
 
 #[test]
 /// A request reset before its end never gets an answer, so this side resets its part too, once,
-/// and the stream returns to the peer whether or not STOP_SENDING follows.
+/// and the stream is done, once, whether or not STOP_SENDING follows.
 fn reset_stream_releases_credit_once_and_reports_cancellation() {
     let mut conn = Connection::new_server(
         server_cfg(vec![b"doq".to_vec()]),
@@ -726,7 +790,6 @@ fn reset_stream_releases_credit_once_and_reports_cancellation() {
         TransportParams::server_defaults(),
     );
     let initial_data = conn.local_max_data;
-    let initial_streams = conn.local_max_streams_bidi;
     let resets_sent = |conn: &Connection| {
         conn.out_frames_app
             .iter()
@@ -749,14 +812,14 @@ fn reset_stream_releases_credit_once_and_reports_cancellation() {
     assert_eq!(conn.take_resets(), vec![(0, 0x10)]);
     assert_eq!(conn.recv_buffered, 0);
     assert_eq!(conn.local_max_data, initial_data + 12);
-    assert_eq!(conn.local_max_streams_bidi, initial_streams + 1);
+    assert_eq!(conn.peer_retired_bidi, 1);
     assert_eq!(resets_sent(&conn), 1);
 
     conn.on_reset_stream(0, 0x10, 12).unwrap();
     conn.on_stop_sending(0, 0x10).unwrap();
     assert!(conn.take_resets().is_empty());
     assert_eq!(conn.local_max_data, initial_data + 12);
-    assert_eq!(conn.local_max_streams_bidi, initial_streams + 1);
+    assert_eq!(conn.peer_retired_bidi, 1);
     assert_eq!(resets_sent(&conn), 1);
     assert!(conn.on_stream(0, 0, true, b"duplicate".to_vec()).is_ok());
     assert!(conn.take_stream_requests().is_empty());
@@ -972,11 +1035,12 @@ fn flow_control_updates_are_retransmittable() {
 }
 
 #[test]
-/// Each cancelled request returns its stream, so an acknowledging peer can keep opening and
-/// cancelling streams. What the closed streams leave behind must not grow with the cycles.
+/// With no room for more streams, a peer can still keep opening and cancelling them one at a time,
+/// past those it was first allowed. What the closed streams leave behind must not grow with the
+/// cycles.
 fn reset_cycles_leave_no_per_stream_state() {
     let (mut client, mut server) = established_doq_pair();
-    let cycles = MAX_STREAMS_HARD as u64 * 4;
+    let cycles = 2 * TransportParams::server_defaults().initial_max_streams_bidi;
     for number in 0..cycles {
         let id = number << 2;
         client.send_stream(id, b"\x00\x40partial", false).unwrap();
@@ -986,6 +1050,8 @@ fn reset_cycles_leave_no_per_stream_state() {
         pump(&mut client, &mut server);
         assert_eq!(server.take_resets(), vec![(id, 0x10)]);
         assert_eq!(client.take_resets(), vec![(id, 0x10)]);
+        server.allow_peer_streams(0);
+        pump(&mut client, &mut server);
     }
     assert!(server.streams.is_empty(), "끊은 스트림의 상태가 남았습니다");
     assert!(server.local_stream_max.is_empty());
@@ -1001,9 +1067,9 @@ fn reset_cycles_leave_no_per_stream_state() {
 }
 
 #[test]
-/// RFC 9000 holds the peer to the stream limit this side has sent. Credit for closed streams
-/// still queued behind a full window does not count yet; otherwise a peer that never
-/// acknowledges could open and close streams without end, each leaving a frame queued.
+/// RFC 9000 holds the peer to the stream limit this side has sent. A raise still queued behind a
+/// full window does not count yet; otherwise a peer that never acknowledges could open and close
+/// streams without end, each leaving a frame queued.
 fn peer_streams_are_held_to_the_limit_actually_sent() {
     let (mut client, mut server) = established_doq_pair();
     let limit = TransportParams::server_defaults().initial_max_streams_bidi;
@@ -1025,6 +1091,7 @@ fn peer_streams_are_held_to_the_limit_actually_sent() {
             );
             server.recv_datagram(&forge_packet(client, APP, &payload))?;
             server.take_resets();
+            server.allow_peer_streams(limit);
         }
         Ok(())
     };

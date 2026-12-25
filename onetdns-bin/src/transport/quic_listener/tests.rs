@@ -833,8 +833,10 @@ fn a_full_budget_spares_a_connection_within_its_share() {
 }
 
 #[test]
+/// What a connection opens with is its state and room for one stream.
 fn a_connection_opens_only_when_the_budget_covers_what_it_opens_with() {
-    for (limit, opens) in [(OPENING - 1, false), (OPENING, true)] {
+    let least = OPENING + ConnEntry::<Connection>::STREAM;
+    for (limit, opens) in [(least - 1, false), (least, true)] {
         let budget = Arc::new(Budget::new(limit));
         let mut listener = listener_with(Probe::default(), ConnTable::new());
         listener.control = QuicRunControl::new(
@@ -846,10 +848,69 @@ fn a_connection_opens_only_when_the_budget_covers_what_it_opens_with() {
         assert_eq!(
             listener.open(SERVER_KEY, b"ORIGINAL".to_vec(), peer, Instant::now()),
             opens,
-            "{limit} 바이트 예산에서 {OPENING} 바이트로 여는 연결을 잘못 다뤘습니다"
+            "{limit} 바이트 예산에서 {least} 바이트로 여는 연결을 잘못 다뤘습니다"
         );
         assert_eq!(budget.used(), if opens { OPENING } else { 0 });
     }
+}
+
+#[test]
+/// A connection is first allowed as many streams as its lease has room for once it holds what it
+/// opens with.
+fn a_connection_is_first_allowed_the_streams_its_lease_has_room_for() {
+    let client_socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
+    let wait = RecvWait::new(Duration::from_millis(50));
+    wait.install(&client_socket).unwrap();
+    let mut listener = listener_with(Probe::default(), ConnTable::new());
+    let room = listener.control.memory_budget().limit() - OPENING;
+    let mut client = client_connection(b"doq");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !client.is_handshake_complete() && Instant::now() < deadline {
+        exchange_once(&mut client, &mut listener, &client_socket, &wait);
+    }
+    assert_eq!(
+        client
+            .peer_transport_params()
+            .map(|params| params.initial_max_streams_bidi),
+        Some((room / ConnEntry::<Connection>::STREAM) as u64),
+        "처음 허락한 스트림 수가 임대에 남은 자리와 다릅니다"
+    );
+}
+
+#[test]
+/// The streams a connection is allowed follow its lease, so a peer can have more queries waiting
+/// for answers than it was first allowed.
+fn a_peer_with_room_gets_more_streams_than_it_was_first_allowed() {
+    let (mut client, server) = handshaked_pair(b"doq");
+    let client_socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
+    let wait = RecvWait::new(Duration::from_millis(50));
+    wait.install(&client_socket).unwrap();
+    let peer = client_socket.local_addr().unwrap();
+    let budget = crate::transport::quic_memory::budget();
+    let mut listener = listener_with(Probe::default(), conn_table(server, peer, budget, 0));
+    let first = TransportParams::server_defaults().initial_max_streams_bidi;
+    let query = Message::query(0, Name::from_str("streams.test").unwrap(), RecordType::A)
+        .try_encode()
+        .unwrap();
+    for index in 0..2 * first {
+        client.send_dns_message(index * 4, &query).unwrap();
+    }
+
+    let mut waiting = 0;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while waiting < 2 * first && Instant::now() < deadline {
+        exchange_once(&mut client, &mut listener, &client_socket, &wait);
+        let ConnState::Open(conn) = &mut listener.table.conns.get_mut(&SERVER_KEY).unwrap().state
+        else {
+            panic!("연결이 닫혔습니다");
+        };
+        waiting += conn.take_stream_requests().len() as u64;
+    }
+    assert_eq!(
+        waiting,
+        2 * first,
+        "처음 허락한 수보다 많은 질의가 답을 기다리지 못했습니다"
+    );
 }
 
 /// On loopback anything sent arrives at once.
@@ -971,8 +1032,8 @@ fn idle_sweep_drops_stale_connections_with_all_their_state() {
 }
 
 #[test]
-/// A peer that opens every stream it may, leaves each request unfinished and goes quiet loses
-/// the connection at the idle deadline, with every share it held.
+/// A peer that opens the streams it was first allowed, leaves each request unfinished and goes
+/// quiet loses the connection at the idle deadline, with every share it held.
 fn quiet_peer_with_unfinished_streams_is_dropped_at_the_idle_deadline() {
     let (mut client, server) = handshaked_pair(b"doq");
     let client_socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();

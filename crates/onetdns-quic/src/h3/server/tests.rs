@@ -99,6 +99,39 @@ fn retained_memory_counts_a_request_until_it_is_reset_or_taken() {
 }
 
 #[test]
+/// What each request stream makes HTTP/3 keep, beyond what its QUIC stream does, is at least what
+/// [`H3Connection::PEER_STREAM_BYTES`] adds to [`Connection::PEER_STREAM_BYTES`].
+fn a_request_stream_keeps_at_least_its_stream_bytes() {
+    let (mut client, mut server) = h3_pair();
+    pump_h3(&mut client, &mut server);
+    let http3 = |server: &H3Connection| {
+        server.retained_payload_bytes() - server.conn.retained_payload_bytes()
+    };
+    let before = http3(&server);
+    // Fills a map to its capacity, so no slack hides an overcount.
+    let streams = 56;
+    for number in 0..streams {
+        client
+            .conn_mut()
+            .send_stream(number << 2, b"\x00", false)
+            .unwrap();
+    }
+    pump_h3(&mut client, &mut server);
+    assert_eq!(
+        server.requests.len(),
+        streams as usize,
+        "대조군이 무효입니다. 끝나지 않은 요청마다 항목이 생기지 않았습니다"
+    );
+    let kept = http3(&server) - before;
+    let counted = H3Connection::PEER_STREAM_BYTES - Connection::PEER_STREAM_BYTES;
+    assert!(
+        kept >= streams as usize * counted,
+        "요청 스트림 하나가 HTTP/3 에 쥐는 양을 실제보다 많게 셌습니다: 스트림 {streams}개가 \
+         {kept} 바이트"
+    );
+}
+
+#[test]
 /// RFC 9114 makes bad frame order an H3_FRAME_UNEXPECTED connection error, not a 400.
 fn request_frame_order_violation_closes_the_connection() {
     let (mut client, mut server) = h3_pair();

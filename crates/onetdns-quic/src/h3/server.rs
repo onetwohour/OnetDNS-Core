@@ -14,7 +14,7 @@ use super::{
     close_on_stream_error, fits_connection_buffer, hash_map_retained_bytes, H3Error,
     H3_REQUEST_CANCELLED, H3_REQUEST_REJECTED, MAX_H3_STREAM_BUFFER,
 };
-use crate::conn::{ClosePeriod, Connection, QuicError, Role};
+use crate::conn::{hash_map_entry_bytes, ClosePeriod, Connection, QuicError, Role};
 use crate::{qpack, varint};
 
 pub struct H3Connection {
@@ -40,6 +40,11 @@ fn request_held(request: &H3DnsRequest) -> usize {
 }
 
 impl H3Connection {
+    /// What a request stream makes the connection keep at the least: the QUIC stream's state and
+    /// the request's entry while it arrives.
+    pub const PEER_STREAM_BYTES: usize =
+        Connection::PEER_STREAM_BYTES + hash_map_entry_bytes::<u64, Vec<u8>>();
+
     pub fn new(mut conn: Connection) -> Self {
         conn.read_streams_as_they_arrive();
         H3Connection {

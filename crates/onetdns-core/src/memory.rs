@@ -212,6 +212,14 @@ impl Share {
         true
     }
 
+    /// What [`Share::resize`] lets this share grow by now: the room left in the budget, or what is
+    /// left of its part, whichever is more.
+    pub fn room(&self) -> usize {
+        let budget = &self.budget;
+        let left = budget.limit.saturating_sub(budget.used());
+        left.max(budget.part().saturating_sub(self.held()))
+    }
+
     /// False while the budget is overspent and this share keeps more than its part; its owner then
     /// lets it go. Shares within their part fit the limit together, so they never have to.
     pub fn fits(&self) -> bool {
@@ -598,6 +606,27 @@ mod tests {
             0,
             "drop 한 몫이 쥔 것을 모두 돌려주지 않았다"
         );
+    }
+
+    #[test]
+    /// The room is the budget's while it has some, then what is left of the share's part, and none
+    /// for a share above its part of a spent budget.
+    fn a_share_grows_by_its_room_and_no_more() {
+        let budget = Arc::new(Budget::new(1000));
+        let first = Share::new(budget.clone());
+        let second = Share::new(budget.clone());
+        for (share, room) in [(&first, 1000), (&second, 500), (&first, 0)] {
+            let held = share.held();
+            assert_eq!(share.room(), room);
+            assert!(
+                !share.resize(held, held + room + 1),
+                "남은 자리보다 더 자랐습니다"
+            );
+            assert!(
+                share.resize(held, held + room),
+                "남은 자리만큼 자라지 못했습니다"
+            );
+        }
     }
 
     #[test]

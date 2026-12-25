@@ -3,13 +3,13 @@
 use std::collections::HashMap;
 
 use super::error::QuicError;
-use super::limits::{
-    MAX_CONNECTION_REASSEMBLY, MAX_FLOW_CONTROL, MAX_STREAMS_HARD, MAX_STREAM_REASSEMBLY,
-};
+use super::limits::{MAX_CONNECTION_REASSEMBLY, MAX_FLOW_CONTROL, MAX_STREAM_REASSEMBLY};
+use super::memory::hash_map_entry_bytes;
 use super::pending::PendingStreamSend;
 use super::reassembly::Reasm;
 use super::{Connection, Role};
 use crate::frame::{self, Frame};
+use crate::params::MAX_STREAMS_LIMIT;
 use crate::varint;
 
 #[derive(Default)]
@@ -45,12 +45,15 @@ impl Connection {
     ///
     /// StreamLimit when the peer opened more streams than allowed; StreamState for a send-only
     /// stream of this side or one of this side's streams not yet opened.
-    pub(super) fn recv_stream_properties(&self, id: u64) -> Result<(bool, bool, u64), QuicError> {
+    pub(super) fn recv_stream_properties(
+        &mut self,
+        id: u64,
+    ) -> Result<(bool, bool, u64), QuicError> {
         let initiated_by_peer = !self.initiated_locally(id);
         let unidirectional = id & 0x02 != 0;
 
         if initiated_by_peer {
-            self.check_peer_stream_limit(id)?;
+            self.open_peer_stream(id)?;
         } else if unidirectional || !self.opened_send_ranges.contains(id) {
             return Err(QuicError::StreamState);
         }
@@ -72,14 +75,20 @@ impl Connection {
         Ok((initiated_by_peer, unidirectional, stream_limit))
     }
 
-    fn check_peer_stream_limit(&self, id: u64) -> Result<(), QuicError> {
-        let advertised = if id & 0x02 != 0 {
+    /// Opens the peer's stream `id` and, as RFC 9000 has it, every stream of its kind below it.
+    /// StreamLimit above the limit this side has sent.
+    fn open_peer_stream(&mut self, id: u64) -> Result<(), QuicError> {
+        let unidirectional = id & 0x02 != 0;
+        let advertised = if unidirectional {
             self.sent_max_streams_uni
         } else {
             self.sent_max_streams_bidi
         };
         if id >> 2 >= advertised {
             return Err(QuicError::StreamLimit);
+        }
+        if !unidirectional {
+            self.peer_opened_bidi = self.peer_opened_bidi.max((id >> 2) + 1);
         }
         Ok(())
     }
@@ -119,9 +128,6 @@ impl Connection {
         let (_, _, stream_limit) = self.recv_stream_properties(id)?;
         if final_size > stream_limit {
             return Err(QuicError::FlowControl);
-        }
-        if self.reset_streams.len() >= MAX_STREAMS_HARD {
-            return Err(QuicError::StreamLimit);
         }
 
         let (previous_highest, app_consumed) = self.streams.get(&id).map_or((0, 0), |stream| {
@@ -221,30 +227,50 @@ impl Connection {
         self.sealed_send_ranges.contains(id) || self.stopped_send_ranges.contains(id)
     }
 
-    /// Lets the peer open another stream in place of one it opened that is done both ways. A
-    /// bidirectional stream stays counted until this side has queued its answer or reset it, so
-    /// the stream limit bounds the requests waiting for answers, not only those still arriving.
-    /// Called once as each part ends; the later call frees the stream.
+    /// Counts a stream the peer opened as done once both its parts have ended. A bidirectional
+    /// stream stays open until this side has queued its answer or reset it, so a request waiting
+    /// for its answer still counts. A unidirectional one has no part this side sends, and the peer
+    /// may open another in its place. Called once as each part ends; the later call retires it.
     fn retire_peer_stream(&mut self, id: u64) {
         if self.initiated_locally(id) {
             return;
         }
-        // A peer's unidirectional stream has no part this side sends.
         let unidirectional = id & 0x02 != 0;
         if !(self.recv_stream_closed(id) && (unidirectional || self.send_part_ended(id))) {
             return;
         }
-        let max = if unidirectional {
-            &mut self.local_max_streams_uni
-        } else {
-            &mut self.local_max_streams_bidi
-        };
-        *max = max.saturating_add(1).min(MAX_FLOW_CONTROL);
-        let max = *max;
-        self.queue_superseding(Frame::MaxStreams {
-            uni: unidirectional,
-            max,
-        });
+        if !unidirectional {
+            self.peer_retired_bidi += 1;
+            return;
+        }
+        self.local_max_streams_uni = (self.local_max_streams_uni + 1).min(MAX_STREAMS_LIMIT);
+        let max = self.local_max_streams_uni;
+        self.queue_superseding(Frame::MaxStreams { uni: true, max });
+    }
+
+    /// What a stream the peer opens makes the connection keep at the least: its receive state and
+    /// its flow control limit, as [`Connection::retained_payload_bytes`] counts them.
+    pub const PEER_STREAM_BYTES: usize =
+        hash_map_entry_bytes::<u64, StreamRecv>() + hash_map_entry_bytes::<u64, u64>();
+
+    /// Lets the peer open `more` bidirectional streams beyond those it has opened, and one once all
+    /// those are done, so a peer with nothing in flight never waits for credit. The limit never
+    /// goes down, and is raised once the peer has used half of what it may have, so a raise rarely
+    /// needs a packet of its own.
+    pub fn allow_peer_streams(&mut self, more: u64) {
+        if self.closed {
+            return;
+        }
+        let opened = self.peer_opened_bidi;
+        let max = opened
+            .saturating_add(more)
+            .max(self.peer_retired_bidi + 1)
+            .min(MAX_STREAMS_LIMIT);
+        let unused = self.local_max_streams_bidi.saturating_sub(opened);
+        if max > self.local_max_streams_bidi && unused <= (max - opened) / 2 {
+            self.local_max_streams_bidi = max;
+            self.queue_superseding(Frame::MaxStreams { uni: false, max });
+        }
     }
 
     /// Whether STOP_SENDING or MAX_STREAM_DATA, which refer to this side's sending part, may arrive
@@ -253,7 +279,7 @@ impl Connection {
     ///
     /// StreamState for a stream this side only receives on, or one of this side's streams not yet
     /// opened; StreamLimit for a peer stream above the limit.
-    fn check_send_stream_frame(&self, id: u64) -> Result<(), QuicError> {
+    fn check_send_stream_frame(&mut self, id: u64) -> Result<(), QuicError> {
         if self.initiated_locally(id) {
             if self.opened_send_ranges.contains(id) {
                 return Ok(());
@@ -263,7 +289,7 @@ impl Connection {
         if id & 0x02 != 0 {
             return Err(QuicError::StreamState);
         }
-        self.check_peer_stream_limit(id)
+        self.open_peer_stream(id)
     }
 
     /// A raised limit gives a stream waiting on it its turn again.
@@ -274,10 +300,6 @@ impl Connection {
             || max <= self.stream_send_limit(id)
         {
             return Ok(());
-        }
-        if !self.peer_stream_max.contains_key(&id) && self.peer_stream_max.len() >= MAX_STREAMS_HARD
-        {
-            return Err(QuicError::StreamLimit);
         }
         self.peer_stream_max.insert(id, max);
         self.pending_stream_sends.credit_raised(id);
@@ -303,9 +325,6 @@ impl Connection {
             .ok_or(QuicError::FlowControl)?;
         if end > stream_limit {
             return Err(QuicError::FlowControl);
-        }
-        if !self.streams.contains_key(&id) && self.streams.len() >= MAX_STREAMS_HARD {
-            return Err(QuicError::StreamLimit);
         }
 
         let whole = self.whole_streams;

@@ -158,6 +158,9 @@ pub(crate) fn quic_upstream(
         let mut held: Vec<(SocketAddr, u64, Message)> = Vec::new();
         let mut queries = 0;
         let mut buf = [0u8; onetdns_quic::MAX_RECV_UDP_PAYLOAD as usize];
+        // Like a server with room to spare: a peer may always open as many more streams as it was
+        // first allowed.
+        let window = TransportParams::server_defaults().initial_max_streams_bidi;
         loop {
             // An ICMP error from a client gone away fails one receive; the next one works.
             let Ok((n, peer)) = sock.recv_from(&mut buf) else {
@@ -215,6 +218,7 @@ pub(crate) fn quic_upstream(
                 false
             });
             for (peer, (_, server)) in &mut servers {
+                server.conn_mut().allow_peer_streams(window);
                 while let Some(datagram) = server.conn_mut().next_datagram() {
                     let _ = sock.send_to(&datagram, peer);
                 }
