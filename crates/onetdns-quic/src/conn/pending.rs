@@ -44,7 +44,7 @@ impl PendingStreamSend {
     }
 }
 
-/// One entry per stream with data to frame, and the order streams take turns in. A stream waiting
+/// One entry per stream with data to frame, and the order streams are framed in. A stream waiting
 /// for a limit leaves the turn queue until the peer raises that limit, so building a packet never
 /// looks at it.
 #[derive(Default)]
@@ -130,18 +130,18 @@ impl PendingSends {
     }
 
     /// A STREAM frame of the next `len` bytes, at most what remains, of the stream whose turn it
-    /// is. The stream goes last in turn while data remains. A frame taking all the data takes the
-    /// buffer itself.
+    /// is. The stream keeps the turn while data remains: a DNS message is of use only whole, so
+    /// taking turns would only make every answer arrive later, and a stream framed in part holds
+    /// its frames besides its data, which this keeps to one stream at a time. A frame taking all
+    /// the data takes the buffer itself.
     pub(super) fn take(&mut self, id: u64, len: usize) -> Option<Frame> {
         debug_assert_eq!(self.turns.front(), Some(&id));
         let pending = self.streams.get_mut(&id)?;
-        self.turns.pop_front();
         let offset = pending.next_offset();
         let len = len.min(pending.remaining());
         if len < pending.remaining() {
             let data = pending.data[pending.cursor..pending.cursor + len].to_vec();
             pending.cursor += len;
-            self.turns.push_back(id);
             return Some(Frame::Stream {
                 id,
                 offset,
@@ -149,6 +149,7 @@ impl PendingSends {
                 data,
             });
         }
+        self.turns.pop_front();
         let pending = self.streams.remove(&id)?;
         self.heap -= pending.data.capacity();
         let data = if pending.cursor == 0 {

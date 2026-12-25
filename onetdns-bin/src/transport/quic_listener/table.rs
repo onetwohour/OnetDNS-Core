@@ -5,9 +5,10 @@ use std::net::{SocketAddr, UdpSocket};
 use std::sync::Arc;
 use std::time::Instant;
 
-use onetdns_core::memory::map_entry_bytes;
+use onetdns_core::memory::{map_entry_bytes, queue_entry_bytes};
 use onetdns_core::shrink_if_sparse;
 use onetdns_core::workers::{waiting_bytes, Flow};
+use onetdns_proto::wire::MAX_DNS_WIRE_LEN;
 use onetdns_quic::ClosePeriod;
 
 use super::{
@@ -40,6 +41,33 @@ pub(super) struct ConnEntry<C> {
     /// This connection's share of the global QUIC memory budget, which its queries in flight and
     /// their answers hold too.
     pub(super) memory: Arc<QuicMemoryLease>,
+    pub(super) largest: Largest,
+}
+
+/// The capacity of the largest query and answer a connection has had, 0 until it has had one.
+/// Until then, one is taken to hold as much as a DNS message can be.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Largest {
+    pub(super) query: usize,
+    pub(super) answer: usize,
+}
+
+impl Largest {
+    fn query_bytes(self) -> usize {
+        or_most(self.query)
+    }
+
+    fn answer_bytes(self) -> usize {
+        or_most(self.answer)
+    }
+}
+
+fn or_most(largest: usize) -> usize {
+    if largest == 0 {
+        MAX_DNS_WIRE_LEN
+    } else {
+        largest
+    }
 }
 
 fn flush<C: ServerConn>(
@@ -59,19 +87,23 @@ impl<C: ServerConn> ConnEntry<C> {
     pub(super) const KEPT: usize = map_entry_bytes::<(ConnKey, Self)>() + LEASE_BYTES;
     /// What a connection holds once made, before it keeps any buffer: its entry and its state.
     pub(super) const OPENING: usize = Self::KEPT + size_of::<C>();
-    /// What a stream of the peer's holds at the least: its state on the connection and its query's
-    /// place in the workers' queue.
-    pub(super) const STREAM: usize = C::PEER_STREAM_BYTES + waiting_bytes::<QueryJob>();
+    /// What a stream of the peer's holds besides its query and answer: its state on the connection
+    /// and their places in the workers' queues.
+    pub(super) const STREAM: usize =
+        C::PEER_STREAM_BYTES + waiting_bytes::<QueryJob>() + queue_entry_bytes::<QueryDone>();
 
-    /// The streams the lease has room for.
-    pub(super) fn streams_room(memory: &QuicMemoryLease) -> u64 {
-        (memory.room() / Self::STREAM) as u64
+    /// The streams the peer may have open at once in `room`, each holding [`Self::STREAM`], a query
+    /// and an answer as large as `largest` allows. Room for one answer more is kept: the answer
+    /// being framed holds the frames cut from it besides its data until its last frame is cut.
+    pub(super) fn streams_room(room: usize, largest: Largest) -> u64 {
+        let stream = Self::STREAM + largest.query_bytes() + largest.answer_bytes();
+        (room.saturating_sub(largest.answer_bytes()) / stream) as u64
     }
 
-    /// Lets the peer open as many more streams as the lease had room for at its last charge, sends
-    /// the output of an open connection with that credit in it, and charges its lease what it
-    /// holds, closing it with excessive load if that is more than its share of a full budget.
-    /// False when closed; the caller then retires it.
+    /// Lets the peer have as many streams open as the lease has room for with what the connection
+    /// holds now, sends the output of an open connection with that credit in it, and charges its
+    /// lease what it then holds, closing it with excessive load if that is more than its share of
+    /// a full budget. False when closed; the caller then retires it.
     pub(super) fn settle<S: QuicService<Conn = C>>(
         &mut self,
         socket: &UdpSocket,
@@ -80,7 +112,10 @@ impl<C: ServerConn> ConnEntry<C> {
         let ConnState::Open(conn) = &mut self.state else {
             return false;
         };
-        conn.allow_peer_streams(Self::streams_room(&self.memory));
+        let room = self
+            .memory
+            .room_with(Self::OPENING + conn.retained_payload_bytes());
+        conn.allow_peer_streams(Self::streams_room(room, self.largest));
         flush(&mut **conn, self.peer, socket, S::NAME, stage);
         if !self
             .memory
@@ -192,7 +227,10 @@ impl<S: QuicService> ConnTable<S> {
             }
             conn.set_now(now_ms);
             let sent = match d.wire {
-                Some(wire) => S::send_answer(conn, d.stream_id, wire, d.max_age),
+                Some(wire) => {
+                    entry.largest.answer = entry.largest.answer.max(wire.capacity());
+                    S::send_answer(conn, d.stream_id, wire, d.max_age)
+                }
                 None => S::cancel(conn, d.stream_id),
             };
             // The answer now counts in the connection's payload, which `settle` charges.

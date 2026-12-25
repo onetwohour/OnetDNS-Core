@@ -215,9 +215,16 @@ impl Share {
     /// What [`Share::resize`] lets this share grow by now: the room left in the budget, or what is
     /// left of its part, whichever is more.
     pub fn room(&self) -> usize {
+        self.room_with(0, 0)
+    }
+
+    /// What [`Share::room`] would be with `current` bytes of what this share keeps changed to
+    /// `target`.
+    pub fn room_with(&self, current: usize, target: usize) -> usize {
         let budget = &self.budget;
-        let left = budget.limit.saturating_sub(budget.used());
-        left.max(budget.part().saturating_sub(self.held()))
+        let changed = |bytes: usize| bytes.saturating_sub(current).saturating_add(target);
+        let left = budget.limit.saturating_sub(changed(budget.used()));
+        left.max(budget.part().saturating_sub(changed(self.held())))
     }
 
     /// False while the budget is overspent and this share keeps more than its part; its owner then
@@ -625,6 +632,31 @@ mod tests {
             assert!(
                 share.resize(held, held + room),
                 "남은 자리만큼 자라지 못했습니다"
+            );
+        }
+    }
+
+    #[test]
+    /// The room a share would have once part of what it keeps changed is the room it has after,
+    /// also when it shrinks while the budget is overspent and it keeps more than its part.
+    fn a_share_knows_its_room_before_it_resizes() {
+        let budget = Arc::new(Budget::new(1000));
+        let first = Share::new(budget.clone());
+        let second = Share::new(budget.clone());
+        assert!(first.resize(0, 100));
+        for (share, current, target) in [
+            (&first, 0, 800),
+            (&second, 0, 400),
+            (&first, 800, 450),
+            (&second, 400, 450),
+            (&first, 450, 300),
+        ] {
+            let room = share.room_with(current, target);
+            assert!(share.resize(current, target));
+            assert_eq!(
+                share.room(),
+                room,
+                "{current} 바이트를 {target} 바이트로 바꾼 뒤의 자리를 미리 틀리게 셌습니다"
             );
         }
     }

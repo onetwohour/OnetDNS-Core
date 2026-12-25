@@ -80,6 +80,12 @@ impl QuicMemoryLease {
         self.share.room()
     }
 
+    /// What [`Self::room`] would be with the connection charged `bytes`.
+    pub(crate) fn room_with(&self, bytes: usize) -> usize {
+        self.share
+            .room_with(self.connection.load(Ordering::Relaxed), bytes)
+    }
+
     /// Sets the connection's charge to `bytes`, what it holds now. False when the connection must
     /// close: with its queries it holds more than its share while the budget is full.
     pub(crate) fn refresh(&self, bytes: usize) -> bool {

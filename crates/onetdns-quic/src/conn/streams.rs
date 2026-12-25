@@ -253,18 +253,17 @@ impl Connection {
     pub const PEER_STREAM_BYTES: usize =
         hash_map_entry_bytes::<u64, StreamRecv>() + hash_map_entry_bytes::<u64, u64>();
 
-    /// Lets the peer open `more` bidirectional streams beyond those it has opened, and one once all
-    /// those are done, so a peer with nothing in flight never waits for credit. The limit never
+    /// Lets the peer have `open` bidirectional streams that are not done at once. The limit never
     /// goes down, and is raised once the peer has used half of what it may have, so a raise rarely
     /// needs a packet of its own.
-    pub fn allow_peer_streams(&mut self, more: u64) {
+    pub fn allow_peer_streams(&mut self, open: u64) {
         if self.closed {
             return;
         }
         let opened = self.peer_opened_bidi;
-        let max = opened
-            .saturating_add(more)
-            .max(self.peer_retired_bidi + 1)
+        let max = self
+            .peer_retired_bidi
+            .saturating_add(open)
             .min(MAX_STREAMS_LIMIT);
         let unused = self.local_max_streams_bidi.saturating_sub(opened);
         if max > self.local_max_streams_bidi && unused <= (max - opened) / 2 {
@@ -578,9 +577,9 @@ impl Connection {
         !self.initiated_locally(id) || id >> 2 < allowed
     }
 
-    /// Cuts STREAM frames from pending data into the room left in the packet, streams taking
-    /// turns. A stream short of credit waits out of turn until the peer raises its limit; without
-    /// connection credit, nothing more is cut.
+    /// Cuts STREAM frames from pending data into the room left in the packet, each stream's data
+    /// whole before the next's. A stream short of credit waits out of turn until the peer raises
+    /// its limit; without connection credit, nothing more is cut.
     pub(super) fn append_stream_frames(
         &mut self,
         payload: &mut Vec<u8>,

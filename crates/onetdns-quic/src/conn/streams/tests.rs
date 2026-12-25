@@ -66,27 +66,29 @@ fn a_peer_stream_keeps_at_least_its_stream_bytes() {
 }
 
 #[test]
-/// The peer may open `more` streams past those it has opened, and one once all are done. The
-/// limit goes up only once the peer has used half of what it may have, never goes down, and stops
-/// at what RFC 9000 allows.
+/// The peer may have `open` streams that are not done at once, none with no room. The limit goes
+/// up only once the peer has used half of what it may have, never goes down, and stops at what
+/// RFC 9000 allows.
 fn peer_stream_credit_follows_the_room_it_is_given() {
-    // (opened, done, limit, more, limit after)
+    // (opened, done, limit, open, limit after)
     let cases = [
         (0, 0, 10, 20, 20),
         (0, 0, 10, 19, 10),
-        (6, 0, 10, 8, 14),
+        (6, 2, 10, 12, 14),
+        (6, 2, 10, 8, 10),
         (6, 6, 10, 4, 10),
-        (10, 10, 10, 0, 11),
-        (10, 9, 10, 0, 10),
+        (10, 10, 10, 1, 11),
+        (10, 10, 10, 0, 10),
+        (10, 9, 10, 1, 10),
         (3, 3, 10, 0, 10),
         (0, 0, 10, u64::MAX, MAX_STREAMS_LIMIT),
     ];
-    for (opened, done, limit, more, after) in cases {
+    for (opened, done, limit, open, after) in cases {
         let mut conn = keyed_server();
         conn.peer_opened_bidi = opened;
         conn.peer_retired_bidi = done;
         conn.local_max_streams_bidi = limit;
-        conn.allow_peer_streams(more);
+        conn.allow_peer_streams(open);
         let queued: Vec<_> = conn
             .out_limits
             .iter()
@@ -100,8 +102,8 @@ fn peer_stream_credit_follows_the_room_it_is_given() {
         assert_eq!(
             (conn.local_max_streams_bidi, queued),
             (after, raised.into_iter().collect()),
-            "{opened}개를 열고 {done}개를 마친 상대의 한도 {limit}에 {more}개를 더 허락한 결과가 \
-             틀렸습니다"
+            "{opened}개를 열고 {done}개를 마친 상대의 한도 {limit}에서 한 번에 {open}개를 허락한 \
+             결과가 틀렸습니다"
         );
     }
 
@@ -169,8 +171,9 @@ fn local_stream_and_flow_limits_are_non_destructive_backpressure() {
 }
 
 #[test]
-/// Streams take turns, so connection credit that comes in small steps reaches each of them.
-fn pending_sends_resume_partially_without_starving_other_streams() {
+/// Connection credit that comes in small steps goes to one stream's data until it is whole, then
+/// to the next's: an answer is of use only whole.
+fn credit_in_small_steps_finishes_one_answer_before_the_next() {
     let mut conn = keyed_server();
     conn.peer_max_streams_bidi = 2;
     conn.peer_stream_max.insert(1, 16);
@@ -181,12 +184,14 @@ fn pending_sends_resume_partially_without_starving_other_streams() {
     conn.send_stream(5, b"uvwxyz", true).unwrap();
     conn.flush();
     assert_eq!(conn.send_total, 4);
+    assert_eq!(sent_stream_data(&conn, 1), b"abcd");
+    assert!(sent_stream_data(&conn, 5).is_empty());
 
     conn.peer_max_data = 8;
     conn.flush();
     assert_eq!(conn.send_total, 8);
-    assert_eq!(sent_stream_data(&conn, 1), b"abcd");
-    assert_eq!(sent_stream_data(&conn, 5), b"uvwx");
+    assert_eq!(sent_stream_data(&conn, 1), b"abcdef");
+    assert_eq!(sent_stream_data(&conn, 5), b"uv");
 
     conn.peer_max_data = 12;
     conn.flush();
@@ -347,7 +352,7 @@ fn loopback_doq_query_response() {
 
 #[test]
 /// The flow control credit a finished request frees goes in the packet that acknowledges the
-/// request. With no room for more streams, the stream it held goes back with the response.
+/// request. With room for one stream at a time, the stream it held goes back with the response.
 fn request_credit_is_never_sent_alone() {
     let mut server_tp = TransportParams::server_defaults();
     server_tp.initial_max_streams_bidi = 1;
@@ -373,7 +378,7 @@ fn request_credit_is_never_sent_alone() {
         server.recv_datagram(&datagram).unwrap();
     }
     assert_eq!(server.take_stream_requests(), vec![(0, b"query".to_vec())]);
-    server.allow_peer_streams(0);
+    server.allow_peer_streams(1);
     let acknowledgment: Vec<_> = std::iter::from_fn(|| server.next_datagram()).collect();
     assert_eq!(
         acknowledgment.len(),
@@ -389,7 +394,7 @@ fn request_credit_is_never_sent_alone() {
         "답하기 전에 스트림을 돌려주었다"
     );
     server.send_dns_message(0, b"response").unwrap();
-    server.allow_peer_streams(0);
+    server.allow_peer_streams(1);
     let response: Vec<_> = std::iter::from_fn(|| server.next_datagram()).collect();
     assert_eq!(response.len(), 1);
     assert!(
@@ -410,7 +415,7 @@ fn request_credit_is_never_sent_alone() {
     }
     assert_eq!(server.take_stream_requests(), vec![(4, b"query".to_vec())]);
     server.send_dns_message(4, b"response").unwrap();
-    server.allow_peer_streams(0);
+    server.allow_peer_streams(1);
     assert_eq!(
         std::iter::from_fn(|| server.next_datagram()).count(),
         1,
@@ -443,7 +448,7 @@ fn completed_stream_replenishes_stream_and_connection_credit() {
         let requests = server.take_stream_requests();
         assert_eq!(requests, vec![(stream_id, query.to_vec())]);
         server.send_dns_message(stream_id, b"response").unwrap();
-        server.allow_peer_streams(0);
+        server.allow_peer_streams(1);
         pump(&mut client, &mut server);
         assert_eq!(
             client.take_stream_requests(),
@@ -457,8 +462,8 @@ fn completed_stream_replenishes_stream_and_connection_credit() {
 }
 
 #[test]
-/// With no room for more streams, the peer gets one back only once its requests are answered or
-/// reset: a request waiting for its answer still holds its stream.
+/// With room for one stream at a time, the peer gets one back only once its requests are answered
+/// or reset: a request waiting for its answer still holds its stream.
 fn a_stream_returns_to_the_peer_only_with_its_answer() {
     let mut server_tp = TransportParams::server_defaults();
     server_tp.initial_max_streams_bidi = 1;
@@ -480,7 +485,7 @@ fn a_stream_returns_to_the_peer_only_with_its_answer() {
     pump(&mut client, &mut server);
     assert_eq!(server.take_stream_requests(), vec![(0, b"first".to_vec())]);
     client.send_dns_message(4, b"second").unwrap();
-    server.allow_peer_streams(0);
+    server.allow_peer_streams(1);
     pump(&mut client, &mut server);
     assert!(
         server.take_stream_requests().is_empty(),
@@ -488,18 +493,18 @@ fn a_stream_returns_to_the_peer_only_with_its_answer() {
     );
 
     server.send_dns_message(0, b"answer").unwrap();
-    server.allow_peer_streams(0);
+    server.allow_peer_streams(1);
     pump(&mut client, &mut server);
     assert_eq!(server.take_stream_requests(), vec![(4, b"second".to_vec())]);
     client.send_dns_message(8, b"third").unwrap();
-    server.allow_peer_streams(0);
+    server.allow_peer_streams(1);
     pump(&mut client, &mut server);
     assert!(server.take_stream_requests().is_empty());
 
     server
         .reset_stream(4, crate::doq::UNSPECIFIED_ERROR)
         .unwrap();
-    server.allow_peer_streams(0);
+    server.allow_peer_streams(1);
     pump(&mut client, &mut server);
     assert_eq!(server.take_stream_requests(), vec![(8, b"third".to_vec())]);
     assert_eq!(
@@ -1035,9 +1040,8 @@ fn flow_control_updates_are_retransmittable() {
 }
 
 #[test]
-/// With no room for more streams, a peer can still keep opening and cancelling them one at a time,
-/// past those it was first allowed. What the closed streams leave behind must not grow with the
-/// cycles.
+/// With room for one stream at a time, a peer can keep opening and cancelling them, past those it
+/// was first allowed. What the closed streams leave behind must not grow with the cycles.
 fn reset_cycles_leave_no_per_stream_state() {
     let (mut client, mut server) = established_doq_pair();
     let cycles = 2 * TransportParams::server_defaults().initial_max_streams_bidi;
@@ -1050,7 +1054,7 @@ fn reset_cycles_leave_no_per_stream_state() {
         pump(&mut client, &mut server);
         assert_eq!(server.take_resets(), vec![(id, 0x10)]);
         assert_eq!(client.take_resets(), vec![(id, 0x10)]);
-        server.allow_peer_streams(0);
+        server.allow_peer_streams(1);
         pump(&mut client, &mut server);
     }
     assert!(server.streams.is_empty(), "끊은 스트림의 상태가 남았습니다");

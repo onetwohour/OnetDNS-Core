@@ -47,7 +47,9 @@ fn check(pending: &PendingSends) {
 }
 
 #[test]
-fn streams_take_turns_and_a_whole_frame_takes_the_buffer() {
+/// A stream framed in part keeps its turn, so only one stream at a time holds frames besides its
+/// data, and each answer is whole as soon as it can be.
+fn a_stream_keeps_its_turn_until_framed_and_a_whole_frame_takes_the_buffer() {
     let mut pending = PendingSends::default();
     pending.add(0, 0, bytes(0, 10), true);
     let answer = bytes(0, 3);
@@ -64,6 +66,20 @@ fn streams_take_turns_and_a_whole_frame_takes_the_buffer() {
             data: bytes(0, 4),
         })
     );
+    assert_eq!(
+        pending.first_turn(),
+        Some(0),
+        "일부만 잘린 스트림이 차례를 넘겼습니다"
+    );
+    assert_eq!(
+        pending.take(0, 100),
+        Some(Frame::Stream {
+            id: 0,
+            offset: 4,
+            fin: true,
+            data: bytes(4, 6),
+        })
+    );
     assert_eq!(pending.first_turn(), Some(4));
     let Some(Frame::Stream { fin, data, .. }) = pending.take(4, 100) else {
         panic!("4번 스트림의 프레임이 나와야 한다");
@@ -73,16 +89,6 @@ fn streams_take_turns_and_a_whole_frame_takes_the_buffer() {
         data.as_ptr(),
         buffer,
         "한 프레임이 다 가져가면 버퍼를 옮긴다"
-    );
-    assert_eq!(pending.first_turn(), Some(0));
-    assert_eq!(
-        pending.take(0, 100),
-        Some(Frame::Stream {
-            id: 0,
-            offset: 4,
-            fin: true,
-            data: bytes(4, 6),
-        })
     );
     assert!(pending.is_empty());
     assert_eq!(pending.first_turn(), None);

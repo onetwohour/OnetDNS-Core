@@ -1,5 +1,6 @@
 use super::*;
 
+use onetdns_proto::wire::MAX_DNS_WIRE_LEN;
 use onetdns_proto::{Message, Name, RecordType};
 use onetdns_tls::ClientConfig;
 
@@ -172,6 +173,7 @@ fn conn_table<S: QuicService<Conn = Connection>>(
             inflight,
             flow: Flow::default(),
             memory: QuicMemoryLease::try_new(budget, OPENING).unwrap(),
+            largest: Largest::default(),
         },
     );
     table
@@ -369,6 +371,7 @@ fn waiting_queries_hold_their_connections_charge_until_answered() {
         inflight: &mut entry.inflight,
         flow: &mut entry.flow,
         lease: &entry.memory,
+        largest: &mut entry.largest,
         pool: &pool,
     };
     for stream_id in (0..512).map(|n| n * 4) {
@@ -428,6 +431,7 @@ fn a_query_past_its_share_of_a_full_budget_closes_the_connection() {
         inflight: &mut entry.inflight,
         flow: &mut entry.flow,
         lease: &entry.memory,
+        largest: &mut entry.largest,
         pool: &pool,
     };
     let job = query_job(&intake, 0);
@@ -833,7 +837,8 @@ fn a_full_budget_spares_a_connection_within_its_share() {
 }
 
 #[test]
-/// What a connection opens with is its state and room for one stream.
+/// What a connection opens with is its state and room for what a stream holds besides its query
+/// and answer.
 fn a_connection_opens_only_when_the_budget_covers_what_it_opens_with() {
     let least = OPENING + ConnEntry::<Connection>::STREAM;
     for (limit, opens) in [(least - 1, false), (least, true)] {
@@ -856,25 +861,36 @@ fn a_connection_opens_only_when_the_budget_covers_what_it_opens_with() {
 
 #[test]
 /// A connection is first allowed as many streams as its lease has room for once it holds what it
-/// opens with.
+/// opens with, each with a query and an answer as large as a DNS message can be and room for one
+/// answer more kept, and at least one.
 fn a_connection_is_first_allowed_the_streams_its_lease_has_room_for() {
-    let client_socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
-    let wait = RecvWait::new(Duration::from_millis(50));
-    wait.install(&client_socket).unwrap();
-    let mut listener = listener_with(Probe::default(), ConnTable::new());
-    let room = listener.control.memory_budget().limit() - OPENING;
-    let mut client = client_connection(b"doq");
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !client.is_handshake_complete() && Instant::now() < deadline {
-        exchange_once(&mut client, &mut listener, &client_socket, &wait);
+    let stream = ConnEntry::<Connection>::STREAM + 2 * MAX_DNS_WIRE_LEN;
+    let kept = MAX_DNS_WIRE_LEN;
+    for (room, first) in [(kept + stream - 1, 1), (kept + 3 * stream, 3)] {
+        let client_socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
+        let wait = RecvWait::new(Duration::from_millis(50));
+        wait.install(&client_socket).unwrap();
+        let mut listener = Listener {
+            control: QuicRunControl::new(
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(Budget::new(OPENING + room)),
+            ),
+            ..listener_with(Probe::default(), ConnTable::new())
+        };
+        let mut client = client_connection(b"doq");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !client.is_handshake_complete() && Instant::now() < deadline {
+            exchange_once(&mut client, &mut listener, &client_socket, &wait);
+        }
+        assert_eq!(
+            client
+                .peer_transport_params()
+                .map(|params| params.initial_max_streams_bidi),
+            Some(first),
+            "남은 자리 {room} 바이트에 처음 허락한 스트림 수가 틀렸습니다"
+        );
     }
-    assert_eq!(
-        client
-            .peer_transport_params()
-            .map(|params| params.initial_max_streams_bidi),
-        Some((room / ConnEntry::<Connection>::STREAM) as u64),
-        "처음 허락한 스트림 수가 임대에 남은 자리와 다릅니다"
-    );
 }
 
 #[test]
@@ -911,6 +927,156 @@ fn a_peer_with_room_gets_more_streams_than_it_was_first_allowed() {
         2 * first,
         "처음 허락한 수보다 많은 질의가 답을 기다리지 못했습니다"
     );
+}
+
+/// Answers every query with that many bytes, each once it can take the gate.
+struct Answers {
+    bytes: usize,
+    gate: Arc<std::sync::Mutex<()>>,
+}
+
+impl qworker::Resolve for Answers {
+    fn resolve(&self, _: &QueryJob) -> Option<qworker::ResolvedAnswer> {
+        drop(self.gate.lock());
+        Some(qworker::ResolvedAnswer {
+            wire: vec![0; self.bytes],
+            max_age: 0,
+        })
+    }
+
+    fn recursion_available(&self, _: u8) -> bool {
+        false
+    }
+}
+
+/// A DoQ client asking queries of a listener whose one worker answers with `answer` bytes.
+struct Busy {
+    client: Connection,
+    listener: Listener<Doq>,
+    socket: UdpSocket,
+    wait: RecvWait,
+    answer: usize,
+    asked: u64,
+    answered: u64,
+}
+
+impl Busy {
+    fn new(answer: usize, gate: Arc<std::sync::Mutex<()>>, budget: usize) -> Self {
+        let socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
+        let wait = RecvWait::new(Duration::from_millis(50));
+        wait.install(&socket).unwrap();
+        let answers = Answers {
+            bytes: answer,
+            gate,
+        };
+        let listener = Listener {
+            pool: WorkerPool::new(Arc::new(answers), 1, None).unwrap(),
+            control: QuicRunControl::new(
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(Budget::new(budget)),
+            ),
+            ..listener_with(Doq, ConnTable::new())
+        };
+        Self {
+            client: client_connection(b"doq"),
+            listener,
+            socket,
+            wait,
+            answer,
+            asked: 0,
+            answered: 0,
+        }
+    }
+
+    fn ask(&mut self, queries: u64) {
+        let query = Message::query(0, Name::from_str("busy.test").unwrap(), RecordType::A)
+            .try_encode()
+            .unwrap();
+        for _ in 0..queries {
+            self.client
+                .send_dns_message(self.asked * 4, &query)
+                .unwrap();
+            self.asked += 1;
+        }
+    }
+
+    /// Moves packets once. Fails if the server closed the connection or dropped an answer.
+    fn exchange(&mut self) {
+        exchange_once(
+            &mut self.client,
+            &mut self.listener,
+            &self.socket,
+            &self.wait,
+        );
+        self.listener.maintain(false, &mut VecDeque::new());
+        self.answered += self.client.take_stream_requests().len() as u64;
+        let answer = self.answer;
+        assert_eq!(
+            close_of(&self.client),
+            None,
+            "답이 {answer} 바이트일 때 바쁜 상대의 연결이 닫혔습니다"
+        );
+        assert!(
+            self.client.take_resets().is_empty(),
+            "답이 {answer} 바이트일 때 바쁜 상대의 답을 버렸습니다"
+        );
+    }
+
+    fn finish(&mut self) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while self.answered < self.asked && Instant::now() < deadline {
+            self.exchange();
+        }
+        assert_eq!(self.answered, self.asked, "답을 받지 못한 질의가 있습니다");
+    }
+}
+
+#[test]
+/// A peer that keeps busy every stream it is allowed waits for streams instead of running its
+/// connection past a full budget: with answers far larger than a stream's own state, many streams
+/// to the budget or so few that what is kept besides them is one answer, and with answers so small
+/// that a stream's own state is most of what it holds.
+fn a_busy_peer_waits_for_streams_instead_of_overrunning_the_budget() {
+    for (answer, budget, queries) in [
+        (60 << 10, 240 << 10, 16),
+        (32 << 10, 256 << 10, 32),
+        (8 << 10, 256 << 10, 128),
+        (100, 64 << 10, 512),
+    ] {
+        let mut busy = Busy::new(answer, Arc::default(), budget);
+        busy.ask(queries);
+        busy.finish();
+    }
+}
+
+#[test]
+/// A peer whose queries all wait on a slow upstream is held to the streams their places in the
+/// workers' queue leave room for, instead of being closed as the budget fills.
+fn a_peer_waiting_on_the_workers_is_held_to_its_room() {
+    let gate = Arc::new(std::sync::Mutex::new(()));
+    let mut busy = Busy::new(100, gate.clone(), 64 << 10);
+    // An answer first, so streams are sized by the messages the connection has had.
+    busy.ask(1);
+    busy.finish();
+    let held = gate.lock().unwrap();
+    busy.ask(511);
+    for _ in 0..20 {
+        busy.exchange();
+    }
+    let waiting: usize = busy
+        .listener
+        .table
+        .conns
+        .values()
+        .map(|entry| entry.inflight)
+        .sum();
+    assert!(
+        waiting > 1,
+        "대조군이 무효입니다. 질의가 작업자 큐에서 기다리지 않았습니다"
+    );
+    drop(held);
+    busy.finish();
 }
 
 /// On loopback anything sent arrives at once.
@@ -1019,6 +1185,7 @@ fn idle_sweep_drops_stale_connections_with_all_their_state() {
             inflight: 0,
             flow: Flow::default(),
             memory: QuicMemoryLease::try_new(budget.clone(), OPENING).unwrap(),
+            largest: Largest::default(),
         },
     );
 

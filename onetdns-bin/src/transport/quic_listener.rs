@@ -26,7 +26,7 @@ use super::observe;
 use super::quic_memory::{QueryCharge, QuicMemoryLease, QuicRunControl};
 use super::qworker::{self, QueryDone, QueryJob, WorkerPool};
 use crate::native::NativeServer;
-use table::{ConnEntry, ConnState, ConnTable};
+use table::{ConnEntry, ConnState, ConnTable, Largest};
 
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const SWEEP_INTERVAL: Duration = Duration::from_secs(5);
@@ -54,7 +54,7 @@ pub(crate) trait ServerConn {
     /// What a stream the peer opens makes the connection keep at the least.
     const PEER_STREAM_BYTES: usize;
     /// See [`Connection::allow_peer_streams`].
-    fn allow_peer_streams(&mut self, more: u64);
+    fn allow_peer_streams(&mut self, open: u64);
     /// For logging only.
     fn take_diagnostic(&mut self) -> Option<QuicDiagnostic>;
 }
@@ -85,8 +85,8 @@ impl ServerConn for Connection {
         Connection::retained_payload_bytes(self)
     }
     const PEER_STREAM_BYTES: usize = Connection::PEER_STREAM_BYTES;
-    fn allow_peer_streams(&mut self, more: u64) {
-        Connection::allow_peer_streams(self, more);
+    fn allow_peer_streams(&mut self, open: u64) {
+        Connection::allow_peer_streams(self, open);
     }
     fn take_diagnostic(&mut self) -> Option<QuicDiagnostic> {
         Connection::take_diagnostic(self)
@@ -119,8 +119,8 @@ impl ServerConn for H3Connection {
         H3Connection::retained_payload_bytes(self)
     }
     const PEER_STREAM_BYTES: usize = H3Connection::PEER_STREAM_BYTES;
-    fn allow_peer_streams(&mut self, more: u64) {
-        self.conn_mut().allow_peer_streams(more);
+    fn allow_peer_streams(&mut self, open: u64) {
+        self.conn_mut().allow_peer_streams(open);
     }
     fn take_diagnostic(&mut self) -> Option<QuicDiagnostic> {
         self.conn_mut().take_diagnostic()
@@ -190,6 +190,7 @@ pub(crate) struct Intake<'a> {
     inflight: &'a mut usize,
     flow: &'a mut Flow,
     lease: &'a Arc<QuicMemoryLease>,
+    largest: &'a mut Largest,
     pool: &'a WorkerPool,
 }
 
@@ -212,9 +213,10 @@ impl Intake<'_> {
     }
 
     /// False when the connection would hold more than its share of a full budget; it is then
-    /// closed and the query dropped. Streams are allowed by the room their least takes
-    /// ([`ConnEntry::settle`]), so this happens when queries hold more than that least, or when
-    /// the budget filled after the streams were allowed.
+    /// closed and the query dropped. Streams are allowed by the room their queries and answers take
+    /// at the largest the connection has had ([`ConnEntry::settle`]), so this happens when a query
+    /// or an answer is larger than any before it, or when the budget filled after the streams were
+    /// allowed.
     pub(crate) fn submit<S: QuicService>(&mut self, conn: &mut S::Conn, mut job: QueryJob) -> bool {
         if !job.charge.set(job.held()) {
             observe::record_error(
@@ -226,6 +228,7 @@ impl Intake<'_> {
             S::abandon(conn, Abandon::ExcessiveLoad);
             return false;
         }
+        self.largest.query = self.largest.query.max(job.query.capacity());
         *self.inflight += 1;
         self.pool.submit(job, self.flow);
         true
@@ -580,6 +583,7 @@ impl<S: QuicService> Listener<S> {
                     inflight: &mut entry.inflight,
                     flow: &mut entry.flow,
                     lease: &entry.memory,
+                    largest: &mut entry.largest,
                     pool: &self.pool,
                 };
                 self.service.dispatch(conn, &mut intake);
@@ -666,7 +670,9 @@ impl<S: QuicService> Listener<S> {
     }
 
     /// Opens the connection a Retry token admitted, with as many streams as its lease has room
-    /// for. False when the memory budget cannot hold it with one stream.
+    /// for, and at least one: until the connection has had a query, a stream is sized for the
+    /// largest DNS messages. False when the memory budget cannot hold it with what a stream holds
+    /// besides its query and answer.
     fn open(
         &mut self,
         key: ConnKey,
@@ -692,7 +698,8 @@ impl<S: QuicService> Listener<S> {
             return false;
         };
         let mut transport = self.base_tp.clone();
-        transport.initial_max_streams_bidi = ConnEntry::<S::Conn>::streams_room(&memory);
+        transport.initial_max_streams_bidi =
+            ConnEntry::<S::Conn>::streams_room(memory.room(), Largest::default()).max(1);
         transport.original_destination_connection_id = Some(original_dcid);
         transport.retry_source_connection_id = Some(key.to_vec());
         transport.stateless_reset_token = Some(self.reset_key.token(&key));
@@ -708,6 +715,7 @@ impl<S: QuicService> Listener<S> {
                 inflight: 0,
                 flow: Flow::default(),
                 memory,
+                largest: Largest::default(),
             },
         );
         self.next_epoch = self.next_epoch.wrapping_add(1);
