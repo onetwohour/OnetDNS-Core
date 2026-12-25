@@ -295,6 +295,7 @@ mod tests {
             TransportParams::server_defaults(),
         )
         .unwrap();
+        client.read_streams_as_they_arrive();
 
         let query = Message::query(0x4242, ApName::from_str(name).unwrap(), qtype)
             .try_encode()

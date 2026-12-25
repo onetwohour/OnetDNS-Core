@@ -35,7 +35,8 @@ pub struct H3Client {
 }
 
 impl H3Client {
-    pub fn new(conn: Connection) -> Self {
+    pub fn new(mut conn: Connection) -> Self {
+        conn.read_streams_as_they_arrive();
         H3Client {
             conn,
             next_bidi: 0,

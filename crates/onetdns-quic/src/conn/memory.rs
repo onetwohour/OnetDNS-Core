@@ -139,12 +139,7 @@ impl Connection {
             .saturating_add(
                 self.completed_streams
                     .capacity()
-                    .saturating_mul(std::mem::size_of::<(u64, Vec<u8>)>()),
-            )
-            .saturating_add(
-                self.completed_streams
-                    .iter()
-                    .fold(0usize, |sum, (_, data)| sum.saturating_add(data.capacity())),
+                    .saturating_mul(std::mem::size_of::<u64>()),
             )
             .saturating_add(hash_map_retained_bytes(&self.local_stream_max))
             .saturating_add(
@@ -152,9 +147,7 @@ impl Connection {
                     .capacity()
                     .saturating_mul(std::mem::size_of::<(u64, Vec<u8>, bool)>()),
             )
-            .saturating_add(self.readable.iter().fold(0usize, |sum, (_, data, _)| {
-                sum.saturating_add(data.capacity())
-            }))
+            .saturating_add(self.recv_payload)
             .saturating_add(hash_map_retained_bytes(&self.send_offsets))
             .saturating_add(self.pending_stream_sends.retained_bytes())
             .saturating_add(self.sealed_send_ranges.retained_bytes())
@@ -203,11 +196,6 @@ impl Connection {
                 .saturating_add(space.recv_keys.as_ref().map_or(0, PacketKeys::heap_bytes))
                 .saturating_add(space.sent.retained_bytes())
                 .saturating_add(space.rtx.retained_bytes());
-        }
-        for stream in self.streams.values() {
-            total = total
-                .saturating_add(stream.asm.retained_payload_bytes())
-                .saturating_add(stream.buf.capacity());
         }
         total
     }

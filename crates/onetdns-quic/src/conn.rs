@@ -170,7 +170,8 @@ pub struct Connection {
     /// Finished streams, so an ID cannot be reopened.
     closed_recv_ranges: StreamRanges,
     reset_streams: Vec<(u64, u64)>,
-    completed_streams: Vec<(u64, Vec<u8>)>,
+    /// Streams whose data has all arrived, in that order; it waits in `streams` to be taken whole.
+    completed_streams: Vec<u64>,
     /// Sum of the highest offsets across streams, for flow control.
     recv_total_highest: u64,
     /// Held and not yet taken by the caller.
@@ -184,7 +185,12 @@ pub struct Connection {
     sent_max_streams_bidi: u64,
     sent_max_streams_uni: u64,
 
+    /// Data handed out as it arrives and not yet taken.
     readable: Vec<(u64, Vec<u8>, bool)>,
+    /// What `streams` and `readable` hold in stream data, by capacity.
+    recv_payload: usize,
+    /// Stream data waits for its stream to end and is taken whole.
+    whole_streams: bool,
     send_offsets: HashMap<u64, u64>,
     pending_stream_sends: PendingSends,
     sealed_send_ranges: StreamRanges,
@@ -340,6 +346,8 @@ impl Connection {
             sent_max_streams_bidi: local_max_streams_bidi,
             sent_max_streams_uni: local_max_streams_uni,
             readable: Vec::new(),
+            recv_payload: 0,
+            whole_streams: true,
             send_offsets: HashMap::new(),
             pending_stream_sends: PendingSends::default(),
             sealed_send_ranges: Default::default(),
@@ -454,6 +462,8 @@ impl Connection {
             sent_max_streams_bidi: local_max_streams_bidi,
             sent_max_streams_uni: local_max_streams_uni,
             readable: Vec::new(),
+            recv_payload: 0,
+            whole_streams: true,
             send_offsets: HashMap::new(),
             pending_stream_sends: PendingSends::default(),
             sealed_send_ranges: Default::default(),

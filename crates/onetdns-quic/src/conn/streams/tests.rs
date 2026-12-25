@@ -515,14 +515,13 @@ fn application_reads_release_buffer_and_slide_flow_control_windows() {
     tp.initial_max_stream_data_bidi_remote = 2;
     let mut conn =
         Connection::new_server(server_cfg(vec![b"h3".to_vec()]), b"SERVERID".to_vec(), tp);
+    conn.read_streams_as_they_arrive();
 
     conn.on_stream(0, 0, false, b"ab".to_vec()).unwrap();
     assert_eq!(conn.recv_buffered, 2);
-    assert_eq!(conn.streams[&0].buf, b"ab");
 
     assert_eq!(conn.take_readable(), vec![(0, b"ab".to_vec(), false)]);
     assert_eq!(conn.recv_buffered, 0);
-    assert!(conn.streams[&0].buf.is_empty());
     assert_eq!(conn.streams[&0].app_consumed, 2);
     assert_eq!(conn.local_max_data, 6);
     assert_eq!(conn.local_stream_max[&0], MAX_STREAM_REASSEMBLY + 2);
@@ -542,6 +541,7 @@ fn reset_after_application_read_releases_only_unconsumed_credit() {
     tp.initial_max_stream_data_bidi_remote = 2;
     let mut conn =
         Connection::new_server(server_cfg(vec![b"h3".to_vec()]), b"SERVERID".to_vec(), tp);
+    conn.read_streams_as_they_arrive();
 
     conn.on_stream(0, 0, false, b"ab".to_vec()).unwrap();
     conn.take_readable();
@@ -606,6 +606,123 @@ fn retransmitted_stream_after_application_release_is_not_delivered_twice() {
     conn.process_packet(APP, 2, &payload).unwrap();
     assert!(conn.take_stream_requests().is_empty());
     assert_eq!(conn.local_max_data, max_data_after_release);
+}
+
+/// What `recv_payload` counts, found by walking it.
+fn walked_recv_payload(conn: &Connection) -> usize {
+    let streams: usize = conn.streams.values().map(StreamRecv::held).sum();
+    let events: usize = conn
+        .readable
+        .iter()
+        .map(|(_, data, _)| data.capacity())
+        .sum();
+    streams + events
+}
+
+#[test]
+/// However pieces of streams arrive, repeat, end, reset and are taken, the running count matches
+/// what the streams and events hold, the data waits in one place only, and each stream comes out
+/// at most once, whole.
+fn stream_data_is_held_once_and_counted_as_held() {
+    const LENGTH: usize = 18;
+    let message = |stream: u64| {
+        let mut message = vec![0x00, 0x10];
+        message.resize(LENGTH, stream.to_le_bytes()[0]);
+        message
+    };
+    for whole in [true, false] {
+        let mut conn = Connection::new_server(
+            server_cfg(vec![b"doq".to_vec()]),
+            b"SERVERID".to_vec(),
+            TransportParams::server_defaults(),
+        );
+        if !whole {
+            conn.read_streams_as_they_arrive();
+        }
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        let mut random = |bound: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            usize::try_from(state % u64::try_from(bound).unwrap()).unwrap()
+        };
+        let mut arrived: HashMap<u64, Vec<u8>> = HashMap::new();
+        let mut delivered = std::collections::HashSet::new();
+        for step in 0..3000 {
+            let stream = u64::try_from(step / 25 + random(8)).unwrap();
+            let id = stream << 2;
+            match random(40) {
+                0 => conn.on_reset_stream(id, 0x10, LENGTH as u64).unwrap(),
+                1..=4 if whole => {
+                    for (id, query) in conn.take_stream_requests() {
+                        assert!(delivered.insert(id), "{id} 스트림이 두 번 나왔습니다");
+                        assert_eq!(query, message(id >> 2)[2..]);
+                    }
+                }
+                1..=4 => {
+                    for (id, data, end) in conn.take_readable() {
+                        let so_far = arrived.entry(id).or_default();
+                        so_far.extend(data);
+                        if end {
+                            assert!(delivered.insert(id), "{id} 스트림이 두 번 끝났습니다");
+                            assert_eq!(*so_far, message(id >> 2));
+                        }
+                    }
+                }
+                _ => {
+                    let offset = random(LENGTH);
+                    let end = offset + 1 + random(LENGTH - offset);
+                    let piece = message(stream)[offset..end].to_vec();
+                    conn.on_stream(id, offset as u64, end == LENGTH, piece)
+                        .unwrap();
+                }
+            }
+            conn.take_resets();
+            assert_eq!(conn.recv_payload, walked_recv_payload(&conn));
+            if whole {
+                assert!(conn.readable.is_empty());
+            } else {
+                assert!(conn.completed_streams.is_empty());
+                assert!(conn
+                    .streams
+                    .values()
+                    .all(|stream| stream.buf.capacity() == 0));
+            }
+        }
+        assert!(delivered.len() > 32, "{}개만 나왔습니다", delivered.len());
+    }
+}
+
+#[test]
+/// A stream reset after all its data arrived, but before it was taken, is not handed on, and
+/// takes nothing with it.
+fn a_stream_reset_before_it_is_taken_is_not_handed_on() {
+    for whole in [true, false] {
+        let mut conn = Connection::new_server(
+            server_cfg(vec![b"doq".to_vec()]),
+            b"SERVERID".to_vec(),
+            TransportParams::server_defaults(),
+        );
+        if !whole {
+            conn.read_streams_as_they_arrive();
+        }
+        for id in [0, 4] {
+            conn.on_stream(id, 0, true, b"\x00\x03dns".to_vec())
+                .unwrap();
+        }
+        conn.on_reset_stream(0, 0x10, 5).unwrap();
+
+        if whole {
+            assert_eq!(conn.take_stream_requests(), vec![(4, b"dns".to_vec())]);
+        } else {
+            assert_eq!(
+                conn.take_readable(),
+                vec![(4, b"\x00\x03dns".to_vec(), true)]
+            );
+        }
+        assert_eq!(conn.recv_payload, 0);
+        assert_eq!(conn.take_resets(), vec![(0, 0x10)]);
+    }
 }
 
 #[test]
@@ -740,6 +857,7 @@ fn stop_sending_skips_streams_that_already_ended() {
         b"SERVERID".to_vec(),
         TransportParams::server_defaults(),
     );
+    conn.read_streams_as_they_arrive();
     conn.on_stream(0, 0, true, b"request".to_vec()).unwrap();
     conn.take_readable();
     conn.on_stream(4, 0, false, b"partial".to_vec()).unwrap();

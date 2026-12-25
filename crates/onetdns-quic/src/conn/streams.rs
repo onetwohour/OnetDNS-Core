@@ -19,9 +19,11 @@ const OFFSET_ENTRY: usize = hash_map_entry_bytes::<u64, u64>();
 
 #[derive(Default)]
 pub(super) struct StreamRecv {
-    pub(super) asm: Reasm,
-    pub(super) buf: Vec<u8>,
+    asm: Reasm,
+    /// The data so far, while the stream is taken whole.
+    buf: Vec<u8>,
     fin_offset: Option<u64>,
+    /// All its data has arrived, and the caller has been told.
     done: bool,
     /// Counted for flow control.
     highest_offset: u64,
@@ -29,7 +31,21 @@ pub(super) struct StreamRecv {
     app_consumed: u64,
 }
 
+impl StreamRecv {
+    /// The data it holds, by capacity.
+    fn held(&self) -> usize {
+        self.asm.retained_payload_bytes() + self.buf.capacity()
+    }
+}
+
 impl Connection {
+    /// Hands stream data to [`Connection::take_readable`] as it arrives, instead of each stream
+    /// whole to [`Connection::take_stream_requests`] once it ends. HTTP/3 reads this way, since its
+    /// control streams never end. Called before the first datagram.
+    pub fn read_streams_as_they_arrive(&mut self) {
+        self.whole_streams = false;
+    }
+
     /// Returns the initial window.
     ///
     /// StreamLimit when the peer opened more streams than allowed; StreamState for a send-only
@@ -94,7 +110,8 @@ impl Connection {
 
     /// Drops buffered data and settles flow control. Neither DoQ nor DoH3 hands on a request
     /// before its stream ends, so a request reset before then gets no answer, and this side resets
-    /// its own sending part with the peer's code.
+    /// its own sending part with the peer's code. What the stream left for the caller to take is
+    /// skipped when taken, since its state is gone.
     pub(super) fn on_reset_stream(
         &mut self,
         id: u64,
@@ -136,11 +153,8 @@ impl Connection {
         self.recv_buffered = self
             .recv_buffered
             .saturating_sub(previous_highest.saturating_sub(app_consumed));
-        self.streams.remove(&id);
+        self.remove_recv_stream(id);
         self.local_stream_max.remove(&id);
-        self.readable.retain(|(stream_id, _, _)| *stream_id != id);
-        self.completed_streams
-            .retain(|(stream_id, _)| *stream_id != id);
         self.mark_recv_stream_closed(id);
         self.replenish_connection_credit(final_size.saturating_sub(app_consumed));
         let request = !self.initiated_locally(id) && id & 0x02 == 0;
@@ -299,64 +313,53 @@ impl Connection {
             return Err(QuicError::StreamLimit);
         }
 
-        let (newly, fin_now, doq_buf) = {
-            let sr = self.streams.entry(id).or_default();
-
-            if let Some(f) = sr.fin_offset {
-                if end > f {
-                    return Err(QuicError::FinalSize);
-                }
-            }
-            if end > sr.highest_offset {
-                let delta = end - sr.highest_offset;
-                let next_total = self
-                    .recv_total_highest
-                    .checked_add(delta)
-                    .ok_or(QuicError::FlowControl)?;
-                let next_buffered = self
-                    .recv_buffered
-                    .checked_add(delta)
-                    .ok_or(QuicError::FlowControl)?;
-                if next_total > self.local_max_data || next_buffered > MAX_CONNECTION_REASSEMBLY {
-                    return Err(QuicError::FlowControl);
-                }
-                self.recv_total_highest = next_total;
-                self.recv_buffered = next_buffered;
-                sr.highest_offset = end;
-            }
-            let newly = sr.asm.push(offset, data, stream_limit)?;
-            if sr.buf.len().saturating_add(newly.len()) > stream_limit as usize {
+        let whole = self.whole_streams;
+        let sr = self.streams.entry(id).or_default();
+        let moves_final_size = sr.fin_offset.is_some_and(|f| end > f || (fin && end != f));
+        if moves_final_size || (fin && end < sr.highest_offset) {
+            return Err(QuicError::FinalSize);
+        }
+        if end > sr.highest_offset {
+            let delta = end - sr.highest_offset;
+            let next_total = self
+                .recv_total_highest
+                .checked_add(delta)
+                .ok_or(QuicError::FlowControl)?;
+            let next_buffered = self
+                .recv_buffered
+                .checked_add(delta)
+                .ok_or(QuicError::FlowControl)?;
+            if next_total > self.local_max_data || next_buffered > MAX_CONNECTION_REASSEMBLY {
                 return Err(QuicError::FlowControl);
             }
-            sr.buf.extend_from_slice(&newly);
-            if fin {
-                if end < sr.highest_offset || end < sr.asm.recv_offset {
-                    return Err(QuicError::FinalSize);
-                }
-                if let Some(existing) = sr.fin_offset {
-                    if existing != end {
-                        return Err(QuicError::FinalSize);
-                    }
-                }
-                sr.fin_offset = Some(end);
-            }
-            let fin_now = matches!(sr.fin_offset, Some(f) if sr.asm.recv_offset == f);
-            let doq_buf = if fin_now && !sr.done {
-                sr.done = true;
-                Some(std::mem::take(&mut sr.buf))
+            self.recv_total_highest = next_total;
+            self.recv_buffered = next_buffered;
+            sr.highest_offset = end;
+        }
+        let held = sr.held();
+        let mut newly = sr.asm.push(offset, data, stream_limit)?;
+        if fin {
+            sr.fin_offset = Some(end);
+        }
+        if whole {
+            if sr.buf.is_empty() {
+                sr.buf = std::mem::take(&mut newly);
             } else {
-                None
-            };
-            (newly, fin_now, doq_buf)
-        };
+                sr.buf.extend_from_slice(&newly);
+            }
+        }
+        let ended = !sr.done && sr.fin_offset == Some(sr.asm.recv_offset);
+        sr.done |= ended;
+        self.recv_payload = self.recv_payload - held + sr.held();
 
         self.ensure_recv_stream_credit(id, stream_limit);
-
-        if !newly.is_empty() || fin_now {
-            self.readable.push((id, newly, fin_now));
-        }
-        if let Some(p) = doq_buf {
-            self.completed_streams.push((id, p));
+        if whole {
+            if ended {
+                self.completed_streams.push(id);
+            }
+        } else if !newly.is_empty() || ended {
+            self.recv_payload += newly.capacity();
+            self.readable.push((id, newly, ended));
         }
         Ok(())
     }
@@ -365,25 +368,25 @@ impl Connection {
     /// length prefix does not match what it carried closes the connection with DOQ_PROTOCOL_ERROR,
     /// as RFC 9250 asks; it would otherwise hold its place under the stream limit unanswered.
     pub fn take_stream_requests(&mut self) -> Vec<(u64, Vec<u8>)> {
-        let mut out = Vec::new();
-        let completed = std::mem::take(&mut self.completed_streams);
-        let completed_ids: std::collections::HashSet<u64> =
-            completed.iter().map(|(id, _)| *id).collect();
-        self.readable
-            .retain(|(id, _, _)| !completed_ids.contains(id));
-        for (id, raw) in completed {
-            self.release_recv_stream(id);
-            let framed = raw
+        let ended = std::mem::take(&mut self.completed_streams);
+        let mut out = Vec::with_capacity(ended.len());
+        for id in ended {
+            // A stream reset after it ended has nothing left.
+            let Some(mut message) = self.release_recv_stream(id) else {
+                continue;
+            };
+            let framed = message
                 .get(..2)
                 .map(|len| u16::from_be_bytes([len[0], len[1]]) as usize);
-            if framed.is_none_or(|len| len == 0 || raw.len() != 2 + len) {
+            if framed.is_none_or(|len| len == 0 || message.len() != 2 + len) {
                 self.close(
                     crate::doq::PROTOCOL_ERROR,
                     "DoQ message length does not match",
                 );
                 return Vec::new();
             }
-            out.push((id, raw[2..].to_vec()));
+            message.drain(..2);
+            out.push((id, message));
         }
         out
     }
@@ -436,7 +439,13 @@ impl Connection {
     }
 
     pub fn take_readable(&mut self) -> Vec<(u64, Vec<u8>, bool)> {
-        let events = std::mem::take(&mut self.readable);
+        let mut events = std::mem::take(&mut self.readable);
+        self.recv_payload -= events
+            .iter()
+            .map(|(_, data, _)| data.capacity())
+            .sum::<usize>();
+        // A stream reset since has no state left, and what it sent before is not handed on.
+        events.retain(|(id, _, _)| self.streams.contains_key(id));
         let finished: std::collections::HashSet<u64> = events
             .iter()
             .filter_map(|(id, _, fin)| fin.then_some(*id))
@@ -451,7 +460,6 @@ impl Connection {
         }
         for (id, consumed) in consumed_by_stream {
             if let Some(stream) = self.streams.get_mut(&id) {
-                stream.buf.clear();
                 stream.app_consumed = stream
                     .app_consumed
                     .saturating_add(consumed)
@@ -466,10 +474,6 @@ impl Connection {
         for id in &finished {
             self.release_recv_stream(*id);
         }
-        if !finished.is_empty() {
-            self.completed_streams
-                .retain(|(id, _)| !finished.contains(id));
-        }
         events
     }
 
@@ -477,16 +481,23 @@ impl Connection {
         std::mem::take(&mut self.reset_streams)
     }
 
-    fn release_recv_stream(&mut self, id: u64) {
-        let Some(stream) = self.streams.remove(&id) else {
-            return;
-        };
+    /// Ends the stream's receive part and returns the data it kept whole. What the caller has not
+    /// taken counts as read, so it goes back to the peer as connection credit.
+    fn release_recv_stream(&mut self, id: u64) -> Option<Vec<u8>> {
+        let stream = self.remove_recv_stream(id)?;
         let remaining = stream.highest_offset.saturating_sub(stream.app_consumed);
         self.recv_buffered = self.recv_buffered.saturating_sub(remaining);
         self.local_stream_max.remove(&id);
         self.mark_recv_stream_closed(id);
         self.replenish_connection_credit(remaining);
         self.retire_peer_stream(id);
+        Some(stream.buf)
+    }
+
+    fn remove_recv_stream(&mut self, id: u64) -> Option<StreamRecv> {
+        let stream = self.streams.remove(&id)?;
+        self.recv_payload -= stream.held();
+        Some(stream)
     }
 
     /// Sent only once enough has accumulated; updating on every read would send too many frames.

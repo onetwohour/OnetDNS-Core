@@ -17,34 +17,39 @@ use super::{
 use crate::conn::{ClosePeriod, Connection, QuicError, Role};
 use crate::{qpack, varint};
 
-#[derive(Default)]
-struct ReqBuf {
-    buf: Vec<u8>,
-    fin: bool,
-    /// Already handed to the caller.
-    done: bool,
-}
-
 pub struct H3Connection {
     pub(super) conn: Connection,
     /// The first request stream not seen yet.
     next_request: u64,
     /// The ID our GOAWAY announced; requests on it or later streams are not processed.
     goaway: Option<u64>,
-    requests: HashMap<u64, ReqBuf>,
+    /// Requests whose streams have not ended yet.
+    requests: HashMap<u64, Vec<u8>>,
     ready: Vec<H3DnsRequest>,
+    /// The request bytes in `requests` and `ready`, which the connection buffer limit counts.
+    buffered: usize,
+    /// What `requests` and `ready` hold in data, by capacity.
+    held: usize,
     pub(super) control: Control,
     decoder: qpack::Decoder,
 }
 
+/// What a request ready to be taken holds in data, by capacity.
+fn request_held(request: &H3DnsRequest) -> usize {
+    request.wire.capacity() + request.path.capacity()
+}
+
 impl H3Connection {
-    pub fn new(conn: Connection) -> Self {
+    pub fn new(mut conn: Connection) -> Self {
+        conn.read_streams_as_they_arrive();
         H3Connection {
             conn,
             next_request: 0,
             goaway: None,
             requests: HashMap::new(),
             ready: Vec::new(),
+            buffered: 0,
+            held: 0,
             control: Control::new(Role::Server),
             decoder: qpack::Decoder::default(),
         }
@@ -79,35 +84,17 @@ impl H3Connection {
         Ok(())
     }
 
-    fn buffered_bytes(&self) -> usize {
-        self.requests
-            .values()
-            .map(|request| request.buf.len())
-            .chain(self.ready.iter().map(|request| request.wire.len()))
-            .fold(0usize, usize::saturating_add)
-    }
-
     /// Mutable payload bytes held by HTTP/3 and the QUIC connection under it. The DoH3 listener's
     /// global memory budget uses it so per-connection caps cannot multiply.
     pub fn retained_payload_bytes(&self) -> usize {
-        let requests = hash_map_retained_bytes(&self.requests).saturating_add(
-            self.requests.values().fold(0usize, |total, request| {
-                total.saturating_add(request.buf.capacity())
-            }),
-        );
-        let ready = self
-            .ready
-            .capacity()
-            .saturating_mul(std::mem::size_of::<H3DnsRequest>())
-            .saturating_add(self.ready.iter().fold(0usize, |total, request| {
-                total
-                    .saturating_add(request.wire.capacity())
-                    .saturating_add(request.path.capacity())
-            }));
-        self.conn
-            .retained_payload_bytes()
-            .saturating_add(requests)
-            .saturating_add(ready)
+        hash_map_retained_bytes(&self.requests)
+            .saturating_add(
+                self.ready
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<H3DnsRequest>()),
+            )
+            .saturating_add(self.held)
+            .saturating_add(self.conn.retained_payload_bytes())
             .saturating_add(self.control.retained_payload_bytes())
             .saturating_add(self.decoder.retained_payload_bytes())
     }
@@ -115,9 +102,11 @@ impl H3Connection {
     fn try_extract(&mut self, id: u64, buf: &[u8]) -> Result<(), QuicError> {
         let status = match extract_dns_request(&mut self.decoder, id, buf) {
             Extracted::Done(q) => {
-                if !fits_connection_buffer(self.buffered_bytes(), q.wire.len()) {
+                if !fits_connection_buffer(self.buffered, q.wire.len()) {
                     return Err(H3Error::ExcessiveLoad.into());
                 }
+                self.buffered += q.wire.len();
+                self.held += request_held(&q);
                 self.ready.push(q);
                 return Ok(());
             }
@@ -152,14 +141,24 @@ impl H3Connection {
         for (id, _) in self.conn.take_resets() {
             if id & 0x03 == 0x02 {
                 self.control.on_reset(id)?;
-            } else {
-                self.requests.remove(&id);
-                self.ready.retain(|request| request.stream_id != id);
+                continue;
             }
+            if let Some(request) = self.requests.remove(&id) {
+                self.buffered -= request.len();
+                self.held -= request.capacity();
+            }
+            // The listener takes what is ready after each datagram, so this is rarely not empty.
+            self.ready.retain(|request| {
+                let reset = request.stream_id == id;
+                if reset {
+                    self.buffered -= request.wire.len();
+                    self.held -= request_held(request);
+                }
+                !reset
+            });
         }
         let events = self.conn.take_readable();
         let mut completed: Vec<(u64, Vec<u8>)> = Vec::new();
-        let mut buffered = self.buffered_bytes();
         for (id, data, fin) in events {
             if id & 0x03 == 0x02 {
                 self.control.on_uni(id, &data, fin)?;
@@ -177,27 +176,26 @@ impl H3Connection {
                 continue;
             }
             self.next_request = self.next_request.max(id + 4);
-            if !fits_connection_buffer(buffered, data.len()) {
+            if !fits_connection_buffer(self.buffered, data.len()) {
                 return Err(H3Error::ExcessiveLoad.into());
             }
-            let rb = self.requests.entry(id).or_default();
-            if rb.buf.len().saturating_add(data.len()) > MAX_H3_STREAM_BUFFER {
+            let request = self.requests.entry(id).or_default();
+            if request.len().saturating_add(data.len()) > MAX_H3_STREAM_BUFFER {
                 return Err(H3Error::ExcessiveLoad.into());
             }
-            rb.buf.extend_from_slice(&data);
-            buffered += data.len();
+            let capacity = request.capacity();
+            request.extend_from_slice(&data);
+            self.buffered += data.len();
+            self.held += request.capacity() - capacity;
+            // The connection reports a stream's end once, with its last data.
             if fin {
-                rb.fin = true;
-            }
-            if rb.fin && !rb.done {
-                rb.done = true;
-                completed.push((id, std::mem::take(&mut rb.buf)));
+                let request = self.requests.remove(&id).unwrap_or_default();
+                self.buffered -= request.len();
+                self.held -= request.capacity();
+                completed.push((id, request));
             }
         }
 
-        for (id, _) in &completed {
-            self.requests.remove(id);
-        }
         for (id, buf) in completed {
             self.try_extract(id, &buf)?;
         }
@@ -205,7 +203,12 @@ impl H3Connection {
     }
 
     pub fn take_requests_meta(&mut self) -> Vec<H3DnsRequest> {
-        std::mem::take(&mut self.ready)
+        let ready = std::mem::take(&mut self.ready);
+        for request in &ready {
+            self.buffered -= request.wire.len();
+            self.held -= request_held(request);
+        }
+        ready
     }
 
     pub fn take_requests(&mut self) -> Vec<(u64, Vec<u8>)> {

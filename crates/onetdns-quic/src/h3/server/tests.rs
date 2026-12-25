@@ -28,11 +28,14 @@ fn a_request_that_refers_to_the_table_closes_the_connection() {
 fn queued_requests_count_toward_in_progress_server_buffer_limit() {
     let (mut client, mut server) = h3_pair();
     pump_h3(&mut client, &mut server);
-    server.ready.push(H3DnsRequest {
+    let queued = H3DnsRequest {
         stream_id: 100,
         wire: vec![0; MAX_H3_CONNECTION_BUFFER - 512],
         path: b"/dns-query".to_vec(),
-    });
+    };
+    server.buffered += queued.wire.len();
+    server.held += request_held(&queued);
+    server.ready.push(queued);
 
     client
         .send_request("dns.example", "/dns-query", &[0x5a; 1024])
@@ -52,22 +55,47 @@ fn queued_requests_count_toward_in_progress_server_buffer_limit() {
 }
 
 #[test]
-fn retained_memory_counts_h3_capacity_after_clear() {
-    let (_, mut server) = h3_pair();
-    let baseline = server.retained_payload_bytes();
-    server.requests.insert(
-        0,
-        ReqBuf {
-            buf: vec![0; 4 * 1024],
-            fin: false,
-            done: false,
-        },
+/// A request counts by the capacity of its buffer while it arrives, and stops counting once its
+/// stream is reset or the request is taken.
+fn retained_memory_counts_a_request_until_it_is_reset_or_taken() {
+    let (mut client, mut server) = h3_pair();
+    pump_h3(&mut client, &mut server);
+    let id = client
+        .send_request("dns.example", "/dns-query", b"\x00\x00 query")
+        .unwrap();
+    pump_h3(&mut client, &mut server);
+    assert!(server.held > 0);
+    assert_eq!(server.take_requests().len(), 1);
+    assert_eq!(
+        (server.buffered, server.held),
+        (0, 0),
+        "꺼낸 요청이 남았습니다"
     );
-    let retained = server.retained_payload_bytes();
-    assert!(retained >= baseline.saturating_add(4 * 1024));
 
-    server.requests.get_mut(&0).unwrap().buf.clear();
-    assert_eq!(server.retained_payload_bytes(), retained);
+    let baseline = server.retained_payload_bytes();
+    let unfinished = id + 4;
+    for _ in 0..2 {
+        client
+            .conn_mut()
+            .send_stream(unfinished, &[0x5a; 3 * 1024], false)
+            .unwrap();
+        pump_h3(&mut client, &mut server);
+    }
+    let capacity = server.requests[&unfinished].capacity();
+    assert_eq!((server.buffered, server.held), (6 * 1024, capacity));
+    assert!(server.retained_payload_bytes() >= baseline + capacity);
+
+    client
+        .conn_mut()
+        .reset_stream(unfinished, H3_REQUEST_CANCELLED)
+        .unwrap();
+    pump_h3(&mut client, &mut server);
+    assert!(server.requests.is_empty());
+    assert_eq!(
+        (server.buffered, server.held),
+        (0, 0),
+        "리셋된 요청의 버퍼가 남았습니다"
+    );
 }
 
 #[test]
