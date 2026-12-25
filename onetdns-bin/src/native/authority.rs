@@ -9,6 +9,7 @@ mod xfr;
 
 pub use journal::ZoneJournal;
 pub use notify::{NotifyKick, NotifySources};
+pub(crate) use tsig::SeenSignatures;
 pub use update::UpdateRule;
 
 use std::sync::atomic::Ordering;

@@ -13,8 +13,7 @@ use std::time::SystemTime;
 
 use onetdns_control::Recorder;
 use onetdns_core::{
-    AccessControl, BoundedMap, ClientIndex, ClientInfo, FilterVerdict, IpNet, RateLimiter,
-    SnapshotCell,
+    AccessControl, ClientIndex, ClientInfo, FilterVerdict, IpNet, RateLimiter, SnapshotCell,
 };
 use onetdns_filter::{BlockEngine, SharedFilter};
 use onetdns_forward::Forwarder;
@@ -1085,8 +1084,7 @@ pub struct NativeServer {
     /// Transfer, dynamic update, and signing settings, swapped together.
     pub authority: Arc<SnapshotCell<AuthoritySettings>>,
 
-    /// Signatures already seen, so a captured request cannot be replayed.
-    tsig_replay: std::sync::Mutex<BoundedMap<Vec<u8>, u64>>,
+    seen_signatures: std::sync::Mutex<authority::SeenSignatures>,
 
     /// Called when a zone changes.
     pub update_notify: Option<Arc<dyn Fn(&ApName, u32) + Send + Sync>>,
@@ -1152,7 +1150,7 @@ impl NativeServer {
             )),
             xfr_store: None,
             authority: Arc::new(SnapshotCell::from_pointee(AuthoritySettings::default())),
-            tsig_replay: std::sync::Mutex::new(BoundedMap::new(4096)),
+            seen_signatures: std::sync::Mutex::new(authority::SeenSignatures::new()),
             update_notify: None,
             notify_kick: Arc::new(NotifyKick::default()),
             journal: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),

@@ -183,7 +183,13 @@ impl VerifiedTsig {
         self.0.mac()
     }
 
-    /// End of the replay window; callers must reject the same MAC until then.
+    /// What every MAC accepted for this signature starts with. A MAC may be truncated to half and
+    /// its size is not signed, so a replay can carry a shorter one.
+    pub fn replay_key(&self) -> &[u8] {
+        &self.0.mac[..MAX_MAC_LEN / 2]
+    }
+
+    /// End of the replay window; callers must reject the same `replay_key` until then.
     pub fn valid_until(&self) -> u64 {
         self.0.time_signed.saturating_add(time_window(self.0.fudge))
     }

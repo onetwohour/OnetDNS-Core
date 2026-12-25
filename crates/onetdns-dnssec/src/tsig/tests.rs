@@ -157,20 +157,20 @@ fn a_later_transfer_message_out_of_time_reports_when_it_was_signed() {
     );
 }
 
+fn truncate_mac(message: &mut Message, new_len: usize) {
+    let raw = match &mut message.additionals.last_mut().unwrap().rdata {
+        RData::Unknown(TSIG_TYPE, raw) => raw,
+        _ => panic!("TSIG RDATA가 아닙니다"),
+    };
+    let (_, fields) = read_uncompressed_name(raw, 0).unwrap();
+    let old_len = u16::from_be_bytes([raw[fields + 8], raw[fields + 9]]) as usize;
+    assert!(new_len <= old_len);
+    raw[fields + 8..fields + 10].copy_from_slice(&(new_len as u16).to_be_bytes());
+    raw.drain(fields + 10 + new_len..fields + 10 + old_len);
+}
+
 #[test]
 fn hmac_sha256_truncation_follows_rfc_8945_bounds() {
-    fn truncate_mac(message: &mut Message, new_len: usize) {
-        let raw = match &mut message.additionals.last_mut().unwrap().rdata {
-            RData::Unknown(TSIG_TYPE, raw) => raw,
-            _ => panic!("TSIG RDATA가 아닙니다"),
-        };
-        let (_, fields) = read_uncompressed_name(raw, 0).unwrap();
-        let old_len = u16::from_be_bytes([raw[fields + 8], raw[fields + 9]]) as usize;
-        assert!(new_len <= old_len);
-        raw[fields + 8..fields + 10].copy_from_slice(&(new_len as u16).to_be_bytes());
-        raw.drain(fields + 10 + new_len..fields + 10 + old_len);
-    }
-
     let key = key();
     let now = 1_700_000_000;
     let mut full = axfr_query();
@@ -207,6 +207,35 @@ fn verified_replay_window_ends_at_signed_time_plus_fudge() {
             WireVerification::BadTime { .. } => panic!("fudge 경계의 요청은 유효합니다"),
         };
     assert_eq!(verified.valid_until(), client_time + 300);
+}
+
+#[test]
+fn a_truncated_mac_keeps_its_replay_key() {
+    let key = key();
+    let now = 1_700_000_000;
+    let mut full = axfr_query();
+    sign_message(&mut full, &key, now, None).unwrap();
+    let replay_key = |message: &Message| match verify_wire_detailed(
+        &message.try_encode().unwrap(),
+        &key,
+        now,
+        None,
+    )
+    .unwrap()
+    {
+        WireVerification::Valid { tsig, .. } => tsig.replay_key().to_vec(),
+        WireVerification::BadTime { .. } => panic!("시각이 맞는 요청입니다"),
+    };
+    let signature = replay_key(&full);
+    for len in MAX_MAC_LEN / 2..MAX_MAC_LEN {
+        let mut truncated = full.clone();
+        truncate_mac(&mut truncated, len);
+        assert_eq!(
+            replay_key(&truncated),
+            signature,
+            "MAC 을 {len}바이트로 자른 요청을 다른 서명으로 봅니다"
+        );
+    }
 }
 
 /// A fudge past the ceiling opens no wider a window, but a peer whose clock agrees still passes.

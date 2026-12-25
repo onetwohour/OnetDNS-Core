@@ -58,6 +58,8 @@ pub enum Holder {
     RateLimitBuckets,
     /// Leases, offers and declined addresses DHCPv4 and DHCPv6 clients make the server keep.
     DhcpLeases,
+    /// Signatures of TSIG-signed updates, kept until they expire so none is accepted twice.
+    TsigSignatures,
 }
 
 impl Holder {
@@ -77,7 +79,8 @@ impl Holder {
             | Self::HandshakeMessages
             | Self::QueryLogWrites
             | Self::RateLimitBuckets
-            | Self::DhcpLeases => 13,
+            | Self::DhcpLeases
+            | Self::TsigSignatures => 14,
         };
         limit() / 2 / holders
     }
@@ -612,6 +615,7 @@ mod tests {
             QueryLogWrites,
             RateLimitBuckets,
             DhcpLeases,
+            TsigSignatures,
         ];
         assert!(holders.iter().all(|holder| holder.bytes() > 0));
         assert!(

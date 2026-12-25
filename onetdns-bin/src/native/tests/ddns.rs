@@ -848,6 +848,27 @@ fn ddns_refuses_a_replayed_signed_update() {
         !error.mac().is_empty(),
         "재사용 거절은 요청의 키로 서명합니다"
     );
+
+    // Half a MAC still verifies, and the MAC size is not signed.
+    let mut cut = update.clone();
+    let Some(ApRData::Unknown(_, tsig)) = cut.additionals.last_mut().map(|tsig| &mut tsig.rdata)
+    else {
+        panic!("TSIG 가 마지막 레코드여야 합니다");
+    };
+    // The algorithm name, time signed and fudge come before the MAC size.
+    let size = b"\x0bhmac-sha256\0".len() + 8;
+    tsig[size..size + 2].copy_from_slice(&16u16.to_be_bytes());
+    tsig.drain(size + 2 + 16..size + 2 + 32);
+    let cut_wire = cut.try_encode().unwrap();
+    let cut_ctx = RequestCtx {
+        raw: Some(&cut_wire),
+        ..ctx
+    };
+    assert_eq!(
+        srv.handle(&cut, &cut_ctx).unwrap().header.rcode,
+        9,
+        "MAC 을 절반으로 잘라 다시 보낸 UPDATE 를 받았습니다"
+    );
 }
 
 #[test]
