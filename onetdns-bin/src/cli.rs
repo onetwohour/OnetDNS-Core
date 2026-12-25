@@ -166,22 +166,30 @@ const COMMAND_FLAGS: &[(&str, &[&str])] = &[
     ("update", &["--config"]),
 ];
 
-/// Commands missing from `COMMAND_FLAGS`, such as help and version, are not checked.
-fn reject_unknown_flags(sub: &str, rest: &[String]) -> Result<(), String> {
+/// Rejects flags the command does not take and value flags given no value: a `--config` left
+/// without its path would otherwise run the command against the default config. Commands missing
+/// from `COMMAND_FLAGS`, such as help and version, are not checked.
+fn check_flags(sub: &str, rest: &[String]) -> Result<(), String> {
     let Some((_, allowed)) = COMMAND_FLAGS.iter().find(|(name, _)| *name == sub) else {
         return Ok(());
     };
-    for arg in rest {
+    for (index, arg) in rest.iter().enumerate() {
         let Some(body) = arg.strip_prefix("--") else {
             continue;
         };
-        let name = body.split('=').next().unwrap_or(body);
+        let (name, value) = match body.split_once('=') {
+            Some((name, value)) => (name, Some(value)),
+            None => (body, rest.get(index + 1).map(String::as_str)),
+        };
         if name.is_empty() {
             continue;
         }
         let flag = format!("--{name}");
         if !allowed.contains(&flag.as_str()) {
             return Err(format!("{sub}: unknown option {flag} (see OnetDNS help)"));
+        }
+        if VALUE_FLAGS.contains(&flag.as_str()) && value.is_none_or(str::is_empty) {
+            return Err(format!("{sub}: {flag} needs a value"));
         }
     }
     Ok(())
@@ -272,7 +280,7 @@ pub(crate) fn parse_argv(argv: &[String]) -> Result<Command, String> {
     }
 
     if first.starts_with('-') {
-        reject_unknown_flags("run", argv)?;
+        check_flags("run", argv)?;
         return Ok(Command::Run {
             config: opt_path(argv, "--config"),
             no_web: argv.iter().any(|a| a == "--no-web"),
@@ -284,7 +292,7 @@ pub(crate) fn parse_argv(argv: &[String]) -> Result<Command, String> {
 }
 
 fn parse_subcommand(sub: &str, rest: &[String]) -> Result<Command, String> {
-    reject_unknown_flags(sub, rest)?;
+    check_flags(sub, rest)?;
     match sub {
         "-h" | "--help" | "help" => {
             print!("{HELP}");
@@ -539,6 +547,33 @@ mod tests {
                 Ok(Command::Run { .. })
             ),
             "아는 옵션만 주면 서버로 떠야 합니다"
+        );
+    }
+
+    #[test]
+    fn a_value_flag_without_its_value_is_rejected() {
+        let argv = |args: &[&str]| {
+            args.iter()
+                .map(|arg| (*arg).to_string())
+                .collect::<Vec<_>>()
+        };
+        for args in [
+            &["--cli", "check", "--config"][..],
+            &["--cli", "check", "--config="],
+            &["--config"],
+            &["--cli", "passwd", "--name"],
+        ] {
+            let Err(message) = parse_argv(&argv(args)) else {
+                panic!("값이 없는 옵션을 받았습니다: {args:?}");
+            };
+            assert!(message.contains("needs a value"), "{args:?}: {message}");
+        }
+        assert!(
+            matches!(
+                parse_argv(&argv(&["--cli", "check", "--config", "a.toml"])),
+                Ok(Command::Check { config: Some(_) })
+            ),
+            "값을 준 옵션은 받아야 합니다"
         );
     }
 }
