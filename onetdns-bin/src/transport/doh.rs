@@ -98,19 +98,21 @@ impl onetdns_http2::Web for DashboardConn<'_> {
     }
 }
 
-/// max-age for the response. RFC 8484 caps it at the smallest answer TTL, or the SOA MINIMUM for an
-/// empty answer; 0 when there is neither. Without it, intermediate caches would guess a lifetime
-/// and could keep the answer past its TTL.
+/// max-age for the response. RFC 8484 caps it at the smallest answer TTL and, for a negative
+/// answer, at the SOA MINIMUM, which also holds behind an alias; 0 when there is neither. Without
+/// it, intermediate caches would guess a lifetime and could keep the answer past its TTL.
 pub(crate) fn http_freshness_secs(msg: &Message) -> u32 {
-    if let Some(ttl) = msg.answers.iter().map(|record| record.ttl).min() {
-        return ttl;
-    }
-    msg.authorities
+    let negative = msg
+        .authorities
         .iter()
         .filter_map(|record| match &record.rdata {
             onetdns_proto::RData::Soa(soa) => Some(record.ttl.min(soa.minimum)),
             _ => None,
-        })
+        });
+    msg.answers
+        .iter()
+        .map(|record| record.ttl)
+        .chain(negative)
         .min()
         .unwrap_or(0)
 }
@@ -445,8 +447,23 @@ mod tests {
         let mut shorter_soa_ttl = Message::default();
         shorter_soa_ttl
             .authorities
-            .push(onetdns_proto::Record::new(name, 60, soa(300)));
+            .push(onetdns_proto::Record::new(name.clone(), 60, soa(300)));
         assert_eq!(http_freshness_secs(&shorter_soa_ttl), 60);
+
+        let mut behind_alias = Message::default();
+        behind_alias.answers.push(onetdns_proto::Record::new(
+            name.clone(),
+            120,
+            onetdns_proto::RData::Cname(onetdns_proto::Name::from_str("gone.example.com").unwrap()),
+        ));
+        behind_alias
+            .authorities
+            .push(onetdns_proto::Record::new(name, 3600, soa(5)));
+        assert_eq!(
+            http_freshness_secs(&behind_alias),
+            5,
+            "별칭 뒤 부정 응답도 SOA MINIMUM 을 넘지 못한다"
+        );
 
         assert_eq!(
             http_freshness_secs(&Message::default()),
