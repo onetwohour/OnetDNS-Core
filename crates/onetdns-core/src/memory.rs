@@ -203,7 +203,7 @@ impl Share {
                 budget.used.fetch_add(more, Ordering::Relaxed);
             }
             self.held.fetch_add(more, Ordering::Relaxed);
-        } else {
+        } else if target < current {
             let less = current - target;
             debug_assert!(less <= self.held(), "a share gave back more than it kept");
             self.held.fetch_sub(less, Ordering::Relaxed);

@@ -43,8 +43,6 @@ pub(super) const CRYPTO_CHUNK: usize = 900;
 /// Without it, one large offset could hold memory.
 pub(super) const MAX_CRYPTO_REASSEMBLY: u64 = 1 << 20;
 pub(super) const MAX_STREAM_REASSEMBLY: u64 = 1 << 18;
-/// Per-stream caps alone could be bypassed by opening many streams.
-pub(super) const MAX_CONNECTION_REASSEMBLY: u64 = 1 << 20;
 pub(super) const MAX_PENDING_FRAGMENTS: usize = 256;
 pub(super) const MAX_ACK_RANGES: usize = 32;
 /// Packet numbers remembered for duplicate detection; one u128 bitmap.
@@ -53,10 +51,10 @@ pub(super) const MAX_RECV_PACKET_HISTORY: usize = u128::BITS as usize;
 pub(super) const MAX_FLOW_CONTROL: u64 = 1 << 60;
 
 /// Clamps what this side advertises, whatever the configuration says: a large flow control window
-/// lets the peer hold that much of this side's memory.
+/// lets the peer hold that much of this side's memory. The connection window is the caller's to
+/// size, as [`super::Connection::allow_peer_data`] is.
 pub(super) fn normalize_local_transport_params(mut tp: TransportParams) -> TransportParams {
     tp.max_udp_payload_size = MAX_RECV_UDP_PAYLOAD;
-    tp.initial_max_data = tp.initial_max_data.min(MAX_CONNECTION_REASSEMBLY);
     tp.initial_max_stream_data_bidi_local = tp
         .initial_max_stream_data_bidi_local
         .clamp(1, MAX_STREAM_REASSEMBLY);
@@ -93,7 +91,6 @@ mod tests {
     /// A mismatch starves the peer or overflows this side.
     fn local_transport_params_match_receive_resource_limits() {
         let mut tp = TransportParams::server_defaults();
-        tp.initial_max_data = MAX_CONNECTION_REASSEMBLY + 1;
         tp.initial_max_stream_data_bidi_local = 0;
         tp.initial_max_stream_data_bidi_remote = MAX_STREAM_REASSEMBLY + 1;
         tp.initial_max_stream_data_uni = u64::MAX;
@@ -103,7 +100,6 @@ mod tests {
         let conn =
             Connection::new_server(server_cfg(vec![b"doq".to_vec()]), b"SERVERID".to_vec(), tp);
 
-        assert_eq!(conn.base_tp.initial_max_data, MAX_CONNECTION_REASSEMBLY);
         assert_eq!(conn.base_tp.initial_max_stream_data_bidi_local, 1);
         assert_eq!(
             conn.base_tp.initial_max_stream_data_bidi_remote,

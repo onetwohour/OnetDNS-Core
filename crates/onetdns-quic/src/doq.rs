@@ -12,6 +12,9 @@ pub const REQUEST_CANCELLED: u64 = 0x3;
 pub const EXCESSIVE_LOAD: u64 = 0x4;
 pub const UNSPECIFIED_ERROR: u64 = 0x5;
 
+/// What one stream carries at most: a DNS message after its 2-byte length.
+pub const MAX_STREAM_BYTES: usize = 2 + u16::MAX as usize;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DoqResponse {
     /// The DNS message the server sent back on the query's stream.

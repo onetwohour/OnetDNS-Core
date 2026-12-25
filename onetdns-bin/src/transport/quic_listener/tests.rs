@@ -358,12 +358,12 @@ fn waiting_queries_hold_their_connections_charge_until_answered() {
         release: released.into(),
     };
     let pool = WorkerPool::new(Arc::new(resolver), 1, None).unwrap();
-    let connection = budget.used();
     let mut charged = 0;
     let entry = table.conns.get_mut(&SERVER_KEY).unwrap();
     let ConnState::Open(conn) = &mut entry.state else {
         unreachable!()
     };
+    let connection = ConnEntry::<Connection>::holds(conn);
     let mut intake = Intake {
         key: SERVER_KEY,
         peer,
@@ -417,7 +417,8 @@ fn waiting_queries_hold_their_connections_charge_until_answered() {
 fn a_query_past_its_share_of_a_full_budget_closes_the_connection() {
     let peer: SocketAddr = "127.0.0.1:9".parse().unwrap();
     let (mut client, server) = handshaked_pair(b"doq");
-    let budget = Arc::new(Budget::new(OPENING));
+    let holds = ConnEntry::<Connection>::holds(&server);
+    let budget = Arc::new(Budget::new(holds));
     let mut table = conn_table::<Probe>(server, peer, budget.clone(), 0);
     let pool = WorkerPool::new(Arc::new(Idle(false)), 1, None).unwrap();
     let entry = table.conns.get_mut(&SERVER_KEY).unwrap();
@@ -440,10 +441,51 @@ fn a_query_past_its_share_of_a_full_budget_closes_the_connection() {
         "몫을 넘는 질의를 받았습니다"
     );
     assert_eq!(entry.inflight, 0);
-    assert_eq!(budget.used(), OPENING);
+    assert_eq!(budget.used(), holds);
     assert_eq!(
         delivered_close(&mut **conn, &mut client),
         Some((onetdns_quic::doq::EXCESSIVE_LOAD, None))
+    );
+}
+
+#[test]
+/// A query leaves its connection when it is taken, so the job is taken by a budget that fits the
+/// connection with the query, or without it and with the job, though not both.
+fn a_query_taken_from_its_connection_is_charged_once() {
+    let peer: SocketAddr = "127.0.0.1:9".parse().unwrap();
+    let (mut client, mut server) = handshaked_pair(b"doq");
+    client.send_dns_message(0, &[0; 4096]).unwrap();
+    pump(&mut client, &mut server);
+    let with_query = ConnEntry::<Connection>::holds(&server);
+    let (stream_id, query) = server.take_stream_requests().pop().unwrap();
+    let job_bytes = onetdns_core::workers::waiting_bytes::<QueryJob>() + query.capacity();
+    let budget = Arc::new(Budget::new(with_query + job_bytes - 1));
+    let mut table = conn_table::<Probe>(server, peer, budget, 0);
+    let pool = WorkerPool::new(Arc::new(Idle(false)), 1, None).unwrap();
+    let entry = table.conns.get_mut(&SERVER_KEY).unwrap();
+    // As the last settle left it, before the query was taken.
+    assert!(entry.memory.refresh(with_query));
+    let ConnState::Open(conn) = &mut entry.state else {
+        unreachable!()
+    };
+    let mut intake = Intake {
+        key: SERVER_KEY,
+        peer,
+        epoch: 7,
+        inflight: &mut entry.inflight,
+        flow: &mut entry.flow,
+        lease: &entry.memory,
+        largest: &mut entry.largest,
+        pool: &pool,
+    };
+    let job = QueryJob {
+        query,
+        ..query_job(&intake, stream_id)
+    };
+    assert_eq!(job.held(), job_bytes);
+    assert!(
+        intake.submit::<Probe>(conn, job),
+        "연결에서 꺼낸 질의를 연결과 질의에 두 번 청구했습니다"
     );
 }
 
@@ -862,11 +904,17 @@ fn a_connection_opens_only_when_the_budget_covers_what_it_opens_with() {
 #[test]
 /// A connection is first allowed as many streams as its lease has room for once it holds what it
 /// opens with, each with a query and an answer as large as a DNS message can be and room for one
-/// answer more kept, and at least one.
-fn a_connection_is_first_allowed_the_streams_its_lease_has_room_for() {
+/// answer more kept, and at least one. It may send a query that large on each of them, and never
+/// less than one DoQ stream can carry.
+fn a_connection_is_first_allowed_what_its_lease_has_room_for() {
     let stream = ConnEntry::<Connection>::STREAM + 2 * MAX_DNS_WIRE_LEN;
     let kept = MAX_DNS_WIRE_LEN;
-    for (room, first) in [(kept + stream - 1, 1), (kept + 3 * stream, 3)] {
+    let one = onetdns_quic::doq::MAX_STREAM_BYTES as u64;
+    let three = 3 * MAX_DNS_WIRE_LEN as u64;
+    for (room, first) in [
+        (kept + stream - 1, (1, one)),
+        (kept + 3 * stream, (3, three)),
+    ] {
         let client_socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
         let wait = RecvWait::new(Duration::from_millis(50));
         wait.install(&client_socket).unwrap();
@@ -886,9 +934,9 @@ fn a_connection_is_first_allowed_the_streams_its_lease_has_room_for() {
         assert_eq!(
             client
                 .peer_transport_params()
-                .map(|params| params.initial_max_streams_bidi),
+                .map(|params| (params.initial_max_streams_bidi, params.initial_max_data)),
             Some(first),
-            "남은 자리 {room} 바이트에 처음 허락한 스트림 수가 틀렸습니다"
+            "남은 자리 {room} 바이트에 처음 허락한 스트림 수와 데이터가 틀렸습니다"
         );
     }
 }
@@ -949,6 +997,12 @@ impl qworker::Resolve for Answers {
     }
 }
 
+fn busy_query() -> Vec<u8> {
+    Message::query(0, Name::from_str("busy.test").unwrap(), RecordType::A)
+        .try_encode()
+        .unwrap()
+}
+
 /// A DoQ client asking queries of a listener whose one worker answers with `answer` bytes.
 struct Busy {
     client: Connection,
@@ -990,15 +1044,18 @@ impl Busy {
     }
 
     fn ask(&mut self, queries: u64) {
-        let query = Message::query(0, Name::from_str("busy.test").unwrap(), RecordType::A)
-            .try_encode()
-            .unwrap();
+        self.ask_with(&busy_query(), queries);
+    }
+
+    fn ask_with(&mut self, query: &[u8], queries: u64) {
         for _ in 0..queries {
-            self.client
-                .send_dns_message(self.asked * 4, &query)
-                .unwrap();
+            self.client.send_dns_message(self.asked * 4, query).unwrap();
             self.asked += 1;
         }
+    }
+
+    fn budget(&self) -> &Budget {
+        self.listener.control.memory_budget()
     }
 
     /// Moves packets once. Fails if the server closed the connection or dropped an answer.
@@ -1077,6 +1134,61 @@ fn a_peer_waiting_on_the_workers_is_held_to_its_room() {
     );
     drop(held);
     busy.finish();
+}
+
+/// A query padded to the largest DNS message.
+fn largest_query() -> Vec<u8> {
+    let mut query = Message::query(0, Name::from_str("busy.test").unwrap(), RecordType::A);
+    let opt = onetdns_proto::Edns::default().try_to_record().unwrap();
+    query.additionals.push(opt);
+    query.pad_to(MAX_DNS_WIRE_LEN).unwrap();
+    let wire = query.try_encode().unwrap();
+    assert_eq!(wire.len(), MAX_DNS_WIRE_LEN);
+    wire
+}
+
+#[test]
+/// What a peer's taken queries held comes back to it, so it may send more query bytes than it was
+/// first allowed. Its window then follows queries far smaller than a DNS message can be, yet a
+/// query as large as that still gets through.
+fn a_peer_sends_past_its_first_window_and_then_its_largest_query() {
+    let mut busy = Busy::new(100, Arc::default(), 256 << 10);
+    busy.ask(1);
+    busy.finish();
+    let first = busy
+        .client
+        .peer_transport_params()
+        .map(|params| params.initial_max_data)
+        .unwrap();
+    let stream = 2 + busy_query().len() as u64;
+    busy.ask(first / stream + 1);
+    busy.finish();
+    busy.ask_with(&largest_query(), 1);
+    busy.finish();
+}
+
+#[test]
+/// A peer whose requests never end can send only its window of them, so it waits instead of its
+/// connection being closed once their data fills the budget.
+fn unfinished_requests_are_held_to_the_window() {
+    let mut busy = Busy::new(100, Arc::default(), 256 << 10);
+    busy.ask(1);
+    busy.finish();
+    let before = busy.budget().used();
+    // Each length prefix asks for more than follows, and together they are more than the budget.
+    let unfinished = [0xff; 4096];
+    let streams = (busy.budget().limit() / unfinished.len()) as u64 * 2;
+    for index in 0..streams {
+        let id = (busy.asked + index) * 4;
+        busy.client.send_stream(id, &unfinished, false).unwrap();
+    }
+    for _ in 0..40 {
+        busy.exchange();
+    }
+    assert!(
+        busy.budget().used() >= before + onetdns_quic::doq::MAX_STREAM_BYTES / 2,
+        "대조군이 무효입니다. 끝나지 않은 요청이 창의 절반도 오지 않았습니다"
+    );
 }
 
 /// On loopback anything sent arrives at once.

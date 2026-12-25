@@ -53,8 +53,12 @@ pub(crate) trait ServerConn {
     fn retained_payload_bytes(&self) -> usize;
     /// What a stream the peer opens makes the connection keep at the least.
     const PEER_STREAM_BYTES: usize;
+    /// The most stream data one request takes.
+    const REQUEST_BYTES: usize;
     /// See [`Connection::allow_peer_streams`].
     fn allow_peer_streams(&mut self, open: u64);
+    /// See [`Connection::allow_peer_data`].
+    fn allow_peer_data(&mut self, window: u64);
     /// For logging only.
     fn take_diagnostic(&mut self) -> Option<QuicDiagnostic>;
 }
@@ -85,8 +89,12 @@ impl ServerConn for Connection {
         Connection::retained_payload_bytes(self)
     }
     const PEER_STREAM_BYTES: usize = Connection::PEER_STREAM_BYTES;
+    const REQUEST_BYTES: usize = onetdns_quic::doq::MAX_STREAM_BYTES;
     fn allow_peer_streams(&mut self, open: u64) {
         Connection::allow_peer_streams(self, open);
+    }
+    fn allow_peer_data(&mut self, window: u64) {
+        Connection::allow_peer_data(self, window);
     }
     fn take_diagnostic(&mut self) -> Option<QuicDiagnostic> {
         Connection::take_diagnostic(self)
@@ -119,8 +127,12 @@ impl ServerConn for H3Connection {
         H3Connection::retained_payload_bytes(self)
     }
     const PEER_STREAM_BYTES: usize = H3Connection::PEER_STREAM_BYTES;
+    const REQUEST_BYTES: usize = H3Connection::MAX_REQUEST_BYTES;
     fn allow_peer_streams(&mut self, open: u64) {
         self.conn_mut().allow_peer_streams(open);
+    }
+    fn allow_peer_data(&mut self, window: u64) {
+        self.conn_mut().allow_peer_data(window);
     }
     fn take_diagnostic(&mut self) -> Option<QuicDiagnostic> {
         self.conn_mut().take_diagnostic()
@@ -216,9 +228,10 @@ impl Intake<'_> {
     /// closed and the query dropped. Streams are allowed by the room their queries and answers take
     /// at the largest the connection has had ([`ConnEntry::settle`]), so this happens when a query
     /// or an answer is larger than any before it, or when the budget filled after the streams were
-    /// allowed.
+    /// allowed. The query has left the connection, so the connection is charged what it holds
+    /// without it first.
     pub(crate) fn submit<S: QuicService>(&mut self, conn: &mut S::Conn, mut job: QueryJob) -> bool {
-        if !job.charge.set(job.held()) {
+        if !self.lease.refresh(ConnEntry::<S::Conn>::holds(conn)) || !job.charge.set(job.held()) {
             observe::record_error(
                 S::NAME,
                 "memory_budget",
@@ -669,10 +682,10 @@ impl<S: QuicService> Listener<S> {
         send_datagram(&self.socket, &retry, peer, S::NAME, "send_retry");
     }
 
-    /// Opens the connection a Retry token admitted, with as many streams as its lease has room
-    /// for, and at least one: until the connection has had a query, a stream is sized for the
-    /// largest DNS messages. False when the memory budget cannot hold it with what a stream holds
-    /// besides its query and answer.
+    /// Opens the connection a Retry token admitted, with as many streams and as much data as its
+    /// lease has room for, and at least one stream: until the connection has had a query, a stream
+    /// is sized for the largest DNS messages. False when the memory budget cannot hold it with what
+    /// a stream holds besides its query and answer.
     fn open(
         &mut self,
         key: ConnKey,
@@ -698,8 +711,9 @@ impl<S: QuicService> Listener<S> {
             return false;
         };
         let mut transport = self.base_tp.clone();
-        transport.initial_max_streams_bidi =
-            ConnEntry::<S::Conn>::streams_room(memory.room(), Largest::default()).max(1);
+        let open = ConnEntry::<S::Conn>::streams_room(memory.room(), Largest::default()).max(1);
+        transport.initial_max_streams_bidi = open;
+        transport.initial_max_data = ConnEntry::<S::Conn>::data_room(open, Largest::default());
         transport.original_destination_connection_id = Some(original_dcid);
         transport.retry_source_connection_id = Some(key.to_vec());
         transport.stateless_reset_token = Some(self.reset_key.token(&key));

@@ -45,6 +45,9 @@ impl H3Connection {
     pub const PEER_STREAM_BYTES: usize =
         Connection::PEER_STREAM_BYTES + hash_map_entry_bytes::<u64, Vec<u8>>();
 
+    /// The most a request stream may carry; more closes the connection with H3_EXCESSIVE_LOAD.
+    pub const MAX_REQUEST_BYTES: usize = MAX_H3_STREAM_BUFFER;
+
     pub fn new(mut conn: Connection) -> Self {
         conn.read_streams_as_they_arrive();
         H3Connection {

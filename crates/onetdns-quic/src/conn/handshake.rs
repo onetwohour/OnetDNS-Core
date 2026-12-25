@@ -8,7 +8,7 @@ use onetdns_tls::TlsError;
 use super::cid::PeerCid;
 use super::error::{QuicDiagnostic, QuicError, TRANSPORT_PARAMETER_ERROR};
 use super::keys::level_space;
-use super::limits::{MAX_CONNECTION_REASSEMBLY, MAX_CRYPTO_REASSEMBLY};
+use super::limits::MAX_CRYPTO_REASSEMBLY;
 use super::{Connection, Role, SpaceState, APP, INITIAL};
 use crate::frame::Frame;
 use crate::packet::MAX_RETRY_TOKEN;
@@ -216,10 +216,6 @@ impl Connection {
             self.handshake_resumed = resumed;
             self.handshake_early_accepted = early_accepted;
             self.client_auth_identity = client_identity.map(Arc::from);
-            if self.local_max_data < MAX_CONNECTION_REASSEMBLY {
-                self.local_max_data = MAX_CONNECTION_REASSEMBLY;
-                self.queue_superseding(Frame::MaxData(self.local_max_data));
-            }
 
             if self.role == Role::Server {
                 // Under RFC 9001 a server's handshake is confirmed when it completes; the client's

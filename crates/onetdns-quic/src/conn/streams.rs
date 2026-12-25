@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use super::error::QuicError;
-use super::limits::{MAX_CONNECTION_REASSEMBLY, MAX_FLOW_CONTROL, MAX_STREAM_REASSEMBLY};
+use super::limits::{MAX_FLOW_CONTROL, MAX_STREAM_REASSEMBLY};
 use super::memory::hash_map_entry_bytes;
 use super::pending::PendingStreamSend;
 use super::reassembly::Reasm;
@@ -157,7 +157,7 @@ impl Connection {
         self.remove_recv_stream(id);
         self.local_stream_max.remove(&id);
         self.mark_recv_stream_closed(id);
-        self.replenish_connection_credit(final_size.saturating_sub(app_consumed));
+        self.data_taken();
         let request = !self.initiated_locally(id) && id & 0x02 == 0;
         if request && !self.send_part_ended(id) {
             self.abort_send(id, error_code);
@@ -272,6 +272,32 @@ impl Connection {
         }
     }
 
+    /// Lets the peer have `window` bytes of stream data that the caller has not taken. Like
+    /// [`Connection::allow_peer_streams`], the limit never goes down and is raised once the peer
+    /// has used half of what it may send. A server's limit rises only by this call; a client's also
+    /// rises as its caller takes data, keeping its first window.
+    pub fn allow_peer_data(&mut self, window: u64) {
+        if self.closed {
+            return;
+        }
+        let received = self.recv_total_highest;
+        let taken = received.saturating_sub(self.recv_buffered);
+        let max = taken.saturating_add(window).min(MAX_FLOW_CONTROL);
+        let unused = self.local_max_data.saturating_sub(received);
+        if max > self.local_max_data && unused <= (max - received) / 2 {
+            self.local_max_data = max;
+            self.queue_superseding(Frame::MaxData(max));
+        }
+    }
+
+    /// A server's caller holds what it takes until it answers, so only the caller knows when
+    /// that room is free again.
+    fn data_taken(&mut self) {
+        if self.role == Role::Client {
+            self.allow_peer_data(self.base_tp.initial_max_data);
+        }
+    }
+
     /// Whether STOP_SENDING or MAX_STREAM_DATA, which refer to this side's sending part, may arrive
     /// for this stream. Under RFC 9000 those frames can also open a peer's bidirectional stream, so
     /// for a peer stream with no data yet only the stream limit is checked.
@@ -338,15 +364,11 @@ impl Connection {
                 .recv_total_highest
                 .checked_add(delta)
                 .ok_or(QuicError::FlowControl)?;
-            let next_buffered = self
-                .recv_buffered
-                .checked_add(delta)
-                .ok_or(QuicError::FlowControl)?;
-            if next_total > self.local_max_data || next_buffered > MAX_CONNECTION_REASSEMBLY {
+            if next_total > self.local_max_data {
                 return Err(QuicError::FlowControl);
             }
             self.recv_total_highest = next_total;
-            self.recv_buffered = next_buffered;
+            self.recv_buffered += delta;
             sr.highest_offset = end;
         }
         let held = sr.held();
@@ -401,6 +423,7 @@ impl Connection {
             message.drain(..2);
             out.push((id, message));
         }
+        self.data_taken();
         out
     }
 
@@ -465,7 +488,6 @@ impl Connection {
                     .min(stream.highest_offset);
             }
             self.recv_buffered = self.recv_buffered.saturating_sub(consumed);
-            self.replenish_connection_credit(consumed);
             if !finished.contains(&id) {
                 self.extend_recv_stream_credit(id, consumed);
             }
@@ -473,6 +495,7 @@ impl Connection {
         for id in &finished {
             self.release_recv_stream(*id);
         }
+        self.data_taken();
         events
     }
 
@@ -480,15 +503,14 @@ impl Connection {
         std::mem::take(&mut self.reset_streams)
     }
 
-    /// Ends the stream's receive part and returns the data it kept whole. What the caller has not
-    /// taken counts as read, so it goes back to the peer as connection credit.
+    /// Ends the stream's receive part and returns the data it kept whole, which no longer counts as
+    /// buffered.
     fn release_recv_stream(&mut self, id: u64) -> Option<Vec<u8>> {
         let stream = self.remove_recv_stream(id)?;
         let remaining = stream.highest_offset.saturating_sub(stream.app_consumed);
         self.recv_buffered = self.recv_buffered.saturating_sub(remaining);
         self.local_stream_max.remove(&id);
         self.mark_recv_stream_closed(id);
-        self.replenish_connection_credit(remaining);
         self.retire_peer_stream(id);
         Some(stream.buf)
     }
@@ -497,18 +519,6 @@ impl Connection {
         let stream = self.streams.remove(&id)?;
         self.recv_payload -= stream.held();
         Some(stream)
-    }
-
-    /// Sent only once enough has accumulated; updating on every read would send too many frames.
-    fn replenish_connection_credit(&mut self, consumed: u64) {
-        if consumed == 0 {
-            return;
-        }
-        self.local_max_data = self
-            .local_max_data
-            .saturating_add(consumed)
-            .min(MAX_FLOW_CONTROL);
-        self.queue_superseding(Frame::MaxData(self.local_max_data));
     }
 
     fn extend_recv_stream_credit(&mut self, id: u64, consumed: u64) {

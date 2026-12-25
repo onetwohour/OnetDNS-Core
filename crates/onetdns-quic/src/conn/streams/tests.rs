@@ -354,8 +354,11 @@ fn loopback_doq_query_response() {
 /// The flow control credit a finished request frees goes in the packet that acknowledges the
 /// request. With room for one stream at a time, the stream it held goes back with the response.
 fn request_credit_is_never_sent_alone() {
+    // One request uses half of it, so taking each one raises the limit.
+    let window = 2 * (2 + b"query".len() as u64);
     let mut server_tp = TransportParams::server_defaults();
     server_tp.initial_max_streams_bidi = 1;
+    server_tp.initial_max_data = window;
     let mut server = Connection::new_server(
         server_cfg(vec![b"doq".to_vec()]),
         b"SERVERID".to_vec(),
@@ -379,6 +382,7 @@ fn request_credit_is_never_sent_alone() {
     }
     assert_eq!(server.take_stream_requests(), vec![(0, b"query".to_vec())]);
     server.allow_peer_streams(1);
+    server.allow_peer_data(window);
     let acknowledgment: Vec<_> = std::iter::from_fn(|| server.next_datagram()).collect();
     assert_eq!(
         acknowledgment.len(),
@@ -395,6 +399,7 @@ fn request_credit_is_never_sent_alone() {
     );
     server.send_dns_message(0, b"response").unwrap();
     server.allow_peer_streams(1);
+    server.allow_peer_data(window);
     let response: Vec<_> = std::iter::from_fn(|| server.next_datagram()).collect();
     assert_eq!(response.len(), 1);
     assert!(
@@ -416,6 +421,7 @@ fn request_credit_is_never_sent_alone() {
     assert_eq!(server.take_stream_requests(), vec![(4, b"query".to_vec())]);
     server.send_dns_message(4, b"response").unwrap();
     server.allow_peer_streams(1);
+    server.allow_peer_data(window);
     assert_eq!(
         std::iter::from_fn(|| server.next_datagram()).count(),
         1,
@@ -424,6 +430,8 @@ fn request_credit_is_never_sent_alone() {
 }
 
 #[test]
+/// Two requests need more than the first window, so the second one goes through only on the
+/// credit the first one freed.
 fn completed_stream_replenishes_stream_and_connection_credit() {
     let mut server_tp = TransportParams::server_defaults();
     server_tp.initial_max_streams_bidi = 1;
@@ -449,6 +457,7 @@ fn completed_stream_replenishes_stream_and_connection_credit() {
         assert_eq!(requests, vec![(stream_id, query.to_vec())]);
         server.send_dns_message(stream_id, b"response").unwrap();
         server.allow_peer_streams(1);
+        server.allow_peer_data(32);
         pump(&mut client, &mut server);
         assert_eq!(
             client.take_stream_requests(),
@@ -569,6 +578,8 @@ fn a_doq_length_that_disagrees_with_the_stream_closes_the_connection() {
 }
 
 #[test]
+/// A server's connection limit stays where it is when the caller takes data, since the caller
+/// still holds it, and slides only when the caller allows the window again.
 fn application_reads_release_buffer_and_slide_flow_control_windows() {
     let mut tp = TransportParams::server_defaults();
     tp.initial_max_data = 4;
@@ -583,13 +594,19 @@ fn application_reads_release_buffer_and_slide_flow_control_windows() {
     assert_eq!(conn.take_readable(), vec![(0, b"ab".to_vec(), false)]);
     assert_eq!(conn.recv_buffered, 0);
     assert_eq!(conn.streams[&0].app_consumed, 2);
-    assert_eq!(conn.local_max_data, 6);
+    assert_eq!(
+        conn.local_max_data, 4,
+        "서버가 꺼낸 데이터만큼 연결 한도를 올렸습니다"
+    );
     assert_eq!(conn.local_stream_max[&0], MAX_STREAM_REASSEMBLY + 2);
+    conn.allow_peer_data(4);
+    assert_eq!(conn.local_max_data, 6);
 
     conn.on_stream(0, 2, false, b"cdef".to_vec()).unwrap();
     assert_eq!(conn.take_readable(), vec![(0, b"cdef".to_vec(), false)]);
     assert_eq!(conn.recv_buffered, 0);
     assert_eq!(conn.streams[&0].app_consumed, 6);
+    conn.allow_peer_data(4);
     assert_eq!(conn.local_max_data, 10);
 }
 
@@ -605,13 +622,56 @@ fn reset_after_application_read_releases_only_unconsumed_credit() {
 
     conn.on_stream(0, 0, false, b"ab".to_vec()).unwrap();
     conn.take_readable();
+    conn.allow_peer_data(4);
     assert_eq!(conn.local_max_data, 6);
 
     conn.on_reset_stream(0, 0x10, 5).unwrap();
+    conn.allow_peer_data(4);
     assert_eq!(conn.local_max_data, 9);
     assert_eq!(conn.recv_buffered, 0);
     assert!(!conn.local_stream_max.contains_key(&0));
     assert_eq!(conn.take_resets(), vec![(0, 0x10)]);
+}
+
+#[test]
+/// A client holds nothing for later once it takes an answer, so its limit rises as it takes data,
+/// keeping its first window, once the peer has used half of what it may send.
+fn a_client_keeps_its_first_window_as_it_takes_data() {
+    let mut tp = TransportParams::client_defaults();
+    tp.initial_max_data = 8;
+    let mut client = Connection::new_client(
+        client_cfg(vec![b"doq".to_vec()]),
+        b"INITDCID".to_vec(),
+        b"CLIENTID".to_vec(),
+        tp,
+    )
+    .unwrap();
+    let raised = |conn: &Connection| -> Vec<u64> {
+        conn.out_limits
+            .iter()
+            .filter_map(|frame| match frame {
+                Frame::MaxData(max) => Some(*max),
+                _ => None,
+            })
+            .collect()
+    };
+    for id in [0, 4] {
+        client.send_dns_message(id, b"query").unwrap();
+    }
+
+    client.on_stream(0, 0, true, b"\x00\x01a".to_vec()).unwrap();
+    assert_eq!(client.take_stream_requests(), vec![(0, b"a".to_vec())]);
+    assert!(
+        raised(&client).is_empty(),
+        "상대가 창의 절반을 쓰기 전에 한도를 올렸습니다"
+    );
+
+    client
+        .on_stream(4, 0, true, b"\x00\x02ab".to_vec())
+        .unwrap();
+    assert!(raised(&client).is_empty(), "꺼내기 전에 한도를 올렸습니다");
+    assert_eq!(client.take_stream_requests(), vec![(4, b"ab".to_vec())]);
+    assert_eq!(raised(&client), vec![7 + 8]);
 }
 
 #[test]
@@ -642,12 +702,15 @@ fn one_byte_initial_stream_window_progresses_large_doq_message() {
 }
 
 #[test]
+/// Nor is its credit freed twice. The request is half the window, so credit freed twice would
+/// raise the limit again.
 fn retransmitted_stream_after_application_release_is_not_delivered_twice() {
-    let mut conn = Connection::new_server(
-        server_cfg(vec![b"doq".to_vec()]),
-        b"SERVERID".to_vec(),
-        TransportParams::server_defaults(),
-    );
+    let request = b"\x00\x03dns";
+    let window = 2 * request.len() as u64;
+    let mut tp = TransportParams::server_defaults();
+    tp.initial_max_data = window;
+    let mut conn =
+        Connection::new_server(server_cfg(vec![b"doq".to_vec()]), b"SERVERID".to_vec(), tp);
     let mut payload = Vec::new();
     frame::encode(
         &mut payload,
@@ -655,16 +718,19 @@ fn retransmitted_stream_after_application_release_is_not_delivered_twice() {
             id: 0,
             offset: 0,
             fin: true,
-            data: b"\x00\x03dns".to_vec(),
+            data: request.to_vec(),
         },
     );
 
     conn.process_packet(APP, 1, &payload).unwrap();
     assert_eq!(conn.take_stream_requests(), vec![(0, b"dns".to_vec())]);
+    conn.allow_peer_data(window);
     let max_data_after_release = conn.local_max_data;
+    assert!(max_data_after_release > window);
 
     conn.process_packet(APP, 2, &payload).unwrap();
     assert!(conn.take_stream_requests().is_empty());
+    conn.allow_peer_data(window);
     assert_eq!(conn.local_max_data, max_data_after_release);
 }
 
@@ -789,12 +855,13 @@ fn a_stream_reset_before_it_is_taken_is_not_handed_on() {
 /// A request reset before its end never gets an answer, so this side resets its part too, once,
 /// and the stream is done, once, whether or not STOP_SENDING follows.
 fn reset_stream_releases_credit_once_and_reports_cancellation() {
-    let mut conn = Connection::new_server(
-        server_cfg(vec![b"doq".to_vec()]),
-        b"SERVERID".to_vec(),
-        TransportParams::server_defaults(),
-    );
-    let initial_data = conn.local_max_data;
+    // The reset stream is half of it, so credit released twice would raise the limit again.
+    let final_size = 12;
+    let initial_data = 2 * final_size;
+    let mut tp = TransportParams::server_defaults();
+    tp.initial_max_data = initial_data;
+    let mut conn =
+        Connection::new_server(server_cfg(vec![b"doq".to_vec()]), b"SERVERID".to_vec(), tp);
     let resets_sent = |conn: &Connection| {
         conn.out_frames_app
             .iter()
@@ -812,18 +879,20 @@ fn reset_stream_releases_credit_once_and_reports_cancellation() {
     };
 
     conn.on_stream(0, 0, false, b"partial".to_vec()).unwrap();
-    conn.on_reset_stream(0, 0x10, 12).unwrap();
+    conn.on_reset_stream(0, 0x10, final_size).unwrap();
+    conn.allow_peer_data(initial_data);
 
     assert_eq!(conn.take_resets(), vec![(0, 0x10)]);
     assert_eq!(conn.recv_buffered, 0);
-    assert_eq!(conn.local_max_data, initial_data + 12);
+    assert_eq!(conn.local_max_data, initial_data + final_size);
     assert_eq!(conn.peer_retired_bidi, 1);
     assert_eq!(resets_sent(&conn), 1);
 
-    conn.on_reset_stream(0, 0x10, 12).unwrap();
+    conn.on_reset_stream(0, 0x10, final_size).unwrap();
     conn.on_stop_sending(0, 0x10).unwrap();
+    conn.allow_peer_data(initial_data);
     assert!(conn.take_resets().is_empty());
-    assert_eq!(conn.local_max_data, initial_data + 12);
+    assert_eq!(conn.local_max_data, initial_data + final_size);
     assert_eq!(conn.peer_retired_bidi, 1);
     assert_eq!(resets_sent(&conn), 1);
     assert!(conn.on_stream(0, 0, true, b"duplicate".to_vec()).is_ok());

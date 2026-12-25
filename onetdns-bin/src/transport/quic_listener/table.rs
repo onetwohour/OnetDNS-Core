@@ -92,6 +92,11 @@ impl<C: ServerConn> ConnEntry<C> {
     pub(super) const STREAM: usize =
         C::PEER_STREAM_BYTES + waiting_bytes::<QueryJob>() + queue_entry_bytes::<QueryDone>();
 
+    /// What an open connection holds: its entry, its state and the payload it keeps.
+    pub(super) fn holds(conn: &C) -> usize {
+        Self::OPENING + conn.retained_payload_bytes()
+    }
+
     /// The streams the peer may have open at once in `room`, each holding [`Self::STREAM`], a query
     /// and an answer as large as `largest` allows. Room for one answer more is kept: the answer
     /// being framed holds the frames cut from it besides its data until its last frame is cut.
@@ -100,10 +105,19 @@ impl<C: ServerConn> ConnEntry<C> {
         (room.saturating_sub(largest.answer_bytes()) / stream) as u64
     }
 
-    /// Lets the peer have as many streams open as the lease has room for with what the connection
-    /// holds now, sends the output of an open connection with that credit in it, and charges its
-    /// lease what it then holds, closing it with excessive load if that is more than its share of
-    /// a full budget. False when closed; the caller then retires it.
+    /// The stream data the peer may have sent that the connection has not taken: a query as large
+    /// as `largest` allows on each of `open` streams. It is never less than the largest request a
+    /// stream may carry, since the room a request holds comes back only once it is whole.
+    pub(super) fn data_room(open: u64, largest: Largest) -> u64 {
+        open.saturating_mul(largest.query_bytes() as u64)
+            .max(C::REQUEST_BYTES as u64)
+    }
+
+    /// Lets the peer have as many streams open and as much data not yet taken as the lease has
+    /// room for with what the connection holds now, sends the output of an open connection with
+    /// that credit in it, and charges its lease what it then holds, closing it with excessive load
+    /// if that is more than its share of a full budget. False when closed; the caller then retires
+    /// it.
     pub(super) fn settle<S: QuicService<Conn = C>>(
         &mut self,
         socket: &UdpSocket,
@@ -112,15 +126,12 @@ impl<C: ServerConn> ConnEntry<C> {
         let ConnState::Open(conn) = &mut self.state else {
             return false;
         };
-        let room = self
-            .memory
-            .room_with(Self::OPENING + conn.retained_payload_bytes());
-        conn.allow_peer_streams(Self::streams_room(room, self.largest));
+        let room = self.memory.room_with(Self::holds(conn));
+        let open = Self::streams_room(room, self.largest);
+        conn.allow_peer_streams(open);
+        conn.allow_peer_data(Self::data_room(open, self.largest));
         flush(&mut **conn, self.peer, socket, S::NAME, stage);
-        if !self
-            .memory
-            .refresh(Self::OPENING + conn.retained_payload_bytes())
-        {
+        if !self.memory.refresh(Self::holds(conn)) {
             observe::record_error(
                 S::NAME,
                 "memory_budget",
