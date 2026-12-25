@@ -844,7 +844,8 @@ fn is_dnssec_only_type(rtype: ApRt) -> bool {
 
 /// The recursive resolver always asks upstream with DO set, so it holds signatures for clients that
 /// want them; clients that did not ask get none, since they would only grow the response toward
-/// truncation.
+/// truncation. Answers of the type a client asked for are what it asked for, so they stay
+/// (RFC 4035).
 pub(crate) fn strip_dnssec_unless_requested(request: &Message, response: &mut Message) {
     let carries_dnssec = |section: &[ApRecord]| {
         section
@@ -861,7 +862,10 @@ pub(crate) fn strip_dnssec_unless_requested(request: &Message, response: &mut Me
         return;
     }
     let keep = |record: &ApRecord| !is_dnssec_only_type(record.rtype);
-    response.answers.retain(keep);
+    let asked = request.questions.first().map(|question| question.qtype);
+    response
+        .answers
+        .retain(|record| keep(record) || Some(record.rtype) == asked);
     response.authorities.retain(keep);
     response.additionals.retain(keep);
 }

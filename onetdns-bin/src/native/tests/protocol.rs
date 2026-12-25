@@ -123,6 +123,20 @@ fn dnssec_records_go_only_to_clients_that_asked_for_them() {
         "직접 물을 수 있는 종류를 걷어냈습니다"
     );
 
+    // Signatures asked for are the answer, though the proof beside them is not.
+    let mut signatures_request = plain_request.clone();
+    signatures_request.questions[0].qtype = ApRt::RRSIG;
+    let mut signatures = signed_response();
+    strip_dnssec_unless_requested(&signatures_request, &mut signatures);
+    assert_eq!(
+        (
+            count(&signatures, ApRt::RRSIG),
+            count(&signatures, ApRt::NSEC)
+        ),
+        (1, 0),
+        "직접 물은 서명만 남겨야 합니다"
+    );
+
     // Control: a DO client gets them, so stripping cannot be unconditional.
     let mut do_request = Message::query(1, name.clone(), ApRt::A);
     let mut edns = Edns::default();
