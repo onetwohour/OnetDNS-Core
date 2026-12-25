@@ -3,6 +3,8 @@
 //! room to read one file two ways, which ends in a configuration nobody intended.
 
 use std::collections::BTreeMap;
+
+use onetdns_core::memory::tree_bytes;
 use zeroize::Zeroizing;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -611,28 +613,6 @@ const ERROR_BYTES: usize = 3 * (128 + 10 * EXCERPT_BYTES) + 4 * EXCERPT_BYTES;
 /// A string's first buffer.
 const STRING_START: usize = 8;
 
-/// What std's `BTreeMap` from `K` to `V` holds when only inserted into: n entries hold at most
-/// `first + n * each`. A node holds up to 11 entries beside a parent pointer and two `u16`s, and an
-/// inner node adds 12 child pointers. The first 11 entries fit one leaf. A split leaves at least 5
-/// entries on each side, so after it every node but the root holds at least 5, and the inner nodes
-/// hold one entry fewer than there are leaves: n entries fill at most (n + 1)/6 leaves and
-/// (n + 19)/30 inner nodes.
-const fn btree<K, V>() -> (usize, usize) {
-    let mut align = align_of::<usize>();
-    if align_of::<K>() > align {
-        align = align_of::<K>();
-    }
-    if align_of::<V>() > align {
-        align = align_of::<V>();
-    }
-    let leaf =
-        (size_of::<usize>() + 4 + 11 * (size_of::<K>() + size_of::<V>())).next_multiple_of(align);
-    let inner = (leaf + 12 * size_of::<usize>()).next_multiple_of(align);
-    let split = (5 * leaf + 19 * inner).div_ceil(30);
-    let first = if split > leaf { split } else { leaf };
-    (first, (5 * leaf + inner).div_ceil(30))
-}
-
 fn token_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.' | b'+')
 }
@@ -656,8 +636,8 @@ fn string_end(s: &[u8], mut i: usize, quote: u8) -> usize {
 /// does and counts the slots each byte can make.
 pub fn memory_bound(text: &str) -> usize {
     let s = text.strip_prefix(UTF8_BOM).unwrap_or(text).as_bytes();
-    let (table, entry) = btree::<String, Value>();
-    let (set, set_entry) = btree::<String, ()>();
+    let (table, entry) = tree_bytes::<String, Value>();
+    let (set, set_entry) = tree_bytes::<String, ()>();
     let (value, top) = (size_of::<Value>(), size_of::<TopEntry>());
     // `parse` fills tables, and `top_entries` a list of entries and sets of keys; a slot costs what
     // the dearer of the two pays for it. A header's table gets its first leaf with its first key.

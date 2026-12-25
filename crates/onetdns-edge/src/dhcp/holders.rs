@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr};
 
 use onetdns_core::mac::{names_device, MacText};
+use onetdns_core::memory::map_entry_bytes;
 
 use super::Lease;
 
@@ -16,8 +17,8 @@ pub struct LeaseHolders {
 }
 
 impl LeaseHolders {
-    /// What one lease adds: the device on its address.
-    pub(super) const LEASE_BYTES: usize = size_of::<(u32, Option<MacText>)>();
+    /// What one lease adds: the slots of the device on its address.
+    pub(super) const LEASE_BYTES: usize = map_entry_bytes::<(u32, Option<MacText>)>();
 
     pub(super) fn of<'a>(leases: impl Iterator<Item = &'a Lease>) -> Self {
         leases

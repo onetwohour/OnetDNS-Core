@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::net::Ipv6Addr;
 
-use onetdns_core::memory::Holder;
+use onetdns_core::memory::{map_entry_bytes, Holder};
 use onetdns_core::shrink_if_sparse;
 use onetdns_core::{to_hex, uptime, Clocks};
 
@@ -13,9 +13,9 @@ use super::store::{lease_file_text, load_leases6};
 use super::Dhcp6Config;
 use crate::dhcp::FreeAddresses;
 
-/// The most one binding or declined address holds. A binding holds the most: the key of its IA,
-/// which the client chose, and the run of free addresses its address splits off.
-const ENTRY_BYTES: usize = size_of::<(Box<[u8]>, Binding)>()
+/// The most one binding or declined address holds. A binding holds the most: its slots, the key of
+/// its IA, which the client chose, and the run of free addresses its address splits off.
+const ENTRY_BYTES: usize = map_entry_bytes::<(Box<[u8]>, Binding)>()
     + MAX_DUID_LEN
     + size_of::<[u8; 4]>()
     + FreeAddresses::TAKEN_BYTES;

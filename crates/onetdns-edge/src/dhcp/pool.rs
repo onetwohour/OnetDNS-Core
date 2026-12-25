@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::net::Ipv4Addr;
 use std::sync::Arc;
 
-use onetdns_core::memory::Holder;
+use onetdns_core::memory::{map_entry_bytes, Holder};
 use onetdns_core::{shrink_if_sparse, uptime, Clocks, SnapshotCell};
 
 use super::addresses::AddressUse;
@@ -36,9 +36,10 @@ fn range_len(cfg: &DhcpConfig) -> usize {
         .saturating_add(1)
 }
 
-/// The most one lease, offer or declined address holds. A lease holds the most: the identity and
-/// hostname its client chose, and what it adds to the name, holder and address tables.
-const ENTRY_BYTES: usize = size_of::<(ClientIdentity, Lease)>()
+/// The most one lease, offer or declined address holds. A lease holds the most: its slots in the
+/// lease table, the identity and hostname its client chose, and what it adds to the name, holder
+/// and address tables.
+const ENTRY_BYTES: usize = map_entry_bytes::<(ClientIdentity, Lease)>()
     + ClientIdentity::MAX_HEAP
     + MAX_HOSTNAME
     + LeaseNames::LEASE_BYTES

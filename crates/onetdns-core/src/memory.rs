@@ -91,6 +91,28 @@ pub const fn map_entry_bytes<T>() -> usize {
     (32 * (size_of::<T>() + 1)).div_ceil(7)
 }
 
+/// What a std `BTreeMap` from `K` to `V`, or a `BTreeSet` of `K` with `V` as `()`, holds: n
+/// entries hold at most `first + n * each`. A node holds up to 11 entries beside a parent pointer
+/// and two `u16`s, and an inner node adds 12 child pointers. The first 11 entries fit one leaf. A
+/// split leaves at least 5 entries on each side, and a removal that leaves fewer merges or refills
+/// the node, so every node but the root holds at least 5, and the inner nodes hold one entry fewer
+/// than there are leaves: n entries fill at most (n + 1)/6 leaves and (n + 19)/30 inner nodes.
+pub const fn tree_bytes<K, V>() -> (usize, usize) {
+    let mut align = align_of::<usize>();
+    if align_of::<K>() > align {
+        align = align_of::<K>();
+    }
+    if align_of::<V>() > align {
+        align = align_of::<V>();
+    }
+    let leaf =
+        (size_of::<usize>() + 4 + 11 * (size_of::<K>() + size_of::<V>())).next_multiple_of(align);
+    let inner = (leaf + 12 * size_of::<usize>()).next_multiple_of(align);
+    let split = (5 * leaf + 19 * inner).div_ceil(30);
+    let first = if split > leaf { split } else { leaf };
+    (first, (5 * leaf + inner).div_ceil(30))
+}
+
 /// Bytes that many shares draw on, such as the connections of every listener. A share may keep the
 /// limit divided by the number of shares even when the budget is spent; past that it grows only
 /// into room left, so a few large shares cannot get the others refused.

@@ -1,10 +1,10 @@
-//! The heap full tables keep, measured against `memory::map_entry_bytes` and
+//! The heap full tables keep, measured against `memory::map_entry_bytes`, `memory::tree_bytes` and
 //! `BoundedMap::ENTRY_BYTES`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use onetdns_core::bounded_map::BoundedMap;
-use onetdns_core::memory::map_entry_bytes;
+use onetdns_core::memory::{map_entry_bytes, tree_bytes};
 use onetdns_core::test_alloc::{self, Counting};
 
 #[global_allocator]
@@ -49,6 +49,25 @@ fn full_tables_keep_no_more_than_counted() {
         assert!(
             kept <= counted,
             "항목 {size}개인 BoundedMap 이 {kept}바이트를 쥐었습니다. 셈은 {counted}바이트입니다"
+        );
+
+        // An odd multiplier is a bijection, so keys stay distinct and leave the tree from all over.
+        let scattered = |order: u64| u128::from(order.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        let kept = test_alloc::kept(|| {
+            let mut tree = BTreeMap::new();
+            for order in 0..ROUNDS * entries {
+                if order >= entries {
+                    tree.remove(&scattered(order - entries));
+                }
+                tree.insert(scattered(order), 0u128);
+            }
+            tree
+        });
+        let (first, each) = tree_bytes::<u128, u128>();
+        let counted = first + size * each;
+        assert!(
+            kept <= counted,
+            "항목 {size}개인 BTreeMap 이 {kept}바이트를 쥐었습니다. 셈은 {counted}바이트입니다"
         );
     }
 }
