@@ -4,6 +4,7 @@
 
 mod table;
 
+use std::collections::VecDeque;
 use std::io;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -378,7 +379,7 @@ impl<S: QuicService> Listener<S> {
 
     fn run(mut self, wait: RecvWait) {
         let mut buf = [0u8; onetdns_quic::MAX_RECV_UDP_PAYLOAD as usize];
-        let mut done: Vec<QueryDone> = Vec::new();
+        let mut done = VecDeque::new();
         while !self.control.aborted() {
             let drain_starts = self.draining_until.is_none() && self.control.should_stop();
             if drain_starts {
@@ -434,7 +435,7 @@ impl<S: QuicService> Listener<S> {
     /// Starts the drain, hands worker answers to their connections, runs due timeouts and sweeps
     /// idle connections. Returns whether to keep serving, which a draining listener does while a
     /// connection is still open.
-    fn maintain(&mut self, drain_starts: bool, done: &mut Vec<QueryDone>) -> bool {
+    fn maintain(&mut self, drain_starts: bool, done: &mut VecDeque<QueryDone>) -> bool {
         if drain_starts {
             let now_ms = self.now_ms();
             self.table.go_away(&self.socket, now_ms);

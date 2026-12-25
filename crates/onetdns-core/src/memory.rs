@@ -116,6 +116,21 @@ pub const fn tree_bytes<K, V>() -> (usize, usize) {
     (first, (5 * leaf + inner).div_ceil(30))
 }
 
+/// What a std `VecDeque`, `Vec` or `BinaryHeap` of `T` that [`queue_room`] shrinks keeps per
+/// entry: four slots. One with fewer than two entries may keep eight.
+pub const fn queue_entry_bytes<T>() -> usize {
+    4 * size_of::<T>()
+}
+
+/// The capacity to shrink a queue of `len` entries to once a peak has passed, or None while it
+/// keeps no more than four slots per entry, or eight. It shrinks to twice its entries, so it takes
+/// as many pushes to grow again and half as many pops to shrink again, and one that empties after
+/// every push keeps its room.
+pub fn queue_room(len: usize, capacity: usize) -> Option<usize> {
+    let room = len.max(2).saturating_mul(2);
+    (capacity > room.saturating_mul(2)).then_some(room)
+}
+
 /// Bytes that many shares draw on, such as the connections of every listener. A share may keep the
 /// limit divided by the number of shares even when the budget is spent; past that it grows only
 /// into room left, so a few large shares cannot get the others refused.
@@ -450,9 +465,45 @@ mod cgroup {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
     use std::sync::Arc;
 
-    use super::{Budget, Buffer, Replay, Share};
+    use super::{queue_room, Budget, Buffer, Replay, Share};
+
+    #[test]
+    /// However high the peak a queue drains from, it keeps four slots per entry, or eight with
+    /// fewer than two, and one that empties after every push never reallocates.
+    fn drained_queues_keep_no_more_than_counted() {
+        let shrink = |queue: &mut VecDeque<u64>| {
+            if let Some(room) = queue_room(queue.len(), queue.capacity()) {
+                queue.shrink_to(room);
+            }
+        };
+        let mut queue = VecDeque::new();
+        for peak in [3, 1_000, 4_097] {
+            queue.extend(0..peak);
+            while queue.pop_front().is_some() {
+                shrink(&mut queue);
+                let (len, slots) = (queue.len(), queue.capacity());
+                assert!(
+                    slots <= 4 * len.max(2),
+                    "{peak}개에서 빠지던 큐가 항목 {len}개에 칸 {slots}개를 쥐었습니다"
+                );
+            }
+        }
+        let room = queue.capacity();
+        for job in 0..1_000 {
+            queue.push_back(job);
+            let pushed = queue.capacity();
+            queue.pop_front();
+            shrink(&mut queue);
+            assert_eq!(
+                (pushed, queue.capacity()),
+                (room, room),
+                "일마다 비는 큐가 다시 할당했습니다"
+            );
+        }
+    }
 
     #[test]
     /// Replayed bytes come out in order across reads, and their share goes once the last is read.

@@ -12,8 +12,9 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use onetdns_core::memory::{queue_entry_bytes, queue_room};
 use onetdns_core::token::TokenIdentity;
-use onetdns_core::workers::{Flow, Pool, Work};
+use onetdns_core::workers::{self, Flow, Pool, Work};
 use onetdns_proto::{Message, ResponseCode};
 use onetdns_runtime::{Handler, RequestCtx, Transmit, Transport as RtTransport};
 
@@ -39,8 +40,9 @@ pub struct QueryJob {
 }
 
 impl QueryJob {
+    /// Its query, and the room it takes in the pool's queue.
     pub fn held(&self) -> usize {
-        std::mem::size_of::<Self>() + self.query.capacity()
+        workers::waiting_bytes::<Self>() + self.query.capacity()
     }
 }
 
@@ -154,7 +156,7 @@ impl Work for Queries {
             None => (None, 0),
         };
         let mut charge = job.charge;
-        let held = std::mem::size_of::<QueryDone>() + wire.as_ref().map_or(0, Vec::capacity);
+        let held = queue_entry_bytes::<QueryDone>() + wire.as_ref().map_or(0, Vec::capacity);
         if !charge.set(held) {
             wire = None;
         }
@@ -206,9 +208,19 @@ impl WorkerPool {
         let _ = self.0.submit_in_turn(flow, size_of::<QueryJob>(), || job);
     }
 
-    pub fn drain_done(&self, out: &mut Vec<QueryDone>) {
+    /// Moves the answers to the back of `out`. The listener's `out` is one it has emptied, so the
+    /// two queues trade places and nothing is copied under the lock the workers share; the one the
+    /// workers get gives back the room its last batch left.
+    pub fn drain_done(&self, out: &mut VecDeque<QueryDone>) {
         let mut done = self.0.work().done.lock().unwrap_or_else(|e| e.into_inner());
-        out.extend(done.drain(..));
+        if out.is_empty() {
+            std::mem::swap(&mut *done, out);
+        } else {
+            out.append(&mut done);
+        }
+        if let Some(room) = queue_room(done.len(), done.capacity()) {
+            done.shrink_to(room);
+        }
     }
 
     /// Drops the queued jobs, whose connections are closed, and waits for busy workers until
@@ -328,8 +340,8 @@ mod tests {
         Arc::new(Fake { resolve, recursion })
     }
 
-    fn collect_done(pool: &WorkerPool, expected: usize) -> Vec<QueryDone> {
-        let mut out = Vec::new();
+    fn collect_done(pool: &WorkerPool, expected: usize) -> VecDeque<QueryDone> {
+        let mut out = VecDeque::new();
         for _ in 0..500 {
             pool.drain_done(&mut out);
             if out.len() >= expected {
@@ -386,7 +398,7 @@ mod tests {
         let start = std::time::Instant::now();
         let mut fast = 0;
         while fast < 4 && start.elapsed() < std::time::Duration::from_millis(150) {
-            let mut out = Vec::new();
+            let mut out = VecDeque::new();
             pool.drain_done(&mut out);
             for d in out {
                 if d.conn_key != [0xFF; 8] {
@@ -432,6 +444,34 @@ mod tests {
             collect_done(&pool, 256).len(),
             256,
             "워커가 바쁜 동안 받은 질의마다 답이 나와야 한다"
+        );
+        pool.shutdown_by(Instant::now() + std::time::Duration::from_secs(5));
+    }
+
+    #[test]
+    /// The listener hands back the queue it emptied, so the answers move without a copy, and the
+    /// workers keep only the room that queue's last batch left.
+    fn taking_answers_trades_queues_and_gives_back_room() {
+        let resolve = resolver(false, |j: &QueryJob| {
+            Some(ResolvedAnswer {
+                wire: j.query.clone(),
+                max_age: 0,
+            })
+        });
+        let pool = WorkerPool::new(resolve, 1, None).unwrap();
+        pool.submit(job(1), &mut Flow::default());
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while pool.0.work().done.lock().unwrap().is_empty() && Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let mut emptied = VecDeque::with_capacity(4096);
+        pool.drain_done(&mut emptied);
+        assert_eq!(emptied.len(), 1, "답을 가져오지 못했습니다");
+        assert!(emptied.capacity() < 4096, "답을 옮기며 복사했습니다");
+        let kept = pool.0.work().done.lock().unwrap().capacity();
+        assert!(
+            kept <= 8,
+            "워커의 큐가 지난 묶음의 칸 {kept}개를 그대로 쥐었습니다"
         );
         pool.shutdown_by(Instant::now() + std::time::Duration::from_secs(5));
     }
@@ -548,7 +588,7 @@ mod tests {
         let mut packet = [0u8; 8];
         let (n, source) = listener.recv_from(&mut packet).unwrap();
         assert!(is_completion_wake(source, wake_source, &packet[..n]));
-        let mut done = Vec::new();
+        let mut done = VecDeque::new();
         pool.drain_done(&mut done);
         assert_eq!(done.len(), 1);
         pool.shutdown_by(Instant::now() + std::time::Duration::from_secs(5));

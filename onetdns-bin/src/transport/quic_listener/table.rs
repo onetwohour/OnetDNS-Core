@@ -1,6 +1,6 @@
 //! The connections one listener holds: open ones, and closing ones that still answer late packets.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::Arc;
 use std::time::Instant;
@@ -160,7 +160,7 @@ impl<S: QuicService> ConnTable<S> {
     pub(super) fn apply_completions(
         &mut self,
         socket: &UdpSocket,
-        done: &mut Vec<QueryDone>,
+        done: &mut VecDeque<QueryDone>,
         now_ms: u64,
     ) {
         let mut closed = Vec::new();

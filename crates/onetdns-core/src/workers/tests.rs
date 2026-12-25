@@ -279,6 +279,25 @@ fn abandoning_drops_what_waits_and_finishes_what_runs() {
     assert_eq!(done.load(Ordering::SeqCst), 0, "버린 작업을 풀었습니다");
 }
 
+#[test]
+/// A backlog's room goes back as its jobs are taken, whichever order the pool takes them in, so
+/// each waiting job is counted at `waiting_bytes`.
+fn a_drained_backlog_gives_back_its_room() {
+    let mut flow = Flow::default();
+    for mut jobs in [Jobs::Arrival(VecDeque::new()), Jobs::turns()] {
+        for n in 0..4_097 {
+            jobs.push(Some(&mut flow), n, 0);
+        }
+        while jobs.pop().is_some() {
+            let (len, slots) = (jobs.len(), jobs.capacity());
+            assert!(
+                slots <= 4 * len.max(2),
+                "빠지던 대기열이 일 {len}개에 칸 {slots}개를 쥐었습니다"
+            );
+        }
+    }
+}
+
 /// Puts a job of `flow` on the pool's one thread and keeps it there until the gate opens.
 fn occupy(pool: &Arc<Pool<Closures>>, flow: &mut Flow, running: &Arc<AtomicUsize>) -> Arc<Gate> {
     let gate = Arc::new(Gate::default());

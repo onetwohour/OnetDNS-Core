@@ -8,6 +8,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use crate::memory::{queue_entry_bytes, queue_room};
 use crate::places::{Place, Places};
 
 /// std's default thread stack, the one base workers resolve on.
@@ -99,6 +100,11 @@ pub struct Flow {
     next: u64,
 }
 
+/// What a job of type `J` makes a pool hold while it waits, besides what the job points to.
+pub const fn waiting_bytes<J>() -> usize {
+    queue_entry_bytes::<Waiting<J>>()
+}
+
 /// The jobs waiting for a thread, each with the bytes it was counted as.
 enum Jobs<J> {
     /// Taken in the order they came.
@@ -187,14 +193,32 @@ impl<J> Jobs<J> {
         turns.arrivals += 1;
     }
 
+    /// Gives back the room a backlog left ([`queue_room`]).
     fn pop(&mut self) -> Option<(J, usize)> {
         match self {
-            Jobs::Arrival(jobs) => jobs.pop_front(),
+            Jobs::Arrival(jobs) => {
+                let job = jobs.pop_front();
+                if let Some(room) = queue_room(jobs.len(), jobs.capacity()) {
+                    jobs.shrink_to(room);
+                }
+                job
+            }
             Jobs::Turns(turns) => {
                 let waiting = turns.waiting.pop()?;
+                if let Some(room) = queue_room(turns.waiting.len(), turns.waiting.capacity()) {
+                    turns.waiting.shrink_to(room);
+                }
                 turns.now = waiting.turn;
                 Some((waiting.job, waiting.bytes))
             }
+        }
+    }
+
+    #[cfg(test)]
+    fn capacity(&self) -> usize {
+        match self {
+            Jobs::Arrival(jobs) => jobs.capacity(),
+            Jobs::Turns(turns) => turns.waiting.capacity(),
         }
     }
 

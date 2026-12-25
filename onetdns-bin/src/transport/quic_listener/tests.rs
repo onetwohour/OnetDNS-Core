@@ -256,7 +256,7 @@ fn late_answer_to_a_closed_stream_keeps_the_connection() {
         crate::transport::quic_memory::budget(),
         2,
     );
-    let mut done: Vec<QueryDone> = [0, 4]
+    let mut done: VecDeque<QueryDone> = [0, 4]
         .into_iter()
         .map(|stream_id| done_for(&table, stream_id, Some(answer.clone())))
         .collect();
@@ -305,7 +305,7 @@ fn an_unanswered_query_resets_only_its_stream() {
         crate::transport::quic_memory::budget(),
         1,
     );
-    let mut done = vec![done_for(&table, 0, None)];
+    let mut done = VecDeque::from([done_for(&table, 0, None)]);
     table.apply_completions(&socket, &mut done, 0);
     assert_eq!(
         table.conns.get(&SERVER_KEY).map(|entry| entry.inflight),
@@ -393,7 +393,7 @@ fn waiting_queries_hold_their_connections_charge_until_answered() {
         "연결이 없어져도 기다리는 질의가 쥔 몫은 남아야 합니다"
     );
     drop(release);
-    let mut done = Vec::new();
+    let mut done = VecDeque::new();
     let deadline = Instant::now() + Duration::from_secs(10);
     while done.len() < 512 && Instant::now() < deadline {
         pool.drain_done(&mut done);
@@ -520,7 +520,7 @@ fn answers_a_peer_does_not_read_wait_on_its_connection() {
     let mut table = conn_table::<Doq>(server, peer, budget.clone(), streams.len());
     let before = budget.used();
     let answer = vec![0x5a; usize::from(u16::MAX)];
-    let mut done: Vec<QueryDone> = streams
+    let mut done: VecDeque<QueryDone> = streams
         .iter()
         .map(|&id| done_for(&table, id, Some(answer.clone())))
         .collect();
@@ -619,7 +619,7 @@ fn late_answer_to_a_closed_connection_keeps_its_closing_period() {
     );
     let mut answer = Message::query(0, Name::from_str("late.test").unwrap(), RecordType::A);
     answer.header.response = true;
-    let mut done = vec![done_for(&table, 0, Some(answer.try_encode().unwrap()))];
+    let mut done = VecDeque::from([done_for(&table, 0, Some(answer.try_encode().unwrap()))]);
     table.apply_completions(&socket, &mut done, 0);
     let entry = table
         .conns
