@@ -83,7 +83,7 @@ fn bootstrap_answer(
     let mut seen = HashSet::new();
     let mut cname = None;
     let mut chain_ttl: Option<u32> = None;
-    for _ in 0..MAX_ALIASES {
+    for _ in 0..=MAX_ALIASES {
         if !seen.insert(current.canonical_key()) {
             return (None, None);
         }
@@ -171,6 +171,32 @@ mod tests {
         assert_eq!(
             bootstrap_answer(&response, &start, RecordType::A),
             (None, None)
+        );
+    }
+
+    #[test]
+    fn bootstrap_follows_max_aliases_and_no_more() {
+        let link = |index: usize| Name::from_str(&format!("n{index}.example")).unwrap();
+        let chain = |aliases: usize| {
+            let mut response = Message::default();
+            response.header.response = true;
+            for index in 0..aliases {
+                let alias = RData::Cname(link(index + 1));
+                response.answers.push(Record::new(link(index), 60, alias));
+            }
+            let address = RData::A(Ipv4Addr::new(192, 0, 2, 53));
+            response
+                .answers
+                .push(Record::new(link(aliases), 60, address));
+            bootstrap_answer(&response, &link(0), RecordType::A).0
+        };
+        assert!(
+            chain(MAX_ALIASES).is_some(),
+            "별칭 {MAX_ALIASES}개 끝의 주소를 버렸습니다"
+        );
+        assert!(
+            chain(MAX_ALIASES + 1).is_none(),
+            "한도를 넘는 별칭을 따라갔습니다"
         );
     }
 

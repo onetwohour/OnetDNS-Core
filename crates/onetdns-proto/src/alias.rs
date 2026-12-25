@@ -2,7 +2,8 @@
 
 use crate::{DnsClass, Message, Name, RData, Record, RecordType};
 
-/// A longer alias chain counts as unanswered, and so does a loop.
+/// The aliases a walk follows from the question, so it looks at one name more than this. A longer
+/// chain counts as unanswered, and so does a loop.
 pub const MAX_ALIASES: usize = 16;
 
 /// Where the answers lead from one name.
@@ -66,7 +67,7 @@ pub fn chain_end(request: &Message, answers: &[Record]) -> Option<Name> {
 fn walk(request: &Message, answers: &[Record]) -> Option<(Name, bool)> {
     let question = request.questions.first()?;
     let mut current = question.name.clone();
-    for _ in 0..MAX_ALIASES {
+    for _ in 0..=MAX_ALIASES {
         let alias = next_alias(&current, question.qclass, answers).ok()?;
         let answered = answers.iter().any(|record| {
             record.class == question.qclass
@@ -245,5 +246,26 @@ mod tests {
                 "{qtype:?} 질문은 질문 이름의 CNAME 이 답이므로 그 이름에서 멈춰야 합니다"
             );
         }
+    }
+
+    #[test]
+    fn the_walk_follows_max_aliases_and_no_more() {
+        let chain = |aliases: usize| {
+            let link = |index: usize| format!("n{index}.test");
+            let mut answers: Vec<_> = (0..aliases)
+                .map(|index| cname(&link(index), &link(index + 1)))
+                .collect();
+            answers.push(Record::new(
+                name(&link(aliases)),
+                300,
+                RData::A([192, 0, 2, 1].into()),
+            ));
+            answers_question(&Message::query(1, name(&link(0)), RecordType::A), &answers)
+        };
+        assert!(
+            chain(MAX_ALIASES),
+            "별칭 {MAX_ALIASES}개 끝의 답을 보지 않았습니다"
+        );
+        assert!(!chain(MAX_ALIASES + 1), "한도를 넘는 별칭을 따라갔습니다");
     }
 }

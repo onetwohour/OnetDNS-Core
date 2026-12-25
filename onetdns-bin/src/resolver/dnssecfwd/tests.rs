@@ -905,6 +905,39 @@ fn a_signed_alias_chain_is_followed_to_its_answer() {
     );
 }
 
+#[test]
+fn an_alias_chain_is_followed_up_to_max_aliases() {
+    let tree = SignedTree::new();
+    let layer = tree.layer();
+    let chain = |aliases: usize| {
+        let link = |index: usize| name(&format!("n{index}.example.com"));
+        let mut answers: Vec<Record> = (0..aliases)
+            .map(|index| Record::new(link(index), 60, RData::Cname(link(index + 1))))
+            .collect();
+        answers.push(Record::new(
+            link(aliases),
+            60,
+            RData::A([192, 0, 2, 1].into()),
+        ));
+        tree.answer(
+            "n0.example.com",
+            RecordType::A,
+            ResponseCode::NoError,
+            answers,
+            Vec::new(),
+        );
+        layer.resolve_outcome(&a_query("n0.example.com"))
+    };
+    assert!(
+        matches!(chain(MAX_ALIASES), ResolveOutcome::Response(_)),
+        "별칭 {MAX_ALIASES}개 끝의 서명 없는 답을 막았습니다"
+    );
+    assert!(
+        bogus(&chain(MAX_ALIASES + 1)),
+        "한도를 넘는 별칭을 따라갔습니다"
+    );
+}
+
 /// The whole response is one verification budget: signatures that fail at one step of an alias
 /// chain leave fewer for the next, so a chain cannot waste a full budget at every step.
 #[test]

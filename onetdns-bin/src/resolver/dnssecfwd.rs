@@ -654,7 +654,7 @@ impl ForwardValidateLayer {
         };
         let budget = &mut self.budget();
         let mut current = question.name.clone();
-        for _ in 0..MAX_ALIASES {
+        for _ in 0..=MAX_ALIASES {
             let Ok(alias) = next_alias(&current, DnsClass::IN, &response.answers) else {
                 onetdns_core::debug!(
                     event = "dnssec.forward_alias_conflict",
