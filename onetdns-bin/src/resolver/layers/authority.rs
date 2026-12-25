@@ -91,23 +91,11 @@ fn attach_dnssec(m: &mut Message, zone: &onetdns_authority::Zone, qname: &Name) 
     }
 
     if wildcard_expanded {
-        let nsec3_t = RecordType(50);
-        if zone.has_denial_records(nsec3_t) {
-            for n in indexed_nsec3_proof(zone, qname, true) {
-                let sigs = sigs_for(&n.name, nsec3_t.0);
-                m.authorities.push(n);
-                m.authorities.extend(sigs);
-            }
-        } else {
-            for n in indexed_nsec_proof(zone, qname, true) {
-                let sigs = sigs_for(&n.name, nsec_t.0);
-                m.authorities.push(n);
-                m.authorities.extend(sigs);
-            }
-        }
+        push_denial_proof(m, zone, qname, true, &sigs_for);
     }
 
-    let auth_pairs = unique_rrsets(&m.authorities, &[rrsig_t, nsec_t]);
+    // The proofs came with their signatures.
+    let auth_pairs = unique_rrsets(&m.authorities, &[rrsig_t, nsec_t, RecordType::NSEC3]);
     for (owner, t) in auth_pairs {
         m.authorities.extend(sigs_for(&owner, t));
     }
@@ -147,20 +135,35 @@ fn attach_dnssec(m: &mut Message, zone: &onetdns_authority::Zone, qname: &Name) 
         insecure_delegation.as_ref().map(|name| (name, false))
     };
     if let Some((target, target_is_nxdomain)) = denial_target {
-        let nsec3_t = RecordType(50);
-        if zone.has_denial_records(nsec3_t) {
-            for n in indexed_nsec3_proof(zone, target, target_is_nxdomain) {
-                let sigs = sigs_for(&n.name, nsec3_t.0);
-                m.authorities.push(n);
-                m.authorities.extend(sigs);
-            }
-        } else {
-            for n in indexed_nsec_proof(zone, target, target_is_nxdomain) {
-                let sigs = sigs_for(&n.name, nsec_t.0);
-                m.authorities.push(n);
-                m.authorities.extend(sigs);
-            }
+        push_denial_proof(m, zone, target, target_is_nxdomain, &sigs_for);
+    }
+}
+
+/// The NSEC3 proof for `target` when the zone denies with NSEC3, else the NSEC one, each record
+/// with its signatures. A wildcard answer that leads to a denial needs two proofs, which can share
+/// records, so a record already in the section is not added again.
+fn push_denial_proof(
+    m: &mut Message,
+    zone: &onetdns_authority::Zone,
+    target: &Name,
+    nxdomain: bool,
+    sigs_for: &impl Fn(&Name, u16) -> Vec<Record>,
+) {
+    let (rtype, proof) = if zone.has_denial_records(RecordType::NSEC3) {
+        (
+            RecordType::NSEC3,
+            indexed_nsec3_proof(zone, target, nxdomain),
+        )
+    } else {
+        (RecordType::NSEC, indexed_nsec_proof(zone, target, nxdomain))
+    };
+    for record in proof {
+        if m.authorities.contains(&record) {
+            continue;
         }
+        let sigs = sigs_for(&record.name, rtype.0);
+        m.authorities.push(record);
+        m.authorities.extend(sigs);
     }
 }
 
@@ -812,6 +815,50 @@ mod tests {
                     &missing_name,
                 ),
             });
+        }
+    }
+
+    #[test]
+    /// A wildcard answer gets a proof that no closer name exists; one whose alias leads nowhere
+    /// gets a second, for the missing target.
+    fn a_signed_wildcard_answer_carries_each_proof_record_once() {
+        use onetdns_dnssec::sign::{sign_zone_with, DenialMode, Nsec3Params, ZoneSigner};
+
+        let zone_text = "$ORIGIN sec.test.\n$TTL 300\n@ IN SOA ns1 admin 1 300 60 86400 60\n@ IN NS ns1\nns1 IN A 10.0.0.1\n*.wild IN A 10.0.0.2\n*.alias IN CNAME gone\n";
+        let unsigned = onetdns_authority::parse_zone(zone_text, "sec.test").unwrap();
+        let signer = ZoneSigner::generate(Name::from_str("sec.test").unwrap(), [19u8; 32]);
+        let mut records = unsigned.axfr_records();
+        records.pop();
+        let nsec3 = DenialMode::Nsec3(Nsec3Params {
+            iterations: 0,
+            salt: vec![0xab, 0xcd],
+        });
+        for mode in [DenialMode::Nsec, nsec3] {
+            let signed = sign_zone_with(&records, &signer, 1_700_000_000, &mode);
+            let zones =
+                onetdns_authority::ZoneStore::from_iter([onetdns_authority::Zone::from_records(
+                    signed,
+                )
+                .unwrap()]);
+            let layer = AuthorityLayer::new(
+                Mock::new(9, 0) as Arc<dyn Resolver>,
+                Arc::new(onetdns_core::SnapshotCell::new(Arc::new(zones))),
+            );
+            for qname in ["host.wild.sec.test", "host.alias.sec.test"] {
+                let mut query = Message::query(7, Name::from_str(qname).unwrap(), RecordType::A);
+                let edns = Edns {
+                    dnssec_ok: true,
+                    ..Default::default()
+                };
+                query.additionals.push(edns.try_to_record().unwrap());
+                let response = layer.resolve(&query).unwrap();
+                let section = &response.authorities;
+                assert!(
+                    !section.is_empty()
+                        && (0..section.len()).all(|at| !section[..at].contains(&section[at])),
+                    "{qname} 의 증명에 같은 레코드가 두 번 들었습니다"
+                );
+            }
         }
     }
 
