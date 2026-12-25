@@ -1225,6 +1225,39 @@ fn a_signer_that_is_no_apex_is_bogus() {
 }
 
 #[test]
+/// A forwarded answer that fails validation counts in the bogus metric, as a recursive one does.
+fn a_bogus_forwarded_answer_is_counted() {
+    let tree = SignedTree::new();
+    let layer = tree.layer();
+    let host = "www.deep.signed.com";
+    let impostor = onetdns_dnssec::sign::ZoneSigner::generate(name("deep.signed.com"), [83; 32]);
+    let record = Record {
+        name: name(host),
+        rtype: RecordType::A,
+        class: DnsClass::IN,
+        ttl: 3600,
+        rdata: RData::A([192, 0, 2, 1].into()),
+    };
+    let signed = onetdns_dnssec::sign::sign_zone(&[record], &impostor, onetdns_core::unix_now());
+    tree.answer(
+        host,
+        RecordType::A,
+        ResponseCode::NoError,
+        SignedTree::signed_rrset(&signed, &name(host), RecordType::A),
+        Vec::new(),
+    );
+    let counted = || crate::native::DNSSEC_BOGUS_TOTAL.load(std::sync::atomic::Ordering::Relaxed);
+    let before = counted();
+    assert!(bogus(
+        &layer.resolve_outcome(&do_query(host, RecordType::A))
+    ));
+    assert!(
+        counted() > before,
+        "검증에 실패한 포워딩 답을 bogus 로 세지 않았습니다"
+    );
+}
+
+#[test]
 /// Signatures carry no signatures of their own, so a query for them cannot be validated.
 fn a_query_for_signatures_passes_without_ad() {
     let tree = SignedTree::new();

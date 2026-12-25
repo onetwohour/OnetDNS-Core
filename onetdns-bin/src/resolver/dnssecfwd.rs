@@ -930,11 +930,7 @@ impl ForwardValidateLayer {
                 response.header.authentic_data = false;
             }
             Verdict::Bogus(code) => {
-                onetdns_core::warn!(
-                    event = "dnssec.forward_bogus",
-                    qname = %qname.to_ascii_lower(),
-                    "Could not verify signatures on the forwarded answer; not answering"
-                );
+                crate::native::note_dnssec_bogus(qname);
                 return Err(ResolveFailure::Permanent(Some(code)));
             }
         }

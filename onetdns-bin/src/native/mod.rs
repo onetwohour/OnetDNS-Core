@@ -714,7 +714,7 @@ pub(crate) fn failure_diagnosis(
     }
 }
 
-fn note_dnssec_bogus(qname: &onetdns_proto::Name) {
+pub(crate) fn note_dnssec_bogus(qname: &onetdns_proto::Name) {
     let count = DNSSEC_BOGUS_TOTAL
         .fetch_add(1, Ordering::Relaxed)
         .saturating_add(1);
