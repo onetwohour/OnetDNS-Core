@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use onetdns_core::memory::Budget;
 use onetdns_core::tcp::DRAIN_LIMIT;
 use onetdns_core::udp::RecvWait;
+use onetdns_core::workers::Flow;
 use onetdns_quic::params::TransportParams;
 use onetdns_quic::reset::ResetKey;
 use onetdns_quic::retry::{build_retry, parse_initial_header, InitialHeader, RetryKey};
@@ -174,6 +175,7 @@ pub(crate) struct Intake<'a> {
     peer: SocketAddr,
     epoch: u64,
     inflight: &'a mut usize,
+    flow: &'a mut Flow,
     lease: &'a Arc<QuicMemoryLease>,
     pool: &'a WorkerPool,
 }
@@ -211,7 +213,7 @@ impl Intake<'_> {
             return false;
         }
         *self.inflight += 1;
-        self.pool.submit(job);
+        self.pool.submit(job, self.flow);
         true
     }
 }
@@ -562,6 +564,7 @@ impl<S: QuicService> Listener<S> {
                     peer: entry.peer,
                     epoch: entry.epoch,
                     inflight: &mut entry.inflight,
+                    flow: &mut entry.flow,
                     lease: &entry.memory,
                     pool: &self.pool,
                 };
@@ -686,6 +689,7 @@ impl<S: QuicService> Listener<S> {
                 last: now,
                 epoch: self.next_epoch,
                 inflight: 0,
+                flow: Flow::default(),
                 memory,
             },
         );

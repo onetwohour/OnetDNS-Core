@@ -2,7 +2,7 @@
 //! a socket or a listener, so owners share no lock. Outsiders decide how many queries wait, so the
 //! process bounds together the threads that pools start when all of theirs are busy.
 
-use std::collections::VecDeque;
+use std::collections::{BinaryHeap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::JoinHandle;
@@ -91,6 +91,126 @@ impl<T> Refused<T> {
     }
 }
 
+/// One source of jobs, such as a connection, in a pool from [`Pool::taking_turns`]. Flows with jobs
+/// waiting take one job each in turn.
+#[derive(Default)]
+pub struct Flow {
+    /// The turn its next job takes, unless the pool has moved past it.
+    next: u64,
+}
+
+/// The jobs waiting for a thread, each with the bytes it was counted as.
+enum Jobs<J> {
+    /// Taken in the order they came.
+    Arrival(VecDeque<(J, usize)>),
+    /// Taken by turn, and in the order they came within a turn.
+    Turns(Turns<J>),
+}
+
+struct Turns<J> {
+    waiting: BinaryHeap<Waiting<J>>,
+    /// The turn of the job taken last. A flow with nothing waiting starts there, so time without
+    /// jobs earns it no turns ahead of the others.
+    now: u64,
+    /// Jobs pushed so far, which orders the jobs of one turn.
+    arrivals: u64,
+}
+
+struct Waiting<J> {
+    turn: u64,
+    arrival: u64,
+    job: J,
+    bytes: usize,
+}
+
+impl<J> Waiting<J> {
+    fn place(&self) -> (u64, u64) {
+        (self.turn, self.arrival)
+    }
+}
+
+/// Reversed, so the heap's greatest is the job to take first.
+impl<J> Ord for Waiting<J> {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        other.place().cmp(&self.place())
+    }
+}
+
+impl<J> PartialOrd for Waiting<J> {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl<J> PartialEq for Waiting<J> {
+    fn eq(&self, other: &Self) -> bool {
+        self.place() == other.place()
+    }
+}
+
+impl<J> Eq for Waiting<J> {}
+
+impl<J> Jobs<J> {
+    fn turns() -> Self {
+        Jobs::Turns(Turns {
+            waiting: BinaryHeap::new(),
+            now: 0,
+            arrivals: 0,
+        })
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Jobs::Arrival(jobs) => jobs.len(),
+            Jobs::Turns(turns) => turns.waiting.len(),
+        }
+    }
+
+    /// A job without a flow takes the current turn. Jobs that go in the order they came ignore
+    /// `flow`.
+    fn push(&mut self, flow: Option<&mut Flow>, job: J, bytes: usize) {
+        let turns = match self {
+            Jobs::Arrival(jobs) => return jobs.push_back((job, bytes)),
+            Jobs::Turns(turns) => turns,
+        };
+        let turn = flow.map_or(turns.now, |flow| {
+            let turn = flow.next.max(turns.now);
+            flow.next = turn + 1;
+            turn
+        });
+        turns.waiting.push(Waiting {
+            turn,
+            arrival: turns.arrivals,
+            job,
+            bytes,
+        });
+        turns.arrivals += 1;
+    }
+
+    fn pop(&mut self) -> Option<(J, usize)> {
+        match self {
+            Jobs::Arrival(jobs) => jobs.pop_front(),
+            Jobs::Turns(turns) => {
+                let waiting = turns.waiting.pop()?;
+                turns.now = waiting.turn;
+                Some((waiting.job, waiting.bytes))
+            }
+        }
+    }
+
+    /// Every waiting job, leaving none.
+    fn take(&mut self) -> Self {
+        match self {
+            Jobs::Arrival(jobs) => Jobs::Arrival(std::mem::take(jobs)),
+            Jobs::Turns(turns) => Jobs::Turns(Turns {
+                waiting: std::mem::take(&mut turns.waiting),
+                now: turns.now,
+                arrivals: turns.arrivals,
+            }),
+        }
+    }
+}
+
 /// The threads serving one owner: base threads it starts, threads its owner lends, and extra
 /// threads that start in free `Extra` places while none is idle and leave after `IDLE` without
 /// work. A job waits behind busy threads only while what waits fits in the pool's capacity.
@@ -107,8 +227,7 @@ pub struct Pool<W: Work> {
 }
 
 struct State<J> {
-    /// Each with the bytes it was counted as.
-    jobs: VecDeque<(J, usize)>,
+    jobs: Jobs<J>,
     bytes: usize,
     threads: usize,
     /// Threads waiting for a job, and ones still starting.
@@ -119,9 +238,15 @@ struct State<J> {
 }
 
 impl<W: Work> Pool<W> {
-    /// No threads until the first job.
+    /// No threads until the first job. Jobs are taken in the order they came.
     pub fn new(name: &'static str, work: W, capacity: usize) -> Arc<Self> {
         Self::taking(name, work, capacity, IDLE, Extra::try_new)
+    }
+
+    /// `new`, for jobs of several flows that take turns ([`Pool::submit_in_turn`]), so a flow
+    /// with many jobs waiting does not hold up the others.
+    pub fn taking_turns(name: &'static str, work: W, capacity: usize) -> Arc<Self> {
+        Self::build(name, work, capacity, IDLE, Extra::try_new, Jobs::turns())
     }
 
     /// Served only by threads that lend themselves, so the jobs that wait can be counted.
@@ -138,6 +263,18 @@ impl<W: Work> Pool<W> {
         idle_for: Duration,
         place: fn() -> Option<Extra>,
     ) -> Arc<Self> {
+        let jobs = Jobs::Arrival(VecDeque::new());
+        Self::build(name, work, capacity, idle_for, place, jobs)
+    }
+
+    fn build(
+        name: &'static str,
+        work: W,
+        capacity: usize,
+        idle_for: Duration,
+        place: fn() -> Option<Extra>,
+        jobs: Jobs<W::Job>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             work,
             name,
@@ -145,7 +282,7 @@ impl<W: Work> Pool<W> {
             idle_for,
             place,
             state: Mutex::new(State {
-                jobs: VecDeque::new(),
+                jobs,
                 bytes: 0,
                 threads: 0,
                 idle: 0,
@@ -178,6 +315,31 @@ impl<W: Work> Pool<W> {
     where
         F: FnOnce() -> W::Job,
     {
+        self.submit_as(None, bytes, make)
+    }
+
+    /// `submit_with` for a job of `flow`, in a pool from [`Pool::taking_turns`].
+    pub fn submit_in_turn<F>(
+        self: &Arc<Self>,
+        flow: &mut Flow,
+        bytes: usize,
+        make: F,
+    ) -> Result<(), Refused<F>>
+    where
+        F: FnOnce() -> W::Job,
+    {
+        self.submit_as(Some(flow), bytes, make)
+    }
+
+    fn submit_as<F>(
+        self: &Arc<Self>,
+        flow: Option<&mut Flow>,
+        bytes: usize,
+        make: F,
+    ) -> Result<(), Refused<F>>
+    where
+        F: FnOnce() -> W::Job,
+    {
         let mut state = self.lock();
         if state.closed {
             return Err(Refused::Full(make));
@@ -195,7 +357,7 @@ impl<W: Work> Pool<W> {
             }
         }
         state.bytes += bytes;
-        state.jobs.push_back((make(), bytes));
+        state.jobs.push(flow, make(), bytes);
         drop(state);
         self.ready.notify_one();
         Ok(())
@@ -263,7 +425,7 @@ impl<W: Work> Pool<W> {
             let mut state = self.lock();
             state.closed = true;
             state.bytes = 0;
-            std::mem::take(&mut state.jobs)
+            state.jobs.take()
         };
         drop(waiting);
         self.close(deadline)
@@ -322,7 +484,7 @@ impl<W: Work> Pool<W> {
         loop {
             let leave_at = rest.map(|rest| Instant::now() + rest);
             let job = loop {
-                if let Some(job) = state.jobs.pop_front() {
+                if let Some(job) = state.jobs.pop() {
                     break Some(job);
                 }
                 if state.closed || !stay() {

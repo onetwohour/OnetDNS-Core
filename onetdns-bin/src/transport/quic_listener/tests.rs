@@ -170,6 +170,7 @@ fn conn_table<S: QuicService<Conn = Connection>>(
             last: Instant::now(),
             epoch: 7,
             inflight,
+            flow: Flow::default(),
             memory: QuicMemoryLease::try_new(budget, OPENING).unwrap(),
         },
     );
@@ -366,6 +367,7 @@ fn waiting_queries_hold_their_connections_charge_until_answered() {
         peer,
         epoch: 7,
         inflight: &mut entry.inflight,
+        flow: &mut entry.flow,
         lease: &entry.memory,
         pool: &pool,
     };
@@ -424,6 +426,7 @@ fn a_query_past_its_share_of_a_full_budget_closes_the_connection() {
         peer,
         epoch: 7,
         inflight: &mut entry.inflight,
+        flow: &mut entry.flow,
         lease: &entry.memory,
         pool: &pool,
     };
@@ -953,6 +956,7 @@ fn idle_sweep_drops_stale_connections_with_all_their_state() {
             last: ago(IDLE_TIMEOUT - Duration::from_secs(1)),
             epoch: 8,
             inflight: 0,
+            flow: Flow::default(),
             memory: QuicMemoryLease::try_new(budget.clone(), OPENING).unwrap(),
         },
     );

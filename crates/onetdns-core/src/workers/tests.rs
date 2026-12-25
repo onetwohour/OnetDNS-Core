@@ -278,3 +278,58 @@ fn abandoning_drops_what_waits_and_finishes_what_runs() {
     );
     assert_eq!(done.load(Ordering::SeqCst), 0, "버린 작업을 풀었습니다");
 }
+
+/// Puts a job of `flow` on the pool's one thread and keeps it there until the gate opens.
+fn occupy(pool: &Arc<Pool<Closures>>, flow: &mut Flow, running: &Arc<AtomicUsize>) -> Arc<Gate> {
+    let gate = Arc::new(Gate::default());
+    let before = running.load(Ordering::SeqCst);
+    let taken = pool.submit_in_turn(flow, 0, || blocked(&gate, running));
+    assert!(taken.is_ok());
+    assert!(eventually(|| running.load(Ordering::SeqCst) == before + 1));
+    gate
+}
+
+#[test]
+/// Flows with jobs waiting take one job each in turn. A flow that had nothing waiting starts at the
+/// current turn, so the time it sent nothing earns it no turns ahead of the others.
+fn flows_take_turns() {
+    let jobs = Jobs::turns();
+    let pool = Pool::build("test-turns", Closures, usize::MAX, IDLE, || None, jobs);
+    pool.start(1).unwrap();
+    let order = Arc::new(Mutex::new(Vec::new()));
+    let submit = |flow: &mut Flow, name: &'static str| {
+        let order = order.clone();
+        let taken = pool.submit_in_turn(flow, 0, || job(move || order.lock().unwrap().push(name)));
+        assert!(taken.is_ok());
+    };
+    let (mut a, mut b, mut c) = (Flow::default(), Flow::default(), Flow::default());
+    let running = Arc::new(AtomicUsize::new(0));
+
+    let gate = occupy(&pool, &mut a, &running);
+    for name in ["a1", "a2", "a3", "a4"] {
+        submit(&mut a, name);
+    }
+    submit(&mut b, "b1");
+    submit(&mut b, "b2");
+    gate.open();
+    assert!(eventually(|| order.lock().unwrap().len() == 6));
+    assert_eq!(
+        *order.lock().unwrap(),
+        ["b1", "a1", "b2", "a2", "a3", "a4"],
+        "다른 흐름의 작업이 밀린 작업 뒤에서 기다렸습니다"
+    );
+
+    let gate = occupy(&pool, &mut a, &running);
+    submit(&mut a, "a5");
+    submit(&mut a, "a6");
+    submit(&mut c, "c1");
+    submit(&mut c, "c2");
+    gate.open();
+    assert!(eventually(|| order.lock().unwrap().len() == 10));
+    assert_eq!(
+        order.lock().unwrap()[6..],
+        ["c1", "a5", "c2", "a6"],
+        "쉬던 흐름이 다른 흐름보다 차례를 앞서 받았습니다"
+    );
+    assert_eq!(pool.close(None), 0);
+}

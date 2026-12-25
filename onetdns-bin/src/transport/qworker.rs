@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use onetdns_core::token::TokenIdentity;
-use onetdns_core::workers::{Pool, Work};
+use onetdns_core::workers::{Flow, Pool, Work};
 use onetdns_proto::{Message, ResponseCode};
 use onetdns_runtime::{Handler, RequestCtx, Transmit, Transport as RtTransport};
 
@@ -194,15 +194,16 @@ impl WorkerPool {
             done_notify,
         };
         // Each connection bounds and pays for its own queries, so the pool bounds none.
-        let pool = Self(Pool::new("qworker", work, usize::MAX));
+        let pool = Self(Pool::taking_turns("qworker", work, usize::MAX));
         pool.0.start(workers.max(1))?;
         Ok(pool)
     }
 
-    /// A stopped pool drops the job; the listener stops it only after it stops reading. Base
-    /// workers stay until then, so nothing else refuses a job.
-    pub fn submit(&self, job: QueryJob) {
-        let _ = self.0.submit(job);
+    /// `flow` is the connection's, so its queries take turns with other connections' queries. A
+    /// stopped pool drops the job; the listener stops it only after it stops reading. Base workers
+    /// stay until then, so nothing else refuses a job.
+    pub fn submit(&self, job: QueryJob, flow: &mut Flow) {
+        let _ = self.0.submit_in_turn(flow, size_of::<QueryJob>(), || job);
     }
 
     pub fn drain_done(&self, out: &mut Vec<QueryDone>) {
@@ -349,7 +350,7 @@ mod tests {
         });
         let pool = WorkerPool::new(resolve, 3, None).unwrap();
         for i in 0..8 {
-            pool.submit(job(i));
+            pool.submit(job(i), &mut Flow::default());
         }
         let done = collect_done(&pool, 8);
         assert_eq!(done.len(), 8);
@@ -372,12 +373,15 @@ mod tests {
             })
         });
         let pool = WorkerPool::new(resolve, 1, None).unwrap();
-        pool.submit(QueryJob {
-            conn_key: [0xFF; 8],
-            ..job(1)
-        });
+        pool.submit(
+            QueryJob {
+                conn_key: [0xFF; 8],
+                ..job(1)
+            },
+            &mut Flow::default(),
+        );
         for i in 2..6 {
-            pool.submit(job(i));
+            pool.submit(job(i), &mut Flow::default());
         }
         let start = std::time::Instant::now();
         let mut fast = 0;
@@ -417,7 +421,7 @@ mod tests {
         });
         let pool = WorkerPool::new(resolve, 1, None).unwrap();
         for i in 0..=u8::MAX {
-            pool.submit(job(i));
+            pool.submit(job(i), &mut Flow::default());
         }
         {
             let (lock, cv) = &*gate;
@@ -446,11 +450,14 @@ mod tests {
         let budget = Arc::new(Budget::new(opening + 4096));
         let lease = QuicMemoryLease::try_new(budget.clone(), opening).unwrap();
         for (len, answered) in [(1024, true), (8192, false)] {
-            pool.submit(QueryJob {
-                query: vec![0; len],
-                charge: QueryCharge::new(lease.clone()),
-                ..job(1)
-            });
+            pool.submit(
+                QueryJob {
+                    query: vec![0; len],
+                    charge: QueryCharge::new(lease.clone()),
+                    ..job(1)
+                },
+                &mut Flow::default(),
+            );
             let done = collect_done(&pool, 1);
             assert_eq!(
                 done[0].wire.is_some(),
@@ -477,7 +484,7 @@ mod tests {
             None
         });
         let pool = WorkerPool::new(resolve, 1, None).unwrap();
-        pool.submit(job(1));
+        pool.submit(job(1), &mut Flow::default());
         started_rx
             .recv_timeout(Duration::from_secs(2))
             .expect("작업자가 질의를 맡아야 합니다");
@@ -536,7 +543,7 @@ mod tests {
             })
         });
         let pool = WorkerPool::new(resolve, 1, Some(notify)).unwrap();
-        pool.submit(job(7));
+        pool.submit(job(7), &mut Flow::default());
 
         let mut packet = [0u8; 8];
         let (n, source) = listener.recv_from(&mut packet).unwrap();
@@ -571,7 +578,7 @@ mod tests {
                 )
                 .try_encode()
                 .unwrap();
-                pool.submit(next);
+                pool.submit(next, &mut Flow::default());
             }
 
             let mut done: Vec<Message> = collect_done(&pool, 2)

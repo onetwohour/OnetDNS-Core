@@ -7,6 +7,7 @@ use std::time::Instant;
 
 use onetdns_core::memory::map_entry_bytes;
 use onetdns_core::shrink_if_sparse;
+use onetdns_core::workers::Flow;
 use onetdns_quic::ClosePeriod;
 
 use super::{
@@ -34,6 +35,8 @@ pub(super) struct ConnEntry<C> {
     /// Tells late answers of a finished connection apart.
     pub(super) epoch: u64,
     pub(super) inflight: usize,
+    /// Its queries take turns at the workers with other connections' queries.
+    pub(super) flow: Flow,
     /// This connection's share of the global QUIC memory budget, which its queries in flight and
     /// their answers hold too.
     pub(super) memory: Arc<QuicMemoryLease>,
