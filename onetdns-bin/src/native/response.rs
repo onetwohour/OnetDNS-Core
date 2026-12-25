@@ -183,6 +183,16 @@ fn echoed_client_subnet(raw: &[u8]) -> Option<Vec<u8>> {
     Some(echo)
 }
 
+/// The NSEC or NSEC3 records that prove a wildcard answer, with their signatures. They are there
+/// only for a client that set DO, which needs them to validate the answer.
+fn is_denial_proof(record: &ApRecord) -> bool {
+    let proves = |rtype: ApRt| matches!(rtype, ApRt::NSEC | ApRt::NSEC3);
+    proves(record.rtype)
+        || record.rtype == ApRt::RRSIG
+            && matches!(&record.rdata, ApRData::Unknown(_, raw)
+                if raw.len() >= 2 && proves(ApRt(u16::from_be_bytes([raw[0], raw[1]]))))
+}
+
 /// Sets RA and what the server adds to every response. A signed response is left as it is: the MAC
 /// covers the whole message and the TSIG must stay last, so whoever signs one sets RA first.
 pub(crate) fn postprocess(
@@ -199,9 +209,13 @@ pub(crate) fn postprocess(
         return Ok(());
     }
     msg.header.recursion_available = f.recursion_available(msg.header.opcode);
-    if f.minimal_responses && msg.header.rcode == ResponseCode::NoError.0 && !msg.answers.is_empty()
+    // Only a whole answer is cut down: an alias that ends in no data or a referral leaves the SOA
+    // or NS the client needs.
+    if f.minimal_responses
+        && msg.header.rcode == ResponseCode::NoError.0
+        && onetdns_proto::alias::answers_question(request, &msg.answers)
     {
-        msg.authorities.clear();
+        msg.authorities.retain(is_denial_proof);
         msg.additionals
             .retain(|r| r.rtype == onetdns_proto::RecordType::OPT);
     }
@@ -1200,6 +1214,63 @@ mod tests {
             before,
             "padding 미요청 시 변화 없음"
         );
+    }
+
+    #[test]
+    /// Minimal responses cut only what a whole answer does not need: an alias that ends in no data
+    /// keeps its SOA, and a wildcard answer keeps the proof a validating client checks it with.
+    fn minimal_responses_keep_what_the_answer_needs() {
+        let f = NativeFeatures {
+            minimal_responses: true,
+            ..NativeFeatures::default()
+        };
+        let name = |text: &str| ApName::from_str(text).unwrap();
+        let request = Message::query(9, name("x.test"), ApRt::A);
+        let response = |answer: ApRData, authorities: Vec<ApRData>| {
+            let mut msg = request.clone();
+            msg.header.response = true;
+            msg.answers.push(ApRecord::new(name("x.test"), 60, answer));
+            for rdata in authorities {
+                msg.authorities.push(ApRecord::new(name("test"), 60, rdata));
+            }
+            msg
+        };
+        let soa = ApRData::soa(onetdns_proto::Soa {
+            mname: name("ns.test"),
+            rname: name("admin.test"),
+            serial: 1,
+            refresh: 300,
+            retry: 60,
+            expire: 86400,
+            minimum: 60,
+        });
+        for (authority, ends_in) in [
+            (soa, "NODATA 의 SOA"),
+            (ApRData::Ns(name("ns.y.test")), "위임의 NS"),
+        ] {
+            let mut alias = response(ApRData::Cname(name("y.test")), vec![authority]);
+            postprocess(&f, &mut alias, &request, &ctx()).unwrap();
+            assert_eq!(
+                alias.authorities.len(),
+                1,
+                "별칭 뒤 {ends_in} 를 지웠습니다"
+            );
+        }
+
+        let covering =
+            |covered: ApRt| ApRData::Unknown(ApRt::RRSIG.0, covered.0.to_be_bytes().to_vec());
+        let mut wildcard = response(
+            ApRData::A(Ipv4Addr::new(192, 0, 2, 1)),
+            vec![
+                ApRData::Unknown(ApRt::NSEC.0, vec![0]),
+                covering(ApRt::NSEC),
+                ApRData::Ns(name("ns.test")),
+                covering(ApRt::NS),
+            ],
+        );
+        postprocess(&f, &mut wildcard, &request, &ctx()).unwrap();
+        let kept: Vec<_> = wildcard.authorities.iter().map(is_denial_proof).collect();
+        assert_eq!(kept, [true, true], "와일드카드 답의 증명만 남겨야 합니다");
     }
 
     #[test]
