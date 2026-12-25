@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use onetdns_core::{json, Transport};
 use onetdns_proto::{Name, RecordType};
 
-use crate::metrics::testing::{ask, with_store};
+use crate::metrics::testing::{ask, stored, with_store};
 use crate::metrics::{channel, Action, RecorderOpts};
 
 #[test]
@@ -118,6 +118,46 @@ fn disabling_persistence_flushes_the_previous_files() {
     assert!(saved.contains("persist-disable.example"));
     drop(stats);
     drop(recorder);
+}
+
+#[test]
+/// Closing the old store first would leave none open, and the rollback to the unchanged
+/// configuration would then find nothing to do.
+fn a_store_that_cannot_open_leaves_the_old_one_writing() {
+    let dir = ScratchDir::new();
+    let (recorder, stats) = channel(64, 100, 0, RecorderOpts::default(), with_store(&dir));
+    std::fs::write(dir.join("file"), b"").unwrap();
+    let mut unusable = with_store(&dir);
+    unusable.querylog_store.as_mut().unwrap().dir = dir.join("file").join("querylog");
+    assert!(stats.reconfigure_persist(unusable).is_err());
+    stats.reconfigure_persist(with_store(&dir)).unwrap();
+    ask(&recorder, "after.example", Action::Resolved, true);
+    recorder.save_now().unwrap();
+    assert!(
+        stored(&stats)
+            .iter()
+            .any(|(_, name)| name == "after.example."),
+        "열지 못한 저장소로 바꾸려다 기존 저장소의 기록이 끊겼습니다"
+    );
+}
+
+#[test]
+/// The new store opens before the old one closes, and closing empties the catalog searches read.
+fn a_store_switched_to_shows_what_it_held() {
+    let dir = ScratchDir::new();
+    let mut other = with_store(&dir);
+    other.querylog_store.as_mut().unwrap().dir = dir.join("other");
+    let (recorder, stats) = channel(64, 100, 0, RecorderOpts::default(), other.clone());
+    ask(&recorder, "held.example", Action::Resolved, true);
+    recorder.save_now().unwrap();
+    stats.reconfigure_persist(with_store(&dir)).unwrap();
+    stats.reconfigure_persist(other).unwrap();
+    assert!(
+        stored(&stats)
+            .iter()
+            .any(|(_, name)| name == "held.example."),
+        "바꾼 저장소가 이미 가진 기록을 검색에서 빠뜨렸습니다"
+    );
 }
 
 #[test]

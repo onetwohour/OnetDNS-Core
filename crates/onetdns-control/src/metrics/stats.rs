@@ -279,8 +279,9 @@ impl Stats {
         recent.hold_from(from, &self.metrics, &writer::waiting());
     }
 
-    /// Reopens the store only when its directory changes. What is logged while none is open
-    /// waits for the next one.
+    /// Reopens the store only when its directory changes. The new store opens before the old one
+    /// closes, so one that cannot open leaves the old one writing, as the unchanged configuration
+    /// says. What is logged while none is open waits for the next one.
     fn reconfigure_store(&self, current: &PersistOpts, next: &PersistOpts) -> std::io::Result<()> {
         if let (Some(open), Some(wanted)) = (&current.querylog_store, &next.querylog_store) {
             if open.dir == wanted.dir {
@@ -296,26 +297,31 @@ impl Stats {
         {
             return Ok(());
         }
-        if next.querylog_store.is_some() {
+        let opened = match &next.querylog_store {
+            None => None,
+            Some(opts) => match open_store(opts, &self.catalog, &self.retention_ms) {
+                Ok(store) => Some((store, opts)),
+                Err(error) if opts.optional => {
+                    warn_store_unusable(opts, &error);
+                    None
+                }
+                Err(error) => return Err(error),
+            },
+        };
+        if opened.is_some() {
             self.hold_for_store();
         }
         self.close_store();
-        let opened = match &next.querylog_store {
-            None => Ok(()),
-            Some(opts) => match open_store(opts, &self.catalog, &self.retention_ms) {
-                Ok(store) => self.start_store(store, opts, next.flush_secs),
-                Err(error) if opts.optional => {
-                    warn_store_unusable(opts, &error);
-                    Ok(())
-                }
-                Err(error) => Err(error),
-            },
-        };
+        let started = opened.map_or(Ok(()), |(store, opts)| {
+            // Closing the old store emptied the catalog.
+            store.publish();
+            self.start_store(store, opts, next.flush_secs)
+        });
         // With no store open, nothing will take what was held.
         if self.disk.lock_recover().is_none() {
             self.recent.lock_recover().drop_hold();
         }
-        opened
+        started
     }
 
     /// Starts the writer, which first writes the records in memory the store does not have.

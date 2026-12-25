@@ -1043,7 +1043,8 @@ impl Store {
         result.and_then(|()| self.set_masked(Some(prefixes)))
     }
 
-    fn publish(&self) {
+    /// Puts the segments in the catalog that searches read.
+    pub(crate) fn publish(&self) {
         let mut segments = self.closed.clone();
         if let Some(files) = &self.current {
             segments.push(Arc::new(files.meta()));
