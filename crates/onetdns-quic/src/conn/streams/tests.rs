@@ -1128,3 +1128,29 @@ fn peer_streams_are_held_to_the_limit_actually_sent() {
         "아직 보내지 않은 한도로 스트림을 열게 했습니다"
     );
 }
+
+#[test]
+/// A client lets the server open no bidirectional stream, so one the server opens is a stream
+/// limit error rather than data the client reads and drops.
+fn a_client_lets_the_server_open_no_bidirectional_stream() {
+    let client = |params| {
+        Connection::new_client(
+            client_cfg(vec![b"doq".to_vec()]),
+            b"INITDCID".to_vec(),
+            b"CLIENTID".to_vec(),
+            params,
+        )
+        .unwrap()
+    };
+    let server_stream = 1;
+    assert_eq!(
+        client(TransportParams::server_defaults()).on_stream(server_stream, 0, false, vec![0]),
+        Ok(()),
+        "대조군이 무효입니다. 한도가 있어도 서버의 스트림을 받지 않았습니다"
+    );
+    assert_eq!(
+        client(TransportParams::client_defaults()).on_stream(server_stream, 0, false, vec![0]),
+        Err(QuicError::StreamLimit),
+        "클라이언트가 서버의 양방향 스트림을 받았습니다"
+    );
+}

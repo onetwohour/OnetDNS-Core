@@ -273,7 +273,7 @@ pub(crate) fn open_client_connection(
         cfg,
         random_cid(),
         random_cid(),
-        TransportParams::server_defaults(),
+        TransportParams::client_defaults(),
     )
     .map_err(|_| ForwardError::Io("Could not create QUIC client".into()))?;
     Ok((QuicSocket { sock, wait }, conn))

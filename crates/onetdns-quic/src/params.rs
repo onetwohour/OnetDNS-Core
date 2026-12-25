@@ -154,6 +154,15 @@ impl TransportParams {
         }
     }
 
+    /// The server's defaults, but the server may open no bidirectional streams: DoQ and DoH3
+    /// servers answer on the client's streams, and HTTP/3 makes one opened by a server an error.
+    pub fn client_defaults() -> Self {
+        Self {
+            initial_max_streams_bidi: 0,
+            ..Self::server_defaults()
+        }
+    }
+
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::new();
         if let Some(c) = &self.original_destination_connection_id {
