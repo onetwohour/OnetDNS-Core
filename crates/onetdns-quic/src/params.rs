@@ -224,8 +224,6 @@ impl TransportParams {
     /// None on malformed input or an out-of-range value.
     pub fn decode(buf: &[u8]) -> Option<TransportParams> {
         const MAX_CID_LEN: usize = 20;
-        /// Peer flow control limits above this are clamped.
-        const MAX_FLOW_CREDIT: u64 = 1 << 40;
 
         let mut tp = TransportParams::default();
         let mut pos = 0usize;
@@ -269,18 +267,14 @@ impl TransportParams {
                     tp.max_udp_payload_size = v.min(65527);
                 }
 
-                id::INITIAL_MAX_DATA => {
-                    tp.initial_max_data = as_int()?.min(MAX_FLOW_CREDIT);
-                }
+                id::INITIAL_MAX_DATA => tp.initial_max_data = as_int()?,
                 id::INITIAL_MAX_STREAM_DATA_BIDI_LOCAL => {
-                    tp.initial_max_stream_data_bidi_local = as_int()?.min(MAX_FLOW_CREDIT);
+                    tp.initial_max_stream_data_bidi_local = as_int()?;
                 }
                 id::INITIAL_MAX_STREAM_DATA_BIDI_REMOTE => {
-                    tp.initial_max_stream_data_bidi_remote = as_int()?.min(MAX_FLOW_CREDIT);
+                    tp.initial_max_stream_data_bidi_remote = as_int()?;
                 }
-                id::INITIAL_MAX_STREAM_DATA_UNI => {
-                    tp.initial_max_stream_data_uni = as_int()?.min(MAX_FLOW_CREDIT);
-                }
+                id::INITIAL_MAX_STREAM_DATA_UNI => tp.initial_max_stream_data_uni = as_int()?,
                 id::INITIAL_MAX_STREAMS_BIDI => {
                     let v = as_int()?;
                     if v > MAX_STREAMS_LIMIT {
@@ -349,7 +343,9 @@ mod tests {
     }
 
     #[test]
-    fn accepts_and_clamps_max_flow_control_advertisement() {
+    /// A peer's credit only limits what this side sends, so even the largest value it can write is
+    /// kept, as one in a MAX_DATA frame is.
+    fn accepts_the_largest_flow_control_advertisement() {
         let unlimited = (1u64 << 62) - 1;
         let mut bytes = Vec::new();
         put_bytes(
@@ -376,10 +372,10 @@ mod tests {
 
         let tp = TransportParams::decode(&bytes).expect("2^62-1 흐름제어 + 2^60 스트림 수용");
 
-        assert_eq!(tp.initial_max_data, 1 << 40);
-        assert_eq!(tp.initial_max_stream_data_bidi_local, 1 << 40);
-        assert_eq!(tp.initial_max_stream_data_bidi_remote, 1 << 40);
-        assert_eq!(tp.initial_max_stream_data_uni, 1 << 40);
+        assert_eq!(tp.initial_max_data, unlimited);
+        assert_eq!(tp.initial_max_stream_data_bidi_local, unlimited);
+        assert_eq!(tp.initial_max_stream_data_bidi_remote, unlimited);
+        assert_eq!(tp.initial_max_stream_data_uni, unlimited);
 
         assert_eq!(tp.initial_max_streams_bidi, stream_max);
         assert_eq!(tp.initial_max_streams_uni, stream_max);
