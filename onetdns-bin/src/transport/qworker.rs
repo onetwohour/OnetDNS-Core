@@ -300,7 +300,7 @@ mod tests {
             transport: RtTransport::DoQ,
             auth_identity: None,
             token: None,
-            charge: QueryCharge::new(QuicMemoryLease::try_new(budget).unwrap()),
+            charge: QueryCharge::new(QuicMemoryLease::try_new(budget, 0).unwrap()),
         }
     }
 
@@ -435,7 +435,7 @@ mod tests {
     #[test]
     /// The listener then resets the answer's stream, as for any query left unanswered.
     fn an_answer_past_its_share_of_a_full_budget_is_dropped() {
-        let base = crate::transport::quic_memory::QUIC_CONNECTION_BASE_CHARGE;
+        let opening = 4096;
         let resolve = resolver(false, |j: &QueryJob| {
             Some(ResolvedAnswer {
                 wire: vec![0; j.query.len()],
@@ -443,8 +443,8 @@ mod tests {
             })
         });
         let pool = WorkerPool::new(resolve, 1, None).unwrap();
-        let budget = Arc::new(Budget::new(base + 4096));
-        let lease = QuicMemoryLease::try_new(budget.clone()).unwrap();
+        let budget = Arc::new(Budget::new(opening + 4096));
+        let lease = QuicMemoryLease::try_new(budget.clone(), opening).unwrap();
         for (len, answered) in [(1024, true), (8192, false)] {
             pool.submit(QueryJob {
                 query: vec![0; len],
@@ -458,7 +458,7 @@ mod tests {
                 "{len} 바이트 답을 연결의 몫에 맞게 다루지 않았다"
             );
         }
-        assert_eq!(budget.used(), base, "답의 몫이 돌아오지 않았다");
+        assert_eq!(budget.used(), opening, "답의 몫이 돌아오지 않았다");
         pool.shutdown_by(Instant::now() + std::time::Duration::from_secs(5));
     }
 

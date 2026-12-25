@@ -12,9 +12,8 @@ use std::sync::Arc;
 
 use onetdns_core::memory::{Budget, Holder, Share};
 
-/// Cost outside payload accounting: connection state, map buckets, crypto state. It also makes the
-/// budget a cap on connections across all listeners.
-pub(crate) const QUIC_CONNECTION_BASE_CHARGE: usize = 32 * 1024;
+/// The allocation behind a connection's `Arc<QuicMemoryLease>`: the lease and the two counts.
+pub(crate) const LEASE_BYTES: usize = size_of::<QuicMemoryLease>() + 2 * size_of::<usize>();
 
 /// What DoQ and DoH3 connections on every address may hold together.
 pub(crate) fn budget() -> Arc<Budget> {
@@ -65,26 +64,25 @@ pub(crate) struct QuicMemoryLease {
 }
 
 impl QuicMemoryLease {
-    /// None when the budget is full and one more connection would leave each a share smaller than
-    /// the base charge; the connection is then refused.
-    pub(crate) fn try_new(budget: Arc<Budget>) -> Option<Arc<Self>> {
+    /// None when the budget is full and one more connection holding `bytes` would leave each a
+    /// share smaller than that; the connection is then refused. Every connection holds at least
+    /// what it opens with, so this also caps connections across all listeners.
+    pub(crate) fn try_new(budget: Arc<Budget>, bytes: usize) -> Option<Arc<Self>> {
         let lease = Self {
             share: Share::new(budget),
             connection: AtomicUsize::new(0),
         };
-        lease.refresh(0).then(|| Arc::new(lease))
+        lease.refresh(bytes).then(|| Arc::new(lease))
     }
 
-    /// Grows or shrinks the connection's charge to match the payload it holds. False when the
-    /// connection must close: with its queries it holds more than its share while the budget is
-    /// full.
-    pub(crate) fn refresh(&self, payload_bytes: usize) -> bool {
+    /// Sets the connection's charge to `bytes`, what it holds now. False when the connection must
+    /// close: with its queries it holds more than its share while the budget is full.
+    pub(crate) fn refresh(&self, bytes: usize) -> bool {
         let current = self.connection.load(Ordering::Relaxed);
-        let target = QUIC_CONNECTION_BASE_CHARGE.saturating_add(payload_bytes);
-        if !self.share.resize(current, target) {
+        if !self.share.resize(current, bytes) {
             return false;
         }
-        self.connection.store(target, Ordering::Relaxed);
+        self.connection.store(bytes, Ordering::Relaxed);
         self.share.fits()
     }
 }
@@ -122,55 +120,51 @@ impl Drop for QueryCharge {
 mod tests {
     use super::*;
 
-    const BASE: usize = QUIC_CONNECTION_BASE_CHARGE;
+    /// What each connection here opens with.
+    const OPENING: usize = 1000;
 
     #[test]
     fn leases_share_one_limit_and_release_exactly_once() {
-        let budget = Arc::new(Budget::new(BASE * 2 + 10));
-        let first = QuicMemoryLease::try_new(budget.clone()).unwrap();
-        let second = QuicMemoryLease::try_new(budget.clone()).unwrap();
+        let budget = Arc::new(Budget::new(OPENING * 2 + 10));
+        let first = QuicMemoryLease::try_new(budget.clone(), OPENING).unwrap();
+        let second = QuicMemoryLease::try_new(budget.clone(), OPENING).unwrap();
         assert!(
-            QuicMemoryLease::try_new(budget.clone()).is_none(),
-            "a third connection fits neither the room left nor a share of the base charge"
+            QuicMemoryLease::try_new(budget.clone(), OPENING).is_none(),
+            "세 번째 연결은 남은 자리에도, 나눈 몫에도 들지 않습니다"
         );
-        assert!(first.refresh(10));
+        assert!(first.refresh(OPENING + 10));
         assert_eq!(budget.used(), budget.limit());
-        assert!(!first.refresh(11), "growth past the share needs room left");
+        assert!(
+            !first.refresh(OPENING + 11),
+            "몫을 넘어 자라려면 남은 자리가 있어야 합니다"
+        );
         assert!(!first.refresh(usize::MAX));
         assert_eq!(budget.used(), budget.limit());
 
         drop(first);
-        assert_eq!(budget.used(), BASE);
+        assert_eq!(budget.used(), OPENING);
         drop(second);
         assert_eq!(budget.used(), 0);
     }
 
     #[test]
     fn a_full_budget_closes_the_connection_above_its_share() {
-        let budget = Arc::new(Budget::new(BASE * 4));
-        let large = QuicMemoryLease::try_new(budget.clone()).unwrap();
-        assert!(large.refresh(BASE * 3));
-        let small = QuicMemoryLease::try_new(budget.clone())
-            .expect("a new connection gets its share of a full budget");
-        assert!(small.refresh(100), "growth within the share is kept");
+        let budget = Arc::new(Budget::new(OPENING * 4));
+        let large = QuicMemoryLease::try_new(budget.clone(), OPENING).unwrap();
+        assert!(large.refresh(OPENING * 4));
+        let small = QuicMemoryLease::try_new(budget.clone(), OPENING)
+            .expect("찬 예산에서도 새 연결은 제 몫을 받아야 합니다");
+        assert!(
+            small.refresh(OPENING + 100),
+            "몫 안에서 자란 것은 남아야 합니다"
+        );
         assert!(budget.used() > budget.limit());
         assert!(
-            !large.refresh(BASE * 3),
-            "a connection above its share closes while the budget is overrun"
+            !large.refresh(OPENING * 4),
+            "예산을 넘긴 동안 몫보다 많이 쥔 연결은 닫혀야 합니다"
         );
         drop(large);
-        assert!(small.refresh(100));
+        assert!(small.refresh(OPENING + 100));
         assert!(budget.used() <= budget.limit());
-    }
-
-    #[test]
-    fn base_charge_covers_inline_quic_state_with_metadata_headroom() {
-        let connection = std::mem::size_of::<onetdns_quic::Connection>();
-        let h3 = std::mem::size_of::<onetdns_quic::H3Connection>();
-        let largest = connection.max(h3);
-        assert!(
-            largest <= QUIC_CONNECTION_BASE_CHARGE / 2,
-            "inline state {largest}B leaves too little room in the base charge"
-        );
     }
 }

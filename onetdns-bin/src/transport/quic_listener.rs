@@ -662,7 +662,10 @@ impl<S: QuicService> Listener<S> {
         peer: SocketAddr,
         now: Instant,
     ) -> bool {
-        let Some(memory) = QuicMemoryLease::try_new(self.control.memory_budget().clone()) else {
+        let Some(memory) = QuicMemoryLease::try_new(
+            self.control.memory_budget().clone(),
+            ConnEntry::<S::Conn>::OPENING,
+        ) else {
             observe::record_error(
                 S::NAME,
                 "memory_budget",
@@ -684,7 +687,7 @@ impl<S: QuicService> Listener<S> {
         self.table.insert(
             key,
             ConnEntry {
-                state: ConnState::Open(S::Conn::from_quic(conn)),
+                state: ConnState::Open(Box::new(S::Conn::from_quic(conn))),
                 peer,
                 last: now,
                 epoch: self.next_epoch,

@@ -13,20 +13,8 @@ fn a_validated_path_takes_no_packets_from_another_port() {
     ));
 }
 
-#[test]
-/// Sparse table slots must fit in the base charge.
-fn base_charge_covers_sparse_listener_table_slots() {
-    let entry = std::mem::size_of::<ConnEntry<Connection>>()
-        .max(std::mem::size_of::<ConnEntry<H3Connection>>());
-    let connection_slot = std::mem::size_of::<ConnKey>()
-        .saturating_add(entry)
-        .saturating_add(1);
-    let conservative = connection_slot.saturating_mul(4);
-    assert!(
-        conservative <= crate::transport::quic_memory::QUIC_CONNECTION_BASE_CHARGE,
-        "sparse listener tables need {conservative}B per active connection"
-    );
-}
+/// What [`conn_table`] charges its connection when it opens.
+const OPENING: usize = ConnEntry::<Connection>::OPENING;
 
 /// Also the destination connection ID the client picks.
 const SERVER_KEY: ConnKey = *b"SERVERID";
@@ -177,12 +165,12 @@ fn conn_table<S: QuicService<Conn = Connection>>(
     table.insert(
         SERVER_KEY,
         ConnEntry {
-            state: ConnState::Open(server),
+            state: ConnState::Open(Box::new(server)),
             peer,
             last: Instant::now(),
             epoch: 7,
             inflight,
-            memory: QuicMemoryLease::try_new(budget).unwrap(),
+            memory: QuicMemoryLease::try_new(budget, OPENING).unwrap(),
         },
     );
     table
@@ -424,8 +412,7 @@ fn waiting_queries_hold_their_connections_charge_until_answered() {
 fn a_query_past_its_share_of_a_full_budget_closes_the_connection() {
     let peer: SocketAddr = "127.0.0.1:9".parse().unwrap();
     let (mut client, server) = handshaked_pair(b"doq");
-    let base = crate::transport::quic_memory::QUIC_CONNECTION_BASE_CHARGE;
-    let budget = Arc::new(Budget::new(base));
+    let budget = Arc::new(Budget::new(OPENING));
     let mut table = conn_table::<Probe>(server, peer, budget.clone(), 0);
     let pool = WorkerPool::new(Arc::new(Idle(false)), 1, None).unwrap();
     let entry = table.conns.get_mut(&SERVER_KEY).unwrap();
@@ -446,9 +433,9 @@ fn a_query_past_its_share_of_a_full_budget_closes_the_connection() {
         "몫을 넘는 질의를 받았습니다"
     );
     assert_eq!(entry.inflight, 0);
-    assert_eq!(budget.used(), base);
+    assert_eq!(budget.used(), OPENING);
     assert_eq!(
-        delivered_close(conn, &mut client),
+        delivered_close(&mut **conn, &mut client),
         Some((onetdns_quic::doq::EXCESSIVE_LOAD, None))
     );
 }
@@ -512,6 +499,31 @@ fn failed_answer_decides_whether_the_connection_survives() {
 }
 
 #[test]
+fn an_open_connection_is_charged_its_entry_its_state_and_its_buffers() {
+    let (_client, server) = handshaked_pair(b"doq");
+    let socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
+    let client_socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
+    let budget = crate::transport::quic_memory::budget();
+    let mut table = conn_table::<Doq>(
+        server,
+        client_socket.local_addr().unwrap(),
+        budget.clone(),
+        0,
+    );
+
+    table.drive_timeouts(&socket, 0);
+    let ConnState::Open(conn) = &table.conns[&SERVER_KEY].state else {
+        panic!("열린 연결을 닫았습니다");
+    };
+    assert_eq!(
+        budget.used(),
+        ConnEntry::<Connection>::KEPT + size_of::<Connection>() + conn.retained_payload_bytes(),
+        "열린 연결의 몫이 항목과 상태와 버퍼를 더한 것과 다릅니다"
+    );
+}
+
+#[test]
+/// The state is boxed, so the period's slot does not keep it.
 fn closed_connection_stays_until_its_closing_period_ends() {
     let (_client, mut server) = handshaked_pair(b"doq");
     Doq::abandon(&mut server, Abandon::Internal);
@@ -534,12 +546,13 @@ fn closed_connection_stays_until_its_closing_period_ends() {
         matches!(entry.state, ConnState::Closing(_)),
         "닫힌 연결의 키와 버퍼를 closing 기간에도 쥐고 있습니다"
     );
-    assert!(
-        budget.used()
-            <= crate::transport::quic_memory::QUIC_CONNECTION_BASE_CHARGE
-                + onetdns_quic::MAX_RECV_UDP_PAYLOAD as usize,
-        "closing 기간의 연결이 종료 데이터그램보다 많은 몫을 쥐고 있습니다: {}",
-        budget.used()
+    let ConnState::Closing(period) = &entry.state else {
+        unreachable!()
+    };
+    assert_eq!(
+        budget.used(),
+        ConnEntry::<Connection>::KEPT + period.retained_bytes(),
+        "closing 기간의 연결이 항목과 종료 데이터그램보다 많은 몫을 쥐고 있습니다"
     );
 
     table.drive_timeouts(&socket, 60_000);
@@ -705,9 +718,7 @@ fn memory_budget_overrun_keeps_only_the_closing_period() {
     let (mut client, server) = handshaked_pair(b"doq");
     let client_socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     let peer = client_socket.local_addr().unwrap();
-    let budget = Arc::new(Budget::new(
-        crate::transport::quic_memory::QUIC_CONNECTION_BASE_CHARGE,
-    ));
+    let budget = Arc::new(Budget::new(OPENING));
     let mut listener = listener_with(
         Probe::default(),
         conn_table(server, peer, budget.clone(), 0),
@@ -756,14 +767,13 @@ fn a_full_budget_spares_a_connection_within_its_share() {
     let (_client, server) = handshaked_pair(b"doq");
     let client_socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     let peer = client_socket.local_addr().unwrap();
-    let base = crate::transport::quic_memory::QUIC_CONNECTION_BASE_CHARGE;
-    let budget = Arc::new(Budget::new(base * 8));
+    let budget = Arc::new(Budget::new(4 * (OPENING + server.retained_payload_bytes())));
     let mut listener = listener_with(
         Probe::default(),
         conn_table(server, peer, budget.clone(), 0),
     );
-    let other = QuicMemoryLease::try_new(budget.clone()).unwrap();
-    assert!(other.refresh(base * 6));
+    let rest = budget.limit() - OPENING;
+    let other = QuicMemoryLease::try_new(budget.clone(), rest).unwrap();
 
     listener.table.drive_timeouts(&listener.socket, 0);
     assert!(
@@ -775,9 +785,29 @@ fn a_full_budget_spares_a_connection_within_its_share() {
         "연결이 자라지 않아 예산을 넘기지 않았습니다"
     );
     assert!(
-        !other.refresh(base * 6),
+        !other.refresh(rest),
         "몫보다 많이 쥔 연결이 예산을 넘긴 채 남았습니다"
     );
+}
+
+#[test]
+fn a_connection_opens_only_when_the_budget_covers_what_it_opens_with() {
+    for (limit, opens) in [(OPENING - 1, false), (OPENING, true)] {
+        let budget = Arc::new(Budget::new(limit));
+        let mut listener = listener_with(Probe::default(), ConnTable::new());
+        listener.control = QuicRunControl::new(
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            budget.clone(),
+        );
+        let peer = "127.0.0.1:9".parse().unwrap();
+        assert_eq!(
+            listener.open(SERVER_KEY, b"ORIGINAL".to_vec(), peer, Instant::now()),
+            opens,
+            "{limit} 바이트 예산에서 {OPENING} 바이트로 여는 연결을 잘못 다뤘습니다"
+        );
+        assert_eq!(budget.used(), if opens { OPENING } else { 0 });
+    }
 }
 
 /// On loopback anything sent arrives at once.
@@ -879,12 +909,12 @@ fn idle_sweep_drops_stale_connections_with_all_their_state() {
     table.insert(
         *b"RECENTID",
         ConnEntry {
-            state: ConnState::Open(recent),
+            state: ConnState::Open(Box::new(recent)),
             peer: recent_peer,
             last: ago(IDLE_TIMEOUT - Duration::from_secs(1)),
             epoch: 8,
             inflight: 0,
-            memory: QuicMemoryLease::try_new(budget.clone()).unwrap(),
+            memory: QuicMemoryLease::try_new(budget.clone(), OPENING).unwrap(),
         },
     );
 
@@ -894,11 +924,7 @@ fn idle_sweep_drops_stale_connections_with_all_their_state() {
         vec![*b"RECENTID"],
         "오래 쉰 연결만 버려야 합니다"
     );
-    assert_eq!(
-        budget.used(),
-        crate::transport::quic_memory::QUIC_CONNECTION_BASE_CHARGE,
-        "버린 연결의 메모리 몫이 남았습니다"
-    );
+    assert_eq!(budget.used(), OPENING, "버린 연결의 메모리 몫이 남았습니다");
 }
 
 #[test]

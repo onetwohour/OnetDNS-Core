@@ -5,6 +5,7 @@ use std::net::{SocketAddr, UdpSocket};
 use std::sync::Arc;
 use std::time::Instant;
 
+use onetdns_core::memory::map_entry_bytes;
 use onetdns_core::shrink_if_sparse;
 use onetdns_quic::ClosePeriod;
 
@@ -13,7 +14,7 @@ use super::{
     IDLE_TIMEOUT,
 };
 use crate::transport::observe;
-use crate::transport::quic_memory::QuicMemoryLease;
+use crate::transport::quic_memory::{QuicMemoryLease, LEASE_BYTES};
 use crate::transport::qworker::QueryDone;
 
 /// A closed connection stays in the table until its closing or draining period ends, to answer
@@ -21,7 +22,8 @@ use crate::transport::qworker::QueryDone;
 /// server that keeps accepting cut the period short. Only the period's state is kept, so the
 /// closed connection does not hold its memory budget meanwhile.
 pub(super) enum ConnState<C> {
-    Open(C),
+    /// Boxed, so the slots of closing connections and the table's spare slots stay small.
+    Open(Box<C>),
     Closing(ClosePeriod),
 }
 
@@ -50,9 +52,14 @@ fn flush<C: ServerConn>(
 }
 
 impl<C: ServerConn> ConnEntry<C> {
-    /// Sends the output of an open connection and resizes its memory lease, closing it with
-    /// excessive load if it holds more than its share of a full budget. False when closed; the
-    /// caller then retires it.
+    /// What the entry holds in either state: its slot in the table and its lease.
+    pub(super) const KEPT: usize = map_entry_bytes::<(ConnKey, Self)>() + LEASE_BYTES;
+    /// What a connection holds once made, before it keeps any buffer: its entry and its state.
+    pub(super) const OPENING: usize = Self::KEPT + size_of::<C>();
+
+    /// Sends the output of an open connection and charges its lease what it holds, closing it
+    /// with excessive load if that is more than its share of a full budget. False when closed;
+    /// the caller then retires it.
     pub(super) fn settle<S: QuicService<Conn = C>>(
         &mut self,
         socket: &UdpSocket,
@@ -61,8 +68,11 @@ impl<C: ServerConn> ConnEntry<C> {
         let ConnState::Open(conn) = &mut self.state else {
             return false;
         };
-        flush(conn, self.peer, socket, S::NAME, stage);
-        if !self.memory.refresh(conn.retained_payload_bytes()) {
+        flush(&mut **conn, self.peer, socket, S::NAME, stage);
+        if !self
+            .memory
+            .refresh(Self::OPENING + conn.retained_payload_bytes())
+        {
             observe::record_error(
                 S::NAME,
                 "memory_budget",
@@ -70,7 +80,7 @@ impl<C: ServerConn> ConnEntry<C> {
                 "QUIC connection holds more than its share of the full memory budget",
             );
             S::abandon(conn, Abandon::ExcessiveLoad);
-            flush(conn, self.peer, socket, S::NAME, stage);
+            flush(&mut **conn, self.peer, socket, S::NAME, stage);
         }
         !conn.is_closed()
     }
@@ -97,9 +107,8 @@ impl<S: QuicService> ConnTable<S> {
     }
 
     /// Keeps only the closing or draining state, or removes the connection once that is over too.
-    /// The lease shrinks to match; if the close datagram needs more and the budget refuses, the
-    /// current lease stays, which the base charge covers. Called on an open connection, it removes
-    /// it.
+    /// The lease drops to what the entry and the period hold; if the budget refuses that, it keeps
+    /// what the open connection held. Called on an open connection, it removes it.
     pub(super) fn retire(&mut self, key: ConnKey) {
         let Some(mut entry) = self.conns.remove(&key) else {
             return;
@@ -112,7 +121,9 @@ impl<S: QuicService> ConnTable<S> {
             shrink_if_sparse(&mut self.conns);
             return;
         };
-        entry.memory.refresh(period.retained_bytes());
+        entry
+            .memory
+            .refresh(ConnEntry::<S::Conn>::KEPT + period.retained_bytes());
         entry.state = ConnState::Closing(period);
         self.conns.insert(key, entry);
     }
@@ -246,7 +257,7 @@ impl<S: QuicService> ConnTable<S> {
             }
             conn.set_now(now_ms);
             S::abandon(conn, Abandon::Shutdown);
-            flush(conn, entry.peer, socket, S::NAME, "shutdown_send");
+            flush(&mut **conn, entry.peer, socket, S::NAME, "shutdown_send");
             closed.push(*key);
         }
         for key in closed {
@@ -264,7 +275,7 @@ impl<S: QuicService> ConnTable<S> {
             if let ConnState::Open(conn) = &mut entry.state {
                 conn.set_now(now_ms);
                 S::abandon(conn, Abandon::Shutdown);
-                flush(conn, entry.peer, socket, S::NAME, "shutdown_send");
+                flush(&mut **conn, entry.peer, socket, S::NAME, "shutdown_send");
             }
         }
         self.clear();
