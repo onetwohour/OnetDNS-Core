@@ -297,7 +297,7 @@ fn resolve_probe(
         format!(
             "{{\"name\":{},\"type\":{},\"ttl\":{},\"data\":{}}}",
             esc(&owner),
-            esc(record.rtype.name()),
+            esc(&record.rtype.text()),
             record.ttl,
             esc(&native::rdata_brief(&record.rdata))
         )

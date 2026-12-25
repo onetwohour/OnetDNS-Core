@@ -20,7 +20,7 @@ pub(crate) fn zone_record_json(record: &onetdns_proto::Record) -> String {
     format!(
         "{{\"name\":{},\"type\":{},\"ttl\":{},\"value\":{}}}",
         onetdns_core::json::escape(&format!("{}.", record.name.to_ascii_lower())),
-        onetdns_core::json::escape(record.rtype.name()),
+        onetdns_core::json::escape(&record.rtype.text()),
         record.ttl,
         onetdns_core::json::escape(&zone_record_value(record))
     )
@@ -227,6 +227,27 @@ mod tests {
                 resolved.to_ascii_lower()
             );
         }
+    }
+
+    #[test]
+    /// The listed type goes back in delete requests too, so a type without a mnemonic keeps its
+    /// number.
+    fn a_listed_type_without_a_mnemonic_reads_back_as_itself() {
+        use onetdns_proto::{DnsClass, Name, RData, Record, RecordType};
+        let record = Record {
+            name: Name::from_str("x.d.test").unwrap(),
+            rtype: RecordType(65280),
+            class: DnsClass::IN,
+            ttl: 300,
+            rdata: RData::Unknown(65280, vec![1, 2]),
+        };
+        let json = onetdns_core::json::parse(&zone_record_json(&record)).unwrap();
+        let listed = json.get("type").and_then(|v| v.as_str()).unwrap();
+        assert_eq!(
+            RecordType::from_name(listed),
+            Some(record.rtype),
+            "목록의 유형 {listed} 이 같은 유형으로 읽히지 않습니다"
+        );
     }
 
     #[test]

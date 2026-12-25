@@ -326,7 +326,7 @@ pub(crate) fn explain_query(
         esc(&resolution),
         esc("This is a preview; the cache, upstream DNS servers, and DNSSEC validation were not consulted"),
         qn = esc(&qname),
-        qt = esc(&qtype_text(qtype)),
+        qt = esc(&onetdns_proto::RecordType(qtype).text()),
         matched_arr = stages.join(","),
         dnssec = cfg.dnssec_validation_active(),
     )
@@ -336,17 +336,6 @@ pub(crate) fn explain_query(
 /// a format error, like a bad qname. None when unreadable.
 fn requested_qtype(text: &str) -> Option<u16> {
     qtype_numbers(&[text.to_string()]).first().copied()
-}
-
-/// The same mnemonic form the request takes, so the dashboard can show it as is. Types without one
-/// use the RFC 3597 TYPEnnn form, since UNKNOWN would lose the number.
-pub(crate) fn qtype_text(qtype: u16) -> String {
-    let name = onetdns_proto::RecordType(qtype).name();
-    if name == "UNKNOWN" {
-        format!("TYPE{qtype}")
-    } else {
-        name.to_string()
-    }
 }
 
 #[cfg(test)]

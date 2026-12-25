@@ -55,6 +55,15 @@ impl RecordType {
         }
     }
 
+    /// The registered mnemonic, or the RFC 3597 `TYPEnnn` form, which [`RecordType::from_name`]
+    /// reads back.
+    pub fn text(self) -> std::borrow::Cow<'static, str> {
+        match MNEMONICS.binary_search_by_key(&self.0, |&(code, _)| code) {
+            Ok(at) => MNEMONICS[at].1.into(),
+            Err(_) => format!("TYPE{}", self.0).into(),
+        }
+    }
+
     /// A registered mnemonic in any case, or the RFC 3597 `TYPEnnn` form.
     pub fn from_name(text: &str) -> Option<RecordType> {
         let number = text
@@ -951,6 +960,7 @@ mod typed_rdata_tests {
         );
         for (code, name) in MNEMONICS {
             assert_eq!(RecordType(code).name(), name);
+            assert_eq!(RecordType(code).text(), name);
             assert_eq!(RecordType::from_name(name), Some(RecordType(code)));
             let lower = name.to_ascii_lowercase();
             assert_eq!(RecordType::from_name(&lower), Some(RecordType(code)));
@@ -969,6 +979,11 @@ mod typed_rdata_tests {
             assert_eq!(RecordType::from_name(text), None, "{text:?}");
         }
         assert_eq!(RecordType(54).name(), "UNKNOWN");
+        assert_eq!(RecordType(54).text(), "TYPE54");
+        assert_eq!(
+            RecordType::from_name(&RecordType(54).text()),
+            Some(RecordType(54))
+        );
     }
 
     #[test]
