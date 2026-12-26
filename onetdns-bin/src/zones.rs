@@ -38,7 +38,7 @@ use std::sync::{Arc, Mutex};
 use onetdns_config::Config;
 use onetdns_core::MutexExt;
 
-use crate::config::{config_write_lock, RestartHook};
+use crate::config::{ConfigWriteGuard, RestartHook};
 use crate::error::{BoxResult, Context};
 use crate::native;
 use crate::native::config::{build_authority_settings, NativeHotState};
@@ -153,8 +153,9 @@ fn warn_on_stale_serial(old: &onetdns_authority::Zone, new: &onetdns_authority::
 }
 
 /// Rebuilds the zone store from the config: after a key roll, or after a zone file the config names
-/// changed.
-pub(crate) type StoreReload = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
+/// changed. It runs under the config write lock, so it and a config apply replace the store in turn.
+pub(crate) type StoreReload =
+    Arc<dyn Fn(&ConfigWriteGuard<'_>) -> Result<(), String> + Send + Sync>;
 
 /// Authoritative zone state for one generation. Hot apply, the management API, re-signing, and file
 /// watchers change the same store and signing keys. Every field is a shared handle, so clones point
@@ -241,8 +242,7 @@ impl ZoneState {
         let runtime = runtime_cfg.clone();
         let zones = self.clone();
         let hot_state = native_hot_state.clone();
-        Arc::new(move || -> Result<(), String> {
-            let _write_guard = config_write_lock().lock();
+        Arc::new(move |_held: &ConfigWriteGuard<'_>| -> Result<(), String> {
             let cfg = runtime.load();
             let settings = build_authority_settings(&cfg)?;
             let native = hot_state.lock_recover().clone();
@@ -349,6 +349,7 @@ impl ZoneState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::config_write_lock;
     use crate::zones::testing::{serving, tiny_zone, tiny_zone_text};
     use onetdns_core::test_scratch::ScratchDir;
 
@@ -475,7 +476,7 @@ mod tests {
         );
 
         std::fs::write(file("edited.test"), tiny_zone_text("edited.test", 2)).unwrap();
-        reload().unwrap();
+        reload(&config_write_lock().lock()).unwrap();
         assert_eq!(
             zones.notify.queued(),
             [("edited.test".to_string(), 2)],
@@ -531,13 +532,13 @@ mod tests {
                 .serial
         };
 
-        reload().unwrap();
+        reload(&config_write_lock().lock()).unwrap();
         assert_eq!(
             (served(), saved()),
             (Some(2), 2),
             "이 서버가 저장한 적 없는 파일의 serial 을 넘어 저장하지 않았습니다"
         );
-        reload().unwrap();
+        reload(&config_write_lock().lock()).unwrap();
         assert_eq!(served(), Some(2), "키가 그대로인데 serial 을 올렸습니다");
 
         // What a rollover step does to the key file.
@@ -545,7 +546,7 @@ mod tests {
             .to_pkcs8_pem()
             .unwrap();
         std::fs::write(dir.join("signed.test.zone.key"), key.as_bytes()).unwrap();
-        reload().unwrap();
+        reload(&config_write_lock().lock()).unwrap();
         assert_eq!(
             served(),
             Some(3),
@@ -553,7 +554,7 @@ mod tests {
         );
         assert_eq!(saved(), 3, "올린 serial 을 파일에 적지 않았습니다");
         assert_eq!(zones.notify.queued(), [("signed.test".to_string(), 3)]);
-        reload().unwrap();
+        reload(&config_write_lock().lock()).unwrap();
         assert_eq!(served(), Some(3), "저장한 영역을 다시 서명했습니다");
     }
 

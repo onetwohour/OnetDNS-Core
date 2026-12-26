@@ -13,7 +13,7 @@ use zeroize::Zeroizing;
 
 use super::{apply_zone_mutation_locked, configured_zone_files, StoreReload, ZoneState};
 use crate::atomic_file::{atomic_write_private, replace_file, FileBackup};
-use crate::config::RestartHook;
+use crate::config::{config_write_lock, RestartHook};
 use crate::threads::{sleep_or_shutdown, JobGroup};
 use crate::LOCAL_STATE_MAX_BYTES;
 
@@ -63,83 +63,30 @@ pub(crate) fn spawn_zsk_rollover(
             if sleep_or_shutdown(check, &shutdown) {
                 break;
             }
+            // The step runs under the config write lock, since a config apply rebuilding the zones
+            // reads these key files. A config apply that restarts this job holds the lock while it
+            // waits for the job, so the job gives up its wait once told to stop.
+            let Some(held) = config_write_lock().lock_unless(&shutdown) else {
+                break;
+            };
+            if shutdown.load(std::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
             let now = onetdns_core::unix_now();
             // A step the zones do not serve must not start the wait for the next one, so a reload
             // that fails undoes the steps saved here and the next check takes them again.
-            let mut stepped = Vec::new();
-            for (origin, zsk, algorithm) in &zones {
-                let sp = rollover::state_path(zsk);
-                let stored = match read_text_limited(&sp, LOCAL_STATE_MAX_BYTES) {
-                    Ok(text) => match rollover::RollState::parse(&text) {
-                        Some(state) => Some(state),
-                        None => {
-                            onetdns_core::warn!(event = "dnssec.zsk_state_corrupt", zone = %origin.to_ascii_lower(), path = %sp.display(), "ZSK rollover state file is malformed; starting over from the first step");
-                            None
-                        }
-                    },
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-                    Err(e) => {
-                        onetdns_core::warn!(event = "dnssec.zsk_state_read_failed", zone = %origin.to_ascii_lower(), path = %sp.display(), error = %e, "Could not read the ZSK rollover state file; starting over from the first step");
-                        None
-                    }
-                };
-                let state = match stored {
-                    Some(state) => state,
-                    None => {
-                        let state = rollover::RollState::stable(now);
-                        if let Err(e) = atomic_write_private(&sp, state.serialize().as_bytes()) {
-                            onetdns_core::error!(event = "dnssec.zsk_init_save_failed", zone = %origin.to_ascii_lower(), error = %e, "Could not save the initial ZSK rollover state; not starting the rollover");
-                            continue;
-                        }
-                        state
-                    }
-                };
-                // Only the wait before removing the old key depends on the zone's TTLs.
-                let max_ttl = if state.phase == rollover::Phase::Activate {
-                    store
-                        .load()
-                        .zone_exact(origin)
-                        .and_then(|zone| zone.all_records().map(|record| record.ttl).max())
-                        .unwrap_or(0)
-                } else {
-                    0
-                };
-                let timing = rollover::RollTiming::new(
-                    interval,
-                    onetdns_dnssec::sign::DNSKEY_TTL,
-                    max_ttl,
-                );
-                let Some(next_state) = rollover::advance(state, now, timing) else {
-                    continue;
-                };
-                let key_backup = match RollKeyBackup::capture(zsk) {
-                    Ok(backup) => backup,
-                    Err(e) => {
-                        onetdns_core::error!(event = "dnssec.zsk_backup_failed", zone = %origin.to_ascii_lower(), error = %e, "Could not back up the ZSK file; postponing the rollover");
-                        continue;
-                    }
-                };
-                if !apply_roll_transition(origin, zsk, *algorithm, state.phase, next_state.phase) {
-                    if let Err(rollback_err) = key_backup.restore(zsk) {
-                        onetdns_core::error!(event = "dnssec.zsk_restore_failed", zone = %origin.to_ascii_lower(), error = %rollback_err, "Could not restore the key files after a failed ZSK rollover");
-                    }
-                    continue;
-                }
-
-                if let Err(e) = atomic_write_private(&sp, next_state.serialize().as_bytes()) {
-                    if let Err(rollback_err) = key_backup.restore(zsk) {
-                        onetdns_core::error!(event = "dnssec.zsk_save_and_restore_failed", zone = %origin.to_ascii_lower(), error = %e, rollback_error = %rollback_err, "Saving ZSK state and restoring the keys both failed");
-                    } else {
-                        onetdns_core::error!(event = "dnssec.zsk_rolled_back", zone = %origin.to_ascii_lower(), error = %e, "Could not save ZSK rollover state; reverted the key change");
-                    }
-                    continue;
-                }
-                stepped.push((origin, zsk, sp, state, key_backup));
-            }
+            let stepped: Vec<_> = zones
+                .iter()
+                .filter_map(|(origin, zsk, algorithm)| {
+                    let (sp, state, key_backup) =
+                        take_roll_step(origin, zsk, *algorithm, interval, now, &store)?;
+                    Some((origin, zsk, sp, state, key_backup))
+                })
+                .collect();
             if stepped.is_empty() {
                 continue;
             }
-            match reload() {
+            match reload(&held) {
                 Ok(()) => onetdns_core::info!(event = "dnssec.zsk_step_applied", zones = stepped.len(), "Advanced the ZSK rollover step and reloaded only the signing keys and DNS zones"),
                 Err(error) => {
                     onetdns_core::error!(event = "dnssec.zsk_reload_failed", %error, "Could not serve the DNS zones with the new ZSK rollover step; undid the step to take it again at the next check");
@@ -157,6 +104,78 @@ pub(crate) fn spawn_zsk_rollover(
         .map(Some)
 }
 
+/// Saves the zone's next rollover step to its key and state files if one is due, and returns what
+/// undoes it: the state file, the step before, and the key files before.
+fn take_roll_step(
+    origin: &onetdns_proto::Name,
+    zsk: &std::path::Path,
+    algorithm: SignAlgorithm,
+    interval: u64,
+    now: u64,
+    store: &ZoneStoreHandle,
+) -> Option<(std::path::PathBuf, rollover::RollState, RollKeyBackup)> {
+    let sp = rollover::state_path(zsk);
+    let stored = match read_text_limited(&sp, LOCAL_STATE_MAX_BYTES) {
+        Ok(text) => match rollover::RollState::parse(&text) {
+            Some(state) => Some(state),
+            None => {
+                onetdns_core::warn!(event = "dnssec.zsk_state_corrupt", zone = %origin.to_ascii_lower(), path = %sp.display(), "ZSK rollover state file is malformed; starting over from the first step");
+                None
+            }
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            onetdns_core::warn!(event = "dnssec.zsk_state_read_failed", zone = %origin.to_ascii_lower(), path = %sp.display(), error = %e, "Could not read the ZSK rollover state file; starting over from the first step");
+            None
+        }
+    };
+    let state = match stored {
+        Some(state) => state,
+        None => {
+            let state = rollover::RollState::stable(now);
+            if let Err(e) = atomic_write_private(&sp, state.serialize().as_bytes()) {
+                onetdns_core::error!(event = "dnssec.zsk_init_save_failed", zone = %origin.to_ascii_lower(), error = %e, "Could not save the initial ZSK rollover state; not starting the rollover");
+                return None;
+            }
+            state
+        }
+    };
+    // Only the wait before removing the old key depends on the zone's TTLs.
+    let max_ttl = if state.phase == rollover::Phase::Activate {
+        store
+            .load()
+            .zone_exact(origin)
+            .and_then(|zone| zone.all_records().map(|record| record.ttl).max())
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let timing = rollover::RollTiming::new(interval, onetdns_dnssec::sign::DNSKEY_TTL, max_ttl);
+    let next_state = rollover::advance(state, now, timing)?;
+    let key_backup = match RollKeyBackup::capture(zsk) {
+        Ok(backup) => backup,
+        Err(e) => {
+            onetdns_core::error!(event = "dnssec.zsk_backup_failed", zone = %origin.to_ascii_lower(), error = %e, "Could not back up the ZSK file; postponing the rollover");
+            return None;
+        }
+    };
+    if !apply_roll_transition(origin, zsk, algorithm, state.phase, next_state.phase) {
+        if let Err(rollback_err) = key_backup.restore(zsk) {
+            onetdns_core::error!(event = "dnssec.zsk_restore_failed", zone = %origin.to_ascii_lower(), error = %rollback_err, "Could not restore the key files after a failed ZSK rollover");
+        }
+        return None;
+    }
+    if let Err(e) = atomic_write_private(&sp, next_state.serialize().as_bytes()) {
+        if let Err(rollback_err) = key_backup.restore(zsk) {
+            onetdns_core::error!(event = "dnssec.zsk_save_and_restore_failed", zone = %origin.to_ascii_lower(), error = %e, rollback_error = %rollback_err, "Saving ZSK state and restoring the keys both failed");
+        } else {
+            onetdns_core::error!(event = "dnssec.zsk_rolled_back", zone = %origin.to_ascii_lower(), error = %e, "Could not save ZSK rollover state; reverted the key change");
+        }
+        return None;
+    }
+    Some((sp, state, key_backup))
+}
+
 /// Only split-key signed zones roll. A changed zone list or period stops and joins the old job, then
 /// starts a new one.
 pub(crate) fn rollover_restart(
@@ -165,6 +184,10 @@ pub(crate) fn rollover_restart(
     reload: StoreReload,
 ) -> RestartHook {
     Arc::new(move |next: &Config| -> Result<(), String> {
+        // A config apply calls this holding the config write lock, which the job may be waiting
+        // for; told to stop and woken, it gives that wait up, so it can be joined.
+        jobs.replace_all(None);
+        config_write_lock().wake();
         let stop = jobs.restart();
         let zones = next
             .zones
@@ -606,7 +629,7 @@ mod tests {
         let attempts = Arc::new(AtomicUsize::new(0));
         let reload: StoreReload = {
             let (zsk, state, attempts) = (zsk.clone(), state.clone(), attempts.clone());
-            Arc::new(move || {
+            Arc::new(move |_held: &crate::config::ConfigWriteGuard<'_>| {
                 let step = std::fs::read_to_string(&state)
                     .ok()
                     .and_then(|text| rollover::RollState::parse(&text));
@@ -653,6 +676,84 @@ mod tests {
             "실패한 단계를 되돌리지 않고 이어 갔습니다"
         );
         assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    /// A config apply restarts this job while it holds the config write lock, and waits for the
+    /// old job to end. A generation ending under a config apply stops the job without waking it.
+    fn a_rollover_told_to_stop_while_waiting_for_the_config_lock_ends_without_a_step() {
+        use std::time::{Duration, Instant};
+
+        let dir = ScratchDir::new();
+        let origin = onetdns_proto::Name::from_str("held.test").unwrap();
+        let zsk = dir.join("held.test.zone.key");
+        let key = |seed| {
+            onetdns_dnssec::sign::ZoneSigner::generate(origin.clone(), [seed; 32])
+                .to_pkcs8_pem()
+                .unwrap()
+        };
+        let (active, next) = (key(5), key(6));
+        std::fs::write(&zsk, active.as_bytes()).unwrap();
+        std::fs::write(rollover::next_path(&zsk), next.as_bytes()).unwrap();
+        let published = rollover::RollState {
+            phase: rollover::Phase::Publish,
+            since: 0,
+        };
+        std::fs::write(rollover::state_path(&zsk), published.serialize()).unwrap();
+        let cfg = Config {
+            zones: vec![onetdns_config::ZoneConfig {
+                origin: "held.test".to_string(),
+                file: Some(dir.join("held.test.zone")),
+                dnssec_sign: true,
+                dnssec_ksk: Some(dir.join("held.test.zone.ksk")),
+                ..Default::default()
+            }],
+            dnssec_roll_interval_secs: 100,
+            ..Config::default()
+        };
+        let jobs = Arc::new(JobGroup::default());
+        let reload: StoreReload = Arc::new(|_held: &crate::config::ConfigWriteGuard<'_>| Ok(()));
+        let restart = rollover_restart(
+            jobs.clone(),
+            Arc::new(onetdns_core::SnapshotCell::new(Arc::new(
+                onetdns_authority::ZoneStore::default(),
+            ))),
+            reload,
+        );
+        restart(&cfg).unwrap();
+
+        let held = config_write_lock().lock();
+        // The job checks after a second, then waits for the lock.
+        std::thread::sleep(Duration::from_millis(1500));
+        let applying = {
+            let (restart, cfg) = (restart.clone(), cfg.clone());
+            std::thread::spawn(move || restart(&cfg))
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !applying.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let restarted = applying.is_finished();
+        let untouched_while_held = std::fs::read(&zsk).unwrap() == active.as_bytes();
+        // The job the restart started waits for the lock in turn.
+        std::thread::sleep(Duration::from_millis(1500));
+        jobs.replace_all(None);
+        drop(held);
+        jobs.retire_all();
+        applying.join().unwrap().unwrap();
+        assert!(
+            restarted,
+            "설정 쓰기 잠금을 쥔 설정 적용이 그 잠금을 기다리는 교체 작업을 기다렸습니다"
+        );
+        assert!(
+            untouched_while_held,
+            "다른 쪽이 설정 쓰기 잠금을 쥔 동안 교체 작업이 키를 바꿨습니다"
+        );
+        assert_eq!(
+            std::fs::read(&zsk).unwrap(),
+            active.as_bytes(),
+            "멈추라는 신호를 받은 교체 작업이 잠금을 얻은 뒤 단계를 밟았습니다"
+        );
     }
 
     #[test]

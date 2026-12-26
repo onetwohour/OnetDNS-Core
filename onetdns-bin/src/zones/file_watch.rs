@@ -6,6 +6,7 @@ use std::sync::Arc;
 use onetdns_config::Config;
 
 use super::StoreReload;
+use crate::config::config_write_lock;
 use crate::threads::sleep_or_shutdown;
 
 /// For zone files named directly in the config; same as the directory watch.
@@ -35,7 +36,8 @@ pub(crate) fn spawn_zone_file_watch(
                     seen = now;
                     continue;
                 }
-                match reload() {
+                let reloaded = reload(&config_write_lock().lock());
+                match reloaded {
                     Ok(()) => {
                         seen = now;
                         onetdns_core::info!(
