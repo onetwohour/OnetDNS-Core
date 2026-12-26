@@ -57,6 +57,7 @@ impl ZoneBuild {
                 persist_zone(path, Some(zone), zone.clone(), signed)
                     .map_err(|error| not_saved(zone, signed, &error))
             },
+            |path, saved| ensure_zone_file_unchanged(path, Some(saved)).is_ok(),
         )?;
         let store = if saved.is_empty() {
             self.store
