@@ -470,13 +470,14 @@ pub(crate) fn apply_static_add(
     let ip: std::net::Ipv4Addr = ip_s.parse().map_err(|_| "ip is malformed")?;
     let save = pool
         .lock_recover()
-        .add_reservation(identity, u32::from(ip), hostname)?;
-    dhcp::save_unlocked(pool);
+        .add_reservation(identity.clone(), u32::from(ip), hostname)?;
     save.write().map_err(|error| {
         ChangeError::Unsaved(format!(
-            "{error}. The assignment is in effect until a restart"
+            "{error}. The assignment is in effect until a restart; other clients keep their leases on that address"
         ))
     })?;
+    pool.lock_recover().reclaim_reserved_address(&identity);
+    dhcp::save_unlocked(pool);
     Ok(format!(
         "{{\"added\":true,\"identity\":{},\"ip\":\"{ip}\"}}",
         onetdns_core::json::escape(identity_s)
@@ -1110,6 +1111,39 @@ mod tests {
                 Err(ChangeError::Unsaved(_))
             ),
             "저장하지 못한 삭제를 성공이나 거절로 답했습니다"
+        );
+    }
+
+    #[test]
+    /// A restart forgets an assignment that was not saved; a lease it ended would stay gone.
+    fn an_unsaved_reservation_ends_no_lease() {
+        let dir = ScratchDir::new();
+        let reserve = |lease_file: &str, static_file: std::path::PathBuf| {
+            let lease_file = dir.join(lease_file);
+            let pool = pool_saving_to(Some(lease_file.clone()), Some(static_file));
+            let holder = dhcp::ClientIdentity::from_text("id:0304").unwrap();
+            let ip = u32::from(std::net::Ipv4Addr::new(192, 168, 1, 100));
+            assert!(pool
+                .lock_recover()
+                .commit(&holder, [2, 0, 0, 0, 0, 3], ip, None));
+            dhcp::save_unlocked(&pool);
+            let body = "{\"identity\":\"id:0102\",\"ip\":\"192.168.1.100\"}";
+            let saved = apply_static_add(&pool, body).is_ok();
+            // Whatever saves the leases next writes what the pool holds.
+            dhcp::save_unlocked(&pool);
+            let restarted = pool_saving_to(Some(lease_file), None);
+            let kept = !restarted.lock_recover().snapshot().is_empty();
+            (saved, kept)
+        };
+        assert_eq!(
+            reserve("unsaved", dir.join("missing").join("static.txt")),
+            (false, true),
+            "저장하지 못한 예약이 다른 클라이언트의 임대를 끝냈습니다"
+        );
+        assert_eq!(
+            reserve("saved", dir.join("static.txt")),
+            (true, false),
+            "대조군이 무효입니다: 저장한 예약이 그 주소의 임대를 끝내지 않았습니다"
         );
     }
 

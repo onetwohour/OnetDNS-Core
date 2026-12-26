@@ -1056,11 +1056,20 @@ fn add_reservation_reclaims_conflicting_dynamic_lease() {
     ));
     assert_eq!(pool.active(), 1);
 
-    pool.add_reservation(ClientIdentity::Hardware([0xaa, 0, 0, 0, 0, 1]), ip, None)
+    let reserved = ClientIdentity::Hardware([0xaa, 0, 0, 0, 0, 1]);
+    pool.add_reservation(reserved.clone(), ip, None)
         .unwrap()
         .write()
         .unwrap();
+    assert_eq!(pool.active(), 1);
+    assert_eq!(
+        pool.allocate(&reserved),
+        None,
+        "다른 클라이언트가 쥔 주소를 제안합니다"
+    );
+    pool.reclaim_reserved_address(&reserved);
     assert_eq!(pool.active(), 0);
+    assert_eq!(pool.allocate(&reserved), Some(ip));
 
     assert!(pool
         .add_reservation(ClientIdentity::Hardware([0xcc, 0, 0, 0, 0, 3]), ip, None)

@@ -813,8 +813,9 @@ impl LeasePool {
         Ok(true)
     }
 
-    /// Removes another client's lease on that address; otherwise two clients share it. Goes on top
-    /// of edits to the static file, like `remove_reservation`.
+    /// Another client's lease on that address stays until [`LeasePool::reclaim_reserved_address`],
+    /// which comes after the returned save. Goes on top of edits to the static file, like
+    /// `remove_reservation`.
     pub fn add_reservation(
         &mut self,
         identity: ClientIdentity,
@@ -841,19 +842,6 @@ impl LeasePool {
                 Ipv4Addr::from(ip)
             ));
         }
-        let now = uptime().as_secs();
-        let stale: Vec<ClientIdentity> = self
-            .leases
-            .iter()
-            .filter(|(owner, lease)| lease.ip == ip && lease.expiry > now && *owner != &identity)
-            .map(|(owner, _)| owner.clone())
-            .collect();
-        let freed = !stale.is_empty();
-        for owner in stale {
-            if let Some(lease) = self.leases.remove(&owner) {
-                self.address_use.vacate(lease.ip);
-            }
-        }
         self.unapplied.remove(&identity);
         let previous = self
             .reservations
@@ -872,10 +860,31 @@ impl LeasePool {
             None => self.address_use.occupy(ip),
             _ => {}
         }
-        if freed {
+        Ok(self.stage_reservations())
+    }
+
+    /// Ends other clients' leases on the address assigned to `identity`, which until then it cannot
+    /// get. Only once the assignment is saved: a restart forgets an unsaved one, not the leases it
+    /// ended.
+    pub fn reclaim_reserved_address(&mut self, identity: &ClientIdentity) {
+        let Some(&(ip, _)) = self.reservations.get(identity) else {
+            return;
+        };
+        self.cleanup_expired(uptime().as_secs());
+        let others: Vec<ClientIdentity> = self
+            .leases
+            .iter()
+            .filter(|(owner, lease)| lease.ip == ip && *owner != identity)
+            .map(|(owner, _)| owner.clone())
+            .collect();
+        for owner in &others {
+            if let Some(lease) = self.leases.remove(owner) {
+                self.address_use.vacate(lease.ip);
+            }
+        }
+        if !others.is_empty() {
             self.leases.shrink_if_sparse();
         }
-        Ok(self.stage_reservations())
     }
 
     pub fn remove_reservation(
