@@ -195,6 +195,34 @@ fn going_back_to_a_wider_range_brings_its_dhcp6_leases_back() {
 }
 
 #[test]
+/// The reconfigure that brings the range back drops offers, so an offer the IA took in the
+/// narrower range stands for no lease.
+fn an_offer_in_the_narrower_range_does_not_replace_the_lease_set_aside() {
+    let mut c = cfg();
+    let mut pool = Lease6Pool::new(&c);
+    let first = u128::from(c.range_start);
+    let moving = ia(b"moving", [0; 4]);
+    bind(&mut pool, &moving, first, uptime().as_secs() + 3_600, true);
+    let wide = c.clone();
+    c.range_start = Ipv6Addr::from(first + 1);
+    pool.reconfigure(&c);
+    assert!(
+        pool.offer(&moving).is_some(),
+        "대조군이 무효입니다: 좁힌 범위에서 제안하지 않았습니다"
+    );
+
+    pool.reconfigure(&wide);
+    let held = pool.snapshot();
+    assert_eq!(
+        held.iter()
+            .map(|lease| u128::from(lease.ip))
+            .collect::<Vec<_>>(),
+        [first],
+        "확정하지 않은 제안 때문에 따로 둔 임대를 버렸습니다"
+    );
+}
+
+#[test]
 /// A declined address goes to no IA for a lease time, then is free again.
 fn a_declined_address_is_held_back_for_a_lease_time() {
     let mut c = cfg();

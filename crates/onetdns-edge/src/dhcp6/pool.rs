@@ -146,9 +146,16 @@ impl Lease6Pool {
             self.log = cfg.lease_file.clone().map(LeaseLog::new);
         }
         let now = uptime().as_secs();
-        let held: HashSet<u128> = self.bindings.values().map(|binding| binding.ip).collect();
+        // An offer does not count: the check that follows drops it.
+        let live = |binding: &Binding| binding.leased && binding.expiry > now;
+        let held: HashSet<u128> = self
+            .bindings
+            .values()
+            .filter(|binding| live(binding))
+            .map(|binding| binding.ip)
+            .collect();
         for (key, binding) in std::mem::take(&mut self.set_aside) {
-            if !self.bindings.contains_key(&key) && !held.contains(&binding.ip) {
+            if !self.bindings.get(&key).is_some_and(live) && !held.contains(&binding.ip) {
                 if let Some(log) = &mut self.log {
                     log.note(|text, clocks| push_lease_line(text, clocks, &key, &binding));
                 }
