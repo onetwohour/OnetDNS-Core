@@ -355,6 +355,44 @@ fn a_dnscrypt_address_keeps_its_resolver_key_when_reopened_from_its_export() {
 }
 
 #[test]
+/// The generation's end waits on every thread it tracks, and only a listener stops its renewal.
+fn a_dnscrypt_listener_that_fails_to_open_leaves_nothing_behind() {
+    let dir = ScratchDir::new();
+    let (tcp, udp, addr) = crate::testing::tcp_udp_test_listeners();
+    drop(udp);
+    let cfg = Config {
+        listen_dnscrypt: vec![addr],
+        ..Config::default()
+    };
+    let generation = Generation::new(Ipv4Addr::new(192, 0, 2, 3));
+    let tracker = Arc::new(Mutex::new(Vec::new()));
+    let registry = Arc::new(Mutex::new(Vec::new()));
+    let opened = dnscrypt::reconcile_dnscrypt(
+        &cfg,
+        &generation.set,
+        &generation.handler,
+        &Some(dir.join(CONFIG_FILE_NAME)),
+        &tracker,
+        &registry,
+        &Arc::new(Mutex::new(None)),
+    );
+    assert!(
+        opened.is_err(),
+        "TCP 주소가 쓰이는 중인데 DNSCrypt 리스너가 열렸습니다"
+    );
+    assert!(
+        tracker.lock().unwrap().is_empty(),
+        "열지 못한 리스너의 인증서 갱신 작업이 세대 종료를 붙잡습니다"
+    );
+    assert!(
+        registry.lock().unwrap().is_empty(),
+        "열지 못한 리스너가 목록에 남았습니다"
+    );
+    drop(tcp);
+    generation.close();
+}
+
+#[test]
 /// Clients cache the target's config, so the key survives a restart, and a damaged key file
 /// stops the listener instead of quietly becoming a new key.
 fn odoh_target_key_survives_reload_and_is_never_replaced() {

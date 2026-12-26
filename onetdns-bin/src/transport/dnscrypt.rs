@@ -124,6 +124,7 @@ pub(crate) fn reconcile_dnscrypt(
 
     let relay = relay(cfg);
     let mut fresh = Vec::new();
+    let mut opened = Vec::new();
     for (key, addr) in &wanted {
         if live.iter().any(|listener| listener.key == *key) {
             continue;
@@ -158,30 +159,7 @@ pub(crate) fn reconcile_dnscrypt(
             .local_addr()
             .map(|value| value.to_string())
             .unwrap_or_else(|_| addr.to_string());
-        registry
-            .lock_recover()
-            .push(("dnscrypt", addr.to_string(), bound.clone()));
         let stop = Arc::new(AtomicBool::new(false));
-        {
-            let provider = provider.clone();
-            let stop = stop.clone();
-            let thread = std::thread::Builder::new()
-                .name("dnscrypt-cert-refresh".into())
-                .spawn(move || loop {
-                    if threads::sleep_or_shutdown((CERT_VALID_SECS / 2) as u64, &stop) {
-                        break;
-                    }
-                    provider.reissue_cert(CERT_VALID_SECS);
-                    onetdns_core::info!(
-                        event = "dnscrypt.cert_rotated",
-                        "Renewed the DNSCrypt resolver certificate before it expired"
-                    );
-                })
-                .map_err(|error| {
-                    format!("Could not start the DNSCrypt certificate renewal task: {error}")
-                })?;
-            threads::track_service_thread(tracker, thread);
-        }
         // The spec sends certificate lookups and truncated-response retries over TCP, and UDP alone
         // would break them, so the same address listens on both.
         let tcp = open_when_free(|| {
@@ -210,18 +188,43 @@ pub(crate) fn reconcile_dnscrypt(
                 }
             })
             .map_err(|error| format!("Could not start the DNSCrypt listener thread: {bound}: {error}"))?;
-        onetdns_core::info!(event = "dnscrypt.started", %addr, "Accepting DNSCrypt queries (UDP and TCP)");
-        fresh.push(Listener {
+        let renewal_provider = provider.clone();
+        let listener = Listener {
             key: key.clone(),
-            stop,
+            stop: stop.clone(),
             udp_thread: Some(thread),
             udp: Some(kept),
             tcp,
             provider,
-        });
+        };
+        // Started last: only a listener stops it, so a listener that failed to open would leave it
+        // asleep for the generation's end to wait on.
+        let renewal = std::thread::Builder::new()
+            .name("dnscrypt-cert-refresh".into())
+            .spawn(move || loop {
+                if threads::sleep_or_shutdown((CERT_VALID_SECS / 2) as u64, &stop) {
+                    break;
+                }
+                renewal_provider.reissue_cert(CERT_VALID_SECS);
+                onetdns_core::info!(
+                    event = "dnscrypt.cert_rotated",
+                    "Renewed the DNSCrypt resolver certificate before it expired"
+                );
+            })
+            .map_err(|error| {
+                format!("Could not start the DNSCrypt certificate renewal task: {error}")
+            })?;
+        threads::track_service_thread(tracker, renewal);
+        fresh.push(listener);
+        opened.push((addr.to_string(), bound));
     }
     live.retain(|listener| wanted.iter().any(|(want, _)| *want == listener.key));
     live.extend(fresh);
+    // Listed once every address opened: a failure drops the listeners opened before it.
+    for (addr, bound) in opened {
+        onetdns_core::info!(event = "dnscrypt.started", %addr, "Accepting DNSCrypt queries (UDP and TCP)");
+        registry.lock_recover().push(("dnscrypt", addr, bound));
+    }
     Ok(())
 }
 
