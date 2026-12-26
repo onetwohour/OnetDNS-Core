@@ -4,7 +4,7 @@
 use std::net::{IpAddr, SocketAddr};
 use std::time::Instant;
 
-use onetdns_proto::{Message, Name, RData, RecordType};
+use onetdns_proto::{Message, Name, RData, RecordType, ResponseCode};
 
 use super::session::{Session, SessionEnd};
 use super::{AwaitingKeys, Completion, Parked, QueryBudget, Reactor, RootCtx, Slot, SlotKind};
@@ -68,7 +68,6 @@ impl Reactor {
 
     /// A root may chase an alias; a child wakes its parent. Either way the singleflight entry and
     /// the slot must be released, or the slot leaks.
-    #[expect(clippy::too_many_lines)]
     pub(super) fn finish(
         &mut self,
         r: &Recursor,
@@ -80,77 +79,11 @@ impl Reactor {
     ) {
         self.free.push(idx);
         match slot.kind {
-            SlotKind::Root(mut root) => {
+            SlotKind::Root(root) => {
                 self.forget_inflight(&root.sf_key, idx);
                 match outcome {
-                    Settled::Answer(final_msg) => {
-                        let qname = &slot.session.qname;
-                        let qtype = slot.session.qtype;
-                        let chain = &slot.session.state.chain;
-                        let validating = r.is_validating();
-                        if let Some(mut hop) = crate::alias::alias_hop(&final_msg, qname, qtype) {
-                            let dname = hop.atype == RecordType::DNAME;
-                            let (hops, limit, over) = if dname {
-                                (
-                                    root.dname_hops,
-                                    r.max_dnames,
-                                    crate::RecurseError::TooManyDnames,
-                                )
-                            } else {
-                                (
-                                    root.cname_hops,
-                                    r.max_cnames,
-                                    crate::RecurseError::TooManyCnames,
-                                )
-                            };
-                            if hops < limit {
-                                if validating {
-                                    let Some((status, validated)) = r
-                                        .validate_terminal_without_fetch(
-                                            &hop.owner,
-                                            hop.atype,
-                                            Terminal::Answer,
-                                            &final_msg,
-                                            chain,
-                                        )
-                                    else {
-                                        self.retry_root(&root, out);
-                                        return;
-                                    };
-                                    root.acc_status = root.acc_status.combine(status);
-                                    root.acc_proofs.extend(validated.authorities);
-                                }
-
-                                root.acc_answers.append(&mut hop.records);
-                                if dname {
-                                    root.dname_hops += 1;
-                                } else {
-                                    root.cname_hops += 1;
-                                }
-
-                                let budget = slot.session.budget.clone();
-                                let ns_budget = slot.ns_budget;
-                                // Closing this socket first lets the alias's target take its place.
-                                drop(slot.session);
-                                self.restart_root(r, root, hop.target, budget, ns_budget, now, out);
-                                return;
-                            }
-                            self.fail_root(&root, &over, out);
-                            return;
-                        }
-                        let terminal = Terminal::of(&final_msg, qname, qtype);
-                        let ns_budget = slot.ns_budget;
-                        self.complete_terminal(
-                            r,
-                            slot.session,
-                            root,
-                            final_msg,
-                            terminal,
-                            Vec::new(),
-                            ns_budget,
-                            now,
-                            out,
-                        );
+                    Settled::Answer(msg) => {
+                        self.answer_root(r, slot.session, root, msg, slot.ns_budget, now, out);
                     }
                     Settled::Failed(error) => self.fail_root(&root, &error, out),
                     Settled::NeedsSync => self.retry_root(&root, out),
@@ -212,6 +145,90 @@ impl Reactor {
     }
 
     #[allow(clippy::too_many_arguments)]
+    /// Follows the alias the answer leads on with, or completes the resolution at its end.
+    fn answer_root(
+        &mut self,
+        r: &Recursor,
+        session: Session,
+        mut root: RootCtx,
+        msg: Message,
+        ns_budget: usize,
+        now: Instant,
+        out: &mut Vec<Completion>,
+    ) {
+        let qtype = session.qtype;
+        let Some(mut hop) = crate::alias::alias_hop(&msg, &session.qname, qtype) else {
+            let terminal = Terminal::of(&msg, &session.qname, qtype);
+            self.complete_terminal(
+                r,
+                session,
+                root,
+                msg,
+                terminal,
+                Vec::new(),
+                ns_budget,
+                now,
+                out,
+            );
+            return;
+        };
+        let dname = hop.atype == RecordType::DNAME;
+        let (hops, limit, over) = if dname {
+            (
+                root.dname_hops,
+                r.max_dnames,
+                crate::RecurseError::TooManyDnames,
+            )
+        } else {
+            (
+                root.cname_hops,
+                r.max_cnames,
+                crate::RecurseError::TooManyCnames,
+            )
+        };
+        if hops >= limit {
+            self.fail_root(&root, &over, out);
+            return;
+        }
+        let mut status = SecurityStatus::Insecure;
+        if r.is_validating() {
+            let chain = &session.state.chain;
+            let Some((link, validated)) = r.validate_terminal_without_fetch(
+                &hop.owner,
+                hop.atype,
+                Terminal::Answer,
+                &msg,
+                chain,
+            ) else {
+                self.retry_root(&root, out);
+                return;
+            };
+            root.acc_status = root.acc_status.combine(link);
+            root.acc_proofs.extend(validated.authorities);
+            status = root.acc_status;
+        }
+        root.acc_answers.append(&mut hop.records);
+        if dname {
+            root.dname_hops += 1;
+        } else {
+            root.cname_hops += 1;
+        }
+        if qtype == RecordType::CNAME {
+            // The CNAME the DNAME stands for answers the question, so its target is not asked.
+            let mut msg = msg;
+            msg.header.rcode = ResponseCode::NoError.0;
+            msg.answers.clear();
+            msg.authorities.clear();
+            self.deliver(r, root, msg, status, qtype, out);
+            return;
+        }
+        let budget = session.budget.clone();
+        // Closing this socket first lets the alias's target take its place.
+        drop(session);
+        self.restart_root(r, root, hop.target, budget, ns_budget, now, out);
+    }
+
+    #[allow(clippy::too_many_arguments)]
     /// Finalizes the answer for its requesters, in the order the sync path does: the end is
     /// validated and trimmed, the aliases go in front, and only then is the whole chain judged.
     /// When validation needs keys that are missing, parks here and fetches them, since the lane
@@ -220,7 +237,7 @@ impl Reactor {
         &mut self,
         r: &Recursor,
         session: Session,
-        mut root: RootCtx,
+        root: RootCtx,
         mut msg: Message,
         terminal: Terminal,
         tried: Vec<Vec<u8>>,
@@ -228,9 +245,6 @@ impl Reactor {
         now: Instant,
         out: &mut Vec<Completion>,
     ) {
-        msg.header.authentic_data = false;
-
-        msg.header.authoritative = false;
         let mut status = SecurityStatus::Insecure;
         if r.is_validating() {
             let chain = &session.state.chain;
@@ -295,6 +309,22 @@ impl Reactor {
             terminal,
             session.state.chain.last().map(|step| &step.zone),
         );
+        self.deliver(r, root, msg, status, session.qtype, out);
+    }
+
+    /// Puts the aliases in front of the end, marks the answer by the status of the whole chain,
+    /// and hands it to every requester merged into this resolution.
+    fn deliver(
+        &mut self,
+        r: &Recursor,
+        mut root: RootCtx,
+        mut msg: Message,
+        status: SecurityStatus,
+        qtype: RecordType,
+        out: &mut Vec<Completion>,
+    ) {
+        msg.header.authentic_data = false;
+        msg.header.authoritative = false;
         root.acc_answers.append(&mut msg.answers);
         msg.answers = root.acc_answers;
         root.acc_proofs.append(&mut msg.authorities);
@@ -304,7 +334,7 @@ impl Reactor {
             SecurityStatus::Bogus(ede) if !r.permissive => msg = bogus_servfail(&msg, ede),
             _ => {}
         }
-        r.apply_sentinel(&root.qname, session.qtype, &mut msg);
+        r.apply_sentinel(&root.qname, qtype, &mut msg);
         for f in &root.followers {
             out.push(Completion::Answer(*f, msg.clone()));
             self.completed += 1;

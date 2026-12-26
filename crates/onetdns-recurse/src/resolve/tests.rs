@@ -530,6 +530,82 @@ fn a_cname_to_a_missing_name_keeps_the_chain() {
     }
 }
 
+#[test]
+/// The CNAME a DNAME stands for answers a CNAME question, so the target is not asked and its
+/// failure changes nothing. `nx.old.test` comes back NXDOMAIN, as from a server that followed the
+/// DNAME to a missing name.
+fn a_cname_question_under_a_dname_stops_at_the_dname() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    const PORT: u16 = 5441;
+    let child_ip = Ipv4Addr::new(127, 0, 0, 167);
+    spawn_server("127.0.0.166", PORT, move |req| {
+        referral(req, "test", "ns.test", child_ip)
+    });
+    let target_asked = Arc::new(AtomicUsize::new(0));
+    let asked = target_asked.clone();
+    spawn_server("127.0.0.167", PORT, move |req| {
+        let name = |text: &str| Name::from_str(text).unwrap();
+        let mut m = base(req);
+        m.header.authoritative = true;
+        let qname = req.questions[0].name.clone();
+        let lower = qname.to_ascii_lower();
+        if lower.ends_with("new.test") {
+            asked.fetch_add(1, Ordering::Relaxed);
+            m.header.rcode = ResponseCode::ServFail.0;
+            return m;
+        }
+        let soa = Record::new(
+            name("test"),
+            300,
+            RData::soa(onetdns_proto::Soa {
+                mname: name("ns.test"),
+                rname: name("admin.test"),
+                serial: 1,
+                refresh: 3600,
+                retry: 600,
+                expire: 86_400,
+                minimum: 300,
+            }),
+        );
+        // The names above the DNAME exist without the type asked.
+        let Some(leading) = lower.strip_suffix(".old.test") else {
+            m.authorities.push(soa);
+            return m;
+        };
+        let target = name(&format!("{leading}.new.test"));
+        m.answers.extend([
+            Record::new(name("old.test"), 300, RData::Dname(name("new.test"))),
+            Record::new(qname, 300, RData::Cname(target)),
+        ]);
+        if leading == "nx" {
+            m.header.rcode = ResponseCode::NXDomain.0;
+            m.authorities.push(soa);
+        }
+        m
+    });
+    let rec = Recursor::new(
+        vec![SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::new(127, 0, 0, 166)),
+            PORT,
+        )],
+        Duration::from_secs(2),
+    )
+    .with_port(PORT)
+    .with_test_loopback();
+
+    for qname in ["www.old.test", "nx.old.test"] {
+        let resp = answer(&rec, qname, RecordType::CNAME);
+        assert_eq!(resp.header.rcode, ResponseCode::NoError.0, "{qname}");
+        let types: Vec<RecordType> = resp.answers.iter().map(|record| record.rtype).collect();
+        assert_eq!(types, [RecordType::DNAME, RecordType::CNAME], "{qname}");
+    }
+    assert_eq!(
+        target_asked.load(Ordering::Relaxed),
+        0,
+        "CNAME 질문인데 DNAME 의 대상을 다시 물었습니다"
+    );
+}
+
 fn owners_of(section: &[Record], rtype: RecordType) -> Vec<String> {
     section
         .iter()

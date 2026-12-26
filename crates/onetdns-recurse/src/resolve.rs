@@ -329,6 +329,13 @@ impl Recursor {
             status = status.combine(link);
             answers.extend(hop.records);
             proofs.extend(validated.authorities);
+            if qtype == RecordType::CNAME {
+                // The CNAME the DNAME stands for answers the question, so its target is not asked.
+                resp.header.rcode = ResponseCode::NoError.0;
+                resp.answers = answers;
+                resp.authorities = proofs;
+                return Ok((resp, status, chain));
+            }
             first.get_or_insert((resp.questions, chain));
             name = hop.target;
         }
