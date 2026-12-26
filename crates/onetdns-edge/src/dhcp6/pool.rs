@@ -109,8 +109,6 @@ pub struct Lease6Pool {
     exhausted: bool,
     /// How many bindings and declines clients may make the pool keep.
     cap: usize,
-    /// Whether another process may have written the lease file since this pool last served.
-    lent: bool,
 }
 
 impl Lease6Pool {
@@ -131,7 +129,6 @@ impl Lease6Pool {
             log: None,
             exhausted: false,
             cap: state_cap(),
-            lent: false,
         };
         pool.reconfigure(cfg);
         if let Some(save) = pool.take_save() {
@@ -157,30 +154,40 @@ impl Lease6Pool {
 
     /// Lets another process serve from the lease file until [`Lease6Pool::take_lease_file`].
     pub fn lend_lease_file(&mut self) {
-        self.lent = true;
+        if let Some(log) = self.log.as_mut() {
+            log.lend();
+        }
     }
 
-    /// Reads a lent lease file again in place of the bindings in memory, which it keeps when the
-    /// file is not used. Either way the next save writes the file whole: what it holds is not what
-    /// this pool wrote.
-    pub fn take_lease_file(&mut self) {
-        if !std::mem::take(&mut self.lent) {
-            return;
-        }
-        let Some(log) = self.log.as_mut() else {
-            return;
+    /// [`LeasePool::take_lease_file`](crate::dhcp::LeasePool::take_lease_file) for the bindings.
+    #[must_use]
+    pub fn take_lease_file(&mut self) -> bool {
+        let Some(log) = self.log.as_mut().filter(|log| log.lent()) else {
+            return true;
         };
-        log.mark_stale();
         let path = log.path().to_path_buf();
-        match read_leases6(&path) {
+        let read = match read_leases6(&path) {
+            Ok(read) => read,
+            Err(error) => {
+                if log.unread() {
+                    onetdns_core::warn!(event = "dhcp6.leases_reread_failed", path = %path.display(), %error, "Could not read the DHCPv6 leases another process saved; answering no client until it can");
+                }
+                return false;
+            }
+        };
+        if log.take_back() {
+            onetdns_core::info!(event = "dhcp6.leases_reread", path = %path.display(), "Read the DHCPv6 leases another process saved; answering clients again");
+        }
+        match read {
             Some(bindings) => {
                 self.bindings = bindings;
                 self.fit_range();
             }
             None => {
-                onetdns_core::warn!(event = "dhcp6.leases_reread_failed", path = %path.display(), "Could not take in the DHCPv6 leases another process saved; keeping the leases this process had");
+                onetdns_core::warn!(event = "dhcp6.leases_reread_unused", path = %path.display(), "Could not take in the DHCPv6 leases another process saved; keeping the leases this process had");
             }
         }
+        true
     }
 
     /// Puts back the leases the last check set aside, unless their IA or their address holds a

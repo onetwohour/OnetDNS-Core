@@ -78,10 +78,8 @@ pub fn spawn_dhcp(
 ) -> std::io::Result<std::thread::JoinHandle<()>> {
     use onetdns_core::MutexExt;
     let sock = super::l2::bind_server_socket(cfg.server_ip, port)?;
-    // With the port ours, no other process still answers from the lease file.
-    pool.lock_recover().take_lease_file();
     sock.set_broadcast(true)?;
-    let wait = onetdns_core::udp::RecvWait::new(Duration::from_millis(500));
+    let wait = onetdns_core::udp::RecvWait::new(SHUTDOWN_POLL);
     wait.install(&sock)?;
     std::thread::Builder::new().name("dhcp".into()).spawn(move || {
         let mut buf = vec![0u8; DHCP4_RECV_CAPACITY];
@@ -105,6 +103,11 @@ pub fn spawn_dhcp(
         };
         let mut replies = Vec::new();
         while !shutdown.load(std::sync::atomic::Ordering::Relaxed) {
+            // With the port ours, no other process still answers from the lease file.
+            if !pool.lock_recover().take_lease_file() {
+                std::thread::sleep(SHUTDOWN_POLL);
+                continue;
+            }
             match super::l2::recv_request(&sock, wait, &mut buf) {
                 Ok((n, arrival)) => {
                     replies.extend(answer(&buf[..n], arrival));
@@ -137,6 +140,9 @@ pub fn spawn_dhcp(
 /// Replies wait for the lease file write; a larger batch delays the first reply only by handling,
 /// which takes microseconds per request.
 pub(crate) const MAX_REQUEST_BATCH: usize = 256;
+
+/// How long a receive loop waits at most before it checks for shutdown again.
+pub(crate) const SHUTDOWN_POLL: Duration = Duration::from_millis(500);
 
 fn send_reply(
     sock: &std::net::UdpSocket,

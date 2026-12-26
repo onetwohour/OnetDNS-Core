@@ -34,8 +34,6 @@ pub fn spawn_dhcp6(
     use onetdns_core::MutexExt;
     use std::sync::atomic::Ordering;
     let sock = onetdns_core::udp::bind((Ipv6Addr::UNSPECIFIED, port))?;
-    // With the port ours, no other process still answers from the lease file.
-    pool.lock_recover().take_lease_file();
     join_dhcp6_multicast_with(cfg.interface_index, |group, interface| {
         sock.join_multicast_v6(group, interface)
     })?;
@@ -45,7 +43,7 @@ pub fn spawn_dhcp6(
         interface = cfg.interface_index,
         "Joined the DHCPv6 client multicast group"
     );
-    let wait = onetdns_core::udp::RecvWait::new(Duration::from_millis(500));
+    let wait = onetdns_core::udp::RecvWait::new(crate::dhcp::SHUTDOWN_POLL);
     wait.install(&sock)?;
     std::thread::Builder::new()
         .name("dhcp6".into())
@@ -58,6 +56,11 @@ pub fn spawn_dhcp6(
             };
             let mut replies = Vec::new();
             while !shutdown.load(Ordering::Relaxed) {
+                // With the port ours, no other process still answers from the lease file.
+                if !pool.lock_recover().take_lease_file() {
+                    std::thread::sleep(crate::dhcp::SHUTDOWN_POLL);
+                    continue;
+                }
                 match wait.recv_from(&sock, &mut buf) {
                     Ok((n, peer)) => {
                         replies.extend(answer(&buf[..n], peer));

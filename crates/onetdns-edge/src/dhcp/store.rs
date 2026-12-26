@@ -194,27 +194,30 @@ fn parse_reservations(
 
 /// [`read_leases`], empty when it reads nothing.
 pub(super) fn load_leases(path: &std::path::Path) -> HashMap<ClientIdentity, Lease> {
-    read_leases(path).unwrap_or_default()
+    read_leases(path)
+        .unwrap_or_else(|error| {
+            onetdns_core::warn!(event = "dhcp4.restore_failed", path = %path.display(), %error, "Could not read saved DHCP leases; not using them");
+            None
+        })
+        .unwrap_or_default()
 }
 
 /// Replays the file: each line says what one client holds now, a lease or, with the identity
 /// alone, nothing. Drops the whole file on a malformed line, or on a line giving an address another
 /// client holds: a partial read loses which addresses are out, and the same address goes to two
-/// clients. `None` when the file is missing or dropped.
-pub(super) fn read_leases(path: &std::path::Path) -> Option<HashMap<ClientIdentity, Lease>> {
+/// clients. `None` when the file is missing or dropped; an error when it cannot be read.
+pub(super) fn read_leases(
+    path: &std::path::Path,
+) -> std::io::Result<Option<HashMap<ClientIdentity, Lease>>> {
     let mut out: HashMap<ClientIdentity, Lease> = HashMap::new();
     let mut held = std::collections::HashSet::new();
-    let bytes = match read_complete(path) {
-        Ok(bytes) => bytes?,
-        Err(error) => {
-            onetdns_core::warn!(event = "dhcp4.restore_failed", path = %path.display(), %error, "Could not read saved DHCP leases; not using them");
-            return None;
-        }
+    let Some(bytes) = read_complete(path)? else {
+        return Ok(None);
     };
     let text = String::from_utf8(bytes).unwrap_or_default();
     let Some(text) = text.strip_prefix(LEASE_HEADER) else {
         onetdns_core::warn!(event = "dhcp4.leases_restore_invalid", path = %path.display(), "DHCP lease file does not match the current format; not using it");
-        return None;
+        return Ok(None);
     };
     let clocks = Clocks::now();
     let mut malformed = 0u64;
@@ -266,10 +269,10 @@ pub(super) fn read_leases(path: &std::path::Path) -> Option<HashMap<ClientIdenti
             malformed,
             "DHCP lease file is corrupted; not using it"
         );
-        return None;
+        return Ok(None);
     }
     out.retain(|_, lease| lease.expiry > clocks.uptime);
-    Some(out)
+    Ok(Some(out))
 }
 
 #[cfg(test)]

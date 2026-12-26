@@ -53,27 +53,30 @@ fn push_key(text: &mut String, key: &[u8]) {
 
 /// [`read_leases6`], empty when it reads nothing.
 pub(super) fn load_leases6(path: &std::path::Path) -> HashMap<Box<[u8]>, Binding> {
-    read_leases6(path).unwrap_or_default()
+    read_leases6(path)
+        .unwrap_or_else(|error| {
+            onetdns_core::warn!(event = "dhcp6.restore_failed", path = %path.display(), %error, "Could not read saved DHCPv6 leases; not using them");
+            None
+        })
+        .unwrap_or_default()
 }
 
 /// Replays the file: each line says what one IA holds now, a lease or, with its key alone, nothing.
 /// One malformed line, or one giving an address another IA holds, discards the whole file: reading
 /// half would lose track of which addresses are out and give one address to two clients. `None`
-/// when the file is missing or discarded.
-pub(super) fn read_leases6(path: &std::path::Path) -> Option<HashMap<Box<[u8]>, Binding>> {
+/// when the file is missing or discarded; an error when it cannot be read.
+pub(super) fn read_leases6(
+    path: &std::path::Path,
+) -> std::io::Result<Option<HashMap<Box<[u8]>, Binding>>> {
     let mut out: HashMap<Box<[u8]>, Binding> = HashMap::new();
     let mut held = HashSet::new();
-    let bytes = match read_complete(path) {
-        Ok(bytes) => bytes?,
-        Err(error) => {
-            onetdns_core::warn!(event = "dhcp6.restore_failed", path = %path.display(), %error, "Could not read saved DHCPv6 leases; not using them");
-            return None;
-        }
+    let Some(bytes) = read_complete(path)? else {
+        return Ok(None);
     };
     let text = String::from_utf8(bytes).unwrap_or_default();
     let Some(text) = text.strip_prefix(LEASE_HEADER) else {
         onetdns_core::warn!(event = "dhcp6.leases_restore_invalid", path = %path.display(), "DHCPv6 lease file does not match the current format; not using it");
-        return None;
+        return Ok(None);
     };
     let clocks = Clocks::now();
     let mut malformed = 0u64;
@@ -123,10 +126,10 @@ pub(super) fn read_leases6(path: &std::path::Path) -> Option<HashMap<Box<[u8]>, 
             malformed,
             "DHCPv6 lease file is corrupted; not using it"
         );
-        return None;
+        return Ok(None);
     }
     out.retain(|_, binding| binding.expiry > clocks.uptime);
-    Some(out)
+    Ok(Some(out))
 }
 
 #[cfg(test)]

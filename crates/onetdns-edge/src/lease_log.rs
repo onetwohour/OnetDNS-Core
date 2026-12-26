@@ -21,6 +21,17 @@ pub(crate) struct LeaseLog {
     stale: bool,
     /// The clocks the file's times were converted with.
     clocks: Clocks,
+    turn: Turn,
+}
+
+/// Who writes the file.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Turn {
+    Ours,
+    /// Another process may have written it since; it is read before this log writes again.
+    Lent,
+    /// Lent, and reading it failed.
+    Unread,
 }
 
 impl LeaseLog {
@@ -33,6 +44,7 @@ impl LeaseLog {
             lines: 0,
             stale: true,
             clocks: Clocks::now(),
+            turn: Turn::Ours,
         }
     }
 
@@ -40,9 +52,28 @@ impl LeaseLog {
         self.file.path()
     }
 
-    /// For a file that may hold lines this log did not write: the next save writes it whole.
-    pub(crate) fn mark_stale(&mut self) {
+    /// Leaves the file to another process: nothing is staged until [`LeaseLog::take_back`].
+    pub(crate) fn lend(&mut self) {
+        if self.turn == Turn::Ours {
+            self.turn = Turn::Lent;
+        }
         self.stale = true;
+    }
+
+    /// Whether the file must be read before this log writes it.
+    pub(crate) fn lent(&self) -> bool {
+        self.turn != Turn::Ours
+    }
+
+    /// Reading the lent file failed. Whether it is the first failure since it was lent.
+    pub(crate) fn unread(&mut self) -> bool {
+        std::mem::replace(&mut self.turn, Turn::Unread) == Turn::Lent
+    }
+
+    /// The lent file was read; the next save writes it whole. Whether reading it had failed.
+    pub(crate) fn take_back(&mut self) -> bool {
+        self.stale = true;
+        std::mem::replace(&mut self.turn, Turn::Ours) == Turn::Unread
     }
 
     /// Adds a change: `line` writes one line, ending in a newline, converting times with the
@@ -62,6 +93,9 @@ impl LeaseLog {
         live: usize,
         whole: impl FnOnce(Clocks) -> String,
     ) -> Option<StagedWrite> {
+        if self.lent() {
+            return None;
+        }
         let clocks = Clocks::now();
         let rewrite = self.stale || self.file.broken() || clocks.wall_moved_since(self.clocks);
         if !rewrite && self.changes.is_empty() {

@@ -21,7 +21,7 @@ pub use message::{valid_hostname, ClientIdentity};
 pub use names::{hostname_key, LeaseNameIndex, MAX_HOSTNAME};
 pub use pool::{save_unlocked, LeasePool};
 pub use socket::spawn_dhcp;
-pub(crate) use socket::MAX_REQUEST_BATCH;
+pub(crate) use socket::{MAX_REQUEST_BATCH, SHUTDOWN_POLL};
 pub use store::{read_reservations, ReservationSave};
 
 use std::net::Ipv4Addr;

@@ -236,8 +236,6 @@ pub struct LeasePool {
     dynamic_limited: bool,
     /// Earliest expiry among leases, offers and declines.
     next_expiry: u64,
-    /// Whether another process may have written the lease file since this pool last served.
-    lent: bool,
 }
 
 impl LeasePool {
@@ -284,7 +282,6 @@ impl LeasePool {
             cap,
             dynamic_limited: false,
             next_expiry: u64::MAX,
-            lent: false,
         };
         pool.revalidate_loaded_state();
         pool.rebuild_indexes();
@@ -330,30 +327,43 @@ impl LeasePool {
 
     /// Lets another process serve from the lease file until [`LeasePool::take_lease_file`].
     pub fn lend_lease_file(&mut self) {
-        self.lent = true;
+        if let Some(log) = self.leases.log.as_mut() {
+            log.lend();
+        }
     }
 
     /// Reads a lent lease file again in place of the leases in memory, which it keeps when the
-    /// file is not used. Either way the next save writes the file whole: what it holds is not what
-    /// this pool wrote.
-    pub fn take_lease_file(&mut self) {
-        if !std::mem::take(&mut self.lent) {
-            return;
-        }
-        let Some(log) = self.leases.log.as_mut() else {
-            return;
+    /// file holds none it can use; either way the next save writes the file whole. False while the
+    /// file cannot be read: until then the pool must answer no client, as its leases may give out
+    /// addresses another process leased, and it saves nothing over them.
+    #[must_use]
+    pub fn take_lease_file(&mut self) -> bool {
+        let Some(log) = self.leases.log.as_mut().filter(|log| log.lent()) else {
+            return true;
         };
-        log.mark_stale();
         let path = log.path().to_path_buf();
-        match read_leases(&path) {
+        let read = match read_leases(&path) {
+            Ok(read) => read,
+            Err(error) => {
+                if log.unread() {
+                    onetdns_core::warn!(event = "dhcp4.leases_reread_failed", path = %path.display(), %error, "Could not read the DHCP leases another process saved; answering no client until it can");
+                }
+                return false;
+            }
+        };
+        if log.take_back() {
+            onetdns_core::info!(event = "dhcp4.leases_reread", path = %path.display(), "Read the DHCP leases another process saved; answering clients again");
+        }
+        match read {
             Some(leases) => self.leases.take(leases),
             None => {
-                onetdns_core::warn!(event = "dhcp4.leases_reread_failed", path = %path.display(), "Could not take in the DHCP leases another process saved; keeping the leases this process had");
+                onetdns_core::warn!(event = "dhcp4.leases_reread_unused", path = %path.display(), "Could not take in the DHCP leases another process saved; keeping the leases this process had");
             }
         }
         self.offers.clear();
         self.revalidate_loaded_state();
         self.rebuild_indexes();
+        true
     }
 
     /// Puts back the leases the last check set aside, unless their client or address has taken

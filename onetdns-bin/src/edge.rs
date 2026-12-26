@@ -1064,7 +1064,7 @@ mod tests {
             start_edge_services(&cfg, &services, &slot, &Arc::default(), &mac_cache)
         };
         let reads_again = || {
-            kept.lock_recover().take_lease_file();
+            assert!(kept.lock_recover().take_lease_file());
             !kept.lock_recover().snapshot().is_empty()
         };
 

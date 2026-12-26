@@ -235,14 +235,14 @@ fn a_dhcp6_pool_that_serves_again_takes_in_the_leases_saved_since() {
     let ip = after.offer(&leased).unwrap();
     assert_eq!(after.lease(&leased, |_| true), Some(ip));
     after.take_save().unwrap().write().unwrap();
-    before.take_lease_file();
+    assert!(before.take_lease_file());
     assert!(
         before.snapshot().is_empty(),
         "빌려주지 않은 임대 파일을 다시 읽었습니다"
     );
 
     before.lend_lease_file();
-    before.take_lease_file();
+    assert!(before.take_lease_file());
     assert_eq!(
         before.snapshot().len(),
         1,
@@ -252,6 +252,51 @@ fn a_dhcp6_pool_that_serves_again_takes_in_the_leases_saved_since() {
         before.offer(&ia(b"other", [0; 4])),
         Some(ip),
         "다른 프로세스가 빌려준 주소를 다른 단말에 제안합니다"
+    );
+}
+
+#[test]
+/// Answering from what it held would give out addresses the other process leased, and a save
+/// would write over its leases.
+fn a_dhcp6_lease_file_it_cannot_read_holds_the_pool_until_it_can() {
+    let dir = ScratchDir::new();
+    let mut c = cfg();
+    let path = dir.join("leases6");
+    c.lease_file = Some(path.clone());
+    let mut before = Lease6Pool::new(&c);
+    before.lend_lease_file();
+    std::fs::remove_file(&path).unwrap();
+    // Opening a directory as a file fails, and not as a missing file does.
+    std::fs::create_dir(&path).unwrap();
+
+    assert!(
+        !before.take_lease_file(),
+        "읽지 못한 임대 파일을 두고 다시 응답합니다"
+    );
+    let held = ia(b"before", [0; 4]);
+    let ip = before.offer(&held).unwrap();
+    assert_eq!(before.lease(&held, |_| true), Some(ip));
+    assert!(before.take_save().is_none(), "읽지 못한 임대 파일에 씁니다");
+
+    std::fs::remove_dir(&path).unwrap();
+    let mut after = Lease6Pool::new(&c);
+    let leased = ia(b"after", [0; 4]);
+    let ip = after.offer(&leased).unwrap();
+    assert_eq!(after.lease(&leased, |_| true), Some(ip));
+    after.take_save().unwrap().write().unwrap();
+    assert!(
+        before.take_lease_file(),
+        "다시 읽을 수 있는 임대 파일을 두고 응답하지 않습니다"
+    );
+    let held: Vec<_> = before
+        .snapshot()
+        .iter()
+        .map(|lease| lease.duid.clone())
+        .collect();
+    assert_eq!(
+        held,
+        [b"after".to_vec()],
+        "다른 프로세스가 저장한 임대를 다시 읽지 않았습니다"
     );
 }
 
