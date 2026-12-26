@@ -50,12 +50,26 @@ pub(crate) fn revocation_host_resolver(cfg: &Config) -> onetdns_http::HostResolv
                 timeout,
             );
         }
-        onetdns_forward::resolve_via_bootstrap(host, &servers, timeout)
-            .map(|(ip, ttl)| (vec![ip], ttl))
-            .ok_or_else(|| {
-                format!("The bootstrap DNS servers could not resolve the address: {host}")
-            })
+        resolve_via_servers(host, &servers, timeout)
     })
+}
+
+/// Resolves through `bootstrap` alone, for a server the operator named there to reach.
+pub(crate) fn bootstrap_host_resolver(cfg: &Config) -> onetdns_http::HostResolver {
+    let servers = cfg.bootstrap.clone();
+    cached_host_resolver(cfg.max_ttl, move |host, timeout| {
+        resolve_via_servers(host, &servers, timeout)
+    })
+}
+
+fn resolve_via_servers(
+    host: &str,
+    servers: &[IpAddr],
+    timeout: Duration,
+) -> Result<(Vec<IpAddr>, u32), String> {
+    onetdns_forward::resolve_via_bootstrap(host, servers, timeout)
+        .map(|(ip, ttl)| (vec![ip], ttl))
+        .ok_or_else(|| format!("The bootstrap DNS servers could not resolve the address: {host}"))
 }
 
 /// Never this machine: the server may not be serving yet.

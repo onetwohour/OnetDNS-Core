@@ -2,7 +2,7 @@
 //! Every key under the prefix is one zone.
 
 use std::net::IpAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
 use onetdns_tls::TrustStore;
@@ -23,8 +23,8 @@ pub struct EtcdZoneSource {
     /// Every key under it is a zone.
     pub prefix: String,
 
-    /// Used instead of resolving the endpoint name, which could go through this server itself.
-    connect_ip: Option<IpAddr>,
+    /// Used instead of the system resolver, which could be this server itself.
+    resolver: Option<onetdns_http::HostResolver>,
 
     /// Required for https.
     tls: Option<TrustStore>,
@@ -47,7 +47,7 @@ impl EtcdZoneSource {
         EtcdZoneSource {
             endpoint: endpoint.into(),
             prefix: prefix.into(),
-            connect_ip: None,
+            resolver: None,
             tls: None,
             creds: None,
             token: Mutex::new(None),
@@ -75,10 +75,11 @@ impl EtcdZoneSource {
         self
     }
 
-    /// Connects here instead of resolving the endpoint name, which could loop back through this
-    /// server during startup. TLS still verifies the certificate against the endpoint name.
-    pub fn with_connect_ip(mut self, ip: IpAddr) -> Self {
-        self.connect_ip = Some(ip);
+    /// Resolves the endpoint name at each request, so a name that does not resolve fails that read
+    /// alone. The system resolver could loop back through this server during startup. TLS still
+    /// verifies the certificate against the endpoint name.
+    pub fn with_resolver(mut self, resolver: onetdns_http::HostResolver) -> Self {
+        self.resolver = Some(resolver);
         self
     }
 
@@ -191,9 +192,8 @@ impl EtcdZoneSource {
         if let Some(roots) = &self.tls {
             req = req.roots(roots.clone());
         }
-        if let Some(ip) = self.connect_ip {
-            let resolver: onetdns_http::HostResolver = Arc::new(move |_, _| Ok(vec![ip]));
-            req = req.resolver(resolver);
+        if let Some(resolver) = &self.resolver {
+            req = req.resolver(resolver.clone());
         }
         let resp = req
             .call()
@@ -444,6 +444,7 @@ mod tests {
     use std::io::{Read, Write};
     use std::net::{Ipv4Addr, TcpListener};
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
 
     use onetdns_core::test_sockets::deadline_accept;
 
@@ -460,7 +461,8 @@ mod tests {
         assert!(error.contains("separate DNS server"), "{error}");
     }
 
-    /// Connects to the given address but keeps the name for the Host header and certificate check.
+    /// Connects to the resolved address but keeps the name for the Host header and certificate
+    /// check. The name is resolved at each read, so a lookup that fails fails that read alone.
     #[test]
     fn bootstrap_address_preserves_hostname_authority() {
         let (server_config, ca_der) = self_signed("etcd.test");
@@ -480,9 +482,19 @@ mod tests {
             String::from_utf8(request).unwrap()
         });
 
-        let store = EtcdZoneSource::with_default_prefix(format!("https://etcd.test:{port}"))
+        let lookups = Arc::new(AtomicU64::new(0));
+        let source = EtcdZoneSource::with_default_prefix(format!("https://etcd.test:{port}"))
             .with_tls(TrustStore::from_ders([ca_der.as_slice()]))
-            .with_connect_ip(Ipv4Addr::LOCALHOST.into())
+            .with_resolver({
+                let lookups = lookups.clone();
+                Arc::new(move |_, _| match lookups.fetch_add(1, Ordering::SeqCst) {
+                    0 => Err("시험용 조회 실패".to_string()),
+                    _ => Ok(vec![Ipv4Addr::LOCALHOST.into()]),
+                })
+            });
+        let failed = source.load().err().expect("조회에 실패하고도 읽었습니다");
+        assert!(failed.contains("시험용 조회 실패"), "{failed}");
+        let store = source
             .load()
             .expect("접속 주소로 연결하고 인증서는 이름으로 확인해야 합니다");
         assert_eq!(store.len(), 0);

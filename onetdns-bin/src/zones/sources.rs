@@ -1,6 +1,7 @@
 //! Zone sources besides the config's zone files, such as a zone directory or a database, and the
 //! watchers that reread them.
 
+use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 
 use onetdns_config::Config;
@@ -11,7 +12,7 @@ use super::notify::NotifySender;
 use super::zonemd::{zonemd_ok, ZonemdPolicy};
 use super::{warn_on_stale_serial, ZoneJournals, ZoneState};
 use crate::native::config::private_resource_id;
-use crate::resolver::upstream;
+use crate::resolver::host::bootstrap_host_resolver;
 use crate::threads::{sleep_or_retire, track_service_thread};
 
 /// Reading the source finishes outside the lock; only comparing and swapping take the zone change
@@ -170,18 +171,14 @@ fn build_etcd_source(cfg: &Config) -> Option<onetdns_authority::EtcdZoneSource> 
             return None;
         }
     };
-    let ip = if host.eq_ignore_ascii_case("localhost") {
-        std::net::Ipv4Addr::LOCALHOST.into()
-    } else {
-        match upstream::resolve_host_via_bootstrap(&host, &cfg.bootstrap) {
-            Some(ip) => ip,
-            None => {
-                onetdns_core::error!(event = "authority.etcd_bootstrap_missing", endpoint = %ep, %host, "Could not resolve the etcd server name; a bootstrap setting is needed");
-                return None;
-            }
-        }
-    };
-    src = src.with_connect_ip(ip);
+    let named = !host.eq_ignore_ascii_case("localhost") && host.parse::<IpAddr>().is_err();
+    if named && cfg.bootstrap.is_empty() {
+        onetdns_core::error!(event = "authority.etcd_bootstrap_missing", endpoint = %ep, %host, "Could not resolve the etcd server name; a bootstrap setting is needed");
+        return None;
+    }
+    // Resolved at each read, so a name that does not resolve fails that read, which keeps the zones
+    // etcd gave before and is retried.
+    src = src.with_resolver(bootstrap_host_resolver(cfg));
     if let Some(ca) = &cfg.zones_etcd_ca {
         match read_regular(ca) {
             Ok(pem) => {
@@ -388,6 +385,22 @@ mod tests {
     use crate::zones::testing::{tiny_zone, tiny_zone_text};
     use crate::zones::{build_zone_store, swap_zone, CatalogSerials, ZoneBuild};
     use onetdns_core::test_scratch::ScratchDir;
+
+    #[test]
+    /// A name resolved when the source is made turns a lookup that fails once into a source with no
+    /// address: the rebuild drops the zones etcd gave, and no watcher starts.
+    fn an_etcd_source_named_by_host_is_made_without_resolving_the_name() {
+        let cfg = Config {
+            zones_etcd: Some("https://etcd.test:2379".into()),
+            bootstrap: vec!["192.0.2.1".parse().unwrap()],
+            ..Config::default()
+        };
+        let specs = zone_source_specs(&cfg);
+        assert!(
+            specs[0].source.is_some(),
+            "이름으로 적은 etcd 원본을 이름을 풀어야 만들었습니다"
+        );
+    }
 
     #[test]
     /// A change to the SQL URL password alone replaces the watcher, while the identity key holds no
