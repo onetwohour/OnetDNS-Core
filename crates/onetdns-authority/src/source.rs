@@ -30,6 +30,15 @@ pub fn read_zone_text(path: &Path) -> Result<String, String> {
     String::from_utf8(bytes).map_err(|_| format!("{}: not valid UTF-8", path.display()))
 }
 
+/// None when the file does not exist; an error when it exists but cannot be read.
+pub fn read_zone_file(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    match std::fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("{}: {error}", path.display())),
+        Ok(_) => read_file_limited(path, ZONE_BYTES as u64, "zone").map(Some),
+    }
+}
+
 /// Content digest of the text a zone was read from. Two reads of the same text give the same zone,
 /// and before rewriting a zone file this server compares it with the file's current digest so
 /// outside edits are not overwritten. Modification times are coarse and editors may preserve them,
@@ -59,16 +68,6 @@ impl SourceDigest {
             .and_then(onetdns_core::from_lower_hex_array)
             == Some(above);
         (Self(hasher.finalize().into()), marked)
-    }
-
-    /// None when the file does not exist; an error when it exists but cannot be read.
-    pub fn of_file(path: &Path) -> Result<Option<Self>, String> {
-        match std::fs::symlink_metadata(path) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(format!("{}: {error}", path.display())),
-            Ok(_) => read_file_limited(path, ZONE_BYTES as u64, "zone")
-                .map(|bytes| Some(Self::of(&bytes))),
-        }
     }
 }
 

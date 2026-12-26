@@ -1,11 +1,11 @@
-//! Rollback when one of several files fails to change, over the atomic writes in
+//! Rollback when a file, or one of several, fails to change, over the atomic writes in
 //! `onetdns_core::fs`.
 
 pub(crate) use onetdns_core::fs::{
-    atomic_write, atomic_write_private, atomic_write_with, replace_file, replaced_before_error,
+    atomic_write, atomic_write_private, atomic_write_with, replace_file,
 };
 
-use onetdns_core::fs::read_regular;
+use onetdns_core::fs::{read_regular, replaced_before_error};
 use zeroize::Zeroizing;
 
 #[cfg(windows)]
@@ -34,14 +34,41 @@ impl FileBackup {
     pub(crate) fn restore(&self, path: &std::path::Path) -> std::io::Result<()> {
         match &self.data {
             Some(data) if self.secret => atomic_write_private(path, data),
-            Some(data) => atomic_write(path, data),
-            None => match std::fs::remove_file(path) {
-                Ok(()) => Ok(()),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                Err(e) => Err(e),
-            },
+            data => put_back(path, data.as_ref().map(|data| data.as_slice())),
         }
     }
+}
+
+/// Makes `path` hold `previous` again, or no file when it is `None`.
+fn put_back(path: &std::path::Path, previous: Option<&[u8]>) -> std::io::Result<()> {
+    match previous {
+        Some(previous) => atomic_write(path, previous),
+        None => match std::fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        },
+    }
+}
+
+/// Writes `bytes` to `path` over `previous`, what it holds now (`None` for no file). A write that
+/// fails once the file was replaced puts `previous` back, so a failure leaves the file as it was,
+/// and no restart or reload applies what the caller reported as not saved.
+pub(crate) fn write_over(
+    path: &std::path::Path,
+    bytes: &[u8],
+    previous: Option<&[u8]>,
+) -> Result<(), String> {
+    let Err(error) = atomic_write(path, bytes) else {
+        return Ok(());
+    };
+    if !replaced_before_error(&error) {
+        return Err(error.to_string());
+    }
+    Err(match put_back(path, previous) {
+        Ok(()) => format!("{error}; the previous file was put back"),
+        Err(put_back) => format!("{error}; putting the previous file back also failed: {put_back}"),
+    })
 }
 
 #[derive(Clone)]
@@ -107,8 +134,9 @@ pub(crate) fn commit_cert_key(
     Ok(backup)
 }
 
-/// Changes the files of `changes` together: `change` runs on each in turn, and when one fails, the
-/// files changed before it are put back as they were. Returns what each change returned.
+/// Changes the files of `changes` together: `change` runs on each in turn and leaves its file as it
+/// was when it fails, and the files changed before it are then put back as they were. Returns what
+/// each change returned.
 pub(crate) fn change_together<C, T>(
     changes: &[C],
     path: impl Fn(&C) -> &std::path::Path,

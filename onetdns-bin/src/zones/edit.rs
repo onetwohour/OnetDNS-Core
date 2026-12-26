@@ -4,6 +4,8 @@
 use onetdns_authority::source::SourceDigest;
 use onetdns_core::MutexExt;
 
+use crate::atomic_file::write_over;
+
 use super::notify::NotifySender;
 use super::signing::ZoneSigningCtx;
 use super::{serial_gt, swap_zone, ZoneJournalMap, ZoneJournals};
@@ -54,8 +56,19 @@ pub(crate) fn ensure_zone_file_unchanged(
     path: &std::path::Path,
     base: Option<&onetdns_authority::Zone>,
 ) -> Result<(), String> {
-    if SourceDigest::of_file(path)? == base.and_then(onetdns_authority::Zone::source_digest) {
-        return Ok(());
+    read_unchanged(path, base).map(drop)
+}
+
+/// The file's bytes, None for no file, when [`ensure_zone_file_unchanged`] passes.
+fn read_unchanged(
+    path: &std::path::Path,
+    base: Option<&onetdns_authority::Zone>,
+) -> Result<Option<Vec<u8>>, String> {
+    let bytes = onetdns_authority::source::read_zone_file(path)?;
+    if bytes.as_deref().map(SourceDigest::of)
+        == base.and_then(onetdns_authority::Zone::source_digest)
+    {
+        return Ok(bytes);
     }
     Err(format!(
         "DNS zone file '{}' was changed outside this server after it was last loaded, so the change was not saved. The file is reloaded shortly; retry after that",
@@ -65,14 +78,15 @@ pub(crate) fn ensure_zone_file_unchanged(
 
 /// Writes only when the file is as this server last saw it. `base` is the zone in memory, None for
 /// a new zone. When this server signed `zone`, `signed` marks the file so a start can reuse its
-/// signatures (`mark_signed`). Returns the zone with the saved text's digest attached.
+/// signatures (`mark_signed`). Returns the zone with the saved text's digest attached. A failed
+/// save leaves the file as it was ([`write_over`]).
 pub(super) fn persist_zone(
     path: &std::path::Path,
     base: Option<&onetdns_authority::Zone>,
     zone: onetdns_authority::Zone,
     signed: bool,
 ) -> Result<onetdns_authority::Zone, String> {
-    ensure_zone_file_unchanged(path, base)?;
+    let previous = read_unchanged(path, base)?;
     let mut text = zone.to_master_file();
     let digest = if signed {
         onetdns_authority::source::mark_signed(&mut text)
@@ -81,7 +95,7 @@ pub(super) fn persist_zone(
     };
     onetdns_authority::source::fits_zone_text(&text)
         .map_err(|e| format!("Could not save to the file ({}): {e}", path.display()))?;
-    crate::atomic_file::atomic_write(path, text.as_bytes())
+    write_over(path, text.as_bytes(), previous.as_deref())
         .map_err(|e| format!("Could not save to the file ({}): {e}", path.display()))?;
     Ok(zone.with_source_digest(digest))
 }
@@ -322,6 +336,42 @@ mod tests {
             "원본이 다시 읽지 못할 크기의 영역을 저장했습니다: {error:?}"
         );
         assert!(!path.exists(), "다시 읽지 못할 파일을 남겼습니다");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    /// A restart or the watcher would otherwise read the change reported as not saved.
+    fn a_zone_save_that_fails_after_the_rename_leaves_the_file_as_it_was() {
+        let dir = ScratchDir::new();
+        let path = dir.join("sync.test.zone");
+        let text = "$ORIGIN sync.test.\n@ IN SOA ns admin 1 300 60 86400 60\n@ IN NS ns\nns IN A 192.0.2.1\n";
+        std::fs::write(&path, text).unwrap();
+        let zone = onetdns_authority::source::load_zone_file(&path, "sync.test").unwrap();
+        let store =
+            onetdns_core::SnapshotCell::new(Arc::new(onetdns_authority::ZoneStore::from_iter([
+                zone,
+            ])));
+        let journal: ZoneJournals = Arc::default();
+
+        onetdns_core::fs::FAIL_DIRECTORY_SYNC.with(|fail| fail.set(true));
+        let result = apply_zone_mutation(
+            &store,
+            tiny_zone("sync.test", 2),
+            &[],
+            &journal,
+            Some(&path),
+            &NotifySender::disabled(),
+            "test",
+        );
+        onetdns_core::fs::FAIL_DIRECTORY_SYNC.with(|fail| fail.set(false));
+
+        assert!(result.is_err());
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            text,
+            "저장하지 못했다고 알린 변경이 파일에 남았습니다"
+        );
+        assert_eq!(store.load().zones().next().unwrap().soa().serial, 1);
     }
 
     #[test]

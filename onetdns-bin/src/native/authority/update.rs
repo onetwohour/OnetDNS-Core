@@ -300,7 +300,7 @@ fn commit(
         signer.is_some(),
     ) {
         onetdns_core::error!(event = "authority.ddns_save_failed", zone = %apex, path = %path.display(), %error,
-            "Could not save a dynamic DNS update; reverted the change");
+            "Could not save a dynamic DNS update, so it was not applied");
         return None;
     }
     Some(serial)

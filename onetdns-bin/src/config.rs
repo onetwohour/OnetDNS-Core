@@ -385,25 +385,16 @@ pub(crate) fn apply_config_edit_locked(
     Ok(())
 }
 
-/// A write that fails after the file was already replaced puts `current` back, so the file
-/// matches the failure the caller reports and the next start does not apply it.
+/// Saves `new_text` over `current`, the file's text. A failure leaves the file as it was, so the
+/// next start does not apply a change the caller reported as failed ([`write_over`]).
+///
+/// [`write_over`]: crate::atomic_file::write_over
 pub(crate) fn write_config_text(
     p: &std::path::Path,
     new_text: &str,
     current: &str,
 ) -> Result<(), String> {
-    let Err(error) = atomic_write(p, new_text.as_bytes()) else {
-        return Ok(());
-    };
-    if !crate::atomic_file::replaced_before_error(&error) {
-        return Err(error.to_string());
-    }
-    Err(match atomic_write(p, current.as_bytes()) {
-        Ok(()) => error.to_string(),
-        Err(restore) => {
-            format!("{error}; restoring the configuration file also failed: {restore}")
-        }
-    })
+    crate::atomic_file::write_over(p, new_text.as_bytes(), Some(current.as_bytes()))
 }
 
 /// Serializes changes to the running config.
