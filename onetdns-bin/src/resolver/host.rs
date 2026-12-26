@@ -154,13 +154,14 @@ fn resolve_host_addresses(
         let Some(response) = response else {
             continue;
         };
+        // The aliases leading to the addresses count too: a changed alias leads elsewhere.
         for answer in response.answers {
+            ttl = Some(ttl.map_or(answer.ttl, |current| current.min(answer.ttl)));
             let address = match answer.rdata {
                 onetdns_proto::RData::A(ip) => IpAddr::V4(ip),
                 onetdns_proto::RData::Aaaa(ip) => IpAddr::V6(ip),
                 _ => continue,
             };
-            ttl = Some(ttl.map_or(answer.ttl, |current| current.min(answer.ttl)));
             addresses.push(address);
         }
     }
@@ -240,6 +241,41 @@ mod tests {
             ["fresh"],
             "만료한 호스트가 캐시에 남았습니다"
         );
+    }
+
+    /// Answers through a CNAME of TTL 5 to an A of TTL 300.
+    struct ShortAlias;
+
+    impl native::Resolver for ShortAlias {
+        fn resolve(&self, request: &onetdns_proto::Message) -> Option<onetdns_proto::Message> {
+            let question = request.questions.first()?;
+            let target = onetdns_proto::Name::from_str("target.example").unwrap();
+            let mut response = request.clone();
+            response.header.response = true;
+            response.answers.push(onetdns_proto::Record::new(
+                question.name.clone(),
+                5,
+                onetdns_proto::RData::Cname(target.clone()),
+            ));
+            if question.qtype == onetdns_proto::RecordType::A {
+                response.answers.push(onetdns_proto::Record::new(
+                    target,
+                    300,
+                    onetdns_proto::RData::A(Ipv4Addr::new(192, 0, 2, 7)),
+                ));
+            }
+            Some(response)
+        }
+    }
+
+    #[test]
+    fn a_host_behind_an_alias_is_kept_no_longer_than_the_alias() {
+        let resolver: Arc<dyn native::Resolver> = Arc::new(ShortAlias);
+        let (addresses, ttl) =
+            resolve_host_addresses(&resolver, "alias.example", "test", Duration::from_secs(5))
+                .unwrap();
+        assert_eq!(addresses, [IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7))]);
+        assert_eq!(ttl, 5, "별칭이 바뀐 뒤에도 옛 주소를 쓰게 됩니다");
     }
 
     #[test]
