@@ -6,12 +6,12 @@ use std::net::{SocketAddr, TcpListener, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, TryLockError};
 use std::time::{Duration, Instant};
 
 use onetdns_config::Config;
 use onetdns_control::{PersistOpts, Recorder, Stats};
-use onetdns_core::MutexExt;
+use onetdns_core::{MutexExt, SnapshotCell};
 use zeroize::Zeroizing;
 
 use super::GenerationJobs;
@@ -319,6 +319,16 @@ pub(crate) struct Exclusive {
     slots: Vec<RestartSlot>,
     deferred: bool,
     jobs: GenerationJobs,
+    /// What a take back could not start again, for [`Exclusive::retry`].
+    stalled: Mutex<Option<Stalled>>,
+}
+
+/// Parts that did not start again, and when to try them next.
+struct Stalled {
+    parts: Vec<RestartSlot>,
+    due: Instant,
+    /// How long the try at `due` waits.
+    wait: Duration,
 }
 
 impl Exclusive {
@@ -327,6 +337,7 @@ impl Exclusive {
             slots: Vec::new(),
             deferred,
             jobs,
+            stalled: Mutex::new(None),
         }
     }
 
@@ -363,6 +374,54 @@ impl Exclusive {
             run_restart(slot, cfg)?;
         }
         Ok(())
+    }
+
+    /// Starts every part again after a release, each on its own, so one that fails keeps no other
+    /// down. [`Exclusive::retry`] tries those that fail again.
+    fn restart(&self, cfg: &Config) {
+        let parts: Vec<RestartSlot> = self
+            .slots
+            .iter()
+            .filter(|slot| !restarted(slot, cfg))
+            .cloned()
+            .collect();
+        let wait = crate::threads::SHUTDOWN_POLL;
+        *self.stalled.lock_recover() = (!parts.is_empty()).then(|| Stalled {
+            parts,
+            due: Instant::now() + wait,
+            wait,
+        });
+    }
+
+    /// Tries again, once their wait is over, the parts [`Exclusive::restart`] could not start.
+    /// Each try that leaves one down doubles the wait, so it stays about as long as they have been
+    /// down. A config change being applied, which restarts parts itself, puts the try off to the
+    /// next call.
+    pub(crate) fn retry(&self, runtime: &SnapshotCell<Config>) {
+        let mut stalled = self.stalled.lock_recover();
+        let Some(waiting) = stalled
+            .as_mut()
+            .filter(|waiting| waiting.due <= Instant::now())
+        else {
+            return;
+        };
+        let _applying = match crate::config::runtime_config_update_lock().try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(TryLockError::WouldBlock) => return,
+        };
+        let cfg = runtime.load();
+        waiting.parts.retain(|slot| !restarted(slot, &cfg));
+        if !waiting.parts.is_empty() {
+            waiting.wait = waiting.wait.saturating_mul(2);
+            waiting.due = Instant::now() + waiting.wait;
+            return;
+        }
+        *stalled = None;
+        onetdns_core::info!(
+            event = "handoff.services_restored",
+            "Restarted the services the failed handoff had left stopped"
+        );
     }
 
     /// Stops all of it and waits for its threads, so none still writes a file or holds a port when
@@ -402,6 +461,15 @@ pub(crate) fn persistence_restart(
 fn run_restart(slot: &RestartSlot, cfg: &Config) -> Result<(), String> {
     let hook = slot.lock_recover();
     hook.as_ref().map_or(Ok(()), |hook| hook(cfg))
+}
+
+/// Whether the part in `slot` started again; says why when it did not.
+fn restarted(slot: &RestartSlot, cfg: &Config) -> bool {
+    let started = run_restart(slot, cfg);
+    if let Err(error) = &started {
+        onetdns_core::error!(event = "handoff.services_not_restored", %error, "Could not restart a service after the handoff failed; trying it again later");
+    }
+    started.is_ok()
 }
 
 /// What a generation hands to its successor, or takes from its predecessor.
@@ -729,9 +797,7 @@ impl Handoff {
         }
         self.listeners.drop_unclaimed();
         if released {
-            if let Err(error) = self.exclusive.start(cfg) {
-                onetdns_core::error!(event = "handoff.services_not_restored", %error, "Could not restart every service after the handoff failed");
-            }
+            self.exclusive.restart(cfg);
         }
         drop(closed);
     }

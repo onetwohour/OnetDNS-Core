@@ -1105,7 +1105,7 @@ fn the_wait_ends_as_soon_as_a_stop_a_reload_or_a_successor_arrives() {
         let links = handoff::Links::default();
         let (ended, waited) = std::thread::scope(|scope| {
             let waiter = scope.spawn(|| {
-                let wake = wait_for_wake(&reload, Some(&stop), &links);
+                let wake = wait_for_wake(&reload, Some(&stop), &links, &|| {});
                 (wake, std::time::Instant::now())
             });
             std::thread::sleep(Duration::from_millis(50));

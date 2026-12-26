@@ -1044,8 +1044,9 @@ impl Running {
     /// reload.
     fn wait_and_stop(self, links: &handoff::Links) -> bool {
         let stopping = || stop_requested(self.external_stop.as_deref());
+        let retry = || self.handover.exclusive.retry(&self.runtime_cfg);
         let (reloaded, stopped) = loop {
-            match wait_for_wake(&self.reload, self.external_stop.as_deref(), links) {
+            match wait_for_wake(&self.reload, self.external_stop.as_deref(), links, &retry) {
                 Wake::Stop => break (false, true),
                 Wake::Reload => break (true, false),
                 Wake::Successor(link) => {
@@ -1093,11 +1094,13 @@ enum Wake {
 }
 
 /// Whoever sets a stop or a reload, or offers a successor, ends the wait at once. `SHUTDOWN_POLL`
-/// only bounds a wake that went missing, and is all a generation without a bell has.
+/// only bounds a wake that went missing, and is all a generation without a bell has. `between`
+/// runs before each wait, so at least once a `SHUTDOWN_POLL`.
 fn wait_for_wake(
     reload: &AtomicBool,
     external_stop: Option<&AtomicBool>,
     links: &handoff::Links,
+    between: &dyn Fn(),
 ) -> Wake {
     use crate::threads::SHUTDOWN_POLL;
     let on_timer = |error: std::io::Error| {
@@ -1140,6 +1143,7 @@ fn wait_for_wake(
             );
             return Wake::Successor(link);
         }
+        between();
         let Some(ringing) = &bell else {
             std::thread::sleep(SHUTDOWN_POLL);
             continue;
