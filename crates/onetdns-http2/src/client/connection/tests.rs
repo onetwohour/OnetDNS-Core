@@ -5,6 +5,19 @@ fn owned_headers(headers: &[(&[u8], &[u8])]) -> Fields {
     headers.iter().copied().collect()
 }
 
+/// The status and content length `response_metadata` reads.
+fn status_and_length(headers: &Fields, payload: Payload) -> Option<(u16, Option<usize>)> {
+    response_metadata(headers, payload).map(|head| (head.status, head.length))
+}
+
+/// The body a 200 response ends with, from no HTTP cache.
+fn fresh(body: &[u8]) -> H2Response {
+    H2Response::Body {
+        body: body.to_vec(),
+        age: 0,
+    }
+}
+
 /// Type, flags, stream and payload.
 type Frame = (u8, u8, u32, Vec<u8>);
 
@@ -125,7 +138,7 @@ fn oblivious_responses_carry_their_own_media_type() {
         (b"content-length", largest.as_bytes()),
     ]);
     assert_eq!(
-        response_metadata(&message, OBLIVIOUS),
+        status_and_length(&message, OBLIVIOUS),
         Some((200, Some(crate::server::MAX_ODOH_MESSAGE)))
     );
     assert!(
@@ -137,7 +150,7 @@ fn oblivious_responses_carry_their_own_media_type() {
         (b":status", b"200"),
         (b"content-type", b"message/ohttp-res"),
     ]);
-    assert_eq!(response_metadata(&encapsulated, OHTTP), Some((200, None)));
+    assert_eq!(status_and_length(&encapsulated, OHTTP), Some((200, None)));
     let request_typed = owned_headers(&[
         (b":status", b"200"),
         (b"content-type", b"message/ohttp-req"),
@@ -159,7 +172,7 @@ fn oblivious_responses_carry_their_own_media_type() {
 /// Rejecting them would turn a status error into a protocol error.
 fn error_status_is_not_judged_as_a_dns_answer() {
     let html = owned_headers(&[(b":status", b"404"), (b"content-type", b"text/html")]);
-    assert_eq!(response_metadata(&html, DNS), Some((404, None)));
+    assert_eq!(status_and_length(&html, DNS), Some((404, None)));
 
     let page_length = (MAX_DNS_RESPONSE + 1).to_string();
     let long_page = owned_headers(&[
@@ -168,12 +181,31 @@ fn error_status_is_not_judged_as_a_dns_answer() {
         (b"content-length", page_length.as_bytes()),
     ]);
     assert_eq!(
-        response_metadata(&long_page, DNS),
+        status_and_length(&long_page, DNS),
         Some((404, Some(MAX_DNS_RESPONSE + 1)))
     );
 
     let bare = owned_headers(&[(b":status", b"503")]);
-    assert_eq!(response_metadata(&bare, DNS), Some((503, None)));
+    assert_eq!(status_and_length(&bare, DNS), Some((503, None)));
+}
+
+#[test]
+/// RFC 8484 has a DoH client take the Age off the TTLs, so the answer must carry it up. Of
+/// several, the largest counts; a malformed one is absent and an oversized one the largest.
+fn the_age_of_a_cached_response_comes_with_it() {
+    let age_of = |values: &[&[u8]]| {
+        let mut headers: Vec<(&[u8], &[u8])> = vec![
+            (b":status", b"200"),
+            (b"content-type", b"application/dns-message"),
+        ];
+        headers.extend(values.iter().map(|value| (&b"age"[..], *value)));
+        response_metadata(&owned_headers(&headers), DNS).map(|head| head.age)
+    };
+    assert_eq!(age_of(&[]), Some(0));
+    assert_eq!(age_of(&[b"250"]), Some(250));
+    assert_eq!(age_of(&[b"30", b"250", b"7"]), Some(250));
+    assert_eq!(age_of(&[b"-5"]), Some(0));
+    assert_eq!(age_of(&[b"99999999999"]), Some(u32::MAX));
 }
 
 #[test]
@@ -240,10 +272,7 @@ fn responses_on_one_connection_end_in_any_order() {
     assert_eq!(streams, [1, 3, 5]);
     for &stream in streams.iter().rev() {
         let body = stream.to_be_bytes();
-        assert_eq!(
-            answer(&mut conn, stream, &body),
-            [(stream, H2Response::Body(body.to_vec()))]
-        );
+        assert_eq!(answer(&mut conn, stream, &body), [(stream, fresh(&body))]);
     }
 }
 
@@ -316,7 +345,7 @@ fn goaway_refuses_only_the_streams_after_the_one_it_names() {
     for stream in [first, named] {
         assert_eq!(
             answer(&mut conn, stream, b"answer"),
-            [(stream, H2Response::Body(b"answer".to_vec()))]
+            [(stream, fresh(b"answer"))]
         );
     }
 }
@@ -431,7 +460,7 @@ fn frames_for_a_stream_given_up_are_dropped_in_step() {
             b"answer"
         )
         .unwrap(),
-        [(next, H2Response::Body(b"answer".to_vec()))]
+        [(next, fresh(b"answer"))]
     );
 }
 
@@ -530,7 +559,7 @@ fn frames_split_across_reads_are_taken_whole() {
         })
         .unwrap();
     }
-    assert_eq!(ended, [(stream, H2Response::Body(b"answer".to_vec()))]);
+    assert_eq!(ended, [(stream, fresh(b"answer"))]);
     assert!(bytes.is_empty());
 
     let mut oversized = FrameHeader::new(frame_type::DATA, 0, stream, DEFAULT_MAX_FRAME as u32 + 1)

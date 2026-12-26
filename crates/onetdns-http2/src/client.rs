@@ -45,13 +45,14 @@ impl<S: Read + Write> H2Client<S> {
         &mut self.stream
     }
 
-    /// POSTs DNS `dns_wire` with ID 0, as [`H2Connection::query`] does.
+    /// POSTs DNS `dns_wire` with ID 0, as [`H2Connection::query`] does. The answer comes with the
+    /// seconds an HTTP cache held it.
     pub fn query(
         &mut self,
         authority: &str,
         path: &str,
         dns_wire: &[u8],
-    ) -> Result<Vec<u8>, H2Error> {
+    ) -> Result<(Vec<u8>, u32), H2Error> {
         let stream = self.conn.query(authority, path, dns_wire)?;
         self.response(stream, false, |_| {})
     }
@@ -66,7 +67,7 @@ impl<S: Read + Write> H2Client<S> {
         path: &str,
         dns_wire: &[u8],
         on_alive: impl FnOnce(&mut S),
-    ) -> Result<Vec<u8>, H2Error> {
+    ) -> Result<(Vec<u8>, u32), H2Error> {
         self.conn.ping();
         let stream = self.conn.query(authority, path, dns_wire)?;
         self.response(stream, true, on_alive)
@@ -88,12 +89,14 @@ impl<S: Read + Write> H2Client<S> {
             ObliviousMedia::Ohttp => OHTTP,
         };
         self.request(authority, path, Some(message), payload, true, on_alive)
+            .map(|(body, _)| body)
     }
 
     /// GETs the key configurations at `path`: an Oblivious DoH target's ObliviousDoHConfigs or an
     /// Oblivious HTTP gateway's keys.
     pub fn key_configs(&mut self, authority: &str, path: &str) -> Result<Vec<u8>, H2Error> {
         self.request(authority, path, None, KEY_CONFIGS, false, |_| {})
+            .map(|(body, _)| body)
     }
 
     /// POSTs `body`, or GETs without one, with a PING ahead of it if `probe`.
@@ -105,7 +108,7 @@ impl<S: Read + Write> H2Client<S> {
         payload: Payload,
         probe: bool,
         on_alive: impl FnOnce(&mut S),
-    ) -> Result<Vec<u8>, H2Error> {
+    ) -> Result<(Vec<u8>, u32), H2Error> {
         if probe {
             self.conn.ping();
         }
@@ -141,7 +144,7 @@ impl<S: Read + Write> H2Client<S> {
         stream: u32,
         probe: bool,
         on_alive: impl FnOnce(&mut S),
-    ) -> Result<Vec<u8>, H2Error> {
+    ) -> Result<(Vec<u8>, u32), H2Error> {
         let mut on_alive = Some(on_alive);
         let mut ended = None;
         loop {
@@ -166,10 +169,10 @@ impl<S: Read + Write> H2Client<S> {
     }
 }
 
-/// What the one request a blocking caller waits on comes to.
-fn answer(response: H2Response) -> Result<Vec<u8>, H2Error> {
+/// What the one request a blocking caller waits on comes to: the body and its age.
+fn answer(response: H2Response) -> Result<(Vec<u8>, u32), H2Error> {
     match response {
-        H2Response::Body(body) => Ok(body),
+        H2Response::Body { body, age } => Ok((body, age)),
         H2Response::Status(status) => Err(H2Error::BadStatus(status)),
         H2Response::Refused => Err(H2Error::Refused),
         // The connection is replaced rather than trusted after its server reset a request.
@@ -303,7 +306,9 @@ mod tests {
         tcp.set_read_timeout(Some(std::time::Duration::from_secs(2)))
             .unwrap();
         let mut client = H2Client::connect(tcp).unwrap();
-        let result = client.query("dns.test", "/dns-query", b"query");
+        let result = client
+            .query("dns.test", "/dns-query", b"query")
+            .map(|(body, _)| body);
         drop(client);
         server.join().unwrap();
         result
@@ -542,7 +547,7 @@ mod tests {
         assert!(matches!(first, Err(H2Error::BadStatus(_))), "{first:?}");
         let second = client.query("dns.test", "/dns-query", b"two");
         assert!(
-            matches!(&second, Ok(body) if body == b"answer"),
+            matches!(&second, Ok((body, _)) if body == b"answer"),
             "오류 상태를 받은 연결로 다음 질의를 주고받지 못했습니다: {second:?}"
         );
         drop(client);
@@ -621,6 +626,7 @@ mod tests {
             client
                 .query("dns.test", "/dns-query", b"one")
                 .unwrap()
+                .0
                 .len(),
             40_000
         );
@@ -628,6 +634,7 @@ mod tests {
             client
                 .query("dns.test", "/dns-query", b"two")
                 .unwrap()
+                .0
                 .len(),
             40_000
         );
@@ -713,7 +720,7 @@ mod tests {
         for _ in 0..2 {
             let answered = client.query_probed("dns.test", "/dns-query", b"query", |_| {});
             assert!(
-                matches!(&answered, Ok(body) if body == b"answer"),
+                matches!(&answered, Ok((body, _)) if body == b"answer"),
                 "{answered:?}"
             );
         }
@@ -779,7 +786,7 @@ mod tests {
         ]);
         let answered = client.query("dns.test", "/dns-query", b"query");
         assert!(
-            matches!(&answered, Ok(body) if body == b"answer"),
+            matches!(&answered, Ok((body, _)) if body == b"answer"),
             "GOAWAY 가 처리한다고 한 스트림의 답을 받지 못했습니다: {answered:?}"
         );
         let written = client.stream_mut().to_server.len();
@@ -852,11 +859,11 @@ mod tests {
         let mut client = H2Client::connect(tcp).unwrap();
 
         // The server sees each query with ID 0 and sends it back reversed.
-        let r1 = client
+        let (r1, _) = client
             .query("dns.test", "/dns-query", &[0xAB, 0xCD, 0x01, 0x02])
             .unwrap();
         assert_eq!(r1, [0x02, 0x01, 0x00, 0x00]);
-        let r2 = client
+        let (r2, _) = client
             .query("dns.test", "/dns-query", &[0x11, 0x22, 0x33, 0x44, 0x55])
             .unwrap();
         assert_eq!(r2, [0x55, 0x44, 0x33, 0x00, 0x00]);
@@ -889,7 +896,7 @@ mod tests {
             alive.send(()).unwrap();
         });
         assert!(
-            matches!(&answered, Ok(body) if body == b"\0\0ery"),
+            matches!(&answered, Ok((body, _)) if body == b"\0\0ery"),
             "{answered:?}"
         );
         drop(client);
@@ -930,7 +937,7 @@ mod tests {
         let tcp = deadline_connect(addr);
         let mut client = H2Client::connect(tcp).unwrap();
         let big = vec![0x5A; DEFAULT_MAX_FRAME * 2 + 7];
-        let r = client.query("dns.test", "/dns-query", &big).unwrap();
+        let (r, _) = client.query("dns.test", "/dns-query", &big).unwrap();
         assert_eq!(r, (big.len() as u32).to_be_bytes().to_vec());
         drop(client);
         server.join().ok();

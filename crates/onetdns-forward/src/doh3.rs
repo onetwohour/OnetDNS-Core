@@ -202,7 +202,7 @@ fn roundtrip(
             // violation like an unparsable DNS body and closes the connection; other statuses fail
             // only this query.
             let resp = match response {
-                H3Response::Dns(body) => read_answer(&body, request),
+                H3Response::Dns { body, age } => read_answer(&body, request, age),
                 H3Response::NotDns(200) => Err(ForwardError::BadResponse),
                 H3Response::NotDns(status) => {
                     return Ok(Err(ForwardError::Io(format!(

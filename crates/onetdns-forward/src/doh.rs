@@ -11,7 +11,7 @@ use onetdns_tls::{ClientConfig, KeyExchangePolicy, TlsSession, TlsStream, TrustS
 use crate::connect::{connect_tls, TlsFailure, TlsKey, UpstreamTcp};
 use crate::trust::RevocationCheck;
 use crate::upstream::Endpoint;
-use crate::{validate_response, ForwardError, Lost};
+use crate::{age_answer, validate_response, ForwardError, Lost};
 
 pub(crate) struct DohConn {
     pub(crate) client: H2Client<TlsStream<UpstreamTcp>>,
@@ -266,8 +266,8 @@ fn roundtrip(
     let answer = conn.client.query_probed(server_name, path, wire, |stream| {
         stream.inner_mut().set_deadline(deadline);
     });
-    let body = match answer {
-        Ok(body) => body,
+    let (body, age) = match answer {
+        Ok(answer) => answer,
         Err(error) => {
             let status = status_or_lost("DoH server", error)?;
             return Ok(Err(ForwardError::Io(format!(
@@ -275,9 +275,10 @@ fn roundtrip(
             ))));
         }
     };
-    let resp = Message::parse(&body).map_err(|_| ForwardError::BadResponse)?;
+    let mut resp = Message::parse(&body).map_err(|_| ForwardError::BadResponse)?;
 
     validate_response(request, &resp, Some(0))?;
+    age_answer(&mut resp, age);
     Ok(Ok(resp))
 }
 

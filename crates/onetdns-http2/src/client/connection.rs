@@ -11,7 +11,8 @@ use crate::hpack::{encode_field, Decoder};
 use crate::server::StackStr;
 use crate::wire::{payload_len, strip_headers, strip_padding};
 use crate::{
-    is_connection_specific_field, valid_header_field, valid_trailer_section, Fields, H2Error,
+    age_seconds, is_connection_specific_field, valid_header_field, valid_trailer_section, Fields,
+    H2Error,
 };
 
 /// The largest DNS message.
@@ -67,18 +68,27 @@ const MAX_STREAM_ID: u32 = 0x7fff_ffff;
 /// allow at least this many, so opening no more is never refused for it.
 const STREAMS_BEFORE_SETTINGS: u32 = 100;
 
-/// Extracts status and content length from response headers. Exactly one :status is allowed; with a
-/// duplicate pseudo-header, implementations disagree on which value counts. Interim 1xx and final
-/// responses follow the same rules, and HTTP/2 has no 101.
+/// What the header section of a response says about it.
+struct ResponseHead {
+    status: u16,
+    length: Option<usize>,
+    /// Seconds an HTTP cache held the response; of several Age fields, the largest.
+    age: u32,
+}
+
+/// Extracts status, content length and age from response headers. Exactly one :status is allowed;
+/// with a duplicate pseudo-header, implementations disagree on which value counts. Interim 1xx and
+/// final responses follow the same rules, and HTTP/2 has no 101.
 ///
 /// A 200 must carry one content-type, the request's, and a body within its cap. Other statuses are
 /// not read, so neither is checked: rejecting a 404 text/html here would turn a status error into a
 /// protocol error.
 ///
 /// `None` means a rule was broken; the caller treats it as a protocol error.
-fn response_metadata(headers: &Fields, payload: Payload) -> Option<(u16, Option<usize>)> {
+fn response_metadata(headers: &Fields, payload: Payload) -> Option<ResponseHead> {
     let mut status = None;
     let mut content_length = None;
+    let mut age = 0;
     let mut content_types = 0usize;
     let mut expected_type = false;
     let mut regular_seen = false;
@@ -124,6 +134,8 @@ fn response_metadata(headers: &Fields, payload: Payload) -> Option<(u16, Option<
             expected_type = payload
                 .response_type
                 .is_none_or(|media_type| value.eq_ignore_ascii_case(media_type.as_bytes()));
+        } else if name == b"age" {
+            age = age.max(age_seconds(value));
         }
     }
 
@@ -135,7 +147,11 @@ fn response_metadata(headers: &Fields, payload: Payload) -> Option<(u16, Option<
     if status == 200 && (!typed || content_length.is_some_and(|length| length > payload.max_body)) {
         return None;
     }
-    Some((status, content_length))
+    Some(ResponseHead {
+        status,
+        length: content_length,
+        age,
+    })
 }
 
 /// A body that differs from the announced length is a protocol error.
@@ -149,8 +165,9 @@ fn complete_body(body: Vec<u8>, content_length: Option<usize>) -> Result<Vec<u8>
 /// How the server answered one request.
 #[derive(Debug, PartialEq, Eq)]
 pub enum H2Response {
-    /// The body of a 200 response.
-    Body(Vec<u8>),
+    /// The body of a 200 response, and the seconds an HTTP cache held it (RFC 9111), 0 when no
+    /// cache did.
+    Body { body: Vec<u8>, age: u32 },
     /// A final status other than 200. Its body is not read.
     Status(u16),
     /// The server reset the stream.
@@ -170,9 +187,10 @@ struct Open {
 enum Phase {
     /// No final response yet.
     Head,
-    /// The final response came with this content-length; the body so far.
+    /// The final response came with this content-length and age; the body so far.
     Body {
         length: Option<usize>,
+        age: u32,
         body: Vec<u8>,
     },
 }
@@ -588,29 +606,35 @@ impl H2Connection {
         let payload = open.payload;
         let response = match &mut open.phase {
             // HEADERS after the final response are trailers, and trailers end the stream.
-            Phase::Body { length, body } => {
+            Phase::Body { length, age, body } => {
                 if !end_stream || !valid_trailer_section(&self.fields) {
                     return Err(H2Error::Protocol);
                 }
-                H2Response::Body(complete_body(std::mem::take(body), *length)?)
+                H2Response::Body {
+                    body: complete_body(std::mem::take(body), *length)?,
+                    age: *age,
+                }
             }
             Phase::Head => {
-                let (status, length) =
-                    response_metadata(&self.fields, payload).ok_or(H2Error::Protocol)?;
-                match status {
+                let head = response_metadata(&self.fields, payload).ok_or(H2Error::Protocol)?;
+                match head.status {
                     // An interim response only delays the final one: it has no body and does not
                     // end the stream.
                     100..=199 if end_stream => return Err(H2Error::Protocol),
                     100..=199 => return Ok(()),
-                    200 if end_stream => H2Response::Body(complete_body(Vec::new(), length)?),
+                    200 if end_stream => H2Response::Body {
+                        body: complete_body(Vec::new(), head.length)?,
+                        age: head.age,
+                    },
                     200 => {
                         open.phase = Phase::Body {
-                            length,
+                            length: head.length,
+                            age: head.age,
                             body: Vec::new(),
                         };
                         return Ok(());
                     }
-                    _ => H2Response::Status(status),
+                    status => H2Response::Status(status),
                 }
             }
         };
@@ -641,7 +665,7 @@ impl H2Connection {
             return Ok(());
         };
         let open = &mut self.open[at];
-        let Phase::Body { length, body } = &mut open.phase else {
+        let Phase::Body { length, age, body } = &mut open.phase else {
             return Err(H2Error::Protocol);
         };
         let data = strip_padding(payload, header.flags)?;
@@ -662,7 +686,10 @@ impl H2Connection {
             }
             return Ok(());
         }
-        let response = H2Response::Body(complete_body(std::mem::take(body), *length)?);
+        let response = H2Response::Body {
+            body: complete_body(std::mem::take(body), *length)?,
+            age: *age,
+        };
         self.open.remove(at);
         each(id, response);
         Ok(())

@@ -21,7 +21,7 @@ use onetdns_proto::Message;
 use super::{Ask, NotAsked};
 use crate::trust::{tls_cache_scope, TlsCacheScope};
 use crate::upstream::{Endpoint, Transport, Upstream};
-use crate::{note_upstream_connect_failure, validate_response, ForwardError, Lost};
+use crate::{age_answer, note_upstream_connect_failure, validate_response, ForwardError, Lost};
 use quic::QuicConn;
 use tls::TlsConn;
 
@@ -106,8 +106,9 @@ impl Protocol {
 
 /// What a server sent back for one query.
 enum Reply {
-    /// A DNS message, not yet checked against the query.
-    Dns(Vec<u8>),
+    /// A DNS message, not yet checked against the query, and the seconds an HTTP cache held it;
+    /// 0 off HTTP.
+    Dns { message: Vec<u8>, age: u32 },
     /// An HTTP status and no DNS message.
     Status(u16),
     /// The server reset the stream.
@@ -644,8 +645,8 @@ impl LinkTry {
         };
         self.stream = None;
         let lost = match taken {
-            Ok(Reply::Dns(message)) => {
-                let answer = read_answer(&message, &ask.request, self.protocol);
+            Ok(Reply::Dns { message, age }) => {
+                let answer = read_answer(&message, &ask.request, self.protocol, age);
                 if answer.is_err() {
                     links.reject(self.link, now);
                 }
@@ -709,13 +710,16 @@ impl LinkTry {
     }
 }
 
-/// The answer in `body`: a DNS message that answers `request`, with the ID `protocol` sends.
+/// The answer in `body`: a DNS message that answers `request`, with the ID `protocol` sends, and
+/// TTLs short of the `age` an HTTP cache gave it.
 fn read_answer(
     body: &[u8],
     request: &Message,
     protocol: Protocol,
+    age: u32,
 ) -> Result<Message, ForwardError> {
-    let answer = Message::parse(body).map_err(|_| ForwardError::BadResponse)?;
+    let mut answer = Message::parse(body).map_err(|_| ForwardError::BadResponse)?;
     validate_response(request, &answer, protocol.answer_id())?;
+    age_answer(&mut answer, age);
     Ok(answer)
 }

@@ -263,7 +263,7 @@ impl DoqConn {
                 "DoQ server reset the request stream".into(),
             )));
         };
-        let resp = read_answer(&dns, request);
+        let resp = read_answer(&dns, request, 0);
         if resp.is_err() {
             self.client
                 .conn_mut()

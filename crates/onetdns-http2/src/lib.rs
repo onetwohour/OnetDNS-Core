@@ -74,6 +74,18 @@ pub fn is_connection_specific_field(name: &[u8]) -> bool {
     )
 }
 
+/// The seconds an Age field value says an HTTP cache held a response (RFC 9111). A value too large
+/// to hold counts as the largest, and a malformed one as absent, which is 0.
+pub fn age_seconds(value: &[u8]) -> u32 {
+    if value.is_empty() || !value.iter().all(u8::is_ascii_digit) {
+        return 0;
+    }
+    value.iter().fold(0u32, |secs, digit| {
+        secs.saturating_mul(10)
+            .saturating_add(u32::from(digit - b'0'))
+    })
+}
+
 /// Trailers may not carry pseudo-headers, connection-specific fields, or TE. Their values are never
 /// used to read a DNS message.
 pub fn valid_trailer_section(fields: &Fields) -> bool {

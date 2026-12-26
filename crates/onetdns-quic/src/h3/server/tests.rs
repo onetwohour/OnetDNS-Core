@@ -1,6 +1,8 @@
 use super::*;
 use crate::h3::frames::{FRAME_DATA, FRAME_HEADERS};
-use crate::h3::testing::{h3_pair, pump_h3, request_without_path, send_second_control_stream};
+use crate::h3::testing::{
+    fresh, h3_pair, pump_h3, request_without_path, send_second_control_stream,
+};
 use crate::h3::{H3Response, MAX_H3_CONNECTION_BUFFER};
 
 #[test]
@@ -206,7 +208,7 @@ fn stopped_request_stream_fails_alone() {
     pump_h3(&mut client, &mut server);
     assert!(client
         .take_responses()
-        .contains(&(next, H3Response::Dns(b"\x00\x00 answer".to_vec()))));
+        .contains(&(next, fresh(b"\x00\x00 answer"))));
 }
 
 #[test]
@@ -239,7 +241,7 @@ fn go_away_names_the_first_request_not_seen() {
     pump_h3(&mut client, &mut server);
     assert_eq!(
         client.take_responses(),
-        vec![(kept, H3Response::Dns(b"\x00\x00 kept".to_vec()))]
+        vec![(kept, fresh(b"\x00\x00 kept"))]
     );
     assert!(!client.is_closed() && !server.is_closed());
 }

@@ -11,7 +11,7 @@ use onetdns_tls::{ClientConfig, TlsSession, TrustStore};
 
 use crate::connect::outgoing_bind;
 use crate::trust::TlsCacheScope;
-use crate::{io_err, validate_response, ForwardError};
+use crate::{age_answer, io_err, validate_response, ForwardError};
 
 const POLL: Duration = Duration::from_millis(200);
 
@@ -119,10 +119,15 @@ impl QuicDriven for H3Client {
 }
 
 /// A DoQ or DoH3 answer: a DNS message that answers `request`, with the ID 0 the query went out
-/// with.
-pub(crate) fn read_answer(body: &[u8], request: &Message) -> Result<Message, ForwardError> {
-    let answer = Message::parse(body).map_err(|_| ForwardError::BadResponse)?;
+/// with, and TTLs short of the `age` an HTTP cache gave it.
+pub(crate) fn read_answer(
+    body: &[u8],
+    request: &Message,
+    age: u32,
+) -> Result<Message, ForwardError> {
+    let mut answer = Message::parse(body).map_err(|_| ForwardError::BadResponse)?;
     validate_response(request, &answer, Some(0))?;
+    age_answer(&mut answer, age);
     Ok(answer)
 }
 

@@ -1,6 +1,6 @@
 use super::*;
 use crate::h3::encode_frame;
-use crate::h3::testing::encoded_headers;
+use crate::h3::testing::{encoded_headers, fresh};
 
 /// The head of a DNS POST with a body of `len` bytes.
 fn post_head(len: usize) -> Vec<u8> {
@@ -58,7 +58,7 @@ fn grease_before_headers_is_ignored() {
     let mut response_decoder = qpack::Decoder::default();
     assert!(matches!(
         extract_dns_response(&mut response_decoder, &response),
-        Extracted::Done(H3Response::Dns(body)) if body == dns
+        Extracted::Done(H3Response::Dns { body, .. }) if body == dns
     ));
 }
 
@@ -429,7 +429,24 @@ fn answers_without_a_dns_message_are_not_malformed() {
             ],
             dns
         ),
-        H3Response::Dns(dns.to_vec())
+        fresh(dns)
+    );
+    // RFC 8484 has a DoH client take the Age off the TTLs, so the answer carries it up. Of
+    // several, the largest counts.
+    assert_eq!(
+        answer(
+            &[
+                (b":status", b"200"),
+                (b"content-type", b"application/dns-message"),
+                (b"age", b"250"),
+                (b"age", b"30"),
+            ],
+            dns
+        ),
+        H3Response::Dns {
+            body: dns.to_vec(),
+            age: 250
+        }
     );
 }
 
@@ -558,7 +575,7 @@ fn trailers_and_interim_responses_are_accepted() {
     );
     assert!(matches!(
         extract_dns_response(&mut qpack::Decoder::default(), &response),
-        Extracted::Done(H3Response::Dns(body)) if body == dns
+        Extracted::Done(H3Response::Dns { body, .. }) if body == dns
     ));
 }
 
@@ -710,7 +727,7 @@ fn messages_encode_the_same_either_way() {
             "본문 {} 바이트",
             dns.len()
         );
-        let Extracted::Done(H3Response::Dns(answer)) =
+        let Extracted::Done(H3Response::Dns { body: answer, .. }) =
             extract_dns_response(&mut qpack::Decoder::default(), &owned)
         else {
             panic!("본문 {} 바이트 응답을 읽지 못했습니다", dns.len());

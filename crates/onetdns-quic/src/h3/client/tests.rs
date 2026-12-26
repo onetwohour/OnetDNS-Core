@@ -1,7 +1,7 @@
 use super::*;
 use crate::h3::frames::{encode_frame, FRAME_DATA, FRAME_GOAWAY, FRAME_HEADERS};
 use crate::h3::testing::{
-    encoded_headers, h3_pair, h3_pair_with, h3_pair_with_server_tp, pump_h3,
+    encoded_headers, fresh, h3_pair, h3_pair_with, h3_pair_with_server_tp, pump_h3,
     send_second_control_stream,
 };
 use crate::h3::{H3Connection, MAX_H3_CONNECTION_BUFFER};
@@ -66,7 +66,7 @@ fn answer_without_a_dns_message_keeps_the_connection() {
     pump_h3(&mut client, &mut server);
     assert_eq!(
         client.take_responses(),
-        vec![(answered, H3Response::Dns(b"\x00\x00 answer".to_vec()))]
+        vec![(answered, fresh(b"\x00\x00 answer"))]
     );
 }
 
@@ -162,7 +162,7 @@ fn oversized_response_fails_only_that_request() {
     pump_h3(&mut client, &mut server);
     assert_eq!(
         client.take_responses(),
-        vec![(answered, H3Response::Dns(b"\x00\x00 answer".to_vec()))]
+        vec![(answered, fresh(b"\x00\x00 answer"))]
     );
 }
 
@@ -232,10 +232,9 @@ fn queued_responses_count_toward_in_progress_client_buffer_limit() {
         server.take_requests(),
         vec![(stream_id, b"\x00\x00 query".to_vec())]
     );
-    client.ready.push((
-        100,
-        H3Response::Dns(vec![0; MAX_H3_CONNECTION_BUFFER - 512]),
-    ));
+    client
+        .ready
+        .push((100, fresh(&vec![0; MAX_H3_CONNECTION_BUFFER - 512])));
 
     server.send_response(stream_id, &[0x5a; 1024], 0).unwrap();
     let mut rejected = false;
@@ -350,7 +349,7 @@ fn goaway_refuses_new_and_unprocessed_requests() {
     pump_h3(&mut client, &mut server);
     assert_eq!(
         client.take_responses(),
-        vec![(kept, H3Response::Dns(b"\x00\x00 kept".to_vec()))],
+        vec![(kept, fresh(b"\x00\x00 kept"))],
         "처리하지 않는다고 알린 요청의 결과가 두 번 나왔습니다"
     );
     assert!(!client.is_closed());
@@ -535,7 +534,7 @@ fn h3_first_request_rides_zero_rtt() {
     pump_h3(&mut c2, &mut s2);
     assert_eq!(
         c2.take_responses(),
-        vec![(sid2, H3Response::Dns(b"\x00\x00 zr-resp".to_vec()))]
+        vec![(sid2, fresh(b"\x00\x00 zr-resp"))]
     );
 }
 

@@ -60,6 +60,8 @@ pub use upstream::{Endpoint, Transport, Upstream};
 use std::io::ErrorKind;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use onetdns_proto::RecordType;
+
 /// Counts one more, unless `count` is already at `max`.
 fn reserve_within(count: &AtomicUsize, max: usize) -> bool {
     count
@@ -160,6 +162,19 @@ pub(crate) fn validate_response(
     Ok(())
 }
 
+/// Takes `age`, the seconds an HTTP cache held a DoH answer, off its TTLs, as RFC 8484 has a DoH
+/// client do, so the answer expires when it would have at the server.
+pub(crate) fn age_answer(answer: &mut Message, age: u32) {
+    let records = answer
+        .answers
+        .iter_mut()
+        .chain(&mut answer.authorities)
+        .chain(&mut answer.additionals);
+    for record in records.filter(|record| record.rtype != RecordType::OPT) {
+        record.ttl = record.ttl.saturating_sub(age);
+    }
+}
+
 /// `QuotaExceeded` means `onetdns_core::upstream` had no socket to give, so nothing was sent.
 pub(crate) fn io_err(e: std::io::Error) -> ForwardError {
     match e.kind() {
@@ -225,5 +240,36 @@ mod tests {
             reserve_within(&count, 3),
             "돌려받은 몫을 다시 쓰지 못했습니다"
         );
+    }
+
+    #[test]
+    /// The OPT TTL holds the extended rcode and flags, not a lifetime.
+    fn the_age_an_http_cache_gave_comes_off_every_ttl_but_opt() {
+        use onetdns_proto::{Edns, Name, RData, Record};
+        let name = Name::from_str("www.example").unwrap();
+        let mut answer = Message::query(0, name.clone(), RecordType::A);
+        answer.answers.push(Record::new(
+            name.clone(),
+            600,
+            RData::A([192, 0, 2, 1].into()),
+        ));
+        answer.authorities.push(Record::new(
+            name.clone(),
+            100,
+            RData::A([192, 0, 2, 2].into()),
+        ));
+        let edns = Edns {
+            dnssec_ok: true,
+            ..Edns::default()
+        };
+        answer.additionals.push(edns.try_to_record().unwrap());
+        let opt_ttl = answer.additionals[0].ttl;
+        age_answer(&mut answer, 250);
+        assert_eq!(
+            (answer.answers[0].ttl, answer.authorities[0].ttl),
+            (350, 0),
+            "HTTP 캐시가 들고 있던 시간을 TTL 에서 빼지 않았습니다"
+        );
+        assert_eq!(answer.additionals[0].ttl, opt_ttl);
     }
 }

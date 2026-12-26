@@ -6,7 +6,7 @@ use onetdns_http2::server::{
     STATUS_UNSUPPORTED_MEDIA_TYPE,
 };
 use onetdns_http2::{
-    is_connection_specific_field, valid_header_field, valid_trailer_section, Fields,
+    age_seconds, is_connection_specific_field, valid_header_field, valid_trailer_section, Fields,
 };
 
 use super::frames::{
@@ -155,8 +155,9 @@ fn dns_request(head: &Fields, stream_id: u64, frames: Frames<'_>) -> Extracted<H
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum H3Response {
-    /// Status 200 with application/dns-message.
-    Dns(Vec<u8>),
+    /// Status 200 with application/dns-message, and the seconds an HTTP cache held it (RFC 9111),
+    /// 0 when no cache did.
+    Dns { body: Vec<u8>, age: u32 },
     /// The status of a final response without a DNS message; the body is dropped. A 200 lands here
     /// too when content-type is not exactly application/dns-message, the body exceeds the DNS
     /// message limit, or the response exceeds the stream buffer limit.
@@ -169,7 +170,7 @@ impl H3Response {
     /// Counted toward the connection buffer limit.
     pub(super) fn held_bytes(&self) -> usize {
         match self {
-            H3Response::Dns(body) => body.len(),
+            H3Response::Dns { body, .. } => body.len(),
             H3Response::NotDns(_) | H3Response::Unanswered => 0,
         }
     }
@@ -181,6 +182,8 @@ struct ResponseHead {
     content_length: Option<usize>,
     /// Exactly one content-type, equal to application/dns-message.
     dns_content_type: bool,
+    /// Seconds an HTTP cache held the response; of several Age fields, the largest.
+    age: u32,
 }
 
 /// Interim and final responses follow the same rules; HTTP/3 has no 101. content-type only decides
@@ -192,6 +195,7 @@ fn response_head(fields: &Fields) -> Option<ResponseHead> {
     let mut content_length: Option<usize> = None;
     let mut content_types = 0usize;
     let mut dns_content_type = false;
+    let mut age = 0;
     let mut regular_seen = false;
     for (n, v) in fields.iter() {
         if !valid_header_field(n, v) {
@@ -224,12 +228,15 @@ fn response_head(fields: &Fields) -> Option<ResponseHead> {
         } else if n == b"content-type" {
             content_types += 1;
             dns_content_type = v.eq_ignore_ascii_case(b"application/dns-message");
+        } else if n == b"age" {
+            age = age.max(age_seconds(v));
         }
     }
     Some(ResponseHead {
         status: status?,
         content_length,
         dns_content_type: content_types == 1 && dns_content_type,
+        age,
     })
 }
 
@@ -300,7 +307,10 @@ pub(super) fn extract_dns_response(dec: &mut qpack::Decoder, buf: &[u8]) -> Extr
         return Extracted::Bad;
     }
     if head.status == 200 && head.dns_content_type && body.len() <= MAX_DNS_BODY {
-        Extracted::Done(H3Response::Dns(body))
+        Extracted::Done(H3Response::Dns {
+            body,
+            age: head.age,
+        })
     } else {
         Extracted::Done(H3Response::NotDns(head.status))
     }

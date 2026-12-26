@@ -6,6 +6,14 @@ use crate::h3::{encode_frame, H3Client, H3Connection, FRAME_DATA, FRAME_HEADERS,
 use crate::params::TransportParams;
 use crate::{qpack, varint};
 
+/// A DNS answer no HTTP cache held.
+pub(super) fn fresh(body: &[u8]) -> crate::h3::H3Response {
+    crate::h3::H3Response::Dns {
+        body: body.to_vec(),
+        age: 0,
+    }
+}
+
 pub(super) fn encoded_headers(headers: &[(&[u8], &[u8])]) -> Vec<u8> {
     let mut section = Vec::new();
     qpack::encode_field_section(&mut section, headers);
