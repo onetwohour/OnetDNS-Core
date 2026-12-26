@@ -20,7 +20,9 @@ pub(crate) mod tsig;
 mod window;
 mod zonemd;
 
-pub(crate) use api::{resolve_zone_name, zone_api_target, zone_record_json, zone_record_value};
+pub(crate) use api::{
+    resolve_zone_name, zone_api_target, zone_delete_target, zone_record_json, zone_record_value,
+};
 pub(crate) use build::{build_zone_store, Served, ZoneBuild};
 pub(crate) use catalog::{catalog_members, CatalogSerials};
 pub(crate) use edit::{

@@ -4,7 +4,7 @@ use super::*;
 use crate::native::config::qtype_numbers;
 use crate::zones::{
     apply_zone_mutation, apply_zone_mutation_locked, ensure_zone_file_unchanged, remove_zones,
-    resolve_zone_name, zone_api_target, zone_record_json, zone_record_value,
+    resolve_zone_name, zone_api_target, zone_delete_target, zone_record_json, zone_record_value,
     zone_records_without_closing_soa,
 };
 use onetdns_dnssec::sign::ZoneSigner;
@@ -93,7 +93,7 @@ impl ControlDeps {
     /// Removes the zone file too.
     pub(super) fn zone_delete(&self, origin: &str) -> Result<String, String> {
         let current_cfg = self.runtime_cfg.load();
-        let target = zone_api_target(&current_cfg, &self.zones.store.load(), origin, "delete")?;
+        let target = zone_delete_target(&current_cfg, &self.zones.store.load(), origin)?;
         let key = target.key.clone();
         let name = onetdns_proto::Name::from_str(origin)
             .map_err(|_| format!("Invalid DNS zone name: {origin}"))?;

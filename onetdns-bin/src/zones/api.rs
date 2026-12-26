@@ -51,6 +51,8 @@ pub(crate) struct ZoneApiTarget {
     pub(crate) key: String,
     /// None keeps the edit in memory only.
     pub(crate) path: Option<std::path::PathBuf>,
+    /// Listed in `[[zones]]`, whose file every load reads.
+    listed: bool,
 }
 
 /// Whether the current config lets the management API edit this zone. A secondary zone's content
@@ -83,11 +85,8 @@ pub(crate) fn zone_api_target(
             "This API cannot {verb} the catalog DNS zone this server publishes: {key}"
         ));
     }
-    let file = cfg
-        .zones
-        .iter()
-        .find(|zone| same(&zone.origin))
-        .and_then(|zone| zone.file.clone());
+    let listed = cfg.zones.iter().find(|zone| same(&zone.origin));
+    let file = listed.and_then(|zone| zone.file.clone());
     let dir_file = cfg
         .zones_dir
         .as_ref()
@@ -110,7 +109,25 @@ pub(crate) fn zone_api_target(
     Ok(ZoneApiTarget {
         key,
         path: file.or(dir_file),
+        listed: listed.is_some(),
     })
+}
+
+/// A zone listed in `[[zones]]` is refused: every load reads its file, so deleting the file would
+/// stop the next load.
+pub(crate) fn zone_delete_target(
+    cfg: &Config,
+    store: &onetdns_authority::ZoneStore,
+    origin: &str,
+) -> Result<ZoneApiTarget, String> {
+    let target = zone_api_target(cfg, store, origin, "delete")?;
+    if target.listed {
+        return Err(format!(
+            "This API cannot delete a DNS zone listed in [[zones]]; remove it from the configuration first: {}",
+            target.key
+        ));
+    }
+    Ok(target)
 }
 
 pub(crate) fn resolve_zone_name(s: &str, origin: &str) -> Option<onetdns_proto::Name> {
@@ -189,6 +206,29 @@ mod tests {
             zone_api_target(&cfg, &store, "db.test", "수정").is_ok(),
             "파일로 관리되는 영역은 고칠 수 있다"
         );
+    }
+
+    #[test]
+    fn a_zone_listed_in_the_configuration_is_not_deleted_through_the_api() {
+        let dir = ScratchDir::new();
+        let file = dir
+            .join("listed.test.zone")
+            .to_string_lossy()
+            .replace('\\', "/");
+        let cfg = Config::from_toml_str(&format!(
+            "[[zones]]\norigin = \"Listed.Test.\"\nfile = \"{file}\"\n"
+        ))
+        .unwrap();
+        let store = onetdns_authority::ZoneStore::new();
+        assert!(
+            zone_delete_target(&cfg, &store, "listed.test").is_err(),
+            "설정에 적힌 영역의 파일을 지우게 두면 다음 로드가 실패합니다"
+        );
+        assert!(
+            zone_api_target(&cfg, &store, "listed.test", "수정").is_ok(),
+            "설정에 적힌 영역의 레코드는 고칠 수 있어야 합니다"
+        );
+        assert!(zone_delete_target(&cfg, &store, "other.test").is_ok());
     }
 
     #[test]
