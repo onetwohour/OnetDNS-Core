@@ -51,6 +51,13 @@ impl NamedRecords {
         self.owners.entry(name.canonical_key()).or_default()
     }
 
+    /// Drops the records of the types `drop` picks from the named owners.
+    pub(super) fn drop_types(&mut self, drop: impl Fn(RecordType) -> bool) {
+        for owner in self.owners.values_mut() {
+            owner.0.retain(|&rtype, _| !drop(RecordType(rtype)));
+        }
+    }
+
     /// Runs `change`, and tells whether it changed a record. Only named owners can change.
     pub(super) fn changed_by(&mut self, change: impl FnOnce(&mut Self)) -> bool {
         let before = self.owners.clone();

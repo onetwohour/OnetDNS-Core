@@ -232,12 +232,7 @@ impl NativeServer {
             return reply(ResponseCode::Refused.0);
         }
 
-        let changed = records.changed_by(|records| {
-            for change in changes {
-                change.apply(records, &apex);
-            }
-        });
-        if !changed {
+        if !apply_changes(&mut records, changes, &apex, signer.is_some()) {
             self.rec(client, Action::Resolved, Some(&zq.name), Some(ApRt::SOA));
             return reply(ResponseCode::NoError.0);
         }
@@ -445,6 +440,26 @@ fn read_changes<'a>(
             }
         })
         .collect()
+}
+
+/// Applies the update section to `records`, and tells whether a record changed. The signer of a
+/// zone this server signs makes the signatures and denial proofs again, so there the changes see
+/// the data alone: an RRSIG beside a CNAME is not other data, and deleting a name whose data stays
+/// changes nothing. The prerequisites saw the zone as served.
+fn apply_changes(
+    records: &mut NamedRecords,
+    changes: Vec<Change<'_>>,
+    apex: &ApName,
+    signed_here: bool,
+) -> bool {
+    if signed_here {
+        records.drop_types(onetdns_dnssec::sign::made_by_signing);
+    }
+    records.changed_by(|records| {
+        for change in changes {
+            change.apply(records, apex);
+        }
+    })
 }
 
 impl Change<'_> {
