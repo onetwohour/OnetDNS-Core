@@ -350,6 +350,11 @@ fn apply_roll_transition(
             }
         }
         (Phase::Publish, Phase::Activate) => {
+            // Both keys moved before a stop kept the state from being saved.
+            if !next.exists() && prev.exists() {
+                onetdns_core::info!(event = "dnssec.zsk_activated", zone = %origin.to_ascii_lower(), "The new ZSK was already active; saving the rollover state");
+                return true;
+            }
             if !next.exists() {
                 onetdns_core::warn!(event = "dnssec.zsk_promote_no_next", zone = %origin.to_ascii_lower(), "No .next key; postponing ZSK promotion");
                 return false;
@@ -484,6 +489,40 @@ fn load_or_create_key_pem(
     Ok(pem)
 }
 
+/// The active ZSK at `path`, a new one only for a zone that has no ZSK yet. A promotion stopped
+/// between its moves is put back first ([`rollover::recover_promotion`]); a missing active key
+/// beside a rollover key is refused, since a new key would sign with what no validator has seen.
+fn load_active_zsk(
+    path: &std::path::Path,
+    algorithm: SignAlgorithm,
+) -> Result<Zeroizing<String>, String> {
+    if rollover::recover_promotion(path).map_err(|e| {
+        format!(
+            "Could not put back the active ZSK '{}' that a stopped rollover moved: {e}",
+            path.display()
+        )
+    })? {
+        onetdns_core::warn!(event = "dnssec.zsk_promotion_recovered", path = %path.display(), "Put back the active ZSK that a stopped rollover had moved aside; the rollover resumes from the published key");
+    }
+    if !path.exists() && rollover::next_path(path).exists() {
+        return Err(format!(
+            "The active ZSK '{}' is missing while its rollover key exists; restore the active key rather than start with a new one",
+            path.display()
+        ));
+    }
+    load_or_create_key_pem(path, "ZSK", algorithm)
+}
+
+/// Whether `key` is not yet in the DNSKEY set of `active` and `published`. Different keys can share
+/// a key tag, so only the same key is already there.
+fn is_new_key(
+    key: &onetdns_dnssec::Dnskey,
+    active: &onetdns_dnssec::Dnskey,
+    published: &[onetdns_dnssec::Dnskey],
+) -> bool {
+    key != active && !published.contains(key)
+}
+
 pub(crate) fn load_zone_signer(zc: &onetdns_config::ZoneConfig) -> Result<ZoneSigningCtx, String> {
     use onetdns_dnssec::sign::{DenialMode, Nsec3Params, ZoneSigner};
     let origin = onetdns_proto::Name::from_str(&zc.origin)
@@ -494,7 +533,7 @@ pub(crate) fn load_zone_signer(zc: &onetdns_config::ZoneConfig) -> Result<ZoneSi
         .clone()
         .unwrap_or_else(|| std::path::PathBuf::from(format!("{}.key", base.display())));
     let algorithm = key_algorithm(zc)?;
-    let zsk_pem = load_or_create_key_pem(&zsk_path, "ZSK", algorithm)?;
+    let zsk_pem = load_active_zsk(&zsk_path, algorithm)?;
 
     let ksk_path = zc
         .dnssec_ksk
@@ -520,14 +559,12 @@ pub(crate) fn load_zone_signer(zc: &onetdns_config::ZoneConfig) -> Result<ZoneSi
     }
 
     let mut published: Vec<onetdns_dnssec::Dnskey> = Vec::new();
-    let mut seen_tags: Vec<u16> = vec![signer.dnskey().key_tag()];
+    let active = signer.dnskey();
     let mut add = |pem: &str, label: &str| -> Result<(), String> {
         if let Some(dk) = onetdns_dnssec::sign::zsk_dnskey_from_pkcs8_pem(pem) {
-            let tag = dk.key_tag();
-            if !seen_tags.contains(&tag) {
-                seen_tags.push(tag);
+            if is_new_key(&dk, &active, &published) {
+                onetdns_core::info!(event = "dnssec.additional_zsk_published", zone = %zc.origin, key_tag = dk.key_tag(), key_source = label, "Published an additional ZSK in DNSKEY responses");
                 published.push(dk);
-                onetdns_core::info!(event = "dnssec.additional_zsk_published", zone = %zc.origin, key_tag = tag, key_source = label, "Published an additional ZSK in DNSKEY responses");
             }
             Ok(())
         } else {
@@ -909,5 +946,95 @@ mod tests {
 
         assert!(load_or_create_key_pem(&path, "test key", Default::default()).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), [0xff; 64]);
+    }
+
+    /// A signed zone in `dir`, with the path of its active ZSK.
+    fn rolled_zone(dir: &ScratchDir) -> (onetdns_config::ZoneConfig, std::path::PathBuf) {
+        let file = dir.join("roll.test.zone");
+        let zsk = dir.join("roll.test.zone.key");
+        let config = onetdns_config::ZoneConfig {
+            origin: "roll.test".to_string(),
+            file: Some(file),
+            dnssec_sign: true,
+            ..Default::default()
+        };
+        (config, zsk)
+    }
+
+    fn key_pem(seed: u8, algorithm: SignAlgorithm) -> String {
+        let signer = onetdns_dnssec::sign::ZoneSigner::generate_with(
+            onetdns_proto::Name::root(),
+            [seed; 32],
+            algorithm,
+        );
+        signer.to_pkcs8_pem().unwrap().to_string()
+    }
+
+    #[test]
+    fn a_promotion_stopped_between_its_moves_resumes_with_the_key_it_had() {
+        let dir = ScratchDir::new();
+        let (config, zsk) = rolled_zone(&dir);
+        let algorithm = key_algorithm(&config).unwrap();
+        let active = key_pem(1, algorithm);
+        // The active key moved aside, the next one not yet moved in.
+        std::fs::write(rollover::prev_path(&zsk), &active).unwrap();
+        std::fs::write(rollover::next_path(&zsk), key_pem(2, algorithm)).unwrap();
+        load_zone_signer(&config).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&zsk).unwrap(),
+            active,
+            "승격이 멈춘 뒤 시작하면서 활성 ZSK 를 되돌리지 않고 새 키를 만들었습니다"
+        );
+    }
+
+    #[test]
+    fn a_missing_active_zsk_beside_a_rollover_key_is_not_replaced() {
+        let dir = ScratchDir::new();
+        let (config, zsk) = rolled_zone(&dir);
+        let algorithm = key_algorithm(&config).unwrap();
+        std::fs::write(rollover::next_path(&zsk), key_pem(2, algorithm)).unwrap();
+        assert!(load_zone_signer(&config).is_err());
+        assert!(
+            !zsk.exists(),
+            "교체 중인 영역에 활성 ZSK 를 새로 만들었습니다"
+        );
+    }
+
+    #[test]
+    fn a_promotion_stopped_before_saving_its_state_still_activates() {
+        let dir = ScratchDir::new();
+        let origin = onetdns_proto::Name::from_str("roll.test").unwrap();
+        let zsk = dir.join("roll.test.zone.key");
+        let algorithm = SignAlgorithm::default();
+        // Both keys moved: the new one is active and the old one waits in `.prev`.
+        std::fs::write(&zsk, key_pem(2, algorithm)).unwrap();
+        std::fs::write(rollover::prev_path(&zsk), key_pem(1, algorithm)).unwrap();
+        assert!(
+            apply_roll_transition(
+                &origin,
+                &zsk,
+                algorithm,
+                rollover::Phase::Publish,
+                rollover::Phase::Activate,
+            ),
+            "두 키를 옮긴 뒤 멈춘 승격이 다음 단계로 넘어가지 못합니다"
+        );
+    }
+
+    #[test]
+    fn different_keys_that_share_a_tag_are_both_published() {
+        let key = |public_key: Vec<u8>| onetdns_dnssec::Dnskey {
+            flags: 256,
+            protocol: 3,
+            algorithm: 13,
+            public_key,
+        };
+        let (active, next) = (key(vec![1, 0, 0, 0]), key(vec![0, 0, 1, 0]));
+        assert_eq!(active.key_tag(), next.key_tag());
+        assert!(
+            is_new_key(&next, &active, &[]),
+            "키 태그만 같은 다른 키를 이미 게시한 키로 보았습니다"
+        );
+        assert!(!is_new_key(&active.clone(), &active, &[]));
     }
 }

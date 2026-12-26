@@ -136,6 +136,23 @@ pub fn state_path(active: &Path) -> PathBuf {
     with_ext(active, "roll")
 }
 
+/// Puts the active key back when a promotion stopped between its two moves, with the active key
+/// in the `.prev` slot and the `.next` one not yet moved in. The saved state still says the next
+/// key is only published, so the roll resumes from there. True when it put the key back.
+pub fn recover_promotion(active: &Path) -> std::io::Result<bool> {
+    let missing = |path: &Path| match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(false),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(e) => Err(e),
+    };
+    let prev = prev_path(active);
+    if !missing(active)? || missing(&prev)? {
+        return Ok(false);
+    }
+    crate::atomic_file::replace_file(&prev, active)?;
+    Ok(true)
+}
+
 fn with_ext(p: &Path, ext: &str) -> PathBuf {
     let mut s = p.as_os_str().to_os_string();
     s.push(".");
