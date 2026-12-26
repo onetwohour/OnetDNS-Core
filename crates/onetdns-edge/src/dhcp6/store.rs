@@ -6,25 +6,12 @@ use std::net::Ipv6Addr;
 use onetdns_core::{from_hex, from_hex_array, push_hex, state_line, Clocks};
 
 use super::pool::{split_key, Binding, Ia};
-use crate::lease_log::complete_lines;
+use crate::lease_log::read_complete;
 use crate::ordered_file::StagedWrite;
 
 /// A file with another first line is not read. It changes only for a change a reader must not
 /// skip; options come and go under the same header.
 const LEASE_HEADER: &str = "ONETDNS-DHCP6-LEASES-V2\n";
-
-/// `None` when there is nothing to restore. The file holds what the pool held when it was written,
-/// so all of it is read.
-fn read_persist_text(path: &std::path::Path) -> Option<String> {
-    match onetdns_core::fs::read_regular_text(path) {
-        Ok(text) => Some(text),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => {
-            onetdns_core::warn!(event = "dhcp6.restore_failed", path = %path.display(), %error, "Could not read saved DHCPv6 leases; not using them");
-            None
-        }
-    }
-}
 
 pub(super) fn write_leases(save: &StagedWrite) {
     if let Err(e) = save.write() {
@@ -76,14 +63,21 @@ pub(super) fn load_leases6(path: &std::path::Path) -> HashMap<Box<[u8]>, Binding
 pub(super) fn read_leases6(path: &std::path::Path) -> Option<HashMap<Box<[u8]>, Binding>> {
     let mut out: HashMap<Box<[u8]>, Binding> = HashMap::new();
     let mut held = HashSet::new();
-    let text = read_persist_text(path)?;
+    let bytes = match read_complete(path) {
+        Ok(bytes) => bytes?,
+        Err(error) => {
+            onetdns_core::warn!(event = "dhcp6.restore_failed", path = %path.display(), %error, "Could not read saved DHCPv6 leases; not using them");
+            return None;
+        }
+    };
+    let text = String::from_utf8(bytes).unwrap_or_default();
     let Some(text) = text.strip_prefix(LEASE_HEADER) else {
         onetdns_core::warn!(event = "dhcp6.leases_restore_invalid", path = %path.display(), "DHCPv6 lease file does not match the current format; not using it");
         return None;
     };
     let clocks = Clocks::now();
     let mut malformed = 0u64;
-    for line in complete_lines(text) {
+    for line in text.lines() {
         let mut toks = line.split_whitespace();
         let ia = match (
             toks.next().and_then(from_hex),

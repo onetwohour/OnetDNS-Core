@@ -81,10 +81,20 @@ impl LeaseLog {
     }
 }
 
-/// The lines of a log after its header, without a last line that has no newline: an append cut
-/// short, whose clients were not answered.
-pub(crate) fn complete_lines(body: &str) -> std::str::Lines<'_> {
-    body[..body.rfind('\n').map_or(0, |end| end + 1)].lines()
+/// The bytes of a log up to its last newline; `None` when the file is missing. What follows is an
+/// append cut short, whose clients were not answered, and it can end inside a character.
+pub(crate) fn read_complete(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    let mut bytes = match onetdns_core::fs::read_regular(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let complete = bytes
+        .iter()
+        .rposition(|&byte| byte == b'\n')
+        .map_or(0, |end| end + 1);
+    bytes.truncate(complete);
+    Ok(Some(bytes))
 }
 
 fn lines(text: &str) -> usize {

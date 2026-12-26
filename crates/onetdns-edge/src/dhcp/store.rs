@@ -7,7 +7,7 @@ use onetdns_core::{from_hex_array, push_hex, state_line, Clocks};
 
 use super::message::{valid_hostname, ClientIdentity};
 use super::Lease;
-use crate::lease_log::complete_lines;
+use crate::lease_log::read_complete;
 use crate::ordered_file::{OrderedFile, StagedWrite};
 
 /// A file that does not start with its header is not read. A header changes only for a change a
@@ -15,19 +15,6 @@ use crate::ordered_file::{OrderedFile, StagedWrite};
 const LEASE_HEADER: &str = "ONETDNS-DHCP4-LEASES-V3\n";
 pub(super) const RESERVATION_HEADER: &str = "ONETDNS-DHCP4-RESERVATIONS-V2\n";
 const HOSTNAME: &str = "hostname";
-
-/// `None` when there is nothing to restore. The file holds what the pool held when it was written,
-/// so all of it is read.
-fn read_persist_text(path: &std::path::Path) -> Option<String> {
-    match onetdns_core::fs::read_regular_text(path) {
-        Ok(text) => Some(text),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => {
-            onetdns_core::warn!(event = "dhcp4.restore_failed", path = %path.display(), %error, "Could not read saved DHCP leases; not using them");
-            None
-        }
-    }
-}
 
 pub(super) fn write_leases(save: &StagedWrite) {
     if let Err(e) = save.write() {
@@ -217,14 +204,21 @@ pub(super) fn load_leases(path: &std::path::Path) -> HashMap<ClientIdentity, Lea
 pub(super) fn read_leases(path: &std::path::Path) -> Option<HashMap<ClientIdentity, Lease>> {
     let mut out: HashMap<ClientIdentity, Lease> = HashMap::new();
     let mut held = std::collections::HashSet::new();
-    let text = read_persist_text(path)?;
+    let bytes = match read_complete(path) {
+        Ok(bytes) => bytes?,
+        Err(error) => {
+            onetdns_core::warn!(event = "dhcp4.restore_failed", path = %path.display(), %error, "Could not read saved DHCP leases; not using them");
+            return None;
+        }
+    };
+    let text = String::from_utf8(bytes).unwrap_or_default();
     let Some(text) = text.strip_prefix(LEASE_HEADER) else {
         onetdns_core::warn!(event = "dhcp4.leases_restore_invalid", path = %path.display(), "DHCP lease file does not match the current format; not using it");
         return None;
     };
     let clocks = Clocks::now();
     let mut malformed = 0u64;
-    for line in complete_lines(text) {
+    for line in text.lines() {
         let mut toks = line.split_whitespace();
         let Some(identity) = toks.next().and_then(ClientIdentity::from_text) else {
             malformed = malformed.saturating_add(1);

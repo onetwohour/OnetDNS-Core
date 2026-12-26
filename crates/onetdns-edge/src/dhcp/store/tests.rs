@@ -125,7 +125,8 @@ fn persisted_duplicate_ip_rejects_the_whole_lease_file() {
 
 #[test]
 /// A line says what one client holds now, replacing what earlier lines said. An append cut short
-/// leaves a last line without its newline, whose client was not answered.
+/// leaves a last line without its newline, whose client was not answered; a hostname can be any
+/// text, so the cut can fall inside a character.
 fn the_lease_file_replays_its_lines_in_order() {
     let dir = ScratchDir::new();
     let path = dir.join("lease-replay.txt");
@@ -140,10 +141,12 @@ fn the_lease_file_replays_its_lines_in_order() {
         lease(3, 102),
         "mac:aabbccddee03\n".into(),
         lease(4, 102),
-        "mac:aabbccddee05 aabbccddee05 192.168".into(),
     ]
     .concat();
-    std::fs::write(&path, format!("{LEASE_HEADER}{text}")).unwrap();
+    let cut = format!("mac:aabbccddee05 aabbccddee05 192.168.1.103 {expiry} hostname=프린터");
+    let mut file = format!("{LEASE_HEADER}{text}").into_bytes();
+    file.extend_from_slice(&cut.as_bytes()[..cut.len() - 1]);
+    std::fs::write(&path, file).unwrap();
     let mut held: Vec<(u8, u8)> = load_leases(&path)
         .into_iter()
         .map(|(identity, lease)| {
