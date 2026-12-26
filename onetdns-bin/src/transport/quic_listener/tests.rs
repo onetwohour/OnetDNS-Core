@@ -1112,6 +1112,19 @@ impl Busy {
         self.listener.control.memory_budget()
     }
 
+    /// The stream data the listener's connection holds and has not taken.
+    fn unfinished(&self) -> u64 {
+        self.listener
+            .table
+            .conns
+            .values()
+            .find_map(|entry| match &entry.state {
+                ConnState::Open(conn) => Some(conn.untaken_stream_bytes()),
+                _ => None,
+            })
+            .unwrap_or(0)
+    }
+
     /// Moves packets once. Fails if the server closed the connection or dropped an answer.
     fn exchange(&mut self) {
         exchange_once(
@@ -1222,13 +1235,51 @@ fn a_peer_sends_past_its_first_window_and_then_its_largest_query() {
 }
 
 #[test]
-/// A peer whose requests never end can send only its window of them, so it waits instead of its
-/// connection being closed once their data fills the budget.
-fn unfinished_requests_are_held_to_the_window() {
+/// A peer that sends all but the last byte of each request before any last byte leaves more data
+/// unfinished than one request may carry, yet each request still finishes.
+fn requests_held_back_by_their_last_byte_still_finish() {
+    // Both requests fit whole however their buffers grow, and the lease has room for only one
+    // stream of the largest kind when the connection opens, so its first window is one request.
+    let mut busy = Busy::new(100, Arc::default(), 320 << 10);
+    busy.ask(1);
+    busy.finish();
+    let query = largest_query();
+    let mut stream = (query.len() as u16).to_be_bytes().to_vec();
+    stream.extend_from_slice(&query);
+    let (most, last) = stream.split_at(stream.len() - 1);
+    let ids: Vec<u64> = (busy.asked..busy.asked + 2)
+        .map(|index| index * 4)
+        .collect();
+    for &id in &ids {
+        busy.client.send_stream(id, most, false).unwrap();
+    }
+    let unfinished = (most.len() * ids.len()) as u64;
+    for _ in 0..40 {
+        if busy.unfinished() == unfinished {
+            break;
+        }
+        busy.exchange();
+    }
+    assert_eq!(
+        busy.unfinished(),
+        unfinished,
+        "끝나지 않은 요청이 요청 하나 분량을 채우자 더 받지 않았습니다"
+    );
+    for &id in &ids {
+        busy.client.send_stream(id, last, true).unwrap();
+    }
+    busy.asked += ids.len() as u64;
+    busy.finish();
+}
+
+#[test]
+/// A peer whose requests never end may always send one request more than it left unfinished, so
+/// their data grows until the budget is full, and then its connection, past its part of the
+/// budget, is closed with excessive load.
+fn unfinished_requests_fill_the_budget_and_then_close() {
     let mut busy = Busy::new(100, Arc::default(), 256 << 10);
     busy.ask(1);
     busy.finish();
-    let before = busy.budget().used();
     // Each length prefix asks for more than follows, and together they are more than the budget.
     let unfinished = [0xff; 4096];
     let streams = (busy.budget().limit() / unfinished.len()) as u64 * 2;
@@ -1236,12 +1287,20 @@ fn unfinished_requests_are_held_to_the_window() {
         let id = (busy.asked + index) * 4;
         busy.client.send_stream(id, &unfinished, false).unwrap();
     }
-    for _ in 0..40 {
-        busy.exchange();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while close_of(&busy.client).is_none() && Instant::now() < deadline {
+        exchange_once(
+            &mut busy.client,
+            &mut busy.listener,
+            &busy.socket,
+            &busy.wait,
+        );
+        busy.listener.maintain(false, &mut VecDeque::new());
     }
-    assert!(
-        busy.budget().used() >= before + onetdns_quic::doq::MAX_STREAM_BYTES / 2,
-        "대조군이 무효입니다. 끝나지 않은 요청이 창의 절반도 오지 않았습니다"
+    assert_eq!(
+        close_of(&busy.client),
+        Some((onetdns_quic::doq::EXCESSIVE_LOAD, None)),
+        "끝나지 않는 요청이 예산을 채운 연결을 과부하로 닫지 않았습니다"
     );
 }
 

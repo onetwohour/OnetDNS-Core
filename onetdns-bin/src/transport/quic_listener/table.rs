@@ -106,11 +106,13 @@ impl<C: ServerConn> ConnEntry<C> {
     }
 
     /// The stream data the peer may have sent that the connection has not taken: a query as large
-    /// as `largest` allows on each of `open` streams. It is never less than the largest request a
-    /// stream may carry, since the room a request holds comes back only once it is whole.
-    pub(super) fn data_room(open: u64, largest: Largest) -> u64 {
+    /// as `largest` allows on each of `open` streams, and never less than the largest request a
+    /// stream may carry on top of the `unfinished` ones. The room a request holds comes back only
+    /// once it is whole, so requests that each sent part of themselves could otherwise fill the
+    /// window and none of them finish.
+    pub(super) fn data_room(open: u64, largest: Largest, unfinished: u64) -> u64 {
         open.saturating_mul(largest.query_bytes() as u64)
-            .max(C::REQUEST_BYTES as u64)
+            .max(unfinished.saturating_add(C::REQUEST_BYTES as u64))
     }
 
     /// Lets the peer have as many streams open and as much data not yet taken as the lease has
@@ -129,7 +131,8 @@ impl<C: ServerConn> ConnEntry<C> {
         let room = self.memory.room_with(Self::holds(conn));
         let open = Self::streams_room(room, self.largest);
         conn.allow_peer_streams(open);
-        conn.allow_peer_data(Self::data_room(open, self.largest));
+        let unfinished = conn.untaken_stream_bytes();
+        conn.allow_peer_data(Self::data_room(open, self.largest, unfinished));
         flush(&mut **conn, self.peer, socket, S::NAME, stage);
         if !self.memory.refresh(Self::holds(conn)) {
             observe::record_error(

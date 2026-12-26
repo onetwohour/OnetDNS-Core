@@ -316,6 +316,11 @@ impl H3Connection {
         self.conn.is_delivered()
     }
 
+    /// HTTP/3 reads stream data as it arrives, so this is only what arrived since its last read.
+    pub fn untaken_stream_bytes(&self) -> u64 {
+        self.conn.untaken_stream_bytes()
+    }
+
     pub fn set_now(&mut self, now_ms: u64) {
         self.conn.set_now(now_ms);
     }

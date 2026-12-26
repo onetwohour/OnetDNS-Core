@@ -290,6 +290,12 @@ impl Connection {
         }
     }
 
+    /// Stream data received that the caller has not taken. A stream taken whole keeps all its data
+    /// here until it ends.
+    pub fn untaken_stream_bytes(&self) -> u64 {
+        self.recv_buffered
+    }
+
     /// A server's caller holds what it takes until it answers, so only the caller knows when
     /// that room is free again.
     fn data_taken(&mut self) {

@@ -61,6 +61,8 @@ pub(crate) trait ServerConn {
     fn allow_peer_streams(&mut self, open: u64);
     /// See [`Connection::allow_peer_data`].
     fn allow_peer_data(&mut self, window: u64);
+    /// See [`Connection::untaken_stream_bytes`].
+    fn untaken_stream_bytes(&self) -> u64;
     /// For logging only.
     fn take_diagnostic(&mut self) -> Option<QuicDiagnostic>;
 }
@@ -100,6 +102,9 @@ impl ServerConn for Connection {
     }
     fn allow_peer_data(&mut self, window: u64) {
         Connection::allow_peer_data(self, window);
+    }
+    fn untaken_stream_bytes(&self) -> u64 {
+        Connection::untaken_stream_bytes(self)
     }
     fn take_diagnostic(&mut self) -> Option<QuicDiagnostic> {
         Connection::take_diagnostic(self)
@@ -141,6 +146,9 @@ impl ServerConn for H3Connection {
     }
     fn allow_peer_data(&mut self, window: u64) {
         self.conn_mut().allow_peer_data(window);
+    }
+    fn untaken_stream_bytes(&self) -> u64 {
+        H3Connection::untaken_stream_bytes(self)
     }
     fn take_diagnostic(&mut self) -> Option<QuicDiagnostic> {
         self.conn_mut().take_diagnostic()
@@ -721,7 +729,7 @@ impl<S: QuicService> Listener<S> {
         let mut transport = self.base_tp.clone();
         let open = ConnEntry::<S::Conn>::streams_room(memory.room(), Largest::default()).max(1);
         transport.initial_max_streams_bidi = open;
-        transport.initial_max_data = ConnEntry::<S::Conn>::data_room(open, Largest::default());
+        transport.initial_max_data = ConnEntry::<S::Conn>::data_room(open, Largest::default(), 0);
         transport.original_destination_connection_id = Some(original_dcid);
         transport.retry_source_connection_id = Some(key.to_vec());
         transport.stateless_reset_token = Some(self.reset_key.token(&key));
