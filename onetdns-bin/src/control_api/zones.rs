@@ -7,6 +7,7 @@ use crate::zones::{
     resolve_zone_name, zone_api_target, zone_record_json, zone_record_value,
     zone_records_without_closing_soa,
 };
+use onetdns_dnssec::sign::ZoneSigner;
 
 /// In origin order: the store keeps none, and the dashboard lists zones as given.
 fn zones_json(store: &onetdns_authority::ZoneStore) -> String {
@@ -237,50 +238,56 @@ impl ControlDeps {
         let name = onetdns_proto::Name::from_str(origin)
             .map_err(|_| format!("Invalid DNS zone name: {origin}"))?;
         let signers = self.zones.signers.load();
-        let Some((_, ctx)) = signers.iter().find(|(o, _)| o.eq_ignore_case(&name)) else {
-            return Ok(format!(
-                "{{\"origin\":{},\"signed\":false,\"dnskeys\":[],\"ds\":null}}",
-                onetdns_core::json::escape(&name.to_ascii_lower())
-            ));
-        };
-        let signer = &ctx.signer;
-        let mut keys: Vec<String> = Vec::new();
-        let zsk = signer.dnskey();
-        let has_ksk = signer.ksk_dnskey().is_some();
-        keys.push(format!(
-            "{{\"key_tag\":{},\"flags\":{},\"algorithm\":{},\"role\":\"{}\"}}",
-            zsk.key_tag(),
-            zsk.flags,
-            zsk.algorithm,
-            if has_ksk { "ZSK" } else { "CSK" }
-        ));
-        if let Some(ksk) = signer.ksk_dnskey() {
-            keys.push(format!(
-                "{{\"key_tag\":{},\"flags\":{},\"algorithm\":{},\"role\":\"KSK\"}}",
-                ksk.key_tag(),
-                ksk.flags,
-                ksk.algorithm
-            ));
-        }
-        let ds_json = match signer.ds() {
-            Some(ds) => {
-                format!(
-                    "{{\"key_tag\":{},\"algorithm\":{},\"digest_type\":{},\"digest\":\"{}\"}}",
-                    ds.key_tag,
-                    ds.algorithm,
-                    ds.digest_type,
-                    onetdns_core::to_hex(&ds.digest)
-                )
-            }
-            None => "null".to_string(),
-        };
-        Ok(format!(
-            "{{\"origin\":{},\"signed\":true,\"dnskeys\":[{}],\"ds\":{}}}",
-            onetdns_core::json::escape(&name.to_ascii_lower()),
-            keys.join(","),
-            ds_json
-        ))
+        let signer = signers
+            .iter()
+            .find(|(o, _)| o.eq_ignore_case(&name))
+            .map(|(_, ctx)| &*ctx.signer);
+        Ok(dnssec_json(&name, signer))
     }
+}
+
+/// Every DNSKEY the zone publishes, a key published ahead of a rollover with `signing` false, and
+/// the DS for the parent.
+fn dnssec_json(origin: &onetdns_proto::Name, signer: Option<&ZoneSigner>) -> String {
+    let origin = onetdns_core::json::escape(&origin.to_ascii_lower());
+    let Some(signer) = signer else {
+        return format!("{{\"origin\":{origin},\"signed\":false,\"dnskeys\":[],\"ds\":null}}");
+    };
+    let split = signer.is_split();
+    let signing = [Some(signer.dnskey()), signer.ksk_dnskey()];
+    let keys: Vec<String> = signer
+        .dnskeys()
+        .iter()
+        .map(|key| {
+            let role = match (key.is_sep(), split) {
+                (false, _) => "ZSK",
+                (true, true) => "KSK",
+                (true, false) => "CSK",
+            };
+            format!(
+                "{{\"key_tag\":{},\"flags\":{},\"algorithm\":{},\"role\":\"{role}\",\
+                 \"signing\":{}}}",
+                key.key_tag(),
+                key.flags,
+                key.algorithm,
+                signing.iter().flatten().any(|active| active == key),
+            )
+        })
+        .collect();
+    let ds = match signer.ds() {
+        Some(ds) => format!(
+            "{{\"key_tag\":{},\"algorithm\":{},\"digest_type\":{},\"digest\":\"{}\"}}",
+            ds.key_tag,
+            ds.algorithm,
+            ds.digest_type,
+            onetdns_core::to_hex(&ds.digest)
+        ),
+        None => "null".to_string(),
+    };
+    format!(
+        "{{\"origin\":{origin},\"signed\":true,\"dnskeys\":[{}],\"ds\":{ds}}}",
+        keys.join(",")
+    )
 }
 
 #[cfg(test)]
@@ -310,6 +317,44 @@ mod tests {
         assert!(
             positions.windows(2).all(|pair| pair[0] < pair[1]),
             "영역 목록이 이름순이 아닙니다: {listed}"
+        );
+    }
+
+    #[test]
+    fn the_dnssec_status_lists_a_key_published_for_a_rollover() {
+        let origin = onetdns_proto::Name::from_str("signed.test").unwrap();
+        let next = ZoneSigner::generate_split(origin.clone(), [32; 32], [33; 32]).dnskey();
+        let signer = ZoneSigner::generate_split(origin.clone(), [30; 32], [31; 32])
+            .with_published_keys(vec![next.clone()]);
+        let status = onetdns_core::json::parse(&dnssec_json(&origin, Some(&signer))).unwrap();
+        let keys: Vec<(u16, String, bool)> = status
+            .get("dnskeys")
+            .and_then(|keys| keys.as_array())
+            .unwrap()
+            .iter()
+            .map(|key| {
+                (
+                    u16::try_from(key.get("key_tag").and_then(|v| v.as_u64()).unwrap()).unwrap(),
+                    key.get("role")
+                        .and_then(|v| v.as_str())
+                        .unwrap()
+                        .to_string(),
+                    key.get("signing").and_then(|v| v.as_bool()).unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                (signer.dnskey().key_tag(), "ZSK".to_string(), true),
+                (
+                    signer.ksk_dnskey().unwrap().key_tag(),
+                    "KSK".to_string(),
+                    true
+                ),
+                (next.key_tag(), "ZSK".to_string(), false),
+            ],
+            "키를 바꾸려고 미리 게시한 DNSKEY 가 상태에서 빠졌습니다"
         );
     }
 }

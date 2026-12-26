@@ -1046,7 +1046,7 @@ Authoritative zones, their records, and their DNSSEC status.
 | GET | `/v1/zones/{origin}` | read-only | Authoritative zone with structured records |
 | PUT | `/v1/zones/{origin}` | admin | Create or replace an authoritative DNS zone (admin only; body is an RFC 1035 zone file) |
 | DELETE | `/v1/zones/{origin}` | admin | Delete an authoritative DNS zone (admin only) |
-| GET | `/v1/zones/{origin}/dnssec` | read-only | Zone DNSSEC status (signed, DNSKEYs, DS for the parent) |
+| GET | `/v1/zones/{origin}/dnssec` | read-only | Zone DNSSEC status (signed, every DNSKEY the zone publishes, DS for the parent); a key published ahead of a rollover has signing false |
 | POST | `/v1/zones/{origin}/records` | admin | Add a DNS record (admin only): saves, re-signs with DNSSEC, and sends NOTIFY |
 | DELETE | `/v1/zones/{origin}/records` | admin | Delete DNS records (admin only): with value, deletes only records whose value also matches |
 
@@ -1084,7 +1084,7 @@ Request body (`text/plain`): string.
 
 | Status | Response |
 |---|---|
-| 200 | `{signed,dnskeys:[{key_tag,flags,algorithm,role}],ds:{key_tag,algorithm,digest_type,digest}}` |
+| 200 | `{signed,dnskeys:[{key_tag,flags,algorithm,role,signing}],ds:{key_tag,algorithm,digest_type,digest}}` |
 
 #### `POST /v1/zones/{origin}/records`
 
