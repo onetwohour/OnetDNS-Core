@@ -130,7 +130,7 @@ fn an_answer_a_connection_and_an_ended_parser_wake_the_task_at_once() {
     let (answering, soa_server) = soa_test_server(1, Duration::from_millis(50), None);
     let (primary, axfr_server) = axfr_test_server(true, false);
     // Held at the serial the SOA server answers, so its check ends there.
-    let held = soa_zone("asked.test", 1, [86_400, 3_600, 604_800]);
+    let held = transferred(soa_zone("asked.test", 1, [86_400, 3_600, 604_800]));
     let mut refresh = refresh_for(
         vec![
             zone_entry("asked.test", answering),
@@ -195,11 +195,11 @@ fn a_stop_wakes_the_running_task_at_once() {
         primary_port: Some(address.port()),
         tsig_key: None,
     });
-    let zones = onetdns_authority::ZoneStore::from_iter([soa_zone(
+    let zones = onetdns_authority::ZoneStore::from_iter([transferred(soa_zone(
         "stopped.test",
         1,
         [86_400, 3_600, 604_800],
-    )]);
+    ))]);
     let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let task = spawn_secondary_refresh_with_timeout(
         &config,

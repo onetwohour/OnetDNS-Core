@@ -1,4 +1,5 @@
 mod catalog;
+mod elsewhere;
 mod restart;
 mod wake;
 
@@ -243,15 +244,7 @@ fn ixfr_notimp_asks_the_coordinator_for_a_full_transfer() {
 fn eight_stalled_secondaries_do_not_block_another_zone_refresh() {
     let (observed_tx, observed_rx) = std::sync::mpsc::channel();
     let (fast_addr, fast_server) = soa_test_server(1, Duration::ZERO, Some(observed_tx));
-    let zone = |origin: &str| {
-        onetdns_authority::parse_zone(
-            &format!(
-                "$ORIGIN {origin}.\n@ IN SOA ns admin 1 300 60 86400 60\n@ IN NS ns\nns IN A 192.0.2.1\n"
-            ),
-            origin,
-        )
-        .unwrap()
-    };
+    let zone = |origin: &str| transferred(soa_zone(origin, 1, [300, 60, 86_400]));
     let mut zones = Vec::new();
     let secondary = |origin: &str, address: std::net::SocketAddr| onetdns_config::SecondaryZone {
         origin: origin.to_string(),
@@ -309,11 +302,11 @@ fn eight_stalled_secondaries_do_not_block_another_zone_refresh() {
 fn the_running_task_checks_a_notified_zone_at_once() {
     let (observed_tx, observed_rx) = std::sync::mpsc::channel();
     let (address, server) = soa_test_server(2, Duration::ZERO, Some(observed_tx));
-    let zones = onetdns_authority::ZoneStore::from_iter([soa_zone(
+    let zones = onetdns_authority::ZoneStore::from_iter([transferred(soa_zone(
         "notified.test",
         1,
         [86_400, 3_600, 604_800],
-    )]);
+    ))]);
     let mut config = Config::default();
     config.secondary.push(onetdns_config::SecondaryZone {
         origin: "notified.test".to_string(),
@@ -550,13 +543,15 @@ fn secondary_nonblocking_xfr_preserves_multi_frame_tsig_chain() {
     .unwrap();
     let (address, server) = signed_secondary_xfr_primary(origin.to_string(), key.clone());
 
-    let zones = onetdns_authority::ZoneStore::from_iter([onetdns_authority::parse_zone(
-        &format!(
-            "$ORIGIN {origin}.\n@ 120 IN SOA ns admin 1 300 60 86400 60\n@ 120 IN NS ns\nns 120 IN A 192.0.2.1\n"
-        ),
-        origin,
-    )
-    .unwrap()]);
+    let zones = onetdns_authority::ZoneStore::from_iter([transferred(
+        onetdns_authority::parse_zone(
+            &format!(
+                "$ORIGIN {origin}.\n@ 120 IN SOA ns admin 1 300 60 86400 60\n@ 120 IN NS ns\nns 120 IN A 192.0.2.1\n"
+            ),
+            origin,
+        )
+        .unwrap(),
+    )]);
     let mut config = Config::default();
     config.secondary.push(onetdns_config::SecondaryZone {
         origin: origin.to_string(),
@@ -625,15 +620,7 @@ fn primaries_that_stall_after_the_first_frame_release_their_parser_slot() {
         let origin = format!("frame-stall-{index}.secondary.test");
         let (address, server) =
             stalls_after_first_frame_primary(origin.clone(), stalled_tx.clone());
-        zones.push(
-            onetdns_authority::parse_zone(
-                &format!(
-                    "$ORIGIN {origin}.\n@ IN SOA ns admin 1 300 60 86400 60\n@ IN NS ns\nns IN A 192.0.2.1\n"
-                ),
-                &origin,
-            )
-            .unwrap(),
-        );
+        zones.push(transferred(soa_zone(&origin, 1, [300, 60, 86_400])));
         config.secondary.push(onetdns_config::SecondaryZone {
             origin: origin.clone(),
             file: None,
@@ -654,15 +641,7 @@ fn primaries_that_stall_after_the_first_frame_release_their_parser_slot() {
         observed_tx,
         Some(gate_rx),
     );
-    zones.push(
-        onetdns_authority::parse_zone(
-            &format!(
-                "$ORIGIN {fast_origin}.\n@ IN SOA ns admin 1 300 60 86400 60\n@ IN NS ns\nns IN A 192.0.2.1\n"
-            ),
-            fast_origin,
-        )
-        .unwrap(),
-    );
+    zones.push(transferred(soa_zone(fast_origin, 1, [300, 60, 86_400])));
     config.secondary.push(onetdns_config::SecondaryZone {
         origin: fast_origin.to_string(),
         file: None,
@@ -728,13 +707,11 @@ fn secondary_recovers_from_an_ixfr_only_notimp_primary() {
     let (seen_tx, seen_rx) = std::sync::mpsc::channel();
     let (address, server) = ixfr_notimp_primary(origin.to_string(), seen_tx);
 
-    let zones = onetdns_authority::ZoneStore::from_iter([onetdns_authority::parse_zone(
-        &format!(
-            "$ORIGIN {origin}.\n@ IN SOA ns admin 1 300 60 86400 60\n@ IN NS ns\nns IN A 192.0.2.1\n"
-        ),
+    let zones = onetdns_authority::ZoneStore::from_iter([transferred(soa_zone(
         origin,
-    )
-    .unwrap()]);
+        1,
+        [300, 60, 86_400],
+    ))]);
     let mut config = Config::default();
     config.secondary.push(onetdns_config::SecondaryZone {
         origin: origin.to_string(),
@@ -793,15 +770,7 @@ fn secondary_recovers_from_an_ixfr_only_notimp_primary() {
 
 #[test]
 fn eight_tcp_stalled_secondaries_do_not_consume_xfr_workers() {
-    let zone = |origin: &str| {
-        onetdns_authority::parse_zone(
-            &format!(
-                "$ORIGIN {origin}.\n@ IN SOA ns admin 1 300 60 86400 60\n@ IN NS ns\nns IN A 192.0.2.1\n"
-            ),
-            origin,
-        )
-        .unwrap()
-    };
+    let zone = |origin: &str| transferred(soa_zone(origin, 1, [300, 60, 86_400]));
     let secondary = |origin: &str, address: std::net::SocketAddr| onetdns_config::SecondaryZone {
         origin: origin.to_string(),
         file: None,
@@ -1022,6 +991,11 @@ fn soa_zone(origin: &str, serial: u32, [refresh, retry, expire]: [u32; 3]) -> Zo
     .unwrap()
 }
 
+/// `zone` as a configured secondary's transfers leave it in the store.
+fn transferred(zone: Zone) -> Zone {
+    zone.with_source_name(Arc::from(crate::zones::secondary::SECONDARY_SOURCE))
+}
+
 #[test]
 /// Counting only the zones due would hold a large catalog's primary to one query at a time, and
 /// counting the zones of other primaries would burst queries at a primary that serves few.
@@ -1040,7 +1014,7 @@ fn the_window_to_a_primary_counts_the_zones_it_serves() {
     for (address, label) in [(busy_address, "busy"), (quiet_address, "quiet")] {
         for index in 0..3 {
             let origin = format!("{label}{index}.test");
-            zones.push(soa_zone(&origin, 1, [300, 60, 600]));
+            zones.push(transferred(soa_zone(&origin, 1, [300, 60, 600])));
             entries.push(zone_entry(&origin, address));
         }
     }
@@ -1085,8 +1059,8 @@ fn the_window_to_a_primary_counts_the_zones_it_serves() {
 #[test]
 fn a_zone_not_held_yet_is_asked_first() {
     let (_listener, _udp, primary) = tcp_udp_test_listeners();
-    let zones =
-        onetdns_authority::ZoneStore::from_iter([soa_zone("held.test", 7, [900, 120, 604_800])]);
+    let held = transferred(soa_zone("held.test", 7, [900, 120, 604_800]));
+    let zones = onetdns_authority::ZoneStore::from_iter([held]);
     let mut refresh = refresh_for(
         vec![
             zone_entry("held.test", primary),
@@ -1180,7 +1154,7 @@ fn a_transfer_overtaken_by_a_newer_zone_is_not_parsed() {
     receive(&mut refresh, 1);
     server.join().unwrap();
 
-    let newer = soa_zone("raced.test", 5, [300, 60, 86_400]);
+    let newer = transferred(soa_zone("raced.test", 5, [300, 60, 86_400]));
     swap_zone(&refresh.store, &mut refresh.journal.lock_recover(), newer);
     refresh.start_parsers();
     assert!(
@@ -1199,8 +1173,11 @@ fn a_transfer_overtaken_by_a_newer_zone_is_not_parsed() {
 /// next NOTIFY at once, since the primary may have changed again.
 fn a_check_that_takes_a_newer_zone_leaves_no_notify_wait() {
     let primary = PRIMARY.parse().unwrap();
-    let zones =
-        onetdns_authority::ZoneStore::from_iter([soa_zone("moving.test", 1, [300, 60, 86_400])]);
+    let zones = onetdns_authority::ZoneStore::from_iter([transferred(soa_zone(
+        "moving.test",
+        1,
+        [300, 60, 86_400],
+    ))]);
     let mut refresh = refresh_for(
         vec![
             zone_entry("moving.test", primary),
@@ -1230,13 +1207,11 @@ fn a_check_that_takes_a_newer_zone_leaves_no_notify_wait() {
 #[test]
 fn a_held_zone_expires_on_time_even_while_its_check_is_out() {
     let (primary, server) = soa_test_server(1, Duration::ZERO, None);
-    // What the configured secondaries transferred, as their transfers name it.
-    let held = |zone: Zone| zone.with_source_name(Arc::from("secondary"));
     let zones = onetdns_authority::ZoneStore::from_iter([
-        held(soa_zone("cached.test", 1, [300, 60, 600])),
-        held(soa_zone("expiring.test", 1, [300, 60, 600])),
+        transferred(soa_zone("cached.test", 1, [300, 60, 600])),
+        transferred(soa_zone("expiring.test", 1, [300, 60, 600])),
         soa_zone("exported.test", 1, [300, 60, 600]),
-        held(soa_zone("short.test", 1, [300, 60, 100])),
+        transferred(soa_zone("short.test", 1, [300, 60, 100])),
     ]);
     let before = uptime().as_secs();
     let mut refresh = refresh_for(
@@ -1319,8 +1294,11 @@ fn a_restored_zone_counts_its_saved_age_toward_expiry() {
     mark_secondary_refresh(&path, unix_now() - 100).unwrap();
     let mut entry = zone_entry("restored.test", PRIMARY.parse().unwrap());
     entry.file = Some(path.clone());
-    let zones =
-        onetdns_authority::ZoneStore::from_iter([soa_zone("restored.test", 1, [300, 60, 600])]);
+    let zones = onetdns_authority::ZoneStore::from_iter([transferred(soa_zone(
+        "restored.test",
+        1,
+        [300, 60, 600],
+    ))]);
     let before = uptime().as_secs();
     let mut refresh = refresh_for(vec![entry], zones, Duration::from_secs(1));
     let after = uptime().as_secs();
@@ -1354,8 +1332,11 @@ fn a_moved_wall_clock_writes_the_saved_refresh_times_again_once() {
     mark_secondary_refresh(&path, unix_now() - 100).unwrap();
     let mut entry = zone_entry("moved.test", PRIMARY.parse().unwrap());
     entry.file = Some(path.clone());
-    let zones =
-        onetdns_authority::ZoneStore::from_iter([soa_zone("moved.test", 1, [300, 60, 600])]);
+    let zones = onetdns_authority::ZoneStore::from_iter([transferred(soa_zone(
+        "moved.test",
+        1,
+        [300, 60, 600],
+    ))]);
     let mut refresh = refresh_for(vec![entry], zones, Duration::from_secs(1));
     // What the file holds after the task reads `clocks`, when it held 7 before.
     let mut written = |clocks: Clocks| {

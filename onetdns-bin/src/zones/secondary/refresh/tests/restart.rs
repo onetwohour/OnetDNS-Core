@@ -174,6 +174,16 @@ fn a_new_task_keeps_the_times_of_the_zones_it_tracks_in_the_same_role() {
         .schedule
         .timers(&zone_entry("member.test", primary), now)
         .unwrap();
+    let source = zones
+        .store
+        .load()
+        .zone_exact(&zone_name("member.test"))
+        .and_then(|zone| zone.source_name().map(str::to_string));
+    assert_eq!(
+        source.as_deref(),
+        Some(crate::zones::secondary::SECONDARY_SOURCE),
+        "구성원이던 영역을 이제 그 이름을 설정한 secondary 의 것으로 두어야 합니다"
+    );
     assert!(
         due <= now && expires.is_some_and(|at| at >= before + 86_400),
         "역할이 바뀐 영역은 받아 둔 영역의 SOA 로 시각을 새로 잡아야 합니다"

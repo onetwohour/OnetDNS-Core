@@ -2,7 +2,7 @@
 
 mod schedule;
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
@@ -64,6 +64,9 @@ enum SecondaryXferOutcome {
     NeedsFullTransfer {
         remote_serial: u32,
     },
+
+    /// Another source serves the zone's name ([`served_elsewhere`]), so nothing was asked.
+    ServedElsewhere,
 }
 
 struct ActiveSecondaryXfer {
@@ -88,9 +91,7 @@ fn held_expire(store: &ZoneStore, entry: &XferEntry) -> Option<u64> {
     if entry.is_catalog() {
         return None;
     }
-    store
-        .zone_exact(&entry.name)
-        .map(|zone| served_for(zone.soa()))
+    held(store, entry).map(|zone| served_for(zone.soa()))
 }
 
 /// The zone `entry` holds: the one at its name that its transfers gave. Another source can serve
@@ -99,6 +100,12 @@ fn held<'s>(store: &'s ZoneStore, entry: &XferEntry) -> Option<&'s Zone> {
     store
         .zone_exact(&entry.name)
         .filter(|zone| zone.source_name() == Some(&*entry.source))
+}
+
+/// Whether another source serves the name of `entry`, a zone it must neither take for the entry's
+/// own nor replace.
+fn served_elsewhere(store: &ZoneStore, entry: &XferEntry) -> bool {
+    !entry.is_catalog() && store.zone_exact(&entry.name).is_some() && held(store, entry).is_none()
 }
 
 /// Whether `zone` may replace what the member `entry` holds: a catalog's members stay within
@@ -182,21 +189,23 @@ fn save_refresh_state(entry: &XferEntry, wall: u64) {
 
 /// Builds the schedule for `entries` and adopts the transferred zones in `held` they own: a
 /// configured secondary's zone, and a member of a configured catalog. Also returns the transferred
-/// zones to stop serving: the rest, and the adopted ones `recheck` rejects. A zone `last` tracked
-/// in the same role keeps its times.
+/// zones to stop serving (the rest, and the adopted ones `recheck` rejects), and the adopted zones
+/// to serve again under the source of their new owner. A zone `last` tracked in the same role keeps
+/// its times.
 fn adopt(
     entries: Vec<XferEntry>,
     held: &ZoneStore,
     last: &Schedule,
     recheck: Option<ZonemdPolicy>,
-) -> (Schedule, Vec<Name>) {
+) -> (Schedule, Vec<Name>, Vec<Zone>) {
     let mut members = Vec::new();
     let mut dropped = Vec::new();
+    let mut moved = Vec::new();
+    // How long each adopted zone is served after a good check.
+    let mut adopted = HashMap::new();
     {
-        let roles: HashMap<&Name, &XferRole> = entries
-            .iter()
-            .map(|entry| (&entry.name, &entry.role))
-            .collect();
+        let configured: HashMap<&Name, &XferEntry> =
+            entries.iter().map(|entry| (&entry.name, entry)).collect();
         let catalogs: HashMap<&str, &XferEntry> = entries
             .iter()
             .filter(|entry| entry.is_catalog())
@@ -204,26 +213,33 @@ fn adopt(
             .collect();
         for zone in held.zones().filter(|zone| is_transferred(zone)) {
             let origin = zone.origin().to_ascii_lower_name().into_owned();
-            let owned = match roles.get(&origin) {
+            let owner = match configured.get(&origin) {
                 // A catalog is followed, not served.
-                Some(role) => matches!(role, XferRole::Zone),
-                None => match zone.source_name().and_then(|source| catalogs.get(source)) {
-                    Some(catalog) => {
+                Some(entry) => (!entry.is_catalog()).then_some(&entry.source),
+                None => zone
+                    .source_name()
+                    .and_then(|source| catalogs.get(source))
+                    .map(|catalog| {
                         members.push(catalog.member(origin.clone()));
-                        true
-                    }
-                    None => false,
-                },
+                        &catalog.source
+                    }),
             };
             // A zone a changed policy rejects keeps its entry and is transferred again.
-            if !owned || recheck.is_some_and(|policy| !zonemd_ok(zone, policy)) {
+            let Some(owner) =
+                owner.filter(|_| recheck.is_none_or(|policy| zonemd_ok(zone, policy)))
+            else {
                 dropped.push(origin);
+                continue;
+            };
+            // A member that became a secondary of its own is that secondary's now.
+            if zone.source_name() != Some(&**owner) {
+                moved.push(zone.clone().with_source_name(owner.clone()));
             }
+            adopted.insert(origin, served_for(zone.soa()));
         }
     }
     let now = uptime().as_secs();
     let wall = unix_now();
-    let gone: HashSet<&Name> = dropped.iter().collect();
     let mut schedule = Schedule::default();
     for entry in entries.into_iter().chain(members) {
         let kept = last.timers(&entry, now);
@@ -233,22 +249,20 @@ fn adopt(
             let at = entry.file.as_deref().and_then(secondary_last_refresh)?;
             Some(now as i64 - wall.saturating_sub(at) as i64)
         });
-        let expires = held_expire(held, &entry)
-            .filter(|_| !gone.contains(&entry.name))
-            .map(|expire| match kept {
-                Some((_, Some(at), _)) => at,
-                _ => {
-                    let age = refreshed.map_or(0, |at| (now as i64 - at).max(0) as u64);
-                    now.saturating_add(expire.saturating_sub(age))
-                }
-            });
+        let expires = adopted.get(&entry.name).map(|&expire| match kept {
+            Some((_, Some(at), _)) => at,
+            _ => {
+                let age = refreshed.map_or(0, |at| (now as i64 - at).max(0) as u64);
+                now.saturating_add(expire.saturating_sub(age))
+            }
+        });
         // A zone not held is wanted at once, and so is a catalog, whose member list is not kept.
         let due = kept
             .filter(|_| expires.is_some())
             .map_or(now, |(due, ..)| due);
         schedule.add(Arc::new(entry), due, expires).refreshed = refreshed;
     }
-    (schedule, dropped)
+    (schedule, dropped, moved)
 }
 
 /// Asks the serial first and transfers only when it is newer. Connect through the closing SOA runs
@@ -298,10 +312,15 @@ impl Refresh {
         let last = last.map(|(schedule, ..)| schedule).unwrap_or_default();
         let schedule = {
             let mut journals = zones.journal.lock_recover();
-            let (schedule, dropped) = adopt(entries, &zones.store.load(), &last, recheck);
+            let (schedule, dropped, moved) = adopt(entries, &zones.store.load(), &last, recheck);
             if let Some(first) = dropped.first() {
                 onetdns_core::info!(event = "authority.transferred_zones_dropped", origin = %first.to_ascii_lower(), count = dropped.len(), "Stopped serving transferred DNS zones the configuration no longer keeps");
                 remove_zones(&zones.store, &mut journals, &dropped);
+            }
+            if !moved.is_empty() {
+                zones
+                    .store
+                    .update(|current| current.with_changes(&[], moved));
             }
             schedule
         };
@@ -399,7 +418,7 @@ impl Refresh {
                 applied.and_then(|catalog| catalog.catalog_soa.as_deref()),
             )
         } else {
-            let held = store.zone_exact(&job.entry.name);
+            let held = held(store, &job.entry);
             (held, held.map(Zone::soa))
         };
         job.current_serial = soa.map(|soa| soa.serial);
@@ -481,12 +500,22 @@ impl Refresh {
         }
     }
 
-    /// Hands every due zone to the prober, which asks it once its primary has room.
+    /// Hands every due zone to the prober, which asks it once its primary has room. A zone whose
+    /// name another source serves is not asked.
     fn start_due_probes(&mut self, now: u64) {
         let store = self.store.load();
+        let mut elsewhere = Vec::new();
         while let Some(mut job) = self.schedule.pop_due(now) {
+            if served_elsewhere(&store, &job.entry) {
+                elsewhere.push(job);
+                continue;
+            }
             self.sync(&mut job, &store);
             self.prober.start(job);
+        }
+        drop(store);
+        for job in elsewhere {
+            self.complete(job, Ok(SecondaryXferOutcome::ServedElsewhere));
         }
     }
 
@@ -663,6 +692,10 @@ impl Refresh {
                 onetdns_core::warn!(event = "authority.secondary_axfr_refused", origin = %job.entry.name.to_ascii_lower(), primary = %job.entry.primary, "AXFR retry was also refused with NOTIMP; retrying next refresh");
                 Checked::Failed
             }
+            Ok(SecondaryXferOutcome::ServedElsewhere) => {
+                onetdns_core::warn!(event = "authority.secondary_served_elsewhere", origin = %job.entry.name.to_ascii_lower(), "Another source serves this secondary zone's name, so it is not transferred; checking again next refresh");
+                Checked::Failed
+            }
             Err(error) => {
                 let event = if job.entry.is_catalog() {
                     "authority.catalog_axfr_failed"
@@ -687,7 +720,7 @@ impl Refresh {
     }
 
     /// Saves the zone to its cache file, if it has one, then serves it. False when it could not be
-    /// saved; the old data stays.
+    /// saved, or when another source serves its name; the old data stays.
     fn install(&self, job: &SecondaryRefreshJob, zone: Zone, kind: SecondaryXferKind) -> bool {
         let entry = &job.entry;
         let serial = zone.soa().serial;
@@ -697,11 +730,26 @@ impl Refresh {
                 return false;
             }
         }
-        if let Some(path) = &entry.file {
-            if let Err(error) = save_secondary_cache(path, &zone) {
-                onetdns_core::warn!(event = "authority.secondary_cache_save_failed", origin = %entry.name.to_ascii_lower(), path = %path.display(), %error, "Could not save the secondary zone cache; not applying the new data");
+        let zone = zone.with_source_name(entry.source.clone());
+        let origin = zone.origin().clone();
+        {
+            // Under the lock every store change takes, so a zone another source put at the name
+            // since the check began keeps both the name and the cache file from this transfer.
+            let mut journals = self.journal.lock_recover();
+            if served_elsewhere(&self.store.load(), entry) {
+                drop(journals);
+                onetdns_core::warn!(event = "authority.secondary_served_elsewhere", origin = %entry.name.to_ascii_lower(), serial, "Another source serves this secondary zone's name, so the transfer is not applied; checking again next refresh");
                 return false;
             }
+            if let Some(path) = &entry.file {
+                if let Err(error) = save_secondary_cache(path, &zone) {
+                    drop(journals);
+                    onetdns_core::warn!(event = "authority.secondary_cache_save_failed", origin = %entry.name.to_ascii_lower(), path = %path.display(), %error, "Could not save the secondary zone cache; not applying the new data");
+                    return false;
+                }
+            }
+            journals.remove(&origin.canonical_key());
+            swap_zone(&self.store, &mut journals, zone);
         }
         match kind {
             SecondaryXferKind::Axfr => {
@@ -713,13 +761,6 @@ impl Refresh {
             SecondaryXferKind::IxfrFull => {
                 onetdns_core::info!(event = "authority.secondary_ixfr_fallback_axfr", origin = %entry.name.to_ascii_lower(), serial, "IXFR response was a full transfer; handled it as AXFR")
             }
-        }
-        let zone = zone.with_source_name(entry.source.clone());
-        let origin = zone.origin().clone();
-        {
-            let mut journals = self.journal.lock_recover();
-            journals.remove(&origin.canonical_key());
-            swap_zone(&self.store, &mut journals, zone);
         }
         self.notify.enqueue(&origin, serial);
         true
