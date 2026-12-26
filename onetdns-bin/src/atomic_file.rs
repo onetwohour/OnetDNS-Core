@@ -107,6 +107,47 @@ pub(crate) fn commit_cert_key(
     Ok(backup)
 }
 
+/// Changes the files of `changes` together: `change` runs on each in turn, and when one fails, the
+/// files changed before it are put back as they were. Returns what each change returned.
+pub(crate) fn change_together<C, T>(
+    changes: &[C],
+    path: impl Fn(&C) -> &std::path::Path,
+    mut change: impl FnMut(&C) -> Result<T, String>,
+) -> Result<Vec<T>, String> {
+    let mut changed = Vec::with_capacity(changes.len());
+    let mut done = Vec::with_capacity(changes.len());
+    for item in changes {
+        let path = path(item);
+        let backup = FileBackup::capture(path, false)
+            .map_err(|e| format!("Could not read the file ({}): {e}", path.display()));
+        match backup.and_then(|backup| Ok((backup, change(item)?))) {
+            Ok((backup, value)) => {
+                changed.push((path, backup));
+                done.push(value);
+            }
+            Err(error) => {
+                let failed: Vec<String> = changed
+                    .iter()
+                    .rev()
+                    .filter_map(|(path, backup)| {
+                        let restored = backup.restore(path);
+                        restored.err().map(|e| format!("{}: {e}", path.display()))
+                    })
+                    .collect();
+                return Err(if failed.is_empty() {
+                    error
+                } else {
+                    format!(
+                        "{error}; putting back the files changed before it also failed: {}",
+                        failed.join("; ")
+                    )
+                });
+            }
+        }
+    }
+    Ok(done)
+}
+
 /// Appends a failed rollback to a response message.
 pub(crate) fn with_rollback_result(
     primary: String,
@@ -116,5 +157,39 @@ pub(crate) fn with_rollback_result(
     match result {
         Ok(()) => primary,
         Err(rollback_error) => format!("{primary}; reverting to the previous configuration also failed: {operation}: {rollback_error}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use onetdns_core::test_scratch::ScratchDir;
+    use std::path::PathBuf;
+
+    #[test]
+    /// A change that fails puts back the files changed before it, one created among them included,
+    /// and leaves the file it failed on as it was.
+    fn files_changed_together_are_put_back_when_a_later_one_fails() {
+        let dir = ScratchDir::new();
+        let files = ["kept", "created", "failed"].map(|name| dir.join(name));
+        std::fs::write(&files[0], "before").unwrap();
+        std::fs::write(&files[2], "before").unwrap();
+        let result = change_together(&files, PathBuf::as_path, |path| {
+            if *path == files[2] {
+                return Err("시험용 실패".to_string());
+            }
+            atomic_write(path, b"after").map_err(|e| e.to_string())
+        });
+        assert_eq!(result.unwrap_err(), "시험용 실패");
+        assert_eq!(
+            std::fs::read_to_string(&files[0]).unwrap(),
+            "before",
+            "뒤 파일이 실패했는데 앞서 바꾼 파일을 되돌리지 않았습니다"
+        );
+        assert!(
+            !files[1].exists(),
+            "없던 파일을 만든 변경은 그 파일을 지워 되돌려야 합니다"
+        );
+        assert_eq!(std::fs::read_to_string(&files[2]).unwrap(), "before");
     }
 }

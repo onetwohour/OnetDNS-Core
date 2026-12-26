@@ -5,12 +5,16 @@ use onetdns_authority::source::SourceDigest;
 use onetdns_config::Config;
 
 use super::catalog::{catalog_zone, log_published, served_catalog, CatalogSerials};
-use super::edit::{bump_soa_serial_if_needed, persist_zone, zone_records_without_closing_soa};
+use super::edit::{
+    bump_soa_serial_if_needed, ensure_zone_file_unchanged, persist_zone,
+    zone_records_without_closing_soa,
+};
 use super::secondary::{is_transferred, load_secondary_cache};
 use super::signing::{ds_record_text, ZoneSigningCtx};
 use super::sources::{zone_source_specs, ZoneSourceSpec};
 use super::tsig::TsigKeys;
 use super::zonemd::{zonemd_ok, ZonemdPolicy};
+use crate::atomic_file::change_together;
 
 /// A store built from the config, served only through [`ZoneBuild::into_served`].
 pub(crate) struct ZoneBuild {
@@ -27,33 +31,33 @@ pub(crate) struct ZoneBuild {
 impl ZoneBuild {
     /// Saves the zones signed under a serial their files lack and the zones whose signing was
     /// removed, so a restart does not go back to the old ones, then gives the store to serve with
-    /// the sources it read. Runs under the zone change lock; a failed save gives no store.
+    /// the sources it read. Runs under the zone change lock. A failed save gives no store and
+    /// leaves the files as they were: the files saved before the one that failed are put back.
     pub(crate) fn into_served(
         self,
     ) -> Result<(onetdns_authority::ZoneStore, Vec<ZoneSourceSpec>), String> {
-        let unsaved = self
+        let unsaved: Vec<(&onetdns_authority::Zone, &std::path::Path, bool)> = self
             .resigned
             .iter()
             .map(|zone| (zone, true))
-            .chain(self.unsigned.iter().map(|zone| (zone, false)));
-        let mut saved = Vec::with_capacity(self.resigned.len() + self.unsigned.len());
-        for ((origin, path), signed) in unsaved {
-            if let Some(zone) = self.store.zone_exact(origin) {
-                let zone =
-                    persist_zone(path, Some(zone), zone.clone(), signed).map_err(|error| {
-                        format!(
-                            "Could not save DNS zone '{}' {}: {error}",
-                            origin.to_ascii_lower(),
-                            if signed {
-                                "signed again"
-                            } else {
-                                "without its DNSSEC records"
-                            }
-                        )
-                    })?;
-                saved.push(zone);
-            }
+            .chain(self.unsigned.iter().map(|zone| (zone, false)))
+            .filter_map(|((origin, path), signed)| {
+                Some((self.store.zone_exact(origin)?, path.as_path(), signed))
+            })
+            .collect();
+        // Checked first, so a file edited outside stops the save before any file changes.
+        for &(zone, path, signed) in &unsaved {
+            ensure_zone_file_unchanged(path, Some(zone))
+                .map_err(|error| not_saved(zone, signed, &error))?;
         }
+        let saved = change_together(
+            &unsaved,
+            |&(_, path, _)| path,
+            |&(zone, path, signed)| {
+                persist_zone(path, Some(zone), zone.clone(), signed)
+                    .map_err(|error| not_saved(zone, signed, &error))
+            },
+        )?;
         let store = if saved.is_empty() {
             self.store
         } else {
@@ -61,6 +65,18 @@ impl ZoneBuild {
         };
         Ok((store, self.sources))
     }
+}
+
+fn not_saved(zone: &onetdns_authority::Zone, signed: bool, error: &str) -> String {
+    format!(
+        "Could not save DNS zone '{}' {}: {error}",
+        zone.origin().to_ascii_lower(),
+        if signed {
+            "signed again"
+        } else {
+            "without its DNSSEC records"
+        }
+    )
 }
 
 /// What the server serves while a new store is built: the store, and the keys that signed its
@@ -851,6 +867,60 @@ mod tests {
         std::fs::write(&file, &edited).unwrap();
         assert!(rolled.into_served().is_err());
         assert_eq!(std::fs::read_to_string(&file).unwrap(), edited);
+    }
+
+    #[test]
+    /// The store that is not served is the one the earlier files would match.
+    fn zones_signed_again_are_saved_all_or_none() {
+        let dir = ScratchDir::new();
+        let origins = ["first.test", "second.test"];
+        let files = origins.map(|origin| dir.join(format!("{origin}.zone")));
+        for (origin, file) in origins.iter().zip(&files) {
+            std::fs::write(file, tiny_zone_text(origin, 1)).unwrap();
+        }
+        let config = Config {
+            zones: origins
+                .iter()
+                .zip(&files)
+                .map(|(origin, file)| signed_zone(origin, file))
+                .collect(),
+            ..Config::default()
+        };
+        let both = |seed| -> Vec<_> {
+            origins
+                .iter()
+                .flat_map(|origin| keys(origin, seed))
+                .collect()
+        };
+        let (before, after) = (both(1), both(2));
+        let build = |signers, served| {
+            build_zone_store(
+                &config,
+                &Default::default(),
+                signers,
+                served,
+                &CatalogSerials::beside(None),
+            )
+            .unwrap()
+        };
+        let first = build(&before, None);
+        let rolled = build(
+            &after,
+            Some(Served {
+                store: &first.store,
+                signers: &before,
+            }),
+        );
+        assert_eq!(rolled.resigned.len(), 2);
+        let edited = tiny_zone_text("second.test", 3);
+        std::fs::write(&files[1], &edited).unwrap();
+        assert!(rolled.into_served().is_err());
+        assert_eq!(
+            std::fs::read_to_string(&files[0]).unwrap(),
+            tiny_zone_text("first.test", 1),
+            "뒤 영역을 저장하지 못했는데 앞 영역의 파일이 바뀌었습니다"
+        );
+        assert_eq!(std::fs::read_to_string(&files[1]).unwrap(), edited);
     }
 
     /// The records of `text`, signed `seconds_ago` with the key in `signers`.
