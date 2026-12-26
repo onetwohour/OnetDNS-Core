@@ -265,6 +265,59 @@ fn ddns_refuses_to_overwrite_an_externally_edited_zone_file() {
     assert_eq!(store.load().zones().next().unwrap().soa().serial, 3);
 }
 
+#[test]
+/// A config apply moves the zone to a copy of its file while an update waits for the journal lock.
+/// The copy matches the old file, so only the settings read under the lock send the update to it.
+fn ddns_waiting_out_a_config_apply_saves_to_the_file_the_new_config_names() {
+    let text = "$ORIGIN moved.test.\n$TTL 300\n@ IN SOA ns admin 1 300 60 86400 60\n@ IN NS ns\nns IN A 10.0.0.1\n";
+    let (store, srv, old) = ddns_server(text, "moved.test");
+    let copy_dir = ScratchDir::new();
+    let copy = copy_dir.join("moved.test.zone");
+    std::fs::write(&copy, text).unwrap();
+    let srv = Arc::new(srv);
+
+    let held = srv.journal.lock().unwrap();
+    let update = {
+        let srv = srv.clone();
+        std::thread::spawn(move || {
+            let added = ApRecord::new(
+                ApName::from_str("added.moved.test").unwrap(),
+                120,
+                ApRData::A(Ipv4Addr::new(10, 0, 0, 9)),
+            );
+            let tcp = RequestCtx {
+                src: "127.0.0.1:5555".parse().unwrap(),
+                transport: RtTransport::Do53Tcp,
+                raw: None,
+                auth_identity: None,
+            };
+            srv.handle(&ddns_update_to("moved.test", vec![added]), &tcp)
+                .map(|answer| answer.header.rcode)
+        })
+    };
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    // What the apply does under the lock: the new settings, then the zone read from the copy.
+    let mut moved = (*srv.authority.load()).clone();
+    moved.update_targets = [(old.target.0.canonical_key(), copy.clone())]
+        .into_iter()
+        .collect();
+    srv.replace_authority(moved);
+    store.store(Arc::new(onetdns_authority::ZoneStore::from_iter([
+        onetdns_authority::source::load_zone_file(&copy, "moved.test").unwrap(),
+    ])));
+    drop(held);
+
+    assert_eq!(update.join().unwrap(), Some(ResponseCode::NoError.0));
+    assert_eq!(
+        std::fs::read_to_string(&old.target.1).unwrap(),
+        text,
+        "새 설정이 더는 가리키지 않는 옛 영역 파일에 갱신을 저장했습니다"
+    );
+    assert!(std::fs::read_to_string(&copy)
+        .unwrap()
+        .contains("added.moved.test"));
+}
+
 /// Deletes the file on drop.
 struct UpdateZoneFile {
     dir: ScratchDir,

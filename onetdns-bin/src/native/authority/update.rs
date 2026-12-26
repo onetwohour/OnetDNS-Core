@@ -155,18 +155,27 @@ impl NativeServer {
         ctx: &RequestCtx,
         client: &FilterClient,
     ) -> Option<Message> {
-        let authority = self.authority.load();
         let reply = |rcode: u16| Some(update_response(request, rcode, None));
+        let refused = || {
+            self.rec(client, Action::Refused, None, None);
+            reply(ResponseCode::Refused.0)
+        };
 
         // RFC 2136 treats only the zone count and ZTYPE as format errors. A wrong ZCLASS names a
         // zone this server does not hold, which gets NOTAUTH below.
         if request.questions.len() != 1 || request.questions[0].qtype != ApRt::SOA {
             return reply(ResponseCode::FormErr.0);
         }
-
+        // Senders outside the list are refused before the journal lock too, so they cannot hold it.
+        if !self.authority.load().update_allow.contains(&ctx.src.ip()) {
+            return refused();
+        }
+        // A config apply swaps these settings and the zones together under this lock, so the zone,
+        // its file and its signer below all come from the config that serves the zone.
+        let mut journals = self.journal.lock_recover();
+        let authority = self.authority.load();
         if !authority.update_allow.contains(&ctx.src.ip()) {
-            self.rec(client, Action::Refused, None, None);
-            return reply(ResponseCode::Refused.0);
+            return refused();
         }
 
         let tsig_ctx = match self.check_tsig(request, ctx.raw, authority.update_tsig_required, true)
@@ -195,7 +204,6 @@ impl NativeServer {
             return reply(9);
         };
 
-        let mut journals = self.journal.lock_recover();
         let store = store_swap.load();
         let Some(zone) = store.zone_exact(&zq.name) else {
             return reply(9);
