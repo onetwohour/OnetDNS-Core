@@ -174,7 +174,12 @@ fn catalog_configures_and_removes_only_its_own_members() {
         "이미 있는 영역과 이름이 겹치는 구성원은 무시합니다(RFC 9432)"
     );
     for origin in ["own.test", "shared.test"] {
-        swap_zone(&store, &mut refresh.journal.lock_recover(), zone(origin));
+        let source = refresh.schedule.zones[&zone_name(origin)]
+            .entry
+            .source
+            .clone();
+        let transferred = zone(origin).with_source_name(source);
+        swap_zone(&store, &mut refresh.journal.lock_recover(), transferred);
     }
     let before = origins(&refresh);
     let own = take(&mut refresh, "own.test");
@@ -263,5 +268,49 @@ fn a_catalogs_members_share_one_budget() {
     assert!(
         !fits("c.test", &configured, members + configured.footprint() - 1),
         "같은 이름이라도 다른 원본의 영역은 구성원이 쥔 몫이 아닙니다"
+    );
+}
+
+#[test]
+/// A zone directory can start serving a name a member held. The member's entry stays until the
+/// catalog drops it or the member expires, and neither may take the directory's zone along.
+fn a_member_that_leaves_or_expires_keeps_the_zone_another_source_put_at_its_name() {
+    let mut refresh = refresh_for(
+        vec![catalog_entry("a.catalog.test", PRIMARY.parse().unwrap())],
+        ZoneStore::new(),
+        Duration::from_secs(1),
+    );
+    let store = refresh.store.clone();
+    let zone = |origin: &str| soa_zone(origin, 1, [300, 60, 600]);
+    catalog_refreshed(
+        &mut refresh,
+        "a.catalog.test",
+        1,
+        &["lapsed.test", "left.test"],
+    );
+    for origin in ["lapsed.test", "left.test"] {
+        let transfer = SecondaryXferOutcome::Zone(Box::new(zone(origin)), SecondaryXferKind::Axfr);
+        refreshed(&mut refresh, origin, Ok(transfer));
+        let directory = zone(origin).with_source_name(Arc::from("zones_dir"));
+        swap_zone(&store, &mut refresh.journal.lock_recover(), directory);
+    }
+    let from_directory = |origin: &str| {
+        let zones = store.load();
+        let zone = zones.zone_exact(&zone_name(origin));
+        zone.and_then(Zone::source_name) == Some("zones_dir")
+    };
+
+    let lapsed = refresh.schedule.zones[&zone_name("lapsed.test")]
+        .expires
+        .unwrap();
+    refresh.expire(lapsed + 1);
+    assert!(
+        from_directory("lapsed.test"),
+        "만료한 구성원이 다른 원본이 그 이름에 둔 영역을 지웠습니다"
+    );
+    catalog_refreshed(&mut refresh, "a.catalog.test", 2, &[]);
+    assert!(
+        from_directory("left.test"),
+        "카탈로그에서 빠진 구성원이 다른 원본이 그 이름에 둔 영역을 지웠습니다"
     );
 }

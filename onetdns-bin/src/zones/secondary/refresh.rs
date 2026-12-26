@@ -93,14 +93,19 @@ fn held_expire(store: &ZoneStore, entry: &XferEntry) -> Option<u64> {
         .map(|zone| served_for(zone.soa()))
 }
 
+/// The zone `entry` holds: the one at its name that its transfers gave. Another source can serve
+/// that name after the entry took it, and that zone is not the entry's.
+fn held<'s>(store: &'s ZoneStore, entry: &XferEntry) -> Option<&'s Zone> {
+    store
+        .zone_exact(&entry.name)
+        .filter(|zone| zone.source_name() == Some(&*entry.source))
+}
+
 /// Whether `zone` may replace what the member `entry` holds: a catalog's members stay within
 /// `budget` together, so a primary cannot make this server hold more by listing more or larger
-/// zones. A zone of another source at that name is not the member's.
+/// zones.
 fn fits_member_budget(store: &ZoneStore, entry: &XferEntry, zone: &Zone, budget: usize) -> bool {
-    let held = store
-        .zone_exact(&entry.name)
-        .filter(|held| held.source_name() == Some(&*entry.source))
-        .map_or(0, Zone::footprint);
+    let held = held(store, entry).map_or(0, Zone::footprint);
     store.source_bytes(&entry.source) - held + zone.footprint() <= budget
 }
 
@@ -410,13 +415,26 @@ impl Refresh {
     fn expire(&mut self, now: u64) {
         let mut expired = Vec::new();
         while let Some(entry) = self.schedule.pop_expired(now) {
-            expired.push(entry.name.clone());
+            expired.push(entry);
         }
         let Some(first) = expired.first() else {
             return;
         };
-        remove_zones(&self.store, &mut self.journal.lock_recover(), &expired);
-        onetdns_core::warn!(event = "authority.secondary_expired", origin = %first.to_ascii_lower(), count = expired.len(), "Secondary zones expired without a successful refresh; no longer answering for them");
+        self.drop_held(&expired);
+        onetdns_core::warn!(event = "authority.secondary_expired", origin = %first.name.to_ascii_lower(), count = expired.len(), "Secondary zones expired without a successful refresh; no longer answering for them");
+    }
+
+    /// Stops serving the zones `entries` hold. The check and the removal share the journal lock
+    /// every store change takes, so a zone another source put at one of their names stays.
+    fn drop_held(&self, entries: &[Arc<XferEntry>]) {
+        let mut journals = self.journal.lock_recover();
+        let store = self.store.load();
+        let names: Vec<Name> = entries
+            .iter()
+            .filter(|entry| held(&store, entry).is_some())
+            .map(|entry| entry.name.clone())
+            .collect();
+        remove_zones(&self.store, &mut journals, &names);
     }
 
     /// A newer serial queues a transfer; any other answer is done. The serial held is read again,
@@ -725,15 +743,14 @@ impl Refresh {
             onetdns_core::warn!(event = "authority.catalog_root_refused", catalog = %owner.to_ascii_lower(), "Ignored the root zone the catalog lists, which would answer for every name");
         }
         let gone = self.schedule.remove_members(owner, &members);
-        if !gone.is_empty() {
-            let names: Vec<Name> = gone.iter().map(|entry| entry.name.clone()).collect();
-            remove_zones(&self.store, &mut self.journal.lock_recover(), &names);
+        if let Some(first) = gone.first() {
+            self.drop_held(&gone);
             let schedule = &self.schedule;
             self.prober.retain(|job| schedule.is_current(job));
             self.admission.retain(|job| schedule.is_current(job));
             self.prepared
                 .retain(|transfer| schedule.is_current(&transfer.job));
-            onetdns_core::info!(event = "authority.catalog_zone_removed", catalog = %owner.to_ascii_lower(), member = %names[0].to_ascii_lower(), count = names.len(), "Removed DNS zones that left the catalog");
+            onetdns_core::info!(event = "authority.catalog_zone_removed", catalog = %owner.to_ascii_lower(), member = %first.name.to_ascii_lower(), count = gone.len(), "Removed DNS zones that left the catalog");
         }
 
         // A catalog can add or drop hundreds of thousands of members at once, so each change logs

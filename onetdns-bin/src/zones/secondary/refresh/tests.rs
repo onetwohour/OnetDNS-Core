@@ -1230,11 +1230,13 @@ fn a_check_that_takes_a_newer_zone_leaves_no_notify_wait() {
 #[test]
 fn a_held_zone_expires_on_time_even_while_its_check_is_out() {
     let (primary, server) = soa_test_server(1, Duration::ZERO, None);
+    // What the configured secondaries transferred, as their transfers name it.
+    let held = |zone: Zone| zone.with_source_name(Arc::from("secondary"));
     let zones = onetdns_authority::ZoneStore::from_iter([
-        soa_zone("cached.test", 1, [300, 60, 600]),
-        soa_zone("expiring.test", 1, [300, 60, 600]),
+        held(soa_zone("cached.test", 1, [300, 60, 600])),
+        held(soa_zone("expiring.test", 1, [300, 60, 600])),
         soa_zone("exported.test", 1, [300, 60, 600]),
-        soa_zone("short.test", 1, [300, 60, 100]),
+        held(soa_zone("short.test", 1, [300, 60, 100])),
     ]);
     let before = uptime().as_secs();
     let mut refresh = refresh_for(
