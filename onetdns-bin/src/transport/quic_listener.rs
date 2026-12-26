@@ -46,6 +46,8 @@ pub(crate) trait ServerConn {
     fn recv_datagram(&mut self, datagram: &[u8]) -> Result<(), QuicError>;
     fn next_datagram(&mut self) -> Option<Vec<u8>>;
     fn is_closed(&self) -> bool;
+    /// See [`Connection::is_delivered`].
+    fn is_delivered(&self) -> bool;
     /// Keeps only the state the closing or draining period needs. `None` for an open connection or
     /// a period already over.
     fn into_close_period(self) -> Option<ClosePeriod>;
@@ -81,6 +83,9 @@ impl ServerConn for Connection {
     }
     fn is_closed(&self) -> bool {
         Connection::is_closed(self)
+    }
+    fn is_delivered(&self) -> bool {
+        Connection::is_delivered(self)
     }
     fn into_close_period(self) -> Option<ClosePeriod> {
         Connection::into_close_period(self)
@@ -119,6 +124,9 @@ impl ServerConn for H3Connection {
     }
     fn is_closed(&self) -> bool {
         H3Connection::is_closed(self)
+    }
+    fn is_delivered(&self) -> bool {
+        H3Connection::is_delivered(self)
     }
     fn into_close_period(self) -> Option<ClosePeriod> {
         H3Connection::into_close_period(self)

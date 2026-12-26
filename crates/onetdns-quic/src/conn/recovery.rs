@@ -352,6 +352,18 @@ impl Connection {
         self.bytes_in_flight
     }
 
+    /// Whether everything queued went out and the peer acknowledged every packet it must, so
+    /// closing now loses nothing the peer is owed. Only ack-eliciting packets are kept as sent.
+    pub fn is_delivered(&self) -> bool {
+        self.out_datagrams.is_empty()
+            && self.pending_stream_sends.is_empty()
+            && self.out_frames_app.is_empty()
+            && self.out_limits.is_empty()
+            && self.spaces.iter().all(|space| {
+                space.sent.is_empty() && space.rtx.is_empty() && space.out_crypto.is_empty()
+            })
+    }
+
     /// When the idle timer last restarted: the last packet received, or the first ack-eliciting
     /// packet sent after it.
     pub fn last_activity_ms(&self) -> u64 {

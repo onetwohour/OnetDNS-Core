@@ -288,6 +288,60 @@ fn late_answer_to_a_closed_stream_keeps_the_connection() {
 }
 
 #[test]
+/// A draining listener closes a connection once its last answer is acknowledged, not once the
+/// worker hands the answer over: the close would take an answer the network lost with it.
+fn a_draining_connection_stays_until_its_last_answer_is_acknowledged() {
+    let (mut client, mut server) = handshaked_pair(b"doq");
+    let query = Message::query(0, Name::from_str("last.test").unwrap(), RecordType::A);
+    let mut answer = query.clone();
+    answer.header.response = true;
+    client
+        .send_dns_message(0, &query.try_encode().unwrap())
+        .unwrap();
+    pump(&mut client, &mut server);
+    assert_eq!(server.take_stream_requests().len(), 1);
+
+    let socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
+    let client_socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
+    let mut table = conn_table::<Doq>(
+        server,
+        client_socket.local_addr().unwrap(),
+        crate::transport::quic_memory::budget(),
+        1,
+    );
+    let answer = answer.try_encode().unwrap();
+    let mut done = VecDeque::from([done_for(&table, 0, Some(answer.clone()))]);
+    table.apply_completions(&socket, &mut done, 0);
+    assert!(
+        table.close_finished(&socket, 0),
+        "답에 대한 확인 응답을 받기 전에 연결을 닫았습니다"
+    );
+
+    let wait = RecvWait::new(Duration::from_millis(50));
+    wait.install(&client_socket).unwrap();
+    let mut buf = [0u8; 2048];
+    let mut answered = Vec::new();
+    // The flush already sent every datagram, so the first quiet wait ends them.
+    while let Ok((n, _)) = wait.recv_from(&client_socket, &mut buf) {
+        client.recv_datagram(&buf[..n]).unwrap();
+        answered.extend(client.take_stream_requests());
+    }
+    assert_eq!(answered, vec![(0, answer)]);
+    let Some(ConnState::Open(server)) = table.conns.get_mut(&SERVER_KEY).map(|e| &mut e.state)
+    else {
+        panic!("확인 응답을 기다리던 연결이 사라졌습니다");
+    };
+    while let Some(ack) = client.next_datagram() {
+        server.recv_datagram(&ack).unwrap();
+    }
+    assert!(
+        !table.close_finished(&socket, 0),
+        "마지막 답에 대한 확인 응답을 받은 연결을 닫지 않았습니다"
+    );
+    assert!(received_close(&client_socket, &mut client).is_some());
+}
+
+#[test]
 /// A query the server leaves unanswered ends its stream alone, which frees the stream, and the
 /// connection goes on.
 fn an_unanswered_query_resets_only_its_stream() {

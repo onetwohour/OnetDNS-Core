@@ -760,3 +760,58 @@ fn negotiated_idle_timeout_closes_and_discards_pending_output() {
     assert!(conn.out_frames_app.is_empty());
     assert!(conn.pending_stream_sends.is_empty());
 }
+
+#[test]
+/// An answer stays owed while it waits to go out, while its packet waits for an acknowledgment,
+/// and after that packet is lost until it goes out again and is acknowledged.
+fn an_answer_is_delivered_only_once_the_peer_acknowledged_it() {
+    let (mut client, mut server) = established_doq_pair();
+    for stream in [0, 4, 8, 12] {
+        deliver_query(&mut client, &mut server, stream);
+    }
+    pump(&mut client, &mut server);
+    assert!(
+        server.is_delivered(),
+        "보낼 것도 확인받을 것도 없는 연결에 아직 전할 답이 있다고 합니다"
+    );
+
+    server.send_dns_message(0, b"\x00\x00 ANSWER").unwrap();
+    assert!(
+        !server.is_delivered(),
+        "아직 내보내지 않은 답을 전한 것으로 봤습니다"
+    );
+    let lost: Vec<Vec<u8>> = std::iter::from_fn(|| server.next_datagram()).collect();
+    assert!(!lost.is_empty());
+    assert!(
+        !server.is_delivered(),
+        "확인 응답을 받지 않은 답을 전한 것으로 봤습니다"
+    );
+
+    // Three later packets the peer acknowledges make the first one lost.
+    for stream in [4, 8, 12] {
+        server.send_dns_message(stream, b"\x00\x00 ANSWER").unwrap();
+        while let Some(datagram) = server.next_datagram() {
+            client.recv_datagram(&datagram).unwrap();
+        }
+    }
+    while let Some(ack) = client.next_datagram() {
+        server.recv_datagram(&ack).unwrap();
+    }
+    assert!(!server.spaces[APP].rtx.is_empty());
+    assert!(
+        !server.is_delivered(),
+        "잃은 패킷에 실렸다가 아직 다시 나가지 않은 답을 전한 것으로 봤습니다"
+    );
+
+    pump(&mut client, &mut server);
+    assert!(
+        server.is_delivered(),
+        "다시 보내 확인받은 답을 아직 전하지 못한 것으로 봤습니다"
+    );
+    let answered: Vec<u64> = client
+        .take_stream_requests()
+        .into_iter()
+        .map(|(stream, _)| stream)
+        .collect();
+    assert!(answered.contains(&0), "잃은 답이 끝내 도착하지 않았습니다");
+}

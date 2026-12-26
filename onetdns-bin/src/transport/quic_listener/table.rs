@@ -305,7 +305,9 @@ impl<S: QuicService> ConnTable<S> {
         }
     }
 
-    /// Closes the open connections with no query in flight. Returns whether any stays open.
+    /// Closes the open connections with no query in flight and every answer acknowledged: one the
+    /// congestion window holds back, or one in a lost packet, would go with the connection. Returns
+    /// whether any stays open.
     pub(super) fn close_finished(&mut self, socket: &UdpSocket, now_ms: u64) -> bool {
         let mut closed = Vec::new();
         let mut open = false;
@@ -313,7 +315,7 @@ impl<S: QuicService> ConnTable<S> {
             let ConnState::Open(conn) = &mut entry.state else {
                 continue;
             };
-            if entry.inflight > 0 {
+            if entry.inflight > 0 || !conn.is_delivered() {
                 open = true;
                 continue;
             }

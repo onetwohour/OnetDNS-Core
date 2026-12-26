@@ -311,6 +311,11 @@ impl H3Connection {
         &mut self.conn
     }
 
+    /// Responses go straight to the QUIC connection, so its delivery is theirs.
+    pub fn is_delivered(&self) -> bool {
+        self.conn.is_delivered()
+    }
+
     pub fn set_now(&mut self, now_ms: u64) {
         self.conn.set_now(now_ms);
     }
