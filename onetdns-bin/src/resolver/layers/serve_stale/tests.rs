@@ -108,7 +108,7 @@ fn serve_stale_reply_ttl_is_never_zero() {
         original_ttl: Duration::from_secs(300),
     };
 
-    let response = layer.build_stale(&request, &entry);
+    let response = layer.build_stale(&request, &entry, Uptime::now());
     assert_eq!(
         response.answers[0].ttl, 1,
         "0으로 설정해도 1 아래로는 내려가지 않습니다"
@@ -649,7 +649,7 @@ fn serve_stale_does_not_resurrect_expired_additional_records() {
         original_ttl: Duration::from_secs(100),
     };
 
-    let stale = layer.build_stale(&request, &entry);
+    let stale = layer.build_stale(&request, &entry, Uptime::now());
     assert_eq!(stale.answers[0].ttl, 30);
     assert!(
         !stale.additionals.iter().any(|record| {
@@ -700,7 +700,7 @@ fn serve_stale_ttl_reset_preserves_per_record_ttl_offsets() {
         original_ttl: Duration::from_secs(100),
     };
 
-    let stale = layer.build_stale(&request, &entry);
+    let stale = layer.build_stale(&request, &entry, Uptime::now());
     assert_eq!(stale.answers.len(), 1, "재설정한 주 답의 stale 구간은 유지");
     assert!(
         !stale
@@ -814,6 +814,11 @@ fn non_query_envelope_bypasses_semantic_state() {
 
 /// Stores a stale answer of 192.0.2.1 for `request`.
 fn put_stale(layer: &ServeStaleLayer, request: &Message) {
+    put_stale_for(layer, request, Duration::from_secs(60));
+}
+
+/// Stores a stale answer of 192.0.2.1 for `request` that may be served for `window`.
+fn put_stale_for(layer: &ServeStaleLayer, request: &Message, window: Duration) {
     let name = request.questions[0].name.clone();
     let now = Uptime::now();
     let entry = StaleEntry {
@@ -829,7 +834,7 @@ fn put_stale(layer: &ServeStaleLayer, request: &Message) {
         )),
         inserted: now,
         fresh_until: now,
-        stale_until: now + Duration::from_secs(60),
+        stale_until: now + window,
         original_ttl: Duration::from_secs(300),
     };
     let bytes = key(request).as_slice().len() + entry.footprint();
@@ -988,4 +993,38 @@ fn a_denial_removes_the_stale_answer_on_every_path() {
             );
         }
     }
+}
+
+/// Fails after `0`.
+struct FailsAfter(Duration);
+
+impl Resolver for FailsAfter {
+    fn resolve(&self, _req: &Message) -> Option<Message> {
+        std::thread::sleep(self.0);
+        None
+    }
+}
+
+#[test]
+fn a_stale_answer_keeps_its_records_when_its_window_closes_during_the_wait() {
+    let layer = ServeStaleLayer::new(
+        Arc::new(FailsAfter(Duration::from_millis(900))),
+        Duration::from_secs(3600),
+        16,
+        0,
+        86_400,
+        30,
+        false,
+        Some(Duration::from_millis(600)),
+        false,
+    );
+    let request = query("closing.example", RecordType::A);
+    put_stale_for(&layer, &request, Duration::from_millis(300));
+
+    let response = layer.resolve(&request).unwrap();
+    assert!(
+        matches!(&response.answers[..],
+            [a] if a.rdata == RData::A(Ipv4Addr::new(192, 0, 2, 1))),
+        "기다리는 동안 창이 닫힌 오래된 답에서 A 를 빼고 내보냈습니다: {response:?}"
+    );
 }

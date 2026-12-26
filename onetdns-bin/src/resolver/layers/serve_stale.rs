@@ -308,12 +308,12 @@ impl ServeStaleLayer {
     }
 
     /// Puts the configured short TTL on it; with the original TTL, clients would hold the old
-    /// answer longer.
-    fn build_stale(&self, request: &Message, entry: &StaleEntry) -> Message {
+    /// answer longer. Records are judged at `now`, when the entry was found servable: an answer
+    /// record lasts at least as long as its entry, so none drops out of an answer still served.
+    fn build_stale(&self, request: &Message, entry: &StaleEntry, now: Uptime) -> Message {
         let mut response = retarget_message(Message::clone(&entry.response), request);
 
         response.header.authentic_data = false;
-        let now = Uptime::now();
         let keep_stale = |records: &mut Vec<Record>| {
             records.retain_mut(|record| {
                 if record.rtype == RecordType::OPT {
@@ -517,7 +517,7 @@ impl Resolver for ServeStaleLayer {
             }
             if self.stale_first && entry.stale_until > now {
                 self.spawn_refresh(request.clone(), key.into_owned());
-                return ResolveOutcome::Response(self.build_stale(request, entry));
+                return ResolveOutcome::Response(self.build_stale(request, entry, now));
             }
         }
         // Past a fresh hit, the answer is stored or a refresh started, and either keeps the key.
@@ -529,7 +529,7 @@ impl Resolver for ServeStaleLayer {
                     return outcome;
                 }
                 self.extend_stale_if_configured(key.as_slice());
-                return ResolveOutcome::Response(self.build_stale(request, entry));
+                return ResolveOutcome::Response(self.build_stale(request, entry, now));
             }
         }
 
@@ -538,10 +538,11 @@ impl Resolver for ServeStaleLayer {
             self.settle(request, key, &outcome);
             return outcome;
         }
-        match cached.filter(|entry| entry.stale_until > Uptime::now()) {
+        let now = Uptime::now();
+        match cached.filter(|entry| entry.stale_until > now) {
             Some(entry) => {
                 self.extend_stale_if_configured(key.as_slice());
-                ResolveOutcome::Response(self.build_stale(request, &entry))
+                ResolveOutcome::Response(self.build_stale(request, &entry, now))
             }
             None => outcome,
         }
