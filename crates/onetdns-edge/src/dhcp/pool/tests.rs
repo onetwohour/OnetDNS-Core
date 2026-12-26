@@ -8,6 +8,7 @@ use crate::dhcp::testing::{cfg, discover, identity_for, mac_for, request};
 use onetdns_core::test_scratch::ScratchDir;
 use onetdns_core::unix_now;
 
+mod grantable;
 mod lease_file;
 
 #[test]

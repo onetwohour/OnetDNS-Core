@@ -458,9 +458,20 @@ impl LeasePool {
             .is_some_and(|lease| lease.ip == ip)
     }
 
-    pub(super) fn address_used_by_other(&mut self, identity: &ClientIdentity, ip: u32) -> bool {
+    /// Whether this server may confirm `ip` for the client: its static address, or for a client
+    /// without one an address in the dynamic range, and no other client holds it.
+    pub(super) fn grantable(&mut self, identity: &ClientIdentity, ip: u32) -> bool {
         self.cleanup_expired(uptime().as_secs());
-        self.address_used_by_other_inner(identity, ip)
+        self.grantable_inner(identity, ip)
+    }
+
+    /// Expects the caller to have cleaned up expired state.
+    fn grantable_inner(&self, identity: &ClientIdentity, ip: u32) -> bool {
+        let allowed = match self.reservations.get(identity) {
+            Some((reserved, _)) => *reserved == ip,
+            None => self.in_dynamic_range(ip),
+        };
+        allowed && !self.address_used_by_other_inner(identity, ip)
     }
 
     pub(super) fn in_dynamic_range(&self, ip: u32) -> bool {
@@ -726,25 +737,34 @@ impl LeasePool {
         }
     }
 
-    /// The static address, else the address already held, else the first free one. Offered and
-    /// declined addresses are skipped.
+    /// The static address, else the address already held, else the first free one; offered and
+    /// declined addresses are skipped. Only what [`LeasePool::grantable`] allows: the request that
+    /// follows an offer of anything else gets a NAK.
     pub(crate) fn allocate(&mut self, identity: &ClientIdentity) -> Option<u32> {
-        if let Some((ip, _)) = self.reservations.get(identity) {
-            return Some(*ip);
-        }
         let now = uptime().as_secs();
         self.cleanup_expired(now);
-        if let Some((ip, _, expiry)) = self.offers.get(identity) {
-            if *expiry > now {
-                return Some(*ip);
-            }
+        if let Some(&(ip, _)) = self.reservations.get(identity) {
+            return self.grantable_inner(identity, ip).then_some(ip);
         }
-        if let Some(l) = self.leases.get(identity) {
-            if l.expiry > now {
-                return Some(l.ip);
-            }
+        let offered = self
+            .offers
+            .get(identity)
+            .filter(|(_, _, expiry)| *expiry > now)
+            .map(|(ip, _, _)| *ip);
+        let leased = self
+            .leases
+            .get(identity)
+            .filter(|lease| lease.expiry > now)
+            .map(|lease| lease.ip);
+        if let Some(ip) = offered
+            .into_iter()
+            .chain(leased)
+            .find(|&ip| self.grantable_inner(identity, ip))
+        {
+            return Some(ip);
         }
-        if !self.admit_dynamic_after_removing(0) {
+        // Like `hold_offer`: a new offer takes the place of the one held.
+        if !self.offers.contains_key(identity) && !self.admit_dynamic_after_removing(0) {
             return None;
         }
 

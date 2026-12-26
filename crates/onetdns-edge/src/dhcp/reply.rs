@@ -117,7 +117,7 @@ pub fn handle(req: &DhcpMessage, pool: &mut LeasePool, cfg: &DhcpConfig) -> Opti
                     onetdns_core::debug!(event = "dhcp4.request_rejected", identity = %identity.to_text(), requested = %target, reserved = %Ipv4Addr::from(rip), reason = "reserved_address_mismatch", "Declined a request for an address other than the static lease");
                     return Some(build_reply(req, NAK, Ipv4Addr::UNSPECIFIED, cfg));
                 }
-                if !pool.address_used_by_other(&identity, rip)
+                if pool.grantable(&identity, rip)
                     && pool.commit(&identity, req.chaddr, rip, req.hostname())
                 {
                     return Some(build_reply(req, ACK, Ipv4Addr::from(rip), cfg));
@@ -125,8 +125,7 @@ pub fn handle(req: &DhcpMessage, pool: &mut LeasePool, cfg: &DhcpConfig) -> Opti
                 onetdns_core::debug!(event = "dhcp4.request_rejected", identity = %identity.to_text(), requested = %Ipv4Addr::from(rip), reason = "reserved_address_unavailable", "Declined because the static lease address cannot be confirmed safely");
                 return Some(build_reply(req, NAK, Ipv4Addr::UNSPECIFIED, cfg));
             }
-            let used_by_other = pool.address_used_by_other(&identity, want_u);
-            if pool.in_dynamic_range(want_u) && !used_by_other {
+            if pool.grantable(&identity, want_u) {
                 if pool.commit(&identity, req.chaddr, want_u, req.hostname()) {
                     Some(build_reply(req, ACK, target, cfg))
                 } else {
