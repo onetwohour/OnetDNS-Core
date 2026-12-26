@@ -213,11 +213,18 @@ pub(crate) fn explain_query(
     let rcode = match (&exp.verdict, decision.as_str()) {
         (_, "refuse") => "REFUSED".to_string(),
         _ if dropped => "DROPPED".to_string(),
-        (FilterVerdict::Block(response), "block") if pol == "continue" => native::rcode_str(
-            native::block_rcode(response, onetdns_proto::RecordType(qtype)),
-        )
-        .into_owned(),
-        (_, "block") => "NXDOMAIN".to_string(),
+        (verdict, "block") => {
+            // A policy block answers with the configured `block_response`, as the query path does.
+            let response = match verdict {
+                FilterVerdict::Block(response) if pol == "continue" => *response,
+                _ => eng.default_block(),
+            };
+            native::rcode_str(native::block_rcode(
+                &response,
+                onetdns_proto::RecordType(qtype),
+            ))
+            .into_owned()
+        }
         _ => "NOERROR".to_string(),
     };
 
@@ -572,6 +579,42 @@ mod tests {
             out.contains("\"policy\":\"block\""),
             "대소문자 섞인 입력도 실경로처럼 소문자 정규화 후 평가: {out}"
         );
+    }
+
+    #[test]
+    fn a_policy_block_is_explained_with_the_configured_block_response() {
+        let policy = onetdns_policy::PolicyEngine::new(
+            onetdns_policy::RuleEngine::new(vec![onetdns_policy::Rule::new(
+                onetdns_policy::Action::Block,
+            )
+            .with_suffixes(&["blocked.example".to_string()])]),
+            vec![],
+        );
+        let cfg =
+            Config::from_toml_str("backend = \"forward\"\nupstreams = [\"192.0.2.1\"]\n").unwrap();
+        let zones = onetdns_authority::ZoneStore::new();
+        for (response, rcode) in [
+            (onetdns_core::BlockResponse::ZeroIp, "NOERROR"),
+            (onetdns_core::BlockResponse::Refused, "REFUSED"),
+            (onetdns_core::BlockResponse::NxDomain, "NXDOMAIN"),
+        ] {
+            let filter = onetdns_filter::SharedFilter::from_pointee(
+                onetdns_filter::BlockEngine::empty(response),
+            );
+            let out = explain_query(
+                &policy,
+                &filter,
+                &cfg,
+                &zones,
+                "{\"qname\":\"blocked.example\"}",
+            );
+            let j = onetdns_core::json::parse(&out).unwrap();
+            assert_eq!(
+                j.get("rcode").and_then(|v| v.as_str()),
+                Some(rcode),
+                "{response:?}: 정책 차단을 실제로 나가는 응답과 다르게 설명했습니다: {out}"
+            );
+        }
     }
 
     #[test]
