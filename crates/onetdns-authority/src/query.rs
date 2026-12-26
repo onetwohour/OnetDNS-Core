@@ -27,6 +27,8 @@ enum ChaseEnd {
     Delegated(Name),
     /// The client continues resolution.
     OutOfZone,
+    /// A DNAME rewrote the name past 255 octets: YXDOMAIN.
+    TooLong,
 }
 
 /// The layer above turns this into a DNS message.
@@ -234,10 +236,18 @@ impl Zone {
             }
             let recs = match self.owner(&cur) {
                 Some(recs) => recs,
-                None if self.node_exists(&cur) => return ChaseEnd::NoData,
-                None => match self.wildcard_records(&cur) {
-                    Some(recs) => recs,
-                    None => return ChaseEnd::NoSuchName,
+                // A DNAME above leaves no name below it, as for the query name (RFC 6672).
+                None => match self.through_dname(&cur, answers) {
+                    Some(Ok(target)) => {
+                        cur = target;
+                        continue;
+                    }
+                    Some(Err(end)) => return end,
+                    None if self.node_exists(&cur) => return ChaseEnd::NoData,
+                    None => match self.wildcard_records(&cur) {
+                        Some(recs) => recs,
+                        None => return ChaseEnd::NoSuchName,
+                    },
                 },
             };
             let exact = self.of_type(recs, qtype, &cur);
@@ -282,6 +292,7 @@ impl Zone {
                 (0, referral.authority, referral.additional)
             }
             ChaseEnd::OutOfZone => (0, Vec::new(), Vec::new()),
+            ChaseEnd::TooLong => (6, Vec::new(), Vec::new()),
         };
         Response {
             rcode,
@@ -292,50 +303,55 @@ impl Zone {
         }
     }
 
-    /// Answers through a DNAME at an ancestor: keeps the query name's leading labels, replaces the
-    /// rest with the target, and sends the synthesized CNAME along. A synthesized name over 255
-    /// octets is YXDOMAIN; truncating it would send the client on to the wrong name.
+    /// Answers through a DNAME at an ancestor, with the CNAME it synthesizes.
     fn dname(&self, qname: &Name, qtype: RecordType) -> Option<Response> {
+        let mut answers = Vec::new();
+        let target = match self.through_dname(qname, &mut answers)? {
+            Ok(target) => target,
+            Err(end) => return Some(self.cname_response(answers, end)),
+        };
+        if qtype == RecordType::CNAME {
+            return Some(self.cname_response(answers, ChaseEnd::Answered(Vec::new())));
+        }
+        let end = self.chase_cname(&target, qtype, &mut answers);
+        Some(self.cname_response(answers, end))
+    }
+
+    /// Rewrites `name` through the DNAME at its nearest ancestor in the zone: keeps the leading
+    /// labels, replaces the rest with the target, and appends the DNAME and the CNAME synthesized
+    /// from it. A rewritten name over 255 octets is YXDOMAIN; truncating it would send the client
+    /// on to the wrong name. None when no ancestor holds a DNAME.
+    fn through_dname(
+        &self,
+        name: &Name,
+        answers: &mut Vec<Record>,
+    ) -> Option<Result<Name, ChaseEnd>> {
         let origin_labels = self.origin.num_labels();
-        let mut labels = qname.num_labels();
+        let mut labels = name.num_labels();
         let mut storage = [0u8; 255];
-        let mut key = qname.canonical_key_into(&mut storage)?;
+        let mut key = name.canonical_key_into(&mut storage)?;
         while labels > origin_labels {
             key = parent_canonical_key(key)?;
             labels -= 1;
-            let Some(owner_records) = self.records_for_key(key) else {
-                continue;
-            };
-            let Some(record) = owner_records.iter().find_map(|record| {
-                (record.rtype() == RecordType::DNAME)
-                    .then(|| record.full(&self.other_arena))
-                    .flatten()
+            let Some(record) = self.records_for_key(key).and_then(|owner_records| {
+                owner_records.iter().find_map(|record| {
+                    (record.rtype() == RecordType::DNAME)
+                        .then(|| record.full(&self.other_arena))
+                        .flatten()
+                })
             }) else {
                 continue;
             };
             let RData::Dname(target_suffix) = &record.rdata else {
                 continue;
             };
-            let Some(target) = qname.replace_suffix(labels, target_suffix) else {
-                return Some(Response {
-                    rcode: 6,
-                    authoritative: true,
-                    answers: vec![record.clone()],
-                    ..Default::default()
-                });
+            let Some(target) = name.replace_suffix(labels, target_suffix) else {
+                answers.push(record.clone());
+                return Some(Err(ChaseEnd::TooLong));
             };
-            let cname = Record::new(qname.clone(), record.ttl, RData::Cname(target.clone()));
-            let mut answers = vec![record.clone(), cname];
-            if qtype == RecordType::CNAME {
-                return Some(Response {
-                    rcode: 0,
-                    authoritative: true,
-                    answers,
-                    ..Default::default()
-                });
-            }
-            let end = self.chase_cname(&target, qtype, &mut answers);
-            return Some(self.cname_response(answers, end));
+            let cname = Record::new(name.clone(), record.ttl, RData::Cname(target.clone()));
+            answers.extend([record.clone(), cname]);
+            return Some(Ok(target));
         }
         None
     }

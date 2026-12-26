@@ -296,6 +296,36 @@ fn dname_chases_an_in_zone_terminal_rrset() {
 }
 
 #[test]
+/// A CNAME into a name below a DNAME restarts there, so the DNAME rewrites it as it would the
+/// query name.
+fn a_cname_chase_goes_through_a_dname() {
+    let source = "$ORIGIN example.\n\
+            @ 60 IN SOA ns.example. hostmaster.example. 1 60 60 3600 60\n\
+            @ 60 IN NS ns.example.\n\
+            ns 60 IN A 192.0.2.1\n\
+            alias 60 IN CNAME www.old.example.\n\
+            old 60 IN DNAME target.example.\n\
+            www.target 60 IN A 192.0.2.80\n";
+    let zone = parse_zone(source, "example").unwrap();
+    let response = zone.query(&n("alias.example"), RecordType::A);
+
+    assert_eq!(
+        response.rcode, 0,
+        "DNAME 아래로 이어지는 CNAME 을 NXDOMAIN 으로 답했습니다"
+    );
+    let types: Vec<RecordType> = response.answers.iter().map(|record| record.rtype).collect();
+    assert_eq!(
+        types,
+        [
+            RecordType::CNAME,
+            RecordType::DNAME,
+            RecordType::CNAME,
+            RecordType::A
+        ]
+    );
+}
+
+#[test]
 fn cname_terminal_rrset_contributes_additional_records() {
     let source = "$ORIGIN example.\n\
             @ 60 IN SOA ns.example. hostmaster.example. 1 60 60 3600 60\n\
