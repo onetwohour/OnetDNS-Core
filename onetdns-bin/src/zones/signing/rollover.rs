@@ -136,9 +136,9 @@ pub fn state_path(active: &Path) -> PathBuf {
     with_ext(active, "roll")
 }
 
-/// Puts the active key back when a promotion stopped between its two moves, with the active key
-/// in the `.prev` slot and the `.next` one not yet moved in. The saved state still says the next
-/// key is only published, so the roll resumes from there. True when it put the key back.
+/// Puts the active key back when a promotion stopped between its two moves: the active key in the
+/// `.prev` slot, the `.next` one not yet moved in, and the saved state still at publish, so the
+/// roll resumes from there. True when it put the key back.
 pub fn recover_promotion(active: &Path) -> std::io::Result<bool> {
     let missing = |path: &Path| match std::fs::symlink_metadata(path) {
         Ok(_) => Ok(false),
@@ -146,7 +146,18 @@ pub fn recover_promotion(active: &Path) -> std::io::Result<bool> {
         Err(e) => Err(e),
     };
     let prev = prev_path(active);
-    if !missing(active)? || missing(&prev)? {
+    if !missing(active)? || missing(&prev)? || missing(&next_path(active))? {
+        return Ok(false);
+    }
+    let saved = match onetdns_core::fs::read_text_limited(
+        &state_path(active),
+        crate::LOCAL_STATE_MAX_BYTES,
+    ) {
+        Ok(text) => RollState::parse(&text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    if saved.map(|state| state.phase) != Some(Phase::Publish) {
         return Ok(false);
     }
     crate::atomic_file::replace_file(&prev, active)?;

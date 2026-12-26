@@ -490,8 +490,9 @@ fn load_or_create_key_pem(
 }
 
 /// The active ZSK at `path`, a new one only for a zone that has no ZSK yet. A promotion stopped
-/// between its moves is put back first ([`rollover::recover_promotion`]); a missing active key
-/// beside a rollover key is refused, since a new key would sign with what no validator has seen.
+/// between its moves is put back first ([`rollover::recover_promotion`]); any other missing active
+/// key beside a rollover key is refused: a new key would sign with what no validator has seen, and
+/// the old one would hide that the active key was lost.
 fn load_active_zsk(
     path: &std::path::Path,
     algorithm: SignAlgorithm,
@@ -504,9 +505,10 @@ fn load_active_zsk(
     })? {
         onetdns_core::warn!(event = "dnssec.zsk_promotion_recovered", path = %path.display(), "Put back the active ZSK that a stopped rollover had moved aside; the rollover resumes from the published key");
     }
-    if !path.exists() && rollover::next_path(path).exists() {
+    let rolling = [rollover::next_path(path), rollover::prev_path(path)];
+    if !path.exists() && rolling.iter().any(|slot| slot.exists()) {
         return Err(format!(
-            "The active ZSK '{}' is missing while its rollover key exists; restore the active key rather than start with a new one",
+            "The active ZSK '{}' is missing while its rollover keys exist; restore the active key rather than start with a new one",
             path.display()
         ));
     }
@@ -970,6 +972,11 @@ mod tests {
         signer.to_pkcs8_pem().unwrap().to_string()
     }
 
+    fn save_phase(zsk: &std::path::Path, phase: rollover::Phase) {
+        let state = rollover::RollState { phase, since: 0 };
+        std::fs::write(rollover::state_path(zsk), state.serialize()).unwrap();
+    }
+
     #[test]
     fn a_promotion_stopped_between_its_moves_resumes_with_the_key_it_had() {
         let dir = ScratchDir::new();
@@ -979,12 +986,50 @@ mod tests {
         // The active key moved aside, the next one not yet moved in.
         std::fs::write(rollover::prev_path(&zsk), &active).unwrap();
         std::fs::write(rollover::next_path(&zsk), key_pem(2, algorithm)).unwrap();
+        save_phase(&zsk, rollover::Phase::Publish);
         load_zone_signer(&config).unwrap();
         assert_eq!(
             std::fs::read_to_string(&zsk).unwrap(),
             active,
             "승격이 멈춘 뒤 시작하면서 활성 ZSK 를 되돌리지 않고 새 키를 만들었습니다"
         );
+    }
+
+    #[test]
+    /// A finished promotion leaves the old key in `.prev` too; putting it back for a lost active
+    /// key would sign with it again and use up the copy the operator restores from.
+    fn a_lost_active_zsk_is_refused_unless_a_promotion_stopped_between_its_moves() {
+        let cases = [
+            (false, Some(rollover::Phase::Activate)),
+            (false, Some(rollover::Phase::Publish)),
+            (true, Some(rollover::Phase::Activate)),
+            (true, None),
+        ];
+        for (next, phase) in cases {
+            let dir = ScratchDir::new();
+            let (config, zsk) = rolled_zone(&dir);
+            let algorithm = key_algorithm(&config).unwrap();
+            let old = key_pem(1, algorithm);
+            std::fs::write(rollover::prev_path(&zsk), &old).unwrap();
+            if next {
+                std::fs::write(rollover::next_path(&zsk), key_pem(2, algorithm)).unwrap();
+            }
+            if let Some(phase) = phase {
+                save_phase(&zsk, phase);
+            }
+            assert!(
+                load_active_zsk(&zsk, algorithm).is_err(),
+                "활성 ZSK 를 잃은 영역을 그대로 시작했습니다: .next {next}, 단계 {phase:?}"
+            );
+            assert!(
+                !zsk.exists(),
+                "끝난 승격의 이전 키를 활성 ZSK 로 되돌렸습니다: .next {next}, 단계 {phase:?}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(rollover::prev_path(&zsk)).unwrap(),
+                old
+            );
+        }
     }
 
     #[test]
