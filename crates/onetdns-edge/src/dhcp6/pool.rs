@@ -10,7 +10,7 @@ use onetdns_core::{to_hex, uptime, Clocks};
 
 use super::message::{valid_duid, MAX_DUID_LEN};
 use super::store::{
-    lease_file_text, load_leases6, push_lease_line, push_removal_line, write_leases,
+    lease_file_text, load_leases6, push_lease_line, push_removal_line, read_leases6, write_leases,
 };
 use super::Dhcp6Config;
 use crate::dhcp::FreeAddresses;
@@ -109,6 +109,8 @@ pub struct Lease6Pool {
     exhausted: bool,
     /// How many bindings and declines clients may make the pool keep.
     cap: usize,
+    /// Whether another process may have written the lease file since this pool last served.
+    lent: bool,
 }
 
 impl Lease6Pool {
@@ -129,6 +131,7 @@ impl Lease6Pool {
             log: None,
             exhausted: false,
             cap: state_cap(),
+            lent: false,
         };
         pool.reconfigure(cfg);
         if let Some(save) = pool.take_save() {
@@ -145,8 +148,45 @@ impl Lease6Pool {
         if self.log.as_ref().map(LeaseLog::path) != cfg.lease_file.as_deref() {
             self.log = cfg.lease_file.clone().map(LeaseLog::new);
         }
+        self.start = cfg.range_start;
+        self.end = cfg.range_end;
+        self.lease_secs = cfg.lease_secs;
+        self.take_back_set_aside();
+        self.fit_range();
+    }
+
+    /// Lets another process serve from the lease file until [`Lease6Pool::take_lease_file`].
+    pub fn lend_lease_file(&mut self) {
+        self.lent = true;
+    }
+
+    /// Reads a lent lease file again in place of the bindings in memory, which it keeps when the
+    /// file is not used. Either way the next save writes the file whole: what it holds is not what
+    /// this pool wrote.
+    pub fn take_lease_file(&mut self) {
+        if !std::mem::take(&mut self.lent) {
+            return;
+        }
+        let Some(log) = self.log.as_mut() else {
+            return;
+        };
+        log.mark_stale();
+        let path = log.path().to_path_buf();
+        match read_leases6(&path) {
+            Some(bindings) => {
+                self.bindings = bindings;
+                self.fit_range();
+            }
+            None => {
+                onetdns_core::warn!(event = "dhcp6.leases_reread_failed", path = %path.display(), "Could not take in the DHCPv6 leases another process saved; keeping the leases this process had");
+            }
+        }
+    }
+
+    /// Puts back the leases the last check set aside, unless their IA or their address holds a
+    /// live lease since. An offer does not count: the check that follows drops it.
+    fn take_back_set_aside(&mut self) {
         let now = uptime().as_secs();
-        // An offer does not count: the check that follows drops it.
         let live = |binding: &Binding| binding.leased && binding.expiry > now;
         let held: HashSet<u128> = self
             .bindings
@@ -162,7 +202,13 @@ impl Lease6Pool {
                 self.bindings.insert(key, binding);
             }
         }
-        let mut free = FreeAddresses::new(cfg.range_start.into(), cfg.range_end.into());
+    }
+
+    /// Fits the bindings and declined addresses to the range: offers go, and live leases outside
+    /// it, or on an address another binding took first, are set aside.
+    fn fit_range(&mut self) {
+        let now = uptime().as_secs();
+        let mut free = FreeAddresses::new(self.start.into(), self.end.into());
         let mut next_expiry = u64::MAX;
         let removed: Vec<(Box<[u8]>, Binding)> = self
             .bindings
@@ -197,9 +243,6 @@ impl Lease6Pool {
         shrink_if_sparse(&mut self.declined);
         self.free = free;
         self.next_expiry = next_expiry;
-        self.start = cfg.range_start;
-        self.end = cfg.range_end;
-        self.lease_secs = cfg.lease_secs;
         self.exhausted = false;
     }
 

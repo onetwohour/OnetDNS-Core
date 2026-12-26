@@ -20,7 +20,7 @@ fn read_persist_text(path: &std::path::Path) -> Option<String> {
         Ok(text) => Some(text),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => {
-            onetdns_core::warn!(event = "dhcp6.restore_failed", path = %path.display(), %error, "Could not read saved DHCPv6 leases; starting empty");
+            onetdns_core::warn!(event = "dhcp6.restore_failed", path = %path.display(), %error, "Could not read saved DHCPv6 leases; not using them");
             None
         }
     }
@@ -64,18 +64,22 @@ fn push_key(text: &mut String, key: &[u8]) {
     push_hex(text, &iaid);
 }
 
+/// [`read_leases6`], empty when it reads nothing.
+pub(super) fn load_leases6(path: &std::path::Path) -> HashMap<Box<[u8]>, Binding> {
+    read_leases6(path).unwrap_or_default()
+}
+
 /// Replays the file: each line says what one IA holds now, a lease or, with its key alone, nothing.
 /// One malformed line, or one giving an address another IA holds, discards the whole file: reading
-/// half would lose track of which addresses are out and give one address to two clients.
-pub(super) fn load_leases6(path: &std::path::Path) -> HashMap<Box<[u8]>, Binding> {
+/// half would lose track of which addresses are out and give one address to two clients. `None`
+/// when the file is missing or discarded.
+pub(super) fn read_leases6(path: &std::path::Path) -> Option<HashMap<Box<[u8]>, Binding>> {
     let mut out: HashMap<Box<[u8]>, Binding> = HashMap::new();
     let mut held = HashSet::new();
-    let Some(text) = read_persist_text(path) else {
-        return out;
-    };
+    let text = read_persist_text(path)?;
     let Some(text) = text.strip_prefix(LEASE_HEADER) else {
-        onetdns_core::warn!(event = "dhcp6.leases_restore_invalid", path = %path.display(), "DHCPv6 lease file does not match the current format; starting empty");
-        return out;
+        onetdns_core::warn!(event = "dhcp6.leases_restore_invalid", path = %path.display(), "DHCPv6 lease file does not match the current format; not using it");
+        return None;
     };
     let clocks = Clocks::now();
     let mut malformed = 0u64;
@@ -123,12 +127,12 @@ pub(super) fn load_leases6(path: &std::path::Path) -> HashMap<Box<[u8]>, Binding
             event = "dhcp6.leases_restore_invalid",
             path = %path.display(),
             malformed,
-            "DHCPv6 lease file is corrupted; starting empty"
+            "DHCPv6 lease file is corrupted; not using it"
         );
-        return HashMap::new();
+        return None;
     }
     out.retain(|_, binding| binding.expiry > clocks.uptime);
-    out
+    Some(out)
 }
 
 #[cfg(test)]

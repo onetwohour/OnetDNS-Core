@@ -26,7 +26,7 @@ use crate::config::{
     backend_uses_forward, install_restart, HotConfigApply, RestartHook, RestartHooks,
 };
 use crate::control_api::{issue_setup_code, JobRegistry};
-use crate::edge::{lease_sync_restart, reconcile_edge_services};
+use crate::edge::{lease_sync_restart, start_edge_services};
 use crate::error::{BoxResult, Context};
 use crate::native::config::{
     build_policy_engine, runtime_access_control, runtime_rate_limiters, telemetry_consumed,
@@ -622,7 +622,7 @@ impl Generation {
             let (dhcp, dhcp6) = (self.slots.dhcp.clone(), self.slots.dhcp6.clone());
             let mac_cache = shared.mac_cache.clone();
             Arc::new(move |next: &Config| {
-                reconcile_edge_services(next, &services, &dhcp, &dhcp6, &mac_cache)
+                start_edge_services(next, &services, &dhcp, &dhcp6, &mac_cache)
             })
         };
         self.exclusive

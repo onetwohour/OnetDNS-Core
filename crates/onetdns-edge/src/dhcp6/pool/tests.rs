@@ -223,6 +223,39 @@ fn an_offer_in_the_narrower_range_does_not_replace_the_lease_set_aside() {
 }
 
 #[test]
+/// A pool that serves again after another process served from its lease file must not hand out
+/// what that process leased.
+fn a_dhcp6_pool_that_serves_again_takes_in_the_leases_saved_since() {
+    let dir = ScratchDir::new();
+    let mut c = cfg();
+    c.lease_file = Some(dir.join("leases6"));
+    let mut before = Lease6Pool::new(&c);
+    let mut after = Lease6Pool::new(&c);
+    let leased = ia(b"after", [0; 4]);
+    let ip = after.offer(&leased).unwrap();
+    assert_eq!(after.lease(&leased, |_| true), Some(ip));
+    after.take_save().unwrap().write().unwrap();
+    before.take_lease_file();
+    assert!(
+        before.snapshot().is_empty(),
+        "빌려주지 않은 임대 파일을 다시 읽었습니다"
+    );
+
+    before.lend_lease_file();
+    before.take_lease_file();
+    assert_eq!(
+        before.snapshot().len(),
+        1,
+        "다른 프로세스가 저장한 임대를 다시 읽지 않았습니다"
+    );
+    assert_ne!(
+        before.offer(&ia(b"other", [0; 4])),
+        Some(ip),
+        "다른 프로세스가 빌려준 주소를 다른 단말에 제안합니다"
+    );
+}
+
+#[test]
 /// A declined address goes to no IA for a lease time, then is free again.
 fn a_declined_address_is_held_back_for_a_lease_time() {
     let mut c = cfg();

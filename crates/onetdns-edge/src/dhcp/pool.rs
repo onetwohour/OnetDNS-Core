@@ -15,7 +15,7 @@ use super::message::{valid_hostname, ClientIdentity};
 use super::names::{hostname_key, LeaseNameIndex, LeaseNames, NameMap, MAX_HOSTNAME};
 use super::store::{
     lease_file_text, load_leases, push_lease_line, push_removal_line, read_edited_reservations,
-    read_reservations, reservation_file_text, write_leases, ReservationSave,
+    read_leases, read_reservations, reservation_file_text, write_leases, ReservationSave,
 };
 use super::{DhcpConfig, Lease};
 use crate::lease_log::LeaseLog;
@@ -157,6 +157,20 @@ impl Leases {
         removed
     }
 
+    /// Takes `map` in place of the leases, keeping the name index and the holders others follow.
+    fn take(&mut self, map: HashMap<ClientIdentity, Lease>) {
+        let old = std::mem::replace(&mut self.map, map);
+        let mut names = self.names.write();
+        for lease in old.values() {
+            names.forget(lease);
+        }
+        for lease in self.map.values() {
+            names.learn(lease);
+        }
+        drop(names);
+        self.moved = true;
+    }
+
     fn publish_holders(&mut self) {
         if std::mem::take(&mut self.moved) {
             let holders = LeaseHolders::of(self.map.values());
@@ -222,6 +236,8 @@ pub struct LeasePool {
     dynamic_limited: bool,
     /// Earliest expiry among leases, offers and declines.
     next_expiry: u64,
+    /// Whether another process may have written the lease file since this pool last served.
+    lent: bool,
 }
 
 impl LeasePool {
@@ -268,6 +284,7 @@ impl LeasePool {
             cap,
             dynamic_limited: false,
             next_expiry: u64::MAX,
+            lent: false,
         };
         pool.revalidate_loaded_state();
         pool.rebuild_indexes();
@@ -309,6 +326,34 @@ impl LeasePool {
         self.revalidate_loaded_state();
         self.rebuild_indexes();
         Ok(self.stage_reservations())
+    }
+
+    /// Lets another process serve from the lease file until [`LeasePool::take_lease_file`].
+    pub fn lend_lease_file(&mut self) {
+        self.lent = true;
+    }
+
+    /// Reads a lent lease file again in place of the leases in memory, which it keeps when the
+    /// file is not used. Either way the next save writes the file whole: what it holds is not what
+    /// this pool wrote.
+    pub fn take_lease_file(&mut self) {
+        if !std::mem::take(&mut self.lent) {
+            return;
+        }
+        let Some(log) = self.leases.log.as_mut() else {
+            return;
+        };
+        log.mark_stale();
+        let path = log.path().to_path_buf();
+        match read_leases(&path) {
+            Some(leases) => self.leases.take(leases),
+            None => {
+                onetdns_core::warn!(event = "dhcp4.leases_reread_failed", path = %path.display(), "Could not take in the DHCP leases another process saved; keeping the leases this process had");
+            }
+        }
+        self.offers.clear();
+        self.revalidate_loaded_state();
+        self.rebuild_indexes();
     }
 
     /// Puts back the leases the last check set aside, unless their client or address has taken

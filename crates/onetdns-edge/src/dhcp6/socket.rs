@@ -34,6 +34,8 @@ pub fn spawn_dhcp6(
     use onetdns_core::MutexExt;
     use std::sync::atomic::Ordering;
     let sock = onetdns_core::udp::bind((Ipv6Addr::UNSPECIFIED, port))?;
+    // With the port ours, no other process still answers from the lease file.
+    pool.lock_recover().take_lease_file();
     join_dhcp6_multicast_with(cfg.interface_index, |group, interface| {
         sock.join_multicast_v6(group, interface)
     })?;

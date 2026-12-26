@@ -40,6 +40,11 @@ impl LeaseLog {
         self.file.path()
     }
 
+    /// For a file that may hold lines this log did not write: the next save writes it whole.
+    pub(crate) fn mark_stale(&mut self) {
+        self.stale = true;
+    }
+
     /// Adds a change: `line` writes one line, ending in a newline, converting times with the
     /// clocks it is given.
     pub(crate) fn note(&mut self, line: impl FnOnce(&mut String, Clocks)) {

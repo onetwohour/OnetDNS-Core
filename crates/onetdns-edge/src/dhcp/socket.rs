@@ -78,6 +78,8 @@ pub fn spawn_dhcp(
 ) -> std::io::Result<std::thread::JoinHandle<()>> {
     use onetdns_core::MutexExt;
     let sock = super::l2::bind_server_socket(cfg.server_ip, port)?;
+    // With the port ours, no other process still answers from the lease file.
+    pool.lock_recover().take_lease_file();
     sock.set_broadcast(true)?;
     let wait = onetdns_core::udp::RecvWait::new(Duration::from_millis(500));
     wait.install(&sock)?;

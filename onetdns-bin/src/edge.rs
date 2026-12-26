@@ -756,6 +756,36 @@ pub(crate) fn edge_service_keys(cfg: &Config) -> Vec<String> {
     keys
 }
 
+/// [`reconcile_edge_services`] for the edge part of what only one process runs. A kept DHCP pool
+/// whose service is stopped lends its lease file first: the part may come back from a successor
+/// that leased addresses from it.
+pub(crate) fn start_edge_services(
+    cfg: &Config,
+    services: &JobGroup,
+    dhcp_slot: &Arc<Mutex<Option<Arc<Mutex<dhcp::LeasePool>>>>>,
+    dhcp6_slot: &Arc<Mutex<Option<Arc<Mutex<dhcp6::Lease6Pool>>>>>,
+    mac_cache: &crate::os::mac::MacCache,
+) -> Result<(), String> {
+    let wanted = edge_service_keys(cfg);
+    let running = services.lock();
+    let stopped = |kind: &str| {
+        !wanted
+            .iter()
+            .any(|key| key.starts_with(kind) && running.contains(key))
+    };
+    let (dhcp_stopped, dhcp6_stopped) = (stopped("dhcp4:"), stopped("dhcp6:"));
+    drop(running);
+    let kept = dhcp_slot.lock_recover().clone();
+    if let Some(pool) = kept.filter(|_| dhcp_stopped) {
+        pool.lock_recover().lend_lease_file();
+    }
+    let kept = dhcp6_slot.lock_recover().clone();
+    if let Some(pool) = kept.filter(|_| dhcp6_stopped) {
+        pool.lock_recover().lend_lease_file();
+    }
+    reconcile_edge_services(cfg, services, dhcp_slot, dhcp6_slot, mac_cache)
+}
+
 /// Fails without stopping anything when the config is invalid. When a port cannot be opened it
 /// fails, and the caller must call again with the previous config. A port is never reopened
 /// before the previous thread ends, and the lease pool is kept, so the control API and the DNS
@@ -984,6 +1014,13 @@ mod tests {
     fn pool_saving_reservations_to(
         static_file: Option<std::path::PathBuf>,
     ) -> Arc<Mutex<dhcp::LeasePool>> {
+        pool_saving_to(None, static_file)
+    }
+
+    fn pool_saving_to(
+        lease_file: Option<std::path::PathBuf>,
+        static_file: Option<std::path::PathBuf>,
+    ) -> Arc<Mutex<dhcp::LeasePool>> {
         let dc = dhcp::DhcpConfig {
             server_ip: std::net::Ipv4Addr::new(192, 168, 1, 1),
             range_start: std::net::Ipv4Addr::new(192, 168, 1, 100),
@@ -996,10 +1033,58 @@ mod tests {
             boot_file: None,
             domain_name: None,
             dnr: Vec::new(),
-            lease_file: None,
+            lease_file,
             static_file,
         };
         Arc::new(Mutex::new(dhcp::LeasePool::new(&dc)))
+    }
+
+    #[test]
+    /// A pool whose service runs, as after a start that failed partway, keeps the file in step
+    /// itself; reading the file again would drop what it has not saved yet.
+    fn the_edge_part_lends_the_lease_file_of_a_stopped_pool_only() {
+        let dir = ScratchDir::new();
+        let kept = pool_saving_to(Some(dir.join("leases")), None);
+        let successor = pool_saving_to(Some(dir.join("leases")), None);
+        let identity = dhcp::ClientIdentity::from_text("id:0102").unwrap();
+        let ip = u32::from(std::net::Ipv4Addr::new(192, 168, 1, 100));
+        assert!(successor
+            .lock_recover()
+            .commit(&identity, [2, 0, 0, 0, 0, 1], ip, None));
+        dhcp::save_unlocked(&successor);
+        let cfg = Config {
+            dhcp_enable: true,
+            ..Config::default()
+        };
+        let services = JobGroup::default();
+        let slot = Arc::new(Mutex::new(Some(kept.clone())));
+        let start = || {
+            let mac_cache = crate::os::mac::MacCache::default();
+            start_edge_services(&cfg, &services, &slot, &Arc::default(), &mac_cache)
+        };
+        let reads_again = || {
+            kept.lock_recover().take_lease_file();
+            !kept.lock_recover().snapshot().is_empty()
+        };
+
+        services
+            .lock()
+            .register(edge_service_keys(&cfg).remove(0), Arc::default());
+        assert!(start().is_ok());
+        assert!(
+            !reads_again(),
+            "돌고 있는 서비스의 임대 파일을 다시 읽었습니다"
+        );
+
+        services.retire_all();
+        assert!(
+            start().is_err(),
+            "대조군이 무효입니다: 주소가 없는 설정으로 서비스를 띄웠습니다"
+        );
+        assert!(
+            reads_again(),
+            "멈춘 풀이 후임이 저장한 임대를 다시 읽지 않습니다"
+        );
     }
 
     #[test]
