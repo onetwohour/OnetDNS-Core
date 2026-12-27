@@ -87,7 +87,7 @@ const API_REQUIRED: &[&str] = &[
 
 const PERSIST_REQUIRED: &[&str] = &[
     "event = \"stats.restore_invalid_value\"",
-    "fn parse_stats_snapshot(",
+    "fn parse_stats(",
     "invalid_stats_file_is_not_partially_applied",
     "a_carried_state_with_a_malformed_value_is_rejected_whole",
 ];
@@ -100,8 +100,6 @@ const DASHBOARD_REQUIRED: &[&str] = &[
     "return {id:u.id,addr,proto:",
     "qlWindow:(st.qlWindow||100)+200",
     "dropped_log_events",
-    "dropped_stat_events",
-    "dropped_stream_events",
     "enum_labels_i18n",
     "detail:this.auditDetailText(e.detail)",
     "actor:String(e.actor||'system')",

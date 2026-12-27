@@ -69,7 +69,7 @@
   }
   [data-mobile="true"] [data-mhdr]{ gap:8px !important; }
   [data-mobile="true"] [data-hc]{ border:0 !important; }
-  [data-mobile="true"] [data-mbusy]{ position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); }
+  [data-mobile="true"] [data-mbusy], .od-unseen{ position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); }
   .od-page{ max-width:1120px; margin:0 auto; display:flex; flex-direction:column; gap:16px; min-width:0; }
   .od-cols{ display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,440px),1fr)); gap:16px; align-items:start; }
   .od-card{ background:var(--surface); border:1px solid var(--border); border-radius:6px; min-width:0; overflow:hidden; }
@@ -100,6 +100,20 @@
   .od-tr{ display:grid; align-items:center; padding:12px 20px; border-bottom:1px solid var(--border); animation:odRowGrow .42s cubic-bezier(.4,0,.2,1); }
   .od-tr:last-child{ border-bottom:0; }
   .od-empty{ padding:28px 20px; text-align:center; color:var(--muted); font-size:13px; }
+  .od-fit{ container-type:inline-size; }
+  .od-stats{ display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:16px; overflow-wrap:anywhere; }
+  .od-stat-value{ margin-top:10px; font-family:var(--font-mono); font-size:clamp(18px,6cqw,28px); font-weight:600; line-height:1; letter-spacing:-.02em; font-variant-numeric:tabular-nums; color:var(--fg); }
+  @container (min-width:640px){
+    .od-stats{ grid-template-columns:repeat(4,minmax(0,1fr)); gap:22px; }
+    .od-stats > * + *{ padding-left:22px; border-left:1px solid var(--border); }
+    .od-stat-value{ font-size:clamp(18px,3cqw,28px); }
+  }
+  .od-ticks{ display:flex; justify-content:space-between; height:12px; margin-top:6px; font-family:var(--font-mono); font-size:9px; white-space:nowrap; color:var(--faint); }
+  .od-ticks > *{ display:flex; justify-content:center; width:0; }
+  .od-ticks > :first-child{ justify-content:flex-start; }
+  .od-ticks > :last-child{ justify-content:flex-end; }
+  @container (max-width:380px){ .od-ticks > :nth-child(even){ display:none; } }
+  @container (max-width:210px){ .od-ticks > :nth-child(3){ display:none; } }
   .od-mono{ font-family:var(--font-mono); }
   .od-field{ display:flex; flex-direction:column; gap:6px; min-width:0; }
   .od-field > span{ font-size:12.5px; font-weight:600; color:var(--fg2); }
@@ -223,81 +237,79 @@
         <div style="min-width:0;display:flex;flex-direction:column;gap:16px">
 
 
-          <section class="od-card"><div class="od-body" style="display:grid;grid-template-columns:{{ g4 }};gap:{{ statGap }};padding:18px 20px">
+          <section class="od-card od-fit"><div class="od-body od-stats" style="padding:18px 20px">
             <sc-for list="{{ stats }}" as="s" hint-placeholder-count="4">
-              <div style="{{ s.cellStyle }}">
+              <div>
                 <div style="display:flex;align-items:center;gap:8px;color:var(--muted)">
                   <span style="display:flex;width:15px;height:15px;color:{{ s.color }}">{{ s.icon }}</span>
-                  <span style="font-size:12px; font-weight: 600; white-space: nowrap">{{ s.label }}</span>
+                  <span style="font-size:12px;font-weight:600">{{ s.label }}</span>
                 </div>
-                <div style="font-family: var(--font-mono); font-size: 28px; font-weight: 600; color: var(--fg); letter-spacing: -.02em; margin-top: 10px; line-height: 1; font-variant-numeric: tabular-nums">{{ s.value }}<span style="font-size:13px;color:var(--muted);margin-left:3px;font-weight:500">{{ s.unit }}</span></div>
-                <div style="font-size:12px;font-weight:600;margin-top:7px;color:{{ s.deltaColor }}">{{ s.delta }}</div>
+                <div class="od-stat-value">{{ s.value }}<span style="font-size:13px;color:var(--muted);margin-left:3px;font-weight:500">{{ s.unit }}</span></div>
+                <div style="font-size:12px;font-weight:600;margin-top:7px;color:{{ s.noteColor }}">{{ s.note }}</div>
               </div>
             </sc-for>
           </div></section>
 
 
           <section class="od-card">
-            <div class="od-head" style="flex-wrap:{{ chartHeadWrap }}"><span class="od-title" style="flex-basis:{{ chartTitleBasis }}">실시간 처리량</span>
-              <span class="od-desc">{{ qpsRangeLabel }}</span>
-              <span style="flex:1"></span>
-              <div style="display:flex;align-items:center;gap:12px;font-size:12px;color:var(--muted);margin-right:8px">
+            <div class="od-head"><span class="od-title">실시간 처리량</span>
+              <span class="od-desc">{{ graph.label }}</span>
+              <div style="display:flex;align-items:center;gap:12px;margin:0 8px 0 auto;font-size:12px;color:var(--muted)">
                 <span style="display:flex;align-items:center;gap:6px"><span style="width:9px;height:3px;border-radius:2px;background:var(--accent)"></span>질의</span>
                 <span style="display:flex;align-items:center;gap:6px"><span style="width:9px;height:3px;border-radius:2px;background:var(--block)"></span>차단</span>
               </div>
-              <div data-mtabs="" style="display:flex;margin-left:auto;gap:3px;background:var(--surface2);border:1px solid var(--border);border-radius:4px;padding:3px">
-                <sc-for list="{{ qpsRanges }}" as="r" hint-placeholder-count="3"><button data-readonly-safe="" onClick="{{ r.onClick }}" style="{{ r.style }}">{{ r.label }}</button></sc-for>
+              <div data-mtabs="" style="display:flex;gap:3px;background:var(--surface2);border:1px solid var(--border);border-radius:4px;padding:3px">
+                <sc-for list="{{ graphRanges }}" as="r" hint-placeholder-count="5"><button data-readonly-safe="" aria-pressed="{{ r.on }}" onClick="{{ r.onClick }}" style="{{ r.style }}">{{ r.label }}</button></sc-for>
               </div>
             </div>
-            <div class="od-body" style="display:flex;gap:9px;align-items:flex-start">
-              <div style="display:flex;flex-direction:column;justify-content:space-between;height:120px;flex:0 0 30px;text-align:right;padding:2px 0">
-                <sc-for list="{{ yTicks }}" as="t" hint-placeholder-count="5"><span style="font-family:var(--font-mono);font-size:9px;color:var(--faint);line-height:1;white-space:nowrap">{{ t }}</span></sc-for>
+            <sc-if value="{{ graph.empty }}"><div class="od-body"><div style="display:flex;align-items:center;justify-content:center;height:138px;font-size:13px;color:var(--muted)">{{ graph.empty }}</div></div></sc-if>
+            <sc-if value="{{ graph.shown }}"><div class="od-body" style="display:flex;gap:9px;align-items:flex-start">
+              <div style="display:flex;flex-direction:column;justify-content:space-between;height:120px;min-width:30px;text-align:right;padding:2px 0;font-family:var(--font-mono);font-size:9px;line-height:1;white-space:nowrap;color:var(--faint)">
+                <sc-for list="{{ graph.yTicks }}" as="t" hint-placeholder-count="5"><span>{{ t }}</span></sc-for>
               </div>
-              <div style="flex:1;min-width:0">
-                <div onMouseMove="{{ onChartHover }}" onMouseLeave="{{ onChartLeave }}" onKeyDown="{{ onChartKeyDown }}" role="img" tabIndex="0" aria-label="{{ chartSummary }}" style="position:relative;height:120px;width:100%;cursor:crosshair">
-                  <svg viewBox="0 0 600 100" preserveAspectRatio="none" style="width:100%;height:100%;display:block;overflow:hidden">
-                    <defs>
-                      <linearGradient id="qpsg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="var(--accent)" stop-opacity="0.10"></stop><stop offset="1" stop-color="var(--accent)" stop-opacity="0"></stop></linearGradient>
-                      <linearGradient id="qpsb" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="var(--block)" stop-opacity="0.08"></stop><stop offset="1" stop-color="var(--block)" stop-opacity="0"></stop></linearGradient>
-                    </defs>
-                    <sc-for list="{{ gridYs }}" as="gy" hint-placeholder-count="5"><line x1="0" y1="0" data-dc-bind-y1="{{ gy }}" x2="600" y2="0" data-dc-bind-y2="{{ gy }}" stroke="var(--border)" stroke-width="0.6" vector-effect="non-scaling-stroke"></line></sc-for>
-                    <g ref="{{ scrollG }}" style="will-change:transform">
-                      <path d="" data-dc-bind-d="{{ qpsArea }}" fill="url(#qpsg)"></path>
-                      <path d="" data-dc-bind-d="{{ qpsBlockedArea }}" fill="url(#qpsb)"></path>
-                      <path d="" data-dc-bind-d="{{ qpsBlockedPath }}" fill="none" stroke="var(--block)" stroke-width="1.4" stroke-linejoin="round" stroke-linecap="round" vector-effect="non-scaling-stroke"></path>
-                      <path d="" data-dc-bind-d="{{ qpsPath }}" fill="none" stroke="var(--accent)" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round" vector-effect="non-scaling-stroke"></path>
-                    </g>
-                  </svg>
-                  <div ref="{{ guideRef }}" style="position:absolute;top:0;bottom:0;width:1px;background:var(--fg2);opacity:0;pointer-events:none;transition:opacity .12s"></div>
-                  <div ref="{{ dotRef }}" style="position:absolute;width:9px;height:9px;border-radius:50%;background:var(--accent);border:2px solid var(--surface);opacity:0;pointer-events:none;transform:translate(-50%,-50%);box-shadow:0 0 0 3px color-mix(in srgb,var(--accent) 22%,transparent)"></div>
-                  <div ref="{{ tipRef }}" style="position:absolute;top:4px;opacity:0;pointer-events:none;background:var(--fg);color:var(--bg);font-family:var(--font-mono);font-size:12px;font-weight:600;padding:5px 9px;border-radius:2px;white-space:nowrap;box-shadow:var(--shadow);z-index:4;transition:opacity .12s"></div>
+              <div class="od-fit" style="flex:1;min-width:0">
+                <div style="position:relative">
+                  <div role="img" tabIndex="0" aria-label="실시간 처리량 차트. 방향키로 시점을 탐색할 수 있습니다." aria-describedby="graph-now" onMouseMove="{{ onGraphMove }}" onMouseLeave="{{ onGraphLeave }}" onBlur="{{ onGraphLeave }}" onKeyDown="{{ onGraphKey }}" style="height:120px;cursor:crosshair">
+                    <svg viewBox="0 0 600 100" preserveAspectRatio="none" style="width:100%;height:100%;display:block;overflow:hidden">
+                      <defs>
+                        <linearGradient id="qpsg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="var(--accent)" stop-opacity="0.10"></stop><stop offset="1" stop-color="var(--accent)" stop-opacity="0"></stop></linearGradient>
+                        <linearGradient id="qpsb" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="var(--block)" stop-opacity="0.08"></stop><stop offset="1" stop-color="var(--block)" stop-opacity="0"></stop></linearGradient>
+                      </defs>
+                      <sc-for list="{{ graph.gridYs }}" as="gy" hint-placeholder-count="5"><line x1="0" y1="0" data-dc-bind-y1="{{ gy }}" x2="600" y2="0" data-dc-bind-y2="{{ gy }}" stroke="var(--border)" stroke-width="0.6" vector-effect="non-scaling-stroke"></line></sc-for>
+                      <g id="graph-curves" style="will-change:transform">
+                        <path d="" data-dc-bind-d="{{ graph.queriesArea }}" fill="url(#qpsg)"></path>
+                        <path d="" data-dc-bind-d="{{ graph.blockedArea }}" fill="url(#qpsb)"></path>
+                        <path d="" data-dc-bind-d="{{ graph.blockedPath }}" fill="none" stroke="var(--block)" stroke-width="1.4" stroke-linejoin="round" stroke-linecap="round" vector-effect="non-scaling-stroke"></path>
+                        <path d="" data-dc-bind-d="{{ graph.queriesPath }}" fill="none" stroke="var(--accent)" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round" vector-effect="non-scaling-stroke"></path>
+                      </g>
+                    </svg>
+                  </div>
+                  <sc-if value="{{ graph.mark }}">
+                    <div aria-hidden="true" style="position:absolute;top:0;bottom:0;left:{{ graph.mark.left }};width:1px;background:var(--fg2);pointer-events:none"></div>
+                    <div aria-hidden="true" style="position:absolute;left:{{ graph.mark.left }};top:{{ graph.mark.top }};width:9px;height:9px;border-radius:50%;background:var(--accent);border:2px solid var(--surface);pointer-events:none;transform:translate(-50%,-50%);box-shadow:0 0 0 3px color-mix(in srgb,var(--accent) 22%,transparent)"></div>
+                    <div id="graph-tip" aria-hidden="true" style="position:absolute;top:4px;left:{{ graph.mark.left }};transform:{{ graph.mark.shift }};width:max-content;max-width:100%;pointer-events:none;background:var(--fg);color:var(--bg);font-family:var(--font-mono);font-size:12px;font-weight:600;padding:5px 9px;border-radius:2px;box-shadow:var(--shadow);z-index:4">{{ graph.mark.text }}</div>
+                  </sc-if>
                 </div>
-                <div style="display:flex;justify-content:space-between;margin-top:6px">
-                  <sc-for list="{{ xTicks }}" as="t" hint-placeholder-count="5"><span style="font-family:var(--font-mono);font-size:9px;color:var(--faint);white-space:nowrap">{{ t }}</span></sc-for>
-                </div>
+                <div class="od-ticks"><sc-for list="{{ graph.xTicks }}" as="t" hint-placeholder-count="5"><span>{{ t }}</span></sc-for></div>
+                <span id="graph-now" style="display:none">{{ graph.now }}</span>
+                <span id="graph-picked" role="status" class="od-unseen">{{ graph.picked }}</span>
               </div>
-            </div>
+            </div></sc-if>
           </section>
 
 
-          <div style="display:grid;grid-template-columns:{{ g2 }};gap:16px;align-items:start">
+          <div class="od-cols">
             <section class="od-card">
               <div class="od-head"><span class="od-title">응답 결과</span></div>
-              <div class="od-body" style="display:flex;align-items:center;gap:16px">
-                <svg viewBox="-10 -10 120 120" style="width:150px;height:150px;flex:0 0 150px;overflow:visible">
-                  <circle cx="50" cy="50" r="44" fill="none" stroke="var(--border)" stroke-width="0.6"></circle>
-                  <sc-for list="{{ actionPetals }}" as="p" hint-placeholder-count="3">
-                    <path d="" data-dc-bind-d="{{ p.d }}" style="transition:d .6s ease" fill="{{ p.color }}" fill-opacity="0.88" stroke="var(--surface)" stroke-width="0.9"></path>
-                    <text x="0" data-dc-bind-x="{{ p.lx }}" y="0" data-dc-bind-y="{{ p.ly }}" font-size="6" font-weight="600" fill="var(--muted)" text-anchor="middle" dominant-baseline="middle">{{ p.label }}</text>
-                  </sc-for>
-                </svg>
-                <div style="flex:1;display:flex;flex-direction:column;gap:9px">
-                  <sc-for list="{{ actionRows }}" as="a" hint-placeholder-count="3">
+              <div class="od-body" style="display:flex;flex-wrap:wrap;align-items:center;gap:16px">
+                {{ answersEl }}
+                <div style="flex:1 1 210px;display:flex;flex-direction:column;gap:9px">
+                  <sc-for list="{{ answerRows }}" as="a" key="{{ a.kind }}" hint-placeholder-count="3">
                     <div style="display:flex;align-items:center;gap:9px;font-size:12px">
                       <span style="width:9px;height:9px;border-radius:4px;background:{{ a.color }};flex:0 0 9px"></span>
-                      <span style="flex:1;color:var(--fg2);font-weight:500">{{ a.label }}</span>
-                      <span style="font-family:var(--font-mono);color:var(--fg);font-weight:600;font-variant-numeric:tabular-nums">{{ a.valueFmt }}</span>
-                      <span style="font-family:var(--font-mono);color:var(--muted);width:38px;text-align:right;font-variant-numeric:tabular-nums">{{ a.pct }}%</span>
+                      <span style="flex:1;min-width:0;overflow-wrap:anywhere;color:var(--fg2);font-weight:500">{{ a.label }}</span>
+                      <span style="font-family:var(--font-mono);color:var(--fg);font-weight:600;font-variant-numeric:tabular-nums">{{ a.countText }}</span>
+                      <span style="font-family:var(--font-mono);color:var(--muted);width:38px;text-align:right;font-variant-numeric:tabular-nums">{{ a.percent }}%</span>
                     </div>
                   </sc-for>
                 </div>
@@ -310,8 +322,8 @@
                   <div>
                     <div style="display:flex;align-items:center;gap:8px;font-size:12.5px;margin-bottom:5px">
                       <span style="font-family:var(--font-mono);font-weight:600;color:var(--fg);flex:0 0 72px">{{ t.label }}</span>
-                      <span style="flex:1;color:var(--muted);font-size:12px">{{ t.desc }}</span>
-                      <span style="font-family:var(--font-mono);color:var(--fg2);font-weight:600;font-variant-numeric:tabular-nums">{{ t.valueFmt }}</span>
+                      <span style="flex:1;min-width:0;overflow-wrap:anywhere;color:var(--muted);font-size:12px">{{ t.desc }}</span>
+                      <span style="font-family:var(--font-mono);color:var(--fg2);font-weight:600;font-variant-numeric:tabular-nums">{{ t.count }}</span>
                     </div>
                     <div style="height:6px;border-radius:4px;background:var(--surface2);overflow:hidden"><span style="{{ t.barStyle }}"></span></div>
                   </div>
@@ -322,22 +334,22 @@
 
 
           <div>
-            <div style="display:grid;grid-template-columns:{{ topListCols }};gap:16px;align-items:start">
+            <div class="od-cols" style="grid-template-columns:{{ rankings.columns }}">
               <section class="od-card">
                 <div class="od-head"><span class="od-title">가장 많이 조회한 도메인</span></div>
-                <div class="od-body" style="padding:4px 20px 12px">{{ topDomainsEl }}</div>
+                <div class="od-body" style="padding:4px 20px 12px">{{ rankings.domains }}</div>
               </section>
               <section class="od-card">
                 <div class="od-head"><span class="od-title">차단된 가장 많이 조회한 도메인</span></div>
-                <div class="od-body" style="padding:4px 20px 12px">{{ topBlockedEl }}</div>
+                <div class="od-body" style="padding:4px 20px 12px">{{ rankings.blocked }}</div>
               </section>
               <section class="od-card">
-                <div class="od-head"><span class="od-title">질의가 많은 클라이언트</span></div>
-                <div class="od-body" style="padding:4px 20px 12px">{{ topClientsEl }}</div>
+                <div class="od-head"><span class="od-title">질의가 많은 클라이언트</span><span class="od-desc">{{ rankings.clientsNote }}</span></div>
+                <div class="od-body" style="padding:4px 20px 12px">{{ rankings.clients }}</div>
               </section>
-              <sc-if value="{{ showTopRules }}"><section class="od-card">
+              <sc-if value="{{ rankings.showRules }}"><section class="od-card">
                 <div class="od-head"><span class="od-title">규칙 적중 상위</span></div>
-                <div class="od-body" style="padding:4px 20px 12px">{{ topRulesEl }}</div>
+                <div class="od-body" style="padding:4px 20px 12px">{{ rankings.rules }}</div>
               </section></sc-if>
             </div>
           </div>

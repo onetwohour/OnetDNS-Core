@@ -83,7 +83,7 @@ class Component extends DCLogic {
     view.updated(prevState);
     if(turned||prevState&&prevState.lang!==this.state.lang)this.showTitle();
     if(turned&&this.state.loggedIn){view.opened();document.getElementById('main-content').scrollTop=0;document.getElementById('view-title').focus();}
-    this.overlays.updated(prevState);this.toasts.updated(prevState);
+    this.stream.updated(prevState);this.overlays.updated(prevState);this.toasts.updated(prevState);
     this.syncReadonlyControls();requestAnimationFrame(this.language.localizeDom);
   }
   showTitle(){ document.title=this.openView().title()+' · OnetDNS'; }

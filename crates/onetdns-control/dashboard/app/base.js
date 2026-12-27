@@ -13,12 +13,12 @@ const ACT = {
   refused:{label:'거절',c:'var(--warn)',bg:'var(--warn-bg)'}
 };
 const TRANSPORT = {
-  'do53-udp':{label:'UDP',desc:'암호화하지 않은 DNS(포트 53)',color:'var(--tr-udp)'},
-  'do53-tcp':{label:'TCP',desc:'암호화하지 않은 DNS(포트 53)',color:'var(--tr-tcp)'},
-  'doh':{label:'DoH',desc:'HTTPS / 포트 443',color:'var(--tr-doh)'},
-  'doh3':{label:'DoH3',desc:'HTTP/3 / QUIC',color:'var(--tr-doh3)'},
-  'dot':{label:'DoT',desc:'TLS / 포트 853',color:'var(--tr-dot)'},
-  'doq':{label:'DoQ',desc:'QUIC / 포트 853',color:'var(--tr-doq)'},
+  'do53-udp':{label:'UDP',desc:'암호화하지 않은 DNS',color:'var(--tr-udp)'},
+  'do53-tcp':{label:'TCP',desc:'암호화하지 않은 DNS',color:'var(--tr-tcp)'},
+  'doh':{label:'DoH',desc:'HTTPS',color:'var(--tr-doh)'},
+  'doh3':{label:'DoH3',desc:'HTTP/3',color:'var(--tr-doh3)'},
+  'dot':{label:'DoT',desc:'TLS',color:'var(--tr-dot)'},
+  'doq':{label:'DoQ',desc:'QUIC',color:'var(--tr-doq)'},
   'dnscrypt':{label:'DNSCrypt',desc:'UDP · TCP',color:'var(--tr-dnscrypt)'}
 };
 // DNS flags by their name in the query log, with how the dashboard shows them.

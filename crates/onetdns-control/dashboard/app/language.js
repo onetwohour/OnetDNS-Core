@@ -82,5 +82,7 @@ class Language extends Part {
     const at=new Date(ms),offset=new Intl.DateTimeFormat('en',{timeZoneName:'shortOffset'}).formatToParts(at).find(part=>part.type==='timeZoneName').value;
     return `${at.toLocaleDateString(this.locale())} ${this.fmtClock(ms)} ${offset}`;
   }
+  /** The time from one moment to another to the minute, with `more` of Intl.DateTimeFormat's parts. */
+  fmtSpan(from,to,more){ return new Intl.DateTimeFormat(this.locale(),{hourCycle:'h23',hour:'2-digit',minute:'2-digit',...more}).formatRange(from,to); }
   fmtClock(ms){ const d=new Date(ms),p=n=>String(n).padStart(2,'0'); return p(d.getHours())+':'+p(d.getMinutes())+':'+p(d.getSeconds()); }
 }

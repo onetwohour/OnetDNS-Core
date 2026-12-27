@@ -141,77 +141,6 @@ def classes_of(logic: str) -> dict[str, str]:
     return dict(re.findall(r"^class (\w+)[^\n]*\{\n(.*?)^\}", logic, re.S | re.M))
 
 
-def check_live_chart_buckets_are_time_anchored(logic: str) -> None:
-    """Old chart columns must not change while their data does not.
-
-    The per-second samples live in a ring that drops from the front once it is
-    full. Bucketing by array index therefore re-averages a sliding window every
-    tick: columns wobble even where the data is settled, and the bucket id stops
-    advancing once the ring saturates, which also kills the slide animation.
-    Anchoring buckets to wall time fixes both. This runs the shipped code twice,
-    one second apart inside the same bucket, and requires the settled columns to
-    come out identical.
-    """
-    begin = logic.find("      bs=Math.max(1,Math.round((liveSec/tickSec)/VIS));")
-    if begin < 0:
-        fail("live chart bucketing not found; the throughput chart cannot be checked")
-    end = logic.find("\n    }\n    this._colKey=lastB;", begin)
-    if end < 0:
-        fail("live chart bucketing not delimited as expected")
-
-    got = run_logic(
-        logic,
-        """
-  function build(qps, qpsBlocked, qpsT, nowMs) {
-    const VIS = 58, tickSec = 1, liveSec = 300;
-    let cols = [], bs = 1, lastB = 0;
-    (function () {
-"""
-        + logic[begin:end]
-        + """
-    }).call({ app: { stream: { qps, qpsBlocked, qpsT } } });
-    return { cols, bs, lastB };
-  }
-  const N = 1300, t0 = 1700000000000;
-  const qps = [], blocked = [], ts = [];
-  for (let i = 0; i < N; i++) { qps.push((i % 17) + 1); blocked.push(i % 3); ts.push(t0 + i * 1000); }
-  let prev = null, pairs = 0, moved = 0, advanced = false;
-  for (let k = 0; k < 20; k++) {
-    const cur = build(qps, blocked, ts, t0 + (N - 1 + k) * 1000);
-    if (prev && prev.lastB === cur.lastB) {
-      pairs++;
-      for (let i = 0; i < cur.cols.length - 1; i++) {
-        if (Math.abs(prev.cols[i].q - cur.cols[i].q) > 1e-9) moved++;
-      }
-    }
-    if (prev && cur.lastB > prev.lastB) advanced = true;
-    prev = cur;
-    qps.shift(); blocked.shift(); ts.shift();
-    qps.push((k % 11) + 1); blocked.push(k % 2); ts.push(t0 + (N + k) * 1000);
-  }
-  return { pairs, moved, advanced };
-""",
-    )
-
-    if got["pairs"] < 2:
-        fail(
-            "chart bucket ids never held still across a tick, so this check proved "
-            "nothing; the bucket size assumption changed"
-        )
-    if got["moved"]:
-        fail(
-            "live chart columns move while their data is settled: "
-            f"{got['moved']} older-column values changed across {got['pairs']} "
-            "ticks inside one bucket. Anchor the buckets to wall time, not to the "
-            "sample array index."
-        )
-    if not got["advanced"]:
-        fail(
-            "chart bucket id never advances once the sample ring is full, so the "
-            "chart redraws instead of sliding. Derive it from the clock."
-        )
-
-
 def check_chart_curve_stays_in_band(logic: str) -> None:
     """The throughput curve must not spill outside the drawable band.
 
@@ -243,6 +172,58 @@ def check_chart_curve_stays_in_band(logic: str) -> None:
             f"{span['min']:.2f}..{span['max']:.2f}, allowed {lo}..{hi}. "
             "Clamp the Bezier control points, or the chart clips peaks flat."
         )
+
+
+def check_blocked_curve_stays_below_the_total(logic: str) -> None:
+    """The blocked curve must not rise above the curve of all queries between two bins.
+
+    Each curve is smoothed on its own. Where the total is flat and the blocked count dips on
+    both sides of a stretch, its tangents bulge upwards, and more queries look blocked than
+    came in.
+    """
+    over = run_logic(
+        logic,
+        """
+  const view = new DashboardView({}), at = (ys) => ys.map((y, i) => [i * 10, y]);
+  const total = at([20, 20, 20, 20, 60, 90, 90]), blocked = at([70, 20, 20, 70, 60, 90, 98]);
+  const all = view.curve(total, 1.5, 98.5), part = view.curve(blocked, 1.5, 98.5, total);
+  const height = (from, [, a, , b, , to], t) =>
+    (1 - t) ** 3 * from + 3 * (1 - t) ** 2 * t * a + 3 * (1 - t) * t * t * b + t ** 3 * to;
+  let over = 0;
+  for (let i = 0; i < all.length; i++)
+    for (let t = 0; t <= 1; t += 0.05)
+      over = Math.max(over, height(total[i][1], all[i], t) - height(blocked[i][1], part[i], t));
+  return over;
+""",
+    )
+    if over > 1e-9:
+        fail(f"the blocked curve rises {over:.2f} above the curve of all queries between two bins")
+
+
+def check_small_answer_shares_are_drawn(logic: str) -> None:
+    """Each slice of the answer chart runs forward, and no two names lie on each other.
+
+    The gap between slices was once wider than a small slice, which turned its ends around, and
+    the names of small neighbours were printed over each other.
+    """
+    drawn = run_logic(
+        logic,
+        """
+  const view = new DashboardView({}), label = '정상 응답';
+  const slices = view.answerSlices([100000, 1, 1000, 1000].map((count, i) => ({ kind: 'k' + i, label, count })));
+  const names = view.answerNames(slices), overlaps = (a, b) =>
+    Math.abs(a.x - b.x) < (a.width + b.width) / 2 && Math.abs(a.y - b.y) < 7;
+  return {
+    turned: slices.filter((slice) => slice.to <= slice.from).map((slice) => slice.kind),
+    overlapping: names.filter((a, i) => names.slice(i + 1).some((b) => overlaps(a, b))).length,
+    named: names.map((name) => name.kind),
+  };
+""",
+    )
+    if drawn["turned"]:
+        fail(f"slices of the answer chart end before they start: {drawn['turned']}")
+    if drawn["overlapping"] or "k0" not in drawn["named"]:
+        fail(f"names around the answer chart lie on each other or the largest has none: {drawn}")
 
 
 def check_chart_axis_labels_are_evenly_spaced(logic: str) -> None:
@@ -1047,7 +1028,8 @@ def main() -> None:
 
     check_chart_curve_stays_in_band(logic)
     check_chart_axis_labels_are_evenly_spaced(logic)
-    check_live_chart_buckets_are_time_anchored(logic)
+    check_blocked_curve_stays_below_the_total(logic)
+    check_small_answer_shares_are_drawn(logic)
     check_setting_boxes_stage_what_they_stand_for(logic)
     check_an_apply_keeps_later_edits(logic)
     check_cluster_proposals_follow_the_schema(logic)

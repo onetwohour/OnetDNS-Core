@@ -44,10 +44,7 @@ const RENDER_DATA_LITERALS: &[(&str, &str)] = &[
     ("label", "속도 제한"),
     ("label", "실패"),
     ("label", "거절"),
-    ("desc", "암호화하지 않은 DNS(포트 53)"),
-    ("desc", "HTTPS / 포트 443"),
-    ("desc", "TLS / 포트 853"),
-    ("desc", "QUIC / 포트 853"),
+    ("desc", "암호화하지 않은 DNS"),
     ("name", "이름"),
 ];
 

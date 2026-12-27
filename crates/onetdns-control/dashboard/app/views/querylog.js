@@ -145,9 +145,10 @@ class QueryLogView extends View {
     return since==null?this.tr('{time}까지',{time:to}):moment(Number(since))+' ~ '+to;
   }
   qlLostText(){
-    const {m,qlSearch}=this.state,fmt=n=>this.app.language.fmt(n),parts=[];
-    if(m.droppedLog>0)parts.push(this.tr('서버가 기록하지 못한 질의 {count}개',{count:fmt(m.droppedLog)}));
-    if(qlSearch&&m.droppedStore>0)parts.push(this.tr('디스크에 저장하지 못한 질의 {count}개',{count:fmt(m.droppedStore)}));
+    const {metrics,qlSearch}=this.state,fmt=n=>this.app.language.fmt(n),parts=[];
+    if(!metrics)return '';
+    if(metrics.dropped_log_events)parts.push(this.tr('서버가 기록하지 못한 질의 {count}개',{count:fmt(metrics.dropped_log_events)}));
+    if(qlSearch&&metrics.dropped_store_events)parts.push(this.tr('디스크에 저장하지 못한 질의 {count}개',{count:fmt(metrics.dropped_store_events)}));
     return parts.join(' · ');
   }
   qlRowsEl(rows,cards){

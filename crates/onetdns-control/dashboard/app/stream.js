@@ -11,28 +11,9 @@ class Stream extends Part {
   // How many messages of each type the socket brought.
   _heard = {};
   _pendingEvents = [];
-  qps = [];
-  qpsBlocked = [];
-  qpsT = [];
-  tally = { domains:{}, blocked:{}, clients:{} };
-  initial(){
-    return {
-      connectionState:'connecting',restOnline:false,streamOnline:false,historyByRange:{},log:[],
-      m:{ total:0, resolved:0, blocked:0, rewritten:0, denied:0, throttled:0, servfail:0, refused:0, byTransport:{}, avgLatency:0, cacheHit:0, clients:0, droppedLog:0, droppedStream:0, droppedStore:0, persistFailures:0 },
-      jobs:[]
-    };
-  }
+  /** `metrics`, `top` and `history` are as the server last gave them, null before it did. */
+  initial(){ return {connectionState:'connecting',restOnline:false,streamOnline:false,metrics:null,top:null,history:null,jobs:[],log:[]}; }
   start(){
-    this._qWin=0;
-    this._bWin=0;
-    this._lastTick=Date.now();
-    const t0=Date.now();
-    for(let i=0;i<300;i++){
-      this.qps.push(0);
-      this.qpsBlocked.push(0);
-      this.qpsT.push(t0-(300-i)*1000);
-    }
-    this.app.every(1000,()=>this.tick());
     this.app.every(10000,()=>{
       if(!this.state.loggedIn||this.state.streamOnline)return;
       // REST가 다시 답하는데 실시간 연결만 죽어 있으면 늘어난 재연결 간격을 되돌리고 곧장 붙는다.
@@ -55,29 +36,21 @@ class Stream extends Part {
     this._socketClosed=true;
     if(this._ws){this._ws.onclose=null;try{this._ws.close();}catch(e){}this._ws=null;}
     this._lastSeq=0;this._deletedBelow=0;
-    this.tally={domains:{},blocked:{},clients:{}};
-    this.qps.fill(0);this.qpsBlocked.fill(0);this._qWin=0;this._bWin=0;
+  }
+  /** The range of the graph on the screen, if it has one. */
+  graphRange(state){ return state.view==='dashboard'?state.qpsRange:null; }
+  /** Called after each render. The server sends the history of one graph, until it is asked for another or none. */
+  updated(prevState){
+    const range=this.graphRange(this.state);
+    if(!prevState||range===this.graphRange(prevState))return;
+    this.sendSocket({type:'history',range});
+    if(range&&this.state.loggedIn&&!this.state.streamOnline)this.loadHistory();
   }
   sendSocket(message){
     if(this._ws&&this._ws.readyState===WebSocket.OPEN) this._ws.send(JSON.stringify(message));
   }
-  applyMetrics(x){
-    if(!x) return;
-    this.setState(s=>{
-      const m={...s.m,total:x.total||0,resolved:x.resolved||0,blocked:x.blocked||0,denied:x.denied||0,
-        throttled:x.throttled||0,servfail:x.servfail||0,rewritten:x.rewritten||0,refused:x.refused||0,byTransport:x.by_transport||{},
-        droppedLog:x.dropped_log_events||0,droppedStat:x.dropped_stat_events||0,droppedStream:x.dropped_stream_events||0,droppedStore:x.dropped_store_events||0,persistFailures:x.persist_failures||0};
-      if(x.cache_hit_pct!=null){const value=Number(x.cache_hit_pct);m.cacheHit=Number.isFinite(value)?Math.max(0,Math.min(100,value)):0;}
-      if(x.avg_latency_ms!=null){const value=Number(x.avg_latency_ms);m.avgLatency=Number.isFinite(value)?Math.max(0,value):0;}
-      return {m};
-    });
-  }
-  applyTop(b){
-    if(!b) return;
-    const mk=(arr)=>{const out={};(arr||[]).forEach(pair=>{out[this.app.language.stripDot(pair[0])]=pair[1];});return out;};
-    this.tally.domains=mk(b.domains);this.tally.blocked=mk(b.blocked);this.tally.clients=mk(b.clients);
-    this.setState(s=>({m:{...s.m,clients:Object.keys(this.tally.clients).length}}));
-  }
+  // The range may have changed since this history was asked for.
+  applyHistory(history){ if(history.range_secs===this.graphRange(this.state))this.setState({history}); }
   applyJobs(items){
     if(!Array.isArray(items)) return;
     this.setState({jobs:items.map(j=>({id:j.id,kind:j.kind||'',status:j.status||'unknown',created:Number(j.created)||0,result:j.result||''}))});
@@ -94,23 +67,14 @@ class Stream extends Part {
       if(message.replay_gap){this._lastSeq=0;this._deletedBelow=0;}
       return;
     }
-    if(message.type==='snapshot'){
-      this.applyMetrics(message.data&&message.data.metrics);
-      return;
-    }
-    if(message.type==='top'){this.applyTop(message.data);return;}
-    if(message.type==='jobs'){this.applyJobs(message.data);return;}
-    if(message.type==='history'&&message.data&&Array.isArray(message.data.points)){
-      const range=Number(message.data.range_secs)||this.state.qpsRange;
-      const points=message.data.points.map(p=>({ts_ms:Number(p.ts_ms)||0,queries:Number(p.queries)||0,blocked:Number(p.blocked)||0,avg_latency_ms:Number(p.avg_latency_ms)||0,cache_hit_pct:Number(p.cache_hit_pct)||0}));
-      const bucketSecs=Number(message.data.bucket_secs)||0;
-      this.setState(s=>({historyByRange:{...s.historyByRange,[range]:{points,bucketSecs}}}));
-      return;
-    }
-    if(message.type==='query'&&message.event){
+    if(message.type==='snapshot')return this.setState({metrics:message.data.metrics});
+    if(message.type==='top')return this.setState({top:message.data});
+    if(message.type==='history')return this.applyHistory(message.data);
+    if(message.type==='jobs')return this.applyJobs(message.data);
+    if(message.type==='query'){
       const query=this.transform(message.event);
       this._lastSeq=Math.max(this._lastSeq,query.seq);
-      this.ingest(query,!message.replay);
+      this.ingest(query);
     }
   }
   openSocket(){
@@ -127,7 +91,7 @@ class Stream extends Part {
       if(this._ws!==socket||generation!==this.app.api._sessionGeneration)return;
       this._socketRetryMs=1000;this._restartUntil=0;
       this.setState({streamOnline:true,connectionState:'online'});
-      this.sendSocket({type:'history',range:this.state.qpsRange});
+      this.sendSocket({type:'history',range:this.graphRange(this.state)});
     };
     socket.onmessage=(event)=>{if(this._ws!==socket||generation!==this.app.api._sessionGeneration)return;try{const message=JSON.parse(event.data);this._heard[message.type]=(this._heard[message.type]||0)+1;this.handleSocketMessage(message);}catch(e){}};
     socket.onerror=()=>{if(this._ws===socket)socket.close();};
@@ -177,11 +141,7 @@ class Stream extends Part {
     return [...byId.values()].sort((a,b)=>b.tsMs-a.tsMs||b.seq-a.seq).slice(0,LOG_CAP);
   }
   // Events are applied in batches: a render per query freezes the page under load.
-  ingest(e,countRate=true){
-    if(countRate){
-      this._qWin=(this._qWin||0)+1;
-      if(e.action==='blocked') this._bWin=(this._bWin||0)+1;
-    }
+  ingest(e){
     if(e.seq<this._deletedBelow)return;
     const pending=this._pendingEvents;
     pending.push(e);
@@ -218,41 +178,36 @@ class Stream extends Part {
   }
   /** Taken before a request: whether the socket brought no newer message of a type since. */
   quietSocket(){ const heard={...this._heard}; return type=>heard[type]===this._heard[type]; }
-  /** Reads what the socket brings while it is down. */
+  /** Reads what the socket brings while it is down. Returns whether the server answered. */
   async loadDashboardFallback(){
     if(this._dashboardFallbackLoading||!this.state.loggedIn)return false;
     this._dashboardFallbackLoading=true;
-    const quiet=this.quietSocket();
-    try{
-      const range=Number(this.state.qpsRange)||60;
-      const [stats,top,history,jobs]=await Promise.all([
-        this.apiGet('/v1/stats',true),this.apiGet('/v1/top',true),this.apiGet('/v1/stats/history/'+range,true),this.apiGet('/v1/jobs',true)
-      ]);
-      if(stats.ok&&stats.body){
-        this.applyRecentEvents(stats.body.recent);
-        if(quiet('snapshot'))this.applyMetrics(stats.body.metrics);
-      }
-      if(top.ok&&quiet('top'))this.applyTop(top.body);
-      if(jobs.ok&&quiet('jobs'))this.applyJobs(jobs.body);
-      if(history.ok&&quiet('history'))this.handleSocketMessage({type:'history',data:history.body});
-      return !!(stats.ok||top.ok||history.ok||jobs.ok);
-    }finally{this._dashboardFallbackLoading=false;}
+    try{return (await Promise.all([this.loadStats(),this.loadTop(),this.loadHistory(),this.loadJobs(true)])).includes(true);}
+    finally{this._dashboardFallbackLoading=false;}
   }
-  async loadJobs(){
-    if(this.state.streamOnline)return;
-    const quiet=this.quietSocket(),r=await this.apiGet('/v1/jobs');
+  async loadStats(){
+    const quiet=this.quietSocket(),r=await this.apiGet('/v1/stats',true);
+    if(!r.ok)return false;
+    this.applyRecentEvents(r.body.recent);
+    if(quiet('snapshot'))this.setState({metrics:r.body.metrics});
+    return true;
+  }
+  async loadTop(){
+    const quiet=this.quietSocket(),r=await this.apiGet('/v1/top',true);
+    if(r.ok&&quiet('top'))this.setState({top:r.body});
+    return r.ok;
+  }
+  async loadHistory(){
+    const range=this.graphRange(this.state);
+    if(!range)return false;
+    const quiet=this.quietSocket(),r=await this.apiGet('/v1/stats/history/'+range,true);
+    if(r.ok&&quiet('history'))this.applyHistory(r.body);
+    return r.ok;
+  }
+  async loadJobs(background){
+    if(this.state.streamOnline)return false;
+    const quiet=this.quietSocket(),r=await this.apiGet('/v1/jobs',background);
     if(r.ok&&quiet('jobs'))this.applyJobs(r.body);
-  }
-  tick(){
-    const now=Date.now();
-    const dt=Math.max(1,now-(this._lastTick||now-1000));
-    this._lastTick=now;
-    const n=(this._qWin||0)*1000/dt,nb=(this._bWin||0)*1000/dt;
-    this._qWin=0;this._bWin=0;
-    this.qps.push(n);this.qpsBlocked.push(nb);this.qpsT.push(now);
-    while(this.qps.length>1300)this.qps.shift();
-    while(this.qpsBlocked.length>1300)this.qpsBlocked.shift();
-    while(this.qpsT.length>1300)this.qpsT.shift();
-    this.app.views.dashboard.tick();
+    return r.ok;
   }
 }
