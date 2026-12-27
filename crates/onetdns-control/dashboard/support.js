@@ -356,16 +356,11 @@
     return o;
   }
   function compileAttr(raw) {
-    const whole = raw.match(/^\s*\{\{([\s\S]+?)\}\}\s*$/);
-    if (whole) {
-      const path = whole[1];
-      return (vals) => resolve(vals, path);
-    }
-    if (raw.includes("{{")) {
-      const parts = raw.split(/\{\{([\s\S]+?)\}\}/g);
-      return (vals) => parts.map((s, i) => i & 1 ? resolve(vals, s) ?? "" : s).join("");
-    }
-    return () => raw;
+    const parts = raw.split(/\{\{([\s\S]+?)\}\}/g);
+    if (parts.length === 1) return () => raw;
+    if (parts.length === 3 && !parts[0].trim() && !parts[2].trim())
+      return (vals) => resolve(vals, parts[1]);
+    return (vals) => parts.map((s, i) => i & 1 ? resolve(vals, s) ?? "" : s).join("");
   }
 
 

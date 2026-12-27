@@ -77,6 +77,7 @@
   .od-page{ max-width:1120px; margin:0 auto; display:flex; flex-direction:column; gap:16px; min-width:0; }
   .od-cols{ display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,440px),1fr)); gap:16px; align-items:start; }
   .od-card{ background:var(--surface); border:1px solid var(--border); border-radius:6px; min-width:0; overflow:hidden; }
+  .od-card > button:focus-visible{ outline-offset:-3px; }
   .od-head{ display:flex; flex-wrap:wrap; align-items:center; gap:4px 12px; padding:14px 20px; border-bottom:1px solid var(--border); }
   .od-title{ font-size:15px; font-weight:600; color:var(--fg); }
   .od-desc{ font-size:12.5px; color:var(--muted); }
@@ -948,7 +949,7 @@
           <div class="od-body" style="display:grid;grid-template-columns:{{ g3 }};gap:14px">
             <div data-mkv="" style="min-width:0"><div class="od-sub" style="margin:0">현재 버전</div><div class="od-mono" style="font-size:13.5px;color:var(--fg);margin-top:4px;overflow-wrap:anywhere">{{ upd.version }}</div></div>
             <div data-mkv="" style="min-width:0"><div class="od-sub" style="margin:0">마지막 확인</div><div style="margin-top:4px"><div style="font-size:13px;color:{{ upd.checkColor }};line-height:1.5;overflow-wrap:anywhere">{{ upd.checkLabel }}</div><div class="od-sub">{{ upd.checkedAt }}</div></div></div>
-            <div data-mkv="" style="min-width:0"><div class="od-sub" style="margin:0">업데이트 채널</div><button type="button" onClick="{{ upd.channelDD.toggle }}" onKeyDown="{{ upd.channelDD.keyDown }}" aria-haspopup="listbox" aria-expanded="{{ upd.channelDD.open }}" aria-controls="{{ upd.channelDD.controls }}" aria-label="{{ upd.channelDD.name }}" class="od-input od-pick" style="margin-top:4px;width:100%;max-width:200px;min-width:0">{{ upd.channelDD.label }}</button></div>
+            <div data-mkv="" style="min-width:0"><div class="od-sub" style="margin:0">업데이트 채널</div><sc-if value="{{ !upd.channelDD }}"><div style="font-size:13.5px;color:var(--fg);margin-top:4px">—</div></sc-if><sc-if value="{{ upd.channelDD }}"><button type="button" onClick="{{ upd.channelDD.toggle }}" onKeyDown="{{ upd.channelDD.keyDown }}" aria-haspopup="listbox" aria-expanded="{{ upd.channelDD.open }}" aria-controls="{{ upd.channelDD.controls }}" aria-label="{{ upd.channelDD.name }}" class="od-input od-pick" style="margin-top:4px;width:100%;max-width:200px;min-width:0">{{ upd.channelDD.label }}</button></sc-if></div>
           </div>
           <sc-if value="{{ upd.releaseUrl }}"><div style="padding:0 20px 16px;font-size:12.5px"><a href="{{ upd.releaseUrl }}" target="_blank" rel="noopener noreferrer" style="color:var(--accent);font-weight:600">릴리스 노트</a></div></sc-if>
         </section>
@@ -1052,7 +1053,7 @@
               <sc-if value="{{ settingsReady }}">
               <div style="display:grid;grid-template-columns:{{ g2 }};gap:12px;margin-bottom:16px">
                 <sc-for list="{{ cfgNums }}" as="f" hint-placeholder-count="5">
-                  <div><label style="display:block;font-size:12px;font-weight:600;color:var(--muted);margin-bottom:5px">{{ f.label }}<sc-if value="{{ f.unit }}"><span id="{{ f.unitId }}" style="margin-left:4px;color:var(--faint);font-weight:500">({{ f.unit }})</span></sc-if></label><div style="display:flex;align-items:center;gap:6px"><input id="{{ f.id }}" value="{{ f.value }}" aria-label="{{ f.label }}" aria-describedby="{{ f.describedBy }}" placeholder="(기본값)" onInput="{{ f.onInput }}" onBlur="{{ f.onBlur }}" class="od-input od-mono" style="flex:1;width:100%;min-width:0"><sc-if value="{{ f.unitDd }}"><button type="button" id="{{ f.unitDd.id }}" onClick="{{ f.unitDd.toggle }}" onKeyDown="{{ f.unitDd.keyDown }}" aria-haspopup="listbox" aria-expanded="{{ f.unitDd.open }}" aria-controls="{{ f.unitDd.controls }}" aria-label="{{ f.unitDd.name }}" class="od-input od-pick" style="flex:0 0 96px;min-width:0">{{ f.unitDd.label }}</button></sc-if></div><div id="{{ f.helpId }}" style="font-size:12px;color:var(--muted);line-height:1.4;margin-top:5px">{{ f.help }}</div></div>
+                  <div><label for="{{ f.id }}" style="display:block;font-size:12px;font-weight:600;color:var(--muted);margin-bottom:5px">{{ f.label }}<sc-if value="{{ f.unit }}"><span id="{{ f.unitId }}" style="margin-left:4px;color:var(--faint);font-weight:500">({{ f.unit }})</span></sc-if></label><div style="display:flex;align-items:center;gap:6px"><input id="{{ f.id }}" value="{{ f.value }}" aria-label="{{ f.label }}" aria-describedby="{{ f.describedBy }}" placeholder="(기본값)" onInput="{{ f.onInput }}" onBlur="{{ f.onBlur }}" class="od-input od-mono" style="flex:1;width:100%;min-width:0"><sc-if value="{{ f.unitDd }}"><button type="button" id="{{ f.unitDd.id }}" onClick="{{ f.unitDd.toggle }}" onKeyDown="{{ f.unitDd.keyDown }}" aria-haspopup="listbox" aria-expanded="{{ f.unitDd.open }}" aria-controls="{{ f.unitDd.controls }}" aria-label="{{ f.unitDd.name }}" class="od-input od-pick" style="flex:0 0 96px;min-width:0">{{ f.unitDd.label }}</button></sc-if></div><div id="{{ f.helpId }}" style="font-size:12px;color:var(--muted);line-height:1.4;margin-top:5px">{{ f.help }}</div></div>
                 </sc-for>
               </div>
               <label style="display:block;font-size:12px;font-weight:600;color:var(--muted);margin-bottom:7px">차단 시 응답 방식</label>
@@ -1070,10 +1071,10 @@
           <section class="od-card">
             <div class="od-head">
               <span class="od-title">전체 설정</span>
-              <span class="od-desc">{{ schemaCount }}</span>
+              <span id="settings-found" role="status" class="od-desc">{{ schemaCount }}</span>
               <div class="od-actions">
                 <sc-if value="{{ schemaHasCats }}"><button type="button" onClick="{{ cfgCatDD.toggle }}" onKeyDown="{{ cfgCatDD.keyDown }}" aria-haspopup="listbox" aria-expanded="{{ cfgCatDD.open }}" aria-controls="{{ cfgCatDD.controls }}" aria-label="{{ cfgCatDD.name }}" data-readonly-safe="" class="od-input od-pick" style="flex:0 1 220px;min-width:140px">{{ cfgCatDD.label }}</button></sc-if>
-                <input data-readonly-safe="" aria-label="설정 검색" data-k="cfgSearch" value="{{ forms.cfgSearch }}" onInput="{{ onForm }}" placeholder="설정 검색…" class="od-input" style="flex:0 0 auto;width:190px;min-width:0">
+                <input data-readonly-safe="" aria-label="설정 검색" aria-describedby="settings-found" data-k="cfgSearch" value="{{ forms.cfgSearch }}" onInput="{{ onForm }}" placeholder="설정 검색…" class="od-input" style="flex:0 0 auto;width:190px;min-width:0">
               </div>
             </div>
             <div style="margin-top:-1px;padding:0 20px 6px">
@@ -1104,11 +1105,10 @@
                       <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap"><span style="font-size:13px;font-weight:600;color:var(--fg);font-family:var(--font-sans)">{{ fd.label }}</span><span style="font-size:12px;font-weight:700;color:var(--muted);border:1px solid var(--border);border-radius:4px;padding:1px 6px">{{ fd.whereLabel }}</span></div>
                       <div style="font-size:12px;color:var(--muted);line-height:1.45;margin-top:3px;max-width:520px">{{ fd.help }}</div>
                     </div>
-                    <button onClick="{{ fd.onGo }}" class="od-btn" style="color:var(--accent)">{{ fd.goLabel }}</button>
+                    <button onClick="{{ fd.onGo }}" aria-label="{{ fd.label }}: {{ fd.goLabel }}" class="od-btn" style="color:var(--accent)">{{ fd.goLabel }}</button>
                   </div>
                 </sc-for>
               </sc-if>
-              <sc-if value="{{ schemaNoMatch }}"><div class="od-empty">검색어와 일치하는 설정이 없습니다.</div></sc-if>
             </div>
           </section>
           <section class="od-card">

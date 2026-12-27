@@ -161,7 +161,7 @@ class SettingsView extends View {
       configValid:s.configValid,diff:this.diffModel(),
       quickSettingsOpen:s.quickSettingsOpen,quickSettingsRotation:s.quickSettingsOpen?180:0,toggleQuickSettings:this.toggleQuickSettings
     };
-    if(!settingsReady)return {...common,cfgNums:[],blockModes:[],cfgToggles:[],schemaShown:[],schemaCount:'',schemaElsewhere:[],schemaHasElsewhere:false,schemaNoMatch:false,schemaHasCats:false,cfgCatDD:null};
+    if(!settingsReady)return {...common,cfgNums:[],blockModes:[],cfgToggles:[],schemaShown:[],schemaCount:'',schemaElsewhere:[],schemaHasElsewhere:false,schemaHasCats:false,cfgCatDD:null};
     const rows=(keys,row)=>keys.map(key=>config.field(key)).filter(Boolean).map(row);
     const cfgNums=rows(QUICK_NUMBERS,fd=>{const row=this.fieldRow(fd);return {...row,...this.numberInput(fd,row.label)};});
     const cfgToggles=rows(QUICK_SWITCHES,fd=>this.switchRow(fd));
@@ -176,8 +176,8 @@ class SettingsView extends View {
     return {
       ...common,
       cfgNums,blockModes,cfgToggles,schemaShown,
-      schemaCount:this.tr('{n}개 항목',{n:found.toLocaleString(this.app.language.locale())}),
-      schemaElsewhere:elsewhere,schemaHasElsewhere:elsewhere.length>0,schemaNoMatch:searching&&found===0,
+      schemaCount:found?this.tr('{n}개 항목',{n:found.toLocaleString(this.app.language.locale())}):this.t('검색어와 일치하는 설정이 없습니다.'),
+      schemaElsewhere:elsewhere,schemaHasElsewhere:elsewhere.length>0,
       // 검색 결과는 모든 분류를 보여 준다.
       schemaHasCats:!searching,
       cfgCatDD:open?this.picker('cfgCat',this.t('설정 분류'),open.id,groups.map(g=>[g.id,g.name]),id=>this.setState({cfgCat:id})):null

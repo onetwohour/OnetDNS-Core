@@ -992,7 +992,7 @@ def main() -> None:
         "'/v1/rewrites'",
         "'/v1/tls/revocation-check'",
         "{{ schemaHasElsewhere }}",
-        "{{ schemaNoMatch }}",
+        'id="settings-found" role="status"',
         'id="setup-user"',
         "'/v1/setup'",
         "['main-content','query-drawer']",

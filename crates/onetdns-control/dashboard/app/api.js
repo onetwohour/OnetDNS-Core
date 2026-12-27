@@ -198,9 +198,9 @@ class Api extends Part {
   releaseFilterWaiters(){const waiters=this._filterWaiters||[];this._filterWaiters=[];waiters.forEach(resolve=>resolve());}
   /**
    * How job `id` ended: `done`, the text of its `failure`, or `unknown` when the server no longer
-   * lists it. `abandoned` when the session ended first.
+   * lists it. `abandoned` when the session ended first. `away` runs while the server is silent.
    */
-  async waitForJob(id){
+  async waitForJob(id,away){
     const live=this.sameSession();
     for(;;){
       await new Promise(resolve=>setTimeout(resolve,1500));
@@ -208,7 +208,9 @@ class Api extends Part {
       const r=await this.apiGet('/v1/jobs/'+encodeURIComponent(String(id)),true);
       if(!live()||r.stale)return {abandoned:true};
       const job=r.ok&&r.body&&typeof r.body==='object'?r.body:null;
-      if(job?job.status==='running':r.status===0||r.status===408||r.status>=500)continue;
+      const silent=!job&&(r.status===0||r.status===408||r.status>=500);
+      if(silent&&away)away();
+      if(silent||job&&job.status==='running')continue;
       if(r.status===404)return {unknown:true};
       if(job&&job.status==='done')return {done:true};
       return {failure:job?this.t(String(job.result||'알 수 없는 오류')):this.errorText(r)};
