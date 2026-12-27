@@ -263,7 +263,7 @@ fn dropping_serve_stale_waits_for_active_refresh() {
     );
     let request = query("drop-stale.test", RecordType::A);
     let key = key(&request);
-    layer.spawn_refresh(request, key);
+    assert!(layer.spawn_refresh(&request, &key).is_some());
     entered_rx.recv_timeout(Duration::from_secs(1)).unwrap();
 
     let (dropped_tx, dropped_rx) = std::sync::mpsc::channel();
@@ -346,7 +346,7 @@ fn refreshes_fill_the_thread_budget() {
     for index in 0..=budget {
         let request = query(&format!("held-{index}.test"), RecordType::A);
         let key = key(&request);
-        layer.spawn_refresh(request, key);
+        layer.spawn_refresh(&request, &key);
     }
     crate::testing::wait_until("예산만큼의 갱신이 함께 돌지 않았다", || {
         inner.entered.load(Ordering::SeqCst) as usize == budget
@@ -995,36 +995,59 @@ fn a_denial_removes_the_stale_answer_on_every_path() {
     }
 }
 
-/// Fails after `0`.
-struct FailsAfter(Duration);
+/// After `delay`, answers with `address`, or fails without one.
+struct AnswersAfter {
+    delay: Duration,
+    address: Option<Ipv4Addr>,
+}
 
-impl Resolver for FailsAfter {
-    fn resolve(&self, _req: &Message) -> Option<Message> {
-        std::thread::sleep(self.0);
-        None
+impl Resolver for AnswersAfter {
+    fn resolve(&self, req: &Message) -> Option<Message> {
+        std::thread::sleep(self.delay);
+        let address = self.address?;
+        let q = req.questions.first().unwrap();
+        let record = Record::new(q.name.clone(), 300, RData::A(address));
+        Some(answer_message(
+            req.header.id,
+            q.name.clone(),
+            q.qtype,
+            vec![record],
+        ))
     }
 }
 
 #[test]
-fn a_stale_answer_keeps_its_records_when_its_window_closes_during_the_wait() {
-    let layer = ServeStaleLayer::new(
-        Arc::new(FailsAfter(Duration::from_millis(900))),
-        Duration::from_secs(3600),
-        16,
-        0,
-        86_400,
-        30,
-        false,
-        Some(Duration::from_millis(600)),
-        false,
-    );
-    let request = query("closing.example", RecordType::A);
-    put_stale_for(&layer, &request, Duration::from_millis(300));
+/// Judged before the wait, the stale answer would go out whole after its window closed; with its
+/// records picked after the wait, it would go out without its A.
+fn a_stale_answer_whose_window_closes_during_the_wait_is_not_served() {
+    let fresh = Ipv4Addr::new(198, 51, 100, 7);
+    for (delay, address) in [
+        (Duration::from_millis(900), Some(fresh)),
+        (Duration::from_millis(400), None),
+    ] {
+        let layer = ServeStaleLayer::new(
+            Arc::new(AnswersAfter { delay, address }),
+            Duration::from_secs(3600),
+            16,
+            0,
+            86_400,
+            30,
+            false,
+            Some(Duration::from_millis(600)),
+            false,
+        );
+        let request = query("closing.example", RecordType::A);
+        put_stale_for(&layer, &request, Duration::from_millis(300));
 
-    let response = layer.resolve(&request).unwrap();
-    assert!(
-        matches!(&response.answers[..],
-            [a] if a.rdata == RData::A(Ipv4Addr::new(192, 0, 2, 1))),
-        "기다리는 동안 창이 닫힌 오래된 답에서 A 를 빼고 내보냈습니다: {response:?}"
-    );
+        let response = layer.resolve(&request);
+        let answers = response
+            .as_ref()
+            .map(|response| response.answers.iter().map(|record| record.rdata.clone()));
+        assert_eq!(
+            answers.map(Iterator::collect::<Vec<_>>),
+            address.map(|address| vec![RData::A(address)]),
+            "상위가 {delay:?} 뒤에 답할 때: 기다리는 동안 창이 닫힌 오래된 답을 내보냈습니다: \
+             {response:?}"
+        );
+    }
 }

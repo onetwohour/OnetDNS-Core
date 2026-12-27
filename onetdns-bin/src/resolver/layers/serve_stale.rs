@@ -10,7 +10,7 @@ use onetdns_proto::{ede_code, Edns, Message, Record, RecordType, ResponseCode};
 
 use super::{cap_message_ttls, outcome_to_option, retarget_message};
 use crate::cache::{FlightKey, NormalizedRequestKey};
-use crate::native::{ResolveOutcome, Resolver};
+use crate::native::{ResolveFailure, ResolveOutcome, Resolver};
 
 /// Cloned out of the store per query, so the response is shared rather than copied under the lock.
 #[derive(Clone)]
@@ -377,10 +377,19 @@ impl ServeStaleLayer {
         self.inflight.lock_recover().insert(key.clone())
     }
 
-    fn spawn_refresh(&self, request: Message, key: StaleKey) {
-        if !self.begin_refresh(&key) {
-            return;
+    /// Refreshes the answer on a refresh thread, which also sends the outcome to the receiver
+    /// returned. None when it did not start.
+    fn spawn_refresh(
+        &self,
+        request: &Message,
+        key: &StaleKey,
+    ) -> Option<mpsc::Receiver<ResolveOutcome>> {
+        if !self.begin_refresh(key) {
+            return None;
         }
+        let (answer, answered) = mpsc::sync_channel(1);
+        let request = request.clone();
+        let key = key.clone();
         let inner = self.inner.clone();
         let store = self.store.clone();
         let inflight = self.inflight.clone();
@@ -404,78 +413,58 @@ impl ServeStaleLayer {
             if !stop.load(std::sync::atomic::Ordering::Relaxed)
                 && !shutdown.load(std::sync::atomic::Ordering::Relaxed)
             {
-                Self::settle_shared(
-                    &store,
-                    max_stale,
-                    min_ttl,
-                    max_ttl,
-                    &request,
-                    key.clone(),
-                    &outcome,
-                );
+                Self::settle_shared(&store, max_stale, min_ttl, max_ttl, &request, key, &outcome);
             }
+            let _ = answer.send(outcome);
         });
         if !submitted {
             stale_refresh_not_submitted();
+            return None;
         }
+        Some(answered)
     }
 
-    /// Asks the inner layer with a deadline, so the cached answer can go out first once it passes.
-    /// None when the inner layers failed or did not answer in time.
+    /// Asks the inner layer with a deadline, so the stale answer can go out first once it passes.
+    /// Once its window has closed, the query waits for the inner layers as one with nothing stored
+    /// does. None when no refresh started and the window has closed.
     fn resolve_with_timeout(
         &self,
         request: &Message,
         key: &StaleKey,
+        entry: &StaleEntry,
         timeout: Duration,
     ) -> Option<ResolveOutcome> {
-        if !self.begin_refresh(key) {
-            return None;
-        }
-        let (tx, rx) = mpsc::sync_channel(1);
-        let inner = self.inner.clone();
-        let request_owned = request.clone();
-        let store = self.store.clone();
-        let inflight = self.inflight.clone();
-        let stop = self.stop.clone();
-        let shutdown = self.shutdown.clone();
-        let key_owned = key.clone();
-        let max_stale = self.max_stale;
-        let min_ttl = self.min_ttl;
-        let max_ttl = self.max_ttl;
-        let guard = StaleRefreshGuard {
-            inflight,
-            key: key_owned.clone(),
+        let Some(answered) = self.spawn_refresh(request, key) else {
+            return self.stale_now(request, key, entry);
         };
-        if !self.submit_refresh(move || {
-            let _guard = guard;
-            if stop.load(std::sync::atomic::Ordering::Relaxed)
-                || shutdown.load(std::sync::atomic::Ordering::Relaxed)
-            {
-                return;
-            }
-            let outcome = inner.resolve_outcome(&request_owned);
-            if !stop.load(std::sync::atomic::Ordering::Relaxed)
-                && !shutdown.load(std::sync::atomic::Ordering::Relaxed)
-            {
-                Self::settle_shared(
-                    &store,
-                    max_stale,
-                    min_ttl,
-                    max_ttl,
-                    &request_owned,
-                    key_owned.clone(),
-                    &outcome,
-                );
-            }
-            let _ = tx.send(outcome);
-        }) {
-            stale_refresh_not_submitted();
+        // A refresh ends without an outcome when it stops with the layer or panics.
+        let stopped = || ResolveOutcome::Failure(ResolveFailure::Permanent(None));
+        let early = match answered.recv_timeout(timeout) {
+            Ok(outcome) if !failed(&outcome) => return Some(outcome),
+            Ok(failure) => Some(failure),
+            Err(mpsc::RecvTimeoutError::Timeout) => None,
+            Err(mpsc::RecvTimeoutError::Disconnected) => Some(stopped()),
+        };
+        Some(self.stale_now(request, key, entry).unwrap_or_else(|| {
+            early.unwrap_or_else(|| answered.recv().unwrap_or_else(|_| stopped()))
+        }))
+    }
+
+    /// The stale answer, while its window is still open.
+    fn stale_now(
+        &self,
+        request: &Message,
+        key: &StaleKey,
+        entry: &StaleEntry,
+    ) -> Option<ResolveOutcome> {
+        let now = Uptime::now();
+        if entry.stale_until <= now {
             return None;
         }
-        match rx.recv_timeout(timeout) {
-            Ok(outcome) if !failed(&outcome) => Some(outcome),
-            Ok(_) | Err(_) => None,
-        }
+        self.extend_stale_if_configured(key.as_slice());
+        Some(ResolveOutcome::Response(
+            self.build_stale(request, entry, now),
+        ))
     }
 }
 
@@ -516,7 +505,7 @@ impl Resolver for ServeStaleLayer {
                 return ResolveOutcome::Response(self.build_fresh(request, entry));
             }
             if self.stale_first && entry.stale_until > now {
-                self.spawn_refresh(request.clone(), key.into_owned());
+                self.spawn_refresh(request, &key.into_owned());
                 return ResolveOutcome::Response(self.build_stale(request, entry, now));
             }
         }
@@ -524,12 +513,8 @@ impl Resolver for ServeStaleLayer {
         let key = key.into_owned();
 
         if let (Some(entry), Some(timeout)) = (&cached, self.client_timeout) {
-            if entry.stale_until > now {
-                if let Some(outcome) = self.resolve_with_timeout(request, &key, timeout) {
-                    return outcome;
-                }
-                self.extend_stale_if_configured(key.as_slice());
-                return ResolveOutcome::Response(self.build_stale(request, entry, now));
+            if let Some(outcome) = self.resolve_with_timeout(request, &key, entry, timeout) {
+                return outcome;
             }
         }
 
@@ -538,14 +523,9 @@ impl Resolver for ServeStaleLayer {
             self.settle(request, key, &outcome);
             return outcome;
         }
-        let now = Uptime::now();
-        match cached.filter(|entry| entry.stale_until > now) {
-            Some(entry) => {
-                self.extend_stale_if_configured(key.as_slice());
-                ResolveOutcome::Response(self.build_stale(request, &entry, now))
-            }
-            None => outcome,
-        }
+        cached
+            .and_then(|entry| self.stale_now(request, &key, &entry))
+            .unwrap_or(outcome)
     }
 }
 
