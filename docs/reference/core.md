@@ -651,7 +651,7 @@ Each time an expired answer is served, the period during which it may still be s
 serve_expired_client_timeout_ms = 0
 ```
 
-Switches to an expired cached response if no fresh answer arrives within this time. When the same name is already being refreshed, the time counts from the start of that refresh.
+Switches to an expired cached response if no fresh answer arrives within this time.
 
 **Unit:** ms.
 
