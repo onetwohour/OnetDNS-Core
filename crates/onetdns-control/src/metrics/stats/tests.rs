@@ -171,7 +171,39 @@ fn a_store_that_cannot_open_leaves_the_old_one_writing() {
 }
 
 #[test]
-/// The new store opens before the old one closes, and closing empties the catalog searches read.
+/// The store moves before the stats file is written. When that write fails, going back to the
+/// previous options moves the store back as well.
+fn a_stats_file_that_fails_after_the_store_moved_rolls_back_the_store() {
+    let dir = ScratchDir::new();
+    let previous = PersistOpts {
+        stats_file: Some(dir.join("stats.json")),
+        ..with_store(&dir)
+    };
+    let unwritable = dir.join("stats-elsewhere.json");
+    std::fs::create_dir(&unwritable).unwrap();
+    let mut next = with_store(&dir);
+    next.stats_file = Some(unwritable);
+    next.querylog_store.as_mut().unwrap().dir = dir.join("querylog-elsewhere");
+    let (_recorder, stats) = channel(8, 8, 60, RecorderOpts::default(), previous.clone());
+    assert!(stats.reconfigure_persist(next).is_err());
+    stats.reconfigure_persist(previous).unwrap();
+    // A writer holds its store's lock, so the store gone back from opens again.
+    let reopened = crate::querylog::store::Store::open(
+        &dir.join("querylog-elsewhere"),
+        crate::querylog::store::Limits {
+            max_bytes: 1 << 30,
+            retention_us: 0,
+        },
+    );
+    assert!(
+        reopened.is_ok(),
+        "통계 파일 저장이 실패한 뒤 되돌려도 새 저장소에 계속 기록합니다"
+    );
+}
+
+#[test]
+/// Searches read the store switched to, which already has the record: memory goes on from its
+/// IDs, so the record is not written twice.
 fn a_store_switched_to_shows_what_it_held() {
     let dir = ScratchDir::new();
     let mut other = with_store(&dir);
@@ -181,11 +213,112 @@ fn a_store_switched_to_shows_what_it_held() {
     recorder.save_now().unwrap();
     stats.reconfigure_persist(with_store(&dir)).unwrap();
     stats.reconfigure_persist(other).unwrap();
+    recorder.save_now().unwrap();
+    let held = stored(&stats)
+        .into_iter()
+        .filter(|(_, name)| name == "held.example.")
+        .count();
+    assert_eq!(
+        held, 1,
+        "바꾼 저장소의 기록을 검색에서 빠뜨리거나 두 번 썼습니다"
+    );
+}
+
+/// A store in `dir/name` that `names` were logged to, closed again.
+fn filled(dir: &ScratchDir, name: &str, names: &[&str]) -> PersistOpts {
+    let mut persist = with_store(dir);
+    persist.querylog_store.as_mut().unwrap().dir = dir.join(name);
+    let (recorder, stats) = channel(64, 100, 0, RecorderOpts::default(), persist.clone());
+    for name in names {
+        ask(&recorder, name, Action::Resolved, true);
+    }
+    recorder.save_now().unwrap();
+    stats.reconfigure_persist(PersistOpts::default()).unwrap();
+    persist
+}
+
+#[test]
+/// Searches stay on the old store until the new one takes over.
+fn searches_move_to_a_new_store_when_it_takes_over() {
+    let dir = ScratchDir::new();
+    let new = filled(&dir, "new", &["new.example"]);
+    let (recorder, stats) = channel(64, 100, 0, RecorderOpts::default(), with_store(&dir));
+    ask(&recorder, "old.example", Action::Resolved, true);
+    recorder.save_now().unwrap();
+    let found = |stats: &Stats| stats.search_json(&LogQuery::default(), 10);
+    let (disk, base) = stats
+        .start_writer(new.querylog_store.as_ref().unwrap(), 3_600)
+        .unwrap();
+    let during = found(&stats);
     assert!(
-        stored(&stats)
-            .iter()
-            .any(|(_, name)| name == "held.example."),
-        "바꾼 저장소가 이미 가진 기록을 검색에서 빠뜨렸습니다"
+        during.contains("old.example") && !during.contains("new.example"),
+        "전환을 마치기 전에 검색이 새 저장소로 넘어갔습니다: {during}"
+    );
+    stats.hold_for_store();
+    stats.close_store();
+    stats.take_over(disk, base);
+    assert!(found(&stats).contains("new.example"));
+}
+
+#[test]
+/// Another store takes what memory holds, numbered after its own, so that an ID in memory and in
+/// the store names the same record, whether the store's IDs run past memory's or not.
+fn another_store_takes_what_memory_holds_under_its_ids() {
+    for (theirs, ours) in [(3, 1), (2, 4)] {
+        let dir = ScratchDir::new();
+        let names: Vec<String> = (0..theirs).map(|n| format!("their{n}.example")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let other = filled(&dir, "other", &names);
+        let (recorder, stats) = channel(64, 100, 0, RecorderOpts::default(), with_store(&dir));
+        for n in 0..ours {
+            ask(
+                &recorder,
+                &format!("our{n}.example"),
+                Action::Resolved,
+                true,
+            );
+        }
+        recorder.save_now().unwrap();
+        stats.reconfigure_persist(other).unwrap();
+        ask(&recorder, "after.example", Action::Resolved, true);
+        recorder.save_now().unwrap();
+        let found = stored(&stats);
+        let memory: Vec<(u64, String)> = stats
+            .recent(16)
+            .into_iter()
+            .map(|event| (event.id, event.name.unwrap().to_string()))
+            .collect();
+        assert!(
+            memory.iter().all(|record| found.contains(record)),
+            "{theirs}개가 있는 저장소로 옮긴 뒤 메모리와 저장소의 번호가 다른 기록을 가리킵니다: {memory:?} / {found:?}"
+        );
+        assert_eq!(memory.len(), ours + 1);
+        assert!(
+            found.windows(2).all(|pair| pair[0].0 < pair[1].0),
+            "저장소의 번호가 차례대로 늘지 않습니다: {found:?}"
+        );
+    }
+}
+
+#[test]
+/// A successor holds what it logs for a store it does not have yet. Held records the ring let go
+/// reach the store too when they are numbered below its IDs.
+fn held_records_below_a_stores_ids_move_too() {
+    let dir = ScratchDir::new();
+    let busy = filled(&dir, "busy", &["a.example", "b.example", "c.example"]);
+    let (recorder, stats) = channel(64, 2, 0, RecorderOpts::default(), PersistOpts::default());
+    stats.hold_for_store();
+    let names: Vec<String> = (0..6).map(|n| format!("held{n}.example")).collect();
+    for name in &names {
+        ask(&recorder, name, Action::Resolved, true);
+    }
+    recorder.save_now().unwrap();
+    stats.reconfigure_persist(busy).unwrap();
+    recorder.save_now().unwrap();
+    let found: Vec<String> = stored(&stats).into_iter().map(|(_, name)| name).collect();
+    assert!(
+        names.iter().all(|name| found.contains(&format!("{name}."))),
+        "보류한 기록 중 저장소 번호보다 작은 것을 빠뜨렸습니다: {found:?}"
     );
 }
 

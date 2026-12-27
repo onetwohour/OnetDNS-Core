@@ -384,6 +384,25 @@ impl RecentLog {
         self.held = None;
     }
 
+    /// Where the hold starts, while there is one.
+    pub(crate) fn held_from(&self) -> Option<u64> {
+        self.held.as_ref().map(|held| held.from)
+    }
+
+    /// The newest record in the ring numbered below `id`.
+    pub(crate) fn newest_below(&self, id: u64) -> Option<(u64, RecordView<'_>)> {
+        let after = self.index_after(id.saturating_sub(1));
+        self.iter_from(after.checked_sub(1)?).next()
+    }
+
+    /// Numbers every record, held or in the ring, from `first` on at least, in the same order.
+    pub(crate) fn renumber_from(&mut self, first: u64) {
+        let held = self.held.as_ref().and_then(|held| held.log.first_id());
+        if let Some(lowest) = self.first_id().into_iter().chain(held).min() {
+            self.shift_ids(first.saturating_sub(lowest));
+        }
+    }
+
     /// Ends the hold and passes every record numbered from `base` on, held or in the ring, oldest
     /// first.
     pub(crate) fn release(&mut self, base: u64, mut each: impl FnMut(u64, RecordView<'_>)) {

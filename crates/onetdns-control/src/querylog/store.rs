@@ -722,14 +722,10 @@ pub(crate) struct Store {
 }
 
 impl Store {
-    /// Opens the directory, creating it private when missing, and publishes into `catalog`. A
-    /// segment that cannot be read is left as it is and reported. Fails while another store has the
-    /// directory open, in this process or another.
-    pub(crate) fn open(
-        dir: &Path,
-        limits: Limits,
-        catalog: Arc<SnapshotCell<Catalog>>,
-    ) -> io::Result<(Self, Vec<String>)> {
+    /// Opens the directory, creating it private when missing. A segment that cannot be read is
+    /// left as it is and reported. Fails while another store has the directory open, in this
+    /// process or another.
+    pub(crate) fn open(dir: &Path, limits: Limits) -> io::Result<(Self, Vec<String>)> {
         crate::persist::create_dir_private(dir)?;
         let lock = FileLock::try_new(&dir.join(LOCK_FILE))?.ok_or_else(|| {
             io::Error::new(
@@ -812,13 +808,18 @@ impl Store {
             limits,
             closed,
             current,
-            catalog,
+            catalog: Catalog::cell(),
             next_id,
             masked,
             _lock: lock,
         };
         store.publish();
         Ok((store, problems))
+    }
+
+    /// What searches read of this store, kept current as it changes.
+    pub(crate) fn catalog(&self) -> &Arc<SnapshotCell<Catalog>> {
+        &self.catalog
     }
 
     fn holds_records(&self) -> bool {

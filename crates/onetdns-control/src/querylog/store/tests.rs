@@ -101,8 +101,7 @@ fn newest_first(range: std::ops::Range<u64>) -> Vec<u64> {
 }
 
 fn open(dir: &Dir, limits: Limits) -> Store {
-    let (store, problems) =
-        Store::open(&dir.0, limits, Catalog::cell()).expect("저장소를 열지 못했다");
+    let (store, problems) = Store::open(&dir.0, limits).expect("저장소를 열지 못했다");
     assert!(problems.is_empty(), "{problems:?}");
     store
 }
@@ -575,7 +574,7 @@ fn a_segment_that_cannot_be_read_is_kept_and_its_ids_are_not_reused() {
     fs::create_dir_all(&dir.0).unwrap();
     let foreign = dir.0.join("0000000000000064.qlog");
     fs::write(&foreign, [0x5Au8; 200]).unwrap();
-    let (mut store, problems) = Store::open(&dir.0, unlimited(), Catalog::cell()).unwrap();
+    let (mut store, problems) = Store::open(&dir.0, unlimited()).unwrap();
     assert_eq!(problems.len(), 1, "{problems:?}");
     assert_eq!(store.next_id(), 101);
     append(&mut store, 3);
@@ -591,7 +590,7 @@ fn a_segment_that_cannot_be_read_is_kept_and_its_ids_are_not_reused() {
 fn one_store_holds_the_directory_until_it_closes() {
     let dir = Dir::new();
     let store = open(&dir, unlimited());
-    let second = Store::open(&dir.0, unlimited(), Catalog::cell()).map(drop);
+    let second = Store::open(&dir.0, unlimited()).map(drop);
     assert_eq!(
         second.map_err(|error| error.kind()),
         Err(io::ErrorKind::ResourceBusy),

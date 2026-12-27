@@ -144,7 +144,7 @@ mod tests {
         new.save_now().unwrap();
         let mut hits = crate::querylog::store::Hits::default();
         crate::querylog::store::search(
-            &stats.catalog.load(),
+            &stats.disk.lock_recover().clone().unwrap().catalog(),
             &crate::querylog::LogQuery::default(),
             usize::MAX,
             u64::MAX,

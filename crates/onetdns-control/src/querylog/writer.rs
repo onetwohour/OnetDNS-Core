@@ -7,9 +7,9 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use onetdns_core::memory::{Budget, Buffer, Holder, Share};
-use onetdns_core::{unix_now_us, MutexExt};
+use onetdns_core::{unix_now_us, MutexExt, Snapshot, SnapshotCell};
 
-use super::store::{Limits, Store};
+use super::store::{Catalog, Limits, Store};
 use crate::metrics::{AnonymizePrefixes, Metrics};
 
 /// What query log records and dnstap frames waiting to be written may hold together. Queries add
@@ -27,6 +27,7 @@ pub(crate) fn waiting() -> Arc<Budget> {
 pub(crate) struct DiskLog {
     shared: Arc<Shared>,
     thread: Mutex<Option<JoinHandle<()>>>,
+    catalog: Arc<SnapshotCell<Catalog>>,
 }
 
 struct Shared {
@@ -108,6 +109,7 @@ impl DiskLog {
             flush_secs: AtomicU64::new(flush_secs),
             metrics,
         });
+        let catalog = store.catalog().clone();
         let thread = std::thread::Builder::new()
             .name("onetdns-querylog-writer".into())
             .spawn({
@@ -117,7 +119,13 @@ impl DiskLog {
         Ok(Self {
             shared,
             thread: Mutex::new(Some(thread)),
+            catalog,
         })
+    }
+
+    /// What the store holds, for searches.
+    pub(crate) fn catalog(&self) -> Snapshot<Catalog> {
+        self.catalog.load()
     }
 
     /// Queues `count` records starting at `first_id`, with clients masked to `masked`. Records the
@@ -328,7 +336,6 @@ fn run(shared: &Shared, mut store: Store, retention_ms: &AtomicU64) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::querylog::store::Catalog;
     use crate::querylog::testing::batch;
     use onetdns_core::test_scratch::ScratchDir;
 
@@ -342,7 +349,7 @@ mod tests {
             max_bytes: 1 << 30,
             retention_us: 0,
         };
-        let (store, _) = Store::open(&dir, limits, Catalog::cell()).unwrap();
+        let (store, _) = Store::open(&dir, limits).unwrap();
         let metrics = Arc::new(Metrics::default());
         let retention_ms = Arc::new(AtomicU64::new(0));
         let budget = Arc::new(Budget::new(1 << 16));
@@ -406,6 +413,7 @@ mod tests {
         let disk = DiskLog {
             shared,
             thread: Mutex::new(None),
+            catalog: Catalog::cell(),
         };
         disk.set_flush_secs(1);
         assert!(

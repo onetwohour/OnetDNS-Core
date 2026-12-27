@@ -5,19 +5,19 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, RwLock};
 use std::time::Duration;
 
-use onetdns_core::{MutexExt, SnapshotCell};
+use onetdns_core::MutexExt;
 
 use super::anonymize::AnonymizeState;
 use super::collector::CollectorEvent;
 use super::event::QueryEvent;
 use super::recorder::RecorderOpts;
 use super::save::PersistOpts;
-use super::store::{initial_log, open_store, warn_store_unusable, StoreOpts};
+use super::store::{continues, initial_log, open_store, warn_store_unusable, StoreOpts};
 use super::subscription::{CopiedRecords, QuerySubscription};
 use super::top::{TopCounters, TopLists};
 use super::totals::Metrics;
 use crate::querylog::recent::RecentLog;
-use crate::querylog::store::{search, Catalog, Hits, Scan, Store};
+use crate::querylog::store::{search, Hits, Scan};
 use crate::querylog::writer::{self, DiskLog};
 use crate::querylog::LogQuery;
 
@@ -41,11 +41,9 @@ pub struct Stats {
     /// Told when `persist` changes, as it schedules the saves.
     collector: mpsc::SyncSender<CollectorEvent>,
 
-    /// Disk writer while the store is open. Lock after `recent`; clone out before blocking calls.
+    /// Disk writer while the store is open, whose store searches read. Lock after `recent`; clone
+    /// out before blocking calls.
     pub(super) disk: Arc<Mutex<Option<Arc<DiskLog>>>>,
-
-    /// Store contents for search; empty while closed.
-    pub(super) catalog: Arc<SnapshotCell<Catalog>>,
 }
 
 impl Stats {
@@ -64,12 +62,11 @@ impl Stats {
         if let Some(path) = &persist.stats_file {
             crate::persist::load_stats(path, &metrics, &mut top);
         }
-        let catalog = Catalog::cell();
         let (recent, store) = match &persist.querylog_store {
-            Some(opts) => match open_store(opts, &catalog, &retention_ms) {
+            Some(opts) => match open_store(opts, &retention_ms) {
                 Ok(store) => {
                     let retention_ms = retention_ms.load(Ordering::Relaxed);
-                    let recent = initial_log(&store, &catalog, log_cap.max(1), retention_ms);
+                    let recent = initial_log(&store, log_cap.max(1), retention_ms);
                     (recent, Some(store))
                 }
                 Err(error) => {
@@ -103,7 +100,6 @@ impl Stats {
             persist: Arc::new(RwLock::new(persist)),
             collector,
             disk: Arc::new(Mutex::new(disk)),
-            catalog,
         }
     }
 
@@ -122,12 +118,14 @@ impl Stats {
     /// directory while it is open, and the recent log otherwise.
     pub(crate) fn search_json(&self, query: &LogQuery, limit: usize) -> String {
         let mut hits = Hits::default();
-        let open = self.disk.lock_recover().is_some();
-        let catalog = self.catalog.load();
-        let scan = if open {
-            search(&catalog, query, limit, SEARCH_BUDGET, &mut hits)
-        } else {
-            self.search_recent(query, limit, &mut hits)
+        let disk = self.disk.lock_recover().clone();
+        let (scan, stored_bytes) = match disk {
+            Some(disk) => {
+                let catalog = disk.catalog();
+                let scan = search(&catalog, query, limit, SEARCH_BUDGET, &mut hits);
+                (scan, catalog.bytes())
+            }
+            None => (self.search_recent(query, limit, &mut hits), 0),
         };
         let mut out = String::from("{\"queries\":[");
         for (index, (id, record)) in hits.iter().enumerate() {
@@ -141,7 +139,7 @@ impl Stats {
             scan.next_before
                 .map_or_else(|| "null".to_string(), |id| id.to_string()),
             scan.unreadable,
-            catalog.bytes(),
+            stored_bytes,
         ));
         out
     }
@@ -242,6 +240,10 @@ impl Stats {
             return Ok(());
         }
         self.reconfigure_store(&current, &persist)?;
+        // The store's options are recorded once it uses them, so that going back to the previous
+        // options after the stats file below fails puts the store back too.
+        current_guard.querylog_store = persist.querylog_store.clone();
+        current_guard.flush_secs = persist.flush_secs;
 
         let stats_path_changed = current.stats_file != persist.stats_file;
         if stats_path_changed {
@@ -280,9 +282,9 @@ impl Stats {
         recent.hold_from(from, &self.metrics, &writer::waiting());
     }
 
-    /// Reopens the store only when its directory changes. The new store opens before the old one
-    /// closes, so one that cannot open leaves the old one writing, as the unchanged configuration
-    /// says. What is logged while none is open waits for the next one.
+    /// Reopens the store only when its directory changes. The new store opens and its writer starts
+    /// before the old one closes, so one that cannot leaves the old one writing, as the unchanged
+    /// configuration says. What is logged while none is open waits for the next one.
     fn reconfigure_store(&self, current: &PersistOpts, next: &PersistOpts) -> std::io::Result<()> {
         if let (Some(open), Some(wanted)) = (&current.querylog_store, &next.querylog_store) {
             if open.dir == wanted.dir {
@@ -298,10 +300,10 @@ impl Stats {
         {
             return Ok(());
         }
-        let opened = match &next.querylog_store {
+        let started = match &next.querylog_store {
             None => None,
-            Some(opts) => match open_store(opts, &self.catalog, &self.retention_ms) {
-                Ok(store) => Some((store, opts)),
+            Some(opts) => match self.start_writer(opts, next.flush_secs) {
+                Ok(started) => Some(started),
                 Err(error) if opts.optional => {
                     warn_store_unusable(opts, &error);
                     None
@@ -309,24 +311,21 @@ impl Stats {
                 Err(error) => return Err(error),
             },
         };
-        if opened.is_some() {
+        if started.is_some() {
             self.hold_for_store();
         }
         self.close_store();
-        let started = opened.map_or(Ok(()), |(store, opts)| {
-            // Closing the old store emptied the catalog.
-            store.publish();
-            self.start_store(store, opts, next.flush_secs)
-        });
-        // With no store open, nothing will take what was held.
-        if self.disk.lock_recover().is_none() {
-            self.recent.lock_recover().drop_hold();
+        match started {
+            Some((disk, base)) => self.take_over(disk, base),
+            // With no store open, nothing will take what was held.
+            None => self.recent.lock_recover().drop_hold(),
         }
-        started
+        Ok(())
     }
 
-    /// Starts the writer, which first writes the records in memory the store does not have.
-    fn start_store(&self, store: Store, opts: &StoreOpts, flush_secs: u64) -> std::io::Result<()> {
+    /// Opens the store `opts` names and starts its writer, which it gives with the store's next ID.
+    fn start_writer(&self, opts: &StoreOpts, flush_secs: u64) -> std::io::Result<(DiskLog, u64)> {
+        let store = open_store(opts, &self.retention_ms)?;
         let base = store.next_id();
         let disk = DiskLog::start(
             store,
@@ -336,13 +335,22 @@ impl Stats {
             self.metrics.clone(),
             writer::waiting(),
         )?;
+        Ok((disk, base))
+    }
+
+    /// Makes `disk`, whose store numbers on from `base`, the one records go to and searches read,
+    /// and writes it the records in memory it does not have.
+    fn take_over(&self, disk: DiskLog, base: u64) {
         let mut recent = self.recent.lock_recover();
+        if !continues(&recent, &disk.catalog(), base) {
+            // Another store's numbers: it takes all memory holds, numbered after its own.
+            recent.renumber_from(base);
+        }
         // Records in memory are already masked when anonymization is on.
         let masked = self.anonymize.load();
         recent.release(base, |id, record| disk.push(id, record.bytes(), 1, masked));
         recent.advance_to(base);
         *self.disk.lock_recover() = Some(Arc::new(disk));
-        Ok(())
     }
 
     fn close_store(&self) {
@@ -357,7 +365,6 @@ impl Stats {
                 "Could not finish writing the query log to disk before closing it"
             );
         }
-        self.catalog.store(Arc::new(Catalog::default()));
     }
 
     /// Replays what was missed after `last_id` first, or the whole ring without one. If some of

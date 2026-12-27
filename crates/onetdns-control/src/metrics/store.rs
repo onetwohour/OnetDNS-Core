@@ -2,9 +2,6 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
-
-use onetdns_core::SnapshotCell;
 
 use super::retention_cutoff_us;
 use crate::querylog::recent::RecentLog;
@@ -20,16 +17,12 @@ pub struct StoreOpts {
     pub optional: bool,
 }
 
-pub(super) fn open_store(
-    opts: &StoreOpts,
-    catalog: &Arc<SnapshotCell<Catalog>>,
-    retention_ms: &AtomicU64,
-) -> std::io::Result<Store> {
+pub(super) fn open_store(opts: &StoreOpts, retention_ms: &AtomicU64) -> std::io::Result<Store> {
     let limits = Limits {
         max_bytes: opts.max_bytes,
         retention_us: retention_ms.load(Ordering::Relaxed).saturating_mul(1_000),
     };
-    let (store, problems) = Store::open(&opts.dir, limits, catalog.clone())?;
+    let (store, problems) = Store::open(&opts.dir, limits)?;
     for problem in problems {
         onetdns_core::warn!(event = "querylog.segment_unreadable", %problem, "Skipping an unreadable query log segment; it is left in place");
     }
@@ -46,27 +39,16 @@ pub(super) fn warn_store_unusable(opts: &StoreOpts, error: &std::io::Error) {
 }
 
 /// Fills the ring from the store at start.
-pub(super) fn initial_log(
-    store: &Store,
-    catalog: &SnapshotCell<Catalog>,
-    log_cap: usize,
-    retention_ms: u64,
-) -> RecentLog {
-    let mut recent = newest(catalog, log_cap, retention_ms);
+pub(super) fn initial_log(store: &Store, log_cap: usize, retention_ms: u64) -> RecentLog {
+    let mut recent = newest(&store.catalog().load(), log_cap, retention_ms);
     recent.advance_to(store.next_id());
     recent
 }
 
 /// The store's newest `log_cap` records, oldest first.
-fn newest(catalog: &SnapshotCell<Catalog>, log_cap: usize, retention_ms: u64) -> RecentLog {
+fn newest(catalog: &Catalog, log_cap: usize, retention_ms: u64) -> RecentLog {
     let mut hits = Hits::default();
-    search(
-        &catalog.load(),
-        &LogQuery::default(),
-        log_cap,
-        u64::MAX,
-        &mut hits,
-    );
+    search(catalog, &LogQuery::default(), log_cap, u64::MAX, &mut hits);
     let mut newest: Vec<(u64, RecordView<'_>)> = hits.iter().collect();
     newest.reverse();
     let mut recent = RecentLog::default();
@@ -80,9 +62,28 @@ fn newest(catalog: &SnapshotCell<Catalog>, log_cap: usize, retention_ms: u64) ->
 /// The newest `log_cap` records a predecessor left in the store, numbered on after its last, for its
 /// successor. None when the store cannot be opened; opening it again to write reports why.
 pub(super) fn saved_log(opts: &StoreOpts, log_cap: usize, retention_ms: u64) -> Option<RecentLog> {
-    let catalog = Catalog::cell();
-    let store = open_store(opts, &catalog, &AtomicU64::new(retention_ms)).ok()?;
-    Some(initial_log(&store, &catalog, log_cap, retention_ms))
+    let store = open_store(opts, &AtomicU64::new(retention_ms)).ok()?;
+    Some(initial_log(&store, log_cap, retention_ms))
+}
+
+/// Whether the IDs in `recent` go on from those of the store `catalog` lists, whose next is
+/// `base`: its newest record below `base` is the one `recent` has under that ID. Records held for
+/// a store are numbered after every record it has.
+pub(super) fn continues(recent: &RecentLog, catalog: &Catalog, base: u64) -> bool {
+    if recent.held_from().is_some_and(|from| from < base) {
+        return false;
+    }
+    let Some((id, ours)) = recent.newest_below(base) else {
+        return true;
+    };
+    let probe = LogQuery {
+        before: Some(id.saturating_add(1)),
+        ..LogQuery::default()
+    };
+    let mut hits = Hits::default();
+    search(catalog, &probe, 1, u64::MAX, &mut hits);
+    let found = hits.iter().next();
+    found.is_some_and(|(stored, record)| stored == id && record.bytes() == ours.bytes())
 }
 
 #[cfg(test)]

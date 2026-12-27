@@ -44,11 +44,14 @@ pub(super) fn with_store(dir: &Path) -> PersistOpts {
     }
 }
 
-/// What the store holds, oldest first.
+/// What the open store holds, oldest first; nothing while none is open.
 pub(super) fn stored(stats: &Stats) -> Vec<(u64, String)> {
+    let Some(disk) = stats.disk.lock_recover().clone() else {
+        return Vec::new();
+    };
     let mut hits = crate::querylog::store::Hits::default();
     crate::querylog::store::search(
-        &stats.catalog.load(),
+        &disk.catalog(),
         &crate::querylog::LogQuery::default(),
         usize::MAX,
         u64::MAX,
