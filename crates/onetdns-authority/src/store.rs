@@ -36,13 +36,13 @@ struct SourceBytes(HashMap<Arc<str>, usize>);
 
 impl SourceBytes {
     fn add(&mut self, zone: &Zone) {
-        if let Some(source) = &zone.source_name {
+        if let Some(source) = &zone.home.source {
             *self.0.entry(source.clone()).or_default() += zone.footprint;
         }
     }
 
     fn remove(&mut self, zone: &Zone) {
-        let Some(source) = zone.source_name.as_deref() else {
+        let Some(source) = zone.source_name() else {
             return;
         };
         if let Some(bytes) = self.0.get_mut(source) {

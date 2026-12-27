@@ -776,30 +776,31 @@
 
       <sc-if value="{{ isZones }}">
       <div class="od-page">
-        <sc-for list="{{ zones }}" as="z" hint-placeholder-count="1">
+        <sc-for list="{{ zones }}" as="z" key="{{ z.origin }}" hint-placeholder-count="1">
           <section class="od-card">
             <div class="od-head">
-              <span style="width:8px;height:8px;border-radius:50%;background:var(--ok)"></span>
-              <span class="od-title od-mono">{{ z.origin }}</span>
+              <span style="width:8px;height:8px;border-radius:50%;background:{{ z.dot }}"></span>
+              <span class="od-title od-mono" style="max-width:calc(100% - 20px);overflow-wrap:anywhere">{{ z.origin }}</span>
               <span class="od-desc">일련번호 <b class="od-mono" style="color:var(--fg2)">{{ z.serial }}</b> · {{ z.count }} 레코드</span>
-              <div class="od-actions" style="display:flex;gap:8px"><button onClick="{{ z.onCheckDnssec }}" class="od-btn">DNSSEC 확인</button><button onClick="{{ z.onRemoveZone }}" aria-label="{{ 'DNS 영역 삭제: ' + z.origin }}" class="od-btn" style="color:var(--block)">DNS 영역 삭제</button></div>
+              <span class="od-desc" style="color:{{ z.sourceColor }}">{{ z.source }}</span>
+              <div class="od-actions" style="display:flex;gap:8px"><button onClick="{{ z.onDnssec }}" aria-label="{{ z.dnssecName }}" class="od-btn">DNSSEC 확인</button><sc-if value="{{ z.removable }}"><button onClick="{{ z.onRemove }}" aria-label="{{ z.removeName }}" class="od-btn" style="color:var(--block)">DNS 영역 삭제</button></sc-if></div>
             </div>
             <sc-if value="{{ z.dnssecShown }}"><div class="od-note" style="display:flex;flex-wrap:wrap;gap:4px 10px"><b style="color:{{ z.dnssecColor }}">{{ z.dnssecLabel }}</b><span>{{ z.dnssecDetail }}</span></div></sc-if>
-            <div class="od-band" data-mform="" data-submit-enter="">
-              <input class="od-input od-mono" aria-label="DNS 레코드 이름" data-k="recName" value="{{ forms.recName }}" onInput="{{ onForm }}" placeholder="name" style="flex:0 1 150px;min-width:110px">
-              <button type="button" onClick="{{ recTypeDD.toggle }}" onKeyDown="{{ recTypeDD.keyDown }}" aria-haspopup="listbox" aria-expanded="{{ recTypeDD.open }}" aria-controls="{{ recTypeDD.controls }}" aria-label="{{ recTypeDD.name }}" class="od-input od-pick" style="flex:0 0 96px;min-width:96px">{{ recTypeDD.label }}</button>
-              <input class="od-input od-mono" aria-label="DNS 레코드 값" data-k="recVal" value="{{ forms.recVal }}" onInput="{{ onForm }}" placeholder="value">
-              <button type="button" data-enter-submit="" onClick="{{ z.onAddRecord }}" aria-label="{{ '레코드 추가: ' + z.origin }}" class="od-btn-primary">레코드 추가</button>
-            </div>
+            <sc-if value="{{ z.editable }}"><div class="od-band" data-mform="" data-submit-enter="">
+              <input class="od-input od-mono" aria-label="{{ z.nameName }}" data-k="{{ z.nameKey }}" value="{{ z.name }}" onInput="{{ onForm }}" placeholder="name" style="flex:0 1 150px;min-width:110px">
+              <button type="button" onClick="{{ z.type.toggle }}" onKeyDown="{{ z.type.keyDown }}" aria-haspopup="listbox" aria-expanded="{{ z.type.open }}" aria-controls="{{ z.type.controls }}" aria-label="{{ z.type.name }}" class="od-input od-pick" style="flex:0 0 96px;min-width:96px">{{ z.type.label }}</button>
+              <input class="od-input od-mono" aria-label="{{ z.valueName }}" data-k="{{ z.valueKey }}" value="{{ z.value }}" onInput="{{ onForm }}" placeholder="value">
+              <button type="button" data-enter-submit="" onClick="{{ z.onAdd }}" aria-label="{{ z.addName }}" class="od-btn-primary">레코드 추가</button>
+            </div></sc-if>
             <div class="od-scroll">
-              <div class="od-th" style="grid-template-columns:150px 70px 70px 1fr 44px;min-width:540px"><span>이름</span><span>유형</span><span>TTL</span><span>값</span><span></span></div>
-              <sc-for list="{{ z.records }}" as="r" hint-placeholder-count="4">
-                <div class="od-tr" style="grid-template-columns:150px 70px 70px 1fr 44px;min-width:540px">
+              <div class="od-th" style="grid-template-columns:minmax(150px,1fr) 80px 76px minmax(0,2fr) 20px;gap:12px;min-width:620px"><span>이름</span><span>유형</span><span>TTL</span><span>값</span><span></span></div>
+              <sc-for list="{{ z.records }}" as="r" key="{{ r.key }}" hint-placeholder-count="4">
+                <div class="od-tr" style="grid-template-columns:minmax(150px,1fr) 80px 76px minmax(0,2fr) 20px;gap:12px;min-width:620px;overflow-wrap:anywhere">
                   <span class="od-mono" style="font-size:13px;color:var(--fg)">{{ r.name }}</span>
-                  <span><span class="od-mono" style="font-size:12px;font-weight:700;color:{{ r.tc }}">{{ r.type }}</span></span>
+                  <span class="od-mono" style="font-size:12px;font-weight:700;color:{{ r.color }}">{{ r.type }}</span>
                   <span class="od-mono" style="font-size:12px;color:var(--muted)">{{ r.ttl }}</span>
-                  <span class="od-mono" style="font-size:12.5px;color:var(--fg2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">{{ r.value }}</span>
-                  <sc-if value="{{ r.removable }}"><button onClick="{{ r.onRemove }}" aria-label="{{ r.removeLabel }}" style="background:none;border:0;cursor:pointer;color:var(--faint);padding:2px;display:flex;justify-self:end"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18"></path></svg></button></sc-if>
+                  <span class="od-mono" style="font-size:12.5px;color:var(--fg2);white-space:pre-wrap">{{ r.value }}</span>
+                  <sc-if value="{{ r.removable }}"><button onClick="{{ r.onRemove }}" aria-label="{{ r.removeName }}" style="background:none;border:0;cursor:pointer;color:var(--faint);padding:2px;display:flex;justify-self:end"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18"></path></svg></button></sc-if>
                 </div>
               </sc-for>
             </div>
@@ -1273,7 +1274,7 @@ rate_limit_per_sec = 200" class="od-input od-mono" style="width:100%;height:150p
   <sc-if value="{{ confirmOpen }}"><div class="od-backdrop" style="z-index:110;display:flex;align-items:center;justify-content:center;background:rgba(15,17,21,.45);padding:20px"><div id="confirm-dialog" role="alertdialog" aria-modal="true" aria-labelledby="confirm-message" aria-describedby="confirm-detail" tabIndex="-1" class="od-confirm">
     <div class="od-confirm-text">
       <div id="confirm-message" style="font-size:13.5px;font-weight:600;color:var(--fg)">{{ confirmMessage }}</div>
-      <div id="confirm-detail" style="margin-top:6px;font-size:12px;color:var(--muted);white-space:pre-line">{{ confirmDetail }}</div>
+      <div id="confirm-detail" style="margin-top:6px;font-size:12px;color:var(--muted);white-space:pre-wrap">{{ confirmDetail }}</div>
     </div>
     <div style="display:flex;justify-content:flex-end;gap:8px;padding:16px 22px 18px">
       <button onClick="{{ onConfirmCancel }}" class="od-btn">취소</button>

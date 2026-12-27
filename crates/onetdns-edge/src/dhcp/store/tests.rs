@@ -265,8 +265,9 @@ fn reservation_persistence_roundtrip() {
 
     {
         let mut pool = LeasePool::new(&c);
-        pool.remove_reservation(&identity).unwrap().write().unwrap();
-        assert!(pool.remove_reservation(&identity).is_err());
+        let removed = pool.remove_reservation(&identity).unwrap().unwrap();
+        removed.write().unwrap();
+        assert!(matches!(pool.remove_reservation(&identity), Ok(None)));
     }
     assert!(LeasePool::new(&c).reservations().is_empty());
 
@@ -309,7 +310,7 @@ fn an_older_reservation_save_does_not_undo_a_newer_one() {
 
     let mut pool = LeasePool::new(&c);
     let added = pool.add_reservation(identity.clone(), ip, None).unwrap();
-    let removed = pool.remove_reservation(&identity).unwrap();
+    let removed = pool.remove_reservation(&identity).unwrap().unwrap();
     removed.write().unwrap();
     added.write().unwrap();
     assert!(

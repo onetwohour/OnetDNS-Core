@@ -24,6 +24,7 @@ fn an_address_kept_from_a_removed_reservation_is_not_offered_again() {
     for mac in [leased, offered] {
         pool.remove_reservation(&ClientIdentity::Hardware(mac))
             .unwrap()
+            .unwrap()
             .write()
             .unwrap();
         let offer = handle(&discover(mac), &mut pool, &c).unwrap();
@@ -49,7 +50,8 @@ fn a_full_table_replaces_an_offer_a_request_would_not_get() {
         .write()
         .unwrap();
     assert!(handle(&discover(mac), &mut pool, &c).is_some());
-    pool.remove_reservation(&identity).unwrap().write().unwrap();
+    let removed = pool.remove_reservation(&identity).unwrap().unwrap();
+    removed.write().unwrap();
     fill_offers(&mut pool, 0);
 
     let offer =

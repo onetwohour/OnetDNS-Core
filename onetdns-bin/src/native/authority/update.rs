@@ -3,9 +3,8 @@
 mod named;
 
 use std::collections::HashMap;
-use std::path::Path;
 
-use onetdns_control::Action;
+use onetdns_control::{Action, ChangeError};
 use onetdns_core::{unix_now, MutexExt, SnapshotCell};
 use onetdns_filter::FilterClient;
 use onetdns_proto::{
@@ -19,7 +18,7 @@ use crate::native::response::base_response;
 use crate::native::NativeServer;
 use crate::zones::signing::ZoneSigningCtx;
 use crate::zones::{
-    has_apex_dnskey, install_zone, rebuild_zone, zone_records_without_closing_soa, Replaced,
+    change_zone, has_apex_dnskey, zone_records_without_closing_soa, Keeper, Replaced,
     ZoneJournalMap,
 };
 use named::NamedRecords;
@@ -170,8 +169,8 @@ impl NativeServer {
         if !self.authority.load().update_allow.contains(&ctx.src.ip()) {
             return refused();
         }
-        // A config apply swaps these settings and the zones together under this lock, so the zone,
-        // its file and its signer below all come from the config that serves the zone.
+        // A config apply swaps these settings and the zones together under this lock, so the zone
+        // and its signer below come from the same config.
         let mut journals = self.journal.lock_recover();
         let authority = self.authority.load();
         if !authority.update_allow.contains(&ctx.src.ip()) {
@@ -195,17 +194,12 @@ impl NativeServer {
         if zq.qclass != DnsClass::IN {
             return reply(9);
         }
-        let mut zone_key = [0u8; 255];
-        let Some(path) = zq
-            .name
-            .canonical_key_into(&mut zone_key)
-            .and_then(|key| authority.update_targets.get(key))
-        else {
-            return reply(9);
-        };
-
+        // A zone with no file of its own would lose the update when it is next loaded.
         let store = store_swap.load();
-        let Some(zone) = store.zone_exact(&zq.name) else {
+        let Some(zone) = store
+            .zone_exact(&zq.name)
+            .filter(|zone| Keeper::of(zone) == Keeper::Config)
+        else {
             return reply(9);
         };
 
@@ -252,13 +246,17 @@ impl NativeServer {
             self.rec(client, Action::Refused, Some(&zq.name), Some(ApRt::SOA));
             return reply(ResponseCode::Refused.0);
         }
+        if authority.zonemd.misses_digest(&recs, &apex) {
+            onetdns_core::warn!(event = "authority.ddns_zonemd_required", zone = %apex.to_ascii_lower(), src = %ctx.src, "Refused a dynamic DNS update that would leave the zone without the ZONEMD record the configuration requires");
+            self.rec(client, Action::Refused, Some(&zq.name), Some(ApRt::SOA));
+            return reply(ResponseCode::Refused.0);
+        }
 
         let replaced = Replaced {
             zone,
             records: &old_recs,
         };
-        let Some(new_serial) = commit(store_swap, &mut journals, replaced, recs, signer, path)
-        else {
+        let Some(new_serial) = commit(store_swap, &mut journals, replaced, recs, signer) else {
             return reply(ResponseCode::ServFail.0);
         };
         drop(journals);
@@ -280,30 +278,19 @@ fn commit(
     replaced: Replaced<'_>,
     recs: Vec<ApRecord>,
     signer: Option<&ZoneSigningCtx>,
-    path: &Path,
 ) -> Option<u32> {
-    let apex = replaced.zone.origin().to_ascii_lower();
-    let new_zone = match rebuild_zone(recs, Some(replaced), signer) {
-        Ok(new_zone) => new_zone,
-        Err(error) => {
-            onetdns_core::error!(event = "authority.ddns_zone_invalid", zone = %apex, %error, "Discarded a dynamic DNS update that would leave the zone inconsistent");
-            return None;
-        }
+    let home = replaced.zone.home().clone();
+    let error = match change_zone(store, journals, recs, home, Some(replaced), signer) {
+        Ok(applied) => return Some(applied.serial),
+        Err(error) => error,
     };
-    let serial = new_zone.soa().serial;
-    if let Err(error) = install_zone(
-        store,
-        journals,
-        new_zone,
-        Some(replaced),
-        Some(path),
-        signer.is_some(),
-    ) {
-        onetdns_core::error!(event = "authority.ddns_save_failed", zone = %apex, path = %path.display(), %error,
-            "Could not save a dynamic DNS update, so it was not applied");
-        return None;
+    let apex = replaced.zone.origin().to_ascii_lower();
+    if matches!(error, ChangeError::Invalid(_)) {
+        onetdns_core::error!(event = "authority.ddns_zone_invalid", zone = %apex, %error, "Discarded a dynamic DNS update that would leave the zone inconsistent");
+    } else {
+        onetdns_core::error!(event = "authority.ddns_save_failed", zone = %apex, %error, "Could not save a dynamic DNS update, so it was not applied");
     }
-    Some(serial)
+    None
 }
 
 /// The UPDATE response with `rcode`, signed with the request's key when it had one.

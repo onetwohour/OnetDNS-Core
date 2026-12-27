@@ -58,30 +58,6 @@ pub(crate) fn spawn_zone_file_watch(
         })
 }
 
-/// The file each configured zone is read from and saved to, by the zone's canonical name. Fails
-/// when a zone has no file.
-pub(crate) fn configured_zone_files(
-    cfg: &Config,
-) -> Result<std::collections::HashMap<Vec<u8>, PathBuf>, String> {
-    cfg.zones
-        .iter()
-        .map(|zone| {
-            let file = zone
-                .file
-                .clone()
-                .ok_or_else(|| format!("DNS zone '{}' has no file setting", zone.origin))?;
-            let origin = if zone.origin.is_empty() {
-                "."
-            } else {
-                zone.origin.as_str()
-            };
-            let origin = onetdns_proto::Name::from_str(origin)
-                .map_err(|_| format!("Invalid DNS zone name: {}", zone.origin))?;
-            Ok((origin.canonical_key(), file))
-        })
-        .collect()
-}
-
 /// Zones whose file mtime changed, or whose file appears for the first time: a new file means the
 /// config just added that zone, so it is read once. Only files named in the config count.
 fn zones_with_edited_files(

@@ -292,7 +292,6 @@ pub(crate) fn build_authority_settings(cfg: &Config) -> Result<native::Authority
             .iter()
             .filter_map(|catalog| Some((catalog.primary?, key_name(catalog.tsig_key.as_deref())))),
     );
-    let update_targets = crate::zones::configured_zone_files(cfg)?;
     Ok(native::AuthoritySettings {
         xfr_allow: onetdns_core::NetIndex::new(&cfg.xfr_allow),
         tsig_keys,
@@ -300,7 +299,7 @@ pub(crate) fn build_authority_settings(cfg: &Config) -> Result<native::Authority
         update_allow: onetdns_core::NetIndex::new(&cfg.update_allow),
         update_policy: build_update_policy(cfg)?,
         update_tsig_required: cfg.update_tsig_required,
-        update_targets,
+        zonemd: crate::zones::ZonemdPolicy::of(cfg),
         notify,
         zone_signers,
     })

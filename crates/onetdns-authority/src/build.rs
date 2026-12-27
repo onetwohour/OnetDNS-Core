@@ -257,7 +257,7 @@ impl Zone {
             denial_index: Arc::new(denial_index),
             axfr_wire: Arc::new(OnceLock::new()),
             digest: None,
-            source_name: None,
+            home: super::source::ZoneHome::default(),
             footprint,
         })
     }

@@ -182,12 +182,6 @@ fn authority_settings_find_what_the_config_names() {
     assert!(!settings
         .update_allow
         .contains(&"198.51.100.7".parse().unwrap()));
-    assert_eq!(
-        settings
-            .update_targets
-            .get(&name("ZONE.test").canonical_key()),
-        Some(&PathBuf::from("zone.test.zone"))
-    );
 }
 
 #[test]

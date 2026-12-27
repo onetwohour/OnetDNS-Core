@@ -53,6 +53,8 @@ pub(super) struct Caller {
     /// `Background` when the request carries `Prefer: respond-async`.
     pub(super) filter_apply: FilterApply,
     pub(super) if_match: Option<IfMatch>,
+    /// The request carries `If-None-Match: *`, so a PUT must not replace anything.
+    pub(super) create_only: bool,
 }
 
 /// How a request reached this server.
@@ -84,6 +86,7 @@ impl Caller {
             route: Route::Local,
             filter_apply: FilterApply::Wait,
             if_match: None,
+            create_only: false,
         }
     }
 
@@ -282,6 +285,7 @@ pub(super) fn control_caller(
         route,
         filter_apply: FilterApply::Wait,
         if_match: None,
+        create_only: false,
     })
 }
 

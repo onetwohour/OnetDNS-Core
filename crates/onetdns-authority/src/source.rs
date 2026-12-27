@@ -2,6 +2,7 @@
 //! one trait. Text-based sources end in parse_zone, so guarding the parser guards every input path.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use crate::budget::{SourceZones, SOURCE_ZONES, ZONE_BYTES};
@@ -37,6 +38,18 @@ pub fn read_zone_file(path: &Path) -> Result<Option<Vec<u8>>, String> {
         Err(error) => Err(format!("{}: {error}", path.display())),
         Ok(_) => read_file_limited(path, ZONE_BYTES as u64, "zone").map(Some),
     }
+}
+
+/// Where the text of a zone is kept and how it is read. A change to the zone keeps its home.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ZoneHome {
+    /// What gave the zone, such as a configured source, whose watcher removes the zone once the
+    /// source no longer has it.
+    pub source: Option<Arc<str>>,
+    /// The file that holds the text.
+    pub file: Option<Arc<Path>>,
+    /// What relative names in the text are read against until its first `$ORIGIN`.
+    pub origin: Option<Arc<str>>,
 }
 
 /// Content digest of the text a zone was read from. Two reads of the same text give the same zone,
@@ -94,8 +107,13 @@ pub fn mark_signed(text: &mut String) -> SourceDigest {
 /// unchanged, and no source takes a zone text another would refuse.
 pub fn parse_source_zone(text: &str, default_origin: &str) -> Result<Zone, String> {
     fits_zone_text(text)?;
-    parse_zone(text, default_origin)
-        .map(|zone| zone.with_source_digest(SourceDigest::of(text.as_bytes())))
+    let zone = parse_zone(text, default_origin)?;
+    Ok(zone
+        .with_source_digest(SourceDigest::of(text.as_bytes()))
+        .with_home(ZoneHome {
+            origin: Some(default_origin.into()),
+            ..ZoneHome::default()
+        }))
 }
 
 /// Whether a source takes `text` as one zone. A zone this server writes to a file must pass too, or
@@ -112,7 +130,10 @@ pub fn fits_zone_text(text: &str) -> Result<(), String> {
 
 pub fn load_zone_file(path: &Path, default_origin: &str) -> Result<Zone, String> {
     let text = read_zone_text(path)?;
-    parse_source_zone(&text, default_origin).map_err(|e| format!("{}: {e}", path.display()))
+    let mut zone =
+        parse_source_zone(&text, default_origin).map_err(|e| format!("{}: {e}", path.display()))?;
+    zone.home.file = Some(path.into());
+    Ok(zone)
 }
 
 use crate::{parse_zone, Zone, ZoneStore};

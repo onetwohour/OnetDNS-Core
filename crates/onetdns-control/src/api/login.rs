@@ -555,6 +555,7 @@ mod tests {
                 route,
                 filter_apply: FilterApply::Wait,
                 if_match: None,
+                create_only: false,
             };
             let body = auth_status_body(&st, &caller, false, "none", "");
             assert!(body.contains(&format!("\"route\":\"{name}\"")), "{body}");

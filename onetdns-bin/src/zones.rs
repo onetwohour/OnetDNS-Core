@@ -6,6 +6,7 @@ mod build;
 mod catalog;
 mod edit;
 mod file_watch;
+mod keeper;
 /// NOTIFY to secondaries.
 pub(crate) mod notify;
 /// Secondary zone transfers and refresh.
@@ -20,16 +21,14 @@ pub(crate) mod tsig;
 mod window;
 mod zonemd;
 
-pub(crate) use api::{
-    resolve_zone_name, zone_api_target, zone_delete_target, zone_record_json, zone_record_value,
-};
+pub(crate) use api::zone_record_json;
 pub(crate) use build::{build_zone_store, Served, ZoneBuild};
 pub(crate) use catalog::{catalog_members, CatalogSerials};
 pub(crate) use edit::{
-    apply_zone_mutation, apply_zone_mutation_locked, ensure_zone_file_unchanged, has_apex_dnskey,
-    install_zone, rebuild_zone, zone_records_without_closing_soa, Replaced,
+    change_zone, has_apex_dnskey, zone_records_without_closing_soa, Replaced, ZoneApplyResult,
 };
-pub(crate) use file_watch::{configured_zone_files, spawn_zone_file_watch};
+pub(crate) use file_watch::spawn_zone_file_watch;
+pub(crate) use keeper::Keeper;
 pub(crate) use sources::zone_source_specs;
 pub(crate) use zonemd::{zonemd_ok, ZonemdPolicy};
 
@@ -90,7 +89,8 @@ pub(crate) type ZoneJournalMap = std::collections::HashMap<Vec<u8>, native::Zone
 pub(crate) type ZoneJournals = Arc<Mutex<ZoneJournalMap>>;
 
 /// The new store is reread from the sources. A zone keeps its IXFR journal only if it keeps its
-/// serial and was read from the same text; otherwise the journal ends at content no longer served.
+/// serial and was read from the same text under the same default origin; otherwise the journal ends
+/// at content no longer served.
 /// Returns the zones that are new or whose serial changed, with that serial, for NOTIFY once the
 /// new store stands.
 ///
@@ -107,7 +107,9 @@ pub(crate) fn replace_zone_store(
             .zone_exact_key(key)
             .zip(next.zone_exact_key(key))
             .is_some_and(|(old, new)| {
-                old.soa().serial == new.soa().serial && old.source_digest() == new.source_digest()
+                old.soa().serial == new.soa().serial
+                    && old.source_digest() == new.source_digest()
+                    && old.home().origin == new.home().origin
             })
     });
     let mut changed = Vec::new();
@@ -138,10 +140,9 @@ fn warn_on_stale_serial(old: &onetdns_authority::Zone, new: &onetdns_authority::
             "DNS zone came back with a lower SOA serial; secondaries keep the previous content until the serial passes the previous one"
         );
     } else if was == now
-        && old
-            .source_digest()
-            .zip(new.source_digest())
-            .is_some_and(|(old, new)| old != new)
+        && old.source_digest().is_some()
+        && new.source_digest().is_some()
+        && !old.same_content(new)
     {
         onetdns_core::warn!(
             event = "authority.zone_serial_unchanged",

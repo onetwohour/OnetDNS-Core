@@ -44,6 +44,12 @@ const RENDER_DATA_LITERALS: &[(&str, &str)] = &[
     ("label", "속도 제한"),
     ("label", "실패"),
     ("label", "거절"),
+    ("label", "설정 파일"),
+    ("label", "영역 디렉터리"),
+    ("label", "저장되지 않음"),
+    ("label", "주 서버에서 전송"),
+    ("label", "카탈로그"),
+    ("label", "외부 저장소"),
     ("desc", "암호화하지 않은 DNS"),
     ("name", "이름"),
 ];

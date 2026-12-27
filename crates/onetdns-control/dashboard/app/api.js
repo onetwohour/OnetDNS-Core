@@ -116,7 +116,7 @@ class Api extends Part {
     if(this._mutationRequests[key])return this._mutationRequests[key];
     this.setState(st=>({mutationPending:{...st.mutationPending,[key]:true}}));
     const generation=this._sessionGeneration;
-    const headers={...(body==null?{}:{'Content-Type':isStr?'text/plain':'application/json'}),...(options&&options.background?{Prefer:'respond-async'}:{}),...(options&&options.ifMatch?{'If-Match':options.ifMatch}:{})};
+    const headers={...(body==null?{}:{'Content-Type':isStr?'text/plain':'application/json'}),...(options&&options.background?{Prefer:'respond-async'}:{}),...(options&&options.ifMatch?{'If-Match':options.ifMatch}:{}),...(options&&options.onlyNew?{'If-None-Match':'*'}:{})};
     const promise=this.request(path,{method,headers:this.apiHdr(headers),body:body==null?undefined:(isStr?body:JSON.stringify(body)),binary:!!(options&&options.binary)}).finally(()=>{
       delete this._mutationRequests[key];
       if(generation===this._sessionGeneration)this.setState(st=>{const next={...st.mutationPending};delete next[key];return {mutationPending:next};});

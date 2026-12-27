@@ -7,7 +7,7 @@ use onetdns_core::{json, MutexExt};
 
 use super::audit::{audit_actor, bearer_actor, AuditContext};
 use super::caller::Caller;
-use super::controls::{ChangeError, Controls, ListCounts};
+use super::controls::{ChangeError, ListCounts};
 use super::login::{auth_status_body, refusal_answer};
 use super::openapi::{openapi_json, unlisted_field};
 use super::stats::{
@@ -634,7 +634,7 @@ fn filtering_route(r: &Request) -> Option<ApiResponse> {
 fn resolution_route(r: &Request) -> Option<ApiResponse> {
     let (controls, body) = (&r.st.controls, r.body);
     if let Some(rest) = r.path.strip_prefix("/v1/zones/").filter(|o| !o.is_empty()) {
-        return Some(zone_route(r.method, rest, body, controls));
+        return Some(zone_route(r, rest));
     }
     Some(match (r.method, r.path) {
         ("GET", "/v1/upstreams") => ok_json((controls.upstreams_list)()),
@@ -654,24 +654,25 @@ fn resolution_route(r: &Request) -> Option<ApiResponse> {
 }
 
 /// `/v1/zones/{origin}`, and its `/dnssec` and `/records`.
-fn zone_route(method: &str, rest: &str, body: &str, controls: &Controls) -> ApiResponse {
+fn zone_route(r: &Request, rest: &str) -> ApiResponse {
+    let controls = &r.st.controls;
     if let Some(origin) = rest.strip_suffix("/dnssec").filter(|o| !o.is_empty()) {
-        return match method {
+        return match r.method {
             "GET" => lookup_resp((controls.zone_dnssec)(origin)),
             _ => method_not_allowed(),
         };
     }
     if let Some(origin) = rest.strip_suffix("/records").filter(|o| !o.is_empty()) {
-        return match method {
-            "POST" => result_resp((controls.zone_record_add)(origin, body)),
-            "DELETE" => lookup_resp((controls.zone_record_delete)(origin, body)),
+        return match r.method {
+            "POST" => change_resp((controls.zone_record_add)(origin, r.body)),
+            "DELETE" => change_resp((controls.zone_record_delete)(origin, r.body)),
             _ => method_not_allowed(),
         };
     }
-    match method {
+    match r.method {
         "GET" => lookup_resp((controls.zone_get)(rest)),
-        "PUT" => result_resp((controls.zone_put)(rest, body)),
-        "DELETE" => lookup_resp((controls.zone_delete)(rest)),
+        "PUT" => change_resp((controls.zone_put)(rest, r.body, r.caller.create_only)),
+        "DELETE" => change_resp((controls.zone_delete)(rest)),
         _ => method_not_allowed(),
     }
 }
@@ -701,13 +702,10 @@ fn system_route(r: &Request) -> Option<ApiResponse> {
         ("GET", "/v1/dhcp/leases") => ok_json((controls.dhcp_leases)()),
         ("POST", "/v1/dhcp/leases") => result_resp((controls.dhcp_lease_put)(body)),
         ("GET", "/v1/dhcp/static") => ok_json((controls.dhcp_static_list)()),
-        ("POST", "/v1/dhcp/static") => {
-            change_resp((controls.dhcp_static_add)(body), "400 Bad Request")
+        ("POST", "/v1/dhcp/static") => change_resp((controls.dhcp_static_add)(body)),
+        ("DELETE", "/v1/dhcp/static") => {
+            change_resp((controls.dhcp_static_remove)(&body_str(body, "identity")))
         }
-        ("DELETE", "/v1/dhcp/static") => change_resp(
-            (controls.dhcp_static_remove)(&body_str(body, "identity")),
-            "404 Not Found",
-        ),
         _ => return None,
     })
 }
@@ -762,13 +760,19 @@ fn conflict_resp(r: Result<String, String>) -> ApiResponse {
     answer(r, "409 Conflict")
 }
 
-/// A refused change answers `refused`; one made but not saved is the server's failure.
-fn change_resp(r: Result<String, ChangeError>, refused: &'static str) -> ApiResponse {
-    match r {
-        Ok(body) => ok_json(body),
-        Err(ChangeError::Refused(error)) => json_error(refused, &error),
-        Err(ChangeError::Unsaved(error)) => json_error("500 Internal Server Error", &error),
-    }
+fn change_resp(r: Result<String, ChangeError>) -> ApiResponse {
+    let error = match r {
+        Ok(body) => return ok_json(body),
+        Err(error) => error,
+    };
+    let status = match error {
+        ChangeError::Invalid(_) => "400 Bad Request",
+        ChangeError::Missing(_) => "404 Not Found",
+        ChangeError::Refused(_) => "409 Conflict",
+        ChangeError::Exists(_) => "412 Precondition Failed",
+        ChangeError::Failed(_) => "500 Internal Server Error",
+    };
+    json_error(status, &error.to_string())
 }
 
 fn counts_resp(r: Result<ListCounts, String>) -> ApiResponse {

@@ -99,9 +99,7 @@ fn ddns_finds_the_zone_without_case() {
     );
     assert_eq!(store.load().zones().next().unwrap().soa().serial, 2);
     assert!(
-        std::fs::read_to_string(&file.target.1)
-            .unwrap()
-            .contains("www"),
+        std::fs::read_to_string(&file.path).unwrap().contains("www"),
         "바뀐 영역은 그 영역의 파일에 저장해야 합니다"
     );
 }
@@ -109,7 +107,7 @@ fn ddns_finds_the_zone_without_case() {
 #[test]
 /// A malformed one getting through would break the zone.
 fn ddns_enforces_prerequisite_sets_and_update_record_shape() {
-    let (store, srv, file) = ddns_server(
+    let (store, srv, _file) = ddns_server(
         "$ORIGIN example.com.\n$TTL 300\n@ IN SOA ns1 admin 10 300 60 86400 60\n@ IN NS ns1\nns1 IN A 10.0.0.1\nmulti IN A 10.0.0.2\nmulti IN A 10.0.0.3\n",
         "example.com",
     );
@@ -179,16 +177,15 @@ fn ddns_enforces_prerequisite_sets_and_update_record_shape() {
         "QTYPE/meta-type은 UPDATE 레코드로 사용할 수 없습니다"
     );
 
+    let transferred = store.load().zones().next().unwrap().clone();
+    let transferred = transferred.with_source_name("secondary".into());
+    let store = onetdns_authority::ZoneStore::from_iter([transferred]);
     let secondary = server("")
-        .with_xfr(store, vec!["127.0.0.0/8".parse().unwrap()])
-        .with_ddns(
+        .with_xfr(
+            Arc::new(SnapshotCell::new(Arc::new(store))),
             vec!["127.0.0.0/8".parse().unwrap()],
-            false,
-            vec![(
-                ApName::from_str("primary-only.test").unwrap(),
-                file.dir.join("primary-only.test.zone"),
-            )],
-        );
+        )
+        .with_ddns(vec!["127.0.0.0/8".parse().unwrap()], false);
     update.answers.clear();
     update.authorities.clear();
     assert_eq!(
@@ -218,11 +215,7 @@ fn ddns_refuses_to_overwrite_an_externally_edited_zone_file() {
     let origin = ApName::from_str("example.com").unwrap();
     let srv = server("")
         .with_xfr(store.clone(), vec!["127.0.0.0/8".parse().unwrap()])
-        .with_ddns(
-            vec!["127.0.0.0/8".parse().unwrap()],
-            false,
-            vec![(origin.clone(), path.clone())],
-        );
+        .with_ddns(vec!["127.0.0.0/8".parse().unwrap()], false);
     let tcp = RequestCtx {
         src: "127.0.0.1:5555".parse().unwrap(),
         transport: RtTransport::Do53Tcp,
@@ -267,7 +260,7 @@ fn ddns_refuses_to_overwrite_an_externally_edited_zone_file() {
 
 #[test]
 /// A config apply moves the zone to a copy of its file while an update waits for the journal lock.
-/// The copy matches the old file, so only the settings read under the lock send the update to it.
+/// The copy matches the old file, so only the zone read under the lock sends the update to it.
 fn ddns_waiting_out_a_config_apply_saves_to_the_file_the_new_config_names() {
     let text = "$ORIGIN moved.test.\n$TTL 300\n@ IN SOA ns admin 1 300 60 86400 60\n@ IN NS ns\nns IN A 10.0.0.1\n";
     let (store, srv, old) = ddns_server(text, "moved.test");
@@ -296,12 +289,7 @@ fn ddns_waiting_out_a_config_apply_saves_to_the_file_the_new_config_names() {
         })
     };
     std::thread::sleep(std::time::Duration::from_secs(1));
-    // What the apply does under the lock: the new settings, then the zone read from the copy.
-    let mut moved = (*srv.authority.load()).clone();
-    moved.update_targets = [(old.target.0.canonical_key(), copy.clone())]
-        .into_iter()
-        .collect();
-    srv.replace_authority(moved);
+    // What the apply does under the lock: it serves the zone read from the copy.
     store.store(Arc::new(onetdns_authority::ZoneStore::from_iter([
         onetdns_authority::source::load_zone_file(&copy, "moved.test").unwrap(),
     ])));
@@ -309,7 +297,7 @@ fn ddns_waiting_out_a_config_apply_saves_to_the_file_the_new_config_names() {
 
     assert_eq!(update.join().unwrap(), Some(ResponseCode::NoError.0));
     assert_eq!(
-        std::fs::read_to_string(&old.target.1).unwrap(),
+        std::fs::read_to_string(&old.path).unwrap(),
         text,
         "새 설정이 더는 가리키지 않는 옛 영역 파일에 갱신을 저장했습니다"
     );
@@ -320,19 +308,18 @@ fn ddns_waiting_out_a_config_apply_saves_to_the_file_the_new_config_names() {
 
 /// Deletes the file on drop.
 struct UpdateZoneFile {
-    dir: ScratchDir,
-    target: (ApName, std::path::PathBuf),
+    _dir: ScratchDir,
+    path: std::path::PathBuf,
 }
 
 impl UpdateZoneFile {
     /// Writes the zone text to a temporary file and returns the zone read back from it.
     fn new(text: &str, origin: &str) -> (Self, onetdns_authority::Zone) {
         let dir = ScratchDir::new();
-        let file = dir.join(format!("{origin}.zone"));
-        std::fs::write(&file, text).unwrap();
-        let zone = onetdns_authority::source::load_zone_file(&file, origin).unwrap();
-        let target = (ApName::from_str(origin).unwrap(), file);
-        (Self { dir, target }, zone)
+        let path = dir.join(format!("{origin}.zone"));
+        std::fs::write(&path, text).unwrap();
+        let zone = onetdns_authority::source::load_zone_file(&path, origin).unwrap();
+        (Self { _dir: dir, path }, zone)
     }
 }
 
@@ -349,12 +336,69 @@ fn ddns_server(
     let store = Arc::new(SnapshotCell::new(Arc::new(zs)));
     let srv = server("")
         .with_xfr(store.clone(), vec!["127.0.0.0/8".parse().unwrap()])
-        .with_ddns(
-            vec!["127.0.0.0/8".parse().unwrap()],
-            false,
-            vec![file.target.clone()],
-        );
+        .with_ddns(vec!["127.0.0.0/8".parse().unwrap()], false);
     (store, srv, file)
+}
+
+#[test]
+/// A zone saved with a digest that no longer matches is refused by the next load.
+fn ddns_keeps_the_zone_digest_the_next_load_checks() {
+    let mut records = onetdns_authority::parse_records(
+        &format!(
+            "@ IN SOA ns admin 10 300 60 86400 60\n@ IN NS ns\nns IN A 10.0.0.1\n@ IN ZONEMD 10 1 1 {}\n",
+            "00".repeat(48)
+        ),
+        "digest.test",
+    )
+    .unwrap();
+    onetdns_dnssec::refresh_zonemd(&mut records);
+    let text = onetdns_authority::Zone::from_records(records)
+        .unwrap()
+        .to_master_file();
+    let (store, srv, file) = ddns_server(&text, "digest.test");
+    let mut settings = (*srv.authority.load()).clone();
+    settings.zonemd = crate::zones::ZonemdPolicy::of(&onetdns_config::Config {
+        zonemd_check: true,
+        zonemd_reject_absence: true,
+        ..Default::default()
+    });
+    srv.replace_authority(settings);
+    let tcp = RequestCtx {
+        src: "127.0.0.1:5555".parse().unwrap(),
+        transport: RtTransport::Do53Tcp,
+        raw: None,
+        auth_identity: None,
+    };
+    let host = ApRecord::new(
+        ApName::from_str("www.digest.test").unwrap(),
+        300,
+        ApRData::A(Ipv4Addr::new(10, 0, 0, 9)),
+    );
+    let drop_digest = ApRecord {
+        name: ApName::from_str("digest.test").unwrap(),
+        rtype: ApRt(onetdns_dnssec::ZONEMD_TYPE),
+        class: DnsClass(255),
+        ttl: 0,
+        rdata: ApRData::Unknown(onetdns_dnssec::ZONEMD_TYPE, vec![]),
+    };
+    for (record, rcode) in [
+        (host, ResponseCode::NoError),
+        (drop_digest, ResponseCode::Refused),
+    ] {
+        let update = ddns_update_to("digest.test", vec![record]);
+        assert_eq!(srv.handle(&update, &tcp).unwrap().header.rcode, rcode.0);
+        let saved = std::fs::read_to_string(&file.path).unwrap();
+        for zone in [
+            onetdns_authority::parse_zone(&saved, "digest.test").unwrap(),
+            store.load().zones().next().unwrap().clone(),
+        ] {
+            assert_eq!(
+                onetdns_dnssec::verify_zonemd(&zone.axfr_records(), zone.origin(), 11),
+                onetdns_dnssec::ZonemdResult::Verified,
+                "갱신한 영역의 다이제스트가 영역과 맞지 않습니다"
+            );
+        }
+    }
 }
 
 fn ddns_fixture() -> (
@@ -951,7 +995,7 @@ fn ddns_refuses_a_zone_it_has_no_file_for() {
         raw: None,
         auth_identity: None,
     };
-    let (file, listed) = UpdateZoneFile::new(
+    let (_file, listed) = UpdateZoneFile::new(
         "$ORIGIN skip.test.\n$TTL 300\n@ IN SOA ns admin 10 300 60 86400 60\n@ IN NS ns\nns IN A 10.0.0.1\n",
         "skip.test",
     );
@@ -965,11 +1009,7 @@ fn ddns_refuses_a_zone_it_has_no_file_for() {
     )));
     let srv = server("")
         .with_xfr(store.clone(), vec!["127.0.0.0/8".parse().unwrap()])
-        .with_ddns(
-            vec!["127.0.0.0/8".parse().unwrap()],
-            false,
-            vec![file.target.clone()],
-        );
+        .with_ddns(vec!["127.0.0.0/8".parse().unwrap()], false);
 
     let update = ddns_update_to(
         "other.test",
@@ -1124,18 +1164,14 @@ fn ddns_compares_records_in_canonical_form() {
 #[expect(clippy::too_many_lines)]
 fn ixfr_returns_incremental_after_ddns() {
     let zone_text = "$ORIGIN ix.test.\n$TTL 300\n@ IN SOA ns1 admin 10 300 60 86400 60\n@ IN NS ns1\nns1 IN A 10.0.0.1\nold IN A 10.0.0.5\nkeep1 IN A 10.0.0.11\nkeep2 IN A 10.0.0.12\nkeep3 IN A 10.0.0.13\nkeep4 IN A 10.0.0.14\nkeep5 IN A 10.0.0.15\nkeep6 IN A 10.0.0.16\nkeep7 IN A 10.0.0.17\nkeep8 IN A 10.0.0.18\n";
-    let (file, zone) = UpdateZoneFile::new(zone_text, "ix.test");
+    let (_file, zone) = UpdateZoneFile::new(zone_text, "ix.test");
     let zs = onetdns_authority::ZoneStore::from_iter([zone]);
     let store = Arc::new(SnapshotCell::new(Arc::new(zs)));
     let notified = Arc::new(std::sync::Mutex::new(Vec::new()));
     let notified_sink = notified.clone();
     let srv = server("")
         .with_xfr(store.clone(), vec!["127.0.0.0/8".parse().unwrap()])
-        .with_ddns(
-            vec!["127.0.0.0/8".parse().unwrap()],
-            false,
-            vec![file.target.clone()],
-        )
+        .with_ddns(vec!["127.0.0.0/8".parse().unwrap()], false)
         .with_update_notify(Arc::new(move |origin, serial| {
             notified_sink
                 .lock_recover()

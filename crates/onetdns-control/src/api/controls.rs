@@ -14,13 +14,30 @@ pub enum FilterApply {
     Background,
 }
 
-/// Why a change to saved state did not complete.
+/// Why a change was not made as asked.
 #[derive(Debug)]
 pub enum ChangeError {
-    /// Refused, so nothing changed.
+    /// The request is malformed or gives data that cannot be used.
+    Invalid(String),
+    /// What the request names is not there.
+    Missing(String),
+    /// What the request names does not take this change.
     Refused(String),
-    /// Made but not saved, so it lasts only until a restart.
-    Unsaved(String),
+    /// The request was only to create, and what it names is there.
+    Exists(String),
+    /// The server could not make the change, or made it and could not save it.
+    Failed(String),
+}
+
+impl std::fmt::Display for ChangeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (Self::Invalid(reason)
+        | Self::Missing(reason)
+        | Self::Refused(reason)
+        | Self::Exists(reason)
+        | Self::Failed(reason)) = self;
+        f.write_str(reason)
+    }
 }
 
 /// `/v1/cluster/nodes` for a node without Raft, in the shape of the Raft status. `peers` holds the
@@ -42,13 +59,13 @@ pub fn cluster_status_without_raft(
 
 impl From<String> for ChangeError {
     fn from(reason: String) -> Self {
-        Self::Refused(reason)
+        Self::Invalid(reason)
     }
 }
 
 impl From<&str> for ChangeError {
     fn from(reason: &str) -> Self {
-        Self::Refused(reason.to_string())
+        Self::Invalid(reason.to_string())
     }
 }
 
@@ -159,14 +176,14 @@ pub struct Controls {
     /// Records of a zone.
     pub zone_get: Box<dyn Fn(&str) -> Result<String, String> + Send + Sync>,
 
-    /// Replaces a whole zone.
-    pub zone_put: Box<dyn Fn(&str, &str) -> Result<String, String> + Send + Sync>,
+    /// Replaces a whole zone or creates one; with `true`, only creates.
+    pub zone_put: Box<dyn Fn(&str, &str, bool) -> Result<String, ChangeError> + Send + Sync>,
 
-    pub zone_delete: Box<dyn Fn(&str) -> Result<String, String> + Send + Sync>,
+    pub zone_delete: Box<dyn Fn(&str) -> Result<String, ChangeError> + Send + Sync>,
 
-    pub zone_record_add: Box<dyn Fn(&str, &str) -> Result<String, String> + Send + Sync>,
+    pub zone_record_add: Box<dyn Fn(&str, &str) -> Result<String, ChangeError> + Send + Sync>,
 
-    pub zone_record_delete: Box<dyn Fn(&str, &str) -> Result<String, String> + Send + Sync>,
+    pub zone_record_delete: Box<dyn Fn(&str, &str) -> Result<String, ChangeError> + Send + Sync>,
 
     /// Whether a zone is signed, its keys, and the DS to give the parent.
     pub zone_dnssec: Box<dyn Fn(&str) -> Result<String, String> + Send + Sync>,
@@ -389,12 +406,10 @@ impl Controls {
             policy_simulate: Box::new(|_| "{\"action\":\"continue\"}".to_string()),
             zones_list: Box::new(|| "[]".to_string()),
             zone_get: Box::new(|_| Err("Authoritative DNS is not available".to_string())),
-            zone_put: Box::new(|_, _| Err("Authoritative DNS is not available".to_string())),
-            zone_delete: Box::new(|_| Err("Authoritative DNS is not available".to_string())),
-            zone_record_add: Box::new(|_, _| Err("Authoritative DNS is not available".to_string())),
-            zone_record_delete: Box::new(|_, _| {
-                Err("Authoritative DNS is not available".to_string())
-            }),
+            zone_put: Box::new(|_, _, _| Err("Authoritative DNS is not available".into())),
+            zone_delete: Box::new(|_| Err("Authoritative DNS is not available".into())),
+            zone_record_add: Box::new(|_, _| Err("Authoritative DNS is not available".into())),
+            zone_record_delete: Box::new(|_, _| Err("Authoritative DNS is not available".into())),
             zone_dnssec: Box::new(|_| Err("Authoritative DNS is not available".to_string())),
             config_desired: Box::new(|| SavedConfig {
                 json: "{}".to_string(),

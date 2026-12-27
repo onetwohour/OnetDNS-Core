@@ -31,7 +31,7 @@ pub(super) fn singletons_restart(
             .spawn_refresh(&stop)
             .map_err(|error| error.to_string())?;
         jobs.keep("filter-refresh", thread);
-        let thread = spawn_resign_timer(zones.clone(), runtime_cfg.clone(), stop.clone())
+        let thread = spawn_resign_timer(zones.clone(), stop.clone())
             .map_err(|error| format!("Could not start the DNSSEC re-signing thread: {error}"))?;
         jobs.keep("dnssec-resign", thread);
         let thread = acme_renewal

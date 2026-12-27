@@ -24,16 +24,13 @@ fn signed_ddns_fixture() -> (
     .records;
     let zone = onetdns_authority::Zone::from_records(signed)
         .unwrap()
+        .with_home(unsigned.home().clone())
         .with_source_digest(onetdns_authority::source::SourceDigest::of(text.as_bytes()));
     let zones = onetdns_authority::ZoneStore::from_iter([zone]);
     let store = Arc::new(SnapshotCell::new(Arc::new(zones)));
     let srv = server("")
         .with_xfr(store.clone(), vec!["127.0.0.0/8".parse().unwrap()])
-        .with_ddns(
-            vec!["127.0.0.0/8".parse().unwrap()],
-            false,
-            vec![file.target.clone()],
-        );
+        .with_ddns(vec!["127.0.0.0/8".parse().unwrap()], false);
     let mut settings = (*srv.authority.load()).clone();
     settings.zone_signers = vec![(origin, signer)];
     srv.replace_authority(settings);
@@ -103,7 +100,7 @@ fn ddns_on_a_signed_zone_signs_only_what_changed() {
         Some(kept),
         "바뀌지 않은 RRset 은 기존 서명을 그대로 씁니다"
     );
-    let saved = std::fs::read_to_string(&file.target.1).unwrap();
+    let saved = std::fs::read_to_string(&file.path).unwrap();
     assert!(
         onetdns_authority::source::SourceDigest::of_marked(&saved).1,
         "서명해 저장한 파일 끝에 표시가 없어 다음 시작이 영역 전체를 다시 서명합니다"
@@ -279,7 +276,7 @@ fn ddns_refuses_to_change_a_zone_signed_elsewhere() {
     }
     assert_eq!(store.load().zones().next().unwrap().soa().serial, 10);
     assert_eq!(
-        std::fs::read_to_string(&file.target.1).unwrap(),
+        std::fs::read_to_string(&file.path).unwrap(),
         text,
         "거절한 업데이트가 영역 파일을 고쳤습니다"
     );

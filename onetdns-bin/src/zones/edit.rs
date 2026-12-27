@@ -1,27 +1,32 @@
 //! Changing one zone while serving: signing the change, saving the zone file, swapping the zone in
 //! and recording the IXFR difference.
 
-use onetdns_authority::source::SourceDigest;
-use onetdns_core::MutexExt;
+use onetdns_authority::source::{SourceDigest, ZoneHome};
+use onetdns_authority::{Zone, ZoneStore};
+use onetdns_control::ChangeError;
+use onetdns_core::SnapshotCell;
+use onetdns_proto::{RData, Record, RecordType};
 
 use crate::atomic_file::write_over;
 
-use super::notify::NotifySender;
+use super::keeper::Keeper;
 use super::signing::ZoneSigningCtx;
-use super::{serial_gt, swap_zone, ZoneJournalMap, ZoneJournals};
+use super::{serial_gt, swap_zone, ZoneJournalMap, ZoneState};
 
 pub(crate) struct ZoneApplyResult {
     pub(crate) origin: String,
     pub(crate) serial: u32,
+    /// Other than the SOA.
     pub(crate) records: usize,
-    /// Written to the zone file.
+    /// False when the zone already was as asked, which leaves it as it is.
+    pub(crate) changed: bool,
+    /// Kept in a file, so it outlives a restart.
     pub(crate) persisted: bool,
+    /// Signed by this server.
     pub(crate) signed: bool,
 }
 
-pub(crate) fn zone_records_without_closing_soa(
-    zone: &onetdns_authority::Zone,
-) -> Vec<onetdns_proto::Record> {
+pub(crate) fn zone_records_without_closing_soa(zone: &Zone) -> Vec<Record> {
     let mut recs = zone.axfr_records();
     recs.pop();
     recs
@@ -29,14 +34,11 @@ pub(crate) fn zone_records_without_closing_soa(
 
 /// Moves the serial past `old_serial` when the edit did not; otherwise secondaries would not notice
 /// the change.
-pub(super) fn bump_soa_serial_if_needed(
-    recs: &mut [onetdns_proto::Record],
-    old_serial: Option<u32>,
-) {
+pub(super) fn bump_soa_serial_if_needed(recs: &mut [Record], old_serial: Option<u32>) {
     let Some(old) = old_serial else { return };
     for r in recs.iter_mut() {
-        if r.rtype == onetdns_proto::RecordType::SOA {
-            if let onetdns_proto::RData::Soa(soa) = &mut r.rdata {
+        if r.rtype == RecordType::SOA {
+            if let RData::Soa(soa) = &mut r.rdata {
                 if !serial_gt(soa.serial, old) {
                     soa.serial = old.wrapping_add(1);
                 }
@@ -52,70 +54,77 @@ pub(super) fn bump_soa_serial_if_needed(
 /// read an already overwritten file.
 ///
 /// Does not stop an outside write that lands between this check and the write.
-pub(crate) fn ensure_zone_file_unchanged(
+pub(super) fn ensure_zone_file_unchanged(
     path: &std::path::Path,
-    base: Option<&onetdns_authority::Zone>,
-) -> Result<(), String> {
+    base: Option<&Zone>,
+) -> Result<(), ChangeError> {
     read_unchanged(path, base).map(drop)
 }
 
 /// The file's bytes, None for no file, when [`ensure_zone_file_unchanged`] passes.
 fn read_unchanged(
     path: &std::path::Path,
-    base: Option<&onetdns_authority::Zone>,
-) -> Result<Option<Vec<u8>>, String> {
-    let bytes = onetdns_authority::source::read_zone_file(path)?;
-    if bytes.as_deref().map(SourceDigest::of)
-        == base.and_then(onetdns_authority::Zone::source_digest)
-    {
+    base: Option<&Zone>,
+) -> Result<Option<Vec<u8>>, ChangeError> {
+    let bytes = onetdns_authority::source::read_zone_file(path).map_err(ChangeError::Failed)?;
+    if bytes.as_deref().map(SourceDigest::of) == base.and_then(Zone::source_digest) {
         return Ok(bytes);
     }
-    Err(format!(
-        "DNS zone file '{}' was changed outside this server after it was last loaded, so the change was not saved. The file is reloaded shortly; retry after that",
+    Err(ChangeError::Refused(format!(
+        "The DNS zone file was changed outside this server after it was last loaded, so the change was not saved. The file is reloaded shortly; retry after that: {}",
         path.display()
-    ))
+    )))
 }
 
-/// Writes only when the file is as this server last saw it. `base` is the zone in memory, None for
-/// a new zone. When this server signed `zone`, `signed` marks the file so a start can reuse its
-/// signatures (`mark_signed`). Returns the zone with the saved text's digest attached. A failed
-/// save leaves the file as it was ([`write_over`]).
+/// Saves `zone` to the file its home names and returns it with the digest of the saved text; a zone
+/// kept in memory only comes back as it is. Writes only when the file is as this server last saw
+/// it: `base` is the zone in memory, None for a new zone. When this server signed `zone`, `signed`
+/// marks the file so a start can reuse its signatures (`mark_signed`). A failed save leaves the
+/// file as it was ([`write_over`]).
 pub(super) fn persist_zone(
-    path: &std::path::Path,
-    base: Option<&onetdns_authority::Zone>,
-    zone: onetdns_authority::Zone,
+    base: Option<&Zone>,
+    zone: Zone,
     signed: bool,
-) -> Result<onetdns_authority::Zone, String> {
-    let previous = read_unchanged(path, base)?;
+) -> Result<Zone, ChangeError> {
+    let Some(path) = zone.home().file.clone() else {
+        return Ok(zone);
+    };
+    let previous = read_unchanged(&path, base)?;
     let mut text = zone.to_master_file();
     let digest = if signed {
         onetdns_authority::source::mark_signed(&mut text)
     } else {
         SourceDigest::of(text.as_bytes())
     };
+    let not_saved = |error: String| {
+        format!(
+            "Could not save the DNS zone file: {}: {error}",
+            path.display()
+        )
+    };
     onetdns_authority::source::fits_zone_text(&text)
-        .map_err(|e| format!("Could not save to the file ({}): {e}", path.display()))?;
-    write_over(path, text.as_bytes(), previous.as_deref())
-        .map_err(|e| format!("Could not save to the file ({}): {e}", path.display()))?;
+        .map_err(|error| ChangeError::Invalid(not_saved(error)))?;
+    write_over(&path, text.as_bytes(), previous.as_deref())
+        .map_err(|error| ChangeError::Failed(not_saved(error)))?;
     Ok(zone.with_source_digest(digest))
 }
 
 /// The zone a change replaces, with its records minus the closing SOA.
 #[derive(Clone, Copy)]
 pub(crate) struct Replaced<'a> {
-    pub(crate) zone: &'a onetdns_authority::Zone,
-    pub(crate) records: &'a [onetdns_proto::Record],
+    pub(crate) zone: &'a Zone,
+    pub(crate) records: &'a [Record],
 }
 
 /// `recs` as the zone that follows `replaced`. Only changed RRsets and new denial proofs are signed;
 /// the rest reuse the signatures this server made for `replaced`. A zone signed elsewhere is taken
 /// as given, so its serial must already be past the replaced one: moving it here would leave the
 /// SOA under a signature over the old serial.
-pub(crate) fn rebuild_zone(
-    mut recs: Vec<onetdns_proto::Record>,
+fn rebuild_zone(
+    mut recs: Vec<Record>,
     replaced: Option<Replaced<'_>>,
     signer: Option<&ZoneSigningCtx>,
-) -> Result<onetdns_authority::Zone, String> {
+) -> Result<Zone, ChangeError> {
     let old_serial = replaced.map(|old| old.zone.soa().serial);
     if let Some(ctx) = signer {
         bump_soa_serial_if_needed(&mut recs, old_serial);
@@ -125,63 +134,69 @@ pub(crate) fn rebuild_zone(
     } else if has_apex_dnskey(&recs) {
         if let (Some(new), Some(old)) = (soa_serial(&recs), old_serial) {
             if !serial_gt(new, old) {
-                return Err(format!("This DNS zone is signed outside this server, which cannot sign a change to it. Sign the changed zone again with an SOA serial past {old} and replace the whole zone"));
+                return Err(ChangeError::Refused(format!("This DNS zone is signed outside this server, which cannot sign a change to it. Sign the changed zone again and replace it whole, with an SOA serial past {old}")));
             }
         }
     } else {
         bump_soa_serial_if_needed(&mut recs, old_serial);
+        onetdns_dnssec::refresh_zonemd(&mut recs);
     }
-    onetdns_authority::Zone::from_records(recs)
-        .map_err(|e| format!("Could not rebuild the DNS zone: {e}"))
+    Zone::from_records(recs)
+        .map_err(|e| ChangeError::Invalid(format!("Could not rebuild the DNS zone: {e}")))
 }
 
 /// Whether `recs` hold DNSKEY at their apex. Validators then check every RRset in the zone against
 /// a signature, so a zone this server does not sign can be changed only by whoever holds its keys.
-pub(crate) fn has_apex_dnskey(recs: &[onetdns_proto::Record]) -> bool {
+pub(crate) fn has_apex_dnskey(recs: &[Record]) -> bool {
     let Some(apex) = recs
         .iter()
-        .find(|record| record.rtype == onetdns_proto::RecordType::SOA)
+        .find(|record| record.rtype == RecordType::SOA)
         .map(|soa| &soa.name)
     else {
         return false;
     };
-    recs.iter().any(|record| {
-        record.rtype == onetdns_proto::RecordType::DNSKEY && record.name.eq_ignore_case(apex)
-    })
+    recs.iter()
+        .any(|record| record.rtype == RecordType::DNSKEY && record.name.eq_ignore_case(apex))
 }
 
-fn soa_serial(recs: &[onetdns_proto::Record]) -> Option<u32> {
+fn soa_serial(recs: &[Record]) -> Option<u32> {
     recs.iter().find_map(|record| match &record.rdata {
-        onetdns_proto::RData::Soa(soa) if record.rtype == onetdns_proto::RecordType::SOA => {
-            Some(soa.serial)
-        }
+        RData::Soa(soa) if record.rtype == RecordType::SOA => Some(soa.serial),
         _ => None,
     })
 }
 
-/// Saves `zone` to `path` when given, then installs it as `swap_zone_journaled` does. Nothing
-/// changes when saving fails. `signed` says this server signed `zone`.
-pub(crate) fn install_zone(
-    store: &onetdns_core::SnapshotCell<onetdns_authority::ZoneStore>,
+/// Serves `records` as the zone that follows `replaced`, saved first where `home` says and then
+/// installed as `swap_zone_journaled` does. Nothing changes when it fails.
+pub(crate) fn change_zone(
+    store: &SnapshotCell<ZoneStore>,
     journals: &mut ZoneJournalMap,
-    zone: onetdns_authority::Zone,
+    records: Vec<Record>,
+    home: ZoneHome,
     replaced: Option<Replaced<'_>>,
-    path: Option<&std::path::Path>,
-    signed: bool,
-) -> Result<usize, String> {
-    let zone = match path {
-        Some(path) => persist_zone(path, replaced.map(|old| old.zone), zone, signed)?,
-        None => zone,
-    };
-    Ok(swap_zone_journaled(store, journals, zone, replaced))
+    signer: Option<&ZoneSigningCtx>,
+) -> Result<ZoneApplyResult, ChangeError> {
+    let zone = rebuild_zone(records, replaced, signer)?.with_home(home);
+    let zone = persist_zone(replaced.map(|old| old.zone), zone, signer.is_some())?;
+    let (origin, serial) = (zone.origin().to_ascii_lower(), zone.soa().serial);
+    let persisted = zone.home().file.is_some();
+    let records = swap_zone_journaled(store, journals, zone, replaced);
+    Ok(ZoneApplyResult {
+        origin,
+        serial,
+        records,
+        changed: true,
+        persisted,
+        signed: signer.is_some(),
+    })
 }
 
 /// Serves `zone` and journals the change from `replaced`. Returns how many records other than the
 /// SOA it holds.
-pub(crate) fn swap_zone_journaled(
-    store: &onetdns_core::SnapshotCell<onetdns_authority::ZoneStore>,
+pub(super) fn swap_zone_journaled(
+    store: &SnapshotCell<ZoneStore>,
     journals: &mut ZoneJournalMap,
-    zone: onetdns_authority::Zone,
+    zone: Zone,
     replaced: Option<Replaced<'_>>,
 ) -> usize {
     let new_recs = zone_records_without_closing_soa(&zone);
@@ -199,120 +214,87 @@ pub(crate) fn swap_zone_journaled(
     new_recs.len().saturating_sub(1)
 }
 
-pub(crate) fn apply_zone_mutation(
-    store: &onetdns_core::SnapshotCell<onetdns_authority::ZoneStore>,
-    zone: onetdns_authority::Zone,
-    signers: &[(onetdns_proto::Name, ZoneSigningCtx)],
-    journal: &ZoneJournals,
-    persist_path: Option<&std::path::Path>,
-    notify: &NotifySender,
-    source: &str,
-) -> Result<ZoneApplyResult, String> {
-    let mut journals = journal.lock_recover();
-    apply_zone_mutation_locked(
-        store,
-        zone,
-        signers,
-        &mut journals,
-        persist_path,
-        notify,
-        source,
-    )
-}
+impl ZoneState {
+    /// The keys this server signs `zone` with. They are those of a `[[zones]]` entry, so a zone of
+    /// the same name from anywhere else is not signed with them.
+    pub(crate) fn signer_of(&self, zone: &Zone) -> Option<ZoneSigningCtx> {
+        if Keeper::of(zone) != Keeper::Config {
+            return None;
+        }
+        self.signers
+            .load()
+            .iter()
+            .find(|(origin, _)| origin.eq_ignore_case(zone.origin()))
+            .map(|(_, ctx)| ctx.clone())
+    }
 
-/// `apply_zone_mutation` for a caller that already holds the journal lock.
-pub(crate) fn apply_zone_mutation_locked(
-    store: &onetdns_core::SnapshotCell<onetdns_authority::ZoneStore>,
-    zone: onetdns_authority::Zone,
-    signers: &[(onetdns_proto::Name, ZoneSigningCtx)],
-    journals: &mut ZoneJournalMap,
-    persist_path: Option<&std::path::Path>,
-    notify: &NotifySender,
-    source: &str,
-) -> Result<ZoneApplyResult, String> {
-    let origin = zone.origin().clone();
-    let current = store.load();
-    let old_zone = current.zone_exact(&origin);
-    let old_recs = old_zone.map(zone_records_without_closing_soa);
-    let replaced = old_zone
-        .zip(old_recs.as_deref())
-        .map(|(zone, records)| Replaced { zone, records });
-    let signer = signers
-        .iter()
-        .find(|(o, _)| o.eq_ignore_case(&origin))
-        .map(|(_, ctx)| ctx);
-
-    let new_zone = rebuild_zone(zone_records_without_closing_soa(&zone), replaced, signer)?;
-    let serial = new_zone.soa().serial;
-    let records = install_zone(
-        store,
-        journals,
-        new_zone,
-        replaced,
-        persist_path,
-        signer.is_some(),
-    )?;
-    notify.enqueue(&origin, serial);
-    let origin = origin.to_ascii_lower();
-    let (signed, persisted) = (signer.is_some(), persist_path.is_some());
-    onetdns_core::info!(event = "authority.zone_hooks_applied", origin = %origin, serial, source = %source, signed, persisted, "Applied DNS zone change");
-    Ok(ZoneApplyResult {
-        origin,
-        serial,
-        records,
-        persisted,
-        signed,
-    })
+    /// Serves `zone` in the place of the one at its origin, kept where its home says, and tells the
+    /// secondaries. `change` names the change in the log.
+    pub(super) fn apply(
+        &self,
+        journals: &mut ZoneJournalMap,
+        zone: &Zone,
+        change: &str,
+    ) -> Result<ZoneApplyResult, ChangeError> {
+        let store = self.store.load();
+        let old = store.zone_exact(zone.origin());
+        let old_records = old.map(zone_records_without_closing_soa);
+        let replaced = old
+            .zip(old_records.as_deref())
+            .map(|(zone, records)| Replaced { zone, records });
+        let applied = change_zone(
+            &self.store,
+            journals,
+            zone_records_without_closing_soa(zone),
+            zone.home().clone(),
+            replaced,
+            self.signer_of(zone).as_ref(),
+        )?;
+        self.notify.enqueue(zone.origin(), applied.serial);
+        onetdns_core::info!(event = "authority.zone_hooks_applied", origin = %applied.origin, serial = applied.serial, source = %change, signed = applied.signed, persisted = applied.persisted, "Applied DNS zone change");
+        Ok(applied)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use onetdns_core::test_scratch::ScratchDir;
-    use std::sync::{Arc, Mutex};
+    use onetdns_core::{unix_now, MutexExt};
+    use std::sync::Arc;
 
-    use onetdns_core::unix_now;
+    use crate::zones::testing::{kept_in, serving, tiny_zone};
+    use crate::zones::CatalogSerials;
 
-    use crate::zones::testing::tiny_zone;
+    fn served_from(zones: impl IntoIterator<Item = Zone>) -> ZoneState {
+        serving(ZoneStore::from_iter(zones), CatalogSerials::beside(None))
+    }
+
+    fn apply(zones: &ZoneState, zone: &Zone) -> Result<ZoneApplyResult, ChangeError> {
+        zones.apply(&mut zones.journal.lock_recover(), zone, "test")
+    }
 
     #[test]
     /// Otherwise the file and memory would disagree.
     fn failed_zone_persistence_keeps_store_and_ixfr_journal_unchanged() {
         let dir = ScratchDir::new();
-        let old = onetdns_authority::parse_zone(
-            "$ORIGIN atomic.test.\n@ IN SOA ns admin 1 300 60 86400 60\n@ IN NS ns\nns IN A 192.0.2.1\n",
-            "atomic.test",
-        )
-        .unwrap();
-        let replacement = onetdns_authority::parse_zone(
-            "$ORIGIN atomic.test.\n@ IN SOA ns admin 2 300 60 86400 60\n@ IN NS ns\nns IN A 192.0.2.1\nnew IN A 192.0.2.2\n",
-            "atomic.test",
-        )
-        .unwrap();
-        let zones = onetdns_authority::ZoneStore::from_iter([old]);
-        let store = onetdns_core::SnapshotCell::new(Arc::new(zones));
-        let journal = Arc::new(Mutex::new(std::collections::HashMap::new()));
-        let missing_parent = dir.join("no-parent");
-        let path = missing_parent.join("atomic.test.zone");
+        let path = dir.join("no-parent").join("atomic.test.zone");
+        let zones = served_from([kept_in(tiny_zone("atomic.test", 1), &path)]);
 
-        let result = apply_zone_mutation(
-            &store,
-            replacement,
-            &[],
-            &journal,
-            Some(&path),
-            &NotifySender::disabled(),
-            "test",
+        let result = apply(&zones, &kept_in(tiny_zone("atomic.test", 2), &path));
+        assert!(matches!(result, Err(ChangeError::Failed(_))));
+        assert_eq!(zones.store.load().zones().next().unwrap().soa().serial, 1);
+        assert!(zones.journal.lock_recover().is_empty());
+        assert!(
+            zones.notify.queued().is_empty(),
+            "저장하지 못한 변경을 세컨더리에 알렸습니다"
         );
-        assert!(result.is_err());
-        assert_eq!(store.load().zones().next().unwrap().soa().serial, 1);
-        assert!(journal.lock_recover().is_empty());
     }
 
     #[test]
     fn a_change_is_not_saved_to_a_file_its_source_could_not_read_back() {
         let dir = ScratchDir::new();
-        use onetdns_proto::{Name, RData, Record};
+        use onetdns_proto::Name;
 
         let mut records = onetdns_authority::parse_records(
             "$ORIGIN big.test.\n@ IN SOA ns admin 1 300 60 86400 60\n@ IN NS ns\nns IN A 192.0.2.1\n",
@@ -326,13 +308,11 @@ mod tests {
             let name = Name::from_str(&format!("t{owner}.big.test")).unwrap();
             records.push(Record::new(name, 60, RData::Txt(strings.clone())));
         }
-        let zone = onetdns_authority::Zone::from_records(records).unwrap();
         let path = dir.join("too-big.zone");
-        let error = persist_zone(&path, None, zone, false).err();
+        let zone = kept_in(Zone::from_records(records).unwrap(), &path);
+        let error = persist_zone(None, zone, false).err();
         assert!(
-            error
-                .as_deref()
-                .is_some_and(|error| error.contains("size limit")),
+            matches!(&error, Some(ChangeError::Invalid(error)) if error.contains("size limit")),
             "원본이 다시 읽지 못할 크기의 영역을 저장했습니다: {error:?}"
         );
         assert!(!path.exists(), "다시 읽지 못할 파일을 남겼습니다");
@@ -346,32 +326,20 @@ mod tests {
         let path = dir.join("sync.test.zone");
         let text = "$ORIGIN sync.test.\n@ IN SOA ns admin 1 300 60 86400 60\n@ IN NS ns\nns IN A 192.0.2.1\n";
         std::fs::write(&path, text).unwrap();
-        let zone = onetdns_authority::source::load_zone_file(&path, "sync.test").unwrap();
-        let store =
-            onetdns_core::SnapshotCell::new(Arc::new(onetdns_authority::ZoneStore::from_iter([
-                zone,
-            ])));
-        let journal: ZoneJournals = Arc::default();
+        let zones =
+            served_from([onetdns_authority::source::load_zone_file(&path, "sync.test").unwrap()]);
 
         onetdns_core::fs::FAIL_DIRECTORY_SYNC.with(|fail| fail.set(true));
-        let result = apply_zone_mutation(
-            &store,
-            tiny_zone("sync.test", 2),
-            &[],
-            &journal,
-            Some(&path),
-            &NotifySender::disabled(),
-            "test",
-        );
+        let result = apply(&zones, &kept_in(tiny_zone("sync.test", 2), &path));
         onetdns_core::fs::FAIL_DIRECTORY_SYNC.with(|fail| fail.set(false));
 
-        assert!(result.is_err());
+        assert!(matches!(result, Err(ChangeError::Failed(_))));
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
             text,
             "저장하지 못했다고 알린 변경이 파일에 남았습니다"
         );
-        assert_eq!(store.load().zones().next().unwrap().soa().serial, 1);
+        assert_eq!(zones.store.load().zones().next().unwrap().soa().serial, 1);
     }
 
     #[test]
@@ -387,24 +355,8 @@ mod tests {
         )
         .unwrap();
         let zones =
-            onetdns_authority::ZoneStore::from_iter([onetdns_authority::source::load_zone_file(
-                &path,
-                "edit.test",
-            )
-            .unwrap()]);
-        let store = onetdns_core::SnapshotCell::new(Arc::new(zones));
-        let journal: ZoneJournals = Arc::default();
-        let mutate = |serial| {
-            apply_zone_mutation(
-                &store,
-                tiny_zone("edit.test", serial),
-                &[],
-                &journal,
-                Some(&path),
-                &NotifySender::disabled(),
-                "test",
-            )
-        };
+            served_from([onetdns_authority::source::load_zone_file(&path, "edit.test").unwrap()]);
+        let mutate = |serial| apply(&zones, &kept_in(tiny_zone("edit.test", serial), &path));
 
         let applied = mutate(2).unwrap();
         assert_eq!(applied.serial, 2);
@@ -413,22 +365,14 @@ mod tests {
 
         let edited = "$ORIGIN edit.test.\n@ IN SOA ns admin 9 300 60 86400 60\n@ IN NS ns\nns IN A 192.0.2.9\n";
         std::fs::write(&path, edited).unwrap();
-        assert!(mutate(4).is_err_and(|error| error.contains("changed outside this server")));
+        assert!(matches!(mutate(4), Err(ChangeError::Refused(_))));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), edited);
-        assert_eq!(store.load().zones().next().unwrap().soa().serial, 3);
+        assert_eq!(zones.store.load().zones().next().unwrap().soa().serial, 3);
 
         let unseen = dir.join("new.test.zone");
         std::fs::write(&unseen, "not yet loaded\n").unwrap();
-        let created = apply_zone_mutation(
-            &store,
-            tiny_zone("new.test", 1),
-            &[],
-            &journal,
-            Some(&unseen),
-            &NotifySender::disabled(),
-            "test",
-        );
-        assert!(created.is_err());
+        let created = apply(&zones, &kept_in(tiny_zone("new.test", 1), &unseen));
+        assert!(matches!(created, Err(ChangeError::Refused(_))));
         assert_eq!(
             std::fs::read_to_string(&unseen).unwrap(),
             "not yet loaded\n"
@@ -436,34 +380,36 @@ mod tests {
     }
 
     #[test]
-    /// A mark on a zone this server did not sign would vouch for signatures it never made.
+    /// A mark on a zone this server did not sign would vouch for signatures it never made. The keys
+    /// are those of the zone the config names, so a zone of that name from a source stays unsigned.
     fn a_zone_change_marks_only_a_zone_this_server_signed() {
         let dir = ScratchDir::new();
-        let journal: ZoneJournals = Arc::default();
-        for (origin, signed) in [("plain.test", false), ("signed.test", true)] {
-            let name = onetdns_proto::Name::from_str(origin).unwrap();
-            let signers: Vec<_> = signed
-                .then(|| {
-                    let signer = onetdns_dnssec::sign::ZoneSigner::generate(name.clone(), [3; 32]);
-                    (name.clone(), ZoneSigningCtx::nsec(signer))
-                })
-                .into_iter()
-                .collect();
-            let path = dir.join(format!("{origin}.zone"));
-            let store =
-                onetdns_core::SnapshotCell::new(Arc::new(onetdns_authority::ZoneStore::default()));
-            apply_zone_mutation(
-                &store,
-                tiny_zone(origin, 1),
-                &signers,
-                &journal,
-                Some(&path),
-                &NotifySender::disabled(),
-                "test",
-            )
-            .unwrap();
+        let name = onetdns_proto::Name::from_str("signed.test").unwrap();
+        let signer = ZoneSigningCtx::nsec(onetdns_dnssec::sign::ZoneSigner::generate(
+            name.clone(),
+            [3; 32],
+        ));
+        for (origin, source, signed) in [
+            ("plain.test", None, false),
+            ("signed.test", None, true),
+            ("signed.test", Some("dir:zones"), false),
+        ] {
+            let zones = served_from([]);
+            zones
+                .signers
+                .store(Arc::new(vec![(name.clone(), signer.clone())]));
+            let path = dir.join(format!("{origin}-{signed}.zone"));
+            let mut zone = kept_in(tiny_zone(origin, 1), &path);
+            if let Some(source) = source {
+                zone = zone.with_source_name(source.into());
+            }
+            assert_eq!(apply(&zones, &zone).unwrap().signed, signed);
             let saved = std::fs::read_to_string(&path).unwrap();
-            assert_eq!(SourceDigest::of_marked(&saved).1, signed, "{origin}");
+            assert_eq!(
+                SourceDigest::of_marked(&saved).1,
+                signed,
+                "{origin} {source:?}"
+            );
         }
     }
 
@@ -480,7 +426,7 @@ mod tests {
             .unwrap();
             let signer =
                 onetdns_dnssec::sign::ZoneSigner::generate(unsigned.origin().clone(), [4; 32]);
-            onetdns_authority::Zone::from_records(onetdns_dnssec::sign::sign_zone_with(
+            Zone::from_records(onetdns_dnssec::sign::sign_zone_with(
                 &zone_records_without_closing_soa(&unsigned),
                 &signer,
                 unix_now(),
@@ -488,39 +434,25 @@ mod tests {
             ))
             .unwrap()
         };
-        let store =
-            onetdns_core::SnapshotCell::new(Arc::new(onetdns_authority::ZoneStore::from_iter([
-                signed(10, ""),
-            ])));
-        let journal: ZoneJournals = Arc::default();
-        let mutate = |zone| {
-            apply_zone_mutation(
-                &store,
-                zone,
-                &[],
-                &journal,
-                None,
-                &NotifySender::disabled(),
-                "test",
-            )
-        };
+        let zones = served_from([signed(10, "")]);
+        let served = || zones.store.load().zones().next().unwrap().clone();
 
-        // As the management API adds a record: the zone's text and one more line.
-        let text = store.load().zones().next().unwrap().to_master_file();
-        let added =
-            onetdns_authority::parse_zone(&format!("{text}new IN A 192.0.2.2\n"), "ext.test")
-                .unwrap();
-        assert!(mutate(added).is_err_and(|error| error.contains("signed outside this server")));
+        let mut added = zone_records_without_closing_soa(&served());
+        added.extend(onetdns_authority::parse_records("new IN A 192.0.2.2\n", "ext.test").unwrap());
+        assert!(matches!(
+            apply(&zones, &Zone::from_records(added).unwrap()),
+            Err(ChangeError::Refused(_))
+        ));
         assert!(
-            mutate(signed(10, "new IN A 192.0.2.2\n")).is_err(),
+            apply(&zones, &signed(10, "new IN A 192.0.2.2\n")).is_err(),
             "다시 서명했어도 serial 이 앞서지 않으면 받지 않아야 합니다"
         );
-        assert_eq!(store.load().zones().next().unwrap().soa().serial, 10);
+        assert_eq!(served().soa().serial, 10);
 
         let resigned = signed(11, "new IN A 192.0.2.2\n");
         let given = resigned.axfr_records();
-        assert_eq!(mutate(resigned).unwrap().serial, 11);
-        let served = store.load().zones().next().unwrap().axfr_records();
+        assert_eq!(apply(&zones, &resigned).unwrap().serial, 11);
+        let served = served().axfr_records();
         assert!(
             served.len() == given.len() && given.iter().all(|record| served.contains(record)),
             "다시 서명해 통째로 준 영역은 준 그대로 답해야 합니다"

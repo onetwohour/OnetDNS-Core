@@ -84,11 +84,16 @@ pub(crate) struct ZoneSourceSpec {
     pub(super) read_at: Option<std::time::SystemTime>,
 }
 
+/// The name of the source that reads the zone files in `dir`.
+pub(super) fn dir_source_name(dir: &std::path::Path) -> String {
+    format!("dir:{}", dir.display())
+}
+
 pub(crate) fn zone_source_specs(cfg: &Config) -> Vec<ZoneSourceSpec> {
     let mut specs: Vec<(String, Option<Arc<dyn onetdns_authority::ZoneSource>>)> = Vec::new();
     if let Some(dir) = &cfg.zones_dir {
         specs.push((
-            format!("dir:{}", dir.display()),
+            dir_source_name(dir),
             Some(Arc::new(onetdns_authority::DirZoneSource::new(dir.clone()))),
         ));
     }

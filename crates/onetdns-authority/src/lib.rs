@@ -76,9 +76,7 @@ pub struct Zone {
     axfr_wire: Arc<OnceLock<Result<Box<[Box<[u8]>]>, ProtoError>>>,
     /// Digest of the text this content was read from or last written as.
     digest: Option<source::SourceDigest>,
-    /// What gave this zone, such as a configured source, whose watcher removes the zone once the
-    /// source no longer has it.
-    source_name: Option<Arc<str>>,
+    home: source::ZoneHome,
     footprint: usize,
 }
 
@@ -94,12 +92,21 @@ impl Zone {
         self
     }
 
+    pub fn home(&self) -> &source::ZoneHome {
+        &self.home
+    }
+
+    pub fn with_home(mut self, home: source::ZoneHome) -> Self {
+        self.home = home;
+        self
+    }
+
     pub fn source_name(&self) -> Option<&str> {
-        self.source_name.as_deref()
+        self.home.source.as_deref()
     }
 
     pub fn with_source_name(mut self, name: Arc<str>) -> Self {
-        self.source_name = Some(name);
+        self.home.source = Some(name);
         self
     }
 
@@ -113,9 +120,40 @@ impl Zone {
         Arc::ptr_eq(&self.record_arena, &other.record_arena)
     }
 
-    /// Whether both are clones of one build or were read from the same text.
+    /// Whether both are clones of one build or were read from the same text against the same
+    /// origin.
     pub fn same_content(&self, other: &Zone) -> bool {
-        self.same_build(other) || (self.digest.is_some() && self.digest == other.digest)
+        self.same_build(other)
+            || (self.digest.is_some()
+                && self.digest == other.digest
+                && self.home.origin == other.home.origin)
+    }
+
+    /// Whether both hold the same records under the same TTLs, among the types `counted` takes.
+    pub fn same_records(&self, other: &Zone, counted: impl Fn(RecordType) -> bool) -> bool {
+        let held = |zone: &Zone, owner: &[u8]| {
+            let name = Name::from_uncompressed_wire(owner);
+            let mut held: Vec<(u16, u32, Vec<u8>)> = zone
+                .records_for_key(owner)
+                .unwrap_or_default()
+                .iter()
+                .filter(|record| counted(record.rtype()))
+                .filter_map(|record| {
+                    record.materialize(name.as_ref()?, &zone.aaaa_arena, &zone.other_arena)
+                })
+                .map(|record| (record.rtype.0, record.ttl, record.rdata.canonical()))
+                .collect();
+            held.sort_unstable();
+            held
+        };
+        let only_there = other
+            .records
+            .keys()
+            .filter(|owner| self.records_for_key(owner).is_none());
+        self.records
+            .keys()
+            .chain(only_there)
+            .all(|owner| held(self, owner) == held(other, owner))
     }
 
     pub fn origin(&self) -> &Name {
@@ -167,9 +205,45 @@ mod tests {
             !built.same_content(&reparsed),
             "따로 만든 영역을 같은 것으로 봤다"
         );
-        let other = source::SourceDigest::of(b"other");
-        let read = source::parse_source_zone(text, "same.test").unwrap();
-        assert!(read.same_content(&source::parse_source_zone(text, "same.test").unwrap()));
-        assert!(!read.same_content(&reparsed.with_source_digest(other)));
+        let read = |text: &str, origin: &str| source::parse_source_zone(text, origin).unwrap();
+        assert!(read(text, "same.test").same_content(&read(text, "same.test")));
+        assert!(!read(text, "same.test").same_content(&read(&format!("{text};\n"), "same.test")));
+
+        let relative = "same.test. 60 IN SOA ns.test. hostmaster.test. 1 60 60 3600 60\nsame.test. 60 IN NS ns.test.\nwww 60 IN A 192.0.2.1\n";
+        assert!(
+            !read(relative, "same.test").same_content(&read(relative, "sub.same.test")),
+            "상대 이름을 다른 이름 아래로 읽은 영역을 같은 것으로 봤다"
+        );
+    }
+
+    #[test]
+    fn same_records_compares_the_counted_types_whatever_their_order_and_case() {
+        let zone = |records: &str| {
+            parse_zone(
+                &format!("@ 60 IN SOA ns host 1 60 60 3600 60\n@ 60 IN NS ns\n{records}"),
+                "same.test",
+            )
+            .unwrap()
+        };
+        let any = |_: RecordType| true;
+        let base = zone("ns 60 IN A 192.0.2.1\nm 60 IN MX 10 Mail\nm 60 IN MX 20 ns\n");
+        assert!(base.same_records(
+            &zone("M 60 IN MX 20 NS\nm 60 IN MX 10 mail\nns 60 IN A 192.0.2.1\n"),
+            any
+        ));
+        for other in [
+            "ns 60 IN A 192.0.2.1\nm 60 IN MX 10 mail\n",
+            "ns 60 IN A 192.0.2.1\nm 30 IN MX 10 mail\nm 30 IN MX 20 ns\n",
+            "ns 60 IN A 192.0.2.1\nm 60 IN MX 10 mail\nm 60 IN MX 20 ns\nx 60 IN A 192.0.2.1\n",
+            "ns 60 IN A 192.0.2.1\n",
+        ] {
+            assert!(!base.same_records(&zone(other), any), "{other}");
+            assert!(!zone(other).same_records(&base, any), "{other}");
+        }
+        assert!(
+            base.same_records(&zone("ns 60 IN A 192.0.2.1\n"), |rtype| rtype
+                != RecordType::MX),
+            "세지 않는 유형까지 비교했습니다"
+        );
     }
 }

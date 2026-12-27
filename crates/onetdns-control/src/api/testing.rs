@@ -226,31 +226,42 @@ pub(super) fn test_state(admin: &str, readonly: &str) -> AppState {
         },
         zone_put: {
             let z = zones.clone();
-            Box::new(move |origin: &str, text: &str| {
+            Box::new(move |origin: &str, text: &str, only_new: bool| {
                 if text.contains("bad") {
-                    return Err("DNS 영역 데이터 형식이 올바르지 않습니다".to_string());
+                    return Err("DNS 영역 데이터 형식이 올바르지 않습니다".into());
                 }
-                z.lock()
-                    .unwrap()
-                    .insert(origin.to_string(), text.to_string());
+                let mut zones = z.lock().unwrap();
+                if only_new && zones.contains_key(origin) {
+                    return Err(ChangeError::Exists(format!(
+                        "이미 있는 DNS 영역입니다: {origin}"
+                    )));
+                }
+                zones.insert(origin.to_string(), text.to_string());
                 Ok(format!("{{\"origin\":\"{origin}\",\"persisted\":false}}"))
             })
         },
         zone_delete: {
             let z = zones.clone();
             Box::new(move |origin: &str| {
+                if origin == "listed.test" {
+                    return Err(ChangeError::Refused(format!(
+                        "설정에 적힌 DNS 영역입니다: {origin}"
+                    )));
+                }
                 z.lock()
                     .unwrap()
                     .remove(origin)
                     .map(|_| "{\"deleted\":true}".to_string())
-                    .ok_or_else(|| format!("DNS 영역을 찾을 수 없습니다: {origin}"))
+                    .ok_or_else(|| {
+                        ChangeError::Missing(format!("DNS 영역을 찾을 수 없습니다: {origin}"))
+                    })
             })
         },
         zone_record_add: {
             let z = zones.clone();
             Box::new(move |origin: &str, body: &str| {
                 if body.trim().is_empty() {
-                    return Err("빈 본문".to_string());
+                    return Err("빈 본문".into());
                 }
                 z.lock()
                     .unwrap()
@@ -342,7 +353,7 @@ pub(super) fn test_state(admin: &str, readonly: &str) -> AppState {
         }),
         dhcp_static_add: Box::new(|body| {
             if body.contains("\"unsaved\"") {
-                Err(ChangeError::Unsaved(
+                Err(ChangeError::Failed(
                     "파일에 저장하지 못했습니다".to_string(),
                 ))
             } else if body.contains("\"identity\"") && body.contains("\"ip\"") {
@@ -355,7 +366,9 @@ pub(super) fn test_state(admin: &str, readonly: &str) -> AppState {
             if identity == "mac:aabbccddeeff" {
                 Ok("{\"removed\":true}".to_string())
             } else {
-                Err(format!("고정 할당 항목을 찾을 수 없습니다: {identity}").into())
+                Err(ChangeError::Missing(format!(
+                    "고정 할당 항목을 찾을 수 없습니다: {identity}"
+                )))
             }
         }),
         client_add: Box::new(|body, _| {

@@ -10,6 +10,19 @@ pub(super) fn tiny_zone(origin: &str, serial: u32) -> onetdns_authority::Zone {
     onetdns_authority::parse_zone(&tiny_zone_text(origin, serial), origin).unwrap()
 }
 
+/// `zone` as the config serves it from `file`.
+pub(super) fn kept_in(
+    zone: onetdns_authority::Zone,
+    file: &std::path::Path,
+) -> onetdns_authority::Zone {
+    let origin = zone.origin().to_ascii_lower();
+    zone.with_home(onetdns_authority::source::ZoneHome {
+        source: None,
+        file: Some(file.into()),
+        origin: Some(origin.into()),
+    })
+}
+
 /// Zone state serving `store`, whose NOTIFY queue sends nothing, so a test can read what was queued.
 pub(super) fn serving(
     store: onetdns_authority::ZoneStore,

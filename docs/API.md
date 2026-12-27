@@ -1046,25 +1046,25 @@ Authoritative zones, their records, and their DNSSEC status.
 
 | Method | Path | Access | Summary |
 |---|---|---|---|
-| GET | `/v1/zones` | read-only | Authoritative zones |
+| GET | `/v1/zones` | read-only | Authoritative zones. source is where a zone comes from: config (a file [[zones]] names), directory (a file in zones_dir), memory (created here without zones_dir, gone after a restart), transfer (its primary), catalog (the catalog this server publishes) or external (a database, etcd or LMDB). Only zones from config, directory and memory can be changed here |
 | GET | `/v1/zones/{origin}` | read-only | Authoritative zone with structured records |
-| PUT | `/v1/zones/{origin}` | admin | Create or replace an authoritative DNS zone (admin only; body is an RFC 1035 zone file) |
-| DELETE | `/v1/zones/{origin}` | admin | Delete an authoritative DNS zone (admin only) |
-| GET | `/v1/zones/{origin}/dnssec` | read-only | Zone DNSSEC status (signed, every DNSKEY the zone publishes, DS for the parent); a key published ahead of a rollover has signing false |
-| POST | `/v1/zones/{origin}/records` | admin | Add a DNS record (admin only): saves, re-signs with DNSSEC, and sends NOTIFY |
-| DELETE | `/v1/zones/{origin}/records` | admin | Delete DNS records (admin only): with value, deletes only records whose value also matches |
+| PUT | `/v1/zones/{origin}` | admin | Create or replace an authoritative DNS zone (admin only; body is an RFC 1035 zone file). With If-None-Match: *, only creates. changed is false when the zone already held this data, which leaves its serial as it is |
+| DELETE | `/v1/zones/{origin}` | admin | Delete an authoritative DNS zone and its file (admin only). A zone listed in [[zones]] is removed in the configuration instead |
+| GET | `/v1/zones/{origin}/dnssec` | read-only | Zone DNSSEC status: whether the zone is signed, whether this server signs it (managed), whether its SOA and DNSKEY signatures verify now (valid), every DNSKEY the zone publishes, and the DS for the parent. A key published ahead of a rollover has signing false |
+| POST | `/v1/zones/{origin}/records` | admin | Add DNS records written as in a zone file (admin only): saves, re-signs with DNSSEC, and sends NOTIFY. A record without a TTL takes that of the RRset it joins; a smaller one applies to the whole RRset. changed is false when the zone already held the records |
+| DELETE | `/v1/zones/{origin}/records` | admin | Delete DNS records (admin only): with value, deletes only records whose value, read as in a zone file, is the same |
 
 #### `GET /v1/zones`
 
 | Status | Response |
 |---|---|
-| 200 | `[{origin,serial,records}]` |
+| 200 | `[{origin,source,serial,records,record_items:[{name,type,ttl,value}]}]` |
 
 #### `GET /v1/zones/{origin}`
 
 | Status | Response |
 |---|---|
-| 200 | `{origin,serial,record_count,records:[{name,type,ttl,value}]}` |
+| 200 | `{origin,source,serial,record_count,records:[{name,type,ttl,value}]}` |
 | 404 | `{error}` |
 
 #### `PUT /v1/zones/{origin}`
@@ -1073,22 +1073,28 @@ Request body (`text/plain`): string.
 
 | Status | Response |
 |---|---|
-| 200 | `{origin,serial,records,persisted}` |
+| 200 | `{origin,serial,records,changed,persisted,signed,served}` |
 | 400 | {error}: invalid DNS zone data |
 | 403 | This action requires the admin role |
+| 409 | {error}: the zone cannot be changed here, or its file was changed outside the server |
+| 412 | {error}: the zone exists and the request was only to create it |
+| 500 | {error}: could not save |
 
 #### `DELETE /v1/zones/{origin}`
 
 | Status | Response |
 |---|---|
-| 200 | `{deleted}` |
+| 200 | `{deleted,file_removed}` |
 | 404 | `{error}` |
+| 409 | {error}: the zone cannot be deleted here, or its file was changed outside the server |
+| 500 | {error}: could not delete the file |
 
 #### `GET /v1/zones/{origin}/dnssec`
 
 | Status | Response |
 |---|---|
-| 200 | `{signed,dnskeys:[{key_tag,flags,algorithm,role,signing}],ds:{key_tag,algorithm,digest_type,digest}}` |
+| 200 | `{origin,signed,managed,valid,dnskeys:[{key_tag,flags,algorithm,role,signing}],ds:{key_tag,algorithm,digest_type,digest}}` |
+| 404 | `{error}` |
 
 #### `POST /v1/zones/{origin}/records`
 
@@ -1096,8 +1102,11 @@ Request body (`text/plain`): string.
 
 | Status | Response |
 |---|---|
-| 200 | `{origin,serial,records,persisted,signed}` |
+| 200 | `{origin,serial,records,changed,persisted,signed}` |
 | 400 | {error}: invalid DNS record |
+| 404 | {error}: no such zone |
+| 409 | {error}: the zone cannot be changed here, or its file was changed outside the server |
+| 500 | {error}: could not save |
 
 #### `DELETE /v1/zones/{origin}/records`
 
@@ -1112,7 +1121,10 @@ Request body (`application/json`):
 | Status | Response |
 |---|---|
 | 200 | `{deleted,origin,serial,persisted}` |
-| 404 | {error}: no matching entry |
+| 400 | {error}: invalid name, type or value |
+| 404 | {error}: no such zone or record |
+| 409 | {error}: the zone cannot be changed here, or its file was changed outside the server |
+| 500 | {error}: could not save |
 
 ### DHCP
 
@@ -1180,6 +1192,7 @@ Request body (`application/json`):
 | Status | Response |
 |---|---|
 | 200 | `{removed,identity}` |
+| 400 | `{error}` |
 | 404 | `{error}` |
 | 500 | {error}. The assignment is removed but not saved, so a restart brings it back |
 

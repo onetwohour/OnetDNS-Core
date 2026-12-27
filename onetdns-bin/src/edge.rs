@@ -477,7 +477,7 @@ pub(crate) fn apply_static_add(
         .lock_recover()
         .add_reservation(identity.clone(), u32::from(ip), hostname)?;
     save.write().map_err(|error| {
-        ChangeError::Unsaved(format!(
+        ChangeError::Failed(format!(
             "{error}. The assignment is in effect until a restart; other clients keep their leases on that address"
         ))
     })?;
@@ -497,9 +497,17 @@ pub(crate) fn apply_static_remove(
     let _edit = STATIC_EDITS.lock_recover();
     let identity = dhcp::ClientIdentity::from_text(identity_s)
         .ok_or("identity must be mac:<12 hex digits> or id:<4 to 510 hex digits>")?;
-    let save = pool.lock_recover().remove_reservation(&identity)?;
+    let save = pool
+        .lock_recover()
+        .remove_reservation(&identity)
+        .map_err(ChangeError::Failed)?
+        .ok_or_else(|| {
+            ChangeError::Missing(format!(
+                "No static assignment for this client identifier: {identity_s}"
+            ))
+        })?;
     save.write().map_err(|error| {
-        ChangeError::Unsaved(format!("{error}. The assignment returns after a restart"))
+        ChangeError::Failed(format!("{error}. The assignment returns after a restart"))
     })?;
     Ok(format!(
         "{{\"removed\":true,\"identity\":{}}}",
@@ -1104,7 +1112,7 @@ mod tests {
 
         let added = apply_static_add(&pool, "{\"identity\":\"id:0102\",\"ip\":\"192.168.1.90\"}");
         assert!(
-            matches!(added, Err(ChangeError::Unsaved(_))),
+            matches!(added, Err(ChangeError::Failed(_))),
             "저장하지 못한 추가를 성공이나 거절로 답했습니다"
         );
         assert!(
@@ -1114,7 +1122,7 @@ mod tests {
         assert!(
             matches!(
                 apply_static_remove(&pool, "id:0102"),
-                Err(ChangeError::Unsaved(_))
+                Err(ChangeError::Failed(_))
             ),
             "저장하지 못한 삭제를 성공이나 거절로 답했습니다"
         );
@@ -1197,6 +1205,10 @@ mod tests {
         )
         .is_err());
         assert!(apply_static_remove(&pool, "id:0102").is_ok());
+        assert!(matches!(
+            apply_static_remove(&pool, "id:0102"),
+            Err(ChangeError::Missing(_))
+        ));
     }
 
     #[test]

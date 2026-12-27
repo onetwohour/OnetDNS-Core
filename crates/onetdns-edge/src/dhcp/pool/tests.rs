@@ -259,6 +259,7 @@ fn the_name_index_follows_expiry_shared_names_and_static_assignments() {
     assert!(pool.client_may_use(&identity_for(3), "scanner", now));
     pool.remove_reservation(&identity_for(3))
         .unwrap()
+        .unwrap()
         .write()
         .unwrap();
     assert!(pool.client_may_use(&identity_for(4), "scanner", now));
@@ -1248,7 +1249,8 @@ fn two_static_assignments_to_one_address_are_both_set_aside() {
         "따로 둔 예약의 주소를 다른 기기에 예약하면 안 됩니다"
     );
 
-    pool.remove_reservation(&first).unwrap().write().unwrap();
+    let removed = pool.remove_reservation(&first).unwrap().unwrap();
+    removed.write().unwrap();
     let elsewhere = u32::from(Ipv4Addr::new(192, 168, 1, 70));
     pool.add_reservation(second.clone(), elsewhere, None)
         .unwrap()

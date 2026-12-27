@@ -260,6 +260,8 @@ struct Head {
     csrf: Option<String>,
     respond_async: bool,
     if_match: Option<String>,
+    /// `If-None-Match: *`. Tags there ask about cached copies, which no response here allows.
+    create_only: bool,
     /// The dashboard marks the requests it makes on its own.
     background: bool,
     websocket: Handshake,
@@ -314,6 +316,8 @@ impl Head {
                 value,
                 "If-Match header sent more than once",
             )?;
+        } else if is("if-none-match") {
+            self.create_only |= value == "*";
         } else if is("authorization") {
             once(
                 &mut self.authorization,
@@ -489,6 +493,7 @@ fn accept(
         };
         caller.if_match = Some(condition);
     }
+    caller.create_only = head.create_only;
     if head.transfer_encoding {
         return bad_request("Transfer-Encoding requests are not supported");
     }

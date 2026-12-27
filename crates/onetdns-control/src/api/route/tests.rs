@@ -603,9 +603,42 @@ fn zone_crud_roundtrip_and_rbac() {
 
     assert_eq!(call(&st, "DELETE", "/v1/zones/api.test", "adm", "").0, 200);
     assert_eq!(call(&st, "GET", "/v1/zones/api.test", "adm", "").0, 404);
+    assert_eq!(call(&st, "DELETE", "/v1/zones/api.test", "adm", "").0, 404);
+    assert_eq!(
+        call(&st, "DELETE", "/v1/zones/listed.test", "adm", "").0,
+        409,
+        "있는 영역을 거절하면서 없다고 답했습니다"
+    );
 
     let (_, audit) = call(&st, "GET", "/v1/audit", "adm", "");
     assert!(audit.contains("\"path\":\"/v1/zones/api.test\""));
+}
+
+#[test]
+fn a_put_with_if_none_match_only_creates_a_zone() {
+    let st = test_state("adm", "ro");
+    let put = |condition: &str, text: &str| {
+        exchange(
+            &st,
+            &format!(
+                "PUT /v1/zones/new.test HTTP/1.1\r\nHost: 127.0.0.1\r\n\
+                 Authorization: Bearer adm\r\nContent-Type: text/plain\r\n{condition}\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n{text}",
+                text.len()
+            ),
+        )
+    };
+    let only_new = "If-None-Match: *\r\n";
+    assert!(put(only_new, "first").starts_with("HTTP/1.1 200"));
+    let refused = put(only_new, "second");
+    assert!(refused.starts_with("HTTP/1.1 412"), "{refused}");
+    let served = call(&st, "GET", "/v1/zones/new.test", "ro", "").1;
+    assert!(
+        served.contains("first"),
+        "새로 만들기만 하라는 요청이 있는 영역을 바꿨습니다: {served}"
+    );
+    assert!(put("If-None-Match: \"tag\"\r\n", "third").starts_with("HTTP/1.1 200"));
+    assert!(put("", "fourth").starts_with("HTTP/1.1 200"));
 }
 
 #[test]

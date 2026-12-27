@@ -897,10 +897,11 @@ impl LeasePool {
         }
     }
 
+    /// None when `identity` has no assignment; an error when the static file cannot be read.
     pub fn remove_reservation(
         &mut self,
         identity: &ClientIdentity,
-    ) -> Result<ReservationSave, String> {
+    ) -> Result<Option<ReservationSave>, String> {
         if self.take_static_edits()? {
             self.revalidate_loaded_state();
             self.rebuild_indexes();
@@ -913,12 +914,9 @@ impl LeasePool {
             shrink_if_sparse(&mut self.reservations);
             self.address_use.shrink_if_sparse();
         } else if self.unapplied.remove(identity).is_none() {
-            return Err(format!(
-                "No static assignment for this client identifier: {}",
-                identity.to_text()
-            ));
+            return Ok(None);
         }
-        Ok(self.stage_reservations())
+        Ok(Some(self.stage_reservations()))
     }
 
     pub fn reservations(&self) -> Vec<ReservationInfo> {

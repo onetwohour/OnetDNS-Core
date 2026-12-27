@@ -1111,9 +1111,8 @@ pub struct NativeServer {
 }
 
 #[derive(Clone, Default)]
-/// Authority settings swapped as one set: when the zone list changes, transfer ranges, signing
-/// keys, updatable zones, and save paths change together, and swapping them one by one would serve
-/// requests from a mismatched mix.
+/// Authority settings swapped as one set: when the zone list changes, transfer ranges and signing
+/// keys change together, and swapping them one by one would serve requests from a mismatched mix.
 pub struct AuthoritySettings {
     pub xfr_allow: onetdns_core::NetIndex,
     pub tsig_keys: crate::zones::tsig::TsigKeys,
@@ -1121,11 +1120,7 @@ pub struct AuthoritySettings {
     pub update_allow: onetdns_core::NetIndex,
     pub update_policy: Vec<UpdateRule>,
     pub update_tsig_required: bool,
-    /// Zones accepting dynamic updates, by canonical name, with the file each saves to. A zone
-    /// taking updates with nowhere to save them would lose the changes on reload, so that state
-    /// cannot be built. Zones from sources other than files need their own write path and do not
-    /// go here.
-    pub update_targets: std::collections::HashMap<Vec<u8>, std::path::PathBuf>,
+    pub zonemd: crate::zones::ZonemdPolicy,
     pub notify: NotifySources,
     pub zone_signers: Vec<(ApName, crate::zones::signing::ZoneSigningCtx)>,
 }
@@ -1342,19 +1337,10 @@ impl NativeServer {
     }
 
     #[cfg(test)]
-    pub fn with_ddns(
-        self,
-        allow: Vec<IpNet>,
-        tsig_required: bool,
-        targets: Vec<(ApName, std::path::PathBuf)>,
-    ) -> Self {
+    pub fn with_ddns(self, allow: Vec<IpNet>, tsig_required: bool) -> Self {
         self.edit_authority(|a| {
             a.update_allow = onetdns_core::NetIndex::new(&allow);
             a.update_tsig_required = tsig_required;
-            a.update_targets = targets
-                .into_iter()
-                .map(|(origin, file)| (origin.canonical_key(), file))
-                .collect();
         });
         self
     }

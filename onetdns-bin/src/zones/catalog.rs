@@ -111,7 +111,7 @@ pub(super) fn served_catalog(cfg: &Config) -> Option<Name> {
 /// source or transfer put at that name.
 const PUBLISHER: &str = "catalog publisher";
 
-fn is_published(zone: &onetdns_authority::Zone) -> bool {
+pub(super) fn is_published(zone: &onetdns_authority::Zone) -> bool {
     zone.source_name() == Some(PUBLISHER)
 }
 
