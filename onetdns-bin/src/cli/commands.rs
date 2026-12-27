@@ -84,9 +84,12 @@ pub(crate) fn check_config(config: Option<PathBuf>) -> BoxResult<()> {
         CookieMode::Strict => "required for every client",
     };
 
-    println!("The configuration file is valid.");
-    if let Some(path) = &config {
-        println!("  File: {}", path.display());
+    match &config {
+        Some(path) => {
+            println!("The configuration file is valid.");
+            println!("  File: {}", path.display());
+        }
+        None => println!("No configuration file was found; the built-in defaults are valid."),
     }
     println!("  Mode: {mode_label}");
     println!("  Query resolution: {backend_label}");
@@ -141,7 +144,7 @@ pub(crate) fn check_config(config: Option<PathBuf>) -> BoxResult<()> {
         format!("{}", cfg.max_inflight)
     };
     println!(
-        "  Resources: cache {} entries, concurrent queries {inflight}, query timeout {} s",
+        "  Resources: cache entries {}, concurrent queries {inflight}, query timeout {} s",
         cfg.cache_size, cfg.query_timeout_secs
     );
     if let Some(c) = cfg.control_listen {
@@ -158,18 +161,7 @@ pub(crate) fn check_config(config: Option<PathBuf>) -> BoxResult<()> {
     if cfg.block_aaaa {
         ext.push("AAAA responses disabled".into());
     }
-    if !cfg.upstream_urls.is_empty() {
-        let (encrypted, mut plain) = cfg.upstream_url_counts();
-        // With both, "N encrypted" alone would hide that most queries go out in plain text.
-        if cfg.mixes_plain_and_encrypted_upstreams() {
-            plain += cfg.upstreams.len();
-        }
-        ext.push(match (encrypted, plain) {
-            (_, 0) => format!("{encrypted} encrypted upstream DNS servers"),
-            (0, _) => format!("{plain} plain upstream DNS servers"),
-            _ => format!("{encrypted} encrypted + {plain} plain upstream DNS servers"),
-        });
-    }
+    ext.extend(upstream_summary(&cfg));
     if !cfg.fallback_upstreams.is_empty() {
         ext.push("fallback upstream DNS servers".into());
     }
@@ -227,6 +219,18 @@ pub(crate) fn check_config(config: Option<PathBuf>) -> BoxResult<()> {
         println!("  Warning: {warning}");
     }
     Ok(())
+}
+
+/// The upstreams the forwarder asks: the URLs and the plain addresses beside them.
+fn upstream_summary(cfg: &Config) -> Option<String> {
+    let (encrypted, plain) = cfg.upstream_url_counts();
+    let plain = plain + cfg.upstreams.len();
+    Some(match (encrypted, plain) {
+        (0, 0) => return None,
+        (_, 0) => format!("upstream DNS servers: {encrypted} encrypted"),
+        (0, _) => format!("upstream DNS servers: {plain} plain"),
+        _ => format!("upstream DNS servers: {encrypted} encrypted + {plain} plain"),
+    })
 }
 
 pub(crate) fn run_service(action: ServiceAction) -> BoxResult<()> {
@@ -329,10 +333,16 @@ pub(crate) fn query(name: String, qtype: Option<String>, config: Option<PathBuf>
     if resp.answers.is_empty() {
         println!("No answer records");
     }
-    for r in &resp.answers {
-        println!("{}\t{}\t{:?}\t{:?}", r.name, r.ttl, r.rtype, r.rdata);
-    }
+    print!("{}", answer_text(&resp));
     Ok(())
+}
+
+/// The answers as zone file lines, so a type reads back through `--type`.
+fn answer_text(resp: &onetdns_proto::Message) -> String {
+    resp.answers
+        .iter()
+        .map(onetdns_authority::record_to_master_line)
+        .collect()
 }
 
 #[cfg(test)]
@@ -392,6 +402,54 @@ mod tests {
         let whole = "@ IN SOA ns admin 1 300 60 86400 60\n@ IN NS ns\nns IN A 192.0.2.1\n";
         std::fs::write(&zone, whole).unwrap();
         assert_eq!(check(), Ok(()));
+    }
+
+    #[test]
+    /// Each answer's type is printed the way `--type` reads it.
+    fn answer_types_read_back_as_query_types() {
+        let mut resp = onetdns_proto::Message::default();
+        for text in [
+            "a.test. 60 IN A 192.0.2.1",
+            "a.test. 60 IN HTTPS 1 . alpn=h2",
+            "a.test. 60 IN TYPE65280 \\# 2 abcd",
+        ] {
+            resp.answers
+                .extend(onetdns_authority::parse_records(&format!("{text}\n"), ".").unwrap());
+        }
+        let printed = answer_text(&resp);
+        let types: Vec<&str> = printed
+            .lines()
+            .map(|line| line.split_whitespace().nth(3).unwrap())
+            .collect();
+        assert_eq!(types, ["A", "HTTPS", "TYPE65280"], "{printed}");
+        for (rtype, record) in types.iter().zip(&resp.answers) {
+            assert_eq!(parse_qtype(Some(rtype)).unwrap(), record.rtype, "{printed}");
+        }
+    }
+
+    #[test]
+    /// The forwarder asks the plain addresses beside the URLs, whether or not encrypted ones are
+    /// among them.
+    fn the_check_counts_every_upstream_the_forwarder_asks() {
+        let mut cfg = Config::default();
+        cfg.upstream_urls = vec!["udp://192.0.2.1:53".to_string()];
+        cfg.upstreams = vec!["192.0.2.2".parse().unwrap()];
+        assert_eq!(
+            upstream_summary(&cfg).as_deref(),
+            Some("upstream DNS servers: 2 plain")
+        );
+        cfg.upstream_urls.push("tls://192.0.2.3".to_string());
+        assert_eq!(
+            upstream_summary(&cfg).as_deref(),
+            Some("upstream DNS servers: 1 encrypted + 2 plain")
+        );
+        cfg.upstream_urls.clear();
+        assert_eq!(
+            upstream_summary(&cfg).as_deref(),
+            Some("upstream DNS servers: 1 plain")
+        );
+        cfg.upstreams.clear();
+        assert_eq!(upstream_summary(&cfg), None);
     }
 
     #[test]

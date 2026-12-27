@@ -21,7 +21,7 @@ use onetdns_core::{AccessControl, MutexExt, RateLimiter, SnapshotCell};
 use onetdns_edge::{dhcp, dhcp6};
 
 use crate::cluster::{raft_restart, RaftProcessCleanup};
-use crate::config::auto::{apply_web_defaults, ensure_auto_config};
+use crate::config::auto::{apply_web_defaults, start_config};
 use crate::config::{
     backend_uses_forward, install_restart, HotConfigApply, RestartHook, RestartHooks,
 };
@@ -79,8 +79,8 @@ pub(crate) fn run(config_path: Option<PathBuf>, no_web: bool) -> BoxResult<()> {
     let _raft_process_cleanup = RaftProcessCleanup;
     let mut config_path = config_path;
     // A supervisor has already looked for the config file and passed what it found.
-    if config_path.is_none() && !no_web && !update::install::supervised_child() {
-        config_path = ensure_auto_config()?;
+    if !update::install::supervised_child() {
+        config_path = start_config(config_path, no_web)?;
     }
     let stop = install_shutdown_handler();
     update::launch::register(stop.clone());

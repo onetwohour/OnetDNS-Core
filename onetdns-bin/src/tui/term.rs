@@ -14,14 +14,17 @@ pub(super) fn write(text: &str) {
     let _ = out.flush();
 }
 
-/// Decodes the keys the console uses; other input is dropped.
+/// Decodes the keys the console uses; other input is dropped. Returns how many bytes it used: an
+/// escape sequence that `bytes` ends inside is left for the next read to finish.
 #[cfg(any(unix, test))]
-fn parse_keys(bytes: &[u8], keys: &mut Vec<Key>) {
+fn parse_keys(bytes: &[u8], keys: &mut Vec<Key>) -> usize {
     let mut at = 0;
     while at < bytes.len() {
         match bytes[at] {
             0x1b => {
-                let (key, used) = escape(&bytes[at..]);
+                let Some((key, used)) = escape(&bytes[at..]) else {
+                    return at;
+                };
                 keys.extend(key);
                 at += used;
             }
@@ -36,20 +39,19 @@ fn parse_keys(bytes: &[u8], keys: &mut Vec<Key>) {
             _ => at += 1,
         }
     }
+    at
 }
 
-/// `bytes` starts with Esc. Returns the key and the bytes the sequence used.
+/// `bytes` starts with Esc. Returns the key and the bytes the sequence used, or `None` while the
+/// sequence is unfinished.
 #[cfg(any(unix, test))]
-fn escape(bytes: &[u8]) -> (Option<Key>, usize) {
-    match bytes.get(1) {
-        Some(b'[') => {
-            let Some(end) = bytes[2..]
+fn escape(bytes: &[u8]) -> Option<(Option<Key>, usize)> {
+    match bytes.get(1)? {
+        b'[' => {
+            let end = bytes[2..]
                 .iter()
-                .position(|byte| (0x40..=0x7e).contains(byte))
-                .map(|offset| offset + 2)
-            else {
-                return (None, bytes.len());
-            };
+                .position(|byte| (0x40..=0x7e).contains(byte))?
+                + 2;
             let key = match (&bytes[2..end], bytes[end]) {
                 (b"", b'A') => Some(Key::Up),
                 (b"", b'B') => Some(Key::Down),
@@ -59,28 +61,27 @@ fn escape(bytes: &[u8]) -> (Option<Key>, usize) {
                 (b"6", b'~') => Some(Key::PageDown),
                 _ => None,
             };
-            (key, end + 1)
+            Some((key, end + 1))
         }
-        Some(b'O') => match bytes.get(2) {
-            Some(b'A') => (Some(Key::Up), 3),
-            Some(b'B') => (Some(Key::Down), 3),
-            Some(b'H') => (Some(Key::Home), 3),
-            Some(b'F') => (Some(Key::End), 3),
-            Some(_) => (None, 3),
-            None => (None, 2),
-        },
-        _ => (None, 1),
+        b'O' => Some(match bytes.get(2)? {
+            b'A' => (Some(Key::Up), 3),
+            b'B' => (Some(Key::Down), 3),
+            b'H' => (Some(Key::Home), 3),
+            b'F' => (Some(Key::End), 3),
+            _ => (None, 3),
+        }),
+        _ => Some((None, 1)),
     }
 }
 
 #[cfg(unix)]
 pub(crate) use unix::Saved;
 #[cfg(unix)]
-pub(super) use unix::{enter, read_keys, size, usable};
+pub(super) use unix::{enter, size, usable, Keyboard};
 #[cfg(windows)]
 pub(crate) use windows::Saved;
 #[cfg(windows)]
-pub(super) use windows::{enter, read_keys, size, usable};
+pub(super) use windows::{enter, size, usable, Keyboard};
 
 #[cfg(unix)]
 mod unix {
@@ -177,25 +178,46 @@ mod unix {
         }
     }
 
-    /// Waits up to `timeout` for input.
-    pub(in crate::tui) fn read_keys(timeout: Duration, keys: &mut Vec<Key>) {
-        let mut poll = libc::pollfd {
-            fd: 0,
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        let millis = libc::c_int::try_from(timeout.as_millis()).unwrap_or(libc::c_int::MAX);
-        // SAFETY: one pollfd, as the count says.
-        if unsafe { libc::poll(&mut poll, 1, millis) } <= 0 {
-            return;
-        }
-        let mut buf = [0u8; 64];
-        // SAFETY: reads at most the buffer's length into it.
-        let read = unsafe { libc::read(0, buf.as_mut_ptr().cast(), buf.len()) };
-        match usize::try_from(read) {
-            Ok(read) if read > 0 => parse_keys(&buf[..read], keys),
-            // A closed terminal stays readable; without the wait this would spin.
-            _ => std::thread::sleep(timeout),
+    /// The start of an escape sequence the last read ended inside.
+    #[derive(Default)]
+    pub(in crate::tui) struct Keyboard {
+        pending: Vec<u8>,
+    }
+
+    impl Keyboard {
+        /// Waits up to `timeout` for input. A sequence still unfinished when input pauses for
+        /// that long was a lone Esc or noise, and is dropped.
+        pub(in crate::tui) fn read(&mut self, timeout: Duration, keys: &mut Vec<Key>) {
+            let mut poll = libc::pollfd {
+                fd: 0,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let millis = libc::c_int::try_from(timeout.as_millis()).unwrap_or(libc::c_int::MAX);
+            // SAFETY: one pollfd, as the count says.
+            if unsafe { libc::poll(&mut poll, 1, millis) } <= 0 {
+                self.pending.clear();
+                return;
+            }
+            let mut buf = [0u8; 64];
+            // SAFETY: reads at most the buffer's length into it.
+            let read = unsafe { libc::read(0, buf.as_mut_ptr().cast(), buf.len()) };
+            match usize::try_from(read) {
+                Ok(read) if read > 0 => {
+                    self.pending.extend_from_slice(&buf[..read]);
+                    let used = parse_keys(&self.pending, keys);
+                    self.pending.drain(..used);
+                    // A sequence longer than a whole read is no key the console knows.
+                    if self.pending.len() >= buf.len() {
+                        self.pending.clear();
+                    }
+                }
+                // A closed terminal stays readable; without the wait this would spin.
+                _ => {
+                    self.pending.clear();
+                    std::thread::sleep(timeout);
+                }
+            }
         }
     }
 }
@@ -346,46 +368,52 @@ mod windows {
         }
     }
 
-    /// Waits up to `timeout` for input.
-    pub(in crate::tui) fn read_keys(timeout: Duration, keys: &mut Vec<Key>) {
-        let input = handle(STD_INPUT_HANDLE);
-        let millis = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX);
-        // SAFETY: waits on this process's console input handle.
-        match unsafe { WaitForSingleObject(input, millis) } {
-            WAIT_OBJECT_0 => {}
-            WAIT_TIMEOUT => return,
-            _ => {
+    /// Console input comes as whole key events, so nothing is held between reads.
+    #[derive(Default)]
+    pub(in crate::tui) struct Keyboard {}
+
+    impl Keyboard {
+        /// Waits up to `timeout` for input.
+        pub(in crate::tui) fn read(&mut self, timeout: Duration, keys: &mut Vec<Key>) {
+            let input = handle(STD_INPUT_HANDLE);
+            let millis = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX);
+            // SAFETY: waits on this process's console input handle.
+            match unsafe { WaitForSingleObject(input, millis) } {
+                WAIT_OBJECT_0 => {}
+                WAIT_TIMEOUT => return,
+                _ => {
+                    std::thread::sleep(timeout);
+                    return;
+                }
+            }
+            let mut records = [InputRecord::default(); 16];
+            let mut read = 0;
+            // SAFETY: reads at most the array's length into it.
+            if unsafe { ReadConsoleInputW(input, records.as_mut_ptr(), 16, &mut read) } == 0 {
                 std::thread::sleep(timeout);
                 return;
             }
-        }
-        let mut records = [InputRecord::default(); 16];
-        let mut read = 0;
-        // SAFETY: reads at most the array's length into it.
-        if unsafe { ReadConsoleInputW(input, records.as_mut_ptr(), 16, &mut read) } == 0 {
-            std::thread::sleep(timeout);
-            return;
-        }
-        for record in records.iter().take(read as usize) {
-            if record.event_type != KEY_EVENT || record.key_down == 0 {
-                continue;
-            }
-            let key = match record.virtual_key {
-                0x21 => Some(Key::PageUp),
-                0x22 => Some(Key::PageDown),
-                0x23 => Some(Key::End),
-                0x24 => Some(Key::Home),
-                0x26 => Some(Key::Up),
-                0x28 => Some(Key::Down),
-                _ => match record.unicode {
-                    0x03 => Some(Key::Interrupt),
-                    0x20..=0x7e => Some(Key::Char(char::from(record.unicode as u8))),
-                    _ => None,
-                },
-            };
-            if let Some(key) = key {
-                for _ in 0..record.repeat.clamp(1, 8) {
-                    keys.push(key);
+            for record in records.iter().take(read as usize) {
+                if record.event_type != KEY_EVENT || record.key_down == 0 {
+                    continue;
+                }
+                let key = match record.virtual_key {
+                    0x21 => Some(Key::PageUp),
+                    0x22 => Some(Key::PageDown),
+                    0x23 => Some(Key::End),
+                    0x24 => Some(Key::Home),
+                    0x26 => Some(Key::Up),
+                    0x28 => Some(Key::Down),
+                    _ => match record.unicode {
+                        0x03 => Some(Key::Interrupt),
+                        0x20..=0x7e => Some(Key::Char(char::from(record.unicode as u8))),
+                        _ => None,
+                    },
+                };
+                if let Some(key) = key {
+                    for _ in 0..record.repeat.clamp(1, 8) {
+                        keys.push(key);
+                    }
                 }
             }
         }
@@ -423,6 +451,21 @@ mod tests {
         assert_eq!(keys(b"\x1b[1;5Cp"), [Key::Char('p')]);
         assert_eq!(keys(b"\x1b"), []);
         assert_eq!(keys(b"\x1b[12"), []);
+        assert_eq!(keys(b"\x1bq"), [Key::Char('q')]);
         assert_eq!(keys("é\x03".as_bytes()), [Key::Interrupt]);
+    }
+
+    #[test]
+    /// A read can end inside a sequence; the next one brings the rest.
+    fn a_sequence_split_across_reads_is_one_key() {
+        let input = b"\x1b[5~\x1bOA";
+        for cut in 1..input.len() {
+            let mut keys = Vec::new();
+            let used = parse_keys(&input[..cut], &mut keys);
+            let mut rest = input[used..cut].to_vec();
+            rest.extend_from_slice(&input[cut..]);
+            assert_eq!(parse_keys(&rest, &mut keys), rest.len(), "cut at {cut}");
+            assert_eq!(keys, [Key::PageUp, Key::Up], "cut at {cut}");
+        }
     }
 }

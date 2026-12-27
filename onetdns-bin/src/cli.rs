@@ -98,6 +98,8 @@ Usage:
   OnetDNS --cli <command> [...]       # Run a management command (below)
   OnetDNS run [--config PATH] [--no-web] [--no-supervisor]
                                       # Same as the default, stated explicitly
+  OnetDNS service install|uninstall|run [--config PATH]
+                                      # Start OnetDNS at boot (see service below)
   OnetDNS licenses                    # Print the license of OnetDNS and of the software it contains
 
 Management commands (require --cli):
@@ -110,7 +112,6 @@ Management commands (require --cli):
   OnetDNS --cli services
   OnetDNS --cli passwd [--name NAME]  # Create a web console [[users]] entry (prompts for the password)
   OnetDNS --cli update [apply [VERSION] | rollback] [--config PATH]
-  OnetDNS service install|uninstall|run [--config PATH]
 
 Notes:
   service    install registers OnetDNS to start at boot: a Windows service, a
@@ -173,6 +174,7 @@ fn check_flags(sub: &str, rest: &[String]) -> Result<(), String> {
     let Some((_, allowed)) = COMMAND_FLAGS.iter().find(|(name, _)| *name == sub) else {
         return Ok(());
     };
+    let rest = options(rest);
     for (index, arg) in rest.iter().enumerate() {
         let Some(body) = arg.strip_prefix("--") else {
             continue;
@@ -181,9 +183,6 @@ fn check_flags(sub: &str, rest: &[String]) -> Result<(), String> {
             Some((name, value)) => (name, Some(value)),
             None => (body, rest.get(index + 1).map(String::as_str)),
         };
-        if name.is_empty() {
-            continue;
-        }
         let flag = format!("--{name}");
         if !allowed.contains(&flag.as_str()) {
             return Err(format!("{sub}: unknown option {flag} (see OnetDNS help)"));
@@ -195,10 +194,19 @@ fn check_flags(sub: &str, rest: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// The arguments before a lone `--`, which ends the options: every word after it is a word.
+fn options(args: &[String]) -> &[String] {
+    let end = args
+        .iter()
+        .position(|arg| arg == "--")
+        .unwrap_or(args.len());
+    &args[..end]
+}
+
 /// Accepts both `--flag=value` and `--flag value`.
 fn opt_val(args: &[String], flag: &str) -> Option<String> {
     let pref = format!("{flag}=");
-    let mut it = args.iter();
+    let mut it = options(args).iter();
     while let Some(a) = it.next() {
         if a == flag {
             return it.next().cloned();
@@ -214,22 +222,19 @@ fn opt_path(args: &[String], flag: &str) -> Option<PathBuf> {
     opt_val(args, flag).map(PathBuf::from)
 }
 
+/// The words that are not options. Every option is long, so a name such as `-x.example` is a word.
 fn positionals(args: &[String]) -> Vec<String> {
+    let before = options(args);
     let mut found = Vec::new();
-    let mut i = 0;
-    while i < args.len() {
-        let a = &args[i];
-        if a.starts_with("--") && a.contains('=') {
-            i += 1;
-        } else if VALUE_FLAGS.contains(&a.as_str()) {
-            i += 2;
-        } else if a.starts_with('-') {
-            i += 1;
-        } else {
-            found.push(a.clone());
-            i += 1;
+    let mut words = before.iter();
+    while let Some(arg) = words.next() {
+        if VALUE_FLAGS.contains(&arg.as_str()) {
+            words.next();
+        } else if !arg.starts_with("--") {
+            found.push(arg.clone());
         }
     }
+    found.extend(args.iter().skip(before.len() + 1).cloned());
     found
 }
 
@@ -548,6 +553,28 @@ mod tests {
             ),
             "아는 옵션만 주면 서버로 떠야 합니다"
         );
+    }
+
+    #[test]
+    /// Options are long, so a name that starts with one dash is a name; `--` ends the options.
+    fn a_name_may_start_with_a_dash() {
+        let query = |args: &[&str]| {
+            let mut argv = vec!["--cli".to_string(), "query".to_string()];
+            argv.extend(args.iter().map(|arg| (*arg).to_string()));
+            match parse_argv(&argv) {
+                Ok(Command::Query { name, qtype, .. }) => (name, qtype),
+                _ => panic!("{args:?}"),
+            }
+        };
+        assert_eq!(
+            query(&["-x.example", "--type", "A"]),
+            ("-x.example".to_string(), Some("A".to_string()))
+        );
+        assert_eq!(
+            query(&["--type=TXT", "--", "--x.example"]),
+            ("--x.example".to_string(), Some("TXT".to_string()))
+        );
+        assert_eq!(query(&["--", "--type"]), ("--type".to_string(), None));
     }
 
     #[test]

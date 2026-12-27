@@ -426,12 +426,9 @@ fn trial_after_update(version: &str) -> Option<Trial> {
     }
 }
 
-/// Without a config path, finds or creates the config file and gives the workers that path.
+/// Gives the workers the path of the config file a start reads.
 pub fn run(config_path: Option<PathBuf>, no_web: bool) -> BoxResult<()> {
-    let config_path = match config_path {
-        None if !no_web => crate::config::auto::ensure_auto_config()?,
-        given => given,
-    };
+    let config_path = crate::config::auto::start_config(config_path, no_web)?;
     match supervise(
         config_path,
         no_web,

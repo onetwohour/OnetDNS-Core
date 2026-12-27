@@ -90,12 +90,17 @@ const CONFIG_ACCESS_HINT: &str = "If OnetDNS last ran as administrator, run it a
 #[cfg(not(windows))]
 const CONFIG_ACCESS_HINT: &str = "Check the owner and permissions of the file";
 
-/// Finds the config file, creating it when missing.
-pub(crate) fn ensure_auto_config() -> BoxResult<Option<PathBuf>> {
+/// The config file a start reads: the one given, else the one used without `--config`. A start
+/// with the dashboard creates that file when it is missing, since the dashboard's token is kept
+/// there; a start without the dashboard reads it only when it exists.
+pub(crate) fn start_config(given: Option<PathBuf>, no_web: bool) -> BoxResult<Option<PathBuf>> {
+    if given.is_some() {
+        return Ok(given);
+    }
     let Some(path) = auto_config_path() else {
         return Ok(None);
     };
-    let result = open_auto_config(path);
+    let result = open_auto_config(path, !no_web);
     #[cfg(windows)]
     if let Err(error) = &result {
         hold_console_window(&error.to_string());
@@ -103,10 +108,13 @@ pub(crate) fn ensure_auto_config() -> BoxResult<Option<PathBuf>> {
     result
 }
 
-fn open_auto_config(path: PathBuf) -> BoxResult<Option<PathBuf>> {
+fn open_auto_config(path: PathBuf, create: bool) -> BoxResult<Option<PathBuf>> {
     let exists = path
         .try_exists()
         .map_err(|error| unusable_config(&path, &error))?;
+    if !exists && !create {
+        return Ok(None);
+    }
     let prepared = prepare_auto_config(&path, exists);
     settle_auto_config(path, exists, prepared)
 }
@@ -215,16 +223,29 @@ mod tests {
         let path = dir.join(CONFIG_FILE_NAME);
 
         assert_eq!(
-            open_auto_config(path.clone()).unwrap().as_deref(),
+            open_auto_config(path.clone(), true).unwrap().as_deref(),
             Some(path.as_path())
         );
         let created = std::fs::read(&path).unwrap();
         assert_eq!(
-            open_auto_config(path.clone()).unwrap().as_deref(),
+            open_auto_config(path.clone(), true).unwrap().as_deref(),
             Some(path.as_path())
         );
         let reopened = std::fs::read(&path).unwrap();
 
         assert_eq!(created, reopened);
+    }
+
+    #[test]
+    fn a_start_without_the_dashboard_reads_the_file_but_creates_none() {
+        let scratch = ScratchDir::new();
+        let path = scratch.join("auto-config").join(CONFIG_FILE_NAME);
+        assert_eq!(open_auto_config(path.clone(), false).unwrap(), None);
+        assert!(!path.exists());
+        open_auto_config(path.clone(), true).unwrap();
+        assert_eq!(
+            open_auto_config(path.clone(), false).unwrap().as_deref(),
+            Some(path.as_path())
+        );
     }
 }
