@@ -1,10 +1,11 @@
 //! Logical lines of RFC 1035 master file text.
 
 /// Calls `emit` with each logical line of `text` and whether it began with whitespace, which means
-/// the record leaves out its owner. Comments are dropped, and parentheses join the physical lines of
-/// one record, as long records like SOA use. Inside quotes or after a backslash, `;`, `(`, and `)`
-/// are text and stay. A leading BOM is dropped. If the text ends with a parenthesis still open, the
-/// last piece is passed on anyway; swallowing it would let a truncated file pass silently.
+/// the record leaves out its owner. Comments are dropped, parentheses join the physical lines of one
+/// record, as long records like SOA use, and one space stands between two tokens. Inside quotes or
+/// after a backslash, whitespace, `;`, `(`, and `)` are text and stay. A leading BOM is dropped. If
+/// the text ends with a parenthesis still open, the last piece is passed on anyway; swallowing it
+/// would let a truncated file pass silently.
 pub fn for_each_logical_line<E>(
     text: &str,
     mut emit: impl FnMut(bool, &str) -> Result<(), E>,
@@ -15,12 +16,10 @@ pub fn for_each_logical_line<E>(
     let mut omits_owner = false;
     let mut depth = 0i64;
     for line in text.lines() {
-        record.push(' ');
         let content;
-        (depth, content) = append_content(line, &mut record, depth);
+        (depth, content) = append_tokens(line, &mut record, depth);
         if !open {
             if !content {
-                record.clear();
                 continue;
             }
             open = true;
@@ -28,40 +27,51 @@ pub fn for_each_logical_line<E>(
         }
         if depth <= 0 {
             depth = 0;
-            emit(omits_owner, record.trim())?;
+            emit(omits_owner, &record)?;
             record.clear();
             open = false;
         }
     }
     if open {
-        emit(omits_owner, record.trim())?;
+        emit(omits_owner, &record)?;
     }
     Ok(())
 }
 
-/// Appends `line` without its comment and its grouping parentheses. Returns the parenthesis depth
-/// after it, and whether it held anything but whitespace.
-fn append_content(line: &str, out: &mut String, mut depth: i64) -> (i64, bool) {
+/// Appends the tokens of `line`. Returns the parenthesis depth after it, and whether it held
+/// anything but whitespace and a comment.
+fn append_tokens(line: &str, out: &mut String, mut depth: i64) -> (i64, bool) {
     let mut quoted = false;
     let mut content = false;
+    let mut token_ended = true;
     let mut chars = line.chars();
     while let Some(c) = chars.next() {
-        match c {
-            '\\' => {
-                out.push(c);
-                out.extend(chars.next());
+        if !quoted {
+            match c {
+                ';' => break,
+                '(' | ')' => {
+                    depth = depth.saturating_add(if c == '(' { 1 } else { -1 });
+                    content = true;
+                    token_ended = true;
+                    continue;
+                }
+                _ if c.is_whitespace() => {
+                    token_ended = true;
+                    continue;
+                }
+                _ => {}
             }
-            '"' => {
-                quoted = !quoted;
-                out.push(c);
-            }
-            _ if quoted => out.push(c),
-            ';' => break,
-            '(' => depth = depth.saturating_add(1),
-            ')' => depth = depth.saturating_sub(1),
-            _ => out.push(c),
         }
-        content |= !c.is_whitespace();
+        content = true;
+        if std::mem::take(&mut token_ended) && !out.is_empty() {
+            out.push(' ');
+        }
+        out.push(c);
+        match c {
+            '\\' => out.extend(chars.next()),
+            '"' => quoted = !quoted,
+            _ => {}
+        }
     }
     (depth, content)
 }
@@ -107,6 +117,20 @@ mod tests {
         assert_eq!(
             lines("a TXT \"x (y); z\" \\( \\;\n"),
             vec![(false, "a TXT \"x (y); z\" \\( \\;".to_string())]
+        );
+    }
+
+    #[test]
+    /// An escaped space at the end is part of the last string, and a parenthesis ends the token
+    /// before it.
+    fn only_whitespace_between_tokens_is_dropped() {
+        assert_eq!(
+            lines("a  TXT\t\"b  c\" d\\   ; note\nb TXT e\\ \nc SOA ns host(1\n 2)\n"),
+            [
+                (false, "a TXT \"b  c\" d\\ ".to_string()),
+                (false, "b TXT e\\ ".to_string()),
+                (false, "c SOA ns host 1 2".to_string()),
+            ]
         );
     }
 

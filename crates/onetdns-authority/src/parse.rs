@@ -10,7 +10,7 @@ use onetdns_proto::master_file::for_each_logical_line;
 use onetdns_proto::{Name, ProtoError, RData, Record, RecordType, Soa};
 
 use crate::budget::{ZoneFootprint, ZONE_RECORDS};
-use crate::Zone;
+use crate::{svcb, Zone};
 
 /// Fails when there is no SOA or more than one, or as `parse_records` does. Exactly one SOA: with
 /// two, the zone's serial is undefined and transfers and updates disagree.
@@ -33,13 +33,30 @@ pub fn parse_zone(text: &str, default_origin: &str) -> Result<Zone, String> {
 /// Reads line by line with carried state: directives change the origin and default TTL, and a line
 /// starting with whitespace inherits the previous owner. Class and TTL may come in either order, so
 /// they are taken off the front until the type appears. A leading BOM is dropped; `default_origin`
-/// applies when the file has no directive.
+/// applies until the first directive. A first record without an owner is the origin's.
 ///
 /// Fails when the record count exceeds the zone limit or when a line is malformed.
 pub fn parse_records(text: &str, default_origin: &str) -> Result<Vec<Record>, String> {
-    let mut origin = Name::from_str(default_origin).map_err(|_| "Invalid origin".to_string())?;
+    let origin = Name::from_str(default_origin).map_err(|_| "Invalid origin".to_string())?;
+    read_records(text, origin, |_| None)
+}
+
+/// `parse_records` for records that join `zone`: one written without a TTL takes that of the RRset
+/// it joins.
+pub fn parse_added_records(text: &str, zone: &Zone) -> Result<Vec<Record>, String> {
+    read_records(text, zone.origin().clone(), |record| {
+        zone.rrset_ttl(&record.name, record.rtype)
+    })
+}
+
+/// `joined_ttl` gives the TTL of a record written without one, before the default does.
+fn read_records(
+    text: &str,
+    mut origin: Name,
+    joined_ttl: impl Fn(&Record) -> Option<u32>,
+) -> Result<Vec<Record>, String> {
     let mut default_ttl: u32 = 3600;
-    let mut last_owner: Option<Name> = Some(origin.clone());
+    let mut last_owner: Option<Name> = None;
     let estimated_records = text
         .lines()
         .filter(|line| {
@@ -71,9 +88,7 @@ pub fn parse_records(text: &str, default_origin: &str) -> Result<Vec<Record>, St
 
         let mut i = 0usize;
         let owner = if started_ws {
-            last_owner
-                .clone()
-                .ok_or("Missing owner (the first line starts with whitespace)")?
+            last_owner.clone().unwrap_or_else(|| origin.clone())
         } else {
             let o = parse_name(&toks[0], &origin)?;
             i = 1;
@@ -81,7 +96,7 @@ pub fn parse_records(text: &str, default_origin: &str) -> Result<Vec<Record>, St
         };
         last_owner = Some(owner.clone());
 
-        let mut ttl = default_ttl;
+        let mut ttl = None;
         loop {
             let t = toks
                 .get(i)
@@ -91,7 +106,7 @@ pub fn parse_records(text: &str, default_origin: &str) -> Result<Vec<Record>, St
                 continue;
             }
             if let Ok(n) = parse_ttl(t) {
-                ttl = n;
+                ttl = Some(n);
                 i += 1;
                 continue;
             }
@@ -106,12 +121,21 @@ pub fn parse_records(text: &str, default_origin: &str) -> Result<Vec<Record>, St
                 "The zone has more records than allowed ({ZONE_RECORDS})"
             ));
         }
-        let record = Record::new(owner.clone(), ttl, rdata);
+        let mut record = Record::new(owner.clone(), ttl.unwrap_or(default_ttl), rdata);
+        if let (None, Some(joined)) = (ttl, joined_ttl(&record)) {
+            record.ttl = joined;
+        }
         footprint.add(&record)?;
         records.push(record);
         Ok(())
     })?;
     Ok(records)
+}
+
+/// The data of one record as `parse_records` reads it after the type. `origin` completes relative
+/// names.
+pub fn parse_rdata_text(rtype: &str, text: &str, origin: &Name) -> Result<RData, String> {
+    parse_rdata(rtype, &tokenize(text), origin)
 }
 
 /// RFC 8976 allows nothing shorter; a shorter value proves nothing about zone integrity.
@@ -338,7 +362,7 @@ fn service(f: &Fields) -> Result<(u16, Name, Box<[(u16, Box<[u8]>)]>), String> {
             Some((name, value)) => (name, Some(value)),
             None => (param.as_str(), None),
         };
-        let (key, wire) = svcb_param(name, value)?;
+        let (key, wire) = svcb::parse_param(name, value)?;
         params.push((key, wire.into_boxed_slice()));
     }
     params.sort_unstable_by_key(|(key, _)| *key);
@@ -485,11 +509,11 @@ fn generic(f: &Fields) -> Result<RData, String> {
 
 /// @ is the origin, a trailing dot means absolute, and anything else gets the origin appended.
 /// Breaking this rule would make one zone file produce different names depending on the origin.
-fn parse_name(tok: &str, origin: &Name) -> Result<Name, String> {
+pub fn parse_name(tok: &str, origin: &Name) -> Result<Name, String> {
     if tok == "@" {
         return Ok(origin.clone());
     }
-    if tok.ends_with('.') && !tok.ends_with(r"\.") {
+    if ends_at_root(tok) {
         return Name::from_str(tok).map_err(|_| format!("Invalid name: {tok}"));
     }
     // The origin is appended as labels; joining presentation strings would mix in bytes that need
@@ -498,6 +522,12 @@ fn parse_name(tok: &str, origin: &Name) -> Result<Name, String> {
     let mut labels: Vec<Vec<u8>> = relative.labels().map(<[u8]>::to_vec).collect();
     labels.extend(origin.labels().map(<[u8]>::to_vec));
     Name::from_labels(labels).map_err(|_| format!("Invalid name: {tok}"))
+}
+
+/// Whether the last dot of `tok` is a separator. An odd run of backslashes before it escapes it.
+fn ends_at_root(tok: &str) -> bool {
+    tok.strip_suffix('.')
+        .is_some_and(|rest| (rest.len() - rest.trim_end_matches('\\').len()) % 2 == 0)
 }
 
 /// Accepts plain numbers and suffixed forms such as 1h30m. Sums saturate and are clamped to 32 bits
@@ -672,7 +702,7 @@ fn parse_dnssec_time(tok: &str) -> Result<u32, String> {
 
 /// For DNSKEY, RRSIG, and ech values. These often span several tokens, so whitespace is skipped.
 /// None on characters outside the alphabet.
-fn base64_decode(s: &str) -> Option<Vec<u8>> {
+pub(crate) fn base64_decode(s: &str) -> Option<Vec<u8>> {
     fn val(c: u8) -> Option<u8> {
         match c {
             b'A'..=b'Z' => Some(c - b'A'),
@@ -701,139 +731,6 @@ fn base64_decode(s: &str) -> Option<Vec<u8>> {
         }
     }
     Some(out)
-}
-
-/// The RFC 9460 registry. keyNNNNN is the caller's job.
-fn svcb_key_number(name: &str) -> Option<u16> {
-    Some(match name {
-        "mandatory" => 0,
-        "alpn" => 1,
-        "no-default-alpn" => 2,
-        "port" => 3,
-        "ipv4hint" => 4,
-        "ech" => 5,
-        "ipv6hint" => 6,
-        _ => return None,
-    })
-}
-
-/// mandatory lists key names too, so it uses the same rule.
-fn svcb_key_of(name: &str) -> Result<u16, String> {
-    if let Some(key) = svcb_key_number(name) {
-        return Ok(key);
-    }
-    name.strip_prefix("key")
-        .and_then(|digits| digits.parse::<u16>().ok())
-        .ok_or_else(|| format!("Invalid SVCB parameter key: {name}"))
-}
-
-/// Comma-separated list per RFC 9460: a comma inside an item is escaped with a backslash, as is the
-/// backslash itself. Unescaping first would make escaped commas look like separators.
-fn split_escaped_list(value: &[u8]) -> Vec<Vec<u8>> {
-    let mut items = vec![Vec::new()];
-    let mut i = 0;
-    while i < value.len() {
-        match value[i] {
-            b'\\' if i + 1 < value.len() => {
-                items
-                    .last_mut()
-                    .expect("There is always at least one item")
-                    .push(value[i + 1]);
-                i += 2;
-            }
-            b',' => {
-                items.push(Vec::new());
-                i += 1;
-            }
-            byte => {
-                items
-                    .last_mut()
-                    .expect("There is always at least one item")
-                    .push(byte);
-                i += 1;
-            }
-        }
-    }
-    items
-}
-
-/// RFC 9460 defines the presentation format per key. Missing a registered key would make a zone
-/// unloadable, so all seven in use are handled. Unregistered keyNNNNN values are character-strings
-/// decoded straight to wire. `value` is the token after =, if any.
-fn svcb_param(name: &str, value: Option<&str>) -> Result<(u16, Vec<u8>), String> {
-    let key = svcb_key_of(name)?;
-    let raw = value.map(unescape_char_string).unwrap_or_default();
-    let missing = |what: &str| format!("SVCB {what} has no value");
-
-    let wire = match key {
-        0 => {
-            if raw.is_empty() {
-                return Err(missing("mandatory"));
-            }
-            let mut keys = Vec::new();
-            for item in split_escaped_list(&raw) {
-                let item = String::from_utf8(item)
-                    .map_err(|_| "Invalid SVCB mandatory value".to_string())?;
-                keys.push(svcb_key_of(&item)?);
-            }
-            keys.sort_unstable();
-            keys.dedup();
-            keys.iter().flat_map(|k| k.to_be_bytes()).collect()
-        }
-        1 => {
-            if raw.is_empty() {
-                return Err(missing("alpn"));
-            }
-            let mut out = Vec::new();
-            for id in split_escaped_list(&raw) {
-                if id.is_empty() || id.len() > 255 {
-                    return Err("Invalid SVCB alpn entry length".to_string());
-                }
-                out.push(id.len() as u8);
-                out.extend_from_slice(&id);
-            }
-            out
-        }
-        2 => {
-            if !raw.is_empty() {
-                return Err("SVCB no-default-alpn takes no value".to_string());
-            }
-            Vec::new()
-        }
-        3 => {
-            let text = String::from_utf8(raw).map_err(|_| missing("port"))?;
-            let port: u16 = text.parse().map_err(|_| "Invalid SVCB port".to_string())?;
-            port.to_be_bytes().to_vec()
-        }
-        4 | 6 => {
-            if raw.is_empty() {
-                return Err(missing(if key == 4 { "ipv4hint" } else { "ipv6hint" }));
-            }
-            let mut out = Vec::new();
-            for item in split_escaped_list(&raw) {
-                let text =
-                    String::from_utf8(item).map_err(|_| "Invalid SVCB address hint".to_string())?;
-                if key == 4 {
-                    let ip: std::net::Ipv4Addr = text
-                        .parse()
-                        .map_err(|_| format!("Invalid SVCB ipv4hint address: {text}"))?;
-                    out.extend_from_slice(&ip.octets());
-                } else {
-                    let ip: std::net::Ipv6Addr = text
-                        .parse()
-                        .map_err(|_| format!("Invalid SVCB ipv6hint address: {text}"))?;
-                    out.extend_from_slice(&ip.octets());
-                }
-            }
-            out
-        }
-        5 => {
-            let text = String::from_utf8(raw).map_err(|_| missing("ech"))?;
-            base64_decode(&text).ok_or("SVCB ech value is not valid base64")?
-        }
-        _ => raw,
-    };
-    Ok((key, wire))
 }
 
 /// A backslash followed by three decimal digits becomes that byte; above 255 or with too few digits
@@ -886,6 +783,87 @@ mod tests {
             bommed.axfr_records().len(),
             plain.axfr_records().len(),
             "BOM이 첫 레코드를 삼키면 안 된다"
+        );
+    }
+
+    #[test]
+    /// In a zone file named after another name, the file name is not the first record's owner.
+    fn a_first_record_without_an_owner_belongs_to_the_current_origin() {
+        let records = parse_records(
+            "$ORIGIN given.test.\n  A 192.0.2.1\nb A 192.0.2.2\n  TXT b\n",
+            "file",
+        )
+        .unwrap();
+        let owners: Vec<String> = records.iter().map(|r| r.name.to_string()).collect();
+        assert_eq!(owners, ["given.test.", "b.given.test.", "b.given.test."]);
+    }
+
+    #[test]
+    /// An RRset has one TTL, the smallest, so the default would shorten that of the records the new
+    /// one joins.
+    fn an_added_record_without_a_ttl_takes_that_of_its_rrset() {
+        let zone = parse_zone(
+            "@ 60 IN SOA ns admin 1 300 60 86400 60\n@ 60 IN NS ns\nWWW 7200 IN A 192.0.2.1\n",
+            "ttl.test",
+        )
+        .unwrap();
+        let text = "www IN A 192.0.2.2\nwww IN AAAA 2001:db8::2\nwww 30 IN A 192.0.2.3\n\
+                    $TTL 300\nwww IN A 192.0.2.4\n@ IN NS ns2\nnew IN A 192.0.2.5\n";
+        let ttls: Vec<u32> = parse_added_records(text, &zone)
+            .unwrap()
+            .iter()
+            .map(|record| record.ttl)
+            .collect();
+        assert_eq!(ttls, [7200, 3600, 30, 7200, 60, 300]);
+    }
+
+    #[test]
+    fn a_name_without_a_final_dot_is_under_the_origin() {
+        for (name, origin, expected) in [
+            ("www", "example.com", "www.example.com"),
+            ("ns.other.net.", "example.com", "ns.other.net"),
+            ("@", "example.com", "example.com"),
+            ("a", "example.com.", "a.example.com"),
+            ("a\\.", "example.com", "a\\..example.com"),
+            ("com", ".", "com"),
+        ] {
+            let origin = Name::from_str(origin).unwrap();
+            let read = parse_name(name, &origin).unwrap();
+            assert_eq!(read.to_ascii_lower(), expected);
+        }
+    }
+
+    #[test]
+    /// The zone writer ends each name in a dot, and writes a backslash in a label as two.
+    fn a_name_ending_in_a_backslash_is_absolute() {
+        for (text, absolute) in [
+            (r"a\\.", true),
+            (r"a\\\\.", true),
+            (r"a\.", false),
+            (r"a\\\.", false),
+            (r"a\\", false),
+        ] {
+            let name = parse_name(text, &Name::from_str("zone.test").unwrap()).unwrap();
+            assert_eq!(name.num_labels() == 1, absolute, "{text} -> {name}");
+            let written = name.to_string();
+            assert_eq!(
+                parse_name(&written, &Name::from_str("other.test").unwrap()).unwrap(),
+                name,
+                "{written}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_escaped_space_at_the_end_of_a_record_stays() {
+        let records = parse_records("a TXT x\\ \nb TXT y\\  ; note\n", "zone.test").unwrap();
+        let texts: Vec<&RData> = records.iter().map(|record| &record.rdata).collect();
+        assert_eq!(
+            texts,
+            [
+                &RData::Txt(vec![b"x ".to_vec()]),
+                &RData::Txt(vec![b"y ".to_vec()])
+            ]
         );
     }
 

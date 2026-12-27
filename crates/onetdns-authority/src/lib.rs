@@ -20,6 +20,7 @@ pub mod source;
 mod sql;
 pub mod sqlite;
 mod store;
+mod svcb;
 #[cfg(test)]
 mod testing;
 mod text;
@@ -30,7 +31,7 @@ pub use etcd::EtcdZoneSource;
 pub use lmdb::LmdbZoneSource;
 pub use mysql::MysqlZoneSource;
 pub(crate) use onetdns_core::tcp::DeadlineTcp;
-pub use parse::{parse_records, parse_zone};
+pub use parse::{parse_added_records, parse_name, parse_rdata_text, parse_records, parse_zone};
 pub use postgres::PostgresZoneSource;
 pub use query::Response;
 pub use source::{DirZoneSource, FileZoneSource, MemoryZoneSource, ZoneSource};
@@ -45,7 +46,7 @@ use std::sync::{Arc, OnceLock};
 
 use onetdns_proto::{Name, ProtoError, RData, Record, RecordType, Soa};
 
-use layout::{OwnerIndex, RecordLocation, StoredRecord};
+use layout::{stored_rrset, OwnerIndex, RecordLocation, StoredRecord};
 
 /// Immutable after load. Records live in one arena and the index points at ranges in it, so queries
 /// walk the structure without allocating. A clone shares that storage.
@@ -132,6 +133,12 @@ impl Zone {
             self.soa_ttl,
             RData::soa(self.soa.clone()),
         )
+    }
+
+    pub fn rrset_ttl(&self, owner: &Name, rtype: RecordType) -> Option<u32> {
+        let record = stored_rrset(self.owner(owner)?, rtype).first()?;
+        let full = record.full(&self.other_arena);
+        Some(full.map_or_else(|| record.ttl(), |full| full.ttl))
     }
 
     pub fn contains(&self, qname: &Name) -> bool {

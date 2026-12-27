@@ -3,7 +3,7 @@
 use onetdns_core::to_hex;
 use onetdns_proto::{Name, RData, Record, RecordType};
 
-use super::Zone;
+use super::{svcb, Zone};
 
 impl Zone {
     /// Writes the zone as master file text, for persisting dynamic updates. Names are sorted, so
@@ -33,89 +33,17 @@ impl Zone {
     }
 }
 
-/// Parameters are written by number, not name, so keys this server does not interpret survive the
-/// round trip.
 fn svcb_text(priority: u16, target: &Name, params: &[(u16, Box<[u8]>)]) -> String {
     let mut s = format!("{priority} {target}");
-    for (key, val) in params {
+    for (key, value) in params {
         s.push(' ');
-        s.push_str(&svcb_param_text(*key, val));
+        s.push_str(&svcb::param_text(*key, value));
     }
     s
 }
 
-/// One SvcParam in RFC 9460 presentation format, matching what the parser reads: dynamic update
-/// results are written to a file and read back. Values with unknown meaning are written as keyNNNNN
-/// with a character-string, preserving the original bytes.
-fn svcb_param_text(key: u16, wire: &[u8]) -> String {
-    fn prefixed_list(wire: &[u8]) -> Option<String> {
-        let mut items = Vec::new();
-        let mut i = 0;
-        while i < wire.len() {
-            let len = *wire.get(i)? as usize;
-            let end = i.checked_add(1)?.checked_add(len)?;
-            let item = wire.get(i + 1..end)?;
-            items.push(
-                String::from_utf8(item.to_vec())
-                    .ok()?
-                    .replace('\\', "\\\\")
-                    .replace(',', "\\,"),
-            );
-            i = end;
-        }
-        (!items.is_empty()).then(|| items.join(","))
-    }
-    fn addresses(wire: &[u8], width: usize, render: impl Fn(&[u8]) -> String) -> Option<String> {
-        if wire.is_empty() || wire.len() % width != 0 {
-            return None;
-        }
-        Some(wire.chunks(width).map(render).collect::<Vec<_>>().join(","))
-    }
-
-    let rendered = match key {
-        0 if wire.len() % 2 == 0 && !wire.is_empty() => Some(
-            wire.chunks(2)
-                .map(|pair| svcb_key_name(u16::from_be_bytes([pair[0], pair[1]])))
-                .collect::<Vec<_>>()
-                .join(","),
-        ),
-        1 => prefixed_list(wire),
-        2 if wire.is_empty() => return "no-default-alpn".to_string(),
-        3 if wire.len() == 2 => Some(u16::from_be_bytes([wire[0], wire[1]]).to_string()),
-        4 => addresses(wire, 4, |o| {
-            std::net::Ipv4Addr::new(o[0], o[1], o[2], o[3]).to_string()
-        }),
-        5 if !wire.is_empty() => Some(base64_encode(wire)),
-        6 => addresses(wire, 16, |o| {
-            let mut octets = [0u8; 16];
-            octets.copy_from_slice(o);
-            std::net::Ipv6Addr::from(octets).to_string()
-        }),
-        _ => None,
-    };
-    match rendered {
-        Some(text) => format!("{}={}", svcb_key_name(key), text),
-        None if wire.is_empty() => svcb_key_name(key),
-        None => format!("{}={}", svcb_key_name(key), escape_char_string(wire)),
-    }
-}
-
-/// keyNNNNN for keys not in the registry.
-fn svcb_key_name(key: u16) -> String {
-    match key {
-        0 => "mandatory".to_string(),
-        1 => "alpn".to_string(),
-        2 => "no-default-alpn".to_string(),
-        3 => "port".to_string(),
-        4 => "ipv4hint".to_string(),
-        5 => "ech".to_string(),
-        6 => "ipv6hint".to_string(),
-        other => format!("key{other}"),
-    }
-}
-
 /// The ech value uses this form.
-fn base64_encode(data: &[u8]) -> String {
+pub(crate) fn base64_encode(data: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::new();
     for chunk in data.chunks(3) {
@@ -144,7 +72,7 @@ fn base64_encode(data: &[u8]) -> String {
 /// Quotes and escapes for master files: backslash before quotes and backslashes, three-digit
 /// decimal escapes for bytes outside printable ASCII and for comment and parenthesis characters,
 /// which not every reader takes as part of a quoted string.
-fn escape_char_string(bytes: &[u8]) -> String {
+pub(crate) fn escape_char_string(bytes: &[u8]) -> String {
     let mut s = String::with_capacity(bytes.len() + 2);
     s.push('"');
     for &b in bytes {
