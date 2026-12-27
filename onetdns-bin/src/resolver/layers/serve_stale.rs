@@ -1,15 +1,15 @@
 //! RFC 8767 serve-stale: answers with expired responses when the backend fails.
 
-use std::collections::HashSet;
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
+use onetdns_core::flight::{FlightTable, Follower};
 use onetdns_core::workers::{Closures, Pool};
-use onetdns_core::{BoundedMap, MutexExt, Sharded, Uptime};
+use onetdns_core::{BoundedMap, Sharded, Uptime};
 use onetdns_proto::{ede_code, Edns, Message, Record, RecordType, ResponseCode};
 
 use super::{cap_message_ttls, outcome_to_option, retarget_message};
-use crate::cache::{FlightKey, NormalizedRequestKey};
+use crate::cache::{retarget, FlightKey, NormalizedRequestKey};
 use crate::native::{ResolveFailure, ResolveOutcome, Resolver};
 
 /// Cloned out of the store per query, so the response is shared rather than copied under the lock.
@@ -34,19 +34,6 @@ impl StaleEntry {
 /// Keyed like the response cache below it.
 type StaleKey = FlightKey;
 type StaleStore = Arc<Sharded<BoundedMap<StaleKey, StaleEntry>>>;
-
-/// Clears the in-flight mark when a refresh ends.
-struct StaleRefreshGuard {
-    inflight: Arc<Mutex<HashSet<StaleKey>>>,
-    key: StaleKey,
-}
-
-impl Drop for StaleRefreshGuard {
-    /// A mark left behind would keep that name from ever refreshing again.
-    fn drop(&mut self) {
-        self.inflight.lock_recover().remove(&self.key);
-    }
-}
 
 /// The stale answer goes out unrefreshed until a later query finds a thread free. Runs per query,
 /// so only powers of two are logged.
@@ -88,11 +75,13 @@ pub struct ServeStaleLayer {
     reply_ttl: u32,
     /// Serving a stale answer restarts its window.
     ttl_reset: bool,
-    /// Past this, the stale answer goes out first; None waits to the end.
+    /// Once the refresh has taken this long, the stale answer goes out first; None waits to the
+    /// end.
     client_timeout: Option<Duration>,
     /// Serve the expired answer without waiting and refresh in the background.
     stale_first: bool,
-    inflight: Arc<Mutex<HashSet<StaleKey>>>,
+    /// The refreshes under way. Each holds a refresh thread, so those bound them.
+    refreshing: Arc<FlightTable<StaleKey, ResolveOutcome>>,
     /// Set while this layer is being dropped.
     stop: Arc<std::sync::atomic::AtomicBool>,
     /// Set while the whole server shuts down.
@@ -129,7 +118,10 @@ impl ServeStaleLayer {
             ttl_reset,
             client_timeout: client_timeout.filter(|d| !d.is_zero()),
             stale_first,
-            inflight: Arc::new(Mutex::new(HashSet::new())),
+            // A refresh ends without an outcome when it stops with the layer or panics.
+            refreshing: Arc::new(FlightTable::new(|| {
+                ResolveOutcome::Failure(ResolveFailure::Permanent(None))
+            })),
             stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             shutdown: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             refreshes: Pool::new("onetdns-stale-refresh", Closures, 0),
@@ -366,44 +358,28 @@ impl ServeStaleLayer {
         }
     }
 
-    /// False while stopping, or when the name is already refreshing. A mark lasts only as long as
-    /// its refresh holds a thread, so the threads bound the marks.
-    fn begin_refresh(&self, key: &StaleKey) -> bool {
+    /// Joins the refresh of `key` under way, or starts one on a refresh thread. None while the
+    /// layer stops, and when no thread is free.
+    fn spawn_refresh(&self, request: &Message, key: &StaleKey) -> Option<Follower<ResolveOutcome>> {
         if self.stop.load(std::sync::atomic::Ordering::Relaxed)
             || self.shutdown.load(std::sync::atomic::Ordering::Relaxed)
         {
-            return false;
-        }
-        self.inflight.lock_recover().insert(key.clone())
-    }
-
-    /// Refreshes the answer on a refresh thread, which also sends the outcome to the receiver
-    /// returned. None when it did not start.
-    fn spawn_refresh(
-        &self,
-        request: &Message,
-        key: &StaleKey,
-    ) -> Option<mpsc::Receiver<ResolveOutcome>> {
-        if !self.begin_refresh(key) {
             return None;
         }
-        let (answer, answered) = mpsc::sync_channel(1);
+        let (refresh, leader) = self.refreshing.follow(key.clone());
+        let Some(leader) = leader else {
+            return Some(refresh);
+        };
         let request = request.clone();
         let key = key.clone();
         let inner = self.inner.clone();
         let store = self.store.clone();
-        let inflight = self.inflight.clone();
         let stop = self.stop.clone();
         let shutdown = self.shutdown.clone();
         let max_stale = self.max_stale;
         let min_ttl = self.min_ttl;
         let max_ttl = self.max_ttl;
-        let guard = StaleRefreshGuard {
-            inflight,
-            key: key.clone(),
-        };
         let submitted = self.submit_refresh(move || {
-            let _guard = guard;
             if stop.load(std::sync::atomic::Ordering::Relaxed)
                 || shutdown.load(std::sync::atomic::Ordering::Relaxed)
             {
@@ -415,17 +391,18 @@ impl ServeStaleLayer {
             {
                 Self::settle_shared(&store, max_stale, min_ttl, max_ttl, &request, key, &outcome);
             }
-            let _ = answer.send(outcome);
+            leader.finish(&outcome);
         });
         if !submitted {
             stale_refresh_not_submitted();
             return None;
         }
-        Some(answered)
+        Some(refresh)
     }
 
-    /// Asks the inner layer with a deadline, so the stale answer can go out first once it passes.
-    /// Once its window has closed, the query waits for the inner layers as one with nothing stored
+    /// Waits for the refresh until it has taken `timeout`, then the stale answer goes out first;
+    /// queries that come later do not wait again for a refresh that has already been too slow. Once
+    /// the stale window has closed, the query waits for the inner layers as one with nothing stored
     /// does. None when no refresh started and the window has closed.
     fn resolve_with_timeout(
         &self,
@@ -434,20 +411,17 @@ impl ServeStaleLayer {
         entry: &StaleEntry,
         timeout: Duration,
     ) -> Option<ResolveOutcome> {
-        let Some(answered) = self.spawn_refresh(request, key) else {
-            return self.stale_now(request, key, entry);
-        };
-        // A refresh ends without an outcome when it stops with the layer or panics.
-        let stopped = || ResolveOutcome::Failure(ResolveFailure::Permanent(None));
-        let early = match answered.recv_timeout(timeout) {
-            Ok(outcome) if !failed(&outcome) => return Some(outcome),
-            Ok(failure) => Some(failure),
-            Err(mpsc::RecvTimeoutError::Timeout) => None,
-            Err(mpsc::RecvTimeoutError::Disconnected) => Some(stopped()),
-        };
-        Some(self.stale_now(request, key, entry).unwrap_or_else(|| {
-            early.unwrap_or_else(|| answered.recv().unwrap_or_else(|_| stopped()))
-        }))
+        let refresh = self.spawn_refresh(request, key);
+        let early = refresh
+            .as_ref()
+            .and_then(|refresh| refresh.wait_until_age(timeout));
+        if early.as_ref().is_none_or(failed) {
+            if let Some(stale) = self.stale_now(request, key, entry) {
+                return Some(stale);
+            }
+        }
+        let outcome = early.or_else(|| refresh.map(Follower::land))?;
+        Some(outcome.map_answer(|answer| retarget(answer, request)))
     }
 
     /// The stale answer, while its window is still open.
@@ -526,6 +500,14 @@ impl Resolver for ServeStaleLayer {
         cached
             .and_then(|entry| self.stale_now(request, &key, &entry))
             .unwrap_or(outcome)
+    }
+
+    fn refresh(&self, request: &Message) -> ResolveOutcome {
+        let outcome = self.inner.refresh(request);
+        if let Some(key) = FlightKey::from_request(request) {
+            self.settle(request, key, &outcome);
+        }
+        outcome
     }
 }
 

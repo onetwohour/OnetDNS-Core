@@ -204,8 +204,14 @@ impl CacheHandle {
         }
     }
 
+    /// Seconds the answer stored for `key` still lasts.
+    pub(crate) fn remaining_secs(&self, key: &[u8]) -> Option<u32> {
+        self.cache.find(key)?.remaining_lifetime(Uptime::now())
+    }
+
+    #[cfg(test)]
     /// `epoch` is taken before the resolution that built `response` started.
-    pub fn store(&self, epoch: CacheEpoch, request: &Message, response: &Message) {
+    pub(crate) fn store(&self, epoch: CacheEpoch, request: &Message, response: &Message) {
         if let Some(key) = FlightKey::from_request(request) {
             self.cache.store(epoch, &key, request, response, None);
         }

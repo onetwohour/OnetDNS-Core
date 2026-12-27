@@ -1163,7 +1163,6 @@ impl ChainLayers {
         plan: &ChainPlan,
         mut chain: Arc<dyn native::Resolver>,
     ) -> (Arc<dyn native::Resolver>, cache::CacheHandle) {
-        let prefetch_backend = plan.prefetch.then(|| chain.clone());
         let response_cache;
         {
             let positive_cache_enabled = plan.cache_enabled && plan.cache_size > 0;
@@ -1205,21 +1204,10 @@ impl ChainLayers {
             );
         }
 
-        if let Some(backend) = prefetch_backend {
-            let cache_handle = response_cache.clone();
-            let refresher: layers::PrefetchRefresher = Arc::new(move |req| {
-                let epoch = cache_handle.epoch();
-                let resp = backend.resolve(req)?;
-                if resp.header.rcode == onetdns_proto::ResponseCode::NoError.0
-                    && !resp.answers.is_empty()
-                {
-                    cache_handle.store(epoch, req, &resp);
-                }
-                Some(resp)
-            });
+        if plan.prefetch {
             chain = Arc::new(layers::PrefetchLayer::with_policy(
                 chain,
-                refresher,
+                response_cache.clone(),
                 Duration::from_secs(plan.prefetch_interval_secs.max(1)),
                 plan.cache_size,
                 plan.prefetch_min_hits,

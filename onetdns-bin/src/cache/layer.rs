@@ -9,7 +9,7 @@ use onetdns_proto::Message;
 use super::answer::{retarget, servfail};
 use super::handle::CacheHandle;
 use super::key::{FlightKey, NormalizedRequestKey};
-use super::store::NativeCache;
+use super::store::{CacheEpoch, NativeCache};
 use crate::native::{ResolveFailure, ResolveOutcome, Resolver};
 
 /// Followers still waiting after this answer SERVFAIL.
@@ -86,23 +86,27 @@ impl CacheLayer {
     }
 
     /// Looks once more, since a flight that ended meanwhile may have stored the answer, then
-    /// resolves and stores what came back.
+    /// fetches one.
     fn lead(&self, key: &FlightKey, req: &Message) -> ResolveOutcome {
         if let Some(hit) = self.stored(key.as_slice(), req) {
             return hit;
         }
         self.count(false);
         let epoch = self.cache.epoch();
+        let outcome = self.fetch(epoch, key, req);
+        if matches!(&outcome, ResolveOutcome::Failure(failure) if failure.is_remembered()) {
+            self.cache.remember_failure(epoch, key.clone());
+        }
+        outcome
+    }
+
+    /// Resolves and stores what came back. `epoch` is taken before.
+    fn fetch(&self, epoch: CacheEpoch, key: &FlightKey, req: &Message) -> ResolveOutcome {
         let mut outcome = self.inner.resolve_outcome(req);
         let (response, rule) = match &mut outcome {
             ResolveOutcome::Response(response) => (response, None),
             ResolveOutcome::NsRule(response, rule) => (response, Some(&*rule)),
-            ResolveOutcome::Failure(failure) => {
-                if failure.is_remembered() {
-                    self.cache.remember_failure(epoch, key.clone());
-                }
-                return outcome;
-            }
+            ResolveOutcome::Failure(_) => return outcome,
         };
         self.cache.forget_failure(key.as_slice());
         if self.positive_enabled {
@@ -110,6 +114,33 @@ impl CacheLayer {
             self.cache.store(epoch, key, req, response, rule);
         }
         outcome
+    }
+
+    /// Shares one resolution among identical requests: the first leads with `lead` and the rest
+    /// wait for it. A thread that already leads the same request asks upstream itself, since
+    /// waiting on itself would deadlock.
+    fn coalesce(
+        &self,
+        key: FlightKey,
+        req: &Message,
+        lead: impl FnOnce(&FlightKey) -> ResolveOutcome,
+    ) -> ResolveOutcome {
+        let result = match self.flights.join(key) {
+            Joined::Leader(leader) => {
+                let result = lead(leader.key());
+                leader.finish(&result);
+                result
+            }
+            Joined::Follower(follower) => match follower.wait(CLIENT_FLIGHT_TIMEOUT) {
+                Some(result) => result,
+                None => return ResolveOutcome::Response(servfail(req)),
+            },
+            Joined::Alone => {
+                self.count(false);
+                return self.inner.resolve_outcome(req);
+            }
+        };
+        result.map_answer(|response| retarget(response, req))
     }
 
     fn count(&self, hit: bool) {
@@ -127,9 +158,7 @@ impl Resolver for CacheLayer {
         crate::resolver::layers::outcome_to_option(self.resolve_outcome(req))
     }
 
-    /// Checks the cache, and on a miss sends one query upstream and shares the result: the leader
-    /// goes out and the rest wait. With the flight table full, or when this thread already leads
-    /// the same query, it goes upstream without coalescing, since waiting on itself would deadlock.
+    /// Checks the cache, and on a miss sends one query upstream for all that ask at once.
     fn resolve_outcome(&self, req: &Message) -> ResolveOutcome {
         if req.questions.is_empty() {
             return ResolveOutcome::Failure(ResolveFailure::Permanent(None));
@@ -140,22 +169,17 @@ impl Resolver for CacheLayer {
         if let Some(hit) = self.stored(key.as_slice(), req) {
             return hit;
         }
-        let result = match self.flights.join(key.into_owned()) {
-            Joined::Leader(leader) => {
-                let result = self.lead(leader.key(), req);
-                leader.finish(&result);
-                result
-            }
-            Joined::Follower(follower) => match follower.wait(CLIENT_FLIGHT_TIMEOUT) {
-                Some(result) => result,
-                None => return ResolveOutcome::Response(servfail(req)),
-            },
-            Joined::Alone => {
-                self.count(false);
-                return self.inner.resolve_outcome(req);
-            }
+        self.coalesce(key.into_owned(), req, |key| self.lead(key, req))
+    }
+
+    /// Queries that find the answer expired meanwhile wait for this one, so no second answer is
+    /// stored for this one to overwrite. A failure is not remembered: the stored answer still
+    /// stands, and once it expires a query should ask again.
+    fn refresh(&self, req: &Message) -> ResolveOutcome {
+        let Some(key) = FlightKey::from_request(req) else {
+            return self.inner.resolve_outcome(req);
         };
-        result.map_answer(|response| retarget(response, req))
+        self.coalesce(key, req, |key| self.fetch(self.cache.epoch(), key, req))
     }
 }
 

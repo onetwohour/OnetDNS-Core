@@ -42,7 +42,7 @@ pub(crate) use ipset::TrackedDomains;
 pub use local_address::{LocalAddressLayer, LocalAddressTable};
 pub use local_only::{LocalOnlyLayer, LocalOnlyNames};
 pub use name_rate_limit::NameRateLimitLayer;
-pub use prefetch::{PrefetchLayer, PrefetchRefresher};
+pub use prefetch::PrefetchLayer;
 pub use serve_stale::ServeStaleLayer;
 pub use split::{Route, SplitResolver};
 pub use stub::StubLayer;
@@ -77,13 +77,9 @@ fn configured_name_key(name: &str) -> Option<Vec<u8>> {
         .map(|name| name.canonical_key())
 }
 
-/// Without the ID and question echoed back, the client would not recognize its answer.
+/// [`retarget`](crate::cache::retarget) for a response built here.
 fn retarget_message(mut response: Message, request: &Message) -> Message {
-    response.header.id = request.header.id;
-    response.header.opcode = request.header.opcode;
-    response.header.recursion_desired = request.header.recursion_desired;
-    response.header.checking_disabled = request.header.checking_disabled;
-    response.questions = request.questions.clone();
+    crate::cache::retarget(&mut response, request);
     response
 }
 

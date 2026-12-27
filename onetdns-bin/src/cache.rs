@@ -21,6 +21,7 @@ mod ttl;
 /// Wire-form storage for the UDP fast path.
 pub(crate) mod wire;
 
+pub(crate) use answer::retarget;
 pub use handle::CacheHandle;
 pub(crate) use handle::WireHit;
 #[cfg(test)]

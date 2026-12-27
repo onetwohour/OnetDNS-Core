@@ -2,10 +2,11 @@
 
 use std::hash::Hash;
 use std::net::SocketAddr;
+use std::ops::Deref;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::ThreadId;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::{Hashed, HashedMap, MutexExt, Sharded};
 
@@ -22,7 +23,24 @@ struct Flight<V> {
     landed: Condvar,
     /// So a flight no one follows copies no result.
     followers: AtomicUsize,
-    leader: ThreadId,
+    /// The thread that makes the request, if it can come back with the same key.
+    leader: Option<ThreadId>,
+    started: Instant,
+}
+
+impl<V> Flight<V> {
+    fn new(leader: Option<ThreadId>) -> Self {
+        Self {
+            landing: Mutex::new(Landing {
+                result: None,
+                bells: Vec::new(),
+            }),
+            landed: Condvar::new(),
+            followers: AtomicUsize::new(0),
+            leader,
+            started: Instant::now(),
+        }
+    }
 }
 
 struct Landing<V> {
@@ -52,34 +70,36 @@ impl<K: Hash + Eq + Clone, V> FlightTable<K, V> {
 
     pub fn join(&self, key: K) -> Joined<'_, K, V> {
         let key = self.shards.hashed(key);
+        let me = Some(std::thread::current().id());
         let mut flights = self.shards.lock_for(&key);
         if let Some(flight) = flights.get(&key) {
-            if flight.leader == std::thread::current().id() {
+            if flight.leader == me {
                 return Joined::Alone;
             }
-            flight.followers.fetch_add(1, Ordering::SeqCst);
-            return Joined::Follower(Follower {
-                flight: flight.clone(),
-                bell: None,
-            });
+            return Joined::Follower(Follower::of(flight));
         }
-        let flight = Arc::new(Flight {
-            landing: Mutex::new(Landing {
-                result: None,
-                bells: Vec::new(),
-            }),
-            landed: Condvar::new(),
-            followers: AtomicUsize::new(0),
-            leader: std::thread::current().id(),
-        });
+        let flight = Arc::new(Flight::new(me));
         flights.insert(key.clone(), flight.clone());
-        Joined::Leader(FlightLeader {
-            table: self,
-            key,
-            flight,
-            joinable: true,
-            landed: false,
-        })
+        Joined::Leader(FlightLeader::of(TableRef::Borrowed(self), key, flight))
+    }
+
+    /// Follows the flight for `key`. The first to follow also gets its leader, to hand to another
+    /// thread that makes the request; that thread must not follow the same key.
+    pub fn follow(self: &Arc<Self>, key: K) -> (Follower<V>, Option<FlightLeader<'static, K, V>>)
+    where
+        K: 'static,
+        V: 'static,
+    {
+        let key = self.shards.hashed(key);
+        let mut flights = self.shards.lock_for(&key);
+        if let Some(flight) = flights.get(&key) {
+            return (Follower::of(flight), None);
+        }
+        let flight = Arc::new(Flight::new(None));
+        flights.insert(key.clone(), flight.clone());
+        let follower = Follower::of(&flight);
+        let table = TableRef::Shared(self.clone());
+        (follower, Some(FlightLeader::of(table, key, flight)))
     }
 
     pub fn in_flight(&self) -> usize {
@@ -96,9 +116,26 @@ impl<K: Hash + Eq + Clone, V> FlightTable<K, V> {
     }
 }
 
+/// How a leader reaches its table: on the thread that joined, or from the thread it was handed to.
+enum TableRef<'a, K, V> {
+    Borrowed(&'a FlightTable<K, V>),
+    Shared(Arc<FlightTable<K, V>>),
+}
+
+impl<K, V> Deref for TableRef<'_, K, V> {
+    type Target = FlightTable<K, V>;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Borrowed(table) => table,
+            Self::Shared(table) => table,
+        }
+    }
+}
+
 /// Dropped without a result, it hands its followers the table's `abandoned` value.
 pub struct FlightLeader<'a, K: Eq, V> {
-    table: &'a FlightTable<K, V>,
+    table: TableRef<'a, K, V>,
     key: Hashed<K>,
     flight: Arc<Flight<V>>,
     /// In the table, where later requests join it.
@@ -106,7 +143,18 @@ pub struct FlightLeader<'a, K: Eq, V> {
     landed: bool,
 }
 
-impl<K: Eq, V> FlightLeader<'_, K, V> {
+impl<'a, K: Eq, V> FlightLeader<'a, K, V> {
+    /// The flight is in the table.
+    fn of(table: TableRef<'a, K, V>, key: Hashed<K>, flight: Arc<Flight<V>>) -> Self {
+        Self {
+            table,
+            key,
+            flight,
+            joinable: true,
+            landed: false,
+        }
+    }
+
     pub fn key(&self) -> &K {
         self.key.key()
     }
@@ -171,6 +219,15 @@ pub struct Follower<V> {
 }
 
 impl<V> Follower<V> {
+    /// Call with the flight's shard locked, so its leader sees this follower when it lands.
+    fn of(flight: &Arc<Flight<V>>) -> Self {
+        flight.followers.fetch_add(1, Ordering::SeqCst);
+        Self {
+            flight: flight.clone(),
+            bell: None,
+        }
+    }
+
     /// Rings `bell` when the result lands, for a follower that waits on sockets rather than in
     /// `wait`; a result that landed before rings nothing, so check `result` after watching.
     /// Replaces the bell it watched before.
@@ -190,7 +247,7 @@ impl<V: Clone> Follower<V> {
     }
 
     /// None past `timeout`.
-    pub fn wait(self, timeout: Duration) -> Option<V> {
+    pub fn wait(&self, timeout: Duration) -> Option<V> {
         let landing = self.flight.landing.lock_recover();
         let (landing, _) = self
             .flight
@@ -198,6 +255,26 @@ impl<V: Clone> Follower<V> {
             .wait_timeout_while(landing, timeout, |landing| landing.result.is_none())
             .unwrap_or_else(PoisonError::into_inner);
         landing.result.clone()
+    }
+
+    /// None once the flight is older than `age`, so all its followers give up together.
+    pub fn wait_until_age(&self, age: Duration) -> Option<V> {
+        self.wait(age.saturating_sub(self.flight.started.elapsed()))
+    }
+
+    /// Waits however long the leader takes.
+    pub fn land(self) -> V {
+        let mut landing = self.flight.landing.lock_recover();
+        loop {
+            if let Some(result) = &landing.result {
+                return result.clone();
+            }
+            landing = self
+                .flight
+                .landed
+                .wait(landing)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
     }
 }
 
@@ -298,6 +375,46 @@ mod tests {
         assert!(!table.is_followed(|key| *key == KEY));
         let _follower = follow(&table);
         assert!(table.is_followed(|key| *key == KEY));
+    }
+
+    /// The thread that hands the request over waits for it as the others do.
+    #[test]
+    fn a_flight_handed_to_another_thread_is_followed_by_all_who_ask() {
+        let table = Arc::new(table());
+        let (first, leader) = table.follow(KEY);
+        let leader = leader.expect("처음 물은 쪽이 리더를 받아야 합니다");
+        let (second, none) = table.follow(KEY);
+        assert!(none.is_none(), "진행 중인 요청에 리더를 하나 더 냈습니다");
+        assert_eq!(first.wait(Duration::from_millis(20)), None);
+
+        let led = std::thread::spawn(move || leader.finish(&Ok(9)));
+        assert_eq!(first.wait(Duration::from_secs(5)), Some(Ok(9)));
+        led.join().unwrap();
+        assert_eq!(second.land(), Ok(9));
+        assert_eq!(table.in_flight(), 0);
+
+        let (follower, leader) = table.follow(KEY);
+        drop(leader);
+        assert_eq!(
+            follower.land(),
+            Err(()),
+            "결과 없이 끝난 요청을 기다리는 쪽이 풀려나야 합니다"
+        );
+    }
+
+    /// A follower that joins late waits only for what is left.
+    #[test]
+    fn followers_waiting_for_one_age_give_up_together() {
+        let table = table();
+        let _leader = lead(&table);
+        std::thread::sleep(Duration::from_millis(300));
+        let follower = follow(&table);
+        let asked = Instant::now();
+        assert_eq!(follower.wait_until_age(Duration::from_millis(300)), None);
+        assert!(
+            asked.elapsed() < Duration::from_millis(150),
+            "늦게 온 쪽이 자기 시간을 처음부터 다시 기다렸습니다"
+        );
     }
 
     #[test]

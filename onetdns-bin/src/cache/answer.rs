@@ -45,7 +45,7 @@ pub(super) fn negative_soa_minimum(
 }
 
 /// Without this request's ID and question, the client would not recognize the answer as its own.
-pub(super) fn retarget(response: &mut Message, request: &Message) {
+pub(crate) fn retarget(response: &mut Message, request: &Message) {
     response.header.id = request.header.id;
     response.header.opcode = request.header.opcode;
     response.header.recursion_desired = request.header.recursion_desired;

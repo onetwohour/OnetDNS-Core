@@ -525,6 +525,12 @@ pub trait Resolver: Send + Sync {
             None => ResolveOutcome::Failure(ResolveFailure::Permanent(None)),
         }
     }
+
+    /// Resolves whatever is stored, to replace an answer before it expires. A layer that stores
+    /// answers passes this on and keeps what comes back; the others resolve as usual.
+    fn refresh(&self, request: &Message) -> ResolveOutcome {
+        self.resolve_outcome(request)
+    }
 }
 
 #[derive(Clone)]

@@ -531,6 +531,90 @@ fn a_failure_for_want_of_a_socket_is_not_remembered() {
     );
 }
 
+/// Resolved apart from it, the query could store an answer that the slower refresh overwrites.
+#[test]
+fn a_query_during_a_refresh_waits_for_its_answer() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let slow = SlowAnswer {
+        calls: calls.clone(),
+    };
+    let layer = CacheLayer::new(Arc::new(slow), 64, 1, 0, 86_400, 0, 60);
+    let request = Message::query(9, Name::from_str("ahead.test").unwrap(), RecordType::A);
+
+    std::thread::scope(|scope| {
+        let refresh = scope.spawn(|| layer.refresh(&request));
+        crate::testing::wait_until("갱신이 업스트림에 묻지 않았습니다", || {
+            calls.load(Ordering::SeqCst) == 1
+        });
+        assert_eq!(layer.resolve(&request).unwrap().answers.len(), 1);
+        assert!(matches!(
+            refresh.join().unwrap(),
+            ResolveOutcome::Response(_)
+        ));
+    });
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "갱신하는 이름을 질의가 따로 물었습니다"
+    );
+}
+
+/// Fails the first query and answers the rest.
+struct RecoversAfterFirst(AtomicUsize);
+
+impl Resolver for RecoversAfterFirst {
+    fn resolve(&self, request: &Message) -> Option<Message> {
+        let first = self.0.fetch_add(1, Ordering::SeqCst) == 0;
+        (!first).then(|| LongTtlAnswer.resolve(request))?
+    }
+}
+
+#[test]
+fn a_refresh_forgets_the_failure_before_it_and_remembers_none() {
+    let layer = CacheLayer::new(
+        Arc::new(RecoversAfterFirst(AtomicUsize::new(0))),
+        64,
+        1,
+        0,
+        86_400,
+        0,
+        60,
+    );
+    let handle = layer.handle();
+    let request = Message::query(9, Name::from_str("back.test").unwrap(), RecordType::A);
+
+    assert!(layer.resolve(&request).is_none());
+    assert!(
+        handle.lane_failure(&request).is_some(),
+        "대조군이 무효입니다: 질의의 실패를 기억하지 않았습니다"
+    );
+    assert!(matches!(
+        layer.refresh(&request),
+        ResolveOutcome::Response(_)
+    ));
+    assert!(
+        handle.lane_failure(&request).is_none(),
+        "새 답이 만료되면 복구 이전의 SERVFAIL 이 다시 나갑니다"
+    );
+
+    let failing = CacheLayer::new(
+        Arc::new(AlwaysFails {
+            calls: Arc::default(),
+        }),
+        64,
+        1,
+        0,
+        86_400,
+        0,
+        60,
+    );
+    failing.refresh(&request);
+    assert!(
+        failing.handle().lane_failure(&request).is_none(),
+        "만료 전 갱신의 실패를 기억하면 만료 뒤의 질의가 다시 묻지 않습니다"
+    );
+}
+
 #[test]
 /// Stub zones go through this layer; capping to its own limit would make every stub zone answer
 /// a 1-second one that barely stays in downstream caches.

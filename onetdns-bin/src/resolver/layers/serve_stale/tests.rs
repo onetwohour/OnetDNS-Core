@@ -352,9 +352,9 @@ fn refreshes_fill_the_thread_budget() {
         inner.entered.load(Ordering::SeqCst) as usize == budget
     });
     assert_eq!(
-        layer.inflight.lock_recover().len(),
+        layer.refreshing.in_flight(),
         budget,
-        "스레드가 없어 시작하지 못한 갱신이 표시를 남겼다"
+        "스레드가 없어 시작하지 못한 갱신이 진행 중으로 남았다"
     );
 }
 
@@ -1137,6 +1137,133 @@ fn a_stale_answer_whose_window_closes_during_the_wait_is_not_served() {
             address.map(|address| vec![RData::A(address)]),
             "상위가 {delay:?} 뒤에 답할 때: 기다리는 동안 창이 닫힌 오래된 답을 내보냈습니다: \
              {response:?}"
+        );
+    }
+}
+
+/// A layer whose queries wait up to `timeout` for the answer `inner` brings, holding an expired
+/// answer for `request`.
+fn waiting(inner: AnswersAfter, timeout: Duration, request: &Message) -> ServeStaleLayer {
+    let layer = ServeStaleLayer::new(
+        Arc::new(inner),
+        Duration::from_secs(3600),
+        16,
+        0,
+        86_400,
+        30,
+        false,
+        Some(timeout),
+        false,
+    );
+    put_stale(&layer, request);
+    layer
+}
+
+#[test]
+fn queries_during_a_refresh_wait_for_its_answer() {
+    let fresh = Ipv4Addr::new(198, 51, 100, 7);
+    let mut request = query("popular.example", RecordType::A);
+    let layer = waiting(
+        AnswersAfter {
+            delay: Duration::from_millis(300),
+            address: Some(fresh),
+        },
+        Duration::from_secs(5),
+        &request,
+    );
+
+    let answers: Vec<Message> = std::thread::scope(|scope| {
+        let asked: Vec<_> = (1..=3)
+            .map(|id| {
+                request.header.id = id;
+                let request = request.clone();
+                let layer = &layer;
+                let asked = scope.spawn(move || layer.resolve(&request).unwrap());
+                std::thread::sleep(Duration::from_millis(50));
+                asked
+            })
+            .collect();
+        assert_eq!(
+            layer.refreshing.in_flight(),
+            1,
+            "같은 이름을 두 번 갱신합니다"
+        );
+        asked
+            .into_iter()
+            .map(|asked| asked.join().unwrap())
+            .collect()
+    });
+    for (id, answer) in (1..).zip(&answers) {
+        assert_eq!(answer.header.id, id);
+        assert_eq!(
+            first_a(answer),
+            fresh,
+            "{id}번째 질의가 진행 중인 갱신을 기다리지 않고 만료된 답을 받았습니다"
+        );
+    }
+}
+
+/// While the upstream is down, every query for the name would otherwise hold its thread for the
+/// whole timeout.
+#[test]
+fn queries_after_a_refresh_proved_slow_do_not_wait_for_it_again() {
+    let request = query("slow.example", RecordType::A);
+    let layer = waiting(
+        AnswersAfter {
+            delay: Duration::from_millis(1500),
+            address: None,
+        },
+        Duration::from_millis(400),
+        &request,
+    );
+
+    let ask = || {
+        let asked = Instant::now();
+        let stale = first_a(&layer.resolve(&request).unwrap());
+        assert_eq!(stale, Ipv4Addr::new(192, 0, 2, 1));
+        asked.elapsed()
+    };
+    let first = ask();
+    let second = ask();
+    assert!(
+        first >= Duration::from_millis(400),
+        "대조군이 무효입니다: 첫 질의가 설정한 시간만큼 기다리지 않았습니다: {first:?}"
+    );
+    assert!(
+        second < Duration::from_millis(200),
+        "이미 늦은 갱신을 처음부터 다시 기다렸습니다: {second:?}"
+    );
+}
+
+#[test]
+fn an_answer_refreshed_ahead_replaces_the_stored_one() {
+    let fresh = Ipv4Addr::new(198, 51, 100, 7);
+    let renewed: Arc<dyn Resolver> = Arc::new(AnswersAfter {
+        delay: Duration::ZERO,
+        address: Some(fresh),
+    });
+    let gone: Arc<dyn Resolver> = Arc::new(Denies(ResponseCode::NXDomain.0));
+    for (inner, kept) in [(renewed, Some(fresh)), (gone, None)] {
+        let layer = ServeStaleLayer::new(
+            inner,
+            Duration::from_secs(3600),
+            16,
+            0,
+            86_400,
+            30,
+            false,
+            None,
+            true,
+        );
+        let request = query("refreshed.example", RecordType::A);
+        put_stale(&layer, &request);
+        layer.refresh(&request);
+        assert_eq!(
+            layer
+                .cached(key(&request).as_slice())
+                .map(|entry| first_a(&entry.response)),
+            kept,
+            "미리 가져온 답이 만료된 이전 답을 바꾸지 않았습니다"
         );
     }
 }
