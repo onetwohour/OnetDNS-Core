@@ -271,7 +271,7 @@ mod tests {
     }
 
     fn apply(zones: &ZoneState, zone: &Zone) -> Result<ZoneApplyResult, ChangeError> {
-        zones.apply(&mut zones.journal.lock_recover(), zone, "test")
+        zones.apply(&mut zones.ledger.lock_recover().journals, zone, "test")
     }
 
     #[test]
@@ -284,7 +284,7 @@ mod tests {
         let result = apply(&zones, &kept_in(tiny_zone("atomic.test", 2), &path));
         assert!(matches!(result, Err(ChangeError::Failed(_))));
         assert_eq!(zones.store.load().zones().next().unwrap().soa().serial, 1);
-        assert!(zones.journal.lock_recover().is_empty());
+        assert!(zones.ledger.lock_recover().journals.is_empty());
         assert!(
             zones.notify.queued().is_empty(),
             "저장하지 못한 변경을 세컨더리에 알렸습니다"

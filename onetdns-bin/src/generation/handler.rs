@@ -196,7 +196,7 @@ pub(super) fn build_native_server(
     .with_policy(policy_engine)
     .with_xfr(zones.store.clone(), Vec::new())
     .with_notify_kick(notify_kick)
-    .with_journal(zones.journal.clone())
+    .with_ledger(zones.ledger.clone())
     .with_views(views)
     .with_authority_wire_path(authority_wire_path)
     .with_wire_fast_path(wire_fast_path);

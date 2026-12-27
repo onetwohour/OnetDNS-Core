@@ -1100,8 +1100,8 @@ pub struct NativeServer {
     /// Zones the primary announced.
     pub notify_kick: Arc<NotifyKick>,
 
-    /// Recent changes per zone.
-    pub journal: crate::zones::ZoneJournals,
+    /// Recent changes per zone, and the lock for changing one.
+    pub ledger: crate::zones::SharedLedger,
 
     /// Per-client answer views.
     pub views: Arc<GatedSwap<Views>>,
@@ -1156,7 +1156,7 @@ impl NativeServer {
             seen_signatures: std::sync::Mutex::new(authority::SeenSignatures::new()),
             update_notify: None,
             notify_kick: Arc::new(NotifyKick::default()),
-            journal: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            ledger: Arc::default(),
             views: Arc::new(GatedSwap::from_pointee(Views::default())),
             authority_wire_path: None,
         }
@@ -1246,8 +1246,8 @@ impl NativeServer {
         self
     }
 
-    pub fn with_journal(mut self, journal: crate::zones::ZoneJournals) -> Self {
-        self.journal = journal;
+    pub fn with_ledger(mut self, ledger: crate::zones::SharedLedger) -> Self {
+        self.ledger = ledger;
         self
     }
 

@@ -913,6 +913,20 @@ fn secondary_xfr_admission_test_server(
     (address, server)
 }
 
+/// Starts what a start from `cfg` does, with `timeout` for each exchange.
+fn spawn_secondary_refresh_with_timeout(
+    cfg: &Config,
+    tsig_keys: TsigKeys,
+    zones: &ZoneState,
+    kick: Arc<native::NotifyKick>,
+    shutdown: Arc<AtomicBool>,
+    timeout: Duration,
+) -> std::io::Result<Option<std::thread::JoinHandle<()>>> {
+    let zonemd = ZonemdPolicy::of(cfg);
+    StagedRefresh::for_entries(configured_entries(cfg), zonemd, tsig_keys, timeout)
+        .map(|staged| staged.start(zones, kick, shutdown))
+}
+
 const PRIMARY: &str = "192.0.2.53:53";
 
 /// Zone state serving `zones`, whose NOTIFY queue sends nothing.
@@ -926,14 +940,15 @@ fn refresh_for(
     zones: onetdns_authority::ZoneStore,
     timeout: Duration,
 ) -> Refresh {
-    Refresh::new(
+    StagedRefresh::for_entries(
         entries,
         ZonemdPolicy::of(&Config::default()),
         Default::default(),
-        &serving(zones),
         timeout,
     )
     .unwrap()
+    .take_over(&serving(zones))
+    .0
 }
 
 /// The zone's next job, taken out ahead of the others as NOTIFY takes it.
@@ -1155,7 +1170,11 @@ fn a_transfer_overtaken_by_a_newer_zone_is_not_parsed() {
     server.join().unwrap();
 
     let newer = transferred(soa_zone("raced.test", 5, [300, 60, 86_400]));
-    swap_zone(&refresh.store, &mut refresh.journal.lock_recover(), newer);
+    swap_zone(
+        &refresh.store,
+        &mut refresh.ledger.lock_recover().journals,
+        newer,
+    );
     refresh.start_parsers();
     assert!(
         refresh.active.is_empty() && refresh.prepared.is_empty(),

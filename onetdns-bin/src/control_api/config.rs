@@ -20,7 +20,8 @@ impl ControlDeps {
         let current = current_config_text(self.config_path.as_deref(), &startup)?;
         let merged = merge_config_snippet(&current, toml)?;
         let cfg = onetdns_config::Config::from_toml_str(&merged).map_err(|e| e.to_string())?;
-        runtime_preflight(&cfg)
+        runtime_preflight(&cfg)?;
+        crate::zones::check_zone_files(&cfg)
     }
 
     pub(super) fn config_diff(&self, proposed: &str) -> Result<String, String> {

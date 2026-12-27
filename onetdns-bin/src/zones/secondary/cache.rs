@@ -241,23 +241,17 @@ mod tests {
             }],
             ..Config::default()
         };
-        let serials = crate::zones::CatalogSerials::beside(None);
-        let build = |current: Option<&onetdns_authority::ZoneStore>| {
-            let current = current.map(|store| crate::zones::Served {
-                store,
-                signers: &[],
-            });
-            crate::zones::build_zone_store(&config, &Default::default(), &[], current, &serials)
-                .and_then(crate::zones::ZoneBuild::into_served)
-                .unwrap()
-                .0
+        let zones = crate::zones::testing::started(&config);
+        let served = || {
+            let origin = onetdns_proto::Name::from_str("restored.test").unwrap();
+            let store = zones.store.load();
+            store.zone_exact(&origin).map(|zone| zone.soa().serial)
         };
-        let restored = build(None);
-        let origin = onetdns_proto::Name::from_str("restored.test").unwrap();
+        assert_eq!(served(), Some(7));
+        std::fs::remove_file(&path).unwrap();
+        crate::zones::testing::applied(&zones, &config).unwrap();
         assert_eq!(
-            build(Some(&restored))
-                .zone_exact(&origin)
-                .map(|zone| zone.soa().serial),
+            served(),
             Some(7),
             "재구성이 내놓던 사본을 버리고 파일을 다시 읽었습니다"
         );

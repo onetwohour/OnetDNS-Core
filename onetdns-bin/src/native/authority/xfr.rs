@@ -219,8 +219,9 @@ impl NativeServer {
             let records = if !behind(serial) {
                 Some(vec![soa])
             } else {
-                self.journal
+                self.ledger
                     .lock_recover()
+                    .journals
                     .get(&qname.canonical_key())
                     .and_then(|journal| journal.ixfr_records(serial, &soa))
             };

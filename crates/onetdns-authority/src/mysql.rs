@@ -57,13 +57,6 @@ const DIALECT: Dialect = Dialect {
 };
 
 impl MysqlZoneSource {
-    /// Reports, at config time, what can be checked without connecting: an address that connect
-    /// would refuse and a table name that cannot go into the query.
-    pub fn check(&self) -> Result<(), String> {
-        crate::endpoint::loopback_socket_addr(&self.host, self.port, "MySQL")?;
-        sql::check_table(&self.table)
-    }
-
     pub fn from_url(url: &str, table: &str) -> Option<MysqlZoneSource> {
         let DbUrl {
             user,
@@ -92,6 +85,11 @@ impl MysqlZoneSource {
 }
 
 impl ZoneSource for MysqlZoneSource {
+    fn check(&self) -> Result<(), String> {
+        crate::endpoint::loopback_socket_addr(&self.host, self.port, "MySQL")?;
+        sql::check_table(&self.table)
+    }
+
     fn poll(&mut self) -> Result<Option<ZoneStore>, String> {
         let mut conn = self.connect()?;
         let source = self.describe();

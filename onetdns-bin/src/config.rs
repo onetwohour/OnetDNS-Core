@@ -25,7 +25,7 @@ use onetdns_config::{BackendKind, Config};
 
 use crate::atomic_file::atomic_write;
 use crate::generation::ConfigTextSlot;
-use crate::{edge, resolver};
+use crate::{edge, resolver, zones};
 use keys::ApplyGroup;
 use preflight::runtime_preflight;
 
@@ -50,6 +50,10 @@ pub(crate) fn hot_reload_groups(
     // Those services keep their lease pools when restarted, so the chain stays.
     if edge::edge_service_keys(previous) != edge::edge_service_keys(next) {
         groups.push(ApplyGroup::EdgeServices);
+    }
+    // An etcd server given by name is reached through the bootstrap servers, for one.
+    if zones::source_keys(previous) != zones::source_keys(next) {
+        groups.push(ApplyGroup::Authority);
     }
     groups.sort_unstable();
     groups.dedup();
@@ -142,6 +146,13 @@ pub(crate) struct ChainRebuild {
 /// Restarts a generation-owned side task with a new config.
 pub(crate) type RestartHook = Arc<dyn Fn(&Config) -> Result<(), String> + Send + Sync>;
 
+/// Stops the running task and starts its successor; that cannot fail.
+pub(crate) type Start = Box<dyn FnOnce() + Send>;
+
+/// Makes everything a restart with a new config needs that can fail. The running task goes on until
+/// the returned start is called, which an apply does once nothing can undo it any more.
+pub(crate) type StagedRestart = Arc<dyn Fn(&Config) -> Result<Start, String> + Send + Sync>;
+
 /// Handles of the tasks to restart on a config change. The code that fills them runs late in
 /// generation start, but hot apply is built before that, so empty slots are taken first and filled
 /// later; a hot apply arriving before a slot is filled skips that task.
@@ -151,11 +162,11 @@ pub(crate) struct RestartHooks {
     /// Reopens the control listen address.
     pub(crate) control: Arc<Mutex<Option<RestartHook>>>,
     /// Restarts secondary zone refresh and upkeep of the published catalog.
-    pub(crate) zone_transfer: Arc<Mutex<Option<RestartHook>>>,
+    pub(crate) zone_transfer: Arc<Mutex<Option<StagedRestart>>>,
     /// Restarts DHCP lease sync.
     pub(crate) lease_sync: Arc<Mutex<Option<RestartHook>>>,
     pub(crate) raft: Arc<Mutex<Option<RestartHook>>>,
-    pub(crate) zsk_rollover: Arc<Mutex<Option<RestartHook>>>,
+    pub(crate) zsk_rollover: Arc<Mutex<Option<StagedRestart>>>,
     /// Starts the jobs only one process may run: list refresh, DNSSEC re-signing, ACME renewal and
     /// the upstream statistics writer.
     pub(crate) singletons: Arc<Mutex<Option<RestartHook>>>,

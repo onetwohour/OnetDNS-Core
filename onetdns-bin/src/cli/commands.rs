@@ -14,6 +14,7 @@ use crate::error::{BoxResult, Context};
 use crate::generation::unlisted_client_policy;
 use crate::native::config::parse_qtype;
 use crate::resolver::upstream::forward_strategy;
+use crate::zones::check_zone_files;
 use crate::CONFIG_FILE_NAME;
 use crate::{filters, filters::service_catalog, native, resolver::upstream};
 
@@ -64,7 +65,9 @@ pub(crate) fn check_config(config: Option<PathBuf>) -> BoxResult<()> {
     service_catalog::load_cache(
         filters::runtime::blocklist_cache_dir(config.as_deref()).as_deref(),
     );
-    runtime_preflight(&cfg).map_err(|error| crate::anyhow!(error))?;
+    runtime_preflight(&cfg)
+        .and_then(|()| check_zone_files(&cfg))
+        .map_err(|error| crate::anyhow!(error))?;
 
     let mode_label = match cfg.mode {
         Mode::Personal => "personal (private network)",
@@ -370,6 +373,25 @@ mod tests {
             Some("asked.test."),
             "설정 파일의 upstream 에 묻지 않았습니다"
         );
+    }
+
+    #[test]
+    /// A start from the config would end on it.
+    fn the_check_reads_the_zone_files_the_config_names() {
+        let dir = ScratchDir::new();
+        let config = dir.join("OnetDNS.toml");
+        let zone = dir.join("torn.zone");
+        let text = "[[zones]]\norigin = \"torn.test\"\nfile = ";
+        let file = zone.display().to_string().replace('\\', "/");
+        std::fs::write(&config, format!("{text}\"{file}\"\n")).unwrap();
+        let check = || check_config(Some(config.clone())).map_err(|error| error.to_string());
+
+        std::fs::write(&zone, "@ IN SOA ns ad").unwrap();
+        let error = check().unwrap_err();
+        assert!(error.contains("Could not parse DNS zone file"), "{error}");
+        let whole = "@ IN SOA ns admin 1 300 60 86400 60\n@ IN NS ns\nns IN A 192.0.2.1\n";
+        std::fs::write(&zone, whole).unwrap();
+        assert_eq!(check(), Ok(()));
     }
 
     #[test]

@@ -14,7 +14,7 @@ use super::keeper::{named_in_config, Keeper};
 use super::sources::dir_source_name;
 use super::zonemd::{zonemd_ok, ZonemdPolicy};
 use super::{
-    remove_zones, serial_gt, zone_records_without_closing_soa, ZoneApplyResult, ZoneJournalMap,
+    remove_zones, serial_gt, zone_records_without_closing_soa, ZoneApplyResult, ZoneLedger,
     ZoneState,
 };
 use crate::config::config_write_lock;
@@ -146,18 +146,18 @@ impl ZoneState {
     fn edit<T>(
         &self,
         runtime_cfg: &SnapshotCell<Config>,
-        change: impl FnOnce(&Config, &mut ZoneJournalMap, &ZoneStore) -> Result<T, ChangeError>,
+        change: impl FnOnce(&Config, &mut ZoneLedger, &ZoneStore) -> Result<T, ChangeError>,
     ) -> Result<T, ChangeError> {
         let _held = config_write_lock().lock();
         let cfg = runtime_cfg.load();
-        let mut journals = self.journal.lock_recover();
-        change(&cfg, &mut journals, &self.store.load())
+        let mut ledger = self.ledger.lock_recover();
+        change(&cfg, &mut ledger, &self.store.load())
     }
 
     /// Serves `given` in the place of `served` unless that changes nothing.
     fn replace(
         &self,
-        journals: &mut ZoneJournalMap,
+        ledger: &mut ZoneLedger,
         served: Option<&Zone>,
         given: &Zone,
         change: &str,
@@ -174,7 +174,7 @@ impl ZoneState {
                 persisted: served.home().file.is_some(),
                 signed,
             }),
-            None => self.apply(journals, given, change),
+            None => self.apply(&mut ledger.journals, given, change),
         }
     }
 
@@ -196,7 +196,7 @@ impl ZoneState {
                 given.origin().to_ascii_lower()
             )));
         }
-        self.edit(runtime_cfg, |cfg, journals, store| {
+        self.edit(runtime_cfg, |cfg, ledger, store| {
             let served = editable(store, &name)?;
             if only_new && served.is_some() {
                 return Err(ChangeError::Exists(format!(
@@ -211,7 +211,7 @@ impl ZoneState {
                     name.to_ascii_lower()
                 )));
             }
-            self.replace(journals, served, &given, "zone save")
+            self.replace(ledger, served, &given, "zone save")
         })
     }
 
@@ -223,7 +223,7 @@ impl ZoneState {
         origin: &str,
     ) -> Result<bool, ChangeError> {
         let name = zone_name(origin)?;
-        let file_removed = self.edit(runtime_cfg, |_, journals, store| {
+        let file_removed = self.edit(runtime_cfg, |_, ledger, store| {
             let zone = served(store, &name)?;
             if Keeper::of(zone) == Keeper::Config {
                 return Err(refused(
@@ -241,7 +241,12 @@ impl ZoneState {
                     ))
                 })?;
             }
-            remove_zones(&self.store, journals, std::slice::from_ref(&name));
+            remove_zones(
+                &self.store,
+                ledger,
+                &self.notify,
+                std::slice::from_ref(&name),
+            );
             Ok(zone.home().file.is_some())
         })?;
         onetdns_core::info!(event = "authority.zone_deleted", origin = %name.to_ascii_lower(), file_removed, "Deleted DNS zone");
@@ -258,7 +263,7 @@ impl ZoneState {
     ) -> Result<ZoneApplyResult, ChangeError> {
         let name = zone_name(origin)?;
         let invalid = |error: String| ChangeError::Invalid(format!("Invalid DNS record: {error}"));
-        self.edit(runtime_cfg, |cfg, journals, store| {
+        self.edit(runtime_cfg, |cfg, ledger, store| {
             let served = served(store, &name)?;
             let added = onetdns_authority::parse_added_records(text, served).map_err(invalid)?;
             if added.is_empty() {
@@ -275,7 +280,7 @@ impl ZoneState {
             let given = Zone::from_records(records)
                 .map_err(invalid)?
                 .with_home(home_for(cfg, &name, Some(served))?);
-            self.replace(journals, Some(served), &given, "record add")
+            self.replace(ledger, Some(served), &given, "record add")
         })
     }
 
@@ -304,7 +309,7 @@ impl ZoneState {
             .transpose()
             .map_err(|error| format!("Invalid DNS record: {error}"))?
             .map(|rdata| rdata.canonical());
-        self.edit(runtime_cfg, |cfg, journals, store| {
+        self.edit(runtime_cfg, |cfg, ledger, store| {
             let served = served(store, &name)?;
             self.refuse_signing_type(served, wanted)?;
             let mut records = zone_records_without_closing_soa(served);
@@ -333,7 +338,8 @@ impl ZoneState {
                     ChangeError::Invalid(format!("Could not rebuild the DNS zone: {error}"))
                 })?
                 .with_home(home_for(cfg, &name, Some(served))?);
-            Ok((deleted, self.apply(journals, &given, "record delete")?))
+            let applied = self.apply(&mut ledger.journals, &given, "record delete")?;
+            Ok((deleted, applied))
         })
     }
 

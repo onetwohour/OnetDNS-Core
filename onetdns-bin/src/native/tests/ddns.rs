@@ -259,7 +259,7 @@ fn ddns_refuses_to_overwrite_an_externally_edited_zone_file() {
 }
 
 #[test]
-/// A config apply moves the zone to a copy of its file while an update waits for the journal lock.
+/// A config apply moves the zone to a copy of its file while an update waits for the change lock.
 /// The copy matches the old file, so only the zone read under the lock sends the update to it.
 fn ddns_waiting_out_a_config_apply_saves_to_the_file_the_new_config_names() {
     let text = "$ORIGIN moved.test.\n$TTL 300\n@ IN SOA ns admin 1 300 60 86400 60\n@ IN NS ns\nns IN A 10.0.0.1\n";
@@ -269,7 +269,7 @@ fn ddns_waiting_out_a_config_apply_saves_to_the_file_the_new_config_names() {
     std::fs::write(&copy, text).unwrap();
     let srv = Arc::new(srv);
 
-    let held = srv.journal.lock().unwrap();
+    let held = srv.ledger.lock().unwrap();
     let update = {
         let srv = srv.clone();
         std::thread::spawn(move || {

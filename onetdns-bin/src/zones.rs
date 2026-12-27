@@ -1,12 +1,12 @@
-//! Authoritative zone store: builds it, watches zone sources and swaps changed zones, and applies
-//! zone edits from the management API.
+//! Authoritative zone store: builds it, watches what it was built from and swaps changed zones, and
+//! applies zone edits from the management API.
 
 mod api;
 mod build;
 mod catalog;
 mod edit;
-mod file_watch;
 mod keeper;
+mod ledger;
 /// NOTIFY to secondaries.
 pub(crate) mod notify;
 /// Secondary zone transfers and refresh.
@@ -18,18 +18,20 @@ mod sources;
 mod testing;
 /// TSIG keys from the config.
 pub(crate) mod tsig;
+mod watch;
 mod window;
 mod zonemd;
 
 pub(crate) use api::zone_record_json;
-pub(crate) use build::{build_zone_store, Served, ZoneBuild};
+pub(crate) use build::{check_zone_files, SavedZones, ZoneBuild};
 pub(crate) use catalog::{catalog_members, CatalogSerials};
 pub(crate) use edit::{
     change_zone, has_apex_dnskey, zone_records_without_closing_soa, Replaced, ZoneApplyResult,
 };
-pub(crate) use file_watch::spawn_zone_file_watch;
 pub(crate) use keeper::Keeper;
-pub(crate) use sources::zone_source_specs;
+pub(crate) use ledger::{remove_zones, Basis, SharedLedger, ZoneLedger};
+pub(crate) use sources::{check_sources, read_sources, source_keys, SourceRead};
+pub(crate) use watch::spawn_zone_watch;
 pub(crate) use zonemd::{zonemd_ok, ZonemdPolicy};
 
 use std::sync::{Arc, Mutex};
@@ -37,24 +39,24 @@ use std::sync::{Arc, Mutex};
 use onetdns_config::Config;
 use onetdns_core::MutexExt;
 
-use crate::config::{ConfigWriteGuard, RestartHook};
+use crate::config::{ConfigWriteGuard, StagedRestart, Start};
 use crate::error::{BoxResult, Context};
 use crate::native;
 use crate::native::config::{build_authority_settings, NativeHotState};
-use crate::threads::{JobGroup, ServiceCleanup};
-use catalog::{served_catalog, spawn_catalog_publisher};
+use crate::threads::{JobGroup, ReadyThread, ServiceCleanup};
+use build::{build_zone_store, Served};
+use catalog::{keep_catalog_current, served_catalog};
 use notify::{start_notify_dispatcher, NotifySender};
-use secondary::{spawn_secondary_refresh, ParkedRefresh};
-use signing::{load_zone_signer, SharedZoneSigners};
-use sources::ZoneWatchers;
+use secondary::{ParkedRefresh, StagedRefresh};
+use signing::{load_zone_signer, SharedZoneSigners, ZoneSigningCtx};
 
 /// RFC 1982 serial arithmetic: serials wrap, so a plain comparison is wrong.
 pub(crate) fn serial_gt(a: u32, b: u32) -> bool {
     a != b && a.wrapping_sub(b) < 0x8000_0000
 }
 
-/// `_held` is the locked ZoneJournals, taken only as proof. Every path that changes a zone must
-/// read, compute, and swap under this lock; swapping outside it would let a dynamic update
+/// `_held` is from the locked [`ZoneLedger`], taken only as proof. Every path that changes a zone
+/// must read, compute, and swap under this lock; swapping outside it would let a dynamic update
 /// overwrite a change that arrived between its read and its swap.
 pub(crate) fn swap_zone(
     store: &onetdns_core::SnapshotCell<onetdns_authority::ZoneStore>,
@@ -64,39 +66,13 @@ pub(crate) fn swap_zone(
     store.update(|current| current.with_changes(&[], vec![zone]));
 }
 
-/// Also drops the zones' IXFR journals, and removes them all in one store change. `journals` is the
-/// locked ZoneJournals, under the same rule as `swap_zone`.
-pub(crate) fn remove_zones(
-    store: &onetdns_core::SnapshotCell<onetdns_authority::ZoneStore>,
-    journals: &mut ZoneJournalMap,
-    origins: &[onetdns_proto::Name],
-) {
-    for origin in origins {
-        journals.remove(&origin.canonical_key());
-    }
-    store.update(|current| current.with_changes(origins, Vec::new()));
-}
-
-/// Keyed by the zone name's wire form.
+/// The IXFR journals, keyed by the zone name's wire form.
 pub(crate) type ZoneJournalMap = std::collections::HashMap<Vec<u8>, native::ZoneJournal>;
 
-/// The IXFR journals and the zone change lock. This Mutex is the only lock for changing the zone
-/// store: dynamic update, the management API, source watchers, secondary transfers, and config
-/// rebuilds all take it.
-///
-/// It may be taken while holding an outer lock such as the config lock. While holding it, take only
-/// locks that never come back for it, such as the NOTIFY queue.
-pub(crate) type ZoneJournals = Arc<Mutex<ZoneJournalMap>>;
-
-/// The new store is reread from the sources. A zone keeps its IXFR journal only if it keeps its
+/// Serves `next`, built over what is served now. A zone keeps its IXFR journal only if it keeps its
 /// serial and was read from the same text under the same default origin; otherwise the journal ends
-/// at content no longer served.
-/// Returns the zones that are new or whose serial changed, with that serial, for NOTIFY once the
-/// new store stands.
-///
-/// `journals` must stay locked while the new store is built: a dynamic update arriving meanwhile is
-/// lost unless saved before the sources are reread.
-pub(crate) fn replace_zone_store(
+/// at content no longer served. Returns what [`moved_zones`] does.
+fn replace_zone_store(
     store: &onetdns_core::SnapshotCell<onetdns_authority::ZoneStore>,
     journals: &mut ZoneJournalMap,
     next: Arc<onetdns_authority::ZoneStore>,
@@ -112,18 +88,28 @@ pub(crate) fn replace_zone_store(
                     && old.home().origin == new.home().origin
             })
     });
-    let mut changed = Vec::new();
-    for zone in next.zones() {
+    let moved = moved_zones(&current, next.zones());
+    store.store(next);
+    moved
+}
+
+/// The zones of `next` that `current` lacks or holds under another serial, with their serial: those
+/// a NOTIFY is worth sending for. Warns of the ones secondaries will not take.
+fn moved_zones<'z>(
+    current: &onetdns_authority::ZoneStore,
+    next: impl Iterator<Item = &'z onetdns_authority::Zone>,
+) -> Vec<(onetdns_proto::Name, u32)> {
+    let mut moved = Vec::new();
+    for zone in next {
         let old = current.zone_exact(zone.origin());
         if let Some(old) = old {
             warn_on_stale_serial(old, zone);
         }
         if old.is_none_or(|old| old.soa().serial != zone.soa().serial) {
-            changed.push((zone.origin().clone(), zone.soa().serial));
+            moved.push((zone.origin().clone(), zone.soa().serial));
         }
     }
-    store.store(next);
-    changed
+    moved
 }
 
 /// `new` replaces `old`. Secondaries take a zone only under a higher serial, so they never take a
@@ -158,24 +144,22 @@ fn warn_on_stale_serial(old: &onetdns_authority::Zone, new: &onetdns_authority::
 pub(crate) type StoreReload =
     Arc<dyn Fn(&ConfigWriteGuard<'_>) -> Result<(), String> + Send + Sync>;
 
-/// Authoritative zone state for one generation. Hot apply, the management API, re-signing, and file
-/// watchers change the same store and signing keys. Every field is a shared handle, so clones point
-/// at the same state.
+/// Authoritative zone state for one generation. Hot apply, the management API, re-signing, and the
+/// zone watch change the same store and signing keys. Every field is a shared handle, so clones
+/// point at the same state.
 #[derive(Clone)]
 pub(crate) struct ZoneState {
     pub(crate) store: Arc<onetdns_core::SnapshotCell<onetdns_authority::ZoneStore>>,
     pub(crate) signers: SharedZoneSigners,
-    pub(crate) journal: ZoneJournals,
+    pub(crate) ledger: SharedLedger,
     pub(crate) notify: NotifySender,
-    pub(crate) watchers: Arc<ZoneWatchers>,
     pub(crate) catalog_serials: Arc<CatalogSerials>,
     pub(crate) parked_refresh: Arc<ParkedRefresh>,
 }
 
 impl ZoneState {
-    /// Reads the signing keys, builds the store, then starts NOTIFY and the source watchers. Every
-    /// zone loaded at start is queued for NOTIFY, so secondaries do not miss changes made while the
-    /// server was down.
+    /// Reads the signing keys and the zone sources and builds the store. Every zone is queued for
+    /// NOTIFY, so secondaries do not miss changes made while the server was down.
     pub(crate) fn start(
         cfg: &Config,
         config_path: Option<&std::path::Path>,
@@ -183,55 +167,41 @@ impl ZoneState {
         shutdown: &Arc<std::sync::atomic::AtomicBool>,
         service_cleanup: &ServiceCleanup,
     ) -> BoxResult<Self> {
-        let signers: SharedZoneSigners = Arc::new(onetdns_core::SnapshotCell::new(Arc::new(
-            cfg.zones
-                .iter()
-                .filter(|z| z.dnssec_sign)
-                .map(|zone| {
-                    let origin = onetdns_proto::Name::from_str(&zone.origin)
-                        .map_err(|_| format!("Invalid DNS zone name: {}", zone.origin))?;
-                    Ok((origin, load_zone_signer(zone)?))
-                })
-                .collect::<Result<Vec<_>, String>>()
-                .map_err(|error| crate::anyhow!(error))?,
-        )));
-        let catalog_serials = Arc::new(CatalogSerials::beside(config_path));
-        let (store, sources) =
-            build_zone_store(cfg, tsig_keys, &signers.load(), None, &catalog_serials)
-                .and_then(ZoneBuild::into_served)
-                .map_err(|error| crate::anyhow!(error))?;
-        let store = Arc::new(onetdns_core::SnapshotCell::new(Arc::new(store)));
-
+        let signers = cfg
+            .zones
+            .iter()
+            .filter(|zone| zone.dnssec_sign)
+            .map(|zone| {
+                let origin = onetdns_proto::Name::from_str(&zone.origin)
+                    .map_err(|_| format!("Invalid DNS zone name: {}", zone.origin))?;
+                Ok((origin, load_zone_signer(zone)?))
+            })
+            .collect::<Result<Vec<_>, String>>()
+            .map_err(|error| crate::anyhow!(error))?;
         let (notify, notify_thread) =
             start_notify_dispatcher(&cfg.notify, tsig_keys, shutdown.clone())
                 .with_context(|| "Could not start the DNS NOTIFY sender task")?;
         service_cleanup.track(notify_thread);
-        {
-            let loaded = store.load();
-            for zone in loaded.zones() {
-                notify.enqueue_zone(zone);
-            }
-        }
-
         let state = Self {
-            store,
-            signers,
-            journal: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            store: Arc::new(onetdns_core::SnapshotCell::from_pointee(Default::default())),
+            signers: Arc::new(onetdns_core::SnapshotCell::from_pointee(Vec::new())),
+            ledger: Arc::default(),
             notify,
-            watchers: Arc::default(),
-            catalog_serials,
+            catalog_serials: Arc::new(CatalogSerials::beside(config_path)),
             parked_refresh: Arc::default(),
         };
-        state
-            .reconcile_watchers(cfg, sources, shutdown, &service_cleanup.tracker())
-            .map_err(std::io::Error::other)?;
+        read_sources(cfg, &[])
+            .and_then(|sources| {
+                let mut ledger = state.ledger.lock_recover();
+                state.rebuild(&mut ledger, cfg, tsig_keys, Arc::new(signers), &sources)
+            })
+            .map_err(|error| crate::anyhow!(error))?;
         Ok(state)
     }
 
     /// Returns a function that rebuilds the signing keys and store from the whole config and swaps
-    /// them. Not one source alone, because signing, TSIG, and ZONEMD policy exist only on the
-    /// config build path. Zones signed again under a new serial are saved first, and zones that are
-    /// new or whose serial changed are queued for NOTIFY.
+    /// them, since signing, TSIG, and ZONEMD policy exist only on the config build path. The zone
+    /// sources are not read: the zone watch does that.
     ///
     /// `native_hot_state` also swaps the query handler's authority settings; before the handler
     /// exists, only the store is swapped.
@@ -247,12 +217,15 @@ impl ZoneState {
             let cfg = runtime.load();
             let settings = build_authority_settings(&cfg)?;
             let native = hot_state.lock_recover().clone();
-            let mut journals = zones.journal.lock_recover();
+            let mut ledger = zones.ledger.lock_recover();
+            let sources: Vec<SourceRead> =
+                ledger.running().into_iter().map(SourceRead::same).collect();
             zones.rebuild(
-                &mut journals,
+                &mut ledger,
                 &cfg,
                 &settings.tsig_keys,
                 Arc::new(settings.zone_signers.clone()),
+                &sources,
             )?;
             if let Some(state) = native.as_ref() {
                 state.authority.store(Arc::new(settings));
@@ -261,88 +234,107 @@ impl ZoneState {
         })
     }
 
-    /// Builds `cfg` over the zones served now and serves the result, with `signers` as the keys
-    /// `cfg` signs with. Zones signed again under a new serial are saved first, and zones that are
-    /// new or whose serial changed are queued for NOTIFY. Nothing changes when the build fails.
+    /// Builds `cfg`, with `signers` as the keys it signs with, over the zones served now.
     ///
-    /// `journals` stays locked from the read of the sources to the swap: a dynamic update arriving
-    /// after the read is not in the new store and would be lost by the swap.
-    pub(crate) fn rebuild(
+    /// The ledger stays locked from here until the build is served: what changed a zone meanwhile
+    /// is not in the build and would be lost. A caller that let go of it builds again unless the
+    /// [`Basis`] is still the same.
+    pub(crate) fn build(
         &self,
-        journals: &mut ZoneJournalMap,
+        ledger: &ZoneLedger,
         cfg: &Config,
         tsig_keys: &tsig::TsigKeys,
-        signers: Arc<Vec<(onetdns_proto::Name, signing::ZoneSigningCtx)>>,
-    ) -> Result<(), String> {
-        let (store, _) = build_zone_store(
+        signers: &[(onetdns_proto::Name, ZoneSigningCtx)],
+        sources: &[SourceRead],
+    ) -> Result<ZoneBuild, String> {
+        let store = self.store.load();
+        let given = sources
+            .iter()
+            .map(|source| (source.running().clone(), source.zones(ledger, &store)))
+            .collect();
+        build_zone_store(
             cfg,
             tsig_keys,
-            &signers,
-            Some(Served {
-                store: &self.store.load(),
+            signers,
+            Served {
+                store: &store,
                 signers: &self.signers.load(),
-            }),
+            },
+            given,
             &self.catalog_serials,
-        )?
-        .into_served()?;
+        )
+    }
+
+    /// Serves `saved`, with `signers` as the keys that signed it, and runs the sources it was built
+    /// from. Returns what [`moved_zones`] does.
+    pub(crate) fn install(
+        &self,
+        ledger: &mut ZoneLedger,
+        saved: SavedZones,
+        signers: Arc<Vec<(onetdns_proto::Name, ZoneSigningCtx)>>,
+    ) -> Vec<(onetdns_proto::Name, u32)> {
+        if let Some((origin, issued)) = saved.catalog {
+            self.catalog_serials.record(issued, &origin, &saved.store);
+        }
         self.signers.store(signers);
-        for (origin, serial) in replace_zone_store(&self.store, journals, Arc::new(store)) {
+        ledger.run(saved.sources);
+        replace_zone_store(&self.store, &mut ledger.journals, Arc::new(saved.store))
+    }
+
+    /// Builds `cfg` over the zones served now, saves the zone files that changes, serves the result
+    /// and queues NOTIFY. Nothing changes when it fails.
+    fn rebuild(
+        &self,
+        ledger: &mut ZoneLedger,
+        cfg: &Config,
+        tsig_keys: &tsig::TsigKeys,
+        signers: Arc<Vec<(onetdns_proto::Name, ZoneSigningCtx)>>,
+        sources: &[SourceRead],
+    ) -> Result<(), String> {
+        let saved = self
+            .build(ledger, cfg, tsig_keys, &signers, sources)?
+            .save()?;
+        for (origin, serial) in self.install(ledger, saved, signers) {
             self.notify.enqueue(&origin, serial);
         }
         Ok(())
     }
 
-    /// Serves `cfg` again after an apply served zones built from another config and then failed.
-    /// Secondaries may have taken those zones, so `cfg` is built over them: a zone signed again
-    /// moves past the serial they hold. When that build fails, `before` is served as it was.
-    pub(crate) fn revert(
-        &self,
-        journals: &mut ZoneJournalMap,
-        cfg: &Config,
-        signers: Arc<Vec<(onetdns_proto::Name, signing::ZoneSigningCtx)>>,
-        before: Arc<onetdns_authority::ZoneStore>,
-    ) -> Result<(), String> {
-        tsig::keys(cfg)
-            .and_then(|tsig_keys| self.rebuild(journals, cfg, &tsig_keys, signers.clone()))
-            .map_err(|error| {
-                self.signers.store(signers);
-                replace_zone_store(&self.store, journals, before);
-                format!("Could not build the DNS zones of the previous configuration again, so they went back to the serials served before the change: {error}")
-            })
-    }
-
     /// Returns the task that restarts zone exchange with other servers on a new config: secondary
-    /// refresh, which also follows catalogs, and upkeep of the catalog this server publishes. Each
-    /// restart first stops the running tasks, waiting for a transfer in progress. The new refresh
+    /// refresh, which also follows catalogs, and upkeep of the catalog this server publishes. The
+    /// start first stops the running tasks, waiting for a transfer in progress. The new refresh
     /// keeps the times of the zones the stopped one tracked, and stops serving the transferred zones
     /// the new config no longer keeps.
     pub(crate) fn transfer_restart(
         &self,
         jobs: Arc<JobGroup>,
         kick: Arc<native::NotifyKick>,
-    ) -> RestartHook {
+    ) -> StagedRestart {
         let zones = self.clone();
-        Arc::new(move |next: &Config| -> Result<(), String> {
-            let stop = jobs.restart();
-            let refresh = spawn_secondary_refresh(
-                next,
-                tsig::keys(next)?,
-                &zones,
-                kick.clone(),
-                stop.clone(),
-            )
-            .map_err(|error| format!("Could not start the secondary zone refresh task: {error}"))?;
-            if let Some(thread) = refresh {
-                jobs.keep("secondary-refresh", thread);
-            }
-            if let Some(origin) = served_catalog(next) {
-                let thread =
-                    spawn_catalog_publisher(zones.clone(), origin, stop).map_err(|error| {
+        Arc::new(move |next: &Config| -> Result<Start, String> {
+            let refresh = StagedRefresh::new(next, tsig::keys(next)?).map_err(|error| {
+                format!("Could not start the secondary zone refresh task: {error}")
+            })?;
+            let publisher = match served_catalog(next) {
+                Some(origin) => {
+                    let thread = ReadyThread::spawn("catalog-publish").map_err(|error| {
                         format!("Could not start the catalog publishing task: {error}")
                     })?;
-                jobs.keep("catalog-publish", thread);
-            }
-            Ok(())
+                    Some((origin, thread))
+                }
+                None => None,
+            };
+            let (zones, jobs, kick) = (zones.clone(), jobs.clone(), kick.clone());
+            Ok(Box::new(move || {
+                let stop = jobs.restart();
+                if let Some(thread) = refresh.start(&zones, kick, stop.clone()) {
+                    jobs.keep("secondary-refresh", thread);
+                }
+                if let Some((origin, thread)) = publisher {
+                    let thread = thread.start(move || keep_catalog_current(zones, origin, &stop));
+                    jobs.keep("catalog-publish", thread);
+                }
+            }))
         })
     }
 }
@@ -351,8 +343,33 @@ impl ZoneState {
 mod tests {
     use super::*;
     use crate::config::config_write_lock;
-    use crate::zones::testing::{serving, tiny_zone, tiny_zone_text};
+    use crate::zones::testing::{serving, started, tiny_zone, tiny_zone_text};
     use onetdns_core::test_scratch::ScratchDir;
+
+    #[test]
+    /// A config apply makes both restarts ready before the steps that may still fail.
+    fn a_restart_stops_the_running_jobs_only_when_it_starts() {
+        use std::sync::atomic::Ordering;
+
+        let zones = serving(Default::default(), CatalogSerials::beside(None));
+        let reload: StoreReload = Arc::new(|_: &ConfigWriteGuard<'_>| Ok(()));
+        let (transfers, rollover) = (Arc::<JobGroup>::default(), Arc::<JobGroup>::default());
+        let restarts = [
+            zones.transfer_restart(transfers.clone(), Arc::default()),
+            signing::rollover_restart(rollover.clone(), zones.store.clone(), reload),
+        ];
+        for (jobs, restart) in [transfers, rollover].into_iter().zip(restarts) {
+            let running = jobs.restart();
+            let start = restart(&Config::default()).unwrap();
+            assert!(
+                !running.load(Ordering::SeqCst),
+                "아직 실패할 수 있는 적용이 돌던 작업을 멈췄습니다"
+            );
+            start();
+            assert!(running.load(Ordering::SeqCst));
+            jobs.retire_all();
+        }
+    }
 
     #[test]
     fn serial_gt_rfc1982() {
@@ -462,15 +479,25 @@ mod tests {
                 .into(),
             ..Config::default()
         };
-        let serials = CatalogSerials::beside(None);
-        let (store, _) = build_zone_store(&cfg, &Default::default(), &[], None, &serials)
-            .and_then(ZoneBuild::into_served)
-            .unwrap();
+        let zones = started(&cfg);
+        assert_eq!(
+            zones.notify.queued(),
+            [("edited.test".to_string(), 1), ("kept.test".to_string(), 1)],
+            "시작할 때는 멈춘 사이의 변경을 놓치지 않게 모든 영역을 알려야 합니다"
+        );
         // What a catalog transfer gave: kept, and not announced again.
         let member =
             tiny_zone("member.test", 1).with_source_name(Arc::from("member of catalog.test"));
         assert!(secondary::is_transferred(&member));
-        let zones = serving(store.with_changes(&[], vec![member]), serials);
+        swap_zone(
+            &zones.store,
+            &mut zones.ledger.lock_recover().journals,
+            member,
+        );
+        let zones = ZoneState {
+            notify: NotifySender::queue_only(),
+            ..zones
+        };
         let reload = zones.reload_from_config(
             &Arc::new(onetdns_core::SnapshotCell::new(Arc::new(cfg))),
             &Arc::new(Mutex::new(None)),
@@ -560,112 +587,6 @@ mod tests {
     }
 
     #[test]
-    /// A failed apply served the zone signed with its new keys before it was undone, and a
-    /// secondary may have taken it. Going back to the serial before would leave that secondary
-    /// ahead, and the old keys under the served serial would give it signatures this server lacks.
-    fn reverting_signs_a_zone_again_past_the_serial_just_served() {
-        let dir = ScratchDir::new();
-        let file = dir.join("signed.test.zone");
-        std::fs::write(&file, tiny_zone_text("signed.test", 1)).unwrap();
-        let cfg = Config {
-            zones: vec![onetdns_config::ZoneConfig {
-                origin: "signed.test".to_string(),
-                file: Some(file.clone()),
-                dnssec_sign: true,
-                ..Default::default()
-            }],
-            ..Config::default()
-        };
-        let origin = onetdns_proto::Name::from_str("signed.test").unwrap();
-        let keys = |seed: u8| {
-            let signer = onetdns_dnssec::sign::ZoneSigner::generate(origin.clone(), [seed; 32]);
-            Arc::new(vec![(
-                origin.clone(),
-                signing::ZoneSigningCtx::nsec(signer),
-            )])
-        };
-        let (old_keys, new_keys) = (keys(1), keys(2));
-        let serials = CatalogSerials::beside(None);
-        let (store, _) = build_zone_store(&cfg, &Default::default(), &old_keys, None, &serials)
-            .and_then(ZoneBuild::into_served)
-            .unwrap();
-        let zones = serving(store, serials);
-        zones.signers.store(old_keys.clone());
-        let before = zones.store.load_full();
-        let mut journals = zones.journal.lock_recover();
-        zones
-            .rebuild(&mut journals, &cfg, &Default::default(), new_keys)
-            .unwrap();
-        let served = || zones.store.load().zone_exact(&origin).unwrap().clone();
-        assert_eq!(served().soa().serial, 3);
-
-        zones
-            .revert(&mut journals, &cfg, old_keys.clone(), before)
-            .unwrap();
-        assert_eq!(
-            served().soa().serial,
-            4,
-            "되돌린 영역이 방금 답한 serial 을 넘지 않았습니다"
-        );
-        assert_eq!(
-            served().records_of_type(onetdns_proto::RecordType(48)),
-            old_keys[0]
-                .1
-                .signer
-                .dnskey_records(onetdns_dnssec::sign::DNSKEY_TTL),
-            "이전 설정의 키로 서명하지 않았습니다"
-        );
-        let saved = std::fs::read_to_string(&file).unwrap();
-        assert_eq!(
-            onetdns_authority::parse_zone(&saved, "signed.test")
-                .unwrap()
-                .soa()
-                .serial,
-            4,
-            "되돌린 영역을 파일에 적지 않았습니다"
-        );
-        assert!(Arc::ptr_eq(zones.signers.load().as_arc(), &old_keys));
-        assert_eq!(zones.notify.queued(), [("signed.test".to_string(), 4)]);
-        drop(journals);
-    }
-
-    #[test]
-    /// Going back must leave a store to serve even when the previous config no longer builds.
-    fn reverting_serves_the_store_from_before_when_the_config_cannot_be_built() {
-        let dir = ScratchDir::new();
-        let zones = serving(
-            onetdns_authority::ZoneStore::from_iter([tiny_zone("kept.test", 2)]),
-            CatalogSerials::beside(None),
-        );
-        let before = Arc::new(onetdns_authority::ZoneStore::from_iter([tiny_zone(
-            "kept.test",
-            1,
-        )]));
-        let cfg = Config {
-            zones: vec![onetdns_config::ZoneConfig {
-                origin: "kept.test".to_string(),
-                file: Some(dir.join("onetdns-revert-missing.zone")),
-                ..Default::default()
-            }],
-            ..Config::default()
-        };
-        let reverted = zones.revert(
-            &mut zones.journal.lock_recover(),
-            &cfg,
-            Arc::new(Vec::new()),
-            before.clone(),
-        );
-        assert!(
-            reverted.is_err(),
-            "다시 구성하지 못한 것을 알리지 않았습니다"
-        );
-        assert!(
-            Arc::ptr_eq(zones.store.load().as_arc(), &before),
-            "적용 전의 저장소로 돌아가지 않았습니다"
-        );
-    }
-
-    #[test]
     /// The refresh restarts even on a config that transfers nothing, so what an old one transferred
     /// is not served on.
     fn a_transfer_restart_drops_what_the_new_config_does_not_transfer() {
@@ -678,10 +599,19 @@ mod tests {
         );
         let jobs = Arc::new(JobGroup::default());
         let restart = zones.transfer_restart(jobs.clone(), Arc::new(native::NotifyKick::default()));
-        restart(&Config::default()).unwrap();
+        let name = |origin: &str| onetdns_proto::Name::from_str(origin).unwrap();
+        let start = restart(&Config::default()).unwrap();
+        assert!(
+            zones
+                .store
+                .load()
+                .zone_exact(&name("member.test"))
+                .is_some(),
+            "아직 실패할 수 있는 적용이 전송받은 영역을 버렸습니다"
+        );
+        start();
         jobs.retire_all();
         let store = zones.store.load();
-        let name = |origin: &str| onetdns_proto::Name::from_str(origin).unwrap();
         assert!(
             store.zone_exact(&name("member.test")).is_none(),
             "설정에 없는 카탈로그의 구성원을 계속 내놓았습니다"
@@ -708,7 +638,7 @@ mod tests {
             catalog_serve: Some("catalog.test".to_string()),
             ..Config::default()
         })
-        .unwrap();
+        .unwrap()();
 
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while zones.store.load().zone_exact(&origin).unwrap().soa().serial == stale_serial {

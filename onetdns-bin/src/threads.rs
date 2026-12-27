@@ -4,11 +4,39 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{sync_channel, SyncSender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{JoinHandle, Thread};
 use std::time::Duration;
 
 use onetdns_core::{MutexExt, Uptime};
+
+/// A thread started ahead of its job, so that starting the job cannot fail. Dropped without a job,
+/// it ends.
+pub(crate) struct ReadyThread {
+    start: SyncSender<Box<dyn FnOnce() + Send>>,
+    thread: JoinHandle<()>,
+}
+
+impl ReadyThread {
+    pub(crate) fn spawn(name: &str) -> std::io::Result<Self> {
+        let (start, jobs) = sync_channel::<Box<dyn FnOnce() + Send>>(1);
+        let thread = std::thread::Builder::new()
+            .name(name.into())
+            .spawn(move || {
+                if let Ok(job) = jobs.recv() {
+                    job();
+                }
+            })?;
+        Ok(Self { start, thread })
+    }
+
+    pub(crate) fn start(self, job: impl FnOnce() + Send + 'static) -> JoinHandle<()> {
+        // The thread is waiting for this alone, so it is there to take it.
+        let _ = self.start.send(Box::new(job));
+        self.thread
+    }
+}
 
 /// Holds every thread a generation started, to stop them together.
 pub(crate) struct ServiceCleanup {
@@ -147,12 +175,6 @@ pub(crate) fn wait_for_any(signals: &[&AtomicBool]) {
 /// Returns early on shutdown.
 pub(crate) fn sleep_or_shutdown(secs: u64, shutdown: &AtomicBool) -> bool {
     sleep_or(Duration::from_secs(secs), &[shutdown])
-}
-
-/// Also watches this job's own stop signal, since removing a source from the config stops only
-/// its watcher. True when either is set; the loop should end.
-pub(crate) fn sleep_or_retire(secs: u64, shutdown: &AtomicBool, retire: &AtomicBool) -> bool {
-    sleep_or(Duration::from_secs(secs), &[shutdown, retire])
 }
 
 /// Sleeps `time` on the uptime clock, so time spent suspended counts. Returns true as soon as one
@@ -452,7 +474,7 @@ mod tests {
             let shutdown = shutdown.clone();
             let jobs = jobs.clone();
             time_to_stop(
-                move || sleep_or_retire(3600, &shutdown, &retire),
+                move || sleep_or(Duration::from_secs(3600), &[&shutdown, &retire]),
                 move |sleeper| {
                     jobs.keep("sleeper", sleeper);
                     jobs.retire_all();

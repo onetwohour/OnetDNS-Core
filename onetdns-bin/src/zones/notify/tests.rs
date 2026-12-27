@@ -35,7 +35,7 @@ fn notify_dispatcher_retries_until_a_matching_ack_arrives() {
     assert_eq!(first.header.opcode, 4);
     assert!(!first.header.response);
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while sender.queue.as_ref().unwrap().lock_recover().bell.is_none() {
+    while sender.queue.lock_recover().bell.is_none() {
         assert!(
             std::time::Instant::now() < deadline,
             "작업은 다음 일을 기다릴 때 자기를 깨울 Bell 주소를 남겨야 합니다"
@@ -368,7 +368,7 @@ fn notify_round_collects_arrived_acks_before_retransmitting() {
 fn notify_pending_work_is_coalesced_per_zone_and_target() {
     let queue = Arc::new(Mutex::new(NotifyQueue::default()));
     let sender = NotifySender {
-        queue: Some(queue.clone()),
+        queue: queue.clone(),
         targets: Arc::new(onetdns_core::SnapshotCell::new(Arc::new(vec![
             NotifyRuntimeTarget {
                 address: "127.0.0.1:5353".parse().unwrap(),
@@ -406,7 +406,7 @@ fn a_queued_job_rings_the_waiting_worker_once_and_no_target_rings_nothing() {
     }));
     let targets = Arc::new(onetdns_core::SnapshotCell::new(Arc::new(Vec::new())));
     let sender = NotifySender {
-        queue: Some(queue.clone()),
+        queue: queue.clone(),
         targets: targets.clone(),
     };
     let origin = onetdns_proto::Name::from_str("ring.test").unwrap();

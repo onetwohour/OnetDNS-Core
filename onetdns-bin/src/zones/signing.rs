@@ -13,8 +13,8 @@ use zeroize::Zeroizing;
 
 use super::{zone_records_without_closing_soa, StoreReload, ZoneState};
 use crate::atomic_file::{atomic_write_private, replace_file, FileBackup};
-use crate::config::{config_write_lock, RestartHook};
-use crate::threads::{sleep_or_shutdown, JobGroup};
+use crate::config::{config_write_lock, StagedRestart, Start};
+use crate::threads::{sleep_or_shutdown, JobGroup, ReadyThread};
 use crate::LOCAL_STATE_MAX_BYTES;
 
 pub(crate) fn zsk_path_for(zc: &onetdns_config::ZoneConfig) -> std::path::PathBuf {
@@ -46,62 +46,59 @@ fn key_algorithm(zc: &onetdns_config::ZoneConfig) -> Result<SignAlgorithm, Strin
     })
 }
 
-pub(crate) fn spawn_zsk_rollover(
-    zones: Vec<(onetdns_proto::Name, std::path::PathBuf, SignAlgorithm)>,
+/// A zone whose ZSK rolls, with the key file and the algorithm of its new keys.
+type RollingZone = (onetdns_proto::Name, std::path::PathBuf, SignAlgorithm);
+
+fn roll_zsks(
+    zones: &[RollingZone],
     interval: u64,
-    store: ZoneStoreHandle,
-    reload: StoreReload,
-    shutdown: Arc<std::sync::atomic::AtomicBool>,
-) -> std::io::Result<Option<std::thread::JoinHandle<()>>> {
-    if interval == 0 || zones.is_empty() {
-        return Ok(None);
-    }
+    store: &ZoneStoreHandle,
+    reload: &StoreReload,
+    stop: &std::sync::atomic::AtomicBool,
+) {
     let check = (interval / 100).clamp(1, 3600);
-    std::thread::Builder::new()
-        .name("zsk-rollover".into())
-        .spawn(move || loop {
-            if sleep_or_shutdown(check, &shutdown) {
-                break;
+    while !sleep_or_shutdown(check, stop) {
+        // The step runs under the config write lock, since a config apply rebuilding the zones
+        // reads these key files. A config apply that restarts this job holds the lock while it
+        // waits for the job, so the job gives up its wait once told to stop.
+        let Some(held) = config_write_lock().lock_unless(stop) else {
+            break;
+        };
+        if stop.load(std::sync::atomic::Ordering::SeqCst) {
+            break;
+        }
+        let now = onetdns_core::unix_now();
+        // A step the zones do not serve must not start the wait for the next one, so a reload that
+        // fails undoes the steps saved here and the next check takes them again.
+        let stepped: Vec<_> = zones
+            .iter()
+            .filter_map(|(origin, zsk, algorithm)| {
+                let (sp, state, key_backup) =
+                    take_roll_step(origin, zsk, *algorithm, interval, now, store)?;
+                Some((origin, zsk, sp, state, key_backup))
+            })
+            .collect();
+        if stepped.is_empty() {
+            continue;
+        }
+        let Err(error) = reload(&held) else {
+            onetdns_core::info!(
+                event = "dnssec.zsk_step_applied",
+                zones = stepped.len(),
+                "Advanced the ZSK rollover step and reloaded only the signing keys and DNS zones"
+            );
+            continue;
+        };
+        onetdns_core::error!(event = "dnssec.zsk_reload_failed", %error, "Could not serve the DNS zones with the new ZSK rollover step; undid the step to take it again at the next check");
+        for (origin, zsk, sp, state, key_backup) in stepped {
+            let undone = key_backup
+                .restore(zsk)
+                .and_then(|()| atomic_write_private(&sp, state.serialize().as_bytes()));
+            if let Err(e) = undone {
+                onetdns_core::error!(event = "dnssec.zsk_undo_failed", zone = %origin.to_ascii_lower(), error = %e, "Could not undo a ZSK rollover step the DNS zones do not serve");
             }
-            // The step runs under the config write lock, since a config apply rebuilding the zones
-            // reads these key files. A config apply that restarts this job holds the lock while it
-            // waits for the job, so the job gives up its wait once told to stop.
-            let Some(held) = config_write_lock().lock_unless(&shutdown) else {
-                break;
-            };
-            if shutdown.load(std::sync::atomic::Ordering::SeqCst) {
-                break;
-            }
-            let now = onetdns_core::unix_now();
-            // A step the zones do not serve must not start the wait for the next one, so a reload
-            // that fails undoes the steps saved here and the next check takes them again.
-            let stepped: Vec<_> = zones
-                .iter()
-                .filter_map(|(origin, zsk, algorithm)| {
-                    let (sp, state, key_backup) =
-                        take_roll_step(origin, zsk, *algorithm, interval, now, &store)?;
-                    Some((origin, zsk, sp, state, key_backup))
-                })
-                .collect();
-            if stepped.is_empty() {
-                continue;
-            }
-            match reload(&held) {
-                Ok(()) => onetdns_core::info!(event = "dnssec.zsk_step_applied", zones = stepped.len(), "Advanced the ZSK rollover step and reloaded only the signing keys and DNS zones"),
-                Err(error) => {
-                    onetdns_core::error!(event = "dnssec.zsk_reload_failed", %error, "Could not serve the DNS zones with the new ZSK rollover step; undid the step to take it again at the next check");
-                    for (origin, zsk, sp, state, key_backup) in stepped {
-                        let undone = key_backup
-                            .restore(zsk)
-                            .and_then(|()| atomic_write_private(&sp, state.serialize().as_bytes()));
-                        if let Err(e) = undone {
-                            onetdns_core::error!(event = "dnssec.zsk_undo_failed", zone = %origin.to_ascii_lower(), error = %e, "Could not undo a ZSK rollover step the DNS zones do not serve");
-                        }
-                    }
-                }
-            }
-        })
-        .map(Some)
+        }
+    }
 }
 
 /// Saves the zone's next rollover step to its key and state files if one is due, and returns what
@@ -176,19 +173,13 @@ fn take_roll_step(
     Some((sp, state, key_backup))
 }
 
-/// Only split-key signed zones roll. A changed zone list or period stops and joins the old job, then
-/// starts a new one.
+/// Only split-key signed zones roll. The start stops and joins the running job first.
 pub(crate) fn rollover_restart(
     jobs: Arc<JobGroup>,
     store: ZoneStoreHandle,
     reload: StoreReload,
-) -> RestartHook {
-    Arc::new(move |next: &Config| -> Result<(), String> {
-        // A config apply calls this holding the config write lock, which the job may be waiting
-        // for; told to stop and woken, it gives that wait up, so it can be joined.
-        jobs.replace_all(None);
-        config_write_lock().wake();
-        let stop = jobs.restart();
+) -> StagedRestart {
+    Arc::new(move |next: &Config| -> Result<Start, String> {
         let zones = next
             .zones
             .iter()
@@ -198,19 +189,24 @@ pub(crate) fn rollover_restart(
                     .map_err(|_| format!("Invalid DNS zone name: {}", zone.origin))?;
                 Ok((origin, zsk_path_for(zone), key_algorithm(zone)?))
             })
-            .collect::<Result<Vec<_>, String>>()?;
-        let thread = spawn_zsk_rollover(
-            zones,
-            next.dnssec_roll_interval_secs,
-            store.clone(),
-            reload.clone(),
-            stop,
-        )
-        .map_err(|error| format!("Could not start the DNSSEC ZSK rollover thread: {error}"))?;
-        if let Some(thread) = thread {
-            jobs.keep("zsk-rollover", thread);
-        }
-        Ok(())
+            .collect::<Result<Vec<RollingZone>, String>>()?;
+        let interval = next.dnssec_roll_interval_secs;
+        let thread = (interval > 0 && !zones.is_empty())
+            .then(|| ReadyThread::spawn("zsk-rollover"))
+            .transpose()
+            .map_err(|error| format!("Could not start the DNSSEC ZSK rollover thread: {error}"))?;
+        let (jobs, store, reload) = (jobs.clone(), store.clone(), reload.clone());
+        Ok(Box::new(move || {
+            // A config apply starts this holding the config write lock, which the running job may
+            // be waiting for; told to stop and woken, it gives that wait up, so it can be joined.
+            jobs.replace_all(None);
+            config_write_lock().wake();
+            let stop = jobs.restart();
+            if let Some(thread) = thread {
+                let roll = move || roll_zsks(&zones, interval, &store, &reload, &stop);
+                jobs.keep("zsk-rollover", thread.start(roll));
+            }
+        }))
     })
 }
 
@@ -241,7 +237,7 @@ fn resign_zones(zones: &ZoneState) {
         // The zone and its keys are read under one lock. Read before it, the old content signed
         // again would overwrite a dynamic update, and old keys could sign a zone a config apply
         // replaced.
-        let mut journals = zones.journal.lock_recover();
+        let mut ledger = zones.ledger.lock_recover();
         let store = zones.store.load();
         let Some(zone) = store.zone_exact(&origin) else {
             continue;
@@ -253,8 +249,8 @@ fn resign_zones(zones: &ZoneState) {
         if ctx.sign_reusing(&records, &records).new_signatures == 0 {
             continue;
         }
-        let resigned = zones.apply(&mut journals, zone, "dnssec resign");
-        drop(journals);
+        let resigned = zones.apply(&mut ledger.journals, zone, "dnssec resign");
+        drop(ledger);
         if let Err(error) = resigned {
             onetdns_core::error!(event = "dnssec.resign_failed", zone = %origin.to_ascii_lower(), %error, "DNSSEC re-signing failed; keeping the existing signatures");
         } else {
@@ -681,17 +677,14 @@ mod tests {
             })
         };
         let shutdown = Arc::new(AtomicBool::new(false));
-        let thread = spawn_zsk_rollover(
-            vec![(origin, zsk.clone(), SignAlgorithm::default())],
-            100,
-            Arc::new(onetdns_core::SnapshotCell::new(Arc::new(
+        let thread = {
+            let zones = [(origin, zsk.clone(), SignAlgorithm::default())];
+            let store: ZoneStoreHandle = Arc::new(onetdns_core::SnapshotCell::from_pointee(
                 onetdns_authority::ZoneStore::default(),
-            ))),
-            reload,
-            shutdown.clone(),
-        )
-        .unwrap()
-        .unwrap();
+            ));
+            let shutdown = shutdown.clone();
+            std::thread::spawn(move || roll_zsks(&zones, 100, &store, &reload, &shutdown))
+        };
         let wait = std::time::Duration::from_secs(30);
         let failed = reloads.recv_timeout(wait).unwrap();
         let served = reloads
@@ -755,14 +748,14 @@ mod tests {
             ))),
             reload,
         );
-        restart(&cfg).unwrap();
+        restart(&cfg).unwrap()();
 
         let held = config_write_lock().lock();
         // The job checks after a second, then waits for the lock.
         std::thread::sleep(Duration::from_millis(1500));
         let applying = {
             let (restart, cfg) = (restart.clone(), cfg.clone());
-            std::thread::spawn(move || restart(&cfg))
+            std::thread::spawn(move || restart(&cfg).map(|start| start()))
         };
         let deadline = Instant::now() + Duration::from_secs(5);
         while !applying.is_finished() && Instant::now() < deadline {

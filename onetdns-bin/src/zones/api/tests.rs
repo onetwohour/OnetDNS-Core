@@ -10,8 +10,8 @@ use onetdns_dnssec::sign::ZoneSigner;
 use onetdns_proto::DnsClass;
 
 use crate::zones::signing::ZoneSigningCtx;
-use crate::zones::testing::{serving, tiny_zone, tiny_zone_text};
-use crate::zones::{build_zone_store, CatalogSerials, ZoneBuild};
+use crate::zones::testing::{serving, started, tiny_zone, tiny_zone_text};
+use crate::zones::CatalogSerials;
 
 fn served_from(zones: impl IntoIterator<Item = Zone>) -> ZoneState {
     serving(ZoneStore::from_iter(zones), CatalogSerials::beside(None))
@@ -200,16 +200,7 @@ fn a_directory_zone_is_saved_to_the_file_it_was_read_from() {
         zones_dir: Some(dir.to_path_buf()),
         ..Config::default()
     };
-    let (store, _) = build_zone_store(
-        &cfg,
-        &Default::default(),
-        &[],
-        None,
-        &CatalogSerials::beside(None),
-    )
-    .and_then(ZoneBuild::into_served)
-    .unwrap();
-    let zones = serving(store, CatalogSerials::beside(None));
+    let zones = started(&cfg);
     let cfg = SnapshotCell::from_pointee(cfg);
 
     let added = zones

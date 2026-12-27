@@ -115,14 +115,14 @@ pub(super) fn is_published(zone: &onetdns_authority::Zone) -> bool {
     zone.source_name() == Some(PUBLISHER)
 }
 
-/// The catalog this server publishes at `origin`, listing every other zone in `store`. None when it
-/// cannot be built.
-pub(super) fn catalog_zone(
+/// The catalog this server publishes at `origin`, listing every other zone in `store`, with the
+/// serial it is built under, to be recorded once it is served. None when it cannot be built.
+pub(super) fn build_catalog(
     store: &onetdns_authority::ZoneStore,
     origin: &Name,
     serials: &CatalogSerials,
     now: u64,
-) -> Option<onetdns_authority::Zone> {
+) -> Option<(onetdns_authority::Zone, Issued)> {
     let mut members: Vec<Name> = store
         .zones()
         .map(|zone| zone.origin().to_ascii_lower_name().into_owned())
@@ -131,12 +131,12 @@ pub(super) fn catalog_zone(
     // The digest follows the order, and the store keeps no order.
     members.sort();
     let built = catalog_records(origin, &members).and_then(|mut records| {
-        let serial = serials.issue(catalog_digest(&records), now);
-        records[0] = catalog_soa(origin, serial);
-        onetdns_authority::Zone::from_records(records)
+        let issued = serials.next(catalog_digest(&records), now);
+        records[0] = catalog_soa(origin, issued.serial);
+        Ok((onetdns_authority::Zone::from_records(records)?, issued))
     });
     match built {
-        Ok(zone) => Some(zone.with_source_name(Arc::from(PUBLISHER))),
+        Ok((zone, issued)) => Some((zone.with_source_name(Arc::from(PUBLISHER)), issued)),
         Err(error) => {
             onetdns_core::error!(event = "authority.catalog_build_failed", catalog = %origin.to_ascii_lower(), %error, "Could not build the catalog DNS zone");
             None
@@ -144,13 +144,17 @@ pub(super) fn catalog_zone(
     }
 }
 
-/// `catalog` was built from `from`, which may hold the catalog it replaces.
-pub(super) fn log_published(
-    from: &onetdns_authority::ZoneStore,
-    catalog: &onetdns_authority::Zone,
-) {
-    let members = from.len() - usize::from(from.zone_exact(catalog.origin()).is_some());
-    onetdns_core::info!(event = "authority.catalog_published", catalog = %catalog.origin().to_ascii_lower(), members, serial = catalog.soa().serial, "Published catalog DNS zone");
+/// The catalog at `origin` as it is served beside the other zones of `store`.
+#[cfg(test)]
+pub(super) fn catalog_zone(
+    store: &onetdns_authority::ZoneStore,
+    origin: &Name,
+    serials: &CatalogSerials,
+    now: u64,
+) -> Option<onetdns_authority::Zone> {
+    let (zone, issued) = build_catalog(store, origin, serials, now)?;
+    serials.record(issued, origin, store);
+    Some(zone)
 }
 
 /// Catalog serials follow Unix seconds, so republishing at most once a second keeps them on the
@@ -160,23 +164,15 @@ const PUBLISH_CHECK_SECS: u64 = 1;
 /// Keeps the published catalog listing the zones the store holds while it serves: source watchers,
 /// secondary transfers and catalogs this server follows add and remove zones without rebuilding the
 /// store from the config.
-pub(super) fn spawn_catalog_publisher(
-    zones: ZoneState,
-    origin: Name,
-    stop: Arc<AtomicBool>,
-) -> std::io::Result<std::thread::JoinHandle<()>> {
-    std::thread::Builder::new()
-        .name("catalog-publish".into())
-        .spawn(move || {
-            let mut publisher = CatalogPublisher {
-                zones,
-                origin,
-                seen: None,
-            };
-            while !sleep_or_shutdown(PUBLISH_CHECK_SECS, &stop) {
-                publisher.check();
-            }
-        })
+pub(super) fn keep_catalog_current(zones: ZoneState, origin: Name, stop: &AtomicBool) {
+    let mut publisher = CatalogPublisher {
+        zones,
+        origin,
+        seen: None,
+    };
+    while !sleep_or_shutdown(PUBLISH_CHECK_SECS, stop) {
+        publisher.check();
+    }
 }
 
 struct CatalogPublisher {
@@ -206,16 +202,15 @@ impl CatalogPublisher {
             return;
         };
         let serials = &self.zones.catalog_serials;
-        let Some(catalog) = catalog_zone(store, &self.origin, serials, onetdns_core::unix_now())
-        else {
+        let now = onetdns_core::unix_now();
+        let Some((catalog, issued)) = build_catalog(store, &self.origin, serials, now) else {
             return;
         };
-        let serial = catalog.soa().serial;
-        if serial == held.soa().serial {
+        if issued.serial == held.soa().serial {
             return;
         }
         let records = zone_records_without_closing_soa(held);
-        let mut journals = self.zones.journal.lock_recover();
+        let mut ledger = self.zones.ledger.lock_recover();
         let served = self.zones.store.load();
         if !served
             .zone_exact(&self.origin)
@@ -223,13 +218,14 @@ impl CatalogPublisher {
         {
             return;
         }
-        log_published(store, &catalog);
+        serials.record(issued, &self.origin, store);
         let replaced = Replaced {
             zone: held,
             records: &records,
         };
-        swap_zone_journaled(&self.zones.store, &mut journals, catalog, Some(replaced));
-        self.zones.notify.enqueue(&self.origin, serial);
+        let journals = &mut ledger.journals;
+        swap_zone_journaled(&self.zones.store, journals, catalog, Some(replaced));
+        self.zones.notify.enqueue(&self.origin, issued.serial);
     }
 }
 
@@ -252,8 +248,8 @@ pub(crate) struct CatalogSerials {
 }
 
 /// A serial and the digest of the content it was issued for.
-#[derive(Clone, Copy)]
-struct Issued {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct Issued {
     serial: u32,
     digest: [u8; 32],
 }
@@ -274,21 +270,38 @@ impl CatalogSerials {
         }
     }
 
-    fn issue(&self, digest: [u8; 32], now: u64) -> u32 {
-        let mut last = self.last.lock_recover();
-        let serial = match *last {
-            Some(issued) if issued.digest == digest => return issued.serial,
-            Some(issued) => next_serial(issued.serial, now),
+    /// What content with `digest` is published under. Nothing is issued until it is recorded, so a
+    /// catalog that is built and not served leaves no trace.
+    fn next(&self, digest: [u8; 32], now: u64) -> Issued {
+        let serial = match *self.last.lock_recover() {
+            Some(last) if last.digest == digest => last.serial,
+            Some(last) => next_serial(last.serial, now),
             None => clock_serial(now),
         };
+        Issued { serial, digest }
+    }
+
+    /// `issued` is the serial of the catalog at `origin` that is about to be served beside the
+    /// other zones of `store`.
+    pub(super) fn record(
+        &self,
+        issued: Issued,
+        origin: &Name,
+        store: &onetdns_authority::ZoneStore,
+    ) {
+        let mut last = self.last.lock_recover();
+        if *last == Some(issued) {
+            return;
+        }
         if let Some(path) = &self.path {
-            let text = format!("{serial} {}\n", to_hex(&digest));
+            let text = format!("{} {}\n", issued.serial, to_hex(&issued.digest));
             if let Err(error) = onetdns_core::fs::atomic_write(path, text.as_bytes()) {
                 onetdns_core::warn!(event = "authority.catalog_serial_save_failed", path = %path.display(), %error, "Could not save the catalog serial; a restart may issue a lower one");
             }
         }
-        *last = Some(Issued { serial, digest });
-        serial
+        *last = Some(issued);
+        let members = store.len() - usize::from(store.zone_exact(origin).is_some());
+        onetdns_core::info!(event = "authority.catalog_published", catalog = %origin.to_ascii_lower(), members, serial = issued.serial, "Published catalog DNS zone");
     }
 }
 
@@ -514,6 +527,33 @@ mod tests {
     }
 
     #[test]
+    /// A config apply builds the catalog of the new config and may then fail. A serial spent on it
+    /// would have consumers transfer the old catalog again once it is built next.
+    fn a_catalog_that_is_not_served_takes_no_serial() {
+        const T: u64 = 1_700_000_000;
+        let dir = ScratchDir::new();
+        let serials = CatalogSerials::beside(Some(&dir.join("OnetDNS.toml")));
+        let state = || std::fs::read_to_string(dir.join("OnetDNS.toml.catalog.state")).unwrap();
+        let store = onetdns_authority::ZoneStore::from_iter([tiny_zone("a.test", 1)]);
+        assert_eq!(published_serial(&store, &serials, T), T as u32);
+        let saved = state();
+
+        let next = store.with_changes(&[], vec![tiny_zone("b.test", 1)]);
+        let (built, _) = build_catalog(&next, &n("catalog.test"), &serials, T + 500).unwrap();
+        assert_eq!(built.soa().serial, T as u32 + 500);
+        assert_eq!(
+            state(),
+            saved,
+            "제공하지 않은 카탈로그의 serial 을 저장했습니다"
+        );
+        assert_eq!(
+            published_serial(&store, &serials, T + 900),
+            T as u32,
+            "제공하지 않은 카탈로그가 serial 을 썼습니다"
+        );
+    }
+
+    #[test]
     fn a_restart_continues_from_the_saved_catalog_serial() {
         let scratch = ScratchDir::new();
         const T: u64 = 1_700_000_000;
@@ -593,8 +633,9 @@ mod tests {
         let store = zones.store.load();
         let catalog = store.zone_exact(&n("catalog.test")).unwrap();
         let ixfr = zones
-            .journal
+            .ledger
             .lock_recover()
+            .journals
             .get(&n("catalog.test").canonical_key())
             .and_then(|journal| journal.ixfr_records(stale_serial, &catalog.axfr_records()[0]));
         let node = format!("{}.zones.catalog.test", catalog_member_id(&n("b.test")));
@@ -605,7 +646,8 @@ mod tests {
 
         crate::zones::remove_zones(
             &zones.store,
-            &mut zones.journal.lock_recover(),
+            &mut zones.ledger.lock_recover(),
+            &zones.notify,
             &[n("b.test")],
         );
         publisher.check();
@@ -658,7 +700,14 @@ mod tests {
             1_700_000_100,
         )
         .unwrap();
-        crate::zones::swap_zone(&zones.store, &mut zones.journal.lock_recover(), rebuilt);
+        let swap = |zone| {
+            crate::zones::swap_zone(
+                &zones.store,
+                &mut zones.ledger.lock_recover().journals,
+                zone,
+            )
+        };
+        swap(rebuilt);
         let after_rebuild = zones.store.load();
 
         publisher(&zones).republish(&started_from);
@@ -695,7 +744,11 @@ mod tests {
             "구성원이 그대로인데 카탈로그를 다시 게시했습니다"
         );
 
-        crate::zones::swap_zone(&zones.store, &mut zones.journal.lock_recover(), stale);
+        crate::zones::swap_zone(
+            &zones.store,
+            &mut zones.ledger.lock_recover().journals,
+            stale,
+        );
         publisher.check();
         assert_eq!(
             served(&zones).1,

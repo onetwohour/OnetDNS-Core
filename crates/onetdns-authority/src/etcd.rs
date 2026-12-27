@@ -94,10 +94,6 @@ impl EtcdZoneSource {
 
     /// Plain http reaches only this machine and never carries credentials: etcd takes the password
     /// itself, and zone data could be read or replaced on the way.
-    pub fn check(&self) -> Result<(), String> {
-        self.checked_endpoint().map(drop)
-    }
-
     fn checked_endpoint(&self) -> Result<EndpointParts, String> {
         let parts = endpoint_parts(&self.endpoint)?;
         if parts.https {
@@ -275,6 +271,10 @@ impl EtcdZoneSource {
 }
 
 impl ZoneSource for EtcdZoneSource {
+    fn check(&self) -> Result<(), String> {
+        self.checked_endpoint().map(drop)
+    }
+
     fn poll(&mut self) -> Result<Option<ZoneStore>, String> {
         let changes = self.read_changes();
         if changes.is_err() {

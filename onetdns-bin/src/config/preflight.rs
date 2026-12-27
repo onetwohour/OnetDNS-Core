@@ -10,7 +10,7 @@ use crate::resolver::recursion::load_configured_trust_anchors;
 use crate::resolver::upstream::ensure_resolution_sources_not_self;
 use crate::tls_material;
 use crate::tls_material::load_client_ca;
-use crate::zones::zone_source_specs;
+use crate::zones::check_sources;
 
 /// Catches configs that parse but would fail at startup: anchor files, policy modules, zone
 /// source addresses, shared cache addresses and blocked service names must be read or resolved
@@ -22,14 +22,7 @@ pub(crate) fn runtime_preflight(cfg: &Config) -> Result<(), String> {
         load_configured_trust_anchors(path).map_err(|error| error.to_string())?;
     }
     build_policy_engine(cfg)?;
-    for spec in zone_source_specs(cfg) {
-        if spec.source.is_none() {
-            return Err(format!(
-                "DNS zone source '{}' has an invalid address",
-                spec.name
-            ));
-        }
-    }
+    check_sources(cfg)?;
     if let Some(host) = &cfg.cachedb_redis_host {
         cachedb_redis_addr(host, cfg.cachedb_redis_port, &cfg.bootstrap)?;
         if let Some(ca) = cfg.cachedb_redis_tls_ca.as_deref() {
@@ -37,28 +30,6 @@ pub(crate) fn runtime_preflight(cfg: &Config) -> Result<(), String> {
         }
     }
     edge_service_preflight(cfg)?;
-    if let Some(url) = &cfg.zones_postgres {
-        onetdns_authority::PostgresZoneSource::from_url(url, &cfg.zones_sql_table)
-            .ok_or("Could not parse the zones_postgres connection string")?
-            .check()
-            .map_err(|error| format!("zones_postgres: {error}"))?;
-    }
-    if let Some(url) = &cfg.zones_mysql {
-        onetdns_authority::MysqlZoneSource::from_url(url, &cfg.zones_sql_table)
-            .ok_or("Could not parse the zones_mysql connection string")?
-            .check()
-            .map_err(|error| format!("zones_mysql: {error}"))?;
-    }
-    if let Some(endpoint) = &cfg.zones_etcd {
-        let mut source =
-            onetdns_authority::EtcdZoneSource::new(endpoint.clone(), cfg.zones_etcd_prefix.clone());
-        if let (Some(user), Some(password)) = (&cfg.zones_etcd_user, &cfg.zones_etcd_password) {
-            source = source.with_auth(user.clone(), password.clone());
-        }
-        source
-            .check()
-            .map_err(|error| format!("zones_etcd: {error}"))?;
-    }
     if let Some(path) = &cfg.tls_client_ca {
         load_client_ca(path)?;
     }

@@ -12,7 +12,7 @@ mod testing;
 mod xfr;
 
 pub(crate) use cache::load_secondary_cache;
-pub(crate) use refresh::{spawn_secondary_refresh, ParkedRefresh};
+pub(crate) use refresh::{ParkedRefresh, StagedRefresh};
 
 use std::sync::Arc;
 
@@ -24,8 +24,13 @@ const MEMBER_SOURCE: &str = "member of ";
 /// Whether a refresh task transferred `zone`. Such a zone is the task's, not the config's: a store
 /// rebuild carries it over as it is, and the task that starts next keeps it or stops serving it.
 pub(crate) fn is_transferred(zone: &onetdns_authority::Zone) -> bool {
+    zone.source_name() == Some(SECONDARY_SOURCE) || is_member(zone)
+}
+
+/// Whether `zone` is served because a catalog this server follows lists it.
+pub(crate) fn is_member(zone: &onetdns_authority::Zone) -> bool {
     zone.source_name()
-        .is_some_and(|source| source == SECONDARY_SOURCE || source.starts_with(MEMBER_SOURCE))
+        .is_some_and(|source| source.starts_with(MEMBER_SOURCE))
 }
 
 /// How long an SOA query may go unanswered before its check fails: from RFC 6298's initial timeout,

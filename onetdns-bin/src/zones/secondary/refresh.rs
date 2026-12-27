@@ -29,11 +29,11 @@ use super::{
     XferRole, SOA_TIMEOUT,
 };
 use crate::native;
-use crate::threads::SHUTDOWN_POLL;
+use crate::threads::{ReadyThread, SHUTDOWN_POLL};
 use crate::zones::notify::NotifySender;
 use crate::zones::tsig::TsigKeys;
 use crate::zones::{
-    catalog_members, remove_zones, serial_gt, swap_zone, zonemd_ok, ZoneJournals, ZoneState,
+    catalog_members, remove_zones, serial_gt, swap_zone, zonemd_ok, SharedLedger, ZoneState,
     ZonemdPolicy,
 };
 use schedule::{Checked, Schedule};
@@ -269,7 +269,7 @@ fn adopt(
 /// without threads, so a slow or stalled peer cannot hold a worker.
 struct Refresh {
     store: Arc<SnapshotCell<ZoneStore>>,
-    journal: ZoneJournals,
+    ledger: SharedLedger,
     notify: NotifySender,
     zonemd: ZonemdPolicy,
     tsig_keys: Arc<TsigKeys>,
@@ -289,17 +289,61 @@ struct Refresh {
     wait_failures: u64,
 }
 
-impl Refresh {
-    /// Takes over from the task that last stopped on `zones`, and stops serving the transferred
-    /// zones that `entries` no longer keep.
-    fn new(
+/// A refresh task with everything made that can fail, so that it can take the place of the running
+/// one once a config change is certain.
+pub(crate) struct StagedRefresh {
+    entries: Vec<XferEntry>,
+    zonemd: ZonemdPolicy,
+    tsig_keys: TsigKeys,
+    timeout: Duration,
+    prober: SecondarySoaProber,
+    bell: Bell,
+    thread: ReadyThread,
+}
+
+impl StagedRefresh {
+    /// For the secondary zones of `cfg` and the catalogs it follows.
+    pub(crate) fn new(cfg: &Config, tsig_keys: TsigKeys) -> std::io::Result<Self> {
+        Self::for_entries(
+            configured_entries(cfg),
+            ZonemdPolicy::of(cfg),
+            tsig_keys,
+            SOA_TIMEOUT,
+        )
+    }
+
+    fn for_entries(
         entries: Vec<XferEntry>,
         zonemd: ZonemdPolicy,
         tsig_keys: TsigKeys,
-        zones: &ZoneState,
         timeout: Duration,
-    ) -> std::io::Result<Refresh> {
-        let prober = SecondarySoaProber::new(&entries, timeout)?;
+    ) -> std::io::Result<Self> {
+        Ok(Self {
+            prober: SecondarySoaProber::new(&entries, timeout)?,
+            bell: Bell::new()?,
+            thread: ReadyThread::spawn("secondary-refresh")?,
+            entries,
+            zonemd,
+            tsig_keys,
+            timeout,
+        })
+    }
+
+    /// Starts after [`Self::take_over`]. None when nothing is left to refresh.
+    pub(crate) fn start(
+        self,
+        zones: &ZoneState,
+        kick: Arc<native::NotifyKick>,
+        stop: Arc<AtomicBool>,
+    ) -> Option<std::thread::JoinHandle<()>> {
+        let (refresh, thread) = self.take_over(zones);
+        (refresh.schedule.len() > 0).then(|| thread.start(move || refresh.run(&kick, &stop)))
+    }
+
+    /// Takes over from the task that last stopped on `zones`, and stops serving the transferred
+    /// zones that the entries no longer keep.
+    fn take_over(self, zones: &ZoneState) -> (Refresh, ReadyThread) {
+        let zonemd = self.zonemd;
         let last = zones.parked_refresh.0.lock_recover().take();
         // Zones that passed another policy are checked again under this one.
         let recheck = last
@@ -311,11 +355,12 @@ impl Refresh {
             .map_or_else(Clocks::now, |(.., clocks)| *clocks);
         let last = last.map(|(schedule, ..)| schedule).unwrap_or_default();
         let schedule = {
-            let mut journals = zones.journal.lock_recover();
-            let (schedule, dropped, moved) = adopt(entries, &zones.store.load(), &last, recheck);
+            let mut ledger = zones.ledger.lock_recover();
+            let (schedule, dropped, moved) =
+                adopt(self.entries, &zones.store.load(), &last, recheck);
             if let Some(first) = dropped.first() {
                 onetdns_core::info!(event = "authority.transferred_zones_dropped", origin = %first.to_ascii_lower(), count = dropped.len(), "Stopped serving transferred DNS zones the configuration no longer keeps");
-                remove_zones(&zones.store, &mut journals, &dropped);
+                remove_zones(&zones.store, &mut ledger, &zones.notify, &dropped);
             }
             if !moved.is_empty() {
                 zones
@@ -324,26 +369,42 @@ impl Refresh {
             }
             schedule
         };
-        Ok(Refresh {
+        let refresh = Refresh {
             store: zones.store.clone(),
-            journal: zones.journal.clone(),
+            ledger: zones.ledger.clone(),
             notify: zones.notify.clone(),
             zonemd,
-            tsig_keys: Arc::new(tsig_keys),
-            timeout,
+            tsig_keys: Arc::new(self.tsig_keys),
+            timeout: self.timeout,
             schedule,
             state_clocks,
-            prober,
+            prober: self.prober,
             admission: SecondaryXfrAdmission::default(),
             prepared: VecDeque::new(),
             active: Vec::new(),
             parked: zones.parked_refresh.clone(),
-            bell: Bell::new()?,
+            bell: self.bell,
             waiting: PollSet::default(),
             wait_failures: 0,
-        })
+        };
+        (refresh, self.thread)
     }
+}
 
+/// The secondary zones of `cfg` and the catalogs it follows.
+fn configured_entries(cfg: &Config) -> Vec<XferEntry> {
+    let zones = cfg
+        .secondary
+        .iter()
+        .filter_map(|secondary| XferEntry::from_cfg(secondary, XferRole::Zone));
+    let catalogs = cfg
+        .catalog
+        .iter()
+        .filter_map(|catalog| XferEntry::from_cfg(catalog, XferRole::Catalog));
+    zones.chain(catalogs).collect()
+}
+
+impl Refresh {
     fn run(mut self, kick: &native::NotifyKick, shutdown: &AtomicBool) {
         onetdns_core::info!(
             event = "authority.secondary_refresh_started",
@@ -443,17 +504,17 @@ impl Refresh {
         onetdns_core::warn!(event = "authority.secondary_expired", origin = %first.name.to_ascii_lower(), count = expired.len(), "Secondary zones expired without a successful refresh; no longer answering for them");
     }
 
-    /// Stops serving the zones `entries` hold. The check and the removal share the journal lock
-    /// every store change takes, so a zone another source put at one of their names stays.
+    /// Stops serving the zones `entries` hold. The check and the removal share the lock every store
+    /// change takes, so a zone another source put at one of their names stays.
     fn drop_held(&self, entries: &[Arc<XferEntry>]) {
-        let mut journals = self.journal.lock_recover();
+        let mut ledger = self.ledger.lock_recover();
         let store = self.store.load();
         let names: Vec<Name> = entries
             .iter()
             .filter(|entry| held(&store, entry).is_some())
             .map(|entry| entry.name.clone())
             .collect();
-        remove_zones(&self.store, &mut journals, &names);
+        remove_zones(&self.store, &mut ledger, &self.notify, &names);
     }
 
     /// A newer serial queues a transfer; any other answer is done. The serial held is read again,
@@ -735,21 +796,21 @@ impl Refresh {
         {
             // Under the lock every store change takes, so a zone another source put at the name
             // since the check began keeps both the name and the cache file from this transfer.
-            let mut journals = self.journal.lock_recover();
+            let mut ledger = self.ledger.lock_recover();
             if served_elsewhere(&self.store.load(), entry) {
-                drop(journals);
+                drop(ledger);
                 onetdns_core::warn!(event = "authority.secondary_served_elsewhere", origin = %entry.name.to_ascii_lower(), serial, "Another source serves this secondary zone's name, so the transfer is not applied; checking again next refresh");
                 return false;
             }
             if let Some(path) = &entry.file {
                 if let Err(error) = save_secondary_cache(path, &zone) {
-                    drop(journals);
+                    drop(ledger);
                     onetdns_core::warn!(event = "authority.secondary_cache_save_failed", origin = %entry.name.to_ascii_lower(), path = %path.display(), %error, "Could not save the secondary zone cache; not applying the new data");
                     return false;
                 }
             }
-            journals.remove(&origin.canonical_key());
-            swap_zone(&self.store, &mut journals, zone);
+            ledger.journals.remove(&origin.canonical_key());
+            swap_zone(&self.store, &mut ledger.journals, zone);
         }
         match kind {
             SecondaryXferKind::Axfr => {
@@ -829,46 +890,6 @@ impl Refresh {
             tracked.catalog_soa = Some(soa);
         }
     }
-}
-
-/// Starts refreshing what `cfg` transfers, after it stops serving the transferred zones `cfg` no
-/// longer keeps. None when nothing is left to refresh.
-pub(crate) fn spawn_secondary_refresh(
-    cfg: &Config,
-    tsig_keys: TsigKeys,
-    zones: &ZoneState,
-    kick: Arc<native::NotifyKick>,
-    shutdown: Arc<AtomicBool>,
-) -> std::io::Result<Option<std::thread::JoinHandle<()>>> {
-    spawn_secondary_refresh_with_timeout(cfg, tsig_keys, zones, kick, shutdown, SOA_TIMEOUT)
-}
-
-fn spawn_secondary_refresh_with_timeout(
-    cfg: &Config,
-    tsig_keys: TsigKeys,
-    zones: &ZoneState,
-    kick: Arc<native::NotifyKick>,
-    shutdown: Arc<AtomicBool>,
-    timeout: Duration,
-) -> std::io::Result<Option<std::thread::JoinHandle<()>>> {
-    let entries = cfg
-        .secondary
-        .iter()
-        .filter_map(|secondary| XferEntry::from_cfg(secondary, XferRole::Zone))
-        .chain(
-            cfg.catalog
-                .iter()
-                .filter_map(|catalog| XferEntry::from_cfg(catalog, XferRole::Catalog)),
-        )
-        .collect();
-    let refresh = Refresh::new(entries, ZonemdPolicy::of(cfg), tsig_keys, zones, timeout)?;
-    if refresh.schedule.len() == 0 {
-        return Ok(None);
-    }
-    std::thread::Builder::new()
-        .name("secondary-refresh".into())
-        .spawn(move || refresh.run(&kick, &shutdown))
-        .map(Some)
 }
 
 #[cfg(test)]

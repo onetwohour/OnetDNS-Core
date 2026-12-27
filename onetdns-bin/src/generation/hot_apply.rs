@@ -14,7 +14,7 @@ use crate::config::{
     backend_uses_forward, config_changed_keys, hot_reload_groups, normalize_config_for_comparison,
     runtime_config_update_lock, service_restart_keys, HotConfigApply, LOCAL_ONLY_CONFIG_KEYS,
 };
-use crate::config::{ChainRebuild, RestartHook, RestartHooks};
+use crate::config::{ChainRebuild, RestartHook, RestartHooks, Start};
 use crate::edge::reconcile_edge_services;
 use crate::filters::runtime::FilterState;
 use crate::filters::{build_filter, validate_filter_config, BuiltFilter};
@@ -30,9 +30,7 @@ use crate::threads::JobGroup;
 use crate::tls_material::install_upstream_tls_policy;
 use crate::transport::{PreparedTls, TlsSlots};
 use crate::zones::notify::NotifyTargets;
-use crate::zones::{
-    build_zone_store, replace_zone_store, zone_source_specs, Served, ZoneBuild, ZoneState,
-};
+use crate::zones::{check_zone_files, read_sources, Basis, SourceRead, ZoneBuild, ZoneState};
 use crate::{cache, native, os::mac, resolver};
 use onetdns_edge::{dhcp, dhcp6};
 
@@ -125,10 +123,6 @@ pub(crate) struct HotApplyDeps {
     /// `None` until the query handler is built.
     pub(crate) native_hot_state: Arc<Mutex<Option<NativeHotState>>>,
     pub(crate) stats: onetdns_control::Stats,
-    /// This generation's shutdown flag.
-    pub(crate) shutdown: Arc<std::sync::atomic::AtomicBool>,
-    /// Threads to join when this generation ends.
-    pub(crate) threads: Arc<Mutex<Vec<std::thread::JoinHandle<()>>>>,
     pub(crate) edge_services: Arc<JobGroup>,
     /// `None` while DHCPv4 is off.
     pub(crate) dhcp_slot: Arc<Mutex<Option<Arc<Mutex<dhcp::LeasePool>>>>>,
@@ -171,6 +165,8 @@ struct Prepared {
     /// Taken by `run_effects`.
     authority: Option<PreparedAuthority>,
     notify_targets: Option<NotifyTargets>,
+    /// Zone transfers and the ZSK rollover under the new config.
+    zone_jobs: Vec<Start>,
 }
 
 impl Prepared {
@@ -231,8 +227,8 @@ struct PreparedNative {
 
 struct PreparedAuthority {
     settings: native::AuthoritySettings,
-    /// The store that was running when `build` was made.
-    seen: Arc<onetdns_authority::ZoneStore>,
+    sources: Vec<SourceRead>,
+    basis: Basis,
     build: ZoneBuild,
 }
 
@@ -377,6 +373,7 @@ impl HotApplyDeps {
             return Ok((true, changed));
         }
         if !service_restart_keys(&previous_cfg, next, &changed).is_empty() {
+            check_zone_files(next)?;
             return Ok((false, changed));
         }
 
@@ -393,17 +390,22 @@ impl HotApplyDeps {
         let source = QuerySourceTrial::start(&previous_cfg, next, &groups);
 
         // hot-apply:begin
-        let Some(prepared) = self.prepare(&previous_cfg, next, &groups, defer_filter)? else {
+        let Some(mut prepared) = self.prepare(&previous_cfg, next, &groups, defer_filter)? else {
+            check_zone_files(next)?;
             return Ok((false, changed));
         };
-        let mut prepared = prepared;
         let effects = self.run_effects(&previous_cfg, next, &groups, &mut prepared)?;
+        let zone_jobs = std::mem::take(&mut prepared.zone_jobs);
         self.commit(next, &groups, &changed, *prepared, effects);
         // hot-apply:end
         if let Some(turn) = &filter_build {
             turn.installed();
         }
         source.keep();
+        // Each waits for the job it takes over from, which may be in the middle of a transfer.
+        for start in zone_jobs {
+            start();
+        }
 
         // A dashboard address or storage file can appear or vanish here, and without a new
         // generation the startup decision would otherwise stay.
@@ -496,6 +498,7 @@ impl HotApplyDeps {
             None
         };
         let (authority, notify_targets) = self.prepare_authority(next, groups)?.unzip();
+        let zone_jobs = self.stage_zone_jobs(next, groups)?;
         Ok(Some(Box::new(Prepared {
             native_state,
             listeners,
@@ -510,6 +513,7 @@ impl HotApplyDeps {
             users,
             authority,
             notify_targets,
+            zone_jobs,
         })))
     }
 
@@ -565,41 +569,46 @@ impl HotApplyDeps {
         if !groups.contains(&ApplyGroup::Authority) {
             return Ok(None);
         }
-        let ZoneState {
-            store: zone_store,
-            journal: zone_journal,
-            signers: zone_signers,
-            catalog_serials,
-            ..
-        } = &self.zones;
+        let zones = &self.zones;
         let settings = build_authority_settings(next)?;
         let notify_targets = NotifyTargets::from_config(&next.notify, &settings.tsig_keys)?;
-        // If the store changes before the swap, a dynamic update came in; `run_effects` rebuilds
-        // rather than drop it.
-        let _journals = zone_journal.lock_recover();
-        let seen = zone_store.load_full();
-        let build = build_zone_store(
+        // A source may take seconds to answer, which zone changes do not wait for.
+        let running = zones.ledger.lock_recover().running();
+        let sources = read_sources(next, &running)?;
+        let ledger = zones.ledger.lock_recover();
+        let build = zones.build(
+            &ledger,
             next,
             &settings.tsig_keys,
             &settings.zone_signers,
-            Some(Served {
-                store: &seen,
-                signers: &zone_signers.load(),
-            }),
-            catalog_serials,
+            &sources,
         )?;
+        let basis = ledger.basis(zones.store.load_full());
         Ok(Some((
             PreparedAuthority {
                 settings,
-                seen,
+                sources,
+                basis,
                 build,
             },
             notify_targets,
         )))
     }
 
-    /// Restarts work under `next` and undoes what already restarted if any of it fails. The zone
-    /// store is swapped here because zone watchers and secondaries start against the new store.
+    /// Makes the jobs that go by the authority config ready to start under `next`.
+    fn stage_zone_jobs(&self, next: &Config, groups: &[ApplyGroup]) -> Result<Vec<Start>, String> {
+        if !groups.contains(&ApplyGroup::Authority) {
+            return Ok(Vec::new());
+        }
+        [&self.restarts.zone_transfer, &self.restarts.zsk_rollover]
+            .into_iter()
+            .filter_map(|slot| slot.lock_recover().clone())
+            .map(|restart| restart(next))
+            .collect()
+    }
+
+    /// Restarts work under `next` and undoes what already restarted if any of it fails. The zones
+    /// come last: a secondary may take them as soon as they are served, so they are not withdrawn.
     fn run_effects(
         &self,
         previous: &Config,
@@ -665,95 +674,47 @@ impl HotApplyDeps {
             )?;
         }
         let notices = match authority {
-            Some(authority) => self.swap_zones(previous, next, authority, &mut undo)?,
+            Some(authority) => undo.check(self.swap_zones(next, authority))?,
             None => Vec::new(),
         };
         Ok(Effects { chain, notices })
     }
 
-    /// Returns the zones the new store added or gave a new serial.
-    fn swap_zones<'a>(
-        &'a self,
-        previous: &'a Config,
-        next: &'a Config,
+    /// Returns the zones the new store added or gave a new serial. Nothing changes when it fails.
+    fn swap_zones(
+        &self,
+        next: &Config,
         authority: PreparedAuthority,
-        undo: &mut Undo<'a>,
     ) -> Result<Vec<(onetdns_proto::Name, u32)>, String> {
-        let HotApplyDeps {
-            restarts:
-                RestartHooks {
-                    zone_transfer: zone_transfer_restart,
-                    zsk_rollover: zsk_rollover_restart,
-                    ..
-                },
-            zones:
-                zones @ ZoneState {
-                    store: zone_store,
-                    journal: zone_journal,
-                    signers: zone_signers,
-                    catalog_serials,
-                    ..
-                },
-            native_hot_state,
-            shutdown,
-            threads,
-            ..
-        } = self;
         let PreparedAuthority {
             settings,
-            seen,
+            sources,
+            basis,
             build,
         } = authority;
-        // Access settings and zones change under one lock; swapping zones first would let a dynamic
-        // update write through the old journal path and overwrite the wrong file.
-        let native = native_hot_state.lock_recover().clone();
-        let (sources, notices) = {
-            let mut journals = zone_journal.lock_recover();
-            let build = if Arc::ptr_eq(zone_store.load().as_arc(), &seen) {
-                build
-            } else {
-                undo.check(build_zone_store(
-                    next,
-                    &settings.tsig_keys,
-                    &settings.zone_signers,
-                    Some(Served {
-                        store: &zone_store.load(),
-                        signers: &zone_signers.load(),
-                    }),
-                    catalog_serials,
-                ))?
-            };
-            let (store, sources) = undo.check(build.into_served())?;
-            let old_store = zone_store.load_full();
-            let old_signers = zone_signers.load_full();
-            let old_authority = native.as_ref().map(|state| state.authority.load_full());
-            let authority_slot = native.as_ref().map(|state| state.authority.clone());
-            undo.push(move || {
-                let mut journals = zone_journal.lock_recover();
-                if let (Some(slot), Some(old)) = (authority_slot, old_authority) {
-                    slot.store(old);
-                }
-                zones.revert(&mut journals, previous, old_signers, old_store)
-            });
-            zone_signers.store(Arc::new(settings.zone_signers.clone()));
-            if let Some(state) = native.as_ref() {
-                state.authority.store(Arc::new(settings));
-            }
-            let notices = replace_zone_store(zone_store, &mut journals, Arc::new(store));
-            (sources, notices)
+        let zones = &self.zones;
+        let native = self.native_hot_state.lock_recover().clone();
+        let mut ledger = zones.ledger.lock_recover();
+        let build = if ledger.basis(zones.store.load_full()) == basis {
+            build
+        } else {
+            // A dynamic update, a transfer or a source changed a zone since.
+            zones.build(
+                &ledger,
+                next,
+                &settings.tsig_keys,
+                &settings.zone_signers,
+                &sources,
+            )?
         };
-        let watch =
-            move |cfg: &Config, sources| zones.reconcile_watchers(cfg, sources, shutdown, threads);
-        undo.push(move || watch(previous, zone_source_specs(previous)));
-        undo.check(watch(next, sources))?;
-        for slot in [zone_transfer_restart, zsk_rollover_restart] {
-            if let Some(restart) = slot.lock_recover().clone() {
-                let undo_restart = restart.clone();
-                undo.push(move || undo_restart(previous));
-                undo.check(restart(next))?;
-            }
+        let saved = build.save()?;
+        // The settings and the zones change under one lock, so a dynamic update never signs a zone
+        // with the keys of another config.
+        let signers = Arc::new(settings.zone_signers.clone());
+        if let Some(native) = native {
+            native.authority.store(Arc::new(settings));
         }
-        Ok(notices)
+        Ok(zones.install(&mut ledger, saved, signers))
     }
 
     /// Only puts prepared parts into their slots, so it cannot fail.

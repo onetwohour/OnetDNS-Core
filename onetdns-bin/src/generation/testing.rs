@@ -6,9 +6,11 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 
 use onetdns_config::Config;
+use onetdns_core::{MutexExt, SnapshotCell};
 
-use super::{serve, Generation, Parts, ServeShared, StartFile};
+use super::{control_proxy_policy, hot_apply, serve, Generation, Parts, ServeShared, StartFile};
 use crate::error::BoxResult;
+use crate::zones::ZoneState;
 
 /// Dropping it stops the generation and waits for it, so its files are closed even when an
 /// assertion failed. A generation that reloads leaves its dashboard to the next one; with none
@@ -111,8 +113,8 @@ impl Drop for Running {
 /// API. Dropping it stops the threads its parts started.
 pub(crate) struct QueryHandler {
     server: Arc<crate::native::NativeServer>,
-    _parts: Parts,
-    _generation: Generation,
+    parts: Parts,
+    generation: Generation,
     _shared: ServeShared,
 }
 
@@ -128,13 +130,32 @@ impl QueryHandler {
             .expect("the query handler builds");
         Self {
             server,
-            _parts: parts,
-            _generation: generation,
+            parts,
+            generation,
             _shared: shared,
         }
     }
 
     pub(crate) fn server(&self) -> &crate::native::NativeServer {
         &self.server
+    }
+
+    pub(super) fn zones(&self) -> &ZoneState {
+        &self.parts.zones
+    }
+
+    /// Hot applies `next`, with `rebind` where the management API reopens its listener. Returns
+    /// whether that was possible without a restart.
+    pub(super) fn apply(
+        &self,
+        next: &Config,
+        rebind: impl Fn(&ZoneState) -> Result<(), String> + Send + Sync + 'static,
+    ) -> Result<bool, String> {
+        let zones = self.parts.zones.clone();
+        *self.generation.restarts.control.lock_recover() =
+            Some(Arc::new(move |_: &Config| rebind(&zones)));
+        let proxy = Arc::new(SnapshotCell::from_pointee(control_proxy_policy(next)));
+        let appliers = hot_apply::build(self.generation.hot_apply_deps(&self.parts, proxy));
+        (appliers.wait)(next, &[]).map(|(applied, _)| applied)
     }
 }

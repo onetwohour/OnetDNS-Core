@@ -2,6 +2,12 @@
 
 use std::sync::Arc;
 
+use onetdns_config::Config;
+use onetdns_core::MutexExt;
+
+use super::{read_sources, CatalogSerials, SourceRead, ZoneState};
+use crate::native::config::build_authority_settings;
+
 pub(super) fn tiny_zone_text(origin: &str, serial: u32) -> String {
     format!("$ORIGIN {origin}.\n@ IN SOA ns admin {serial} 300 60 86400 60\n@ IN NS ns\nns IN A 192.0.2.1\n")
 }
@@ -26,15 +32,39 @@ pub(super) fn kept_in(
 /// Zone state serving `store`, whose NOTIFY queue sends nothing, so a test can read what was queued.
 pub(super) fn serving(
     store: onetdns_authority::ZoneStore,
-    catalog_serials: super::CatalogSerials,
-) -> super::ZoneState {
-    super::ZoneState {
-        store: Arc::new(onetdns_core::SnapshotCell::new(Arc::new(store))),
-        signers: Arc::new(onetdns_core::SnapshotCell::new(Arc::new(Vec::new()))),
-        journal: Arc::default(),
+    catalog_serials: CatalogSerials,
+) -> ZoneState {
+    ZoneState {
+        store: Arc::new(onetdns_core::SnapshotCell::from_pointee(store)),
+        signers: Arc::new(onetdns_core::SnapshotCell::from_pointee(Vec::new())),
+        ledger: Arc::default(),
         notify: super::notify::NotifySender::queue_only(),
-        watchers: Arc::default(),
         catalog_serials: Arc::new(catalog_serials),
         parked_refresh: Arc::default(),
     }
+}
+
+/// Zone state started from `cfg`, whose NOTIFY queue sends nothing.
+pub(super) fn started(cfg: &Config) -> ZoneState {
+    let zones = serving(Default::default(), CatalogSerials::beside(None));
+    applied(&zones, cfg).unwrap();
+    zones
+}
+
+/// Serves `cfg` as a config apply does, reading the sources that do not run yet.
+pub(super) fn applied(zones: &ZoneState, cfg: &Config) -> Result<(), String> {
+    let running = zones.ledger.lock_recover().running();
+    built_from(zones, cfg, &read_sources(cfg, &running)?)
+}
+
+/// Serves `cfg` with `sources` as they were read.
+pub(super) fn built_from(
+    zones: &ZoneState,
+    cfg: &Config,
+    sources: &[SourceRead],
+) -> Result<(), String> {
+    let settings = build_authority_settings(cfg)?;
+    let signers = Arc::new(settings.zone_signers.clone());
+    let mut ledger = zones.ledger.lock_recover();
+    zones.rebuild(&mut ledger, cfg, &settings.tsig_keys, signers, sources)
 }

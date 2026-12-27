@@ -41,7 +41,7 @@ use crate::tls_material::install_upstream_tls_policy;
 use crate::transport::dnscrypt::{reconcile_dnscrypt, DnscryptIdentitySlot};
 use crate::transport::{reconcile_listeners, spawn_tls_cert_watch, ListenerSet, TlsSlots};
 use crate::zones::signing::rollover_restart;
-use crate::zones::{spawn_zone_file_watch, ZoneState};
+use crate::zones::{spawn_zone_watch, ZoneState};
 use crate::{
     cache, control_api, filters, native, os::mac, supervisor, tls_material, transport::doh,
     transport::odoh, tui, update, zones::tsig,
@@ -646,7 +646,7 @@ impl Generation {
     }
 
     /// Starts the zones and the jobs around them: the certificate watch, the singleton jobs, the
-    /// zone file watch, ZSK rollover, and zone transfers.
+    /// zone watch, ZSK rollover, and zone transfers.
     fn start_zones(
         &mut self,
         filters: &filters::runtime::FilterState,
@@ -690,12 +690,13 @@ impl Generation {
         let reload_store =
             zones.reload_from_config(&self.runtime_cfg, &self.slots.native_hot_state);
         self.service_cleanup.track(
-            spawn_zone_file_watch(
+            spawn_zone_watch(
+                zones.clone(),
                 self.runtime_cfg.clone(),
                 reload_store.clone(),
                 self.shutdown.clone(),
             )
-            .with_context(|| "Could not start the DNS zone file watch task")?,
+            .with_context(|| "Could not start the DNS zone watch task")?,
         );
         let rollover = rollover_restart(
             self.jobs.zsk_rollover.clone(),
@@ -703,12 +704,12 @@ impl Generation {
             reload_store,
         );
         self.exclusive
-            .install(&self.restarts.zsk_rollover, rollover, cfg)
+            .install_staged(&self.restarts.zsk_rollover, rollover, cfg)
             .map_err(std::io::Error::other)?;
         let notify_kick = Arc::new(native::NotifyKick::default());
         let transfer = zones.transfer_restart(self.jobs.zone_transfer.clone(), notify_kick.clone());
         self.exclusive
-            .install(&self.restarts.zone_transfer, transfer, cfg)
+            .install_staged(&self.restarts.zone_transfer, transfer, cfg)
             .map_err(|error| crate::anyhow!(error))?;
         Ok((zones, notify_kick))
     }
@@ -772,8 +773,6 @@ impl Generation {
             forward_stats: self.slots.forward_stats.clone(),
             native_hot_state: self.slots.native_hot_state.clone(),
             stats: parts.stats.clone(),
-            shutdown: self.shutdown.clone(),
-            threads: self.service_cleanup.tracker(),
             edge_services: self.jobs.edge.clone(),
             dhcp_slot: self.slots.dhcp.clone(),
             dhcp6_slot: self.slots.dhcp6.clone(),

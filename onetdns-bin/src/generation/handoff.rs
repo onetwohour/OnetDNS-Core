@@ -15,7 +15,7 @@ use onetdns_core::{MutexExt, SnapshotCell};
 use zeroize::Zeroizing;
 
 use super::GenerationJobs;
-use crate::config::{install_restart, RestartHook};
+use crate::config::{install_restart, RestartHook, StagedRestart};
 use crate::transport::{ListenerSet, TicketKeys, TlsSlots};
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -358,6 +358,25 @@ impl Exclusive {
             return Ok(());
         }
         install_restart(slot, hook, cfg)
+    }
+
+    /// [`Self::install`] for a restart that hot apply stages: it goes into `slot`, and runs from
+    /// there, with the slot locked as [`install_restart`] keeps it.
+    pub(crate) fn install_staged(
+        &mut self,
+        slot: &Arc<Mutex<Option<StagedRestart>>>,
+        restart: StagedRestart,
+        cfg: &Config,
+    ) -> Result<(), String> {
+        *slot.lock_recover() = Some(restart);
+        let slot = slot.clone();
+        let run: RestartHook = Arc::new(move |cfg| {
+            if let Some(restart) = slot.lock_recover().as_ref() {
+                restart(cfg)?();
+            }
+            Ok(())
+        });
+        self.install(&Arc::default(), run, cfg)
     }
 
     /// For a part whose first start differs from its restart: stores the restart, and returns

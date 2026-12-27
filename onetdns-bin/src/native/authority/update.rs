@@ -165,13 +165,14 @@ impl NativeServer {
         if request.questions.len() != 1 || request.questions[0].qtype != ApRt::SOA {
             return reply(ResponseCode::FormErr.0);
         }
-        // Senders outside the list are refused before the journal lock too, so they cannot hold it.
+        // Senders outside the list are refused before the zone change lock too, so they cannot hold
+        // it.
         if !self.authority.load().update_allow.contains(&ctx.src.ip()) {
             return refused();
         }
         // A config apply swaps these settings and the zones together under this lock, so the zone
         // and its signer below come from the same config.
-        let mut journals = self.journal.lock_recover();
+        let mut ledger = self.ledger.lock_recover();
         let authority = self.authority.load();
         if !authority.update_allow.contains(&ctx.src.ip()) {
             return refused();
@@ -256,10 +257,11 @@ impl NativeServer {
             zone,
             records: &old_recs,
         };
-        let Some(new_serial) = commit(store_swap, &mut journals, replaced, recs, signer) else {
+        let journals = &mut ledger.journals;
+        let Some(new_serial) = commit(store_swap, journals, replaced, recs, signer) else {
             return reply(ResponseCode::ServFail.0);
         };
-        drop(journals);
+        drop(ledger);
         if let Some(notify) = &self.update_notify {
             notify(&apex, new_serial);
         }

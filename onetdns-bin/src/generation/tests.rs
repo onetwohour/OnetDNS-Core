@@ -1,4 +1,4 @@
-use super::testing::Running;
+use super::testing::{QueryHandler, Running};
 use super::*;
 use onetdns_core::test_scratch::ScratchDir;
 use std::net::SocketAddr;
@@ -441,12 +441,24 @@ fn every_generation_fails_when_privileges_cannot_be_dropped() {
     }
 }
 
+/// A `[[zones]]` entry for a small zone `origin`, whose file goes in `dir`.
+fn zone_entry(dir: &ScratchDir, origin: &str) -> String {
+    let file = dir.join(format!("{origin}.zone"));
+    let text = format!(
+        "$ORIGIN {origin}.\n@ IN SOA ns admin 1 300 60 86400 60\n@ IN NS ns\nns IN A 192.0.2.1\n"
+    );
+    std::fs::write(&file, text).unwrap();
+    format!(
+        "[[zones]]\norigin = \"{origin}\"\nfile = \"{}\"\n",
+        file.display().to_string().replace('\\', "/")
+    )
+}
+
 fn control_request(addr: SocketAddr, method: &str, path: &str, body: &str) -> String {
     use std::io::{Read, Write};
-    let content_type = if matches!(path, "/v1/config/apply" | "/v1/config/diff") {
-        "application/toml"
-    } else {
-        "application/json"
+    let content_type = match path {
+        "/v1/config/apply" | "/v1/config/diff" | "/v1/config/validate" => "application/toml",
+        _ => "application/json",
     };
     let mut stream = std::net::TcpStream::connect(addr).unwrap();
     stream
@@ -584,6 +596,54 @@ fn the_audit_log_survives_a_restart() {
 }
 
 #[test]
+/// The new generation would end on the zone file it cannot load. Only the files are at fault, so
+/// nothing that reads the settings alone finds it.
+fn a_change_that_restarts_into_a_broken_zone_file_is_refused() {
+    let dns = tcp_udp_test_listeners().2;
+    let control = tcp_udp_test_listeners().2;
+    let root = ScratchDir::new();
+    let path = root.join("OnetDNS.toml");
+    let text = format!(
+        "listen = [\"{dns}\"]\n\
+             do_tcp = false\n\
+             workers = 1\n\
+             backend = \"forward\"\n\
+             upstream_urls = [\"udp://192.0.2.1:53\"]\n\
+             control_listen = \"{control}\"\n\
+             control_token = \"hot-apply-test-token-0123456789\"\n\
+             [[clients]]\nname = \"office\"\nids = [\"192.0.2.0/24\"]\n\
+             upstreams = [\"192.0.2.9\"]\n"
+    );
+    std::fs::write(&path, &text).unwrap();
+    let cfg = Config::from_toml_str(&text).unwrap();
+    let server = Running::serving(cfg, None, Some(path.clone()), ServeShared::default());
+    let before = std::fs::read_to_string(&path).unwrap();
+
+    let snippet = format!("min_ttl = 120\n{}", zone_entry(&root, "torn.test"));
+    let file = root.join("torn.test.zone");
+    let whole = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(&file, &whole[..whole.len() / 2]).unwrap();
+    for request in ["/v1/config/validate", "/v1/config/apply"] {
+        let refused = control_request(control, "POST", request, &snippet);
+        assert!(refused.starts_with("HTTP/1.1 4"), "{request}: {refused}");
+        assert!(
+            refused.contains("Could not parse DNS zone file"),
+            "{request}: {refused}"
+        );
+    }
+    assert!(!server.is_finished());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+
+    std::fs::write(&file, whole).unwrap();
+    let applied = control_request(control, "POST", "/v1/config/apply", &snippet);
+    assert!(
+        applied.contains("\"mode\":\"service_restart\""),
+        "{applied}"
+    );
+    assert!(server.join().unwrap(), "재시작을 요청하지 않았습니다");
+}
+
+#[test]
 /// Opening an extra listen address succeeds, then moving the control address to a busy port
 /// fails. A leftover new address would answer for a config not in the file; the original
 /// address must keep answering with the old blocking rules.
@@ -676,6 +736,125 @@ fn failed_hot_apply_effect_undoes_the_effects_that_already_ran() {
     drop(occupied);
 }
 
+/// A config of `zones` whose management address is a new one each time.
+fn rebinding_config(zones: &str) -> Config {
+    let text = format!(
+        "control_listen = \"{}\"\n\
+         control_token = \"hot-apply-test-token-0123456789\"\n{zones}",
+        tcp_udp_test_listeners().2
+    );
+    Config::from_toml_str(&text).unwrap()
+}
+
+#[test]
+/// A secondary may take a zone as soon as it is served, and would keep it once the old one is back
+/// under a lower serial. A transferred zone that was never saved could not come back at all.
+fn a_change_that_fails_never_serves_its_zones() {
+    let dir = ScratchDir::new();
+    let transferred = "[[secondary]]\norigin = \"held.test\"\nprimary = \"192.0.2.53\"\n";
+    let handler = QueryHandler::build(rebinding_config(transferred));
+    let held = "@ IN SOA ns admin 1 300 60 86400 60\n@ IN NS ns\nns IN A 192.0.2.1\n";
+    let held = onetdns_authority::parse_zone(held, "held.test").unwrap();
+    crate::zones::swap_zone(
+        &handler.zones().store,
+        &mut handler.zones().ledger.lock_recover().journals,
+        held.with_source_name("secondary".into()),
+    );
+    let before = handler.zones().store.load_full();
+
+    let next = rebinding_config(&zone_entry(&dir, "added.test"));
+    let serving = before.clone();
+    let failed = handler.apply(&next, move |zones| {
+        assert!(
+            Arc::ptr_eq(&zones.store.load_full(), &serving),
+            "적용이 끝나기 전에 영역을 바꿨습니다"
+        );
+        Err("port busy".into())
+    });
+    assert!(failed.is_err_and(|error| error.starts_with("port busy")));
+    assert!(
+        Arc::ptr_eq(&handler.zones().store.load_full(), &before),
+        "실패한 적용이 영역을 바꿨습니다"
+    );
+    assert_eq!(handler.apply(&next, |_| Ok(())), Ok(true));
+    let store = handler.zones().store.load();
+    let origins: Vec<String> = store
+        .zones()
+        .map(|zone| zone.origin().to_ascii_lower())
+        .collect();
+    assert_eq!(origins, ["added.test"]);
+}
+
+#[test]
+/// With a serial taken by the failed change, the same catalog would go out again under another one
+/// at the next change.
+fn a_change_that_fails_takes_no_catalog_serial() {
+    let dir = ScratchDir::new();
+    let kept = zone_entry(&dir, "kept.test");
+    let added = zone_entry(&dir, "added.test");
+    let config =
+        |rest: &str| rebinding_config(&format!("catalog_serve = \"catalog.test\"\n{rest}"));
+    let handler = QueryHandler::build(config(&kept));
+    let serial = || {
+        let catalog = onetdns_proto::Name::from_str("catalog.test").unwrap();
+        let store = handler.zones().store.load();
+        store.zone_exact(&catalog).unwrap().soa().serial
+    };
+    let published = serial();
+
+    let failing = config(&format!("{kept}{added}"));
+    let failed = handler.apply(&failing, |_| Err("port busy".into()));
+    assert!(failed.is_err());
+    let same_zones = config(&format!("zonemd_check = true\n{kept}"));
+    assert_eq!(handler.apply(&same_zones, |_| Ok(())), Ok(true));
+    assert_eq!(serial(), published);
+    assert_eq!(handler.apply(&failing, |_| Ok(())), Ok(true));
+    assert_ne!(serial(), published);
+}
+
+#[test]
+/// The new zones are built before the listeners reopen and served after that. A dynamic update,
+/// which does not wait for the config lock, must not be lost in between.
+fn a_dynamic_update_while_a_change_applies_is_kept() {
+    use crate::zones::{change_zone, zone_records_without_closing_soa, Replaced};
+
+    let dir = ScratchDir::new();
+    let zone = zone_entry(&dir, "edited.test");
+    let handler = QueryHandler::build(rebinding_config(&zone));
+    let next = rebinding_config(&format!("zonemd_check = true\n{zone}"));
+    let applied = handler.apply(&next, |zones| {
+        let mut ledger = zones.ledger.lock_recover();
+        let store = zones.store.load();
+        let held = store.zones().next().ok_or("no zone")?;
+        let records = zone_records_without_closing_soa(held);
+        let mut updated = records.clone();
+        updated.extend(onetdns_authority::parse_added_records(
+            "www IN A 192.0.2.9",
+            held,
+        )?);
+        let replaced = Replaced {
+            zone: held,
+            records: &records,
+        };
+        let home = held.home().clone();
+        let journals = &mut ledger.journals;
+        change_zone(&zones.store, journals, updated, home, Some(replaced), None)
+            .map(drop)
+            .map_err(|error| error.to_string())
+    });
+    assert_eq!(applied, Ok(true));
+    let store = handler.zones().store.load();
+    let www = onetdns_proto::Name::from_str("www.edited.test").unwrap();
+    let answers = store
+        .query(&www, onetdns_proto::RecordType::A)
+        .map(|response| response.answers.len());
+    assert_eq!(
+        answers,
+        Some(1),
+        "설정을 적용하는 동안 들어온 동적 업데이트를 그 전에 만든 영역으로 덮었습니다"
+    );
+}
+
 #[test]
 /// Secondaries hear of a zone a hot apply added only through NOTIFY: they have no refresh timer for
 /// a zone they have never transferred.
@@ -687,19 +866,7 @@ fn hot_applied_zones_are_notified() {
         .set_read_timeout(Some(Duration::from_millis(200)))
         .unwrap();
     let root = ScratchDir::new();
-    let zone = |origin: &str| {
-        let file = root.join(format!("{origin}.zone"));
-        std::fs::write(
-            &file,
-            format!("$ORIGIN {origin}.\n@ IN SOA ns admin 1 300 60 86400 60\n@ IN NS ns\nns IN A 192.0.2.1\n"),
-        )
-        .unwrap();
-        format!(
-            "[[zones]]\norigin = \"{origin}\"\nfile = \"{}\"\n",
-            file.display().to_string().replace('\\', "/")
-        )
-    };
-    let first = zone("first.test");
+    let first = zone_entry(&root, "first.test");
     let path = root.join("OnetDNS.toml");
     let text = format!(
         "listen = [\"{dns}\"]\n\
@@ -726,7 +893,7 @@ fn hot_applied_zones_are_notified() {
         ServeShared::default(),
     );
 
-    let snippet = format!("{first}{}", zone("added.test"));
+    let snippet = format!("{first}{}", zone_entry(&root, "added.test"));
     let applied = control_request(control, "POST", "/v1/config/apply", &snippet);
     assert!(applied.starts_with("HTTP/1.1 200"), "{applied}");
 

@@ -13,14 +13,10 @@ fn transferred(entry: &XferEntry, origin: &str) -> Zone {
 
 /// A refresh task for `entries` on `zones`, taking over from the one that last stopped there.
 fn start(entries: Vec<XferEntry>, zones: &ZoneState, zonemd: ZonemdPolicy) -> Refresh {
-    Refresh::new(
-        entries,
-        zonemd,
-        Default::default(),
-        zones,
-        Duration::from_secs(1),
-    )
-    .unwrap()
+    StagedRefresh::for_entries(entries, zonemd, Default::default(), Duration::from_secs(1))
+        .unwrap()
+        .take_over(zones)
+        .0
 }
 
 fn served(zones: &ZoneStore) -> Vec<String> {

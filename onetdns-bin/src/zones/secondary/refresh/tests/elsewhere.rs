@@ -49,7 +49,7 @@ fn a_check_out_when_another_source_takes_the_name_does_not_read_its_serial() {
     let mut job = take(&mut refresh, "raced.test");
     swap_zone(
         &refresh.store,
-        &mut refresh.journal.lock_recover(),
+        &mut refresh.ledger.lock_recover().journals,
         elsewhere("raced.test"),
     );
     let held = refresh.sync(&mut job, &refresh.store.load()).is_some();
@@ -70,7 +70,7 @@ fn a_transfer_another_source_overtook_changes_neither_the_name_nor_the_cache_fil
     let job = take(&mut refresh, "raced.test");
     swap_zone(
         &refresh.store,
-        &mut refresh.journal.lock_recover(),
+        &mut refresh.ledger.lock_recover().journals,
         elsewhere("raced.test"),
     );
     let transfer = soa_zone("raced.test", 5, [300, 60, 600]);

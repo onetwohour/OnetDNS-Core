@@ -181,6 +181,11 @@ pub trait ZoneSource: Send {
     /// source gave last standing, so the next poll reads again.
     fn poll(&mut self) -> Result<Option<ZoneStore>, String>;
 
+    /// Whether the source can be read at all as it is set, told without reaching it.
+    fn check(&self) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Names the source in messages; an error of `poll` leaves it out.
     fn describe(&self) -> String;
 }

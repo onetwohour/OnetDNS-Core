@@ -179,7 +179,11 @@ fn catalog_configures_and_removes_only_its_own_members() {
             .source
             .clone();
         let transferred = zone(origin).with_source_name(source);
-        swap_zone(&store, &mut refresh.journal.lock_recover(), transferred);
+        swap_zone(
+            &store,
+            &mut refresh.ledger.lock_recover().journals,
+            transferred,
+        );
     }
     let before = origins(&refresh);
     let own = take(&mut refresh, "own.test");
@@ -292,7 +296,11 @@ fn a_member_that_leaves_or_expires_keeps_the_zone_another_source_put_at_its_name
         let transfer = SecondaryXferOutcome::Zone(Box::new(zone(origin)), SecondaryXferKind::Axfr);
         refreshed(&mut refresh, origin, Ok(transfer));
         let directory = zone(origin).with_source_name(Arc::from("zones_dir"));
-        swap_zone(&store, &mut refresh.journal.lock_recover(), directory);
+        swap_zone(
+            &store,
+            &mut refresh.ledger.lock_recover().journals,
+            directory,
+        );
     }
     let from_directory = |origin: &str| {
         let zones = store.load();

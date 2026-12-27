@@ -57,22 +57,12 @@ struct NotifyQueue {
 
 #[derive(Clone)]
 pub(crate) struct NotifySender {
-    /// None disables notifications.
-    queue: Option<Arc<Mutex<NotifyQueue>>>,
+    queue: Arc<Mutex<NotifyQueue>>,
     /// Swapped on config change.
     targets: Arc<onetdns_core::SnapshotCell<Vec<NotifyRuntimeTarget>>>,
 }
 
 impl NotifySender {
-    #[cfg(test)]
-    /// Sends nothing; for tests.
-    pub(crate) fn disabled() -> Self {
-        Self {
-            queue: None,
-            targets: Arc::new(onetdns_core::SnapshotCell::new(Arc::new(Vec::new()))),
-        }
-    }
-
     pub(crate) fn replace_targets(&self, targets: NotifyTargets) {
         self.targets.store(Arc::new(targets.0));
     }
@@ -80,16 +70,13 @@ impl NotifySender {
     /// Notifications for one zone and target are merged. With no target, nothing is queued and the
     /// worker sleeps on.
     pub(crate) fn enqueue(&self, origin: &onetdns_proto::Name, serial: u32) {
-        let Some(queue) = &self.queue else {
-            return;
-        };
         let targets = self.targets.load();
         if targets.is_empty() {
             return;
         }
         let origin_key = origin.canonical_key();
         let queued = Instant::now();
-        let mut queue = queue.lock_recover();
+        let mut queue = self.queue.lock_recover();
         for target in targets.iter() {
             queue
                 .jobs
@@ -111,16 +98,11 @@ impl NotifySender {
         }
     }
 
-    /// With the zone's current serial.
-    pub(crate) fn enqueue_zone(&self, zone: &onetdns_authority::Zone) {
-        self.enqueue(zone.origin(), zone.soa().serial);
-    }
-
     #[cfg(test)]
     /// Queues for one target and sends nothing, so a test can read what was queued.
     pub(crate) fn queue_only() -> Self {
         Self {
-            queue: Some(Arc::default()),
+            queue: Arc::default(),
             targets: Arc::new(onetdns_core::SnapshotCell::new(Arc::new(vec![
                 NotifyRuntimeTarget {
                     address: std::net::SocketAddr::from(([192, 0, 2, 1], 53)),
@@ -133,10 +115,8 @@ impl NotifySender {
     #[cfg(test)]
     /// The zones queued and their serials, lowercase and sorted.
     pub(crate) fn queued(&self) -> Vec<(String, u32)> {
-        let Some(queue) = &self.queue else {
-            return Vec::new();
-        };
-        let mut queued: Vec<(String, u32)> = queue
+        let mut queued: Vec<(String, u32)> = self
+            .queue
             .lock_recover()
             .jobs
             .values()
@@ -640,7 +620,7 @@ fn spawn_notify_worker(
     let queue = Arc::new(Mutex::new(NotifyQueue::default()));
     let targets = Arc::new(onetdns_core::SnapshotCell::new(Arc::new(targets)));
     let sender = NotifySender {
-        queue: Some(queue.clone()),
+        queue: queue.clone(),
         targets: targets.clone(),
     };
     let thread = std::thread::Builder::new()

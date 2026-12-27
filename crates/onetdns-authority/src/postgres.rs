@@ -60,13 +60,6 @@ const DIALECT: Dialect = Dialect {
 };
 
 impl PostgresZoneSource {
-    /// Reports what fails before connecting: an address the connection would refuse, and a table
-    /// name that cannot go into the query.
-    pub fn check(&self) -> Result<(), String> {
-        crate::endpoint::loopback_socket_addr(&self.host, self.port, "PostgreSQL")?;
-        sql::check_table(&self.table)
-    }
-
     pub fn from_url(url: &str, table: &str) -> Option<PostgresZoneSource> {
         let DbUrl {
             user,
@@ -94,6 +87,11 @@ impl PostgresZoneSource {
 }
 
 impl ZoneSource for PostgresZoneSource {
+    fn check(&self) -> Result<(), String> {
+        crate::endpoint::loopback_socket_addr(&self.host, self.port, "PostgreSQL")?;
+        sql::check_table(&self.table)
+    }
+
     fn poll(&mut self) -> Result<Option<ZoneStore>, String> {
         let mut conn = self.connect()?;
         let source = self.describe();
