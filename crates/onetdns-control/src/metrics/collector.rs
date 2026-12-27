@@ -26,8 +26,8 @@ pub(super) enum CollectorEvent {
     Export(usize, mpsc::SyncSender<Vec<u8>>),
     /// Counts everything still queued, then adds a predecessor's state.
     Merge(Box<crate::persist::CarriedStats>, mpsc::SyncSender<()>),
-    /// Counts everything still queued, then writes it to disk.
-    Save(mpsc::SyncSender<()>),
+    /// Counts everything still queued, then writes it to disk, and replies how that went.
+    Save(mpsc::SyncSender<Result<(), String>>),
     /// Masks the clients already recorded, in memory and on disk.
     Anonymize(AnonymizePrefixes),
     /// Counts what the shards still hold, saves the stats file, and ends the collector.
@@ -112,7 +112,7 @@ impl Collector {
         }
         self.drain();
         let persist = self.stats.persist_opts();
-        self.save(&persist);
+        let _ = self.save(&persist);
     }
 
     /// How long to sleep before draining again. While the shards have work, records do not wake
@@ -147,12 +147,10 @@ impl Collector {
             CollectorEvent::Save(reply) => {
                 self.drain();
                 let disk = self.stats.disk.lock_recover().clone();
-                if let Some(Err(error)) = disk.map(|disk| disk.sync()) {
-                    onetdns_core::warn!(event = "querylog.store_sync_failed", %error, "Could not finish writing the query log to disk");
-                }
+                let synced = disk.map_or(Ok(()), |disk| disk.sync());
                 let persist = self.stats.persist_opts();
-                self.save(&persist);
-                let _ = reply.send(());
+                let saved = self.save(&persist);
+                let _ = reply.send(synced.and(saved).map_err(|error| error.to_string()));
             }
             CollectorEvent::Anonymize(prefixes) => {
                 self.mask(prefixes);
@@ -162,7 +160,7 @@ impl Collector {
                 self.dirty = true;
                 // Whole addresses must not stay on disk until the next period.
                 let persist = self.stats.persist_opts();
-                self.save(&persist);
+                let _ = self.save(&persist);
             }
         }
         ControlFlow::Continue(())
@@ -305,7 +303,7 @@ impl Collector {
     fn save_if_due(&mut self) {
         if self.save_due() == Some(Duration::ZERO) {
             let persist = self.stats.persist_opts();
-            self.save(&persist);
+            let _ = self.save(&persist);
         }
     }
 
@@ -318,19 +316,21 @@ impl Collector {
         Some(period.saturating_sub(self.last_save.elapsed()))
     }
 
-    /// Writes the stats file, if `persist` names one.
-    fn save(&mut self, persist: &PersistOpts) {
+    /// Writes the stats file, if `persist` names one. What a failed write held is written again
+    /// next period, even with nothing new.
+    fn save(&mut self, persist: &PersistOpts) -> std::io::Result<()> {
         let Some(path) = &persist.stats_file else {
-            return;
+            return Ok(());
         };
-        flush_stats(
+        let saved = flush_stats(
             path,
             &self.stats.metrics,
             &self.stats.top,
             &mut self.warnings,
         );
         self.last_save = Instant::now();
-        self.dirty = false;
+        self.dirty = saved.is_err();
+        saved
     }
 }
 

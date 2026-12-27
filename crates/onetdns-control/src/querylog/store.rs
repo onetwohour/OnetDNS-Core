@@ -962,11 +962,11 @@ impl Store {
         let expired = |segment: &SegmentMeta| {
             limits.retention_us > 0 && !segment.is_empty() && segment.ts_max() < cutoff
         };
-        if self
-            .current
-            .as_ref()
-            .is_some_and(|files| expired(&files.meta()))
-        {
+        // An open segment heavier than a lowered limit closes too, so that it can go.
+        if self.current.as_ref().is_some_and(|files| {
+            let meta = files.meta();
+            expired(&meta) || meta.bytes() > limits.max_bytes
+        }) {
             result = result.and(self.rotate());
         }
         let mut total = self

@@ -121,6 +121,35 @@ fn disabling_persistence_flushes_the_previous_files() {
 }
 
 #[test]
+/// A save that fails says so, and the next period writes what it held, with nothing new counted.
+fn a_failed_save_is_reported_and_tried_again() {
+    let dir = ScratchDir::new();
+    let stats_file = dir.join("stats-unwritable.json");
+    // A directory where the file goes makes every write fail.
+    std::fs::create_dir(&stats_file).unwrap();
+    let persist = PersistOpts {
+        stats_file: Some(stats_file.clone()),
+        flush_secs: 1,
+        querylog_store: None,
+    };
+    let (recorder, _stats) = channel(8, 8, 60, RecorderOpts::default(), persist);
+    ask(&recorder, "persist-retry.example", Action::Resolved, true);
+    assert!(
+        recorder.save_now().is_err(),
+        "저장하지 못했는데 성공으로 답했다"
+    );
+    std::fs::remove_dir(&stats_file).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !stats_file.is_file() {
+        assert!(
+            Instant::now() < deadline,
+            "실패한 저장을 다음 주기에 다시 하지 않았다"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
 /// Closing the old store first would leave none open, and the rollback to the unchanged
 /// configuration would then find nothing to do.
 fn a_store_that_cannot_open_leaves_the_old_one_writing() {

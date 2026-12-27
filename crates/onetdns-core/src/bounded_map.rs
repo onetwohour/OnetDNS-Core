@@ -23,7 +23,7 @@ const MAX_USES: u8 = 3;
 const MAX_KEPT_PER_EVICTION: u32 = 16;
 
 /// Weights count memory in units of this many bytes, so the heaviest entry a 65,535-byte answer can
-/// build fits the sixteen bits a node keeps.
+/// build fits the sixteen bits a node keeps, which hold at most 4,194,240 bytes.
 const UNIT: usize = 64;
 
 pub(crate) use identity::IdentityHasher;
@@ -125,9 +125,10 @@ pub struct BoundedMap<K, V> {
     budget: usize,
     /// The small queue's share of the count: a tenth, but at least one entry.
     small_cap: usize,
-    /// Its share of the budget: a tenth, but never less than what an entry weighs on average, just
-    /// as `small_cap` is at least one entry. It is also the most one entry may weigh: room for a
-    /// heavier one would come out of the main queue, from entries in use.
+    /// Its share of the budget, in units: a tenth, but never less than the budget divided by the
+    /// count, rounded down, just as `small_cap` is at least one entry. It is also the most one
+    /// entry may weigh, though a node holds no more than 65,535 units: room for a heavier one would
+    /// come out of the main queue, from entries in use.
     small_budget: usize,
     map: HashIndex,
     hash_builder: RandomState,
@@ -417,8 +418,9 @@ impl<K: Hash + Eq, V> BoundedMap<K, V> {
     /// until the entry fits the count and the budget; if growing the arena or the index then fails
     /// to allocate, it evicts once more to make room. With still no room it returns without
     /// inserting: a missed cache insert is not a correctness problem, but panicking under memory
-    /// pressure kills the server. A value heavier than the small queue's share is not stored, and
-    /// the key's old value is removed with it.
+    /// pressure kills the server. A value whose bytes, rounded up to whole 64-byte units, outweigh
+    /// the small queue's share or the 4,194,240 bytes a node holds is not stored, and the key's old
+    /// value is removed with it.
     pub fn put_weighted(&mut self, key: K, val: V, bytes: usize) {
         self.put_weighted_with(key, val, bytes, |_, _| false, |_, _| {});
     }

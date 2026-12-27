@@ -428,6 +428,35 @@ fn segments_rotate_and_the_oldest_go_past_the_size_limit() {
 }
 
 #[test]
+/// A limit lowered below the open segment closes it, so that it goes like the closed ones.
+fn a_lowered_limit_takes_the_open_segment_too() {
+    let dir = Dir::new();
+    let mut store = open(&dir, unlimited());
+    for _ in 0..20 {
+        append(&mut store, 1000);
+    }
+    assert_eq!(
+        dir.files(".qlog").len(),
+        1,
+        "기록이 세그먼트 하나에 있어야 한다"
+    );
+    let limits = Limits {
+        max_bytes: 1 << 20,
+        retention_us: 0,
+    };
+    store.set_limits(limits);
+    store.tick(T0).unwrap();
+    let catalog = store.catalog.load();
+    assert!(
+        catalog.bytes() <= limits.max_bytes,
+        "{} 바이트가 남았다",
+        catalog.bytes()
+    );
+    append(&mut store, 1);
+    assert_eq!(find(&store, &LogQuery::default()), vec![20_000]);
+}
+
+#[test]
 fn records_past_retention_are_deleted() {
     let dir = Dir::new();
     let limits = Limits {

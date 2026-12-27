@@ -73,9 +73,9 @@ pub(super) fn flush_stats(
     metrics: &Metrics,
     top: &Mutex<TopCounters>,
     warnings: &mut PersistWarnings,
-) {
+) -> std::io::Result<()> {
     let saved = crate::persist::save_stats(path, metrics, &top.lock_recover());
-    match saved {
+    match &saved {
         Ok(()) => warnings.last = None,
         Err(error) => {
             metrics.persist_failures.fetch_add(1, Ordering::Relaxed);
@@ -84,6 +84,7 @@ pub(super) fn flush_stats(
             }
         }
     }
+    saved
 }
 
 #[cfg(test)]

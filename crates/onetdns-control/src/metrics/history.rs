@@ -94,6 +94,16 @@ impl MetricBucket {
         self.cache_hits = self.cache_hits.saturating_add(other.cache_hits);
         self.cache_lookups = self.cache_lookups.saturating_add(other.cache_lookups);
     }
+
+    /// Takes back what `add` added, stopping at zero.
+    fn sub(&mut self, other: MetricBucket) {
+        self.queries = self.queries.saturating_sub(other.queries);
+        self.blocked = self.blocked.saturating_sub(other.blocked);
+        self.latency_sum_us = self.latency_sum_us.saturating_sub(other.latency_sum_us);
+        self.latency_count = self.latency_count.saturating_sub(other.latency_count);
+        self.cache_hits = self.cache_hits.saturating_sub(other.cache_hits);
+        self.cache_lookups = self.cache_lookups.saturating_sub(other.cache_lookups);
+    }
 }
 
 #[derive(Default)]
@@ -121,9 +131,20 @@ impl MetricHistory {
         };
         self.previous = totals;
         self.previous_sec = now_sec;
-        append(&mut self.seconds, MetricBucket::new(end_sec, &counted));
-        let end_sec = end_sec.div_ceil(60) * 60;
-        append(&mut self.minutes, MetricBucket::new(end_sec, &counted));
+        let second = MetricBucket::new(end_sec, &counted);
+        let minute = MetricBucket::new(end_sec.div_ceil(60) * 60, &counted);
+        // The seconds a clock set back drops leave the minute that stays, so both resolutions
+        // keep counting the same samples.
+        let mut dropped = MetricBucket::default();
+        append(&mut self.seconds, second, |gone| {
+            if gone.end_sec <= minute.end_sec {
+                dropped.add(gone);
+            }
+        });
+        append(&mut self.minutes, minute, |_| {});
+        if let Some(last) = self.minutes.back_mut() {
+            last.sub(dropped);
+        }
         self.trim(now_sec);
     }
 
@@ -204,13 +225,19 @@ impl MetricHistory {
 }
 
 /// Adds to the interval that ends when `counted` does. A clock that moved back leaves intervals of
-/// a time still to come; they go, as the intervals stay in order.
-fn append(intervals: &mut VecDeque<MetricBucket>, counted: MetricBucket) {
-    while intervals
+/// a time still to come; they go to `dropped`, as the intervals stay in order.
+fn append(
+    intervals: &mut VecDeque<MetricBucket>,
+    counted: MetricBucket,
+    mut dropped: impl FnMut(MetricBucket),
+) {
+    while let Some(last) = intervals
         .back()
-        .is_some_and(|last| last.end_sec > counted.end_sec)
+        .copied()
+        .filter(|last| last.end_sec > counted.end_sec)
     {
         intervals.pop_back();
+        dropped(last);
     }
     match intervals.back_mut() {
         Some(last) if last.end_sec == counted.end_sec => last.add(counted),
@@ -462,6 +489,40 @@ mod tests {
             assert!(
                 intervals.back().unwrap().end_sec <= end + 60,
                 "되돌린 시계보다 뒤의 기록이 남았습니다"
+            );
+        }
+    }
+
+    #[test]
+    /// What the dropped seconds counted leaves their minute too, whether the clock stays in the
+    /// minute or goes back into it from the next.
+    fn a_clock_moved_back_counts_alike_in_seconds_and_minutes() {
+        for went_to in [40, 75] {
+            let mut history = MetricHistory::default();
+            let minute = 1_000_020;
+            let mut total = 0;
+            let mut count = |history: &mut MetricHistory, seconds: std::ops::Range<u64>, each| {
+                for now_sec in seconds {
+                    total += each;
+                    history.sample(asked(total), minute + now_sec);
+                }
+            };
+            count(&mut history, 0..went_to, 2);
+            count(&mut history, 20..61, 1);
+            let now = minute + 61;
+            let in_minute = |range| -> u64 {
+                let points = history.points(range, now);
+                let minute_ms = minute * 1_000..(minute + 60) * 1_000;
+                points
+                    .iter()
+                    .filter(|point| minute_ms.contains(&point.ts_ms))
+                    .map(|point| point.queries)
+                    .sum()
+            };
+            assert_eq!(
+                in_minute(GRAPH_RANGES[0]),
+                in_minute(HOUR),
+                "{went_to}초까지 간 시계: 초별 합과 분별 질의 수가 달라졌습니다"
             );
         }
     }

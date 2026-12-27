@@ -373,7 +373,7 @@ impl Recorder {
         self.log_tx
             .send(CollectorEvent::Save(reply))
             .map_err(|_| COLLECTOR_GONE.to_string())?;
-        done.recv().map_err(|_| COLLECTOR_GONE.to_string())
+        done.recv().map_err(|_| COLLECTOR_GONE.to_string())?
     }
 
     fn merge(&self, carried: crate::persist::CarriedStats) -> Result<(), String> {

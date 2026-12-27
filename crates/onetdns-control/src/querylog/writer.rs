@@ -2,7 +2,7 @@
 
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
+use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -37,6 +37,30 @@ struct Shared {
     max_bytes: AtomicU64,
     flush_secs: AtomicU64,
     metrics: Arc<Metrics>,
+}
+
+impl Shared {
+    /// The time between syncs, read at each wake: a shorter one set while the writer waits counts
+    /// at once.
+    fn period(&self) -> Duration {
+        Duration::from_secs(self.flush_secs.load(Ordering::Relaxed).max(1))
+    }
+
+    /// Waits until items are queued, the log closes, or a sync is due.
+    fn wait(&self, last_sync: Instant) -> MutexGuard<'_, Queue> {
+        let mut queue = self.queue.lock_recover();
+        while queue.items.is_empty() && !queue.closing {
+            let left = self.period().saturating_sub(last_sync.elapsed());
+            if left.is_zero() {
+                break;
+            }
+            queue = match self.wake.wait_timeout(queue, left) {
+                Ok((queue, _)) => queue,
+                Err(poisoned) => poisoned.into_inner().0,
+            };
+        }
+        queue
+    }
 }
 
 struct Queue {
@@ -253,19 +277,8 @@ fn run(shared: &Shared, mut store: Store, retention_ms: &AtomicU64) {
         }
     };
     loop {
-        let period = Duration::from_secs(shared.flush_secs.load(Ordering::Relaxed).max(1));
         let (bytes, closing) = {
-            let mut queue = shared.queue.lock_recover();
-            while queue.items.is_empty() && !queue.closing {
-                let left = period.saturating_sub(last_sync.elapsed());
-                if left.is_zero() {
-                    break;
-                }
-                queue = match shared.wake.wait_timeout(queue, left) {
-                    Ok((queue, _)) => queue,
-                    Err(poisoned) => poisoned.into_inner().0,
-                };
-            }
+            let mut queue = shared.wait(last_sync);
             std::mem::swap(&mut queue.items, &mut items);
             let empty = Buffer::new(Share::new(shared.budget.clone()));
             (std::mem::replace(&mut queue.bytes, empty), queue.closing)
@@ -298,7 +311,7 @@ fn run(shared: &Shared, mut store: Store, retention_ms: &AtomicU64) {
         }
         // The records give their memory back before a sync, which can take long.
         drop(bytes);
-        if closing || last_sync.elapsed() >= period {
+        if closing || last_sync.elapsed() >= shared.period() {
             store.set_limits(Limits {
                 max_bytes: shared.max_bytes.load(Ordering::Relaxed),
                 retention_us: retention_ms.load(Ordering::Relaxed).saturating_mul(1_000),
@@ -361,5 +374,43 @@ mod tests {
         }
         assert_eq!(metrics.snapshot().dropped_store_events, 3);
         disk.close().unwrap();
+    }
+
+    #[test]
+    /// A shorter period set while nothing is queued counts from the last sync, not after the old one.
+    fn a_shorter_period_ends_an_idle_wait() {
+        let budget = Arc::new(Budget::new(1));
+        let shared = Arc::new(Shared {
+            queue: Mutex::new(Queue {
+                bytes: Buffer::new(Share::new(budget.clone())),
+                items: Vec::new(),
+                closing: false,
+                sealed: false,
+            }),
+            wake: Condvar::new(),
+            budget,
+            max_bytes: AtomicU64::new(0),
+            flush_secs: AtomicU64::new(3_600),
+            metrics: Arc::new(Metrics::default()),
+        });
+        let (done, waited) = mpsc::channel();
+        std::thread::spawn({
+            let shared = shared.clone();
+            move || {
+                drop(shared.wait(Instant::now()));
+                let _ = done.send(());
+            }
+        });
+        // Time for the writer to wait on the old period.
+        std::thread::sleep(Duration::from_millis(100));
+        let disk = DiskLog {
+            shared,
+            thread: Mutex::new(None),
+        };
+        disk.set_flush_secs(1);
+        assert!(
+            waited.recv_timeout(Duration::from_secs(10)).is_ok(),
+            "짧아진 저장 주기가 지나도 기록기가 옛 주기를 기다린다"
+        );
     }
 }

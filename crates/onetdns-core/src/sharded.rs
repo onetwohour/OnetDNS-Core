@@ -68,7 +68,8 @@ impl<K: Hash + Eq, V> Sharded<BoundedMap<K, V>> {
         })
     }
 
-    /// `maps` for values charged their memory, `allowance` bytes per entry on average.
+    /// `maps` for values charged their memory, `allowance` bytes per entry on average. Even an
+    /// entry of the average size can be refused: see `BoundedMap::put_weighted`.
     pub fn weighted_maps(capacity: usize, allowance: usize) -> Self {
         Self::with_hasher(capacity, |part, hasher| {
             BoundedMap::weighted(part, part.saturating_mul(allowance), hasher.clone())
