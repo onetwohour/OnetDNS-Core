@@ -51,7 +51,7 @@ class Component extends DCLogic {
     requestAnimationFrame(this.language.localizeDom);
     this._onResize=()=>{if(window.innerWidth>0)this.setState(s=>({vw:window.innerWidth,vh:window.innerHeight,navOpen:s.navOpen&&window.innerWidth<SIDEBAR_WIDTH}));};
     // 숨은 채로 마운트되면 배치가 늦어 resize가 오지 않을 수 있다. 보일 때 다시 측정한다.
-    this._onVisible=()=>{if(document.visibilityState==='visible')this._onResize();};
+    this._onVisible=()=>{this.toasts.runCountdowns();if(document.visibilityState==='visible')this._onResize();};
     this._onSubmitEnter=(e)=>{if(e.key!=='Enter'||e.shiftKey||e.ctrlKey||e.altKey||e.metaKey||e.isComposing)return;const target=e.target;if(!target||target.tagName!=='INPUT'||!target.hasAttribute('data-dc-tpl'))return;const box=target.closest&&target.closest('[data-submit-enter]');if(!box)return;const submit=box.querySelector('[data-enter-submit]:not([disabled])');if(!submit||submit.offsetParent===null)return;e.preventDefault();e.stopImmediatePropagation();submit.click();};
     this._onPopState=()=>{const view=this.viewFromLocation();if(view!==this.state.view)this.show(view);};
     window.addEventListener('resize',this._onResize);

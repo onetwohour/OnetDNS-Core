@@ -67,6 +67,8 @@ function recordData(type,value){
   const valid={A:v=>!v.includes(':')&&validIp(v),AAAA:validIpv6,CNAME:validRecordName,NS:validRecordName,MX:validMx}[type];
   return valid(v)?v:null;
 }
+// The URL schemes `upstream_urls` takes.
+const UPSTREAM_SCHEMES=['udp:','tcp:','tls:','https:','quic:','h3:','odoh:','ohttp:'];
 function validUpstream(value){
   const v=String(value||'').trim();
   if(!v) return false;
@@ -76,7 +78,12 @@ function validUpstream(value){
   if(m) return validIp(m[1])&&validPort(m[2]);
   if(validIp(v)) return true;
   if(/^sdns:\/\/[A-Za-z0-9_-]+(?:#sdns:\/\/[A-Za-z0-9_-]+)?$/.test(v)) return true;
-  try{const u=new URL(v);if(!['https:','tls:','quic:','h3:'].includes(u.protocol)||!u.hostname||u.username||u.password)return false;if(u.port&&!validPort(u.port))return false;return validDomain(u.hostname)||validIp(u.hostname.replace(/^\[|\]$/g,''));}catch(e){return false;}
+  try{const u=new URL(v);if(!UPSTREAM_SCHEMES.includes(u.protocol)||!u.hostname||u.username||u.password)return false;if(u.port&&!validPort(u.port))return false;return validDomain(u.hostname)||validIp(u.hostname.replace(/^\[|\]$/g,''));}catch(e){return false;}
+}
+/** An upstream as the server stores it: a plain address with a port is a udp:// URL. */
+function upstreamEntry(value){
+  const v=String(value||'').trim(),m=v.match(/^\[([0-9a-fA-F:]+)\](?::(\d+))?$/)||v.match(/^((?:\d{1,3}\.){3}\d{1,3}):(\d+)$/);
+  return !m?v:m[2]===undefined?m[1]:'udp://'+v;
 }
 // 주소와 포트를 갈라 담는다. IPv6는 대괄호를 벗겨 두고 다시 씌운다.
 function splitSocketAddress(value){

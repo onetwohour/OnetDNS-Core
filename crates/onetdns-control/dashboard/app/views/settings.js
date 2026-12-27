@@ -92,12 +92,12 @@ class SettingsView extends View {
   }
   switchRow(fd){
     const row=this.fieldRow(fd),on=this.app.config.setting(fd.key)===true;
-    return {...row,on,toggleLabel:this.tr(on?'{label} 끄기':'{label} 켜기',{label:row.label}),onToggle:()=>this.stage(fd.key,!on),...switchStyle(on,SWITCH,'var(--accent)','var(--border)')};
+    return {...row,on,onToggle:()=>this.stage(fd.key,!on),...switchStyle(on,SWITCH,'var(--accent)','var(--border)')};
   }
   serveStaleRow(){
     const on=Number(this.app.config.setting('serve_stale_secs'))>0,label=this.t(SERVE_STALE);
     return {key:'serve_stale',label,help:this.t('업스트림 DNS 서버 장애 시 만료된 캐시 응답 제공'),id:'cfg-serve_stale',helpId:'cfg-serve_stale-help',
-      on,toggleLabel:this.tr(on?'{label} 끄기':'{label} 켜기',{label}),onToggle:this.toggleServeStale,...switchStyle(on,SWITCH,'var(--accent)','var(--border)')};
+      on,onToggle:this.toggleServeStale,...switchStyle(on,SWITCH,'var(--accent)','var(--border)')};
   }
   settingRow(fd){
     const row=this.fieldRow(fd),apply=this.schemaApplyMeta(fd.key),editable=fd.editable!==false,secret=fd.write_only===true;

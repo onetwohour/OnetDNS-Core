@@ -1142,7 +1142,7 @@ DHCP leases and static assignments.
 
 | Status | Response |
 |---|---|
-| 200 | `{v4:[{ip,identity,mac,vendor,random,hostname,expires,remaining,infinite}],v6:[{ip,duid,iaid,expires,remaining,infinite}]}` |
+| 200 | {v4_running,v6_running,v4:[{ip,identity,mac,vendor,random,hostname,expires,remaining,infinite}],v6:[{ip,duid,iaid,expires,remaining,infinite}]}. `v4_running` and `v6_running` say whether the DHCPv4 and DHCPv6 servers run, so an empty list tells a server with no leases from a stopped one |
 
 #### `POST /v1/dhcp/leases`
 

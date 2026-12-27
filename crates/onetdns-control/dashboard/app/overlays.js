@@ -77,12 +77,13 @@ class Overlays extends Part {
     const at=this.boxOf(button),was=this.state.pickerAt;
     if(Object.keys(at).some(key=>at[key]!==was[key]))this.setState({pickerAt:at});
   }
-  /** Opens the list toward the side with more room and keeps it inside the window. */
+  /** Opens the list toward the side with more room and keeps it inside the window, even once the button left it. */
   pickerStyle(){
     const {pickerAt:at,vw,vh}=this.state,gap=6,edge=8;
     const below=vh-at.bottom-gap-edge,above=at.top-gap-edge,up=below<PICKER_HEIGHT&&above>below;
     const width=Math.min(Math.max(at.width,160),vw-2*edge),left=Math.max(edge,Math.min(at.left,vw-width-edge));
-    return `${up?`bottom:${vh-at.top+gap}px`:`top:${at.bottom+gap}px`};left:${left}px;min-width:${width}px;max-width:${vw-left-edge}px;max-height:${Math.min(PICKER_HEIGHT,up?above:below)}px`;
+    const top=Math.max(edge,at.bottom+gap),bottom=Math.max(edge,vh-at.top+gap),room=up?vh-bottom-edge:vh-top-edge;
+    return `${up?`bottom:${bottom}px`:`top:${top}px`};left:${left}px;min-width:${width}px;max-width:${vw-left-edge}px;max-height:${Math.max(0,Math.min(PICKER_HEIGHT,room))}px`;
   }
   onKeyDown=(e)=>{
     const layer=this.layers.find(x=>x.open(this.state)),root=layer&&document.getElementById(layer.id);
@@ -91,10 +92,12 @@ class Overlays extends Part {
     if(e.key==='Tab'){
       // As from a native list, the focus moves on from the button that opened it.
       if(layer.id==='picker-list')return layer.close();
-      const items=this.focusable(root),at=items.indexOf(document.activeElement),last=items.length-1;
-      if(e.shiftKey?at>0:at>=0&&at<last)return;
+      // Toasts show over every layer but the confirmation, so their buttons take turns with the layer's.
+      const toasts=layer.id==='confirm-dialog'?null:document.getElementById('toasts');
+      const items=[...this.focusable(root),...(toasts?this.focusable(toasts):[])],at=items.indexOf(document.activeElement),n=items.length;
       e.preventDefault();
-      return (items[e.shiftKey?last:0]||root).focus();
+      if(!n)return root.focus();
+      return items[at<0?(e.shiftKey?n-1:0):(at+(e.shiftKey?n-1:1))%n].focus();
     }
     const items=[...root.querySelectorAll('[role="option"],[role="menuitem"]')],at=items.indexOf(document.activeElement);
     const to={ArrowDown:at+1,ArrowUp:at-1,Home:0,End:-1}[e.key];
@@ -129,8 +132,8 @@ class Overlays extends Part {
     this._nextList=null;
     return {
       navOpen:s.navOpen,toggleNav:this.toggleNav,closeNav:this.closeNav,
-      helpOpen:s.helpOpen,toggleHelp:this.toggleHelp,closeHelp:this.closeHelp,
-      accountOpen:s.accountOpen,toggleAccount:this.toggleAccount,closeAccount:this.closeAccount,
+      helpOpen:s.helpOpen,helpControls:s.helpOpen?'help-dialog':undefined,toggleHelp:this.toggleHelp,closeHelp:this.closeHelp,
+      accountOpen:s.accountOpen,accountControls:s.accountOpen?'account-menu':undefined,toggleAccount:this.toggleAccount,closeAccount:this.closeAccount,
       pickerOpen:!!list,closePicker:this.closePicker,pickerName:list?list.name:'',pickerOptions:list?list.options:[],pickerStyle:list?this.pickerStyle():'',
       confirmOpen:!!s.confirm,confirmMessage:s.confirm?s.confirm.message:'',confirmDetail:s.confirm?s.confirm.detail:'',
       onConfirmOk:()=>this.answer(true),onConfirmCancel:()=>this.answer(false)

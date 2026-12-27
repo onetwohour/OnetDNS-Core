@@ -4,7 +4,7 @@ class OperationsView extends View {
   title(){ return this.t('유지보수'); }
   subtitle(){ return this.t('업데이트, 백업, 운영체제, 작업 기록'); }
   help(){ return this.t('업데이트, 백업, 운영체제, 작업 기록'); }
-  initial(){ return {audit:[],sysAdapters:[],sysPlatform:'',bootService:{supported:false,installed:false,running:false},forms:{restoreFileName:'백업 파일 선택…'}}; }
+  initial(){ return {audit:null,sysAdapters:[],sysPlatform:'',bootService:{supported:false,installed:false,running:false},forms:{restoreFileName:'백업 파일 선택…'}}; }
   loadOpen(){ this.loadAudit();this.loadAdapters();this.loadBootService();this.app.stream.loadJobs(); }
   opened(){ super.opened();if(!this.app.updates._updateWatch)this.app.updates.loadUpdate(); }
   refresh(){ this.loadAudit(true); }
@@ -34,7 +34,10 @@ class OperationsView extends View {
     }).join(' · ');
   }
   async loadAudit(background){
+    // Reads overlap, so only the latest one sets the list.
+    const seq=this._auditSeq=(this._auditSeq||0)+1;
     const r=await this.apiGet('/v1/audit',background);
+    if(seq!==this._auditSeq)return;
     if(!(r.ok&&r.body&&Array.isArray(r.body.entries))){ if(!background&&!r.stale)this.toastMsg('관리 작업 기록 조회 실패: '+this.errorText(r),true); return; }
     const entries=r.body.entries.slice().reverse().map((e,index)=>({
       id:String(e.ts_ms||0)+'-'+index,
@@ -91,7 +94,7 @@ class OperationsView extends View {
       upd:updateView.upd,
       flushCache:this.flushCache, downloadBackup:this.downloadBackup, onRestoreFile:this.onRestoreFile, restoreBackup:this.restoreBackup, restoreReady:!!this._restoreBackup, restoreFileName:this.t(s.forms.restoreFileName),
       jobs,
-      auditRows, hasAudit:auditRows.length>0, refreshAudit:()=>this.loadAudit()
+      auditRows, hasAudit:auditRows.length>0, auditEmpty:this.t(s.audit?'기록된 관리 작업이 없습니다.':'아직 읽지 못했습니다'), refreshAudit:()=>this.loadAudit()
     };
   }
 }

@@ -4,25 +4,25 @@ class ClusterView extends View {
   title(){ return this.t('클러스터'); }
   subtitle(){ return this.t('노드 상태'); }
   help(){ return this.t('노드와 합의 상태'); }
-  initial(){ return {cluster:{ self:{role:'standalone',listeners:0}, peers:[] },forms:{cpKey:'',cpVal:''}}; }
+  initial(){ return {cluster:null,forms:{cpKey:'',cpVal:''}}; }
   load(){ return [this.loadCluster()]; }
   async loadCluster(){const r=await this.apiGet('/v1/cluster/nodes');if(!(r.ok&&r.body))return false;this.setState({cluster:{identity:r.body.identity||null,self:r.body.self||{role:'standalone',listeners:0},peers:(r.body.peers||[]).map(x=>({url:x.url,healthy:x.healthy,role:x.role,rtt:x.rtt_ms,version:x.version}))}});return true;}
-  clusterPropose=()=>{const self=this.state.cluster.self;if(this.state.authRole!=='admin'||self.role!=='leader')return this.toastMsg('리더 관리자 노드에서만 설정 동기화 요청을 보낼 수 있습니다',true); const f=this.state.forms; const k=(f.cpKey||'').trim(); if(!k) return this.toastMsg('설정 항목을 입력하세요',true);
+  clusterPropose=()=>{const self=this.state.cluster&&this.state.cluster.self;if(this.state.authRole!=='admin'||!self||self.role!=='leader')return this.toastMsg('리더 관리자 노드에서만 설정 동기화 요청을 보낼 수 있습니다',true); const f=this.state.forms; const k=(f.cpKey||'').trim(); if(!k) return this.toastMsg('설정 항목을 입력하세요',true);
     const v=(f.cpVal||'').trim(); const fd=this.app.config.field(k)||{}; let pv=v;
     if(fd.kind==='bool'&&(v==='true'||v==='false'))pv=v==='true';
     else if(fd.kind==='int'){pv=Number(v);if(v===''||!Number.isSafeInteger(pv))return this.toastMsg('정수를 입력하세요',true);}
     else if(fd.kind==='array'){pv=v.split(',').map(x=>x.trim()).filter(Boolean);if(fd.items==='int'){pv=pv.map(Number);if(!pv.every(Number.isSafeInteger))return this.toastMsg('정수를 입력하세요',true);}}
     const patch={[k]:pv};
     this.apiSend('/v1/cluster/propose','POST',{patch}).then(r=>this.toastMsg(r.ok?this.tr('클러스터 설정 동기화 요청을 보냈습니다 (인덱스 {index})',{index:(r.body&&r.body.index)||'?'}):(this.t('제안 실패: ')+this.errorText(r)),!r.ok)); };
-  copyRaftPeerEntry=async()=>{const id=this.state.cluster.identity;if(id&&id.peer_entry&&await this.copy(id.peer_entry))this.toastMsg('피어 항목을 복사했습니다');};
+  copyRaftPeerEntry=async()=>{const id=this.state.cluster&&this.state.cluster.identity;if(id&&id.peer_entry&&await this.copy(id.peer_entry))this.toastMsg('피어 항목을 복사했습니다');};
   vals(){
-    const s=this.state;
-    const cself=s.cluster.self;
+    const s=this.state,read=!!s.cluster,cluster=s.cluster||{self:{},peers:[]};
+    const cself=cluster.self;
     const clusterSelfDetail=[typeof cself.version==='string'?this.tr('버전 {value}',{value:cself.version}):null,cself.term!=null?this.tr('현재 임기 {value}',{value:cself.term}):null,cself.leader?this.tr('리더 {value}',{value:cself.leader}):null,cself.listeners!=null?this.tr('일반 DNS 수신 주소 {count}개',{count:this.app.language.fmt(cself.listeners)}):null,typeof cself.fatal==='string'?cself.fatal:null].filter(Boolean).join(' · ')||this.t('클러스터 정보가 없습니다');
     const clusterCanPropose=s.authRole==='admin'&&cself.role==='leader';
     const roleNames={leader:this.t('리더'),member:this.t('멤버'),follower:this.t('팔로워'),candidate:this.t('후보'),standalone:this.t('단독 실행'),unknown:this.t('알 수 없음')};
     // 버전이 다른 노드는 응답하더라도 서로의 클러스터 메시지를 버리므로, 응답 여부보다 먼저 알린다.
-    const peers=s.cluster.peers.map(p=>{
+    const peers=cluster.peers.map(p=>{
       const otherVersion=typeof p.version==='string'&&typeof cself.version==='string'&&p.version!==cself.version;
       return {...p,role:roleNames[p.role]||p.role,
         dot:otherVersion?'var(--warn)':p.healthy===true?'var(--ok)':p.healthy===false?'var(--block)':'var(--muted)',
@@ -33,8 +33,9 @@ class ClusterView extends View {
     });
     return {
       isCluster:true,
-      hasPeers:peers.length>0,
-      cself, cselfRole:roleNames[cself.role]||cself.role, peers, clusterPropose:this.clusterPropose, hasRaftKey:!!(s.cluster.identity&&s.cluster.identity.public_key), raftKey:(s.cluster.identity&&s.cluster.identity.public_key)||'', hasRaftPeerEntry:!!(s.cluster.identity&&s.cluster.identity.peer_entry), raftPeerEntry:(s.cluster.identity&&s.cluster.identity.peer_entry)||'', copyRaftPeerEntry:this.copyRaftPeerEntry, clusterSelfDetail, clusterHealthLabel:this.t(cself.healthy===true?'정상':cself.healthy===false?'비정상':'상태 불명'), clusterHealthColor:cself.healthy===true?'var(--ok)':cself.healthy===false?'var(--block)':'var(--muted)', clusterCanPropose, clusterProposeStyle:`padding:8px 15px;border-radius:3px;border:0;background:${clusterCanPropose?'var(--violet)':'var(--surface3)'};color:${clusterCanPropose?'var(--on-accent)':'var(--muted)'};font:inherit;font-size:12.5px;font-weight:700;cursor:${clusterCanPropose?'pointer':'not-allowed'}`
+      hasPeers:peers.length>0, peersEmpty:this.t(read?'연결된 피어 노드가 없습니다.':'아직 읽지 못했습니다'),
+      raftKeyNote:this.t(read?'Raft 서명 키가 설정되어 있지 않습니다.':'아직 읽지 못했습니다'),
+      cself, cselfRole:read?roleNames[cself.role]||cself.role:'—', peers, clusterPropose:this.clusterPropose, hasRaftKey:!!(cluster.identity&&cluster.identity.public_key), raftKey:(cluster.identity&&cluster.identity.public_key)||'', hasRaftPeerEntry:!!(cluster.identity&&cluster.identity.peer_entry), raftPeerEntry:(cluster.identity&&cluster.identity.peer_entry)||'', copyRaftPeerEntry:this.copyRaftPeerEntry, clusterSelfDetail, clusterHealthLabel:this.t(cself.healthy===true?'정상':cself.healthy===false?'비정상':'상태 불명'), clusterHealthColor:cself.healthy===true?'var(--ok)':cself.healthy===false?'var(--block)':'var(--muted)', clusterCanPropose, clusterProposeStyle:`padding:8px 15px;border-radius:3px;border:0;background:${clusterCanPropose?'var(--violet)':'var(--surface3)'};color:${clusterCanPropose?'var(--on-accent)':'var(--muted)'};font:inherit;font-size:12.5px;font-weight:700;cursor:${clusterCanPropose?'pointer':'not-allowed'}`
     };
   }
 }

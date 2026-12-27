@@ -158,10 +158,9 @@ class ListsView extends View {
     const s=this.state,language=this.app.language,bySource=new Map(sources.map(x=>[x.source,x]));
     const adding=s.pendingSubs.map(p=>({id:'adding '+p.url,name:p.name,url:p.url,preset:'',enabled:true,rules:0,updatedUnix:0,error:'',adding:true}));
     const rows=[...(s.blocklists||[]),...adding].map(b=>({...b,name:b.preset?this.t(PRESET_NAMES[b.preset]||b.name):b.name,editable:!b.preset&&!b.adding}));
-    const named=new Map();
-    for(const {name} of rows)named.set(name,(named.get(name)||0)+1);
+    const names=this.rowNames(rows);
     return rows.map((b,i)=>{
-      const updating=b.enabled&&s.refreshing.includes(b.url),name=named.get(b.name)>1?`${b.name} (${b.url})`:b.name;
+      const updating=b.enabled&&s.refreshing.includes(b.url),name=names[i];
       return {id:b.id,name:b.name,url:b.name===b.url?'':b.url,editable:b.editable,enabled:b.enabled,...switchStyle(b.enabled,SWITCH),
         busy:updating?this.t('업데이트 중…'):b.editable&&s.pendingItems['subs:'+b.url]?this.t('적용 중…'):'',
         note:b.preset?this.t(PRESET_NOTES[b.preset]||''):b.adding?this.t('목록을 받고 있습니다'):'',
@@ -169,17 +168,30 @@ class ListsView extends View {
         rules:this.count(b.rules),updated:language.relTime(b.updatedUnix),hits:b.enabled?this.hits(bySource.get(b.url)):'',
         onToggle:this.toggleSub(b),switchLabel:this.tr('{name} 목록 사용',{name}),
         onRemove:this.removeSub(b),removeLabel:this.tr('{name} 목록 삭제',{name}),
-        onUpdate:this.refreshList(b.url),updateLabel:this.tr('{name} 목록 업데이트',{name}),updateOff:b.adding||!b.enabled,
+        onUpdate:this.refreshList(b.url),updateLabel:this.tr('{name} 목록 업데이트',{name}),updateOff:b.adding||!b.enabled,updating,
         updateTitle:this.t(b.adding?'목록을 받고 있습니다':!b.enabled?'목록을 켜면 업데이트할 수 있습니다':updating?'업데이트 중…':'이 목록만 업데이트'),
         updateIcon:this.refreshIcon(updating),iconColor:LIST_COLORS[i%LIST_COLORS.length]};
     });
+  }
+  /** Names for the rows' controls, distinct as read aloud: a shared name gains its URL, then its place. */
+  rowNames(rows){
+    const key=name=>name.replace(/[ \t\n\r\f]+/g,' ').trim(),names=rows.map(b=>b.name);
+    let mark=i=>`${rows[i].name} (${rows[i].url})`;
+    for(;;){
+      const groups=new Map();
+      names.forEach((name,i)=>{const k=key(name);if(groups.has(k))groups.get(k).push(i);else groups.set(k,[i]);});
+      const clash=[...groups.values()].filter(group=>group.length>1).flat();
+      if(!clash.length)return names;
+      for(const i of clash)names[i]=mark(i);
+      mark=i=>`${names[i]} #${i+1}`;
+    }
   }
   refreshIcon(spinning){ return React.createElement('svg',{width:14,height:14,viewBox:'0 0 24 24',fill:'none',stroke:'currentColor',strokeWidth:1.7,strokeLinecap:'round',strokeLinejoin:'round',style:spinning?{animation:'odSpin .8s linear infinite'}:null},React.createElement('path',{d:'M21 12a9 9 0 1 1-3-6.7L21 8M21 3v5h-5'})); }
   pluginRows(){
     return this.state.filterPlugins.map(p=>{
       const evals=Number(p.eval)||0,errors=Number(p.error)||0;
       return {name:String(p.name||''),color:errors?'var(--warn)':'var(--fg2)',counts:this.tr('평가 {n}건 · 오류 {m}건',{n:this.count(evals),m:this.count(errors)}),
-        latency:this.tr('평균 지연 {latency}',{latency:this.app.language.fmtLatency(evals?Math.round((Number(p.latency_us)||0)/evals):0)})};
+        latency:this.tr('평균 지연 {latency}',{latency:this.app.language.fmtLatency(evals?(Number(p.latency_us)||0)/evals:null)})};
     });
   }
   ruleRows(kind,rules){
@@ -226,7 +238,7 @@ class ListsView extends View {
       rulesInUse:s.filterSources?this.tr('사용 중인 규칙 {n}개',{n:this.count(sources.reduce((sum,x)=>sum+(Number(x.rules)||0),0))}):'',
       blocklists, fileLists, pluginRows, listsEmpty:!!s.blocklists&&!blocklists.length&&!fileLists.length&&!pluginRows.length,
       skipText:this.skipped(),
-      addSub:this.addSub, refreshLists:this.refreshLists, listRefreshDD:this.refreshPeriod(),
+      addSub:this.addSub, refreshLists:this.refreshLists, listsUpdating:!!s.listsUpdating, listRefreshDD:this.refreshPeriod(),
       listBtnLabel:this.t(s.listsUpdating?'업데이트 중…':'전체 업데이트'), listBtnIcon:this.refreshIcon(s.listsUpdating),
       ruleChoices:[choice('block','Block','var(--block)'),choice('allow','Allow','var(--ok)')],
       rulePlaceholder:s.forms.ruleType==='allow'?'@@||cdn.example.com^':'||ads.example.com^',

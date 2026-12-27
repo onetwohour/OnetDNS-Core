@@ -31,7 +31,7 @@ class DashboardView extends View {
   }
   statCells(metrics){
     const language=this.app.language,{total,blocked,avg_latency_ms:latency,cache_hit_pct:hits}=metrics||{};
-    const count=n=>n==null?'—':language.fmt(n),[time,unit='']=language.fmtLatency(Math.round((latency||0)*1000)).split(' ');
+    const count=n=>n==null?'—':language.fmt(n),[time,unit='']=language.fmtLatency(latency==null?null:latency*1000).split(' ');
     return [
       {label:this.t('총 질의'),value:count(total),unit:'',icon:this.statIcon('total'),color:'var(--accent)',note:this.t('누적'),noteColor:'var(--muted)'},
       {label:this.t('차단됨'),value:count(blocked),unit:'',icon:this.statIcon('block'),color:'var(--block)',note:total?this.tr('전체의 {percent}%',{percent:(blocked/total*100).toFixed(1)}):'—',noteColor:'var(--block)'},
@@ -86,15 +86,19 @@ class DashboardView extends View {
     const at=key=>points.map((point,i)=>[(i-1)*step,y(point[key])]);
     const queries=at('queries'),queriesPath=this.smoothPath(queries,top,bottom),blockedPath=this.smoothPath(at('blocked'),top,bottom,queries);
     const area=path=>`${path} L ${GRAPH_WIDTH} ${GRAPH_HEIGHT} L ${-step} ${GRAPH_HEIGHT} Z`;
-    const bins=points.slice(1),last=bins.length-1,picked=pick?bins.findIndex(bin=>bin.ts_ms===pick.at):-1,x=picked/last*100;
+    const bins=points.slice(1),last=bins.length-1,picked=this.pickedIndex(bins),x=picked/last*100,pickedY=picked<0?0:y(bins[picked].queries);
     const period=GRAPH_RANGES.find(([secs])=>secs===range)[2];
     const label=this.tr('{range} · {bucket}당 질의 수',{range:this.t(period),bucket:this.app.language.duration(binSecs)});
+    const ticks=yFracs.map((_,i)=>bins[Math.round(i*last/4)].ts_ms);
+    // Across a change of the clock's offset, the times alone would read out of order.
+    const shifted=new Set(ticks.map(ms=>new Date(ms).getTimezoneOffset())).size>1;
     return {
       shown:true,empty:'',label,queriesPath,blockedPath,queriesArea:area(queriesPath),blockedArea:area(blockedPath),
       gridYs:yFracs.map(part=>y(most*part).toFixed(1)),yTicks:yFracs.map(part=>this.app.language.fmt(most*part)),
-      xTicks:yFracs.map((_,i)=>this.axisTime(bins[Math.round(i*last/4)].ts_ms,range)),
+      xTicks:ticks.map(ms=>this.axisTime(ms,range)+(shifted?' '+this.app.language.utcOffset(ms):'')),
       now:label+'. '+this.binText(history,bins[last]),picked:picked<0?'':pick.text,
-      mark:picked<0?null:{left:x+'%',top:y(bins[picked].queries)+'%',shift:`translateX(-${x}%)`,text:this.binText(history,bins[picked])}
+      // The tip goes to the half of the graph the point is not in.
+      mark:picked<0?null:{left:x+'%',top:pickedY+'%',shift:`translateX(-${x}%)`,place:pickedY<GRAPH_HEIGHT/2?'bottom:4px':'top:4px',text:this.binText(history,bins[picked])}
     };
   }
   axisTime(ms,range){
@@ -110,6 +114,8 @@ class DashboardView extends View {
   }
   /** The bins on the screen. */
   bins(){ const {history}=this.state; return history?history.points.slice(1):[]; }
+  /** Where the picked bin is among `bins`, or -1 once it has moved off the graph. */
+  pickedIndex(bins){ const pick=this.state.graphPick; return pick?bins.findIndex(bin=>bin.ts_ms===pick.at):-1; }
   pick(index){
     const bin=this.bins()[index],{history,graphPick}=this.state;
     if(!graphPick||graphPick.at!==bin.ts_ms)this.setState({graphPick:{at:bin.ts_ms,text:this.binText(history,bin)}});
@@ -122,7 +128,7 @@ class DashboardView extends View {
   /** The first arrow key picks the newest bin. */
   onGraphKey=(e)=>{
     if(e.key==='Escape')return this.unpick();
-    const bins=this.bins(),last=bins.length-1,pick=this.state.graphPick,found=pick?bins.findIndex(bin=>bin.ts_ms===pick.at):-1,at=found<0?bins.length:found;
+    const bins=this.bins(),last=bins.length-1,found=this.pickedIndex(bins),at=found<0?bins.length:found;
     const next={ArrowLeft:Math.max(0,at-1),ArrowRight:Math.min(last,at+1),Home:0,End:last}[e.key];
     if(next===undefined)return;
     e.preventDefault();this.pick(next);
@@ -132,13 +138,13 @@ class DashboardView extends View {
    * history is due. They stay still under a picked bin, whose mark does not move with them.
    */
   slideCurves(){
-    const {history,graphPick}=this.state,curves=document.getElementById('graph-curves'),before=this._drawn;
+    const {history}=this.state,curves=document.getElementById('graph-curves'),before=this._drawn;
     this._drawn=history;
     if(!curves)return;
-    const bin=history.bucket_secs*1000,moved=before&&before.range_secs===history.range_secs?(history.points[0].ts_ms-before.points[0].ts_ms)/bin:NaN;
-    if(moved===0&&!graphPick)return;
+    const held=this.pickedIndex(this.bins())>=0,bin=history.bucket_secs*1000,moved=before&&before.range_secs===history.range_secs?(history.points[0].ts_ms-before.points[0].ts_ms)/bin:NaN;
+    if(moved===0&&!held)return;
     curves.style.transition='none';curves.style.transform='none';
-    if(moved!==1||graphPick)return;
+    if(moved!==1||held)return;
     curves.style.transform=`translateX(${GRAPH_WIDTH/(history.points.length-2)}px)`;
     curves.getBoundingClientRect();
     curves.style.transition=`transform ${Math.min(history.bucket_secs,5)*0.95}s linear`;curves.style.transform='none';
@@ -240,6 +246,7 @@ class DashboardView extends View {
       graph:history?this.graph(history,graphPick):{shown:false,empty:this.t('아직 읽지 못했습니다'),label:''},
       onGraphMove:this.onGraphMove,onGraphLeave:this.unpick,onGraphKey:this.onGraphKey,
       answerRows,answersEl:this.answersEl(answerRows),transportRows:this.transportRows(metrics),
+      answersEmpty:!metrics?this.t('아직 읽지 못했습니다'):answerRows.length?'':this.t('아직 집계된 질의가 없습니다.'),
       rankings:this.rankings(top,topRules)
     };
   }

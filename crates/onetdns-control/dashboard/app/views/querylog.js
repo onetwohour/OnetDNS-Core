@@ -140,9 +140,9 @@ class QueryLogView extends View {
   qlPeriodText(){
     const search=this.state.qlSearch;
     if(!search||!search.rows)return '';
-    const moment=ms=>this.app.language.fmtMoment(ms),{since,until}=search.filter;
-    const to=moment(until==null?search.at:Math.min(search.at,Number(until)));
-    return since==null?this.tr('{time}까지',{time:to}):moment(Number(since))+' ~ '+to;
+    const moment=ms=>this.app.language.fmtMoment(ms),{since,until}=search.filter,end=until==null?search.at:Math.min(search.at,Number(until));
+    if(since!=null&&Number(since)>end)return this.tr('{time}부터: 아직 시작되지 않은 기간',{time:moment(Number(since))});
+    return since==null?this.tr('{time}까지',{time:moment(end)}):moment(Number(since))+' ~ '+moment(end);
   }
   qlLostText(){
     const {metrics,qlSearch}=this.state,fmt=n=>this.app.language.fmt(n),parts=[];
@@ -154,11 +154,12 @@ class QueryLogView extends View {
   qlRowsEl(rows,cards){
     const R=React.createElement,out=[];
     if(!rows.length)return R('div',{style:{padding:'34px 18px',textAlign:'center',color:'var(--muted)',fontSize:12.5}},this.qlEmptyText());
-    // The list gives the time of day, so each other day has its date above.
-    let day=new Date().toDateString();
+    // The list gives the time of day, so each other day, or other offset from UTC, has its date above.
+    const language=this.app.language,here=new Date().getTimezoneOffset(),clock=ms=>{const at=new Date(ms);return at.toDateString()+' '+at.getTimezoneOffset();};
+    let day=clock(Date.now());
     for(const r of rows){
-      const own=new Date(r.tsMs).toDateString();
-      if(own!==day)out.push(R('div',{key:'day-'+r.id,role:'heading','aria-level':2,style:{padding:'8px 18px',fontSize:11.5,fontWeight:600,color:'var(--muted)',background:'var(--surface2)',borderBottom:'1px solid var(--border)'}},this.app.language.fmtDay(r.tsMs)));
+      const own=clock(r.tsMs),shifted=new Date(r.tsMs).getTimezoneOffset()!==here;
+      if(own!==day)out.push(R('div',{key:'day-'+r.id,role:'heading','aria-level':2,style:{padding:'8px 18px',fontSize:11.5,fontWeight:600,color:'var(--muted)',background:'var(--surface2)',borderBottom:'1px solid var(--border)'}},language.fmtDay(r.tsMs)+(shifted?' '+language.utcOffset(r.tsMs):'')));
       day=own;
       out.push(this.qlRowEl(r,cards));
     }
@@ -170,7 +171,7 @@ class QueryLogView extends View {
     const name=R('button',{type:'button','data-readonly-safe':'','data-log-id':r.id,'aria-haspopup':'dialog',style:{flex:1,minWidth:0,maxWidth:'100%',padding:0,border:0,background:'none',fontFamily:'var(--font-mono)',fontSize:12.5,fontWeight:cards?600:400,color:'var(--fg)',textAlign:'left',overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap',cursor:'pointer'}},r.name||this.t('이름 없음'));
     const who=r.profile?r.profile+' · '+r.client:r.client;
     const type=r.qtype||'—',transport=(TRANSPORT[r.transport]||{label:r.transport}).label;
-    const latency=language.fmtLatency(r.latencyUs),latencyColor=language.latColorFor(r.latencyUs);
+    const latency=language.fmtLatency(r.latencyUs||null),latencyColor=language.latColorFor(r.latencyUs);
     const result=R('span',{style:{flex:'0 0 auto',fontSize:11,fontWeight:700,color:act.c,background:act.bg,padding:'2px 8px',borderRadius:3}},this.t(act.label));
     const toggle=this.qlRuleButtonEl(r,cards?28:26);
     const open=event=>{event.currentTarget.querySelector('[data-log-id]').focus({preventScroll:true});this.app.detail.openExplainFor(r);};
@@ -210,7 +211,7 @@ class QueryLogView extends View {
     });
     return {
       isQuerylog:true,
-      qlTable:!cards, qlColumns:QL_COLUMNS, qlInnerStyle:`min-width:${cards?0:724}px`, qlScrollStyle:cards?'':'max-height:calc(100vh - 240px);overflow-y:auto;overflow-x:hidden',
+      qlTable:!cards, qlColumns:QL_COLUMNS, qlInnerStyle:`min-width:${cards?0:724}px`, qlScrollClass:cards?'':'od-qlscroll',
       qlRows:this.qlRowsEl(rows,cards), qlMoreBtn:this.qlMoreEl(more), actionFilters,
       qlDropdowns:this.qlDropdowns(), qlCustomRange:f.qlRange==='custom',
       qlStatus:status, qlLost:lost, qlPeriod:period, qlSearching:!!s.qlSearch, refreshQl:()=>this.scheduleQlSearch(0),

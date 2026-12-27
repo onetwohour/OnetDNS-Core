@@ -70,6 +70,9 @@
   [data-mobile="true"] [data-mhdr]{ gap:8px !important; }
   [data-mobile="true"] [data-hc]{ border:0 !important; }
   [data-mobile="true"] [data-mbusy], .od-unseen{ position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); }
+  .od-view-title{ margin:0; min-width:0; font-weight:600; letter-spacing:-.012em; color:var(--fg); line-height:1.15; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  [data-mobile="true"] .od-view-title{ display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2; white-space:normal; }
+  [data-mobile="true"] .od-view-title:lang(ko){ word-break:keep-all; }
   .od-page{ max-width:1120px; margin:0 auto; display:flex; flex-direction:column; gap:16px; min-width:0; }
   .od-cols{ display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,440px),1fr)); gap:16px; align-items:start; }
   .od-card{ background:var(--surface); border:1px solid var(--border); border-radius:6px; min-width:0; overflow:hidden; }
@@ -96,6 +99,7 @@
   .od-input > input:focus-visible{ outline:none; }
   .od-btn{ padding:8px 12px; border:1px solid var(--border); border-radius:4px; background:var(--surface); color:var(--fg2); font:inherit; font-size:12.5px; font-weight:600; cursor:pointer; white-space:nowrap; }
   .od-scroll{ overflow-x:auto; overflow-y:hidden; min-width:0; }
+  .od-qlscroll{ max-height:calc(100vh - 240px); overflow-y:auto; overflow-x:hidden; }
   .od-th{ display:grid; padding:10px 20px; border-bottom:1px solid var(--border); font-size:12px; font-weight:600; color:var(--muted); }
   .od-tr{ display:grid; align-items:center; padding:12px 20px; border-bottom:1px solid var(--border); animation:odRowGrow .42s cubic-bezier(.4,0,.2,1); }
   .od-tr:last-child{ border-bottom:0; }
@@ -124,7 +128,7 @@
   .od-picker{ z-index:71; padding:6px; background:var(--surface2); }
   .od-option{ display:flex; align-items:center; gap:8px; width:100%; padding:9px 12px; border:0; border-radius:3px; background:transparent; color:var(--fg2); font:inherit; font-size:13px; font-weight:500; text-align:left; overflow-wrap:anywhere; cursor:pointer; }
   .od-option.on{ background:var(--accent-bg); color:var(--accent); font-weight:700; }
-  .od-help{ --top:clamp(8px,calc(100dvh - 160px),84px); z-index:51; top:var(--top); left:282px; width:388px; max-width:calc(100vw - 316px); max-height:calc(100dvh - var(--top) - 8px); padding:20px 22px; }
+  .od-help{ --top:clamp(8px,calc(100dvh - 160px),84px); z-index:51; top:var(--top); left:282px; width:388px; max-width:calc(100vw - 316px); max-height:calc(100dvh - var(--top) - 8px); padding:20px 22px; display:flex; flex-direction:column; overflow:hidden; }
   [data-mobile="true"] .od-help{ --top:clamp(8px,calc(100dvh - 160px),56px); left:12px; right:12px; width:auto; max-width:none; }
   .od-menu{ z-index:51; top:70px; right:34px; width:238px; max-width:calc(100vw - 42px); max-height:calc(100dvh - 78px); padding:7px; }
   .od-toasts{ position:fixed; z-index:100; left:50%; bottom:16px; transform:translateX(-50%); display:flex; flex-direction:column; align-items:center; gap:8px; width:max-content; max-width:min(96vw,640px); max-height:calc(100dvh - 32px); padding:10px; overflow-y:auto; }
@@ -139,7 +143,8 @@
   .od-confirm-text{ flex:1 1 auto; min-height:0; overflow-y:auto; padding:20px 22px 4px; line-height:1.55; overflow-wrap:anywhere; }
   .od-draft{ position:sticky; top:0; z-index:12; max-width:1120px; margin:0 auto 16px; display:flex; flex-wrap:wrap; align-items:center; gap:10px; padding:12px 14px; border:1px solid var(--accent-bd); border-radius:4px; background:var(--accent-bg); box-shadow:0 8px 24px rgba(15,17,21,.12); font-size:12px; }
   .od-draft-names{ flex:1 1 200px; min-width:min(100%,200px); max-height:54px; overflow-y:auto; overflow-wrap:anywhere; color:var(--fg2); }
-  @media (max-height:480px){ .od-draft{ position:static; } }
+  @media (max-height:480px){ .od-draft{ position:static; } .od-qlscroll{ max-height:none; } }
+  .od-close{ flex:0 0 32px; width:32px; height:32px; padding:0; border-radius:4px; border:1px solid var(--border); background:var(--surface); cursor:pointer; display:flex; align-items:center; justify-content:center; color:var(--fg2); }
   .od-btn-primary{ padding:9px 16px; border:1px solid transparent; border-radius:4px; background:var(--accent); color:var(--on-accent); font:inherit; font-size:13px; font-weight:600; cursor:pointer; white-space:nowrap; }
 </style>
 </helmet>
@@ -188,19 +193,18 @@
       <sc-if value="{{ mobile }}"><button onClick="{{ toggleNav }}" title="메뉴" aria-controls="primary-navigation" aria-expanded="{{ navOpen }}" style="width: 40px; height: 40px; border: 1px solid var(--border); background: var(--surface); cursor: pointer; display: flex; align-items: center; justify-content: center; color: var(--fg2); flex: 0 0 40px; border-width: 0px"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M3 6h18M3 12h18M3 18h18"></path></svg></button></sc-if>
       <div style="min-width:0;flex:0 1 auto">
         <div style="display:flex;align-items:center;gap:9px;flex-wrap:nowrap">
-          <h1 id="view-title" tabIndex="-1" style="outline:none;margin:0;min-width:0;font-size:{{ titleSize }};font-weight:600;letter-spacing:-.012em;color:var(--fg);line-height:1.15;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">{{ viewTitle }}</h1>
-          <button onClick="{{ toggleHelp }}" title="도움말" aria-haspopup="dialog" aria-expanded="{{ helpOpen }}" aria-controls="help-dialog" style="flex:0 0 auto;width:21px;height:21px;border-radius:50%;border:1px solid var(--border);background:var(--surface);cursor:pointer;display:flex;align-items:center;justify-content:center;color:var(--muted);padding:0;flex:0 0 21px"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9.2 9a2.8 2.8 0 0 1 5.5.6c0 1.9-2.8 2.2-2.8 4M12 17.5h.01"></path></svg></button>
+          <h1 id="view-title" tabIndex="-1" class="od-view-title" style="font-size:{{ titleSize }}">{{ viewTitle }}</h1>
+          <button onClick="{{ toggleHelp }}" title="도움말" aria-haspopup="dialog" aria-expanded="{{ helpOpen }}" aria-controls="{{ helpControls }}" style="flex:0 0 auto;width:21px;height:21px;border-radius:50%;border:1px solid var(--border);background:var(--surface);cursor:pointer;display:flex;align-items:center;justify-content:center;color:var(--muted);padding:0;flex:0 0 21px"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9.2 9a2.8 2.8 0 0 1 5.5.6c0 1.9-2.8 2.2-2.8 4M12 17.5h.01"></path></svg></button>
         </div>
         <sc-if value="{{ desktop }}"><p style="margin:3px 0 0;font-size:12.5px;color:var(--muted);font-weight:500">{{ viewSub }}</p></sc-if>
       </div>
-      <div style="flex:1"></div>
-      <div role="status" aria-live="polite" style="display:flex;min-width:0"><sc-if value="{{ activityShown }}"><span style="display:flex;align-items:center;gap:7px;font-size:11.5px;font-weight:500;color:var(--muted);white-space:nowrap;animation:odSlideIn .2s ease .3s both"><svg aria-hidden="true" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" style="animation:odSpin .8s linear infinite"><path d="M21 12a9 9 0 1 1-6.2-8.6"></path></svg><span data-mbusy="">{{ activityLabel }}</span></span></sc-if></div>
+      <div role="status" aria-live="polite" style="display:flex;justify-content:flex-end;flex:1;min-width:0"><sc-if value="{{ activityShown }}"><span style="display:flex;align-items:center;gap:7px;font-size:11.5px;font-weight:500;color:var(--muted);white-space:nowrap;animation:odSlideIn .2s ease .3s both"><svg aria-hidden="true" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" style="animation:odSpin .8s linear infinite"><path d="M21 12a9 9 0 1 1-6.2-8.6"></path></svg><span data-mbusy="">{{ activityLabel }}</span></span></sc-if></div>
 
       <button data-hc="" onClick="{{ langDD.toggle }}" onKeyDown="{{ langDD.keyDown }}" aria-haspopup="listbox" aria-expanded="{{ langDD.open }}" aria-controls="{{ langDD.controls }}" aria-label="{{ langTitle }}" title="{{ langTitle }}" style="height: 38px; padding: 0 10px 0 12px; border: 1px solid var(--border); background: var(--surface); cursor: pointer; display: flex; align-items: center; justify-content: center; gap: 6px; color: var(--fg2); border-radius: 3px; font: inherit; font-size: 12px; font-weight: 700; letter-spacing: .04em">{{ langLabel }}<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"></path></svg></button>
 
       <button data-hc="" onClick="{{ toggleTheme }}" title="{{ themeTitle }}" style="width: 38px; height: 38px; border: 1px solid var(--border); background: var(--surface); cursor: pointer; display: flex; align-items: center; justify-content: center; color: var(--fg2); border-radius: 3px">{{ themeIcon }}</button>
 
-      <button data-hc="" onClick="{{ toggleAccount }}" aria-haspopup="menu" aria-expanded="{{ accountOpen }}" aria-controls="account-menu" style="display: flex; align-items: center; gap: 9px; padding: 7px 12px 7px 9px; border: 1px solid var(--border); cursor: pointer; font: inherit; opacity: 1; background-color: var(--surface2); padding-left: 9px; border-radius: 3px">
+      <button data-hc="" onClick="{{ toggleAccount }}" aria-haspopup="menu" aria-expanded="{{ accountOpen }}" aria-controls="{{ accountControls }}" style="display: flex; align-items: center; gap: 9px; padding: 7px 12px 7px 9px; border: 1px solid var(--border); cursor: pointer; font: inherit; opacity: 1; background-color: var(--surface2); padding-left: 9px; border-radius: 3px">
         <span style="width:27px;height:27px;border-radius:2px;background:var(--accent);display:flex;align-items:center;justify-content:center;color:var(--on-accent);font-size:13px;font-weight:600">{{ accountInitial }}</span>
         <sc-if value="{{ desktop }}"><span style="line-height:1.1;text-align:left">
           <span style="display:block;font-size:12px;font-weight:500;color:var(--fg)">{{ accountName }}</span>
@@ -287,7 +291,7 @@
                   <sc-if value="{{ graph.mark }}">
                     <div aria-hidden="true" style="position:absolute;top:0;bottom:0;left:{{ graph.mark.left }};width:1px;background:var(--fg2);pointer-events:none"></div>
                     <div aria-hidden="true" style="position:absolute;left:{{ graph.mark.left }};top:{{ graph.mark.top }};width:9px;height:9px;border-radius:50%;background:var(--accent);border:2px solid var(--surface);pointer-events:none;transform:translate(-50%,-50%);box-shadow:0 0 0 3px color-mix(in srgb,var(--accent) 22%,transparent)"></div>
-                    <div id="graph-tip" aria-hidden="true" style="position:absolute;top:4px;left:{{ graph.mark.left }};transform:{{ graph.mark.shift }};width:max-content;max-width:100%;pointer-events:none;background:var(--fg);color:var(--bg);font-family:var(--font-mono);font-size:12px;font-weight:600;padding:5px 9px;border-radius:2px;box-shadow:var(--shadow);z-index:4">{{ graph.mark.text }}</div>
+                    <div id="graph-tip" aria-hidden="true" style="position:absolute;{{ graph.mark.place }};left:{{ graph.mark.left }};transform:{{ graph.mark.shift }};width:max-content;max-width:100%;pointer-events:none;background:var(--fg);color:var(--bg);font-family:var(--font-mono);font-size:12px;font-weight:600;padding:5px 9px;border-radius:2px;box-shadow:var(--shadow);z-index:4">{{ graph.mark.text }}</div>
                   </sc-if>
                 </div>
                 <div class="od-ticks"><sc-for list="{{ graph.xTicks }}" as="t" hint-placeholder-count="5"><span>{{ t }}</span></sc-for></div>
@@ -304,6 +308,7 @@
               <div class="od-body" style="display:flex;flex-wrap:wrap;align-items:center;gap:16px">
                 {{ answersEl }}
                 <div style="flex:1 1 210px;display:flex;flex-direction:column;gap:9px">
+                  <sc-if value="{{ answersEmpty }}"><div class="od-sub" style="margin:0">{{ answersEmpty }}</div></sc-if>
                   <sc-for list="{{ answerRows }}" as="a" key="{{ a.kind }}" hint-placeholder-count="3">
                     <div style="display:flex;align-items:center;gap:9px;font-size:12px">
                       <span style="width:9px;height:9px;border-radius:4px;background:{{ a.color }};flex:0 0 9px"></span>
@@ -383,7 +388,7 @@
           </div>
           <div class="od-scroll">
             <div style="{{ qlInnerStyle }}">
-              <div style="{{ qlScrollStyle }}">
+              <div class="{{ qlScrollClass }}">
                 <sc-if value="{{ qlTable }}"><div style="display:grid;grid-template-columns:{{ qlColumns }};padding:10px 18px;border-bottom:1px solid var(--border);font-size:12px;font-weight:600;color:var(--muted);background:var(--surface);position:sticky;top:0;z-index:1">
                   <span>시각</span><span>도메인</span><span>클라이언트</span><span>유형</span><span>전송</span><span style="text-align:right;padding-right:12px">지연</span><span style="text-align:right">결과</span><span></span>
                 </div></sc-if>
@@ -408,7 +413,7 @@
           <div class="od-head"><span class="od-title">필터 목록</span><span class="od-desc">{{ rulesInUse }}</span>
             <div class="od-actions">
               <button type="button" onClick="{{ listRefreshDD.toggle }}" onKeyDown="{{ listRefreshDD.keyDown }}" aria-haspopup="listbox" aria-expanded="{{ listRefreshDD.open }}" aria-controls="{{ listRefreshDD.controls }}" aria-label="{{ listRefreshDD.name }}" class="od-input od-pick" style="flex:0 0 auto;min-width:120px">{{ listRefreshDD.label }}</button>
-              <button onClick="{{ refreshLists }}" class="od-btn" style="display:flex;align-items:center;gap:7px">{{ listBtnIcon }}{{ listBtnLabel }}</button>
+              <button onClick="{{ refreshLists }}" aria-disabled="{{ listsUpdating }}" class="od-btn" style="display:flex;align-items:center;gap:7px">{{ listBtnIcon }}{{ listBtnLabel }}</button>
             </div>
           </div>
           <div class="od-band" data-mform="" data-submit-enter="">
@@ -429,7 +434,7 @@
                   <sc-if value="{{ b.failure }}"><div class="od-sub" style="color:var(--warn)">{{ b.failure }}</div></sc-if>
                 </div>
                 <div class="od-figures"><div class="od-mono">{{ b.rules }}</div><div class="od-sub">규칙 · {{ b.updated }}{{ b.hits }}</div></div>
-                <button onClick="{{ b.onUpdate }}" disabled="{{ b.updateOff }}" aria-label="{{ b.updateLabel }}" title="{{ b.updateTitle }}" class="od-btn" style="width:32px;height:32px;padding:0;display:flex;align-items:center;justify-content:center;color:var(--accent)">{{ b.updateIcon }}</button>
+                <button onClick="{{ b.onUpdate }}" disabled="{{ b.updateOff }}" aria-disabled="{{ b.updating }}" aria-label="{{ b.updateLabel }}" title="{{ b.updateTitle }}" class="od-btn" style="width:32px;height:32px;padding:0;display:flex;align-items:center;justify-content:center;color:var(--accent)">{{ b.updateIcon }}</button>
                 <sc-if value="{{ b.editable }}"><button onClick="{{ b.onRemove }}" aria-label="{{ b.removeLabel }}" class="od-btn" style="width:32px;height:32px;padding:0;display:flex;align-items:center;justify-content:center;color:var(--muted)"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M3 6h18M8 6V4h8v2m-9 0v14a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1V6"></path></svg></button></sc-if>
                 <sc-if value="{{ !b.editable }}"><span aria-hidden="true" style="width:32px;flex:0 0 32px"></span></sc-if>
               </div>
@@ -536,7 +541,7 @@
               <div class="od-tr" style="grid-template-columns:1.4fr 1.6fr 1fr 110px 120px;min-width:660px">
                 <div style="display:flex;align-items:center;gap:10px;min-width:0">
                   <span style="width:30px;height:30px;border-radius:4px;background:var(--accent-bg);display:flex;align-items:center;justify-content:center;color:var(--accent);flex:0 0 30px"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="2" width="14" height="20" rx="2"></rect><path d="M11 18h2"></path></svg></span>
-                  <span class="od-label" style="min-width:0;overflow-wrap:anywhere">{{ c.name }}</span><sc-if value="{{ c.applying }}"><span class="od-sub" style="margin:0 0 0 8px">적용 중…</span></sc-if>
+                  <span class="od-label" style="min-width:0;overflow-wrap:anywhere;white-space:pre-wrap">{{ c.name }}</span><sc-if value="{{ c.applying }}"><span class="od-sub" style="margin:0 0 0 8px">적용 중…</span></sc-if>
                 </div>
                 <div style="display:flex;flex-wrap:wrap;align-items:center;gap:4px 6px;min-width:0">
                   <span class="od-mono" style="font-size:12px;color:var(--fg2);min-width:0;overflow-wrap:anywhere">{{ c.idsStr }}</span>
@@ -794,15 +799,15 @@
               <input class="od-input od-mono" aria-label="{{ z.valueName }}" data-k="{{ z.valueKey }}" value="{{ z.value }}" onInput="{{ onForm }}" placeholder="value">
               <button type="button" data-enter-submit="" onClick="{{ z.onAdd }}" aria-label="{{ z.addName }}" class="od-btn-primary">레코드 추가</button>
             </div></sc-if>
-            <div class="od-scroll">
-              <div class="od-th" style="grid-template-columns:minmax(150px,1fr) 80px 76px minmax(0,2fr) 20px;gap:12px;min-width:620px"><span>이름</span><span>유형</span><span>TTL</span><span>값</span><span></span></div>
+            <div class="od-scroll" role="table" aria-label="{{ z.origin }}">
+              <div class="od-th" role="row" style="grid-template-columns:minmax(150px,1fr) 80px 76px minmax(0,2fr) 20px;gap:12px;min-width:620px"><span role="columnheader">이름</span><span role="columnheader">유형</span><span role="columnheader">TTL</span><span role="columnheader">값</span><span role="columnheader"><span class="od-unseen">삭제</span></span></div>
               <sc-for list="{{ z.records }}" as="r" key="{{ r.key }}" hint-placeholder-count="4">
-                <div class="od-tr" style="grid-template-columns:minmax(150px,1fr) 80px 76px minmax(0,2fr) 20px;gap:12px;min-width:620px;overflow-wrap:anywhere">
-                  <span class="od-mono" style="font-size:13px;color:var(--fg)">{{ r.name }}</span>
-                  <span class="od-mono" style="font-size:12px;font-weight:700;color:{{ r.color }}">{{ r.type }}</span>
-                  <span class="od-mono" style="font-size:12px;color:var(--muted)">{{ r.ttl }}</span>
-                  <span class="od-mono" style="font-size:12.5px;color:var(--fg2);white-space:pre-wrap">{{ r.value }}</span>
-                  <sc-if value="{{ r.removable }}"><button onClick="{{ r.onRemove }}" aria-label="{{ r.removeName }}" style="background:none;border:0;cursor:pointer;color:var(--faint);padding:2px;display:flex;justify-self:end"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18"></path></svg></button></sc-if>
+                <div class="od-tr" role="row" style="grid-template-columns:minmax(150px,1fr) 80px 76px minmax(0,2fr) 20px;gap:12px;min-width:620px;overflow-wrap:anywhere">
+                  <span role="cell" class="od-mono" style="font-size:13px;color:var(--fg)">{{ r.name }}</span>
+                  <span role="cell" class="od-mono" style="font-size:12px;font-weight:700;color:{{ r.color }}">{{ r.type }}</span>
+                  <span role="cell" class="od-mono" style="font-size:12px;color:var(--muted)">{{ r.ttl }}</span>
+                  <span role="cell" class="od-mono" style="font-size:12.5px;color:var(--fg2);white-space:pre-wrap">{{ r.value }}</span>
+                  <span role="cell" style="display:flex;justify-content:flex-end"><sc-if value="{{ r.removable }}"><button onClick="{{ r.onRemove }}" aria-label="{{ r.removeName }}" style="background:none;border:0;cursor:pointer;color:var(--faint);padding:2px;display:flex"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18"></path></svg></button></sc-if></span>
                 </div>
               </sc-for>
             </div>
@@ -823,34 +828,38 @@
       <sc-if value="{{ isDhcp }}">
       <div class="od-page">
         <section class="od-card">
-          <div class="od-head"><span class="od-title">IPv4 임대</span></div>
+          <div class="od-head"><span id="dhcp-v4-title" class="od-title">IPv4 임대</span></div>
           <div class="od-scroll">
-            <div class="od-th" style="grid-template-columns:130px 220px 170px 110px 1fr 90px;min-width:880px"><span>IP</span><span>식별자</span><span>MAC</span><span>장치 제조사</span><span>호스트명</span><span style="text-align:right">남은 시간</span></div>
+            <div role="table" aria-labelledby="dhcp-v4-title">
+            <div class="od-th" role="row" style="grid-template-columns:130px 220px 170px 110px minmax(0,1fr) 90px;min-width:880px"><span role="columnheader">IP</span><span role="columnheader">식별자</span><span role="columnheader">MAC</span><span role="columnheader">장치 제조사</span><span role="columnheader">호스트명</span><span role="columnheader" style="text-align:right">남은 시간</span></div>
             <sc-for list="{{ leasesV4 }}" as="l" hint-placeholder-count="4">
-              <div class="od-tr" style="grid-template-columns:130px 220px 170px 110px 1fr 90px;min-width:880px">
-                <span class="od-mono" style="font-size:13px;color:var(--fg)">{{ l.ip }}</span>
-                <span class="od-mono" style="font-size:12px;color:var(--fg2);overflow:hidden;text-overflow:ellipsis" title="{{ l.identity }}">{{ l.identity }}</span>
-                <span class="od-mono" style="font-size:12px;color:var(--fg2)">{{ l.mac }}</span>
-                <span style="font-size:12.5px;color:var(--muted)">{{ l.vendor }}</span>
-                <span style="font-size:13px;color:var(--fg2)">{{ l.hostname }}</span>
-                <span class="od-mono" style="font-size:12px;color:var(--muted);text-align:right">{{ l.remaining }}</span>
+              <div class="od-tr" role="row" style="grid-template-columns:130px 220px 170px 110px minmax(0,1fr) 90px;min-width:880px;overflow-wrap:anywhere">
+                <span role="cell" class="od-mono" style="font-size:13px;color:var(--fg)">{{ l.ip }}</span>
+                <span role="cell" class="od-mono" style="font-size:12px;color:var(--fg2)">{{ l.identity }}</span>
+                <span role="cell" class="od-mono" style="font-size:12px;color:var(--fg2)">{{ l.mac }}</span>
+                <span role="cell" style="font-size:12.5px;color:var(--muted)">{{ l.vendor }}</span>
+                <span role="cell" style="font-size:13px;color:var(--fg2)">{{ l.hostname }}</span>
+                <span role="cell" class="od-mono" style="font-size:12px;color:var(--muted);text-align:right">{{ l.remaining }}</span>
               </div>
             </sc-for>
+            </div>
             <sc-if value="{{ !hasLeasesV4 }}"><div class="od-empty">{{ leaseV4Empty }}</div></sc-if>
           </div>
         </section>
         <section class="od-card">
-          <div class="od-head"><span class="od-title">IPv6 임대</span></div>
+          <div class="od-head"><span id="dhcp-v6-title" class="od-title">IPv6 임대</span></div>
           <div class="od-scroll">
-            <div class="od-th" style="grid-template-columns:150px 1fr 90px 90px;min-width:560px"><span>IP</span><span>DUID</span><span>IAID</span><span style="text-align:right">남은 시간</span></div>
+            <div role="table" aria-labelledby="dhcp-v6-title">
+            <div class="od-th" role="row" style="grid-template-columns:minmax(0,1fr) minmax(0,1fr) 90px 90px;column-gap:12px;min-width:560px"><span role="columnheader">IP</span><span role="columnheader">DUID</span><span role="columnheader">IAID</span><span role="columnheader" style="text-align:right">남은 시간</span></div>
             <sc-for list="{{ leasesV6 }}" as="l" hint-placeholder-count="2">
-              <div class="od-tr" style="grid-template-columns:150px 1fr 90px 90px;min-width:560px">
-                <span class="od-mono" style="font-size:13px;color:var(--fg)">{{ l.ip }}</span>
-                <span class="od-mono" style="font-size:12px;color:var(--fg2)">{{ l.duid }}</span>
-                <span class="od-mono" style="font-size:12px;color:var(--fg2)">{{ l.iaid }}</span>
-                <span class="od-mono" style="font-size:12px;color:var(--muted);text-align:right">{{ l.remaining }}</span>
+              <div class="od-tr" role="row" style="grid-template-columns:minmax(0,1fr) minmax(0,1fr) 90px 90px;column-gap:12px;min-width:560px;overflow-wrap:anywhere">
+                <span role="cell" class="od-mono" style="font-size:13px;color:var(--fg)">{{ l.ip }}</span>
+                <span role="cell" class="od-mono" style="font-size:12px;color:var(--fg2)">{{ l.duid }}</span>
+                <span role="cell" class="od-mono" style="font-size:12px;color:var(--fg2)">{{ l.iaid }}</span>
+                <span role="cell" class="od-mono" style="font-size:12px;color:var(--muted);text-align:right">{{ l.remaining }}</span>
               </div>
             </sc-for>
+            </div>
             <sc-if value="{{ !hasLeasesV6 }}"><div class="od-empty">{{ leaseV6Empty }}</div></sc-if>
           </div>
         </section>
@@ -921,7 +930,7 @@
               </div></sc-if>
               <sc-if value="{{ !hasRaftPeerEntry }}"><div class="od-sub">Raft 통신 수신 주소가 설정되어 있지 않습니다.</div></sc-if>
             </div></sc-if>
-            <sc-if value="{{ !hasRaftKey }}"><div class="od-sub">Raft 서명 키가 설정되어 있지 않습니다.</div></sc-if>
+            <sc-if value="{{ !hasRaftKey }}"><div class="od-sub">{{ raftKeyNote }}</div></sc-if>
           </div>
         </section>
         <section class="od-card">
@@ -931,13 +940,15 @@
               <div class="od-row" style="animation:odRowGrow .42s cubic-bezier(.4,0,.2,1)">
                 <span style="width:8px;height:8px;border-radius:50%;flex:0 0 8px;background:{{ p.dot }}"></span>
                 <span class="od-main od-mono" style="font-size:13px;color:var(--fg)">{{ p.url }}</span>
-                <span style="font-size:12px;font-weight:600;color:var(--muted)">{{ p.role }}</span>
-                <span class="od-mono" style="font-size:12.5px;color:var(--fg2)">{{ p.versionLabel }}</span>
-                <span class="od-mono" style="font-size:12.5px;color:var(--fg2);min-width:54px;text-align:right">{{ p.rttLabel }}</span>
-                <span style="font-size:12.5px;font-weight:600;color:{{ p.labelColor }};min-width:64px;text-align:right">{{ p.label }}</span>
+                <span class="od-figures" style="display:flex;align-items:center;gap:12px">
+                  <span style="font-size:12px;font-weight:600;color:var(--muted)">{{ p.role }}</span>
+                  <span class="od-mono" style="font-size:12.5px;color:var(--fg2)">{{ p.versionLabel }}</span>
+                  <span class="od-mono" style="font-size:12.5px;color:var(--fg2);min-width:54px;text-align:right">{{ p.rttLabel }}</span>
+                  <span style="font-size:12.5px;font-weight:600;color:{{ p.labelColor }};min-width:64px;text-align:right">{{ p.label }}</span>
+                </span>
               </div>
             </sc-for>
-            <sc-if value="{{ !hasPeers }}"><div class="od-empty">연결된 피어 노드가 없습니다.</div></sc-if>
+            <sc-if value="{{ !hasPeers }}"><div class="od-empty">{{ peersEmpty }}</div></sc-if>
           </div>
         </section>
         <section class="od-card">
@@ -1036,26 +1047,28 @@
         </section>
         <section class="od-card">
           <div class="od-head">
-            <span class="od-title">관리 작업 기록</span>
+            <span id="audit-title" class="od-title">관리 작업 기록</span>
             <button data-readonly-safe="" onClick="{{ refreshAudit }}" class="od-btn" style="margin-left:auto;display:flex;align-items:center;gap:6px;color:var(--accent)"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-3-6.7L21 8M21 3v5h-5"></path></svg>새로고침</button>
           </div>
           <sc-if value="{{ hasAudit }}">
             <div style="overflow:auto;max-height:360px">
-              <div style="display:grid;grid-template-columns:180px 95px 60px minmax(160px,.9fr) minmax(200px,1.2fr) 72px 64px;gap:10px;padding:10px 20px;border-bottom:1px solid var(--border);background:var(--surface);font-size:12px;font-weight:600;color:var(--muted);position:sticky;top:0;z-index:1"><span>시각</span><span>사용자</span><span>동작</span><span>경로</span><span>상세 내용</span><span>권한</span><span>상태</span></div>
+            <div role="table" aria-labelledby="audit-title" style="min-width:min-content">
+              <div role="row" style="display:grid;grid-template-columns:180px 95px 60px minmax(160px,.9fr) minmax(200px,1.2fr) 72px 64px;gap:10px;padding:10px 20px;border-bottom:1px solid var(--border);background:var(--surface);font-size:12px;font-weight:600;color:var(--muted);position:sticky;top:0;z-index:1"><span role="columnheader">시각</span><span role="columnheader">사용자</span><span role="columnheader">동작</span><span role="columnheader">경로</span><span role="columnheader">상세 내용</span><span role="columnheader">권한</span><span role="columnheader">상태</span></div>
               <sc-for list="{{ auditRows }}" as="a" hint-placeholder-count="4">
-                <div style="display:grid;grid-template-columns:180px 95px 60px minmax(160px,.9fr) minmax(200px,1.2fr) 72px 64px;gap:10px;padding:10px 20px;border-bottom:1px solid var(--border);align-items:center;font-size:12px">
-                  <span style="font-family:var(--font-mono);color:var(--muted)">{{ a.time }}</span>
-                  <span title="{{ a.actorTitle }}" style="font-family:var(--font-mono);color:var(--fg);min-width:0;overflow-wrap:anywhere">{{ a.actor }}</span>
-                  <span style="display:flex;flex-direction:column;min-width:0"><span style="font-family:var(--font-mono);font-weight:700;color:var(--fg2)">{{ a.method }}</span><span style="font-size:11px;color:var(--muted)">{{ a.actionLabel }}</span></span>
-                  <span style="font-family:var(--font-mono);color:var(--fg);min-width:0;overflow-wrap:anywhere">{{ a.path }}</span>
-                  <span style="font-family:var(--font-mono);color:var(--fg2);min-width:0;overflow-wrap:anywhere">{{ a.detail }}</span>
-                  <span title="{{ a.roleLabel }}" style="font-family:var(--font-mono);color:var(--fg2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">{{ a.roleLabel }}</span>
-                  <span style="justify-self:start;font-family:var(--font-mono);font-weight:700;color:{{ a.statusColor }};background:{{ a.statusBg }};padding:2px 8px;border-radius:4px">{{ a.status }}</span>
+                <div role="row" style="display:grid;grid-template-columns:180px 95px 60px minmax(160px,.9fr) minmax(200px,1.2fr) 72px 64px;gap:10px;padding:10px 20px;border-bottom:1px solid var(--border);align-items:center;font-size:12px">
+                  <span role="cell" style="font-family:var(--font-mono);color:var(--muted)">{{ a.time }}</span>
+                  <span role="cell" title="{{ a.actorTitle }}" style="font-family:var(--font-mono);color:var(--fg);min-width:0;overflow-wrap:anywhere">{{ a.actor }}</span>
+                  <span role="cell" style="display:flex;flex-direction:column;min-width:0"><span style="font-family:var(--font-mono);font-weight:700;color:var(--fg2)">{{ a.method }}</span><span style="font-size:11px;color:var(--muted)">{{ a.actionLabel }}</span></span>
+                  <span role="cell" style="font-family:var(--font-mono);color:var(--fg);min-width:0;overflow-wrap:anywhere">{{ a.path }}</span>
+                  <span role="cell" style="font-family:var(--font-mono);color:var(--fg2);min-width:0;overflow-wrap:anywhere">{{ a.detail }}</span>
+                  <span role="cell" title="{{ a.roleLabel }}" style="font-family:var(--font-mono);color:var(--fg2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">{{ a.roleLabel }}</span>
+                  <span role="cell" style="justify-self:start;font-family:var(--font-mono);font-weight:700;color:{{ a.statusColor }};background:{{ a.statusBg }};padding:2px 8px;border-radius:4px">{{ a.status }}</span>
                 </div>
               </sc-for>
             </div>
+            </div>
           </sc-if>
-          <sc-if value="{{ !hasAudit }}"><div class="od-empty">기록된 관리 작업이 없습니다.</div></sc-if>
+          <sc-if value="{{ !hasAudit }}"><div class="od-empty">{{ auditEmpty }}</div></sc-if>
         </section>
       </div>
       </sc-if>
@@ -1071,7 +1084,7 @@
               <sc-if value="{{ settingsReady }}">
               <div style="display:grid;grid-template-columns:{{ g2 }};gap:12px;margin-bottom:16px">
                 <sc-for list="{{ cfgNums }}" as="f" hint-placeholder-count="5">
-                  <div><label for="{{ f.id }}" style="display:block;font-size:12px;font-weight:600;color:var(--muted);margin-bottom:5px">{{ f.label }}<sc-if value="{{ f.unit }}"><span id="{{ f.unitId }}" style="margin-left:4px;color:var(--faint);font-weight:500">({{ f.unit }})</span></sc-if></label><div style="display:flex;align-items:center;gap:6px"><input id="{{ f.id }}" value="{{ f.value }}" aria-label="{{ f.label }}" aria-describedby="{{ f.describedBy }}" placeholder="(기본값)" onInput="{{ f.onInput }}" onBlur="{{ f.onBlur }}" class="od-input od-mono" style="flex:1;width:100%;min-width:0"><sc-if value="{{ f.unitDd }}"><button type="button" id="{{ f.unitDd.id }}" onClick="{{ f.unitDd.toggle }}" onKeyDown="{{ f.unitDd.keyDown }}" aria-haspopup="listbox" aria-expanded="{{ f.unitDd.open }}" aria-controls="{{ f.unitDd.controls }}" aria-label="{{ f.unitDd.name }}" class="od-input od-pick" style="flex:0 0 96px;min-width:0">{{ f.unitDd.label }}</button></sc-if></div><div id="{{ f.helpId }}" style="font-size:12px;color:var(--muted);line-height:1.4;margin-top:5px">{{ f.help }}</div></div>
+                  <div><label for="{{ f.id }}" style="display:block;font-size:12px;font-weight:600;color:var(--muted);margin-bottom:5px">{{ f.label }}<sc-if value="{{ f.unit }}"><span id="{{ f.unitId }}" style="margin-left:4px;color:var(--faint);font-weight:500">({{ f.unit }})</span></sc-if></label><div style="display:flex;align-items:center;gap:6px"><input id="{{ f.id }}" value="{{ f.value }}" aria-label="{{ f.label }}" aria-describedby="{{ f.describedBy }}" placeholder="(기본값)" onInput="{{ f.onInput }}" onBlur="{{ f.onBlur }}" class="od-input od-mono" style="flex:1;width:100%;min-width:0"><sc-if value="{{ f.unitDd }}"><button type="button" id="{{ f.unitDd.id }}" onClick="{{ f.unitDd.toggle }}" onKeyDown="{{ f.unitDd.keyDown }}" aria-haspopup="listbox" aria-expanded="{{ f.unitDd.open }}" aria-controls="{{ f.unitDd.controls }}" aria-label="{{ f.unitDd.name }}" class="od-input od-pick" style="flex:0 0 auto;min-width:96px">{{ f.unitDd.label }}</button></sc-if></div><div id="{{ f.helpId }}" style="font-size:12px;color:var(--muted);line-height:1.4;margin-top:5px">{{ f.help }}</div></div>
                 </sc-for>
               </div>
               <label style="display:block;font-size:12px;font-weight:600;color:var(--muted);margin-bottom:7px">차단 시 응답 방식</label>
@@ -1080,7 +1093,7 @@
               </div>
               <div style="margin-top:6px">
                 <sc-for list="{{ cfgToggles }}" as="t" hint-placeholder-count="4">
-                  <div style="display:flex;align-items:center;gap:12px;padding:11px 0;border-top:1px solid var(--border)"><div style="flex:1"><div style="font-size: 13px; font-weight: 600; color: var(--fg); font-family: var(--font-sans)">{{ t.label }}</div><div id="{{ t.helpId }}" style="font-size:12px;color:var(--muted)">{{ t.help }}</div></div><button id="{{ t.id }}" onClick="{{ t.onToggle }}" role="switch" aria-checked="{{ t.on }}" aria-label="{{ t.toggleLabel }}" aria-describedby="{{ t.helpId }}" style="{{ t.track }}"><span style="{{ t.knob }}"></span></button></div>
+                  <div style="display:flex;align-items:center;gap:12px;padding:11px 0;border-top:1px solid var(--border)"><div style="flex:1"><div style="font-size: 13px; font-weight: 600; color: var(--fg); font-family: var(--font-sans)">{{ t.label }}</div><div id="{{ t.helpId }}" style="font-size:12px;color:var(--muted)">{{ t.help }}</div></div><button id="{{ t.id }}" onClick="{{ t.onToggle }}" role="switch" aria-checked="{{ t.on }}" aria-label="{{ t.label }}" aria-describedby="{{ t.helpId }}" style="{{ t.track }}"><span style="{{ t.knob }}"></span></button></div>
                 </sc-for>
               </div>
               </sc-if>
@@ -1105,8 +1118,8 @@
                       <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap"><span style="font-size:13px;font-weight:600;color:var(--fg);font-family:var(--font-sans)">{{ fd.label }}</span><sc-if value="{{ fd.applyLabel }}"><span style="font-size:12px;font-weight:700;color:{{ fd.applyColor }};border:1px solid {{ fd.applyColor }};border-radius:4px;padding:1px 6px">{{ fd.applyLabel }}</span></sc-if><sc-if value="{{ fd.pending }}"><span style="font-size:12px;font-weight:700;color:var(--warn);border:1px solid var(--warn);border-radius:4px;padding:1px 6px">{{ fd.pendingLabel }}</span></sc-if></div>
                       <div id="{{ fd.helpId }}" style="font-size:12px;color:var(--muted);line-height:1.45;margin-top:3px;max-width:520px">{{ fd.help }}</div>
                     </div>
-                    <sc-if value="{{ fd.isBool }}"><button onClick="{{ fd.onToggle }}" role="switch" aria-checked="{{ fd.on }}" aria-label="{{ fd.toggleLabel }}" aria-describedby="{{ fd.describedBy }}" style="{{ fd.track }}"><span style="{{ fd.knob }}"></span></button></sc-if>
-                    <sc-if value="{{ fd.isNum }}"><span style="display:flex;align-items:center;gap:7px"><input value="{{ fd.value }}" aria-label="{{ fd.label }}" aria-describedby="{{ fd.describedBy }}" placeholder="(기본값)" onInput="{{ fd.onInput }}" onBlur="{{ fd.onBlur }}" class="od-input od-mono" style="flex:0 0 auto;width:120px;min-width:0"><sc-if value="{{ fd.unitDd }}"><button type="button" id="{{ fd.unitDd.id }}" onClick="{{ fd.unitDd.toggle }}" onKeyDown="{{ fd.unitDd.keyDown }}" aria-haspopup="listbox" aria-expanded="{{ fd.unitDd.open }}" aria-controls="{{ fd.unitDd.controls }}" aria-label="{{ fd.unitDd.name }}" class="od-input od-pick" style="flex:0 0 96px;min-width:0">{{ fd.unitDd.label }}</button></sc-if><sc-if value="{{ !fd.unitDd }}"><span id="{{ fd.unitId }}" style="font-size:10px;color:var(--faint);min-width:36px">{{ fd.unit }}</span></sc-if></span></sc-if>
+                    <sc-if value="{{ fd.isBool }}"><button onClick="{{ fd.onToggle }}" role="switch" aria-checked="{{ fd.on }}" aria-label="{{ fd.label }}" aria-describedby="{{ fd.describedBy }}" style="{{ fd.track }}"><span style="{{ fd.knob }}"></span></button></sc-if>
+                    <sc-if value="{{ fd.isNum }}"><span style="display:flex;align-items:center;gap:7px"><input value="{{ fd.value }}" aria-label="{{ fd.label }}" aria-describedby="{{ fd.describedBy }}" placeholder="(기본값)" onInput="{{ fd.onInput }}" onBlur="{{ fd.onBlur }}" class="od-input od-mono" style="flex:0 0 auto;width:120px;min-width:0"><sc-if value="{{ fd.unitDd }}"><button type="button" id="{{ fd.unitDd.id }}" onClick="{{ fd.unitDd.toggle }}" onKeyDown="{{ fd.unitDd.keyDown }}" aria-haspopup="listbox" aria-expanded="{{ fd.unitDd.open }}" aria-controls="{{ fd.unitDd.controls }}" aria-label="{{ fd.unitDd.name }}" class="od-input od-pick" style="flex:0 0 auto;min-width:96px">{{ fd.unitDd.label }}</button></sc-if><sc-if value="{{ !fd.unitDd }}"><span id="{{ fd.unitId }}" style="font-size:10px;color:var(--faint);min-width:36px">{{ fd.unit }}</span></sc-if></span></sc-if>
                     <sc-if value="{{ fd.isStr }}"><span style="display:flex;align-items:center;gap:7px"><sc-if value="{{ fd.kept }}"><input value="{{ fd.value }}" aria-label="{{ fd.label }}" aria-describedby="{{ fd.describedBy }}" onInput="{{ fd.onInput }}" placeholder="{{ fd.placeholder }}" class="od-input od-mono" style="flex:0 0 auto;width:210px;min-width:0"></sc-if><sc-if value="{{ fd.hasStore }}"><span style="font-size:12px;color:var(--muted)">디스크에 저장</span><button onClick="{{ fd.onStore }}" role="switch" aria-checked="{{ fd.kept }}" aria-label="디스크에 저장" aria-describedby="{{ fd.describedBy }}" style="{{ fd.track }}"><span style="{{ fd.knob }}"></span></button></sc-if></span></sc-if>
                     <sc-if value="{{ fd.isSecret }}"><input type="password" autocomplete="new-password" value="{{ fd.value }}" aria-label="{{ fd.label }}" aria-describedby="{{ fd.describedBy }}" onInput="{{ fd.onInput }}" placeholder="(변경할 때만 입력)" class="od-input od-mono" style="flex:0 0 auto;width:210px;min-width:0"></sc-if>
                     <sc-if value="{{ fd.isEnum }}"><button type="button" onClick="{{ fd.dd.toggle }}" onKeyDown="{{ fd.dd.keyDown }}" aria-haspopup="listbox" aria-expanded="{{ fd.dd.open }}" aria-controls="{{ fd.dd.controls }}" aria-label="{{ fd.dd.name }}" class="od-input od-pick" style="flex:0 0 180px;min-width:0">{{ fd.dd.label }}</button></sc-if>
@@ -1228,7 +1241,7 @@ rate_limit_per_sec = 200" class="od-input od-mono" style="width:100%;height:150p
       <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="var(--accent)" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"></circle><path d="M9.5 9a2.5 2.5 0 0 1 5 .3c0 1.7-2.5 2-2.5 3.7M12 17h.01"></path></svg>
       <span id="query-drawer-title" style="font-size:15px;font-weight:600;color:var(--fg)">질의 진단</span>
       <span style="flex:1"></span>
-      <button onClick="{{ closeDrawer }}" aria-label="세부 정보 닫기" style="width:32px;height:32px;border-radius:4px;border:1px solid var(--border);background:var(--surface);cursor:pointer;display:flex;align-items:center;justify-content:center;color:var(--fg2)"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18"></path></svg></button>
+      <button onClick="{{ closeDrawer }}" aria-label="세부 정보 닫기" class="od-close"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18"></path></svg></button>
     </div>
     <div style="flex: 1; overflow-y: auto; padding: 22px; font-family: var(--font-sans)">{{ drawerBody }}</div>
   </div>
@@ -1251,8 +1264,8 @@ rate_limit_per_sec = 200" class="od-input od-mono" style="width:100%;height:150p
   <sc-if value="{{ helpOpen }}">
   <div onClick="{{ closeHelp }}" class="od-backdrop" style="z-index:50"></div>
   <div id="help-dialog" role="dialog" aria-modal="true" aria-labelledby="help-dialog-title" tabIndex="-1" class="od-popup od-help">
-    <div style="display:flex;align-items:center;gap:9px;margin-bottom:9px"><span style="display:flex;color:var(--accent)">{{ helpIcon }}</span><span id="help-dialog-title" style="font-size:16px;font-weight:500;color:var(--fg);letter-spacing:-.01em">{{ viewTitle }}</span></div>
-    <p style="margin:0;font-size:13px;line-height:1.65;color:var(--fg2)">{{ helpText }}</p>
+    <div style="display:flex;align-items:center;gap:9px;margin-bottom:9px"><span style="display:flex;color:var(--accent)">{{ helpIcon }}</span><span id="help-dialog-title" style="flex:1;min-width:0;overflow-wrap:anywhere;font-size:16px;font-weight:500;color:var(--fg);letter-spacing:-.01em">{{ viewTitle }}</span><button onClick="{{ closeHelp }}" aria-label="도움말 닫기" class="od-close"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18"></path></svg></button></div>
+    <p style="margin:0;min-height:0;overflow-y:auto;font-size:13px;line-height:1.65;color:var(--fg2)">{{ helpText }}</p>
   </div>
   </sc-if>
 

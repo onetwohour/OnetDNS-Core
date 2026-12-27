@@ -381,6 +381,7 @@ pub(crate) fn leases_json(
     use onetdns_core::MutexExt;
     let now = onetdns_core::unix_now();
     let esc = onetdns_core::json::escape;
+    let (v4_running, v6_running) = (v4.is_some(), v6.is_some());
     // The pools answer clients while their leases are formatted.
     let v4 = v4.map_or_else(Vec::new, |pool| pool.lock_recover().snapshot());
     let v6 = v6.map_or_else(Vec::new, |pool| pool.lock_recover().snapshot());
@@ -412,7 +413,7 @@ pub(crate) fn leases_json(
         })
         .collect();
     format!(
-        "{{\"v4\":[{}],\"v6\":[{}]}}",
+        "{{\"v4_running\":{v4_running},\"v6_running\":{v6_running},\"v4\":[{}],\"v6\":[{}]}}",
         v4_items.join(","),
         v6_items.join(",")
     )
@@ -1020,6 +1021,23 @@ mod tests {
             assert!(dhcp6::valid_duid(&replaced));
             assert_ne!(replaced, vec![0xab; dhcp6::MAX_DUID_LEN]);
         }
+    }
+
+    #[test]
+    /// An empty list from a running server and one from a stopped server read differently.
+    fn the_leases_say_which_families_run() {
+        let vendor = mac::VendorDb::builtin();
+        let running = |json: &str, key: &str| {
+            onetdns_core::json::parse(json)
+                .unwrap()
+                .get(key)
+                .and_then(onetdns_core::json::Json::as_bool)
+        };
+        let v4_only = leases_json(Some(&lease_sync_pool()), None, &vendor);
+        assert_eq!(running(&v4_only, "v4_running"), Some(true));
+        assert_eq!(running(&v4_only, "v6_running"), Some(false));
+        let none = leases_json(None, None, &vendor);
+        assert_eq!(running(&none, "v4_running"), Some(false));
     }
 
     fn lease_sync_pool() -> Arc<Mutex<dhcp::LeasePool>> {

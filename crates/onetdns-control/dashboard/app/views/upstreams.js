@@ -69,7 +69,9 @@ class UpstreamsView extends View {
     const target=this.state.rootServers.find(r=>r.id===id);
     if(!target||target.canonical)return;
     if(!await this.askConfirm(this.tr('{addr} 주소를 지울까요?',{addr:target.ip})))return;
-    if(this.applyRootRows(this.state.rootServers.filter(r=>r.id!==id)))this.toastMsg('루트 서버를 지웠습니다. 변경 적용을 눌러야 반영됩니다');
+    // The list may have been read again while the question was open.
+    const rows=this.state.rootServers;
+    if(rows.some(r=>r.id===id)&&this.applyRootRows(rows.filter(r=>r.id!==id)))this.toastMsg('루트 서버를 지웠습니다. 변경 적용을 눌러야 반영됩니다');
   };
   // An empty list means the built-in servers, so the last one on stays on.
   applyRootRows(next){
@@ -91,12 +93,12 @@ class UpstreamsView extends View {
   };
   setSplitDefault=(v)=>()=>{this.app.config.stageConfig({split_default:v});};
   addUpstream=async()=>{
-    const tokens=[...new Set((this.state.forms.upAddr||'').split(/[\s,;]+/).map(t=>t.trim()).filter(Boolean))];
+    const sent=this.state.forms.upAddr||'',tokens=[...new Set(sent.split(/[\s,;]+/).map(t=>t.trim()).filter(Boolean))];
     if(!tokens.length)return this.toastMsg(this.t('업스트림 DNS 서버의 IP 주소 또는 URL을 입력하세요'),true);
     const bad=tokens.filter(t=>!validUpstream(t));
     if(bad.length)return this.toastMsg(this.t('올바르지 않은 업스트림 DNS 서버')+': '+bad.join(', '),true);
     const existing=new Set(this.state.upstreams.map(item=>item.addr));
-    const fresh=tokens.filter(value=>!existing.has(value));
+    const fresh=[...new Set(tokens.map(upstreamEntry))].filter(value=>!existing.has(value));
     if(!fresh.length)return this.toastMsg(this.t('이미 등록된 업스트림 DNS 서버입니다'),true);
     const dead=[],alive=[];
     for(const value of fresh){
@@ -111,7 +113,7 @@ class UpstreamsView extends View {
       if(result.ok)added.push(value);else refused.push(value+' — '+this.errorText(result));
     }
     this._upstreamProbeRun=(this._upstreamProbeRun||0)+1;
-    this.setState(s=>({forms:{...s.forms,upAddr:''}}));
+    this.clearSent({upAddr:sent});
     await Promise.all([this.app.config.loadConfigState(),this.loadUpstreams()]);
     const parts=[`${this.t('업스트림 DNS 서버를 추가했습니다')} (${added.length})`];
     if(dead.length)parts.push(`${this.t('응답하지 않는 업스트림 DNS 서버')}: ${dead.join(', ')}`);

@@ -60,7 +60,14 @@ class Language extends Part {
   };
   /** A name without its final dot. The root has nothing else. */
   stripDot(n){ const name=String(n==null?'':n); return name==='.'?name:name.replace(/\.$/,''); }
-  fmtLatency(us){ const n=Number(us)||0; if(n<=0) return '—'; if(n<1000) return n+' µs'; const ms=n/1000; return (ms<10?ms.toFixed(1):String(Math.round(ms)))+' ms'; }
+  /** `us` microseconds, or null before any was measured. Rounds once, in the unit shown. */
+  fmtLatency(us){
+    if(us==null||!Number.isFinite(Number(us)))return '—';
+    const n=Math.max(0,Number(us));
+    if(n<999.5)return Math.round(n)+' µs';
+    const ms=n/1000;
+    return (ms<9.95?ms.toFixed(1):String(Math.round(ms)))+' ms';
+  }
   latColorFor(us){ const ms=(Number(us)||0)/1000; if(ms<=0) return 'var(--muted)'; if(ms<30) return 'var(--ok)'; if(ms<120) return 'var(--warn)'; return 'var(--block)'; }
   /** The largest unit of time that fits in `sec`, and how many seconds it has. */
   timeUnit(sec){ return sec>=86400?['day',86400]:sec>=3600?['hour',3600]:sec>=60?['minute',60]:['second',1]; }
@@ -77,11 +84,10 @@ class Language extends Part {
   }
   fmt(n){ return Math.round(n).toLocaleString(this.locale()); }
   fmtDay(ms){ return new Date(ms).toLocaleDateString(this.locale(),{dateStyle:'full'}); }
+  /** The offset from UTC at `ms`, such as GMT+9. */
+  utcOffset(ms){ return new Intl.DateTimeFormat('en',{timeZoneName:'shortOffset'}).formatToParts(new Date(ms)).find(part=>part.type==='timeZoneName').value; }
   /** With the offset from UTC: a clock set back goes through the same hour twice. */
-  fmtMoment(ms){
-    const at=new Date(ms),offset=new Intl.DateTimeFormat('en',{timeZoneName:'shortOffset'}).formatToParts(at).find(part=>part.type==='timeZoneName').value;
-    return `${at.toLocaleDateString(this.locale())} ${this.fmtClock(ms)} ${offset}`;
-  }
+  fmtMoment(ms){ return `${new Date(ms).toLocaleDateString(this.locale())} ${this.fmtClock(ms)} ${this.utcOffset(ms)}`; }
   /** The time from one moment to another to the minute, with `more` of Intl.DateTimeFormat's parts. */
   fmtSpan(from,to,more){ return new Intl.DateTimeFormat(this.locale(),{hourCycle:'h23',hour:'2-digit',minute:'2-digit',...more}).formatRange(from,to); }
   fmtClock(ms){ const d=new Date(ms),p=n=>String(n).padStart(2,'0'); return p(d.getHours())+':'+p(d.getMinutes())+':'+p(d.getSeconds()); }
