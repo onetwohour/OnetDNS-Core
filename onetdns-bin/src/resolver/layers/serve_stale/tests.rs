@@ -613,6 +613,34 @@ fn serve_stale_fresh_hit_ages_and_expires_each_additional_rr() {
 }
 
 #[test]
+/// A query can be held up between finding its answer fresh and building it.
+fn a_fresh_hit_at_the_end_of_its_ttl_keeps_its_answer() {
+    let layer = ServeStaleLayer::new(
+        Mock::new(1, ResponseCode::NoError.0),
+        Duration::from_secs(3600),
+        16,
+        0,
+        86_400,
+        30,
+        false,
+        None,
+        false,
+    );
+    let request = query("ending.example", RecordType::A);
+    layer.resolve(&request).unwrap();
+    let mut entry = layer.cached(key(&request).as_slice()).unwrap();
+    entry.inserted = Uptime::now() - Duration::from_secs(1);
+    entry.fresh_until = entry.inserted + entry.original_ttl;
+
+    let found = entry.fresh_until - Duration::from_millis(1);
+    let response = layer.build_fresh(&request, &entry, found);
+    assert!(
+        matches!(&response.answers[..], [a] if a.ttl == 1),
+        "아직 유효하다고 본 답을 빈 NOERROR 로 내보냈습니다: {response:?}"
+    );
+}
+
+#[test]
 fn serve_stale_does_not_resurrect_expired_additional_records() {
     let layer = ServeStaleLayer::new(
         Mock::new(1, ResponseCode::ServFail.0),

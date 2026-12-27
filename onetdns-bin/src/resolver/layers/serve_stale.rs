@@ -295,11 +295,10 @@ impl ServeStaleLayer {
         Some(entry.clone())
     }
 
-    /// With TTLs reduced by the time passed.
-    fn build_fresh(&self, request: &Message, entry: &StaleEntry) -> Message {
-        let elapsed = Uptime::now()
-            .saturating_duration_since(entry.inserted)
-            .as_secs();
+    /// With TTLs reduced by the time passed until `now`, when the entry was found fresh; by a later
+    /// time its answer records may have run out.
+    fn build_fresh(&self, request: &Message, entry: &StaleEntry, now: Uptime) -> Message {
+        let elapsed = now.saturating_duration_since(entry.inserted).as_secs();
         let mut response = retarget_message(Message::clone(&entry.response), request);
         age_fresh_records(&mut response.answers, elapsed);
         age_fresh_records(&mut response.authorities, elapsed);
@@ -502,7 +501,7 @@ impl Resolver for ServeStaleLayer {
         let cached = self.cached(key.as_slice());
 
         if let Some(entry) = cached.as_ref().filter(|entry| entry.fresh_until > now) {
-            return ResolveOutcome::Response(self.build_fresh(request, entry));
+            return ResolveOutcome::Response(self.build_fresh(request, entry, now));
         }
         // Past a fresh hit, the answer is stored or a refresh started, and either keeps the key.
         let key = key.into_owned();
