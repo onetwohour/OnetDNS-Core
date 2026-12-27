@@ -499,8 +499,8 @@ pub fn parse(s: &str) -> Result<Value, String> {
 /// A top-level entry and where it sits in the source.
 pub enum TopEntry {
     Assign {
-        /// Index of the enclosing table; `None` at the top level.
         key: String,
+        /// The header it is under, as an index into the entries; `None` at the top level.
         table: Option<usize>,
         start: usize,
         end: usize,

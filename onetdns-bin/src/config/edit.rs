@@ -23,7 +23,7 @@ pub(crate) fn rewrite_config_string_array<T: AsRef<str>>(
 
 type TomlEntry = onetdns_config::toml::TopEntry;
 
-/// The span one top-level item occupies in the config text.
+/// The span one top-level item occupies in the config text, from the start of its header's line.
 struct TomlBlock {
     root: String,
     is_array: bool,
@@ -33,7 +33,8 @@ struct TomlBlock {
     end: usize,
 }
 
-fn toml_blocks(entries: &[TomlEntry]) -> Vec<TomlBlock> {
+/// The tables `entries` read from `text`.
+fn toml_blocks(text: &str, entries: &[TomlEntry]) -> Vec<TomlBlock> {
     let mut blocks: Vec<TomlBlock> = Vec::new();
     for (idx, entry) in entries.iter().enumerate() {
         match entry {
@@ -46,7 +47,7 @@ fn toml_blocks(entries: &[TomlEntry]) -> Vec<TomlBlock> {
                 root: name.split('.').next().unwrap_or(name).to_string(),
                 is_array: *is_array,
                 header_idx: idx,
-                start: *start,
+                start: line_start(text, *start),
                 end: *end,
             }),
             TomlEntry::Assign {
@@ -64,6 +65,17 @@ fn toml_blocks(entries: &[TomlEntry]) -> Vec<TomlBlock> {
         }
     }
     blocks
+}
+
+/// The start of the line `at` is on, when only spaces and tabs come before it there, so that a line
+/// removed or added there takes its own indentation and leaves the next line's. A BOM stays first.
+fn line_start(text: &str, at: usize) -> usize {
+    let before = text[..at].trim_end_matches([' ', '\t']);
+    if before.is_empty() || before.ends_with('\n') || before == "\u{feff}" {
+        before.len()
+    } else {
+        at
+    }
 }
 
 /// Ranges are byte offsets into the original `text`.
@@ -126,13 +138,13 @@ pub(crate) fn edit_config_keys(
                 Some(Some(value)) if placed.insert(key.as_str()) => {
                     cuts.push((*start, *end, format!("{key} = {value}\n")));
                 }
-                Some(None) => cuts.push((*start, *end, String::new())),
+                Some(None) => cuts.push((line_start(text, *start), *end, String::new())),
                 _ => {}
             }
         }
     }
     let mut first_header = None;
-    for block in toml_blocks(&entries) {
+    for block in toml_blocks(text, &entries) {
         if wanted.contains_key(block.root.as_str()) {
             cuts.push((block.start, block.end, String::new()));
         } else if first_header.is_none() {
@@ -193,7 +205,7 @@ pub(crate) fn merge_config_snippet(current: &str, snippet: &str) -> Result<Strin
         })
         .collect();
     let valued: HashSet<&str> = values.iter().map(|(key, _)| *key).collect();
-    let snip_blocks = toml_blocks(&snip_entries);
+    let snip_blocks = toml_blocks(snippet, &snip_entries);
     let tabled: HashSet<&str> = snip_blocks
         .iter()
         .map(|block| block.root.as_str())
@@ -201,7 +213,7 @@ pub(crate) fn merge_config_snippet(current: &str, snippet: &str) -> Result<Strin
 
     let mut edits: Vec<(usize, usize, String)> = Vec::new();
     let mut first_header = None;
-    for block in toml_blocks(&cur_entries) {
+    for block in toml_blocks(current, &cur_entries) {
         let root = block.root.as_str();
         // A value replaces the key's tables too: left in place, the table would win.
         if valued.contains(root) || tabled.contains(root) {
@@ -268,7 +280,7 @@ pub(crate) fn copy_config_keys(text: &str, source: &str, keys: &[&str]) -> Resul
             }
         }
     }
-    let tables: String = toml_blocks(&entries)
+    let tables: String = toml_blocks(source, &entries)
         .iter()
         .filter(|block| wanted.contains(block.root.as_str()))
         .map(|block| fragment(source, block.start, block.end))
@@ -709,6 +721,28 @@ mod tests {
     name = \"a\"
     ";
         assert_eq!(remove_config_key(nested, "name").unwrap(), nested);
+    }
+
+    #[test]
+    /// A line added or removed takes its own indentation along, so the lines around it keep theirs;
+    /// a replaced line keeps its place.
+    fn edits_leave_the_indentation_of_other_lines() {
+        let text = "a = 1\n  b = 2\n  [x]\n  c = 3\n";
+        let removed = remove_config_key(text, "b").unwrap();
+        assert_eq!(removed, "a = 1\n  [x]\n  c = 3\n");
+        let added = rewrite_config_kv(text, "d", "4").unwrap();
+        assert_eq!(added, "a = 1\n  b = 2\nd = 4\n  [x]\n  c = 3\n");
+        let replaced = rewrite_config_kv(text, "b", "5").unwrap();
+        assert_eq!(replaced, "a = 1\n  b = 5\n  [x]\n  c = 3\n");
+        let without_table = edit_config_keys(text, &[("x", None)]).unwrap();
+        assert_eq!(without_table, "a = 1\n  b = 2\n");
+        let client = "[[clients]]\n  name = \"a\"\n  disable_filtering = true\n  ids = []\n";
+        let enabled = update_client_disable(client, "a", false).unwrap();
+        assert_eq!(enabled, "[[clients]]\n  name = \"a\"\n  ids = []\n");
+        assert_eq!(
+            remove_config_key("\u{feff}  b = 2\n", "b").unwrap(),
+            "\u{feff}"
+        );
     }
 
     #[test]

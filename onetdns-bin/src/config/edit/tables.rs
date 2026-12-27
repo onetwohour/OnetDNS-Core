@@ -4,7 +4,8 @@
 use onetdns_config::{Config, Rewrite};
 
 use super::{
-    rewrite_config_kv, splice_config_edits, toml_blocks, toml_quote, toml_string_array, TomlEntry,
+    line_start, rewrite_config_kv, splice_config_edits, toml_blocks, toml_quote, toml_string_array,
+    TomlEntry,
 };
 use crate::filters::same_rewrite;
 
@@ -119,7 +120,7 @@ fn edit_array_tables(
     let entries = onetdns_config::toml::top_entries(text)?;
     let mut splices = Vec::new();
     let mut changed = 0;
-    for block in toml_blocks(&entries) {
+    for block in toml_blocks(text, &entries) {
         if !(block.is_array && block.root == root) {
             continue;
         }
@@ -139,8 +140,9 @@ fn edit_array_tables(
         for (key, value) in keys {
             let line = value.map(|value| format!("{key} = {value}\n"));
             match (table.assigned(key), line) {
-                (Some((start, end, _)), line) => {
-                    splices.push((start, end, line.unwrap_or_default()));
+                (Some((start, end, _)), Some(line)) => splices.push((start, end, line)),
+                (Some((start, end, _)), None) => {
+                    splices.push((line_start(text, start), end, String::new()));
                 }
                 // The last line of a file may have no newline to follow.
                 (None, Some(line)) if !text[..block.end].ends_with('\n') => {
@@ -278,7 +280,7 @@ pub(crate) fn replace_client_mac(
 /// creating the first account.
 pub(crate) fn append_user_block(text: &str, name: &str, hash: &str) -> Result<String, String> {
     let entries = onetdns_config::toml::top_entries(text)?;
-    if toml_blocks(&entries)
+    if toml_blocks(text, &entries)
         .iter()
         .any(|block| block.is_array && block.root == "users")
     {

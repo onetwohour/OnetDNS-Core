@@ -265,8 +265,9 @@ impl View {
         };
         // The bottom of the first page: moves stop here, so the pane stays full.
         let top = log.step(oldest, page - 1, cols);
+        let mut at = self.bottom.or(self.shown);
         for key in std::mem::take(&mut self.moves) {
-            let from = log.clamp(self.bottom.or(self.shown).unwrap_or(newest), cols);
+            let from = log.clamp(at.unwrap_or(newest), cols);
             // Reaching the newest row follows again.
             let to = |spot: Spot| Some(spot.max(top)).filter(|spot| *spot != newest);
             self.bottom = match key {
@@ -281,6 +282,8 @@ impl View {
                     None => Some(from),
                 },
             };
+            // The next key goes on from here, not from the last frame.
+            at = Some(self.bottom.unwrap_or(newest));
             self.dropped = false;
         }
         if let Some(spot) = self.bottom {
@@ -389,11 +392,23 @@ fn title(status: &Status, cols: usize) -> String {
     row.plain();
     row.add(BOLD);
     row.text("OnetDNS");
-    row.paint(MUTED);
-    row.text(&format!(" {}", status.version));
+    // The version and the mode go whole or not at all: cut short, each reads as another.
+    let version = format!(" {}", status.version);
+    if row.width + text_width(&version) <= cols {
+        row.paint(MUTED);
+        row.text(&version);
+    }
     if let Some((mode, backend)) = status.serving {
-        row.plain();
-        row.text(&format!("   {mode} · {backend}"));
+        let both = format!("{mode} · {backend}");
+        let room = cols - row.width;
+        let fits = [(3, both.as_str()), (1, both.as_str()), (3, mode), (1, mode)]
+            .into_iter()
+            .find(|(gap, text)| gap + text_width(text) <= room);
+        if let Some((gap, text)) = fits {
+            row.plain();
+            row.text(&" ".repeat(gap));
+            row.text(text);
+        }
     }
     let (dot, state) = match status.serving {
         Some(_) => (OK, "serving"),
@@ -401,32 +416,28 @@ fn title(status: &Status, cols: usize) -> String {
     };
     let up = format!("up {}", uptime(status.uptime));
     let usage = usage_text(status.usage);
-    let right = |usage: &str| {
-        let usage = if usage.is_empty() {
-            0
-        } else {
-            text_width(usage) + 3
-        };
-        2 + text_width(state) + 3 + usage + text_width(&up) + 1
+    let width = |extras: &[&str]| {
+        let extras: usize = extras.iter().map(|extra| 3 + text_width(extra)).sum();
+        2 + text_width(state) + extras + 1
     };
-    // Usage goes first when the row is short.
-    let usage = if row.width + 3 + right(&usage) <= cols {
-        usage
-    } else {
-        String::new()
-    };
-    if row.width + 3 + right(&usage) <= cols {
+    // The usage gives way first, then the uptime, and the state last.
+    let all = [usage.as_str(), up.as_str()];
+    let options: [&[&str]; 3] = [&all[usize::from(usage.is_empty())..], &all[1..], &[]];
+    let extras = options
+        .into_iter()
+        .find(|extras| row.width + 3 + width(extras) <= cols);
+    if let Some(extras) = extras {
         row.plain();
-        row.pad_to(cols - right(&usage));
+        row.pad_to(cols - width(extras));
         row.paint(dot);
         row.text("● ");
         row.plain();
         row.text(state);
         row.paint(MUTED);
-        if !usage.is_empty() {
-            row.text(&format!("   {usage}"));
+        for extra in extras {
+            row.text(&format!("   {extra}"));
         }
-        row.text(&format!("   {up} "));
+        row.text(" ");
     }
     row.plain();
     row.finish()
@@ -630,7 +641,7 @@ fn listener_rows(
     if let Some(line) = lines.last_mut() {
         while !line.is_empty()
             && shown < listeners.len()
-            && line_width(line) + text_width(&more(listeners.len() - shown)) > room
+            && line_width(line) + 3 + text_width(&more(listeners.len() - shown, room)) > room
         {
             line.pop();
             shown -= 1;
@@ -641,8 +652,12 @@ fn listener_rows(
         .iter()
         .enumerate()
         .map(|(index, line)| {
+            let name = if index == 0 { "Listening" } else { "" };
+            if line.is_empty() {
+                return count_row(cols, name, listeners.len() - shown);
+            }
             let mut row = Row::new(cols);
-            label(&mut row, if index == 0 { "Listening" } else { "" });
+            label(&mut row, name);
             for (at, (kind, address)) in line.iter().enumerate() {
                 if at > 0 {
                     row.paint(LINE);
@@ -654,21 +669,42 @@ fn listener_rows(
                 row.text(&clipped(address, room.saturating_sub(text_width(kind) + 1)));
             }
             if index + 1 == last && shown < listeners.len() {
-                let count = more(listeners.len() - shown);
                 row.paint(MUTED);
-                row.text(if line.is_empty() {
-                    count.trim_start()
-                } else {
-                    &count
-                });
+                row.text(&format!("   {}", more(listeners.len() - shown, room)));
             }
             row.finish()
         })
         .collect()
 }
 
-fn more(count: usize) -> String {
-    format!("   +{count} more")
+/// A row under `name` that says how many rows above it left out. Under other rows, the count may
+/// start where their names do rather than lose its digits.
+fn count_row(cols: usize, name: &str, left: usize) -> String {
+    let mut row = Row::new(cols);
+    if name.is_empty() && LABEL_WIDTH + text_width(&more(left, cols)) > cols {
+        row.text("  ");
+    } else {
+        label(&mut row, name);
+    }
+    row.paint(MUTED);
+    row.text(&more(left, cols - row.width));
+    row.finish()
+}
+
+/// `+N more`, or `+N` where that does not fit in `room` columns; an ellipsis where neither does,
+/// as a count cut short reads as a smaller one.
+fn more(count: usize, room: usize) -> String {
+    let long = format!("+{count} more");
+    let short = format!("+{count}");
+    if text_width(&long) <= room {
+        long
+    } else if text_width(&short) <= room {
+        short
+    } else if room > 0 {
+        "…".to_string()
+    } else {
+        String::new()
+    }
 }
 
 /// A dot whose color says how often the upstream failed, its name, then its average reply time
@@ -738,11 +774,8 @@ fn upstream_rows(cols: usize, upstreams: &[UpstreamStatReport], height: usize) -
         })
         .collect();
     if count < upstreams.len() && height > 0 {
-        let mut row = Row::new(cols);
-        label(&mut row, if count == 0 { "Upstream" } else { "" });
-        row.paint(MUTED);
-        row.text(more(upstreams.len() - count).trim_start());
-        rows.push(row.finish());
+        let name = if count == 0 { "Upstream" } else { "" };
+        rows.push(count_row(cols, name, upstreams.len() - count));
     }
     rows
 }
@@ -779,7 +812,10 @@ fn log_bar(status: &Status, view: &View, cols: usize) -> String {
         Some(_) if view.dropped => ("paused · lines dropped", WARN),
         Some(_) => ("paused", WARN),
     };
-    let mut row = Row::new(cols);
+    let state = format!(" {state} ");
+    // The state keeps its place at the right; a narrow bar cuts what comes before it.
+    let end = cols.saturating_sub(text_width(&state) + 2);
+    let mut row = Row::new(end);
     row.paint(LINE);
     row.text("──");
     row.plain();
@@ -793,9 +829,10 @@ fn log_bar(status: &Status, view: &View, cols: usize) -> String {
     row.text(&status.level.label().to_ascii_lowercase());
     row.text(" ");
     row.paint(LINE);
-    row.rule_to(cols.saturating_sub(text_width(state) + 4));
+    row.rule_to(end);
+    row.cols = cols;
     row.paint(color);
-    row.text(&format!(" {state} "));
+    row.text(&state);
     row.paint(LINE);
     row.rule_to(cols);
     row.finish()
@@ -981,13 +1018,15 @@ fn binary_size(bytes: u64) -> String {
     }
 }
 
+/// The smaller unit keeps two digits, so the width grows only with the larger one and what the
+/// title fits beside it stays put.
 fn uptime(duration: Duration) -> String {
     let seconds = duration.as_secs();
     match seconds {
         0..=59 => format!("{seconds}s"),
-        60..=3599 => format!("{}m {}s", seconds / 60, seconds % 60),
-        3600..=86_399 => format!("{}h {}m", seconds / 3600, seconds % 3600 / 60),
-        _ => format!("{}d {}h", seconds / 86_400, seconds % 86_400 / 3600),
+        60..=3599 => format!("{}m {:02}s", seconds / 60, seconds % 60),
+        3600..=86_399 => format!("{}h {:02}m", seconds / 3600, seconds % 3600 / 60),
+        _ => format!("{}d {:02}h", seconds / 86_400, seconds % 86_400 / 3600),
     }
 }
 

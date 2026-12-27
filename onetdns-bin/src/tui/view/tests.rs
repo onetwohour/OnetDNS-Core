@@ -110,7 +110,7 @@ fn the_status_reads_top_down() {
         "{}",
         text[0]
     );
-    assert!(text[0].ends_with("● serving   up 2h 3m "), "{}", text[0]);
+    assert!(text[0].ends_with("● serving   up 2h 03m "), "{}", text[0]);
     assert!(
         text[1].contains("QUERIES/S") && text[1].contains("LATENCY"),
         "{}",
@@ -163,13 +163,13 @@ fn the_title_shows_process_usage_when_it_fits() {
     };
     let wide = screen(&status, &log_with(1), 100, 20);
     assert!(
-        wide[0].ends_with("● serving   cpu 3.2% · mem 42 MiB   up 2h 3m "),
+        wide[0].ends_with("● serving   cpu 3.2% · mem 42 MiB   up 2h 03m "),
         "{}",
         wide[0]
     );
     let narrow = screen(&status, &log_with(1), 70, 20);
     assert!(
-        narrow[0].ends_with("● serving   up 2h 3m "),
+        narrow[0].ends_with("● serving   up 2h 03m "),
         "{}",
         narrow[0]
     );
@@ -178,9 +178,56 @@ fn the_title_shows_process_usage_when_it_fits() {
     status.usage.resident = Some(3 * 1024 * 1024 * 1024 / 2);
     let first_second = screen(&status, &log_with(1), 100, 20);
     assert!(
-        first_second[0].ends_with("● serving   mem 1.5 GiB   up 2h 3m "),
+        first_second[0].ends_with("● serving   mem 1.5 GiB   up 2h 03m "),
         "{}",
         first_second[0]
+    );
+}
+
+#[test]
+/// A mode cut short reads as the other, and a version cut short as an older one.
+fn the_title_shows_each_word_whole_or_not_at_all() {
+    for mode in ["personal", "public"] {
+        let mut status = status();
+        status.serving = Some((mode, "forward"));
+        let words = [
+            "◆", "OnetDNS", "1.2.3", mode, "·", "forward", "●", "serving", "up", "2h", "03m",
+        ];
+        for cols in 10..80 {
+            let text = visible(&title(&status, cols));
+            for word in text.split_whitespace() {
+                assert!(words.contains(&word), "{cols}열: {text:?}");
+            }
+            if cols > " ◆ OnetDNS 1.2.3 ".len() + mode.len() {
+                assert!(text.contains(mode), "{cols}열에 모드가 없습니다: {text:?}");
+            }
+        }
+    }
+}
+
+#[test]
+/// The uptime is as wide from one second to the next, so what fits beside it stays; the state
+/// stays longest.
+fn the_title_keeps_its_parts_as_time_passes() {
+    let shown = |seconds: u64, cols: usize| {
+        let mut status = status();
+        status.uptime = Duration::from_secs(seconds);
+        let text = visible(&title(&status, cols));
+        (text.contains("● serving"), text.contains(" up "))
+    };
+    for cols in 40..90 {
+        for (one, other) in [(65, 75), (3_605, 4_205), (86_400, 122_400)] {
+            assert_eq!(
+                shown(one, cols),
+                shown(other, cols),
+                "{cols}열, {one}초와 {other}초"
+            );
+        }
+    }
+    assert_eq!(
+        shown(75, 61),
+        (true, false),
+        "가동 시간보다 상태가 먼저입니다"
     );
 }
 
@@ -272,7 +319,7 @@ fn a_share_bar_starts_in_one_place() {
 }
 
 #[test]
-/// A share of 0.0% says that the cache was asked and had nothing.
+/// A dash is a figure not measured yet; 0.0% is a measured share that rounds to 0.
 fn figures_without_a_measurement_show_a_dash() {
     let mut status = status();
     status.traffic = Some(Traffic {
@@ -322,6 +369,47 @@ fn short_panels_say_how_many_rows_they_left_out() {
     let text = screen(&status, &log_with(5), 100, 10);
     assert!(text[4].trim_end().ends_with("+8 more"), "{}", text[4]);
     assert!(text[5].starts_with("── Log"), "{}", text[5]);
+}
+
+#[test]
+/// A count cut short reads as a smaller one, so it goes whole, shorter, or as an ellipsis.
+fn a_count_of_rows_left_out_is_never_cut() {
+    let upstreams: Vec<UpstreamStatReport> = (0..15)
+        .map(|n| UpstreamStatReport {
+            label: format!("10.0.0.{n}:53"),
+            queries: 1,
+            ok: 1,
+            fail: 0,
+            ewma_ms: 1.0,
+        })
+        .collect();
+    let listeners: Vec<(&str, String)> = (0..15)
+        .map(|n| ("doh", format!("10.0.0.{n}:443")))
+        .collect();
+    let count = |row: &String| {
+        let text = visible(row);
+        let count = text.split_whitespace().find(|word| word.starts_with('+'));
+        (count.map(str::to_string), text)
+    };
+    for cols in 1..60 {
+        let upstream = upstream_rows(cols, &upstreams, MAX_UPSTREAM_ROWS);
+        let (shown, text) = count(upstream.last().unwrap());
+        assert!(
+            matches!(shown.as_deref(), None | Some("+11")),
+            "{cols}열: {text:?}"
+        );
+        if cols >= "  +11 more".len() {
+            assert_eq!(text.trim(), "+11 more", "{cols}열");
+        }
+        for row in listener_rows(cols, &listeners, 1) {
+            let (shown, text) = count(&row);
+            let whole = shown.as_deref().is_none_or(|shown| {
+                let left = listeners.len() - text.matches("doh").count();
+                shown == format!("+{left}")
+            });
+            assert!(whole, "{cols}열: {text:?}");
+        }
+    }
 }
 
 #[test]
@@ -691,6 +779,40 @@ fn a_paused_view_says_when_its_lines_left_the_ring() {
     view.key(Key::Down, Level::Info, Instant::now());
     let text = draw(&status(), &log, &mut view, 100, 20);
     assert!(text[6].ends_with(" paused ──"), "{}", text[6]);
+}
+
+#[test]
+/// A narrow bar cuts its title, not the state, so a pause that lost its lines still says so.
+fn a_narrow_log_bar_keeps_its_state_whole() {
+    let view = View {
+        bottom: Some(Spot { seq: 0, row: 0 }),
+        dropped: true,
+        ..View::default()
+    };
+    for cols in " paused · lines dropped ".chars().count()..60 {
+        let bar = visible(&log_bar(&status(), &view, cols));
+        assert!(bar.contains(" paused · lines dropped "), "{cols}열: {bar}");
+    }
+}
+
+#[test]
+/// Keys pressed between two frames go on from each other, so going down past the newest row
+/// follows, as it does a frame at a time.
+fn keys_between_frames_go_on_from_each_other() {
+    let log = log_with(50);
+    let mut view = View::default();
+    pane(&log, &mut view);
+    press(&mut view, &log, Key::Up);
+    assert_eq!(press(&mut view, &log, Key::Up).0, Some(47));
+    for _ in 0..3 {
+        view.key(Key::Down, Level::Info, Instant::now());
+    }
+    let text = draw(&status(), &log, &mut view, 100, 20);
+    assert_eq!(
+        view.bottom, None,
+        "최신 행을 지나 내려가도 따라가지 않습니다"
+    );
+    assert!(text[6].ends_with(" following ──"), "{}", text[6]);
 }
 
 #[test]
