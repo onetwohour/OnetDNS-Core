@@ -85,4 +85,5 @@ I18N.ko = {
   "Invalid rule: ": "잘못된 규칙: ",
   "No matching rewrite rule: ": "재작성 규칙을 찾을 수 없습니다: ",
   "Unknown blocked service: ": "알 수 없는 서비스: ",
+  "client is malformed": "client 값의 형식이 올바르지 않습니다",
 };

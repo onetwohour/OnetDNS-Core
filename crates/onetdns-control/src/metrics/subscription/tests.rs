@@ -178,6 +178,17 @@ fn subscribe_after_reports_restart_gap_when_recent_is_empty() {
 }
 
 #[test]
+/// IDs start over when the server restarts without a store.
+fn an_id_from_another_run_replays_everything() {
+    let (rec, stats) = channel(64, 100, 0, RecorderOpts::default(), PersistOpts::default());
+    record_resolved(&rec, 3);
+    wait_collected(&stats, 3);
+    let mut subscription = stats.subscribe_after(Some(42));
+    assert!(subscription.replay_gap);
+    assert_eq!(replayed(&mut subscription).len(), 3);
+}
+
+#[test]
 /// Records it had not read left the ring, so the client must reconnect to learn of the gap.
 fn a_subscriber_that_falls_behind_is_closed() {
     let (rec, stats) = channel(1024, 64, 0, RecorderOpts::default(), PersistOpts::default());

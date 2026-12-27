@@ -60,10 +60,6 @@
     [data-mfield]{ flex-wrap:wrap !important; row-gap:8px !important; }
     [data-mfield] > :not(:first-child):not([role=switch]){ flex:1 1 100% !important; max-width:none !important; }
     [data-mfield] > span > input{ flex:1 1 auto !important; }
-    [data-querylog-table]{ overflow:visible !important; }
-    [data-querylog-inner]{ min-width:0 !important; }
-    [data-querylog-header]{ display:none !important; }
-    [data-querylog-scroll]{ max-height:none !important; overflow:visible !important; }
     .od-row:has(> .od-figures){ flex-wrap:wrap; row-gap:6px; }
     .od-figures{ order:1; flex:1 1 100%; display:flex; flex-wrap:wrap; align-items:baseline; gap:0 8px; }
     .od-icon, .od-slot{ display:none !important; }
@@ -96,6 +92,8 @@
   .od-sub{ font-size:12px; color:var(--muted); margin-top:2px; }
   .od-options{ display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,200px),1fr)); gap:8px; }
   .od-input{ flex:1; min-width:160px; padding:9px 12px; border-radius:4px; border:1px solid var(--border); background:var(--surface); color:var(--fg); font:inherit; font-size:13px; }
+  .od-input:has(> input:focus-visible){ outline:3px solid var(--accent); outline-offset:2px; }
+  .od-input > input:focus-visible{ outline:none; }
   .od-btn{ padding:8px 12px; border:1px solid var(--border); border-radius:4px; background:var(--surface); color:var(--fg2); font:inherit; font-size:12.5px; font-weight:600; cursor:pointer; white-space:nowrap; }
   .od-scroll{ overflow-x:auto; overflow-y:hidden; min-width:0; }
   .od-th{ display:grid; padding:10px 20px; border-bottom:1px solid var(--border); font-size:12px; font-weight:600; color:var(--muted); }
@@ -355,11 +353,11 @@
           <div class="od-band" data-mform="" style="align-items:center;border-bottom:0;padding-bottom:0">
             <div data-readonly-safe="" class="od-input" style="flex:999 1 0%;display:flex;align-items:center;gap:8px;min-width:200px;padding:8px 12px">
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="var(--muted)" stroke-width="1.7" stroke-linecap="round"><circle cx="11" cy="11" r="7"></circle><path d="m20 20-3.5-3.5"></path></svg>
-              <input aria-label="질의 로그 검색" data-k="qlText" value="{{ forms.qlText }}" onInput="{{ onForm }}" placeholder="도메인 또는 클라이언트 검색" style="flex:1;min-width:0;border:0;background:none;outline:none;font:inherit;font-size:13px;color:var(--fg)">
+              <input aria-label="질의 로그 검색" data-k="qlText" value="{{ forms.qlText }}" onInput="{{ onForm }}" placeholder="도메인 또는 클라이언트 검색" style="flex:1;min-width:0;border:0;background:none;font:inherit;font-size:13px;color:var(--fg)">
             </div>
             <div data-mform="" style="flex:1 1 auto;display:flex;flex-wrap:wrap;align-items:center;gap:8px;min-width:0">
               <div data-readonly-safe="" style="flex:999 1 auto;display:flex;gap:4px;min-width:0;overflow-x:auto;background:var(--surface);border:1px solid var(--border);border-radius:4px;padding:3px">
-                <sc-for list="{{ actionFilters }}" as="f" hint-placeholder-count="4"><button onClick="{{ f.onClick }}" style="{{ f.style }}">{{ f.label }}</button></sc-for>
+                <sc-for list="{{ actionFilters }}" as="f" hint-placeholder-count="4"><button onClick="{{ f.onClick }}" aria-pressed="{{ f.pressed }}" style="{{ f.style }}">{{ f.label }}</button></sc-for>
               </div>
               <button onClick="{{ clearLog }}" class="od-btn" style="flex:1 0 auto;display:flex;align-items:center;justify-content:center;gap:6px"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M3 6h18M8 6V4h8v2m-9 0v14a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1V6"></path></svg>비우기</button>
             </div>
@@ -368,20 +366,24 @@
             <input aria-label="클라이언트 ID" data-k="qlClientId" value="{{ forms.qlClientId }}" onInput="{{ onForm }}" placeholder="클라이언트 ID" class="od-input" style="flex:1 1 120px;min-width:120px;font-size:12.5px">
             <input aria-label="클라이언트 정책" data-k="qlProfile" value="{{ forms.qlProfile }}" onInput="{{ onForm }}" placeholder="클라이언트 정책" class="od-input" style="flex:1 1 120px;min-width:120px;font-size:12.5px">
             <sc-for list="{{ qlDropdowns }}" as="d" hint-placeholder-count="5"><button type="button" onClick="{{ d.toggle }}" onKeyDown="{{ d.keyDown }}" aria-haspopup="listbox" aria-expanded="{{ d.open }}" aria-controls="{{ d.controls }}" aria-label="{{ d.name }}" class="od-input od-pick" style="flex:1 1 auto;min-width:118px">{{ d.label }}</button></sc-for>
-            <sc-if value="{{ qlCustomRange }}"><input type="datetime-local" aria-label="시작 시각" data-k="qlSince" value="{{ forms.qlSince }}" onInput="{{ onForm }}" class="od-input" style="flex:1 1 auto;min-width:0;font-size:12.5px"></sc-if>
-            <sc-if value="{{ qlCustomRange }}"><input type="datetime-local" aria-label="끝 시각" data-k="qlUntil" value="{{ forms.qlUntil }}" onInput="{{ onForm }}" class="od-input" style="flex:1 1 auto;min-width:0;font-size:12.5px"></sc-if>
+            <sc-if value="{{ qlCustomRange }}"><label style="flex:1 1 auto;display:flex;align-items:center;gap:8px;font-size:12px;color:var(--muted)"><span style="flex:0 0 auto">시작 시각</span><input type="datetime-local" data-k="qlSince" value="{{ forms.qlSince }}" onInput="{{ onForm }}" class="od-input" style="min-width:0;font-size:12.5px"></label></sc-if>
+            <sc-if value="{{ qlCustomRange }}"><label style="flex:1 1 auto;display:flex;align-items:center;gap:8px;font-size:12px;color:var(--muted)"><span style="flex:0 0 auto">끝 시각</span><input type="datetime-local" data-k="qlUntil" value="{{ forms.qlUntil }}" onInput="{{ onForm }}" class="od-input" style="min-width:0;font-size:12.5px"></label></sc-if>
           </div>
-          <div data-querylog-table="" class="od-scroll">
-            <div data-querylog-inner="" style="min-width:724px">
-              <div data-querylog-scroll="" style="max-height:calc(100vh - 240px);overflow-y:auto;overflow-x:hidden">
-                <div data-querylog-header="" style="display:grid;grid-template-columns:84px 1fr 150px 64px 70px 64px 86px 44px;gap:0;padding:10px 20px;border-bottom:1px solid var(--border);font-size:12px;font-weight:600;color:var(--muted);background:var(--surface);position:sticky;top:0;z-index:1">
-                  <span>시각</span><span>도메인</span><span>클라이언트</span><span>유형</span><span>전송</span><span style="text-align:right">지연</span><span style="text-align:right">결과</span><span></span>
-                </div>
+          <div class="od-scroll">
+            <div style="{{ qlInnerStyle }}">
+              <div style="{{ qlScrollStyle }}">
+                <sc-if value="{{ qlTable }}"><div style="display:grid;grid-template-columns:{{ qlColumns }};padding:10px 18px;border-bottom:1px solid var(--border);font-size:12px;font-weight:600;color:var(--muted);background:var(--surface);position:sticky;top:0;z-index:1">
+                  <span>시각</span><span>도메인</span><span>클라이언트</span><span>유형</span><span>전송</span><span style="text-align:right;padding-right:12px">지연</span><span style="text-align:right">결과</span><span></span>
+                </div></sc-if>
                 {{ qlRows }}
                 {{ qlMoreBtn }}
               </div>
-              <sc-if value="{{ qlCountLabel }}"><div class="od-mono" style="display:flex;align-items:center;gap:8px;padding:10px 20px;border-top:1px solid var(--border);font-size:12px;color:var(--muted)">{{ qlCountLabel }}</div></sc-if>
             </div>
+          </div>
+          <div style="{{ qlFootStyle }}">
+            <span id="ql-status" role="status">{{ qlStatus }}</span>
+            <sc-if value="{{ qlLost }}"><span>{{ qlLost }}</span></sc-if>
+            <sc-if value="{{ qlSearching }}"><span style="display:flex;flex-wrap:wrap;align-items:center;gap:6px 12px;margin-left:auto"><span>{{ qlPeriod }}</span><button data-readonly-safe="" onClick="{{ refreshQl }}" class="od-btn">새로 고침</button></span></sc-if>
           </div>
         </section>
       </div>
@@ -869,12 +871,13 @@
         <section class="od-card">
           <div class="od-head"><span class="od-title">DNS 질의 테스트</span></div>
           <div class="od-body" style="display:flex;flex-direction:column;gap:14px">
-            <div style="display:grid;grid-template-columns:{{ gEx }};gap:12px">
-              <label class="od-field"><span>도메인</span><input class="od-input od-mono" aria-label="설명할 질의 이름" data-k="exQname" value="{{ forms.exQname }}" onInput="{{ onForm }}"></label>
-              <div class="od-field"><span>유형</span><button type="button" onClick="{{ exQtypeDD.toggle }}" onKeyDown="{{ exQtypeDD.keyDown }}" aria-haspopup="listbox" aria-expanded="{{ exQtypeDD.open }}" aria-controls="{{ exQtypeDD.controls }}" aria-label="{{ exQtypeDD.name }}" class="od-input od-pick" style="min-width:0">{{ exQtypeDD.label }}</button></div>
-              <label class="od-field"><span>클라이언트</span><input class="od-input od-mono" aria-label="질의 클라이언트 주소" data-k="exClient" value="{{ forms.exClient }}" onInput="{{ onForm }}"></label>
-              <button onClick="{{ runExplain }}" class="od-btn-primary" style="align-self:end;display:inline-flex;justify-content:center;align-items:center;gap:8px"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"></circle><path d="m20 20-3.5-3.5"></path></svg>조회</button>
+            <div style="display:flex;flex-wrap:wrap;gap:12px">
+              <label class="od-field" style="flex:3 1 220px"><span>도메인</span><input class="od-input od-mono" data-k="exQname" value="{{ forms.exQname }}" onInput="{{ onForm }}"></label>
+              <div class="od-field" style="flex:1 1 120px"><span>유형</span><button type="button" onClick="{{ exQtypeDD.toggle }}" onKeyDown="{{ exQtypeDD.keyDown }}" aria-haspopup="listbox" aria-expanded="{{ exQtypeDD.open }}" aria-controls="{{ exQtypeDD.controls }}" aria-label="{{ exQtypeDD.name }}" class="od-input od-pick" style="min-width:0">{{ exQtypeDD.label }}</button></div>
+              <label class="od-field" style="flex:2 1 180px"><span>클라이언트</span><input class="od-input od-mono" data-k="exClient" value="{{ forms.exClient }}" onInput="{{ onForm }}" placeholder="127.0.0.1"></label>
+              <div class="od-actions" style="align-self:end"><button onClick="{{ runExplain }}" class="od-btn-primary" style="display:inline-flex;justify-content:center;align-items:center;gap:8px"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"></circle><path d="m20 20-3.5-3.5"></path></svg>조회</button></div>
             </div>
+            <div id="ex-status" role="status" class="od-sub">{{ exStatus }}</div>
           </div>
         </section>
         <sc-if value="{{ hasExPanel }}"><section class="od-card"><div class="od-body">{{ exPanel }}</div></section></sc-if>
@@ -1023,7 +1026,7 @@
           </div>
           <sc-if value="{{ hasAudit }}">
             <div style="overflow:auto;max-height:360px">
-              <div style="display:grid;grid-template-columns:180px 95px 60px minmax(160px,.9fr) minmax(200px,1.2fr) 72px 64px;gap:10px;padding:10px 20px;border-bottom:1px solid var(--border);background:var(--surface);font-size:12px;font-weight:600;color:var(--muted);position:sticky;top:0;z-index:1"><span>시간</span><span>사용자</span><span>동작</span><span>경로</span><span>변경 내용</span><span>권한</span><span>상태</span></div>
+              <div style="display:grid;grid-template-columns:180px 95px 60px minmax(160px,.9fr) minmax(200px,1.2fr) 72px 64px;gap:10px;padding:10px 20px;border-bottom:1px solid var(--border);background:var(--surface);font-size:12px;font-weight:600;color:var(--muted);position:sticky;top:0;z-index:1"><span>시각</span><span>사용자</span><span>동작</span><span>경로</span><span>변경 내용</span><span>권한</span><span>상태</span></div>
               <sc-for list="{{ auditRows }}" as="a" hint-placeholder-count="4">
                 <div style="display:grid;grid-template-columns:180px 95px 60px minmax(160px,.9fr) minmax(200px,1.2fr) 72px 64px;gap:10px;padding:10px 20px;border-bottom:1px solid var(--border);align-items:center;font-size:12px">
                   <span style="font-family:var(--font-mono);color:var(--muted);white-space:nowrap">{{ a.time }}</span>

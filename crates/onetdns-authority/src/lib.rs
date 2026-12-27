@@ -36,7 +36,7 @@ pub use query::Response;
 pub use source::{DirZoneSource, FileZoneSource, MemoryZoneSource, ZoneSource};
 pub use sqlite::SqliteZoneSource;
 pub use store::ZoneStore;
-pub use text::record_to_master_line;
+pub use text::{rdata_text, record_to_master_line};
 pub use transfer::XFR_CHUNK_BUDGET;
 pub use wire::SimpleRequest;
 

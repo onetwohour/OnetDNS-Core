@@ -58,22 +58,29 @@ class Language extends Part {
       });
     });
   };
-  stripDot(n){ return String(n==null?'':n).replace(/\.$/,''); }
+  /** A name without its final dot. The root has nothing else. */
+  stripDot(n){ const name=String(n==null?'':n); return name==='.'?name:name.replace(/\.$/,''); }
   fmtLatency(us){ const n=Number(us)||0; if(n<=0) return '—'; if(n<1000) return n+' µs'; const ms=n/1000; return (ms<10?ms.toFixed(1):String(Math.round(ms)))+' ms'; }
   latColorFor(us){ const ms=(Number(us)||0)/1000; if(ms<=0) return 'var(--muted)'; if(ms<30) return 'var(--ok)'; if(ms<120) return 'var(--warn)'; return 'var(--block)'; }
+  /** The largest unit of time that fits in `sec`, and how many seconds it has. */
+  timeUnit(sec){ return sec>=86400?['day',86400]:sec>=3600?['hour',3600]:sec>=60?['minute',60]:['second',1]; }
   duration(sec){
-    const n=Math.max(0,Number(sec)||0);
-    if(n<60)return `${Math.round(n)} ${this.t('초')}`;
-    if(n<3600)return `${Math.round(n/60)} ${this.t('분')}`;
-    if(n<86400)return `${Math.round(n/3600)} ${this.t('시간')}`;
-    return `${Math.round(n/86400)} ${this.t('일')}`;
+    const n=Math.max(0,Number(sec)||0),[unit,size]=this.timeUnit(n);
+    return new Intl.NumberFormat(this.locale(),{style:'unit',unit,unitDisplay:'long'}).format(Math.round(n/size));
   }
   relTime(unix){
     const u=Number(unix)||0;if(!u)return '—';const d=Math.floor(Date.now()/1000-u);
     // The clock of the server is ahead of this one by more than "just now" covers.
     if(d<=-60)return new Date(u*1000).toLocaleString(this.locale());
-    if(d<60)return this.t('방금');if(d<3600)return `${Math.floor(d/60)} ${this.t('분 전')}`;if(d<86400)return `${Math.floor(d/3600)} ${this.t('시간 전')}`;return `${Math.floor(d/86400)} ${this.t('일 전')}`;
+    if(d<60)return this.t('방금');
+    const [unit,size]=this.timeUnit(d);return new Intl.RelativeTimeFormat(this.locale()).format(-Math.floor(d/size),unit);
   }
   fmt(n){ return Math.round(n).toLocaleString(this.locale()); }
+  fmtDay(ms){ return new Date(ms).toLocaleDateString(this.locale(),{dateStyle:'full'}); }
+  /** With the offset from UTC: a clock set back goes through the same hour twice. */
+  fmtMoment(ms){
+    const at=new Date(ms),offset=new Intl.DateTimeFormat('en',{timeZoneName:'shortOffset'}).formatToParts(at).find(part=>part.type==='timeZoneName').value;
+    return `${at.toLocaleDateString(this.locale())} ${this.fmtClock(ms)} ${offset}`;
+  }
   fmtClock(ms){ const d=new Date(ms),p=n=>String(n).padStart(2,'0'); return p(d.getHours())+':'+p(d.getMinutes())+':'+p(d.getSeconds()); }
 }

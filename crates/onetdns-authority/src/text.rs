@@ -142,8 +142,8 @@ fn base64_encode(data: &[u8]) -> String {
 }
 
 /// Quotes and escapes for master files: backslash before quotes and backslashes, three-digit
-/// decimal escapes for other non-printing bytes and comment or parenthesis characters. Left as is,
-/// they would split tokens when read back.
+/// decimal escapes for bytes outside printable ASCII and for comment and parenthesis characters,
+/// which not every reader takes as part of a quoted string.
 fn escape_char_string(bytes: &[u8]) -> String {
     let mut s = String::with_capacity(bytes.len() + 2);
     s.push('"');
@@ -153,7 +153,7 @@ fn escape_char_string(bytes: &[u8]) -> String {
                 s.push('\\');
                 s.push(b as char);
             }
-            0x21..=0x7e if b != b';' && b != b'(' && b != b')' => s.push(b as char),
+            0x20..=0x7e if b != b';' && b != b'(' && b != b')' => s.push(b as char),
             _ => {
                 s.push('\\');
                 let _ = std::fmt::Write::write_fmt(&mut s, format_args!("{b:03}"));
@@ -164,108 +164,85 @@ fn escape_char_string(bytes: &[u8]) -> String {
     s
 }
 
-/// Owner and name fields are absolute names ending in a dot; relative names would read back as
-/// different names depending on the origin. Names keep their case: an SVCB target is signed as
-/// written. Types this server does not interpret are written in generic form, so the round trip is
-/// lossless.
+/// One record as `owner TTL IN type data` and a line end. The owner ends in a dot: a relative name
+/// would read back as a different name depending on the origin.
 pub fn record_to_master_line(r: &Record) -> String {
-    let owner = r.name.to_string();
-    let (ty, rd) = match &r.rdata {
-        RData::A(ip) => ("A".to_string(), ip.to_string()),
-        RData::Aaaa(ip) => ("AAAA".to_string(), ip.to_string()),
-        RData::Ns(n) => ("NS".to_string(), n.to_string()),
-        RData::Cname(n) => ("CNAME".to_string(), n.to_string()),
-        RData::Dname(n) => ("DNAME".to_string(), n.to_string()),
-        RData::Ptr(n) => ("PTR".to_string(), n.to_string()),
+    let rtype = match &r.rdata {
+        RData::Unknown(number, _) => format!("TYPE{number}").into(),
+        known => known.record_type().text(),
+    };
+    format!("{} {} IN {rtype} {}\n", r.name, r.ttl, rdata_text(&r.rdata))
+}
+
+/// The data as master files have it. Names are absolute and keep their case: an SVCB target is
+/// signed as written. Types this server does not interpret are in generic form, so the round trip
+/// is lossless.
+pub fn rdata_text(rdata: &RData) -> String {
+    match rdata {
+        RData::A(ip) => ip.to_string(),
+        RData::Aaaa(ip) => ip.to_string(),
+        RData::Ns(n) | RData::Cname(n) | RData::Dname(n) | RData::Ptr(n) => n.to_string(),
         RData::Mx {
             preference,
             exchange,
-        } => ("MX".to_string(), format!("{preference} {exchange}")),
-        RData::Txt(parts) => (
-            "TXT".to_string(),
-            parts
-                .iter()
-                .map(|p| escape_char_string(p))
-                .collect::<Vec<_>>()
-                .join(" "),
-        ),
-        RData::Soa(s) => (
-            "SOA".to_string(),
-            format!(
-                "{} {} {} {} {} {} {}",
-                s.mname, s.rname, s.serial, s.refresh, s.retry, s.expire, s.minimum
-            ),
+        } => format!("{preference} {exchange}"),
+        RData::Txt(parts) => parts
+            .iter()
+            .map(|p| escape_char_string(p))
+            .collect::<Vec<_>>()
+            .join(" "),
+        RData::Soa(s) => format!(
+            "{} {} {} {} {} {} {}",
+            s.mname, s.rname, s.serial, s.refresh, s.retry, s.expire, s.minimum
         ),
         RData::Srv {
             priority,
             weight,
             port,
             target,
-        } => (
-            "SRV".to_string(),
-            format!("{priority} {weight} {port} {target}"),
-        ),
-        RData::Caa { flags, tag, value } => (
-            "CAA".to_string(),
-            format!(
-                "{flags} {} {}",
-                escape_char_string(tag),
-                escape_char_string(value)
-            ),
+        } => format!("{priority} {weight} {port} {target}"),
+        RData::Caa { flags, tag, value } => format!(
+            "{flags} {} {}",
+            escape_char_string(tag),
+            escape_char_string(value)
         ),
         RData::Tlsa {
             usage,
             selector,
             matching,
             data,
-        } => (
-            "TLSA".to_string(),
-            format!("{usage} {selector} {matching} {}", to_hex(data)),
-        ),
+        } => format!("{usage} {selector} {matching} {}", to_hex(data)),
         RData::Sshfp {
             algorithm,
             fp_type,
             fingerprint,
-        } => (
-            "SSHFP".to_string(),
-            format!("{algorithm} {fp_type} {}", to_hex(fingerprint)),
-        ),
-        RData::Naptr(naptr) => (
-            "NAPTR".to_string(),
-            format!(
-                "{} {} {} {} {} {}",
-                naptr.order,
-                naptr.preference,
-                escape_char_string(&naptr.flags),
-                escape_char_string(&naptr.services),
-                escape_char_string(&naptr.regexp),
-                naptr.replacement
-            ),
+        } => format!("{algorithm} {fp_type} {}", to_hex(fingerprint)),
+        RData::Naptr(naptr) => format!(
+            "{} {} {} {} {} {}",
+            naptr.order,
+            naptr.preference,
+            escape_char_string(&naptr.flags),
+            escape_char_string(&naptr.services),
+            escape_char_string(&naptr.regexp),
+            naptr.replacement
         ),
         RData::Uri {
             priority,
             weight,
             target,
-        } => (
-            "URI".to_string(),
-            format!("{priority} {weight} {}", escape_char_string(target)),
-        ),
+        } => format!("{priority} {weight} {}", escape_char_string(target)),
         RData::Svcb {
             priority,
             target,
             params,
-        } => ("SVCB".to_string(), svcb_text(*priority, target, params)),
-        RData::Https {
+        }
+        | RData::Https {
             priority,
             target,
             params,
-        } => ("HTTPS".to_string(), svcb_text(*priority, target, params)),
-        RData::Unknown(t, raw) => (
-            format!("TYPE{t}"),
-            format!("\\# {} {}", raw.len(), to_hex(raw)),
-        ),
-    };
-    format!("{owner} {} IN {} {}\n", r.ttl, ty, rd)
+        } => svcb_text(*priority, target, params),
+        RData::Unknown(_, raw) => format!("\\# {} {}", raw.len(), to_hex(raw)),
+    }
 }
 
 #[cfg(test)]
@@ -328,6 +305,7 @@ mod tests {
         let text = z.to_master_file();
 
         assert!(!text.contains("a\"\\\n"), "원시 개행이 그대로 새면 안 됨");
+        assert!(text.contains(r#"a\"\\\010\059\040\041 \000"#), "{text}");
 
         let z2 = parse_zone(&text, "example.com").expect("nasty TXT 재파싱");
         let ans = z2.query(&n("evil.example.com"), RecordType::TXT).answers;
@@ -339,6 +317,27 @@ mod tests {
                 assert_eq!(parts[1], b"second");
             }
             other => panic!("TXT 기대, {other:?}"),
+        }
+    }
+
+    #[test]
+    /// A console shows this text, so a value must not read as another one or as nothing.
+    fn record_data_text_names_every_part() {
+        let text = |line: &str| {
+            let records = crate::parse::parse_records(line, "example.test.").unwrap();
+            rdata_text(&records[0].rdata)
+        };
+        for (line, expected) in [
+            ("@ MX 0 .", "0 ."),
+            ("@ TXT \"one two\" \"\" three", r#""one two" "" "three""#),
+            (
+                "@ HTTPS 1 . alpn=h2,h3 port=8443",
+                "1 . alpn=h2,h3 port=8443",
+            ),
+            (r"@ CNAME a\.b.example.", r"a\.b.example."),
+            (r"@ TYPE65280 \# 2 abcd", r"\# 2 abcd"),
+        ] {
+            assert_eq!(text(line), expected, "{line}");
         }
     }
 

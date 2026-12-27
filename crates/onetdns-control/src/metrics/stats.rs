@@ -199,15 +199,17 @@ impl Stats {
         persist.stats_file.is_some().then_some(period)
     }
 
-    /// If deleting on disk fails, memory is kept too; clearing only one would bring back records
-    /// thought deleted at restart.
-    pub fn clear_recent(&self) -> std::io::Result<()> {
+    /// Deletes every logged query, in memory and on disk, and gives the ID they were all numbered
+    /// below. If deleting on disk fails, memory is kept too; clearing only one would bring back
+    /// records thought deleted at restart.
+    pub fn clear_queries(&self) -> std::io::Result<u64> {
+        let before = self.recent.lock_recover().next_id();
         let disk = self.disk.lock_recover().clone();
         if let Some(disk) = disk {
             disk.clear()?;
         }
         self.recent.lock_recover().clear();
-        Ok(())
+        Ok(before)
     }
 
     pub fn flush_persisted(&self) -> std::io::Result<()> {

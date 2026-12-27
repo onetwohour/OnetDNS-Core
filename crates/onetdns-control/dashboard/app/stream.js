@@ -4,7 +4,13 @@
 const LOG_CAP = 5000;
 
 class Stream extends Part {
-  seq = 1;
+  // The last query the socket brought. It goes on from there after a break.
+  _lastSeq = 0;
+  // Queries numbered below this were deleted on the server.
+  _deletedBelow = 0;
+  // How many messages of each type the socket brought.
+  _heard = {};
+  _pendingEvents = [];
   qps = [];
   qpsBlocked = [];
   qpsT = [];
@@ -40,16 +46,15 @@ class Stream extends Part {
   }
   stop(){
     clearTimeout(this._socketRetry);
-    clearTimeout(this._resyncT);
     this._socketClosed=true;
     if(this._ws){this._ws.onclose=null;this._ws.close();}
   }
   reset(){
-    clearTimeout(this._socketRetry);clearTimeout(this._resyncT);
+    clearTimeout(this._socketRetry);
     clearTimeout(this._flushT);this._flushT=null;this._pendingEvents=[];
     this._socketClosed=true;
     if(this._ws){this._ws.onclose=null;try{this._ws.close();}catch(e){}this._ws=null;}
-    this._lastSeq=0;this._resyncPending=false;
+    this._lastSeq=0;this._deletedBelow=0;
     this.tally={domains:{},blocked:{},clients:{}};
     this.qps.fill(0);this.qpsBlocked.fill(0);this._qWin=0;this._bWin=0;
   }
@@ -85,12 +90,8 @@ class Stream extends Part {
         if(this._serverVersion&&this._serverVersion!==message.version)return this.app.session.reloadAfterHandoff(message.version);
         this._serverVersion=message.version;
       }
-      if(message.replay_gap){
-        this._lastSeq=0;
-        // 서버 재시작이나 보존 한도 초과로 연속 재생이 불가능해도 화면을 비우지
-        // 않는다. REST의 최신 스냅샷을 합쳐 운영자가 직전 문맥을 계속 볼 수 있게 한다.
-        this.resyncRecent();
-      }
+      // A server that started over numbers its queries from one.
+      if(message.replay_gap){this._lastSeq=0;this._deletedBelow=0;}
       return;
     }
     if(message.type==='snapshot'){
@@ -107,7 +108,9 @@ class Stream extends Part {
       return;
     }
     if(message.type==='query'&&message.event){
-      if(this.detectGap(message.event.id)) this.ingest(this.transform(message.event),!message.replay);
+      const query=this.transform(message.event);
+      this._lastSeq=Math.max(this._lastSeq,query.seq);
+      this.ingest(query,!message.replay);
     }
   }
   openSocket(){
@@ -116,7 +119,7 @@ class Stream extends Part {
     if(this._ws){this._ws.onclose=null;this._ws.close();}
     const generation=this.app.api._sessionGeneration;
     const protocols=['onetdns.v1'];
-    const resume=Number(this._lastSeq)||0;if(resume>0)protocols.push('resume.'+resume);
+    if(this._lastSeq>0)protocols.push('resume.'+this._lastSeq);
     const scheme=location.protocol==='https:'?'wss:':'ws:';
     const socket=new WebSocket(scheme+'//'+location.host+'/v1/dashboard/ws',protocols);
     this._ws=socket;this.setState({streamOnline:false,connectionState:this.state.restOnline?'degraded':'connecting'});
@@ -126,7 +129,7 @@ class Stream extends Part {
       this.setState({streamOnline:true,connectionState:'online'});
       this.sendSocket({type:'history',range:this.state.qpsRange});
     };
-    socket.onmessage=(event)=>{if(this._ws!==socket||generation!==this.app.api._sessionGeneration)return;try{this.handleSocketMessage(JSON.parse(event.data));}catch(e){}};
+    socket.onmessage=(event)=>{if(this._ws!==socket||generation!==this.app.api._sessionGeneration)return;try{const message=JSON.parse(event.data);this._heard[message.type]=(this._heard[message.type]||0)+1;this.handleSocketMessage(message);}catch(e){}};
     socket.onerror=()=>{if(this._ws===socket)socket.close();};
     socket.onclose=(event)=>{
       if(this._ws!==socket||this._socketClosed||generation!==this.app.api._sessionGeneration)return;
@@ -156,53 +159,22 @@ class Stream extends Part {
     });
   }
   expectRestart(){ this._restartUntil=Date.now()+15000; this._socketRetryMs=1000; }
-  transform(ev){ const tr=ev.transport||'do53-udp', act=ev.action||'resolved';
-    const T=TRANSPORT[tr]||{label:tr}, A=ACT[act]||{label:act||this.t('알 수 없음'),c:'var(--muted)',bg:'var(--surface2)'};
-    const serverId=Number(ev.id); const hasServerId=Number.isSafeInteger(serverId)&&serverId>0;
-    return { id:hasServerId?('s'+serverId):('c'+this.seq++), serverId:hasServerId?serverId:null,
-      tsMs:ev.ts_ms||Date.now(), ts:this.app.language.fmtClock(ev.ts_ms||Date.now()),
-      name:this.app.language.stripDot(ev.name), cat:'', client:ev.client||'', ip:ev.client||'', qtype:ev.qtype||'A',
-      transport:tr, transportLabel:T.label, action:act, actLabel:this.t(A.label), actColor:A.c, actBg:A.bg,
-      latencyUs:Number(ev.latency_us)||0, latency:this.app.language.fmtLatency(ev.latency_us), latColor:this.app.language.latColorFor(ev.latency_us),
-      // Keep the resolver's execution-time diagnostics intact. Dropping these
-      // fields made a failed query look like a fresh /v1/explain dry-run and
-      // incorrectly displayed "해석 / NOERROR" in the query-log drawer.
-      rcode:String(ev.rcode||''), reason:String(ev.reason||''),
-      stage:String(ev.stage||''), detail:String(ev.detail||''),
-      answers:String(ev.answers||''), upstream:String(ev.upstream||''), rule:String(ev.rule||''), list:String(ev.list||''),
-      flags:Array.isArray(ev.flags)?ev.flags.map(String):[], clientId:String(ev.client_id||''), profile:String(ev.profile||''), profileBy:String(ev.profile_by||''), responseSize:Number(ev.response_size)||0 }; }
+  /**
+   * A logged query as the server gave it. Its texts and colours are made when it is shown: they
+   * follow the language and the rules. Numbers repeat once a server without a store starts over, so
+   * `id` has the time too.
+   */
+  transform(ev){
+    const text=key=>String(ev[key]||''),number=key=>Number(ev[key])||0;
+    return {id:number('id')+'-'+number('ts_ms'),seq:number('id'),tsMs:number('ts_ms'),
+      name:this.app.language.stripDot(ev.name),client:text('client'),qtype:text('qtype'),transport:text('transport'),action:text('action'),
+      rcode:text('rcode'),reason:text('reason'),stage:text('stage'),detail:text('detail'),answers:text('answers'),
+      upstream:text('upstream'),rule:text('rule'),list:text('list'),flags:Array.isArray(ev.flags)?ev.flags.map(String):[],
+      clientId:text('client_id'),profile:text('profile'),profileBy:text('profile_by'),latencyUs:number('latency_us'),responseSize:number('response_size')};
+  }
   mergeLog(items){
-    const seen=new Set(), out=[];
-    for(const item of items){
-      if(item.serverId!=null){ if(seen.has(item.serverId)) continue; seen.add(item.serverId); }
-      out.push(item);
-    }
-    out.sort((a,b)=>(b.tsMs-a.tsMs)||((b.serverId||0)-(a.serverId||0)));
-    return out.slice(0,LOG_CAP);
-  }
-  detectGap(id){
-    const value=Number(id);
-    if(!Number.isSafeInteger(value)||value<=0) return true;
-    if(this._lastSeq&&value>this._lastSeq+1){
-      // 빠진 구간이 있어도 연결은 그대로 둔다. 끊고 다시 붙으면 그 사이가 또 비고
-      // 재연결 대기까지 얹히지만, 빠진 것은 REST로 그대로 메울 수 있다.
-      this._lastSeq=value;
-      this.scheduleResync();
-      return true;
-    }
-    this._lastSeq=Math.max(this._lastSeq||0,value);
-    return true;
-  }
-  /** 빠진 구간 메우기를 모아 한 번만 한다. 번호가 연달아 튀면 요청이 그만큼 늘어난다. */
-  scheduleResync(){
-    if(this._resyncPending) return;
-    this._resyncPending=true;
-    const generation=this.app.api._sessionGeneration;
-    this._resyncT=setTimeout(()=>{
-      this._resyncPending=false;
-      if(this._socketClosed||generation!==this.app.api._sessionGeneration) return;
-      this.resyncRecent().catch(()=>{});
-    },400);
+    const byId=new Map(items.map(query=>[query.id,query]));
+    return [...byId.values()].sort((a,b)=>b.tsMs-a.tsMs||b.seq-a.seq).slice(0,LOG_CAP);
   }
   // Events are applied in batches: a render per query freezes the page under load.
   ingest(e,countRate=true){
@@ -210,50 +182,66 @@ class Stream extends Part {
       this._qWin=(this._qWin||0)+1;
       if(e.action==='blocked') this._bWin=(this._bWin||0)+1;
     }
-    const pending=this._pendingEvents||(this._pendingEvents=[]);
+    if(e.seq<this._deletedBelow)return;
+    const pending=this._pendingEvents;
     pending.push(e);
     if(pending.length>LOG_CAP)pending.splice(0,pending.length-LOG_CAP);
     if(!this._flushT) this._flushT=setTimeout(this.flushEvents,250);
   }
   flushEvents=()=>{
     this._flushT=null;
-    const batch=(this._pendingEvents||[]).reverse();
+    const batch=this._pendingEvents.reverse();
     this._pendingEvents=[];
     if(batch.length) this.setState(s=>({log:this.prependLog(batch,s.log)}));
   };
   // `batch` is newest first. When it already sorts above the whole log, as live stream events
   // do, it goes on top without re-sorting the log; anything else takes the full merge.
   prependLog(batch,log){
-    const after=(a,b)=>a.serverId!=null&&b.serverId!=null&&a.serverId>b.serverId&&a.tsMs>=b.tsMs;
+    const after=(a,b)=>a.seq>b.seq&&a.tsMs>=b.tsMs;
     const ordered=batch.every((e,i)=>i===0||after(batch[i-1],e));
     if(batch.length&&ordered&&(!log.length||after(batch[batch.length-1],log[0]))) return batch.concat(log).slice(0,LOG_CAP);
     return this.mergeLog([...batch,...log]);
   }
+  // Only the newest of what came in during a break, so the socket still goes on from its own last query.
   applyRecentEvents(items){
-    if(!Array.isArray(items))return false;
-    const events=items.map(event=>this.transform(event));
-    const newest=events.reduce((max,event)=>Math.max(max,Number(event.serverId)||0),0);
-    this._lastSeq=Math.max(Number(this._lastSeq)||0,newest);
-    this.setState(state=>({log:this.mergeLog([...events,...state.log])}));
-    return true;
+    const queries=(Array.isArray(items)?items:[]).map(ev=>this.transform(ev)).filter(query=>query.seq>=this._deletedBelow);
+    if(queries.length)this.setState(state=>({log:this.mergeLog([...queries,...state.log])}));
   }
-  async resyncRecent(){
-    const response=await this.apiGet('/v1/queries',true);
-    return !!(response.ok&&response.body&&this.applyRecentEvents(response.body.recent));
+  /** The queries the page has. Taken before the server is asked to delete its log, for `forget`. */
+  heldQueries(){ return new Set([...this.state.log,...this._pendingEvents]); }
+  /** Drops `held` after the server deleted its log, and what came since of the queries numbered below `before`. */
+  forget(held,before){
+    const kept=query=>query.seq>=before&&!held.has(query);
+    this._deletedBelow=before;this._lastSeq=Math.max(this._lastSeq,before-1);
+    this._pendingEvents=this._pendingEvents.filter(kept);
+    this.setState(state=>({log:state.log.filter(kept)}));
   }
+  /** Taken before a request: whether the socket brought no newer message of a type since. */
+  quietSocket(){ const heard={...this._heard}; return type=>heard[type]===this._heard[type]; }
+  /** Reads what the socket brings while it is down. */
   async loadDashboardFallback(){
     if(this._dashboardFallbackLoading||!this.state.loggedIn)return false;
     this._dashboardFallbackLoading=true;
+    const quiet=this.quietSocket();
     try{
       const range=Number(this.state.qpsRange)||60;
-      const [stats,top,history]=await Promise.all([
-        this.apiGet('/v1/stats',true),this.apiGet('/v1/top',true),this.apiGet('/v1/stats/history/'+range,true)
+      const [stats,top,history,jobs]=await Promise.all([
+        this.apiGet('/v1/stats',true),this.apiGet('/v1/top',true),this.apiGet('/v1/stats/history/'+range,true),this.apiGet('/v1/jobs',true)
       ]);
-      if(stats.ok&&stats.body){this.applyMetrics(stats.body.metrics);this.applyRecentEvents(stats.body.recent);}
-      if(top.ok&&top.body)this.applyTop(top.body);
-      if(history.ok&&history.body&&Array.isArray(history.body.points))this.handleSocketMessage({type:'history',data:history.body});
-      return !!(stats.ok||top.ok||history.ok);
+      if(stats.ok&&stats.body){
+        this.applyRecentEvents(stats.body.recent);
+        if(quiet('snapshot'))this.applyMetrics(stats.body.metrics);
+      }
+      if(top.ok&&quiet('top'))this.applyTop(top.body);
+      if(jobs.ok&&quiet('jobs'))this.applyJobs(jobs.body);
+      if(history.ok&&quiet('history'))this.handleSocketMessage({type:'history',data:history.body});
+      return !!(stats.ok||top.ok||history.ok||jobs.ok);
     }finally{this._dashboardFallbackLoading=false;}
+  }
+  async loadJobs(){
+    if(this.state.streamOnline)return;
+    const quiet=this.quietSocket(),r=await this.apiGet('/v1/jobs');
+    if(r.ok&&quiet('jobs'))this.applyJobs(r.body);
   }
   tick(){
     const now=Date.now();

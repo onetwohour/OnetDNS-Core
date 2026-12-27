@@ -438,8 +438,8 @@ fn monitoring_route(r: &Request) -> Option<ApiResponse> {
             Ok((search, limit)) => ok_json(st.stats.search_json(&search, limit)),
             Err(error) => json_error("400 Bad Request", &error),
         },
-        ("POST", "/v1/querylog/clear") => match st.stats.clear_recent() {
-            Ok(()) => ok_json("{\"cleared\":true}".to_string()),
+        ("POST", "/v1/querylog/clear") => match st.stats.clear_queries() {
+            Ok(before) => ok_json(format!("{{\"cleared\":true,\"before\":{before}}}")),
             Err(error) => (
                 "500 Internal Server Error",
                 "application/json",

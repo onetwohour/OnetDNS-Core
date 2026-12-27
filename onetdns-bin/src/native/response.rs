@@ -490,12 +490,6 @@ fn rdata_summary<'a>(records: impl ExactSizeIterator<Item = (ApRt, &'a ApRData)>
     out
 }
 
-pub(crate) fn rdata_brief(rdata: &ApRData) -> String {
-    let mut out = String::new();
-    let _ = onetdns_control::querylog::write_rdata_brief(&mut out, rdata, false);
-    out
-}
-
 pub(crate) fn base_response(request: &Message) -> Message {
     let mut m = Message::default();
     m.header.id = request.header.id;

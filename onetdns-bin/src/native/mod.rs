@@ -35,9 +35,7 @@ mod views;
 pub(crate) use authority::{NotifyKick, NotifySources, UpdateRule, ZoneJournal};
 pub(crate) use query::RelayAdmission;
 use response::{answer_ips, records_resp};
-pub(crate) use response::{
-    block_rcode, error_resp, local_only_negative_response, rcode_str, rdata_brief,
-};
+pub(crate) use response::{block_rcode, error_resp, local_only_negative_response, rcode_str};
 pub use views::{NativeView, Views};
 
 const OPT_COOKIE: u16 = 10;

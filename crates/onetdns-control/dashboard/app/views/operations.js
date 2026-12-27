@@ -5,7 +5,7 @@ class OperationsView extends View {
   subtitle(){ return this.t('업데이트, 백업, 운영체제, 작업 기록'); }
   help(){ return this.t('업데이트, 백업, 운영체제, 작업 기록'); }
   initial(){ return {audit:[],sysAdapters:[],sysPlatform:'',bootService:{supported:false,installed:false,running:false},forms:{restoreFileName:'백업 파일 선택…'}}; }
-  loadOpen(){ this.loadAudit();this.loadAdapters();this.loadBootService(); }
+  loadOpen(){ this.loadAudit();this.loadAdapters();this.loadBootService();this.app.stream.loadJobs(); }
   opened(){ super.opened();if(!this.app.updates._updateWatch)this.app.updates.loadUpdate(); }
   refresh(){ this.loadAudit(true); }
   reset(){ this._restoreBackup=null; }

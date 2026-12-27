@@ -43,7 +43,8 @@ impl QuerySubscription {
         let (start, replay_gap) = match last_id.filter(|id| *id > 0) {
             None => (ring.first_id().unwrap_or(live_from), false),
             Some(id) => match id.saturating_add(1) {
-                from if from > live_from => (live_from, true),
+                // Numbered by an earlier run of the server: nothing here has reached the client.
+                from if from > live_from => (ring.first_id().unwrap_or(live_from), true),
                 from => (from, !ring.holds_from(from)),
             },
         };

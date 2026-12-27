@@ -25,6 +25,7 @@ class ListsView extends View {
   }
   load(){ return [this.loadRewrites()]; }
   loadOpen(){ return this.loadFilterDiagnostics(); }
+  filterBuilt(open){ if(open)this.loadFilterDiagnostics(); }
   opened(){ this.app.rules.load();super.opened(); }
   async loadRewrites(){
     const fresh=this.app.api.writeGuard('rewrites');const r=await this.apiGet('/v1/rewrites');

@@ -1,7 +1,5 @@
 //! Verdict preview and explanation for the management API.
 
-use std::net::Ipv4Addr;
-
 use onetdns_config::{BackendKind, Config};
 
 use crate::native::config::qtype_numbers;
@@ -22,9 +20,9 @@ pub(crate) fn simulate_policy(
             .and_then(|v| v.as_str().map(String::from))
             .unwrap_or_else(|| d.to_string())
     };
-    let client: std::net::IpAddr = gets("client", "127.0.0.1")
-        .parse()
-        .unwrap_or(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST));
+    let Ok(client) = gets("client", "127.0.0.1").parse::<std::net::IpAddr>() else {
+        return "{\"error\":\"client is malformed\"}".to_string();
+    };
 
     let client_id = j
         .get("client_id")
@@ -133,9 +131,9 @@ pub(crate) fn explain_query(
             .and_then(|v| v.as_str().map(String::from))
             .unwrap_or_else(|| d.to_string())
     };
-    let client: std::net::IpAddr = gets("client", "127.0.0.1")
-        .parse()
-        .unwrap_or(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST));
+    let Ok(client) = gets("client", "127.0.0.1").parse::<std::net::IpAddr>() else {
+        return "{\"error\":\"client is malformed\"}".to_string();
+    };
     let client_id = j
         .get("client_id")
         .and_then(|v| v.as_str())
@@ -316,7 +314,7 @@ pub(crate) fn explain_query(
         .unwrap_or_else(|| "null".to_string());
 
     format!(
-        "{{\"client\":{},\"client_id\":{cid},\"qname\":{qn},\"qtype\":{qt},\
+        "{{\"client\":{},\"client_id\":{cid},\"transport\":{transport},\"qname\":{qn},\"qtype\":{qt},\
 \"decision\":{},\"rcode\":{},\
 \"policy\":{},\"filter\":{},\"filter_stage\":{},\"filter_matched\":{matched_json},\
 \"filter_list\":{list_json},\"client_safe_search\":{ss},\"matched\":[{matched_arr}],\
@@ -332,6 +330,7 @@ pub(crate) fn explain_query(
         esc(route),
         esc(&resolution),
         esc("This is a preview; the cache, upstream DNS servers, and DNSSEC validation were not consulted"),
+        transport = esc(ci.transport.name()),
         qn = esc(&qname),
         qt = esc(&onetdns_proto::RecordType(qtype).text()),
         matched_arr = stages.join(","),
@@ -660,6 +659,31 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// An address that cannot be read must not turn into an answer about this computer.
+    #[test]
+    fn policy_previews_answer_only_for_the_address_asked_about() {
+        let policy =
+            onetdns_policy::PolicyEngine::new(onetdns_policy::RuleEngine::new(vec![]), vec![]);
+        let filter = onetdns_filter::SharedFilter::from_pointee(
+            onetdns_filter::BlockEngine::empty(onetdns_core::BlockResponse::NxDomain),
+        );
+        let cfg =
+            Config::from_toml_str("backend = \"forward\"\nupstreams = [\"192.0.2.1\"]\n").unwrap();
+        let zones = onetdns_authority::ZoneStore::new();
+        let explain = |body: &str| explain_query(&policy, &filter, &cfg, &zones, body);
+
+        let malformed = r#"{"qname":"tv.example","client":"192.0.2.300"}"#;
+        let refused = r#"{"error":"client is malformed"}"#;
+        assert_eq!(explain(malformed), refused);
+        assert_eq!(simulate_policy(&policy, &filter, malformed), refused);
+
+        let out = explain(r#"{"qname":"tv.example","client":"192.0.2.30"}"#);
+        let j = onetdns_core::json::parse(&out).unwrap();
+        let field = |k: &str| j.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
+        assert_eq!(field("client"), "192.0.2.30");
+        assert_eq!(field("transport"), "do53-udp");
     }
 
     #[test]

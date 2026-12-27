@@ -35,8 +35,7 @@ const RENDER_DATA_KEYS: &[&str] = &[
 
 /// Data translated at the render site, pinned on purpose. ACT and TRANSPORT are class fields built
 /// before this.state exists, so translating them there would freeze the language they were built
-/// in; the query diagnostics panel translates the rest in explainEl. Add an entry only after
-/// checking that it goes through t.
+/// in. Add an entry only after checking that it goes through t.
 const RENDER_DATA_LITERALS: &[(&str, &str)] = &[
     ("label", "정상 응답"),
     ("label", "차단"),
@@ -50,21 +49,6 @@ const RENDER_DATA_LITERALS: &[(&str, &str)] = &[
     ("desc", "TLS / 포트 853"),
     ("desc", "QUIC / 포트 853"),
     ("name", "이름"),
-    ("label", "정책"),
-    ("label", "필터"),
-    ("label", "처리 경로"),
-    ("label", "원인"),
-    ("label", "구간"),
-    ("label", "매칭 규칙"),
-    ("label", "전송"),
-    ("label", "응답 서버"),
-    ("label", "클라이언트 ID"),
-    ("label", "클라이언트 정책"),
-    ("label", "DNS 플래그"),
-    ("label", "응답 크기"),
-    ("label", "처리시간"),
-    ("label", "재작성 응답"),
-    ("label", "응답"),
 ];
 
 const TRANSLATING_CALLS: &[&str] = &["this.t(", "this.tr(", "toastMsg(", "askConfirm("];

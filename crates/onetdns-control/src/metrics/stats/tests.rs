@@ -161,8 +161,26 @@ fn a_store_switched_to_shows_what_it_held() {
 }
 
 #[test]
+/// The dashboard drops the rows it holds by this ID, and keeps what came after.
+fn clearing_gives_the_id_the_deleted_queries_were_below() {
+    let dir = ScratchDir::new();
+    let (recorder, stats) = channel(8, 8, 60, RecorderOpts::default(), with_store(&dir));
+    ask(&recorder, "old.example", Action::Resolved, true);
+    recorder.save_now().unwrap();
+    let last = stats.recent(1)[0].id;
+    assert_eq!(stats.clear_queries().unwrap(), last + 1);
+    assert!(stats.recent(8).is_empty());
+    assert!(stored(&stats).is_empty(), "디스크의 기록이 남았습니다");
+
+    ask(&recorder, "new.example", Action::Resolved, true);
+    recorder.save_now().unwrap();
+    assert_eq!(stats.recent(8)[0].id, last + 1);
+    drop((recorder, stats));
+}
+
+#[test]
 /// Clearing only one would bring them back at restart.
-fn clear_recent_keeps_memory_when_persistent_clear_fails() {
+fn clearing_keeps_memory_when_the_disk_cannot_be_cleared() {
     let dir = ScratchDir::new();
     let (recorder, stats) = channel(8, 8, 60, RecorderOpts::default(), with_store(&dir));
     ask(&recorder, "clear-failure.example", Action::Resolved, true);
@@ -172,7 +190,7 @@ fn clear_recent_keeps_memory_when_persistent_clear_fails() {
     // A writer that has stopped refuses to clear, as a disk that cannot delete does.
     let disk = stats.disk.lock_recover().clone().unwrap();
     disk.close().unwrap();
-    assert!(stats.clear_recent().is_err());
+    assert!(stats.clear_queries().is_err());
     assert_eq!(
         stats.recent(8).len(),
         1,

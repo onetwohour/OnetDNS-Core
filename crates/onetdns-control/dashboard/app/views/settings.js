@@ -1,6 +1,8 @@
 const GROUP_ORDER = ['general','network','listen','security','upstream','recursion','query','policy','cache','filtering','dnssec','tls','acme','authority','dhcp','cluster','control','other'];
 const QUICK_NUMBERS = ['cache_size','min_ttl','max_ttl','neg_min_ttl','neg_max_ttl','query_timeout_secs','max_inflight','edns_buffer_size','cache_shards','serve_stale_secs','serve_expired_reply_ttl','prefetch_interval_secs','prefetch_min_hits','prefetch_ttl_pct','blocked_response_ttl','recursion_limit','cname_limit','dname_limit'];
 const QUICK_SWITCHES = ['cache_enabled','prefetch','serve_stale_refresh','sharded_cache','rrset_roundrobin','aggressive_nsec','dnssec_strict','deny_any','minimal_responses','harden_below_nxdomain','rebind_protection','hide_identity','hide_version','track_rule_hits'];
+// What each unit of a setting is called, by its name on the server.
+const UNIT_NAMES = {ms:'밀리초',s:'초',seconds:'초',m:'분',h:'시간',d:'일',B:'바이트',bytes:'바이트',entries:'항목',hits:'적중',hops:'단계',threads:'스레드',qps:'초당 건수'};
 // 전용 편집 화면이 따로 있는 설정과 그 화면. '전체 설정' 목록에서는 빼되 검색에는
 // 남겨 어디서 바꾸는지 알려 준다. 값은 화면 id이거나 설정 화면 안의 '빠른 설정'이다.
 const DEDICATED_HOME = {
@@ -74,8 +76,7 @@ class SettingsView extends View {
     if(fd.nullable)options.unshift(['',this.t('미지정')]);
     return this.picker('cfgenum_'+fd.key,label,value??'',options,option=>this.stage(fd.key,option===''?null:option));
   }
-  unitLabel(unit){ const u=String(unit||''); const map={seconds:{ko:'초',en:'seconds',ja:'秒',zh:'秒'},ms:{ko:'밀리초',en:'ms',ja:'ミリ秒',zh:'毫秒'},bytes:{ko:'바이트',en:'bytes',ja:'バイト',zh:'字节'},entries:{ko:'항목',en:'entries',ja:'件',zh:'项'},hits:{ko:'적중',en:'hits',ja:'ヒット',zh:'次命中'},hops:{ko:'단계',en:'hops',ja:'段階',zh:'跳'},threads:{ko:'스레드',en:'threads',ja:'スレッド',zh:'线程'},qps:{ko:'초당 건수',en:'queries/sec',ja:'件/秒',zh:'次/秒'},'%':{ko:'%',en:'%',ja:'%',zh:'%'}}; return (map[u]&&map[u][this.state.lang])||u; }
-  unitName(suffix){ const map={ms:{ko:'밀리초',en:'ms',ja:'ミリ秒',zh:'毫秒'},s:{ko:'초',en:'seconds',ja:'秒',zh:'秒'},m:{ko:'분',en:'minutes',ja:'分',zh:'分钟'},h:{ko:'시간',en:'hours',ja:'時間',zh:'小时'},d:{ko:'일',en:'days',ja:'日',zh:'天'},B:{ko:'바이트',en:'bytes',ja:'バイト',zh:'字节'}}; return (map[suffix]&&map[suffix][this.state.lang])||suffix; }
+  unitName(unit){ return this.t(UNIT_NAMES[unit]||String(unit||'')); }
   schemaApplyMode(key){ if((this.state.schemaHot||[]).includes(key))return 'hot';if((this.state.schemaConditional||[]).includes(key))return 'conditional';return 'restart'; }
   // 거의 모든 설정이 무중단이다. 배지는 재시작할 수 있는 것에만 하나 붙인다.
   schemaApplyMeta(key){ return this.schemaApplyMode(key)==='hot'?{label:'',color:''}:{label:this.t('서비스 다시 시작'),color:'var(--block)'}; }
@@ -85,7 +86,7 @@ class SettingsView extends View {
   }
   /** What every control of a setting shows of it. */
   fieldRow(fd){
-    const key=fd.key,label=this.app.config.fieldText(fd,'label')||key,id='cfg-'+key,unit=fd.units.length?'':this.unitLabel(fd.unit);
+    const key=fd.key,label=this.app.config.fieldText(fd,'label')||key,id='cfg-'+key,unit=fd.units.length?'':this.unitName(fd.unit);
     const helpId=id+'-help',unitId=id+'-unit';
     return {key,label,id,help:this.settingHelp(fd),helpId,unit,unitId,describedBy:(fd.units.length?id+'-units ':unit?unitId+' ':'')+helpId};
   }

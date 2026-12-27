@@ -256,27 +256,22 @@ fn resolve_probe(
     let elapsed_ms = started.elapsed().as_millis();
 
     let record_json = |record: &onetdns_proto::Record| {
-        // The root name lowercases to an empty string; show it as a dot.
-        let owner = record.name.to_ascii_lower();
-        let owner = if owner.is_empty() {
-            ".".to_string()
-        } else {
-            owner
-        };
         format!(
             "{{\"name\":{},\"type\":{},\"ttl\":{},\"data\":{}}}",
-            esc(&owner),
+            esc(&record.name.to_string()),
             esc(&record.rtype.text()),
             record.ttl,
-            esc(&native::rdata_brief(&record.rdata))
+            esc(&onetdns_authority::rdata_text(&record.rdata))
         )
     };
     let answers: Vec<String> = response.answers.iter().map(record_json).collect();
     let authorities: Vec<String> = response.authorities.iter().map(record_json).collect();
     Ok(format!(
-        "{{\"qname\":{},\"qtype\":{},\"rcode\":{},\"authentic_data\":{},\"truncated\":{},\"elapsed_ms\":{},\"server\":{},\"answers\":[{}],\"authorities\":[{}]}}",
+        "{{\"qname\":{},\"qtype\":{},\"client\":{},\"transport\":{},\"rcode\":{},\"authentic_data\":{},\"truncated\":{},\"elapsed_ms\":{},\"server\":{},\"answers\":[{}],\"authorities\":[{}]}}",
         esc(qname),
         esc(&qtype_text),
+        esc(&ctx.src.ip().to_string()),
+        esc(onetdns_core::Transport::Do53Tcp.name()),
         esc(&native::rcode_str(onetdns_proto::ResponseCode(
             response.header.rcode
         ))),
@@ -338,6 +333,8 @@ mod tests {
             Some(idle.to_string()),
             "{body}"
         );
+        assert_eq!(probe_field(&body, "client").as_deref(), Some("127.0.0.1"));
+        assert_eq!(probe_field(&body, "transport").as_deref(), Some("do53-tcp"));
     }
 
     #[test]

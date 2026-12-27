@@ -337,12 +337,7 @@ impl Name {
     /// back as the same name, so names that differ beyond case never share a text.
     pub fn to_ascii_lower(&self) -> String {
         let mut out = String::with_capacity(self.wire.len());
-        for (index, label) in self.labels().enumerate() {
-            if index != 0 {
-                out.push('.');
-            }
-            push_label(&mut out, label, true);
-        }
+        let _ = write_lower_labels(&mut out, self.labels());
         out
     }
 
@@ -641,33 +636,48 @@ impl std::fmt::Display for Name {
         }
         let mut out = String::with_capacity(self.wire.len());
         for label in self.labels() {
-            push_label(&mut out, label, false);
+            write_label(&mut out, label, false)?;
             out.push('.');
         }
         f.write_str(&out)
     }
 }
 
+/// Writes labels as [`Name::to_ascii_lower`] does, nothing for the root.
+pub fn write_lower_labels<'a>(
+    out: &mut impl std::fmt::Write,
+    labels: impl IntoIterator<Item = &'a [u8]>,
+) -> std::fmt::Result {
+    for (index, label) in labels.into_iter().enumerate() {
+        if index != 0 {
+            out.write_char('.')?;
+        }
+        write_label(out, label, true)?;
+    }
+    Ok(())
+}
+
 /// Escapes as RFC 1035 has it: a backslash before bytes with special meaning in master files, a
 /// decimal escape for bytes outside printable ASCII. Unescaped, a label holding a dot reads back as
 /// two labels, and a newline starts a new record line.
-fn push_label(out: &mut String, label: &[u8], lower: bool) {
+fn write_label(out: &mut impl std::fmt::Write, label: &[u8], lower: bool) -> std::fmt::Result {
     for &byte in label {
         match byte {
             b'.' | b'\\' | b'"' | b'(' | b')' | b';' | b'@' | b'$' => {
-                out.push('\\');
-                out.push(char::from(byte));
+                out.write_char('\\')?;
+                out.write_char(char::from(byte))?;
             }
-            0x21..=0x7e if lower => out.push(char::from(byte.to_ascii_lowercase())),
-            0x21..=0x7e => out.push(char::from(byte)),
+            0x21..=0x7e if lower => out.write_char(char::from(byte.to_ascii_lowercase()))?,
+            0x21..=0x7e => out.write_char(char::from(byte))?,
             other => {
-                out.push('\\');
+                out.write_char('\\')?;
                 for digit in [other / 100, other / 10 % 10, other % 10] {
-                    out.push(char::from(b'0' + digit));
+                    out.write_char(char::from(b'0' + digit))?;
                 }
             }
         }
     }
+    Ok(())
 }
 
 /// Compression offset table of the message being encoded. Entries pile up in the `entries` arena

@@ -236,7 +236,7 @@ Query statistics, recent queries, the dashboard stream, Prometheus metrics, and 
 | GET | `/v1/dashboard/ws` | read-only | Dashboard WebSocket |
 | GET | `/metrics` | read-only | Prometheus exposition |
 | GET | `/v1/querylog/search` | read-only | Search logged queries, newest first |
-| POST | `/v1/querylog/clear` | admin | Clear the recent query log |
+| POST | `/v1/querylog/clear` | admin | Delete every logged query, the ones on disk too |
 
 #### `GET /v1/stats`
 
@@ -327,7 +327,7 @@ Reads the query log directory, or the recent query log while the directory is of
 
 | Status | Response |
 |---|---|
-| 200 | `{cleared}` |
+| 200 | {cleared,before}; the deleted queries were all numbered below before |
 
 ### Configuration
 
@@ -849,7 +849,7 @@ Request body (`application/json`):
 
 | Status | Response |
 |---|---|
-| 200 | `{client,client_id,qname,qtype,decision,rcode,policy,filter,filter_stage,filter_matched,filter_list,client_safe_search,matched,backend,route,dnssec,resolution,note}` |
+| 200 | `{client,client_id,transport,qname,qtype,decision,rcode,policy,filter,filter_stage,filter_matched,filter_list,client_safe_search,matched,backend,route,dnssec,resolution,note}` |
 
 #### `GET /v1/listeners`
 
@@ -868,7 +868,7 @@ Request body (`application/json`):
 
 | Status | Response |
 |---|---|
-| 200 | `{rcode,elapsed_ms,server,answers[]}` |
+| 200 | `{qname,qtype,client,transport,server,rcode,authentic_data,truncated,elapsed_ms,answers[],authorities[]}` |
 | 400 | Could not send the query |
 
 #### `POST /v1/upstreams/test`

@@ -16,8 +16,7 @@ use onetdns_proto::{Name, RecordType};
 use crate::metrics::Action;
 
 pub use record::{
-    encode_answers, flag, rcode_name, write_rdata_brief, write_rdata_summary, Answers, EventDiag,
-    Rcode,
+    encode_answers, flag, rcode_name, write_rdata_summary, Answers, EventDiag, Rcode,
 };
 
 use record::{RecordView, Tag, FLAG_NAMES};

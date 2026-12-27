@@ -4,11 +4,11 @@
 //! version knows, such as a new action, is kept and masked like any other but not shown.
 
 use std::borrow::Cow;
-use std::fmt::{self, Write as _};
+use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use onetdns_core::{ClientSource, Transport};
-use onetdns_proto::{Name, RData, Record, RecordType};
+use onetdns_proto::{write_lower_labels, Name, RData, Record, RecordType};
 
 use crate::metrics::{Action, AnonymizePrefixes};
 
@@ -561,7 +561,7 @@ fn write_answers_text(out: &mut impl fmt::Write, value: &[u8]) -> fmt::Result {
     Ok(())
 }
 
-/// [`write_rdata_brief`] with a space, from what [`write_answer_data`] kept.
+/// As [`write_rdata_brief`] writes it, from what [`write_answer_data`] kept.
 fn write_answer_brief(out: &mut impl fmt::Write, rtype: RecordType, data: &[u8]) -> fmt::Result {
     match rtype {
         RecordType::A => {
@@ -578,16 +578,16 @@ fn write_answer_brief(out: &mut impl fmt::Write, rtype: RecordType, data: &[u8])
         | RecordType::DNAME
         | RecordType::SOA => {
             out.write_char(' ')?;
-            write_lower_wire_name(out, data)
+            write_name(out, wire_labels(data))
         }
         RecordType::MX => {
             write!(out, " {} ", u16::from_be_bytes([data[0], data[1]]))?;
-            write_lower_wire_name(out, &data[2..])
+            write_name(out, wire_labels(&data[2..]))
         }
         RecordType::SRV => {
             let number = |at: usize| u16::from_be_bytes([data[at], data[at + 1]]);
             write!(out, " {} {} {} ", number(0), number(2), number(4))?;
-            write_lower_wire_name(out, &data[6..])
+            write_name(out, wire_labels(&data[6..]))
         }
         RecordType::TXT => {
             let text = String::from_utf8_lossy(data);
@@ -607,20 +607,27 @@ fn write_answer_brief(out: &mut impl fmt::Write, rtype: RecordType, data: &[u8])
     }
 }
 
-/// As [`write_lower_name`] writes the name in `wire`.
-fn write_lower_wire_name(out: &mut impl fmt::Write, wire: &[u8]) -> fmt::Result {
-    let mut at = 0;
-    while let Some(&len) = wire.get(at) {
-        let Some(label) = wire.get(at + 1..at + 1 + len as usize).filter(|_| len != 0) else {
-            break;
-        };
-        if at != 0 {
-            out.write_char('.')?;
-        }
-        Lower(&mut *out).write_str(&String::from_utf8_lossy(label))?;
-        at += 1 + len as usize;
+/// The labels of a wire name, up to the root or to where the bytes run out.
+fn wire_labels(wire: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let mut rest = wire;
+    std::iter::from_fn(move || {
+        let (&len, after) = rest.split_first()?;
+        let (label, after) = after.split_at_checked(len as usize).filter(|_| len != 0)?;
+        rest = after;
+        Some(label)
+    })
+}
+
+/// Lower case, escaped, without the final dot; the root is a dot.
+fn write_name<'a>(
+    out: &mut impl fmt::Write,
+    labels: impl Iterator<Item = &'a [u8]>,
+) -> fmt::Result {
+    let mut labels = labels.peekable();
+    if labels.peek().is_none() {
+        return out.write_char('.');
     }
-    Ok(())
+    write_lower_labels(out, labels)
 }
 
 fn cut(text: &str, limit: usize) -> &str {
@@ -653,32 +660,6 @@ impl fmt::Write for Capped<'_> {
     }
 }
 
-/// Writes ASCII letters in lower case.
-struct Lower<'a, W: fmt::Write>(&'a mut W);
-
-impl<W: fmt::Write> fmt::Write for Lower<'_, W> {
-    fn write_str(&mut self, s: &str) -> fmt::Result {
-        if !s.bytes().any(|b| b.is_ascii_uppercase()) {
-            return self.0.write_str(s);
-        }
-        for c in s.chars() {
-            self.0.write_char(c.to_ascii_lowercase())?;
-        }
-        Ok(())
-    }
-}
-
-/// As `Name::to_ascii_lower` writes it, without allocating.
-fn write_lower_name(out: &mut impl fmt::Write, name: &Name) -> fmt::Result {
-    for (index, label) in name.labels().enumerate() {
-        if index != 0 {
-            out.write_char('.')?;
-        }
-        Lower(&mut *out).write_str(&String::from_utf8_lossy(label))?;
-    }
-    Ok(())
-}
-
 /// Up to five answers as `TYPE value`, joined by ` · `, then how many more there were.
 pub fn write_rdata_summary<'a>(
     out: &mut impl fmt::Write,
@@ -691,7 +672,7 @@ pub fn write_rdata_summary<'a>(
             out.write_str(" · ")?;
         }
         out.write_str(rtype.name())?;
-        write_rdata_brief(out, rdata, true)?;
+        write_rdata_brief(out, rdata)?;
     }
     if total > MAX {
         write!(out, " · +{} more", total - MAX)?;
@@ -699,23 +680,21 @@ pub fn write_rdata_summary<'a>(
     Ok(())
 }
 
-/// The part of the data a log reader needs; nothing for types it does not show. With `space`, a
-/// value is preceded by one space.
-pub fn write_rdata_brief(out: &mut impl fmt::Write, rdata: &RData, space: bool) -> fmt::Result {
-    let sep = if space { " " } else { "" };
+/// A space and the part of the data a log reader needs; nothing for types it does not show.
+fn write_rdata_brief(out: &mut impl fmt::Write, rdata: &RData) -> fmt::Result {
     match rdata {
-        RData::A(ip) => write!(out, "{sep}{ip}"),
-        RData::Aaaa(ip) => write!(out, "{sep}{ip}"),
+        RData::A(ip) => write!(out, " {ip}"),
+        RData::Aaaa(ip) => write!(out, " {ip}"),
         RData::Cname(n) | RData::Ns(n) | RData::Ptr(n) | RData::Dname(n) => {
-            out.write_str(sep)?;
-            write_lower_name(out, n)
+            out.write_char(' ')?;
+            write_name(out, n.labels())
         }
         RData::Mx {
             preference,
             exchange,
         } => {
-            write!(out, "{sep}{preference} ")?;
-            write_lower_name(out, exchange)
+            write!(out, " {preference} ")?;
+            write_name(out, exchange.labels())
         }
         RData::Txt(parts) => {
             let Some(first) = parts.first() else {
@@ -725,7 +704,7 @@ pub fn write_rdata_brief(out: &mut impl fmt::Write, rdata: &RData, space: bool) 
             if text.is_empty() {
                 return Ok(());
             }
-            out.write_str(sep)?;
+            out.write_char(' ')?;
             match text.char_indices().nth(60) {
                 Some((end, _)) => {
                     out.write_str(&text[..end])?;
@@ -735,8 +714,8 @@ pub fn write_rdata_brief(out: &mut impl fmt::Write, rdata: &RData, space: bool) 
             }
         }
         RData::Soa(soa) => {
-            out.write_str(sep)?;
-            write_lower_name(out, &soa.mname)
+            out.write_char(' ')?;
+            write_name(out, soa.mname.labels())
         }
         RData::Srv {
             priority,
@@ -744,8 +723,8 @@ pub fn write_rdata_brief(out: &mut impl fmt::Write, rdata: &RData, space: bool) 
             port,
             target,
         } => {
-            write!(out, "{sep}{priority} {weight} {port} ")?;
-            write_lower_name(out, target)
+            write!(out, " {priority} {weight} {port} ")?;
+            write_name(out, target.labels())
         }
         _ => Ok(()),
     }
@@ -1002,23 +981,13 @@ pub(crate) fn give_later_action(bytes: &mut [u8]) {
     bytes[ACTION] = Action::ALL.len() as u8;
 }
 
-/// Lower-case presentation form without the final dot, for matching search text. Labels go in as
-/// they are, so a byte that is not ASCII stays as it was.
+/// Replaces `out` with the query name as the dashboard shows it, in lower case, for matching search
+/// text. Empty for a query without a question.
 pub(crate) fn name_text(wire: &[u8], out: &mut Vec<u8>) {
     out.clear();
-    let mut at = 0;
-    while let Some(&len) = wire.get(at) {
-        if len == 0 {
-            break;
-        }
-        let Some(label) = wire.get(at + 1..at + 1 + len as usize) else {
-            break;
-        };
-        if !out.is_empty() {
-            out.push(b'.');
-        }
-        out.extend(label.iter().map(u8::to_ascii_lowercase));
-        at += 1 + len as usize;
+    if !wire.is_empty() {
+        let left = usize::MAX;
+        let _ = write_name(&mut Capped { out, left }, wire_labels(wire));
     }
 }
 
@@ -1477,11 +1446,22 @@ mod tests {
         assert_eq!(bytes[CLIENT + 16..], before[CLIENT + 16..]);
     }
 
+    /// Search compares this text, so what the dashboard shows must find the query.
     #[test]
-    fn name_text_is_lower_case_without_the_final_dot() {
-        let name = Name::from_str("WWW.Example.COM").unwrap();
+    fn name_text_reads_as_the_dashboard_shows_the_name() {
         let mut out = Vec::new();
-        name_text(name.as_uncompressed_wire(), &mut out);
-        assert_eq!(out, b"www.example.com");
+        for name in ["WWW.Example.COM.", r"My\032Printer.a\.b\200.test.", "."] {
+            let name = Name::from_str(name).unwrap();
+            name_text(name.as_uncompressed_wire(), &mut out);
+            let shown = name.to_string().to_ascii_lowercase();
+            let shown = if shown == "." {
+                "."
+            } else {
+                shown.trim_end_matches('.')
+            };
+            assert_eq!(std::str::from_utf8(&out).unwrap(), shown);
+        }
+        name_text(&[], &mut out);
+        assert!(out.is_empty(), "질문이 없는 질의에 이름이 생겼다");
     }
 }

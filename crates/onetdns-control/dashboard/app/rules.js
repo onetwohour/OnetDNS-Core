@@ -27,7 +27,7 @@ class Rules extends Part {
     return blocklists;
   }
   /** Reads what a filter build may have changed. */
-  filterBuilt(){ this.reloadSubs(); if(this.state.view==='lists')this.app.views.lists.loadFilterDiagnostics(); }
+  filterBuilt(){ this.reloadSubs(); for(const view of Object.values(this.app.views))view.filterBuilt(view===this.app.openView()); }
   mutateRule=(action,kind,rule)=>{const add=action==='POST',target=kind==='allow'||rule.startsWith('@@')?'allowRules':'blockRules';let had={};return this.app.api.optimistic('rules',{item:rule,background:true,
     apply:s=>{had={blockRules:s.blockRules.includes(rule),allowRules:s.allowRules.includes(rule)};if(add)return had[target]?null:{[target]:[...s[target],rule]};return {blockRules:s.blockRules.filter(x=>x!==rule),allowRules:s.allowRules.filter(x=>x!==rule)};},
     revert:s=>{if(add)return had[target]?null:{[target]:s[target].filter(x=>x!==rule)};const back=name=>had[name]&&!s[name].includes(rule)?[...s[name],rule]:s[name];return {blockRules:back('blockRules'),allowRules:back('allowRules')};},
@@ -36,11 +36,10 @@ class Rules extends Part {
   removeRuleWithUndo=async(kind,rule)=>{if(!await this.mutateRule('DELETE',kind,rule))return;
     this.toastMsg(this.tr(kind==='allow'?'허용 규칙을 삭제했습니다: {rule}':'차단 규칙을 삭제했습니다: {rule}',{rule}),false,
       {label:this.t('실행 취소'),run:async()=>{if(await this.mutateRule('POST',kind,rule))this.toastMsg('규칙을 되돌렸습니다');}});};
-  toggleBlockDomain=(d,action)=>()=>this.domainAction(d,action).run();
   // 클라이언트 차단은 '*$client=<주소>' 차단 규칙으로 건다. refused_domain 종류는 REFUSED로
   // 답할 도메인 접미사라, 거기에 주소를 넣으면 어떤 질의 이름과도 맞지 않아 아무 일도 하지 않는다.
   clientRule(ip){return '*$client='+ip;}
-  toggleBlockClient=(ip)=>async()=>{const rule=this.clientRule(ip);if(await this.mutateRule(this.clientBlocked(ip)?'DELETE':'POST','block',rule)){await this.app.api.filterSettled();await this.app.detail.refreshExplainPanel();}};
+  toggleBlockClient=(ip)=>()=>this.mutateRule(this.clientBlocked(ip)?'DELETE':'POST','block',this.clientRule(ip));
   // 목록 때문에 막힌 질의에 '차단'을 내밀면 이미 막힌 이름에 같은 규칙만 하나 더 생긴다.
   // 직접 넣은 규칙이 있으면 그것을 거두고, 없는데 막혔으면 허용 규칙으로 목록을 넘어선다.
   domainAction(name,action){

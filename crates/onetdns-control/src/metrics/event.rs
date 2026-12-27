@@ -100,11 +100,7 @@ impl QueryEvent {
                     .unwrap_or(Action::Resolved),
                 client: self.client,
                 qname: self.name.as_ref().map(Name::as_uncompressed_wire),
-                // A name without a type, such as `UNKNOWN`, reads as a reserved type.
-                qtype: (!self.qtype.is_empty()).then(|| {
-                    onetdns_proto::RecordType::from_name(&self.qtype)
-                        .unwrap_or(onetdns_proto::RecordType(u16::MAX))
-                }),
+                qtype: onetdns_proto::RecordType::from_name(&self.qtype),
                 stat: self.stat,
                 diag: &EventDiag {
                     rcode: Rcode::from_name(&self.rcode),
@@ -132,7 +128,7 @@ impl QueryEvent {
             name: record.name(),
             qtype: record
                 .qtype()
-                .map(|qtype| qtype.name().to_string())
+                .map(|qtype| qtype.text().into_owned())
                 .unwrap_or_default(),
             transport: record.transport().name(),
             action: record.action().name(),
@@ -176,7 +172,7 @@ mod tests {
             ts_ms: 1_700_000_000_123,
             client: "2001:db8::9".parse().unwrap(),
             name: Some(Name::from_str("Saved.Example.").unwrap()),
-            qtype: "UNKNOWN".into(),
+            qtype: "TYPE65280".into(),
             transport: Transport::DoT.name(),
             action: Action::Blocked.name(),
             rcode: "UNKNOWN(4000)".into(),
