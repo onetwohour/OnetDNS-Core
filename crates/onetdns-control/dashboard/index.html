@@ -1091,7 +1091,7 @@
               <span class="od-title">전체 설정</span>
               <span id="settings-found" role="status" class="od-desc">{{ schemaCount }}</span>
               <div class="od-actions">
-                <sc-if value="{{ schemaHasCats }}"><button type="button" onClick="{{ cfgCatDD.toggle }}" onKeyDown="{{ cfgCatDD.keyDown }}" aria-haspopup="listbox" aria-expanded="{{ cfgCatDD.open }}" aria-controls="{{ cfgCatDD.controls }}" aria-label="{{ cfgCatDD.name }}" data-readonly-safe="" class="od-input od-pick" style="flex:0 1 220px;min-width:140px">{{ cfgCatDD.label }}</button></sc-if>
+                <sc-if value="{{ schemaHasCats }}"><button type="button" onClick="{{ cfgCatDD.toggle }}" onKeyDown="{{ cfgCatDD.keyDown }}" aria-haspopup="listbox" aria-expanded="{{ cfgCatDD.open }}" aria-controls="{{ cfgCatDD.controls }}" aria-label="{{ cfgCatDD.name }}" data-readonly-safe="" class="od-input od-pick" style="flex:0 1 220px;width:220px;min-width:140px">{{ cfgCatDD.label }}</button></sc-if>
                 <input data-readonly-safe="" aria-label="설정 검색" aria-describedby="settings-found" data-k="cfgSearch" value="{{ forms.cfgSearch }}" onInput="{{ onForm }}" placeholder="설정 검색…" class="od-input" style="flex:0 0 auto;width:190px;min-width:0">
               </div>
             </div>
