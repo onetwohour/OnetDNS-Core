@@ -470,6 +470,90 @@ fn resigning_reuses_only_what_is_still_valid_and_unchanged() {
 }
 
 #[test]
+/// A digest left over from before the signing, or from before an edit, fails the zone at every
+/// server that checks it.
+fn signing_brings_the_zone_digest_up_to_date() {
+    let apex = n("example.com");
+    let signer = ZoneSigner::generate(apex.clone(), [23u8; 32]);
+    let now = 1_700_000_000u64;
+    let mut records = zone_records();
+    let mut stale = 1u32.to_be_bytes().to_vec();
+    stale.extend_from_slice(&[1, 1]);
+    stale.extend_from_slice(&[0; 48]);
+    records.push(Record::new(
+        apex.clone(),
+        300,
+        RData::Unknown(crate::ZONEMD_TYPE, stale),
+    ));
+    let serial = records
+        .iter()
+        .find_map(|record| match &record.rdata {
+            RData::Soa(soa) => Some(soa.serial),
+            _ => None,
+        })
+        .unwrap();
+    let digest_signed = |zone: &[Record]| {
+        let at_apex = |record: &&Record| record.name.eq_ignore_case(&apex);
+        let digests: Vec<Record> = zone
+            .iter()
+            .filter(at_apex)
+            .filter(|record| record.rtype.0 == crate::ZONEMD_TYPE)
+            .cloned()
+            .collect();
+        let signatures: Vec<Rrsig> = zone
+            .iter()
+            .filter(at_apex)
+            .filter_map(Rrsig::from_record)
+            .filter(|signature| signature.type_covered == crate::ZONEMD_TYPE)
+            .collect();
+        assert_eq!((digests.len(), signatures.len()), (1, 1));
+        crate::validate_rrset(&digests, &signatures, &[signer.dnskey()], now as u32).is_ok()
+            && crate::verify_zonemd(zone, &apex, serial) == crate::ZonemdResult::Verified
+    };
+
+    let first = sign_zone_reusing(&records, &signer, now, &DenialMode::Nsec, &[]);
+    assert!(digest_signed(&first.records));
+    let again = sign_zone_reusing(&records, &signer, now, &DenialMode::Nsec, &first.records);
+    assert_eq!(
+        again.new_signatures, 0,
+        "그대로인 다이제스트를 새로 서명했습니다"
+    );
+
+    records.push(Record::new(
+        n("www.example.com"),
+        60,
+        RData::Txt(vec![b"new".to_vec()]),
+    ));
+    let edited = sign_zone_reusing(&records, &signer, now, &DenialMode::Nsec, &first.records);
+    assert!(digest_signed(&edited.records));
+}
+
+#[test]
+/// An added record may come with another TTL than the rest of its RRset.
+fn an_rrset_is_signed_under_the_one_ttl_it_is_served_with() {
+    let signer = ZoneSigner::generate(n("example.com"), [24u8; 32]);
+    let mut records = zone_records();
+    for (ttl, text) in [(300, "one"), (60, "two")] {
+        records.push(Record::new(
+            n("mixed.example.com"),
+            ttl,
+            RData::Txt(vec![text.as_bytes().to_vec()]),
+        ));
+    }
+    let signed = sign_zone(&records, &signer, 1_700_000_000);
+    let ttls: Vec<u32> = signed
+        .iter()
+        .filter(|record| record.name.eq_ignore_case(&n("mixed.example.com")))
+        .filter(|record| match Rrsig::from_record(record) {
+            Some(signature) => signature.type_covered == RecordType::TXT.0,
+            None => record.rtype == RecordType::TXT,
+        })
+        .map(|record| record.ttl)
+        .collect();
+    assert_eq!(ttls, [60, 60, 60]);
+}
+
+#[test]
 fn parallel_signing_matches_the_sequential_order_and_signs_everything() {
     use std::net::Ipv4Addr;
 

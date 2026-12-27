@@ -17,6 +17,7 @@ use std::collections::{BTreeMap, HashSet};
 
 use onetdns_proto::{Name, RData, Record, RecordType};
 
+use crate::zonemd;
 use denial_chain::{build_nsec3_chain, build_nsec_chain, nsec3param_record};
 use reuse::ReusableSignatures;
 
@@ -69,6 +70,9 @@ pub fn sign_zone_reusing(
         .filter(|r| !made_by_signing(r.rtype))
         .cloned()
         .collect();
+    // An RRset is served, signed and digested under one TTL.
+    onetdns_proto::normalize_ttls(&mut out);
+    zonemd::keep_computed(&mut out, &signer.owner);
     out.extend(signer.dnskey_records(DNSKEY_TTL));
     out.extend(signer.cds_cdnskey_records(3_600));
 
@@ -94,15 +98,29 @@ pub fn sign_zone_reusing(
     let mut unsigned = Vec::new();
     for rrset in rrsets
         .values()
-        .filter(|rrset| delegations.signed(&rrset[0]))
+        .filter(|rrset| delegations.signed(&rrset[0]) && !zonemd::at_apex(&rrset[0], &signer.owner))
     {
         match reusable.take(rrset) {
             Some(signature) => out.push(signature),
             None => unsigned.push(rrset),
         }
     }
-    let new_signatures = unsigned.len();
+    let mut new_signatures = unsigned.len();
     sign_rrsets_into(&mut out, &unsigned, signer, now);
+
+    // The zone digest covers every signature but its own.
+    zonemd::refresh_zonemd(&mut out);
+    let digests: Vec<Record> = out
+        .iter()
+        .filter(|record| zonemd::at_apex(record, &signer.owner))
+        .cloned()
+        .collect();
+    if !digests.is_empty() {
+        out.extend(reusable.take(&digests).or_else(|| {
+            new_signatures += 1;
+            signer.sign_rrset(&digests, now)
+        }));
+    }
     Signed {
         records: out,
         new_signatures,

@@ -67,6 +67,98 @@ fn rfc8976_a1_simple_vector() {
     );
 }
 
+/// A digest of `len` zero bytes under an old serial, which no zone matches.
+fn stale_digest(apex: &Name, scheme: u8, hash_alg: u8, len: usize) -> Record {
+    let mut raw = 1u32.to_be_bytes().to_vec();
+    raw.extend_from_slice(&[scheme, hash_alg]);
+    raw.resize(6 + len, 0);
+    Record::new(apex.clone(), 86400, RData::Unknown(ZONEMD_TYPE, raw))
+}
+
+#[test]
+fn a_refresh_keeps_one_digest_for_each_algorithm_this_server_computes() {
+    let (mut zone, apex) = rfc_zone();
+    zone.extend([
+        stale_digest(&apex, SIMPLE, SHA512, 64),
+        stale_digest(&apex, SIMPLE, SHA384, 48),
+        stale_digest(&apex, SIMPLE, SHA512, 12),
+        stale_digest(&apex, 240, SHA384, 48),
+        stale_digest(&apex, SIMPLE, 241, 48),
+    ]);
+    let below = Record {
+        name: Name::from_str("sub.example").unwrap(),
+        ..stale_digest(&apex, 240, 240, 12)
+    };
+    zone.push(below.clone());
+
+    refresh_zonemd(&mut zone);
+    let held: Vec<(u8, u8)> = zone
+        .iter()
+        .filter(|record| at_apex(record, &apex))
+        .filter_map(Zonemd::from_record)
+        .map(|zonemd| (zonemd.scheme, zonemd.hash_alg))
+        .collect();
+    assert_eq!(held, [(SIMPLE, SHA512), (SIMPLE, SHA384)]);
+    assert!(
+        zone.contains(&below),
+        "apex 밖의 ZONEMD 는 영역의 다이제스트가 아닙니다"
+    );
+    assert!(has_zonemd(&zone, &apex));
+    zone.retain(|record| !at_apex(record, &apex));
+    assert!(
+        !has_zonemd(&zone, &apex),
+        "apex 밖의 ZONEMD 를 영역의 다이제스트로 봤습니다"
+    );
+}
+
+#[test]
+/// A digest covers the TTLs the zone is served with, and an RRset is served under its smallest.
+fn a_refreshed_digest_covers_the_ttls_the_zone_is_served_with() {
+    let (mut zone, apex) = rfc_zone();
+    let host = Name::from_str("two.example").unwrap();
+    let address = |ttl, last| {
+        Record::new(
+            host.clone(),
+            ttl,
+            RData::A(std::net::Ipv4Addr::new(192, 0, 2, last)),
+        )
+    };
+    zone.extend([
+        address(3600, 1),
+        address(60, 2),
+        stale_digest(&apex, SIMPLE, SHA384, 48),
+    ]);
+    refresh_zonemd(&mut zone);
+    onetdns_proto::normalize_ttls(&mut zone);
+    assert_eq!(
+        verify_zonemd(&zone, &apex, 2018031900),
+        ZonemdResult::Verified
+    );
+}
+
+#[test]
+fn each_refreshed_digest_verifies_by_itself() {
+    let (mut zone, apex) = rfc_zone();
+    zone.extend([
+        stale_digest(&apex, SIMPLE, SHA512, 64),
+        stale_digest(&apex, SIMPLE, SHA384, 48),
+    ]);
+    refresh_zonemd(&mut zone);
+    for dropped in 0..2 {
+        let mut one = zone.clone();
+        let position = one
+            .iter()
+            .rposition(|record| at_apex(record, &apex))
+            .unwrap()
+            - dropped;
+        one.remove(position);
+        assert_eq!(
+            verify_zonemd(&one, &apex, 2018031900),
+            ZonemdResult::Verified
+        );
+    }
+}
+
 #[test]
 fn verify_roundtrip_and_tamper() {
     let (mut zone, apex) = rfc_zone();

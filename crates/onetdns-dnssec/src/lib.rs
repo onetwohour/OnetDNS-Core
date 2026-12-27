@@ -44,7 +44,10 @@ pub use verify::{
     ds_is_supported, rrsig_time_valid, rrsig_time_valid_accepting, set_accept_expired, signed_data,
     verify_ds, verify_rrsig,
 };
-pub use zonemd::{compute_zonemd_simple, verify_zonemd, Zonemd, ZonemdResult, ZONEMD_TYPE};
+pub use zonemd::{
+    compute_zonemd_simple, has_zonemd, refresh_zonemd, verify_zonemd, Zonemd, ZonemdResult,
+    ZONEMD_TYPE,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DnssecError {
