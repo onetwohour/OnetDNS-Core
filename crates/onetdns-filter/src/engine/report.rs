@@ -58,6 +58,36 @@ impl FilterLoadReport {
     }
 }
 
+/// What a rule is. The same text can be a rule of each kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RuleKind {
+    Block,
+    Allow,
+    /// An RPZ query name trigger, whatever its action.
+    Rpz,
+    LocalZone,
+}
+
+impl RuleKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            RuleKind::Block => "block",
+            RuleKind::Allow => "allow",
+            RuleKind::Rpz => "rpz",
+            RuleKind::LocalZone => "local_zone",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuleHits {
+    pub rule: String,
+    pub kind: RuleKind,
+    /// The name of the client entry the rule stands in.
+    pub client: Option<String>,
+    pub hits: u64,
+}
+
 #[derive(Debug, Clone)]
 pub struct SourceStat {
     /// `None` for the rules of no list.
@@ -67,22 +97,48 @@ pub struct SourceStat {
 }
 
 impl BlockEngine {
-    pub fn top_rule_hits(&self, n: usize) -> Vec<(String, u64)> {
+    /// The `n` rules hit most, each once for its kind and the client entry it stands in.
+    pub fn top_rule_hits(&self, n: usize) -> Vec<RuleHits> {
         let p = &self.parts;
-        let mut out: Vec<(String, u64)> = Vec::new();
-        let sets = p.domain_sets().into_iter().chain(self.clients.rule_sets());
-        let entries = sets
-            .flat_map(DomainSet::hit_entries)
-            .chain(p.rpz_qnames.hit_entries())
-            .chain(p.local_zones.hit_entries());
-        for (rule, c) in entries {
-            if c > 0 {
-                out.push((rule.to_string(), c));
+        let mut hits: HashMap<(&str, RuleKind, Option<&str>), u64> = HashMap::new();
+        let mut add = |client, kind, (rule, count): (_, u64)| {
+            if count > 0 {
+                let sum = hits.entry((rule, kind, client)).or_default();
+                *sum = sum.saturating_add(count);
+            }
+        };
+        let lists = [
+            (RuleKind::Block, p.block_sets()),
+            (RuleKind::Allow, p.allow_sets()),
+        ];
+        for (kind, sets) in lists {
+            for entry in sets.into_iter().flat_map(DomainSet::hit_entries) {
+                add(None, kind, entry);
             }
         }
-        out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        out.truncate(n);
-        out
+        for entry in p.rpz_qnames.hit_entries() {
+            add(None, RuleKind::Rpz, entry);
+        }
+        for entry in p.local_zones.hit_entries() {
+            add(None, RuleKind::LocalZone, entry);
+        }
+        for (client, kind, set) in self.clients.rule_sets() {
+            for entry in set.hit_entries() {
+                add(Some(client), kind, entry);
+            }
+        }
+
+        let mut top: Vec<_> = hits.into_iter().collect();
+        top.sort_unstable_by(|(a, a_hits), (b, b_hits)| b_hits.cmp(a_hits).then(a.cmp(b)));
+        top.truncate(n);
+        top.into_iter()
+            .map(|((rule, kind, client), hits)| RuleHits {
+                rule: rule.to_string(),
+                kind,
+                client: client.map(str::to_string),
+                hits,
+            })
+            .collect()
     }
 
     pub fn source_stats(&self) -> Vec<SourceStat> {
@@ -143,7 +199,7 @@ impl BlockEngine {
             .domain_sets()
             .into_iter()
             .chain(self.parts.rpz_qnames.sets())
-            .chain(self.clients.rule_sets())
+            .chain(self.clients.rule_sets().map(|(_, _, set)| set))
             .map(DomainSet::storage_bytes)
             .sum()
     }
@@ -171,7 +227,8 @@ mod tests {
     use onetdns_core::{BlockResponse, ClientInfo, FilterEngine};
     use onetdns_proto::RecordType;
 
-    use crate::engine::testing::{client, engine_with, name};
+    use super::{RuleHits, RuleKind};
+    use crate::engine::testing::{client, engine_with, name, rule_hits};
     use crate::engine::{ClientPolicy, EngineParts};
 
     #[test]
@@ -199,7 +256,7 @@ mod tests {
 
         eng.verdict(&name("clean.test."), RecordType::A, &client());
         assert_eq!(
-            eng.top_rule_hits(10),
+            rule_hits(&eng),
             vec![
                 ("ads.example.com".to_string(), 3),
                 ("tracker.net".to_string(), 1)
@@ -209,11 +266,11 @@ mod tests {
         eng.explain(&name("x.ads.example.com."), RecordType::A, &client());
         eng.client(client())
             .verdict_uncounted(&name("x.ads.example.com."), RecordType::A);
-        assert_eq!(eng.top_rule_hits(10)[0], ("ads.example.com".to_string(), 3));
+        assert_eq!(rule_hits(&eng)[0], ("ads.example.com".to_string(), 3));
 
         eng.client(client())
             .verdict_with_rule(&name("x.ads.example.com."), RecordType::A);
-        assert_eq!(eng.top_rule_hits(10)[0], ("ads.example.com".to_string(), 4));
+        assert_eq!(rule_hits(&eng)[0], ("ads.example.com".to_string(), 4));
     }
 
     #[test]
@@ -240,9 +297,47 @@ mod tests {
         }
         eng.verdict(&name("x.ads.test."), RecordType::A, &client());
         assert_eq!(
-            eng.top_rule_hits(10),
+            rule_hits(&eng),
             vec![("ads.test".to_string(), 2), ("ok.ads.test".to_string(), 1)],
             "정책의 차단과 허용 규칙이 그 정책의 클라이언트에게 쓰인 만큼 보여야 합니다"
+        );
+    }
+
+    #[test]
+    fn rules_with_the_same_text_are_told_apart() {
+        let policy = |name: &str, net: &str, block: &[&str], allow: &[&str]| {
+            let owned = |rules: &[&str]| rules.iter().map(|rule| rule.to_string()).collect();
+            let (block, allow): (Vec<_>, Vec<_>) = (owned(block), owned(allow));
+            ClientPolicy::new(vec![net.parse().unwrap()], &block, &allow, false).named(name)
+        };
+        let eng = crate::build_from_str("||a.test^\n", "", BlockResponse::NxDomain)
+            .with_clients(vec![
+                policy("kids", "10.0.1.0/24", &["a.test"], &[]),
+                policy("guests", "10.0.2.0/24", &[], &["a.test"]),
+            ])
+            .with_hit_tracking(true);
+        for (source_ip, asked) in [("10.0.1.1", 3), ("10.0.2.1", 2), ("10.0.3.1", 1)] {
+            let client = ClientInfo {
+                source_ip: source_ip.parse().unwrap(),
+                ..client()
+            };
+            for _ in 0..asked {
+                eng.verdict(&name("a.test."), RecordType::A, &client);
+            }
+        }
+        let hits = |kind, client: Option<&str>, hits| RuleHits {
+            rule: "a.test".to_string(),
+            kind,
+            client: client.map(str::to_string),
+            hits,
+        };
+        assert_eq!(
+            eng.top_rule_hits(10),
+            [
+                hits(RuleKind::Block, Some("kids"), 3),
+                hits(RuleKind::Allow, Some("guests"), 2),
+                hits(RuleKind::Block, None, 1),
+            ]
         );
     }
 
@@ -258,7 +353,7 @@ mod tests {
         eng.verdict(&name("a.code.example."), RecordType::A, &client());
         eng.verdict(&name("kept.code.example."), RecordType::A, &client());
         assert_eq!(
-            eng.top_rule_hits(10),
+            rule_hits(&eng),
             vec![("code.example".to_string(), 1)],
             "예외로 풀린 질의까지 세었습니다"
         );

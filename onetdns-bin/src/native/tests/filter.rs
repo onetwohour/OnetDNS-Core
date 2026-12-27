@@ -1176,8 +1176,8 @@ fn each_answered_query_counts_its_rule_once() {
             .load()
             .top_rule_hits(10)
             .into_iter()
-            .find(|(name, _)| name == rule)
-            .map_or(0, |(_, hits)| hits)
+            .find(|top| top.rule == rule)
+            .map_or(0, |top| top.hits)
     };
     let wire = |name: &str| {
         let request = Message::query(0x0202, ApName::from_str(name).unwrap(), ApRt::A);

@@ -1,8 +1,8 @@
 use super::*;
 use onetdns_core::Transport;
 
-use crate::engine::testing::{client, engine_with, name};
-use crate::engine::{ClientCond, EngineParts, RpzIpRule, StaticZone};
+use crate::engine::testing::{client, engine_with, name, rule_hits};
+use crate::engine::{ClientCond, EngineParts, RpzIpRule, RuleHits, RuleKind, StaticZone};
 
 #[test]
 /// If transparent also opened blocklists, the operator's subscribed lists would be silently
@@ -67,10 +67,13 @@ fn most_specific_local_zone_wins_and_transparent_only_lifts_local_zones() {
     assert!(matches!(verdict("nas.open.lan"), FilterVerdict::Allow));
     assert!(matches!(verdict("elsewhere.example"), FilterVerdict::Allow));
 
-    let hits = engine.top_rule_hits(20);
-    assert!(hits
-        .iter()
-        .any(|(rule, count)| rule == "corp.example" && *count == 2));
+    let zone = RuleHits {
+        rule: "corp.example".to_string(),
+        kind: RuleKind::LocalZone,
+        client: None,
+        hits: 2,
+    };
+    assert!(engine.top_rule_hits(20).contains(&zone));
 }
 
 #[test]
@@ -468,7 +471,7 @@ fn a_dnsrewrite_rule_counts_only_the_queries_it_answers() {
         engine.verdict(&name(asked), RecordType::A, &client());
     }
     assert_eq!(
-        engine.top_rule_hits(10),
+        rule_hits(&engine),
         vec![("gone.example".to_string(), 2)],
         "답한 규칙은 질의마다 한 번 세고, 예외로 거둔 규칙은 세지 않아야 합니다"
     );

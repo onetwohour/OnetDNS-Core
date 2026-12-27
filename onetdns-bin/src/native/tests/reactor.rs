@@ -602,11 +602,11 @@ fn reactor_lane_records_query_events_like_the_sync_path() {
         );
 
         assert!(
-            sync_stats.metrics.snapshot().avg_latency_ms > 0.0,
+            sync_stats.metrics.snapshot().avg_latency_ms() > Some(0.0),
             "동기 기준선이 지연을 안 남겼다면 대조가 공허하다"
         );
         assert!(
-            lane_stats.metrics.snapshot().avg_latency_ms > 0.0,
+            lane_stats.metrics.snapshot().avg_latency_ms() > Some(0.0),
             "레인이 지연 지표를 남기지 않았다"
         );
 

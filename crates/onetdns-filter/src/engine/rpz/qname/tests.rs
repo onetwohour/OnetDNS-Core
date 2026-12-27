@@ -3,7 +3,7 @@ use onetdns_proto::{RData, RecordType};
 
 use super::RpzQnames;
 use crate::engine::domain_set::DomainSet;
-use crate::engine::testing::{client, engine_with, name};
+use crate::engine::testing::{client, engine_with, name, rule_hits};
 use crate::engine::{BlockEngine, EngineParts, LocalZoneAction};
 use crate::parse_rpz_text;
 
@@ -76,7 +76,7 @@ exact.test CNAME *.
         engine.verdict(&name(asked), RecordType::A, &client());
     }
     assert_eq!(
-        engine.top_rule_hits(10),
+        rule_hits(&engine),
         vec![("*".to_string(), 2), ("near.test".to_string(), 1)]
     );
     let inline = engine
@@ -305,7 +305,7 @@ kept.test CNAME .
         .client(client())
         .verdict_uncounted(&name("a.test."), RecordType::A);
     assert_eq!(
-        engine.top_rule_hits(10),
+        rule_hits(&engine),
         vec![
             ("w.test".to_string(), 2),
             ("a.test".to_string(), 1),

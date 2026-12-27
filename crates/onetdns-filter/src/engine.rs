@@ -24,7 +24,7 @@ pub use domain_set::{DomainSet, NO_SOURCE};
 pub use local_zone::{LocalZoneAction, LocalZoneSet, StaticAnswer, StaticZone};
 pub use name::{normalize_name, normalize_str};
 pub use parts::EngineParts;
-pub use report::{FilterLoadReport, SourceStat};
+pub use report::{FilterLoadReport, RuleHits, RuleKind, SourceStat};
 pub use rewrite::{RewriteException, RewriteSet, RewriteValue};
 pub use rpz::{RpzIpRule, RpzNameRule, RpzQnames};
 pub use shared::SharedFilter;

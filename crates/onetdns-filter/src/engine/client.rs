@@ -6,6 +6,7 @@ use onetdns_core::{ClientIndex, ClientInfo, ClientSource, IpNet};
 
 use super::domain_set::DomainSet;
 use super::name::{covers, suffixes};
+use super::report::RuleKind;
 use super::BlockEngine;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -259,11 +260,14 @@ impl ClientPolicies {
         self.affects_verdict
     }
 
-    /// Every policy's block and allow rules.
-    pub(super) fn rule_sets(&self) -> impl Iterator<Item = &DomainSet> {
-        self.list
-            .iter()
-            .flat_map(|policy| [&policy.block, &policy.allow])
+    /// Every policy's block and allow rules, with its name.
+    pub(super) fn rule_sets(&self) -> impl Iterator<Item = (&str, RuleKind, &DomainSet)> {
+        self.list.iter().flat_map(|policy| {
+            [
+                (policy.name.as_str(), RuleKind::Block, &policy.block),
+                (policy.name.as_str(), RuleKind::Allow, &policy.allow),
+            ]
+        })
     }
 
     pub(super) fn enable_hits(&mut self) {

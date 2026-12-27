@@ -200,14 +200,7 @@ impl ControlDeps {
 
     pub(super) fn filter_top_rules(&self) -> String {
         let eng = self.filters.filter.load();
-        let items: Vec<String> = eng
-            .top_rule_hits(50)
-            .into_iter()
-            .map(|(rule, hits)| {
-                let rule = onetdns_core::json::escape(&rule);
-                format!("{{\"rule\":{rule},\"hits\":{hits}}}")
-            })
-            .collect();
+        let items: Vec<String> = eng.top_rule_hits(50).iter().map(rule_json).collect();
         format!(
             "{{\"enabled\":{},\"top\":[{}]}}",
             eng.hits_enabled(),
@@ -253,6 +246,17 @@ impl ControlDeps {
         let result = self.edit_filter(apply, |cfg| edit(cfg, rule, add))?;
         Ok(format!("{{\"updated\":true,{}}}", result.json_fields()))
     }
+}
+
+fn rule_json(top: &onetdns_filter::RuleHits) -> String {
+    let client = top.client.as_deref().map(escape);
+    format!(
+        "{{\"rule\":{},\"kind\":\"{}\",\"client\":{},\"hits\":{}}}",
+        escape(&top.rule),
+        top.kind.name(),
+        client.as_deref().unwrap_or("null"),
+        top.hits
+    )
 }
 
 fn source_json(stat: &onetdns_filter::SourceStat) -> String {
@@ -392,6 +396,27 @@ fn parse_control_backup(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_rule_names_the_client_it_is_for() {
+        let json = |client: Option<&str>| {
+            let top = onetdns_filter::RuleHits {
+                rule: "ads.example".to_string(),
+                kind: onetdns_filter::RuleKind::LocalZone,
+                client: client.map(str::to_string),
+                hits: 3,
+            };
+            rule_json(&top)
+        };
+        assert_eq!(
+            json(Some("kid's \"tablet\"")),
+            r#"{"rule":"ads.example","kind":"local_zone","client":"kid's \"tablet\"","hits":3}"#
+        );
+        assert_eq!(
+            json(None),
+            r#"{"rule":"ads.example","kind":"local_zone","client":null,"hits":3}"#
+        );
+    }
 
     #[test]
     /// The dashboard shows only files as lists that are edited elsewhere.

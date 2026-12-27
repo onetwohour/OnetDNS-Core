@@ -595,7 +595,7 @@ Request body (`application/json`):
 
 | Status | Response |
 |---|---|
-| 200 | `{enabled,top:[{rule,hits}]}` |
+| 200 | {enabled,top:[{rule,kind,client,hits}]}. kind is block, allow, rpz or local_zone. client is the client entry the rule stands in, or null |
 
 #### `GET /v1/filter/sources`
 
