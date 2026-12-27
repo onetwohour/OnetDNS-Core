@@ -58,7 +58,7 @@ class Component extends DCLogic {
     document.addEventListener('visibilitychange',this._onVisible);
     window.addEventListener('popstate',this._onPopState);
     // 초안은 이 탭의 메모리에만 있다. 경고 없이 떠나면 적용한 줄 알았던 변경이 사라진다.
-    this._onBeforeUnload=(e)=>{if(Object.keys(this.state.configDraft||{}).length){e.preventDefault();e.returnValue='';}};
+    this._onBeforeUnload=(e)=>{if(Object.keys(this.state.configDraft).length){e.preventDefault();e.returnValue='';}};
     window.addEventListener('beforeunload',this._onBeforeUnload);
     document.addEventListener('keydown',this._onSubmitEnter,true);
     const initialView=this.viewFromLocation();if(initialView!==this.state.view)this.setState({view:initialView});else this.showTitle();
@@ -246,7 +246,7 @@ class Component extends DCLogic {
       drawerBody:this.detail.drawerBodyEl(),
       readOnly:s.authRole==='readonly', mutationBusy:Object.keys(s.mutationPending||{}).length>0, activityShown:s.filterApplying||Object.keys(s.mutationPending||{}).length>0, activityLabel:this.t(s.filterApplying?'필터 적용 중…':'처리 중…'),
       updateBanner:updateView.banner, updateBannerAction:updateView.bannerAction, goUpdate:this.updates.goUpdate,
-      hasConfigDraft:Object.keys(s.configDraft||{}).length>0, configDraftCount:Object.keys(s.configDraft||{}).length.toLocaleString(this.language.locale()), configDraftNames:this.config.configLabels(Object.keys(s.configDraft||{})).join(', '), applyConfigDraft:this.config.applyConfigDraft, discardConfigDraft:this.config.discardConfigDraft,
+      hasConfigDraft:Object.keys(s.configDraft).length>0, configDraftLabel:this.tr('미적용 변경 {n}개',{n:Object.keys(s.configDraft).length.toLocaleString(this.language.locale())}), configDraftNames:this.config.configLabels(Object.keys(s.configDraft)).join(', '), applyConfigDraft:this.config.applyConfigDraft, discardConfigDraft:this.config.discardConfigDraft,
       ...view.vals(),
       ...this.toasts.vals(),
       ...this.overlays.vals()

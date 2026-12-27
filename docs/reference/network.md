@@ -115,7 +115,7 @@ DNS server addresses sent to DHCPv4 clients. When empty, `dhcp_server_ip` is sen
 dhcp_lease_secs = 3600
 ```
 
-Duration of one DHCPv4 address lease.
+Duration of one IPv4 or IPv6 address lease.
 
 **Unit:** seconds.
 

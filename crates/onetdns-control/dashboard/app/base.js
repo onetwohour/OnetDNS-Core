@@ -78,7 +78,8 @@ class View extends Part {
   refresh(){}
   /** Reads what only the open view shows. */
   loadOpen(){}
-  opened(){ this.loadOpen(); }
+  /** Reads again on every visit: another session, the config file or the server may have changed it. */
+  opened(){ this.load(); this.loadOpen(); }
   /** Called after the settings were read while the view is open. */
   configRead(){}
   /** Called after each render of the open view. */

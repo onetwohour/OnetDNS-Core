@@ -81,7 +81,7 @@ class Api extends Part {
       if(r.ok){const streamOnline=!!(this.app.stream._ws&&this.app.stream._ws.readyState===WebSocket.OPEN);this.setState({restOnline:true,streamOnline,connectionState:streamOnline||!this.state.loggedIn?'online':'degraded'});}
       else if(r.status>=500)this.setState({restOnline:true,connectionState:'degraded'});
       if(!r.ok)this.noteLoadFailure(method,path,{ok:false,status:r.status,body});
-      return {ok:r.ok,status:r.status,body};
+      return {ok:r.ok,status:r.status,etag:r.headers.get('ETag'),body};
     }catch(e){
       if(generation!==this._sessionGeneration)return {ok:false,status:499,body:null,stale:true};
       const aborted=controller.signal.aborted;
@@ -114,7 +114,7 @@ class Api extends Part {
     if(this._mutationRequests[key])return this._mutationRequests[key];
     this.setState(st=>({mutationPending:{...st.mutationPending,[key]:true}}));
     const generation=this._sessionGeneration;
-    const headers={...(body==null?{}:{'Content-Type':isStr?'text/plain':'application/json'}),...(options&&options.background?{Prefer:'respond-async'}:{})};
+    const headers={...(body==null?{}:{'Content-Type':isStr?'text/plain':'application/json'}),...(options&&options.background?{Prefer:'respond-async'}:{}),...(options&&options.ifMatch?{'If-Match':options.ifMatch}:{})};
     const promise=this.request(path,{method,headers:this.apiHdr(headers),body:body==null?undefined:(isStr?body:JSON.stringify(body)),binary:!!(options&&options.binary)}).finally(()=>{
       delete this._mutationRequests[key];
       if(generation===this._sessionGeneration)this.setState(st=>{const next={...st.mutationPending};delete next[key];return {mutationPending:next};});

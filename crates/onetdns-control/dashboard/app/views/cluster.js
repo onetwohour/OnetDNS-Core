@@ -8,7 +8,7 @@ class ClusterView extends View {
   load(){ return [this.loadCluster()]; }
   async loadCluster(){const r=await this.apiGet('/v1/cluster/nodes');if(!(r.ok&&r.body))return false;this.setState({cluster:{identity:r.body.identity||null,self:r.body.self||{role:'standalone',listeners:0},peers:(r.body.peers||[]).map(x=>({url:x.url,healthy:x.healthy,role:x.role,rtt:x.rtt_ms,version:x.version}))}});return true;}
   clusterPropose=()=>{const self=this.state.cluster.self;if(this.state.authRole!=='admin'||self.role!=='leader')return this.toastMsg('리더 관리자 노드에서만 설정 동기화 요청을 보낼 수 있습니다',true); const f=this.state.forms; const k=(f.cpKey||'').trim(); if(!k) return this.toastMsg('설정 항목을 입력하세요',true);
-    const v=(f.cpVal||'').trim(); const fd=(this.state.schema||[]).find(x=>x.key===k)||{}; let pv=v;
+    const v=(f.cpVal||'').trim(); const fd=this.app.config.field(k)||{}; let pv=v;
     if(fd.kind==='bool'&&(v==='true'||v==='false'))pv=v==='true';
     else if(fd.kind==='int'){pv=Number(v);if(v===''||!Number.isSafeInteger(pv))return this.toastMsg('정수를 입력하세요',true);}
     else if(fd.kind==='array'){pv=v.split(',').map(x=>x.trim()).filter(Boolean);if(fd.items==='int'){pv=pv.map(Number);if(!pv.every(Number.isSafeInteger))return this.toastMsg('정수를 입력하세요',true);}}

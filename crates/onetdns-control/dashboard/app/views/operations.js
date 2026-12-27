@@ -6,7 +6,7 @@ class OperationsView extends View {
   help(){ return this.t('업데이트, 백업, 운영체제, 작업 기록'); }
   initial(){ return {audit:[],sysAdapters:[],sysPlatform:'',bootService:{supported:false,installed:false,running:false},forms:{restoreFileName:'백업 파일 선택…'}}; }
   loadOpen(){ this.loadAudit();this.loadAdapters();this.loadBootService(); }
-  opened(){ this.loadOpen();if(!this.app.updates._updateWatch)this.app.updates.loadUpdate(); }
+  opened(){ super.opened();if(!this.app.updates._updateWatch)this.app.updates.loadUpdate(); }
   refresh(){ this.loadAudit(true); }
   reset(){ this._restoreBackup=null; }
   auditDetailText(raw){
@@ -23,7 +23,7 @@ class OperationsView extends View {
       let value=text.slice(item.valueStart,end).trim();
       if(item.key==='changed_keys'||item.key==='request_keys'){
         value=value.split(',').filter(Boolean).map(key=>{
-          const field=(this.state.schema||[]).find(candidate=>candidate.key===key);
+          const field=this.app.config.field(key);
           return field?(this.app.config.fieldText(field,'label')||key):key;
         }).join(', ');
       }else if(item.key==='body_bytes'){

@@ -6,9 +6,6 @@ class DhcpView extends View {
   help(){ return this.t('임대 현황과 고정 할당'); }
   initial(){ return {leases:{ v4:[], v6:[] },reservations:[],reservationsAvailable:null,forms:{resIdentity:'',resIp:'',resHost:''}}; }
   load(){ return [this.loadLeases(),this.loadReservations()]; }
-  // 임대와 고정 할당은 실시간 스트림으로 오지 않는다. 화면에 들어올 때 다시 읽지 않으면
-  // 처음 연 뒤에 나간 임대나 DHCP를 켠 사실이 새로 고칠 때까지 보이지 않는다.
-  opened(){ this.loadLeases();this.loadReservations(); }
   async loadLeases(){
     const r=await this.apiGet('/v1/dhcp/leases');if(!(r.ok&&r.body))return false;const rem=l=>l.infinite===true?this.t('무기한'):(l.remaining==null?'—':this.app.language.duration(l.remaining));
     this.setState({leases:{v4:(Array.isArray(r.body.v4)?r.body.v4:[]).map(l=>({ip:l.ip,identity:l.identity||'',mac:l.mac||'',vendor:l.vendor||(l.random===true?this.t('무작위 MAC'):''),hostname:l.hostname||'',remaining:rem(l)})),v6:(Array.isArray(r.body.v6)?r.body.v6:[]).map(l=>({ip:l.ip,duid:l.duid||'',iaid:l.iaid||'',remaining:rem(l)}))}});return true;
@@ -21,7 +18,7 @@ class DhcpView extends View {
   vals(){
     const s=this.state;
     const leasesV4=s.leases.v4,leasesV6=s.leases.v6;
-    const dhcpOff=(s.cfgRaw||{}).dhcp_enable===false;
+    const dhcpOff=this.app.config.setting('dhcp_enable')===false;
     return {
       isDhcp:true,
       hasLeasesV4:leasesV4.length>0, hasLeasesV6:leasesV6.length>0, reservationsAvailable:s.reservationsAvailable===true, reservationsUnavailable:s.reservationsAvailable===false, reservationsEmpty:s.reservationsAvailable===true&&s.reservations.length===0,

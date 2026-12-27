@@ -110,8 +110,9 @@ fn pending(text: &str, runtime: &Config) -> Result<(Vec<String>, Vec<String>), S
 /// Whether the file and the running config diverge, plus the keys that could restart under the
 /// current config. The dashboard polls this. The key classification depends on the current config,
 /// client routes for example, so it travels here to follow config changes made after the page
-/// opened. `start_error` is why the file as it is now did not start. `failed` is locked only to
-/// compare texts, since a generation becoming ready waits for it.
+/// opened. `etag` is the tag of the file, as its `ETag` header has it. `start_error` is why the
+/// file as it is now did not start. `failed` is locked only to compare texts, since a generation
+/// becoming ready waits for it.
 pub(crate) fn config_status_json(
     path: Option<&std::path::Path>,
     runtime: &Config,
@@ -124,11 +125,13 @@ pub(crate) fn config_status_json(
         .map(escape)
         .collect();
     let mut start_error = "null".to_string();
+    let mut etag = "null".to_string();
     let (source, outcome) = match path {
         None => ("runtime", Ok((Vec::new(), Vec::new()))),
         Some(path) => (
             "disk",
             SavedText::read(path).and_then(|text| {
+                etag = escape(&format!("\"{}\"", onetdns_control::config_etag(&text)));
                 if let Some(failure) = failed.lock_recover().as_ref() {
                     if failure.text == *text {
                         start_error = escape(&failure.error);
@@ -140,7 +143,7 @@ pub(crate) fn config_status_json(
     };
     match outcome {
         Ok((changed, restart)) => format!(
-            "{{\"in_sync\":{},\"source\":\"{source}\",\"changed_keys\":[{}],\"service_restart\":[{}],\"restart_required\":{},\"conditional_hot_reload_keys\":[{}],\"start_error\":{start_error}}}",
+            "{{\"in_sync\":{},\"source\":\"{source}\",\"etag\":{etag},\"changed_keys\":[{}],\"service_restart\":[{}],\"restart_required\":{},\"conditional_hot_reload_keys\":[{}],\"start_error\":{start_error}}}",
             changed.is_empty(),
             list(&changed).join(","),
             list(&restart).join(","),
@@ -148,7 +151,7 @@ pub(crate) fn config_status_json(
             conditional.join(",")
         ),
         Err(error) => format!(
-            "{{\"in_sync\":false,\"source\":\"{source}\",\"error\":{},\"changed_keys\":[],\"service_restart\":[],\"restart_required\":false,\"conditional_hot_reload_keys\":[{}],\"start_error\":null}}",
+            "{{\"in_sync\":false,\"source\":\"{source}\",\"etag\":{etag},\"error\":{},\"changed_keys\":[],\"service_restart\":[],\"restart_required\":false,\"conditional_hot_reload_keys\":[{}],\"start_error\":null}}",
             escape(&error),
             conditional.join(",")
         ),
@@ -297,6 +300,25 @@ mod tests {
         let status = config_status_json(Some(&file.path), &runtime, &failed);
         assert!(status.contains("\"in_sync\":false"), "{status}");
         assert!(status.contains("error"), "{status}");
+    }
+
+    #[test]
+    /// The dashboard compares it with the `ETag` header of the settings it read.
+    fn config_status_carries_the_tag_of_the_file() {
+        let file = ConfigFile::new("");
+        let runtime = Config::from_toml_str("").unwrap();
+        let status = |path| config_status_json(path, &runtime, &StartFailureSlot::default());
+
+        for text in ["cache_size = 4096\n", "cache_size = [broken"] {
+            file.write(text);
+            let tag = saved_config_etag(Some(&file.path)).unwrap();
+            let status = status(Some(file.path.as_path()));
+            assert!(
+                status.contains(&format!(r#""etag":"\"{tag}\"""#)),
+                "{status}"
+            );
+        }
+        assert!(status(None).contains("\"etag\":null"));
     }
 
     #[test]

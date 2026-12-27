@@ -330,7 +330,7 @@ Largest size of `querylog_dir`; past it, the oldest records are deleted. A value
 stats_retention_secs = 0
 ```
 
-Time span retained for dashboard time-series charts, up to 7 days.
+Time span retained for dashboard time-series charts, from 1 minute to 7 days. `0` keeps 7 days.
 
 **Unit:** seconds.
 

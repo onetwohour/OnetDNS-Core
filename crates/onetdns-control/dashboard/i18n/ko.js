@@ -68,4 +68,5 @@ I18N.ko = {
   "Invalid configuration value: Set control_public_origins to the HTTPS address the dashboard is reached at, like https://admin.example.com; control_listen_https and control_trusted_proxies answer only there": "관리 화면 공개 주소(control_public_origins)에 다른 기기에서 관리 화면에 접속할 HTTPS 주소를 입력하세요. 예: https://admin.example.com. 관리 화면 HTTPS 수신 주소와 리버스 프록시는 이 주소로 들어온 요청에만 답합니다",
   "Invalid configuration value: control_public_origins needs control_listen_https, or control_trusted_proxies with the address of the reverse proxy serving the dashboard": "관리 화면 공개 주소(control_public_origins)만으로는 접속할 수 없습니다. 관리 화면 HTTPS 수신 주소를 열거나, 관리 화면을 중계하는 프록시의 주소를 관리 화면 리버스 프록시 주소에 입력하세요",
   "Invalid configuration value: control_allow needs control_listen_https or control_trusted_proxies": "관리 화면 접속 허용 주소(control_allow)를 쓰려면 관리 화면 HTTPS 수신 주소나 리버스 프록시 주소를 설정하세요",
+  "The configuration file changed after it was read. Read it again and repeat the change": "읽은 뒤에 설정 파일이 바뀌었습니다. 값을 확인하고 다시 시도하세요",
 };

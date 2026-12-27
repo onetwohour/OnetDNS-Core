@@ -341,7 +341,7 @@ Read, validate, compare, and change the config file and the running config.
 | POST | `/v1/config/rollback` | admin | Roll back to the state before the last config apply (admin only) |
 | GET | `/v1/config/effective` | read-only | The config the server is actually running: defaults merged in, sensitive values masked. Direct edits to the config file are not included until applied |
 | GET | `/v1/config` | read-only | Values saved in the config file, including changes not yet applied to the server. Returns error details when the file cannot be read or parsed. The ETag header tags the file; send it back in If-Match to make a change only while the file is unchanged |
-| GET | `/v1/config/status` | read-only | Check whether the config file matches the running config and show entries not yet applied. service_restart lists the entries whose change restarts the DNS service when the file is applied; conditional_hot_reload_keys lists the settings that can restart it under the current configuration |
+| GET | `/v1/config/status` | read-only | Check whether the config file matches the running config and show entries not yet applied. service_restart lists the entries whose change restarts the DNS service when the file is applied; conditional_hot_reload_keys lists the settings that can restart it under the current configuration. etag is the ETag of GET /v1/config, or null without a readable file |
 | POST | `/v1/config/reload` | admin | Validate config file changes and apply them to the running server (admin only) |
 | POST | `/v1/config/set` | admin | Change settings (admin only): merges the values into the TOML file, validates, and saves. Hot-reloadable entries apply without dropping connections; others restart the DNS service. Nested entries use their dedicated APIs |
 | POST | `/v1/config/set/diff` | admin | Show which entries a /v1/config/set request with this body would change and how they would be applied, without changing anything (admin only) |
@@ -397,7 +397,7 @@ Request body (`text/plain`): string.
 
 | Status | Response |
 |---|---|
-| 200 | `{in_sync,source,changed_keys[],service_restart[],restart_required,conditional_hot_reload_keys[],start_error,error?}` |
+| 200 | `{in_sync,source,etag,changed_keys[],service_restart[],restart_required,conditional_hot_reload_keys[],start_error,error?}` |
 
 #### `POST /v1/config/reload`
 

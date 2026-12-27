@@ -12,7 +12,7 @@ class ListsView extends View {
   }
   load(){ return [this.loadRewrites()]; }
   loadOpen(){ return this.loadFilterDiagnostics(); }
-  opened(){ this.loadRewrites();this.loadFilterDiagnostics(); }
+  opened(){ this.app.rules.load();super.opened(); }
   reset(){ this._filterDiagnosticsLoading=false; }
   async loadRewrites(){
     const fresh=this.app.api.writeGuard('rewrites');const r=await this.apiGet('/v1/rewrites');
@@ -119,7 +119,7 @@ class ListsView extends View {
     const listUrls=new Set(blocklists.map(b=>b.url));
     const fileLists=srcAll.filter(r=>r.source!=='inline'&&!listUrls.has(r.source)).map(r=>({source:String(r.source),name:String(r.source).split(/[\\/]/).pop(),rulesLabel:(Number(r.rules)||0).toLocaleString(this.app.language.locale()),hitsSuffix:hitsSuffix(r.source)}));
     const totalRules=this.app.language.fmt(srcAll.length?srcAll.reduce((a,r)=>a+(Number(r.rules)||0),0):s.blocklists.filter(b=>b.enabled).reduce((a,b)=>a+b.rules,0));
-    const lrSecs=Number((s.cfgRaw||{}).list_refresh_secs)||0;
+    const lrSecs=Number(this.app.config.setting('list_refresh_secs'))||0;
     const lrPresets=[[0,'자동 갱신 끔'],[3600,'1시간마다'],[21600,'6시간마다'],[43200,'12시간마다'],[86400,'24시간마다']].map(([v,label])=>[v,this.t(label)]);
     if(!lrPresets.some(([v])=>v===lrSecs)) lrPresets.push([lrSecs,lrSecs%3600===0?this.tr('{n}시간',{n:(lrSecs/3600).toLocaleString(this.app.language.locale())}):lrSecs%60===0?this.tr('{n}분',{n:(lrSecs/60).toLocaleString(this.app.language.locale())}):this.tr('{n}초',{n:lrSecs.toLocaleString(this.app.language.locale())})]);
     const report=s.filterReport||{};

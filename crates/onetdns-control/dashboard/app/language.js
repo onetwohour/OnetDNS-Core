@@ -20,7 +20,8 @@ class Language extends Part {
     for(const source of prefixes)if(key.startsWith(source))return d[source]+key.slice(source.length);
     return key;
   }
-  tr(s,vars){let out=this.t(s);Object.entries(vars||{}).forEach(([key,value])=>{out=out.split('{'+key+'}').join(String(value));});return out;}
+  /** `{name}` is the value. `{name|one|other}` picks the form that goes with it. */
+  tr(s,vars){return this.t(s).replace(/\{(\w+)(?:\|([^|}]*)\|([^}]*))?\}/g,(hole,name,one,other)=>!(name in (vars||{}))?hole:one===undefined?String(vars[name]):String(vars[name])==='1'?one:other);}
   locale(){ return ({ko:'ko-KR',en:'en-US',ja:'ja-JP',zh:'zh-CN'})[this.state&&this.state.lang]||'ko-KR'; }
   normalizeLang(v){ const x=String(v||'').toLowerCase(); return x.startsWith('ja')?'ja':x.startsWith('zh')?'zh':x.startsWith('en')?'en':'ko'; }
   setLang=(next)=>{

@@ -8,12 +8,38 @@ function listenAddr(value){
   return port>=0&&port<65536?{host:m[1],port}:null;
 }
 
+/** Whether two settings are equal. A missing one is null. */
+function sameSetting(a,b){return JSON.stringify(a??null)===JSON.stringify(b??null);}
+
+/** The integer `text` stands for, in units of `factor`: null when blank, undefined when it is none. */
+function integerOf(text,factor=1){
+  const digits=text.trim(),n=Number(digits)*factor;
+  return digits===''?null:/^\d+$/.test(digits)&&Number.isSafeInteger(n)?n:undefined;
+}
+
+/**
+ * The entries of `text`, one a line; undefined when one should be an integer and is not. Blank
+ * lines do not count, except that list titles go with the list URLs by position.
+ */
+function entriesOf(text,fd){
+  const body=text.trimEnd(),lines=body?body.split('\n').map(line=>line.trim()):[];
+  if(fd.key==='blocklist_titles')return lines;
+  const entries=lines.filter(Boolean);
+  if(fd.items!=='int')return entries;
+  const numbers=entries.map(entry=>integerOf(entry));
+  return numbers.includes(undefined)?undefined:numbers;
+}
+
+/** The staged values `saved` does not hold. */
+function draftLeft(draft,saved){return Object.fromEntries(Object.entries(draft).filter(([key,value])=>!sameSetting(value,saved[key])));}
+
 class Config extends Part {
+  // cfgSaved is the config file, cfgApplied what runs. configTag names the state of the file that
+  // cfgSaved was read from.
   initial(){
     return {
-      mode:'personal',schema:[],schemaHot:[],schemaConditional:[],cfgRaw:{},cfgApplied:{},unitPick:{},unitText:{},
-      configStatus:{in_sync:true,source:'runtime',changed_keys:[],error:null},security:{ anonymize:false, querylog:false },configDraft:{},
-      configDraftDirty:{}
+      mode:'personal',schema:[],schemaHot:[],schemaConditional:[],cfgSaved:null,cfgApplied:{},configTag:null,configDraft:{},typing:{},unitPick:{},
+      configStatus:{in_sync:true,source:'runtime',changed_keys:[],error:null},security:{ anonymize:false, querylog:false }
     };
   }
   start(){ this.app.every(5000,()=>this.loadConfigStatus()); }
@@ -36,7 +62,11 @@ class Config extends Part {
     this.setState(s=>({
       ...Object.assign({},...this.app.parts.map(part=>part.fromConfig(c,s))),
       security:{anonymize:settingBool(c.anonymize_client_ip),querylog:settingBool(c.querylog)},
-      mode:(c.mode==='public'?'public':'personal'),cfgRaw:Object.keys(s.configDraftDirty||{}).length?{...d,...s.configDraft}:d,cfgApplied:c,configStatus:status,
+      mode:(c.mode==='public'?'public':'personal'),
+      cfgSaved:sameSetting(s.cfgSaved,d)?s.cfgSaved:d,cfgApplied:sameSetting(s.cfgApplied,c)?s.cfgApplied:c,
+      // A proxy that compresses marks the tag weak.
+      configTag:(desiredResp.etag||'').replace(/^W\//,'')||null,
+      configDraft:draftLeft(s.configDraft,d),configStatus:status,
       ...this.restartClassFrom(s,status)
     }));
     this.app.openView().configRead();
@@ -51,22 +81,26 @@ class Config extends Part {
       this.setState(s=>({configStatus:{...(s.configStatus||{}),in_sync:null,check_failed:true,error:this.errorText(response)}}));
       return;
     }
-    const next=response.body, prev=this.state.configStatus||{};
+    const next=response.body, {configStatus:prev,configTag}=this.state;
     this.setState(s=>this.restartClassFrom(s,next));
-    const a=JSON.stringify(next.changed_keys||[]),b=JSON.stringify(prev.changed_keys||[]);
-    if(next.in_sync!==prev.in_sync||next.error!==prev.error||next.start_error!==prev.start_error||a!==b){
+    const rewritten=!!configTag&&!!next.etag&&next.etag!==configTag;
+    if(rewritten||['in_sync','error','start_error','changed_keys'].some(name=>!sameSetting(next[name],prev[name]))){
       // 설정 파일이 외부에서 바뀌거나 다른 관리 경로에서 적용된 경우, 상태 배지만
       // 갱신하지 말고 저장값과 실제 적용값을 함께 다시 읽어 화면 전체를 맞춘다.
       await this.loadConfigState();
     }
   }
-  /** 반영하기 직전에 상태를 다시 읽어, 파일을 반영하면 서비스를 다시 시작한다는 서버 판정이면 먼저 묻는다. */
+  /**
+   * 반영하기 직전에 상태를 다시 읽어, 파일을 반영하면 서비스를 다시 시작한다는 서버 판정이면 먼저 묻는다.
+   * 화면이 읽은 뒤에 파일이 또 바뀌었으면 서버가 412로 거절하므로, 바뀐 값을 보여 주고 멈춘다.
+   */
   applyDiskConfig=async()=>{
+    const ifMatch=this.state.configTag;
     const status=await this.apiGet('/v1/config/status');
     if(!(status.ok&&status.body&&typeof status.body==='object'))return this.toastMsg(this.t('설정 적용 실패')+': '+this.errorText(status),true);
     if(status.body.restart_required&&!await this.confirmServiceRestart(status.body.service_restart||[]))return;
-    const response=await this.apiSend('/v1/config/reload','POST',{});
-    if(!response.ok)return this.toastMsg(this.t('설정 적용 실패')+': '+this.errorText(response),true);
+    const response=await this.apiSend('/v1/config/reload','POST',{},{ifMatch});
+    if(!response.ok){this.toastMsg(this.t('설정 적용 실패')+': '+this.errorText(response),true);await this.loadConfigState();return;}
     if(response.body&&response.body.restart_required)this.app.stream.expectRestart();
     this.toastMsg(response.body&&response.body.mode==='no_change'?this.t('현재 적용값과 파일 저장값이 일치합니다.'):this.t('설정을 적용했습니다'));
     setTimeout(()=>this.loadConfigState(),900);
@@ -78,50 +112,55 @@ class Config extends Part {
     const ok=await this.cset({mode:next},{successMessage:next==='public'?'공개 모드로 전환했습니다':'개인 모드로 전환했습니다',errorPrefix:'모드 변경 실패'});
     if(ok)this.setState({mode:next});else this.setState({mode:cur});
   };
-  sameConfigValue(a,b){return JSON.stringify(a)===JSON.stringify(b);}
-  stageConfig(obj){
-    this.setState(state=>{const draft={...state.configDraft},dirty={...state.configDraftDirty},raw={...state.cfgRaw};
-      for(const [key,value] of Object.entries(obj||{})){raw[key]=value;if(this.sameConfigValue(value,state.cfgApplied&&state.cfgApplied[key])){delete draft[key];delete dirty[key];}else{draft[key]=value;dirty[key]=true;}}
-      return {cfgRaw:raw,configDraft:draft,configDraftDirty:dirty};});
+  /** The setting with the staged change; undefined until the settings were read. */
+  setting(key){const {configDraft,cfgSaved}=this.state;return key in configDraft?configDraft[key]:cfgSaved?cfgSaved[key]:undefined;}
+  field(key){return this.state.schema.find(fd=>fd.key===key);}
+  stageConfig(patch){this.setState(s=>({configDraft:draftLeft({...s.configDraft,...patch},s.cfgSaved||{})}));}
+  unstageConfig(key){this.setState(s=>{const configDraft={...s.configDraft};delete configDraft[key];return {configDraft};});}
+  discardConfigDraft=()=>this.setState({configDraft:{},typing:{},unitPick:{}});
+  /**
+   * A box whose text stands for another value. The text stays as typed until the box loses focus,
+   * and the value it stands for is staged as it is typed.
+   */
+  typedInput(key,shown,parse){
+    const typed=this.state.typing[key];
+    return {
+      value:typed===undefined?shown:typed,
+      onInput:e=>{const text=e.target.value,value=parse(text);this.setState(s=>({typing:{...s.typing,[key]:text}}));if(value!==undefined)this.stageConfig({[key]:value});},
+      onBlur:e=>{this.setState(s=>{const typing={...s.typing};delete typing[key];return {typing};});if(parse(e.target.value)===undefined)this.toastMsg('정수를 입력하세요',true);}
+    };
   }
-  schemaVal(key){return this.state.cfgRaw?this.state.cfgRaw[key]:undefined;}
-  /** The unit picked for the key while the value divides by it, else the largest unit that does. */
+  /** A box with one entry a line. */
+  listInput(key){
+    const shown=settingList(this.setting(key)).map(entry=>String(entry).replace(/\s*\n\s*/g,' ')).join('\n');
+    return this.typedInput(key,shown,text=>entriesOf(text,this.field(key)||{key}));
+  }
+  /** The unit in use for the key while the value divides by it, else the largest unit that does. */
   unitStep(key,units,value){
     const v=Number(value),whole=([,factor])=>Number.isSafeInteger(v)&&v%factor===0;
-    const picked=units.find(([suffix])=>suffix===(this.state.unitPick||{})[key]);
+    const picked=units.find(([suffix])=>suffix===this.state.unitPick[key]);
     if(picked&&whole(picked))return picked;
-    return units.slice().reverse().find(unit=>v>0&&whole(unit))||units[0];
+    return units.slice().reverse().find(unit=>v>0&&whole(unit))||units[0]||['',1];
   }
   /** Sends unit settings as "90d", so the config file keeps the unit. */
   unitWire(obj){
     const out={...obj};
     for(const [key,value] of Object.entries(obj||{})){
-      const fd=(this.state.schema||[]).find(x=>x.key===key),units=fd&&Array.isArray(fd.units)?fd.units:[];
+      const units=(this.field(key)||{}).units||[];
       if(!units.length||!Number.isSafeInteger(value))continue;
       const [suffix,factor]=this.unitStep(key,units,value);
       if(factor>1)out[key]=String(value/factor)+suffix;
     }
     return out;
   }
-  unstageConfig(key){
-    this.setState(state=>{
-      const draft={...state.configDraft},dirty={...state.configDraftDirty},raw={...state.cfgRaw};
-      delete draft[key];delete dirty[key];
-      if(state.cfgApplied&&Object.prototype.hasOwnProperty.call(state.cfgApplied,key))raw[key]=state.cfgApplied[key];else delete raw[key];
-      return {cfgRaw:raw,configDraft:draft,configDraftDirty:dirty};
-    });
-  }
-  schemaSetArr=(key,ints)=>(e)=>{this.stageConfig({[key]:e.target.value.split(String.fromCharCode(10)).map(x=>ints&&/^\d+$/.test(x)?Number(x):x)});};
-  schemaCommitArr=(key,ints)=>(e)=>{const lines=e.target.value.split(String.fromCharCode(10)).map(x=>x.trim()).filter(Boolean);if(!ints)return this.stageConfig({[key]:lines});const nums=lines.map(Number);if(!nums.every(Number.isSafeInteger))return this.toastMsg('정수를 입력하세요',true);this.stageConfig({[key]:nums});};
-  discardConfigDraft=()=>{this.setState({cfgRaw:{...(this.state.cfgApplied||{})},configDraft:{},configDraftDirty:{}},()=>this.loadConfigState());};
-  applyConfigDraft=async()=>{const draft={...(this.state.configDraft||{})};if(!Object.keys(draft).length)return;
+  applyConfigDraft=async()=>{const draft={...this.state.configDraft};if(!Object.keys(draft).length)return;
     // 설정 화면에서 공개 모드를 고른 경우에도 모드 토글과 같은 경고를 거친다.
     const toPublic=String(draft.mode||'').toLowerCase()==='public'&&String((this.state.cfgApplied||{}).mode||'').toLowerCase()!=='public';
     if(toPublic&&!await this.askConfirm('공개 모드로 바꾸면 인터넷 쪽에서도 이 서버에 질의할 수 있습니다. 계속할까요?'))return;
     if(!await this.withPublicOrigin(draft))return;
     const move=this.pageAddressChange(draft);
     if(move&&!await this.askConfirm(move.message,move.detail))return;
-    const ok=await this.cset(draft,{successMessage:this.t('설정을 적용했습니다'),leave:move});if(ok)this.setState({configDraft:{},configDraftDirty:{}});};
+    await this.cset(draft,{successMessage:this.t('설정을 적용했습니다'),leave:move});};
   /**
    * HTTPS 수신 주소는 공개 주소로 들어온 요청에만 답하므로, 공개 주소가 비어 있으면 서버가 저장을
    * 거부한다. 거부되기 전에 인증서 이름과 수신 포트로 만든 공개 주소를 함께 저장할지 묻고, 그렇게
@@ -175,7 +214,7 @@ class Config extends Part {
    * 상태는 주기적으로 읽으므로, 화면을 연 뒤에 설정이 바뀌어도 항목 표시가 서버의 지금 분류를 따른다.
    */
   restartClassFrom(s,status){const conditional=status&&status.conditional_hot_reload_keys;if(!Array.isArray(conditional))return {};const all=[...(s.schemaHot||[]),...(s.schemaConditional||[])];return {schemaConditional:conditional,schemaHot:all.filter(key=>!conditional.includes(key))};}
-  configLabels(keys){return (keys||[]).map(key=>{const fd=(this.state.schema||[]).find(item=>item.key===key);return (fd&&this.fieldText(fd,'label'))||key;});}
+  configLabels(keys){return (keys||[]).map(key=>{const fd=this.field(key);return (fd&&this.fieldText(fd,'label'))||key;});}
   /**
    * 서비스를 다시 시작하는지는 서버가 이번 변경을 보고 낸 판정으로만 묻는다. 항목 분류는 지금 설정에서
    * 항목 하나만 바꾼다고 보고 정한 것이라, 클라이언트 경로를 더하면서 캐시 설정을 바꾸는 것처럼 함께
@@ -184,25 +223,28 @@ class Config extends Part {
   confirmServiceRestart(keys){return this.askConfirm(this.t('이 설정을 적용하면 DNS 서비스를 다시 시작합니다. 계속하시겠습니까?'),this.configLabels(keys).join(', '));}
   /** 적용하기 전에 같은 본문으로 변경 미리보기를 받아, 서비스를 다시 시작하는 변경이면 먼저 묻는다. */
   async cset(obj,options){
-    const keys=Object.keys(obj||{});
-    obj=this.unitWire(obj);
-    if(!(options&&options.skipConfirm)){
-      const preview=await this.apiSend('/v1/config/set/diff','POST',obj);
-      if(!preview.ok){if(!(options&&options.silent))this.toastMsg(this.t((options&&options.errorPrefix)||'설정 적용 실패')+': '+this.errorText(preview),true);await this.loadConfigState();return false;}
+    const {errorPrefix,successMessage,successBad,silent,skipConfirm,leave}=options||{};
+    const before=this.state.configDraft,wire=this.unitWire(obj);
+    const failed=async r=>{if(!silent)this.toastMsg(this.t(errorPrefix||'설정 적용 실패')+': '+this.errorText(r),true);await this.loadConfigState();return false;};
+    if(!skipConfirm){
+      const preview=await this.apiSend('/v1/config/set/diff','POST',wire);
+      if(!preview.ok)return failed(preview);
       if(preview.body&&preview.body.restart_required&&!await this.confirmServiceRestart(preview.body.service_restart||[])){await this.loadConfigState();return false;}
     }
-    const r=await this.app.api.serialWrite('config',()=>this.apiSend('/v1/config/set','POST',obj,{background:true}));
-    if(r.ok){
-      // 방금 적용한 키가 초안에 남아 있으면, 설정을 다시 읽을 때 초안 값이 화면을 덮고
-      // 나중에 초안을 적용하는 순간 방금 바꾼 값을 되돌린다. 마지막으로 한 동작이 이긴다.
-      this.setState(state=>{const draft={...state.configDraft},dirty={...state.configDraftDirty};for(const key of keys){delete draft[key];delete dirty[key];}return {configDraft:draft,configDraftDirty:dirty};});
-      // 이 화면이 쓰던 주소는 더 이상 답하지 않으므로 설정을 다시 읽지 않는다.
-      if(options&&options.leave){this.toastMsg((options.successMessage)||this.t('설정을 적용했습니다'));if(options.leave.url)location.assign(options.leave.url);return true;}
-      if(r.body&&r.body.mode==='service_restart')this.app.stream.expectRestart();else this.app.api.watchFilterApply();
-      if(!(options&&options.silent))this.toastMsg((options&&options.successMessage)||this.t('설정을 적용했습니다'),!!(options&&options.successBad));
-      await this.loadConfigState();return true;
-    }
-    if(!(options&&options.silent))this.toastMsg(this.t((options&&options.errorPrefix)||'설정 적용 실패')+': '+this.errorText(r),true);
-    await this.loadConfigState();return false;
+    const r=await this.app.api.serialWrite('config',()=>this.apiSend('/v1/config/set','POST',wire,{background:true}));
+    if(!r.ok)return failed(r);
+    // 보내기 전에 이 항목에 쌓아 둔 초안은 방금 적용한 값보다 낡았으므로 버린다. 남겨 두면 나중에
+    // 초안을 적용할 때 방금 바꾼 값을 되돌린다. 보낸 뒤에 고친 것은 아직 적용하지 않은 변경이다.
+    this.setState(s=>{
+      const staged=Object.fromEntries(Object.entries(s.configDraft).filter(([key,value])=>!(key in obj&&value===before[key])));
+      const shown=Object.entries(obj).filter(([key])=>!(this.field(key)||{}).write_only);
+      const cfgSaved=s.cfgSaved&&{...s.cfgSaved,...Object.fromEntries(shown)};
+      return {cfgSaved,configDraft:draftLeft(staged,cfgSaved||{})};
+    });
+    // 이 화면이 쓰던 주소는 더 이상 답하지 않으므로 설정을 다시 읽지 않는다.
+    if(leave){this.toastMsg(successMessage||this.t('설정을 적용했습니다'));if(leave.url)location.assign(leave.url);return true;}
+    if(r.body&&r.body.mode==='service_restart')this.app.stream.expectRestart();else this.app.api.watchFilterApply();
+    if(!silent)this.toastMsg(successMessage||this.t('설정을 적용했습니다'),!!successBad);
+    await this.loadConfigState();return true;
   }
 }

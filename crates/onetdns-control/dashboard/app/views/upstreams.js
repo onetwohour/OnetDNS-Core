@@ -12,7 +12,6 @@ class UpstreamsView extends View {
     };
   }
   load(){ return [this.loadUpstreams()]; }
-  opened(){ this.loadUpstreams(); }
   refresh(){ this.loadUpstreams(true); }
   fromConfig(c,s){
     return {strategy:(c.upstream_strategy||s.strategy),
@@ -139,19 +138,15 @@ class UpstreamsView extends View {
     const dnssecSw=switchStyle(s.dnssec,SWITCH_LARGE);
     const authEncSw=switchStyle(s.authEnc,SWITCH_LARGE);
     const encByIp=Object.fromEntries(s.encryptedAuthorities.map(x=>[x.addr,x.protocol==='doq'?'DoQ':'DoT']));
-    const cfgRaw=s.cfgRaw||{};
-    const NL=String.fromCharCode(10);
-    const splitDef=String(cfgRaw.split_default||'forward').toLowerCase();
+    const splitDef=String(this.app.config.setting('split_default')||'forward').toLowerCase();
     const sdBtn=(val,label)=>({label,onClick:this.setSplitDefault(val),style:`flex:1;padding:9px 12px;border-radius:3px;cursor:pointer;font:inherit;font-size:12.5px;font-weight:600;border:1px solid ${splitDef===val?'var(--accent)':'var(--border)'};background:${splitDef===val?'var(--accent-bg)':'var(--surface)'};color:${splitDef===val?'var(--accent)':'var(--fg2)'}`});
     const splitDefaultBtns=[sdBtn('forward','업스트림 서버로 전달'),sdBtn('recurse','재귀')];
-    const splitRecurseValue=Array.isArray(cfgRaw.split_recurse)?cfgRaw.split_recurse.join(NL):'';
-    const splitForwardValue=Array.isArray(cfgRaw.split_forward)?cfgRaw.split_forward.join(NL):'';
     return {
       isUpstreams:true,
       upstreams, strategies, backends, dnssec:s.dnssec, dnssecTrack:dnssecSw.track, dnssecKnob:dnssecSw.knob, toggleDnssec:this.toggleDnssec, authEnc:s.authEnc, authEncTrack:authEncSw.track, authEncKnob:authEncSw.knob, toggleAuthEnc:this.toggleAuthEnc, addUpstream:this.addUpstream, testUpstreams:this.testUpstreams,
       rootServers:s.rootServers.map(r=>({...r,enc:encByIp[r.ip]||'',onToggle:this.toggleRoot(r.id),toggleLabel:this.tr(r.enabled?'{name} 비활성화':'{name} 활성화',{name:r.name}),...switchStyle(r.enabled,SWITCH_SMALL),canRemove:!r.canonical,onRemove:this.removeRoot(r.id),removeLabel:this.tr('{addr} 주소 지우기',{addr:r.ip})})),
       rootActiveLabel:this.tr('{count}개 활성',{count:s.rootServers.filter(r=>r.enabled).length}), isRecursive:s.backend==='recurse'||s.backend==='split', isForwarding:s.backend==='forwarding'||s.backend==='split',
-      isSplit:s.backend==='split', splitDefaultBtns, splitRecurseValue, splitForwardValue, onSplitRecurse:this.app.config.schemaSetArr('split_recurse'), onSplitForward:this.app.config.schemaSetArr('split_forward'), onSplitRecurseBlur:this.app.config.schemaCommitArr('split_recurse'), onSplitForwardBlur:this.app.config.schemaCommitArr('split_forward')
+      isSplit:s.backend==='split', splitDefaultBtns, splitRecurse:this.app.config.listInput('split_recurse'), splitForward:this.app.config.listInput('split_forward')
     };
   }
 }

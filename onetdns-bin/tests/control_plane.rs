@@ -117,9 +117,9 @@ const DASHBOARD_REQUIRED: &[&str] = &[
     "sessionResetPatch(connectionState,notice)",
     "abortRequests()",
     "loadDashboardFallback()",
-    "configDraftDirty",
+    "draftLeft(staged,",
     "fd.write_only===true",
-    "nav.inert=hidden",
+    "el.inert=away",
 ];
 
 fn missing(source: &str, required: &[&str]) -> Vec<String> {

@@ -195,7 +195,7 @@
 
       <sc-if value="{{ readOnly }}"><div role="status" style="max-width:1120px;margin:0 auto 16px;padding:11px 14px;border:1px solid var(--accent-bd);border-left:4px solid var(--accent);border-radius:4px;background:var(--accent-bg);font-size:12px;color:var(--fg2)"><strong style="color:var(--fg)">읽기 전용 세션</strong> · 조회와 진단만 가능</div></sc-if>
 
-      <sc-if value="{{ hasConfigDraft }}"><div role="status" class="od-draft"><strong style="font-size:12.5px;color:var(--fg);flex:0 0 auto">미적용 변경 {{ configDraftCount }}개</strong><span class="od-draft-names">{{ configDraftNames }}</span><button onClick="{{ discardConfigDraft }}" style="padding:8px 12px;border:1px solid var(--border);border-radius:3px;background:var(--surface);color:var(--fg2);font:inherit;font-size:12px;font-weight:600;cursor:pointer">취소</button><button onClick="{{ applyConfigDraft }}" style="padding:8px 15px;border:0;border-radius:3px;background:var(--accent);color:var(--on-accent);font:inherit;font-size:12px;font-weight:700;cursor:pointer">변경 적용</button></div></sc-if>
+      <sc-if value="{{ hasConfigDraft }}"><div role="status" class="od-draft"><strong style="font-size:12.5px;color:var(--fg);flex:0 0 auto">{{ configDraftLabel }}</strong><span class="od-draft-names">{{ configDraftNames }}</span><button onClick="{{ discardConfigDraft }}" style="padding:8px 12px;border:1px solid var(--border);border-radius:3px;background:var(--surface);color:var(--fg2);font:inherit;font-size:12px;font-weight:600;cursor:pointer">취소</button><button onClick="{{ applyConfigDraft }}" style="padding:8px 15px;border:0;border-radius:3px;background:var(--accent);color:var(--on-accent);font:inherit;font-size:12px;font-weight:700;cursor:pointer">변경 적용</button></div></sc-if>
 
       <sc-if value="{{ configOutOfSync }}">
         <div role="status" style="max-width:1120px;margin:0 auto 20px;padding:14px 16px;border:1px solid var(--warn);border-left-width:4px;border-radius:4px;background:var(--warn-bg);display:flex;gap:14px;align-items:flex-start;flex-wrap:wrap">
@@ -628,9 +628,9 @@
             </div>
             <div class="od-cols">
               <label style="display:flex;flex-direction:column;gap:6px"><span class="od-label">직접 조회할 도메인</span>
-                <textarea value="{{ splitRecurseValue }}" onInput="{{ onSplitRecurse }}" onBlur="{{ onSplitRecurseBlur }}" placeholder="internal.example.com · 한 줄에 하나" class="od-input" style="width:100%;height:88px;font-family:var(--font-mono);resize:vertical"></textarea></label>
+                <textarea value="{{ splitRecurse.value }}" onInput="{{ splitRecurse.onInput }}" onBlur="{{ splitRecurse.onBlur }}" placeholder="internal.example.com · 한 줄에 하나" class="od-input" style="width:100%;height:88px;font-family:var(--font-mono);resize:vertical"></textarea></label>
               <label style="display:flex;flex-direction:column;gap:6px"><span class="od-label">업스트림 DNS 서버로 전달할 도메인</span>
-                <textarea value="{{ splitForwardValue }}" onInput="{{ onSplitForward }}" onBlur="{{ onSplitForwardBlur }}" placeholder="example.org · 한 줄에 하나" class="od-input" style="width:100%;height:88px;font-family:var(--font-mono);resize:vertical"></textarea></label>
+                <textarea value="{{ splitForward.value }}" onInput="{{ splitForward.onInput }}" onBlur="{{ splitForward.onBlur }}" placeholder="example.org · 한 줄에 하나" class="od-input" style="width:100%;height:88px;font-family:var(--font-mono);resize:vertical"></textarea></label>
             </div>
           </div>
         </section></sc-if>
@@ -1044,46 +1044,50 @@
           <section class="od-card">
             <button data-readonly-safe="" onClick="{{ toggleQuickSettings }}" aria-expanded="{{ quickSettingsOpen }}" style="display:flex;align-items:center;gap:10px;width:100%;margin-bottom:-1px;padding:15px 20px;border:0;border-bottom:1px solid var(--border);background:var(--surface);color:var(--fg);font:inherit;cursor:pointer;text-align:left"><span class="od-title" style="flex:1">빠른 설정</span><span style="font-size:12px;color:var(--muted)">자주 쓰는 질의 처리 항목</span><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" style="transform:rotate({{ quickSettingsRotation }}deg);transition:transform .16s"><path d="m6 9 6 6 6-6"></path></svg></button>
             <sc-if value="{{ quickSettingsOpen }}"><div style="padding:16px 20px">
+              <sc-if value="{{ !settingsReady }}"><div class="od-empty">아직 읽지 못했습니다</div></sc-if>
+              <sc-if value="{{ settingsReady }}">
               <div style="display:grid;grid-template-columns:{{ g2 }};gap:12px;margin-bottom:16px">
                 <sc-for list="{{ cfgNums }}" as="f" hint-placeholder-count="5">
-                  <div><label style="display:block;font-size:12px;font-weight:600;color:var(--muted);margin-bottom:5px">{{ f.label }}<sc-if value="{{ f.unit }}"><span style="margin-left:4px;color:var(--faint);font-weight:500">({{ f.unit }})</span></sc-if></label><div style="display:flex;align-items:center;gap:6px"><input value="{{ f.value }}" aria-label="{{ f.label }}" onInput="{{ f.onInput }}" onBlur="{{ f.onBlur }}" class="od-input od-mono" style="flex:1;width:100%;min-width:0"><sc-if value="{{ f.unitDd }}"><button type="button" onClick="{{ f.unitDd.toggle }}" onKeyDown="{{ f.unitDd.keyDown }}" aria-haspopup="listbox" aria-expanded="{{ f.unitDd.open }}" aria-controls="{{ f.unitDd.controls }}" aria-label="{{ f.unitDd.name }}" class="od-input od-pick" style="flex:0 0 96px;min-width:0">{{ f.unitDd.label }}</button></sc-if></div><div style="font-size:12px;color:var(--muted);line-height:1.4;margin-top:5px">{{ f.help }}</div></div>
+                  <div><label style="display:block;font-size:12px;font-weight:600;color:var(--muted);margin-bottom:5px">{{ f.label }}<sc-if value="{{ f.unit }}"><span id="{{ f.unitId }}" style="margin-left:4px;color:var(--faint);font-weight:500">({{ f.unit }})</span></sc-if></label><div style="display:flex;align-items:center;gap:6px"><input id="{{ f.id }}" value="{{ f.value }}" aria-label="{{ f.label }}" aria-describedby="{{ f.describedBy }}" placeholder="(기본값)" onInput="{{ f.onInput }}" onBlur="{{ f.onBlur }}" class="od-input od-mono" style="flex:1;width:100%;min-width:0"><sc-if value="{{ f.unitDd }}"><button type="button" id="{{ f.unitDd.id }}" onClick="{{ f.unitDd.toggle }}" onKeyDown="{{ f.unitDd.keyDown }}" aria-haspopup="listbox" aria-expanded="{{ f.unitDd.open }}" aria-controls="{{ f.unitDd.controls }}" aria-label="{{ f.unitDd.name }}" class="od-input od-pick" style="flex:0 0 96px;min-width:0">{{ f.unitDd.label }}</button></sc-if></div><div id="{{ f.helpId }}" style="font-size:12px;color:var(--muted);line-height:1.4;margin-top:5px">{{ f.help }}</div></div>
                 </sc-for>
               </div>
               <label style="display:block;font-size:12px;font-weight:600;color:var(--muted);margin-bottom:7px">차단 시 응답 방식</label>
-              <div data-mform="" style="display:flex;flex-wrap:wrap;gap:8px;margin-bottom:6px">
-                <sc-for list="{{ blockModes }}" as="b" hint-placeholder-count="3"><button onClick="{{ b.onClick }}" style="{{ b.style }}"><div style="font-family:var(--font-mono);font-size:12px;font-weight:700;color:var(--fg)">{{ b.label }}</div><div style="font-size:12px;color:var(--muted);margin-top:2px">{{ b.desc }}</div></button></sc-for>
+              <div id="cfg-block_response" tabIndex="-1" role="group" aria-label="차단 시 응답 방식" data-mform="" style="display:flex;flex-wrap:wrap;gap:8px;margin-bottom:6px">
+                <sc-for list="{{ blockModes }}" as="b" hint-placeholder-count="3"><button onClick="{{ b.onClick }}" aria-pressed="{{ b.on }}" style="{{ b.style }}"><div style="font-family:var(--font-mono);font-size:12px;font-weight:700;color:var(--fg)">{{ b.label }}</div><div style="font-size:12px;color:var(--muted);margin-top:2px">{{ b.desc }}</div></button></sc-for>
               </div>
               <div style="margin-top:6px">
                 <sc-for list="{{ cfgToggles }}" as="t" hint-placeholder-count="4">
-                  <div style="display:flex;align-items:center;gap:12px;padding:11px 0;border-top:1px solid var(--border)"><div style="flex:1"><div style="font-size: 13px; font-weight: 600; color: var(--fg); font-family: var(--font-sans)">{{ t.label }}</div><div style="font-size:12px;color:var(--muted)">{{ t.desc }}</div></div><button onClick="{{ t.onToggle }}" role="switch" aria-checked="{{ t.on }}" aria-label="{{ t.toggleLabel }}" style="{{ t.track }}"><span style="{{ t.knob }}"></span></button></div>
+                  <div style="display:flex;align-items:center;gap:12px;padding:11px 0;border-top:1px solid var(--border)"><div style="flex:1"><div style="font-size: 13px; font-weight: 600; color: var(--fg); font-family: var(--font-sans)">{{ t.label }}</div><div id="{{ t.helpId }}" style="font-size:12px;color:var(--muted)">{{ t.help }}</div></div><button id="{{ t.id }}" onClick="{{ t.onToggle }}" role="switch" aria-checked="{{ t.on }}" aria-label="{{ t.toggleLabel }}" aria-describedby="{{ t.helpId }}" style="{{ t.track }}"><span style="{{ t.knob }}"></span></button></div>
                 </sc-for>
               </div>
+              </sc-if>
             </div></sc-if>
           </section>
           <section class="od-card">
             <div class="od-head">
               <span class="od-title">전체 설정</span>
-              <span class="od-desc">{{ schemaCount }}개 항목</span>
+              <span class="od-desc">{{ schemaCount }}</span>
               <div class="od-actions">
-                <button type="button" onClick="{{ cfgCatDD.toggle }}" onKeyDown="{{ cfgCatDD.keyDown }}" aria-haspopup="listbox" aria-expanded="{{ cfgCatDD.open }}" aria-controls="{{ cfgCatDD.controls }}" aria-label="{{ cfgCatDD.name }}" data-readonly-safe="" class="od-input od-pick" style="flex:0 1 220px;min-width:140px">{{ cfgCatDD.label }}</button>
+                <sc-if value="{{ schemaHasCats }}"><button type="button" onClick="{{ cfgCatDD.toggle }}" onKeyDown="{{ cfgCatDD.keyDown }}" aria-haspopup="listbox" aria-expanded="{{ cfgCatDD.open }}" aria-controls="{{ cfgCatDD.controls }}" aria-label="{{ cfgCatDD.name }}" data-readonly-safe="" class="od-input od-pick" style="flex:0 1 220px;min-width:140px">{{ cfgCatDD.label }}</button></sc-if>
                 <input data-readonly-safe="" aria-label="설정 검색" data-k="cfgSearch" value="{{ forms.cfgSearch }}" onInput="{{ onForm }}" placeholder="설정 검색…" class="od-input" style="flex:0 0 auto;width:190px;min-width:0">
               </div>
             </div>
             <div style="margin-top:-1px;padding:0 20px 6px">
+              <sc-if value="{{ !settingsReady }}"><div class="od-empty">아직 읽지 못했습니다</div></sc-if>
               <sc-for list="{{ schemaShown }}" as="g" hint-placeholder-count="4">
                 <sc-if value="{{ g.showHeader }}"><div style="padding:18px 0 6px;font-size:12px;font-weight:700;color:var(--muted)">{{ g.name }}</div></sc-if>
                 <sc-for list="{{ g.fields }}" as="fd" hint-placeholder-count="5">
                   <div data-mfield="" style="display:flex;align-items:center;gap:12px;padding:10px 0;border-top:1px solid var(--border)">
                     <div style="flex:1;min-width:0">
                       <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap"><span style="font-size:13px;font-weight:600;color:var(--fg);font-family:var(--font-sans)">{{ fd.label }}</span><sc-if value="{{ fd.applyLabel }}"><span style="font-size:12px;font-weight:700;color:{{ fd.applyColor }};border:1px solid {{ fd.applyColor }};border-radius:4px;padding:1px 6px">{{ fd.applyLabel }}</span></sc-if><sc-if value="{{ fd.pending }}"><span style="font-size:12px;font-weight:700;color:var(--warn);border:1px solid var(--warn);border-radius:4px;padding:1px 6px">{{ fd.pendingLabel }}</span></sc-if></div>
-                      <div style="font-size:12px;color:var(--muted);line-height:1.45;margin-top:3px;max-width:520px">{{ fd.help }}</div>
+                      <div id="{{ fd.helpId }}" style="font-size:12px;color:var(--muted);line-height:1.45;margin-top:3px;max-width:520px">{{ fd.help }}</div>
                     </div>
-                    <sc-if value="{{ fd.isBool }}"><button onClick="{{ fd.onToggle }}" role="switch" aria-checked="{{ fd.boolValue }}" aria-label="{{ fd.toggleLabel }}" style="{{ fd.track }}"><span style="{{ fd.knob }}"></span></button></sc-if>
-                    <sc-if value="{{ fd.isNum }}"><span style="display:flex;align-items:center;gap:7px"><input value="{{ fd.value }}" aria-label="{{ fd.label }}" onInput="{{ fd.onInput }}" onBlur="{{ fd.onBlur }}" class="od-input od-mono" style="flex:0 0 auto;width:120px;min-width:0"><sc-if value="{{ fd.unitDd }}"><button type="button" onClick="{{ fd.unitDd.toggle }}" onKeyDown="{{ fd.unitDd.keyDown }}" aria-haspopup="listbox" aria-expanded="{{ fd.unitDd.open }}" aria-controls="{{ fd.unitDd.controls }}" aria-label="{{ fd.unitDd.name }}" class="od-input od-pick" style="flex:0 0 96px;min-width:0">{{ fd.unitDd.label }}</button></sc-if><sc-if value="{{ fd.plainUnit }}"><span style="font-size:10px;color:var(--faint);min-width:36px">{{ fd.unit }}</span></sc-if></span></sc-if>
-                    <sc-if value="{{ fd.isStr }}"><input value="{{ fd.value }}" aria-label="{{ fd.label }}" onInput="{{ fd.onInput }}" onBlur="{{ fd.onBlur }}" placeholder="(미설정)" class="od-input od-mono" style="flex:0 0 auto;width:210px;min-width:0"></sc-if>
-                    <sc-if value="{{ fd.isSecret }}"><input type="password" autocomplete="new-password" value="{{ fd.value }}" aria-label="{{ fd.label }}" onInput="{{ fd.onInput }}" onBlur="{{ fd.onBlur }}" placeholder="(변경할 때만 입력)" class="od-input od-mono" style="flex:0 0 auto;width:210px;min-width:0"></sc-if>
+                    <sc-if value="{{ fd.isBool }}"><button onClick="{{ fd.onToggle }}" role="switch" aria-checked="{{ fd.on }}" aria-label="{{ fd.toggleLabel }}" aria-describedby="{{ fd.describedBy }}" style="{{ fd.track }}"><span style="{{ fd.knob }}"></span></button></sc-if>
+                    <sc-if value="{{ fd.isNum }}"><span style="display:flex;align-items:center;gap:7px"><input value="{{ fd.value }}" aria-label="{{ fd.label }}" aria-describedby="{{ fd.describedBy }}" placeholder="(기본값)" onInput="{{ fd.onInput }}" onBlur="{{ fd.onBlur }}" class="od-input od-mono" style="flex:0 0 auto;width:120px;min-width:0"><sc-if value="{{ fd.unitDd }}"><button type="button" id="{{ fd.unitDd.id }}" onClick="{{ fd.unitDd.toggle }}" onKeyDown="{{ fd.unitDd.keyDown }}" aria-haspopup="listbox" aria-expanded="{{ fd.unitDd.open }}" aria-controls="{{ fd.unitDd.controls }}" aria-label="{{ fd.unitDd.name }}" class="od-input od-pick" style="flex:0 0 96px;min-width:0">{{ fd.unitDd.label }}</button></sc-if><sc-if value="{{ !fd.unitDd }}"><span id="{{ fd.unitId }}" style="font-size:10px;color:var(--faint);min-width:36px">{{ fd.unit }}</span></sc-if></span></sc-if>
+                    <sc-if value="{{ fd.isStr }}"><span style="display:flex;align-items:center;gap:7px"><sc-if value="{{ fd.kept }}"><input value="{{ fd.value }}" aria-label="{{ fd.label }}" aria-describedby="{{ fd.describedBy }}" onInput="{{ fd.onInput }}" placeholder="{{ fd.placeholder }}" class="od-input od-mono" style="flex:0 0 auto;width:210px;min-width:0"></sc-if><sc-if value="{{ fd.hasStore }}"><span style="font-size:12px;color:var(--muted)">디스크에 저장</span><button onClick="{{ fd.onStore }}" role="switch" aria-checked="{{ fd.kept }}" aria-label="디스크에 저장" aria-describedby="{{ fd.describedBy }}" style="{{ fd.track }}"><span style="{{ fd.knob }}"></span></button></sc-if></span></sc-if>
+                    <sc-if value="{{ fd.isSecret }}"><input type="password" autocomplete="new-password" value="{{ fd.value }}" aria-label="{{ fd.label }}" aria-describedby="{{ fd.describedBy }}" onInput="{{ fd.onInput }}" placeholder="(변경할 때만 입력)" class="od-input od-mono" style="flex:0 0 auto;width:210px;min-width:0"></sc-if>
                     <sc-if value="{{ fd.isEnum }}"><button type="button" onClick="{{ fd.dd.toggle }}" onKeyDown="{{ fd.dd.keyDown }}" aria-haspopup="listbox" aria-expanded="{{ fd.dd.open }}" aria-controls="{{ fd.dd.controls }}" aria-label="{{ fd.dd.name }}" class="od-input od-pick" style="flex:0 0 180px;min-width:0">{{ fd.dd.label }}</button></sc-if>
-                    <sc-if value="{{ fd.isArr }}"><textarea value="{{ fd.value }}" aria-label="{{ fd.label }}" onInput="{{ fd.onInput }}" onBlur="{{ fd.onBlur }}" placeholder="한 줄에 하나" class="od-input od-mono" style="flex:0 0 auto;width:230px;height:52px;resize:vertical;min-width:0"></textarea></sc-if>
+                    <sc-if value="{{ fd.isArr }}"><textarea value="{{ fd.value }}" aria-label="{{ fd.label }}" aria-describedby="{{ fd.describedBy }}" onInput="{{ fd.onInput }}" onBlur="{{ fd.onBlur }}" placeholder="한 줄에 하나" class="od-input od-mono" style="flex:0 0 auto;width:230px;height:52px;resize:vertical;min-width:0"></textarea></sc-if>
                     <sc-if value="{{ fd.isTable }}"><div style="max-width:260px;padding:8px 10px;border:1px dashed var(--border);border-radius:4px;background:var(--surface2);font-size:12px;line-height:1.45;color:var(--muted)">{{ fd.readonlyValue }}</div></sc-if>
                   </div>
                 </sc-for>
@@ -1122,10 +1126,9 @@ rate_limit_per_sec = 200" class="od-input od-mono" style="width:100%;height:150p
                 <sc-if value="{{ diff.hotOnly }}"><div style="margin-top:8px;color:var(--ok)">바로 적용됩니다.</div></sc-if>
                 <sc-if value="{{ diff.restartRequired }}"><div style="margin-top:8px;color:var(--warn)">DNS 서비스를 다시 시작합니다.</div></sc-if>
               </div></sc-if>
-              <div style="display:flex;gap:8px;margin-top:14px">
+              <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:14px">
                 <button onClick="{{ validateConfig }}" class="od-btn">검증</button>
-                <button onClick="{{ diffConfig }}" class="od-btn">변경 비교</button>
-                <span style="flex:1"></span>
+                <button onClick="{{ diffConfig }}" class="od-btn" style="margin-right:auto">변경 비교</button>
                 <button onClick="{{ rollbackConfig }}" class="od-btn">되돌리기</button>
                 <button onClick="{{ applyConfig }}" class="od-btn-primary">적용</button>
               </div>

@@ -307,92 +307,110 @@ def check_chart_axis_labels_are_evenly_spaced(logic: str) -> None:
             )
 
 
-def check_cleared_fields_remove_their_key(logic: str) -> None:
-    """Clearing a settings field must remove the key, not store an empty string.
+def check_setting_boxes_stage_what_they_stand_for(logic: str) -> None:
+    """A box of the settings editor stages the value that its text stands for.
 
-    A setting without a default (the schema marks it nullable) has no meaningful
-    empty value: an empty Redis host or certificate path makes the server reject the
-    whole configuration, and an empty string in an integer field is not an integer.
-    The editor therefore sends null, which the API turns into removing the key. A
-    string setting that has a default keeps the empty string, because there the
-    empty value can mean "off" (an empty DHCP local domain turns the option off).
-    This runs the shipped handlers and checks what they stage.
+    A setting without a default (the schema marks it nullable) has no meaningful empty
+    value: an empty Redis host or certificate path makes the server reject the whole
+    configuration. The editor stages null for it, which the API turns into removing the
+    key. A string setting that has a default keeps the empty string, because there it can
+    mean "off" (an empty DHCP local domain turns the option off). Numbers are staged as
+    numbers, in lists too: a port list saved as ["443"] is rejected. List titles go with
+    the list URLs by position, so a blank line between them counts.
     """
-    got = run_logic(
-        logic,
-        """
-  const staged = [];
-  const settings = new SettingsView({ config: { stageConfig(obj) { staged.push(obj); } } });
-  const input = (value) => ({ target: { value } });
-  settings.schemaSetStr({ key: 'host', nullable: true })(input(''));
-  settings.schemaSetStr({ key: 'host', nullable: true })(input('redis.lan'));
-  settings.schemaSetStr({ key: 'domain', nullable: false })(input(''));
-  settings.schemaSetNum('port')(input(''));
-  settings.schemaSetNum('port')(input('6380'));
-  return staged;
-""",
-    )
-
-    want = [
-        {"host": None},
-        {"host": "redis.lan"},
-        {"domain": ""},
-        {"port": None},
-        {"port": "6380"},
+    field = {"group": "general", "units": [], "unit": "", "items": "", "nullable": False}
+    schema = [
+        {**field, "key": "host", "kind": "string", "nullable": True},
+        {**field, "key": "domain", "kind": "string"},
+        {**field, "key": "port", "kind": "int"},
+        {**field, "key": "period", "kind": "int", "units": [["s", 1], ["m", 60], ["h", 3600]]},
+        {**field, "key": "ports", "kind": "array", "items": "int"},
+        {**field, "key": "rules", "kind": "array"},
+        {**field, "key": "blocklist_titles", "kind": "array"},
     ]
-    if got != want:
-        fail(
-            "clearing a settings field stages the wrong value: got "
-            + json.dumps(got)
-            + ", want "
-            + json.dumps(want)
-            + ". A cleared nullable string or integer must stage null so the key is"
-            " removed; an empty string there makes the server reject the whole"
-            " configuration."
-        )
-
-
-def check_integer_arrays_are_sent_as_numbers(logic: str) -> None:
-    """Lines of an array the schema marks `items: "int"` must be staged as numbers.
-
-    The editor reads every array as lines of text. A port list staged as strings is
-    saved as ["443"], which the server rejects as not an integer.
-    """
-    if ".schemaCommitArr(fd.key,ints)" not in logic or "fd.items==='int'" not in logic:
-        fail("the settings editor no longer passes the schema's items to the array handlers")
-
-    calls = [
-        ("schemaCommitArr", "ports", True, "443\n 5443 \n"),
-        ("schemaCommitArr", "rules", False, "443\n"),
-        ("schemaSetArr", "ports", True, "443\n"),
-        ("schemaCommitArr", "ports", True, "443\nabc"),
+    saved = {"host": "a.lan", "domain": "lan", "port": 6379, "period": 7200, "ports": [], "rules": []}
+    not_integer = "정수를 입력하세요"
+    cases = [
+        ("host", "", {"host": None}, ""),
+        ("host", "redis.lan", {"host": "redis.lan"}, ""),
+        ("host", "a.lan", {}, ""),
+        ("domain", "", {"domain": ""}, ""),
+        ("port", "", {"port": None}, ""),
+        ("port", "6380", {"port": 6380}, ""),
+        ("port", "6379", {}, ""),
+        ("port", "63x", {}, not_integer),
+        ("period", "3", {"period": 10800}, ""),
+        ("ports", "443\n 5443 \n", {"ports": [443, 5443]}, ""),
+        ("ports", "443\nabc", {}, not_integer),
+        ("rules", "443\n\na\n", {"rules": ["443", "a"]}, ""),
+        ("blocklist_titles", "A\n\nC\n", {"blocklist_titles": ["A", "", "C"]}, ""),
     ]
     got = run_logic(
         logic,
         f"""
-  const staged = [];
-  const config = new Config({{ toasts: {{ show(text) {{ staged.push({{ toast: text }}); }} }} }});
-  config.stageConfig = (obj) => staged.push(obj);
-  for (const [handler, key, ints, value] of {json.dumps(calls)}) config[handler](key, ints)({{ target: {{ value }} }});
-  return staged;
+  const app = {{
+    state: {{
+      schema: {json.dumps(schema)}, schemaHot: [], schemaConditional: [], lang: 'ko', configStatus: {{}},
+      cfgSaved: {json.dumps(saved)}, configDraft: {{}}, typing: {{}}, unitPick: {{}},
+    }},
+    setState(patch) {{ Object.assign(this.state, typeof patch === 'function' ? patch(this.state) : patch); }},
+    language: {{ t: (text) => text, tr: (text) => text }},
+    overlays: {{ picker: () => ({{}}) }},
+    toasts: {{ show(text) {{ app.said = text; }} }},
+  }};
+  app.config = new Config(app);
+  const settings = new SettingsView(app);
+  return {json.dumps([[key, text] for key, text, _, _ in cases])}.map(([key, value]) => {{
+    app.said = '';
+    Object.assign(app.state, {{ configDraft: {{}}, typing: {{}} }});
+    const row = settings.settingRow(app.config.field(key));
+    row.onInput({{ target: {{ value }} }});
+    if (row.onBlur) row.onBlur({{ target: {{ value }} }});
+    return [app.state.configDraft, app.said];
+  }});
 """,
     )
 
-    want = [
-        {"ports": [443, 5443]},
-        {"rules": ["443"]},
-        {"ports": [443, ""]},
-        {"toast": "정수를 입력하세요"},
+    wrong = [
+        f"{key} = {text!r} staged {staged} and said {said!r}, want {want} and {notice!r}"
+        for (key, text, want, notice), [staged, said] in zip(cases, got)
+        if (staged, said) != (want, notice)
     ]
+    if wrong:
+        fail("settings boxes stage the wrong values:\n  " + "\n  ".join(wrong))
+
+
+def check_an_apply_keeps_later_edits(logic: str) -> None:
+    """Applying drops the staged values that were sent and keeps what was staged meanwhile."""
+    got = run_logic(
+        logic,
+        """
+  const server = { saved: { port: 1, host: 'a', size: 5 } };
+  const app = {
+    state: { schema: [], schemaHot: [], schemaConditional: [], lang: 'ko', typing: {}, unitPick: {}, configStatus: {},
+      cfgSaved: { ...server.saved }, cfgApplied: {}, configDraft: { port: 2, host: 'b' } },
+    setState(patch) { Object.assign(this.state, typeof patch === 'function' ? patch(this.state) : patch); },
+    language: { t: (text) => text, tr: (text) => text },
+    toasts: { show() {} },
+    api: {
+      apiGet: (path) => Promise.resolve({ ok: true, body: path.endsWith('status') ? {} : { ...server.saved } }),
+      apiSend(path, method, body) {
+        if (path === '/v1/config/set') { app.config.stageConfig({ port: 3, size: 6 }); Object.assign(server.saved, body); }
+        return Promise.resolve({ ok: true, body: {} });
+      },
+      errorText: () => '', writeGuard: () => () => true, serialWrite: (_, send) => send(), watchFilterApply() {},
+    },
+    openView: () => ({ configRead() {} }),
+    parts: [],
+  };
+  app.config = new Config(app);
+  await app.config.applyConfigDraft();
+  return [app.state.configDraft, app.state.cfgSaved];
+""",
+    )
+    want = [{"port": 3, "size": 6}, {"port": 2, "host": "b", "size": 5}]
     if got != want:
-        fail(
-            "array settings stage the wrong values: got "
-            + json.dumps(got, ensure_ascii=False)
-            + ", want "
-            + json.dumps(want, ensure_ascii=False)
-            + ". Integer arrays must stage numbers and refuse lines that are not integers;"
-            " other arrays keep their lines as strings."
-        )
+        fail("applying settings lost or kept the wrong staged values: got " + json.dumps(got) + ", want " + json.dumps(want))
 
 
 def check_cluster_proposals_follow_the_schema(logic: str) -> None:
@@ -426,6 +444,7 @@ def check_cluster_proposals_follow_the_schema(logic: str) -> None:
     language: {{ t: (text) => text, tr: (text) => text }},
     toasts: {{ show(text, error) {{ if (error) sent.push({{ toast: text }}); }} }},
   }};
+  app.config = new Config(app);
   const cluster = new ClusterView(app);
   for (const [cpKey, cpVal] of {json.dumps(calls)}) {{ app.state.forms = {{ cpKey, cpVal }}; cluster.clusterPropose(); }}
   await new Promise((done) => setTimeout(done, 0));
@@ -475,7 +494,7 @@ def check_restart_verdict_is_confirmed(logic: str) -> None:
     const record = { asked: 0, calls: [] };
     const answer = (otherwise) => (path) => { record.calls.push(path); return Promise.resolve(server[path] || { ok: true, body: otherwise }); };
     const app = {
-      state: { forms: { config: 'min_ttl = 120' }, schemaHot: ['min_ttl'], schemaConditional: [], configDraft: {}, configDraftDirty: {}, ...state },
+      state: { forms: { config: 'min_ttl = 120' }, schema: [], schemaHot: ['min_ttl'], schemaConditional: [], configDraft: {}, ...state },
       setState(update) { Object.assign(this.state, typeof update === 'function' ? update(this.state) : update); },
       language: { t: (text) => text, tr: (text) => text },
       toasts: { show() {} },
@@ -950,12 +969,11 @@ def main() -> None:
         "pendingLabel:this.t('파일에서 변경됨')",
         "this.resyncRecent()",
         "_upstreamProbeRun",
-        "unit:this.unitLabel(fd.unit||'')",
+        "this.unitLabel(fd.unit)",
         "proto:(l.proto==='Do53'?'DNS':l.proto)",
         "roleLabel:this.t(",
         "{{ z.serial }}",
         "fd.write_only===true",
-        "configDraftDirty",
         "el.inert=away",
         "ask(message,detail)",
         "history.pushState({view:v}",
@@ -1027,8 +1045,8 @@ def main() -> None:
     check_chart_curve_stays_in_band(logic)
     check_chart_axis_labels_are_evenly_spaced(logic)
     check_live_chart_buckets_are_time_anchored(logic)
-    check_cleared_fields_remove_their_key(logic)
-    check_integer_arrays_are_sent_as_numbers(logic)
+    check_setting_boxes_stage_what_they_stand_for(logic)
+    check_an_apply_keeps_later_edits(logic)
     check_cluster_proposals_follow_the_schema(logic)
     check_restart_verdict_is_confirmed(logic)
     check_writes_show_first_and_undo_on_failure(logic)

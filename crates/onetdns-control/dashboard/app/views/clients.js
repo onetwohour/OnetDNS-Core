@@ -10,7 +10,6 @@ class ClientsView extends View {
   help(){ return this.t('클라이언트별 설정'); }
   initial(){ return {clients:[],access:null,clientToken:null,forms:{clName:'',clId:''}}; }
   load(){ return [this.loadClients(),this.loadAccess()]; }
-  opened(){ this.loadAccess(); }
   async loadClients(){
     const fresh=this.app.api.writeGuard('clients');const r=await this.apiGet('/v1/clients');if(!(r.ok&&Array.isArray(r.body))||!fresh())return false;
     this.setState({clients:r.body.map((c,i)=>{const listed=c.client_ids||[];return {id:i+1,name:c.name,nets:c.nets||[],clientIds:listed,ids:[...(c.nets||[]),...listed.filter(id=>!TOKEN_ID.test(id)),...(c.mac||[])],tokens:listed.filter(id=>TOKEN_ID.test(id)),candidates:(Array.isArray(c.mac_candidates)?c.mac_candidates:[]).map(x=>({mac:String(x.mac||''),newMac:String(x.new_mac||''),hostname:String(x.hostname||''),leftAt:Number(x.left_at)||0})),tags:c.tags||[],blockCount:Number(c.block_rules)||0,block:[],disable:!!c.disable_filtering};})});return true;
