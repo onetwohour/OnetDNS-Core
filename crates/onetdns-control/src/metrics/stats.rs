@@ -1,8 +1,9 @@
 //! The read handle: recent queries, search, top lists, subscriptions, and where the log is saved.
 
 use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Condvar, Mutex, RwLock};
+use std::sync::{mpsc, Arc, Condvar, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 
 use onetdns_core::MutexExt;
@@ -10,8 +11,9 @@ use onetdns_core::MutexExt;
 use super::anonymize::AnonymizeState;
 use super::collector::CollectorEvent;
 use super::event::QueryEvent;
-use super::recorder::RecorderOpts;
-use super::save::PersistOpts;
+use super::recorder::{RecorderOpts, COLLECTOR_GONE};
+use super::retention_cutoff_us;
+use super::save::{flush_stats, PersistOpts, PersistWarnings};
 use super::store::{continues, initial_log, open_store, warn_store_unusable, StoreOpts};
 use super::subscription::{CopiedRecords, QuerySubscription};
 use super::top::{TopCounters, TopLists};
@@ -38,6 +40,9 @@ pub struct Stats {
     pub(super) anonymize: Arc<AnonymizeState>,
 
     persist: Arc<RwLock<PersistOpts>>,
+    /// A stats file that was there but could not be read to add what it saved. It is not written
+    /// until a save reads it.
+    pub(super) unread: Arc<Mutex<Option<PathBuf>>>,
     /// Told when `persist` changes, as it schedules the saves.
     collector: mpsc::SyncSender<CollectorEvent>,
 
@@ -59,8 +64,11 @@ impl Stats {
         metrics.set_history_retention(opts.stats_retention_secs);
         let retention_ms = Arc::new(AtomicU64::new(retention_secs.saturating_mul(1000)));
         let mut top = TopCounters::default();
+        let unread = Mutex::new(None);
         if let Some(path) = &persist.stats_file {
-            crate::persist::load_stats(path, &metrics, &mut top);
+            if let Err(error) = crate::persist::load_stats(path, &metrics, &mut top) {
+                mark_unread(&unread, path, &error);
+            }
         }
         let (recent, store) = match &persist.querylog_store {
             Some(opts) => match open_store(opts, &retention_ms) {
@@ -98,6 +106,7 @@ impl Stats {
             retention_ms,
             anonymize: Arc::new(AnonymizeState::new(opts.anonymize)),
             persist: Arc::new(RwLock::new(persist)),
+            unread: Arc::new(unread),
             collector,
             disk: Arc::new(Mutex::new(disk)),
         }
@@ -105,9 +114,11 @@ impl Stats {
 
     /// Newest first.
     pub fn recent(&self, limit: usize) -> Vec<QueryEvent> {
+        let cutoff = self.cutoff_us();
         let copied = {
             let recent = self.recent.lock_recover();
-            CopiedRecords::of(recent.iter_from(recent.len().saturating_sub(limit)))
+            let newest = recent.iter_from(recent.len().saturating_sub(limit));
+            CopiedRecords::of(newest.filter(|(_, record)| record.ts_us() >= cutoff))
         };
         let mut events: Vec<QueryEvent> = copied.events().collect();
         events.reverse();
@@ -148,6 +159,7 @@ impl Stats {
     fn search_recent(&self, query: &LogQuery, limit: usize, hits: &mut Hits) -> Scan {
         let before = query.before.unwrap_or(u64::MAX);
         let limit = limit.max(1);
+        let cutoff = self.cutoff_us();
         let mut kept: VecDeque<(u64, Vec<u8>)> = VecDeque::new();
         let mut older = false;
         let mut text = Vec::new();
@@ -157,7 +169,7 @@ impl Stats {
                 if id >= before {
                     break;
                 }
-                if !query.matches(&record, &mut text) {
+                if record.ts_us() < cutoff || !query.matches(&record, &mut text) {
                     continue;
                 }
                 let mut bytes = Vec::new();
@@ -197,20 +209,19 @@ impl Stats {
     }
 
     /// Deletes every logged query, in memory and on disk, and gives the ID they were all numbered
-    /// below. If deleting on disk fails, memory is kept too; clearing only one would bring back
-    /// records thought deleted at restart.
+    /// below.
     pub fn clear_queries(&self) -> std::io::Result<u64> {
-        let before = self.recent.lock_recover().next_id();
-        let disk = self.disk.lock_recover().clone();
-        if let Some(disk) = disk {
-            disk.clear()?;
-        }
-        self.recent.lock_recover().clear();
-        Ok(before)
+        let gone = || std::io::Error::other(COLLECTOR_GONE);
+        let (reply, done) = mpsc::sync_channel(1);
+        self.collector
+            .send(CollectorEvent::Clear(reply))
+            .map_err(|_| gone())?;
+        done.recv().map_err(|_| gone())?
     }
 
+    /// Syncs the query log and writes the stats file, holding the settings as `save_named` does.
     pub fn flush_persisted(&self) -> std::io::Result<()> {
-        let persist = self.persist_opts();
+        let persist = self.persist.read().unwrap_or_else(PoisonError::into_inner);
         let disk = self.disk.lock_recover().clone();
         match (disk, &persist.querylog_store) {
             (Some(disk), _) => disk.sync()?,
@@ -223,10 +234,31 @@ impl Stats {
             (None, _) => {}
         }
         if let Some(path) = persist.stats_file.as_deref() {
-            let top = self.top.lock_recover();
-            crate::persist::save_stats(path, &self.metrics, &top)?;
+            self.save_file(path)?;
         }
         Ok(())
+    }
+
+    /// Writes the stats file at `path`. One that could not be read to add what it saved is read
+    /// and added first; while it still cannot be, it is left as it is.
+    pub(super) fn save_file(&self, path: &Path) -> std::io::Result<()> {
+        let mut unread = self.unread.lock_recover();
+        if unread.as_deref() == Some(path) {
+            crate::persist::load_stats(path, &self.metrics, &mut self.top.lock_recover())?;
+            *unread = None;
+        }
+        drop(unread);
+        crate::persist::save_stats(path, &self.metrics, &self.top.lock_recover())
+    }
+
+    /// Writes the stats file the settings name, if any. The settings stay as they are until it is
+    /// written, so no save lands after a change that gives the file up, as to a successor.
+    pub(super) fn save_named(&self, warnings: &mut PersistWarnings) -> std::io::Result<()> {
+        let persist = self.persist.read().unwrap_or_else(PoisonError::into_inner);
+        let Some(path) = persist.stats_file.as_deref() else {
+            return Ok(());
+        };
+        flush_stats(self, path, warnings)
     }
 
     /// Saves the last state before persistence is turned off.
@@ -248,8 +280,7 @@ impl Stats {
         let stats_path_changed = current.stats_file != persist.stats_file;
         if stats_path_changed {
             if let Some(path) = current.stats_file.as_deref() {
-                let top = self.top.lock_recover();
-                if let Err(error) = crate::persist::save_stats(path, &self.metrics, &top) {
+                if let Err(error) = self.save_file(path) {
                     self.metrics
                         .persist_failures
                         .fetch_add(1, Ordering::Relaxed);
@@ -262,8 +293,13 @@ impl Stats {
                 }
             }
             if let Some(path) = persist.stats_file.as_deref() {
-                let top = self.top.lock_recover();
-                crate::persist::save_stats(path, &self.metrics, &top)?;
+                // One that cannot be read yet is left to the saves to come; it does not make the
+                // settings unusable.
+                if let Err(error) = self.save_file(path) {
+                    if self.unread.lock_recover().as_deref() != Some(path) {
+                        return Err(error);
+                    }
+                }
             }
         }
         *current_guard = persist;
@@ -371,12 +407,28 @@ impl Stats {
     /// that is already gone, it says so; skipping silently, the subscriber would not know anything
     /// was lost.
     pub fn subscribe_after(&self, last_id: Option<u64>) -> QuerySubscription {
-        QuerySubscription::after(&self.recent, &self.arrived, &self.metrics, last_id)
+        QuerySubscription::after(self, last_id)
+    }
+
+    /// Logged queries older than this have expired; 0 while they are kept however old.
+    pub(super) fn cutoff_us(&self) -> u64 {
+        retention_cutoff_us(self.retention_ms.load(Ordering::Acquire))
     }
 
     pub fn top(&self, n: usize) -> TopLists {
         self.top.lock_recover().lists(n)
     }
+}
+
+/// Notes in `unread` that the stats file at `path` could not be read, so that saves leave it.
+pub(super) fn mark_unread(unread: &Mutex<Option<PathBuf>>, path: &Path, error: &std::io::Error) {
+    onetdns_core::warn!(
+        event = "stats.restore_read_failed",
+        path = %path.display(),
+        %error,
+        "Could not read the existing statistics file; it is not saved over until it can be read"
+    );
+    *unread.lock_recover() = Some(path.to_path_buf());
 }
 
 #[cfg(test)]

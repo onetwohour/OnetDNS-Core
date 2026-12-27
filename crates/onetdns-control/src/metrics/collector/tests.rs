@@ -3,11 +3,13 @@ use onetdns_core::test_scratch::ScratchDir;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::atomic::AtomicU64;
 
-use onetdns_core::{unix_now, Transport};
+use onetdns_core::{unix_now, unix_now_us, Transport};
 use onetdns_proto::{Name, RecordType};
 
 use crate::metrics::testing::{ask, logged_names, replayed, stored, with_store};
-use crate::metrics::{channel, Action, GraphRange, QueryName, Recorder, RecorderOpts};
+use crate::metrics::{
+    channel, Action, GraphRange, PersistOpts, QueryEvent, QueryName, Recorder, RecorderOpts,
+};
 use crate::querylog::record::{self, Entry, EventDiag, Rcode};
 
 fn history_queries(recorder: &Recorder) -> u64 {
@@ -507,4 +509,134 @@ fn non_log_events_do_not_gap_log_ids() {
         "연속 ID이므로 replay_gap이 없어야"
     );
     assert_eq!(replayed(&mut subscription).len(), 1);
+}
+
+#[test]
+/// The collector takes the shards before deleting, so a query logged before the deletion goes too
+/// and memory and the store keep the same records.
+fn clearing_takes_what_the_shards_still_hold() {
+    let dir = ScratchDir::new();
+    let (events, requests) = mpsc::sync_channel(1);
+    let stats = Stats::open(with_store(&dir), 8, 0, &RecorderOpts::default(), events);
+    let mut collector = Collector::new(stats.clone(), Arc::new(AtomicUsize::new(8)));
+    log(&stats, "collected.example", unix_now_us());
+    assert!(collector.drain());
+    log(&stats, "waiting.example", unix_now_us());
+
+    let before = std::thread::scope(|scope| {
+        let clearing = scope.spawn(|| stats.clear_queries());
+        let request = requests
+            .recv_timeout(Duration::from_secs(10))
+            .expect("삭제 요청이 수집기로 가지 않았습니다");
+        assert!(matches!(request, CollectorEvent::Clear(_)));
+        let _ = collector.answer(request);
+        clearing.join().unwrap().unwrap()
+    });
+    collector.drain();
+    assert_eq!(before, 3, "두 기록 다음 번호를 돌려줘야 합니다");
+    assert!(
+        stats.recent(8).is_empty(),
+        "샤드에 남아 있던 기록이 삭제 뒤 메모리에 다시 나타났습니다"
+    );
+    assert!(
+        stored(&stats).is_empty(),
+        "샤드에 남아 있던 기록이 삭제 뒤 저장소에 다시 나타났습니다"
+    );
+}
+
+#[test]
+/// Records are numbered in the order the collector takes them, not by their time, so an older one
+/// can stay behind a newer one past its retention. Every read skips it.
+fn reads_skip_logged_queries_past_the_retention() {
+    let (events, _requests) = mpsc::sync_channel(1);
+    let stats = Stats::open(
+        PersistOpts::default(),
+        8,
+        60,
+        &RecorderOpts::default(),
+        events,
+    );
+    let mut collector = Collector::new(stats.clone(), Arc::new(AtomicUsize::new(8)));
+    let now = unix_now_us();
+    log(&stats, "fresh.example", now);
+    log(&stats, "stale.example", now - 120_000_000);
+    assert!(collector.drain());
+    assert_eq!(
+        logged_names(&stats).len(),
+        2,
+        "앞의 기록이 만료되지 않았으니 둘 다 남습니다"
+    );
+
+    let names = |events: Vec<QueryEvent>| -> Vec<String> {
+        let names = events.into_iter().filter_map(|event| event.name);
+        names.map(|name| name.to_string()).collect()
+    };
+    let fresh = ["fresh.example.".to_string()];
+    assert_eq!(
+        names(stats.recent(8)),
+        fresh,
+        "최근 로그가 만료된 기록을 보여 줍니다"
+    );
+    let mut subscription = stats.subscribe_after(None);
+    let replay = names(replayed(&mut subscription));
+    assert_eq!(replay, fresh, "실시간 로그가 만료된 기록을 다시 보냅니다");
+    let found = stats.search_json(&crate::querylog::LogQuery::default(), 8);
+    assert!(
+        found.contains("fresh.example") && !found.contains("stale.example"),
+        "검색이 만료된 기록을 보여 줍니다: {found}"
+    );
+}
+
+#[test]
+/// With no queries coming, the collector still wakes when the first logged one expires.
+fn an_idle_collector_drops_logged_queries_as_they_expire() {
+    let (events, _requests) = mpsc::sync_channel(1);
+    let stats = Stats::open(
+        PersistOpts::default(),
+        8,
+        1,
+        &RecorderOpts::default(),
+        events,
+    );
+    let mut collector = Collector::new(stats.clone(), Arc::new(AtomicUsize::new(8)));
+    assert_eq!(
+        collector.wait(false),
+        None,
+        "기록이 없는데 깨어날 때를 정했습니다"
+    );
+    log(&stats, "aging.example", unix_now_us() - 700_000);
+    assert!(collector.drain());
+
+    let due = collector
+        .wait(false)
+        .expect("만료될 기록이 있는데 깨어날 때를 정하지 않았습니다");
+    assert!(due <= Duration::from_millis(300), "{due:?}");
+    std::thread::sleep(due + Duration::from_millis(2));
+    collector.expire();
+    assert!(
+        logged_names(&stats).is_empty(),
+        "만료된 기록이 메모리에 남았습니다"
+    );
+    assert_eq!(collector.wait(false), None);
+}
+
+/// Puts a query for `name` logged at `ts_us` in a shard, where the collector takes it from.
+fn log(stats: &Stats, name: &str, ts_us: u64) {
+    let name = Name::from_str(name).unwrap();
+    let mut encoded = Vec::new();
+    let entry = Entry {
+        ts_us,
+        latency_us: 1,
+        transport: Transport::Do53Udp,
+        action: Action::Resolved,
+        client: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
+        qname: Some(name.as_uncompressed_wire()),
+        qtype: Some(RecordType::A),
+        stat: true,
+        diag: &EventDiag::default(),
+    };
+    record::encode(&mut encoded, &entry);
+    let shard = stats.metrics.shard();
+    let pushed = shard.push(&encoded, Transport::Do53Udp, Action::Resolved, true, true);
+    pushed.expect("샤드에 기록이 들어가야 합니다");
 }

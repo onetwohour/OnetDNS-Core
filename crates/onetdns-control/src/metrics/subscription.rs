@@ -1,14 +1,15 @@
 //! Live delivery: replaying the query log from where a client left off, then following it.
 
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use onetdns_core::MutexExt;
 
 use super::event::QueryEvent;
-use super::records;
+use super::stats::Stats;
 use super::totals::Metrics;
+use super::{records, retention_cutoff_us};
 use crate::querylog::recent::RecentLog;
 use crate::querylog::record::RecordView;
 
@@ -21,6 +22,7 @@ pub struct QuerySubscription {
     recent: Arc<Mutex<RecentLog>>,
     arrived: Arc<Condvar>,
     metrics: Arc<Metrics>,
+    retention_ms: Arc<AtomicU64>,
     /// ID of the next record to read.
     next_id: u64,
     /// Records numbered below this were recorded before subscribing.
@@ -32,13 +34,8 @@ pub struct QuerySubscription {
 }
 
 impl QuerySubscription {
-    pub(super) fn after(
-        recent: &Arc<Mutex<RecentLog>>,
-        arrived: &Arc<Condvar>,
-        metrics: &Arc<Metrics>,
-        last_id: Option<u64>,
-    ) -> Self {
-        let ring = recent.lock_recover();
+    pub(super) fn after(stats: &Stats, last_id: Option<u64>) -> Self {
+        let ring = stats.recent.lock_recover();
         let live_from = ring.next_id();
         let (start, replay_gap) = match last_id.filter(|id| *id > 0) {
             None => (ring.first_id().unwrap_or(live_from), false),
@@ -51,9 +48,10 @@ impl QuerySubscription {
         let next_id = start.max(ring.evicted_below());
         drop(ring);
         QuerySubscription {
-            recent: recent.clone(),
-            arrived: arrived.clone(),
-            metrics: metrics.clone(),
+            recent: stats.recent.clone(),
+            arrived: stats.arrived.clone(),
+            metrics: stats.metrics.clone(),
+            retention_ms: stats.retention_ms.clone(),
             next_id,
             live_from,
             replay_gap,
@@ -78,6 +76,7 @@ impl QuerySubscription {
             return None;
         }
         let deadline = Instant::now() + timeout;
+        let cutoff = retention_cutoff_us(self.retention_ms.load(Ordering::Acquire));
         let mut recent = self.recent.lock_recover();
         loop {
             if self.next_id < recent.evicted_below() {
@@ -93,10 +92,12 @@ impl QuerySubscription {
                 if (replaying && id >= self.live_from) || (full && !self.copied.ids.is_empty()) {
                     break;
                 }
-                self.copied.push(id, &record);
+                self.next_id = id.saturating_add(1);
+                if record.ts_us() >= cutoff {
+                    self.copied.push(id, &record);
+                }
             }
-            if let Some(last) = self.copied.ids.last() {
-                self.next_id = last.saturating_add(1);
+            if !self.copied.ids.is_empty() {
                 break;
             }
             if replaying {

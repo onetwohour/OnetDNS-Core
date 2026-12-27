@@ -2,6 +2,7 @@
 //! request, and completing a record with the response size.
 
 use std::net::IpAddr;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Instant;
@@ -13,7 +14,7 @@ use super::anonymize::{AnonymizePrefixes, AnonymizeState};
 use super::collector::CollectorEvent;
 use super::ignored::IgnoredNames;
 use super::save::PersistOpts;
-use super::stats::Stats;
+use super::stats::{mark_unread, Stats};
 use super::store::saved_log;
 use super::totals::Metrics;
 use super::{retention_cutoff_us, Action, RecorderRuntime};
@@ -22,6 +23,8 @@ use crate::querylog::record::{self, Entry, EventDiag, Rcode};
 
 thread_local! {
     static REQUEST_START: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+    /// Cache lookups and hits of the request this thread is timing, counted as it ends.
+    static CACHE_LOOKUPS: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
     static HOLDING_LOG: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// A shard got its first record while this thread held the wakeup back.
     static WAKE_HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -111,9 +114,11 @@ fn current_request_latency_us() -> u64 {
 }
 
 /// Scope guard timing a request: sets the thread-local start and restores the previous value on
-/// drop, so nested requests keep the outer start.
+/// drop, so nested requests keep the outer start. Cache lookups a nested request leaves uncounted
+/// go to the outer one.
 pub struct RequestTimer {
     prev: Option<Instant>,
+    prev_lookups: (u64, u64),
 }
 
 impl RequestTimer {
@@ -124,7 +129,8 @@ impl RequestTimer {
     /// For passing the exact time the request arrived.
     pub fn start_at(start: Instant) -> Self {
         let prev = REQUEST_START.with(|c| c.replace(Some(start)));
-        RequestTimer { prev }
+        let prev_lookups = CACHE_LOOKUPS.with(|c| c.replace((0, 0)));
+        RequestTimer { prev, prev_lookups }
     }
 
     pub fn elapsed_us(&self) -> u64 {
@@ -135,6 +141,11 @@ impl RequestTimer {
 impl Drop for RequestTimer {
     fn drop(&mut self) {
         REQUEST_START.with(|c| c.set(self.prev));
+        CACHE_LOOKUPS.with(|c| {
+            let ((lookups, hits), (outer_lookups, outer_hits)) = (c.get(), self.prev_lookups);
+            let outer = (outer_lookups + lookups, outer_hits + hits);
+            c.set(if self.prev.is_some() { outer } else { (0, 0) });
+        });
     }
 }
 
@@ -225,6 +236,8 @@ pub struct Recorder {
     retention_ms: Arc<AtomicU64>,
     /// The dashboard reads from here.
     recent: Arc<Mutex<RecentLog>>,
+    /// `Stats::unread`, for a stats file `merge_saved` could not read.
+    unread: Arc<Mutex<Option<PathBuf>>>,
     /// Background threads, stopped when the last recorder drops.
     pub(super) _runtime: Arc<RecorderRuntime>,
 }
@@ -251,6 +264,7 @@ impl Recorder {
             log_cap,
             retention_ms: stats.retention_ms.clone(),
             recent: stats.recent.clone(),
+            unread: stats.unread.clone(),
             _runtime: runtime,
         }
     }
@@ -280,11 +294,16 @@ impl Recorder {
         self.ignored_active.store(ignored_active, Ordering::Release);
         self.log_cap.store(log_cap.max(1), Ordering::Release);
         let retention_ms = retention_secs.saturating_mul(1000);
-        self.retention_ms.store(retention_ms, Ordering::Release);
+        let old_retention_ms = self.retention_ms.swap(retention_ms, Ordering::AcqRel);
         self.metrics.set_history_retention(stats_retention_secs);
         self.recent
             .lock_recover()
             .trim(log_cap.max(1), retention_cutoff_us(retention_ms));
+        if old_retention_ms != retention_ms {
+            // It sleeps until the first logged query expires, which has moved. A full queue means
+            // it already has work and reads the retention on its next loop.
+            let _ = self.log_tx.try_send(CollectorEvent::Ready);
+        }
     }
 
     /// Lets callers skip building values only the query log uses; strings built while it is off are
@@ -330,13 +349,14 @@ impl Recorder {
     /// Adds the saved statistics and the newest records of the query log directory, for a
     /// predecessor that ended without handing over its state. Same precondition as `merge_state`.
     pub fn merge_saved(&self, persist: &PersistOpts) -> Result<(), String> {
-        let saved = persist
-            .stats_file
-            .as_deref()
-            .and_then(crate::persist::read_stats)
-            .unwrap_or_default();
+        let saved = persist.stats_file.as_deref().and_then(|path| {
+            crate::persist::read_stats(path).unwrap_or_else(|error| {
+                mark_unread(&self.unread, path, &error);
+                None
+            })
+        });
         self.merge(crate::persist::CarriedStats {
-            saved,
+            saved: saved.unwrap_or_default(),
             recent: self.after_saved(persist, RecentLog::default()),
             // The graph history is not saved.
             seconds: Vec::new(),
@@ -540,16 +560,21 @@ impl Recorder {
         }
     }
 
+    /// Ends the request this thread is timing: its latency and the cache lookups `record_cache`
+    /// noted count only when its queries are counted.
     pub fn record_latency_for<'n>(
         &self,
         micros: u64,
         stat_client: bool,
         name: impl Into<QueryName<'n>>,
     ) {
+        let (lookups, hits) = CACHE_LOOKUPS.with(|c| c.replace((0, 0)));
         if !stat_client || self.is_ignored(name.into()) {
             return;
         }
-        self.metrics.shard().add_latency(micros);
+        let shard = self.metrics.shard();
+        shard.add_latency(micros);
+        shard.count_cache(lookups, hits);
     }
 
     /// A missing name never matches.
@@ -560,12 +585,32 @@ impl Recorder {
                 .is_some_and(|wire| self.ignored.load().matches(wire))
     }
 
+    /// Notes a cache lookup of the request this thread is timing, which `record_latency_for` counts
+    /// with it. Outside a request, as on a thread resolving for another, it is not counted.
     pub fn record_cache(&self, hit: bool) {
-        self.metrics.shard().count_cache(hit);
+        if REQUEST_START.with(std::cell::Cell::get).is_none() {
+            return;
+        }
+        CACHE_LOOKUPS.with(|c| {
+            let (lookups, hits) = c.get();
+            c.set((lookups + 1, hits + u64::from(hit)));
+        });
+    }
+
+    /// Counts a cache lookup at once, for a request that ends on another thread or later.
+    pub fn record_cache_for<'n>(
+        &self,
+        hit: bool,
+        stat_client: bool,
+        name: impl Into<QueryName<'n>>,
+    ) {
+        if stat_client && !self.is_ignored(name.into()) {
+            self.metrics.shard().count_cache(1, u64::from(hit));
+        }
     }
 }
 
-const COLLECTOR_GONE: &str = "The statistics thread is not running";
+pub(super) const COLLECTOR_GONE: &str = "The statistics thread is not running";
 
 #[cfg(test)]
 mod tests;

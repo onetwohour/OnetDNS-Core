@@ -102,10 +102,12 @@ impl Shard {
         self.latency_count.fetch_add(1, Ordering::Relaxed);
     }
 
-    pub(super) fn count_cache(&self, hit: bool) {
-        self.cache_lookups.fetch_add(1, Ordering::Relaxed);
-        if hit {
-            self.cache_hits.fetch_add(1, Ordering::Relaxed);
+    pub(super) fn count_cache(&self, lookups: u64, hits: u64) {
+        if lookups > 0 {
+            self.cache_lookups.fetch_add(lookups, Ordering::Relaxed);
+        }
+        if hits > 0 {
+            self.cache_hits.fetch_add(hits, Ordering::Relaxed);
         }
     }
 

@@ -326,6 +326,43 @@ fn ignored_active_flag_gates_stat_counting() {
 }
 
 #[test]
+/// Cache lookups count with the request they belong to, so the hit rate covers the queries the
+/// totals count. Those of a nested request count with the outer one, and none count outside one.
+fn cache_lookups_count_with_their_request() {
+    let (rec, _stats) = channel(16, 100, 0, RecorderOpts::default(), PersistOpts::default());
+    rec.reconfigure(true, None, vec!["ignored.test".to_string()], 100, 0, 0);
+    let counted = || {
+        let snapshot = rec.metrics().snapshot();
+        (snapshot.cache_lookups, snapshot.cache_hits)
+    };
+    let ignored = Name::from_str("ignored.test").unwrap();
+    let other = Name::from_str("other.test").unwrap();
+    let request = |hit: bool, stat: bool, name: &Name| {
+        let timer = RequestTimer::start();
+        {
+            let _inner = RequestTimer::start();
+            rec.record_cache(hit);
+        }
+        rec.record_latency_for(timer.elapsed_us(), stat, name);
+    };
+
+    request(true, false, &other);
+    request(true, true, &ignored);
+    assert_eq!(counted(), (0, 0), "통계에서 뺀 질의의 캐시 조회를 셌습니다");
+    request(true, true, &other);
+    request(false, true, &other);
+    assert_eq!(counted(), (2, 1), "세는 질의의 캐시 조회를 빠뜨렸습니다");
+
+    rec.record_cache(true);
+    request(false, true, &other);
+    assert_eq!(counted(), (3, 1), "요청 밖의 캐시 조회를 셌습니다");
+    rec.record_cache_for(true, false, &other);
+    rec.record_cache_for(true, true, &ignored);
+    rec.record_cache_for(true, true, &other);
+    assert_eq!(counted(), (4, 2));
+}
+
+#[test]
 fn request_timer_measures_and_restores() {
     assert_eq!(current_request_latency_us(), 0, "타이머 없으면 0");
     {

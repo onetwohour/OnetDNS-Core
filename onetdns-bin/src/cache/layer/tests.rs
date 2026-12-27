@@ -337,10 +337,18 @@ fn a_cache_hit_is_counted_and_answers_the_request_that_hit_it() {
         onetdns_control::PersistOpts::default(),
     );
     let layer = CacheLayer::new(Arc::new(LongTtlAnswer), 128, 1, 0, 120, 0, 60)
-        .with_recorder(Some(recorder));
+        .with_recorder(Some(recorder.clone()));
+    // Lookups count as the request they belong to ends, as the handler ends it.
+    let ask = |request: &Message| {
+        let timer = onetdns_control::RequestTimer::start();
+        let answer = layer.resolve(request);
+        let name = &request.questions[0].name;
+        recorder.record_latency_for(timer.elapsed_us(), true, name);
+        answer
+    };
     let mut first = Message::query(1, Name::from_str("shape.example").unwrap(), RecordType::A);
     first.header.checking_disabled = true;
-    layer.resolve(&first).expect("첫 응답");
+    ask(&first).expect("첫 응답");
     let mut second = Message::query(
         0x2222,
         Name::from_str("ShApE.example").unwrap(),
@@ -348,7 +356,7 @@ fn a_cache_hit_is_counted_and_answers_the_request_that_hit_it() {
     );
     second.header.checking_disabled = true;
 
-    let hit = layer.resolve(&second).expect("캐시 응답");
+    let hit = ask(&second).expect("캐시 응답");
 
     let snapshot = stats.metrics.snapshot();
     assert_eq!(

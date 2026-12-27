@@ -302,9 +302,9 @@ impl Handler for NativeServer {
             }
 
             if let Some(recorder) = self.events() {
+                let timer = onetdns_control::RequestTimer::start_at(now);
                 recorder.record_cache(true);
                 onetdns_forward::note_cache_hit();
-                let timer = onetdns_control::RequestTimer::start_at(now);
                 let qname = &request.questions[0].name;
                 let mut pending = PendingResponse::open(Some(recorder));
                 self.rec_final_answer(&client, &request, qname, qtype, &resp);
@@ -351,7 +351,8 @@ impl Handler for NativeServer {
             Self::count_fast_answer(&client, &request.questions[0].name, qtype, &[]);
             st.next = st.next.wrapping_add(1);
             if let Some(recorder) = self.events() {
-                recorder.record_cache(false);
+                let (_, stat) = client.log_stat();
+                recorder.record_cache_for(false, stat, &request.questions[0].name);
             }
             st.clients.insert(
                 token,

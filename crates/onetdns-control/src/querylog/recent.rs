@@ -216,7 +216,7 @@ impl RecentLog {
         }
     }
 
-    /// Keeps at most `cap` records, none older than `cutoff_us` when it is not 0.
+    /// Keeps at most `cap` records, then expires those older than `cutoff_us`.
     pub(crate) fn trim(&mut self, cap: usize, cutoff_us: u64) {
         while self.len > cap {
             let excess = self.len - cap;
@@ -227,16 +227,20 @@ impl RecentLog {
                 self.pop_record();
             }
         }
-        if cutoff_us == 0 {
-            return;
-        }
-        while self
-            .iter()
-            .next()
-            .is_some_and(|(_, record)| record.ts_us() < cutoff_us)
-        {
+        self.expire(cutoff_us);
+    }
+
+    /// Drops the records older than `cutoff_us` from the front. Records are numbered in the order
+    /// they were collected, not their time, so older ones further on stay; readers skip them.
+    pub(crate) fn expire(&mut self, cutoff_us: u64) {
+        while self.first_ts().is_some_and(|ts| ts < cutoff_us) {
             self.pop_record();
         }
+    }
+
+    /// The time of the first record.
+    pub(crate) fn first_ts(&self) -> Option<u64> {
+        self.iter().next().map(|(_, record)| record.ts_us())
     }
 
     fn pop_chunk(&mut self) {

@@ -6,7 +6,7 @@ use onetdns_core::{json, Transport};
 use onetdns_proto::{Name, RecordType};
 
 use crate::metrics::testing::{ask, stored, with_store};
-use crate::metrics::{channel, Action, RecorderOpts};
+use crate::metrics::{channel, Action, Recorder, RecorderOpts};
 
 #[test]
 /// The store and the recent log give the same page, newest first, and the cursor goes on
@@ -360,4 +360,96 @@ fn clearing_keeps_memory_when_the_disk_cannot_be_cleared() {
     );
 
     drop((recorder, stats));
+}
+
+#[test]
+/// A stats file that is there but cannot be read is not written over: the first save that reads
+/// it adds what it saved.
+fn a_stats_file_read_late_is_added_before_it_is_written() {
+    let dir = ScratchDir::new();
+    let persist = unreadable_stats_file(&dir);
+    let (recorder, stats) = channel(8, 8, 60, RecorderOpts::default(), persist.clone());
+    ask(&recorder, "counted.example", Action::Resolved, true);
+    assert!(recorder.save_now().is_err());
+    assert_added_once_readable(&recorder, &persist);
+    drop((recorder, stats));
+}
+
+#[test]
+/// The same for a successor adding the saved statistics because none were handed over. That the
+/// file cannot be read yet does not refuse the settings.
+fn a_successor_adds_a_stats_file_read_late() {
+    let dir = ScratchDir::new();
+    let persist = unreadable_stats_file(&dir);
+    let (recorder, stats) = channel(8, 8, 60, RecorderOpts::default(), PersistOpts::default());
+    recorder.merge_saved(&persist).unwrap();
+    stats.reconfigure_persist(persist.clone()).unwrap();
+    ask(&recorder, "counted.example", Action::Resolved, true);
+    assert_added_once_readable(&recorder, &persist);
+    drop((recorder, stats));
+}
+
+#[test]
+/// A save holds the settings until it has written, so a change that gives the file up, as to a
+/// successor, waits for it.
+fn a_change_of_settings_waits_for_the_save_in_progress() {
+    let dir = ScratchDir::new();
+    let persist = PersistOpts {
+        stats_file: Some(dir.join("stats.json")),
+        flush_secs: 3_600,
+        querylog_store: None,
+    };
+    let unattended = mpsc::sync_channel(1).0;
+    let stats = Stats::open(persist, 8, 60, &RecorderOpts::default(), unattended);
+    // The save stops here, in the middle of writing.
+    let top = stats.top.lock_recover();
+    std::thread::scope(|scope| {
+        let saving = scope.spawn(|| stats.save_named(&mut PersistWarnings::default()));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while stats.persist.try_write().is_ok() {
+            assert!(Instant::now() < deadline, "저장이 시작되지 않았습니다");
+            std::thread::yield_now();
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(
+            stats.persist.try_write().is_err(),
+            "저장이 쓰는 동안 설정을 붙잡지 않아 파일을 넘기는 변경이 기다리지 않습니다"
+        );
+        let giving_up = scope.spawn(|| stats.reconfigure_persist(PersistOpts::default()));
+        drop(top);
+        saving.join().unwrap().unwrap();
+        giving_up.join().unwrap().unwrap();
+    });
+}
+
+/// A stats file in `dir` that cannot be read, as a directory is where it goes.
+fn unreadable_stats_file(dir: &ScratchDir) -> PersistOpts {
+    let path = dir.join("stats.json");
+    std::fs::create_dir(&path).unwrap();
+    PersistOpts {
+        stats_file: Some(path),
+        flush_secs: 3_600,
+        querylog_store: None,
+    }
+}
+
+/// Makes the stats file readable, holding 5 queries an earlier run saved, and checks that the
+/// next save adds them to the one `recorder` counted.
+fn assert_added_once_readable(recorder: &Recorder, persist: &PersistOpts) {
+    let path = persist.stats_file.as_deref().unwrap();
+    std::fs::remove_dir(path).unwrap();
+    let earlier = Metrics::default();
+    earlier.carry(crate::metrics::Totals {
+        total: 5,
+        ..Default::default()
+    });
+    crate::persist::save_stats(path, &earlier, &TopCounters::default()).unwrap();
+
+    recorder.save_now().unwrap();
+    assert_eq!(recorder.metrics().snapshot().total, 6);
+    let saved = std::fs::read_to_string(path).unwrap();
+    assert!(
+        saved.contains("\"total\":\"6\""),
+        "읽지 못했던 통계 파일의 누계를 덮어썼습니다: {saved}"
+    );
 }

@@ -4,14 +4,10 @@ use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
-use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use onetdns_core::MutexExt;
-
+use super::stats::Stats;
 use super::store::StoreOpts;
-use super::top::TopCounters;
-use super::totals::Metrics;
 
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct PersistOpts {
@@ -69,16 +65,18 @@ impl PersistWarnings {
 }
 
 pub(super) fn flush_stats(
+    stats: &Stats,
     path: &Path,
-    metrics: &Metrics,
-    top: &Mutex<TopCounters>,
     warnings: &mut PersistWarnings,
 ) -> std::io::Result<()> {
-    let saved = crate::persist::save_stats(path, metrics, &top.lock_recover());
+    let saved = stats.save_file(path);
     match &saved {
         Ok(()) => warnings.last = None,
         Err(error) => {
-            metrics.persist_failures.fetch_add(1, Ordering::Relaxed);
+            stats
+                .metrics
+                .persist_failures
+                .fetch_add(1, Ordering::Relaxed);
             if warnings.should_log(path, &error.to_string(), Instant::now()) {
                 onetdns_core::warn!(event = "stats.persist_flush_failed", path = %path.display(), %error, "Could not save the statistics file");
             }

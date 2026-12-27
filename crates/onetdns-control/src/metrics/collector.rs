@@ -7,10 +7,10 @@ use std::sync::{mpsc, Arc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use onetdns_core::MutexExt;
+use onetdns_core::{unix_now_us, MutexExt};
 
 use super::anonymize::AnonymizePrefixes;
-use super::save::{flush_stats, PersistOpts, PersistWarnings};
+use super::save::PersistWarnings;
 use super::stats::Stats;
 use super::top::count_record;
 use super::{records, retention_cutoff_us};
@@ -28,6 +28,9 @@ pub(super) enum CollectorEvent {
     Merge(Box<crate::persist::CarriedStats>, mpsc::SyncSender<()>),
     /// Counts everything still queued, then writes it to disk, and replies how that went.
     Save(mpsc::SyncSender<Result<(), String>>),
+    /// Counts everything still queued, then deletes every logged query and replies with the ID
+    /// they were all numbered below.
+    Clear(mpsc::SyncSender<std::io::Result<u64>>),
     /// Masks the clients already recorded, in memory and on disk.
     Anonymize(AnonymizePrefixes),
     /// Counts what the shards still hold, saves the stats file, and ends the collector.
@@ -108,21 +111,40 @@ impl Collector {
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
+            self.expire();
             self.save_if_due();
         }
         self.drain();
-        let persist = self.stats.persist_opts();
-        let _ = self.save(&persist);
+        let _ = self.save();
     }
 
     /// How long to sleep before draining again. While the shards have work, records do not wake
     /// the collector, so it looks again shortly. Idle, it sleeps until a record or a request wakes
-    /// it, or until the stats file is due.
+    /// it, or until the stats file is due or the first logged query expires.
     fn wait(&self, busy: bool) -> Option<Duration> {
         if busy {
             return Some(BUSY_DRAIN_INTERVAL);
         }
-        self.save_due()
+        self.save_due().into_iter().chain(self.expiry_due()).min()
+    }
+
+    /// Time left until the first logged query is older than the retention.
+    fn expiry_due(&self) -> Option<Duration> {
+        let retention_ms = self.stats.retention_ms.load(Ordering::Acquire);
+        if retention_ms == 0 {
+            return None;
+        }
+        let first = self.stats.recent.lock_recover().first_ts()?;
+        let expires = first.saturating_add(retention_ms.saturating_mul(1_000));
+        // Older than the cutoff, not equal to it.
+        let left = expires.saturating_add(1).saturating_sub(unix_now_us());
+        Some(Duration::from_micros(left))
+    }
+
+    /// Drops the logged queries at the front that are older than the retention.
+    fn expire(&self) {
+        let cutoff = self.stats.cutoff_us();
+        self.stats.recent.lock_recover().expire(cutoff);
     }
 
     /// A request that waits for a reply first counts what the shards hold, as records may have
@@ -148,9 +170,12 @@ impl Collector {
                 self.drain();
                 let disk = self.stats.disk.lock_recover().clone();
                 let synced = disk.map_or(Ok(()), |disk| disk.sync());
-                let persist = self.stats.persist_opts();
-                let saved = self.save(&persist);
+                let saved = self.save();
                 let _ = reply.send(synced.and(saved).map_err(|error| error.to_string()));
+            }
+            CollectorEvent::Clear(reply) => {
+                self.drain();
+                let _ = reply.send(self.clear());
             }
             CollectorEvent::Anonymize(prefixes) => {
                 self.mask(prefixes);
@@ -159,8 +184,7 @@ impl Collector {
                 }
                 self.dirty = true;
                 // Whole addresses must not stay on disk until the next period.
-                let persist = self.stats.persist_opts();
-                let _ = self.save(&persist);
+                let _ = self.save();
             }
         }
         ControlFlow::Continue(())
@@ -241,6 +265,19 @@ impl Collector {
         recent.trim(log_cap, retention_cutoff_us(retention_ms));
     }
 
+    /// Deletes every logged query, on disk first, and gives the ID they were all numbered below.
+    /// Logging is this thread's work, so nothing is logged meanwhile. If deleting on disk fails,
+    /// memory is kept too; clearing only one would bring back records thought deleted at restart.
+    fn clear(&self) -> std::io::Result<u64> {
+        let mut recent = self.stats.recent.lock_recover();
+        let disk = self.stats.disk.lock_recover().clone();
+        if let Some(disk) = disk {
+            disk.clear()?;
+        }
+        recent.clear();
+        Ok(recent.next_id())
+    }
+
     /// What a successor goes on counting from. The store takes no more records from this process,
     /// and the successor reads them there, so the query log goes along only when no store is open.
     fn export(&self, max_bytes: usize) -> Vec<u8> {
@@ -302,8 +339,7 @@ impl Collector {
     /// Saves the stats file once the period has passed since the last save, if anything changed.
     fn save_if_due(&mut self) {
         if self.save_due() == Some(Duration::ZERO) {
-            let persist = self.stats.persist_opts();
-            let _ = self.save(&persist);
+            let _ = self.save();
         }
     }
 
@@ -316,18 +352,10 @@ impl Collector {
         Some(period.saturating_sub(self.last_save.elapsed()))
     }
 
-    /// Writes the stats file, if `persist` names one. What a failed write held is written again
+    /// Writes the stats file, if the settings name one. What a failed write held is written again
     /// next period, even with nothing new.
-    fn save(&mut self, persist: &PersistOpts) -> std::io::Result<()> {
-        let Some(path) = &persist.stats_file else {
-            return Ok(());
-        };
-        let saved = flush_stats(
-            path,
-            &self.stats.metrics,
-            &self.stats.top,
-            &mut self.warnings,
-        );
+    fn save(&mut self) -> std::io::Result<()> {
+        let saved = self.stats.save_named(&mut self.warnings);
         self.last_save = Instant::now();
         self.dirty = saved.is_err();
         saved

@@ -152,29 +152,24 @@ fn write_pairs<K: std::fmt::Display>(s: &mut String, key: &str, map: &HashMap<K,
     s.push(']');
 }
 
-/// Reads saved statistics and applies them. Nothing is applied until the whole file parses.
-pub(crate) fn load_stats(path: &Path, m: &Metrics, top: &mut TopCounters) {
-    if let Some(saved) = read_stats(path) {
+/// Reads saved statistics and applies them. Nothing is applied until the whole file parses. Fails
+/// as `read_stats` does.
+pub(crate) fn load_stats(path: &Path, m: &Metrics, top: &mut TopCounters) -> std::io::Result<()> {
+    if let Some(saved) = read_stats(path)? {
         m.carry(saved.totals);
         top.add_counts(saved.domains, saved.blocked, saved.clients);
     }
+    Ok(())
 }
 
 /// The saved statistics, if the whole file parses. Top lists come back whole; adding them to the
-/// live ones trims them to the cap.
-pub(crate) fn read_stats(path: &Path) -> Option<SavedStats> {
+/// live ones trims them to the cap. Fails, without saying so, when the file is there but cannot be
+/// read, so that what it holds is not written over.
+pub(crate) fn read_stats(path: &Path) -> std::io::Result<Option<SavedStats>> {
     let file = match std::fs::File::open(path) {
         Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
-        Err(error) => {
-            onetdns_core::warn!(
-                event = "stats.restore_open_failed",
-                path = %path.display(),
-                %error,
-                "Could not open the existing statistics file; starting statistics fresh"
-            );
-            return None;
-        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
     };
     let bytes = match onetdns_core::fs::read_limited(file, MAX_STATS_LINE as u64) {
         Ok(bytes) => bytes,
@@ -185,17 +180,9 @@ pub(crate) fn read_stats(path: &Path) -> Option<SavedStats> {
                 limit = MAX_STATS_LINE,
                 "Existing statistics file exceeds the size limit; not restoring it"
             );
-            return None;
+            return Ok(None);
         }
-        Err(error) => {
-            onetdns_core::warn!(
-                event = "stats.restore_read_failed",
-                path = %path.display(),
-                %error,
-                "Could not read the existing statistics file; starting statistics fresh"
-            );
-            return None;
-        }
+        Err(error) => return Err(error),
     };
     let text = match String::from_utf8(bytes) {
         Ok(text) => text,
@@ -206,7 +193,7 @@ pub(crate) fn read_stats(path: &Path) -> Option<SavedStats> {
                 %error,
                 "Existing statistics file is not valid text; not restoring it"
             );
-            return None;
+            return Ok(None);
         }
     };
     let j = match json::parse_with_limit(&text, MAX_STATS_LINE) {
@@ -218,11 +205,11 @@ pub(crate) fn read_stats(path: &Path) -> Option<SavedStats> {
                 %error,
                 "Existing statistics file is not valid JSON; not restoring it"
             );
-            return None;
+            return Ok(None);
         }
     };
     match parse_stats(&j) {
-        Ok(restored) => Some(restored),
+        Ok(restored) => Ok(Some(restored)),
         Err(reason) => {
             onetdns_core::warn!(
                 event = "stats.restore_invalid_value",
@@ -230,7 +217,7 @@ pub(crate) fn read_stats(path: &Path) -> Option<SavedStats> {
                 reason,
                 "Existing statistics file has invalid values; skipping the whole restore"
             );
-            None
+            Ok(None)
         }
     }
 }
@@ -733,7 +720,7 @@ mod tests {
         }
         save_stats(&path, &Metrics::default(), &top).unwrap();
         let mut loaded = TopCounters::default();
-        load_stats(&path, &Metrics::default(), &mut loaded);
+        load_stats(&path, &Metrics::default(), &mut loaded).unwrap();
         assert_eq!(loaded.domains.len(), cap, "상한까지만 남아야 합니다");
         assert!(
             loaded.domains.contains_key(&name(cap + 499)),
@@ -811,7 +798,7 @@ mod tests {
 
         let m2 = Metrics::default();
         let mut top2 = TopCounters::default();
-        load_stats(&path, &m2, &mut top2);
+        load_stats(&path, &m2, &mut top2).unwrap();
         assert_eq!(m2.snapshot(), totals);
         assert_eq!(
             top2.domains
@@ -844,7 +831,7 @@ mod tests {
         assert!(std::fs::metadata(&path).unwrap().len() > 1024 * 1024);
 
         let mut loaded = TopCounters::default();
-        load_stats(&path, &Metrics::default(), &mut loaded);
+        load_stats(&path, &Metrics::default(), &mut loaded).unwrap();
         let label = "a".repeat(60);
         let key = format!("{:05}.{label}.{label}.example.", 7_999);
         assert_eq!(
@@ -882,7 +869,7 @@ mod tests {
         save_stats(&path, &Metrics::default(), &top).unwrap();
         let size = std::fs::metadata(&path).unwrap().len();
         let mut loaded = TopCounters::default();
-        load_stats(&path, &Metrics::default(), &mut loaded);
+        load_stats(&path, &Metrics::default(), &mut loaded).unwrap();
         assert!(size <= MAX_STATS_LINE as u64, "{size} > {MAX_STATS_LINE}");
         assert_eq!(loaded.domains.len(), cap);
         assert_eq!(loaded.blocked.len(), cap);
@@ -902,7 +889,7 @@ mod tests {
         save_stats(&path, &metrics, &TopCounters::default()).unwrap();
 
         let restored = Metrics::default();
-        load_stats(&path, &restored, &mut TopCounters::default());
+        load_stats(&path, &restored, &mut TopCounters::default()).unwrap();
         assert_eq!(restored.snapshot().total, expected);
     }
 
@@ -954,7 +941,7 @@ mod tests {
         let mut top = TopCounters::default();
         top.domains
             .insert(Name::from_str("kept.example.").expect("테스트용 이름"), 2);
-        load_stats(&path, &metrics, &mut top);
+        load_stats(&path, &metrics, &mut top).unwrap();
 
         assert_eq!(metrics.snapshot(), kept);
         assert_eq!(
