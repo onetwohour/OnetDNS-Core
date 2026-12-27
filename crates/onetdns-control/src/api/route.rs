@@ -14,6 +14,7 @@ use super::stats::{
     metrics_only_json, metrics_text, recent_json, stats_history_json, stats_json, top_json,
 };
 use super::{ApiResponse, AppState};
+use crate::metrics::GraphRange;
 
 /// Pending ACME HTTP-01 challenge responses by token.
 static ACME_HTTP01: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
@@ -461,11 +462,9 @@ fn monitoring_route(r: &Request) -> Option<ApiResponse> {
 
 /// `GET /v1/stats/history/{range}`, for the ranges the dashboard offers.
 fn stats_history(range: &str, st: &AppState) -> ApiResponse {
-    match range.parse::<u64>() {
-        Ok(seconds) if matches!(seconds, 60 | 300 | 3_600 | 86_400 | 604_800) => {
-            ok_json(stats_history_json(st, seconds))
-        }
-        _ => json_error("400 Bad Request", "Unsupported stats range"),
+    match range.parse().ok().and_then(GraphRange::of) {
+        Some(range) => ok_json(stats_history_json(st, range)),
+        None => json_error("400 Bad Request", "Unsupported stats range"),
     }
 }
 

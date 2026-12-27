@@ -89,7 +89,7 @@ fn records_reach_the_log_with_their_fields() {
     assert_eq!(event.list, "ads");
     let top = stats.top(4);
     assert_eq!(top.blocked, [("fields.example.".to_string(), 1)]);
-    assert_eq!(top.clients, [("192.0.2.0".to_string(), 1)]);
+    assert_eq!(top.clients, [("192.0.2.0/24".to_string(), 1)]);
 }
 
 #[test]

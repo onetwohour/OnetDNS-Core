@@ -1,25 +1,34 @@
 //! Stats, the query log and top lists as JSON, and metrics in Prometheus text format.
 
-use onetdns_core::json;
+use onetdns_core::{json, unix_now, Transport};
 
 use super::AppState;
-use crate::metrics::{MetricsSnapshot, QueryEvent};
+use crate::metrics::{GraphRange, QueryEvent, Totals};
 
 pub(super) fn event_json(e: &QueryEvent) -> String {
     e.to_json()
 }
 
-fn metrics_obj(m: &MetricsSnapshot) -> String {
-    let by_t: Vec<String> = m
-        .by_transport
-        .iter()
+fn metrics_obj(m: &Totals) -> String {
+    let by_t: Vec<String> = by_transport(m)
         .map(|(t, c)| format!("{}:{}", json::escape(t), c))
         .collect();
     format!(
-        "{{\"total\":{},\"resolved\":{},\"blocked\":{},\"rewritten\":{},\"denied\":{},\"refused\":{},\"throttled\":{},\"servfail\":{},\"by_transport\":{{{}}},\"avg_latency_ms\":{:.1},\"cache_hit_pct\":{:.1},\"dropped_log_events\":{},\"dropped_stat_events\":{},\"dropped_stream_events\":{},\"dropped_store_events\":{},\"persist_failures\":{}}}",
+        "{{\"total\":{},\"resolved\":{},\"blocked\":{},\"rewritten\":{},\"denied\":{},\"refused\":{},\"throttled\":{},\"servfail\":{},\"by_transport\":{{{}}},\"avg_latency_ms\":{},\"cache_hit_pct\":{},\"dropped_log_events\":{},\"dropped_stat_events\":{},\"dropped_stream_events\":{},\"dropped_store_events\":{},\"persist_failures\":{}}}",
         m.total, m.resolved, m.blocked, m.rewritten, m.denied, m.refused, m.throttled, m.servfail, by_t.join(","),
-        m.avg_latency_ms, m.cache_hit_pct, m.dropped_log_events, m.dropped_stat_events, m.dropped_stream_events, m.dropped_store_events, m.persist_failures
+        average(m.avg_latency_ms()), average(m.cache_hit_pct()), m.dropped_log_events, m.dropped_stat_events, m.dropped_stream_events, m.dropped_store_events, m.persist_failures
     )
+}
+
+fn by_transport(m: &Totals) -> impl Iterator<Item = (&'static str, u64)> + '_ {
+    Transport::ALL
+        .into_iter()
+        .map(|transport| (transport.name(), m.by_transport[transport.index()]))
+}
+
+/// `null` where nothing was measured.
+fn average(value: Option<f64>) -> String {
+    value.map_or_else(|| "null".to_string(), |value| format!("{value:.3}"))
 }
 
 pub(super) fn stats_json(st: &AppState) -> String {
@@ -42,23 +51,31 @@ pub(super) fn recent_json(st: &AppState) -> String {
     format!("{{\"recent\":[{}]}}", recent.join(","))
 }
 
-pub(super) fn stats_history_json(st: &AppState, range_secs: u64) -> String {
-    let (bucket_secs, points) = st.stats.metrics.history(range_secs, 59);
-    let items = points
+pub(super) fn stats_history_json(st: &AppState, range: GraphRange) -> String {
+    let now_sec = unix_now();
+    let items = st
+        .stats
+        .metrics
+        .history(range, now_sec)
         .iter()
         .map(|point| {
             format!(
-                "{{\"ts_ms\":{},\"queries\":{},\"blocked\":{},\"avg_latency_ms\":{:.3},\"cache_hit_pct\":{:.3}}}",
+                "{{\"ts_ms\":{},\"queries\":{},\"blocked\":{},\"avg_latency_ms\":{},\"cache_hit_pct\":{}}}",
                 point.ts_ms,
                 point.queries,
                 point.blocked,
-                point.avg_latency_ms,
-                point.cache_hit_pct
+                average(point.avg_latency_ms),
+                average(point.cache_hit_pct)
             )
         })
         .collect::<Vec<_>>()
         .join(",");
-    format!("{{\"range_secs\":{range_secs},\"bucket_secs\":{bucket_secs},\"points\":[{items}]}}")
+    format!(
+        "{{\"range_secs\":{},\"bucket_secs\":{},\"now_ms\":{},\"points\":[{items}]}}",
+        range.secs,
+        range.bin_secs,
+        now_sec * 1_000
+    )
 }
 
 pub(super) fn top_json(st: &AppState) -> String {
@@ -201,7 +218,7 @@ pub(super) fn metrics_text(st: &AppState) -> String {
         supervisor_restarts,
     );
     s.push_str("# TYPE onetdns_queries_by_transport counter\n");
-    for (t, c) in &m.by_transport {
+    for (t, c) in by_transport(&m) {
         s.push_str(&format!(
             "onetdns_queries_by_transport{{transport=\"{t}\"}} {c}\n"
         ));

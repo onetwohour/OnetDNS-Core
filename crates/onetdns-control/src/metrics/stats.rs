@@ -79,7 +79,6 @@ impl Stats {
             },
             None => (RecentLog::default(), None),
         };
-        metrics.reset_history_baseline();
         let mut disk = None;
         if let (Some(store), Some(opts)) = (store, &persist.querylog_store) {
             match DiskLog::start(

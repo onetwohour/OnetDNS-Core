@@ -3,7 +3,7 @@
 use std::io::{BufWriter, Read, Write};
 use std::time::{Duration, Instant};
 
-use onetdns_core::json;
+use onetdns_core::{json, unix_now};
 use sha1::{Digest, Sha1};
 
 use super::admission::{acquire_stream_slot, SharedTcp};
@@ -15,7 +15,7 @@ use super::http::write_simple;
 use super::serve::{ConnectionEnd, CONTROL_CONNECTION_STACK_BYTES, CONTROL_WRITE_TIMEOUT_SECS};
 use super::stats::{event_json, metrics_only_json, stats_history_json, top_json};
 use super::AppState;
-use crate::metrics::QuerySubscription;
+use crate::metrics::{GraphRange, QuerySubscription};
 
 const WEBSOCKET_GUID: &[u8] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 /// The longest payload a browser frame may carry. RFC 6455 holds control frames to 125 bytes, and
@@ -26,13 +26,13 @@ const BROWSER_HEADER: usize = 2 + 4;
 const CLOSE_NORMAL: u16 = 1000;
 const CLOSE_GOING_AWAY: u16 = 1001;
 const CLOSE_POLICY_VIOLATION: u16 = 1008;
-/// The dashboard draws ranges up to this from the snapshots it keeps, so only longer ones are sent.
-const LIVE_RANGE_SECS: u64 = 300;
+/// A graph with wider bins is sent this often, as its last bin fills.
+const HISTORY_SECS: u64 = 5;
 
 /// Requests the dashboard sends over the WebSocket.
 enum DashboardCommand {
-    /// Seconds of history to show.
-    History(u64),
+    /// The graph on the screen, whose history is sent until the next request.
+    History(Option<GraphRange>),
     Pong(Vec<u8>),
     Close,
 }
@@ -219,7 +219,7 @@ fn follow(
         let mut closed = false;
         while let Ok(command) = reader.commands().try_recv() {
             match command {
-                DashboardCommand::History(range) => schedule.show_history(range),
+                DashboardCommand::History(graph) => schedule.show_graph(graph),
                 DashboardCommand::Pong(payload) => ws_write_frame(out, 0xA, &payload)?,
                 DashboardCommand::Close => closed = true,
             }
@@ -247,9 +247,9 @@ struct Schedule {
     snapshot: Instant,
     top: Instant,
     jobs: Instant,
-    history: Instant,
-    /// Seconds of history the dashboard shows.
-    history_range: u64,
+    graph: Option<GraphRange>,
+    /// Which period of the wall clock the graph's history was last sent in.
+    history_period: Option<u64>,
 }
 
 impl Schedule {
@@ -259,14 +259,23 @@ impl Schedule {
             snapshot: now + Duration::from_secs(1),
             top: now + Duration::from_secs(5),
             jobs: now + Duration::from_secs(2),
-            history: now,
-            history_range: 60,
+            graph: None,
+            history_period: None,
         }
     }
 
-    fn show_history(&mut self, range: u64) {
-        self.history_range = range;
-        self.history = Instant::now();
+    /// The history goes out at once, then in every period.
+    fn show_graph(&mut self, graph: Option<GraphRange>) {
+        self.graph = graph;
+        self.history_period = None;
+    }
+
+    /// The graph whose history is due. Periods start with the bins, so that every bin goes out
+    /// once it is whole.
+    fn history_due(&mut self, now_sec: u64) -> Option<GraphRange> {
+        let graph = self.graph?;
+        let period = Some(now_sec / graph.bin_secs.min(HISTORY_SECS));
+        (std::mem::replace(&mut self.history_period, period) != period).then_some(graph)
     }
 
     fn write_due(&mut self, out: &mut impl Write, st: &AppState) -> std::io::Result<()> {
@@ -283,10 +292,9 @@ impl Schedule {
             ws_write_text(out, &dashboard_jobs_json(st))?;
             self.jobs = now + Duration::from_secs(2);
         }
-        if self.history_range > LIVE_RANGE_SECS && now >= self.history {
-            let history = stats_history_json(st, self.history_range);
+        if let Some(graph) = self.history_due(unix_now()) {
+            let history = stats_history_json(st, graph);
             ws_write_text(out, &format!("{{\"type\":\"history\",\"data\":{history}}}"))?;
-            self.history = now + Duration::from_secs(5);
         }
         Ok(())
     }
@@ -327,8 +335,8 @@ impl DashboardReader {
                 loop {
                     match frames.read(&mut read_stream) {
                         Ok((0x1, payload)) => {
-                            if let Some(range) = history_range(payload) {
-                                let _ = command_tx.try_send(DashboardCommand::History(range));
+                            if let Some(graph) = requested_graph(payload) {
+                                let _ = command_tx.try_send(DashboardCommand::History(graph));
                             }
                         }
                         Ok((0x8, _)) => {
@@ -393,18 +401,12 @@ fn dashboard_jobs_json(st: &AppState) -> String {
     )
 }
 
-/// The range a `history` request asks for, kept within what the dashboard can draw.
-fn history_range(payload: &[u8]) -> Option<u64> {
-    let value = json::parse(std::str::from_utf8(payload).ok()?).ok()?;
-    if value.get("type").and_then(|value| value.as_str()) != Some("history") {
-        return None;
-    }
-    let range = value.get("range").and_then(|value| value.as_u64());
-    Some(
-        range
-            .unwrap_or(60)
-            .clamp(60, crate::metrics::LONGEST_RANGE_SECS),
-    )
+/// The graph a `history` request asks for. One without a range the dashboard offers asks for none.
+fn requested_graph(payload: &[u8]) -> Option<Option<GraphRange>> {
+    let request = json::parse(std::str::from_utf8(payload).ok()?).ok()?;
+    let history = request.get("type")?.as_str()? == "history";
+    let range = request.get("range").and_then(|range| range.as_u64());
+    history.then(|| range.and_then(GraphRange::of))
 }
 
 /// The frames the browser sends. The bytes of a frame read so far stay here, so a read that times
@@ -788,6 +790,47 @@ mod tests {
         assert_eq!(next_text_frame(&mut client), "second");
     }
 
+    /// Sends a text frame as a browser does, masked.
+    fn send_text_frame(stream: &mut TcpStream, text: &str) {
+        let mask = [1, 2, 3, 4];
+        let mut frame = vec![0x81, 0x80 | u8::try_from(text.len()).unwrap()];
+        frame.extend_from_slice(&mask);
+        let masked = text.bytes().zip(mask.iter().cycle());
+        frame.extend(masked.map(|(byte, key)| byte ^ key));
+        stream.write_all(&frame).expect("write websocket frame");
+    }
+
+    #[test]
+    /// A wait of one bin from the last send drifts, and then skips one.
+    fn every_bin_of_the_graph_goes_out_once_it_is_whole() {
+        let mut schedule = Schedule::after_replay(Instant::now());
+        let mut due = |graph: Option<u64>, seconds: std::ops::Range<u64>| -> Vec<u64> {
+            schedule.show_graph(graph.and_then(GraphRange::of));
+            seconds
+                .flat_map(|second| [second; 10])
+                .filter(|second| schedule.history_due(*second).is_some())
+                .collect()
+        };
+        assert_eq!(due(None, 1_003..1_020), []);
+        assert_eq!(due(Some(60), 1_003..1_007), [1_003, 1_004, 1_005, 1_006]);
+        for range in [300, 604_800] {
+            assert_eq!(due(Some(range), 1_003..1_013), [1_003, 1_005, 1_010]);
+        }
+    }
+
+    #[test]
+    fn a_history_request_names_the_graph_or_none() {
+        let asked = |text: &str| requested_graph(text.as_bytes());
+        assert_eq!(
+            asked(r#"{"type":"history","range":3600}"#),
+            Some(GraphRange::of(3_600))
+        );
+        assert_eq!(asked(r#"{"type":"history"}"#), Some(None));
+        assert_eq!(asked(r#"{"type":"history","range":61}"#), Some(None));
+        assert_eq!(asked(r#"{"type":"other","range":60}"#), None);
+        assert_eq!(asked("history"), None);
+    }
+
     /// The payload of the next text frame the server sends.
     fn next_text_frame(stream: &mut TcpStream) -> String {
         loop {
@@ -852,6 +895,14 @@ mod tests {
                     && live.contains("after.example"),
                 "{live}"
             );
+            send_text_frame(&mut ws, r#"{"type":"history","range":300}"#);
+            let history = loop {
+                let text = next_text_frame(&mut ws);
+                if text.starts_with("{\"type\":\"history\"") {
+                    break text;
+                }
+            };
+            assert!(history.contains("\"range_secs\":300"), "{history}");
 
             ws.write_all(&[0x88, 0x82, 0x01, 0x02, 0x03, 0x04, 0x02, 0xEA])
                 .expect("write websocket close frame");

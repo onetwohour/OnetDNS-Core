@@ -330,13 +330,13 @@ impl Recorder {
     /// Adds the saved statistics and the newest records of the query log directory, for a
     /// predecessor that ended without handing over its state. Same precondition as `merge_state`.
     pub fn merge_saved(&self, persist: &PersistOpts) -> Result<(), String> {
-        let totals = persist
+        let saved = persist
             .stats_file
             .as_deref()
             .and_then(crate::persist::read_stats)
             .unwrap_or_default();
         self.merge(crate::persist::CarriedStats {
-            totals,
+            saved,
             recent: self.after_saved(persist, RecentLog::default()),
             // The graph history is not saved.
             seconds: Vec::new(),

@@ -199,8 +199,10 @@ pub(super) struct Traffic {
     pub(super) recent: Vec<f64>,
     pub(super) total: u64,
     pub(super) blocked: u64,
-    pub(super) cache_hit_pct: f64,
-    pub(super) latency_ms: f64,
+    /// `None` before the cache was asked.
+    pub(super) cache_hit_pct: Option<f64>,
+    /// `None` before a query was timed.
+    pub(super) latency_ms: Option<f64>,
 }
 
 /// What this process uses; `None` where the platform does not tell.
@@ -335,29 +337,21 @@ enum Gauge {
 
 /// A label row over a value row, one tile per metric.
 fn metric_rows(traffic: &Traffic, cols: usize) -> Vec<String> {
-    let rate = traffic
-        .per_second
-        .map_or("-".to_string(), |rate| format!("{rate:.1}"));
+    let measured = |value: Option<f64>, unit: &str| {
+        value.map_or("-".to_string(), |value| format!("{value:.1}{unit}"))
+    };
+    let share = |name, share: Option<f64>, color| {
+        let gauge = share.map_or(Gauge::None, |share| Gauge::Share(share, color));
+        (name, measured(share, "%"), gauge)
+    };
     let blocked =
         (traffic.total > 0).then(|| traffic.blocked as f64 * 100.0 / traffic.total as f64);
     let tiles = [
-        ("QUERIES/S", rate, Gauge::Rates),
+        ("QUERIES/S", measured(traffic.per_second, ""), Gauge::Rates),
         ("TOTAL", grouped(traffic.total), Gauge::None),
-        (
-            "BLOCKED",
-            blocked.map_or("-".to_string(), |share| format!("{share:.1}%")),
-            blocked.map_or(Gauge::None, |share| Gauge::Share(share, BAD)),
-        ),
-        (
-            "CACHE HITS",
-            format!("{:.1}%", traffic.cache_hit_pct),
-            Gauge::Share(traffic.cache_hit_pct, OK),
-        ),
-        (
-            "LATENCY",
-            format!("{:.1} ms", traffic.latency_ms),
-            Gauge::None,
-        ),
+        share("BLOCKED", blocked, BAD),
+        share("CACHE HITS", traffic.cache_hit_pct, OK),
+        ("LATENCY", measured(traffic.latency_ms, " ms"), Gauge::None),
     ];
     let tile = cols.saturating_sub(2) / tiles.len();
     if tile < MIN_TILE_WIDTH {
@@ -917,8 +911,8 @@ mod tests {
                 recent: vec![2.0, 4.0, 8.0, 12.0],
                 total: 12_345,
                 blocked: 3_086,
-                cache_hit_pct: 60.0,
-                latency_ms: 3.25,
+                cache_hit_pct: Some(60.0),
+                latency_ms: Some(3.25),
             }),
             dashboard: Some("http://127.0.0.1:8553/".to_string()),
             listeners: vec![
@@ -1062,6 +1056,23 @@ mod tests {
             text[1]
         );
         assert!(text[2].starts_with("  Dashboard"), "{}", text[2]);
+    }
+
+    #[test]
+    /// A share of 0.0% says that the cache was asked and had nothing.
+    fn figures_without_a_measurement_show_a_dash() {
+        let mut status = status();
+        status.traffic = Some(Traffic {
+            per_second: None,
+            recent: Vec::new(),
+            total: 0,
+            blocked: 0,
+            cache_hit_pct: None,
+            latency_ms: None,
+        });
+        let text = screen(&status, &log_with(1), 100, 20);
+        let shown: Vec<&str> = text[2].split_whitespace().collect();
+        assert_eq!(shown, ["-", "0", "-", "-", "-"]);
     }
 
     #[test]

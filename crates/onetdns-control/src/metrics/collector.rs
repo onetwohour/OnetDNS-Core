@@ -187,7 +187,7 @@ impl Collector {
             if !self.spare.1.is_empty() {
                 let mut top = self.stats.top.lock_recover();
                 for record in records(&self.spare.1) {
-                    count_record(&record, &mut top);
+                    count_record(&record, masked, &mut top);
                 }
             }
             self.spare.0.clear();
@@ -221,7 +221,7 @@ impl Collector {
                 keep_at = end;
             }
             if record.flags() & flag::STAT != 0 {
-                count_record(&record, &mut top);
+                count_record(&record, masked, &mut top);
             }
             end += record.bytes().len();
             taken += 1;
@@ -271,18 +271,18 @@ impl Collector {
     /// after the merge.
     fn merge(&self, carried: crate::persist::CarriedStats) {
         let crate::persist::CarriedStats {
-            mut totals,
+            saved,
             recent: theirs,
             seconds,
             minutes,
         } = carried;
         let stats = &self.stats;
-        stats.metrics.add_history(&totals, seconds, minutes);
-        stats.top.lock_recover().add_counts(
-            std::mem::take(&mut totals.domains),
-            std::mem::take(&mut totals.top_blocked),
-            std::mem::take(&mut totals.clients),
-        );
+        stats.metrics.carry(saved.totals);
+        stats.metrics.add_history(seconds, minutes);
+        stats
+            .top
+            .lock_recover()
+            .add_counts(saved.domains, saved.blocked, saved.clients);
 
         let offset = theirs.next_id() - 1;
         let mut recent = stats.recent.lock_recover();

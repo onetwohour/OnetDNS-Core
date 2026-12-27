@@ -117,6 +117,43 @@ fn mutations_are_rejected_until_service_is_ready() {
 }
 
 #[test]
+fn the_history_answers_the_ranges_the_dashboard_offers() {
+    let st = test_state("adm", "ro");
+    for (range, bucket, points) in [
+        (60, 1, 62),
+        (300, 5, 62),
+        (3_600, 60, 62),
+        (86_400, 1_800, 50),
+        (604_800, 10_800, 58),
+    ] {
+        let (status, body) = call(&st, "GET", &format!("/v1/stats/history/{range}"), "ro", "");
+        assert_eq!(status, 200, "{body}");
+        let body = json::parse(&body).unwrap();
+        let number = |key: &str| body.get(key).and_then(|value| value.as_u64()).unwrap();
+        assert_eq!(
+            (number("range_secs"), number("bucket_secs")),
+            (range, bucket)
+        );
+        let listed = body
+            .get("points")
+            .and_then(|value| value.as_array())
+            .unwrap();
+        assert_eq!(listed.len(), points);
+        let last = listed[points - 1]
+            .get("ts_ms")
+            .and_then(|ts| ts.as_u64())
+            .unwrap();
+        assert!(last < number("now_ms") && number("now_ms") <= last + bucket * 1_000);
+        // Nothing was measured, which is not the same as an average of 0.
+        assert!(matches!(
+            listed[0].get("avg_latency_ms"),
+            Some(json::Json::Null)
+        ));
+    }
+    assert_eq!(call(&st, "GET", "/v1/stats/history/61", "ro", "").0, 400);
+}
+
+#[test]
 fn removed_unversioned_api_namespace_is_not_routed() {
     let st = test_state("adm", "ro");
     for [method, path] in [

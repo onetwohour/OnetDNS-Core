@@ -1,12 +1,56 @@
 //! Top domains, blocked domains and clients, each bounded at `TOP_CAP` entries.
 
 use std::net::IpAddr;
+use std::str::FromStr;
 
+use onetdns_core::ipnet::{IpNet, ParseIpNetError};
 use onetdns_proto::Name;
 
 use super::anonymize::AnonymizePrefixes;
 use super::Action;
 use crate::querylog::record::RecordView;
+
+/// Whose queries a count is of: one address, or the network that anonymizing left of several.
+/// Prints as the address, or with the prefix length.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ClientNet(IpNet);
+
+impl ClientNet {
+    fn of(client: IpAddr, masked: Option<AnonymizePrefixes>) -> Self {
+        Self(match masked {
+            Some(prefixes) => prefixes.network(client),
+            None => IpNet::host(client),
+        })
+    }
+
+    /// A network that an earlier setting left wider stays as it is.
+    fn mask(self, prefixes: AnonymizePrefixes) -> Self {
+        let masked = prefixes.network(self.0.network());
+        if masked.prefix_len() < self.0.prefix_len() {
+            Self(masked)
+        } else {
+            self
+        }
+    }
+}
+
+impl std::fmt::Display for ClientNet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.0.is_host() {
+            self.0.network().fmt(f)
+        } else {
+            self.0.fmt(f)
+        }
+    }
+}
+
+impl FromStr for ClientNet {
+    type Err = ParseIpNetError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        text.parse().map(Self)
+    }
+}
 
 /// Min-heap for finding the smallest top-list entry quickly.
 type CounterHeap<K> = std::collections::BinaryHeap<std::cmp::Reverse<(u64, K)>>;
@@ -15,10 +59,10 @@ type CounterHeap<K> = std::collections::BinaryHeap<std::cmp::Reverse<(u64, K)>>;
 pub struct TopCounters {
     pub domains: std::collections::HashMap<Name, u64>,
     pub blocked: std::collections::HashMap<Name, u64>,
-    pub clients: std::collections::HashMap<IpAddr, u64>,
+    pub clients: std::collections::HashMap<ClientNet, u64>,
     domains_heap: CounterHeap<Name>,
     blocked_heap: CounterHeap<Name>,
-    clients_heap: CounterHeap<IpAddr>,
+    clients_heap: CounterHeap<ClientNet>,
     /// Misses of new names after the map reached `TOP_CAP`.
     domains_misses: u64,
     blocked_misses: u64,
@@ -31,7 +75,7 @@ impl TopCounters {
         &mut self,
         domains: std::collections::HashMap<Name, u64>,
         blocked: std::collections::HashMap<Name, u64>,
-        clients: std::collections::HashMap<IpAddr, u64>,
+        clients: std::collections::HashMap<ClientNet, u64>,
     ) {
         add_capped(&mut self.domains, domains);
         add_capped(&mut self.blocked, blocked);
@@ -42,10 +86,10 @@ impl TopCounters {
         self.clients_heap.clear();
     }
 
-    /// Merges the counts of clients that mask to the same address.
+    /// Merges the counts of clients that mask to the same network.
     pub(super) fn mask_clients(&mut self, prefixes: AnonymizePrefixes) {
         for (client, count) in std::mem::take(&mut self.clients) {
-            let merged = self.clients.entry(prefixes.mask(client)).or_insert(0);
+            let merged = self.clients.entry(client.mask(prefixes)).or_insert(0);
             *merged = merged.saturating_add(count);
         }
         // Rebuilt from the map on the next eviction.
@@ -119,10 +163,10 @@ impl TopKey for Name {
     }
 }
 
-impl TopKey for IpAddr {
-    type Lookup = IpAddr;
+impl TopKey for ClientNet {
+    type Lookup = ClientNet;
 
-    fn owned(client: &IpAddr) -> Option<Self> {
+    fn owned(client: &ClientNet) -> Option<Self> {
         Some(*client)
     }
 }
@@ -201,10 +245,15 @@ pub struct TopLists {
     pub clients: Vec<(String, u64)>,
 }
 
-pub(super) fn count_record(record: &RecordView<'_>, top: &mut TopCounters) {
+/// `masked` is how the record's client was masked.
+pub(super) fn count_record(
+    record: &RecordView<'_>,
+    masked: Option<AnonymizePrefixes>,
+    top: &mut TopCounters,
+) {
     let mut lower = [0u8; 255];
     process_stat_values_locked(
-        &record.client(),
+        &ClientNet::of(record.client(), masked),
         record.lower_name_wire(&mut lower),
         matches!(record.action(), Action::Blocked),
         top,
@@ -213,7 +262,7 @@ pub(super) fn count_record(record: &RecordView<'_>, top: &mut TopCounters) {
 
 /// For a batch that already holds the top-list lock. `name` is the wire form in lower case.
 fn process_stat_values_locked(
-    client: &IpAddr,
+    client: &ClientNet,
     name: Option<&[u8]>,
     blocked_action: bool,
     t: &mut TopCounters,

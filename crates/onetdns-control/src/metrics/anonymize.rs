@@ -3,6 +3,8 @@
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU32, Ordering};
 
+use onetdns_core::ipnet::IpNet;
+
 /// Leading bits kept of each client address when anonymizing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AnonymizePrefixes {
@@ -12,9 +14,14 @@ pub struct AnonymizePrefixes {
 
 impl AnonymizePrefixes {
     pub fn mask(self, ip: IpAddr) -> IpAddr {
+        self.network(ip).network()
+    }
+
+    /// What anonymizing leaves of `ip`.
+    pub(super) fn network(self, ip: IpAddr) -> IpNet {
         let ip = ip.to_canonical();
         let prefix = if ip.is_ipv4() { self.v4 } else { self.v6 };
-        onetdns_core::ipnet::mask_addr(ip, prefix)
+        IpNet::new(ip, prefix).unwrap_or(IpNet::host(ip))
     }
 }
 
@@ -103,7 +110,7 @@ mod tests {
             .map(|(_, record)| record.client().to_string())
             .collect();
         assert_eq!(clients, ["192.0.0.0", "192.0.0.0"]);
-        assert_eq!(stats.top(10).clients, [("192.0.0.0".to_string(), 3)]);
+        assert_eq!(stats.top(10).clients, [("192.0.0.0/16".to_string(), 3)]);
     }
 
     #[test]
@@ -130,7 +137,7 @@ mod tests {
         for (_, record) in stats.recent.lock_recover().iter() {
             assert_eq!(record.client().to_string(), "192.0.2.0");
         }
-        assert_eq!(stats.top(10).clients, [("192.0.2.0".to_string(), 2)]);
+        assert_eq!(stats.top(10).clients, [("192.0.2.0/24".to_string(), 2)]);
         let text = std::fs::read_to_string(persist.stats_file.as_ref().unwrap()).unwrap();
         assert!(!text.contains("192.0.2.1"), "{text}");
         assert!(text.contains("192.0.2.0"), "{text}");

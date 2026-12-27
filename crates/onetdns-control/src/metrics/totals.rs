@@ -1,5 +1,5 @@
-//! Cumulative totals: what was carried in from saved or handed-over state plus what the shards
-//! counted, and the graph history sampled from them.
+//! What was counted: the shards' counters and the few counted elsewhere, the totals carried in from
+//! saved or handed-over state, and the graph history sampled from what this process counts.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -7,59 +7,152 @@ use std::sync::Mutex;
 
 use onetdns_core::{unix_now, MutexExt, Transport};
 
-use super::history::{MetricBucket, MetricHistory, MetricPoint};
+use super::history::{GraphRange, MetricBucket, MetricHistory, MetricPoint};
 use super::shard::{Shard, Shards};
+use super::Action;
 
-#[derive(Default)]
-/// Cumulative metrics. Queries are counted in per-worker shards; the atomics hold what was carried
-/// over from saved or handed-over state.
-pub struct Metrics {
-    pub total: AtomicU64,
-    pub resolved: AtomicU64,
-    pub blocked: AtomicU64,
-    pub rewritten: AtomicU64,
-    pub denied: AtomicU64,
-    pub refused: AtomicU64,
-    pub throttled: AtomicU64,
-    pub servfail: AtomicU64,
-    pub by_transport: [AtomicU64; Transport::COUNT],
+/// Everything the statistics count.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Totals {
+    pub total: u64,
+    pub resolved: u64,
+    pub blocked: u64,
+    pub rewritten: u64,
+    pub denied: u64,
+    pub refused: u64,
+    pub throttled: u64,
+    pub servfail: u64,
+    /// By `Transport::index`.
+    pub by_transport: [u64; Transport::COUNT],
 
-    pub latency_sum_us: AtomicU64,
-    pub latency_count: AtomicU64,
-    pub cache_hits: AtomicU64,
-    pub cache_lookups: AtomicU64,
+    pub latency_sum_us: u64,
+    pub latency_count: u64,
+    pub cache_hits: u64,
+    pub cache_lookups: u64,
 
     /// Query log records dropped on a full shard; a rising value means collection cannot keep up.
-    pub dropped_log_events: AtomicU64,
+    pub dropped_log_events: u64,
     /// Stats-only records dropped on a full shard. Totals are added before the limit is checked,
     /// so they are never lost; only top-list attribution is, so a rising value means the top lists
     /// are a sample.
-    pub dropped_stat_events: AtomicU64,
+    pub dropped_stat_events: u64,
     /// Live query log subscribers closed because they fell behind.
-    pub dropped_stream_events: AtomicU64,
+    pub dropped_stream_events: u64,
     /// Query log records dropped before they could be saved to disk.
-    pub dropped_store_events: AtomicU64,
-    pub persist_failures: AtomicU64,
-    /// Written only by the sampler thread.
-    history: Mutex<MetricHistory>,
+    pub dropped_store_events: u64,
+    pub persist_failures: u64,
+}
+
+impl Totals {
+    /// Every counter, so that nothing done to all of them leaves one out.
+    pub(crate) fn counters(&mut self) -> impl Iterator<Item = &mut u64> {
+        let Totals {
+            total,
+            resolved,
+            blocked,
+            rewritten,
+            denied,
+            refused,
+            throttled,
+            servfail,
+            by_transport,
+            latency_sum_us,
+            latency_count,
+            cache_hits,
+            cache_lookups,
+            dropped_log_events,
+            dropped_stat_events,
+            dropped_stream_events,
+            dropped_store_events,
+            persist_failures,
+        } = self;
+        [
+            total,
+            resolved,
+            blocked,
+            rewritten,
+            denied,
+            refused,
+            throttled,
+            servfail,
+            latency_sum_us,
+            latency_count,
+            cache_hits,
+            cache_lookups,
+            dropped_log_events,
+            dropped_stat_events,
+            dropped_stream_events,
+            dropped_store_events,
+            persist_failures,
+        ]
+        .into_iter()
+        .chain(by_transport)
+    }
+
+    pub(crate) fn add(&mut self, mut other: Totals) {
+        for (sum, value) in self.counters().zip(other.counters()) {
+            *sum = sum.saturating_add(*value);
+        }
+    }
+
+    /// What was counted after `earlier` was read.
+    pub(super) fn since(mut self, mut earlier: Totals) -> Totals {
+        for (now, then) in self.counters().zip(earlier.counters()) {
+            *now = now.saturating_sub(*then);
+        }
+        self
+    }
+
+    /// Counts one query.
+    pub(super) fn record(&mut self, transport: Transport, action: Action) {
+        let by_action = match action {
+            Action::Resolved => &mut self.resolved,
+            Action::Blocked => &mut self.blocked,
+            Action::Rewritten => &mut self.rewritten,
+            Action::Denied => &mut self.denied,
+            Action::Refused => &mut self.refused,
+            Action::Throttled => &mut self.throttled,
+            Action::ServFail => &mut self.servfail,
+        };
+        let by_transport = &mut self.by_transport[transport.index()];
+        for counter in [&mut self.total, by_action, by_transport] {
+            *counter = counter.saturating_add(1);
+        }
+    }
+
+    /// `None` before any query was timed.
+    pub fn avg_latency_ms(&self) -> Option<f64> {
+        mean_ms(self.latency_sum_us, self.latency_count)
+    }
+
+    /// `None` before the cache was asked.
+    pub fn cache_hit_pct(&self) -> Option<f64> {
+        percent(self.cache_hits, self.cache_lookups)
+    }
+}
+
+pub(super) fn mean_ms(sum_us: u64, count: u64) -> Option<f64> {
+    (count > 0).then(|| sum_us as f64 / count as f64 / 1_000.0)
+}
+
+pub(super) fn percent(part: u64, whole: u64) -> Option<f64> {
+    (whole > 0).then(|| part as f64 * 100.0 / whole as f64)
+}
+
+/// The totals and the graph history. Queries are counted in per-worker shards.
+#[derive(Default)]
+pub struct Metrics {
+    /// Counted before this process, and kept apart from what it counts, so that adding to it shows
+    /// in no graph as a spike.
+    carried: Mutex<Totals>,
     shards: Shards,
+    pub(crate) dropped_stream_events: AtomicU64,
+    pub(crate) dropped_store_events: AtomicU64,
+    pub(crate) persist_failures: AtomicU64,
+    history: Mutex<MetricHistory>,
 }
 
 impl Metrics {
-    /// Latency sum and count, cache hits and lookups: what was carried in plus every shard.
-    fn latency_and_cache(&self) -> [u64; 4] {
-        let mut out = self.shards.latency_and_cache();
-        for (total, carried) in out.iter_mut().zip([
-            &self.latency_sum_us,
-            &self.latency_count,
-            &self.cache_hits,
-            &self.cache_lookups,
-        ]) {
-            *total = total.saturating_add(carried.load(Ordering::Relaxed));
-        }
-        out
-    }
-
     pub(super) fn shard(&self) -> &Shard {
         self.shards.current()
     }
@@ -68,101 +161,51 @@ impl Metrics {
         self.shards.iter()
     }
 
-    fn counters(&self) -> MetricBucket {
-        let (sharded, _) = self.shards.totals();
-        let [latency_sum_us, latency_count, cache_hits, cache_lookups] = self.latency_and_cache();
-        MetricBucket {
-            queries: self
-                .total
-                .load(Ordering::Relaxed)
-                .saturating_add(sharded.total),
-            blocked: self
-                .blocked
-                .load(Ordering::Relaxed)
-                .saturating_add(sharded.blocked),
-            latency_sum_us,
-            latency_count,
-            cache_hits,
-            cache_lookups,
-            ..MetricBucket::default()
-        }
+    /// What this process counted.
+    fn counted(&self) -> Totals {
+        let mut counted = self.shards.totals();
+        counted.dropped_stream_events = self.dropped_stream_events.load(Ordering::Relaxed);
+        counted.dropped_store_events = self.dropped_store_events.load(Ordering::Relaxed);
+        counted.persist_failures = self.persist_failures.load(Ordering::Relaxed);
+        counted
     }
 
-    /// Reads the totals under the history lock, so a total added while merging cannot fall between
-    /// the read and the sample and show up as a spike.
-    pub(super) fn sample_now(&self) {
-        let now_sec = unix_now();
+    /// Everything counted, what was carried in included.
+    pub fn snapshot(&self) -> Totals {
+        let mut totals = *self.carried.lock_recover();
+        totals.add(self.counted());
+        totals
+    }
+
+    /// Adds totals counted elsewhere.
+    pub(crate) fn carry(&self, totals: Totals) {
+        self.carried.lock_recover().add(totals);
+    }
+
+    /// Adds what was counted since the last sample to the history. Returns what this process
+    /// counted so far.
+    pub(super) fn sample_now(&self) -> Totals {
         let mut history = self.history.lock_recover();
-        history.sample(self.counters(), now_sec);
+        let counted = self.counted();
+        history.sample(counted, unix_now());
+        counted
     }
 
     pub(super) fn set_history_retention(&self, retention_secs: u64) {
         self.history.lock_recover().retention_secs = retention_secs;
     }
 
-    pub(super) fn reset_history_baseline(&self) {
-        let now_sec = unix_now();
-        let mut history = self.history.lock_recover();
-        history.reset_baseline(self.counters(), now_sec);
-    }
-
-    /// Adds totals counted elsewhere. The history baseline moves with them, so they do not read as
-    /// this moment's increase.
-    pub(crate) fn add_totals(&self, saved: &crate::persist::PersistedStatsSnapshot) {
-        self.add_history(saved, Vec::new(), Vec::new());
-    }
-
-    /// `add_totals`, also adding the intervals of the history they were counted in.
-    pub(super) fn add_history(
-        &self,
-        saved: &crate::persist::PersistedStatsSnapshot,
-        seconds: Vec<MetricBucket>,
-        minutes: Vec<MetricBucket>,
-    ) {
-        let mut history = self.history.lock_recover();
-        for (counter, value) in [
-            (&self.total, saved.total),
-            (&self.resolved, saved.resolved),
-            (&self.blocked, saved.blocked),
-            (&self.rewritten, saved.rewritten),
-            (&self.denied, saved.denied),
-            (&self.refused, saved.refused),
-            (&self.throttled, saved.throttled),
-            (&self.servfail, saved.servfail),
-            (&self.latency_sum_us, saved.latency_sum_us),
-            (&self.latency_count, saved.latency_count),
-            (&self.cache_hits, saved.cache_hits),
-            (&self.cache_lookups, saved.cache_lookups),
-            (&self.dropped_log_events, saved.dropped_log_events),
-            (&self.dropped_stat_events, saved.dropped_stat_events),
-            (&self.dropped_stream_events, saved.dropped_stream_events),
-            (&self.dropped_store_events, saved.dropped_store_events),
-            (&self.persist_failures, saved.persist_failures),
-        ] {
-            add_saturating(counter, value);
-        }
-        for (counter, value) in self.by_transport.iter().zip(&saved.by_transport) {
-            add_saturating(counter, *value);
-        }
-        let totals = MetricBucket {
-            queries: saved.total,
-            blocked: saved.blocked,
-            latency_sum_us: saved.latency_sum_us,
-            latency_count: saved.latency_count,
-            cache_hits: saved.cache_hits,
-            cache_lookups: saved.cache_lookups,
-            ..MetricBucket::default()
-        };
-        history.merge(totals, seconds, minutes, unix_now());
-    }
-
-    /// The bin width in seconds and the points, oldest first.
-    pub fn history(&self, range_secs: u64, point_count: usize) -> (u64, Vec<MetricPoint>) {
-        self.sample_now();
-        let now_sec = unix_now();
+    /// Adds the intervals another process counted.
+    pub(super) fn add_history(&self, seconds: Vec<MetricBucket>, minutes: Vec<MetricBucket>) {
         self.history
             .lock_recover()
-            .points(now_sec, range_secs, point_count)
+            .merge(seconds, minutes, unix_now());
+    }
+
+    /// The bins of a graph that ends at `now_sec`, oldest first.
+    pub fn history(&self, range: GraphRange, now_sec: u64) -> Vec<MetricPoint> {
+        self.sample_now();
+        self.history.lock_recover().points(range, now_sec)
     }
 
     /// Runs `f` on the intervals, per second and per minute, while no sample can be added.
@@ -174,122 +217,48 @@ impl Metrics {
         let (seconds, minutes) = history.intervals();
         f(seconds, minutes)
     }
-
-    pub fn snapshot(&self) -> MetricsSnapshot {
-        self.sample_now();
-        self.current_snapshot()
-    }
-
-    /// Reads the current totals without adding a history sample; persistence uses it too.
-    pub(crate) fn current_snapshot(&self) -> MetricsSnapshot {
-        let (sharded, [dropped_log, dropped_stat]) = self.shards.totals();
-        let by_transport = Transport::ALL
-            .iter()
-            .map(|t| {
-                (
-                    t.name(),
-                    self.by_transport[t.index()]
-                        .load(Ordering::Relaxed)
-                        .saturating_add(sharded.by_transport[t.index()]),
-                )
-            })
-            .collect();
-
-        let [latency_sum_us, latency_count, cache_hits, cache_lookups] = self.latency_and_cache();
-        let avg_latency_ms = if latency_count > 0 {
-            latency_sum_us as f64 / latency_count as f64 / 1_000.0
-        } else {
-            0.0
-        };
-        let cache_hit_pct = if cache_lookups > 0 {
-            cache_hits as f64 * 100.0 / cache_lookups as f64
-        } else {
-            0.0
-        };
-        MetricsSnapshot {
-            total: self
-                .total
-                .load(Ordering::Relaxed)
-                .saturating_add(sharded.total),
-            resolved: self
-                .resolved
-                .load(Ordering::Relaxed)
-                .saturating_add(sharded.resolved),
-            blocked: self
-                .blocked
-                .load(Ordering::Relaxed)
-                .saturating_add(sharded.blocked),
-            rewritten: self
-                .rewritten
-                .load(Ordering::Relaxed)
-                .saturating_add(sharded.rewritten),
-            denied: self
-                .denied
-                .load(Ordering::Relaxed)
-                .saturating_add(sharded.denied),
-            refused: self
-                .refused
-                .load(Ordering::Relaxed)
-                .saturating_add(sharded.refused),
-            throttled: self
-                .throttled
-                .load(Ordering::Relaxed)
-                .saturating_add(sharded.throttled),
-            servfail: self
-                .servfail
-                .load(Ordering::Relaxed)
-                .saturating_add(sharded.servfail),
-            by_transport,
-            avg_latency_ms,
-            latency_sum_us,
-            latency_count,
-            cache_hit_pct,
-            cache_hits,
-            cache_lookups,
-            dropped_log_events: self
-                .dropped_log_events
-                .load(Ordering::Relaxed)
-                .saturating_add(dropped_log),
-            dropped_stat_events: self
-                .dropped_stat_events
-                .load(Ordering::Relaxed)
-                .saturating_add(dropped_stat),
-            dropped_stream_events: self.dropped_stream_events.load(Ordering::Relaxed),
-            dropped_store_events: self.dropped_store_events.load(Ordering::Relaxed),
-            persist_failures: self.persist_failures.load(Ordering::Relaxed),
-        }
-    }
 }
 
-#[derive(Debug, Clone)]
-pub struct MetricsSnapshot {
-    pub total: u64,
-    pub resolved: u64,
-    pub blocked: u64,
-    pub rewritten: u64,
-    pub denied: u64,
-    pub refused: u64,
-    pub throttled: u64,
-    pub servfail: u64,
-    pub by_transport: Vec<(&'static str, u64)>,
-    pub avg_latency_ms: f64,
-    /// Raw sum, so collectors can compute the average themselves.
-    pub latency_sum_us: u64,
-    pub latency_count: u64,
-    pub cache_hit_pct: f64,
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    pub cache_hits: u64,
-    pub cache_lookups: u64,
-    pub dropped_log_events: u64,
-    /// Only the top lists become a sample.
-    pub dropped_stat_events: u64,
-    pub dropped_stream_events: u64,
-    pub dropped_store_events: u64,
-    pub persist_failures: u64,
-}
+    #[test]
+    /// A file or a predecessor holds days of queries; they were not counted in this minute.
+    fn carried_totals_show_in_no_graph() {
+        let metrics = Metrics::default();
+        let ask = || {
+            let shard = metrics.shard();
+            let counted = shard.push(&[], Transport::Do53Udp, Action::Resolved, false, true);
+            assert!(counted.is_ok());
+        };
+        let before = metrics.sample_now();
+        ask();
+        metrics.carry(Totals {
+            total: 1_000_000,
+            servfail: 1_000,
+            ..Totals::default()
+        });
+        ask();
+        let counted = metrics.sample_now().since(before);
 
-fn add_saturating(counter: &AtomicU64, value: u64) {
-    let _ = counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-        Some(current.saturating_add(value))
-    });
+        assert_eq!((counted.total, counted.servfail), (2, 0));
+        assert_eq!(metrics.snapshot().total, 1_000_002);
+        let graph = metrics.history(GraphRange::of(86_400).unwrap(), unix_now() + 1);
+        assert_eq!(graph.iter().map(|point| point.queries).sum::<u64>(), 2);
+    }
+
+    #[test]
+    fn an_average_needs_a_sample() {
+        let mut totals = Totals::default();
+        assert_eq!(totals.avg_latency_ms(), None);
+        assert_eq!(totals.cache_hit_pct(), None);
+        totals.latency_sum_us = 3_000;
+        totals.latency_count = 2;
+        totals.cache_lookups = 4;
+        assert_eq!(totals.avg_latency_ms(), Some(1.5));
+        assert_eq!(totals.cache_hit_pct(), Some(0.0));
+        totals.cache_hits = 1;
+        assert_eq!(totals.cache_hit_pct(), Some(25.0));
+    }
 }

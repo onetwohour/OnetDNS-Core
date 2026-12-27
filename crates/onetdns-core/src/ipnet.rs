@@ -6,7 +6,7 @@ use std::str::FromStr;
 
 /// Host bits are cleared at parse time, so Eq and Hash see 10.0.0.1/8 and 10.0.0.0/8 as one network
 /// and it is not registered twice.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct IpNet {
     network: IpAddr,
 
@@ -22,6 +22,20 @@ impl IpNet {
             network: mask_addr(addr, prefix),
             prefix,
         })
+    }
+
+    /// The network of `addr` alone.
+    pub fn host(addr: IpAddr) -> Self {
+        let prefix = if addr.is_ipv4() { 32 } else { 128 };
+        IpNet {
+            network: addr,
+            prefix,
+        }
+    }
+
+    /// Whether it holds one address.
+    pub fn is_host(&self) -> bool {
+        *self == IpNet::host(self.network)
     }
 
     pub fn prefix_len(&self) -> u8 {
@@ -207,8 +221,7 @@ impl FromStr for IpNet {
         let addr: IpAddr = addr_str.parse().map_err(|_| invalid())?;
         let prefix = match prefix_str {
             Some(p) => p.parse::<u8>().map_err(|_| invalid())?,
-            None if addr.is_ipv4() => 32,
-            None => 128,
+            None => return Ok(IpNet::host(addr)),
         };
         IpNet::new(addr, prefix).ok_or_else(invalid)
     }

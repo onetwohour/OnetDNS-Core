@@ -15,75 +15,34 @@ use onetdns_core::Transport;
 
 use onetdns_proto::Name;
 
-use crate::metrics::{MetricBucket, Metrics, MetricsSnapshot, TopCounters};
+use crate::metrics::{ClientNet, MetricBucket, Metrics, TopCounters, Totals};
 use crate::querylog::recent::RecentLog;
 use crate::querylog::record::{Frame, RecordView};
 
-/// A counter of the statistics line: its name, where the writer reads it and where the reader
-/// puts it.
-type Counter = (
-    &'static str,
-    fn(&MetricsSnapshot) -> u64,
-    fn(&mut PersistedStatsSnapshot) -> &mut u64,
-);
-
-/// Every counter of the statistics line besides `by_transport`.
-const COUNTERS: [Counter; 17] = [
-    ("total", |m| m.total, |s| &mut s.total),
-    ("resolved", |m| m.resolved, |s| &mut s.resolved),
-    ("blocked", |m| m.blocked, |s| &mut s.blocked),
-    ("rewritten", |m| m.rewritten, |s| &mut s.rewritten),
-    ("denied", |m| m.denied, |s| &mut s.denied),
-    ("refused", |m| m.refused, |s| &mut s.refused),
-    ("throttled", |m| m.throttled, |s| &mut s.throttled),
-    ("servfail", |m| m.servfail, |s| &mut s.servfail),
-    (
-        "latency_sum_us",
-        |m| m.latency_sum_us,
-        |s| &mut s.latency_sum_us,
-    ),
-    (
-        "latency_count",
-        |m| m.latency_count,
-        |s| &mut s.latency_count,
-    ),
-    ("cache_hits", |m| m.cache_hits, |s| &mut s.cache_hits),
-    (
-        "cache_lookups",
-        |m| m.cache_lookups,
-        |s| &mut s.cache_lookups,
-    ),
-    (
-        "dropped_log_events",
-        |m| m.dropped_log_events,
-        |s| &mut s.dropped_log_events,
-    ),
-    (
-        "dropped_stat_events",
-        |m| m.dropped_stat_events,
-        |s| &mut s.dropped_stat_events,
-    ),
-    (
-        "dropped_stream_events",
-        |m| m.dropped_stream_events,
-        |s| &mut s.dropped_stream_events,
-    ),
-    (
-        "dropped_store_events",
-        |m| m.dropped_store_events,
-        |s| &mut s.dropped_store_events,
-    ),
-    (
-        "persist_failures",
-        |m| m.persist_failures,
-        |s| &mut s.persist_failures,
-    ),
+/// Every counter of the statistics line besides `by_transport`, by its name.
+const COUNTERS: [(&str, fn(&mut Totals) -> &mut u64); 17] = [
+    ("total", |t| &mut t.total),
+    ("resolved", |t| &mut t.resolved),
+    ("blocked", |t| &mut t.blocked),
+    ("rewritten", |t| &mut t.rewritten),
+    ("denied", |t| &mut t.denied),
+    ("refused", |t| &mut t.refused),
+    ("throttled", |t| &mut t.throttled),
+    ("servfail", |t| &mut t.servfail),
+    ("latency_sum_us", |t| &mut t.latency_sum_us),
+    ("latency_count", |t| &mut t.latency_count),
+    ("cache_hits", |t| &mut t.cache_hits),
+    ("cache_lookups", |t| &mut t.cache_lookups),
+    ("dropped_log_events", |t| &mut t.dropped_log_events),
+    ("dropped_stat_events", |t| &mut t.dropped_stat_events),
+    ("dropped_stream_events", |t| &mut t.dropped_stream_events),
+    ("dropped_store_events", |t| &mut t.dropped_store_events),
+    ("persist_failures", |t| &mut t.persist_failures),
 ];
 
 /// The columns of the graph history, each a list with a value per interval.
-const INTERVAL_COLUMNS: [(&str, fn(&mut MetricBucket) -> &mut u64); 8] = [
-    ("end", |b| &mut b.ts_sec),
-    ("span", |b| &mut b.span_secs),
+const INTERVAL_COLUMNS: [(&str, fn(&mut MetricBucket) -> &mut u64); 7] = [
+    ("end", |b| &mut b.end_sec),
     ("queries", |b| &mut b.queries),
     ("blocked", |b| &mut b.blocked),
     ("latency_sum_us", |b| &mut b.latency_sum_us),
@@ -99,7 +58,7 @@ const U64_DIGITS: usize = u64::MAX.ilog10() as usize + 1;
 const MAX_STATS_LINE: usize = {
     let entry = r#"["",""],"#.len() + U64_DIGITS;
     let name = entry + 5 * onetdns_proto::name::MAX_NAME_LEN;
-    let client = entry + "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff".len();
+    let client = entry + "ffff:ffff:ffff:ffff:ffff:ffff:ffff:fffe/127".len();
     let count = r#""":"","#.len() + U64_DIGITS;
     let mut bytes =
         r#"{"metrics":{"by_transport":{}},"top":{"domains":[],"blocked":[],"clients":[]}}"#.len()
@@ -147,19 +106,20 @@ pub(crate) fn save_stats(path: &Path, m: &Metrics, top: &TopCounters) -> std::io
 
 /// One line in the statistics file format.
 pub(crate) fn stats_json(m: &Metrics, top: &TopCounters) -> String {
-    let snapshot = m.current_snapshot();
+    let mut totals = m.snapshot();
     let mut s = String::with_capacity(4096);
     s.push_str("{\"metrics\":{");
-    for (name, value, _) in COUNTERS {
-        write_count(&mut s, name, value(&snapshot));
+    for (name, counter) in COUNTERS {
+        write_count(&mut s, name, *counter(&mut totals));
         s.push(',');
     }
     s.push_str("\"by_transport\":{");
-    for (i, (name, count)) in snapshot.by_transport.iter().enumerate() {
+    for (i, transport) in Transport::ALL.into_iter().enumerate() {
         if i > 0 {
             s.push(',');
         }
-        write_count(&mut s, name, *count);
+        let count = totals.by_transport[transport.index()];
+        write_count(&mut s, transport.name(), count);
     }
     s.push_str("}},\"top\":{");
     write_pairs(&mut s, "domains", &top.domains);
@@ -195,14 +155,14 @@ fn write_pairs<K: std::fmt::Display>(s: &mut String, key: &str, map: &HashMap<K,
 /// Reads saved statistics and applies them. Nothing is applied until the whole file parses.
 pub(crate) fn load_stats(path: &Path, m: &Metrics, top: &mut TopCounters) {
     if let Some(saved) = read_stats(path) {
-        m.add_totals(&saved);
-        top.add_counts(saved.domains, saved.top_blocked, saved.clients);
+        m.carry(saved.totals);
+        top.add_counts(saved.domains, saved.blocked, saved.clients);
     }
 }
 
 /// The saved statistics, if the whole file parses. Top lists come back whole; adding them to the
 /// live ones trims them to the cap.
-pub(crate) fn read_stats(path: &Path) -> Option<PersistedStatsSnapshot> {
+pub(crate) fn read_stats(path: &Path) -> Option<SavedStats> {
     let file = match std::fs::File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
@@ -261,7 +221,7 @@ pub(crate) fn read_stats(path: &Path) -> Option<PersistedStatsSnapshot> {
             return None;
         }
     };
-    match parse_stats_snapshot(&j) {
+    match parse_stats(&j) {
         Ok(restored) => Some(restored),
         Err(reason) => {
             onetdns_core::warn!(
@@ -277,35 +237,17 @@ pub(crate) fn read_stats(path: &Path) -> Option<PersistedStatsSnapshot> {
 
 #[derive(Debug, Default, PartialEq, Eq)]
 /// Statistics read from a file and fully validated. Only this form is applied.
-pub(crate) struct PersistedStatsSnapshot {
-    pub(crate) total: u64,
-    pub(crate) resolved: u64,
-    pub(crate) blocked: u64,
-    pub(crate) rewritten: u64,
-    pub(crate) denied: u64,
-    pub(crate) refused: u64,
-    pub(crate) throttled: u64,
-    pub(crate) servfail: u64,
-    pub(crate) latency_sum_us: u64,
-    pub(crate) latency_count: u64,
-    pub(crate) cache_hits: u64,
-    pub(crate) cache_lookups: u64,
-    pub(crate) dropped_log_events: u64,
-    pub(crate) dropped_stat_events: u64,
-    pub(crate) dropped_stream_events: u64,
-    pub(crate) dropped_store_events: u64,
-    pub(crate) persist_failures: u64,
-    /// By `Transport::index`.
-    pub(crate) by_transport: [u64; Transport::COUNT],
+pub(crate) struct SavedStats {
+    pub(crate) totals: Totals,
     pub(crate) domains: HashMap<Name, u64>,
-    pub(crate) top_blocked: HashMap<Name, u64>,
-    pub(crate) clients: HashMap<std::net::IpAddr, u64>,
+    pub(crate) blocked: HashMap<Name, u64>,
+    pub(crate) clients: HashMap<ClientNet, u64>,
 }
 
 /// What a running process hands to the one replacing it: totals and top lists, the query log no
 /// store holds, and the graph history.
 pub(crate) struct CarriedStats {
-    pub(crate) totals: PersistedStatsSnapshot,
+    pub(crate) saved: SavedStats,
     /// Its next ID is the one the next logged query gets.
     pub(crate) recent: RecentLog,
     pub(crate) seconds: Vec<MetricBucket>,
@@ -428,7 +370,7 @@ pub(crate) fn decode_carried(bytes: &[u8]) -> Result<CarriedStats, String> {
     let stats = json::parse_with_limit(text(stats)?, MAX_STATS_LINE)
         .map_err(|error| format!("statistics: {error}"))?;
     Ok(CarriedStats {
-        totals: parse_stats_snapshot(&stats)?,
+        saved: parse_stats(&stats)?,
         recent: read_records(records, next_event_id)?,
         seconds,
         minutes,
@@ -465,27 +407,27 @@ fn parse_intervals(header: &Json, key: &str, most: usize) -> Result<Vec<MetricBu
     }
     if intervals
         .windows(2)
-        .any(|pair| pair[0].ts_sec >= pair[1].ts_sec)
+        .any(|pair| pair[0].end_sec >= pair[1].end_sec)
     {
         return Err(format!("{key}: ends must ascend"));
     }
     Ok(intervals)
 }
 
-fn parse_stats_snapshot(root: &Json) -> Result<PersistedStatsSnapshot, String> {
+fn parse_stats(root: &Json) -> Result<SavedStats, String> {
     if !matches!(root, Json::Obj(_)) {
         return Err("Top-level value must be an object".to_string());
     }
-    let mut out = PersistedStatsSnapshot::default();
+    let mut out = SavedStats::default();
     if let Some(metrics) = object(root, "metrics")? {
-        for (name, _, field) in COUNTERS {
-            *field(&mut out) =
+        for (name, counter) in COUNTERS {
+            *counter(&mut out.totals) =
                 count(metrics, name).map_err(|reason| format!("metrics.{name}: {reason}"))?;
         }
         if let Some(by_transport) = object(metrics, "by_transport")? {
             for transport in Transport::ALL {
                 let name = transport.name();
-                out.by_transport[transport.index()] = count(by_transport, name)
+                out.totals.by_transport[transport.index()] = count(by_transport, name)
                     .map_err(|reason| format!("metrics.by_transport.{name}: {reason}"))?;
             }
         }
@@ -499,7 +441,7 @@ fn parse_stats_snapshot(root: &Json) -> Result<PersistedStatsSnapshot, String> {
                 .map(|n| n.to_ascii_lower_name().into_owned())
         };
         out.domains = parse_pairs(top, "domains", name)?;
-        out.top_blocked = parse_pairs(top, "blocked", name)?;
+        out.blocked = parse_pairs(top, "blocked", name)?;
         out.clients = parse_pairs(top, "clients", |n| n.parse().ok())?;
     }
     Ok(out)
@@ -577,11 +519,10 @@ where
 mod tests {
     use super::*;
     use onetdns_core::test_scratch::ScratchDir;
-    use std::sync::atomic::Ordering;
 
     /// The lines of the state a running process hands to its successor.
     const CARRIED_LINES: &str = concat!(
-        r#"{"next_event_id":"3","seconds":{"end":["1700000000"],"span":["1"],"queries":["3"],"blocked":["1"],"latency_sum_us":["240"],"latency_count":["2"],"cache_hits":["1"],"cache_lookups":["2"]},"minutes":{"end":["1699999980"],"span":["1"],"queries":["3"],"blocked":["1"],"latency_sum_us":["240"],"latency_count":["2"],"cache_hits":["1"],"cache_lookups":["2"]}}"#,
+        r#"{"next_event_id":"3","seconds":{"end":["1700000000"],"queries":["3"],"blocked":["1"],"latency_sum_us":["240"],"latency_count":["2"],"cache_hits":["1"],"cache_lookups":["2"]},"minutes":{"end":["1699999980"],"queries":["3"],"blocked":["1"],"latency_sum_us":["240"],"latency_count":["2"],"cache_hits":["1"],"cache_lookups":["2"]}}"#,
         "\n",
         r#"{"metrics":{"total":"3","resolved":"2","blocked":"1","rewritten":"0","denied":"0","refused":"0","throttled":"0","servfail":"0","latency_sum_us":"240","latency_count":"2","cache_hits":"1","cache_lookups":"2","dropped_log_events":"0","dropped_stat_events":"0","dropped_stream_events":"0","dropped_store_events":"4","persist_failures":"0","by_transport":{"do53-udp":"0","do53-tcp":"0","dot":"0","doh":"3","doh3":"0","doq":"0","dnscrypt":"0"}},"top":{"domains":[["a.example.","2"],["b.example.","1"]],"blocked":[["a.example.","1"]],"clients":[["192.0.2.1","3"]]}}"#,
         "\n",
@@ -619,18 +560,15 @@ mod tests {
     fn the_carried_state_format_reads_its_example() {
         let carried = decode_carried(&carried_example()).unwrap();
         assert_eq!(carried.recent.next_id(), 3);
-        assert_eq!(carried.totals.total, 3);
-        assert_eq!(carried.totals.blocked, 1);
-        assert_eq!(carried.totals.dropped_store_events, 4);
-        assert_eq!(carried.totals.by_transport, [0, 0, 0, 3, 0, 0, 0]);
+        let totals = carried.saved.totals;
+        assert_eq!((totals.total, totals.blocked), (3, 1));
+        assert_eq!(totals.dropped_store_events, 4);
+        assert_eq!(totals.by_transport, [0, 0, 0, 3, 0, 0, 0]);
         let name = |n: &str| Name::from_str(n).unwrap();
-        assert_eq!(carried.totals.domains.get(&name("a.example.")), Some(&2));
+        assert_eq!(carried.saved.domains.get(&name("a.example.")), Some(&2));
+        assert_eq!(carried.saved.blocked.get(&name("a.example.")), Some(&1));
         assert_eq!(
-            carried.totals.top_blocked.get(&name("a.example.")),
-            Some(&1)
-        );
-        assert_eq!(
-            carried.totals.clients.get(&"192.0.2.1".parse().unwrap()),
+            carried.saved.clients.get(&"192.0.2.1".parse().unwrap()),
             Some(&3)
         );
         let records: Vec<(u64, Option<Name>)> = carried
@@ -643,9 +581,9 @@ mod tests {
             [(1, Some(name("a.example."))), (2, Some(name("b.example.")))]
         );
         assert_eq!(carried.seconds.len(), 1);
-        assert_eq!(carried.seconds[0].ts_sec, 1_700_000_000);
+        assert_eq!(carried.seconds[0].end_sec, 1_700_000_000);
         assert_eq!(carried.seconds[0].queries, 3);
-        assert_eq!(carried.minutes[0].ts_sec, 1_699_999_980);
+        assert_eq!(carried.minutes[0].end_sec, 1_699_999_980);
         assert_eq!(carried.minutes[0].cache_lookups, 2);
     }
 
@@ -700,7 +638,7 @@ mod tests {
                 .replace(r#""doh":"3""#, r#""doh":"3","new":"9""#)
                 .replace(r#""clients":"#, r#""new":[["9","9"]],"clients":"#),
         );
-        assert_eq!(later.totals, example.totals);
+        assert_eq!(later.saved, example.saved);
         assert_eq!(later.seconds, example.seconds);
         assert_eq!(later.minutes, example.minutes);
         assert_eq!(later.recent.next_id(), example.recent.next_id());
@@ -727,14 +665,14 @@ mod tests {
                 .replace(r#""dot":"0","doh":"3","#, "")
                 .replace(r#","top":{"#, r#","old":{"#)
                 .replace(r#""seconds":{"#, r#""old":{"#)
-                .replace(r#""span":["1"],"#, ""),
+                .replace(r#""latency_count":["2"],"#, ""),
         );
-        assert_eq!(earlier.totals.total, 3);
-        assert_eq!(earlier.totals.dropped_store_events, 0);
-        assert_eq!(earlier.totals.by_transport, [0; Transport::COUNT]);
-        assert!(earlier.totals.domains.is_empty());
+        assert_eq!(earlier.saved.totals.total, 3);
+        assert_eq!(earlier.saved.totals.dropped_store_events, 0);
+        assert_eq!(earlier.saved.totals.by_transport, [0; Transport::COUNT]);
+        assert!(earlier.saved.domains.is_empty());
         assert!(earlier.seconds.is_empty());
-        assert_eq!(earlier.minutes[0].span_secs, 0);
+        assert_eq!(earlier.minutes[0].latency_count, 0);
         assert_eq!(earlier.minutes[0].queries, 3);
     }
 
@@ -748,7 +686,7 @@ mod tests {
         let carried = decode_carried(lines.as_bytes()).unwrap();
         assert_eq!(carried.seconds.len(), crate::metrics::MAX_SECONDS);
         assert_eq!(
-            carried.seconds[0].ts_sec, 1_700_000_002,
+            carried.seconds[0].end_sec, 1_700_000_002,
             "가장 오래된 구간부터 빼야 합니다"
         );
     }
@@ -850,39 +788,31 @@ mod tests {
     }
 
     #[test]
-    /// Each counter comes back as itself, which catches a row of `COUNTERS` that reads one counter
-    /// and fills another, and a counter `Metrics::add_totals` leaves out.
+    /// Each counter comes back as itself, which catches one that `COUNTERS` leaves out or reads
+    /// for another.
     fn stats_roundtrip() {
         let dir = ScratchDir::new();
         let path = dir.join("stats-test.json");
-        let mut saved = PersistedStatsSnapshot::default();
-        for (value, (_, _, field)) in (1..).zip(COUNTERS) {
-            *field(&mut saved) = value;
-        }
-        for (value, count) in (100..).zip(&mut saved.by_transport) {
-            *count = value;
+        let mut totals = Totals::default();
+        for (value, counter) in (1..).zip(totals.counters()) {
+            *counter = value;
         }
         let m = Metrics::default();
-        m.add_totals(&saved);
+        m.carry(totals);
         let mut top = TopCounters::default();
         top.domains
             .insert(Name::from_str("a.example.").expect("테스트용 이름"), 9);
         top.blocked
             .insert(Name::from_str("ads.example.").expect("테스트용 이름"), 4);
-        top.clients
-            .insert("10.0.0.1".parse().expect("테스트용 주소"), 3);
+        let clients = [("10.0.0.1", 3), ("10.0.0.1/24", 2)]
+            .map(|(client, count)| (client.parse().expect("테스트용 주소"), count));
+        top.clients.extend(clients);
         save_stats(&path, &m, &top).unwrap();
 
         let m2 = Metrics::default();
         let mut top2 = TopCounters::default();
         load_stats(&path, &m2, &mut top2);
-        let loaded = m2.current_snapshot();
-        for (value, (name, read, _)) in (1..).zip(COUNTERS) {
-            assert_eq!(read(&loaded), value, "{name}");
-        }
-        for ((name, count), value) in loaded.by_transport.iter().zip(100..) {
-            assert_eq!(*count, value, "{name}");
-        }
+        assert_eq!(m2.snapshot(), totals);
         assert_eq!(
             top2.domains
                 .get(&Name::from_str("a.example.").expect("테스트용 이름")),
@@ -893,11 +823,7 @@ mod tests {
                 .get(&Name::from_str("ads.example.").expect("테스트용 이름")),
             Some(&4)
         );
-        assert_eq!(
-            top2.clients
-                .get(&"10.0.0.1".parse().expect("테스트용 주소")),
-            Some(&3)
-        );
+        assert_eq!(top2.clients, top.clients);
     }
 
     #[test]
@@ -948,8 +874,10 @@ mod tests {
             let name = Name::from_labels(labels).unwrap();
             top.domains.insert(name.clone(), u64::MAX);
             top.blocked.insert(name, u64::MAX);
-            let client = std::net::Ipv6Addr::from(u128::MAX - index as u128);
-            top.clients.insert(client.into(), u64::MAX);
+            // A network of two addresses prints longer than one address.
+            let client = std::net::Ipv6Addr::from(u128::MAX - 2 * index as u128);
+            let client = format!("{client}/127").parse().unwrap();
+            top.clients.insert(client, u64::MAX);
         }
         save_stats(&path, &Metrics::default(), &top).unwrap();
         let size = std::fs::metadata(&path).unwrap().len();
@@ -967,18 +895,21 @@ mod tests {
         let path = dir.join("large-counter-test.json");
         let metrics = Metrics::default();
         let expected = 9_007_199_254_740_993u64;
-        metrics.total.store(expected, Ordering::Relaxed);
+        metrics.carry(Totals {
+            total: expected,
+            ..Totals::default()
+        });
         save_stats(&path, &metrics, &TopCounters::default()).unwrap();
 
         let restored = Metrics::default();
         load_stats(&path, &restored, &mut TopCounters::default());
-        assert_eq!(restored.total.load(Ordering::Relaxed), expected);
+        assert_eq!(restored.snapshot().total, expected);
     }
 
     #[test]
     fn the_stats_line_skips_unknown_names_and_rejects_malformed_known_ones() {
         let current = stats_json(&Metrics::default(), &TopCounters::default());
-        let parse = |text: &str| parse_stats_snapshot(&json::parse(text).unwrap());
+        let parse = |text: &str| parse_stats(&json::parse(text).unwrap());
         for read in [
             current.clone(),
             "{}".to_string(),
@@ -989,11 +920,7 @@ mod tests {
             current.replacen(r#""top":{"#, r#""old":{"#, 1),
             current.replacen(r#""clients":[]"#, r#""clients":[],"new":[1]"#, 1),
         ] {
-            assert_eq!(
-                parse(&read),
-                Ok(PersistedStatsSnapshot::default()),
-                "{read}"
-            );
+            assert_eq!(parse(&read), Ok(SavedStats::default()), "{read}");
         }
         for malformed in [
             "[]".to_string(),
@@ -1018,15 +945,18 @@ mod tests {
         .unwrap();
 
         let metrics = Metrics::default();
-        metrics.total.store(7, Ordering::Relaxed);
-        metrics.blocked.store(3, Ordering::Relaxed);
+        let kept = Totals {
+            total: 7,
+            blocked: 3,
+            ..Totals::default()
+        };
+        metrics.carry(kept);
         let mut top = TopCounters::default();
         top.domains
             .insert(Name::from_str("kept.example.").expect("테스트용 이름"), 2);
         load_stats(&path, &metrics, &mut top);
 
-        assert_eq!(metrics.total.load(Ordering::Relaxed), 7);
-        assert_eq!(metrics.blocked.load(Ordering::Relaxed), 3);
+        assert_eq!(metrics.snapshot(), kept);
         assert_eq!(
             top.domains
                 .get(&Name::from_str("kept.example.").expect("테스트용 이름")),

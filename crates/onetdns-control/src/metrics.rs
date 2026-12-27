@@ -25,16 +25,16 @@ mod totals;
 
 pub use anonymize::AnonymizePrefixes;
 pub use event::QueryEvent;
-pub use history::MetricPoint;
-pub(crate) use history::{MetricBucket, LONGEST_RANGE_SECS, MAX_MINUTES, MAX_SECONDS};
+pub use history::{GraphRange, MetricPoint};
+pub(crate) use history::{MetricBucket, MAX_MINUTES, MAX_SECONDS};
 pub use recorder::{PendingResponse, QueryName, Recorder, RecorderOpts, RequestTimer};
 pub use save::PersistOpts;
 pub use stats::Stats;
 pub use store::StoreOpts;
 pub use subscription::QuerySubscription;
-pub(crate) use top::TOP_CAP;
+pub(crate) use top::{ClientNet, TOP_CAP};
 pub use top::{TopCounters, TopLists};
-pub use totals::{Metrics, MetricsSnapshot};
+pub use totals::{Metrics, Totals};
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};

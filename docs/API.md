@@ -230,7 +230,7 @@ Query statistics, recent queries, the dashboard stream, Prometheus metrics, and 
 | GET | `/v1/stats` | read-only | Stats and recent DNS queries |
 | GET | `/v1/metrics` | read-only | Dashboard stats |
 | GET | `/v1/queries` | read-only | Recent DNS queries |
-| GET | `/v1/stats/history/{range}` | read-only | Per-second time series of total and blocked queries |
+| GET | `/v1/stats/history/{range}` | read-only | Total and blocked queries over the last range seconds |
 | GET | `/v1/top` | read-only | Most queried domains, blocked entries, and clients |
 | GET | `/v1/audit` | read-only | Management actions and access denials |
 | GET | `/v1/dashboard/ws` | read-only | Dashboard WebSocket |
@@ -265,7 +265,7 @@ Query statistics, recent queries, the dashboard stream, Prometheus metrics, and 
 
 | Status | Response |
 |---|---|
-| 200 | Time series points for the selected range |
+| 200 | {range_secs, bucket_secs, now_ms, points:[{ts_ms, queries, blocked, avg_latency_ms, cache_hit_pct}]}, oldest first. Each point counts bucket_secs from ts_ms on, the last one only up to now_ms, and the first lies before the range. An average is null when nothing was measured |
 | 400 | Unsupported range |
 
 #### `GET /v1/top`

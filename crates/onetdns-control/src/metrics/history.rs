@@ -1,26 +1,69 @@
-//! Graph history: totals per second and per minute, sampled from the cumulative totals.
+//! Graph history: what was counted per second and per minute, sampled from the totals.
 
 use std::collections::VecDeque;
 
-/// The longest range a graph shows. Nothing reads older intervals, so none are kept: they would
-/// only grow memory and the state handed to the next process.
-pub(crate) const LONGEST_RANGE_SECS: u64 = 7 * 24 * 60 * 60;
+use super::totals::{mean_ms, percent, Totals};
 
-/// The longest range per-second intervals serve; longer ranges read the per-minute ones.
-const SECOND_RANGE_SECS: u64 = 60 * 60;
+/// A range the dashboard graphs, in bins of one width. The width divides the range, and is whole
+/// minutes when the bins come from the per-minute intervals.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GraphRange {
+    pub secs: u64,
+    pub bin_secs: u64,
+}
 
-/// The most intervals each resolution keeps: one per second, or per minute, of its range, both
-/// ends included.
-pub(crate) const MAX_SECONDS: usize = SECOND_RANGE_SECS as usize + 1;
-pub(crate) const MAX_MINUTES: usize = (LONGEST_RANGE_SECS / 60) as usize + 1;
+const FIVE_MINUTES: GraphRange = GraphRange {
+    secs: 5 * 60,
+    bin_secs: 5,
+};
+const WEEK: GraphRange = GraphRange {
+    secs: 7 * 24 * 60 * 60,
+    bin_secs: 3 * 60 * 60,
+};
+const GRAPH_RANGES: [GraphRange; 5] = [
+    GraphRange {
+        secs: 60,
+        bin_secs: 1,
+    },
+    FIVE_MINUTES,
+    GraphRange {
+        secs: 60 * 60,
+        bin_secs: 60,
+    },
+    GraphRange {
+        secs: 24 * 60 * 60,
+        bin_secs: 30 * 60,
+    },
+    WEEK,
+];
 
+impl GraphRange {
+    /// `None` for a range the dashboard does not offer.
+    pub fn of(secs: u64) -> Option<Self> {
+        GRAPH_RANGES.into_iter().find(|range| range.secs == secs)
+    }
+
+    /// The newest bin, as many before it as the range holds, and one more for the curve to slide
+    /// in from.
+    const fn bins(self) -> u64 {
+        self.secs / self.bin_secs + 2
+    }
+
+    /// How far back those bins start at most.
+    const fn reach_secs(self) -> u64 {
+        self.bins() * self.bin_secs
+    }
+}
+
+/// The most intervals each resolution keeps: what its longest graph draws, both ends included.
+pub(crate) const MAX_SECONDS: usize = FIVE_MINUTES.reach_secs() as usize + 1;
+pub(crate) const MAX_MINUTES: usize = (WEEK.reach_secs() / 60) as usize + 1;
+
+/// What was counted in one second, or one minute.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-/// Totals for one interval, the unit of history.
 pub(crate) struct MetricBucket {
-    /// End of the interval.
-    pub(crate) ts_sec: u64,
-    /// Seconds covered; per-second values divide by it.
-    pub(crate) span_secs: u64,
+    /// The interval ends where this second begins.
+    pub(crate) end_sec: u64,
     pub(crate) queries: u64,
     pub(crate) blocked: u64,
     pub(crate) latency_sum_us: u64,
@@ -30,9 +73,20 @@ pub(crate) struct MetricBucket {
 }
 
 impl MetricBucket {
+    fn new(end_sec: u64, counted: &Totals) -> Self {
+        Self {
+            end_sec,
+            queries: counted.total,
+            blocked: counted.blocked,
+            latency_sum_us: counted.latency_sum_us,
+            latency_count: counted.latency_count,
+            cache_hits: counted.cache_hits,
+            cache_lookups: counted.cache_lookups,
+        }
+    }
+
     /// Saturates instead of overflowing.
     fn add(&mut self, other: MetricBucket) {
-        self.span_secs = self.span_secs.saturating_add(other.span_secs);
         self.queries = self.queries.saturating_add(other.queries);
         self.blocked = self.blocked.saturating_add(other.blocked);
         self.latency_sum_us = self.latency_sum_us.saturating_add(other.latency_sum_us);
@@ -46,85 +100,40 @@ impl MetricBucket {
 /// Second and minute resolutions are kept apart; storing a long range at one-second resolution
 /// would grow memory with the range.
 pub(super) struct MetricHistory {
-    /// Recent intervals, one per second.
     seconds: VecDeque<MetricBucket>,
-    /// Older intervals, one per minute.
     minutes: VecDeque<MetricBucket>,
-    /// Totals at the previous sample; deltas are taken from it.
-    previous: MetricBucket,
-    previous_sample_sec: u64,
+    /// The totals of the last sample, and the second it was taken in.
+    previous: Totals,
+    previous_sec: u64,
+    /// The longest range the graphs show; 0 is the longest they offer.
     pub(super) retention_secs: u64,
 }
 
 impl MetricHistory {
-    /// Call right after loading saved stats; otherwise the first sample after a restart reads the
-    /// whole total as that moment's increase.
-    pub(super) fn reset_baseline(&mut self, counters: MetricBucket, now_sec: u64) {
-        self.previous = counters;
-        self.previous_sample_sec = now_sec;
-        self.seconds.clear();
-        self.minutes.clear();
-    }
-
-    /// The delta from the previous totals is this interval's value.
-    pub(super) fn sample(&mut self, counters: MetricBucket, now_sec: u64) {
-        let span_secs = now_sec.saturating_sub(self.previous_sample_sec).max(1);
-        let delta = MetricBucket {
-            ts_sec: now_sec,
-            span_secs,
-            queries: counters.queries.saturating_sub(self.previous.queries),
-            blocked: counters.blocked.saturating_sub(self.previous.blocked),
-            latency_sum_us: counters
-                .latency_sum_us
-                .saturating_sub(self.previous.latency_sum_us),
-            latency_count: counters
-                .latency_count
-                .saturating_sub(self.previous.latency_count),
-            cache_hits: counters.cache_hits.saturating_sub(self.previous.cache_hits),
-            cache_lookups: counters
-                .cache_lookups
-                .saturating_sub(self.previous.cache_lookups),
+    /// Adds what the totals grew by since the last sample.
+    pub(super) fn sample(&mut self, totals: Totals, now_sec: u64) {
+        let counted = totals.since(self.previous);
+        // The first sample of a second closes the one before it.
+        let end_sec = if now_sec > self.previous_sec {
+            now_sec
+        } else {
+            now_sec + 1
         };
-        self.previous = counters;
-        self.previous_sample_sec = now_sec;
-        // Before appending, so this interval never lands behind a later one.
+        self.previous = totals;
+        self.previous_sec = now_sec;
+        append(&mut self.seconds, MetricBucket::new(end_sec, &counted));
+        let end_sec = end_sec.div_ceil(60) * 60;
+        append(&mut self.minutes, MetricBucket::new(end_sec, &counted));
         self.trim(now_sec);
-
-        if let Some(last) = self
-            .seconds
-            .back_mut()
-            .filter(|last| last.ts_sec == now_sec)
-        {
-            last.add(delta);
-        } else {
-            self.seconds.push_back(delta);
-        }
-        let minute_sec = now_sec / 60 * 60;
-        let minute_delta = MetricBucket {
-            ts_sec: minute_sec,
-            ..delta
-        };
-        if let Some(last) = self
-            .minutes
-            .back_mut()
-            .filter(|last| last.ts_sec == minute_sec)
-        {
-            last.add(minute_delta);
-        } else {
-            self.minutes.push_back(minute_delta);
-        }
     }
 
-    /// Adds another process's totals and intervals. The totals move the baseline, so they do not
-    /// read as this moment's increase; the intervals join the ones here by end time.
+    /// Adds another process's intervals to the ones here that end at the same time.
     pub(super) fn merge(
         &mut self,
-        totals: MetricBucket,
         seconds: Vec<MetricBucket>,
         minutes: Vec<MetricBucket>,
         now_sec: u64,
     ) {
-        self.previous.add(totals);
         merge_buckets(&mut self.seconds, seconds);
         merge_buckets(&mut self.minutes, minutes);
         self.trim(now_sec);
@@ -135,100 +144,77 @@ impl MetricHistory {
         (&self.seconds, &self.minutes)
     }
 
-    /// Drops intervals older than the retention, and intervals after now, which a clock that moved
-    /// back leaves. The intervals must stay in order: the oldest are found at the front.
+    /// Drops the intervals no graph draws. A graph as long as the retention is drawn whole, and an
+    /// interval goes only when all of it is too old.
     fn trim(&mut self, now_sec: u64) {
-        for intervals in [&mut self.seconds, &mut self.minutes] {
-            while intervals.back().is_some_and(|last| last.ts_sec > now_sec) {
-                intervals.pop_back();
+        let retention_secs = match self.retention_secs {
+            0 => WEEK.secs,
+            secs => secs.clamp(60, WEEK.secs),
+        };
+        let kept = GRAPH_RANGES
+            .iter()
+            .filter(|range| range.secs <= retention_secs)
+            .map(|range| range.reach_secs())
+            .fold(retention_secs, u64::max);
+        for (intervals, kept) in [
+            (&mut self.seconds, kept.min(FIVE_MINUTES.reach_secs())),
+            (&mut self.minutes, kept),
+        ] {
+            let oldest = now_sec.saturating_sub(kept);
+            while intervals
+                .front()
+                .is_some_and(|interval| interval.end_sec <= oldest)
+            {
+                intervals.pop_front();
             }
         }
-        let retention_secs = if self.retention_secs == 0 {
-            LONGEST_RANGE_SECS
-        } else {
-            self.retention_secs.clamp(60, LONGEST_RANGE_SECS)
-        };
-        let second_cutoff = now_sec.saturating_sub(retention_secs.min(SECOND_RANGE_SECS));
-        while self
-            .seconds
-            .front()
-            .map(|bucket| bucket.ts_sec < second_cutoff)
-            .unwrap_or(false)
-        {
-            self.seconds.pop_front();
-        }
-        let minute_cutoff = now_sec.saturating_sub(retention_secs);
-        while self
-            .minutes
-            .front()
-            .map(|bucket| bucket.ts_sec < minute_cutoff)
-            .unwrap_or(false)
-        {
-            self.minutes.pop_front();
-        }
     }
 
-    #[cfg(test)]
-    fn aggregate_recent(&self, now_sec: u64, seconds: u64) -> MetricBucket {
-        let cutoff = now_sec.saturating_sub(seconds);
-        let mut out = MetricBucket::default();
-        for bucket in self.seconds.iter().filter(|bucket| bucket.ts_sec >= cutoff) {
-            out.add(*bucket);
-        }
-        out
-    }
-
-    /// Splits the requested range into `point_count` bins for dashboard graphs and returns the
-    /// bin width in seconds with the points, oldest first.
-    pub(super) fn points(
-        &self,
-        now_sec: u64,
-        range_secs: u64,
-        point_count: usize,
-    ) -> (u64, Vec<MetricPoint>) {
-        let point_count = point_count.clamp(2, 240);
-        let range_secs = range_secs.clamp(60, LONGEST_RANGE_SECS);
-        // Rounding down keeps the oldest bin inside the retained records, and whole minutes keep
-        // a minute record from straddling two bins.
-        let width = (range_secs / point_count as u64).max(1);
-        let width = if width >= 60 { width / 60 * 60 } else { width };
-        // Bins start on multiples of the width, so a later call changes only the current bin.
-        let current = now_sec / width;
-        let first = current.saturating_sub(point_count as u64 - 1);
-        let source = if range_secs <= SECOND_RANGE_SECS {
+    /// The bins of a graph that ends at `now_sec`, oldest first. The last one holds the second
+    /// before it, and may still be filling.
+    pub(super) fn points(&self, range: GraphRange, now_sec: u64) -> Vec<MetricPoint> {
+        let width = range.bin_secs;
+        let intervals = if width < 60 {
             &self.seconds
         } else {
             &self.minutes
         };
-        let mut sums = vec![MetricBucket::default(); point_count];
-        for bucket in source {
-            let bin = bucket.ts_sec / width;
-            if (first..=current).contains(&bin) {
-                sums[(bin - first) as usize].add(*bucket);
+        // Bins start on multiples of the width, so a later call changes only the last one.
+        let last = now_sec.saturating_sub(1) / width;
+        let first = last.saturating_sub(range.bins() - 1);
+        let mut bins = vec![MetricBucket::default(); range.bins() as usize];
+        let drawn = intervals.partition_point(|interval| interval.end_sec <= first * width);
+        for interval in intervals.range(drawn..) {
+            let bin = (interval.end_sec - 1) / width - first;
+            if let Some(bin) = bins.get_mut(bin as usize) {
+                bin.add(*interval);
             }
         }
-        let mut out = Vec::with_capacity(point_count);
-        for (index, sum) in sums.iter().enumerate() {
-            let bin_end = (first + index as u64 + 1).saturating_mul(width);
-            let avg_latency_ms = if sum.latency_count == 0 {
-                0.0
-            } else {
-                sum.latency_sum_us as f64 / sum.latency_count as f64 / 1_000.0
-            };
-            let cache_hit_pct = if sum.cache_lookups == 0 {
-                0.0
-            } else {
-                sum.cache_hits as f64 * 100.0 / sum.cache_lookups as f64
-            };
-            out.push(MetricPoint {
-                ts_ms: bin_end.min(now_sec).saturating_mul(1_000),
+        (first..)
+            .zip(bins)
+            .map(|(bin, sum)| MetricPoint {
+                ts_ms: bin * width * 1_000,
                 queries: sum.queries,
                 blocked: sum.blocked,
-                avg_latency_ms,
-                cache_hit_pct,
-            });
-        }
-        (width, out)
+                avg_latency_ms: mean_ms(sum.latency_sum_us, sum.latency_count),
+                cache_hit_pct: percent(sum.cache_hits, sum.cache_lookups),
+            })
+            .collect()
+    }
+}
+
+/// Adds to the interval that ends when `counted` does. A clock that moved back leaves intervals of
+/// a time still to come; they go, as the intervals stay in order.
+fn append(intervals: &mut VecDeque<MetricBucket>, counted: MetricBucket) {
+    while intervals
+        .back()
+        .is_some_and(|last| last.end_sec > counted.end_sec)
+    {
+        intervals.pop_back();
+    }
+    match intervals.back_mut() {
+        Some(last) if last.end_sec == counted.end_sec => last.add(counted),
+        _ => intervals.push_back(counted),
     }
 }
 
@@ -239,12 +225,12 @@ fn merge_buckets(into: &mut VecDeque<MetricBucket>, from: Vec<MetricBucket>) {
     let mut theirs = from.into_iter().peekable();
     loop {
         let next = match (ours.peek(), theirs.peek()) {
-            (Some(a), Some(b)) if a.ts_sec == b.ts_sec => {
+            (Some(a), Some(b)) if a.end_sec == b.end_sec => {
                 let mut bucket = ours.next().unwrap_or_default();
                 bucket.add(theirs.next().unwrap_or_default());
                 bucket
             }
-            (Some(a), Some(b)) if a.ts_sec < b.ts_sec => ours.next().unwrap_or_default(),
+            (Some(a), Some(b)) if a.end_sec < b.end_sec => ours.next().unwrap_or_default(),
             (Some(_), Some(_)) | (None, Some(_)) => theirs.next().unwrap_or_default(),
             (Some(_), None) => ours.next().unwrap_or_default(),
             (None, None) => break,
@@ -254,99 +240,154 @@ fn merge_buckets(into: &mut VecDeque<MetricBucket>, from: Vec<MetricBucket>) {
     *into = merged;
 }
 
+/// A bin of a graph.
 #[derive(Debug, Clone)]
 pub struct MetricPoint {
+    /// Where the bin starts.
     pub ts_ms: u64,
-    /// A total for the interval, not a rate.
+    /// A total for the bin, not a rate.
     pub queries: u64,
     pub blocked: u64,
-    pub avg_latency_ms: f64,
-    pub cache_hit_pct: f64,
+    /// `None` when no query was timed.
+    pub avg_latency_ms: Option<f64>,
+    /// `None` when the cache was not asked.
+    pub cache_hit_pct: Option<f64>,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    const HOUR: GraphRange = GRAPH_RANGES[2];
+    const DAY: GraphRange = GRAPH_RANGES[3];
+
+    fn asked(total: u64) -> Totals {
+        Totals {
+            total,
+            ..Totals::default()
+        }
+    }
+
+    fn queries(history: &MetricHistory, range: GraphRange, now_sec: u64) -> Vec<u64> {
+        let points = history.points(range, now_sec);
+        points.iter().map(|point| point.queries).collect()
+    }
+
     #[test]
-    /// Using the total would spike right after a restart.
-    fn rolling_latency_uses_window_delta_not_persisted_total() {
+    /// The sampler wakes as a second begins; the dashboard asks in the middle of one.
+    fn what_a_second_counted_stays_in_that_second() {
         let mut history = MetricHistory::default();
-        history.reset_baseline(
-            MetricBucket {
-                latency_sum_us: 9_000_000,
-                latency_count: 100,
-                cache_hits: 80,
-                cache_lookups: 100,
-                ..MetricBucket::default()
-            },
-            1_000,
-        );
-        history.sample(
-            MetricBucket {
-                latency_sum_us: 9_120_000,
-                latency_count: 104,
-                cache_hits: 83,
-                cache_lookups: 104,
-                ..MetricBucket::default()
-            },
-            1_001,
-        );
-        let recent = history.aggregate_recent(1_001, 60);
-        assert_eq!(recent.latency_sum_us, 120_000);
-        assert_eq!(recent.latency_count, 4);
-        assert_eq!(recent.cache_hits, 3);
-        assert_eq!(recent.cache_lookups, 4);
-        let average_ms = recent.latency_sum_us as f64 / recent.latency_count as f64 / 1_000.0;
-        assert_eq!(average_ms, 30.0);
+        history.sample(asked(0), 1_000);
+        history.sample(asked(3), 1_000);
+        history.sample(asked(5), 1_001);
+        history.sample(asked(6), 1_001);
+        history.sample(asked(9), 1_002);
+        let (seconds, minutes) = history.intervals();
+        let counted = |intervals: &VecDeque<MetricBucket>| -> Vec<(u64, u64)> {
+            intervals
+                .iter()
+                .map(|interval| (interval.end_sec, interval.queries))
+                .collect()
+        };
+        assert_eq!(counted(seconds), [(1_000, 0), (1_001, 5), (1_002, 4)]);
+        assert_eq!(counted(minutes), [(1_020, 9)]);
+        let graph = queries(&history, GRAPH_RANGES[0], 1_002);
+        assert_eq!(graph[graph.len() - 2..], [5, 4]);
+    }
+
+    #[test]
+    /// The bins of every range meet the moment it starts, with one more before them, and no two
+    /// carry the same time.
+    fn a_graph_covers_its_range() {
+        let mut history = MetricHistory::default();
+        // Not on a minute, so that the last bin of the longer ranges is still filling.
+        let start = 1_700_000_017;
+        let now = start + WEEK.reach_secs() + 3_600;
+        for now_sec in start..=now {
+            history.sample(asked(now_sec - start), now_sec);
+        }
+        for range in GRAPH_RANGES {
+            let points = history.points(range, now);
+            let width_ms = range.bin_secs * 1_000;
+            assert_eq!(points.len() as u64, range.secs / range.bin_secs + 2);
+            assert!(points
+                .windows(2)
+                .all(|pair| pair[1].ts_ms == pair[0].ts_ms + width_ms));
+            let oldest = points[1].ts_ms / 1_000;
+            assert!(
+                (now - range.secs - range.bin_secs..=now - range.secs).contains(&oldest),
+                "{range:?}: {oldest} 은 범위의 시작 {} 을 담지 않습니다",
+                now - range.secs
+            );
+            let (filling, whole) = points.split_last().unwrap();
+            assert!(
+                whole.iter().all(|point| point.queries == range.bin_secs),
+                "{range:?}: 지난 구간은 모두 다 찬 구간이어야 합니다"
+            );
+            assert_eq!(
+                filling.queries,
+                now - filling.ts_ms / 1_000,
+                "{range:?}: 마지막 구간은 그 시작부터 지금까지를 담아야 합니다"
+            );
+        }
     }
 
     #[test]
     fn history_points_keep_requested_long_range() {
         let mut history = MetricHistory::default();
-        history.reset_baseline(MetricBucket::default(), 10_000);
+        history.sample(Totals::default(), 10_000);
         history.sample(
-            MetricBucket {
-                queries: 120,
+            Totals {
+                total: 120,
                 blocked: 30,
                 latency_sum_us: 600_000,
                 latency_count: 20,
-                ..MetricBucket::default()
+                ..Totals::default()
             },
             10_060,
         );
-        let (_, points) = history.points(10_060, 3_600, 59);
-        assert_eq!(points.len(), 59);
+        let points = history.points(HOUR, 10_060);
         assert_eq!(
             points.iter().map(|point| point.queries).sum::<u64>(),
             120,
             "구간을 나눠도 질의 수의 합은 보존되어야 합니다"
         );
-        assert!(points.iter().any(|point| point.avg_latency_ms == 30.0));
+        let timed: Vec<f64> = points.iter().filter_map(|p| p.avg_latency_ms).collect();
+        assert_eq!(timed, [30.0]);
     }
 
     #[test]
-    fn history_keeps_no_more_than_the_longest_range() {
-        let mut history = MetricHistory::default();
-        history.retention_secs = 30 * 24 * 60 * 60;
-        let start = 1_000_000_000;
-        let end = start + 2 * LONGEST_RANGE_SECS;
-        history.reset_baseline(MetricBucket::default(), start);
-        let mut now = start;
-        while now < end {
-            now += 600;
-            history.sample(
-                MetricBucket {
-                    queries: now - start,
-                    ..MetricBucket::default()
-                },
-                now,
-            );
-        }
-        let (_, minutes) = history.intervals();
+    /// A minute whose newest second is recent enough stays, and a graph as long as the retention
+    /// is whole.
+    fn retention_drops_only_what_is_wholly_too_old() {
+        let recorded = |retention_secs, seconds: u64| {
+            let mut history = MetricHistory {
+                retention_secs,
+                ..MetricHistory::default()
+            };
+            let start = 1_000_000_019;
+            for now_sec in start..=start + seconds {
+                history.sample(asked(now_sec - start), now_sec);
+            }
+            (history, start + seconds)
+        };
+
+        let (history, now) = recorded(60, 600);
+        let (seconds, minutes) = history.intervals();
+        assert!(seconds.front().unwrap().end_sec <= now - 60);
+        assert!(seconds.front().unwrap().end_sec > now - 60 - 2);
+        assert!(minutes.front().unwrap().end_sec > now - 60 - 2);
+        assert!(minutes.front().unwrap().end_sec - 60 <= now - 60);
+
+        let (history, now) = recorded(HOUR.secs, 3 * HOUR.secs);
+        let graph = queries(&history, HOUR, now);
         assert!(
-            minutes.front().unwrap().ts_sec >= end - LONGEST_RANGE_SECS,
-            "그래프가 보여 주지 않는 기록이 남았습니다"
+            graph[..graph.len() - 1].iter().all(|count| *count == 60),
+            "보관 기간과 같은 길이의 그래프에 빈 구간이 있습니다: {graph:?}"
+        );
+        assert!(
+            queries(&history, DAY, now).iter().sum::<u64>() < 2 * HOUR.secs,
+            "보관 기간보다 오래된 기록이 남았습니다"
         );
     }
 
@@ -354,12 +395,16 @@ mod tests {
     /// The next process reads the history in one line, with the statistics line's limit, and keeps
     /// every interval of it.
     fn the_fullest_history_reads_back() {
-        let mut history = MetricHistory::default();
-        // On a minute, so the per-minute range holds one interval more.
-        let start = 999_999_960;
-        history.reset_baseline(MetricBucket::default(), start);
-        for now in start + 1..=start + LONGEST_RANGE_SECS + SECOND_RANGE_SECS {
-            history.sample(MetricBucket::default(), now);
+        let mut history = MetricHistory {
+            retention_secs: 30 * 24 * 60 * 60,
+            ..MetricHistory::default()
+        };
+        let start = 1_000_000_000;
+        // Ends past a minute, so that both ends of the per-minute range are partial. The second
+        // sample of the last second starts the next one.
+        let end = start + WEEK.reach_secs() + 100;
+        for now in (start..=end).chain([end]) {
+            history.sample(Totals::default(), now);
         }
         assert_eq!(history.seconds.len(), MAX_SECONDS);
         assert_eq!(history.minutes.len(), MAX_MINUTES);
@@ -367,8 +412,7 @@ mod tests {
             let count = intervals.len() as u64;
             for (index, bucket) in (0..).zip(intervals.iter_mut()) {
                 *bucket = MetricBucket {
-                    ts_sec: u64::MAX - count + index,
-                    span_secs: u64::MAX,
+                    end_sec: u64::MAX - count + index,
                     queries: u64::MAX,
                     blocked: u64::MAX,
                     latency_sum_us: u64::MAX,
@@ -398,14 +442,13 @@ mod tests {
     fn a_clock_moved_back_keeps_history_in_order() {
         let mut history = MetricHistory::default();
         let start = 1_000_000_000;
-        history.reset_baseline(MetricBucket::default(), start);
-        for now in start + 1..=start + 120 {
-            history.sample(MetricBucket::default(), now);
+        for now in start..=start + 120 {
+            history.sample(Totals::default(), now);
         }
         let back = start - 24 * 60 * 60;
         let end = back + 2 * 3_600;
         for now in back..=end {
-            history.sample(MetricBucket::default(), now);
+            history.sample(Totals::default(), now);
         }
         let (seconds, minutes) = history.intervals();
         for intervals in [seconds, minutes] {
@@ -413,75 +456,34 @@ mod tests {
                 intervals
                     .iter()
                     .zip(intervals.iter().skip(1))
-                    .all(|(earlier, later)| earlier.ts_sec < later.ts_sec),
+                    .all(|(earlier, later)| earlier.end_sec < later.end_sec),
                 "기록이 시간순이어야 합니다"
             );
+            assert!(
+                intervals.back().unwrap().end_sec <= end + 60,
+                "되돌린 시계보다 뒤의 기록이 남았습니다"
+            );
         }
-        assert!(
-            seconds.front().unwrap().ts_sec >= end - 3_600,
-            "한 시간보다 오래된 초 단위 기록이 남았습니다"
-        );
     }
 
     #[test]
     fn history_bins_stay_on_the_clock_between_refreshes() {
         let mut history = MetricHistory::default();
-        history.reset_baseline(MetricBucket::default(), 100_000);
         let mut total = 0;
-        for sec in 100_001..=103_620 {
+        for sec in 100_000..=103_980 {
             total += sec % 7;
-            history.sample(
-                MetricBucket {
-                    queries: total,
-                    ..MetricBucket::default()
-                },
-                sec,
-            );
+            history.sample(asked(total), sec);
         }
-        let queries = |now| {
-            let (width, points) = history.points(now, 3_600, 59);
-            assert_eq!(width, 60);
-            points.iter().map(|point| point.queries).collect::<Vec<_>>()
-        };
-        let first = queries(103_620);
+        let first = queries(&history, HOUR, 103_900);
         assert_eq!(
-            first,
-            queries(103_625),
-            "다시 계산해도 같은 구간은 같은 값이어야 합니다"
+            first[..first.len() - 1],
+            queries(&history, HOUR, 103_910)[..first.len() - 1],
+            "다시 계산해도 지난 구간은 같은 값이어야 합니다"
         );
         assert_eq!(
-            queries(103_680)[..58],
-            first[1..],
+            queries(&history, HOUR, 103_960)[..first.len() - 2],
+            first[1..first.len() - 1],
             "다음 구간으로 넘어가면 한 칸씩 밀려야 합니다"
         );
-        assert!(
-            first[0] > 0,
-            "가장 오래된 구간도 보관 범위 안에 있어야 합니다"
-        );
-    }
-
-    #[test]
-    fn history_bins_hold_whole_minutes() {
-        let mut history = MetricHistory::default();
-        let start = 1_000_020;
-        history.reset_baseline(MetricBucket::default(), start);
-        for minute in 1..=2 * 24 * 60 {
-            history.sample(
-                MetricBucket {
-                    queries: minute * 10,
-                    ..MetricBucket::default()
-                },
-                start + minute * 60,
-            );
-        }
-        let now = start + 2 * 24 * 60 * 60;
-        let (width, points) = history.points(now, 86_400, 59);
-        assert_eq!(width, 1_440);
-        assert!(
-            points[..58].iter().all(|point| point.queries == 240),
-            "구간마다 분 기록이 같은 수만큼 들어가야 합니다"
-        );
-        assert_eq!(points[0].ts_ms % 1_440_000, 0);
-        assert_eq!(points[58].ts_ms, now * 1_000);
     }
 }

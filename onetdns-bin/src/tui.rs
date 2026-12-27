@@ -466,8 +466,8 @@ impl Feed {
                 recent: self.rate.recent.iter().copied().collect(),
                 total: snapshot.total,
                 blocked: snapshot.blocked,
-                cache_hit_pct: snapshot.cache_hit_pct,
-                latency_ms: snapshot.avg_latency_ms,
+                cache_hit_pct: snapshot.cache_hit_pct(),
+                latency_ms: snapshot.avg_latency_ms(),
             }
         });
         let generation = self.generation.lock_recover().clone();

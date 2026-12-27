@@ -9,7 +9,7 @@ use onetdns_proto::RecordType;
 use crate::metrics::{channel, PersistOpts, RecorderOpts};
 
 fn process_stat_values(
-    client: &IpAddr,
+    client: &ClientNet,
     name: Option<&Name>,
     blocked_action: bool,
     top: &Arc<Mutex<TopCounters>>,
@@ -30,7 +30,7 @@ fn process_stat_values(
 fn bench_stat_top_batch_lock() {
     const BATCHES: usize = 128;
     const PER_BATCH: usize = 4096;
-    let client = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let client = ClientNet::of(Ipv4Addr::LOCALHOST.into(), None);
     let name = Name::from_str("stat.example.").unwrap();
 
     let per_event = || {
@@ -81,6 +81,41 @@ fn bench_stat_top_batch_lock() {
     eprintln!(
         "stat top lock: per_event={old_ns:.2}ns/event batched={new_ns:.2}ns/event speedup={:.2}x",
         old_ns / new_ns
+    );
+}
+
+#[test]
+/// Counts of one address and of a whole network must not read alike.
+fn a_masked_client_is_counted_as_its_network() {
+    let client = |text: &str, masked| ClientNet::of(text.parse().unwrap(), masked);
+    let prefixes = |v4, v6| AnonymizePrefixes { v4, v6 };
+    for (client, text) in [
+        (client("10.1.2.3", None), "10.1.2.3"),
+        (client("2001:db8::1", None), "2001:db8::1"),
+        (client("10.1.2.3", Some(prefixes(24, 48))), "10.1.2.0/24"),
+        (
+            client("2001:db8:1:2::3", Some(prefixes(24, 48))),
+            "2001:db8:1::/48",
+        ),
+        // Masking that leaves every bit leaves one address.
+        (client("10.1.2.3", Some(prefixes(32, 128))), "10.1.2.3"),
+    ] {
+        assert_eq!(client.to_string(), text);
+        assert_eq!(text.parse::<ClientNet>().unwrap(), client);
+    }
+
+    let mut top = TopCounters::default();
+    for (client, count) in [("10.1.2.3", 1), ("10.1.2.0/24", 2), ("10.1.0.0/16", 4)] {
+        top.clients.insert(client.parse().unwrap(), count);
+    }
+    top.mask_clients(prefixes(24, 48));
+    assert_eq!(
+        top.lists(8).clients,
+        [
+            ("10.1.0.0/16".to_string(), 4),
+            ("10.1.2.0/24".to_string(), 3)
+        ],
+        "더 넓게 가린 합계를 좁은 대역의 것으로 표시하면 안 됩니다"
     );
 }
 

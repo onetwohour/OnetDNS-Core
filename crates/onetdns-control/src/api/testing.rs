@@ -281,7 +281,11 @@ pub(super) fn test_state(admin: &str, readonly: &str) -> AppState {
             "{\"rules_total\":3,\"rules_applied\":2,\"rules_skipped\":1}".to_string()
         }),
         filter_top_rules: Box::new(|| {
-            "{\"enabled\":true,\"top\":[{\"rule\":\"ads.example.com\",\"hits\":3}]}".to_string()
+            concat!(
+                "{\"enabled\":true,\"top\":[{\"rule\":\"ads.example.com\",",
+                "\"kind\":\"block\",\"client\":null,\"hits\":3}]}"
+            )
+            .to_string()
         }),
         filter_sources: Box::new(|| {
             "{\"hits_enabled\":true,\"sources\":[{\"source\":\"listA\",\"rules\":1,\"hits\":2}]}"

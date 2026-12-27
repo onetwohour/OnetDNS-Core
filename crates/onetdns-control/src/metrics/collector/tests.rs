@@ -3,15 +3,16 @@ use onetdns_core::test_scratch::ScratchDir;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::atomic::AtomicU64;
 
-use onetdns_core::Transport;
+use onetdns_core::{unix_now, Transport};
 use onetdns_proto::{Name, RecordType};
 
 use crate::metrics::testing::{ask, logged_names, replayed, stored, with_store};
-use crate::metrics::{channel, Action, QueryName, Recorder, RecorderOpts};
+use crate::metrics::{channel, Action, GraphRange, QueryName, Recorder, RecorderOpts};
 use crate::querylog::record::{self, Entry, EventDiag, Rcode};
 
 fn history_queries(recorder: &Recorder) -> u64 {
-    let (_, points) = recorder.metrics().history(3_600, 60);
+    let hour = GraphRange::of(3_600).unwrap();
+    let points = recorder.metrics().history(hour, unix_now() + 1);
     points.iter().map(|point| point.queries).sum()
 }
 
@@ -37,12 +38,7 @@ fn a_successor_goes_on_counting_from_the_predecessor_state() {
     assert_eq!(snapshot.total, 7);
     assert_eq!(snapshot.blocked, 1);
     assert_eq!(snapshot.resolved, 6);
-    let udp = snapshot
-        .by_transport
-        .iter()
-        .find(|(name, _)| *name == Transport::Do53Udp.name())
-        .unwrap();
-    assert_eq!(udp.1, 7);
+    assert_eq!(snapshot.by_transport[Transport::Do53Udp.index()], 7);
     let top = stats.top(10);
     assert_eq!(top.domains[0], ("a1.example.".to_string(), 2));
     assert_eq!(top.blocked, [("a2.example.".to_string(), 1)]);

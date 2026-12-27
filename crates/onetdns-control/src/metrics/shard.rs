@@ -6,53 +6,8 @@ use std::sync::Mutex;
 
 use onetdns_core::{MutexExt, Transport};
 
+use super::totals::Totals;
 use super::Action;
-
-#[derive(Clone, Copy, Default)]
-/// Counts accumulated under a stats slot lock instead of global atomics per query.
-pub(super) struct StatCounters {
-    pub(super) total: u64,
-    pub(super) resolved: u64,
-    pub(super) blocked: u64,
-    pub(super) rewritten: u64,
-    pub(super) denied: u64,
-    pub(super) refused: u64,
-    pub(super) throttled: u64,
-    pub(super) servfail: u64,
-    pub(super) by_transport: [u64; Transport::COUNT],
-}
-
-impl StatCounters {
-    fn record(&mut self, transport: Transport, action: Action) {
-        self.total = self.total.saturating_add(1);
-        self.by_transport[transport.index()] =
-            self.by_transport[transport.index()].saturating_add(1);
-        let counter = match action {
-            Action::Resolved => &mut self.resolved,
-            Action::Blocked => &mut self.blocked,
-            Action::Rewritten => &mut self.rewritten,
-            Action::Denied => &mut self.denied,
-            Action::Refused => &mut self.refused,
-            Action::Throttled => &mut self.throttled,
-            Action::ServFail => &mut self.servfail,
-        };
-        *counter = counter.saturating_add(1);
-    }
-
-    fn add(&mut self, other: &Self) {
-        self.total = self.total.saturating_add(other.total);
-        self.resolved = self.resolved.saturating_add(other.resolved);
-        self.blocked = self.blocked.saturating_add(other.blocked);
-        self.rewritten = self.rewritten.saturating_add(other.rewritten);
-        self.denied = self.denied.saturating_add(other.denied);
-        self.refused = self.refused.saturating_add(other.refused);
-        self.throttled = self.throttled.saturating_add(other.throttled);
-        self.servfail = self.servfail.saturating_add(other.servfail);
-        for (total, value) in self.by_transport.iter_mut().zip(other.by_transport) {
-            *total = total.saturating_add(value);
-        }
-    }
-}
 
 /// Threads take shards in turn, so no lock or counter is shared by every core.
 const SHARDS: usize = 16;
@@ -79,9 +34,7 @@ pub(super) struct Shard {
 #[derive(Default)]
 struct ShardState {
     /// Kept when the collector empties the buffers.
-    counters: StatCounters,
-    /// Records a full buffer turned away: query log, then stats only.
-    dropped: [u64; 2],
+    counted: Totals,
     /// Query log records, back to back.
     log: Vec<u8>,
     log_count: u32,
@@ -101,13 +54,21 @@ impl ShardState {
         stat: bool,
     ) -> Result<bool, u64> {
         if stat {
-            self.counters.record(transport, action);
+            self.counted.record(transport, action);
         }
         let was_empty = self.log.is_empty() && self.stat.is_empty();
         let (buffer, cap, dropped) = if log {
-            (&mut self.log, SHARD_LOG_CAP, &mut self.dropped[0])
+            (
+                &mut self.log,
+                SHARD_LOG_CAP,
+                &mut self.counted.dropped_log_events,
+            )
         } else {
-            (&mut self.stat, SHARD_STAT_CAP, &mut self.dropped[1])
+            (
+                &mut self.stat,
+                SHARD_STAT_CAP,
+                &mut self.counted.dropped_stat_events,
+            )
         };
         if buffer.len() + record.len() > cap {
             *dropped = dropped.saturating_add(1);
@@ -160,6 +121,16 @@ impl Shard {
         Some(std::mem::take(&mut state.log_count) as usize)
     }
 
+    fn totals(&self) -> Totals {
+        Totals {
+            latency_sum_us: self.latency_sum_us.load(Ordering::Relaxed),
+            latency_count: self.latency_count.load(Ordering::Relaxed),
+            cache_hits: self.cache_hits.load(Ordering::Relaxed),
+            cache_lookups: self.cache_lookups.load(Ordering::Relaxed),
+            ..self.state.lock_recover().counted
+        }
+    }
+
     #[cfg(test)]
     pub(super) fn holds_records(&self) -> bool {
         let state = self.state.lock_recover();
@@ -185,34 +156,13 @@ impl Shards {
         self.0.iter()
     }
 
-    /// The counters of every shard, and the records they dropped: query log, then stats only.
-    pub(super) fn totals(&self) -> (StatCounters, [u64; 2]) {
-        let mut total = StatCounters::default();
-        let mut dropped = [0u64; 2];
-        for shard in self.0.iter() {
-            let state = shard.state.lock_recover();
-            total.add(&state.counters);
-            for (sum, value) in dropped.iter_mut().zip(state.dropped) {
-                *sum = sum.saturating_add(value);
-            }
+    /// What every shard counted.
+    pub(super) fn totals(&self) -> Totals {
+        let mut totals = Totals::default();
+        for shard in self.iter() {
+            totals.add(shard.totals());
         }
-        (total, dropped)
-    }
-
-    /// Latency sum and count, cache hits and lookups, over every shard.
-    pub(super) fn latency_and_cache(&self) -> [u64; 4] {
-        let mut out = [0u64; 4];
-        for shard in self.0.iter() {
-            for (total, counter) in out.iter_mut().zip([
-                &shard.latency_sum_us,
-                &shard.latency_count,
-                &shard.cache_hits,
-                &shard.cache_lookups,
-            ]) {
-                *total = total.saturating_add(counter.load(Ordering::Relaxed));
-            }
-        }
-        out
+        totals
     }
 }
 
@@ -298,7 +248,7 @@ mod tests {
         assert_eq!(state.log_count as usize, accepted - 1);
         assert!(state.log.len() <= SHARD_LOG_CAP);
         assert_eq!(
-            state.counters.total,
+            state.counted.total,
             accepted as u64 + 1,
             "버린 레코드도 세야 한다"
         );
@@ -308,10 +258,11 @@ mod tests {
             "샤드가 버린 수를 세지 않는다"
         );
         assert_eq!(
-            state.counters.total,
+            state.counted.total,
             accepted as u64 + 1,
             "통계 대상이 아니면 세지 않는다"
         );
-        assert_eq!(state.dropped, [2, 0]);
+        assert_eq!(state.counted.dropped_log_events, 2);
+        assert_eq!(state.counted.dropped_stat_events, 0);
     }
 }
