@@ -12,7 +12,7 @@ class TokensView extends View {
   }
   copyNewToken=async()=>{if(this.state.tokenSecret&&await this.copy(this.state.tokenSecret))this.toastMsg('새 토큰을 복사했습니다');};
   addToken=async()=>{const role=this.state.forms.tokRole==='admin'?'admin':'readonly';const r=await this.apiSend('/v1/tokens','POST',{role});if(r.ok&&r.body&&r.body.token){this.setState({tokenSecret:r.body.token});this.toastMsg('토큰을 발급했습니다');await this.loadTokens();}else this.toastMsg('발급 실패: '+this.errorText(r),true);};
-  removeToken=(id)=>async()=>{const token=this.state.tokens.find(x=>x.id===id);if(!await this.app.confirmDestructive(this.tr('{name} 토큰을 회수하시겠습니까?',{name:token&&token.name||id})))return;let index=-1,row=null;if(await this.app.api.optimistic('tokens',{apply:s=>{index=s.tokens.findIndex(x=>x.id===id);row=s.tokens[index]||null;return {tokens:s.tokens.filter(x=>x.id!==id)};},revert:s=>row?{tokens:this.app.api.listInsert(s.tokens,index,row)}:null,send:()=>this.apiSend('/v1/tokens','DELETE',{id}),reload:()=>this.loadTokens(),failure:'회수 실패: '}))this.toastMsg('토큰을 회수했습니다');};
+  removeToken=(id)=>async()=>{const token=this.state.tokens.find(x=>x.id===id);if(!await this.askConfirm(this.tr('{name} 토큰을 회수하시겠습니까?',{name:token&&token.name||id})))return;let index=-1,row=null;if(await this.app.api.optimistic('tokens',{apply:s=>{index=s.tokens.findIndex(x=>x.id===id);row=s.tokens[index]||null;return {tokens:s.tokens.filter(x=>x.id!==id)};},revert:s=>row?{tokens:this.app.api.listInsert(s.tokens,index,row)}:null,send:()=>this.apiSend('/v1/tokens','DELETE',{id}),reload:()=>this.loadTokens(),failure:'회수 실패: '}))this.toastMsg('토큰을 회수했습니다');};
   vals(){
     const s=this.state;
     const roleColor={admin:'var(--violet)',readonly:'var(--muted)'};
@@ -21,7 +21,7 @@ class TokensView extends View {
     return {
       isTokens:true,
       hasTokens:tokens.length>0,
-      tokRoleDD:this.app.mkDropdown('tokRole',s.forms.tokRole||'readonly',[['readonly','읽기 전용'],['admin','관리자']],(v)=>this.app.setForm('tokRole',v)),
+      tokRoleDD:this.picker('tokRole',this.t('권한'),s.forms.tokRole||'readonly',[['readonly','읽기 전용'],['admin','관리자']],(v)=>this.app.setForm('tokRole',v)),
       tokens, addToken:this.addToken, hasTokenSecret:!!s.tokenSecret, tokenSecret:s.tokenSecret||'', copyNewToken:this.copyNewToken
     };
   }

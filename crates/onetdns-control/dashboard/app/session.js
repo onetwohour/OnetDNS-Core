@@ -9,8 +9,8 @@ class Session extends Part {
   }
   reset(){ this._booted=false; }
   sessionResetPatch(connectionState,notice){
-    const {theme,lang,view,vw,quickSettingsOpen,qpsRange,loginEnabled,setupCodeFile,authRoute,forms}=this.state;
-    return {...this.app.freshState(),theme,lang,view,vw,quickSettingsOpen,qpsRange,loginEnabled,setupCodeFile,authRoute,
+    const {theme,lang,view,quickSettingsOpen,qpsRange,loginEnabled,setupCodeFile,authRoute,forms}=this.state;
+    return {...this.app.freshState(),theme,lang,view,quickSettingsOpen,qpsRange,loginEnabled,setupCodeFile,authRoute,
       authPending:false,connectionState:connectionState||'offline',loginNotice:notice||'',
       forms:{...forms,loginPassword:'',currentPassword:'',newPassword:'',confirmPassword:'',config:'',certPem:'',keyPem:'',revocationPem:'',cpKey:'',cpVal:'',rewriteDomain:'',rewriteAnswer:'',
         certFileName:'fullchain.pem 선택…',keyFileName:'privkey.pem 선택…',revocationFileName:'fullchain.pem 선택…',restoreFileName:'백업 파일 선택…'}};

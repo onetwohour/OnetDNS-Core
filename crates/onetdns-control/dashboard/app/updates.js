@@ -42,7 +42,7 @@ class Updates extends Part {
     const ask=kind==='apply'?this.tr('{version} 버전으로 업데이트할까요?',{version})
       :kind==='rollback'?this.tr('{version} 버전으로 되돌릴까요?',{version:previous}):'';
     const cluster=u.clustered!==true?'':this.t('이 노드는 클러스터에 속해 있습니다. 버전이 다른 노드끼리는 묶이지 않으므로, 모든 노드가 같은 버전이 될 때까지는 같은 버전의 노드가 과반인 쪽에서만 공유 설정을 바꿀 수 있습니다. 노드의 버전은 한 번에 하나씩 바꾸십시오.');
-    if(ask&&!await this.app.askConfirm(ask,cluster))return;
+    if(ask&&!await this.askConfirm(ask,cluster))return;
     const r=await this.apiSend('/v1/system/update/'+kind,'POST',kind==='apply'?{version}:undefined);
     if(!r.ok){this.loadUpdate();return this.toastMsg(this.updateFailure(kind)+': '+this.errorText(r),true);}
     const id=r.body&&r.body.id;
@@ -87,7 +87,7 @@ class Updates extends Part {
   }
   updateModel(){
     const s=this.state,u=s.update&&typeof s.update==='object'?s.update:null;
-    const channelDD=this.app.mkDropdown('updateChannel',u&&u.channel==='alpha'?'alpha':'stable',UPDATE_CHANNELS,this.setUpdateChannel);
+    const channelDD=this.picker('updateChannel',this.t('업데이트 채널'),u&&u.channel==='alpha'?'alpha':'stable',UPDATE_CHANNELS,this.setUpdateChannel);
     const empty={channelDD,canCheck:false,canApply:false,canRollback:false,busy:true,notice:'',noticeColor:'var(--accent)',noticeBg:'var(--accent-bg)',version:'—',checkLabel:'—',checkColor:'var(--fg2)',checkedAt:'',releaseUrl:'',applyLabel:'',rollbackLabel:''};
     if(!u)return {upd:empty,banner:'',bannerAction:false};
     const record=u.record&&typeof u.record==='object'?u.record:null;

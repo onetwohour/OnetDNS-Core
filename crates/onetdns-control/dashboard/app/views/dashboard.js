@@ -125,7 +125,7 @@ class DashboardView extends View {
   setQpsRange=(r)=>()=>{ this._snapY=true; this.setState({qpsRange:r},()=>this.app.stream.sendSocket({type:'history',range:r})); };
   vals(){
     const s=this.state,m=s.m;
-    const mobile = s.vw < 820;
+    const mobile = this.mobile;
     const VIS=58,W=600,H=100,tickSec=1;
     const rangeSec=s.qpsRange;
     const liveSec={60:48,300:300,3600:3600,86400:86400,604800:604800}[rangeSec]||60;

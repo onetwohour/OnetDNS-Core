@@ -88,6 +88,8 @@ const APP: &str = concat!(
     include_str!("../../dashboard/app/base.js"),
     include_str!("../../dashboard/app/validate.js"),
     include_str!("../../dashboard/app/language.js"),
+    include_str!("../../dashboard/app/overlays.js"),
+    include_str!("../../dashboard/app/toasts.js"),
     include_str!("../../dashboard/app/api.js"),
     include_str!("../../dashboard/app/session.js"),
     include_str!("../../dashboard/app/stream.js"),

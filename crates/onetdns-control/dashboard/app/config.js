@@ -74,7 +74,7 @@ class Config extends Part {
   // 속도 제한이 없는 공개 모드가 위험한 것과, 그것을 고를 수 있어야 하는 것은 다른
   // 얘기다. 위험은 서버가 알려 준다. 여기서 막지 않는다.
   toggleMode=async()=>{const cur=this.state.mode,next=cur==='personal'?'public':'personal';
-    if(next==='public'&&!await this.app.askConfirm('공개 모드로 바꾸면 인터넷 쪽에서도 이 서버에 질의할 수 있습니다. 계속할까요?'))return;
+    if(next==='public'&&!await this.askConfirm('공개 모드로 바꾸면 인터넷 쪽에서도 이 서버에 질의할 수 있습니다. 계속할까요?'))return;
     const ok=await this.cset({mode:next},{successMessage:next==='public'?'공개 모드로 전환했습니다':'개인 모드로 전환했습니다',errorPrefix:'모드 변경 실패'});
     if(ok)this.setState({mode:next});else this.setState({mode:cur});
   };
@@ -117,10 +117,10 @@ class Config extends Part {
   applyConfigDraft=async()=>{const draft={...(this.state.configDraft||{})};if(!Object.keys(draft).length)return;
     // 설정 화면에서 공개 모드를 고른 경우에도 모드 토글과 같은 경고를 거친다.
     const toPublic=String(draft.mode||'').toLowerCase()==='public'&&String((this.state.cfgApplied||{}).mode||'').toLowerCase()!=='public';
-    if(toPublic&&!await this.app.askConfirm('공개 모드로 바꾸면 인터넷 쪽에서도 이 서버에 질의할 수 있습니다. 계속할까요?'))return;
+    if(toPublic&&!await this.askConfirm('공개 모드로 바꾸면 인터넷 쪽에서도 이 서버에 질의할 수 있습니다. 계속할까요?'))return;
     if(!await this.withPublicOrigin(draft))return;
     const move=this.pageAddressChange(draft);
-    if(move&&!await this.app.askConfirm(move.message,move.detail))return;
+    if(move&&!await this.askConfirm(move.message,move.detail))return;
     const ok=await this.cset(draft,{successMessage:this.t('설정을 적용했습니다'),leave:move});if(ok)this.setState({configDraft:{},configDraftDirty:{}});};
   /**
    * HTTPS 수신 주소는 공개 주소로 들어온 요청에만 답하므로, 공개 주소가 비어 있으면 서버가 저장을
@@ -137,7 +137,7 @@ class Config extends Part {
     const host=names.map(n=>String(n??'').trim()).find(n=>n&&!n.startsWith('*'));
     if(!host){this.toastMsg('HTTPS 관리 화면은 관리 화면 공개 주소로 들어온 요청에만 답합니다. 관리 화면 공개 주소에 접속할 HTTPS 주소를 함께 입력하세요',true);return false;}
     const origin='https://'+host+(https.port===443?'':':'+https.port);
-    if(!await this.app.askConfirm('관리 화면 공개 주소도 함께 저장할까요?',this.tr('HTTPS 관리 화면은 관리 화면 공개 주소로 들어온 요청에만 답합니다. 공개 주소: {url}',{url:origin})))return false;
+    if(!await this.askConfirm('관리 화면 공개 주소도 함께 저장할까요?',this.tr('HTTPS 관리 화면은 관리 화면 공개 주소로 들어온 요청에만 답합니다. 공개 주소: {url}',{url:origin})))return false;
     draft.control_public_origins=[origin];
     this.stageConfig({control_public_origins:[origin]});
     return true;
@@ -181,7 +181,7 @@ class Config extends Part {
    * 항목 하나만 바꾼다고 보고 정한 것이라, 클라이언트 경로를 더하면서 캐시 설정을 바꾸는 것처럼 함께
    * 바꾼 항목에 따라 결과가 달라지고, 화면이 분류를 받은 뒤에 설정이 바뀌었을 수도 있다.
    */
-  confirmServiceRestart(keys){return this.app.askConfirm(this.t('이 설정을 적용하면 DNS 서비스를 다시 시작합니다. 계속하시겠습니까?'),this.configLabels(keys).join(', '));}
+  confirmServiceRestart(keys){return this.askConfirm(this.t('이 설정을 적용하면 DNS 서비스를 다시 시작합니다. 계속하시겠습니까?'),this.configLabels(keys).join(', '));}
   /** 적용하기 전에 같은 본문으로 변경 미리보기를 받아, 서비스를 다시 시작하는 변경이면 먼저 묻는다. */
   async cset(obj,options){
     const keys=Object.keys(obj||{});

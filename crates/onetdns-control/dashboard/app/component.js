@@ -1,12 +1,11 @@
-// The page: navigation, dialogs, notifications and what every view shares.
-
-// Notifications shown at once; the oldest goes first.
-const TOAST_LIMIT = 4;
+// The page: navigation, the theme and what every view shares.
 
 /** The page's data-dc-script calls this with support.js's base class. */
 function dashboardComponent(DCLogic) {
 class Component extends DCLogic {
   language=new Language(this);
+  overlays=new Overlays(this);
+  toasts=new Toasts(this);
   api=new Api(this);
   session=new Session(this);
   stream=new Stream(this);
@@ -18,13 +17,12 @@ class Component extends DCLogic {
     clients:new ClientsView(this),upstreams:new UpstreamsView(this),encryption:new EncryptionView(this),zones:new ZonesView(this),
     dhcp:new DhcpView(this),explain:new ExplainView(this),cluster:new ClusterView(this),operations:new OperationsView(this),
     settings:new SettingsView(this),account:new AccountView(this),tokens:new TokensView(this)};
-  parts=[this.language,this.api,this.session,this.stream,this.config,this.rules,this.updates,this.detail,...Object.values(this.views)];
+  parts=[this.language,this.overlays,this.toasts,this.api,this.session,this.stream,this.config,this.rules,this.updates,this.detail,...Object.values(this.views)];
   polls=[];
   t(s){ return this.language.t(s); }
   tr(s,vars){ return this.language.tr(s,vars); }
   openView(){ return this.views[this.state.view]; }
   every(ms,run){ this.polls.push(setInterval(run,ms)); }
-  _lastOverlayTrigger = null;
   freshState(){
     const state={
       theme:this.initialTheme(),
@@ -32,8 +30,7 @@ class Component extends DCLogic {
       // 폭 0은 "좁은 화면"이 아니라 "아직 배치되지 않음"이다. 숨은 탭이나 표시되지 않은
       // 틀에서 마운트되면 0이 오는데, 그것을 모바일로 읽으면 데스크톱에서 사이드바가
       // 사라진 채 고착된다.
-      vw:(typeof window!=='undefined'&&window.innerWidth>0?window.innerWidth:1280),
-      navOpen:false,helpOpen:false,accountOpen:false,dropdown:null,ddRect:{x:0,y:0,w:160},ddOptions:[],toasts:[],confirm:null,forms:{}
+      vw:window.innerWidth||1280,vh:window.innerHeight||800,forms:{}
     };
     for(const part of this.parts){
       const {forms,...own}=part.initial();
@@ -51,21 +48,12 @@ class Component extends DCLogic {
     // 이전 버전이 저장소에 넣어 둔 제어 토큰을 지운다. 이제 쓰지 않는 값이고, 남겨 두면
     // 스크립트가 읽을 수 있는 곳에 비밀이 그대로 있는 셈이다.
     try{localStorage.removeItem('onetdns_token');}catch(e){}
-    // 로그인 잠금은 첫 페인트부터 걸려 있어야 한다. rAF는 숨은 탭에서 돌지 않으므로
-    // 배경 탭으로 복원되면 그 사이 뒤 화면이 탭 순서에 남는다.
-    this.syncLoginGate();
-    requestAnimationFrame(()=>{this.syncNavAccessibility();this.syncLoginGate();this.language.localizeDom();});
-    this._onResize=()=>{if(window.innerWidth>0)this.setState({vw:window.innerWidth});};
+    requestAnimationFrame(this.language.localizeDom);
+    this._onResize=()=>{if(window.innerWidth>0)this.setState(s=>({vw:window.innerWidth,vh:window.innerHeight,navOpen:s.navOpen&&window.innerWidth<SIDEBAR_WIDTH}));};
     // 숨은 채로 마운트되면 배치가 늦어 resize가 오지 않을 수 있다. 보일 때 다시 측정한다.
     this._onVisible=()=>{if(document.visibilityState==='visible')this._onResize();};
     this._onSubmitEnter=(e)=>{if(e.key!=='Enter'||e.shiftKey||e.ctrlKey||e.altKey||e.metaKey||e.isComposing)return;const target=e.target;if(!target||target.tagName!=='INPUT'||!target.hasAttribute('data-dc-tpl'))return;const box=target.closest&&target.closest('[data-submit-enter]');if(!box)return;const submit=box.querySelector('[data-enter-submit]:not([disabled])');if(!submit||submit.offsetParent===null)return;e.preventDefault();e.stopImmediatePropagation();submit.click();};
-    this._onGlobalKeyDown=(e)=>{
-      if(this.state.dropdown&&['ArrowDown','ArrowUp','Home','End'].includes(e.key)){const popup=document.querySelector('[role="listbox"]');const items=popup?[...popup.querySelectorAll('[role="option"]')]:[];if(items.length){e.preventDefault();let index=Math.max(0,items.indexOf(document.activeElement));if(e.key==='ArrowDown')index=(index+1)%items.length;else if(e.key==='ArrowUp')index=(index-1+items.length)%items.length;else if(e.key==='Home')index=0;else index=items.length-1;items[index].focus();}return;}
-      const overlayId=this.state.drawer?'query-drawer':this.state.helpOpen?'help-dialog':this.state.accountOpen?'account-menu':(this.state.navOpen&&this.state.vw<=820)?'primary-navigation':null;
-      if(e.key==='Tab'&&overlayId){const root=document.getElementById(overlayId);if(root){const items=[...root.querySelectorAll('button:not([disabled]),a[href],input:not([disabled]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex="-1"])')].filter(el=>el.offsetParent!==null);if(items.length){const first=items[0],last=items[items.length-1];if(e.shiftKey&&document.activeElement===first){e.preventDefault();last.focus();}else if(!e.shiftKey&&document.activeElement===last){e.preventDefault();first.focus();}}}return;}
-      if(e.key==='Escape'&&this.state.confirm){e.preventDefault();return this.confirmCancel();}
-      if(e.key!=='Escape')return;if(this.state.dropdown){e.preventDefault();return this.closeDropdown();}if(this.state.drawer){e.preventDefault();return this.detail.closeDrawer();}if(this.state.helpOpen){e.preventDefault();return this.closeHelp();}if(this.state.accountOpen){e.preventDefault();return this.closeAccount();}if(this.state.navOpen){e.preventDefault();return this.closeNav();}};
-    this._onPopState=()=>{const view=this.viewFromLocation();if(view!==this.state.view)this.setState({view,navOpen:false,dropdown:null,ddOptions:[]});};
+    this._onPopState=()=>{const view=this.viewFromLocation();if(view!==this.state.view)this.show(view);};
     window.addEventListener('resize',this._onResize);
     document.addEventListener('visibilitychange',this._onVisible);
     window.addEventListener('popstate',this._onPopState);
@@ -73,67 +61,36 @@ class Component extends DCLogic {
     this._onBeforeUnload=(e)=>{if(Object.keys(this.state.configDraft||{}).length){e.preventDefault();e.returnValue='';}};
     window.addEventListener('beforeunload',this._onBeforeUnload);
     document.addEventListener('keydown',this._onSubmitEnter,true);
-    document.addEventListener('keydown',this._onGlobalKeyDown,true);
-    const initialView=this.viewFromLocation();if(initialView!==this.state.view)this.setState({view:initialView});
+    const initialView=this.viewFromLocation();if(initialView!==this.state.view)this.setState({view:initialView});else this.showTitle();
     try{
       const notice=sessionStorage.getItem('onetdns_notice')||'';
       if(notice==='update-restart'){sessionStorage.removeItem('onetdns_notice');this.setState({loginNotice:'OnetDNS가 업데이트로 다시 시작했습니다. 다시 로그인하세요'});}
-      else if(notice.startsWith('update-handoff:')){sessionStorage.removeItem('onetdns_notice');this.toastMsg(this.tr('{version} 버전으로 업데이트됨',{version:notice.slice('update-handoff:'.length)}));}
+      else if(notice.startsWith('update-handoff:')){sessionStorage.removeItem('onetdns_notice');this.toasts.show(this.tr('{version} 버전으로 업데이트됨',{version:notice.slice('update-handoff:'.length)}));}
     }catch(e){}
     this.session.checkAuth();
   }
   componentWillUnmount(){
     for(const poll of this.polls)clearInterval(poll);
     for(const part of this.parts)part.stop();
-    this.clearToastTimers();
     window.removeEventListener('resize',this._onResize);
     document.removeEventListener('visibilitychange',this._onVisible);
     window.removeEventListener('popstate',this._onPopState);
     window.removeEventListener('beforeunload',this._onBeforeUnload);
     document.removeEventListener('keydown',this._onSubmitEnter,true);
-    document.removeEventListener('keydown',this._onGlobalKeyDown,true);
   }
   componentDidUpdate(prevProps,prevState){
     const view=this.openView(),turned=!!prevState&&prevState.view!==this.state.view;
     view.updated(prevState);
-    // 탭 제목은 화면뿐 아니라 언어가 바뀔 때도 다시 만든다. 화면 전환 때만 만들면
-    // 언어를 바꾼 뒤에도 탭에는 이전 언어가 남아, 구간이 여럿일 때 찾을 수가 없다.
-    if((turned||prevState&&prevState.lang!==this.state.lang)&&typeof document!=='undefined')document.title=view.title()+' · OnetDNS';
-    if(turned&&this.state.loggedIn)view.opened();
-    if(prevState){
-      if(!prevState.helpOpen&&this.state.helpOpen)this.focusOverlay('help-dialog');
-      if(!prevState.accountOpen&&this.state.accountOpen)this.focusOverlay('account-menu');
-      if(!prevState.drawer&&this.state.drawer)this.focusOverlay('query-drawer');
-    }
-    this.syncReadonlyControls();this.syncNavAccessibility();this.syncLoginGate();requestAnimationFrame(this.language.localizeDom);
+    if(turned||prevState&&prevState.lang!==this.state.lang)this.showTitle();
+    if(turned&&this.state.loggedIn){view.opened();document.getElementById('main-content').scrollTop=0;document.getElementById('view-title').focus();}
+    this.overlays.updated(prevState);this.toasts.updated(prevState);
+    this.syncReadonlyControls();requestAnimationFrame(this.language.localizeDom);
   }
-  // 오류 문구는 서버 설명이 붙어 길다. 고정 2.6초로 지우면 다 읽기 전에 사라지고
-  // 토스트는 기록이 남지 않아 다시 볼 방법이 없다. 길이에 맞춰 머무는 시간을 늘린다.
-  // 오류 알림은 닫을 때까지 남고, 나머지는 잠시 뒤 사라진다. 마우스나 포커스가 올라가 있는 동안은
-  // 사라지지 않는다. 같은 알림이 다시 오면 쌓지 않고 맨 아래로 옮긴다.
-  toastTimers(){return this._toastTimers||(this._toastTimers=new Map());}
-  clearToastTimers(){for(const timer of this.toastTimers().values())clearTimeout(timer);this.toastTimers().clear();}
-  toastMsg(msg,bad,action){
-    const text=this.t(String(msg==null?'':msg)),toast={id:this._toastSeq=(this._toastSeq||0)+1,text,bad:!!bad,action:action||null};
-    this.setState(s=>({toasts:[...(s.toasts||[]).filter(x=>x.text!==text||x.bad!==toast.bad),toast].slice(-TOAST_LIMIT)}));
-    this.scheduleToast(toast);
-  }
-  scheduleToast(toast){
-    this.holdToast(toast.id);
-    if(toast.bad)return;
-    this.toastTimers().set(toast.id,setTimeout(()=>this.dismissToast(toast.id),toast.action?8000:2600));
-  }
-  holdToast(id){clearTimeout(this.toastTimers().get(id));this.toastTimers().delete(id);}
-  releaseToast(id){const toast=(this.state.toasts||[]).find(x=>x.id===id);if(toast)this.scheduleToast(toast);}
-  dismissToast(id){this.holdToast(id);this.setState(s=>({toasts:(s.toasts||[]).filter(x=>x.id!==id)}));}
-  runToastAction(id){const toast=(this.state.toasts||[]).find(x=>x.id===id);this.dismissToast(id);if(toast&&toast.action)toast.action.run();}
+  showTitle(){ document.title=this.openView().title()+' · OnetDNS'; }
   hasView(v){ return Object.prototype.hasOwnProperty.call(this.views,v); }
-  viewFromLocation(){if(typeof location==='undefined')return 'dashboard';const value=decodeURIComponent(String(location.hash||'').replace(/^#\/?/,''));return this.hasView(value)?value:'dashboard';}
-  go(v){return ()=>{if(!this.hasView(v))return;if(typeof history!=='undefined'&&this.viewFromLocation()!==v)history.pushState({view:v},'','#/'+encodeURIComponent(v));this.setState({view:v,navOpen:false,dropdown:null,ddOptions:[]});};}
-  toggleNav=(e)=>{this._lastOverlayTrigger=e&&e.currentTarget||this._lastOverlayTrigger;this.setState(s=>({navOpen:!s.navOpen}));};
-  closeNav=()=>this.setState({navOpen:false},()=>this.restoreOverlayFocus());
-  focusOverlay(id){requestAnimationFrame(()=>{const el=document.getElementById(id);if(el){const target=el.querySelector('button:not([disabled]),input:not([disabled]),select:not([disabled]),textarea:not([disabled]),[tabindex="0"]')||el;try{target.focus();}catch(e){}}});}
-  restoreOverlayFocus(){const target=this._lastOverlayTrigger;this._lastOverlayTrigger=null;if(target&&document.contains(target))requestAnimationFrame(()=>{try{target.focus();}catch(e){}});}
+  viewFromLocation(){ const id=location.hash.replace(/^#\/?/,''); return this.hasView(id)?id:'dashboard'; }
+  go(v){return ()=>{if(!this.hasView(v))return;if(v===this.state.view)return this.overlays.closeNav();history.pushState({view:v},'','#/'+v);this.show(v);};}
+  show(v){ this.setState({view:v,...this.overlays.leaveView()}); }
   /**
    * 읽기 전용 세션에서 변경 컨트롤을 잠근다.
    *
@@ -148,16 +105,6 @@ class Component extends DCLogic {
     for(const root of roots){
       root.querySelectorAll('button,input,textarea,select').forEach(el=>{const safe=!!el.closest('[data-readonly-safe]');if(readonly&&!safe){if(!el.disabled){el.__onetdnsReadonlyDisabled=true;el.disabled=true;el.setAttribute('aria-disabled','true');}}else if(el.__onetdnsReadonlyDisabled){el.disabled=false;el.removeAttribute('aria-disabled');delete el.__onetdnsReadonlyDisabled;}});
     }
-  }
-  syncNavAccessibility(){if(typeof document==='undefined')return;const nav=document.getElementById('primary-navigation');if(!nav)return;const hidden=this.state.vw<=820&&!this.state.navOpen;nav.inert=hidden||!this.state.loggedIn;nav.setAttribute('aria-hidden',(hidden||!this.state.loggedIn)?'true':'false');}
-  // 로그인 화면은 덮개일 뿐이라 그대로 두면 뒤의 대시보드가 탭 순서와 접근성 트리에
-  // 남는다. 키보드 사용자는 쓸 수 없는 화면을 스물몇 번 지나야 토큰 입력란에 닿는다.
-  syncLoginGate(){
-    if(typeof document==='undefined')return;
-    const content=document.getElementById('app-content');const locked=!this.state.loggedIn;
-    if(content){content.inert=locked;content.setAttribute('aria-hidden',locked?'true':'false');}
-    if(locked&&!this._loginFocused){this._loginFocused=true;this.focusOverlay('login-gate');}
-    if(!locked)this._loginFocused=false;
   }
   ic(name){
     const P={
@@ -202,7 +149,7 @@ class Component extends DCLogic {
   navModel(){
     const item=(id)=>{
       const active=this.state.view===id,view=this.views[id];
-      return { id,label:view.title(),
+      return { id,label:view.title(),current:active?'page':undefined,
         icon:this.ic(view.icon),
         onClick:this.go(id),
         style:`display:flex;align-items:center;gap:11px;width:100%;padding:9px 11px;margin-bottom:1px;border-radius:3px;border:0;cursor:pointer;font:inherit;font-size:13px;font-weight:${active?'700':'500'};text-align:left;background:${active?'var(--accent-bg)':'transparent'};color:${active?'var(--accent)':'var(--fg2)'};transition:background .12s`
@@ -233,65 +180,20 @@ class Component extends DCLogic {
     this.applyDocumentTheme(next);
     return {theme:next};
   });
-  toggleHelp=(e)=>{this._lastOverlayTrigger=e&&e.currentTarget||document.activeElement;this.setState(s=>({helpOpen:!s.helpOpen,accountOpen:false}));};
-  closeHelp=()=>this.setState({helpOpen:false},()=>this.restoreOverlayFocus());
-  toggleAccount=(e)=>{this._lastOverlayTrigger=e&&e.currentTarget||document.activeElement;this.setState(s=>({accountOpen:!s.accountOpen,helpOpen:false}));};
-  closeAccount=()=>this.setState({accountOpen:false},()=>this.restoreOverlayFocus());
-  goAccount=()=>{this.closeAccount();this.go('account')();};
-  goTokens=()=>{this.closeAccount();this.go('tokens')();};
+  goAccount=()=>{this.overlays.closeAccount();this.go('account')();};
+  goTokens=()=>{this.overlays.closeAccount();this.go('tokens')();};
   setForm(k,v){ this.setState(s=>({forms:{...s.forms,[k]:v}})); }
-  closeDropdown=()=>this.setState({dropdown:null,ddOptions:[]},()=>{const t=this._dropdownTrigger;this._dropdownTrigger=null;if(t&&document.contains(t))try{t.focus();}catch(e){}});
-  mkDropdown(id,value,pairs,onPick){
-    const open=this.state.dropdown===id;
-    const found=pairs.find(p=>p[0]===value);
-    const opts=pairs.map(([v,l])=>({value:v,label:this.t(l),check:v===value,
-      onSelect:()=>{onPick(v);this.closeDropdown();},
-      style:`display:flex;align-items:center;gap:8px;width:100%;text-align:left;padding:9px 12px;border:0;background:${v===value?'var(--accent-bg)':'transparent'};color:${v===value?'var(--accent)':'var(--fg2)'};font:inherit;font-size:13px;font-weight:${v===value?'700':'500'};cursor:pointer;border-radius:3px`}));
-    const toggle=(e)=>{let rect=this.state.ddRect;if(e&&e.currentTarget){this._dropdownTrigger=e.currentTarget;const r=e.currentTarget.getBoundingClientRect();rect={x:r.left,y:r.bottom,w:r.width};}this.setState(state=>state.dropdown===id?{dropdown:null,ddOptions:[]}:{dropdown:id,ddRect:rect,ddOptions:opts},()=>{if(this.state.dropdown===id)requestAnimationFrame(()=>{const popup=document.querySelector('[role="listbox"]');const target=popup&&(popup.querySelector('[aria-selected="true"]')||popup.querySelector('[role="option"]'));if(target)target.focus();});});};
-    return {
-      open, label:this.t((found||pairs[0]||['',''])[1]), ariaLabel:this.tr('{label} 선택',{label:this.t((found||pairs[0]||['',''])[1])}), toggle,
-      keyDown:(event)=>{if(event.key==='Enter'||event.key===' '||event.key==='ArrowDown'){event.preventDefault();toggle(event);}else if(event.key==='Escape'){event.preventDefault();this.closeDropdown();}}
-    };
-  }
-  /**
-   * 화면 안에서 묻는다. 브라우저 기본 대화상자는 렌더러를 전부 멈추고, 화면 밖에
-   * 떠서 이 콘솔의 것으로 보이지도 않는다.
-   */
-  askConfirm(message,detail){
-    if(typeof window==='undefined')return Promise.resolve(true);
-    return new Promise(resolve=>{
-      this._confirmResolve=resolve;
-      this._lastOverlayTrigger=document.activeElement;
-      this.setState({confirm:{message:this.t(message),detail:String(detail||'')}},()=>{
-        const ok=document.querySelector('[data-confirm-ok]');
-        if(ok)ok.focus();
-      });
-    });
-  }
-  closeConfirm(ok){
-    const resolve=this._confirmResolve;
-    this._confirmResolve=null;
-    this.setState({confirm:null},()=>{this.restoreOverlayFocus();if(resolve)resolve(!!ok);});
-  }
-  confirmOk=()=>this.closeConfirm(true);
-  confirmCancel=()=>this.closeConfirm(false);
-  confirmDestructive(message){return this.askConfirm(message);}
   onForm=(e)=>{ const k=e.target.dataset.k, val=e.target.value; this.setState(s=>({forms:{...s.forms,[k]:val}})); };
   renderVals(){
     const s=this.state;
     const tok=this.themeTokens();
-    const mobile = s.vw < 820;
+    const mobile=this.overlays.mobile;
     const shell=Object.assign({}, tok, {display:'flex',minHeight:'100vh',background:'var(--bg)',color:'var(--fg)',fontFamily:"var(--font-sans)",fontSize:(mobile?'13px':'14px')});
     const modeBg = s.mode==='personal'?'var(--accent-bg)':'var(--violet-bg)';
     const modeIcon = React.createElement('svg',{width:16,height:16,viewBox:'0 0 24 24',fill:'none',stroke:s.mode==='personal'?'var(--accent)':'var(--violet)','strokeWidth':1.7,'strokeLinecap':'round','strokeLinejoin':'round'},
       React.createElement('path',{d:s.mode==='personal'?'M5 21V10l7-5 7 5v11M9 21v-6h6v6':'M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18ZM3 12h18'}));
     const view=this.openView();
-    const toastStackStyle=`position:fixed;left:50%;bottom:26px;transform:translateX(-50%);z-index:100;display:flex;flex-direction:column;align-items:center;gap:8px;width:max-content;max-width:min(92vw,620px)`;
-    const toastStyle=bad=>`max-width:100%;display:flex;align-items:flex-start;gap:9px;padding:11px 9px 11px 17px;border-radius:3px;background:var(--surface);border:1px solid var(--border);border-left:3px solid ${bad?'var(--block)':'var(--ok)'};box-shadow:0 12px 40px rgba(13,18,30,.2);font-size:13px;font-weight:600;color:var(--fg);animation:odToast .2s ease`;
-    const toastIcon=bad=>React.createElement('svg',{width:16,height:16,viewBox:'0 0 24 24',fill:'none',stroke:bad?'var(--block)':'var(--ok)','strokeWidth':1.85,'strokeLinecap':'round','strokeLinejoin':'round'},React.createElement('path',{d:bad?'M12 8v5m0 3h.01M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18Z':'M20 6 9 17l-5-5'}));
-    const toasts=(s.toasts||[]).map(x=>({id:x.id,text:x.text,role:x.bad?'alert':'status',live:x.bad?'assertive':'polite',style:toastStyle(x.bad),icon:toastIcon(x.bad),
-      action:!!x.action,actionLabel:x.action?x.action.label:'',onAction:()=>this.runToastAction(x.id),onClose:()=>this.dismissToast(x.id),
-      onHold:()=>this.holdToast(x.id),onRelease:()=>this.releaseToast(x.id),closeLabel:this.t('알림 닫기')}));
+    const langDD=this.overlays.picker('lang',this.t('언어'),s.lang,LANGUAGES,this.language.setLang);
     const configStatus=s.configStatus||{in_sync:true,changed_keys:[]};
     // 확인 실패도 배너로 드러낸다. 어긋남과 구분해 문구·적용 버튼을 달리한다.
     const configCheckFailed=configStatus.check_failed===true;
@@ -319,40 +221,35 @@ class Component extends DCLogic {
       loginKeyDown:this.session.loginKeyDown,
       connectionLabel:this.t({online:'연결됨',connecting:'연결 중',degraded:'일부 오류',offline:'연결 끊김','auth-expired':'인증 만료'}[s.connectionState]||'상태 불명'), connectionColor:s.connectionState==='online'?'var(--ok)':s.connectionState==='connecting'?'var(--warn)':'var(--block)',
       accountInitial:((s.account.display||this.t('계정'))||'?').slice(0,1).toUpperCase(), accountRoleLabel:this.t(s.authRole==='admin'?'관리자 · 전체 변경 권한':s.authRole==='readonly'?'읽기 전용 · 조회 권한':'인증되지 않음'),
-      mobile, desktop:!mobile, navOpen:s.navOpen, navHidden:mobile&&!s.navOpen,
+      mobile, desktop:!mobile,
       sideStyle: mobile
-        ? `width:266px;flex:0 0 266px;display:flex;flex-direction:column;background:var(--surface);border-right:1px solid var(--border);height:100vh;position:fixed;top:0;left:0;z-index:90;transform:translateX(${s.navOpen?'0':'-101%'});transition:transform .25s ease;box-shadow:${s.navOpen?'8px 0 40px rgba(0,0,0,.25)':'none'}`
+        ? `width:266px;flex:0 0 266px;display:flex;flex-direction:column;background:var(--surface);border-right:1px solid var(--border);height:100vh;max-height:100dvh;position:fixed;top:0;left:0;z-index:90;transform:translateX(${s.navOpen?'0':'-101%'});transition:transform .25s ease;box-shadow:${s.navOpen?'8px 0 40px rgba(0,0,0,.25)':'none'}`
         : `width:248px;flex:0 0 248px;display:flex;flex-direction:column;background:var(--surface);border-right:1px solid var(--border);height:100vh;position:sticky;top:0`,
-      navBackdrop: (mobile&&s.navOpen)?React.createElement('div',{onClick:this.closeNav,style:{position:'fixed',inset:0,background:'rgba(0,0,0,.42)',zIndex:89}}):null,
-      toggleNav:this.toggleNav,
       mainPad: mobile?'18px 16px 36px':'30px 34px 40px',
       titleSize: mobile?'18px':'23px',
-      helpPopPos: mobile?'position:fixed;top:56px;left:12px;right:12px;width:auto':'position:fixed;top:84px;left:282px;width:388px;max-width:calc(100vw - 60px)',
       headerPad: mobile?'0 16px':'0 34px',
       headerH: mobile?'62px':'80px',
       g2: mobile?'1fr':'1fr 1fr',
       g3: mobile?'1fr':'repeat(3,minmax(0,1fr))',
       nav:this.navModel(),
       viewTitle:view.title(), viewSub:view.subtitle(),
-      toggleTheme:this.toggleTheme, themeIcon:this.themeIconEl(), themeTitle:this.t('테마 전환'),
-      langDD:this.mkDropdown('lang',s.lang,LANGUAGES,this.language.setLang), langLabel:({ko:'KO',en:'EN',ja:'JA',zh:'ZH'})[s.lang]||'KO', langTitle:this.t('언어 전환'),
+      toggleTheme:this.toggleTheme, themeIcon:this.themeIconEl(), themeTitle:this.t(s.theme==='dark'?'밝은 테마로 전환':'어두운 테마로 전환'),
+      langDD, langLabel:s.lang.toUpperCase(), langTitle:langDD.name+' ('+s.lang.toUpperCase()+')',
       toggleMode:this.config.toggleMode, modeBg, modeIcon,
-      confirmOpen:!!s.confirm, confirmMessage:s.confirm?s.confirm.message:'', confirmDetail:s.confirm?s.confirm.detail:'',
-      onConfirmOk:this.confirmOk, onConfirmCancel:this.confirmCancel,
       modeLabel:s.mode==='personal'?this.t('개인 모드'):this.t('공개 모드'),
-      toggleHelp:this.toggleHelp, closeHelp:this.closeHelp, helpOpen:s.helpOpen, helpText:view.help(), helpIcon:this.ic(view.icon),
-      toggleAccount:this.toggleAccount, closeAccount:this.closeAccount, accountOpen:s.accountOpen, accountName:s.account.display||this.t('계정'),
+      helpText:view.help(), helpIcon:this.ic(view.icon),
+      accountName:s.account.display||this.t('계정'),
       goAccount:this.goAccount, goTokens:this.goTokens, logout:this.session.logout, login:this.session.login, loggedOut:!s.loggedIn,
       forms:s.forms,
       onForm:this.onForm,
       drawerOpen:!!s.drawer, closeDrawer:this.detail.closeDrawer,
       drawerBody:this.detail.drawerBodyEl(),
-      toasts, hasToasts:toasts.length>0, toastStackStyle,
       readOnly:s.authRole==='readonly', mutationBusy:Object.keys(s.mutationPending||{}).length>0, activityShown:s.filterApplying||Object.keys(s.mutationPending||{}).length>0, activityLabel:this.t(s.filterApplying?'필터 적용 중…':'처리 중…'),
-      ddPopStyle:`position:fixed;top:${s.ddRect.y+6}px;left:${Math.max(8,Math.min(s.ddRect.x,(s.vw||1280)-Math.max(s.ddRect.w,160)-8))}px;min-width:${Math.max(s.ddRect.w,160)}px;max-height:260px;overflow:auto;z-index:71;background:var(--surface2);border:1px solid var(--border);border-radius:4px;box-shadow:0 16px 40px rgba(40,33,20,.22);padding:6px;animation:odSlideIn .12s ease`, ddOptions:s.ddOptions||[], dropdownOpen:!!s.dropdown, closeDropdown:this.closeDropdown,
       updateBanner:updateView.banner, updateBannerAction:updateView.bannerAction, goUpdate:this.updates.goUpdate,
       hasConfigDraft:Object.keys(s.configDraft||{}).length>0, configDraftCount:Object.keys(s.configDraft||{}).length.toLocaleString(this.language.locale()), configDraftNames:this.config.configLabels(Object.keys(s.configDraft||{})).join(', '), applyConfigDraft:this.config.applyConfigDraft, discardConfigDraft:this.config.discardConfigDraft,
-      ...view.vals()
+      ...view.vals(),
+      ...this.toasts.vals(),
+      ...this.overlays.vals()
     };
   }
 }

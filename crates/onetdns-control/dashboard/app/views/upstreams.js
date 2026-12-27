@@ -66,7 +66,7 @@ class UpstreamsView extends View {
   removeRoot=(id)=>async()=>{
     const target=this.state.rootServers.find(r=>r.id===id);
     if(!target||target.canonical)return;
-    if(!await this.app.confirmDestructive(this.tr('{addr} 주소를 지울까요?',{addr:target.ip})))return;
+    if(!await this.askConfirm(this.tr('{addr} 주소를 지울까요?',{addr:target.ip})))return;
     this.applyRootRows(this.state.rootServers.filter(r=>r.id!==id));
     this.toastMsg('루트 서버를 지웠습니다. 변경 적용을 눌러야 반영됩니다');
   };
@@ -112,7 +112,7 @@ class UpstreamsView extends View {
     this.toastMsg(dead.length?`${this.t('업스트림 DNS 서버를 추가했습니다')} (${added.length}) · ${this.t('응답하지 않는 업스트림 DNS 서버')}: ${dead.join(', ')}`:`${this.t('업스트림 DNS 서버를 추가했습니다')} (${added.length})`,dead.length>0);
   };
   removeUpstream=(id)=>async()=>{
-    const u=this.state.upstreams.find(x=>x.id===id);if(!u||!await this.app.confirmDestructive(this.tr('{name} 업스트림 DNS 서버를 삭제하시겠습니까?',{name:u.addr})))return;
+    const u=this.state.upstreams.find(x=>x.id===id);if(!u||!await this.askConfirm(this.tr('{name} 업스트림 DNS 서버를 삭제하시겠습니까?',{name:u.addr})))return;
     let index=-1;
     const ok=await this.app.api.optimistic('upstreams',{apply:s=>{index=s.upstreams.findIndex(x=>x.addr===u.addr);return {upstreams:s.upstreams.filter(x=>x.addr!==u.addr)};},revert:s=>({upstreams:this.app.api.listInsert(s.upstreams,index,u)}),send:()=>this.apiSend('/v1/upstreams','DELETE',{addr:u.addr}),reload:()=>Promise.all([this.app.config.loadConfigState(),this.loadUpstreams()]),failure:this.t('삭제')+' '+this.t('실패')+': '});
     if(ok){this._upstreamProbeRun=(this._upstreamProbeRun||0)+1;this.toastMsg(this.t('업스트림 DNS 서버를 삭제했습니다'));}

@@ -18,11 +18,11 @@ class QueryLogView extends View {
     if(prevState&&this.state.loggedIn&&(prevState.view!=='querylog'||this.qlSearchKey(prevState.forms)!==this.qlSearchKey(this.state.forms)))this.scheduleQlSearch();
   }
   qlDropdowns(){ const f=this.state.forms,pick=k=>v=>this.app.setForm(k,v); return [
-    this.app.mkDropdown('qlTransport',f.qlTransport,[['all','모든 전송'],...Object.entries(TRANSPORT).map(([key,T])=>[key,T.label])],pick('qlTransport')),
-    this.app.mkDropdown('qlRcode',f.qlRcode,[['all','모든 응답 코드'],...QL_RCODES.map(c=>[c,c])],pick('qlRcode')),
-    this.app.mkDropdown('qlQtype',f.qlQtype,[['all','모든 유형'],...QL_QTYPES.map(t=>[t,t])],pick('qlQtype')),
-    this.app.mkDropdown('qlFlag',f.qlFlag,[['all','모든 플래그'],['cache_hit','캐시 적중'],['!cache_hit','캐시 미적중'],...DNS_FLAGS,['authenticated','인증된 클라이언트']],pick('qlFlag')),
-    this.app.mkDropdown('qlRange',f.qlRange,[['all','모든 기간'],...QL_RANGES,['custom','직접 지정']],pick('qlRange'))
+    this.picker('qlTransport',this.t('전송'),f.qlTransport,[['all','모든 전송'],...Object.entries(TRANSPORT).map(([key,T])=>[key,T.label])],pick('qlTransport')),
+    this.picker('qlRcode',this.t('응답 코드'),f.qlRcode,[['all','모든 응답 코드'],...QL_RCODES.map(c=>[c,c])],pick('qlRcode')),
+    this.picker('qlQtype',this.t('유형'),f.qlQtype,[['all','모든 유형'],...QL_QTYPES.map(t=>[t,t])],pick('qlQtype')),
+    this.picker('qlFlag',this.t('DNS 플래그'),f.qlFlag,[['all','모든 플래그'],['cache_hit','캐시 적중'],['!cache_hit','캐시 미적중'],...DNS_FLAGS,['authenticated','인증된 클라이언트']],pick('qlFlag')),
+    this.picker('qlRange',this.t('기간'),f.qlRange,[['all','모든 기간'],...QL_RANGES,['custom','직접 지정']],pick('qlRange'))
   ]; }
   setQlAction=(a)=>()=>this.setState(s=>({forms:{...s.forms,qlAction:a}}));
   /**
@@ -66,7 +66,7 @@ class QueryLogView extends View {
     const rows=(r.body.queries||[]).map(ev=>this.app.stream.transform(ev)),next=r.body.next_before==null?null:r.body.next_before;
     this.setState(s=>({qlSearch:{key,params,rows:(more&&s.qlSearch?s.qlSearch.rows:[]).concat(rows),next}}));
   }
-  clearLog=async()=>{if(!await this.app.confirmDestructive('서버의 최근 질의 로그를 모두 삭제하시겠습니까?'))return;const r=await this.apiSend('/v1/querylog/clear','POST');if(r.ok){this.setState({log:[],qlSearch:null});this.toastMsg('서버의 최근 질의 로그를 비웠습니다');}else this.toastMsg('로그 삭제 실패: '+this.errorText(r),true);};
+  clearLog=async()=>{if(!await this.askConfirm('서버의 최근 질의 로그를 모두 삭제하시겠습니까?'))return;const r=await this.apiSend('/v1/querylog/clear','POST');if(r.ok){this.setState({log:[],qlSearch:null});this.toastMsg('서버의 최근 질의 로그를 비웠습니다');}else this.toastMsg('로그 삭제 실패: '+this.errorText(r),true);};
   /**
    * 질의 로그가 비어 있는 이유는 셋이고 대응이 다르다. 아무 말도 없으면 로그가 꺼진
    * 것과 DNS가 죽은 것을 구분할 수 없다.

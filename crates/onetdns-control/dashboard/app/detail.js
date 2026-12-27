@@ -57,11 +57,10 @@ class Detail extends Part {
     if(ev.latencyUs>0) stages.push({label:'처리시간',val:ev.latency});
     if(key==='rewritten'&&ev.detail&&ev.detail!==ev.answers) stages.push({label:'재작성 응답',val:ev.detail});
     if(ev.answers||key==='rewritten') stages.push({label:'응답',val:ev.answers||'없음'});
-    this.app._lastOverlayTrigger=typeof document!=='undefined'?document.activeElement:null;
     const qname=ev.name,qtype=ev.qtype;
-    this.setState({drawer:{qname,qtype,client:ev.ip||ev.client,decision:key,decisionLabel:a.label,decisionColor:a.c,rcode,stages}});
+    this.app.overlays.open('query-drawer',{drawer:{qname,qtype,client:ev.ip||ev.client,decision:key,decisionLabel:a.label,decisionColor:a.c,rcode,stages}});
   };
-  closeDrawer=()=>this.setState({drawer:null},()=>this.app.restoreOverlayFocus());
+  closeDrawer=()=>this.app.overlays.close('query-drawer',{drawer:null});
   // 규칙을 바꾼 뒤 조회 결과를 다시 받는다. 버튼 이름만 바뀌고 상태·필터 열이 이전 값으로
   // 남으면 차단했는데 "정상 응답"이 그대로 보인다.
   refreshExplainPanel=async()=>{const d=this.state.pageExplain;if(!d)return;const x=await this.explainData(d.qname,d.qtype,d.client);if(x)this.setState({pageExplain:x});};

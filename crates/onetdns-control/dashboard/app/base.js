@@ -37,14 +37,23 @@ function switchStyle(on,[width,height,inset],color='var(--accent)',off='var(--su
 }
 const SWITCH_SMALL = [36,21,2], SWITCH = [38,22,2], SWITCH_LARGE = [44,26,3];
 
+// The sidebar stays beside the page from this width up; on a narrower window it opens over it.
+const SIDEBAR_WIDTH = 820;
+
 /** One responsibility of the page. `app` is the component, which holds the state and the other parts. */
 class Part {
   constructor(app){ this.app=app; }
   get state(){ return this.app.state; }
   setState(patch,done){ this.app.setState(patch,done); }
+  get mobile(){ return this.state.vw<SIDEBAR_WIDTH; }
   t(s){ return this.app.language.t(s); }
   tr(s,vars){ return this.app.language.tr(s,vars); }
-  toastMsg(msg,bad,action){ this.app.toastMsg(msg,bad,action); }
+  toastMsg(msg,bad,action){ this.app.toasts.show(msg,bad,action); }
+  /** Whether the user agrees. `detail` goes under the question as it is. */
+  askConfirm(message,detail){ return this.app.overlays.ask(message,detail); }
+  picker(id,name,value,pairs,onPick){ return this.app.overlays.picker(id,name,value,pairs,onPick); }
+  /** Empties the inputs that still hold what was sent; what was typed meanwhile stays. */
+  clearSent(sent){ this.setState(s=>({forms:{...s.forms,...Object.fromEntries(Object.keys(sent).filter(k=>s.forms[k]===sent[k]).map(k=>[k,'']))}})); }
   apiGet(path,background){ return this.app.api.apiGet(path,background); }
   apiSend(path,method,body,options){ return this.app.api.apiSend(path,method,body,options); }
   errorText(r){ return this.app.api.errorText(r); }

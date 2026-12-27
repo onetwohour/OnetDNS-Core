@@ -4,9 +4,9 @@ const LANGUAGES = [['ko','한국어'],['en','English'],['ja','日本語'],['zh',
 
 class Language extends Part {
   initial(){
-    return {
-      lang:this.normalizeLang((typeof localStorage!=='undefined' && localStorage.getItem('onetdns_lang')) || (typeof navigator!=='undefined'?navigator.language:'ko'))
-    };
+    let saved='';
+    try{saved=localStorage.getItem('onetdns_lang');}catch(e){}
+    return {lang:this.normalizeLang(saved||(typeof navigator!=='undefined'?navigator.language:'ko'))};
   }
   // 현재 언어로 번역. API가 제공하는 i18n 메타데이터를 우선하고,
   // 고정 UI 문자열은 이 사전을 사용한다. 미등록 문장은 한국어 원문으로 남긴다.

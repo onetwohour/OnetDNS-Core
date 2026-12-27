@@ -58,7 +58,7 @@ class SettingsView extends View {
   schemaSetNum=(key)=>(e)=>{const raw=String(e.target.value);this.app.config.stageConfig({[key]:raw===''?null:raw});};
   schemaCommitNum=(key)=>(e)=>{const raw=String(e.target.value).trim();if(raw==='')return;const n=Number(raw);if(!Number.isSafeInteger(n))return this.toastMsg('정수를 입력하세요',true);this.app.config.stageConfig({[key]:n});};
   /** Typing pins the unit shown, so the box does not switch units mid-edit. */
-  unitInput(key,units,value,stage){
+  unitInput(key,label,units,value,stage){
     const [suffix,factor]=this.app.config.unitStep(key,units,value),typed=(this.state.unitText||{})[key],v=Number(value);
     const text=typed!=null?typed:value==null||value===''?'':Number.isSafeInteger(v)?String(v/factor):String(value);
     const set=(raw,size)=>{const s=String(raw).trim();if(s==='')return stage(null);if(!/^\d+$/.test(s))return;const n=Number(s)*size;if(Number.isSafeInteger(n))stage(n);};
@@ -66,7 +66,7 @@ class SettingsView extends View {
       value:text,
       onInput:(e)=>{const raw=e.target.value;this.setState(st=>({unitPick:{...st.unitPick,[key]:suffix},unitText:{...st.unitText,[key]:raw}}));set(raw,factor);},
       onBlur:(e)=>{const raw=String(e.target.value).trim();this.setState(st=>{const unitText={...st.unitText};delete unitText[key];return {unitText};});if(raw!==''&&!/^\d+$/.test(raw))this.toastMsg('정수를 입력하세요',true);},
-      unitDd:this.app.mkDropdown('unit_'+key,suffix,units.map(([name])=>[name,this.unitName(name)]),(name)=>{const unit=units.find(([u])=>u===name);if(!unit)return;this.setState(st=>({unitPick:{...st.unitPick,[key]:name}}));if(text!=='')set(text,unit[1]);})
+      unitDd:this.picker('unit_'+key,this.tr('{label} 단위',{label}),suffix,units.map(([name])=>[name,this.unitName(name)]),(name)=>{const unit=units.find(([u])=>u===name);if(!unit)return;this.setState(st=>({unitPick:{...st.unitPick,[key]:name}}));if(text!=='')set(text,unit[1]);})
     };
   }
   // 비밀 설정은 기존 값을 화면에 되돌려주지 않으므로, 빈 입력란은 "지운다"가 아니라
@@ -106,7 +106,7 @@ class SettingsView extends View {
       if(fd.kind==='bool'){ const on=(cur===true||cur==='true'); row.boolValue=on; row.toggleLabel=this.tr(on?'{label} 끄기':'{label} 켜기',{label}); Object.assign(row,switchStyle(on,SWITCH,'var(--accent)','var(--border)')); row.onToggle=this.schemaToggle(fd.key); }
       else if(fd.kind==='int'){
         const units=Array.isArray(fd.units)?fd.units:[];
-        if(units.length){ const u=this.unitInput(fd.key,units,cur,(n)=>this.app.config.stageConfig({[fd.key]:n})); row.value=u.value; row.onInput=u.onInput; row.onBlur=u.onBlur; row.unitDd=u.unitDd; }
+        if(units.length){ const u=this.unitInput(fd.key,label,units,cur,(n)=>this.app.config.stageConfig({[fd.key]:n})); row.value=u.value; row.onInput=u.onInput; row.onBlur=u.onBlur; row.unitDd=u.unitDd; }
         else { row.value=(cur==null?'':String(cur)); row.onInput=this.schemaSetNum(fd.key); row.onBlur=this.schemaCommitNum(fd.key); row.plainUnit=true; }
       }
       else if(fd.kind==='string'){
@@ -116,7 +116,7 @@ class SettingsView extends View {
         row.onInput=secret?this.schemaSetSecret(fd.key):this.schemaSetStr(fd);
         row.onBlur=this.schemaCommitStr(fd.key);
       }
-      else if(fd.kind==='enum'){ const opts=Array.isArray(fd.enum_values)?fd.enum_values:String(fd.meta||'').split('|').filter(Boolean); const sel=opts.includes(cur)?cur:(opts[0]||''); row.dd=this.app.mkDropdown('cfgenum_'+fd.key,sel,opts.map(o=>[o,this.enumText(fd,o)]),(v)=>this.app.config.stageConfig({[fd.key]:v})); }
+      else if(fd.kind==='enum'){ const opts=Array.isArray(fd.enum_values)?fd.enum_values:String(fd.meta||'').split('|').filter(Boolean); const sel=opts.includes(cur)?cur:(opts[0]||''); row.dd=this.picker('cfgenum_'+fd.key,label,sel,opts.map(o=>[o,this.enumText(fd,o)]),(v)=>this.app.config.stageConfig({[fd.key]:v})); }
       else if(fd.kind==='array'&&editable){row.value=(Array.isArray(cur)?cur.join(String.fromCharCode(10)):'');const ints=fd.items==='int';row.onInput=this.app.config.schemaSetArr(fd.key,ints);row.onBlur=this.app.config.schemaCommitArr(fd.key,ints);}else if(fd.kind==='table'||!editable){row.readonlyValue=this.t('여기서는 바꿀 수 없습니다');}
       if(!groups[group]){ groups[group]=[]; order.push(group); rank[group]=GROUP_ORDER.indexOf(fd.group); }
       groups[group].push(row);
@@ -174,7 +174,7 @@ class SettingsView extends View {
       const fd=(s.schema||[]).find(x=>x.key===ck)||{key:ck,label,kind:'int',meta:unit},units=Array.isArray(fd.units)?fd.units:[];
       const row={label:this.app.config.fieldText(fd,'label')||this.t(label),help:this.settingHelp(fd)};
       if(!units.length)return {...row,unit:this.unitLabel(unit),value:(c[sk]==null?'':String(c[sk])),onInput:this.setCfgNum(sk,ck)};
-      const u=this.unitInput(ck,units,c[sk],(n)=>{this.setState(state=>({cfg:{...state.cfg,[sk]:n==null?'':n}}));if(n!=null)this.app.config.stageConfig({[ck]:n});});
+      const u=this.unitInput(ck,row.label,units,c[sk],(n)=>{this.setState(state=>({cfg:{...state.cfg,[sk]:n==null?'':n}}));if(n!=null)this.app.config.stageConfig({[ck]:n});});
       return {...row,unit:'',value:u.value,onInput:u.onInput,onBlur:u.onBlur,unitDd:u.unitDd};
     });
     const blockModes=[['nxdomain','NXDOMAIN','존재하지 않는 도메인으로 응답'],['zero_ip','영 주소','0.0.0.0 / :: 로 응답'],['refused','REFUSED','질의 자체를 거부']].map(([m,label,desc])=>({m,label:this.t(label),desc:this.t(desc),on:c.blockMode===m,onClick:this.setBlockMode(m),
@@ -215,7 +215,7 @@ class SettingsView extends View {
       quickSettingsOpen:s.quickSettingsOpen, quickSettingsRotation:s.quickSettingsOpen?180:0, toggleQuickSettings:this.toggleQuickSettings,
       cfgNums, blockModes, cfgToggles,
       schemaShown, schemaCount, schemaElsewhere, schemaHasElsewhere, schemaNoMatch,
-      cfgCatDD:this.app.mkDropdown('cfgCat',_activeCat,_cats.map(c=>[c,c]),(v)=>this.setState({cfgCat:v})),
+      cfgCatDD:this.picker('cfgCat',this.t('설정 분류'),_activeCat,_cats.map(c=>[c,c]),(v)=>this.setState({cfgCat:v})),
       validateConfig:this.validateConfig, diffConfig:this.diffConfig, applyConfig:this.applyConfig, rollbackConfig:this.rollbackConfig,
       configValid:s.configValid, diff
     };

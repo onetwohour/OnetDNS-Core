@@ -154,7 +154,7 @@ class EncryptionView extends View {
   removeListenerRow=(id)=>async()=>{
     const l=this.listenerRow(id); if(!l||!l.key) return;
     const addr=String(l.savedAddr||'');
-    if(!await this.app.confirmDestructive(this.tr('{addr} 주소를 지울까요?',{addr}))) return;
+    if(!await this.askConfirm(this.tr('{addr} 주소를 지울까요?',{addr}))) return;
     await this.app.config.cset({[l.key]:this.listenerArray(l.key).filter(x=>x!==addr)},{successMessage:'서비스 주소를 지웠습니다',errorPrefix:'서비스 주소 삭제 실패'});
   };
   async loadListenerStatus(){ const r=await this.apiGet('/v1/listeners'); if(r.ok&&Array.isArray(r.body)) this.setState({listenerStatus:r.body}); }
@@ -174,7 +174,7 @@ class EncryptionView extends View {
       connsLabel:boundFor(l)||this.t('설정됨 (bind 미확인)'),
       connsColor:boundFor(l)?'var(--ok)':'var(--muted)',
       isEditing:!!(lnEdit&&lnEdit.id===l.id),
-      editKindDd:lnEdit&&lnEdit.id===l.id?this.app.mkDropdown('lnkind_'+l.id,lnEdit.key,lnKinds,this.setListenerEditKind):null,
+      editKindDd:lnEdit&&lnEdit.id===l.id?this.picker('lnkind_'+l.id,this.t('전송'),lnEdit.key,lnKinds,this.setListenerEditKind):null,
       editHost:lnEdit&&lnEdit.id===l.id?lnEdit.host:'',
       editPort:lnEdit&&lnEdit.id===l.id?lnEdit.port:'',
       editLabel:this.tr('{addr} 고치기',{addr:l.savedAddr}),
@@ -182,7 +182,7 @@ class EncryptionView extends View {
       onEdit:this.beginListenerEdit(l.id),
       onDelete:this.removeListenerRow(l.id)}));
     const onListenerHost=this.setListenerEditField('host'),onListenerPort=this.setListenerEditField('port');
-    const lnAddDd=this.app.mkDropdown('lnadd',s.forms.lnKind||'listen_dot',lnKinds,this.setListenerKind);
+    const lnAddDd=this.picker('lnadd',this.t('전송'),s.forms.lnKind||'listen_dot',lnKinds,this.setListenerKind);
     const revocation=s.revocation&&typeof s.revocation==='object'?s.revocation:null;
     const revocationError=!!(revocation&&revocation.error),revocationChecked=!!revocation&&!revocationError;
     const revocationRevoked=!!(revocationChecked&&revocation.revoked===true);
@@ -191,7 +191,7 @@ class EncryptionView extends View {
     const revocationDetail=!revocation?this.t('인증서 체인 PEM을 선택해 OCSP와 CRL 상태를 확인하세요.'):revocationError?String(revocation.error):this.tr('OCSP 주소 {ocsp}개 · CRL 주소 {crl}개',{ocsp:Array.isArray(revocation.ocsp_urls)?revocation.ocsp_urls.length:0,crl:Array.isArray(revocation.crl_urls)?revocation.crl_urls.length:0});
     return {
       isEncryption:true,
-      acmeMethodDD:this.app.mkDropdown('acmeMethod',s.forms.acmeMethod,[['HTTP-01','HTTP-01'],['DNS-01','DNS-01']],v=>this.app.setForm('acmeMethod',v)),
+      acmeMethodDD:this.picker('acmeMethod',this.t('도메인 확인 방식'),s.forms.acmeMethod,[['HTTP-01','HTTP-01'],['DNS-01','DNS-01']],v=>this.app.setForm('acmeMethod',v)),
       listeners, lnAddDd, addListener:this.addListener, onListenerHost, onListenerPort, saveListenerEdit:this.saveListenerEdit, cancelListenerEdit:this.cancelListenerEdit,
       revocationLabel, revocationColor, revocationDetail, checkTlsRevocation:this.checkTlsRevocation,
       certFileName:this.t(s.forms.certFileName), keyFileName:this.t(s.forms.keyFileName), revocationFileName:this.t(s.forms.revocationFileName),

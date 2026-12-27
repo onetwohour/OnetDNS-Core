@@ -67,7 +67,7 @@ const RENDER_DATA_LITERALS: &[(&str, &str)] = &[
     ("label", "응답"),
 ];
 
-const TRANSLATING_CALLS: &[&str] = &["this.t(", "this.tr(", "toastMsg(", "confirmDestructive("];
+const TRANSLATING_CALLS: &[&str] = &["this.t(", "this.tr(", "toastMsg(", "askConfirm("];
 
 fn has_korean(text: &str) -> bool {
     text.chars().any(|ch| ('가'..='힣').contains(&ch))

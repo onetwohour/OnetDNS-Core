@@ -371,7 +371,7 @@ def check_integer_arrays_are_sent_as_numbers(logic: str) -> None:
         logic,
         f"""
   const staged = [];
-  const config = new Config({{ toastMsg(text) {{ staged.push({{ toast: text }}); }} }});
+  const config = new Config({{ toasts: {{ show(text) {{ staged.push({{ toast: text }}); }} }} }});
   config.stageConfig = (obj) => staged.push(obj);
   for (const [handler, key, ints, value] of {json.dumps(calls)}) config[handler](key, ints)({{ target: {{ value }} }});
   return staged;
@@ -424,7 +424,7 @@ def check_cluster_proposals_follow_the_schema(logic: str) -> None:
     state: {{ cluster: {{ self: {{ role: 'leader' }} }}, authRole: 'admin', schema: {json.dumps(schema)} }},
     api: {{ apiSend(path, method, body) {{ sent.push(body.patch); return Promise.resolve({{ ok: true, body: {{ index: 1 }} }}); }} }},
     language: {{ t: (text) => text, tr: (text) => text }},
-    toastMsg(text, error) {{ if (error) sent.push({{ toast: text }}); }},
+    toasts: {{ show(text, error) {{ if (error) sent.push({{ toast: text }}); }} }},
   }};
   const cluster = new ClusterView(app);
   for (const [cpKey, cpVal] of {json.dumps(calls)}) {{ app.state.forms = {{ cpKey, cpVal }}; cluster.clusterPropose(); }}
@@ -478,8 +478,8 @@ def check_restart_verdict_is_confirmed(logic: str) -> None:
       state: { forms: { config: 'min_ttl = 120' }, schemaHot: ['min_ttl'], schemaConditional: [], configDraft: {}, configDraftDirty: {}, ...state },
       setState(update) { Object.assign(this.state, typeof update === 'function' ? update(this.state) : update); },
       language: { t: (text) => text, tr: (text) => text },
-      toastMsg() {},
-      askConfirm() { record.asked += 1; return Promise.resolve(false); },
+      toasts: { show() {} },
+      overlays: { ask() { record.asked += 1; return Promise.resolve(false); } },
       api: {
         apiGet: answer({}), apiSend: answer({ mode: 'hot_reload' }), errorText: () => '',
         writeGuard: () => () => true, serialWrite: (_, send) => send(), watchFilterApply() {},
@@ -570,7 +570,7 @@ def check_writes_show_first_and_undo_on_failure(logic: str) -> None:
       state: { items: [], pendingItems: {}, filterApplying: false, view: 'lists' },
       setState(update) { Object.assign(this.state, typeof update === 'function' ? update(this.state) : update); },
       language: { t: (text) => text },
-      toastMsg(text) { record.toasts.push(text); },
+      toasts: { show(text) { record.toasts.push(text); } },
       rules: { reloadSubs() {} },
       views: { lists: { loadFilterDiagnostics() {} } },
     };
@@ -656,29 +656,32 @@ def check_writes_show_first_and_undo_on_failure(logic: str) -> None:
 
 
 def check_toast_is_never_painted_behind_an_overlay(page: str, logic: str) -> None:
-    """The toast must outrank every full-screen overlay.
+    """The toast must outrank every full-screen overlay but the confirmation dialog.
 
     The login and first-admin screen is an opaque `inset:0` overlay. When the toast
     sat below it, the button worked, validation worked and the server answered, but
     the message was painted behind the overlay: the operator saw nothing at all and
     read it as "the button does nothing". Every other overlay has the same hazard,
     so the rule is that the toast outranks all of them rather than just that one.
+    The confirmation dialog comes first: its question waits for an answer, a toast
+    covering its buttons would block it, and toasts wait until it is answered.
     """
+    confirm = re.search(r'z-index:\s*(\d+)[^"]*"><div id="confirm-dialog"', page)
+    match = re.search(r"\.od-toasts\{[^}]*?z-index:\s*(\d+)", page)
+    if not confirm or not match:
+        fail("the confirmation dialog or .od-toasts no longer declares a z-index")
+    toast, question = int(match.group(1)), int(confirm.group(1))
     layers = [int(value) for value in re.findall(r"z-index:\s*(\d+)", page + logic)]
-    if not layers:
-        fail("no z-index declarations found; the stacking check cannot run")
-    match = re.search(r"const toastStackStyle=`[^`]*?z-index:\s*(\d+)", logic)
-    if not match:
-        fail("toastStackStyle not found, or it no longer declares a z-index")
-    toast = int(match.group(1))
-    highest_other = max(value for value in layers if value != toast)
-    if toast <= highest_other:
+    highest_other = max(value for value in layers if value not in (toast, question))
+    if not question > toast > highest_other:
         fail(
-            "the toast z-index ("
+            "the layers are out of order: confirmation dialog "
+            + str(question)
+            + ", toasts "
             + str(toast)
-            + ") does not outrank every other layer (highest other: "
+            + ", highest other "
             + str(highest_other)
-            + "). Failure messages would be painted behind an overlay and the"
+            + ". Failure messages would be painted behind an overlay and the"
             " screen would look unresponsive."
         )
 
@@ -722,7 +725,7 @@ def check_template_names_are_exposed(page: str, logic: str) -> None:
     """Every bare name the template reads must come from the shell or the view that holds it.
 
     The template sees what Component.renderVals() returns, which ends with the vals() of the open
-    view. A name missing from both is not an error at runtime: an event binding silently gets no
+    view, of the toasts and of the overlays. A name missing from all is not an error at runtime: an event binding silently gets no
     handler and a condition is simply false. A textarea bound to `value="{{ forms.config }}"` whose
     handler was defined as a method but never exposed kept resetting to empty on every render, so
     typed text vanished while every other check stayed green.
@@ -736,6 +739,8 @@ def check_template_names_are_exposed(page: str, logic: str) -> None:
 
     classes = classes_of(logic)
     shell = exposed(classes["Component"], "renderVals")
+    for shared in ("Toasts", "Overlays"):
+        shell |= exposed(classes[shared], "vals")
     views = {}
     for body in classes.values():
         flag = re.search(r"^      (is[A-Z]\w*):true", body, re.M)
@@ -951,8 +956,8 @@ def main() -> None:
         "{{ z.serial }}",
         "fd.write_only===true",
         "configDraftDirty",
-        "nav.inert=hidden",
-        "confirmDestructive(message)",
+        "el.inert=away",
+        "ask(message,detail)",
         "history.pushState({view:v}",
         "loadDashboardFallback()",
         "this.apiGet('/v1/stats',true)",
@@ -1007,7 +1012,7 @@ def main() -> None:
     # 대화상자가 뜨는 것과 동시에 지우는 동작이 실행된다 -- 실제로 그렇게 나갔었다.
     if "window.confirm" in dashboard or "window.alert" in dashboard:
         fail("browser native dialogs are back; use the in-app confirm instead")
-    asker = re.compile(r"(?<![\w.])this(?:\.\w+)*\.(?:confirmDestructive|confirmServiceRestart|askConfirm)\(")
+    asker = re.compile(r"(?<![\w.])this(?:\.\w+)*\.(?:confirmServiceRestart|askConfirm|ask)\(")
     for path, source in files.items():
         for hit in asker.finditer(source):
             if source[: hit.start()].endswith(("await ", "return ")):

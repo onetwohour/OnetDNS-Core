@@ -12,7 +12,7 @@ class ServicesView extends View {
   toggleSafe=(k)=>async()=>{const en=!this.state[k],set=v=>()=>({[k]:v});if(k==='safeSearch'){await this.app.api.optimistic('config',{apply:set(en),revert:set(!en),send:()=>this.apiSend('/v1/safesearch','POST',{enable:en}),failure:'적용 실패: '});return;}this.setState(set(en));const patch=k==='safeBrowsing'?{safe_browsing:en}:{parental_control:en};const ok=await this.app.config.cset(patch,{successMessage:en?'보호 기능을 켰습니다':'보호 기능을 껐습니다'});if(!ok)this.setState(set(!en));};
   vals(){
     const s=this.state;
-    const mobile = s.vw < 820;
+    const mobile = this.mobile;
     const pendingItems=s.pendingItems||{};
     const serviceGroups={ai:'AI',cdn:'CDN',dating:'데이트',gambling:'도박',gaming:'게임',hosting:'호스팅',messenger:'메신저',privacy:'개인정보',shopping:'쇼핑',social_network:'소셜 네트워크',software:'소프트웨어',streaming:'스트리밍',other:'기타'};
     const services=s.services.map(x=>({...x,applying:!!pendingItems['services:'+x.id],
