@@ -47,7 +47,7 @@ pub(super) fn admitted_xfr(
 ) -> Result<PreparedXfrIo, String> {
     let job = SecondaryRefreshJob::new(Arc::new(zone_entry(origin, address)), true);
     admission
-        .start(job, 1, current, &Default::default(), timeout)
+        .start(job, Some(1), current, &Default::default(), timeout)
         .map_err(|error| error.1.clone())?;
     let limit = std::time::Instant::now() + Duration::from_secs(5);
     loop {
@@ -66,6 +66,35 @@ pub(super) fn admitted_xfr(
     }
 }
 
+/// Answers one transfer request with `records` in a single message.
+pub(super) fn xfr_record_server(
+    records: Vec<onetdns_proto::Record>,
+) -> (std::net::SocketAddr, std::thread::JoinHandle<()>) {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let mut stream = deadline_accept(&listener);
+        let mut length = [0u8; 2];
+        stream.read_exact(&mut length).unwrap();
+        let mut request_wire = vec![0u8; u16::from_be_bytes(length) as usize];
+        stream.read_exact(&mut request_wire).unwrap();
+        let request = onetdns_proto::Message::parse(&request_wire).unwrap();
+        let mut response = onetdns_proto::Message::default();
+        response.header.id = request.header.id;
+        response.header.response = true;
+        response.header.authoritative = true;
+        response.questions = request.questions;
+        response.answers = records;
+        let wire = response.try_encode().unwrap();
+        stream
+            .write_all(&(wire.len() as u16).to_be_bytes())
+            .unwrap();
+        stream.write_all(&wire).unwrap();
+    });
+    (address, server)
+}
+
 pub(super) fn axfr_fetch(
     address: std::net::SocketAddr,
     origin: &onetdns_proto::Name,
@@ -78,7 +107,7 @@ pub(super) fn axfr_fetch(
         None,
         timeout,
     )?;
-    axfr_fetch_prepared(origin, None, io)
+    Ok(axfr_fetch_prepared(origin, None, io)?)
 }
 
 /// Never panics on socket errors: deadline tests make the client give up and close first, and

@@ -20,7 +20,7 @@ fn a_round_gives_waiting_transfers_the_places_its_parsers_free() {
     catalog_refreshed(&mut refresh, "catalog.test", 1, &members);
     let now = uptime().as_secs();
     while let Some(job) = refresh.schedule.pop_due(now) {
-        refresh.schedule.wait(job, 1);
+        refresh.schedule.wait(job, Some(1));
     }
     let budget = Arc::new(XfrBufferBudget::new(0));
     while refresh.prepared.len() < SECONDARY_XFR_ADMISSION_MAX_IN_FLIGHT {
@@ -159,7 +159,7 @@ fn an_answer_a_connection_and_an_ended_parser_wake_the_task_at_once() {
     );
     done.clear();
 
-    refresh.schedule.wait(moved, 1);
+    refresh.schedule.wait(moved, Some(1));
     refresh.admit_waiting();
     assert_eq!(refresh.admission.len(), 1);
     let slept = waited(&mut refresh);

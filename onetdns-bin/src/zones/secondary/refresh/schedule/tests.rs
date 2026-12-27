@@ -64,7 +64,7 @@ fn notify_moves_a_zone_ahead_in_every_stage() {
     schedule.add(catalog_member("idle.test"), 86_400, None);
     for _ in 0..2 {
         let job = schedule.pop_due(0).unwrap();
-        schedule.wait(job, 2);
+        schedule.wait(job, Some(2));
     }
     assert!(
         schedule.pop_waiting(false).is_none(),
@@ -88,7 +88,7 @@ fn notify_moves_a_zone_ahead_in_every_stage() {
         schedule.goes_first(&probed),
         "질의 중에 NOTIFY를 받은 영역은 그 작업부터 앞서 갑니다"
     );
-    schedule.wait(probed, 3);
+    schedule.wait(probed, Some(3));
     assert_eq!(
         origin_of(schedule.pop_waiting(false).map(|(job, _)| job)).as_deref(),
         Some("probed.test")
@@ -158,7 +158,7 @@ fn a_member_that_left_and_came_back_is_not_bound_by_its_old_job() {
     let out = schedule.pop_due(0).unwrap();
     for _ in 0..2 {
         let job = schedule.pop_due(0).unwrap();
-        schedule.wait(job, 2);
+        schedule.wait(job, Some(2));
     }
 
     let mut staying = [zone_name("stays.test"), zone_name("waits.test")];

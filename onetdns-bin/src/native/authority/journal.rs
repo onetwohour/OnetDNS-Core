@@ -1,6 +1,6 @@
 //! The zone change journal that IXFR answers from.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 
 use onetdns_proto::{RData as ApRData, Record as ApRecord, RecordType as ApRt};
 
@@ -9,6 +9,10 @@ use onetdns_proto::{RData as ApRData, Record as ApRecord, RecordType as ApRt};
 struct ZoneDelta {
     from: u32,
     to: u32,
+
+    /// The SOA records at `from` and at `to`, as they were served.
+    old_soa: ApRecord,
+    new_soa: ApRecord,
 
     deleted: Vec<ApRecord>,
 
@@ -23,40 +27,43 @@ struct ZoneDelta {
 /// more than the full zone they are dropped, since a full transfer is then cheaper.
 pub struct ZoneJournal {
     /// Oldest first.
-    deltas: std::collections::VecDeque<ZoneDelta>,
+    deltas: VecDeque<ZoneDelta>,
 }
 
 impl ZoneJournal {
     const MAX: usize = 64;
 
-    pub fn record(&mut self, from: u32, to: u32, old: &[ApRecord], new: &[ApRecord]) {
-        let deleted = difference(old, new);
-        let added = difference(new, old);
-        if deleted.is_empty() && added.is_empty() {
-            if from != to {
+    /// Journals the change from `old` to `new`, the zone's records before and after, SOA included.
+    pub fn record(&mut self, old: &[ApRecord], new: &[ApRecord]) {
+        let (Some((old_soa, from)), Some((new_soa, to))) = (soa_of(old), soa_of(new)) else {
+            self.deltas.clear();
+            return;
+        };
+        let (deleted, added) = changes(old, new);
+        if from == to {
+            // A secondary at this serial may hold either version, so no change leads on from it.
+            if !deleted.is_empty() || !added.is_empty() || key(old_soa) != key(new_soa) {
                 self.deltas.clear();
             }
             return;
         }
-        let Some(soa) = new.iter().find(|record| record.rtype == ApRt::SOA) else {
-            self.deltas.clear();
-            return;
-        };
-        let soa_bytes = journal_records_wire_bytes(std::slice::from_ref(soa));
-        let wire_bytes = journal_records_wire_bytes(&deleted)
-            .saturating_add(journal_records_wire_bytes(&added))
-            .saturating_add(soa_bytes.saturating_mul(2));
-        let axfr_bytes = journal_records_wire_bytes(new).saturating_add(soa_bytes);
-        if wire_bytes.saturating_add(soa_bytes.saturating_mul(2)) >= axfr_bytes {
+        let soa_bytes = wire_bytes([new_soa]);
+        let delta_bytes = wire_bytes(&deleted)
+            .saturating_add(wire_bytes(&added))
+            .saturating_add(wire_bytes([old_soa, new_soa]));
+        let axfr_bytes = wire_bytes(new).saturating_add(soa_bytes);
+        if delta_bytes.saturating_add(soa_bytes.saturating_mul(2)) >= axfr_bytes {
             self.deltas.clear();
             return;
         }
         self.deltas.push_back(ZoneDelta {
             from,
             to,
+            old_soa: old_soa.clone(),
+            new_soa: new_soa.clone(),
             deleted,
             added,
-            wire_bytes,
+            wire_bytes: delta_bytes,
         });
         let mut retained_bytes = self
             .deltas
@@ -82,9 +89,9 @@ impl ZoneJournal {
         let path = self.path_from(from, current.serial)?;
         let mut records = vec![soa.clone()];
         for delta in path {
-            records.push(soa_with_serial(soa, delta.from));
+            records.push(delta.old_soa.clone());
             records.extend(delta.deleted.iter().cloned());
-            records.push(soa_with_serial(soa, delta.to));
+            records.push(delta.new_soa.clone());
             records.extend(delta.added.iter().cloned());
         }
         records.push(soa.clone());
@@ -110,30 +117,49 @@ impl ZoneJournal {
     }
 }
 
-/// The records of `a` that `b` lacks, SOA aside.
-fn difference(a: &[ApRecord], b: &[ApRecord]) -> Vec<ApRecord> {
-    let b: HashSet<&ApRecord> = b.iter().collect();
-    a.iter()
-        .filter(|r| r.rtype != ApRt::SOA && !b.contains(r))
-        .cloned()
-        .collect()
+fn soa_of(records: &[ApRecord]) -> Option<(&ApRecord, u32)> {
+    records.iter().find_map(|record| match &record.rdata {
+        ApRData::Soa(soa) if record.rtype == ApRt::SOA => Some((record, soa.serial)),
+        _ => None,
+    })
 }
 
-fn journal_records_wire_bytes(records: &[ApRecord]) -> usize {
+/// A record as the journal compares it: canonical form and TTL, so a name that only changed case
+/// is no change.
+fn key(record: &ApRecord) -> (Vec<u8>, u32) {
+    (record.canonical_key(), record.ttl)
+}
+
+type Keyed<'a> = Vec<((Vec<u8>, u32), &'a ApRecord)>;
+
+/// The records `new` deletes from `old` and those it adds, SOA aside.
+fn changes(old: &[ApRecord], new: &[ApRecord]) -> (Vec<ApRecord>, Vec<ApRecord>) {
+    fn keyed(records: &[ApRecord]) -> Keyed<'_> {
+        records
+            .iter()
+            .filter(|record| record.rtype != ApRt::SOA)
+            .map(|record| (key(record), record))
+            .collect()
+    }
+    fn lacking(records: &Keyed<'_>, other: &Keyed<'_>) -> Vec<ApRecord> {
+        let other: HashSet<&(Vec<u8>, u32)> = other.iter().map(|(id, _)| id).collect();
+        records
+            .iter()
+            .filter(|(id, _)| !other.contains(id))
+            .map(|&(_, record)| record.clone())
+            .collect()
+    }
+    let (old, new) = (keyed(old), keyed(new));
+    (lacking(&old, &new), lacking(&new, &old))
+}
+
+fn wire_bytes<'a>(records: impl IntoIterator<Item = &'a ApRecord>) -> usize {
     let mut writer = onetdns_proto::Writer::new();
-    records.iter().fold(0usize, |sum, record| {
+    records.into_iter().fold(0usize, |sum, record| {
         writer.clear();
         record.encode(&mut writer);
         sum.saturating_add(writer.buf.len())
     })
-}
-
-fn soa_with_serial(soa: &ApRecord, serial: u32) -> ApRecord {
-    let mut r = soa.clone();
-    if let ApRData::Soa(s) = &mut r.rdata {
-        s.serial = serial;
-    }
-    r
 }
 
 #[cfg(test)]
@@ -142,6 +168,67 @@ mod tests {
     use std::net::Ipv4Addr;
 
     use onetdns_proto::Name as ApName;
+
+    fn soa_with_serial(soa: &ApRecord, serial: u32) -> ApRecord {
+        let mut r = soa.clone();
+        if let ApRData::Soa(s) = &mut r.rdata {
+            s.serial = serial;
+        }
+        r
+    }
+
+    /// The records of a zone with eight hosts besides `extra`, closing SOA left out.
+    fn zone(serial: u32, refresh: u32, exchange: &str, extra: &str) -> Vec<ApRecord> {
+        let hosts: String = (1..=8)
+            .map(|host| format!("h{host} IN A 192.0.2.{host}\n"))
+            .collect();
+        let text = format!(
+            "$ORIGIN soa.test.\n@ IN SOA ns admin {serial} {refresh} 60 86400 60\n@ IN NS ns\nns IN A 192.0.2.1\n@ IN MX 10 {exchange}\n{hosts}{extra}"
+        );
+        let mut records = onetdns_authority::parse_zone(&text, "soa.test")
+            .unwrap()
+            .axfr_records();
+        records.pop();
+        records
+    }
+
+    #[test]
+    /// RFC 1995: each change goes out between the SOA it started from and the one it ended at, and
+    /// a name that only changed case is no change.
+    fn a_change_goes_out_between_the_soa_records_it_had() {
+        let old = zone(1, 300, "Mail", "");
+        let new = zone(2, 600, "mail", "added IN A 198.51.100.1\n");
+        let mut journal = ZoneJournal::default();
+        journal.record(&old, &new);
+        let ixfr = journal.ixfr_records(1, &new[0]).unwrap();
+        assert_eq!(
+            (&ixfr[1], &ixfr[2]),
+            (&old[0], &new[0]),
+            "변경은 그 당시의 SOA 두 개 사이에 놓입니다"
+        );
+        assert_eq!(
+            ixfr.len(),
+            5,
+            "대소문자만 바뀐 MX 이름은 변경이 아닙니다: {ixfr:?}"
+        );
+    }
+
+    #[test]
+    /// A secondary at a serial that now names another version cannot be led anywhere from it.
+    fn a_change_that_keeps_the_serial_drops_the_journal() {
+        let mut journal = ZoneJournal::default();
+        journal.record(&zone(1, 300, "mail", ""), &zone(2, 300, "mail", ""));
+        let soa = &zone(2, 300, "mail", "")[0];
+        assert!(
+            journal.ixfr_records(1, soa).is_some(),
+            "SOA 만 바뀐 변경도 IXFR 로 보낼 수 있습니다"
+        );
+        journal.record(
+            &zone(2, 300, "mail", ""),
+            &zone(2, 300, "mail", "late IN A 198.51.100.2\n"),
+        );
+        assert!(journal.ixfr_records(1, soa).is_none());
+    }
 
     #[test]
     fn ixfr_journal_does_not_retain_deltas_larger_than_axfr() {
@@ -161,7 +248,7 @@ mod tests {
         new_records.pop();
 
         let mut journal = ZoneJournal::default();
-        journal.record(1, 2, &old_records, &new_records);
+        journal.record(&old_records, &new_records);
         assert!(
             journal.deltas.is_empty(),
             "AXFR보다 큰 증분은 메모리에 보존하지 않습니다"
@@ -186,7 +273,7 @@ mod tests {
                 60,
                 ApRData::A(Ipv4Addr::new(198, 51, 100, serial as u8)),
             ));
-            journal.record(serial - 1, serial, &old, &current);
+            journal.record(&old, &current);
         }
         assert!(
             journal.deltas.len() < ZoneJournal::MAX,

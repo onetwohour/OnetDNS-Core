@@ -1,5 +1,6 @@
 mod catalog;
 mod elsewhere;
+mod outcome;
 mod restart;
 mod wake;
 
@@ -108,7 +109,7 @@ fn axfr_progress_extends_the_total_deadline() {
     admission
         .start(
             job,
-            1,
+            Some(1),
             None,
             &Default::default(),
             Duration::from_millis(400),
@@ -227,7 +228,7 @@ fn ixfr_notimp_asks_the_coordinator_for_a_full_transfer() {
     let outcome = run_prepared_secondary_transfer(
         &entry,
         Some(&current),
-        31,
+        Some(31),
         &Default::default(),
         prepared,
         reservation,
@@ -236,7 +237,10 @@ fn ixfr_notimp_asks_the_coordinator_for_a_full_transfer() {
     server.join().unwrap();
     assert!(matches!(
         outcome,
-        SecondaryXferOutcome::NeedsFullTransfer { remote_serial: 31 }
+        SecondaryXferOutcome::NeedsFullTransfer {
+            remote_serial: Some(31),
+            diverged: false
+        }
     ));
 }
 
@@ -1134,7 +1138,7 @@ fn background_transfers_leave_the_last_connection_to_the_priority_lane() {
     catalog_refreshed(&mut refresh, "catalog.test", 1, &members);
     let now = uptime().as_secs();
     while let Some(job) = refresh.schedule.pop_due(now) {
-        refresh.schedule.wait(job, 1);
+        refresh.schedule.wait(job, Some(1));
     }
 
     let load = |refresh: &Refresh| (refresh.admission.len(), refresh.schedule.waiting());
@@ -1164,7 +1168,7 @@ fn a_transfer_overtaken_by_a_newer_zone_is_not_parsed() {
         Duration::from_secs(60),
     );
     let job = take(&mut refresh, "raced.test");
-    refresh.schedule.wait(job, 1);
+    refresh.schedule.wait(job, Some(1));
     refresh.admit_waiting();
     receive(&mut refresh, 1);
     server.join().unwrap();
@@ -1310,7 +1314,7 @@ fn a_restored_zone_counts_its_saved_age_toward_expiry() {
     let path = dir.join("restored.zone");
     let mut state = path.clone().into_os_string();
     state.push(".state");
-    mark_secondary_refresh(&path, unix_now() - 100).unwrap();
+    mark_secondary_refresh(&path, unix_now() - 100, 1).unwrap();
     let mut entry = zone_entry("restored.test", PRIMARY.parse().unwrap());
     entry.file = Some(path.clone());
     let zones = onetdns_authority::ZoneStore::from_iter([transferred(soa_zone(
@@ -1334,7 +1338,7 @@ fn a_restored_zone_counts_its_saved_age_toward_expiry() {
         "restored.test",
         Ok(SecondaryXferOutcome::UpToDate),
     );
-    let saved = secondary_last_refresh(&path);
+    let saved = last_checked(&path, 1);
     assert!(
         saved.is_some_and(|at| (wall..=unix_now()).contains(&at))
             && expires(&refresh) > Some(restored),
@@ -1348,7 +1352,7 @@ fn a_moved_wall_clock_writes_the_saved_refresh_times_again_once() {
     let path = dir.join("moved.zone");
     let mut state = path.clone().into_os_string();
     state.push(".state");
-    mark_secondary_refresh(&path, unix_now() - 100).unwrap();
+    mark_secondary_refresh(&path, unix_now() - 100, 1).unwrap();
     let mut entry = zone_entry("moved.test", PRIMARY.parse().unwrap());
     entry.file = Some(path.clone());
     let zones = onetdns_authority::ZoneStore::from_iter([transferred(soa_zone(
@@ -1359,7 +1363,7 @@ fn a_moved_wall_clock_writes_the_saved_refresh_times_again_once() {
     let mut refresh = refresh_for(vec![entry], zones, Duration::from_secs(1));
     // What the file holds after the task reads `clocks`, when it held 7 before.
     let mut written = |clocks: Clocks| {
-        mark_secondary_refresh(&path, 7)?;
+        mark_secondary_refresh(&path, 7, 1)?;
         refresh.follow_wall_clock(clocks);
         std::fs::read_to_string(&state)
     };
@@ -1371,7 +1375,10 @@ fn a_moved_wall_clock_writes_the_saved_refresh_times_again_once() {
     let still = written(clocks);
     let moved = written(ahead);
     let again = written(ahead);
-    let seconds = |text: std::io::Result<String>| text.unwrap().trim().parse::<i64>().unwrap();
+    let seconds = |text: std::io::Result<String>| {
+        let text = text.unwrap();
+        text.split(' ').next().unwrap().parse::<i64>().unwrap()
+    };
 
     assert_eq!(
         seconds(still),

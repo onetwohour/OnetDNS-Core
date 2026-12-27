@@ -147,6 +147,21 @@ fn rejects_owner_rrsets_that_cannot_fit_a_dns_message() {
 }
 
 #[test]
+/// A transfer's ends are compared as the transfer compares them, so the closing SOA may spell the
+/// names it holds in another case.
+fn the_closing_soa_may_spell_its_names_in_another_case() {
+    let closing = |change: fn(&mut Soa)| {
+        let mut records = zone().axfr_records();
+        if let Some(RData::Soa(soa)) = records.last_mut().map(|record| &mut record.rdata) {
+            change(soa);
+        }
+        Zone::from_records(records)
+    };
+    assert!(closing(|soa| soa.mname = n(&soa.mname.to_ascii_lower().to_ascii_uppercase())).is_ok());
+    assert!(closing(|soa| soa.serial += 1).is_err());
+}
+
+#[test]
 fn parses_soa_and_records() {
     let z = zone();
     assert!(z.origin.eq_ignore_case(&n("example.com")));

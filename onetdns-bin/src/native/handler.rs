@@ -28,6 +28,7 @@ use crate::native::lane::{reactor_response_edns, LaneClient, LaneState, LANE};
 use crate::native::observe::note_dropped;
 use crate::native::observe::FilterRuleLabel;
 use crate::native::observe::Tap;
+use crate::native::query::negotiate_edns;
 use crate::native::response::{
     block_rcode, edns_error_resp, error_resp, finalize, postprocess, with_ede, write_block_wire,
 };
@@ -873,6 +874,10 @@ impl NativeServer {
             response.header.recursion_available = recursion_available;
             emit(response).then_some(())
         };
+        let edns = match negotiate_edns(request, features.edns_buffer) {
+            Ok(edns) => edns,
+            Err(badvers) => return reply(badvers),
+        };
         if request.questions[0].qclass != DnsClass::IN {
             return reply(edns_error_resp(
                 request,
@@ -911,6 +916,6 @@ impl NativeServer {
             return reply(finalize(error_resp(request, ResponseCode::ServFail), edns));
         }
         let qname = request.questions.first()?.name.clone();
-        self.handle_axfr(request, ctx, &qname, &client, recursion_available, emit)
+        self.handle_axfr(request, ctx, &qname, &client, edns, emit)
     }
 }

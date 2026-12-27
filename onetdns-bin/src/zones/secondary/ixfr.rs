@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use onetdns_authority::budget::{ZoneFootprint, ZONE_RECORDS};
 use onetdns_proto::name::MAX_NAME_LEN;
 
-use super::xfr::{xfr_exchange_prepared, xfr_rr_equal, PreparedXfrIo};
+use super::xfr::{xfr_exchange_prepared, xfr_rr_equal, PreparedXfrIo, XfrError};
 use crate::zones::serial_gt;
 
 pub(super) enum IxfrFetchResult {
@@ -57,9 +57,6 @@ impl IxfrSequence {
 
         let answer_count = message.answers.len();
         for (index, record) in message.answers.iter().enumerate() {
-            if self.record_count >= ZONE_RECORDS {
-                return Err("IXFR response has too many records".to_string());
-            }
             let last_in_message = index + 1 == answer_count;
             let is_apex_soa = record.rtype == RecordType::SOA
                 && record.class == DnsClass::IN
@@ -163,6 +160,10 @@ impl IxfrSequence {
                     return Ok(true);
                 }
             }
+            // The closing SOA repeats the opening one and is not counted.
+            if self.record_count >= ZONE_RECORDS {
+                return Err("IXFR response has too many records".to_string());
+            }
             self.record_count += 1;
         }
 
@@ -185,7 +186,7 @@ pub(super) fn ixfr_fetch_prepared(
     current: &onetdns_authority::Zone,
     tsig: Option<&onetdns_dnssec::tsig::TsigKey>,
     prepared: PreparedXfrIo,
-) -> Result<IxfrFetchResult, String> {
+) -> Result<IxfrFetchResult, XfrError> {
     collect_ixfr(current, |accept| {
         xfr_exchange_prepared(prepared, tsig, accept)
     })
@@ -217,8 +218,8 @@ fn collect_ixfr(
     current: &onetdns_authority::Zone,
     exchange: impl FnOnce(
         &mut dyn FnMut(&onetdns_proto::Message) -> Result<bool, String>,
-    ) -> Result<(), String>,
-) -> Result<IxfrFetchResult, String> {
+    ) -> Result<(), XfrError>,
+) -> Result<IxfrFetchResult, XfrError> {
     let origin = current.origin();
     let mut records = Vec::new();
     let mut sequence = IxfrSequence::new(current);
@@ -241,7 +242,7 @@ fn collect_ixfr(
         if !zone.origin().eq_ignore_case(origin)
             || zone.soa().serial != sequence.server_serial.unwrap_or(0)
         {
-            return Err("The zone name or serial of an IXFR response that fell back to a full transfer does not match the request".to_string());
+            return Err("The zone name or serial of an IXFR response that fell back to a full transfer does not match the request".into());
         }
         return Ok(IxfrFetchResult::Full(zone));
     }
@@ -253,7 +254,7 @@ fn collect_ixfr(
 fn apply_ixfr_records(
     current: &onetdns_authority::Zone,
     transfer: &[onetdns_proto::Record],
-) -> Result<onetdns_authority::Zone, String> {
+) -> Result<onetdns_authority::Zone, XfrError> {
     use onetdns_proto::{RData, RecordType};
 
     let current_soa = transfer
@@ -268,7 +269,7 @@ fn apply_ixfr_records(
                 .expect("The response length was checked above"),
         )
     {
-        return Err("The opening and closing SOA of the IXFR response do not match".to_string());
+        return Err("The opening and closing SOA of the IXFR response do not match".into());
     }
     let mut records = current.axfr_records();
     records.pop();
@@ -284,26 +285,24 @@ fn apply_ixfr_records(
         let old_serial = record_soa_serial(&transfer[index])
             .ok_or_else(|| "An IXFR change section has no old SOA".to_string())?;
         if old_serial != working_serial {
-            return Err(
-                "IXFR changes do not continue from the client's current serial".to_string(),
-            );
+            return Err("IXFR changes do not continue from the client's current serial".into());
         }
         index += 1;
         while index + 1 < transfer.len() && transfer[index].rtype != RecordType::SOA {
             let Some(slot) = slots.remove(&transfer[index].canonical_key()) else {
-                return Err("IXFR asks to delete an RR that does not exist".to_string());
+                return Err(XfrError::Diverged);
             };
             records[slot] = None;
             index += 1;
         }
         if index + 1 >= transfer.len() {
-            return Err("An IXFR change section has no new SOA".to_string());
+            return Err("An IXFR change section has no new SOA".into());
         }
         let new_soa = transfer[index].clone();
         let new_serial = record_soa_serial(&new_soa)
             .ok_or_else(|| "The new SOA of an IXFR change section is invalid".to_string())?;
         if !serial_gt(new_serial, working_serial) {
-            return Err("The serial of an IXFR change section did not increase".to_string());
+            return Err("The serial of an IXFR change section did not increase".into());
         }
         records[soa_slot] = Some(new_soa);
         working_serial = new_serial;
@@ -311,7 +310,7 @@ fn apply_ixfr_records(
         while index + 1 < transfer.len() && transfer[index].rtype != RecordType::SOA {
             let added = &transfer[index];
             if matches!(added.rdata, RData::Soa(_)) {
-                return Err("The SOA of an IXFR addition section is misplaced".to_string());
+                return Err("The SOA of an IXFR addition section is misplaced".into());
             }
             match slots.entry(added.canonical_key()) {
                 Entry::Occupied(slot) => {
@@ -328,7 +327,7 @@ fn apply_ixfr_records(
         }
         if working_serial == current_soa {
             if index + 1 != transfer.len() {
-                return Err("IXFR response has extra changes after the current serial".to_string());
+                return Err("IXFR response has extra changes after the current serial".into());
             }
             break;
         }
@@ -336,7 +335,7 @@ fn apply_ixfr_records(
     if working_serial != current_soa {
         return Err(
             "After applying IXFR, the zone serial does not match the final serial of the response"
-                .to_string(),
+                .into(),
         );
     }
     let zone = onetdns_authority::Zone::from_records(records.into_iter().flatten().collect())
@@ -346,7 +345,7 @@ fn apply_ixfr_records(
     if !zone.origin().eq_ignore_case(current.origin()) || zone.soa().serial != current_soa {
         return Err(
             "After applying IXFR, the zone name or serial does not match the expected values"
-                .to_string(),
+                .into(),
         );
     }
     Ok(zone)

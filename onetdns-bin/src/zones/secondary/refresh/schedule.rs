@@ -93,7 +93,8 @@ pub(super) struct Schedule {
     due: BTreeMap<(u64, u64), Arc<XferEntry>>,
     /// Kept apart from checks, so a zone whose checks cannot finish still expires on time.
     expiring: BTreeMap<(u64, u64), Arc<XferEntry>>,
-    waiting: BTreeMap<WaitKey, (SecondaryRefreshJob, u32)>,
+    /// With the primary's serial, unless its answer was cut short.
+    waiting: BTreeMap<WaitKey, (SecondaryRefreshJob, Option<u32>)>,
     /// How many zones each primary serves; its SOA queries are paced by that count.
     primaries: HashMap<SocketAddr, usize>,
     arrivals: u64,
@@ -217,7 +218,7 @@ impl Schedule {
         Some(entry)
     }
 
-    pub(super) fn wait(&mut self, mut job: SecondaryRefreshJob, remote_serial: u32) {
+    pub(super) fn wait(&mut self, mut job: SecondaryRefreshJob, remote_serial: Option<u32>) {
         let Some(zone) = self
             .zones
             .get_mut(&job.entry.name)
@@ -238,7 +239,10 @@ impl Schedule {
     }
 
     /// The first waiting transfer; one in the background lane only if `background` allows.
-    pub(super) fn pop_waiting(&mut self, background: bool) -> Option<(SecondaryRefreshJob, u32)> {
+    pub(super) fn pop_waiting(
+        &mut self,
+        background: bool,
+    ) -> Option<(SecondaryRefreshJob, Option<u32>)> {
         let (&(lane, _), _) = self.waiting.first_key_value()?;
         if lane == Lane::Background && !background {
             return None;

@@ -172,7 +172,7 @@ enum SecondaryXfrAdmissionState {
 /// workers would keep healthy zones from refreshing, so only complete transfers reach the parser.
 struct PendingSecondaryXfrAdmission {
     job: SecondaryRefreshJob,
-    remote_serial: u32,
+    remote_serial: Option<u32>,
     current: Option<onetdns_authority::Zone>,
     stream: std::net::TcpStream,
     query: onetdns_proto::Message,
@@ -190,7 +190,7 @@ struct PendingSecondaryXfrAdmission {
 /// Received through the closing SOA, ready for verification and zone building.
 pub(super) struct PreparedSecondaryXfr {
     pub(super) job: SecondaryRefreshJob,
-    pub(super) remote_serial: u32,
+    pub(super) remote_serial: Option<u32>,
     pub(super) current: Option<onetdns_authority::Zone>,
     pub(super) io: PreparedXfrIo,
     /// Held until the zone is built.
@@ -433,7 +433,7 @@ impl SecondaryXfrAdmission {
     pub(super) fn start(
         &mut self,
         job: SecondaryRefreshJob,
-        remote_serial: u32,
+        remote_serial: Option<u32>,
         current: Option<onetdns_authority::Zone>,
         tsig_keys: &TsigKeys,
         timeout: Duration,

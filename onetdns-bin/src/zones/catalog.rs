@@ -184,6 +184,7 @@ struct CatalogPublisher {
 
 impl CatalogPublisher {
     fn check(&mut self) {
+        self.zones.catalog_serials.save_pending();
         let store = self.zones.store.load();
         let origins = store.origin_set_id();
         if self.seen.replace(origins) != Some(origins) {
@@ -244,7 +245,17 @@ fn catalog_member_id(member: &Name) -> String {
 pub(crate) struct CatalogSerials {
     /// None keeps the last issue in memory only.
     path: Option<PathBuf>,
-    last: Mutex<Option<Issued>>,
+    last: Mutex<Last>,
+}
+
+/// The last serial issued, and whether the state file holds it.
+struct Last {
+    issued: Option<Issued>,
+    /// A failed save is tried again, so a restart whose clock went back cannot issue a serial at or
+    /// below it.
+    saved: bool,
+    /// The save before failed: a run of failures is logged once, and so is the save that ends it.
+    failing: bool,
 }
 
 /// A serial and the digest of the content it was issued for.
@@ -263,17 +274,21 @@ impl CatalogSerials {
             path.push(".catalog.state");
             PathBuf::from(path)
         });
-        let last = path.as_deref().and_then(read_issued);
+        let issued = path.as_deref().and_then(read_issued);
         Self {
             path,
-            last: Mutex::new(last),
+            last: Mutex::new(Last {
+                issued,
+                saved: true,
+                failing: false,
+            }),
         }
     }
 
     /// What content with `digest` is published under. Nothing is issued until it is recorded, so a
     /// catalog that is built and not served leaves no trace.
     fn next(&self, digest: [u8; 32], now: u64) -> Issued {
-        let serial = match *self.last.lock_recover() {
+        let serial = match self.last.lock_recover().issued {
             Some(last) if last.digest == digest => last.serial,
             Some(last) => next_serial(last.serial, now),
             None => clock_serial(now),
@@ -290,18 +305,42 @@ impl CatalogSerials {
         store: &onetdns_authority::ZoneStore,
     ) {
         let mut last = self.last.lock_recover();
-        if *last == Some(issued) {
+        if last.issued == Some(issued) {
+            self.save(&mut last);
             return;
         }
-        if let Some(path) = &self.path {
-            let text = format!("{} {}\n", issued.serial, to_hex(&issued.digest));
-            if let Err(error) = onetdns_core::fs::atomic_write(path, text.as_bytes()) {
-                onetdns_core::warn!(event = "authority.catalog_serial_save_failed", path = %path.display(), %error, "Could not save the catalog serial; a restart may issue a lower one");
-            }
-        }
-        *last = Some(issued);
+        last.issued = Some(issued);
+        last.saved = false;
+        self.save(&mut last);
         let members = store.len() - usize::from(store.zone_exact(origin).is_some());
         onetdns_core::info!(event = "authority.catalog_published", catalog = %origin.to_ascii_lower(), members, serial = issued.serial, "Published catalog DNS zone");
+    }
+
+    /// Saves an issue whose save failed before.
+    pub(super) fn save_pending(&self) {
+        self.save(&mut self.last.lock_recover());
+    }
+
+    fn save(&self, last: &mut Last) {
+        let (Some(path), Some(issued), false) = (&self.path, last.issued, last.saved) else {
+            return;
+        };
+        let text = format!("{} {}\n", issued.serial, to_hex(&issued.digest));
+        match onetdns_core::fs::atomic_write(path, text.as_bytes()) {
+            Ok(()) => {
+                if last.failing {
+                    onetdns_core::info!(event = "authority.catalog_serial_saved", path = %path.display(), serial = issued.serial, "Saved the catalog serial after earlier failures");
+                }
+                last.saved = true;
+                last.failing = false;
+            }
+            Err(error) => {
+                if !last.failing {
+                    onetdns_core::warn!(event = "authority.catalog_serial_save_failed", path = %path.display(), %error, "Could not save the catalog serial; a restart may issue a lower one");
+                }
+                last.failing = true;
+            }
+        }
     }
 }
 
@@ -585,6 +624,33 @@ mod tests {
             T as u32 + 900,
             "읽을 수 없는 상태 파일은 시계를 따라야 합니다"
         );
+    }
+
+    #[test]
+    /// A serial whose save failed is saved once the disk takes it again, though the catalog stays
+    /// the same, so a restart whose clock went back still issues one above it.
+    fn a_catalog_serial_that_could_not_be_saved_is_saved_later() {
+        const T: u64 = 1_700_000_000;
+        let scratch = ScratchDir::new();
+        let store = onetdns_authority::ZoneStore::from_iter([tiny_zone("a.test", 1)]);
+        let check = |name: &str, retry: &dyn Fn(&CatalogSerials)| {
+            let dir = scratch.join(name);
+            let config = dir.join("OnetDNS.toml");
+            let serials = CatalogSerials::beside(Some(&config));
+            assert_eq!(published_serial(&store, &serials, T), T as u32);
+            std::fs::create_dir(&dir).unwrap();
+            retry(&serials);
+            let next = store.with_changes(&[], vec![tiny_zone("b.test", 1)]);
+            assert_eq!(
+                published_serial(&next, &CatalogSerials::beside(Some(&config)), T - 3600),
+                T as u32 + 1,
+                "{name}: 저장하지 못했던 serial 을 나중에도 저장하지 않았습니다"
+            );
+        };
+        check("same-list", &|serials| {
+            assert_eq!(published_serial(&store, serials, T + 60), T as u32);
+        });
+        check("each-second", &|serials| serials.save_pending());
     }
 
     fn publisher(zones: &ZoneState) -> CatalogPublisher {

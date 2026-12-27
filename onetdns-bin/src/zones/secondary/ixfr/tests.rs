@@ -1,16 +1,14 @@
 use super::*;
 use std::time::Duration;
 
-use onetdns_core::test_sockets::deadline_accept;
-
 use crate::zones::secondary::admission::SecondaryXfrAdmission;
-use crate::zones::secondary::testing::admitted_xfr;
+use crate::zones::secondary::testing::{admitted_xfr, xfr_record_server};
 
 fn ixfr_fetch(
     address: std::net::SocketAddr,
     current: &onetdns_authority::Zone,
     timeout: Duration,
-) -> Result<IxfrFetchResult, String> {
+) -> Result<IxfrFetchResult, XfrError> {
     let io = admitted_xfr(
         SecondaryXfrAdmission::default(),
         address,
@@ -21,32 +19,36 @@ fn ixfr_fetch(
     ixfr_fetch_prepared(current, None, io)
 }
 
-fn xfr_record_server(
-    records: Vec<onetdns_proto::Record>,
-) -> (std::net::SocketAddr, std::thread::JoinHandle<()>) {
-    use std::io::{Read, Write};
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = listener.local_addr().unwrap();
-    let server = std::thread::spawn(move || {
-        let mut stream = deadline_accept(&listener);
-        let mut length = [0u8; 2];
-        stream.read_exact(&mut length).unwrap();
-        let mut request_wire = vec![0u8; u16::from_be_bytes(length) as usize];
-        stream.read_exact(&mut request_wire).unwrap();
-        let request = onetdns_proto::Message::parse(&request_wire).unwrap();
-        let mut response = onetdns_proto::Message::default();
-        response.header.id = request.header.id;
-        response.header.response = true;
-        response.header.authoritative = true;
-        response.questions = request.questions;
-        response.answers = records;
-        let wire = response.try_encode().unwrap();
-        stream
-            .write_all(&(wire.len() as u16).to_be_bytes())
-            .unwrap();
-        stream.write_all(&wire).unwrap();
-    });
-    (address, server)
+#[test]
+/// The closing SOA of a full answer repeats the opening one, so a zone at the record limit still
+/// ends.
+fn a_full_answer_at_the_record_limit_ends_with_its_closing_soa() {
+    use onetdns_authority::budget::ZONE_RECORDS;
+    let zone = |serial| {
+        onetdns_authority::parse_zone(
+            &format!(
+                "$ORIGIN ix-limit.test.\n@ IN SOA ns admin {serial} 300 60 86400 60\n@ IN NS ns\n"
+            ),
+            "ix-limit.test",
+        )
+        .unwrap()
+    };
+    let current = zone(1);
+    let records = zone(2).axfr_records();
+    let message = |answers: &[onetdns_proto::Record]| onetdns_proto::Message {
+        answers: answers.to_vec(),
+        ..Default::default()
+    };
+    for (last, ends) in [(&records[2..], true), (&records[1..2], false)] {
+        let mut sequence = IxfrSequence::new(&current);
+        assert_eq!(sequence.accept(&message(&records[..2])), Ok(false));
+        sequence.record_count = ZONE_RECORDS;
+        assert_eq!(
+            sequence.accept(&message(last)).ok(),
+            ends.then_some(true),
+            "한도만큼 받은 뒤에는 닫는 SOA 만 받습니다"
+        );
+    }
 }
 
 #[test]
@@ -129,7 +131,13 @@ fn ixfr_client_applies_ordered_deltas_and_rejects_impossible_delete() {
         RData::A("192.0.2.99".parse().unwrap()),
     );
     let (address, server) = xfr_record_server(vec![soa(11), soa(10), missing, soa(11), soa(11)]);
-    assert!(ixfr_fetch(address, &current, Duration::from_secs(1)).is_err());
+    assert!(
+        matches!(
+            ixfr_fetch(address, &current, Duration::from_secs(1)),
+            Err(XfrError::Diverged)
+        ),
+        "보유한 사본에 없는 레코드를 지우라는 변경은 사본이 어긋났다는 뜻입니다"
+    );
     server.join().unwrap();
     assert_eq!(
         current.soa().serial,

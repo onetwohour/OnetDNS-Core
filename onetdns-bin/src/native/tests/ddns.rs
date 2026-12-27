@@ -323,6 +323,45 @@ impl UpdateZoneFile {
     }
 }
 
+#[test]
+/// An update that leaves every RRset as the zone serves it, names without case and the set's TTL,
+/// changes nothing: the serial stays.
+fn an_update_that_leaves_the_served_records_alone_keeps_the_serial() {
+    let tcp = RequestCtx {
+        src: "127.0.0.1:5555".parse().unwrap(),
+        transport: RtTransport::Do53Tcp,
+        raw: None,
+        auth_identity: None,
+    };
+    let (store, srv, _file) = ddns_server(
+        "$ORIGIN same.test.\n$TTL 300\n@ IN SOA ns admin 1 300 60 86400 60\n@ IN NS ns\nns IN A 10.0.0.1\nwww IN A 10.0.0.2\nwww IN A 10.0.0.3\n",
+        "same.test",
+    );
+    let a = |owner: &str, ttl: u32, last: u8| {
+        ApRecord::new(
+            ApName::from_str(owner).unwrap(),
+            ttl,
+            ApRData::A(Ipv4Addr::new(10, 0, 0, last)),
+        )
+    };
+    let serial = || store.load().zones().next().unwrap().soa().serial;
+    for (change, record) in [
+        ("이름의 대소문자", a("WWW.same.test", 300, 2)),
+        ("집합의 TTL 보다 긴 TTL", a("www.same.test", 600, 3)),
+    ] {
+        let update = ddns_update_to("same.test", vec![record]);
+        assert_eq!(srv.handle(&update, &tcp).unwrap().header.rcode, 0);
+        assert_eq!(serial(), 1, "{change}만 다른 갱신이 serial 을 올렸습니다");
+    }
+    let update = ddns_update_to("same.test", vec![a("www.same.test", 60, 3)]);
+    assert_eq!(srv.handle(&update, &tcp).unwrap().header.rcode, 0);
+    assert_ne!(
+        serial(),
+        1,
+        "대조군이 무효입니다: 집합의 TTL 을 낮춘 갱신은 변경입니다"
+    );
+}
+
 fn ddns_server(
     text: &str,
     origin: &str,

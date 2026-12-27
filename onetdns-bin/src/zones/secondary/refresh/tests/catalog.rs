@@ -22,7 +22,7 @@ fn members_that_leave_take_their_queries_and_transfers_with_them() {
     refresh.prober.start(asked);
     for origin in ["fetched.test", "received.test"] {
         let job = take(&mut refresh, origin);
-        refresh.schedule.wait(job, 1);
+        refresh.schedule.wait(job, Some(1));
     }
     refresh.admit_waiting();
     receive(&mut refresh, 1);
@@ -54,7 +54,7 @@ fn a_catalog_is_checked_on_the_timers_of_the_soa_it_was_transferred_with() {
     let outcome = run_prepared_secondary_transfer(
         &catalog,
         None,
-        5,
+        Some(5),
         &Default::default(),
         prepared,
         reservation,

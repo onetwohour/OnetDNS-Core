@@ -38,7 +38,8 @@ struct PendingSecondarySoa {
 
 pub(super) struct SecondarySoaProbeResult {
     pub(super) job: SecondaryRefreshJob,
-    pub(super) result: Result<u32, String>,
+    /// The primary's serial; None when the answer was cut short, and the transfer must tell.
+    pub(super) result: Result<Option<u32>, String>,
 }
 
 /// One primary's window and the zones waiting their turn.
@@ -445,7 +446,7 @@ fn soa_serial_from_response(
     response: &onetdns_proto::Message,
     request_id: u16,
     origin: &onetdns_proto::Name,
-) -> Result<u32, String> {
+) -> Result<Option<u32>, String> {
     use onetdns_proto::{DnsClass, RData, RecordType, ResponseCode};
 
     if !soa_response_matches_question(response, request_id, origin)
@@ -453,9 +454,11 @@ fn soa_serial_from_response(
         || response.header.opcode != 0
         || response.header.rcode != ResponseCode::NoError.0
         || !response.header.authoritative
-        || response.header.truncated
     {
         return Err("SOA response header or question does not match the request".to_string());
+    }
+    if response.header.truncated {
+        return Ok(None);
     }
     let mut serials = response.answers.iter().filter_map(|record| {
         if record.name.eq_ignore_case(origin)
@@ -476,11 +479,15 @@ fn soa_serial_from_response(
     if serials.next().is_some() {
         return Err("SOA response has a duplicate apex SOA".to_string());
     }
-    Ok(serial)
+    Ok(Some(serial))
 }
 
 /// None when `wire` is not the answer to query `id` about `origin`.
-fn soa_answer(wire: &[u8], id: u16, origin: &onetdns_proto::Name) -> Option<Result<u32, String>> {
+fn soa_answer(
+    wire: &[u8],
+    id: u16,
+    origin: &onetdns_proto::Name,
+) -> Option<Result<Option<u32>, String>> {
     let message = onetdns_proto::Message::parse(wire).ok()?;
     soa_response_matches_question(&message, id, origin)
         .then(|| soa_serial_from_response(&message, id, origin))

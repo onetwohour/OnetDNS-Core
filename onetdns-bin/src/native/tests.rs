@@ -9,6 +9,7 @@ mod protocol;
 #[cfg(unix)]
 mod reactor;
 mod reload;
+mod transfer;
 mod upstream;
 mod wire_limit;
 

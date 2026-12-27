@@ -20,10 +20,10 @@ use super::admission::{
     SECONDARY_XFR_ADMISSION_MAX_IN_FLIGHT,
 };
 use super::axfr::axfr_fetch_prepared;
-use super::cache::{mark_secondary_refresh, save_secondary_cache, secondary_last_refresh};
+use super::cache::{last_checked, mark_secondary_refresh, save_secondary_cache};
 use super::ixfr::{ixfr_fetch_prepared, IxfrFetchResult};
 use super::probe::{SecondarySoaProbeResult, SecondarySoaProber};
-use super::xfr::{xfr_error_is_notimp, PreparedXfrIo};
+use super::xfr::{PreparedXfrIo, XfrError};
 use super::{
     is_transferred, refresh_delay, retry_delay, served_for, SecondaryRefreshJob, XferEntry,
     XferRole, SOA_TIMEOUT,
@@ -60,9 +60,11 @@ enum SecondaryXferOutcome {
         members: Vec<Name>,
     },
 
-    /// Changes alone cannot get there.
+    /// Changes alone cannot get there: the primary does not send them, or they do not fit the
+    /// zone held.
     NeedsFullTransfer {
-        remote_serial: u32,
+        remote_serial: Option<u32>,
+        diverged: bool,
     },
 
     /// Another source serves the zone's name ([`served_elsewhere`]), so nothing was asked.
@@ -119,7 +121,7 @@ fn fits_member_budget(store: &ZoneStore, entry: &XferEntry, zone: &Zone, budget:
 fn run_prepared_secondary_transfer(
     entry: &XferEntry,
     current: Option<&Zone>,
-    remote_serial: u32,
+    remote_serial: Option<u32>,
     tsig_keys: &TsigKeys,
     prepared: PreparedXfrIo,
     _reservation: XfrBufferReservation,
@@ -150,10 +152,17 @@ fn run_prepared_secondary_transfer(
                 Box::new(zone),
                 SecondaryXferKind::IxfrFull,
             )),
-            Err(error) if xfr_error_is_notimp(&error) => {
-                Ok(SecondaryXferOutcome::NeedsFullTransfer { remote_serial })
+            Err(XfrError::Rcode(rcode)) if rcode == onetdns_proto::ResponseCode::NotImp.0 => {
+                Ok(SecondaryXferOutcome::NeedsFullTransfer {
+                    remote_serial,
+                    diverged: false,
+                })
             }
-            Err(error) => Err(error),
+            Err(XfrError::Diverged) => Ok(SecondaryXferOutcome::NeedsFullTransfer {
+                remote_serial,
+                diverged: true,
+            }),
+            Err(error) => Err(error.into()),
         };
     }
 
@@ -166,9 +175,23 @@ fn run_prepared_secondary_transfer(
     ))
 }
 
-fn secondary_needs_transfer(job: &SecondaryRefreshJob, remote_serial: u32) -> bool {
-    job.current_serial
-        .is_none_or(|serial| serial_gt(remote_serial, serial))
+/// Whether the primary may hold a newer copy than the job; one whose serial is unknown is asked.
+fn secondary_needs_transfer(job: &SecondaryRefreshJob, remote_serial: Option<u32>) -> bool {
+    remote_serial.is_none_or(|remote| {
+        job.current_serial
+            .is_none_or(|serial| serial_gt(remote, serial))
+    })
+}
+
+/// How a check ends whose transfer brought `serial` while the copy held is at `held`, no older:
+/// the same serial confirms the copy held, and an older one is refused, so a primary that went
+/// back does not take the zone back with it.
+fn not_newer(entry: &XferEntry, serial: u32, held: u32) -> Checked {
+    if serial == held {
+        return Checked::Unchanged;
+    }
+    onetdns_core::warn!(event = "authority.secondary_serial_older", origin = %entry.name.to_ascii_lower(), serial, held, "The transfer brought an older serial than the zone held; not applying it, retrying next refresh");
+    Checked::Failed
 }
 
 /// What a stopped refresh task leaves for the one that starts next: its schedule, so a zone both
@@ -177,12 +200,13 @@ fn secondary_needs_transfer(job: &SecondaryRefreshJob, remote_serial: u32) -> bo
 #[derive(Default)]
 pub(crate) struct ParkedRefresh(Mutex<Option<(Schedule, ZonemdPolicy, Clocks)>>);
 
-/// Records in the zone's `.state` file, if it has one, the wall-clock second of its last good check.
-fn save_refresh_state(entry: &XferEntry, wall: u64) {
+/// Records in the zone's `.state` file, if it has one, the wall-clock second its copy at `serial`
+/// was last known current.
+fn save_refresh_state(entry: &XferEntry, wall: u64, serial: u32) {
     let Some(path) = &entry.file else {
         return;
     };
-    if let Err(error) = mark_secondary_refresh(path, wall) {
+    if let Err(error) = mark_secondary_refresh(path, wall, serial) {
         onetdns_core::warn!(event = "authority.secondary_state_save_failed", origin = %entry.name.to_ascii_lower(), path = %path.display(), %error, "Could not save secondary zone refresh state");
     }
 }
@@ -201,7 +225,7 @@ fn adopt(
     let mut members = Vec::new();
     let mut dropped = Vec::new();
     let mut moved = Vec::new();
-    // How long each adopted zone is served after a good check.
+    // How long each adopted zone is served after a good check, and its serial.
     let mut adopted = HashMap::new();
     {
         let configured: HashMap<&Name, &XferEntry> =
@@ -235,7 +259,7 @@ fn adopt(
             if zone.source_name() != Some(&**owner) {
                 moved.push(zone.clone().with_source_name(owner.clone()));
             }
-            adopted.insert(origin, served_for(zone.soa()));
+            adopted.insert(origin, (served_for(zone.soa()), zone.soa().serial));
         }
     }
     let now = uptime().as_secs();
@@ -243,13 +267,14 @@ fn adopt(
     let mut schedule = Schedule::default();
     for entry in entries.into_iter().chain(members) {
         let kept = last.timers(&entry, now);
-        // A zone restored from its file is as old as its state file says; only the wall clock
-        // outlives a restart.
+        let held_copy = adopted.get(&entry.name);
+        // A zone restored from its file is as old as its file says; only the wall clock outlives a
+        // restart.
         let refreshed = kept.and_then(|(.., refreshed)| refreshed).or_else(|| {
-            let at = entry.file.as_deref().and_then(secondary_last_refresh)?;
+            let at = last_checked(entry.file.as_deref()?, held_copy?.1)?;
             Some(now as i64 - wall.saturating_sub(at) as i64)
         });
-        let expires = adopted.get(&entry.name).map(|&expire| match kept {
+        let expires = held_copy.map(|&(expire, _)| match kept {
             Some((_, Some(at), _)) => at,
             _ => {
                 let age = refreshed.map_or(0, |at| (now as i64 - at).max(0) as u64);
@@ -287,6 +312,9 @@ struct Refresh {
     bell: Bell,
     waiting: PollSet,
     wait_failures: u64,
+    /// Configured zones whose file changed, each with the uptime second of its last good check:
+    /// the copy held is saved to the new file.
+    relocated: Vec<(Name, i64)>,
 }
 
 /// A refresh task with everything made that can fail, so that it can take the place of the running
@@ -354,6 +382,15 @@ impl StagedRefresh {
             .as_ref()
             .map_or_else(Clocks::now, |(.., clocks)| *clocks);
         let last = last.map(|(schedule, ..)| schedule).unwrap_or_default();
+        let relocated = self
+            .entries
+            .iter()
+            .filter_map(|entry| {
+                let before = last.zones.get(&entry.name)?;
+                let moved = entry.file.is_some() && before.entry.file != entry.file;
+                Some((entry.name.clone(), before.refreshed?)).filter(|_| moved)
+            })
+            .collect();
         let schedule = {
             let mut ledger = zones.ledger.lock_recover();
             let (schedule, dropped, moved) =
@@ -386,6 +423,7 @@ impl StagedRefresh {
             bell: self.bell,
             waiting: PollSet::default(),
             wait_failures: 0,
+            relocated,
         };
         (refresh, self.thread)
     }
@@ -414,6 +452,7 @@ impl Refresh {
             "Started secondary zone refresh with bounded parallelism"
         );
         let _sleeper = crate::threads::Sleeper::bell(self.bell.addr(), &[shutdown]);
+        self.save_relocated();
         while !shutdown.load(Ordering::Relaxed) {
             self.round(kick);
             self.wait();
@@ -454,10 +493,33 @@ impl Refresh {
             return;
         }
         self.state_clocks = clocks;
+        let store = self.store.load();
         for zone in self.schedule.zones.values() {
-            if let Some(at) = zone.refreshed {
+            let Some(at) = zone.refreshed.filter(|_| zone.entry.file.is_some()) else {
+                continue;
+            };
+            if let Some(held) = held(&store, &zone.entry) {
                 let wall = clocks.wall.saturating_add_signed(at - clocks.uptime as i64);
-                save_refresh_state(&zone.entry, wall);
+                save_refresh_state(&zone.entry, wall, held.soa().serial);
+            }
+        }
+    }
+
+    /// Saves the copy held of each zone whose file changed to that file, as current at its last
+    /// good check, so a restart serves it from there.
+    fn save_relocated(&mut self) {
+        let clocks = Clocks::now();
+        let store = self.store.load();
+        for (name, at) in std::mem::take(&mut self.relocated) {
+            let Some(entry) = self.schedule.zones.get(&name).map(|zone| &zone.entry) else {
+                continue;
+            };
+            let (Some(path), Some(zone)) = (&entry.file, held(&store, entry)) else {
+                continue;
+            };
+            let wall = clocks.wall.saturating_add_signed(at - clocks.uptime as i64);
+            if let Err(error) = save_secondary_cache(path, zone, wall) {
+                onetdns_core::warn!(event = "authority.secondary_cache_move_failed", origin = %name.to_ascii_lower(), path = %path.display(), %error, "Could not save the secondary zone to its new file");
             }
         }
     }
@@ -720,38 +782,42 @@ impl Refresh {
         if !self.schedule.is_current(&job) {
             return;
         }
-        if let Ok(SecondaryXferOutcome::NeedsFullTransfer { remote_serial }) = &result {
-            if !job.force_axfr {
-                onetdns_core::info!(event = "authority.secondary_ixfr_notimp", origin = %job.entry.name.to_ascii_lower(), primary = %job.entry.primary, "Primary does not support IXFR; falling back to AXFR");
-                job.force_axfr = true;
-                self.schedule.wait(job, *remote_serial);
-                return;
-            }
-        }
         let now = uptime().as_secs();
         let mut refresh = job.refresh;
         let checked = match result {
+            Ok(SecondaryXferOutcome::NeedsFullTransfer {
+                remote_serial,
+                diverged,
+            }) => {
+                if diverged {
+                    onetdns_core::warn!(event = "authority.secondary_ixfr_diverged", origin = %job.entry.name.to_ascii_lower(), primary = %job.entry.primary, "The IXFR changes do not fit the zone held; transferring the whole zone");
+                } else {
+                    onetdns_core::info!(event = "authority.secondary_ixfr_notimp", origin = %job.entry.name.to_ascii_lower(), primary = %job.entry.primary, "Primary does not support IXFR; falling back to AXFR");
+                }
+                job.force_axfr = true;
+                self.schedule.wait(job, remote_serial);
+                return;
+            }
             Ok(SecondaryXferOutcome::UpToDate) => Checked::Unchanged,
             Ok(SecondaryXferOutcome::Zone(zone, _)) if !zonemd_ok(&zone, self.zonemd) => {
                 onetdns_core::warn!(event = "authority.secondary_zonemd_rejected", origin = %job.entry.name.to_ascii_lower(), serial = zone.soa().serial, "Transferred secondary zone failed ZONEMD verification and was not applied; retrying next refresh");
                 Checked::Failed
             }
             Ok(SecondaryXferOutcome::Zone(zone, kind)) => {
-                refresh = u64::from(zone.soa().refresh);
-                if self.install(&job, *zone, kind) {
-                    Checked::Updated
-                } else {
-                    Checked::Failed
+                let zone_refresh = u64::from(zone.soa().refresh);
+                let checked = self.install(&job, *zone, kind);
+                if checked == Checked::Updated {
+                    refresh = zone_refresh;
                 }
+                checked
             }
             Ok(SecondaryXferOutcome::Catalog { soa, members }) => {
-                refresh = u64::from(soa.refresh);
-                self.apply_catalog(&job, soa, members, now);
-                Checked::Updated
-            }
-            Ok(SecondaryXferOutcome::NeedsFullTransfer { .. }) => {
-                onetdns_core::warn!(event = "authority.secondary_axfr_refused", origin = %job.entry.name.to_ascii_lower(), primary = %job.entry.primary, "AXFR retry was also refused with NOTIMP; retrying next refresh");
-                Checked::Failed
+                let catalog_refresh = u64::from(soa.refresh);
+                let checked = self.apply_catalog(&job, soa, members, now);
+                if checked == Checked::Updated {
+                    refresh = catalog_refresh;
+                }
+                checked
             }
             Ok(SecondaryXferOutcome::ServedElsewhere) => {
                 onetdns_core::warn!(event = "authority.secondary_served_elsewhere", origin = %job.entry.name.to_ascii_lower(), "Another source serves this secondary zone's name, so it is not transferred; checking again next refresh");
@@ -769,7 +835,9 @@ impl Refresh {
         };
 
         if checked != Checked::Failed {
-            save_refresh_state(&job.entry, unix_now());
+            if let Some(zone) = held(&self.store.load(), &job.entry) {
+                save_refresh_state(&job.entry, unix_now(), zone.soa().serial);
+            }
         }
         let delay = if checked == Checked::Failed {
             retry_delay(job.retry)
@@ -780,15 +848,16 @@ impl Refresh {
         self.schedule.finish(&job, now, checked, delay, expire);
     }
 
-    /// Saves the zone to its cache file, if it has one, then serves it. False when it could not be
-    /// saved, or when another source serves its name; the old data stays.
-    fn install(&self, job: &SecondaryRefreshJob, zone: Zone, kind: SecondaryXferKind) -> bool {
+    /// Saves the zone to its cache file, if it has one, then serves it. Failed when it could not be
+    /// saved, or when another source serves its name; the old data stays. A serial no newer than
+    /// the one held is not applied.
+    fn install(&self, job: &SecondaryRefreshJob, zone: Zone, kind: SecondaryXferKind) -> Checked {
         let entry = &job.entry;
         let serial = zone.soa().serial;
         if let XferRole::Member(catalog) = &entry.role {
             if !fits_member_budget(&self.store.load(), entry, &zone, SOURCE_BYTES) {
                 onetdns_core::warn!(event = "authority.catalog_members_over_budget", catalog = %catalog.to_ascii_lower(), origin = %entry.name.to_ascii_lower(), serial, "The catalog's member zones would outgrow their memory budget; not applying the new data, retrying next refresh");
-                return false;
+                return Checked::Failed;
             }
         }
         let zone = zone.with_source_name(entry.source.clone());
@@ -797,16 +866,24 @@ impl Refresh {
             // Under the lock every store change takes, so a zone another source put at the name
             // since the check began keeps both the name and the cache file from this transfer.
             let mut ledger = self.ledger.lock_recover();
-            if served_elsewhere(&self.store.load(), entry) {
+            let store = self.store.load();
+            let elsewhere = served_elsewhere(&store, entry);
+            let held_serial = held(&store, entry).map(|zone| zone.soa().serial);
+            drop(store);
+            if let Some(held_serial) = held_serial.filter(|&held| !serial_gt(serial, held)) {
+                drop(ledger);
+                return not_newer(entry, serial, held_serial);
+            }
+            if elsewhere {
                 drop(ledger);
                 onetdns_core::warn!(event = "authority.secondary_served_elsewhere", origin = %entry.name.to_ascii_lower(), serial, "Another source serves this secondary zone's name, so the transfer is not applied; checking again next refresh");
-                return false;
+                return Checked::Failed;
             }
             if let Some(path) = &entry.file {
-                if let Err(error) = save_secondary_cache(path, &zone) {
+                if let Err(error) = save_secondary_cache(path, &zone, unix_now()) {
                     drop(ledger);
                     onetdns_core::warn!(event = "authority.secondary_cache_save_failed", origin = %entry.name.to_ascii_lower(), path = %path.display(), %error, "Could not save the secondary zone cache; not applying the new data");
-                    return false;
+                    return Checked::Failed;
                 }
             }
             ledger.journals.remove(&origin.canonical_key());
@@ -824,19 +901,28 @@ impl Refresh {
             }
         }
         self.notify.enqueue(&origin, serial);
-        true
+        Checked::Updated
     }
 
     /// RFC 9432: a member leaves with the catalog that configured it, and one named like a zone
     /// configured elsewhere is ignored. A task adopts every transferred zone it owns when it starts,
-    /// so a zone held without an entry is not ours.
+    /// so a zone held without an entry is not ours. A list no newer than the one applied is not
+    /// applied.
     fn apply_catalog(
         &mut self,
         catalog: &SecondaryRefreshJob,
         soa: Box<Soa>,
         mut members: Vec<Name>,
         now: u64,
-    ) {
+    ) -> Checked {
+        let applied = self
+            .schedule
+            .current(catalog)
+            .and_then(|tracked| tracked.catalog_soa.as_deref())
+            .map(|applied| applied.serial);
+        if let Some(applied) = applied.filter(|&applied| !serial_gt(soa.serial, applied)) {
+            return not_newer(&catalog.entry, soa.serial, applied);
+        }
         let owner = &catalog.entry.name;
         // A root member would answer for every name and so take over this server's resolution.
         let listed = members.len();
@@ -889,6 +975,7 @@ impl Refresh {
         if let Some(tracked) = self.schedule.zones.get_mut(owner) {
             tracked.catalog_soa = Some(soa);
         }
+        Checked::Updated
     }
 }
 

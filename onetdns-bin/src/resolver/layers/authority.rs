@@ -44,7 +44,7 @@ impl Resolver for AuthorityLayer {
                     .unwrap_or(false);
                 if dnssec_ok {
                     if let Some(zone) = store.zone_answering(&q.name, q.qtype) {
-                        attach_dnssec(&mut m, zone, &q.name);
+                        attach_dnssec(&mut m, zone);
                     }
                 }
                 ResolveOutcome::Response(m)
@@ -55,7 +55,7 @@ impl Resolver for AuthorityLayer {
 }
 
 /// Adds signatures, and denial proofs for negative answers, when the client set DO.
-fn attach_dnssec(m: &mut Message, zone: &onetdns_authority::Zone, qname: &Name) {
+fn attach_dnssec(m: &mut Message, zone: &onetdns_authority::Zone) {
     let rrsig_t = RecordType(46);
     let nsec_t = RecordType(47);
     // Decided before signing: added RRSIGs share owners with aliases and would look like other
@@ -77,21 +77,22 @@ fn attach_dnssec(m: &mut Message, zone: &onetdns_authority::Zone, qname: &Name) 
 
     let pairs = unique_rrsets(&m.answers, &[rrsig_t]);
 
-    let mut wildcard_expanded = false;
+    // RFC 4035: an RRset a wildcard made proves that its own name does not exist, and behind an
+    // alias that name is not the question's.
+    let mut expanded: Vec<Name> = Vec::new();
     for (owner, t) in pairs {
         let sigs = sigs_for(&owner, t);
-        for s in &sigs {
-            if onetdns_dnssec::Rrsig::from_record(s)
-                .is_some_and(|sig| (sig.labels as usize) < owner.num_labels())
-            {
-                wildcard_expanded = true;
-            }
+        let from_wildcard = sigs.iter().any(|s| {
+            onetdns_dnssec::Rrsig::from_record(s)
+                .is_some_and(|sig| usize::from(sig.labels) < owner.num_labels())
+        });
+        if from_wildcard && !expanded.iter().any(|name| name.eq_ignore_case(&owner)) {
+            expanded.push(owner);
         }
         m.answers.extend(sigs);
     }
-
-    if wildcard_expanded {
-        push_denial_proof(m, zone, qname, true, &sigs_for);
+    for owner in &expanded {
+        push_denial_proof(m, zone, owner, true, &sigs_for);
     }
 
     // The proofs came with their signatures.
@@ -1020,5 +1021,81 @@ mod tests {
             resp.authorities.iter().any(|r| r.rtype.0 == 47),
             "qname 부재 NSEC 부착"
         );
+    }
+
+    #[test]
+    /// RFC 4035: an alias whose target a wildcard answers proves the target's name, not the
+    /// question's.
+    fn a_wildcard_answer_behind_an_alias_proves_its_own_name() {
+        use onetdns_dnssec::sign::{sign_zone_with, DenialMode, Nsec3Params, ZoneSigner};
+
+        let unsigned = onetdns_authority::parse_zone(
+            "$ORIGIN sec.test.\n$TTL 300\n@ IN SOA ns1 admin 1 300 60 86400 60\n@ IN NS ns1\nns1 IN A 10.0.0.1\n*.wild IN A 10.0.0.2\nalias IN CNAME host.wild\n",
+            "sec.test",
+        )
+        .unwrap();
+        let signer = ZoneSigner::generate(Name::from_str("sec.test").unwrap(), [19u8; 32]);
+        let target = Name::from_str("host.wild.sec.test").unwrap();
+        let modes = [
+            ("NSEC", DenialMode::Nsec),
+            (
+                "NSEC3",
+                DenialMode::Nsec3(Nsec3Params {
+                    iterations: 0,
+                    salt: vec![0xab],
+                }),
+            ),
+        ];
+        for (label, mode) in modes {
+            let mut records = unsigned.axfr_records();
+            records.pop();
+            let signed = onetdns_authority::Zone::from_records(sign_zone_with(
+                &records,
+                &signer,
+                1_700_000_000,
+                &mode,
+            ))
+            .unwrap();
+            let layer = AuthorityLayer::new(
+                Mock::new(9, 0) as Arc<dyn Resolver>,
+                Arc::new(onetdns_core::SnapshotCell::new(Arc::new(
+                    onetdns_authority::ZoneStore::from_iter([signed]),
+                ))),
+            );
+            let mut query =
+                Message::query(7, Name::from_str("alias.sec.test").unwrap(), RecordType::A);
+            query.additionals.push(
+                Edns {
+                    dnssec_ok: true,
+                    ..Default::default()
+                }
+                .try_to_record()
+                .unwrap(),
+            );
+            let answer = layer.resolve(&query).unwrap();
+            assert!(
+                answer
+                    .answers
+                    .iter()
+                    .any(|r| r.rtype == RecordType::A && r.name.eq_ignore_case(&target)),
+                "{label}: 대조군이 무효입니다: 별칭이 와일드카드 답에 닿지 않았습니다"
+            );
+            let proof: Vec<Record> = answer
+                .authorities
+                .iter()
+                .filter(|r| matches!(r.rtype, RecordType::NSEC | RecordType::NSEC3))
+                .cloned()
+                .collect();
+            let proved = match &mode {
+                DenialMode::Nsec => onetdns_dnssec::prove_wildcard_expansion(&proof, &target, 3),
+                DenialMode::Nsec3(_) => {
+                    onetdns_dnssec::prove_wildcard_expansion_nsec3(&proof, &target, 3)
+                }
+            };
+            assert!(
+                proved,
+                "{label}: 와일드카드가 만든 이름 자체를 증명해야 합니다"
+            );
+        }
     }
 }

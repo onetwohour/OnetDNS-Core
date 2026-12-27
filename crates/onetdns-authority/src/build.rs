@@ -266,11 +266,6 @@ impl Zone {
     /// match and one is dropped; a mismatch means the zone changed mid-transfer. Any owner outside
     /// the zone is rejected, so a peer cannot slip foreign names into its zone.
     pub fn from_records(mut records: Vec<Record>) -> Result<Zone, String> {
-        if records.len() > ZONE_RECORDS {
-            return Err(format!(
-                "The zone has more records than allowed ({ZONE_RECORDS})"
-            ));
-        }
         let soa_records: Vec<&Record> = records
             .iter()
             .filter(|record| record.rtype == RecordType::SOA)
@@ -283,10 +278,12 @@ impl Zone {
         };
         let origin = soa_rec.name.clone();
 
+        // Compared as the transfer compared them, so names in the RDATA may differ in case.
+        let rdata = soa_rec.rdata.canonical();
         if soa_records.len() > 2
-            || soa_records
-                .iter()
-                .any(|record| !record.name.eq_ignore_case(&origin) || record.rdata != soa_rec.rdata)
+            || soa_records.iter().any(|record| {
+                !record.name.eq_ignore_case(&origin) || record.rdata.canonical() != rdata
+            })
         {
             return Err("AXFR contains differing or too many SOA records".to_string());
         }

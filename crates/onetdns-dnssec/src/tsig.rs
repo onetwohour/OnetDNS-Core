@@ -72,6 +72,15 @@ impl TsigKey {
     }
 }
 
+/// The same name and secret; the secrets compare in constant time.
+impl PartialEq for TsigKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.name.eq_ignore_case(&other.name) && ct_eq(&self.secret, &other.secret)
+    }
+}
+
+impl Eq for TsigKey {}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TsigError {
     Missing,

@@ -47,12 +47,44 @@ pub(super) fn encode_xfr_request(
     })
 }
 
+/// Why a transfer gave no zone.
+#[derive(Debug, PartialEq)]
+pub(super) enum XfrError {
+    /// The primary answered with this response code.
+    Rcode(u16),
+    /// The changes do not fit the zone held.
+    Diverged,
+    Invalid(String),
+}
+
+impl From<String> for XfrError {
+    fn from(error: String) -> Self {
+        Self::Invalid(error)
+    }
+}
+
+impl From<&str> for XfrError {
+    fn from(error: &str) -> Self {
+        Self::Invalid(error.to_string())
+    }
+}
+
+impl From<XfrError> for String {
+    fn from(error: XfrError) -> Self {
+        match error {
+            XfrError::Rcode(rcode) => format!("Zone transfer response code: {rcode}"),
+            XfrError::Diverged => "IXFR asks to delete an RR that does not exist".to_string(),
+            XfrError::Invalid(error) => error,
+        }
+    }
+}
+
 /// Verifies the frames the nonblocking listener collected to the end.
 pub(super) fn xfr_exchange_prepared(
     prepared: PreparedXfrIo,
     tsig: Option<&onetdns_dnssec::tsig::TsigKey>,
     mut accept: impl FnMut(&onetdns_proto::Message) -> Result<bool, String>,
-) -> Result<(), String> {
+) -> Result<(), XfrError> {
     let mut previous_mac = prepared.request_mac;
     for (message_index, frame) in prepared.messages.into_iter().enumerate() {
         if accept_xfr_message(
@@ -66,7 +98,7 @@ pub(super) fn xfr_exchange_prepared(
             return Ok(());
         }
     }
-    Err("Zone transfer response has no closing SOA".to_string())
+    Err("Zone transfer response has no closing SOA".into())
 }
 
 /// Checks one frame's TSIG and envelope, then hands it to the content consumer. The receiver has
@@ -78,7 +110,7 @@ fn accept_xfr_message(
     frame: &XfrFrame,
     tsig: Option<&onetdns_dnssec::tsig::TsigKey>,
     accept: &mut impl FnMut(&onetdns_proto::Message) -> Result<bool, String>,
-) -> Result<bool, String> {
+) -> Result<bool, XfrError> {
     let buffer = &*frame.wire;
     let stripped_wire;
     let effective = if let Some(key) = tsig {
@@ -101,7 +133,8 @@ fn accept_xfr_message(
             Err(error) => {
                 return Err(format!(
                     "TSIG verification of the zone transfer response failed: {error}"
-                ));
+                )
+                .into());
             }
         }
     } else {
@@ -109,18 +142,18 @@ fn accept_xfr_message(
     };
     let message = onetdns_proto::Message::parse(effective)
         .map_err(|_| "Could not parse the zone transfer response".to_string())?;
-    let question_ok = if message_index == 0 {
-        message.questions.len() == 1
-            && message.questions[0]
-                .name
-                .eq_ignore_case(&query.questions[0].name)
-            && message.questions[0].qtype == query.questions[0].qtype
-            && message.questions[0].qclass == query.questions[0].qclass
-    } else {
-        message.questions.is_empty()
+    // RFC 5936: a later message repeats the question or leaves it out.
+    let question_ok = match message.questions.as_slice() {
+        [] => message_index > 0,
+        [question] => {
+            question.name.eq_ignore_case(&query.questions[0].name)
+                && question.qtype == query.questions[0].qtype
+                && question.qclass == query.questions[0].qclass
+        }
+        _ => false,
     };
     if message.header.rcode != 0 {
-        return Err(xfr_rcode_error(message.header.rcode));
+        return Err(XfrError::Rcode(message.header.rcode));
     }
     if !message.header.response
         || message.header.id != query.header.id
@@ -130,21 +163,9 @@ fn accept_xfr_message(
         || !question_ok
         || !message.authorities.is_empty()
     {
-        return Err(
-            "Zone transfer response header or question does not match the request".to_string(),
-        );
+        return Err("Zone transfer response header or question does not match the request".into());
     }
-    accept(&message)
-}
-
-fn xfr_rcode_error(rcode: u16) -> String {
-    format!("Zone transfer response code: {rcode}")
-}
-
-/// Must check the same text `xfr_rcode_error` builds; if the two drift apart, the fallback to a
-/// full transfer silently stops.
-pub(super) fn xfr_error_is_notimp(error: &str) -> bool {
-    error == xfr_rcode_error(onetdns_proto::ResponseCode::NotImp.0)
+    Ok(accept(&message)?)
 }
 
 pub(super) fn xfr_rr_equal(left: &onetdns_proto::Record, right: &onetdns_proto::Record) -> bool {
@@ -156,14 +177,38 @@ mod tests {
     use super::*;
 
     #[test]
-    /// If they drift apart, the full transfer fallback stops.
-    fn ixfr_notimp_error_text_matches_the_axfr_fallback_predicate() {
-        assert!(xfr_error_is_notimp(&xfr_rcode_error(
-            onetdns_proto::ResponseCode::NotImp.0
-        )));
-        assert!(!xfr_error_is_notimp(&xfr_rcode_error(
-            onetdns_proto::ResponseCode::Refused.0
-        )));
+    fn a_later_message_may_repeat_the_question_or_leave_it_out() {
+        let origin = onetdns_proto::Name::from_str("repeat.test").unwrap();
+        let query = crate::zones::secondary::axfr::build_axfr_query(&origin);
+        let request = encode_xfr_request(query, None).unwrap();
+        let mut asked = request.query.clone();
+        asked.header.response = true;
+        asked.header.authoritative = true;
+        let mut other = asked.clone();
+        other.questions[0].name = onetdns_proto::Name::from_str("other.test").unwrap();
+        let mut empty = asked.clone();
+        empty.questions.clear();
+        let exchange = |messages: [&onetdns_proto::Message; 2]| {
+            let prepared = PreparedXfrIo {
+                query: request.query.clone(),
+                request_mac: None,
+                messages: messages
+                    .map(|message| XfrFrame {
+                        wire: message.try_encode().unwrap().into_boxed_slice(),
+                        received: unix_now(),
+                    })
+                    .into(),
+            };
+            let mut seen = 0;
+            xfr_exchange_prepared(prepared, None, |_| {
+                seen += 1;
+                Ok(seen == 2)
+            })
+        };
+        assert_eq!(exchange([&asked, &asked]), Ok(()), "질문을 되풀이한 메시지");
+        assert_eq!(exchange([&asked, &empty]), Ok(()), "질문을 뺀 메시지");
+        assert!(exchange([&asked, &other]).is_err(), "다른 질문을 단 메시지");
+        assert!(exchange([&empty, &asked]).is_err(), "질문을 뺀 첫 메시지");
     }
 
     /// Frames wait for the closing SOA before they are verified; an hour-long transfer must not
@@ -198,7 +243,7 @@ mod tests {
             xfr_exchange_prepared(prepared, Some(&key), |_| Ok(true))
         };
         assert_eq!(exchange(signed + 1), Ok(()));
-        let late = exchange(signed + 400).unwrap_err();
+        let late = String::from(exchange(signed + 400).unwrap_err());
         assert!(
             late.ends_with("400 seconds behind ours"),
             "늦게 도착한 프레임은 도착 시각으로 거절합니다: {late}"

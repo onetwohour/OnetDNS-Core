@@ -240,7 +240,8 @@ fn an_ack_is_matched_by_its_header_id_before_its_signature() {
         tsig_key: Some(Arc::new(key.clone())),
     }];
     let origin = onetdns_proto::Name::from_str("ack-id.test").unwrap();
-    let outstanding = outstanding_notify(origin.clone(), 1, &targets[0], Instant::now()).unwrap();
+    let mut outstanding = OutstandingNotify::new(origin.clone(), 1, Instant::now());
+    let request = outstanding.request(&targets[0]).unwrap().to_vec();
     let job_key = NotifyJobKey {
         origin: origin.canonical_key(),
         target: targets[0].address,
@@ -248,8 +249,7 @@ fn an_ack_is_matched_by_its_header_id_before_its_signature() {
     let WireVerification::Valid {
         stripped,
         tsig: request,
-    } = tsig::verify_wire_detailed(&outstanding.wire, &key, onetdns_core::unix_now(), None)
-        .unwrap()
+    } = tsig::verify_wire_detailed(&request, &key, onetdns_core::unix_now(), None).unwrap()
     else {
         panic!("방금 서명한 NOTIFY 입니다");
     };
@@ -257,9 +257,8 @@ fn an_ack_is_matched_by_its_header_id_before_its_signature() {
     ack.header.response = true;
     tsig::sign_response_message(&mut ack, &key, onetdns_core::unix_now(), &request).unwrap();
     let mut wire = ack.try_encode().unwrap();
-    let answer =
-        |wire: &[u8]| notify_ack(wire, targets[0].address, &job_key, &outstanding, &targets);
-    assert_eq!(answer(&wire), Some(Ok(())));
+    let answer = |wire: &[u8]| notify_ack(wire, targets[0].address, &job_key, &outstanding);
+    assert_eq!(answer(&wire), Some(NotifyAnswer::Acknowledged));
     // The signature still carries the notification's ID; only the header differs.
     wire[..2].copy_from_slice(&outstanding.id.wrapping_add(1).to_be_bytes());
     assert_eq!(
@@ -279,7 +278,7 @@ fn a_target_removed_while_its_notification_is_outstanding_is_dropped() {
         tsig_key: None,
     };
     let origin = onetdns_proto::Name::from_str("removed.test").unwrap();
-    let outstanding = outstanding_notify(origin.clone(), 1, &removed, Instant::now()).unwrap();
+    let outstanding = OutstandingNotify::new(origin.clone(), 1, Instant::now());
     let key = NotifyJobKey {
         origin: origin.canonical_key(),
         target: removed.address,
@@ -321,12 +320,12 @@ fn notify_round_collects_arrived_acks_before_retransmitting() {
         tsig_key: None,
     }];
     let origin = onetdns_proto::Name::from_str("late-ack.test").unwrap();
-    let mut outstanding =
-        outstanding_notify(origin.clone(), 3, &targets[0], Instant::now()).unwrap();
+    let mut outstanding = OutstandingNotify::new(origin.clone(), 3, Instant::now());
+    let request = outstanding.request(&targets[0]).unwrap().to_vec();
     outstanding.transmissions = 1;
     outstanding.sent = Some(Instant::now());
 
-    let mut ack = onetdns_proto::Message::parse(&outstanding.wire).unwrap();
+    let mut ack = onetdns_proto::Message::parse(&request).unwrap();
     ack.header.response = true;
     receiver
         .send_to(&ack.try_encode().unwrap(), socket.local_addr().unwrap())
@@ -447,9 +446,9 @@ fn the_outbox_keeps_its_indexes_in_step_with_its_jobs() {
         origin: origin("index.test"),
         target: target.address,
     };
-    let job = |target, due| {
+    let job = |_: &NotifyRuntimeTarget, due| {
         let name = onetdns_proto::Name::from_str("index.test").unwrap();
-        outstanding_notify(name, 1, target, due).unwrap()
+        OutstandingNotify::new(name, 1, due)
     };
     let start = Instant::now();
     let mut outbox = Outbox::default();
@@ -506,9 +505,9 @@ fn an_answer_finds_its_notification_among_those_sharing_its_id() {
     let mut outbox = Outbox::default();
     for zone in ["a.test", "b.test", "unsent.test"] {
         let origin = onetdns_proto::Name::from_str(zone).unwrap();
-        let mut job = outstanding_notify(origin.clone(), 1, &target, Instant::now()).unwrap();
+        let mut job = OutstandingNotify::new(origin.clone(), 1, Instant::now());
         job.id = 7;
-        job.wire = notify_wire(&origin, 7, &target).unwrap().0;
+        job.request(&target).unwrap();
         if zone != "unsent.test" {
             job.transmissions = 1;
             job.sent = Some(Instant::now());
@@ -521,26 +520,25 @@ fn an_answer_finds_its_notification_among_those_sharing_its_id() {
     }
     let ack = |zone: &str| {
         let name = onetdns_proto::Name::from_str(zone).unwrap();
-        let mut ack =
-            onetdns_proto::Message::parse(&notify_wire(&name, 7, &target).unwrap().0).unwrap();
+        let wire = notify_request(&name, 7, &target).unwrap().wire;
+        let mut ack = onetdns_proto::Message::parse(&wire).unwrap();
         ack.header.response = true;
         ack.try_encode().unwrap()
     };
-    let targets = [target.clone()];
     let (key, verdict) = outbox
-        .answered(&ack("b.test"), target.address, &targets)
+        .answered(&ack("b.test"), target.address)
         .expect("같은 ID 를 쓰는 알림 가운데 답의 영역을 찾지 못했습니다");
     assert_eq!(key.origin, origin("b.test"));
-    assert!(verdict.is_ok());
+    assert_eq!(verdict, NotifyAnswer::Acknowledged);
     assert!(
         outbox
-            .answered(&ack("b.test"), "192.0.2.2:53".parse().unwrap(), &targets)
+            .answered(&ack("b.test"), "192.0.2.2:53".parse().unwrap())
             .is_none(),
         "다른 주소에서 온 답을 받았습니다"
     );
     assert!(
         outbox
-            .answered(&ack("unsent.test"), target.address, &targets)
+            .answered(&ack("unsent.test"), target.address)
             .is_none(),
         "아직 보내지 않은 알림의 답을 받았습니다"
     );
@@ -559,7 +557,6 @@ fn notify_sockets_are_open_only_for_families_in_flight() {
     };
     let mut outbox = Outbox::default();
     let mut sockets = NotifySockets::default();
-    sockets.fit(&outbox);
     assert_eq!(
         sockets.open().count(),
         0,
@@ -568,18 +565,18 @@ fn notify_sockets_are_open_only_for_families_in_flight() {
 
     outbox.insert(
         key.clone(),
-        outstanding_notify(origin, 1, &target, Instant::now()).unwrap(),
+        OutstandingNotify::new(origin, 1, Instant::now()),
     );
-    sockets.fit(&outbox);
-    assert!(sockets.for_target(target.address).is_some());
+    sockets.for_target(target.address).unwrap();
+    sockets.close_idle(&outbox);
     assert_eq!(
         sockets.open().count(),
         1,
-        "알림이 없는 주소 체계의 소켓을 열었습니다"
+        "알림이 나가 있는 주소 체계의 소켓을 닫았거나, 다른 주소 체계의 소켓을 열었습니다"
     );
 
     outbox.remove(&key);
-    sockets.fit(&outbox);
+    sockets.close_idle(&outbox);
     assert_eq!(
         sockets.open().count(),
         0,
@@ -1004,7 +1001,7 @@ fn a_resend_hands_its_place_on_in_the_same_round() {
         target: targets[0].address,
     };
     let name = onetdns_proto::Name::from_str("lost.test").unwrap();
-    let mut lost = outstanding_notify(name, 1, &targets[0], Instant::now()).unwrap();
+    let mut lost = OutstandingNotify::new(name, 1, Instant::now());
     lost.transmissions = 1;
     lost.sent = Some(Instant::now());
     let mut outbox = Outbox::default();
@@ -1037,4 +1034,184 @@ fn a_resend_hands_its_place_on_in_the_same_round() {
         "다시 보내야 했던 알림은 창을 그때 나가 있던 수의 절반으로 줄여야 합니다"
     );
     assert_eq!(received(&receiver, 2), ["lost.test", "next.test"]);
+}
+
+fn tsig_key(secret: u8) -> Arc<onetdns_dnssec::tsig::TsigKey> {
+    let name = onetdns_proto::Name::from_str("notify-key.test").unwrap();
+    Arc::new(onetdns_dnssec::tsig::TsigKey::new(name, vec![secret; 32]).unwrap())
+}
+
+fn keyed(key: &Arc<onetdns_dnssec::tsig::TsigKey>) -> NotifyRuntimeTarget {
+    NotifyRuntimeTarget {
+        tsig_key: Some(key.clone()),
+        ..target("192.0.2.1:53")
+    }
+}
+
+/// The answer a target signed with `key` gives to `request`.
+fn signed_answer(request: &[u8], key: &onetdns_dnssec::tsig::TsigKey) -> Vec<u8> {
+    use onetdns_dnssec::tsig::{self, WireVerification};
+    let Ok(WireVerification::Valid { stripped, tsig }) =
+        tsig::verify_wire_detailed(request, key, onetdns_core::unix_now(), None)
+    else {
+        panic!("그 키로 서명한 NOTIFY 가 아닙니다");
+    };
+    let mut answer = onetdns_proto::Message::parse(&stripped).unwrap();
+    answer.header.response = true;
+    tsig::sign_response_message(&mut answer, key, onetdns_core::unix_now(), &tsig).unwrap();
+    answer.try_encode().unwrap()
+}
+
+/// A reload can give a target a new key while a notification to it is out. The target takes no
+/// copy signed with the old key, so the next goes out signed with the new one and its resends
+/// start over. An answer is checked with the key its copy went out under.
+#[test]
+fn a_target_whose_key_changed_gets_the_notification_signed_with_its_new_key() {
+    let origin = onetdns_proto::Name::from_str("rekey.test").unwrap();
+    let job_key = NotifyJobKey {
+        origin: origin.canonical_key(),
+        target: target("192.0.2.1:53").address,
+    };
+    let mut outstanding = OutstandingNotify::new(origin, 1, Instant::now());
+    let first = outstanding.request(&keyed(&tsig_key(1))).unwrap().to_vec();
+    outstanding.transmissions = 3;
+    assert_eq!(
+        outstanding.request(&keyed(&tsig_key(1))).unwrap(),
+        first,
+        "같은 키를 다시 읽었을 뿐인데 새로 서명했습니다"
+    );
+    assert_eq!(
+        notify_ack(
+            &signed_answer(&first, &tsig_key(1)),
+            job_key.target,
+            &job_key,
+            &outstanding
+        ),
+        Some(NotifyAnswer::Acknowledged),
+        "알림이 나간 키로 서명한 답을 받지 않았습니다"
+    );
+
+    let second = outstanding.request(&keyed(&tsig_key(2))).unwrap().to_vec();
+    assert_eq!(
+        outstanding.transmissions, 0,
+        "새 키로 서명한 알림의 재전송 횟수를 이어서 셌습니다"
+    );
+    let answer = signed_answer(&second, &tsig_key(2));
+    assert_eq!(
+        notify_ack(&answer, job_key.target, &job_key, &outstanding),
+        Some(NotifyAnswer::Acknowledged),
+        "바뀐 키로 서명하지 않았습니다"
+    );
+}
+
+/// RFC 1996 ends the notification at a target that answers it does not implement NOTIFY, with or
+/// without the question. An unsigned answer does not end a signed notification.
+#[test]
+fn a_target_that_does_not_implement_notify_ends_the_notification() {
+    let origin = onetdns_proto::Name::from_str("notimp.test").unwrap();
+    let plain = target("192.0.2.1:53");
+    let job_key = NotifyJobKey {
+        origin: origin.canonical_key(),
+        target: plain.address,
+    };
+    let answer = |to: &NotifyRuntimeTarget| {
+        let mut outstanding = OutstandingNotify::new(origin.clone(), 1, Instant::now());
+        outstanding.request(to).unwrap();
+        let mut answer = onetdns_proto::Message::default();
+        answer.header.id = outstanding.id;
+        answer.header.response = true;
+        answer.header.opcode = 4;
+        answer.header.rcode = onetdns_proto::ResponseCode::NotImp.0;
+        let wire = answer.try_encode().unwrap();
+        notify_ack(&wire, plain.address, &job_key, &outstanding)
+    };
+    assert_eq!(answer(&plain), Some(NotifyAnswer::NotImplemented));
+    assert_eq!(
+        answer(&keyed(&tsig_key(1))),
+        None,
+        "서명하지 않은 답으로 서명한 알림을 끝냈습니다"
+    );
+}
+
+/// A notification whose first try failed never went out, so it keeps its place until it leaves
+/// and gives it back then: kept, the target's window would stay full.
+#[test]
+fn a_notification_whose_first_try_failed_keeps_its_place_until_it_leaves() {
+    let near = target("192.0.2.1:53");
+    let targets = [near.clone()];
+    let initial = NotifyRetryPolicy::default().initial;
+    let start = Instant::now();
+    let mut outbox = Outbox::default();
+    for zone in ["a.test", "b.test"] {
+        queue_change(&mut outbox, zone, &near, 1, start);
+    }
+    let pass = |outbox: &mut Outbox, now, goes_out: bool| {
+        let mut send = |_: &NotifyJobKey, job: &mut OutstandingNotify, timeout| {
+            job.transmissions += 1;
+            if goes_out {
+                job.sent = Some(now);
+            }
+            Some(now + timeout)
+        };
+        outbox.send_due(now, initial, &mut send);
+        outbox.admit(&targets, initial);
+        outbox.send_due(now, initial, &mut send);
+    };
+    let first = start + NOTIFY_COALESCE_DELAY;
+    pass(&mut outbox, first, false);
+    let again = first + initial;
+    pass(&mut outbox, again, true);
+    assert_eq!(
+        outbox.lanes[&near.address].window.in_flight(),
+        1,
+        "나가지 못했던 알림이 다시 보낼 때 자리를 내줬습니다"
+    );
+    let answered = again + Duration::from_millis(100);
+    let a = NotifyJobKey {
+        origin: origin("a.test"),
+        target: near.address,
+    };
+    assert!(outbox.answer(&a, answered).is_some());
+    let window = &outbox.lanes[&near.address].window;
+    assert_eq!(
+        (window.in_flight(), window.round_trip()),
+        (0, Some(Duration::from_millis(100))),
+        "처음 나간 알림의 답이 자리를 돌려주고 응답 시간을 재지 않았습니다"
+    );
+    pass(&mut outbox, answered, true);
+    let b = NotifyJobKey {
+        origin: origin("b.test"),
+        target: near.address,
+    };
+    assert!(outbox.jobs[&b].sent.is_some());
+}
+
+/// A notification that cannot go out is tried on its timeout like one that went unanswered, and
+/// once given up its place goes to the next. A failed try must not leave the queue with nothing
+/// due.
+#[test]
+fn a_notification_that_cannot_go_out_is_given_up_and_the_next_goes_on() {
+    // A broadcast address takes no datagram from a socket without SO_BROADCAST.
+    let unreachable = target("255.255.255.255:53");
+    let targets = [unreachable.clone()];
+    let policy = NotifyRetryPolicy {
+        initial: Duration::from_millis(20),
+        retransmissions: 1,
+    };
+    let mut outbox = Outbox::default();
+    let mut sockets = NotifySockets::default();
+    for zone in ["a.test", "b.test"] {
+        queue_change(&mut outbox, zone, &unreachable, 1, Instant::now());
+    }
+    for _ in 0..100 {
+        notify_round(&mut outbox, &mut sockets, HashMap::new(), &targets, policy);
+        if outbox.lanes.is_empty() {
+            return;
+        }
+        let due = outbox
+            .next_due()
+            .expect("기다리는 알림이 남았는데 다시 깨어날 때가 없습니다");
+        std::thread::sleep(due.saturating_duration_since(Instant::now()));
+    }
+    panic!("보내지 못한 알림을 끝내 포기하지 않았습니다");
 }

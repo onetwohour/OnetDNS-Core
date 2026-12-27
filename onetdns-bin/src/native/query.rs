@@ -308,26 +308,9 @@ impl NativeServer {
             ));
         }
 
-        if let Some(request_edns) = request.opt().and_then(Edns::from_record) {
-            if request_edns.version != 0 {
-                let mut response_edns = base_edns(request, f.edns_buffer);
-                response_edns.extended_rcode = (ResponseCode::BadVers.0 >> 4) as u8;
-                return ControlFlow::Break(Some(finalize(
-                    error_resp(request, ResponseCode::BadVers),
-                    Some(response_edns),
-                )));
-            }
-
-            // RFC 6891: a request with OPT gets a response with OPT. Without it, the peer assumes
-            // no EDNS and falls back to 512 bytes, leaving no room for cookies, NSID, padding, or
-            // EDE. This edits the request EDNS already parsed; base_edns would parse the same OPT
-            // again and clone options about to be dropped.
-            let mut response_edns = request_edns;
-            response_edns.udp_payload = f.edns_buffer.0;
-            response_edns.extended_rcode = 0;
-            response_edns.version = 0;
-            response_edns.options.clear();
-            scope.resp_edns = Some(response_edns);
+        match negotiate_edns(request, f.edns_buffer) {
+            Ok(edns) => scope.resp_edns = edns,
+            Err(badvers) => return ControlFlow::Break(Some(badvers)),
         }
         if let Some(keeper) = &f.cookies.keeper {
             match read_cookie(request) {
@@ -424,13 +407,12 @@ impl NativeServer {
 
         if qtype == ApRt(252) || qtype == ApRt(251) {
             let mut first = None;
-            let recursion_available = f.recursion_available(request.header.opcode);
             let _ = self.handle_axfr(
                 request,
                 ctx,
                 qname,
                 &scope.client,
-                recursion_available,
+                scope.resp_edns.take(),
                 &mut |message| {
                     first = Some(message);
                     false
@@ -1174,6 +1156,30 @@ fn strip_client_hop_edns(request: &mut Message) {
             .try_to_record()
             .expect("A record with EDNS options removed cannot be larger than the original");
     }
+}
+
+/// RFC 6891: the OPT a response to `request` carries, none when the request had none, or the
+/// BADVERS response when the request asks for an EDNS version this server does not speak.
+pub(crate) fn negotiate_edns(
+    request: &Message,
+    buffer: EdnsBuffer,
+) -> Result<Option<Edns>, Message> {
+    // Edits the request's EDNS, parsed once, rather than parsing it again in `base_edns`.
+    let Some(mut edns) = request.opt().and_then(Edns::from_record) else {
+        return Ok(None);
+    };
+    let version = edns.version;
+    edns.udp_payload = buffer.0;
+    edns.extended_rcode = 0;
+    edns.version = 0;
+    edns.options.clear();
+    if version != 0 {
+        return Err(finalize(
+            error_resp(request, ResponseCode::BadVers),
+            Some(edns),
+        ));
+    }
+    Ok(Some(edns))
 }
 
 pub(crate) fn base_edns(request: &Message, buffer: EdnsBuffer) -> Edns {

@@ -8,7 +8,7 @@ fn probe_soa_serial(
     address: std::net::SocketAddr,
     origin: &str,
     key: Option<onetdns_dnssec::tsig::TsigKey>,
-) -> Result<u32, String> {
+) -> Result<Option<u32>, String> {
     let entry = XferEntry {
         tsig_key: key.as_ref().map(|key| key.name.to_ascii_lower()),
         ..zone_entry(origin, address)
@@ -71,7 +71,7 @@ fn queries_wait_for_room_at_their_own_primary_and_notified_zones_go_first() {
     let answered = next_result(&mut prober, &Default::default(), 4);
     assert_eq!(
         (answered.job.entry.name.to_ascii_lower(), answered.result),
-        ("elsewhere.test".to_string(), Ok(1)),
+        ("elsewhere.test".to_string(), Ok(Some(1))),
         "답하지 않는 프라이머리에 줄 선 영역이 다른 프라이머리의 영역을 막지 않습니다"
     );
     server.join().unwrap();
@@ -180,13 +180,13 @@ fn an_unanswered_query_is_resent_as_it_was_and_hands_its_place_on() {
             answered.result,
             window.round_trip()
         ),
-        ("lost.test".to_string(), Ok(1), None),
+        ("lost.test".to_string(), Ok(Some(1)), None),
         "다시 보낸 질의의 답은 확인을 끝내지만 응답 시간을 재면 안 됩니다"
     );
     answer_soa(&silent, next, peer);
     assert_eq!(
         next_result(&mut prober, &Default::default(), 2).result,
-        Ok(1)
+        Ok(Some(1))
     );
     assert!(
         prober.queries.primaries[&quiet]
@@ -300,7 +300,7 @@ fn each_answer_opens_the_window_by_one() {
         prober.start(job(&format!("z{index}.test"), primary, false));
     }
     let first = next_result(&mut prober, &Default::default(), usize::MAX);
-    assert_eq!(first.result, Ok(1));
+    assert_eq!(first.result, Ok(Some(1)));
     assert_eq!(
         prober.queries.pending.len(),
         2,
@@ -316,7 +316,7 @@ fn each_answer_opens_the_window_by_one() {
         rest.extend(prober.poll(&Default::default(), |_| usize::MAX));
         std::thread::sleep(Duration::from_millis(2));
     }
-    assert!(rest.iter().all(|probe| probe.result == Ok(1)));
+    assert!(rest.iter().all(|probe| probe.result == Ok(Some(1))));
     assert_eq!(
         prober.wake_at(),
         None,
@@ -456,7 +456,7 @@ fn secondary_soa_probe_requires_authority_and_verifies_tsig() {
     });
     assert_eq!(
         probe_soa_serial(address, "probe.test", Some(key.clone())).unwrap(),
-        42
+        Some(42)
     );
     server.join().unwrap();
 
@@ -478,11 +478,31 @@ fn secondary_soa_probe_requires_authority_and_verifies_tsig() {
     server.join().unwrap();
 }
 
+#[test]
+/// A serial that did not fit is left to the transfer, which asks over TCP.
+fn a_truncated_answer_gives_no_serial() {
+    let socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
+    let address = socket.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let mut wire = [0u8; 4096];
+        let (length, peer) = socket.recv_from(&mut wire).unwrap();
+        let mut response = onetdns_proto::Message::parse(&wire[..length]).unwrap();
+        response.header.response = true;
+        response.header.authoritative = true;
+        response.header.truncated = true;
+        socket
+            .send_to(&response.try_encode().unwrap(), peer)
+            .unwrap();
+    });
+    assert_eq!(probe_soa_serial(address, "cut.test", None), Ok(None));
+    server.join().unwrap();
+}
+
 /// One probe against a primary that answers the query wire with whatever `respond` makes of it.
 fn probe_signed(
     key: onetdns_dnssec::tsig::TsigKey,
     respond: impl FnOnce(&[u8]) -> Vec<u8> + Send + 'static,
-) -> Result<u32, String> {
+) -> Result<Option<u32>, String> {
     let socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     let address = socket.local_addr().unwrap();
     let primary = std::thread::spawn(move || {
@@ -607,7 +627,7 @@ fn multiplexed_soa_probe_ignores_same_id_wrong_question() {
     prober.start(SecondaryRefreshJob::new(Arc::new(entry), true));
     assert_eq!(
         next_result(&mut prober, &Default::default(), 1).result,
-        Ok(42)
+        Ok(Some(42))
     );
     assert_eq!(prober.len(), 0);
     server.join().unwrap();

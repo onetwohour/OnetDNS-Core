@@ -46,7 +46,7 @@ fn forced_axfr_retry_ignores_the_ixfr_base_zone() {
     admission
         .start(
             job(false),
-            41,
+            Some(41),
             Some(current.clone()),
             &Default::default(),
             Duration::from_millis(50),
@@ -64,7 +64,7 @@ fn forced_axfr_retry_ignores_the_ixfr_base_zone() {
     admission
         .start(
             job(true),
-            41,
+            Some(41),
             Some(current),
             &Default::default(),
             Duration::from_millis(50),
@@ -94,7 +94,13 @@ fn a_connection_is_watched_for_its_next_step_until_its_deadline() {
     assert_eq!(admission.wake_at(), None);
     let started = Instant::now();
     admission
-        .start(job, 1, None, &Default::default(), Duration::from_secs(30))
+        .start(
+            job,
+            Some(1),
+            None,
+            &Default::default(),
+            Duration::from_secs(30),
+        )
         .map_err(|error| error.1.clone())
         .unwrap();
     assert_eq!(

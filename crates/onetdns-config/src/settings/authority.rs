@@ -230,6 +230,13 @@ impl Config {
                 "Enter the zone name (`origin`) in the {kind} zone entry"
             ));
         }
+        // The refresh task reads the name with this parser.
+        if onetdns_proto::Name::from_str(&zone.origin).is_err() {
+            return invalid(format!(
+                "The {kind} zone name '{}' is not a valid DNS name",
+                zone.origin
+            ));
+        }
         if kind == "catalog" && zone.file.is_some() {
             return invalid("Catalog zones cannot use the secondary zone file cache".into());
         }
@@ -483,6 +490,17 @@ mod tests {
             cached.secondary[0].file.as_deref(),
             Some(std::path::Path::new("cached.test.zone"))
         );
+    }
+
+    #[test]
+    fn a_transferred_zone_name_must_be_a_dns_name() {
+        for kind in ["secondary", "catalog"] {
+            for origin in ["a..test", &"x".repeat(64)] {
+                let text =
+                    format!("{kind} = [{{ origin = \"{origin}\", primary = \"192.0.2.1\" }}]\n");
+                assert!(Config::from_toml_str(&text).is_err(), "{text}");
+            }
+        }
     }
 
     #[test]

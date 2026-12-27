@@ -14,7 +14,7 @@ pub(super) struct NamedRecords {
 
 /// One name's records by type, then by canonical RDATA (`RData::canonical`), so two records share
 /// an entry exactly when RFC 2136 compares them equal. A type with no records has no entry.
-#[derive(Clone, Default, PartialEq)]
+#[derive(Clone, Default)]
 pub(super) struct Owner(BTreeMap<u16, BTreeMap<Vec<u8>, Record>>);
 
 impl NamedRecords {
@@ -58,11 +58,17 @@ impl NamedRecords {
         }
     }
 
-    /// Runs `change`, and tells whether it changed a record. Only named owners can change.
+    /// Runs `change`, and tells whether it changed what the named owners serve. Only named owners
+    /// can change.
     pub(super) fn changed_by(&mut self, change: impl FnOnce(&mut Self)) -> bool {
         let before = self.owners.clone();
         change(self);
-        self.owners != before
+        // Owners are only ever added, so every name `before` holds is still here.
+        self.owners.iter().any(|(name, owner)| {
+            before
+                .get(name)
+                .map_or(!owner.is_empty(), |old| old.served() != owner.served())
+        })
     }
 
     pub(super) fn into_records(self) -> Vec<Record> {
@@ -77,6 +83,22 @@ impl NamedRecords {
 impl Owner {
     pub(super) fn is_empty(&self) -> bool {
         self.0.is_empty()
+    }
+
+    /// The records as the zone serves them: in canonical form, each with the TTL the zone build
+    /// gives its set (RFC 2181).
+    fn served(&self) -> Vec<(Vec<u8>, u32)> {
+        let mut records: Vec<Record> = self
+            .0
+            .values()
+            .flat_map(BTreeMap::values)
+            .cloned()
+            .collect();
+        onetdns_proto::normalize_ttls(&mut records);
+        records
+            .iter()
+            .map(|record| (record.canonical_key(), record.ttl))
+            .collect()
     }
 
     pub(super) fn has(&self, rtype: RecordType) -> bool {

@@ -1,13 +1,33 @@
-//! ZSK rollover phases: publish the new key so validators see it, sign with it, then drop the old
-//! key, waiting between each step. Skipping a wait fails validation in between: a validator with
-//! only the old key cached cannot check the new signatures.
+//! ZSK rollover: the next key is published so validators see it, the zone is signed with it, and
+//! the old key is dropped, with a wait after each. Skipping a wait fails validation in between: a
+//! validator with only the old key cached cannot check the new signatures.
+//!
+//! A step changes the key files, the zones are served with them, and the state is saved last. One
+//! that stops or fails on the way is found in the key files and finished at the next check: the
+//! wait before it is over, so serving it early does no harm.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use onetdns_config::Config;
+use onetdns_core::fs::{read_regular_text, read_text_limited};
+use onetdns_core::unix_now;
+use onetdns_dnssec::sign::{SignAlgorithm, ZoneSigner, DNSKEY_TTL};
+use onetdns_proto::Name;
+use zeroize::Zeroizing;
+
+use super::{key_algorithm, new_key_pem, zone_is_split_key, zsk_path_for, ZoneStoreHandle};
+use crate::atomic_file::{atomic_write_private, replace_file};
+use crate::config::{config_write_lock, StagedRestart, Start};
+use crate::threads::{sleep_or_shutdown, JobGroup, ReadyThread};
+use crate::zones::StoreReload;
+use crate::LOCAL_STATE_MAX_BYTES;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Phase {
+pub(super) enum Phase {
     Stable,
-    /// The new key is published; waiting for it to reach validators.
+    /// The next key is published; waiting for it to reach validators.
     Publish,
     /// Signing with the new key; the old one stays published.
     Activate,
@@ -21,6 +41,7 @@ impl Phase {
             Phase::Activate => "activate",
         }
     }
+
     fn from_str(s: &str) -> Option<Phase> {
         match s {
             "stable" => Some(Phase::Stable),
@@ -31,62 +52,37 @@ impl Phase {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct RollTiming {
-    /// How often a roll starts.
-    pub interval: u64,
-
-    /// Too short breaks validation.
-    pub publish_wait: u64,
-
-    /// Wait after the switch before the old key is removed.
-    pub activate_wait: u64,
-}
-
-impl RollTiming {
-    /// 0 disables rollover. Validators cache the DNSKEY set for `dnskey_ttl` and signatures for up
-    /// to the zone's `max_ttl`, so however short the period, the new key stays published that long
-    /// before signing and the old one that long after.
-    pub fn new(interval: u64, dnskey_ttl: u32, max_ttl: u32) -> Self {
-        RollTiming {
-            interval,
-            publish_wait: (interval / 24).max(u64::from(dnskey_ttl)).max(1),
-            activate_wait: (interval / 12).max(u64::from(max_ttl)).max(1),
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RollState {
-    pub phase: Phase,
-    pub since: u64,
+pub(super) struct RollState {
+    pub(super) phase: Phase,
+    /// When the zones were first served in this phase.
+    pub(super) since: u64,
+    /// The zone's longest TTL when this phase or an earlier one of the roll began. What the old
+    /// key signed may stay cached that long, however low the TTLs are by now.
+    pub(super) ttl: u32,
 }
 
 impl RollState {
-    pub fn stable(now: u64) -> Self {
-        RollState {
-            phase: Phase::Stable,
-            since: now,
-        }
-    }
-
     /// A `name value` line each. A reader skips names it does not know, so a release adds values
     /// without changing what earlier ones read.
-    pub fn serialize(&self) -> String {
-        format!("phase {}\nsince {}\n", self.phase.as_str(), self.since)
+    pub(super) fn serialize(&self) -> String {
+        format!(
+            "phase {}\nsince {}\nttl {}\n",
+            self.phase.as_str(),
+            self.since,
+            self.ttl
+        )
     }
 
     /// None when a known value is missing, repeated, or does not read.
-    pub fn parse(s: &str) -> Option<RollState> {
-        let (mut phase, mut since) = (None, None);
+    fn parse(s: &str) -> Option<RollState> {
+        let (mut phase, mut since, mut ttl) = (None, None, None);
         for line in s.lines() {
             let (name, value) = line.split_once(' ')?;
             let repeated = match name {
                 "phase" => phase.replace(Phase::from_str(value)?).is_some(),
-                "since" if !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()) => {
-                    since.replace(value.parse::<u64>().ok()?).is_some()
-                }
-                "since" => return None,
+                "since" => since.replace(number(value)?).is_some(),
+                "ttl" => ttl.replace(number(value)?).is_some(),
                 _ => false,
             };
             if repeated {
@@ -96,72 +92,41 @@ impl RollState {
         Some(RollState {
             phase: phase?,
             since: since?,
+            ttl: ttl?,
         })
     }
+
+    /// How long this phase lasts. However short the interval, the new key stays published for as
+    /// long as a DNSKEY set without it may be cached, and the old one for as long as what it
+    /// signed may be.
+    fn wait(&self, interval: u64) -> u64 {
+        match self.phase {
+            Phase::Stable => interval,
+            Phase::Publish => (interval / 24).max(u64::from(DNSKEY_TTL)),
+            Phase::Activate => (interval / 12).max(u64::from(self.ttl)),
+        }
+    }
 }
 
-/// None while the current phase is still waiting; the caller asks again next cycle.
-pub fn advance(state: RollState, now: u64, t: RollTiming) -> Option<RollState> {
-    if t.interval == 0 {
+/// Digits only; `parse` alone also takes a sign.
+fn number<T: std::str::FromStr>(value: &str) -> Option<T> {
+    if !value.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
     }
-    let elapsed = now.saturating_sub(state.since);
-    let due = match state.phase {
-        Phase::Stable => t.interval,
-        Phase::Publish => t.publish_wait,
-        Phase::Activate => t.activate_wait,
-    };
-    if elapsed < due {
-        return None;
-    }
-    let next = match state.phase {
-        Phase::Stable => Phase::Publish,
-        Phase::Publish => Phase::Activate,
-        Phase::Activate => Phase::Stable,
-    };
-    Some(RollState {
-        phase: next,
-        since: now,
-    })
+    value.parse().ok()
 }
 
-pub fn next_path(active: &Path) -> PathBuf {
+pub(super) fn next_path(active: &Path) -> PathBuf {
     with_ext(active, "next")
 }
+
 /// Holds the old key while it must stay published.
-pub fn prev_path(active: &Path) -> PathBuf {
+pub(super) fn prev_path(active: &Path) -> PathBuf {
     with_ext(active, "prev")
 }
-pub fn state_path(active: &Path) -> PathBuf {
-    with_ext(active, "roll")
-}
 
-/// Puts the active key back when a promotion stopped between its two moves: the active key in the
-/// `.prev` slot, the `.next` one not yet moved in, and the saved state still at publish, so the
-/// roll resumes from there. True when it put the key back.
-pub fn recover_promotion(active: &Path) -> std::io::Result<bool> {
-    let missing = |path: &Path| match std::fs::symlink_metadata(path) {
-        Ok(_) => Ok(false),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
-        Err(e) => Err(e),
-    };
-    let prev = prev_path(active);
-    if !missing(active)? || missing(&prev)? || missing(&next_path(active))? {
-        return Ok(false);
-    }
-    let saved = match onetdns_core::fs::read_text_limited(
-        &state_path(active),
-        crate::LOCAL_STATE_MAX_BYTES,
-    ) {
-        Ok(text) => RollState::parse(&text),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => return Err(e),
-    };
-    if saved.map(|state| state.phase) != Some(Phase::Publish) {
-        return Ok(false);
-    }
-    crate::atomic_file::replace_file(&prev, active)?;
-    Ok(true)
+pub(super) fn state_path(active: &Path) -> PathBuf {
+    with_ext(active, "roll")
 }
 
 fn with_ext(p: &Path, ext: &str) -> PathBuf {
@@ -171,97 +136,288 @@ fn with_ext(p: &Path, ext: &str) -> PathBuf {
     PathBuf::from(s)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+/// Puts the active key back when a promotion stopped between its two moves: the active key in the
+/// `.prev` slot, the `.next` one not yet moved in, and the saved state still at publish, so the
+/// roll resumes from there. True when it put the key back.
+pub(super) fn recover_promotion(active: &Path) -> std::io::Result<bool> {
+    let missing = |path: &Path| match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(false),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(e) => Err(e),
+    };
+    let prev = prev_path(active);
+    if !missing(active)? || missing(&prev)? || missing(&next_path(active))? {
+        return Ok(false);
+    }
+    let saved = match read_text_limited(&state_path(active), LOCAL_STATE_MAX_BYTES) {
+        Ok(text) => RollState::parse(&text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    if saved.map(|state| state.phase) != Some(Phase::Publish) {
+        return Ok(false);
+    }
+    replace_file(&prev, active)?;
+    Ok(true)
+}
 
-    #[test]
-    fn state_roundtrips() {
-        let s = RollState {
-            phase: Phase::Activate,
-            since: 1_700_000_000,
-        };
-        let parsed = RollState::parse(&s.serialize()).unwrap();
-        assert_eq!(parsed, s);
-        assert_eq!(
-            RollState::parse("later 1\nphase stable\nsince 1\n"),
-            Some(RollState {
+/// A zone whose ZSK rolls.
+struct RollingZone {
+    origin: Name,
+    /// The active key. The next and old ones and the state are kept beside it.
+    zsk: PathBuf,
+    /// The zone's: a key of another algorithm would fail the load that signs with it.
+    algorithm: SignAlgorithm,
+}
+
+impl RollingZone {
+    /// The phase to serve now, with the TTL to save for it, if the wait before it is over. The key
+    /// files then hold that phase.
+    fn take_step(
+        &self,
+        interval: u64,
+        store: &ZoneStoreHandle,
+    ) -> Result<Option<(Phase, u32)>, String> {
+        let now = unix_now();
+        let Some(state) = self.saved_state()? else {
+            self.save(RollState {
                 phase: Phase::Stable,
-                since: 1
-            })
-        );
-        for broken in [
-            "garbage",
-            "phase stable\n",
-            "phase stable\nsince 1\nsince 2\n",
-            "phase retire\nsince 1\n",
-            "phase stable\nsince +1\n",
-        ] {
-            assert!(RollState::parse(broken).is_none(), "{broken}");
+                since: now,
+                ttl: self.longest_ttl(store),
+            })?;
+            return Ok(None);
+        };
+        if now.saturating_sub(state.since) < state.wait(interval) {
+            return Ok(None);
+        }
+        let phase = match state.phase {
+            Phase::Stable => self.publish(),
+            Phase::Publish => self.activate(),
+            Phase::Activate => self.retire(),
+        }?;
+        let ttl = self.longest_ttl(store);
+        // From stable on, every signature is by the key the next roll replaces.
+        let earlier = if phase == Phase::Stable { 0 } else { state.ttl };
+        Ok(Some((phase, ttl.max(earlier))))
+    }
+
+    /// Puts a new key in the `.next` slot unless it already holds one the zone can sign with.
+    fn publish(&self) -> Result<Phase, String> {
+        let next = next_path(&self.zsk);
+        if !self.holds_key(&next)? {
+            let pem = new_key_pem(self.algorithm)?;
+            atomic_write_private(&next, pem.as_bytes())
+                .map_err(|e| format!("Could not save the next ZSK '{}': {e}", next.display()))?;
+        }
+        Ok(Phase::Publish)
+    }
+
+    /// Moves the active key to the `.prev` slot and the next one in its place.
+    fn activate(&self) -> Result<Phase, String> {
+        let (next, prev) = (next_path(&self.zsk), prev_path(&self.zsk));
+        recover_promotion(&self.zsk)
+            .map_err(|e| format!("Could not put back the active ZSK: {e}"))?;
+        // An earlier check moved both.
+        if !next.exists() && prev.exists() {
+            return Ok(Phase::Activate);
+        }
+        // Lost since it was published. Another key needs the whole wait.
+        if !self.holds_key(&next)? {
+            return self.publish();
+        }
+        let moved = replace_file(&self.zsk, &prev).and_then(|()| replace_file(&next, &self.zsk));
+        moved.map_err(|e| match recover_promotion(&self.zsk) {
+            Ok(_) => format!("Could not move the next ZSK into use: {e}"),
+            Err(back) => format!(
+                "Could not move the next ZSK into use: {e}; putting the active one back also failed: {back}"
+            ),
+        })?;
+        Ok(Phase::Activate)
+    }
+
+    fn retire(&self) -> Result<Phase, String> {
+        match std::fs::remove_file(prev_path(&self.zsk)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                Err(format!("Could not remove the old ZSK: {e}"))
+            }
+            _ => Ok(Phase::Stable),
         }
     }
 
-    #[test]
-    fn disabled_when_interval_zero() {
-        let t = RollTiming::new(0, 3_600, 86_400);
-        assert!(advance(RollState::stable(0), 1_000_000, t).is_none());
+    /// Whether `slot` holds a key the zone can sign with.
+    fn holds_key(&self, slot: &Path) -> Result<bool, String> {
+        match read_regular_text(slot) {
+            Ok(pem) => {
+                let key = ZoneSigner::from_pkcs8_pem(&Zeroizing::new(pem), self.origin.clone());
+                Ok(key.is_some_and(|key| key.algorithm() == self.algorithm))
+            }
+            Err(e) if unusable(&e) => Ok(false),
+            Err(e) => Err(format!("Could not read the ZSK '{}': {e}", slot.display())),
+        }
     }
 
-    #[test]
-    fn full_cycle_advances_in_order() {
-        let t = RollTiming {
-            interval: 1000,
-            publish_wait: 100,
-            activate_wait: 200,
+    /// None when the roll starts over from stable: no state was saved, or it is malformed. Any
+    /// other failure to read it leaves the file for the next check.
+    fn saved_state(&self) -> Result<Option<RollState>, String> {
+        let path = state_path(&self.zsk);
+        let saved = match read_text_limited(&path, LOCAL_STATE_MAX_BYTES) {
+            Ok(text) => RollState::parse(&text),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) if unusable(&e) => None,
+            Err(e) => {
+                return Err(format!(
+                    "Could not read the rollover state '{}': {e}",
+                    path.display()
+                ));
+            }
         };
-        let mut st = RollState::stable(0);
-
-        assert!(advance(st, 999, t).is_none());
-
-        st = advance(st, 1000, t).unwrap();
-        assert_eq!(st.phase, Phase::Publish);
-        assert_eq!(st.since, 1000);
-
-        assert!(advance(st, 1099, t).is_none());
-
-        st = advance(st, 1100, t).unwrap();
-        assert_eq!(st.phase, Phase::Activate);
-
-        assert!(advance(st, 1299, t).is_none());
-        st = advance(st, 1300, t).unwrap();
-        assert_eq!(st.phase, Phase::Stable);
+        if saved.is_none() {
+            onetdns_core::warn!(event = "dnssec.zsk_state_corrupt", zone = %self.origin.to_ascii_lower(), path = %path.display(), "ZSK rollover state file is malformed; starting over from the first step");
+        }
+        Ok(saved)
     }
 
-    #[test]
-    /// Key file paths are distinct.
-    fn path_slots() {
-        let p = Path::new("/etc/onetdns/example.com.zone.key");
-        assert_eq!(
-            next_path(p),
-            Path::new("/etc/onetdns/example.com.zone.key.next")
-        );
-        assert_eq!(
-            prev_path(p),
-            Path::new("/etc/onetdns/example.com.zone.key.prev")
-        );
-        assert_eq!(
-            state_path(p),
-            Path::new("/etc/onetdns/example.com.zone.key.roll")
-        );
+    fn save(&self, state: RollState) -> Result<(), String> {
+        let path = state_path(&self.zsk);
+        atomic_write_private(&path, state.serialize().as_bytes()).map_err(|e| {
+            format!(
+                "Could not save the rollover state '{}': {e}",
+                path.display()
+            )
+        })
     }
 
-    #[test]
-    fn waits_scale_with_a_long_period() {
-        let t = RollTiming::new(30 * 86_400, 3_600, 86_400);
-        assert_eq!(t.publish_wait, 30 * 86_400 / 24);
-        assert_eq!(t.activate_wait, 30 * 86_400 / 12);
+    fn longest_ttl(&self, store: &ZoneStoreHandle) -> u32 {
+        store
+            .load()
+            .zone_exact(&self.origin)
+            .and_then(|zone| zone.all_records().map(|record| record.ttl).max())
+            .unwrap_or(0)
     }
 
-    #[test]
-    /// A short period must not end a wait before validators drop what they cached.
-    fn waits_outlast_cached_keys_and_signatures() {
-        let t = RollTiming::new(60, 3_600, 86_400);
-        assert_eq!(t.publish_wait, 3_600);
-        assert_eq!(t.activate_wait, 86_400);
+    fn log_served(&self, phase: Phase) {
+        let zone = self.origin.to_ascii_lower();
+        match phase {
+            Phase::Publish => {
+                onetdns_core::info!(event = "dnssec.zsk_next_published", zone = %zone, "Pre-published the next ZSK")
+            }
+            Phase::Activate => {
+                onetdns_core::info!(event = "dnssec.zsk_activated", zone = %zone, "Activated the new ZSK")
+            }
+            Phase::Stable => {
+                onetdns_core::info!(event = "dnssec.zsk_retired", zone = %zone, "Retired the previous ZSK; rollover reached steady state")
+            }
+        }
+    }
+
+    fn log_failed(&self, error: &str) {
+        onetdns_core::error!(event = "dnssec.zsk_step_failed", zone = %self.origin.to_ascii_lower(), %error, "Could not finish a ZSK rollover step; trying again at the next check");
     }
 }
+
+/// Missing or not text: there is nothing in the file to keep.
+fn unusable(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::NotFound
+            | std::io::ErrorKind::InvalidData
+            | std::io::ErrorKind::FileTooLarge
+    )
+}
+
+/// Takes the steps due and serves them together. A wait counts from when its phase was served, so
+/// the state is saved after that.
+fn roll_due(
+    zones: &[RollingZone],
+    interval: u64,
+    store: &ZoneStoreHandle,
+    reload: impl FnOnce() -> Result<(), String>,
+) {
+    let mut taken = Vec::new();
+    for zone in zones {
+        match zone.take_step(interval, store) {
+            Ok(None) => {}
+            Ok(Some((phase, ttl))) => taken.push((zone, phase, ttl)),
+            Err(error) => zone.log_failed(&error),
+        }
+    }
+    if taken.is_empty() {
+        return;
+    }
+    if let Err(error) = reload() {
+        onetdns_core::error!(event = "dnssec.zsk_reload_failed", %error, "Could not serve the DNS zones with the new ZSK rollover step; trying again at the next check");
+        return;
+    }
+    let since = unix_now();
+    for (zone, phase, ttl) in taken {
+        match zone.save(RollState { phase, since, ttl }) {
+            Ok(()) => zone.log_served(phase),
+            Err(error) => zone.log_failed(&error),
+        }
+    }
+}
+
+fn roll_zsks(
+    zones: &[RollingZone],
+    interval: u64,
+    store: &ZoneStoreHandle,
+    reload: &StoreReload,
+    stop: &AtomicBool,
+) {
+    let check = (interval / 100).clamp(1, 3600);
+    while !sleep_or_shutdown(check, stop) {
+        // The step runs under the config write lock, since a config apply rebuilding the zones
+        // reads these key files. A config apply that restarts this job holds the lock while it
+        // waits for the job, so the job gives up its wait once told to stop.
+        let Some(held) = config_write_lock().lock_unless(stop) else {
+            break;
+        };
+        if stop.load(Ordering::SeqCst) {
+            break;
+        }
+        roll_due(zones, interval, store, || reload(&held));
+    }
+}
+
+/// Only split-key signed zones roll. The start stops and joins the running job first.
+pub(crate) fn rollover_restart(
+    jobs: Arc<JobGroup>,
+    store: ZoneStoreHandle,
+    reload: StoreReload,
+) -> StagedRestart {
+    Arc::new(move |next: &Config| -> Result<Start, String> {
+        let zones = next
+            .zones
+            .iter()
+            .filter(|zone| zone.dnssec_sign && zone_is_split_key(zone))
+            .map(|zone| {
+                Ok(RollingZone {
+                    origin: Name::from_str(&zone.origin)
+                        .map_err(|_| format!("Invalid DNS zone name: {}", zone.origin))?,
+                    zsk: zsk_path_for(zone),
+                    algorithm: key_algorithm(zone)?,
+                })
+            })
+            .collect::<Result<Vec<RollingZone>, String>>()?;
+        let interval = next.dnssec_roll_interval_secs;
+        let thread = (interval > 0 && !zones.is_empty())
+            .then(|| ReadyThread::spawn("zsk-rollover"))
+            .transpose()
+            .map_err(|error| format!("Could not start the DNSSEC ZSK rollover thread: {error}"))?;
+        let (jobs, store, reload) = (jobs.clone(), store.clone(), reload.clone());
+        Ok(Box::new(move || {
+            // A config apply starts this holding the config write lock, which the running job may
+            // be waiting for; told to stop and woken, it gives that wait up, so it can be joined.
+            jobs.replace_all(None);
+            config_write_lock().wake();
+            let stop = jobs.restart();
+            if let Some(thread) = thread {
+                let roll = move || roll_zsks(&zones, interval, &store, &reload, &stop);
+                jobs.keep("zsk-rollover", thread.start(roll));
+            }
+        }))
+    })
+}
+
+#[cfg(test)]
+mod tests;

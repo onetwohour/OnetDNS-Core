@@ -2,7 +2,7 @@
 
 use onetdns_authority::budget::{ZoneFootprint, ZONE_RECORDS};
 
-use super::xfr::{xfr_exchange_prepared, xfr_rr_equal, PreparedXfrIo};
+use super::xfr::{xfr_exchange_prepared, xfr_rr_equal, PreparedXfrIo, XfrError};
 
 /// Tracks only the opening and closing SOA and the record count.
 pub(super) struct AxfrSequence {
@@ -26,9 +26,6 @@ impl AxfrSequence {
 
         let answer_count = message.answers.len();
         for (index, record) in message.answers.iter().enumerate() {
-            if self.record_count >= ZONE_RECORDS {
-                return Err("AXFR response has too many records".to_string());
-            }
             if self.record_count == 0
                 && (record.rtype != RecordType::SOA || !record.name.eq_ignore_case(&self.origin))
             {
@@ -46,10 +43,13 @@ impl AxfrSequence {
                     if index + 1 != answer_count {
                         return Err("Records follow the closing AXFR SOA".to_string());
                     }
-                    self.record_count += 1;
                     return Ok(true);
                 }
                 self.opening_soa = Some(record.clone());
+            }
+            // The closing SOA repeats the opening one and is not counted.
+            if self.record_count >= ZONE_RECORDS {
+                return Err("AXFR response has too many records".to_string());
             }
             self.record_count += 1;
         }
@@ -74,7 +74,7 @@ pub(super) fn axfr_fetch_prepared(
     origin: &onetdns_proto::Name,
     tsig: Option<&onetdns_dnssec::tsig::TsigKey>,
     prepared: PreparedXfrIo,
-) -> Result<Vec<onetdns_proto::Record>, String> {
+) -> Result<Vec<onetdns_proto::Record>, XfrError> {
     collect_axfr(origin, |accept| {
         xfr_exchange_prepared(prepared, tsig, accept)
     })
@@ -86,8 +86,8 @@ fn collect_axfr(
     origin: &onetdns_proto::Name,
     exchange: impl FnOnce(
         &mut dyn FnMut(&onetdns_proto::Message) -> Result<bool, String>,
-    ) -> Result<(), String>,
-) -> Result<Vec<onetdns_proto::Record>, String> {
+    ) -> Result<(), XfrError>,
+) -> Result<Vec<onetdns_proto::Record>, XfrError> {
     let mut records = Vec::new();
     let mut sequence = AxfrSequence::new(origin);
     let mut footprint = ZoneFootprint::default();
@@ -119,6 +119,32 @@ mod tests {
             "{error}"
         );
         server.join().unwrap();
+    }
+
+    #[test]
+    /// The closing SOA repeats the opening one, so a zone at the record limit still ends.
+    fn a_zone_at_the_record_limit_ends_with_its_closing_soa() {
+        use onetdns_authority::budget::ZONE_RECORDS;
+        let zone = onetdns_authority::parse_zone(
+            "$ORIGIN limit.test.\n@ IN SOA ns admin 1 300 60 86400 60\n@ IN NS ns\n",
+            "limit.test",
+        )
+        .unwrap();
+        let records = zone.axfr_records();
+        let message = |answers: &[onetdns_proto::Record]| onetdns_proto::Message {
+            answers: answers.to_vec(),
+            ..Default::default()
+        };
+        for (last, ends) in [(&records[2..], true), (&records[1..2], false)] {
+            let mut sequence = super::AxfrSequence::new(zone.origin());
+            assert_eq!(sequence.accept(&message(&records[..2])), Ok(false));
+            sequence.record_count = ZONE_RECORDS;
+            assert_eq!(
+                sequence.accept(&message(last)).ok(),
+                ends.then_some(true),
+                "한도만큼 받은 뒤에는 닫는 SOA 만 받습니다"
+            );
+        }
     }
 
     #[test]

@@ -127,36 +127,71 @@ impl NotifySender {
     }
 }
 
+/// A NOTIFY as it goes out. Resent as is, so the answer to any copy matches its MAC.
+struct NotifyRequest {
+    wire: Vec<u8>,
+    /// The key it is signed with and its MAC, for checking the answer.
+    signed: Option<(Arc<onetdns_dnssec::tsig::TsigKey>, Vec<u8>)>,
+}
+
 struct OutstandingNotify {
     origin: onetdns_proto::Name,
     serial: u32,
     id: u16,
-    /// Resent as is.
-    wire: Vec<u8>,
-    /// The request's TSIG MAC, for checking the ack.
-    request_mac: Option<Vec<u8>>,
+    /// None until it is first tried.
+    request: Option<NotifyRequest>,
     transmissions: u8,
     /// When it last went out; None until it has, and nothing answers it before.
     sent: Option<Instant>,
     next_send: Instant,
+    /// Holds a place in its target's window until it went out and waited its timeout unanswered:
+    /// it is likely lost then, and letting it go keeps it from holding back the notifications
+    /// behind it for more than one resend timeout.
+    windowed: bool,
 }
 
 impl OutstandingNotify {
-    /// Holds a place in its target's window: once resent it is likely lost, and letting it go
-    /// keeps it from holding back the notifications behind it for more than one resend timeout.
-    fn windowed(&self) -> bool {
-        self.transmissions <= 1
+    fn new(origin: onetdns_proto::Name, serial: u32, next_send: Instant) -> Self {
+        Self {
+            origin,
+            serial,
+            id: u16::from_ne_bytes(onetdns_core::random_array()),
+            request: None,
+            transmissions: 0,
+            sent: None,
+            next_send,
+            windowed: false,
+        }
+    }
+
+    /// What to send `target`. A target whose key changed takes no copy signed with the old one, so
+    /// the message is signed again and its resends start over.
+    fn request(&mut self, target: &NotifyRuntimeTarget) -> Result<&[u8], String> {
+        let request = match self.request.take() {
+            Some(request)
+                if request.signed.as_ref().map(|(key, _)| key) == target.tsig_key.as_ref() =>
+            {
+                request
+            }
+            stale => {
+                if stale.is_some() {
+                    self.transmissions = 0;
+                }
+                notify_request(&self.origin, self.id, target)?
+            }
+        };
+        Ok(&self.request.insert(request).wire)
     }
 }
 
 /// Changes in quick succession go out as one notification.
 const NOTIFY_COALESCE_DELAY: Duration = Duration::from_millis(20);
 
-fn notify_wire(
+fn notify_request(
     origin: &onetdns_proto::Name,
     id: u16,
     target: &NotifyRuntimeTarget,
-) -> Result<(Vec<u8>, Option<Vec<u8>>), String> {
+) -> Result<NotifyRequest, String> {
     use onetdns_proto::{DnsClass, Message, Question, RecordType};
     let mut message = Message::default();
     message.header.id = id;
@@ -167,18 +202,17 @@ fn notify_wire(
         qtype: RecordType::SOA,
         qclass: DnsClass::IN,
     });
-    let request_mac = target
+    let signed = target
         .tsig_key
         .as_ref()
         .map(|key| {
             onetdns_dnssec::tsig::sign_message(&mut message, key, onetdns_core::unix_now(), None)
+                .map(|mac| (key.clone(), mac))
                 .map_err(|error| error.to_string())
         })
         .transpose()?;
-    message
-        .try_encode()
-        .map(|wire| (wire, request_mac))
-        .map_err(|error| error.to_string())
+    let wire = message.try_encode().map_err(|error| error.to_string())?;
+    Ok(NotifyRequest { wire, signed })
 }
 
 fn find_target(
@@ -188,70 +222,62 @@ fn find_target(
     targets.iter().find(|target| target.address == address)
 }
 
-fn outstanding_notify(
-    origin: onetdns_proto::Name,
-    serial: u32,
-    target: &NotifyRuntimeTarget,
-    next_send: Instant,
-) -> Result<OutstandingNotify, String> {
-    let id = u16::from_ne_bytes(onetdns_core::random_array());
-    let (wire, request_mac) = notify_wire(&origin, id, target)?;
-    Ok(OutstandingNotify {
-        origin,
-        serial,
-        id,
-        wire,
-        request_mac,
-        transmissions: 0,
-        sent: None,
-        next_send,
-    })
+/// How a target answered a notification.
+#[derive(Debug, PartialEq)]
+enum NotifyAnswer {
+    Acknowledged,
+    /// The target does not implement NOTIFY, which ends the notification (RFC 1996).
+    NotImplemented,
+    /// The clocks are further apart than TSIG allows, which resending cannot fix.
+    ClocksApart(onetdns_dnssec::tsig::TsigError),
 }
 
-/// Unchecked, any packet would count as an ack and stop the resends. None when `wire` does not
-/// answer `outstanding`; an error when the target answered but the clocks disagree, which resending
-/// cannot fix. Source and header ID come first, so a packet forged from a target's address costs
-/// one verification, not one for each notification outstanding there.
+/// Unchecked, any packet would count as an answer and stop the resends. None when `wire` does not
+/// answer `outstanding`. Source and header ID come first, so a packet forged from a target's
+/// address costs one verification, not one for each notification outstanding there. A signed
+/// notification takes only an answer signed with the key it went out under.
 fn notify_ack(
     wire: &[u8],
     source: std::net::SocketAddr,
     key: &NotifyJobKey,
     outstanding: &OutstandingNotify,
-    targets: &[NotifyRuntimeTarget],
-) -> Option<Result<(), onetdns_dnssec::tsig::TsigError>> {
-    use onetdns_proto::{DnsClass, Message, RecordType};
+) -> Option<NotifyAnswer> {
+    use onetdns_proto::{DnsClass, Message, RecordType, ResponseCode};
     if source != key.target || wire.get(..2) != Some(&outstanding.id.to_be_bytes()[..]) {
         return None;
     }
-    let target = find_target(targets, key.target)?;
-    let message = if let Some(tsig_key) = &target.tsig_key {
-        let request_mac = outstanding.request_mac.as_deref()?;
-        match onetdns_dnssec::tsig::verify_wire(
-            wire,
-            tsig_key,
-            onetdns_core::unix_now(),
-            Some(request_mac),
-        ) {
-            Ok((stripped, _)) => Message::parse(&stripped).ok()?,
-            Err(error @ onetdns_dnssec::tsig::TsigError::BadTime { .. }) => {
-                return Some(Err(error));
+    let message = match &outstanding.request.as_ref()?.signed {
+        Some((tsig_key, request_mac)) => {
+            match onetdns_dnssec::tsig::verify_wire(
+                wire,
+                tsig_key,
+                onetdns_core::unix_now(),
+                Some(request_mac),
+            ) {
+                Ok((stripped, _)) => Message::parse(&stripped).ok()?,
+                Err(error @ onetdns_dnssec::tsig::TsigError::BadTime { .. }) => {
+                    return Some(NotifyAnswer::ClocksApart(error));
+                }
+                Err(_) => return None,
             }
-            Err(_) => return None,
         }
-    } else {
-        Message::parse(wire).ok()?
+        None => Message::parse(wire).ok()?,
     };
-    (message.header.response
-        && message.header.authoritative
-        && message.header.id == outstanding.id
-        && message.header.opcode == 4
-        && message.questions.len() == 1
-        && message.questions[0]
-            .name
-            .eq_ignore_case(&outstanding.origin)
-        && message.questions[0].qtype == RecordType::SOA
-        && message.questions[0].qclass == DnsClass::IN)
-        .then_some(Ok(()))
+    let header = &message.header;
+    if !header.response || header.id != outstanding.id || header.opcode != 4 {
+        return None;
+    }
+    if header.rcode == ResponseCode::NotImp.0 {
+        return Some(NotifyAnswer::NotImplemented);
+    }
+    let [question] = message.questions.as_slice() else {
+        return None;
+    };
+    (header.authoritative
+        && question.name.eq_ignore_case(&outstanding.origin)
+        && question.qtype == RecordType::SOA
+        && question.qclass == DnsClass::IN)
+        .then_some(NotifyAnswer::Acknowledged)
 }
 
 /// Index of an address family: IPv4 first.
@@ -319,11 +345,11 @@ impl Outbox {
     fn admit(&mut self, targets: &[NotifyRuntimeTarget], initial: Duration) {
         let mut admitted = Vec::new();
         for (&address, lane) in &mut self.lanes {
-            let Some(target) = find_target(targets, address) else {
+            if find_target(targets, address).is_none() {
                 lane.order.clear();
                 lane.waiting.clear();
                 continue;
-            };
+            }
             lane.burst = lane.burst.max(lane.window.in_flight() + lane.order.len());
             let within = lane.window.timeout(initial);
             let room = lane.window.room(lane.burst, within);
@@ -333,29 +359,28 @@ impl Outbox {
                         origin,
                         target: address,
                     };
-                    admitted.push((key, job, target));
+                    admitted.push((key, job));
                 }
             }
         }
-        for (key, job, target) in admitted {
+        for (key, job) in admitted {
             let next_send = job.queued + NOTIFY_COALESCE_DELAY;
-            match outstanding_notify(job.origin, job.serial, target, next_send) {
-                Ok(outstanding) => self.insert(key, outstanding),
-                Err(error) => {
-                    onetdns_core::error!(event = "authority.notify_encode_failed", serial = job.serial, %error, "Could not encode DNS NOTIFY")
-                }
-            }
+            self.insert(
+                key,
+                OutstandingNotify::new(job.origin, job.serial, next_send),
+            );
         }
         self.lanes
             .retain(|_, lane| lane.outstanding > 0 || !lane.order.is_empty());
     }
 
-    /// Puts a notification not yet resent in flight, holding a place in its target's window.
-    /// Replaces any notification `key` had.
-    fn insert(&mut self, key: NotifyJobKey, job: OutstandingNotify) {
+    /// Puts a notification in flight, holding a place in its target's window. Replaces any
+    /// notification `key` had.
+    fn insert(&mut self, key: NotifyJobKey, mut job: OutstandingNotify) {
         self.remove(&key);
         let lane = self.lanes.entry(key.target).or_default();
         lane.window.departed();
+        job.windowed = true;
         lane.outstanding += 1;
         self.families[family(key.target)] += 1;
         self.due.insert((job.next_send, key.clone()));
@@ -391,7 +416,7 @@ impl Outbox {
         }
         if let Some(lane) = self.lanes.get_mut(&key.target) {
             lane.outstanding -= 1;
-            if job.windowed() {
+            if job.windowed {
                 lane.window.landed(
                     answered
                         .zip(job.sent)
@@ -408,7 +433,8 @@ impl Outbox {
 
     /// Hands each notification due by `now` to `send`, with how long to wait for its answer, and
     /// gives up those `send` returns None for. One that went out and comes due went unanswered that
-    /// long, which can back off its target's timeout; `initial` is the timeout until an answer.
+    /// long, which can back off its target's timeout, and it gives up its place in the window;
+    /// `initial` is the timeout until an answer.
     fn send_due(
         &mut self,
         now: Instant,
@@ -427,14 +453,13 @@ impl Outbox {
             if let Some(sent) = job.sent {
                 lane.window
                     .expired(now.saturating_duration_since(sent), initial);
+                if std::mem::take(&mut job.windowed) {
+                    lane.window.lost(sent, now);
+                }
             }
-            let sent_once = job.sent.filter(|_| job.windowed());
             match send(&key, job, lane.window.timeout(initial)) {
                 Some(at) => {
                     job.next_send = at;
-                    if let Some(sent) = sent_once.filter(|_| !job.windowed()) {
-                        lane.window.lost(sent, now);
-                    }
                     later.push((at, key));
                 }
                 None => {
@@ -452,24 +477,18 @@ impl Outbox {
         &self,
         wire: &[u8],
         source: std::net::SocketAddr,
-        targets: &[NotifyRuntimeTarget],
-    ) -> Option<(NotifyJobKey, Result<(), onetdns_dnssec::tsig::TsigError>)> {
+    ) -> Option<(NotifyJobKey, NotifyAnswer)> {
         let id = u16::from_be_bytes([*wire.first()?, *wire.get(1)?]);
         self.by_reply.get(&(source, id))?.iter().find_map(|key| {
             let outstanding = self.jobs.get(key).filter(|job| job.sent.is_some())?;
-            notify_ack(wire, source, key, outstanding, targets).map(|ack| (key.clone(), ack))
+            notify_ack(wire, source, key, outstanding).map(|answer| (key.clone(), answer))
         })
     }
 }
 
 /// Reads at most one datagram for each notification in flight, the most one round can use, so a
 /// flood of them cannot keep the worker from sending.
-fn receive_notify_acks(
-    socket: &std::net::UdpSocket,
-    outbox: &mut Outbox,
-    targets: &[NotifyRuntimeTarget],
-    now: Instant,
-) {
+fn receive_notify_acks(socket: &std::net::UdpSocket, outbox: &mut Outbox, now: Instant) {
     let mut wire = [0u8; 65_535];
     for _ in 0..outbox.jobs.len() {
         let (length, source) = match socket.recv_from(&mut wire) {
@@ -480,18 +499,22 @@ fn receive_notify_acks(
                 break;
             }
         };
-        let Some((job_key, ack)) = outbox.answered(&wire[..length], source, targets) else {
+        let Some((job_key, answer)) = outbox.answered(&wire[..length], source) else {
             continue;
         };
-        if let Some(done) = outbox.answer(&job_key, now) {
-            let target = job_key.target;
-            match ack {
-                Ok(()) => {
-                    onetdns_core::info!(event = "authority.notify_acknowledged", zone = %done.origin.to_ascii_lower(), serial = done.serial, %target, transmissions = done.transmissions, "DNS NOTIFY acknowledged");
-                }
-                Err(error) => {
-                    onetdns_core::warn!(event = "authority.notify_tsig_time_failed", zone = %done.origin.to_ascii_lower(), serial = done.serial, %target, %error, "DNS NOTIFY failed the TSIG time check; not resending");
-                }
+        let Some(done) = outbox.answer(&job_key, now) else {
+            continue;
+        };
+        let (zone, serial, target) = (done.origin.to_ascii_lower(), done.serial, job_key.target);
+        match answer {
+            NotifyAnswer::Acknowledged => {
+                onetdns_core::info!(event = "authority.notify_acknowledged", zone = %zone, serial, %target, transmissions = done.transmissions, "DNS NOTIFY acknowledged");
+            }
+            NotifyAnswer::NotImplemented => {
+                onetdns_core::warn!(event = "authority.notify_not_implemented", zone = %zone, serial, %target, "The DNS NOTIFY target does not implement NOTIFY; not resending");
+            }
+            NotifyAnswer::ClocksApart(error) => {
+                onetdns_core::warn!(event = "authority.notify_tsig_time_failed", zone = %zone, serial, %target, %error, "DNS NOTIFY failed the TSIG time check; not resending");
             }
         }
     }
@@ -508,40 +531,43 @@ impl NotifySockets {
         self.0.iter().flatten()
     }
 
-    fn for_target(&self, address: std::net::SocketAddr) -> Option<&std::net::UdpSocket> {
-        self.0[family(address)].as_ref()
+    /// The socket for `address`'s family, opened if it is not.
+    fn for_target(
+        &mut self,
+        address: std::net::SocketAddr,
+    ) -> std::io::Result<&std::net::UdpSocket> {
+        let slot = &mut self.0[family(address)];
+        let socket = match slot.take() {
+            Some(socket) => socket,
+            None => {
+                let any = if address.is_ipv6() {
+                    std::net::IpAddr::from(std::net::Ipv6Addr::UNSPECIFIED)
+                } else {
+                    std::net::IpAddr::from(std::net::Ipv4Addr::UNSPECIFIED)
+                };
+                let socket = onetdns_core::udp::bind((any, 0))?;
+                socket.set_nonblocking(true)?;
+                socket
+            }
+        };
+        Ok(&*slot.insert(socket))
     }
 
-    /// Opens the families `outbox` has in flight and closes the rest.
-    fn fit(&mut self, outbox: &Outbox) {
-        for (index, slot) in self.0.iter_mut().enumerate() {
-            if outbox.families[index] == 0 {
+    /// Closes the sockets of the families with nothing in flight.
+    fn close_idle(&mut self, outbox: &Outbox) {
+        for (slot, &jobs) in self.0.iter_mut().zip(&outbox.families) {
+            if jobs == 0 {
                 *slot = None;
-                continue;
-            }
-            if slot.is_some() {
-                continue;
-            }
-            let bound = if index == 0 {
-                onetdns_core::udp::bind((std::net::Ipv4Addr::UNSPECIFIED, 0))
-            } else {
-                onetdns_core::udp::bind((std::net::Ipv6Addr::UNSPECIFIED, 0))
-            };
-            match bound.and_then(|socket| socket.set_nonblocking(true).map(|()| socket)) {
-                Ok(socket) => *slot = Some(socket),
-                Err(error) => {
-                    let family = if index == 0 { "IPv4" } else { "IPv6" };
-                    onetdns_core::warn!(event = "authority.notify_socket_failed", family, %error, "Could not open a socket for DNS NOTIFY; notifications to this address family time out");
-                }
             }
         }
     }
 }
 
 /// Sends `outstanding` if it may go again, and returns when it is next due, `timeout` later once
-/// sent, or None to give it up.
+/// tried, or None to give it up. A try that fails counts as one: a notification never waits
+/// without a time it comes due.
 fn send_notification(
-    sockets: &NotifySockets,
+    sockets: &mut NotifySockets,
     targets: &[NotifyRuntimeTarget],
     policy: NotifyRetryPolicy,
     now: Instant,
@@ -549,23 +575,23 @@ fn send_notification(
     outstanding: &mut OutstandingNotify,
     timeout: Duration,
 ) -> Option<Instant> {
-    find_target(targets, job_key.target)?;
-    let address = job_key.target;
-    let socket = sockets
-        .for_target(address)
-        .filter(|_| outstanding.transmissions <= policy.retransmissions);
-    let Some(socket) = socket else {
+    let target = find_target(targets, job_key.target)?;
+    let address = target.address;
+    if outstanding.transmissions > policy.retransmissions {
         onetdns_core::warn!(event = "authority.notify_timeout", zone = %outstanding.origin.to_ascii_lower(), serial = outstanding.serial, target = %address, transmissions = outstanding.transmissions, "DNS NOTIFY expired without an ACK");
         return None;
-    };
-    Some(match socket.send_to(&outstanding.wire, address) {
-        Ok(length) if length == outstanding.wire.len() => {
+    }
+    let sent = outstanding
+        .request(target)
+        .map_err(std::io::Error::other)
+        .and_then(|wire| sockets.for_target(address)?.send_to(wire, address));
+    Some(match sent {
+        Ok(_) => {
             outstanding.transmissions += 1;
             outstanding.sent = Some(now);
             onetdns_core::info!(event = "authority.notify_sent", zone = %outstanding.origin.to_ascii_lower(), serial = outstanding.serial, target = %address, transmission = outstanding.transmissions, "Sent DNS NOTIFY");
             now + timeout
         }
-        Ok(_) => now + Duration::from_millis(10),
         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
             now + Duration::from_millis(10)
         }
@@ -580,9 +606,10 @@ fn send_notification(
 /// Collects answers that already arrived before anything is resent, so a worker that wakes late,
 /// past a resend time, does not resend a notification already answered. Resends and give-ups free
 /// their places before waiting notifications are let in, and those let in that are due go out in
-/// the same round. Each target's window is sized to send its burst within the target's resend
-/// timeout, the delay one lost notification already costs. A target a reload removed is dropped
-/// when its notification next comes due.
+/// the same round; those are new, so none is given up after the waiting ones are let in. Each
+/// target's window is sized to send its burst within the target's resend timeout, the delay one
+/// lost notification already costs. A target a reload removed is dropped when its notification
+/// next comes due.
 fn notify_round(
     outbox: &mut Outbox,
     sockets: &mut NotifySockets,
@@ -592,21 +619,20 @@ fn notify_round(
 ) {
     let now = Instant::now();
     for socket in sockets.open() {
-        receive_notify_acks(socket, outbox, targets, now);
+        receive_notify_acks(socket, outbox, now);
     }
     for (job_key, job) in jobs {
         if find_target(targets, job_key.target).is_some() {
             outbox.queue(job_key, job);
         }
     }
-    outbox.send_due(now, policy.initial, |job_key, outstanding, timeout| {
+    let mut send = |job_key: &NotifyJobKey, outstanding: &mut OutstandingNotify, timeout| {
         send_notification(sockets, targets, policy, now, job_key, outstanding, timeout)
-    });
+    };
+    outbox.send_due(now, policy.initial, &mut send);
     outbox.admit(targets, policy.initial);
-    sockets.fit(outbox);
-    outbox.send_due(now, policy.initial, |job_key, outstanding, timeout| {
-        send_notification(sockets, targets, policy, now, job_key, outstanding, timeout)
-    });
+    outbox.send_due(now, policy.initial, &mut send);
+    sockets.close_idle(outbox);
 }
 
 /// The worker waits on its bell and on the sockets with notifications in flight, until the next one

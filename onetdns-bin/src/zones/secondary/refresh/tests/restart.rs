@@ -199,7 +199,7 @@ fn a_new_task_writes_the_state_files_again_if_the_wall_clock_moved_since_the_las
     };
     let zones = serving(ZoneStore::from_iter([transferred(&kept(), "kept.test")]));
     let policy = ZonemdPolicy::of(&Config::default());
-    mark_secondary_refresh(&path, unix_now() - 100).unwrap();
+    mark_secondary_refresh(&path, unix_now() - 100, 1).unwrap();
     let mut stopped = start(vec![kept()], &zones, policy);
     // A failed check keeps the last good one and puts the next an hour off, so the round below
     // sends nothing.
@@ -217,16 +217,62 @@ fn a_new_task_writes_the_state_files_again_if_the_wall_clock_moved_since_the_las
         wall: clocks.wall - 3_600,
         ..clocks
     };
-    mark_secondary_refresh(&path, 7).unwrap();
+    mark_secondary_refresh(&path, 7, 1).unwrap();
     stopped.park();
 
     let mut next = start(vec![kept()], &zones, policy);
     next.round(&native::NotifyKick::default());
     let written = std::fs::read_to_string(&state);
-    let age = unix_now() as i64 - written.unwrap().trim().parse::<i64>().unwrap();
+    let written = written.unwrap();
+    let age = unix_now() as i64 - written.split(' ').next().unwrap().parse::<i64>().unwrap();
     assert!(
         (100..=110).contains(&age),
         "새 작업은 멈춘 작업이 파일을 쓸 때 본 시계를 이어 받아, 그사이 움직인 벽시계에 맞춰 파일을 다시 써야 합니다: {age}"
+    );
+}
+
+#[test]
+/// Its new file gets the copy held, so a restart serves that copy and not one the file held before.
+fn a_zone_whose_file_changed_saves_the_copy_held_there() {
+    let dir = ScratchDir::new();
+    let primary: std::net::SocketAddr = PRIMARY.parse().unwrap();
+    let entry = |file: &str| XferEntry {
+        file: Some(dir.join(file)),
+        ..zone_entry("moved.test", primary)
+    };
+    let zones = serving(ZoneStore::from_iter([transferred(
+        &entry("old.zone"),
+        "moved.test",
+    )]));
+    let policy = ZonemdPolicy::of(&Config::default());
+    let mut stopped = start(vec![entry("old.zone")], &zones, policy);
+    refreshed(
+        &mut stopped,
+        "moved.test",
+        Ok(SecondaryXferOutcome::UpToDate),
+    );
+    stopped.park();
+    let older = soa_zone("moved.test", 0, TIMERS);
+    save_secondary_cache(&dir.join("new.zone"), &older, unix_now()).unwrap();
+
+    let mut next = start(vec![entry("new.zone")], &zones, policy);
+    next.save_relocated();
+    let config = onetdns_config::SecondaryZone {
+        origin: "moved.test".into(),
+        file: Some(dir.join("new.zone")),
+        primary: Some(primary.ip()),
+        primary_port: Some(primary.port()),
+        tsig_key: None,
+    };
+    let restored = crate::zones::secondary::load_secondary_cache(
+        &config,
+        &Config::default(),
+        &zone_name("moved.test"),
+    );
+    assert_eq!(
+        restored.map(|zone| zone.soa().serial),
+        Some(1),
+        "새 파일에는 내놓던 사본이 있어야 합니다"
     );
 }
 

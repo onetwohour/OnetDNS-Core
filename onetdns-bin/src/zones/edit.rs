@@ -200,16 +200,13 @@ pub(super) fn swap_zone_journaled(
     replaced: Option<Replaced<'_>>,
 ) -> usize {
     let new_recs = zone_records_without_closing_soa(&zone);
-    let serial = zone.soa().serial;
     let key = zone.origin().canonical_key();
     swap_zone(store, journals, zone);
     if let Some(old) = replaced {
-        journals.entry(key).or_default().record(
-            old.zone.soa().serial,
-            serial,
-            old.records,
-            &new_recs,
-        );
+        journals
+            .entry(key)
+            .or_default()
+            .record(old.records, &new_recs);
     }
     new_recs.len().saturating_sub(1)
 }
