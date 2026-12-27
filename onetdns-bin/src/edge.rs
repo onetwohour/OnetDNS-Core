@@ -449,11 +449,16 @@ pub(crate) fn static_reservations_json(pool: Option<&Arc<Mutex<dhcp::LeasePool>>
     )
 }
 
+/// Holds a static assignment change from its pool edit to its last save. A change made in between
+/// would leave the leases an add ends on an address that no saved file assigns.
+static STATIC_EDITS: Mutex<()> = Mutex::new(());
+
 pub(crate) fn apply_static_add(
     pool: &Arc<Mutex<dhcp::LeasePool>>,
     body: &str,
 ) -> Result<String, ChangeError> {
     use onetdns_core::MutexExt;
+    let _edit = STATIC_EDITS.lock_recover();
     let j =
         onetdns_core::json::parse(body).map_err(|e| format!("Invalid JSON request body: {e}"))?;
     let identity_s = j
@@ -489,6 +494,7 @@ pub(crate) fn apply_static_remove(
     identity_s: &str,
 ) -> Result<String, ChangeError> {
     use onetdns_core::MutexExt;
+    let _edit = STATIC_EDITS.lock_recover();
     let identity = dhcp::ClientIdentity::from_text(identity_s)
         .ok_or("identity must be mac:<12 hex digits> or id:<4 to 510 hex digits>")?;
     let save = pool.lock_recover().remove_reservation(&identity)?;
@@ -1145,6 +1151,25 @@ mod tests {
             (true, false),
             "대조군이 무효입니다: 저장한 예약이 그 주소의 임대를 끝내지 않았습니다"
         );
+    }
+
+    #[test]
+    /// Another change between an add's save and the leases it ends could move the assignment to
+    /// an address no saved file gives it.
+    fn a_static_assignment_change_waits_for_the_one_being_saved() {
+        let pool = lease_sync_pool();
+        let saving = STATIC_EDITS.lock_recover();
+        std::thread::scope(|scope| {
+            let body = "{\"identity\":\"id:0102\",\"ip\":\"192.168.1.90\"}";
+            let adding = scope.spawn(|| apply_static_add(&pool, body));
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            assert!(
+                !static_reservations_json(Some(&pool)).contains("id:0102"),
+                "저장 중인 변경을 기다리지 않았습니다"
+            );
+            drop(saving);
+            assert!(adding.join().unwrap().is_ok());
+        });
     }
 
     #[test]
