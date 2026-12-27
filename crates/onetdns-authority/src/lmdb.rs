@@ -8,20 +8,24 @@
 use std::collections::HashSet;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::PathBuf;
-use std::time::SystemTime;
+
+use onetdns_core::fs::FileStamp;
 
 use crate::budget::{SourceZones, SOURCE_BYTES, SOURCE_ZONES};
-use crate::source::{parse_source_zone, ZoneSource};
+use crate::source::{HeldZones, ZoneSource};
 use crate::ZoneStore;
 
-/// A load that overlapped commits is retried this often; after that the old zones stay.
+/// A read that overlapped commits is tried this often; after that the old zones stay.
 const ATTEMPTS: usize = 3;
 /// The page header and `MDB_meta`, which ends with the transaction ID.
 const META_END: usize = 152;
 /// LMDB's own CURSOR_STACK: LMDB cannot read a tree with more levels.
 const MAX_TREE_LEVELS: u32 = 32;
-/// Long enough to find the second meta page at any page size LMDB uses.
-const HEAD: u64 = 65_536 + 32;
+/// The page sizes LMDB uses, the most common first, which lowers the chance of mistaking another
+/// page for the second meta page.
+const PAGE_SIZES: [usize; 8] = [4096, 8192, 16384, 32768, 512, 1024, 2048, 65536];
+/// Both meta pages at any of them.
+const HEAD: u64 = (65_536 + META_END) as u64;
 
 const META_MAGIC: u32 = 0xBEEF_C0DE;
 const P_BRANCH: u16 = 0x01;
@@ -35,52 +39,49 @@ type Pairs = Vec<(Vec<u8>, Vec<u8>)>;
 
 /// Keys are origins, values zone text.
 pub struct LmdbZoneSource {
-    pub path: PathBuf,
+    path: PathBuf,
+    /// The file and its meta pages as they stood before the last read that succeeded.
+    seen: Option<(FileStamp, Metas)>,
+    held: HeldZones<String>,
 }
 
 impl LmdbZoneSource {
     pub fn new(path: impl Into<PathBuf>) -> Self {
-        LmdbZoneSource { path: path.into() }
+        LmdbZoneSource {
+            path: path.into(),
+            seen: None,
+            held: HeldZones::default(),
+        }
     }
 
-    fn file_mtime(&self) -> Option<SystemTime> {
-        std::fs::metadata(&self.path)
-            .and_then(|m| m.modified())
-            .ok()
+    /// Either can tell of a change alone: a writer that maps the file may leave its times as they
+    /// were, and a restored copy may have the same meta pages.
+    fn unchanged(&self, stamp: &FileStamp, metas: &Metas) -> bool {
+        self.seen
+            .as_ref()
+            .is_some_and(|(earlier, seen)| stamp.unchanged_since(earlier) && metas == seen)
     }
 }
 
 impl ZoneSource for LmdbZoneSource {
-    /// An empty key is the root.
-    fn load(&self) -> Result<ZoneStore, String> {
-        let pairs = std::fs::File::open(&self.path)
-            .map_err(|e| e.to_string())
-            .and_then(read_snapshot)
-            .map_err(|e| format!("{}: {e}", self.path.display()))?;
-        let mut zones = SourceZones::default();
-        let mut missing_origin = 0usize;
-        for (key, val) in pairs {
-            let origin = String::from_utf8_lossy(&key).to_string();
-            let text = String::from_utf8_lossy(&val).to_string();
-            let o = if origin.is_empty() {
-                missing_origin += 1;
-                "."
-            } else {
-                origin.as_str()
-            };
-            let z = parse_source_zone(&text, o)
-                .map_err(|e| format!("Could not parse zone {origin} in LMDB: {e}"))?;
-            zones.push(z)?;
+    fn poll(&mut self) -> Result<Option<ZoneStore>, String> {
+        let stamp = FileStamp::of(&self.path).map_err(|error| error.to_string())?;
+        let mut file = std::fs::File::open(&self.path).map_err(|error| error.to_string())?;
+        if self.unchanged(&stamp, &Metas::read(&mut file)?) {
+            return Ok(None);
         }
-        if missing_origin > 0 {
-            onetdns_core::warn!(event = "authority.lmdb_origin_missing", path = %self.path.display(), entries = missing_origin, "Read an entry with an empty key as the root zone; check the database if this is unintended");
+        let (metas, pairs) = read_snapshot(&mut file)?;
+        let mut read = SourceZones::default();
+        for (key, value) in pairs {
+            let origin = String::from_utf8(key).map_err(|_| "A key is not valid UTF-8")?;
+            let text = String::from_utf8(value)
+                .map_err(|_| format!("The value of '{origin}' is not valid UTF-8"))?;
+            let zone = self.held.read_row(&origin, &text)?;
+            read.push(origin, zone)?;
         }
-        Ok(zones.into_store())
-    }
-
-    /// An unreadable time counts as changed; missing an update is worse.
-    fn changed_since(&self, last: SystemTime) -> bool {
-        self.file_mtime().map(|m| m > last).unwrap_or(true)
+        self.seen = Some((stamp, metas));
+        let source = self.describe();
+        Ok(self.held.replace_rows(&source, read))
     }
 
     fn describe(&self) -> String {
@@ -88,27 +89,74 @@ impl ZoneSource for LmdbZoneSource {
     }
 }
 
+/// What the newest meta page leads to, with the meta pages the read began with.
+///
 /// The writer reuses a page only from the second commit after the one that freed it, and commits
 /// write the two meta slots in turn. The tree under a meta page therefore stays whole until the
-/// next commit into the same slot, so a read is consistent if that meta page is unchanged once the
-/// tree has been read.
-fn read_snapshot<R: Read + Seek>(mut src: R) -> Result<Pairs, String> {
+/// next commit into the same slot, so what a read found, an error too, counts only if that meta
+/// page is unchanged once the tree has been read.
+fn read_snapshot<R: Read + Seek>(src: &mut R) -> Result<(Metas, Pairs), String> {
     for _ in 0..ATTEMPTS {
-        let mut reader = Reader::new(&mut src)?;
-        let meta = reader.newest_meta()?;
-        let pairs = reader.tree(meta.root)?;
-        if reader.bytes(meta.offset, META_END)? == meta.bytes {
-            return Ok(pairs);
+        let metas = Metas::read(src)?;
+        let newest = metas.newest();
+        let read = Reader::new(src, metas.page_size)?.tree(metas.slots[newest].root);
+        if Metas::read(src)?.slots[newest] == metas.slots[newest] {
+            return read.map(|pairs| (metas, pairs));
         }
     }
-    Err("The database changed during every read; keeping the zones loaded before".into())
+    Err("The database changed during every read".into())
 }
 
+/// Both meta pages, which commits write in turn.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Metas {
+    page_size: usize,
+    slots: [Meta; 2],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Meta {
-    offset: u64,
+    txnid: u64,
     /// u64::MAX is an empty tree.
     root: u64,
-    bytes: Vec<u8>,
+}
+
+impl Metas {
+    /// The file does not record its page size, so the second meta page is looked for at each one
+    /// LMDB uses. An environment always has both; with one of them unread, the other could pass for
+    /// the newest.
+    fn read<R: Read + Seek>(src: &mut R) -> Result<Self, String> {
+        let mut head = Vec::new();
+        src.seek(SeekFrom::Start(0))
+            .and_then(|_| src.take(HEAD).read_to_end(&mut head))
+            .map_err(|error| error.to_string())?;
+        let first = Meta::parse(&head).ok_or("Could not read the first LMDB meta page")?;
+        let (page_size, second) = PAGE_SIZES
+            .into_iter()
+            .find_map(|size| Some((size, Meta::parse(head.get(size..)?)?)))
+            .ok_or("Could not read the second LMDB meta page")?;
+        Ok(Metas {
+            page_size,
+            slots: [first, second],
+        })
+    }
+
+    /// The slot with the larger transaction ID.
+    fn newest(&self) -> usize {
+        usize::from(self.slots[1].txnid > self.slots[0].txnid)
+    }
+}
+
+impl Meta {
+    fn parse(page: &[u8]) -> Option<Self> {
+        if u16le(page, 10)? & P_META == 0 || u32le(page, 16)? != META_MAGIC {
+            return None;
+        }
+        Some(Meta {
+            txnid: u64le(page, META_END - 8)?,
+            root: u64le(page, 88 + 40)?,
+        })
+    }
 }
 
 /// Reads pages on demand, so memory holds the tree being walked and the values, not the file.
@@ -120,17 +168,16 @@ struct Reader<'a, R> {
 }
 
 impl<'a, R: Read + Seek> Reader<'a, R> {
-    fn new(src: &'a mut R) -> Result<Self, String> {
+    /// Made once the meta pages are read: a commit writes its pages before its meta page, so the
+    /// file is by then long enough for the tree they lead to.
+    fn new(src: &'a mut R, psize: usize) -> Result<Self, String> {
         let len = src.seek(SeekFrom::End(0)).map_err(|e| e.to_string())?;
-        let mut reader = Reader {
+        Ok(Reader {
             src,
             len,
-            psize: 0,
+            psize,
             visited: HashSet::new(),
-        };
-        let head = reader.bytes(0, len.min(HEAD) as usize)?;
-        reader.psize = detect_psize(&head)?;
-        Ok(reader)
+        })
     }
 
     fn bytes(&mut self, offset: u64, len: usize) -> Result<Vec<u8>, String> {
@@ -154,28 +201,6 @@ impl<'a, R: Read + Seek> Reader<'a, R> {
             .ok_or("Page is out of range")?;
         self.bytes(offset, self.psize)
             .map_err(|_| "Page is out of range".into())
-    }
-
-    /// Two meta pages alternate between commits; the one with the larger transaction ID is newest.
-    fn newest_meta(&mut self) -> Result<Meta, String> {
-        let first = self.bytes(0, META_END)?;
-        let (txnid, root) = parse_meta(&first).ok_or("Could not parse the page 0 metadata")?;
-        let mut newest = Meta {
-            offset: 0,
-            root,
-            bytes: first,
-        };
-        let offset = self.psize as u64;
-        if let Ok(second) = self.bytes(offset, META_END) {
-            if let Some((_, root)) = parse_meta(&second).filter(|(other, _)| *other > txnid) {
-                newest = Meta {
-                    offset,
-                    root,
-                    bytes: second,
-                };
-            }
-        }
-        Ok(newest)
     }
 
     fn tree(&mut self, root: u64) -> Result<Pairs, String> {
@@ -294,37 +319,6 @@ fn u64le(d: &[u8], o: usize) -> Option<u64> {
     Some(v)
 }
 
-/// The file does not record its page size, so candidate offsets for the second meta page are tried,
-/// most common first, which lowers the chance of mistaking another page for a meta page. Falls back
-/// to 4096 when none matches; a wrong guess fails the bounds checks later.
-fn detect_psize(data: &[u8]) -> Result<usize, String> {
-    if u32le(data, 16) != Some(META_MAGIC) {
-        return Err("The first page identifier of the LMDB metadata file is invalid".into());
-    }
-    for &ps in &[4096usize, 8192, 16384, 32768, 512, 1024, 2048, 65536] {
-        if data.len() >= ps + 32
-            && u32le(data, ps + 16) == Some(META_MAGIC)
-            && (u16le(data, ps + 10).unwrap_or(0) & P_META) != 0
-        {
-            return Ok(ps);
-        }
-    }
-
-    Ok(4096)
-}
-
-/// Transaction ID and root; None unless it is a meta page with the right magic.
-fn parse_meta(page: &[u8]) -> Option<(u64, u64)> {
-    let flags = u16le(page, 10)?;
-    if flags & P_META == 0 {
-        return None;
-    }
-    if u32le(page, 16)? != META_MAGIC {
-        return None;
-    }
-    Some((u64le(page, 144)?, u64le(page, 88 + 40)?))
-}
-
 /// Builds minimal LMDB images by hand to pin format handling.
 #[cfg(test)]
 mod tests {
@@ -385,29 +379,47 @@ mod tests {
     }
 
     fn read(image: Vec<u8>) -> Result<Pairs, String> {
-        read_snapshot(Cursor::new(image))
+        read_snapshot(&mut Cursor::new(image)).map(|(_, pairs)| pairs)
     }
 
-    /// Commits into the meta slot that was read each time the leaf is read, `commits` times.
+    /// Commits into the meta slot that was read each time the reader goes to the leaf, `commits`
+    /// times. With `damage`, the leaf does not parse while one is under way.
     struct BusyWriter {
         image: Cursor<Vec<u8>>,
         commits: usize,
+        damage: bool,
+    }
+
+    impl BusyWriter {
+        fn new(commits: usize) -> Self {
+            BusyWriter {
+                image: Cursor::new(build_lmdb(&[("a.test", b"zoneA")])),
+                commits,
+                damage: false,
+            }
+        }
     }
 
     impl Read for BusyWriter {
         fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-            if self.image.position() == LEAF as u64 && self.commits > 0 {
-                self.commits -= 1;
-                let txnid = &mut self.image.get_mut()[144..152];
-                let next = u64::from_le_bytes(txnid.try_into().unwrap()) + 2;
-                txnid.copy_from_slice(&next.to_le_bytes());
-            }
             self.image.read(buf)
         }
     }
 
     impl Seek for BusyWriter {
         fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+            if pos == SeekFrom::Start(LEAF as u64) {
+                let commits = self.commits > 0;
+                let image = self.image.get_mut();
+                let flags = if commits && self.damage { 0 } else { P_LEAF };
+                image[LEAF + 10..LEAF + 12].copy_from_slice(&flags.to_le_bytes());
+                if commits {
+                    self.commits -= 1;
+                    let txnid = &mut image[144..152];
+                    let next = u64::from_le_bytes(txnid.try_into().unwrap()) + 2;
+                    txnid.copy_from_slice(&next.to_le_bytes());
+                }
+            }
             self.image.seek(pos)
         }
     }
@@ -415,7 +427,8 @@ mod tests {
     #[test]
     fn detect_and_read_leaf_entries() {
         let img = build_lmdb(&[("a.test", b"zoneA"), ("b.test", b"zoneB-longer-text")]);
-        assert_eq!(detect_psize(&img).unwrap(), 4096);
+        let metas = Metas::read(&mut Cursor::new(&img)).ok().unwrap();
+        assert_eq!(metas.page_size, 4096);
         let pairs = read(img).unwrap();
         assert_eq!(pairs.len(), 2);
         assert_eq!(pairs[0].0, b"a.test");
@@ -442,42 +455,116 @@ mod tests {
     }
 
     #[test]
-    fn full_zone_roundtrip() {
-        let zone = "$ORIGIN ex.lmdb.\n$TTL 300\n@ IN SOA ns1 admin 1 300 60 86400 60\n@ IN NS ns1\nns1 IN A 10.0.0.9\nwww IN A 10.0.0.10\n";
-        let pairs = read(build_lmdb(&[("ex.lmdb", zone.as_bytes())])).unwrap();
-        let z = parse_source_zone(
-            &String::from_utf8_lossy(&pairs[0].1),
-            &String::from_utf8_lossy(&pairs[0].0),
-        )
-        .unwrap();
-        assert!(z.origin().to_ascii_lower().contains("ex.lmdb"));
-    }
-
-    #[test]
-    fn bad_magic_rejected() {
+    /// The other slot alone could be the older commit.
+    fn a_file_without_both_meta_pages_is_refused() {
+        let img = build_lmdb(&[("x.test", b"z")]);
+        for slot in [0, PSIZE] {
+            let mut damaged = img.clone();
+            damaged[slot + 16..slot + 20].fill(0);
+            let error = read(damaged).unwrap_err();
+            assert!(error.contains("meta page"), "{error}");
+        }
+        assert!(read(img[..PSIZE].to_vec()).is_err());
         assert!(read(vec![0u8; 4096 * 2]).is_err());
     }
 
+    fn zone_text(origin: &str, serial: u32) -> String {
+        format!("$ORIGIN {origin}.\n$TTL 300\n@ IN SOA ns1 admin {serial} 300 60 86400 60\n@ IN NS ns1\nns1 IN A 10.0.0.9\n")
+    }
+
     #[test]
+    fn a_poll_reads_again_what_changed_in_the_file_or_its_meta_pages() {
+        let dir = onetdns_core::test_scratch::ScratchDir::new();
+        let path = dir.join("data.mdb");
+        let image = |serial: u32| build_lmdb(&[("a.test", zone_text("a.test", serial).as_bytes())]);
+        let serial = |store: &ZoneStore| store.zones().next().unwrap().soa().serial;
+        let mut source = LmdbZoneSource::new(&path);
+        std::fs::write(&path, image(1)).unwrap();
+        assert_eq!(serial(&source.poll().unwrap().unwrap()), 1);
+        assert!(source.poll().unwrap().is_none());
+        std::fs::write(&path, image(2)).unwrap();
+        let changed = source.poll().unwrap();
+        assert_eq!(
+            serial(&changed.expect("메타 페이지가 같은 복원본을 놓쳤습니다")),
+            2
+        );
+
+        let (_, metas) = source.seen.unwrap();
+        let stamp = FileStamp::of(&dir.join("absent")).unwrap();
+        source.seen = Some((stamp, metas));
+        assert!(source.unchanged(&stamp, &metas));
+        let mut committed = metas;
+        committed.slots[1].txnid += 2;
+        assert!(
+            !source.unchanged(&stamp, &committed),
+            "파일 시각을 바꾸지 않은 커밋을 놓쳤습니다"
+        );
+    }
+
+    #[test]
+    /// Characters put in the place of the bytes would be served as if the zone had them.
+    fn an_entry_that_is_not_utf8_fails_the_read() {
+        let dir = onetdns_core::test_scratch::ScratchDir::new();
+        let path = dir.join("data.mdb");
+        let mut text = zone_text("a.test", 1).into_bytes();
+        text.extend_from_slice(b"txt IN TXT \"\xe9\"\n");
+        std::fs::write(&path, build_lmdb(&[("a.test", &text)])).unwrap();
+        let error = LmdbZoneSource::new(&path).poll().err().unwrap();
+        assert!(error.contains("UTF-8"), "{error}");
+    }
+
+    #[test]
+    /// What such a read found, an error too, may come of pages the writer reused.
     fn a_commit_into_the_slot_being_read_reads_again() {
-        let image = build_lmdb(&[("a.test", b"zoneA")]);
-        let writer = BusyWriter {
-            image: Cursor::new(image),
-            commits: 1,
-        };
-        let pairs = read_snapshot(writer).unwrap();
-        assert_eq!(pairs, vec![(b"a.test".to_vec(), b"zoneA".to_vec())]);
+        for damage in [false, true] {
+            let mut writer = BusyWriter {
+                damage,
+                ..BusyWriter::new(1)
+            };
+            let (_, pairs) = read_snapshot(&mut writer).ok().unwrap();
+            assert_eq!(pairs, vec![(b"a.test".to_vec(), b"zoneA".to_vec())]);
+        }
     }
 
     #[test]
     fn a_database_that_changes_during_every_read_is_not_loaded() {
-        let image = build_lmdb(&[("a.test", b"zoneA")]);
-        let writer = BusyWriter {
-            image: Cursor::new(image),
-            commits: ATTEMPTS,
-        };
-        let error = read_snapshot(writer).unwrap_err();
+        let error = read_snapshot(&mut BusyWriter::new(ATTEMPTS)).err().unwrap();
         assert!(error.contains("changed during every read"), "{error}");
+    }
+
+    /// Grows the file by a leaf and commits it when the reader first reads.
+    struct GrowingWriter {
+        image: Cursor<Vec<u8>>,
+        grown: bool,
+    }
+
+    impl Read for GrowingWriter {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if !std::mem::replace(&mut self.grown, true) {
+                let image = self.image.get_mut();
+                image.extend_from_within(LEAF..LEAF + PSIZE);
+                image[PSIZE + 128..PSIZE + 136].copy_from_slice(&3u64.to_le_bytes());
+                image[PSIZE + 144..PSIZE + 152].copy_from_slice(&3u64.to_le_bytes());
+            }
+            self.image.read(buf)
+        }
+    }
+
+    impl Seek for GrowingWriter {
+        fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+            self.image.seek(pos)
+        }
+    }
+
+    #[test]
+    fn a_commit_that_grows_the_file_as_the_read_begins_is_read() {
+        let mut writer = GrowingWriter {
+            image: Cursor::new(build_lmdb(&[("a.test", b"zoneA")])),
+            grown: false,
+        };
+        let (metas, pairs) = read_snapshot(&mut writer).ok().unwrap();
+        assert_eq!(metas.slots[1], Meta { txnid: 3, root: 3 });
+        assert_eq!(pairs.len(), 1);
     }
 
     /// The size comes from the file; reading it before the check would allocate whatever it says.

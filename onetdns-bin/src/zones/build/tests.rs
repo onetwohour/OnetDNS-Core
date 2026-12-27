@@ -57,8 +57,7 @@ fn missing_secondary_cache_never_blocks_service_startup_on_network() {
 }
 
 #[test]
-/// A rebuild that cannot read a source keeps what that source gave the running store, and its
-/// watcher reads again at the first check.
+/// A rebuild that cannot read a source keeps what that source gave the running store.
 fn a_store_build_keeps_the_zones_of_a_source_it_cannot_read() {
     let scratch = ScratchDir::new();
     let config = Config {
@@ -90,7 +89,6 @@ fn a_store_build_keeps_the_zones_of_a_source_it_cannot_read() {
         build.store.zone_exact(&name("dropped.test")).is_none(),
         "설정에서 빠진 원본의 영역을 남겼다"
     );
-    assert!(build.sources[0].read_at.is_none());
 }
 
 #[test]

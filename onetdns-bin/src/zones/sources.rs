@@ -79,9 +79,7 @@ pub(crate) struct ZoneWatchers {
 pub(crate) struct ZoneSourceSpec {
     pub(crate) name: Arc<str>,
     /// None when it cannot be built, such as for an invalid address.
-    pub(crate) source: Option<Arc<dyn onetdns_authority::ZoneSource>>,
-    /// When the read that built the store began; None until a read succeeds.
-    pub(super) read_at: Option<std::time::SystemTime>,
+    pub(crate) source: Option<Box<dyn onetdns_authority::ZoneSource>>,
 }
 
 /// The name of the source that reads the zone files in `dir`.
@@ -90,17 +88,17 @@ pub(super) fn dir_source_name(dir: &std::path::Path) -> String {
 }
 
 pub(crate) fn zone_source_specs(cfg: &Config) -> Vec<ZoneSourceSpec> {
-    let mut specs: Vec<(String, Option<Arc<dyn onetdns_authority::ZoneSource>>)> = Vec::new();
+    let mut specs: Vec<(String, Option<Box<dyn onetdns_authority::ZoneSource>>)> = Vec::new();
     if let Some(dir) = &cfg.zones_dir {
         specs.push((
             dir_source_name(dir),
-            Some(Arc::new(onetdns_authority::DirZoneSource::new(dir.clone()))),
+            Some(Box::new(onetdns_authority::DirZoneSource::new(dir.clone()))),
         ));
     }
     if let Some(db) = &cfg.zones_db {
         specs.push((
             format!("sqlite:{}:{}", db.display(), cfg.zones_db_table),
-            Some(Arc::new(onetdns_authority::SqliteZoneSource::with_table(
+            Some(Box::new(onetdns_authority::SqliteZoneSource::with_table(
                 db.clone(),
                 cfg.zones_db_table.clone(),
             ))),
@@ -127,7 +125,7 @@ pub(crate) fn zone_source_specs(cfg: &Config) -> Vec<ZoneSourceSpec> {
         specs.push((
             key,
             build_etcd_source(cfg)
-                .map(|src| Arc::new(src) as Arc<dyn onetdns_authority::ZoneSource>),
+                .map(|src| Box::new(src) as Box<dyn onetdns_authority::ZoneSource>),
         ));
     }
     if let Some(url) = &cfg.zones_postgres {
@@ -136,7 +134,7 @@ pub(crate) fn zone_source_specs(cfg: &Config) -> Vec<ZoneSourceSpec> {
         specs.push((
             format!("postgres:{redacted}:{identity}:{}", cfg.zones_sql_table),
             onetdns_authority::PostgresZoneSource::from_url(url, &cfg.zones_sql_table)
-                .map(|src| Arc::new(src) as Arc<dyn onetdns_authority::ZoneSource>),
+                .map(|src| Box::new(src) as Box<dyn onetdns_authority::ZoneSource>),
         ));
     }
     if let Some(url) = &cfg.zones_mysql {
@@ -145,13 +143,13 @@ pub(crate) fn zone_source_specs(cfg: &Config) -> Vec<ZoneSourceSpec> {
         specs.push((
             format!("mysql:{redacted}:{identity}:{}", cfg.zones_sql_table),
             onetdns_authority::MysqlZoneSource::from_url(url, &cfg.zones_sql_table)
-                .map(|src| Arc::new(src) as Arc<dyn onetdns_authority::ZoneSource>),
+                .map(|src| Box::new(src) as Box<dyn onetdns_authority::ZoneSource>),
         ));
     }
     if let Some(path) = &cfg.zones_lmdb {
         specs.push((
             format!("lmdb:{}", path.display()),
-            Some(Arc::new(onetdns_authority::LmdbZoneSource::new(
+            Some(Box::new(onetdns_authority::LmdbZoneSource::new(
                 path.clone(),
             ))),
         ));
@@ -161,7 +159,6 @@ pub(crate) fn zone_source_specs(cfg: &Config) -> Vec<ZoneSourceSpec> {
         .map(|(name, source)| ZoneSourceSpec {
             name: name.into(),
             source,
-            read_at: None,
         })
         .collect()
 }
@@ -209,22 +206,20 @@ fn build_etcd_source(cfg: &Config) -> Option<onetdns_authority::EtcdZoneSource> 
 }
 
 impl ZoneSourceSpec {
-    /// Reads the source into the zones of a store being built and records when the read began, so
-    /// its watcher continues from there. A source that cannot be read keeps the zones it gave
-    /// `current`.
+    /// Reads the source into the zones of a store being built; its watcher continues from there. A
+    /// source that cannot be read keeps the zones it gave `current`.
     pub(super) fn load_into(
         &mut self,
         zones: &mut Vec<onetdns_authority::Zone>,
         zonemd: ZonemdPolicy,
         current: Option<&onetdns_authority::ZoneStore>,
     ) {
-        let Some(source) = &self.source else {
+        let Some(source) = &mut self.source else {
             return;
         };
-        let read_at = std::time::SystemTime::now();
-        match source.load() {
+        match source.poll() {
             Ok(read) => {
-                self.read_at = Some(read_at);
+                let read = read.unwrap_or_default();
                 for zone in read.zones().filter(|zone| zonemd_ok(zone, zonemd)) {
                     onetdns_core::info!(event = "authority.zones_loaded_source", origin = %zone.origin().to_ascii_lower(), source = %source.describe(), "Loaded authoritative DNS zone");
                     zones.push(zone.clone().with_source_name(self.name.clone()));
@@ -245,9 +240,7 @@ impl ZoneSourceSpec {
 /// Rereads one source when it changes and applies the difference to the store.
 struct SourceWatch {
     name: Arc<str>,
-    source: Arc<dyn onetdns_authority::ZoneSource>,
-    /// When the last successful read began; None until one succeeds, so a failed read is retried.
-    read_at: Option<std::time::SystemTime>,
+    source: Box<dyn onetdns_authority::ZoneSource>,
     failures: u64,
 }
 
@@ -259,20 +252,15 @@ impl SourceWatch {
         notify: &NotifySender,
         zonemd: ZonemdPolicy,
     ) {
-        if self
-            .read_at
-            .is_some_and(|at| !self.source.changed_since(at))
-        {
-            return;
-        }
-        let started = std::time::SystemTime::now();
-        match self.source.load() {
+        match self.source.poll() {
             Ok(read) => {
                 if self.failures > 0 {
                     onetdns_core::info!(event = "authority.source_recovered", source = %self.source.describe(), failures = self.failures, "DNS zone source is readable again");
                     self.failures = 0;
                 }
-                self.read_at = Some(started);
+                let Some(read) = read else {
+                    return;
+                };
                 let (removed, changed) =
                     apply_source_reload(store, journal, notify, zonemd, &self.name, &read);
                 for origin in removed {
@@ -357,7 +345,6 @@ impl ZoneState {
             let watch = SourceWatch {
                 name: spec.name,
                 source,
-                read_at: spec.read_at,
                 failures: 0,
             };
             let retire = Arc::new(AtomicBool::new(false));
@@ -596,11 +583,9 @@ mod tests {
         }
         let store = onetdns_core::SnapshotCell::new(Arc::new(store));
         let spec = sources.into_iter().next().unwrap();
-        assert!(spec.read_at.is_some());
         let mut watch = SourceWatch {
             name: spec.name,
             source: spec.source.unwrap(),
-            read_at: None,
             failures: 0,
         };
         let journal: ZoneJournals = Arc::default();
@@ -614,6 +599,13 @@ mod tests {
         };
         let name = |origin: &str| onetdns_proto::Name::from_str(origin).unwrap();
 
+        let built = store.load_full();
+        refresh(&mut watch);
+        assert!(
+            Arc::ptr_eq(&store.load_full(), &built),
+            "바뀌지 않은 파일의 영역을 바꿨다"
+        );
+
         std::fs::remove_file(dir.join("gone.test.zone")).unwrap();
         refresh(&mut watch);
         let after = store.load_full();
@@ -622,12 +614,5 @@ mod tests {
             "지운 영역 파일의 영역이 남았다"
         );
         assert!(after.zone_exact(&name("kept.test")).is_some());
-
-        watch.read_at = None;
-        refresh(&mut watch);
-        assert!(
-            Arc::ptr_eq(&store.load_full(), &after),
-            "바뀌지 않은 파일을 다시 읽고 영역을 바꿨다"
-        );
     }
 }

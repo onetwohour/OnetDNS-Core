@@ -1,6 +1,9 @@
 //! What reading zones may take. Every source derives its limits from the two budgets here instead
 //! of choosing its own.
 
+use std::borrow::Borrow;
+use std::collections::BTreeMap;
+
 use onetdns_proto::Record;
 
 use crate::{Zone, ZoneStore};
@@ -51,48 +54,59 @@ impl ZoneFootprint {
     }
 }
 
-/// A source's zones as they are built, failing once their `Zone::footprint` outgrows
-/// `SOURCE_BYTES`.
-pub(crate) struct SourceZones {
-    zones: Vec<Zone>,
-    /// What the zones built so far leave of the budget.
+/// A source's zones, each under the key the source keeps it by. Takes them as they are built, so a
+/// source whose zones' `Zone::footprint` outgrow `SOURCE_BYTES` fails at the first one past it.
+pub(crate) struct SourceZones<K> {
+    zones: BTreeMap<K, Zone>,
+    /// What the zones taken so far leave of the budget.
     left: usize,
 }
 
-impl Default for SourceZones {
+impl<K: Ord> Default for SourceZones<K> {
     fn default() -> Self {
         Self {
-            zones: Vec::new(),
+            zones: BTreeMap::new(),
             left: SOURCE_BYTES,
         }
     }
 }
 
-impl SourceZones {
-    /// Takes zones as they are built, so a source over budget stops at the first zone past it.
-    pub(crate) fn collect(
-        zones: impl IntoIterator<Item = Result<Zone, String>>,
-    ) -> Result<ZoneStore, String> {
-        let mut kept = Self::default();
-        for zone in zones {
-            kept.push(zone?)?;
-        }
-        Ok(kept.into_store())
-    }
-
-    pub(crate) fn push(&mut self, zone: Zone) -> Result<(), String> {
+impl<K: Ord> SourceZones<K> {
+    pub(crate) fn push(&mut self, key: K, zone: Zone) -> Result<(), String> {
         self.left = self.left.checked_sub(zone.footprint()).ok_or_else(|| {
             format!(
                 "The zones of this source exceed the size limit ({} MiB)",
                 SOURCE_BYTES >> 20
             )
         })?;
-        self.zones.push(zone);
+        self.zones.insert(key, zone);
         Ok(())
     }
 
-    pub(crate) fn into_store(self) -> ZoneStore {
-        ZoneStore::from_iter(self.zones)
+    pub(crate) fn len(&self) -> usize {
+        self.zones.len()
+    }
+
+    pub(crate) fn get<Q: Ord + ?Sized>(&self, key: &Q) -> Option<&Zone>
+    where
+        K: Borrow<Q>,
+    {
+        self.zones.get(key)
+    }
+
+    /// Whether both hold the same builds under the same keys.
+    pub(crate) fn same_as(&self, other: &Self) -> bool {
+        self.zones.len() == other.zones.len()
+            && self
+                .zones
+                .iter()
+                .zip(&other.zones)
+                .all(|((key, zone), (other_key, other))| key == other_key && zone.same_build(other))
+    }
+
+    /// Of two zones with one origin, the one under the later key.
+    pub(crate) fn store(&self) -> ZoneStore {
+        self.zones.values().cloned().collect()
     }
 }
 
@@ -137,13 +151,13 @@ mod tests {
             left: small.footprint() + large.footprint(),
             ..SourceZones::default()
         };
-        zones.push(small).unwrap();
-        zones.push(large).unwrap();
+        zones.push("small", small).unwrap();
+        zones.push("large", large).unwrap();
         assert!(
-            zones.push(zone("more.test", 0)).is_err(),
+            zones.push("more", zone("more.test", 0)).is_err(),
             "예산을 다 쓴 원본이 영역을 더 받았습니다"
         );
-        assert_eq!(zones.into_store().len(), 2);
+        assert_eq!(zones.store().len(), 2);
     }
 
     #[test]
@@ -172,7 +186,7 @@ mod tests {
         // parsed whole.
         let mut text = "$ORIGIN\n;".to_string();
         text.push_str(&"x".repeat(ZONE_BYTES + 1 - text.len()));
-        let refusal = |text: &str| match crate::source::parse_source_zone(text, "big.test") {
+        let refusal = |text: &str| match crate::source::read_source_zone(text, "big.test", None) {
             Ok(_) => panic!("값이 없는 $ORIGIN 을 받았습니다"),
             Err(error) => error,
         };

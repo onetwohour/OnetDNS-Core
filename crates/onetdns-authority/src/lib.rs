@@ -34,7 +34,7 @@ pub(crate) use onetdns_core::tcp::DeadlineTcp;
 pub use parse::{parse_added_records, parse_name, parse_rdata_text, parse_records, parse_zone};
 pub use postgres::PostgresZoneSource;
 pub use query::Response;
-pub use source::{DirZoneSource, FileZoneSource, MemoryZoneSource, ZoneSource};
+pub use source::{DirZoneSource, ZoneSource};
 pub use sqlite::SqliteZoneSource;
 pub use store::ZoneStore;
 pub use text::{rdata_text, record_to_master_line};
@@ -205,7 +205,7 @@ mod tests {
             !built.same_content(&reparsed),
             "따로 만든 영역을 같은 것으로 봤다"
         );
-        let read = |text: &str, origin: &str| source::parse_source_zone(text, origin).unwrap();
+        let read = |text: &str, origin: &str| source::read_source_zone(text, origin, None).unwrap();
         assert!(read(text, "same.test").same_content(&read(text, "same.test")));
         assert!(!read(text, "same.test").same_content(&read(&format!("{text};\n"), "same.test")));
 

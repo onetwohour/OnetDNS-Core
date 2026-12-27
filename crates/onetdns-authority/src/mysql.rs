@@ -6,7 +6,7 @@
 //! the row parser must not panic on any input.
 
 use std::io::{Read, Write};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
@@ -45,10 +45,10 @@ pub struct MysqlZoneSource {
 }
 
 /// `X'..'` is a binary string: nothing in an origin can end it, and it matches bytes whatever the
-/// collation or `NO_BACKSLASH_ESCAPES`.
+/// collation or `NO_BACKSLASH_ESCAPES`. The connection reads rows in utf8mb4 whatever the column is
+/// stored in, so the hash is of that form too.
 const DIALECT: Dialect = Dialect {
-    name: "mysql",
-    digest: "SHA2(zone, 256)",
+    digest: "SHA2(CONVERT(zone USING utf8mb4), 256)",
     literal: |sql, text| {
         sql.push_str("X'");
         onetdns_core::push_hex(sql, text.as_bytes());
@@ -61,7 +61,7 @@ impl MysqlZoneSource {
     /// would refuse and a table name that cannot go into the query.
     pub fn check(&self) -> Result<(), String> {
         crate::endpoint::loopback_socket_addr(&self.host, self.port, "MySQL")?;
-        sanitize_table(&self.table).map(|_| ())
+        sql::check_table(&self.table)
     }
 
     pub fn from_url(url: &str, table: &str) -> Option<MysqlZoneSource> {
@@ -92,40 +92,15 @@ impl MysqlZoneSource {
 }
 
 impl ZoneSource for MysqlZoneSource {
-    /// An empty origin is the root.
-    fn load(&self) -> Result<ZoneStore, String> {
-        let table = sanitize_table(&self.table)?;
-        let loaded = self.rows.load(&mut self.connect()?, &DIALECT, &table)?;
-        if loaded.missing_origin > 0 {
-            onetdns_core::warn!(event = "authority.mysql_origin_missing", table = %self.table, rows = loaded.missing_origin, "Read a row with an empty origin as the root zone; check the table if this is unintended");
-        }
-        Ok(loaded.store)
-    }
-
-    /// Compares each row's hash with the last load; any failure counts as a change.
-    fn changed_since(&self, _last: SystemTime) -> bool {
-        match (sanitize_table(&self.table), self.connect()) {
-            (Ok(table), Ok(mut conn)) => self.rows.changed(&mut conn, &DIALECT, &table),
-            _ => true,
-        }
+    fn poll(&mut self) -> Result<Option<ZoneStore>, String> {
+        let mut conn = self.connect()?;
+        let source = self.describe();
+        self.rows.poll(&source, &mut conn, &DIALECT, &self.table)
     }
 
     /// Leaves out the password.
     fn describe(&self) -> String {
         format!("mysql({}:{}/{})", self.host, self.port, self.database)
-    }
-}
-
-/// Identifiers cannot be bound as placeholders and go into the query text, so only letters, digits,
-/// underscore, and dot are allowed, which rules out SQL injection.
-fn sanitize_table(t: &str) -> Result<String, String> {
-    if !t.is_empty()
-        && t.chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
-    {
-        Ok(t.to_string())
-    } else {
-        Err(format!("Invalid table name: {t}"))
     }
 }
 
@@ -502,7 +477,8 @@ fn lenenc_int(b: &[u8], pos: usize) -> Option<(u64, usize)> {
 }
 
 /// Length arithmetic is overflow-checked: a crafted length that wraps the position would reread
-/// bytes or run out of bounds. NULL is None.
+/// bytes or run out of bounds. NULL is None. The server sends a column of raw bytes as it is
+/// stored, and a value that is not UTF-8 is refused instead of changed.
 fn parse_text_row(b: &[u8]) -> Result<[Option<String>; 2], String> {
     let mut pos: usize = 0;
     let mut column = || -> Result<Option<String>, String> {
@@ -518,7 +494,8 @@ fn parse_text_row(b: &[u8]) -> Result<[Option<String>; 2], String> {
             .ok_or("Row value length calculation overflowed")?;
         let s = b.get(pos..end).ok_or("Row value is out of range")?;
         pos = end;
-        Ok(Some(String::from_utf8_lossy(s).into_owned()))
+        let text = std::str::from_utf8(s).map_err(|_| "A row value is not valid UTF-8")?;
+        Ok(Some(text.to_string()))
     };
     Ok([column()?, column()?])
 }
@@ -579,6 +556,12 @@ mod tests {
         let [origin, zone] = parse_text_row(&b).unwrap();
         assert_eq!(origin.as_deref(), Some("ex.com"));
         assert_eq!(zone, None);
+    }
+
+    #[test]
+    fn a_row_value_that_is_not_utf8_is_refused() {
+        let error = parse_text_row(&[1, b'a', 2, b'x', 0xe9]).unwrap_err();
+        assert!(error.contains("UTF-8"), "{error}");
     }
 
     #[test]

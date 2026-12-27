@@ -2,16 +2,15 @@
 //! Every key under the prefix is one zone.
 
 use std::net::IpAddr;
-use std::sync::Mutex;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
+use onetdns_core::json::Json;
 use onetdns_tls::TrustStore;
 
-use crate::budget::SourceZones;
-use crate::source::{parse_source_zone, ZoneSource};
+use crate::budget::{SourceZones, SOURCE_BYTES};
+use crate::source::{HeldZones, ZoneSource};
 use crate::ZoneStore;
 
-const MAX_HTTP_BODY: u64 = 8 * 1024 * 1024;
 /// For the whole request, not each read.
 const HTTP_TIMEOUT: Duration = Duration::from_secs(5);
 const AUTHENTICATE: &str = "/v3/auth/authenticate";
@@ -33,13 +32,19 @@ pub struct EtcdZoneSource {
     creds: Option<(String, onetdns_core::SecretString)>,
 
     /// Reused so each request does not sign in again.
-    token: Mutex<Option<onetdns_core::SecretString>>,
+    token: Option<onetdns_core::SecretString>,
 
-    /// Key count and highest revision last seen, for change detection.
-    seen: Mutex<(usize, u64)>,
+    /// Told by the last read; None when the read after it failed.
+    seen: Option<Revisions>,
+    held: HeldZones<String>,
+}
 
-    /// Whether the last change check failed, so only transitions are logged.
-    unreachable: std::sync::atomic::AtomicBool,
+/// Which value each key has: a key set again moves to a later revision of the same cluster.
+#[derive(Default, PartialEq, Eq)]
+struct Revisions {
+    cluster: u64,
+    /// In the order of the answer, which etcd sorts by key.
+    keys: Vec<(String, u64)>,
 }
 
 impl EtcdZoneSource {
@@ -50,9 +55,9 @@ impl EtcdZoneSource {
             resolver: None,
             tls: None,
             creds: None,
-            token: Mutex::new(None),
-            seen: Mutex::new((0, 0)),
-            unreachable: std::sync::atomic::AtomicBool::new(false),
+            token: None,
+            seen: None,
+            held: HeldZones::default(),
         }
     }
 
@@ -119,15 +124,12 @@ impl EtcdZoneSource {
     }
 
     /// Reuses the token when there is one; `None` without credentials.
-    fn ensure_token(&self) -> Result<Option<onetdns_core::SecretString>, String> {
+    fn ensure_token(&mut self) -> Result<Option<onetdns_core::SecretString>, String> {
         let Some((user, pass)) = &self.creds else {
             return Ok(None);
         };
-        {
-            let g = self.token.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(t) = g.as_ref() {
-                return Ok(Some(t.clone()));
-            }
+        if self.token.is_some() {
+            return Ok(self.token.clone());
         }
         let body = format!(
             "{{\"name\":{},\"password\":{}}}",
@@ -137,20 +139,18 @@ impl EtcdZoneSource {
         let resp = self.request(AUTHENTICATE, &body)?;
         let j = onetdns_core::json::parse(&resp)
             .map_err(|e| format!("Could not parse the etcd authentication response JSON: {e}"))?;
-        let token: onetdns_core::SecretString = j
+        let token = j
             .get("token")
             .and_then(|v| v.as_str())
-            .ok_or_else(|| "The etcd authentication response has no token".to_string())?
-            .to_string()
-            .into();
-        *self.token.lock().unwrap_or_else(|p| p.into_inner()) = Some(token.clone());
-        Ok(Some(token))
+            .ok_or_else(|| "The etcd authentication response has no token".to_string())?;
+        self.token = Some(token.to_string().into());
+        Ok(self.token.clone())
     }
 
     /// Gets a new token and retries once when the server rejects the current one; retrying only
     /// once keeps wrong credentials from signing in endlessly. Refuses https without roots, since
     /// TLS that does not verify the server would let any server feed zones.
-    fn request(&self, path: &str, body: &str) -> Result<String, String> {
+    fn request(&mut self, path: &str, body: &str) -> Result<String, String> {
         let endpoint = self.checked_endpoint()?;
         if endpoint.https && self.tls.is_none() {
             return Err(
@@ -167,7 +167,7 @@ impl EtcdZoneSource {
         };
         match self.post(&url, body, token.as_deref()) {
             Err(HttpError::Unauthorized) if token.is_some() => {
-                *self.token.lock().unwrap_or_else(|p| p.into_inner()) = None;
+                self.token = None;
                 let fresh = self.ensure_token()?;
                 self.post(&url, body, fresh.as_deref())
                     .map_err(|e| e.to_string())
@@ -184,7 +184,7 @@ impl EtcdZoneSource {
             .header("Content-Type", "application/json")
             .body_string(body)
             .timeout(HTTP_TIMEOUT)
-            .max_body(MAX_HTTP_BODY)
+            .max_body(SOURCE_BYTES as u64)
             .no_redirects();
         if let Some(token) = token {
             req = req.header("Authorization", token);
@@ -222,85 +222,66 @@ impl EtcdZoneSource {
         }
     }
 
-    /// Entries, their count and the highest mod revision; both count and revision are needed to
-    /// catch deletes as well as edits.
-    fn range(&self, keys_only: bool) -> Result<(Vec<(String, String, u64)>, usize, u64), String> {
-        let body = self.request("/v3/kv/range", &self.range_body(keys_only))?;
-        let j = onetdns_core::json::parse(&body)
+    /// The entries under the prefix, with the text of their values unless `keys_only`.
+    fn range(&mut self, keys_only: bool) -> Result<(Revisions, Vec<String>), String> {
+        let query = self.range_body(keys_only);
+        let answer = onetdns_core::json::parse(&self.request("/v3/kv/range", &query)?)
             .map_err(|e| format!("Invalid etcd response JSON: {e}"))?;
-        let mut kvs = Vec::new();
-        let mut max_mod = 0u64;
-        if let Some(arr) = j.get("kvs").and_then(|v| v.as_array()) {
-            for kv in arr {
-                let decode = |field: &str| {
-                    kv.get(field)
-                        .and_then(|v| v.as_str())
-                        .and_then(b64_decode)
-                        .and_then(|b| String::from_utf8(b).ok())
-                };
-                let key = decode("key").unwrap_or_else(|| {
-                    onetdns_core::warn!(event = "authority.etcd_key_undecodable", prefix = %self.prefix, "Could not read the key of an etcd entry; skipping this zone");
-                    String::new()
-                });
-                let value = if keys_only {
-                    String::new()
-                } else {
-                    decode("value").unwrap_or_else(|| {
-                        onetdns_core::warn!(event = "authority.etcd_value_undecodable", key = %key, "Could not read the value of an etcd entry; skipping this zone");
-                        String::new()
-                    })
-                };
-                let mod_rev = num_field(kv, "mod_revision");
-                max_mod = max_mod.max(mod_rev);
-                kvs.push((key, value, mod_rev));
+        let mut revisions = Revisions {
+            cluster: answer
+                .get("header")
+                .map_or(0, |header| num_field(header, "cluster_id")),
+            keys: Vec::new(),
+        };
+        let mut texts = Vec::new();
+        for entry in answer
+            .get("kvs")
+            .and_then(Json::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let key = text_field(entry, "key").map_err(|error| format!("An etcd key {error}"))?;
+            if !keys_only {
+                let text = text_field(entry, "value")
+                    .map_err(|error| format!("The value of etcd key {key} {error}"))?;
+                texts.push(text);
+            }
+            revisions.keys.push((key, num_field(entry, "mod_revision")));
+        }
+        Ok((revisions, texts))
+    }
+
+    fn read_changes(&mut self) -> Result<Option<ZoneStore>, String> {
+        if self.seen.is_some() {
+            let (now, _) = self.range(true)?;
+            if self.seen.as_ref() == Some(&now) {
+                return Ok(None);
             }
         }
-        let count = kvs.len();
-        Ok((kvs, count, max_mod))
+        let (revisions, texts) = self.range(false)?;
+        let mut read = SourceZones::default();
+        for ((key, _), text) in revisions.keys.iter().zip(&texts) {
+            let origin = key
+                .strip_prefix(&self.prefix)
+                .ok_or_else(|| format!("etcd returned a key outside the prefix: '{key}'"))?;
+            // The prefix itself names no zone.
+            if !origin.is_empty() {
+                read.push(origin.to_string(), self.held.read_row(origin, text)?)?;
+            }
+        }
+        self.seen = Some(revisions);
+        Ok(self.held.replace(read))
     }
 }
 
 impl ZoneSource for EtcdZoneSource {
-    fn load(&self) -> Result<ZoneStore, String> {
-        let (kvs, count, max_mod) = self.range(false)?;
-        let mut zones = SourceZones::default();
-        for (key, value, _) in kvs {
-            let origin = key.strip_prefix(&self.prefix).unwrap_or(&key);
-            if origin.is_empty() || value.is_empty() {
-                continue;
-            }
-            let z = parse_source_zone(&value, origin)
-                .map_err(|e| format!("Could not parse the DNS zone at etcd key {key}: {e}"))?;
-            zones.push(z)?;
+    fn poll(&mut self) -> Result<Option<ZoneStore>, String> {
+        let changes = self.read_changes();
+        if changes.is_err() {
+            // What answers next may be another cluster that reached the same revisions.
+            self.seen = None;
         }
-        *self.seen.lock().unwrap_or_else(|p| p.into_inner()) = (count, max_mod);
-        Ok(zones.into_store())
-    }
-
-    /// False when the query fails; treating a brief outage as a change would reload every cycle.
-    fn changed_since(&self, _last: SystemTime) -> bool {
-        let (_, count, max_mod) = match self.range(true) {
-            Ok(range) => {
-                if self
-                    .unreachable
-                    .swap(false, std::sync::atomic::Ordering::Relaxed)
-                {
-                    onetdns_core::info!(event = "authority.etcd_reachable", endpoint = %self.endpoint, "etcd is reachable again; resumed watching zone changes");
-                }
-                range
-            }
-            Err(error) => {
-                if !self
-                    .unreachable
-                    .swap(true, std::sync::atomic::Ordering::Relaxed)
-                {
-                    onetdns_core::warn!(event = "authority.etcd_unreachable", endpoint = %self.endpoint, %error, "Cannot reach etcd, so zone changes are not being watched; still answering from the zones already loaded");
-                }
-                return false;
-            }
-        };
-        let seen = *self.seen.lock().unwrap_or_else(|p| p.into_inner());
-        (count, max_mod) != seen
+        changes
     }
 
     fn describe(&self) -> String {
@@ -308,8 +289,17 @@ impl ZoneSource for EtcdZoneSource {
     }
 }
 
+/// The text in a field, which etcd sends in base64 and leaves out when it is empty.
+fn text_field(entry: &Json, key: &str) -> Result<String, &'static str> {
+    let Some(field) = entry.get(key) else {
+        return Ok(String::new());
+    };
+    let bytes = field.as_str().and_then(b64_decode).ok_or("is not base64")?;
+    String::from_utf8(bytes).map_err(|_| "is not valid UTF-8")
+}
+
 /// etcd sends 64-bit numbers as strings or numbers.
-fn num_field(j: &onetdns_core::json::Json, key: &str) -> u64 {
+fn num_field(j: &Json, key: &str) -> u64 {
     match j.get(key) {
         Some(v) => v
             .as_str()
@@ -444,7 +434,7 @@ mod tests {
     use std::io::{Read, Write};
     use std::net::{Ipv4Addr, TcpListener};
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
     use onetdns_core::test_sockets::deadline_accept;
 
@@ -455,7 +445,7 @@ mod tests {
         let (_, ca_der) = self_signed("etcd.test");
         let error = EtcdZoneSource::with_default_prefix("https://etcd.test:2379")
             .with_tls(TrustStore::from_ders([ca_der.as_slice()]))
-            .load()
+            .poll()
             .err()
             .expect("이름으로 적은 etcd 에 접속 주소 없이 연결했습니다");
         assert!(error.contains("separate DNS server"), "{error}");
@@ -483,7 +473,7 @@ mod tests {
         });
 
         let lookups = Arc::new(AtomicU64::new(0));
-        let source = EtcdZoneSource::with_default_prefix(format!("https://etcd.test:{port}"))
+        let mut source = EtcdZoneSource::with_default_prefix(format!("https://etcd.test:{port}"))
             .with_tls(TrustStore::from_ders([ca_der.as_slice()]))
             .with_resolver({
                 let lookups = lookups.clone();
@@ -492,12 +482,12 @@ mod tests {
                     _ => Ok(vec![Ipv4Addr::LOCALHOST.into()]),
                 })
             });
-        let failed = source.load().err().expect("조회에 실패하고도 읽었습니다");
+        let failed = source.poll().err().expect("조회에 실패하고도 읽었습니다");
         assert!(failed.contains("시험용 조회 실패"), "{failed}");
         let store = source
-            .load()
+            .poll()
             .expect("접속 주소로 연결하고 인증서는 이름으로 확인해야 합니다");
-        assert_eq!(store.len(), 0);
+        assert_eq!(store.unwrap().len(), 0);
         let request = server.join().unwrap();
         assert!(
             request.contains(&format!("Host: etcd.test:{port}\r\n")),
@@ -519,12 +509,46 @@ mod tests {
         assert!(endpoint_parts("http://host/path").is_err());
     }
 
-    /// Minimal etcd for range queries; bumping the returned revision simulates a change.
-    fn fake_etcd(zones: Vec<(&'static str, String)>) -> (String, Arc<AtomicU64>) {
+    /// What an etcd for range queries answers, and whether each query so far asked for keys alone.
+    #[derive(Default)]
+    struct FakeEtcd {
+        /// Origin, value and the revision it was set at.
+        zones: Vec<(&'static str, Vec<u8>, u64)>,
+        asked: Vec<bool>,
+    }
+
+    impl FakeEtcd {
+        fn answer(&mut self, keys_only: bool) -> String {
+            self.asked.push(keys_only);
+            let entries: Vec<String> = self
+                .zones
+                .iter()
+                .map(|(origin, value, revision)| {
+                    let key = b64(format!("/onetdns/zones/{origin}").as_bytes());
+                    let value = if keys_only || value.is_empty() {
+                        String::new()
+                    } else {
+                        format!("\"value\":\"{}\",", b64(value))
+                    };
+                    format!("{{\"key\":\"{key}\",{value}\"mod_revision\":\"{revision}\"}}")
+                })
+                .collect();
+            format!(
+                "{{\"header\":{{\"cluster_id\":\"7\"}},\"kvs\":[{}],\"count\":\"{}\"}}",
+                entries.join(","),
+                entries.len()
+            )
+        }
+    }
+
+    fn fake_etcd(zones: Vec<(&'static str, Vec<u8>, u64)>) -> (String, Arc<Mutex<FakeEtcd>>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        let rev = Arc::new(AtomicU64::new(1));
-        let rev2 = rev.clone();
+        let etcd = Arc::new(Mutex::new(FakeEtcd {
+            zones,
+            asked: Vec::new(),
+        }));
+        let served = etcd.clone();
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut s) = stream else { continue };
@@ -554,28 +578,9 @@ mod tests {
                         Err(_) => break,
                     }
                 }
-                let req = String::from_utf8_lossy(&got).to_string();
-                let keys_only = req.contains("\"keys_only\":true");
-                let r = rev2.load(Ordering::SeqCst);
-                let kvs: Vec<String> = zones
-                    .iter()
-                    .map(|(origin, text)| {
-                        let key = b64(format!("/onetdns/zones/{origin}").as_bytes());
-                        if keys_only {
-                            format!("{{\"key\":\"{key}\",\"mod_revision\":\"{r}\"}}")
-                        } else {
-                            format!(
-                                "{{\"key\":\"{key}\",\"value\":\"{}\",\"mod_revision\":\"{r}\"}}",
-                                b64(text.as_bytes())
-                            )
-                        }
-                    })
-                    .collect();
-                let body = format!(
-                    "{{\"header\":{{\"revision\":\"{r}\"}},\"kvs\":[{}],\"count\":\"{}\"}}",
-                    kvs.join(","),
-                    zones.len()
-                );
+                let request = String::from_utf8_lossy(&got);
+                let keys_only = request.contains("\"keys_only\":true");
+                let body = served.lock().unwrap().answer(keys_only);
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
@@ -583,7 +588,7 @@ mod tests {
                 let _ = s.write_all(resp.as_bytes());
             }
         });
-        (format!("http://{addr}"), rev)
+        (format!("http://{addr}"), etcd)
     }
 
     /// A server certificate for `name`, and the DER to trust it by.
@@ -616,17 +621,11 @@ mod tests {
     /// returns the endpoint, the request heads it saw, and the DER to trust.
     fn fake_etcd_auth(
         zones: Vec<(&'static str, String)>,
-    ) -> (
-        String,
-        Arc<std::sync::Mutex<Vec<String>>>,
-        Vec<u8>,
-        Arc<AtomicU64>,
-    ) {
+    ) -> (String, Arc<Mutex<Vec<String>>>, Vec<u8>, Arc<AtomicU64>) {
         let (server_config, ca_der) = self_signed("localhost");
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        let observed: Arc<std::sync::Mutex<Vec<String>>> =
-            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let observed: Arc<Mutex<Vec<String>>> = Arc::default();
         let obs2 = observed.clone();
         let generation = Arc::new(AtomicU64::new(1));
         let current_generation = generation.clone();
@@ -726,64 +725,79 @@ mod tests {
     }
 
     #[test]
-    fn loads_zones_from_etcd_and_detects_changes() {
-        let (endpoint, rev) = fake_etcd(vec![
-            ("etcd-a.test", zone_text("etcd-a.test")),
-            ("etcd-b.test", zone_text("etcd-b.test")),
+    fn only_a_changed_revision_fetches_the_values_again() {
+        let (a, b) = (zone_text("a.test"), zone_text("b.test"));
+        let (endpoint, etcd) = fake_etcd(vec![
+            ("a.test", a.into_bytes(), 1),
+            ("b.test", b.clone().into_bytes(), 2),
         ]);
-        let src = EtcdZoneSource::with_default_prefix(endpoint);
-        let store = src.load().expect("etcd 로드");
-        assert_eq!(store.len(), 2);
-        assert!(store
-            .zones()
-            .any(|z| z.origin().to_ascii_lower() == "etcd-a.test"));
+        let mut source = EtcdZoneSource::with_default_prefix(endpoint);
+        let asked = || std::mem::take(&mut etcd.lock().unwrap().asked);
+        let zone = |store: &ZoneStore, origin: &str| {
+            let origin = crate::Name::from_str(origin).unwrap();
+            store.zone_exact(&origin).cloned()
+        };
+        let first = source.poll().unwrap().unwrap();
+        assert_eq!(first.len(), 2);
+        assert_eq!(asked(), [false]);
+        assert!(source.poll().unwrap().is_none());
+        assert_eq!(asked(), [true], "바뀐 키가 없는데 값을 다시 받았습니다");
 
-        let resp = store
-            .query(
-                &crate::Name::from_str("ns1.etcd-b.test").unwrap(),
-                crate::RecordType::A,
-            )
-            .expect("권한 응답");
-        assert_eq!(resp.rcode, 0);
-
+        let edited = b.replace("10.0.0.1", "10.0.0.2").into_bytes();
+        etcd.lock().unwrap().zones[1] = ("b.test", edited, 3);
+        let second = source.poll().unwrap().expect("바뀐 값을 놓쳤습니다");
+        assert_eq!(asked(), [true, false]);
+        let (old, new) = (zone(&first, "a.test"), zone(&second, "a.test"));
         assert!(
-            !src.changed_since(SystemTime::now()),
-            "revision 동일: 변경 없음"
+            old.unwrap().same_build(&new.unwrap()),
+            "값이 그대로인 영역을 다시 파싱했습니다"
         );
 
-        rev.fetch_add(1, Ordering::SeqCst);
-        assert!(
-            src.changed_since(SystemTime::now()),
-            "revision 증가: 변경 감지"
-        );
-        let reread = src.load().expect("재로드");
-        assert!(
-            store.zones().all(|zone| reread
-                .zone_exact(zone.origin())
-                .is_some_and(|again| zone.same_content(again))),
-            "같은 값을 다시 읽은 영역을 바뀐 것으로 봤다"
-        );
-        assert!(!src.changed_since(SystemTime::now()), "재로드 후 변경 없음");
+        etcd.lock().unwrap().zones.remove(0);
+        let third = source.poll().unwrap().expect("지운 키를 놓쳤습니다");
+        assert!(zone(&third, "a.test").is_none() && third.len() == 1);
     }
 
     #[test]
-    /// The answer is read up to `MAX_HTTP_BODY`; parsing it must not stop shorter.
+    /// Left out, a zone whose value cannot be read would seem to have been deleted.
+    fn a_value_that_cannot_be_read_fails_the_read() {
+        let text = zone_text("a.test");
+        let (endpoint, etcd) = fake_etcd(vec![("a.test", text.clone().into_bytes(), 1)]);
+        let mut source = EtcdZoneSource::with_default_prefix(endpoint);
+        source.poll().unwrap().unwrap();
+        for unreadable in [&[][..], &[b'x', 0xe9], b"not a zone"] {
+            etcd.lock().unwrap().zones[0] = ("a.test", unreadable.to_vec(), 2);
+            let error = source.poll().err().expect("읽지 못할 값을 받았습니다");
+            assert!(error.contains("a.test"), "{error}");
+        }
+
+        // A cluster built anew, whose key happens to have the revision the old one had.
+        let rebuilt = text.replace("10.0.0.1", "10.0.0.2").into_bytes();
+        etcd.lock().unwrap().zones[0] = ("a.test", rebuilt, 1);
+        assert!(
+            source.poll().unwrap().is_some(),
+            "실패한 뒤에 같은 리비전의 다른 값을 그대로로 봤습니다"
+        );
+    }
+
+    #[test]
+    /// The answer is read up to the budget of a source; parsing it must not stop shorter.
     fn a_range_answer_over_a_mebibyte_loads() {
         let mut text = zone_text("etcd-big.test");
         for index in 0..6_000 {
             text.push_str(&format!("t{index} IN TXT \"{}\"\n", "x".repeat(200)));
         }
-        let (endpoint, _) = fake_etcd(vec![("etcd-big.test", text)]);
+        let (endpoint, _) = fake_etcd(vec![("etcd-big.test", text.into_bytes(), 1)]);
         let store = EtcdZoneSource::with_default_prefix(endpoint)
-            .load()
+            .poll()
             .expect("1 MiB 를 넘는 etcd 응답을 읽지 못했습니다");
-        assert_eq!(store.len(), 1);
+        assert_eq!(store.unwrap().len(), 1);
     }
 
     #[test]
     fn rejects_https_without_trust_store() {
-        let src = EtcdZoneSource::with_default_prefix("https://127.0.0.1:2379");
-        let err = match src.load() {
+        let mut src = EtcdZoneSource::with_default_prefix("https://127.0.0.1:2379");
+        let err = match src.poll() {
             Err(e) => e,
             Ok(_) => panic!("신뢰 스토어 없는 https는 거부되어야"),
         };
@@ -797,25 +811,22 @@ mod tests {
             fake_etcd_auth(vec![("auth.test", zone_text("auth.test"))]);
         let password = onetdns_core::SecretString::from("pw");
         let password_ptr = password.as_ptr();
-        let src = EtcdZoneSource::with_default_prefix(endpoint)
+        let mut src = EtcdZoneSource::with_default_prefix(endpoint)
             .with_tls(TrustStore::from_ders([ca_der.as_slice()]))
             .with_auth("root", password);
         assert_eq!(src.creds.as_ref().unwrap().1.as_ptr(), password_ptr);
-        let store = src.load().expect("인증 후 로드");
+        let store = src.poll().expect("인증 후 로드").unwrap();
         assert_eq!(store.len(), 1);
         assert_eq!(
-            format!(
-                "{:?}",
-                src.token.lock().unwrap().as_ref().expect("발급 토큰")
-            ),
+            format!("{:?}", src.token.as_ref().expect("발급 토큰")),
             "<redacted>"
         );
 
         generation.store(2, Ordering::SeqCst);
-        let store = src
-            .load()
+        let changed = src
+            .poll()
             .expect("거절당한 토큰을 버리고 다시 로그인해야 합니다");
-        assert_eq!(store.len(), 1);
+        assert!(changed.is_none());
 
         let seen: Vec<(String, Option<String>)> = observed
             .lock()
@@ -877,8 +888,8 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
-        let src = EtcdZoneSource::with_default_prefix(endpoint).with_auth("root", "pw");
-        let error = src.load().err().expect("credentials over http were used");
+        let mut src = EtcdZoneSource::with_default_prefix(endpoint).with_auth("root", "pw");
+        let error = src.poll().err().expect("credentials over http were used");
         assert!(error.contains("https://"), "{error}");
         assert!(
             listener.accept().is_err(),
@@ -905,7 +916,7 @@ mod tests {
         });
 
         let error = EtcdZoneSource::with_default_prefix(endpoint)
-            .load()
+            .poll()
             .err()
             .expect("리디렉트를 따라가 영역을 읽었습니다");
         assert!(error.contains("307"), "{error}");
@@ -955,9 +966,9 @@ mod tests {
             });
 
             let endpoint = format!("https://localhost:{port}");
-            let src = EtcdZoneSource::with_default_prefix(endpoint)
+            let mut src = EtcdZoneSource::with_default_prefix(endpoint)
                 .with_tls(TrustStore::from_ders([ca_der.as_slice()]));
-            let store = src.load().expect("HTTPS etcd 로드");
+            let store = src.poll().expect("HTTPS etcd 로드").unwrap();
             assert_eq!(store.len(), 1);
             assert!(store
                 .zones()

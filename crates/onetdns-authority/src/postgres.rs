@@ -4,7 +4,7 @@
 //! AuthenticationOk, messages are held to the lengths libpq accepts, and the parsers never panic.
 
 use std::io::{Read, Write};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use hmac::{Mac, SimpleHmac};
 use sha2::{Digest, Sha256};
@@ -51,7 +51,6 @@ pub struct PostgresZoneSource {
 /// `sha256` needs PostgreSQL 11; an older server falls back to reading the whole table. Origins go
 /// in as hex, so no quoting rule or `standard_conforming_strings` setting is involved.
 const DIALECT: Dialect = Dialect {
-    name: "postgres",
     digest: "encode(sha256(convert_to(zone, 'UTF8')), 'hex')",
     literal: |sql, text| {
         sql.push_str("convert_from(decode('");
@@ -65,7 +64,7 @@ impl PostgresZoneSource {
     /// name that cannot go into the query.
     pub fn check(&self) -> Result<(), String> {
         crate::endpoint::loopback_socket_addr(&self.host, self.port, "PostgreSQL")?;
-        sanitize_table(&self.table).map(|_| ())
+        sql::check_table(&self.table)
     }
 
     pub fn from_url(url: &str, table: &str) -> Option<PostgresZoneSource> {
@@ -95,39 +94,15 @@ impl PostgresZoneSource {
 }
 
 impl ZoneSource for PostgresZoneSource {
-    /// An empty origin is the root zone.
-    fn load(&self) -> Result<ZoneStore, String> {
-        let table = sanitize_table(&self.table)?;
-        let loaded = self.rows.load(&mut self.connect()?, &DIALECT, &table)?;
-        if loaded.missing_origin > 0 {
-            onetdns_core::warn!(event = "authority.postgres_origin_missing", table = %self.table, rows = loaded.missing_origin, "Read a row with an empty origin as the root zone; check the table if this is unintended");
-        }
-        Ok(loaded.store)
-    }
-
-    /// Compares each row's hash with the last load; any failure counts as a change.
-    fn changed_since(&self, _last: SystemTime) -> bool {
-        match (sanitize_table(&self.table), self.connect()) {
-            (Ok(table), Ok(mut conn)) => self.rows.changed(&mut conn, &DIALECT, &table),
-            _ => true,
-        }
+    fn poll(&mut self) -> Result<Option<ZoneStore>, String> {
+        let mut conn = self.connect()?;
+        let source = self.describe();
+        self.rows.poll(&source, &mut conn, &DIALECT, &self.table)
     }
 
     /// Leaves out the password.
     fn describe(&self) -> String {
         format!("postgres({}:{}/{})", self.host, self.port, self.database)
-    }
-}
-
-/// Identifiers cannot be bound, so the name goes into the query as is.
-fn sanitize_table(t: &str) -> Result<String, String> {
-    if !t.is_empty()
-        && t.chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
-    {
-        Ok(t.to_string())
-    } else {
-        Err(format!("Invalid table name: {t}"))
     }
 }
 
@@ -394,7 +369,9 @@ impl PgConn {
     }
 }
 
-/// Column lengths are signed: -1 is NULL, which an unsigned read turns into a huge length.
+/// Column lengths are signed: -1 is NULL, which an unsigned read turns into a huge length. A
+/// database in SQL_ASCII sends bytes as they are stored, so a value that is not UTF-8 is refused
+/// instead of being changed into something else.
 fn parse_data_row(body: &[u8]) -> Result<[Option<String>; 2], String> {
     if body.len() < 2 {
         return Err("DataRow is too short".into());
@@ -426,7 +403,8 @@ fn parse_data_row(body: &[u8]) -> Result<[Option<String>; 2], String> {
             .get(pos..end)
             .ok_or("PostgreSQL row data crosses the message boundary")?;
         pos = end;
-        Ok(Some(String::from_utf8_lossy(bytes).into_owned()))
+        let text = std::str::from_utf8(bytes).map_err(|_| "A row value is not valid UTF-8")?;
+        Ok(Some(text.to_string()))
     };
     Ok([column()?, column()?])
 }
@@ -655,6 +633,17 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_row_value_that_is_not_utf8_is_refused() {
+        let mut body = vec![0u8, 2];
+        for value in [&b"a"[..], &[b'x', 0xe9]] {
+            body.extend_from_slice(&(value.len() as i32).to_be_bytes());
+            body.extend_from_slice(value);
+        }
+        let error = parse_data_row(&body).unwrap_err();
+        assert!(error.contains("UTF-8"), "{error}");
+    }
+
     /// The RFC 7677 vector, both the proof and the server signature.
     #[test]
     fn pbkdf2_rfc7677_vector() {
@@ -689,13 +678,6 @@ mod tests {
         assert_eq!(r, "abc123");
         assert_eq!(s, "W22ZaJ0SNY7soEsUEjb6gQ==");
         assert_eq!(i, 4096);
-    }
-
-    #[test]
-    fn table_sanitize() {
-        assert!(sanitize_table("zones").is_ok());
-        assert!(sanitize_table("schema.zones").is_ok());
-        assert!(sanitize_table("zones; DROP TABLE x").is_err());
     }
 
     /// Answers the startup message with `reply`, then returns what the client sent after it.

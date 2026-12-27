@@ -1,28 +1,44 @@
-//! Where zone data comes from. Files, directories, memory, and the database backends all implement
-//! one trait. Text-based sources end in parse_zone, so guarding the parser guards every input path.
+//! Where zone data comes from. The zone directory and the database backends implement one trait,
+//! and every zone text ends in parse_zone, so guarding the parser guards every input path.
 
+use std::borrow::Borrow;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::SystemTime;
+
+use onetdns_core::fs::FileStamp;
 
 use crate::budget::{SourceZones, SOURCE_ZONES, ZONE_BYTES};
+use crate::{parse_zone, Zone, ZoneStore};
 
-/// Regular files only: a device or FIFO has no real length, and opening a FIFO blocks.
 pub(crate) fn read_file_limited(path: &Path, max: u64, kind: &str) -> Result<Vec<u8>, String> {
-    let shown = path.display();
-    if !std::fs::metadata(path)
-        .map_err(|e| format!("{shown}: {e}"))?
-        .is_file()
-    {
-        return Err(format!("{shown}: {kind} file is not a regular file"));
-    }
-    onetdns_core::fs::read_bytes_limited(path, max).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::FileTooLarge {
-            format!("{shown}: {kind} file exceeds the size limit")
-        } else {
-            format!("{shown}: {e}")
+    read_file_if_any(path, max, kind)?
+        .ok_or_else(|| format!("{}: there is no such file", path.display()))
+}
+
+/// None for no file. Regular files only: a device or FIFO has no real length, and opening a FIFO
+/// blocks.
+pub(crate) fn read_file_if_any(
+    path: &Path,
+    max: u64,
+    kind: &str,
+) -> Result<Option<Vec<u8>>, String> {
+    use std::io::{Error, ErrorKind};
+    let read = std::fs::metadata(path).and_then(|meta| {
+        if !meta.is_file() {
+            return Err(Error::other(format!("{kind} file is not a regular file")));
         }
-    })
+        onetdns_core::fs::read_bytes_limited(path, max)
+    });
+    let shown = path.display();
+    match read {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) if error.kind() == ErrorKind::FileTooLarge => {
+            Err(format!("{shown}: {kind} file exceeds the size limit"))
+        }
+        Err(error) => Err(format!("{shown}: {error}")),
+    }
 }
 
 /// Rejects non-UTF-8.
@@ -82,6 +98,11 @@ impl SourceDigest {
             == Some(above);
         (Self(hasher.finalize().into()), marked)
     }
+
+    /// Whether `hex` writes this digest, in lower case.
+    pub(crate) fn is_hex(&self, hex: &str) -> bool {
+        onetdns_core::from_lower_hex_array(hex) == Some(self.0)
+    }
 }
 
 /// Ends each zone file this server signs and saves, before the SHA-256 of the text above it.
@@ -103,17 +124,24 @@ pub fn mark_signed(text: &mut String) -> SourceDigest {
     SourceDigest(hasher.finalize().into())
 }
 
-/// Every source parses through this, so a zone read twice from the same text is recognized as
-/// unchanged, and no source takes a zone text another would refuse.
-pub fn parse_source_zone(text: &str, default_origin: &str) -> Result<Zone, String> {
+/// The zone `text` holds: `held` as it is when it was read from the same text. Every source reads
+/// through this, so no source takes a zone text another would refuse. `held` must have been read
+/// against the same origin.
+pub(crate) fn read_source_zone(
+    text: &str,
+    default_origin: &str,
+    held: Option<&Zone>,
+) -> Result<Zone, String> {
     fits_zone_text(text)?;
+    let digest = SourceDigest::of(text.as_bytes());
+    if let Some(held) = held.filter(|held| held.source_digest() == Some(digest)) {
+        return Ok(held.clone());
+    }
     let zone = parse_zone(text, default_origin)?;
-    Ok(zone
-        .with_source_digest(SourceDigest::of(text.as_bytes()))
-        .with_home(ZoneHome {
-            origin: Some(default_origin.into()),
-            ..ZoneHome::default()
-        }))
+    Ok(zone.with_source_digest(digest).with_home(ZoneHome {
+        origin: Some(default_origin.into()),
+        ..ZoneHome::default()
+    }))
 }
 
 /// Whether a source takes `text` as one zone. A zone this server writes to a file must pass too, or
@@ -129,73 +157,106 @@ pub fn fits_zone_text(text: &str) -> Result<(), String> {
 }
 
 pub fn load_zone_file(path: &Path, default_origin: &str) -> Result<Zone, String> {
+    read_zone_file_over(path, default_origin, None)
+}
+
+/// [`read_source_zone`] with the text in the file at `path`.
+fn read_zone_file_over(
+    path: &Path,
+    default_origin: &str,
+    held: Option<&Zone>,
+) -> Result<Zone, String> {
     let text = read_zone_text(path)?;
-    let mut zone =
-        parse_source_zone(&text, default_origin).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut zone = read_source_zone(&text, default_origin, held)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
     zone.home.file = Some(path.into());
     Ok(zone)
 }
 
-use crate::{parse_zone, Zone, ZoneStore};
+/// A place zones come from, read again and again. It remembers what it gave last, so a poll that
+/// finds nothing changed costs little.
+pub trait ZoneSource: Send {
+    /// Every zone the source has now, or None when it has the ones it gave last. Fails entirely if
+    /// any zone fails: leaving that one out would make it seem to vanish. A failure leaves what the
+    /// source gave last standing, so the next poll reads again.
+    fn poll(&mut self) -> Result<Option<ZoneStore>, String>;
 
-pub trait ZoneSource: Send + Sync {
-    /// Fails entirely if any zone fails: swapping in a half-filled store would make the other zones
-    /// seem to vanish.
-    fn load(&self) -> Result<ZoneStore, String>;
-
-    /// Defaults to false: a source that cannot detect changes is safer not reread.
-    fn changed_since(&self, _last: SystemTime) -> bool {
-        false
-    }
-
+    /// Names the source in messages; an error of `poll` leaves it out.
     fn describe(&self) -> String;
 }
 
-/// Zone files with explicit origins.
-pub struct FileZoneSource {
-    pub zones: Vec<(String, PathBuf)>,
-}
+/// The zones a source gave last, each under the key the source keeps it by. Empty until a read
+/// succeeds, which is not the same as a read that found no zones.
+pub(crate) struct HeldZones<K>(Option<SourceZones<K>>);
 
-impl FileZoneSource {
-    pub fn new(zones: Vec<(String, PathBuf)>) -> Self {
-        FileZoneSource { zones }
-    }
-
-    fn newest_mtime(&self) -> Option<SystemTime> {
-        self.zones.iter().filter_map(|(_, p)| file_mtime(p)).max()
+impl<K> Default for HeldZones<K> {
+    fn default() -> Self {
+        Self(None)
     }
 }
 
-impl ZoneSource for FileZoneSource {
-    /// An empty origin is the root.
-    fn load(&self) -> Result<ZoneStore, String> {
-        SourceZones::collect(self.zones.iter().map(|(origin, path)| {
-            let o = if origin.is_empty() {
-                "."
-            } else {
-                origin.as_str()
-            };
-            load_zone_file(path, o)
-        }))
+impl<K: Ord> HeldZones<K> {
+    pub(crate) fn get<Q: Ord + ?Sized>(&self, key: &Q) -> Option<&Zone>
+    where
+        K: Borrow<Q>,
+    {
+        self.0.as_ref()?.get(key)
     }
 
-    fn changed_since(&self, last: SystemTime) -> bool {
-        self.newest_mtime().map(|m| m > last).unwrap_or(false)
+    /// None until a read succeeds.
+    pub(crate) fn len(&self) -> Option<usize> {
+        self.0.as_ref().map(SourceZones::len)
     }
 
-    fn describe(&self) -> String {
-        format!("file({} zones)", self.zones.len())
+    /// Takes the zones a read found, and gives them unless they are the ones held already.
+    pub(crate) fn replace(&mut self, read: SourceZones<K>) -> Option<ZoneStore> {
+        if self.0.as_ref().is_some_and(|held| held.same_as(&read)) {
+            return None;
+        }
+        let store = read.store();
+        self.0 = Some(read);
+        Some(store)
+    }
+}
+
+/// What a database keeps: the text of each zone under its origin, an empty one being the root.
+impl HeldZones<String> {
+    pub(crate) fn read_row(&self, origin: &str, text: &str) -> Result<Zone, String> {
+        let default_origin = if origin.is_empty() { "." } else { origin };
+        read_source_zone(text, default_origin, self.get(origin))
+            .map_err(|error| format!("Zone '{origin}': {error}"))
+    }
+
+    /// [`HeldZones::replace`] for the rows of `source`.
+    pub(crate) fn replace_rows(
+        &mut self,
+        source: &str,
+        read: SourceZones<String>,
+    ) -> Option<ZoneStore> {
+        let root = read.get("").is_some();
+        let changed = self.replace(read);
+        if root && changed.is_some() {
+            onetdns_core::warn!(event = "authority.source_origin_missing", %source, "Read an entry with an empty origin as the root zone; check the source if this is unintended");
+        }
+        changed
     }
 }
 
 /// Reads every zone-extension file in a directory.
 pub struct DirZoneSource {
-    pub dir: PathBuf,
+    dir: PathBuf,
+    /// Each file as it stood before it was read.
+    stamps: BTreeMap<PathBuf, FileStamp>,
+    held: HeldZones<PathBuf>,
 }
 
 impl DirZoneSource {
     pub fn new(dir: impl Into<PathBuf>) -> Self {
-        DirZoneSource { dir: dir.into() }
+        DirZoneSource {
+            dir: dir.into(),
+            stamps: BTreeMap::new(),
+            held: HeldZones::default(),
+        }
     }
 
     /// Sorted. Past the limit it errors instead of truncating: silently dropping files would start
@@ -221,67 +282,44 @@ impl DirZoneSource {
         out.sort();
         Ok(out)
     }
-
-    fn zone_files(&self) -> Result<Vec<PathBuf>, String> {
-        self.zone_files_with_limit(SOURCE_ZONES)
-    }
-
-    /// Includes the directory itself, to catch files added or removed.
-    fn newest_mtime(&self) -> Result<Option<SystemTime>, String> {
-        let mut newest = file_mtime(&self.dir);
-        for p in self.zone_files()? {
-            let m = file_mtime(&p);
-            newest = match (newest, m) {
-                (Some(a), Some(b)) => Some(a.max(b)),
-                (a, b) => a.or(b),
-            };
-        }
-        Ok(newest)
-    }
 }
 
 impl ZoneSource for DirZoneSource {
-    /// The file name without extension is the origin; a directive in the file can override it.
-    fn load(&self) -> Result<ZoneStore, String> {
-        SourceZones::collect(self.zone_files()?.iter().map(|path| {
-            let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or(".");
-            load_zone_file(path, stem)
-        }))
-    }
-
-    /// A failed scan counts as changed; false would never apply changes made while the directory
-    /// was briefly unreadable.
-    fn changed_since(&self, last: SystemTime) -> bool {
-        match self.newest_mtime() {
-            Ok(Some(modified)) => modified > last,
-            Ok(None) => false,
-
-            Err(_) => true,
+    /// The file name without extension is the origin; a directive in the file can override it. Only
+    /// files whose stamp moved are read.
+    fn poll(&mut self) -> Result<Option<ZoneStore>, String> {
+        let mut stamps = BTreeMap::new();
+        let mut read = SourceZones::default();
+        for path in self.zone_files_with_limit(SOURCE_ZONES)? {
+            let stamp =
+                FileStamp::of(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+            // Deleted since it was listed.
+            if !stamp.exists() {
+                continue;
+            }
+            let held = self.held.get(&path);
+            let unchanged = held.filter(|_| {
+                self.stamps
+                    .get(&path)
+                    .is_some_and(|earlier| stamp.unchanged_since(earlier))
+            });
+            let zone = match unchanged {
+                Some(zone) => zone.clone(),
+                None => {
+                    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or(".");
+                    read_zone_file_over(&path, stem, held)?
+                }
+            };
+            read.push(path.clone(), zone)?;
+            stamps.insert(path, stamp);
         }
+        self.stamps = stamps;
+        Ok(self.held.replace(read))
     }
 
     fn describe(&self) -> String {
         format!("dir({})", self.dir.display())
     }
-}
-
-/// Already parsed zones, for tests and control-plane edits.
-pub struct MemoryZoneSource {
-    pub zones: Vec<Zone>,
-}
-
-impl ZoneSource for MemoryZoneSource {
-    fn load(&self) -> Result<ZoneStore, String> {
-        Ok(self.zones.iter().cloned().collect())
-    }
-
-    fn describe(&self) -> String {
-        format!("memory({} zones)", self.zones.len())
-    }
-}
-
-fn file_mtime(p: &Path) -> Option<SystemTime> {
-    std::fs::metadata(p).ok().and_then(|m| m.modified().ok())
 }
 
 #[cfg(test)]
@@ -338,8 +376,7 @@ mod tests {
         write_zone(&dir, "a", "alpha.test");
         write_zone(&dir, "b", "beta.test");
 
-        let src = DirZoneSource::new(&dir);
-        let store = src.load().expect("로드");
+        let store = DirZoneSource::new(&dir).poll().expect("로드").unwrap();
         assert_eq!(store.len(), 2, "디렉터리의 두 영역 로드");
 
         let z = store.zone_for(&crate::Name::from_str("ns1.alpha.test").unwrap());
@@ -354,18 +391,59 @@ mod tests {
             0,
             "ns1.alpha.test A 정상 응답($ORIGIN 존중)"
         );
+    }
 
-        let future = SystemTime::now() + std::time::Duration::from_secs(3600);
-        assert!(!src.changed_since(future));
+    #[test]
+    /// An editor or a restore can keep the length and the modification time of the file it writes.
+    fn a_directory_gives_its_zones_again_only_when_a_file_changed() {
+        let dir = ScratchDir::new();
+        write_zone(&dir, "a", "alpha.test");
+        let edited = write_zone(&dir, "b", "beta.test");
+        let mut source = DirZoneSource::new(dir.to_path_buf());
+        let first = source.poll().unwrap().unwrap();
+        assert!(
+            source.poll().unwrap().is_none(),
+            "바뀐 파일이 없는데 다시 주었습니다"
+        );
+
+        let modified = std::fs::metadata(&edited).unwrap().modified().unwrap();
+        let text = std::fs::read_to_string(&edited).unwrap();
+        std::fs::write(&edited, text.replace("10.0.0.1", "10.0.0.2")).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&edited)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        let second = source
+            .poll()
+            .unwrap()
+            .expect("수정 시각을 되돌린 편집을 놓쳤습니다");
+        let zone = |store: &ZoneStore, origin: &str| {
+            let origin = crate::Name::from_str(origin).unwrap();
+            store.zone_exact(&origin).unwrap().clone()
+        };
+        assert!(
+            zone(&second, "alpha.test").same_build(&zone(&first, "alpha.test")),
+            "바뀌지 않은 파일을 다시 파싱했습니다"
+        );
+        assert!(!zone(&second, "beta.test").same_content(&zone(&first, "beta.test")));
+
+        std::fs::write(&edited, "not a zone\n").unwrap();
+        assert!(source.poll().is_err());
+        std::fs::remove_file(&edited).unwrap();
+        let third = source
+            .poll()
+            .unwrap()
+            .expect("실패한 읽기가 다음 읽기를 막았습니다");
+        assert_eq!(third.len(), 1, "지운 파일의 영역이 남았습니다");
     }
 
     #[test]
     fn dir_source_rejects_unreadable_or_truncated_zone_sets() {
         let scratch = ScratchDir::new();
         let missing = scratch.join("missing-zones");
-        let missing_source = DirZoneSource::new(&missing);
-        assert!(missing_source.load().is_err());
-        assert!(missing_source.changed_since(SystemTime::now()));
+        assert!(DirZoneSource::new(&missing).poll().is_err());
 
         let dir = scratch.join("zone-limit");
         let _ = std::fs::create_dir_all(&dir);
@@ -374,20 +452,6 @@ mod tests {
         write_zone(&dir, "c", "gamma.test");
         let source = DirZoneSource::new(&dir);
         assert!(source.zone_files_with_limit(2).is_err());
-    }
-
-    #[test]
-    fn file_source_with_explicit_origin() {
-        let scratch = ScratchDir::new();
-        let dir = scratch.join("fz");
-        let _ = std::fs::create_dir_all(&dir);
-        let p = write_zone(&dir, "z", "explicit.test");
-        let src = FileZoneSource::new(vec![("explicit.test".to_string(), p)]);
-        let store = src.load().expect("로드");
-        assert_eq!(store.len(), 1);
-        assert!(store
-            .zones()
-            .any(|z| z.origin().to_ascii_lower() == "explicit.test"));
     }
 
     #[test]

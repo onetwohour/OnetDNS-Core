@@ -7,6 +7,10 @@
 //! created can be opened by another account in between, and that handle keeps reading whatever
 //! is written later.
 
+mod stamp;
+
+pub use stamp::FileStamp;
+
 use std::fs::File;
 use std::io::{self, Write};
 use std::path::Path;

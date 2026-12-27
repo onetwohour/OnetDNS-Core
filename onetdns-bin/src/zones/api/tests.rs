@@ -224,7 +224,8 @@ fn a_directory_zone_is_saved_to_the_file_it_was_read_from() {
     };
     assert_eq!(files(), ["named.zone"]);
     let read = onetdns_authority::DirZoneSource::new(dir.to_path_buf())
-        .load()
+        .poll()
+        .unwrap()
         .unwrap();
     let origin = Name::from_str("d.test").unwrap();
     let store = zones.store.load();
