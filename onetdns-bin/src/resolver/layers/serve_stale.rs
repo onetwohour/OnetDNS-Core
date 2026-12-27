@@ -86,7 +86,7 @@ pub struct ServeStaleLayer {
     max_ttl: u32,
     /// TTL put on stale answers.
     reply_ttl: u32,
-    /// A successful refresh restarts the stale window.
+    /// Serving a stale answer restarts its window.
     ttl_reset: bool,
     /// Past this, the stale answer goes out first; None waits to the end.
     client_timeout: Option<Duration>,
@@ -357,12 +357,13 @@ impl ServeStaleLayer {
         response
     }
 
-    fn extend_stale_if_configured(&self, key: &[u8]) {
+    /// A refresh may have replaced the answer meanwhile, and the new one lasts longer.
+    fn extend_stale_if_configured(&self, key: &[u8], now: Uptime) {
         if !self.ttl_reset {
             return;
         }
         if let Some(entry) = self.store.lock(key).get_mut(key) {
-            entry.stale_until = Uptime::now() + self.max_stale;
+            entry.stale_until = entry.stale_until.max(now + self.max_stale);
         }
     }
 
@@ -461,7 +462,7 @@ impl ServeStaleLayer {
         if entry.stale_until <= now {
             return None;
         }
-        self.extend_stale_if_configured(key.as_slice());
+        self.extend_stale_if_configured(key.as_slice(), now);
         Some(ResolveOutcome::Response(
             self.build_stale(request, entry, now),
         ))
@@ -500,18 +501,18 @@ impl Resolver for ServeStaleLayer {
         let now = Uptime::now();
         let cached = self.cached(key.as_slice());
 
-        if let Some(entry) = &cached {
-            if entry.fresh_until > now {
-                return ResolveOutcome::Response(self.build_fresh(request, entry));
-            }
-            if self.stale_first && entry.stale_until > now {
-                self.spawn_refresh(request, &key.into_owned());
-                return ResolveOutcome::Response(self.build_stale(request, entry, now));
-            }
+        if let Some(entry) = cached.as_ref().filter(|entry| entry.fresh_until > now) {
+            return ResolveOutcome::Response(self.build_fresh(request, entry));
         }
         // Past a fresh hit, the answer is stored or a refresh started, and either keeps the key.
         let key = key.into_owned();
 
+        if let Some(entry) = cached.as_ref().filter(|_| self.stale_first) {
+            if let Some(stale) = self.stale_now(request, &key, entry) {
+                self.spawn_refresh(request, &key);
+                return stale;
+            }
+        }
         if let (Some(entry), Some(timeout)) = (&cached, self.client_timeout) {
             if let Some(outcome) = self.resolve_with_timeout(request, &key, entry, timeout) {
                 return outcome;

@@ -1017,6 +1017,67 @@ impl Resolver for AnswersAfter {
 }
 
 #[test]
+fn each_stale_answer_served_restarts_its_window() {
+    for (client_timeout, stale_first) in [
+        (None, false),
+        (Some(Duration::from_secs(5)), false),
+        (None, true),
+    ] {
+        let layer = ServeStaleLayer::new(
+            Arc::new(AnswersAfter {
+                delay: Duration::ZERO,
+                address: None,
+            }),
+            Duration::from_secs(3600),
+            16,
+            0,
+            86_400,
+            30,
+            true,
+            client_timeout,
+            stale_first,
+        );
+        let request = query("asked.example", RecordType::A);
+        put_stale_for(&layer, &request, Duration::from_millis(300));
+
+        assert!(layer.resolve(&request).is_some());
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(
+            layer.resolve(&request).is_some(),
+            "client_timeout={client_timeout:?}, stale_first={stale_first}: \
+             만료된 답을 내주고도 허용 기간을 다시 시작하지 않았습니다"
+        );
+    }
+}
+
+#[test]
+fn a_restarted_window_does_not_cut_a_newer_answer_short() {
+    let layer = ServeStaleLayer::new(
+        Mock::new(200, ResponseCode::NoError.0),
+        Duration::from_secs(60),
+        16,
+        0,
+        86_400,
+        30,
+        true,
+        None,
+        false,
+    );
+    let request = query("renewed.example", RecordType::A);
+    let key = key(&request);
+    layer.resolve(&request).unwrap();
+
+    layer.extend_stale_if_configured(key.as_slice(), Uptime::now());
+    let entry = layer
+        .cached(key.as_slice())
+        .expect("새 답이 담겨 있어야 합니다");
+    assert!(
+        entry.stale_until > entry.fresh_until,
+        "새로 받은 답이 TTL 안에 지워집니다"
+    );
+}
+
+#[test]
 /// Judged before the wait, the stale answer would go out whole after its window closed; with its
 /// records picked after the wait, it would go out without its A.
 fn a_stale_answer_whose_window_closes_during_the_wait_is_not_served() {
