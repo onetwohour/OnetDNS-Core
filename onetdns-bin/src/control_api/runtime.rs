@@ -89,37 +89,6 @@ impl ControlDeps {
             .ok_or_else(|| format!("Job not found: {id}"))
     }
 
-    /// Starts a background job that refreshes the subscribed lists.
-    pub(super) fn job_refresh(&self) -> String {
-        let Some(id) = self.jobs.create("refresh-lists") else {
-            return "{\"error\":\"Too many jobs are running\",\"busy\":true}".to_string();
-        };
-        let task_jobs = self.jobs.clone();
-        let filters = self.filters.clone();
-        let stop = self.filters.refresh_stop();
-        match std::thread::Builder::new()
-            .name(format!("refresh-lists-{id}"))
-            .spawn(move || match filters.refresh_url_lists(&stop) {
-                Ok((block, allow)) => {
-                    task_jobs.finish(id, true, format!("block={block} allow={allow}"))
-                }
-                Err(error) => task_jobs.finish(id, false, error),
-            }) {
-            Ok(thread) => {
-                track_service_thread(&self.service_threads, thread);
-                format!("{{\"id\":{id},\"status\":\"running\"}}")
-            }
-            Err(error) => {
-                let message = format!("Could not start the job thread: {error}");
-                self.jobs.finish(id, false, message.clone());
-                format!(
-                    "{{\"id\":{id},\"status\":\"failed\",\"error\":{}}}",
-                    onetdns_core::json::escape(&message)
-                )
-            }
-        }
-    }
-
     pub(super) fn plugins_metrics(&self) -> String {
         let items: Vec<String> = self
             .policy_engine

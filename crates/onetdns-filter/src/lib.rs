@@ -27,6 +27,6 @@ pub use engine::{
 };
 pub use loader::{
     build_from_named, build_from_str, load_lists, load_lists_with, load_parts,
-    load_parts_with_store, load_parts_with_subscriptions, parse_rpz_text, validate_rule,
-    ParsedList, ParsedListStore, SubscriptionRules, SubscriptionSource,
+    load_parts_with_store, load_parts_with_subscriptions, parse_rpz_text, read_list, validate_rule,
+    ParsedList, ParsedListStore, SubscriptionSource, MAX_LIST_BYTES,
 };

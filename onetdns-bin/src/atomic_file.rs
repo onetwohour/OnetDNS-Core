@@ -184,18 +184,6 @@ pub(crate) fn change_together<C, T>(
     Ok(done)
 }
 
-/// Appends a failed rollback to a response message.
-pub(crate) fn with_rollback_result(
-    primary: String,
-    operation: &str,
-    result: Result<(), String>,
-) -> String {
-    match result {
-        Ok(()) => primary,
-        Err(rollback_error) => format!("{primary}; reverting to the previous configuration also failed: {operation}: {rollback_error}"),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

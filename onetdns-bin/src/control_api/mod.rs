@@ -36,7 +36,6 @@ use crate::config::{apply_config_edit_smart, ConfigApplyResult, HotConfigApply};
 use crate::filters::runtime::FilterState;
 use crate::generation::ConfigTextSlot;
 use crate::native::config::qtype_numbers;
-use crate::threads::track_service_thread;
 use crate::transport::TlsSlots;
 use crate::zones::ZoneState;
 use crate::{
@@ -136,18 +135,6 @@ impl ControlDeps {
             hot_apply,
             edit,
         )
-    }
-
-    /// Puts changed filter inputs into effect. `Background` returns the current counts at once.
-    fn apply_filter(&self, filter_apply: FilterApply) -> Result<(usize, usize), String> {
-        match filter_apply {
-            FilterApply::Wait => self.filters.rebuild(),
-            FilterApply::Background => {
-                self.filters.deferred_rebuild.request();
-                let engine = self.filters.filter.load();
-                Ok((engine.block_count(), engine.allow_count()))
-            }
-        }
     }
 
     fn filter_apply_status(&self) -> String {

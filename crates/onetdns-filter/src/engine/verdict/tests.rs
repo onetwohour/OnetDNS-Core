@@ -357,13 +357,15 @@ const LIST: &str = "https://lists.example/malware.txt";
 
 /// Parts with `lines` as one subscribed list, and `user` rules entered by hand.
 fn from_list(lines: &[&str], user: &[&str]) -> EngineParts {
-    let lines: Vec<String> = lines.iter().map(|line| line.to_string()).collect();
+    let dir = onetdns_core::test_scratch::ScratchDir::new();
+    let path = dir.join("malware.list");
+    std::fs::write(&path, lines.join("\n")).unwrap();
     crate::loader::load_parts_with_subscriptions(
         &[] as &[std::path::PathBuf],
         &[] as &[std::path::PathBuf],
         &[crate::loader::SubscriptionSource {
             name: LIST,
-            rules: crate::loader::SubscriptionRules::Lines(&lines),
+            path: &path,
         }],
         user,
         &[],

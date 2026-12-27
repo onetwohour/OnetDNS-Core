@@ -2,59 +2,52 @@
 //! parsed-list store is keyed by.
 
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Read, Seek};
 use std::path::Path;
 
 use super::rule::is_rule_line;
 
-const MAX_LOCAL_LIST_FILE: u64 = 128 * 1024 * 1024;
-const MAX_LOCAL_LIST_LINE: u64 = 1024 * 1024;
+/// The largest list file that is read.
+pub const MAX_LIST_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_LINE_BYTES: u64 = 1024 * 1024;
 
-fn list_too_large() -> std::io::Error {
-    std::io::Error::new(
-        std::io::ErrorKind::InvalidData,
-        "Filter list exceeds the 128 MiB size limit",
-    )
-}
-
-fn read_list_line(reader: &mut impl BufRead, line: &mut String) -> std::io::Result<usize> {
-    let mut bounded = reader.take(MAX_LOCAL_LIST_LINE + 1);
-    let read = bounded.read_line(line)?;
-    if read as u64 > MAX_LOCAL_LIST_LINE {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "Filter rule line exceeds the 1 MiB size limit",
-        ));
+/// Calls `on_line` with each line of a list, line ending included. Fails partway on a list over
+/// [`MAX_LIST_BYTES`], a line over 1 MiB, or text that is not UTF-8.
+pub fn read_list(list: impl BufRead, mut on_line: impl FnMut(&str)) -> std::io::Result<()> {
+    let refuse = |why: &str| Err(std::io::Error::new(std::io::ErrorKind::InvalidData, why));
+    let mut list = list.take(MAX_LIST_BYTES + 1);
+    let mut line = String::new();
+    let mut total = 0;
+    loop {
+        line.clear();
+        let read = (&mut list).take(MAX_LINE_BYTES + 1).read_line(&mut line)? as u64;
+        if read == 0 {
+            return Ok(());
+        }
+        if read > MAX_LINE_BYTES {
+            return refuse("Filter rule line exceeds the 1 MiB size limit");
+        }
+        total += read;
+        if total > MAX_LIST_BYTES {
+            return refuse("Filter list exceeds the 128 MiB size limit");
+        }
+        on_line(&line);
     }
-    Ok(read)
 }
 
-/// With `digest`, also feeds it every line on the way.
+/// Reads the whole file once before any rule of it is applied, so a file that fails partway
+/// applies none. With `digest`, also feeds it every line on the way.
 pub(super) fn open_validated_list_file(
     path: &Path,
     mut digest: Option<&mut RulesDigest>,
 ) -> std::io::Result<File> {
     let mut file = File::open(path)?;
-    {
-        let mut reader = BufReader::new((&mut file).take(MAX_LOCAL_LIST_FILE + 1));
-        let mut line = String::new();
-        let mut total = 0u64;
-        loop {
-            line.clear();
-            let read = read_list_line(&mut reader, &mut line)?;
-            if read == 0 {
-                break;
-            }
-            total = total.saturating_add(read as u64);
-            if total > MAX_LOCAL_LIST_FILE {
-                return Err(list_too_large());
-            }
-            if let Some(digest) = digest.as_deref_mut() {
-                digest.line(&line);
-            }
+    read_list(BufReader::new(&file), |line| {
+        if let Some(digest) = digest.as_deref_mut() {
+            digest.line(line);
         }
-    }
-    file.seek(SeekFrom::Start(0))?;
+    })?;
+    file.rewind()?;
     Ok(file)
 }
 
@@ -84,34 +77,10 @@ impl RulesDigest {
     }
 }
 
-/// A failure partway makes the whole file an error; the caller applies none of its rules.
-pub(super) fn parse_validated_list_file(
-    file: File,
-    mut on_line: impl FnMut(&str),
-) -> std::io::Result<()> {
-    let mut reader = BufReader::new(file.take(MAX_LOCAL_LIST_FILE + 1));
-    let mut line = String::new();
-    let mut total = 0u64;
-    loop {
-        line.clear();
-        let read = read_list_line(&mut reader, &mut line)?;
-        if read == 0 {
-            return Ok(());
-        }
-        total = total.saturating_add(read as u64);
-        if total > MAX_LOCAL_LIST_FILE {
-            return Err(list_too_large());
-        }
-        on_line(&line);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::loader::{
-        load_parts, load_parts_with_subscriptions, SubscriptionRules, SubscriptionSource,
-    };
+    use crate::loader::{load_parts, load_parts_with_subscriptions, SubscriptionSource};
     use onetdns_core::test_scratch::ScratchDir;
 
     #[test]
@@ -135,7 +104,7 @@ mod tests {
         let dir = ScratchDir::new();
         let path = dir.join("filter-oversized-line.list");
         let mut contents = b"||partial.example^\n".to_vec();
-        contents.resize(contents.len() + MAX_LOCAL_LIST_LINE as usize + 1, b'a');
+        contents.resize(contents.len() + MAX_LINE_BYTES as usize + 1, b'a');
         std::fs::write(&path, contents).unwrap();
         let result = load_parts(
             std::slice::from_ref(&path),
@@ -161,7 +130,7 @@ mod tests {
             empty,
             &[SubscriptionSource {
                 name: "https://lists.example/missing.txt",
-                rules: SubscriptionRules::File(&missing),
+                path: &missing,
             }],
             &[],
             &[]

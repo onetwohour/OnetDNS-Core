@@ -403,7 +403,7 @@ Request body (`text/plain`): string.
 
 | Status | Response |
 |---|---|
-| 200 | `{accepted,mode,restart_required,changed}` |
+| 200 | `{accepted,mode,restart_required,reloading,changed}` |
 | 400 | {error}: config file is missing or invalid |
 
 #### `POST /v1/config/set`
@@ -454,7 +454,7 @@ Block and allow rules, blocklist subscriptions, blocked services, safe search, r
 | GET | `/v1/filter/sources` | read-only | Rule count and cumulative hits per block or allow list |
 | GET | `/v1/filter/subscriptions` | read-only | Subscriptions with title, enabled state, and rule count. Built-in lists enabled by safe browsing and parental control are included with a preset value; they are turned on and off only by those settings and cannot be deleted or disabled here |
 | POST | `/v1/filter/subscriptions` | admin | Add a blocklist subscription (admin only). The list is downloaded first and is not saved if the download fails. With background, the download and save run as a job; follow it at /v1/jobs/{id} |
-| PATCH | `/v1/filter/subscriptions` | admin | Enable or disable a blocklist subscription (admin only) |
+| PATCH | `/v1/filter/subscriptions` | admin | Enable or disable a blocklist subscription (admin only). Enabling a list that was never downloaded downloads it first; with `Prefer: respond-async`, a job does that |
 | DELETE | `/v1/filter/subscriptions` | admin | Delete a blocklist subscription (admin only) |
 | POST | `/v1/filter/subscriptions/refresh` | admin | Refresh the given blocklist subscription (admin only). With `Prefer: respond-async`, the download runs as a job |
 | GET | `/v1/filter/apply` | read-only | Whether changes saved with Prefer: respond-async have reached the running filter |
@@ -538,7 +538,7 @@ Request body (`application/json`):
 
 | Status | Response |
 |---|---|
-| 200 | `{added,domain}` |
+| 200 | `{added,domain,mode,restart_required,reloading,changed}` |
 | 400 | `{error}` |
 
 #### `DELETE /v1/rewrites`
@@ -551,14 +551,14 @@ Request body (`application/json`):
 
 | Status | Response |
 |---|---|
-| 200 | `{removed,domain}` |
+| 200 | `{removed,domain,mode,restart_required,reloading,changed}` |
 | 404 | `{error}` |
 
 #### `GET /v1/services`
 
 | Status | Response |
 |---|---|
-| 200 | `{count,services:[{id,name,blocked}]}` |
+| 200 | `{count,services:[{id,name,group,rule_count,blocked}]}` |
 
 #### `POST /v1/services`
 
@@ -601,13 +601,13 @@ Request body (`application/json`):
 
 | Status | Response |
 |---|---|
-| 200 | `{hits_enabled,sources:[{source,rules,hits}]}` |
+| 200 | {hits_enabled,sources:[{source,kind,rules,hits}]}. kind is url, file, or inline for the rules of no list |
 
 #### `GET /v1/filter/subscriptions`
 
 | Status | Response |
 |---|---|
-| 200 | {lists:[{url,title,enabled,rules,updated_unix,preset?}],count,block_domains}. preset is safe_browsing or parental_control |
+| 200 | {lists:[{url,title,enabled,rules,updated_unix,preset?,error?}],count,block_domains}. preset is safe_browsing or parental_control, and error says why the last download failed. A list without a usable copy has 0 rules |
 
 #### `POST /v1/filter/subscriptions`
 
@@ -622,9 +622,9 @@ Request body (`application/json`):
 
 | Status | Response |
 |---|---|
-| 200 | {added}, or {id,status} with background |
+| 200 | {added,mode,restart_required,reloading,changed}, or {id,status} with background |
 | 400 | `{error}` |
-| 409 | {error}: this node is not the cluster leader |
+| 409 | {error}: the list is being downloaded already, or this node is not the cluster leader |
 | 503 | `{error}` |
 
 #### `PATCH /v1/filter/subscriptions`
@@ -638,7 +638,7 @@ Request body (`application/json`):
 
 | Status | Response |
 |---|---|
-| 200 | `{updated}` |
+| 200 | {updated,enabled,mode,restart_required,reloading,changed,job?}. job is the id of the download |
 | 400 | `{error}` |
 
 #### `DELETE /v1/filter/subscriptions`
@@ -651,7 +651,7 @@ Request body (`application/json`):
 
 | Status | Response |
 |---|---|
-| 200 | `{removed,subscriptions,block}` |
+| 200 | `{removed,mode,restart_required,reloading,changed}` |
 | 404 | `{error}` |
 
 #### `POST /v1/filter/subscriptions/refresh`
@@ -666,6 +666,8 @@ Request body (`application/json`):
 |---|---|
 | 200 | {refreshed:true}, or {id,status} with Prefer: respond-async |
 | 400 | `{error}` |
+| 409 | {error}: the list is being downloaded already |
+| 503 | {error}: too many jobs are running |
 
 #### `GET /v1/filter/apply`
 
@@ -690,7 +692,8 @@ Request body (`application/json`):
 
 | Status | Response |
 |---|---|
-| 200 | `{updated:true}` |
+| 200 | `{updated,mode,restart_required,reloading,changed}` |
+| 400 | `{error}` |
 
 #### `DELETE /v1/filter/rules`
 
@@ -703,7 +706,8 @@ Request body (`application/json`):
 
 | Status | Response |
 |---|---|
-| 200 | `{updated:true}` |
+| 200 | `{updated,mode,restart_required,reloading,changed}` |
+| 400 | `{error}` |
 
 ### Clients
 
@@ -1228,6 +1232,8 @@ Background jobs. Requests that take long return a job ID to poll here.
 | Status | Response |
 |---|---|
 | 200 | `{id,status}` |
+| 409 | {error}: every list is being downloaded already |
+| 503 | {error}: too many jobs are running |
 
 #### `GET /v1/jobs/{id}`
 

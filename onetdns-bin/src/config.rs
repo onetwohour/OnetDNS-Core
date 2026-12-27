@@ -22,7 +22,6 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
 use onetdns_config::{BackendKind, Config};
-use onetdns_core::SnapshotCell;
 
 use crate::atomic_file::atomic_write;
 use crate::generation::ConfigTextSlot;
@@ -255,7 +254,9 @@ pub(crate) enum EditOrigin {
     Cluster,
 }
 
-/// Swaps in or restarts, depending only on what changed.
+/// Saves what `edit` returns and puts the saved file into effect, hot or through a new generation
+/// as the keys require. The file can hold changes that are not running yet, made outside the API:
+/// they take effect with the edit, also when the edit itself changes nothing.
 pub(crate) fn apply_config_edit_smart(
     path: &Option<std::path::PathBuf>,
     prev: &ConfigTextSlot,
@@ -308,20 +309,23 @@ pub(crate) fn apply_config_edit_smart_locked(
         Err(e) => return Err(format!("The changed configuration is invalid: {e}")),
     };
     let changed = changed_config_keys(&current, &new_text)?;
-    if changed.is_empty() {
-        return Ok(ConfigApplyResult {
-            mode: ConfigApplyMode::NoChange,
-            changed,
-        });
+    let edited = !changed.is_empty();
+    if edited {
+        if let (EditOrigin::Request, Ok(cfg)) = (origin, &new_cfg) {
+            // Same check as the validate API; letting it through would save a config the server
+            // cannot start with after the next restart.
+            runtime_preflight(cfg)
+                .map_err(|e| format!("The changed configuration is invalid: {e}"))?;
+        }
+        write_config_text(p, &new_text, &current)?;
     }
-    if let (EditOrigin::Request, Ok(cfg)) = (origin, &new_cfg) {
-        // Same check as the validate API; letting it through would save a config the server
-        // cannot start with after the next restart.
-        runtime_preflight(cfg).map_err(|e| format!("The changed configuration is invalid: {e}"))?;
-    }
-
-    write_config_text(p, &new_text, &current)?;
     let (mode, effective_changed) = match new_cfg.and_then(|cfg| hot_apply(&cfg, &changed)) {
+        Ok((true, effective_changed)) if !edited && effective_changed.is_empty() => {
+            return Ok(ConfigApplyResult {
+                mode: ConfigApplyMode::NoChange,
+                changed: effective_changed,
+            });
+        }
         Ok((true, effective_changed)) => (ConfigApplyMode::HotReload, effective_changed),
         Ok((false, effective_changed)) => {
             crate::threads::raise(reload);
@@ -330,6 +334,7 @@ pub(crate) fn apply_config_edit_smart_locked(
         Err(error) if origin == EditOrigin::Cluster => {
             (ConfigApplyMode::NotRunning(error), changed)
         }
+        Err(error) if !edited => return Err(error),
         Err(error) => {
             let restore = atomic_write(p, current.as_bytes())
                 .map_err(|e| format!("{error}; restoring the configuration file also failed: {e}"));
@@ -339,7 +344,13 @@ pub(crate) fn apply_config_edit_smart_locked(
             };
         }
     };
-    *prev.lock_recover() = Some(current);
+    // A rollback undoes the last change of the file, or of what runs when the file stayed.
+    let undo = if edited {
+        Some(current)
+    } else {
+        applied.lock_recover().clone()
+    };
+    *prev.lock_recover() = undo;
     if mode == ConfigApplyMode::HotReload {
         *applied.lock_recover() = Some(new_text);
     }
@@ -403,18 +414,6 @@ pub(crate) fn runtime_config_update_lock() -> &'static Mutex<()> {
     LOCK.get_or_init(|| Mutex::new(()))
 }
 
-/// Reads and changes under the lock, so a concurrent change is not lost.
-pub(crate) fn update_runtime_config(
-    runtime: &Arc<SnapshotCell<Config>>,
-    update: impl FnOnce(&mut Config),
-) {
-    use onetdns_core::MutexExt;
-    let _guard = runtime_config_update_lock().lock_recover();
-    let mut config = (*runtime.load()).clone();
-    update(&mut config);
-    runtime.store(Arc::new(config));
-}
-
 /// Aligns default-filled values before comparing; otherwise unchanged values would look changed.
 pub(crate) fn normalize_config_for_comparison(runtime: &Config, desired: &Config) -> Config {
     let mut normalized = desired.clone();
@@ -442,7 +441,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use onetdns_config::{Config, Kind, UpstreamStrategy};
-    use onetdns_core::{MutexExt, SnapshotCell};
+    use onetdns_core::MutexExt;
 
     use crate::config::keys::ApplyGroup;
     use crate::generation::ConfigTextSlot;
@@ -496,15 +495,51 @@ mod tests {
     }
 
     #[test]
-    fn runtime_config_updates_preserve_other_recent_changes() {
-        let runtime = Arc::new(SnapshotCell::from_pointee(Config::default()));
-        update_runtime_config(&runtime, |config| config.safe_search = true);
-        update_runtime_config(&runtime, |config| {
-            config.blocked_services = vec!["youtube".to_string()];
-        });
-        let current = runtime.load();
-        assert!(current.safe_search);
-        assert_eq!(current.blocked_services, vec!["youtube".to_string()]);
+    /// The file was edited by hand back to an older value: an edit that leaves it there must still
+    /// make that value run, and a rollback then returns to what ran before.
+    fn an_edit_the_file_already_holds_takes_effect() {
+        let dir = ScratchDir::new();
+        let path = dir.join("already-there.toml");
+        const FILE: &str = "cache_size = 4096\n";
+        const RUNNING: &str = "cache_size = 8192\n";
+        std::fs::write(&path, FILE).unwrap();
+        let running = Arc::new(Mutex::new(Config::from_toml_str(RUNNING).unwrap()));
+        let hot_apply: HotConfigApply = {
+            let running = running.clone();
+            Arc::new(move |next, _| {
+                let mut running = running.lock_recover();
+                let changed = config_changed_keys(&running, next);
+                *running = next.clone();
+                Ok((true, changed))
+            })
+        };
+        let prev: ConfigTextSlot = Arc::new(Mutex::new(Some(FILE.into())));
+        let applied: ConfigTextSlot = Arc::new(Mutex::new(Some(RUNNING.into())));
+        let apply = |text: &str| {
+            let result = apply_config_edit_smart(
+                &Some(path.clone()),
+                &prev,
+                &applied,
+                &Arc::default(),
+                &hot_apply,
+                |_| Ok(text.to_string()),
+            )
+            .unwrap();
+            (result.mode, running.lock_recover().cache_size)
+        };
+
+        assert_eq!(apply(FILE), (ConfigApplyMode::HotReload, 4096));
+        assert_eq!(applied.lock_recover().as_deref(), Some(FILE));
+        assert_eq!(prev.lock_recover().as_deref(), Some(RUNNING));
+
+        assert_eq!(apply(FILE), (ConfigApplyMode::NoChange, 4096));
+        assert_eq!(
+            prev.lock_recover().as_deref(),
+            Some(RUNNING),
+            "바꾼 것이 없는데 되돌릴 설정을 덮었습니다"
+        );
+        assert_eq!(apply(RUNNING), (ConfigApplyMode::HotReload, 8192));
+        assert_eq!(prev.lock_recover().as_deref(), Some(FILE));
     }
 
     #[test]

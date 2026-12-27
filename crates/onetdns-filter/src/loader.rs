@@ -13,6 +13,7 @@ mod rule;
 #[cfg(test)]
 mod testing;
 
+pub use file::{read_list, MAX_LIST_BYTES};
 pub(crate) use list::ListSet;
 pub use list::ParsedList;
 pub(crate) use place::{Kind, Slot};
@@ -37,17 +38,12 @@ pub fn load_parts(
     load_parts_with_subscriptions(blocklists, allowlists, &[], extra_block, extra_allow)
 }
 
-pub enum SubscriptionRules<'a> {
-    File(&'a Path),
-    /// In memory, when no cache directory is used.
-    Lines(&'a [String]),
-}
-
-/// One subscribed blocklist. Its name is registered as the source of its rules, which is how the
-/// query log shows which list blocked a name; the rule text itself is not kept.
+/// One subscribed blocklist, read from its copy on disk. Its name is registered as the source of
+/// its rules, which is how the query log shows which list blocked a name; the rule text itself is
+/// not kept.
 pub struct SubscriptionSource<'a> {
     pub name: &'a str,
-    pub rules: SubscriptionRules<'a>,
+    pub path: &'a Path,
 }
 
 pub fn load_parts_with_subscriptions(
@@ -89,21 +85,19 @@ pub fn load_parts_with_store(
     for path in blocklists {
         checkpoint(stop)?;
         let path = path.as_ref();
-        let rules = SubscriptionRules::File(path);
-        let list = load_list(&rules, false, "blocklist", &mut store)?;
+        let list = load_list(path, false, "blocklist", &mut store)?;
         lists.push((path.display().to_string(), false, list));
     }
     for path in allowlists {
         checkpoint(stop)?;
         let path = path.as_ref();
-        let rules = SubscriptionRules::File(path);
-        let list = load_list(&rules, true, "allowlist", &mut store)?;
+        let list = load_list(path, true, "allowlist", &mut store)?;
         lists.push((path.display().to_string(), true, list));
     }
     for subscription in subscriptions {
         checkpoint(stop)?;
         let list = load_list(
-            &subscription.rules,
+            subscription.path,
             false,
             "subscription blocklist cache",
             &mut store,
@@ -226,33 +220,40 @@ mod tests {
         }
 
         let stats = eng.source_stats();
-        let a = stats.iter().find(|s| s.source == "listA").unwrap();
+        let stat = |name| {
+            stats
+                .iter()
+                .find(|stat| stat.source.as_deref() == Some(name))
+                .unwrap()
+        };
+        let a = stat("listA");
         assert_eq!(a.rules, 1);
         assert_eq!(a.hits, 2);
-        let b = stats.iter().find(|s| s.source == "listB").unwrap();
+        let b = stat("listB");
         assert_eq!(b.rules, 2);
         assert_eq!(b.hits, 0);
     }
 
     #[test]
-    /// Whether read from a cache file or from lines in memory; extra rules outside any list have no
-    /// source. Otherwise the query log would name the wrong list.
+    /// Extra rules outside any list have no source. Otherwise the query log would name the wrong
+    /// list.
     fn subscription_rules_keep_their_list_as_source() {
         let dir = ScratchDir::new();
-        let path = dir.join("filter-extra.list");
-        std::fs::write(&path, "# cache header\n||disk.example^\n").unwrap();
-        let lines = vec!["||memory.example^".to_string()];
+        let first = dir.join("first.list");
+        std::fs::write(&first, "# cache header\n||first.example^\n").unwrap();
+        let second = dir.join("second.list");
+        std::fs::write(&second, "||second.example^\n").unwrap();
         let parts = load_parts_with_subscriptions(
             &[] as &[std::path::PathBuf],
             &[] as &[std::path::PathBuf],
             &[
                 SubscriptionSource {
-                    name: "https://lists.example/disk.txt",
-                    rules: SubscriptionRules::File(&path),
+                    name: "https://lists.example/first.txt",
+                    path: &first,
                 },
                 SubscriptionSource {
-                    name: "https://lists.example/memory.txt",
-                    rules: SubscriptionRules::Lines(&lines),
+                    name: "https://lists.example/second.txt",
+                    path: &second,
                 },
             ],
             &["||inline.example^"],
@@ -268,12 +269,12 @@ mod tests {
                 .cloned()
         };
         assert_eq!(
-            source_name("deep.disk.example").as_deref(),
-            Some("https://lists.example/disk.txt")
+            source_name("deep.first.example").as_deref(),
+            Some("https://lists.example/first.txt")
         );
         assert_eq!(
-            source_name("memory.example").as_deref(),
-            Some("https://lists.example/memory.txt")
+            source_name("second.example").as_deref(),
+            Some("https://lists.example/second.txt")
         );
         assert_eq!(source_name("inline.example"), None);
     }

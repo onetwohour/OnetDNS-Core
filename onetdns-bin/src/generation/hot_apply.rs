@@ -17,10 +17,7 @@ use crate::config::{
 use crate::config::{ChainRebuild, RestartHook, RestartHooks};
 use crate::edge::reconcile_edge_services;
 use crate::filters::runtime::FilterState;
-use crate::filters::{
-    build_filter_engine_for_config, preset_list_urls, release_subscription_lines,
-    validate_filter_config, FilterBuildInputs,
-};
+use crate::filters::{build_filter, validate_filter_config, BuiltFilter};
 use crate::native::config::{
     build_authority_settings, build_native_features, build_policy_engine, build_views,
     evaluate_lane_gates, runtime_access_control, runtime_rate_limiters, telemetry_consumed,
@@ -164,7 +161,7 @@ struct Prepared {
     rebind: Option<RestartHook>,
     chain: Option<ChainRebuild>,
     tls: Option<(PreparedTls, Arc<TlsSlots>)>,
-    filter: Option<onetdns_filter::BlockEngine>,
+    filter: Option<BuiltFilter>,
     forward: Option<(
         Arc<onetdns_forward::Forwarder>,
         onetdns_forward::ForwardStats,
@@ -376,6 +373,9 @@ impl HotApplyDeps {
         let next = &normalize_config_for_comparison(&previous_cfg, next);
 
         let changed = config_changed_keys(&previous_cfg, next);
+        if changed.is_empty() {
+            return Ok((true, changed));
+        }
         if !service_restart_keys(&previous_cfg, next, &changed).is_empty() {
             return Ok((false, changed));
         }
@@ -519,7 +519,7 @@ impl HotApplyDeps {
         next: &Config,
         groups: &[ApplyGroup],
         defer: bool,
-    ) -> Result<Option<onetdns_filter::BlockEngine>, String> {
+    ) -> Result<Option<BuiltFilter>, String> {
         if defer {
             validate_filter_config(next)?;
             return Ok(None);
@@ -527,29 +527,7 @@ impl HotApplyDeps {
         if !groups.contains(&ApplyGroup::Filter) {
             return Ok(None);
         }
-        let FilterState {
-            sub_meta,
-            rpz_texts,
-            compiled_filter_cache,
-            subscription_cache_dir,
-            ..
-        } = &self.filters;
-        let subscriptions = sub_meta.lock_recover().clone();
-        let rpz_texts = rpz_texts.lock_recover().clone();
-        Ok(Some(build_filter_engine_for_config(
-            next,
-            &FilterBuildInputs {
-                blocked_services: &next.blocked_services,
-                subscriptions: &subscriptions,
-                overlay_block: &next.block_rules,
-                overlay_allow: &next.allow_rules,
-                refused_domains: &next.refused_domains,
-                rpz_texts: &rpz_texts,
-                compiled_filter_cache: compiled_filter_cache.as_deref(),
-                subscription_cache_dir: subscription_cache_dir.as_deref(),
-                stop: &|| false,
-            },
-        )?))
+        build_filter(next, &self.filters.sources, &|| false).map(Some)
     }
 
     /// A new forward backend when forwarding starts or its settings change; it keeps counting from
@@ -938,65 +916,16 @@ impl HotApplyDeps {
         &self,
         next: &Config,
         groups: &[ApplyGroup],
-        engine: Option<onetdns_filter::BlockEngine>,
+        built: Option<BuiltFilter>,
     ) -> bool {
-        let FilterState {
-            filter,
-            overlay,
-            service_set,
-            refused_domains,
-            safe_search,
-            sub_meta,
-            subscription_cache_dir,
-            sub_urls,
-            sub_titles,
-            sub_disabled,
-            preset_urls,
-            rpz_urls,
-            list_refresh_secs,
-            list_generation,
-            ..
-        } = &self.filters;
-        if groups.contains(&ApplyGroup::Subscriptions) {
-            *sub_urls.lock_recover() = next.blocklist_urls.clone();
-            let mut titles = next.blocklist_titles.clone();
-            titles.resize(next.blocklist_urls.len(), String::new());
-            *sub_titles.lock_recover() = titles;
-            *sub_disabled.lock_recover() = next.disabled_blocklist_urls.clone();
-            *preset_urls.lock_recover() = preset_list_urls(next);
-            *rpz_urls.lock_recover() = next.rpz_urls.clone();
-            list_refresh_secs.store(next.list_refresh_secs, Ordering::Release);
-            // A new generation makes the refresh threads fetch on their next tick.
-            list_generation.fetch_add(1, Ordering::AcqRel);
-            onetdns_core::info!(
-                event = "filter.subscriptions_reloaded",
-                lists = next.blocklist_urls.len(),
-                rpz = next.rpz_urls.len(),
-                "Changed blocklist subscriptions without interrupting DNS"
-            );
-        }
-        let filter_changed = groups.contains(&ApplyGroup::Filter);
-        if filter_changed {
-            *overlay.lock_recover() = (next.block_rules.clone(), next.allow_rules.clone());
-            *service_set.lock_recover() = next.blocked_services.clone();
-            *refused_domains.lock_recover() = next.refused_domains.clone();
-        }
-        let deferred = filter_changed && engine.is_none();
-        if let Some(engine) = engine {
-            let counts = (engine.block_count(), engine.allow_count());
-            filter.store(Arc::new(engine));
-            if let Some(dir) = subscription_cache_dir.as_deref() {
-                release_subscription_lines(sub_meta, dir);
-            }
-            onetdns_core::info!(
-                event = "filter.rebuilt",
-                block = counts.0,
-                allow = counts.1,
-                "Replaced filter rules with the new configuration"
-            );
-        }
         if groups.contains(&ApplyGroup::SafeSearch) {
-            safe_search.store(next.safe_search, Ordering::Release);
+            self.filters
+                .safe_search
+                .store(next.safe_search, Ordering::Release);
+        }
+        let deferred = groups.contains(&ApplyGroup::Filter) && built.is_none();
+        if let Some(built) = built {
+            self.filters.install(built);
         }
         deferred
     }

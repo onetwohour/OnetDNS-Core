@@ -8,8 +8,6 @@ use onetdns_core::fs::read_text_limited;
 use onetdns_core::RewriteTarget;
 use onetdns_filter::{EngineParts, LocalZoneAction, StaticZone};
 
-use super::download::BLOCKLIST_MAX_RESPONSE;
-
 pub(super) fn merge_config_filters(
     parts: &mut EngineParts,
     rewrites: &[Rewrite],
@@ -31,7 +29,7 @@ pub(super) fn merge_config_filters(
         apply_local_zone(parts, lz).map_err(|error| format!("local_zones[{index}]: {error}"))?;
     }
     for f in rpz_files {
-        let text = read_text_limited(f, BLOCKLIST_MAX_RESPONSE)
+        let text = read_text_limited(f, onetdns_filter::MAX_LIST_BYTES)
             .map_err(|error| format!("Could not read the RPZ file ({}): {error}", f.display()))?;
         onetdns_filter::parse_rpz_text(&text, parts);
     }
@@ -47,6 +45,15 @@ fn parse_rewrite_answer(answer: &str) -> Option<RewriteTarget> {
             .ok()
             .map(RewriteTarget::cname)
     }
+}
+
+/// Whether two `rewrites` domains are one rule, of which only the last applies.
+pub(crate) fn same_rewrite(a: &str, b: &str) -> bool {
+    let key = |domain: &str| {
+        let below = domain.trim().starts_with("*.");
+        (below, onetdns_filter::normalize_str(domain))
+    };
+    key(a) == key(b)
 }
 
 fn add_rewrite(parts: &mut EngineParts, domain: &str, target: RewriteTarget) -> Result<(), String> {

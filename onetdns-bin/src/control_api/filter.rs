@@ -1,234 +1,95 @@
 //! Management API: filter rules, blocked services, safe search, rewrites, backup.
 
 use super::*;
-use crate::atomic_file::{atomic_write, with_rollback_result};
 use crate::cli::ctl::counts;
-use crate::config::edit::{
-    persist_config_string_array, rewrite_config_kv, rewrite_config_string_array, rewrites_to_toml,
-};
-use crate::config::{config_write_lock, update_runtime_config, write_config_text};
-use crate::filters::mutate_user_rule;
+use crate::config::edit::{edit_config_keys, set_rewrite, toml_string_array};
 use onetdns_control::{FilterApply, ListCounts};
+use onetdns_core::json::{escape, Json};
 
 impl ControlDeps {
+    /// Edits the filter settings the config file holds and puts the file into effect. `Background`
+    /// leaves the filter build to the rebuild worker.
+    pub(super) fn edit_filter(
+        &self,
+        apply: FilterApply,
+        edit: impl FnOnce(&mut Config) -> Result<(), String>,
+    ) -> Result<ConfigApplyResult, String> {
+        self.edit_config_with(apply, |text| edit_filter_settings(text, edit))
+    }
+
     pub(super) fn rebuild_filter(&self) -> Result<ListCounts, String> {
         self.filters.rebuild().map(counts)
     }
 
     pub(super) fn block_add(&self, rule: &str) -> Result<ListCounts, String> {
-        let result = mutate_user_rule(
-            &self.filters.overlay,
-            self.config_path.as_deref(),
-            &|| self.filters.rebuild(),
-            rule,
-            false,
-            true,
-        )?;
-        let rules = self.filters.overlay.lock_recover().clone();
-        update_runtime_config(&self.runtime_cfg, |config| {
-            config.block_rules = rules.0;
-            config.allow_rules = rules.1;
-        });
-        Ok(counts(result))
+        self.edit_filter(FilterApply::Wait, |cfg| {
+            set_user_rule(cfg, rule, false, true)
+        })?;
+        Ok(counts(self.filters.counts()))
     }
 
     pub(super) fn allow_add(&self, rule: &str) -> Result<ListCounts, String> {
-        let result = mutate_user_rule(
-            &self.filters.overlay,
-            self.config_path.as_deref(),
-            &|| self.filters.rebuild(),
-            rule,
-            true,
-            true,
-        )?;
-        let rules = self.filters.overlay.lock_recover().clone();
-        update_runtime_config(&self.runtime_cfg, |config| {
-            config.block_rules = rules.0;
-            config.allow_rules = rules.1;
-        });
-        Ok(counts(result))
+        self.edit_filter(FilterApply::Wait, |cfg| {
+            set_user_rule(cfg, rule, true, true)
+        })?;
+        Ok(counts(self.filters.counts()))
     }
 
-    /// Rolls back the file and the list when the filter cannot be rebuilt.
     pub(super) fn service_set(
         &self,
-        svc: &str,
-        enable: bool,
+        service: &str,
+        block: bool,
         apply: FilterApply,
     ) -> Result<ListCounts, String> {
-        let service_set = &self.filters.service_set;
-        if enable && onetdns_filter::services::current().get(svc).is_none() {
-            return Err(format!("Unknown blocked service: {svc}"));
+        let catalog = onetdns_filter::services::current();
+        let known = catalog.get(service);
+        if block && known.is_none() {
+            return Err(format!("Unknown blocked service: {service}"));
         }
-        let previous = service_set.lock_recover().clone();
-        let mut next = previous.clone();
-        if enable {
-            if !next.iter().any(|item| item == svc) {
-                next.push(svc.to_string());
+        let id = known.map_or(service, |service| service.id.as_str());
+        self.edit_filter(apply, |cfg| {
+            let services = &mut cfg.blocked_services;
+            if !block {
+                services.retain(|blocked| !blocked.eq_ignore_ascii_case(id));
+            } else if !is_blocked(services, id) {
+                services.push(id.to_string());
             }
-        } else {
-            next.retain(|item| item != svc);
-        }
-        if let Some(path) = self.config_path.as_deref() {
-            persist_config_string_array(path, "blocked_services", &next)
-                .map_err(|e| e.to_string())?;
-        }
-        *service_set.lock_recover() = next;
-        match self.apply_filter(apply) {
-            Ok(value) => {
-                let applied = service_set.lock_recover().clone();
-                update_runtime_config(&self.runtime_cfg, |config| {
-                    config.blocked_services = applied;
-                });
-                Ok(counts(value))
-            }
-            Err(error) => {
-                *service_set.lock_recover() = previous.clone();
-                let error = if let Some(path) = self.config_path.as_deref() {
-                    with_rollback_result(
-                        error,
-                        "Could not restore the previous blocked-service settings",
-                        persist_config_string_array(path, "blocked_services", &previous)
-                            .map_err(|rollback_error| rollback_error.to_string()),
-                    )
-                } else {
-                    error
-                };
-                Err(error)
-            }
-        }
+            Ok(())
+        })?;
+        Ok(counts(self.filters.counts()))
     }
 
     pub(super) fn safesearch_set(&self, enable: bool) -> Result<(), String> {
-        if let Some(path) = self.config_path.as_deref() {
-            let _write_guard = config_write_lock().lock();
-            let text = onetdns_core::SecretString::from(
-                Config::read_text(path).map_err(|e| e.to_string())?,
-            );
-            let updated = onetdns_core::SecretString::from(rewrite_config_kv(
-                &text,
-                "safe_search",
-                &enable.to_string(),
-            )?);
-            write_config_text(path, &updated, &text)?;
-        }
-        self.filters
-            .safe_search
-            .store(enable, std::sync::atomic::Ordering::Relaxed);
-        update_runtime_config(&self.runtime_cfg, |config| config.safe_search = enable);
+        self.edit_filter(FilterApply::Wait, |cfg| {
+            cfg.safe_search = enable;
+            Ok(())
+        })?;
         Ok(())
     }
 
     pub(super) fn export(&self) -> String {
-        let (b, a) = {
-            let o = self.filters.overlay.lock_recover();
-            (o.0.clone(), o.1.clone())
-        };
-        let svcs = self.filters.service_set.lock_recover().clone();
-        let refused = self.filters.refused_domains.lock_recover().clone();
-        let arr = |v: &[String]| {
-            v.iter()
-                .map(|s| onetdns_core::json::escape(s))
-                .collect::<Vec<_>>()
-                .join(",")
-        };
+        let cfg = self.runtime_cfg.load();
         format!(
-            "{{\"block\":[{}],\"allow\":[{}],\"services\":[{}],\"refused_domains\":[{}],\"safe_search\":{}}}",
-            arr(&b),
-            arr(&a),
-            arr(&svcs),
-            arr(&refused),
-            self.filters.safe_search.load(std::sync::atomic::Ordering::Relaxed)
+            "{{\"block\":{},\"allow\":{},\"services\":{},\"refused_domains\":{},\"safe_search\":{}}}",
+            json_str_array(&cfg.block_rules),
+            json_str_array(&cfg.allow_rules),
+            json_str_array(&cfg.blocked_services),
+            json_str_array(&cfg.refused_domains),
+            cfg.safe_search
         )
     }
 
-    /// Rolls back the file and the running state when the filter cannot be rebuilt.
     pub(super) fn import(&self, body: &str) -> Result<ListCounts, String> {
-        let overlay = &self.filters.overlay;
-        let service_set = &self.filters.service_set;
-        let refused_domains = &self.filters.refused_domains;
-        let safe_search_flag = &self.filters.safe_search;
-        let (block, allow, services, refused, safe_search) = parse_control_backup(body)?;
-        let previous_overlay = overlay.lock_recover().clone();
-        let previous_services = service_set.lock_recover().clone();
-        let previous_refused = refused_domains.lock_recover().clone();
-        let previous_safe_search = safe_search_flag.load(std::sync::atomic::Ordering::Relaxed);
-        let _write_guard = config_write_lock().lock();
-        let previous_text = if let Some(path) = self.config_path.as_deref() {
-            Some(onetdns_core::SecretString::from(
-                Config::read_text(path).map_err(|e| e.to_string())?,
-            ))
-        } else {
-            None
-        };
-        if let (Some(path), Some(current)) = (self.config_path.as_deref(), previous_text.as_deref())
-        {
-            let text = onetdns_core::SecretString::from(rewrite_config_string_array(
-                current,
-                "block_rules",
-                &block,
-            )?);
-            let text = onetdns_core::SecretString::from(rewrite_config_string_array(
-                &text,
-                "allow_rules",
-                &allow,
-            )?);
-            let text = onetdns_core::SecretString::from(rewrite_config_string_array(
-                &text,
-                "blocked_services",
-                &services,
-            )?);
-            let text = onetdns_core::SecretString::from(rewrite_config_string_array(
-                &text,
-                "refused_domains",
-                &refused,
-            )?);
-            let text = onetdns_core::SecretString::from(rewrite_config_kv(
-                &text,
-                "safe_search",
-                &safe_search.to_string(),
-            )?);
-            write_config_text(path, &text, current)?;
-        }
-        *overlay.lock_recover() = (block, allow);
-        *service_set.lock_recover() = services;
-        *refused_domains.lock_recover() = refused;
-        safe_search_flag.store(safe_search, std::sync::atomic::Ordering::Relaxed);
-        match self.filters.rebuild() {
-            Ok(value) => {
-                let rules = overlay.lock_recover().clone();
-                let services = service_set.lock_recover().clone();
-                let refused = refused_domains.lock_recover().clone();
-                let safe_search = safe_search_flag.load(std::sync::atomic::Ordering::Relaxed);
-                update_runtime_config(&self.runtime_cfg, |config| {
-                    config.block_rules = rules.0;
-                    config.allow_rules = rules.1;
-                    config.blocked_services = services;
-                    config.refused_domains = refused;
-                    config.safe_search = safe_search;
-                });
-                Ok(counts(value))
-            }
-            Err(error) => {
-                *overlay.lock_recover() = previous_overlay;
-                *service_set.lock_recover() = previous_services;
-                *refused_domains.lock_recover() = previous_refused;
-                safe_search_flag.store(previous_safe_search, std::sync::atomic::Ordering::Relaxed);
-                let error = if let (Some(path), Some(text)) =
-                    (self.config_path.as_deref(), previous_text.as_deref())
-                {
-                    with_rollback_result(
-                        error,
-                        "Could not restore the previous filter download settings",
-                        atomic_write(path, text.as_bytes())
-                            .map_err(|rollback_error| rollback_error.to_string()),
-                    )
-                } else {
-                    error
-                };
-                Err(error)
-            }
-        }
+        let (block, allow, services, refused_domains, safe_search) = parse_control_backup(body)?;
+        self.edit_filter(FilterApply::Wait, |cfg| {
+            cfg.block_rules = block;
+            cfg.allow_rules = allow;
+            cfg.blocked_services = services;
+            cfg.refused_domains = refused_domains;
+            cfg.safe_search = safe_search;
+            Ok(())
+        })?;
+        Ok(counts(self.filters.counts()))
     }
 
     pub(super) fn rewrites_list(&self) -> String {
@@ -239,8 +100,8 @@ impl ControlDeps {
             .map(|r| {
                 format!(
                     "{{\"domain\":{},\"answer\":{}}}",
-                    onetdns_core::json::escape(&r.domain),
-                    onetdns_core::json::escape(&r.answer)
+                    escape(&r.domain),
+                    escape(&r.answer)
                 )
             })
             .collect();
@@ -249,80 +110,52 @@ impl ControlDeps {
 
     /// Replaces any rule for the same domain.
     pub(super) fn rewrite_add(&self, body: &str, apply: FilterApply) -> Result<String, String> {
-        let j = onetdns_core::json::parse(body)
-            .map_err(|_| "Could not parse the JSON request body".to_string())?;
-        let domain = j
-            .get("domain")
-            .and_then(|v| v.as_str())
-            .ok_or("`domain` is required".to_string())?
-            .to_string();
-        let answer = j
-            .get("answer")
-            .and_then(|v| v.as_str())
-            .ok_or("`answer` is required".to_string())?
-            .to_string();
+        let request = parse_body(body)?;
+        let domain = required_text(&request, "domain")?;
+        let answer = required_text(&request, "answer")?;
         let result = self.edit_config_with(apply, |text| {
-            let cur = onetdns_config::Config::from_toml_str(text).map_err(|e| e.to_string())?;
-            let mut rw = cur.rewrites;
-            rw.retain(|r| r.domain != domain);
-            rw.push(onetdns_config::Rewrite {
-                domain: domain.clone(),
-                answer: answer.clone(),
-            });
-            rewrite_config_kv(text, "rewrites", &rewrites_to_toml(&rw))
+            set_rewrite(text, domain, Some(answer)).map(|(text, _)| text)
         })?;
         Ok(format!(
-            "{{\"added\":true,\"domain\":{},{} }}",
-            onetdns_core::json::escape(&domain),
+            "{{\"added\":true,\"domain\":{},{}}}",
+            escape(domain),
             result.json_fields()
         ))
     }
 
     pub(super) fn rewrite_delete(&self, body: &str, apply: FilterApply) -> Result<String, String> {
-        let j = onetdns_core::json::parse(body)
-            .map_err(|_| "Could not parse the JSON request body".to_string())?;
-        let domain = j
-            .get("domain")
-            .and_then(|v| v.as_str())
-            .ok_or("`domain` is required".to_string())?
-            .to_string();
-        let mut removed = 0usize;
+        let request = parse_body(body)?;
+        let domain = required_text(&request, "domain")?;
+        let mut removed = 0;
         let result = self.edit_config_with(apply, |text| {
-            let cur = onetdns_config::Config::from_toml_str(text).map_err(|e| e.to_string())?;
-            let before = cur.rewrites.len();
-            let rw: Vec<_> = cur
-                .rewrites
-                .into_iter()
-                .filter(|r| r.domain != domain)
-                .collect();
-            removed = before - rw.len();
-            if removed == 0 {
+            let (text, found) = set_rewrite(text, domain, None)?;
+            if found == 0 {
                 return Err(format!("No matching rewrite rule: {domain}"));
             }
-            rewrite_config_kv(text, "rewrites", &rewrites_to_toml(&rw))
+            removed = found;
+            Ok(text)
         })?;
         Ok(format!(
-            "{{\"removed\":{removed},\"domain\":{},{} }}",
-            onetdns_core::json::escape(&domain),
+            "{{\"removed\":{removed},\"domain\":{},{}}}",
+            escape(domain),
             result.json_fields()
         ))
     }
 
     pub(super) fn services_catalog(&self) -> String {
-        let blocked = self.filters.service_set.lock_recover().clone();
+        let cfg = self.runtime_cfg.load();
         let catalog = onetdns_filter::services::current();
         let all: Vec<String> = catalog
             .services()
             .iter()
             .map(|service| {
-                let b = blocked.contains(&service.id);
                 format!(
                     "{{\"id\":{},\"name\":{},\"group\":{},\"rule_count\":{},\"blocked\":{}}}",
-                    onetdns_core::json::escape(&service.id),
-                    onetdns_core::json::escape(&service.name),
-                    onetdns_core::json::escape(&service.group),
+                    escape(&service.id),
+                    escape(&service.name),
+                    escape(&service.group),
                     service.domains.len(),
-                    b
+                    is_blocked(&cfg.blocked_services, &service.id)
                 )
             })
             .collect();
@@ -384,17 +217,7 @@ impl ControlDeps {
 
     pub(super) fn filter_sources(&self) -> String {
         let eng = self.filters.filter.load();
-        let items: Vec<String> = eng
-            .source_stats()
-            .into_iter()
-            .map(|s| {
-                let source = onetdns_core::json::escape(&s.source);
-                format!(
-                    "{{\"source\":{source},\"rules\":{},\"hits\":{}}}",
-                    s.rules, s.hits
-                )
-            })
-            .collect();
+        let items: Vec<String> = eng.source_stats().iter().map(source_json).collect();
         format!(
             "{{\"hits_enabled\":{},\"sources\":[{}]}}",
             eng.hits_enabled(),
@@ -403,12 +226,12 @@ impl ControlDeps {
     }
 
     pub(super) fn filter_rules_list(&self) -> String {
-        let g = self.filters.overlay.lock_recover();
+        let cfg = self.runtime_cfg.load();
         format!(
             "{{\"block\":{},\"allow\":{},\"refused_domains\":{}}}",
-            json_str_array(&g.0),
-            json_str_array(&g.1),
-            json_str_array(&self.filters.refused_domains.lock_recover())
+            json_str_array(&cfg.block_rules),
+            json_str_array(&cfg.allow_rules),
+            json_str_array(&cfg.refused_domains)
         )
     }
 
@@ -418,68 +241,115 @@ impl ControlDeps {
         add: bool,
         apply: FilterApply,
     ) -> Result<String, String> {
-        let refused = &self.filters.refused_domains;
-        let j = onetdns_core::json::parse(body)
-            .map_err(|_| "Could not parse the JSON request body".to_string())?;
-        let kind = j.get("kind").and_then(|v| v.as_str()).unwrap_or("");
-        let rule = j.get("rule").and_then(|v| v.as_str()).unwrap_or("").trim();
-        if rule.is_empty() {
-            return Err("`rule` is required".to_string());
-        }
-        match kind {
-            "block" | "allow" => {
-                mutate_user_rule(
-                    &self.filters.overlay,
-                    self.config_path.as_deref(),
-                    &|| self.apply_filter(apply),
-                    rule,
-                    kind == "allow",
-                    add,
-                )?;
-                let rules = self.filters.overlay.lock_recover().clone();
-                update_runtime_config(&self.runtime_cfg, |config| {
-                    config.block_rules = rules.0;
-                    config.allow_rules = rules.1;
-                });
-            }
-            "refused_domain" => {
-                let previous = refused.lock_recover().clone();
-                let mut next = previous.clone();
-                if add {
-                    if !next.iter().any(|item| item == rule) {
-                        next.push(rule.to_string());
-                    }
-                } else {
-                    next.retain(|item| item != rule);
-                }
-                if let Some(path) = self.config_path.as_deref() {
-                    persist_config_string_array(path, "refused_domains", &next)
-                        .map_err(|e| e.to_string())?;
-                }
-                *refused.lock_recover() = next;
-                if let Err(error) = self.apply_filter(apply) {
-                    *refused.lock_recover() = previous.clone();
-                    let error = if let Some(path) = self.config_path.as_deref() {
-                        with_rollback_result(
-                            error,
-                            "Could not restore the previous refused-domain settings",
-                            persist_config_string_array(path, "refused_domains", &previous)
-                                .map_err(|rollback_error| rollback_error.to_string()),
-                        )
-                    } else {
-                        error
-                    };
-                    return Err(error);
-                }
-                let applied = refused.lock_recover().clone();
-                update_runtime_config(&self.runtime_cfg, |config| {
-                    config.refused_domains = applied;
-                });
-            }
-            _ => return Err("kind must be block, allow, or refused_domain".to_string()),
-        }
-        Ok("{\"updated\":true}".to_string())
+        let request = parse_body(body)?;
+        let rule = required_text(&request, "rule")?;
+        let edit: fn(&mut Config, &str, bool) -> Result<(), String> =
+            match request.get("kind").and_then(Json::as_str) {
+                Some("block") => |cfg, rule, add| set_user_rule(cfg, rule, false, add),
+                Some("allow") => |cfg, rule, add| set_user_rule(cfg, rule, true, add),
+                Some("refused_domain") => set_refused_domain,
+                _ => return Err("kind must be block, allow, or refused_domain".to_string()),
+            };
+        let result = self.edit_filter(apply, |cfg| edit(cfg, rule, add))?;
+        Ok(format!("{{\"updated\":true,{}}}", result.json_fields()))
     }
+}
+
+fn source_json(stat: &onetdns_filter::SourceStat) -> String {
+    let (source, kind) = match stat.source.as_deref() {
+        None => ("inline", "inline"),
+        Some(url) if url.starts_with("http://") || url.starts_with("https://") => (url, "url"),
+        Some(path) => (path, "file"),
+    };
+    format!(
+        "{{\"source\":{},\"kind\":\"{kind}\",\"rules\":{},\"hits\":{}}}",
+        escape(source),
+        stat.rules,
+        stat.hits
+    )
+}
+
+fn parse_body(body: &str) -> Result<Json, String> {
+    onetdns_core::json::parse(body).map_err(|_| "Could not parse the JSON request body".to_string())
+}
+
+fn required_text<'a>(request: &'a Json, field: &str) -> Result<&'a str, String> {
+    request
+        .get(field)
+        .and_then(Json::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| format!("`{field}` is required"))
+}
+
+/// Writes back only the settings `edit` changed, so the others keep their place and comments.
+fn edit_filter_settings(
+    text: &str,
+    edit: impl FnOnce(&mut Config) -> Result<(), String>,
+) -> Result<String, String> {
+    let before = Config::from_toml_str(text).map_err(|error| error.to_string())?;
+    let mut after = before.clone();
+    edit(&mut after)?;
+    let arrays: [(&str, fn(&Config) -> &Vec<String>); 7] = [
+        ("block_rules", |cfg| &cfg.block_rules),
+        ("allow_rules", |cfg| &cfg.allow_rules),
+        ("blocked_services", |cfg| &cfg.blocked_services),
+        ("refused_domains", |cfg| &cfg.refused_domains),
+        ("blocklist_urls", |cfg| &cfg.blocklist_urls),
+        ("blocklist_titles", |cfg| &cfg.blocklist_titles),
+        ("disabled_blocklist_urls", |cfg| {
+            &cfg.disabled_blocklist_urls
+        }),
+    ];
+    let mut edits: Vec<(&str, Option<String>)> = arrays
+        .into_iter()
+        .filter(|(_, values)| values(&before) != values(&after))
+        .map(|(key, values)| (key, Some(toml_string_array(values(&after)))))
+        .collect();
+    if before.safe_search != after.safe_search {
+        edits.push(("safe_search", Some(after.safe_search.to_string())));
+    }
+    edit_config_keys(text, &edits)
+}
+
+/// An `@@` rule is an exception whichever list it was sent to, and a rule is removed from both.
+fn set_user_rule(cfg: &mut Config, rule: &str, allow: bool, add: bool) -> Result<(), String> {
+    let rule = rule.trim();
+    if !add {
+        cfg.block_rules.retain(|listed| listed != rule);
+        cfg.allow_rules.retain(|listed| listed != rule);
+        return Ok(());
+    }
+    let allow = allow || rule.starts_with("@@");
+    onetdns_filter::validate_rule(rule, allow)
+        .map_err(|reason| format!("Invalid rule: {reason}"))?;
+    let rules = if allow {
+        &mut cfg.allow_rules
+    } else {
+        &mut cfg.block_rules
+    };
+    if !rules.iter().any(|listed| listed == rule) {
+        rules.push(rule.to_string());
+    }
+    Ok(())
+}
+
+fn set_refused_domain(cfg: &mut Config, domain: &str, add: bool) -> Result<(), String> {
+    let name = onetdns_filter::normalize_str(domain);
+    let same = |listed: &String| onetdns_filter::normalize_str(listed) == name;
+    if !add {
+        cfg.refused_domains.retain(|listed| !same(listed));
+    } else if !cfg.refused_domains.iter().any(same) {
+        cfg.refused_domains.push(domain.to_string());
+    }
+    Ok(())
+}
+
+/// A config file may name a service in any case; the catalog's IDs are in lower case.
+fn is_blocked(services: &[String], id: &str) -> bool {
+    services
+        .iter()
+        .any(|blocked| blocked.eq_ignore_ascii_case(id))
 }
 
 /// Keys this version does not know are skipped, so a backup from a later release restores what
@@ -524,6 +394,27 @@ mod tests {
     use super::*;
 
     #[test]
+    /// The dashboard shows only files as lists that are edited elsewhere.
+    fn a_source_tells_a_file_from_a_subscription_and_the_rules_of_no_list() {
+        for (source, expected) in [
+            (Some("https://lists.example/ads.txt"), "url"),
+            (Some("/etc/OnetDNS/inline"), "file"),
+            (Some("inline"), "file"),
+            (None, "inline"),
+        ] {
+            let json = source_json(&onetdns_filter::SourceStat {
+                source: source.map(str::to_string),
+                rules: 2,
+                hits: 1,
+            });
+            let json = onetdns_core::json::parse(&json).unwrap();
+            let text = |key: &str| json.get(key).and_then(Json::as_str).unwrap().to_string();
+            assert_eq!(text("kind"), expected);
+            assert_eq!(text("source"), source.unwrap_or("inline"));
+        }
+    }
+
+    #[test]
     fn control_backup_reads_the_fields_it_knows() {
         let current = r#"{"block":["ads.example"],"allow":[],"services":["youtube"],"refused_domains":["internal.example"],"safe_search":true}"#;
         let parsed = parse_control_backup(current).unwrap();
@@ -553,5 +444,50 @@ mod tests {
             1
         ))
         .is_err());
+    }
+
+    #[test]
+    fn user_rules_are_validated_and_classified() {
+        let mut cfg = Config::default();
+        let exception = "@@||ok.example.com^";
+        set_user_rule(&mut cfg, exception, false, true).unwrap();
+        assert!(
+            cfg.block_rules.is_empty(),
+            "예외 규칙을 차단 목록에 넣었습니다"
+        );
+        assert_eq!(cfg.allow_rules, [exception]);
+
+        for _ in 0..2 {
+            set_user_rule(&mut cfg, " ||ads.example.com^ ", false, true).unwrap();
+        }
+        assert_eq!(cfg.block_rules, ["||ads.example.com^"]);
+
+        let unsupported = "||x.example.com^$app=org.example";
+        let error = set_user_rule(&mut cfg, unsupported, false, true).unwrap_err();
+        assert!(error.contains("app"), "{error}");
+
+        set_user_rule(&mut cfg, exception, false, false).unwrap();
+        assert!(cfg.allow_rules.is_empty());
+
+        let lift = "||rw.example.com^$dnsrewrite";
+        set_user_rule(&mut cfg, lift, false, true).expect_err("a block rule needs a value");
+        set_user_rule(&mut cfg, lift, true, true).unwrap();
+        assert_eq!(cfg.allow_rules, [lift]);
+    }
+
+    #[test]
+    fn an_edit_writes_only_the_settings_it_changes() {
+        let text = "# 서비스\nblocked_services = [\n  \"YouTube\", # 아이 방\n]\n# 거절\nrefused_domains = [\n  \"Internal.Example.\",\n]\n";
+        let out = edit_filter_settings(text, |cfg| {
+            set_refused_domain(cfg, "internal.example", false)?;
+            cfg.safe_search = true;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            out,
+            "# 서비스\nblocked_services = [\n  \"YouTube\", # 아이 방\n]\n# 거절\nrefused_domains = []\nsafe_search = true\n"
+        );
+        assert_eq!(edit_filter_settings(&out, |_| Ok(())).unwrap(), out);
     }
 }

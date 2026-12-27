@@ -238,7 +238,7 @@ pub struct Controls {
     pub job_get: Box<dyn Fn(u64) -> Result<String, String> + Send + Sync>,
 
     /// Starts a list refresh job.
-    pub job_refresh: Box<dyn Fn() -> String + Send + Sync>,
+    pub job_refresh: Box<dyn Fn() -> ApiResponse + Send + Sync>,
 
     /// Active DHCP leases.
     pub dhcp_leases: Box<dyn Fn() -> String + Send + Sync>,
@@ -435,7 +435,9 @@ impl Controls {
             authority_encryption: Box::new(|| "[]".to_string()),
             jobs_list: Box::new(|| "[]".to_string()),
             job_get: Box::new(|_| Err("Job not found".to_string())),
-            job_refresh: Box::new(|| "{\"id\":0,\"status\":\"running\"}".to_string()),
+            job_refresh: Box::new(|| {
+                result_resp(Ok("{\"id\":0,\"status\":\"running\"}".to_string()))
+            }),
             dhcp_leases: Box::new(|| "{\"v4\":[],\"v6\":[]}".to_string()),
             dhcp_lease_put: Box::new(|_| Err("DHCP is not configured".to_string())),
             dhcp_static_list: Box::new(|| "{\"available\":false,\"reservations\":[]}".to_string()),

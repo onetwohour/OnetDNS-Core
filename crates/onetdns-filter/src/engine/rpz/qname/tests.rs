@@ -82,8 +82,8 @@ exact.test CNAME *.
     let inline = engine
         .source_stats()
         .into_iter()
-        .find(|stat| stat.source == "inline")
-        .expect("RPZ 트리거는 inline 출처로 보여야 합니다");
+        .find(|stat| stat.source.is_none())
+        .expect("RPZ 트리거는 목록이 없는 규칙으로 세어야 합니다");
     assert_eq!((inline.rules, inline.hits), (3, 3));
     assert_eq!((engine.block_count(), engine.allow_count()), (2, 1));
 }
@@ -317,8 +317,8 @@ kept.test CNAME .
     let inline = engine
         .source_stats()
         .into_iter()
-        .find(|stat| stat.source == "inline")
-        .expect("RPZ 트리거는 inline 출처로 보여야 합니다");
+        .find(|stat| stat.source.is_none())
+        .expect("RPZ 트리거는 목록이 없는 규칙으로 세어야 합니다");
     assert_eq!((inline.rules, inline.hits), (6, 5));
     assert!(
         engine_with(rpz_parts("a.test CNAME .\n")).domain_storage_bytes() > 0,

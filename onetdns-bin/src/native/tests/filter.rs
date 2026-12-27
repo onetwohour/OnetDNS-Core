@@ -529,10 +529,12 @@ fn blocked_returns_nxdomain() {
 /// The query log shows which subscription blocked from this value and picks the allow button from
 /// it. Rules added directly, outside any list, must record no list.
 fn filter_block_records_the_subscription_list() {
-    let lines = vec!["||listed.test^".to_string()];
+    let dir = onetdns_core::test_scratch::ScratchDir::new();
+    let list = dir.join("ads.list");
+    std::fs::write(&list, "||listed.test^\n").unwrap();
     let subscriptions = [onetdns_filter::SubscriptionSource {
         name: "https://lists.example/ads.txt",
-        rules: onetdns_filter::SubscriptionRules::Lines(&lines),
+        path: &list,
     }];
     let parts = onetdns_filter::load_parts_with_subscriptions(
         &[] as &[&str],

@@ -321,7 +321,7 @@ pub(super) fn test_state(admin: &str, readonly: &str) -> AppState {
                 Err("작업을 찾을 수 없습니다".to_string())
             }
         }),
-        job_refresh: Box::new(|| "{\"id\":2,\"status\":\"running\"}".to_string()),
+        job_refresh: Box::new(|| result_resp(Ok("{\"id\":2,\"status\":\"running\"}".to_string()))),
         dhcp_leases: Box::new(|| {
             "{\"v4\":[{\"ip\":\"192.168.1.100\",\"identity\":\"id:0102\",\"mac\":\"aa:bb:cc:dd:ee:ff\",\"vendor\":null,\"hostname\":\"host1\",\"expires\":9999999999,\"remaining\":3600}],\"v6\":[]}".to_string()
         }),

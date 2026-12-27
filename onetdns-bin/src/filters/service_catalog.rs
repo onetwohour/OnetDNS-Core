@@ -2,20 +2,76 @@
 //! release. A fetched catalog is saved in the blocklist cache and read again at startup.
 
 use std::path::Path;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use onetdns_config::Config;
+use onetdns_core::Uptime;
 use onetdns_filter::services::{self, Catalog, MAX_CATALOG_BYTES};
 use onetdns_http::HostResolver;
+
+use super::sources::Failure;
 
 const CATALOG_URL: &str =
     "https://raw.githubusercontent.com/onetwohour/OnetDNS-Core/main/crates/onetdns-filter/services.json";
 const CACHE_FILE: &str = "services.json";
 const FETCH_TIMEOUT: Duration = Duration::from_secs(20);
-pub(crate) const CHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
-pub(crate) const RETRY_INTERVAL: Duration = Duration::from_secs(60 * 60);
-pub(crate) const TICK_SECS: u64 = 60;
+const CHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+
+pub(super) fn in_use(cfg: &Config) -> bool {
+    !cfg.blocked_services.is_empty()
+        || cfg
+            .clients
+            .iter()
+            .any(|client| !client.blocked_services.is_empty())
+}
+
+/// When the catalog was last fetched; a new generation fetches it once more.
+#[derive(Default)]
+pub(super) struct CatalogRefresh {
+    fetched_at: Option<Uptime>,
+    failure: Option<Failure>,
+}
+
+impl CatalogRefresh {
+    fn due(&self, now: Uptime) -> bool {
+        match (&self.failure, self.fetched_at) {
+            (Some(failure), _) => failure.retry_due(now, Some(CHECK_INTERVAL)),
+            (None, Some(at)) => now.saturating_duration_since(at) >= CHECK_INTERVAL,
+            (None, None) => true,
+        }
+    }
+
+    /// True when a newer catalog replaced the current one, so the filter needs a rebuild.
+    pub(super) fn run_if_due(
+        &mut self,
+        resolver: &HostResolver,
+        cache_dir: Option<&Path>,
+        stop: &Arc<AtomicBool>,
+    ) -> bool {
+        if !self.due(Uptime::now()) {
+            return false;
+        }
+        match fetch(resolver, cache_dir, stop) {
+            Ok(newer) => {
+                self.fetched_at = Some(Uptime::now());
+                self.failure = None;
+                newer
+            }
+            Err(_) if stop.load(Ordering::Relaxed) => false,
+            Err(error) => {
+                onetdns_core::warn!(
+                    event = "filter.services_fetch_failed",
+                    %error,
+                    "Could not update the service catalog"
+                );
+                self.failure = Some(Failure::after(self.failure.take(), error));
+                false
+            }
+        }
+    }
+}
 
 /// Adopts the saved catalog when it is newer than the built-in one.
 pub(crate) fn load_cache(cache_dir: Option<&Path>) {
@@ -42,8 +98,8 @@ pub(crate) fn load_cache(cache_dir: Option<&Path>) {
     }
 }
 
-/// Ok(true) when a newer catalog replaced the current one, so the filter needs a rebuild.
-pub(crate) fn refresh(
+/// True when a newer catalog replaced the current one.
+fn fetch(
     resolver: &HostResolver,
     cache_dir: Option<&Path>,
     stop: &Arc<AtomicBool>,
@@ -86,4 +142,33 @@ pub(crate) fn refresh(
         "Updated the service catalog"
     );
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_catalog_is_fetched_once_a_day_and_after_a_failure_sooner() {
+        let resolver: HostResolver = Arc::new(|_, _| Ok(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut refresh = CatalogRefresh::default();
+        assert!(refresh.due(Uptime::now()));
+        assert!(!refresh.run_if_due(&resolver, None, &stop));
+        assert!(refresh.failure.is_some() && refresh.due(Uptime::now()));
+
+        let now = Uptime::now();
+        refresh.failure = None;
+        refresh.fetched_at = Some(now);
+        assert!(!refresh.due(now));
+        assert!(refresh.due(now.checked_add(CHECK_INTERVAL).unwrap()));
+
+        stop.store(true, Ordering::Relaxed);
+        refresh.fetched_at = None;
+        assert!(!refresh.run_if_due(&resolver, None, &stop));
+        assert!(
+            refresh.failure.is_none(),
+            "멈춘 다운로드를 실패로 기록했습니다"
+        );
+    }
 }

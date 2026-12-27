@@ -53,7 +53,7 @@ pub(super) fn is_state_changing_request(method: &str, path: &str) -> bool {
 /// is exempt: it changes no config and only starts a job on this node, and the updater runs
 /// those one at a time. Adding a blocklist is exempt so its download does not block every other
 /// change; the handler locks and routes through the cluster around the save itself. Refreshing
-/// one list changes no config either, and the list refresh lock orders it.
+/// one list changes no config either, and only one job at a time may fetch a list.
 fn requires_control_mutation_lock(method: &str, path: &str) -> bool {
     is_state_changing_request(method, path)
         && path != "/v1/cluster/propose"
@@ -454,7 +454,7 @@ fn monitoring_route(r: &Request) -> Option<ApiResponse> {
         ("GET", "/v1/plugins") => ok_json((st.controls.plugins_metrics)()),
         ("GET", "/v1/listeners") => ok_json((st.controls.listeners_status)()),
         ("GET", "/v1/jobs") => ok_json((st.controls.jobs_list)()),
-        ("POST", "/v1/jobs/refresh") => ok_json((st.controls.job_refresh)()),
+        ("POST", "/v1/jobs/refresh") => (st.controls.job_refresh)(),
         _ => return None,
     })
 }

@@ -528,7 +528,6 @@ impl Generation {
         let blocklist_resolver = slot_host_resolver(&blocklist_resolver_slot);
         let revocation_resolver_slot = Arc::new(Mutex::new(revocation_host_resolver(&self.cfg)));
         let filters = filters::runtime::FilterState::start(
-            &self.cfg,
             &self.runtime_cfg,
             self.config_path.as_deref(),
             &blocklist_resolver,

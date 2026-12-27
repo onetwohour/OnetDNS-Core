@@ -4,7 +4,7 @@ use super::*;
 use crate::config::{
     conditional_hot_reload_keys, config_changed_keys, config_status_json,
     normalize_config_for_comparison, saved_config, saved_config_etag, service_restart_keys,
-    SavedText,
+    ConfigApplyMode, SavedText,
 };
 use onetdns_control::FilterApply;
 
@@ -127,75 +127,30 @@ impl ControlDeps {
         config_status_json(file, &self.runtime_cfg.load(), &self.start_failure)
     }
 
-    /// Applies the saved file. With no key changed, only re-reads certificate files.
+    /// Applies the saved file. When it already runs, re-reads the certificate files, which can be
+    /// renewed without a change to any key.
     pub(super) fn config_reload(&self) -> Result<String, String> {
-        let path = self.config_path.as_deref().ok_or_else(|| {
-            "There is no configuration file path, so the on-disk configuration cannot be applied".to_string()
-        })?;
-        let text = onetdns_core::SecretString::from(
-            Config::read_text(path).map_err(|error| error.to_string())?,
-        );
-        let desired = Config::from_toml_str(&text).map_err(|error| error.to_string())?;
-        let current = self.runtime_cfg.load();
-        let previous_text = self.applied_config_text.lock_recover().clone();
-        let changed = config_changed_keys(&current, &desired);
-        if changed.is_empty() {
-            if previous_text.as_deref() != Some(text.as_str()) {
-                *self.config_prev.lock_recover() = previous_text;
-                *self.applied_config_text.lock_recover() = Some(text);
+        let mut result = self.edit_config(|text| Ok(text.to_string()))?;
+        let slots = self.tls_slot_handle.lock_recover().clone();
+        if let Some(slots) = slots.filter(|_| result.mode == ConfigApplyMode::NoChange) {
+            let swapped = slots.refresh_certificate_files(&self.runtime_cfg.load())?;
+            if !swapped.is_empty() {
+                result = ConfigApplyResult {
+                    mode: ConfigApplyMode::HotReload,
+                    changed: swapped.into_iter().map(str::to_string).collect(),
+                };
             }
-            // A renewed certificate leaves the keys unchanged but must still be picked up.
-            if let Some(slots) = self.tls_slot_handle.lock_recover().clone() {
-                let swapped = slots.refresh_certificate_files(&current)?;
-                if !swapped.is_empty() {
-                    onetdns_core::info!(
-                        event = "tls.certificate_reloaded",
-                        changed = %swapped.join(","),
-                        "Replaced the TLS certificate without closing listening addresses"
-                    );
-                    let names: Vec<String> = swapped
-                        .iter()
-                        .map(|key| onetdns_core::json::escape(key))
-                        .collect();
-                    return Ok(format!(
-                        "{{\"accepted\":true,\"mode\":\"hot_reload\",\"restart_required\":false,\"changed\":[{}]}}",
-                        names.join(",")
-                    ));
-                }
-            }
-            return Ok("{\"accepted\":false,\"mode\":\"no_change\",\"restart_required\":false,\"changed\":[]}".to_string());
         }
-
-        let (hot_applied, effective_changed) = (self.hot_config_apply)(&desired, &changed)?;
-        let changed_json: Vec<String> = effective_changed
-            .iter()
-            .map(|key| onetdns_core::json::escape(key))
-            .collect();
-        if hot_applied {
-            *self.config_prev.lock_recover() = previous_text;
-            *self.applied_config_text.lock_recover() = Some(text);
-            onetdns_core::info!(
-                event = "config.disk_hot_applied",
-                path = %path.display(),
-                changed = effective_changed.len(),
-                "Applied the saved configuration file to the running service"
-            );
-            return Ok(format!(
-                "{{\"accepted\":true,\"mode\":\"hot_reload\",\"restart_required\":false,\"changed\":[{}]}}",
-                changed_json.join(",")
-            ));
-        }
-        *self.config_prev.lock_recover() = previous_text;
-        crate::threads::raise(&self.reload);
         onetdns_core::info!(
-            event = "config.disk_restart_requested",
-            path = %path.display(),
-            changed = effective_changed.len(),
-            "Restarting the DNS service to apply the saved configuration file"
+            event = "config.file_applied",
+            mode = result.mode.as_str(),
+            keys = ?result.changed,
+            "Applied the saved configuration file"
         );
         Ok(format!(
-            "{{\"accepted\":true,\"mode\":\"service_restart\",\"restart_required\":true,\"changed\":[{}]}}",
-            changed_json.join(",")
+            "{{\"accepted\":{},{}}}",
+            result.mode != ConfigApplyMode::NoChange,
+            result.json_fields()
         ))
     }
 }
@@ -249,21 +204,15 @@ fn apply_config_patch(
     edit_config_keys(text, &edits)
 }
 
-/// Judges a change as applying does: unchanged text applies nothing, and changed text compares
-/// the whole new config with the running one.
+/// Judges a change as applying does, by comparing the whole new config with the running one.
 fn change_report(active: &Config, current: &str, proposed: &str) -> Result<String, String> {
     let (added, removed, changed) =
         onetdns_config::Config::diff_toml(current, proposed).map_err(|e| e.to_string())?;
     let proposed_cfg = onetdns_config::Config::from_toml_str(proposed)
         .map_err(|e| format!("Could not parse the settings to change: {e}"))?;
-    let (effective, restart) = if added.is_empty() && removed.is_empty() && changed.is_empty() {
-        (Vec::new(), Vec::new())
-    } else {
-        let proposed_cfg = normalize_config_for_comparison(active, &proposed_cfg);
-        let effective = config_changed_keys(active, &proposed_cfg);
-        let restart = service_restart_keys(active, &proposed_cfg, &effective);
-        (effective, restart)
-    };
+    let proposed_cfg = normalize_config_for_comparison(active, &proposed_cfg);
+    let effective = config_changed_keys(active, &proposed_cfg);
+    let restart = service_restart_keys(active, &proposed_cfg, &effective);
     let hot: Vec<String> = effective
         .iter()
         .filter(|key| !restart.contains(key))

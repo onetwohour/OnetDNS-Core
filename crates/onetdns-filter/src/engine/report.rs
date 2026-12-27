@@ -60,7 +60,8 @@ impl FilterLoadReport {
 
 #[derive(Debug, Clone)]
 pub struct SourceStat {
-    pub source: String,
+    /// `None` for the rules of no list.
+    pub source: Option<String>,
     pub rules: u64,
     pub hits: u64,
 }
@@ -103,14 +104,12 @@ impl BlockEngine {
         let mut out: Vec<SourceStat> = agg
             .into_iter()
             .map(|(id, (rules, hits))| {
-                let source = if id == NO_SOURCE {
-                    "inline".to_string()
-                } else {
+                let source = (id != NO_SOURCE).then(|| {
                     p.sources
                         .get(id as usize)
                         .cloned()
                         .unwrap_or_else(|| format!("source#{id}"))
-                };
+                });
                 SourceStat {
                     source,
                     rules,

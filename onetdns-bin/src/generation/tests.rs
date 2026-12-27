@@ -926,10 +926,8 @@ fn client_routes_make_chain_changes_announce_a_restart() {
     assert!(status.contains("\"restart_required\":true"), "{status}");
     assert_eq!(keys(&status, "conditional_hot_reload_keys"), conditional);
     let preview = control_request(control, "POST", "/v1/config/set/diff", "{\"min_ttl\":120}");
-    assert!(keys(&preview, "effective_changed").is_empty(), "{preview}");
-    assert!(preview.contains("\"restart_required\":false"), "{preview}");
-    let applied = control_request(control, "POST", "/v1/config/set", "{\"min_ttl\":120}");
-    assert!(applied.contains("\"mode\":\"no_change\""), "{applied}");
+    assert_eq!(keys(&preview, "service_restart"), ["min_ttl"]);
+    assert!(keys(&preview, "changed").is_empty(), "{preview}");
     let preview = control_request(
         control,
         "POST",

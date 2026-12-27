@@ -43,14 +43,13 @@ pub(crate) enum ApplyGroup {
     Native,
     Persistence,
     Policy,
+    /// Nothing to swap: the job that uses the value reads the running config each time it looks.
+    Polled,
     QueryLog,
     /// Source address for upstream queries.
     QuerySource,
     RateLimit,
-    /// Nothing to swap: the periodic check reads the running config each time.
-    ReleaseCheck,
     SafeSearch,
-    Subscriptions,
     /// Swaps only the server TLS config slots: open connections keep the old certificate and key
     /// exchange policy, new ones get the new ones.
     Tls,
@@ -555,24 +554,19 @@ static KEYS: &[KeySpec] = &[
     ),
     key!(blocklists, Hot(Filter), Node, Lanes::OPEN),
     key!(allowlists, Hot(Filter), Node, Lanes::OPEN),
-    key!(blocklist_urls, Hot(Subscriptions), Shared, Lanes::OPEN),
-    key!(blocklist_titles, Hot(Subscriptions), Shared, Lanes::OPEN),
-    key!(
-        disabled_blocklist_urls,
-        Hot(Subscriptions),
-        Shared,
-        Lanes::OPEN,
-    ),
+    key!(blocklist_urls, Hot(Filter), Shared, Lanes::OPEN),
+    key!(blocklist_titles, Hot(Metadata), Shared, Lanes::OPEN),
+    key!(disabled_blocklist_urls, Hot(Filter), Shared, Lanes::OPEN),
     key!(block_rules, Hot(Filter), Shared, Lanes::OPEN),
     key!(allow_rules, Hot(Filter), Shared, Lanes::OPEN),
-    key!(list_refresh_secs, Hot(Subscriptions), Shared, Lanes::OPEN),
+    key!(list_refresh_secs, Hot(Polled), Shared, Lanes::OPEN),
     key!(blocked_services, Hot(Filter), Shared, Lanes::OPEN),
     key!(refused_domains, Hot(Filter), Shared, Lanes::OPEN),
     key!(safe_search, Hot(SafeSearch), Shared, Lanes::OPEN),
-    key!(safe_browsing, Hot(Subscriptions), Shared, Lanes::OPEN),
-    key!(parental_control, Hot(Subscriptions), Shared, Lanes::OPEN),
+    key!(safe_browsing, Hot(Filter), Shared, Lanes::OPEN),
+    key!(parental_control, Hot(Filter), Shared, Lanes::OPEN),
     key!(rpz_files, Hot(Filter), Node, Lanes::OPEN),
-    key!(rpz_urls, Hot(Subscriptions), Shared, Lanes::OPEN),
+    key!(rpz_urls, Hot(Filter), Shared, Lanes::OPEN),
     key!(block_response, Hot(Filter), Shared, Lanes::OPEN),
     key!(block_ipv4, Hot(Filter), Shared, Lanes::OPEN),
     key!(block_ipv6, Hot(Filter), Shared, Lanes::OPEN),
@@ -909,8 +903,8 @@ static KEYS: &[KeySpec] = &[
         wire_and_authority(|c, _| c.dnstap_file.is_some()),
     ),
     key!(dnstap_identity, Hot(Native), Node, Lanes::OPEN),
-    key!(release_check, Hot(ReleaseCheck), Node, Lanes::OPEN),
-    key!(update_channel, Hot(ReleaseCheck), Node, Lanes::OPEN),
+    key!(release_check, Hot(Polled), Node, Lanes::OPEN),
+    key!(update_channel, Hot(Polled), Node, Lanes::OPEN),
 ];
 
 #[cfg(test)]
@@ -1140,18 +1134,15 @@ mod tests {
     }
 
     #[test]
-    fn subscription_source_changes_stay_hot() {
+    fn a_list_change_rebuilds_the_filter() {
         for key in [
             "blocklist_urls",
-            "blocklist_titles",
             "disabled_blocklist_urls",
-            "list_refresh_secs",
             "rpz_urls",
             "safe_browsing",
             "parental_control",
         ] {
-            assert!(is_hot(key), "{key}는 무중단이어야 합니다");
-            assert_eq!(hot_group(key), Some(ApplyGroup::Subscriptions));
+            assert_eq!(hot_group(key), Some(ApplyGroup::Filter), "{key}");
         }
     }
 

@@ -1,26 +1,17 @@
 //! Edits the config file's TOML text, keeping the user's comments and order.
 
+mod tables;
+
+pub(crate) use tables::{
+    add_client_id, append_user_block, client_block_from_json, remove_client_block,
+    remove_client_id, replace_client_mac, rewrite_user_password_hash, set_rewrite,
+    update_client_disable,
+};
+
 use std::collections::{HashMap, HashSet};
 
-use onetdns_config::Config;
-
 use crate::config::keys::KeyTotals;
-use crate::config::{config_write_lock, write_config_text};
 use crate::native::config::stable_resource_id;
-
-pub(crate) fn persist_config_string_array(
-    path: &std::path::Path,
-    key: &str,
-    values: &[String],
-) -> std::io::Result<()> {
-    let _write_guard = config_write_lock().lock();
-    let text =
-        onetdns_core::SecretString::from(Config::read_text(path).map_err(std::io::Error::other)?);
-    let updated = onetdns_core::SecretString::from(
-        rewrite_config_string_array(&text, key, values).map_err(std::io::Error::other)?,
-    );
-    write_config_text(path, &updated, &text).map_err(std::io::Error::other)
-}
 
 pub(crate) fn rewrite_config_string_array<T: AsRef<str>>(
     text: &str,
@@ -372,20 +363,6 @@ pub(crate) fn token_mask(tok: &str) -> String {
     }
 }
 
-pub(crate) fn rewrites_to_toml(rw: &[onetdns_config::Rewrite]) -> String {
-    let items: Vec<String> = rw
-        .iter()
-        .map(|r| {
-            format!(
-                "{{ domain = {}, answer = {} }}",
-                toml_quote(&r.domain),
-                toml_quote(&r.answer)
-            )
-        })
-        .collect();
-    format!("[{}]", items.join(", "))
-}
-
 fn toml_num(n: f64) -> String {
     if n.fract() == 0.0 && n.abs() < 9.0e15 {
         format!("{}", n as i64)
@@ -621,307 +598,6 @@ pub(crate) fn upstream_values(cfg: &onetdns_config::Config, key: &str) -> Vec<St
     }
 }
 
-/// Returns the `[[clients]]` block and the client name.
-pub(crate) fn client_block_from_json(body: &str) -> Result<(String, String), String> {
-    use onetdns_core::json;
-    let j = json::parse(body).map_err(|e| format!("Could not parse the JSON request body: {e}"))?;
-    let name = j
-        .get("name")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let Some(name) = name else {
-        return Err("`name` is required".to_string());
-    };
-    let arr = |k: &str| -> Vec<String> {
-        j.get(k)
-            .and_then(|v| v.as_array())
-            .map(|a| {
-                a.iter()
-                    .filter_map(|x| x.as_str().map(String::from))
-                    .collect()
-            })
-            .unwrap_or_default()
-    };
-    let boolean = |k: &str| j.get(k).and_then(|v| v.as_bool()).unwrap_or(false);
-    let mut b = String::from("\n[[clients]]\n");
-    b.push_str(&format!("name = {}\n", toml_quote(name)));
-    for (k, json_k) in [
-        ("ids", "ids"),
-        ("client_ids", "client_ids"),
-        ("mac", "mac"),
-        ("tags", "tags"),
-        ("block", "block"),
-        ("allow", "allow"),
-        ("blocked_services", "blocked_services"),
-    ] {
-        let v = arr(json_k);
-        if !v.is_empty() {
-            b.push_str(&format!("{k} = {}\n", toml_string_array(&v)));
-        }
-    }
-    if boolean("disable_filtering") {
-        b.push_str("disable_filtering = true\n");
-    }
-    if boolean("safe_search") {
-        b.push_str("safe_search = true\n");
-    }
-    Ok((b, name.to_string()))
-}
-
-pub(crate) fn remove_client_block(text: &str, name: &str) -> Option<String> {
-    let entries = onetdns_config::toml::top_entries(text).ok()?;
-    let named: HashSet<usize> = entries
-        .iter()
-        .filter_map(|entry| match entry {
-            TomlEntry::Assign {
-                key,
-                table: Some(header),
-                value,
-                ..
-            } if key == "name" && value.as_str() == Some(name) => Some(*header),
-            _ => None,
-        })
-        .collect();
-    let edits: Vec<(usize, usize, String)> = toml_blocks(&entries)
-        .into_iter()
-        .filter(|block| {
-            block.is_array && block.root == "clients" && named.contains(&block.header_idx)
-        })
-        .map(|block| (block.start, block.end, String::new()))
-        .collect();
-    if edits.is_empty() {
-        return None;
-    }
-    Some(splice_config_edits(text, edits))
-}
-
-/// One table of a `[[root]]` array, as the text writes it.
-struct ArrayTable<'a> {
-    entries: &'a [TomlEntry],
-    header: usize,
-}
-
-impl ArrayTable<'_> {
-    /// A table's keys follow its header up to the next one.
-    fn assigned(&self, wanted: &str) -> Option<(usize, usize, &onetdns_config::toml::Value)> {
-        self.entries[self.header + 1..]
-            .iter()
-            .map_while(|entry| match entry {
-                TomlEntry::Assign {
-                    key,
-                    start,
-                    end,
-                    value,
-                    ..
-                } => Some((key, *start, *end, value)),
-                TomlEntry::Header { .. } => None,
-            })
-            .find(|(key, ..)| *key == wanted)
-            .map(|(_, start, end, value)| (start, end, value))
-    }
-
-    fn is_named(&self, name: &str) -> bool {
-        self.assigned("name")
-            .is_some_and(|(_, _, value)| value.as_str() == Some(name))
-    }
-
-    /// Empty when the key is absent.
-    fn strings(&self, key: &str) -> Vec<&str> {
-        self.assigned(key)
-            .and_then(|(_, _, value)| value.as_array())
-            .map(|values| values.iter().filter_map(|value| value.as_str()).collect())
-            .unwrap_or_default()
-    }
-}
-
-/// Sets (`Some`, the TOML text of the value) or removes (`None`) keys of `[[root]]` tables in
-/// place, so their comments stay and so does their order, which decides the client entry a client
-/// matches first. `edit` sees each table and returns its edits. Returns the new text and how many
-/// tables `edit` changed.
-fn edit_array_tables(
-    text: &str,
-    root: &str,
-    mut edit: impl FnMut(&ArrayTable<'_>) -> Vec<(&'static str, Option<String>)>,
-) -> Result<(String, usize), String> {
-    let entries = onetdns_config::toml::top_entries(text)?;
-    let mut splices = Vec::new();
-    let mut changed = 0;
-    for block in toml_blocks(&entries) {
-        if !(block.is_array && block.root == root) {
-            continue;
-        }
-        let table = ArrayTable {
-            entries: &entries,
-            header: block.header_idx,
-        };
-        let edits = edit(&table);
-        changed += usize::from(!edits.is_empty());
-        for (key, value) in edits {
-            let line = value.map(|value| format!("{key} = {value}\n"));
-            match (table.assigned(key), line) {
-                (Some((start, end, _)), line) => {
-                    splices.push((start, end, line.unwrap_or_default()));
-                }
-                // The last line of a file may have no newline to follow.
-                (None, Some(line)) if !text[..block.end].ends_with('\n') => {
-                    splices.push((block.end, block.end, format!("\n{line}")));
-                }
-                (None, Some(line)) => splices.push((block.end, block.end, line)),
-                (None, None) => {}
-            }
-        }
-    }
-    Ok((splice_config_edits(text, splices), changed))
-}
-
-/// `edit_array_tables` on the `[[root]]` tables named `name`; `None` when there is none.
-fn edit_named_tables(
-    text: &str,
-    root: &str,
-    name: &str,
-    edit: impl Fn(&ArrayTable<'_>) -> Vec<(&'static str, Option<String>)>,
-) -> Result<Option<String>, String> {
-    let (out, changed) = edit_array_tables(text, root, |table| {
-        if table.is_named(name) {
-            edit(table)
-        } else {
-            Vec::new()
-        }
-    })?;
-    Ok((changed > 0).then_some(out))
-}
-
-pub(crate) fn update_client_disable(
-    text: &str,
-    name: &str,
-    disable: bool,
-) -> Result<String, String> {
-    edit_named_tables(text, "clients", name, |_| {
-        vec![("disable_filtering", disable.then(|| "true".to_string()))]
-    })?
-    .ok_or_else(|| format!("Client not found: {name}"))
-}
-
-/// Lists `id` in the `client_ids` of the client entries named `name`.
-pub(crate) fn add_client_id(text: &str, name: &str, id: &str) -> Result<String, String> {
-    edit_named_tables(text, "clients", name, |client| {
-        let mut ids = client.strings("client_ids");
-        ids.push(id);
-        vec![("client_ids", Some(toml_string_array(&ids)))]
-    })?
-    .ok_or_else(|| format!("Client not found: {name}"))
-}
-
-/// Removes `id`, however it is spelled, from the `client_ids` of every client entry, and returns
-/// the new text and how many entries listed it.
-pub(crate) fn remove_client_id(text: &str, id: &str) -> Result<(String, usize), String> {
-    let id = onetdns_core::canonical_client_id(id);
-    edit_array_tables(text, "clients", |client| {
-        let listed = client.strings("client_ids");
-        let kept: Vec<&str> = listed
-            .iter()
-            .copied()
-            .filter(|listed| onetdns_core::canonical_client_id(listed) != id)
-            .collect();
-        if kept.len() == listed.len() {
-            return Vec::new();
-        }
-        vec![(
-            "client_ids",
-            (!kept.is_empty()).then(|| toml_string_array(&kept)),
-        )]
-    })
-}
-
-/// Writes `to` where the client entries named `name` list `from`, in `mac` or `client_ids`, however
-/// it is spelled: a device that made up a new hardware address keeps its policy.
-pub(crate) fn replace_client_mac(
-    text: &str,
-    name: &str,
-    from: [u8; 6],
-    to: [u8; 6],
-) -> Result<String, String> {
-    use onetdns_core::mac::{parse_mac, MacText};
-    let to_text = MacText::new(to);
-    let mut named = false;
-    let (out, changed) = edit_array_tables(text, "clients", |client| {
-        if !client.is_named(name) {
-            return Vec::new();
-        }
-        named = true;
-        ["mac", "client_ids"]
-            .into_iter()
-            .filter_map(|key| {
-                let listed = client.strings(key);
-                let mut placed =
-                    from != to && listed.iter().any(|value| parse_mac(value) == Some(to));
-                let mut replaced = false;
-                let written: Vec<&str> = listed
-                    .iter()
-                    .filter_map(|&value| {
-                        if parse_mac(value) != Some(from) {
-                            return Some(value);
-                        }
-                        replaced = true;
-                        (!std::mem::replace(&mut placed, true)).then_some(to_text.as_str())
-                    })
-                    .collect();
-                replaced.then(|| (key, Some(toml_string_array(&written))))
-            })
-            .collect()
-    })?;
-    if !named {
-        return Err(format!("Client not found: {name}"));
-    }
-    if changed == 0 {
-        return Err(format!(
-            "Client {name} does not list {}",
-            MacText::new(from)
-        ));
-    }
-    Ok(out)
-}
-
-/// Appends the first admin account at the end of the text: a table array entry inserted midway
-/// would capture the keys after it. Fails when a `users` entry already exists, so it is only for
-/// creating the first account.
-pub(crate) fn append_user_block(text: &str, name: &str, hash: &str) -> Result<String, String> {
-    let entries = onetdns_config::toml::top_entries(text)?;
-    if toml_blocks(&entries)
-        .iter()
-        .any(|block| block.is_array && block.root == "users")
-    {
-        return Err("A user account already exists".to_string());
-    }
-    let mut out = text.to_string();
-    if !out.is_empty() && !out.ends_with('\n') {
-        out.push('\n');
-    }
-    if !out.is_empty() {
-        out.push('\n');
-    }
-    out.push_str("[[users]]\n");
-    out.push_str(&format!("name = {}\n", toml_quote(name)));
-    out.push_str(&format!("password_hash = {}\n", toml_quote(hash)));
-    out.push_str("role = \"admin\"\n");
-    Ok(out)
-}
-
-pub(crate) fn rewrite_user_password_hash(
-    text: &str,
-    name: &str,
-    hash: &str,
-) -> Result<String, String> {
-    edit_named_tables(text, "users", name, |_| {
-        vec![
-            ("password_hash", Some(toml_quote(hash))),
-            ("password", None),
-        ]
-    })?
-    .ok_or_else(|| format!("User not found: {name}"))
-}
-
 pub(crate) fn toml_string_array<T: AsRef<str>>(values: &[T]) -> String {
     let items: Vec<String> = values
         .iter()
@@ -934,7 +610,6 @@ pub(crate) fn toml_string_array<T: AsRef<str>>(values: &[T]) -> String {
 mod tests {
     use super::*;
     use onetdns_config::Config;
-    use onetdns_core::test_scratch::ScratchDir;
 
     #[test]
     fn token_ids_are_stable_without_exposing_token_contents() {
@@ -987,251 +662,27 @@ mod tests {
     }
 
     #[test]
-    fn persist_subscriptions_rewrites_key_preserving_rest() {
-        let dir = ScratchDir::new();
-
-        let p = dir.join("persist-a.toml");
-        std::fs::write(
-            &p,
-            "# my config\nlisten = [\"0.0.0.0:53\"]\nblocklist_urls = [\"https://old/list.txt\"]\nupstreams = [\"1.1.1.1\"]\n\n[[clients]]\nname = \"kid\"\n",
-        )
-        .unwrap();
-        persist_config_string_array(
-            &p,
-            "blocklist_urls",
-            &[
-                "https://new/a.txt".to_string(),
-                "https://new/b.txt".to_string(),
-            ],
-        )
-        .unwrap();
-        let after = std::fs::read_to_string(&p).unwrap();
-        assert!(after.contains("blocklist_urls = [\"https://new/a.txt\", \"https://new/b.txt\"]"));
-        assert!(!after.contains("old/list.txt"), "기존 값 제거");
-        assert!(after.contains("# my config") && after.contains("upstreams = [\"1.1.1.1\"]"));
-        assert!(after.contains("[[clients]]") && after.contains("name = \"kid\""));
-
-        assert!(onetdns_config::Config::from_toml_str(&after).is_ok());
-
-        let p2 = dir.join("persist-b.toml");
-        std::fs::write(
-            &p2,
-            "listen = [\"0.0.0.0:53\"]\n\n[[clients]]\nname = \"x\"\n",
-        )
-        .unwrap();
-        persist_config_string_array(&p2, "blocklist_urls", &["https://x/y.txt".to_string()])
-            .unwrap();
-        let after2 = std::fs::read_to_string(&p2).unwrap();
-        assert!(after2.contains("blocklist_urls = [\"https://x/y.txt\"]"));
-        let urls_at = after2.find("blocklist_urls").unwrap();
-        let clients_at = after2.find("[[clients]]").unwrap();
-        assert!(urls_at < clients_at, "키는 테이블 헤더 앞에 위치");
-        assert!(onetdns_config::Config::from_toml_str(&after2).is_ok());
-
-        let p3 = dir.join("persist-c.toml");
-        std::fs::write(
-            &p3,
-            "blocklist_urls = [\n  \"https://a\",\n  \"https://b\"\n]\nupstreams = [\"9.9.9.9\"]\n",
-        )
-        .unwrap();
-        persist_config_string_array(&p3, "blocklist_urls", &["https://only.txt".to_string()])
-            .unwrap();
-        let after3 = std::fs::read_to_string(&p3).unwrap();
-        assert!(after3.contains("blocklist_urls = [\"https://only.txt\"]"));
-        assert!(
-            !after3.contains("https://a") && !after3.contains("https://b"),
-            "이전 다중 줄 값 제거"
-        );
-        assert!(after3.contains("upstreams = [\"9.9.9.9\"]"));
-        assert!(onetdns_config::Config::from_toml_str(&after3).is_ok());
-    }
-
-    #[test]
-    fn persist_config_array_does_not_create_missing_config() {
-        let dir = ScratchDir::new();
-        let path = dir.join("persist-missing.toml");
-
-        let result =
-            persist_config_string_array(&path, "block_rules", &["blocked.example".to_string()]);
-
-        assert!(result.is_err());
-        assert!(
-            !path.exists(),
-            "읽지 못한 설정 파일을 새로 만들면 안 됩니다"
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_list_save_that_fails_after_the_rename_puts_the_previous_file_back() {
-        let dir = ScratchDir::new();
-        let path = dir.join("persist-directory-sync.toml");
-        std::fs::write(
-            &path,
-            "block_rules = []
-",
-        )
-        .unwrap();
-
-        onetdns_core::fs::FAIL_DIRECTORY_SYNC.with(|fail| fail.set(true));
-        let result =
-            persist_config_string_array(&path, "block_rules", &["blocked.example".to_string()]);
-        onetdns_core::fs::FAIL_DIRECTORY_SYNC.with(|fail| fail.set(false));
-
-        let on_disk = std::fs::read_to_string(&path).unwrap();
-        assert!(result.is_err());
+    fn rewriting_an_array_keeps_the_rest_of_the_file() {
+        let set = |text: &str, urls: &[&str]| {
+            let out = rewrite_config_string_array(text, "blocklist_urls", urls).unwrap();
+            Config::from_toml_str(&out).unwrap();
+            out
+        };
         assert_eq!(
-            on_disk,
-            "block_rules = []
-",
-            "실패를 알렸으면 다음 시작에 새 목록이 적용되면 안 됩니다"
-        );
-    }
-
-    #[test]
-    fn client_block_crud_helpers() {
-        let (block, name) = client_block_from_json(
-            "{\"name\":\"kid\",\"ids\":[\"192.168.1.5/32\"],\"tags\":[\"child\"],\"disable_filtering\":false}",
-        )
-        .unwrap();
-        assert_eq!(name, "kid");
-        assert!(block.contains("[[clients]]"));
-        assert!(block.contains("name = \"kid\""));
-        assert!(block.contains("ids = [\"192.168.1.5/32\"]"));
-        assert!(block.contains("tags = [\"child\"]"));
-        assert!(!block.contains("disable_filtering"), "false 필드는 생략");
-        assert!(
-            client_block_from_json("{\"ids\":[]}").is_err(),
-            "name 없으면 에러"
-        );
-
-        let base = "listen = [\"0.0.0.0:53\"]\n";
-        let full = format!("{base}{block}");
-        assert!(onetdns_config::Config::from_toml_str(&full).is_ok());
-        let removed = remove_client_block(&full, "kid").unwrap();
-        assert!(!removed.contains("name = \"kid\""));
-        assert!(removed.contains("listen"));
-        assert!(onetdns_config::Config::from_toml_str(&removed).is_ok());
-        assert!(
-            remove_client_block(base, "ghost").is_none(),
-            "없는 이름 → None"
-        );
-    }
-
-    #[test]
-    fn only_the_named_client_blocks_go() {
-        let text = "[[clients]]\nname = \"a\"\n\n[[clients]]\nname = \"b\"\n\n[[views]]\nname = \"a\"\n\n[[clients]]\nname = \"a\"\nids = [\"10.0.0.1\"]\n";
-        let out = remove_client_block(text, "a").unwrap();
-        assert_eq!(out.matches("[[clients]]").count(), 1, "{out}");
-        assert!(out.contains("[[clients]]\nname = \"b\"\n"), "{out}");
-        assert!(out.contains("[[views]]\nname = \"a\"\n"), "{out}");
-        assert!(!out.contains("10.0.0.1"), "{out}");
-        assert!(remove_client_block(text, "c").is_none());
-    }
-
-    #[test]
-    fn remove_client_block_matches_escaped_name() {
-        let name = "a\"b\\c";
-        let block = format!("[[clients]]\nname = {}\n", toml_quote(name));
-        let full = format!("listen = [\"0.0.0.0:53\"]\n{block}");
-        assert!(onetdns_config::Config::from_toml_str(&full).is_ok());
-        let removed = remove_client_block(&full, name).expect("escape된 이름 삭제");
-        assert!(!removed.contains("[[clients]]"));
-        assert!(removed.contains("listen"));
-    }
-
-    const TWO_CLIENTS: &str = "[[clients]]\nname = \"a\"\n# 아이 방\nids = [\"10.0.0.0/8\"]\n\n[[clients]]\nname = \"b\"\nids = [\"10.1.0.0/16\"]\n";
-
-    #[test]
-    /// The first entry a client matches decides its policy.
-    fn turning_filtering_off_leaves_the_client_entry_in_place() {
-        let off = update_client_disable(TWO_CLIENTS, "a", true).unwrap();
-        assert_eq!(
-            off,
-            "[[clients]]\nname = \"a\"\n# 아이 방\nids = [\"10.0.0.0/8\"]\ndisable_filtering = true\n\n[[clients]]\nname = \"b\"\nids = [\"10.1.0.0/16\"]\n"
+            set(
+                "# my config\nblocklist_urls = [\n  \"https://old/a\",\n  \"https://old/b\"\n]\nupstreams = [\"1.1.1.1\"]\n\n[[clients]]\nname = \"kid\"\n",
+                &["https://new/a", "https://new/b"]
+            ),
+            "# my config\nblocklist_urls = [\"https://new/a\", \"https://new/b\"]\nupstreams = [\"1.1.1.1\"]\n\n[[clients]]\nname = \"kid\"\n"
         );
         assert_eq!(
-            update_client_disable(&off, "a", false).unwrap(),
-            TWO_CLIENTS
+            set(
+                "cache_size = 4096\n\n[[clients]]\nname = \"x\"\n",
+                &["https://x/y"]
+            ),
+            "cache_size = 4096\n\nblocklist_urls = [\"https://x/y\"]\n[[clients]]\nname = \"x\"\n",
+            "테이블 앞에 적어야 최상위 키로 읽힙니다"
         );
-        assert!(update_client_disable(TWO_CLIENTS, "c", true).is_err());
-    }
-
-    #[test]
-    fn a_client_id_is_listed_and_unlisted_in_place() {
-        let token = "token:".to_string() + &"a".repeat(64);
-        let listed = add_client_id(TWO_CLIENTS, "b", &token).unwrap();
-        let listed = add_client_id(&listed, "a", "mtls:04ab").unwrap();
-        let listed = add_client_id(&listed, "a", &token.to_ascii_uppercase()).unwrap();
-        let cfg = Config::from_toml_str(&listed).unwrap();
-        let ids: Vec<_> = cfg.clients.iter().map(|c| c.client_ids.clone()).collect();
-        assert_eq!(
-            ids,
-            [
-                vec!["mtls:04ab".to_string(), token.to_ascii_uppercase()],
-                vec![token.clone()]
-            ]
-        );
-        assert!(listed.contains("# 아이 방"), "{listed}");
-
-        let (unlisted, count) = remove_client_id(&listed, &token).unwrap();
-        assert_eq!(
-            count, 2,
-            "표기와 상관없이 나열한 항목에서 모두 빠져야 합니다"
-        );
-        let cfg = Config::from_toml_str(&unlisted).unwrap();
-        assert_eq!(cfg.clients[0].client_ids, ["mtls:04ab"]);
-        assert!(
-            !unlisted.contains("client_ids = []"),
-            "마지막 ID 가 빠지면 키도 빠져야 합니다: {unlisted}"
-        );
-        assert_eq!(remove_client_id(&unlisted, &token).unwrap().1, 0);
-        assert!(add_client_id(TWO_CLIENTS, "c", &token).is_err());
-    }
-
-    #[test]
-    fn a_new_hardware_address_takes_the_place_of_the_old_one() {
-        let text = "[[clients]]\nname = \"a\"\n# 아이 방\nmac = [\"AA-BB-CC-DD-EE-0F\", \"02:00:00:00:00:01\"]\nclient_ids = [\"aa:bb:cc:dd:ee:0f\", \"mtls:04ab\"]\n\n[[clients]]\nname = \"b\"\nmac = [\"aa:bb:cc:dd:ee:0f\"]\n";
-        let (from, to) = ([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x0f], [0xda, 0, 0, 0, 0, 2]);
-        let replaced = replace_client_mac(text, "a", from, to).unwrap();
-        let cfg = Config::from_toml_str(&replaced).unwrap();
-        assert_eq!(
-            cfg.clients[0].mac,
-            ["da:00:00:00:00:02", "02:00:00:00:00:01"]
-        );
-        assert_eq!(
-            cfg.clients[0].client_ids,
-            ["da:00:00:00:00:02", "mtls:04ab"]
-        );
-        assert_eq!(
-            cfg.clients[1].mac,
-            ["aa:bb:cc:dd:ee:0f"],
-            "다른 항목은 그대로 두어야 합니다"
-        );
-        assert!(replaced.contains("# 아이 방"), "{replaced}");
-
-        let merged = replace_client_mac(&replaced, "a", [0x02, 0, 0, 0, 0, 1], to).unwrap();
-        assert_eq!(
-            Config::from_toml_str(&merged).unwrap().clients[0].mac,
-            ["da:00:00:00:00:02"],
-            "이미 적힌 주소로 바꾸면 하나만 남아야 합니다"
-        );
-        assert!(replace_client_mac(text, "c", from, to).is_err());
-        assert!(
-            replace_client_mac(text, "a", [0x06, 0, 0, 0, 0, 9], to).is_err(),
-            "적히지 않은 주소는 바꿀 수 없어야 합니다"
-        );
-    }
-
-    #[test]
-    fn a_new_password_hash_replaces_the_password_even_after_a_last_line_without_a_newline() {
-        let text = "[[users]]\nname = \"admin\"\npassword = \"plain\"\nrole = \"admin\"";
-        let out = rewrite_user_password_hash(text, "admin", "$argon2id$x").unwrap();
-        assert_eq!(
-            out,
-            "[[users]]\nname = \"admin\"\nrole = \"admin\"\npassword_hash = \"$argon2id$x\"\n"
-        );
-        assert!(rewrite_user_password_hash(text, "ghost", "h").is_err());
     }
 
     #[test]

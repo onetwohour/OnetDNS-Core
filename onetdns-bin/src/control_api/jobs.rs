@@ -1,7 +1,58 @@
 //! Progress of the management API's long-running jobs, kept across generations and handed over to
 //! a successor process.
 
+use std::sync::Arc;
+
+use onetdns_control::ApiResponse;
 use onetdns_core::MutexExt;
+
+use super::subscriptions::error_response;
+use super::ControlDeps;
+use crate::threads::track_service_thread;
+
+impl ControlDeps {
+    /// Runs `work` on its own thread; the response carries the job id.
+    pub(super) fn start_job(
+        self: &Arc<Self>,
+        kind: &'static str,
+        work: impl FnOnce(&Self) -> Result<(), String> + Send + 'static,
+    ) -> ApiResponse {
+        match self.run_job(kind, work) {
+            Ok(id) => (
+                "200 OK",
+                "application/json",
+                format!("{{\"id\":{id},\"status\":\"running\"}}"),
+            ),
+            Err(error) => error_response("503 Service Unavailable", &error),
+        }
+    }
+
+    pub(super) fn run_job(
+        self: &Arc<Self>,
+        kind: &'static str,
+        work: impl FnOnce(&Self) -> Result<(), String> + Send + 'static,
+    ) -> Result<u64, String> {
+        let id = self.jobs.create(kind).ok_or("Too many jobs are running")?;
+        let deps = Arc::clone(self);
+        let spawned = std::thread::Builder::new()
+            .name(format!("{kind}-{id}"))
+            .spawn(move || match work(&deps) {
+                Ok(()) => deps.jobs.finish(id, true, String::new()),
+                Err(error) => deps.jobs.finish(id, false, error),
+            });
+        match spawned {
+            Ok(thread) => {
+                track_service_thread(&self.service_threads, thread);
+                Ok(id)
+            }
+            Err(error) => {
+                let message = format!("Could not start the job thread: {error}");
+                self.jobs.finish(id, false, message.clone());
+                Err(message)
+            }
+        }
+    }
+}
 
 /// Progress of long-running jobs.
 pub(crate) struct JobRegistry {

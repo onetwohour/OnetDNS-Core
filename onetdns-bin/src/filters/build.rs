@@ -1,19 +1,22 @@
 //! Builds the filter engine from every rule source, and checks a config for what a build would
 //! reject.
 
-use std::path::PathBuf;
+use std::io::Read;
+use std::path::Path;
+use std::time::SystemTime;
 
 use onetdns_config::Config;
-use onetdns_filter::services::{Catalog, Service};
-use onetdns_filter::{BlockEngine, EngineParts};
+use onetdns_filter::services::{self, Catalog, Service};
+use onetdns_filter::{
+    BlockEngine, ClientPolicy, EngineParts, ParsedListStore, SubscriptionSource, MAX_LIST_BYTES,
+};
 
 use super::compiled_cache::{
     compiled_filter_fingerprint, load_compiled_filter_cache, save_compiled_filter_cache,
-    CompiledFilterInputs, ParsedListDir,
+    ParsedListDir,
 };
 use super::config_rules::merge_config_filters;
-use super::download::blocklist_cache_key;
-use super::SubMeta;
+use super::sources::{self, Kind, ListCopy, SourceStore};
 use crate::native;
 use crate::native::config::{days_mask, map_block, parse_hhmm};
 
@@ -28,26 +31,9 @@ fn named_services<'c>(catalog: &'c Catalog, names: &[String]) -> Result<Vec<&'c 
         .collect()
 }
 
-pub(crate) struct FilterBuildInputs<'a> {
-    pub(crate) blocked_services: &'a [String],
-    pub(crate) subscriptions: &'a [SubMeta],
-    /// Block rules from the config.
-    pub(crate) overlay_block: &'a [String],
-    /// Allow rules from the config.
-    pub(crate) overlay_allow: &'a [String],
-    /// Suffixes answered with REFUSED.
-    pub(crate) refused_domains: &'a [String],
-    /// Downloaded RPZ texts.
-    pub(crate) rpz_texts: &'a [String],
-    pub(crate) compiled_filter_cache: Option<&'a std::path::Path>,
-    pub(crate) subscription_cache_dir: Option<&'a std::path::Path>,
-    /// Asked between lists and sets; true abandons the build.
-    pub(crate) stop: &'a dyn Fn() -> bool,
-}
-
 /// Inside a `service_schedule` window only the service rules are lifted; blocklists and user
 /// rules still apply.
-pub(crate) fn service_blocking_paused(cfg: &Config, now: std::time::SystemTime) -> bool {
+pub(super) fn service_blocking_paused(cfg: &Config, now: SystemTime) -> bool {
     let windows = cfg
         .service_schedule
         .iter()
@@ -65,131 +51,126 @@ pub(crate) fn service_blocking_paused(cfg: &Config, now: std::time::SystemTime) 
     native::Schedule { windows }.is_active(now)
 }
 
+/// An engine that is not running yet.
+pub(crate) struct BuiltFilter {
+    pub(super) engine: BlockEngine,
+    /// Whether it was built inside a `service_schedule` window.
+    pub(super) services_paused: bool,
+}
+
 /// Compiles every rule source into one engine, so the query path takes no lock and does not
-/// allocate.
-#[expect(clippy::too_many_lines)]
-pub(crate) fn build_filter_engine_for_config(
+/// allocate. `stop` is asked between lists and sets; true abandons the build.
+pub(crate) fn build_filter(
     config: &Config,
-    input: &FilterBuildInputs<'_>,
-) -> Result<BlockEngine, String> {
-    let blocked_services = input.blocked_services;
-    let subscriptions = input.subscriptions;
-    let overlay_block = input.overlay_block;
-    let overlay_allow = input.overlay_allow;
-    let refused_domains = input.refused_domains;
-    let rpz_texts = input.rpz_texts;
-    let compiled_filter_cache = input.compiled_filter_cache;
-    let subscription_cache_dir = input.subscription_cache_dir;
-    let services_paused = service_blocking_paused(config, std::time::SystemTime::now());
-    let catalog = onetdns_filter::services::current();
-    let service_rules = if services_paused {
+    store: &SourceStore,
+    stop: &dyn Fn() -> bool,
+) -> Result<BuiltFilter, String> {
+    let services_paused = service_blocking_paused(config, SystemTime::now());
+    let catalog = services::current();
+    let service_rules: Vec<String> = if services_paused {
         Vec::new()
     } else {
-        named_services(&catalog, blocked_services)?
+        named_services(&catalog, &config.blocked_services)?
             .into_iter()
             .flat_map(Service::rules)
             .collect()
     };
-    let fingerprint = compiled_filter_fingerprint(&CompiledFilterInputs {
-        blocklists: &config.blocklists,
-        allowlists: &config.allowlists,
-        service_rules: &service_rules,
-        subscriptions,
-        subscription_cache_dir,
-        overlay_block,
-        overlay_allow,
-        rewrites: &config.rewrites,
-        local_zones: &config.local_zones,
-        refused_domains,
-        rpz_files: &config.rpz_files,
-        rpz_texts,
-    });
-    let cached =
-        compiled_filter_cache.and_then(|path| load_compiled_filter_cache(path, fingerprint));
-    let parts = if let Some(parts) = cached {
-        onetdns_core::debug!(event = "filter.cache_loaded", "Loaded prebuilt blocklist");
-        parts
-    } else {
-        let disk_subscription_files: Vec<Option<PathBuf>> = subscriptions
-            .iter()
-            .map(|meta| {
-                subscription_cache_dir
-                    .map(|dir| dir.join(blocklist_cache_key(&meta.url)))
-                    .filter(|path| path.is_file())
-            })
-            .collect();
-        let subscription_sources: Vec<onetdns_filter::SubscriptionSource<'_>> = subscriptions
-            .iter()
-            .zip(&disk_subscription_files)
-            .map(|(meta, file)| onetdns_filter::SubscriptionSource {
-                name: &meta.url,
-                rules: match file {
-                    Some(path) => onetdns_filter::SubscriptionRules::File(path),
-                    None => onetdns_filter::SubscriptionRules::Lines(&meta.lines),
-                },
-            })
-            .collect();
+    let policies = client_policies(config, &catalog, services_paused)?;
+    let lists = store.copies(sources::active(config));
+    let parts = compiled_parts(config, &service_rules, &lists, store.dir(), stop)?;
+    let engine = BlockEngine::new(parts, map_block(config))
+        .with_clients(policies)
+        .with_hit_tracking(config.track_rule_hits);
+    Ok(BuiltFilter {
+        engine,
+        services_paused,
+    })
+}
 
-        for meta in subscriptions {
-            let cached = subscription_cache_dir
-                .is_some_and(|dir| dir.join(blocklist_cache_key(&meta.url)).is_file());
-            if !cached && meta.lines.is_empty() {
-                onetdns_core::warn!(
-                    event = "filter.subscription_unavailable",
-                    url = %meta.url,
-                    "Subscription cache file is missing; this blocklist's rules are not applied"
-                );
-            }
-        }
-        let mut extra_block: Vec<&str> = service_rules.iter().map(String::as_str).collect();
-        extra_block.extend(overlay_block.iter().map(String::as_str));
-        let overlay_allow_refs: Vec<&str> = overlay_allow.iter().map(String::as_str).collect();
-        let mut parsed_lists = compiled_filter_cache
-            .and_then(|path| path.parent())
-            .map(|dir| ParsedListDir::new(dir.join("parsed-lists")));
-        let mut parts = onetdns_filter::load_parts_with_store(
-            &config.blocklists,
-            &config.allowlists,
-            &subscription_sources,
-            &extra_block,
-            &overlay_allow_refs,
-            parsed_lists
-                .as_mut()
-                .map(|store| store as &mut dyn onetdns_filter::ParsedListStore),
-            input.stop,
-            |parts| {
-                merge_config_filters(
-                    parts,
-                    &config.rewrites,
-                    &config.local_zones,
-                    refused_domains,
-                    &config.rpz_files,
-                )
-                .map_err(std::io::Error::other)?;
-                for text in rpz_texts {
-                    onetdns_filter::parse_rpz_text(text, parts);
-                }
-                Ok(())
-            },
-        )
-        .map_err(|error| error.to_string())?;
-        if let Some(parsed_lists) = &parsed_lists {
-            parsed_lists.remove_unused();
-        }
-        if let Some(path) = compiled_filter_cache {
-            save_compiled_filter_cache(path, &mut parts, fingerprint);
-        }
-        parts
+/// The rules of the lists and of the config, read from the cache in `dir` while that still matches.
+fn compiled_parts(
+    config: &Config,
+    service_rules: &[String],
+    lists: &[ListCopy],
+    dir: Option<&Path>,
+    stop: &dyn Fn() -> bool,
+) -> Result<EngineParts, String> {
+    let Some(dir) = dir else {
+        return compile(config, service_rules, lists, None, stop);
     };
+    let cache = dir.join("compiled-filter.bin");
+    let fingerprint = compiled_filter_fingerprint(config, service_rules, lists);
+    if let Some(parts) = load_compiled_filter_cache(&cache, fingerprint) {
+        onetdns_core::debug!(event = "filter.cache_loaded", "Loaded prebuilt blocklist");
+        return Ok(parts);
+    }
+    let mut parsed_lists = ParsedListDir::new(dir.join("parsed-lists"));
+    let mut parts = compile(config, service_rules, lists, Some(&mut parsed_lists), stop)?;
+    parsed_lists.remove_unused();
+    save_compiled_filter_cache(&cache, &mut parts, fingerprint);
+    Ok(parts)
+}
 
-    let policies = config
+fn compile(
+    config: &Config,
+    service_rules: &[String],
+    lists: &[ListCopy],
+    parsed_lists: Option<&mut dyn ParsedListStore>,
+    stop: &dyn Fn() -> bool,
+) -> Result<EngineParts, String> {
+    let of_kind = |kind| lists.iter().filter(move |list| list.source.kind == kind);
+    let subscriptions: Vec<SubscriptionSource<'_>> = of_kind(Kind::Blocklist)
+        .map(|list| SubscriptionSource {
+            name: &list.source.url,
+            path: &list.path,
+        })
+        .collect();
+    let block_rules = service_rules.iter().chain(&config.block_rules);
+    let block_rules: Vec<&str> = block_rules.map(String::as_str).collect();
+    let allow_rules: Vec<&str> = config.allow_rules.iter().map(String::as_str).collect();
+    onetdns_filter::load_parts_with_store(
+        &config.blocklists,
+        &config.allowlists,
+        &subscriptions,
+        &block_rules,
+        &allow_rules,
+        parsed_lists,
+        stop,
+        |parts| {
+            merge_config_filters(
+                parts,
+                &config.rewrites,
+                &config.local_zones,
+                &config.refused_domains,
+                &config.rpz_files,
+            )
+            .map_err(std::io::Error::other)?;
+            for feed in of_kind(Kind::Rpz) {
+                let mut text = String::new();
+                feed.open()?
+                    .take(MAX_LIST_BYTES)
+                    .read_to_string(&mut text)?;
+                onetdns_filter::parse_rpz_text(&text, parts);
+            }
+            Ok(())
+        },
+    )
+    .map_err(|error| error.to_string())
+}
+
+fn client_policies(
+    config: &Config,
+    catalog: &Catalog,
+    services_paused: bool,
+) -> Result<Vec<ClientPolicy>, String> {
+    config
         .clients
         .iter()
-        .map(|client| -> Result<_, String> {
+        .map(|client| {
             let ids = client.matched_ids().map(String::from).collect();
             let mut block: Vec<String> = client.blocked_domains().map(String::from).collect();
             if !services_paused {
-                let services = named_services(&catalog, &client.blocked_services)?;
+                let services = named_services(catalog, &client.blocked_services)?;
                 block.extend(
                     services
                         .iter()
@@ -197,7 +178,7 @@ pub(crate) fn build_filter_engine_for_config(
                 );
             }
             let allow: Vec<String> = client.allowed_domains().map(String::from).collect();
-            Ok(onetdns_filter::ClientPolicy::with_options(
+            Ok(ClientPolicy::with_options(
                 client.ids.clone(),
                 ids,
                 client.tags.clone(),
@@ -209,11 +190,7 @@ pub(crate) fn build_filter_engine_for_config(
             .named(&client.name)
             .with_log_flags(client.ignore_querylog, client.ignore_stats))
         })
-        .collect::<Result<Vec<_>, _>>()?;
-
-    Ok(BlockEngine::new(parts, map_block(config))
-        .with_clients(policies)
-        .with_hit_tracking(config.track_rule_hits))
+        .collect()
 }
 
 /// Checks what a filter build can reject, except list files, without paying for the lists.
@@ -239,6 +216,13 @@ mod tests {
     use onetdns_core::mac::MacText;
     use onetdns_core::test_scratch::ScratchDir;
     use onetdns_core::{ClientId, ClientInfo, FilterEngine, FilterVerdict, Transport};
+
+    /// The engine that `config` builds in a directory of its own.
+    fn engine_for(config: &Config) -> Result<BlockEngine, String> {
+        let dir = ScratchDir::new();
+        let store = SourceStore::offline(&dir.join("lists"));
+        build_filter(config, &store, &|| false).map(|built| built.engine)
+    }
 
     #[test]
     fn a_deferred_change_is_rejected_for_what_a_build_would_reject() {
@@ -276,64 +260,41 @@ mod tests {
     #[test]
     fn invalid_filter_sources_and_services_cannot_fail_open() {
         let dir = ScratchDir::new();
-        assert!(named_services(
-            &onetdns_filter::services::current(),
-            &["unknown-service".to_string()]
-        )
-        .is_err());
-
-        let mut config = Config::default();
-        config.blocklists.push(dir.join("missing-filter.list"));
-        let input = FilterBuildInputs {
-            blocked_services: &[],
-            subscriptions: &[],
-            overlay_block: &[],
-            overlay_allow: &[],
-            refused_domains: &[],
-            rpz_texts: &[],
-            compiled_filter_cache: None,
-            subscription_cache_dir: None,
-            stop: &|| false,
+        let missing_list = Config {
+            blocklists: vec![dir.join("missing-filter.list")],
+            ..Config::default()
         };
-        assert!(build_filter_engine_for_config(&config, &input).is_err());
+        assert!(engine_for(&missing_list).is_err());
 
-        config.blocklists.clear();
-        config.clients.push(onetdns_config::ClientConfig {
-            name: "restricted".to_string(),
+        let unknown_service = Config {
             blocked_services: vec!["unknown-service".to_string()],
-            ..Default::default()
-        });
-        assert!(build_filter_engine_for_config(&config, &input).is_err());
+            ..Config::default()
+        };
+        assert!(engine_for(&unknown_service).is_err());
+
+        let unknown_client_service = Config {
+            clients: vec![onetdns_config::ClientConfig {
+                name: "restricted".to_string(),
+                blocked_services: vec!["unknown-service".to_string()],
+                ..Default::default()
+            }],
+            ..Config::default()
+        };
+        assert!(engine_for(&unknown_client_service).is_err());
     }
 
     #[test]
     fn service_schedule_pauses_only_service_rules() {
-        let services = vec!["youtube".to_string()];
-        let kept = vec!["||kept.example^".to_string()];
-        let input = FilterBuildInputs {
-            blocked_services: &services,
-            subscriptions: &[],
-            overlay_block: &kept,
-            overlay_allow: &[],
-            refused_domains: &[],
-            rpz_texts: &[],
-            compiled_filter_cache: None,
-            subscription_cache_dir: None,
-            stop: &|| false,
+        let mut config = Config {
+            blocked_services: vec!["youtube".to_string()],
+            block_rules: vec!["||kept.example^".to_string()],
+            ..Config::default()
         };
-        let mut config = Config::default();
-        let blocking = build_filter_engine_for_config(&config, &input)
-            .unwrap()
-            .block_count();
+        let blocking = engine_for(&config).unwrap().block_count();
 
         config.service_schedule = paused_all_day();
-        assert!(service_blocking_paused(
-            &config,
-            std::time::SystemTime::now()
-        ));
-        let paused = build_filter_engine_for_config(&config, &input)
-            .unwrap()
-            .block_count();
+        assert!(service_blocking_paused(&config, SystemTime::now()));
+        let paused = engine_for(&config).unwrap().block_count();
         assert!(paused < blocking, "{paused} < {blocking}");
         assert!(paused >= 1, "사용자 규칙은 남아야 한다");
     }
@@ -348,22 +309,6 @@ mod tests {
                 end: end.to_string(),
             })
             .collect()
-    }
-
-    /// The engine `config` builds with no list files or user rules.
-    fn engine_for(config: &Config) -> BlockEngine {
-        let input = FilterBuildInputs {
-            blocked_services: &[],
-            subscriptions: &[],
-            overlay_block: &[],
-            overlay_allow: &[],
-            refused_domains: &[],
-            rpz_texts: &[],
-            compiled_filter_cache: None,
-            subscription_cache_dir: None,
-            stop: &|| false,
-        };
-        build_filter_engine_for_config(config, &input).unwrap()
     }
 
     fn from_address(source: &str) -> ClientInfo<'static> {
@@ -389,7 +334,7 @@ mod tests {
             block: vec!["tracker.example".to_string()],
             ..Default::default()
         });
-        let engine = engine_for(&config);
+        let engine = engine_for(&config).unwrap();
         let device = |mac: [u8; 6]| ClientInfo {
             client_id: Some(ClientId::Neighbor(MacText::new(mac))),
             ..from_address("192.0.2.1")
@@ -427,7 +372,7 @@ mod tests {
             blocked_services: vec!["youtube".to_string()],
             ..Default::default()
         });
-        let engine = engine_for(&config);
+        let engine = engine_for(&config).unwrap();
         let catalog = onetdns_filter::services::current();
         let name = format!("www.{}", catalog.get("youtube").unwrap().domains[0]);
         let kid = from_address("192.0.2.1");
@@ -444,11 +389,9 @@ mod tests {
         );
 
         config.service_schedule = paused_all_day();
+        let paused = engine_for(&config).unwrap();
         assert!(
-            matches!(
-                verdict_for(&engine_for(&config), &name, &kid),
-                FilterVerdict::Allow
-            ),
+            matches!(verdict_for(&paused, &name, &kid), FilterVerdict::Allow),
             "서비스 차단을 멈춘 시간에는 프로필에 적은 서비스도 막지 않아야 합니다"
         );
     }
@@ -463,7 +406,7 @@ mod tests {
             allow: vec!["@@||ok.tracker.example^".to_string()],
             ..Default::default()
         });
-        let engine = engine_for(&config);
+        let engine = engine_for(&config).unwrap();
         let kid = from_address("192.0.2.1");
         assert!(
             matches!(
@@ -494,22 +437,18 @@ mod tests {
         let dir = ScratchDir::new();
         let file = dir.join("rpz-order.rpz");
         std::fs::write(&file, "kept.test CNAME rpz-passthru.\n").unwrap();
-        let mut config = Config::default();
-        config.rpz_files.push(file.clone());
-        let downloaded = ["kept.test CNAME .\nfetched.test CNAME .\n".to_string()];
-        let input = FilterBuildInputs {
-            blocked_services: &[],
-            subscriptions: &[],
-            overlay_block: &[],
-            overlay_allow: &[],
-            refused_domains: &[],
-            rpz_texts: &downloaded,
-            compiled_filter_cache: None,
-            subscription_cache_dir: None,
-            stop: &|| false,
+        let feed = sources::Source {
+            kind: Kind::Rpz,
+            url: "https://zones.example/policy.rpz".to_string(),
         };
-        let engine = build_filter_engine_for_config(&config, &input);
-        let engine = engine.unwrap();
+        let config = Config {
+            rpz_files: vec![file],
+            rpz_urls: vec![feed.url.clone()],
+            ..Config::default()
+        };
+        let store = SourceStore::offline(&dir.join("lists"));
+        store.save(&feed, "kept.test CNAME .\nfetched.test CNAME .\n");
+        let engine = build_filter(&config, &store, &|| false).unwrap().engine;
         let client = from_address("192.0.2.1");
         assert!(
             matches!(

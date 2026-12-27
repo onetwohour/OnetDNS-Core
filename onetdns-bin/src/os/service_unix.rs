@@ -5,7 +5,6 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::atomic_file::with_rollback_result;
 use crate::error::BoxResult;
 
 #[cfg(target_os = "linux")]
@@ -38,13 +37,7 @@ pub(crate) fn install(config: Option<PathBuf>) -> BoxResult<String> {
     let path = Path::new(DEFINITION_PATH);
     write_new(path, &text)?;
     if let Err(error) = register() {
-        let removed = std::fs::remove_file(path).map_err(|error| error.to_string());
-        return Err(with_rollback_result(
-            error,
-            "Could not remove the service definition",
-            removed,
-        )
-        .into());
+        return Err(remove_after(error, path).into());
     }
     Ok(format!(
         "Installed service '{SERVICE_NAME}'; it starts automatically from the next boot. To start it now, run: {START_COMMAND}"
@@ -80,6 +73,17 @@ fn utf8(path: &Path) -> Result<&str, String> {
         .ok_or_else(|| format!("The path is not valid UTF-8: {}", path.display()))
 }
 
+/// Removes the definition an install failed with, and returns the error to report.
+fn remove_after(error: String, path: &Path) -> String {
+    match std::fs::remove_file(path) {
+        Ok(()) => error,
+        Err(left) => format!(
+            "{error}; could not remove {} either: {left}",
+            path.display()
+        ),
+    }
+}
+
 fn write_new(path: &Path, text: &str) -> Result<(), String> {
     let mut file = std::fs::OpenOptions::new()
         .write(true)
@@ -92,15 +96,8 @@ fn write_new(path: &Path, text: &str) -> Result<(), String> {
             }
             _ => format!("Could not write {}: {error}", path.display()),
         })?;
-    if let Err(error) = file.write_all(text.as_bytes()) {
-        let removed = std::fs::remove_file(path).map_err(|error| error.to_string());
-        return Err(with_rollback_result(
-            format!("Could not write {}: {error}", path.display()),
-            "Could not remove the partial file",
-            removed,
-        ));
-    }
-    Ok(())
+    file.write_all(text.as_bytes())
+        .map_err(|error| remove_after(format!("Could not write {}: {error}", path.display()), path))
 }
 
 fn run(tool: &str, mut command: Command) -> Result<(), String> {

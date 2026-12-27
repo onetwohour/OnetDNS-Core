@@ -174,7 +174,7 @@ fn load_from_files(
         &[c],
         &[SubscriptionSource {
             name: "https://lists.example/d.txt",
-            rules: SubscriptionRules::File(&d),
+            path: &d,
         }],
         EXTRA_BLOCK,
         EXTRA_ALLOW,

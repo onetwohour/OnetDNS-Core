@@ -2,11 +2,13 @@
 //! set of engine parts.
 
 use std::collections::{BinaryHeap, HashSet};
+use std::io::BufReader;
+use std::path::Path;
 
-use super::file::{open_validated_list_file, parse_validated_list_file, RulesDigest};
+use super::file::{open_validated_list_file, read_list, RulesDigest};
 use super::place::{apply_badfilter, plain_set, Accum, Kind, Placement, Slot};
 use super::rule::parse_line;
-use super::{checkpoint, ParsedListStore, SubscriptionRules};
+use super::{checkpoint, ParsedListStore};
 use crate::compact::{reverse_cmp, CompactDomainMap, SourceTable, SourceTableBuilder};
 use crate::engine::{DomainSet, EngineParts};
 use crate::table::{DomainTable, KeyRun};
@@ -82,20 +84,11 @@ impl ParsedList {
 
 /// `label` names the kind of list in errors.
 pub(super) fn load_list(
-    rules: &SubscriptionRules<'_>,
+    path: &Path,
     allow: bool,
     label: &str,
     store: &mut Option<&mut dyn ParsedListStore>,
 ) -> std::io::Result<ParsedList> {
-    let path = match rules {
-        SubscriptionRules::File(path) => *path,
-        SubscriptionRules::Lines(lines) => {
-            return ParsedList::parse(allow, |on_line| {
-                lines.iter().for_each(|line| on_line(line));
-                Ok(())
-            });
-        }
-    };
     let mut digest = store.is_some().then(|| RulesDigest::new(allow));
     let file = open_validated_list_file(path, digest.as_mut()).map_err(|error| {
         std::io::Error::new(
@@ -112,7 +105,7 @@ pub(super) fn load_list(
             return Ok(list);
         }
     }
-    let list = ParsedList::parse(allow, |on_line| parse_validated_list_file(file, on_line))
+    let list = ParsedList::parse(allow, |on_line| read_list(BufReader::new(file), on_line))
         .map_err(|error| {
             std::io::Error::new(
                 error.kind(),
