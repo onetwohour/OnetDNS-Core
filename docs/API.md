@@ -453,7 +453,7 @@ Block and allow rules, blocklist subscriptions, blocked services, safe search, r
 | GET | `/v1/filter/top-rules` | read-only | Top N rules by hits (when track_rule_hits is enabled) |
 | GET | `/v1/filter/sources` | read-only | Rule count and cumulative hits per block or allow list |
 | GET | `/v1/filter/subscriptions` | read-only | Subscriptions with title, enabled state, and rule count. Built-in lists enabled by safe browsing and parental control are included with a preset value; they are turned on and off only by those settings and cannot be deleted or disabled here |
-| POST | `/v1/filter/subscriptions` | admin | Add a blocklist subscription (admin only). The list is downloaded first and is not saved if the download fails. With background, the download and save run as a job; follow it at /v1/jobs/{id} |
+| POST | `/v1/filter/subscriptions` | admin | Add a blocklist subscription (admin only). The list is downloaded first and is not saved if the download fails. With background, the download and save run as a job; follow it at /v1/jobs/{id} and then the filter rebuild at /v1/filter/apply |
 | PATCH | `/v1/filter/subscriptions` | admin | Enable or disable a blocklist subscription (admin only). Enabling a list that was never downloaded downloads it first; with `Prefer: respond-async`, a job does that |
 | DELETE | `/v1/filter/subscriptions` | admin | Delete a blocklist subscription (admin only) |
 | POST | `/v1/filter/subscriptions/refresh` | admin | Refresh the given blocklist subscription (admin only). With `Prefer: respond-async`, the download runs as a job |
@@ -673,7 +673,7 @@ Request body (`application/json`):
 
 | Status | Response |
 |---|---|
-| 200 | `{pending,error}` |
+| 200 | {pending,error,failed_ms?}. error says why the last rebuild failed, and failed_ms when |
 
 #### `GET /v1/filter/rules`
 

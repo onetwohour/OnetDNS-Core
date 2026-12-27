@@ -64,6 +64,9 @@
     [data-querylog-inner]{ min-width:0 !important; }
     [data-querylog-header]{ display:none !important; }
     [data-querylog-scroll]{ max-height:none !important; overflow:visible !important; }
+    .od-row:has(> .od-figures){ flex-wrap:wrap; row-gap:6px; }
+    .od-figures{ order:1; flex:1 1 100%; display:flex; flex-wrap:wrap; align-items:baseline; gap:0 8px; }
+    .od-icon, .od-slot{ display:none !important; }
   }
   @media (prefers-reduced-motion: reduce){
     *,*::before,*::after{ animation-duration:.001ms !important; animation-iteration-count:1 !important; transition-duration:.001ms !important; scroll-behavior:auto !important; }
@@ -83,7 +86,11 @@
   .od-note{ padding:10px 20px; font-size:12px; color:var(--muted); border-bottom:1px solid var(--border); }
   .od-row{ display:flex; align-items:center; gap:12px; padding:12px 20px; min-width:0; }
   .od-row + .od-row{ border-top:1px solid var(--border); }
-  .od-main{ flex:1; min-width:0; }
+  .od-main{ flex:1; min-width:0; overflow-wrap:anywhere; }
+  .od-icon{ flex:0 0 32px; height:32px; display:flex; align-items:center; justify-content:center; border-radius:4px; background:var(--surface2); color:var(--muted); }
+  .od-figures{ text-align:right; }
+  .od-figures > :first-child{ font-size:13px; font-weight:600; color:var(--fg2); }
+  .od-figures > .od-sub{ margin:0; }
   .od-label{ font-size:13.5px; font-weight:500; color:var(--fg); }
   .od-sub{ font-size:12px; color:var(--muted); margin-top:2px; }
   .od-options{ display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,200px),1fr)); gap:8px; }
@@ -383,7 +390,7 @@
       <sc-if value="{{ isLists }}">
       <div class="od-page">
         <section class="od-card">
-          <div class="od-head"><span class="od-title">필터 목록</span><span class="od-desc">사용 중인 규칙 <b class="od-mono" style="color:var(--fg2)">{{ totalRules }}</b>개</span>
+          <div class="od-head"><span class="od-title">필터 목록</span><span class="od-desc">{{ rulesInUse }}</span>
             <div class="od-actions">
               <button type="button" onClick="{{ listRefreshDD.toggle }}" onKeyDown="{{ listRefreshDD.keyDown }}" aria-haspopup="listbox" aria-expanded="{{ listRefreshDD.open }}" aria-controls="{{ listRefreshDD.controls }}" aria-label="{{ listRefreshDD.name }}" class="od-input od-pick" style="flex:0 0 auto;min-width:120px">{{ listRefreshDD.label }}</button>
               <button onClick="{{ refreshLists }}" class="od-btn" style="display:flex;align-items:center;gap:7px">{{ listBtnIcon }}{{ listBtnLabel }}</button>
@@ -395,41 +402,39 @@
             <button type="button" data-enter-submit="" onClick="{{ addSub }}" class="od-btn-primary" style="display:flex;align-items:center;gap:6px"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M12 5v14M5 12h14"></path></svg>추가</button>
           </div>
           <div class="od-scroll">
-            <sc-for list="{{ blocklists }}" as="b" hint-placeholder-count="4">
+            <sc-for list="{{ blocklists }}" as="b" key="{{ b.id }}" hint-placeholder-count="4">
               <div class="od-row" style="gap:14px;animation:odRowGrow .42s cubic-bezier(.4,0,.2,1)">
-                <sc-if value="{{ b.editable }}"><button onClick="{{ b.onToggle }}" role="switch" aria-checked="{{ b.enabled }}" aria-label="{{ b.toggleLabel }}" style="{{ b.track }}"><span style="{{ b.knob }}"></span></button></sc-if>
+                <sc-if value="{{ b.editable }}"><button onClick="{{ b.onToggle }}" role="switch" aria-checked="{{ b.enabled }}" aria-label="{{ b.switchLabel }}" style="{{ b.track }}"><span style="{{ b.knob }}"></span></button></sc-if>
                 <sc-if value="{{ !b.editable }}"><span aria-hidden="true" style="width:38px;flex:0 0 38px"></span></sc-if>
-                <span style="width:32px;height:32px;border-radius:4px;background:var(--surface2);display:flex;align-items:center;justify-content:center;flex:0 0 32px;color:{{ b.iconColor }}">{{ b.icon }}</span>
+                <span class="od-icon" style="color:{{ b.iconColor }}"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2 4 5v6c0 5 3.5 8 8 9 4.5-1 8-4 8-9V5l-8-3Z"></path><path d="m9 12 2 2 4-4"></path></svg></span>
                 <div class="od-main">
-                  <div class="od-label">{{ b.name }}<sc-if value="{{ b.applying }}"><span class="od-sub" style="display:inline;margin-left:8px">적용 중…</span></sc-if></div>
-                  <div class="od-sub od-mono" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">{{ b.url }}</div>
-                  <sc-if value="{{ b.presetNote }}"><div class="od-sub">{{ b.presetNote }}</div></sc-if>
+                  <div class="od-label">{{ b.name }}<sc-if value="{{ b.busy }}"><span class="od-sub" style="margin-left:8px">{{ b.busy }}</span></sc-if></div>
+                  <sc-if value="{{ b.url }}"><div class="od-sub od-mono">{{ b.url }}</div></sc-if>
+                  <sc-if value="{{ b.note }}"><div class="od-sub">{{ b.note }}</div></sc-if>
+                  <sc-if value="{{ b.failure }}"><div class="od-sub" style="color:var(--warn)">{{ b.failure }}</div></sc-if>
                 </div>
-                <div style="text-align:right">
-                  <div class="od-mono" style="font-size:13px;font-weight:600;color:var(--fg2)">{{ b.rulesFmt }}</div>
-                  <div class="od-sub" style="margin:0">규칙 · {{ b.updated }}{{ b.hitsSuffix }}</div>
-                </div>
-                <button onClick="{{ b.onUpdate }}" title="{{ b.updateTitle }}" class="od-btn" style="width:32px;height:32px;padding:0;display:flex;align-items:center;justify-content:center;color:var(--accent)">{{ b.updateIcon }}</button>
+                <div class="od-figures"><div class="od-mono">{{ b.rules }}</div><div class="od-sub">규칙 · {{ b.updated }}{{ b.hits }}</div></div>
+                <button onClick="{{ b.onUpdate }}" disabled="{{ b.updateOff }}" aria-label="{{ b.updateLabel }}" title="{{ b.updateTitle }}" class="od-btn" style="width:32px;height:32px;padding:0;display:flex;align-items:center;justify-content:center;color:var(--accent)">{{ b.updateIcon }}</button>
                 <sc-if value="{{ b.editable }}"><button onClick="{{ b.onRemove }}" aria-label="{{ b.removeLabel }}" class="od-btn" style="width:32px;height:32px;padding:0;display:flex;align-items:center;justify-content:center;color:var(--muted)"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M3 6h18M8 6V4h8v2m-9 0v14a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1V6"></path></svg></button></sc-if>
                 <sc-if value="{{ !b.editable }}"><span aria-hidden="true" style="width:32px;flex:0 0 32px"></span></sc-if>
               </div>
             </sc-for>
-            <sc-for list="{{ fileLists }}" as="f" hint-placeholder-count="1">
+            <sc-for list="{{ fileLists }}" as="f" key="{{ f.source }}" hint-placeholder-count="1">
               <div class="od-row" style="gap:14px">
-                <span aria-hidden="true" style="width:38px;flex:0 0 38px"></span>
-                <span style="width:32px;height:32px;border-radius:4px;background:var(--surface2);display:flex;align-items:center;justify-content:center;flex:0 0 32px;color:var(--muted)"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"></path><path d="M14 3v5h5"></path></svg></span>
-                <div class="od-main"><div class="od-label" title="{{ f.source }}">{{ f.name }}</div><div class="od-sub od-mono" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">{{ f.source }}</div></div>
-                <div style="text-align:right"><div class="od-mono" style="font-size:13px;font-weight:600;color:var(--fg2)">{{ f.rulesLabel }}</div><div class="od-sub" style="margin:0">규칙{{ f.hitsSuffix }}</div></div>
-                <span aria-hidden="true" style="width:78px;flex:0 0 78px"></span>
+                <span aria-hidden="true" class="od-slot" style="width:38px;flex:0 0 38px"></span>
+                <span class="od-icon"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"></path><path d="M14 3v5h5"></path></svg></span>
+                <div class="od-main"><div class="od-label">{{ f.name }}</div><div class="od-sub od-mono">{{ f.source }}</div></div>
+                <div class="od-figures"><div class="od-mono">{{ f.rules }}</div><div class="od-sub">규칙{{ f.hits }}</div></div>
+                <span aria-hidden="true" class="od-slot" style="width:78px;flex:0 0 78px"></span>
               </div>
             </sc-for>
             <sc-for list="{{ pluginRows }}" as="p" hint-placeholder-count="1">
               <div class="od-row" style="gap:14px">
-                <span aria-hidden="true" style="width:38px;flex:0 0 38px"></span>
-                <span style="width:32px;height:32px;border-radius:4px;background:var(--surface2);display:flex;align-items:center;justify-content:center;flex:0 0 32px;color:var(--violet)"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M9 3v4M15 3v4M7 7h10v4a5 5 0 0 1-10 0z"></path><path d="M12 16v5"></path></svg></span>
+                <span aria-hidden="true" class="od-slot" style="width:38px;flex:0 0 38px"></span>
+                <span class="od-icon" style="color:var(--violet)"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M9 3v4M15 3v4M7 7h10v4a5 5 0 0 1-10 0z"></path><path d="M12 16v5"></path></svg></span>
                 <div class="od-main"><div class="od-label">{{ p.name }}</div><div class="od-sub">WASM 플러그인</div></div>
-                <div style="text-align:right"><div class="od-mono" style="font-size:13px;font-weight:600;color:{{ p.healthColor }}">{{ p.evalLabel }} / {{ p.errorLabel }}</div><div class="od-sub" style="margin:0">{{ p.latency }}</div></div>
-                <span aria-hidden="true" style="width:78px;flex:0 0 78px"></span>
+                <div class="od-figures"><div style="color:{{ p.color }}">{{ p.counts }}</div><div class="od-sub">{{ p.latency }}</div></div>
+                <span aria-hidden="true" class="od-slot" style="width:78px;flex:0 0 78px"></span>
               </div>
             </sc-for>
             <sc-if value="{{ listsEmpty }}"><div class="od-empty">구독 중인 차단 목록이 없습니다.</div></sc-if>
@@ -441,24 +446,23 @@
           <div class="od-head"><span class="od-title">직접 추가한 규칙</span></div>
           <div class="od-band" data-mform="" data-submit-enter="" style="align-items:center">
             <div style="display:flex;gap:3px;background:var(--surface);border:1px solid var(--border);border-radius:4px;padding:3px;flex:0 0 auto">
-              <button type="button" onClick="{{ setRuleBlock }}" style="{{ ruleSegBlock }}">차단</button>
-              <button type="button" onClick="{{ setRuleAllow }}" style="{{ ruleSegAllow }}">허용</button>
+              <sc-for list="{{ ruleChoices }}" as="c" hint-placeholder-count="2"><button type="button" onClick="{{ c.pick }}" aria-pressed="{{ c.on }}" style="{{ c.style }}">{{ c.label }}</button></sc-for>
             </div>
             <input class="od-input od-mono" aria-label="필터 규칙" data-k="ruleText" value="{{ forms.ruleText }}" onInput="{{ onForm }}" placeholder="{{ rulePlaceholder }}">
             <button type="button" data-enter-submit="" onClick="{{ addCustomRule }}" class="od-btn-primary">규칙 추가</button>
           </div>
           <div style="display:flex;flex-wrap:wrap;gap:4px 18px;padding:9px 20px;border-bottom:1px solid var(--border);font-size:12px;color:var(--muted)"><span><code class="od-mono" style="color:var(--fg2);background:var(--surface2);border-radius:4px;padding:1px 6px">||domain^</code> <span>도메인과 모든 하위 도메인 차단</span></span><span><code class="od-mono" style="color:var(--fg2);background:var(--surface2);border-radius:4px;padding:1px 6px">@@||domain^</code> <span>차단보다 먼저 적용하는 예외</span></span><span><code class="od-mono" style="color:var(--fg2);background:var(--surface2);border-radius:4px;padding:1px 6px">/regex/</code> <span>정규식으로 일치 여부 확인</span></span><span><code class="od-mono" style="color:var(--fg2);background:var(--surface2);border-radius:4px;padding:1px 6px">$dnstype=A</code> <span>레코드 유형 등의 조건</span></span></div>
           <div style="max-height:320px;overflow-y:auto">
-            <sc-for list="{{ customRules }}" as="r" hint-placeholder-count="3"><div class="od-tr" style="display:flex;align-items:center;gap:10px;padding:9px 20px"><span style="{{ r.badge }}">{{ r.kindLabel }}</span><span class="od-mono" style="flex:1;min-width:0;font-size:12.5px;color:var(--fg2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">{{ r.rule }}</span><sc-if value="{{ r.applying }}"><span class="od-sub" style="margin:0">적용 중…</span></sc-if><button onClick="{{ r.onRemove }}" aria-label="{{ r.removeLabel }}" style="background:none;border:0;cursor:pointer;color:var(--faint);padding:2px;display:flex"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18"></path></svg></button></div></sc-for>
-            <sc-if value="{{ !hasCustomRules }}"><div class="od-empty">아직 추가한 규칙이 없습니다.</div></sc-if>
+            <sc-for list="{{ customRules }}" as="r" key="{{ r.id }}" hint-placeholder-count="3"><div class="od-tr" style="display:flex;align-items:center;gap:10px;padding:9px 20px"><span style="flex:0 0 auto;font-size:11px;font-weight:600;padding:1px 7px;border-radius:4px;border:1px solid var(--border);color:{{ r.color }}">{{ r.kind }}</span><span class="od-main od-mono" style="font-size:12.5px;color:var(--fg2)">{{ r.rule }}</span><sc-if value="{{ r.applying }}"><span class="od-sub" style="margin:0">적용 중…</span></sc-if><button onClick="{{ r.onRemove }}" aria-label="{{ r.removeLabel }}" style="background:none;border:0;cursor:pointer;color:var(--faint);padding:2px;display:flex"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18"></path></svg></button></div></sc-for>
+            <sc-if value="{{ noCustomRules }}"><div class="od-empty">아직 추가한 규칙이 없습니다.</div></sc-if>
           </div>
         </section>
 
         <section class="od-card">
           <div class="od-head"><span class="od-title">DNS 응답 재작성</span></div>
-          <div class="od-band" data-mform="" data-submit-enter=""><input class="od-input od-mono" data-k="rewriteDomain" value="{{ forms.rewriteDomain }}" onInput="{{ onForm }}" aria-label="재작성 도메인" placeholder="router.lan" style="min-width:130px"><input class="od-input od-mono" data-k="rewriteAnswer" value="{{ forms.rewriteAnswer }}" onInput="{{ onForm }}" aria-label="재작성 응답" placeholder="10.0.0.1" style="min-width:110px"><button data-enter-submit="" onClick="{{ addRewrite }}" class="od-btn-primary">저장</button></div>
-          <sc-if value="{{ hasRewrites }}"><div><sc-for list="{{ rewriteRows }}" as="r" hint-placeholder-count="3"><div class="od-tr" style="grid-template-columns:minmax(0,1fr) minmax(100px,.75fr) 32px;gap:10px;padding:9px 20px"><span class="od-mono" style="font-size:12.5px;color:var(--fg);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">{{ r.domain }}<sc-if value="{{ r.applying }}"><span class="od-sub" style="display:inline;margin-left:8px">적용 중…</span></sc-if></span><span class="od-mono" style="font-size:12.5px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">{{ r.answer }}</span><button onClick="{{ r.onRemove }}" aria-label="{{ r.removeLabel }}" title="{{ r.removeLabel }}" class="od-btn" style="width:30px;height:30px;padding:0;color:var(--block)">×</button></div></sc-for></div></sc-if>
-          <sc-if value="{{ !hasRewrites }}"><div class="od-empty">등록된 재작성 규칙이 없습니다.</div></sc-if>
+          <div class="od-band" data-mform="" data-submit-enter=""><input class="od-input od-mono" data-k="rewriteDomain" value="{{ forms.rewriteDomain }}" onInput="{{ onForm }}" aria-label="재작성 도메인" placeholder="router.lan" style="min-width:130px"><input class="od-input od-mono" data-k="rewriteAnswer" value="{{ forms.rewriteAnswer }}" onInput="{{ onForm }}" aria-label="재작성 응답" placeholder="10.0.0.1" style="min-width:110px"><button data-enter-submit="" onClick="{{ saveRewrite }}" class="od-btn-primary">저장</button></div>
+          <sc-for list="{{ rewriteRows }}" as="r" key="{{ r.id }}" hint-placeholder-count="3"><div class="od-tr" style="grid-template-columns:minmax(0,1fr) minmax(100px,.75fr) 32px;gap:10px;padding:9px 20px;font-size:12.5px;overflow-wrap:anywhere"><span class="od-mono" style="color:var(--fg)">{{ r.domain }}<sc-if value="{{ r.applying }}"><span class="od-sub" style="margin-left:8px">적용 중…</span></sc-if></span><span class="od-mono" style="color:var(--muted)">{{ r.answer }}<sc-if value="{{ r.unused }}"><span class="od-sub" style="display:block">{{ r.unused }}</span></sc-if></span><button onClick="{{ r.onRemove }}" aria-label="{{ r.removeLabel }}" title="{{ r.removeLabel }}" class="od-btn" style="width:30px;height:30px;padding:0;color:var(--block)">×</button></div></sc-for>
+          <sc-if value="{{ noRewrites }}"><div class="od-empty">등록된 재작성 규칙이 없습니다.</div></sc-if>
         </section>
       </div>
       </sc-if>

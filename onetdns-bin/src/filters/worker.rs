@@ -36,6 +36,8 @@ struct WorkerState {
 
 struct Failure {
     error: String,
+    /// Tells this failure from an earlier one with the same error.
+    failed_ms: u64,
     retry_at: Uptime,
 }
 
@@ -56,11 +58,14 @@ impl DeferredRebuild {
     pub(crate) fn status_json(&self) -> String {
         let state = self.state.lock_recover();
         let pending = state.running || self.queued.load(Ordering::Acquire);
-        let error = state.failure.as_ref().map_or_else(
-            || "null".to_string(),
-            |failure| onetdns_core::json::escape(&failure.error),
+        let failure = state.failure.as_ref().map_or_else(
+            || "\"error\":null".to_string(),
+            |failure| {
+                let error = onetdns_core::json::escape(&failure.error);
+                format!("\"error\":{error},\"failed_ms\":{}", failure.failed_ms)
+            },
         );
-        format!("{{\"pending\":{pending},\"error\":{error}}}")
+        format!("{{\"pending\":{pending},{failure}}}")
     }
 
     /// For an engine installed by any build: what failed before no longer matters.
@@ -119,6 +124,7 @@ impl DeferredRebuild {
             }
             state.failure = Some(Failure {
                 error,
+                failed_ms: onetdns_core::unix_now_ms(),
                 retry_at: Uptime::now() + started.elapsed() * RETRY_AFTER,
             });
         }
@@ -233,14 +239,16 @@ mod tests {
     fn a_failed_build_is_reported_and_the_next_success_clears_it() {
         let deferred = Arc::new(DeferredRebuild::default());
         let builds = Arc::new(AtomicUsize::new(0));
+        let requested_ms = onetdns_core::unix_now_ms();
         deferred.request();
         let failing = counted(&builds, Err("bad \"rule\"".to_string()));
         Worker::spawn(&deferred, ON_REQUEST, failing)
             .stop_when(|| builds.load(Ordering::SeqCst) == 1 && !pending(&deferred));
-        assert_eq!(
-            deferred.status_json(),
-            "{\"pending\":false,\"error\":\"bad \\\"rule\\\"\"}"
-        );
+        let status = onetdns_core::json::parse(&deferred.status_json()).unwrap();
+        let error = status.get("error").and_then(|error| error.as_str());
+        assert_eq!(error, Some("bad \"rule\""));
+        let failed_ms = status.get("failed_ms").and_then(|ms| ms.as_u64()).unwrap();
+        assert!((requested_ms..=onetdns_core::unix_now_ms()).contains(&failed_ms));
 
         deferred.request();
         Worker::spawn(&deferred, ON_REQUEST, counted(&builds, Ok((0, 0))))

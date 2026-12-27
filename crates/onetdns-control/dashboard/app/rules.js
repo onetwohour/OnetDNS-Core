@@ -1,20 +1,33 @@
 // Block and allow rules, reached from every place that shows a domain or a client.
 
+// The lists that a setting turns on and off, by that setting.
+const PRESET_NAMES = {safe_browsing:'위험 사이트 차단 (내장 목록)',parental_control:'자녀 보호 (내장 목록)'};
+const PRESET_NOTES = {safe_browsing:'설정의 위험 사이트 차단으로 켜고 끕니다',parental_control:'설정의 자녀 보호로 켜고 끕니다'};
+
 class Rules extends Part {
-  initial(){ return {blocklists:[],blockRules:[],allowRules:[]}; }
+  /** `blocklists` and `rulesRead` tell what was not read yet from what is empty. */
+  initial(){ return {blocklists:null,blockRules:[],allowRules:[],rulesRead:false}; }
   load(){ return [this.reloadSubs(),this.loadRuleState()]; }
   async loadRuleState(){
     const fresh=this.app.api.writeGuard('rules');const r=await this.apiGet('/v1/filter/rules');
     // 실패했다고 목록을 비우면 규칙이 지워진 것처럼 보인다. 마지막으로 읽은 값을 남긴다.
     if(!(r.ok&&r.body)||!fresh())return false;
-    this.setState({blockRules:Array.isArray(r.body.block)?r.body.block:[],allowRules:Array.isArray(r.body.allow)?r.body.allow:[]});
+    // A rule the config file repeats is removed as one.
+    const rules=listed=>[...new Set(Array.isArray(listed)?listed:[])];
+    this.setState({blockRules:rules(r.body.block),allowRules:rules(r.body.allow),rulesRead:true});
     return true;
   }
-  applySubs(body){
-    const lists=Array.isArray(body&&body.lists)?body.lists:[];
-    this.setState(state=>{const updating=new Set(state.blocklists.filter(x=>x.updating).map(x=>x.url));return {blocklists:lists.map((l,i)=>({id:l.id||i+1,name:String(l.title||l.url||''),url:String(l.url||''),preset:String(l.preset||''),enabled:l.enabled!==false,rules:Number(l.rules)||0,updated:this.app.language.relTime(l.updated_unix),updating:updating.has(String(l.url||''))}))};});
+  /** The lists the server has now; `null` when it did not say. */
+  async reloadSubs(){
+    const fresh=this.app.api.writeGuard('subs');const r=await this.apiGet('/v1/filter/subscriptions');
+    if(!(r.ok&&r.body&&Array.isArray(r.body.lists)))return null;
+    // A preset can have the URL of a subscription that is turned off.
+    const blocklists=r.body.lists.map(l=>({id:(l.preset||'own')+' '+l.url,name:l.title||l.url,url:l.url,preset:l.preset||'',enabled:l.enabled!==false,rules:Number(l.rules)||0,updatedUnix:Number(l.updated_unix)||0,error:l.error||''}));
+    if(fresh())this.setState({blocklists});
+    return blocklists;
   }
-  async reloadSubs(){ const fresh=this.app.api.writeGuard('subs');const r=await this.apiGet('/v1/filter/subscriptions');if(r.ok&&fresh())this.applySubs(r.body||{});return r; }
+  /** Reads what a filter build may have changed. */
+  filterBuilt(){ this.reloadSubs(); if(this.state.view==='lists')this.app.views.lists.loadFilterDiagnostics(); }
   mutateRule=(action,kind,rule)=>{const add=action==='POST',target=kind==='allow'||rule.startsWith('@@')?'allowRules':'blockRules';let had={};return this.app.api.optimistic('rules',{item:rule,background:true,
     apply:s=>{had={blockRules:s.blockRules.includes(rule),allowRules:s.allowRules.includes(rule)};if(add)return had[target]?null:{[target]:[...s[target],rule]};return {blockRules:s.blockRules.filter(x=>x!==rule),allowRules:s.allowRules.filter(x=>x!==rule)};},
     revert:s=>{if(add)return had[target]?null:{[target]:s[target].filter(x=>x!==rule)};const back=name=>had[name]&&!s[name].includes(rule)?[...s[name],rule]:s[name];return {blockRules:back('blockRules'),allowRules:back('allowRules')};},
@@ -39,10 +52,9 @@ class Rules extends Part {
   }
   // 구독 주소를 화면의 목록 이름으로 바꾼다. 내장 목록은 이름이 같으므로 파일 이름을 붙여 가른다.
   listLabel(url){
-    const b=(this.state.blocklists||[]).find(x=>x.url===url);
-    if(b&&b.preset){const kind={safe_browsing:'위험 사이트 차단 (내장 목록)',parental_control:'자녀 보호 (내장 목록)'}[b.preset]||'위험 사이트 차단 (내장 목록)';return this.t(kind)+' · '+String(url).split('/').pop();}
-    if(b&&(b.title||b.name))return String(b.title||b.name);
-    return String(url||'');
+    const lists=(this.state.blocklists||[]).filter(x=>x.url===url),b=lists.find(x=>x.enabled)||lists[0];
+    if(!b)return String(url||'');
+    return b.preset?this.t(PRESET_NAMES[b.preset]||b.name)+' · '+url.split('/').pop():b.name;
   }
   clientBlocked(ip){return this.state.blockRules.includes(this.clientRule(ip));}
 }

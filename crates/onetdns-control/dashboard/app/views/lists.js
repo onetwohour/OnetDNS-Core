@@ -1,151 +1,236 @@
+// How often the lists can be fetched again, in seconds; 0 leaves it to the buttons.
+const LIST_REFRESH_PERIODS = [0,3600,6*3600,12*3600,24*3600];
+const LIST_COLORS = ['var(--accent)','var(--block)','var(--ok)','var(--violet)','var(--warn)'];
+// Why the filter left rules out, by the server's word for it.
+const SKIP_REASONS = {unsupported_modifier:'지원하지 않는 수식어',invalid_regex:'잘못된 정규식',invalid_pattern:'잘못된 패턴',not_applicable:'DNS와 관계없는 규칙'};
+
+/** Rewrites with the same key are one rule, of which the server applies the last. */
+function rewriteKey(domain){ return String(domain).trim().replace(/\.+$/,'').toLowerCase(); }
+
 class ListsView extends View {
   icon='filter';
   reads=['/v1/rewrites','/v1/filter'];
   title(){ return this.t('필터 목록'); }
   subtitle(){ return this.t('차단 및 허용 규칙'); }
   help(){ return this.t('차단 및 허용 규칙'); }
+  /**
+   * `pendingSubs` are the lists being added and `refreshing` the URLs of the ones being updated.
+   * `rewrites` and `filterSources` are null until they were read.
+   */
   initial(){
     return {
-      pendingSubs:[],rewrites:[],filterPlugins:[],filterReport:null,filterSources:null,listsUpdating:false,
+      pendingSubs:[],refreshing:[],listsUpdating:false,rewrites:null,filterPlugins:[],filterReport:null,filterSources:null,
       forms:{ruleText:'',ruleType:'block',subName:'',subUrl:'',rewriteDomain:'',rewriteAnswer:''}
     };
   }
   load(){ return [this.loadRewrites()]; }
   loadOpen(){ return this.loadFilterDiagnostics(); }
   opened(){ this.app.rules.load();super.opened(); }
-  reset(){ this._filterDiagnosticsLoading=false; }
   async loadRewrites(){
     const fresh=this.app.api.writeGuard('rewrites');const r=await this.apiGet('/v1/rewrites');
-    if(!r.ok||!fresh())return false;
-    const rows=Array.isArray(r.body)?r.body:Array.isArray(r.body&&r.body.rewrites)?r.body.rewrites:[];
-    this.setState({rewrites:rows.map(x=>({domain:String(x.domain||''),answer:String(x.answer||'')}))});
+    if(!(r.ok&&r.body&&Array.isArray(r.body.rewrites))||!fresh())return false;
+    const rows=new Map();
+    for(const {domain,answer} of r.body.rewrites){
+      const key=rewriteKey(domain);
+      if(!rows.has(key))rows.set(key,{key,domain,answers:[]});
+      rows.get(key).answers.push(answer);
+    }
+    this.setState({rewrites:[...rows.values()]});
     return true;
   }
   async loadFilterDiagnostics(){
-    if(this._filterDiagnosticsLoading)return;this._filterDiagnosticsLoading=true;
-    try{
-      const [plugins,report,sources]=await Promise.all([
-        this.apiGet('/v1/plugins'),this.apiGet('/v1/filter/report'),this.apiGet('/v1/filter/sources')
-      ]);
-      this.setState(state=>({
-        filterPlugins:plugins.ok?(Array.isArray(plugins.body)?plugins.body:Array.isArray(plugins.body&&plugins.body.plugins)?plugins.body.plugins:[]):state.filterPlugins,
-        filterReport:report.ok&&report.body?report.body:state.filterReport,
-        filterSources:sources.ok&&sources.body?sources.body:state.filterSources
-      }));
-    }finally{this._filterDiagnosticsLoading=false;}
+    const fresh=this.app.api.writeGuard('filterDiagnostics');
+    const [plugins,report,sources]=await Promise.all([this.apiGet('/v1/plugins'),this.apiGet('/v1/filter/report'),this.apiGet('/v1/filter/sources')]);
+    if(!fresh())return;
+    this.setState(s=>({
+      filterPlugins:plugins.ok&&Array.isArray(plugins.body)?plugins.body:s.filterPlugins,
+      filterReport:report.ok&&report.body?report.body:s.filterReport,
+      filterSources:sources.ok&&sources.body&&Array.isArray(sources.body.sources)?sources.body:s.filterSources
+    }));
   }
-  addRewrite=async()=>{const f=this.state.forms,domain=String(f.rewriteDomain||'').trim(),answer=String(f.rewriteAnswer||'').trim();if(!validDomain(domain))return this.toastMsg('유효한 재작성 도메인을 입력하세요',true);if(!(validIp(answer)||validDomain(answer)))return this.toastMsg('재작성 응답에 유효한 IP 또는 도메인을 입력하세요',true);let previous=null;const rows=s=>Array.isArray(s.rewrites)?s.rewrites:[];this.setState(state=>({forms:{...state.forms,rewriteDomain:'',rewriteAnswer:''}}));if(await this.app.api.optimistic('rewrites',{item:domain,background:true,apply:s=>{previous=rows(s).find(x=>x.domain===domain)||null;return {rewrites:[...rows(s).filter(x=>x.domain!==domain),{domain,answer}]};},revert:s=>{const kept=rows(s).filter(x=>x.domain!==domain);return {rewrites:previous?[...kept,previous]:kept};},send:()=>this.apiSend('/v1/rewrites','POST',{domain,answer},{background:true}),reload:()=>this.loadRewrites(),failure:this.t('재작성 규칙 추가 실패')+': '}))this.toastMsg('재작성 규칙을 저장했습니다');else this.setState(s=>s.forms.rewriteDomain||s.forms.rewriteAnswer?null:{forms:{...s.forms,rewriteDomain:domain,rewriteAnswer:answer}});};
-  removeRewrite=(domain)=>async()=>{if(!await this.askConfirm(this.tr('{name} 재작성 규칙을 삭제하시겠습니까?',{name:domain})))return;let index=-1,row=null;const rows=s=>Array.isArray(s.rewrites)?s.rewrites:[];if(await this.app.api.optimistic('rewrites',{item:domain,background:true,apply:s=>{index=rows(s).findIndex(x=>x.domain===domain);row=rows(s)[index]||null;return {rewrites:rows(s).filter(x=>x.domain!==domain)};},revert:s=>row?{rewrites:this.app.api.listInsert(rows(s),index,row)}:null,send:()=>this.apiSend('/v1/rewrites','DELETE',{domain},{background:true}),reload:()=>this.loadRewrites(),failure:this.t('재작성 규칙 삭제 실패')+': '}))this.toastMsg('재작성 규칙을 삭제했습니다');};
-  refreshOneList=(id)=>async()=>{
-    const b=this.state.blocklists.find(x=>x.id===id);if(!b||b.updating)return;
-    const url=b.url,generation=this.app.api._sessionGeneration,live=()=>generation===this.app.api._sessionGeneration;
-    const mark=v=>s=>({blocklists:s.blocklists.map(x=>x.url===url?{...x,updating:v}:x)});
-    this.setState(mark(true));
+
+  saveRewrite=async()=>{
+    const {rewriteDomain,rewriteAnswer}=this.state.forms,domain=rewriteDomain.trim(),answer=rewriteAnswer.trim(),key=rewriteKey(domain);
+    if(!validDnsName(domain.replace(/^\*\./,'')))return this.toastMsg('유효한 재작성 도메인을 입력하세요',true);
+    if(!validIp(answer)&&!validDnsName(answer))return this.toastMsg('재작성 응답에 유효한 IP 또는 도메인을 입력하세요',true);
+    const known=(this.state.rewrites||[]).find(x=>x.key===key);
+    if(known&&known.answers.some(x=>x!==answer)&&!await this.askConfirm(this.tr('{name} 재작성 응답을 바꾸시겠습니까?',{name:known.domain}),known.answers.join(', ')+' → '+answer))return;
+    const put=(rows,row)=>rows.some(x=>x.key===key)?rows.map(x=>x.key===key?row:x):[...rows,row];
+    let previous=null;
+    if(!await this.app.api.optimistic('rewrites',{item:key,background:true,
+      apply:s=>{const rows=s.rewrites||[];previous=rows.find(x=>x.key===key);return {rewrites:put(rows,{key,domain,answers:[answer]})};},
+      revert:s=>({rewrites:previous?put(s.rewrites,previous):s.rewrites.filter(x=>x.key!==key)}),
+      send:()=>this.apiSend('/v1/rewrites','POST',{domain,answer},{background:true}),
+      reload:()=>this.loadRewrites(),failure:this.t('재작성 규칙 추가 실패')+': '}))return;
+    this.clearSent({rewriteDomain,rewriteAnswer});
+    this.toastMsg('재작성 규칙을 저장했습니다');
+  };
+  removeRewrite=({key,domain,answers})=>async()=>{
+    if(!await this.askConfirm(this.tr('{name} 재작성 규칙을 삭제하시겠습니까?',{name:domain}),[...new Set(answers)].join('\n')))return;
+    let index=-1,row=null;
+    if(await this.app.api.optimistic('rewrites',{item:key,background:true,
+      apply:s=>{index=s.rewrites.findIndex(x=>x.key===key);row=s.rewrites[index]||null;return {rewrites:s.rewrites.filter(x=>x.key!==key)};},
+      revert:s=>row?{rewrites:this.app.api.listInsert(s.rewrites,index,row)}:null,
+      send:()=>this.apiSend('/v1/rewrites','DELETE',{domain},{background:true}),
+      reload:()=>this.loadRewrites(),failure:this.t('재작성 규칙 삭제 실패')+': '}))this.toastMsg('재작성 규칙을 삭제했습니다');
+  };
+
+  addCustomRule=async()=>{
+    const {ruleText,ruleType}=this.state.forms,rule=ruleText.trim();
+    if(!rule)return this.toastMsg('규칙을 입력하세요',true);
+    if(await this.app.rules.mutateRule('POST',ruleType,rule))this.clearSent({ruleText});
+  };
+
+  setRefreshing(url,on){ this.setState(s=>({refreshing:[...s.refreshing.filter(x=>x!==url),...(on?[url]:[])]})); }
+  /** Shows the list at `url` as being updated until job `id`, which fetches it, has ended. */
+  async followDownload(url,id){
+    this.setRefreshing(url,true);
+    const job=await this.app.api.waitForJob(id);
+    if(job.abandoned)return;
+    this.setRefreshing(url,false);
+    if(job.failure)this.toastMsg('갱신 실패: '+job.failure,true);
+    this.app.rules.filterBuilt();
+  }
+  refreshList=(url)=>async()=>{
+    if(this.state.refreshing.includes(url))return;
+    this.setRefreshing(url,true);
     const r=await this.apiSend('/v1/filter/subscriptions/refresh','POST',{url},{background:true});
-    if(!r.ok){if(!r.stale){this.setState(mark(false));this.toastMsg('갱신 실패: '+this.errorText(r),true);}return;}
+    if(r.stale)return;
+    if(!r.ok){this.setRefreshing(url,false);return this.toastMsg('갱신 실패: '+this.errorText(r),true);}
     this.toastMsg('필터 목록 갱신 작업을 시작했습니다');
-    const result=await this.app.api.waitForJob(r.body&&r.body.id,live);
-    if(result.abandoned)return;
-    this.setState(mark(false));
-    if(result.done)this.app.api.watchFilterApply();else this.toastMsg('갱신 실패: '+result.failure,true);
-    await this.app.rules.reloadSubs();
+    await this.followDownload(url,r.body.id);
   };
   refreshLists=async()=>{
     if(this.state.listsUpdating)return;
-    const generation=this.app.api._sessionGeneration,live=()=>generation===this.app.api._sessionGeneration;
     this.setState({listsUpdating:true});
     const r=await this.apiSend('/v1/jobs/refresh','POST');
-    const id=r.ok&&r.body&&!r.body.error?r.body.id:null;
-    if(id==null){if(!r.stale){this.setState({listsUpdating:false});this.toastMsg('갱신 실패: '+this.errorText(r),true);}return;}
+    if(r.stale)return;
+    if(!r.ok){this.setState({listsUpdating:false});return this.toastMsg('갱신 실패: '+this.errorText(r),true);}
     this.toastMsg('필터 목록 갱신을 시작했습니다');
-    const result=await this.app.api.waitForJob(id,live);
-    if(result.abandoned)return;
+    const job=await this.app.api.waitForJob(r.body.id);
+    if(job.abandoned)return;
     this.setState({listsUpdating:false});
-    if(!result.done)this.toastMsg('갱신 실패: '+result.failure,true);
-    await this.app.rules.reloadSubs();
-    if(this.state.view==='lists')this.loadFilterDiagnostics();
+    if(job.failure)this.toastMsg('갱신 실패: '+job.failure,true);
+    this.app.rules.filterBuilt();
   };
   addSub=async()=>{
-    const f=this.state.forms,url=(f.subUrl||'').trim(),title=(f.subName||'').trim();
+    const {subName,subUrl}=this.state.forms,url=subUrl.trim(),title=subName.trim();
     if(!/^https?:\/\//i.test(url))return this.toastMsg('HTTP 또는 HTTPS URL을 입력하세요',true);
-    const pending=()=>this.state.pendingSubs.some(p=>p.url===url);
-    if(pending())return this.toastMsg('이 목록을 이미 받고 있습니다',true);
+    if(this.state.pendingSubs.some(p=>p.url===url))return this.toastMsg('이 목록을 이미 받고 있습니다',true);
     const drop=()=>this.setState(s=>({pendingSubs:s.pendingSubs.filter(p=>p.url!==url)}));
-    this.setState(s=>({pendingSubs:[...s.pendingSubs,{url,name:title||url}],forms:{...s.forms,subName:'',subUrl:''}}));
+    this.setState(s=>({pendingSubs:[...s.pendingSubs,{url,name:title||url}]}));
     const r=await this.apiSend('/v1/filter/subscriptions','POST',{url,title,enabled:true,background:true});
+    if(r.stale)return;
     if(!r.ok){drop();return this.toastMsg('추가 실패: '+this.errorText(r),true);}
-    const {abandoned,done,failure}=await this.app.api.waitForJob(r.body&&r.body.id,pending);
-    if(abandoned)return;
-    if(done)this.app.api.watchFilterApply();
-    const listed=await this.app.rules.reloadSubs();
+    this.clearSent({subName,subUrl});
+    const job=await this.app.api.waitForJob(r.body.id);
+    if(job.abandoned)return;
+    const lists=await this.app.rules.reloadSubs();
     drop();
-    const lists=listed.ok&&listed.body&&Array.isArray(listed.body.lists)?listed.body.lists:[];
-    if(done||lists.some(l=>l.url===url))return this.toastMsg('차단 목록을 추가했습니다');
-    this.toastMsg('추가 실패: '+(failure||this.errorText(listed)),true);
+    if(job.unknown&&!lists)return this.toastMsg('목록을 추가했는지 확인하지 못했습니다',true);
+    if(job.done||job.unknown&&lists.some(l=>l.url===url&&!l.preset)){this.app.api.watchFilterApply();return this.toastMsg('차단 목록을 추가했습니다');}
+    this.returnSent('추가 실패: '+(job.failure||this.t('알 수 없는 오류')),{subName,subUrl});
   };
-  removeSub=(id)=>async()=>{const b=this.state.blocklists.find(x=>x.id===id);if(!b||!await this.askConfirm(this.tr('{name} 차단 목록을 삭제하시겠습니까?',{name:b.name})))return;const url=b.url;let index=-1;if(await this.app.api.optimistic('subs',{item:url,background:true,apply:s=>{index=s.blocklists.findIndex(x=>x.url===url);return {blocklists:s.blocklists.filter(x=>x.url!==url)};},revert:s=>({blocklists:this.app.api.listInsert(s.blocklists,index,b)}),send:()=>this.apiSend('/v1/filter/subscriptions','DELETE',{url},{background:true}),reload:()=>this.app.rules.reloadSubs(),failure:'삭제 실패: '}))this.toastMsg('차단 목록을 삭제했습니다');};
-  toggleSub=(id)=>()=>{const b=this.state.blocklists.find(x=>x.id===id);if(!b)return;const url=b.url,enabled=!b.enabled,set=v=>s=>({blocklists:s.blocklists.map(x=>x.url===url?{...x,enabled:v}:x)});return this.app.api.optimistic('subs',{item:url,background:true,apply:set(enabled),revert:set(b.enabled),send:()=>this.apiSend('/v1/filter/subscriptions','PATCH',{url,enabled},{background:true}),reload:()=>this.app.rules.reloadSubs(),failure:'상태 변경 실패: '});};
-  setRuleType=(t)=>()=>this.setState(s=>({forms:{...s.forms,ruleType:t}}));
-  addCustomRule=async()=>{const f=this.state.forms,v=(f.ruleText||'').trim();if(!v)return this.toastMsg('규칙을 입력하세요',true);this.setState(s=>({forms:{...s.forms,ruleText:''}}));if(!await this.app.rules.mutateRule('POST',f.ruleType==='allow'?'allow':'block',v))this.setState(s=>s.forms.ruleText?null:{forms:{...s.forms,ruleText:v}});};
-  rmBlockRule=(r)=>()=>this.app.rules.removeRuleWithUndo('block',r);
-  rmAllowRule=(r)=>()=>this.app.rules.removeRuleWithUndo('allow',r);
+  removeSub=({url,name})=>async()=>{
+    if(!await this.askConfirm(this.tr('{name} 차단 목록을 삭제하시겠습니까?',{name}),name===url?'':url))return;
+    let index=-1,row=null;
+    if(await this.app.api.optimistic('subs',{item:url,background:true,
+      apply:s=>{index=s.blocklists.findIndex(x=>x.url===url&&!x.preset);row=s.blocklists[index]||null;return {blocklists:s.blocklists.filter(x=>x!==row)};},
+      revert:s=>row?{blocklists:this.app.api.listInsert(s.blocklists,index,row)}:null,
+      send:()=>this.apiSend('/v1/filter/subscriptions','DELETE',{url},{background:true}),
+      reload:()=>this.app.rules.reloadSubs(),failure:'삭제 실패: '}))this.toastMsg('차단 목록을 삭제했습니다');
+  };
+  toggleSub=({url,enabled})=>async()=>{
+    const set=on=>s=>({blocklists:s.blocklists.map(x=>x.url===url&&!x.preset?{...x,enabled:on}:x)});
+    // The server starts a job for a list that it has no copy of.
+    let job=null;
+    const saved=await this.app.api.optimistic('subs',{item:url,background:true,apply:set(!enabled),revert:set(enabled),
+      send:async()=>{const r=await this.apiSend('/v1/filter/subscriptions','PATCH',{url,enabled:!enabled},{background:true});if(r.ok&&r.body)job=r.body.job;return r;},
+      reload:()=>this.app.rules.reloadSubs(),failure:'상태 변경 실패: '});
+    if(saved&&job)await this.followDownload(url,job);
+  };
+
+  count(n){ return this.app.language.fmt(Number(n)||0); }
+  /** How often `source` matched, after the other figures of its row. */
+  hits(source){ return source&&this.state.filterSources.hits_enabled===true?' · '+this.tr('{hits} 적중',{hits:this.count(source.hits)}):''; }
+  listRows(sources){
+    const s=this.state,language=this.app.language,bySource=new Map(sources.map(x=>[x.source,x]));
+    const adding=s.pendingSubs.map(p=>({id:'adding '+p.url,name:p.name,url:p.url,preset:'',enabled:true,rules:0,updatedUnix:0,error:'',adding:true}));
+    const rows=[...(s.blocklists||[]),...adding].map(b=>({...b,name:b.preset?this.t(PRESET_NAMES[b.preset]||b.name):b.name,editable:!b.preset&&!b.adding}));
+    const named=new Map();
+    for(const {name} of rows)named.set(name,(named.get(name)||0)+1);
+    return rows.map((b,i)=>{
+      const updating=b.enabled&&s.refreshing.includes(b.url),name=named.get(b.name)>1?`${b.name} (${b.url})`:b.name;
+      return {id:b.id,name:b.name,url:b.name===b.url?'':b.url,editable:b.editable,enabled:b.enabled,...switchStyle(b.enabled,SWITCH),
+        busy:updating?this.t('업데이트 중…'):b.editable&&s.pendingItems['subs:'+b.url]?this.t('적용 중…'):'',
+        note:b.preset?this.t(PRESET_NOTES[b.preset]||''):b.adding?this.t('목록을 받고 있습니다'):'',
+        failure:b.error&&!updating?this.t('갱신 실패: '+this.t(b.error)):'',
+        rules:this.count(b.rules),updated:language.relTime(b.updatedUnix),hits:b.enabled?this.hits(bySource.get(b.url)):'',
+        onToggle:this.toggleSub(b),switchLabel:this.tr('{name} 목록 사용',{name}),
+        onRemove:this.removeSub(b),removeLabel:this.tr('{name} 목록 삭제',{name}),
+        onUpdate:this.refreshList(b.url),updateLabel:this.tr('{name} 목록 업데이트',{name}),updateOff:b.adding||!b.enabled,
+        updateTitle:this.t(b.adding?'목록을 받고 있습니다':!b.enabled?'목록을 켜면 업데이트할 수 있습니다':updating?'업데이트 중…':'이 목록만 업데이트'),
+        updateIcon:this.refreshIcon(updating),iconColor:LIST_COLORS[i%LIST_COLORS.length]};
+    });
+  }
+  refreshIcon(spinning){ return React.createElement('svg',{width:14,height:14,viewBox:'0 0 24 24',fill:'none',stroke:'currentColor',strokeWidth:1.7,strokeLinecap:'round',strokeLinejoin:'round',style:spinning?{animation:'odSpin .8s linear infinite'}:null},React.createElement('path',{d:'M21 12a9 9 0 1 1-3-6.7L21 8M21 3v5h-5'})); }
+  pluginRows(){
+    return this.state.filterPlugins.map(p=>{
+      const evals=Number(p.eval)||0,errors=Number(p.error)||0;
+      return {name:String(p.name||''),color:errors?'var(--warn)':'var(--fg2)',counts:this.tr('평가 {n}건 · 오류 {m}건',{n:this.count(evals),m:this.count(errors)}),
+        latency:this.tr('평균 지연 {latency}',{latency:this.app.language.fmtLatency(evals?Math.round((Number(p.latency_us)||0)/evals):0)})};
+    });
+  }
+  ruleRows(kind,rules){
+    const block=kind==='block';
+    return rules.map(rule=>({id:kind+' '+rule,rule,applying:!!this.state.pendingItems['rules:'+rule],
+      kind:this.t(block?'Block':'Allow'),color:block?'var(--block)':'var(--ok)',
+      onRemove:()=>this.app.rules.removeRuleWithUndo(kind,rule),removeLabel:this.tr(block?'차단 규칙 {rule} 삭제':'허용 규칙 {rule} 삭제',{rule})}));
+  }
+  rewriteRows(){
+    return (this.state.rewrites||[]).map(row=>{
+      const answer=row.answers[row.answers.length-1],unused=[...new Set(row.answers)].filter(x=>x!==answer);
+      return {id:row.key,domain:row.domain,answer,unused:unused.length?this.tr('적용되지 않음: {answers}',{answers:unused.join(', ')}):'',
+        applying:!!this.state.pendingItems['rewrites:'+row.key],onRemove:this.removeRewrite(row),removeLabel:this.tr('{name} 재작성 규칙 삭제',{name:row.domain})};
+    });
+  }
+  refreshPeriod(){
+    const secs=Number(this.app.config.setting('list_refresh_secs'))||0;
+    const label=n=>{
+      if(!n)return this.t('자동 갱신 끔');
+      const [text,unit]=n%3600===0?['{n}시간마다',3600]:n%60===0?['{n}분마다',60]:['{n}초마다',1];
+      return this.tr(text,{n:this.count(n/unit)});
+    };
+    const periods=LIST_REFRESH_PERIODS.includes(secs)?LIST_REFRESH_PERIODS:[...LIST_REFRESH_PERIODS,secs];
+    return this.picker('listRefresh',this.t('자동 갱신 주기'),String(secs),periods.map(n=>[String(n),label(n)]),n=>this.app.config.stageConfig({list_refresh_secs:Number(n)}));
+  }
+  /** How many rules the filter left out, and why. */
+  skipped(){
+    const report=this.state.filterReport||{},total=n=>n&&typeof n==='object'?Object.values(n).reduce((sum,x)=>sum+(Number(x)||0),0):Number(n)||0;
+    if(!(Number(report.rules_skipped)>0))return '';
+    const reasons=Object.entries(report.skip_reasons||{}).filter(([,n])=>total(n)>0).map(([reason,n])=>this.t(SKIP_REASONS[reason]||reason)+' '+this.count(total(n)));
+    return [this.tr('규칙 {n}개를 적용하지 못했습니다',{n:this.count(report.rules_skipped)}),...(reasons.length?[reasons.join(', ')]:[])].join(': ');
+  }
   vals(){
-    const s=this.state;
-    const listPal=['var(--accent)','var(--block)','var(--ok)','var(--violet)','var(--warn)'];
-    // 내장 목록은 위험 사이트 차단과 자녀 보호 설정이 켜고 끈다. 여기서 끄거나 지우는 단추를
-    // 보여 주면 누른 뒤에 되살아나 버튼이 고장 난 것처럼 보인다.
-    const presetName={safe_browsing:'위험 사이트 차단 (내장 목록)',parental_control:'자녀 보호 (내장 목록)'};
-    const presetNote={safe_browsing:'설정의 위험 사이트 차단으로 켜고 끕니다',parental_control:'설정의 자녀 보호로 켜고 끕니다'};
-    const pendingLists=s.pendingSubs.map(p=>({id:'pending:'+p.url,name:p.name,url:p.url,preset:'',enabled:true,rules:0,updated:this.app.language.relTime(0),updating:true,pending:true}));
-    const pendingItems=s.pendingItems||{};
-    const srcData=s.filterSources||{},srcHitsOn=srcData.hits_enabled===true,srcAll=Array.isArray(srcData.sources)?srcData.sources:[];
-    const srcHits=new Map(srcAll.map(r=>[String(r.source||''),Number(r.hits)||0]));
-    const hitsSuffix=src=>srcHitsOn&&srcHits.has(src)?' · '+this.tr('{hits} 적중',{hits:srcHits.get(src).toLocaleString(this.app.language.locale())}):'';
-    const blocklists=[...s.blocklists,...pendingLists].map((b,bi)=>({...b, rulesFmt:this.app.language.fmt(b.rules),hitsSuffix:hitsSuffix(b.url),applying:!!pendingItems['subs:'+b.url],
-      name:b.preset?this.t(presetName[b.preset]||presetName.safe_browsing):b.name,
-      editable:!b.preset&&!b.pending, presetNote:b.preset?this.t(presetNote[b.preset]||presetNote.safe_browsing):b.pending?this.t('목록을 받고 있습니다'):'',
-      iconColor:listPal[bi%listPal.length],
-      icon:React.createElement('svg',{width:15,height:15,viewBox:'0 0 24 24',fill:'none',stroke:'currentColor','strokeWidth':1.7,'strokeLinecap':'round','strokeLinejoin':'round'},React.createElement('path',{d:'M12 2 4 5v6c0 5 3.5 8 8 9 4.5-1 8-4 8-9V5l-8-3Z'}),React.createElement('path',{d:'m9 12 2 2 4-4'})),
-      onToggle:this.toggleSub(b.id), onRemove:this.removeSub(b.id),
-      toggleLabel:this.tr(b.enabled?'{name} 목록 비활성화':'{name} 목록 활성화',{name:b.name}), removeLabel:this.tr('{name} 목록 삭제',{name:b.name}),
-      onUpdate:this.refreshOneList(b.id),
-      updateIcon:React.createElement('svg',{width:14,height:14,viewBox:'0 0 24 24',fill:'none',stroke:'currentColor','strokeWidth':1.7,'strokeLinecap':'round','strokeLinejoin':'round',style:b.updating?{animation:'odSpin .8s linear infinite'}:null},React.createElement('path',{d:'M21 12a9 9 0 1 1-3-6.7L21 8M21 3v5h-5'})),
-      updateTitle:this.t(b.pending?'목록을 받고 있습니다':b.updating?'업데이트 중…':'이 목록만 업데이트'),
-      ...switchStyle(b.enabled,SWITCH)}));
-    const blockRules=s.blockRules.map(r=>({rule:r,applying:!!pendingItems['rules:'+r],onRemove:this.rmBlockRule(r),removeLabel:this.tr('차단 규칙 {rule} 삭제',{rule:r})}));
-    const allowRules=s.allowRules.map(r=>({rule:r,applying:!!pendingItems['rules:'+r],onRemove:this.rmAllowRule(r),removeLabel:this.tr('허용 규칙 {rule} 삭제',{rule:r})}));
-    const ruleBadge=c=>`flex:0 0 auto;font-size:11px;font-weight:600;padding:1px 7px;border-radius:4px;border:1px solid var(--border);color:${c}`;
-    const customRules=[...blockRules.map(r=>({...r,kindLabel:this.t('차단'),badge:ruleBadge('var(--block)')})),...allowRules.map(r=>({...r,kindLabel:this.t('허용'),badge:ruleBadge('var(--ok)')}))];
-    const listUrls=new Set(blocklists.map(b=>b.url));
-    const fileLists=srcAll.filter(r=>r.source!=='inline'&&!listUrls.has(r.source)).map(r=>({source:String(r.source),name:String(r.source).split(/[\\/]/).pop(),rulesLabel:(Number(r.rules)||0).toLocaleString(this.app.language.locale()),hitsSuffix:hitsSuffix(r.source)}));
-    const totalRules=this.app.language.fmt(srcAll.length?srcAll.reduce((a,r)=>a+(Number(r.rules)||0),0):s.blocklists.filter(b=>b.enabled).reduce((a,b)=>a+b.rules,0));
-    const lrSecs=Number(this.app.config.setting('list_refresh_secs'))||0;
-    const lrPresets=[[0,'자동 갱신 끔'],[3600,'1시간마다'],[21600,'6시간마다'],[43200,'12시간마다'],[86400,'24시간마다']].map(([v,label])=>[v,this.t(label)]);
-    if(!lrPresets.some(([v])=>v===lrSecs)) lrPresets.push([lrSecs,lrSecs%3600===0?this.tr('{n}시간',{n:(lrSecs/3600).toLocaleString(this.app.language.locale())}):lrSecs%60===0?this.tr('{n}분',{n:(lrSecs/60).toLocaleString(this.app.language.locale())}):this.tr('{n}초',{n:lrSecs.toLocaleString(this.app.language.locale())})]);
-    const report=s.filterReport||{};
-    const rewriteRows=(Array.isArray(s.rewrites)?s.rewrites:[]).map(row=>({...row,applying:!!(s.pendingItems||{})['rewrites:'+row.domain],onRemove:this.removeRewrite(row.domain),removeLabel:this.tr('{name} 재작성 규칙 삭제',{name:row.domain})}));
-    const pluginRows=(Array.isArray(s.filterPlugins)?s.filterPlugins:[]).map(row=>({name:String(row.name||''),eval:Number(row.eval)||0,evalLabel:(Number(row.eval)||0).toLocaleString(this.app.language.locale()),error:Number(row.error)||0,errorLabel:(Number(row.error)||0).toLocaleString(this.app.language.locale()),block:Number(row.block)||0,blockLabel:(Number(row.block)||0).toLocaleString(this.app.language.locale()),latency:(Number(row.latency_us)||0).toLocaleString(this.app.language.locale())+'µs',healthColor:(Number(row.error)||0)>0?'var(--warn)':'var(--ok)'}));
-    const skipNames={unsupported_modifier:'지원하지 않는 수식어',invalid_regex:'잘못된 정규식',invalid_pattern:'잘못된 패턴',not_applicable:'DNS와 관계없는 규칙'};
-    const skipCount=v=>v&&typeof v==='object'?Object.values(v).reduce((a,n)=>a+(Number(n)||0),0):Number(v)||0;
-    const skipReasons=Object.entries(report.skip_reasons&&typeof report.skip_reasons==='object'?report.skip_reasons:{}).filter(([,v])=>skipCount(v)>0).map(([k,v])=>this.t(skipNames[k]||k)+' '+skipCount(v).toLocaleString(this.app.language.locale())).join(', ');
-    const skippedN=Number(report.rules_skipped)||0;
-    const skipText=skippedN?this.tr('규칙 {n}개를 적용하지 못했습니다',{n:skippedN.toLocaleString(this.app.language.locale())})+(skipReasons?': '+skipReasons:''):'';
+    const s=this.state,sources=s.filterSources?s.filterSources.sources:[];
+    const blocklists=this.listRows(sources),pluginRows=this.pluginRows(),rewriteRows=this.rewriteRows();
+    const fileLists=sources.filter(x=>x.kind==='file').map(x=>({source:x.source,name:x.source.split(/[\\/]/).pop(),rules:this.count(x.rules),hits:this.hits(x)}));
+    const customRules=[...this.ruleRows('block',s.blockRules),...this.ruleRows('allow',s.allowRules)];
+    const choice=(kind,label,color)=>{
+      const on=s.forms.ruleType===kind;
+      return {label:this.t(label),on,pick:()=>this.app.setForm('ruleType',kind),style:`padding:8px 14px;border-radius:3px;border:0;cursor:pointer;font:inherit;font-size:12.5px;font-weight:${on?700:500};background:${on?color:'transparent'};color:${on?'var(--on-accent)':'var(--muted)'}`};
+    };
     return {
       isLists:true,
-      blocklists, fileLists, customRules, totalRules,
-      listsEmpty:!blocklists.length&&!fileLists.length&&!pluginRows.length, hasCustomRules:customRules.length>0,
-      addSub:this.addSub,
-      addCustomRule:this.addCustomRule,
-      ruleSegBlock:`padding:8px 14px;border-radius:3px;border:0;cursor:pointer;font:inherit;font-size:12.5px;font-weight:${s.forms.ruleType==='block'?'700':'500'};background:${s.forms.ruleType==='block'?'var(--block)':'transparent'};color:${s.forms.ruleType==='block'?'var(--on-accent)':'var(--muted)'}`,
-      ruleSegAllow:`padding:8px 14px;border-radius:3px;border:0;cursor:pointer;font:inherit;font-size:12.5px;font-weight:${s.forms.ruleType==='allow'?'700':'500'};background:${s.forms.ruleType==='allow'?'var(--ok)':'transparent'};color:${s.forms.ruleType==='allow'?'var(--on-accent)':'var(--muted)'}`,
-      setRuleBlock:this.setRuleType('block'), setRuleAllow:this.setRuleType('allow'),
+      rulesInUse:s.filterSources?this.tr('사용 중인 규칙 {n}개',{n:this.count(sources.reduce((sum,x)=>sum+(Number(x.rules)||0),0))}):'',
+      blocklists, fileLists, pluginRows, listsEmpty:!!s.blocklists&&!blocklists.length&&!fileLists.length&&!pluginRows.length,
+      skipText:this.skipped(),
+      addSub:this.addSub, refreshLists:this.refreshLists, listRefreshDD:this.refreshPeriod(),
+      listBtnLabel:this.t(s.listsUpdating?'업데이트 중…':'전체 업데이트'), listBtnIcon:this.refreshIcon(s.listsUpdating),
+      ruleChoices:[choice('block','Block','var(--block)'),choice('allow','Allow','var(--ok)')],
       rulePlaceholder:s.forms.ruleType==='allow'?'@@||cdn.example.com^':'||ads.example.com^',
-      refreshLists:this.refreshLists,
-      listRefreshDD:this.picker('listRefresh',this.t('자동 갱신 주기'),String(lrSecs),lrPresets.map(([v,t])=>[String(v),t]),(v)=>this.app.config.stageConfig({list_refresh_secs:Number(v)})),
-      listBtnLabel:this.t(s.listsUpdating?'업데이트 중…':'전체 업데이트'),
-      listBtnIcon:React.createElement('svg',{width:14,height:14,viewBox:'0 0 24 24',fill:'none',stroke:'currentColor','strokeWidth':1.8,'strokeLinecap':'round','strokeLinejoin':'round',style:s.listsUpdating?{animation:'odSpin .8s linear infinite'}:null},React.createElement('path',{d:'M21 12a9 9 0 1 1-3-6.7L21 8M21 3v5h-5'})),
-      rewriteRows, hasRewrites:rewriteRows.length>0, addRewrite:this.addRewrite, skipText,
-      pluginRows
+      addCustomRule:this.addCustomRule, customRules, noCustomRules:s.rulesRead&&!customRules.length,
+      saveRewrite:this.saveRewrite, rewriteRows, noRewrites:!!s.rewrites&&!rewriteRows.length
     };
   }
 }

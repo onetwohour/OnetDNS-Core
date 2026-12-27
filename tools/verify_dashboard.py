@@ -576,9 +576,9 @@ def check_writes_show_first_and_undo_on_failure(logic: str) -> None:
 
     Runs the shipped write queue against answers the test controls. A read that
     overlaps a write must not reach the screen, or it brings back the value the
-    user just changed. A row saved for a background filter build keeps its marker
-    until the build ends, and an error left by an earlier build is not reported
-    for a change that built nothing.
+    user just changed, and an answer that a later read overtook must not either.
+    A row saved for a background filter build keeps its marker until the build
+    ends, and each failed build is reported once.
     """
     got = run_logic(
         logic,
@@ -586,12 +586,11 @@ def check_writes_show_first_and_undo_on_failure(logic: str) -> None:
   function host(statuses) {
     const record = { toasts: [], reloads: 0 };
     const app = {
-      state: { items: [], pendingItems: {}, filterApplying: false, view: 'lists' },
+      state: { items: [], pendingItems: {}, filterApplying: false },
       setState(update) { Object.assign(this.state, typeof update === 'function' ? update(this.state) : update); },
       language: { t: (text) => text },
       toasts: { show(text) { record.toasts.push(text); } },
-      rules: { reloadSubs() {} },
-      views: { lists: { loadFilterDiagnostics() {} } },
+      rules: { filterBuilt() {} },
     };
     const api = new Api(app);
     api.errorText = (r) => r.body;
@@ -600,7 +599,7 @@ def check_writes_show_first_and_undo_on_failure(logic: str) -> None:
   }
   const open = () => { let resolve; const promise = new Promise((done) => { resolve = done; }); return { promise, resolve }; };
   const tick = () => new Promise((done) => setTimeout(done, 0));
-  const built = (pending, error) => ({ ok: true, body: { pending, error } });
+  const built = (pending, error, failed_ms) => ({ ok: true, body: { pending, error, failed_ms } });
   const got = {};
   {
     const { api, record, state } = host([]);
@@ -630,9 +629,11 @@ def check_writes_show_first_and_undo_on_failure(logic: str) -> None:
     got.markersAfter = Object.keys(state.pendingItems);
     got.overlapping = overlapping();
     got.readIdle = api.writeGuard('items')();
+    const older = api.writeGuard('items'), newer = api.writeGuard('items');
+    got.readsInOrder = [newer(), older()];
   }
   {
-    const { api, record, state } = host([built(true, null), built(false, 'bad list')]);
+    const { api, record, state } = host([built(true, null), built(false, 'bad list', 1)]);
     await api.optimistic('items', { item: 'x', background: true, send: () => Promise.resolve({ ok: true, body: {} }), failure: '' });
     got.markerBuilding = Object.keys(state.pendingItems);
     await api.filterSettled();
@@ -641,10 +642,12 @@ def check_writes_show_first_and_undo_on_failure(logic: str) -> None:
     got.buildToasts = record.toasts;
   }
   {
-    const { api, record } = host([built(false, 'old')]);
-    api.watchFilterApply();
-    await api.filterSettled();
-    got.oldErrorToasts = record.toasts;
+    const { api, record } = host([built(false, 'bad list', 1), built(false, 'bad list', 1), built(false, 'bad list', 2)]);
+    for (let watches = 0; watches < 3; watches++) {
+      api.watchFilterApply();
+      await api.filterSettled();
+    }
+    got.failuresReported = record.toasts.length;
   }
   return got;
 """,
@@ -664,11 +667,12 @@ def check_writes_show_first_and_undo_on_failure(logic: str) -> None:
         "markersAfter": [],
         "overlapping": False,
         "readIdle": True,
+        "readsInOrder": [True, False],
         "markerBuilding": ["items:x"],
         "markerBuilt": [],
         "applying": False,
         "buildToasts": ["필터를 적용하지 못했습니다: bad list"],
-        "oldErrorToasts": [],
+        "failuresReported": 2,
     }
     if got != want:
         fail("write queue behaved differently:\n got " + repr(got) + "\nwant " + repr(want))

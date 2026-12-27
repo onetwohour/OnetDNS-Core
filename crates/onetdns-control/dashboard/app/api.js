@@ -8,8 +8,10 @@ class Api extends Part {
   reset(){
     this._sessionGeneration+=1;
     this.abortRequests();
-    this._mutationRequests={};this._writes={};this._filterWatch=false;this._filterItems=[];this.releaseFilterWaiters();
+    this._mutationRequests={};this._writes={};this._filterWatch=false;this._filterItems=[];this._filterFailure=null;this.releaseFilterWaiters();
   }
+  /** Says later whether the session of now is still open. */
+  sameSession(){ const generation=this._sessionGeneration; return ()=>generation===this._sessionGeneration; }
   // Runs `load` and returns what it could not read, by the view that shows it. A role without
   // access (403) or a feature this build lacks (404) is expected and stays quiet, and an
   // unreachable server already shows in the connection state.
@@ -123,9 +125,17 @@ class Api extends Part {
     return promise;
   }
   // Writes to one resource go out in the order they were made, so the last action wins.
-  writeQueue(resource){this._writes=this._writes||{};return this._writes[resource]||(this._writes[resource]={tail:Promise.resolve(),count:0,epoch:0});}
-  // A read that overlapped a write to its resource is out of date and must not reach the screen.
-  writeGuard(resource){const q=this.writeQueue(resource),epoch=q.epoch;return ()=>q.epoch===epoch&&q.count===0;}
+  writeQueue(resource){this._writes=this._writes||{};return this._writes[resource]||(this._writes[resource]={tail:Promise.resolve(),count:0,epoch:0,reads:0,shown:0});}
+  // Taken before a read, asked when its answer is about to reach the screen. An answer that
+  // overlapped a write to its resource, or that a later read overtook, is out of date.
+  writeGuard(resource){
+    const q=this.writeQueue(resource),epoch=q.epoch,read=++q.reads;
+    return ()=>{
+      if(q.epoch!==epoch||q.count>0||read<q.shown)return false;
+      q.shown=read;
+      return true;
+    };
+  }
   serialWrite(resource,send){
     const q=this.writeQueue(resource);q.epoch++;q.count++;
     const run=q.tail.then(send);
@@ -139,10 +149,10 @@ class Api extends Part {
   }
   // Changes the screen first, then sends. A rejected write is undone and its reason shown.
   async optimistic(resource,{item,background,apply,revert,send,reload,failure}){
-    const key=item==null?null:resource+':'+item,generation=this._sessionGeneration;
+    const key=item==null?null:resource+':'+item,live=this.sameSession();
     this.setState(state=>{const patch=apply?apply(state):null;return key==null?patch:{...patch,pendingItems:{...state.pendingItems,[key]:(state.pendingItems[key]||0)+1}};});
     const r=await this.serialWrite(resource,send);
-    if(r.stale||generation!==this._sessionGeneration)return false;
+    if(r.stale||!live())return false;
     if(!r.ok){if(revert)this.setState(revert);this.toastMsg(failure+this.errorText(r),true);}
     if(r.ok&&background){if(key!=null)(this._filterItems=this._filterItems||[]).push(key);this.watchFilterApply();}
     else if(key!=null)this.clearPendingItems([key]);
@@ -154,17 +164,17 @@ class Api extends Part {
     this._filterWatchDirty=true;
     if(this._filterWatch)return;
     this._filterWatch=true;
-    const generation=this._sessionGeneration,live=()=>generation===this._sessionGeneration;
+    const live=this.sameSession();
     (async()=>{
-      let error=null,failures=0,sawPending=false;
+      let status=null,failures=0;
       while(live()){
         this._filterWatchDirty=false;
         const r=await this.apiGet('/v1/filter/apply',true);
         if(!live())return;
         if(r.ok&&r.body){
           failures=0;
-          if(!r.body.pending&&!this._filterWatchDirty){error=sawPending&&r.body.error||null;break;}
-          if(r.body.pending){sawPending=true;this.setState(state=>state.filterApplying?null:{filterApplying:true});}
+          if(!r.body.pending&&!this._filterWatchDirty){status=r.body;break;}
+          if(r.body.pending)this.setState(state=>state.filterApplying?null:{filterApplying:true});
         }else if(++failures>=10)break;
         await new Promise(resolve=>setTimeout(resolve,700));
         if(!live())return;
@@ -175,24 +185,33 @@ class Api extends Part {
       this.clearPendingItems(items);
       this.setState({filterApplying:false});
       this.releaseFilterWaiters();
-      if(error)this.toastMsg(this.t('필터를 적용하지 못했습니다')+': '+this.t(String(error)),true);
-      if(sawPending){this.app.rules.reloadSubs();if(this.state.view==='lists')this.app.views.lists.loadFilterDiagnostics();}
+      // A failed build may end before the first look at it, and stays in the status until another
+      // one succeeds. Each is reported once.
+      if(status&&status.error&&status.failed_ms!==this._filterFailure){
+        this._filterFailure=status.failed_ms;
+        this.toastMsg(this.t('필터를 적용하지 못했습니다')+': '+this.t(String(status.error)),true);
+      }
+      this.app.rules.filterBuilt();
     })();
   }
   filterSettled(){return this._filterWatch?new Promise(resolve=>{(this._filterWaiters=this._filterWaiters||[]).push(resolve);}):Promise.resolve();}
   releaseFilterWaiters(){const waiters=this._filterWaiters||[];this._filterWaiters=[];waiters.forEach(resolve=>resolve());}
-  async waitForJob(id,alive){
-    while(id){
+  /**
+   * How job `id` ended: `done`, the text of its `failure`, or `unknown` when the server no longer
+   * lists it. `abandoned` when the session ended first.
+   */
+  async waitForJob(id){
+    const live=this.sameSession();
+    for(;;){
       await new Promise(resolve=>setTimeout(resolve,1500));
-      if(!alive())return {abandoned:true};
-      const j=await this.apiGet('/v1/jobs/'+encodeURIComponent(String(id)),true);
-      if(!alive()||j.stale)return {abandoned:true};
-      const job=j.ok&&j.body&&typeof j.body==='object'?j.body:null;
-      if(job&&job.status==='running')continue;
-      if(!job&&(j.status===0||j.status===408||j.status>=500))continue;
-      if(job&&job.status==='done')return {done:true,failure:''};
-      return {done:false,failure:job?this.t(String(job.result||'')):this.errorText(j)};
+      if(!live())return {abandoned:true};
+      const r=await this.apiGet('/v1/jobs/'+encodeURIComponent(String(id)),true);
+      if(!live()||r.stale)return {abandoned:true};
+      const job=r.ok&&r.body&&typeof r.body==='object'?r.body:null;
+      if(job?job.status==='running':r.status===0||r.status===408||r.status>=500)continue;
+      if(r.status===404)return {unknown:true};
+      if(job&&job.status==='done')return {done:true};
+      return {failure:job?this.t(String(job.result||'알 수 없는 오류')):this.errorText(r)};
     }
-    return {done:true,failure:''};
   }
 }

@@ -237,10 +237,11 @@ impl ControlDeps {
         let body = body.to_string();
         self.start_job("add-list", move |deps| {
             let response = deps.add_list(&request, claim, &body);
-            if !response.0.starts_with('2') {
-                return Err(response_error(&response));
+            if response.0.starts_with('2') {
+                Ok(())
+            } else {
+                Err(response_error(&response))
             }
-            deps.filters.rebuild_for_job()
         })
     }
 
@@ -248,7 +249,6 @@ impl ControlDeps {
         if let Err(error) = claim.refresh(&self.filters.builds, &self.filters.refresh_stop()) {
             return error_response("400 Bad Request", &error);
         }
-        // A job builds the filter after the locks are released, so other changes can go on.
         let apply = if request.background {
             FilterApply::Background
         } else {

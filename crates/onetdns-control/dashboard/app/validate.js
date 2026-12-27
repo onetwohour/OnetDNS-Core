@@ -27,6 +27,11 @@ function validDomain(value,allowWildcard=false){
   if(!v||v.length>253||v.includes('..'))return false;
   return v.split('.').every(label=>label.length<=63&&/^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$/.test(label));
 }
+/** Any name the server takes, such as an alias target; host names allow no underscore. */
+function validDnsName(value){
+  const v=String(value||'').trim().replace(/\.$/,'');
+  return v.length<=253&&v.split('.').every(label=>/^[a-zA-Z0-9_-]{1,63}$/.test(label));
+}
 function validRecordName(value){
   const v=String(value||'').trim().replace(/\.$/,'');
   if(v==='@'||v==='*')return true;

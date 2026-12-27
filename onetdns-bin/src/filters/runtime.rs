@@ -211,21 +211,15 @@ impl FilterState {
             }
         }
         if changed {
-            self.rebuild_for_job()?;
+            // After a failure the worker tries again.
+            self.rebuild()
+                .inspect_err(|_| self.deferred_rebuild.request())?;
         }
         match errors.len() {
             0 => Ok(()),
             1 if total == 1 => Err(errors.remove(0)),
             failed => Err(format!("Lists that could not be updated: {failed}/{total}")),
         }
-    }
-
-    /// Rebuilds before it returns, so that a job that succeeded has taken effect. After a failure
-    /// the worker tries again.
-    pub(crate) fn rebuild_for_job(&self) -> Result<(), String> {
-        self.rebuild()
-            .map(|_| ())
-            .inspect_err(|_| self.deferred_rebuild.request())
     }
 
     /// The stop signal of the refresh job, for a download started outside it.

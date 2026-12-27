@@ -69,7 +69,9 @@ class Language extends Part {
     return `${Math.round(n/86400)} ${this.t('일')}`;
   }
   relTime(unix){
-    const u=Number(unix)||0;if(!u)return '—';const d=Math.max(0,Math.floor(Date.now()/1000-u));
+    const u=Number(unix)||0;if(!u)return '—';const d=Math.floor(Date.now()/1000-u);
+    // The clock of the server is ahead of this one by more than "just now" covers.
+    if(d<=-60)return new Date(u*1000).toLocaleString(this.locale());
     if(d<60)return this.t('방금');if(d<3600)return `${Math.floor(d/60)} ${this.t('분 전')}`;if(d<86400)return `${Math.floor(d/3600)} ${this.t('시간 전')}`;return `${Math.floor(d/86400)} ${this.t('일 전')}`;
   }
   fmt(n){ return Math.round(n).toLocaleString(this.locale()); }

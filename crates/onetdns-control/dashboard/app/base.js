@@ -54,6 +54,16 @@ class Part {
   picker(id,name,value,pairs,onPick){ return this.app.overlays.picker(id,name,value,pairs,onPick); }
   /** Empties the inputs that still hold what was sent; what was typed meanwhile stays. */
   clearSent(sent){ this.setState(s=>({forms:{...s.forms,...Object.fromEntries(Object.keys(sent).filter(k=>s.forms[k]===sent[k]).map(k=>[k,'']))}})); }
+  /**
+   * Says with `message` that what was sent did not work out after its inputs were emptied, and puts
+   * it back. The notification offers that instead while something else is typed there.
+   */
+  returnSent(message,sent){
+    const restore=()=>this.setState(s=>({forms:{...s.forms,...sent}}));
+    const typed=Object.keys(sent).some(k=>this.state.forms[k]);
+    if(!typed)restore();
+    this.toastMsg(message,true,typed?{label:this.t('입력란에 되돌리기'),run:restore}:null);
+  }
   apiGet(path,background){ return this.app.api.apiGet(path,background); }
   apiSend(path,method,body,options){ return this.app.api.apiSend(path,method,body,options); }
   errorText(r){ return this.app.api.errorText(r); }
