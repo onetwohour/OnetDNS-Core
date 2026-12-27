@@ -11,7 +11,7 @@ class OperationsView extends View {
   reset(){ this._restoreBackup=null; }
   auditDetailText(raw){
     const text=String(raw||'').trim();
-    if(!text)return this.t('변경 내용 없음');
+    if(!text)return this.t('상세 정보 없음');
     const labels={changed_keys:'변경 항목',request_keys:'요청 항목',name:'이름',id:'식별자',service:'서비스',kind:'종류',mac:'MAC 주소',adapter:'네트워크 어댑터',port:'포트',body_bytes:'요청 크기'};
     const matches=[];
     const re=/(?:^|\s)(changed_keys|request_keys|name|id|service|kind|mac|adapter|port|body_bytes)=/g;
@@ -39,7 +39,7 @@ class OperationsView extends View {
     const entries=r.body.entries.slice().reverse().map((e,index)=>({
       id:String(e.ts_ms||0)+'-'+index,
       ts_ms:Number(e.ts_ms)||0,
-      time:e.ts_ms?new Date(Number(e.ts_ms)).toLocaleString(this.app.language.locale()):'—',
+      time:e.ts_ms?this.app.language.fmtMoment(Number(e.ts_ms)):'—',
       actor:String(e.actor||'system')||'system',
       actorTitle:(String(e.actor||'system')||'system')+' · '+(String(e.peer||'—')||'—'),
       role:String(e.role||'none'),
@@ -50,7 +50,6 @@ class OperationsView extends View {
       path:String(e.path||''),
       peer:String(e.peer||'—')||'—',
       detail:this.auditDetailText(e.detail),
-      detailTitle:this.auditDetailText(e.detail),
       status:Number(e.status)||0,
       ok:Number(e.status)>=200&&Number(e.status)<400,
       statusColor:Number(e.status)>=400?'var(--block)':'var(--ok)',
@@ -60,8 +59,11 @@ class OperationsView extends View {
   }
   flushCache=async()=>{if(!await this.askConfirm('응답 캐시를 모두 비우시겠습니까?'))return;const r=await this.apiSend('/v1/cache/flush','POST',{});if(r.ok)this.toastMsg(this.tr('캐시 항목 {count}개를 비웠습니다',{count:Number(r.body&&r.body.flushed||0).toLocaleString(this.app.language.locale())}));else this.toastMsg(this.t('캐시 비우기 실패')+': '+this.errorText(r),true);};
   downloadBackup=async()=>{const r=await this.apiGet('/v1/backup');if(!r.ok)return this.toastMsg(this.t('백업 생성 실패')+': '+this.errorText(r),true);try{const blob=new Blob([JSON.stringify(r.body,null,2)],{type:'application/json'}),url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download='onetdns-backup-'+new Date().toISOString().replace(/[:.]/g,'-')+'.json';document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),1000);this.toastMsg('백업 파일을 생성했습니다');}catch(e){this.toastMsg('백업 파일을 만들지 못했습니다',true);}};
-  onRestoreFile=(e)=>{const input=e.target,file=input.files&&input.files[0];if(!file)return;if(file.size>1024*1024){input.value='';return this.toastMsg('백업 파일은 1MB 이하여야 합니다',true);}const reader=new FileReader();reader.onload=()=>{try{const value=JSON.parse(String(reader.result||''));if(!value||typeof value!=='object'||Array.isArray(value))throw new Error('shape');this._restoreBackup=value;this.setState(state=>({forms:{...state.forms,restoreFileName:file.name}}));}catch(err){this._restoreBackup=null;input.value='';this.setState(state=>({forms:{...state.forms,restoreFileName:'백업 파일 선택…'}}));this.toastMsg('올바른 OnetDNS JSON 백업 파일을 선택하세요',true);}};reader.onerror=()=>this.toastMsg('백업 파일을 읽지 못했습니다',true);reader.readAsText(file);};
-  restoreBackup=async()=>{if(!this._restoreBackup)return this.toastMsg('복원할 백업 파일을 먼저 선택하세요',true);if(!await this.askConfirm('차단·허용 규칙, 차단 서비스, 거절 도메인, 세이프서치를 선택한 백업으로 전체 교체하시겠습니까?'))return;const r=await this.apiSend('/v1/restore','POST',this._restoreBackup);if(!r.ok)return this.toastMsg(this.t('백업 복원 실패')+': '+this.errorText(r),true);this._restoreBackup=null;this.setState(state=>({forms:{...state.forms,restoreFileName:'백업 파일 선택…'}}));await this.app.session.loadCollections();this.toastMsg('백업을 복원했습니다');};
+  // Picking a file drops the one picked before, so only a file read in full can be restored, and
+  // a reader overtaken by a later pick is ignored.
+  setRestoreBackup(value,name){this._restoreBackup=value;this.setState(state=>({forms:{...state.forms,restoreFileName:name}}));}
+  onRestoreFile=(e)=>{const input=e.target,file=input.files&&input.files[0];if(!file)return;const pick=this._restorePick=(this._restorePick||0)+1;this.setRestoreBackup(null,'백업 파일 선택…');const fail=message=>{input.value='';this.toastMsg(message,true);};if(file.size>1024*1024)return fail('백업 파일은 1MB 이하여야 합니다');const reader=new FileReader();reader.onload=()=>{if(pick!==this._restorePick)return;try{const value=JSON.parse(String(reader.result||''));if(!value||typeof value!=='object'||Array.isArray(value))throw new Error('shape');this.setRestoreBackup(value,file.name);}catch(err){fail('올바른 OnetDNS JSON 백업 파일을 선택하세요');}};reader.onerror=()=>{if(pick===this._restorePick)fail('백업 파일을 읽지 못했습니다');};reader.readAsText(file);};
+  restoreBackup=async()=>{const backup=this._restoreBackup;if(!backup)return this.toastMsg('복원할 백업 파일을 먼저 선택하세요',true);if(!await this.askConfirm('차단·허용 규칙, 차단 서비스, 거절 도메인, 세이프서치를 선택한 백업으로 전체 교체하시겠습니까?')||backup!==this._restoreBackup)return;const r=await this.apiSend('/v1/restore','POST',backup);if(!r.ok)return this.toastMsg(this.t('백업 복원 실패')+': '+this.errorText(r),true);if(backup===this._restoreBackup)this.setRestoreBackup(null,'백업 파일 선택…');await this.app.session.loadCollections();this.toastMsg('백업을 복원했습니다');};
   async loadBootService(){ const r=await this.apiGet('/v1/system/service'); if(r.ok&&r.body) this.setState({bootService:{supported:!!r.body.supported,installed:!!r.body.installed,running:!!r.body.running}}); }
   setBootService=(action)=>async()=>{ const r=await this.apiSend('/v1/system/service','POST',{action}); if(r.ok){ this.toastMsg(String((r.body&&r.body.message)||this.t('부팅 서비스 등록을 바꿨습니다'))); await this.loadBootService(); } else this.toastMsg(this.t('부팅 서비스 변경 실패: ')+this.errorText(r),true); };
   async loadAdapters(){ const r=await this.apiGet('/v1/system/network-adapters'); if(r.ok&&r.body&&Array.isArray(r.body.adapters)){ this.setState({sysAdapters:r.body.adapters,sysPlatform:String(r.body.platform||'')}); } else if(!r.stale)this.toastMsg('어댑터 조회 실패: '+this.errorText(r),true); }

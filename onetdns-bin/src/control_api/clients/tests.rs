@@ -1,6 +1,25 @@
 use super::*;
 
 #[test]
+/// A profile after the last one with upstreams of its own sends no client anywhere new.
+fn the_list_marks_the_entries_that_route_queries() {
+    let cfg = onetdns_config::Config::from_toml_str(
+        "[[clients]]\nname = \"a\"\nids = [\"10.0.0.1/32\"]\n\
+         [[clients]]\nname = \"b\"\nids = [\"10.0.0.2/32\"]\nupstreams = [\"192.0.2.53\"]\n\
+         [[clients]]\nname = \"c\"\nids = [\"10.0.0.3/32\"]\n",
+    )
+    .unwrap();
+    let list = onetdns_core::json::parse(&clients_json(&cfg, &[])).unwrap();
+    let routing: Vec<Option<bool>> = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry.get("routing").and_then(|value| value.as_bool()))
+        .collect();
+    assert_eq!(routing, [Some(true), Some(true), Some(false)]);
+}
+
+#[test]
 fn a_client_change_names_the_client_and_at_least_one_change() {
     let pair = ([0xda, 0xa1, 0x19, 0, 0, 1], [0x06, 0xa1, 0x19, 0, 0, 2]);
     let change = ClientChange::parse(

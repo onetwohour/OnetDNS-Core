@@ -387,8 +387,14 @@ keys! {
     }
 }
 
+/// Trimmed, as every user reads them, so a list names each upstream one way.
 fn upstream_specs(value: &Value, plain_ip: bool) -> Result<Vec<String>, Problem> {
-    let specs = Vec::<String>::read(value)?;
+    let mut specs = Vec::<String>::read(value)?;
+    for spec in &mut specs {
+        if spec.trim().len() != spec.len() {
+            *spec = spec.trim().to_string();
+        }
+    }
     for (index, spec) in specs.iter().enumerate() {
         if !valid_upstream_spec(spec, plain_ip) {
             let ip = if plain_ip { "an IP or " } else { "" };

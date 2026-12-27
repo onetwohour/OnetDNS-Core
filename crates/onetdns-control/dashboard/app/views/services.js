@@ -17,16 +17,16 @@ class ServicesView extends View {
     const serviceGroups={ai:'AI',cdn:'CDN',dating:'데이트',gambling:'도박',gaming:'게임',hosting:'호스팅',messenger:'메신저',privacy:'개인정보',shopping:'쇼핑',social_network:'소셜 네트워크',software:'소프트웨어',streaming:'스트리밍',other:'기타'};
     const services=s.services.map(x=>({...x,applying:!!pendingItems['services:'+x.id],
       groupLabel:this.t(serviceGroups[x.group]||x.group||'기타'),
-      onToggle:this.toggleService(x.id), toggleLabel:this.tr(x.blocked?'{name} 차단 해제':'{name} 차단',{name:x.name}),
+      onToggle:this.toggleService(x.id), toggleLabel:this.tr('{name} 차단',{name:x.name}),
       ...switchStyle(x.blocked,SWITCH,'var(--block)'),
       rulesText:this.tr('{count}개 규칙',{count:(x.ruleCount||0).toLocaleString(this.app.language.locale())})}));
     const groupOrder=Object.keys(serviceGroups),groupRank=g=>{const i=groupOrder.indexOf(g);return i<0?groupOrder.length-1:i;};
     const serviceGroupRows=[...new Set(services.map(x=>groupOrder.includes(x.group)?x.group:'other'))].sort((a,b)=>groupRank(a)-groupRank(b)).map(g=>{
       const items=services.filter(x=>(groupOrder.includes(x.group)?x.group:'other')===g),n=items.filter(x=>x.blocked).length;
-      return {key:g,label:this.t(serviceGroups[g]),items,blockedText:n?this.tr('{n}개 차단 중',{n}):''};
+      return {key:g,label:this.t(serviceGroups[g]),items,blockedText:n?this.tr('{n}개 차단 중',{n}):'',titleId:'svc-group-'+g,countId:'svc-group-'+g+'-count',describedBy:n?'svc-group-'+g+'-count':null};
     });
     const safeToggles=[['safeSearch','안전 검색','Google·Bing·YouTube 강제 SafeSearch'],['safeBrowsing','세이프 브라우징','악성·피싱 도메인 보호'],['parental','자녀 보호','성인 콘텐츠 전역 차단']].map(([k,label,desc])=>({k,label:this.t(label),desc:this.t(desc),on:s[k],
-      onToggle:this.toggleSafe(k),toggleLabel:this.tr(s[k]?'{label} 끄기':'{label} 켜기',{label:this.t(label)}),
+      onToggle:this.toggleSafe(k),toggleLabel:this.t(label),
       ...switchStyle(s[k],SWITCH_LARGE)}));
     return {
       isServices:true,

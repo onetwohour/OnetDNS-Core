@@ -45,7 +45,7 @@ A request without valid credentials gets 401, and a read-only caller gets 403 fr
 - Later releases may add fields to a response and new values to a field such as `status`. Ignore the ones you do not know.
 - While the server applies new settings, requests that change anything get 503. Retry once `/readyz` returns 200.
 - `GET /v1/config` returns an `ETag` for the saved config file. Send it back as `If-Match` on a change, and the change runs only while the file still has that tag; otherwise it gets 412 and changes nothing, so read the file again and repeat the change. `If-Match: *` only requires that a config file exists. Requests without `If-Match` run as before. A few changes save outside the lock that orders changes and refuse `If-Match` with 400: adding or refreshing a blocklist (`POST /v1/filter/subscriptions`, `POST /v1/filter/subscriptions/refresh`), self-update, and `POST /v1/cluster/propose`. Editing the file by hand does not take that lock either. Tags change when the server starts afresh; an update that takes over without stopping the service keeps them.
-- Every request that changes something, and every authentication or access failure, goes to the audit log (`GET /v1/audit`). An entry lists the fields a change sent but keeps only values that cannot be secret, such as `name` and `id`; a change that creates something, such as a token, is logged with the `id` from its answer, never the token. Requests that fail to authenticate are kept apart in `unauthenticated`, so however many there are, they cannot push out `entries`. With a configuration file, the log is also kept in `audit.jsonl` and `audit-unauthenticated.jsonl` beside it, so it survives restarts and updates.
+- Every request that changes something, and every authentication or access failure, goes to the audit log (`GET /v1/audit`). An entry lists the fields a request sent (`request_keys`) and, for a change, the settings its answer says it changed (`changed_keys`), but keeps only values that cannot be secret, such as `name` and `id`; a change that creates something, such as a token, is logged with the `id` from its answer, never the token. Requests that fail to authenticate are kept apart in `unauthenticated`, so however many there are, they cannot push out `entries`. With a configuration file, the log is also kept in `audit.jsonl` and `audit-unauthenticated.jsonl` beside it, so it survives restarts and updates.
 - A change that rebuilds the filter answers after the rebuild, and a failed rebuild undoes it. Send `Prefer: respond-async` to get the answer once the change is saved; the filter catches up in the background, and `GET /v1/filter/apply` reports when it has. If that rebuild fails, the change stays saved and the previous filter keeps running. The header applies to `POST /v1/services`, `POST /v1/config/set`, `POST` and `DELETE /v1/rewrites`, `PATCH` and `DELETE /v1/filter/subscriptions`, `POST /v1/filter/subscriptions/refresh`, `POST` and `DELETE /v1/filter/rules`, `POST`, `PATCH`, and `DELETE /v1/clients`, and `POST` and `DELETE /v1/clients/tokens`. A `/v1/config/set` that changes `blocklists` or `allowlists` still waits, because only a rebuild can check those files.
 
 ## Jobs
@@ -715,7 +715,7 @@ Per-client policies, and the path tokens that tell DoH clients apart.
 
 | Method | Path | Access | Summary |
 |---|---|---|---|
-| GET | `/v1/clients` | read-only | Per-client policies. `mac_candidates` pairs each random MAC address the client lists whose DHCP lease ended with the random address no client lists that now holds the host name that lease had: likely the same device under a new address, though any device can ask for a name. `PATCH /v1/clients` writes the new address in place of the old |
+| GET | `/v1/clients` | read-only | Per-client policies. `routing` marks a policy that decides where some client's queries go: removing it, or changing its addresses, client IDs, or MAC addresses, restarts the DNS service. `mac_candidates` pairs each random MAC address the client lists whose DHCP lease ended with the random address no client lists that now holds the host name that lease had: likely the same device under a new address, though any device can ask for a name. `PATCH /v1/clients` writes the new address in place of the old |
 | POST | `/v1/clients` | admin | Add a client policy (admin only): ordinary block and allow policies apply without dropping connections; a client with its own upstream DNS servers restarts the DNS service |
 | PATCH | `/v1/clients` | admin | Change a client (admin only): turn its filtering on or off, or write `new_mac` in place of `mac`, a MAC address it lists, as when one of its `mac_candidates` is confirmed. One request may do both |
 | DELETE | `/v1/clients` | admin | Delete a client policy (admin only) |
@@ -726,7 +726,7 @@ Per-client policies, and the path tokens that tell DoH clients apart.
 
 | Status | Response |
 |---|---|
-| 200 | `[{name,nets,client_ids,mac,tags,block_rules,disable_filtering,mac_candidates:[{mac,new_mac,hostname,left_at}]}]` |
+| 200 | `[{name,nets,client_ids,mac,tags,block_rules,disable_filtering,routing,mac_candidates:[{mac,new_mac,hostname,left_at}]}]` |
 
 #### `POST /v1/clients`
 
@@ -881,7 +881,7 @@ Request body (`application/json`):
 
 | Status | Response |
 |---|---|
-| 200 | `{ok,latency_ms,rcode,addr}` |
+| 200 | {ok,addr,latency_ms?,rcode?,answers?,error?}: latency_ms and answers when ok; error otherwise, with rcode when the server answered |
 | 400 | `{error}` |
 
 #### `POST /v1/cache/flush`
@@ -934,8 +934,8 @@ Certificates for encrypted DNS: status, validation, replacement, revocation chec
 
 | Method | Path | Access | Summary |
 |---|---|---|---|
-| GET | `/v1/tls` | read-only | TLS certificate and private key paths, and encrypted DNS listener status |
-| POST | `/v1/tls/validate` | admin | Validate the configured certificate, private key, chain, and validity period (admin only). Trust path and hostname are not checked |
+| GET | `/v1/tls` | read-only | Where the TLS certificate comes from (files or self_signed), the certificate and private key paths, and encrypted DNS listener status |
+| POST | `/v1/tls/validate` | admin | Validate the certificate the encrypted DNS listeners serve, or the configured files when none is served: private key, chain, and validity period (admin only). Trust path and hostname are not checked |
 | POST | `/v1/tls/configure` | admin | Replace the TLS certificate and private key (admin only): accepts PEM bodies or file paths, checks the format and that the key matches, saves them, and restarts the encrypted DNS listeners. PEM bodies go to cert_path and key_path, tls_cert and tls_key, or next to the config file, in that order. Removes tls_self_signed_host |
 | POST | `/v1/tls/revocation-check` | admin | Check OCSP and CRL revocation status of a certificate chain (admin only). Fetches from the URLs in the certificate and verifies signatures |
 | POST | `/v1/acme/issue` | admin | Issue an ACME certificate or register an account (admin only). Answers HTTP-01 and DNS-01 challenges automatically. Missing fields come from the config, with Let's Encrypt as the default directory, and the values used are saved to it. The certificate goes to acme_cert_file, tls_cert, or next to the config file |
@@ -944,13 +944,13 @@ Certificates for encrypted DNS: status, validation, replacement, revocation chec
 
 | Status | Response |
 |---|---|
-| 200 | `{configured,cert,key,doh_listeners,dot_listeners}` |
+| 200 | `{configured,source,cert,key,doh_listeners,dot_listeners}` |
 
 #### `POST /v1/tls/validate`
 
 | Status | Response |
 |---|---|
-| 200 | `{material_valid,valid:false,trusted:false,hostname_checked:false,chain_len}` |
+| 200 | `{material_valid,key_matches,valid:false,trusted:false,hostname_checked:false,chain_len}` |
 | 400 | `{error}` |
 
 #### `POST /v1/tls/configure`

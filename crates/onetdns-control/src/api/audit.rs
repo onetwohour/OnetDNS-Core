@@ -69,19 +69,37 @@ pub(super) fn audit_actor(auth: &Auth, bearer: &str, session: &str) -> String {
 
 /// The body may hold passwords or tokens, so it is filtered, not logged as is. `id` names what the
 /// request acted on: the one its body gives, else the one its answer gives what it created. No
-/// endpoint puts a secret in an `id`, even beside one, as an answer with a new token does.
+/// endpoint puts a secret in an `id`, even beside one, as an answer with a new token does. A field
+/// sent is not a setting changed, since a value can be sent as it was; what a change changed comes
+/// from its answer.
 fn audit_request_detail(method: &str, path: &str, body: &str, answer: &[u8]) -> String {
     if method == "GET" {
         return String::new();
     }
-    let mut parts = body_detail(method, path, body);
+    let answer = std::str::from_utf8(answer)
+        .ok()
+        .and_then(|text| json::parse(text).ok());
+    let mut parts = body_detail(path, body);
+    if is_state_changing_request(method, path) {
+        parts.extend(
+            answer
+                .as_ref()
+                .and_then(changed_keys)
+                .map(|keys| format!("changed_keys={keys}")),
+        );
+    }
     if !parts.iter().any(|part| part.starts_with("id=")) {
-        parts.extend(answer_id(answer).map(|id| format!("id={id}")));
+        parts.extend(
+            answer
+                .as_ref()
+                .and_then(|answer| logged_value(answer.get("id")?))
+                .map(|id| format!("id={id}")),
+        );
     }
     parts.join(" ")
 }
 
-fn body_detail(method: &str, path: &str, body: &str) -> Vec<String> {
+fn body_detail(path: &str, body: &str) -> Vec<String> {
     let mut parts = Vec::new();
     if body.trim().is_empty() {
         return parts;
@@ -91,14 +109,7 @@ fn body_detail(method: &str, path: &str, body: &str) -> Vec<String> {
         keys.sort_unstable();
         keys.dedup();
         if !keys.is_empty() {
-            // A diagnostic body is not a config change; logging it under the same name would make
-            // an investigation read like a change.
-            let label = if is_state_changing_request(method, path) {
-                "changed_keys"
-            } else {
-                "request_keys"
-            };
-            parts.push(format!("{label}={}", keys.join(",")));
+            parts.push(format!("request_keys={}", keys.join(",")));
         }
 
         // Values are logged only for these keys; any other may hold a secret.
@@ -124,9 +135,15 @@ fn body_detail(method: &str, path: &str, body: &str) -> Vec<String> {
     parts
 }
 
-fn answer_id(answer: &[u8]) -> Option<String> {
-    let answer = json::parse(std::str::from_utf8(answer).ok()?).ok()?;
-    logged_value(answer.get("id")?)
+/// The settings an answer lists as changed; none when it changed none.
+fn changed_keys(answer: &json::Json) -> Option<String> {
+    let keys: Vec<&str> = answer
+        .get("changed")?
+        .as_array()?
+        .iter()
+        .filter_map(json::Json::as_str)
+        .collect();
+    (!keys.is_empty()).then(|| keys.join(","))
 }
 
 /// None unless a scalar.
@@ -450,14 +467,14 @@ mod tests {
 
     #[test]
     /// Values can hold secrets.
-    fn audit_detail_lists_changed_keys_without_secret_values() {
+    fn audit_detail_lists_request_keys_without_secret_values() {
         let detail = audit_request_detail(
             "POST",
             "/v1/config/set",
             r#"{"password":"do-not-log","safe_search":true,"port":53,"url":"https://user:secret@example.test/path?token=hidden"}"#,
             b"",
         );
-        assert!(detail.contains("changed_keys=password,port,safe_search,url"));
+        assert!(detail.contains("request_keys=password,port,safe_search,url"));
         assert!(detail.contains("port=53"));
         assert!(!detail.contains("do-not-log"));
         assert!(!detail.contains("secret"));
@@ -466,13 +483,29 @@ mod tests {
     }
 
     #[test]
-    /// Recording a connection test or validation as changed keys would read as a config change.
-    fn audit_detail_labels_diagnostic_request_fields_separately() {
+    /// A field sent is not a setting changed: a value sent as it was changes nothing, and a
+    /// connection test or a preview changes nothing whatever its answer lists.
+    fn audit_detail_tells_the_fields_sent_from_the_settings_changed() {
         let body = r#"{"addr":"1.1.1.1"}"#;
-        let detail = audit_request_detail("POST", "/v1/upstreams/test", body, b"");
+        let changed = br#"{"added":"1.1.1.1","mode":"hot_reload","changed":["upstreams"]}"#;
+        let detail = audit_request_detail("POST", "/v1/upstreams", body, changed);
+        assert_eq!(detail, "request_keys=addr changed_keys=upstreams");
+        let same = br#"{"applied":true,"mode":"no_change","changed":[]}"#;
+        let detail = audit_request_detail("POST", "/v1/config/set", r#"{"cache_size":4096}"#, same);
+        assert_eq!(detail, "request_keys=cache_size");
+        let detail = audit_request_detail("POST", "/v1/upstreams/test", body, changed);
         assert_eq!(detail, "request_keys=addr");
-        let detail = audit_request_detail("POST", "/v1/upstreams", body, b"");
-        assert_eq!(detail, "changed_keys=addr");
+        let preview = br#"{"added":[],"removed":[],"changed":["cache_size"]}"#;
+        let detail = audit_request_detail(
+            "POST",
+            "/v1/config/set/diff",
+            r#"{"cache_size":1}"#,
+            preview,
+        );
+        assert_eq!(detail, "request_keys=cache_size");
+        let password = br#"{"changed":true,"mode":"hot_reload"}"#;
+        let detail = audit_request_detail("POST", "/v1/password", "{}", password);
+        assert!(!detail.contains("changed_keys"), "{detail}");
     }
 
     #[test]
@@ -494,7 +527,7 @@ mod tests {
         );
         let (_, audit) = call(&st, "GET", "/v1/audit", "adm", "");
         assert!(
-            audit.contains(&format!("changed_keys=name name=kid id={ISSUED_ID}")),
+            audit.contains(&format!("request_keys=name name=kid id={ISSUED_ID}")),
             "{audit}"
         );
         assert!(!audit.contains(ISSUED_TOKEN), "{audit}");
@@ -515,7 +548,7 @@ mod tests {
         let named = r#"{"id":"token-1"}"#;
         assert_eq!(
             audit_request_detail("DELETE", "/v1/tokens", named, br#"{"id":"token-2"}"#),
-            "changed_keys=id id=token-1",
+            "request_keys=id id=token-1",
             "요청이 가리킨 id 가 응답의 id 보다 앞서야 합니다"
         );
         let profile = audit_request_detail(

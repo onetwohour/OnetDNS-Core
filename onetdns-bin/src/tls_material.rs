@@ -21,6 +21,7 @@ use crate::config::edit::{
 };
 use crate::error::{BoxResult, Context};
 use crate::generation::ConfigTextSlot;
+use crate::transport::client_setup::Signer;
 use crate::transport::TlsSlots;
 
 /// One certificate and key for every encrypted transport. Per-transport self-signed certificates
@@ -33,16 +34,40 @@ pub(crate) fn native_tls_material(
     cfg: &Config,
     self_signed_file: Option<&Path>,
 ) -> Result<(Vec<Vec<u8>>, Vec<u8>), String> {
-    if let Some(host) = &cfg.tls_self_signed_host {
-        onetdns_core::warn!(event = "tls.self_signed_in_use", host = %host, "Serving TLS with a self-signed certificate; clients connect only if they trust it or skip certificate verification");
-        return self_signed_material(host, self_signed_file);
+    match TlsSource::of(cfg) {
+        Some(TlsSource::SelfSigned(host)) => {
+            onetdns_core::warn!(event = "tls.self_signed_in_use", host = %host, "Serving TLS with a self-signed certificate; clients connect only if they trust it or skip certificate verification");
+            self_signed_material(host, self_signed_file)
+        }
+        Some(TlsSource::Files(cert, key)) => onetdns_transport::load_pem(cert, key)
+            .map_err(|error| format!("Could not read the TLS certificate or private key: {error}")),
+        None => Err("There is no TLS certificate for the encrypted DNS listening addresses; set tls_cert and tls_key, or tls_self_signed_host".to_string()),
     }
-    if let (Some(c), Some(k)) = (&cfg.tls_cert, &cfg.tls_key) {
-        return onetdns_transport::load_pem(c, k).map_err(|error| {
-            format!("Could not read the TLS certificate or private key: {error}")
-        });
+}
+
+/// Where the encrypted transports take their certificate from. A self-signed host wins over files.
+pub(crate) enum TlsSource<'a> {
+    SelfSigned(&'a str),
+    Files(&'a Path, &'a Path),
+}
+
+impl<'a> TlsSource<'a> {
+    pub(crate) fn of(cfg: &'a Config) -> Option<Self> {
+        if let Some(host) = &cfg.tls_self_signed_host {
+            return Some(Self::SelfSigned(host));
+        }
+        match (&cfg.tls_cert, &cfg.tls_key) {
+            (Some(cert), Some(key)) => Some(Self::Files(cert, key)),
+            _ => None,
+        }
     }
-    Err("There is no TLS certificate for the encrypted DNS listening addresses; set tls_cert and tls_key, or tls_self_signed_host".to_string())
+
+    pub(crate) fn name(&self) -> &'static str {
+        match self {
+            Self::SelfSigned(_) => "self_signed",
+            Self::Files(..) => "files",
+        }
+    }
 }
 
 /// Next to the config file. Stamps and Apple profiles pin this certificate, so it must outlive a
@@ -251,6 +276,25 @@ pub(crate) fn inspect_tls_material(
         );
     }
     onetdns_transport::verify_key_matches_cert(cert0, key).map_err(|e| e.to_string())?;
+    inspect_chain(certs)
+}
+
+/// The chain the listeners present, and whether the key they sign with is its leaf's.
+pub(crate) fn inspect_served(
+    certs: &[Vec<u8>],
+    signer: &Signer,
+) -> Result<(TlsMaterialInfo, bool), String> {
+    let material = inspect_chain(certs)?;
+    let probe = b"OnetDNS served key check";
+    let key_matches = material.parsed.first().is_some_and(|leaf| {
+        leaf.verify_signature(signer.scheme, probe, &(signer.sign)(probe))
+            .is_ok()
+    });
+    Ok((material, key_matches))
+}
+
+/// What a chain shows without its key: validity times, links, and the uses each certificate allows.
+fn inspect_chain(certs: &[Vec<u8>]) -> Result<TlsMaterialInfo, String> {
     let parsed: Vec<onetdns_tls::X509> = certs
         .iter()
         .map(|der| onetdns_tls::X509::parse(der).map_err(|e| e.to_string()))
@@ -394,7 +438,7 @@ pub(crate) fn tls_configure(
         }
         return Err(config_err);
     }
-    onetdns_core::info!(event = "tls.cert_installed", cert = %cert_s, key = %key_s, "Verified and saved the TLS certificate, then restarted the listeners");
+    onetdns_core::info!(event = "tls.cert_installed", cert = %cert_s, key = %key_s, "Verified and saved the TLS certificate; the listeners reload with it");
     Ok(format!(
         "{{\"configured\":true,\"chain_len\":{chain_len},\"reloading\":true,\"cert\":{},\"key\":{}}}",
         onetdns_core::json::escape(&cert_s),
@@ -703,6 +747,41 @@ mod tests {
     use super::*;
     use crate::transport::tls_configs_from;
     use onetdns_core::test_scratch::ScratchDir;
+
+    #[test]
+    fn a_self_signed_host_takes_precedence_over_certificate_files() {
+        let source = |text: &str| {
+            let cfg = Config::from_toml_str(text).unwrap();
+            TlsSource::of(&cfg).map(|source| source.name())
+        };
+        let files = "tls_cert = \"/c.pem\"\ntls_key = \"/k.pem\"\n";
+        assert_eq!(source(files), Some("files"));
+        let both = format!("{files}tls_self_signed_host = \"dns.example\"\n");
+        assert_eq!(source(&both), Some("self_signed"));
+        assert_eq!(source("tls_cert = \"/c.pem\"\n"), None);
+    }
+
+    #[test]
+    /// The served chain is checked without its key, which only the listeners hold.
+    fn the_served_key_is_checked_against_the_served_leaf() {
+        let material = |host| {
+            let (cert, key) = onetdns_transport::generate_self_signed_pem(host).unwrap();
+            onetdns_transport::parse_pem(&cert, &key).unwrap()
+        };
+        let signer = |(certs, key): &(Vec<Vec<u8>>, Vec<u8>)| {
+            let served = onetdns_tls::ServerConfig::from_chain_pkcs8(certs.clone(), key).unwrap();
+            Signer {
+                scheme: served.sign_scheme,
+                sign: served.sign.clone(),
+            }
+        };
+        let (served, other) = (material("dns.example"), material("other.example"));
+        let (info, key_matches) = inspect_served(&served.0, &signer(&served)).unwrap();
+        assert!(key_matches, "서비스 중인 키를 맞지 않는다고 했습니다");
+        assert!(info.self_signed && info.chain_links_valid && info.all_times_valid);
+        let (_, key_matches) = inspect_served(&served.0, &signer(&other)).unwrap();
+        assert!(!key_matches, "다른 키로 서명하는데 맞는다고 했습니다");
+    }
 
     #[test]
     fn the_self_signed_certificate_is_kept_while_its_host_stays() {

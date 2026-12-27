@@ -18,10 +18,9 @@ class ClusterView extends View {
   vals(){
     const s=this.state;
     const cself=s.cluster.self;
-    const clusterSelfDetail=[typeof cself.version==='string'?this.tr('버전 {value}',{value:cself.version}):null,cself.term!=null?this.tr('현재 임기 {value}',{value:cself.term}):null,cself.leader?this.tr('리더 {value}',{value:cself.leader}):null,cself.listeners!=null?this.tr('서비스 주소 {count}개',{count:this.app.language.fmt(cself.listeners)}):null].filter(Boolean).join(' · ')||this.t('클러스터 정보가 없습니다');
-    const clusterHealthy=cself.healthy===true;
+    const clusterSelfDetail=[typeof cself.version==='string'?this.tr('버전 {value}',{value:cself.version}):null,cself.term!=null?this.tr('현재 임기 {value}',{value:cself.term}):null,cself.leader?this.tr('리더 {value}',{value:cself.leader}):null,cself.listeners!=null?this.tr('일반 DNS 수신 주소 {count}개',{count:this.app.language.fmt(cself.listeners)}):null,typeof cself.fatal==='string'?cself.fatal:null].filter(Boolean).join(' · ')||this.t('클러스터 정보가 없습니다');
     const clusterCanPropose=s.authRole==='admin'&&cself.role==='leader';
-    const roleNames={leader:this.t('리더'),follower:this.t('팔로워'),candidate:this.t('후보'),standalone:this.t('단독 실행'),unknown:this.t('알 수 없음')};
+    const roleNames={leader:this.t('리더'),member:this.t('멤버'),follower:this.t('팔로워'),candidate:this.t('후보'),standalone:this.t('단독 실행'),unknown:this.t('알 수 없음')};
     // 버전이 다른 노드는 응답하더라도 서로의 클러스터 메시지를 버리므로, 응답 여부보다 먼저 알린다.
     const peers=s.cluster.peers.map(p=>{
       const otherVersion=typeof p.version==='string'&&typeof cself.version==='string'&&p.version!==cself.version;
@@ -29,13 +28,13 @@ class ClusterView extends View {
         dot:otherVersion?'var(--warn)':p.healthy===true?'var(--ok)':p.healthy===false?'var(--block)':'var(--muted)',
         label:this.t(otherVersion?'버전이 다릅니다':p.healthy===true?'정상':p.healthy===false?'응답 없음':'상태 불명'),
         labelColor:otherVersion?'var(--warn)':p.healthy===true?'var(--ok)':p.healthy===false?'var(--block)':'var(--muted)',
-        versionLabel:typeof p.version==='string'?p.version:'—',
-        rttLabel:p.rtt!=null?(p.rtt+'ms'):'—'};
+        versionLabel:typeof p.version==='string'?p.version:this.t('버전 미상'),
+        rttLabel:p.rtt!=null?(p.rtt+'ms'):this.t('왕복시간 미측정')};
     });
     return {
       isCluster:true,
       hasPeers:peers.length>0,
-      cself, peers, clusterPropose:this.clusterPropose, hasRaftKey:!!(s.cluster.identity&&s.cluster.identity.public_key), raftKey:(s.cluster.identity&&s.cluster.identity.public_key)||'', hasRaftPeerEntry:!!(s.cluster.identity&&s.cluster.identity.peer_entry), raftPeerEntry:(s.cluster.identity&&s.cluster.identity.peer_entry)||'', copyRaftPeerEntry:this.copyRaftPeerEntry, clusterSelfDetail, clusterHealthLabel:this.t(clusterHealthy?'정상':'상태 불명'), clusterHealthColor:clusterHealthy?'var(--ok)':'var(--muted)', clusterCanPropose, clusterProposeStyle:`padding:8px 15px;border-radius:3px;border:0;background:${clusterCanPropose?'var(--violet)':'var(--surface3)'};color:${clusterCanPropose?'var(--on-accent)':'var(--muted)'};font:inherit;font-size:12.5px;font-weight:700;cursor:${clusterCanPropose?'pointer':'not-allowed'}`
+      cself, cselfRole:roleNames[cself.role]||cself.role, peers, clusterPropose:this.clusterPropose, hasRaftKey:!!(s.cluster.identity&&s.cluster.identity.public_key), raftKey:(s.cluster.identity&&s.cluster.identity.public_key)||'', hasRaftPeerEntry:!!(s.cluster.identity&&s.cluster.identity.peer_entry), raftPeerEntry:(s.cluster.identity&&s.cluster.identity.peer_entry)||'', copyRaftPeerEntry:this.copyRaftPeerEntry, clusterSelfDetail, clusterHealthLabel:this.t(cself.healthy===true?'정상':cself.healthy===false?'비정상':'상태 불명'), clusterHealthColor:cself.healthy===true?'var(--ok)':cself.healthy===false?'var(--block)':'var(--muted)', clusterCanPropose, clusterProposeStyle:`padding:8px 15px;border-radius:3px;border:0;background:${clusterCanPropose?'var(--violet)':'var(--surface3)'};color:${clusterCanPropose?'var(--on-accent)':'var(--muted)'};font:inherit;font-size:12.5px;font-weight:700;cursor:${clusterCanPropose?'pointer':'not-allowed'}`
     };
   }
 }

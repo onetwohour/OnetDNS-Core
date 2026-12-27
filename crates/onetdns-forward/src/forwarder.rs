@@ -12,6 +12,7 @@ use onetdns_core::workers::{Closures, Pool};
 use onetdns_proto::{Message, RecordType};
 use onetdns_tls::TrustStore;
 
+use crate::classify::RespClass;
 use crate::deadline::attempt_timeout;
 use crate::source::note_response_source;
 use crate::stats::{ForwardStats, UpstreamStat};
@@ -19,6 +20,7 @@ use crate::trust::system_trust;
 use crate::udp::UPSTREAM_UDP_PAYLOAD;
 use crate::upstream::{exchange_one, Endpoint, Transport, Upstream};
 use crate::{next_id, ForwardError};
+use walk::account;
 pub(crate) use walk::Walk;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -190,8 +192,7 @@ impl Forwarder {
         Ok(answer)
     }
 
-    /// Only final answers count as success. Counting referrals or empty answers would keep an
-    /// upstream that cannot answer at the top.
+    #[cfg(test)]
     pub(crate) fn record_upstream_result(&self, index: usize, elapsed: Duration, success: bool) {
         self.stats[index].record(elapsed, success);
     }
@@ -238,7 +239,8 @@ impl Forwarder {
     /// Asks a batch at a time on `parallel` threads; this thread asks the upstreams none is free
     /// for. An upstream left unasked when the batch runs out of time is not held against it.
     /// A final answer ends the walk even when it arrives after a faster one that was not final: a
-    /// fast "don't know" must not become the answer.
+    /// fast "don't know" must not become the answer. Each thread counts its own exchange, so one
+    /// that ends after the walk has its answer still counts.
     fn resolve_parallel(
         &self,
         request: &Message,
@@ -255,7 +257,7 @@ impl Forwarder {
 
         while let Some((positions, timeout)) = walk.take(batch, batch) {
             let batch_deadline = crate::deadline::deadline_after(timeout);
-            type JobResult = (usize, Duration, Result<Message, ForwardError>);
+            type JobResult = (usize, Result<(Message, RespClass), ForwardError>);
             let (tx, rx) = mpsc::channel::<JobResult>();
             let mut submitted = 0usize;
             let mut unsent = Vec::new();
@@ -265,6 +267,7 @@ impl Forwarder {
                 let job_wire = shared_wire.clone();
                 let job_request = shared_request.clone();
                 let job_trust = trust.clone();
+                let job_stats = self.stats.clone();
                 let tx = tx.clone();
                 let ran = self.parallel.submit(Box::new(move || {
                     let remaining = batch_deadline.saturating_duration_since(Instant::now());
@@ -280,7 +283,14 @@ impl Forwarder {
                         remaining,
                         &job_trust,
                     );
-                    let _ = tx.send((index, started.elapsed(), result));
+                    let result = account(
+                        &job_upstream,
+                        &job_stats[index],
+                        started.elapsed(),
+                        result,
+                        &job_request,
+                    );
+                    let _ = tx.send((index, result));
                 }));
                 match ran {
                     Ok(()) => submitted += 1,
@@ -302,10 +312,10 @@ impl Forwarder {
                 if remaining.is_zero() {
                     break;
                 }
-                let Ok((index, elapsed, result)) = rx.recv_timeout(remaining) else {
+                let Ok((index, result)) = rx.recv_timeout(remaining) else {
                     break;
                 };
-                if let Some(answer) = walk.settle(self, index, elapsed, result, request) {
+                if let Some(answer) = walk.choose(index, result) {
                     return Ok((answer, index));
                 }
             }

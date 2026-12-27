@@ -221,8 +221,17 @@ class Config extends Part {
    * 바꾼 항목에 따라 결과가 달라지고, 화면이 분류를 받은 뒤에 설정이 바뀌었을 수도 있다.
    */
   confirmServiceRestart(keys){return this.askConfirm(this.t('이 설정을 적용하면 DNS 서비스를 다시 시작합니다. 계속하시겠습니까?'),this.configLabels(keys).join(', '));}
-  /** 적용하기 전에 같은 본문으로 변경 미리보기를 받아, 서비스를 다시 시작하는 변경이면 먼저 묻는다. */
+  /**
+   * 적용하기 전에 같은 본문으로 변경 미리보기를 받아, 서비스를 다시 시작하는 변경이면 먼저 묻는다.
+   * 변경은 만든 순서대로 저장한다: 앞 변경이 저장 순서에 들어간 뒤에 다음 변경이 미리보기를 받는다.
+   */
   async cset(obj,options){
+    const prior=this._csetTurn||Promise.resolve();
+    let release;this._csetTurn=new Promise(resolve=>{release=resolve;});
+    await prior;
+    try{return await this.csetInTurn(obj,options,release);}finally{release();}
+  }
+  async csetInTurn(obj,options,release){
     const {errorPrefix,successMessage,successBad,silent,skipConfirm,leave}=options||{};
     const before=this.state.configDraft,wire=this.unitWire(obj);
     const failed=async r=>{if(!silent)this.toastMsg(this.t(errorPrefix||'설정 적용 실패')+': '+this.errorText(r),true);await this.loadConfigState();return false;};
@@ -231,7 +240,9 @@ class Config extends Part {
       if(!preview.ok)return failed(preview);
       if(preview.body&&preview.body.restart_required&&!await this.confirmServiceRestart(preview.body.service_restart||[])){await this.loadConfigState();return false;}
     }
-    const r=await this.app.api.serialWrite('config',()=>this.apiSend('/v1/config/set','POST',wire,{background:true}));
+    const write=this.app.api.serialWrite('config',()=>this.apiSend('/v1/config/set','POST',wire,{background:true}));
+    release();
+    const r=await write;
     if(!r.ok)return failed(r);
     // 보내기 전에 이 항목에 쌓아 둔 초안은 방금 적용한 값보다 낡았으므로 버린다. 남겨 두면 나중에
     // 초안을 적용할 때 방금 바꾼 값을 되돌린다. 보낸 뒤에 고친 것은 아직 적용하지 않은 변경이다.

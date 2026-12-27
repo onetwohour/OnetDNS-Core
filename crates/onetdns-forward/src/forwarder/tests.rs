@@ -6,7 +6,7 @@ use onetdns_proto::{Name, RData, Record, ResponseCode};
 
 use crate::authority::query_server;
 use crate::source::{clear_response_source, take_response_source, ResponseSource};
-use crate::testing::{answer_for, mock_udp, query, spawn_udp_tcp_upstream};
+use crate::testing::{answer_for, mock_udp, query, spawn_udp_tcp_upstream, wait_until};
 
 #[test]
 fn malformed_in_memory_query_is_never_sent_as_servfail_wire() {
@@ -489,6 +489,30 @@ fn parallel_prefers_final_over_fast_servfail() {
         Some(RData::A(ip)) => assert_eq!(*ip, Ipv4Addr::new(3, 3, 3, 3)),
         other => panic!("정상 A 레코드를 예상했지만 실제 값은 {other:?}입니다"),
     }
+}
+
+#[test]
+/// The walk ends at the first final answer, but an exchange that ends after it still counts.
+fn parallel_counts_every_exchange_that_ended() {
+    let fast = mock_udp(Ipv4Addr::new(1, 1, 1, 1));
+    let slow = mock_udp_slow(Ipv4Addr::new(2, 2, 2, 2), Duration::from_millis(50));
+    let forwarder =
+        Forwarder::new(vec![fast, slow], Duration::from_secs(2)).with_strategy(Strategy::Parallel);
+    let stats = forwarder.stats_handle();
+    forwarder
+        .resolve(&query("parallel-count.example.com"))
+        .unwrap();
+    let counted = || {
+        stats
+            .snapshot()
+            .iter()
+            .all(|report| (report.queries, report.ok) == (1, 1))
+    };
+    assert!(
+        wait_until(Duration::from_secs(2), counted),
+        "먼저 온 답 뒤에 끝난 교환이 통계에 남지 않았습니다: {:?}",
+        stats.snapshot()
+    );
 }
 
 #[test]

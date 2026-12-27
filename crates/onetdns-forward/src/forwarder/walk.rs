@@ -12,6 +12,7 @@ use super::{Forwarder, Strategy};
 use crate::classify::{observe_non_final, response_class, RespClass};
 use crate::deadline::{attempt_timeout, deadline_after};
 use crate::stats::UpstreamStat;
+use crate::upstream::Upstream;
 use crate::ForwardError;
 
 /// Upstreams ranked without allocating; past this many, the ranking goes on the heap. An index
@@ -155,21 +156,25 @@ impl Walk {
         result: Result<Message, ForwardError>,
         request: &Message,
     ) -> Option<Message> {
+        let result = account(
+            &forwarder.upstreams[upstream],
+            &forwarder.stats[upstream],
+            elapsed,
+            result,
+            request,
+        );
+        self.choose(upstream, result)
+    }
+
+    /// Takes `upstream`'s result once [`account`] has counted it.
+    pub(crate) fn choose(
+        &mut self,
+        upstream: usize,
+        result: Result<(Message, RespClass), ForwardError>,
+    ) -> Option<Message> {
         match result {
-            Ok(mut response) => {
-                response.header.id = request.header.id;
-                let class = response_class(request, &response);
-                forwarder.record_upstream_result(upstream, elapsed, class == RespClass::Final);
-                if class == RespClass::Final {
-                    return Some(response);
-                }
-                observe_non_final(
-                    &forwarder.upstreams[upstream],
-                    &forwarder.stats[upstream],
-                    class,
-                    request,
-                    &response,
-                );
+            Ok((answer, RespClass::Final)) => return Some(answer),
+            Ok((answer, class)) => {
                 if self
                     .best
                     .as_ref()
@@ -177,15 +182,12 @@ impl Walk {
                 {
                     self.best = Some(Best {
                         class,
-                        answer: response,
+                        answer,
                         upstream,
                     });
                 }
             }
             Err(error) => {
-                if error != ForwardError::Busy {
-                    forwarder.record_upstream_result(upstream, elapsed, false);
-                }
                 if self.failure != ForwardError::Busy {
                     self.failure = error;
                 }
@@ -199,5 +201,33 @@ impl Walk {
         self.best
             .map(|best| (best.answer, best.upstream))
             .ok_or(self.failure)
+    }
+}
+
+/// Puts the client's ID back on `upstream`'s answer, classes it and counts it in `stat`. Only a
+/// final answer counts as success: counting referrals or empty answers would keep an upstream that
+/// cannot answer at the top. Not asking for want of a socket says nothing about the upstream.
+pub(crate) fn account(
+    upstream: &Upstream,
+    stat: &UpstreamStat,
+    elapsed: Duration,
+    result: Result<Message, ForwardError>,
+    request: &Message,
+) -> Result<(Message, RespClass), ForwardError> {
+    match result {
+        Ok(mut response) => {
+            response.header.id = request.header.id;
+            let class = response_class(request, &response);
+            stat.record(elapsed, class == RespClass::Final);
+            if class != RespClass::Final {
+                observe_non_final(upstream, stat, class, request, &response);
+            }
+            Ok((response, class))
+        }
+        Err(ForwardError::Busy) => Err(ForwardError::Busy),
+        Err(error) => {
+            stat.record(elapsed, false);
+            Err(error)
+        }
     }
 }

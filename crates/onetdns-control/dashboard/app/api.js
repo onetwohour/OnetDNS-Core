@@ -154,6 +154,7 @@ class Api extends Part {
     const r=await this.serialWrite(resource,send);
     if(r.stale||!live())return false;
     if(!r.ok){if(revert)this.setState(revert);this.toastMsg(failure+this.errorText(r),true);}
+    if(r.ok&&r.body&&r.body.mode==='service_restart')this.app.stream.expectRestart();
     if(r.ok&&background){if(key!=null)(this._filterItems=this._filterItems||[]).push(key);this.watchFilterApply();}
     else if(key!=null)this.clearPendingItems([key]);
     if(reload&&this.writeQueue(resource).count===0)reload();

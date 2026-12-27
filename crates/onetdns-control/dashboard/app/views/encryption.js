@@ -30,7 +30,8 @@ class EncryptionView extends View {
   load(){ return [this.loadTls()]; }
   // A path token in the form means a device is being set up, so a failure is shown.
   loadOpen(){ this.loadListenerStatus();if(this.state.authRole==='admin')this.loadClientSetup(!this.clientSetupBody().token); }
-  configRead(){ this.loadListenerStatus(); }
+  // A saved certificate is served once the listeners reload, which the config read follows.
+  configRead(){ this.loadListenerStatus();this.loadTls(); }
   fromConfig(c){
     const kinds=[['listen','Do53'],['listen_dot','DoT'],['listen_doh','DoH'],['listen_doq','DoQ'],['listen_doh3','DoH3'],['listen_dnscrypt','DNSCrypt']];
     return {listeners:kinds.flatMap(([key,proto])=>settingList(c[key]).map(value=>({id:`${key}-${String(value)}`,proto,key,addr:String(value),savedAddr:String(value),enabled:true,conns:null})))};
@@ -57,16 +58,17 @@ class EncryptionView extends View {
     try{localStorage.setItem(CLIENT_SETUP_KEY,JSON.stringify({address:String(f.setupAddress||''),hostname:String(f.setupHost||''),ssids:String(f.setupSsids||'')}));}catch(e){}
   }
   // `quiet` is for opening the page: a failure then leaves the section empty instead of raising a toast.
+  // A result is shown only for the inputs it was made from, and only the latest request's.
   async loadClientSetup(quiet){
-    const body=this.clientSetupBody();
+    const body=this.clientSetupBody(),run=this._setupRun=(this._setupRun||0)+1;
     // A token just issued is listed once its change reaches the filter.
     if(body.token)await this.app.api.filterSettled();
     const r=await this.apiSend('/v1/client-setup/stamps','POST',body);
-    if(r.stale)return;
-    if(!(r.ok&&r.body&&typeof r.body==='object')){if(!quiet)this.toastMsg(this.tr('스탬프를 만들지 못했습니다: {error}',{error:this.errorText(r)}),true);return;}
+    if(r.stale||run!==this._setupRun)return;
+    if(!(r.ok&&r.body&&typeof r.body==='object')){if(!quiet){this.setState({clientSetup:null});this.toastMsg(this.tr('스탬프를 만들지 못했습니다: {error}',{error:this.errorText(r)}),true);}return;}
     if(quiet&&!(Array.isArray(r.body.stamps)&&r.body.stamps.length))return;
     if(!quiet)this.rememberClientSetup();
-    this.setState({clientSetup:r.body});
+    this.setState({clientSetup:{body:JSON.stringify(body),result:r.body}});
   }
   makeStamps=()=>this.loadClientSetup(false);
   copyStamp=async(stamp)=>{if(await this.copy(stamp))this.toastMsg('스탬프를 복사했습니다');};
@@ -105,7 +107,7 @@ class EncryptionView extends View {
     const fr=new FileReader(); fr.onload=()=>{ this.setState(s=>({forms:{...s.forms,[pem]:String(fr.result||''),[lab]:file.name}})); }; fr.onerror=()=>this.toastMsg('파일을 읽지 못했습니다',true); fr.readAsText(file); };
   uploadCert=()=>{ const f=this.state.forms; if(!f.certPem.trim()||!f.keyPem.trim()) return this.toastMsg('인증서와 개인키 파일을 선택하세요',true);
     this.toastMsg('인증서 적용 중…');
-    this.apiSend('/v1/tls/configure','POST',{certificate_chain:f.certPem,private_key:f.keyPem}).then(r=>{if(r.ok)this.loadTls();this.toastMsg(r.ok?'인증서를 적용하고 암호화 DNS 수신 서비스를 다시 시작했습니다':(this.t('적용 실패: ')+this.errorText(r)),!r.ok);}); };
+    this.apiSend('/v1/tls/configure','POST',{certificate_chain:f.certPem,private_key:f.keyPem}).then(r=>{if(r.ok)this.setState(s=>({cert:{...s.cert,domain:'적용 중…',daysLeft:null,daysLeftLabel:'—',valid:null}}));this.toastMsg(r.ok?'인증서를 저장했습니다':(this.t('적용 실패: ')+this.errorText(r)),!r.ok);}); };
   requestAcme=()=>{ const f=this.state.forms; const dom=(f.acmeDomain||'').trim(),wildcard=dom.startsWith('*.'); if(!validDomain(dom,true)) return this.toastMsg('유효한 도메인을 입력하세요',true);
     if(wildcard&&f.acmeMethod!=='DNS-01')return this.toastMsg('와일드카드 인증서는 DNS-01 방식으로만 발급할 수 있습니다',true);
     const ch=({'HTTP-01':'http01','DNS-01':'dns01'})[f.acmeMethod]||'http01';
@@ -195,7 +197,7 @@ class EncryptionView extends View {
       revocationLabel, revocationColor, revocationDetail, checkTlsRevocation:this.checkTlsRevocation,
       certFileName:this.t(s.forms.certFileName), keyFileName:this.t(s.forms.keyFileName), revocationFileName:this.t(s.forms.revocationFileName),
       cert:{...s.cert,domain:this.t(s.cert.domain),daysLeftLabel:this.t(s.cert.daysLeftLabel)}, uploadCert:this.uploadCert, requestAcme:this.requestAcme, onCertFile:this.onCertFile,
-      clientSetup:this.clientSetupView(s.clientSetup), makeStamps:this.makeStamps, appleProfileDoh:this.appleProfileDoh, appleProfileDot:this.appleProfileDot
+      clientSetup:this.clientSetupView(s.clientSetup&&s.clientSetup.body===JSON.stringify(this.clientSetupBody())?s.clientSetup.result:null), makeStamps:this.makeStamps, appleProfileDoh:this.appleProfileDoh, appleProfileDot:this.appleProfileDot
     };
   }
 }

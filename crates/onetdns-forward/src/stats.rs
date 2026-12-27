@@ -149,12 +149,17 @@ impl ForwardStats {
         self.labels
             .iter()
             .zip(self.stats.iter())
-            .map(|(label, stat)| UpstreamStatReport {
-                label: label.clone(),
-                queries: stat.samples.load(Ordering::Relaxed),
-                ok: stat.ok.load(Ordering::Relaxed),
-                fail: stat.fail.load(Ordering::Relaxed),
-                ewma_ms: stat.ewma_ms(),
+            .map(|(label, stat)| {
+                let ok = stat.ok.load(Ordering::Relaxed);
+                let fail = stat.fail.load(Ordering::Relaxed);
+                UpstreamStatReport {
+                    label: label.clone(),
+                    // The sum, not `samples` read apart, so the counts always add up.
+                    queries: ok.saturating_add(fail),
+                    ok,
+                    fail,
+                    ewma_ms: stat.ewma_ms(),
+                }
             })
             .collect()
     }
@@ -238,6 +243,27 @@ mod tests {
         let snap = live.stats_handle().snapshot();
         assert_eq!((snap[0].queries, snap[0].ok, snap[0].fail), (3, 2, 1));
         assert_eq!(snap[0].ewma_ms, own);
+    }
+
+    #[test]
+    /// Counts read one after another can take in an answer between them.
+    fn a_snapshot_never_counts_more_answers_than_queries() {
+        let good: SocketAddr = "127.0.0.1:53001".parse().unwrap();
+        let forwarder = Forwarder::new(vec![good], Duration::from_secs(3));
+        let stats = forwarder.stats_handle();
+        stats.seed(&[UpstreamStatReport {
+            label: good.to_string(),
+            queries: 10,
+            ok: 11,
+            fail: 0,
+            ewma_ms: 5.0,
+        }]);
+        let snap = stats.snapshot();
+        assert_eq!(
+            (snap[0].queries, snap[0].ok, snap[0].fail),
+            (11, 11, 0),
+            "질의 수가 성공과 실패의 합과 다릅니다"
+        );
     }
 
     #[test]

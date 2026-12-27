@@ -208,6 +208,17 @@ fn fallback_upstreams_accept_supported_urls_without_defaults() {
 }
 
 #[test]
+/// The list and its removal both go by the address every user reads, so padding names nothing.
+fn a_padded_upstream_url_is_read_without_its_padding() {
+    let cfg = Config::from_toml_str(
+        "upstream_urls = [\" tls://9.9.9.9#dns.quad9.net \"]\nfallback_upstreams = [\"\\t1.1.1.1\"]\n",
+    )
+    .unwrap();
+    assert_eq!(cfg.upstream_urls, ["tls://9.9.9.9#dns.quad9.net"]);
+    assert_eq!(cfg.fallback_upstreams, ["1.1.1.1"]);
+}
+
+#[test]
 fn upstream_schemes_accept_only_canonical_names() {
     for scheme in ["udp", "tcp", "tls", "https", "quic", "h3"] {
         let text = format!("upstream_urls = [\"{scheme}://192.0.2.1\"]\n");

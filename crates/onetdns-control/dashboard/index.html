@@ -500,7 +500,8 @@
           <div class="od-head"><span class="od-title">서비스 범주 차단</span></div>
           <div style="margin-bottom:-1px">
             <sc-for list="{{ serviceGroupRows }}" as="g" hint-placeholder-count="3">
-              <div class="od-band" style="margin-top:-1px;padding:8px 20px;border-top:1px solid var(--border);font-size:12px;font-weight:600;color:var(--muted)"><span>{{ g.label }}</span><span style="margin-left:auto;font-weight:500;color:var(--block)">{{ g.blockedText }}</span></div>
+              <div role="group" aria-labelledby="{{ g.titleId }}" aria-describedby="{{ g.describedBy }}">
+              <div class="od-band" style="margin-top:-1px;padding:8px 20px;border-top:1px solid var(--border);font-size:12px;font-weight:600;color:var(--muted)"><span id="{{ g.titleId }}">{{ g.label }}</span><span id="{{ g.countId }}" style="margin-left:auto;font-weight:500;color:var(--block)">{{ g.blockedText }}</span></div>
               <div style="display:grid;grid-template-columns:{{ g2cat }}">
                 <sc-for list="{{ g.items }}" as="x" hint-placeholder-count="4">
                   <div style="display:flex;align-items:center;gap:12px;padding:10px 20px;border-bottom:1px solid var(--border);min-width:0">
@@ -508,6 +509,7 @@
                     <button onClick="{{ x.onToggle }}" role="switch" aria-checked="{{ x.blocked }}" aria-label="{{ x.toggleLabel }}" style="{{ x.track }}"><span style="{{ x.knob }}"></span></button>
                   </div>
                 </sc-for>
+              </div>
               </div>
             </sc-for>
           </div>
@@ -528,16 +530,16 @@
           <sc-if value="{{ hasClientToken }}"><div style="padding:12px 20px;border-bottom:1px solid var(--border);background:var(--warn-bg)"><div style="font-size:12.5px;font-weight:600;color:var(--warn);margin-bottom:6px">{{ clientTokenTitle }}</div><div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap"><code class="od-mono" title="{{ clientTokenId }}" style="flex:1;min-width:0;font-size:12.5px;word-break:break-all">{{ clientTokenValue }}</code><button onClick="{{ copyClientToken }}" class="od-btn">복사</button><button onClick="{{ setUpDevice }}" class="od-btn-primary">기기 설정</button><button onClick="{{ closeClientToken }}" class="od-btn">닫기</button></div></div></sc-if>
           <div class="od-scroll">
             <div class="od-th" style="grid-template-columns:1.4fr 1.6fr 1fr 110px 120px;min-width:660px">
-              <span>클라이언트</span><span>식별자</span><span>차단 서비스</span><span>필터</span><span></span>
+              <span>클라이언트</span><span>식별자</span><span>차단 규칙</span><span>필터</span><span></span>
             </div>
             <sc-for list="{{ clients }}" as="c" hint-placeholder-count="3">
               <div class="od-tr" style="grid-template-columns:1.4fr 1.6fr 1fr 110px 120px;min-width:660px">
                 <div style="display:flex;align-items:center;gap:10px;min-width:0">
                   <span style="width:30px;height:30px;border-radius:4px;background:var(--accent-bg);display:flex;align-items:center;justify-content:center;color:var(--accent);flex:0 0 30px"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="2" width="14" height="20" rx="2"></rect><path d="M11 18h2"></path></svg></span>
-                  <span class="od-label">{{ c.name }}</span><sc-if value="{{ c.applying }}"><span class="od-sub" style="margin:0 0 0 8px">적용 중…</span></sc-if>
+                  <span class="od-label" style="min-width:0;overflow-wrap:anywhere">{{ c.name }}</span><sc-if value="{{ c.applying }}"><span class="od-sub" style="margin:0 0 0 8px">적용 중…</span></sc-if>
                 </div>
                 <div style="display:flex;flex-wrap:wrap;align-items:center;gap:4px 6px;min-width:0">
-                  <span class="od-mono" style="font-size:12px;color:var(--fg2)">{{ c.idsStr }}</span>
+                  <span class="od-mono" style="font-size:12px;color:var(--fg2);min-width:0;overflow-wrap:anywhere">{{ c.idsStr }}</span>
                   <sc-for list="{{ c.tokens }}" as="k" key="{{ k.id }}"><span title="{{ k.id }}" style="display:inline-flex;align-items:center;gap:2px;border:1px solid var(--border);border-radius:4px;background:var(--surface2);padding:1px 2px 1px 6px"><span class="od-mono" style="font-size:11.5px;color:var(--fg2)">{{ k.label }}</span><button onClick="{{ k.onRevoke }}" aria-label="{{ k.revokeLabel }}" style="background:none;border:0;cursor:pointer;color:var(--faint);padding:2px;display:flex"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18"></path></svg></button></span></sc-for>
                 </div>
                 <span style="font-size:12.5px;color:var(--muted)">{{ c.blockStr }}</span>
@@ -605,10 +607,10 @@
             <button type="button" data-enter-submit="" onClick="{{ addUpstream }}" class="od-btn-primary">추가</button>
           </div>
           <div style="overflow-x:auto;overflow-y:hidden">
-            <sc-for list="{{ upstreams }}" as="u" hint-placeholder-count="4">
+            <sc-for list="{{ upstreams }}" as="u" key="{{ u.id }}" hint-placeholder-count="4">
               <div class="od-row" style="animation:odRowGrow .42s cubic-bezier(.4,0,.2,1)">
-                <span title="{{ u.statusLabel }}" aria-label="{{ u.statusLabel }}" style="width:8px;height:8px;border-radius:50%;flex:0 0 8px;background:{{ u.statusColor }}"></span>
-                <span class="od-main" style="overflow:hidden"><span style="display:block;font-family:var(--font-mono);font-size:13px;color:var(--fg);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">{{ u.addr }}</span><span style="display:block;font-family:var(--font-mono);font-size:11.5px;color:var(--muted);margin-top:2px">{{ u.statsLabel }}</span></span>
+                <span aria-hidden="true" style="width:8px;height:8px;border-radius:50%;flex:0 0 8px;background:{{ u.statusColor }}"></span>
+                <span class="od-main"><span style="display:block;font-family:var(--font-mono);font-size:13px;color:var(--fg);overflow-wrap:anywhere">{{ u.addr }}</span><span style="display:block;font-family:var(--font-mono);font-size:11.5px;color:var(--muted);margin-top:2px;overflow-wrap:anywhere">{{ u.statsLabel }}</span></span>
                 <span style="font-size:11.5px;font-weight:700;color:{{ u.protoColor }};border:1px solid var(--border);padding:2px 8px;border-radius:4px">{{ u.proto }}</span>
                 <span style="font-family:var(--font-mono);font-size:12.5px;font-weight:600;color:{{ u.latColor }};min-width:48px;text-align:right">{{ u.latencyLabel }}</span>
                 <button onClick="{{ u.onRemove }}" aria-label="{{ u.removeLabel }}" class="od-btn" style="width:32px;height:32px;padding:0;display:flex;align-items:center;justify-content:center;color:var(--muted)"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M3 6h18M8 6V4h8v2m-9 0v14a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1V6"></path></svg></button>
@@ -620,7 +622,7 @@
         <sc-if value="{{ isRecursive }}"><section class="od-card">
           <div class="od-head"><span class="od-title">루트 서버</span><span class="od-desc">{{ rootActiveLabel }}</span></div>
           <div style="overflow-x:auto;overflow-y:hidden">
-            <sc-for list="{{ rootServers }}" as="r" hint-placeholder-count="3">
+            <sc-for list="{{ rootServers }}" as="r" key="{{ r.id }}" hint-placeholder-count="3">
               <div class="od-row" style="animation:odRowGrow .42s cubic-bezier(.4,0,.2,1)">
                 <span style="width:30px;height:30px;border-radius:4px;background:var(--accent-bg);display:flex;align-items:center;justify-content:center;color:var(--accent);flex:0 0 30px"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18ZM3 12h18M12 3c2.5 2.5 2.5 15.5 0 18M12 3c-2.5 2.5-2.5 15.5 0 18"></path></svg></span>
                 <div class="od-main">
@@ -628,7 +630,7 @@
                   <div class="od-sub"><span style="font-family:var(--font-mono)">{{ r.ip }}</span> · {{ r.op }}</div>
                 </div>
                 <sc-if value="{{ r.enc }}"><span style="font-size:11.5px;font-weight:700;color:var(--ok);border:1px solid var(--border);padding:2px 8px;border-radius:4px">{{ r.enc }}</span></sc-if>
-                <button onClick="{{ r.onToggle }}" role="switch" aria-checked="{{ r.enabled }}" aria-label="{{ r.toggleLabel }}" style="{{ r.track }}"><span style="{{ r.knob }}"></span></button>
+                <sc-if value="{{ r.canonical }}"><button onClick="{{ r.onToggle }}" role="switch" aria-checked="{{ r.enabled }}" aria-label="{{ r.toggleLabel }}" style="{{ r.track }}"><span style="{{ r.knob }}"></span></button></sc-if>
                 <sc-if value="{{ r.canRemove }}"><button onClick="{{ r.onRemove }}" aria-label="{{ r.removeLabel }}" style="background:none;border:0;cursor:pointer;color:var(--faint);padding:2px;display:flex"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18"></path></svg></button></sc-if>
               </div>
             </sc-for>
@@ -904,7 +906,7 @@
           <div class="od-row" style="padding:16px 20px;border-bottom:1px solid var(--border)">
             <span style="width:40px;height:40px;border-radius:6px;background:var(--violet-bg);display:flex;align-items:center;justify-content:center;color:var(--violet);flex:0 0 40px"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3h4v4H6zM14 3h4v4h-4zM10 17h4v4h-4zM8 7v3a2 2 0 0 0 2 2h4a2 2 0 0 0 2-2V7M12 12v5"></path></svg></span>
             <div class="od-main">
-              <div style="display:flex;align-items:center;gap:8px"><span class="od-title">현재 노드</span><span style="font-size:11.5px;font-weight:600;color:var(--violet);background:var(--violet-bg);padding:2px 8px;border-radius:4px">{{ cself.role }}</span></div>
+              <div style="display:flex;align-items:center;gap:8px"><span class="od-title">현재 노드</span><span style="font-size:11.5px;font-weight:600;color:var(--violet);background:var(--violet-bg);padding:2px 8px;border-radius:4px">{{ cselfRole }}</span></div>
               <div class="od-sub">{{ clusterSelfDetail }}</div>
             </div>
             <span style="font-size:13px;font-weight:600;color:{{ clusterHealthColor }}">{{ clusterHealthLabel }}</span>
@@ -931,7 +933,7 @@
                 <span class="od-main od-mono" style="font-size:13px;color:var(--fg)">{{ p.url }}</span>
                 <span style="font-size:12px;font-weight:600;color:var(--muted)">{{ p.role }}</span>
                 <span class="od-mono" style="font-size:12.5px;color:var(--fg2)">{{ p.versionLabel }}</span>
-                <span class="od-mono" style="font-size:12.5px;color:var(--fg2);width:54px;text-align:right">{{ p.rttLabel }}</span>
+                <span class="od-mono" style="font-size:12.5px;color:var(--fg2);min-width:54px;text-align:right">{{ p.rttLabel }}</span>
                 <span style="font-size:12.5px;font-weight:600;color:{{ p.labelColor }};min-width:64px;text-align:right">{{ p.label }}</span>
               </div>
             </sc-for>
@@ -994,7 +996,7 @@
 
           <section class="od-card">
             <div class="od-head"><span class="od-title">백그라운드 작업</span></div>
-            <sc-if value="{{ jobs.length }}"><div style="max-height:320px;overflow-y:auto"><sc-for list="{{ jobs }}" as="j" hint-placeholder-count="4"><div class="od-tr" style="grid-template-columns:32px minmax(0,1fr) auto;gap:10px"><span class="od-mono" style="font-size:12px;color:var(--muted)">#{{ j.id }}</span><div style="min-width:0"><div class="od-label" style="font-size:13px">{{ j.kindLabel }}</div><div class="od-sub" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">{{ j.result }}</div></div><span style="font-size:11.5px;font-weight:600;color:{{ j.stColor }};background:{{ j.stBg }};padding:2px 8px;border-radius:4px">{{ j.stLabel }}</span></div></sc-for></div></sc-if><sc-if value="{{ !jobs.length }}"><div class="od-empty">기록된 백그라운드 작업이 없습니다.</div></sc-if>
+            <sc-if value="{{ jobs.length }}"><div style="max-height:320px;overflow-y:auto"><sc-for list="{{ jobs }}" as="j" hint-placeholder-count="4"><div class="od-tr" style="grid-template-columns:32px minmax(0,1fr) auto;gap:10px"><span class="od-mono" style="font-size:12px;color:var(--muted)">#{{ j.id }}</span><div style="min-width:0"><div class="od-label" style="font-size:13px">{{ j.kindLabel }}</div><div class="od-sub" style="overflow-wrap:anywhere">{{ j.result }}</div></div><span style="font-size:11.5px;font-weight:600;color:{{ j.stColor }};background:{{ j.stBg }};padding:2px 8px;border-radius:4px">{{ j.stLabel }}</span></div></sc-for></div></sc-if><sc-if value="{{ !jobs.length }}"><div class="od-empty">기록된 백그라운드 작업이 없습니다.</div></sc-if>
           </section>
         </div>
         <section class="od-card">
@@ -1039,14 +1041,14 @@
           </div>
           <sc-if value="{{ hasAudit }}">
             <div style="overflow:auto;max-height:360px">
-              <div style="display:grid;grid-template-columns:180px 95px 60px minmax(160px,.9fr) minmax(200px,1.2fr) 72px 64px;gap:10px;padding:10px 20px;border-bottom:1px solid var(--border);background:var(--surface);font-size:12px;font-weight:600;color:var(--muted);position:sticky;top:0;z-index:1"><span>시각</span><span>사용자</span><span>동작</span><span>경로</span><span>변경 내용</span><span>권한</span><span>상태</span></div>
+              <div style="display:grid;grid-template-columns:180px 95px 60px minmax(160px,.9fr) minmax(200px,1.2fr) 72px 64px;gap:10px;padding:10px 20px;border-bottom:1px solid var(--border);background:var(--surface);font-size:12px;font-weight:600;color:var(--muted);position:sticky;top:0;z-index:1"><span>시각</span><span>사용자</span><span>동작</span><span>경로</span><span>상세 내용</span><span>권한</span><span>상태</span></div>
               <sc-for list="{{ auditRows }}" as="a" hint-placeholder-count="4">
                 <div style="display:grid;grid-template-columns:180px 95px 60px minmax(160px,.9fr) minmax(200px,1.2fr) 72px 64px;gap:10px;padding:10px 20px;border-bottom:1px solid var(--border);align-items:center;font-size:12px">
-                  <span style="font-family:var(--font-mono);color:var(--muted);white-space:nowrap">{{ a.time }}</span>
-                  <span title="{{ a.actorTitle }}" style="font-family:var(--font-mono);color:var(--fg);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">{{ a.actor }}</span>
-                  <span title="{{ a.actionLabel }}" style="font-family:var(--font-mono);font-weight:700;color:var(--fg2)">{{ a.method }}</span>
-                  <span title="{{ a.path }}" style="font-family:var(--font-mono);color:var(--fg);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">{{ a.path }}</span>
-                  <span title="{{ a.detailTitle }}" style="font-family:var(--font-mono);color:var(--fg2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">{{ a.detail }}</span>
+                  <span style="font-family:var(--font-mono);color:var(--muted)">{{ a.time }}</span>
+                  <span title="{{ a.actorTitle }}" style="font-family:var(--font-mono);color:var(--fg);min-width:0;overflow-wrap:anywhere">{{ a.actor }}</span>
+                  <span style="display:flex;flex-direction:column;min-width:0"><span style="font-family:var(--font-mono);font-weight:700;color:var(--fg2)">{{ a.method }}</span><span style="font-size:11px;color:var(--muted)">{{ a.actionLabel }}</span></span>
+                  <span style="font-family:var(--font-mono);color:var(--fg);min-width:0;overflow-wrap:anywhere">{{ a.path }}</span>
+                  <span style="font-family:var(--font-mono);color:var(--fg2);min-width:0;overflow-wrap:anywhere">{{ a.detail }}</span>
                   <span title="{{ a.roleLabel }}" style="font-family:var(--font-mono);color:var(--fg2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">{{ a.roleLabel }}</span>
                   <span style="justify-self:start;font-family:var(--font-mono);font-weight:700;color:{{ a.statusColor }};background:{{ a.statusBg }};padding:2px 8px;border-radius:4px">{{ a.status }}</span>
                 </div>

@@ -2,7 +2,8 @@
 
 use super::*;
 use crate::tls_material::{
-    acme_issue, inspect_tls_material, tls_configure, AcmeFiles, AcmeRequest,
+    acme_issue, inspect_served, inspect_tls_material, tls_configure, AcmeFiles, AcmeRequest,
+    TlsSource,
 };
 
 impl ControlDeps {
@@ -11,27 +12,42 @@ impl ControlDeps {
         let (cert, key) = (&current.tls_cert, &current.tls_key);
         let listen_doh = current.listen_doh.len();
         let listen_dot = current.listen_dot.len();
-        let configured = cert.is_some() && key.is_some();
+        let source = TlsSource::of(&current).map(|source| source.name());
         format!(
-            "{{\"configured\":{},\"cert\":{},\"key\":{},\"doh_listeners\":{},\"dot_listeners\":{}}}",
-            configured,
+            "{{\"configured\":{},\"source\":{},\"cert\":{},\"key\":{},\"doh_listeners\":{},\"dot_listeners\":{}}}",
+            source.is_some(),
+            source.map_or_else(|| "null".to_string(), onetdns_core::json::escape),
             cert.as_ref().map(|p| onetdns_core::json::escape(&p.display().to_string())).unwrap_or_else(|| "null".into()),
             key.as_ref().map(|p| onetdns_core::json::escape(&p.display().to_string())).unwrap_or_else(|| "null".into()),
             listen_doh, listen_dot
         )
     }
 
-    /// Checks that the certificate and key match and that validity and the chain hold; trust and
-    /// names are not checked.
+    /// Checks the certificate the encrypted listeners serve, else the configured files: that the
+    /// key matches it and that validity and the chain hold. Trust and names are not checked.
     pub(super) fn tls_validate(&self) -> Result<String, String> {
-        let current = self.runtime_cfg.load();
-        let (Some(cp), Some(kp)) = (&current.tls_cert, &current.tls_key) else {
-            return Err("tls_cert and tls_key are not set".to_string());
+        let served = self
+            .tls_slot_handle
+            .lock_recover()
+            .as_ref()
+            .map(|slots| slots.served_certificate());
+        let (certs, material, key_matches) = match served {
+            Some((certs, signer)) => {
+                let (material, key_matches) = inspect_served(&certs, &signer)?;
+                (certs, material, key_matches)
+            }
+            None => {
+                let current = self.runtime_cfg.load();
+                let (Some(cp), Some(kp)) = (&current.tls_cert, &current.tls_key) else {
+                    return Err("tls_cert and tls_key are not set".to_string());
+                };
+                let (certs, keyder) = onetdns_transport::load_pem(cp, kp)
+                    .map_err(|e| format!("Could not load the PEM data: {e}"))?;
+                let material = inspect_tls_material(&certs, &keyder)?;
+                (certs, material, true)
+            }
         };
-        let (certs, keyder) = onetdns_transport::load_pem(cp, kp)
-            .map_err(|e| format!("Could not load the PEM data: {e}"))?;
         let chain_len = certs.len();
-        let material = inspect_tls_material(&certs, &keyder)?;
         let leaf = material
             .parsed
             .first()
@@ -41,7 +57,8 @@ impl ControlDeps {
         let all_times_valid = material.all_times_valid;
         let chain_links_valid = material.chain_links_valid;
         let chain_constraints_valid = material.chain_constraints_valid;
-        let material_valid = all_times_valid && chain_links_valid && chain_constraints_valid;
+        let material_valid =
+            key_matches && all_times_valid && chain_links_valid && chain_constraints_valid;
 
         let trusted = false;
         let hostname_checked = false;
@@ -53,7 +70,7 @@ impl ControlDeps {
             .unwrap_or_default();
         let issuer = leaf.issuer_label().unwrap_or_default();
         Ok(format!(
-            "{{\"valid\":{valid},\"material_valid\":{material_valid},\"key_matches\":true,\"chain_links_valid\":{chain_links_valid},\"chain_constraints_valid\":{chain_constraints_valid},\"all_times_valid\":{all_times_valid},\"self_signed\":{self_signed},\"trusted\":{trusted},\"hostname_checked\":{hostname_checked},\"validation_scope\":\"material_only\",\"chain_len\":{chain_len},\"subject\":{},\"issuer\":{},\"sans\":{},\"not_before\":{},\"not_after\":{},\"days_left\":{days_left}}}",
+            "{{\"valid\":{valid},\"material_valid\":{material_valid},\"key_matches\":{key_matches},\"chain_links_valid\":{chain_links_valid},\"chain_constraints_valid\":{chain_constraints_valid},\"all_times_valid\":{all_times_valid},\"self_signed\":{self_signed},\"trusted\":{trusted},\"hostname_checked\":{hostname_checked},\"validation_scope\":\"material_only\",\"chain_len\":{chain_len},\"subject\":{},\"issuer\":{},\"sans\":{},\"not_before\":{},\"not_after\":{},\"days_left\":{days_left}}}",
             onetdns_core::json::escape(&subject),
             onetdns_core::json::escape(&issuer),
             json_str_array(&leaf.san_dns),

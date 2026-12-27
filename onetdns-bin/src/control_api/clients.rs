@@ -15,6 +15,39 @@ use onetdns_core::mac::{names_device, parse_mac, MacText};
 use onetdns_core::token::{is_token_identity, new_token};
 use rotation::{rotations, Rotation};
 
+/// `routing` marks an entry that decides where some client's queries go: removing it or changing
+/// what it matches starts a new generation.
+fn clients_json(cfg: &onetdns_config::Config, rotations: &[Vec<Rotation>]) -> String {
+    let routing = cfg.routing_clients().len();
+    let items: Vec<String> = cfg
+        .clients
+        .iter()
+        .enumerate()
+        .map(|(index, c)| {
+            let ids: Vec<String> = c.ids.iter().map(|n| n.to_string()).collect();
+            let candidates: Vec<String> = rotations
+                .get(index)
+                .into_iter()
+                .flatten()
+                .map(Rotation::json)
+                .collect();
+            format!(
+                "{{\"name\":{},\"nets\":{},\"client_ids\":{},\"mac\":{},\"tags\":{},\"block_rules\":{},\"disable_filtering\":{},\"routing\":{},\"mac_candidates\":[{}]}}",
+                escape(&c.name),
+                json_str_array(&ids),
+                json_str_array(&c.client_ids),
+                json_str_array(&c.mac),
+                json_str_array(&c.tags),
+                c.block.len(),
+                c.disable_filtering,
+                index < routing,
+                candidates.join(",")
+            )
+        })
+        .collect();
+    format!("[{}]", items.join(","))
+}
+
 impl ControlDeps {
     pub(super) fn clients_list(&self) -> String {
         let snapshot = self.runtime_cfg.load();
@@ -26,32 +59,7 @@ impl ControlDeps {
                 &self.vendor_db.load(),
             )
         });
-        let items: Vec<String> = snapshot
-            .clients
-            .iter()
-            .enumerate()
-            .map(|(index, c)| {
-                let ids: Vec<String> = c.ids.iter().map(|n| n.to_string()).collect();
-                let candidates: Vec<String> = rotations
-                    .get(index)
-                    .into_iter()
-                    .flatten()
-                    .map(Rotation::json)
-                    .collect();
-                format!(
-                    "{{\"name\":{},\"nets\":{},\"client_ids\":{},\"mac\":{},\"tags\":{},\"block_rules\":{},\"disable_filtering\":{},\"mac_candidates\":[{}]}}",
-                    escape(&c.name),
-                    json_str_array(&ids),
-                    json_str_array(&c.client_ids),
-                    json_str_array(&c.mac),
-                    json_str_array(&c.tags),
-                    c.block.len(),
-                    c.disable_filtering,
-                    candidates.join(",")
-                )
-            })
-            .collect();
-        format!("[{}]", items.join(","))
+        clients_json(&snapshot, &rotations)
     }
 
     pub(super) fn client_add(&self, body: &str, apply: FilterApply) -> Result<String, String> {
