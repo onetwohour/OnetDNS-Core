@@ -114,9 +114,17 @@ impl Shard {
     }
 
     /// Swaps the record buffers with `spare`, so neither side allocates again, and returns how many
-    /// query log records they held. None when the shard held no records.
-    pub(super) fn take(&self, spare: &mut (Vec<u8>, Vec<u8>)) -> Option<usize> {
+    /// query log records they held. None when the shard held no records. With `cut`, adds what the
+    /// shard counted, the queries of those records and of every one before.
+    pub(super) fn take(
+        &self,
+        spare: &mut (Vec<u8>, Vec<u8>),
+        cut: Option<&mut Totals>,
+    ) -> Option<usize> {
         let mut state = self.state.lock_recover();
+        if let Some(cut) = cut {
+            cut.add(self.totals_in(&state));
+        }
         if state.log.is_empty() && state.stat.is_empty() {
             return None;
         }
@@ -126,13 +134,17 @@ impl Shard {
     }
 
     fn totals(&self) -> Totals {
+        self.totals_in(&self.state.lock_recover())
+    }
+
+    fn totals_in(&self, state: &ShardState) -> Totals {
         let cache_hits = self.cache_hits.load(Ordering::Relaxed);
         Totals {
             latency_sum_us: self.latency_sum_us.load(Ordering::Relaxed),
             latency_count: self.latency_count.load(Ordering::Relaxed),
             cache_hits,
             cache_lookups: cache_hits + self.cache_misses.load(Ordering::Relaxed),
-            ..self.state.lock_recover().counted
+            ..state.counted
         }
     }
 

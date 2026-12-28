@@ -54,6 +54,10 @@ pub(crate) fn hot_reload_groups(
     if zones::source_keys(previous) != zones::source_keys(next) {
         groups.push(ApplyGroup::Authority);
     }
+    // The query log directory deletes what the retention lets go, so its store takes it too.
+    if previous.querylog_retention_secs != next.querylog_retention_secs {
+        groups.push(ApplyGroup::Persistence);
+    }
     groups.sort_unstable();
     groups.dedup();
     groups
@@ -940,6 +944,20 @@ mod tests {
         assert_eq!(
             hot_reload_groups(&plain, &next, &changed),
             vec![ApplyGroup::Chain, ApplyGroup::EdgeServices]
+        );
+    }
+
+    #[test]
+    /// The query log directory deletes by the retention too, so its store takes the new one.
+    fn a_retention_change_reaches_the_query_log_store() {
+        let plain = Config::default();
+        let mut next = plain.clone();
+        next.querylog_retention_secs = plain.querylog_retention_secs + 3_600;
+        let changed = config_changed_keys(&plain, &next);
+        assert_eq!(changed, ["querylog_retention_secs"]);
+        assert_eq!(
+            hot_reload_groups(&plain, &next, &changed),
+            vec![ApplyGroup::Persistence, ApplyGroup::QueryLog]
         );
     }
 

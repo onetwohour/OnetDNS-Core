@@ -409,6 +409,12 @@ fn telemetry_is_collected_only_where_something_reads_it() {
         "관리 수신 주소가 있으면 모아야 합니다"
     );
     cfg.control_listen = None;
+    cfg.control_listen_https = Some("127.0.0.1:8554".parse().unwrap());
+    assert!(
+        telemetry_consumed(&cfg, None),
+        "HTTPS 관리 수신 주소만 있어도 모아야 합니다"
+    );
+    cfg.control_listen_https = None;
 
     cfg.stats_file = Some(PathBuf::from("/var/lib/onetdns/stats.json"));
     assert!(

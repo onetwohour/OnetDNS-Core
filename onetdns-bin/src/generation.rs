@@ -296,6 +296,10 @@ impl ServeShared {
                 event = "stats.channel_reused",
                 "Applying the new configuration while keeping existing statistics and query log"
             );
+            // A configuration that cannot be used leaves the running one as it was.
+            let change = stats.prepare_persist(persist_opts.clone()).with_context(|| {
+                "Could not start the DNS service because the new statistics or query log storage settings cannot be used"
+            })?;
             recorder.reconfigure(
                 cfg.querylog,
                 hot_apply::anonymize_prefixes(cfg),
@@ -304,9 +308,7 @@ impl ServeShared {
                 cfg.querylog_retention_secs,
                 cfg.stats_retention_secs,
             );
-            stats.reconfigure_persist(persist_opts.clone()).with_context(|| {
-                "Could not start the DNS service because the new statistics or query log storage settings cannot be used"
-            })?;
+            stats.commit_persist(change);
             onetdns_core::info!(
                 event = "stats.persistence_reconfigured",
                 querylog_dir = ?persist_opts.querylog_store.as_ref().map(|store| &store.dir),

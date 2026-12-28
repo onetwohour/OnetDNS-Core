@@ -6,7 +6,7 @@ use std::sync::atomic::AtomicU64;
 use onetdns_core::{unix_now, unix_now_us, Transport};
 use onetdns_proto::{Name, RecordType};
 
-use crate::metrics::testing::{ask, logged_names, replayed, stored, with_store};
+use crate::metrics::testing::{ask, log, logged_names, replayed, stored, with_store};
 use crate::metrics::{
     channel, Action, GraphRange, PersistOpts, QueryEvent, QueryName, Recorder, RecorderOpts,
 };
@@ -468,12 +468,55 @@ fn an_idle_collector_sleeps_until_woken_or_a_save_is_due() {
         .wait(false)
         .is_some_and(|due| due <= Duration::from_secs(5)));
 
-    stats.reconfigure_persist(PersistOpts::default()).unwrap();
+    give_up_stats_file(&stats, &mut collector, &woken);
     assert_eq!(
         collector.wait(false),
         None,
         "통계 파일이 없는데 수집기가 저장하려고 깹니다"
     );
+}
+
+#[test]
+/// The last save to a stats file given up counts what the shards still hold, in the totals and the
+/// top lists alike.
+fn a_stats_file_given_up_last_saves_what_is_queued() {
+    let dir = ScratchDir::new();
+    let path = dir.join("stats.json");
+    let persist = PersistOpts {
+        stats_file: Some(path.clone()),
+        flush_secs: 3_600,
+        ..PersistOpts::default()
+    };
+    let (events, requests) = mpsc::sync_channel(1);
+    let stats = Stats::open(persist, 8, 0, &RecorderOpts::default(), events);
+    let mut collector = Collector::new(stats.clone(), Arc::new(AtomicUsize::new(8)));
+    log(&stats, "queued.example", unix_now_us());
+    give_up_stats_file(&stats, &mut collector, &requests);
+
+    let saved = crate::persist::read_stats(&path).unwrap().unwrap();
+    let domains: u64 = saved.domains.values().sum();
+    assert_eq!(
+        (saved.totals.total, domains),
+        (1, 1),
+        "마지막 저장의 총계와 도메인별 수가 서로 다른 때를 담았습니다"
+    );
+}
+
+/// Turns the stats file off, answering as the collector the request that moves it.
+fn give_up_stats_file(
+    stats: &Stats,
+    collector: &mut Collector,
+    requests: &mpsc::Receiver<CollectorEvent>,
+) {
+    std::thread::scope(|scope| {
+        let giving_up = scope.spawn(|| stats.reconfigure_persist(PersistOpts::default()));
+        let request = requests
+            .recv_timeout(Duration::from_secs(10))
+            .expect("통계 파일을 옮기는 요청이 수집기로 가지 않았습니다");
+        assert!(matches!(request, CollectorEvent::MoveFile(None, _)));
+        let _ = collector.answer(request);
+        giving_up.join().unwrap().unwrap();
+    });
 }
 
 #[test]
@@ -668,25 +711,4 @@ fn an_idle_collector_drops_logged_queries_as_they_expire() {
         "만료된 기록이 메모리에 남았습니다"
     );
     assert_eq!(collector.wait(false), None);
-}
-
-/// Puts a query for `name` logged at `ts_us` in a shard, where the collector takes it from.
-fn log(stats: &Stats, name: &str, ts_us: u64) {
-    let name = Name::from_str(name).unwrap();
-    let mut encoded = Vec::new();
-    let entry = Entry {
-        ts_us,
-        latency_us: 1,
-        transport: Transport::Do53Udp,
-        action: Action::Resolved,
-        client: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
-        qname: Some(name.as_uncompressed_wire()),
-        qtype: Some(RecordType::A),
-        stat: true,
-        diag: &EventDiag::default(),
-    };
-    record::encode(&mut encoded, &entry);
-    let shard = stats.metrics.shard();
-    let pushed = shard.push(&encoded, Transport::Do53Udp, Action::Resolved, true, true);
-    pushed.expect("샤드에 기록이 들어가야 합니다");
 }

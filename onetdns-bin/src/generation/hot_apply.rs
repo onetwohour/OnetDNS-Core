@@ -101,6 +101,7 @@ fn querylog_store(
     Some(onetdns_control::StoreOpts {
         dir,
         max_bytes: cfg.querylog_store_bytes(),
+        retention_secs: cfg.querylog_retention_secs,
         optional,
     })
 }
@@ -162,6 +163,7 @@ struct Prepared {
     )>,
     native: PreparedNative,
     users: Option<Vec<onetdns_control::UserCred>>,
+    persist: Option<onetdns_control::PersistChange>,
     /// Taken by `run_effects`.
     authority: Option<PreparedAuthority>,
     notify_targets: Option<NotifyTargets>,
@@ -499,6 +501,14 @@ impl HotApplyDeps {
         };
         let (authority, notify_targets) = self.prepare_authority(next, groups)?.unzip();
         let zone_jobs = self.stage_zone_jobs(next, groups)?;
+        let persist = if groups.contains(&ApplyGroup::Persistence) {
+            let opts = persist_opts(next, self.config_path.as_deref());
+            Some(self.stats.prepare_persist(opts).map_err(|error| {
+                format!("Could not apply the statistics or query log storage settings: {error}")
+            })?)
+        } else {
+            None
+        };
         Ok(Some(Box::new(Prepared {
             native_state,
             listeners,
@@ -511,6 +521,7 @@ impl HotApplyDeps {
             forward,
             native,
             users,
+            persist,
             authority,
             notify_targets,
             zone_jobs,
@@ -617,12 +628,10 @@ impl HotApplyDeps {
         prepared: &mut Prepared,
     ) -> Result<Effects, String> {
         let HotApplyDeps {
-            stats,
             edge_services,
             dhcp_slot,
             dhcp6_slot,
             mac_cache,
-            config_path,
             ..
         } = self;
         let authority = prepared.authority.take();
@@ -658,21 +667,6 @@ impl HotApplyDeps {
             None => None,
         };
         prepared.reopen_listeners(previous, next, &mut undo)?;
-        if groups.contains(&ApplyGroup::Persistence) {
-            fn storage_error(error: std::io::Error) -> String {
-                format!("Could not apply the statistics or query log storage settings: {error}")
-            }
-            undo.push(|| {
-                stats
-                    .reconfigure_persist(persist_opts(previous, config_path.as_deref()))
-                    .map_err(storage_error)
-            });
-            undo.check(
-                stats
-                    .reconfigure_persist(persist_opts(next, config_path.as_deref()))
-                    .map_err(storage_error),
-            )?;
-        }
         let notices = match authority {
             Some(authority) => undo.check(self.swap_zones(next, authority))?,
             None => Vec::new(),
@@ -734,10 +728,11 @@ impl HotApplyDeps {
             forward,
             native,
             users,
+            persist,
             notify_targets,
             ..
         } = prepared;
-        self.swap_control_plane(next, groups, users);
+        self.swap_control_plane(next, groups, users, persist);
         if let Some((prepared, slots)) = tls {
             slots.install(prepared);
             onetdns_core::info!(
@@ -798,6 +793,7 @@ impl HotApplyDeps {
         next: &Config,
         groups: &[ApplyGroup],
         users: Option<Vec<onetdns_control::UserCred>>,
+        persist: Option<onetdns_control::PersistChange>,
     ) {
         if groups.contains(&ApplyGroup::Log) {
             onetdns_core::log::set_level_or_default(next.log_level.as_deref());
@@ -840,6 +836,9 @@ impl HotApplyDeps {
                 next.querylog_retention_secs,
                 next.stats_retention_secs,
             );
+        }
+        if let Some(change) = persist {
+            self.stats.commit_persist(change);
         }
     }
 

@@ -1,5 +1,6 @@
 //! Recorders, stores and queries that the tests of several modules share.
 
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::Path;
 use std::time::Duration;
 
@@ -10,6 +11,7 @@ use crate::metrics::{
     Action, PersistOpts, QueryEvent, QuerySubscription, Recorder, Stats, StoreOpts,
 };
 use crate::querylog::recent::RecentLog;
+use crate::querylog::record::{self, Entry, EventDiag};
 
 pub(super) fn ask(recorder: &Recorder, name: &str, action: Action, log: bool) {
     recorder.record(
@@ -38,6 +40,7 @@ pub(super) fn with_store(dir: &Path) -> PersistOpts {
         querylog_store: Some(StoreOpts {
             dir: dir.join("querylog"),
             max_bytes: 1 << 30,
+            retention_secs: 0,
             optional: false,
         }),
         ..PersistOpts::default()
@@ -82,6 +85,27 @@ pub(super) fn push_event(recent: &mut RecentLog, event: QueryEvent) {
     let mut encoded = Vec::new();
     event.to_record(&mut encoded);
     recent.push(event.id, &encoded, 1);
+}
+
+/// Puts a query for `name` logged at `ts_us` in a shard, where the collector takes it from.
+pub(super) fn log(stats: &Stats, name: &str, ts_us: u64) {
+    let name = Name::from_str(name).unwrap();
+    let mut encoded = Vec::new();
+    let entry = Entry {
+        ts_us,
+        latency_us: 1,
+        transport: Transport::Do53Udp,
+        action: Action::Resolved,
+        client: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
+        qname: Some(name.as_uncompressed_wire()),
+        qtype: Some(RecordType::A),
+        stat: true,
+        diag: &EventDiag::default(),
+    };
+    record::encode(&mut encoded, &entry);
+    let shard = stats.metrics.shard();
+    let pushed = shard.push(&encoded, Transport::Do53Udp, Action::Resolved, true, true);
+    pushed.expect("샤드에 기록이 들어가야 합니다");
 }
 
 pub(super) fn wait_collected(stats: &Stats, id: u64) {

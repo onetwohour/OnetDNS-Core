@@ -193,6 +193,11 @@ pub(crate) fn leave() {
     }
 }
 
+/// Whether the console holds the log, or waits for the terminal to; it shows the statistics.
+pub(crate) fn showing() -> bool {
+    CAPTURED.load(Ordering::Acquire)
+}
+
 /// Lines the server prints for the operator, such as the dashboard address.
 pub(crate) fn print_block(lines: &[String]) {
     if CAPTURED.load(Ordering::Acquire) {

@@ -1,7 +1,6 @@
 //! Opening the on-disk query log, and filling the recent log from it.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::retention_cutoff_us;
 use crate::querylog::recent::RecentLog;
@@ -13,16 +12,23 @@ use crate::querylog::LogQuery;
 pub struct StoreOpts {
     pub dir: PathBuf,
     pub max_bytes: u64,
+    /// Records older than this are deleted; 0 keeps them whatever their age.
+    pub retention_secs: u64,
     /// If the directory cannot be opened, warn and run without it.
     pub optional: bool,
 }
 
-pub(super) fn open_store(opts: &StoreOpts, retention_ms: &AtomicU64) -> std::io::Result<Store> {
-    let limits = Limits {
-        max_bytes: opts.max_bytes,
-        retention_us: retention_ms.load(Ordering::Relaxed).saturating_mul(1_000),
-    };
-    let (store, problems) = Store::open(&opts.dir, limits)?;
+impl StoreOpts {
+    pub(super) fn limits(&self) -> Limits {
+        Limits {
+            max_bytes: self.max_bytes,
+            retention_us: self.retention_secs.saturating_mul(1_000_000),
+        }
+    }
+}
+
+pub(super) fn open_store(opts: &StoreOpts) -> std::io::Result<Store> {
+    let (store, problems) = Store::open(&opts.dir, opts.limits())?;
     for problem in problems {
         onetdns_core::warn!(event = "querylog.segment_unreadable", %problem, "Skipping an unreadable query log segment; it is left in place");
     }
@@ -62,7 +68,7 @@ fn newest(catalog: &Catalog, log_cap: usize, retention_ms: u64) -> RecentLog {
 /// The newest `log_cap` records a predecessor left in the store, numbered on after its last, for its
 /// successor. None when the store cannot be opened; opening it again to write reports why.
 pub(super) fn saved_log(opts: &StoreOpts, log_cap: usize, retention_ms: u64) -> Option<RecentLog> {
-    let store = open_store(opts, &AtomicU64::new(retention_ms)).ok()?;
+    let store = open_store(opts).ok()?;
     Some(initial_log(&store, log_cap, retention_ms))
 }
 

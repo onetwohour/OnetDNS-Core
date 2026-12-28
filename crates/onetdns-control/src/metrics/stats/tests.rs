@@ -171,9 +171,8 @@ fn a_store_that_cannot_open_leaves_the_old_one_writing() {
 }
 
 #[test]
-/// The store moves before the stats file is written. When that write fails, going back to the
-/// previous options moves the store back as well.
-fn a_stats_file_that_fails_after_the_store_moved_rolls_back_the_store() {
+/// A change whose stats file cannot be written fails before the store moves.
+fn a_stats_file_that_cannot_be_written_leaves_the_store_alone() {
     let dir = ScratchDir::new();
     let previous = PersistOpts {
         stats_file: Some(dir.join("stats.json")),
@@ -197,8 +196,155 @@ fn a_stats_file_that_fails_after_the_store_moved_rolls_back_the_store() {
     );
     assert!(
         reopened.is_ok(),
-        "통계 파일 저장이 실패한 뒤 되돌려도 새 저장소에 계속 기록합니다"
+        "통계 파일을 쓸 수 없는데도 새 저장소로 옮겼습니다"
     );
+}
+
+#[test]
+/// A prepared change that is dropped, as when a later step of an update fails, leaves the store
+/// and the stats file it names as they were: nothing written, nothing trimmed.
+fn a_dropped_change_leaves_what_it_names_as_it_was() {
+    let dir = ScratchDir::new();
+    let mut next = filled(&dir, "candidate", &["kept.example"]);
+    let candidate = dir.join("candidate.json");
+    std::fs::write(&candidate, b"{}").unwrap();
+    next.stats_file = Some(candidate.clone());
+    // The first trim under this would delete every record.
+    next.querylog_store.as_mut().unwrap().max_bytes = 1;
+    let (_recorder, stats) = channel(8, 8, 60, RecorderOpts::default(), with_store(&dir));
+    drop(stats.prepare_persist(next.clone()).unwrap());
+
+    assert_eq!(
+        std::fs::read(&candidate).unwrap(),
+        b"{}",
+        "적용하지 않은 변경이 통계 파일을 덮어썼습니다"
+    );
+    next.querylog_store.as_mut().unwrap().max_bytes = 1 << 30;
+    next.stats_file = None;
+    let (_recorder, after) = channel(8, 8, 60, RecorderOpts::default(), next);
+    assert!(
+        stored(&after)
+            .iter()
+            .any(|(_, name)| name == "kept.example."),
+        "적용하지 않은 변경이 저장소의 기록을 지웠습니다"
+    );
+}
+
+#[test]
+/// A store closes under its own limits, not those of the settings that replace it.
+fn a_store_closes_under_its_own_retention() {
+    let dir = ScratchDir::new();
+    let (recorder, stats) = channel(8, 8, 0, RecorderOpts::default(), with_store(&dir));
+    let two_hours_ago = onetdns_core::unix_now_us() - 7_200_000_000;
+    crate::metrics::testing::log(&stats, "old.example", two_hours_ago);
+    recorder.save_now().unwrap();
+
+    let mut next = with_store(&dir);
+    let store = next.querylog_store.as_mut().unwrap();
+    store.dir = dir.join("next");
+    store.retention_secs = 3_600;
+    recorder.reconfigure(true, None, Vec::new(), 8, 3_600, 0);
+    stats.reconfigure_persist(next).unwrap();
+
+    let (_recorder, before) = channel(8, 8, 0, RecorderOpts::default(), with_store(&dir));
+    assert!(
+        stored(&before)
+            .iter()
+            .any(|(_, name)| name == "old.example."),
+        "닫힌 저장소가 바뀐 설정의 보존 기간으로 기록을 지웠습니다"
+    );
+}
+
+#[test]
+/// A store a change opens deletes under the retention of that change from its first trim, not
+/// under the one in memory until the change is done.
+fn a_store_opens_under_its_own_retention() {
+    let dir = ScratchDir::new();
+    let mut next = with_store(&dir);
+    next.querylog_store.as_mut().unwrap().dir = dir.join("next");
+    let (recorder, stats) = channel(8, 8, 0, RecorderOpts::default(), next.clone());
+    let two_hours_ago = onetdns_core::unix_now_us() - 7_200_000_000;
+    crate::metrics::testing::log(&stats, "old.example", two_hours_ago);
+    recorder.save_now().unwrap();
+    drop((recorder, stats));
+
+    let (_recorder, stats) = channel(8, 8, 3_600, RecorderOpts::default(), with_store(&dir));
+    next.querylog_store.as_mut().unwrap().retention_secs = 3 * 3_600;
+    stats.reconfigure_persist(next.clone()).unwrap();
+    // Closing trims once more.
+    stats.reconfigure_persist(PersistOpts::default()).unwrap();
+
+    next.querylog_store.as_mut().unwrap().retention_secs = 0;
+    let (_recorder, after) = channel(8, 8, 0, RecorderOpts::default(), next);
+    assert!(
+        stored(&after)
+            .iter()
+            .any(|(_, name)| name == "old.example."),
+        "새 저장소가 이전 보존 기간으로 기록을 지웠습니다"
+    );
+}
+
+#[test]
+/// A change prepared before the process handed its files over is dropped: it saves nothing more.
+fn a_change_prepared_before_a_handoff_is_dropped() {
+    let dir = ScratchDir::new();
+    let persist = PersistOpts {
+        stats_file: Some(dir.join("stats.json")),
+        ..with_store(&dir)
+    };
+    let (recorder, stats) = channel(8, 8, 60, RecorderOpts::default(), persist.clone());
+    let mut moved = persist;
+    moved.querylog_store.as_mut().unwrap().dir = dir.join("moved");
+    let stale = stats.prepare_persist(moved).unwrap();
+    recorder.export_state(usize::MAX).unwrap();
+    stats.reconfigure_persist(PersistOpts::default()).unwrap();
+    stats.commit_persist(stale);
+    assert!(
+        stats.disk.lock_recover().is_none(),
+        "인계한 뒤에 먼저 준비한 변경이 저장소를 열었습니다"
+    );
+}
+
+#[test]
+/// A predecessor that takes the stats file back after a cancelled handoff adds what the successor
+/// saved there, once.
+fn taking_a_stats_file_back_adds_what_the_successor_saved_once() {
+    let dir = ScratchDir::new();
+    let persist = PersistOpts {
+        stats_file: Some(dir.join("stats.json")),
+        flush_secs: 3_600,
+        querylog_store: None,
+    };
+    let (old, old_stats) = channel(8, 8, 60, RecorderOpts::default(), persist.clone());
+    ask(&old, "old.example", Action::Resolved, true);
+    let state = old.export_state(usize::MAX).unwrap();
+    old_stats
+        .reconfigure_persist(PersistOpts::default())
+        .unwrap();
+
+    let (new, new_stats) = channel(8, 8, 60, RecorderOpts::default(), PersistOpts::default());
+    new.merge_state(&state, &persist).unwrap();
+    new_stats.reconfigure_persist(persist.clone()).unwrap();
+    ask(&new, "new.example", Action::Resolved, true);
+    drop((new, new_stats));
+
+    old_stats.reconfigure_persist(persist.clone()).unwrap();
+    assert_eq!(
+        old.metrics().snapshot().total,
+        2,
+        "후임이 센 질의를 되받지 못했거나 두 번 더했습니다"
+    );
+    let mut domains = old_stats.top(8).domains;
+    domains.sort();
+    assert_eq!(
+        domains,
+        [
+            ("new.example.".to_string(), 1),
+            ("old.example.".to_string(), 1)
+        ]
+    );
+    let saved = crate::persist::read_stats(persist.stats_file.as_deref().unwrap());
+    assert_eq!(saved.unwrap().unwrap().totals.total, 2);
 }
 
 #[test]
@@ -246,9 +392,8 @@ fn searches_move_to_a_new_store_when_it_takes_over() {
     ask(&recorder, "old.example", Action::Resolved, true);
     recorder.save_now().unwrap();
     let found = |stats: &Stats| stats.search_json(&LogQuery::default(), 10);
-    let (disk, base) = stats
-        .start_writer(new.querylog_store.as_ref().unwrap(), 3_600)
-        .unwrap();
+    let store = open_store(new.querylog_store.as_ref().unwrap()).unwrap();
+    let (disk, base) = stats.start_writer(store, 3_600).unwrap();
     let during = found(&stats);
     assert!(
         during.contains("old.example") && !during.contains("new.example"),
@@ -505,7 +650,7 @@ fn a_stats_file_read_late_is_masked() {
     std::fs::remove_dir(path).unwrap();
     let mut earlier = TopCounters::default();
     earlier.clients.insert("192.0.2.7".parse().unwrap(), 5);
-    crate::persist::save_stats(path, &Metrics::default(), &earlier).unwrap();
+    crate::persist::save_stats(path, Totals::default(), &earlier).unwrap();
 
     recorder.save_now().unwrap();
     assert_eq!(stats.top(8).clients, [("192.0.2.0/24".to_string(), 5)]);
@@ -518,36 +663,26 @@ fn a_stats_file_read_late_is_masked() {
 }
 
 #[test]
-/// A save holds the settings until it has written, so a change that gives the file up, as to a
-/// successor, waits for it.
-fn a_change_of_settings_waits_for_the_save_in_progress() {
+/// The file given up gets the last state, and no save after it.
+fn a_stats_file_given_up_is_not_saved_again() {
     let dir = ScratchDir::new();
+    let path = dir.join("stats.json");
     let persist = PersistOpts {
-        stats_file: Some(dir.join("stats.json")),
+        stats_file: Some(path.clone()),
         flush_secs: 3_600,
         querylog_store: None,
     };
-    let unattended = mpsc::sync_channel(1).0;
-    let stats = Stats::open(persist, 8, 60, &RecorderOpts::default(), unattended);
-    // The save stops here, in the middle of writing.
-    let top = stats.top.lock_recover();
-    std::thread::scope(|scope| {
-        let saving = scope.spawn(|| stats.save_named(&mut PersistWarnings::default()));
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while stats.persist.try_write().is_ok() {
-            assert!(Instant::now() < deadline, "저장이 시작되지 않았습니다");
-            std::thread::yield_now();
-        }
-        std::thread::sleep(Duration::from_millis(20));
-        assert!(
-            stats.persist.try_write().is_err(),
-            "저장이 쓰는 동안 설정을 붙잡지 않아 파일을 넘기는 변경이 기다리지 않습니다"
-        );
-        let giving_up = scope.spawn(|| stats.reconfigure_persist(PersistOpts::default()));
-        drop(top);
-        saving.join().unwrap().unwrap();
-        giving_up.join().unwrap().unwrap();
-    });
+    let (recorder, stats) = channel(8, 8, 60, RecorderOpts::default(), persist);
+    ask(&recorder, "before.example", Action::Resolved, true);
+    stats.reconfigure_persist(PersistOpts::default()).unwrap();
+    assert!(std::fs::read_to_string(&path)
+        .unwrap()
+        .contains("before.example"));
+    std::fs::remove_file(&path).unwrap();
+    ask(&recorder, "after.example", Action::Resolved, true);
+    recorder.save_now().unwrap();
+    drop((recorder, stats));
+    assert!(!path.exists(), "내놓은 통계 파일에 다시 저장했습니다");
 }
 
 /// A stats file in `dir` that cannot be read, as a directory is where it goes.
@@ -566,12 +701,11 @@ fn unreadable_stats_file(dir: &ScratchDir) -> PersistOpts {
 fn assert_added_once_readable(recorder: &Recorder, persist: &PersistOpts) {
     let path = persist.stats_file.as_deref().unwrap();
     std::fs::remove_dir(path).unwrap();
-    let earlier = Metrics::default();
-    earlier.carry(crate::metrics::Totals {
+    let earlier = Totals {
         total: 5,
-        ..Default::default()
-    });
-    crate::persist::save_stats(path, &earlier, &TopCounters::default()).unwrap();
+        ..Totals::default()
+    };
+    crate::persist::save_stats(path, earlier, &TopCounters::default()).unwrap();
 
     recorder.save_now().unwrap();
     assert_eq!(recorder.metrics().snapshot().total, 6);

@@ -122,22 +122,7 @@ pub fn atomic_write_with(
     private: bool,
     write: impl FnOnce(&mut File) -> io::Result<()>,
 ) -> io::Result<()> {
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let dir = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let fname = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("onetdns");
-    let nonce = u64::from_le_bytes(crate::rng::try_random_array::<8>()?);
-    let tmp = dir.join(format!(
-        ".{fname}.tmp.{}.{}.{nonce:016x}",
-        std::process::id(),
-        SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
-
+    let tmp = replacement_path(path)?;
     let replaced = (|| -> io::Result<()> {
         {
             let mut file = create_replacement(&tmp, path, private)?;
@@ -166,8 +151,44 @@ pub fn atomic_write_with(
     }
 
     #[cfg(unix)]
-    sync_directory(dir).map_err(|error| io::Error::new(error.kind(), Replaced(error)))?;
+    sync_directory(folder_of(path))
+        .map_err(|error| io::Error::new(error.kind(), Replaced(error)))?;
     Ok(())
+}
+
+/// Whether [`atomic_write_private`] could replace `path`: creates the file it would write first,
+/// and removes it. `path` is left as it is.
+pub fn check_replaceable(path: &Path) -> io::Result<()> {
+    if path.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::IsADirectory,
+            format!("{} is a folder", path.display()),
+        ));
+    }
+    let tmp = replacement_path(path)?;
+    drop(create_replacement(&tmp, path, true)?);
+    std::fs::remove_file(&tmp)
+}
+
+fn folder_of(path: &Path) -> &Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+
+/// A name beside `path` for the file that replaces it, which no other write uses.
+fn replacement_path(path: &Path) -> io::Result<std::path::PathBuf> {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let fname = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("onetdns");
+    let nonce = u64::from_le_bytes(crate::rng::try_random_array::<8>()?);
+    Ok(folder_of(path).join(format!(
+        ".{fname}.tmp.{}.{}.{nonce:016x}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    )))
 }
 
 /// Creates the replacement for `target` with its final ACL: the rename gives `target` this
@@ -921,6 +942,24 @@ mod tests {
         assert!(target.is_dir());
         let leftovers = temporaries_of(&target);
         assert_eq!(leftovers, 0, "교체에 실패한 임시 파일이 남으면 안 됩니다");
+    }
+
+    #[test]
+    /// The check leaves the file as it was and no temporary behind, and a folder fails it, as
+    /// replacing one does.
+    fn checking_a_replacement_writes_nothing() {
+        let dir = ScratchDir::new();
+        let path = dir.join("kept");
+        std::fs::write(&path, b"previous").unwrap();
+        check_replaceable(&path).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"previous");
+        assert_eq!(temporaries_of(&path), 0, "확인용 임시 파일이 남았습니다");
+        check_replaceable(&dir.join("missing")).unwrap();
+        assert!(!dir.join("missing").exists());
+        assert!(
+            check_replaceable(&dir).is_err(),
+            "폴더를 바꿀 수 있다고 했습니다"
+        );
     }
 
     #[cfg(unix)]

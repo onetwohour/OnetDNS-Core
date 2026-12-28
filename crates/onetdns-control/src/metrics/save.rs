@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use super::stats::Stats;
 use super::store::StoreOpts;
+use super::totals::Totals;
 
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct PersistOpts {
@@ -64,12 +65,14 @@ impl PersistWarnings {
     }
 }
 
+/// [`Stats::save_file`], counting and warning when it fails.
 pub(super) fn flush_stats(
     stats: &Stats,
     path: &Path,
+    counted: Totals,
     warnings: &mut PersistWarnings,
 ) -> std::io::Result<()> {
-    let saved = stats.save_file(path);
+    let saved = stats.save_file(path, counted);
     match &saved {
         Ok(()) => warnings.last = None,
         Err(error) => {

@@ -450,7 +450,7 @@ mod tests {
             }
         }
         let metrics = crate::metrics::Metrics::default();
-        let stats = crate::persist::stats_json(&metrics, &Default::default());
+        let stats = crate::persist::stats_json(metrics.snapshot(), &Default::default());
         let state = crate::persist::encode_carried(
             &stats,
             None,

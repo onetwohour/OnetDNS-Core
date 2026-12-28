@@ -96,7 +96,7 @@ impl Totals {
     }
 
     /// What was counted after `earlier` was read.
-    pub(super) fn since(mut self, mut earlier: Totals) -> Totals {
+    pub(crate) fn since(mut self, mut earlier: Totals) -> Totals {
         for (now, then) in self.counters().zip(earlier.counters()) {
             *now = now.saturating_sub(*then);
         }
@@ -161,19 +161,27 @@ impl Metrics {
         self.shards.iter()
     }
 
-    /// What this process counted.
+    /// What this process counted, the shards' part given.
+    fn counted_with(&self, mut shards: Totals) -> Totals {
+        shards.dropped_stream_events = self.dropped_stream_events.load(Ordering::Relaxed);
+        shards.dropped_store_events = self.dropped_store_events.load(Ordering::Relaxed);
+        shards.persist_failures = self.persist_failures.load(Ordering::Relaxed);
+        shards
+    }
+
     fn counted(&self) -> Totals {
-        let mut counted = self.shards.totals();
-        counted.dropped_stream_events = self.dropped_stream_events.load(Ordering::Relaxed);
-        counted.dropped_store_events = self.dropped_store_events.load(Ordering::Relaxed);
-        counted.persist_failures = self.persist_failures.load(Ordering::Relaxed);
-        counted
+        self.counted_with(self.shards.totals())
     }
 
     /// Everything counted, what was carried in included.
     pub fn snapshot(&self) -> Totals {
+        self.total_of(self.shards.totals())
+    }
+
+    /// [`Self::snapshot`] with what the shards had counted given, as when they were emptied.
+    pub(super) fn total_of(&self, shards: Totals) -> Totals {
         let mut totals = *self.carried.lock_recover();
-        totals.add(self.counted());
+        totals.add(self.counted_with(shards));
         totals
     }
 

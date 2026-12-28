@@ -2,7 +2,6 @@
 //! request, and completing a record with the response size.
 
 use std::net::IpAddr;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Instant;
@@ -14,7 +13,7 @@ use super::anonymize::{AnonymizePrefixes, AnonymizeState};
 use super::collector::CollectorEvent;
 use super::ignored::IgnoredNames;
 use super::save::PersistOpts;
-use super::stats::{mark_unread, Stats};
+use super::stats::{mark_unread, Stats, Unread};
 use super::store::saved_log;
 use super::totals::Metrics;
 use super::{retention_cutoff_us, Action, RecorderRuntime};
@@ -237,7 +236,7 @@ pub struct Recorder {
     /// The dashboard reads from here.
     recent: Arc<Mutex<RecentLog>>,
     /// `Stats::unread`, for a stats file `merge_saved` could not read.
-    unread: Arc<Mutex<Option<PathBuf>>>,
+    unread: Arc<Mutex<Option<Unread>>>,
     /// Background threads, stopped when the last recorder drops.
     pub(super) _runtime: Arc<RecorderRuntime>,
 }
@@ -326,7 +325,8 @@ impl Recorder {
     /// Counts what is still queued, then returns what a successor process needs to go on counting
     /// from here: the totals and top lists, the graph history, and the query log unless the store
     /// holds it. The successor numbers query log records from here on, so the store takes no more
-    /// from this process. Past `max_bytes`, the oldest records are left out.
+    /// from this process, and saves the stats file, which gets this state last from here. Past
+    /// `max_bytes`, the oldest records are left out.
     pub fn export_state(&self, max_bytes: usize) -> Result<Vec<u8>, String> {
         let (reply, state) = mpsc::sync_channel(1);
         self.log_tx

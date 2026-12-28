@@ -29,7 +29,7 @@ pub use history::{GraphRange, MetricPoint};
 pub(crate) use history::{MetricBucket, MAX_MINUTES, MAX_SECONDS};
 pub use recorder::{PendingResponse, QueryName, Recorder, RecorderOpts, RequestTimer};
 pub use save::PersistOpts;
-pub use stats::Stats;
+pub use stats::{PersistChange, Stats};
 pub use store::StoreOpts;
 pub use subscription::QuerySubscription;
 pub(crate) use top::{ClientNet, TOP_CAP};

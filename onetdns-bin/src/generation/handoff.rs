@@ -572,55 +572,54 @@ impl Handoff {
 
     /// Hands the sockets and the exclusive part to the successor at the other end of `link`. True
     /// when this generation ends: the successor runs everything, or the supervisor says it does.
-    /// Otherwise this generation takes back what it handed over and goes on.
+    /// Otherwise this generation takes back what it handed over and goes on. The exclusive part
+    /// comes back only once the supervisor says so, as the successor may run it already.
     pub(crate) fn hand_over(
         &self,
         link: &SuccessorLink,
         cfg: &Config,
         abort: &dyn Fn() -> bool,
     ) -> bool {
-        let Some(kept) = self.give_all(link, cfg, abort) else {
-            let ends = crate::supervisor::settle(false, abort);
-            if ends {
-                onetdns_core::info!(
-                    event = "handoff.superseded",
-                    "The new process took over without this one; this process ends"
-                );
-            }
-            return ends;
-        };
-        if crate::supervisor::settle(true, abort) {
-            onetdns_core::info!(
+        let given = self.give_all(link, cfg, abort);
+        let ends = crate::supervisor::settle(matches!(given, Given::All(_)), abort);
+        match given {
+            Given::All(_) if ends => onetdns_core::info!(
                 event = "handoff.completed",
                 "Handed the DNS service over to the new process"
-            );
-            return true;
+            ),
+            Given::Failed { .. } if ends => onetdns_core::info!(
+                event = "handoff.superseded",
+                "The new process took over without this one; this process ends"
+            ),
+            Given::All(kept) => {
+                onetdns_core::warn!(
+                    event = "handoff.cancelled",
+                    "The new process stopped after taking over and the update was put back; this process serves again"
+                );
+                self.take_back(kept, cfg);
+                self.exclusive.restart(cfg);
+            }
+            Given::Failed { released } => {
+                if released {
+                    self.exclusive.restart(cfg);
+                }
+            }
         }
-        onetdns_core::warn!(
-            event = "handoff.cancelled",
-            "The new process stopped after taking over and the update was put back; this process serves again"
-        );
-        self.take_back(kept, true, cfg);
-        false
+        ends
     }
 
-    /// The pool kept back, once the successor runs everything. Otherwise this generation has taken
-    /// back what it handed over.
-    fn give_all(
-        &self,
-        link: &SuccessorLink,
-        cfg: &Config,
-        abort: &dyn Fn() -> bool,
-    ) -> Option<SocketPool> {
+    /// What this generation handed over. When the handoff failed, it reads its sockets again.
+    fn give_all(&self, link: &SuccessorLink, cfg: &Config, abort: &dyn Fn() -> bool) -> Given {
+        let nothing = Given::Failed { released: false };
         if let Err(error) = expect(link, FromSuccessor::Request, abort) {
             onetdns_core::warn!(event = "handoff.not_requested", %error, "The new process did not ask for the listening sockets; this process keeps serving");
-            return None;
+            return nothing;
         }
         let (kept, handed) = match self.export() {
             Ok(pools) => pools,
             Err(error) => {
                 onetdns_core::warn!(event = "handoff.export_failed", %error, "Could not duplicate the listening sockets for the new process; this process keeps serving");
-                return None;
+                return nothing;
             }
         };
         // On Windows a socket read on both sides cannot be stopped reliably, so every listener here
@@ -632,11 +631,11 @@ impl Handoff {
         }
         let mut released = false;
         match self.give(link, handed, cfg, abort, &mut released) {
-            Ok(()) => Some(kept),
+            Ok(()) => Given::All(kept),
             Err(error) => {
                 onetdns_core::warn!(event = "handoff.failed", %error, "Could not hand the DNS service over to the new process; this process serves again");
-                self.take_back(kept, released, cfg);
-                None
+                self.take_back(kept, cfg);
+                Given::Failed { released }
             }
         }
     }
@@ -675,9 +674,9 @@ impl Handoff {
         }
     }
 
-    /// Exports the statistics, which counts everything still queued, then stops saving them, which
-    /// writes that last state, and the audit log. Saving resumes with the exclusive part if the
-    /// handoff fails.
+    /// Exports the statistics, which counts everything still queued and gives the stats file up
+    /// with that last state, then closes the query log store and the audit log. Saving resumes
+    /// with the exclusive part if the handoff fails.
     fn carry_out(&self) -> Carried {
         let upstreams = self.forward_stats.lock_recover().as_ref().map(|forward| {
             crate::resolver::upstream::stats::upstream_stats_json(&forward.snapshot())
@@ -806,8 +805,8 @@ impl Handoff {
         Ok((kept, handed))
     }
 
-    /// Serves again from the sockets kept back, and restarts the exclusive part if it was released.
-    fn take_back(&self, kept: SocketPool, released: bool, cfg: &Config) {
+    /// Serves again from the sockets kept back.
+    fn take_back(&self, kept: SocketPool, cfg: &Config) {
         let closed = self.listeners.take_all();
         self.registry.lock_recover().clear();
         self.listeners.adopt(kept);
@@ -815,11 +814,16 @@ impl Handoff {
             onetdns_core::error!(event = "handoff.listeners_not_restored", %error, "Could not reopen every listening address after the handoff failed");
         }
         self.listeners.drop_unclaimed();
-        if released {
-            self.exclusive.restart(cfg);
-        }
         drop(closed);
     }
+}
+
+/// What [`Handoff::give_all`] handed over.
+enum Given {
+    /// Everything: the successor runs it. The pool is kept back in case it stops.
+    All(SocketPool),
+    /// The handoff failed; the exclusive part left this process if `released`.
+    Failed { released: bool },
 }
 
 const OUT_OF_ORDER: &str = "The other process sent its handoff messages out of order";

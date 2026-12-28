@@ -514,10 +514,13 @@ fn parse_time_window(
     })
 }
 
-/// Whether the dashboard, a saved file, or the query log directory reads what is collected.
+/// Whether the dashboard, the console, a saved file, or the query log directory reads what is
+/// collected.
 pub(crate) fn telemetry_consumed(cfg: &Config, config_path: Option<&Path>) -> bool {
     let persist = crate::generation::hot_apply::persist_opts(cfg, config_path);
     cfg.control_listen.is_some()
+        || cfg.control_listen_https.is_some()
+        || crate::tui::showing()
         || persist.stats_file.is_some()
         || (cfg.querylog && persist.querylog_store.is_some())
 }

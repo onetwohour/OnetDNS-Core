@@ -13,6 +13,7 @@ use super::anonymize::AnonymizePrefixes;
 use super::save::PersistWarnings;
 use super::stats::Stats;
 use super::top::count_record;
+use super::totals::Totals;
 use super::{records, retention_cutoff_us};
 use crate::querylog::recent::mask_records;
 use crate::querylog::record::flag;
@@ -21,13 +22,15 @@ use crate::querylog::record::flag;
 pub(super) enum CollectorEvent {
     /// A record entered an empty shard, or the stats file settings changed.
     Ready,
-    /// Counts everything still queued, then replies with the state for a successor, at most this
-    /// many bytes.
+    /// Counts everything still queued, gives the stats file up, then replies with the state for a
+    /// successor, at most this many bytes.
     Export(usize, mpsc::SyncSender<Vec<u8>>),
     /// Counts everything still queued, then adds a predecessor's state.
     Merge(Box<crate::persist::CarriedStats>, mpsc::SyncSender<()>),
     /// Counts everything still queued, then writes it to disk, and replies how that went.
     Save(mpsc::SyncSender<Result<(), String>>),
+    /// Counts everything still queued, then moves the stats file, saving to both.
+    MoveFile(Option<std::path::PathBuf>, mpsc::SyncSender<()>),
     /// Counts everything still queued, then deletes every logged query and replies with the ID
     /// they were all numbered below.
     Clear(mpsc::SyncSender<std::io::Result<u64>>),
@@ -114,7 +117,6 @@ impl Collector {
             self.expire();
             self.save_if_due();
         }
-        self.drain();
         let _ = self.save();
     }
 
@@ -154,8 +156,9 @@ impl Collector {
             CollectorEvent::Stop => return ControlFlow::Break(()),
             CollectorEvent::Ready => {}
             CollectorEvent::Export(max_bytes, reply) => {
-                self.drain();
-                let _ = reply.send(self.export(max_bytes));
+                let counted = self.drain_cut();
+                let handed = self.stats.release_file(counted, &mut self.warnings);
+                let _ = reply.send(self.export(handed, max_bytes));
             }
             CollectorEvent::Merge(carried, reply) => {
                 self.drain();
@@ -164,11 +167,18 @@ impl Collector {
                 let _ = reply.send(());
             }
             CollectorEvent::Save(reply) => {
-                self.drain();
+                let counted = self.drain_cut();
                 let disk = self.stats.disk.lock_recover().clone();
                 let synced = disk.map_or(Ok(()), |disk| disk.sync());
-                let saved = self.save();
+                let saved = self.save_at(counted);
                 let _ = reply.send(synced.and(saved).map_err(|error| error.to_string()));
+            }
+            CollectorEvent::MoveFile(next, reply) => {
+                let counted = self.drain_cut();
+                let saved = self.stats.move_file_at(counted, next, &mut self.warnings);
+                self.last_save = Instant::now();
+                self.dirty = saved.is_err();
+                let _ = reply.send(());
             }
             CollectorEvent::Clear(reply) => {
                 self.drain();
@@ -190,9 +200,21 @@ impl Collector {
     /// Empties every shard into the top lists and the query log, then wakes subscribers. True if any
     /// shard had records.
     fn drain(&mut self) -> bool {
+        self.drain_counting(None)
+    }
+
+    /// [`Self::drain`], giving what the shards had counted as each was emptied: the totals of
+    /// exactly the queries the top lists now hold.
+    fn drain_cut(&mut self) -> Totals {
+        let mut counted = Totals::default();
+        self.drain_counting(Some(&mut counted));
+        counted
+    }
+
+    fn drain_counting(&mut self, mut cut: Option<&mut Totals>) -> bool {
         let (mut seen, mut logged) = (false, false);
         for shard in self.stats.metrics.shards() {
-            let Some(log_count) = shard.take(&mut self.spare) else {
+            let Some(log_count) = shard.take(&mut self.spare, cut.as_deref_mut()) else {
                 continue;
             };
             seen = true;
@@ -275,16 +297,17 @@ impl Collector {
         Ok(recent.next_id())
     }
 
-    /// What a successor goes on counting from. The store takes no more records from this process,
-    /// and the successor reads them there, so the query log goes along only when no store is open.
-    fn export(&self, max_bytes: usize) -> Vec<u8> {
+    /// What a successor goes on counting from: `totals`, the top lists and the graph history. The
+    /// store takes no more records from this process, and the successor reads them there, so the
+    /// query log goes along only when no store is open.
+    fn export(&self, totals: Totals, max_bytes: usize) -> Vec<u8> {
         let stats = &self.stats;
         let disk = stats.disk.lock_recover().clone();
         if let Some(disk) = &disk {
             disk.seal();
         }
         stats.metrics.sample_now();
-        let stats_line = crate::persist::stats_json(&stats.metrics, &stats.top.lock_recover());
+        let stats_line = crate::persist::stats_json(totals, &stats.top.lock_recover());
         stats.metrics.with_history(|seconds, minutes| {
             let recent = stats.recent.lock_recover();
             crate::persist::encode_carried(
@@ -353,10 +376,16 @@ impl Collector {
         Some(period.saturating_sub(self.last_save.elapsed()))
     }
 
-    /// Writes the stats file, if the settings name one. What a failed write held is written again
-    /// next period, even with nothing new.
+    /// Counts what is still queued and writes the stats file, if the settings name one.
     fn save(&mut self) -> std::io::Result<()> {
-        let saved = self.stats.save_named(&mut self.warnings);
+        let counted = self.drain_cut();
+        self.save_at(counted)
+    }
+
+    /// Writes the stats file with the totals of `counted`. What a failed write held is written
+    /// again next period, even with nothing new.
+    fn save_at(&mut self, counted: Totals) -> std::io::Result<()> {
+        let saved = self.stats.save_named(counted, &mut self.warnings);
         self.last_save = Instant::now();
         self.dirty = saved.is_err();
         saved

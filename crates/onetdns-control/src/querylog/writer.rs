@@ -35,7 +35,8 @@ struct Shared {
     wake: Condvar,
     /// Pays for the records queued and for those being written.
     budget: Arc<Budget>,
-    max_bytes: AtomicU64,
+    /// Read at each sync, both at once: one old and one new could delete what neither would.
+    limits: Mutex<Limits>,
     flush_secs: AtomicU64,
     metrics: Arc<Metrics>,
 }
@@ -88,12 +89,11 @@ enum Item {
 }
 
 impl DiskLog {
-    /// `retention_ms` is re-read at every sync. Records wait in a share of `budget`.
+    /// Keeps the store within the limits it was opened with, until `set_limits`. Records wait in a
+    /// share of `budget`.
     pub(crate) fn start(
         store: Store,
-        max_bytes: u64,
         flush_secs: u64,
-        retention_ms: Arc<AtomicU64>,
         metrics: Arc<Metrics>,
         budget: Arc<Budget>,
     ) -> io::Result<Self> {
@@ -106,7 +106,7 @@ impl DiskLog {
             }),
             wake: Condvar::new(),
             budget,
-            max_bytes: AtomicU64::new(max_bytes),
+            limits: Mutex::new(store.limits()),
             flush_secs: AtomicU64::new(flush_secs),
             metrics,
         });
@@ -115,7 +115,7 @@ impl DiskLog {
             .name("onetdns-querylog-writer".into())
             .spawn({
                 let shared = shared.clone();
-                move || run(&shared, store, &retention_ms)
+                move || run(&shared, store)
             })?;
         Ok(Self {
             shared,
@@ -201,8 +201,8 @@ impl DiskLog {
         done.recv().unwrap_or_else(|_| Err(gone()))
     }
 
-    pub(crate) fn set_max_bytes(&self, max_bytes: u64) {
-        self.shared.max_bytes.store(max_bytes, Ordering::Relaxed);
+    pub(crate) fn set_limits(&self, limits: Limits) {
+        *self.shared.limits.lock_recover() = limits;
     }
 
     pub(crate) fn set_flush_secs(&self, flush_secs: u64) {
@@ -265,7 +265,7 @@ fn gone() -> io::Error {
     io::Error::other("the query log writer stopped")
 }
 
-fn run(shared: &Shared, mut store: Store, retention_ms: &AtomicU64) {
+fn run(shared: &Shared, mut store: Store) {
     let metrics = &shared.metrics;
     let mut items = Vec::new();
     let mut last_sync = Instant::now();
@@ -324,10 +324,7 @@ fn run(shared: &Shared, mut store: Store, retention_ms: &AtomicU64) {
         // The records give their memory back before a sync, which can take long.
         drop(bytes);
         if closing || last_sync.elapsed() >= shared.period() {
-            store.set_limits(Limits {
-                max_bytes: shared.max_bytes.load(Ordering::Relaxed),
-                retention_us: retention_ms.load(Ordering::Relaxed).saturating_mul(1_000),
-            });
+            store.set_limits(*shared.limits.lock_recover());
             report(store.tick(unix_now_us()), "sync");
             if !closing {
                 // The next run asks for the mask again when its store opens.
@@ -367,9 +364,7 @@ mod tests {
         std::fs::create_dir(&blocker).unwrap();
         let disk = DiskLog::start(
             store,
-            1 << 30,
             1,
-            Arc::new(AtomicU64::new(0)),
             Arc::new(Metrics::default()),
             Arc::new(Budget::new(1 << 16)),
         )
@@ -410,17 +405,8 @@ mod tests {
         };
         let (store, _) = Store::open(&dir, limits).unwrap();
         let metrics = Arc::new(Metrics::default());
-        let retention_ms = Arc::new(AtomicU64::new(0));
         let budget = Arc::new(Budget::new(1 << 16));
-        let disk = DiskLog::start(
-            store,
-            1 << 30,
-            3_600,
-            retention_ms,
-            metrics.clone(),
-            budget.clone(),
-        )
-        .unwrap();
+        let disk = DiskLog::start(store, 3_600, metrics.clone(), budget.clone()).unwrap();
         // Past the budget even with the queue empty, so dropped whatever the writer does.
         disk.push(1, &vec![0; budget.limit() + 1], 3, None);
         assert_eq!(
@@ -463,7 +449,10 @@ mod tests {
             }),
             wake: Condvar::new(),
             budget,
-            max_bytes: AtomicU64::new(0),
+            limits: Mutex::new(Limits {
+                max_bytes: 0,
+                retention_us: 0,
+            }),
             flush_secs: AtomicU64::new(3_600),
             metrics: Arc::new(Metrics::default()),
         });

@@ -100,13 +100,20 @@ pub(crate) fn create_dir_private(dir: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)
 }
 
-pub(crate) fn save_stats(path: &Path, m: &Metrics, top: &TopCounters) -> std::io::Result<()> {
-    atomic_write(path, stats_json(m, top).as_bytes())
+pub(crate) fn save_stats(path: &Path, totals: Totals, top: &TopCounters) -> std::io::Result<()> {
+    atomic_write(path, stats_json(totals, top).as_bytes())
+}
+
+/// Whether `save_stats` could write `path`, leaving a file already there as it is.
+pub(crate) fn check_writable(path: &Path) -> std::io::Result<()> {
+    if let Some(dir) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        create_dir_private(dir)?;
+    }
+    onetdns_core::fs::check_replaceable(path)
 }
 
 /// One line in the statistics file format.
-pub(crate) fn stats_json(m: &Metrics, top: &TopCounters) -> String {
-    let mut totals = m.snapshot();
+pub(crate) fn stats_json(mut totals: Totals, top: &TopCounters) -> String {
     let mut s = String::with_capacity(4096);
     s.push_str("{\"metrics\":{");
     for (name, counter) in COUNTERS {
@@ -152,15 +159,20 @@ fn write_pairs<K: std::fmt::Display>(s: &mut String, key: &str, map: &HashMap<K,
     s.push(']');
 }
 
-/// Reads saved statistics and applies them, the clients masked by `masked`. Nothing is applied
-/// until the whole file parses. Fails as `read_stats` does.
+/// Reads saved statistics and applies what they hold beyond `base`, the clients masked by
+/// `masked`. Nothing is applied until the whole file parses. Fails as `read_stats` does.
 pub(crate) fn load_stats(
     path: &Path,
+    base: Option<&SavedStats>,
     m: &Metrics,
     top: &mut TopCounters,
     masked: Option<AnonymizePrefixes>,
 ) -> std::io::Result<()> {
     if let Some(saved) = read_stats(path)? {
+        let saved = match base {
+            Some(base) => saved.since(base),
+            None => saved,
+        };
         m.carry(saved.totals);
         top.add_counts(saved.domains, saved.blocked, saved.clients, masked);
     }
@@ -228,12 +240,48 @@ pub(crate) fn read_stats(path: &Path) -> std::io::Result<Option<SavedStats>> {
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
-/// Statistics read from a file and fully validated. Only this form is applied.
+/// Statistics as a file holds them. Those read from one are fully validated; only this form is
+/// applied.
 pub(crate) struct SavedStats {
     pub(crate) totals: Totals,
     pub(crate) domains: HashMap<Name, u64>,
     pub(crate) blocked: HashMap<Name, u64>,
     pub(crate) clients: HashMap<ClientNet, u64>,
+}
+
+impl SavedStats {
+    /// What `save_stats` writes of `totals` and `top`.
+    pub(crate) fn of(totals: Totals, top: &TopCounters) -> Self {
+        SavedStats {
+            totals,
+            domains: top.domains.clone(),
+            blocked: top.blocked.clone(),
+            clients: top.clients.clone(),
+        }
+    }
+
+    /// What these hold beyond `base`. A count below the one in `base` adds nothing.
+    fn since(self, base: &SavedStats) -> SavedStats {
+        SavedStats {
+            totals: self.totals.since(base.totals),
+            domains: gained(self.domains, &base.domains),
+            blocked: gained(self.blocked, &base.blocked),
+            clients: gained(self.clients, &base.clients),
+        }
+    }
+}
+
+fn gained<K: Eq + std::hash::Hash>(
+    counts: HashMap<K, u64>,
+    base: &HashMap<K, u64>,
+) -> HashMap<K, u64> {
+    counts
+        .into_iter()
+        .filter_map(|(key, count)| {
+            let gained = count.saturating_sub(base.get(&key).copied().unwrap_or(0));
+            (gained > 0).then_some((key, gained))
+        })
+        .collect()
 }
 
 /// What a running process hands to the one replacing it: totals and top lists, the query log no
@@ -723,9 +771,9 @@ mod tests {
         for index in 0..cap + 500 {
             top.domains.insert(name(index), index as u64);
         }
-        save_stats(&path, &Metrics::default(), &top).unwrap();
+        save_stats(&path, Totals::default(), &top).unwrap();
         let mut loaded = TopCounters::default();
-        load_stats(&path, &Metrics::default(), &mut loaded, None).unwrap();
+        load_stats(&path, None, &Metrics::default(), &mut loaded, None).unwrap();
         assert_eq!(loaded.domains.len(), cap, "상한까지만 남아야 합니다");
         assert!(
             loaded.domains.contains_key(&name(cap + 499)),
@@ -799,11 +847,11 @@ mod tests {
         let clients = [("10.0.0.1", 3), ("10.0.0.1/24", 2)]
             .map(|(client, count)| (client.parse().expect("테스트용 주소"), count));
         top.clients.extend(clients);
-        save_stats(&path, &m, &top).unwrap();
+        save_stats(&path, m.snapshot(), &top).unwrap();
 
         let m2 = Metrics::default();
         let mut top2 = TopCounters::default();
-        load_stats(&path, &m2, &mut top2, None).unwrap();
+        load_stats(&path, None, &m2, &mut top2, None).unwrap();
         assert_eq!(m2.snapshot(), totals);
         assert_eq!(
             top2.domains
@@ -832,11 +880,11 @@ mod tests {
                 index as u64 + 1,
             );
         }
-        save_stats(&path, &m, &top).unwrap();
+        save_stats(&path, m.snapshot(), &top).unwrap();
         assert!(std::fs::metadata(&path).unwrap().len() > 1024 * 1024);
 
         let mut loaded = TopCounters::default();
-        load_stats(&path, &Metrics::default(), &mut loaded, None).unwrap();
+        load_stats(&path, None, &Metrics::default(), &mut loaded, None).unwrap();
         let label = "a".repeat(60);
         let key = format!("{:05}.{label}.{label}.example.", 7_999);
         assert_eq!(
@@ -871,10 +919,10 @@ mod tests {
             let client = format!("{client}/127").parse().unwrap();
             top.clients.insert(client, u64::MAX);
         }
-        save_stats(&path, &Metrics::default(), &top).unwrap();
+        save_stats(&path, Totals::default(), &top).unwrap();
         let size = std::fs::metadata(&path).unwrap().len();
         let mut loaded = TopCounters::default();
-        load_stats(&path, &Metrics::default(), &mut loaded, None).unwrap();
+        load_stats(&path, None, &Metrics::default(), &mut loaded, None).unwrap();
         assert!(size <= MAX_STATS_LINE as u64, "{size} > {MAX_STATS_LINE}");
         assert_eq!(loaded.domains.len(), cap);
         assert_eq!(loaded.blocked.len(), cap);
@@ -891,16 +939,16 @@ mod tests {
             total: expected,
             ..Totals::default()
         });
-        save_stats(&path, &metrics, &TopCounters::default()).unwrap();
+        save_stats(&path, metrics.snapshot(), &TopCounters::default()).unwrap();
 
         let restored = Metrics::default();
-        load_stats(&path, &restored, &mut TopCounters::default(), None).unwrap();
+        load_stats(&path, None, &restored, &mut TopCounters::default(), None).unwrap();
         assert_eq!(restored.snapshot().total, expected);
     }
 
     #[test]
     fn the_stats_line_skips_unknown_names_and_rejects_malformed_known_ones() {
-        let current = stats_json(&Metrics::default(), &TopCounters::default());
+        let current = stats_json(Totals::default(), &TopCounters::default());
         let parse = |text: &str| parse_stats(&json::parse(text).unwrap());
         for read in [
             current.clone(),
@@ -946,7 +994,7 @@ mod tests {
         let mut top = TopCounters::default();
         top.domains
             .insert(Name::from_str("kept.example.").expect("테스트용 이름"), 2);
-        load_stats(&path, &metrics, &mut top, None).unwrap();
+        load_stats(&path, None, &metrics, &mut top, None).unwrap();
 
         assert_eq!(metrics.snapshot(), kept);
         assert_eq!(
