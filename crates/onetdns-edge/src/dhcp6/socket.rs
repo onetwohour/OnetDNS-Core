@@ -3,7 +3,7 @@
 use std::net::{Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
-use super::message::{Request, DHCP6_RECV_CAPACITY};
+use super::message::{leases_in, Request, DHCP6_RECV_CAPACITY};
 use super::pool::{save_unlocked, Lease6Pool};
 use super::reply::handle;
 use super::Dhcp6Config;
@@ -84,10 +84,13 @@ pub fn spawn_dhcp6(
                         }
                     }
                 }
-                save_unlocked(&pool);
+                let saved = save_unlocked(&pool);
                 pool.lock_recover()
                     .count_from_now(replies.iter().map(|(_, reply)| reply.as_slice()));
                 for (destination, reply) in replies.drain(..) {
+                    if !sendable(&reply, saved) {
+                        continue;
+                    }
                     if let Err(error) = sock.send_to(&reply, destination) {
                         onetdns_core::warn!(event = "dhcp6.send_failed", peer = %destination, %error, "Failed to send a DHCPv6 reply; the device will not get an address");
                     }
@@ -96,9 +99,36 @@ pub fn spawn_dhcp6(
         })
 }
 
+/// [`dhcp::socket::sendable`](crate::dhcp::socket::sendable) for a DHCPv6 reply.
+fn sendable(reply: &[u8], saved: bool) -> bool {
+    saved || leases_in(reply).is_none_or(|(_, mut leases)| leases.next().is_none())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dhcp6::message::{ADVERTISE, OPT_CLIENT_ID, REPLY};
+    use crate::dhcp6::testing::{ia_na_option, Message};
+
+    #[test]
+    fn a_reply_giving_a_lease_the_file_does_not_hold_stays_back() {
+        let message = |msg_type, lease: bool| {
+            let mut options = vec![(OPT_CLIENT_ID, b"client".to_vec())];
+            if lease {
+                options.push(ia_na_option([0; 4], "2001:db8::100".parse().unwrap()));
+            }
+            Message {
+                msg_type,
+                txid: [1, 2, 3],
+                options,
+            }
+            .encode()
+        };
+        assert!(!sendable(&message(REPLY, true), false));
+        assert!(sendable(&message(REPLY, true), true));
+        assert!(sendable(&message(REPLY, false), false));
+        assert!(sendable(&message(ADVERTISE, true), false));
+    }
 
     #[test]
     /// All_DHCP_Relay_Agents_and_Servers on the chosen link.

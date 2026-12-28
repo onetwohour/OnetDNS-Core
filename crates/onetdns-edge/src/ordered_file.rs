@@ -88,6 +88,15 @@ impl OrderedFile {
         self.staged(&mut pending)
     }
 
+    /// Stages nothing: the write is Ok once what was staged is on disk, whichever thread wrote it.
+    pub(crate) fn flush(self: &Arc<Self>) -> StagedWrite {
+        let seq = self.pending.lock_recover().seq;
+        StagedWrite {
+            file: self.clone(),
+            seq,
+        }
+    }
+
     fn staged(self: &Arc<Self>, pending: &mut Pending) -> StagedWrite {
         pending.seq += 1;
         StagedWrite {

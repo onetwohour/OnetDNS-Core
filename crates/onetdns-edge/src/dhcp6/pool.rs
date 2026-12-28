@@ -94,6 +94,7 @@ pub struct Lease6Pool {
     start: Ipv6Addr,
     end: Ipv6Addr,
     lease_secs: u32,
+    server_duid: Vec<u8>,
     /// By the key of the IA. At most `cap` with `declined`: any client can add to them.
     bindings: HashMap<Box<[u8]>, Binding>,
     /// Live leases the last reconfigure removed. The next one looks at them again, so going back
@@ -115,20 +116,18 @@ pub struct Lease6Pool {
 
 impl Lease6Pool {
     pub fn new(cfg: &Dhcp6Config) -> Self {
+        let (bindings, log) = cfg.lease_file.clone().map(load_leases6).unzip();
         let mut pool = Self {
             start: cfg.range_start,
             end: cfg.range_end,
             lease_secs: cfg.lease_secs,
-            bindings: cfg
-                .lease_file
-                .as_deref()
-                .map(load_leases6)
-                .unwrap_or_default(),
+            server_duid: cfg.server_duid.clone(),
+            bindings: bindings.unwrap_or_default(),
             set_aside: Vec::new(),
             declined: HashMap::new(),
             free: FreeAddresses::new(cfg.range_start.into(), cfg.range_end.into()),
             next_expiry: u64::MAX,
-            log: cfg.lease_file.clone().map(LeaseLog::new),
+            log,
             exhausted: false,
             cap: state_cap(),
         };
@@ -151,14 +150,20 @@ impl Lease6Pool {
                     .map(LeaseLog::path)
                     .unwrap_or(Path::new(""));
                 return Err(format!(
-                    "Could not read the DHCPv6 leases another process saved in {}; the lease file can move once they are read",
+                    "Could not read the saved DHCPv6 leases in {}; the lease file can move once they are read",
                     path.display()
                 ));
             }
             self.log = cfg.lease_file.clone().map(LeaseLog::new);
         }
+        self.server_duid.clone_from(&cfg.server_duid);
         self.fit(cfg);
         Ok(())
+    }
+
+    /// The server identifier the leases were given under, which their clients name to renew them.
+    pub fn server_duid(&self) -> &[u8] {
+        &self.server_duid
     }
 
     /// Offers go, and leases outside the range of `cfg` are set aside, since their addresses reach
@@ -196,7 +201,7 @@ impl Lease6Pool {
             }
         };
         if log.take_back() {
-            onetdns_core::info!(event = "dhcp6.leases_reread", path = %path.display(), "Read the DHCPv6 leases another process saved; answering clients again");
+            onetdns_core::info!(event = "dhcp6.leases_reread", path = %path.display(), "Read the saved DHCPv6 leases; answering clients again");
         }
         match read {
             Some(bindings) => {
@@ -204,7 +209,7 @@ impl Lease6Pool {
                 self.fit_range();
             }
             None => {
-                onetdns_core::warn!(event = "dhcp6.leases_reread_unused", path = %path.display(), "The DHCPv6 lease file another process saved is gone; keeping the leases this process had");
+                onetdns_core::warn!(event = "dhcp6.leases_reread_unused", path = %path.display(), "The DHCPv6 lease file is gone; keeping the leases this process has");
             }
         }
         true
@@ -490,13 +495,15 @@ fn note_removal(log: &mut Option<LeaseLog>, key: &[u8]) {
     }
 }
 
-/// Writes pending lease changes without holding the pool lock during the write.
-pub fn save_unlocked(pool: &std::sync::Mutex<Lease6Pool>) {
+/// [`dhcp::save_unlocked`](crate::dhcp::save_unlocked) for the bindings.
+pub fn save_unlocked(pool: &std::sync::Mutex<Lease6Pool>) -> bool {
     use onetdns_core::MutexExt;
-    let save = pool.lock_recover().take_save();
-    if let Some(save) = save {
-        write_leases(&save);
-    }
+    let save = {
+        let mut pool = pool.lock_recover();
+        let save = pool.take_save();
+        save.or_else(|| pool.log.as_ref()?.flush())
+    };
+    save.is_none_or(|save| write_leases(&save))
 }
 
 #[cfg(test)]

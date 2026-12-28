@@ -2,12 +2,13 @@
 
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
+use std::path::PathBuf;
 
 use onetdns_core::{from_hex_array, push_hex, state_line, Clocks};
 
 use super::message::{valid_host_label, valid_hostname, ClientIdentity};
 use super::Lease;
-use crate::lease_log::{corrupted, read_complete};
+use crate::lease_log::{corrupted, read_complete, LeaseLog};
 use crate::ordered_file::{OrderedFile, StagedWrite};
 
 /// A file that does not start with its header is not read. A header changes only for a change a
@@ -18,10 +19,12 @@ const HOSTNAME: &str = "hostname";
 /// [`Lease::changed`](super::Lease); a lease saved without it orders by its expiry.
 const CHANGED: &str = "changed";
 
-pub(super) fn write_leases(save: &StagedWrite) {
-    if let Err(e) = save.write() {
+pub(super) fn write_leases(save: &StagedWrite) -> bool {
+    let result = save.write();
+    if let Err(e) = &result {
         onetdns_core::warn!(event = "dhcp4.lease_save_failed", path = ?save.path(), error = %e, "Could not save DHCP leases to file");
     }
+    result.is_ok()
 }
 
 pub(super) fn lease_file_text(clocks: Clocks, leases: &HashMap<ClientIdentity, Lease>) -> String {
@@ -228,14 +231,16 @@ fn parse_reservations(
     Ok(out)
 }
 
-/// [`read_leases`], empty when it reads nothing.
-pub(super) fn load_leases(path: &std::path::Path) -> HashMap<ClientIdentity, Lease> {
-    read_leases(path)
-        .unwrap_or_else(|error| {
-            onetdns_core::warn!(event = "dhcp4.restore_failed", path = %path.display(), %error, "Could not read saved DHCP leases; not using them");
-            None
-        })
-        .unwrap_or_default()
+/// [`read_leases`] and the log that writes them. A file it cannot read is left as it is until it
+/// can be read, and no client is answered meanwhile: the leases in it may be in use.
+pub(super) fn load_leases(path: PathBuf) -> (HashMap<ClientIdentity, Lease>, LeaseLog) {
+    match read_leases(&path) {
+        Ok(leases) => (leases.unwrap_or_default(), LeaseLog::new(path)),
+        Err(error) => {
+            onetdns_core::warn!(event = "dhcp4.restore_failed", path = %path.display(), %error, "Could not read saved DHCP leases; answering no client until the file can be read");
+            (HashMap::new(), LeaseLog::unread_file(path))
+        }
+    }
 }
 
 /// Replays the file: each line says what one client holds now, a lease or, with the identity

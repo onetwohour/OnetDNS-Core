@@ -108,3 +108,29 @@ fn an_offer_outlasts_a_lease_that_ends_sooner() {
         "OFFER 보다 오래 가는 임대에 OFFER 항목을 따로 만들었습니다"
     );
 }
+
+#[test]
+/// The client found its static address in use, so it would only find it in use again.
+fn a_declined_static_address_goes_to_no_one() {
+    let c = cfg();
+    for reserved in [
+        Ipv4Addr::new(192, 168, 1, 101),
+        Ipv4Addr::new(192, 168, 1, 20),
+    ] {
+        let mut pool = LeasePool::new(&c);
+        let (identity, ip) = (identity_for(1), u32::from(reserved));
+        pool.add_reservation(identity.clone(), ip, None)
+            .unwrap()
+            .write()
+            .unwrap();
+        assert_eq!(pool.allocate(&identity), Some(ip));
+        assert!(pool.commit(&identity, mac_for(1), ip, None));
+        pool.decline(&identity, ip);
+        assert_eq!(
+            pool.allocate(&identity),
+            None,
+            "{reserved}: DECLINE 한 정적 주소를 다시 내줍니다"
+        );
+        assert!(!pool.grantable(&identity, ip));
+    }
+}

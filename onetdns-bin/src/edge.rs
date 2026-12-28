@@ -181,15 +181,20 @@ fn build_ra_config(cfg: &Config) -> Result<ra::RaConfig, String> {
     })
 }
 
-/// May create the server identifier file; checks use `dhcp6_addresses` instead.
-fn build_dhcp6_config(cfg: &Config) -> Result<dhcp6::Dhcp6Config, String> {
+/// May create the server identifier file; checks use `dhcp6_addresses` instead. A running pool
+/// keeps its identifier.
+fn build_dhcp6_config(
+    cfg: &Config,
+    pool: Option<&Mutex<dhcp6::Lease6Pool>>,
+) -> Result<dhcp6::Dhcp6Config, String> {
     let (range_start, range_end, dns) = dhcp6_addresses(cfg)?;
     let dnr = dnr_instances(cfg, &dns)?
         .iter()
         .filter_map(Instance::dhcp6)
         .collect();
+    let kept = pool.map(|pool| pool.lock_recover().server_duid().to_vec());
     Ok(dhcp6::Dhcp6Config {
-        server_duid: load_or_create_server_duid6(cfg.dhcp6_lease_file.as_deref())?,
+        server_duid: load_or_create_server_duid6(cfg.dhcp6_lease_file.as_deref(), kept)?,
         range_start,
         range_end,
         dns,
@@ -238,6 +243,54 @@ fn dhcp6_addresses(
     Ok((range_start, range_end, dns))
 }
 
+/// Services sharing a state file would each replace what the others wrote.
+fn distinct_state_files(cfg: &Config) -> Result<(), String> {
+    let duid = cfg
+        .dhcp6_lease_file
+        .as_ref()
+        .map(|file| format!("{file}.duid"));
+    let files = [
+        (cfg.dhcp_enable, "dhcp_lease_file", &cfg.dhcp_lease_file),
+        (cfg.dhcp_enable, "dhcp_static_file", &cfg.dhcp_static_file),
+        (cfg.dhcp6_enable, "dhcp6_lease_file", &cfg.dhcp6_lease_file),
+        (
+            cfg.dhcp6_enable,
+            "the .duid file of dhcp6_lease_file",
+            &duid,
+        ),
+    ];
+    let mut seen: Vec<(&str, std::path::PathBuf)> = Vec::with_capacity(files.len());
+    for (_, key, path) in files.into_iter().filter(|(enabled, ..)| *enabled) {
+        let Some(path) = path.as_deref().map(resolved_path) else {
+            continue;
+        };
+        if let Some((other, _)) = seen.iter().find(|(_, earlier)| *earlier == path) {
+            return Err(format!(
+                "{other} and {key} name the same file: {}",
+                path.display()
+            ));
+        }
+        seen.push((key, path));
+    }
+    Ok(())
+}
+
+/// The file `path` names, so that two names for one file compare equal: resolved whole when it
+/// exists, else its directory.
+fn resolved_path(path: &str) -> std::path::PathBuf {
+    let path = std::path::Path::new(path);
+    std::fs::canonicalize(path).unwrap_or_else(|_| {
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or(std::path::Path::new("."));
+        match (std::fs::canonicalize(parent), path.file_name()) {
+            (Ok(parent), Some(name)) => parent.join(name),
+            _ => path.to_path_buf(),
+        }
+    })
+}
+
 /// Checks that enabled edge services can start, without creating files. For state files only the
 /// directory is checked; without it DHCPv4 loses leases and DHCPv6 does not start.
 pub(crate) fn edge_service_preflight(cfg: &Config) -> Result<(), String> {
@@ -265,6 +318,7 @@ pub(crate) fn edge_service_preflight(cfg: &Config) -> Result<(), String> {
         dhcp6_addresses(cfg)?;
         parent_exists(&cfg.dhcp6_lease_file, "dhcp6_lease_file")?;
     }
+    distinct_state_files(cfg)?;
     if cfg.ra_enable {
         build_ra_config(cfg)?;
     }
@@ -314,28 +368,31 @@ pub(crate) fn edge_service_preflight(cfg: &Config) -> Result<(), String> {
 /// The hex this server writes for the longest DUID, and a line ending an editor may add.
 const DUID_FILE_MAX: u64 = 2 * dhcp6::MAX_DUID_LEN as u64 + 2;
 
-/// Clients recognize this server by its identifier, so the same one must survive restarts.
-fn load_or_create_server_duid6(lease_file: Option<&str>) -> Result<Vec<u8>, String> {
+/// Clients recognize this server by its identifier, so the same one must survive restarts. A
+/// running server keeps the one its leases were given under, `kept`, which moves with the lease
+/// file.
+fn load_or_create_server_duid6(
+    lease_file: Option<&str>,
+    kept: Option<Vec<u8>>,
+) -> Result<Vec<u8>, String> {
     let generate = || {
         let mut seed = [0u8; 6];
         onetdns_tls::sys::fill_random(&mut seed);
         dhcp6::make_server_duid(&seed)
     };
     let Some(lease_file) = lease_file else {
-        return Ok(generate());
+        return Ok(kept.unwrap_or_else(generate));
     };
     use std::io::ErrorKind;
 
     let path = std::path::PathBuf::from(format!("{lease_file}.duid"));
-    let corrupted = || onetdns_core::warn!(event = "dhcp6.duid_regenerated", path = %path.display(), "DHCPv6 DUID file was corrupted; created a new identifier");
-    match read_text_limited(&path, DUID_FILE_MAX) {
-        Ok(text) => {
-            if let Some(duid) = from_hex(text.trim()).filter(|duid| dhcp6::valid_duid(duid)) {
-                return Ok(duid);
-            }
-            corrupted();
-        }
-        Err(error) if error.kind() == ErrorKind::NotFound => {}
+    let corrupted = match read_text_limited(&path, DUID_FILE_MAX) {
+        Ok(text) => match from_hex(text.trim()).filter(|duid| dhcp6::valid_duid(duid)) {
+            Some(saved) if kept.as_ref().is_none_or(|kept| *kept == saved) => return Ok(saved),
+            Some(_) => false,
+            None => true,
+        },
+        Err(error) if error.kind() == ErrorKind::NotFound => false,
         // Too large or not text: corrupted like bad hex.
         Err(error)
             if matches!(
@@ -343,7 +400,7 @@ fn load_or_create_server_duid6(lease_file: Option<&str>) -> Result<Vec<u8>, Stri
                 ErrorKind::FileTooLarge | ErrorKind::InvalidData
             ) =>
         {
-            corrupted();
+            true
         }
         Err(error) => {
             return Err(format!(
@@ -351,8 +408,13 @@ fn load_or_create_server_duid6(lease_file: Option<&str>) -> Result<Vec<u8>, Stri
                 path.display()
             ));
         }
-    }
-    let duid = generate();
+    };
+    let duid = kept.unwrap_or_else(|| {
+        if corrupted {
+            onetdns_core::warn!(event = "dhcp6.duid_regenerated", path = %path.display(), "DHCPv6 DUID file was corrupted; created a new identifier");
+        }
+        generate()
+    });
     atomic_write(&path, onetdns_core::to_hex(&duid).as_bytes()).map_err(|error| {
         format!(
             "Could not save the DHCPv6 DUID to a file ({}): {error}. DHCPv6 is not started because the server identifier could not be kept across restarts",
@@ -779,8 +841,8 @@ fn start_edge_service(
                 .map_err(|error| format!("Could not start IPv6 router advertisements: {error}"));
         }
         "dhcp6" => {
-            let dc = build_dhcp6_config(cfg)?;
             let existing = dhcp6_slot.lock_recover().clone();
+            let dc = build_dhcp6_config(cfg, existing.as_deref())?;
             let pool = match existing {
                 Some(pool) => {
                     pool.lock_recover().reconfigure(&dc)?;
@@ -856,12 +918,12 @@ mod tests {
 
         std::fs::write(&duid_path, "123456").unwrap();
         assert_eq!(
-            load_or_create_server_duid6(lease_path.to_str()).unwrap(),
+            load_or_create_server_duid6(lease_path.to_str(), None).unwrap(),
             vec![0x12, 0x34, 0x56]
         );
 
         std::fs::write(&duid_path, "00".repeat(131)).unwrap();
-        let regenerated = load_or_create_server_duid6(lease_path.to_str()).unwrap();
+        let regenerated = load_or_create_server_duid6(lease_path.to_str(), None).unwrap();
         assert!((3..=130).contains(&regenerated.len()));
         assert_ne!(regenerated.len(), 131);
     }
@@ -876,12 +938,12 @@ mod tests {
 
         std::fs::write(&duid_path, format!("{longest}\r\n")).unwrap();
         assert_eq!(
-            load_or_create_server_duid6(lease_path.to_str()).unwrap(),
+            load_or_create_server_duid6(lease_path.to_str(), None).unwrap(),
             vec![0xab; dhcp6::MAX_DUID_LEN]
         );
         for corrupted in [format!("{longest}\r\n ").into_bytes(), vec![0xff; 4]] {
             std::fs::write(&duid_path, corrupted).unwrap();
-            let replaced = load_or_create_server_duid6(lease_path.to_str()).unwrap();
+            let replaced = load_or_create_server_duid6(lease_path.to_str(), None).unwrap();
             assert!(dhcp6::valid_duid(&replaced));
             assert_ne!(replaced, vec![0xab; dhcp6::MAX_DUID_LEN]);
         }
@@ -1218,6 +1280,87 @@ mod tests {
         assert_eq!(
             keys(&format!("{tls}listen_doh = [\"0.0.0.0:443\"]\n")),
             keys(&format!("{tls}listen_doh = [\"192.168.1.1:443\"]\n"))
+        );
+    }
+
+    #[test]
+    /// Clients renew with the identifier their leases came under, and a server with another one
+    /// refuses them until they rebind.
+    fn a_running_dhcp6_server_keeps_its_identifier_where_the_lease_file_goes() {
+        let dir = ScratchDir::new();
+        let moved = dir.join("moved");
+        let mut cfg = Config {
+            dhcp6_enable: true,
+            dhcp6_range_start: Some("2001:db8::100".to_string()),
+            dhcp6_range_end: Some("2001:db8::1ff".to_string()),
+            ..Config::default()
+        };
+        let before = build_dhcp6_config(&cfg, None).unwrap();
+        let pool = Mutex::new(dhcp6::Lease6Pool::new(&before));
+        let kept = before.server_duid;
+        assert_eq!(
+            build_dhcp6_config(&cfg, Some(&pool)).unwrap().server_duid,
+            kept,
+            "리스너를 다시 띄우며 식별자를 바꿉니다"
+        );
+
+        let file = format!("{}.duid", moved.display());
+        let other = dhcp6::make_server_duid(&[9; 6]);
+        std::fs::write(&file, onetdns_core::to_hex(&other)).unwrap();
+        cfg.dhcp6_lease_file = Some(moved.display().to_string());
+        assert_eq!(
+            build_dhcp6_config(&cfg, Some(&pool)).unwrap().server_duid,
+            kept,
+            "임대 파일을 옮기며 식별자를 바꿉니다"
+        );
+        assert_eq!(
+            load_or_create_server_duid6(moved.to_str(), None).unwrap(),
+            kept,
+            "다음 기동이 옮긴 식별자를 읽지 못합니다"
+        );
+    }
+
+    #[test]
+    fn services_do_not_share_a_state_file() {
+        let dir = ScratchDir::new();
+        let name = |file: &str| Some(dir.join(file).display().to_string());
+        let mut cfg = Config {
+            dhcp_enable: true,
+            dhcp6_enable: true,
+            dhcp_lease_file: name("leases"),
+            dhcp6_lease_file: name("leases6"),
+            dhcp_static_file: name("static"),
+            ..Config::default()
+        };
+        assert_eq!(distinct_state_files(&cfg), Ok(()));
+        std::fs::create_dir(dir.join("sub")).unwrap();
+        cfg.dhcp6_lease_file = Some(format!("{}/sub/../leases", dir.display()));
+        let error = distinct_state_files(&cfg).unwrap_err();
+        assert!(
+            error.starts_with("dhcp_lease_file and dhcp6_lease_file"),
+            "{error}"
+        );
+        cfg.dhcp6_lease_file = name("leases6");
+        cfg.dhcp_static_file = name("leases6.duid");
+        let error = distinct_state_files(&cfg).unwrap_err();
+        assert!(
+            error.starts_with("dhcp_static_file and the .duid file"),
+            "{error}"
+        );
+        cfg.dhcp6_enable = false;
+        assert_eq!(
+            distinct_state_files(&cfg),
+            Ok(()),
+            "꺼진 서비스의 파일과 겹친다고 거부합니다"
+        );
+
+        let mut cfg = Config::from_toml_str(DHCP4).unwrap();
+        cfg.dhcp_lease_file = name("leases");
+        cfg.dhcp_static_file = name("leases");
+        let error = edge_service_preflight(&cfg).unwrap_err();
+        assert!(
+            error.starts_with("dhcp_lease_file and dhcp_static_file"),
+            "{error}"
         );
     }
 }

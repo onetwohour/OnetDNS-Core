@@ -118,11 +118,15 @@ fn persisted_duplicate_ip_rejects_the_whole_lease_file() {
     let expiry = unix_now() + 3_600;
     let first = format!("{LEASE_HEADER}mac:aabbccddee01 aabbccddee01 192.168.1.100 {expiry}\n");
     std::fs::write(&path, &first).unwrap();
-    assert_eq!(load_leases(&path).len(), 1, "첫 줄은 유효한 임대여야 한다");
+    assert_eq!(
+        load_leases(path.clone()).0.len(),
+        1,
+        "첫 줄은 유효한 임대여야 한다"
+    );
 
     let duplicate = format!("{first}mac:aabbccddee02 aabbccddee02 192.168.1.100 {expiry}\n");
     std::fs::write(&path, duplicate).unwrap();
-    assert!(load_leases(&path).is_empty());
+    assert!(load_leases(path.clone()).0.is_empty());
 }
 
 #[test]
@@ -149,7 +153,8 @@ fn the_lease_file_replays_its_lines_in_order() {
     let mut file = format!("{LEASE_HEADER}{text}").into_bytes();
     file.extend_from_slice(&cut.as_bytes()[..cut.len() - 1]);
     std::fs::write(&path, file).unwrap();
-    let mut held: Vec<(u8, u8)> = load_leases(&path)
+    let mut held: Vec<(u8, u8)> = load_leases(path.clone())
+        .0
         .into_iter()
         .map(|(identity, lease)| {
             let client = identity.hardware().unwrap()[5];
@@ -193,7 +198,7 @@ fn lease_times_are_wall_clock_on_disk_and_uptime_in_memory() {
         format!("{LEASE_HEADER}mac:aabbccddee01 aabbccddee01 192.168.1.100 {wall}\n"),
     )
     .unwrap();
-    let loaded = load_leases(&path);
+    let loaded = load_leases(path.clone()).0;
     let held = loaded[&ClientIdentity::Hardware([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01])].expiry;
     assert!(
         near(held, uptime().as_secs() + 600),
@@ -210,7 +215,7 @@ fn lease_and_static_lines_skip_options_they_do_not_know() {
     let leases = |options: &str| {
         let line = format!("mac:aabbccddee01 aabbccddee01 192.168.1.100 {expiry}{options}");
         std::fs::write(&path, format!("{LEASE_HEADER}{line}\n")).unwrap();
-        let leases = load_leases(&path);
+        let leases = load_leases(path.clone()).0;
         leases
             .into_values()
             .map(|lease| lease.hostname)
@@ -348,7 +353,8 @@ fn a_static_assignment_takes_a_name_of_one_label() {
         unix_now() + 3_600
     );
     std::fs::write(&path, format!("{LEASE_HEADER}{line}\n")).unwrap();
-    let names: Vec<_> = load_leases(&path)
+    let names: Vec<_> = load_leases(path.clone())
+        .0
         .into_values()
         .map(|lease| lease.hostname)
         .collect();

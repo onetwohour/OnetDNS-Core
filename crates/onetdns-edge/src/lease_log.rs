@@ -48,8 +48,23 @@ impl LeaseLog {
         }
     }
 
+    /// For a file that could not be read at start: like a lent one, it is read before anything
+    /// is written, as the leases in it may be in use.
+    pub(crate) fn unread_file(path: PathBuf) -> Self {
+        Self {
+            turn: Turn::Unread,
+            ..Self::new(path)
+        }
+    }
+
     pub(crate) fn path(&self) -> &Path {
         self.file.path()
+    }
+
+    /// A write that is Ok once the file holds what was staged: another thread may still be
+    /// writing it, or have failed to. `None` while the file is lent.
+    pub(crate) fn flush(&self) -> Option<StagedWrite> {
+        (!self.lent()).then(|| self.file.flush())
     }
 
     /// Leaves the file to another process: nothing is staged until [`LeaseLog::take_back`].

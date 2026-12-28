@@ -61,13 +61,16 @@ fn dynamic_cap() -> usize {
     Holder::DhcpLeases.bytes() / 2 / ENTRY_BYTES
 }
 
-/// Writes pending lease changes without holding the pool lock during the write.
-pub fn save_unlocked(pool: &std::sync::Mutex<LeasePool>) {
+/// Writes pending lease changes without holding the pool lock during the write. Whether the file
+/// holds every lease decided so far, as it does when there is none.
+pub fn save_unlocked(pool: &std::sync::Mutex<LeasePool>) -> bool {
     use onetdns_core::MutexExt;
-    let save = pool.lock_recover().take_save();
-    if let Some(save) = save {
-        write_leases(&save);
-    }
+    let save = {
+        let mut pool = pool.lock_recover();
+        let save = pool.take_save();
+        save.or_else(|| pool.leases.log.as_ref()?.flush())
+    };
+    save.is_none_or(|save| write_leases(&save))
 }
 
 /// The lease table. Changes go through these methods so the name index, the holders and the lease
@@ -277,11 +280,7 @@ impl LeasePool {
     /// Rechecks what it reads against the current config: an address from an old range reaches
     /// nothing.
     pub fn new(cfg: &DhcpConfig) -> Self {
-        let leases = cfg
-            .lease_file
-            .as_deref()
-            .map(load_leases)
-            .unwrap_or_default();
+        let (leases, log) = cfg.lease_file.clone().map(load_leases).unzip();
         let mut static_persist = cfg.static_file.clone();
         let reservations = match cfg.static_file.as_deref().map(read_reservations) {
             Some(Ok(reservations)) => reservations,
@@ -297,11 +296,7 @@ impl LeasePool {
             start: u32::from(cfg.range_start),
             end: u32::from(cfg.range_end),
             lease_secs: cfg.lease_secs,
-            leases: Leases::new(
-                leases,
-                range_len(cfg).min(cap),
-                cfg.lease_file.clone().map(LeaseLog::new),
-            ),
+            leases: Leases::new(leases.unwrap_or_default(), range_len(cfg).min(cap), log),
             set_aside: Vec::new(),
             offers: HashMap::new(),
             declined: HashMap::new(),
@@ -338,7 +333,7 @@ impl LeasePool {
         if lease_file_moves && !self.take_lease_file() {
             let path = self.leases.log.as_ref().map(LeaseLog::path);
             return Err(format!(
-                "Could not read the DHCP leases another process saved in {}; the lease file can move once they are read",
+                "Could not read the saved DHCP leases in {}; the lease file can move once they are read",
                 path.unwrap_or(std::path::Path::new("")).display()
             ));
         }
@@ -421,12 +416,12 @@ impl LeasePool {
             }
         };
         if log.take_back() {
-            onetdns_core::info!(event = "dhcp4.leases_reread", path = %path.display(), "Read the DHCP leases another process saved; answering clients again");
+            onetdns_core::info!(event = "dhcp4.leases_reread", path = %path.display(), "Read the saved DHCP leases; answering clients again");
         }
         match read {
             Some(leases) => self.leases.take(leases),
             None => {
-                onetdns_core::warn!(event = "dhcp4.leases_reread_unused", path = %path.display(), "The DHCP lease file another process saved is gone; keeping the leases this process had");
+                onetdns_core::warn!(event = "dhcp4.leases_reread_unused", path = %path.display(), "The DHCP lease file is gone; keeping the leases this process has");
             }
         }
         self.offers.clear();
@@ -853,13 +848,12 @@ impl LeasePool {
         if let Some((removed_ip, _, _)) = self.offers.remove(identity) {
             self.address_use.vacate(removed_ip);
         }
-        if self.in_dynamic_range(ip) {
-            let expiry = lease_expiry(now, self.lease_secs);
-            if self.declined.insert(ip, expiry).is_none() {
-                self.address_use.occupy(ip);
-            }
-            self.next_expiry = self.next_expiry.min(expiry);
+        // A static address the client found taken is held back too: it would get it again.
+        let expiry = lease_expiry(now, self.lease_secs);
+        if self.declined.insert(ip, expiry).is_none() {
+            self.address_use.occupy(ip);
         }
+        self.next_expiry = self.next_expiry.min(expiry);
         self.fit_records();
     }
 

@@ -196,8 +196,7 @@ pub(crate) fn apply_lease_sync(
     // Leases taken in now would give way to the lent file once it is read.
     if !locked.take_lease_file() {
         return Err(ChangeError::Refused(
-            "The DHCP lease file another process saved cannot be read yet; send the leases again later"
-                .to_string(),
+            "The DHCP lease file cannot be read yet; send the leases again later".to_string(),
         ));
     }
     let taken = locked.merge(batch)?;

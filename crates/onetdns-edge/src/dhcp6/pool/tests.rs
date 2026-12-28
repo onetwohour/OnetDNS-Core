@@ -612,3 +612,47 @@ fn a_released_or_expired_lease_is_logged_gone_before_its_address_moves() {
         "끝난 임대의 주소를 받은 임대가 파일 전체를 버리게 하면 안 됩니다"
     );
 }
+
+#[test]
+/// As for DHCPv4: the leases in a file the pool could not read may be in use.
+fn a_dhcp6_lease_file_it_cannot_read_at_start_holds_the_pool_until_it_can() {
+    let dir = ScratchDir::new();
+    let mut c = cfg();
+    let path = dir.join("leases6");
+    c.lease_file = Some(path.clone());
+    let mut saved = Lease6Pool::new(&c);
+    let leased = ia(b"saved", [0; 4]);
+    let ip = saved.offer(&leased).unwrap();
+    assert_eq!(saved.lease(&leased, |_| true), Some(ip));
+    saved.take_save().unwrap().write().unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    let corrupted = format!("{text}not a lease\n");
+    std::fs::write(&path, &corrupted).unwrap();
+
+    let mut pool = Lease6Pool::new(&c);
+    assert!(
+        !pool.take_lease_file(),
+        "읽지 못한 임대 파일을 두고 응답합니다"
+    );
+    assert!(pool.take_save().is_none(), "읽지 못한 임대 파일에 씁니다");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), corrupted);
+
+    std::fs::write(&path, &text).unwrap();
+    assert!(pool.take_lease_file());
+    assert_eq!(
+        pool.snapshot().len(),
+        1,
+        "다시 읽은 파일의 임대를 받지 않았습니다"
+    );
+}
+
+#[test]
+/// Clients name the identifier their leases came under to renew them.
+fn a_pool_keeps_the_identifier_its_leases_came_under() {
+    let mut c = cfg();
+    let mut pool = Lease6Pool::new(&c);
+    assert_eq!(pool.server_duid(), c.server_duid);
+    c.server_duid = vec![0, 3, 0, 1, 9, 9, 9, 9, 9, 9];
+    pool.reconfigure(&c).unwrap();
+    assert_eq!(pool.server_duid(), c.server_duid);
+}

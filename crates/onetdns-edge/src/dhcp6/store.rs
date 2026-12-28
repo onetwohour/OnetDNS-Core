@@ -2,21 +2,24 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::Ipv6Addr;
+use std::path::PathBuf;
 
 use onetdns_core::{from_hex, from_hex_array, push_hex, state_line, Clocks};
 
 use super::pool::{split_key, Binding, Ia};
-use crate::lease_log::{corrupted, read_complete};
+use crate::lease_log::{corrupted, read_complete, LeaseLog};
 use crate::ordered_file::StagedWrite;
 
 /// A file with another first line is not read. It changes only for a change a reader must not
 /// skip; options come and go under the same header.
 const LEASE_HEADER: &str = "ONETDNS-DHCP6-LEASES-V2\n";
 
-pub(super) fn write_leases(save: &StagedWrite) {
-    if let Err(e) = save.write() {
+pub(super) fn write_leases(save: &StagedWrite) -> bool {
+    let result = save.write();
+    if let Err(e) = &result {
         onetdns_core::warn!(event = "dhcp6.lease_save_failed", path = ?save.path(), error = %e, "Could not save DHCPv6 leases to file");
     }
+    result.is_ok()
 }
 
 /// Of the live leases among `bindings`, which are by the key of their IA.
@@ -51,14 +54,17 @@ fn push_key(text: &mut String, key: &[u8]) {
     push_hex(text, &iaid);
 }
 
-/// [`read_leases6`], empty when it reads nothing.
-pub(super) fn load_leases6(path: &std::path::Path) -> HashMap<Box<[u8]>, Binding> {
-    read_leases6(path)
-        .unwrap_or_else(|error| {
-            onetdns_core::warn!(event = "dhcp6.restore_failed", path = %path.display(), %error, "Could not read saved DHCPv6 leases; not using them");
-            None
-        })
-        .unwrap_or_default()
+/// [`read_leases6`] and the log that writes them; like
+/// [`dhcp::store::load_leases`](crate::dhcp::store::load_leases), it answers no client until the
+/// file can be read.
+pub(super) fn load_leases6(path: PathBuf) -> (HashMap<Box<[u8]>, Binding>, LeaseLog) {
+    match read_leases6(&path) {
+        Ok(bindings) => (bindings.unwrap_or_default(), LeaseLog::new(path)),
+        Err(error) => {
+            onetdns_core::warn!(event = "dhcp6.restore_failed", path = %path.display(), %error, "Could not read saved DHCPv6 leases; answering no client until the file can be read");
+            (HashMap::new(), LeaseLog::unread_file(path))
+        }
+    }
 }
 
 /// Replays the file: each line says what one IA holds now, a lease or, with its key alone, nothing.

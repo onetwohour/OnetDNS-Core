@@ -96,9 +96,6 @@ pub fn spawn_dhcp(
                 }
             }
             let reply = handle(&req, &mut pool.lock_recover(), &cfg)?;
-            if reply.msg_type() == Some(ACK) {
-                onetdns_core::debug!(event = "dhcp4.lease_issued", ip = %reply.yiaddr, active = pool.lock_recover().active(), "Issued a DHCP lease");
-            }
             Some((req, reply))
         };
         let mut replies = Vec::new();
@@ -129,12 +126,28 @@ pub fn spawn_dhcp(
                 }
             }
             // Also writes changes made elsewhere, such as HA sync, if their caller has not.
-            save_unlocked(&pool);
+            let saved = save_unlocked(&pool);
             for (req, reply) in replies.drain(..) {
+                if !sendable(&reply, saved) {
+                    continue;
+                }
                 send_reply(&sock, &cfg, port, &req, &reply);
+                if gives_lease(&reply) {
+                    onetdns_core::debug!(event = "dhcp4.lease_issued", ip = %reply.yiaddr, active = pool.lock_recover().active(), "Issued a DHCP lease");
+                }
             }
         }
     })
+}
+
+/// Whether `reply` goes out after a lease file write that `saved` tells of: a lease the file does
+/// not hold would go to another device after a restart. A client not answered asks again.
+fn sendable(reply: &DhcpMessage, saved: bool) -> bool {
+    saved || !gives_lease(reply)
+}
+
+fn gives_lease(reply: &DhcpMessage) -> bool {
+    reply.msg_type() == Some(ACK) && reply.yiaddr != Ipv4Addr::UNSPECIFIED
 }
 
 /// Replies wait for the lease file write; a larger batch delays the first reply only by handling,
@@ -182,6 +195,23 @@ mod tests {
     use crate::dhcp::message::OFFER;
     use crate::dhcp::reply::build_reply;
     use crate::dhcp::testing::{cfg, discover};
+
+    #[test]
+    fn a_lease_the_file_does_not_hold_stays_back() {
+        let c = cfg();
+        let req = discover([0x02, 2, 3, 4, 5, 6]);
+        let ip = Ipv4Addr::new(192, 168, 1, 100);
+        let ack = build_reply(&req, ACK, ip, &c);
+        assert!(!sendable(&ack, false), "저장하지 못한 임대를 알립니다");
+        assert!(sendable(&ack, true));
+        for other in [
+            build_reply(&req, OFFER, ip, &c),
+            build_reply(&req, NAK, Ipv4Addr::UNSPECIFIED, &c),
+            build_reply(&req, ACK, Ipv4Addr::UNSPECIFIED, &c),
+        ] {
+            assert!(sendable(&other, false), "{:?}", other.msg_type());
+        }
+    }
 
     #[test]
     fn reply_ip_destination_follows_the_rfc_matrix() {

@@ -10,14 +10,18 @@ fn persisted_duplicate_ip_rejects_the_whole_dhcp6_file() {
     let expiry = unix_now() + 3_600;
     let first = format!("{LEASE_HEADER}010101 00000001 2001:db8::100 {expiry}\n");
     std::fs::write(&path, &first).unwrap();
-    assert_eq!(load_leases6(&path).len(), 1, "첫 줄은 유효한 임대여야 한다");
+    assert_eq!(
+        load_leases6(path.clone()).0.len(),
+        1,
+        "첫 줄은 유효한 임대여야 한다"
+    );
 
     std::fs::write(
         &path,
         format!("{first}020202 00000002 2001:db8::100 {expiry}\n"),
     )
     .unwrap();
-    assert!(load_leases6(&path).is_empty());
+    assert!(load_leases6(path.clone()).0.is_empty());
 }
 
 #[test]
@@ -41,7 +45,8 @@ fn the_lease_file_replays_its_lines_in_order() {
     ]
     .concat();
     std::fs::write(&path, format!("{LEASE_HEADER}{text}")).unwrap();
-    let mut held: Vec<(u8, u16)> = load_leases6(&path)
+    let mut held: Vec<(u8, u16)> = load_leases6(path.clone())
+        .0
         .into_iter()
         .map(|(key, binding)| (key[0], Ipv6Addr::from(binding.ip).segments()[7]))
         .collect();
@@ -58,7 +63,7 @@ fn lease_lines_skip_options_they_do_not_know() {
     let leases = |options: &str| {
         let line = format!("010101 00000001 2001:db8::100 {expiry}{options}");
         std::fs::write(&path, format!("{LEASE_HEADER}{line}\n")).unwrap();
-        load_leases6(&path).len()
+        load_leases6(path.clone()).0.len()
     };
     assert_eq!(leases(" later=1 prefix=56"), 1);
     assert_eq!(leases(" later"), 0);

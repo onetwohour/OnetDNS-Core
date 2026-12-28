@@ -115,6 +115,8 @@ fn the_lease_file_cannot_move_before_the_lent_one_is_read() {
         "옮기지 못한 임대 파일을 다 읽은 것으로 칩니다"
     );
 
+    // The other process writes a new file.
+    std::fs::remove_file(&path).unwrap();
     let mut after = LeasePool::new(&c);
     let (identity, ip) = (identity_for(1), u32::from(c.range_start));
     assert!(after.commit(&identity, mac_for(1), ip, None));
@@ -163,4 +165,59 @@ fn a_lease_file_it_cannot_read_holds_the_pool_until_it_can() {
         before.holds_lease(&moved, ip + 2),
         "다른 프로세스가 저장한 임대를 다시 읽지 않았습니다"
     );
+}
+
+#[test]
+/// The leases in a file the pool could not read may be in use: it writes nothing over them and
+/// answers no client until it reads them.
+fn a_lease_file_it_cannot_read_at_start_holds_the_pool_until_it_can() {
+    let dir = ScratchDir::new();
+    let c = with_lease_file(&dir);
+    let path = c.lease_file.clone().unwrap();
+    let mut saved = LeasePool::new(&c);
+    let (identity, ip) = (identity_for(1), u32::from(c.range_start));
+    assert!(saved.commit(&identity, mac_for(1), ip, None));
+    saved.save();
+    let corrupted = format!("{}not a lease\n", std::fs::read_to_string(&path).unwrap());
+    std::fs::write(&path, &corrupted).unwrap();
+
+    let mut pool = LeasePool::new(&c);
+    assert!(
+        !pool.take_lease_file(),
+        "읽지 못한 임대 파일을 두고 응답합니다"
+    );
+    assert!(pool.commit(&identity_for(2), mac_for(2), ip, None));
+    assert!(pool.take_save().is_none(), "읽지 못한 임대 파일에 씁니다");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), corrupted);
+
+    std::fs::write(&path, corrupted.trim_end_matches("not a lease\n")).unwrap();
+    assert!(pool.take_lease_file());
+    assert!(
+        pool.holds_lease(&identity, ip),
+        "다시 읽은 파일의 임대를 받지 않았습니다"
+    );
+}
+
+#[test]
+/// A write another thread took holds the leases decided before it: replies wait for its end.
+fn a_save_reports_the_write_another_thread_took() {
+    let dir = ScratchDir::new();
+    let c = with_lease_file(&dir);
+    let path = c.lease_file.clone().unwrap();
+    let pool = std::sync::Mutex::new(LeasePool::new(&c));
+    assert!(save_unlocked(&pool));
+    let ip = u32::from(c.range_start);
+    assert!(pool
+        .lock()
+        .unwrap()
+        .commit(&identity_for(1), mac_for(1), ip, None));
+    let taken = pool.lock().unwrap().take_save().unwrap();
+    std::fs::remove_file(&path).unwrap();
+    // Opening a directory as a file fails.
+    std::fs::create_dir(&path).unwrap();
+    assert!(
+        !save_unlocked(&pool),
+        "다른 스레드가 가져간 쓰기가 실패했는데 저장했다고 합니다"
+    );
+    assert!(taken.write().is_err());
 }
