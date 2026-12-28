@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::Ipv6Addr;
+use std::path::Path;
 
 use onetdns_core::memory::{map_entry_bytes, Holder};
 use onetdns_core::shrink_if_sparse;
@@ -126,11 +127,11 @@ impl Lease6Pool {
             declined: HashMap::new(),
             free: FreeAddresses::new(cfg.range_start.into(), cfg.range_end.into()),
             next_expiry: u64::MAX,
-            log: None,
+            log: cfg.lease_file.clone().map(LeaseLog::new),
             exhausted: false,
             cap: state_cap(),
         };
-        pool.reconfigure(cfg);
+        pool.fit(cfg);
         if let Some(save) = pool.take_save() {
             write_leases(&save);
         }
@@ -138,13 +139,31 @@ impl Lease6Pool {
     }
 
     /// Keeps the leases across a service restart; a fresh table would give addresses already out to
-    /// other devices. Offers go, and leases outside the new range are set aside, since their
-    /// addresses reach nowhere; leases set aside before, unless their client or address has moved
-    /// on, are judged again.
-    pub fn reconfigure(&mut self, cfg: &Dhcp6Config) {
+    /// other devices. Fails, changing nothing, when the lease file moves before the lent one is
+    /// read: the leases another process saved there would be lost.
+    pub fn reconfigure(&mut self, cfg: &Dhcp6Config) -> Result<(), String> {
         if self.log.as_ref().map(LeaseLog::path) != cfg.lease_file.as_deref() {
+            if !self.take_lease_file() {
+                let path = self
+                    .log
+                    .as_ref()
+                    .map(LeaseLog::path)
+                    .unwrap_or(Path::new(""));
+                return Err(format!(
+                    "Could not read the DHCPv6 leases another process saved in {}; the lease file can move once they are read",
+                    path.display()
+                ));
+            }
             self.log = cfg.lease_file.clone().map(LeaseLog::new);
         }
+        self.fit(cfg);
+        Ok(())
+    }
+
+    /// Offers go, and leases outside the range of `cfg` are set aside, since their addresses reach
+    /// nowhere; leases set aside before, unless their client or address has moved on, are judged
+    /// again.
+    fn fit(&mut self, cfg: &Dhcp6Config) {
         self.start = cfg.range_start;
         self.end = cfg.range_end;
         self.lease_secs = cfg.lease_secs;
@@ -184,7 +203,7 @@ impl Lease6Pool {
                 self.fit_range();
             }
             None => {
-                onetdns_core::warn!(event = "dhcp6.leases_reread_unused", path = %path.display(), "Could not take in the DHCPv6 leases another process saved; keeping the leases this process had");
+                onetdns_core::warn!(event = "dhcp6.leases_reread_unused", path = %path.display(), "The DHCPv6 lease file another process saved is gone; keeping the leases this process had");
             }
         }
         true

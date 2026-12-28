@@ -7,7 +7,7 @@ use onetdns_core::{from_hex_array, push_hex, state_line, Clocks};
 
 use super::message::{valid_hostname, ClientIdentity};
 use super::Lease;
-use crate::lease_log::read_complete;
+use crate::lease_log::{corrupted, read_complete};
 use crate::ordered_file::{OrderedFile, StagedWrite};
 
 /// A file that does not start with its header is not read. A header changes only for a change a
@@ -87,13 +87,24 @@ pub(super) fn reservation_file_text<'a>(
     text
 }
 
-/// Static assignment file contents staged under the pool lock, to write once it is released.
+/// Static assignment file contents staged under the pool lock.
 #[must_use = "a change to the static assignments is not saved until this is written"]
-pub struct ReservationSave(pub(super) Option<StagedWrite>);
+pub struct ReservationSave {
+    pub(super) write: Option<StagedWrite>,
+    /// What the change replaced, for [`LeasePool::write_or_undo`](super::LeasePool::write_or_undo).
+    pub(super) undo: Option<Assignments>,
+}
+
+/// One client's static assignments before a change.
+pub(super) struct Assignments {
+    pub(super) identity: ClientIdentity,
+    pub(super) applied: Option<(u32, Option<String>)>,
+    pub(super) set_aside: Option<(u32, Option<String>)>,
+}
 
 impl ReservationSave {
     pub fn write(self) -> Result<(), String> {
-        let Some(save) = self.0 else {
+        let Some(save) = self.write else {
             return Ok(());
         };
         save.write().map_err(|error| {
@@ -203,9 +214,9 @@ pub(super) fn load_leases(path: &std::path::Path) -> HashMap<ClientIdentity, Lea
 }
 
 /// Replays the file: each line says what one client holds now, a lease or, with the identity
-/// alone, nothing. Drops the whole file on a malformed line, or on a line giving an address another
-/// client holds: a partial read loses which addresses are out, and the same address goes to two
-/// clients. `None` when the file is missing or dropped; an error when it cannot be read.
+/// alone, nothing. Fails on a malformed line, or on a line giving an address another client holds:
+/// a partial read loses which addresses are out, and the same address goes to two clients. `None`
+/// when the file is missing.
 pub(super) fn read_leases(
     path: &std::path::Path,
 ) -> std::io::Result<Option<HashMap<ClientIdentity, Lease>>> {
@@ -216,8 +227,7 @@ pub(super) fn read_leases(
     };
     let text = String::from_utf8(bytes).unwrap_or_default();
     let Some(text) = text.strip_prefix(LEASE_HEADER) else {
-        onetdns_core::warn!(event = "dhcp4.leases_restore_invalid", path = %path.display(), "DHCP lease file does not match the current format; not using it");
-        return Ok(None);
+        return Err(corrupted("the file does not match the current format"));
     };
     let clocks = Clocks::now();
     let mut malformed = 0u64;
@@ -263,13 +273,9 @@ pub(super) fn read_leases(
         );
     }
     if malformed > 0 {
-        onetdns_core::warn!(
-            event = "dhcp4.leases_restore_invalid",
-            path = %path.display(),
-            malformed,
-            "DHCP lease file is corrupted; not using it"
-        );
-        return Ok(None);
+        return Err(corrupted(format!(
+            "lines that are malformed or give an address another client holds: {malformed}"
+        )));
     }
     out.retain(|_, lease| lease.expiry > clocks.uptime);
     Ok(Some(out))

@@ -3,6 +3,7 @@
 
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 use onetdns_config::Config;
@@ -15,7 +16,7 @@ use onetdns_edge::{dhcp, dhcp6, ra, tftp};
 
 use crate::atomic_file::atomic_write;
 use crate::config::RestartHook;
-use crate::threads::{sleep_or_shutdown, JobGroup};
+use crate::threads::{sleep_or_shutdown, JobGroup, JobGroupLock};
 use crate::{os::mac, transport::dnr};
 
 /// Most leases accepted in one sync.
@@ -450,16 +451,13 @@ pub(crate) fn static_reservations_json(pool: Option<&Arc<Mutex<dhcp::LeasePool>>
     )
 }
 
-/// Holds a static assignment change from its pool edit to its last save. A change made in between
-/// would leave the leases an add ends on an address that no saved file assigns.
-static STATIC_EDITS: Mutex<()> = Mutex::new(());
-
+/// The static file is written under the pool lock, so no client gets an assignment that is not
+/// saved, and other clients' leases on its address end only once it is.
 pub(crate) fn apply_static_add(
     pool: &Arc<Mutex<dhcp::LeasePool>>,
     body: &str,
 ) -> Result<String, ChangeError> {
     use onetdns_core::MutexExt;
-    let _edit = STATIC_EDITS.lock_recover();
     let j =
         onetdns_core::json::parse(body).map_err(|e| format!("Invalid JSON request body: {e}"))?;
     let identity_s = j
@@ -474,15 +472,11 @@ pub(crate) fn apply_static_add(
     let identity = dhcp::ClientIdentity::from_text(identity_s)
         .ok_or("identity must be mac:<12 hex digits> or id:<4 to 510 hex digits>")?;
     let ip: std::net::Ipv4Addr = ip_s.parse().map_err(|_| "ip is malformed")?;
-    let save = pool
-        .lock_recover()
-        .add_reservation(identity.clone(), u32::from(ip), hostname)?;
-    save.write().map_err(|error| {
-        ChangeError::Failed(format!(
-            "{error}. The assignment is in effect until a restart; other clients keep their leases on that address"
-        ))
-    })?;
-    pool.lock_recover().reclaim_reserved_address(&identity);
+    let mut locked = pool.lock_recover();
+    let save = locked.add_reservation(identity.clone(), u32::from(ip), hostname)?;
+    locked.write_or_undo(save).map_err(unchanged)?;
+    locked.reclaim_reserved_address(&identity);
+    drop(locked);
     dhcp::save_unlocked(pool);
     Ok(format!(
         "{{\"added\":true,\"identity\":{},\"ip\":\"{ip}\"}}",
@@ -495,11 +489,10 @@ pub(crate) fn apply_static_remove(
     identity_s: &str,
 ) -> Result<String, ChangeError> {
     use onetdns_core::MutexExt;
-    let _edit = STATIC_EDITS.lock_recover();
     let identity = dhcp::ClientIdentity::from_text(identity_s)
         .ok_or("identity must be mac:<12 hex digits> or id:<4 to 510 hex digits>")?;
-    let save = pool
-        .lock_recover()
+    let mut locked = pool.lock_recover();
+    let save = locked
         .remove_reservation(&identity)
         .map_err(ChangeError::Failed)?
         .ok_or_else(|| {
@@ -507,13 +500,15 @@ pub(crate) fn apply_static_remove(
                 "No static assignment for this client identifier: {identity_s}"
             ))
         })?;
-    save.write().map_err(|error| {
-        ChangeError::Failed(format!("{error}. The assignment returns after a restart"))
-    })?;
+    locked.write_or_undo(save).map_err(unchanged)?;
     Ok(format!(
         "{{\"removed\":true,\"identity\":{}}}",
         onetdns_core::json::escape(identity_s)
     ))
+}
+
+fn unchanged(error: String) -> ChangeError {
+    ChangeError::Failed(format!("{error}. Nothing was changed"))
 }
 
 /// Starts the thread exchanging leases with other servers.
@@ -534,7 +529,7 @@ pub(crate) fn spawn_lease_sync(
             if sleep_or_shutdown(30, &shutdown) {
                 break;
             }
-            let snapshot = pool.lock_recover().snapshot();
+            let snapshot = pool.lock_recover().peer_snapshot();
             if snapshot.is_empty() {
                 continue;
             }
@@ -623,7 +618,7 @@ pub(crate) fn lease_sync_restart(
 pub(crate) fn apply_lease_sync(
     pool: &Arc<Mutex<dhcp::LeasePool>>,
     body: &str,
-) -> Result<String, String> {
+) -> Result<String, ChangeError> {
     use onetdns_core::MutexExt;
     let parsed =
         onetdns_core::json::parse(body).map_err(|e| format!("Invalid JSON request body: {e}"))?;
@@ -635,9 +630,7 @@ pub(crate) fn apply_lease_sync(
         return Ok("{\"synced\":0}".to_string());
     }
     if items.len() > MAX_SYNCED_LEASES {
-        return Err(format!(
-            "At most {MAX_SYNCED_LEASES} leases can be applied at once"
-        ));
+        return Err(format!("At most {MAX_SYNCED_LEASES} leases can be applied at once").into());
     }
 
     let mut pending = Vec::with_capacity(items.len());
@@ -672,7 +665,8 @@ pub(crate) fn apply_lease_sync(
         {
             return Err(at(
                 "hostname must be 1 to 255 bytes and cannot contain spaces or control characters",
-            ));
+            )
+            .into());
         }
         let mac = parse_mac(mac_s).ok_or_else(|| at("mac is malformed"))?;
         let identity = dhcp::ClientIdentity::from_text(identity_s).ok_or_else(|| {
@@ -682,20 +676,27 @@ pub(crate) fn apply_lease_sync(
             .hardware()
             .is_some_and(|identity_mac| identity_mac != mac)
         {
-            return Err(at("The MAC fallback identity does not match mac"));
+            return Err(at("The MAC fallback identity does not match mac").into());
         }
         let ip: std::net::Ipv4Addr = ip_s.parse().map_err(|_| at("ip is malformed"))?;
         let ip = u32::from(ip);
         if !seen_identities.insert(identity.clone()) {
-            return Err(at("identity is repeated in the same batch"));
+            return Err(at("identity is repeated in the same batch").into());
         }
         if !seen_ips.insert(ip) {
-            return Err(at("ip is repeated in the same batch"));
+            return Err(at("ip is repeated in the same batch").into());
         }
         pending.push((identity, mac, ip, expiry, hostname));
     }
 
     let mut locked = pool.lock_recover();
+    // Leases taken in now would give way to the lent file once it is read.
+    if !locked.take_lease_file() {
+        return Err(ChangeError::Refused(
+            "The DHCP lease file another process saved cannot be read yet; send the leases again later"
+                .to_string(),
+        ));
+    }
     locked.validate_synced_batch(
         pending
             .iter()
@@ -802,11 +803,10 @@ pub(crate) fn start_edge_services(
     reconcile_edge_services(cfg, services, dhcp_slot, dhcp6_slot, mac_cache)
 }
 
-/// Fails without stopping anything when the config is invalid. When a port cannot be opened it
-/// fails, and the caller must call again with the previous config. A port is never reopened
-/// before the previous thread ends, and the lease pool is kept, so the control API and the DNS
-/// layer see the same pool.
-#[expect(clippy::too_many_lines)]
+/// Fails without stopping anything when the config is invalid. A service that cannot start leaves
+/// the others to start, and the call fails naming each; the caller must call again with the
+/// previous config. A port is never reopened before the previous thread ends, and the lease pool
+/// is kept, so the control API and the DNS layer see the same pool.
 pub(crate) fn reconcile_edge_services(
     cfg: &Config,
     services: &JobGroup,
@@ -852,88 +852,113 @@ pub(crate) fn reconcile_edge_services(
     if !wanted.iter().any(|key| key.starts_with("dhcp6:")) {
         *dhcp6_slot.lock_recover() = None;
     }
+    start_missing(&mut running, wanted, |kind, stop| {
+        start_edge_service(kind, cfg, dhcp_slot, dhcp6_slot, mac_cache, stop)
+    })
+}
 
+/// Starts each service of `wanted` that is not running. One that fails leaves the rest to start;
+/// their errors come back together.
+fn start_missing(
+    running: &mut JobGroupLock<'_>,
+    wanted: Vec<String>,
+    mut start: impl FnMut(&str, &Arc<AtomicBool>) -> Result<Option<JoinHandle<()>>, String>,
+) -> Result<(), String> {
+    let mut failed = Vec::new();
     for key in wanted {
         if running.contains(&key) {
             continue;
         }
         let stop = Arc::new(AtomicBool::new(false));
-        let kind = key.split(':').next().unwrap_or("").to_string();
-        let thread = match kind.as_str() {
-            "dhcp4" => {
-                let dc = build_dhcp_config(cfg)?;
-                let existing = dhcp_slot.lock_recover().clone();
-                let pool = match existing {
-                    Some(pool) => {
-                        let save = pool.lock_recover().reconfigure(&dc)?;
-                        dhcp::save_unlocked(&pool);
-                        save.write_or_warn();
-                        pool
-                    }
-                    None => {
-                        let pool = Arc::new(Mutex::new(dhcp::LeasePool::new(&dc)));
-                        *dhcp_slot.lock_recover() = Some(pool.clone());
-                        pool
-                    }
-                };
-                mac_cache.follow_leases(Some(pool.lock_recover().holders()));
-                dhcp::spawn_dhcp(dc, 67, pool, stop.clone()).map_err(|error| {
-                    format!("Could not open the DHCP listening address; check permission for UDP port 67: {error}")
-                })?
+        let kind = key.split(':').next().unwrap_or("");
+        match start(kind, &stop) {
+            Ok(Some(thread)) => {
+                running.keep(&key, thread);
+                onetdns_core::info!(event = "edge.service_started", service = %kind, "Started edge service");
+                running.register(key, stop);
             }
-            "tftp" => {
-                let root = cfg
-                    .tftp_root
-                    .as_deref()
-                    .ok_or("tftp_enable needs tftp_root")?;
-                tftp::spawn_tftp(
-                    root.into(),
-                    cfg.tftp_listen,
-                    cfg.tftp_read_allow.clone(),
-                    cfg.tftp_writable,
-                    cfg.tftp_write_allow.clone(),
-                    cfg.tftp_allow_overwrite,
-                    stop.clone(),
-                )
-                .map_err(|error| format!("Could not open the TFTP listening address: {error}"))?
-            }
-            "ra" => {
-                let ra_cfg = build_ra_config(cfg)?;
-                match ra::spawn_ra(ra_cfg, stop.clone()).map_err(|error| {
-                    format!("Could not start IPv6 router advertisements: {error}")
-                })? {
-                    Some(thread) => thread,
-                    None => continue,
-                }
-            }
-            "dhcp6" => {
-                let dc = build_dhcp6_config(cfg)?;
-                let existing = dhcp6_slot.lock_recover().clone();
-                let pool = match existing {
-                    Some(pool) => {
-                        pool.lock_recover().reconfigure(&dc);
-                        dhcp6::save_unlocked(&pool);
-                        pool
-                    }
-                    None => Arc::new(Mutex::new(dhcp6::Lease6Pool::new(&dc))),
-                };
-                let thread = dhcp6::spawn_dhcp6(dc, 547, pool.clone(), stop.clone()).map_err(|error| {
-                    format!("Could not open UDP port 547 for DHCPv6 or join the ff02::1:2 multicast group; check dhcp6_interface_index and port permissions: {error}")
-                })?;
-                *dhcp6_slot.lock_recover() = Some(pool);
-                thread
-            }
-            _ => continue,
-        };
-        running.keep(&key, thread);
-        onetdns_core::info!(
-            event = "edge.service_started",
-            service = %kind,
-            "Started edge service"
-        );
-        running.register(key, stop);
+            Ok(None) => {}
+            Err(error) => failed.push(error),
+        }
     }
-    Ok(())
+    if failed.is_empty() {
+        Ok(())
+    } else {
+        Err(failed.join("; "))
+    }
+}
+
+/// `None` when the service has nothing to do.
+fn start_edge_service(
+    kind: &str,
+    cfg: &Config,
+    dhcp_slot: &Arc<Mutex<Option<Arc<Mutex<dhcp::LeasePool>>>>>,
+    dhcp6_slot: &Arc<Mutex<Option<Arc<Mutex<dhcp6::Lease6Pool>>>>>,
+    mac_cache: &crate::os::mac::MacCache,
+    stop: &Arc<AtomicBool>,
+) -> Result<Option<JoinHandle<()>>, String> {
+    let thread = match kind {
+        "dhcp4" => {
+            let dc = build_dhcp_config(cfg)?;
+            let existing = dhcp_slot.lock_recover().clone();
+            let pool = match existing {
+                Some(pool) => {
+                    let save = pool.lock_recover().reconfigure(&dc)?;
+                    dhcp::save_unlocked(&pool);
+                    save.write_or_warn();
+                    pool
+                }
+                None => {
+                    let pool = Arc::new(Mutex::new(dhcp::LeasePool::new(&dc)));
+                    *dhcp_slot.lock_recover() = Some(pool.clone());
+                    pool
+                }
+            };
+            mac_cache.follow_leases(Some(pool.lock_recover().holders()));
+            dhcp::spawn_dhcp(dc, 67, pool, stop.clone()).map_err(|error| {
+                format!("Could not open the DHCP listening address; check permission for UDP port 67: {error}")
+            })?
+        }
+        "tftp" => {
+            let root = cfg
+                .tftp_root
+                .as_deref()
+                .ok_or("tftp_enable needs tftp_root")?;
+            tftp::spawn_tftp(
+                root.into(),
+                cfg.tftp_listen,
+                cfg.tftp_read_allow.clone(),
+                cfg.tftp_writable,
+                cfg.tftp_write_allow.clone(),
+                cfg.tftp_allow_overwrite,
+                stop.clone(),
+            )
+            .map_err(|error| format!("Could not open the TFTP listening address: {error}"))?
+        }
+        "ra" => {
+            return ra::spawn_ra(build_ra_config(cfg)?, stop.clone())
+                .map_err(|error| format!("Could not start IPv6 router advertisements: {error}"));
+        }
+        "dhcp6" => {
+            let dc = build_dhcp6_config(cfg)?;
+            let existing = dhcp6_slot.lock_recover().clone();
+            let pool = match existing {
+                Some(pool) => {
+                    pool.lock_recover().reconfigure(&dc)?;
+                    dhcp6::save_unlocked(&pool);
+                    pool
+                }
+                None => Arc::new(Mutex::new(dhcp6::Lease6Pool::new(&dc))),
+            };
+            let thread = dhcp6::spawn_dhcp6(dc, 547, pool.clone(), stop.clone()).map_err(|error| {
+                format!("Could not open UDP port 547 for DHCPv6 or join the ff02::1:2 multicast group; check dhcp6_interface_index and port permissions: {error}")
+            })?;
+            *dhcp6_slot.lock_recover() = Some(pool);
+            thread
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(thread))
 }
 
 #[cfg(test)]
@@ -1121,21 +1146,22 @@ mod tests {
     }
 
     #[test]
-    /// Answering success would leave the operator to find the change undone after a restart.
-    fn a_reservation_change_that_was_not_saved_is_reported() {
+    /// A client could get an assignment a restart forgets, and lose its lease then.
+    fn a_reservation_change_that_cannot_be_saved_changes_nothing() {
         let dir = ScratchDir::new();
-        let missing_dir = dir.join("missing");
-        assert!(!missing_dir.exists());
-        let pool = pool_saving_reservations_to(Some(missing_dir.join("static.txt")));
+        let folder = dir.join("static");
+        std::fs::create_dir(&folder).unwrap();
+        let pool = pool_saving_reservations_to(Some(folder.join("static.txt")));
+        let add = |last: u8| {
+            let body = format!("{{\"identity\":\"id:0102\",\"ip\":\"192.168.1.{last}\"}}");
+            apply_static_add(&pool, &body)
+        };
+        assert!(add(90).is_ok());
+        std::fs::remove_dir_all(&folder).unwrap();
 
-        let added = apply_static_add(&pool, "{\"identity\":\"id:0102\",\"ip\":\"192.168.1.90\"}");
         assert!(
-            matches!(added, Err(ChangeError::Failed(_))),
+            matches!(add(91), Err(ChangeError::Failed(_))),
             "저장하지 못한 추가를 성공이나 거절로 답했습니다"
-        );
-        assert!(
-            static_reservations_json(Some(&pool)).contains("\"identity\":\"id:0102\""),
-            "저장하지 못한 할당도 재시작 전까지는 적용되어야 합니다"
         );
         assert!(
             matches!(
@@ -1143,6 +1169,11 @@ mod tests {
                 Err(ChangeError::Failed(_))
             ),
             "저장하지 못한 삭제를 성공이나 거절로 답했습니다"
+        );
+        let listed = static_reservations_json(Some(&pool));
+        assert!(
+            listed.contains("\"ip\":\"192.168.1.90\""),
+            "저장하지 못한 변경이 할당을 바꿨습니다: {listed}"
         );
     }
 
@@ -1177,25 +1208,6 @@ mod tests {
             (true, false),
             "대조군이 무효입니다: 저장한 예약이 그 주소의 임대를 끝내지 않았습니다"
         );
-    }
-
-    #[test]
-    /// Another change between an add's save and the leases it ends could move the assignment to
-    /// an address no saved file gives it.
-    fn a_static_assignment_change_waits_for_the_one_being_saved() {
-        let pool = lease_sync_pool();
-        let saving = STATIC_EDITS.lock_recover();
-        std::thread::scope(|scope| {
-            let body = "{\"identity\":\"id:0102\",\"ip\":\"192.168.1.90\"}";
-            let adding = scope.spawn(|| apply_static_add(&pool, body));
-            std::thread::sleep(std::time::Duration::from_millis(50));
-            assert!(
-                !static_reservations_json(Some(&pool)).contains("id:0102"),
-                "저장 중인 변경을 기다리지 않았습니다"
-            );
-            drop(saving);
-            assert!(adding.join().unwrap().is_ok());
-        });
     }
 
     #[test]
@@ -1257,6 +1269,51 @@ mod tests {
         assert_eq!(pool.lock_recover().snapshot().len(), 3);
 
         assert_eq!(apply_lease_sync(&pool, &batch).unwrap(), "{\"synced\":0}");
+    }
+
+    #[test]
+    /// Leases taken in before the lent file is read would give way to it once it is.
+    fn leases_sent_while_the_lent_file_cannot_be_read_are_refused() {
+        let dir = ScratchDir::new();
+        let path = dir.join("leases");
+        let pool = pool_saving_to(Some(path.clone()), None);
+        pool.lock_recover().lend_lease_file();
+        std::fs::write(&path, "not a lease file\n").unwrap();
+        let expiry = onetdns_core::unix_now() + 3_600;
+        let body = format!(
+            "{{\"identity\":\"id:0102\",\"mac\":\"aa:bb:cc:dd:ee:01\",\"ip\":\"192.168.1.100\",\"expiry\":\"{expiry}\"}}"
+        );
+
+        assert!(matches!(
+            apply_lease_sync(&pool, &body),
+            Err(ChangeError::Refused(_))
+        ));
+        assert!(pool.lock_recover().snapshot().is_empty());
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(apply_lease_sync(&pool, &body).unwrap(), "{\"synced\":1}");
+    }
+
+    #[test]
+    /// Each retry would stop at the same service, and the services after it would never start.
+    fn a_service_that_cannot_start_leaves_the_others_to_start() {
+        let services = JobGroup::default();
+        let wanted = vec!["tftp:a".to_string(), "dhcp6:b".to_string()];
+        let started = start_missing(&mut services.lock(), wanted.clone(), |kind, _| {
+            if kind == "tftp" {
+                return Err("TFTP failed".to_string());
+            }
+            Ok(Some(std::thread::spawn(|| {})))
+        });
+        assert_eq!(started, Err("TFTP failed".to_string()));
+        assert!(services.lock().contains("dhcp6:b"));
+        assert!(!services.lock().contains("tftp:a"));
+
+        let retried = start_missing(&mut services.lock(), wanted, |kind, _| {
+            assert_eq!(kind, "tftp", "이미 돌고 있는 서비스를 다시 시작합니다");
+            Ok(Some(std::thread::spawn(|| {})))
+        });
+        assert_eq!(retried, Ok(()));
+        services.retire_all();
     }
 
     #[test]

@@ -261,7 +261,7 @@ pub struct Controls {
     pub dhcp_leases: Box<dyn Fn() -> String + Send + Sync>,
 
     /// Accepts a lease from another server.
-    pub dhcp_lease_put: Box<dyn Fn(&str) -> Result<String, String> + Send + Sync>,
+    pub dhcp_lease_put: Box<dyn Fn(&str) -> Result<String, ChangeError> + Send + Sync>,
 
     /// DHCP static assignments.
     pub dhcp_static_list: Box<dyn Fn() -> String + Send + Sync>,
@@ -454,7 +454,7 @@ impl Controls {
                 result_resp(Ok("{\"id\":0,\"status\":\"running\"}".to_string()))
             }),
             dhcp_leases: Box::new(|| "{\"v4\":[],\"v6\":[]}".to_string()),
-            dhcp_lease_put: Box::new(|_| Err("DHCP is not configured".to_string())),
+            dhcp_lease_put: Box::new(|_| Err("DHCP is not configured".into())),
             dhcp_static_list: Box::new(|| "{\"available\":false,\"reservations\":[]}".to_string()),
             dhcp_static_add: Box::new(|_| Err("DHCP is not configured".into())),
             dhcp_static_remove: Box::new(|_| Err("DHCP is not configured".into())),

@@ -155,7 +155,7 @@ fn a_narrower_range_drops_the_leases_outside_it() {
     bind(&mut pool, &ia(b"offer", [0; 4]), first + 2, expiry, false);
 
     c.range_start = Ipv6Addr::from(first + 1);
-    pool.reconfigure(&c);
+    pool.reconfigure(&c).unwrap();
 
     assert_eq!(pool.bindings.len(), 1);
     assert_eq!(pool.snapshot()[0].duid, b"inside");
@@ -179,13 +179,13 @@ fn going_back_to_a_wider_range_brings_its_dhcp6_leases_back() {
     );
     let wide = c.clone();
     c.range_start = Ipv6Addr::from(first + 1);
-    pool.reconfigure(&c);
+    pool.reconfigure(&c).unwrap();
     assert!(
         pool.bindings.is_empty(),
         "대조군이 무효입니다: 좁힌 범위가 임대를 남겼습니다"
     );
 
-    pool.reconfigure(&wide);
+    pool.reconfigure(&wide).unwrap();
     assert_eq!(
         pool.snapshot()[0].duid,
         b"outside",
@@ -205,13 +205,13 @@ fn an_offer_in_the_narrower_range_does_not_replace_the_lease_set_aside() {
     bind(&mut pool, &moving, first, uptime().as_secs() + 3_600, true);
     let wide = c.clone();
     c.range_start = Ipv6Addr::from(first + 1);
-    pool.reconfigure(&c);
+    pool.reconfigure(&c).unwrap();
     assert!(
         pool.offer(&moving).is_some(),
         "대조군이 무효입니다: 좁힌 범위에서 제안하지 않았습니다"
     );
 
-    pool.reconfigure(&wide);
+    pool.reconfigure(&wide).unwrap();
     let held = pool.snapshot();
     assert_eq!(
         held.iter()
@@ -301,6 +301,32 @@ fn a_dhcp6_lease_file_it_cannot_read_holds_the_pool_until_it_can() {
 }
 
 #[test]
+/// The leases the other process saved may be in what is left of it, and a lease file that moves
+/// before it is read would leave them behind.
+fn a_corrupted_dhcp6_lease_file_holds_the_pool_where_it_is() {
+    let dir = ScratchDir::new();
+    let mut c = cfg();
+    let path = dir.join("leases6");
+    c.lease_file = Some(path.clone());
+    let mut pool = Lease6Pool::new(&c);
+    pool.lend_lease_file();
+    std::fs::write(&path, "not a lease file\n").unwrap();
+    assert!(
+        !pool.take_lease_file(),
+        "손상된 임대 파일을 두고 다시 응답합니다"
+    );
+    assert!(pool.take_save().is_none());
+    let mut moved = c.clone();
+    moved.lease_file = Some(dir.join("moved"));
+    assert!(pool.reconfigure(&moved).is_err());
+    assert!(!pool.take_lease_file());
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "not a lease file\n"
+    );
+}
+
+#[test]
 /// A declined address goes to no IA for a lease time, then is free again.
 fn a_declined_address_is_held_back_for_a_lease_time() {
     let mut c = cfg();
@@ -338,7 +364,7 @@ fn a_new_range_keeps_the_declined_addresses_inside_it() {
     }
 
     c.range_start = Ipv6Addr::from(first + 1);
-    pool.reconfigure(&c);
+    pool.reconfigure(&c).unwrap();
 
     assert_eq!(pool.declined.len(), 1);
     assert_eq!(pool.offer(&ia(b"new", [0; 4])), Some(first + 2));

@@ -257,7 +257,7 @@ fn solicit_advertises_request_replies() {
 
     let mut changed = c.clone();
     changed.dns = vec!["2001:db8::53".parse().unwrap()];
-    pool.reconfigure(&changed);
+    pool.reconfigure(&changed).unwrap();
     assert_eq!(pool.active(), 1);
     let other = answer(&solicit(b"duid-b", [2, 0, 0, 2]), &mut pool, &changed).unwrap();
     assert_ne!(assigned_address(&other), address);
@@ -678,7 +678,7 @@ fn rebind_extends_the_leases_this_server_holds() {
     let address = lease(duid, iaid, &mut pool, &c);
     let mut longer = c.clone();
     longer.lease_secs = 7_200;
-    pool.reconfigure(&longer);
+    pool.reconfigure(&longer).unwrap();
 
     let mut rebind = to_every_server(REBIND, duid, iaid, address);
     let reply = answer(&rebind, &mut pool, &longer).unwrap();

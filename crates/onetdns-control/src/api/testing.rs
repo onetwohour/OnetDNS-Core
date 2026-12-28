@@ -345,7 +345,7 @@ pub(super) fn test_state(admin: &str, readonly: &str) -> AppState {
             {
                 Ok("{\"synced\":1}".to_string())
             } else {
-                Err("`mac`과 `ip` 항목을 입력해야 합니다".to_string())
+                Err("`mac`과 `ip` 항목을 입력해야 합니다".into())
             }
         }),
         dhcp_static_list: Box::new(|| {

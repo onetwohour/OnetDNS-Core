@@ -19,7 +19,7 @@ impl ControlDeps {
         pool.ok_or_else(|| "DHCPv4 is not configured".to_string())
     }
 
-    pub(super) fn dhcp_lease_put(&self, body: &str) -> Result<String, String> {
+    pub(super) fn dhcp_lease_put(&self, body: &str) -> Result<String, ChangeError> {
         apply_lease_sync(&self.dhcp_pool()?, body)
     }
 

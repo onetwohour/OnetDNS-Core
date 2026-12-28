@@ -700,7 +700,7 @@ fn system_route(r: &Request) -> Option<ApiResponse> {
         ("GET", "/v1/cluster/nodes") => ok_json((controls.cluster_status)()),
         ("POST", "/v1/cluster/propose") => result_resp((controls.cluster_propose)(body)),
         ("GET", "/v1/dhcp/leases") => ok_json((controls.dhcp_leases)()),
-        ("POST", "/v1/dhcp/leases") => result_resp((controls.dhcp_lease_put)(body)),
+        ("POST", "/v1/dhcp/leases") => change_resp((controls.dhcp_lease_put)(body)),
         ("GET", "/v1/dhcp/static") => ok_json((controls.dhcp_static_list)()),
         ("POST", "/v1/dhcp/static") => change_resp((controls.dhcp_static_add)(body)),
         ("DELETE", "/v1/dhcp/static") => {

@@ -47,7 +47,7 @@ fn a_pool_that_serves_again_takes_in_the_leases_saved_since() {
 }
 
 #[test]
-fn a_lease_file_it_cannot_use_leaves_the_leases_it_had() {
+fn a_lease_file_that_is_gone_leaves_the_leases_it_had() {
     let dir = ScratchDir::new();
     let c = with_lease_file(&dir);
     let path = c.lease_file.clone().unwrap();
@@ -55,21 +55,76 @@ fn a_lease_file_it_cannot_use_leaves_the_leases_it_had() {
     let (identity, mac, ip) = (identity_for(1), mac_for(1), u32::from(c.range_start));
     assert!(pool.commit(&identity, mac, ip, None));
     pool.save();
-    std::fs::write(&path, "not a lease file").unwrap();
+    std::fs::remove_file(&path).unwrap();
 
     pool.lend_lease_file();
     assert!(pool.take_lease_file());
     assert!(
         pool.holds_lease(&identity, ip),
-        "쓸 수 없는 임대 파일 때문에 알던 임대를 버렸습니다"
+        "사라진 임대 파일 때문에 알던 임대를 버렸습니다"
     );
     pool.save();
     assert!(
         read_leases(&path)
             .unwrap()
             .is_some_and(|leases| leases.contains_key(&identity)),
-        "다음 저장이 남이 쓴 파일 뒤에 덧붙였습니다"
+        "다음 저장이 알던 임대를 쓰지 않았습니다"
     );
+}
+
+#[test]
+/// The leases the other process saved may be in what is left of it; only a person can recover
+/// them.
+fn a_corrupted_lease_file_holds_the_pool_and_stays_as_it_is() {
+    let dir = ScratchDir::new();
+    let c = with_lease_file(&dir);
+    let path = c.lease_file.clone().unwrap();
+    let mut pool = LeasePool::new(&c);
+    assert!(pool.commit(&identity_for(1), mac_for(1), u32::from(c.range_start), None));
+    pool.save();
+    pool.lend_lease_file();
+    let saved = std::fs::read_to_string(&path).unwrap();
+    for corrupted in [
+        "not a lease file\n".to_string(),
+        format!("{saved}not a lease\n"),
+    ] {
+        std::fs::write(&path, &corrupted).unwrap();
+        assert!(
+            !pool.take_lease_file(),
+            "손상된 임대 파일을 두고 다시 응답합니다"
+        );
+        assert!(pool.take_save().is_none());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), corrupted);
+    }
+}
+
+#[test]
+/// A lease file that moves before the lent one is read would leave the leases saved there behind.
+fn the_lease_file_cannot_move_before_the_lent_one_is_read() {
+    let dir = ScratchDir::new();
+    let c = with_lease_file(&dir);
+    let path = c.lease_file.clone().unwrap();
+    let mut pool = LeasePool::new(&c);
+    pool.lend_lease_file();
+    std::fs::write(&path, "not a lease file\n").unwrap();
+    let mut moved = c.clone();
+    moved.lease_file = Some(dir.join("moved"));
+    assert!(pool.reconfigure(&moved).is_err());
+    assert!(
+        !pool.take_lease_file(),
+        "옮기지 못한 임대 파일을 다 읽은 것으로 칩니다"
+    );
+
+    let mut after = LeasePool::new(&c);
+    let (identity, ip) = (identity_for(1), u32::from(c.range_start));
+    assert!(after.commit(&identity, mac_for(1), ip, None));
+    after.save();
+    pool.reconfigure(&moved).unwrap().write().unwrap();
+    assert!(pool.holds_lease(&identity, ip));
+    pool.save();
+    assert!(read_leases(&dir.join("moved"))
+        .unwrap()
+        .is_some_and(|leases| leases.contains_key(&identity)));
 }
 
 #[test]

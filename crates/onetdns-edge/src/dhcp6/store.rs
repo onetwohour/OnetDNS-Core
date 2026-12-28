@@ -6,7 +6,7 @@ use std::net::Ipv6Addr;
 use onetdns_core::{from_hex, from_hex_array, push_hex, state_line, Clocks};
 
 use super::pool::{split_key, Binding, Ia};
-use crate::lease_log::read_complete;
+use crate::lease_log::{corrupted, read_complete};
 use crate::ordered_file::StagedWrite;
 
 /// A file with another first line is not read. It changes only for a change a reader must not
@@ -62,9 +62,9 @@ pub(super) fn load_leases6(path: &std::path::Path) -> HashMap<Box<[u8]>, Binding
 }
 
 /// Replays the file: each line says what one IA holds now, a lease or, with its key alone, nothing.
-/// One malformed line, or one giving an address another IA holds, discards the whole file: reading
-/// half would lose track of which addresses are out and give one address to two clients. `None`
-/// when the file is missing or discarded; an error when it cannot be read.
+/// Fails on a malformed line, or on one giving an address another IA holds: reading half would
+/// lose track of which addresses are out and give one address to two clients. `None` when the file
+/// is missing.
 pub(super) fn read_leases6(
     path: &std::path::Path,
 ) -> std::io::Result<Option<HashMap<Box<[u8]>, Binding>>> {
@@ -75,8 +75,7 @@ pub(super) fn read_leases6(
     };
     let text = String::from_utf8(bytes).unwrap_or_default();
     let Some(text) = text.strip_prefix(LEASE_HEADER) else {
-        onetdns_core::warn!(event = "dhcp6.leases_restore_invalid", path = %path.display(), "DHCPv6 lease file does not match the current format; not using it");
-        return Ok(None);
+        return Err(corrupted("the file does not match the current format"));
     };
     let clocks = Clocks::now();
     let mut malformed = 0u64;
@@ -120,13 +119,9 @@ pub(super) fn read_leases6(
         out.insert(ia.key().into(), binding);
     }
     if malformed > 0 {
-        onetdns_core::warn!(
-            event = "dhcp6.leases_restore_invalid",
-            path = %path.display(),
-            malformed,
-            "DHCPv6 lease file is corrupted; not using it"
-        );
-        return Ok(None);
+        return Err(corrupted(format!(
+            "lines that are malformed or give an address another IA holds: {malformed}"
+        )));
     }
     out.retain(|_, binding| binding.expiry > clocks.uptime);
     Ok(Some(out))

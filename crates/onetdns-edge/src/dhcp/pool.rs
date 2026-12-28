@@ -15,7 +15,8 @@ use super::message::{valid_hostname, ClientIdentity};
 use super::names::{hostname_key, LeaseNameIndex, LeaseNames, NameMap, MAX_HOSTNAME};
 use super::store::{
     lease_file_text, load_leases, push_lease_line, push_removal_line, read_edited_reservations,
-    read_leases, read_reservations, reservation_file_text, write_leases, ReservationSave,
+    read_leases, read_reservations, reservation_file_text, write_leases, Assignments,
+    ReservationSave,
 };
 use super::{DhcpConfig, Lease};
 use crate::lease_log::LeaseLog;
@@ -294,8 +295,18 @@ impl LeasePool {
     /// Keeps the leases across a service restart: a new pool would hand out addresses already in
     /// use. Reads a new static assignment file if it exists, else the returned save writes the
     /// current assignments to it; the same file is read again if people edited it. On failure the
-    /// pool is unchanged.
+    /// settings are unchanged; the lease file cannot move before the lent one is read, as the
+    /// leases another process saved there would be lost.
     pub fn reconfigure(&mut self, cfg: &DhcpConfig) -> Result<ReservationSave, String> {
+        let lease_file_moves =
+            self.leases.log.as_ref().map(LeaseLog::path) != cfg.lease_file.as_deref();
+        if lease_file_moves && !self.take_lease_file() {
+            let path = self.leases.log.as_ref().map(LeaseLog::path);
+            return Err(format!(
+                "Could not read the DHCP leases another process saved in {}; the lease file can move once they are read",
+                path.unwrap_or(std::path::Path::new("")).display()
+            ));
+        }
         if self.static_persist.as_ref().map(|file| file.path()) != cfg.static_file.as_deref() {
             if let Some(path) = cfg.static_file.as_deref() {
                 if path.exists() {
@@ -311,7 +322,7 @@ impl LeasePool {
         self.end = u32::from(cfg.range_end);
         self.leases.departed.set_limit(range_len(cfg).min(self.cap));
         self.lease_secs = cfg.lease_secs;
-        if self.leases.log.as_ref().map(LeaseLog::path) != cfg.lease_file.as_deref() {
+        if lease_file_moves {
             self.leases.log = cfg.lease_file.clone().map(LeaseLog::new);
         }
         self.subnet_mask = u32::from(cfg.subnet_mask);
@@ -333,9 +344,9 @@ impl LeasePool {
     }
 
     /// Reads a lent lease file again in place of the leases in memory, which it keeps when the
-    /// file holds none it can use; either way the next save writes the file whole. False while the
-    /// file cannot be read: until then the pool must answer no client, as its leases may give out
-    /// addresses another process leased, and it saves nothing over them.
+    /// file is gone; either way the next save writes the file whole. False while the file cannot
+    /// be read or holds no whole lease table: until then the pool must answer no client, as its
+    /// leases may give out addresses another process leased, and it saves nothing over them.
     #[must_use]
     pub fn take_lease_file(&mut self) -> bool {
         let Some(log) = self.leases.log.as_mut().filter(|log| log.lent()) else {
@@ -357,7 +368,7 @@ impl LeasePool {
         match read {
             Some(leases) => self.leases.take(leases),
             None => {
-                onetdns_core::warn!(event = "dhcp4.leases_reread_unused", path = %path.display(), "Could not take in the DHCP leases another process saved; keeping the leases this process had");
+                onetdns_core::warn!(event = "dhcp4.leases_reread_unused", path = %path.display(), "The DHCP lease file another process saved is gone; keeping the leases this process had");
             }
         }
         self.offers.clear();
@@ -477,11 +488,16 @@ impl LeasePool {
 
     /// Expects the caller to have cleaned up expired state.
     fn grantable_inner(&self, identity: &ClientIdentity, ip: u32) -> bool {
-        let allowed = match self.reservations.get(identity) {
+        self.gives(identity, ip) && !self.address_used_by_other_inner(identity, ip)
+    }
+
+    /// Whether the settings give `ip` to the client: its static address, or for a client without
+    /// one an address in the dynamic range.
+    fn gives(&self, identity: &ClientIdentity, ip: u32) -> bool {
+        match self.reservations.get(identity) {
             Some((reserved, _)) => *reserved == ip,
             None => self.in_dynamic_range(ip),
-        };
-        allowed && !self.address_used_by_other_inner(identity, ip)
+        }
     }
 
     pub(super) fn in_dynamic_range(&self, ip: u32) -> bool {
@@ -599,7 +615,8 @@ impl LeasePool {
     }
 
     /// Applies the static assignments that fit the current settings and sets the rest aside, then
-    /// drops leases outside the range or on another client's static address.
+    /// sets aside leases outside the subnet, on a service address or on another client's static
+    /// address.
     fn revalidate_loaded_state(&mut self) {
         let now = uptime().as_secs();
         let applied = std::mem::take(&mut self.reservations);
@@ -635,35 +652,22 @@ impl LeasePool {
             .iter()
             .map(|(identity, (ip, _))| (*ip, identity.clone()))
             .collect();
-        let reservations = &self.reservations;
-        let start = self.start;
-        let end = self.end;
-        let server_ip = self.server_ip;
-        let router = self.router;
-        let net = server_ip & self.subnet_mask;
-        let bcast = net | !self.subnet_mask;
+        let (mask, server_ip, router) = (self.subnet_mask, self.server_ip, self.router);
+        let net = server_ip & mask;
+        let bcast = net | !mask;
         let mut lease_ips = HashSet::new();
+        // A lease keeps its address until it ends, whether or not the settings would give it now:
+        // its client still uses it. Renewing it is up to `grantable`.
         let removed = self.leases.retain(|identity, lease| {
             let reserved_by_other = reservation_owners
                 .get(&lease.ip)
                 .is_some_and(|owner| owner != identity);
-            let address_allowed = match reservations.get(identity) {
-                Some((reserved, _)) => *reserved == lease.ip,
-                None => {
-                    lease.ip >= start
-                        && lease.ip <= end
-                        && lease.ip != server_ip
-                        && lease.ip != router
-                        && lease.ip != net
-                        && lease.ip != bcast
-                }
-            };
-            let valid = lease.expiry > now
-                && address_allowed
-                && !reserved_by_other
-                && lease_ips.insert(lease.ip);
-            if !valid {
-                onetdns_core::warn!(event = "dhcp4.stale_lease_dropped", identity = %identity.to_text(), ip = %Ipv4Addr::from(lease.ip), "Removed saved leases outside the current DHCP address range");
+            let usable =
+                lease.ip & mask == net && ![net, bcast, server_ip, router].contains(&lease.ip);
+            let live = lease.expiry > now;
+            let valid = live && usable && !reserved_by_other && lease_ips.insert(lease.ip);
+            if live && !valid {
+                onetdns_core::warn!(event = "dhcp4.stale_lease_dropped", identity = %identity.to_text(), ip = %Ipv4Addr::from(lease.ip), "Not using a saved DHCP lease outside the current subnet or on an address another client holds or is assigned");
             }
             valid
         });
@@ -852,6 +856,7 @@ impl LeasePool {
                 Ipv4Addr::from(ip)
             ));
         }
+        let undo = self.assignments_of(&identity);
         self.unapplied.remove(&identity);
         let previous = self
             .reservations
@@ -870,7 +875,37 @@ impl LeasePool {
             None => self.address_use.occupy(ip),
             _ => {}
         }
-        Ok(self.stage_reservations())
+        Ok(ReservationSave {
+            undo: Some(undo),
+            ..self.stage_reservations()
+        })
+    }
+
+    fn assignments_of(&self, identity: &ClientIdentity) -> Assignments {
+        Assignments {
+            identity: identity.clone(),
+            applied: self.reservations.get(identity).cloned(),
+            set_aside: self.unapplied.get(identity).cloned(),
+        }
+    }
+
+    /// Writes `save` under the pool lock, so no client gets a change before it is saved. When the
+    /// write fails, the change it was staged for is undone.
+    pub fn write_or_undo(&mut self, mut save: ReservationSave) -> Result<(), String> {
+        let undo = save.undo.take();
+        let written = save.write();
+        if let (Err(_), Some(undo)) = (&written, undo) {
+            self.reservations.remove(&undo.identity);
+            self.unapplied.remove(&undo.identity);
+            if let Some(entry) = undo.applied {
+                self.reservations.insert(undo.identity.clone(), entry);
+            }
+            if let Some(entry) = undo.set_aside {
+                self.unapplied.insert(undo.identity, entry);
+            }
+            self.rebuild_indexes();
+        }
+        written
     }
 
     /// Ends other clients' leases on the address assigned to `identity`, which until then it cannot
@@ -906,6 +941,7 @@ impl LeasePool {
             self.revalidate_loaded_state();
             self.rebuild_indexes();
         }
+        let undo = self.assignments_of(identity);
         if let Some((ip, hostname)) = self.reservations.remove(identity) {
             if let Some(name) = hostname {
                 self.reserved_names.remove(&name, identity);
@@ -916,7 +952,10 @@ impl LeasePool {
         } else if self.unapplied.remove(identity).is_none() {
             return Ok(None);
         }
-        Ok(Some(self.stage_reservations()))
+        Ok(Some(ReservationSave {
+            undo: Some(undo),
+            ..self.stage_reservations()
+        }))
     }
 
     pub fn reservations(&self) -> Vec<ReservationInfo> {
@@ -1202,6 +1241,14 @@ impl LeasePool {
         out
     }
 
+    /// [`Self::snapshot`] for peers, without the leases the settings no longer give: a peer with
+    /// the same settings would refuse the whole snapshot for one of them.
+    pub fn peer_snapshot(&self) -> Vec<LeaseInfo> {
+        let mut leases = self.snapshot();
+        leases.retain(|lease| self.gives(&lease.identity, u32::from(lease.ip)));
+        leases
+    }
+
     /// The lease file write for the changes since the last call. The caller writes it after
     /// releasing the pool lock and before answering the clients those changes are for. The holders
     /// are replaced first, so DNS knows a device by its new address before the device hears of it,
@@ -1225,11 +1272,12 @@ impl LeasePool {
 
     /// Called under the pool lock, like `take_save`, so concurrent saves land in order.
     fn stage_reservations(&self) -> ReservationSave {
-        ReservationSave(self.static_persist.as_ref().map(|file| {
+        let write = self.static_persist.as_ref().map(|file| {
             file.replace(reservation_file_text(
                 self.reservations.iter().chain(&self.unapplied),
             ))
-        }))
+        });
+        ReservationSave { write, undo: None }
     }
 }
 
