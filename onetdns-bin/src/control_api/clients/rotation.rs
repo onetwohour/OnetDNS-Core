@@ -32,6 +32,16 @@ impl Rotation {
     }
 }
 
+/// The live leases with a name a departed device had.
+enum NameHolder {
+    Nobody,
+    /// One lease, from a random address no client entry lists.
+    Stranger([u8; 6], String),
+    /// Another lease, or more than one: static assignments, a lease file or HA sync can give two
+    /// leases one name, and then the name points at no one device.
+    Taken,
+}
+
 /// For each client entry, in order. A device that makes up a new address asks for its name again,
 /// but any device can ask for that name, so an operator confirms each before a policy follows it.
 pub(super) fn rotations(
@@ -51,12 +61,11 @@ pub(super) fn rotations(
         .collect();
     let mut buf = [0u8; MAX_HOSTNAME];
     let mut away: HashSet<[u8; 6]> = HashSet::new();
-    // Live leases hold distinct names, so a name leads to one address at most.
-    let mut holders: HashMap<Box<[u8]>, Option<([u8; 6], String)>> = HashMap::new();
+    let mut holders: HashMap<Box<[u8]>, NameHolder> = HashMap::new();
     for (mac, name, _) in departed.iter().flatten() {
         away.insert(*mac);
         if let Some(key) = hostname_key(name.as_bytes(), &mut buf) {
-            holders.insert(key.into(), None);
+            holders.insert(key.into(), NameHolder::Nobody);
         }
     }
     if !away.is_empty() {
@@ -72,9 +81,11 @@ pub(super) fn rotations(
             else {
                 continue;
             };
-            if vendors.is_random(lease.mac) && !listed.contains(&lease.mac) {
-                *holder = Some((lease.mac, name));
-            }
+            let stranger = vendors.is_random(lease.mac) && !listed.contains(&lease.mac);
+            *holder = match holder {
+                NameHolder::Nobody if stranger => NameHolder::Stranger(lease.mac, name),
+                _ => NameHolder::Taken,
+            };
         }
     }
     departed
@@ -85,11 +96,13 @@ pub(super) fn rotations(
                 .filter(|(from, ..)| away.contains(from))
                 .filter_map(|(from, name, left_at)| {
                     let key = hostname_key(name.as_bytes(), &mut buf)?;
-                    let (to, hostname) = holders.get(key)?.clone()?;
+                    let NameHolder::Stranger(to, hostname) = holders.get(key)? else {
+                        return None;
+                    };
                     Some(Rotation {
                         from,
-                        to,
-                        hostname,
+                        to: *to,
+                        hostname: hostname.clone(),
                         left_at,
                     })
                 })

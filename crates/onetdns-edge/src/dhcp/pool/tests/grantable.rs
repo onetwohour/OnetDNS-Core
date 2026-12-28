@@ -63,3 +63,48 @@ fn a_full_table_replaces_an_offer_a_request_would_not_get() {
     );
     assert_eq!(pool.dynamic_entries(), CAP);
 }
+
+#[test]
+/// An offer keeps its address for its whole time, also past a lease that ends sooner; a lease that
+/// outlasts the offer keeps the address with no entry of its own.
+fn an_offer_outlasts_a_lease_that_ends_sooner() {
+    let server = Some(cfg().server_ip.octets());
+    for reserved in [false, true] {
+        let c = DhcpConfig {
+            lease_secs: 10,
+            ..cfg()
+        };
+        let mut pool = LeasePool::new(&c);
+        let (identity, mac) = (identity_for(1), mac_for(1));
+        let ip = u32::from(Ipv4Addr::new(192, 168, 1, if reserved { 200 } else { 100 }));
+        if reserved {
+            pool.add_reservation(identity.clone(), ip, None)
+                .unwrap()
+                .write()
+                .unwrap();
+        }
+        assert!(pool.commit(&identity, mac, ip, None));
+        let offer = handle(&discover(mac), &mut pool, &c).unwrap();
+        assert_eq!(u32::from(offer.yiaddr), ip);
+
+        pool.cleanup_expired(uptime().as_secs() + 10);
+        assert!(!pool.holds_lease(&identity, ip));
+        let ack = handle(&request(mac, offer.yiaddr.octets(), server), &mut pool, &c).unwrap();
+        assert_eq!(
+            ack.msg_type(),
+            Some(ACK),
+            "예약 {reserved}: OFFER 가 임대와 함께 끝났습니다"
+        );
+    }
+
+    let c = cfg();
+    let mut pool = LeasePool::new(&c);
+    let ip = u32::from(Ipv4Addr::new(192, 168, 1, 100));
+    assert!(pool.commit(&identity_for(1), mac_for(1), ip, None));
+    handle(&discover(mac_for(1)), &mut pool, &c).unwrap();
+    assert_eq!(
+        pool.dynamic_entries(),
+        1,
+        "OFFER 보다 오래 가는 임대에 OFFER 항목을 따로 만들었습니다"
+    );
+}

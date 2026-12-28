@@ -119,9 +119,10 @@ fn large_lease_lifetime_keeps_rfc_renewal_timers() {
         assert_eq!((preferred, valid), (lease, lease));
         assert!(t1 <= t2 && t2 <= valid);
     }
-    assert_eq!(lease_expiry(123, u32::MAX), u64::MAX);
+    let now = std::time::Duration::from_secs(123);
+    assert_eq!(lease_expiry(now, u32::MAX), u64::MAX);
     assert_eq!(
-        lease_expiry(123, u32::MAX - 1),
+        lease_expiry(now, u32::MAX - 1),
         123 + u64::from(u32::MAX - 1)
     );
 }

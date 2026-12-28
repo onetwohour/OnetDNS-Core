@@ -12,7 +12,7 @@ use super::addresses::AddressUse;
 use super::departed::Departed;
 use super::ended::{End, Ended};
 use super::holders::LeaseHolders;
-use super::message::{valid_hostname, ClientIdentity};
+use super::message::{valid_host_label, valid_hostname, ClientIdentity};
 use super::names::{hostname_key, LeaseNameIndex, LeaseNames, NameMap, MAX_HOSTNAME};
 use super::store::{
     lease_file_text, load_leases, push_lease_line, push_removal_line, read_edited_reservations,
@@ -34,6 +34,9 @@ fn lease_expiry(now: u64, lease: u32) -> u64 {
         now.saturating_add(u64::from(lease))
     }
 }
+
+/// How long an offered address is kept for the client.
+pub(crate) const OFFER_SECS: u64 = 60;
 
 /// The most leases the dynamic range holds at once: its addresses.
 fn range_len(cfg: &DhcpConfig) -> usize {
@@ -741,13 +744,29 @@ impl LeasePool {
             .collect();
     }
 
+    /// Keeps `ip` for the client for an offer's time: its lease on `ip` while that lasts, and an
+    /// offer of its own past that, given room.
+    pub(super) fn offer(&mut self, identity: &ClientIdentity, xid: u32, ip: u32) -> bool {
+        let now = uptime().as_secs();
+        self.cleanup_expired(now);
+        let leased = self
+            .leases
+            .get(identity)
+            .filter(|lease| lease.ip == ip)
+            .map(|lease| lease.expiry);
+        if leased.is_some_and(|expiry| expiry >= now.saturating_add(OFFER_SECS)) {
+            return true;
+        }
+        self.hold_offer(identity, xid, ip) || leased.is_some()
+    }
+
     pub(crate) fn hold_offer(&mut self, identity: &ClientIdentity, xid: u32, ip: u32) -> bool {
         let now = uptime().as_secs();
         self.cleanup_expired(now);
         if !self.offers.contains_key(identity) && !self.admit_dynamic_after_removing(0) {
             return false;
         }
-        let expiry = now.saturating_add(60);
+        let expiry = now.saturating_add(OFFER_SECS);
         match self.offers.insert(identity.clone(), (ip, xid, expiry)) {
             Some((old_ip, _, _)) if old_ip != ip => {
                 self.address_use.vacate(old_ip);
@@ -905,10 +924,10 @@ impl LeasePool {
         }
         if hostname
             .as_deref()
-            .is_some_and(|value| !valid_hostname(value))
+            .is_some_and(|value| !valid_host_label(value))
         {
             return Err(
-                "hostname must be 1 to 255 bytes and cannot contain spaces or control characters"
+                "hostname must be one DNS label of 1 to 63 bytes without dots, spaces or control characters"
                     .to_string(),
             );
         }
@@ -1092,10 +1111,16 @@ impl LeasePool {
                 return false;
             }
         }
+        // A lease shorter than the one the client holds reaches it only if this ACK does.
+        let held = self
+            .leases
+            .get(identity)
+            .filter(|lease| lease.ip == ip)
+            .map_or(0, |lease| lease.expiry);
         let lease = Lease {
             mac,
             ip,
-            expiry: lease_expiry(now, self.lease_secs),
+            expiry: lease_expiry(now, self.lease_secs).max(held),
             hostname,
             changed: self.next_change(identity),
         };

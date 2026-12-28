@@ -97,8 +97,7 @@ pub fn handle(req: &DhcpMessage, pool: &mut LeasePool, cfg: &DhcpConfig) -> Opti
     match classify_client_action(req, cfg.server_ip)? {
         ClientAction::Discover => {
             let ip = pool.allocate(&identity)?;
-            // The client's lease already holds its address; an offer would take a second place.
-            if !pool.holds_lease(&identity, ip) && !pool.hold_offer(&identity, req.xid, ip) {
+            if !pool.offer(&identity, req.xid, ip) {
                 return None;
             }
             Some(build_reply(req, OFFER, Ipv4Addr::from(ip), cfg))

@@ -136,3 +136,25 @@ fn an_address_another_identity_still_leases_has_not_left() {
         vec![Vec::new()]
     );
 }
+
+#[test]
+/// A static assignment can give a second lease the same name, and then the name points at no one
+/// device, whether that lease comes before or after the device's own.
+fn a_name_two_leases_hold_proposes_nothing() {
+    let random_after = ([0x06, 0xa1, 0x19, 0, 0, 3], 150);
+    let vendor_before = ([0x00, 0x11, 0x22, 0, 0, 4], 100);
+    for (twin, last) in [random_after, vendor_before] {
+        let mut pool = rotated(PHONE_NOW, "phone");
+        let identity = ClientIdentity::Hardware(twin);
+        pool.add_reservation(identity.clone(), address(last), Some("phone".into()))
+            .unwrap()
+            .write()
+            .unwrap();
+        assert!(pool.commit(&identity, twin, address(last), None));
+        assert_eq!(
+            found(&[client("phone", &["da:a1:19:00:00:01"])], &pool),
+            vec![Vec::new()],
+            "이름이 같은 두 기기 가운데 하나를 골랐습니다: {twin:02x?}"
+        );
+    }
+}

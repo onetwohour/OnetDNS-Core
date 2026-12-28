@@ -220,6 +220,28 @@ impl<'a> IaNa<'a> {
     }
 }
 
+/// The client's DUID in a Reply, with the IAID and address of each lease the Reply gives.
+pub(super) fn leases_in(
+    reply: &[u8],
+) -> Option<(&[u8], impl Iterator<Item = ([u8; 4], u128)> + '_)> {
+    let (&[kind, ..], options) = reply.split_first_chunk::<4>()?;
+    if kind != REPLY {
+        return None;
+    }
+    let (_, duid) = Options(options)
+        .flatten()
+        .find(|(code, _)| *code == OPT_CLIENT_ID)?;
+    let leases = Options(options)
+        .flatten()
+        .filter(|(code, _)| *code == OPT_IA_NA)
+        .filter_map(|(_, data)| IaNa::parse(data))
+        .flat_map(|ia| {
+            let iaid = ia.iaid;
+            ia.addresses().map(move |ip| (iaid, ip))
+        });
+    Some((duid, leases))
+}
+
 /// A reply as far as it is written.
 pub(super) struct Reply(Vec<u8>);
 

@@ -4,17 +4,18 @@
 use std::collections::{HashMap, HashSet};
 use std::net::Ipv6Addr;
 use std::path::Path;
+use std::time::Duration;
 
 use onetdns_core::memory::{map_entry_bytes, Holder};
 use onetdns_core::shrink_if_sparse;
 use onetdns_core::{to_hex, uptime, Clocks};
 
-use super::message::{valid_duid, MAX_DUID_LEN};
+use super::message::{leases_in, valid_duid, MAX_DUID_LEN};
 use super::store::{
     lease_file_text, load_leases6, push_lease_line, push_removal_line, read_leases6, write_leases,
 };
 use super::Dhcp6Config;
-use crate::dhcp::FreeAddresses;
+use crate::dhcp::{FreeAddresses, OFFER_SECS};
 use crate::lease_log::LeaseLog;
 
 /// The most one binding or declined address holds. A binding holds the most: its slots, the key of
@@ -29,9 +30,6 @@ const ENTRY_BYTES: usize = map_entry_bytes::<(Box<[u8]>, Binding)>()
 fn state_cap() -> usize {
     Holder::DhcpLeases.bytes() / 2 / ENTRY_BYTES
 }
-
-/// How long an advertised address is kept for the IA.
-const OFFER_SECS: u64 = 60;
 
 /// An identity association (IA) as the key of its binding: the client's DUID, then the IAID.
 pub(super) struct Ia {
@@ -72,12 +70,15 @@ pub(super) struct Binding {
     pub(super) leased: bool,
 }
 
-/// An infinite lease on the wire stays a never-expiring time internally.
-pub(super) fn lease_expiry(now: u64, lease: u32) -> u64 {
+/// The uptime second a lease given at `now` ends, rounded up so the address is held for the whole
+/// lifetime. An infinite lease on the wire stays a never-expiring time internally.
+pub(super) fn lease_expiry(now: Duration, lease: u32) -> u64 {
     if lease == u32::MAX {
         u64::MAX
     } else {
-        now.saturating_add(u64::from(lease))
+        now.as_secs()
+            .saturating_add(u64::from(now.subsec_nanos() != 0))
+            .saturating_add(u64::from(lease))
     }
 }
 
@@ -358,14 +359,20 @@ impl Lease6Pool {
 
     /// Leases the IA the address it holds, for a full lease from now, if `may` allows it.
     pub(super) fn lease(&mut self, ia: &Ia, may: impl FnOnce(&Binding) -> bool) -> Option<u128> {
-        let now = uptime().as_secs();
-        self.cleanup_expired(now);
+        let now = uptime();
+        self.cleanup_expired(now.as_secs());
         let binding = self
             .bindings
             .get_mut(ia.key())
             .filter(|binding| may(binding))?;
+        let expiry = lease_expiry(now, self.lease_secs);
+        // A lifetime shorter than the one the client holds reaches it only if this reply does.
+        binding.expiry = if binding.leased {
+            binding.expiry.max(expiry)
+        } else {
+            expiry
+        };
         binding.leased = true;
-        binding.expiry = lease_expiry(now, self.lease_secs);
         self.next_expiry = self.next_expiry.min(binding.expiry);
         if let Some(log) = &mut self.log {
             log.note(|text, clocks| push_lease_line(text, clocks, ia.key(), binding));
@@ -385,8 +392,8 @@ impl Lease6Pool {
     /// Holds back the address the IA holds, if `may` allows it: the client found another device
     /// using it. No IA gets the address until a lease given now would end.
     pub(super) fn decline(&mut self, ia: &Ia, may: impl FnOnce(&Binding) -> bool) -> bool {
-        let now = uptime().as_secs();
-        let Some(ip) = self.unbind(now, ia, may) else {
+        let now = uptime();
+        let Some(ip) = self.unbind(now.as_secs(), ia, may) else {
             return false;
         };
         let expiry = lease_expiry(now, self.lease_secs);
@@ -455,6 +462,24 @@ impl Lease6Pool {
         self.log
             .as_mut()?
             .stage(bindings.len(), |clocks| lease_file_text(clocks, bindings))
+    }
+
+    /// DHCPv6 lifetimes count from the reply, which goes out after the lease file write: the
+    /// leases in `replies` hold their addresses for a full lifetime from now.
+    pub(super) fn count_from_now<'a>(&mut self, replies: impl IntoIterator<Item = &'a [u8]>) {
+        let expiry = lease_expiry(uptime(), self.lease_secs);
+        for (duid, leases) in replies.into_iter().filter_map(leases_in) {
+            for (iaid, ip) in leases {
+                let Some(ia) = Ia::new(duid, iaid) else {
+                    continue;
+                };
+                if let Some(binding) = self.bindings.get_mut(ia.key()) {
+                    if binding.leased && binding.ip == ip {
+                        binding.expiry = binding.expiry.max(expiry);
+                    }
+                }
+            }
+        }
     }
 }
 

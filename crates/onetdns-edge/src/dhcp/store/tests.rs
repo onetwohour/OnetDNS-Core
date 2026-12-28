@@ -320,3 +320,37 @@ fn an_older_reservation_save_does_not_undo_a_newer_one() {
         "늦게 도착한 이전 저장이 삭제를 되돌렸습니다"
     );
 }
+
+#[test]
+/// A static assignment's name is one DNS label, which its lease answers to under the local domain.
+/// A lease keeps the name its client sent.
+fn a_static_assignment_takes_a_name_of_one_label() {
+    let dir = ScratchDir::new();
+    let path = dir.join("label.txt");
+    let ip = u32::from(Ipv4Addr::new(192, 168, 1, 50));
+    let longest = "a".repeat(63);
+    let longer = "a".repeat(64);
+    for (name, taken) in [
+        ("printer", true),
+        (longest.as_str(), true),
+        ("printer.office", false),
+        (longer.as_str(), false),
+    ] {
+        let line = format!("mac:aabbccddee01 192.168.1.50 hostname={name}");
+        std::fs::write(&path, format!("{RESERVATION_HEADER}{line}\n")).unwrap();
+        assert_eq!(read_reservations(&path).is_ok(), taken, "파일: {name}");
+        let added = LeasePool::new(&cfg()).add_reservation(identity_for(1), ip, Some(name.into()));
+        assert_eq!(added.is_ok(), taken, "API: {name}");
+    }
+
+    let line = format!(
+        "mac:aabbccddee01 aabbccddee01 192.168.1.100 {} hostname=laptop.home",
+        unix_now() + 3_600
+    );
+    std::fs::write(&path, format!("{LEASE_HEADER}{line}\n")).unwrap();
+    let names: Vec<_> = load_leases(&path)
+        .into_values()
+        .map(|lease| lease.hostname)
+        .collect();
+    assert_eq!(names, [Some("laptop.home".to_string())]);
+}

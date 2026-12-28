@@ -501,22 +501,49 @@ fn runtime_dynamic_state_has_one_shared_cardinality_limit() {
 }
 
 #[test]
-/// Renewing takes no new place, so a client that holds a lease is answered when the budget is full.
+/// Renewing takes no new place, so a client that holds a lease is answered when the budget is full,
+/// also when the lease ends before an offer would.
 fn a_full_table_still_answers_a_client_renewing_its_lease() {
-    let c = cfg();
-    let mut pool = capped(&c);
-    let mac = mac_for(0);
-    let held = Ipv4Addr::new(192, 168, 1, 100);
-    assert!(pool.commit(&identity_for(0), mac, u32::from(held), None));
-    fill_offers(&mut pool, 0);
+    for lease_secs in [3600, 10] {
+        let c = DhcpConfig {
+            lease_secs,
+            ..cfg()
+        };
+        let mut pool = capped(&c);
+        let mac = mac_for(0);
+        let held = Ipv4Addr::new(192, 168, 1, 100);
+        assert!(pool.commit(&identity_for(0), mac, u32::from(held), None));
+        fill_offers(&mut pool, 0);
 
-    let offer =
-        handle(&discover(mac), &mut pool, &c).expect("임대를 가진 클라이언트에 답하지 않았다");
-    assert_eq!((offer.msg_type(), offer.yiaddr), (Some(OFFER), held));
-    let selecting = request(mac, held.octets(), Some(c.server_ip.octets()));
-    let ack = handle(&selecting, &mut pool, &c).unwrap();
-    assert_eq!((ack.msg_type(), ack.yiaddr), (Some(ACK), held));
-    assert_eq!(pool.dynamic_entries(), CAP);
+        let offer = handle(&discover(mac), &mut pool, &c)
+            .unwrap_or_else(|| panic!("{lease_secs}초 임대를 가진 클라이언트에 답하지 않았다"));
+        assert_eq!((offer.msg_type(), offer.yiaddr), (Some(OFFER), held));
+        let selecting = request(mac, held.octets(), Some(c.server_ip.octets()));
+        let ack = handle(&selecting, &mut pool, &c).unwrap();
+        assert_eq!((ack.msg_type(), ack.yiaddr), (Some(ACK), held));
+        assert_eq!(pool.dynamic_entries(), CAP);
+    }
+}
+
+#[test]
+/// A renewal under a shorter lease reaches the client only if its ACK does, so the address stays
+/// held until the lease the client already has would end.
+fn a_shorter_lease_holds_the_address_until_the_one_given_before() {
+    let mut c = cfg();
+    let mut pool = LeasePool::new(&c);
+    let (identity, ip) = (identity_for(0), u32::from(Ipv4Addr::new(192, 168, 1, 100)));
+    let expiry = |pool: &LeasePool| pool.leases.get(&identity_for(0)).map(|lease| lease.expiry);
+    assert!(pool.commit(&identity, mac_for(0), ip, None));
+    let given = expiry(&pool);
+
+    c.lease_secs = 60;
+    pool.reconfigure(&c).unwrap().write().unwrap();
+    assert!(pool.commit(&identity, mac_for(0), ip, None));
+    assert_eq!(
+        expiry(&pool),
+        given,
+        "줄인 임대가 기기에 닿기 전에 주소를 내줄 수 있습니다"
+    );
 }
 
 #[test]

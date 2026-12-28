@@ -85,6 +85,8 @@ pub fn spawn_dhcp6(
                     }
                 }
                 save_unlocked(&pool);
+                pool.lock_recover()
+                    .count_from_now(replies.iter().map(|(_, reply)| reply.as_slice()));
                 for (destination, reply) in replies.drain(..) {
                     if let Err(error) = sock.send_to(&reply, destination) {
                         onetdns_core::warn!(event = "dhcp6.send_failed", peer = %destination, %error, "Failed to send a DHCPv6 reply; the device will not get an address");

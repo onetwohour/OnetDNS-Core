@@ -5,7 +5,7 @@ use std::net::Ipv4Addr;
 
 use onetdns_core::{from_hex_array, push_hex, state_line, Clocks};
 
-use super::message::{valid_hostname, ClientIdentity};
+use super::message::{valid_host_label, valid_hostname, ClientIdentity};
 use super::Lease;
 use crate::lease_log::{corrupted, read_complete};
 use crate::ordered_file::{OrderedFile, StagedWrite};
@@ -213,6 +213,12 @@ fn parse_reservations(
         ) else {
             return Err(bad());
         };
+        if hostname
+            .as_deref()
+            .is_some_and(|name| !valid_host_label(name))
+        {
+            return Err(bad());
+        }
         if out.insert(identity, (u32::from(ip), hostname)).is_some() {
             return Err(format!(
                 "Line {line_no} of the DHCP static assignment file ({shown}) repeats a client listed earlier"

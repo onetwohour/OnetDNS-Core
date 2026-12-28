@@ -306,6 +306,14 @@ pub fn valid_hostname(value: &str) -> bool {
             .all(|character| !character.is_control() && !character.is_whitespace())
 }
 
+/// RFC 1035 caps a DNS label at 63 bytes.
+const MAX_LABEL: usize = 63;
+
+/// A name a lease answers to under the local domain, forward and reverse: one DNS label.
+pub fn valid_host_label(value: &str) -> bool {
+    value.len() <= MAX_LABEL && !value.contains('.') && valid_hostname(value)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 /// The one key a DHCPv4 binding belongs to.
 pub enum ClientIdentity {

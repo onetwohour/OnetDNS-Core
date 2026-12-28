@@ -1,5 +1,6 @@
 use super::*;
-use crate::dhcp6::testing::{cfg, ia};
+use crate::dhcp6::message::{ADVERTISE, OPT_CLIENT_ID, REPLY};
+use crate::dhcp6::testing::{cfg, ia, ia_na_option, Message};
 use onetdns_core::test_scratch::ScratchDir;
 use onetdns_core::unix_now;
 
@@ -140,8 +141,74 @@ fn bindings_end_when_they_expire() {
 
     pool.offer(&ia);
     pool.lease(&ia, |_| true);
-    pool.cleanup_expired(uptime().as_secs() + u64::from(c.lease_secs));
+    // The lease counts from the next whole second.
+    pool.cleanup_expired(uptime().as_secs() + u64::from(c.lease_secs) + 1);
     assert!(pool.bindings.is_empty());
+}
+
+#[test]
+/// The uptime clock reads finer than seconds, so a lease given within a second lasts its whole
+/// lifetime.
+fn a_lease_given_within_a_second_lasts_its_whole_lifetime() {
+    assert_eq!(lease_expiry(Duration::from_millis(100_980), 1), 102);
+    assert_eq!(lease_expiry(Duration::from_secs(100), 1), 101);
+}
+
+#[test]
+/// A Reply waits for the lease file write, and the client counts its lifetime from the Reply, so
+/// the leases a Reply gives count from when it goes out. An Advertise leases nothing.
+fn the_leases_a_reply_gives_count_from_when_it_goes_out() {
+    let c = cfg();
+    let mut pool = Lease6Pool::new(&c);
+    let (duid, iaid) = (b"client".as_slice(), [0, 0, 0, 1]);
+    let ia = ia(duid, iaid);
+    let ip = pool.offer(&ia).unwrap();
+    pool.lease(&ia, |_| true);
+    let decided = uptime().as_secs() + 1;
+    pool.bindings.get_mut(ia.key()).unwrap().expiry = decided;
+    let message = |msg_type, address: u128| {
+        Message {
+            msg_type,
+            txid: [1, 2, 3],
+            options: vec![
+                (OPT_CLIENT_ID, duid.to_vec()),
+                ia_na_option(iaid, Ipv6Addr::from(address)),
+            ],
+        }
+        .encode()
+    };
+
+    pool.count_from_now([
+        message(ADVERTISE, ip).as_slice(),
+        message(REPLY, ip + 1).as_slice(),
+    ]);
+    assert_eq!(pool.bindings[ia.key()].expiry, decided);
+    pool.count_from_now([message(REPLY, ip).as_slice()]);
+    assert!(
+        pool.bindings[ia.key()].expiry >= uptime().as_secs() + u64::from(c.lease_secs),
+        "응답이 나간 때부터 수명을 세지 않았습니다"
+    );
+}
+
+#[test]
+/// A renewal under a shorter lifetime reaches the client only if its Reply does, so the address
+/// stays held until the lease the client already has would end.
+fn a_shorter_lifetime_holds_the_address_until_the_one_given_before() {
+    let mut c = cfg();
+    let mut pool = Lease6Pool::new(&c);
+    let ia = ia(b"client", [0; 4]);
+    pool.offer(&ia);
+    pool.lease(&ia, |_| true);
+    let given = pool.bindings[ia.key()].expiry;
+
+    c.lease_secs = 60;
+    pool.reconfigure(&c).unwrap();
+    pool.lease(&ia, |_| true);
+    assert_eq!(
+        pool.bindings[ia.key()].expiry,
+        given,
+        "줄인 수명이 기기에 닿기 전에 주소를 내줄 수 있습니다"
+    );
 }
 
 #[test]
@@ -340,7 +407,8 @@ fn a_declined_address_is_held_back_for_a_lease_time() {
 
     let before = uptime().as_secs();
     assert!(pool.decline(&ia, |_| true));
-    let after = uptime().as_secs();
+    // A lease given now counts from the next whole second.
+    let after = uptime().as_secs() + 1;
     let lease = u64::from(c.lease_secs);
     assert!(pool.bindings.is_empty());
     assert!((before + lease..=after + lease).contains(&pool.declined[&ip]));

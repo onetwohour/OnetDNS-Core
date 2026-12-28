@@ -8,11 +8,12 @@ use onetdns_proto::{Message, Name, RData, Record, RecordType};
 
 use super::{answer_message, outcome_to_option};
 use crate::native::{ResolveOutcome, Resolver};
-use onetdns_edge::dhcp::{hostname_key, LeaseNameIndex, MAX_HOSTNAME};
+use onetdns_edge::dhcp::{hostname_key, valid_host_label, LeaseNameIndex, MAX_HOSTNAME};
 
 /// A question lease data can answer.
 enum LeaseQuestion<'a> {
-    /// A or AAAA for a name one label under the local domain; holds that label.
+    /// A or AAAA for a name one label under the local domain, with no dot in the label; holds that
+    /// label.
     Host(&'a [u8]),
     /// PTR for an IPv4 reverse name.
     Reverse(Ipv4Addr),
@@ -25,7 +26,8 @@ fn lease_question<'a>(qname: &'a [u8], qtype: u16, domain: &[u8]) -> Option<Leas
         RecordType::A | RecordType::AAAA => {
             let len = usize::from(*qname.first()?);
             let (label, rest) = qname.get(1..)?.split_at_checked(len)?;
-            (len != 0 && rest.eq_ignore_ascii_case(domain)).then_some(LeaseQuestion::Host(label))
+            let host = len != 0 && !label.contains(&b'.') && rest.eq_ignore_ascii_case(domain);
+            host.then_some(LeaseQuestion::Host(label))
         }
         RecordType::PTR => ipv4_reverse(qname).map(LeaseQuestion::Reverse),
         _ => None,
@@ -146,6 +148,9 @@ impl DhcpDnsLayer {
                 let (host, expiry) = {
                     let names = self.names.read();
                     let (host, expiry) = names.hostname(ip)?;
+                    if !valid_host_label(host) {
+                        return None;
+                    }
                     (host.as_bytes().to_vec(), expiry)
                 };
                 let ttl = self.lease_ttl(expiry, now)?;
@@ -193,12 +198,10 @@ mod tests {
     use onetdns_proto::{Message, Name, RData, RecordType};
 
     use crate::native::Resolver;
+    use onetdns_edge::dhcp::{ClientIdentity, DhcpConfig, LeasePool};
 
-    #[test]
-    #[expect(clippy::too_many_lines)]
-    fn dhcp_dns_forward_reverse_and_delegate() {
-        use onetdns_edge::dhcp::{ClientIdentity, DhcpConfig, LeasePool};
-        let dc = DhcpConfig {
+    fn pool() -> LeasePool {
+        LeasePool::new(&DhcpConfig {
             server_ip: Ipv4Addr::new(192, 168, 1, 1),
             range_start: Ipv4Addr::new(192, 168, 1, 100),
             range_end: Ipv4Addr::new(192, 168, 1, 200),
@@ -212,8 +215,13 @@ mod tests {
             dnr: Vec::new(),
             lease_file: None,
             static_file: None,
-        };
-        let mut pool = LeasePool::new(&dc);
+        })
+    }
+
+    #[test]
+    #[expect(clippy::too_many_lines)]
+    fn dhcp_dns_forward_reverse_and_delegate() {
+        let mut pool = pool();
         let first_mac = [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff];
         pool.commit(
             &ClientIdentity::Hardware(first_mac),
@@ -334,6 +342,32 @@ mod tests {
             inner.calls.load(Ordering::SeqCst),
             before + 2,
             "반납한 임대의 이름과 역방향 이름은 더 답하지 않아야 합니다"
+        );
+    }
+
+    #[test]
+    /// A lease answers to its name, forward and reverse, only when the name is one label.
+    fn a_name_that_is_not_one_label_has_no_records() {
+        let mut pool = pool();
+        let mac = [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff];
+        let ip = u32::from(Ipv4Addr::new(192, 168, 1, 123));
+        let identity = ClientIdentity::Hardware(mac);
+        assert!(pool.commit(&identity, mac, ip, Some("my.host".to_string())));
+        let inner = Mock::new(9, 0);
+        let layer = DhcpDnsLayer::new(
+            inner.clone() as Arc<dyn Resolver>,
+            pool.names(),
+            "lan",
+            Arc::new(AtomicU32::new(17)),
+        );
+
+        let dotted = Name::from_labels(vec![b"my.host".to_vec(), b"lan".to_vec()]).unwrap();
+        let _ = layer.resolve(&Message::query(2, dotted, RecordType::A));
+        let _ = layer.resolve(&query("123.1.168.192.in-addr.arpa", RecordType::PTR));
+        assert_eq!(
+            inner.calls.load(Ordering::SeqCst),
+            2,
+            "한 레이블이 아닌 이름에 임대가 답했습니다"
         );
     }
 

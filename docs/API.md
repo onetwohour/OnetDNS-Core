@@ -1135,7 +1135,7 @@ DHCP leases and static assignments.
 | GET | `/v1/dhcp/leases` | read-only | Active DHCP leases. IPv4 entries include the binding identity, last MAC, the vendor and hostname when known, and `random`: whether the device made the MAC up, which is locally administered and in no vendor block the server knows |
 | POST | `/v1/dhcp/leases` | admin | Apply DHCP bindings sent by a peer node in a high-availability setup (admin only). Accepts one object or an array. `changed` is the Unix millisecond of the change that made a binding, and only a binding newer than the one held here applies; a lease that ended early has `ended` and no mac, ip or hostname. Rejects the whole request if any entry is malformed |
 | GET | `/v1/dhcp/static` | read-only | DHCP static assignments (fixed IP per mac:&lt;hex&gt; or id:&lt;hex&gt; identity) |
-| POST | `/v1/dhcp/static` | admin | Add or change a DHCP static assignment (admin only). Applies to the pool immediately and saves to file |
+| POST | `/v1/dhcp/static` | admin | Add or change a DHCP static assignment (admin only). hostname is one DNS label of up to 63 bytes. Applies to the pool immediately and saves to file |
 | DELETE | `/v1/dhcp/static` | admin | Delete a DHCP static assignment (admin only) |
 
 #### `GET /v1/dhcp/leases`

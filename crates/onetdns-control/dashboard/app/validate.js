@@ -11,11 +11,13 @@ function validIp(value){
   return ipv4||validIpv6(v);
 }
 function validPort(p){return /^\d+$/.test(String(p))&&Number(p)>=1&&Number(p)<=65535;}
+/** One host name label of up to 63 letters, digits and inner hyphens. */
+function validHostLabel(label){return /^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$/.test(label);}
 function validDomain(value,allowWildcard=false){
   let v=String(value||'').trim().replace(/\.$/,'');
   if(allowWildcard&&v.startsWith('*.'))v=v.slice(2);
   if(!v||v.length>253||v.includes('..'))return false;
-  return v.split('.').every(label=>label.length<=63&&/^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$/.test(label));
+  return v.split('.').every(label=>validHostLabel(label));
 }
 /** Any name the server takes, such as an alias target; host names allow no underscore. */
 function validDnsName(value){
