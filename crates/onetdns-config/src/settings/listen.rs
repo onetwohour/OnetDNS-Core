@@ -118,32 +118,8 @@ impl Config {
             }
         }
 
-        let mut tcp_addrs: Vec<(SocketAddr, &str)> = Vec::new();
-        let mut udp_addrs: Vec<(SocketAddr, &str)> = Vec::new();
-        if self.do_tcp {
-            tcp_addrs.extend(self.listen.iter().map(|a| (*a, "listen(TCP)")));
-        }
-        if self.do_udp {
-            udp_addrs.extend(self.listen.iter().map(|a| (*a, "listen(UDP)")));
-        }
-        tcp_addrs.extend(self.listen_dot.iter().map(|a| (*a, "listen_dot")));
-        tcp_addrs.extend(self.listen_doh.iter().map(|a| (*a, "listen_doh")));
-        udp_addrs.extend(self.listen_doq.iter().map(|a| (*a, "listen_doq")));
-        udp_addrs.extend(self.listen_doh3.iter().map(|a| (*a, "listen_doh3")));
-        // DNSCrypt opens each address for both UDP and TCP; comparing one side would let a config
-        // pass and then silently lose a listener at startup.
-        udp_addrs.extend(self.listen_dnscrypt.iter().map(|a| (*a, "listen_dnscrypt")));
-        tcp_addrs.extend(self.listen_dnscrypt.iter().map(|a| (*a, "listen_dnscrypt")));
-        if let Some(addr) = self.control_listen {
-            tcp_addrs.push((addr, "control_listen"));
-        }
-        // A shared address is opened by the DoH listener.
-        if let Some(addr) = self
-            .control_listen_https
-            .filter(|_| self.shared_dashboard_addr().is_none())
-        {
-            tcp_addrs.push((addr, "control_listen_https"));
-        }
+        let (mut tcp_addrs, udp_addrs) = self.dns_listen_addrs();
+        tcp_addrs.extend(self.dashboard_addrs());
         for (addr, label) in tcp_addrs.iter().chain(udp_addrs.iter()) {
             if addr.port() == 0 {
                 return Err(ConfigError::Invalid(format!(
@@ -184,6 +160,57 @@ impl Config {
         }
         Ok(())
     }
+
+    /// The addresses DNS listeners open, TCP then UDP, each with the key that names it. DNSCrypt
+    /// opens both.
+    pub fn dns_listen_addrs(&self) -> ListenAddrs {
+        let mut tcp: Vec<(SocketAddr, &'static str)> = Vec::new();
+        let mut udp: Vec<(SocketAddr, &'static str)> = Vec::new();
+        if self.do_tcp {
+            tcp.extend(self.listen.iter().map(|a| (*a, "listen(TCP)")));
+        }
+        if self.do_udp {
+            udp.extend(self.listen.iter().map(|a| (*a, "listen(UDP)")));
+        }
+        tcp.extend(self.listen_dot.iter().map(|a| (*a, "listen_dot")));
+        tcp.extend(self.listen_doh.iter().map(|a| (*a, "listen_doh")));
+        udp.extend(self.listen_doq.iter().map(|a| (*a, "listen_doq")));
+        udp.extend(self.listen_doh3.iter().map(|a| (*a, "listen_doh3")));
+        udp.extend(self.listen_dnscrypt.iter().map(|a| (*a, "listen_dnscrypt")));
+        tcp.extend(self.listen_dnscrypt.iter().map(|a| (*a, "listen_dnscrypt")));
+        (tcp, udp)
+    }
+
+    /// The TCP addresses the dashboard's own listeners open, with their keys. DoH opens a shared
+    /// one.
+    pub fn dashboard_addrs(&self) -> impl Iterator<Item = (SocketAddr, &'static str)> {
+        let https = self
+            .control_listen_https
+            .filter(|_| self.shared_dashboard_addr().is_none());
+        let http = self.control_listen.map(|addr| (addr, "control_listen"));
+        http.into_iter()
+            .chain(https.map(|addr| (addr, "control_listen_https")))
+    }
+}
+
+/// TCP then UDP addresses with the keys that name them.
+pub type ListenAddrs = (
+    Vec<(SocketAddr, &'static str)>,
+    Vec<(SocketAddr, &'static str)>,
+);
+
+/// Whether listeners on `a` and `b` take the same port: the same address, or a wildcard that
+/// covers the other, the IPv6 one covering IPv4 as well.
+pub fn bind_overlap(a: SocketAddr, b: SocketAddr) -> bool {
+    if a.port() != b.port() {
+        return false;
+    }
+    let (a_ip, b_ip) = (a.ip().to_canonical(), b.ip().to_canonical());
+    let same_family = a_ip.is_ipv4() == b_ip.is_ipv4();
+    let dual_stack_wildcard =
+        a_ip.is_ipv6() && a_ip.is_unspecified() || b_ip.is_ipv6() && b_ip.is_unspecified();
+    a_ip == b_ip
+        || (a_ip.is_unspecified() || b_ip.is_unspecified()) && (same_family || dual_stack_wildcard)
 }
 
 /// An `https://` upstream URL with the path proxy requests must name exactly.
@@ -219,18 +246,8 @@ fn first_bind_conflict(addrs: &[(SocketAddr, &str)]) -> Option<String> {
         for j in (i + 1)..addrs.len() {
             let (a, la) = addrs[i];
             let (b, lb) = addrs[j];
-            if a.port() != b.port() {
-                continue;
-            }
-            let a_ip = a.ip().to_canonical();
-            let b_ip = b.ip().to_canonical();
-            let same_family = a_ip.is_ipv4() == b_ip.is_ipv4();
-            let dual_stack_wildcard =
-                a_ip.is_ipv6() && a_ip.is_unspecified() || b_ip.is_ipv6() && b_ip.is_unspecified();
-            let overlap = a_ip == b_ip
-                || (a_ip.is_unspecified() || b_ip.is_unspecified())
-                    && (same_family || dual_stack_wildcard);
-            if overlap {
+            if bind_overlap(a, b) {
+                let (a_ip, b_ip) = (a.ip().to_canonical(), b.ip().to_canonical());
                 if a_ip == b_ip {
                     return Some(format!(
                         "Listening address conflict: {la}={a} and {lb}={b} are the same address"

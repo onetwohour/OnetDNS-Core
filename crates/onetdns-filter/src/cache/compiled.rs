@@ -11,9 +11,10 @@ use super::codec::{
     Decoder, Encoder, MAX_ITEMS,
 };
 use super::rules::{
-    decode_client_rule, decode_local_zones, decode_rewrite_set, decode_rewrite_target,
-    decode_rewrite_value, decode_rpz_ip, decode_verdict, encode_client_rule, encode_local_zones,
-    encode_rewrite_set, encode_rewrite_target, encode_rewrite_value, encode_rpz_ip, encode_verdict,
+    decode_client_rule, decode_local_zones, decode_regex_rule, decode_rewrite_set,
+    decode_rewrite_target, decode_rewrite_value, decode_rpz_ip, decode_verdict, encode_client_rule,
+    encode_local_zones, encode_regex_rule, encode_rewrite_set, encode_rewrite_target,
+    encode_rewrite_value, encode_rpz_ip, encode_verdict,
 };
 use super::seal::{open_sealed, seal, unseal, PayloadStream, HEADER_BYTES};
 use super::{CacheError, CacheWriteError, MAX_CACHE_BYTES};
@@ -27,7 +28,7 @@ pub(super) const MAGIC: &[u8; 8] = b"ONETFST\0";
 /// to bump. Its hash is written in the header and compared on read, so editing this text along with
 /// the layout makes older files get rejected and rebuilt. The cache can always be rebuilt, so there
 /// is no reason to migrate it.
-const LAYOUT: &str = "domain_sets:block,allow,block_important,allow_important,refuse,no_response,rewrite_refuse,rewrite_nodata,rewrite_nxdomain,rpz_qname,rpz_qname_wildcard|typed:block,block_except,allow,allow_except|regex_sets:block,allow,block_important,allow_important,refuse,nodata,no_response,nxdomain|regex_typed:block,block_except,allow,allow_except|rewrites:exact,suffix,rules(name,targets)|rewrite_exceptions:pattern,regex,value(nxdomain,refused,nodata,noresponse,answer)|verdicts:allow,block,rewrite(records,cname,wildcard_cname),drop|states:blocks(header,labels,edges(target,output,tail))|tails|rpz_qname_actions:verdict|rpz_qname_root_wildcard:option(action)|rpz_client_ip,rpz_ip,rpz_nsip:zone,net,display,verdict|rpz_nsdname:zone,name,subdomains,verdict|rpz_zones|sources";
+const LAYOUT: &str = "domain_sets:block,allow,block_important,allow_important,refuse,no_response,rewrite_refuse,rewrite_nodata,rewrite_nxdomain,rpz_qname,rpz_qname_wildcard|typed:block,block_except,allow,allow_except|regex_sets(pattern,source):block,allow,block_important,allow_important,refuse,nodata,no_response,nxdomain|regex_rewrites(target,pattern,source)|regex_typed(types,pattern,source):block,allow,block_except,allow_except|rewrites(target,source):exact,suffix,rules(name,targets)|rewrite_exceptions:pattern,regex,value(nxdomain,refused,nodata,noresponse,answer)|verdicts:allow,block,rewrite(records,cname,wildcard_cname),drop|states:blocks(header,labels,edges(target,output,tail))|tails|rpz_qname_actions:verdict|rpz_qname_root_wildcard:option(action)|rpz_client_ip,rpz_ip,rpz_nsip:zone,net,display,verdict|rpz_nsdname:zone,name,subdomains,verdict|rpz_zones|sources";
 
 pub fn encode_engine_cache(
     parts: &mut EngineParts,
@@ -190,7 +191,7 @@ fn encode_domain_sets_streaming<W: Write>(
 }
 
 fn encode_parts_tail(w: &mut Encoder<'_>, parts: &EngineParts) -> Result<(), CacheError> {
-    for strings in [
+    for rules in [
         &parts.regex_block,
         &parts.regex_allow,
         &parts.regex_block_important,
@@ -200,25 +201,25 @@ fn encode_parts_tail(w: &mut Encoder<'_>, parts: &EngineParts) -> Result<(), Cac
         &parts.regex_no_response,
         &parts.regex_nxdomain,
     ] {
-        encode_strings(w, strings)?;
+        encode_vec(w, rules, encode_regex_rule)?;
     }
-    encode_vec(w, &parts.regex_rewrites, |w, (pattern, target)| {
-        w.string(pattern)?;
-        encode_rewrite_target(w, target)
+    encode_vec(w, &parts.regex_rewrites, |w, (target, rule)| {
+        encode_rewrite_target(w, target)?;
+        encode_regex_rule(w, rule)
     })?;
     for family in [&parts.regex_typed_block, &parts.regex_typed_allow] {
-        encode_vec(w, family, |w, (rtype, pattern)| {
+        encode_vec(w, family, |w, (rtype, rule)| {
             w.u16(rtype.0);
-            w.string(pattern)
+            encode_regex_rule(w, rule)
         })?;
     }
     for family in [
         &parts.regex_typed_block_except,
         &parts.regex_typed_allow_except,
     ] {
-        encode_vec(w, family, |w, (types, pattern)| {
+        encode_vec(w, family, |w, (types, rule)| {
             encode_record_types(w, types)?;
-            w.string(pattern)
+            encode_regex_rule(w, rule)
         })?;
     }
     encode_rewrite_set(w, &parts.rewrites)?;
@@ -276,19 +277,23 @@ fn decode_parts(r: &mut Decoder<impl DecodeInput>) -> Result<EngineParts, CacheE
         decode_vec(r, |r| Ok((decode_record_types(r)?, decode_domain_set(r)?)))?;
     let typed_allow_except =
         decode_vec(r, |r| Ok((decode_record_types(r)?, decode_domain_set(r)?)))?;
-    let regex_block = decode_strings(r)?;
-    let regex_allow = decode_strings(r)?;
-    let regex_block_important = decode_strings(r)?;
-    let regex_allow_important = decode_strings(r)?;
-    let regex_refuse = decode_strings(r)?;
-    let regex_nodata = decode_strings(r)?;
-    let regex_no_response = decode_strings(r)?;
-    let regex_nxdomain = decode_strings(r)?;
-    let regex_rewrites = decode_vec(r, |r| Ok((r.string()?, decode_rewrite_target(r)?)))?;
-    let regex_typed_block = decode_vec(r, |r| Ok((RecordType(r.u16()?), r.string()?)))?;
-    let regex_typed_allow = decode_vec(r, |r| Ok((RecordType(r.u16()?), r.string()?)))?;
-    let regex_typed_block_except = decode_vec(r, |r| Ok((decode_record_types(r)?, r.string()?)))?;
-    let regex_typed_allow_except = decode_vec(r, |r| Ok((decode_record_types(r)?, r.string()?)))?;
+    let regex_block = decode_vec(r, decode_regex_rule)?;
+    let regex_allow = decode_vec(r, decode_regex_rule)?;
+    let regex_block_important = decode_vec(r, decode_regex_rule)?;
+    let regex_allow_important = decode_vec(r, decode_regex_rule)?;
+    let regex_refuse = decode_vec(r, decode_regex_rule)?;
+    let regex_nodata = decode_vec(r, decode_regex_rule)?;
+    let regex_no_response = decode_vec(r, decode_regex_rule)?;
+    let regex_nxdomain = decode_vec(r, decode_regex_rule)?;
+    let regex_rewrites = decode_vec(r, |r| {
+        Ok((decode_rewrite_target(r)?, decode_regex_rule(r)?))
+    })?;
+    let regex_typed_block = decode_vec(r, |r| Ok((RecordType(r.u16()?), decode_regex_rule(r)?)))?;
+    let regex_typed_allow = decode_vec(r, |r| Ok((RecordType(r.u16()?), decode_regex_rule(r)?)))?;
+    let regex_typed_block_except =
+        decode_vec(r, |r| Ok((decode_record_types(r)?, decode_regex_rule(r)?)))?;
+    let regex_typed_allow_except =
+        decode_vec(r, |r| Ok((decode_record_types(r)?, decode_regex_rule(r)?)))?;
     let rewrites = decode_rewrite_set(r)?;
     let rewrite_exceptions = decode_vec(r, |r| {
         let pattern = r.string()?;

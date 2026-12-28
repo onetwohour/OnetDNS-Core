@@ -6,6 +6,7 @@ use onetdns_proto::RecordType;
 use super::client::ClientRule;
 use super::domain_set::DomainSet;
 use super::local_zone::LocalZoneSet;
+use super::pattern::RegexRule;
 use super::report::FilterLoadReport;
 use super::rewrite::{RewriteException, RewriteSet};
 use super::rpz::{RpzIpRule, RpzNameRule, RpzQnames};
@@ -37,25 +38,25 @@ pub struct EngineParts {
 
     pub typed_allow_except: Vec<(Vec<RecordType>, DomainSet)>,
 
-    pub regex_block: Vec<String>,
-    pub regex_allow: Vec<String>,
+    pub regex_block: Vec<RegexRule>,
+    pub regex_allow: Vec<RegexRule>,
 
-    pub regex_block_important: Vec<String>,
-    pub regex_allow_important: Vec<String>,
+    pub regex_block_important: Vec<RegexRule>,
+    pub regex_allow_important: Vec<RegexRule>,
 
     /// `$dnsrewrite` rules, like the code sets above.
-    pub regex_refuse: Vec<String>,
-    pub regex_nodata: Vec<String>,
-    pub regex_no_response: Vec<String>,
-    pub regex_nxdomain: Vec<String>,
+    pub regex_refuse: Vec<RegexRule>,
+    pub regex_nodata: Vec<RegexRule>,
+    pub regex_no_response: Vec<RegexRule>,
+    pub regex_nxdomain: Vec<RegexRule>,
 
-    pub regex_rewrites: Vec<(String, RewriteTarget)>,
+    pub regex_rewrites: Vec<(RewriteTarget, RegexRule)>,
 
-    pub regex_typed_block: Vec<(RecordType, String)>,
-    pub regex_typed_block_except: Vec<(Vec<RecordType>, String)>,
+    pub regex_typed_block: Vec<(RecordType, RegexRule)>,
+    pub regex_typed_block_except: Vec<(Vec<RecordType>, RegexRule)>,
 
-    pub regex_typed_allow: Vec<(RecordType, String)>,
-    pub regex_typed_allow_except: Vec<(Vec<RecordType>, String)>,
+    pub regex_typed_allow: Vec<(RecordType, RegexRule)>,
+    pub regex_typed_allow_except: Vec<(Vec<RecordType>, RegexRule)>,
 
     pub rewrites: RewriteSet,
 

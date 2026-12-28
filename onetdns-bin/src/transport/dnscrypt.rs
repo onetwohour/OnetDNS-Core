@@ -263,6 +263,10 @@ pub(super) struct Listener {
 }
 
 impl Listener {
+    pub(super) fn addr(&self) -> SocketAddr {
+        self.tcp.addr()
+    }
+
     pub(super) fn signal_stop(&self) {
         threads::raise(&self.stop);
         self.tcp.signal_stop();

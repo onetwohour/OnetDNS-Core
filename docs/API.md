@@ -595,7 +595,7 @@ Request body (`application/json`):
 
 | Status | Response |
 |---|---|
-| 200 | {enabled,top:[{rule,kind,client,hits}]}. kind is block, allow, rpz or local_zone. client is the client entry the rule stands in, or null |
+| 200 | {enabled,top:[{rule,kind,client,hits}]}. kind is block, allow, rewrite, rpz or local_zone. A regex rule is written as /pattern/. client is the client entry the rule stands in, or null |
 
 #### `GET /v1/filter/sources`
 
@@ -815,7 +815,7 @@ Listen addresses, upstream DNS servers, the response cache, and query diagnostic
 | GET | `/v1/listeners` | read-only | Active DNS listen addresses and per-transport status |
 | POST | `/v1/resolve` | read-only | Send one real query to this server |
 | POST | `/v1/upstreams/test` | admin | Test an upstream DNS server (admin only): sends a test query and reports reachability, latency, and response code |
-| POST | `/v1/cache/flush` | admin | Flush the whole response cache (admin only). Returns the number of entries removed |
+| POST | `/v1/cache/flush` | admin | Flush this server's response caches, not the shared Redis cache (admin only). Returns the number of entries removed |
 | GET | `/v1/upstreams` | read-only | Upstream DNS servers |
 | POST | `/v1/upstreams` | admin | Add an upstream DNS server (admin only; applies without dropping connections) |
 | DELETE | `/v1/upstreams` | admin | Delete an upstream DNS server (admin only; applies without dropping connections) |

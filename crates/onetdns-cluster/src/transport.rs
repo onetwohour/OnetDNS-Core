@@ -277,9 +277,12 @@ impl Shared {
         }
     }
 
-    /// Tells every thread to stop, without waiting for them.
+    /// Tells every thread to stop, without waiting for them. The flag is set under the node lock,
+    /// so a proposal either enters the log before the stop or sees it.
     fn halt(&self) {
+        let node = self.node.lock_recover();
         self.stopped.store(true, Ordering::Release);
+        drop(node);
         self.progress.signal();
         for outbox in self.outboxes.values() {
             outbox.wake();

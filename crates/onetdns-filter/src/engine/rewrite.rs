@@ -4,36 +4,67 @@ use std::collections::HashMap;
 
 use onetdns_core::RewriteTarget;
 
+use super::domain_set::NO_SOURCE;
+use super::hits::HitCount;
 use super::name::{normalize_str, suffixes};
 use super::pattern::compile_isolated;
 use crate::regex::Regex;
 
+/// A rewrite rule and the list it came from.
+#[derive(Debug)]
+pub(crate) struct Rewrite {
+    pub(crate) target: RewriteTarget,
+    /// NO_SOURCE for a rule from no list.
+    pub(crate) source: u32,
+    pub(super) hits: HitCount,
+}
+
+impl Rewrite {
+    pub(crate) fn new(target: RewriteTarget, source: u32) -> Self {
+        Self {
+            target,
+            source,
+            hits: HitCount::default(),
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct RewriteSet {
-    pub(crate) exact: HashMap<Box<str>, RewriteTarget>,
+    pub(crate) exact: HashMap<Box<str>, Rewrite>,
 
-    pub(crate) suffix: HashMap<Box<str>, RewriteTarget>,
+    pub(crate) suffix: HashMap<Box<str>, Rewrite>,
 
     /// `$dnsrewrite` rules, in rule order. Each covers the name and every name under it.
-    pub(crate) rules: HashMap<Box<str>, Vec<RewriteTarget>>,
+    pub(crate) rules: HashMap<Box<str>, Vec<Rewrite>>,
 }
 
 impl RewriteSet {
     pub fn add_exact(&mut self, domain: &str, target: RewriteTarget) {
+        self.add_exact_src(domain, target, NO_SOURCE);
+    }
+
+    pub fn add_exact_src(&mut self, domain: &str, target: RewriteTarget, source: u32) {
+        let rewrite = Rewrite::new(target, source);
         self.exact
-            .insert(normalize_str(domain).into_boxed_str(), target);
+            .insert(normalize_str(domain).into_boxed_str(), rewrite);
     }
 
     pub fn add_suffix(&mut self, domain: &str, target: RewriteTarget) {
+        let rewrite = Rewrite::new(target, NO_SOURCE);
         self.suffix
-            .insert(normalize_str(domain).into_boxed_str(), target);
+            .insert(normalize_str(domain).into_boxed_str(), rewrite);
     }
 
     pub fn add_rule(&mut self, domain: &str, target: RewriteTarget) {
+        self.add_rule_src(domain, target, NO_SOURCE);
+    }
+
+    pub fn add_rule_src(&mut self, domain: &str, target: RewriteTarget, source: u32) {
         self.rules
             .entry(normalize_str(domain).into_boxed_str())
             .or_default()
-            .push(target);
+            .push(Rewrite::new(target, source));
     }
 
     pub fn is_empty(&self) -> bool {
@@ -49,34 +80,54 @@ impl RewriteSet {
     pub(crate) fn remove(&mut self, domain: &str, exact: bool, target: &RewriteTarget) {
         let key = normalize_str(domain);
         if exact {
-            if self.exact.get(key.as_str()) == Some(target) {
+            if self
+                .exact
+                .get(key.as_str())
+                .is_some_and(|rewrite| rewrite.target == *target)
+            {
                 self.exact.remove(key.as_str());
             }
-        } else if let Some(targets) = self.rules.get_mut(key.as_str()) {
-            targets.retain(|t| t != target);
-            if targets.is_empty() {
+        } else if let Some(rules) = self.rules.get_mut(key.as_str()) {
+            rules.retain(|rewrite| rewrite.target != *target);
+            if rules.is_empty() {
                 self.rules.remove(key.as_str());
             }
         }
     }
 
-    /// An exact match wins, then the longest suffix. On the same name a configured rewrite wins
-    /// over `$dnsrewrite` rules, and of those the last one not `lifted` wins.
+    /// The rule for the name and the name it is written for. An exact match wins, then the
+    /// longest suffix. On the same name a configured rewrite wins over `$dnsrewrite` rules, and of
+    /// those the last one not `lifted` wins.
     pub(super) fn get(
         &self,
         normalized: &str,
         lifted: impl Fn(&RewriteTarget) -> bool,
-    ) -> Option<&RewriteTarget> {
-        if let Some(t) = self.exact.get(normalized) {
-            return Some(t);
+    ) -> Option<(&str, &Rewrite)> {
+        if let Some((name, rewrite)) = self.exact.get_key_value(normalized) {
+            return Some((name, rewrite));
         }
         suffixes(normalized).find_map(|name| {
-            self.suffix.get(name).or_else(|| {
-                self.rules
-                    .get(name)
-                    .and_then(|targets| targets.iter().rev().find(|t| !lifted(t)))
-            })
+            if let Some((name, rewrite)) = self.suffix.get_key_value(name) {
+                return Some((&**name, rewrite));
+            }
+            let (name, rules) = self.rules.get_key_value(name)?;
+            let rewrite = rules
+                .iter()
+                .rev()
+                .find(|rewrite| !lifted(&rewrite.target))?;
+            Some((&**name, rewrite))
         })
+    }
+
+    /// Every rule and the name it is written for.
+    pub(super) fn entries(&self) -> impl Iterator<Item = (&str, &Rewrite)> {
+        let single = self.exact.iter().chain(&self.suffix);
+        let single = single.map(|(name, rewrite)| (&**name, rewrite));
+        let rules = self
+            .rules
+            .iter()
+            .flat_map(|(name, rules)| rules.iter().map(move |rewrite| (&**name, rewrite)));
+        single.chain(rules)
     }
 }
 

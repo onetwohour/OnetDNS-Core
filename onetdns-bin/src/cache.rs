@@ -23,6 +23,7 @@ pub(crate) mod wire;
 
 pub(crate) use answer::retarget;
 pub use handle::CacheHandle;
+pub(crate) use handle::CacheSlot;
 pub(crate) use handle::WireHit;
 #[cfg(test)]
 pub(crate) use key::MAX_CACHED_REQUEST_WIRE;

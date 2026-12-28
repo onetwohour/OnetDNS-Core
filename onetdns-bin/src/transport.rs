@@ -725,10 +725,85 @@ fn forget_listener(
     }
 }
 
+fn forget_plain(
+    registry: &Arc<Mutex<Vec<(&'static str, String, String)>>>,
+    server: &onetdns_runtime::Server,
+) {
+    if let Some(bound) = server.udp_addr() {
+        forget_listener(registry, "do53-udp", &bound.to_string());
+    }
+    if let Some(bound) = server.tcp_addr() {
+        forget_listener(registry, "do53-tcp", &bound.to_string());
+    }
+}
+
+/// Closes, before anything opens, each listener the config no longer lists under its protocol
+/// whose port the config opens again on the same transport, under any protocol or for the
+/// dashboard: the new listener could not bind while the old one holds the port.
+fn free_taken_ports(
+    cfg: &Config,
+    set: &ListenerSet,
+    registry: &Arc<Mutex<Vec<(&'static str, String, String)>>>,
+) {
+    let (mut tcp, udp) = cfg.dns_listen_addrs();
+    tcp.extend(cfg.dashboard_addrs());
+    let taken = |claims: &[(SocketAddr, &str)], own: &[SocketAddr], at: SocketAddr| {
+        !own.contains(&at)
+            && claims
+                .iter()
+                .any(|(claim, _)| onetdns_config::bind_overlap(*claim, at))
+    };
+    set.plain.lock_recover().retain(|(_, server)| {
+        let freed = server
+            .tcp_addr()
+            .is_some_and(|at| taken(&tcp, &cfg.listen, at))
+            || server
+                .udp_addr()
+                .is_some_and(|at| taken(&udp, &cfg.listen, at));
+        if freed {
+            forget_plain(registry, server);
+        }
+        !freed
+    });
+    for (live, own, kind) in [
+        (&set.dot, &cfg.listen_dot, "dot"),
+        (&set.doh, &cfg.listen_doh, "doh"),
+    ] {
+        let freed =
+            |(_, listener): &mut (String, EncryptedTcpListener)| taken(&tcp, own, listener.addr());
+        for (_, listener) in live.lock_recover().extract_if(.., freed) {
+            forget_listener(registry, kind, &listener.addr().to_string());
+            listener.retire();
+        }
+    }
+    for (live, own, kind) in [
+        (&set.doq, &cfg.listen_doq, "doq"),
+        (&set.doh3, &cfg.listen_doh3, "doh3"),
+    ] {
+        let freed = |(_, listener): &mut (String, quic_listener::QuicListener)| {
+            taken(&udp, own, listener.addr())
+        };
+        for (_, listener) in live.lock_recover().extract_if(.., freed) {
+            forget_listener(registry, kind, &listener.addr().to_string());
+            listener.retire();
+        }
+    }
+    set.dnscrypt.lock_recover().retain(|listener| {
+        let at = listener.addr();
+        let own = &cfg.listen_dnscrypt;
+        let freed = taken(&tcp, own, at) || taken(&udp, own, at);
+        if freed {
+            forget_listener(registry, "dnscrypt", &at.to_string());
+        }
+        !freed
+    });
+}
+
 /// Startup and every swap go through this. Addresses whose config is unchanged are left alone, so
-/// their queries are never cut. New listeners open before old ones close.
+/// their queries are never cut. New listeners open before old ones close, except one whose port
+/// another protocol takes, which closes first.
 ///
-/// Fails when an address cannot be opened; the old listeners then stay up and keep answering.
+/// Fails when an address cannot be opened; the other old listeners then stay up and keep answering.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn reconcile_listeners(
     cfg: &Config,
@@ -741,6 +816,7 @@ pub(crate) fn reconcile_listeners(
     lookup: &odoh::TargetLookup,
 ) -> Result<(), String> {
     let workers = qworker::base_workers(cfg.workers);
+    free_taken_ports(cfg, set, registry);
 
     let mut plain = set.plain.lock_recover();
     let wanted_plain: Vec<(String, SocketAddr)> = cfg
@@ -759,12 +835,7 @@ pub(crate) fn reconcile_listeners(
         plain.retain(|(have, server)| {
             let replaced = have.starts_with(&same_addr);
             if replaced {
-                if let Some(bound) = server.udp_addr() {
-                    forget_listener(registry, "do53-udp", &bound.to_string());
-                }
-                if let Some(bound) = server.tcp_addr() {
-                    forget_listener(registry, "do53-tcp", &bound.to_string());
-                }
+                forget_plain(registry, server);
             }
             !replaced
         });
@@ -802,12 +873,7 @@ pub(crate) fn reconcile_listeners(
     plain.retain(|(key, server)| {
         let keep = wanted_plain.iter().any(|(want, _)| want == key);
         if !keep {
-            if let Some(bound) = server.udp_addr() {
-                forget_listener(registry, "do53-udp", &bound.to_string());
-            }
-            if let Some(bound) = server.tcp_addr() {
-                forget_listener(registry, "do53-tcp", &bound.to_string());
-            }
+            forget_plain(registry, server);
         }
         keep
     });

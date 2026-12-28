@@ -65,12 +65,12 @@ fn preparing_a_chain_leaves_the_running_one_alone() {
     );
     drop(chain.prepare(&ChainPlan::new(&cfg)).unwrap());
 
-    let slot = chain.cache_slot.lock_recover().clone().unwrap();
+    let slot = chain.cache_slot.get().unwrap();
     assert!(slot.ptr_eq(&running.cache));
     assert!(!old_jobs.load(Ordering::Acquire));
 
     let installed = chain.install(chain.prepare(&ChainPlan::new(&cfg)).unwrap());
-    let slot = chain.cache_slot.lock_recover().clone().unwrap();
+    let slot = chain.cache_slot.get().unwrap();
     assert!(slot.ptr_eq(&installed.cache));
     assert!(!slot.ptr_eq(&running.cache));
     assert!(old_jobs.load(Ordering::Acquire));

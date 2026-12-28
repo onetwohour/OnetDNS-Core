@@ -254,6 +254,23 @@ fn a_refused_proposal_never_enters_the_log() {
 }
 
 #[test]
+/// A stop that comes while the check runs, as one whose drain timed out, leaves the log as it was.
+fn a_proposal_whose_check_outlasts_the_stop_never_enters_the_log() {
+    let cluster = Cluster::single(Record::default());
+    let node = cluster.node(1);
+
+    let proposed = node.propose(b"change".to_vec(), |_| {
+        node.shared.halt();
+        Ok(())
+    });
+    assert!(
+        matches!(proposed, Err(ProposalError::Rejected(_))),
+        "멈춘 노드가 제안을 받았습니다: {proposed:?}"
+    );
+    assert_eq!(node.shared.node.lock_recover().last_index(), 1);
+}
+
+#[test]
 /// A check that ran while an earlier entry was still applying would judge a state the entry never
 /// applies to.
 fn a_proposal_is_checked_after_every_earlier_entry_applies() {

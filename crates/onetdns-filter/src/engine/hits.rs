@@ -1,4 +1,5 @@
-//! Per-rule hit counts, kept beside a domain set only when they are asked for.
+//! Per-rule hit counts: one for each regex or rewrite rule, and those kept beside a domain set
+//! only when they are asked for.
 
 use std::collections::HashMap;
 use std::mem::size_of;
@@ -122,5 +123,19 @@ impl HitCounters {
             + self.sparse.capacity()
                 * (size_of::<Box<str>>() + size_of::<AtomicU64>() + size_of::<usize>())
             + self.sparse.keys().map(|key| key.len()).sum::<usize>()
+    }
+}
+
+/// The hits of one rule. Counted only while hit tracking is on.
+#[derive(Debug, Default)]
+pub(super) struct HitCount(AtomicU64);
+
+impl HitCount {
+    pub(super) fn record(&self) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn get(&self) -> u64 {
+        self.0.load(Ordering::Relaxed)
     }
 }

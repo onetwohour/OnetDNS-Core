@@ -10,12 +10,7 @@ use std::sync::atomic::Ordering;
 
 impl ControlDeps {
     pub(super) fn cache_flush(&self) -> String {
-        let n = self
-            .cache_slot
-            .lock_recover()
-            .as_ref()
-            .map(|c| c.clear())
-            .unwrap_or(0);
+        let n = self.cache_slot.clear();
         onetdns_core::info!(
             event = "cache.flushed",
             flushed = n,

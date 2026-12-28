@@ -56,21 +56,50 @@ pub fn send_by(stream: &TcpStream, bufs: &[IoSlice<'_>], deadline: Instant) -> i
 pub struct WriteBy<'a> {
     stream: &'a TcpStream,
     deadline: Instant,
+    stop: Option<&'a AtomicBool>,
 }
 
 impl<'a> WriteBy<'a> {
     pub fn new(stream: &'a TcpStream, deadline: Instant) -> Self {
-        Self { stream, deadline }
+        Self {
+            stream,
+            deadline,
+            stop: None,
+        }
+    }
+
+    /// Ends a write with ConnectionAborted once `flag` is set, checked every STOP_POLL.
+    pub fn stop_on(mut self, flag: &'a AtomicBool) -> Self {
+        self.stop = Some(flag);
+        self
+    }
+
+    fn send(&self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
+        let Some(stop) = self.stop else {
+            return send_by(self.stream, bufs, self.deadline);
+        };
+        loop {
+            if stop.load(Ordering::Relaxed) {
+                return Err(io::ErrorKind::ConnectionAborted.into());
+            }
+            let slice = self.deadline.min(Instant::now() + STOP_POLL);
+            match send_by(self.stream, bufs, slice) {
+                Err(error)
+                    if error.kind() == io::ErrorKind::TimedOut
+                        && Instant::now() < self.deadline => {}
+                result => return result,
+            }
+        }
     }
 }
 
 impl Write for WriteBy<'_> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        send_by(self.stream, &[IoSlice::new(buf)], self.deadline)
+        self.send(&[IoSlice::new(buf)])
     }
 
     fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
-        send_by(self.stream, bufs, self.deadline)
+        self.send(bufs)
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -706,6 +735,32 @@ mod tests {
         let started = Instant::now();
         stop.store(true, Ordering::Release);
         assert_eq!(reader.join().unwrap(), io::ErrorKind::ConnectionAborted);
+        assert!(started.elapsed() < Duration::from_secs(1));
+        drop(client);
+    }
+
+    #[test]
+    /// A response to a peer that stopped reading ends soon after the stop, not at its deadline.
+    fn stop_ends_a_blocked_write_before_the_deadline() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        let writer = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let mut stream = WriteBy::new(&server, deadline).stop_on(&flag);
+            let chunk = vec![0u8; 1 << 20];
+            loop {
+                if let Err(error) = stream.write_all(&chunk) {
+                    return error.kind();
+                }
+            }
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        let started = Instant::now();
+        stop.store(true, Ordering::Release);
+        assert_eq!(writer.join().unwrap(), io::ErrorKind::ConnectionAborted);
         assert!(started.elapsed() < Duration::from_secs(1));
         drop(client);
     }

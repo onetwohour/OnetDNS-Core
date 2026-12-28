@@ -11,7 +11,7 @@ const STAT_ICONS = {
   cache:'M4 6c0-1.7 3.6-3 8-3s8 1.3 8 3-3.6 3-8 3-8-1.3-8-3Zm0 0v12c0 1.7 3.6 3 8 3s8-1.3 8-3V6'
 };
 // The kinds of rules in /v1/filter/top-rules.
-const RULE_KINDS = {block:'차단',allow:'허용',rpz:'RPZ',local_zone:'로컬 DNS 영역'};
+const RULE_KINDS = {block:'차단',allow:'허용',rewrite:'재작성',rpz:'RPZ',local_zone:'로컬 DNS 영역'};
 
 class DashboardView extends View {
   icon='dashboard';

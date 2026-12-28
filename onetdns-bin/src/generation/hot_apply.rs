@@ -139,8 +139,7 @@ pub(crate) struct HotApplyDeps {
     pub(crate) blocklist_resolver_slot: Arc<Mutex<onetdns_http::HostResolver>>,
     /// Resolves the OCSP and CRL hosts of upstream certificates.
     pub(crate) revocation_resolver_slot: Arc<Mutex<onetdns_http::HostResolver>>,
-    /// `None` until the chain is built.
-    pub(crate) cache_slot: Arc<Mutex<Option<cache::CacheHandle>>>,
+    pub(crate) cache_slot: Arc<cache::CacheSlot>,
     pub(crate) config_path: Option<std::path::PathBuf>,
 }
 
@@ -179,11 +178,14 @@ impl Prepared {
         next: &Config,
         undo: &mut Undo<'a>,
     ) -> Result<(), String> {
-        // When sharing starts, the dashboard's own listener must close before DoH can bind the
-        // address.
-        let rebind_first = next
-            .shared_dashboard_addr()
-            .is_some_and(|addr| previous.shared_dashboard_addr() != Some(addr));
+        // The dashboard's own listener must close before a DNS listener can bind its port, as when
+        // sharing starts. The other way round, the listener sync frees a port the dashboard takes.
+        let (dns_tcp, _) = next.dns_listen_addrs();
+        let rebind_first = previous.dashboard_addrs().any(|(held, _)| {
+            dns_tcp
+                .iter()
+                .any(|(claim, _)| onetdns_config::bind_overlap(*claim, held))
+        });
         if let Some(rebind) = self.rebind.as_ref().filter(|_| rebind_first) {
             undo.push(move || rebind(previous));
             undo.check(rebind(next))?;
@@ -989,12 +991,7 @@ impl HotApplyDeps {
         // Flush after publishing; flushing first lets a lane still on the old conditions refill
         // the cache.
         if local_only_changed {
-            let flushed = self
-                .cache_slot
-                .lock_recover()
-                .as_ref()
-                .map(|cache| cache.clear())
-                .unwrap_or(0);
+            let flushed = self.cache_slot.clear();
             onetdns_core::info!(
                 event = "cache.flushed_for_local_only",
                 flushed,

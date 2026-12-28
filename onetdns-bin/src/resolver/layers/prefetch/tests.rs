@@ -374,6 +374,7 @@ fn a_refresh_reaches_the_stale_answers_too() {
     let handle = cache.handle();
     let stale = ServeStaleLayer::new(
         Arc::new(cache),
+        handle.clone(),
         Duration::from_secs(60),
         16,
         0,

@@ -25,7 +25,9 @@ pub use local_zone::{LocalZoneAction, LocalZoneSet, StaticAnswer, StaticZone};
 pub(crate) use name::separates;
 pub use name::{normalize_name, normalize_str};
 pub use parts::EngineParts;
+pub use pattern::RegexRule;
 pub use report::{FilterLoadReport, RuleHits, RuleKind, SourceStat};
+pub(crate) use rewrite::Rewrite;
 pub use rewrite::{RewriteException, RewriteSet, RewriteValue};
 pub use rpz::{RpzIpRule, RpzNameRule, RpzQnames};
 pub use shared::SharedFilter;
@@ -37,7 +39,7 @@ use onetdns_proto::RecordType;
 
 use crate::regex::Regex;
 use client::{ClientPolicies, ClientRuleIndex};
-use pattern::{build_regexes, compile_isolated, RegexMatcher};
+use pattern::{build_regexes, compile_isolated, compile_with, CompiledRegex, RegexMatcher};
 use rewrite::RewriteExceptions;
 use rpz::NsdnameIndex;
 
@@ -61,11 +63,11 @@ pub struct BlockEngine {
     regex_no_response: RegexMatcher,
     regex_nxdomain: RegexMatcher,
 
-    regex_rewrites: Vec<(String, Regex, RewriteTarget)>,
-    regex_typed: Vec<(RecordType, String, Regex)>,
-    regex_typed_except: Vec<(Vec<RecordType>, String, Regex)>,
-    regex_typed_allow: Vec<(RecordType, String, Regex)>,
-    regex_typed_allow_except: Vec<(Vec<RecordType>, String, Regex)>,
+    regex_rewrites: Vec<(RewriteTarget, CompiledRegex)>,
+    regex_typed: Vec<(RecordType, CompiledRegex)>,
+    regex_typed_except: Vec<(Vec<RecordType>, CompiledRegex)>,
+    regex_typed_allow: Vec<(RecordType, CompiledRegex)>,
+    regex_typed_allow_except: Vec<(Vec<RecordType>, CompiledRegex)>,
 
     rewrite_exceptions: RewriteExceptions,
 
@@ -113,31 +115,11 @@ impl BlockEngine {
         let regex_nodata = build_regexes(&parts.regex_nodata);
         let regex_no_response = build_regexes(&parts.regex_no_response);
         let regex_nxdomain = build_regexes(&parts.regex_nxdomain);
-        let regex_rewrites = parts
-            .regex_rewrites
-            .iter()
-            .filter_map(|(p, t)| compile_isolated(p).map(|re| (p.clone(), re, t.clone())))
-            .collect();
-        let regex_typed = parts
-            .regex_typed_block
-            .iter()
-            .filter_map(|(t, p)| compile_isolated(p).map(|re| (*t, p.clone(), re)))
-            .collect();
-        let regex_typed_except = parts
-            .regex_typed_block_except
-            .iter()
-            .filter_map(|(ex, p)| compile_isolated(p).map(|re| (ex.clone(), p.clone(), re)))
-            .collect();
-        let regex_typed_allow = parts
-            .regex_typed_allow
-            .iter()
-            .filter_map(|(t, p)| compile_isolated(p).map(|re| (*t, p.clone(), re)))
-            .collect();
-        let regex_typed_allow_except = parts
-            .regex_typed_allow_except
-            .iter()
-            .filter_map(|(ex, p)| compile_isolated(p).map(|re| (ex.clone(), p.clone(), re)))
-            .collect();
+        let regex_rewrites = compile_with(&parts.regex_rewrites);
+        let regex_typed = compile_with(&parts.regex_typed_block);
+        let regex_typed_except = compile_with(&parts.regex_typed_block_except);
+        let regex_typed_allow = compile_with(&parts.regex_typed_allow);
+        let regex_typed_allow_except = compile_with(&parts.regex_typed_allow_except);
         let rewrite_exceptions = RewriteExceptions::new(&parts.rewrite_exceptions);
         let client_rule_regex = parts
             .client_rules

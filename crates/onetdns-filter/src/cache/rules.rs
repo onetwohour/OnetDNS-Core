@@ -1,5 +1,5 @@
-//! The compiled file's rules other than domain sets: rewrites, local zones, client rules, RPZ
-//! address triggers, and the verdicts and responses they carry.
+//! The compiled file's rules other than domain sets: regexes, rewrites, local zones, client rules,
+//! RPZ address triggers, and the verdicts and responses they carry.
 
 use std::collections::HashMap;
 
@@ -12,9 +12,24 @@ use super::codec::{
 use super::CacheError;
 use crate::compact::DecodeInput;
 use crate::engine::{
-    ClientCond, ClientRule, LocalZoneAction, LocalZoneSet, RewriteSet, RewriteValue, RpzIpRule,
-    StaticZone,
+    ClientCond, ClientRule, LocalZoneAction, LocalZoneSet, RegexRule, Rewrite, RewriteSet,
+    RewriteValue, RpzIpRule, StaticZone,
 };
+
+pub(super) fn encode_regex_rule(w: &mut Encoder<'_>, rule: &RegexRule) -> Result<(), CacheError> {
+    w.string(&rule.pattern)?;
+    w.u32(rule.source);
+    Ok(())
+}
+
+pub(super) fn decode_regex_rule(
+    r: &mut Decoder<impl DecodeInput>,
+) -> Result<RegexRule, CacheError> {
+    Ok(RegexRule {
+        pattern: r.string()?,
+        source: r.u32()?,
+    })
+}
 
 pub(super) fn encode_rewrite_set(w: &mut Encoder<'_>, set: &RewriteSet) -> Result<(), CacheError> {
     encode_rewrite_map(w, &set.exact)?;
@@ -22,11 +37,22 @@ pub(super) fn encode_rewrite_set(w: &mut Encoder<'_>, set: &RewriteSet) -> Resul
     let mut rules: Vec<_> = set.rules.iter().collect();
     rules.sort_unstable_by(|left, right| left.0.cmp(right.0));
     w.len(rules.len(), MAX_ITEMS)?;
-    for (domain, targets) in rules {
+    for (domain, rewrites) in rules {
         w.string(domain)?;
-        encode_vec(w, targets, encode_rewrite_target)?;
+        encode_vec(w, rewrites, encode_rewrite)?;
     }
     Ok(())
+}
+
+fn encode_rewrite(w: &mut Encoder<'_>, rewrite: &Rewrite) -> Result<(), CacheError> {
+    encode_rewrite_target(w, &rewrite.target)?;
+    w.u32(rewrite.source);
+    Ok(())
+}
+
+fn decode_rewrite(r: &mut Decoder<impl DecodeInput>) -> Result<Rewrite, CacheError> {
+    let target = decode_rewrite_target(r)?;
+    Ok(Rewrite::new(target, r.u32()?))
 }
 
 pub(super) fn encode_rewrite_value(
@@ -65,14 +91,14 @@ pub(super) fn decode_rewrite_value(
 
 fn encode_rewrite_map(
     w: &mut Encoder<'_>,
-    map: &HashMap<Box<str>, RewriteTarget>,
+    map: &HashMap<Box<str>, Rewrite>,
 ) -> Result<(), CacheError> {
     let mut entries: Vec<_> = map.iter().collect();
     entries.sort_unstable_by(|left, right| left.0.cmp(right.0));
     w.len(entries.len(), MAX_ITEMS)?;
-    for (domain, target) in entries {
+    for (domain, rewrite) in entries {
         w.string(domain)?;
-        encode_rewrite_target(w, target)?;
+        encode_rewrite(w, rewrite)?;
     }
     Ok(())
 }
@@ -82,15 +108,15 @@ pub(super) fn decode_rewrite_set(
 ) -> Result<RewriteSet, CacheError> {
     let exact = decode_rewrite_map(r)?;
     let suffix = decode_rewrite_map(r)?;
-    let entries: Vec<(Box<str>, Vec<RewriteTarget>)> = decode_vec(r, |r| {
+    let entries: Vec<(Box<str>, Vec<Rewrite>)> = decode_vec(r, |r| {
         let domain = r.string()?.into_boxed_str();
-        let targets = decode_vec(r, decode_rewrite_target)?;
-        if targets.is_empty() {
+        let rewrites = decode_vec(r, decode_rewrite)?;
+        if rewrites.is_empty() {
             return Err(CacheError::new(
                 "Compiled filter cache has an empty rewrite rule",
             ));
         }
-        Ok((domain, targets))
+        Ok((domain, rewrites))
     })?;
     let count = entries.len();
     let rules: HashMap<_, _> = entries.into_iter().collect();
@@ -108,9 +134,9 @@ pub(super) fn decode_rewrite_set(
 
 fn decode_rewrite_map(
     r: &mut Decoder<impl DecodeInput>,
-) -> Result<HashMap<Box<str>, RewriteTarget>, CacheError> {
-    let entries: Vec<(Box<str>, RewriteTarget)> = decode_vec(r, |r| {
-        Ok((r.string()?.into_boxed_str(), decode_rewrite_target(r)?))
+) -> Result<HashMap<Box<str>, Rewrite>, CacheError> {
+    let entries: Vec<(Box<str>, Rewrite)> = decode_vec(r, |r| {
+        Ok((r.string()?.into_boxed_str(), decode_rewrite(r)?))
     })?;
     let count = entries.len();
     let map: HashMap<_, _> = entries.into_iter().collect();

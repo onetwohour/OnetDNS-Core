@@ -24,7 +24,7 @@ use onetdns_runtime::{
 #[cfg(unix)]
 use crate::native::ddr_owner;
 #[cfg(unix)]
-use crate::native::lane::{reactor_response_edns, LaneClient, LaneState, LANE};
+use crate::native::lane::{reactor_response_edns, LaneClient, LaneState, Taken, LANE};
 use crate::native::observe::note_dropped;
 use crate::native::observe::FilterRuleLabel;
 use crate::native::observe::Tap;
@@ -357,10 +357,10 @@ impl Handler for NativeServer {
                 return R::Fallback;
             };
             let token = st.next;
-            if !st.submit(&request, token, now) {
+            let Some(taken) = st.submit(&request, token, now) else {
                 self.rate_limiters.refund(&client);
                 return R::Fallback;
-            }
+            };
             // The completion counts the CNAME chain.
             Self::count_fast_answer(&client, &request.questions[0].name, qtype, &[]);
             st.next = st.next.wrapping_add(1);
@@ -376,7 +376,7 @@ impl Handler for NativeServer {
                     request,
                     client: *client,
                     submitted: now,
-                    epoch,
+                    epoch: (taken == Taken::Started).then_some(epoch),
                     features: f.as_arc().clone(),
                     filter: filter.as_arc().clone(),
                 },

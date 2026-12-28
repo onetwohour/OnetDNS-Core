@@ -397,6 +397,56 @@ fn listeners_that_fail_together_leave_no_entry() {
 }
 
 #[test]
+/// A port moved to another protocol on the same transport reopens under it, and moves back.
+fn a_port_moves_between_protocols_in_one_change() {
+    let dir = ScratchDir::new();
+    let config_path = dir.join(CONFIG_FILE_NAME);
+    let addr = crate::testing::tcp_udp_test_listeners().2;
+    let on = |https: bool| {
+        let (wanted, unwanted) = if https {
+            (vec![addr], vec![])
+        } else {
+            (vec![], vec![addr])
+        };
+        Config {
+            listen: vec![],
+            listen_doh: wanted.clone(),
+            listen_doh3: wanted,
+            listen_dot: unwanted.clone(),
+            listen_doq: unwanted,
+            tls_self_signed_host: Some("dns.test".into()),
+            ..Config::default()
+        }
+    };
+    let generation = Generation::new(Ipv4Addr::new(192, 0, 2, 6));
+    let tls = Arc::new(Mutex::new(None));
+    let registry = Arc::new(Mutex::new(Vec::new()));
+    for https in [true, false, true] {
+        let cfg = on(https);
+        reconcile_listeners(
+            &cfg,
+            &generation.set,
+            &generation.handler,
+            &tls,
+            &generation.shutdown,
+            &registry,
+            Some(&config_path),
+            &super::odoh::TargetLookup::fixed(cfg.clone()),
+        )
+        .unwrap_or_else(|error| panic!("{https}: {error}"));
+        let mut kinds: Vec<&str> = registry.lock().unwrap().iter().map(|e| e.0).collect();
+        kinds.sort_unstable();
+        let expected = if https {
+            ["doh", "doh3"]
+        } else {
+            ["doq", "dot"]
+        };
+        assert_eq!(kinds, expected);
+    }
+    generation.close();
+}
+
+#[test]
 /// Moving DNSCrypt to another address in one change must not leave the old one listed.
 fn a_dnscrypt_address_given_up_leaves_the_status_list() {
     let dir = ScratchDir::new();

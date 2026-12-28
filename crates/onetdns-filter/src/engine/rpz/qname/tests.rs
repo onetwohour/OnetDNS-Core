@@ -262,13 +262,13 @@ host.zone.test A 192.0.2.7
         assert_eq!(judged(&engine, asked), expected, "{asked}");
     }
     for (asked, answer, matched) in [
-        ("both.test.", "192.0.2.9", None),
-        ("host.zone.test.", "192.0.2.7", Some("host.zone.test")),
+        ("both.test.", "192.0.2.9", "both.test"),
+        ("host.zone.test.", "192.0.2.7", "host.zone.test"),
     ] {
         let found = engine.explain(&name(asked), RecordType::A, &client());
         assert_eq!(
             (found.stage, found.matched.as_deref()),
-            (MatchStage::Rewrite, matched),
+            (MatchStage::Rewrite, Some(matched)),
             "{asked}"
         );
         assert_eq!(

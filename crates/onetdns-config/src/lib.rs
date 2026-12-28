@@ -18,11 +18,11 @@ pub use mode::Mode;
 pub use onetdns_core::SecretString;
 pub use settings::validate_acme_request;
 pub use settings::{
-    configured_name_key, dns_endpoint_conflicts, parse_oblivious_upstream_path, parse_update_rtype,
-    redact_url_credentials, AclUnlisted, BackendKind, BlockResponseKind, ClientConfig, ConfigError,
-    CookieMode, DynamicRecord, EcsMode, KeyExchange, LocalAnswer, LocalZone, LocalZoneKind,
-    NotifyTarget, ObliviousUpstreamPath, OhttpRelay, PolicyRule, RaftPeer, Rewrite, ScheduleWindow,
-    SecondaryZone, SplitTarget, StubZone, TsigKeyConfig, UpdateChannel, UpdatePolicyRule,
-    UpstreamStrategy, UserConfig, ViewConfig, WasmPluginConfig, WhenDown, ZoneConfig,
-    MAX_DYNAMIC_RECORD_VALUES,
+    bind_overlap, configured_name_key, dns_endpoint_conflicts, parse_oblivious_upstream_path,
+    parse_update_rtype, redact_url_credentials, AclUnlisted, BackendKind, BlockResponseKind,
+    ClientConfig, ConfigError, CookieMode, DynamicRecord, EcsMode, KeyExchange, ListenAddrs,
+    LocalAnswer, LocalZone, LocalZoneKind, NotifyTarget, ObliviousUpstreamPath, OhttpRelay,
+    PolicyRule, RaftPeer, Rewrite, ScheduleWindow, SecondaryZone, SplitTarget, StubZone,
+    TsigKeyConfig, UpdateChannel, UpdatePolicyRule, UpstreamStrategy, UserConfig, ViewConfig,
+    WasmPluginConfig, WhenDown, ZoneConfig, MAX_DYNAMIC_RECORD_VALUES,
 };

@@ -176,6 +176,15 @@ fn chain_resolve(
     }
 }
 
+/// How the reactor took a query.
+#[cfg(unix)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Taken {
+    Started,
+    /// Joined an identical query already in flight.
+    Merged,
+}
+
 #[cfg(unix)]
 pub(crate) struct LaneClient {
     pub(crate) src: std::net::SocketAddr,
@@ -186,8 +195,8 @@ pub(crate) struct LaneClient {
 
     pub(crate) submitted: std::time::Instant,
     /// Taken before submission; this query's answer and failure are stored under this generation
-    /// only.
-    pub(crate) epoch: crate::cache::CacheEpoch,
+    /// only. None for a query that joined one in flight, which stores them under its own.
+    pub(crate) epoch: Option<crate::cache::CacheEpoch>,
     /// Read at submission, and used again to shape the finished answer and store it as a wire
     /// entry. A set swapped in meanwhile would tag an answer chosen under the old conditions with
     /// the new generation, and it would keep going out after those conditions changed.
@@ -265,37 +274,40 @@ impl LaneState {
         }
     }
 
-    /// Whether the reactor took `request`, alone or merged into an identical one in flight.
+    /// How the reactor took `request`; None when it did not.
     pub(crate) fn submit(
         &mut self,
         request: &Message,
         token: u64,
         now: std::time::Instant,
-    ) -> bool {
+    ) -> Option<Taken> {
+        use onetdns_forward::reactor::Submit;
         use onetdns_recurse::reactor::SubmitOutcome;
         match &mut self.engine {
             Engine::Recurse {
                 recursor, reactor, ..
             } => {
                 let question = &request.questions[0];
-                matches!(
-                    reactor.submit(
-                        recursor,
-                        question.name.clone(),
-                        question.qtype,
-                        token,
-                        now,
-                        request.header.checking_disabled,
-                    ),
-                    SubmitOutcome::Accepted | SubmitOutcome::Merged
-                )
+                match reactor.submit(
+                    recursor,
+                    question.name.clone(),
+                    question.qtype,
+                    token,
+                    now,
+                    request.header.checking_disabled,
+                ) {
+                    SubmitOutcome::Accepted => Some(Taken::Started),
+                    SubmitOutcome::Merged => Some(Taken::Merged),
+                    _ => None,
+                }
             }
             Engine::Forward {
                 forwarder, reactor, ..
-            } => matches!(
-                reactor.submit(forwarder, request, token, now),
-                onetdns_forward::reactor::Submit::Accepted
-            ),
+            } => match reactor.submit(forwarder, request, token, now) {
+                Submit::Accepted => Some(Taken::Started),
+                Submit::Merged => Some(Taken::Merged),
+                Submit::Rejected => None,
+            },
         }
     }
 
@@ -599,7 +611,8 @@ impl NativeServer {
                 continue;
             }
 
-            if let (Some(fast_path), Some(scanned)) = (
+            if let (Some(epoch), Some(fast_path), Some(scanned)) = (
+                cl.epoch,
                 (!blocked && f.lanes.wire)
                     .then_some(runtime.as_ref())
                     .filter(|runtime| runtime.factory.is_some()),
@@ -619,7 +632,7 @@ impl NativeServer {
                         onetdns_control::querylog::encode_answers(&mut log_answers, &resp.answers);
                     }
                     fast_path.store_wire_response(
-                        cl.epoch,
+                        epoch,
                         scanned.key(),
                         &w.buf,
                         f.wire_tag(filter),

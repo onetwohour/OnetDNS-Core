@@ -91,8 +91,7 @@ pub(crate) struct ControlDeps {
     /// `None` while DHCPv6 is off.
     pub(crate) dhcp6_slot: Arc<Mutex<Option<Arc<Mutex<onetdns_edge::dhcp6::Lease6Pool>>>>>,
     pub(crate) vendor_db: Arc<SnapshotCell<mac::VendorDb>>,
-    /// `None` until the chain is built.
-    pub(crate) cache_slot: Arc<Mutex<Option<cache::CacheHandle>>>,
+    pub(crate) cache_slot: Arc<cache::CacheSlot>,
     /// Set once the query handler is built. Weak, so it does not outlive this generation.
     pub(crate) query_handler: Arc<std::sync::OnceLock<std::sync::Weak<native::NativeServer>>>,
     /// `None` while not forwarding.

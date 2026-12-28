@@ -27,7 +27,7 @@ pub use tcp::TcpDrop;
 use std::io;
 use std::net::{SocketAddr, TcpListener, UdpSocket};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -551,7 +551,7 @@ impl Server {
                 udp_sockets,
                 cfg.udp_reactor,
                 handler,
-                &stop.shutdown,
+                &workers.udp_drain,
             )?;
             workers.queues = queues;
             for (i, (sock, reactor)) in socks.into_iter().zip(roles).enumerate() {
@@ -560,13 +560,19 @@ impl Server {
                 let sd = stop.shutdown.clone();
                 let queue = workers.queues[i % workers.queues.len()].clone();
                 let pin = cfg.pin_cores;
+                let spare = reactor.is_spare();
                 let builder = std::thread::Builder::new().name(format!("onetdns-udp-{i}"));
-                workers.udp.push(builder.spawn(move || {
+                let thread = builder.spawn(move || {
                     if pin {
                         sys::pin_to_core(i);
                     }
                     udp::worker(sock, h, sd, batch_size, reactor, queue);
-                })?);
+                })?;
+                if spare {
+                    workers.spares.push(thread);
+                } else {
+                    workers.udp.push(thread);
+                }
             }
         }
 
@@ -654,6 +660,8 @@ fn report_panicked(workers: usize) {
 #[derive(Default)]
 struct Workers {
     udp: Vec<JoinHandle<()>>,
+    /// UDP workers that lend themselves to a queue while the reactor runs.
+    spares: Vec<JoinHandle<()>>,
     /// The queues of the UDP readers, which own the spares they started.
     queues: Vec<Arc<udp::Fallbacks>>,
     acceptors: Vec<JoinHandle<()>>,
@@ -661,10 +669,15 @@ struct Workers {
     bells: Vec<SocketAddr>,
     /// When the listening sockets stopped being read.
     draining_since: Option<Instant>,
+    /// UDP DRAIN_LIMIT after that, for every queue.
+    udp_drain: Arc<OnceLock<Instant>>,
 }
 
 impl Workers {
     fn signal(&mut self, stop: &tcp::ConnectionStop) {
+        let since = *self.draining_since.get_or_insert_with(Instant::now);
+        self.udp_drain
+            .get_or_init(|| since + onetdns_core::udp::DRAIN_LIMIT);
         if !stop.shutdown.swap(true, Ordering::SeqCst) {
             for bell in &self.bells {
                 onetdns_core::poll::ring(*bell);
@@ -673,11 +686,11 @@ impl Workers {
                 queue.wake();
             }
         }
-        self.draining_since.get_or_insert_with(Instant::now);
     }
 
-    /// Joins the workers that read the listening sockets. Returns how many ended outside a request
-    /// boundary.
+    /// Joins the workers that read the listening sockets, and the spares that end by the UDP drain
+    /// deadline. The rest finish the query they resolve without the socket, which their queues give
+    /// up then. Returns how many ended outside a request boundary.
     fn stop_reading(&mut self, stop: &tcp::ConnectionStop, udp_addr: Option<SocketAddr>) -> usize {
         self.signal(stop);
         if onetdns_core::udp::shared_read_timeout(Duration::ZERO).is_none() {
@@ -686,9 +699,12 @@ impl Workers {
             }
         }
         let mut panicked = joined_with_panic(self.udp.drain(..).chain(self.acceptors.drain(..)));
+        let until = self.udp_drain.get().copied().unwrap_or_else(Instant::now);
+        panicked += joined_by(std::mem::take(&mut self.spares), until);
         // Only the readers hold queries, so with them gone no queue starts another spare.
         for queue in self.queues.drain(..) {
-            panicked += queue.close(None);
+            panicked += queue.close(Some(until));
+            queue.work().release();
         }
         panicked
     }
@@ -713,6 +729,14 @@ impl Workers {
 
 fn joined_with_panic(workers: impl Iterator<Item = JoinHandle<()>>) -> usize {
     workers.map(JoinHandle::join).filter(Result::is_err).count()
+}
+
+/// Joins the threads that end by `until` and leaves the rest to end on their own.
+fn joined_by(threads: Vec<JoinHandle<()>>, until: Instant) -> usize {
+    while Instant::now() < until && !threads.iter().all(JoinHandle::is_finished) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    joined_with_panic(threads.into_iter().filter(JoinHandle::is_finished))
 }
 
 fn wake_udp_workers(handles: &[JoinHandle<()>], addr: SocketAddr) {

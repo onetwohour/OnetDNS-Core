@@ -29,7 +29,10 @@ fn a_lane_does_not_pump_entries_another_lane_collected() {
         let now = Instant::now();
         let mut first = LaneState::new(backend.clone(), runtime.clone()).expect("레인 엔진");
         let request = Message::query(1, ApName::from_str("replaced.example.").unwrap(), ApRt::A);
-        assert!(first.submit(&request, 0, now), "레인이 질의를 받아야 한다");
+        assert!(
+            first.submit(&request, 0, now).is_some(),
+            "레인이 질의를 받아야 한다"
+        );
         let (mut fds, mut map) = (Vec::new(), Vec::new());
         first.collect_pollfds(&mut fds, &mut map);
         assert!(
@@ -71,7 +74,7 @@ fn an_idle_lane_polls_the_connections_it_keeps() {
     let mut lane = LaneState::new(backend, runtime).expect("레인 엔진");
     let request = Message::query(1, ApName::from_str("idle.example.").unwrap(), ApRt::A);
     assert!(
-        lane.submit(&request, 0, Instant::now()),
+        lane.submit(&request, 0, Instant::now()).is_some(),
         "레인이 질의를 받아야 한다"
     );
     let deadline = Instant::now() + Duration::from_secs(5);

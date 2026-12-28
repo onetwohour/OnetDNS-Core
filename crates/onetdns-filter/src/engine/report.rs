@@ -1,8 +1,10 @@
 //! What loading skipped, and the counts the dashboard shows.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 
 use super::domain_set::{DomainSet, NO_SOURCE};
+use super::pattern::{CompiledRegex, RegexMatcher};
 use super::BlockEngine;
 
 #[derive(Debug, Default, Clone)]
@@ -63,6 +65,7 @@ impl FilterLoadReport {
 pub enum RuleKind {
     Block,
     Allow,
+    Rewrite,
     /// An RPZ query name trigger, whatever its action.
     Rpz,
     LocalZone,
@@ -73,6 +76,7 @@ impl RuleKind {
         match self {
             RuleKind::Block => "block",
             RuleKind::Allow => "allow",
+            RuleKind::Rewrite => "rewrite",
             RuleKind::Rpz => "rpz",
             RuleKind::LocalZone => "local_zone",
         }
@@ -81,6 +85,7 @@ impl RuleKind {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuleHits {
+    /// A name, or a regex written as `/pattern/`.
     pub rule: String,
     pub kind: RuleKind,
     /// The name of the client entry the rule stands in.
@@ -100,8 +105,8 @@ impl BlockEngine {
     /// The `n` rules hit most, each once for its kind and the client entry it stands in.
     pub fn top_rule_hits(&self, n: usize) -> Vec<RuleHits> {
         let p = &self.parts;
-        let mut hits: HashMap<(&str, RuleKind, Option<&str>), u64> = HashMap::new();
-        let mut add = |client, kind, (rule, count): (_, u64)| {
+        let mut hits: HashMap<(Cow<str>, RuleKind, Option<&str>), u64> = HashMap::new();
+        let mut add = |client, kind, rule, count: u64| {
             if count > 0 {
                 let sum = hits.entry((rule, kind, client)).or_default();
                 *sum = sum.saturating_add(count);
@@ -112,19 +117,33 @@ impl BlockEngine {
             (RuleKind::Allow, p.allow_sets()),
         ];
         for (kind, sets) in lists {
-            for entry in sets.into_iter().flat_map(DomainSet::hit_entries) {
-                add(None, kind, entry);
+            for (rule, count) in sets.into_iter().flat_map(DomainSet::hit_entries) {
+                add(None, kind, Cow::Borrowed(rule), count);
             }
         }
-        for entry in p.rpz_qnames.hit_entries() {
-            add(None, RuleKind::Rpz, entry);
+        for (name, rewrite) in p.rewrites.entries() {
+            add(
+                None,
+                RuleKind::Rewrite,
+                Cow::Borrowed(name),
+                rewrite.hits.get(),
+            );
         }
-        for entry in p.local_zones.hit_entries() {
-            add(None, RuleKind::LocalZone, entry);
+        for (kind, rule) in self.regex_rules() {
+            let count = rule.hits.get();
+            if count > 0 {
+                add(None, kind, Cow::Owned(format!("/{}/", rule.pattern)), count);
+            }
+        }
+        for (rule, count) in p.rpz_qnames.hit_entries() {
+            add(None, RuleKind::Rpz, Cow::Borrowed(rule), count);
+        }
+        for (rule, count) in p.local_zones.hit_entries() {
+            add(None, RuleKind::LocalZone, Cow::Borrowed(rule), count);
         }
         for (client, kind, set) in self.clients.rule_sets() {
-            for entry in set.hit_entries() {
-                add(Some(client), kind, entry);
+            for (rule, count) in set.hit_entries() {
+                add(Some(client), kind, Cow::Borrowed(rule), count);
             }
         }
 
@@ -133,7 +152,7 @@ impl BlockEngine {
         top.truncate(n);
         top.into_iter()
             .map(|((rule, kind, client), hits)| RuleHits {
-                rule: rule.to_string(),
+                rule: rule.into_owned(),
                 kind,
                 client: client.map(str::to_string),
                 hits,
@@ -141,20 +160,55 @@ impl BlockEngine {
             .collect()
     }
 
+    /// Every regex rule and the kind it is.
+    fn regex_rules(&self) -> impl Iterator<Item = (RuleKind, &CompiledRegex)> {
+        let block = [
+            &self.regex_block,
+            &self.regex_block_important,
+            &self.regex_refuse,
+            &self.regex_nodata,
+            &self.regex_no_response,
+            &self.regex_nxdomain,
+        ];
+        let block = block
+            .into_iter()
+            .flat_map(RegexMatcher::rules)
+            .chain(self.regex_typed.iter().map(|(_, rule)| rule))
+            .chain(self.regex_typed_except.iter().map(|(_, rule)| rule));
+        let allow = [&self.regex_allow, &self.regex_allow_important];
+        let allow = allow
+            .into_iter()
+            .flat_map(RegexMatcher::rules)
+            .chain(self.regex_typed_allow.iter().map(|(_, rule)| rule))
+            .chain(self.regex_typed_allow_except.iter().map(|(_, rule)| rule));
+        let rewrite = self.regex_rewrites.iter().map(|(_, rule)| rule);
+        block
+            .map(|rule| (RuleKind::Block, rule))
+            .chain(allow.map(|rule| (RuleKind::Allow, rule)))
+            .chain(rewrite.map(|rule| (RuleKind::Rewrite, rule)))
+    }
+
     pub fn source_stats(&self) -> Vec<SourceStat> {
         let p = &self.parts;
         let mut agg: HashMap<u32, (u64, u64)> = HashMap::new();
+        let mut count = |source, hits| {
+            let e = agg.entry(source).or_default();
+            e.0 += 1;
+            e.1 += hits;
+        };
         for set in p.domain_sets() {
-            for (src, hits) in set.source_entries() {
-                let e = agg.entry(src).or_default();
-                e.0 += 1;
-                e.1 += hits;
+            for (source, hits) in set.source_entries() {
+                count(source, hits);
             }
         }
         for hits in p.local_zones.rule_hits().chain(p.rpz_qnames.rule_hits()) {
-            let e = agg.entry(NO_SOURCE).or_default();
-            e.0 += 1;
-            e.1 += hits;
+            count(NO_SOURCE, hits);
+        }
+        for (_, rewrite) in p.rewrites.entries() {
+            count(rewrite.source, rewrite.hits.get());
+        }
+        for (_, rule) in self.regex_rules() {
+            count(rule.source, rule.hits.get());
         }
 
         let mut out: Vec<SourceStat> = agg
@@ -357,6 +411,54 @@ mod tests {
             vec![("code.example".to_string(), 1)],
             "예외로 풀린 질의까지 세었습니다"
         );
+    }
+
+    #[test]
+    /// A regex or rewrite rule that answers counts for itself and for its list, like a name rule.
+    fn regex_and_rewrite_rules_count_for_themselves_and_their_list() {
+        let list = "/^ads[0-9]+\\./\n\
+                    ||router.lan^$dnsrewrite=192.0.2.1\n\
+                    /^alias\\./$dnsrewrite=192.0.2.2\n";
+        let eng = crate::build_from_named(
+            &[("rules.txt".to_string(), list.to_string())],
+            "/^ads0\\./\n",
+            BlockResponse::NxDomain,
+        )
+        .with_hit_tracking(true);
+        let asked = ["ads1.x.", "ads2.x.", "ads0.x.", "router.lan.", "alias.x."];
+        for asked in asked {
+            eng.verdict(&name(asked), RecordType::A, &client());
+        }
+        let hits = |rule: &str, kind, hits| RuleHits {
+            rule: rule.to_string(),
+            kind,
+            client: None,
+            hits,
+        };
+        assert_eq!(
+            eng.top_rule_hits(10),
+            [
+                hits("/^ads[0-9]+\\./", RuleKind::Block, 2),
+                hits("/^ads0\\./", RuleKind::Allow, 1),
+                hits("/^alias\\./", RuleKind::Rewrite, 1),
+                hits("router.lan", RuleKind::Rewrite, 1),
+            ],
+            "정규식이나 rewrite 규칙의 적중이 규칙별 통계에 빠졌습니다"
+        );
+        let stats: Vec<_> = eng
+            .source_stats()
+            .into_iter()
+            .map(|stat| (stat.source, stat.rules, stat.hits))
+            .collect();
+        assert_eq!(
+            stats,
+            [(Some("rules.txt".to_string()), 3, 4), (None, 1, 1)],
+            "정규식이나 rewrite 규칙이 목록별 통계에 빠졌습니다"
+        );
+        for asked in ["ads1.x.", "router.lan."] {
+            let explained = eng.explain(&name(asked), RecordType::A, &client());
+            assert_eq!(explained.source.as_deref(), Some("rules.txt"), "{asked}");
+        }
     }
 
     #[test]

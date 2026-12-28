@@ -152,12 +152,14 @@ fn identical_queries_ask_upstream_once() {
     let forwarder = forwarder(vec![Upstream::udp(upstream)], Strategy::Sequential);
     let mut reactor = ForwardReactor::default();
     let now = Instant::now();
-    for (token, name) in [(1, "merge.test"), (2, "MERGE.test")] {
-        assert!(matches!(
-            reactor.submit(&forwarder, &query(name), token, now),
-            Submit::Accepted
-        ));
-    }
+    assert!(matches!(
+        reactor.submit(&forwarder, &query("merge.test"), 1, now),
+        Submit::Accepted
+    ));
+    assert!(matches!(
+        reactor.submit(&forwarder, &query("MERGE.test"), 2, now),
+        Submit::Merged
+    ));
     assert_eq!(
         reactor.live(),
         1,

@@ -639,7 +639,7 @@ fn dnstype_block_only_matching_type() {
 #[test]
 fn regex_block_matches() {
     let mut parts = EngineParts::default();
-    parts.regex_block.push(r"^ads?\d*\.".to_string());
+    parts.regex_block.push(r"^ads?\d*\.".into());
     let eng = engine_with(parts);
     assert!(matches!(
         eng.verdict(&name("ad3.example.com."), RecordType::A, &client()),

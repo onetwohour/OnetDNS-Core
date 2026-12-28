@@ -7,12 +7,11 @@
 use std::io::ErrorKind;
 use std::net::UdpSocket;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, PoisonError, RwLock, RwLockReadGuard};
 #[cfg(not(target_os = "linux"))]
 use std::time::Duration;
 use std::time::Instant;
 
-use onetdns_core::udp::DRAIN_LIMIT;
 use onetdns_core::workers::{Pool, Refused, Work};
 use onetdns_proto::{Edns, Message, Writer};
 
@@ -86,6 +85,19 @@ pub enum Reactor {
     Spare,
 }
 
+impl Reactor {
+    pub(crate) fn is_spare(&self) -> bool {
+        #[cfg(unix)]
+        {
+            matches!(self, Reactor::Spare)
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    }
+}
+
 /// One role for each handle in `socks`, dealt round-robin over the `sockets` distinct sockets as
 /// `sys::fan_out_udp` deals them, and the queues worker `i` takes as `queues[i % queues.len()]`.
 /// While a reactor runs only the first worker on a socket reads it, and the others are its spares;
@@ -96,14 +108,14 @@ pub(crate) fn roles<H: Handler>(
     sockets: usize,
     reactor: bool,
     handler: &Arc<H>,
-    shutdown: &Arc<AtomicBool>,
+    drain_until: &Arc<OnceLock<Instant>>,
 ) -> std::io::Result<(Vec<Reactor>, Vec<Arc<Fallbacks>>)> {
     let reactor = cfg!(unix) && reactor;
     let readers = if reactor { sockets } else { socks.len() };
     let share = readers.div_ceil(sockets);
     let queues = socks[..readers]
         .iter()
-        .map(|sock| fallbacks(sock, share, handler.clone(), shutdown))
+        .map(|sock| fallbacks(sock, share, handler.clone(), drain_until))
         .collect::<std::io::Result<_>>()?;
     #[cfg(unix)]
     let role = |i| match (reactor, i < sockets) {
@@ -131,13 +143,27 @@ pub fn worker<H: Handler>(
     let handler = handler.as_ref();
     #[cfg(unix)]
     if !matches!(reactor, Reactor::Off) {
+        // A spare reads through its queue's handle on the socket, which the stop takes back from a
+        // spare still resolving at the drain deadline.
+        let own = matches!(reactor, Reactor::Drive).then_some(sock);
         while !shutdown.load(Ordering::Relaxed) {
             if !handler.reactor_active() {
-                read(&sock, handler, &shutdown, batch_size, &fallbacks, || {
+                let shared;
+                let sock = match &own {
+                    Some(sock) => sock,
+                    None => {
+                        shared = fallbacks.work().socket();
+                        match shared.as_ref() {
+                            Some(sock) => sock,
+                            None => return,
+                        }
+                    }
+                };
+                read(sock, handler, &shutdown, batch_size, &fallbacks, || {
                     handler.reactor_active()
                 });
-            } else if matches!(reactor, Reactor::Drive) {
-                reactor_worker(&sock, handler, &shutdown, &fallbacks);
+            } else if let Some(sock) = &own {
+                reactor_worker(sock, handler, &shutdown, &fallbacks);
                 // So the spares see at once that the reactor loop stopped.
                 fallbacks.wake();
             } else {
@@ -156,7 +182,7 @@ pub fn worker<H: Handler>(
 static FALLBACKS_DROPPED: AtomicU64 = AtomicU64::new(0);
 
 /// UDP queries dropped because every spare of their reader was busy and its queue was full, or
-/// because they still waited for a spare once the drain budget at shutdown ran out.
+/// because the drain deadline at shutdown passed while they waited for a spare or were resolved.
 pub fn fallbacks_dropped() -> u64 {
     FALLBACKS_DROPPED.load(Ordering::Relaxed)
 }
@@ -170,11 +196,44 @@ pub(crate) type Fallbacks = Pool<Spares>;
 /// What the spares of a reader do with the queries it held: resolve each as the synchronous loop
 /// does, and answer through the reader's socket.
 pub(crate) struct Spares {
-    sock: UdpSocket,
+    /// Taken back at the drain deadline: a spare still resolving then must not keep the port, or a
+    /// listener opened on it next could not bind it or would share its datagrams with it.
+    sock: RwLock<Option<UdpSocket>>,
     handler: Arc<dyn Handler>,
-    shutdown: Arc<AtomicBool>,
-    /// `DRAIN_LIMIT` after the first query taken at shutdown; what is held past it is dropped.
-    drain_until: OnceLock<Instant>,
+    /// Set by the server's stop, the same for every queue; what is held or answered past it is
+    /// dropped.
+    drain_until: Arc<OnceLock<Instant>>,
+}
+
+impl Spares {
+    fn socket(&self) -> RwLockReadGuard<'_, Option<UdpSocket>> {
+        self.sock.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Closes this queue's handle on the socket, once the spares that will still answer are done.
+    pub(crate) fn release(&self) {
+        drop(
+            self.sock
+                .write()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take(),
+        );
+    }
+
+    /// When what the socket still holds at shutdown stops being answered.
+    #[cfg(unix)]
+    fn drain_deadline(&self) -> Instant {
+        self.drain_until
+            .get()
+            .copied()
+            .unwrap_or_else(|| Instant::now() + onetdns_core::udp::DRAIN_LIMIT)
+    }
+
+    fn drained(&self) -> bool {
+        self.drain_until
+            .get()
+            .is_some_and(|until| Instant::now() >= *until)
+    }
 }
 
 pub(crate) struct Fallback {
@@ -197,19 +256,20 @@ impl Work for Spares {
     }
 
     fn run(&self, writer: &mut Writer, query: Fallback) {
-        if self.shutdown.load(Ordering::Relaxed) {
-            let until = *self
-                .drain_until
-                .get_or_init(|| Instant::now() + DRAIN_LIMIT);
-            if Instant::now() >= until {
-                FALLBACKS_DROPPED.fetch_add(1, Ordering::Relaxed);
-                return;
-            }
+        if self.drained() {
+            FALLBACKS_DROPPED.fetch_add(1, Ordering::Relaxed);
+            return;
         }
         let handler = self.handler.as_ref();
         handler.begin_round();
         if process_datagram(handler, &query.packet, query.src, Now::read(), writer) {
-            send_or_record(&self.sock, &writer.buf, query.src);
+            let sock = self.socket();
+            match sock.as_ref().filter(|_| !self.drained()) {
+                Some(sock) => send_or_record(sock, &writer.buf, query.src),
+                None => {
+                    FALLBACKS_DROPPED.fetch_add(1, Ordering::Relaxed);
+                }
+            }
         }
         handler.end_round();
     }
@@ -222,14 +282,13 @@ fn fallbacks(
     sock: &UdpSocket,
     share: usize,
     handler: Arc<dyn Handler>,
-    shutdown: &Arc<AtomicBool>,
+    drain_until: &Arc<OnceLock<Instant>>,
 ) -> std::io::Result<Arc<Fallbacks>> {
     let capacity = onetdns_core::udp::receive_buffer(sock)? / share;
     let spares = Spares {
-        sock: sock.try_clone()?,
+        sock: RwLock::new(Some(sock.try_clone()?)),
         handler,
-        shutdown: shutdown.clone(),
-        drain_until: OnceLock::new(),
+        drain_until: drain_until.clone(),
     };
     Ok(Pool::new("onetdns-udp-spare", spares, capacity))
 }
@@ -497,7 +556,7 @@ fn reactor_worker<H: Handler>(
         handler.end_round();
     }
 
-    let drain_until = Instant::now() + DRAIN_LIMIT;
+    let drain_until = fallbacks.work().drain_deadline();
     while handler.reactor_busy() && Instant::now() < drain_until {
         fds.clear();
         map.clear();

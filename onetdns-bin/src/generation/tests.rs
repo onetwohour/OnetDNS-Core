@@ -541,6 +541,85 @@ fn failed_hot_apply_leaves_the_running_configuration_alone() {
 }
 
 #[test]
+/// A DNS listener takes the port the dashboard leaves in the same change, and the dashboard takes
+/// it back once DNS leaves it.
+fn a_port_moves_between_the_dashboard_and_dns_in_one_hot_apply() {
+    let answer = std::net::Ipv4Addr::new(192, 0, 2, 9);
+    let upstream = crate::testing::upstream_answering(answer);
+    let (dns, first, second) = (
+        tcp_udp_test_listeners().2,
+        tcp_udp_test_listeners().2,
+        tcp_udp_test_listeners().2,
+    );
+    let root = ScratchDir::new();
+    let path = root.join("OnetDNS.toml");
+    let text = format!(
+        "listen = [\"{dns}\"]\n\
+             workers = 1\n\
+             backend = \"forward\"\n\
+             upstream_urls = [\"udp://{upstream}\"]\n\
+             control_listen = \"{first}\"\n\
+             control_token = \"hot-apply-test-token-0123456789\"\n"
+    );
+    std::fs::write(&path, &text).unwrap();
+    let server = Running::serving(
+        Config::from_toml_str(&text).unwrap(),
+        Some(StartFile {
+            text: text.into(),
+            runs: true,
+        }),
+        Some(path),
+        ServeShared::default(),
+    );
+
+    let taken = format!("listen = [\"{dns}\", \"{first}\"]\ncontrol_listen = \"{second}\"\n");
+    let applied = control_request(first, "POST", "/v1/config/apply", &taken);
+    assert!(applied.starts_with("HTTP/1.1 200"), "{applied}");
+    assert_eq!(crate::testing::ask_tcp(first, 1, "moved.test"), Ok(answer));
+
+    let given_back = format!("listen = [\"{dns}\"]\ncontrol_listen = \"{first}\"\n");
+    let applied = control_request(second, "POST", "/v1/config/apply", &given_back);
+    assert!(applied.starts_with("HTTP/1.1 200"), "{applied}");
+    let auth = control_request(first, "GET", "/v1/auth", "");
+    assert!(auth.starts_with("HTTP/1.1 200"), "{auth}");
+
+    server.stop().unwrap();
+}
+
+#[test]
+/// A flush clears the caches of client upstream routes, not only the default one.
+fn a_flush_clears_the_caches_of_client_routes() {
+    let answer = std::net::Ipv4Addr::new(192, 0, 2, 10);
+    let upstream = crate::testing::upstream_answering(answer);
+    let (dns, control) = (tcp_udp_test_listeners().2, tcp_udp_test_listeners().2);
+    let text = format!(
+        "listen = [\"{dns}\"]\n\
+             workers = 1\n\
+             backend = \"forward\"\n\
+             upstream_urls = [\"udp://{upstream}\"]\n\
+             control_listen = \"{control}\"\n\
+             control_token = \"hot-apply-test-token-0123456789\"\n\
+             [[clients]]\n\
+             name = \"routed\"\n\
+             ids = [\"127.0.0.1\"]\n\
+             upstreams = [\"udp://{upstream}\"]\n"
+    );
+    let server = Running::serving(
+        Config::from_toml_str(&text).unwrap(),
+        None,
+        None,
+        ServeShared::default(),
+    );
+    assert_eq!(crate::testing::ask_tcp(dns, 1, "routed.test"), Ok(answer));
+    let flushed = control_request(control, "POST", "/v1/cache/flush", "");
+    assert!(
+        flushed.ends_with("{\"flushed\":1}"),
+        "라우트 캐시를 비우지 않았습니다: {flushed}"
+    );
+    server.stop().unwrap();
+}
+
+#[test]
 /// The restart hooks keep the management API, and the management API keeps hot apply. Were hot
 /// apply to keep the hooks in turn, nothing a generation built would be freed: every reload would
 /// keep the last generation's filters and zones, and its query log stayed open.

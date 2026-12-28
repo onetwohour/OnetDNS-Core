@@ -30,8 +30,7 @@ pub(super) struct NativeDeps<'a> {
     pub(super) zones: &'a ZoneState,
     /// `None` while the service is off.
     pub(super) dhcp_slot: Arc<Mutex<Option<Arc<Mutex<dhcp::LeasePool>>>>>,
-    /// Filled when the default chain is installed.
-    pub(super) cache_slot: Arc<Mutex<Option<cache::CacheHandle>>>,
+    pub(super) cache_slot: Arc<cache::CacheSlot>,
     pub(super) recursor_jobs: Arc<JobGroup>,
     pub(super) recorder: Option<onetdns_control::Recorder>,
     pub(super) acl: Arc<dyn AccessControl>,
@@ -117,6 +116,7 @@ pub(super) fn build_native_server(
             .map_err(|error| crate::anyhow!(error))?,
     );
 
+    let mut route_caches = Vec::new();
     let client_upstreams: Vec<native::ClientUpstream> = build_client_upstream_routes(cfg, timeout)
         .map_err(|e| crate::anyhow!(e))?
         .into_iter()
@@ -128,7 +128,7 @@ pub(super) fn build_native_server(
                 upstreams: route.namespace_key(),
                 anchors: recursor_anchors.clone(),
             };
-            let (wrapped, _) = default_chain.layers.wrap_common_layers(
+            let (wrapped, cache) = default_chain.layers.wrap_common_layers(
                 &plan,
                 own,
                 false,
@@ -136,6 +136,7 @@ pub(super) fn build_native_server(
                 kind,
                 shared_cache.as_ref(),
             )?;
+            route_caches.push(cache);
             route.resolver = Some(wrapped);
             Ok(route)
         })
@@ -148,7 +149,7 @@ pub(super) fn build_native_server(
     // a config change swaps only that set, keeping sockets and threads.
     let authority_wire_path = Some(zones.store.clone());
 
-    let wire_fast_path = cache_slot.lock_recover().clone().map(|response_cache| {
+    let wire_fast_path = cache_slot.get().map(|response_cache| {
         (
             cache::wire::WireEntryFactory::new(cfg.min_ttl, cfg.max_ttl),
             response_cache,
@@ -206,12 +207,13 @@ pub(super) fn build_native_server(
             notify.enqueue(origin, serial)
         }));
     }
-    if let Some(ch) = cache_slot.lock_recover().clone() {
+    if let Some(ch) = cache_slot.get() {
         let resolver =
             native::LaneResolver::of(cfg.backend, lane_recursor, forward_slot.forwarder());
         native_server = native_server.with_reactor_lane_runtime(resolver, ch);
     }
     let native_server = Arc::new(native_server);
+    cache_slot.set_routes(route_caches);
     let hot_state = NativeHotState {
         features: native_server.features.clone(),
         policy: native_server.policy.clone(),

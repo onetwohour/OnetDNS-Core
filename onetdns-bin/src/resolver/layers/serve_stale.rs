@@ -9,7 +9,7 @@ use onetdns_core::{BoundedMap, Sharded, Uptime};
 use onetdns_proto::{ede_code, Edns, Message, Record, RecordType, ResponseCode};
 
 use super::{cap_message_ttls, outcome_to_option, retarget_message};
-use crate::cache::{retarget, FlightKey, NormalizedRequestKey};
+use crate::cache::{retarget, CacheEpoch, CacheHandle, FlightKey, NormalizedRequestKey};
 use crate::native::{ResolveFailure, ResolveOutcome, Resolver};
 
 /// Cloned out of the store per query, so the response is shared rather than copied under the lock.
@@ -22,6 +22,8 @@ struct StaleEntry {
     /// Until then, served only when the upstream fails.
     stale_until: Uptime,
     original_ttl: Duration,
+    /// The response cache's generation when the resolution that brought it started.
+    epoch: CacheEpoch,
 }
 
 impl StaleEntry {
@@ -34,6 +36,15 @@ impl StaleEntry {
 /// Keyed like the response cache below it.
 type StaleKey = FlightKey;
 type StaleStore = Arc<Sharded<BoundedMap<StaleKey, StaleEntry>>>;
+
+/// How long answers are kept, and the TTL bounds they are stored with.
+#[derive(Clone, Copy)]
+struct Keep {
+    /// How long past expiry an answer may still be served.
+    max_stale: Duration,
+    min_ttl: u32,
+    max_ttl: u32,
+}
 
 /// The stale answer goes out unrefreshed until a later query finds a thread free. Runs per query,
 /// so only powers of two are logged.
@@ -67,10 +78,10 @@ fn age_fresh_records(records: &mut Vec<Record>, elapsed_secs: u64) {
 pub struct ServeStaleLayer {
     inner: Arc<dyn Resolver>,
     store: StaleStore,
-    /// How long past expiry an answer may still be served.
-    max_stale: Duration,
-    min_ttl: u32,
-    max_ttl: u32,
+    /// The response cache below. An entry is served only under the generation it was stored in, so
+    /// clearing the cache clears this store too.
+    cache: CacheHandle,
+    keep: Keep,
     /// TTL put on stale answers.
     reply_ttl: u32,
     /// Serving a stale answer restarts its window.
@@ -92,9 +103,11 @@ pub struct ServeStaleLayer {
 }
 
 impl ServeStaleLayer {
+    /// `cache` is the response cache `inner` answers from.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         inner: Arc<dyn Resolver>,
+        cache: CacheHandle,
         max_stale: Duration,
         cap: usize,
         min_ttl: u32,
@@ -108,9 +121,12 @@ impl ServeStaleLayer {
         ServeStaleLayer {
             inner,
             store: Arc::new(Sharded::weighted_maps(cap, crate::cache::ENTRY_ALLOWANCE)),
-            max_stale,
-            min_ttl,
-            max_ttl,
+            cache,
+            keep: Keep {
+                max_stale,
+                min_ttl,
+                max_ttl,
+            },
             // RFC 8767 requires stale records to carry a TTL above 0. With 0, the receiver could
             // not cache it and would ask again at once, flooding queries while the upstream is
             // down, the very situation this feature exists to prevent.
@@ -141,12 +157,11 @@ impl ServeStaleLayer {
 
     /// Puts what a successful response, NOERROR or NXDOMAIN, brings in place of what was stored
     /// (RFC 8767). One that cannot be served stale, such as a denial, removes the old answer: the
-    /// old answer no longer stands.
+    /// old answer no longer stands. `epoch` is taken before the resolution that brought it started.
     fn store_answer_shared(
         store: &StaleStore,
-        max_stale: Duration,
-        min_ttl: u32,
-        max_ttl: u32,
+        keep: Keep,
+        epoch: CacheEpoch,
         request: &Message,
         key: StaleKey,
         answer: &Message,
@@ -155,7 +170,7 @@ impl ServeStaleLayer {
         if rcode != ResponseCode::NoError.0 && rcode != ResponseCode::NXDomain.0 {
             return;
         }
-        let entry = Self::stale_entry(max_stale, min_ttl, max_ttl, request, answer);
+        let entry = Self::stale_entry(keep, epoch, request, answer);
         let mut shard = store.lock(key.as_slice());
         match entry {
             Some(entry) => {
@@ -171,12 +186,16 @@ impl ServeStaleLayer {
     /// None for a response lacking the asked answer: once stored, it would be served when the
     /// upstream is down.
     fn stale_entry(
-        max_stale: Duration,
-        min_ttl: u32,
-        max_ttl: u32,
+        keep: Keep,
+        epoch: CacheEpoch,
         request: &Message,
         answer: &Message,
     ) -> Option<StaleEntry> {
+        let Keep {
+            max_stale,
+            min_ttl,
+            max_ttl,
+        } = keep;
         if answer.header.rcode != ResponseCode::NoError.0
             || !onetdns_proto::alias::answers_question(request, &answer.answers)
         {
@@ -224,23 +243,23 @@ impl ServeStaleLayer {
             fresh_until,
             stale_until: fresh_until + max_stale,
             original_ttl: Duration::from_secs(u64::from(ttl)),
+            epoch,
         })
     }
 
-    /// Keeps what a resolution brought. An answer with a name server rule removes the entry: a
-    /// stale answer served in its place would skip the rule.
+    /// Keeps what a resolution started under `epoch` brought. An answer with a name server rule
+    /// removes the entry: a stale answer served in its place would skip the rule.
     fn settle_shared(
         store: &StaleStore,
-        max_stale: Duration,
-        min_ttl: u32,
-        max_ttl: u32,
+        keep: Keep,
+        epoch: CacheEpoch,
         request: &Message,
         key: StaleKey,
         outcome: &ResolveOutcome,
     ) {
         match outcome {
             ResolveOutcome::Response(answer) => {
-                Self::store_answer_shared(store, max_stale, min_ttl, max_ttl, request, key, answer);
+                Self::store_answer_shared(store, keep, epoch, request, key, answer);
             }
             ResolveOutcome::NsRule(..) => {
                 store.lock(key.as_slice()).pop(key.as_slice());
@@ -251,36 +270,29 @@ impl ServeStaleLayer {
 
     #[cfg(test)]
     fn store_answer(&self, request: &Message, key: StaleKey, answer: &Message) {
-        Self::store_answer_shared(
-            &self.store,
-            self.max_stale,
-            self.min_ttl,
-            self.max_ttl,
-            request,
-            key,
-            answer,
-        );
+        let epoch = self.cache.epoch();
+        Self::store_answer_shared(&self.store, self.keep, epoch, request, key, answer);
     }
 
-    fn settle(&self, request: &Message, key: StaleKey, outcome: &ResolveOutcome) {
-        Self::settle_shared(
-            &self.store,
-            self.max_stale,
-            self.min_ttl,
-            self.max_ttl,
-            request,
-            key,
-            outcome,
-        );
+    fn settle(
+        &self,
+        epoch: CacheEpoch,
+        request: &Message,
+        key: StaleKey,
+        outcome: &ResolveOutcome,
+    ) {
+        Self::settle_shared(&self.store, self.keep, epoch, request, key, outcome);
     }
 
-    /// Removes the entry once its stale window has passed too.
+    /// Removes the entry once its stale window has passed too, or once the cache below was cleared
+    /// after the resolution that brought it started.
     fn cached(&self, key: &[u8]) -> Option<StaleEntry> {
         let now = Uptime::now();
+        let epoch = self.cache.epoch();
         let hash = self.store.hash(key);
         let mut store = self.store.lock_hashed(hash);
         let entry = store.get_mut_hashed(hash, key)?;
-        if entry.stale_until <= now {
+        if entry.stale_until <= now || entry.epoch != epoch {
             store.pop(key);
             return None;
         }
@@ -354,7 +366,7 @@ impl ServeStaleLayer {
             return;
         }
         if let Some(entry) = self.store.lock(key).get_mut(key) {
-            entry.stale_until = entry.stale_until.max(now + self.max_stale);
+            entry.stale_until = entry.stale_until.max(now + self.keep.max_stale);
         }
     }
 
@@ -376,9 +388,9 @@ impl ServeStaleLayer {
         let store = self.store.clone();
         let stop = self.stop.clone();
         let shutdown = self.shutdown.clone();
-        let max_stale = self.max_stale;
-        let min_ttl = self.min_ttl;
-        let max_ttl = self.max_ttl;
+        let keep = self.keep;
+        // Before the refresh is submitted, so before its resolution starts.
+        let epoch = self.cache.epoch();
         let submitted = self.submit_refresh(move || {
             if stop.load(std::sync::atomic::Ordering::Relaxed)
                 || shutdown.load(std::sync::atomic::Ordering::Relaxed)
@@ -389,7 +401,7 @@ impl ServeStaleLayer {
             if !stop.load(std::sync::atomic::Ordering::Relaxed)
                 && !shutdown.load(std::sync::atomic::Ordering::Relaxed)
             {
-                Self::settle_shared(&store, max_stale, min_ttl, max_ttl, &request, key, &outcome);
+                Self::settle_shared(&store, keep, epoch, &request, key, &outcome);
             }
             leader.finish(&outcome);
         });
@@ -492,9 +504,10 @@ impl Resolver for ServeStaleLayer {
             }
         }
 
+        let epoch = self.cache.epoch();
         let outcome = self.inner.resolve_outcome(request);
         if !failed(&outcome) {
-            self.settle(request, key, &outcome);
+            self.settle(epoch, request, key, &outcome);
             return outcome;
         }
         cached
@@ -503,9 +516,10 @@ impl Resolver for ServeStaleLayer {
     }
 
     fn refresh(&self, request: &Message) -> ResolveOutcome {
+        let epoch = self.cache.epoch();
         let outcome = self.inner.refresh(request);
         if let Some(key) = FlightKey::from_request(request) {
-            self.settle(request, key, &outcome);
+            self.settle(epoch, request, key, &outcome);
         }
         outcome
     }

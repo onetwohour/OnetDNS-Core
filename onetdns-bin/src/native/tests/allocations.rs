@@ -42,9 +42,9 @@ fn each_answer_path_allocates_as_often_as_pinned() {
         [
             ("wire hit", 1),
             ("wire block", 2),
-            ("forward miss", 29),
+            ("forward miss", 27),
             ("structured hit", 4),
-            ("recursion miss", 51),
+            ("recursion miss", 49),
         ],
         "늘었으면 새 할당을 없애고, 줄었으면 고정값을 낮춥니다"
     );
@@ -62,7 +62,7 @@ fn a_miss_in_the_reactor_lane_allocates_as_often_as_pinned() {
             ("recursion", lane(Parity::Recurse)),
             ("forwarding", lane(Parity::Forward)),
         ],
-        [("recursion", 49), ("forwarding", 35)],
+        [("recursion", 49), ("forwarding", 33)],
         "늘었으면 새 할당을 없애고, 줄었으면 고정값을 낮춥니다"
     );
 }

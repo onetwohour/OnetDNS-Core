@@ -159,12 +159,12 @@ fn writes_that_started_before_a_clear_do_not_land_after_it() {
     let before = handle.epoch();
     handle.clear();
 
-    handle.store(before, &request, &mut stale.clone());
+    handle.store(Some(before), &request, &mut stale.clone());
     assert!(
         native.get(&request).is_none(),
         "비우기 전에 시작한 답이 담겼습니다"
     );
-    handle.lane_remember_failure(before, &request);
+    handle.lane_remember_failure(Some(before), &request);
     assert!(
         handle.lane_failure(&request).is_none(),
         "비우기 전에 시작한 실패가 기억됐습니다"
@@ -176,7 +176,7 @@ fn writes_that_started_before_a_clear_do_not_land_after_it() {
         RData::A(Ipv4Addr::new(192, 0, 2, 2)),
     );
     handle.store(
-        handle.epoch(),
+        Some(handle.epoch()),
         &request,
         &mut Message {
             answers: vec![fresh.clone()],
@@ -205,7 +205,7 @@ fn writes_that_started_before_a_clear_do_not_land_after_it() {
     let Message { answers, .. } = native.get(&request).unwrap();
     assert_eq!(answers[0].rdata, fresh.rdata);
 
-    handle.lane_remember_failure(handle.epoch(), &request);
+    handle.lane_remember_failure(Some(handle.epoch()), &request);
     assert!(
         handle.lane_failure(&request).is_some(),
         "지금 세대로 시작한 실패는 기억돼야 합니다"
@@ -272,7 +272,7 @@ fn a_stored_answer_goes_out_with_the_ttls_it_is_kept_with() {
             positive,
         };
         let mut response = answered(&request);
-        handle.store(handle.epoch(), &request, &mut response);
+        handle.store(Some(handle.epoch()), &request, &mut response);
         let (ttl, kept) = (response.answers[0].ttl, native.get(&request).is_some());
         if positive {
             assert_eq!((ttl, kept), (60, true), "상한을 넘는 TTL을 그대로 보냅니다");
@@ -301,8 +301,8 @@ fn a_stored_answer_ends_the_run_of_failures() {
             cache: native,
             positive,
         };
-        handle.lane_remember_failure(handle.epoch(), &request);
-        handle.store(handle.epoch(), &request, &mut answered(&request));
+        handle.lane_remember_failure(Some(handle.epoch()), &request);
+        handle.store(Some(handle.epoch()), &request, &mut answered(&request));
         assert!(
             handle.lane_failure(&request).is_none(),
             "답을 받고도 실패 기록을 남겼습니다 (positive={positive})"
@@ -388,7 +388,7 @@ fn a_plain_answer_does_not_replace_a_live_nameserver_rule() {
         RecordType::A,
     );
     store_ruled(&native, &request, &FilterVerdict::Drop);
-    handle.store(handle.epoch(), &request, &mut answered(&request));
+    handle.store(Some(handle.epoch()), &request, &mut answered(&request));
     assert!(
         matches!(stored_rule(&native, &request), Some(FilterVerdict::Drop)),
         "규칙 없이 저장한 답이 살아 있는 규칙을 지우면 안 됩니다"
@@ -424,7 +424,7 @@ fn a_plain_answer_does_not_replace_a_live_nameserver_rule() {
     native.write(key.as_slice(), |shard| {
         shard.put(key.clone(), expired, bytes)
     });
-    handle.store(handle.epoch(), &request, &mut answered(&request));
+    handle.store(Some(handle.epoch()), &request, &mut answered(&request));
     assert!(
         native.get(&request).is_some(),
         "만료된 규칙 항목은 새 답에 자리를 내줘야 합니다"

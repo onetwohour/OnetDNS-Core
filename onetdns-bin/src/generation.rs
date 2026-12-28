@@ -442,8 +442,7 @@ struct Slots {
     dhcp6: Arc<Mutex<Option<Arc<Mutex<dhcp6::Lease6Pool>>>>>,
     /// `None` until the query handler is built.
     native_hot_state: Arc<Mutex<Option<NativeHotState>>>,
-    /// `None` until the chain is built.
-    cache: Arc<Mutex<Option<cache::CacheHandle>>>,
+    cache: Arc<cache::CacheSlot>,
     query_handler: Arc<std::sync::OnceLock<std::sync::Weak<native::NativeServer>>>,
     /// Control-plane auth is built later; the slot is taken now so an accounts-only change can
     /// swap the list without touching DNS.

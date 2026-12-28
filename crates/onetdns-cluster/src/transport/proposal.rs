@@ -119,6 +119,11 @@ impl RaftHandle {
             if (node.last_index(), node.term()) != end {
                 continue;
             }
+            // A stop sets the flag under this lock, so a check that outlasted the shutdown drain
+            // adds nothing to the log of a stopped node.
+            if shared.stopped() {
+                return Err(ProposalError::Rejected(STOPPED.into()));
+            }
             let failed_before = node.fatal_error().is_some();
             match node.propose(data) {
                 Ok(index) => {

@@ -47,10 +47,11 @@ impl<F: FnMut(&[u8]) -> io::Result<()>> Transmit for Frames<'_, F> {
     }
 }
 
-/// Each response has its own DNS_MESSAGE_DEADLINE, however slowly the client reads.
-fn send_response(stream: &TcpStream, payload: &[u8]) -> io::Result<()> {
+/// Each response has its own DNS_MESSAGE_DEADLINE, however slowly the client reads, and ends once
+/// `abort` is set.
+fn send_response(stream: &TcpStream, payload: &[u8], abort: &AtomicBool) -> io::Result<()> {
     write_dns_frame(
-        &mut WriteBy::new(stream, Instant::now() + DNS_MESSAGE_DEADLINE),
+        &mut WriteBy::new(stream, Instant::now() + DNS_MESSAGE_DEADLINE).stop_on(abort),
         payload,
     )
 }
@@ -292,7 +293,7 @@ fn handle_conn<H: Handler>(
         writer.clear();
         match handler.handle_tcp_wire(&body, &ctx, &mut writer, Now::read()) {
             WireDisposition::Respond => {
-                if send_response(&stream, &writer.buf).is_err() {
+                if send_response(&stream, &writer.buf, &stop.abort).is_err() {
                     return;
                 }
                 continue;
@@ -310,7 +311,7 @@ fn handle_conn<H: Handler>(
                     if let Some(response) = handler.handle_unparsable(&body, &ctx) {
                         writer.clear();
                         if response.try_encode_into(&mut writer).is_ok()
-                            && send_response(&stream, &writer.buf).is_err()
+                            && send_response(&stream, &writer.buf, &stop.abort).is_err()
                         {
                             return;
                         }
@@ -325,7 +326,7 @@ fn handle_conn<H: Handler>(
 
         if let Some(completed) =
             handler.handle_preencoded_stream(&request, &ctx, &mut writer, &mut |wire| {
-                send_response(&stream, wire).is_ok()
+                send_response(&stream, wire, &stop.abort).is_ok()
             })
         {
             if !completed {
@@ -337,7 +338,7 @@ fn handle_conn<H: Handler>(
         let mut out = Frames {
             request: &request,
             writer: &mut writer,
-            send_frame: |wire: &[u8]| send_response(&stream, wire),
+            send_frame: |wire: &[u8]| send_response(&stream, wire, &stop.abort),
         };
         let completed = handler.handle_stream(&request, &ctx, &mut out);
         if !completed {
@@ -1051,5 +1052,61 @@ mod limit_tests {
             lasted >= earliest && lasted < Duration::from_secs(2),
             "The idle timeout is {idle:?}, but the connection stayed open for {lasted:?}"
         );
+    }
+
+    /// Sends large frames until the client stops taking them, as a zone transfer does.
+    struct Transfer;
+
+    impl Handler for Transfer {
+        fn handle(&self, _request: &Message, _ctx: &RequestCtx<'_>) -> Option<Message> {
+            None
+        }
+
+        fn handle_preencoded_stream(
+            &self,
+            _request: &Message,
+            _ctx: &RequestCtx<'_>,
+            _out: &mut Writer,
+            emit: &mut dyn FnMut(&[u8]) -> bool,
+        ) -> Option<bool> {
+            let frame = vec![0u8; 60_000];
+            while emit(&frame) {}
+            Some(false)
+        }
+    }
+
+    #[test]
+    /// Each frame has its own deadline, so only the abort ends a transfer to a client that stopped
+    /// reading.
+    fn an_abort_ends_a_transfer_the_client_stopped_reading() {
+        let (mut client, server) = connected();
+        let peer = client.local_addr().unwrap();
+        let stop = ConnectionStop::default();
+        let serving = {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                let handler = Arc::new(Transfer);
+                handle_conn(
+                    server,
+                    peer,
+                    &handler,
+                    &stop,
+                    &config(Duration::from_millis(50)),
+                );
+            })
+        };
+        let name = onetdns_proto::Name::from_str("transfer.test").unwrap();
+        let query = Message::query(1, name, onetdns_proto::RecordType::A);
+        write_dns_frame(&mut client, &query.try_encode().unwrap()).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        let aborted = Instant::now();
+        stop.abort.store(true, Ordering::SeqCst);
+        serving.join().unwrap();
+        assert!(
+            aborted.elapsed() < Duration::from_secs(1),
+            "the transfer went on for {:?} after the abort",
+            aborted.elapsed()
+        );
+        drop(client);
     }
 }

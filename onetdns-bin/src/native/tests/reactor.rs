@@ -1096,7 +1096,8 @@ fn reactor_lane_fallback_failure_keeps_its_reason() {
 
 #[test]
 /// The lane builds the answer under the config at submit and stores it separately afterward;
-/// storing into a cache cleared in between would bring back an answer from the old config.
+/// storing into a cache cleared in between would bring back an answer from the old config, and so
+/// would a query that joins the resolution after the clear.
 fn reactor_lane_answer_does_not_land_in_a_cache_cleared_after_submit() {
     use onetdns_runtime::ReactorDisposition;
 
@@ -1117,35 +1118,47 @@ fn reactor_lane_answer_does_not_land_in_a_cache_cleared_after_submit() {
     )
     .with_reactor_lane(recursor, cache.clone());
 
-    let resolve = |name: &str, clear_after_submit: bool| {
+    let resolve = |name: &str, clear_after_submit: bool, join_after_clear: bool| {
         let request = Message::query(0x31, ApName::from_str(name).unwrap(), ApRt::A);
         let packet = request.try_encode().unwrap();
         let mut w = onetdns_proto::Writer::with_limit(1232);
-        assert_eq!(
-            server.reactor_submit(&packet, &ctx(), &mut w, std::time::Instant::now()),
-            ReactorDisposition::Submitted,
-            "{name}: 레인이 받아야 확인할 수 있습니다"
-        );
+        let mut submit = || {
+            assert_eq!(
+                server.reactor_submit(&packet, &ctx(), &mut w, std::time::Instant::now()),
+                ReactorDisposition::Submitted,
+                "{name}: 레인이 받아야 확인할 수 있습니다"
+            );
+        };
+        submit();
         if clear_after_submit {
             cache.clear();
         }
-        assert_eq!(
-            pump_lane_until_answered(&server).len(),
-            1,
-            "{name}: 레인이 답해야 합니다"
-        );
+        if join_after_clear {
+            submit();
+        }
+        let expected = 1 + usize::from(join_after_clear);
+        let mut answered = pump_lane_until_answered(&server);
+        if answered.len() < expected {
+            answered.extend(pump_lane_until_answered(&server));
+        }
+        assert_eq!(answered.len(), expected, "{name}: 레인이 답해야 합니다");
         request
     };
 
-    let kept = resolve("okkept.", false);
+    let kept = resolve("okkept.", false, false);
     assert!(
         cache.lane_response(&kept).is_some(),
         "비우지 않았으면 레인의 답이 담겨야 합니다"
     );
-    let dropped = resolve("okdropped.", true);
+    let dropped = resolve("okdropped.", true, false);
     assert!(
         cache.lane_response(&dropped).is_none(),
         "맡긴 뒤에 비운 캐시에 레인의 답이 담겼습니다"
+    );
+    let joined = resolve("okjoined.", true, true);
+    assert!(
+        cache.lane_response(&joined).is_none(),
+        "비우기 전에 시작한 조회의 답을 비운 뒤 합류한 질의가 저장했습니다"
     );
 }
 

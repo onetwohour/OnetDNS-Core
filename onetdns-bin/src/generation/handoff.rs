@@ -623,14 +623,16 @@ impl Handoff {
             }
         };
         // On Windows a socket read on both sides cannot be stopped reliably, so every listener here
-        // stops before the successor reads.
+        // stops before the successor reads, and the drain counts from then.
+        let mut stopped = None;
         if cfg!(windows) {
+            stopped = Some(Instant::now());
             self.listeners.stop_reading();
         } else {
             self.listeners.stop_reading_quic();
         }
         let mut released = false;
-        match self.give(link, handed, cfg, abort, &mut released) {
+        match self.give(link, handed, cfg, abort, stopped, &mut released) {
             Ok(()) => Given::All(kept),
             Err(error) => {
                 onetdns_core::warn!(event = "handoff.failed", %error, "Could not hand the DNS service over to the new process; this process serves again");
@@ -646,13 +648,15 @@ impl Handoff {
         handed: SocketPool,
         cfg: &Config,
         abort: &dyn Fn() -> bool,
+        stopped: Option<Instant>,
         released: &mut bool,
     ) -> Result<(), String> {
         link.send(FromPredecessor::Sockets(handed))
             .map_err(|error| error.to_string())?;
         expect(link, FromSuccessor::Reading, abort)?;
+        let stopped = stopped.unwrap_or_else(Instant::now);
         self.listeners.stop_reading();
-        self.wait_for_drain(link, abort)?;
+        self.wait_for_drain(link, stopped + onetdns_core::tcp::DRAIN_LIMIT, abort)?;
         self.listeners.close_all();
         self.exclusive.release(cfg);
         *released = true;
@@ -661,11 +665,15 @@ impl Handoff {
         expect(link, FromSuccessor::Ready, abort)
     }
 
-    /// Waits, at most DRAIN_LIMIT, until the connections this generation accepted have ended, so
-    /// the statistics it hands over count what they answered. Fails as soon as the successor ends,
-    /// so this generation serves again without waiting the drain out.
-    fn wait_for_drain(&self, link: &SuccessorLink, abort: &dyn Fn() -> bool) -> Result<(), String> {
-        let until = Instant::now() + onetdns_core::tcp::DRAIN_LIMIT;
+    /// Waits, at most until `until`, for the connections this generation accepted to end, so the
+    /// statistics it hands over count what they answered. Fails as soon as the successor ends, so
+    /// this generation serves again without waiting the drain out.
+    fn wait_for_drain(
+        &self,
+        link: &SuccessorLink,
+        until: Instant,
+        abort: &dyn Fn() -> bool,
+    ) -> Result<(), String> {
         match link.recv(until, &|| abort() || self.listeners.drained()) {
             Err(LinkError::TimedOut) => Ok(()),
             Err(LinkError::Aborted) if !abort() => Ok(()),

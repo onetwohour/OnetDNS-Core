@@ -1,8 +1,8 @@
 //! The cache as the fast paths and other layers reach it, without the resolver layer.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
-use onetdns_core::Uptime;
+use onetdns_core::{MutexExt, Uptime};
 use onetdns_proto::Message;
 
 use super::entry::{Entry, LocalWireMarker};
@@ -18,6 +18,40 @@ pub struct CacheHandle {
     /// Whether answers are kept, or only failures, as in the layer it came from.
     #[cfg_attr(not(unix), allow(dead_code))]
     pub(super) positive: bool,
+}
+
+/// A generation's response caches: the default chain's, which the fast paths read, and one per
+/// client upstream route. A flush clears them all.
+#[derive(Default)]
+pub(crate) struct CacheSlot {
+    /// None until the default chain is installed.
+    default: Mutex<Option<CacheHandle>>,
+    routes: Mutex<Vec<CacheHandle>>,
+}
+
+impl CacheSlot {
+    pub(crate) fn get(&self) -> Option<CacheHandle> {
+        self.default.lock_recover().clone()
+    }
+
+    pub(crate) fn set(&self, cache: CacheHandle) {
+        *self.default.lock_recover() = Some(cache);
+    }
+
+    pub(crate) fn set_routes(&self, caches: Vec<CacheHandle>) {
+        *self.routes.lock_recover() = caches;
+    }
+
+    /// The number of entries cleared.
+    pub(crate) fn clear(&self) -> usize {
+        let routes: usize = self
+            .routes
+            .lock_recover()
+            .iter()
+            .map(CacheHandle::clear)
+            .sum();
+        routes + self.get().map_or(0, |cache| cache.clear())
+    }
 }
 
 /// A wire answer found in the cache, readable while this lives. It holds a read of the cache, so
@@ -201,7 +235,11 @@ impl CacheHandle {
     }
 
     #[cfg_attr(not(unix), allow(dead_code))]
-    pub(crate) fn lane_remember_failure(&self, epoch: CacheEpoch, request: &Message) {
+    /// `epoch` as in `store`.
+    pub(crate) fn lane_remember_failure(&self, epoch: Option<CacheEpoch>, request: &Message) {
+        let Some(epoch) = epoch else {
+            return;
+        };
         if let Some(key) = NormalizedRequestKey::from_request(request) {
             self.cache.remember_failure(epoch, key.into_owned());
         }
@@ -214,15 +252,26 @@ impl CacheHandle {
 
     /// Keeps `response` as the cache layer does: it ends the run of failures, and goes in with its
     /// TTLs first lowered to the caps the kept copy has, so the answer sent agrees with it. `epoch`
-    /// is taken before the resolution that built `response` started.
+    /// is taken before the resolution that built `response` started; None for a query that joined
+    /// one in flight, whose answer the query that started it stores.
     #[cfg(any(unix, test))]
-    pub(crate) fn store(&self, epoch: CacheEpoch, request: &Message, response: &mut Message) {
+    pub(crate) fn store(
+        &self,
+        epoch: Option<CacheEpoch>,
+        request: &Message,
+        response: &mut Message,
+    ) {
         let Some(key) = FlightKey::from_request(request) else {
+            return;
+        };
+        if self.positive {
+            self.cache.clamp_outgoing_ttls(request, response);
+        }
+        let Some(epoch) = epoch else {
             return;
         };
         self.cache.forget_failure(key.as_slice());
         if self.positive {
-            self.cache.clamp_outgoing_ttls(request, response);
             self.cache
                 .store(epoch, &key, request, response, None, false);
         }

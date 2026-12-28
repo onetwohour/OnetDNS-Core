@@ -4,7 +4,7 @@
 use onetdns_core::RewriteTarget;
 use onetdns_proto::RecordType;
 
-use crate::engine::{DomainSet, EngineParts, RewriteException};
+use crate::engine::{DomainSet, EngineParts, RegexRule, RewriteException};
 
 #[derive(Default)]
 pub(super) struct Accum {
@@ -128,7 +128,7 @@ pub(super) fn plain_set(parts: &mut EngineParts, kind: Kind) -> &mut DomainSet {
     }
 }
 
-fn regex_list(parts: &mut EngineParts, kind: Kind) -> &mut Vec<String> {
+fn regex_list(parts: &mut EngineParts, kind: Kind) -> &mut Vec<RegexRule> {
     match kind {
         Kind::Block => &mut parts.regex_block,
         Kind::BlockImportant => &mut parts.regex_block_important,
@@ -200,22 +200,34 @@ fn place(parts: &mut EngineParts, placement: Placement, src: u32) {
             target,
         } => {
             if exact {
-                parts.rewrites.add_exact(&domain, target);
+                parts.rewrites.add_exact_src(&domain, target, src);
             } else {
-                parts.rewrites.add_rule(&domain, target);
+                parts.rewrites.add_rule_src(&domain, target, src);
             }
         }
-        Placement::Regex { slot, pattern } => match slot {
-            Slot::Plain(kind) => regex_list(parts, kind).push(pattern),
-            Slot::Typed(t) => parts.regex_typed_block.push((t, pattern)),
-            Slot::TypedExcept(excluded) => parts.regex_typed_block_except.push((excluded, pattern)),
-            Slot::TypedAllow(t) => parts.regex_typed_allow.push((t, pattern)),
-            Slot::TypedAllowExcept(excluded) => {
-                parts.regex_typed_allow_except.push((excluded, pattern))
+        Placement::Regex { slot, pattern } => {
+            let rule = RegexRule {
+                pattern,
+                source: src,
+            };
+            match slot {
+                Slot::Plain(kind) => regex_list(parts, kind).push(rule),
+                Slot::Typed(t) => parts.regex_typed_block.push((t, rule)),
+                Slot::TypedExcept(excluded) => {
+                    parts.regex_typed_block_except.push((excluded, rule))
+                }
+                Slot::TypedAllow(t) => parts.regex_typed_allow.push((t, rule)),
+                Slot::TypedAllowExcept(excluded) => {
+                    parts.regex_typed_allow_except.push((excluded, rule))
+                }
             }
-        },
+        }
         Placement::RegexRewrite { pattern, target } => {
-            parts.regex_rewrites.push((pattern, target));
+            let rule = RegexRule {
+                pattern,
+                source: src,
+            };
+            parts.regex_rewrites.push((target, rule));
         }
         Placement::Client(rule) => parts.client_rules.push(rule),
         Placement::RewriteException(exception) => parts.rewrite_exceptions.push(exception),
@@ -242,24 +254,27 @@ fn cancel(parts: &mut EngineParts, placement: &Placement) {
             exact,
             target,
         } => parts.rewrites.remove(domain, *exact, target),
-        Placement::Regex { slot, pattern } => match slot {
-            Slot::Plain(kind) => regex_list(parts, *kind).retain(|p| p != pattern),
-            Slot::Typed(t) => parts
-                .regex_typed_block
-                .retain(|(rt, p)| !(rt == t && p == pattern)),
-            Slot::TypedExcept(excluded) => parts
-                .regex_typed_block_except
-                .retain(|(e, p)| !(e == excluded && p == pattern)),
-            Slot::TypedAllow(t) => parts
-                .regex_typed_allow
-                .retain(|(rt, p)| !(rt == t && p == pattern)),
-            Slot::TypedAllowExcept(excluded) => parts
-                .regex_typed_allow_except
-                .retain(|(e, p)| !(e == excluded && p == pattern)),
-        },
+        Placement::Regex { slot, pattern } => {
+            let other = |rule: &RegexRule| rule.pattern != *pattern;
+            match slot {
+                Slot::Plain(kind) => regex_list(parts, *kind).retain(other),
+                Slot::Typed(t) => parts
+                    .regex_typed_block
+                    .retain(|(rt, rule)| rt != t || other(rule)),
+                Slot::TypedExcept(excluded) => parts
+                    .regex_typed_block_except
+                    .retain(|(e, rule)| e != excluded || other(rule)),
+                Slot::TypedAllow(t) => parts
+                    .regex_typed_allow
+                    .retain(|(rt, rule)| rt != t || other(rule)),
+                Slot::TypedAllowExcept(excluded) => parts
+                    .regex_typed_allow_except
+                    .retain(|(e, rule)| e != excluded || other(rule)),
+            }
+        }
         Placement::RegexRewrite { pattern, target } => parts
             .regex_rewrites
-            .retain(|(p, t)| !(p == pattern && t == target)),
+            .retain(|(t, rule)| t != target || rule.pattern != *pattern),
         Placement::Client(rule) => parts.client_rules.retain(|r| r != rule),
         Placement::RewriteException(exception) => {
             parts.rewrite_exceptions.retain(|e| e != exception)

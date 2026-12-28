@@ -1048,8 +1048,8 @@ impl ResolverBase {
 pub(crate) struct DefaultChain {
     pub(crate) base: ResolverBase,
     pub(crate) layers: ChainLayers,
-    /// The default chain's response cache; read by the wire fast path.
-    pub(crate) cache_slot: Arc<Mutex<Option<cache::CacheHandle>>>,
+    /// Takes the default chain's response cache.
+    pub(crate) cache_slot: Arc<cache::CacheSlot>,
     pub(crate) recursor_jobs: Arc<JobGroup>,
 }
 
@@ -1120,7 +1120,7 @@ impl DefaultChain {
             shared_cache,
             jobs,
         } = prepared;
-        *self.cache_slot.lock_recover() = Some(cache.clone());
+        self.cache_slot.set(cache.clone());
         jobs.adopt(&self.recursor_jobs);
         InstalledChain {
             resolver,
@@ -1284,6 +1284,7 @@ impl ChainLayers {
             chain = Arc::new(
                 layers::ServeStaleLayer::new(
                     chain,
+                    response_cache.clone(),
                     Duration::from_secs(plan.serve_stale_secs),
                     plan.cache_size,
                     plan.min_ttl,

@@ -18,6 +18,53 @@ fn key(request: &Message) -> FlightKey {
 fn stored(layer: &ServeStaleLayer) -> usize {
     layer.store.each().map(|store| store.len()).sum()
 }
+
+/// A response cache nothing clears, for a layer whose inner resolver has none.
+fn cache() -> CacheHandle {
+    crate::cache::CacheLayer::new(Mock::new(0, ResponseCode::ServFail.0), 1, 1, 0, 1, 0, 1).handle()
+}
+
+#[test]
+/// Clearing the response cache clears what the layer keeps too: neither its fresh copy nor, once
+/// the upstream fails, its stale one goes out.
+fn a_cleared_cache_takes_the_stale_copies_with_it() {
+    let below = crate::cache::CacheLayer::new(
+        Arc::new(FailAfterFirst {
+            n: AtomicU32::new(0),
+        }),
+        1024,
+        1,
+        0,
+        86_400,
+        0,
+        86_400,
+    );
+    let cache = below.handle();
+    let layer = ServeStaleLayer::new(
+        Arc::new(below),
+        cache.clone(),
+        Duration::from_secs(3600),
+        1024,
+        0,
+        86_400,
+        30,
+        false,
+        None,
+        false,
+    );
+    let request = query("cleared.test", RecordType::A);
+    assert!(layer
+        .resolve(&request)
+        .is_some_and(|answer| !answer.answers.is_empty()));
+    cache.clear();
+    let after = layer.resolve(&request);
+    assert!(
+        after
+            .as_ref()
+            .is_none_or(|answer| answer.answers.is_empty()),
+        "비운 캐시의 답을 serve-stale 이 냈습니다: {after:?}"
+    );
+}
 use crate::native::Resolver;
 
 /// Answers once, then fails.
@@ -49,6 +96,7 @@ fn serve_stale_on_failure() {
     });
     let layer = ServeStaleLayer::new(
         inner,
+        cache(),
         Duration::from_secs(3600),
         1024,
         0,
@@ -81,6 +129,7 @@ fn serve_stale_on_failure() {
 fn serve_stale_reply_ttl_is_never_zero() {
     let layer = ServeStaleLayer::new(
         Mock::new(1, ResponseCode::ServFail.0),
+        cache(),
         Duration::from_secs(60),
         16,
         0,
@@ -106,6 +155,7 @@ fn serve_stale_reply_ttl_is_never_zero() {
         fresh_until: Uptime::now(),
         stale_until: Uptime::now() + Duration::from_secs(60),
         original_ttl: Duration::from_secs(300),
+        epoch: layer.cache.epoch(),
     };
 
     let response = layer.build_stale(&request, &entry, Uptime::now());
@@ -142,6 +192,7 @@ fn serve_stale_refresh_serves_stale_then_refreshes() {
     });
     let layer = ServeStaleLayer::new(
         inner.clone(),
+        cache(),
         Duration::from_secs(3600),
         1024,
         0,
@@ -201,6 +252,7 @@ fn stale_first_answers_without_waiting_for_upstream() {
     });
     let layer = ServeStaleLayer::new(
         inner.clone(),
+        cache(),
         Duration::from_secs(3600),
         1024,
         0,
@@ -252,6 +304,7 @@ fn dropping_serve_stale_waits_for_active_refresh() {
             entered: Mutex::new(Some(entered_tx)),
             release: release.clone(),
         }),
+        cache(),
         Duration::from_secs(60),
         8,
         0,
@@ -332,6 +385,7 @@ fn refreshes_fill_the_thread_budget() {
     });
     let layer = ServeStaleLayer::new(
         inner.clone(),
+        cache(),
         Duration::from_secs(60),
         8,
         0,
@@ -362,6 +416,7 @@ fn refreshes_fill_the_thread_budget() {
 fn serve_stale_store_honors_capacity_and_keeps_used_entries() {
     let layer = ServeStaleLayer::new(
         Mock::new(1, ResponseCode::NoError.0),
+        cache(),
         Duration::from_secs(3600),
         2,
         0,
@@ -400,6 +455,7 @@ fn serve_stale_store_charges_what_answers_hold() {
     let cap = 64;
     let layer = ServeStaleLayer::new(
         Mock::new(1, ResponseCode::NoError.0),
+        cache(),
         Duration::from_secs(3600),
         cap,
         0,
@@ -432,6 +488,7 @@ fn serve_stale_store_charges_what_answers_hold() {
 fn serve_stale_fresh_cache_honors_configured_ttl_bounds() {
     let layer = ServeStaleLayer::new(
         Mock::new(1, ResponseCode::NoError.0),
+        cache(),
         Duration::from_secs(3600),
         2,
         5,
@@ -467,6 +524,7 @@ fn serve_stale_fresh_cache_honors_configured_ttl_bounds() {
 fn serve_stale_fresh_window_is_capped_by_rrsig_expiration() {
     let layer = ServeStaleLayer::new(
         Mock::new(1, ResponseCode::NoError.0),
+        cache(),
         Duration::from_secs(3600),
         2,
         0,
@@ -538,6 +596,7 @@ fn serve_stale_rejects_unrelated_lame_answer() {
     });
     let layer = ServeStaleLayer::new(
         inner.clone(),
+        cache(),
         Duration::from_secs(3600),
         16,
         0,
@@ -578,6 +637,7 @@ fn serve_stale_fresh_hit_ages_and_expires_each_additional_rr() {
 
     let layer = ServeStaleLayer::new(
         Arc::new(ShortAdditional),
+        cache(),
         Duration::from_secs(3600),
         16,
         0,
@@ -617,6 +677,7 @@ fn serve_stale_fresh_hit_ages_and_expires_each_additional_rr() {
 fn a_fresh_hit_at_the_end_of_its_ttl_keeps_its_answer() {
     let layer = ServeStaleLayer::new(
         Mock::new(1, ResponseCode::NoError.0),
+        cache(),
         Duration::from_secs(3600),
         16,
         0,
@@ -644,6 +705,7 @@ fn a_fresh_hit_at_the_end_of_its_ttl_keeps_its_answer() {
 fn serve_stale_does_not_resurrect_expired_additional_records() {
     let layer = ServeStaleLayer::new(
         Mock::new(1, ResponseCode::ServFail.0),
+        cache(),
         Duration::from_secs(60),
         16,
         0,
@@ -675,6 +737,7 @@ fn serve_stale_does_not_resurrect_expired_additional_records() {
         fresh_until: Uptime::now(),
         stale_until: Uptime::now() + Duration::from_secs(60),
         original_ttl: Duration::from_secs(100),
+        epoch: layer.cache.epoch(),
     };
 
     let stale = layer.build_stale(&request, &entry, Uptime::now());
@@ -695,6 +758,7 @@ fn serve_stale_does_not_resurrect_expired_additional_records() {
 fn serve_stale_ttl_reset_preserves_per_record_ttl_offsets() {
     let layer = ServeStaleLayer::new(
         Mock::new(1, ResponseCode::ServFail.0),
+        cache(),
         Duration::from_secs(60),
         16,
         0,
@@ -726,6 +790,7 @@ fn serve_stale_ttl_reset_preserves_per_record_ttl_offsets() {
         fresh_until: Uptime::now(),
         stale_until: Uptime::now() + Duration::from_secs(60),
         original_ttl: Duration::from_secs(100),
+        epoch: layer.cache.epoch(),
     };
 
     let stale = layer.build_stale(&request, &entry, Uptime::now());
@@ -769,6 +834,7 @@ fn serve_stale_accepts_cname_chain_with_terminal_rrset() {
     });
     let layer = ServeStaleLayer::new(
         inner.clone(),
+        cache(),
         Duration::from_secs(3600),
         16,
         0,
@@ -790,6 +856,7 @@ fn oversized_semantic_key_bypasses_stale_state_without_dropping_query() {
     let inner = Mock::new(60, ResponseCode::NoError.0);
     let layer = ServeStaleLayer::new(
         inner.clone(),
+        cache(),
         Duration::from_secs(3600),
         16,
         0,
@@ -821,6 +888,7 @@ fn non_query_envelope_bypasses_semantic_state() {
     let inner = Mock::new(60, ResponseCode::NoError.0);
     let layer = ServeStaleLayer::new(
         inner.clone(),
+        cache(),
         Duration::from_secs(3600),
         16,
         0,
@@ -864,6 +932,7 @@ fn put_stale_for(layer: &ServeStaleLayer, request: &Message, window: Duration) {
         fresh_until: now,
         stale_until: now + window,
         original_ttl: Duration::from_secs(300),
+        epoch: layer.cache.epoch(),
     };
     let bytes = key(request).as_slice().len() + entry.footprint();
     layer
@@ -889,6 +958,7 @@ fn a_remembered_failure_gets_the_stale_answer_with_or_without_a_deadline() {
     for client_timeout in [None, Some(Duration::from_secs(5))] {
         let layer = ServeStaleLayer::new(
             Arc::new(RemembersFailure),
+            cache(),
             Duration::from_secs(3600),
             16,
             0,
@@ -938,6 +1008,7 @@ fn an_answer_with_a_nameserver_rule_removes_the_stale_answer_and_is_not_kept() {
     ] {
         let layer = ServeStaleLayer::new(
             Arc::new(Ruled),
+            cache(),
             Duration::from_secs(3600),
             16,
             0,
@@ -996,6 +1067,7 @@ fn a_denial_removes_the_stale_answer_on_every_path() {
         ] {
             let layer = ServeStaleLayer::new(
                 Arc::new(Denies(rcode)),
+                cache(),
                 Duration::from_secs(3600),
                 16,
                 0,
@@ -1056,6 +1128,7 @@ fn each_stale_answer_served_restarts_its_window() {
                 delay: Duration::ZERO,
                 address: None,
             }),
+            cache(),
             Duration::from_secs(3600),
             16,
             0,
@@ -1082,6 +1155,7 @@ fn each_stale_answer_served_restarts_its_window() {
 fn a_restarted_window_does_not_cut_a_newer_answer_short() {
     let layer = ServeStaleLayer::new(
         Mock::new(200, ResponseCode::NoError.0),
+        cache(),
         Duration::from_secs(60),
         16,
         0,
@@ -1116,6 +1190,7 @@ fn a_stale_answer_whose_window_closes_during_the_wait_is_not_served() {
     ] {
         let layer = ServeStaleLayer::new(
             Arc::new(AnswersAfter { delay, address }),
+            cache(),
             Duration::from_secs(3600),
             16,
             0,
@@ -1146,6 +1221,7 @@ fn a_stale_answer_whose_window_closes_during_the_wait_is_not_served() {
 fn waiting(inner: AnswersAfter, timeout: Duration, request: &Message) -> ServeStaleLayer {
     let layer = ServeStaleLayer::new(
         Arc::new(inner),
+        cache(),
         Duration::from_secs(3600),
         16,
         0,
@@ -1246,6 +1322,7 @@ fn an_answer_refreshed_ahead_replaces_the_stored_one() {
     for (inner, kept) in [(renewed, Some(fresh)), (gone, None)] {
         let layer = ServeStaleLayer::new(
             inner,
+            cache(),
             Duration::from_secs(3600),
             16,
             0,

@@ -42,8 +42,11 @@ pub enum Completion {
 }
 
 pub enum Submit {
-    /// Asked upstream, or joined an identical query already in flight.
+    /// Asked upstream.
     Accepted,
+
+    /// Joined an identical query already in flight.
+    Merged,
 
     /// The reactor cannot ask the forwarder's upstreams now, or the query cannot be sent.
     Rejected,
@@ -208,7 +211,7 @@ impl ForwardReactor {
             .filter(|exchange| Arc::ptr_eq(&exchange.ask.forwarder, forwarder))
         {
             exchange.tokens.push(token);
-            return Submit::Accepted;
+            return Submit::Merged;
         }
         let Ok(query) = UpstreamQuery::of(request) else {
             return Submit::Rejected;
