@@ -77,6 +77,6 @@ impl NativeCache {
         };
         let sections = [answers.to_vec(), authorities.to_vec(), additionals.to_vec()];
         let response = reply(request, rcode, authentic, sections);
-        self.store(self.epoch(), &key, request, &response, None);
+        self.store(self.epoch(), &key, request, &response, None, false);
     }
 }

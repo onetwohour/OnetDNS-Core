@@ -330,6 +330,7 @@ fn store_ruled(native: &NativeCache, request: &Message, rule: &FilterVerdict) {
         request,
         &answered(request),
         Some(rule),
+        false,
     );
 }
 

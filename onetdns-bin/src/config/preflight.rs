@@ -3,7 +3,7 @@
 
 use onetdns_config::Config;
 
-use crate::cache::redis::cachedb_redis_addr;
+use crate::cache::redis::RedisServer;
 use crate::edge::edge_service_preflight;
 use crate::native::config::build_policy_engine;
 use crate::resolver::recursion::load_configured_trust_anchors;
@@ -13,9 +13,8 @@ use crate::tls_material::load_client_ca;
 use crate::zones::check_sources;
 
 /// Catches configs that parse but would fail at startup: anchor files, policy modules, zone
-/// source addresses, shared cache addresses and blocked service names must be read or resolved
-/// to know. Shared by the config check command and control API validation. Returns the first
-/// reason.
+/// source addresses and blocked service names must be read or resolved to know. Shared by the
+/// config check command and control API validation. Returns the first reason.
 pub(crate) fn runtime_preflight(cfg: &Config) -> Result<(), String> {
     ensure_resolution_sources_not_self(cfg)?;
     // Without validation the file is never opened; checking says so.
@@ -26,7 +25,7 @@ pub(crate) fn runtime_preflight(cfg: &Config) -> Result<(), String> {
     build_policy_engine(cfg)?;
     check_sources(cfg)?;
     if let Some(host) = &cfg.cachedb_redis_host {
-        cachedb_redis_addr(host, cfg.cachedb_redis_port, &cfg.bootstrap)?;
+        RedisServer::new(host.clone(), cfg.cachedb_redis_port, cfg.bootstrap.clone())?;
         if let Some(ca) = cfg.cachedb_redis_tls_ca.as_deref() {
             tls_material::cachedb_redis_roots(Some(ca))?;
         }

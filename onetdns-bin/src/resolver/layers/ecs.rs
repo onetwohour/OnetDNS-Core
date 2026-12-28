@@ -53,17 +53,18 @@ fn ecs_encode_failed(error: &impl std::fmt::Display) {
     }
 }
 
-impl Resolver for EcsLayer {
-    fn resolve(&self, req: &Message) -> Option<Message> {
-        outcome_to_option(self.resolve_outcome(req))
-    }
-
-    fn resolve_outcome(&self, req: &Message) -> ResolveOutcome {
+impl EcsLayer {
+    /// The request with this layer's client subnet in place of the client's; None when the EDNS
+    /// record carrying it cannot be built.
+    fn with_subnet(&self, req: &Message) -> Option<Message> {
         let mut r = req.clone();
         let opt_index = r
             .additionals
             .iter()
             .position(|record| record.rtype == RecordType::OPT);
+        if opt_index.is_none() && self.option.is_none() {
+            return Some(r);
+        }
         let mut edns = opt_index
             .and_then(|index| Edns::from_record(&r.additionals[index]))
             .unwrap_or_default();
@@ -71,25 +72,35 @@ impl Resolver for EcsLayer {
         if let Some(option) = &self.option {
             edns.options.push(option.clone());
         }
-        match (opt_index, self.option.is_some()) {
-            (Some(index), _) => match edns.try_to_record() {
-                Ok(record) => r.additionals[index] = record,
-
-                Err(error) => {
-                    ecs_encode_failed(&error);
-                    return ResolveOutcome::Failure(ResolveFailure::Permanent(None));
-                }
-            },
-            (None, true) => match edns.try_to_record() {
-                Ok(record) => r.additionals.push(record),
-                Err(error) => {
-                    ecs_encode_failed(&error);
-                    return ResolveOutcome::Failure(ResolveFailure::Permanent(None));
-                }
-            },
-            (None, false) => {}
+        let record = edns
+            .try_to_record()
+            .map_err(|error| ecs_encode_failed(&error))
+            .ok()?;
+        match opt_index {
+            Some(index) => r.additionals[index] = record,
+            None => r.additionals.push(record),
         }
-        self.inner.resolve_outcome(&r)
+        Some(r)
+    }
+}
+
+impl Resolver for EcsLayer {
+    fn resolve(&self, req: &Message) -> Option<Message> {
+        outcome_to_option(self.resolve_outcome(req))
+    }
+
+    fn resolve_outcome(&self, req: &Message) -> ResolveOutcome {
+        match self.with_subnet(req) {
+            Some(r) => self.inner.resolve_outcome(&r),
+            None => ResolveOutcome::Failure(ResolveFailure::Permanent(None)),
+        }
+    }
+
+    fn refresh(&self, req: &Message) -> ResolveOutcome {
+        match self.with_subnet(req) {
+            Some(r) => self.inner.refresh(&r),
+            None => ResolveOutcome::Failure(ResolveFailure::Permanent(None)),
+        }
     }
 }
 

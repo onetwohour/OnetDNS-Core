@@ -228,7 +228,7 @@ impl CacheDbLayer {
     fn note_rejected(&self) {
         let count = self.rejected.fetch_add(1, Ordering::Relaxed) + 1;
         if count.is_power_of_two() {
-            onetdns_core::warn!(event = "cachedb.value_rejected", addr = %self.redis.addr(), count = count, "Discarded a shared cache value whose authentication tag did not match; something other than these servers is writing to the shared cache, or the cache corrupted the value");
+            onetdns_core::warn!(event = "cachedb.value_rejected", addr = %self.redis.server(), count = count, "Discarded a shared cache value whose authentication tag did not match; something other than these servers is writing to the shared cache, or the cache corrupted the value");
         }
     }
 
@@ -301,6 +301,16 @@ impl CacheDbLayer {
         m.header.checking_disabled = req.header.checking_disabled;
         m.questions = req.questions.clone();
         Some(m)
+    }
+
+    /// Stores an answer resolved in `namespace`. An answer with a name server rule stays out:
+    /// whoever reads it would not apply the rule.
+    fn keep(&self, req: &Message, namespace: &Namespace, key: &[u8], outcome: &ResolveOutcome) {
+        if let ResolveOutcome::Response(resp) = outcome {
+            if namespace.is_current(&self.anchors) {
+                self.store(req, key, resp);
+            }
+        }
     }
 
     /// Applies the TTL bounds and queues the write.
@@ -383,6 +393,7 @@ impl Resolver for CacheDbLayer {
                 Some((stored_at, wire)) => {
                     if let Some(response) = self.cached_response(req, stored_at, wire) {
                         onetdns_forward::note_response_source("external cache");
+                        crate::cache::note_shared_hit();
                         return ResolveOutcome::Response(response);
                     }
                 }
@@ -390,13 +401,18 @@ impl Resolver for CacheDbLayer {
             }
         }
         let outcome = self.inner.resolve_outcome(req);
-        // An answer with a name server rule stays out too: whoever reads it would not apply the
-        // rule.
-        if let ResolveOutcome::Response(resp) = &outcome {
-            if namespace.is_current(&self.anchors) {
-                self.store(req, &key, resp);
-            }
-        }
+        self.keep(req, &namespace, &key, &outcome);
+        outcome
+    }
+
+    /// Skips the stored value, the answer being replaced, and stores what comes back.
+    fn refresh(&self, req: &Message) -> ResolveOutcome {
+        let namespace = self.namespace();
+        let Some(key) = namespace.key(req) else {
+            return self.inner.refresh(req);
+        };
+        let outcome = self.inner.refresh(req);
+        self.keep(req, &namespace, &key, &outcome);
         outcome
     }
 }
@@ -443,7 +459,7 @@ mod tests {
         CacheDbLayer::new(
             inner,
             Arc::new(RedisClient::new(RedisOptions {
-                addr: redis,
+                server: redis.into(),
                 tls: None,
                 auth: None,
             })),
@@ -726,6 +742,58 @@ mod tests {
             fake.commands.load(Ordering::Acquire),
             2,
             "the lookup and one store"
+        );
+    }
+
+    #[test]
+    /// The shared cache applied the minimum TTL when it stored the answer, so the local cache keeps
+    /// it only as long as it has left there.
+    fn the_local_cache_keeps_a_shared_answer_no_longer_than_it_has_left() {
+        let fake = FakeRedis::start(Behavior::default());
+        let request = query("aged.example", RecordType::A);
+        let inner = Mock::new(60, 0);
+        let shared = cachedb_layer(inner.clone(), fake.addr, SECRET, "ctx", Vec::new());
+        let key = key_of(&shared, &request);
+        let wire = inner.resolve(&request).unwrap().try_encode().unwrap();
+        fake.insert(key.clone(), shared.seal(&key, now() - 55, &wire));
+        let local = crate::cache::CacheLayer::new(Arc::new(shared), 128, 1, 30, 3600, 0, 60);
+
+        assert!(local.resolve(&request).is_some());
+        assert_eq!(inner.calls.load(Ordering::SeqCst), 1);
+        let local_key = crate::cache::NormalizedRequestKey::from_request(&request).unwrap();
+        let left = local.handle().remaining_secs(local_key.as_slice()).unwrap();
+        assert!(left <= 5, "공유 캐시에 남은 수명보다 오래 둡니다: {left}초");
+    }
+
+    #[test]
+    /// A refresh replaces the stored answer, so reading it back would end the refresh without a
+    /// new one, here through the subnet layer between the two caches.
+    fn a_refresh_asks_past_the_shared_answer() {
+        let fake = FakeRedis::start(Behavior::default());
+        let request = query("refresh.example", RecordType::A);
+        let inner = Mock::new(200, 0);
+        let shared = cachedb_layer(inner.clone(), fake.addr, SECRET, "ctx", Vec::new());
+        let key = key_of(&shared, &request);
+        let wire = inner.resolve(&request).unwrap().try_encode().unwrap();
+        fake.insert(key.clone(), shared.seal(&key, now(), &wire));
+        let redis = shared.redis.clone();
+        let ecs = crate::resolver::layers::EcsLayer::strip(Arc::new(shared));
+        let local = crate::cache::CacheLayer::new(Arc::new(ecs), 128, 1, 0, 3600, 0, 60);
+
+        assert!(matches!(
+            local.refresh(&request),
+            ResolveOutcome::Response(_)
+        ));
+        assert_eq!(
+            inner.calls.load(Ordering::SeqCst),
+            2,
+            "갱신이 공유 캐시의 옛 답으로 끝났습니다"
+        );
+        redis.wait_for_writes();
+        assert_eq!(
+            fake.commands.load(Ordering::Acquire),
+            1,
+            "갱신한 답만 써야 합니다"
         );
     }
 

@@ -64,6 +64,10 @@ impl Socks5Proxy {
         self.addr
     }
 
+    pub fn username(&self) -> Option<&str> {
+        self.credentials.as_ref().map(|(user, _)| user.as_str())
+    }
+
     fn error(&self, reason: &str) -> ForwardError {
         ForwardError::Io(format!("SOCKS5 proxy {} {reason}", self.addr))
     }

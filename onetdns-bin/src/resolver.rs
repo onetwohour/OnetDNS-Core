@@ -175,17 +175,19 @@ struct CacheDbPlan {
     password: Option<onetdns_core::SecretString>,
     tls: bool,
     tls_ca: Option<std::path::PathBuf>,
-    /// Sorted and deduplicated, so reordering alone does not rebuild the chain.
+    /// As `upstream_list` gives them.
     upstreams: Vec<String>,
+    /// Of the default forwarder.
+    route: upstream::UpstreamRoute,
     domain_needed: bool,
     bogus_priv: bool,
     empty_zones: bool,
 }
 
 impl CacheDbPlan {
-    /// Resolves the host through `bootstrap` and reads the trust store when TLS is on.
+    /// Reads the trust store when TLS is on.
     fn redis_options(&self) -> Result<redis::RedisOptions, String> {
-        let addr = crate::cache::redis::cachedb_redis_addr(&self.host, self.port, &self.bootstrap)?;
+        let server = redis::RedisServer::new(self.host.clone(), self.port, self.bootstrap.clone())?;
         let tls = if self.tls {
             Some(redis::RedisTls {
                 server_name: self.host.clone(),
@@ -198,7 +200,7 @@ impl CacheDbPlan {
             username: self.username.clone(),
             password: password.clone(),
         });
-        Ok(redis::RedisOptions { addr, tls, auth })
+        Ok(redis::RedisOptions { server, tls, auth })
     }
 }
 
@@ -267,12 +269,14 @@ impl ChainPlan {
                 password: cfg.cachedb_redis_password.clone(),
                 tls: cfg.cachedb_redis_tls,
                 tls_ca: cfg.cachedb_redis_tls_ca.clone(),
-                upstreams: canonical_list(
+                upstreams: upstream_list(
                     cfg.upstreams
                         .iter()
                         .map(ToString::to_string)
                         .chain(cfg.upstream_urls.iter().cloned()),
+                    cfg.upstream_strategy,
                 ),
+                route: upstream::UpstreamRoute::forwarding(cfg),
                 domain_needed: cfg.domain_needed,
                 bogus_priv: cfg.bogus_priv,
                 empty_zones: cfg.empty_zones,
@@ -479,8 +483,9 @@ fn shared_cache_context(plan: &ChainPlan, cachedb: &CacheDbPlan, base: &ChainBas
         dynamic_records: _,
     } = plan;
     let CacheDbPlan {
-        bootstrap,
+        bootstrap: _,
         upstreams: default_upstreams,
+        route,
         domain_needed,
         bogus_priv,
         empty_zones,
@@ -493,12 +498,12 @@ fn shared_cache_context(plan: &ChainPlan, cachedb: &CacheDbPlan, base: &ChainBas
         tls: _,
         tls_ca: _,
     } = cachedb;
-    let bootstrap = canonical_list(bootstrap.iter());
-    let forward = || format!("forward{{upstreams={default_upstreams:?};bootstrap={bootstrap:?}}}");
+    let route = route_context(route);
+    let forward = || format!("forward{{upstreams={default_upstreams:?};{route}}}");
     let validation = validation.as_ref().filter(|_| base.forwards(plan));
     let base = match (base, planned) {
         (ChainBase::Route { upstreams, .. }, _) => {
-            format!("route{{upstreams={upstreams:?};bootstrap={bootstrap:?}}}")
+            format!("route{{upstreams={upstreams:?};{route}}}")
         }
         (ChainBase::Planned(_), BasePlan::Forward) => forward(),
         (ChainBase::Planned(_), BasePlan::Recurse(recurse)) => {
@@ -589,19 +594,39 @@ fn forwarder_context(plan: &ForwarderPlan) -> String {
         route,
         listeners: _,
         query_timeout_secs: _,
-        upstream_strategy: _,
+        upstream_strategy,
         upstream_concurrency: _,
     } = plan;
-    // Through the proxy no name is resolved here, so bootstrap plays no part.
-    let bootstrap = match route {
-        upstream::UpstreamRoute::Direct { bootstrap } => &bootstrap[..],
-        upstream::UpstreamRoute::Socks5(_) => &[],
-    };
     format!(
-        "servers={:?};bootstrap={:?}",
-        canonical_list(servers.iter()),
-        canonical_list(bootstrap.iter())
+        "servers={:?};{}",
+        upstream_list(servers.iter(), *upstream_strategy),
+        route_context(route)
     )
+}
+
+/// In order when the strategy asks them in order, since another order picks other answers;
+/// otherwise sorted, so reordering alone does not rebuild the chain.
+fn upstream_list<T: ToString>(
+    servers: impl IntoIterator<Item = T>,
+    strategy: UpstreamStrategy,
+) -> Vec<String> {
+    match strategy {
+        UpstreamStrategy::UserOrder => servers.into_iter().map(|s| s.to_string()).collect(),
+        _ => canonical_list(servers),
+    }
+}
+
+/// Who resolves the upstream names: the bootstrap servers, or the proxy, whose password is left
+/// out.
+fn route_context(route: &upstream::UpstreamRoute) -> String {
+    match route {
+        upstream::UpstreamRoute::Direct { bootstrap } => {
+            format!("bootstrap={:?}", canonical_list(bootstrap.iter()))
+        }
+        upstream::UpstreamRoute::Socks5(proxy) => {
+            format!("proxy={};user={:?}", proxy.addr(), proxy.username())
+        }
+    }
 }
 
 /// Trust anchors are added by `CacheDbLayer`.
@@ -1127,7 +1152,10 @@ impl ChainLayers {
             let redis = shared_cache
                 .cloned()
                 .ok_or("The shared cache client was not prepared for this chain")?;
-            let addr = redis.addr();
+            if report {
+                let addr = redis.server();
+                onetdns_core::info!(event = "cache.redis_enabled", %addr, "Using external Redis response cache");
+            }
             base = Arc::new(layers::CacheDbLayer::new(
                 base,
                 redis,
@@ -1140,9 +1168,6 @@ impl ChainLayers {
                 plan.min_ttl,
                 plan.max_ttl,
             ));
-            if report {
-                onetdns_core::info!(event = "cache.redis_enabled", %addr, "Using external Redis response cache");
-            }
         }
 
         match plan.ecs_mode {

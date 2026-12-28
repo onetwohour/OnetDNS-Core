@@ -223,7 +223,8 @@ impl CacheHandle {
         self.cache.forget_failure(key.as_slice());
         if self.positive {
             self.cache.clamp_outgoing_ttls(request, response);
-            self.cache.store(epoch, &key, request, response, None);
+            self.cache
+                .store(epoch, &key, request, response, None, false);
         }
     }
 }

@@ -184,7 +184,9 @@ impl NativeCache {
     /// cache. The lifetime is the response's shortest TTL clamped to the configured bounds, and
     /// never past the signature expiry. `rule` is the name server rule the resolution met.
     ///
-    /// `epoch` is taken before the resolution that built `response` started.
+    /// `epoch` is taken before the resolution that built `response` started. `kept`: the answer
+    /// comes from the shared cache, which applied the minimum TTLs when it stored it, so applying
+    /// them again would keep it past its expiry there.
     pub(super) fn store(
         &self,
         epoch: CacheEpoch,
@@ -192,7 +194,13 @@ impl NativeCache {
         request: &Message,
         response: &Message,
         rule: Option<&FilterVerdict>,
+        kept: bool,
     ) {
+        let (min_ttl, neg_min) = if kept {
+            (0, 0)
+        } else {
+            (self.min_ttl, self.neg_min)
+        };
         let rcode = response.header.rcode;
         let nxdomain = rcode == ResponseCode::NXDomain.0;
         if rcode != ResponseCode::NoError.0 && !nxdomain {
@@ -226,7 +234,7 @@ impl NativeCache {
             let Some(minimum) = negative_soa_minimum(request, &answers, &authorities) else {
                 return;
             };
-            Some(minimum.clamp(self.neg_min, self.neg_max))
+            Some(minimum.clamp(neg_min, self.neg_max))
         } else {
             None
         };
@@ -234,7 +242,7 @@ impl NativeCache {
             .iter()
             .map(|record| record.ttl)
             .min()
-            .map(|ttl| ttl.clamp(self.min_ttl, self.max_ttl));
+            .map(|ttl| ttl.clamp(min_ttl, self.max_ttl));
         let ttl = answer_ttl
             .into_iter()
             .chain(negative_ttl)
@@ -245,7 +253,7 @@ impl NativeCache {
             return;
         }
         for record in &mut answers {
-            record.ttl = record.ttl.clamp(self.min_ttl, self.max_ttl).min(dnssec_cap);
+            record.ttl = record.ttl.clamp(min_ttl, self.max_ttl).min(dnssec_cap);
         }
         if negative {
             for record in &mut authorities {

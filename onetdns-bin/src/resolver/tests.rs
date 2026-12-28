@@ -85,6 +85,39 @@ fn shared_context(cfg: &Config, kind: &ChainBase) -> String {
 }
 
 #[test]
+/// Under `UserOrder` the first upstream answers, so another order picks other answers, and the
+/// proxy decides which addresses the upstream names reach.
+fn the_shared_scope_follows_upstream_order_and_proxy() {
+    let mut cfg = forward_config();
+    cfg.cachedb_redis_host = Some("127.0.0.1".to_string());
+    cfg.upstreams = vec!["192.0.2.1".parse().unwrap(), "192.0.2.2".parse().unwrap()];
+    let context = |cfg: &Config| shared_context(cfg, &ChainBase::Planned(None));
+    let mut reversed = cfg.clone();
+    reversed.upstreams.reverse();
+    assert_eq!(context(&cfg), context(&reversed));
+    cfg.upstream_strategy = UpstreamStrategy::UserOrder;
+    reversed.upstream_strategy = UpstreamStrategy::UserOrder;
+    assert_ne!(
+        context(&cfg),
+        context(&reversed),
+        "다른 순서로 묻는 서버와 답을 나눕니다"
+    );
+
+    let mut proxied = cfg.clone();
+    proxied.upstream_proxy = Some("192.0.2.80:1080".parse().unwrap());
+    let mut other = proxied.clone();
+    other.upstream_proxy = Some("192.0.2.81:1080".parse().unwrap());
+    assert_ne!(
+        context(&proxied),
+        context(&other),
+        "다른 프록시를 거치는 서버와 답을 나눕니다"
+    );
+    proxied.upstream_proxy_username = Some("user".into());
+    proxied.upstream_proxy_password = Some("proxy-password".into());
+    assert!(!context(&proxied).contains("proxy-password"));
+}
+
+#[test]
 /// Servers sharing a Redis use each other's answers as is when their contexts match.
 #[expect(clippy::too_many_lines)]
 fn external_cache_context_follows_the_resolution_context() {

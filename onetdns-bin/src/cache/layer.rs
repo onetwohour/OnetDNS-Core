@@ -15,6 +15,15 @@ use crate::native::{ResolveFailure, ResolveOutcome, Resolver};
 /// Followers still waiting after this answer SERVFAIL.
 const CLIENT_FLIGHT_TIMEOUT: Duration = Duration::from_secs(15);
 
+thread_local! {
+    static SHARED_HIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The shared cache served the answer the chain returns on this thread.
+pub(crate) fn note_shared_hit() {
+    SHARED_HIT.set(true);
+}
+
 /// Caches answers and coalesces identical queries.
 pub struct CacheLayer {
     inner: Arc<dyn Resolver>,
@@ -94,16 +103,24 @@ impl CacheLayer {
         }
         self.count(false);
         let epoch = self.cache.epoch();
-        let outcome = self.fetch(epoch, key, req);
+        let outcome = self.fetch(epoch, key, req, |req| self.inner.resolve_outcome(req));
         if matches!(&outcome, ResolveOutcome::Failure(failure) if failure.is_remembered()) {
             self.cache.remember_failure(epoch, key.clone());
         }
         outcome
     }
 
-    /// Resolves and stores what came back. `epoch` is taken before.
-    fn fetch(&self, epoch: CacheEpoch, key: &FlightKey, req: &Message) -> ResolveOutcome {
-        let mut outcome = self.inner.resolve_outcome(req);
+    /// Resolves with `resolve` and stores what came back. `epoch` is taken before.
+    fn fetch(
+        &self,
+        epoch: CacheEpoch,
+        key: &FlightKey,
+        req: &Message,
+        resolve: impl FnOnce(&Message) -> ResolveOutcome,
+    ) -> ResolveOutcome {
+        SHARED_HIT.set(false);
+        let mut outcome = resolve(req);
+        let kept = SHARED_HIT.take();
         let (response, rule) = match &mut outcome {
             ResolveOutcome::Response(response) => (response, None),
             ResolveOutcome::NsRule(response, rule) => (response, Some(&*rule)),
@@ -112,7 +129,7 @@ impl CacheLayer {
         self.cache.forget_failure(key.as_slice());
         if self.positive_enabled {
             self.cache.clamp_outgoing_ttls(req, response);
-            self.cache.store(epoch, key, req, response, rule);
+            self.cache.store(epoch, key, req, response, rule, kept);
         }
         outcome
     }
@@ -178,9 +195,11 @@ impl Resolver for CacheLayer {
     /// stands, and once it expires a query should ask again.
     fn refresh(&self, req: &Message) -> ResolveOutcome {
         let Some(key) = FlightKey::from_request(req) else {
-            return self.inner.resolve_outcome(req);
+            return self.inner.refresh(req);
         };
-        self.coalesce(key, req, |key| self.fetch(self.cache.epoch(), key, req))
+        self.coalesce(key, req, |key| {
+            self.fetch(self.cache.epoch(), key, req, |req| self.inner.refresh(req))
+        })
     }
 }
 
