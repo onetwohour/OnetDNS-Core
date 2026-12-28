@@ -232,15 +232,17 @@ impl CacheDbLayer {
         }
     }
 
-    /// Ages the records by the time since storing, and caps them so the current max TTL counts from
-    /// storage. Rejects a storage time in the future: a value stored by a server whose clock runs
-    /// ahead would otherwise live longer by the difference.
-    fn decode_value(stored_at: u64, wire: &[u8], max_ttl: u32) -> Option<(Message, u64)> {
+    /// Ages the records by the time since storing, and caps them so `keep`, the seconds a value
+    /// may be read after storing, counts from storage. Rejects a storage time in the future: a
+    /// value stored by a server whose clock runs ahead would otherwise live longer by the
+    /// difference.
+    fn decode_value(stored_at: u64, wire: &[u8], keep: u64) -> Option<(Message, u64)> {
         let elapsed = onetdns_core::unix_now().checked_sub(stored_at)?;
-        let remaining_cap = u64::from(max_ttl).checked_sub(elapsed)?;
+        let remaining_cap = keep.checked_sub(elapsed)?;
         if remaining_cap == 0 {
             return None;
         }
+        let remaining_cap = u32::try_from(remaining_cap).unwrap_or(u32::MAX);
         let mut message = Message::parse(wire).ok()?;
         let elapsed = elapsed.min(u64::from(u32::MAX)) as u32;
         let age_section = |records: &mut Vec<onetdns_proto::Record>| {
@@ -255,7 +257,7 @@ impl CacheDbLayer {
         age_section(&mut message.answers);
         age_section(&mut message.authorities);
         age_section(&mut message.additionals);
-        cap_message_ttls(&mut message, remaining_cap as u32);
+        cap_message_ttls(&mut message, remaining_cap);
         let any_live = message
             .answers
             .iter()
@@ -265,9 +267,18 @@ impl CacheDbLayer {
         any_live.then_some((message, u64::from(elapsed)))
     }
 
+    /// Seconds a value may be read after storing: the current max TTL and shared cache expiry, so
+    /// lowering either holds for values stored before.
+    fn keep_secs(&self) -> u64 {
+        match self.expire_secs {
+            0 => u64::from(self.max_ttl),
+            expire => expire.min(u64::from(self.max_ttl)),
+        }
+    }
+
     /// Fits the cached response to this request; None when it is stale or does not answer it.
     fn cached_response(&self, req: &Message, stored_at: u64, wire: &[u8]) -> Option<Message> {
-        let (mut m, _elapsed) = Self::decode_value(stored_at, wire, self.max_ttl)?;
+        let (mut m, _elapsed) = Self::decode_value(stored_at, wire, self.keep_secs())?;
         let ttl_fresh = m
             .answers
             .iter()
@@ -292,13 +303,13 @@ impl CacheDbLayer {
         Some(m)
     }
 
-    /// Applies the TTL bounds and queues the write. Returns whether a write was queued.
-    fn store(&self, req: &Message, key: &[u8], resp: &Message) -> bool {
+    /// Applies the TTL bounds and queues the write.
+    fn store(&self, req: &Message, key: &[u8], resp: &Message) {
         if resp.header.rcode != ResponseCode::NoError.0
             || resp.answers.is_empty()
             || response_not_cacheable(req, resp)
         {
-            return false;
+            return;
         }
         let mut stored = resp.clone();
         for record in &mut stored.answers {
@@ -321,7 +332,7 @@ impl CacheDbLayer {
             &resp.authorities,
             &resp.additionals,
         ) else {
-            return false;
+            return;
         };
         cap_message_ttls(&mut stored, dnssec_cap);
         let rr_ttl = stored
@@ -338,15 +349,14 @@ impl CacheDbLayer {
             rr_ttl
         };
         if ttl == 0 {
-            return false;
+            return;
         }
         let stored_at = onetdns_core::unix_now();
         let Ok(wire) = stored.try_encode() else {
-            return false;
+            return;
         };
         self.redis
             .setex(key.to_vec(), ttl, self.seal(key, stored_at, &wire));
-        true
     }
 }
 
@@ -355,8 +365,8 @@ impl Resolver for CacheDbLayer {
         outcome_to_option(self.resolve_outcome(req))
     }
 
-    /// An unusable cached value is overwritten by the new answer, or deleted when that answer
-    /// cannot be stored. Writes are queued without waiting.
+    /// An unusable cached value is overwritten by the new answer or left to expire: deleting it
+    /// could take a value another server stored meanwhile. Writes are queued without waiting.
     ///
     /// Nothing is stored when the trust anchors change during resolution: which anchors validated
     /// the answer is unknown, so it could land in the old anchors' namespace or the reverse.
@@ -368,32 +378,24 @@ impl Resolver for CacheDbLayer {
         let Some(key) = namespace.key(req) else {
             return self.inner.resolve_outcome(req);
         };
-        let unusable = match self.redis.get(&key) {
-            Some(value) => {
-                match self.open(&key, &value) {
-                    Some((stored_at, wire)) => {
-                        if let Some(response) = self.cached_response(req, stored_at, wire) {
-                            onetdns_forward::note_response_source("external cache");
-                            return ResolveOutcome::Response(response);
-                        }
+        if let Some(value) = self.redis.get(&key) {
+            match self.open(&key, &value) {
+                Some((stored_at, wire)) => {
+                    if let Some(response) = self.cached_response(req, stored_at, wire) {
+                        onetdns_forward::note_response_source("external cache");
+                        return ResolveOutcome::Response(response);
                     }
-                    None => self.note_rejected(),
                 }
-                true
+                None => self.note_rejected(),
             }
-            None => false,
-        };
+        }
         let outcome = self.inner.resolve_outcome(req);
-        let replaced = match &outcome {
-            ResolveOutcome::Response(resp) if namespace.is_current(&self.anchors) => {
-                self.store(req, &key, resp)
+        // An answer with a name server rule stays out too: whoever reads it would not apply the
+        // rule.
+        if let ResolveOutcome::Response(resp) = &outcome {
+            if namespace.is_current(&self.anchors) {
+                self.store(req, &key, resp);
             }
-            // An answer with a name server rule stays out too: whoever reads it would not apply
-            // the rule.
-            _ => false,
-        };
-        if unusable && !replaced {
-            self.redis.del(key);
         }
         outcome
     }
@@ -623,10 +625,10 @@ mod tests {
         let now = now();
         let wire = response.try_encode().unwrap();
 
-        assert!(CacheDbLayer::decode_value(now + 60, &wire, u32::MAX).is_none());
+        assert!(CacheDbLayer::decode_value(now + 60, &wire, u64::MAX).is_none());
 
         let (decoded, elapsed) =
-            CacheDbLayer::decode_value(now.saturating_sub(2), &wire, u32::MAX).unwrap();
+            CacheDbLayer::decode_value(now.saturating_sub(2), &wire, u64::MAX).unwrap();
         assert!(elapsed >= 2);
         assert!(decoded.answers[0].ttl <= 98);
         assert!(decoded.additionals.is_empty());
@@ -723,14 +725,33 @@ mod tests {
         assert_eq!(
             fake.commands.load(Ordering::Acquire),
             2,
-            "the lookup and one store, no separate delete"
+            "the lookup and one store"
         );
     }
 
     #[test]
-    /// Queuing the delete and the store together could reorder them in the worker and delete the
-    /// new value, so it deletes only when no new answer is stored.
-    fn unusable_value_is_deleted_when_no_new_answer_replaces_it() {
+    /// Lowering `cachedb_redis_expire_secs` holds for values stored under the old limit too.
+    fn a_lowered_expiry_holds_for_values_stored_before() {
+        let fake = FakeRedis::start(Behavior::default());
+        let request = query("kept.example", RecordType::A);
+        let inner = Mock::new(200, 0);
+        let mut layer = cachedb_layer(inner.clone(), fake.addr, SECRET, "ctx", Vec::new());
+        layer.expire_secs = 30;
+        let key = key_of(&layer, &request);
+        let wire = inner.resolve(&request).unwrap().try_encode().unwrap();
+        fake.insert(key.clone(), layer.seal(&key, now() - 40, &wire));
+
+        assert!(layer.resolve(&request).is_some());
+        assert_eq!(
+            inner.calls.load(Ordering::SeqCst),
+            2,
+            "줄어든 보관 한도를 넘긴 공유 값을 썼습니다"
+        );
+    }
+
+    #[test]
+    /// Deleting it could take a value another server stored after this one read the key.
+    fn an_unusable_value_is_left_to_expire() {
         let fake = FakeRedis::start(Behavior::default());
         let request = query("gone.example", RecordType::A);
         let layer = cachedb_layer(
@@ -745,9 +766,12 @@ mod tests {
 
         assert!(layer.resolve(&request).is_some());
         layer.redis.wait_for_writes();
-        assert!(fake.value(&key).is_none());
+        assert!(
+            fake.value(&key).is_some(),
+            "다른 서버가 썼을 수 있는 값을 지웠습니다"
+        );
         assert_eq!(layer.rejected.load(Ordering::Relaxed), 1);
-        assert_eq!(fake.commands.load(Ordering::Acquire), 2);
+        assert_eq!(fake.commands.load(Ordering::Acquire), 1);
     }
 
     #[test]

@@ -4,7 +4,7 @@
 //! outside it.
 //!
 //! A slow or dead cache must never stall query handling: a query waits only on a read, and stores
-//! and deletes go to one writer thread. Each command has a short deadline, a slow reply counts as a
+//! go to one writer thread. Each command has a short deadline, a slow reply counts as a
 //! failure, a command that finds no idle connection and no upstream socket to open is skipped
 //! rather than waiting, and after a failure the cache is skipped for a while.
 
@@ -37,47 +37,36 @@ const ROUNDTRIP_TIMEOUT: Duration = Duration::from_millis(100);
 /// Trying a dead cache on every query is slower than skipping it.
 const FAILURE_COOLDOWN: Duration = Duration::from_secs(5);
 
-/// A store or delete waiting for the writer thread.
-enum WriteCommand {
-    Setex {
-        key: Vec<u8>,
-        secs: u64,
-        value: Vec<u8>,
-    },
-    Del {
-        key: Vec<u8>,
-    },
+/// A store waiting for the writer thread.
+struct Store {
+    key: Vec<u8>,
+    /// Unix time the value expires at, so the time it waits does not lengthen its life.
+    expires_at: u64,
+    value: Vec<u8>,
 }
 
-type Queued = (Arc<RedisClient>, WriteCommand);
+type Queued = (Arc<RedisClient>, Store);
 
-impl WriteCommand {
-    fn name(&self) -> &'static str {
-        match self {
-            WriteCommand::Setex { .. } => "SETEX",
-            WriteCommand::Del { .. } => "DEL",
-        }
-    }
-
+impl Store {
     /// What it holds while it waits.
     fn held(&self) -> usize {
-        size_of::<Queued>()
-            + match self {
-                WriteCommand::Setex { key, value, .. } => key.len() + value.len(),
-                WriteCommand::Del { key } => key.len(),
-            }
+        size_of::<Queued>() + self.key.len() + self.value.len()
     }
 
     fn append_to(self, request: &mut Vec<u8>) {
-        match self {
-            WriteCommand::Setex { key, secs, value } => {
-                encode(
-                    request,
-                    &[b"SETEX", &key, secs.to_string().as_bytes(), &value],
-                );
-            }
-            WriteCommand::Del { key } => encode(request, &[b"DEL", &key]),
-        }
+        let secs = self
+            .expires_at
+            .saturating_sub(onetdns_core::unix_now())
+            .max(1);
+        encode(
+            request,
+            &[
+                b"SETEX",
+                &self.key,
+                secs.to_string().as_bytes(),
+                &self.value,
+            ],
+        );
     }
 }
 
@@ -106,8 +95,8 @@ impl WriteQueue {
     }
 
     /// False when the writes waiting already hold the share, or the thread is gone.
-    fn push(&self, client: &Arc<RedisClient>, command: WriteCommand) -> bool {
-        let bytes = command.held();
+    fn push(&self, client: &Arc<RedisClient>, store: Store) -> bool {
+        let bytes = store.held();
         let fits = self
             .held
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |held| {
@@ -119,7 +108,7 @@ impl WriteQueue {
         }
         #[cfg(test)]
         client.pending_writes.fetch_add(1, Ordering::AcqRel);
-        if self.sender.send((Arc::clone(client), command)).is_ok() {
+        if self.sender.send((Arc::clone(client), store)).is_ok() {
             return true;
         }
         self.held.fetch_sub(bytes, Ordering::Relaxed);
@@ -155,7 +144,7 @@ fn send_in_order(waiting: &mpsc::Receiver<Queued>, held: &AtomicUsize) {
             }
             run.push(command);
         }
-        let bytes = run.iter().map(WriteCommand::held).sum::<usize>();
+        let bytes = run.iter().map(Store::held).sum::<usize>();
         #[cfg(test)]
         let count = run.len();
         client.send_writes(run);
@@ -286,9 +275,10 @@ struct Outcome<'a> {
 }
 
 impl Outcome<'_> {
-    fn succeeded(mut self) {
+    /// `rejected`: the cache answered some of it with an error.
+    fn succeeded(mut self, rejected: bool) {
         self.settled = true;
-        self.client.on_success(self.admission);
+        self.client.on_success(self.admission, rejected);
     }
 
     /// No upstream socket was to be had.
@@ -361,13 +351,18 @@ impl RedisClient {
         }
     }
 
-    /// Only a successful probe closes the circuit.
-    fn on_success(&self, admission: Admission) {
+    /// Only a successful probe closes the circuit. A cache that answers but rejects commands is
+    /// reachable without being shared, and the log tells the two apart.
+    fn on_success(&self, admission: Admission, rejected: bool) {
         if admission != Admission::Probe {
             return;
         }
         *self.circuit.lock_recover() = Circuit::Closed;
-        onetdns_core::info!(event = "cachedb.recovered", addr = %self.addr, "Shared cache is answering again; resumed using it");
+        if rejected {
+            onetdns_core::warn!(event = "cachedb.reachable", addr = %self.addr, "Shared cache is reachable again but rejects commands; the cache is not being shared");
+        } else {
+            onetdns_core::info!(event = "cachedb.recovered", addr = %self.addr, "Shared cache is answering again; resumed using it");
+        }
     }
 
     /// A probe that could not be sent leaves probing to the next command.
@@ -453,9 +448,9 @@ impl RedisClient {
     }
 
     /// When an idle connection fails, the request is sent once more on a new one: after the cache
-    /// restarts, or when the peer closed it while idle, the idle connection is already dead. Reads,
-    /// stores and deletes are all safe to resend, and resending a run of writes in order leaves
-    /// every key as sending it once would.
+    /// restarts, or when the peer closed it while idle, the idle connection is already dead. Reads and
+    /// stores are both safe to resend, and resending a run of writes in order leaves every key as
+    /// sending it once would.
     ///
     /// A failed connection is never returned to the pool: reusing an out-of-step connection would
     /// read the previous command's reply as the next one's.
@@ -501,8 +496,13 @@ impl RedisClient {
             admission,
             settled: false,
         };
-        match self.exchange(&request(), replies, deadline, read) {
-            Ok(()) => outcome.succeeded(),
+        let mut rejected = false;
+        let mut tally = |index, reply: RespValue| {
+            rejected |= matches!(reply, RespValue::Error(_));
+            read(index, reply);
+        };
+        match self.exchange(&request(), replies, deadline, &mut tally) {
+            Ok(()) => outcome.succeeded(rejected),
             Err(Exchange::Busy) => outcome.skipped(),
             Err(Exchange::Failed(error)) => outcome.failed(&error),
         }
@@ -540,41 +540,39 @@ impl RedisClient {
         }
     }
 
-    /// Queued; the reply is not awaited and failures are ignored.
+    /// Queued; the reply is not awaited and failures are ignored. The value expires `secs` from
+    /// now.
+    ///
+    /// Query answers never depend on a store, so queries have no reason to wait on the round
+    /// trip. Dropped when the writes waiting already hold their memory share.
     pub fn setex(self: &Arc<Self>, key: Vec<u8>, secs: u64, value: Vec<u8>) {
-        let secs = secs.max(1);
-        self.write_later(WriteCommand::Setex { key, secs, value });
-    }
-
-    /// Queued; the reply is not awaited and failures are ignored.
-    pub fn del(self: &Arc<Self>, key: Vec<u8>) {
-        self.write_later(WriteCommand::Del { key });
-    }
-
-    /// Query answers never depend on a store or delete, so queries have no reason to wait on the
-    /// round trip. Dropped when the writes waiting already hold their memory share.
-    fn write_later(self: &Arc<Self>, command: WriteCommand) {
         let Some(queue) = write_queue() else {
             return;
         };
-        if !queue.push(self, command) {
+        let expires_at = onetdns_core::unix_now().saturating_add(secs.max(1));
+        let store = Store {
+            key,
+            expires_at,
+            value,
+        };
+        if !queue.push(self, store) {
             self.note_write_dropped();
         }
     }
 
     /// Sends a run in order on one connection and reads the replies only after writing the last,
     /// since a write's reply says no more than whether it was stored.
-    fn send_writes(&self, commands: Vec<WriteCommand>) {
-        let names: Vec<&str> = commands.iter().map(WriteCommand::name).collect();
+    fn send_writes(&self, stores: Vec<Store>) {
+        let count = stores.len();
         let request = || {
             let mut request = Vec::new();
-            for command in commands {
-                command.append_to(&mut request);
+            for store in stores {
+                store.append_to(&mut request);
             }
             request
         };
-        self.command(request, names.len(), None, &mut |index, reply| {
-            self.note_reply(names[index], &reply);
+        self.command(request, count, None, &mut |_, reply| {
+            self.note_reply("SETEX", &reply);
         });
     }
 
@@ -750,7 +748,7 @@ fn parse_i64(b: &[u8]) -> std::io::Result<i64> {
 }
 
 #[cfg(test)]
-/// Fake Redis for tests, handling only GET, SETEX, DEL, and AUTH.
+/// Fake Redis for tests, handling only GET, SETEX, and AUTH.
 pub(crate) mod fake {
     use std::collections::HashMap;
     use std::io::{Read, Write};
@@ -916,10 +914,6 @@ pub(crate) mod fake {
                     (b"SETEX", [_, key, _, value]) => {
                         store.lock_recover().insert(key.clone(), value.clone());
                         b"+OK\r\n".to_vec()
-                    }
-                    (b"DEL", [_, key]) => {
-                        let removed = store.lock_recover().remove(key).is_some();
-                        format!(":{}\r\n", u8::from(removed)).into_bytes()
                     }
                     _ => b"-ERR unknown command\r\n".to_vec(),
                 }
@@ -1138,7 +1132,7 @@ mod tests {
         });
         let client = plain_client(fake.addr);
         client.setex(b"k".to_vec(), 60, b"v".to_vec());
-        client.del(b"gone".to_vec());
+        client.setex(b"other".to_vec(), 60, b"w".to_vec());
         release.store(true, Ordering::Release);
         client.wait_for_writes();
         assert_eq!(fake.value(b"k").as_deref(), Some(b"v".as_slice()));
@@ -1156,10 +1150,8 @@ mod tests {
         });
         let client = plain_client(fake.addr);
         client.setex(b"kept".to_vec(), 60, b"first".to_vec());
-        client.del(b"kept".to_vec());
+        client.setex(b"kept".to_vec(), 60, b"middle".to_vec());
         client.setex(b"kept".to_vec(), 60, b"last".to_vec());
-        client.setex(b"gone".to_vec(), 60, b"v".to_vec());
-        client.del(b"gone".to_vec());
         release.store(true, Ordering::Release);
         client.wait_for_writes();
         assert_eq!(
@@ -1167,10 +1159,21 @@ mod tests {
             Some(b"last".as_slice()),
             "나중에 넣은 쓰기가 먼저 닿았습니다"
         );
+    }
+
+    #[test]
+    /// The time a store waits in the queue counts against the life it was given.
+    fn a_queued_store_keeps_its_expiry() {
+        let store = Store {
+            key: b"k".to_vec(),
+            expires_at: onetdns_core::unix_now() - 5,
+            value: b"v".to_vec(),
+        };
+        let mut request = Vec::new();
+        store.append_to(&mut request);
         assert_eq!(
-            fake.value(b"gone"),
-            None,
-            "지우기가 담기보다 먼저 닿았습니다"
+            request, b"*4\r\n$5\r\nSETEX\r\n$1\r\nk\r\n$1\r\n1\r\n$1\r\nv\r\n",
+            "기다린 시간만큼 수명이 늘었습니다"
         );
     }
 
@@ -1183,19 +1186,14 @@ mod tests {
             ..Behavior::default()
         });
         let client = plain_client(fake.addr);
-        let setex = |key: &[u8]| WriteCommand::Setex {
+        let store = |key: &[u8]| Store {
             key: key.to_vec(),
-            secs: 60,
+            expires_at: u64::MAX,
             value: b"v".to_vec(),
         };
-        let del = WriteCommand::Del { key: b"a".to_vec() };
-        client.send_writes(vec![setex(b"a"), del, setex(b"b")]);
+        client.send_writes(vec![store(b"a"), store(b"b"), store(b"c")]);
         assert_eq!(*client.circuit.lock_recover(), Circuit::Closed);
-        assert_eq!(
-            fake.keys(),
-            [b"b".to_vec()],
-            "몰아 보낸 쓰기가 다 닿지 않았습니다"
-        );
+        assert_eq!(fake.keys().len(), 3, "몰아 보낸 쓰기가 다 닿지 않았습니다");
     }
 
     #[test]
@@ -1208,18 +1206,22 @@ mod tests {
             ..Behavior::default()
         });
         let client = plain_client(fake.addr);
-        let del = |key: &[u8]| WriteCommand::Del { key: key.to_vec() };
-        let queue = WriteQueue::start(del(b"a").held() * 2).unwrap();
-        assert!(queue.push(&client, del(b"a")));
-        assert!(queue.push(&client, del(b"b")));
+        let store = |key: &[u8]| Store {
+            key: key.to_vec(),
+            expires_at: u64::MAX,
+            value: Vec::new(),
+        };
+        let queue = WriteQueue::start(store(b"a").held() * 2).unwrap();
+        assert!(queue.push(&client, store(b"a")));
+        assert!(queue.push(&client, store(b"b")));
         assert!(
-            !queue.push(&client, del(b"c")),
+            !queue.push(&client, store(b"c")),
             "몫을 넘는 쓰기를 받았습니다"
         );
         release.store(true, Ordering::Release);
         client.wait_for_writes();
         assert!(
-            queue.push(&client, del(b"d")),
+            queue.push(&client, store(b"d")),
             "보낸 쓰기의 몫이 돌아오지 않았습니다"
         );
         client.wait_for_writes();
@@ -1247,9 +1249,9 @@ mod tests {
 
         *client.circuit.lock_recover() = Circuit::Open(Instant::now());
         assert_eq!(client.admit(), Some(Admission::Probe));
-        client.on_success(Admission::Normal);
+        client.on_success(Admission::Normal, false);
         assert_eq!(*client.circuit.lock_recover(), Circuit::Probing);
-        client.on_success(Admission::Probe);
+        client.on_success(Admission::Probe, false);
         assert_eq!(*client.circuit.lock_recover(), Circuit::Closed);
         assert_eq!(client.admit(), Some(Admission::Normal));
     }
