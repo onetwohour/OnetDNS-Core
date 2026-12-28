@@ -42,6 +42,42 @@ pub fn root_trust_anchors() -> Vec<Ds> {
 /// RFC 5011 recommends 30 days.
 pub const DEFAULT_HOLD_DOWN_SECS: u64 = 30 * 86_400;
 
+/// RFC 5011 asks a trust point at most once an hour.
+pub const MIN_REFRESH_SECS: u64 = 3600;
+
+fn rrset_ttl(dnskeys: &[Record]) -> u64 {
+    dnskeys
+        .iter()
+        .map(|record| u64::from(record.ttl.max(1)))
+        .min()
+        .unwrap_or(MIN_REFRESH_SECS)
+}
+
+/// The longest two observations of `dnskeys` may lie apart and still count as continuous: twice
+/// their TTL, and at least two refreshes at the shortest interval RFC 5011 allows.
+fn observation_gap(dnskeys: &[Record]) -> u64 {
+    rrset_ttl(dnskeys)
+        .saturating_mul(2)
+        .max(2 * MIN_REFRESH_SECS)
+}
+
+/// When to look at the trust point again after seeing `dnskeys` signed by `rrsigs` (RFC 5011):
+/// after half their TTL or half the time the signatures have left, at most 15 days.
+pub fn refresh_secs(dnskeys: &[Record], rrsigs: &[Rrsig], now: u64) -> u64 {
+    let signed = rrsigs
+        .iter()
+        .map(|sig| u64::from(sig.expiration).saturating_sub(now))
+        .min()
+        .unwrap_or(u64::MAX);
+    (rrset_ttl(dnskeys).min(signed) / 2).clamp(MIN_REFRESH_SECS, 15 * 86_400)
+}
+
+/// When to try again after a failed look, given the last `dnskeys` seen (RFC 5011): after a
+/// tenth of their TTL, at most a day.
+pub fn retry_secs(dnskeys: &[Record]) -> u64 {
+    (rrset_ttl(dnskeys) / 10).clamp(MIN_REFRESH_SECS, 86_400)
+}
+
 const STATE_HEADER: &str = "ONETDNS-ANCHOR";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -117,10 +153,11 @@ impl AnchorManager {
     /// compromised key remove all the others. Last, new keys enter `AddPend` and those that
     /// completed hold-down become `Valid`.
     ///
-    /// A gap longer than twice the RRset's minimum TTL restarts hold-down: observation was not
-    /// continuous, so a key an attacker showed briefly cannot be promoted by time alone. With no
-    /// `Valid` key nothing can be verified, so the update is refused. Returns true when the state
-    /// changed and needs saving.
+    /// A gap longer than `observation_gap` restarts hold-down: observation was not continuous,
+    /// so a key an attacker showed briefly cannot be promoted by time alone. With no `Valid` key
+    /// nothing can be verified, so the update is refused. Returns false when refused, leaving the
+    /// state as it was. Otherwise the state changed, if only in when each key was last seen, and
+    /// needs saving: losing those times on a restart breaks the observation.
     pub fn update(&mut self, dnskeys: &[Record], rrsigs: &[Rrsig], now: u64) -> bool {
         let valid = self.valid_keys();
         if valid.is_empty() {
@@ -131,14 +168,7 @@ impl AnchorManager {
             return false;
         }
         let observed: Vec<Dnskey> = dnskeys.iter().filter_map(Dnskey::from_record).collect();
-        let observation_gap = dnskeys
-            .iter()
-            .map(|record| u64::from(record.ttl.max(1)))
-            .min()
-            .unwrap_or(3600)
-            .saturating_mul(2)
-            .max(60);
-        let mut changed = false;
+        let observation_gap = observation_gap(dnskeys);
 
         for obs in &observed {
             let tag = obs.key_tag();
@@ -159,11 +189,8 @@ impl AnchorManager {
                     .iter_mut()
                     .find(|k| k.key.key_tag() == base_tag && k.key.public_key == obs.public_key)
                 {
-                    if k.state != KeyState::Revoked {
-                        k.state = KeyState::Revoked;
-                        k.last_seen = now;
-                        changed = true;
-                    }
+                    k.state = KeyState::Revoked;
+                    k.last_seen = now;
                 }
                 continue;
             }
@@ -173,13 +200,9 @@ impl AnchorManager {
                 .find(|k| k.key.key_tag() == tag && k.key.public_key == obs.public_key)
             {
                 Some(k) => {
-                    if let KeyState::AddPend { since } = k.state {
-                        if now < k.last_seen || now.saturating_sub(k.last_seen) > observation_gap {
-                            k.state = KeyState::AddPend { since: now };
-                            changed = true;
-                        } else {
-                            k.state = KeyState::AddPend { since };
-                        }
+                    let broken = now < k.last_seen || now - k.last_seen > observation_gap;
+                    if broken && matches!(k.state, KeyState::AddPend { .. }) {
+                        k.state = KeyState::AddPend { since: now };
                     }
                     k.last_seen = now;
                 }
@@ -189,7 +212,6 @@ impl AnchorManager {
                         state: KeyState::AddPend { since: now },
                         last_seen: now,
                     });
-                    changed = true;
                 }
             }
         }
@@ -198,13 +220,11 @@ impl AnchorManager {
             if let KeyState::AddPend { since } = k.state {
                 if k.last_seen == now && now.saturating_sub(since) >= self.hold_down_secs {
                     k.state = KeyState::Valid;
-                    changed = true;
                 }
             }
         }
 
         let present: Vec<u16> = observed.iter().map(|k| k.key_tag()).collect();
-        let before = self.keys.len();
         self.keys.retain(|k| {
             let seen = present.contains(&k.key.key_tag()) || k.last_seen == now;
             match k.state {
@@ -212,10 +232,7 @@ impl AnchorManager {
                 _ => seen,
             }
         });
-        if self.keys.len() != before {
-            changed = true;
-        }
-        changed
+        true
     }
 
     /// Hold-down progress must survive restarts; losing it restarts the wait and misses the
@@ -417,6 +434,62 @@ mod tests {
             validate_rrset_in_zone(&keys3, &sigs3, &mgr.valid_keys(), &mgr.zone, later as u32)
                 .is_ok()
         );
+    }
+
+    #[test]
+    /// When a pending key was last seen decides whether its observation stayed continuous, so a
+    /// restart that lost the time would restart the hold-down.
+    fn seeing_a_pending_key_again_needs_saving() {
+        let zone = n("example.com");
+        let now = 1_700_000_000u64;
+        let k1 = ZoneSigner::generate(zone.clone(), [1u8; 32]);
+        let k2 = ZoneSigner::generate(zone.clone(), [2u8; 32]);
+        let mut mgr = AnchorManager::bootstrap(zone.clone(), vec![k1.dnskey()], now);
+        let rr = dnskey_rrset(&[k1.dnskey(), k2.dnskey()], &k1, &zone, now);
+        let (keys, sigs) = extract_dnskey_rrset(&rr, &zone);
+        mgr.update(&keys, &sigs, now);
+
+        let later = now + 60;
+        let rr = dnskey_rrset(&[k1.dnskey(), k2.dnskey()], &k1, &zone, later);
+        let (keys, sigs) = extract_dnskey_rrset(&rr, &zone);
+        assert!(
+            mgr.update(&keys, &sigs, later),
+            "관찰 시각이 바뀌었는데 저장할 필요가 없다고 했습니다"
+        );
+    }
+
+    #[test]
+    /// Looking again when [`refresh_secs`] says, or after a failed look when [`retry_secs`] says,
+    /// keeps the observation continuous, also when the TTL is shorter than RFC 5011 lets a
+    /// resolver look.
+    fn a_key_seen_on_schedule_completes_hold_down() {
+        let zone = n("example.com");
+        let start = 1_700_000_000u64;
+        let k1 = ZoneSigner::generate(zone.clone(), [1u8; 32]);
+        let k2 = ZoneSigner::generate(zone.clone(), [2u8; 32]);
+        for ttl in [3600, 600] {
+            let mut mgr = AnchorManager::bootstrap(zone.clone(), vec![k1.dnskey()], start);
+            mgr.hold_down_secs = 6 * 3600;
+            let mut now = start;
+            let mut retried = false;
+            while mgr.active_ds().len() < 2 {
+                assert!(
+                    now < start + 2 * mgr.hold_down_secs,
+                    "TTL {ttl}: 일정대로 봤는데 대기가 끝나지 않습니다"
+                );
+                let rr = dnskey_rrset(&[k1.dnskey(), k2.dnskey()], &k1, &zone, now);
+                let (mut keys, sigs) = extract_dnskey_rrset(&rr, &zone);
+                for key in &mut keys {
+                    key.ttl = ttl;
+                }
+                assert!(mgr.update(&keys, &sigs, now));
+                now += refresh_secs(&keys, &sigs, now);
+                if !retried {
+                    retried = true;
+                    now += retry_secs(&keys);
+                }
+            }
+        }
     }
 
     #[test]

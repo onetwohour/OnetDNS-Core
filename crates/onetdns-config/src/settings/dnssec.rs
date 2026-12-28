@@ -39,6 +39,13 @@ impl Config {
             ));
         }
 
+        if self.dnssec_rfc5011 && !(self.dnssec && self.backend != BackendKind::Forward) {
+            soft.push(
+                "`dnssec_rfc5011` works only with recursive or split resolution using DNSSEC validation; with the current settings the root trust anchors are not updated"
+                    .into(),
+            );
+        }
+
         if self.dnssec_anchor_file.is_some() && !self.dnssec_validation_active() {
             soft.push(
                 "`dnssec_anchor_file` needs `dnssec` turned on; it has no effect with the current settings"
@@ -187,12 +194,19 @@ mod tests {
             "backend = \"forward\"\n",
             "upstreams = [\"1.1.1.1\"]\n",
             "dnssec = true\n",
-            "dnssec_rfc5011 = true\n",
             "dnssec_anchor_file = \"anchors.txt\"\n",
         );
         assert!(
             !saved_with_advisory(toml),
             "전달 방식도 이 앵커를 쓰는데 효과가 없다고 알렸습니다"
+        );
+        // But only recursion updates it.
+        let cfg = Config::from_toml_str(&format!("{toml}dnssec_rfc5011 = true\n")).unwrap();
+        assert!(
+            cfg.advisories()
+                .iter()
+                .any(|line| line.contains("dnssec_rfc5011")),
+            "전달 방식에서는 앵커를 갱신하지 않는데 알리지 않았습니다"
         );
 
         // Control: turned off, the anchor really is unused, so it is advised.

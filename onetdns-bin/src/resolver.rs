@@ -5,12 +5,14 @@
 //!
 //! The layer order and its reasons are in the layer-order document.
 
+/// Root trust anchors and the jobs that keep and report them.
+mod anchors;
 /// DNSSEC validation of answers in forward mode.
 mod dnssecfwd;
 pub(crate) mod host;
 /// Layers of the resolver chain.
 pub(crate) mod layers;
-/// Recursive resolver setup and trust anchors.
+/// Recursive resolver setup.
 pub(crate) mod recursion;
 /// Resolving upstream addresses.
 pub(crate) mod upstream;
@@ -27,11 +29,10 @@ use crate::error::{BoxResult, Context};
 use crate::native::config::ipset_layer_active;
 use crate::threads::{track_service_thread, JobGroup};
 use crate::{cache, cache::redis, native, tls_material};
+pub(crate) use anchors::read_anchor_file;
+use anchors::{forward_trust_anchors, spawn_ta_signaling, starting_anchors, Rfc5011};
 use onetdns_edge::dhcp;
-use recursion::{
-    detect_dns53_interception, forward_trust_anchors, load_configured_trust_anchors, new_recursor,
-    recursor_roots, spawn_rfc5011, spawn_ta_signaling,
-};
+use recursion::{detect_dns53_interception, new_recursor, recursor_roots};
 
 /// Config values the chain assembly needs; assembly takes this instead of `Config`, so every
 /// setting that affects the chain lives here, and equal plans build equal chains. A config swap
@@ -732,6 +733,71 @@ impl RecursivePlan {
     pub(crate) fn max_ttl(&self) -> u32 {
         self.max_ttl
     }
+
+    fn prefer(&self) -> Option<bool> {
+        if self.prefer_ip6 {
+            Some(true)
+        } else if self.prefer_ip4 {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
+    /// The resolver queries go through.
+    fn recursor(&self) -> BoxResult<onetdns_recurse::Recursor> {
+        let insecure: Vec<onetdns_proto::Name> = self
+            .domain_insecure
+            .iter()
+            .map(|name| {
+                onetdns_proto::Name::from_str(name).map_err(|_| {
+                    crate::anyhow!(format!(
+                        "Invalid DNS name in the DNSSEC validation exceptions: {name}"
+                    ))
+                })
+            })
+            .collect::<BoxResult<_>>()?;
+        let (deny, allow) = self.server_acl();
+        let recursor = new_recursor(self.roots(), self.timeout())
+            .with_recursion_limit(self.recursion_limit)
+            .with_cname_limit(self.cname_limit)
+            .with_dname_limit(self.dname_limit)
+            .with_server_acl(deny, allow)
+            .with_ip_family(self.do_ip4, self.do_ip6, self.prefer())
+            .with_qname_min_strict(self.qname_minimisation_strict)
+            .with_opportunistic_encryption(
+                self.recurse_opportunistic_encryption
+                    .then(onetdns_forward::OpportunisticEncryption::default),
+            )
+            .with_harden_referral_path(self.harden_referral_path)
+            .with_domain_insecure(insecure)
+            .with_root_key_sentinel(self.root_key_sentinel)
+            .with_nsec3_max_iterations(self.val_nsec3_max_iterations)
+            .with_ns_cache_max(self.ns_cache_size)
+            .with_recursive_cache_ttl_max(self.max_ttl())
+            .with_ns_side_query_limit(self.ns_recursion_limit as usize)
+            .with_caps_for_id(self.use_caps_for_id)
+            .with_lowercase_outgoing(self.lowercase_outgoing);
+        Ok(if self.dnssec {
+            recursor
+                .with_dnssec()
+                .with_dnssec_strict(self.dnssec_strict)
+                .with_dnssec_permissive(self.val_permissive_mode)
+                .with_ignore_cd(self.ignore_cd_flag)
+        } else {
+            recursor
+        })
+    }
+
+    /// A resolver for side tasks: the roots, server ACL and address families of recursion, with
+    /// caches of its own.
+    pub(crate) fn side_recursor(&self) -> onetdns_recurse::Recursor {
+        let (deny, allow) = self.server_acl();
+        new_recursor(self.roots(), self.timeout())
+            .with_server_acl(deny, allow)
+            .with_ip_family(self.do_ip4, self.do_ip6, self.prefer())
+            .with_recursive_cache_ttl_max(self.max_ttl())
+    }
 }
 
 impl ForwarderPlan {
@@ -753,23 +819,58 @@ impl ForwarderPlan {
     }
 }
 
-/// Stop signal of side tasks started with a new recursive resolver. Dropped before the resolver is
-/// adopted, it stops them; otherwise a thread updating an anchor handle nobody uses would live
-/// until the generation ends.
-pub(crate) struct PendingJobs(Option<Arc<std::sync::atomic::AtomicBool>>);
+/// Side tasks of a new recursive resolver. Their threads start with it, so one that cannot start
+/// fails the preparation, but they wait until the resolver is adopted. Dropped before that, it
+/// stops them: a chain that is discarded never acts, and a thread updating an anchor handle nobody
+/// uses does not live until the generation ends.
+pub(crate) struct PendingJobs(Option<JobSignals>);
 
 impl PendingJobs {
-    /// Stops the previous tasks and registers these; with no signal, only stops the previous ones.
+    fn new() -> (Self, JobSignals) {
+        let signals = JobSignals::default();
+        (Self(Some(signals.clone())), signals)
+    }
+
+    /// Stops the previous tasks and lets these run; with none, only stops the previous ones.
     fn adopt(mut self, jobs: &JobGroup) {
-        jobs.replace_all(self.0.take());
+        let signals = self.0.take();
+        jobs.replace_all(signals.as_ref().map(|signals| signals.stop.clone()));
+        if let Some(signals) = signals {
+            crate::threads::raise(&signals.go);
+        }
     }
 }
 
 impl Drop for PendingJobs {
     fn drop(&mut self) {
-        if let Some(stop) = self.0.take() {
-            crate::threads::raise(&stop);
+        if let Some(signals) = self.0.take() {
+            crate::threads::raise(&signals.stop);
         }
+    }
+}
+
+/// What a side task of a recursive resolver waits on.
+#[derive(Clone, Default)]
+pub(crate) struct JobSignals {
+    go: Arc<std::sync::atomic::AtomicBool>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl JobSignals {
+    /// Waits until the resolver is adopted; false when it was dropped or replaced first.
+    pub(crate) fn installed(&self) -> bool {
+        crate::threads::wait_for_any(&[&self.go, &self.stop]);
+        !self.stopped()
+    }
+
+    /// The resolver was dropped or replaced.
+    pub(crate) fn stopped(&self) -> bool {
+        self.stop.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// True when stopped before `secs` passed.
+    pub(crate) fn sleep(&self, secs: u64) -> bool {
+        crate::threads::sleep_or(Duration::from_secs(secs), &[&self.stop])
     }
 }
 
@@ -798,10 +899,8 @@ pub(crate) struct RecursiveBase {
 
 impl RecursiveBase {
     /// Builds the recursive resolver per the plan and adds the recursion-only layers. Side tasks
-    /// start with a fresh stop signal and are not registered; previous tasks stop only when this
-    /// base is installed, so failing here, or discarding the result, leaves the running resolver's
-    /// tasks alone.
-    #[expect(clippy::too_many_lines)]
+    /// wait for this base to be installed, and previous tasks stop only then, so failing here, or
+    /// discarding the result, leaves the running resolver's tasks alone.
     fn build(&self, plan: &RecursivePlan) -> BoxResult<PreparedBase> {
         let Self {
             block_ttl,
@@ -810,81 +909,14 @@ impl RecursiveBase {
             thread_tracker,
             shutdown,
         } = self;
-        let timeout = plan.timeout();
-        let prefer = if plan.prefer_ip6 {
-            Some(true)
-        } else if plan.prefer_ip4 {
-            Some(false)
-        } else {
-            None
-        };
-        let insecure: Vec<onetdns_proto::Name> = plan
-            .domain_insecure
-            .iter()
-            .map(|name| {
-                onetdns_proto::Name::from_str(name).map_err(|_| {
-                    crate::anyhow!(format!(
-                        "Invalid DNS name in the DNSSEC validation exceptions: {name}"
-                    ))
-                })
-            })
-            .collect::<BoxResult<_>>()?;
-        let (deny, allow) = plan.server_acl();
-        let jobs_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let jobs = PendingJobs(Some(jobs_stop.clone()));
-        let mut recursor = new_recursor(plan.roots(), timeout)
-            .with_recursion_limit(plan.recursion_limit)
-            .with_cname_limit(plan.cname_limit)
-            .with_dname_limit(plan.dname_limit)
-            .with_server_acl(deny, allow)
-            .with_ip_family(plan.do_ip4, plan.do_ip6, prefer)
-            .with_qname_min_strict(plan.qname_minimisation_strict)
-            .with_opportunistic_encryption(
-                plan.recurse_opportunistic_encryption
-                    .then(onetdns_forward::OpportunisticEncryption::default),
-            )
-            .with_harden_referral_path(plan.harden_referral_path)
-            .with_domain_insecure(insecure)
-            .with_root_key_sentinel(plan.root_key_sentinel)
-            .with_nsec3_max_iterations(plan.val_nsec3_max_iterations)
-            .with_ns_cache_max(plan.ns_cache_size)
-            .with_recursive_cache_ttl_max(plan.max_ttl())
-            .with_ns_side_query_limit(plan.ns_recursion_limit as usize)
-            .with_caps_for_id(plan.use_caps_for_id)
-            .with_lowercase_outgoing(plan.lowercase_outgoing);
+        let (jobs, signals) = PendingJobs::new();
+        let mut recursor = plan.recursor()?;
         if plan.dnssec {
-            recursor = recursor
-                .with_dnssec()
-                .with_dnssec_strict(plan.dnssec_strict)
-                .with_dnssec_permissive(plan.val_permissive_mode)
-                .with_ignore_cd(plan.ignore_cd_flag);
-
-            if let Some(path) = plan.dnssec_anchor_file.as_deref() {
-                recursor = recursor.with_trust_anchors(load_configured_trust_anchors(path)?);
-            }
-
-            if plan.dnssec_rfc5011 {
-                let thread = spawn_rfc5011(plan, recursor.anchors_handle(), jobs_stop.clone())
-                    .with_context(|| "Could not start the RFC 5011 trust anchor update thread")?;
-                track_service_thread(thread_tracker, thread);
-            }
-            if plan.trust_anchor_signaling {
-                let (deny, allow) = plan.server_acl();
-                let thread = spawn_ta_signaling(
-                    recursor.anchors_handle(),
-                    timeout,
-                    plan.roots(),
-                    deny,
-                    allow,
-                    plan.max_ttl(),
-                    jobs_stop.clone(),
-                )
-                .with_context(|| "Could not start the RFC 8145 trust anchor signaling thread")?;
-                track_service_thread(thread_tracker, thread);
-            }
+            recursor = self.anchor_jobs(plan, recursor, &signals)?;
         }
-
-        if let Some(thread) = detect_dns53_interception(plan.roots(), timeout, shutdown.clone()) {
+        let interception =
+            detect_dns53_interception(plan.roots(), plan.timeout(), shutdown.clone());
+        if let Some(thread) = interception {
             track_service_thread(thread_tracker, thread);
         }
 
@@ -918,6 +950,42 @@ impl RecursiveBase {
             jobs,
             anchors,
         })
+    }
+
+    /// Sets the anchors validation starts from, read once here, and starts the jobs that keep
+    /// and report them.
+    fn anchor_jobs(
+        &self,
+        plan: &RecursivePlan,
+        mut recursor: onetdns_recurse::Recursor,
+        signals: &JobSignals,
+    ) -> BoxResult<onetdns_recurse::Recursor> {
+        let mut state = None;
+        if let Some(start) = starting_anchors(plan)? {
+            recursor = recursor.with_trust_anchors(start.anchors);
+            state = start.state;
+        }
+        if plan.dnssec_rfc5011 {
+            let job = Rfc5011 {
+                file: plan.anchor_state_file(),
+                state,
+                anchors: recursor.anchors_handle(),
+                fetcher: plan.side_recursor().with_dnssec(),
+            };
+            let thread = job
+                .spawn(signals.clone())
+                .with_context(|| "Could not start the RFC 5011 trust anchor update thread")?;
+            track_service_thread(&self.thread_tracker, thread);
+        }
+        if plan.trust_anchor_signaling {
+            let thread =
+                spawn_ta_signaling(plan.clone(), recursor.anchors_handle(), signals.clone())
+                    .with_context(|| {
+                        "Could not start the RFC 8145 trust anchor signaling thread"
+                    })?;
+            track_service_thread(&self.thread_tracker, thread);
+        }
+        Ok(recursor)
     }
 }
 

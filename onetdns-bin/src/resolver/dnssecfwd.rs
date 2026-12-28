@@ -285,22 +285,18 @@ impl ForwardValidateLayer {
         }
     }
 
-    /// Whether a validated answer to a sentinel query must become SERVFAIL. Queriers learn which
-    /// root key this server trusts from the difference between the is-ta and not-ta answers.
-    /// Applies only to validated A and AAAA answers.
-    fn sentinel_fails(&self, request: &Message) -> bool {
-        let Some(question) = request.questions.first() else {
-            return false;
-        };
-        if question.qtype != RecordType::A && question.qtype != RecordType::AAAA {
-            return false;
+    /// For a root key sentinel query, whether its validated answer must become SERVFAIL. Queriers
+    /// learn which root key this server trusts from the difference between the is-ta and not-ta
+    /// answers. Applies only to validated A and AAAA answers; None for any other query.
+    fn sentinel(&self, request: &Message) -> Option<bool> {
+        let question = request.questions.first()?;
+        if !self.policy.root_key_sentinel
+            || (question.qtype != RecordType::A && question.qtype != RecordType::AAAA)
+        {
+            return None;
         }
-        question
-            .name
-            .labels()
-            .first()
-            .and_then(onetdns_dnssec::RootKeySentinel::parse)
-            .is_some_and(|sentinel| sentinel.fails(&self.anchors.load()))
+        let sentinel = onetdns_dnssec::RootKeySentinel::parse(question.name.labels().first()?)?;
+        Some(sentinel.fails(&self.anchors.load()))
     }
 
     fn query_id(&self) -> u16 {
@@ -900,24 +896,29 @@ impl ForwardValidateLayer {
         };
         let qname = &request.questions[0].name;
         match verdict {
-            Verdict::Secure { .. }
-                if self.policy.root_key_sentinel && self.sentinel_fails(request) =>
-            {
-                response.answers.clear();
-                response.authorities.clear();
-                response
-                    .additionals
-                    .retain(|record| record.rtype == RecordType::OPT);
-                response.header.rcode = ResponseCode::ServFail.0;
-                response.header.authentic_data = false;
-                return Ok(response);
-            }
             Verdict::Secure {
                 answers,
                 authorities,
             } => {
+                let sentinel = self.sentinel(request);
+                if sentinel == Some(true) {
+                    response.answers.clear();
+                    response.authorities.clear();
+                    response
+                        .additionals
+                        .retain(|record| record.rtype == RecordType::OPT);
+                    response.header.rcode = ResponseCode::ServFail.0;
+                    response.header.authentic_data = false;
+                    return Ok(response);
+                }
                 response.answers = answers;
                 response.authorities = authorities;
+                // The verdict follows the anchors, which RFC 5011 may change at any time.
+                if sentinel.is_some() {
+                    for record in response.answers.iter_mut().chain(&mut response.authorities) {
+                        record.ttl = 0;
+                    }
+                }
                 response.header.authentic_data = asks_for_ad(request);
             }
             Verdict::Insecure => response.header.authentic_data = false,

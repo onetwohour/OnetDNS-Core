@@ -1147,6 +1147,54 @@ fn a_wildcard_answer_needs_the_proof_that_no_closer_name_exists() {
 }
 
 #[test]
+/// The root key sentinel verdict follows the anchors, which RFC 5011 may change at any time, so
+/// no cache may keep an answer it let through.
+fn a_root_key_sentinel_answer_is_not_kept() {
+    let tree = SignedTree::new();
+    let layer = tree.layer_with(ForwardValidationPolicy {
+        root_key_sentinel: true,
+        ..strict_policy()
+    });
+    let zone = tree.zone("signed.com");
+    let ask = |label: String| {
+        let qname = format!("{label}.wild.signed.com");
+        let expanded = SignedTree::signed_rrset(zone, &name("*.wild.signed.com"), RecordType::A)
+            .into_iter()
+            .map(|record| Record {
+                name: name(&qname),
+                ..record
+            })
+            .collect();
+        let proof = SignedTree::covering_nsec(zone, &name(&qname));
+        tree.answer(
+            &qname,
+            RecordType::A,
+            ResponseCode::NoError,
+            expanded,
+            proof,
+        );
+        layer.resolve_outcome(&do_query(&qname, RecordType::A))
+    };
+    let tag = tree.anchor.key_tag;
+
+    let passed = authenticated(ask(format!("root-key-sentinel-is-ta-{tag:05}")));
+    assert!(
+        passed
+            .answers
+            .iter()
+            .chain(&passed.authorities)
+            .all(|record| record.ttl == 0),
+        "앵커가 바뀌어도 캐시가 이전 판정을 돌려줍니다"
+    );
+    assert!(matches!(
+        ask(format!("root-key-sentinel-not-ta-{tag:05}")),
+        ResolveOutcome::Response(ref r) if r.header.rcode == ResponseCode::ServFail.0
+    ));
+    let plain = authenticated(ask("x".to_string()));
+    assert!(plain.answers.iter().all(|record| record.ttl == 3600));
+}
+
+#[test]
 fn a_dname_answer_is_checked_through_its_signature() {
     let tree = SignedTree::new();
     let zone = tree.zone("signed.com");

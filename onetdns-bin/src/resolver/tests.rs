@@ -409,14 +409,14 @@ fn routes_share_the_default_chain_shared_cache_client() {
 
 #[test]
 fn discarded_recursor_jobs_stop_and_adopted_ones_run() {
-    let discarded = Arc::new(AtomicBool::new(false));
-    drop(PendingJobs(Some(discarded.clone())));
-    assert!(discarded.load(Ordering::Acquire));
+    let (discarded, signals) = PendingJobs::new();
+    drop(discarded);
+    assert!(!signals.installed(), "버린 체인의 작업이 시작했습니다");
 
     let jobs = JobGroup::default();
-    let adopted = Arc::new(AtomicBool::new(false));
-    PendingJobs(Some(adopted.clone())).adopt(&jobs);
-    assert!(!adopted.load(Ordering::Acquire));
+    let (adopted, signals) = PendingJobs::new();
+    adopted.adopt(&jobs);
+    assert!(signals.installed());
     PendingJobs(None).adopt(&jobs);
-    assert!(adopted.load(Ordering::Acquire));
+    assert!(signals.stopped());
 }

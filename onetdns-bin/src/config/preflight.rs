@@ -6,7 +6,7 @@ use onetdns_config::Config;
 use crate::cache::redis::RedisServer;
 use crate::edge::edge_service_preflight;
 use crate::native::config::build_policy_engine;
-use crate::resolver::recursion::load_configured_trust_anchors;
+use crate::resolver::read_anchor_file;
 use crate::resolver::upstream::ensure_resolution_sources_not_self;
 use crate::tls_material;
 use crate::tls_material::load_client_ca;
@@ -20,7 +20,7 @@ pub(crate) fn runtime_preflight(cfg: &Config) -> Result<(), String> {
     // Without validation the file is never opened; checking says so.
     let anchors = cfg.dnssec_anchor_file.as_deref();
     if let Some(path) = anchors.filter(|_| cfg.dnssec_validation_active()) {
-        load_configured_trust_anchors(path).map_err(|error| error.to_string())?;
+        read_anchor_file(path).map_err(|error| error.to_string())?;
     }
     build_policy_engine(cfg)?;
     check_sources(cfg)?;

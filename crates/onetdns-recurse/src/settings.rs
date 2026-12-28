@@ -130,7 +130,8 @@ impl Recursor {
 
     /// Whether the answer or SERVFAIL comes back depends on the label and on whether this server
     /// trusts that tag, so clients learn the anchor state from the difference. Applied to validated
-    /// answers only; an unvalidated one signals nothing.
+    /// answers only; an unvalidated one signals nothing. The answer has TTL 0: RFC 5011 may change
+    /// the anchors at any time, and a cached answer would report the old ones.
     pub(crate) fn apply_sentinel(&self, qname: &Name, qtype: RecordType, out: &mut Message) {
         if !self.root_key_sentinel || !out.header.authentic_data {
             return;
@@ -150,6 +151,10 @@ impl Recursor {
             out.additionals.clear();
             out.header.rcode = ResponseCode::ServFail.0;
             out.header.authentic_data = false;
+            return;
+        }
+        for record in out.answers.iter_mut().chain(out.authorities.iter_mut()) {
+            record.ttl = 0;
         }
     }
 
@@ -443,6 +448,11 @@ mod tests {
         let m = apply("root-key-sentinel-is-ta-20326.example.com");
         assert_eq!(m.header.rcode, ResponseCode::NoError.0);
         assert!(!m.answers.is_empty());
+        assert!(
+            m.answers.iter().all(|record| record.ttl == 0),
+            "앵커가 바뀌어도 캐시가 이전 판정을 돌려줍니다"
+        );
+        assert_eq!(apply("plain.example.com").answers[0].ttl, 60);
 
         assert_eq!(
             apply("root-key-sentinel-is-ta-00001.example.com")
