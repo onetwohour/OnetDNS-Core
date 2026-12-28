@@ -119,6 +119,32 @@ fn a_masked_client_is_counted_as_its_network() {
     );
 }
 
+#[test]
+/// Added clients are masked before the list is cut to the cap, so what fits once merged stays.
+fn added_clients_are_masked_before_the_cap() {
+    let mut top = TopCounters::default();
+    for i in 0..TOP_CAP - 1 {
+        let network = format!("{}.{}.0.0/16", 1 + i / 256, i % 256);
+        top.clients.insert(network.parse().unwrap(), 2);
+    }
+    let added = ["200.1.0.1", "200.1.0.2"]
+        .into_iter()
+        .map(|client| (client.parse().unwrap(), 1))
+        .collect();
+    let empty = std::collections::HashMap::new;
+    top.add_counts(
+        empty(),
+        empty(),
+        added,
+        Some(AnonymizePrefixes { v4: 16, v6: 48 }),
+    );
+    assert_eq!(
+        top.clients.get(&"200.1.0.0/16".parse().unwrap()),
+        Some(&2),
+        "묶으면 상한 안에 드는 건수를 먼저 잘랐습니다"
+    );
+}
+
 impl TopKey for String {
     type Lookup = str;
 
@@ -262,6 +288,31 @@ fn bump_admits_newcomer_even_when_heap_is_entirely_stale() {
         "낡은 힙에서도 새 이름이 들어가야 합니다"
     );
     assert_eq!(map.len(), TOP_CAP, "상한을 넘기지 않아야 합니다");
+}
+
+#[test]
+/// A name counted since its heap entry went in can still be the smallest, and is the one to go.
+fn the_entry_replaced_has_the_smallest_count() {
+    let mut map: std::collections::HashMap<String, u64> = (0..TOP_CAP)
+        .map(|i| (format!("k{i}"), if i == 0 { 1 } else { 5 }))
+        .collect();
+    let mut heap = CounterHeap::new();
+    let mut misses = 0u64;
+    for name in ["once", "once", "late"] {
+        if map.contains_key(name) {
+            bump(&mut map, &mut heap, &mut misses, name);
+            continue;
+        }
+        for _ in 0..ADMIT_EVERY_MISSES {
+            bump(&mut map, &mut heap, &mut misses, name);
+        }
+    }
+    assert_eq!(
+        map.get("once"),
+        None,
+        "가장 적은 항목을 두고 다른 항목을 지웠습니다"
+    );
+    assert_eq!(map.get("late"), Some(&4));
 }
 
 #[test]

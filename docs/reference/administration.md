@@ -233,7 +233,7 @@ Maximum recent query-log entries kept in memory and exposed to the dashboard.
 querylog_retention_secs = "90d"
 ```
 
-Removes query-log entries older than this, in memory and in `querylog_dir`. `0` keeps them until `querylog_size` or `querylog_max_bytes` removes them.
+Removes query-log entries older than this, in memory and in `querylog_dir`. The directory deletes whole segments, so an entry can stay on disk up to a day longer, left out of searches. `0` keeps them until `querylog_size` or `querylog_max_bytes` removes them.
 
 **Unit:** seconds.
 
@@ -287,7 +287,7 @@ Leading bits of an IPv6 address kept when `anonymize_client_ip` is on, from 0 to
 querylog_ignored = ["example.com"]
 ```
 
-Queries for these domains and descendants are omitted from the query log.
+Queries for these domains and descendants are omitted from the query log and the statistics.
 
 ### `querylog_dir`
 

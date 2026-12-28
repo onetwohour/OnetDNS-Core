@@ -66,7 +66,8 @@ impl Stats {
         let mut top = TopCounters::default();
         let unread = Mutex::new(None);
         if let Some(path) = &persist.stats_file {
-            if let Err(error) = crate::persist::load_stats(path, &metrics, &mut top) {
+            if let Err(error) = crate::persist::load_stats(path, &metrics, &mut top, opts.anonymize)
+            {
                 mark_unread(&unread, path, &error);
             }
         }
@@ -128,6 +129,11 @@ impl Stats {
     /// A page of logged queries matching `query`, newest first, as JSON. Searches the query log
     /// directory while it is open, and the recent log otherwise.
     pub(crate) fn search_json(&self, query: &LogQuery, limit: usize) -> String {
+        // Segments are deleted whole, so the directory can still hold records past retention.
+        let query = &LogQuery {
+            since_us: query.since_us.max(Some(self.cutoff_us())),
+            ..query.clone()
+        };
         let mut hits = Hits::default();
         let disk = self.disk.lock_recover().clone();
         let (scan, stored_bytes) = match disk {
@@ -159,7 +165,6 @@ impl Stats {
     fn search_recent(&self, query: &LogQuery, limit: usize, hits: &mut Hits) -> Scan {
         let before = query.before.unwrap_or(u64::MAX);
         let limit = limit.max(1);
-        let cutoff = self.cutoff_us();
         let mut kept: VecDeque<(u64, Vec<u8>)> = VecDeque::new();
         let mut older = false;
         let mut text = Vec::new();
@@ -169,7 +174,7 @@ impl Stats {
                 if id >= before {
                     break;
                 }
-                if record.ts_us() < cutoff || !query.matches(&record, &mut text) {
+                if !query.matches(&record, &mut text) {
                     continue;
                 }
                 let mut bytes = Vec::new();
@@ -244,7 +249,12 @@ impl Stats {
     pub(super) fn save_file(&self, path: &Path) -> std::io::Result<()> {
         let mut unread = self.unread.lock_recover();
         if unread.as_deref() == Some(path) {
-            crate::persist::load_stats(path, &self.metrics, &mut self.top.lock_recover())?;
+            crate::persist::load_stats(
+                path,
+                &self.metrics,
+                &mut self.top.lock_recover(),
+                self.anonymize.load(),
+            )?;
             *unread = None;
         }
         drop(unread);

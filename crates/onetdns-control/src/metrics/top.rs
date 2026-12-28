@@ -70,28 +70,32 @@ pub struct TopCounters {
 }
 
 impl TopCounters {
-    /// Adds counts made elsewhere. Lists over the cap keep the largest counts.
+    /// Adds counts made elsewhere, their clients masked by `masked` first. Lists over the cap keep
+    /// the largest counts.
     pub(crate) fn add_counts(
         &mut self,
         domains: std::collections::HashMap<Name, u64>,
         blocked: std::collections::HashMap<Name, u64>,
         clients: std::collections::HashMap<ClientNet, u64>,
+        masked: Option<AnonymizePrefixes>,
     ) {
         add_capped(&mut self.domains, domains);
         add_capped(&mut self.blocked, blocked);
-        add_capped(&mut self.clients, clients);
+        add_capped(
+            &mut self.clients,
+            match masked {
+                Some(prefixes) => mask_counts(clients, prefixes),
+                None => clients,
+            },
+        );
         // Rebuilt from the maps on the next eviction.
         self.domains_heap.clear();
         self.blocked_heap.clear();
         self.clients_heap.clear();
     }
 
-    /// Merges the counts of clients that mask to the same network.
     pub(super) fn mask_clients(&mut self, prefixes: AnonymizePrefixes) {
-        for (client, count) in std::mem::take(&mut self.clients) {
-            let merged = self.clients.entry(client.mask(prefixes)).or_insert(0);
-            *merged = merged.saturating_add(count);
-        }
+        self.clients = mask_counts(std::mem::take(&mut self.clients), prefixes);
         // Rebuilt from the map on the next eviction.
         self.clients_heap.clear();
     }
@@ -104,6 +108,19 @@ impl TopCounters {
             clients: top_n(&self.clients, n),
         }
     }
+}
+
+/// Merges the counts of clients that mask to the same network.
+fn mask_counts(
+    clients: std::collections::HashMap<ClientNet, u64>,
+    prefixes: AnonymizePrefixes,
+) -> std::collections::HashMap<ClientNet, u64> {
+    let mut masked = std::collections::HashMap::with_capacity(clients.len());
+    for (client, count) in clients {
+        let total: &mut u64 = masked.entry(client.mask(prefixes)).or_insert(0);
+        *total = total.saturating_add(count);
+    }
+    masked
 }
 
 fn add_capped<K: Eq + std::hash::Hash + Ord>(
@@ -213,8 +230,14 @@ fn bump<K: TopKey>(
     // valid. Without this fallback, a stale heap would silently drop the new name.
     for attempt in 0..2 {
         while let Some(std::cmp::Reverse((count, candidate))) = heap.pop() {
-            if map.get::<K>(&candidate) != Some(&count) {
-                continue;
+            match map.get::<K>(&candidate) {
+                Some(&current) if current == count => {}
+                // Counted since it went in; at its count now, it may still be the smallest.
+                Some(&current) => {
+                    heap.push(std::cmp::Reverse((current, candidate)));
+                    continue;
+                }
+                None => continue,
             }
             map.remove::<K>(&candidate);
             let next = count.saturating_add(1);

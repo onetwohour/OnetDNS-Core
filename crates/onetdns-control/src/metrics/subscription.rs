@@ -79,7 +79,7 @@ impl QuerySubscription {
         let cutoff = retention_cutoff_us(self.retention_ms.load(Ordering::Acquire));
         let mut recent = self.recent.lock_recover();
         loop {
-            if self.next_id < recent.evicted_below() {
+            if recent.lost_for(self.next_id, self.live_from) {
                 drop(recent);
                 self.fall_behind();
                 return None;

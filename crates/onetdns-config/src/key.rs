@@ -502,9 +502,9 @@ choices! {
     KeyExchange { PreferHybrid = "prefer_hybrid", RequireHybrid = "require_hybrid" }
 }
 
-/// Builds `Config`, its `Default` and `KEYS` from one row per key, grouped by dashboard group in
-/// the order the dashboard shows them. A row is `field: Type = default`, then any of the `Key`
-/// fields `meta`, `values`, `read` and `show`.
+/// Builds `Config`, its `Default` and `KEYS` from one row per key, grouped by dashboard group. A
+/// row is `field: Type = default`, then any of the `Key` fields `meta`, `values`, `read` and
+/// `show`.
 macro_rules! keys {
     ($(
         $group:ident {
@@ -531,7 +531,8 @@ macro_rules! keys {
             }
         }
 
-        /// Every config key, in the order the dashboard shows them.
+        /// Every config key, in the order of the rows. The dashboard keeps it within a group and
+        /// orders the groups itself.
         pub static KEYS: &[$crate::key::Key] = &[
             $($(
                 $crate::key::Key {

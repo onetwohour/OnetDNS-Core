@@ -419,6 +419,28 @@ fn ids_go_on_after_a_clear_and_a_restart() {
 }
 
 #[test]
+/// Segments are deleted whole, so the directory can still hold records past retention; searches
+/// leave them out.
+fn a_search_leaves_out_records_past_retention() {
+    let dir = ScratchDir::new();
+    let (recorder, stats) = channel(8, 8, 60, RecorderOpts::default(), with_store(&dir));
+    ask(&recorder, "old.example", Action::Resolved, true);
+    recorder.save_now().unwrap();
+    let found = || {
+        let page = json::parse(&stats.search_json(&LogQuery::default(), 8)).unwrap();
+        page.get("queries")
+            .and_then(json::Json::as_array)
+            .unwrap()
+            .len()
+    };
+    assert_eq!(found(), 1);
+    stats.retention_ms.store(1, Ordering::Release);
+    std::thread::sleep(Duration::from_millis(5));
+    assert_eq!(found(), 0, "보존 기간이 지난 기록을 검색에 보였습니다");
+    drop((recorder, stats));
+}
+
+#[test]
 /// Clearing only one would bring them back at restart.
 fn clearing_keeps_memory_when_the_disk_cannot_be_cleared() {
     let dir = ScratchDir::new();
@@ -464,6 +486,34 @@ fn a_successor_adds_a_stats_file_read_late() {
     stats.reconfigure_persist(persist.clone()).unwrap();
     ask(&recorder, "counted.example", Action::Resolved, true);
     assert_added_once_readable(&recorder, &persist);
+    drop((recorder, stats));
+}
+
+#[test]
+/// The clients of a stats file read late are masked as the ones counted here.
+fn a_stats_file_read_late_is_masked() {
+    let dir = ScratchDir::new();
+    let persist = unreadable_stats_file(&dir);
+    let opts = RecorderOpts {
+        anonymize: Some(AnonymizePrefixes { v4: 24, v6: 48 }),
+        ..RecorderOpts::default()
+    };
+    let (recorder, stats) = channel(8, 8, 60, opts, persist.clone());
+    // After the save that masking at startup makes.
+    assert!(recorder.save_now().is_err());
+    let path = persist.stats_file.as_deref().unwrap();
+    std::fs::remove_dir(path).unwrap();
+    let mut earlier = TopCounters::default();
+    earlier.clients.insert("192.0.2.7".parse().unwrap(), 5);
+    crate::persist::save_stats(path, &Metrics::default(), &earlier).unwrap();
+
+    recorder.save_now().unwrap();
+    assert_eq!(stats.top(8).clients, [("192.0.2.0/24".to_string(), 5)]);
+    let saved = std::fs::read_to_string(path).unwrap();
+    assert!(
+        !saved.contains("192.0.2.7"),
+        "나중에 읽은 통계 파일의 주소를 가리지 않고 저장했습니다: {saved}"
+    );
     drop((recorder, stats));
 }
 

@@ -27,8 +27,9 @@ pub(super) struct Shard {
     /// For calls that carry no record.
     latency_sum_us: AtomicU64,
     latency_count: AtomicU64,
+    /// Lookups are hits plus misses, so between any two reads hits never grow more than lookups.
     cache_hits: AtomicU64,
-    cache_lookups: AtomicU64,
+    cache_misses: AtomicU64,
 }
 
 #[derive(Default)]
@@ -103,11 +104,12 @@ impl Shard {
     }
 
     pub(super) fn count_cache(&self, lookups: u64, hits: u64) {
-        if lookups > 0 {
-            self.cache_lookups.fetch_add(lookups, Ordering::Relaxed);
-        }
         if hits > 0 {
             self.cache_hits.fetch_add(hits, Ordering::Relaxed);
+        }
+        if lookups > hits {
+            self.cache_misses
+                .fetch_add(lookups - hits, Ordering::Relaxed);
         }
     }
 
@@ -124,11 +126,12 @@ impl Shard {
     }
 
     fn totals(&self) -> Totals {
+        let cache_hits = self.cache_hits.load(Ordering::Relaxed);
         Totals {
             latency_sum_us: self.latency_sum_us.load(Ordering::Relaxed),
             latency_count: self.latency_count.load(Ordering::Relaxed),
-            cache_hits: self.cache_hits.load(Ordering::Relaxed),
-            cache_lookups: self.cache_lookups.load(Ordering::Relaxed),
+            cache_hits,
+            cache_lookups: cache_hits + self.cache_misses.load(Ordering::Relaxed),
             ..self.state.lock_recover().counted
         }
     }
@@ -194,6 +197,30 @@ mod tests {
     use onetdns_proto::{Name, RecordType};
 
     use crate::querylog::record::{self, Entry, EventDiag};
+
+    #[test]
+    /// A graph bin's hit rate comes from the growth between two reads, which must not pass 100%
+    /// however the reads fall between the counts.
+    fn hits_never_grow_more_than_lookups_between_reads() {
+        const HITS: usize = 200_000;
+        let shard = Shard::default();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for _ in 0..HITS {
+                    shard.count_cache(1, 1);
+                }
+            });
+            let mut last = shard.totals();
+            while last.cache_hits < HITS as u64 {
+                let now = shard.totals();
+                assert!(
+                    now.cache_hits - last.cache_hits <= now.cache_lookups - last.cache_lookups,
+                    "적중이 조회보다 많이 늘었다"
+                );
+                last = now;
+            }
+        });
+    }
 
     #[test]
     fn shards_stay_small_and_apart() {

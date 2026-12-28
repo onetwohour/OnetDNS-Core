@@ -17,9 +17,12 @@ pub(crate) struct RecentLog {
     chunks: VecDeque<Chunk>,
     /// ID for the next record.
     next_id: u64,
-    /// Records numbered below this were trimmed, or dropped before reaching the ring, so a reader
-    /// still before it missed some.
+    /// Records numbered below this were trimmed from the front, so a reader still before it missed
+    /// some.
     evicted_below: u64,
+    /// The end of the last records dropped before reaching the ring, or trimmed from a log
+    /// appended after records this one still holds.
+    dropped_below: u64,
     /// Records trimmed from the front of the first chunk, and the byte offset after them.
     skip: usize,
     skip_at: usize,
@@ -128,13 +131,19 @@ impl RecentLog {
     /// Skips IDs below `next` whose records were dropped before reaching the ring.
     pub(crate) fn skip_dropped(&mut self, next: u64) {
         if next > self.next_id() {
-            self.evicted_below = next;
+            self.dropped_below = next;
             self.next_id = next;
         }
     }
 
     pub(crate) fn evicted_below(&self) -> u64 {
         self.evicted_below
+    }
+
+    /// Whether a reader at `next_id`, which subscribed when the next ID was `live_from`, missed
+    /// records: they were trimmed, or dropped after it subscribed.
+    pub(crate) fn lost_for(&self, next_id: u64, live_from: u64) -> bool {
+        next_id < self.evicted_below || next_id.max(live_from) < self.dropped_below
     }
 
     /// Whether the ring holds a record for every ID from `from` up to the next.
@@ -191,7 +200,16 @@ impl RecentLog {
             return;
         }
         self.advance_to(other.next_id);
-        self.evicted_below = self.evicted_below.max(other.evicted_below);
+        if self.len == 0 {
+            self.evicted_below = self.evicted_below.max(other.evicted_below);
+            self.dropped_below = self.dropped_below.max(other.dropped_below);
+        } else {
+            // What `other` lost lies between the records here and its own.
+            self.dropped_below = self
+                .dropped_below
+                .max(other.evicted_below)
+                .max(other.dropped_below);
+        }
         if let Some(first) = other.chunks.front_mut() {
             first.bytes.drain(..other.skip_at);
             first.first_id = first.first_id.saturating_add(other.skip as u64);
@@ -207,8 +225,10 @@ impl RecentLog {
             chunk.first_id = chunk.first_id.saturating_add(offset);
         }
         self.next_id = self.next_id().saturating_add(offset);
-        if self.evicted_below > 0 {
-            self.evicted_below = self.evicted_below.saturating_add(offset);
+        for below in [&mut self.evicted_below, &mut self.dropped_below] {
+            if *below > 0 {
+                *below = below.saturating_add(offset);
+            }
         }
         if let Some(held) = self.held.as_deref_mut() {
             held.from = held.from.saturating_add(offset);
@@ -534,31 +554,56 @@ mod tests {
                 .collect::<Vec<_>>(),
             [1, 2, 3, 3, 4]
         );
-        assert_eq!(
-            theirs.evicted_below(),
-            6,
-            "우리 쪽에서 잘린 레코드를 잊었다"
+        assert!(
+            !theirs.lost_for(1, theirs.next_id()),
+            "남아 있는 앞부분을 잃었다고 했다"
         );
+        assert!(theirs.lost_for(4, 4), "우리 쪽에서 잘린 레코드를 잊었다");
     }
 
     #[test]
-    /// A reader has missed records only when they were trimmed or dropped, not when IDs were skipped.
+    /// A reader has missed records only when they were trimmed, or dropped after it subscribed; not
+    /// when IDs were skipped.
     fn evictions_tell_readers_what_they_missed() {
         let mut log = RecentLog::default();
         log.push(1, &batch(1, 4), 4);
         log.trim(3, 0);
-        assert_eq!(log.evicted_below(), 2);
+        assert!(log.lost_for(1, 5));
+        assert!(!log.lost_for(2, 5));
         assert!(log.holds_from(2));
         assert!(!log.holds_from(1));
         log.advance_to(10);
-        assert_eq!(log.evicted_below(), 2, "건너뛴 ID를 잃은 레코드로 셌다");
+        assert!(!log.lost_for(5, 5), "건너뛴 ID를 잃은 레코드로 셌다");
         assert!(!log.holds_from(4), "기록이 없는 ID를 링이 가졌다고 했다");
         log.push(10, &batch(10, 2), 2);
         log.skip_dropped(15);
-        assert_eq!((log.evicted_below(), log.next_id()), (15, 15));
+        assert_eq!(log.next_id(), 15);
+        assert!(log.lost_for(12, 12), "구독 중에 버린 레코드를 잊었다");
+        assert!(
+            !log.lost_for(2, 15),
+            "구독 전에 버린 레코드 때문에 남은 앞부분을 잃었다고 했다"
+        );
         log.clear();
-        assert_eq!(log.evicted_below(), 15);
+        assert!(log.lost_for(11, 15), "비운 레코드를 잊었다");
+        assert!(!log.lost_for(15, 15));
         assert!(log.holds_from(15));
+    }
+
+    #[test]
+    fn renumbering_and_appending_keep_what_was_dropped() {
+        let mut ours = RecentLog::default();
+        ours.push(1, &batch(1, 2), 2);
+        ours.skip_dropped(5);
+        ours.push(5, &batch(5, 1), 1);
+        ours.shift_ids(10);
+        assert!(ours.lost_for(13, 13), "번호를 옮기며 버린 레코드를 잊었다");
+        let mut empty = RecentLog::default();
+        empty.append(ours);
+        assert!(
+            empty.lost_for(13, 13),
+            "빈 기록에 붙이며 버린 레코드를 잊었다"
+        );
+        assert!(!empty.lost_for(11, 15));
     }
 
     #[test]

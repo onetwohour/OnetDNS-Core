@@ -191,8 +191,8 @@ impl MetricHistory {
         }
     }
 
-    /// The bins of a graph that ends at `now_sec`, oldest first. The last one holds the second
-    /// before it, and may still be filling.
+    /// The bins of a graph that ends at `now_sec`, oldest first. The last one is the bin of the
+    /// second before it, with all it has counted so far, seconds after `now_sec` included.
     pub(super) fn points(&self, range: GraphRange, now_sec: u64) -> Vec<MetricPoint> {
         let width = range.bin_secs;
         let intervals = if width < 60 {

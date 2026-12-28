@@ -173,12 +173,13 @@ impl<K: Hash + Eq, V> BoundedMap<K, V> {
             cap < NIL as usize,
             "map capacity must be less than u32::MAX"
         );
-        let budget = (budget / UNIT).max(1);
+        // Whole units only, so a budget smaller than one holds nothing.
+        let budget = budget / UNIT;
         Self {
             cap,
             budget,
             small_cap: (cap / 10).max(1),
-            small_budget: (budget / 10).max(budget / cap).max(1),
+            small_budget: (budget / 10).max(budget / cap).max(budget.min(1)),
             map: HashMap::default(),
             hash_builder: hasher,
             nodes: Vec::new(),
@@ -1209,6 +1210,13 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_budget_smaller_than_one_unit_holds_nothing() {
+        let mut map = BoundedMap::weighted(4, UNIT - 1, RandomState::new());
+        map.put_weighted(1u32, 1u32, 1);
+        assert!(map.is_empty(), "예산보다 무거운 값을 받았습니다");
     }
 
     #[test]

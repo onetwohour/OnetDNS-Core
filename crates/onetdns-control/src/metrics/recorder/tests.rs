@@ -99,6 +99,8 @@ fn nothing_is_collected_when_nobody_can_read_it() {
     let (recorder, stats) = channel(8, 8, 60, RecorderOpts::default(), PersistOpts::default());
     let name = Name::from_str("unread.example").unwrap();
     let hit = || {
+        let timer = RequestTimer::start();
+        recorder.record_cache(true);
         recorder.record(
             Transport::Do53Udp,
             Action::Resolved,
@@ -108,19 +110,21 @@ fn nothing_is_collected_when_nobody_can_read_it() {
             true,
             true,
         );
+        recorder.record_latency_for(timer.elapsed_us(), true, Some(&name));
+        recorder.record_cache_for(false, true, Some(&name));
         let deadline = Instant::now() + Duration::from_millis(500);
         while stats.recent(8).is_empty() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
         }
     };
+    let counted = || {
+        let totals = recorder.metrics().snapshot();
+        (totals.total, totals.latency_count, totals.cache_lookups)
+    };
 
     recorder.set_collecting(false);
     hit();
-    assert_eq!(
-        recorder.metrics().snapshot().total,
-        0,
-        "볼 곳이 없는데 누적 통계를 셌습니다"
-    );
+    assert_eq!(counted(), (0, 0, 0), "볼 곳이 없는데 누적 통계를 셌습니다");
     assert!(
         stats.recent(8).is_empty(),
         "볼 곳이 없는데 질의 기록을 남겼습니다"
@@ -131,8 +135,8 @@ fn nothing_is_collected_when_nobody_can_read_it() {
     recorder.set_collecting(true);
     hit();
     assert_eq!(
-        recorder.metrics().snapshot().total,
-        1,
+        counted(),
+        (1, 1, 2),
         "볼 곳이 있는데 누적 통계를 세지 않았습니다"
     );
     assert_eq!(

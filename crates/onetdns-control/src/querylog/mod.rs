@@ -168,7 +168,8 @@ impl LogQuery {
         if let Some(net) = self.client.as_ref().filter(|net| is_single_host(net)) {
             items.push(store::client_item(key, net.network()));
         }
-        if let Some(domain) = &self.domain {
+        // Blocks index names down to the top label: every name is below the root.
+        if let Some(domain) = self.domain.as_deref().filter(|domain| domain.len() > 1) {
             items.push(store::suffix_item(key, domain));
         }
         items

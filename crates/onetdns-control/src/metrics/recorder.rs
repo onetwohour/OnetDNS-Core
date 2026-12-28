@@ -569,12 +569,17 @@ impl Recorder {
         name: impl Into<QueryName<'n>>,
     ) {
         let (lookups, hits) = CACHE_LOOKUPS.with(|c| c.replace((0, 0)));
-        if !stat_client || self.is_ignored(name.into()) {
+        if !self.counts(stat_client, name.into()) {
             return;
         }
         let shard = self.metrics.shard();
         shard.add_latency(micros);
         shard.count_cache(lookups, hits);
+    }
+
+    /// Whether the latency and cache lookups of a query add to the statistics, as its count does.
+    fn counts(&self, stat_client: bool, name: QueryName<'_>) -> bool {
+        stat_client && self.collecting.load(Ordering::Acquire) && !self.is_ignored(name)
     }
 
     /// A missing name never matches.
@@ -604,7 +609,7 @@ impl Recorder {
         stat_client: bool,
         name: impl Into<QueryName<'n>>,
     ) {
-        if stat_client && !self.is_ignored(name.into()) {
+        if self.counts(stat_client, name.into()) {
             self.metrics.shard().count_cache(1, u64::from(hit));
         }
     }

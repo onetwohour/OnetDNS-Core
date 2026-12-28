@@ -208,6 +208,35 @@ fn a_subscriber_that_falls_behind_is_closed() {
 }
 
 #[test]
+/// Records dropped before subscribing leave a gap; the ones before it are still replayed. Records
+/// dropped after subscribing close the subscription, as trimmed ones do.
+fn only_records_dropped_while_subscribed_close_it() {
+    let (rec, stats) = channel(64, 100, 0, RecorderOpts::default(), PersistOpts::default());
+    record_resolved(&rec, 2);
+    wait_collected(&stats, 2);
+    stats.recent.lock_recover().skip_dropped(10);
+    record_resolved(&rec, 2);
+    wait_collected(&stats, 11);
+    let mut subscription = stats.subscribe_after(None);
+    let mut late = stats.subscribe_after(None);
+    let replay: Vec<u64> = replayed(&mut subscription)
+        .iter()
+        .map(|event| event.id)
+        .collect();
+    assert_eq!(
+        replay,
+        [1, 2, 10, 11],
+        "빈 구간 앞에 남은 기록을 건너뛰었다"
+    );
+
+    stats.recent.lock_recover().skip_dropped(20);
+    assert!(
+        late.read(Duration::ZERO).is_none(),
+        "구독 중에 버린 기록을 알리지 않았다"
+    );
+}
+
+#[test]
 /// What arrives after subscribing is not replayed, and replaying stops before it.
 fn replay_ends_where_live_records_begin() {
     let (rec, stats) = channel(64, 100, 0, RecorderOpts::default(), PersistOpts::default());

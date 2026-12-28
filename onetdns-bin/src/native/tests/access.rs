@@ -44,6 +44,45 @@ fn acl_deny_refuses() {
     assert_eq!(resp.header.rcode, ResponseCode::Refused.0);
 }
 
+#[test]
+/// The record names the refused query, so a name left out of the statistics stays out of the
+/// counts as it does of the latencies.
+fn a_refused_query_is_recorded_by_its_name() {
+    let (recorder, stats) = onetdns_control::channel(
+        64,
+        64,
+        3600,
+        onetdns_control::RecorderOpts {
+            querylog: true,
+            anonymize: None,
+            ignored: vec!["ignored.example".into()],
+            stats_retention_secs: 3600,
+        },
+        onetdns_control::PersistOpts::default(),
+    );
+    let mut s = server("").with_recorder(Some(recorder.clone()));
+    s.acl = Arc::new(IpAcl::new(
+        vec![],
+        vec!["127.0.0.1/32".parse().unwrap()],
+        true,
+    ));
+    s.handle(&q("ignored.example"), &ctx()).unwrap();
+    let mut notify = Message::query(
+        0x1234,
+        ApName::from_str("ignored.example").unwrap(),
+        RecordType::SOA,
+    );
+    notify.header.opcode = 4;
+    s.handle(&notify, &ctx()).unwrap();
+    s.handle(&q("shown.example"), &ctx()).unwrap();
+    assert_eq!(wait_for_event(&stats, "shown.example.").action, "denied");
+    assert_eq!(
+        recorder.metrics().snapshot().total,
+        1,
+        "통계에서 뺀 이름의 거부 응답을 셌습니다"
+    );
+}
+
 /// Drops 127.0.0.1, the test context's source.
 fn dropping_loopback() -> Arc<IpAcl> {
     Arc::new(IpAcl::allow_all().with_drop(vec!["127.0.0.1/32".parse().unwrap()]))

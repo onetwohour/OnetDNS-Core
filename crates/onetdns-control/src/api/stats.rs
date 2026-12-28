@@ -174,13 +174,13 @@ pub(super) fn metrics_text(st: &AppState) -> String {
     line(
         &mut s,
         "onetdns_dropped_log_events_total",
-        "Query events dropped because the processing queue was full",
+        "Query log records dropped because collection slots were full, with their top-list counts. Total query counts are unaffected",
         m.dropped_log_events,
     );
     line(
         &mut s,
         "onetdns_dropped_stat_events_total",
-        "Events that lost top-list attribution because collection slots were full. Total query counts are unaffected",
+        "Unlogged queries that lost top-list attribution because collection slots were full. Total query counts are unaffected",
         m.dropped_stat_events,
     );
     line(

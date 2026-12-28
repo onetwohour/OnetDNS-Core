@@ -160,9 +160,6 @@ impl Collector {
             CollectorEvent::Merge(carried, reply) => {
                 self.drain();
                 self.merge(*carried);
-                if let Some(prefixes) = self.stats.anonymize.load() {
-                    self.mask(prefixes);
-                }
                 self.dirty = true;
                 let _ = reply.send(());
             }
@@ -301,23 +298,27 @@ impl Collector {
         })
     }
 
-    /// Adds a predecessor's state. Its records come first with their IDs; the ones logged here
-    /// follow, numbered after them. Nothing reads these IDs yet, as the successor's dashboard starts
-    /// after the merge.
+    /// Adds a predecessor's state, its clients masked as ours. Its records come first with their
+    /// IDs; the ones logged here follow, numbered after them. Nothing reads these IDs yet, as the
+    /// successor's dashboard starts after the merge.
     fn merge(&self, carried: crate::persist::CarriedStats) {
         let crate::persist::CarriedStats {
             saved,
-            recent: theirs,
+            recent: mut theirs,
             seconds,
             minutes,
         } = carried;
         let stats = &self.stats;
+        let masked = stats.anonymize.load();
         stats.metrics.carry(saved.totals);
         stats.metrics.add_history(seconds, minutes);
         stats
             .top
             .lock_recover()
-            .add_counts(saved.domains, saved.blocked, saved.clients);
+            .add_counts(saved.domains, saved.blocked, saved.clients, masked);
+        if let Some(prefixes) = masked {
+            theirs.mask(prefixes);
+        }
 
         let offset = theirs.next_id() - 1;
         let mut recent = stats.recent.lock_recover();

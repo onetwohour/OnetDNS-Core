@@ -1,6 +1,7 @@
-//! Every config key once: its field, type, default and dashboard group, in the order the dashboard
-//! shows them. The key's type decides how it is read, checked and shown; a row names a reader or a
-//! display only where its type is not enough.
+//! Every config key once: its field, type, default and dashboard group. The schema lists them in
+//! this order; the dashboard keeps it within a group and orders the groups itself. The key's type
+//! decides how it is read, checked and shown; a row names a reader or a display only where its
+//! type is not enough.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;

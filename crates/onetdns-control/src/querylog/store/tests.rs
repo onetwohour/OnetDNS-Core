@@ -326,6 +326,7 @@ fn filters_match_and_unmatched_blocks_are_not_read() {
     let host7: Vec<u64> = (0..RECORDS).rev().filter(|id| id % 50 == 7).collect();
     assert_eq!(find(&store, &domain("HOST7.example")), host7);
     assert_eq!(find(&store, &domain("example")).len() as u64, RECORDS);
+    assert_eq!(find(&store, &domain(".")).len() as u64, RECORDS);
     assert!(
         find(&store, &domain("xample")).is_empty(),
         "레이블 경계를 무시했다"

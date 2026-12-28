@@ -233,7 +233,8 @@ impl NativeServer {
 
         if request.header.opcode == 4 || request.header.opcode == 5 {
             if acl == AclDecision::Deny {
-                self.rec(&client, Action::Denied, None, None);
+                let zone = &request.questions[0];
+                self.rec(&client, Action::Denied, Some(&zone.name), Some(zone.qtype));
                 let edns = with_ede(
                     None,
                     request,
@@ -301,7 +302,12 @@ impl NativeServer {
         };
 
         if acl == AclDecision::Deny {
-            self.rec(&scope.client, Action::Denied, None, None);
+            self.rec(
+                &scope.client,
+                Action::Denied,
+                Some(&scope.qname),
+                Some(scope.qtype),
+            );
             return ControlFlow::Break(scope.reply(
                 error_resp(request, ResponseCode::Refused),
                 Some((onetdns_proto::ede_code::PROHIBITED, "access denied by ACL")),

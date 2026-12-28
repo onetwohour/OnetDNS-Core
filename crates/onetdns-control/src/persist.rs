@@ -15,7 +15,7 @@ use onetdns_core::Transport;
 
 use onetdns_proto::Name;
 
-use crate::metrics::{ClientNet, MetricBucket, Metrics, TopCounters, Totals};
+use crate::metrics::{AnonymizePrefixes, ClientNet, MetricBucket, Metrics, TopCounters, Totals};
 use crate::querylog::recent::RecentLog;
 use crate::querylog::record::{Frame, RecordView};
 
@@ -152,12 +152,17 @@ fn write_pairs<K: std::fmt::Display>(s: &mut String, key: &str, map: &HashMap<K,
     s.push(']');
 }
 
-/// Reads saved statistics and applies them. Nothing is applied until the whole file parses. Fails
-/// as `read_stats` does.
-pub(crate) fn load_stats(path: &Path, m: &Metrics, top: &mut TopCounters) -> std::io::Result<()> {
+/// Reads saved statistics and applies them, the clients masked by `masked`. Nothing is applied
+/// until the whole file parses. Fails as `read_stats` does.
+pub(crate) fn load_stats(
+    path: &Path,
+    m: &Metrics,
+    top: &mut TopCounters,
+    masked: Option<AnonymizePrefixes>,
+) -> std::io::Result<()> {
     if let Some(saved) = read_stats(path)? {
         m.carry(saved.totals);
-        top.add_counts(saved.domains, saved.blocked, saved.clients);
+        top.add_counts(saved.domains, saved.blocked, saved.clients, masked);
     }
     Ok(())
 }
@@ -720,7 +725,7 @@ mod tests {
         }
         save_stats(&path, &Metrics::default(), &top).unwrap();
         let mut loaded = TopCounters::default();
-        load_stats(&path, &Metrics::default(), &mut loaded).unwrap();
+        load_stats(&path, &Metrics::default(), &mut loaded, None).unwrap();
         assert_eq!(loaded.domains.len(), cap, "상한까지만 남아야 합니다");
         assert!(
             loaded.domains.contains_key(&name(cap + 499)),
@@ -798,7 +803,7 @@ mod tests {
 
         let m2 = Metrics::default();
         let mut top2 = TopCounters::default();
-        load_stats(&path, &m2, &mut top2).unwrap();
+        load_stats(&path, &m2, &mut top2, None).unwrap();
         assert_eq!(m2.snapshot(), totals);
         assert_eq!(
             top2.domains
@@ -831,7 +836,7 @@ mod tests {
         assert!(std::fs::metadata(&path).unwrap().len() > 1024 * 1024);
 
         let mut loaded = TopCounters::default();
-        load_stats(&path, &Metrics::default(), &mut loaded).unwrap();
+        load_stats(&path, &Metrics::default(), &mut loaded, None).unwrap();
         let label = "a".repeat(60);
         let key = format!("{:05}.{label}.{label}.example.", 7_999);
         assert_eq!(
@@ -869,7 +874,7 @@ mod tests {
         save_stats(&path, &Metrics::default(), &top).unwrap();
         let size = std::fs::metadata(&path).unwrap().len();
         let mut loaded = TopCounters::default();
-        load_stats(&path, &Metrics::default(), &mut loaded).unwrap();
+        load_stats(&path, &Metrics::default(), &mut loaded, None).unwrap();
         assert!(size <= MAX_STATS_LINE as u64, "{size} > {MAX_STATS_LINE}");
         assert_eq!(loaded.domains.len(), cap);
         assert_eq!(loaded.blocked.len(), cap);
@@ -889,7 +894,7 @@ mod tests {
         save_stats(&path, &metrics, &TopCounters::default()).unwrap();
 
         let restored = Metrics::default();
-        load_stats(&path, &restored, &mut TopCounters::default()).unwrap();
+        load_stats(&path, &restored, &mut TopCounters::default(), None).unwrap();
         assert_eq!(restored.snapshot().total, expected);
     }
 
@@ -941,7 +946,7 @@ mod tests {
         let mut top = TopCounters::default();
         top.domains
             .insert(Name::from_str("kept.example.").expect("테스트용 이름"), 2);
-        load_stats(&path, &metrics, &mut top).unwrap();
+        load_stats(&path, &metrics, &mut top, None).unwrap();
 
         assert_eq!(metrics.snapshot(), kept);
         assert_eq!(

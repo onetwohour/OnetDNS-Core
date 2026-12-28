@@ -88,6 +88,56 @@ fn a_successor_goes_on_counting_from_the_predecessor_state() {
 }
 
 #[test]
+/// A successor that masks clients masks the ones it takes over too.
+fn a_successor_masks_what_it_takes_over() {
+    let (old, _) = channel(64, 100, 0, RecorderOpts::default(), PersistOpts::default());
+    ask(&old, "a1.example", Action::Resolved, true);
+    let state = old.export_state(usize::MAX).unwrap();
+
+    let opts = RecorderOpts {
+        anonymize: Some(AnonymizePrefixes { v4: 24, v6: 48 }),
+        ..RecorderOpts::default()
+    };
+    let (new, stats) = channel(64, 100, 0, opts, PersistOpts::default());
+    new.merge_state(&state, &PersistOpts::default()).unwrap();
+
+    assert_eq!(stats.top(10).clients, [("192.0.2.0/24".to_string(), 1)]);
+    let clients: Vec<IpAddr> = stats.recent(8).iter().map(|event| event.client).collect();
+    assert_eq!(
+        clients,
+        [IpAddr::V4(Ipv4Addr::new(192, 0, 2, 0))],
+        "넘겨받은 기록의 주소를 가리지 않았다"
+    );
+}
+
+#[test]
+/// Records the successor trimmed before the merge leave a gap after the predecessor's; a new
+/// subscription reads across it.
+fn a_subscription_reads_across_the_gap_a_merge_leaves() {
+    let (old, _) = channel(64, 100, 0, RecorderOpts::default(), PersistOpts::default());
+    ask(&old, "a1.example", Action::Resolved, true);
+    let state = old.export_state(usize::MAX).unwrap();
+
+    let (new, stats) = channel(64, 100, 0, RecorderOpts::default(), PersistOpts::default());
+    ask(&new, "b1.example", Action::Resolved, true);
+    ask(&new, "b2.example", Action::Resolved, true);
+    new.save_now().unwrap();
+    stats.recent.lock_recover().trim(1, 0);
+    new.merge_state(&state, &PersistOpts::default()).unwrap();
+
+    let mut subscription = stats.subscribe_after(None);
+    let names: Vec<String> = replayed(&mut subscription)
+        .iter()
+        .map(|event| event.name.as_ref().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        names,
+        ["a1.example.", "b2.example."],
+        "빈 구간 앞에 남은 기록을 건너뛰었다"
+    );
+}
+
+#[test]
 /// A predecessor that ended without handing over its state still saved it; the successor adds
 /// what the stats file and the store hold instead, and numbers its own records after the store's.
 fn a_successor_adds_the_saved_state_when_none_was_handed_over() {
