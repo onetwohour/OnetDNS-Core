@@ -49,7 +49,7 @@ fn a_lease_write_that_lost_the_race_does_not_bring_back_older_leases() {
     c.lease_file = Some(path.clone());
     let mut pool = LeasePool::new(&c);
     assert!(
-        pool.take_save().is_none(),
+        pool.take_save().leases.is_none(),
         "바뀐 것이 없으면 쓸 것도 없습니다"
     );
 
@@ -57,19 +57,19 @@ fn a_lease_write_that_lost_the_race_does_not_bring_back_older_leases() {
     req.options = vec![(OPT_MSG_TYPE, vec![DISCOVER])];
     assert_eq!(handle(&req, &mut pool, &c).unwrap().msg_type(), Some(OFFER));
     assert!(
-        pool.take_save().is_none(),
+        pool.take_save().leases.is_none(),
         "제안만으로는 임대 파일을 쓰지 않습니다"
     );
 
     assert!(pool.commit(&identity_for(1), mac_for(1), u32::from(c.range_start), None));
-    let older = pool.take_save().unwrap();
+    let older = pool.take_save().leases.unwrap();
     assert!(pool.commit(
         &identity_for(2),
         mac_for(2),
         u32::from(c.range_start) + 1,
         None
     ));
-    let newer = pool.take_save().unwrap();
+    let newer = pool.take_save().leases.unwrap();
     newer.write().unwrap();
     older.write().unwrap();
 
@@ -359,4 +359,129 @@ fn a_static_assignment_takes_a_name_of_one_label() {
         .map(|lease| lease.hostname)
         .collect();
     assert_eq!(names, [Some("laptop.home".to_string())]);
+}
+
+#[test]
+fn the_ended_lease_file_replays_its_lines_in_order() {
+    let dir = ScratchDir::new();
+    let path = dir.join("ended");
+    let until = unix_now() + 3_600;
+    let record = |client: u8, changed: u64, until: u64| {
+        format!("mac:aabbccddee0{client} {changed} {until}\n")
+    };
+    let text = [
+        record(1, 5, until),
+        record(2, 6, until).replace('\n', " later=1\n"),
+        "mac:aabbccddee01\n".into(),
+        record(3, 7, unix_now() - 1),
+        record(4, 8, until),
+        record(4, 9, until),
+        "mac:aabbccddee05 1".into(),
+    ]
+    .concat();
+    std::fs::write(&path, format!("{ENDED_HEADER}{text}")).unwrap();
+    let mut kept: Vec<(u8, u64)> = read_ended(&path)
+        .unwrap()
+        .unwrap()
+        .into_iter()
+        .map(|(identity, end)| (identity.hardware().unwrap()[5], end.changed))
+        .collect();
+    kept.sort_unstable();
+    assert_eq!(
+        kept,
+        [(2, 6), (4, 9)],
+        "지운 기록, 끝난 기록, 끊긴 줄은 읽지 않고 같은 단말은 마지막 줄을 따라야 합니다"
+    );
+
+    for malformed in [
+        "mac:aabbccddee01 5\n".to_string(),
+        format!("mac:aabbccddee01 5 {until} hostname\n"),
+        format!("printer 5 {until}\n"),
+    ] {
+        std::fs::write(&path, format!("{ENDED_HEADER}{malformed}")).unwrap();
+        assert!(
+            read_ended(&path).is_err(),
+            "어긋난 줄을 읽었습니다: {malformed}"
+        );
+    }
+    assert!(read_ended(&dir.join("missing")).unwrap().is_none());
+}
+
+/// A stop between the two writes of a save leaves a lease and the record that ended it, or a
+/// record and the lease given after it, whether this process saved them or one it lent the files.
+#[test]
+fn of_a_lease_and_a_record_saved_apart_the_later_stays() {
+    let dir = ScratchDir::new();
+    let path = dir.join("leases");
+    let mut c = cfg();
+    c.lease_file = Some(path.clone());
+    let expiry = unix_now() + 3_600;
+    let lease = |client: u8, changed: &str| {
+        format!(
+            "mac:aabbccddee0{client} aabbccddee0{client} 192.168.1.10{client} {expiry}{changed}\n"
+        )
+    };
+    let leases = [
+        lease(0, " changed=5"),
+        lease(1, " changed=20"),
+        lease(2, ""),
+    ]
+    .concat();
+    let records: String = (0..3)
+        .map(|client| format!("mac:aabbccddee0{client} 10 {expiry}\n"))
+        .collect();
+    let save_apart = || {
+        std::fs::write(&path, format!("{LEASE_HEADER}{leases}")).unwrap();
+        std::fs::write(ended_file(&path), format!("{ENDED_HEADER}{records}")).unwrap();
+    };
+
+    save_apart();
+    let mut pool = LeasePool::new(&c);
+    later_stays(&mut pool, "기동");
+    pool.lend_lease_file();
+    save_apart();
+    assert!(pool.take_lease_file());
+    later_stays(&mut pool, "인계");
+}
+
+fn later_stays(pool: &mut LeasePool, when: &str) {
+    let mut held = |client: u8| {
+        let identity = ClientIdentity::Hardware([0xaa, 0xbb, 0xcc, 0xdd, 0xee, client]);
+        pool.holds_lease(
+            &identity,
+            u32::from(Ipv4Addr::new(192, 168, 1, 100 + client)),
+        )
+    };
+    assert!(!held(0), "{when}: 기록보다 먼저 바뀐 임대가 남았습니다");
+    assert!(held(1), "{when}: 기록 뒤에 준 임대를 버렸습니다");
+    assert!(
+        held(2),
+        "{when}: 변경 시각이 없는 임대는 기록보다 나중일 수 있으므로 남아야 합니다"
+    );
+    let records: Vec<u8> = pool
+        .peer_snapshot()
+        .into_iter()
+        .filter(|binding| binding.held.is_none())
+        .map(|binding| binding.identity.hardware().unwrap()[5])
+        .collect();
+    assert_eq!(records, [0], "{when}: 임대가 앞선 기록이 남았습니다");
+}
+
+#[test]
+fn an_ended_lease_file_it_cannot_read_holds_back_no_client() {
+    let dir = ScratchDir::new();
+    let path = dir.join("leases");
+    let mut c = cfg();
+    c.lease_file = Some(path.clone());
+    std::fs::write(ended_file(&path), "not records\n").unwrap();
+    let mut pool = LeasePool::new(&c);
+    assert!(pool.take_lease_file());
+    assert!(pool.commit(&identity_for(1), mac_for(1), u32::from(c.range_start), None));
+    assert_eq!(
+        read_ended(&ended_file(&path))
+            .unwrap()
+            .map(|records| records.len()),
+        Some(0),
+        "읽지 못한 기록 파일을 첫 저장이 새로 써야 합니다"
+    );
 }

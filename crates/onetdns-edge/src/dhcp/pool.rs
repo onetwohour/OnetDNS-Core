@@ -15,13 +15,13 @@ use super::holders::LeaseHolders;
 use super::message::{valid_host_label, valid_hostname, ClientIdentity};
 use super::names::{hostname_key, LeaseNameIndex, LeaseNames, NameMap, MAX_HOSTNAME};
 use super::store::{
-    lease_file_text, load_leases, push_lease_line, push_removal_line, read_edited_reservations,
-    read_leases, read_reservations, reservation_file_text, write_leases, Assignments,
-    ReservationSave,
+    ended_file, lease_file_text, load_leases, push_lease_line, push_removal_line,
+    read_edited_reservations, read_leases, read_reservations, reservation_file_text, write_ended,
+    write_leases, Assignments, ReservationSave,
 };
 use super::{DhcpConfig, Lease};
 use crate::lease_log::LeaseLog;
-use crate::ordered_file::OrderedFile;
+use crate::ordered_file::{OrderedFile, StagedWrite};
 
 mod sync;
 pub use sync::{Binding, Held};
@@ -67,10 +67,31 @@ pub fn save_unlocked(pool: &std::sync::Mutex<LeasePool>) -> bool {
     use onetdns_core::MutexExt;
     let save = {
         let mut pool = pool.lock_recover();
-        let save = pool.take_save();
-        save.or_else(|| pool.leases.log.as_ref()?.flush())
+        let mut save = pool.take_save();
+        if save.leases.is_none() {
+            save.leases = pool.leases.log.as_ref().and_then(LeaseLog::flush);
+        }
+        save
     };
-    save.is_none_or(|save| write_leases(&save))
+    save.write()
+}
+
+/// The writes a save stages under the pool lock, for the caller to make after releasing it.
+pub(crate) struct Save {
+    pub(super) leases: Option<StagedWrite>,
+    ended: Option<StagedWrite>,
+}
+
+impl Save {
+    /// Whether the lease file holds what was staged. The records of leases that ended early do
+    /// not hold back an answer: the lease file says which addresses are out without them.
+    fn write(self) -> bool {
+        let saved = self.leases.is_none_or(|save| write_leases(&save));
+        if let Some(save) = self.ended {
+            write_ended(&save);
+        }
+        saved
+    }
 }
 
 /// The lease table. Changes go through these methods so the name index, the holders and the lease
@@ -95,7 +116,12 @@ impl std::ops::Deref for Leases {
 }
 
 impl Leases {
-    fn new(map: HashMap<ClientIdentity, Lease>, departed: usize, log: Option<LeaseLog>) -> Self {
+    fn new(
+        map: HashMap<ClientIdentity, Lease>,
+        departed: usize,
+        log: Option<LeaseLog>,
+        ended: Ended,
+    ) -> Self {
         let names = LeaseNameIndex::default();
         {
             let mut index = names.write();
@@ -104,14 +130,23 @@ impl Leases {
             }
         }
         let holders = Arc::new(SnapshotCell::from_pointee(LeaseHolders::of(map.values())));
-        Self {
+        let mut leases = Self {
             map,
             names,
             holders,
             moved: false,
             departed: Departed::new(departed),
-            ended: Ended::default(),
+            ended,
             log,
+        };
+        leases.settle_records();
+        leases
+    }
+
+    /// Ends the leases read from the lease file that the records read beside it outrank.
+    fn settle_records(&mut self) {
+        for identity in self.ended.settle(&self.map) {
+            self.remove(&identity);
         }
     }
 
@@ -281,6 +316,7 @@ impl LeasePool {
     /// nothing.
     pub fn new(cfg: &DhcpConfig) -> Self {
         let (leases, log) = cfg.lease_file.clone().map(load_leases).unzip();
+        let ended = Ended::load(cfg.lease_file.as_deref().map(ended_file));
         let mut static_persist = cfg.static_file.clone();
         let reservations = match cfg.static_file.as_deref().map(read_reservations) {
             Some(Ok(reservations)) => reservations,
@@ -296,7 +332,12 @@ impl LeasePool {
             start: u32::from(cfg.range_start),
             end: u32::from(cfg.range_end),
             lease_secs: cfg.lease_secs,
-            leases: Leases::new(leases.unwrap_or_default(), range_len(cfg).min(cap), log),
+            leases: Leases::new(
+                leases.unwrap_or_default(),
+                range_len(cfg).min(cap),
+                log,
+                ended,
+            ),
             set_aside: Vec::new(),
             offers: HashMap::new(),
             declined: HashMap::new(),
@@ -315,6 +356,7 @@ impl LeasePool {
             shared: false,
         };
         pool.revalidate_loaded_state();
+        pool.fit_records();
         pool.rebuild_indexes();
 
         pool.stage_reservations().write_or_warn();
@@ -354,6 +396,8 @@ impl LeasePool {
         self.lease_secs = cfg.lease_secs;
         if lease_file_moves {
             self.leases.log = cfg.lease_file.clone().map(LeaseLog::new);
+            let ended = cfg.lease_file.as_deref().map(ended_file);
+            self.leases.ended.move_to(ended);
         }
         self.subnet_mask = u32::from(cfg.subnet_mask);
         self.server_ip = u32::from(cfg.server_ip);
@@ -389,17 +433,20 @@ impl LeasePool {
         self.rebuild_indexes();
     }
 
-    /// Lets another process serve from the lease file until [`LeasePool::take_lease_file`].
+    /// Lets another process serve from the lease file, and the ended lease file beside it, until
+    /// [`LeasePool::take_lease_file`].
     pub fn lend_lease_file(&mut self) {
         if let Some(log) = self.leases.log.as_mut() {
             log.lend();
         }
+        self.leases.ended.lend();
     }
 
     /// Reads a lent lease file again in place of the leases in memory, which it keeps when the
     /// file is gone; either way the next save writes the file whole. False while the file cannot
     /// be read or holds no whole lease table: until then the pool must answer no client, as its
-    /// leases may give out addresses another process leased, and it saves nothing over them.
+    /// leases may give out addresses another process leased, and it saves nothing over them. The
+    /// ended lease file is read with it.
     #[must_use]
     pub fn take_lease_file(&mut self) -> bool {
         let Some(log) = self.leases.log.as_mut().filter(|log| log.lent()) else {
@@ -424,6 +471,8 @@ impl LeasePool {
                 onetdns_core::warn!(event = "dhcp4.leases_reread_unused", path = %path.display(), "The DHCP lease file is gone; keeping the leases this process has");
             }
         }
+        self.leases.ended.take_back();
+        self.leases.settle_records();
         self.offers.clear();
         self.revalidate_loaded_state();
         self.rebuild_indexes();
@@ -1225,25 +1274,28 @@ impl LeasePool {
         out
     }
 
-    /// The lease file write for the changes since the last call. The caller writes it after
+    /// The file writes for the changes since the last call. The caller writes them after
     /// releasing the pool lock and before answering the clients those changes are for. The holders
     /// are replaced first, so DNS knows a device by its new address before the device hears of it,
     /// and stops naming it once the lease ends.
-    pub(crate) fn take_save(&mut self) -> Option<crate::ordered_file::StagedWrite> {
+    pub(crate) fn take_save(&mut self) -> Save {
         self.cleanup_expired(uptime().as_secs());
         self.leases.publish_holders();
         let leases = &self.leases.map;
-        self.leases
-            .log
-            .as_mut()?
-            .stage(leases.len(), |clocks| lease_file_text(clocks, leases))
+        let whole = |clocks: Clocks| lease_file_text(clocks, leases);
+        Save {
+            leases: self
+                .leases
+                .log
+                .as_mut()
+                .and_then(|log| log.stage(leases.len(), whole)),
+            ended: self.leases.ended.stage(),
+        }
     }
 
     /// Writes pending changes while the caller holds the pool.
     pub(crate) fn save(&mut self) {
-        if let Some(save) = self.take_save() {
-            write_leases(&save);
-        }
+        self.take_save().write();
     }
 
     /// Called under the pool lock, like `take_save`, so concurrent saves land in order.

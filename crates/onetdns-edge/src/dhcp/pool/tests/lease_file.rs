@@ -47,6 +47,31 @@ fn a_pool_that_serves_again_takes_in_the_leases_saved_since() {
 }
 
 #[test]
+fn a_pool_that_serves_again_takes_in_the_records_saved_since() {
+    let dir = ScratchDir::new();
+    let c = with_lease_file(&dir);
+    let mut before = LeasePool::new(&c);
+    let (identity, mac, ip) = (identity_for(1), mac_for(1), u32::from(c.range_start));
+    assert!(before.commit(&identity, mac, ip, None));
+    let copy = before.peer_snapshot();
+    before.save();
+    before.lend_lease_file();
+
+    let mut after = LeasePool::new(&c);
+    after.share();
+    after.release(&identity, ip);
+    after.save();
+
+    assert!(before.take_lease_file());
+    assert_eq!(
+        before.merge(copy),
+        Ok(0),
+        "다른 프로세스가 남긴 반납 기록을 다시 읽지 않았습니다"
+    );
+    assert!(!before.holds_lease(&identity, ip));
+}
+
+#[test]
 fn a_lease_file_that_is_gone_leaves_the_leases_it_had() {
     let dir = ScratchDir::new();
     let c = with_lease_file(&dir);
@@ -93,9 +118,30 @@ fn a_corrupted_lease_file_holds_the_pool_and_stays_as_it_is() {
             !pool.take_lease_file(),
             "손상된 임대 파일을 두고 다시 응답합니다"
         );
-        assert!(pool.take_save().is_none());
+        assert!(pool.take_save().leases.is_none());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), corrupted);
     }
+}
+
+#[test]
+fn the_records_move_with_the_lease_file() {
+    let dir = ScratchDir::new();
+    let c = with_lease_file(&dir);
+    let mut pool = LeasePool::new(&c);
+    pool.share();
+    let (identity, ip) = (identity_for(1), u32::from(c.range_start));
+    assert!(pool.commit(&identity, mac_for(1), ip, None));
+    let copy = pool.peer_snapshot();
+    pool.release(&identity, ip);
+    let mut moved = c.clone();
+    moved.lease_file = Some(dir.join("moved"));
+    pool.reconfigure(&moved).unwrap().write().unwrap();
+    pool.save();
+    assert_eq!(
+        LeasePool::new(&moved).merge(copy),
+        Ok(0),
+        "옮긴 임대 파일 옆에 반납 기록이 없습니다"
+    );
 }
 
 #[test]
@@ -150,7 +196,10 @@ fn a_lease_file_it_cannot_read_holds_the_pool_until_it_can() {
         "읽지 못한 임대 파일을 두고 다시 응답합니다"
     );
     assert!(before.commit(&identity_for(2), mac_for(2), ip + 1, None));
-    assert!(before.take_save().is_none(), "읽지 못한 임대 파일에 씁니다");
+    assert!(
+        before.take_save().leases.is_none(),
+        "읽지 못한 임대 파일에 씁니다"
+    );
 
     std::fs::remove_dir(&path).unwrap();
     let mut after = LeasePool::new(&c);
@@ -187,7 +236,10 @@ fn a_lease_file_it_cannot_read_at_start_holds_the_pool_until_it_can() {
         "읽지 못한 임대 파일을 두고 응답합니다"
     );
     assert!(pool.commit(&identity_for(2), mac_for(2), ip, None));
-    assert!(pool.take_save().is_none(), "읽지 못한 임대 파일에 씁니다");
+    assert!(
+        pool.take_save().leases.is_none(),
+        "읽지 못한 임대 파일에 씁니다"
+    );
     assert_eq!(std::fs::read_to_string(&path).unwrap(), corrupted);
 
     std::fs::write(&path, corrupted.trim_end_matches("not a lease\n")).unwrap();
@@ -211,7 +263,7 @@ fn a_save_reports_the_write_another_thread_took() {
         .lock()
         .unwrap()
         .commit(&identity_for(1), mac_for(1), ip, None));
-    let taken = pool.lock().unwrap().take_save().unwrap();
+    let taken = pool.lock().unwrap().take_save().leases.unwrap();
     std::fs::remove_file(&path).unwrap();
     // Opening a directory as a file fails.
     std::fs::create_dir(&path).unwrap();

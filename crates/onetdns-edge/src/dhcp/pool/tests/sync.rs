@@ -159,6 +159,27 @@ fn a_decline_or_a_static_assignment_ends_the_lease_on_peers() {
 }
 
 #[test]
+fn a_record_outlasts_a_restart() {
+    let dir = ScratchDir::new();
+    let mut c = cfg();
+    c.lease_file = Some(dir.join("leases"));
+    let mut here = LeasePool::new(&c);
+    here.share();
+    assert!(here.commit(&identity_for(0), mac_for(0), ip(100), None));
+    let copy = here.peer_snapshot();
+    here.release(&identity_for(0), ip(100));
+    here.save();
+
+    let mut restarted = LeasePool::new(&c);
+    assert_eq!(
+        restarted.merge(copy),
+        Ok(0),
+        "재시작한 서버에서 반납한 임대의 사본이 임대를 되살렸습니다"
+    );
+    assert_eq!(held_ip(&restarted, 0), None);
+}
+
+#[test]
 fn a_record_lasts_until_its_lease_would_have_ended() {
     let mut pool = LeasePool::new(&cfg());
     let now = uptime().as_secs();

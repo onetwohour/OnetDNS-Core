@@ -1,11 +1,12 @@
-//! The lease and static assignment files: their formats, and reading and writing them.
+//! The lease, ended lease and static assignment files: their formats, and reading and writing them.
 
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use onetdns_core::{from_hex_array, push_hex, state_line, Clocks};
 
+use super::ended::End;
 use super::message::{valid_host_label, valid_hostname, ClientIdentity};
 use super::Lease;
 use crate::lease_log::{corrupted, read_complete, LeaseLog};
@@ -15,6 +16,9 @@ use crate::ordered_file::{OrderedFile, StagedWrite};
 /// reader must not skip; options come and go under the same header.
 const LEASE_HEADER: &str = "ONETDNS-DHCP4-LEASES-V3\n";
 pub(super) const RESERVATION_HEADER: &str = "ONETDNS-DHCP4-RESERVATIONS-V2\n";
+/// A file of its own, which releases before it do not read: a line they cannot skip in the lease
+/// file would make them refuse it.
+const ENDED_HEADER: &str = "ONETDNS-DHCP4-ENDED-V1\n";
 const HOSTNAME: &str = "hostname";
 /// [`Lease::changed`](super::Lease); a lease saved without it orders by its expiry.
 const CHANGED: &str = "changed";
@@ -55,10 +59,83 @@ pub(super) fn push_lease_line(
     push_hostname(text, lease.hostname.as_deref());
 }
 
-/// The identity alone: the client holds no lease.
+/// The identity alone: the client holds no lease, or in the ended lease file, no record.
 pub(super) fn push_removal_line(text: &mut String, identity: &ClientIdentity) {
     identity.push_text(text);
     text.push('\n');
+}
+
+/// Where the records of leases that ended early are saved for `lease_file`.
+pub fn ended_file(lease_file: &Path) -> PathBuf {
+    let mut name = lease_file.as_os_str().to_owned();
+    name.push(".ended");
+    name.into()
+}
+
+/// A failure leaves the records to the file as it was: they keep peers' copies out, and the lease
+/// file still holds every lease.
+pub(super) fn write_ended(save: &StagedWrite) {
+    if let Err(error) = save.write() {
+        onetdns_core::warn!(event = "dhcp4.ended_save_failed", path = ?save.path(), %error, "Could not save the records of DHCP leases that ended early");
+    }
+}
+
+pub(super) fn ended_file_text(clocks: Clocks, records: &HashMap<ClientIdentity, End>) -> String {
+    let mut text = String::with_capacity(ENDED_HEADER.len() + records.len() * 48);
+    text.push_str(ENDED_HEADER);
+    for (identity, end) in records.iter().filter(|(_, end)| end.until > clocks.uptime) {
+        push_end_line(&mut text, clocks, identity, *end);
+    }
+    text
+}
+
+/// `identity changed until`, with the time the lease would have ended in wall-clock seconds.
+pub(super) fn push_end_line(
+    text: &mut String,
+    clocks: Clocks,
+    identity: &ClientIdentity,
+    end: End,
+) {
+    use std::fmt::Write;
+    identity.push_text(text);
+    let _ = writeln!(text, " {} {}", end.changed, clocks.wall_of(end.until));
+}
+
+/// Replays the ended lease file as [`read_leases`] does the lease file, and drops the records that
+/// lapsed. Fails on a malformed line. `None` when the file is missing.
+pub(super) fn read_ended(path: &Path) -> std::io::Result<Option<HashMap<ClientIdentity, End>>> {
+    let Some(bytes) = read_complete(path)? else {
+        return Ok(None);
+    };
+    let text = String::from_utf8(bytes).unwrap_or_default();
+    let Some(text) = text.strip_prefix(ENDED_HEADER) else {
+        return Err(corrupted("the file does not match the current format"));
+    };
+    let clocks = Clocks::now();
+    let mut out = HashMap::new();
+    for (index, line) in text.lines().enumerate() {
+        let malformed = || corrupted(format!("line {} is malformed", index + 2));
+        let mut toks = line.split_whitespace();
+        let identity = toks
+            .next()
+            .and_then(ClientIdentity::from_text)
+            .ok_or_else(malformed)?;
+        let Some(changed) = toks.next() else {
+            out.remove(&identity);
+            continue;
+        };
+        let (Ok(changed), Some(Ok(until)), Some([])) = (
+            changed.parse::<u64>(),
+            toks.next().map(str::parse::<u64>),
+            state_line::options(toks, []),
+        ) else {
+            return Err(malformed());
+        };
+        let until = clocks.uptime_of(until);
+        out.insert(identity, End { changed, until });
+    }
+    out.retain(|_, end| end.until > clocks.uptime);
+    Ok(Some(out))
 }
 
 // Ends a line with its hostname option, if it has one.

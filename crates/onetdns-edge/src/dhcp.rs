@@ -24,7 +24,7 @@ pub(crate) use pool::OFFER_SECS;
 pub use pool::{save_unlocked, Binding, Held, KeptReservations, LeasePool};
 pub use socket::spawn_dhcp;
 pub(crate) use socket::{MAX_REQUEST_BATCH, SHUTDOWN_POLL};
-pub use store::{read_reservations, ReservationSave};
+pub use store::{ended_file, read_reservations, ReservationSave};
 
 use std::net::Ipv4Addr;
 use std::path::PathBuf;

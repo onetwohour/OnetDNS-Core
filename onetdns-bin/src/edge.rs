@@ -249,6 +249,10 @@ fn distinct_state_files(cfg: &Config) -> Result<(), String> {
         .dhcp6_lease_file
         .as_ref()
         .map(|file| format!("{file}.duid"));
+    let ended = cfg
+        .dhcp_lease_file
+        .as_deref()
+        .map(|file| dhcp::ended_file(file.as_ref()).display().to_string());
     let files = [
         (cfg.dhcp_enable, "dhcp_lease_file", &cfg.dhcp_lease_file),
         (cfg.dhcp_enable, "dhcp_static_file", &cfg.dhcp_static_file),
@@ -257,6 +261,11 @@ fn distinct_state_files(cfg: &Config) -> Result<(), String> {
             cfg.dhcp6_enable,
             "the .duid file of dhcp6_lease_file",
             &duid,
+        ),
+        (
+            cfg.dhcp_enable,
+            "the .ended file of dhcp_lease_file",
+            &ended,
         ),
     ];
     let mut seen: Vec<(&str, std::path::PathBuf)> = Vec::with_capacity(files.len());
@@ -1355,6 +1364,12 @@ mod tests {
             "{error}"
         );
         cfg.dhcp6_lease_file = name("leases6");
+        cfg.dhcp_static_file = name("leases.ended");
+        let error = distinct_state_files(&cfg).unwrap_err();
+        assert!(
+            error.starts_with("dhcp_static_file and the .ended file"),
+            "{error}"
+        );
         cfg.dhcp_static_file = name("leases6.duid");
         let error = distinct_state_files(&cfg).unwrap_err();
         assert!(
