@@ -272,7 +272,7 @@ impl Collector {
         let mut recent = self.stats.recent.lock_recover();
         let disk = self.stats.disk.lock_recover().clone();
         if let Some(disk) = disk {
-            disk.clear()?;
+            disk.clear(recent.next_id())?;
         }
         recent.clear();
         Ok(recent.next_id())

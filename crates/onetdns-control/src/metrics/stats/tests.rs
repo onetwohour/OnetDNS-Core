@@ -6,7 +6,7 @@ use onetdns_core::{json, Transport};
 use onetdns_proto::{Name, RecordType};
 
 use crate::metrics::testing::{ask, stored, with_store};
-use crate::metrics::{channel, Action, Recorder, RecorderOpts};
+use crate::metrics::{channel, Action, AnonymizePrefixes, Recorder, RecorderOpts};
 
 #[test]
 /// The store and the recent log give the same page, newest first, and the cursor goes on
@@ -337,6 +337,84 @@ fn clearing_gives_the_id_the_deleted_queries_were_below() {
     ask(&recorder, "new.example", Action::Resolved, true);
     recorder.save_now().unwrap();
     assert_eq!(stats.recent(8)[0].id, last + 1);
+    drop((recorder, stats));
+}
+
+#[test]
+/// A run that starts with anonymization on masks what earlier runs saved unmasked: on disk, in the
+/// recent log filled from there, and in the top clients. So does a store it moves to.
+fn a_run_with_anonymization_masks_what_earlier_runs_saved() {
+    let dir = ScratchDir::new();
+    let at = |name: &str| {
+        let mut persist = with_store(&dir);
+        persist.querylog_store.as_mut().unwrap().dir = dir.join(name);
+        persist.stats_file = Some(dir.join("stats.json"));
+        persist
+    };
+    let found = |stats: &Stats| {
+        let (query, _) = LogQuery::from_params("client=192.0.2.1").unwrap();
+        let page = json::parse(&stats.search_json(&query, 8)).unwrap();
+        page.get("queries")
+            .and_then(json::Json::as_array)
+            .unwrap()
+            .len()
+    };
+    for name in ["first", "second"] {
+        let (recorder, stats) = channel(8, 8, 60, RecorderOpts::default(), at(name));
+        ask(&recorder, "unmasked.example", Action::Resolved, true);
+        recorder.save_now().unwrap();
+        assert_eq!(found(&stats), 1);
+        drop((recorder, stats));
+    }
+
+    let opts = RecorderOpts {
+        anonymize: Some(AnonymizePrefixes { v4: 16, v6: 48 }),
+        ..RecorderOpts::default()
+    };
+    let (recorder, stats) = channel(8, 8, 60, opts, at("first"));
+    recorder.save_now().unwrap();
+    assert_eq!(found(&stats), 0, "앞서 저장한 주소를 가리지 않았습니다");
+    assert_eq!(
+        stats.recent(8)[0].client,
+        "192.0.0.0".parse::<std::net::IpAddr>().unwrap(),
+        "저장소에서 채운 최근 기록의 주소를 가리지 않았습니다"
+    );
+    assert_eq!(
+        stats.top.lock_recover().lists(8).clients,
+        [("192.0.0.0/16".to_string(), 2)],
+        "통계 파일에서 읽은 클라이언트를 가리지 않았습니다"
+    );
+    stats.reconfigure_persist(at("second")).unwrap();
+    recorder.save_now().unwrap();
+    assert_eq!(
+        found(&stats),
+        0,
+        "옮겨 간 저장소의 주소를 가리지 않았습니다"
+    );
+    drop((recorder, stats));
+}
+
+#[test]
+/// IDs the recent log gave out stay given after a clear and a restart, though the disk never got
+/// their records.
+fn ids_go_on_after_a_clear_and_a_restart() {
+    let dir = ScratchDir::new();
+    let (recorder, stats) = channel(8, 8, 60, RecorderOpts::default(), with_store(&dir));
+    ask(&recorder, "old.example", Action::Resolved, true);
+    recorder.save_now().unwrap();
+    // As when the writer's queue dropped the newest.
+    stats.recent.lock_recover().advance_to(100);
+    assert_eq!(stats.clear_queries().unwrap(), 100);
+    drop((recorder, stats));
+
+    let (recorder, stats) = channel(8, 8, 60, RecorderOpts::default(), with_store(&dir));
+    ask(&recorder, "new.example", Action::Resolved, true);
+    recorder.save_now().unwrap();
+    assert_eq!(
+        stats.recent(1)[0].id,
+        100,
+        "지운 뒤 다시 시작하자 이미 준 번호를 다시 썼습니다"
+    );
     drop((recorder, stats));
 }
 

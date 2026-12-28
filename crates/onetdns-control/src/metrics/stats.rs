@@ -375,7 +375,8 @@ impl Stats {
     }
 
     /// Makes `disk`, whose store numbers on from `base`, the one records go to and searches read,
-    /// and writes it the records in memory it does not have.
+    /// and writes it the records in memory it does not have. When anonymization is on, the store
+    /// masks what it holds that is not masked yet.
     fn take_over(&self, disk: DiskLog, base: u64) {
         let mut recent = self.recent.lock_recover();
         if !continues(&recent, &disk.catalog(), base) {
@@ -384,6 +385,9 @@ impl Stats {
         }
         // Records in memory are already masked when anonymization is on.
         let masked = self.anonymize.load();
+        if let Some(prefixes) = masked {
+            disk.mask(prefixes);
+        }
         recent.release(base, |id, record| disk.push(id, record.bytes(), 1, masked));
         recent.advance_to(base);
         *self.disk.lock_recover() = Some(Arc::new(disk));

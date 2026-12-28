@@ -75,7 +75,7 @@ fn append_at(store: &mut Store, count: u64, now_us: u64) {
     let from = store.next_id();
     let records = batch(from, count, now_us);
     store
-        .append(from, &records, count as u32, now_us)
+        .append(from, &records, count as u32, None, now_us)
         .expect("쓰기가 실패했다");
 }
 
@@ -196,7 +196,9 @@ fn records_holding_values_only_a_later_version_knows_are_kept_and_masked_not_sho
         }
         at += len;
     }
-    store.append(0, &records, 4, T0).expect("쓰기가 실패했다");
+    store
+        .append(0, &records, 4, None, T0)
+        .expect("쓰기가 실패했다");
     assert_eq!(find(&store, &LogQuery::default()), [2, 0]);
     drop(store);
 
@@ -485,16 +487,32 @@ fn records_past_retention_are_deleted() {
 }
 
 #[test]
+/// Ids go on after a restart too, from the store's next or a later one the clear names.
 fn clearing_deletes_every_segment_and_ids_go_on() {
     let dir = Dir::new();
     let mut store = open(&dir, unlimited());
     append(&mut store, 100);
     append_at(&mut store, 100, T0 + 2 * DAY_US);
-    store.clear().unwrap();
+    store.clear(0, T0).unwrap();
     assert!(find(&store, &LogQuery::default()).is_empty());
-    assert!(dir.files(".qlog").is_empty() && dir.files(".qidx").is_empty());
+    assert_eq!(
+        dir.files(".qlog"),
+        [dir.0.join("00000000000000c8.qlog")],
+        "다음 번호를 남길 빈 세그먼트만 있어야 한다"
+    );
+    drop(store);
+
+    let mut store = open(&dir, unlimited());
+    assert_eq!(
+        store.next_id(),
+        200,
+        "지운 뒤 다시 열자 번호가 처음으로 돌아갔다"
+    );
     append(&mut store, 1);
     assert_eq!(find(&store, &LogQuery::default()), vec![200]);
+    store.clear(250, T0).unwrap();
+    drop(store);
+    assert_eq!(open(&dir, unlimited()).next_id(), 250);
 }
 
 #[test]
@@ -525,25 +543,37 @@ fn masking_rewrites_every_client_on_disk() {
     assert_eq!(find(&store, &net("10.0.0.0/32")), newest_first(0..600));
 }
 
+const WIDE: AnonymizePrefixes = AnonymizePrefixes { v4: 16, v6: 48 };
+const NARROW: AnonymizePrefixes = AnonymizePrefixes { v4: 24, v6: 56 };
+
+/// Appends records said to be masked to `masked`; they are not, so that a rewrite shows.
+fn append_masked(store: &mut Store, count: u64, masked: Option<AnonymizePrefixes>, now_us: u64) {
+    let from = store.next_id();
+    let records = batch(from, count, now_us);
+    store
+        .append(from, &records, count as u32, masked, now_us)
+        .expect("쓰기가 실패했다");
+}
+
+fn host(id: u64) -> LogQuery {
+    LogQuery {
+        client: Some(IpNet::host(client(id))),
+        ..Default::default()
+    }
+}
+
 #[test]
-/// The marker skips redundant rewrites and is removed by less-masked records.
+/// The marker skips redundant rewrites and follows what appended records are masked to.
 fn the_mask_marker_tracks_appended_records() {
     let dir = Dir::new();
-    let wide = AnonymizePrefixes { v4: 16, v6: 48 };
-    let narrow = AnonymizePrefixes { v4: 24, v6: 56 };
-    let host = LogQuery {
-        client: Some(IpNet::from_str("10.0.0.5/32").unwrap()),
-        ..Default::default()
-    };
+    let (wide, narrow, host) = (WIDE, NARROW, host(5));
     let mut store = open(&dir, unlimited());
-    store.update_mask_marker(Some(wide)).unwrap();
+    append_masked(&mut store, 10, Some(wide), T0);
     assert_eq!(
         store.masked,
         Some(wide),
         "빈 저장소에 첫 레코드의 마스킹 마커를 쓰지 않았다"
     );
-    // Unmasked records under the marker show that the rewrite is skipped.
-    append(&mut store, 10);
     store.mask_clients(narrow).unwrap();
     assert_eq!(
         find(&store, &host),
@@ -552,11 +582,14 @@ fn the_mask_marker_tracks_appended_records() {
     );
     assert_eq!(store.masked, Some(wide));
 
-    store.update_mask_marker(Some(narrow)).unwrap();
+    append_masked(&mut store, 1, Some(narrow), T0);
     assert_eq!(
-        store.masked, None,
-        "덜 마스킹된 레코드를 쓴 뒤에도 마커가 남았다"
+        store.masked,
+        Some(narrow),
+        "덜 마스킹된 레코드를 쓴 뒤에도 마커가 그대로다"
     );
+    append_masked(&mut store, 1, None, T0);
+    assert_eq!(store.masked, None);
     assert!(!dir.0.join(MASKED_FILE).exists());
     store.mask_clients(wide).unwrap();
     assert!(
@@ -569,21 +602,39 @@ fn the_mask_marker_tracks_appended_records() {
 }
 
 #[test]
-fn a_segment_that_cannot_be_read_is_kept_and_its_ids_are_not_reused() {
+/// One that cannot be read is left as it is until a clear. Ids go on after the newest, so the
+/// store does not open while that one cannot be read: where its ids end is not known.
+fn a_segment_that_cannot_be_read_is_kept_until_a_clear() {
     let dir = Dir::new();
-    fs::create_dir_all(&dir.0).unwrap();
-    let foreign = dir.0.join("0000000000000064.qlog");
-    fs::write(&foreign, [0x5Au8; 200]).unwrap();
+    let mut store = open(&dir, unlimited());
+    store
+        .append(100, &batch(100, 3, T0), 3, None, T0)
+        .expect("쓰기가 실패했다");
+    drop(store);
+    let older = dir.0.join("0000000000000000.qlog");
+    fs::write(&older, [0x5Au8; 200]).unwrap();
+    let newest = dir.0.join("00000000000000ff.qlog");
+    fs::write(&newest, [0x5Au8; 200]).unwrap();
+    assert!(
+        Store::open(&dir.0, unlimited()).is_err(),
+        "끝 번호를 모르는 최신 세그먼트를 두고 저장소를 열었다"
+    );
+    fs::remove_file(&newest).unwrap();
+
     let (mut store, problems) = Store::open(&dir.0, unlimited()).unwrap();
     assert_eq!(problems.len(), 1, "{problems:?}");
-    assert_eq!(store.next_id(), 101);
-    append(&mut store, 3);
-    assert_eq!(find(&store, &LogQuery::default()), newest_first(101..104));
+    assert_eq!(store.next_id(), 103);
     assert_eq!(
-        fs::read(&foreign).unwrap(),
+        fs::read(&older).unwrap(),
         [0x5Au8; 200],
         "읽지 못한 파일을 건드렸다"
     );
+    store.clear(0, T0).unwrap();
+    assert!(!older.exists(), "읽지 못한 세그먼트를 지우지 않았다");
+    drop(store);
+    let store = open(&dir, unlimited());
+    assert_eq!(store.next_id(), 103);
+    assert!(find(&store, &LogQuery::default()).is_empty());
 }
 
 #[test]
@@ -614,8 +665,15 @@ fn leftovers_of_interrupted_work_are_removed() {
         fs::write(path, b"x").unwrap();
     }
     fs::write(&empty, b"").unwrap();
+    // A header that never reached the disk reads as zeros; it holds no record either.
+    let zeroed = dir.0.join("0000000000000200.qlog");
+    fs::write(&zeroed, [0u8; FILE_HEADER as usize]).unwrap();
     let store = open(&dir, unlimited());
     assert!(!tmp.exists() && !orphan.exists() && !empty.exists());
+    assert!(
+        !zeroed.exists(),
+        "기록이 없는 최신 세그먼트 때문에 열지 못했다"
+    );
     assert!(unrelated.exists(), "모르는 파일을 지웠다");
     assert_eq!(find(&store, &LogQuery::default()), newest_first(0..10));
 }
@@ -626,7 +684,7 @@ fn a_segment_that_cannot_be_created_leaves_no_file_behind() {
     let mut store = open(&dir, unlimited());
     let (data, index) = segment_paths(&dir.0, 0, "");
     fs::write(&index, b"x").unwrap();
-    assert!(store.append(0, &batch(0, 1, T0), 1, T0).is_err());
+    assert!(store.append(0, &batch(0, 1, T0), 1, None, T0).is_err());
     assert!(!data.exists(), "만들다 만 데이터 파일이 남았다");
     assert_eq!(fs::read(&index).unwrap(), b"x", "있던 파일을 건드렸다");
     append(&mut store, 3);
@@ -639,10 +697,138 @@ fn ids_that_go_back_are_refused() {
     let mut store = open(&dir, unlimited());
     append(&mut store, 10);
     let records = batch(5, 1, T0);
-    assert!(store.append(5, &records, 1, T0).is_err());
+    assert!(store.append(5, &records, 1, None, T0).is_err());
     assert!(
-        store.append(10, &records, 2, T0).is_err(),
+        store.append(10, &records, 2, None, T0).is_err(),
         "개수가 틀린 묶음을 받았다"
     );
     assert_eq!(find(&store, &LogQuery::default()), newest_first(0..10));
+}
+
+/// Makes the files of the open segment refuse writes, the data file or the index.
+fn refuse_writes(store: &mut Store, data: bool) {
+    let files = store.current.as_mut().expect("열린 세그먼트가 없다");
+    if data {
+        files.data = File::open(&files.data_path).unwrap();
+    } else {
+        files.index = File::open(&files.index_path).unwrap();
+    }
+}
+
+#[test]
+/// A first write that fails leaves an empty segment, which neither stops ones expired after it from
+/// going nor stays at a restart. The records it did not take are told.
+fn an_empty_segment_does_not_keep_expired_ones() {
+    let dir = Dir::new();
+    let limits = Limits {
+        max_bytes: 1 << 30,
+        retention_us: DAY_US,
+    };
+    let mut store = open(&dir, limits);
+    let (data, index) = segment_paths(&dir.0, 0, "");
+    store.current = Some(SegmentFiles::create(data, index, 0, T0, None).unwrap());
+    refuse_writes(&mut store, true);
+    let unsaved = store
+        .append(0, &batch(0, 10, T0), 10, None, T0)
+        .unwrap_err();
+    assert_eq!(unsaved.records, 10, "쓰지 못한 레코드 수가 틀렸다");
+    append_at(&mut store, 100, T0 + DAY_US);
+    append_at(&mut store, 100, T0 + 3 * DAY_US);
+    store.tick(T0 + 3 * DAY_US).unwrap();
+    assert_eq!(
+        find(&store, &LogQuery::default()),
+        newest_first(110..210),
+        "빈 세그먼트 뒤의 기간이 지난 기록이 남았다"
+    );
+    assert_eq!(dir.files(".qlog").len(), 1);
+
+    // One an earlier run left goes at the restart.
+    let (data, index) = segment_paths(&dir.0, 5, "");
+    drop(SegmentFiles::create(data.clone(), index, 5, T0, None).unwrap());
+    drop(store);
+    let store = open(&dir, limits);
+    assert!(!data.exists(), "다시 열 때 빈 세그먼트를 남겼다");
+    assert_eq!(find(&store, &LogQuery::default()), newest_first(110..210));
+}
+
+#[test]
+/// A chunk in the data file whose index entry could not be written is read again from the data, so
+/// it is not told as lost.
+fn a_chunk_whose_index_failed_is_kept() {
+    let dir = Dir::new();
+    let mut store = open(&dir, unlimited());
+    append(&mut store, 10);
+    refuse_writes(&mut store, false);
+    let unsaved = store
+        .append(10, &batch(10, 3000, T0), 3000, None, T0)
+        .unwrap_err();
+    let kept = find(&store, &LogQuery::default()).len() as u64 - 10;
+    assert!(kept > 0, "데이터에 쓴 청크까지 잃었다고 했다");
+    assert_eq!(unsaved.records, 3000 - kept);
+    drop(store);
+    let store = open(&dir, unlimited());
+    assert_eq!(find(&store, &LogQuery::default()).len() as u64, 10 + kept);
+}
+
+#[test]
+/// A segment that could not be closed is synced by every sync, which fails until it is.
+fn a_segment_that_failed_to_close_is_synced_again() {
+    let dir = Dir::new();
+    let mut store = open(&dir, unlimited());
+    append(&mut store, 10);
+    refuse_writes(&mut store, false);
+    assert!(store.rotate().is_err());
+    let data = dir.files(".qlog").remove(0);
+    let aside = data.with_extension("aside");
+    fs::rename(&data, &aside).unwrap();
+    assert!(
+        store.sync().is_err(),
+        "닫지 못한 세그먼트를 동기화하지 않고 성공했다"
+    );
+    fs::rename(&aside, &data).unwrap();
+    store.sync().unwrap();
+    assert!(store.unsynced.is_empty());
+}
+
+#[test]
+/// A mask that failed goes on from where it stopped, and leaves what was logged after it.
+fn a_mask_that_failed_is_finished_later() {
+    let dir = Dir::new();
+    let mut store = open(&dir, unlimited());
+    append_at(&mut store, 10, T0);
+    append_at(&mut store, 10, T0 + 2 * DAY_US);
+    let blocker = |id: u64| segment_paths(&dir.0, id, ".tmp").0;
+    fs::create_dir(blocker(10)).unwrap();
+    assert!(store.mask_clients(WIDE).is_err());
+    assert!(
+        find(&store, &host(5)).is_empty(),
+        "되는 세그먼트까지 가리지 않았다"
+    );
+    assert_eq!(find(&store, &host(15)), vec![15]);
+    assert_eq!(store.masked, None);
+
+    // Unmasked again: what is logged now is not the mask's.
+    append_at(&mut store, 1, T0 + 2 * DAY_US);
+    store.rotate().unwrap();
+    fs::remove_dir(blocker(10)).unwrap();
+    // A rewrite of the segment already masked would fail now.
+    fs::create_dir(blocker(0)).unwrap();
+    store.finish_mask().unwrap();
+    assert!(
+        find(&store, &host(15)).is_empty(),
+        "실패한 세그먼트를 다시 가리지 않았다"
+    );
+    assert_eq!(
+        find(&store, &host(20)),
+        vec![20],
+        "마스킹 뒤에 쓴 기록을 가렸다"
+    );
+    let masked: Vec<_> = store.closed.iter().map(|segment| segment.masked).collect();
+    assert_eq!(
+        masked,
+        [Some(WIDE), Some(WIDE), None],
+        "세그먼트마다 가린 정도를 기억하지 않았다"
+    );
+    assert_eq!(store.masked, None);
+    fs::remove_dir(blocker(0)).unwrap();
 }

@@ -125,6 +125,8 @@ pub(crate) struct SegmentMeta {
     open: Option<BlockMeta>,
     data_len: u64,
     index_len: u64,
+    /// What every record in it is masked to at most; None when one may not be.
+    masked: Option<AnonymizePrefixes>,
 }
 
 impl SegmentMeta {
@@ -386,7 +388,11 @@ struct SegmentFiles {
     open: Option<OpenBlock>,
     unsynced: bool,
     chunk: Vec<u8>,
+    masked: Option<AnonymizePrefixes>,
 }
+
+/// What the records of a segment that has none are masked to: every mask covers it.
+const NO_RECORDS: Option<AnonymizePrefixes> = Some(AnonymizePrefixes { v4: 0, v6: 0 });
 
 fn segment_paths(dir: &Path, first_id: u64, suffix: &str) -> (PathBuf, PathBuf) {
     (
@@ -405,6 +411,39 @@ fn parse_segment_name(name: &str) -> Option<(u64, bool)> {
         .then(|| u64::from_str_radix(id, 16).ok())
         .flatten()?;
     Some((id, data))
+}
+
+/// The first ids of the data files in `dir`, in order, after removing what unfinished work left.
+fn segment_ids(dir: &Path) -> io::Result<Vec<u64>> {
+    let mut data_ids = Vec::new();
+    let mut index_ids = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if let Some(rewrite) = name.strip_suffix(".tmp") {
+            // Left by a rewrite that did not finish; the segment it was replacing is intact.
+            if parse_segment_name(rewrite).is_some() {
+                remove_if_present(&entry.path())?;
+            }
+            continue;
+        }
+        match parse_segment_name(name) {
+            Some((id, true)) => data_ids.push(id),
+            Some((id, false)) => index_ids.push(id),
+            None => {}
+        }
+    }
+    data_ids.sort_unstable();
+    for id in index_ids {
+        // The data file went first when the segment was deleted.
+        if data_ids.binary_search(&id).is_err() {
+            remove_if_present(&segment_paths(dir, id, "").1)?;
+        }
+    }
+    Ok(data_ids)
 }
 
 impl SegmentFiles {
@@ -444,12 +483,18 @@ impl SegmentFiles {
             open: None,
             unsynced: true,
             chunk: Vec::new(),
+            masked: NO_RECORDS,
         })
     }
 
-    /// Reopens a segment, keeping the index entries that check out and indexing the chunks after
-    /// them again. A torn tail is cut off.
-    fn recover(data_path: PathBuf, index_path: PathBuf, first_id: u64) -> io::Result<Self> {
+    /// Reopens a segment whose records are masked to `masked`, keeping the index entries that check
+    /// out and indexing the chunks after them again. A torn tail is cut off.
+    fn recover(
+        data_path: PathBuf,
+        index_path: PathBuf,
+        first_id: u64,
+        masked: Option<AnonymizePrefixes>,
+    ) -> io::Result<Self> {
         let mut data = OpenOptions::new().read(true).write(true).open(&data_path)?;
         let header = FileHeader::read(&mut data, DATA_MAGIC)?;
         if header.first_id != first_id {
@@ -498,6 +543,7 @@ impl SegmentFiles {
             open: None,
             unsynced: false,
             chunk: Vec::new(),
+            masked,
         };
         let mut reader = BufReader::with_capacity(CHUNK_TARGET, File::open(&files.data_path)?);
         reader.seek(SeekFrom::Start(tail_from))?;
@@ -649,6 +695,7 @@ impl SegmentFiles {
             }),
             data_len: self.data_len,
             index_len: self.index_len,
+            masked: self.masked,
         }
     }
 }
@@ -713,18 +760,32 @@ pub(crate) struct Store {
     dir: PathBuf,
     limits: Limits,
     closed: Vec<Arc<SegmentMeta>>,
+    /// First ids of the closed segments that may not be on disk yet; each sync tries them again.
+    unsynced: Vec<u64>,
+    /// First ids of the segments that could not be read at open. They stay until a clear.
+    unreadable: Vec<u64>,
     current: Option<SegmentFiles>,
     catalog: Arc<SnapshotCell<Catalog>>,
     next_id: u64,
     masked: Option<AnonymizePrefixes>,
+    /// A mask the closed segments below an id are still to be rewritten to.
+    mask_due: Option<(AnonymizePrefixes, u64)>,
     /// Last, so it is released after the files close.
     _lock: FileLock,
 }
 
+/// Records an append did not get into the files, and why.
+#[derive(Debug)]
+pub(crate) struct Unsaved {
+    pub(crate) records: u64,
+    pub(crate) error: io::Error,
+}
+
 impl Store {
     /// Opens the directory, creating it private when missing. A segment that cannot be read is
-    /// left as it is and reported. Fails while another store has the directory open, in this
-    /// process or another.
+    /// left as it is and reported; when that is the newest and holds records, where the ids end is
+    /// not known, so the store does not open. Fails while another store has the directory open, in
+    /// this process or another.
     pub(crate) fn open(dir: &Path, limits: Limits) -> io::Result<(Self, Vec<String>)> {
         crate::persist::create_dir_private(dir)?;
         let lock = FileLock::try_new(&dir.join(LOCK_FILE))?.ok_or_else(|| {
@@ -733,51 +794,26 @@ impl Store {
                 "another process is using the query log directory",
             )
         })?;
-        let mut data_ids = Vec::new();
-        let mut index_ids = Vec::new();
-        for entry in fs::read_dir(dir)? {
-            let entry = entry?;
-            let name = entry.file_name();
-            let Some(name) = name.to_str() else {
-                continue;
-            };
-            if let Some(rewrite) = name.strip_suffix(".tmp") {
-                // Left by a rewrite that did not finish; the segment it was replacing is intact.
-                if parse_segment_name(rewrite).is_some() {
-                    remove_if_present(&entry.path())?;
-                }
-                continue;
-            }
-            match parse_segment_name(name) {
-                Some((id, true)) => data_ids.push(id),
-                Some((id, false)) => index_ids.push(id),
-                None => {}
-            }
-        }
-        data_ids.sort_unstable();
-        for id in index_ids {
-            // The data file went first when the segment was deleted.
-            if data_ids.binary_search(&id).is_err() {
-                remove_if_present(&segment_paths(dir, id, "").1)?;
-            }
-        }
-
+        let data_ids = segment_ids(dir)?;
+        let masked = read_masked(&dir.join(MASKED_FILE));
         let mut problems = Vec::new();
         let mut closed = Vec::new();
+        let mut unreadable = Vec::new();
         let mut current = None;
-        // New segments must not take the name of one that could not be read.
-        let mut unreadable_end = 0;
         let count = data_ids.len();
         for (position, first_id) in data_ids.into_iter().enumerate() {
+            let newest = position + 1 == count;
             let (data, index) = segment_paths(dir, first_id, "");
-            if fs::metadata(&data)?.len() < FILE_HEADER {
-                // Created but never written to; it holds no record.
-                remove_if_present(&data)?;
-                remove_if_present(&index)?;
-                continue;
-            }
-            match SegmentFiles::recover(data.clone(), index, first_id) {
-                Ok(mut files) if position + 1 == count => {
+            // One with no more than a header holds no record. The newest stays if it can be read,
+            // as its name is where the ids go on.
+            let holds_none = fs::metadata(&data)?.len() <= FILE_HEADER;
+            let recovered = if holds_none && !newest {
+                Err(invalid("no records"))
+            } else {
+                SegmentFiles::recover(data.clone(), index.clone(), first_id, masked)
+            };
+            match recovered {
+                Ok(mut files) if newest => {
                     files.sync()?;
                     current = Some(files);
                 }
@@ -786,8 +822,16 @@ impl Store {
                     files.sync()?;
                     closed.push(Arc::new(files.meta()));
                 }
+                Err(_) if holds_none => {
+                    remove_if_present(&data)?;
+                    remove_if_present(&index)?;
+                }
+                Err(error) if newest => {
+                    let newest = format!("cannot read the newest segment {}", data.display());
+                    return Err(io::Error::new(error.kind(), format!("{newest}: {error}")));
+                }
                 Err(error) => {
-                    unreadable_end = first_id + 1;
+                    unreadable.push(first_id);
                     problems.push(format!("{}: {error}", data.display()));
                 }
             }
@@ -800,17 +844,18 @@ impl Store {
                     .last()
                     .map(|segment: &Arc<SegmentMeta>| segment.end_id())
             })
-            .unwrap_or(0)
-            .max(unreadable_end);
-        let masked = read_masked(&dir.join(MASKED_FILE));
+            .unwrap_or(0);
         let store = Self {
             dir: dir.to_path_buf(),
             limits,
             closed,
+            unsynced: Vec::new(),
+            unreadable,
             current,
             catalog: Catalog::cell(),
             next_id,
             masked,
+            mask_due: None,
             _lock: lock,
         };
         store.publish();
@@ -828,21 +873,6 @@ impl Store {
                 .current
                 .as_ref()
                 .is_some_and(|files| files.data_len > FILE_HEADER)
-    }
-
-    /// Updates the mask marker before appending records masked to `prefixes` (None: unmasked).
-    pub(crate) fn update_mask_marker(
-        &mut self,
-        prefixes: Option<AnonymizePrefixes>,
-    ) -> io::Result<()> {
-        if !self.holds_records() {
-            return self.set_masked(prefixes);
-        }
-        match (self.masked, prefixes) {
-            (Some(masked), Some(prefixes)) if covers(prefixes, masked) => Ok(()),
-            (None, _) => Ok(()),
-            (Some(_), _) => self.set_masked(None),
-        }
     }
 
     fn set_masked(&mut self, prefixes: Option<AnonymizePrefixes>) -> io::Result<()> {
@@ -868,22 +898,35 @@ impl Store {
         self.limits = limits;
     }
 
-    /// Appends `count` records, back to back in `records`, numbered from `first_id`.
+    /// Appends `count` records, back to back in `records`, numbered from `first_id`, with clients
+    /// masked to `masked` (None: unmasked). Stops at the first chunk that fails, telling how many
+    /// records are not in the files.
     pub(crate) fn append(
         &mut self,
         first_id: u64,
         records: &[u8],
         count: u32,
+        masked: Option<AnonymizePrefixes>,
         now_us: u64,
-    ) -> io::Result<()> {
+    ) -> Result<(), Unsaved> {
+        let unsaved = |records: usize, error| Unsaved {
+            records: records as u64,
+            error,
+        };
         if first_id < self.next_id {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "query log ids must grow",
-            ));
+            let error = io::Error::new(io::ErrorKind::InvalidInput, "query log ids must grow");
+            return Err(unsaved(count as usize, error));
         }
         let frames = parse_records(records, count)
-            .ok_or_else(|| invalid("not a list of query log records"))?;
+            .ok_or_else(|| unsaved(count as usize, invalid("not a list of query log records")))?;
+        // The marker first, so that it never claims more than the files hold.
+        let marker = if self.holds_records() {
+            weakest(self.masked, masked)
+        } else {
+            masked
+        };
+        self.set_masked(marker)
+            .map_err(|error| unsaved(count as usize, error))?;
         self.next_id = first_id + u64::from(count);
         let mut result = Ok(());
         let (mut start, mut byte_at) = (0, 0);
@@ -896,8 +939,11 @@ impl Store {
                 end += 1;
             }
             let chunk = &records[byte_at..byte_at + bytes];
-            result = self.write_chunk(first_id + start as u64, &frames[start..end], chunk, now_us);
-            if result.is_err() {
+            let first = first_id + start as u64;
+            let written = self.write_chunk(first, &frames[start..end], chunk, masked, now_us);
+            if let Err((error, kept)) = written {
+                let lost_from = if kept { end } else { start };
+                result = Err(unsaved(frames.len() - lost_from, error));
                 break;
             }
             start = end;
@@ -907,37 +953,44 @@ impl Store {
         result
     }
 
+    /// A failure says whether the chunk is in the data file all the same, as when only its index
+    /// entry could not be written: the next open indexes it from the data.
     fn write_chunk(
         &mut self,
         first_id: u64,
         records: &[Frame<'_>],
         bytes: &[u8],
+        masked: Option<AnonymizePrefixes>,
         now_us: u64,
-    ) -> io::Result<()> {
+    ) -> Result<(), (io::Error, bool)> {
         let segment_bytes = self.limits.segment_bytes();
         if self.current.as_ref().is_some_and(|files| {
             files.data_len >= segment_bytes
                 || now_us.saturating_sub(files.header.created_us) >= SEGMENT_SPAN_US
         }) {
-            self.rotate()?;
+            // The chunk goes to a new segment either way; a closed one that failed to sync is
+            // synced again, and reported, by each sync.
+            let _ = self.rotate();
         }
         if self.current.is_none() {
             let (data, index) = segment_paths(&self.dir, first_id, "");
-            self.current = Some(SegmentFiles::create(data, index, first_id, now_us, None)?);
+            let files = SegmentFiles::create(data, index, first_id, now_us, None);
+            self.current = Some(files.map_err(|error| (error, false))?);
         }
         let files = self
             .current
             .as_mut()
             .expect("the current segment was just opened");
-        let written = files.write_chunk(first_id, records, bytes);
-        if written.is_err() {
-            // Appending after a partly written chunk would hide everything after it from the next
-            // recovery, so the next chunk starts a new segment.
-            if let Some(files) = self.current.take() {
-                self.closed.push(Arc::new(files.meta()));
-            }
-        }
-        written
+        files.masked = weakest(files.masked, masked);
+        let before = files.data_len;
+        let Err(error) = files.write_chunk(first_id, records, bytes) else {
+            return Ok(());
+        };
+        let kept = files.data_len > before;
+        // Appending after a partly written chunk would hide everything after it from the next
+        // recovery, so the next chunk starts a new segment.
+        let _ = self.close_current();
+        Err((error, kept))
     }
 
     /// Closes the current segment unless it is empty.
@@ -949,8 +1002,19 @@ impl Store {
         {
             return Ok(());
         }
-        let mut files = self.current.take().expect("checked above");
+        self.close_current()
+    }
+
+    /// Seals and syncs the current segment and puts it with the closed ones. One that fails to be
+    /// is synced again by each sync, which fails until it is.
+    fn close_current(&mut self) -> io::Result<()> {
+        let Some(mut files) = self.current.take() else {
+            return Ok(());
+        };
         let result = files.seal().and_then(|()| files.sync());
+        if result.is_err() {
+            self.unsynced.push(files.header.first_id);
+        }
         self.closed.push(Arc::new(files.meta()));
         result
     }
@@ -980,8 +1044,15 @@ impl Store {
                 .as_ref()
                 .map_or(0, |files| files.data_len + files.index_len);
         let mut removed = 0;
-        for segment in &self.closed {
-            if total <= limits.max_bytes && !expired(segment) {
+        let newest = self
+            .closed
+            .len()
+            .saturating_sub(usize::from(self.current.is_none()));
+        for (position, segment) in self.closed.iter().enumerate() {
+            // An empty segment holds no record and goes, but the newest: a restart numbers on from
+            // its name.
+            let empty = segment.is_empty() && position < newest;
+            if total <= limits.max_bytes && !expired(segment) && !empty {
                 break;
             }
             if let Err(error) = remove_segment(segment) {
@@ -998,50 +1069,126 @@ impl Store {
         result
     }
 
+    /// Syncs what was written, the closed segments that failed to be synced included.
     pub(crate) fn sync(&mut self) -> io::Result<()> {
-        match self.current.as_mut() {
-            Some(files) => files.sync(),
-            None => Ok(()),
-        }
+        let mut failed = None;
+        let closed = &self.closed;
+        // One that is gone needs no sync.
+        self.unsynced.retain(|first_id| {
+            let Ok(at) = closed.binary_search_by_key(first_id, |segment| segment.first_id) else {
+                return false;
+            };
+            let Err(error) = sync_files(&closed[at]) else {
+                return false;
+            };
+            failed.get_or_insert(error);
+            true
+        });
+        let current = self.current.as_mut().map_or(Ok(()), SegmentFiles::sync);
+        failed.map_or(current, Err)
     }
 
-    /// Deletes every segment. Ids go on from where they were.
-    pub(crate) fn clear(&mut self) -> io::Result<()> {
-        if let Some(files) = self.current.take() {
-            self.closed.push(Arc::new(files.meta()));
+    /// Deletes every segment, those that could not be read too. Ids go on from `next_id` or the
+    /// store's own next, whichever is later: an empty segment named there is made first and stays,
+    /// so that a restart numbers on from there too.
+    pub(crate) fn clear(&mut self, next_id: u64, now_us: u64) -> io::Result<()> {
+        self.next_id = self.next_id.max(next_id);
+        let next_id = self.next_id;
+        let marked = self
+            .current
+            .as_ref()
+            .is_some_and(|files| files.data_len <= FILE_HEADER && files.header.first_id == next_id);
+        if !marked {
+            let (data, index) = segment_paths(&self.dir, next_id, "");
+            let mut empty = SegmentFiles::create(data, index, next_id, now_us, None)?;
+            // Until it is on disk, the segments it stands in for stay.
+            if let Err(error) = empty.sync() {
+                let leftover = empty.meta();
+                drop(empty);
+                // Left behind, it would keep a segment of the same name from being made.
+                let _ = remove_segment(&leftover);
+                return Err(error);
+            }
+            if let Some(files) = self.current.replace(empty) {
+                self.closed.push(Arc::new(files.meta()));
+            }
         }
-        let mut result = Ok(());
+        let mut failed = None;
+        let dir = &self.dir;
+        self.unreadable.retain(|first_id| {
+            let (data, index) = segment_paths(dir, *first_id, "");
+            let Err(error) = remove_if_present(&data).and_then(|()| remove_if_present(&index))
+            else {
+                return false;
+            };
+            failed.get_or_insert(error);
+            true
+        });
         let segments = std::mem::take(&mut self.closed);
         for (position, segment) in segments.iter().enumerate() {
             if let Err(error) = remove_segment(segment) {
                 self.closed.extend(segments[position..].iter().cloned());
-                result = Err(error);
+                failed.get_or_insert(error);
                 break;
             }
         }
         self.publish();
-        result
+        failed.map_or(Ok(()), Err)
     }
 
     /// Rewrites every segment with clients masked, unless the marker already covers `prefixes`.
+    /// The segments that fail are tried again by [`Store::finish_mask`].
     pub(crate) fn mask_clients(&mut self, prefixes: AnonymizePrefixes) -> io::Result<()> {
         if !self.holds_records() {
+            self.mask_due = None;
             return self.set_masked(Some(prefixes));
         }
         if self.masked.is_some_and(|masked| covers(masked, prefixes)) {
+            self.mask_due = None;
             return Ok(());
         }
-        let mut result = self.rotate();
+        // Records logged from here on are masked as they come; those before are all in closed
+        // segments below the next id.
+        let rotated = self.rotate();
+        self.mask_due = Some((prefixes, self.next_id));
+        rotated.and(self.finish_mask())
+    }
+
+    /// Rewrites the closed segments a mask is still due for, leaving those it already covers.
+    pub(crate) fn finish_mask(&mut self) -> io::Result<()> {
+        let Some((prefixes, below)) = self.mask_due else {
+            return Ok(());
+        };
+        let mut failed = None;
         for position in 0..self.closed.len() {
-            match rewrite_masked(&self.dir, &self.closed[position], prefixes) {
+            let segment = &self.closed[position];
+            if segment.first_id >= below {
+                break;
+            }
+            if segment
+                .masked
+                .is_some_and(|masked| covers(masked, prefixes))
+            {
+                continue;
+            }
+            match rewrite_masked(&self.dir, segment, prefixes) {
                 Ok(rewritten) => {
                     self.closed[position] = Arc::new(rewritten);
                     self.publish();
                 }
-                Err(error) => result = result.and(Err(error)),
+                Err(error) => {
+                    failed.get_or_insert(error);
+                }
             }
         }
-        result.and_then(|()| self.set_masked(Some(prefixes)))
+        if let Some(error) = failed {
+            return Err(error);
+        }
+        self.mask_due = None;
+        let segments = self.closed.iter().map(|segment| segment.masked);
+        let current = self.current.as_ref().map(|files| files.masked);
+        let marker = segments.chain(current).fold(Some(prefixes), weakest);
+        self.set_masked(marker)
     }
 
     /// Puts the segments in the catalog that searches read.
@@ -1057,6 +1204,18 @@ impl Store {
 /// True if masking to `masked` keeps no more bits than `prefixes`.
 fn covers(masked: AnonymizePrefixes, prefixes: AnonymizePrefixes) -> bool {
     masked.v4 <= prefixes.v4 && masked.v6 <= prefixes.v6
+}
+
+/// What records masked to `a` and records masked to `b` are masked to together.
+fn weakest(
+    a: Option<AnonymizePrefixes>,
+    b: Option<AnonymizePrefixes>,
+) -> Option<AnonymizePrefixes> {
+    let (a, b) = (a?, b?);
+    Some(AnonymizePrefixes {
+        v4: a.v4.max(b.v4),
+        v6: a.v6.max(b.v6),
+    })
 }
 
 fn read_masked(path: &Path) -> Option<AnonymizePrefixes> {
@@ -1082,6 +1241,14 @@ fn remove_if_present(path: &Path) -> io::Result<()> {
         Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
         _ => Ok(()),
     }
+}
+
+/// Syncs a closed segment's files through new handles; a sync covers what any handle wrote.
+fn sync_files(segment: &SegmentMeta) -> io::Result<()> {
+    for path in [&segment.data, &segment.index] {
+        OpenOptions::new().write(true).open(path)?.sync_data()?;
+    }
+    Ok(())
 }
 
 /// The data file goes first, so a segment is never left with data and no way to find it.
@@ -1126,6 +1293,7 @@ fn rewrite_masked(
     }
     files.seal()?;
     files.sync()?;
+    files.masked = Some(prefixes);
     let mut rewritten = files.meta();
     // Windows does not replace a file this process still holds open.
     drop((files, source));
