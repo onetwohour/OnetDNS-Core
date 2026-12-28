@@ -1,13 +1,12 @@
 //! Per-worker shards: the counters and record buffers a worker fills under its own lock and the
 //! collector empties.
 
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
-use onetdns_core::{MutexExt, Transport};
+use onetdns_core::MutexExt;
 
-use super::totals::Totals;
-use super::Action;
+use super::totals::{Tally, Totals};
 
 /// Threads take shards in turn, so no lock or counter is shared by every core.
 const SHARDS: usize = 16;
@@ -24,12 +23,6 @@ const _: () = assert!((SHARDS + 1) * (SHARD_LOG_CAP + SHARD_STAT_CAP) * 2 <= 32 
 #[derive(Default)]
 pub(super) struct Shard {
     state: Mutex<ShardState>,
-    /// For calls that carry no record.
-    latency_sum_us: AtomicU64,
-    latency_count: AtomicU64,
-    /// Lookups are hits plus misses, so between any two reads hits never grow more than lookups.
-    cache_hits: AtomicU64,
-    cache_misses: AtomicU64,
 }
 
 #[derive(Default)]
@@ -46,16 +39,9 @@ struct ShardState {
 impl ShardState {
     /// Counts the query and adds its record. Ok says whether the shard was empty before; Err,
     /// when the record did not fit, gives how many of its kind this shard has dropped.
-    fn push(
-        &mut self,
-        record: &[u8],
-        transport: Transport,
-        action: Action,
-        log: bool,
-        stat: bool,
-    ) -> Result<bool, u64> {
+    fn push(&mut self, record: &[u8], tally: &Tally, log: bool, stat: bool) -> Result<bool, u64> {
         if stat {
-            self.counted.record(transport, action);
+            self.counted.count(tally);
         }
         let was_empty = self.log.is_empty() && self.stat.is_empty();
         let (buffer, cap, dropped) = if log {
@@ -88,29 +74,11 @@ impl Shard {
     pub(super) fn push(
         &self,
         record: &[u8],
-        transport: Transport,
-        action: Action,
+        tally: &Tally,
         log: bool,
         stat: bool,
     ) -> Result<bool, u64> {
-        self.state
-            .lock_recover()
-            .push(record, transport, action, log, stat)
-    }
-
-    pub(super) fn add_latency(&self, micros: u64) {
-        self.latency_sum_us.fetch_add(micros, Ordering::Relaxed);
-        self.latency_count.fetch_add(1, Ordering::Relaxed);
-    }
-
-    pub(super) fn count_cache(&self, lookups: u64, hits: u64) {
-        if hits > 0 {
-            self.cache_hits.fetch_add(hits, Ordering::Relaxed);
-        }
-        if lookups > hits {
-            self.cache_misses
-                .fetch_add(lookups - hits, Ordering::Relaxed);
-        }
+        self.state.lock_recover().push(record, tally, log, stat)
     }
 
     /// Swaps the record buffers with `spare`, so neither side allocates again, and returns how many
@@ -123,7 +91,7 @@ impl Shard {
     ) -> Option<usize> {
         let mut state = self.state.lock_recover();
         if let Some(cut) = cut {
-            cut.add(self.totals_in(&state));
+            cut.add(state.counted);
         }
         if state.log.is_empty() && state.stat.is_empty() {
             return None;
@@ -134,18 +102,7 @@ impl Shard {
     }
 
     fn totals(&self) -> Totals {
-        self.totals_in(&self.state.lock_recover())
-    }
-
-    fn totals_in(&self, state: &ShardState) -> Totals {
-        let cache_hits = self.cache_hits.load(Ordering::Relaxed);
-        Totals {
-            latency_sum_us: self.latency_sum_us.load(Ordering::Relaxed),
-            latency_count: self.latency_count.load(Ordering::Relaxed),
-            cache_hits,
-            cache_lookups: cache_hits + self.cache_misses.load(Ordering::Relaxed),
-            ..state.counted
-        }
+        self.state.lock_recover().counted
     }
 
     #[cfg(test)]
@@ -206,8 +163,10 @@ mod tests {
     use super::*;
     use std::net::IpAddr;
 
+    use onetdns_core::Transport;
     use onetdns_proto::{Name, RecordType};
 
+    use crate::metrics::Action;
     use crate::querylog::record::{self, Entry, EventDiag};
 
     #[test]
@@ -216,10 +175,14 @@ mod tests {
     fn hits_never_grow_more_than_lookups_between_reads() {
         const HITS: usize = 200_000;
         let shard = Shard::default();
+        let hit = Tally {
+            cache: (1, 1),
+            ..Tally::bare(Transport::Do53Udp, Action::Resolved)
+        };
         std::thread::scope(|scope| {
             scope.spawn(|| {
                 for _ in 0..HITS {
-                    shard.count_cache(1, 1);
+                    shard.push(&[], &hit, false, true).unwrap();
                 }
             });
             let mut last = shard.totals();
@@ -268,21 +231,16 @@ mod tests {
     /// A full shard drops the record; the totals still count it.
     fn a_full_shard_drops_records_but_not_totals() {
         let record = vec![0u8; 1000];
+        let resolved = Tally::bare(Transport::Do53Udp, Action::Resolved);
         let mut state = ShardState::default();
         assert_eq!(
-            state.push(&record, Transport::Do53Udp, Action::Resolved, true, true),
+            state.push(&record, &resolved, true, true),
             Ok(true),
             "빈 샤드에 들어간 첫 레코드는 수집기를 깨워야 한다"
         );
-        assert_eq!(
-            state.push(&record, Transport::Do53Udp, Action::Resolved, false, true),
-            Ok(false)
-        );
+        assert_eq!(state.push(&record, &resolved, false, true), Ok(false));
         let mut accepted = 2;
-        while state
-            .push(&record, Transport::Do53Udp, Action::Resolved, true, true)
-            .is_ok()
-        {
+        while state.push(&record, &resolved, true, true).is_ok() {
             accepted += 1;
         }
         assert_eq!(accepted - 1, SHARD_LOG_CAP / record.len());
@@ -294,7 +252,7 @@ mod tests {
             "버린 레코드도 세야 한다"
         );
         assert_eq!(
-            state.push(&record, Transport::Do53Udp, Action::Resolved, true, false),
+            state.push(&record, &resolved, true, false),
             Err(2),
             "샤드가 버린 수를 세지 않는다"
         );

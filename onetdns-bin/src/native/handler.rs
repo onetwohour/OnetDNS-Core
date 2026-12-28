@@ -316,14 +316,13 @@ impl Handler for NativeServer {
             }
 
             if let Some(recorder) = self.events() {
-                let timer = onetdns_control::RequestTimer::start_at(now);
+                let _timer = onetdns_control::RequestTimer::start_at(now);
                 recorder.record_cache(true);
                 onetdns_forward::note_cache_hit();
                 let qname = &request.questions[0].name;
                 let mut pending = PendingResponse::open(Some(recorder));
                 self.rec_final_answer(&client, &request, qname, qtype, &resp);
                 pending.sent(&out.buf);
-                self.rec_latency(&client, Some(qname), timer.elapsed_us());
             }
             let qname = &request.questions[0].name;
             Self::count_fast_answer(&client, qname, qtype, &resp.answers);
@@ -364,10 +363,6 @@ impl Handler for NativeServer {
             // The completion counts the CNAME chain.
             Self::count_fast_answer(&client, &request.questions[0].name, qtype, &[]);
             st.next = st.next.wrapping_add(1);
-            if let Some(recorder) = self.events() {
-                let (_, stat) = client.log_stat();
-                recorder.record_cache_for(false, stat, &request.questions[0].name);
-            }
             st.clients.insert(
                 token,
                 LaneClient {
@@ -533,7 +528,7 @@ impl NativeServer {
         let (client, acl) = self.access(ctx, request)?;
         let filter = self.filter.load();
         let client = filter.client(client);
-        let timer = onetdns_control::RequestTimer::start();
+        let _timer = onetdns_control::RequestTimer::start();
         let ordinary_query = request.header.opcode == 0
             && request
                 .questions
@@ -577,13 +572,6 @@ impl NativeServer {
                 )
                 .expect("A minimal SERVFAIL can always be encoded before TSIG signing");
             }
-        }
-        if self.events().is_some() {
-            self.rec_latency(
-                &client,
-                request.questions.first().map(|q| &q.name),
-                timer.elapsed_us(),
-            );
         }
         Some((resp, completed))
     }
@@ -764,7 +752,7 @@ impl NativeServer {
             Self::count_fast_answer(&client, name, qtype, &[]);
         }
         if let Some(recorder) = self.events() {
-            let timer = onetdns_control::RequestTimer::start_at(now);
+            let _timer = onetdns_control::RequestTimer::start_at(now);
             recorder.record_cache(true);
             self.rec_rc_diag_with(
                 recorder,
@@ -784,8 +772,6 @@ impl NativeServer {
                     ..Default::default()
                 },
             );
-            let (_, stat) = client.log_stat();
-            recorder.record_latency_for(timer.elapsed_us(), stat, QueryName::Wire(scanned.qname));
         }
         Wire::Respond
     }
@@ -843,7 +829,7 @@ impl NativeServer {
         }
         Self::count_fast_answer(&client, &qname, qtype, &[]);
         if let Some(recorder) = self.events() {
-            let timer = onetdns_control::RequestTimer::start_at(now);
+            let _timer = onetdns_control::RequestTimer::start_at(now);
             let rule = FilterRuleLabel::new(explained.stage, explained.matched, explained.source);
             let mut pending = PendingResponse::open(Some(recorder));
             self.rec_rc_diag(
@@ -855,7 +841,6 @@ impl NativeServer {
                 rule.as_match(),
             );
             pending.sent(&out.buf);
-            self.rec_latency(&client, Some(&qname), timer.elapsed_us());
         }
         ControlFlow::Break(Wire::Respond)
     }

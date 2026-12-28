@@ -338,12 +338,19 @@ fn a_cache_hit_is_counted_and_answers_the_request_that_hit_it() {
     );
     let layer = CacheLayer::new(Arc::new(LongTtlAnswer), 128, 1, 0, 120, 0, 60)
         .with_recorder(Some(recorder.clone()));
-    // Lookups count as the request they belong to ends, as the handler ends it.
+    // Lookups count with the record of the request they belong to, as the handler records it.
     let ask = |request: &Message| {
-        let timer = onetdns_control::RequestTimer::start();
+        let _timer = onetdns_control::RequestTimer::start();
         let answer = layer.resolve(request);
-        let name = &request.questions[0].name;
-        recorder.record_latency_for(timer.elapsed_us(), true, name);
+        recorder.record(
+            onetdns_core::Transport::Do53Udp,
+            onetdns_control::Action::Resolved,
+            Ipv4Addr::LOCALHOST.into(),
+            &request.questions[0].name,
+            Some(RecordType::A),
+            false,
+            true,
+        );
         answer
     };
     let mut first = Message::query(1, Name::from_str("shape.example").unwrap(), RecordType::A);

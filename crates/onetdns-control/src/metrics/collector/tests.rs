@@ -7,6 +7,7 @@ use onetdns_core::{unix_now, unix_now_us, Transport};
 use onetdns_proto::{Name, RecordType};
 
 use crate::metrics::testing::{ask, log, logged_names, replayed, stored, with_store};
+use crate::metrics::totals::Tally;
 use crate::metrics::{
     channel, Action, GraphRange, PersistOpts, QueryEvent, QueryName, Recorder, RecorderOpts,
 };
@@ -345,14 +346,9 @@ fn bench_record_path() {
                             diag: if querylog { &full } else { &bare },
                         },
                     );
+                    let resolved = Tally::bare(Transport::Do53Udp, Action::Resolved);
                     shard
-                        .push(
-                            &encoded,
-                            Transport::Do53Udp,
-                            Action::Resolved,
-                            querylog,
-                            true,
-                        )
+                        .push(&encoded, &resolved, querylog, true)
                         .expect("한 라운드가 샤드에 다 들어가야 한다");
                 }
                 let started = Instant::now();

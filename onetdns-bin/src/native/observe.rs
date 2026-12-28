@@ -256,18 +256,6 @@ impl NativeServer {
         );
     }
 
-    pub(crate) fn rec_latency(
-        &self,
-        client: &FilterClient,
-        qname: Option<&ApName>,
-        elapsed_us: u64,
-    ) {
-        if let Some(r) = self.events() {
-            let (_, stat) = client.log_stat();
-            r.record_latency_for(elapsed_us, stat, qname);
-        }
-    }
-
     pub(crate) fn rec(
         &self,
         client: &FilterClient,

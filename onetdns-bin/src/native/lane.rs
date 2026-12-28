@@ -469,7 +469,8 @@ thread_local! {
 
 impl NativeServer {
     #[cfg(unix)]
-    /// `failure` decides the extended DNS error sent to the client.
+    /// `failure` decides the extended DNS error sent to the client. Runs in the completion's
+    /// request timer.
     fn lane_fail(
         &self,
         cl: LaneClient,
@@ -484,7 +485,6 @@ impl NativeServer {
             "The DNS query was handled but no response was produced. backend={}, query class={class}",
             self.resolver_mode(&client)
         );
-        let timer = onetdns_control::RequestTimer::start_at(cl.submitted);
         let mut pending = onetdns_control::PendingResponse::open(self.events());
         self.rec_failure(
             &client,
@@ -494,7 +494,6 @@ impl NativeServer {
             "resolver",
             &detail,
         );
-        self.rec_latency(&client, qname, timer.elapsed_us());
         let mut resp = error_resp(&cl.request, ResponseCode::ServFail);
         if let Some(code) = ede {
             let edns = with_ede(None, &cl.request, f.edns_buffer, code, ede_text(code));
@@ -534,7 +533,11 @@ impl NativeServer {
             let f = &cl.features;
             let filter = &cl.filter;
 
-            let timer = onetdns_control::RequestTimer::start_at(cl.submitted);
+            let _timer = onetdns_control::RequestTimer::start_at(cl.submitted);
+            // The lane took the query on a cache miss, which counts with the query's record.
+            if let Some(recorder) = self.events() {
+                recorder.record_cache(false);
+            }
             let mut resp = match settled {
                 Settled::Answer(resp) => resp,
                 Settled::Fail(failure) => {
@@ -604,7 +607,6 @@ impl NativeServer {
                 }
                 None => self.rec_final_answer(&client, req, &q.name, q.qtype, &resp),
             }
-            self.rec_latency(&client, Some(&q.name), timer.elapsed_us());
             w.clear();
             pending.sent(onetdns_runtime::encode_limited(req, &resp, &mut w));
             if w.buf.is_empty() {

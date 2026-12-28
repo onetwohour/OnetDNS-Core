@@ -99,7 +99,7 @@ fn nothing_is_collected_when_nobody_can_read_it() {
     let (recorder, stats) = channel(8, 8, 60, RecorderOpts::default(), PersistOpts::default());
     let name = Name::from_str("unread.example").unwrap();
     let hit = || {
-        let timer = RequestTimer::start();
+        let _timer = RequestTimer::start();
         recorder.record_cache(true);
         recorder.record(
             Transport::Do53Udp,
@@ -110,8 +110,6 @@ fn nothing_is_collected_when_nobody_can_read_it() {
             true,
             true,
         );
-        recorder.record_latency_for(timer.elapsed_us(), true, Some(&name));
-        recorder.record_cache_for(false, true, Some(&name));
         let deadline = Instant::now() + Duration::from_millis(500);
         while stats.recent(8).is_empty() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
@@ -136,7 +134,7 @@ fn nothing_is_collected_when_nobody_can_read_it() {
     hit();
     assert_eq!(
         counted(),
-        (1, 1, 2),
+        (1, 1, 1),
         "볼 곳이 있는데 누적 통계를 세지 않았습니다"
     );
     assert_eq!(
@@ -330,8 +328,9 @@ fn ignored_active_flag_gates_stat_counting() {
 }
 
 #[test]
-/// Cache lookups count with the request they belong to, so the hit rate covers the queries the
-/// totals count. Those of a nested request count with the outer one, and none count outside one.
+/// Cache lookups count with the record of the request they belong to, so the hit rate covers the
+/// queries the totals count. Those a nested request leaves without a record count with the outer
+/// one, and none count outside a request or for one that made no record.
 fn cache_lookups_count_with_their_request() {
     let (rec, _stats) = channel(16, 100, 0, RecorderOpts::default(), PersistOpts::default());
     rec.reconfigure(true, None, vec!["ignored.test".to_string()], 100, 0, 0);
@@ -341,13 +340,24 @@ fn cache_lookups_count_with_their_request() {
     };
     let ignored = Name::from_str("ignored.test").unwrap();
     let other = Name::from_str("other.test").unwrap();
+    let ask = |stat: bool, name: &Name| {
+        rec.record(
+            Transport::Do53Udp,
+            Action::Resolved,
+            "127.0.0.1".parse().unwrap(),
+            name,
+            Some(RecordType::A),
+            false,
+            stat,
+        );
+    };
     let request = |hit: bool, stat: bool, name: &Name| {
-        let timer = RequestTimer::start();
+        let _timer = RequestTimer::start();
         {
             let _inner = RequestTimer::start();
             rec.record_cache(hit);
         }
-        rec.record_latency_for(timer.elapsed_us(), stat, name);
+        ask(stat, name);
     };
 
     request(true, false, &other);
@@ -360,22 +370,116 @@ fn cache_lookups_count_with_their_request() {
     rec.record_cache(true);
     request(false, true, &other);
     assert_eq!(counted(), (3, 1), "요청 밖의 캐시 조회를 셌습니다");
-    rec.record_cache_for(true, false, &other);
-    rec.record_cache_for(true, true, &ignored);
-    rec.record_cache_for(true, true, &other);
-    assert_eq!(counted(), (4, 2));
+    {
+        let _unrecorded = RequestTimer::start();
+        rec.record_cache(true);
+    }
+    request(false, true, &other);
+    assert_eq!(
+        counted(),
+        (4, 1),
+        "기록하지 않은 요청의 캐시 조회를 셌습니다"
+    );
+    {
+        let _outer = RequestTimer::start();
+        request(true, true, &ignored);
+        ask(true, &other);
+    }
+    assert_eq!(
+        counted(),
+        (4, 1),
+        "통계에서 뺀 안쪽 질의의 캐시 조회가 바깥 질의로 넘어갔습니다"
+    );
 }
 
 #[test]
 fn request_timer_measures_and_restores() {
-    assert_eq!(current_request_latency_us(), 0, "타이머 없으면 0");
+    assert_eq!(request_latency_us(), None, "타이머 없으면 재지 않음");
     {
-        let timer = RequestTimer::start();
+        let _timer = RequestTimer::start();
         std::thread::sleep(Duration::from_millis(2));
-        assert!(timer.elapsed_us() >= 1_000, "경과시간 측정");
-        assert!(current_request_latency_us() >= 1_000, "기록 경로가 읽는 값");
+        assert!(
+            request_latency_us().is_some_and(|us| us >= 1_000),
+            "경과시간 측정"
+        );
     }
-    assert_eq!(current_request_latency_us(), 0, "드롭 후 이전 값으로 복원");
+    assert_eq!(request_latency_us(), None, "드롭 후 이전 값으로 복원");
+}
+
+#[test]
+/// A query, its latency and its cache lookups enter the totals in one shard update, so a graph
+/// sample taken at any moment holds all of them or none.
+fn a_sample_never_splits_a_query_from_its_latency() {
+    const QUERIES: u64 = 20_000;
+    let (rec, _stats) = channel(16, 100, 0, RecorderOpts::default(), PersistOpts::default());
+    let name = Name::from_str("split.test").unwrap();
+    let parts = || {
+        let totals = rec.metrics().snapshot();
+        (
+            totals.total,
+            totals.latency_count,
+            totals.cache_lookups,
+            totals.cache_hits,
+        )
+    };
+    std::thread::scope(|scope| {
+        let writer = scope.spawn(|| {
+            for _ in 0..QUERIES {
+                let _timer = RequestTimer::start();
+                rec.record_cache(true);
+                rec.record(
+                    Transport::Do53Udp,
+                    Action::Resolved,
+                    "127.0.0.1".parse().unwrap(),
+                    Some(&name),
+                    Some(RecordType::A),
+                    false,
+                    true,
+                );
+            }
+        });
+        while !writer.is_finished() {
+            let (total, timed, lookups, hits) = parts();
+            assert_eq!(
+                (timed, lookups, hits),
+                (total, total, total),
+                "질의와 처리 시간, 캐시 조회가 따로 들어갔습니다"
+            );
+        }
+    });
+    assert_eq!(parts(), (QUERIES, QUERIES, QUERIES, QUERIES));
+}
+
+#[test]
+/// The totals add the latency the query log shows for the same query.
+fn the_totals_add_the_latency_the_log_shows() {
+    let (rec, stats) = channel(16, 100, 0, RecorderOpts::default(), PersistOpts::default());
+    let name = Name::from_str("timed.test").unwrap();
+    {
+        let _timer = RequestTimer::start();
+        std::thread::sleep(Duration::from_millis(2));
+        rec.record(
+            Transport::Do53Udp,
+            Action::Resolved,
+            "127.0.0.1".parse().unwrap(),
+            Some(&name),
+            Some(RecordType::A),
+            true,
+            true,
+        );
+    }
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while stats.recent(1).is_empty() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let logged = stats.recent(1)[0].latency_us;
+    let totals = rec.metrics().snapshot();
+    assert!(logged >= 1_000, "처리 시간을 재지 않았습니다: {logged}");
+    assert_eq!(
+        (totals.latency_sum_us, totals.latency_count),
+        (logged, 1),
+        "누계의 처리 시간이 기록과 다릅니다"
+    );
 }
 
 #[test]

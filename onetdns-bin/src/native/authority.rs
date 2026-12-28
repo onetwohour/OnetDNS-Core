@@ -172,7 +172,7 @@ impl NativeServer {
         let Some(recorder) = self.events() else {
             return;
         };
-        let timer = onetdns_control::RequestTimer::start_at(now);
+        let _timer = onetdns_control::RequestTimer::start_at(now);
         if out.buf.len() < 4 {
             return;
         }
@@ -199,8 +199,6 @@ impl NativeServer {
                 ..Default::default()
             },
         );
-        let (_, stat) = client.log_stat();
-        recorder.record_latency_for(timer.elapsed_us(), stat, qname);
     }
 }
 

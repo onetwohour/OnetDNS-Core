@@ -43,6 +43,31 @@ pub struct Totals {
     pub persist_failures: u64,
 }
 
+/// What one query adds to the totals. A shard adds it in one go, so no graph bin holds a query
+/// without its latency.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Tally {
+    pub(super) transport: Transport,
+    pub(super) action: Action,
+    /// From the start of the request to the record; none outside a timed request.
+    pub(super) latency_us: Option<u64>,
+    /// The request's cache lookups and hits.
+    pub(super) cache: (u64, u64),
+}
+
+#[cfg(test)]
+impl Tally {
+    /// An untimed query that asked no cache.
+    pub(super) fn bare(transport: Transport, action: Action) -> Self {
+        Self {
+            transport,
+            action,
+            latency_us: None,
+            cache: (0, 0),
+        }
+    }
+}
+
 impl Totals {
     /// Every counter, so that nothing done to all of them leaves one out.
     pub(crate) fn counters(&mut self) -> impl Iterator<Item = &mut u64> {
@@ -103,9 +128,9 @@ impl Totals {
         self
     }
 
-    /// Counts one query.
-    pub(super) fn record(&mut self, transport: Transport, action: Action) {
-        let by_action = match action {
+    /// Counts one query, with its latency and cache lookups.
+    pub(super) fn count(&mut self, tally: &Tally) {
+        let by_action = match tally.action {
             Action::Resolved => &mut self.resolved,
             Action::Blocked => &mut self.blocked,
             Action::Rewritten => &mut self.rewritten,
@@ -114,10 +139,17 @@ impl Totals {
             Action::Throttled => &mut self.throttled,
             Action::ServFail => &mut self.servfail,
         };
-        let by_transport = &mut self.by_transport[transport.index()];
+        let by_transport = &mut self.by_transport[tally.transport.index()];
         for counter in [&mut self.total, by_action, by_transport] {
             *counter = counter.saturating_add(1);
         }
+        if let Some(micros) = tally.latency_us {
+            self.latency_sum_us = self.latency_sum_us.saturating_add(micros);
+            self.latency_count = self.latency_count.saturating_add(1);
+        }
+        let (lookups, hits) = tally.cache;
+        self.cache_lookups = self.cache_lookups.saturating_add(lookups);
+        self.cache_hits = self.cache_hits.saturating_add(hits);
     }
 
     /// `None` before any query was timed.
@@ -237,7 +269,8 @@ mod tests {
         let metrics = Metrics::default();
         let ask = || {
             let shard = metrics.shard();
-            let counted = shard.push(&[], Transport::Do53Udp, Action::Resolved, false, true);
+            let resolved = Tally::bare(Transport::Do53Udp, Action::Resolved);
+            let counted = shard.push(&[], &resolved, false, true);
             assert!(counted.is_ok());
         };
         let before = metrics.sample_now();

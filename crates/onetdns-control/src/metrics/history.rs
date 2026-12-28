@@ -112,7 +112,8 @@ impl MetricBucket {
 pub(super) struct MetricHistory {
     seconds: VecDeque<MetricBucket>,
     minutes: VecDeque<MetricBucket>,
-    /// The totals of the last sample, and the second it was taken in.
+    /// The totals of the last sample, and the second it was taken in. No interval ends later than
+    /// the second after it, so an interval beyond means the clock went back.
     previous: Totals,
     previous_sec: u64,
     /// The longest range the graphs show; 0 is the longest they offer.
@@ -157,6 +158,11 @@ impl MetricHistory {
     ) {
         merge_buckets(&mut self.seconds, seconds);
         merge_buckets(&mut self.minutes, minutes);
+        // A process that sampled twice in its last second hands over an interval ending a second
+        // ahead; the next sample here adds to it instead of taking it for a clock set back.
+        if let Some(last) = self.seconds.back() {
+            self.previous_sec = self.previous_sec.max(last.end_sec.saturating_sub(1));
+        }
         self.trim(now_sec);
     }
 
@@ -523,6 +529,31 @@ mod tests {
                 in_minute(GRAPH_RANGES[0]),
                 in_minute(HOUR),
                 "{went_to}초까지 간 시계: 초별 합과 분별 질의 수가 달라졌습니다"
+            );
+        }
+    }
+
+    #[test]
+    /// A predecessor that sampled twice in its last second hands over an interval ending a second
+    /// ahead, which a sample here in that same second must keep.
+    fn a_merged_interval_of_this_second_is_kept() {
+        let mut theirs = MetricHistory::default();
+        theirs.sample(asked(3), 1_000);
+        theirs.sample(asked(5), 1_000);
+        let (seconds, minutes) = theirs.intervals();
+        let carried = (
+            seconds.iter().copied().collect(),
+            minutes.iter().copied().collect(),
+        );
+        let mut ours = MetricHistory::default();
+        ours.sample(asked(1), 999);
+        ours.merge(carried.0, carried.1, 1_000);
+        ours.sample(asked(2), 1_000);
+        for range in [GRAPH_RANGES[0], HOUR] {
+            assert_eq!(
+                queries(&ours, range, 1_001).iter().sum::<u64>(),
+                7,
+                "병합한 구간을 시계가 되돌아간 것으로 보고 버렸습니다"
             );
         }
     }

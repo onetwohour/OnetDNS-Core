@@ -15,14 +15,14 @@ use super::ignored::IgnoredNames;
 use super::save::PersistOpts;
 use super::stats::{mark_unread, Stats, Unread};
 use super::store::saved_log;
-use super::totals::Metrics;
+use super::totals::{Metrics, Tally};
 use super::{retention_cutoff_us, Action, RecorderRuntime};
 use crate::querylog::recent::RecentLog;
 use crate::querylog::record::{self, Entry, EventDiag, Rcode};
 
 thread_local! {
     static REQUEST_START: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
-    /// Cache lookups and hits of the request this thread is timing, counted as it ends.
+    /// Cache lookups and hits of the request this thread is timing, counted with its record.
     static CACHE_LOOKUPS: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
     static HOLDING_LOG: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// A shard got its first record while this thread held the wakeup back.
@@ -33,8 +33,12 @@ thread_local! {
         std::cell::RefCell::new(Pending {
             open: false,
             record: Vec::new(),
-            transport: Transport::Do53Udp,
-            action: Action::Resolved,
+            tally: Tally {
+                transport: Transport::Do53Udp,
+                action: Action::Resolved,
+                latency_us: None,
+                cache: (0, 0),
+            },
             stat: false,
         })
     };
@@ -45,8 +49,7 @@ struct Pending {
     open: bool,
     /// Empty when none is kept.
     record: Vec<u8>,
-    transport: Transport,
-    action: Action,
+    tally: Tally,
     stat: bool,
 }
 
@@ -97,29 +100,22 @@ impl Drop for PendingResponse<'_> {
                 return;
             }
             record::add_response(&mut pending.record, &self.sent);
-            recorder.push(
-                &pending.record,
-                pending.transport,
-                pending.action,
-                true,
-                pending.stat,
-            );
+            recorder.push(&pending.record, &pending.tally, true, pending.stat);
             pending.record.clear();
         });
     }
 }
 
-/// 0 without a running timer.
-fn current_request_latency_us() -> u64 {
+/// None without a running timer.
+fn request_latency_us() -> Option<u64> {
     REQUEST_START
         .with(|c| c.get())
         .map(|start| start.elapsed().as_micros().min(u64::MAX as u128) as u64)
-        .unwrap_or(0)
 }
 
 /// Scope guard timing a request: sets the thread-local start and restores the previous value on
-/// drop, so nested requests keep the outer start. Cache lookups a nested request leaves uncounted
-/// go to the outer one.
+/// drop, so nested requests keep the outer start. Cache lookups a nested request makes no record
+/// for go to the outer one.
 pub struct RequestTimer {
     prev: Option<Instant>,
     prev_lookups: (u64, u64),
@@ -135,10 +131,6 @@ impl RequestTimer {
         let prev = REQUEST_START.with(|c| c.replace(Some(start)));
         let prev_lookups = CACHE_LOOKUPS.with(|c| c.replace((0, 0)));
         RequestTimer { prev, prev_lookups }
-    }
-
-    pub fn elapsed_us(&self) -> u64 {
-        current_request_latency_us()
     }
 }
 
@@ -458,6 +450,8 @@ impl Recorder {
         stat_client: bool,
         diag: EventDiag,
     ) {
+        // The record takes its request's cache lookups, counted or not, so none pass to another.
+        let cache = CACHE_LOOKUPS.with(|c| c.replace((0, 0)));
         // With nothing to read it, do not even count: cumulative metrics are read only through the
         // management listener, so anything added here would vanish unread.
         if !self.collecting.load(Ordering::Acquire) {
@@ -470,16 +464,27 @@ impl Recorder {
         if !log && !stat {
             return;
         }
+        // The totals add the latency the record shows, in the same shard update as the query.
+        let tally = Tally {
+            transport,
+            action,
+            latency_us: request_latency_us(),
+            cache,
+        };
         ENCODED.with_borrow_mut(|encoded| {
             encoded.clear();
             // The top lists read only the client, the name and the action, so a stats-only record
-            // reads no clock and formats nothing.
+            // holds no time and formats nothing.
             let bare = EventDiag::default();
             record::encode(
                 encoded,
                 &Entry {
                     ts_us: if log { unix_now_us() } else { 0 },
-                    latency_us: if log { current_request_latency_us() } else { 0 },
+                    latency_us: if log {
+                        tally.latency_us.unwrap_or(0)
+                    } else {
+                        0
+                    },
                     transport,
                     action,
                     client,
@@ -496,22 +501,18 @@ impl Recorder {
                         return false;
                     }
                     std::mem::swap(&mut pending.record, encoded);
-                    pending.transport = transport;
-                    pending.action = action;
+                    pending.tally = tally;
                     pending.stat = stat;
                     true
                 });
             if !kept {
-                self.push(encoded, transport, action, log, stat);
+                self.push(encoded, &tally, log, stat);
             }
         });
     }
 
-    fn push(&self, record: &[u8], transport: Transport, action: Action, log: bool, stat: bool) {
-        let pushed = self
-            .metrics
-            .shard()
-            .push(record, transport, action, log, stat);
+    fn push(&self, record: &[u8], tally: &Tally, log: bool, stat: bool) {
+        let pushed = self.metrics.shard().push(record, tally, log, stat);
         match pushed {
             Ok(true) => self.wake(),
             Ok(false) => {}
@@ -565,28 +566,6 @@ impl Recorder {
         }
     }
 
-    /// Ends the request this thread is timing: its latency and the cache lookups `record_cache`
-    /// noted count only when its queries are counted.
-    pub fn record_latency_for<'n>(
-        &self,
-        micros: u64,
-        stat_client: bool,
-        name: impl Into<QueryName<'n>>,
-    ) {
-        let (lookups, hits) = CACHE_LOOKUPS.with(|c| c.replace((0, 0)));
-        if !self.counts(stat_client, name.into()) {
-            return;
-        }
-        let shard = self.metrics.shard();
-        shard.add_latency(micros);
-        shard.count_cache(lookups, hits);
-    }
-
-    /// Whether the latency and cache lookups of a query add to the statistics, as its count does.
-    fn counts(&self, stat_client: bool, name: QueryName<'_>) -> bool {
-        stat_client && self.collecting.load(Ordering::Acquire) && !self.is_ignored(name)
-    }
-
     /// A missing name never matches.
     fn is_ignored(&self, name: QueryName<'_>) -> bool {
         self.ignored_active.load(Ordering::Acquire)
@@ -595,7 +574,7 @@ impl Recorder {
                 .is_some_and(|wire| self.ignored.load().matches(wire))
     }
 
-    /// Notes a cache lookup of the request this thread is timing, which `record_latency_for` counts
+    /// Notes a cache lookup of the request this thread is timing, which the request's record counts
     /// with it. Outside a request, as on a thread resolving for another, it is not counted.
     pub fn record_cache(&self, hit: bool) {
         if REQUEST_START.with(std::cell::Cell::get).is_none() {
@@ -605,18 +584,6 @@ impl Recorder {
             let (lookups, hits) = c.get();
             c.set((lookups + 1, hits + u64::from(hit)));
         });
-    }
-
-    /// Counts a cache lookup at once, for a request that ends on another thread or later.
-    pub fn record_cache_for<'n>(
-        &self,
-        hit: bool,
-        stat_client: bool,
-        name: impl Into<QueryName<'n>>,
-    ) {
-        if self.counts(stat_client, name.into()) {
-            self.metrics.shard().count_cache(1, u64::from(hit));
-        }
     }
 }
 
