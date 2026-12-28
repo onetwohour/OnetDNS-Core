@@ -1,7 +1,9 @@
 //! The config file used without `--config`, created with a control token on first start,
 //! and the dashboard a start turns on when the config leaves `control_listen` unset.
 
+use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use onetdns_config::Config;
 
@@ -11,23 +13,31 @@ use crate::error::BoxResult;
 use crate::tui;
 use crate::{CONFIG_FILE_NAME, DEFAULT_CONTROL_LISTEN, PRODUCT_NAME};
 
+/// `--no-web`, as this process was started.
+static NO_WEB: AtomicBool = AtomicBool::new(false);
+
+/// Set once, before the first config is read.
+pub(crate) fn start_without_web(no_web: bool) {
+    NO_WEB.store(no_web, Ordering::Relaxed);
+}
+
+/// The dashboard a config without `control_listen` runs, started or applied.
+pub(crate) fn default_control_listen() -> Option<SocketAddr> {
+    (!NO_WEB.load(Ordering::Relaxed)).then_some(DEFAULT_CONTROL_LISTEN)
+}
+
 /// Values in the config win.
-pub(crate) fn apply_web_defaults(
-    cfg: &mut Config,
-    no_web: bool,
-    config_path: Option<&std::path::Path>,
-) {
+pub(crate) fn apply_web_defaults(cfg: &mut Config, config_path: Option<&std::path::Path>) {
     if cfg.control_listen.is_some() {
         return;
     }
-    if no_web {
+    let Some(addr) = default_control_listen() else {
         onetdns_core::info!(
             event = "serve.dashboard_disabled",
             "Starting DNS without the dashboard"
         );
         return;
-    }
-    let addr = DEFAULT_CONTROL_LISTEN;
+    };
     cfg.control_listen = Some(addr);
     let auto_token = cfg.control_token.is_empty();
     let mut persisted = false;

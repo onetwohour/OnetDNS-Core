@@ -21,7 +21,7 @@ use onetdns_core::{AccessControl, MutexExt, RateLimiter, SnapshotCell};
 use onetdns_edge::{dhcp, dhcp6};
 
 use crate::cluster::{raft_restart, RaftProcessCleanup};
-use crate::config::auto::{apply_web_defaults, start_config};
+use crate::config::auto::{apply_web_defaults, start_config, start_without_web};
 use crate::config::{
     backend_uses_forward, install_restart, HotConfigApply, RestartHook, RestartHooks,
 };
@@ -77,6 +77,7 @@ pub(crate) fn serve_directly(config: Option<PathBuf>, no_web: bool) -> BoxResult
 /// listeners, so ports are free.
 pub(crate) fn run(config_path: Option<PathBuf>, no_web: bool) -> BoxResult<()> {
     let _raft_process_cleanup = RaftProcessCleanup;
+    start_without_web(no_web);
     let mut config_path = config_path;
     // A supervisor has already looked for the config file and passed what it found.
     if !update::install::supervised_child() {
@@ -100,7 +101,7 @@ pub(crate) fn run(config_path: Option<PathBuf>, no_web: bool) -> BoxResult<()> {
         &shared.start_failure,
         &shared.control_jobs,
         |mut cfg, start_file| {
-            apply_web_defaults(&mut cfg, no_web, config_path.as_deref());
+            apply_web_defaults(&mut cfg, config_path.as_deref());
             let session_checkpoint = shared.sessions.checkpoint();
             let ready_slot = ready_callback.clone();
             let attempt_ready: Box<dyn FnOnce() + Send> = Box::new(move || {
@@ -374,9 +375,7 @@ pub(crate) fn serve(
 fn prepare_process(cfg: &Config) -> BoxResult<()> {
     cfg.validate()?;
     ensure_resolution_sources_not_self(cfg).map_err(|error| crate::anyhow!(error))?;
-    if let Some(lvl) = &cfg.log_level {
-        onetdns_core::log::set_level_str(lvl);
-    }
+    onetdns_core::log::set_level_or_default(cfg.log_level.as_deref());
     onetdns_dnssec::set_accept_expired(cfg.dnssec_accept_expired);
     onetdns_forward::set_query_source(cfg.query_source, cfg.query_source_v6);
 

@@ -1008,34 +1008,38 @@ fn apply_raft_patch_locked(
 /// `cluster_raft_peers`. Shown even before Raft is on as long as a signing key exists, since nodes
 /// must know each other's public keys before turning it on. null without a signing key or with a
 /// malformed one.
+///
+/// Added to the text: parsed, the node numbers in `status` would pass through f64 and round.
 pub(crate) fn with_raft_identity(status: &str, config: &Config) -> String {
-    use onetdns_core::json::Json;
     let public_key = config.raft_node_seeds().ok().map(|(seed, next)| {
         to_hex(&onetdns_cluster::transport::node_public_key(
             &next.unwrap_or(seed),
         ))
     });
     let peer_entry = match (&public_key, &config.cluster_raft_listen) {
-        (Some(key), Some(listen)) => {
-            Json::Str(format!("{}@{listen}#{key}", config.cluster_node_id))
-        }
-        _ => Json::Null,
+        (Some(key), Some(listen)) => Some(format!("{}@{listen}#{key}", config.cluster_node_id)),
+        _ => None,
     };
-    let identity = Json::Obj(vec![
-        ("node_id".into(), Json::Num(config.cluster_node_id as f64)),
-        (
-            "public_key".into(),
-            public_key.map_or(Json::Null, Json::Str),
-        ),
-        ("peer_entry".into(), peer_entry),
-    ]);
-    match onetdns_core::json::parse(status) {
-        Ok(Json::Obj(mut fields)) => {
-            fields.push(("identity".into(), identity));
-            Json::Obj(fields).to_text()
-        }
-        _ => status.to_string(),
-    }
+    let text = |value: Option<String>| {
+        value.map_or_else(
+            || "null".to_string(),
+            |value| onetdns_core::json::escape(&value),
+        )
+    };
+    let Some(fields) = status.trim_end().strip_suffix('}') else {
+        return status.to_string();
+    };
+    let comma = if fields.trim_end().ends_with('{') {
+        ""
+    } else {
+        ","
+    };
+    format!(
+        "{fields}{comma}\"identity\":{{\"node_id\":{},\"public_key\":{},\"peer_entry\":{}}}}}",
+        config.cluster_node_id,
+        text(public_key),
+        text(peer_entry)
+    )
 }
 
 pub(crate) fn standalone_cluster_status_json(backend: &str, listeners: usize) -> String {

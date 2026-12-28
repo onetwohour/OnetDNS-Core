@@ -25,6 +25,7 @@ type TomlEntry = onetdns_config::toml::TopEntry;
 
 /// The span one top-level item occupies in the config text, from the start of its header's line.
 struct TomlBlock {
+    /// The top-level key: the whole header name, dots and all, as the reader takes it.
     root: String,
     is_array: bool,
     /// Index of the header in the entries.
@@ -44,7 +45,7 @@ fn toml_blocks(text: &str, entries: &[TomlEntry]) -> Vec<TomlBlock> {
                 start,
                 end,
             } => blocks.push(TomlBlock {
-                root: name.split('.').next().unwrap_or(name).to_string(),
+                root: name.clone(),
                 is_array: *is_array,
                 header_idx: idx,
                 start: line_start(text, *start),
@@ -178,6 +179,43 @@ fn bare_key(key: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
 }
 
+/// `key` as TOML reads it back.
+fn toml_key(key: &str) -> String {
+    if bare_key(key) {
+        key.to_string()
+    } else {
+        toml_quote(key)
+    }
+}
+
+const NO_FLOATS: &str =
+    "The configuration contains a floating-point number, which no setting takes";
+
+/// `value` as TOML text that reads back the same, tables written inline. Refuses floats, which no
+/// setting takes.
+fn toml_literal(value: &onetdns_config::toml::Value) -> Result<String, String> {
+    use onetdns_config::toml::Value;
+    Ok(match value {
+        Value::String(text) => toml_quote(text),
+        Value::Int(number) => number.to_string(),
+        Value::Bool(flag) => flag.to_string(),
+        Value::Float(_) => return Err(NO_FLOATS.into()),
+        Value::Array(items) => {
+            let items = items.iter().map(toml_literal);
+            format!("[{}]", items.collect::<Result<Vec<_>, _>>()?.join(", "))
+        }
+        Value::Table(fields) => {
+            let fields = fields
+                .iter()
+                .map(|(key, value)| Ok(format!("{} = {}", toml_key(key), toml_literal(value)?)));
+            format!(
+                "{{ {} }}",
+                fields.collect::<Result<Vec<_>, String>>()?.join(", ")
+            )
+        }
+    })
+}
+
 /// Sets one top-level key; see `edit_config_keys`.
 pub(crate) fn rewrite_config_kv(text: &str, key: &str, rhs: &str) -> Result<String, String> {
     edit_config_keys(text, &[(key, Some(rhs.to_string()))])
@@ -233,7 +271,13 @@ pub(crate) fn merge_config_snippet(current: &str, snippet: &str) -> Result<Strin
             ..
         } = entry
         {
-            lines.entry(key.as_str()).or_insert((*start, *end));
+            let key = key.as_str();
+            // Tables replace the key's value too: left in place, the reader adds them to it.
+            if tabled.contains(key) && !valued.contains(key) {
+                edits.push((line_start(current, *start), *end, String::new()));
+            } else {
+                lines.entry(key).or_insert((*start, *end));
+            }
         }
     }
     let mut tail = String::new();
@@ -375,12 +419,19 @@ pub(crate) fn token_mask(tok: &str) -> String {
     }
 }
 
-fn toml_num(n: f64) -> String {
-    if n.fract() == 0.0 && n.abs() < 9.0e15 {
-        format!("{}", n as i64)
-    } else {
-        format!("{n}")
+/// Whole numbers become integers. Past `MAX_SAFE_INTEGER` the number read may not be the one sent,
+/// so it is refused rather than written rounded.
+fn toml_num(n: f64) -> Result<String, String> {
+    use onetdns_core::json::MAX_SAFE_INTEGER;
+    if n.fract() != 0.0 {
+        return Ok(format!("{n}"));
     }
+    if n.abs() > MAX_SAFE_INTEGER as f64 {
+        return Err(format!(
+            "Integers beyond {MAX_SAFE_INTEGER} cannot be set exactly through JSON"
+        ));
+    }
+    Ok(format!("{}", n as i64))
 }
 
 /// A mode change without `acl_allow` also writes that mode's default ACL.
@@ -413,8 +464,8 @@ pub(crate) fn materialize_mode_acl_patch(
     Ok(())
 }
 
-/// Rejects a redacted value sent back as is; saving it would overwrite the real secret with the
-/// mask.
+/// Rejects a key that is not a setting, even one only being removed, and a redacted value sent back
+/// as is; saving it would overwrite the real secret with the mask.
 pub(crate) fn validate_config_patch_values(
     pairs: &[(String, onetdns_core::json::Json)],
 ) -> Result<(), String> {
@@ -435,6 +486,9 @@ pub(crate) fn validate_config_patch_values(
     const REDACTED_URLS: &[&str] = &["zones_postgres", "zones_mysql"];
 
     for (key, value) in pairs {
+        if !onetdns_config::KEYS.iter().any(|known| known.name == key) {
+            return Err(format!("Unknown configuration key: {key}"));
+        }
         // null deletes the key; values are checked only when set.
         if matches!(value, Json::Null) {
             continue;
@@ -476,14 +530,14 @@ pub(crate) fn json_to_toml_literal(v: &onetdns_core::json::Json) -> Result<Strin
     use onetdns_core::json::Json;
     Ok(match v {
         Json::Bool(b) => b.to_string(),
-        Json::Num(n) => toml_num(*n),
+        Json::Num(n) => toml_num(*n)?,
         Json::Str(s) => toml_quote(s),
         Json::Arr(a) => {
             let mut parts = Vec::with_capacity(a.len());
             for it in a {
                 parts.push(match it {
                     Json::Str(s) => toml_quote(s),
-                    Json::Num(n) => toml_num(*n),
+                    Json::Num(n) => toml_num(*n)?,
                     Json::Bool(b) => b.to_string(),
                     _ => return Err("Arrays may contain only strings, numbers, or booleans".into()),
                 });
@@ -512,18 +566,17 @@ pub(crate) const fn max_patch_bytes(keys: &KeyTotals) -> usize {
 /// No config value nests deeper.
 pub(crate) const MAX_RAFT_VALUE_DEPTH: usize = 8;
 
-/// For the Raft log. Rejects integers beyond 2^53: JSON numbers are doubles, and past that a
-/// different number would replicate to every node.
+/// For the Raft log, which carries JSON. Rejects integers a JSON number does not hold exactly,
+/// since a different number would replicate to every node, and floats, which no setting takes and
+/// JSON does not tell from integers: `2.0` would come back `2`.
 pub(crate) fn toml_value_to_json(
     value: &onetdns_config::toml::Value,
 ) -> Result<onetdns_core::json::Json, String> {
     use onetdns_config::toml::Value;
-    use onetdns_core::json::Json;
-    /// The largest integer a double holds exactly.
-    const MAX_EXACT: i64 = 9_007_199_254_740_991;
+    use onetdns_core::json::{Json, MAX_SAFE_INTEGER};
     Ok(match value {
         Value::String(text) => Json::Str(text.to_string()),
-        Value::Int(number) if number.unsigned_abs() <= MAX_EXACT as u64 => {
+        Value::Int(number) if number.unsigned_abs() <= MAX_SAFE_INTEGER => {
             Json::Num(*number as f64)
         }
         Value::Int(_) => {
@@ -531,7 +584,7 @@ pub(crate) fn toml_value_to_json(
                 "The configuration contains an integer too large to replicate through Raft".into(),
             )
         }
-        Value::Float(number) => Json::Num(*number),
+        Value::Float(_) => return Err(NO_FLOATS.into()),
         Value::Bool(flag) => Json::Bool(*flag),
         Value::Array(items) => Json::Arr(
             items
@@ -565,7 +618,7 @@ pub(crate) fn json_to_raft_toml_literal(
     Ok(match value {
         Json::Null => return Err("Raft configuration values cannot contain null".into()),
         Json::Bool(flag) => flag.to_string(),
-        Json::Num(number) if number.is_finite() => toml_num(*number),
+        Json::Num(number) if number.is_finite() => toml_num(*number)?,
         Json::Num(_) => return Err("Raft configuration value is not a finite number".into()),
         Json::Str(text) => toml_quote(text),
         Json::Arr(items) => {
@@ -578,13 +631,9 @@ pub(crate) fn json_to_raft_toml_literal(
         Json::Obj(fields) => {
             let mut parts = Vec::with_capacity(fields.len());
             for (key, value) in fields {
-                let key = if bare_key(key) {
-                    key.clone()
-                } else {
-                    toml_quote(key)
-                };
                 parts.push(format!(
-                    "{key} = {}",
+                    "{} = {}",
+                    toml_key(key),
                     json_to_raft_toml_literal(value, depth + 1)?
                 ));
             }
@@ -753,6 +802,11 @@ mod tests {
             validate_config_patch_values(&pairs).is_ok(),
             "지우기는 넣기 규칙에 걸리면 안 됩니다"
         );
+        let typo = vec![("contrl_token".to_string(), Json::Null)];
+        assert!(
+            validate_config_patch_values(&typo).is_err(),
+            "없는 설정 이름을 지우는 요청을 받아들였습니다"
+        );
     }
 
     #[test]
@@ -861,6 +915,29 @@ mod tests {
     }
 
     #[test]
+    /// Tables replace the key's inline value too, and a header names one key, dots and all.
+    fn snippet_tables_replace_their_key_and_only_it() {
+        let inline =
+            "clients = [{ name = \"old\", ids = [\"10.0.0.1\"], upstreams = [\"9.9.9.9\"] }]\n";
+        let out = merge_config_snippet(
+            inline,
+            "[[clients]]\nname = \"new\"\nids = [\"10.0.0.2\"]\nupstreams = [\"8.8.8.8\"]\n",
+        )
+        .unwrap();
+        let clients = Config::from_toml_str(&out).unwrap().clients;
+        assert_eq!(clients.len(), 1, "인라인 배열을 남겼습니다: {out}");
+
+        let dotted = "[a]\nk = 1\n\n[\"a.b\"]\nk = 2\n";
+        let out = merge_config_snippet(dotted, "[a]\nk = 3\n").unwrap();
+        assert!(
+            out.contains("[\"a.b\"]\nk = 2\n")
+                && out.contains("[a]\nk = 3\n")
+                && !out.contains("k = 1"),
+            "다른 표까지 바꿨습니다: {out}"
+        );
+    }
+
+    #[test]
     fn a_snippet_merges_as_its_keys_set_one_at_a_time() {
         let current = "a = 1\n\n[x]\nk = 1\n\n# y\n[y]\nm = 2\n";
         let merged = merge_config_snippet(current, "x = 5\nb = 2\na = 3\n").unwrap();
@@ -941,6 +1018,20 @@ mod tests {
             "{removed}"
         );
         assert!(merged.contains("listen"), "{merged}");
+    }
+
+    #[test]
+    /// An integer that JSON rounds is refused, not saved rounded.
+    fn json_numbers_are_written_only_when_exact() {
+        let literal = |text: &str| json_to_toml_literal(&onetdns_core::json::parse(text).unwrap());
+        assert!(
+            literal("9007199254740993").is_err(),
+            "반올림된 정수를 저장했습니다"
+        );
+        assert!(literal("[1, -9007199254740993]").is_err());
+        assert_eq!(literal("9007199254740991").unwrap(), "9007199254740991");
+        assert_eq!(literal("-3").unwrap(), "-3");
+        assert_eq!(literal("0.5").unwrap(), "0.5");
     }
 
     #[test]

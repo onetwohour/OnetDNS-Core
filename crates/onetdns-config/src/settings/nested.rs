@@ -123,7 +123,13 @@ pub(super) fn validate_nested_config(root: &Value) -> Result<(), ConfigError> {
 }
 
 fn check_client(entry: &Entry) -> Result<(), ConfigError> {
-    entry.required_str("name")?;
+    let name = entry.required_str("name")?;
+    // The management API trims the name it is asked for, so " a" would be found as "a".
+    if name.trim() != name {
+        return Err(ConfigError::Invalid(format!(
+            "{entry}.name must not begin or end with whitespace"
+        )));
+    }
     for field in [
         "client_ids",
         "mac",
@@ -681,6 +687,16 @@ types = ["A", "AAAA", "CAA", "257"]
                 "{array}가 내부 오타를 명시적으로 거부해야 함: {error}"
             );
         }
+    }
+
+    #[test]
+    fn a_client_name_has_no_whitespace_around_it() {
+        for name in [" a", "a\t"] {
+            let text = format!("[[clients]]\nname = {name:?}\n");
+            let error = Config::from_toml_str(&text).unwrap_err().to_string();
+            assert!(error.contains("clients[0].name"), "{error}");
+        }
+        Config::from_toml_str("[[clients]]\nname = \"a b\"\n").unwrap();
     }
 
     #[test]

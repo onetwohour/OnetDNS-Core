@@ -187,10 +187,9 @@ primary = "192.0.2.53"
 | `origin` | `"catalog.example."` | zone origin, required |
 | `primary` | `"192.0.2.53"` | primary server IP, required |
 | `primary_port` | `53` | port |
-| `file` | `"/var/lib/OnetDNS/zones/catalog.zone"` | catalog file |
 | `tsig_key` | `"transfer-key.example."` | TSIG key reference |
 
-`primary` is a numeric IP address. `primary_port` and `tsig_key` are optional.
+`primary` is a numeric IP address. `primary_port` and `tsig_key` are optional. Unlike `secondary`, `catalog` takes no `file`.
 
 ## `notify`
 

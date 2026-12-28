@@ -60,6 +60,9 @@ impl std::fmt::Write for Escaped<'_> {
 /// Highest level printed. Read lock-free on the hot path.
 static THRESHOLD: AtomicU8 = AtomicU8::new(Level::Info as u8);
 
+/// The level `ONETDNS_LOG` gave at startup, which a config without `log_level` goes back to.
+static DEFAULT: AtomicU8 = AtomicU8::new(Level::Info as u8);
+
 /// 0 for one human-readable line, 1 for JSON Lines.
 static FORMAT: AtomicU8 = AtomicU8::new(0);
 
@@ -102,6 +105,7 @@ pub fn init() {
         "trace" => Level::Trace,
         _ => Level::Info,
     };
+    DEFAULT.store(lvl as u8, Ordering::Relaxed);
     THRESHOLD.store(lvl as u8, Ordering::Relaxed);
     let format = std::env::var("ONETDNS_LOG_FORMAT")
         .map(|value| {
@@ -137,6 +141,14 @@ pub fn set_level_str(s: &str) {
 
 pub fn set_level(level: Level) {
     THRESHOLD.store(level as u8, Ordering::Relaxed);
+}
+
+/// A config's `log_level`, or without one the level startup took from `ONETDNS_LOG`.
+pub fn set_level_or_default(level: Option<&str>) {
+    match level {
+        Some(level) => set_level_str(level),
+        None => THRESHOLD.store(DEFAULT.load(Ordering::Relaxed), Ordering::Relaxed),
+    }
 }
 
 pub fn level() -> Level {
@@ -461,6 +473,21 @@ mod tests {
             crate::log_fields!(body, $($rest)+);
             body
         }};
+    }
+
+    #[test]
+    fn a_config_without_a_level_returns_to_the_startup_one() {
+        use super::{level, set_level, set_level_or_default, DEFAULT};
+        use std::sync::atomic::Ordering;
+        DEFAULT.store(Level::Warn as u8, Ordering::Relaxed);
+        set_level_or_default(Some("debug"));
+        let configured = level();
+        set_level_or_default(None);
+        let back = level();
+        DEFAULT.store(Level::Info as u8, Ordering::Relaxed);
+        set_level(Level::Info);
+        assert_eq!(configured, Level::Debug);
+        assert_eq!(back, Level::Warn, "시작할 때 정한 수준으로 돌아가지 않았다");
     }
 
     #[test]

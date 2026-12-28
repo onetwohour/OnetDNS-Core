@@ -800,7 +800,7 @@ impl HotApplyDeps {
         users: Option<Vec<onetdns_control::UserCred>>,
     ) {
         if groups.contains(&ApplyGroup::Log) {
-            onetdns_core::log::set_level_str(next.log_level.as_deref().unwrap_or("info"));
+            onetdns_core::log::set_level_or_default(next.log_level.as_deref());
         }
         if groups.contains(&ApplyGroup::ControlTokens) {
             if let Some(auth) = self.console_auth.lock_recover().as_ref() {

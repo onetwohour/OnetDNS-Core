@@ -3,6 +3,9 @@
 //! without limit or exhaust memory. Item counts are not: nesting splits items across containers,
 //! so only the size bounds them all.
 
+/// The largest integer a JSON number, an f64 here, holds exactly.
+pub const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
+
 /// Objects are a Vec, not a map, to keep key order; reordering would change signed bodies and
 /// human-readable output on every write. Duplicate keys are rejected at parse time.
 #[derive(Debug, Clone, PartialEq)]
@@ -46,12 +49,11 @@ impl Json {
     /// exactly; converting past that would silently change the value, so out-of-range, fractional,
     /// and non-finite values are all rejected.
     pub fn as_u64(&self) -> Option<u64> {
-        const MAX_SAFE_JSON_INTEGER: f64 = 9_007_199_254_740_991.0;
         let number = self.as_num()?;
         (number.is_finite()
             && number >= 0.0
             && number.fract() == 0.0
-            && number <= MAX_SAFE_JSON_INTEGER)
+            && number <= MAX_SAFE_INTEGER as f64)
             .then_some(number as u64)
     }
     pub fn as_bool(&self) -> Option<bool> {

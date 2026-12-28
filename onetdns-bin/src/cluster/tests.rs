@@ -261,6 +261,15 @@ fn cluster_changes_replay_to_identical_values_on_another_node() {
 }
 
 #[test]
+/// JSON does not tell `2.0` from `2`, so a float would come back an integer on every node.
+fn raft_values_refuse_floats() {
+    use onetdns_config::toml::Value;
+    assert!(toml_value_to_json(&Value::Float(2.0)).is_err());
+    assert!(toml_value_to_json(&Value::Array(vec![Value::Float(0.5)])).is_err());
+    assert!(toml_value_to_json(&Value::Int(2)).is_ok());
+}
+
+#[test]
 fn cluster_changes_carry_removed_keys_as_null() {
     let after = CLUSTER_FIXTURE.replace("safe_browsing = true\n", "");
     let changes = cluster_config_changes(CLUSTER_FIXTURE, &after).unwrap();
@@ -416,6 +425,20 @@ fn cluster_status_shows_the_node_public_key_and_peer_entry() {
         json.get("identity").and_then(|v| v.get("public_key")),
         Some(&onetdns_core::json::Json::Null)
     );
+}
+
+#[test]
+fn node_numbers_past_what_a_double_holds_are_shown_exactly() {
+    let mut config = Config::default();
+    config.cluster_node_id = 9_007_199_254_740_993;
+    let status = with_raft_identity("{\"self\":{\"id\":9007199254740993}}", &config);
+    assert!(
+        status.contains("{\"id\":9007199254740993}"),
+        "노드 번호를 반올림했습니다: {status}"
+    );
+    assert!(status.contains("\"node_id\":9007199254740993,"), "{status}");
+    onetdns_core::json::parse(&status).unwrap();
+    assert!(with_raft_identity("{}", &config).starts_with("{\"identity\":"));
 }
 
 #[test]

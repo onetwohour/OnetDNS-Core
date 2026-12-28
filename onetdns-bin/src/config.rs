@@ -18,7 +18,6 @@ pub(crate) use status::{
 };
 pub(crate) use write_lock::{config_write_lock, ConfigWriteGuard};
 
-use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
 use onetdns_config::{BackendKind, Config};
@@ -425,12 +424,13 @@ pub(crate) fn runtime_config_update_lock() -> &'static Mutex<()> {
     LOCK.get_or_init(|| Mutex::new(()))
 }
 
-/// Aligns default-filled values before comparing; otherwise unchanged values would look changed.
+/// Fills in the defaults a start fills in, so a config applied runs as it would after a restart and
+/// unchanged values do not look changed.
 pub(crate) fn normalize_config_for_comparison(runtime: &Config, desired: &Config) -> Config {
     let mut normalized = desired.clone();
-    let dashboard_default = SocketAddr::from(([127, 0, 0, 1], 8553));
-    if normalized.control_listen.is_none() && runtime.control_listen == Some(dashboard_default) {
-        normalized.control_listen = Some(dashboard_default);
+    // A process running no dashboard was started without one.
+    if normalized.control_listen.is_none() && runtime.control_listen.is_some() {
+        normalized.control_listen = auto::default_control_listen();
     }
     normalized
 }

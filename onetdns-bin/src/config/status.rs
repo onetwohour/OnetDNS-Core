@@ -258,6 +258,20 @@ mod tests {
     }
 
     #[test]
+    /// A restart opens the default dashboard for a config without an address; applied, so does it.
+    fn removing_a_custom_dashboard_address_moves_it_to_the_default() {
+        let desired = Config::from_toml_str("cache_size = 4096\n").unwrap();
+        let mut runtime = desired.clone();
+        runtime.control_listen = Some(SocketAddr::from(([0, 0, 0, 0], 9553)));
+        let normalized = normalize_config_for_comparison(&runtime, &desired);
+        assert_eq!(
+            normalized.control_listen,
+            Some(crate::DEFAULT_CONTROL_LISTEN),
+            "대시보드를 닫았습니다"
+        );
+    }
+
+    #[test]
     fn explicit_control_listener_change_is_still_reported() {
         let desired = Config::from_toml_str(
             "control_listen = \"127.0.0.1:9553\"\ncontrol_token = \"unit-test-token-0123456789\"\n",

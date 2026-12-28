@@ -959,7 +959,10 @@ impl Flow {
             }
             for ch in word.chars() {
                 if !self.row.fits(ch) {
+                    // A break too wide for what is left still ends the row, or the next word
+                    // would run into this one.
                     if BREAKS.contains(&ch) {
+                        self.row.pad_to(self.cols);
                         continue;
                     }
                     self.wrap(style);

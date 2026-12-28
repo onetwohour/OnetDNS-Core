@@ -18,7 +18,9 @@ use crate::zones::check_sources;
 /// reason.
 pub(crate) fn runtime_preflight(cfg: &Config) -> Result<(), String> {
     ensure_resolution_sources_not_self(cfg)?;
-    if let Some(path) = cfg.dnssec_anchor_file.as_deref() {
+    // Without validation the file is never opened; checking says so.
+    let anchors = cfg.dnssec_anchor_file.as_deref();
+    if let Some(path) = anchors.filter(|_| cfg.dnssec_validation_active()) {
         load_configured_trust_anchors(path).map_err(|error| error.to_string())?;
     }
     build_policy_engine(cfg)?;
@@ -74,5 +76,16 @@ mod tests {
             let error = etcd(endpoint, auth).unwrap_err();
             assert!(error.starts_with("zones_etcd: "), "{error}");
         }
+    }
+
+    #[test]
+    fn an_anchor_file_is_needed_only_while_validating() {
+        let dir = onetdns_core::test_scratch::ScratchDir::new();
+        let mut cfg = Config::default();
+        cfg.dnssec = false;
+        cfg.dnssec_anchor_file = Some(dir.join("moved.anchors"));
+        runtime_preflight(&cfg).expect("쓰지 않는 앵커 파일이 없다고 거부했습니다");
+        cfg.dnssec = true;
+        assert!(runtime_preflight(&cfg).is_err());
     }
 }

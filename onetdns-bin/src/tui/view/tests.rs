@@ -490,6 +490,14 @@ fn a_full_width_space_breaks_a_line_and_a_no_break_space_does_not() {
         "",
         "short aaaaaaaaaa\u{a0}bbbbbbbbbb",
     );
+    // One column left after the a's: the full-width space does not fit there.
+    log.push(
+        Some(Level::Info),
+        "12:00:00".to_string(),
+        "e",
+        &format!("{}\u{3000}x", "a".repeat(21)),
+        "",
+    );
     let rows = |seq| -> Vec<String> {
         entry_rows(log.get(seq).unwrap(), 40)
             .iter()
@@ -503,6 +511,8 @@ fn a_full_width_space_breaks_a_line_and_a_no_break_space_does_not() {
         "{:?}",
         rows(1)
     );
+    assert_eq!(rows(2).len(), 2, "{:?}", rows(2));
+    assert_eq!(rows(2)[1].trim(), "x", "{:?}", rows(2));
 }
 
 #[test]

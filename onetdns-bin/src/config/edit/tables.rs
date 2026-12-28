@@ -4,8 +4,8 @@
 use onetdns_config::{Config, Rewrite};
 
 use super::{
-    line_start, rewrite_config_kv, splice_config_edits, toml_blocks, toml_quote, toml_string_array,
-    TomlEntry,
+    line_start, rewrite_config_kv, splice_config_edits, toml_blocks, toml_key, toml_literal,
+    toml_quote, toml_string_array, TomlEntry,
 };
 use crate::filters::same_rewrite;
 
@@ -31,7 +31,7 @@ pub(crate) fn client_block_from_json(body: &str) -> Result<(String, String), Str
             })
             .unwrap_or_default()
     };
-    let boolean = |k: &str| j.get(k).and_then(|v| v.as_bool()).unwrap_or(false);
+    let boolean = |k: &str| j.get(k).and_then(|v| v.as_bool());
     let mut b = String::from("\n[[clients]]\n");
     b.push_str(&format!("name = {}\n", toml_quote(name)));
     for (k, json_k) in [
@@ -48,11 +48,12 @@ pub(crate) fn client_block_from_json(body: &str) -> Result<(String, String), Str
             b.push_str(&format!("{k} = {}\n", toml_string_array(&v)));
         }
     }
-    if boolean("disable_filtering") {
+    if boolean("disable_filtering") == Some(true) {
         b.push_str("disable_filtering = true\n");
     }
-    if boolean("safe_search") {
-        b.push_str("safe_search = true\n");
+    // Left out, the client takes the global setting; false turns it off here only.
+    if let Some(safe_search) = boolean("safe_search") {
+        b.push_str(&format!("safe_search = {safe_search}\n"));
     }
     Ok((b, name.to_string()))
 }
@@ -117,6 +118,7 @@ fn edit_array_tables(
     root: &str,
     mut edit: impl FnMut(&ArrayTable<'_>) -> TableEdit,
 ) -> Result<(String, usize), String> {
+    let text = &inline_written_as_tables(text, root)?;
     let entries = onetdns_config::toml::top_entries(text)?;
     let mut splices = Vec::new();
     let mut changed = 0;
@@ -154,6 +156,56 @@ fn edit_array_tables(
         }
     }
     Ok((splice_config_edits(text, splices), changed))
+}
+
+/// `text` with an inline `root = [...]` written as `[[root]]` tables, the form edits work on. They
+/// go ahead of the tables already written, which the reader adds after them; comments on the
+/// inline array are lost.
+fn inline_written_as_tables(text: &str, root: &str) -> Result<String, String> {
+    let entries = onetdns_config::toml::top_entries(text)?;
+    let inline = entries.iter().find_map(|entry| match entry {
+        TomlEntry::Assign {
+            key,
+            table: None,
+            start,
+            end,
+            value,
+        } if key == root => Some((*start, *end, value)),
+        _ => None,
+    });
+    let Some((start, end, value)) = inline else {
+        return Ok(text.to_string());
+    };
+    let not_tables = || format!("{root} must be a list of tables");
+    let mut tables = Vec::new();
+    for item in value.as_array().ok_or_else(not_tables)? {
+        let fields = item.as_table().ok_or_else(not_tables)?;
+        let mut table = format!("[[{root}]]\n");
+        // The name first, where a table written by hand has it.
+        let name = fields.get_key_value("name");
+        for (key, value) in name
+            .into_iter()
+            .chain(fields.iter().filter(|(key, _)| *key != "name"))
+        {
+            table.push_str(&format!("{} = {}\n", toml_key(key), toml_literal(value)?));
+        }
+        tables.push(table);
+    }
+    let mut edits = vec![(line_start(text, start), end, String::new())];
+    if tables.is_empty() {
+        return Ok(splice_config_edits(text, edits));
+    }
+    let tables = tables.join("\n");
+    let written = toml_blocks(text, &entries)
+        .into_iter()
+        .find(|block| block.is_array && block.root == root);
+    Ok(match written {
+        Some(block) => {
+            edits.push((block.start, block.start, tables + "\n"));
+            splice_config_edits(text, edits)
+        }
+        None => append_table(&splice_config_edits(text, edits), &tables),
+    })
 }
 
 /// `edit_array_tables` on the `[[root]]` tables named `name`; `None` when there is none.
@@ -279,10 +331,11 @@ pub(crate) fn replace_client_mac(
 /// Adds the first admin account. Fails when a `users` entry already exists, so it is only for
 /// creating the first account.
 pub(crate) fn append_user_block(text: &str, name: &str, hash: &str) -> Result<String, String> {
-    let entries = onetdns_config::toml::top_entries(text)?;
-    if toml_blocks(text, &entries)
-        .iter()
-        .any(|block| block.is_array && block.root == "users")
+    let users = onetdns_config::toml::parse(text)?;
+    if users
+        .get("users")
+        .and_then(onetdns_config::toml::Value::as_array)
+        .is_some_and(|users| !users.is_empty())
     {
         return Err("A user account already exists".to_string());
     }
@@ -391,6 +444,15 @@ mod tests {
         assert!(block.contains("ids = [\"192.168.1.5/32\"]"));
         assert!(block.contains("tags = [\"child\"]"));
         assert!(!block.contains("disable_filtering"), "false 필드는 생략");
+        assert!(
+            !block.contains("safe_search"),
+            "보내지 않은 값은 전역 설정을 따름"
+        );
+        let (off, _) = client_block_from_json("{\"name\":\"k\",\"safe_search\":false}").unwrap();
+        assert!(
+            off.contains("safe_search = false\n"),
+            "끈 안전 검색을 전역 설정에 맡겼습니다: {off}"
+        );
         assert!(
             client_block_from_json("{\"ids\":[]}").is_err(),
             "name 없으면 에러"
@@ -523,6 +585,45 @@ mod tests {
             "[[users]]\nname = \"admin\"\nrole = \"admin\"\npassword_hash = \"$argon2id$x\"\n"
         );
         assert!(rewrite_user_password_hash(text, "ghost", "h").is_err());
+    }
+
+    #[test]
+    /// The reader takes an inline array as the same entries, ahead of any written as tables.
+    fn inline_entries_are_edited_as_tables() {
+        let text = "clients = [{ ids = [\"10.0.0.0/8\"], name = \"a\" }, { name = \"b\" }] # 집\n\n[[clients]]\nname = \"c\"\n";
+        let off = update_client_disable(text, "b", true).unwrap();
+        let cfg = Config::from_toml_str(&off).unwrap();
+        let clients: Vec<_> = cfg
+            .clients
+            .iter()
+            .map(|c| (c.name.as_str(), c.ids.len(), c.disable_filtering))
+            .collect();
+        assert_eq!(
+            clients,
+            [("a", 1, false), ("b", 0, true), ("c", 0, false)],
+            "{off}"
+        );
+        assert!(
+            off.contains("[[clients]]\nname = \"a\"\nids = [\"10.0.0.0/8\"]\n"),
+            "{off}"
+        );
+        let removed = remove_client_block(text, "a").unwrap();
+        let names: Vec<_> = Config::from_toml_str(&removed)
+            .unwrap()
+            .clients
+            .into_iter()
+            .map(|c| c.name)
+            .collect();
+        assert_eq!(names, ["b", "c"], "{removed}");
+        assert!(remove_client_block(text, "d").is_none());
+
+        let users = "users = [{ name = \"admin\", password_hash = \"h\", role = \"admin\" }]\n";
+        assert!(
+            append_user_block(users, "second", "h").is_err(),
+            "계정이 있는데 첫 계정을 또 만들었습니다"
+        );
+        let changed = rewrite_user_password_hash(users, "admin", "new").unwrap();
+        assert!(changed.contains("password_hash = \"new\""), "{changed}");
     }
 
     #[test]
