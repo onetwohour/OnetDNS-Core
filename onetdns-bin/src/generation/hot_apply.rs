@@ -15,7 +15,7 @@ use crate::config::{
     runtime_config_update_lock, service_restart_keys, HotConfigApply, LOCAL_ONLY_CONFIG_KEYS,
 };
 use crate::config::{ChainRebuild, RestartHook, RestartHooks, Start};
-use crate::edge::reconcile_edge_services;
+use crate::edge::{reconcile_edge_services, EdgeRollback};
 use crate::filters::runtime::FilterState;
 use crate::filters::{build_filter, validate_filter_config, BuiltFilter};
 use crate::native::config::{
@@ -646,9 +646,8 @@ impl HotApplyDeps {
         undo.push(move || follow_mac(previous));
         undo.check(follow_mac(next))?;
         if groups.contains(&ApplyGroup::EdgeServices) {
-            undo.push(|| {
-                reconcile_edge_services(previous, edge_services, dhcp_slot, dhcp6_slot, mac_cache)
-            });
+            let kept = EdgeRollback::keep(dhcp_slot, dhcp6_slot);
+            undo.push(move || kept.undo(previous, edge_services, dhcp_slot, dhcp6_slot, mac_cache));
             undo.check(reconcile_edge_services(
                 next,
                 edge_services,

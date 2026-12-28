@@ -21,7 +21,7 @@ pub use holders::LeaseHolders;
 pub use message::{valid_host_label, valid_hostname, ClientIdentity};
 pub use names::{hostname_key, LeaseNameIndex, MAX_HOSTNAME};
 pub(crate) use pool::OFFER_SECS;
-pub use pool::{save_unlocked, Binding, Held, LeasePool};
+pub use pool::{save_unlocked, Binding, Held, KeptReservations, LeasePool};
 pub use socket::spawn_dhcp;
 pub(crate) use socket::{MAX_REQUEST_BATCH, SHUTDOWN_POLL};
 pub use store::{read_reservations, ReservationSave};

@@ -266,6 +266,13 @@ pub struct LeasePool {
     shared: bool,
 }
 
+/// The static assignments and their file, from [`LeasePool::kept_reservations`].
+pub struct KeptReservations {
+    applied: HashMap<ClientIdentity, (u32, Option<String>)>,
+    unapplied: HashMap<ClientIdentity, (u32, Option<String>)>,
+    file: Option<Arc<OrderedFile>>,
+}
+
 impl LeasePool {
     /// Rechecks what it reads against the current config: an address from an old range reaches
     /// nothing.
@@ -362,6 +369,29 @@ impl LeasePool {
         self.revalidate_loaded_state();
         self.rebuild_indexes();
         Ok(self.stage_reservations())
+    }
+
+    /// The static assignments, for [`LeasePool::restore_reservations`].
+    pub fn kept_reservations(&self) -> KeptReservations {
+        KeptReservations {
+            applied: self.reservations.clone(),
+            unapplied: self.unapplied.clone(),
+            file: self.static_persist.clone(),
+        }
+    }
+
+    /// Undoes a [`LeasePool::reconfigure`] that moved to another static file, as the new file's
+    /// assignments replaced the kept ones. Without a move the file holds every change since.
+    pub fn restore_reservations(&mut self, kept: KeptReservations) {
+        let path = self.static_persist.as_deref().map(OrderedFile::path);
+        if path == kept.file.as_deref().map(OrderedFile::path) {
+            return;
+        }
+        self.reservations = kept.applied;
+        self.unapplied = kept.unapplied;
+        self.static_persist = kept.file;
+        self.revalidate_loaded_state();
+        self.rebuild_indexes();
     }
 
     /// Lets another process serve from the lease file until [`LeasePool::take_lease_file`].

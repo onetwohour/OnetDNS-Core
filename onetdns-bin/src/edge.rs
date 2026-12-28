@@ -600,9 +600,9 @@ pub(crate) fn start_edge_services(
 }
 
 /// Fails without stopping anything when the config is invalid. A service that cannot start leaves
-/// the others to start, and the call fails naming each; the caller must call again with the
-/// previous config. A port is never reopened before the previous thread ends, and the lease pool
-/// is kept, so the control API and the DNS layer see the same pool.
+/// the others to start, and the call fails naming each; the caller undoes it with an
+/// [`EdgeRollback`] kept before. A port is never reopened before the previous thread ends, and a
+/// pool that stays enabled is kept, so the control API and the DNS layer see the same pool.
 pub(crate) fn reconcile_edge_services(
     cfg: &Config,
     services: &JobGroup,
@@ -651,6 +651,49 @@ pub(crate) fn reconcile_edge_services(
     start_missing(&mut running, wanted, |kind, stop| {
         start_edge_service(kind, cfg, dhcp_slot, dhcp6_slot, mac_cache, stop)
     })
+}
+
+/// What a change of the edge services can take away, to put back when it is undone: the lease
+/// pools, which the DNS layer and the control API go on reading, and the static assignments a new
+/// static file replaces.
+pub(crate) struct EdgeRollback {
+    dhcp: Option<(Arc<Mutex<dhcp::LeasePool>>, dhcp::KeptReservations)>,
+    dhcp6: Option<Arc<Mutex<dhcp6::Lease6Pool>>>,
+}
+
+impl EdgeRollback {
+    pub(crate) fn keep(
+        dhcp_slot: &Arc<Mutex<Option<Arc<Mutex<dhcp::LeasePool>>>>>,
+        dhcp6_slot: &Arc<Mutex<Option<Arc<Mutex<dhcp6::Lease6Pool>>>>>,
+    ) -> Self {
+        let dhcp = dhcp_slot.lock_recover().clone().map(|pool| {
+            let reservations = pool.lock_recover().kept_reservations();
+            (pool, reservations)
+        });
+        Self {
+            dhcp,
+            dhcp6: dhcp6_slot.lock_recover().clone(),
+        }
+    }
+
+    /// Puts back what was kept, then runs the services of `previous` with it.
+    pub(crate) fn undo(
+        self,
+        previous: &Config,
+        services: &JobGroup,
+        dhcp_slot: &Arc<Mutex<Option<Arc<Mutex<dhcp::LeasePool>>>>>,
+        dhcp6_slot: &Arc<Mutex<Option<Arc<Mutex<dhcp6::Lease6Pool>>>>>,
+        mac_cache: &crate::os::mac::MacCache,
+    ) -> Result<(), String> {
+        if let Some((pool, reservations)) = self.dhcp {
+            pool.lock_recover().restore_reservations(reservations);
+            dhcp_slot.lock_recover().get_or_insert(pool);
+        }
+        if let Some(pool) = self.dhcp6 {
+            dhcp6_slot.lock_recover().get_or_insert(pool);
+        }
+        reconcile_edge_services(previous, services, dhcp_slot, dhcp6_slot, mac_cache)
+    }
 }
 
 /// Starts each service of `wanted` that is not running. One that fails leaves the rest to start;
@@ -938,6 +981,44 @@ mod tests {
         assert!(
             reads_again(),
             "멈춘 풀이 후임이 저장한 임대를 다시 읽지 않습니다"
+        );
+    }
+
+    #[test]
+    /// The DNS layer and the control API go on reading the pool they were given, so undoing a
+    /// change that turned DHCP off puts the same pool back.
+    fn an_undone_change_that_turned_dhcp_off_puts_the_same_pool_back() {
+        let pool = lease_sync_pool();
+        let identity = dhcp::ClientIdentity::from_text("id:0102").unwrap();
+        let ip = u32::from(std::net::Ipv4Addr::new(192, 168, 1, 100));
+        assert!(pool
+            .lock_recover()
+            .commit(&identity, [2, 0, 0, 0, 0, 1], ip, None));
+        // Without addresses, going back starts no DHCP service.
+        let on = Config {
+            dhcp_enable: true,
+            ..Config::default()
+        };
+        let services = JobGroup::default();
+        services
+            .lock()
+            .register(edge_service_keys(&on).remove(0), Arc::default());
+        let slot = Arc::new(Mutex::new(Some(pool.clone())));
+        let slot6: Arc<Mutex<Option<Arc<Mutex<dhcp6::Lease6Pool>>>>> = Arc::default();
+        let mac_cache = crate::os::mac::MacCache::default();
+
+        let kept = EdgeRollback::keep(&slot, &slot6);
+        let off = reconcile_edge_services(&Config::default(), &services, &slot, &slot6, &mac_cache);
+        assert!(off.is_ok() && slot.lock_recover().is_none());
+        assert!(
+            kept.undo(&on, &services, &slot, &slot6, &mac_cache)
+                .is_err(),
+            "대조군이 무효입니다: 주소가 없는 설정으로 서비스를 띄웠습니다"
+        );
+        let back = slot.lock_recover().clone();
+        assert!(
+            back.is_some_and(|back| Arc::ptr_eq(&back, &pool)),
+            "되돌린 설정이 다른 풀을 만들었습니다"
         );
     }
 

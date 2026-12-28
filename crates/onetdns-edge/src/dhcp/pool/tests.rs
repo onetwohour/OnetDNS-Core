@@ -1078,6 +1078,55 @@ fn reconfigure_reads_the_new_reservation_file() {
     assert!(pool.reservation_ip(&identity).is_some());
 }
 
+#[test]
+/// A failed reload goes back to the settings before it: assignments a new static file replaced
+/// come back, and edits to a file that did not move stay.
+fn an_undone_move_of_the_static_file_brings_the_assignments_back() {
+    let dir = ScratchDir::new();
+    let (kept, listed) = (identity_for(1), identity_for(2));
+    let at = |last| Some(u32::from(Ipv4Addr::new(192, 168, 1, last)));
+    let line = |last: u8| {
+        format!(
+            "{RESERVATION_HEADER}{} 192.168.1.{last}\n",
+            listed.to_text()
+        )
+    };
+    let mut moved = cfg();
+    moved.static_file = Some(static_file(&dir, "moved", &line(60)));
+
+    let mut pool = LeasePool::new(&cfg());
+    pool.add_reservation(kept.clone(), at(50).unwrap(), None)
+        .unwrap()
+        .write()
+        .unwrap();
+    let before = pool.kept_reservations();
+    pool.reconfigure(&moved).unwrap().write().unwrap();
+    assert_eq!(pool.reservation_ip(&kept), None, "대조군이 무효입니다");
+    pool.restore_reservations(before);
+    pool.reconfigure(&cfg()).unwrap().write().unwrap();
+    assert_eq!(
+        pool.reservation_ip(&kept),
+        at(50),
+        "원래 예약이 돌아오지 않았습니다"
+    );
+    assert_eq!(pool.reservation_ip(&listed), None);
+
+    let mut pool = LeasePool::new(&moved);
+    let before = pool.kept_reservations();
+    std::fs::write(moved.static_file.as_ref().unwrap(), line(70)).unwrap();
+    let longer = DhcpConfig {
+        lease_secs: 7200,
+        ..moved.clone()
+    };
+    pool.reconfigure(&longer).unwrap().write().unwrap();
+    pool.restore_reservations(before);
+    assert_eq!(
+        pool.reservation_ip(&listed),
+        at(70),
+        "파일에서 고친 예약을 되돌렸습니다"
+    );
+}
+
 /// The test settings moved to 10.0.0.0/24, where no 192.168.1.0/24 assignment fits.
 fn moved(mut c: DhcpConfig) -> DhcpConfig {
     c.server_ip = Ipv4Addr::new(10, 0, 0, 1);
