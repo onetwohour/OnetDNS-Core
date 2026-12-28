@@ -1,12 +1,15 @@
 class ClusterView extends View {
   icon='cluster';
   reads=['/v1/cluster'];
+  // Cluster status does not come over the stream, so the open view reads it again.
+  refreshMs=5000;
   title(){ return this.t('클러스터'); }
   subtitle(){ return this.t('노드 상태'); }
   help(){ return this.t('노드와 합의 상태'); }
   initial(){ return {cluster:null,forms:{cpKey:'',cpVal:''}}; }
   load(){ return [this.loadCluster()]; }
-  async loadCluster(){const r=await this.apiGet('/v1/cluster/nodes');if(!(r.ok&&r.body))return false;this.setState({cluster:{identity:r.body.identity||null,self:r.body.self||{role:'standalone',listeners:0},peers:(r.body.peers||[]).map(x=>({url:x.url,healthy:x.healthy,role:x.role,rtt:x.rtt_ms,version:x.version}))}});return true;}
+  refresh(){ this.loadCluster(true); }
+  async loadCluster(background){const r=await this.apiGet('/v1/cluster/nodes',background);if(!(r.ok&&r.body))return false;this.setState({cluster:{identity:r.body.identity||null,self:r.body.self||{role:'standalone',listeners:0},peers:(r.body.peers||[]).map(x=>({url:x.url,healthy:x.healthy,role:x.role,rtt:x.rtt_ms,version:x.version}))}});return true;}
   clusterPropose=()=>{const self=this.state.cluster&&this.state.cluster.self;if(this.state.authRole!=='admin'||!self||self.role!=='leader')return this.toastMsg('리더 관리자 노드에서만 설정 동기화 요청을 보낼 수 있습니다',true); const f=this.state.forms; const k=(f.cpKey||'').trim(); if(!k) return this.toastMsg('설정 항목을 입력하세요',true);
     const v=(f.cpVal||'').trim(); const fd=this.app.config.field(k)||{}; let pv=v;
     if(fd.kind==='bool'&&(v==='true'||v==='false'))pv=v==='true';

@@ -899,4 +899,6 @@ I18N.en = {
   "도움말 닫기": "Close help",
   "DHCPv6 서버가 꺼져 있습니다.": "The DHCPv6 server is off.",
   "{time}부터: 아직 시작되지 않은 기간": "From {time}: a period that has not started yet",
+  "태그 {tags}": "Tags {tags}",
+  "이름, 식별자, 필터 사용 여부 외의 항목은 아래 TOML 직접 편집에서 바꿉니다.": "Change anything but the name, identifiers, and filtering switch in Edit TOML directly below.",
 };

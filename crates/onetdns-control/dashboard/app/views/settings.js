@@ -15,6 +15,8 @@ const DEDICATED_HOME = {
   rewrites:'lists', clients:'clients', control_admin_tokens:'tokens', control_readonly_tokens:'tokens',
   ...Object.fromEntries([...QUICK_NUMBERS,...QUICK_SWITCHES,'block_response'].map(key=>[key,'settings-quick']))
 };
+// What a dedicated screen leaves to the TOML editor, for a setting it covers only in part.
+const DEDICATED_REST = {clients:'이름, 식별자, 필터 사용 여부 외의 항목은 아래 TOML 직접 편집에서 바꿉니다.'};
 // The label of the switch that turns serve_stale_secs on and off.
 const SERVE_STALE = '만료된 캐시 응답 제공';
 
@@ -130,8 +132,8 @@ class SettingsView extends View {
    * 화면 절반만 뒤지고도 "없다"고 답한다.
    */
   dedicatedHint(key,label,help,home){
-    const quick=home==='settings-quick',name=quick?this.t('빠른 설정'):this.app.views[home].title();
-    return {key,label,help,
+    const quick=home==='settings-quick',name=quick?this.t('빠른 설정'):this.app.views[home].title(),rest=DEDICATED_REST[key];
+    return {key,label,help:[help,rest&&this.t(rest)].filter(Boolean).join(' '),
       whereLabel:name,
       goLabel:quick?this.t('빠른 설정 열기'):this.tr('{name} 화면으로 이동',{name}),
       onGo:quick?this.openQuickSetting(key):this.app.go(home)};

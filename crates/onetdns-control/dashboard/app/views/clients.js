@@ -57,7 +57,7 @@ class ClientsView extends View {
       tokens:c.tokens.map(id=>{const label=tokenLabel(id);return {id,label,onRevoke:this.revokeToken(c.name,id),revokeLabel:this.tr('{id} 토큰 회수',{id:label})};}),
       onIssue:this.issueToken(c.id),issueLabel:this.tr('{name} 클라이언트에 토큰 발급',{name:c.name}),
       candidates:c.candidates.map(x=>({key:x.mac+'>'+x.newMac,pair:x.mac+' → '+x.newMac,detail:this.tr('호스트 이름 {hostname} · 이전 주소 임대 종료 {when}',{hostname:x.hostname,when:this.app.language.relTime(x.leftAt)}),onReplace:this.replaceMac(c.name,x),replaceLabel:this.tr('{name} 클라이언트의 {mac} 주소를 {newMac} 주소로 바꾸기',{name:c.name,mac:x.mac,newMac:x.newMac})})),
-      tagsArr:c.tags,blockStr:c.blockCount?this.tr('{count}개 규칙',{count:c.blockCount}):this.t('없음'),
+      tagsLabel:c.tags.length?this.tr('태그 {tags}',{tags:c.tags.join(', ')}):'',blockStr:c.blockCount?this.tr('{count}개 규칙',{count:c.blockCount}):this.t('없음'),
       onRemove:this.removeClient(c.id), onToggle:this.toggleClientDisable(c.id),
       filteringEnabled:!c.disable,toggleLabel:this.tr('{name} 필터링',{name:c.name}),removeLabel:this.tr('{name} 클라이언트 삭제',{name:c.name}),
       statusLabel:this.t(c.disable?'필터 꺼짐':'필터 켜짐'), statusColor:c.disable?'var(--muted)':'var(--ok)',
