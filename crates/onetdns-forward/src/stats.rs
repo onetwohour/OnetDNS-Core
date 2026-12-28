@@ -160,7 +160,7 @@ pub struct UpstreamStatReport {
 pub struct ForwardStats {
     pub(crate) labels: Vec<String>,
     pub(crate) keys: Vec<String>,
-    pub(crate) stats: Arc<Vec<UpstreamStat>>,
+    pub(crate) stats: Arc<[Arc<UpstreamStat>]>,
 }
 
 impl ForwardStats {
@@ -172,7 +172,7 @@ impl ForwardStats {
         self.keys
             .iter()
             .zip(self.stats.iter())
-            .filter_map(|(key, stat)| Some((stat, reports.iter().find(|r| &r.key == key)?)))
+            .filter_map(|(key, stat)| Some((&**stat, reports.iter().find(|r| &r.key == key)?)))
     }
 
     /// Restores saved stats, so a restart does not lose what was learned. Fills only upstreams with

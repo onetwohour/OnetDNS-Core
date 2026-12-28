@@ -95,6 +95,7 @@ pub(super) fn build_native_server(
         layers: resolver::ChainLayers {
             block_ttl: block_ttl.clone(),
             dhcp_slot: dhcp_slot.clone(),
+            health_checks: Arc::default(),
             local_ttl: local_ttl.clone(),
             local_only_names: local_only_names.clone(),
             recorder: recorder.clone(),

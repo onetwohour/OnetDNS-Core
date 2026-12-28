@@ -18,7 +18,7 @@ pub use mode::Mode;
 pub use onetdns_core::SecretString;
 pub use settings::validate_acme_request;
 pub use settings::{
-    dns_endpoint_conflicts, parse_oblivious_upstream_path, parse_update_rtype,
+    configured_name_key, dns_endpoint_conflicts, parse_oblivious_upstream_path, parse_update_rtype,
     redact_url_credentials, AclUnlisted, BackendKind, BlockResponseKind, ClientConfig, ConfigError,
     CookieMode, DynamicRecord, EcsMode, KeyExchange, LocalAnswer, LocalZone, LocalZoneKind,
     NotifyTarget, ObliviousUpstreamPath, OhttpRelay, PolicyRule, RaftPeer, Rewrite, ScheduleWindow,

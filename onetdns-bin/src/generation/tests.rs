@@ -768,6 +768,36 @@ fn recursion_shows_no_forwarding_counts() {
 }
 
 #[test]
+fn a_forwarder_built_again_keeps_counting_its_upstreams() {
+    let forwarding = rebinding_config("upstreams = [\"192.0.2.53\"]\n");
+    let handler = QueryHandler::build(forwarding.clone());
+    let replaced = handler.upstream_stats().unwrap();
+    let answered = |ok| {
+        replaced.add(&[onetdns_forward::UpstreamStatReport {
+            label: String::new(),
+            key: replaced.snapshot()[0].key.clone(),
+            queries: ok,
+            ok,
+            fail: 0,
+            ewma_ms: 5.0,
+        }]);
+    };
+    answered(3);
+    let next = Config {
+        upstream_concurrency: forwarding.upstream_concurrency + 1,
+        ..forwarding
+    };
+    assert_eq!(handler.apply(&next, |_| Ok(())), Ok(true));
+    // A query still finishing on the replaced forwarder.
+    answered(2);
+    assert_eq!(
+        handler.upstream_stats().unwrap().snapshot()[0].ok,
+        5,
+        "새 포워더가 같은 업스트림의 통계를 잇지 않았습니다"
+    );
+}
+
+#[test]
 /// A secondary may take a zone as soon as it is served, and would keep it once the old one is back
 /// under a lower serial. A transferred zone that was never saved could not come back at all.
 fn a_change_that_fails_never_serves_its_zones() {

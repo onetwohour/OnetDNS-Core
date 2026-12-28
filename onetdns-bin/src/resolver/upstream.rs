@@ -415,8 +415,10 @@ pub(crate) fn build_client_upstream_routes(
     Ok(routes)
 }
 
+/// Upstreams `previous` also counts keep their stats.
 pub(crate) fn build_forward_backend(
     cfg: &Config,
+    previous: Option<&onetdns_forward::ForwardStats>,
 ) -> Result<
     (
         Arc<onetdns_forward::Forwarder>,
@@ -452,12 +454,15 @@ pub(crate) fn build_forward_backend(
         );
     }
     ensure_upstreams_not_self(cfg, &upstreams, "upstreams")?;
-    let forwarder = onetdns_forward::Forwarder::with_upstreams(
+    let mut forwarder = onetdns_forward::Forwarder::with_upstreams(
         upstreams,
         Duration::from_secs(cfg.query_timeout_secs),
     )
     .with_strategy(forward_strategy(cfg.upstream_strategy))
     .with_parallel_limit(cfg.upstream_concurrency);
+    if let Some(previous) = previous {
+        forwarder = forwarder.with_stats_of(previous);
+    }
     let stats = forwarder.stats_handle();
     Ok((Arc::new(forwarder), stats))
 }

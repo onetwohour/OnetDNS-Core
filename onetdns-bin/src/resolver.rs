@@ -1138,6 +1138,7 @@ pub(crate) struct ChainLayers {
     pub(crate) block_ttl: Arc<std::sync::atomic::AtomicU32>,
     /// None while the DHCPv4 service is off.
     pub(crate) dhcp_slot: Arc<Mutex<Option<Arc<Mutex<dhcp::LeasePool>>>>>,
+    pub(crate) health_checks: Arc<layers::HealthChecks>,
     pub(crate) local_ttl: Arc<std::sync::atomic::AtomicU32>,
     pub(crate) local_only_names: Arc<layers::LocalOnlyNames>,
     /// Logs cache hits; None logs nothing.
@@ -1388,7 +1389,11 @@ impl ChainLayers {
         }
 
         if !plan.dynamic_records.is_empty() {
-            let dl = layers::DynamicRecordLayer::new(chain.clone(), &plan.dynamic_records)?;
+            let dl = layers::DynamicRecordLayer::new(
+                chain.clone(),
+                &plan.dynamic_records,
+                &self.health_checks,
+            )?;
             if !dl.is_empty() {
                 if report {
                     onetdns_core::info!(

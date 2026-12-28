@@ -149,6 +149,10 @@ impl QueryHandler {
         self.generation.slots.forward_stats.lock_recover().is_some()
     }
 
+    pub(super) fn upstream_stats(&self) -> Option<onetdns_forward::ForwardStats> {
+        self.generation.slots.forward_stats.lock_recover().clone()
+    }
+
     /// Hot applies `next`, with `rebind` where the management API reopens its listener. Returns
     /// whether that was possible without a restart.
     pub(super) fn apply(

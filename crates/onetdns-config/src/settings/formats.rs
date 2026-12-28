@@ -4,6 +4,14 @@
 use super::load::ConfigError;
 use crate::toml::Value;
 
+/// The key a configured name is matched by once the chain is built: case and a trailing dot do
+/// not count. None when not a valid name.
+pub fn configured_name_key(raw: &str) -> Option<Vec<u8>> {
+    onetdns_proto::Name::from_str(raw.trim())
+        .ok()
+        .map(|name| name.canonical_key())
+}
+
 pub(super) fn valid_qtype(raw: &str) -> bool {
     matches!(
         raw.trim().to_ascii_uppercase().as_str(),

@@ -22,6 +22,7 @@ fn default_chain() -> DefaultChain {
         layers: ChainLayers {
             block_ttl,
             dhcp_slot: Arc::default(),
+            health_checks: Arc::default(),
             local_ttl,
             local_only_names: Arc::new(layers::LocalOnlyNames::new(true, true, true)),
             recorder: None,

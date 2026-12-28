@@ -247,7 +247,18 @@ pub(crate) fn explain_query(
     .first(&ci)
     .map(|at| &routing[at].upstreams)
     .filter(|upstreams| !upstreams.is_empty());
+    // The dynamic record layer wraps the authority and stub layers; which addresses it answers
+    // depends on health checks, so the preview does not name them.
+    let qname_key = name.canonical_key();
+    let qtype_text = onetdns_proto::RecordType(qtype).text();
+    let dynamic = cfg.dynamic_records.iter().any(|record| {
+        record.qtype == *qtype_text
+            && onetdns_config::configured_name_key(&record.name).as_deref() == Some(&qname_key[..])
+    });
     let (route, resolution) = match decision.as_str() {
+        "allow" | "continue" if dynamic => {
+            ("dynamic_record", "answered by dynamic record".to_string())
+        }
         "allow" | "continue" => match (&authority, stub, profile_upstreams) {
             (Some(origin), _, _) => ("authority", format!("local authoritative zone {origin}")),
             (None, Some(zone), _) => (
@@ -542,22 +553,32 @@ mod tests {
         let cfg = Config::from_toml_str(
             "[[stub_zones]]\nsuffix = \"corp.test\"\nservers = [\"192.0.2.53\"]\n\
              [[stub_zones]]\nsuffix = \"lab.corp.test\"\nservers = [\"192.0.2.54\"]\n\
-             [[clients]]\nname = \"lan\"\nids = [\"192.0.2.0/24\"]\nupstreams = [\"198.51.100.53\"]\n",
+             [[clients]]\nname = \"lan\"\nids = [\"192.0.2.0/24\"]\nupstreams = [\"198.51.100.53\"]\n\
+             [[dynamic_records]]\nname = \"pool.corp.test\"\nvalues = [\"192.0.2.80\"]\n",
         )
         .unwrap();
         let zones = onetdns_authority::ZoneStore::new();
-        let route = |qname: &str| {
+        let ask = |qname: &str, qtype: &str| {
             let out = explain_query(
                 &policy,
                 &filter,
                 &cfg,
                 &zones,
-                &format!("{{\"qname\":\"{qname}\",\"client\":\"192.0.2.1\"}}"),
+                &format!(
+                    "{{\"qname\":\"{qname}\",\"qtype\":\"{qtype}\",\"client\":\"192.0.2.1\"}}"
+                ),
             );
             let j = onetdns_core::json::parse(&out).unwrap();
             let field = |k: &str| j.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
             (field("route"), field("resolution"))
         };
+        let route = |qname: &str| ask(qname, "A");
+        assert_eq!(
+            route("POOL.corp.test.").0,
+            "dynamic_record",
+            "동적 레코드가 stub 영역보다 먼저 답합니다"
+        );
+        assert_eq!(ask("pool.corp.test", "AAAA").0, "stub_zone");
         assert_eq!(
             route("host.corp.test"),
             (

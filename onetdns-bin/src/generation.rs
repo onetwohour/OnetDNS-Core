@@ -585,7 +585,7 @@ impl Generation {
             return Ok((native::ForwardSlot::default(), Vec::new()));
         }
         let (forwarder, stats) =
-            build_forward_backend(&self.cfg).map_err(|error| crate::anyhow!(error))?;
+            build_forward_backend(&self.cfg, None).map_err(|error| crate::anyhow!(error))?;
         let mut upstream_seed = Vec::new();
         if let Some(path) = upstream_stats_path(self.config_path.as_deref()) {
             upstream_seed = load_upstream_stats(&path);

@@ -6,6 +6,14 @@ use std::time::{Duration, Instant};
 
 use onetdns_proto::{Message, Name, RecordType};
 
+/// A layer that shares what its probes find with no other.
+fn layer(
+    inner: Arc<dyn Resolver>,
+    records: &[onetdns_config::DynamicRecord],
+) -> Result<DynamicRecordLayer, String> {
+    DynamicRecordLayer::new(inner, records, &HealthChecks::default())
+}
+
 fn dynrec(mode: &str, values: &[&str]) -> onetdns_config::DynamicRecord {
     onetdns_config::DynamicRecord {
         name: "dyn.test".into(),
@@ -29,7 +37,7 @@ fn failover(count: u8, when_down: WhenDown) -> (DynamicRecordLayer, Arc<Mock>) {
         ..dynrec("failover", &[])
     };
     let mock = Mock::new(7, 0);
-    let layer = DynamicRecordLayer::new(mock.clone(), &[record]).unwrap();
+    let layer = layer(mock.clone(), &[record]).unwrap();
     (layer, mock)
 }
 
@@ -66,9 +74,7 @@ fn answered(layer: &DynamicRecordLayer) -> Vec<u8> {
 #[test]
 fn dynamic_random_picks_configured_value() {
     let mock = Mock::new(9, 0);
-    let layer =
-        DynamicRecordLayer::new(mock.clone(), &[dynrec("random", &["10.0.0.1", "10.0.0.2"])])
-            .unwrap();
+    let layer = layer(mock.clone(), &[dynrec("random", &["10.0.0.1", "10.0.0.2"])]).unwrap();
     let resp = layer.resolve(&query("dyn.test", RecordType::A)).unwrap();
     let ip = first_a(&resp);
     assert!(
@@ -86,9 +92,7 @@ fn dynamic_random_picks_configured_value() {
 fn dynamic_weighted_respects_weight_zero() {
     let mock = Mock::new(9, 0);
 
-    let layer =
-        DynamicRecordLayer::new(mock, &[dynrec("weighted", &["10.0.0.1|0", "10.0.0.2|10"])])
-            .unwrap();
+    let layer = layer(mock, &[dynrec("weighted", &["10.0.0.1|0", "10.0.0.2|10"])]).unwrap();
     for _ in 0..20 {
         let resp = layer.resolve(&query("dyn.test", RecordType::A)).unwrap();
         assert_eq!(first_a(&resp), Ipv4Addr::new(10, 0, 0, 2));
@@ -98,8 +102,7 @@ fn dynamic_weighted_respects_weight_zero() {
 #[test]
 fn dynamic_round_robin_rotates() {
     let mock = Mock::new(9, 0);
-    let layer =
-        DynamicRecordLayer::new(mock, &[dynrec("round_robin", &["10.0.0.1", "10.0.0.2"])]).unwrap();
+    let layer = layer(mock, &[dynrec("round_robin", &["10.0.0.1", "10.0.0.2"])]).unwrap();
     let a = first_a(&layer.resolve(&query("dyn.test", RecordType::A)).unwrap());
     let b = first_a(&layer.resolve(&query("dyn.test", RecordType::A)).unwrap());
     let c = first_a(&layer.resolve(&query("dyn.test", RecordType::A)).unwrap());
@@ -109,7 +112,7 @@ fn dynamic_round_robin_rotates() {
 
 #[test]
 fn failover_without_probing_answers_every_value() {
-    let layer = DynamicRecordLayer::new(
+    let layer = layer(
         Mock::new(9, 0),
         &[dynrec("failover", &["10.0.0.1", "10.0.0.2", "10.0.0.3"])],
     )
@@ -125,7 +128,7 @@ fn probing(target: SocketAddr) -> DynamicRecordLayer {
         values: vec![target.ip().to_string()],
         ..dynrec("failover", &[])
     };
-    DynamicRecordLayer::new(Mock::new(7, 0), &[record]).unwrap()
+    layer(Mock::new(7, 0), &[record]).unwrap()
 }
 
 /// What the round a query starts finds.
@@ -238,6 +241,28 @@ fn addresses_not_probed_yet_count_as_up() {
 }
 
 #[test]
+fn a_chain_built_again_keeps_what_the_probes_found() {
+    let record = |port| onetdns_config::DynamicRecord {
+        probe_port: port,
+        values: vec!["192.0.2.1".into(), "192.0.2.2".into()],
+        ..dynrec("failover", &[])
+    };
+    let health = HealthChecks::default();
+    let build = |port| DynamicRecordLayer::new(Mock::new(7, 0), &[record(port)], &health).unwrap();
+    let running = build(9);
+    probed(&running, uptime_ns(), &[true, false]);
+
+    let rebuilt = build(9);
+    assert_eq!(
+        answered(&rebuilt),
+        [1],
+        "다시 만든 체인이 내려간 주소를 답했다"
+    );
+    let moved = build(10);
+    assert_eq!(answered(&moved), [1, 2], "다른 포트의 결과를 가져왔다");
+}
+
+#[test]
 fn a_query_starts_a_round_only_once_the_last_is_old() {
     let now = uptime_ns();
     let recent = now - Duration::from_secs(1).as_nanos() as u64;
@@ -329,7 +354,7 @@ fn when_down_servfail_fails_the_query() {
 #[test]
 fn dynamic_passthrough_for_other_names() {
     let mock = Mock::new(7, 0);
-    let layer = DynamicRecordLayer::new(mock.clone(), &[dynrec("random", &["10.0.0.1"])]).unwrap();
+    let layer = layer(mock.clone(), &[dynrec("random", &["10.0.0.1"])]).unwrap();
     let resp = layer.resolve(&query("other.test", RecordType::A)).unwrap();
     assert_eq!(first_a(&resp), Ipv4Addr::new(7, 7, 7, 7), "inner로 통과");
     assert_eq!(mock.calls.load(Ordering::SeqCst), 1);
@@ -341,7 +366,7 @@ fn dynamic_record_key_preserves_raw_name_octets() {
     let mock = Mock::new(7, 0);
     let mut record = dynrec("random", &["10.0.0.1"]);
     record.name = "�".into();
-    let layer = DynamicRecordLayer::new(mock.clone(), &[record]).unwrap();
+    let layer = layer(mock.clone(), &[record]).unwrap();
 
     let configured = Message::query(1, Name::from_str("�").unwrap(), RecordType::A);
     assert_eq!(
@@ -367,5 +392,5 @@ fn dynamic_record_key_preserves_raw_name_octets() {
 fn invalid_dynamic_record_cannot_disappear_silently() {
     let mut record = dynrec("random", &["10.0.0.1"]);
     record.name = "bad..name".to_string();
-    assert!(DynamicRecordLayer::new(Mock::new(7, 0), &[record]).is_err());
+    assert!(layer(Mock::new(7, 0), &[record]).is_err());
 }

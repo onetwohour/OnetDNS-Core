@@ -3,12 +3,12 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, OnceLock};
+use std::sync::{mpsc, Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use onetdns_config::{WhenDown, MAX_DYNAMIC_RECORD_VALUES};
 use onetdns_core::poll::{AsSocket, Interest, PacedPoll};
-use onetdns_core::upstream;
+use onetdns_core::{upstream, MutexExt};
 use onetdns_proto::{Message, Name, RData, Record, RecordType};
 
 use super::{answer_message, configured_name_key, outcome_to_option};
@@ -94,7 +94,34 @@ struct Probes {
     when_down: WhenDown,
     /// When the last round of probes started; 0 before the first.
     round: AtomicU64,
-    addresses: Box<[Probe]>,
+    addresses: Box<[Arc<Probe>]>,
+}
+
+/// What the probes found at each target, for every chain of the generation: a chain built again
+/// for an unrelated change does not count an address found down as up.
+#[derive(Default)]
+pub struct HealthChecks {
+    targets: Mutex<HashMap<SocketAddr, Weak<Probe>>>,
+}
+
+impl HealthChecks {
+    /// Only chain builds take the lock.
+    fn probes(&self, targets: impl Iterator<Item = SocketAddr>) -> Box<[Arc<Probe>]> {
+        let mut known = self.targets.lock_recover();
+        known.retain(|_, probe| probe.strong_count() > 0);
+        targets
+            .map(|target| {
+                known
+                    .get(&target)
+                    .and_then(Weak::upgrade)
+                    .unwrap_or_else(|| {
+                        let probe = Arc::new(Probe::new(target));
+                        known.insert(target, Arc::downgrade(&probe));
+                        probe
+                    })
+            })
+            .collect()
+    }
 }
 
 /// Times are when the round started, in nanoseconds of uptime, so the addresses one round found up
@@ -381,10 +408,11 @@ impl DynamicRecordLayer {
     pub fn new(
         inner: Arc<dyn Resolver>,
         cfg: &[onetdns_config::DynamicRecord],
+        health: &HealthChecks,
     ) -> Result<Self, String> {
         let mut records: HashMap<Vec<u8>, Vec<DynRec>> = HashMap::new();
         for (index, r) in cfg.iter().enumerate() {
-            let record = dyn_rec(index, r)?;
+            let record = dyn_rec(index, r, health)?;
             let name_key = configured_name_key(&r.name)
                 .ok_or_else(|| format!("dynamic_records[{index}].name is not a valid DNS name"))?;
             let records_for_name = records.entry(name_key).or_default();
@@ -406,7 +434,11 @@ impl DynamicRecordLayer {
     }
 }
 
-fn dyn_rec(index: usize, r: &onetdns_config::DynamicRecord) -> Result<DynRec, String> {
+fn dyn_rec(
+    index: usize,
+    r: &onetdns_config::DynamicRecord,
+    health: &HealthChecks,
+) -> Result<DynRec, String> {
     let qtype = match r.qtype.as_str() {
         "A" => RecordType::A,
         "AAAA" => RecordType::AAAA,
@@ -441,10 +473,11 @@ fn dyn_rec(index: usize, r: &onetdns_config::DynamicRecord) -> Result<DynRec, St
             name: r.name.clone(),
             when_down: r.when_down,
             round: AtomicU64::new(0),
-            addresses: values
-                .iter()
-                .map(|&(address, _)| Probe::new(SocketAddr::new(address, r.probe_port)))
-                .collect(),
+            addresses: health.probes(
+                values
+                    .iter()
+                    .map(|&(address, _)| SocketAddr::new(address, r.probe_port)),
+            ),
         })),
         other => {
             return Err(format!(

@@ -38,10 +38,10 @@ impl Order {
     /// Orders upstreams by latency average and consecutive failures. Failing upstreams sink but are
     /// never excluded, so they keep a chance to show recovery.
     fn ranked(forwarder: &Forwarder) -> Self {
-        let stats = forwarder.stats.as_slice();
+        let stats = &forwarder.stats[..];
         let len = stats.len();
         // The shared counter is written only while some upstream still lacks samples.
-        let probe_start = if stats.iter().any(UpstreamStat::unmeasured) {
+        let probe_start = if stats.iter().any(|stat| stat.unmeasured()) {
             forwarder.rr.fetch_add(1, Ordering::Relaxed)
         } else {
             0

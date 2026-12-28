@@ -252,6 +252,31 @@ fn query_statistics_penalizes_parseable_servfail() {
     );
     assert_eq!(healthy_stat.failures.load(Ordering::Relaxed), 0);
     assert!(!healthy_stat.unmeasured());
+
+    // Changing only how upstreams are asked keeps what was learned about them, and a query still
+    // finishing on the replaced forwarder counts.
+    let rebuilt = Forwarder::new(vec![failing, healthy], Duration::from_secs(2))
+        .with_strategy(Strategy::Parallel)
+        .with_stats_of(&forwarder.stats_handle());
+    assert_eq!(
+        rebuilt.stats[0].failures.load(Ordering::Relaxed),
+        1,
+        "다시 만든 포워더가 최근 실패를 잊었습니다"
+    );
+    forwarder
+        .resolve(&query("statistics-after-reload.example.com"))
+        .unwrap();
+    assert_eq!(
+        rebuilt.stats_handle().snapshot()[1].ok,
+        2,
+        "교체된 포워더에서 끝난 질의가 빠졌습니다"
+    );
+    let other = Forwarder::new(vec![healthy, failing], Duration::from_secs(2))
+        .with_stats_of(&Forwarder::new(vec![healthy], Duration::from_secs(2)).stats_handle());
+    assert!(
+        other.stats[1].unmeasured(),
+        "다른 상위 서버의 통계를 가져왔습니다"
+    );
 }
 
 #[test]

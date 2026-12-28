@@ -52,7 +52,7 @@ pub struct Forwarder {
     parallel: Arc<Pool<Closures>>,
     /// None uses the system store.
     trust: Option<Arc<TrustStore>>,
-    stats: Arc<Vec<UpstreamStat>>,
+    stats: Arc<[Arc<UpstreamStat>]>,
     /// The reactor can ask every upstream: each straight at its address, in plain DNS, over TLS or
     /// over QUIC.
     reactor: bool,
@@ -75,11 +75,7 @@ impl Forwarder {
     }
 
     pub fn with_upstreams(upstreams: Vec<Upstream>, timeout: Duration) -> Self {
-        let stats = Arc::new(
-            (0..upstreams.len())
-                .map(|_| UpstreamStat::default())
-                .collect::<Vec<_>>(),
-        );
+        let stats = (0..upstreams.len()).map(|_| Arc::default()).collect();
         let quic =
             |up: &Upstream| matches!(up.transport, Transport::Doq { .. } | Transport::Doh3 { .. });
         Self {
@@ -113,6 +109,25 @@ impl Forwarder {
             keys: self.upstreams.iter().map(Upstream::key).collect(),
             stats: self.stats.clone(),
         }
+    }
+
+    /// Upstreams `previous` also counts keep its stats: queries still finishing on the forwarder
+    /// this one replaces count toward them, and what was learned, recent failures too, stays.
+    pub fn with_stats_of(mut self, previous: &ForwardStats) -> Self {
+        self.stats = self
+            .upstreams
+            .iter()
+            .zip(self.stats.iter())
+            .map(|(upstream, fresh)| {
+                let key = upstream.key();
+                previous
+                    .keys
+                    .iter()
+                    .position(|kept| *kept == key)
+                    .map_or_else(|| fresh.clone(), |index| previous.stats[index].clone())
+            })
+            .collect();
+        self
     }
 
     pub fn with_strategy(mut self, s: Strategy) -> Self {

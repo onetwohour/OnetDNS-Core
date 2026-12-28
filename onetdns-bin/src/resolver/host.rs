@@ -90,7 +90,7 @@ fn revocation_dns_servers(cfg: &Config) -> Vec<IpAddr> {
 /// The configured backend, built apart from the one answering queries.
 fn configured_backend(cfg: &Config) -> Result<Arc<dyn native::Resolver>, String> {
     let forward = || {
-        super::upstream::build_forward_backend(cfg).map(|(forwarder, _stats)| {
+        super::upstream::build_forward_backend(cfg, None).map(|(forwarder, _stats)| {
             Arc::new(native::NativeBackend::Forward(forwarder)) as Arc<dyn native::Resolver>
         })
     };

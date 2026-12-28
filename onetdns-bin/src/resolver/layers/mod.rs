@@ -34,7 +34,7 @@ pub use cache_db::{CacheDbLayer, CacheDbScope};
 pub use ddr::{DdrEndpoint, DdrLayer};
 pub use dhcp_dns::DhcpDnsLayer;
 pub(crate) use dhcp_dns::LeaseNameScope;
-pub use dynamic_record::DynamicRecordLayer;
+pub use dynamic_record::{DynamicRecordLayer, HealthChecks};
 pub use ecs::EcsLayer;
 pub use fallback::FallbackLayer;
 pub use ipset::IpsetLayer;
@@ -47,6 +47,7 @@ pub use serve_stale::ServeStaleLayer;
 pub use split::{Route, SplitResolver};
 pub use stub::StubLayer;
 
+use onetdns_config::configured_name_key;
 use onetdns_proto::{DnsClass, Message, Name, Question, Record, RecordType};
 
 use crate::native::ResolveOutcome;
@@ -68,13 +69,6 @@ fn suffix_starts(wire: &[u8]) -> impl Iterator<Item = usize> + '_ {
         next = (len != 0).then(|| start + 1 + usize::from(len));
         Some(start)
     })
-}
-
-/// None when malformed.
-fn configured_name_key(name: &str) -> Option<Vec<u8>> {
-    Name::from_str(name.trim())
-        .ok()
-        .map(|name| name.canonical_key())
 }
 
 /// [`retarget`](crate::cache::retarget) for a response built here.

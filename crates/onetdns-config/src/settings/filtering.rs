@@ -27,18 +27,32 @@ impl Config {
             || self.acl_deny_ids.iter().any(names_mac)
     }
 
-    pub(super) fn check_filtering(&self, soft: &mut Vec<String>) -> Result<(), ConfigError> {
-        if let Some(record) = self
-            .dynamic_records
-            .iter()
-            .find(|record| record.values.len() > MAX_DYNAMIC_RECORD_VALUES)
-        {
-            return Err(ConfigError::Invalid(format!(
-                "Dynamic record '{}' can have at most {MAX_DYNAMIC_RECORD_VALUES} values; {} are set",
-                record.name,
-                record.values.len()
-            )));
+    fn check_dynamic_records(&self) -> Result<(), ConfigError> {
+        let mut records = std::collections::HashSet::new();
+        for (index, record) in self.dynamic_records.iter().enumerate() {
+            let key = super::configured_name_key(&record.name).ok_or_else(|| {
+                ConfigError::Invalid(format!(
+                    "dynamic_records[{index}].name is not a valid DNS name"
+                ))
+            })?;
+            if !records.insert((key, record.qtype.as_str())) {
+                return Err(ConfigError::Invalid(format!(
+                    "dynamic_records[{index}] defines the same name and qtype twice"
+                )));
+            }
+            if record.values.len() > MAX_DYNAMIC_RECORD_VALUES {
+                return Err(ConfigError::Invalid(format!(
+                    "Dynamic record '{}' can have at most {MAX_DYNAMIC_RECORD_VALUES} values; {} are set",
+                    record.name,
+                    record.values.len()
+                )));
+            }
         }
+        Ok(())
+    }
+
+    pub(super) fn check_filtering(&self, soft: &mut Vec<String>) -> Result<(), ConfigError> {
+        self.check_dynamic_records()?;
         if self.block_response == BlockResponseKind::Custom
             && self.block_ipv4.is_none()
             && self.block_ipv6.is_none()
@@ -332,5 +346,36 @@ answer = \"target.example\"
         assert!(saved_with_advisory(toml));
         let toml = "block_response = \"custom\"\nblock_ipv4 = \"0.0.0.0\"\n";
         assert!(Config::from_toml_str(toml).is_ok());
+    }
+
+    #[test]
+    /// The chain matches names without case or a trailing dot, so a config with the same name
+    /// twice would pass here and fail when the chain is built.
+    fn a_name_answered_twice_is_refused() {
+        let dynamic = |second: &str| {
+            Config::from_toml_str(&format!(
+                "dynamic_records = [{{ name = \"pool.example\", values = [\"192.0.2.1\"] }}, {second}]\n"
+            ))
+        };
+        assert!(
+            dynamic("{ name = \"POOL.example.\", qtype = \"A\", values = [\"192.0.2.2\"] }")
+                .is_err(),
+            "같은 이름과 유형의 동적 레코드를 받았습니다"
+        );
+        assert!(dynamic(
+            "{ name = \"pool.example\", qtype = \"AAAA\", values = [\"2001:db8::1\"] }"
+        )
+        .is_ok());
+
+        let stub = |second: &str| {
+            Config::from_toml_str(&format!(
+                "stub_zones = [{{ suffix = \"corp.example\", servers = [\"192.0.2.1\"] }}, {{ suffix = \"{second}\", servers = [\"192.0.2.2\"] }}]\n"
+            ))
+        };
+        assert!(
+            stub("CORP.example.").is_err(),
+            "같은 stub 접미사를 받았습니다"
+        );
+        assert!(stub("lab.corp.example").is_ok());
     }
 }

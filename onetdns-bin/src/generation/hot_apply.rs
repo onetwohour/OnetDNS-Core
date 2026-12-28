@@ -559,11 +559,8 @@ impl HotApplyDeps {
         if !rebuilt {
             return Ok(None);
         }
-        let (forwarder, stats) = build_forward_backend(next)?;
-        if let Some(previous) = self.forward_stats.lock_recover().as_ref() {
-            stats.seed(&previous.snapshot());
-        }
-        Ok(Some((forwarder, stats)))
+        let previous = self.forward_stats.lock_recover().clone();
+        build_forward_backend(next, previous.as_ref()).map(Some)
     }
 
     /// The zone store and NOTIFY targets of a changed authority config.

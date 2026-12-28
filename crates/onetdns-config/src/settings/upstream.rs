@@ -192,6 +192,18 @@ impl Config {
                 z.suffix
             )));
         }
+        let mut suffixes = std::collections::HashSet::new();
+        for zone in &self.stub_zones {
+            let key = super::configured_name_key(&zone.suffix).ok_or_else(|| {
+                ConfigError::Invalid(format!("Invalid stub zone name: {}", zone.suffix))
+            })?;
+            if !suffixes.insert(key) {
+                return Err(ConfigError::Invalid(format!(
+                    "Duplicate stub zone name: {}",
+                    zone.suffix
+                )));
+            }
+        }
 
         if let Some(c) = self.clients.iter().find(|c| {
             !c.upstreams.is_empty()
