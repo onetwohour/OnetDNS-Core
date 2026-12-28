@@ -369,11 +369,7 @@ fn bench_split_local_outside_cache_vs_cached_wire_hit() {
             let cache =
                 crate::cache::CacheLayer::new(Arc::new(FixedAnswer), 64, 1, 0, 86_400, 0, 86_400);
             let handle = cache.handle();
-            let wire_cache = (mode == 1).then(|| {
-                let slot = Arc::new(std::sync::OnceLock::new());
-                let _ = slot.set(handle.clone());
-                slot
-            });
+            let wire_cache = (mode == 1).then(|| handle.clone());
             let local = crate::resolver::layers::LocalAddressLayer::new(
                 Arc::new(cache),
                 addresses,
@@ -464,12 +460,10 @@ fn split_local_fixed_wire_rejects_late_old_ttl_generation() {
     );
     let cache = crate::cache::CacheLayer::new(Arc::new(FixedAnswer), 64, 1, 0, 86_400, 0, 86_400);
     let handle = cache.handle();
-    let wire_cache = Arc::new(std::sync::OnceLock::new());
-    let _ = wire_cache.set(handle.clone());
     let local = crate::resolver::layers::LocalAddressLayer::new(
         Arc::new(cache),
         addresses,
-        Some(wire_cache),
+        Some(handle.clone()),
     );
     let server = NativeServer::new(
         shared_filter(SnapshotCell::from_pointee(
@@ -582,12 +576,10 @@ fn outer_override_is_not_mislabeled_as_local_wire() {
     );
     let cache = crate::cache::CacheLayer::new(Arc::new(FixedAnswer), 64, 1, 0, 86_400, 0, 86_400);
     let handle = cache.handle();
-    let wire_cache = Arc::new(std::sync::OnceLock::new());
-    let _ = wire_cache.set(handle.clone());
     let local = crate::resolver::layers::LocalAddressLayer::new(
         Arc::new(cache),
         addresses,
-        Some(wire_cache),
+        Some(handle.clone()),
     );
     let stub = crate::resolver::layers::StubLayer::new(
         Arc::new(local),

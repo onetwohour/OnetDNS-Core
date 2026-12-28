@@ -38,6 +38,7 @@ fn status() -> Status {
         ],
         upstreams: vec![UpstreamStatReport {
             label: "1.1.1.1:53".to_string(),
+            key: String::new(),
             queries: 10,
             ok: 9,
             fail: 1,
@@ -352,6 +353,7 @@ fn short_panels_say_how_many_rows_they_left_out() {
     status.upstreams = (1..=3)
         .map(|n| UpstreamStatReport {
             label: format!("10.0.0.{n}:53"),
+            key: String::new(),
             queries: 1,
             ok: 1,
             fail: 0,
@@ -377,6 +379,7 @@ fn a_count_of_rows_left_out_is_never_cut() {
     let upstreams: Vec<UpstreamStatReport> = (0..15)
         .map(|n| UpstreamStatReport {
             label: format!("10.0.0.{n}:53"),
+            key: String::new(),
             queries: 1,
             ok: 1,
             fail: 0,
@@ -522,6 +525,7 @@ fn long_upstream_names_are_cut() {
     assert_eq!(clipped("가나다", 4), "가…");
     let upstream = UpstreamStatReport {
         label: "https://a-very-long-resolver-name.example/dns-query".to_string(),
+        key: String::new(),
         queries: 10,
         ok: 10,
         fail: 0,
@@ -537,6 +541,7 @@ fn long_upstream_names_are_cut() {
 fn narrow_screens_keep_upstream_names_before_figures() {
     let upstream = UpstreamStatReport {
         label: "https://dns.example/dns-query".to_string(),
+        key: String::new(),
         queries: 10,
         ok: 9,
         fail: 1,
@@ -640,6 +645,7 @@ fn the_rate_graph_scales_to_its_peak() {
 fn upstreams_are_colored_by_how_often_they_fail() {
     let upstream = |ok, fail| UpstreamStatReport {
         label: "u".to_string(),
+        key: String::new(),
         queries: ok + fail,
         ok,
         fail,

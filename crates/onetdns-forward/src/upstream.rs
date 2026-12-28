@@ -181,6 +181,15 @@ impl Upstream {
         }
     }
 
+    /// Tells apart upstreams with the same label, which names a TLS or DNSCrypt server and leaves
+    /// out the address it is reached at.
+    pub fn key(&self) -> String {
+        match self.transport {
+            Transport::Udp | Transport::Tcp => self.label(),
+            _ => format!("{} {}", self.label(), self.endpoint),
+        }
+    }
+
     /// Transport and address, for logs and stats.
     pub fn label(&self) -> String {
         match &self.transport {

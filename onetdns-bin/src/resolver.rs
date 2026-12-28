@@ -1050,8 +1050,6 @@ pub(crate) struct ChainLayers {
     /// Logs cache hits; None logs nothing.
     pub(crate) recorder: Option<onetdns_control::Recorder>,
     pub(crate) shutdown: Arc<std::sync::atomic::AtomicBool>,
-    /// The cache Split local address answers go into for the wire path.
-    pub(crate) split_local_wire_cache: Arc<std::sync::OnceLock<cache::CacheHandle>>,
     pub(crate) zone_store: Arc<SnapshotCell<onetdns_authority::ZoneStore>>,
 }
 
@@ -1072,7 +1070,8 @@ impl ChainLayers {
         // layer-order:begin
         let chain = self.wrap_below_cache(plan, base, report, &kind, shared_cache)?;
         let (chain, response_cache) = self.wrap_cache(plan, chain);
-        let chain = self.wrap_above_cache(plan, chain, report, split_local_addresses)?;
+        let chain =
+            self.wrap_above_cache(plan, chain, report, split_local_addresses, &response_cache)?;
         // layer-order:end
         Ok((chain, response_cache))
     }
@@ -1098,12 +1097,13 @@ impl ChainLayers {
 
         if let Some(fallback) = &plan.fallback {
             let upstreams = fallback.upstreams("fallback_upstreams")?;
-            if !upstreams.is_empty() {
-                let fallback: Arc<dyn native::Resolver> = Arc::new(native::NativeBackend::forward(
-                    fallback.forwarder(upstreams),
-                ));
-                base = Arc::new(layers::FallbackLayer::new(base, fallback));
+            if upstreams.is_empty() {
+                return Err("None of the fallback upstream DNS servers could be resolved".into());
             }
+            let fallback: Arc<dyn native::Resolver> = Arc::new(native::NativeBackend::forward(
+                fallback.forwarder(upstreams),
+            ));
+            base = Arc::new(layers::FallbackLayer::new(base, fallback));
         }
 
         // Added after the fallback upstreams are wrapped, so whichever upstream answered, only
@@ -1225,6 +1225,7 @@ impl ChainLayers {
         mut chain: Arc<dyn native::Resolver>,
         report: bool,
         split_local_addresses: bool,
+        response_cache: &cache::CacheHandle,
     ) -> Result<Arc<dyn native::Resolver>, String> {
         if split_local_addresses && (!plan.local_a.is_empty() || !plan.local_aaaa.is_empty()) {
             let addresses = layers::LocalAddressTable::new(
@@ -1235,7 +1236,7 @@ impl ChainLayers {
             chain = Arc::new(layers::LocalAddressLayer::new(
                 chain,
                 Arc::new(addresses),
-                Some(self.split_local_wire_cache.clone()),
+                Some(response_cache.clone()),
             ));
         }
 

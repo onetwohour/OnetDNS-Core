@@ -110,6 +110,7 @@ impl Forwarder {
     pub fn stats_handle(&self) -> ForwardStats {
         ForwardStats {
             labels: self.labels.iter().map(|label| label.to_string()).collect(),
+            keys: self.upstreams.iter().map(Upstream::key).collect(),
             stats: self.stats.clone(),
         }
     }

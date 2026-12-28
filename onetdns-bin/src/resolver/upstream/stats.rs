@@ -63,8 +63,9 @@ pub(crate) fn upstream_stats_json(reports: &[onetdns_forward::UpstreamStatReport
         .iter()
         .map(|r| {
             format!(
-                "{{\"label\":{},\"queries\":{},\"ok\":{},\"fail\":{},\"ewma_ms\":{:.1}}}",
+                "{{\"label\":{},\"key\":{},\"queries\":{},\"ok\":{},\"fail\":{},\"ewma_ms\":{:.1}}}",
                 onetdns_core::json::escape(&r.label),
+                onetdns_core::json::escape(&r.key),
                 r.queries,
                 r.ok,
                 r.fail,
@@ -120,12 +121,16 @@ pub(crate) fn parse_upstream_stats(
                     .map_or(Some(0), Json::as_u64)
                     .ok_or_else(|| malformed(key))
             };
-            Ok(onetdns_forward::UpstreamStatReport {
-                label: report
-                    .get("label")
+            let text = |key| {
+                report
+                    .get(key)
                     .map_or(Some(""), Json::as_str)
-                    .ok_or_else(|| malformed("label"))?
-                    .to_string(),
+                    .map(str::to_string)
+                    .ok_or_else(|| malformed(key))
+            };
+            Ok(onetdns_forward::UpstreamStatReport {
+                label: text("label")?,
+                key: text("key")?,
                 queries: count("queries")?,
                 ok: count("ok")?,
                 fail: count("fail")?,
@@ -147,7 +152,7 @@ pub(crate) fn observed_since(
 ) -> Vec<onetdns_forward::UpstreamStatReport> {
     now.into_iter()
         .map(|mut report| {
-            if let Some(seen) = since.iter().find(|seen| seen.label == report.label) {
+            if let Some(seen) = since.iter().find(|seen| seen.key == report.key) {
                 report.queries = report.queries.saturating_sub(seen.queries);
                 report.ok = report.ok.saturating_sub(seen.ok);
                 report.fail = report.fail.saturating_sub(seen.fail);
@@ -231,6 +236,7 @@ mod tests {
         let path = dir.join(UPSTREAM_STATS_FILE);
         let reports = vec![onetdns_forward::UpstreamStatReport {
             label: "tls://dns.example".to_string(),
+            key: "tls://dns.example 192.0.2.1:853".to_string(),
             queries: 42,
             ok: 40,
             fail: 2,
@@ -240,6 +246,7 @@ mod tests {
         let loaded = load_upstream_stats(&path);
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].label, "tls://dns.example");
+        assert_eq!(loaded[0].key, "tls://dns.example 192.0.2.1:853");
         assert_eq!(loaded[0].queries, 42);
         assert_eq!(loaded[0].ok, 40);
         assert_eq!(loaded[0].fail, 2);

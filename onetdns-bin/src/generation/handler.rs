@@ -78,7 +78,6 @@ pub(super) fn build_native_server(
     let timeout = Duration::from_secs(cfg.query_timeout_secs);
     let block_ttl = Arc::new(std::sync::atomic::AtomicU32::new(cfg.blocked_response_ttl));
     let local_ttl = Arc::new(std::sync::atomic::AtomicU32::new(cfg.local_ttl));
-    let split_local_wire_cache = Arc::new(std::sync::OnceLock::new());
 
     let plan = resolver::ChainPlan::new(cfg);
 
@@ -100,7 +99,6 @@ pub(super) fn build_native_server(
             local_only_names: local_only_names.clone(),
             recorder: recorder.clone(),
             shutdown,
-            split_local_wire_cache: split_local_wire_cache.clone(),
             zone_store: zones.store.clone(),
         },
         cache_slot: cache_slot.clone(),
@@ -150,7 +148,6 @@ pub(super) fn build_native_server(
     let authority_wire_path = Some(zones.store.clone());
 
     let wire_fast_path = cache_slot.lock_recover().clone().map(|response_cache| {
-        let _ = split_local_wire_cache.set(response_cache.clone());
         (
             cache::wire::WireEntryFactory::new(cfg.min_ttl, cfg.max_ttl),
             response_cache,

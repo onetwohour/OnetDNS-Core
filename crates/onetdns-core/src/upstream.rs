@@ -48,24 +48,45 @@ impl<S> Socket<S> {
     /// Runs `open` in a free place. It fails with `QuotaExceeded` while no place is free, opening
     /// nothing, and when the host has no socket to give: either way no server was asked.
     fn open(open: impl FnOnce() -> io::Result<S>) -> io::Result<Self> {
-        let place = OPEN.take(limit()).ok_or_else(|| {
+        Self::open_in(&OPEN, limit(), open)
+    }
+
+    fn open_in(
+        places: &'static Places,
+        limit: usize,
+        open: impl FnOnce() -> io::Result<S>,
+    ) -> io::Result<Self> {
+        let place = places.take(limit).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::QuotaExceeded,
                 "Too many sockets to upstream servers are already open",
             )
         })?;
-        let socket = open().map_err(|error| {
-            if host_out_of_sockets(&error) {
-                io::Error::new(io::ErrorKind::QuotaExceeded, error)
-            } else {
-                error
-            }
-        })?;
         Ok(Self {
-            socket,
+            socket: opened(open)?,
             _place: place,
         })
     }
+}
+
+impl Socket<TcpStream> {
+    /// Starts connecting to `addr` in this socket's place and closes the socket, so a connection
+    /// that failed makes way for its replacement even when no other place is free.
+    pub fn reconnect(&mut self, addr: SocketAddr, source: SocketAddr) -> io::Result<()> {
+        self.socket = opened(|| crate::tcp::start_connect(addr, source))?;
+        Ok(())
+    }
+}
+
+/// Runs `open`, telling a host out of sockets apart as `QuotaExceeded`.
+fn opened<S>(open: impl FnOnce() -> io::Result<S>) -> io::Result<S> {
+    open().map_err(|error| {
+        if host_out_of_sockets(&error) {
+            io::Error::new(io::ErrorKind::QuotaExceeded, error)
+        } else {
+            error
+        }
+    })
 }
 
 /// Out of descriptors, in the process or the system, or of kernel memory for socket buffers: the
@@ -147,5 +168,24 @@ impl<S: std::os::windows::io::AsSocket> std::os::windows::io::AsSocket for Socke
 impl<S: std::os::windows::io::AsRawSocket> std::os::windows::io::AsRawSocket for Socket<S> {
     fn as_raw_socket(&self) -> std::os::windows::io::RawSocket {
         self.socket.as_raw_socket()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_socket_reconnects_in_its_own_place() {
+        static PLACES: Places = Places::new();
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let source = SocketAddr::from(([0, 0, 0, 0], 0));
+        let start = || crate::tcp::start_connect(addr, source);
+        let mut socket = Socket::open_in(&PLACES, 1, start).unwrap();
+        assert!(Socket::open_in(&PLACES, 1, start).is_err());
+        socket
+            .reconnect(addr, source)
+            .expect("자리가 모두 찼다고 실패한 연결을 바꾸지 못했습니다");
     }
 }

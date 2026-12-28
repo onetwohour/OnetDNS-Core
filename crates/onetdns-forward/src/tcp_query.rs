@@ -117,9 +117,8 @@ impl TcpExchange {
                 reason = ?error,
                 "Could not reuse the existing connection; retrying on a new one"
             );
-            match Conn::open(self.bind, self.upstream, self.deadline) {
-                Ok(conn) => self.conn = conn,
-                Err(error) => return Some(Err(error)),
+            if let Err(error) = self.conn.reopen(self.bind, self.upstream, self.deadline) {
+                return Some(Err(error));
             }
         }
     }
@@ -164,6 +163,23 @@ impl Conn {
             until: deadline,
             step: Step::Connecting,
         })
+    }
+
+    /// A new connection in this one's socket place, which it needs no free place for.
+    fn reopen(
+        &mut self,
+        bind: SocketAddr,
+        upstream: SocketAddr,
+        deadline: Instant,
+    ) -> Result<(), ForwardError> {
+        if Instant::now() >= deadline {
+            return Err(ForwardError::Timeout);
+        }
+        self.stream.reconnect(upstream, bind).map_err(io_err)?;
+        self.kept = false;
+        self.until = deadline;
+        self.step = Step::Connecting;
+        Ok(())
     }
 
     /// Ok(None) once the socket has nothing more to give for now. The deadline is checked between

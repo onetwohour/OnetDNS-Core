@@ -251,7 +251,7 @@ fn query_statistics_penalizes_parseable_servfail() {
         "SERVFAIL은 성공으로 집계하면 안 됨"
     );
     assert_eq!(healthy_stat.failures.load(Ordering::Relaxed), 0);
-    assert!(healthy_stat.samples.load(Ordering::Relaxed) >= 1);
+    assert!(!healthy_stat.unmeasured());
 }
 
 #[test]
@@ -273,9 +273,8 @@ fn an_upstream_not_asked_for_want_of_a_socket_keeps_its_record() {
     );
     assert!(settled.is_none());
     let stat = &forwarder.stats[0];
-    assert_eq!(
-        stat.samples.load(Ordering::Relaxed),
-        0,
+    assert!(
+        stat.unmeasured(),
         "묻지 못한 상위 서버의 기록이 바뀌었습니다"
     );
     assert_eq!(stat.failures.load(Ordering::Relaxed), 0);

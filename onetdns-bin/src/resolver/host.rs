@@ -126,6 +126,10 @@ fn recursive_backend(cfg: &Config) -> Arc<dyn native::Resolver> {
     })
 }
 
+/// How long addresses of one family wait for the other's: RFC 8305's Resolution Delay. Waiting the
+/// whole timeout would leave the request no time to connect to the addresses at hand.
+const RESOLUTION_DELAY: Duration = Duration::from_millis(50);
+
 /// Asks for A and AAAA at once and stops at `timeout`, which can be shorter than the backend's
 /// own. A lookup still running then ends at the backend's timeout and its answer is dropped.
 fn resolve_host_addresses(
@@ -157,8 +161,12 @@ fn resolve_host_addresses(
     let mut addresses = Vec::new();
     let mut ttl: Option<u32> = None;
     let mut timed_out = false;
+    let mut wait_until = deadline;
     for _ in qtypes {
-        let response = onetdns_core::tcp::time_left(deadline)
+        if !addresses.is_empty() {
+            wait_until = wait_until.min(std::time::Instant::now() + RESOLUTION_DELAY);
+        }
+        let response = onetdns_core::tcp::time_left(wait_until)
             .ok()
             .and_then(|left| responses.recv_timeout(left).ok());
         let Some(response) = response else {
@@ -290,6 +298,42 @@ mod tests {
                 .unwrap();
         assert_eq!(addresses, [IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7))]);
         assert_eq!(ttl, 5, "별칭이 바뀐 뒤에도 옛 주소를 쓰게 됩니다");
+    }
+
+    /// Answers A at once and AAAA only after `AAAA_DELAY`.
+    struct SlowAaaa;
+
+    const AAAA_DELAY: Duration = Duration::from_secs(3);
+
+    impl native::Resolver for SlowAaaa {
+        fn resolve(&self, request: &onetdns_proto::Message) -> Option<onetdns_proto::Message> {
+            let question = request.questions.first()?;
+            let mut response = request.clone();
+            response.header.response = true;
+            if question.qtype == onetdns_proto::RecordType::AAAA {
+                std::thread::sleep(AAAA_DELAY);
+                return Some(response);
+            }
+            response.answers.push(onetdns_proto::Record::new(
+                question.name.clone(),
+                300,
+                onetdns_proto::RData::A(Ipv4Addr::new(192, 0, 2, 8)),
+            ));
+            Some(response)
+        }
+    }
+
+    #[test]
+    fn addresses_at_hand_do_not_wait_for_the_other_family() {
+        let resolver: Arc<dyn native::Resolver> = Arc::new(SlowAaaa);
+        let started = std::time::Instant::now();
+        let (addresses, _) =
+            resolve_host_addresses(&resolver, "slow.example", "test", AAAA_DELAY * 2).unwrap();
+        assert_eq!(addresses, [IpAddr::V4(Ipv4Addr::new(192, 0, 2, 8))]);
+        assert!(
+            started.elapsed() < AAAA_DELAY,
+            "AAAA를 기다리느라 연결할 시간을 다 썼습니다"
+        );
     }
 
     #[test]

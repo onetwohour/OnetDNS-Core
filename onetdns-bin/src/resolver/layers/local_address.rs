@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, Ipv6Addr};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use onetdns_proto::{Message, Name, RData, Record, RecordType};
 
@@ -82,14 +82,14 @@ impl LocalAddressTable {
 pub struct LocalAddressLayer {
     inner: Arc<dyn Resolver>,
     addresses: Arc<LocalAddressTable>,
-    wire_cache: Option<Arc<OnceLock<crate::cache::CacheHandle>>>,
+    wire_cache: Option<crate::cache::CacheHandle>,
 }
 
 impl LocalAddressLayer {
     pub fn new(
         inner: Arc<dyn Resolver>,
         addresses: Arc<LocalAddressTable>,
-        wire_cache: Option<Arc<OnceLock<crate::cache::CacheHandle>>>,
+        wire_cache: Option<crate::cache::CacheHandle>,
     ) -> Self {
         Self {
             inner,
@@ -109,7 +109,7 @@ impl Resolver for LocalAddressLayer {
             return ResolveOutcome::Failure(ResolveFailure::Permanent(None));
         };
         if let Some((answers, ttl)) = self.addresses.local_answer(&q.name, q.qtype) {
-            if let Some(cache) = self.wire_cache.as_ref().and_then(|slot| slot.get()) {
+            if let Some(cache) = &self.wire_cache {
                 cache.ensure_local_wire_candidate(req);
             }
             let mut response = answer_message(req.header.id, q.name.clone(), q.qtype, answers);

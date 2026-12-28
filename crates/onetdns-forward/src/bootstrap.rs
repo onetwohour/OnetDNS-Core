@@ -20,8 +20,20 @@ pub fn resolve_via_bootstrap(
     bootstrap: &[std::net::IpAddr],
     timeout: Duration,
 ) -> Option<(std::net::IpAddr, u32)> {
+    let servers: Vec<SocketAddr> = bootstrap
+        .iter()
+        .map(|&ip| SocketAddr::new(ip, 53))
+        .collect();
+    resolve_via(host, &servers, timeout)
+}
+
+fn resolve_via(
+    host: &str,
+    servers: &[SocketAddr],
+    timeout: Duration,
+) -> Option<(std::net::IpAddr, u32)> {
     use onetdns_proto::{Name, RecordType};
-    if bootstrap.is_empty() {
+    if servers.is_empty() {
         return None;
     }
     let deadline = deadline_after(timeout);
@@ -33,14 +45,18 @@ pub fn resolve_via_bootstrap(
             return None;
         }
         let mut cname: Option<(Name, u32)> = None;
-        for qtype in [RecordType::A, RecordType::AAAA] {
+        for (round, qtype) in [RecordType::A, RecordType::AAAA].into_iter().enumerate() {
             let q = Message::query(0, current.clone(), qtype);
-            for &bip in bootstrap {
+            for (index, &server) in servers.iter().enumerate() {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
                     return None;
                 }
-                let Ok(resp) = query_server(SocketAddr::new(bip, 53), &q, remaining) else {
+                // Each try left gets an even share, so a server that does not answer leaves the
+                // others their turn.
+                let tries_left = (2 - round) * servers.len() - index;
+                let share = remaining / u32::try_from(tries_left).unwrap_or(u32::MAX);
+                let Ok(resp) = query_server(server, &q, share) else {
                     continue;
                 };
                 let (address, next) = bootstrap_answer(&resp, &current, qtype);
@@ -227,6 +243,21 @@ mod tests {
         assert_eq!(
             bootstrap_answer(&response, &start, RecordType::A),
             (None, None)
+        );
+    }
+
+    #[test]
+    fn a_server_that_does_not_answer_leaves_the_next_one_time() {
+        let silent = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
+        let servers = [
+            silent.local_addr().unwrap(),
+            crate::testing::mock_udp(Ipv4Addr::new(192, 0, 2, 53)),
+        ];
+        let found = resolve_via("resolver.example", &servers, Duration::from_millis(800));
+        assert_eq!(
+            found.map(|(address, _)| address),
+            Some("192.0.2.53".parse().unwrap()),
+            "응답 없는 첫 서버가 기한을 다 썼습니다"
         );
     }
 

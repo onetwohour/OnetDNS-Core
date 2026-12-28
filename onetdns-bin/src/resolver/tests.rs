@@ -26,7 +26,6 @@ fn default_chain() -> DefaultChain {
             local_only_names: Arc::new(layers::LocalOnlyNames::new(true, true, true)),
             recorder: None,
             shutdown,
-            split_local_wire_cache: Arc::default(),
             zone_store: Arc::new(SnapshotCell::new(Arc::new(
                 onetdns_authority::ZoneStore::new(),
             ))),
@@ -56,6 +55,13 @@ fn preparing_a_chain_leaves_the_running_one_alone() {
     let mut broken = cfg.clone();
     broken.fallback_upstreams = vec!["127.0.0.1:5399".to_string()];
     assert!(chain.prepare(&ChainPlan::new(&broken)).is_err());
+    // Applied, it would drop the fallback the running chain has.
+    broken.fallback_upstreams = vec!["tls://dns.example".to_string()];
+    broken.bootstrap.clear();
+    assert!(
+        chain.prepare(&ChainPlan::new(&broken)).is_err(),
+        "예비 업스트림을 하나도 풀지 못했는데 적용됐습니다"
+    );
     drop(chain.prepare(&ChainPlan::new(&cfg)).unwrap());
 
     let slot = chain.cache_slot.lock_recover().clone().unwrap();
@@ -281,6 +287,42 @@ fn validation_wraps_every_forwarding_base() {
             "{label}"
         );
     }
+}
+
+#[test]
+/// A config change brings a new response cache; marking another would leave the wire path
+/// building local answers again on every query.
+fn split_local_answers_mark_the_cache_of_their_own_chain() {
+    let mut cfg = forward_config();
+    cfg.local_a = vec![("router.lan".to_string(), "192.168.1.1".parse().unwrap())];
+    let chain = default_chain();
+    let (resolver, cache) = chain
+        .layers
+        .wrap_common_layers(
+            &ChainPlan::new(&cfg),
+            Arc::new(CdRecorder(Mutex::default())),
+            false,
+            true,
+            ChainBase::Route {
+                upstreams: "192.0.2.9".to_string(),
+                anchors: None,
+            },
+            None,
+        )
+        .unwrap();
+    let query = onetdns_proto::Message::query(
+        7,
+        onetdns_proto::Name::from_str("router.lan.").unwrap(),
+        onetdns_proto::RecordType::A,
+    );
+    assert!(resolver.resolve(&query).is_some());
+    let key = crate::cache::NormalizedRequestKey::from_request(&query).unwrap();
+    assert!(
+        cache
+            .wire_candidate(key.as_slice(), onetdns_core::Uptime::now())
+            .is_some(),
+        "로컬 주소 답이 이 체인의 캐시에 표시되지 않았습니다"
+    );
 }
 
 #[test]
