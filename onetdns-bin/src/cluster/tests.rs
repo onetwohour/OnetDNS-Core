@@ -619,6 +619,45 @@ fn a_revert_this_node_cannot_run_is_saved_and_reported() {
 }
 
 #[test]
+/// The leader saves a request before it proposes it, so a node that stopped in between would keep
+/// a change the cluster never took.
+fn a_request_the_last_run_left_pending_is_reverted() {
+    use onetdns_core::json::Json;
+    let dir = ScratchDir::new();
+    let file_path = dir.join("raft-pending.toml");
+    let request = "blocked_response_ttl = 20\ncache_size = 512\n";
+    std::fs::write(&file_path, request).unwrap();
+    let mut agreed = RaftConfigSnapshot::default();
+    agreed.merge(vec![("cache_size".to_string(), Json::Num(256.0))]);
+    let context = RaftApplyContext::new(
+        Some(file_path.clone()),
+        Arc::new(Mutex::new(None)),
+        Arc::new(Mutex::new(None)),
+        RaftGenerationApply {
+            reload: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            hot_apply: Arc::new(|_, _| panic!("a start applies nothing")),
+        },
+        agreed,
+    );
+    let record = RequestRecord::path(&file_path);
+
+    drop(RequestRecord::record(&file_path, "blocked_response_ttl = 10\n").unwrap());
+    assert!(!record.exists(), "끝난 요청의 기록이 남았습니다");
+    RequestRecord::record(&file_path, "blocked_response_ttl = 10\n")
+        .unwrap()
+        .keep();
+    context.revert_pending().unwrap();
+    let text = Config::from_toml_str(&std::fs::read_to_string(&file_path).unwrap()).unwrap();
+    assert_eq!(
+        (text.blocked_response_ttl, text.cache_size),
+        (10, 256),
+        "지난 실행이 끝내지 못한 요청이 파일에 남았습니다"
+    );
+    assert!(!record.exists());
+    context.revert_pending().unwrap();
+}
+
+#[test]
 fn an_entry_that_would_not_apply_here_is_refused_before_it_is_proposed() {
     let dir = ScratchDir::new();
     use onetdns_core::json::Json;

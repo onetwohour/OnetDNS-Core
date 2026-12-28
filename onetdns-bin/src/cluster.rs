@@ -17,8 +17,8 @@ use crate::config::edit::{
 };
 use crate::config::keys;
 use crate::config::{
-    apply_config_edit_smart_locked, changed_config_keys, config_write_lock, ConfigApplyMode,
-    ConfigWriteGuard, EditOrigin, HotConfigApply,
+    apply_config_edit_smart_locked, changed_config_keys, config_write_lock, write_config_text,
+    ConfigApplyMode, ConfigWriteGuard, EditOrigin, HotConfigApply,
 };
 use crate::generation::ConfigTextSlot;
 
@@ -122,6 +122,45 @@ impl RaftApplyContext {
         Ok(changed_during_start)
     }
 
+    /// `current` with each key that differs between `before` and `after` set back: to the value the
+    /// cluster agreed on, or to its value in `before` where the cluster never set one.
+    fn reverted(&self, before: &str, after: &str, current: &str) -> Result<String, String> {
+        let agreed = self.state.lock_recover();
+        let keys = changed_config_keys(before, after)?;
+        let patch: Vec<_> = keys
+            .iter()
+            .filter_map(|key| Some((key.clone(), agreed.values.get(key)?.clone())))
+            .collect();
+        let own: Vec<&str> = keys
+            .iter()
+            .filter(|key| !agreed.values.contains_key(*key))
+            .map(String::as_str)
+            .collect();
+        copy_config_keys(&raft_patch_edit(current, &patch)?, before, &own)
+    }
+
+    /// Reverts the request [`RequestRecord`] recorded, when the last run stopped before the
+    /// cluster took or refused it. Runs as a generation starts, before it compares the file with
+    /// the text it read, so the change reloads the generation.
+    fn revert_pending(&self) -> Result<(), String> {
+        let Some(path) = self.path.as_deref() else {
+            return Ok(());
+        };
+        let record = RequestRecord::path(path);
+        let before = match std::fs::read_to_string(&record) {
+            Ok(before) => before,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(format!("{}: {error}", record.display())),
+        };
+        let _write_guard = config_write_lock().lock();
+        let current = Config::read_text(path).map_err(|error| error.to_string())?;
+        let reverted = self.reverted(&before, &current, &current)?;
+        if reverted != current {
+            write_config_text(path, &reverted, &current)?;
+        }
+        std::fs::remove_file(&record).map_err(|error| format!("{}: {error}", record.display()))
+    }
+
     /// Undoes a request the cluster did not take: each key it changed goes back to the value the
     /// cluster agreed on, or to its value before the request where the cluster never set one.
     /// `after`: the file as the request left it, when that could be read. `previous_slot`: the
@@ -142,20 +181,7 @@ impl RaftApplyContext {
             &generation.reload,
             &generation.hot_apply,
             EditOrigin::Cluster,
-            |current: &str| {
-                let agreed = self.state.lock_recover();
-                let keys = changed_config_keys(before, after.unwrap_or(current))?;
-                let patch: Vec<_> = keys
-                    .iter()
-                    .filter_map(|key| Some((key.clone(), agreed.values.get(key)?.clone())))
-                    .collect();
-                let own: Vec<&str> = keys
-                    .iter()
-                    .filter(|key| !agreed.values.contains_key(*key))
-                    .map(String::as_str)
-                    .collect();
-                copy_config_keys(&raft_patch_edit(current, &patch)?, before, &own)
-            },
+            |current: &str| self.reverted(before, after.unwrap_or(current), current),
         );
         *self.prev.lock_recover() = previous_slot;
         match result {
@@ -374,6 +400,12 @@ fn ensure_raft_runtime(
         generation.clone(),
         state,
     ));
+    // Hot apply holds the config write lock, and only a stopped process leaves a request pending.
+    if expected_text.is_some() {
+        if let Err(error) = context.revert_pending() {
+            onetdns_core::error!(event = "raft.pending_revert_failed", %error, "Could not revert a management request the last run stopped in before Raft took it; this node keeps it until the key changes again");
+        }
+    }
     let changed_during_start = context.install_generation(expected_text, generation)?;
     let listener = onetdns_core::listen::tcp(listen)
         .map_err(|error| format!("Could not open the Raft listening address {listen}: {error}"))?;
@@ -580,6 +612,10 @@ pub(crate) fn cluster_routed_write(
         Ok(text) => text,
         Err(error) => return cluster_write_error("503 Service Unavailable", error),
     };
+    let pending = match RequestRecord::record(&config_path, &before) {
+        Ok(pending) => pending,
+        Err(error) => return cluster_write_error("503 Service Unavailable", error),
+    };
     let previous_slot = context.prev.lock_recover().clone();
     let response = dispatch();
     if !response.0.starts_with('2') {
@@ -623,7 +659,10 @@ pub(crate) fn cluster_routed_write(
     };
     let message = match context.revert_request(&before, after.as_deref().ok(), previous_slot) {
         Ok(()) => message,
-        Err(error) => format!("{message}. {error}"),
+        Err(error) => {
+            pending.keep();
+            format!("{message}. {error}")
+        }
     };
     onetdns_core::warn!(
         event = "raft.write_rejected",
@@ -633,6 +672,47 @@ pub(crate) fn cluster_routed_write(
         "Rolled back a management request that Raft did not commit"
     );
     cluster_write_error(status, message)
+}
+
+/// The config text from before a management request, next to the config file until the cluster
+/// takes or refuses the request: a node that stops in between reverts the request when it starts
+/// again ([`RaftApplyContext::revert_pending`]).
+struct RequestRecord(Option<PathBuf>);
+
+impl RequestRecord {
+    fn path(config: &std::path::Path) -> PathBuf {
+        let mut path = config.as_os_str().to_owned();
+        path.push(".raft-pending");
+        PathBuf::from(path)
+    }
+
+    /// The text holds the config's secrets, so only this account may read it.
+    fn record(config: &std::path::Path, before: &str) -> Result<Self, String> {
+        let path = Self::path(config);
+        crate::atomic_file::atomic_write_private(&path, before.as_bytes()).map_err(|error| {
+            format!(
+                "Could not record the configuration before the request in {}: {error}",
+                path.display()
+            )
+        })?;
+        Ok(Self(Some(path)))
+    }
+
+    /// Leaves the record for the next start: the file may still hold the request.
+    fn keep(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for RequestRecord {
+    fn drop(&mut self) {
+        let Some(path) = &self.0 else {
+            return;
+        };
+        if let Err(error) = std::fs::remove_file(path) {
+            onetdns_core::warn!(event = "raft.pending_record_kept", path = %path.display(), %error, "Could not remove the record of a settled management request; the next start reverts what it changed");
+        }
+    }
 }
 
 const RAFT_CONFIG_SNAPSHOT_MAGIC: &[u8; 12] = b"ONETCFGSNAP1";
