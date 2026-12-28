@@ -211,9 +211,8 @@ impl Recursor {
     }
 
     /// Starting from the root every time multiplies queries, so a cached delegation is tried first;
-    /// if that fails, the path is evicted and the walk restarts at the root. The side query budget
-    /// is refunded for the retry, or a merely stale cache would end in SERVFAIL. With `validate`
-    /// false it collects no DS and does not require validated keys for a cached start.
+    /// if that fails, the path is evicted and the walk restarts at the root. With `validate` false
+    /// it collects no DS and does not require validated keys for a cached start.
     pub(crate) fn iterate(
         &self,
         qname: &Name,
@@ -229,7 +228,6 @@ impl Recursor {
                 start.servers.len(),
                 qname.to_ascii_lower()
             );
-            let saved = budget.ns_resolves;
             match self.iterate_from(qname, qtype, budget, start, validate) {
                 Ok(v) => return Ok(v),
                 Err(e) => {
@@ -239,7 +237,6 @@ impl Recursor {
                         e
                     );
                     self.deleg_evict_path(qname);
-                    budget.ns_resolves = saved;
                 }
             }
         }
@@ -274,9 +271,9 @@ impl Recursor {
         })
     }
 
-    /// One query per turn, then a step down, an address lookup, or the end. The turn count is
-    /// capped, so a referral loop stops. Minimization needs the referral budget plus the label
-    /// count in turns, so followed delegations are counted separately against the referral budget.
+    /// One query per turn, then a step down, an address lookup, or the end. Minimization needs the
+    /// referral budget plus the label count in turns, which caps them; `finish_referral` counts the
+    /// delegations followed.
     pub(crate) fn walk(
         &self,
         qname: &Name,
@@ -294,14 +291,12 @@ impl Recursor {
             collect_ds: validate,
         };
         let mut state = IterationState::start(start);
-        let mut referrals = 0usize;
 
         for _ in 0..(self.max_referrals + ctx.total + 2) {
             if let Some(keys) = keys.as_mut() {
                 keys.ask(&state.chain, budget.deadline);
             }
             let plan = state.next_query(&ctx);
-            let zone_depth = state.zone.num_labels();
 
             if budget.queries == 0 {
                 rtrace!(
@@ -378,15 +373,7 @@ impl Recursor {
             match outcome {
                 StepOutcome::Done(resp) => return Ok((resp, state.chain)),
                 StepOutcome::Failed(e) => return Err(e),
-                StepOutcome::Continue => {
-                    if state.zone.num_labels() > zone_depth {
-                        referrals += 1;
-                        if referrals > self.max_referrals {
-                            break;
-                        }
-                    }
-                }
-
+                StepOutcome::Continue => {}
                 StepOutcome::NeedNsAddrs { .. } | StepOutcome::NeedDs { .. } => unreachable!(),
             }
         }
@@ -608,13 +595,22 @@ impl Recursor {
     }
 
     /// Sorts, deduplicates and caps the addresses; otherwise one delegation packed with addresses
-    /// inflates both the cache and the attempts. Fails when no address is usable.
+    /// inflates both the cache and the attempts. Fails when no address is usable, or when the walk
+    /// has followed as many delegations as it may.
     pub(crate) fn finish_referral(
         &self,
         state: &mut IterationState,
         ctx: &IterationContext<'_>,
         pending: PendingReferral,
     ) -> StepOutcome {
+        // The chain holds the start and one step for each delegation followed.
+        if state.chain.len() > self.max_referrals {
+            rtrace!(
+                "Delegation limit exceeded: name={}",
+                ctx.qname.to_ascii_lower()
+            );
+            return StepOutcome::Failed(RecurseError::TooManyReferrals);
+        }
         let PendingReferral {
             zone: nz,
             resp,

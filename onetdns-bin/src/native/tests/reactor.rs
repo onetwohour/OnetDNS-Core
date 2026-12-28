@@ -1452,3 +1452,49 @@ fn reactor_lane_answers_nothing_when_a_cname_target_has_noresponse() {
     );
     assert!(dropped(), "레인이 무응답 처리를 마치지 않았습니다");
 }
+
+#[test]
+/// The fallback thread's cache hit reaches the query log, which the receive loop writes.
+fn a_retried_query_the_chain_answers_from_its_cache_is_logged_as_a_hit() {
+    struct CachedAnswer;
+    impl Resolver for CachedAnswer {
+        fn resolve(&self, request: &Message) -> Option<Message> {
+            onetdns_forward::note_cache_hit();
+            FixedAnswer.resolve(request)
+        }
+    }
+    let recursor = Arc::new(
+        onetdns_recurse::Recursor::new(vec![spawn_truncating_authority()], Duration::from_secs(1))
+            .with_server_acl(vec![], vec!["127.0.0.0/8".parse().unwrap()]),
+    );
+    let (recorder, stats) = querylog_recorder();
+    let filter = onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain);
+    let server = NativeServer::new(
+        shared_filter(SnapshotCell::from_pointee(filter)),
+        Arc::new(IpAcl::allow_all()),
+        vec![],
+        Arc::new(CachedAnswer),
+        60,
+    )
+    .with_reactor_lane(recursor, lane_backend_and_cache().1)
+    .with_recorder(Some(recorder));
+    let packet = Message::query(0x22, ApName::from_str("tccached.").unwrap(), ApRt::A);
+    let mut w = onetdns_proto::Writer::with_limit(1232);
+    assert_eq!(
+        server.reactor_submit(
+            &packet.try_encode().unwrap(),
+            &ctx(),
+            &mut w,
+            Instant::now()
+        ),
+        onetdns_runtime::ReactorDisposition::Submitted
+    );
+    assert_eq!(pump_lane_until_answered(&server).len(), 1);
+    let events = drain_recent(&stats);
+    assert_eq!(events.len(), 1);
+    assert_ne!(
+        events[0].flags & onetdns_control::flag::CACHE_HIT,
+        0,
+        "보조 스레드의 캐시 적중을 기록에서 빠뜨렸습니다"
+    );
+}

@@ -62,17 +62,17 @@ impl LocalAddressTable {
         let key = name.canonical_key_into(&mut key)?;
         let addresses = self.addresses.get(key)?;
         let ttl = self.local_ttl.load(std::sync::atomic::Ordering::Acquire);
-        let answers = match qtype {
-            RecordType::A => addresses
-                .a
-                .map(|ip| vec![Record::new(name.clone(), ttl, RData::A(ip))])
-                .unwrap_or_default(),
-            RecordType::AAAA => addresses
-                .aaaa
-                .map(|ip| vec![Record::new(name.clone(), ttl, RData::Aaaa(ip))])
-                .unwrap_or_default(),
-            _ => vec![],
-        };
+        let asked = |rtype| qtype == rtype || qtype == RecordType::ANY;
+        let a = addresses.a.filter(|_| asked(RecordType::A)).map(RData::A);
+        let aaaa = addresses
+            .aaaa
+            .filter(|_| asked(RecordType::AAAA))
+            .map(RData::Aaaa);
+        let answers = a
+            .into_iter()
+            .chain(aaaa)
+            .map(|data| Record::new(name.clone(), ttl, data))
+            .collect();
         Some((answers, ttl))
     }
 }
@@ -131,5 +131,35 @@ impl Resolver for LocalAddressLayer {
             return ResolveOutcome::Response(response);
         }
         self.inner.resolve_outcome(req)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::resolver::layers::test_support::{query, Mock};
+
+    #[test]
+    /// ANY takes every address the name holds; only a type it lacks is denied.
+    fn any_answers_every_fixed_address() {
+        let table = LocalAddressTable::new(
+            &[("router.lan".into(), Ipv4Addr::new(192, 168, 0, 1))],
+            &[("router.lan".into(), "fd00::1".parse().unwrap())],
+            Arc::new(std::sync::atomic::AtomicU32::new(60)),
+        )
+        .unwrap();
+        let layer = LocalAddressLayer::new(Mock::new(7, 0), Arc::new(table), None);
+        let answer = |qtype| layer.resolve(&query("router.lan", qtype)).unwrap();
+        let any = answer(RecordType::ANY);
+        assert_eq!(
+            any.answers.len(),
+            2,
+            "ANY 가 고정 주소를 모두 답하지 않았습니다"
+        );
+        assert!(
+            any.authorities.is_empty(),
+            "주소가 있는데 부정 SOA 가 붙었습니다"
+        );
+        assert_eq!(answer(RecordType::TXT).authorities.len(), 1);
     }
 }

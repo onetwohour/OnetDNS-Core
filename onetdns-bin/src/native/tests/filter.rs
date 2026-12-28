@@ -630,6 +630,104 @@ fn rewrite_uses_local_ttl_instead_of_block_ttl() {
 }
 
 #[test]
+/// An alias answers as a query for its target would: from the same static zone when the target is
+/// in it, with the denial kept when the target has no data.
+fn a_static_alias_answers_its_target_as_a_query_for_it_would() {
+    let name = |text: &str| ApName::from_str(text).unwrap();
+    let mut zone = onetdns_filter::StaticZone::new("corp.test");
+    let www = RewriteTarget::Records(vec![
+        ApRData::A(Ipv4Addr::new(192, 0, 2, 10)),
+        ApRData::Aaaa("2001:db8::10".parse().unwrap()),
+    ]);
+    for (owner, target) in [
+        ("www.corp.test", www),
+        (
+            "mail.corp.test",
+            RewriteTarget::cname(name("www.corp.test")),
+        ),
+        (
+            "gone.corp.test",
+            RewriteTarget::cname(name("none.corp.test")),
+        ),
+        (
+            "out.corp.test",
+            RewriteTarget::cname(name("nodata.example")),
+        ),
+        (
+            "loop.corp.test",
+            RewriteTarget::cname(name("loop.corp.test")),
+        ),
+    ] {
+        zone.insert(owner, target).unwrap();
+    }
+    let mut parts = onetdns_filter::EngineParts::default();
+    parts
+        .local_zones
+        .insert("corp.test", onetdns_filter::LocalZoneAction::Static(zone))
+        .unwrap();
+    let engine = onetdns_filter::BlockEngine::new(parts, BlockResponse::NxDomain);
+    let s = NativeServer::new(
+        shared_filter(SnapshotCell::from_pointee(engine)),
+        Arc::new(IpAcl::allow_all()),
+        vec![],
+        Arc::new(ShapedAnswer),
+        60,
+    )
+    .with_features(NativeFeatures {
+        allow_any: true,
+        ..recursive()
+    });
+    let ask = |qname: &str, qtype| {
+        let request = Message::query(0x1234, name(qname), qtype);
+        s.handle(&request, &ctx()).unwrap()
+    };
+    let addresses = |response: &Message| {
+        response
+            .answers
+            .iter()
+            .filter_map(|record| match &record.rdata {
+                ApRData::A(ip) => Some(ip.to_string()),
+                ApRData::Aaaa(ip) => Some(ip.to_string()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+
+    let alias = ask("mail.corp.test", RecordType::A);
+    assert_eq!(
+        addresses(&alias),
+        ["192.0.2.10"],
+        "별칭이 영역의 주소를 쓰지 않았습니다"
+    );
+    assert_eq!(
+        addresses(&ask("www.corp.test", RecordType::ANY)),
+        ["192.0.2.10", "2001:db8::10"],
+        "ANY 가 정적 주소를 모두 빼먹었습니다"
+    );
+
+    let gone = ask("gone.corp.test", RecordType::A);
+    assert_eq!(gone.header.rcode, ResponseCode::NXDomain.0);
+    assert_eq!(gone.answers.len(), 1, "별칭이 빠졌습니다");
+
+    let nodata = ask("out.corp.test", RecordType::A);
+    assert_eq!(
+        nodata.header.rcode,
+        ResponseCode::NoError.0,
+        "NODATA 가 실패로 바뀌었습니다"
+    );
+    assert_eq!(nodata.answers.len(), 1);
+    assert!(nodata
+        .authorities
+        .iter()
+        .any(|r| r.rtype == RecordType::SOA));
+
+    assert_eq!(
+        ask("loop.corp.test", RecordType::A).header.rcode,
+        ResponseCode::ServFail.0
+    );
+}
+
+#[test]
 fn safe_search_cname_uses_local_ttl() {
     let s = server("");
     s.local_ttl.store(41, Ordering::Release);

@@ -103,7 +103,6 @@ impl Recursor {
         let mut all: Vec<SocketAddr> = Vec::new();
         let mut all_ttl = None;
         let mut rest = ns_names.iter();
-        let ask_aaaa = self.do_ip6 && ipv6_route_available();
         for ns in rest.by_ref() {
             let key = ns.canonical_key();
 
@@ -111,17 +110,13 @@ impl Recursor {
                 all.extend(addrs.into_iter().map(|ip| SocketAddr::new(ip, self.port)));
                 all_ttl = min_optional_ttl(all_ttl, Some(ttl));
             } else {
-                if budget.ns_resolves == 0 {
+                let Some(nested) = budget.ns_depth.checked_sub(1) else {
                     break;
-                }
-                budget.ns_resolves -= 1;
+                };
+                let depth = std::mem::replace(&mut budget.ns_depth, nested);
                 let mut resolved: Vec<IpAddr> = Vec::new();
                 let mut min_ttl = u32::MAX;
-                let families = [(self.do_ip4, RecordType::A), (ask_aaaa, RecordType::AAAA)];
-                for (wanted, rtype) in families {
-                    if !wanted {
-                        continue;
-                    }
+                for rtype in self.ns_address_types() {
                     let Ok((m, ..)) = self.resolve_inner(ns, rtype, budget, false) else {
                         continue;
                     };
@@ -135,6 +130,7 @@ impl Recursor {
                         min_ttl = min_ttl.min(r.ttl);
                     }
                 }
+                budget.ns_depth = depth;
                 if !resolved.is_empty() {
                     resolved.sort_unstable();
                     resolved.dedup();
@@ -158,10 +154,26 @@ impl Recursor {
         Ok((all, all_ttl, rest.cloned().collect()))
     }
 
+    /// The address types asked for a name server without glue, in the order asked.
+    pub(crate) fn ns_address_types(&self) -> impl Iterator<Item = RecordType> {
+        let aaaa = self.do_ip6 && self.ipv6_route();
+        [(self.do_ip4, RecordType::A), (aaaa, RecordType::AAAA)]
+            .into_iter()
+            .filter_map(|(asked, rtype)| asked.then_some(rtype))
+    }
+
     /// An IPv6 address on a host without an IPv6 route is unusable; stopping NS resolution with
     /// only such addresses would leave nowhere to send.
     pub(crate) fn usable_server(&self, ip: IpAddr) -> bool {
-        self.server_eligible(ip) && (ip.is_ipv4() || ipv6_route_available())
+        self.server_eligible(ip) && (ip.is_ipv4() || self.ipv6_route())
+    }
+
+    fn ipv6_route(&self) -> bool {
+        #[cfg(test)]
+        if let Some(route) = self.ipv6_route {
+            return route;
+        }
+        ipv6_route_available()
     }
 
     /// True when a new address changed the server list.

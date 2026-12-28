@@ -8,17 +8,18 @@ use onetdns_proto::{Name, RecordType};
 
 use super::session::Session;
 use super::settle::Settled;
-use super::{AwaitingKeys, Completion, Reactor, Slot, SlotKind};
+use super::{AwaitingKeys, Completion, Parked, Reactor, Slot, SlotKind};
 use crate::Recursor;
 
 impl Reactor {
-    /// Starts a side resolution in a child slot, with budget and deadline inherited from the
-    /// parent.
+    /// Starts a side resolution of `qname`'s `rtype` addresses in a child slot, with budget and
+    /// deadline inherited from the parent.
     pub(super) fn spawn_child(
         &mut self,
         r: &Recursor,
         parent: usize,
         qname: Name,
+        rtype: RecordType,
         now: Instant,
         out: &mut Vec<Completion>,
     ) {
@@ -29,7 +30,7 @@ impl Reactor {
             .checked_sub(1)
             .filter(|_| self.has_child_capacity());
         let started = match depth_left.zip(self.child_budget(parent, now)) {
-            Some((_, budget)) => Session::start(r, qname, RecordType::A, budget, now),
+            Some((_, budget)) => Session::start(r, qname, rtype, budget, now),
             None => Err(crate::RecurseError::NoReachableNs),
         };
         match started {
@@ -217,12 +218,10 @@ impl Reactor {
         // Once a usable address exists, descend without resolving the remaining names. If those
         // addresses all fail, the sync path resolves the rest.
         let have_usable = parked.addrs.iter().any(|addr| r.usable_server(addr.ip()));
-        if !have_usable && parked.next_missing < parked.missing.len() {
-            let next = parked.missing[parked.next_missing].clone();
-            parked.next_missing += 1;
+        if let Some((name, rtype)) = (!have_usable).then(|| parked.next_lookup(r)).flatten() {
             pslot.parked = Some(parked);
             self.slots[parent] = Some(pslot);
-            self.spawn_child(r, parent, next, now, out);
+            self.spawn_child(r, parent, name, rtype, now, out);
             return;
         }
         let mut pending = *parked.pending;
@@ -242,5 +241,20 @@ impl Reactor {
                 self.settle(r, parent, e, now, out);
             }
         }
+    }
+}
+
+impl Parked {
+    /// The same name's next address type, else the next name's first, as the sync path asks them.
+    fn next_lookup(&mut self, r: &Recursor) -> Option<(Name, RecordType)> {
+        let asking = self.asking;
+        if let Some(rtype) = r.ns_address_types().skip_while(|t| *t != asking).nth(1) {
+            self.asking = rtype;
+            return Some((self.missing[self.next_missing - 1].clone(), rtype));
+        }
+        let name = self.missing.get(self.next_missing)?.clone();
+        self.asking = r.ns_address_types().next()?;
+        self.next_missing += 1;
+        Some((name, self.asking))
     }
 }

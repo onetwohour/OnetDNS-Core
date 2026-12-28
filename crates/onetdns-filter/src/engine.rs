@@ -22,6 +22,7 @@ mod verdict;
 pub use client::{ClientCond, ClientPolicy, ClientRule, FilterClient};
 pub use domain_set::{DomainSet, NO_SOURCE};
 pub use local_zone::{LocalZoneAction, LocalZoneSet, StaticAnswer, StaticZone};
+pub(crate) use name::separates;
 pub use name::{normalize_name, normalize_str};
 pub use parts::EngineParts;
 pub use report::{FilterLoadReport, RuleHits, RuleKind, SourceStat};

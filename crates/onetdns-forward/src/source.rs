@@ -66,6 +66,11 @@ pub fn take_response_source() -> Option<ResponseSource> {
     LAST_SOURCE.take()
 }
 
+/// Puts back a source taken on the thread that resolved the query.
+pub fn restore_response_source(source: Option<ResponseSource>) {
+    LAST_SOURCE.set(source);
+}
+
 /// So a previous query's source does not leak into the next log.
 pub fn clear_response_source() {
     LAST_SOURCE.set(None);

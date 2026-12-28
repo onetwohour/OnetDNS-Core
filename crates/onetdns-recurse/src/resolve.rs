@@ -79,21 +79,30 @@ fn unfinished(result: &Result<(Message, NsContext), RecurseError>, deadline: Ins
 
 /// Total outgoing queries one client query may cause: an absolute counter against delegation
 /// chasing and NS address resolution feeding each other (NXNSAttack), like BIND's
-/// max-recursion-queries. The normal worst case is about half of it. Unlike `ns_resolves` it is
-/// never refunded, or it would stop being a limit.
+/// max-recursion-queries. The normal worst case is about half of it.
 pub const MAX_TOTAL_QUERIES: usize = 256;
 
 /// Resources one client query may use, passed as `&mut` into nested resolutions such as glueless
 /// NS lookups so the whole tree shares it; a fresh one per level would void the limits. `queries`
 /// only decreases.
 pub(crate) struct Budget {
-    /// One per NS name resolved. Refunded when an attempt from a cached delegation fails, to avoid
-    /// a false SERVFAIL, so it is not an absolute limit; `queries` is.
-    pub(crate) ns_resolves: usize,
-    /// Never refunded.
+    /// How deep name server address lookups may still nest. A lookup runs one level below the
+    /// walk that needs it, and the names of one level share that level.
+    pub(crate) ns_depth: usize,
     pub(crate) queries: usize,
     /// Shared by nested resolutions.
     pub(crate) deadline: Instant,
+}
+
+impl Recursor {
+    /// What one client query starts with.
+    pub(crate) fn budget(&self) -> Budget {
+        Budget {
+            ns_depth: self.max_ns_depth,
+            queries: MAX_TOTAL_QUERIES,
+            deadline: self.query_deadline(),
+        }
+    }
 }
 
 #[derive(Debug, Default, Clone)]
@@ -216,11 +225,7 @@ impl Recursor {
         if self.roots.is_empty() {
             return Err(RecurseError::NoRoots);
         }
-        let mut budget = Budget {
-            ns_resolves: self.max_ns_resolves,
-            queries: MAX_TOTAL_QUERIES,
-            deadline: self.query_deadline(),
-        };
+        let mut budget = self.budget();
         rtrace!(
             "Starting recursion: name={}, type={:?}, dnssec={}",
             qname.to_ascii_lower(),

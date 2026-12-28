@@ -1,7 +1,7 @@
 //! One domain set: exact names and suffixes, each with the list it came from.
 
 use super::hits::HitCounters;
-use super::name::normalize_str;
+use super::name::{normalize_str, suffixes};
 use crate::compact::{CompactDomainMap, CompactMatch};
 use crate::table::DomainTable;
 
@@ -318,8 +318,7 @@ impl DomainSet {
         }
 
         if !self.suffixes.is_empty() {
-            let mut rest = normalized;
-            loop {
+            for rest in suffixes(normalized) {
                 if let Some((_, source)) = self.suffixes.get_key_value(rest) {
                     return Some(DomainMatch {
                         key: rest,
@@ -327,10 +326,6 @@ impl DomainSet {
                         is_exact: false,
                         compact_index: None,
                     });
-                }
-                match rest.find('.') {
-                    Some(idx) => rest = &rest[idx + 1..],
-                    None => break,
                 }
             }
         }

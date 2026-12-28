@@ -341,7 +341,7 @@ pub(super) struct Usage {
 
 pub(super) struct Status {
     pub(super) version: &'static str,
-    /// Mode and backend; `None` before the first configuration loads.
+    /// Mode and backend; `None` until the server answers queries.
     pub(super) serving: Option<(&'static str, &'static str)>,
     pub(super) uptime: Duration,
     pub(super) usage: Usage,

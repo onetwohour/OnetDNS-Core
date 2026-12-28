@@ -264,11 +264,7 @@ fn an_answer_zone_cut_fetches_its_ds_when_validating() {
         .with_port(PORT)
         .with_test_loopback()
         .with_trust_anchors(vec![anchor]);
-    let mut budget = Budget {
-        ns_resolves: rec.max_ns_resolves,
-        queries: MAX_TOTAL_QUERIES,
-        deadline: rec.query_deadline(),
-    };
+    let mut budget = rec.budget();
     let qname = Name::from_str("o-o.myaddr.l.parent.test").unwrap();
     let (resp, chain) = rec
         .iterate_from(

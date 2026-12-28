@@ -31,6 +31,8 @@ static PANICS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 #[derive(Clone)]
 pub(crate) struct Generation {
     pub(crate) cfg: Arc<SnapshotCell<Config>>,
+    /// Set once the generation answers queries.
+    pub(crate) ready: Arc<AtomicBool>,
     pub(crate) listeners: Arc<Mutex<Vec<(&'static str, String, String)>>>,
     pub(crate) upstreams: Arc<Mutex<Option<onetdns_forward::ForwardStats>>>,
 }
@@ -498,7 +500,7 @@ impl Feed {
             Some(generation) => {
                 let cfg = generation.cfg.load();
                 (
-                    Some((
+                    generation.ready.load(Ordering::Acquire).then_some((
                         match cfg.mode {
                             Mode::Personal => "personal",
                             Mode::Public => "public",
@@ -569,6 +571,30 @@ mod tests {
             dashboard_url(&cfg).as_deref(),
             Some("http://127.0.0.1:8553/")
         );
+    }
+
+    #[test]
+    /// A generation still loading filters or opening listeners does not answer yet.
+    fn the_console_shows_serving_only_once_queries_are_answered() {
+        let ready = Arc::new(AtomicBool::new(false));
+        let mut feed = Feed {
+            metrics: Arc::default(),
+            generation: Arc::new(Mutex::new(Some(Generation {
+                cfg: Arc::new(SnapshotCell::from_pointee(Config::default())),
+                ready: ready.clone(),
+                listeners: Arc::default(),
+                upstreams: Arc::default(),
+            }))),
+            started: Instant::now(),
+            rate: Rate::default(),
+            usage: Usage::default(),
+        };
+        assert!(
+            feed.status().serving.is_none(),
+            "준비 전에 가동 중으로 표시했습니다"
+        );
+        ready.store(true, Ordering::Release);
+        assert!(feed.status().serving.is_some());
     }
 
     #[test]

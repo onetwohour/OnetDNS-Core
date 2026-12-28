@@ -7,7 +7,6 @@ use onetdns_proto::Record;
 
 use crate::infra::InfraKey;
 use crate::keys::ZoneTrust;
-use crate::resolve::MAX_TOTAL_QUERIES;
 use crate::testing::{a_answer, base, name_key, referral, spawn_server};
 use crate::walk::WalkStart;
 
@@ -503,6 +502,63 @@ fn glueless_nameserver_lookup_resolves_the_next_name_when_the_first_is_dead() {
 }
 
 #[test]
+/// A name server's addresses are asked in each family in use, IPv6 only with a route for it.
+fn name_server_addresses_are_asked_in_every_family_in_use() {
+    const A: RecordType = RecordType::A;
+    const AAAA: RecordType = RecordType::AAAA;
+    let asked = |ip4, ip6, route| {
+        Recursor::new(vec![], Duration::from_secs(1))
+            .with_ip_family(ip4, ip6, None)
+            .with_test_ipv6_route(route)
+            .ns_address_types()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(asked(true, true, true), [A, AAAA]);
+    assert_eq!(asked(true, true, false), [A]);
+    assert_eq!(asked(false, true, true), [AAAA]);
+    assert_eq!(asked(true, false, true), [A]);
+}
+
+#[test]
+/// The lookup limit is a depth: the names of one referral are looked up at the same depth, so a
+/// name without an address does not use up the lookup of the next.
+fn the_names_of_one_referral_share_one_lookup_depth() {
+    const PORT: u16 = 5442;
+    let server = Ipv4Addr::new(127, 0, 0, 171);
+    let root = spawn_server("127.0.0.170", PORT, move |req| {
+        let q = req.questions.first().unwrap().clone();
+        let asked = q.name.to_ascii_lower();
+        let mut m = base(req);
+        if asked.ends_with("target.test") {
+            for ns in ["ns1.a.test", "ns2.b.test"] {
+                m.authorities.push(Record::new(
+                    Name::from_str("target.test").unwrap(),
+                    3600,
+                    RData::Ns(Name::from_str(ns).unwrap()),
+                ));
+            }
+            return m;
+        }
+        m.header.authoritative = true;
+        if asked == "ns2.b.test" && q.qtype == RecordType::A {
+            m.answers.push(Record::new(q.name, 3600, RData::A(server)));
+        }
+        m
+    });
+    spawn_server(&server.to_string(), PORT, |req| {
+        a_answer(req, GLUELESS_TARGET)
+    });
+    let rec = Recursor::new(vec![root], Duration::from_secs(3))
+        .with_port(PORT)
+        .with_test_loopback()
+        .with_ns_lookup_depth(1);
+    let resp = rec
+        .resolve(&Name::from_str("host.target.test").unwrap(), RecordType::A)
+        .expect("주소 없는 첫 이름 뒤의 이름도 같은 깊이에서 풀어야 합니다");
+    assert!(has_glueless_target(&resp), "{resp:?}");
+}
+
+#[test]
 /// The address only picks a destination and the answer is validated through the chain, so
 /// validating this lookup would only spend time fetching DNSKEYs. The walk here neither fetches
 /// keys ahead nor validates its answer, so a DNSKEY query can only come from the address lookup.
@@ -527,11 +583,7 @@ fn glueless_nameserver_lookup_does_not_validate() {
         .with_port(PORT)
         .with_test_loopback()
         .with_trust_anchors(vec![anchor]);
-    let mut budget = Budget {
-        ns_resolves: rec.max_ns_resolves,
-        queries: MAX_TOTAL_QUERIES,
-        deadline: rec.query_deadline(),
-    };
+    let mut budget = rec.budget();
     let qname = Name::from_str("host.target.test").unwrap();
     let (resp, _) = rec
         .walk(

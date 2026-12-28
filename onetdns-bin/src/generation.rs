@@ -497,8 +497,10 @@ impl Generation {
         let shutdown = Arc::new(AtomicBool::new(false));
         let slots = Slots::default();
         let runtime_cfg = Arc::new(SnapshotCell::from_pointee(cfg.clone()));
+        let readiness = Arc::<AtomicBool>::default();
         *shared.console.lock_recover() = Some(tui::Generation {
             cfg: runtime_cfg.clone(),
+            ready: readiness.clone(),
             listeners: slots.listener_reg.clone(),
             upstreams: slots.forward_stats.clone(),
         });
@@ -508,7 +510,7 @@ impl Generation {
             config_path,
             start_file,
             slots,
-            readiness: Arc::default(),
+            readiness,
             service_cleanup: ServiceCleanup::new(shutdown.clone()),
             shutdown,
             reload: Arc::default(),

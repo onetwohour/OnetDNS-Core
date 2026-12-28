@@ -173,7 +173,7 @@ impl CompactDomainMap {
             (state, rank, consumed) = next;
 
             let remaining = bytes.len() - consumed;
-            let label_boundary = remaining == 0 || bytes[remaining - 1] == b'.';
+            let label_boundary = remaining == 0 || crate::engine::separates(bytes, remaining - 1);
             if label_boundary && self.terminal(state) {
                 matched = Some((rank, remaining));
             }

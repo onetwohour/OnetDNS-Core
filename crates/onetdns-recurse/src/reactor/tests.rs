@@ -2,6 +2,8 @@ use super::*;
 
 use onetdns_proto::{DnsClass, Header, Question, RData, ResponseCode};
 
+mod parity;
+
 fn spawn_mock_authority() -> SocketAddr {
     spawn_mock_authority_forging_ad(false)
 }

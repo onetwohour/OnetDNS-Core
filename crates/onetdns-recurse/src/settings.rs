@@ -43,7 +43,7 @@ impl Recursor {
             max_cnames: 8,
             max_dnames: 8,
 
-            max_ns_resolves: 64,
+            max_ns_depth: 64,
             trust_anchors: std::sync::Arc::new(onetdns_core::SnapshotCell::new(
                 std::sync::Arc::new(Vec::new()),
             )),
@@ -75,6 +75,8 @@ impl Recursor {
             dnskey_cache: zone_cache(cache_part() / ZONE_ENTRY_ALLOWANCE),
             validated_keys: zone_cache(cache_part() / ZONE_ENTRY_ALLOWANCE),
             background: std::sync::Mutex::new(HashSet::new()),
+            #[cfg(test)]
+            ipv6_route: None,
         }
     }
 
@@ -116,9 +118,9 @@ impl Recursor {
         self
     }
 
-    pub fn with_ns_side_query_limit(mut self, limit: usize) -> Self {
+    pub fn with_ns_lookup_depth(mut self, limit: usize) -> Self {
         if limit > 0 {
-            self.max_ns_resolves = limit;
+            self.max_ns_depth = limit;
         }
         self
     }
@@ -239,6 +241,13 @@ impl Recursor {
     }
 
     #[cfg(test)]
+    /// Stands in for the host's IPv6 route, which decides whether IPv6 name servers are used.
+    pub(crate) fn with_test_ipv6_route(mut self, route: bool) -> Self {
+        self.ipv6_route = Some(route);
+        self
+    }
+
+    #[cfg(test)]
     /// Allows loopback upstreams; test only, never enabled in production.
     pub(crate) fn with_test_loopback(mut self) -> Self {
         self.allow_servers.push("127.0.0.0/8".parse().unwrap());
@@ -354,24 +363,38 @@ impl Recursor {
     }
 }
 
+// The root servers of the IANA root hints, IPv4 first.
 pub fn default_roots() -> Vec<SocketAddr> {
     [
-        [198, 41, 0, 4],
-        [199, 9, 14, 201],
-        [192, 33, 4, 12],
-        [199, 7, 91, 13],
-        [192, 203, 230, 10],
-        [192, 5, 5, 241],
-        [192, 112, 36, 4],
-        [198, 97, 190, 53],
-        [192, 36, 148, 17],
-        [192, 58, 128, 30],
-        [193, 0, 14, 129],
-        [199, 7, 83, 42],
-        [202, 12, 27, 33],
+        "198.41.0.4",
+        "170.247.170.2",
+        "192.33.4.12",
+        "199.7.91.13",
+        "192.203.230.10",
+        "192.5.5.241",
+        "192.112.36.4",
+        "198.97.190.53",
+        "192.36.148.17",
+        "192.58.128.30",
+        "193.0.14.129",
+        "199.7.83.42",
+        "202.12.27.33",
+        "2001:503:ba3e::2:30",
+        "2801:1b8:10::b",
+        "2001:500:2::c",
+        "2001:500:2d::d",
+        "2001:500:a8::e",
+        "2001:500:2f::f",
+        "2001:500:12::d0d",
+        "2001:500:1::53",
+        "2001:7fe::53",
+        "2001:503:c27::2:30",
+        "2001:7fd::1",
+        "2001:500:9f::42",
+        "2001:dc3::35",
     ]
     .into_iter()
-    .map(|octets| SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::from(octets)), 53))
+    .map(|ip| SocketAddr::new(ip.parse().expect("a root server address"), 53))
     .collect()
 }
 

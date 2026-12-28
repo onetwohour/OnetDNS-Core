@@ -92,8 +92,8 @@ pub struct Recursor {
     max_cnames: usize,
     max_dnames: usize,
 
-    /// Without it, one delegation chain can multiply queries.
-    max_ns_resolves: usize,
+    /// How deep name server address lookups may nest.
+    max_ns_depth: usize,
 
     /// Swapped atomically, since automatic updates change it from outside.
     trust_anchors: std::sync::Arc<onetdns_core::SnapshotCell<Vec<onetdns_dnssec::Ds>>>,
@@ -166,6 +166,10 @@ pub struct Recursor {
 
     /// Queries finishing in the background, so one is never run twice.
     background: std::sync::Mutex<HashSet<(Vec<u8>, RecordType)>>,
+
+    #[cfg(test)]
+    /// Stands in for the host's IPv6 route.
+    ipv6_route: Option<bool>,
 }
 
 #[cfg(unix)]

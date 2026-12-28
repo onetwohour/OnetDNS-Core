@@ -7,7 +7,7 @@ use std::time::Instant;
 use onetdns_proto::{ede_code, DnsClass, Message, Name, Record, RecordType};
 
 use crate::exchange::make_query;
-use crate::resolve::{Budget, MAX_TOTAL_QUERIES};
+use crate::resolve::Budget;
 use crate::ttl::{cache_now_millis, min_optional_ttl, TtlLifetime};
 use crate::validate::{now_secs, SecurityStatus};
 use crate::walk::ZoneStep;
@@ -155,11 +155,7 @@ impl KeyPrefetch<'_, '_> {
 impl Recursor {
     /// For anchor updates.
     pub fn fetch_zone_dnskey(&self, zone: &Name) -> Result<Vec<Record>, RecurseError> {
-        let mut budget = Budget {
-            ns_resolves: self.max_ns_resolves,
-            queries: MAX_TOTAL_QUERIES,
-            deadline: self.query_deadline(),
-        };
+        let mut budget = self.budget();
         let (resp, _) = self.iterate(zone, RecordType::DNSKEY, &mut budget, self.validating())?;
         Ok(resp.answers)
     }

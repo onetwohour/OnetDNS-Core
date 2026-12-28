@@ -775,7 +775,7 @@ impl RecursivePlan {
             .with_nsec3_max_iterations(self.val_nsec3_max_iterations)
             .with_ns_cache_max(self.ns_cache_size)
             .with_recursive_cache_ttl_max(self.max_ttl())
-            .with_ns_side_query_limit(self.ns_recursion_limit as usize)
+            .with_ns_lookup_depth(self.ns_recursion_limit as usize)
             .with_caps_for_id(self.use_caps_for_id)
             .with_lowercase_outgoing(self.lowercase_outgoing);
         Ok(if self.dnssec {

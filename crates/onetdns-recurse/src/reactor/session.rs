@@ -174,25 +174,27 @@ impl Session {
         };
         match s.send_next(r, now) {
             Ok(()) => Ok(s),
-            Err(error @ (crate::RecurseError::Busy | crate::RecurseError::TooManyQueries)) => {
-                Err(error)
-            }
+            Err(SessionEnd::Failed(
+                error @ (crate::RecurseError::Busy | crate::RecurseError::TooManyQueries),
+            )) => Err(error),
             Err(_) => Err(crate::RecurseError::NoReachableNs),
         }
     }
 
-    /// Sends the next query; an error means no server is left.
-    fn send_next(&mut self, r: &Recursor, now: Instant) -> Result<(), crate::RecurseError> {
+    /// Sends the next query, or says how the session ends when it cannot.
+    fn send_next(&mut self, r: &Recursor, now: Instant) -> Result<(), SessionEnd> {
         self.steps += 1;
         if self.steps > self.step_cap {
-            return Err(crate::RecurseError::NoReachableNs);
+            return Err(SessionEnd::Failed(crate::RecurseError::NoReachableNs));
         }
         if !self.budget.take_query() {
-            return Err(crate::RecurseError::TooManyQueries);
+            return Err(SessionEnd::Failed(crate::RecurseError::TooManyQueries));
         }
         let ctx = make_ctx(&self.qname, self.qtype, self.collect_ds);
         self.plan = self.state.next_query(&ctx);
-        let ladder = r.ask_order(&self.state.servers, &self.state.zone)?;
+        let ladder = r
+            .ask_order(&self.state.servers, &self.state.zone)
+            .map_err(SessionEnd::Failed)?;
         // Names whose addresses are not resolved yet get a share too, as in `query_any_reserving`.
         self.per_server = r.per_server_timeout(ladder.len() + self.state.unresolved_ns.len());
         self.ladder = ladder;
@@ -200,7 +202,7 @@ impl Session {
         self.attempts.clear();
         self.unasked = false;
         self.fire_next(r, now)
-            .map_err(|()| self.failure(crate::RecurseError::NoReachableNs))
+            .map_err(|()| self.exhausted(crate::RecurseError::NoReachableNs))
     }
 
     /// `otherwise`, or `Busy` when a server of this step was skipped for want of a socket.
@@ -212,10 +214,10 @@ impl Session {
         }
     }
 
-    /// How the session ends once every server of this step failed.
-    pub(super) fn exhausted(&self) -> SessionEnd {
+    /// How the session ends once no server of this step is left to ask: `otherwise` says why.
+    pub(super) fn exhausted(&self, otherwise: crate::RecurseError) -> SessionEnd {
         if self.unasked || self.state.unresolved_ns.is_empty() {
-            SessionEnd::Failed(self.failure(crate::RecurseError::NoResponse))
+            SessionEnd::Failed(self.failure(otherwise))
         } else {
             // Some names still lack addresses. The lane cannot go back and resolve them, so the
             // sync path takes over.
@@ -386,10 +388,7 @@ impl Session {
         let ctx = make_ctx(&self.qname, self.qtype, self.collect_ds);
         match r.advance(&mut self.state, resp, &self.plan, &ctx) {
             StepOutcome::Done(final_msg) => Some(SessionEnd::Done(final_msg)),
-            StepOutcome::Continue => match self.send_next(r, now) {
-                Ok(()) => None,
-                Err(error) => Some(SessionEnd::Failed(error)),
-            },
+            StepOutcome::Continue => self.send_next(r, now).err(),
             StepOutcome::NeedNsAddrs { missing, pending } => {
                 Some(SessionEnd::NeedAddrs { missing, pending })
             }
@@ -413,10 +412,7 @@ impl Session {
         let ctx = make_ctx(&self.qname, self.qtype, self.collect_ds);
         match r.finish_referral(&mut self.state, &ctx, pending) {
             StepOutcome::Done(final_msg) => Some(SessionEnd::Done(final_msg)),
-            StepOutcome::Continue => match self.send_next(r, now) {
-                Ok(()) => None,
-                Err(error) => Some(SessionEnd::Failed(error)),
-            },
+            StepOutcome::Continue => self.send_next(r, now).err(),
             StepOutcome::NeedNsAddrs { .. } | StepOutcome::NeedDs { .. } => {
                 Some(SessionEnd::Failed(crate::RecurseError::NoReachableNs))
             }

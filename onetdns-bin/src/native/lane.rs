@@ -79,7 +79,12 @@ enum Engine {
 pub(crate) enum LaneCompletion {
     Recurse(onetdns_recurse::reactor::Completion),
     Forward(onetdns_forward::reactor::Completion),
-    Chain(u64, Result<Message, ResolveFailure>),
+    /// With where the chain's answer came from, which the query log reads on this thread.
+    Chain(
+        u64,
+        Result<Message, ResolveFailure>,
+        Option<onetdns_forward::ResponseSource>,
+    ),
 }
 
 #[cfg(unix)]
@@ -108,7 +113,7 @@ struct LaneFallback {
 }
 
 #[cfg(unix)]
-type LaneFallbackResults = Arc<std::sync::Mutex<Vec<(u64, Result<Message, ResolveFailure>)>>>;
+type LaneFallbackResults = Arc<std::sync::Mutex<Vec<LaneCompletion>>>;
 
 #[cfg(unix)]
 impl LaneFallback {
@@ -130,7 +135,9 @@ impl LaneFallback {
                                 chain_resolve(&chain, &request, &client)
                             })
                             .unwrap_or(Err(ResolveFailure::Permanent(None)));
-                            sink.lock_recover().push((token, answer));
+                            let source = onetdns_forward::take_response_source();
+                            let done = LaneCompletion::Chain(token, answer, source);
+                            sink.lock_recover().push(done);
                             onetdns_core::poll::ring(ringer.addr());
                         }
                     })
@@ -146,7 +153,7 @@ impl LaneFallback {
         Self { jobs, done, bell }
     }
 
-    fn take_done(&self) -> Vec<(u64, Result<Message, ResolveFailure>)> {
+    fn take_done(&self) -> Vec<LaneCompletion> {
         let mut slot = self.done.lock_recover();
         if slot.is_empty() {
             return Vec::new();
@@ -381,7 +388,7 @@ impl LaneState {
             | LaneCompletion::Forward(
                 Forwarded::Answer(token, ..) | Forwarded::Retry(token) | Forwarded::Fail(token, _),
             )
-            | LaneCompletion::Chain(token, _) => *token,
+            | LaneCompletion::Chain(token, ..) => *token,
         };
         let client = self.clients.remove(&token)?;
         onetdns_forward::clear_response_source();
@@ -397,7 +404,6 @@ impl LaneState {
                 }
                 Settled::Answer(forwarded_answer(answer))
             }
-            LaneCompletion::Chain(_, Ok(answer)) => Settled::Answer(answer),
             LaneCompletion::Recurse(Recursed::Retry(_))
             | LaneCompletion::Forward(Forwarded::Retry(_)) => Settled::Retry,
             LaneCompletion::Recurse(Recursed::Fail(_, error)) => {
@@ -432,7 +438,10 @@ impl LaneState {
                 }
                 Settled::Fail(failure)
             }
-            LaneCompletion::Chain(_, Err(failure)) => Settled::Fail(failure),
+            LaneCompletion::Chain(_, answer, source) => {
+                onetdns_forward::restore_response_source(source);
+                answer.map_or_else(Settled::Fail, Settled::Answer)
+            }
         };
         Some((token, client, settled))
     }
@@ -494,12 +503,7 @@ impl NativeServer {
         st: &mut LaneState,
         out: &mut Vec<(std::net::SocketAddr, Vec<u8>)>,
     ) {
-        st.done.extend(
-            st.fallback
-                .take_done()
-                .into_iter()
-                .map(|(token, answer)| LaneCompletion::Chain(token, answer)),
-        );
+        st.done.extend(st.fallback.take_done());
         if st.done.is_empty() {
             return;
         }

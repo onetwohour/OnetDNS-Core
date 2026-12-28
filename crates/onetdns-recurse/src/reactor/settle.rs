@@ -34,7 +34,8 @@ impl Reactor {
         };
         match end {
             SessionEnd::NeedAddrs { missing, pending } => {
-                if missing.is_empty() || slot.parked.is_some() {
+                let first = missing.first().cloned().zip(r.ns_address_types().next());
+                let Some((name, rtype)) = first.filter(|_| slot.parked.is_none()) else {
                     self.finish(
                         r,
                         idx,
@@ -44,17 +45,17 @@ impl Reactor {
                         out,
                     );
                     return;
-                }
-                let first = missing[0].clone();
+                };
                 slot.parked = Some(Parked {
                     pending,
                     missing,
                     next_missing: 1,
+                    asking: rtype,
                     addrs: vec![],
                     addr_ttl: None,
                 });
                 self.slots[idx] = Some(slot);
-                self.spawn_child(r, idx, first, now, out);
+                self.spawn_child(r, idx, name, rtype, now, out);
             }
             SessionEnd::Done(final_msg) => {
                 self.finish(r, idx, slot, Settled::Answer(final_msg), now, out)

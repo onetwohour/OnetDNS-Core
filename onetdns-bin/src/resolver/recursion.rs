@@ -6,9 +6,15 @@ use std::time::Duration;
 
 use onetdns_config::Config;
 
+/// Built in, the roots of one family: IPv4 unless it is off or IPv6 is preferred, so a host whose
+/// IPv6 path is broken does not wait on IPv6 roots.
 pub(crate) fn recursor_roots(cfg: &Config) -> Vec<SocketAddr> {
     if cfg.root_hints.is_empty() {
+        let ip6 = cfg.do_ip6 && (!cfg.do_ip4 || cfg.prefer_ip6);
         onetdns_recurse::default_roots()
+            .into_iter()
+            .filter(|root| root.is_ipv6() == ip6)
+            .collect()
     } else {
         cfg.root_hints
             .iter()
@@ -158,4 +164,27 @@ fn is_forged_root_answer(resp: &onetdns_proto::Message) -> bool {
     resp.answers
         .iter()
         .any(|r| matches!(r.rdata, onetdns_proto::RData::A(_)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    /// With IPv4 off and no hints, IPv4 roots would leave recursion nowhere to start.
+    fn the_built_in_roots_follow_the_address_family() {
+        let roots = |toml: &str| {
+            recursor_roots(
+                &Config::from_toml_str(&format!("backend = \"recurse\"\n{toml}")).unwrap(),
+            )
+        };
+        let ip6_only = roots("do_ip4 = false\n");
+        assert_eq!(ip6_only.len(), 13);
+        assert!(
+            ip6_only.iter().all(SocketAddr::is_ipv6),
+            "IPv6 전용 설정에 IPv4 루트가 들어 있습니다"
+        );
+        assert!(roots("").iter().all(SocketAddr::is_ipv4));
+        assert!(roots("prefer_ip6 = true\n").iter().all(SocketAddr::is_ipv6));
+    }
 }

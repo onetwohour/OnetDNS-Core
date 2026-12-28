@@ -129,6 +129,8 @@ struct Parked {
     missing: Vec<Name>,
     /// Next name to resolve; children start one at a time.
     next_missing: usize,
+    /// The address type the running child asks for the name before `next_missing`.
+    asking: RecordType,
     addrs: Vec<SocketAddr>,
 
     addr_ttl: Option<u32>,
@@ -291,7 +293,7 @@ impl Reactor {
                     }),
                     parked: None,
                     awaiting: None,
-                    ns_budget: r.max_ns_resolves,
+                    ns_budget: r.max_ns_depth,
                 });
                 if self.cfg.singleflight {
                     self.inflight.insert(key, idx);
@@ -380,7 +382,7 @@ impl Reactor {
                         slot.session.failure(crate::RecurseError::NoResponse),
                     ));
                 } else if slot.session.on_timers(r, now).is_err() {
-                    end = Some(slot.session.exhausted());
+                    end = Some(slot.session.exhausted(crate::RecurseError::NoResponse));
                 }
             }
             if let Some(e) = end {

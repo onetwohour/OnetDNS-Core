@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use onetdns_core::RewriteTarget;
 
-use super::name::normalize_str;
+use super::name::{covers, normalize_str, suffixes};
 
 #[derive(Debug, Clone)]
 /// What a configured local zone does to names under it.
@@ -51,27 +51,14 @@ impl StaticZone {
     pub fn insert(&mut self, name: &str, target: RewriteTarget) -> Result<(), String> {
         let name = normalize_str(name);
         let zone: &str = &self.zone;
-        let inside = zone.is_empty()
-            || name == zone
-            || name
-                .strip_suffix(zone)
-                .is_some_and(|head| head.ends_with('.'));
-        if !inside {
+        if !(zone.is_empty() || covers(zone, &name)) {
             return Err(format!("'{name}' is outside zone '{zone}'"));
         }
         if self.names.contains_key(name.as_str()) {
             return Err(format!("'{name}' has two answers"));
         }
-        let mut rest = name.as_str();
-        while rest != zone {
-            rest = match rest.find('.') {
-                Some(index) => &rest[index + 1..],
-                None => "",
-            };
-            if rest == zone {
-                break;
-            }
-            self.interior.insert(rest.into());
+        for parent in suffixes(&name).skip(1).take_while(|parent| *parent != zone) {
+            self.interior.insert(parent.into());
         }
         self.names.insert(name.into_boxed_str(), target);
         Ok(())
@@ -144,17 +131,10 @@ impl LocalZoneSet {
     /// Strips one label at a time starting from the name itself, so the first zone found is the
     /// most specific. The root zone is stored under the empty key and checked last.
     pub(super) fn lookup(&self, normalized: &str) -> Option<(&str, &LocalZoneAction)> {
-        let mut rest = normalized;
-        loop {
-            if let Some((zone, entry)) = self.zones.get_key_value(rest) {
-                return Some((zone, &entry.action));
-            }
-            rest = match rest.find('.') {
-                Some(index) => &rest[index + 1..],
-                None if !rest.is_empty() => "",
-                None => return None,
-            };
-        }
+        suffixes(normalized)
+            .chain((!normalized.is_empty()).then_some(""))
+            .find_map(|rest| self.zones.get_key_value(rest))
+            .map(|(zone, entry)| (zone.as_ref(), &entry.action))
     }
 
     /// Only for the zone whose action was applied.
@@ -176,5 +156,39 @@ impl LocalZoneSet {
             .values()
             .filter(|entry| !matches!(entry.action, LocalZoneAction::Transparent))
             .map(|entry| entry.hits.load(Ordering::Relaxed))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    /// A name whose label holds a dot is not the name of separate labels, nor under their parent.
+    fn a_static_name_keeps_its_labels() {
+        let mut zone = StaticZone::new("corp.test");
+        zone.insert("a.b.corp.test", RewriteTarget::Records(Vec::new()))
+            .unwrap();
+        zone.insert("x\\.y.corp.test", RewriteTarget::Records(Vec::new()))
+            .unwrap();
+        assert!(matches!(
+            zone.answer("a.b.corp.test"),
+            StaticAnswer::Data(_)
+        ));
+        assert!(matches!(
+            zone.answer("a\\.b.corp.test"),
+            StaticAnswer::NxDomain
+        ));
+        assert!(matches!(
+            zone.answer("x\\.y.corp.test"),
+            StaticAnswer::Data(_)
+        ));
+        assert!(
+            matches!(zone.answer("y.corp.test"), StaticAnswer::NxDomain),
+            "레이블 안의 점을 경계로 보고 상위 이름을 만들었습니다"
+        );
+        assert!(zone
+            .insert("x\\.y.other.test", RewriteTarget::Records(Vec::new()))
+            .is_err());
     }
 }
