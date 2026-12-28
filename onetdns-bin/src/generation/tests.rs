@@ -747,6 +747,27 @@ fn rebinding_config(zones: &str) -> Config {
 }
 
 #[test]
+/// The list shows counts by position, so those of a forwarder no query reaches would pass for the
+/// listed upstreams'.
+fn recursion_shows_no_forwarding_counts() {
+    let forwarding = rebinding_config("upstreams = [\"192.0.2.53\"]\n");
+    let handler = QueryHandler::build(forwarding.clone());
+    assert!(
+        handler.counts_upstreams(),
+        "포워딩 중인데 업스트림 통계가 없습니다"
+    );
+    let recursing = Config {
+        backend: onetdns_config::BackendKind::Recurse,
+        ..forwarding
+    };
+    assert_eq!(handler.apply(&recursing, |_| Ok(())), Ok(true));
+    assert!(
+        !handler.counts_upstreams(),
+        "재귀로 바꾼 뒤에도 쓰지 않는 포워더의 통계를 보입니다"
+    );
+}
+
+#[test]
 /// A secondary may take a zone as soon as it is served, and would keep it once the old one is back
 /// under a lower serial. A transferred zone that was never saved could not come back at all.
 fn a_change_that_fails_never_serves_its_zones() {

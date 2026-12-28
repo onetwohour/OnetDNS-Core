@@ -1068,8 +1068,8 @@ mod tests {
         }
         let cache_layer = crate::cache::CacheLayer::new(Arc::new(Noop), 1024, 8, 0, 3600, 0, 3600);
         let cache = cache_layer.handle();
-        let response_message = Message::parse(&response).unwrap();
-        cache.store(cache.epoch(), &request, &response_message);
+        let mut response_message = Message::parse(&response).unwrap();
+        cache.store(cache.epoch(), &request, &mut response_message);
         let candidate = cache.wire_candidate(scanned.key(), now).unwrap();
         let entry = WireEntryFactory::new(0, 3600)
             .prepare(&response, 1, b"answers", now, candidate.lifetime_secs())
@@ -1157,8 +1157,8 @@ mod tests {
         let layer = || crate::cache::CacheLayer::new(Arc::new(Noop), 1024, 8, 0, 3600, 0, 3600);
         let (wire_layer, structured_layer) = (layer(), layer());
         let (wire, structured) = (wire_layer.handle(), structured_layer.handle());
-        wire.store(wire.epoch(), &request, &stored);
-        structured.store(structured.epoch(), &request, &stored);
+        wire.store(wire.epoch(), &request, &mut stored.clone());
+        structured.store(structured.epoch(), &request, &mut stored.clone());
         let candidate = wire.wire_candidate(scanned.key(), now).unwrap();
         let entry = WireEntryFactory::new(0, 3600)
             .prepare(&response, 1, b"answers", now, candidate.lifetime_secs())

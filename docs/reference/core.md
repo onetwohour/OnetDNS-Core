@@ -438,6 +438,7 @@ ecs_mode = "off"
 ```
 
 Controls whether EDNS Client Subnet is removed, preserved, or sent with a configured value.
+Only forwarded queries carry it: recursive resolution sends none.
 
 ### `ecs_custom_ip`
 

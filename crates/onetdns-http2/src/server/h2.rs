@@ -261,9 +261,11 @@ struct Connection<'a, H> {
     /// The next stream's state, in the buffers of the last finished stream. It also takes the
     /// headers of a refused stream, which are decoded only to keep the HPACK table in step.
     spare: StreamState,
-    /// The header block CONTINUATION frames are extending, and its stream.
+    /// The header block CONTINUATION frames are extending, its stream, and whether it holds the
+    /// stream's trailers.
     cont_block: Vec<u8>,
     cont_stream: Option<u32>,
+    cont_trailers: bool,
     last_client_stream: u32,
     recv_conn_window: i64,
     send_conn_window: i64,
@@ -301,6 +303,7 @@ where
             spare: StreamState::default(),
             cont_block: Vec::new(),
             cont_stream: None,
+            cont_trailers: false,
             last_client_stream: 0,
             recv_conn_window: INITIAL_WINDOW,
             send_conn_window: INITIAL_WINDOW,
@@ -508,8 +511,11 @@ where
         h: FrameHeader,
         payload: &[u8],
     ) -> Result<ControlFlow<()>, H2Error> {
-        if h.stream_id == 0 || h.stream_id & 1 == 0 || h.stream_id <= self.last_client_stream {
+        if h.stream_id == 0 || h.stream_id & 1 == 0 {
             return Err(H2Error::Protocol);
+        }
+        if h.stream_id <= self.last_client_stream {
+            return self.trailers(stream, h, payload);
         }
         self.last_client_stream = h.stream_id;
         let block = strip_headers(payload, h.flags)?;
@@ -568,7 +574,9 @@ where
             return Ok(ControlFlow::Continue(()));
         }
         self.cont_stream = None;
-        let decoded = match self.streams.get_mut(&h.stream_id) {
+        let trailers = std::mem::take(&mut self.cont_trailers);
+        let kept = self.streams.get_mut(&h.stream_id).filter(|_| !trailers);
+        let decoded = match kept {
             Some(st) => self
                 .dec
                 .decode(&self.cont_block, &mut st.headers)
@@ -577,7 +585,56 @@ where
         };
         self.cont_block.clear();
         decoded?;
+        if trailers {
+            return self.request_ended(stream, h.stream_id);
+        }
         self.headers_complete(stream, h.stream_id)
+    }
+
+    /// A header block on a stream already open carries its trailers, which end it (RFC 9113). It is
+    /// decoded only to keep the HPACK table in step: DoH reads no trailer field.
+    fn trailers<S: Write>(
+        &mut self,
+        stream: &mut S,
+        h: FrameHeader,
+        payload: &[u8],
+    ) -> Result<ControlFlow<()>, H2Error> {
+        if !h.has_flag(flags::END_STREAM) {
+            return Err(H2Error::Protocol);
+        }
+        let block = strip_headers(payload, h.flags)?;
+        if block.len() > MAX_H2_HEADER_BLOCK {
+            return undecoded_header_block(stream, self.last_client_stream);
+        }
+        if !h.has_flag(flags::END_HEADERS) {
+            self.continue_block(h.stream_id, block);
+            self.cont_trailers = true;
+            return Ok(ControlFlow::Continue(()));
+        }
+        decode_unkept(&mut self.dec, block, &mut self.spare.headers)?;
+        self.request_ended(stream, h.stream_id)
+    }
+
+    /// Ends a request on its trailers: answers it, lets a response already sent stop waiting for
+    /// it, or refuses a stream that had ended before.
+    fn request_ended<S: Write>(
+        &mut self,
+        stream: &mut S,
+        sid: u32,
+    ) -> Result<ControlFlow<()>, H2Error> {
+        if let Some(st) = self.streams.get_mut(&sid) {
+            st.end_stream = true;
+            return self.answer(stream, sid);
+        }
+        match self.pending.get_mut(&sid) {
+            Some(response) if response.request_open => response.request_open = false,
+            _ => {
+                self.pending.remove(&sid);
+                self.send_stream_windows.remove(&sid);
+                send_rst_stream(stream, sid, error_code::STREAM_CLOSED)?;
+            }
+        }
+        Ok(ControlFlow::Continue(()))
     }
 
     /// Checks a kept stream's decoded header list against the limits, and answers the request if

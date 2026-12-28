@@ -12,6 +12,7 @@ fn stale_wire_promotion_cannot_replace_a_newer_structured_answer() {
     let native = Arc::new(NativeCache::new(16, 1, 0, 86_400, 0, 60));
     let handle = CacheHandle {
         cache: native.clone(),
+        positive: true,
     };
     let request = Message::query(
         1,
@@ -77,6 +78,7 @@ fn wire_lookup_uses_filter_generation_without_a_second_lru() {
     let native = Arc::new(NativeCache::new(16, 1, 0, 86_400, 0, 60));
     let handle = CacheHandle {
         cache: native.clone(),
+        positive: true,
     };
     let request = Message::query(
         1,
@@ -138,6 +140,7 @@ fn writes_that_started_before_a_clear_do_not_land_after_it() {
     let native = Arc::new(NativeCache::new(16, 1, 0, 86_400, 0, 60));
     let handle = CacheHandle {
         cache: native.clone(),
+        positive: true,
     };
     let request = Message::query(
         1,
@@ -156,7 +159,7 @@ fn writes_that_started_before_a_clear_do_not_land_after_it() {
     let before = handle.epoch();
     handle.clear();
 
-    handle.store(before, &request, &stale);
+    handle.store(before, &request, &mut stale.clone());
     assert!(
         native.get(&request).is_none(),
         "비우기 전에 시작한 답이 담겼습니다"
@@ -175,7 +178,7 @@ fn writes_that_started_before_a_clear_do_not_land_after_it() {
     handle.store(
         handle.epoch(),
         &request,
-        &Message {
+        &mut Message {
             answers: vec![fresh.clone()],
             ..stale.clone()
         },
@@ -214,6 +217,7 @@ fn promoted_wire_answers_age_on_the_structured_path() {
     let native = Arc::new(NativeCache::new(16, 1, 0, 86_400, 0, 60));
     let handle = CacheHandle {
         cache: native.clone(),
+        positive: true,
     };
     let request = Message::query(
         1,
@@ -253,6 +257,35 @@ fn promoted_wire_answers_age_on_the_structured_path() {
     );
 }
 
+#[test]
+/// The lanes send the answer they store, so the client that asked first gets the caps too.
+fn a_stored_answer_goes_out_with_the_ttls_it_is_kept_with() {
+    let request = Message::query(
+        1,
+        Name::from_str("capped.example.test").unwrap(),
+        RecordType::A,
+    );
+    for positive in [true, false] {
+        let native = Arc::new(NativeCache::new(16, 1, 0, 60, 0, 60));
+        let handle = CacheHandle {
+            cache: native.clone(),
+            positive,
+        };
+        let mut response = answered(&request);
+        handle.store(handle.epoch(), &request, &mut response);
+        let (ttl, kept) = (response.answers[0].ttl, native.get(&request).is_some());
+        if positive {
+            assert_eq!((ttl, kept), (60, true), "상한을 넘는 TTL을 그대로 보냅니다");
+        } else {
+            assert_eq!(
+                (ttl, kept),
+                (300, false),
+                "답을 담지 않는 캐시가 답을 담거나 TTL을 바꿨습니다"
+            );
+        }
+    }
+}
+
 fn answered(request: &Message) -> Message {
     let mut response = request.clone();
     response.header.response = true;
@@ -289,6 +322,7 @@ fn an_answer_with_a_nameserver_rule_stays_off_the_paths_that_skip_the_response_p
     let native = Arc::new(NativeCache::new(16, 1, 0, 86_400, 0, 60));
     let handle = CacheHandle {
         cache: native.clone(),
+        positive: true,
     };
     let request = Message::query(
         1,
@@ -321,6 +355,7 @@ fn a_plain_answer_does_not_replace_a_live_nameserver_rule() {
     let native = Arc::new(NativeCache::new(16, 1, 0, 86_400, 0, 60));
     let handle = CacheHandle {
         cache: native.clone(),
+        positive: true,
     };
     let request = Message::query(
         1,
@@ -328,7 +363,7 @@ fn a_plain_answer_does_not_replace_a_live_nameserver_rule() {
         RecordType::A,
     );
     store_ruled(&native, &request, &FilterVerdict::Drop);
-    handle.store(handle.epoch(), &request, &answered(&request));
+    handle.store(handle.epoch(), &request, &mut answered(&request));
     assert!(
         matches!(stored_rule(&native, &request), Some(FilterVerdict::Drop)),
         "규칙 없이 저장한 답이 살아 있는 규칙을 지우면 안 됩니다"
@@ -364,7 +399,7 @@ fn a_plain_answer_does_not_replace_a_live_nameserver_rule() {
     native.write(key.as_slice(), |shard| {
         shard.put(key.clone(), expired, bytes)
     });
-    handle.store(handle.epoch(), &request, &answered(&request));
+    handle.store(handle.epoch(), &request, &mut answered(&request));
     assert!(
         native.get(&request).is_some(),
         "만료된 규칙 항목은 새 답에 자리를 내줘야 합니다"

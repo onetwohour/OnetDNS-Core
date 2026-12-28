@@ -5,7 +5,7 @@ mod walk;
 
 use std::net::SocketAddr;
 use std::sync::atomic::AtomicUsize;
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use onetdns_core::workers::{Closures, Pool};
@@ -247,8 +247,6 @@ impl Forwarder {
         query: &UpstreamQuery,
         mut walk: Walk,
     ) -> Result<(Message, usize), ForwardError> {
-        use std::sync::mpsc;
-
         let batch = self.batch();
         let trust = self.trust();
         let wire_id = query.id;
@@ -257,7 +255,6 @@ impl Forwarder {
 
         while let Some((positions, timeout)) = walk.take(batch, batch) {
             let batch_deadline = crate::deadline::deadline_after(timeout);
-            type JobResult = (usize, Result<(Message, RespClass), ForwardError>);
             let (tx, rx) = mpsc::channel::<JobResult>();
             let mut submitted = 0usize;
             let mut unsent = Vec::new();
@@ -307,21 +304,37 @@ impl Forwarder {
                     return Ok((answer, index));
                 }
             }
-            for _ in 0..submitted {
-                let remaining = batch_deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    break;
-                }
-                let Ok((index, result)) = rx.recv_timeout(remaining) else {
-                    break;
-                };
-                if let Some(answer) = walk.choose(index, result) {
-                    return Ok((answer, index));
-                }
+            if let Some(found) = first_final(&rx, submitted, batch_deadline, &mut walk) {
+                return Ok(found);
             }
         }
         walk.finish()
     }
+}
+
+type JobResult = (usize, Result<(Message, RespClass), ForwardError>);
+
+/// The first final answer of `submitted` jobs, counting the rest into `walk`. One already sent
+/// counts past the deadline too: the upstreams the pool refused may have used it up on this thread.
+fn first_final(
+    rx: &mpsc::Receiver<JobResult>,
+    submitted: usize,
+    deadline: Instant,
+    walk: &mut Walk,
+) -> Option<(Message, usize)> {
+    for _ in 0..submitted {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let received = if remaining.is_zero() {
+            rx.try_recv().ok()
+        } else {
+            rx.recv_timeout(remaining).ok()
+        };
+        let (index, result) = received?;
+        if let Some(answer) = walk.choose(index, result) {
+            return Some((answer, index));
+        }
+    }
+    None
 }
 
 /// A query as sent upstream.

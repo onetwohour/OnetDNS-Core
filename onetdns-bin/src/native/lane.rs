@@ -558,7 +558,7 @@ impl NativeServer {
                     "EDNS post-processing of the response failed; replacing it with SERVFAIL");
                 resp = error_resp(req, ResponseCode::ServFail);
             }
-            runtime.cache.store(cl.epoch, req, &resp);
+            runtime.cache.store(cl.epoch, req, &mut resp);
 
             let client = filter.client(cl.client);
             let uncloaked = (!filter.is_trivially_allow())

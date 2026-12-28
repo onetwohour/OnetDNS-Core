@@ -607,3 +607,26 @@ fn e2e_runtime_plus_forwarder() {
     }
     server.shutdown();
 }
+
+#[test]
+/// The caller may spend the deadline on the upstreams the pool refused, while a worker's answer
+/// already waits.
+fn an_answer_sent_before_the_deadline_passed_is_taken() {
+    let blackholes = vec![SocketAddr::from(([192, 0, 2, 1], 53)); 2];
+    let forwarder = Forwarder::new(blackholes, Duration::from_secs(1));
+    let request = query("waiting.example");
+    let (tx, rx) = mpsc::channel();
+    tx.send((
+        1,
+        Ok((answer_for(&request, Ipv4Addr::LOCALHOST), RespClass::Final)),
+    ))
+    .unwrap();
+    let passed = Instant::now();
+    let mut walk = Walk::start(&forwarder);
+    let found = first_final(&rx, 1, passed, &mut walk);
+    assert_eq!(
+        found.map(|(_, index)| index),
+        Some(1),
+        "기다리던 답을 버렸습니다"
+    );
+}

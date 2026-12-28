@@ -678,6 +678,52 @@ fn a_reset_streams_partial_body_does_not_reach_the_next_request() {
 }
 
 #[test]
+/// RFC 9113 lets a request end on a trailer block, whole or continued, and the requests after it
+/// still need the HPACK table in step.
+fn a_request_that_ends_on_trailers_is_answered() {
+    let (addr, server) = spawn_server(|query, _| answer(query.to_vec()));
+    let mut client = h2_connect(addr);
+    let trailers = hpack::encode_response(&[("x-checksum", "done")]);
+    open_stream(&mut client, 1, &doh_post_header_block());
+    send_frame(&mut client, frame_type::DATA, 0, 1, QUERY).unwrap();
+    let whole = flags::END_HEADERS | flags::END_STREAM;
+    send_frame(&mut client, frame_type::HEADERS, whole, 1, &trailers).unwrap();
+    open_stream(&mut client, 3, &doh_post_header_block());
+    send_frame(&mut client, frame_type::DATA, 0, 3, QUERY).unwrap();
+    let (first, rest) = trailers.split_at(1);
+    send_frame(
+        &mut client,
+        frame_type::HEADERS,
+        flags::END_STREAM,
+        3,
+        first,
+    )
+    .unwrap();
+    send_frame(
+        &mut client,
+        frame_type::CONTINUATION,
+        flags::END_HEADERS,
+        3,
+        rest,
+    )
+    .unwrap();
+    let frames = barrier(&mut client);
+    assert_eq!(
+        answered_on(&frames, 1),
+        QUERY,
+        "트레일러로 끝난 요청에 답하지 않았습니다"
+    );
+    assert_eq!(
+        answered_on(&frames, 3),
+        QUERY,
+        "이어진 트레일러로 끝난 요청에 답하지 않았습니다"
+    );
+    assert_eq!(h2_exchange_on(&mut client, 5, QUERY), QUERY);
+    drop(client);
+    let _ = server.join().unwrap();
+}
+
+#[test]
 fn data_on_a_stream_never_opened_ends_the_connection() {
     for sid in [1, 2] {
         let (addr, server) = spawn_server(|query, _| answer(query.to_vec()));

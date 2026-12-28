@@ -319,6 +319,23 @@ pub(crate) fn dns64_negative_ttl(response: &Message) -> Option<u32> {
     })
 }
 
+/// RFC 2181 gives an RRset one TTL, and synthesized AAAA records may join the ones the upstream
+/// sent, so all take the lowest. The AAAA records of one answer share their owner.
+pub(crate) fn share_aaaa_ttl(answers: &mut [ApRecord]) {
+    let aaaa = |record: &&mut ApRecord| matches!(record.rdata, ApRData::Aaaa(_));
+    let Some(lowest) = answers
+        .iter_mut()
+        .filter(aaaa)
+        .map(|record| record.ttl)
+        .min()
+    else {
+        return;
+    };
+    for record in answers.iter_mut().filter(aaaa) {
+        record.ttl = lowest;
+    }
+}
+
 /// Synthesizes IPv6 addresses from IPv4 ones, so IPv6-only networks can reach IPv4-only hosts.
 pub(crate) fn synthesize_dns64(
     answers: &[ApRecord],

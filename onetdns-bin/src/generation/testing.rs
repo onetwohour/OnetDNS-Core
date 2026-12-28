@@ -144,6 +144,11 @@ impl QueryHandler {
         &self.parts.zones
     }
 
+    /// Whether the management API has upstream counts to show.
+    pub(super) fn counts_upstreams(&self) -> bool {
+        self.generation.slots.forward_stats.lock_recover().is_some()
+    }
+
     /// Hot applies `next`, with `rebind` where the management API reopens its listener. Returns
     /// whether that was possible without a restart.
     pub(super) fn apply(

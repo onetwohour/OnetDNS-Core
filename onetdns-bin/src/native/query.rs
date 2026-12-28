@@ -25,7 +25,7 @@ use crate::native::response::{
     base_response, block_rcode, block_resp, dns64_negative_ttl, ede_text, edns_error_resp,
     error_resp, finalize, has_alias_answer, has_negative_soa, is_delegation_referral,
     normalize_recursive_response, policy_negative_resp, rdata_in_nets, rdata_ip, records_resp,
-    strip_private_records, synthesize_dns64, with_ede, CloakedBlock,
+    share_aaaa_ttl, strip_private_records, synthesize_dns64, with_ede, CloakedBlock,
 };
 use crate::native::{
     failure_diagnosis, normalized_text_name, policy_transport, EdnsBuffer, InflightGuard,
@@ -751,6 +751,7 @@ impl NativeServer {
                                 }
                             }
                             merged.extend(synthesized);
+                            share_aaaa_ttl(&mut merged);
                             resp.answers = merged;
 
                             resp.authorities.clear();

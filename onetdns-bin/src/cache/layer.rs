@@ -67,6 +67,7 @@ impl CacheLayer {
     pub fn handle(&self) -> CacheHandle {
         CacheHandle {
             cache: self.cache.clone(),
+            positive: self.positive_enabled,
         }
     }
 

@@ -1,6 +1,6 @@
 //! Recursion keys: address families, split routing, and what recursion may answer.
 
-use super::choices::BackendKind;
+use super::choices::{BackendKind, EcsMode};
 use super::formats::normalized_dns_name;
 use super::load::ConfigError;
 use crate::keys::Config;
@@ -21,6 +21,12 @@ impl Config {
         if self.recurse_opportunistic_encryption && self.backend == BackendKind::Forward {
             soft.push(
                 "`recurse_opportunistic_encryption` works only with recursive or split resolution; it has no effect with forwarding"
+                    .into(),
+            );
+        }
+        if self.ecs_mode == EcsMode::Send && self.backend == BackendKind::Recurse {
+            soft.push(
+                "`ecs_mode = \"send\"` works only with forward or split resolution; recursive queries carry no EDNS Client Subnet"
                     .into(),
             );
         }
@@ -160,5 +166,23 @@ mod tests {
             "backend = \"split\"\nupstreams = [\"1.1.1.1\"]\nlocal_a = [[\"router.lan\", \"192.168.1.1\"]]\n",
         )
         .is_ok());
+    }
+
+    #[test]
+    /// Recursion builds its own queries, so the option never leaves this server.
+    fn sending_a_client_subnet_is_flagged_under_recursion() {
+        let send = "ecs_mode = \"send\"\necs_custom_ip = \"203.0.113.0\"\n";
+        assert!(saved_with_advisory(&format!(
+            "backend = \"recurse\"\n{send}"
+        )));
+        for backend in ["forward", "split"] {
+            let cfg = Config::from_toml_str(&format!("backend = \"{backend}\"\n{send}")).unwrap();
+            assert!(
+                !cfg.advisories()
+                    .iter()
+                    .any(|line| line.contains("ecs_mode")),
+                "{backend}"
+            );
+        }
     }
 }

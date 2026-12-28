@@ -398,7 +398,7 @@ pub(crate) mod tests {
         let (udp_provider, udp_handler, stop) =
             (provider.clone(), handler.clone(), server.stop.clone());
         std::thread::spawn(move || {
-            onetdns_dnscrypt::server::serve(udp_provider, udp, udp_handler, None, 2, &stop)
+            onetdns_dnscrypt::server::serve(udp_provider, udp, udp_handler, None, 2, &stop, || {})
         });
         let (tcp_queries, stop) = (server.tcp_queries.clone(), server.stop.clone());
         std::thread::spawn(move || {
@@ -514,6 +514,7 @@ pub(crate) mod tests {
                 )),
                 2,
                 &stop,
+                || {},
             )
         });
         let relayed_upstream =

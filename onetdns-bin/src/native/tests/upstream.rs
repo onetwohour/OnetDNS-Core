@@ -649,6 +649,57 @@ fn dns64_synthesizes_aaaa() {
     }
 }
 
+/// Answers A for 60 seconds and AAAA for 300.
+fn dual_stack_upstream() -> SocketAddr {
+    let sock = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
+    let addr = sock.local_addr().unwrap();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        while let Ok((n, from)) = sock.recv_from(&mut buf) {
+            if let Ok(req) = Message::parse(&buf[..n]) {
+                let mut m = base_response(&req);
+                if let Some(q) = req.questions.first() {
+                    let (ttl, rdata) = if q.qtype == RecordType::A {
+                        (60, ApRData::A(Ipv4Addr::new(7, 7, 7, 7)))
+                    } else {
+                        (300, ApRData::Aaaa("2001:db8::7".parse().unwrap()))
+                    };
+                    m.answers.push(ApRecord::new(q.name.clone(), ttl, rdata));
+                }
+                let _ = sock.send_to(&m.try_encode().unwrap(), from);
+            }
+        }
+    });
+    addr
+}
+
+#[test]
+/// RFC 2181 gives an RRset one TTL, and the synthesized records join the ones the upstream sent.
+fn dns64_synthall_gives_the_aaaa_records_one_ttl() {
+    let engine = onetdns_filter::build_from_str("", "", BlockResponse::NxDomain);
+    let s = NativeServer::new(
+        shared_filter(SnapshotCell::from_pointee(engine)),
+        Arc::new(IpAcl::allow_all()),
+        vec![],
+        Arc::new(NativeBackend::forward(Forwarder::new(
+            vec![dual_stack_upstream()],
+            Duration::from_secs(2),
+        ))),
+        60,
+    );
+    let mut prefix = [0u8; 16];
+    prefix[1..4].copy_from_slice(&[0x64, 0xff, 0x9b]);
+    update_features(&s, |features| {
+        features.dns64_prefix = Some(prefix);
+        features.dns64_synthall = true;
+    });
+    let mut query = q("dual.test");
+    query.questions[0].qtype = RecordType::AAAA;
+    let resp = s.handle(&query, &ctx()).unwrap();
+    let ttls: Vec<u32> = resp.answers.iter().map(|record| record.ttl).collect();
+    assert_eq!(ttls, [60, 60], "{:?}", resp.answers);
+}
+
 fn dns64_servfail_aaaa_upstream() -> SocketAddr {
     let sock = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     let addr = sock.local_addr().unwrap();

@@ -15,6 +15,9 @@ use crate::native::ResolveOutcome;
 #[derive(Clone)]
 pub struct CacheHandle {
     pub(super) cache: Arc<NativeCache>,
+    /// Whether answers are kept, or only failures, as in the layer it came from.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub(super) positive: bool,
 }
 
 /// A wire answer found in the cache, readable while this lives. It holds a read of the cache, so
@@ -209,9 +212,15 @@ impl CacheHandle {
         self.cache.find(key)?.remaining_lifetime(Uptime::now())
     }
 
-    /// `epoch` is taken before the resolution that built `response` started.
+    /// Keeps `response` as the cache layer does, its TTLs first lowered to the caps the kept copy
+    /// has, so the answer sent agrees with it. `epoch` is taken before the resolution that built
+    /// `response` started.
     #[cfg(any(unix, test))]
-    pub(crate) fn store(&self, epoch: CacheEpoch, request: &Message, response: &Message) {
+    pub(crate) fn store(&self, epoch: CacheEpoch, request: &Message, response: &mut Message) {
+        if !self.positive {
+            return;
+        }
+        self.cache.clamp_outgoing_ttls(request, response);
         if let Some(key) = FlightKey::from_request(request) {
             self.cache.store(epoch, &key, request, response, None);
         }

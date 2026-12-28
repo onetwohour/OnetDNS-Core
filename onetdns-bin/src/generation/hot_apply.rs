@@ -870,6 +870,9 @@ impl HotApplyDeps {
         if let Some((forwarder, stats)) = forward {
             self.forward_slot.replace(forwarder);
             *self.forward_stats.lock_recover() = Some(stats);
+        } else if !backend_uses_forward(next.backend) {
+            // Counts of a forwarder no query reaches would pass for the listed upstreams'.
+            *self.forward_stats.lock_recover() = None;
         }
         if groups.contains(&ApplyGroup::DnssecClock) {
             onetdns_dnssec::set_accept_expired(next.dnssec_accept_expired);

@@ -54,6 +54,10 @@ pub(crate) fn hot_reload_groups(
     if zones::source_keys(previous) != zones::source_keys(next) {
         groups.push(ApplyGroup::Authority);
     }
+    // The forwarder resolves upstreams given by name through them when it is built.
+    if previous.bootstrap != next.bootstrap {
+        groups.push(ApplyGroup::Forward);
+    }
     // The query log directory deletes what the retention lets go, so its store takes it too.
     if previous.querylog_retention_secs != next.querylog_retention_secs {
         groups.push(ApplyGroup::Persistence);
@@ -857,6 +861,15 @@ mod tests {
             hot_reload_groups(&with_ddr, &next, &keys),
             vec![ApplyGroup::Chain, ApplyGroup::Listeners]
         );
+    }
+
+    #[test]
+    fn a_bootstrap_change_rebuilds_the_forwarder() {
+        let plain = Config::default();
+        let mut moved = plain.clone();
+        moved.bootstrap = vec!["192.0.2.53".parse().unwrap()];
+        let groups = hot_reload_groups(&plain, &moved, &["bootstrap".to_string()]);
+        assert!(groups.contains(&ApplyGroup::Forward), "{groups:?}");
     }
 
     #[test]
