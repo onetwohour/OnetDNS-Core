@@ -127,6 +127,9 @@ impl Config {
                 )));
             }
         }
+        // Raft may take any free port, so it joins after the port check.
+        let raft = self.cluster_raft.then(|| self.raft_listen().ok()).flatten();
+        tcp_addrs.extend(raft.map(|addr| (addr, "cluster_raft_listen")));
         if let Some(msg) =
             first_bind_conflict(&tcp_addrs).or_else(|| first_bind_conflict(&udp_addrs))
         {

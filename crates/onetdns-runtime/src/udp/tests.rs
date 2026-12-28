@@ -896,6 +896,65 @@ fn a_held_query_is_dropped_once_the_drain_limit_passes() {
 }
 
 #[test]
+/// A reader no spare can serve resolves the query itself by the drain deadline, as a spare would:
+/// an answer the deadline passes while it resolves is dropped, and so is a query read after it.
+fn a_reader_resolving_a_query_itself_keeps_the_drain_deadline() {
+    let handler = Arc::new(SlowFallback::default());
+    let sock = onetdns_core::udp::bind(LOOPBACK).unwrap();
+    let until = Arc::new(OnceLock::new());
+    let spares = Spares {
+        sock: RwLock::new(Some(sock.try_clone().unwrap())),
+        handler: handler.clone(),
+        drain_until: until.clone(),
+    };
+    let fallbacks = Pool::without_extras("test-fallbacks", spares, 0);
+    let client = loopback_client();
+    let mut writer = Writer::with_limit(SERVER_UDP_MAX);
+    let slow = query_wire(1, "slow.example");
+    let dropped = fallbacks_dropped();
+    std::thread::scope(|scope| {
+        let reader =
+            scope.spawn(|| answer_or_hold_from(&handler, &slow, &client, &mut writer, &fallbacks));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while handler.entered.load(Ordering::SeqCst) == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "리더가 질의를 직접 풀지 않았습니다"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        until.set(Instant::now()).unwrap();
+        handler.open();
+        assert!(
+            !reader.join().unwrap(),
+            "해석하는 사이 유예가 지난 답을 보내려 했습니다"
+        );
+    });
+    assert!(
+        fallbacks_dropped() > dropped,
+        "해석하는 사이 유예가 지난 답을 세지 않았습니다"
+    );
+    let dropped = fallbacks_dropped();
+    assert!(!answer_or_hold_from(
+        &handler,
+        &slow,
+        &client,
+        &mut writer,
+        &fallbacks
+    ));
+    assert_eq!(
+        handler.entered.load(Ordering::SeqCst),
+        1,
+        "유예가 지난 질의를 해석했습니다"
+    );
+    assert!(
+        fallbacks_dropped() > dropped,
+        "유예가 지나 버린 질의를 세지 않았습니다"
+    );
+    assert_eq!(fallbacks.close(None), 0);
+}
+
+#[test]
 /// A spare still resolving at the drain deadline holds up neither the stop nor the port, and its
 /// answer never goes out, whether the queue started it or a reactor's worker lent itself.
 fn a_spare_resolving_past_the_drain_deadline_is_left_behind() {

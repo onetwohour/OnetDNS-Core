@@ -142,10 +142,10 @@ impl Connection {
 
     /// Detaches only what the closing or draining period needs: resending the close to late packets
     /// and keeping the end time, which needs no keys or buffers. Lets a holder of many connections
-    /// free a closed one's memory during the period. Datagrams not yet taken are dropped too.
+    /// drop a closed one, with the datagrams not yet taken, and keep only this during the period.
     ///
-    /// None for an open connection or when the period has ended.
-    pub fn into_close_period(mut self) -> Option<ClosePeriod> {
+    /// None for an open connection or when the period has ended or was taken.
+    pub fn take_close_period(&mut self) -> Option<ClosePeriod> {
         if !self.closed {
             return None;
         }

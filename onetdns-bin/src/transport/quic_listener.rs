@@ -48,9 +48,8 @@ pub(crate) trait ServerConn {
     fn is_closed(&self) -> bool;
     /// See [`Connection::is_delivered`].
     fn is_delivered(&self) -> bool;
-    /// Keeps only the state the closing or draining period needs. `None` for an open connection or
-    /// a period already over.
-    fn into_close_period(self) -> Option<ClosePeriod>;
+    /// See [`Connection::take_close_period`].
+    fn take_close_period(&mut self) -> Option<ClosePeriod>;
     /// What the connection holds against the global memory budget.
     fn retained_payload_bytes(&self) -> usize;
     /// What a stream the peer opens makes the connection keep at the least.
@@ -89,8 +88,8 @@ impl ServerConn for Connection {
     fn is_delivered(&self) -> bool {
         Connection::is_delivered(self)
     }
-    fn into_close_period(self) -> Option<ClosePeriod> {
-        Connection::into_close_period(self)
+    fn take_close_period(&mut self) -> Option<ClosePeriod> {
+        Connection::take_close_period(self)
     }
     fn retained_payload_bytes(&self) -> usize {
         Connection::retained_payload_bytes(self)
@@ -133,8 +132,8 @@ impl ServerConn for H3Connection {
     fn is_delivered(&self) -> bool {
         H3Connection::is_delivered(self)
     }
-    fn into_close_period(self) -> Option<ClosePeriod> {
-        H3Connection::into_close_period(self)
+    fn take_close_period(&mut self) -> Option<ClosePeriod> {
+        H3Connection::take_close_period(self)
     }
     fn retained_payload_bytes(&self) -> usize {
         H3Connection::retained_payload_bytes(self)

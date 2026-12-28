@@ -178,17 +178,17 @@ impl Prepared {
         next: &Config,
         undo: &mut Undo<'a>,
     ) -> Result<(), String> {
-        // The dashboard's own listener must close before a DNS listener can bind its port, as when
-        // sharing starts. The other way round, the listener sync frees a port the dashboard takes.
-        let (dns_tcp, _) = next.dns_listen_addrs();
-        let rebind_first = previous.dashboard_addrs().any(|(held, _)| {
-            dns_tcp
-                .iter()
-                .any(|(claim, _)| onetdns_config::bind_overlap(*claim, held))
-        });
-        if let Some(rebind) = self.rebind.as_ref().filter(|_| rebind_first) {
+        // A DNS listener cannot bind a port the dashboard still holds, as when sharing starts, and
+        // the dashboard cannot bind one the listener sync has yet to free; the two may trade ports.
+        // So the dashboard lets go of what the new listeners take first, and opens where it goes
+        // last.
+        let released = self
+            .rebind
+            .as_ref()
+            .and_then(|_| dashboard_released(previous, next));
+        if let (Some(rebind), Some(released)) = (&self.rebind, &released) {
             undo.push(move || rebind(previous));
-            undo.check(rebind(next))?;
+            undo.check(rebind(released))?;
         }
         if let Some(sync) = &self.listeners {
             undo.push(move || sync(previous));
@@ -213,12 +213,40 @@ impl Prepared {
             undo.push(move || sync(previous));
             undo.check(sync(next))?;
         }
-        if let Some(rebind) = self.rebind.as_ref().filter(|_| !rebind_first) {
-            undo.push(move || rebind(previous));
+        if let Some(rebind) = &self.rebind {
+            match released {
+                Some(released) => undo.push(move || rebind(&released)),
+                None => undo.push(move || rebind(previous)),
+            }
             undo.check(rebind(next))?;
         }
         Ok(())
     }
+}
+
+/// `previous` without the dashboard addresses DNS listeners take in `next`, or None when they take
+/// none.
+fn dashboard_released(previous: &Config, next: &Config) -> Option<Config> {
+    let (dns_tcp, _) = next.dns_listen_addrs();
+    let taken = |held: Option<std::net::SocketAddr>| {
+        held.is_some_and(|held| {
+            dns_tcp
+                .iter()
+                .any(|(claim, _)| onetdns_config::bind_overlap(*claim, held))
+        })
+    };
+    let http = taken(previous.control_listen);
+    let https = previous.shared_dashboard_addr().is_none() && taken(previous.control_listen_https);
+    (http || https).then(|| {
+        let mut released = previous.clone();
+        if http {
+            released.control_listen = None;
+        }
+        if https {
+            released.control_listen_https = None;
+        }
+        released
+    })
 }
 
 /// The query handler state that `publish_native` swaps in.

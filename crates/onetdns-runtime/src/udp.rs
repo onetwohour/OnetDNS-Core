@@ -234,6 +234,26 @@ impl Spares {
             .get()
             .is_some_and(|until| Instant::now() >= *until)
     }
+
+    /// Resolves a held query as the synchronous loop does. True when `writer` holds an answer to
+    /// send; one the drain deadline passes, before or while it is resolved, is dropped.
+    fn answer<H: Handler + ?Sized>(
+        &self,
+        handler: &H,
+        packet: &[u8],
+        src: std::net::SocketAddr,
+        now: Now,
+        writer: &mut Writer,
+    ) -> bool {
+        if !self.drained() && !process_datagram(handler, packet, src, now, writer) {
+            return false;
+        }
+        if self.drained() {
+            FALLBACKS_DROPPED.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        true
+    }
 }
 
 pub(crate) struct Fallback {
@@ -256,13 +276,9 @@ impl Work for Spares {
     }
 
     fn run(&self, writer: &mut Writer, query: Fallback) {
-        if self.drained() {
-            FALLBACKS_DROPPED.fetch_add(1, Ordering::Relaxed);
-            return;
-        }
         let handler = self.handler.as_ref();
         handler.begin_round();
-        if process_datagram(handler, &query.packet, query.src, Now::read(), writer) {
+        if self.answer(handler, &query.packet, query.src, Now::read(), writer) {
             let sock = self.socket();
             match sock.as_ref().filter(|_| !self.drained()) {
                 Some(sock) => send_or_record(sock, &writer.buf, query.src),
@@ -338,7 +354,8 @@ fn read_datagram<H: Handler>(
 }
 
 /// Answers what waits on no upstream and holds the rest for a spare: resolving it here would leave
-/// the socket unread while it waits. Resolves it here only when no spare can take it.
+/// the socket unread while it waits. Resolves it here, as a spare would, only when no spare can
+/// take it.
 fn answer_or_hold<H: Handler>(
     handler: &H,
     packet: &[u8],
@@ -363,7 +380,9 @@ fn answer_or_hold<H: Handler>(
             FALLBACKS_DROPPED.fetch_add(1, Ordering::Relaxed);
             false
         }
-        Err(Refused::Unserved(_)) => process_datagram(handler, packet, ctx.src, now, writer),
+        Err(Refused::Unserved(_)) => fallbacks
+            .work()
+            .answer(handler, packet, ctx.src, now, writer),
     }
 }
 

@@ -541,8 +541,8 @@ fn failed_hot_apply_leaves_the_running_configuration_alone() {
 }
 
 #[test]
-/// A DNS listener takes the port the dashboard leaves in the same change, and the dashboard takes
-/// it back once DNS leaves it.
+/// A DNS listener takes the port the dashboard leaves in the same change, the dashboard takes it
+/// back once DNS leaves it, and the two trade ports.
 fn a_port_moves_between_the_dashboard_and_dns_in_one_hot_apply() {
     let answer = std::net::Ipv4Addr::new(192, 0, 2, 9);
     let upstream = crate::testing::upstream_answering(answer);
@@ -581,6 +581,16 @@ fn a_port_moves_between_the_dashboard_and_dns_in_one_hot_apply() {
     let applied = control_request(second, "POST", "/v1/config/apply", &given_back);
     assert!(applied.starts_with("HTTP/1.1 200"), "{applied}");
     let auth = control_request(first, "GET", "/v1/auth", "");
+    assert!(auth.starts_with("HTTP/1.1 200"), "{auth}");
+
+    let traded = format!("listen = [\"{first}\"]\ncontrol_listen = \"{dns}\"\n");
+    let applied = control_request(first, "POST", "/v1/config/apply", &traded);
+    assert!(
+        applied.starts_with("HTTP/1.1 200"),
+        "관리 서버와 DNS 가 포트를 맞바꾸지 못했습니다: {applied}"
+    );
+    assert_eq!(crate::testing::ask_tcp(first, 2, "traded.test"), Ok(answer));
+    let auth = control_request(dns, "GET", "/v1/auth", "");
     assert!(auth.starts_with("HTTP/1.1 200"), "{auth}");
 
     server.stop().unwrap();

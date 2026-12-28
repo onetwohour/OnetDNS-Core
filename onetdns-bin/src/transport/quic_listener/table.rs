@@ -146,6 +146,23 @@ impl<C: ServerConn> ConnEntry<C> {
         }
         !conn.is_closed()
     }
+
+    /// Keeps only the closing or draining state of a closed connection, and drops the lease to what
+    /// the entry and the period hold right away, so the next connection checked against a spent
+    /// budget sees what this one gave back. False when there is nothing to keep: the connection is
+    /// still open or its period is over.
+    pub(super) fn retire(&mut self) -> bool {
+        let ConnState::Open(conn) = &mut self.state else {
+            return true;
+        };
+        let Some(period) = conn.take_close_period() else {
+            return false;
+        };
+        let kept = Self::KEPT + period.retained_bytes();
+        self.state = ConnState::Closing(period);
+        self.memory.refresh(kept);
+        true
+    }
 }
 
 pub(super) struct ConnTable<S: QuicService> {
@@ -168,26 +185,15 @@ impl<S: QuicService> ConnTable<S> {
         shrink_if_sparse(&mut self.conns);
     }
 
-    /// Keeps only the closing or draining state, or removes the connection once that is over too.
-    /// The lease drops to what the entry and the period hold; if the budget refuses that, it keeps
-    /// what the open connection held. Called on an open connection, it removes it.
+    /// [`ConnEntry::retire`], removing the connection when it keeps nothing.
     pub(super) fn retire(&mut self, key: ConnKey) {
-        let Some(mut entry) = self.conns.remove(&key) else {
-            return;
-        };
-        let period = match entry.state {
-            ConnState::Open(conn) => conn.into_close_period(),
-            ConnState::Closing(period) => Some(period),
-        };
-        let Some(period) = period else {
-            shrink_if_sparse(&mut self.conns);
-            return;
-        };
-        entry
-            .memory
-            .refresh(ConnEntry::<S::Conn>::KEPT + period.retained_bytes());
-        entry.state = ConnState::Closing(period);
-        self.conns.insert(key, entry);
+        if self
+            .conns
+            .get_mut(&key)
+            .is_some_and(|entry| !entry.retire())
+        {
+            self.remove(key);
+        }
     }
 
     /// Drops idle connections without notice, as RFC 9000 idle timeout does. Closing connections
@@ -222,7 +228,6 @@ impl<S: QuicService> ConnTable<S> {
         done: &mut VecDeque<QueryDone>,
         now_ms: u64,
     ) {
-        let mut closed = Vec::new();
         for d in done.drain(..) {
             let Some(entry) = self.conns.get_mut(&d.conn_key) else {
                 continue;
@@ -251,40 +256,24 @@ impl<S: QuicService> ConnTable<S> {
             drop(d.charge);
             connection_survives::<S>(conn, entry.peer, sent);
             if !entry.settle::<S>(socket, "send_datagram") {
-                closed.push(d.conn_key);
+                self.retire(d.conn_key);
             }
-        }
-        for key in closed {
-            self.retire(key);
         }
     }
 
-    /// Runs due retransmissions and drops connections whose closing period ended.
+    /// Runs due retransmissions and drops connections whose closing period ended. Each connection
+    /// closed for its share gives its memory back before the next is checked, so a spent budget
+    /// closes only as many as bring it back within its limit.
     pub(super) fn drive_timeouts(&mut self, socket: &UdpSocket, now_ms: u64) {
-        let mut closed = Vec::new();
-        let mut ended = Vec::new();
-        for (key, entry) in self.conns.iter_mut() {
-            match &mut entry.state {
-                ConnState::Open(conn) => {
-                    conn.set_now(now_ms);
-                    conn.on_timeout(now_ms);
-                    if !entry.settle::<S>(socket, "timeout_send") {
-                        closed.push(*key);
-                    }
-                }
-                ConnState::Closing(period) => {
-                    if period.is_over(now_ms) {
-                        ended.push(*key);
-                    }
-                }
+        self.conns.retain(|_, entry| match &mut entry.state {
+            ConnState::Open(conn) => {
+                conn.set_now(now_ms);
+                conn.on_timeout(now_ms);
+                entry.settle::<S>(socket, "timeout_send") || entry.retire()
             }
-        }
-        for key in closed {
-            self.retire(key);
-        }
-        for key in ended {
-            self.remove(key);
-        }
+            ConnState::Closing(period) => !period.is_over(now_ms),
+        });
+        shrink_if_sparse(&mut self.conns);
     }
 
     /// Tells every open connection's peer that new requests will not be processed, closing the

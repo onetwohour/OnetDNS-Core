@@ -296,10 +296,9 @@ impl H3Connection {
         self.conn.is_terminated()
     }
 
-    /// Keeps only the state the closing or draining period needs. None for an open connection or
-    /// when the period has ended.
-    pub fn into_close_period(self) -> Option<ClosePeriod> {
-        self.conn.into_close_period()
+    /// See [`Connection::take_close_period`].
+    pub fn take_close_period(&mut self) -> Option<ClosePeriod> {
+        self.conn.take_close_period()
     }
 
     /// An already closed connection keeps its first reason.

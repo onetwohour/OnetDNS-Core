@@ -211,6 +211,32 @@ mod tests {
     }
 
     #[test]
+    /// A DNS or dashboard listener on Raft's port leaves one of them unable to bind.
+    fn raft_takes_a_port_no_other_listener_has() {
+        let mut config = Config {
+            cluster_raft: true,
+            cluster_node_id: 1,
+            cluster_raft_listen: Some("127.0.0.1:7001".into()),
+            cluster_raft_peers: vec![format!("2@127.0.0.1:7002#{}", "b".repeat(64))],
+            cluster_raft_secret: "x".repeat(32).into(),
+            cluster_raft_node_key: "a".repeat(64).into(),
+            ..Config::default()
+        };
+        assert!(config.validate().is_ok());
+        config.listen = vec!["0.0.0.0:7001".parse().unwrap()];
+        assert!(
+            config.validate().is_err(),
+            "DNS 리스너와 포트가 겹치면 거부해야 합니다"
+        );
+        config.listen = Config::default().listen;
+        config.control_listen = Some("127.0.0.1:7001".parse().unwrap());
+        assert!(
+            config.validate().is_err(),
+            "관리 리스너와 포트가 겹치면 거부해야 합니다"
+        );
+    }
+
+    #[test]
     /// Without them anyone could join consensus. As a warning the check would pass and the server
     /// still not start; a node without public keys drops out at runtime, so each such node would
     /// lead alone and consensus would split.
