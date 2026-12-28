@@ -92,18 +92,20 @@ class DashboardView extends View {
     const ticks=yFracs.map((_,i)=>bins[Math.round(i*last/4)].ts_ms);
     // Across a change of the clock's offset, the times alone would read out of order.
     const shifted=new Set(ticks.map(ms=>new Date(ms).getTimezoneOffset())).size>1;
+    // Ends a day apart would read the same.
+    const dated=new Date(ticks[0]).toDateString()!==new Date(ticks[4]).toDateString();
     return {
       shown:true,empty:'',label,queriesPath,blockedPath,queriesArea:area(queriesPath),blockedArea:area(blockedPath),
       gridYs:yFracs.map(part=>y(most*part).toFixed(1)),yTicks:yFracs.map(part=>this.app.language.fmt(most*part)),
-      xTicks:ticks.map(ms=>this.axisTime(ms,range)+(shifted?' '+this.app.language.utcOffset(ms):'')),
+      xTicks:ticks.map((ms,i)=>this.axisTime(ms,range,dated&&i%4===0)+(shifted?' '+this.app.language.utcOffset(ms):'')),
       now:label+'. '+this.binText(history,bins[last]),picked:picked<0?'':pick.text,
       // The tip goes to the half of the graph the point is not in.
       mark:picked<0?null:{left:x+'%',top:pickedY+'%',shift:`translateX(-${x}%)`,place:pickedY<GRAPH_HEIGHT/2?'bottom:4px':'top:4px',text:this.binText(history,bins[picked])}
     };
   }
-  axisTime(ms,range){
-    const clock=this.app.language.fmtClock(ms),day=new Date(ms);
-    return range<3600?clock:range<604800?clock.slice(0,5):`${day.getMonth()+1}/${day.getDate()} ${clock.slice(0,5)}`;
+  axisTime(ms,range,dated){
+    const clock=this.app.language.fmtClock(ms),day=new Date(ms),time=range<3600?clock:clock.slice(0,5);
+    return dated||range>=604800?`${day.getMonth()+1}/${day.getDate()} ${time}`:time;
   }
   /** When a bin was and what it counted. The newest one may still be filling. */
   binText({range_secs:range,bucket_secs:binSecs,now_ms:now},bin){
