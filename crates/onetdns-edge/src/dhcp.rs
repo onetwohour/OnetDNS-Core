@@ -3,6 +3,7 @@
 
 mod addresses;
 mod departed;
+mod ended;
 mod holders;
 /// Layer-2 delivery to DHCPv4 clients that have no address yet.
 mod l2;
@@ -19,7 +20,7 @@ pub(crate) use addresses::FreeAddresses;
 pub use holders::LeaseHolders;
 pub use message::{valid_hostname, ClientIdentity};
 pub use names::{hostname_key, LeaseNameIndex, MAX_HOSTNAME};
-pub use pool::{save_unlocked, LeasePool};
+pub use pool::{save_unlocked, Binding, Held, LeasePool};
 pub use socket::spawn_dhcp;
 pub(crate) use socket::{MAX_REQUEST_BATCH, SHUTDOWN_POLL};
 pub use store::{read_reservations, ReservationSave};
@@ -35,6 +36,8 @@ struct Lease {
     /// Uptime second the lease ends, so setting the wall clock neither ends nor stretches it.
     expiry: u64,
     hostname: Option<String>,
+    /// Unix millisecond of the change that made this version, here or on a peer.
+    changed: u64,
 }
 
 #[derive(Debug, Clone)]

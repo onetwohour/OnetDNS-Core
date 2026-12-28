@@ -90,23 +90,25 @@ fn opaque_client_identity_persistence_roundtrip() {
     let identity = ClientIdentity::from_text("id:0102030405").unwrap();
     let mac = [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff];
     let ip = u32::from(c.range_start);
-    {
+    let changed = {
         let mut pool = LeasePool::new(&c);
-        assert!(pool.insert(
-            &identity,
-            mac,
-            ip,
-            unix_now() + 3_600,
-            Some("opaque".into()),
-        ));
+        assert!(pool.commit(&identity, mac, ip, Some("opaque".into())));
         pool.save();
-    }
+        pool.peer_snapshot()[0].changed
+    };
 
-    let snapshot = LeasePool::new(&c).snapshot();
+    let pool = LeasePool::new(&c);
+    let snapshot = pool.snapshot();
     assert_eq!(snapshot.len(), 1);
     assert_eq!(snapshot[0].identity, identity);
     assert_eq!(snapshot[0].mac, mac);
     assert_eq!(snapshot[0].hostname.as_deref(), Some("opaque"));
+    assert_ne!(changed, 0);
+    assert_eq!(
+        pool.peer_snapshot()[0].changed,
+        changed,
+        "다시 읽은 임대는 바뀐 시각을 그대로 가져야 합니다"
+    );
 }
 
 #[test]

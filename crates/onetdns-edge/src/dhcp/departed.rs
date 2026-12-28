@@ -91,6 +91,7 @@ mod tests {
             ip: 0,
             expiry,
             hostname: hostname.map(str::to_owned),
+            changed: 0,
         }
     }
 

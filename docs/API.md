@@ -1133,7 +1133,7 @@ DHCP leases and static assignments.
 | Method | Path | Access | Summary |
 |---|---|---|---|
 | GET | `/v1/dhcp/leases` | read-only | Active DHCP leases. IPv4 entries include the binding identity, last MAC, the vendor and hostname when known, and `random`: whether the device made the MAC up, which is locally administered and in no vendor block the server knows |
-| POST | `/v1/dhcp/leases` | admin | Apply DHCP leases sent by the peer node in a high-availability setup (admin only). Accepts one object or a snapshot array with identity and last MAC; rejects the whole request if any entry is malformed |
+| POST | `/v1/dhcp/leases` | admin | Apply DHCP bindings sent by a peer node in a high-availability setup (admin only). Accepts one object or an array. `changed` is the Unix millisecond of the change that made a binding, and only a binding newer than the one held here applies; a lease that ended early has `ended` and no mac, ip or hostname. Rejects the whole request if any entry is malformed |
 | GET | `/v1/dhcp/static` | read-only | DHCP static assignments (fixed IP per mac:&lt;hex&gt; or id:&lt;hex&gt; identity) |
 | POST | `/v1/dhcp/static` | admin | Add or change a DHCP static assignment (admin only). Applies to the pool immediately and saves to file |
 | DELETE | `/v1/dhcp/static` | admin | Delete a DHCP static assignment (admin only) |
@@ -1151,7 +1151,7 @@ Request body (`application/json`): object or array of objects.
 Example:
 
 ```json
-[{"identity":"id:0102","mac":"aa:bb:cc:dd:ee:ff","ip":"192.168.1.100","expiry":"1900000000","hostname":"host1"}]
+[{"identity":"id:0102","mac":"aa:bb:cc:dd:ee:ff","ip":"192.168.1.100","expiry":"1900000000","changed":"1899996400000","hostname":"host1"},{"identity":"mac:aabbccddee01","expiry":"1900000000","changed":"1899998200000","ended":true}]
 ```
 
 | Status | Response |

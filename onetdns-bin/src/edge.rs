@@ -4,23 +4,21 @@
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
 
 use onetdns_config::Config;
 use onetdns_control::ChangeError;
 use onetdns_core::fs::read_text_limited;
-use onetdns_core::mac::{parse_mac, MacText};
+use onetdns_core::mac::MacText;
 use onetdns_core::{from_hex, MutexExt};
 use onetdns_edge::dnr::Instance;
 use onetdns_edge::{dhcp, dhcp6, ra, tftp};
 
 use crate::atomic_file::atomic_write;
-use crate::config::RestartHook;
-use crate::threads::{sleep_or_shutdown, JobGroup, JobGroupLock};
+use crate::threads::{JobGroup, JobGroupLock};
 use crate::{os::mac, transport::dnr};
 
-/// Most leases accepted in one sync.
-const MAX_SYNCED_LEASES: usize = 16_384;
+mod lease_sync;
+pub(crate) use lease_sync::{apply_lease_sync, lease_sync_restart};
 
 /// Converts the shared DHCP lease lifetime to the 32-bit value both wire formats carry, without
 /// loss.
@@ -511,208 +509,6 @@ fn unchanged(error: String) -> ChangeError {
     ChangeError::Failed(format!("{error}. Nothing was changed"))
 }
 
-/// Starts the thread exchanging leases with other servers.
-pub(crate) fn spawn_lease_sync(
-    pool: Arc<Mutex<dhcp::LeasePool>>,
-    peers: Vec<String>,
-    token: onetdns_core::SecretString,
-    resolver: onetdns_http::HostResolver,
-    shutdown: Arc<AtomicBool>,
-) -> std::io::Result<Option<std::thread::JoinHandle<()>>> {
-    if peers.is_empty() || token.is_empty() {
-        return Ok(None);
-    }
-    use onetdns_core::MutexExt;
-    std::thread::Builder::new()
-        .name("dhcp-sync".into())
-        .spawn(move || loop {
-            if sleep_or_shutdown(30, &shutdown) {
-                break;
-            }
-            let snapshot = pool.lock_recover().peer_snapshot();
-            if snapshot.is_empty() {
-                continue;
-            }
-            let leases: Vec<String> = snapshot
-                .iter()
-                .map(|l| {
-                    let identity = onetdns_core::json::escape(&l.identity.to_text());
-                    let mac = MacText::new(l.mac);
-                    let host = l
-                        .hostname
-                        .as_deref()
-                        .map(|h| format!(",\"hostname\":{}", onetdns_core::json::escape(h)))
-                        .unwrap_or_default();
-                    format!(
-                        "{{\"identity\":{identity},\"mac\":\"{mac}\",\"ip\":\"{}\",\"expiry\":\"{}\"{host}}}",
-                        l.ip, l.expiry_unix
-                    )
-                })
-                .collect();
-            let body = format!("[{}]", leases.join(","));
-            for peer in &peers {
-                let base = peer.trim_end_matches('/');
-                match onetdns_http::post(&format!("{base}/v1/dhcp/leases"))
-                    .header("Authorization", &format!("Bearer {}", token.as_str()))
-                    .header("Content-Type", "application/json")
-                    .timeout(Duration::from_secs(3))
-                    .resolver(resolver.clone())
-                    .body_string(&body)
-                    .call()
-                {
-                    Ok(_) => onetdns_core::debug!(
-                        event = "dhcp.lease_sync_sent",
-                        peer = %peer,
-                        leases = snapshot.len(),
-                        "Sent a DHCP lease snapshot to peer node"
-                    ),
-                    Err(error) => onetdns_core::warn!(
-                        event = "dhcp.lease_sync_failed",
-                        peer = %peer,
-                        leases = snapshot.len(),
-                        error = %error,
-                        "Could not replicate DHCP leases to peer node"
-                    ),
-                }
-            }
-        })
-        .map(Some)
-}
-
-/// Runs only with a DHCPv4 pool, cluster peers and a control token; a config change stops and joins
-/// the previous job, then starts a new one.
-pub(crate) fn lease_sync_restart(
-    jobs: Arc<JobGroup>,
-    dhcp_slot: Arc<Mutex<Option<Arc<Mutex<dhcp::LeasePool>>>>>,
-    resolver: onetdns_http::HostResolver,
-) -> RestartHook {
-    Arc::new(move |next: &Config| -> Result<(), String> {
-        let stop = jobs.restart();
-        let Some(pool) = dhcp_slot.lock_recover().clone() else {
-            return Ok(());
-        };
-        if next.cluster_peers.is_empty() || next.control_token.is_empty() {
-            return Ok(());
-        }
-        let thread = spawn_lease_sync(
-            pool,
-            next.cluster_peers.clone(),
-            next.control_token.clone(),
-            resolver.clone(),
-            stop,
-        )
-        .map_err(|error| format!("Could not start the DHCP lease sync thread: {error}"))?;
-        if let Some(thread) = thread {
-            jobs.keep("dhcp-lease-sync", thread);
-        }
-        onetdns_core::info!(
-            event = "dhcp.lease_sync_started",
-            peers = next.cluster_peers.len(),
-            "Starting DHCP lease sync (every 30 seconds)"
-        );
-        Ok(())
-    })
-}
-
-/// Records received leases; one malformed entry rejects the whole batch.
-pub(crate) fn apply_lease_sync(
-    pool: &Arc<Mutex<dhcp::LeasePool>>,
-    body: &str,
-) -> Result<String, ChangeError> {
-    use onetdns_core::MutexExt;
-    let parsed =
-        onetdns_core::json::parse(body).map_err(|e| format!("Invalid JSON request body: {e}"))?;
-    let items: Vec<&onetdns_core::json::Json> = match &parsed {
-        onetdns_core::json::Json::Arr(items) => items.iter().collect(),
-        single => vec![single],
-    };
-    if items.is_empty() {
-        return Ok("{\"synced\":0}".to_string());
-    }
-    if items.len() > MAX_SYNCED_LEASES {
-        return Err(format!("At most {MAX_SYNCED_LEASES} leases can be applied at once").into());
-    }
-
-    let mut pending = Vec::with_capacity(items.len());
-    let mut seen_identities = std::collections::HashSet::with_capacity(items.len());
-    let mut seen_ips = std::collections::HashSet::with_capacity(items.len());
-    for (index, item) in items.iter().enumerate() {
-        let at = |what: &str| format!("Lease item {}: {what}", index + 1);
-        let identity_s = item
-            .get("identity")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| at("identity is required"))?;
-        let mac_s = item
-            .get("mac")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| at("mac is required"))?;
-        let ip_s = item
-            .get("ip")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| at("ip is required"))?;
-        let expiry = item
-            .get("expiry")
-            .and_then(|v| v.as_str())
-            .and_then(|value| value.parse::<u64>().ok())
-            .ok_or_else(|| at("expiry must be a decimal string within the u64 range"))?;
-        let hostname = item
-            .get("hostname")
-            .and_then(|v| v.as_str())
-            .map(String::from);
-        if hostname
-            .as_deref()
-            .is_some_and(|value| !dhcp::valid_hostname(value))
-        {
-            return Err(at(
-                "hostname must be 1 to 255 bytes and cannot contain spaces or control characters",
-            )
-            .into());
-        }
-        let mac = parse_mac(mac_s).ok_or_else(|| at("mac is malformed"))?;
-        let identity = dhcp::ClientIdentity::from_text(identity_s).ok_or_else(|| {
-            at("identity must be mac:<12 hex digits> or id:<4 to 510 hex digits>")
-        })?;
-        if identity
-            .hardware()
-            .is_some_and(|identity_mac| identity_mac != mac)
-        {
-            return Err(at("The MAC fallback identity does not match mac").into());
-        }
-        let ip: std::net::Ipv4Addr = ip_s.parse().map_err(|_| at("ip is malformed"))?;
-        let ip = u32::from(ip);
-        if !seen_identities.insert(identity.clone()) {
-            return Err(at("identity is repeated in the same batch").into());
-        }
-        if !seen_ips.insert(ip) {
-            return Err(at("ip is repeated in the same batch").into());
-        }
-        pending.push((identity, mac, ip, expiry, hostname));
-    }
-
-    let mut locked = pool.lock_recover();
-    // Leases taken in now would give way to the lent file once it is read.
-    if !locked.take_lease_file() {
-        return Err(ChangeError::Refused(
-            "The DHCP lease file another process saved cannot be read yet; send the leases again later"
-                .to_string(),
-        ));
-    }
-    locked.validate_synced_batch(
-        pending
-            .iter()
-            .map(|(identity, _, ip, expiry, _)| (identity.clone(), *ip, *expiry)),
-    )?;
-    let mut changed = 0usize;
-    for (identity, mac, ip, expiry, hostname) in pending {
-        if locked.insert(&identity, mac, ip, expiry, hostname) {
-            changed += 1;
-        }
-    }
-    drop(locked);
-    dhcp::save_unlocked(pool);
-    Ok(format!("{{\"synced\":{changed}}}"))
-}
-
 /// One key per enabled service. Any setting change alters the key, which restarts that service;
 /// an unchanged key leaves it running.
 pub(crate) fn edge_service_keys(cfg: &Config) -> Vec<String> {
@@ -1065,7 +861,7 @@ mod tests {
         assert_eq!(running(&none, "v4_running"), Some(false));
     }
 
-    fn lease_sync_pool() -> Arc<Mutex<dhcp::LeasePool>> {
+    pub(super) fn lease_sync_pool() -> Arc<Mutex<dhcp::LeasePool>> {
         pool_saving_reservations_to(None)
     }
 
@@ -1075,7 +871,7 @@ mod tests {
         pool_saving_to(None, static_file)
     }
 
-    fn pool_saving_to(
+    pub(super) fn pool_saving_to(
         lease_file: Option<std::path::PathBuf>,
         static_file: Option<std::path::PathBuf>,
     ) -> Arc<Mutex<dhcp::LeasePool>> {
@@ -1242,58 +1038,6 @@ mod tests {
     }
 
     #[test]
-    fn lease_sync_accepts_batch_and_single() {
-        use onetdns_core::MutexExt;
-        let pool = lease_sync_pool();
-        let expiry = onetdns_core::unix_now() + 3_600;
-
-        let batch = format!(
-            "[{{\"identity\":\"id:0102\",\"mac\":\"aa:bb:cc:dd:ee:01\",\"ip\":\"192.168.1.100\",\"expiry\":\"{expiry}\"}},\
-              {{\"identity\":\"mac:aabbccddee02\",\"mac\":\"aa:bb:cc:dd:ee:02\",\"ip\":\"192.168.1.101\",\"expiry\":\"{expiry}\",\"hostname\":\"two\"}}]"
-        );
-        assert_eq!(
-            apply_lease_sync(&pool, &batch).unwrap(),
-            "{\"synced\":2}",
-            "배열 스냅샷을 한 번에 반영해야"
-        );
-        assert_eq!(pool.lock_recover().snapshot().len(), 2);
-        assert_eq!(
-            pool.lock_recover().snapshot()[0].identity.to_text(),
-            "id:0102"
-        );
-
-        let single = format!(
-            "{{\"identity\":\"mac:aabbccddee03\",\"mac\":\"aa:bb:cc:dd:ee:03\",\"ip\":\"192.168.1.102\",\"expiry\":\"{expiry}\"}}"
-        );
-        assert_eq!(apply_lease_sync(&pool, &single).unwrap(), "{\"synced\":1}");
-        assert_eq!(pool.lock_recover().snapshot().len(), 3);
-
-        assert_eq!(apply_lease_sync(&pool, &batch).unwrap(), "{\"synced\":0}");
-    }
-
-    #[test]
-    /// Leases taken in before the lent file is read would give way to it once it is.
-    fn leases_sent_while_the_lent_file_cannot_be_read_are_refused() {
-        let dir = ScratchDir::new();
-        let path = dir.join("leases");
-        let pool = pool_saving_to(Some(path.clone()), None);
-        pool.lock_recover().lend_lease_file();
-        std::fs::write(&path, "not a lease file\n").unwrap();
-        let expiry = onetdns_core::unix_now() + 3_600;
-        let body = format!(
-            "{{\"identity\":\"id:0102\",\"mac\":\"aa:bb:cc:dd:ee:01\",\"ip\":\"192.168.1.100\",\"expiry\":\"{expiry}\"}}"
-        );
-
-        assert!(matches!(
-            apply_lease_sync(&pool, &body),
-            Err(ChangeError::Refused(_))
-        ));
-        assert!(pool.lock_recover().snapshot().is_empty());
-        std::fs::remove_file(&path).unwrap();
-        assert_eq!(apply_lease_sync(&pool, &body).unwrap(), "{\"synced\":1}");
-    }
-
-    #[test]
     /// Each retry would stop at the same service, and the services after it would never start.
     fn a_service_that_cannot_start_leaves_the_others_to_start() {
         let services = JobGroup::default();
@@ -1314,92 +1058,6 @@ mod tests {
         });
         assert_eq!(retried, Ok(()));
         services.retire_all();
-    }
-
-    #[test]
-    fn lease_sync_preserves_infinite_expiry_exactly() {
-        use onetdns_core::MutexExt;
-        let pool = lease_sync_pool();
-        let body = format!(
-            "{{\"identity\":\"mac:aabbccddee01\",\"mac\":\"aa:bb:cc:dd:ee:01\",\"ip\":\"192.168.1.100\",\"expiry\":\"{}\"}}",
-            u64::MAX
-        );
-
-        assert_eq!(apply_lease_sync(&pool, &body).unwrap(), "{\"synced\":1}");
-        assert_eq!(pool.lock_recover().snapshot()[0].expiry_unix, u64::MAX);
-    }
-
-    #[test]
-    /// A half-applied batch would leave the lease records inconsistent.
-    fn lease_sync_rejects_whole_batch_on_any_bad_item() {
-        use onetdns_core::MutexExt;
-        let pool = lease_sync_pool();
-        let expiry = onetdns_core::unix_now() + 3_600;
-
-        let mixed = format!(
-            "[{{\"identity\":\"mac:aabbccddee01\",\"mac\":\"aa:bb:cc:dd:ee:01\",\"ip\":\"192.168.1.100\",\"expiry\":\"{expiry}\"}},\
-              {{\"identity\":\"mac:aabbccddee02\",\"mac\":\"nonsense\",\"ip\":\"192.168.1.101\",\"expiry\":\"{expiry}\"}}]"
-        );
-        assert!(apply_lease_sync(&pool, &mixed).is_err());
-        assert!(
-            pool.lock_recover().snapshot().is_empty(),
-            "한 항목이라도 틀리면 앞 항목도 반영하지 않아야"
-        );
-
-        assert!(apply_lease_sync(&pool, "[{\"ip\":\"192.168.1.100\"}]").is_err());
-        assert!(apply_lease_sync(
-            &pool,
-            &format!("{{\"mac\":\"aa:bb:cc:dd:ee:01\",\"ip\":\"192.168.1.100\",\"expiry\":\"{expiry}\"}}")
-        )
-        .is_err());
-        assert!(apply_lease_sync(
-            &pool,
-            &format!("{{\"identity\":\"id:0102\",\"mac\":\"aa:bb:cc:dd:ee:01\",\"ip\":\"192.168.1.100\",\"expiry\":\"{expiry}\",\"hostname\":\"bad name\"}}")
-        )
-        .is_err());
-        assert!(pool.lock_recover().snapshot().is_empty());
-        assert!(apply_lease_sync(&pool, "not json").is_err());
-        assert_eq!(apply_lease_sync(&pool, "[]").unwrap(), "{\"synced\":0}");
-    }
-
-    #[test]
-    fn lease_sync_rejects_duplicate_ip_batch_atomically() {
-        use onetdns_core::MutexExt;
-        let pool = lease_sync_pool();
-        let expiry = onetdns_core::unix_now() + 3_600;
-        let duplicate = format!(
-            "[{{\"identity\":\"mac:aabbccddee01\",\"mac\":\"aa:bb:cc:dd:ee:01\",\"ip\":\"192.168.1.100\",\"expiry\":\"{expiry}\"}},\
-              {{\"identity\":\"mac:aabbccddee02\",\"mac\":\"aa:bb:cc:dd:ee:02\",\"ip\":\"192.168.1.100\",\"expiry\":\"{expiry}\"}}]"
-        );
-
-        assert!(apply_lease_sync(&pool, &duplicate).is_err());
-        assert!(
-            pool.lock_recover().snapshot().is_empty(),
-            "충돌 전 항목까지 반영하면 HA 노드의 임대 기록이 갈라집니다"
-        );
-
-        let duplicate_identity = format!(
-            "[{{\"identity\":\"id:0102\",\"mac\":\"aa:bb:cc:dd:ee:01\",\"ip\":\"192.168.1.100\",\"expiry\":\"{expiry}\"}},\
-              {{\"identity\":\"id:0102\",\"mac\":\"aa:bb:cc:dd:ee:02\",\"ip\":\"192.168.1.101\",\"expiry\":\"{expiry}\"}}]"
-        );
-        assert!(apply_lease_sync(&pool, &duplicate_identity).is_err());
-        assert!(pool.lock_recover().snapshot().is_empty());
-    }
-
-    #[test]
-    fn lease_sync_bounds_batch_size() {
-        let pool = lease_sync_pool();
-        let expiry = onetdns_core::unix_now() + 3_600;
-        let one = format!(
-            "{{\"identity\":\"mac:aabbccddee01\",\"mac\":\"aa:bb:cc:dd:ee:01\",\"ip\":\"192.168.1.100\",\"expiry\":\"{expiry}\"}}"
-        );
-        let body = format!(
-            "[{}]",
-            std::iter::repeat_n(one.as_str(), MAX_SYNCED_LEASES + 1)
-                .collect::<Vec<_>>()
-                .join(",")
-        );
-        assert!(apply_lease_sync(&pool, &body).is_err());
     }
 
     #[test]

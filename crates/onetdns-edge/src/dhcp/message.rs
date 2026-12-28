@@ -306,7 +306,7 @@ pub fn valid_hostname(value: &str) -> bool {
             .all(|character| !character.is_control() && !character.is_whitespace())
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 /// The one key a DHCPv4 binding belongs to.
 pub enum ClientIdentity {
     /// `chaddr`, used when option 61 is absent.

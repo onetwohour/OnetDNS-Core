@@ -5,7 +5,7 @@ use std::net::Ipv4Addr;
 use crate::dhcp::message::{
     DhcpMessage, DISCOVER, OPT_CLIENT_ID, OPT_MSG_TYPE, OPT_REQUESTED_IP, OPT_SERVER_ID, REQUEST,
 };
-use crate::dhcp::{ClientIdentity, DhcpConfig};
+use crate::dhcp::{Binding, ClientIdentity, DhcpConfig, Held};
 
 pub(super) fn cfg() -> DhcpConfig {
     DhcpConfig {
@@ -32,6 +32,20 @@ pub(super) fn mac_for(index: usize) -> [u8; 6] {
 
 pub(super) fn identity_for(index: usize) -> ClientIdentity {
     ClientIdentity::Hardware(mac_for(index))
+}
+
+/// A lease as a peer sends it, from before leases had changes: it orders by its expiry.
+pub(super) fn peer_lease(identity: ClientIdentity, mac: [u8; 6], ip: u32, expiry: u64) -> Binding {
+    Binding {
+        identity,
+        changed: 0,
+        expiry,
+        held: Some(Held {
+            mac,
+            ip: Ipv4Addr::from(ip),
+            hostname: None,
+        }),
+    }
 }
 
 pub(super) fn discover(mac: [u8; 6]) -> DhcpMessage {

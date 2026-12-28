@@ -6,10 +6,11 @@ use std::net::Ipv4Addr;
 use std::sync::Arc;
 
 use onetdns_core::memory::{map_entry_bytes, Holder};
-use onetdns_core::{shrink_if_sparse, uptime, Clocks, SnapshotCell};
+use onetdns_core::{shrink_if_sparse, unix_now_ms, uptime, Clocks, SnapshotCell};
 
 use super::addresses::AddressUse;
 use super::departed::Departed;
+use super::ended::{End, Ended};
 use super::holders::LeaseHolders;
 use super::message::{valid_hostname, ClientIdentity};
 use super::names::{hostname_key, LeaseNameIndex, LeaseNames, NameMap, MAX_HOSTNAME};
@@ -21,6 +22,9 @@ use super::store::{
 use super::{DhcpConfig, Lease};
 use crate::lease_log::LeaseLog;
 use crate::ordered_file::OrderedFile;
+
+mod sync;
+pub use sync::{Binding, Held};
 
 /// An infinite lease on the wire stays infinite here.
 fn lease_expiry(now: u64, lease: u32) -> u64 {
@@ -72,6 +76,7 @@ struct Leases {
     /// Whether an address changed hands since `holders` was last replaced.
     moved: bool,
     departed: Departed,
+    ended: Ended,
     log: Option<LeaseLog>,
 }
 
@@ -99,6 +104,7 @@ impl Leases {
             holders,
             moved: false,
             departed: Departed::new(departed),
+            ended: Ended::default(),
             log,
         }
     }
@@ -108,6 +114,7 @@ impl Leases {
         if let Some(log) = &mut self.log {
             log.note(|text, clocks| push_lease_line(text, clocks, &identity, &lease));
         }
+        self.ended.forget(&identity);
         let old = self.map.get(&identity);
         self.moved |= old.is_none_or(|old| (old.ip, old.mac) != (lease.ip, lease.mac));
         if let Some(old) = old.filter(|old| old.mac != lease.mac) {
@@ -127,6 +134,20 @@ impl Leases {
         self.departed.note(&lease, uptime().as_secs());
         self.moved = true;
         Some(lease)
+    }
+
+    /// Removes a lease before its time; the record of `end` outranks older copies of it.
+    fn end(&mut self, identity: &ClientIdentity, end: End) -> Option<Lease> {
+        let lease = self.remove(identity)?;
+        self.ended.note(identity.clone(), end);
+        Some(lease)
+    }
+
+    /// Keeps the records of ended leases and departed devices to the `room` live state leaves,
+    /// records first.
+    fn fit(&mut self, room: usize) {
+        self.ended.fit(room);
+        self.departed.fit(room.saturating_sub(self.ended.len()));
     }
 
     /// Takes the index lock once, for the removed leases only, and returns them.
@@ -183,6 +204,7 @@ impl Leases {
         shrink_if_sparse(&mut self.map);
         self.names.write().shrink_if_sparse();
         self.departed.shrink_if_sparse();
+        self.ended.shrink_if_sparse();
     }
 }
 
@@ -235,8 +257,10 @@ pub struct LeasePool {
     cap: usize,
     /// Whether reaching `cap` was logged.
     dynamic_limited: bool,
-    /// Earliest expiry among leases, offers and declines.
+    /// Earliest expiry among leases, offers, declines and records of ended leases.
     next_expiry: u64,
+    /// Whether peers may hold copies of this pool's bindings.
+    shared: bool,
 }
 
 impl LeasePool {
@@ -283,6 +307,7 @@ impl LeasePool {
             cap,
             dynamic_limited: false,
             next_expiry: u64::MAX,
+            shared: false,
         };
         pool.revalidate_loaded_state();
         pool.rebuild_indexes();
@@ -413,8 +438,8 @@ impl LeasePool {
         }
     }
 
-    /// Leases, offers and declines share one budget for remote input; departed devices keep only
-    /// the room these leave.
+    /// Leases, offers and declines share one budget for remote input; records of ended leases and
+    /// departed devices keep only the room these leave.
     fn dynamic_entries(&self) -> usize {
         self.leases
             .len()
@@ -422,15 +447,15 @@ impl LeasePool {
             .saturating_add(self.declined.len())
     }
 
-    /// Reserves one dynamic slot, not counting the entries this transition removes; departed devices
-    /// give it up first.
+    /// Reserves one dynamic slot, not counting the entries this transition removes; records give it
+    /// up first.
     fn admit_dynamic_after_removing(&mut self, removing: usize) -> bool {
         let entries = self.dynamic_entries().saturating_sub(removing);
         if !self.under_cap(entries) {
             return false;
         }
         let room = self.cap.saturating_sub(entries.saturating_add(1));
-        self.leases.departed.fit(room);
+        self.leases.fit(room);
         true
     }
 
@@ -438,9 +463,46 @@ impl LeasePool {
     /// without freeing room for it.
     fn put_lease(&mut self, identity: &ClientIdentity, lease: Lease) -> Option<Lease> {
         let old = self.leases.insert(identity.clone(), lease);
-        let room = self.cap.saturating_sub(self.dynamic_entries());
-        self.leases.departed.fit(room);
+        self.fit_records();
         old
+    }
+
+    fn fit_records(&mut self) {
+        let room = self.cap.saturating_sub(self.dynamic_entries());
+        self.leases.fit(room);
+    }
+
+    /// From the first exchange with a peer, a lease that ends early leaves a record, which
+    /// outranks the copies peers may hold that would otherwise bring it back.
+    pub fn share(&mut self) {
+        self.shared = true;
+    }
+
+    fn end_early(&mut self, identity: &ClientIdentity) -> Option<Lease> {
+        let lease = if self.shared {
+            let lease = self.leases.get(identity)?;
+            let end = End {
+                changed: unix_now_ms().max(lease.changed.saturating_add(1)),
+                until: lease.expiry,
+            };
+            self.next_expiry = self.next_expiry.min(end.until);
+            self.leases.end(identity, end)?
+        } else {
+            self.leases.remove(identity)?
+        };
+        self.address_use.vacate(lease.ip);
+        Some(lease)
+    }
+
+    /// The stamp of a change to the binding of `identity` now: the wall clock, but after every
+    /// version it replaces, so a change made after a peer's outranks it whatever the clocks say.
+    fn next_change(&self, identity: &ClientIdentity) -> u64 {
+        let lease = self.leases.get(identity).map(|lease| lease.changed);
+        let end = self.leases.ended.get(identity).map(|end| end.changed);
+        lease
+            .max(end)
+            .map_or(0, |changed| changed.saturating_add(1))
+            .max(unix_now_ms())
     }
 
     /// How many of this client's leases, offers and static assignments point at `ip`.
@@ -543,6 +605,7 @@ impl LeasePool {
             .map(|lease| lease.expiry)
             .chain(self.offers.values().map(|(_, _, expiry)| *expiry))
             .chain(self.declined.values().copied())
+            .chain([self.leases.ended.next_lapse()])
             .min()
             .unwrap_or(u64::MAX);
     }
@@ -581,7 +644,8 @@ impl LeasePool {
                 true
             }
         });
-        self.next_expiry = next_expiry;
+        self.leases.ended.lapse(now);
+        self.next_expiry = next_expiry.min(self.leases.ended.next_lapse());
         self.leases.shrink_if_sparse();
         shrink_if_sparse(&mut self.offers);
         shrink_if_sparse(&mut self.declined);
@@ -736,9 +800,7 @@ impl LeasePool {
                 return;
             }
         }
-        if let Some(lease) = self.leases.remove(identity) {
-            self.address_use.vacate(lease.ip);
-        }
+        self.end_early(identity);
         if let Some((removed_ip, _, _)) = self.offers.remove(identity) {
             self.address_use.vacate(removed_ip);
         }
@@ -749,6 +811,7 @@ impl LeasePool {
             }
             self.next_expiry = self.next_expiry.min(expiry);
         }
+        self.fit_records();
     }
 
     /// The static address, else the address already held, else the first free one; offered and
@@ -923,11 +986,10 @@ impl LeasePool {
             .map(|(owner, _)| owner.clone())
             .collect();
         for owner in &others {
-            if let Some(lease) = self.leases.remove(owner) {
-                self.address_use.vacate(lease.ip);
-            }
+            self.end_early(owner);
         }
         if !others.is_empty() {
+            self.fit_records();
             self.leases.shrink_if_sparse();
         }
     }
@@ -1030,19 +1092,24 @@ impl LeasePool {
                 return false;
             }
         }
-        let expiry = lease_expiry(now, self.lease_secs);
+        let lease = Lease {
+            mac,
+            ip,
+            expiry: lease_expiry(now, self.lease_secs),
+            hostname,
+            changed: self.next_change(identity),
+        };
+        self.hold(identity, lease);
+        true
+    }
+
+    /// Gives `identity` the lease in place of its offer and any lease it held.
+    fn hold(&mut self, identity: &ClientIdentity, lease: Lease) {
         if let Some((offer_ip, _, _)) = self.offers.remove(identity) {
             self.address_use.vacate(offer_ip);
         }
-        match self.put_lease(
-            identity,
-            Lease {
-                mac,
-                ip,
-                expiry,
-                hostname,
-            },
-        ) {
+        let (ip, expiry) = (lease.ip, lease.expiry);
+        match self.put_lease(identity, lease) {
             Some(old) if old.ip != ip => {
                 self.address_use.vacate(old.ip);
                 self.address_use.occupy(ip);
@@ -1051,151 +1118,19 @@ impl LeasePool {
             _ => {}
         }
         self.next_expiry = self.next_expiry.min(expiry);
-        true
     }
 
-    /// Whether an address received over HA can belong to this identity.
-    fn validate_synced_lease_inner(
-        &self,
-        identity: &ClientIdentity,
-        ip: u32,
-    ) -> Result<(), String> {
-        match self.reservations.get(identity) {
-            Some((reserved, _)) if *reserved != ip => {
-                return Err(format!(
-                    "Client {} is assigned to IP {}",
-                    identity.to_text(),
-                    Ipv4Addr::from(*reserved)
-                ));
-            }
-            None if !self.in_dynamic_range(ip) => {
-                return Err(format!(
-                    "IP {} is outside the DHCP dynamic range",
-                    Ipv4Addr::from(ip)
-                ));
-            }
-            _ => {}
-        }
-
-        if self.address_used_by_other_inner(identity, ip) {
-            return Err(format!(
-                "IP {} is already used by another DHCP entry",
-                Ipv4Addr::from(ip)
-            ));
-        }
-        Ok(())
-    }
-
-    /// Checks a whole HA batch, address ownership and state budget, before applying any of it.
-    /// Expiries are wall-clock seconds, as peers send them.
-    pub fn validate_synced_batch(
-        &mut self,
-        entries: impl IntoIterator<Item = (ClientIdentity, u32, u64)>,
-    ) -> Result<(), String> {
-        let clocks = Clocks::now();
-        let now = clocks.uptime;
-        self.cleanup_expired(now);
-        let mut projected = self.dynamic_entries();
-        for (identity, ip, expiry_unix) in entries {
-            let expiry = clocks.uptime_of(expiry_unix);
-            if expiry <= now {
-                return Err(format!(
-                    "The lease for client {} has already expired",
-                    identity.to_text()
-                ));
-            }
-            self.validate_synced_lease_inner(&identity, ip)?;
-
-            let lease = self.leases.get(&identity);
-            if lease.is_some_and(|existing| existing.ip == ip && existing.expiry >= expiry) {
-                continue;
-            }
-            if lease.is_some() {
-                projected =
-                    projected.saturating_sub(usize::from(self.offers.contains_key(&identity)));
-            } else if !self.offers.contains_key(&identity) {
-                if projected >= self.cap {
-                    return Err(format!(
-                        "At most {} DHCPv4 dynamic entries fit in this server's share of memory",
-                        self.cap
-                    ));
-                }
-                projected += 1;
-            }
-        }
-        Ok(())
-    }
-
-    /// Takes a lease from HA unless a newer one is already held.
-    pub fn insert(
-        &mut self,
-        identity: &ClientIdentity,
-        mac: [u8; 6],
-        ip: u32,
-        expiry_unix: u64,
-        hostname: Option<String>,
-    ) -> bool {
-        if hostname
-            .as_deref()
-            .is_some_and(|value| !valid_hostname(value))
-        {
-            return false;
-        }
-        let clocks = Clocks::now();
-        self.cleanup_expired(clocks.uptime);
-        let expiry = clocks.uptime_of(expiry_unix);
-        if expiry <= clocks.uptime {
-            return false;
-        }
-        if self.validate_synced_lease_inner(identity, ip).is_err() {
-            return false;
-        }
-        if let Some(existing) = self.leases.get(identity) {
-            if existing.expiry >= expiry && existing.ip == ip {
-                return false;
-            }
-        }
-        if !self.leases.contains_key(identity) {
-            let removing = usize::from(self.offers.contains_key(identity));
-            if !self.admit_dynamic_after_removing(removing) {
-                return false;
-            }
-        }
-        if let Some((offer_ip, _, _)) = self.offers.remove(identity) {
-            self.address_use.vacate(offer_ip);
-        }
-        match self.put_lease(
-            identity,
-            Lease {
-                mac,
-                ip,
-                expiry,
-                hostname,
-            },
-        ) {
-            Some(old) if old.ip != ip => {
-                self.address_use.vacate(old.ip);
-                self.address_use.occupy(ip);
-            }
-            None => self.address_use.occupy(ip),
-            _ => {}
-        }
-        self.next_expiry = self.next_expiry.min(expiry);
-        true
-    }
-
-    /// Removes the lease only when the client holds that address.
+    /// Ends the lease only when the client holds that address.
     pub fn release(&mut self, identity: &ClientIdentity, ip: u32) {
         if self
             .leases
             .get(identity)
             .is_some_and(|lease| lease.ip == ip)
         {
-            if let Some(lease) = self.leases.remove(identity) {
-                self.address_use.vacate(lease.ip);
-                self.leases.shrink_if_sparse();
-                self.address_use.shrink_if_sparse();
-            }
+            self.end_early(identity);
+            self.fit_records();
+            self.leases.shrink_if_sparse();
+            self.address_use.shrink_if_sparse();
         }
     }
 
@@ -1239,14 +1174,6 @@ impl LeasePool {
             .collect();
         out.sort_by_key(|i| u32::from(i.ip));
         out
-    }
-
-    /// [`Self::snapshot`] for peers, without the leases the settings no longer give: a peer with
-    /// the same settings would refuse the whole snapshot for one of them.
-    pub fn peer_snapshot(&self) -> Vec<LeaseInfo> {
-        let mut leases = self.snapshot();
-        leases.retain(|lease| self.gives(&lease.identity, u32::from(lease.ip)));
-        leases
     }
 
     /// The lease file write for the changes since the last call. The caller writes it after

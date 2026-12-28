@@ -15,6 +15,8 @@ use crate::ordered_file::{OrderedFile, StagedWrite};
 const LEASE_HEADER: &str = "ONETDNS-DHCP4-LEASES-V3\n";
 pub(super) const RESERVATION_HEADER: &str = "ONETDNS-DHCP4-RESERVATIONS-V2\n";
 const HOSTNAME: &str = "hostname";
+/// [`Lease::changed`](super::Lease); a lease saved without it orders by its expiry.
+const CHANGED: &str = "changed";
 
 pub(super) fn write_leases(save: &StagedWrite) {
     if let Err(e) = save.write() {
@@ -44,6 +46,9 @@ pub(super) fn push_lease_line(
     push_hex(text, &lease.mac);
     let expiry = clocks.wall_of(lease.expiry);
     let _ = write!(text, " {} {expiry}", Ipv4Addr::from(lease.ip));
+    if lease.changed != 0 {
+        let _ = write!(text, " {CHANGED}={}", lease.changed);
+    }
     push_hostname(text, lease.hostname.as_deref());
 }
 
@@ -67,10 +72,24 @@ fn push_hostname(text: &mut String, hostname: Option<&str>) {
 /// The hostname among the options after a line's fixed values; None when an option is malformed.
 fn read_hostname<'a>(tokens: impl Iterator<Item = &'a str>) -> Option<Option<String>> {
     let [hostname] = state_line::options(tokens, [HOSTNAME])?;
-    match hostname {
+    hostname_of(hostname)
+}
+
+fn hostname_of(option: Option<&str>) -> Option<Option<String>> {
+    match option {
         Some(hostname) if !valid_hostname(hostname) => None,
         hostname => Some(hostname.map(str::to_string)),
     }
+}
+
+/// The hostname and change of a lease line; None when an option is malformed.
+fn read_lease_options<'a>(tokens: impl Iterator<Item = &'a str>) -> Option<(Option<String>, u64)> {
+    let [hostname, changed] = state_line::options(tokens, [HOSTNAME, CHANGED])?;
+    let changed = match changed {
+        Some(changed) => changed.parse().ok()?,
+        None => 0,
+    };
+    Some((hostname_of(hostname)?, changed))
 }
 
 /// One line per assignment, by address, so saving does not reorder the file an operator edits.
@@ -243,11 +262,11 @@ pub(super) fn read_leases(
         let Some(mac) = toks.next() else {
             continue;
         };
-        let (Some(mac), Some(Ok(ip)), Some(Ok(expiry)), Some(hostname)) = (
+        let (Some(mac), Some(Ok(ip)), Some(Ok(expiry)), Some((hostname, changed))) = (
             from_hex_array(mac),
             toks.next().map(str::parse::<Ipv4Addr>),
             toks.next().map(str::parse::<u64>),
-            read_hostname(toks),
+            read_lease_options(toks),
         ) else {
             malformed = malformed.saturating_add(1);
             continue;
@@ -269,6 +288,7 @@ pub(super) fn read_leases(
                 ip,
                 expiry,
                 hostname,
+                changed,
             },
         );
     }

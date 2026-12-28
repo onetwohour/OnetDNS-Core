@@ -53,17 +53,23 @@ fn peers_get_only_the_leases_the_settings_give() {
     let dir = ScratchDir::new();
     let (c, _, _) = moved_to_a_static_address(&dir);
     let pool = LeasePool::new(&c);
-    let sent = |leases: Vec<LeaseInfo>| {
-        let entries = leases
-            .into_iter()
-            .map(|lease| (lease.identity, u32::from(lease.ip), lease.expiry_unix));
-        LeasePool::new(&c).validate_synced_batch(entries)
-    };
+    let every_lease = pool
+        .snapshot()
+        .into_iter()
+        .map(|lease| {
+            peer_lease(
+                lease.identity,
+                lease.mac,
+                u32::from(lease.ip),
+                lease.expiry_unix,
+            )
+        })
+        .collect();
     assert!(
-        sent(pool.snapshot()).is_err(),
+        LeasePool::new(&c).merge(every_lease).is_err(),
         "대조군이 무효입니다: 다른 서버가 전체 임대를 받습니다"
     );
     assert_eq!(pool.snapshot().len(), 1);
     assert!(pool.peer_snapshot().is_empty());
-    assert!(sent(pool.peer_snapshot()).is_ok());
+    assert_eq!(LeasePool::new(&c).merge(pool.peer_snapshot()), Ok(0));
 }

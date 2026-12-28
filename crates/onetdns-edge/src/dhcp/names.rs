@@ -281,6 +281,7 @@ mod tests {
             ip,
             expiry,
             hostname: Some(name.into()),
+            changed: 0,
         };
         let (tv, tv_again, other_tv) = (lease(10, 1, "TV"), lease(10, 2, "TV"), lease(11, 1, "tv"));
         index.write().learn(&tv);

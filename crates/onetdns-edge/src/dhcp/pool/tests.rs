@@ -4,7 +4,7 @@ use crate::dhcp::message::{
 };
 use crate::dhcp::reply::handle;
 use crate::dhcp::store::RESERVATION_HEADER;
-use crate::dhcp::testing::{cfg, discover, identity_for, mac_for, request};
+use crate::dhcp::testing::{cfg, discover, identity_for, mac_for, peer_lease, request};
 use onetdns_core::test_scratch::ScratchDir;
 use onetdns_core::unix_now;
 
@@ -12,6 +12,7 @@ mod grantable;
 mod lease_file;
 mod not_given;
 mod static_save;
+mod sync;
 
 #[test]
 fn infinite_lease_stays_infinite_in_the_pool() {
@@ -60,6 +61,7 @@ fn an_expired_lease_stops_naming_its_device_at_the_next_save() {
         ip,
         expiry: uptime().as_secs(),
         hostname: None,
+        changed: 0,
     };
     pool.leases.insert(identity_for(1), lease);
     pool.leases.publish_holders();
@@ -137,6 +139,7 @@ fn an_expired_lease_leaves_its_address_as_of_its_expiry() {
         ip: u32::from(c.range_start),
         expiry,
         hostname: Some("phone".into()),
+        changed: 0,
     };
     pool.leases.insert(ClientIdentity::Hardware(mac), lease);
     pool.rebuild_indexes();
@@ -220,6 +223,7 @@ fn the_name_index_follows_expiry_shared_names_and_static_assignments() {
         ip,
         expiry,
         hostname: Some("tv".into()),
+        changed: 0,
     };
     let (first, second) = (u32::from(c.range_start), u32::from(c.range_start) + 1);
     let expired = held(first, now - 1);
@@ -279,6 +283,7 @@ fn allocate_prunes_expired_leases() {
             ip: u32::from(Ipv4Addr::new(192, 168, 1, 100)),
             expiry: uptime().as_secs(),
             hostname: None,
+            changed: 0,
         },
     );
     pool.rebuild_indexes();
@@ -317,6 +322,7 @@ fn address_index_releases_high_water_capacity_after_expiry() {
                 ip: u32::try_from(index).unwrap(),
                 expiry: now,
                 hostname: None,
+                changed: 0,
             },
         );
     }
@@ -452,6 +458,7 @@ fn runtime_dynamic_state_has_one_shared_cardinality_limit() {
                 },
                 expiry: u64::MAX,
                 hostname: None,
+                changed: 0,
             },
         );
     }
@@ -475,7 +482,9 @@ fn runtime_dynamic_state_has_one_shared_cardinality_limit() {
     let nak = handle(&request(extra, [192, 168, 1, 101], None), &mut pool, &c).unwrap();
     assert_eq!(nak.msg_type(), Some(NAK));
     assert_eq!(pool.dynamic_entries(), CAP);
-    assert!(!pool.insert(&ClientIdentity::Hardware(extra), extra, 1, u64::MAX, None,));
+    let free = u32::from(Ipv4Addr::new(192, 168, 1, 101));
+    let peer = peer_lease(ClientIdentity::Hardware(extra), extra, free, u64::MAX);
+    assert!(pool.merge(vec![peer]).is_err());
 
     assert!(pool.commit(&identity_for(0), mac_for(0), 7, Some("renewed".into())));
     assert!(pool.commit(
@@ -543,6 +552,7 @@ fn decline_transition_stays_inside_shared_cardinality_limit() {
             ip,
             expiry: u64::MAX,
             hostname: None,
+            changed: 0,
         },
     );
     pool.rebuild_indexes();
@@ -759,6 +769,7 @@ fn bench_dhcp4_init_reboot_request_scaling() {
                         ip: first + u32::try_from(index).unwrap(),
                         expiry,
                         hostname: None,
+                        changed: 0,
                     },
                 );
                 pool.reservations.insert(
@@ -890,120 +901,6 @@ fn a_released_or_expired_lease_is_logged_gone_before_its_address_moves() {
 }
 
 #[test]
-fn insert_takes_newer_only() {
-    let mut pool = LeasePool::new(&cfg());
-    let mac = [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff];
-    let identity = ClientIdentity::Hardware(mac);
-    let ip = u32::from(Ipv4Addr::new(192, 168, 1, 100));
-    let now = unix_now();
-
-    assert!(pool.insert(&identity, mac, ip, now + 1000, Some("peer".into())));
-    let held = pool.leases.get(&identity).unwrap().expiry;
-    let since_boot = uptime().as_secs();
-    assert!(
-        (since_boot + 995..=since_boot + 1_005).contains(&held),
-        "HA 로 받은 벽시계 만료는 부팅 이후 시간으로 바꿔 두어야 합니다: {held}"
-    );
-    let s = pool.snapshot();
-    assert_eq!(s.len(), 1);
-    assert_eq!(s[0].ip, Ipv4Addr::new(192, 168, 1, 100));
-    assert!(
-        (now + 995..=now + 1_005).contains(&s[0].expiry_unix),
-        "보여 줄 때는 벽시계 시각으로 바꿔야 합니다"
-    );
-
-    assert!(
-        !pool.insert(&identity, mac, ip, now + 10, None),
-        "같은 주소의 더 이른 만료는 무시한다"
-    );
-    assert_eq!(pool.snapshot()[0].hostname.as_deref(), Some("peer"));
-
-    assert!(pool.insert(&identity, mac, ip, now + 5000, Some("newer".into())));
-    assert_eq!(pool.snapshot()[0].hostname.as_deref(), Some("newer"));
-
-    let moved = u32::from(Ipv4Addr::new(192, 168, 1, 101));
-    assert!(pool.insert(&identity, mac, moved, now + 20, None));
-    assert_eq!(pool.snapshot()[0].ip, Ipv4Addr::new(192, 168, 1, 101));
-}
-
-#[test]
-fn synced_lease_rejects_out_of_range_and_duplicate_ip() {
-    let mut pool = LeasePool::new(&cfg());
-    let now = unix_now();
-    let first = [0xaa, 0, 0, 0, 0, 1];
-    let second = [0xbb, 0, 0, 0, 0, 2];
-    let first_identity = ClientIdentity::Hardware(first);
-    let second_identity = ClientIdentity::Hardware(second);
-    let in_range = u32::from(Ipv4Addr::new(192, 168, 1, 100));
-    let out_of_range = u32::from(Ipv4Addr::new(192, 168, 1, 99));
-
-    assert!(!pool.insert(&first_identity, first, out_of_range, now + 3_600, None));
-    assert!(pool.insert(&first_identity, first, in_range, now + 3_600, None));
-    assert!(!pool.insert(&second_identity, second, in_range, now + 3_600, None));
-    let reserved = u32::from(Ipv4Addr::new(192, 168, 1, 101));
-    pool.add_reservation(first_identity.clone(), reserved, None)
-        .unwrap()
-        .write()
-        .unwrap();
-    assert!(!pool.insert(&second_identity, second, reserved, now + 3_600, None));
-    assert_eq!(pool.snapshot().len(), 1);
-    assert_eq!(
-        pool.leases.get(&first_identity).map(|lease| lease.ip),
-        Some(in_range)
-    );
-
-    let free = u32::from(Ipv4Addr::new(192, 168, 1, 102));
-    assert!(
-        pool.validate_synced_batch([(second_identity.clone(), free, now - 10)])
-            .is_err(),
-        "벽시계로 이미 지난 임대는 받으면 안 됩니다"
-    );
-    assert!(!pool.insert(&second_identity, second, free, now - 10, None));
-}
-
-#[test]
-fn synced_batch_preflights_the_whole_state_budget() {
-    let mut c = cfg();
-    c.server_ip = Ipv4Addr::new(10, 0, 0, 1);
-    c.range_start = Ipv4Addr::new(10, 0, 0, 10);
-    c.range_end = Ipv4Addr::new(10, 255, 255, 254);
-    c.subnet_mask = Ipv4Addr::new(255, 0, 0, 0);
-    c.router = c.server_ip;
-    let mut pool = capped(&c);
-    let clocks = Clocks::now();
-    let first = u32::from(c.range_start);
-    for index in 0..CAP {
-        let mac = mac_for(index);
-        pool.leases.insert(
-            ClientIdentity::Hardware(mac),
-            Lease {
-                mac,
-                ip: first + u32::try_from(index).unwrap(),
-                expiry: clocks.uptime + 3_600,
-                hostname: None,
-            },
-        );
-    }
-    pool.rebuild_indexes();
-
-    assert!(pool
-        .validate_synced_batch([
-            (identity_for(0), first, clocks.wall + 7_200),
-            (
-                identity_for(CAP),
-                first + u32::try_from(CAP).unwrap(),
-                clocks.wall + 7_200,
-            ),
-        ])
-        .is_err());
-    assert_eq!(pool.dynamic_entries(), CAP);
-    assert_eq!(
-        pool.leases.get(&identity_for(0)).unwrap().expiry,
-        clocks.uptime + 3_600
-    );
-}
-
-#[test]
 fn reserved_lease_outside_dynamic_range_survives_revalidation() {
     let mut pool = LeasePool::new(&cfg());
     let mac = [0xaa, 0, 0, 0, 0, 1];
@@ -1013,7 +910,8 @@ fn reserved_lease_outside_dynamic_range_survives_revalidation() {
         .unwrap()
         .write()
         .unwrap();
-    assert!(pool.insert(&identity, mac, reserved, unix_now() + 3_600, None,));
+    let peer = peer_lease(identity.clone(), mac, reserved, unix_now() + 3_600);
+    assert_eq!(pool.merge(vec![peer]), Ok(1));
 
     pool.revalidate_loaded_state();
 
