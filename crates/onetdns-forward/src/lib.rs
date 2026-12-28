@@ -42,7 +42,7 @@ pub use authority::{
 };
 pub use authority_query::{wait_any, AuthorityQuery};
 pub use bootstrap::resolve_via_bootstrap;
-pub use connect::{outgoing_bind, set_query_source};
+pub use connect::{outgoing_bind, set_query_source, trial_query_source, TrialSource};
 pub use forwarder::{Forwarder, Strategy};
 pub use onetdns_proto::Message;
 pub use onetdns_tls::TrustStore;

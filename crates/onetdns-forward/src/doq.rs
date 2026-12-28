@@ -5,7 +5,6 @@ use std::cell::RefCell;
 use std::net::{SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
 
-use onetdns_core::BoundedMap;
 use onetdns_proto::Message;
 use onetdns_quic::{doq, Connection, DoqClient, DoqResponse};
 use onetdns_tls::TrustStore;
@@ -45,8 +44,8 @@ impl Drop for DoqConn {
 }
 
 thread_local! {
-    static POOL: RefCell<BoundedMap<(SocketAddr, String, TlsCacheScope), DoqConn>> =
-        RefCell::new(BoundedMap::new(MAX_POOLED_CONNECTIONS));
+    static POOL: RefCell<crate::connect::SourcedPool<(SocketAddr, String, TlsCacheScope), DoqConn>> =
+        RefCell::new(crate::connect::SourcedPool::new(MAX_POOLED_CONNECTIONS));
 }
 
 const MAX_POOLED_CONNECTIONS: usize = 256;
@@ -66,6 +65,7 @@ pub(crate) fn exchange(
 ) -> Result<Message, ForwardError> {
     let deadline = crate::deadline::deadline_after(timeout);
     POOL.with(|pool| {
+        pool.borrow_mut().retire_moved();
         let scope = crate::trust::tls_cache_scope(trust);
         let key = (addr, server_name.to_string(), scope);
 

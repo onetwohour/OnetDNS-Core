@@ -6,7 +6,6 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
-use onetdns_core::BoundedMap;
 use onetdns_proto::Message;
 use onetdns_quic::{H3Client, H3Error, H3Response};
 use onetdns_tls::TrustStore;
@@ -46,8 +45,8 @@ impl Drop for Doh3Conn {
 
 thread_local! {
     /// Keyed by address, server name, path, and security policy.
-    static POOL: RefCell<BoundedMap<(SocketAddr, String, String, TlsCacheScope), Doh3Conn>> =
-        RefCell::new(BoundedMap::new(MAX_POOLED_CONNECTIONS));
+    static POOL: RefCell<crate::connect::SourcedPool<(SocketAddr, String, String, TlsCacheScope), Doh3Conn>> =
+        RefCell::new(crate::connect::SourcedPool::new(MAX_POOLED_CONNECTIONS));
 }
 
 /// Per thread.
@@ -69,6 +68,7 @@ pub(crate) fn exchange(
 ) -> Result<Message, ForwardError> {
     let deadline = crate::deadline::deadline_after(timeout);
     POOL.with(|pool| {
+        pool.borrow_mut().retire_moved();
         let scope = crate::trust::tls_cache_scope(trust);
         let key = (addr, server_name.to_string(), path.to_string(), scope);
 

@@ -242,28 +242,21 @@ struct Effects {
     announce: Arc<AtomicBool>,
 }
 
-/// Lookups made while preparing a config leave from its `query_source`, as they do at startup;
-/// the running source comes back unless the config commits.
-struct QuerySourceTrial(Option<(Option<std::net::Ipv4Addr>, Option<std::net::Ipv6Addr>)>);
+/// Lookups made while preparing a config leave from its `query_source`, as they do at startup.
+/// Only this thread's do: the others keep the running source until the config commits.
+struct QuerySourceTrial(Option<onetdns_forward::TrialSource>);
 
 impl QuerySourceTrial {
-    fn start(previous: &Config, next: &Config, groups: &[ApplyGroup]) -> Self {
-        if !groups.contains(&ApplyGroup::QuerySource) {
-            return Self(None);
-        }
-        onetdns_forward::set_query_source(next.query_source, next.query_source_v6);
-        Self(Some((previous.query_source, previous.query_source_v6)))
+    fn start(next: &Config, groups: &[ApplyGroup]) -> Self {
+        let trial = groups
+            .contains(&ApplyGroup::QuerySource)
+            .then(|| onetdns_forward::trial_query_source(next.query_source, next.query_source_v6));
+        Self(trial)
     }
 
-    fn keep(mut self) {
-        self.0 = None;
-    }
-}
-
-impl Drop for QuerySourceTrial {
-    fn drop(&mut self) {
-        if let Some((v4, v6)) = self.0.take() {
-            onetdns_forward::set_query_source(v4, v6);
+    fn keep(self, next: &Config) {
+        if self.0.is_some() {
+            onetdns_forward::set_query_source(next.query_source, next.query_source_v6);
         }
     }
 }
@@ -391,7 +384,7 @@ impl HotApplyDeps {
                 .any(|key| matches!(key.as_str(), "blocklists" | "allowlists"));
         let filter_build = (groups.contains(&ApplyGroup::Filter) && !defer_filter)
             .then(|| self.filters.builds.change_turn());
-        let source = QuerySourceTrial::start(&previous_cfg, next, &groups);
+        let source = QuerySourceTrial::start(next, &groups);
 
         // hot-apply:begin
         let Some(mut prepared) = self.prepare(&previous_cfg, next, &groups, defer_filter)? else {
@@ -405,7 +398,7 @@ impl HotApplyDeps {
         if let Some(turn) = &filter_build {
             turn.installed();
         }
-        source.keep();
+        source.keep(next);
         // Each waits for the job it takes over from, which may be in the middle of a transfer.
         for start in zone_jobs {
             start();

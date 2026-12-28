@@ -55,8 +55,8 @@ impl From<TlsFailure> for ConnectError {
 }
 
 thread_local! {
-    static POOL: RefCell<BoundedMap<(Endpoint, String, String, crate::trust::TlsCacheScope), DohConn>> =
-        RefCell::new(BoundedMap::new(MAX_POOLED_CONNECTIONS));
+    static POOL: RefCell<crate::connect::SourcedPool<(Endpoint, String, String, crate::trust::TlsCacheScope), DohConn>> =
+        RefCell::new(crate::connect::SourcedPool::new(MAX_POOLED_CONNECTIONS));
     /// Sessions for resuming dropped HTTP/2 connections quickly.
     static SESSIONS: RefCell<BoundedMap<TlsKey, TlsSession>> =
         RefCell::new(BoundedMap::new(MAX_CACHED_SESSIONS));
@@ -115,6 +115,7 @@ pub(crate) fn with_pooled<T>(
     mut roundtrip: impl FnMut(&mut DohConn) -> Result<T, Lost>,
 ) -> Result<T, ForwardError> {
     POOL.with(|pool| {
+        pool.borrow_mut().retire_moved();
         let scope = crate::trust::tls_cache_scope(trust);
         let key = (
             endpoint.clone(),

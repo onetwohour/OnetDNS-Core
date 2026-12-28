@@ -40,8 +40,8 @@ impl DotConn {
 }
 
 thread_local! {
-    static POOL: RefCell<BoundedMap<TlsKey, DotConn>> =
-        RefCell::new(BoundedMap::new(MAX_POOLED_CONNECTIONS));
+    static POOL: RefCell<crate::connect::SourcedPool<TlsKey, DotConn>> =
+        RefCell::new(crate::connect::SourcedPool::new(MAX_POOLED_CONNECTIONS));
     /// Recent sessions for resuming dropped connections with PSK-DHE.
     static SESSIONS: RefCell<BoundedMap<TlsKey, TlsSession>> =
         RefCell::new(BoundedMap::new(MAX_CACHED_SESSIONS));
@@ -79,6 +79,7 @@ pub(crate) fn exchange(
 ) -> Result<Message, ForwardError> {
     let deadline = crate::deadline::deadline_after(timeout);
     POOL.with(|pool| {
+        pool.borrow_mut().retire_moved();
         let key = (
             endpoint.clone(),
             server_name.to_string(),
@@ -312,6 +313,26 @@ mod tests {
             accepts.load(Ordering::Relaxed),
             2,
             "정책이 바뀐 뒤에 이전 연결을 다시 썼거나, 바뀐 정책의 연결을 다시 쓰지 않았습니다"
+        );
+    }
+
+    #[test]
+    /// A kept connection would go on leaving from the old address after `query_source` changed.
+    fn dot_does_not_reuse_a_connection_from_another_source() {
+        let (addr, trust, accepts, _) = dot_server_ex(Ipv4Addr::new(8, 8, 4, 4));
+        let fwd = Forwarder::with_upstreams(
+            vec![Upstream::dot(addr, "dns.test")],
+            Duration::from_secs(5),
+        )
+        .with_trust(trust);
+        fwd.resolve(&q(1, "a.test")).unwrap();
+        let trial = crate::trial_query_source(Some(Ipv4Addr::LOCALHOST), None);
+        fwd.resolve(&q(2, "b.test")).unwrap();
+        drop(trial);
+        assert_eq!(
+            accepts.load(Ordering::Relaxed),
+            2,
+            "다른 주소에서 연 연결을 다시 썼습니다"
         );
     }
 
