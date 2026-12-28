@@ -3,7 +3,7 @@
 
 use std::net::SocketAddr;
 
-use super::formats::{valid_dns_name, valid_doh_path};
+use super::formats::{advertisable_doh_path, valid_dns_name, valid_doh_path};
 use super::invalid;
 use super::load::ConfigError;
 use super::upstream::valid_upstream_spec;
@@ -12,9 +12,9 @@ use crate::keys::Config;
 impl Config {
     #[expect(clippy::too_many_lines)]
     pub(super) fn check_listen(&self, soft: &mut Vec<String>) -> Result<(), ConfigError> {
-        if !valid_doh_path(&self.doh_path) {
+        if !valid_doh_path(&self.doh_path) || !advertisable_doh_path(&self.doh_path) {
             return invalid(format!(
-                "doh_path must start with / and contain no spaces, ?, or #: {:?}",
+                "doh_path must start with / and hold only letters, digits, -._~!$&()*+,;=:@/ and %XX escapes: {:?}",
                 self.doh_path
             ));
         }
@@ -348,6 +348,19 @@ mod tests {
         );
         Config::from_toml_str("listen_doh = [\"127.0.0.1:8443\"]\nodoh_proxy_targets = [\"https://odoh.example/dns-query\", \"https://[2001:db8::1]:8443/q#odoh.example\"]\n")
             .expect("ODoH proxy targets with a DoH listener");
+    }
+
+    #[test]
+    /// A URI template would change these, so DDR and DNR would advertise a path no listener has.
+    fn a_doh_path_a_uri_template_would_change_is_rejected() {
+        for path in ["/a{b}", "/dns'query", "/쿼리", "/a|b", "/q%4", "/q%zz"] {
+            let text = format!("doh_path = \"{path}\"\n");
+            assert!(Config::from_toml_str(&text).is_err(), "{path}");
+        }
+        for path in ["/dns-query", "/q%41", "/a/b~c_d.e-f!$&()*+,;=:@"] {
+            let text = format!("doh_path = \"{path}\"\n");
+            assert!(Config::from_toml_str(&text).is_ok(), "{path}");
+        }
     }
 
     #[test]

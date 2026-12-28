@@ -658,19 +658,22 @@ pub(crate) fn start_edge_services(
     if let Some(pool) = kept.filter(|_| dhcp6_stopped) {
         pool.lock_recover().lend_lease_file();
     }
-    reconcile_edge_services(cfg, services, dhcp_slot, dhcp6_slot, mac_cache)
+    let announce = Arc::new(AtomicBool::new(true));
+    reconcile_edge_services(cfg, services, dhcp_slot, dhcp6_slot, mac_cache, &announce)
 }
 
 /// Fails without stopping anything when the config is invalid. A service that cannot start leaves
 /// the others to start, and the call fails naming each; the caller undoes it with an
 /// [`EdgeRollback`] kept before. A port is never reopened before the previous thread ends, and a
-/// pool that stays enabled is kept, so the control API and the DNS layer see the same pool.
+/// pool that stays enabled is kept, so the control API and the DNS layer see the same pool. Router
+/// advertisements it starts send nothing before `announce` is set.
 pub(crate) fn reconcile_edge_services(
     cfg: &Config,
     services: &JobGroup,
     dhcp_slot: &Arc<Mutex<Option<Arc<Mutex<dhcp::LeasePool>>>>>,
     dhcp6_slot: &Arc<Mutex<Option<Arc<Mutex<dhcp6::Lease6Pool>>>>>,
     mac_cache: &crate::os::mac::MacCache,
+    announce: &Arc<AtomicBool>,
 ) -> Result<(), String> {
     let wanted = edge_service_keys(cfg);
     let mut running = services.lock();
@@ -711,7 +714,7 @@ pub(crate) fn reconcile_edge_services(
         *dhcp6_slot.lock_recover() = None;
     }
     start_missing(&mut running, wanted, |kind, stop| {
-        start_edge_service(kind, cfg, dhcp_slot, dhcp6_slot, mac_cache, stop)
+        start_edge_service(kind, cfg, dhcp_slot, dhcp6_slot, mac_cache, stop, announce)
     })
 }
 
@@ -754,7 +757,10 @@ impl EdgeRollback {
         if let Some(pool) = self.dhcp6 {
             dhcp6_slot.lock_recover().get_or_insert(pool);
         }
-        reconcile_edge_services(previous, services, dhcp_slot, dhcp6_slot, mac_cache)
+        let announce = Arc::new(AtomicBool::new(true));
+        reconcile_edge_services(
+            previous, services, dhcp_slot, dhcp6_slot, mac_cache, &announce,
+        )
     }
 }
 
@@ -797,6 +803,7 @@ fn start_edge_service(
     dhcp6_slot: &Arc<Mutex<Option<Arc<Mutex<dhcp6::Lease6Pool>>>>>,
     mac_cache: &crate::os::mac::MacCache,
     stop: &Arc<AtomicBool>,
+    announce: &Arc<AtomicBool>,
 ) -> Result<Option<JoinHandle<()>>, String> {
     let thread = match kind {
         "dhcp4" => {
@@ -837,7 +844,7 @@ fn start_edge_service(
             .map_err(|error| format!("Could not open the TFTP listening address: {error}"))?
         }
         "ra" => {
-            return ra::spawn_ra(build_ra_config(cfg)?, stop.clone())
+            return ra::spawn_ra(build_ra_config(cfg)?, stop.clone(), announce.clone())
                 .map_err(|error| format!("Could not start IPv6 router advertisements: {error}"));
         }
         "dhcp6" => {
@@ -1070,7 +1077,14 @@ mod tests {
         let mac_cache = crate::os::mac::MacCache::default();
 
         let kept = EdgeRollback::keep(&slot, &slot6);
-        let off = reconcile_edge_services(&Config::default(), &services, &slot, &slot6, &mac_cache);
+        let off = reconcile_edge_services(
+            &Config::default(),
+            &services,
+            &slot,
+            &slot6,
+            &mac_cache,
+            &Arc::default(),
+        );
         assert!(off.is_ok() && slot.lock_recover().is_none());
         assert!(
             kept.undo(&on, &services, &slot, &slot6, &mac_cache)
@@ -1241,7 +1255,7 @@ mod tests {
     /// DNR announces what DDR does, at the DNS server address DHCP already hands out.
     fn dhcp_announces_the_ddr_endpoints_through_dnr() {
         let ddr = "ddr_name = \"dns.example\"\ntls_self_signed_host = \"dns.example\"\n\
-                   listen_doh = [\"0.0.0.0:443\"]\nlisten_dot = [\"127.0.0.1:853\"]\n";
+                   listen_doh = [\"192.168.1.1:443\"]\nlisten_dot = [\"127.0.0.1:853\"]\n";
         let cfg = Config::from_toml_str(&format!("{DHCP4}{ddr}")).unwrap();
         let dc = build_dhcp_config(&cfg).unwrap();
         let expected: Vec<Vec<u8>> = dnr::Source::new(&cfg)

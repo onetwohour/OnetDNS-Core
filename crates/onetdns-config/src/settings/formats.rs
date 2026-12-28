@@ -30,6 +30,26 @@ pub(super) fn valid_doh_path(path: &str) -> bool {
             .any(|b| b.is_ascii_whitespace() || b.is_ascii_control() || b == b'?' || b == b'#')
 }
 
+/// DDR and DNR advertise the DoH path in a URI template (RFC 9461), whose expansion copies only
+/// these characters as they are, and the listener compares the path a request names byte for byte.
+pub(super) fn advertisable_doh_path(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    let mut at = 0;
+    while let Some(&byte) = bytes.get(at) {
+        at += match byte {
+            b'%' if bytes
+                .get(at + 1..at + 3)
+                .is_some_and(|hex| hex.iter().all(u8::is_ascii_hexdigit)) =>
+            {
+                3
+            }
+            _ if byte.is_ascii_alphanumeric() || b"-._~!$&()*+,;=:@/".contains(&byte) => 1,
+            _ => return false,
+        };
+    }
+    true
+}
+
 /// What a client ID that fails `valid_client_id` should be.
 pub(super) const TOKEN_IDENTITY_HINT: &str = "token: and the 64 hex digits of a SHA-256";
 

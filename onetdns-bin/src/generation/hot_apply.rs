@@ -1,6 +1,6 @@
 //! Applies a config change to the running generation without building a new one.
 
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -238,6 +238,8 @@ struct Effects {
     chain: Option<PreparedChain>,
     /// Zones the new store added or gave a new serial, notified once the apply stands.
     notices: Vec<(onetdns_proto::Name, u32)>,
+    /// Lets the router advertisements of the new edge services go out once the apply stands.
+    announce: Arc<AtomicBool>,
 }
 
 /// Lookups made while preparing a config leave from its `query_source`, as they do at startup;
@@ -645,6 +647,7 @@ impl HotApplyDeps {
         };
         undo.push(move || follow_mac(previous));
         undo.check(follow_mac(next))?;
+        let announce = Arc::new(AtomicBool::new(false));
         if groups.contains(&ApplyGroup::EdgeServices) {
             let kept = EdgeRollback::keep(dhcp_slot, dhcp6_slot);
             undo.push(move || kept.undo(previous, edge_services, dhcp_slot, dhcp6_slot, mac_cache));
@@ -654,6 +657,7 @@ impl HotApplyDeps {
                 dhcp_slot,
                 dhcp6_slot,
                 mac_cache,
+                &announce,
             ))?;
             onetdns_core::info!(
                 event = "edge.reloaded",
@@ -670,7 +674,11 @@ impl HotApplyDeps {
             Some(authority) => undo.check(self.swap_zones(next, authority))?,
             None => Vec::new(),
         };
-        Ok(Effects { chain, notices })
+        Ok(Effects {
+            chain,
+            notices,
+            announce,
+        })
     }
 
     /// Returns the zones the new store added or gave a new serial. Nothing changes when it fails.
@@ -758,6 +766,7 @@ impl HotApplyDeps {
         for (origin, serial) in effects.notices {
             self.zones.notify.enqueue(&origin, serial);
         }
+        effects.announce.store(true, Ordering::Release);
 
         self.runtime_cfg.store(Arc::new(next.clone()));
         // The deferred build reads the stored config.

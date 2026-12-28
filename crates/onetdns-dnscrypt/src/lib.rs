@@ -720,6 +720,7 @@ mod tests {
 
         let answer: &[u8] = b"\x12\x34\x81\x80\x00\x01\x00\x01\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01";
         let listener_shutdown = shutdown.clone();
+        let (ready, readied) = std::sync::mpsc::channel();
         let listener = std::thread::spawn(move || {
             crate::server::serve(
                 provider,
@@ -731,8 +732,12 @@ mod tests {
                 None,
                 2,
                 &listener_shutdown,
+                move || ready.send(()).expect("준비 알림"),
             )
         });
+        readied
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("작업자가 읽기 시작하면 준비를 알립니다");
 
         let client = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).expect("클라이언트 소켓");
         client

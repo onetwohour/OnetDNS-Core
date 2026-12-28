@@ -263,10 +263,13 @@ fn interface_mac(interface_index: u32) -> Option<[u8; 6]> {
     None
 }
 
-/// Does not start without an interval or a prefix.
+/// Does not start without an interval or a prefix. The socket opens before the thread, so a start
+/// that cannot open it fails. Nothing goes out before `announce` is set: hosts keep what an
+/// advertisement told them for its lifetimes, so one from a change that is undone stays with them.
 pub fn spawn_ra(
     cfg: RaConfig,
     shutdown: Arc<AtomicBool>,
+    announce: Arc<AtomicBool>,
 ) -> std::io::Result<Option<std::thread::JoinHandle<()>>> {
     if cfg.interval == 0 || cfg.prefix.is_unspecified() {
         return Ok(None);
@@ -301,14 +304,19 @@ pub fn spawn_ra(
     }
     #[cfg(target_os = "linux")]
     {
+        let socket = linux::Socket::open(cfg.interface_index)?;
         std::thread::Builder::new()
             .name("ra".into())
-            .spawn(move || linux::run(cfg, shutdown))
+            .spawn(move || {
+                linux::run(&socket, &cfg, &shutdown, &announce, || {
+                    linux::send(&socket, &pkt, cfg.interface_index);
+                });
+            })
             .map(Some)
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (cfg, shutdown);
+        let _ = (pkt, shutdown, announce);
         Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
             "Router advertisements need a raw ICMPv6 socket and are available only on Linux",
@@ -318,13 +326,14 @@ pub fn spawn_ra(
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use super::{build_ra, valid_router_solicitation_context, RaConfig};
+    use super::{valid_router_solicitation_context, RaConfig};
     use std::net::Ipv6Addr;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::raw::{c_int, c_void};
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-    use std::sync::Arc;
     use std::time::Duration;
 
+    use crate::dhcp::SHUTDOWN_POLL;
     use onetdns_core::Uptime;
 
     /// Anyone on the link can trigger solicited advertisements, so failures can be just as
@@ -342,9 +351,6 @@ mod linux {
     const IPV6_PKTINFO: c_int = 50;
     const IPV6_RECVHOPLIMIT: c_int = 51;
     const IPV6_HOPLIMIT: c_int = 52;
-    const SOL_SOCKET: c_int = 1;
-    /// Wakes the receive so the shutdown signal is checked.
-    const SO_RCVTIMEO: c_int = 20;
 
     #[repr(C)]
     struct Iovec {
@@ -405,7 +411,6 @@ mod linux {
             addrlen: u32,
         ) -> isize;
         fn recvmsg(fd: c_int, msg: *mut Msghdr, flags: c_int) -> isize;
-        fn close(fd: c_int) -> c_int;
     }
 
     fn cmsg_align(length: usize) -> usize {
@@ -445,7 +450,8 @@ mod linux {
             msg_controllen: control.len(),
             msg_flags: 0,
         };
-        let n = unsafe { recvmsg(fd, &mut msg, 0) };
+        // Never blocks, so a wakeup with nothing to read cannot hold off the next advertisement.
+        let n = unsafe { recvmsg(fd, &mut msg, libc::MSG_DONTWAIT) };
         if n <= 0
             || msg.msg_flags & (libc::MSG_TRUNC | libc::MSG_CTRUNC) != 0
             || source.sin6_family != AF_INET6 as u16
@@ -505,136 +511,186 @@ mod linux {
         )
     }
 
-    /// Advertises every interval and answers solicitations in between. When the options it needs
-    /// cannot be set, it stops answering solicitations and only advertises periodically.
-    #[expect(clippy::too_many_lines)]
-    pub(crate) fn run(cfg: RaConfig, shutdown: Arc<AtomicBool>) {
-        let fd = unsafe { socket(AF_INET6, SOCK_RAW, IPPROTO_ICMPV6) };
-        if fd < 0 {
-            onetdns_core::error!(event = "ra.socket_failed",
-                "Could not open a raw ICMPv6 socket; router advertisements are disabled (requires CAP_NET_RAW)"
-            );
-            return;
-        }
-        let mut ancillary_ready = true;
-        unsafe {
-            let hops: c_int = 255;
-            if setsockopt(
-                fd,
-                IPPROTO_IPV6,
-                IPV6_MULTICAST_HOPS,
-                (&hops as *const c_int).cast(),
-                std::mem::size_of::<c_int>() as u32,
-            ) != 0
-            {
-                ancillary_ready = false;
-            }
-            let enabled: c_int = 1;
-            if setsockopt(
-                fd,
-                IPPROTO_IPV6,
-                IPV6_RECVHOPLIMIT,
-                (&enabled as *const c_int).cast(),
-                std::mem::size_of::<c_int>() as u32,
-            ) != 0
-                || setsockopt(
-                    fd,
-                    IPPROTO_IPV6,
-                    IPV6_RECVPKTINFO,
-                    (&enabled as *const c_int).cast(),
-                    std::mem::size_of::<c_int>() as u32,
-                ) != 0
-            {
-                ancillary_ready = false;
-            }
-            // Router solicitations go to ff02::2, which hosts with forwarding off do not join.
-            let all_routers = Ipv6Mreq {
-                multiaddr: [0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x02],
-                interface: cfg.interface_index,
-            };
-            if setsockopt(
-                fd,
-                IPPROTO_IPV6,
-                IPV6_ADD_MEMBERSHIP,
-                (&all_routers as *const Ipv6Mreq).cast(),
-                std::mem::size_of::<Ipv6Mreq>() as u32,
-            ) != 0
-            {
-                ancillary_ready = false;
-            }
-            if cfg.interface_index != 0 {
-                let idx = cfg.interface_index;
-                if setsockopt(
-                    fd,
-                    IPPROTO_IPV6,
-                    IPV6_MULTICAST_IF,
-                    (&idx as *const u32).cast(),
-                    std::mem::size_of::<u32>() as u32,
-                ) != 0
-                {
-                    ancillary_ready = false;
-                }
-            }
-            let tv = libc::timeval {
-                tv_sec: 1,
-                tv_usec: 0,
-            };
-            if setsockopt(
-                fd,
-                SOL_SOCKET,
-                SO_RCVTIMEO,
-                (&tv as *const libc::timeval).cast(),
-                std::mem::size_of_val(&tv) as u32,
-            ) != 0
-            {
-                ancillary_ready = false;
-            }
-        }
-        if !ancillary_ready {
-            onetdns_core::warn!(event = "ra.ifindex_check_failed",
-                "Could not set up receive-interface checks for IPv6 router advertisements; sending periodic advertisements only, not solicited ones"
-            );
-        }
+    /// The raw ICMPv6 socket, and whether it answers solicitations: without every option that
+    /// needs, it only advertises periodically.
+    pub(super) struct Socket {
+        fd: OwnedFd,
+        solicited: bool,
+    }
 
-        let dst = all_nodes(cfg.interface_index);
-        let send = |fd: c_int| {
-            let pkt = build_ra(&cfg);
-            let n = unsafe {
-                sendto(
-                    fd,
-                    pkt.as_ptr().cast(),
-                    pkt.len(),
-                    0,
-                    dst.as_ptr().cast(),
-                    dst.len() as u32,
-                )
-            };
-            if n < 0 {
+    impl Socket {
+        pub(super) fn open(interface_index: u32) -> std::io::Result<Self> {
+            // SAFETY: takes no pointer; the result is checked before use.
+            let fd = unsafe { socket(AF_INET6, SOCK_RAW, IPPROTO_ICMPV6) };
+            if fd < 0 {
                 let error = std::io::Error::last_os_error();
-                let count = SEND_FAILURES.fetch_add(1, Ordering::Relaxed) + 1;
-                if count.is_power_of_two() {
-                    onetdns_core::warn!(event = "ra.send_failed", interface = cfg.interface_index, count = count, %error, "Failed to send IPv6 router advertisement; devices on this link will not learn this server as their DNS");
-                }
+                return Err(std::io::Error::new(
+                    error.kind(),
+                    format!("could not open a raw ICMPv6 socket, which needs CAP_NET_RAW: {error}"),
+                ));
             }
-        };
+            // SAFETY: `socket` just returned this descriptor, and nothing else owns it.
+            let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+            let solicited = set_options(fd.as_raw_fd(), interface_index);
+            if !solicited {
+                onetdns_core::warn!(event = "ra.ifindex_check_failed",
+                    "Could not set up receive-interface checks for IPv6 router advertisements; sending periodic advertisements only, not solicited ones"
+                );
+            }
+            Ok(Self { fd, solicited })
+        }
+    }
 
-        send(fd);
+    /// Whether every option needed to answer solicitations is set.
+    fn set_options(fd: c_int, interface_index: u32) -> bool {
+        let hops: c_int = 255;
+        let on: c_int = 1;
+        // Router solicitations go to ff02::2, which hosts with forwarding off do not join.
+        let all_routers = Ipv6Mreq {
+            multiaddr: [0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x02],
+            interface: interface_index,
+        };
+        let mut set = set_option(fd, IPPROTO_IPV6, IPV6_MULTICAST_HOPS, &hops);
+        set &= set_option(fd, IPPROTO_IPV6, IPV6_RECVHOPLIMIT, &on);
+        set &= set_option(fd, IPPROTO_IPV6, IPV6_RECVPKTINFO, &on);
+        set &= set_option(fd, IPPROTO_IPV6, IPV6_ADD_MEMBERSHIP, &all_routers);
+        if interface_index != 0 {
+            set &= set_option(fd, IPPROTO_IPV6, IPV6_MULTICAST_IF, &interface_index);
+        }
+        set
+    }
+
+    fn set_option<T>(fd: c_int, level: c_int, name: c_int, value: &T) -> bool {
+        let len = std::mem::size_of::<T>() as u32;
+        // SAFETY: `value` is a live reference to `len` bytes for the length of the call.
+        unsafe { setsockopt(fd, level, name, (value as *const T).cast(), len) == 0 }
+    }
+
+    /// Sends one advertisement to every node on the link.
+    pub(super) fn send(socket: &Socket, pkt: &[u8], interface_index: u32) {
+        let dst = all_nodes(interface_index);
+        // SAFETY: both buffers are live for the length of the call.
+        let n = unsafe {
+            sendto(
+                socket.fd.as_raw_fd(),
+                pkt.as_ptr().cast(),
+                pkt.len(),
+                0,
+                dst.as_ptr().cast(),
+                dst.len() as u32,
+            )
+        };
+        if n < 0 {
+            let error = std::io::Error::last_os_error();
+            let count = SEND_FAILURES.fetch_add(1, Ordering::Relaxed) + 1;
+            if count.is_power_of_two() {
+                onetdns_core::warn!(event = "ra.send_failed", interface = interface_index, count = count, %error, "Failed to send IPv6 router advertisement; devices on this link will not learn this server as their DNS");
+            }
+        }
+    }
+
+    /// Once `announce` is set, advertises every interval and answers solicitations in between.
+    pub(super) fn run(
+        socket: &Socket,
+        cfg: &RaConfig,
+        shutdown: &AtomicBool,
+        announce: &AtomicBool,
+        send: impl Fn(),
+    ) {
+        while !announce.load(Ordering::Acquire) {
+            if shutdown.load(Ordering::Relaxed) {
+                return;
+            }
+            std::thread::sleep(SHUTDOWN_POLL);
+        }
+        send();
+        let interval = Duration::from_secs(cfg.interval);
         // Hosts age the advertised lifetimes in real time, so time spent suspended counts.
         let mut last = Uptime::now();
         let mut buf = [0u8; 1500];
         while !shutdown.load(Ordering::Relaxed) {
-            if ancillary_ready && recv_rs(fd, &cfg, &mut buf) {
-                send(fd);
-            } else if !ancillary_ready {
-                std::thread::sleep(Duration::from_millis(250));
+            let wait = next_wait(interval, last.elapsed());
+            if !socket.solicited {
+                std::thread::sleep(wait);
+            } else if readable(socket.fd.as_raw_fd(), wait)
+                && recv_rs(socket.fd.as_raw_fd(), cfg, &mut buf)
+            {
+                send();
             }
-            if last.elapsed() >= Duration::from_secs(cfg.interval) {
-                send(fd);
+            if last.elapsed() >= interval {
+                send();
                 last = Uptime::now();
             }
         }
-        unsafe {
-            close(fd);
+    }
+
+    /// Never past the next periodic advertisement: the router lifetime may be no longer than the
+    /// interval.
+    fn next_wait(interval: Duration, elapsed: Duration) -> Duration {
+        interval.saturating_sub(elapsed).min(SHUTDOWN_POLL)
+    }
+
+    /// Whether a message waits to be read, after at most `wait`.
+    fn readable(fd: c_int, wait: Duration) -> bool {
+        let mut pending = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let millis = c_int::try_from(wait.as_micros().div_ceil(1000)).unwrap_or(c_int::MAX);
+        // SAFETY: `pending` is one live pollfd for the length of the call.
+        unsafe { libc::poll(&mut pending, 1, millis) > 0 }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::sync::atomic::AtomicUsize;
+        use std::time::Instant;
+
+        #[test]
+        fn nothing_goes_out_before_the_announcement() {
+            let udp = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).expect("소켓");
+            let socket = Socket {
+                fd: OwnedFd::from(udp),
+                solicited: false,
+            };
+            let cfg = RaConfig {
+                interval: 1,
+                ..RaConfig::default()
+            };
+            let (shutdown, announce) = (AtomicBool::new(false), AtomicBool::new(false));
+            let sent = AtomicUsize::new(0);
+            // The scope waits for the thread, so it stops before anything is checked.
+            let (early, late) = std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    run(&socket, &cfg, &shutdown, &announce, || {
+                        sent.fetch_add(1, Ordering::Relaxed);
+                    });
+                });
+                std::thread::sleep(SHUTDOWN_POLL);
+                let early = sent.load(Ordering::Relaxed);
+                announce.store(true, Ordering::Release);
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while sent.load(Ordering::Relaxed) == early && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                shutdown.store(true, Ordering::Relaxed);
+                (early, sent.load(Ordering::Relaxed))
+            });
+            assert_eq!(early, 0, "확정 전에 광고했습니다");
+            assert!(late > 0, "확정 뒤에도 광고하지 않습니다");
+        }
+
+        #[test]
+        fn no_wait_runs_past_the_next_advertisement() {
+            let interval = Duration::from_secs(4);
+            assert_eq!(
+                next_wait(interval, Duration::from_millis(3_900)),
+                Duration::from_millis(100)
+            );
+            assert_eq!(next_wait(interval, interval * 2), Duration::ZERO);
+            assert_eq!(next_wait(interval, Duration::ZERO), SHUTDOWN_POLL);
         }
     }
 }

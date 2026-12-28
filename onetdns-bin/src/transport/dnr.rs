@@ -33,6 +33,18 @@ impl Source {
     where
         A: Copy + Into<IpAddr>,
     {
+        self.instances_where(announced, assigned_here)
+    }
+
+    /// [`Source::instances`] with `here` telling the addresses this host has.
+    fn instances_where<A>(
+        &self,
+        announced: &[A],
+        here: impl Fn(IpAddr) -> bool,
+    ) -> Result<Vec<Instance<A>>, String>
+    where
+        A: Copy + Into<IpAddr>,
+    {
         let adn = Name::from_str(&self.adn).map_err(|error| {
             format!(
                 "Could not turn ddr_name '{}' into a DNS name: {error}",
@@ -46,7 +58,7 @@ impl Source {
                 .copied()
                 .filter(|addr| {
                     let addr = (*addr).into();
-                    usable(addr) && listens_on(listen, addr)
+                    usable(addr) && listens_on(listen, addr, &here)
                 })
                 .collect();
             if addrs.is_empty() {
@@ -73,14 +85,19 @@ fn usable(addr: IpAddr) -> bool {
     !(addr.is_unspecified() || addr.is_loopback() || addr.is_multicast())
 }
 
-fn listens_on(listen: &[IpAddr], addr: IpAddr) -> bool {
-    listen.iter().any(|bound| {
-        *bound == addr
-            || match bound {
-                IpAddr::V4(ip) => ip.is_unspecified() && addr.is_ipv4(),
-                IpAddr::V6(_) => onetdns_core::listen::is_dual_stack(SocketAddr::new(*bound, 0)),
-            }
-    })
+/// A wildcard listener takes only the addresses this host has: the list may name another server,
+/// which need not run the same service.
+fn listens_on(listen: &[IpAddr], addr: IpAddr, here: impl Fn(IpAddr) -> bool) -> bool {
+    let wildcard = |bound: &IpAddr| match bound {
+        IpAddr::V4(ip) => ip.is_unspecified() && addr.is_ipv4(),
+        IpAddr::V6(_) => onetdns_core::listen::is_dual_stack(SocketAddr::new(*bound, 0)),
+    };
+    listen.contains(&addr) || (listen.iter().any(wildcard) && here(addr))
+}
+
+/// Only an address this host has takes a bind.
+fn assigned_here(addr: IpAddr) -> bool {
+    onetdns_core::udp::bind(SocketAddr::new(addr, 0)).is_ok()
 }
 
 /// Encrypted transports DDR and DNR advertise, most widely supported first so upgrades succeed
@@ -166,7 +183,8 @@ mod tests {
 
     #[test]
     fn instances_reuse_the_ddr_name_and_parameters() {
-        let cfg = config("listen_doh = [\"0.0.0.0:443\"]\nlisten_dot = [\"0.0.0.0:853\"]");
+        let cfg =
+            config("listen_doh = [\"192.168.1.10:443\"]\nlisten_dot = [\"192.168.1.10:853\"]");
         let source = Source::new(&cfg).expect("ddr_name이 있으면 DNR도 켜짐");
         let lan = Ipv4Addr::new(192, 168, 1, 10);
         let instances = source.instances(&[lan]).unwrap();
@@ -214,13 +232,34 @@ mod tests {
         let exact = Source::new(&config("listen_doh = [\"192.168.1.10:443\"]")).unwrap();
         assert_eq!(exact.instances(&[lan4, other4]).unwrap()[0].addrs, [lan4]);
 
+        let here = |_| true;
         let any4 = Source::new(&config("listen_doh = [\"0.0.0.0:443\"]")).unwrap();
-        assert!(any4.instances(&[lan6]).unwrap().is_empty());
+        assert!(any4.instances_where(&[lan6], here).unwrap().is_empty());
+        // Another server in the list need not run the service.
+        let only_lan4 = |addr| addr == IpAddr::V4(lan4);
+        assert_eq!(
+            any4.instances_where(&[lan4, other4], only_lan4).unwrap()[0].addrs,
+            [lan4]
+        );
 
         // The unspecified IPv6 address takes IPv4 as well.
         let any6 = Source::new(&config("listen_doh = [\"[::]:443\"]")).unwrap();
-        assert_eq!(any6.instances(&[lan6]).unwrap()[0].addrs, [lan6]);
-        assert_eq!(any6.instances(&[lan4]).unwrap()[0].addrs, [lan4]);
+        assert_eq!(
+            any6.instances_where(&[lan6], here).unwrap()[0].addrs,
+            [lan6]
+        );
+        assert_eq!(
+            any6.instances_where(&[lan4], here).unwrap()[0].addrs,
+            [lan4]
+        );
+        assert!(any6.instances_where(&[lan4], |_| false).unwrap().is_empty());
+    }
+
+    #[test]
+    fn only_an_address_this_host_has_counts_as_here() {
+        assert!(assigned_here(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+        // A documentation address, which no host has.
+        assert!(!assigned_here(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))));
     }
 
     #[test]

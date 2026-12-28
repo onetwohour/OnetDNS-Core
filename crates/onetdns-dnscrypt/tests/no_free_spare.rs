@@ -46,7 +46,9 @@ fn with_no_spare_free_the_reader_resolves_the_query_itself() {
     let stop = Arc::new(AtomicBool::new(false));
     let serving = {
         let stop = stop.clone();
-        std::thread::spawn(move || server::serve(provider, socket, Arc::new(Echo), None, 1, &stop))
+        std::thread::spawn(move || {
+            server::serve(provider, socket, Arc::new(Echo), None, 1, &stop, || {})
+        })
     };
 
     let session = Session::new(&cert).unwrap();

@@ -355,6 +355,89 @@ fn a_dnscrypt_address_keeps_its_resolver_key_when_reopened_from_its_export() {
 }
 
 #[test]
+/// A listener opened before one that fails closes with it, so the status list must not keep it.
+fn listeners_that_fail_together_leave_no_entry() {
+    let dir = ScratchDir::new();
+    let (tcp, udp, free) = crate::testing::tcp_udp_test_listeners();
+    drop((tcp, udp));
+    let (held_tcp, held_udp, held) = crate::testing::tcp_udp_test_listeners();
+    for cfg in [
+        Config {
+            listen: vec![free, held],
+            ..Config::default()
+        },
+        Config {
+            listen: vec![],
+            listen_dot: vec![free, held],
+            tls_self_signed_host: Some("dns.test".into()),
+            ..Config::default()
+        },
+    ] {
+        let generation = Generation::new(Ipv4Addr::new(192, 0, 2, 5));
+        let registry = Arc::new(Mutex::new(Vec::new()));
+        let opened = reconcile_listeners(
+            &cfg,
+            &generation.set,
+            &generation.handler,
+            &Arc::new(Mutex::new(None)),
+            &generation.shutdown,
+            &registry,
+            Some(&dir.join(CONFIG_FILE_NAME)),
+            &super::odoh::TargetLookup::fixed(cfg.clone()),
+        );
+        assert!(opened.is_err(), "쓰이는 주소를 열었습니다");
+        assert!(
+            registry.lock().unwrap().is_empty(),
+            "함께 닫힌 리스너가 목록에 남았습니다: {:?}",
+            registry.lock().unwrap()
+        );
+        generation.close();
+    }
+    drop((held_tcp, held_udp));
+}
+
+#[test]
+/// Moving DNSCrypt to another address in one change must not leave the old one listed.
+fn a_dnscrypt_address_given_up_leaves_the_status_list() {
+    let dir = ScratchDir::new();
+    let free = || {
+        let (tcp, udp, addr) = crate::testing::tcp_udp_test_listeners();
+        drop((tcp, udp));
+        addr
+    };
+    let (first, second) = (free(), free());
+    let generation = Generation::new(Ipv4Addr::new(192, 0, 2, 4));
+    let tracker = Arc::new(Mutex::new(Vec::new()));
+    let registry = Arc::new(Mutex::new(Vec::new()));
+    let identity = Arc::new(Mutex::new(None));
+    let open = |addr| {
+        let cfg = Config {
+            listen_dnscrypt: vec![addr],
+            ..Config::default()
+        };
+        dnscrypt::reconcile_dnscrypt(
+            &cfg,
+            &generation.set,
+            &generation.handler,
+            &Some(dir.join(CONFIG_FILE_NAME)),
+            &tracker,
+            &registry,
+            &identity,
+        )
+    };
+    open(first).expect("첫 주소");
+    open(second).expect("옮긴 주소");
+    let listed: Vec<String> = registry
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(_, configured, _)| configured.clone())
+        .collect();
+    assert_eq!(listed, [second.to_string()]);
+    generation.close();
+}
+
+#[test]
 /// The generation's end waits on every thread it tracks, and only a listener stops its renewal.
 fn a_dnscrypt_listener_that_fails_to_open_leaves_nothing_behind() {
     let dir = ScratchDir::new();

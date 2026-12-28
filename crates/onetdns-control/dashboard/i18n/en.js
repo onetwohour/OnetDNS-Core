@@ -819,7 +819,7 @@ I18N.en = {
   "언어": "Language",
   "밝은 테마로 전환": "Switch to light theme",
   "어두운 테마로 전환": "Switch to dark theme",
-  "알림 {n}개 더": "{n} more notifications",
+  "알림 {n}개 더": "{n} more {n|notification|notifications}",
   "internal.example.com · 한 줄에 하나": "internal.example.com · one per line",
   "example.org · 한 줄에 하나": "example.org · one per line",
   "아직 읽지 못했습니다": "Not loaded yet",

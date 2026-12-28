@@ -796,17 +796,7 @@ pub(crate) fn reconcile_listeners(
             backend = ?cfg.backend,
             "Listening for plain DNS"
         );
-        if let Some(bound) = server.udp_addr() {
-            registry
-                .lock_recover()
-                .push(("do53-udp", addr.to_string(), bound.to_string()));
-        }
-        if let Some(bound) = server.tcp_addr() {
-            registry
-                .lock_recover()
-                .push(("do53-tcp", addr.to_string(), bound.to_string()));
-        }
-        fresh_plain.push((key.clone(), server));
+        fresh_plain.push((key.clone(), *addr, server));
     }
     // Old listeners close, through Drop, only after all new ones are open.
     plain.retain(|(key, server)| {
@@ -821,7 +811,18 @@ pub(crate) fn reconcile_listeners(
         }
         keep
     });
-    plain.extend(fresh_plain);
+    // Listed once every address opened: a failure closes the ones opened before it.
+    let mut entries = registry.lock_recover();
+    for (key, addr, server) in fresh_plain {
+        if let Some(bound) = server.udp_addr() {
+            entries.push(("do53-udp", addr.to_string(), bound.to_string()));
+        }
+        if let Some(bound) = server.tcp_addr() {
+            entries.push(("do53-tcp", addr.to_string(), bound.to_string()));
+        }
+        plain.push((key, server));
+    }
+    drop(entries);
     drop(plain);
 
     reconcile_encrypted(
@@ -942,17 +943,19 @@ fn reconcile_encrypted(
                     bound = %listener.addr(),
                     "Opened encrypted DNS listener"
                 );
-                registry
-                    .lock_recover()
-                    .push(($kind, addr.to_string(), listener.addr().to_string()));
-                fresh.push((key.clone(), listener));
+                fresh.push((key.clone(), *addr, listener));
             }
             let unwanted = |(key, _): &mut (String, _)| !wanted.iter().any(|(want, _)| want == key);
             for (_, listener) in live.extract_if(.., unwanted) {
                 forget_listener(registry, $kind, &listener.addr().to_string());
                 listener.retire();
             }
-            live.extend(fresh);
+            // Listed once every address opened: a failure closes the ones opened before it.
+            let mut entries = registry.lock_recover();
+            for (key, addr, listener) in fresh {
+                entries.push(($kind, addr.to_string(), listener.addr().to_string()));
+                live.push((key, listener));
+            }
         }};
     }
 

@@ -90,7 +90,8 @@ pub(crate) fn reconcile_dnscrypt(
     let need_new = wanted
         .iter()
         .any(|(key, _)| !live.iter().any(|listener| listener.key == *key));
-    if !need_new {
+    // Closes the listeners the config no longer names, with their entries.
+    let retire_unwanted = |live: &mut Vec<Listener>| {
         live.retain(|listener| {
             let keep = wanted.iter().any(|(want, _)| *want == listener.key);
             if !keep {
@@ -100,6 +101,9 @@ pub(crate) fn reconcile_dnscrypt(
             }
             keep
         });
+    };
+    if !need_new {
+        retire_unwanted(&mut live);
         if live.is_empty() {
             *identity.lock_recover() = None;
         }
@@ -178,16 +182,33 @@ pub(crate) fn reconcile_dnscrypt(
         let udp_provider = provider.clone();
         let udp_relay = relay.clone();
         let listener_stop = stop.clone();
+        let (started, starting) = std::sync::mpsc::channel::<Result<(), String>>();
         let thread = std::thread::Builder::new()
             .name(format!("dnscrypt-{bound}"))
             .spawn(move || {
-                if let Err(error) =
-                    serve(handler, socket, udp_provider, udp_relay, workers, listener_stop)
-                {
-                    onetdns_core::error!(event = "dnscrypt.stopped", %error, "Stopped DNSCrypt listener");
+                let ready = started.clone();
+                let served = serve(
+                    handler,
+                    socket,
+                    udp_provider,
+                    udp_relay,
+                    workers,
+                    listener_stop,
+                    move || drop(ready.send(Ok(()))),
+                );
+                // An error comes only before any reader started, so the opener reports it.
+                if let Err(error) = served {
+                    let _ = started.send(Err(error.to_string()));
                 }
             })
-            .map_err(|error| format!("Could not start the DNSCrypt listener thread: {bound}: {error}"))?;
+            .map_err(|error| {
+                format!("Could not start the DNSCrypt listener thread: {bound}: {error}")
+            })?;
+        let outcome = starting
+            .recv()
+            .unwrap_or_else(|_| Err("its thread stopped".into()));
+        outcome
+            .map_err(|error| format!("Could not start the DNSCrypt workers on {bound}: {error}"))?;
         let renewal_provider = provider.clone();
         let listener = Listener {
             key: key.clone(),
@@ -218,7 +239,7 @@ pub(crate) fn reconcile_dnscrypt(
         fresh.push(listener);
         opened.push((addr.to_string(), bound));
     }
-    live.retain(|listener| wanted.iter().any(|(want, _)| *want == listener.key));
+    retire_unwanted(&mut live);
     live.extend(fresh);
     // Listed once every address opened: a failure drops the listeners opened before it.
     for (addr, bound) in opened {
@@ -428,12 +449,13 @@ fn serve(
     relay: Option<Arc<Relay>>,
     workers: usize,
     shutdown: Arc<AtomicBool>,
+    ready: impl FnOnce(),
 ) -> io::Result<()> {
     let pipeline = Arc::new(Pipeline {
         server: handler,
         transport: RtTransport::DnsCryptUdp,
     });
-    onetdns_dnscrypt::server::serve(provider, socket, pipeline, relay, workers, &shutdown)
+    onetdns_dnscrypt::server::serve(provider, socket, pipeline, relay, workers, &shutdown, ready)
 }
 
 /// Serves DNSCrypt over TCP on `listener`, already bound, one transaction per connection as the
@@ -805,6 +827,7 @@ mod tests {
                 None,
                 2,
                 server_stop,
+                || {},
             )
         });
 
@@ -843,6 +866,7 @@ mod tests {
                 relay(&cfg),
                 2,
                 relay_stop,
+                || {},
             )
         });
 
@@ -906,7 +930,7 @@ mod tests {
         let stop = Arc::new(AtomicBool::new(false));
         let (udp_handler, udp_provider, udp_stop) =
             (handler.clone(), provider.clone(), stop.clone());
-        std::thread::spawn(move || serve(udp_handler, udp, udp_provider, None, 2, udp_stop));
+        std::thread::spawn(move || serve(udp_handler, udp, udp_provider, None, 2, udp_stop, || {}));
 
         let client = onetdns_forward::Forwarder::with_upstreams(
             vec![onetdns_forward::Upstream::dnscrypt(
@@ -982,7 +1006,17 @@ mod tests {
         let server = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
         let addr = server.local_addr().unwrap();
         let (server_provider, server_stop) = (provider.clone(), stop.clone());
-        std::thread::spawn(move || serve(handler, server, server_provider, None, 1, server_stop));
+        std::thread::spawn(move || {
+            serve(
+                handler,
+                server,
+                server_provider,
+                None,
+                1,
+                server_stop,
+                || {},
+            )
+        });
 
         let key = provider.provider_public_key();
         let started = std::time::Instant::now();

@@ -257,7 +257,7 @@ const SHUTDOWN_POLL: Duration = Duration::from_millis(500);
 /// Returns once every query read has been answered, or dropped for still waiting `DRAIN_LIMIT`
 /// after the readers stopped. Every reader must end on shutdown, or the socket stays bound after a
 /// reload: on Unix they see the signal through the socket's receive timeout, and on Windows this
-/// thread wakes them.
+/// thread wakes them. Calls `ready` once a reader runs; an error before that means none will.
 pub fn serve<H: Handler + Send + Sync + 'static>(
     provider: Provider,
     socket: UdpSocket,
@@ -265,6 +265,7 @@ pub fn serve<H: Handler + Send + Sync + 'static>(
     relay: Option<Arc<Relay>>,
     workers: usize,
     shutdown: &AtomicBool,
+    ready: impl FnOnce(),
 ) -> std::io::Result<()> {
     let timeout = shared_read_timeout(SHUTDOWN_POLL);
     if let Err(error) = socket.set_read_timeout(timeout) {
@@ -304,6 +305,7 @@ pub fn serve<H: Handler + Send + Sync + 'static>(
                 }
             }
         }
+        ready();
         if timeout.is_none() {
             while !shutdown.load(Ordering::Relaxed) {
                 std::thread::sleep(SHUTDOWN_POLL);
@@ -628,7 +630,7 @@ pub(crate) mod tests {
             drop,
         });
         let thread = std::thread::spawn(move || {
-            let _ = serve(provider, server, handler, None, 2, &worker_stop);
+            let _ = serve(provider, server, handler, None, 2, &worker_stop, || {});
         });
 
         let mut query = vec![0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
@@ -739,7 +741,7 @@ pub(crate) mod tests {
             allow,
             drop: false,
         });
-        std::thread::spawn(move || serve(provider, socket, handler, relay, 2, &worker_stop));
+        std::thread::spawn(move || serve(provider, socket, handler, relay, 2, &worker_stop, || {}));
         (addr, stop)
     }
 
@@ -865,7 +867,7 @@ pub(crate) mod tests {
         let stop = Arc::new(AtomicBool::new(false));
         let serving = {
             let stop = stop.clone();
-            std::thread::spawn(move || serve(provider, socket, handler, None, 1, &stop))
+            std::thread::spawn(move || serve(provider, socket, handler, None, 1, &stop, || {}))
         };
 
         let session = crate::client::Session::new(&cert).unwrap();
