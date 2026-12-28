@@ -181,6 +181,11 @@ impl Handler for NativeServer {
     }
 
     #[cfg(unix)]
+    fn reactor_busy(&self) -> bool {
+        LANE.with(|slot| slot.borrow().as_ref().is_some_and(LaneState::busy))
+    }
+
+    #[cfg(unix)]
     /// Not submitted while the lane conditions are closed: the lane skips response-changing
     /// features, so its answers would go out as if they were off.
     #[expect(clippy::too_many_lines)]

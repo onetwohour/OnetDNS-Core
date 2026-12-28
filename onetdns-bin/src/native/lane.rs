@@ -235,6 +235,11 @@ impl LaneState {
         }
     }
 
+    /// Whether a client waits or a resolution runs.
+    pub(crate) fn busy(&self) -> bool {
+        !self.clients.is_empty() || self.live() > 0
+    }
+
     /// Whether the lane can take another query. The lanes alive split the upstream socket limit,
     /// and each keeps within its part both the sockets its exchanges may hold and the clients it
     /// keeps waiting, each of which holds about the memory the kernel spends on a socket. A lane
@@ -294,13 +299,11 @@ impl LaneState {
         }
     }
 
-    /// The fallback bell under this lane's id, then the reactor's sockets; nothing while no client
-    /// waits and no resolution runs, so an idle lane gives its thread nothing to wait for.
+    /// The fallback bell under this lane's id, then the reactor's sockets. Those of the upstream
+    /// connections kept between queries are among them, so a server closing one is heard then and
+    /// not at the next query.
     pub(crate) fn collect_pollfds(&self, fds: &mut Vec<libc::pollfd>, map: &mut Vec<usize>) {
         use std::os::fd::AsRawFd;
-        if self.clients.is_empty() && self.live() == 0 {
-            return;
-        }
         fds.push(libc::pollfd {
             // Without a bell the entry still carries the id; poll skips a negative descriptor.
             fd: self

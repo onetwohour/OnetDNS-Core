@@ -57,13 +57,12 @@ impl Client {
                 }
             }
             Client::Doh3(h3) => {
-                let refused = h3.is_going_away();
                 for (stream, response) in h3.take_responses() {
                     let reply = match response {
                         H3Response::Dns { body, age } => Reply::Dns { message: body, age },
                         H3Response::NotDns(status) => Reply::Status(status),
-                        H3Response::Unanswered if refused => Reply::Refused,
-                        H3Response::Unanswered => Reply::Reset,
+                        H3Response::Unprocessed => Reply::Refused,
+                        H3Response::Reset => Reply::Reset,
                     };
                     each(stream, reply);
                 }

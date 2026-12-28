@@ -397,6 +397,7 @@ fn frames_for_streams_never_opened_break_the_protocol() {
 fn frames_for_a_stream_given_up_are_dropped_in_step() {
     let mut conn = connected(&[]);
     let left: Vec<u32> = (0..20).map(|_| query(&mut conn)).collect();
+    conn.output().clear();
     for &stream in &left {
         conn.cancel(stream);
     }
@@ -496,6 +497,7 @@ fn the_window_owed_waits_for_the_next_request_only_when_nothing_is_awaited() {
 fn data_past_the_window_given_breaks_the_protocol() {
     let mut conn = connected(&[]);
     let stream = query(&mut conn);
+    conn.output().clear();
     conn.cancel(stream);
     let frame = [0u8; DEFAULT_MAX_FRAME];
     for _ in 0..3 {
@@ -505,6 +507,33 @@ fn data_past_the_window_given_breaks_the_protocol() {
         feed(&mut conn, frame_type::DATA, 0, stream, &frame),
         Err(H2Error::Protocol)
     ));
+}
+
+#[test]
+/// A request given up while the output still holds it is taken out whole, before the connection
+/// preface goes too: the server never sees it, and its window comes back. One handed over is reset.
+fn a_request_given_up_before_it_is_sent_never_goes() {
+    let mut conn = H2Connection::new();
+    let first = query(&mut conn);
+    let second = query(&mut conn);
+    let window = conn.send_window;
+    conn.cancel(first);
+    assert_eq!(conn.send_window, window + b"query".len() as i64);
+    let out = std::mem::take(conn.output());
+    let rest = out.strip_prefix(PREFACE).expect("연결 서문");
+    let streams: Vec<u32> = frames(rest).iter().map(|frame| frame.2).collect();
+    assert_eq!(
+        streams,
+        [0, second, second],
+        "SETTINGS와 둘째 요청만 남아야 한다"
+    );
+
+    conn.cancel(second);
+    let cancel = error_code::CANCEL.to_be_bytes().to_vec();
+    assert_eq!(
+        frames(conn.output()),
+        [(frame_type::RST_STREAM, 0, second, cancel)]
+    );
 }
 
 #[test]

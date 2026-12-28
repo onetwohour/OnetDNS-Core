@@ -82,3 +82,15 @@ fn a_cancelled_query_asks_the_server_to_stop_and_gives_no_result() {
     );
     assert_eq!(client.take_responses(), []);
 }
+
+#[test]
+/// A query cancelled before it went out never reaches the server; its stream is reset instead.
+fn a_query_cancelled_before_it_is_sent_never_reaches_the_server() {
+    let (client, mut server) = established_doq_pair();
+    let mut client = DoqClient::new(client);
+    let cancelled = client.send_query(b"\x00\x00 cancelled").unwrap();
+    client.cancel(cancelled);
+    pump(client.conn_mut(), &mut server);
+    assert_eq!(server.take_stream_requests(), []);
+    assert_eq!(server.take_resets(), [(cancelled, REQUEST_CANCELLED)]);
+}

@@ -466,6 +466,37 @@ impl Connection {
         self.queue_app_frame(Frame::StopSending { id, error_code });
     }
 
+    /// Gives up on the request on stream `id`: the peer is asked to stop answering, and what of
+    /// the request is not yet framed never goes out, its sending part reset instead. A stream past
+    /// the peer's stream limit is reset and stopped once the limit covers it.
+    pub fn abandon(&mut self, id: u64, error_code: u64) {
+        let unsent =
+            self.pending_stream_sends.get(id).is_some() && !self.stopped_send_ranges.contains(id);
+        if self.closed || !unsent {
+            self.stop_sending(id, error_code);
+        } else if self.peer_allows_stream(id) {
+            self.abort_send(id, error_code);
+            self.stop_sending(id, error_code);
+        } else {
+            self.send_offsets.remove(&id);
+            self.pending_stream_sends.abandon(id, error_code);
+        }
+    }
+
+    /// Resets and stops the streams given up past the peer's stream limits that the limits now
+    /// cover.
+    pub(super) fn end_abandoned(&mut self) {
+        for (uni, max) in [
+            (false, self.peer_max_streams_bidi),
+            (true, self.peer_max_streams_uni),
+        ] {
+            while let Some((id, error_code)) = self.pending_stream_sends.take_abandoned(uni, max) {
+                self.abort_send(id, error_code);
+                self.stop_sending(id, error_code);
+            }
+        }
+    }
+
     pub fn take_readable(&mut self) -> Vec<(u64, Vec<u8>, bool)> {
         let mut events = std::mem::take(&mut self.readable);
         self.recv_payload -= events

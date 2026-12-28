@@ -1027,6 +1027,74 @@ fn stop_sending_skips_our_streams_past_the_peer_limit() {
 }
 
 #[test]
+/// A request given up before it went out never goes. Under the peer's stream limit its sending part
+/// is reset at once. Past it nothing may name the stream yet, but the peer opens it on seeing a
+/// later one, so it is reset and stopped once the limit covers it.
+fn an_abandoned_request_never_goes_out() {
+    let mut conn = keyed_server();
+    conn.peer_max_streams_bidi = 1;
+    conn.peer_max_data = MAX_FLOW_CONTROL;
+    for id in [1, 5, 9] {
+        conn.send_stream(id, b"query", true).unwrap();
+        conn.abandon(id, 0x3);
+    }
+    conn.flush();
+    let ended = |conn: &Connection| -> Vec<(u64, &str)> {
+        (sent_frames(conn).into_iter())
+            .filter_map(|frame| match frame {
+                Frame::ResetStream {
+                    id, final_size: 0, ..
+                } => Some((*id, "reset")),
+                Frame::ResetStream { id, .. } => Some((*id, "reset after data")),
+                Frame::StopSending { id, .. } => Some((*id, "stop")),
+                _ => None,
+            })
+            .collect()
+    };
+    let raise = |conn: &mut Connection, max: u64| {
+        let mut raised = Vec::new();
+        frame::encode(&mut raised, &Frame::MaxStreams { uni: false, max });
+        conn.process_packet(APP, max, &raised).unwrap();
+        conn.flush();
+    };
+    assert_eq!(ended(&conn), [(1, "reset"), (1, "stop")]);
+    raise(&mut conn, 2);
+    assert_eq!(ended(&conn)[2..], [(5, "reset"), (5, "stop")]);
+    raise(&mut conn, 3);
+    assert_eq!(ended(&conn)[4..], [(9, "reset"), (9, "stop")]);
+    for id in [1, 5, 9] {
+        assert!(
+            sent_stream_data(&conn, id).is_empty(),
+            "포기한 질의 {id}가 나갔습니다"
+        );
+    }
+}
+
+#[test]
+/// A request given up before the handshake brings the peer's stream limit is ended once it does,
+/// and the server never sees the query.
+fn a_request_abandoned_before_the_limits_arrive_is_ended_with_them() {
+    let mut server = Connection::new_server(
+        server_cfg(vec![b"doq".to_vec()]),
+        b"SERVERID".to_vec(),
+        TransportParams::server_defaults(),
+    );
+    let mut client = Connection::new_client(
+        client_cfg(vec![b"doq".to_vec()]),
+        b"INITDCID".to_vec(),
+        b"CLIENTID".to_vec(),
+        TransportParams::server_defaults(),
+    )
+    .unwrap();
+    client.send_dns_message(0, b"\x00\x00 QUERY").unwrap();
+    client.abandon(0, 0x3);
+    pump(&mut client, &mut server);
+    assert!(client.is_handshake_confirmed());
+    assert_eq!(server.take_stream_requests(), []);
+    assert_eq!(server.take_resets(), [(0, 0x3)]);
+}
+
+#[test]
 /// These frames can also open a peer's bidirectional stream. STOP_SENDING is answered with
 /// RESET_STREAM.
 fn send_side_frames_follow_stream_direction_and_limits() {

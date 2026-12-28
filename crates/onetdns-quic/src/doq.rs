@@ -76,10 +76,11 @@ impl DoqClient {
     }
 
     /// Stops waiting for the answer on stream `id`. STOP_SENDING with DOQ_REQUEST_CANCELLED asks
-    /// the server to stop, and what still arrives on the stream is dropped.
+    /// the server to stop, a query not yet sent never goes, and what still arrives on the stream
+    /// is dropped.
     pub fn cancel(&mut self, id: u64) {
         if self.in_flight.remove(&id) {
-            self.conn.stop_sending(id, REQUEST_CANCELLED);
+            self.conn.abandon(id, REQUEST_CANCELLED);
         }
     }
 

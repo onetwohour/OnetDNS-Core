@@ -2,6 +2,8 @@
 
 use super::*;
 
+mod lane;
+
 #[test]
 fn reactor_lane_defers_dropped_clients_to_sync_path() {
     let (backend, cache) = lane_backend_and_cache();
@@ -954,8 +956,8 @@ fn a_retry_waits_for_the_fallback_thread_however_many_queue() {
 
 #[test]
 /// The fallback thread rings the lane's bell, so a loop that waits without a deadline still wakes
-/// for its answer; and a lane with nothing left gives the loop nothing to wait for, or a shutdown
-/// would wait out its whole drain budget.
+/// for its answer; and a lane with nothing left says so, or a shutdown would wait out its whole
+/// drain budget.
 fn a_fallback_answer_wakes_a_poll_without_a_deadline() {
     use onetdns_runtime::ReactorDisposition;
 
@@ -984,6 +986,10 @@ fn a_fallback_answer_wakes_a_poll_without_a_deadline() {
         server.reactor_submit(&packet, &ctx(), &mut w, Instant::now()),
         ReactorDisposition::Submitted
     );
+    assert!(
+        server.reactor_busy(),
+        "답을 기다리는 레인이 일이 없다고 했다"
+    );
 
     let mut out = Vec::new();
     while out.is_empty() {
@@ -1003,58 +1009,10 @@ fn a_fallback_answer_wakes_a_poll_without_a_deadline() {
         server.reactor_tick(now, &mut out);
     }
     assert_eq!(out.len(), 1, "질의 하나에 응답 하나");
-
-    let (mut fds, mut map) = (Vec::new(), Vec::new());
-    server.reactor_collect(&mut fds, &mut map);
-    assert!(fds.is_empty(), "할 일이 없는 레인이 소켓을 냈다");
-}
-
-#[test]
-/// A lane replaced between collecting and pumping leaves entries for slots the new lane does not
-/// have.
-fn a_lane_does_not_pump_entries_another_lane_collected() {
-    use crate::native::lane::LaneState;
-
-    let silent: std::net::SocketAddr = "127.0.0.1:5399".parse().unwrap();
-    let recursor = Arc::new(
-        onetdns_recurse::Recursor::new(vec![silent], std::time::Duration::from_millis(50))
-            .with_server_acl(vec![], vec!["127.0.0.0/8".parse().unwrap()]),
+    assert!(
+        !server.reactor_busy(),
+        "할 일이 없는 레인이 일이 남았다고 했다"
     );
-    let forwarder = Arc::new(Forwarder::new(
-        vec![silent],
-        std::time::Duration::from_millis(50),
-    ));
-    for resolver in [
-        LaneResolver::Recurse(recursor),
-        LaneResolver::Forward(forwarder),
-    ] {
-        let (backend, cache) = lane_backend_and_cache();
-        let runtime = Arc::new(LaneRuntime {
-            factory: None,
-            cache,
-            resolver: Some(resolver),
-        });
-        let now = Instant::now();
-        let mut first = LaneState::new(backend.clone(), runtime.clone()).expect("레인 엔진");
-        let request = Message::query(1, ApName::from_str("replaced.example.").unwrap(), ApRt::A);
-        assert!(first.submit(&request, 0, now), "레인이 질의를 받아야 한다");
-        let (mut fds, mut map) = (Vec::new(), Vec::new());
-        first.collect_pollfds(&mut fds, &mut map);
-        assert!(
-            fds.len() > 1,
-            "먼저 있던 레인의 슬롯이 poll 집합에 들어가야 한다"
-        );
-        for fd in &mut fds {
-            fd.revents = libc::POLLIN;
-        }
-
-        let mut second = LaneState::new(backend, runtime).expect("레인 엔진");
-        second.pump(&fds, 0, &map, now);
-        assert!(
-            second.done.is_empty(),
-            "다른 레인이 모은 항목으로 완료를 냈다"
-        );
-    }
 }
 
 #[test]

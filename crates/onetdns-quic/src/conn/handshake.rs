@@ -182,6 +182,7 @@ impl Connection {
                             tp.initial_max_streams_bidi,
                             tp.initial_max_streams_uni,
                         );
+                        self.end_abandoned();
                         self.peer_reset_token = tp.stateless_reset_token;
                         self.peer_cids = vec![PeerCid {
                             sequence: 0,

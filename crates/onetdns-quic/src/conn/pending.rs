@@ -3,7 +3,7 @@
 //! out, not a frame for every byte it allowed.
 
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::mem::size_of;
 
 use super::memory::{btree_retained_bytes, hash_map_retained_bytes};
@@ -54,6 +54,10 @@ pub(super) struct PendingSends {
     turns: VecDeque<u64>,
     /// This side's streams over the peer's stream limit: bidirectional, then unidirectional.
     over_limit: [BTreeSet<u64>; 2],
+    /// Streams given up while over the limit, by kind as in `over_limit`, with the code each is
+    /// reset with once the limit covers it. The peer opens such a stream when it sees a later one,
+    /// so it must still be ended.
+    abandoned: [BTreeMap<u64, u64>; 2],
     /// Heap the pending data owns.
     heap: usize,
 }
@@ -66,6 +70,11 @@ impl PendingSends {
                 .over_limit
                 .iter()
                 .map(|ids| btree_retained_bytes(ids.len(), size_of::<u64>()))
+                .sum::<usize>()
+            + self
+                .abandoned
+                .iter()
+                .map(|ids| btree_retained_bytes(ids.len(), 2 * size_of::<u64>()))
                 .sum::<usize>()
             + self.heap
     }
@@ -251,6 +260,20 @@ impl PendingSends {
                 self.streams.remove(&id);
             }
         }
+    }
+
+    /// Drops the data of a stream over the peer's stream limit, and keeps the stream to reset with
+    /// `error_code` once the limit covers it.
+    pub(super) fn abandon(&mut self, id: u64, error_code: u64) {
+        self.stop(id);
+        self.abandoned[kind(id)].insert(id, error_code);
+    }
+
+    /// A stream given up while over the limit that the peer's limit `max` on its kind now covers,
+    /// with the code to reset it with.
+    pub(super) fn take_abandoned(&mut self, uni: bool, max: u64) -> Option<(u64, u64)> {
+        let first = self.abandoned[usize::from(uni)].first_entry()?;
+        (*first.key() >> 2 < max).then(|| first.remove_entry())
     }
 
     pub(super) fn clear(&mut self) {

@@ -252,21 +252,34 @@ fn queued_responses_count_toward_in_progress_client_buffer_limit() {
 }
 
 #[test]
-/// A reset response stream fails only its own request.
-fn reset_response_stream_leaves_its_request_unanswered() {
+/// A reset fails only its own request. Only H3_REQUEST_REJECTED says the server did not act on
+/// the request, so only that one may go again.
+fn a_reset_request_says_whether_the_server_processed_it() {
     let (mut client, mut server) = h3_pair();
     pump_h3(&mut client, &mut server);
-    let reset = client
-        .send_request("dns.example", "/dns-query", b"\x00\x00 reset")
+    let cancelled = client
+        .send_request("dns.example", "/dns-query", b"\x00\x00 cancelled")
+        .unwrap();
+    let rejected = client
+        .send_request("dns.example", "/dns-query", b"\x00\x00 rejected")
         .unwrap();
     pump_h3(&mut client, &mut server);
-    assert_eq!(server.take_requests().len(), 1);
+    assert_eq!(server.take_requests().len(), 2);
 
-    server.cancel_request(reset).unwrap();
+    server.cancel_request(cancelled).unwrap();
+    (server
+        .conn_mut()
+        .reset_stream(rejected, H3_REQUEST_REJECTED))
+    .unwrap();
     pump_h3(&mut client, &mut server);
+    let mut responses = client.take_responses();
+    responses.sort_unstable_by_key(|(stream, _)| *stream);
     assert_eq!(
-        client.take_responses(),
-        vec![(reset, H3Response::Unanswered)]
+        responses,
+        vec![
+            (cancelled, H3Response::Reset),
+            (rejected, H3Response::Unprocessed)
+        ]
     );
     assert!(!client.is_closed() && !server.is_closed());
 }
@@ -299,6 +312,20 @@ fn a_cancelled_request_asks_the_server_to_stop_and_gives_no_result() {
     );
     pump_h3(&mut client, &mut server);
     assert_eq!(client.take_responses(), []);
+    assert!(!client.is_closed() && !server.is_closed());
+}
+
+#[test]
+/// A request cancelled before it went out never reaches the server.
+fn a_request_cancelled_before_it_is_sent_never_reaches_the_server() {
+    let (mut client, mut server) = h3_pair();
+    pump_h3(&mut client, &mut server);
+    let cancelled = client
+        .send_request("dns.example", "/dns-query", b"\x00\x00 cancelled")
+        .unwrap();
+    client.cancel(cancelled);
+    pump_h3(&mut client, &mut server);
+    assert_eq!(server.take_requests(), []);
     assert!(!client.is_closed() && !server.is_closed());
 }
 
@@ -335,7 +362,7 @@ fn goaway_refuses_new_and_unprocessed_requests() {
     assert!(client.is_going_away());
     assert_eq!(
         client.take_responses(),
-        vec![(unprocessed, H3Response::Unanswered)]
+        vec![(unprocessed, H3Response::Unprocessed)]
     );
     assert_eq!(
         client.send_request("dns.example", "/dns-query", b"\x00\x00 late"),
@@ -353,6 +380,34 @@ fn goaway_refuses_new_and_unprocessed_requests() {
         "처리하지 않는다고 알린 요청의 결과가 두 번 나왔습니다"
     );
     assert!(!client.is_closed());
+}
+
+#[test]
+/// GOAWAY speaks only for the requests at or above its ID: one above it is unprocessed even when
+/// its reset comes with the GOAWAY, and one below it that the server resets may have been acted on.
+fn a_reset_under_a_goaway_keeps_its_own_verdict() {
+    let (mut client, mut server) = h3_pair();
+    pump_h3(&mut client, &mut server);
+    let below = client
+        .send_request("dns.example", "/dns-query", b"\x00\x00 below")
+        .unwrap();
+    let above = client
+        .send_request("dns.example", "/dns-query", b"\x00\x00 above")
+        .unwrap();
+    pump_h3(&mut client, &mut server);
+    assert_eq!(server.take_requests().len(), 2);
+
+    send_goaway(&mut server, above);
+    server.cancel_request(above).unwrap();
+    pump_h3(&mut client, &mut server);
+    assert_eq!(
+        client.take_responses(),
+        vec![(above, H3Response::Unprocessed)]
+    );
+
+    server.cancel_request(below).unwrap();
+    pump_h3(&mut client, &mut server);
+    assert_eq!(client.take_responses(), vec![(below, H3Response::Reset)]);
 }
 
 #[test]

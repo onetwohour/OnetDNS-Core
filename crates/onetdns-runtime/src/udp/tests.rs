@@ -284,6 +284,71 @@ fn a_full_reactor_waits_for_room_instead_of_spinning() {
     worker.join().unwrap();
 }
 
+/// Has work left until it has been driven `DRAIN_ROUNDS` times since the stop, and polls nothing.
+#[cfg(unix)]
+struct DrainingReactor {
+    shutdown: Arc<AtomicBool>,
+    drained: AtomicU64,
+}
+
+#[cfg(unix)]
+const DRAIN_ROUNDS: u64 = 20;
+
+#[cfg(unix)]
+impl Handler for DrainingReactor {
+    fn handle(&self, _request: &Message, _ctx: &RequestCtx<'_>) -> Option<Message> {
+        None
+    }
+
+    fn reactor_active(&self) -> bool {
+        true
+    }
+
+    fn reactor_busy(&self) -> bool {
+        self.drained.load(Ordering::SeqCst) < DRAIN_ROUNDS
+    }
+
+    fn reactor_tick(&self, _now: Instant, _out: &mut Vec<(std::net::SocketAddr, Vec<u8>)>) {
+        if self.shutdown.load(Ordering::SeqCst) {
+            self.drained.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn reactor_deadline_ms(&self, _now: Instant) -> i32 {
+        1
+    }
+}
+
+#[cfg(unix)]
+#[test]
+/// At a stop the worker drives the reactor while it has work, though it polls nothing, and leaves
+/// once it has none rather than at the drain limit.
+fn the_drain_lasts_while_the_reactor_has_work() {
+    let sock = onetdns_core::udp::bind(LOOPBACK).unwrap();
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let handler = Arc::new(DrainingReactor {
+        shutdown: shutdown.clone(),
+        drained: AtomicU64::new(0),
+    });
+    let queue = fallbacks(&sock, 1, handler.clone(), &shutdown).unwrap();
+    let worker = std::thread::spawn({
+        let (handler, shutdown) = (handler.clone(), shutdown.clone());
+        move || reactor_worker(&sock, handler.as_ref(), &shutdown, &queue)
+    });
+    std::thread::sleep(std::time::Duration::from_millis(10));
+    let stopped = Instant::now();
+    shutdown.store(true, Ordering::SeqCst);
+    worker.join().unwrap();
+    assert!(
+        handler.drained.load(Ordering::SeqCst) >= DRAIN_ROUNDS,
+        "할 일이 남았는데 비우기를 멈췄습니다"
+    );
+    assert!(
+        stopped.elapsed() < DRAIN_LIMIT,
+        "할 일이 끝났는데 비우기 시한까지 기다렸습니다"
+    );
+}
+
 /// A server whose `workers` workers all read one loopback socket, and a client for it.
 fn server<H: Handler>(
     handler: Arc<H>,

@@ -8,7 +8,7 @@ use super::message::{
 };
 use super::{
     close_on_stream_error, fits_connection_buffer, H3Error, H3_REQUEST_CANCELLED,
-    MAX_H3_STREAM_BUFFER,
+    H3_REQUEST_REJECTED, MAX_H3_STREAM_BUFFER,
 };
 use crate::conn::{Connection, QuicError, Role};
 use crate::qpack;
@@ -170,13 +170,7 @@ impl H3Client {
 
     fn process_streams(&mut self) -> Result<(), QuicError> {
         self.maybe_send_setup()?;
-        for (id, _) in self.conn.take_resets() {
-            if id & 0x03 == 0x03 {
-                self.control.on_reset(id)?;
-            } else {
-                self.abandon_request(id);
-            }
-        }
+        let resets = self.conn.take_resets();
         let events = self.conn.take_readable();
         let mut completed: Vec<(u64, Vec<u8>)> = Vec::new();
         let mut buffered = self.buffered_bytes();
@@ -189,7 +183,7 @@ impl H3Client {
                 continue;
             }
             // A request excluded by GOAWAY ends unanswered, so data on its stream is dropped.
-            if self.control.peer.goaway.is_some_and(|first| id >= first) {
+            if self.left_out(id) {
                 continue;
             }
             // Its result is out, or it was cancelled: what the server sent before seeing
@@ -220,26 +214,39 @@ impl H3Client {
         for (id, buf) in completed {
             self.try_extract(id, &buf)?;
         }
-        if let Some(first_refused) = self.control.peer.goaway {
-            let refused: Vec<u64> = self
-                .in_flight
-                .iter()
-                .copied()
-                .filter(|id| *id >= first_refused)
-                .collect();
-            for id in refused {
-                self.abandon_request(id);
+        // After the control stream, so a GOAWAY that came with a reset counts for it.
+        for (id, error_code) in resets {
+            if id & 0x03 == 0x03 {
+                self.control.on_reset(id)?;
+            } else {
+                self.end_unanswered(id, error_code == H3_REQUEST_REJECTED || self.left_out(id));
             }
+        }
+        let left_out: Vec<u64> = (self.in_flight.iter().copied())
+            .filter(|&id| self.left_out(id))
+            .collect();
+        for id in left_out {
+            self.end_unanswered(id, true);
         }
         Ok(())
     }
 
+    /// Whether the server's GOAWAY leaves request `id` out.
+    fn left_out(&self, id: u64) -> bool {
+        self.control.peer.goaway.is_some_and(|first| id >= first)
+    }
+
     /// Each request yields one result; for one that already has a result, only its leftover stream
     /// state goes.
-    fn abandon_request(&mut self, id: u64) {
+    fn end_unanswered(&mut self, id: u64, unprocessed: bool) {
         self.resp.remove(&id);
         if self.in_flight.remove(&id) {
-            self.ready.push((id, H3Response::Unanswered));
+            let result = if unprocessed {
+                H3Response::Unprocessed
+            } else {
+                H3Response::Reset
+            };
+            self.ready.push((id, result));
         }
     }
 
@@ -249,11 +256,12 @@ impl H3Client {
     }
 
     /// Stops waiting for the response to request `id`. STOP_SENDING with H3_REQUEST_CANCELLED asks
-    /// the server to stop, and what still arrives on the stream is dropped.
+    /// the server to stop, a request not yet sent never goes, and what still arrives on the stream
+    /// is dropped.
     pub fn cancel(&mut self, id: u64) {
         if self.in_flight.remove(&id) {
             self.resp.remove(&id);
-            self.conn.stop_sending(id, H3_REQUEST_CANCELLED);
+            self.conn.abandon(id, H3_REQUEST_CANCELLED);
         }
     }
 

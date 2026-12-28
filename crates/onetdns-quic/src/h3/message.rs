@@ -162,8 +162,11 @@ pub enum H3Response {
     /// too when content-type is not exactly application/dns-message, the body exceeds the DNS
     /// message limit, or the response exceeds the stream buffer limit.
     NotDns(u16),
-    /// The stream was reset, or the server's GOAWAY said it will not process the request.
-    Unanswered,
+    /// The server did not process the request, so it may go again: it reset the stream with
+    /// H3_REQUEST_REJECTED, or its GOAWAY left the request out.
+    Unprocessed,
+    /// The stream was reset, and the server may have acted on the request.
+    Reset,
 }
 
 impl H3Response {
@@ -171,7 +174,7 @@ impl H3Response {
     pub(super) fn held_bytes(&self) -> usize {
         match self {
             H3Response::Dns { body, .. } => body.len(),
-            H3Response::NotDns(_) | H3Response::Unanswered => 0,
+            H3Response::NotDns(_) | H3Response::Unprocessed | H3Response::Reset => 0,
         }
     }
 }

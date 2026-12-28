@@ -277,10 +277,17 @@ pub trait Handler: Send + Sync + 'static {
         ReactorDisposition::Fallback
     }
 
-    /// Adds the descriptors of exchanges in progress to the poll set; `map` records which exchange
-    /// each descriptor belongs to.
+    /// Adds the descriptors of exchanges in progress, and of connections kept between them, to the
+    /// poll set; `map` records which exchange or connection each descriptor belongs to.
     #[cfg(unix)]
     fn reactor_collect(&self, _fds: &mut Vec<libc::pollfd>, _map: &mut Vec<usize>) {}
+
+    /// Whether a client still waits for its answer here or a resolution runs. The drain at shutdown
+    /// lasts until neither does, whatever connections the reactor keeps.
+    #[cfg(unix)]
+    fn reactor_busy(&self) -> bool {
+        false
+    }
 
     /// Collects completed responses from the poll results. `base` is where this handler's
     /// descriptors start in `fds`.

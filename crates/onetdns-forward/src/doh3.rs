@@ -193,7 +193,6 @@ fn roundtrip(
         flush_out(&c.sock, &mut c.h3)?;
 
         check_peer_revocation(c.h3.conn_mut(), &c.server_name, &mut c.revocation_checked)?;
-        let refused = c.h3.is_going_away();
         for (rid, response) in c.h3.take_responses() {
             if rid != sid {
                 continue;
@@ -209,11 +208,11 @@ fn roundtrip(
                         "DoH3 non-200 status: {status}"
                     ))))
                 }
-                H3Response::Unanswered if refused => {
+                H3Response::Unprocessed => {
                     let error = ForwardError::Io("DoH3 server left the request unprocessed".into());
                     return Err(Lost::unprocessed(error));
                 }
-                H3Response::Unanswered => {
+                H3Response::Reset => {
                     let error = ForwardError::Io("DoH3 server reset the request stream".into());
                     return Err(error.into());
                 }

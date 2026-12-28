@@ -227,11 +227,21 @@ impl TlsConn {
         }
     }
 
-    /// Stops waiting on `stream`. Over DoH the stream is reset, so the server stops on it; a DoT
-    /// query cannot be called back, and its answer is dropped when it comes.
+    /// Stops waiting on `stream`. A query not yet sealed never goes out. Over DoH a sent stream is
+    /// reset, so the server stops on it; a sent DoT query cannot be called back, and its answer is
+    /// dropped when it comes.
     pub(super) fn cancel(&mut self, stream: u64) {
-        if let (App::Doh(h2), Ok(stream)) = (&mut self.app, u32::try_from(stream)) {
-            h2.cancel(stream);
+        match &mut self.app {
+            App::Dot { queued, .. } => {
+                if let Ok(id) = u16::try_from(stream) {
+                    unqueue(queued, id);
+                }
+            }
+            App::Doh(h2) => {
+                if let Ok(stream) = u32::try_from(stream) {
+                    h2.cancel(stream);
+                }
+            }
         }
     }
 
@@ -489,13 +499,26 @@ fn free_id(from: u16, in_flight: impl Fn(u16) -> bool) -> Option<u16> {
         .find(|&id| !in_flight(id))
 }
 
+/// Drops the DoT query with DNS ID `id` from `queued`, the queries framed and not yet sealed.
+fn unqueue(queued: &mut Vec<u8>, id: u16) {
+    let mut at = 0;
+    while let Some(&[len_hi, len_lo, id_hi, id_lo]) = queued.get(at..at + 4) {
+        let end = at + 2 + usize::from(u16::from_be_bytes([len_hi, len_lo]));
+        if u16::from_be_bytes([id_hi, id_lo]) == id {
+            queued.drain(at..end);
+            return;
+        }
+        at = end;
+    }
+}
+
 fn closed() -> ForwardError {
     ForwardError::Io("The server closed the TLS connection".into())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::free_id;
+    use super::{free_id, unqueue};
 
     #[test]
     fn dot_ids_count_up_past_those_in_flight_and_wrap() {
@@ -507,5 +530,19 @@ mod tests {
     #[test]
     fn a_dot_connection_with_every_id_in_flight_takes_no_more_queries() {
         assert_eq!(free_id(7, |_| true), None);
+    }
+
+    #[test]
+    /// A DoT query given up while the connection is made is dropped whole, and the others stay.
+    fn a_query_given_up_before_it_is_sealed_never_goes() {
+        let framed = |id: u16, rest: &[u8]| {
+            let len = u16::try_from(2 + rest.len()).unwrap();
+            [&len.to_be_bytes()[..], &id.to_be_bytes()[..], rest].concat()
+        };
+        let mut queued = [framed(1, b"first"), framed(2, b"second"), framed(3, b"x")].concat();
+        unqueue(&mut queued, 2);
+        assert_eq!(queued, [framed(1, b"first"), framed(3, b"x")].concat());
+        unqueue(&mut queued, 9);
+        assert_eq!(queued, [framed(1, b"first"), framed(3, b"x")].concat());
     }
 }

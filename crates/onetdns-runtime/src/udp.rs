@@ -498,38 +498,21 @@ fn reactor_worker<H: Handler>(
     }
 
     let drain_until = Instant::now() + DRAIN_LIMIT;
-
-    let mut idle_passes = 0u32;
-    while Instant::now() < drain_until {
+    while handler.reactor_busy() && Instant::now() < drain_until {
         fds.clear();
         map.clear();
         handler.reactor_collect(&mut fds, &mut map);
         let now = Instant::now();
         let remaining = (drain_until - now).as_millis() as i32;
-        let polled = if fds.is_empty() {
-            std::thread::sleep(std::time::Duration::from_millis(1));
-            false
-        } else {
-            let timeout = handler
-                .reactor_deadline_ms(now)
-                .clamp(1, 50)
-                .min(remaining.max(1));
-            let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) };
-            rc > 0
-        };
-        let ready = polled.then_some((&fds[..], 0, &map[..]));
+        let timeout = handler
+            .reactor_deadline_ms(now)
+            .clamp(1, 50)
+            .min(remaining.max(1));
+        let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) };
+        let ready = (rc > 0).then_some((&fds[..], 0, &map[..]));
         reactor_advance(handler, ready, Instant::now(), &mut outq);
-        let produced = !outq.is_empty();
         for (dst, wire) in outq.drain(..) {
             send_or_record(sock, &wire, dst);
-        }
-        if fds.is_empty() && !produced {
-            idle_passes += 1;
-            if idle_passes >= 50 {
-                break;
-            }
-        } else {
-            idle_passes = 0;
         }
     }
 }

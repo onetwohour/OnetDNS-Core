@@ -199,6 +199,9 @@ enum Phase {
 pub struct H2Connection {
     /// Frames for the server, oldest first.
     out: Vec<u8>,
+    /// The streams from this ID on have their frames in `out` still. 0 until `output` first hands
+    /// `out` over, which until then starts with the connection preface.
+    unsent_from: u32,
     dec: Decoder,
     /// The last header block decoded, kept so decoding allocates nothing.
     fields: Fields,
@@ -241,6 +244,7 @@ impl H2Connection {
         write_frame(&mut out, frame_type::SETTINGS, 0, 0, &settings_payload);
         H2Connection {
             out,
+            unsent_from: 0,
             dec: Decoder::new(4096),
             fields: Fields::default(),
             next_id: 1,
@@ -389,23 +393,53 @@ impl H2Connection {
         self.awaiting_ping
     }
 
-    /// Stops waiting on `stream` and resets it, so the server stops sending on it. What the server
-    /// sent before the reset reaches it is dropped.
+    /// Stops waiting on `stream`. A request still in the output is taken out, so the server never
+    /// sees it. One sent is reset, so the server stops sending on it, and what the server sent
+    /// before the reset reaches it is dropped.
     pub fn cancel(&mut self, stream: u32) {
-        if let Ok(at) = self.open.binary_search_by_key(&stream, |open| open.id) {
-            self.open.remove(at);
+        let Ok(at) = self.open.binary_search_by_key(&stream, |open| open.id) else {
+            return;
+        };
+        self.open.remove(at);
+        if stream >= self.unsent_from {
+            self.unqueue(stream);
+        } else {
             self.reset(stream);
         }
     }
 
+    /// Takes the frames of `stream`, which `output` has not handed over, out of `out`, and gives
+    /// back the window its body took. Skipping its ID is allowed: a later stream opening closes the
+    /// idle ones below it.
+    fn unqueue(&mut self, stream: u32) {
+        let mut at = if self.unsent_from == 0 {
+            PREFACE.len()
+        } else {
+            0
+        };
+        while let Some(frame) = self.out.get(at..).and_then(FrameHeader::parse) {
+            let end = at + FRAME_HEADER_LEN + frame.length as usize;
+            if frame.stream_id != stream {
+                at = end;
+                continue;
+            }
+            if frame.frame_type == frame_type::DATA {
+                self.send_window += i64::from(frame.length);
+            }
+            self.out.drain(at..end);
+        }
+    }
+
     /// The frames to send, oldest first. The caller sends them and clears the buffer; a send that
-    /// fails leaves the connection unusable. The window owed for the server's DATA goes with any
-    /// frame, and at once while a response is awaited, which the server may need it to finish.
-    /// Otherwise it waits for the next request, the first thing the server would spend it on.
+    /// fails leaves the connection unusable. A request handed over can then only be reset. The
+    /// window owed for the server's DATA goes with any frame, and at once while a response is
+    /// awaited, which the server may need it to finish. Otherwise it waits for the next request,
+    /// the first thing the server would spend it on.
     pub fn output(&mut self) -> &mut Vec<u8> {
         if !self.open.is_empty() || !self.out.is_empty() {
             self.return_window();
         }
+        self.unsent_from = self.next_id;
         &mut self.out
     }
 

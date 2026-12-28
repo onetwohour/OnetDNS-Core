@@ -327,6 +327,7 @@ impl Connection {
                     if max > *allowed {
                         *allowed = max;
                         self.pending_stream_sends.streams_raised(uni, max);
+                        self.end_abandoned();
                     }
                 }
                 Frame::StreamDataBlocked { id, .. } => {

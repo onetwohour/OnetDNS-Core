@@ -234,7 +234,7 @@ fn go_away_names_the_first_request_not_seen() {
     );
     assert_eq!(
         client.take_responses(),
-        vec![(raced, H3Response::Unanswered)]
+        vec![(raced, H3Response::Unprocessed)]
     );
 
     server.send_response(kept, b"\x00\x00 kept", 0).unwrap();
