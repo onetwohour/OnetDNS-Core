@@ -895,10 +895,10 @@ fn axfr_large_zone_streams_multiple_envelopes() {
     );
     assert_eq!(cached_wires, first_cached, "lazy AXFR wire cache is reused");
 
-    // No path records a successful zone transfer, so falling back because a recorder exists would
-    // only rebuild the zone and record nothing.
+    // The pre-encoded transfer is recorded as the one it stands in for; a transfer the transport
+    // stopped partway is recorded as cut short.
     {
-        let (recorder, _stats) = onetdns_control::channel(
+        let (recorder, stats) = onetdns_control::channel(
             8,
             8,
             60,
@@ -918,6 +918,39 @@ fn axfr_large_zone_streams_multiple_envelopes() {
         assert_eq!(
             cached_wires, first_cached,
             "기록기가 응답 바이트를 바꿨습니다"
+        );
+        let whole = wait_for_event(&stats, "BiG.test.");
+        assert_eq!(whole.action, "resolved");
+        assert_eq!(
+            whole.flags & onetdns_control::flag::TRUNCATED,
+            0,
+            "끝까지 보낸 영역 전송을 잘렸다고 기록했습니다"
+        );
+
+        let mut frames = 0;
+        assert_eq!(
+            srv.handle_preencoded_stream(&axfr, &tcp, &mut cached_writer, &mut |_| {
+                frames += 1;
+                frames == 1
+            }),
+            Some(false)
+        );
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while stats.recent(8).len() < 2 {
+            assert!(
+                Instant::now() < deadline,
+                "끊긴 영역 전송의 질의 기록이 없습니다"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let cut = stats
+            .recent(8)
+            .iter()
+            .filter(|event| event.flags & onetdns_control::flag::TRUNCATED != 0)
+            .count();
+        assert_eq!(
+            cut, 1,
+            "중간에 끊긴 영역 전송을 끝까지 보낸 것처럼 기록했습니다"
         );
     }
 

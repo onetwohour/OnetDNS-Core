@@ -45,7 +45,7 @@ pub mod flag {
     pub const CACHE_HIT: u16 = 1 << 1;
     /// The response carried AD.
     pub const SECURE: u16 = 1 << 2;
-    /// The response had TC set.
+    /// The response had TC set, or the transport sent only part of it.
     pub const TRUNCATED: u16 = 1 << 3;
     /// The client proved who it is with a certificate or a token.
     pub const AUTHENTICATED: u16 = 1 << 4;
@@ -351,6 +351,11 @@ impl Delivery {
         if self.rcode == 0 {
             self.rcode = header[3] & 0x0F;
         }
+    }
+
+    /// Nothing more goes out. With part of the response sent, the client has it truncated.
+    pub(crate) fn cut(&mut self) {
+        self.truncated |= self.bytes > 0;
     }
 }
 

@@ -135,6 +135,16 @@ fn spawn_parity_authority() -> std::net::SocketAddr {
                         ApRData::A(Ipv4Addr::new(192, 0, 2, 1)),
                     ));
                 }
+                // One RRset whose records differ in TTL, which RFC 2181 forbids sending on.
+                "mixedttl" => {
+                    for (ttl, last) in [(300, 7), (60, 8)] {
+                        resp.answers.push(ApRecord::new(
+                            q.name.clone(),
+                            ttl,
+                            ApRData::A(Ipv4Addr::new(192, 0, 2, last)),
+                        ));
+                    }
+                }
                 _ => resp.answers.push(ApRecord::new(
                     q.name.clone(),
                     60,

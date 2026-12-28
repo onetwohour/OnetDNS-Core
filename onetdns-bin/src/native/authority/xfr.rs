@@ -38,8 +38,7 @@ impl NativeServer {
             return None;
         }
         let features = self.features.load();
-        // dnstap needs one entry per envelope, which pre-built bytes cannot provide. Stats record
-        // no successful transfer on either path, so they give no reason to fall back here.
+        // dnstap needs one entry per envelope, which pre-built bytes cannot provide.
         if features.dnstap.is_some() {
             return None;
         }
@@ -74,7 +73,7 @@ impl NativeServer {
         let templates = zone.axfr_wire_templates().ok()?;
         let question_wire = question.name.as_uncompressed_wire();
         let recursion_available = features.recursion_available(request.header.opcode);
-        let now = unix_now();
+        let filter = self.filter.load();
         let mut previous_mac = None;
         for (index, template) in templates.iter().enumerate() {
             out.clear();
@@ -99,15 +98,23 @@ impl NativeServer {
                     let additionals = u16::from_be_bytes([out.buf[10], out.buf[11]]) + 1;
                     out.buf[10..12].copy_from_slice(&additionals.to_be_bytes());
                 }
+                self.rec(
+                    &filter.client(client),
+                    Action::Resolved,
+                    Some(&question.name),
+                    Some(question.qtype),
+                );
             }
+            // Each message is signed when it goes out: a long transfer would carry a start time
+            // its last messages arrive too late for.
             if let Some((key, request_tsig)) = &tsig_ctx {
                 let mac = if index == 0 {
-                    onetdns_dnssec::tsig::sign_response_wire(out, key, now, request_tsig)
+                    onetdns_dnssec::tsig::sign_response_wire(out, key, unix_now(), request_tsig)
                 } else {
                     onetdns_dnssec::tsig::sign_response_wire_subsequent(
                         out,
                         key,
-                        now,
+                        unix_now(),
                         previous_mac.as_deref().unwrap_or(&[]),
                         request_tsig,
                     )

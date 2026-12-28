@@ -119,7 +119,10 @@ fn serve_conn(
 /// It is also sent when an idle deadline passes and when the listener stops, so it writes to a
 /// socket without the deadline and stop signals, and does not wait, so shutdown is never delayed.
 /// With a full send buffer, the connection closes without it.
-fn send_close_notify_without_waiting(conn: &mut TlsConnection, socket: &mut PrefixedTcp) {
+pub(super) fn send_close_notify_without_waiting(
+    conn: &mut TlsConnection,
+    socket: &mut PrefixedTcp,
+) {
     if socket.set_nonblocking(true).is_ok() {
         let _ = conn.send_close_notify(socket);
     }

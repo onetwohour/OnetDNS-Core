@@ -777,7 +777,7 @@ where
             .map_or(AppResponse::Status(STATUS_BAD_GATEWAY), |web| {
                 relayed(&web.refuse(refusal))
             });
-        self.queue_response(stream, sid, response, request_open)
+        self.queue_response(stream, sid, response, request_open, false)
     }
 
     /// Answers the complete request on `sid`. Breaks when the handler chose not to answer: the
@@ -799,19 +799,25 @@ where
             return Ok(ControlFlow::Break(()));
         };
         self.progressed = true;
-        self.queue_response(stream, sid, response, false)?;
+        self.queue_response(stream, sid, response, false, true)?;
         Ok(ControlFlow::Continue(()))
     }
 
     /// Sends the response headers and as much body as the windows allow; the rest stays pending.
-    /// `request_open`: the request has not ended, and the response stops it once sent.
+    /// `request_open`: the request has not ended, and the response stops it once sent. `handled`:
+    /// the handler acted on the request.
     fn queue_response<S: Write>(
         &mut self,
         stream: &mut S,
         sid: u32,
         response: AppResponse,
         request_open: bool,
+        handled: bool,
     ) -> Result<(), H2Error> {
+        let reply = Reply {
+            request_open,
+            handled,
+        };
         match response {
             AppResponse::Status(status) => {
                 self.block.clear();
@@ -846,22 +852,15 @@ where
                     "200",
                     fields.into_iter(),
                     answer.body,
-                    request_open,
+                    reply,
                 );
             }
-            AppResponse::Http(reply) => {
-                let fields = reply
+            AppResponse::Http(http) => {
+                let fields = http
                     .fields
                     .iter()
                     .map(|(name, value)| (name.as_ref(), value.as_str()));
-                return self.queue_reply(
-                    stream,
-                    sid,
-                    &reply.status,
-                    fields,
-                    reply.body,
-                    request_open,
-                );
+                return self.queue_reply(stream, sid, &http.status, fields, http.body, reply);
             }
             AppResponse::Reset => {
                 send_rst_stream(stream, sid, error_code::CANCEL)?;
@@ -880,7 +879,7 @@ where
         status: &str,
         fields: impl Iterator<Item = (&'f str, &'f str)>,
         body: Vec<u8>,
-        request_open: bool,
+        reply: Reply,
     ) -> Result<(), H2Error> {
         let buffered_responses = self.pending.values().fold(0usize, |size, response| {
             size.saturating_add(response.body.len().saturating_sub(response.offset))
@@ -890,7 +889,14 @@ where
         {
             self.pending.remove(&sid);
             self.send_stream_windows.remove(&sid);
-            return send_rst_stream(stream, sid, error_code::REFUSED_STREAM);
+            // REFUSED_STREAM tells the client nothing was done, so it may send the request again
+            // (RFC 9113).
+            let code = if reply.handled {
+                error_code::CANCEL
+            } else {
+                error_code::REFUSED_STREAM
+            };
+            return send_rst_stream(stream, sid, code);
         }
         self.block.clear();
         hpack::encode_field(&mut self.block, ":status", status);
@@ -910,17 +916,24 @@ where
             let pending = PendingBody {
                 body,
                 offset: 0,
-                request_open,
+                request_open: reply.request_open,
             };
             self.pending.insert(sid, pending);
             return Ok(());
         }
         self.send_stream_windows.remove(&sid);
-        if request_open {
+        if reply.request_open {
             send_rst_stream(stream, sid, error_code::NO_ERROR)?;
         }
         Ok(())
     }
+}
+
+/// How a response leaves; see `Connection::queue_response`.
+#[derive(Clone, Copy)]
+struct Reply {
+    request_open: bool,
+    handled: bool,
 }
 
 /// Exceeding `MAX_WINDOW` is FLOW_CONTROL_ERROR; letting it through would wrap the window and

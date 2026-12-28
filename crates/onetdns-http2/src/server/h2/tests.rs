@@ -808,7 +808,8 @@ fn answers_waiting_for_window_hold_their_stream_slots() {
 }
 
 #[test]
-/// Answers waiting for window are bounded in bytes as well, and sending them returns the bytes.
+/// Answers waiting for window are bounded in bytes as well, and sending them returns the bytes. The
+/// query over the bound was answered, so its stream is cancelled, not refused.
 fn answers_waiting_for_window_are_bounded_in_bytes() {
     let (addr, server) = spawn_server(|_, _| answer(vec![0x5a; MAX_H2_RESPONSE]));
     let mut client = h2_connect_with(addr, &initial_window(0));
@@ -821,8 +822,8 @@ fn answers_waiting_for_window_are_bounded_in_bytes() {
     }
     assert_eq!(
         resets(&barrier(&mut client)),
-        vec![(over, error_code::REFUSED_STREAM)],
-        "창을 기다리는 답의 바이트 상한을 넘은 스트림을 거절하지 않았습니다"
+        vec![(over, error_code::CANCEL)],
+        "창을 기다리는 답의 바이트 상한을 넘은 스트림을 끊지 않았습니다"
     );
 
     let opened = initial_window(INITIAL_WINDOW as u32);
@@ -979,6 +980,7 @@ fn doh_body_rejections_are_client_errors_not_server_errors() {
             1,
             AppResponse::Status(STATUS_BAD_REQUEST),
             false,
+            true,
         )
         .unwrap();
     let mut wire = std::io::Cursor::new(output);
@@ -1003,7 +1005,7 @@ fn a_bodiless_response_stops_a_request_still_arriving() {
         ] {
             let mut output = Vec::new();
             idle_connection()
-                .queue_response(&mut output, 1, response, request_open)
+                .queue_response(&mut output, 1, response, request_open, true)
                 .unwrap();
             let mut wire = std::io::Cursor::new(output);
             let mut frames = Vec::new();
@@ -1092,6 +1094,7 @@ fn doh_responses_declare_their_freshness() {
                 max_age,
             }),
             false,
+            true,
         )
         .unwrap();
         let mut wire = std::io::Cursor::new(output);
@@ -1132,36 +1135,39 @@ fn pending_responses_consume_concurrent_stream_budget() {
 }
 
 #[test]
+/// REFUSED_STREAM tells the client nothing was done, so a request the handler acted on gets
+/// another code: the client would send it again.
 fn pending_response_bytes_are_connection_bounded() {
-    let mut conn = idle_connection();
-    conn.pending.insert(
-        1,
-        PendingBody {
-            body: vec![0; MAX_H2_BUFFERED_RESPONSES],
-            offset: 0,
-            request_open: false,
-        },
-    );
-    conn.send_stream_windows.insert(3, INITIAL_WINDOW);
-    let mut output = Vec::new();
-    conn.queue_response(
-        &mut output,
-        3,
-        AppResponse::Dns(DohAnswer {
+    for (handled, code) in [
+        (true, error_code::CANCEL),
+        (false, error_code::REFUSED_STREAM),
+    ] {
+        let mut conn = idle_connection();
+        conn.pending.insert(
+            1,
+            PendingBody {
+                body: vec![0; MAX_H2_BUFFERED_RESPONSES],
+                offset: 0,
+                request_open: false,
+            },
+        );
+        conn.send_stream_windows.insert(3, INITIAL_WINDOW);
+        let mut output = Vec::new();
+        let answer = AppResponse::Dns(DohAnswer {
             body: vec![1],
             max_age: 0,
-        }),
-        false,
-    )
-    .unwrap();
-    assert!(!conn.pending.contains_key(&3));
-    assert!(!conn.send_stream_windows.contains_key(&3));
+        });
+        conn.queue_response(&mut output, 3, answer, false, handled)
+            .unwrap();
+        assert!(!conn.pending.contains_key(&3));
+        assert!(!conn.send_stream_windows.contains_key(&3));
 
-    let mut wire = std::io::Cursor::new(output);
-    let (header, payload) = read_frame(&mut wire).unwrap();
-    assert_eq!(header.frame_type, frame_type::RST_STREAM);
-    assert_eq!(header.stream_id, 3);
-    assert_eq!(payload, error_code::REFUSED_STREAM.to_be_bytes());
+        let mut wire = std::io::Cursor::new(output);
+        let (header, payload) = read_frame(&mut wire).unwrap();
+        assert_eq!(header.frame_type, frame_type::RST_STREAM);
+        assert_eq!(header.stream_id, 3);
+        assert_eq!(payload, code.to_be_bytes(), "handled={handled}");
+    }
 }
 
 #[test]

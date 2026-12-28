@@ -6,7 +6,7 @@ use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use onetdns_http2::frame::{frame_type, write_frame};
+use onetdns_http2::frame::{error_code, flags, frame_type, write_frame, FrameHeader};
 use onetdns_http2::{serve_doh, DohAnswer};
 use onetdns_proto::Message;
 use onetdns_tls::{
@@ -145,6 +145,75 @@ pub(crate) fn doh_upstream(
             refuse_all(&mut stream);
         }
     })
+}
+
+/// A DoH upstream whose first connection refuses every request with REFUSED_STREAM and stays up,
+/// as a server at its stream limit does; later connections answer with an A record of `address`.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) fn stream_refusing_doh_upstream(address: Ipv4Addr) -> TlsUpstream {
+    let opened = AtomicUsize::new(0);
+    tls_upstream(b"h2", move |conn, stream| {
+        let mut stream = TlsStream::new(conn, stream);
+        if opened.fetch_add(1, Ordering::Relaxed) == 0 {
+            return refuse_streams(&mut stream);
+        }
+        let _ = serve_doh(&mut stream, "/dns-query", |query, _| {
+            let query = Message::parse(query).map_err(|_| "400")?;
+            Ok(Some(DohAnswer {
+                body: answer_for(&query, address).try_encode().unwrap(),
+                max_age: 0,
+            }))
+        });
+    })
+}
+
+/// Speaks enough HTTP/2 to refuse each request stream, and answers pings so the link stays up.
+#[cfg_attr(not(unix), allow(dead_code))]
+fn refuse_streams(stream: &mut (impl Read + Write)) {
+    let mut preface = [0; 24];
+    if stream.read_exact(&mut preface).is_err() {
+        return;
+    }
+    let mut reply = Vec::new();
+    write_frame(&mut reply, frame_type::SETTINGS, 0, 0, &[]);
+    let mut header = [0; 9];
+    loop {
+        if stream
+            .write_all(&reply)
+            .and_then(|()| stream.flush())
+            .is_err()
+            || stream.read_exact(&mut header).is_err()
+        {
+            return;
+        }
+        reply.clear();
+        let Some(frame) = FrameHeader::parse(&header) else {
+            return;
+        };
+        let mut payload = vec![0; frame.length as usize];
+        if stream.read_exact(&mut payload).is_err() {
+            return;
+        }
+        match frame.frame_type {
+            frame_type::SETTINGS if frame.flags & flags::ACK == 0 => {
+                write_frame(&mut reply, frame_type::SETTINGS, flags::ACK, 0, &[]);
+            }
+            frame_type::PING if frame.flags & flags::ACK == 0 => {
+                write_frame(&mut reply, frame_type::PING, flags::ACK, 0, &payload);
+            }
+            frame_type::HEADERS => {
+                let code = error_code::REFUSED_STREAM.to_be_bytes();
+                write_frame(
+                    &mut reply,
+                    frame_type::RST_STREAM,
+                    0,
+                    frame.stream_id,
+                    &code,
+                );
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Sends a GOAWAY naming stream 0 as the last one processed, then reads until the client closes,

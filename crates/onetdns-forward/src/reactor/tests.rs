@@ -8,7 +8,9 @@ use onetdns_tls::TrustStore;
 use crate::forwarder::Strategy;
 use crate::source::{clear_response_source, take_response_source, ResponseSource};
 use crate::testing::quic::{quic_upstream, slow_upstream, Act};
-use crate::testing::tls::{doh_upstream, dot_upstream, DohReply, Script, TlsUpstream};
+use crate::testing::tls::{
+    doh_upstream, dot_upstream, stream_refusing_doh_upstream, DohReply, Script, TlsUpstream,
+};
 use crate::testing::{answer_for, mock_udp, query, spawn_udp_tcp_upstream};
 use crate::upstream::Upstream;
 use crate::Socks5Proxy;
@@ -919,6 +921,27 @@ fn a_doh_link_silent_for_a_whole_try_gives_way_to_a_new_one() {
         .map(answer)
         .collect();
     assert_eq!(answered, [(1, Some(address), 0), (4, Some(address), 0)]);
+    assert_eq!(upstream.accepts.load(Ordering::Relaxed), 2);
+}
+
+#[test]
+/// REFUSED_STREAM leaves its connection up, and the connection would refuse the query again, so it
+/// is asked again on a new one.
+fn a_query_refused_on_its_stream_is_asked_again_on_a_new_link() {
+    let address = Ipv4Addr::new(10, 0, 3, 9);
+    let upstream = stream_refusing_doh_upstream(address);
+    let forwarder = encrypted_forwarder(
+        doh_at(upstream.addr),
+        &upstream.trust,
+        Duration::from_secs(5),
+    );
+    let mut reactor = ForwardReactor::default();
+    reactor.submit(&forwarder, &query("refused.test"), 1, Instant::now());
+    let done = run(&mut reactor, 1, Duration::from_secs(5));
+    assert_eq!(
+        done.iter().map(answer).collect::<Vec<_>>(),
+        [(1, Some(address), 0)]
+    );
     assert_eq!(upstream.accepts.load(Ordering::Relaxed), 2);
 }
 

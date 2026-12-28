@@ -140,10 +140,7 @@ impl RaftHandle {
             {
                 let node = shared.node.lock_recover();
                 if node.last_applied() >= index {
-                    if node.entry_term(index) == term {
-                        return Ok(index);
-                    }
-                    return Err(ProposalError::Discarded);
+                    return outcome(index, term, node.entry_term(index));
                 }
                 if let Some(error) = node.fatal_error() {
                     return undetermined(error);
@@ -187,9 +184,32 @@ impl RaftHandle {
     }
 }
 
+/// What became of the entry proposed at `index` in `term`, once the entry applied at that index
+/// has `applied_term`: 0 when a snapshot replaced it, and then which entry applied is unknown.
+fn outcome(index: u64, term: u64, applied_term: u64) -> Result<u64, ProposalError> {
+    match applied_term {
+        0 => Err(ProposalError::Undetermined(
+            "A snapshot replaced the Raft log before the proposal was seen applied".into(),
+        )),
+        applied if applied == term => Ok(index),
+        _ => Err(ProposalError::Discarded),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    /// A snapshot past the entry keeps no term for it, so which entry applied is unknown.
+    fn an_entry_a_snapshot_replaced_is_undetermined() {
+        assert_eq!(outcome(5, 2, 2), Ok(5));
+        assert_eq!(outcome(5, 2, 3), Err(ProposalError::Discarded));
+        assert!(matches!(
+            outcome(5, 2, 0),
+            Err(ProposalError::Undetermined(_))
+        ));
+    }
 
     #[test]
     fn last_pending_proposal_wakes_apply_progress() {

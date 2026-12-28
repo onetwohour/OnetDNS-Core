@@ -13,9 +13,9 @@ use crate::native::response::{
     block_resp, ede_text, error_resp, finalize, postprocess, with_ede, CloakedBlock,
 };
 use crate::native::{
-    failure_diagnosis, forward_failure, forwarded_answer, recurse_failure,
-    strip_dnssec_unless_requested, LaneResolver, LaneRuntime, NativeFeatures, NativeServer,
-    ResolveFailure, ResolveOutcome, Resolver,
+    failure_diagnosis, forward_failure, forwarded_answer, recurse_failure, recursed_answer,
+    LaneResolver, LaneRuntime, NativeFeatures, NativeServer, ResolveFailure, ResolveOutcome,
+    Resolver,
 };
 
 #[cfg(unix)]
@@ -386,11 +386,10 @@ impl LaneState {
         let client = self.clients.remove(&token)?;
         onetdns_forward::clear_response_source();
         let settled = match completion {
-            LaneCompletion::Recurse(Recursed::Answer(_, mut answer)) => {
-                // The lane skips the recursive backend, which strips DNSSEC records nobody asked
-                // for. DO is part of the cache key, so the two shapes never mix.
-                strip_dnssec_unless_requested(&client.request, &mut answer);
-                Settled::Answer(answer)
+            LaneCompletion::Recurse(Recursed::Answer(_, answer)) => {
+                // The lane skips the recursive backend, so it shapes the answer as the backend
+                // does. DO is part of the cache key, so the two shapes never mix.
+                Settled::Answer(recursed_answer(&client.request, answer))
             }
             LaneCompletion::Forward(Forwarded::Answer(_, answer, upstream)) => {
                 if let Engine::Forward { forwarder, .. } = &self.engine {
@@ -552,12 +551,7 @@ impl NativeServer {
             resp.header.checking_disabled = req.header.checking_disabled;
             resp.questions = req.questions.clone();
             let ctx = RequestCtx::new(cl.src, onetdns_runtime::Transport::Do53Udp);
-            reactor_response_edns(f, &mut resp, req);
-            if let Err(error) = postprocess(f, &mut resp, req, &ctx) {
-                onetdns_core::error!(event = "dns.response_postprocess_failed", %error,
-                    "EDNS post-processing of the response failed; replacing it with SERVFAIL");
-                resp = error_resp(req, ResponseCode::ServFail);
-            }
+            finish_response(f, &mut resp, req, &ctx);
             runtime.cache.store(cl.epoch, req, &mut resp);
 
             let client = filter.client(cl.client);
@@ -576,6 +570,7 @@ impl NativeServer {
                         br,
                         self.block_ttl.load(Ordering::Acquire),
                     );
+                    finish_response(f, &mut resp, req, &ctx);
                     self.rec_rc(
                         &client,
                         Action::Blocked,
@@ -640,6 +635,18 @@ fn reactor_fallback_unavailable() {
     let count = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
     if count.is_power_of_two() {
         onetdns_core::warn!(event = "reactor.fallback_unavailable", count = count, "Reactor fallback path is closed; resolved a query directly on the receive loop, delaying other queries meanwhile");
+    }
+}
+
+/// What every response the lane sends goes through, as on the synchronous path: this server's OPT,
+/// then RA and the rest `postprocess` adds.
+#[cfg(unix)]
+fn finish_response(f: &NativeFeatures, resp: &mut Message, req: &Message, ctx: &RequestCtx) {
+    reactor_response_edns(f, resp, req);
+    if let Err(error) = postprocess(f, resp, req, ctx) {
+        onetdns_core::error!(event = "dns.response_postprocess_failed", %error,
+            "EDNS post-processing of the response failed; replacing it with SERVFAIL");
+        *resp = error_resp(req, ResponseCode::ServFail);
     }
 }
 

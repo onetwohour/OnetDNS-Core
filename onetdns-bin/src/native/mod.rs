@@ -33,7 +33,7 @@ mod response;
 mod views;
 
 pub(crate) use authority::{NotifyKick, NotifySources, UpdateRule, ZoneJournal};
-pub(crate) use query::RelayAdmission;
+pub(crate) use query::{core_transport, RelayAdmission};
 use response::{answer_ips, records_resp};
 pub(crate) use response::{block_rcode, error_resp, local_only_negative_response, rcode_str};
 pub use views::{NativeView, Views};
@@ -779,8 +779,7 @@ impl Resolver for NativeBackend {
                 };
                 message.header.id = request.header.id;
                 message.questions = request.questions.clone();
-                strip_dnssec_unless_requested(request, &mut message);
-                normalize_response_ttls(&mut message);
+                let mut message = recursed_answer(request, message);
                 let Some(rule) = ns_rpz.as_ref().and_then(|filter| {
                     ns_rpz_verdict(&filter.load(), &q.name, &ns, &message.answers)
                 }) else {
@@ -816,6 +815,14 @@ fn forward(forwarder: &Forwarder, request: &Message) -> ResolveOutcome {
 pub(crate) fn forwarded_answer(mut response: Message) -> Message {
     response.header.authentic_data = false;
     response.header.authoritative = false;
+    normalize_response_ttls(&mut response);
+    response
+}
+
+/// A recursive answer as the chain passes it on, from the blocking path and the reactor lane alike:
+/// without the DNSSEC records the client did not ask for, its TTLs normalized.
+pub(crate) fn recursed_answer(request: &Message, mut response: Message) -> Message {
+    strip_dnssec_unless_requested(request, &mut response);
     normalize_response_ttls(&mut response);
     response
 }

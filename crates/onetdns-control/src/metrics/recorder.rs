@@ -75,6 +75,11 @@ impl<'a> PendingResponse<'a> {
     pub fn sent(&mut self, wire: &[u8]) {
         self.sent.add(wire);
     }
+
+    /// The transport could not send the rest, so a client that got part of it got it cut short.
+    pub fn cut(&mut self) {
+        self.sent.cut();
+    }
 }
 
 impl Drop for PendingResponse<'_> {

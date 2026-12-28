@@ -448,6 +448,7 @@ impl RaftNode {
         }
     }
 
+    /// 0 for an index the log no longer holds, meaning unknown.
     pub fn entry_term(&self, index: u64) -> u64 {
         self.term_at(index)
     }

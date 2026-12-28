@@ -157,8 +157,14 @@ impl Work for Queries {
         };
         let mut charge = job.charge;
         let held = queue_entry_bytes::<QueryDone>() + wire.as_ref().map_or(0, Vec::capacity);
-        if !charge.set(held) {
-            wire = None;
+        if !charge.set(held) && wire.take().is_some() {
+            // Counted apart from queries the server chose not to answer.
+            super::observe::record_error(
+                crate::native::core_transport(job.transport).name(),
+                "answer_memory_budget",
+                Some(job.peer),
+                "The answer did not fit the connection's share of the memory budget",
+            );
         }
         let was_empty = {
             let mut done = self.done.lock().unwrap_or_else(|e| e.into_inner());
@@ -477,8 +483,11 @@ mod tests {
     }
 
     #[test]
-    /// The listener then resets the answer's stream, as for any query left unanswered.
+    /// The listener then resets the answer's stream, as for any query left unanswered, but the
+    /// drop is counted apart from those.
     fn an_answer_past_its_share_of_a_full_budget_is_dropped() {
+        let counted = || super::super::observe::count("doq", "answer_memory_budget");
+        let before = counted();
         let opening = 4096;
         let resolve = resolver(false, |j: &QueryJob| {
             Some(ResolvedAnswer {
@@ -506,6 +515,10 @@ mod tests {
             );
         }
         assert_eq!(budget.used(), opening, "답의 몫이 돌아오지 않았다");
+        assert!(
+            counted() > before,
+            "몫을 넘어 버린 답을 전송 오류로 세지 않았다"
+        );
         pool.shutdown_by(Instant::now() + std::time::Duration::from_secs(5));
     }
 

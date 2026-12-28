@@ -1095,7 +1095,7 @@ impl<'a> From<&'a str> for RuleMatch<'a> {
     }
 }
 
-fn core_transport(t: RtTransport) -> Transport {
+pub(crate) fn core_transport(t: RtTransport) -> Transport {
     match t {
         RtTransport::Do53Udp => Transport::Do53Udp,
         RtTransport::Do53Tcp => Transport::Do53Tcp,

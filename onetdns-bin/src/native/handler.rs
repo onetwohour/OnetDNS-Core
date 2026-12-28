@@ -115,7 +115,16 @@ impl Handler for NativeServer {
         out: &mut onetdns_proto::Writer,
         emit: &mut dyn FnMut(&[u8]) -> bool,
     ) -> Option<bool> {
-        self.handle_cached_axfr_wire(request, ctx, out, emit)
+        // Recorded as `handle_stream` records the transfer it would otherwise send.
+        let mut pending = PendingResponse::open(self.events());
+        self.handle_cached_axfr_wire(request, ctx, out, &mut |wire| {
+            if !emit(wire) {
+                pending.cut();
+                return false;
+            }
+            pending.sent(wire);
+            true
+        })
     }
 
     #[cfg(unix)]
@@ -451,6 +460,7 @@ impl Handler for NativeServer {
         let tap = Tap::open(&features, ctx);
         self.emit_responses(&features, request, ctx, &mut |message| {
             let Some(sent) = out.send(&message) else {
+                pending.cut();
                 return false;
             };
             pending.sent(sent);

@@ -456,6 +456,7 @@ fn reactor_lane_answers_match_the_sync_path() {
         "extra.",
         "forgedad.",
         "dead.",
+        "mixedttl.",
     ];
     for (parity, name) in [Parity::Recurse, Parity::Forward]
         .into_iter()
@@ -496,6 +497,8 @@ fn reactor_lane_answers_match_the_sync_path() {
             record_keys(&sync.answers),
             "{name}: 답변 구획 불일치"
         );
+        let ttls = |m: &Message| m.answers.iter().map(|r| r.ttl).collect::<Vec<_>>();
+        assert_eq!(ttls(&lane), ttls(&sync), "{name}: 답변 TTL 불일치");
         assert_eq!(
             record_keys(&lane.authorities),
             record_keys(&sync.authorities),
@@ -1332,14 +1335,17 @@ fn reactor_lane_applies_cname_uncloaking_to_resolved_answers() {
         60,
     )
     .with_reactor_lane(recursor, cache);
+    update_features(&server, |features| features.recursion_offered = true);
 
-    let packet = Message::query(
+    let mut query = Message::query(
         0x11,
         ApName::from_str("cdn.publisher.example").unwrap(),
         ApRt::A,
-    )
-    .try_encode()
-    .unwrap();
+    );
+    query
+        .additionals
+        .push(onetdns_proto::Edns::default().try_to_record().unwrap());
+    let packet = query.try_encode().unwrap();
     let mut w = onetdns_proto::Writer::with_limit(1232);
     assert_eq!(
         server.reactor_submit(&packet, &ctx(), &mut w, std::time::Instant::now()),
@@ -1369,6 +1375,10 @@ fn reactor_lane_applies_cname_uncloaking_to_resolved_answers() {
         resp.header.rcode,
         ResponseCode::NXDomain.0,
         "클로킹 CNAME 대상이 차단이면 답이 아니라 차단 응답이 나가야 한다"
+    );
+    assert!(
+        resp.opt().is_some() && resp.header.recursion_available,
+        "차단 응답이 다른 응답처럼 OPT와 RA를 갖추지 않았습니다"
     );
 }
 

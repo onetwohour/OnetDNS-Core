@@ -200,40 +200,23 @@ pub(crate) fn explain_query(
         .unwrap_or_else(|| "null".to_string());
     let safe_search = filter_client.safe_search();
 
-    let decision = if pol != "continue" {
-        pol.clone()
-    } else {
-        flt.to_string()
-    };
-    // A policy action skips the filter, so a dropped query only comes from one the policy passed
-    // on.
-    let dropped = pol == "continue" && matches!(exp.verdict, FilterVerdict::Drop);
-    let rcode = match (&exp.verdict, decision.as_str()) {
-        (_, "refuse") => "REFUSED".to_string(),
-        _ if dropped => "DROPPED".to_string(),
-        (verdict, "block") => {
-            // A policy block answers with the configured `block_response`, as the query path does.
-            let response = match verdict {
-                FilterVerdict::Block(response) if pol == "continue" => *response,
-                _ => eng.default_block(),
-            };
-            native::rcode_str(native::block_rcode(
-                &response,
-                onetdns_proto::RecordType(qtype),
-            ))
-            .into_owned()
+    let decided = if cfg.block_aaaa && qtype == onetdns_proto::RecordType::AAAA.0 {
+        // The query path answers these with no records before the policy and the filter run.
+        Decided {
+            decision: "block".to_string(),
+            rcode: "NOERROR".to_string(),
+            dropped: false,
+            stages: vec!["{\"stage\":\"block_aaaa\"}".to_string()],
         }
-        _ => "NOERROR".to_string(),
+    } else {
+        Decided::by(&pol, &exp, eng.default_block(), qtype)
     };
-
-    let mut stages: Vec<String> = Vec::new();
-    if pol != "continue" {
-        stages.push(format!("{{\"stage\":\"policy\",\"action\":{}}}", esc(&pol)));
-    }
-    stages.push(format!(
-        "{{\"stage\":{},\"rule\":{matched_json}}}",
-        esc(&format!("filter:{stage}"))
-    ));
+    let Decided {
+        decision,
+        rcode,
+        dropped,
+        stages,
+    } = decided;
 
     let backend = backend_label(cfg.backend);
     let authority = cfg
@@ -336,6 +319,70 @@ pub(crate) fn explain_query(
         matched_arr = stages.join(","),
         dnssec = cfg.dnssec_validation_active(),
     )
+}
+
+/// What the query path does with a question, and the steps that decided it.
+struct Decided {
+    decision: String,
+    rcode: String,
+    dropped: bool,
+    stages: Vec<String>,
+}
+
+impl Decided {
+    /// The policy decides first; the filter decides what the policy passes on.
+    fn by(
+        pol: &str,
+        exp: &onetdns_core::FilterExplanation,
+        default_block: onetdns_core::BlockResponse,
+        qtype: u16,
+    ) -> Self {
+        use onetdns_core::FilterVerdict;
+        let esc = onetdns_core::json::escape;
+        let decision = match (pol, &exp.verdict) {
+            ("continue", FilterVerdict::Allow) => "allow",
+            ("continue", FilterVerdict::Block(_) | FilterVerdict::Drop) => "block",
+            ("continue", FilterVerdict::Rewrite(_)) => "rewrite",
+            (pol, _) => pol,
+        }
+        .to_string();
+        // A policy action skips the filter, so a dropped query only comes from one the policy
+        // passed on.
+        let dropped = pol == "continue" && matches!(exp.verdict, FilterVerdict::Drop);
+        let rcode = match (&exp.verdict, decision.as_str()) {
+            (_, "refuse") => "REFUSED".to_string(),
+            _ if dropped => "DROPPED".to_string(),
+            (verdict, "block") => {
+                // A policy block answers with the configured `block_response`, as the query path
+                // does.
+                let response = match verdict {
+                    FilterVerdict::Block(response) if pol == "continue" => *response,
+                    _ => default_block,
+                };
+                native::rcode_str(native::block_rcode(
+                    &response,
+                    onetdns_proto::RecordType(qtype),
+                ))
+                .into_owned()
+            }
+            _ => "NOERROR".to_string(),
+        };
+        let mut stages = Vec::new();
+        if pol != "continue" {
+            stages.push(format!("{{\"stage\":\"policy\",\"action\":{}}}", esc(pol)));
+        }
+        let rule = exp.matched.as_deref().map_or("null".to_string(), esc);
+        stages.push(format!(
+            "{{\"stage\":{},\"rule\":{rule}}}",
+            esc(&format!("filter:{}", exp.stage.as_str()))
+        ));
+        Self {
+            decision,
+            rcode,
+            dropped,
+            stages,
+        }
+    }
 }
 
 /// Falling back to A for an unknown name would explain a different type without an error, so it is
@@ -449,6 +496,36 @@ mod tests {
             "recurse",
             "업스트림이 없는 첫 프로필의 클라이언트는 서버의 방식으로 해석한다고 설명해야 합니다"
         );
+    }
+
+    #[test]
+    /// With `block_aaaa`, the query path answers an AAAA question with no records before the policy
+    /// and the filter run, so an explanation that forwards it would name a path no query takes.
+    fn explain_shows_aaaa_answered_before_the_policy() {
+        let policy =
+            onetdns_policy::PolicyEngine::new(onetdns_policy::RuleEngine::new(vec![]), vec![]);
+        let filter = onetdns_filter::SharedFilter::from_pointee(onetdns_filter::build_from_str(
+            "",
+            "",
+            onetdns_core::BlockResponse::NxDomain,
+        ));
+        let cfg =
+            Config::from_toml_str("upstreams = [\"192.0.2.1\"]\nblock_aaaa = true\n").unwrap();
+        let zones = onetdns_authority::ZoneStore::new();
+        let ask = |qtype: &str| {
+            let out = explain_query(
+                &policy,
+                &filter,
+                &cfg,
+                &zones,
+                &format!("{{\"qname\":\"other.example\",\"qtype\":\"{qtype}\"}}"),
+            );
+            let j = onetdns_core::json::parse(&out).unwrap();
+            let field = |k: &str| j.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
+            [field("decision"), field("rcode"), field("route")]
+        };
+        assert_eq!(ask("AAAA"), ["block", "NOERROR", "blocked"]);
+        assert_eq!(ask("A"), ["allow", "NOERROR", "forward"]);
     }
 
     #[test]

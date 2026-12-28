@@ -374,8 +374,8 @@ struct Sent {
 }
 
 impl Links {
-    /// Queues `ask`'s query, due by `deadline`, on a link to `server` under `scope`: one up or
-    /// starting with room for it, else a new one.
+    /// Queues `ask`'s query, due by `deadline`, on a link to `server` under `scope` other than
+    /// `avoid`: one up or starting with room for it, else a new one.
     fn send(
         &mut self,
         server: LinkServer<'_>,
@@ -383,8 +383,9 @@ impl Links {
         ask: &Ask,
         now: Instant,
         deadline: Instant,
+        avoid: Option<usize>,
     ) -> Result<Sent, ForwardError> {
-        for index in 0..self.links.len() {
+        for index in (0..self.links.len()).filter(|&index| avoid != Some(index)) {
             let Some(link) = self.links[index]
                 .as_mut()
                 .filter(|link| link.peer.scope == scope && link.reaches(server))
@@ -417,11 +418,13 @@ impl Links {
             }
         }
         // An idle link to this server that did not take the query will not take the next one
-        // either: it was made under another policy, or takes no more queries.
-        for slot in &mut self.links {
-            if slot
-                .as_ref()
-                .is_some_and(|link| link.streams.is_empty() && link.reaches(server))
+        // either: it was made under another policy, or takes no more queries. The one avoided
+        // still takes others.
+        for (index, slot) in self.links.iter_mut().enumerate() {
+            if avoid != Some(index)
+                && slot
+                    .as_ref()
+                    .is_some_and(|link| link.streams.is_empty() && link.reaches(server))
             {
                 *slot = None;
             }
@@ -604,7 +607,7 @@ impl LinkTry {
         if matches!(server.protocol, Protocol::Doq | Protocol::Doh3) && scope.checks_revocation() {
             return Err(NotAsked::Elsewhere);
         }
-        let sent = links.send(server, scope, ask, now, deadline)?;
+        let sent = links.send(server, scope, ask, now, deadline, None)?;
         Ok(LinkTry {
             link: sent.link,
             stream: Some(sent.stream),
@@ -689,7 +692,7 @@ impl LinkTry {
             "Could not reuse the existing connection; retrying on a new one"
         );
         self.retried = true;
-        match links.send(server, self.scope, ask, now, deadline) {
+        match links.send(server, self.scope, ask, now, deadline, Some(self.link)) {
             Ok(sent) => {
                 self.link = sent.link;
                 self.stream = Some(sent.stream);

@@ -212,16 +212,17 @@ impl CacheHandle {
         self.cache.find(key)?.remaining_lifetime(Uptime::now())
     }
 
-    /// Keeps `response` as the cache layer does, its TTLs first lowered to the caps the kept copy
-    /// has, so the answer sent agrees with it. `epoch` is taken before the resolution that built
-    /// `response` started.
+    /// Keeps `response` as the cache layer does: it ends the run of failures, and goes in with its
+    /// TTLs first lowered to the caps the kept copy has, so the answer sent agrees with it. `epoch`
+    /// is taken before the resolution that built `response` started.
     #[cfg(any(unix, test))]
     pub(crate) fn store(&self, epoch: CacheEpoch, request: &Message, response: &mut Message) {
-        if !self.positive {
+        let Some(key) = FlightKey::from_request(request) else {
             return;
-        }
-        self.cache.clamp_outgoing_ttls(request, response);
-        if let Some(key) = FlightKey::from_request(request) {
+        };
+        self.cache.forget_failure(key.as_slice());
+        if self.positive {
+            self.cache.clamp_outgoing_ttls(request, response);
             self.cache.store(epoch, &key, request, response, None);
         }
     }

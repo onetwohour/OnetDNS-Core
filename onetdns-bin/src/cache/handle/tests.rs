@@ -286,6 +286,30 @@ fn a_stored_answer_goes_out_with_the_ttls_it_is_kept_with() {
     }
 }
 
+#[test]
+/// An answer ends the run of failures, as in the cache layer; kept, the run would make the next
+/// failure wait twice as long.
+fn a_stored_answer_ends_the_run_of_failures() {
+    let request = Message::query(
+        1,
+        Name::from_str("recovered.example.test").unwrap(),
+        RecordType::A,
+    );
+    for positive in [true, false] {
+        let native = Arc::new(NativeCache::new(16, 1, 0, 60, 0, 60));
+        let handle = CacheHandle {
+            cache: native,
+            positive,
+        };
+        handle.lane_remember_failure(handle.epoch(), &request);
+        handle.store(handle.epoch(), &request, &mut answered(&request));
+        assert!(
+            handle.lane_failure(&request).is_none(),
+            "답을 받고도 실패 기록을 남겼습니다 (positive={positive})"
+        );
+    }
+}
+
 fn answered(request: &Message) -> Message {
     let mut response = request.clone();
     response.header.response = true;

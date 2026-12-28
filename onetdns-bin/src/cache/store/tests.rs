@@ -306,6 +306,22 @@ fn failures_are_remembered_for_as_many_questions_as_answers() {
 }
 
 #[test]
+/// Queries joined on one try each report its failure; counting each would double the wait as many
+/// times.
+fn a_failure_reported_while_remembered_is_not_a_repeat() {
+    let cache = NativeCache::new(64, 1, 0, 1, 0, 1);
+    let request = Message::query(9, Name::from_str("joined.test").unwrap(), RecordType::A);
+    let key = FailureKey::from_request(&request).unwrap();
+    for _ in 0..7 {
+        cache.remember_failure(cache.epoch(), key.clone());
+    }
+    let mut failures = cache.failures.lock(key.as_slice());
+    let entry = failures.get_mut(&key).unwrap();
+    assert_eq!(entry.attempts, 1);
+    assert!(entry.expiry <= Uptime::now() + FAILURE_CACHE_BASE_TTL);
+}
+
+#[test]
 fn repeated_failures_increase_backoff_after_expiry() {
     let cache = NativeCache::new(64, 1, 0, 1, 0, 1);
     let request = Message::query(

@@ -310,7 +310,8 @@ impl NativeCache {
     }
 
     /// Each repeat doubles the period, since retrying a dead upstream at a fixed interval costs
-    /// more.
+    /// more. A failure still remembered came from the same try, or one alongside it: no query asks
+    /// upstream while it holds, so it is not a repeat.
     ///
     /// `epoch` is taken before the failed resolution started.
     pub(super) fn remember_failure(&self, epoch: CacheEpoch, key: FailureKey) {
@@ -319,11 +320,11 @@ impl NativeCache {
         if !self.is_current(epoch) {
             return;
         }
-        let attempts = failures
-            .get(&key)
-            .map(|entry| entry.attempts.saturating_add(1))
-            .unwrap_or(1)
-            .min(8);
+        let attempts = match failures.get(&key) {
+            Some(entry) if now < entry.expiry => return,
+            Some(entry) => entry.attempts.saturating_add(1).min(8),
+            None => 1,
+        };
         let multiplier = 1u32 << u32::from(attempts.saturating_sub(1));
         let ttl = FAILURE_CACHE_BASE_TTL
             .checked_mul(multiplier)
