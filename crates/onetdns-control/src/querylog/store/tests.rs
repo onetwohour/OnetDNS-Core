@@ -1,6 +1,7 @@
 use super::*;
 use crate::metrics::Action;
 use crate::querylog::record::{encode, Entry, EventDiag, Rcode};
+use crate::querylog::LogQuery;
 use onetdns_core::ipnet::IpNet;
 use onetdns_core::test_scratch::ScratchDir;
 use onetdns_core::Transport;
@@ -603,9 +604,10 @@ fn the_mask_marker_tracks_appended_records() {
 }
 
 #[test]
-/// One that cannot be read is left as it is until a clear. Ids go on after the newest, so the
-/// store does not open while that one cannot be read: where its ids end is not known.
-fn a_segment_that_cannot_be_read_is_kept_until_a_clear() {
+/// One that cannot be read is left as it is until a limit, a mask or a clear removes it. Ids go on
+/// after the newest, so the store does not open while that one cannot be read: where its ids end
+/// is not known.
+fn a_segment_that_cannot_be_read_is_left_as_it_is() {
     let dir = Dir::new();
     let mut store = open(&dir, unlimited());
     store
@@ -636,6 +638,147 @@ fn a_segment_that_cannot_be_read_is_kept_until_a_clear() {
     let store = open(&dir, unlimited());
     assert_eq!(store.next_id(), 103);
     assert!(find(&store, &LogQuery::default()).is_empty());
+}
+
+#[test]
+/// A newest segment deleted for holding no record still names where the ids go on, past one that
+/// cannot be read.
+fn ids_go_on_past_a_segment_that_cannot_be_read() {
+    let dir = Dir::new();
+    let mut store = open(&dir, unlimited());
+    store
+        .append(100, &batch(100, 3, T0), 3, None, T0)
+        .expect("쓰기가 실패했다");
+    drop(store);
+    fs::write(dir.0.join("0000000000000200.qlog"), [0x5Au8; 200]).unwrap();
+    let newest = dir.0.join("0000000000000300.qlog");
+    fs::write(&newest, [0x5Au8; 3]).unwrap();
+    let (store, problems) = Store::open(&dir.0, unlimited()).unwrap();
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(!newest.exists(), "기록이 없는 최신 세그먼트가 남았다");
+    assert_eq!(
+        store.next_id(),
+        0x300,
+        "읽지 못한 세그먼트의 번호를 다시 매길 수 있다"
+    );
+}
+
+/// A store holding records 100 to 102 from `ts_us`, opened under the marker `masked`, after a
+/// segment of 200 bytes that cannot be read, whose file last changed at T0.
+fn beside_unreadable(
+    dir: &Dir,
+    limits: Limits,
+    ts_us: u64,
+    masked: Option<AnonymizePrefixes>,
+) -> (Store, PathBuf) {
+    let mut store = open(dir, limits);
+    store
+        .append(100, &batch(100, 3, ts_us), 3, None, ts_us)
+        .expect("쓰기가 실패했다");
+    store.set_masked(masked).unwrap();
+    drop(store);
+    let older = dir.0.join("0000000000000000.qlog");
+    fs::write(&older, [0x5Au8; 200]).unwrap();
+    let changed = std::time::UNIX_EPOCH + std::time::Duration::from_micros(T0);
+    let file = File::options().write(true).open(&older).unwrap();
+    file.set_modified(changed).unwrap();
+    drop(file);
+    let (store, problems) = Store::open(&dir.0, limits).unwrap();
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    (store, older)
+}
+
+#[test]
+/// One that cannot be read counts against the size limit, oldest first, and goes past retention
+/// by its file's age. A mask it is not under deletes it: it cannot be rewritten, and the marker
+/// speaks for every record on disk.
+fn a_segment_that_cannot_be_read_goes_by_the_limits_and_the_mask() {
+    let dir = Dir::new();
+    let (mut store, older) = beside_unreadable(&dir, unlimited(), T0, None);
+    store.set_limits(Limits {
+        max_bytes: store.catalog.load().bytes(),
+        retention_us: 0,
+    });
+    store.tick(T0).unwrap();
+    assert!(
+        !older.exists(),
+        "크기 한도를 넘겼는데 읽지 못한 세그먼트가 남았다"
+    );
+    assert_eq!(find(&store, &LogQuery::default()), newest_first(100..103));
+    drop(store);
+
+    let dir = Dir::new();
+    let later = T0 + 2 * DAY_US;
+    let limits = Limits {
+        max_bytes: 1 << 30,
+        retention_us: DAY_US,
+    };
+    let (mut store, older) = beside_unreadable(&dir, limits, later, None);
+    store.tick(T0 + DAY_US / 2).unwrap();
+    assert!(older.exists(), "보존 기간 안의 세그먼트를 지웠다");
+    store.tick(later).unwrap();
+    assert!(!older.exists(), "보존 기간이 지난 세그먼트가 남았다");
+    assert_eq!(find(&store, &LogQuery::default()), newest_first(100..103));
+    drop(store);
+
+    let dir = Dir::new();
+    let (mut store, older) = beside_unreadable(&dir, unlimited(), T0, Some(WIDE));
+    store.mask_clients(NARROW).unwrap();
+    assert!(older.exists(), "이미 마스킹된 세그먼트를 지웠다");
+    let wider = AnonymizePrefixes { v4: 8, v6: 32 };
+    store.mask_clients(wider).unwrap();
+    assert!(
+        !older.exists(),
+        "다시 쓸 수 없는 세그먼트를 마스킹하지 않은 채 두었다"
+    );
+    assert_eq!(store.masked, Some(wider));
+}
+
+#[test]
+/// Over the size limit the oldest segment goes first, whether it can be read or not.
+fn the_oldest_goes_first_whether_it_can_be_read_or_not() {
+    let dir = Dir::new();
+    let mut store = open(&dir, unlimited());
+    store
+        .append(1, &batch(1, 3, T0), 3, None, T0)
+        .expect("쓰기가 실패했다");
+    store.rotate().unwrap();
+    store
+        .append(100, &batch(100, 3, T0), 3, None, T0)
+        .expect("쓰기가 실패했다");
+    drop(store);
+    let unreadable = dir.0.join("0000000000000010.qlog");
+    fs::write(&unreadable, [0x5Au8; 200]).unwrap();
+    let (mut store, problems) = Store::open(&dir.0, unlimited()).unwrap();
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    store.set_limits(Limits {
+        max_bytes: store.catalog.load().bytes() + 199,
+        retention_us: 0,
+    });
+    store.tick(T0).unwrap();
+    assert!(unreadable.exists(), "더 오래된 세그먼트보다 먼저 지웠다");
+    assert_eq!(find(&store, &LogQuery::default()), newest_first(100..103));
+}
+
+#[test]
+/// A mask reaches a segment that cannot be read even when the store holds nothing else.
+fn a_mask_reaches_a_segment_that_cannot_be_read_alone() {
+    let dir = Dir::new();
+    let mut store = open(&dir, unlimited());
+    store
+        .append(100, &batch(100, 3, T0), 3, None, T0)
+        .expect("쓰기가 실패했다");
+    store.clear(0, T0).unwrap();
+    drop(store);
+    let older = dir.0.join("0000000000000000.qlog");
+    fs::write(&older, [0x5Au8; 200]).unwrap();
+    let (mut store, problems) = Store::open(&dir.0, unlimited()).unwrap();
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    store.mask_clients(WIDE).unwrap();
+    assert!(
+        !older.exists(),
+        "읽지 못한 세그먼트만 남은 저장소가 마스킹하지 않고 마커만 올렸다"
+    );
 }
 
 #[test]

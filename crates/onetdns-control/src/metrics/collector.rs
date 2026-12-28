@@ -15,6 +15,7 @@ use super::stats::Stats;
 use super::top::count_record;
 use super::totals::Totals;
 use super::{records, retention_cutoff_us};
+use crate::persist::UnreadStats;
 use crate::querylog::recent::mask_records;
 use crate::querylog::record::flag;
 
@@ -157,8 +158,8 @@ impl Collector {
             CollectorEvent::Ready => {}
             CollectorEvent::Export(max_bytes, reply) => {
                 let counted = self.drain_cut();
-                let handed = self.stats.release_file(counted, &mut self.warnings);
-                let _ = reply.send(self.export(handed, max_bytes));
+                let (handed, unread) = self.stats.release_file(counted, &mut self.warnings);
+                let _ = reply.send(self.export(handed, unread.as_ref(), max_bytes));
             }
             CollectorEvent::Merge(carried, reply) => {
                 self.drain();
@@ -297,21 +298,23 @@ impl Collector {
         Ok(recent.next_id())
     }
 
-    /// What a successor goes on counting from: `totals`, the top lists and the graph history. The
-    /// store takes no more records from this process, and the successor reads them there, so the
-    /// query log goes along only when no store is open.
-    fn export(&self, totals: Totals, max_bytes: usize) -> Vec<u8> {
+    /// What a successor goes on counting from: `totals`, the top lists and the graph history, and
+    /// the stats file `unread` when this process could not read it. The store takes no more
+    /// records from this process, and the successor reads them there, so the query log goes along
+    /// only when no store is open.
+    fn export(&self, totals: Totals, unread: Option<&UnreadStats>, max_bytes: usize) -> Vec<u8> {
         let stats = &self.stats;
         let disk = stats.disk.lock_recover().clone();
         if let Some(disk) = &disk {
             disk.seal();
         }
         stats.metrics.sample_now();
-        let stats_line = crate::persist::stats_json(totals, &stats.top.lock_recover());
+        let stats_line = crate::persist::stats_json(totals, &stats.top.lock_recover(), None);
         stats.metrics.with_history(|seconds, minutes| {
             let recent = stats.recent.lock_recover();
             crate::persist::encode_carried(
                 &stats_line,
+                unread,
                 disk.is_none().then_some(&*recent),
                 recent.next_id(),
                 seconds,
@@ -330,6 +333,7 @@ impl Collector {
             recent: mut theirs,
             seconds,
             minutes,
+            unread: _,
         } = carried;
         let stats = &self.stats;
         let masked = stats.anonymize.load();

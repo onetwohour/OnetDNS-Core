@@ -16,6 +16,14 @@ use crate::querylog::record::RecordView;
 /// Most record bytes one subscription read copies out of the ring.
 const READ_BYTES: usize = 64 * 1024;
 
+/// The last record a client read. A run that never stored a record's ID gives it out again, so
+/// the record's time tells it from another under the same ID.
+#[derive(Clone, Copy, Debug)]
+pub struct LastRead {
+    pub id: u64,
+    pub ts_ms: u64,
+}
+
 /// Reads the query log from where a client left off, then follows it. Records it has not read can
 /// leave the ring; it is then closed, so the client reconnects and learns of the gap.
 pub struct QuerySubscription {
@@ -34,16 +42,24 @@ pub struct QuerySubscription {
 }
 
 impl QuerySubscription {
-    pub(super) fn after(stats: &Stats, last_id: Option<u64>) -> Self {
+    pub(super) fn after(stats: &Stats, last: Option<LastRead>) -> Self {
         let ring = stats.recent.lock_recover();
         let live_from = ring.next_id();
-        let (start, replay_gap) = match last_id.filter(|id| *id > 0) {
-            None => (ring.first_id().unwrap_or(live_from), false),
-            Some(id) => match id.saturating_add(1) {
-                // Numbered by an earlier run of the server: nothing here has reached the client.
-                from if from > live_from => (ring.first_id().unwrap_or(live_from), true),
-                from => (from, !ring.holds_from(from)),
-            },
+        let first = ring.first_id().unwrap_or(live_from);
+        let (start, replay_gap) = match last {
+            None => (first, false),
+            Some(last) => {
+                let next = last.id.saturating_add(1);
+                let read = ring.newest_below(next).is_some_and(|(id, record)| {
+                    id == last.id && record.ts_us() / 1_000 == last.ts_ms
+                });
+                if read {
+                    (next, !ring.holds_from(next))
+                } else {
+                    // Gone, or another record under its ID: what the client missed is unknown.
+                    (first, true)
+                }
+            }
         };
         let next_id = start.max(ring.evicted_below());
         drop(ring);

@@ -348,6 +348,69 @@ fn taking_a_stats_file_back_adds_what_the_successor_saved_once() {
 }
 
 #[test]
+/// A predecessor that could not read its stats file hands it over as such. The successor reads it
+/// before writing it, and the predecessor taking it back adds what the successor saved there
+/// beyond what was handed over, or the whole file when the successor never wrote it.
+fn a_stats_file_never_read_goes_over_unread() {
+    let readable = |persist: &PersistOpts| {
+        let path = persist.stats_file.as_deref().unwrap();
+        std::fs::remove_dir(path).unwrap();
+        let earlier = Totals {
+            total: 5,
+            ..Totals::default()
+        };
+        crate::persist::save_stats(path, earlier, &TopCounters::default(), None).unwrap();
+    };
+    let hand_over = |persist: &PersistOpts| {
+        let (old, old_stats) = channel(8, 8, 60, RecorderOpts::default(), persist.clone());
+        ask(&old, "old.example", Action::Resolved, true);
+        let state = old.export_state(usize::MAX).unwrap();
+        old_stats
+            .reconfigure_persist(PersistOpts::default())
+            .unwrap();
+        (old, old_stats, state)
+    };
+    let successor = |state: &[u8], persist: &PersistOpts| {
+        let (new, new_stats) = channel(8, 8, 60, RecorderOpts::default(), PersistOpts::default());
+        new.merge_state(state, persist).unwrap();
+        new_stats.reconfigure_persist(persist.clone()).unwrap();
+        ask(&new, "new.example", Action::Resolved, true);
+        (new, new_stats)
+    };
+
+    let dir = ScratchDir::new();
+    let persist = unreadable_stats_file(&dir);
+    let (old, old_stats, state) = hand_over(&persist);
+    readable(&persist);
+    let (new, new_stats) = successor(&state, &persist);
+    new.save_now().unwrap();
+    assert_eq!(
+        new.metrics().snapshot().total,
+        7,
+        "후임이 선임이 읽지 못한 통계 파일을 읽지 않고 덮었습니다"
+    );
+    drop((new, new_stats));
+    old_stats.reconfigure_persist(persist.clone()).unwrap();
+    assert_eq!(
+        old.metrics().snapshot().total,
+        7,
+        "되찾으며 넘긴 몫을 두 번 더했거나 후임이 센 것을 잃었습니다"
+    );
+
+    let dir = ScratchDir::new();
+    let persist = unreadable_stats_file(&dir);
+    let (old, old_stats, state) = hand_over(&persist);
+    drop(successor(&state, &persist));
+    readable(&persist);
+    old_stats.reconfigure_persist(persist.clone()).unwrap();
+    assert_eq!(
+        old.metrics().snapshot().total,
+        6,
+        "후임이 쓰지 않은 파일을 되찾으며 그 누계를 잃었습니다"
+    );
+}
+
+#[test]
 /// Searches read the store switched to, which already has the record: memory goes on from its
 /// IDs, so the record is not written twice.
 fn a_store_switched_to_shows_what_it_held() {
@@ -650,7 +713,7 @@ fn a_stats_file_read_late_is_masked() {
     std::fs::remove_dir(path).unwrap();
     let mut earlier = TopCounters::default();
     earlier.clients.insert("192.0.2.7".parse().unwrap(), 5);
-    crate::persist::save_stats(path, Totals::default(), &earlier).unwrap();
+    crate::persist::save_stats(path, Totals::default(), &earlier, None).unwrap();
 
     recorder.save_now().unwrap();
     assert_eq!(stats.top(8).clients, [("192.0.2.0/24".to_string(), 5)]);
@@ -705,7 +768,7 @@ fn assert_added_once_readable(recorder: &Recorder, persist: &PersistOpts) {
         total: 5,
         ..Totals::default()
     };
-    crate::persist::save_stats(path, earlier, &TopCounters::default()).unwrap();
+    crate::persist::save_stats(path, earlier, &TopCounters::default(), None).unwrap();
 
     recorder.save_now().unwrap();
     assert_eq!(recorder.metrics().snapshot().total, 6);

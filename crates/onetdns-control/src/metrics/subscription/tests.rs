@@ -56,12 +56,32 @@ fn subscribe_after_replays_only_missing_events() {
     let mut ordered = stats.recent(usize::MAX);
     ordered.reverse();
     assert_eq!(ordered.len(), 3);
-    let mut subscription = stats.subscribe_after(Some(ordered[0].id));
+    let mut subscription = stats.subscribe_after(Some(read(&ordered[0])));
     assert!(!subscription.replay_gap);
     let replay = replayed(&mut subscription);
     assert_eq!(replay.len(), 2);
     assert_eq!(replay[0].id, ordered[1].id);
     assert_eq!(replay[1].id, ordered[2].id);
+
+    // Another record under the ID read, as a run that never stored it gives out again.
+    let other = LastRead {
+        ts_ms: ordered[0].ts_ms + 1,
+        ..read(&ordered[0])
+    };
+    let mut subscription = stats.subscribe_after(Some(other));
+    assert!(
+        subscription.replay_gap,
+        "같은 번호의 다른 기록을 읽은 기록으로 알았습니다"
+    );
+    assert_eq!(replayed(&mut subscription).len(), 3);
+}
+
+/// Where a client that read `event` last goes on from.
+fn read(event: &QueryEvent) -> LastRead {
+    LastRead {
+        id: event.id,
+        ts_ms: event.ts_ms,
+    }
 }
 
 #[test]
@@ -89,11 +109,11 @@ fn subscribe_after_reports_retention_gap() {
     }
     let retained: Vec<u64> = stats.recent(10).iter().map(|event| event.id).collect();
     assert_eq!(retained, vec![4, 3], "기록 네 개가 다 처리되지 않았습니다");
-    let mut subscription = stats.subscribe_after(Some(0));
+    let mut subscription = stats.subscribe_after(None);
 
     assert!(!subscription.replay_gap);
     assert_eq!(replayed(&mut subscription).len(), 2);
-    let mut subscription = stats.subscribe_after(Some(1));
+    let mut subscription = stats.subscribe_after(Some(LastRead { id: 1, ts_ms: 0 }));
     assert!(subscription.replay_gap);
     let replay: Vec<u64> = replayed(&mut subscription)
         .iter()
@@ -105,13 +125,14 @@ fn subscribe_after_reports_retention_gap() {
 #[test]
 fn subscribe_after_reports_internal_id_gap() {
     let (_rec, stats) = channel(8, 8, 0, RecorderOpts::default(), PersistOpts::default());
+    let at = unix_now_ms();
     {
         let mut recent = stats.recent.lock_recover();
         push_event(
             &mut recent,
             QueryEvent {
                 id: 10,
-                ts_ms: unix_now_ms(),
+                ts_ms: at,
                 client: "192.0.2.1".parse().expect("테스트용 주소"),
                 name: Some(Name::from_str("one.example.").expect("테스트용 이름")),
                 qtype: "A".into(),
@@ -162,7 +183,7 @@ fn subscribe_after_reports_internal_id_gap() {
             },
         );
     }
-    let mut subscription = stats.subscribe_after(Some(10));
+    let mut subscription = stats.subscribe_after(Some(LastRead { id: 10, ts_ms: at }));
     assert!(subscription.replay_gap);
     let replay = replayed(&mut subscription);
     assert_eq!(replay.len(), 1);
@@ -172,7 +193,7 @@ fn subscribe_after_reports_internal_id_gap() {
 #[test]
 fn subscribe_after_reports_restart_gap_when_recent_is_empty() {
     let (_rec, stats) = channel(8, 8, 0, RecorderOpts::default(), PersistOpts::default());
-    let mut subscription = stats.subscribe_after(Some(42));
+    let mut subscription = stats.subscribe_after(Some(LastRead { id: 42, ts_ms: 0 }));
     assert!(subscription.replay_gap);
     assert!(replayed(&mut subscription).is_empty());
 }
@@ -183,7 +204,7 @@ fn an_id_from_another_run_replays_everything() {
     let (rec, stats) = channel(64, 100, 0, RecorderOpts::default(), PersistOpts::default());
     record_resolved(&rec, 3);
     wait_collected(&stats, 3);
-    let mut subscription = stats.subscribe_after(Some(42));
+    let mut subscription = stats.subscribe_after(Some(LastRead { id: 42, ts_ms: 0 }));
     assert!(subscription.replay_gap);
     assert_eq!(replayed(&mut subscription).len(), 3);
 }

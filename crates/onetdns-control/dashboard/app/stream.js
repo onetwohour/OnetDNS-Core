@@ -4,8 +4,8 @@
 const LOG_CAP = 5000;
 
 class Stream extends Part {
-  // The last query the socket brought. It goes on from there after a break.
-  _lastSeq = 0;
+  // The number and time of the last query the socket brought, or null. It goes on from there after a break.
+  _last = null;
   // Queries numbered below this were deleted on the server.
   _deletedBelow = 0;
   // How many messages of each type the socket brought.
@@ -18,10 +18,11 @@ class Stream extends Part {
       if(!this.state.loggedIn||this.state.streamOnline)return;
       // REST가 다시 답하는데 실시간 연결만 죽어 있으면 늘어난 재연결 간격을 되돌리고 곧장 붙는다.
       // 이것이 없으면 오래 끊긴 뒤 서버가 살아나도 최대 30초를 더 기다린다.
-      this.loadDashboardFallback().then(alive=>{
+      const loaded=this.loadDashboardFallback();
+      loaded.then(alive=>{
         if(!alive||this._ws||this._socketClosed||!this.state.loggedIn)return;
         this._socketRetryMs=1000;
-        this.openSocket();
+        this.openSocket(loaded);
       });
     });
   }
@@ -35,7 +36,7 @@ class Stream extends Part {
     clearTimeout(this._flushT);this._flushT=null;this._pendingEvents=[];
     this._socketClosed=true;
     if(this._ws){this._ws.onclose=null;try{this._ws.close();}catch(e){}this._ws=null;}
-    this._lastSeq=0;this._deletedBelow=0;
+    this._last=null;this._deletedBelow=0;
   }
   /** The range of the graph on the screen, if it has one. */
   graphRange(state){ return state.view==='dashboard'?state.qpsRange:null; }
@@ -64,7 +65,7 @@ class Stream extends Part {
         this._serverVersion=message.version;
       }
       // A server that started over numbers its queries from one.
-      if(message.replay_gap){this._lastSeq=0;this._deletedBelow=0;}
+      if(message.replay_gap){this._last=null;this._deletedBelow=0;}
       return;
     }
     if(message.type==='snapshot')return this.setState({metrics:message.data.metrics});
@@ -73,23 +74,25 @@ class Stream extends Part {
     if(message.type==='jobs')return this.applyJobs(message.data);
     if(message.type==='query'){
       const query=this.transform(message.event);
-      this._lastSeq=Math.max(this._lastSeq,query.seq);
+      if(!this._last||query.seq>this._last.seq)this._last={seq:query.seq,tsMs:query.tsMs};
       this.ingest(query);
     }
   }
-  openSocket(){
+  /** `loaded` is a REST load made just before: should the socket fail before it opens, the retry goes by it rather than load again. */
+  openSocket(loaded){
     clearTimeout(this._socketRetry);
     if(this._socketClosed||!this.state.loggedIn) return;
     if(this._ws){this._ws.onclose=null;this._ws.close();}
+    this._loaded=loaded||null;
     const generation=this.app.api._sessionGeneration;
     const protocols=['onetdns.v1'];
-    if(this._lastSeq>0)protocols.push('resume.'+this._lastSeq);
+    if(this._last)protocols.push('resume.'+this._last.seq+'.'+this._last.tsMs);
     const scheme=location.protocol==='https:'?'wss:':'ws:';
     const socket=new WebSocket(scheme+'//'+location.host+'/v1/dashboard/ws',protocols);
     this._ws=socket;this.setState({streamOnline:false,connectionState:this.state.restOnline?'degraded':'connecting'});
     socket.onopen=()=>{
       if(this._ws!==socket||generation!==this.app.api._sessionGeneration)return;
-      this._socketRetryMs=1000;this._restartUntil=0;
+      this._socketRetryMs=1000;this._restartUntil=0;this._loaded=null;
       this.setState({streamOnline:true,connectionState:'online'});
       this.sendSocket({type:'history',range:this.graphRange(this.state)});
     };
@@ -109,10 +112,9 @@ class Stream extends Part {
    */
   scheduleReconnect(generation){
     clearTimeout(this._socketRetry);
-    const probe=this._dashboardFallbackLoading
-      ? Promise.resolve(!!this.state.restOnline)
-      : this.loadDashboardFallback();
-    probe.catch(()=>false).then(alive=>{
+    const probe=this._loaded||this.loadDashboardFallback();
+    this._loaded=null;
+    probe.then(alive=>{
       if(this._socketClosed||this._ws||generation!==this.app.api._sessionGeneration)return;
       const expecting=this._restartUntil&&Date.now()<this._restartUntil;
       let delay;
@@ -172,18 +174,19 @@ class Stream extends Part {
   /** Drops `held` after the server deleted its log, and what came since of the queries numbered below `before`. */
   forget(held,before){
     const kept=query=>query.seq>=before&&!held.has(query);
-    this._deletedBelow=before;this._lastSeq=Math.max(this._lastSeq,before-1);
+    // The server has no query below `before` to go on from.
+    this._deletedBelow=before;if(this._last&&this._last.seq<before)this._last=null;
     this._pendingEvents=this._pendingEvents.filter(kept);
     this.setState(state=>({log:state.log.filter(kept)}));
   }
   /** Taken before a request: whether the socket brought no newer message of a type since. */
   quietSocket(){ const heard={...this._heard}; return type=>heard[type]===this._heard[type]; }
-  /** Reads what the socket brings while it is down. Returns whether the server answered. */
-  async loadDashboardFallback(){
-    if(this._dashboardFallbackLoading||!this.state.loggedIn)return false;
-    this._dashboardFallbackLoading=true;
-    try{return (await Promise.all([this.loadStats(),this.loadTop(),this.loadHistory(),this.loadJobs(true)])).includes(true);}
-    finally{this._dashboardFallbackLoading=false;}
+  /** Reads what the socket brings while it is down. Resolves to whether the server answered; a call while one runs gets that one. */
+  loadDashboardFallback(){
+    if(!this.state.loggedIn)return Promise.resolve(false);
+    return this._fallback||(this._fallback=Promise.all([this.loadStats(),this.loadTop(),this.loadHistory(),this.loadJobs(true)])
+      .then(answered=>answered.includes(true),()=>false)
+      .finally(()=>{this._fallback=null;}));
   }
   async loadStats(){
     const quiet=this.quietSocket(),r=await this.apiGet('/v1/stats',true);

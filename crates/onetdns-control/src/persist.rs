@@ -8,7 +8,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use onetdns_core::json::{self, Json};
 use onetdns_core::Transport;
@@ -53,6 +53,9 @@ const INTERVAL_COLUMNS: [(&str, fn(&mut MetricBucket) -> &mut u64); 7] = [
 
 const U64_DIGITS: usize = u64::MAX.ilog10() as usize + 1;
 
+/// The statistics line's mark of the handover whose successor wrote it.
+const HANDOVER: &str = "handover";
+
 /// The longest line `stats_json` writes, so that whatever was saved reads back. Query names make
 /// it long: a name prints each wire byte as at most `\DDD`, and JSON escapes the backslash again.
 const MAX_STATS_LINE: usize = {
@@ -73,7 +76,7 @@ const MAX_STATS_LINE: usize = {
         bytes += count + Transport::ALL[index].name().len();
         index += 1;
     }
-    bytes
+    bytes + count + HANDOVER.len()
 };
 
 /// Only the owner can read the result, since the query log holds client addresses. Creates the
@@ -100,8 +103,13 @@ pub(crate) fn create_dir_private(dir: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)
 }
 
-pub(crate) fn save_stats(path: &Path, totals: Totals, top: &TopCounters) -> std::io::Result<()> {
-    atomic_write(path, stats_json(totals, top).as_bytes())
+pub(crate) fn save_stats(
+    path: &Path,
+    totals: Totals,
+    top: &TopCounters,
+    handover: Option<u64>,
+) -> std::io::Result<()> {
+    atomic_write(path, stats_json(totals, top, handover).as_bytes())
 }
 
 /// Whether `save_stats` could write `path`, leaving a file already there as it is.
@@ -112,8 +120,9 @@ pub(crate) fn check_writable(path: &Path) -> std::io::Result<()> {
     onetdns_core::fs::check_replaceable(path)
 }
 
-/// One line in the statistics file format.
-pub(crate) fn stats_json(mut totals: Totals, top: &TopCounters) -> String {
+/// One line in the statistics file format, marked with `handover` when a successor writes a file
+/// handed to it unread ([`UnreadStats`]).
+pub(crate) fn stats_json(mut totals: Totals, top: &TopCounters, handover: Option<u64>) -> String {
     let mut s = String::with_capacity(4096);
     s.push_str("{\"metrics\":{");
     for (name, counter) in COUNTERS {
@@ -134,7 +143,12 @@ pub(crate) fn stats_json(mut totals: Totals, top: &TopCounters) -> String {
     write_pairs(&mut s, "blocked", &top.blocked);
     s.push(',');
     write_pairs(&mut s, "clients", &top.clients);
-    s.push_str("}}");
+    s.push('}');
+    if let Some(handover) = handover {
+        s.push(',');
+        write_count(&mut s, HANDOVER, handover);
+    }
+    s.push('}');
     s
 }
 
@@ -159,22 +173,16 @@ fn write_pairs<K: std::fmt::Display>(s: &mut String, key: &str, map: &HashMap<K,
     s.push(']');
 }
 
-/// Reads saved statistics and applies what they hold beyond `base`, the clients masked by
-/// `masked`. Nothing is applied until the whole file parses. Fails as `read_stats` does.
+/// Reads saved statistics and applies them, the clients masked by `masked`. Nothing is applied
+/// until the whole file parses. Fails as `read_stats` does.
 pub(crate) fn load_stats(
     path: &Path,
-    base: Option<&SavedStats>,
     m: &Metrics,
     top: &mut TopCounters,
     masked: Option<AnonymizePrefixes>,
 ) -> std::io::Result<()> {
     if let Some(saved) = read_stats(path)? {
-        let saved = match base {
-            Some(base) => saved.since(base),
-            None => saved,
-        };
-        m.carry(saved.totals);
-        top.add_counts(saved.domains, saved.blocked, saved.clients, masked);
+        saved.add_to(m, top, masked);
     }
     Ok(())
 }
@@ -247,6 +255,8 @@ pub(crate) struct SavedStats {
     pub(crate) domains: HashMap<Name, u64>,
     pub(crate) blocked: HashMap<Name, u64>,
     pub(crate) clients: HashMap<ClientNet, u64>,
+    /// The handover whose successor wrote the file, when it was handed over unread.
+    pub(crate) handover: Option<u64>,
 }
 
 impl SavedStats {
@@ -257,17 +267,30 @@ impl SavedStats {
             domains: top.domains.clone(),
             blocked: top.blocked.clone(),
             clients: top.clients.clone(),
+            handover: None,
         }
     }
 
     /// What these hold beyond `base`. A count below the one in `base` adds nothing.
-    fn since(self, base: &SavedStats) -> SavedStats {
+    pub(crate) fn since(self, base: &SavedStats) -> SavedStats {
         SavedStats {
             totals: self.totals.since(base.totals),
             domains: gained(self.domains, &base.domains),
             blocked: gained(self.blocked, &base.blocked),
             clients: gained(self.clients, &base.clients),
+            handover: self.handover,
         }
+    }
+
+    /// Adds these to the live counts, the clients masked by `masked`.
+    pub(crate) fn add_to(
+        self,
+        m: &Metrics,
+        top: &mut TopCounters,
+        masked: Option<AnonymizePrefixes>,
+    ) {
+        m.carry(self.totals);
+        top.add_counts(self.domains, self.blocked, self.clients, masked);
     }
 }
 
@@ -292,13 +315,23 @@ pub(crate) struct CarriedStats {
     pub(crate) recent: RecentLog,
     pub(crate) seconds: Vec<MetricBucket>,
     pub(crate) minutes: Vec<MetricBucket>,
+    pub(crate) unread: Option<UnreadStats>,
 }
 
-/// A header line with the next query log ID and the graph history, a line in the statistics file
-/// format, then each record of `recent` as its ID and its bytes. When the records do not fit in
-/// `max_bytes`, the oldest are left out.
+/// A stats file the process handing over could not read, so `saved` does not hold its counts. The
+/// successor reads it before writing it, and marks each save with `handover`: the process taking
+/// the file back after a cancelled handoff then knows the file holds what it handed over.
+pub(crate) struct UnreadStats {
+    pub(crate) path: PathBuf,
+    pub(crate) handover: u64,
+}
+
+/// A header line with the next query log ID, the graph history and the stats file left unread, a
+/// line in the statistics file format, then each record of `recent` as its ID and its bytes. When
+/// the records do not fit in `max_bytes`, the oldest are left out.
 pub(crate) fn encode_carried(
     stats_line: &str,
+    unread: Option<&UnreadStats>,
     recent: Option<&RecentLog>,
     next_event_id: u64,
     seconds: &VecDeque<MetricBucket>,
@@ -308,6 +341,12 @@ pub(crate) fn encode_carried(
     let mut s = String::new();
     s.push('{');
     write_count(&mut s, "next_event_id", next_event_id);
+    if let Some(unread) = unread {
+        let path = json::escape(&unread.path.to_string_lossy());
+        let _ = write!(s, ",\"unread_stats\":{{\"path\":{path},");
+        write_count(&mut s, HANDOVER, unread.handover);
+        s.push('}');
+    }
     s.push_str(",\"seconds\":");
     write_intervals(&mut s, seconds);
     s.push_str(",\"minutes\":");
@@ -406,6 +445,7 @@ pub(crate) fn decode_carried(bytes: &[u8]) -> Result<CarriedStats, String> {
         count(&header, "next_event_id").map_err(|reason| format!("next_event_id: {reason}"))?;
     let seconds = parse_intervals(&header, "seconds", crate::metrics::MAX_SECONDS)?;
     let minutes = parse_intervals(&header, "minutes", crate::metrics::MAX_MINUTES)?;
+    let unread = parse_unread(&header).map_err(|reason| format!("unread_stats: {reason}"))?;
 
     let stats = json::parse_with_limit(text(stats)?, MAX_STATS_LINE)
         .map_err(|error| format!("statistics: {error}"))?;
@@ -414,7 +454,26 @@ pub(crate) fn decode_carried(bytes: &[u8]) -> Result<CarriedStats, String> {
         recent: read_records(records, next_event_id)?,
         seconds,
         minutes,
+        unread,
     })
+}
+
+fn parse_unread(header: &Json) -> Result<Option<UnreadStats>, String> {
+    let Some(unread) = object(header, "unread_stats")? else {
+        return Ok(None);
+    };
+    let path = unread
+        .get("path")
+        .and_then(Json::as_str)
+        .ok_or("path: must be a string")?;
+    let handover = unread
+        .get(HANDOVER)
+        .ok_or_else(|| format!("{HANDOVER}: missing"))
+        .and_then(exact_u64)?;
+    Ok(Some(UnreadStats {
+        path: PathBuf::from(path),
+        handover,
+    }))
 }
 
 /// Reads `write_intervals`: every column as long as the others and ends ascending. Of a history
@@ -484,6 +543,11 @@ fn parse_stats(root: &Json) -> Result<SavedStats, String> {
         out.blocked = parse_pairs(top, "blocked", name)?;
         out.clients = parse_pairs(top, "clients", |n| n.parse().ok())?;
     }
+    out.handover = root
+        .get(HANDOVER)
+        .map(exact_u64)
+        .transpose()
+        .map_err(|reason| format!("{HANDOVER}: {reason}"))?;
     Ok(out)
 }
 
@@ -771,9 +835,9 @@ mod tests {
         for index in 0..cap + 500 {
             top.domains.insert(name(index), index as u64);
         }
-        save_stats(&path, Totals::default(), &top).unwrap();
+        save_stats(&path, Totals::default(), &top, None).unwrap();
         let mut loaded = TopCounters::default();
-        load_stats(&path, None, &Metrics::default(), &mut loaded, None).unwrap();
+        load_stats(&path, &Metrics::default(), &mut loaded, None).unwrap();
         assert_eq!(loaded.domains.len(), cap, "상한까지만 남아야 합니다");
         assert!(
             loaded.domains.contains_key(&name(cap + 499)),
@@ -847,11 +911,11 @@ mod tests {
         let clients = [("10.0.0.1", 3), ("10.0.0.1/24", 2)]
             .map(|(client, count)| (client.parse().expect("테스트용 주소"), count));
         top.clients.extend(clients);
-        save_stats(&path, m.snapshot(), &top).unwrap();
+        save_stats(&path, m.snapshot(), &top, None).unwrap();
 
         let m2 = Metrics::default();
         let mut top2 = TopCounters::default();
-        load_stats(&path, None, &m2, &mut top2, None).unwrap();
+        load_stats(&path, &m2, &mut top2, None).unwrap();
         assert_eq!(m2.snapshot(), totals);
         assert_eq!(
             top2.domains
@@ -880,11 +944,11 @@ mod tests {
                 index as u64 + 1,
             );
         }
-        save_stats(&path, m.snapshot(), &top).unwrap();
+        save_stats(&path, m.snapshot(), &top, None).unwrap();
         assert!(std::fs::metadata(&path).unwrap().len() > 1024 * 1024);
 
         let mut loaded = TopCounters::default();
-        load_stats(&path, None, &Metrics::default(), &mut loaded, None).unwrap();
+        load_stats(&path, &Metrics::default(), &mut loaded, None).unwrap();
         let label = "a".repeat(60);
         let key = format!("{:05}.{label}.{label}.example.", 7_999);
         assert_eq!(
@@ -919,10 +983,10 @@ mod tests {
             let client = format!("{client}/127").parse().unwrap();
             top.clients.insert(client, u64::MAX);
         }
-        save_stats(&path, Totals::default(), &top).unwrap();
+        save_stats(&path, Totals::default(), &top, None).unwrap();
         let size = std::fs::metadata(&path).unwrap().len();
         let mut loaded = TopCounters::default();
-        load_stats(&path, None, &Metrics::default(), &mut loaded, None).unwrap();
+        load_stats(&path, &Metrics::default(), &mut loaded, None).unwrap();
         assert!(size <= MAX_STATS_LINE as u64, "{size} > {MAX_STATS_LINE}");
         assert_eq!(loaded.domains.len(), cap);
         assert_eq!(loaded.blocked.len(), cap);
@@ -939,16 +1003,16 @@ mod tests {
             total: expected,
             ..Totals::default()
         });
-        save_stats(&path, metrics.snapshot(), &TopCounters::default()).unwrap();
+        save_stats(&path, metrics.snapshot(), &TopCounters::default(), None).unwrap();
 
         let restored = Metrics::default();
-        load_stats(&path, None, &restored, &mut TopCounters::default(), None).unwrap();
+        load_stats(&path, &restored, &mut TopCounters::default(), None).unwrap();
         assert_eq!(restored.snapshot().total, expected);
     }
 
     #[test]
     fn the_stats_line_skips_unknown_names_and_rejects_malformed_known_ones() {
-        let current = stats_json(Totals::default(), &TopCounters::default());
+        let current = stats_json(Totals::default(), &TopCounters::default(), None);
         let parse = |text: &str| parse_stats(&json::parse(text).unwrap());
         for read in [
             current.clone(),
@@ -969,8 +1033,42 @@ mod tests {
             current.replacen(r#""metrics":{"#, r#""metrics":[],"old":{"#, 1),
             current.replacen(r#""by_transport":{"#, r#""by_transport":[],"old":{"#, 1),
             current.replacen(r#""clients":[]"#, r#""clients":{}"#, 1),
+            current.replacen("{", r#"{"handover":7,"#, 1),
         ] {
             assert!(parse(&malformed).is_err(), "{malformed}");
+        }
+        let marked = stats_json(Totals::default(), &TopCounters::default(), Some(u64::MAX));
+        assert_eq!(
+            parse(&marked).map(|saved| saved.handover),
+            Ok(Some(u64::MAX))
+        );
+    }
+
+    #[test]
+    /// The stats file the process handing over could not read goes over with the mark its
+    /// successor's saves carry.
+    fn an_unread_stats_file_goes_over_with_its_mark() {
+        let unread = UnreadStats {
+            path: PathBuf::from("dir/stats \"x\".json"),
+            handover: u64::MAX,
+        };
+        let line = stats_json(Totals::default(), &TopCounters::default(), None);
+        let none = VecDeque::new();
+        let state = encode_carried(&line, Some(&unread), None, 0, &none, &none, usize::MAX);
+        let read = decode_carried(&state).unwrap().unread.unwrap();
+        assert_eq!((read.path, read.handover), (unread.path, u64::MAX));
+
+        let header = r#"{"next_event_id":"3","#;
+        let marked =
+            |unread: &str| CARRIED_LINES.replacen(header, &format!("{header}{unread},"), 1);
+        let records = [(1, "a.example"), (2, "b.example")];
+        for broken in [
+            r#""unread_stats":{"path":"s.json","handover":7}"#,
+            r#""unread_stats":{"path":"s.json"}"#,
+            r#""unread_stats":{"path":1,"handover":"7"}"#,
+        ] {
+            let state = carried(&marked(broken), &records);
+            assert!(decode_carried(&state).is_err(), "{broken}");
         }
     }
 
@@ -994,7 +1092,7 @@ mod tests {
         let mut top = TopCounters::default();
         top.domains
             .insert(Name::from_str("kept.example.").expect("테스트용 이름"), 2);
-        load_stats(&path, None, &metrics, &mut top, None).unwrap();
+        load_stats(&path, &metrics, &mut top, None).unwrap();
 
         assert_eq!(metrics.snapshot(), kept);
         assert_eq!(

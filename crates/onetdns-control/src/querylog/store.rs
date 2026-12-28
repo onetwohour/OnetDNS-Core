@@ -19,8 +19,10 @@ use onetdns_core::SnapshotCell;
 use onetdns_security::siphash::SipHasher13;
 
 use super::record::{self, Frame, RecordView};
-use super::LogQuery;
 use crate::metrics::AnonymizePrefixes;
+
+mod search;
+pub(crate) use search::{search, Hits, Scan};
 
 const DATA_MAGIC: [u8; 8] = *b"ONETQLOG";
 const INDEX_MAGIC: [u8; 8] = *b"ONETQIDX";
@@ -46,7 +48,8 @@ const BLOOM_BITS_PER_ITEM: usize = 10;
 const BLOOM_PROBES: u32 = 4;
 const ITEM_CLIENT: u8 = 1;
 const ITEM_SUFFIX: u8 = 2;
-/// Mask marker: every readable record is masked to at most the prefix lengths in it.
+/// Mask marker: every record on disk, readable or not, is masked to at most the prefix lengths in
+/// it.
 const MASKED_FILE: &str = "masked";
 /// Held while the store is open, so a second process cannot open it. Never deleted: a process that
 /// created it anew would hold a lock of its own.
@@ -63,6 +66,11 @@ impl Limits {
     /// Small limits get small segments, or one segment would be most of the allowance.
     fn segment_bytes(&self) -> u64 {
         (self.max_bytes / 4).clamp(1 << 20, SEGMENT_MAX)
+    }
+
+    /// Whether a record from `ts_us` is past retention at `now_us`.
+    fn expired(&self, ts_us: u64, now_us: u64) -> bool {
+        self.retention_us > 0 && ts_us < now_us.saturating_sub(self.retention_us)
     }
 }
 
@@ -153,6 +161,11 @@ impl SegmentMeta {
 
     fn is_empty(&self) -> bool {
         self.data_len <= FILE_HEADER
+    }
+
+    /// Whether it holds records and all of them are past retention.
+    fn expired(&self, limits: Limits, now_us: u64) -> bool {
+        !self.is_empty() && limits.expired(self.ts_max(), now_us)
     }
 
     /// The index up to the last bloom filter.
@@ -755,6 +768,48 @@ fn read_index(
     Some((blocks, at as u64))
 }
 
+/// A segment that could not be read at open. The limits, the mask, and a clear still remove it.
+struct Unreadable {
+    first_id: u64,
+    /// Of both files.
+    bytes: u64,
+    /// When its data file last changed, which stands in for its records' times.
+    modified_us: u64,
+    /// The marker at open, which covers every record on disk.
+    masked: Option<AnonymizePrefixes>,
+}
+
+impl Unreadable {
+    /// One whose times cannot be read counts as past any retention.
+    fn at(
+        dir: &Path,
+        first_id: u64,
+        data: &fs::Metadata,
+        masked: Option<AnonymizePrefixes>,
+    ) -> Self {
+        let (_, index) = segment_paths(dir, first_id, "");
+        let modified_us = data
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |since| {
+                u64::try_from(since.as_micros()).unwrap_or(u64::MAX)
+            });
+        Unreadable {
+            first_id,
+            bytes: data.len() + fs::metadata(index).map_or(0, |index| index.len()),
+            modified_us,
+            masked,
+        }
+    }
+
+    fn remove(&self, dir: &Path) -> io::Result<()> {
+        let (data, index) = segment_paths(dir, self.first_id, "");
+        remove_if_present(&data)?;
+        remove_if_present(&index)
+    }
+}
+
 /// Owns the files; only the writer thread holds it.
 pub(crate) struct Store {
     dir: PathBuf,
@@ -762,8 +817,8 @@ pub(crate) struct Store {
     closed: Vec<Arc<SegmentMeta>>,
     /// First ids of the closed segments that may not be on disk yet; each sync tries them again.
     unsynced: Vec<u64>,
-    /// First ids of the segments that could not be read at open. They stay until a clear.
-    unreadable: Vec<u64>,
+    /// Older than every segment opened since, in order.
+    unreadable: Vec<Unreadable>,
     current: Option<SegmentFiles>,
     catalog: Arc<SnapshotCell<Catalog>>,
     next_id: u64,
@@ -783,9 +838,9 @@ pub(crate) struct Unsaved {
 
 impl Store {
     /// Opens the directory, creating it private when missing. A segment that cannot be read is
-    /// left as it is and reported; when that is the newest and holds records, where the ids end is
-    /// not known, so the store does not open. Fails while another store has the directory open, in
-    /// this process or another.
+    /// reported and left until a limit, a mask or a clear removes it; when that is the newest and
+    /// holds records, where the ids end is not known, so the store does not open. Fails while
+    /// another store has the directory open, in this process or another.
     pub(crate) fn open(dir: &Path, limits: Limits) -> io::Result<(Self, Vec<String>)> {
         crate::persist::create_dir_private(dir)?;
         let lock = FileLock::try_new(&dir.join(LOCK_FILE))?.ok_or_else(|| {
@@ -801,12 +856,14 @@ impl Store {
         let mut unreadable = Vec::new();
         let mut current = None;
         let count = data_ids.len();
+        let newest_name = data_ids.last().copied().unwrap_or(0);
         for (position, first_id) in data_ids.into_iter().enumerate() {
             let newest = position + 1 == count;
             let (data, index) = segment_paths(dir, first_id, "");
             // One with no more than a header holds no record. The newest stays if it can be read,
             // as its name is where the ids go on.
-            let holds_none = fs::metadata(&data)?.len() <= FILE_HEADER;
+            let metadata = fs::metadata(&data)?;
+            let holds_none = metadata.len() <= FILE_HEADER;
             let recovered = if holds_none && !newest {
                 Err(invalid("no records"))
             } else {
@@ -831,11 +888,13 @@ impl Store {
                     return Err(io::Error::new(error.kind(), format!("{newest}: {error}")));
                 }
                 Err(error) => {
-                    unreadable.push(first_id);
+                    unreadable.push(Unreadable::at(dir, first_id, &metadata, masked));
                     problems.push(format!("{}: {error}", data.display()));
                 }
             }
         }
+        // Every segment before the newest ends by its name, so ids go on from there even after it
+        // is deleted for holding no record.
         let next_id = current
             .as_ref()
             .map(|files: &SegmentFiles| files.meta().end_id())
@@ -844,7 +903,8 @@ impl Store {
                     .last()
                     .map(|segment: &Arc<SegmentMeta>| segment.end_id())
             })
-            .unwrap_or(0);
+            .unwrap_or(0)
+            .max(newest_name);
         let store = Self {
             dir: dir.to_path_buf(),
             limits,
@@ -869,6 +929,7 @@ impl Store {
 
     fn holds_records(&self) -> bool {
         !self.closed.is_empty()
+            || !self.unreadable.is_empty()
             || self
                 .current
                 .as_ref()
@@ -1027,47 +1088,86 @@ impl Store {
     pub(crate) fn tick(&mut self, now_us: u64) -> io::Result<()> {
         let mut result = self.sync();
         let limits = self.limits;
-        let cutoff = now_us.saturating_sub(limits.retention_us);
-        let expired = |segment: &SegmentMeta| {
-            limits.retention_us > 0 && !segment.is_empty() && segment.ts_max() < cutoff
-        };
         // An open segment heavier than a lowered limit closes too, so that it can go.
         if self.current.as_ref().is_some_and(|files| {
             let meta = files.meta();
-            expired(&meta) || meta.bytes() > limits.max_bytes
+            meta.expired(limits, now_us) || meta.bytes() > limits.max_bytes
         }) {
             result = result.and(self.rotate());
         }
-        let mut total = self
-            .closed
-            .iter()
-            .map(|segment| segment.bytes())
-            .sum::<u64>()
+        result.and(self.trim(now_us))
+    }
+
+    /// Deletes, oldest first, what is over the size limit, whether it can be read or not, and the
+    /// closed segments past retention or empty. One that cannot be read goes by its file's age.
+    /// Stops at the first that cannot be deleted.
+    fn trim(&mut self, now_us: u64) -> io::Result<()> {
+        let limits = self.limits;
+        let closed = self.closed.iter().map(|segment| segment.bytes());
+        let unreadable = self.unreadable.iter().map(|segment| segment.bytes);
+        let mut total = closed.chain(unreadable).sum::<u64>()
             + self
                 .current
                 .as_ref()
                 .map_or(0, |files| files.data_len + files.index_len);
-        let mut removed = 0;
+        let dir = &self.dir;
+        let mut failed = None;
+        self.unreadable.retain(|segment| {
+            if failed.is_some() || !limits.expired(segment.modified_us, now_us) {
+                return true;
+            }
+            match segment.remove(dir) {
+                Ok(()) => {
+                    total -= segment.bytes;
+                    false
+                }
+                Err(error) => {
+                    failed = Some(error);
+                    true
+                }
+            }
+        });
+        if let Some(error) = failed {
+            return Err(error);
+        }
         let newest = self
             .closed
             .len()
             .saturating_sub(usize::from(self.current.is_none()));
-        for (position, segment) in self.closed.iter().enumerate() {
-            // An empty segment holds no record and goes, but the newest: a restart numbers on from
-            // its name.
-            let empty = segment.is_empty() && position < newest;
-            if total <= limits.max_bytes && !expired(segment) && !empty {
-                break;
+        let (mut closed, mut lost) = (0, 0);
+        let result = loop {
+            let segment = self.closed.get(closed);
+            let older = self.unreadable.get(lost).filter(|unreadable| {
+                total > limits.max_bytes
+                    && segment.is_none_or(|segment| unreadable.first_id < segment.first_id)
+            });
+            let removed = match (older, segment) {
+                (Some(unreadable), _) => unreadable.remove(dir).map(|()| {
+                    lost += 1;
+                    unreadable.bytes
+                }),
+                (None, Some(segment)) => {
+                    // An empty segment holds no record and goes, but the newest: a restart numbers
+                    // on from its name.
+                    let empty = segment.is_empty() && closed < newest;
+                    if total <= limits.max_bytes && !segment.expired(limits, now_us) && !empty {
+                        break Ok(());
+                    }
+                    remove_segment(segment).map(|()| {
+                        closed += 1;
+                        segment.bytes()
+                    })
+                }
+                (None, None) => break Ok(()),
+            };
+            match removed {
+                Ok(bytes) => total -= bytes,
+                Err(error) => break Err(error),
             }
-            if let Err(error) = remove_segment(segment) {
-                result = result.and(Err(error));
-                break;
-            }
-            total -= segment.bytes();
-            removed += 1;
-        }
-        if removed > 0 {
-            self.closed.drain(..removed);
+        };
+        self.unreadable.drain(..lost);
+        if closed > 0 {
+            self.closed.drain(..closed);
             self.publish();
         }
         result
@@ -1119,10 +1219,8 @@ impl Store {
         }
         let mut failed = None;
         let dir = &self.dir;
-        self.unreadable.retain(|first_id| {
-            let (data, index) = segment_paths(dir, *first_id, "");
-            let Err(error) = remove_if_present(&data).and_then(|()| remove_if_present(&index))
-            else {
+        self.unreadable.retain(|segment| {
+            let Err(error) = segment.remove(dir) else {
                 return false;
             };
             failed.get_or_insert(error);
@@ -1158,7 +1256,8 @@ impl Store {
         rotated.and(self.finish_mask())
     }
 
-    /// Rewrites the closed segments a mask is still due for, leaving those it already covers.
+    /// Rewrites the closed segments a mask is still due for and deletes those that cannot be read,
+    /// leaving those it already covers.
     pub(crate) fn finish_mask(&mut self) -> io::Result<()> {
         let Some((prefixes, below)) = self.mask_due else {
             return Ok(());
@@ -1185,6 +1284,21 @@ impl Store {
                 }
             }
         }
+        // One that cannot be read cannot be rewritten, so it goes. Those left are covered, so the
+        // marker below need not count them.
+        let dir = &self.dir;
+        self.unreadable.retain(|segment| {
+            if segment.masked.is_some_and(|masked| covers(masked, prefixes)) {
+                return true;
+            }
+            if let Err(error) = segment.remove(dir) {
+                failed.get_or_insert(error);
+                return true;
+            }
+            let path = segment_paths(dir, segment.first_id, "").0;
+            onetdns_core::warn!(event = "querylog.unreadable_removed", path = %path.display(), "Deleted an unreadable query log segment that could not be masked");
+            false
+        });
         if let Some(error) = failed {
             return Err(error);
         }
@@ -1306,148 +1420,6 @@ fn rewrite_masked(
     rewritten.data = segment.data.clone();
     rewritten.index = segment.index.clone();
     Ok(rewritten)
-}
-
-/// Matching records, newest first, in one buffer.
-#[derive(Debug, Default)]
-pub(crate) struct Hits {
-    ids: Vec<u64>,
-    ends: Vec<usize>,
-    bytes: Vec<u8>,
-}
-
-impl Hits {
-    pub(crate) fn push(&mut self, id: u64, record: &[u8]) {
-        self.bytes.extend_from_slice(record);
-        self.ids.push(id);
-        self.ends.push(self.bytes.len());
-    }
-
-    pub(crate) fn len(&self) -> usize {
-        self.ids.len()
-    }
-
-    pub(crate) fn iter(&self) -> impl Iterator<Item = (u64, RecordView<'_>)> {
-        let starts = std::iter::once(0).chain(self.ends.iter().copied());
-        self.ids
-            .iter()
-            .zip(starts.zip(&self.ends))
-            .filter_map(|(id, (start, end))| {
-                Some((*id, RecordView::parse(&self.bytes[start..*end])?))
-            })
-    }
-}
-
-/// Where a search stopped.
-#[derive(Debug, Default, PartialEq, Eq)]
-pub(crate) struct Scan {
-    /// Ids below this were not searched yet; None when nothing older is left.
-    pub(crate) next_before: Option<u64>,
-    pub(crate) bytes_read: u64,
-    /// Blocks that could not be read or did not check out, whose matches are missing.
-    pub(crate) unreadable: u32,
-}
-
-/// Reads newest first, adding each match to `hits` until it holds `limit` or until `budget` bytes
-/// were read. The first block is read whatever the budget, so every call makes progress.
-pub(crate) fn search(
-    catalog: &Catalog,
-    query: &LogQuery,
-    limit: usize,
-    budget: u64,
-    hits: &mut Hits,
-) -> Scan {
-    let mut scan = Scan::default();
-    let limit = limit.max(1);
-    let before = query.before.unwrap_or(u64::MAX);
-    let over = |read: u64, more: u64| read > 0 && read.saturating_add(more) > budget;
-    let mut text = Vec::new();
-    let mut buf = Vec::new();
-    for segment in catalog.segments.iter().rev() {
-        if segment.first_id >= before {
-            continue;
-        }
-        let items = query.bloom_items(segment.key);
-        let mut blooms: Option<Vec<u8>> = None;
-        let mut data: Option<File> = None;
-        for block in segment.blocks().rev() {
-            let summary = &block.summary;
-            if summary.count == 0 || summary.first_id >= before || !query.may_match(summary) {
-                continue;
-            }
-            let resume = Some(summary.end_id.min(before));
-            if !items.is_empty() && block.bloom_len > 0 {
-                if blooms.is_none() {
-                    let len = segment.bloom_end();
-                    if over(scan.bytes_read, len) {
-                        scan.next_before = resume;
-                        return scan;
-                    }
-                    scan.bytes_read += len;
-                    blooms = Some(read_range(&segment.index, len).unwrap_or_else(|_| {
-                        scan.unreadable += 1;
-                        Vec::new()
-                    }));
-                }
-                let at = block.bloom_at as usize;
-                let bloom = blooms
-                    .as_deref()
-                    .and_then(|blooms| blooms.get(at..at + block.bloom_len as usize));
-                // A filter that could not be read cannot rule the block out.
-                if bloom.is_some_and(|bloom| !items.iter().all(|item| bloom_has(bloom, *item))) {
-                    continue;
-                }
-            }
-            if over(scan.bytes_read, block.len) {
-                scan.next_before = resume;
-                return scan;
-            }
-            scan.bytes_read += block.len;
-            let Ok(bytes) = read_block(&mut data, &segment.data, block, &mut buf) else {
-                scan.unreadable += 1;
-                continue;
-            };
-            let mut found = Vec::new();
-            let good = walk_chunks(segment.key, bytes, |id, record| {
-                if id < before && query.matches(&record, &mut text) {
-                    found.push((id, record));
-                }
-            });
-            if good != bytes.len() {
-                scan.unreadable += 1;
-            }
-            for (id, record) in found.into_iter().rev() {
-                hits.push(id, record.bytes());
-                if hits.len() >= limit {
-                    scan.next_before = Some(id);
-                    return scan;
-                }
-            }
-        }
-    }
-    scan
-}
-
-fn read_range(path: &Path, len: u64) -> io::Result<Vec<u8>> {
-    let mut out = Vec::new();
-    File::open(path)?.take(len).read_to_end(&mut out)?;
-    Ok(out)
-}
-
-fn read_block<'b>(
-    file: &mut Option<File>,
-    path: &Path,
-    block: &BlockMeta,
-    buf: &'b mut Vec<u8>,
-) -> io::Result<&'b [u8]> {
-    let file = match file {
-        Some(file) => file,
-        None => file.insert(File::open(path)?),
-    };
-    file.seek(SeekFrom::Start(block.offset))?;
-    buf.clear();
-    file.take(block.len).read_to_end(buf)?;
-    Ok(buf)
 }
 
 #[cfg(test)]

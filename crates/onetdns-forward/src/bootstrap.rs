@@ -1,7 +1,6 @@
 //! Resolving a host name through bootstrap servers instead of this server's own resolver, for the
 //! hosts the server itself connects to: upstreams and list downloads.
 
-use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
@@ -38,13 +37,12 @@ fn resolve_via(
     }
     let deadline = deadline_after(timeout);
     let mut current = Name::from_str(host).ok()?;
-    let mut seen = HashSet::new();
+    // One budget for the whole chain, however many responses it takes. Each step spends at least
+    // one alias, so a loop ends too.
+    let mut aliases_left = MAX_ALIASES;
     let mut chain_ttl: Option<u32> = None;
-    for _ in 0..8 {
-        if !seen.insert(current.canonical_key()) {
-            return None;
-        }
-        let mut cname: Option<(Name, u32)> = None;
+    loop {
+        let mut cname: Option<(Name, u32, usize)> = None;
         for (round, qtype) in [RecordType::A, RecordType::AAAA].into_iter().enumerate() {
             let q = Message::query(0, current.clone(), qtype);
             for (index, &server) in servers.iter().enumerate() {
@@ -59,50 +57,51 @@ fn resolve_via(
                 let Ok(resp) = query_server(server, &q, share) else {
                     continue;
                 };
-                let (address, next) = bootstrap_answer(&resp, &current, qtype);
+                let (address, next) = bootstrap_answer(&resp, &current, qtype, aliases_left);
                 if let Some((address, ttl)) = address {
                     return Some((address, chain_ttl.map_or(ttl, |previous| previous.min(ttl))));
                 }
-                if let Some((next, ttl)) = next {
+                if let Some((next, ttl, followed)) = next {
                     match &mut cname {
-                        Some((existing, existing_ttl)) if existing.eq_ignore_case(&next) => {
+                        Some((existing, existing_ttl, existing_followed))
+                            if existing.eq_ignore_case(&next) =>
+                        {
                             *existing_ttl = (*existing_ttl).min(ttl);
+                            *existing_followed = (*existing_followed).max(followed);
                         }
                         Some(_) => return None,
-                        None => cname = Some((next, ttl)),
+                        None => cname = Some((next, ttl, followed)),
                     }
                 }
             }
         }
-        let (next, ttl) = cname?;
+        let (next, ttl, followed) = cname?;
+        aliases_left -= followed;
         chain_ttl = Some(chain_ttl.map_or(ttl, |previous| previous.min(ttl)));
         current = next;
     }
-    None
 }
 
-/// Collects addresses only for names on the alias chain; a response whose chains disagree is
-/// discarded whole.
+/// Collects addresses only for names on the alias chain, following at most `limit` aliases. A
+/// response whose chains disagree or run past the limit is discarded whole. Where the chain ends
+/// comes with the lowest TTL on the way and the number of aliases followed.
 fn bootstrap_answer(
     response: &Message,
     start: &onetdns_proto::Name,
     qtype: onetdns_proto::RecordType,
+    limit: usize,
 ) -> (
     Option<(std::net::IpAddr, u32)>,
-    Option<(onetdns_proto::Name, u32)>,
+    Option<(onetdns_proto::Name, u32, usize)>,
 ) {
     use onetdns_proto::{RData, RecordType, ResponseCode};
     if response.header.rcode != ResponseCode::NoError.0 {
         return (None, None);
     }
     let mut current = start.clone();
-    let mut seen = HashSet::new();
     let mut cname = None;
     let mut chain_ttl: Option<u32> = None;
-    for _ in 0..=MAX_ALIASES {
-        if !seen.insert(current.canonical_key()) {
-            return (None, None);
-        }
+    for followed in 0..=limit {
         let next = match next_alias(&current, onetdns_proto::DnsClass::IN, &response.answers) {
             Ok(next) => next.map(|alias| alias.target().clone()),
             Err(_) => return (None, None),
@@ -126,6 +125,9 @@ fn bootstrap_answer(
         let Some(next) = next else {
             break;
         };
+        if followed == limit {
+            return (None, None);
+        }
         let Some(ttl) = response
             .answers
             .iter()
@@ -141,7 +143,7 @@ fn bootstrap_answer(
         };
         let effective_ttl = chain_ttl.map_or(ttl, |previous| previous.min(ttl));
         chain_ttl = Some(effective_ttl);
-        cname = Some((next.clone(), effective_ttl));
+        cname = Some((next.clone(), effective_ttl, followed + 1));
         current = next;
     }
     (None, cname)
@@ -176,16 +178,16 @@ mod tests {
             RData::A(Ipv4Addr::new(192, 0, 2, 53)),
         ));
 
-        let (address, cname) = bootstrap_answer(&response, &start, RecordType::A);
+        let (address, cname) = bootstrap_answer(&response, &start, RecordType::A, MAX_ALIASES);
         assert_eq!(address, Some(("192.0.2.53".parse().unwrap(), 7)));
-        let (cname, ttl) = cname.unwrap();
+        let (cname, ttl, followed) = cname.unwrap();
         assert_eq!(cname.to_ascii_lower(), "edge.example");
-        assert_eq!(ttl, 7);
+        assert_eq!((ttl, followed), (7, 1));
 
         response.answers.remove(1);
         response.answers.remove(1);
         assert_eq!(
-            bootstrap_answer(&response, &start, RecordType::A),
+            bootstrap_answer(&response, &start, RecordType::A, MAX_ALIASES),
             (None, None)
         );
     }
@@ -204,7 +206,7 @@ mod tests {
             response
                 .answers
                 .push(Record::new(link(aliases), 60, address));
-            bootstrap_answer(&response, &link(0), RecordType::A).0
+            bootstrap_answer(&response, &link(0), RecordType::A, MAX_ALIASES).0
         };
         assert!(
             chain(MAX_ALIASES).is_some(),
@@ -230,7 +232,7 @@ mod tests {
             .answers
             .push(Record::new(start.clone(), 60, RData::Cname(second)));
         assert_eq!(
-            bootstrap_answer(&response, &start, RecordType::A),
+            bootstrap_answer(&response, &start, RecordType::A, MAX_ALIASES),
             (None, None)
         );
 
@@ -241,8 +243,60 @@ mod tests {
             RData::A(Ipv4Addr::new(192, 0, 2, 53)),
         ));
         assert_eq!(
-            bootstrap_answer(&response, &start, RecordType::A),
+            bootstrap_answer(&response, &start, RecordType::A, MAX_ALIASES),
             (None, None)
+        );
+    }
+
+    /// Answers `n<i>.example` with the aliases from it to `n<i + per>`, or to `n<end>` and its
+    /// address.
+    fn alias_server(per: usize, end: usize) -> SocketAddr {
+        let link = |index: usize| Name::from_str(&format!("n{index}.example")).unwrap();
+        let socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
+        let addr = socket.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 512];
+            while let Ok((len, from)) = socket.recv_from(&mut buf) {
+                let request = Message::parse(&buf[..len]).unwrap();
+                let question = &request.questions[0];
+                let name = question.name.to_ascii_lower();
+                let start: usize = name[1..name.find('.').unwrap()].parse().unwrap();
+                let mut response = Message::default();
+                response.header.id = request.header.id;
+                response.header.response = true;
+                response.questions = request.questions.clone();
+                let last = (start + per).min(end);
+                for index in start..last {
+                    let alias = RData::Cname(link(index + 1));
+                    response.answers.push(Record::new(link(index), 60, alias));
+                }
+                if last == end && question.qtype == RecordType::A {
+                    let address = RData::A(Ipv4Addr::new(192, 0, 2, 53));
+                    response.answers.push(Record::new(link(end), 60, address));
+                }
+                let _ = socket.send_to(&response.try_encode().unwrap(), from);
+            }
+        });
+        addr
+    }
+
+    #[test]
+    /// Each response stays within the limit, so only one count over the chain catches it.
+    fn the_alias_limit_covers_the_chain_across_responses() {
+        let resolve = |end| {
+            resolve_via(
+                "n0.example",
+                &[alias_server(3, end)],
+                Duration::from_secs(5),
+            )
+        };
+        assert!(
+            resolve(MAX_ALIASES).is_some(),
+            "응답 여러 개에 걸친 별칭 {MAX_ALIASES}개 끝의 주소를 버렸습니다"
+        );
+        assert!(
+            resolve(MAX_ALIASES + 1).is_none(),
+            "응답을 넘어 한도보다 많은 별칭을 따라갔습니다"
         );
     }
 

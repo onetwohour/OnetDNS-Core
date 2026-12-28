@@ -3,7 +3,7 @@
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Condvar, Mutex, PoisonError, RwLock};
+use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock, PoisonError, RwLock};
 use std::time::Duration;
 
 use onetdns_core::MutexExt;
@@ -15,10 +15,10 @@ use super::recorder::{RecorderOpts, COLLECTOR_GONE};
 use super::retention_cutoff_us;
 use super::save::{flush_stats, PersistOpts, PersistWarnings};
 use super::store::{continues, initial_log, open_store, warn_store_unusable};
-use super::subscription::{CopiedRecords, QuerySubscription};
+use super::subscription::{CopiedRecords, LastRead, QuerySubscription};
 use super::top::{TopCounters, TopLists};
 use super::totals::{Metrics, Totals};
-use crate::persist::SavedStats;
+use crate::persist::{SavedStats, UnreadStats};
 use crate::querylog::recent::RecentLog;
 use crate::querylog::store::{search, Hits, Scan, Store};
 use crate::querylog::writer::{self, DiskLog};
@@ -43,6 +43,9 @@ pub struct Stats {
     /// Its stats file changes only on the collector, which alone saves it.
     persist: Arc<RwLock<PersistOpts>>,
     pub(super) unread: Arc<Mutex<Option<Unread>>>,
+    /// The mark of the handover that gave this process a stats file its predecessor could not read.
+    /// Every save carries it.
+    pub(super) handover: Arc<OnceLock<u64>>,
     /// Told when `persist` changes, as it schedules the saves.
     collector: mpsc::SyncSender<CollectorEvent>,
 
@@ -56,6 +59,23 @@ pub struct Stats {
 pub(super) struct Unread {
     pub(super) path: PathBuf,
     pub(super) base: Option<SavedStats>,
+    /// Handed over unread with this mark and these counts. A file carrying the mark was written by
+    /// the successor after it read the file, so it holds them too.
+    pub(super) handed: Option<(u64, SavedStats)>,
+}
+
+impl Unread {
+    /// What `saved`, the counts the file holds now, has that memory does not.
+    fn beyond_memory(&self, saved: SavedStats) -> SavedStats {
+        let base = match &self.handed {
+            Some((handover, handed)) if saved.handover == Some(*handover) => Some(handed),
+            _ => self.base.as_ref(),
+        };
+        match base {
+            Some(base) => saved.since(base),
+            None => saved,
+        }
+    }
 }
 
 /// A change of where statistics and the query log are saved, of which what could fail is done.
@@ -90,7 +110,7 @@ impl Stats {
         let mut top = TopCounters::default();
         let unread = Mutex::new(None);
         if let Some(path) = &persist.stats_file {
-            let loaded = crate::persist::load_stats(path, None, &metrics, &mut top, opts.anonymize);
+            let loaded = crate::persist::load_stats(path, &metrics, &mut top, opts.anonymize);
             if let Err(error) = loaded {
                 mark_unread(&unread, path, &error);
             }
@@ -130,6 +150,7 @@ impl Stats {
             anonymize: Arc::new(AnonymizeState::new(opts.anonymize)),
             persist: Arc::new(RwLock::new(persist)),
             unread: Arc::new(unread),
+            handover: Arc::default(),
             collector,
             disk: Arc::new(Mutex::new(disk)),
         }
@@ -278,18 +299,19 @@ impl Stats {
     pub(super) fn save_file(&self, path: &Path, counted: Totals) -> std::io::Result<()> {
         let mut unread = self.unread.lock_recover();
         if let Some(pending) = unread.as_ref().filter(|pending| pending.path == path) {
-            crate::persist::load_stats(
-                path,
-                pending.base.as_ref(),
-                &self.metrics,
-                &mut self.top.lock_recover(),
-                self.anonymize.load(),
-            )?;
+            if let Some(saved) = crate::persist::read_stats(path)? {
+                let top = &mut self.top.lock_recover();
+                let masked = self.anonymize.load();
+                pending
+                    .beyond_memory(saved)
+                    .add_to(&self.metrics, top, masked);
+            }
             *unread = None;
         }
         drop(unread);
         let totals = self.metrics.total_of(counted);
-        crate::persist::save_stats(path, totals, &self.top.lock_recover())
+        let handover = self.handover.get().copied();
+        crate::persist::save_stats(path, totals, &self.top.lock_recover(), handover)
     }
 
     /// Writes the stats file the settings name, if any, as `save_file` does.
@@ -452,8 +474,13 @@ impl Stats {
 
     /// Gives the stats file up to a successor, with `counted` as what the shards counted, and
     /// returns the totals handed over. The file gets the last state; taking it back adds only what
-    /// it holds beyond what was handed over, which a successor saves with its own.
-    pub(super) fn release_file(&self, counted: Totals, warnings: &mut PersistWarnings) -> Totals {
+    /// it holds beyond what was handed over, which a successor saves with its own. A file never
+    /// read goes over as such, with a mark for the successor's saves.
+    pub(super) fn release_file(
+        &self,
+        counted: Totals,
+        warnings: &mut PersistWarnings,
+    ) -> (Totals, Option<UnreadStats>) {
         let path = self
             .persist
             .write()
@@ -465,18 +492,28 @@ impl Stats {
         }
         // Read after the save, so the file holds no count past these.
         let totals = self.metrics.total_of(counted);
-        if let Some(path) = path {
-            let mut unread = self.unread.lock_recover();
-            // One still unread holds counts memory does not have, and stays so.
-            if unread.as_ref().is_none_or(|pending| pending.path != path) {
-                let base = SavedStats::of(totals, &self.top.lock_recover());
+        let Some(path) = path else {
+            return (totals, None);
+        };
+        let handed = SavedStats::of(totals, &self.top.lock_recover());
+        let mut unread = self.unread.lock_recover();
+        match unread.as_mut().filter(|pending| pending.path == path) {
+            Some(pending) if pending.base.is_none() && pending.handed.is_none() => {
+                let handover = u64::from_ne_bytes(onetdns_core::random_array());
+                pending.handed = Some((handover, handed));
+                (totals, Some(UnreadStats { path, handover }))
+            }
+            // A successor writes over it, so taking it back adds what it saved; what the file held
+            // past memory, from one taken back unread, is lost rather than counted twice.
+            _ => {
                 *unread = Some(Unread {
                     path,
-                    base: Some(base),
+                    base: Some(handed),
+                    handed: None,
                 });
+                (totals, None)
             }
         }
-        totals
     }
 
     /// Keeps the query log records trimmed from memory until a store opens, for a successor that
@@ -541,11 +578,11 @@ impl Stats {
         }
     }
 
-    /// Replays what was missed after `last_id` first, or the whole ring without one. If some of
-    /// that is already gone, it says so; skipping silently, the subscriber would not know anything
-    /// was lost.
-    pub fn subscribe_after(&self, last_id: Option<u64>) -> QuerySubscription {
-        QuerySubscription::after(self, last_id)
+    /// Replays what was missed after `last` first, or the whole ring without one. If some of that
+    /// is already gone, it says so; skipping silently, the subscriber would not know anything was
+    /// lost.
+    pub fn subscribe_after(&self, last: Option<LastRead>) -> QuerySubscription {
+        QuerySubscription::after(self, last)
     }
 
     /// Logged queries older than this have expired; 0 while they are kept however old.
@@ -569,6 +606,7 @@ pub(super) fn mark_unread(unread: &Mutex<Option<Unread>>, path: &Path, error: &s
     *unread.lock_recover() = Some(Unread {
         path: path.to_path_buf(),
         base: None,
+        handed: None,
     });
 }
 

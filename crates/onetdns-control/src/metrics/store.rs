@@ -30,7 +30,7 @@ impl StoreOpts {
 pub(super) fn open_store(opts: &StoreOpts) -> std::io::Result<Store> {
     let (store, problems) = Store::open(&opts.dir, opts.limits())?;
     for problem in problems {
-        onetdns_core::warn!(event = "querylog.segment_unreadable", %problem, "Skipping an unreadable query log segment; it is left in place");
+        onetdns_core::warn!(event = "querylog.segment_unreadable", %problem, "Skipping an unreadable query log segment");
     }
     Ok(store)
 }

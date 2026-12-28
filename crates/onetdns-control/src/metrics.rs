@@ -31,7 +31,7 @@ pub use recorder::{PendingResponse, QueryName, Recorder, RecorderOpts, RequestTi
 pub use save::PersistOpts;
 pub use stats::{PersistChange, Stats};
 pub use store::StoreOpts;
-pub use subscription::QuerySubscription;
+pub use subscription::{LastRead, QuerySubscription};
 pub(crate) use top::{ClientNet, TOP_CAP};
 pub use top::{TopCounters, TopLists};
 pub use totals::{Metrics, Totals};

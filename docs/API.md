@@ -282,7 +282,7 @@ Query statistics, recent queries, the dashboard stream, Prometheus metrics, and 
 
 #### `GET /v1/dashboard/ws`
 
-Sends query events, stats, top entries, and job status over one connection. Uses the onetdns.v1 subprotocol; pass resume.&lt;event_id&gt; to resume after reconnecting.
+Sends query events, stats, top entries, and job status over one connection. Uses the onetdns.v1 subprotocol; pass resume.&lt;event_id&gt;.&lt;ts_ms&gt; of the last event read to resume after reconnecting.
 
 | Status | Response |
 |---|---|

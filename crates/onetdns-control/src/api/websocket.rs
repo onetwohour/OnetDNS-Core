@@ -15,7 +15,7 @@ use super::http::write_simple;
 use super::serve::{ConnectionEnd, CONTROL_CONNECTION_STACK_BYTES, CONTROL_WRITE_TIMEOUT_SECS};
 use super::stats::{event_json, metrics_only_json, stats_history_json, top_json};
 use super::AppState;
-use crate::metrics::{GraphRange, QuerySubscription};
+use crate::metrics::{GraphRange, LastRead, QuerySubscription};
 
 const WEBSOCKET_GUID: &[u8] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 /// The longest payload a browser frame may carry. RFC 6455 holds control frames to 125 bytes, and
@@ -107,8 +107,13 @@ pub(super) fn handle_dashboard_websocket(
     let resume = offered
         .iter()
         .find_map(|value| value.strip_prefix("resume."))
-        .and_then(|value| value.parse::<u64>().ok())
-        .filter(|value| *value > 0);
+        .and_then(|value| {
+            let (id, ts_ms) = value.split_once('.')?;
+            Some(LastRead {
+                id: id.parse().ok()?,
+                ts_ms: ts_ms.parse().ok()?,
+            })
+        });
     let peer = caller.label();
     let audit = |role: Option<Role>, status: u16| {
         let actor = audit_actor(&st.auth, token, session);
@@ -709,22 +714,22 @@ mod tests {
         });
     }
 
-    /// Sends the upgrade request with the admin token and reads the 101 response.
-    fn open_dashboard(addr: SocketAddr) -> TcpStream {
+    /// Sends the upgrade request with the admin token and `protocols`, and reads the 101 response.
+    fn open_dashboard(addr: SocketAddr, protocols: &str) -> TcpStream {
         let mut ws = TcpStream::connect(addr).expect("connect websocket client");
         ws.set_read_timeout(Some(Duration::from_secs(5)))
             .expect("set websocket read timeout");
         ws.write_all(
-            concat!(
-                "GET /v1/dashboard/ws HTTP/1.1\r\n",
-                "Host: localhost\r\n",
-                "Upgrade: websocket\r\n",
-                "Connection: Upgrade\r\n",
-                "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n",
-                "Sec-WebSocket-Version: 13\r\n",
-                "Sec-WebSocket-Protocol: onetdns.v1\r\n",
-                "Authorization: Bearer adm\r\n",
-                "\r\n"
+            format!(
+                "GET /v1/dashboard/ws HTTP/1.1\r\n\
+                 Host: localhost\r\n\
+                 Upgrade: websocket\r\n\
+                 Connection: Upgrade\r\n\
+                 Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+                 Sec-WebSocket-Version: 13\r\n\
+                 Sec-WebSocket-Protocol: {protocols}\r\n\
+                 Authorization: Bearer adm\r\n\
+                 \r\n"
             )
             .as_bytes(),
         )
@@ -842,7 +847,8 @@ mod tests {
     }
 
     #[test]
-    /// The dashboard first gets what it missed as replay, then queries as they come.
+    /// The dashboard first gets what it missed as replay, then queries as they come. Reconnecting
+    /// with the last query it read, it gets only those after.
     fn the_dashboard_websocket_replays_then_follows_the_query_log() {
         let mut st = test_state("adm", "ro");
         let (recorder, stats) = channel(8, 100, 0, RecorderOpts::default(), PersistOpts::default());
@@ -864,14 +870,19 @@ mod tests {
             assert!(Instant::now() < deadline, "기록이 최근 로그에 닿지 않았다");
             std::thread::sleep(Duration::from_millis(5));
         }
+        let before = st.stats.recent(1).remove(0);
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind test listener");
         let addr = listener.local_addr().expect("test listener address");
+        let close = |mut ws: TcpStream| {
+            ws.write_all(&[0x88, 0x82, 0x01, 0x02, 0x03, 0x04, 0x02, 0xEA])
+                .expect("write websocket close frame");
+        };
 
         std::thread::scope(|scope| {
             let server = scope.spawn(|| {
                 let _ = handle_conn(deadline_accept(&listener), &st);
             });
-            let mut ws = open_dashboard(addr);
+            let mut ws = open_dashboard(addr, "onetdns.v1");
             let hello = next_text_frame(&mut ws);
             assert!(
                 hello.contains("\"type\":\"hello\",\"replay_gap\":false"),
@@ -903,10 +914,22 @@ mod tests {
                 }
             };
             assert!(history.contains("\"range_secs\":300"), "{history}");
+            close(ws);
+            server.join().expect("join test server");
 
-            ws.write_all(&[0x88, 0x82, 0x01, 0x02, 0x03, 0x04, 0x02, 0xEA])
-                .expect("write websocket close frame");
-            drop(ws);
+            let server = scope.spawn(|| {
+                let _ = handle_conn(deadline_accept(&listener), &st);
+            });
+            let resume = format!("onetdns.v1, resume.{}.{}", before.id, before.ts_ms);
+            let mut ws = open_dashboard(addr, &resume);
+            let hello = next_text_frame(&mut ws);
+            assert!(hello.contains("\"replay_gap\":false"), "{hello}");
+            let replay = next_text_frame(&mut ws);
+            assert!(
+                replay.contains("after.example"),
+                "읽은 기록 다음부터 보내지 않았다: {replay}"
+            );
+            close(ws);
             server.join().expect("join test server");
         });
     }
@@ -942,7 +965,7 @@ mod tests {
                 let server = scope.spawn(|| {
                     let _ = handle_conn_until(deadline_accept(&listener), &st, &end);
                 });
-                let mut ws = open_dashboard(addr);
+                let mut ws = open_dashboard(addr, "onetdns.v1");
                 next_text_frame(&mut ws);
                 interrupt(&st, &drain);
                 let deadline = Instant::now() + Duration::from_secs(5);

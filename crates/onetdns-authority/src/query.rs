@@ -1,6 +1,7 @@
 //! How one zone answers a query: referrals, CNAME and DNAME chains, wildcards and negative
 //! answers.
 
+use onetdns_proto::alias::MAX_ALIASES;
 use onetdns_proto::name::parent_canonical_key;
 use onetdns_proto::{Name, RData, Record, RecordType};
 
@@ -221,13 +222,15 @@ impl Zone {
         }
     }
 
-    /// Follows a CNAME chain within the zone. RFC 1034 restarts resolution at the new name on a
-    /// CNAME, so empty non-terminals and wildcards follow the same rules as real names. The step
-    /// count is capped: two CNAMEs pointing at each other would loop forever. Each step is appended
+    /// Follows the alias chain within the zone from `target`, where the caller's alias led.
+    /// RFC 1034 restarts resolution at the new name on a CNAME, so empty non-terminals and
+    /// wildcards follow the same rules as real names. A resolver follows [`MAX_ALIASES`] in one
+    /// answer, so the chase stops before one more, which also ends a loop. Each step is appended
     /// to `answers`; the caller sets rcode and authority from the returned end.
     fn chase_cname(&self, target: &Name, qtype: RecordType, answers: &mut Vec<Record>) -> ChaseEnd {
         let mut cur = target.clone();
-        for _ in 0..8 {
+        for followed in 1..=MAX_ALIASES {
+            let last = followed == MAX_ALIASES;
             if !self.contains(&cur) {
                 return ChaseEnd::OutOfZone;
             }
@@ -237,12 +240,15 @@ impl Zone {
             let recs = match self.owner(&cur) {
                 Some(recs) => recs,
                 // A DNAME above leaves no name below it, as for the query name (RFC 6672).
-                None => match self.through_dname(&cur, answers) {
-                    Some(Ok(target)) => {
-                        cur = target;
-                        continue;
-                    }
-                    Some(Err(end)) => return end,
+                None => match self.dname_above(&cur) {
+                    Some(_) if last => break,
+                    Some(dname) => match follow_dname(&cur, dname, answers) {
+                        Ok(target) => {
+                            cur = target;
+                            continue;
+                        }
+                        Err(end) => return end,
+                    },
                     None if self.node_exists(&cur) => return ChaseEnd::NoData,
                     None => match self.wildcard_records(&cur) {
                         Some(recs) => recs,
@@ -258,6 +264,7 @@ impl Zone {
             }
             let cnames = self.of_type(recs, RecordType::CNAME, &cur);
             match cnames.first().map(|r| &r.rdata) {
+                Some(RData::Cname(_)) if last => break,
                 Some(RData::Cname(next)) => {
                     answers.push(cnames[0].clone());
                     cur = next.clone();
@@ -306,7 +313,7 @@ impl Zone {
     /// Answers through a DNAME at an ancestor, with the CNAME it synthesizes.
     fn dname(&self, qname: &Name, qtype: RecordType) -> Option<Response> {
         let mut answers = Vec::new();
-        let target = match self.through_dname(qname, &mut answers)? {
+        let target = match follow_dname(qname, self.dname_above(qname)?, &mut answers) {
             Ok(target) => target,
             Err(end) => return Some(self.cname_response(answers, end)),
         };
@@ -317,15 +324,9 @@ impl Zone {
         Some(self.cname_response(answers, end))
     }
 
-    /// Rewrites `name` through the DNAME at its nearest ancestor in the zone: keeps the leading
-    /// labels, replaces the rest with the target, and appends the DNAME and the CNAME synthesized
-    /// from it. A rewritten name over 255 octets is YXDOMAIN; truncating it would send the client
-    /// on to the wrong name. None when no ancestor holds a DNAME.
-    fn through_dname(
-        &self,
-        name: &Name,
-        answers: &mut Vec<Record>,
-    ) -> Option<Result<Name, ChaseEnd>> {
+    /// The DNAME at the nearest ancestor of `name` in the zone, and `name` rewritten through it:
+    /// the leading labels kept and the rest replaced with its target, or none past 255 octets.
+    fn dname_above(&self, name: &Name) -> Option<(&Record, Option<Name>)> {
         let origin_labels = self.origin.num_labels();
         let mut labels = name.num_labels();
         let mut storage = [0u8; 255];
@@ -345,13 +346,8 @@ impl Zone {
             let RData::Dname(target_suffix) = &record.rdata else {
                 continue;
             };
-            let Some(target) = name.replace_suffix(labels, target_suffix) else {
-                answers.push(record.clone());
-                return Some(Err(ChaseEnd::TooLong));
-            };
-            let cname = Record::new(name.clone(), record.ttl, RData::Cname(target.clone()));
-            answers.extend([record.clone(), cname]);
-            return Some(Ok(target));
+            let target = name.replace_suffix(labels, target_suffix);
+            return Some((record, target));
         }
         None
     }
@@ -450,6 +446,22 @@ fn prepend_wildcard(parent: &Name) -> Name {
     labels.push(b"*".to_vec());
     labels.extend(parent.labels().map(<[u8]>::to_vec));
     Name::from_labels(labels).expect("The wildcard name is valid")
+}
+
+/// Appends `dname` and the CNAME it synthesizes for `name`, and gives the rewritten name. A name
+/// rewritten past 255 octets is YXDOMAIN; truncating it would send the client on to the wrong name.
+fn follow_dname(
+    name: &Name,
+    (dname, target): (&Record, Option<Name>),
+    answers: &mut Vec<Record>,
+) -> Result<Name, ChaseEnd> {
+    let Some(target) = target else {
+        answers.push(dname.clone());
+        return Err(ChaseEnd::TooLong);
+    };
+    let cname = Record::new(name.clone(), dname.ttl, RData::Cname(target.clone()));
+    answers.extend([dname.clone(), cname]);
+    Ok(target)
 }
 
 /// Rewrites only the answer section; records of other names added while chasing a CNAME stay as

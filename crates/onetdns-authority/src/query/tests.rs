@@ -498,3 +498,53 @@ fn minimal_any_puts_one_hinfo_in_place_of_a_names_data_and_answers_the_rest_as_a
         );
     }
 }
+
+#[test]
+/// A resolver follows `MAX_ALIASES` in one answer, so a longer chain stops where the resolver can
+/// still walk it to the end, and a loop ends there too.
+fn an_alias_chain_stops_where_a_resolver_would() {
+    use onetdns_proto::alias::{answers_question, chain_end};
+    use onetdns_proto::Message;
+
+    let mut source = String::from(
+        "$ORIGIN example.\n\
+         @ 60 IN SOA ns.example. hostmaster.example. 1 60 60 3600 60\n\
+         @ 60 IN NS ns.example.\n\
+         ns 60 IN A 192.0.2.1\n\
+         loop1 60 IN CNAME loop2.d.example.\n\
+         d 60 IN DNAME example.\n\
+         loop2 60 IN CNAME loop1.example.\n",
+    );
+    for index in 0..=MAX_ALIASES {
+        source.push_str(&format!("n{index} 60 IN CNAME n{}.example.\n", index + 1));
+    }
+    source.push_str(&format!("n{} 60 IN A 192.0.2.80\n", MAX_ALIASES + 1));
+    let zone = parse_zone(&source, "example").unwrap();
+    let ask = |name: &str| {
+        let request = Message::query(0, n(name), RecordType::A);
+        (zone.query(&n(name), RecordType::A), request)
+    };
+
+    let (full, request) = ask("n1.example");
+    assert_eq!(full.answers.len(), MAX_ALIASES + 1);
+    assert!(
+        answers_question(&request, &full.answers),
+        "별칭 {MAX_ALIASES}개로 끝나는 답을 리졸버가 받아들이지 않습니다"
+    );
+
+    let (long, request) = ask("n0.example");
+    assert_eq!((long.rcode, long.answers.len()), (0, MAX_ALIASES));
+    assert_eq!(
+        chain_end(&request, &long.answers),
+        Some(n(&format!("n{MAX_ALIASES}.example"))),
+        "리졸버가 이어 물을 이름에서 멈추지 않았습니다"
+    );
+
+    // A loop through a DNAME, which loading does not catch, ends there too.
+    let looped = ask("loop1.example").0;
+    let aliases = looped
+        .answers
+        .iter()
+        .filter(|record| record.rdata.record_type() == RecordType::CNAME);
+    assert_eq!(aliases.count(), MAX_ALIASES);
+}

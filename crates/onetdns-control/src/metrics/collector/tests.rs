@@ -592,7 +592,10 @@ fn non_log_events_do_not_gap_log_ids() {
         ordered[0].id + 1,
         "로그 ID는 연속이어야: 비로그/드롭 이벤트가 틈을 만들면 안 됨"
     );
-    let mut subscription = stats.subscribe_after(Some(ordered[0].id));
+    let mut subscription = stats.subscribe_after(Some(crate::metrics::LastRead {
+        id: ordered[0].id,
+        ts_ms: ordered[0].ts_ms,
+    }));
     assert!(
         !subscription.replay_gap,
         "연속 ID이므로 replay_gap이 없어야"

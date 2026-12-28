@@ -51,8 +51,7 @@ class Session extends Part {
     this.app.stream._socketClosed=false;
     Promise.allSettled([this.loadCollections()]);
     this.app.updates.loadUpdate().then(update=>this.app.updates.checkUpdateOnVisit(update));
-    this.app.stream.loadDashboardFallback();
-    this.app.stream.openSocket();
+    this.app.stream.openSocket(this.app.stream.loadDashboardFallback());
   }
   async loadCollections(){
     const failed=await this.app.api.failuresOf(()=>Promise.allSettled(this.app.parts.flatMap(part=>part.load())));

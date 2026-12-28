@@ -3,7 +3,7 @@
 
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use onetdns_core::{unix_now_us, MutexExt, SnapshotCell, Transport};
@@ -232,8 +232,11 @@ pub struct Recorder {
     retention_ms: Arc<AtomicU64>,
     /// The dashboard reads from here.
     recent: Arc<Mutex<RecentLog>>,
-    /// `Stats::unread`, for a stats file `merge_saved` could not read.
+    /// `Stats::unread`, for a stats file `merge_saved` could not read or a predecessor handed over
+    /// unread.
     unread: Arc<Mutex<Option<Unread>>>,
+    /// `Stats::handover`.
+    handover: Arc<OnceLock<u64>>,
     /// Background threads, stopped when the last recorder drops.
     pub(super) _runtime: Arc<RecorderRuntime>,
 }
@@ -261,6 +264,7 @@ impl Recorder {
             retention_ms: stats.retention_ms.clone(),
             recent: stats.recent.clone(),
             unread: stats.unread.clone(),
+            handover: stats.handover.clone(),
             _runtime: runtime,
         }
     }
@@ -337,6 +341,16 @@ impl Recorder {
     /// saved statistics, or they would be counted twice.
     pub fn merge_state(&self, state: &[u8], persist: &PersistOpts) -> Result<(), String> {
         let carried = crate::persist::decode_carried(state)?;
+        let named = persist.stats_file.as_ref();
+        if let Some(unread) = carried.unread.as_ref().filter(|u| Some(&u.path) == named) {
+            // Its counts are not in the state, so it is read before it is written.
+            *self.unread.lock_recover() = Some(Unread {
+                path: unread.path.clone(),
+                base: None,
+                handed: None,
+            });
+            let _ = self.handover.set(unread.handover);
+        }
         self.merge(crate::persist::CarriedStats {
             recent: self.after_saved(persist, carried.recent),
             ..carried
@@ -358,6 +372,7 @@ impl Recorder {
             // The graph history is not saved.
             seconds: Vec::new(),
             minutes: Vec::new(),
+            unread: None,
         })
     }
 
