@@ -931,13 +931,10 @@ fn reconcile_encrypted(
                     continue;
                 }
                 let same_addr = format!("{}|{}|", $kind, addr);
-                live.retain(|(have, listener)| {
-                    let replaced = have.starts_with(&same_addr);
-                    if replaced {
-                        forget_listener(registry, $kind, &listener.addr().to_string());
-                    }
-                    !replaced
-                });
+                for (_, listener) in live.extract_if(.., |(have, _)| have.starts_with(&same_addr)) {
+                    forget_listener(registry, $kind, &listener.addr().to_string());
+                    listener.retire();
+                }
                 let listener = $open(*addr)?;
                 onetdns_core::info!(
                     event = "listener.started",
@@ -950,13 +947,11 @@ fn reconcile_encrypted(
                     .push(($kind, addr.to_string(), listener.addr().to_string()));
                 fresh.push((key.clone(), listener));
             }
-            live.retain(|(key, listener)| {
-                let keep = wanted.iter().any(|(want, _)| want == key);
-                if !keep {
-                    forget_listener(registry, $kind, &listener.addr().to_string());
-                }
-                keep
-            });
+            let unwanted = |(key, _): &mut (String, _)| !wanted.iter().any(|(want, _)| want == key);
+            for (_, listener) in live.extract_if(.., unwanted) {
+                forget_listener(registry, $kind, &listener.addr().to_string());
+                listener.retire();
+            }
             live.extend(fresh);
         }};
     }

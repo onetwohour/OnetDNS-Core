@@ -301,6 +301,12 @@ impl QuicListener {
         }
         self.socket = None;
     }
+
+    /// Lets the listener go once its connections end: the socket stays with them until then. QUIC
+    /// carries no admin request, so none of them waits on this.
+    pub(crate) fn retire(mut self) {
+        self.stop_reading();
+    }
 }
 
 impl Drop for QuicListener {

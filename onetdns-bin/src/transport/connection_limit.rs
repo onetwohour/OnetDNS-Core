@@ -555,6 +555,13 @@ impl EncryptedTcpListener {
         self.socket = None;
     }
 
+    /// Stops reading and leaves the connections it accepted to drain on its own thread: a request
+    /// on one of them can be what lets the listener go, as an admin request on a DoH address is.
+    pub(crate) fn retire(mut self) {
+        self.stop_reading();
+        drop(self.thread.take());
+    }
+
     /// After `stop_reading`, whether every connection this listener accepted has ended.
     pub(crate) fn drained(&self) -> bool {
         self.thread
@@ -1331,6 +1338,42 @@ mod tests {
                     .unwrap_or_else(|error| panic!("연결 {i} 이 답을 받지 못했습니다: {error}"));
             }
         }
+    }
+
+    #[test]
+    /// An admin request on a DoH address that changes the DoH settings lets go of the listener it
+    /// came on, and it ends only after that returns.
+    fn a_retired_listener_leaves_its_connections_to_end_on_their_own() {
+        let held = Arc::new(Mutex::new(Vec::new()));
+        let keep = held.clone();
+        let listener = EncryptedTcpListener::spawn(
+            TcpListener::bind("127.0.0.1:0").unwrap(),
+            "retire-test",
+            AdmissionProtocol::Dnscrypt,
+            Arc::new(ConnectionLimiter::default()),
+            |_| false,
+            None,
+            move |connection| keep.lock_recover().push(connection),
+        )
+        .unwrap();
+        let mut client = TcpStream::connect(listener.addr()).unwrap();
+        client.write_all(&[0, 4, b'p', b'i', b'n', b'g']).unwrap();
+        let sent = Instant::now();
+        while held.lock_recover().is_empty() {
+            assert!(sent.elapsed() < DRAIN_LIMIT, "연결을 받지 않았습니다");
+            thread::sleep(Duration::from_millis(1));
+        }
+
+        let (done, retired) = mpsc::channel();
+        thread::spawn(move || {
+            listener.retire();
+            let _ = done.send(());
+        });
+        assert!(
+            retired.recv_timeout(threads::SHUTDOWN_POLL / 2).is_ok(),
+            "리스너를 놓으면서 그 리스너의 요청이 끝나길 기다렸습니다"
+        );
+        held.lock_recover().clear();
     }
 
     #[test]
