@@ -14,7 +14,9 @@ use super::VERSION;
 /// without handling the record. An apply runs its preflight while holding the lock, so this must
 /// exceed the preflight timeouts combined.
 pub(super) const STARTUP_LOCK_WAIT: Duration = Duration::from_secs(120);
-const WAIT_REPORT_INTERVAL: Duration = Duration::from_secs(5);
+/// How often a start that waits says it is still starting. A Windows service passes each on to the
+/// service manager, whose wait hint must outlast it.
+pub(crate) const WAIT_REPORT_INTERVAL: Duration = Duration::from_secs(5);
 const DEADLINE_POLL: Duration = Duration::from_secs(1);
 
 /// Must exceed the time to start from cached large blocklists on the slowest supported device;
@@ -37,7 +39,8 @@ pub(crate) enum Startup {
 pub(crate) struct Trial {
     install: &'static Install,
     lock: UpdateLock,
-    record: Record,
+    /// Boxed, as a trial goes back to its caller when it cannot be settled.
+    record: Box<Record>,
     /// Opened at trial start. The commit comes after the server is ready, which is after privileges
     /// are dropped, when the install directory may no longer allow new files, so it overwrites
     /// through this handle.
@@ -133,11 +136,17 @@ fn process(install: &'static Install, waiting: &mut dyn FnMut()) -> Startup {
 /// apply that swapped it in has released it.
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(crate) fn for_successor(version: &str) -> Result<Trial, String> {
-    successor_trial(install::current()?, version)
+    successor_trial(install::current()?, Some(version))
+}
+
+/// [`for_successor`] before the new version starts, for the version the record names.
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub(crate) fn for_installed() -> Result<Trial, String> {
+    successor_trial(install::current()?, None)
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-fn successor_trial(install: &'static Install, version: &str) -> Result<Trial, String> {
+fn successor_trial(install: &'static Install, version: Option<&str>) -> Result<Trial, String> {
     let lock = install
         .lock(Duration::ZERO)
         .map_err(|error| error.to_string())?;
@@ -148,6 +157,7 @@ fn successor_trial(install: &'static Install, version: &str) -> Result<Trial, St
         .ok_or("No update is waiting to start")?;
     let installed = install::sha256_file(install.path())
         .map_err(|error| format!("Could not read the installed executable: {error}"))?;
+    let version = version.unwrap_or(record.to.as_str());
     if record.startup_action(version, &installed) != StartupAction::StartTrial {
         return Err(format!(
             "The update record does not say that version {version} was installed and waits to start"
@@ -216,7 +226,7 @@ fn begin(install: &'static Install, lock: UpdateLock, record: Record) -> Startup
             Startup::Trial(Trial {
                 install,
                 lock,
-                record,
+                record: Box::new(record),
                 handle,
                 started: Instant::now(),
             })
@@ -232,10 +242,22 @@ fn begin(install: &'static Install, lock: UpdateLock, record: Record) -> Startup
 /// happens when .previous is missing or changed, or the install directory is read-only; either way
 /// the current executable keeps running, since stopping would leave no DNS at all.
 pub(super) fn revert(install: &Install, lock: &UpdateLock, record: &Record, reason: &str) -> bool {
-    if let Err(error) = install.restore_previous(lock, &record.from_sha256) {
-        onetdns_core::error!(event = "update.revert_failed", version = %record.to, %error, "Could not revert the update; continuing with the installed executable");
-        return false;
+    let restored = restore(install, lock, record);
+    if restored {
+        record_reverted(install, lock, record, reason);
     }
+    restored
+}
+
+fn restore(install: &Install, lock: &UpdateLock, record: &Record) -> bool {
+    let restored = install.restore_previous(lock, &record.from_sha256);
+    if let Err(error) = &restored {
+        onetdns_core::error!(event = "update.revert_failed", version = %record.to, %error, "Could not revert the update; its record keeps it on trial");
+    }
+    restored.is_ok()
+}
+
+fn record_reverted(install: &Install, lock: &UpdateLock, record: &Record, reason: &str) {
     let reverted = Record {
         state: State::Reverted,
         reason: Some(reason.to_string()),
@@ -251,7 +273,6 @@ pub(super) fn revert(install: &Install, lock: &UpdateLock, record: &Record, reas
         %reason,
         "Reverted the update to the previous version"
     );
-    true
 }
 
 impl Trial {
@@ -259,29 +280,41 @@ impl Trial {
         self.started.elapsed() >= TRIAL_DEADLINE
     }
 
-    /// The server is ready: commits the record and releases the lock.
-    pub(crate) fn commit(self) {
-        let Trial {
-            mut handle, record, ..
-        } = self;
+    /// The server is ready: commits the record and releases the lock. On failure the trial comes
+    /// back, as its record still says it is on trial.
+    pub(crate) fn commit(mut self) -> Result<(), (Trial, std::io::Error)> {
         let committed = Record {
             state: State::Committed,
-            ..record
+            ..Record::clone(&self.record)
         };
-        match install::overwrite(&mut handle, &committed.encode()) {
-            Ok(()) => onetdns_core::info!(
-                event = "update.committed",
-                version = %committed.to,
-                "The new version became ready; the update is confirmed"
-            ),
-            Err(error) => {
-                onetdns_core::error!(event = "update.commit_failed", version = %committed.to, %error, "Could not record that the new version became ready; the next start reverts it")
-            }
+        if let Err(error) = install::overwrite(&mut self.handle, &committed.encode()) {
+            return Err((self, error));
+        }
+        onetdns_core::info!(
+            event = "update.committed",
+            version = %committed.to,
+            "The new version became ready; the update is confirmed"
+        );
+        Ok(())
+    }
+
+    /// [`Trial::commit`] for a server that serves on whatever the record says.
+    pub(crate) fn commit_or_leave(self) {
+        if let Err((trial, error)) = self.commit() {
+            onetdns_core::error!(event = "update.commit_failed", version = %trial.record.to, %error, "Could not record that the new version became ready; the next start reverts it");
         }
     }
 
-    /// True when reverted; the caller then starts the restored executable.
-    pub(crate) fn revert(self, reason: &str) -> bool {
+    /// The caller then starts the restored executable. On failure the trial comes back with its
+    /// deadline counted from now: it is reverted once the new version had that long again to
+    /// become ready.
+    pub(crate) fn revert(self, reason: &str) -> Result<(), Trial> {
+        if !restore(self.install, &self.lock, &self.record) {
+            return Err(Trial {
+                started: Instant::now(),
+                ..self
+            });
+        }
         let Trial {
             install,
             lock,
@@ -290,10 +323,11 @@ impl Trial {
             ..
         } = self;
         drop(handle);
-        revert(install, &lock, &record, reason)
+        record_reverted(install, &lock, &record, reason);
+        Ok(())
     }
 
-    pub(crate) fn revert_expired(self) -> bool {
+    pub(crate) fn revert_expired(self) -> Result<(), Trial> {
         self.revert(DEADLINE_REASON)
     }
 }
@@ -327,21 +361,23 @@ pub(crate) fn start_deadline_timer() {
     }
     let spawned = std::thread::Builder::new()
         .name("update-trial".to_string())
-        .spawn(|| {
-            loop {
-                let expired = ACTIVE
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .as_ref()
-                    .map(Trial::expired);
-                match expired {
-                    None => return,
-                    Some(true) => break,
-                    Some(false) => std::thread::sleep(DEADLINE_POLL),
+        .spawn(|| loop {
+            let mut active = ACTIVE.lock().unwrap_or_else(PoisonError::into_inner);
+            match active.as_ref().map(Trial::expired) {
+                None => return,
+                Some(false) => {
+                    drop(active);
+                    std::thread::sleep(DEADLINE_POLL);
                 }
-            }
-            if take_active().is_some_and(Trial::revert_expired) {
-                super::launch::start_reverted();
+                // Under the lock, so a ready notice meanwhile commits a trial that stays.
+                Some(true) => match active.take().map(Trial::revert_expired) {
+                    Some(Ok(())) => {
+                        drop(active);
+                        super::launch::start_reverted();
+                    }
+                    Some(Err(trial)) => *active = Some(trial),
+                    None => return,
+                },
             }
         });
     if let Err(error) = spawned {
@@ -352,7 +388,7 @@ pub(crate) fn start_deadline_timer() {
 /// Called when the server is ready; commits a trial in progress.
 pub(crate) fn commit_active() {
     if let Some(trial) = take_active() {
-        trial.commit();
+        trial.commit_or_leave();
     }
 }
 
@@ -360,9 +396,11 @@ pub(crate) fn commit_active() {
 /// reverted, and the caller then starts the restored executable.
 pub(crate) fn revert_after_error(error: &dyn std::fmt::Display) -> bool {
     take_active().is_some_and(|trial| {
-        trial.revert(&format!(
-            "The new version stopped with an error before it became ready: {error}"
-        ))
+        trial
+            .revert(&format!(
+                "The new version stopped with an error before it became ready: {error}"
+            ))
+            .is_ok()
     })
 }
 
@@ -449,7 +487,7 @@ mod tests {
             matches!(install.lock(Duration::ZERO), Err(LockError::Busy)),
             "시험하는 동안에는 잠금을 쥐어야 합니다"
         );
-        trial.commit();
+        assert!(trial.commit().is_ok(), "확정");
         assert_eq!(stored_state(install), Some(State::Committed));
         assert_eq!(std::fs::read(install.path()).expect("설치 경로"), NEW);
         assert_eq!(std::fs::read(install.previous()).expect(".previous"), OLD);
@@ -468,28 +506,98 @@ mod tests {
     fn a_successor_is_tried_out_only_as_the_version_swapped_in() {
         let scratch = ScratchDir::new();
         let install = swapped(&scratch, State::Pending);
-        assert!(successor_trial(install, "999.0.0").is_err());
+        assert!(successor_trial(install, Some("999.0.0")).is_err());
         assert_eq!(stored_state(install), Some(State::Pending));
 
         let held = install.lock(Duration::ZERO).expect("잠금");
         assert!(
-            successor_trial(install, VERSION).is_err(),
+            successor_trial(install, Some(VERSION)).is_err(),
             "다른 적용이 잠금을 쥐고 있습니다"
         );
         drop(held);
 
-        let trial = successor_trial(install, VERSION).expect("시험");
+        let trial = successor_trial(install, Some(VERSION)).expect("시험");
         assert_eq!(stored_state(install), Some(State::Trial));
         assert!(
-            successor_trial(install, VERSION).is_err(),
+            successor_trial(install, Some(VERSION)).is_err(),
             "시험 중에는 다시 시작하지 않습니다"
         );
-        trial.commit();
+        assert!(trial.commit().is_ok(), "확정");
         assert_eq!(stored_state(install), Some(State::Committed));
         assert!(
-            successor_trial(install, VERSION).is_err(),
+            successor_trial(install, Some(VERSION)).is_err(),
             "확정한 업데이트는 시험하지 않습니다"
         );
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    fn the_version_swapped_in_is_tried_out_before_it_starts() {
+        let scratch = ScratchDir::new();
+        let install = installed_in(&scratch);
+        std::fs::write(install.path(), b"replaced by hand").expect("설치 경로");
+        let record = Record {
+            state: State::Pending,
+            from: VERSION.to_string(),
+            to: "999.0.0".to_string(),
+            from_sha256: sha256(OLD),
+            to_sha256: sha256(NEW),
+            reason: None,
+        };
+        std::fs::write(install.record_path(), record.encode()).expect("기록");
+        assert!(
+            successor_trial(install, None).is_err(),
+            "기록과 다른 실행 파일입니다"
+        );
+        std::fs::write(install.path(), NEW).expect("설치 경로");
+        let trial = successor_trial(install, None).expect("기록이 말하는 버전의 시험");
+        assert_eq!(trial.record.to, "999.0.0");
+        assert_eq!(stored_state(install), Some(State::Trial));
+    }
+
+    #[test]
+    fn a_commit_it_could_not_write_leaves_the_trial_open() {
+        let scratch = ScratchDir::new();
+        let install = swapped(&scratch, State::Pending);
+        let Startup::Trial(mut trial) = start(install) else {
+            panic!("시험을 시작해야 합니다");
+        };
+        trial.handle = File::open(install.record_path()).expect("읽기 전용 핸들");
+        let Err((trial, _)) = trial.commit() else {
+            panic!("읽기 전용 핸들로는 확정하지 못합니다");
+        };
+        assert_eq!(stored_state(install), Some(State::Trial));
+        assert!(
+            matches!(install.lock(Duration::ZERO), Err(LockError::Busy)),
+            "돌려받은 시험이 잠금을 쥡니다"
+        );
+        assert!(trial.revert("확정을 기록하지 못했습니다").is_ok());
+        assert_eq!(stored_state(install), Some(State::Reverted));
+    }
+
+    #[test]
+    fn a_trial_it_could_not_revert_counts_its_deadline_again() {
+        let scratch = ScratchDir::new();
+        let install = swapped(&scratch, State::Pending);
+        let Startup::Trial(trial) = start(install) else {
+            panic!("시험을 시작해야 합니다");
+        };
+        std::fs::remove_file(install.previous()).expect(".previous 지우기");
+        let failed_at = Instant::now();
+        let Err(trial) = trial.revert_expired() else {
+            panic!("되돌릴 .previous 가 없습니다");
+        };
+        assert!(trial.started >= failed_at, "기한을 다시 셉니다");
+        assert_eq!(stored_state(install), Some(State::Trial));
+        assert!(
+            matches!(install.lock(Duration::ZERO), Err(LockError::Busy)),
+            "시험이 잠금을 계속 쥡니다"
+        );
+
+        std::fs::write(install.previous(), OLD).expect(".previous");
+        assert!(trial.revert_expired().is_ok());
+        assert_eq!(std::fs::read(install.path()).expect("설치 경로"), OLD);
+        assert_eq!(stored_state(install), Some(State::Reverted));
     }
 
     #[test]
@@ -556,7 +664,7 @@ mod tests {
         let Startup::Trial(trial) = start(install) else {
             panic!("시험을 시작해야 합니다");
         };
-        assert!(trial.revert_expired());
+        assert!(trial.revert_expired().is_ok());
         assert_eq!(std::fs::read(install.path()).expect("설치 경로"), OLD);
         let record = stored(install).expect("되돌린 기록");
         assert_eq!(record.state, State::Reverted);

@@ -100,8 +100,8 @@ pub(crate) fn rollback_ready() -> Result<(), String> {
         .ok_or_else(|| NOTHING_TO_ROLL_BACK.to_string())
 }
 
-/// Moves .previous to .new and runs the same preflight as an apply. If the preflight or swap fails,
-/// .previous is restored: it is the only copy of the previous version.
+/// Stages .previous as .new and runs the same preflight as an apply. .previous is kept if the
+/// preflight or swap fails: it is the only copy of the previous version.
 pub(crate) fn rollback(config: Option<&Path>) -> Result<Swapped, String> {
     rollback_ready()?;
     let install = install::current()?;
@@ -134,9 +134,7 @@ pub(crate) fn rollback(config: Option<&Path>) -> Result<Swapped, String> {
     let result = preflight(&install.staged(), &record.from, config)
         .and_then(|()| swap(install, &lock, pending));
     if result.is_err() {
-        if let Err(error) = install.unstage_previous(&lock) {
-            onetdns_core::error!(event = "update.rollback_restore_failed", path = %previous.display(), %error, "Could not move the previous executable back after a failed rollback; it is left as the staged executable");
-        }
+        install.unstage_previous(&lock);
     }
     result
 }
@@ -234,8 +232,15 @@ fn rollback_record(install: &Install) -> Result<Record, String> {
 
 /// The record goes first. Dying after the swap but before the record would start the new executable
 /// without a trial; dying before the swap leaves a record the next start sees as stale and removes.
-/// On failure the record is removed; the caller cleans up .new.
+/// On failure the record is put back as it was, so a confirmed update can still be rolled back; the
+/// caller cleans up .new.
 fn swap(install: &Install, lock: &UpdateLock, pending: Record) -> Result<Swapped, String> {
+    let earlier = install
+        .read_record()
+        .ok()
+        .flatten()
+        .as_deref()
+        .and_then(Record::parse);
     install.write_record(lock, &pending).map_err(|error| {
         format!(
             "Could not write the update record {}: {error}",
@@ -243,8 +248,12 @@ fn swap(install: &Install, lock: &UpdateLock, pending: Record) -> Result<Swapped
         )
     })?;
     if let Err(error) = install.swap(lock) {
-        if let Err(remove) = install.remove_record(lock) {
-            onetdns_core::warn!(event = "update.record_remove_failed", path = %install.record_path().display(), error = %remove, "Could not remove the update record after a failed replacement; the next start removes it");
+        let restored = match &earlier {
+            Some(record) => install.write_record(lock, record),
+            None => install.remove_record(lock),
+        };
+        if let Err(restore) = restored {
+            onetdns_core::warn!(event = "update.record_restore_failed", path = %install.record_path().display(), error = %restore, "Could not put the update record back after a failed replacement; the next start removes it");
         }
         return Err(format!(
             "Could not replace {}: {error}",
@@ -443,5 +452,53 @@ mod tests {
         let mut child = spawn(&mut Command::new(&path)).expect("핸들이 닫힌 뒤의 실행");
         assert!(child.wait().expect("스크립트 종료").success());
         release.join().expect("핸들을 닫는 스레드");
+    }
+
+    #[test]
+    fn a_failed_replacement_keeps_what_a_rollback_needs() {
+        use super::*;
+        use sha2::{Digest, Sha256};
+
+        let scratch = onetdns_core::test_scratch::ScratchDir::new();
+        let install = crate::update::scratch::install_in(&scratch);
+        std::fs::write(install.path(), b"current").expect("설치 경로");
+        std::fs::write(install.previous(), b"earlier").expect(".previous");
+        let lock = install.lock(Duration::ZERO).expect("잠금");
+        let committed = Record {
+            state: State::Committed,
+            from: "0.9.0".to_string(),
+            to: VERSION.to_string(),
+            from_sha256: Sha256::digest(b"earlier").into(),
+            to_sha256: Sha256::digest(b"current").into(),
+            reason: None,
+        };
+        install.write_record(&lock, &committed).expect("확정 기록");
+        let pending = Record {
+            state: State::Pending,
+            from: VERSION.to_string(),
+            to: "9.9.9".to_string(),
+            from_sha256: committed.to_sha256,
+            to_sha256: [0; 32],
+            reason: None,
+        };
+        assert!(
+            swap(&install, &lock, pending).is_err(),
+            "맞바꿀 .new 가 없습니다"
+        );
+        let kept = install
+            .read_record()
+            .expect("기록 읽기")
+            .as_deref()
+            .and_then(Record::parse);
+        assert_eq!(kept, Some(committed));
+        assert_eq!(
+            std::fs::read(install.previous()).expect(".previous"),
+            b"earlier"
+        );
+        assert_eq!(
+            std::fs::read(install.path()).expect("설치 경로"),
+            b"current"
+        );
+        assert!(!install.retired().exists());
     }
 }

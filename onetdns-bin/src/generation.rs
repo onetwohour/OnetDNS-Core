@@ -998,7 +998,10 @@ struct Running {
 
 impl Running {
     /// Makes the config it runs the recovery baseline, reports ready, schedules update checks, and
-    /// tells the predecessor.
+    /// tells the predecessor. When the config changed while it started, the next generation, which
+    /// runs the change, does the first two: a supervisor that took this ready would end the
+    /// previous version while the next generation could still fail with no baseline to fall back
+    /// on.
     fn go_live(
         &mut self,
         shared: &ServeShared,
@@ -1007,21 +1010,22 @@ impl Running {
     ) {
         onetdns_core::info!(event = "server.ready", "Now answering queries");
 
-        if !self.reload.load(Ordering::Acquire) {
+        let reloading = self.reload.load(Ordering::Acquire);
+        if !reloading {
             if let Some(file) = self.start_file.as_ref().filter(|file| file.runs) {
                 *shared.applied_config_text.lock_recover() = Some(file.text.clone());
             }
         } else {
             onetdns_core::info!(
                 event = "config.changed_during_start",
-                "Configuration changed again during startup; not using this configuration as the recovery baseline"
+                "Configuration changed again during startup; not using this configuration as the recovery baseline or reporting ready with it"
             );
         }
         if self.start_file.as_ref().is_some_and(|file| file.runs) {
             *shared.start_failure.lock_recover() = None;
         }
         self.readiness.store(true, Ordering::Release);
-        if let Some(cb) = on_ready {
+        if let Some(cb) = on_ready.filter(|_| !reloading) {
             cb();
         }
         update::task::schedule(

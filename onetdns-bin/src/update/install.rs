@@ -285,41 +285,65 @@ impl Install {
     /// Running processes keep the old image. Unix hard-links the install path to .previous and
     /// renames .new over it, so the install path is never missing. Windows cannot delete a running
     /// file but can rename it, so it renames twice; the install path is missing in between, so a
-    /// failed second rename undoes the first. A .previous still running there is moved to .retired.
+    /// failed second rename undoes the first. The earlier .previous waits as .retired until .new is
+    /// in place, and a failed swap puts it back, so the record it pairs with stays usable.
     pub(crate) fn swap(&self, _lock: &UpdateLock) -> io::Result<()> {
-        let previous = self.previous();
+        let (previous, retired) = (self.previous(), self.retired());
+        let kept = match remove_if_present(&retired) {
+            Ok(()) => match rename(&previous, &retired) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+                renamed => renamed.map(|()| true)?,
+            },
+            // A .retired still running on Windows holds the name.
+            Err(_) => {
+                remove_if_present(&previous)?;
+                false
+            }
+        };
+        let put_back = |error: io::Error| {
+            let undone = if kept {
+                rename(&retired, &previous)
+            } else {
+                remove_if_present(&previous)
+            };
+            match undone {
+                Ok(()) => error,
+                Err(undo) => io::Error::new(
+                    error.kind(),
+                    format!(
+                        "{error}; putting {} back also failed ({undo})",
+                        previous.display()
+                    ),
+                ),
+            }
+        };
         #[cfg(unix)]
         {
-            remove_if_present(&previous)?;
-            std::fs::hard_link(&self.path, &previous)?;
-            rename(&self.staged(), &self.path)?;
-            sync_dir(&self.dir)
+            std::fs::hard_link(&self.path, &previous).map_err(put_back)?;
+            rename(&self.staged(), &self.path).map_err(put_back)?;
+            sync_dir(&self.dir);
         }
         #[cfg(not(unix))]
         {
-            match remove_if_present(&previous) {
-                Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
-                    let retired = self.retired();
-                    remove_if_present(&retired)?;
-                    rename(&previous, &retired)?;
-                }
-                removed => removed?,
-            }
-            rename(&self.path, &previous)?;
+            rename(&self.path, &previous).map_err(put_back)?;
             if let Err(error) = rename(&self.staged(), &self.path) {
-                if let Err(restore) = rename(&previous, &self.path) {
-                    return Err(io::Error::new(
+                return Err(match rename(&previous, &self.path) {
+                    Ok(()) => put_back(error),
+                    Err(restore) => io::Error::new(
                         restore.kind(),
                         format!(
                             "{error}; restoring {} also failed ({restore}), so rename it back by hand",
                             self.path.display()
                         ),
-                    ));
-                }
-                return Err(error);
+                    ),
+                });
             }
-            Ok(())
         }
+        if kept {
+            // One still running on Windows is removed at a later start.
+            let _ = remove_if_present(&retired);
+        }
+        Ok(())
     }
 
     /// Skipped when .previous is missing or its hash is not `from_sha256`. Windows moves the
@@ -346,7 +370,8 @@ impl Install {
             #[cfg(unix)]
             {
                 rename(&previous, &self.path)?;
-                sync_dir(&self.dir)
+                sync_dir(&self.dir);
+                Ok(())
             }
             #[cfg(not(unix))]
             {
@@ -354,7 +379,15 @@ impl Install {
                 remove_if_present(&failed)?;
                 rename(&self.path, &failed)?;
                 if let Err(error) = rename(&previous, &self.path) {
-                    let _ = rename(&failed, &self.path);
+                    if let Err(restore) = rename(&failed, &self.path) {
+                        return Err(io::Error::new(
+                            restore.kind(),
+                            format!(
+                                "{error}; restoring {} also failed ({restore}), so rename it back by hand",
+                                self.path.display()
+                            ),
+                        ));
+                    }
                     return Err(error);
                 }
                 Ok(())
@@ -369,15 +402,32 @@ impl Install {
         })
     }
 
-    /// The first step of an operator-requested rollback.
+    /// The first step of an operator-requested rollback: .new becomes a twin of .previous, a hard
+    /// link on Unix, whose swap links anyway, and a copy on Windows, whose swap only renames.
+    /// .previous stays until the swap replaces it, so a process that stops before then loses no
+    /// version.
     pub(crate) fn stage_previous(&self, _lock: &UpdateLock) -> io::Result<()> {
-        remove_if_present(&self.staged())?;
-        rename(&self.previous(), &self.staged())
+        let staged = self.staged();
+        remove_if_present(&staged)?;
+        #[cfg(unix)]
+        {
+            std::fs::hard_link(self.previous(), staged)
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::copy(self.previous(), staged).map(drop)
+        }
     }
 
-    /// For a rollback that stopped at the preflight.
-    pub(crate) fn unstage_previous(&self, _lock: &UpdateLock) -> io::Result<()> {
-        rename(&self.staged(), &self.previous())
+    /// After a failed rollback: .new goes back to .previous if the swap got as far as removing it,
+    /// and is removed otherwise.
+    pub(crate) fn unstage_previous(&self, lock: &UpdateLock) {
+        let previous = self.previous();
+        if previous.exists() {
+            self.discard_staged(lock);
+        } else if let Err(error) = rename(&self.staged(), &previous) {
+            onetdns_core::error!(event = "update.rollback_restore_failed", path = %previous.display(), %error, "Could not move the previous executable back after a failed rollback; it is left as the staged executable");
+        }
     }
 
     pub(crate) fn discard_staged(&self, _lock: &UpdateLock) {
@@ -454,9 +504,11 @@ fn remove_if_present(path: &Path) -> io::Result<()> {
 }
 
 #[cfg(unix)]
-/// So a rename survives a power loss.
-fn sync_dir(dir: &Path) -> io::Result<()> {
-    File::open(dir)?.sync_all()
+/// So a rename survives a power loss. The rename stands either way, so a failure only warns.
+fn sync_dir(dir: &Path) {
+    if let Err(error) = File::open(dir).and_then(|file| file.sync_all()) {
+        onetdns_core::warn!(event = "update.dir_sync_failed", path = %dir.display(), %error, "Could not flush the install directory; a power loss now may undo the last rename in it");
+    }
 }
 
 pub(crate) fn sha256_file(path: &Path) -> io::Result<[u8; 32]> {
@@ -846,6 +898,31 @@ mod tests {
         drop(running);
         install.remove_leftovers(&lock);
         assert!(!install.retired().exists());
+    }
+
+    #[test]
+    fn the_previous_version_stays_in_place_while_a_rollback_is_staged() {
+        let scratch = ScratchDir::new();
+        let install = install_in(&scratch);
+        std::fs::write(install.previous(), b"previous").expect(".previous");
+        let lock = install.lock(Duration::ZERO).expect("잠금");
+        install.stage_previous(&lock).expect(".new");
+        assert_eq!(std::fs::read(install.staged()).expect(".new"), b"previous");
+        // What the next start does after a stop during the preflight.
+        install.remove_leftovers(&lock);
+        assert_eq!(
+            std::fs::read(install.previous()).expect(".previous"),
+            b"previous"
+        );
+
+        install.stage_previous(&lock).expect(".new");
+        std::fs::remove_file(install.previous()).expect("맞바꾸기가 지운 .previous");
+        install.unstage_previous(&lock);
+        assert_eq!(
+            std::fs::read(install.previous()).expect(".previous"),
+            b"previous"
+        );
+        assert!(!install.staged().exists());
     }
 
     #[cfg(unix)]

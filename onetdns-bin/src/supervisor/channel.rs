@@ -34,8 +34,7 @@ pub(super) const LINK: u8 = 0x22;
 pub(super) const NO_SUCCESSOR: u8 = 0x23;
 /// The successor is ready and its version committed; the predecessor ends.
 pub(super) const END: u8 = 0x24;
-/// The successor failed and the update was put back; the predecessor serves on. Answers SUCCESSOR,
-/// or follows LINK.
+/// The successor failed and ended; the predecessor serves on. Answers SUCCESSOR, or follows LINK.
 pub(super) const CANCEL: u8 = 0x25;
 
 /// The supervisor answers within one poll, so this only bounds a supervisor that stopped working.
