@@ -57,10 +57,11 @@ pub use trust::{clear_revocation_hook, set_key_exchange_policy, set_revocation_h
 pub use udp::UPSTREAM_UDP_PAYLOAD;
 pub use upstream::{Endpoint, Transport, Upstream};
 
+use std::cell::RefCell;
 use std::io::ErrorKind;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use onetdns_proto::RecordType;
+use onetdns_proto::{RecordType, Writer};
 
 /// Counts one more, unless `count` is already at `max`.
 fn reserve_within(count: &AtomicUsize, max: usize) -> bool {
@@ -220,6 +221,27 @@ pub(crate) fn note_upstream_connect_failure(
 /// lowers the bar for cache poisoning.
 fn next_id() -> u16 {
     u16::from_be_bytes(onetdns_core::ephemeral_random_array())
+}
+
+thread_local! {
+    /// Keeps its buffer and compression table, so encoding a query allocates nothing once they
+    /// have grown.
+    static QUERY_WRITER: RefCell<Writer> = RefCell::new(Writer::new());
+}
+
+/// Lends `query` encoded to `use_wire`, from a buffer this thread keeps. `use_wire` must not
+/// encode another query this way.
+pub fn with_query_wire<R>(
+    query: &Message,
+    use_wire: impl FnOnce(&[u8]) -> R,
+) -> Result<R, ForwardError> {
+    QUERY_WRITER.with_borrow_mut(|w| {
+        w.clear();
+        match query.try_encode_into(w) {
+            Ok(()) => Ok(use_wire(&w.buf)),
+            Err(_) => Err(ForwardError::BadResponse),
+        }
+    })
 }
 
 #[cfg(test)]

@@ -2,6 +2,7 @@
 //! traits, not which filter, ACL, or rate limiter is plugged in, so replacing a policy
 //! implementation does not change the query path.
 
+use std::borrow::Cow;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 
@@ -246,15 +247,16 @@ impl MatchStage {
 
 /// Verdict and its reason, for the query log and check diagnostics.
 #[derive(Debug, Clone)]
-pub struct FilterExplanation {
+pub struct FilterExplanation<'a> {
     pub verdict: FilterVerdict,
     pub stage: MatchStage,
 
-    /// The rule text that matched, to trace which line of which list fired.
-    pub matched: Option<String>,
+    /// The rule text that matched, to trace which line of which list fired. The query path
+    /// borrows it from the engine or from the name it normalized.
+    pub matched: Option<Cow<'a, str>>,
     /// Name of the list holding the matched rule: a path for file lists, a URL for subscriptions.
     /// None for rules entered directly.
-    pub source: Option<String>,
+    pub source: Option<&'a str>,
 }
 
 pub trait FilterEngine: Send + Sync {
@@ -263,7 +265,12 @@ pub trait FilterEngine: Send + Sync {
 
     /// The default reconstructs from the verdict alone and cannot know the exact stage; engines
     /// that need precise diagnostics must override it.
-    fn explain(&self, name: &Name, qtype: RecordType, client: &ClientInfo) -> FilterExplanation {
+    fn explain(
+        &self,
+        name: &Name,
+        qtype: RecordType,
+        client: &ClientInfo,
+    ) -> FilterExplanation<'_> {
         let verdict = self.verdict(name, qtype, client);
         let stage = match &verdict {
             FilterVerdict::Allow => MatchStage::DefaultAllow,

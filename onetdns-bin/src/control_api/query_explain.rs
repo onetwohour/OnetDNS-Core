@@ -71,9 +71,8 @@ pub(crate) fn simulate_policy(
         authenticated: false,
     };
 
-    let exp = filter
-        .load()
-        .explain(&name, onetdns_proto::RecordType(qtype), &ci);
+    let eng = filter.load();
+    let exp = eng.explain(&name, onetdns_proto::RecordType(qtype), &ci);
     let flt = match &exp.verdict {
         FilterVerdict::Allow => "allow",
         FilterVerdict::Block(_) | FilterVerdict::Drop => "block",
@@ -193,11 +192,7 @@ pub(crate) fn explain_query(
         .as_deref()
         .map(esc)
         .unwrap_or_else(|| "null".to_string());
-    let list_json = exp
-        .source
-        .as_deref()
-        .map(esc)
-        .unwrap_or_else(|| "null".to_string());
+    let list_json = exp.source.map_or_else(|| "null".to_string(), esc);
     let safe_search = filter_client.safe_search();
 
     let decided = if cfg.block_aaaa && qtype == onetdns_proto::RecordType::AAAA.0 {
@@ -344,7 +339,7 @@ impl Decided {
     /// The policy decides first; the filter decides what the policy passes on.
     fn by(
         pol: &str,
-        exp: &onetdns_core::FilterExplanation,
+        exp: &onetdns_core::FilterExplanation<'_>,
         default_block: onetdns_core::BlockResponse,
         qtype: u16,
     ) -> Self {

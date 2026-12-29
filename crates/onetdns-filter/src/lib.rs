@@ -21,9 +21,9 @@ pub use cache::{
     write_engine_cache, write_parsed_list, CacheError, CacheWriteError, MAX_CACHE_BYTES,
 };
 pub use engine::{
-    normalize_name, normalize_str, BlockEngine, ClientPolicy, DomainSet, EngineParts, FilterClient,
-    FilterLoadReport, LocalZoneAction, LocalZoneSet, RewriteSet, RpzIpRule, RpzNameRule, RuleHits,
-    RuleKind, SharedFilter, SourceStat, StaticAnswer, StaticZone,
+    normalize_str, BlockEngine, ClientPolicy, DomainSet, EngineParts, FilterClient,
+    FilterLoadReport, LocalZoneAction, LocalZoneSet, NameKey, RewriteSet, RpzIpRule, RpzNameRule,
+    RuleHits, RuleKind, SharedFilter, SourceStat, StaticAnswer, StaticZone,
 };
 pub use loader::{
     build_from_named, build_from_str, load_lists, load_lists_with, load_parts,

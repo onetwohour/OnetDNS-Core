@@ -28,7 +28,7 @@ use crate::udp::{
     discard_pooled_udp_socket, return_pooled_udp_socket, take_pooled_udp_socket, unpool_udp_socket,
     PooledUdpSocket, UDP_RECV_BUFFER,
 };
-use crate::{io_err, next_id, validate_response, ForwardError};
+use crate::{io_err, next_id, validate_response, with_query_wire, ForwardError};
 
 /// Datagrams read per call, so forged answers flooding the socket cannot hold the caller.
 const READS_PER_POLL: usize = 64;
@@ -223,8 +223,9 @@ fn start_here(
     deadline: Instant,
     timeout: Duration,
 ) -> Leg {
-    let Ok(mut wire) = request.try_encode() else {
-        return Leg::Ready(Err(ForwardError::BadResponse));
+    let mut wire = match with_query_wire(request, <[u8]>::to_vec) {
+        Ok(wire) => wire,
+        Err(error) => return Leg::Ready(Err(error)),
     };
     let normalize = policy != CasePolicy::Exact;
     let key = AuthorityQueryKey::for_flight(server, transport, &wire, request, normalize);

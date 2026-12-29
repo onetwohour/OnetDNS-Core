@@ -8,9 +8,9 @@ use onetdns_control::{Action, Answers, EventDiag, Rcode};
 use onetdns_core::{
     BlockResponse, ClientInfo, CnameTarget, FilterVerdict, IpNet, MatchStage, RewriteTarget,
 };
-use onetdns_filter::FilterClient;
+use onetdns_filter::{FilterClient, NameKey};
 use onetdns_proto::{
-    Edns, Message, Name as ApName, ProtoError, RData as ApRData, Record as ApRecord,
+    Edns, Labels, Message, Name as ApName, ProtoError, RData as ApRData, Record as ApRecord,
     RecordType as ApRt, ResponseCode,
 };
 use onetdns_runtime::{RequestCtx, Transport as RtTransport};
@@ -93,9 +93,9 @@ impl NativeServer {
 
     /// A fast path checks without counting, since it may still hand the query on; when it answers
     /// by itself, it counts here the rules it applied.
-    pub(crate) fn count_fast_answer(
+    pub(crate) fn count_fast_answer<'n>(
         client: &FilterClient,
-        qname: &ApName,
+        qname: impl Into<Labels<'n>>,
         qtype: ApRt,
         answers: &[ApRecord],
     ) {
@@ -129,6 +129,7 @@ impl NativeServer {
         let mut answers = Vec::new();
         let mut name = qname.clone();
         let mut target = std::borrow::Cow::Borrowed(target);
+        let mut key = NameKey::default();
         for _ in 0..=onetdns_proto::alias::MAX_ALIASES {
             match &*target {
                 RewriteTarget::Records(rdatas) => {
@@ -151,7 +152,7 @@ impl NativeServer {
                     name = next;
                 }
             }
-            let local = client.verdict_with_rule_uncounted(&name, qtype);
+            let local = client.verdict_with_rule_uncounted(&name, qtype, &mut key);
             target = match (local.stage, local.verdict) {
                 (MatchStage::Rewrite, FilterVerdict::Rewrite(next)) => {
                     std::borrow::Cow::Owned(next)

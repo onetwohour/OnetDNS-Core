@@ -82,7 +82,7 @@ fn engine_cache_roundtrip_keeps_noresponse_rules() {
     let ask = |q: &str| engine.explain(&Name::from_str(q).unwrap(), RecordType::A, &client());
     let quiet = ask("www.quiet.example");
     assert!(matches!(quiet.verdict, FilterVerdict::Drop), "{quiet:?}");
-    assert_eq!(quiet.source.as_deref(), Some("quiet.txt"));
+    assert_eq!(quiet.source, Some("quiet.txt"));
     assert!(matches!(ask("scan9.example").verdict, FilterVerdict::Drop));
     assert!(
         matches!(ask("other.example").verdict, FilterVerdict::Allow),

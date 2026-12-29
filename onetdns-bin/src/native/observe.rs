@@ -7,7 +7,7 @@ use std::time::SystemTime;
 use onetdns_control::{
     flag, Action, Answers, DnstapProtocol, DnstapWriter, EventDiag, QueryName, Rcode, Recorder,
 };
-use onetdns_core::{ClientInfo, DropReason, MatchStage};
+use onetdns_core::{ClientInfo, DropReason};
 use onetdns_filter::FilterClient;
 use onetdns_forward::ResponseSource;
 use onetdns_proto::{Message, Name as ApName, RecordType as ApRt, ResponseCode};
@@ -16,29 +16,6 @@ use onetdns_runtime::RequestCtx;
 use crate::cache::wire::ScannedQuery;
 use crate::native::query::{dnstap_proto, RuleMatch};
 use crate::native::{NativeFeatures, NativeServer};
-
-/// The rule and list behind a filter verdict, held until recorded.
-pub(crate) struct FilterRuleLabel {
-    /// The verdict stage name when there is no rule text.
-    rule: String,
-    list: String,
-}
-
-impl FilterRuleLabel {
-    pub(crate) fn new(stage: MatchStage, matched: Option<String>, source: Option<String>) -> Self {
-        Self {
-            rule: matched.unwrap_or_else(|| stage.as_str().to_string()),
-            list: source.unwrap_or_default(),
-        }
-    }
-
-    pub(crate) fn as_match(&self) -> RuleMatch<'_> {
-        RuleMatch {
-            rule: &self.rule,
-            list: &self.list,
-        }
-    }
-}
 
 /// What every record of this client carries.
 pub(crate) fn client_diag<'a>(client: &'a FilterClient, mut diag: EventDiag<'a>) -> EventDiag<'a> {
@@ -284,11 +261,11 @@ impl NativeServer {
         self.rec_rc_diag(client, action, name, qtype, Rcode::Code(rcode.0), "");
     }
 
-    pub(crate) fn rec_rc_diag<'r>(
+    pub(crate) fn rec_rc_diag<'r, 'n>(
         &self,
         client: &FilterClient,
         action: Action,
-        name: Option<&ApName>,
+        name: impl Into<QueryName<'n>>,
         qtype: Option<ApRt>,
         rcode: Rcode,
         rule: impl Into<RuleMatch<'r>>,

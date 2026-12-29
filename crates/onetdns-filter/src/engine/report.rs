@@ -322,8 +322,12 @@ mod tests {
             .verdict_uncounted(&name("x.ads.example.com."), RecordType::A);
         assert_eq!(rule_hits(&eng)[0], ("ads.example.com".to_string(), 3));
 
-        eng.client(client())
-            .verdict_with_rule(&name("x.ads.example.com."), RecordType::A);
+        let mut key = crate::NameKey::default();
+        eng.client(client()).verdict_with_rule(
+            &name("x.ads.example.com."),
+            RecordType::A,
+            &mut key,
+        );
         assert_eq!(rule_hits(&eng)[0], ("ads.example.com".to_string(), 4));
     }
 
@@ -457,7 +461,7 @@ mod tests {
         );
         for asked in ["ads1.x.", "router.lan."] {
             let explained = eng.explain(&name(asked), RecordType::A, &client());
-            assert_eq!(explained.source.as_deref(), Some("rules.txt"), "{asked}");
+            assert_eq!(explained.source, Some("rules.txt"), "{asked}");
         }
     }
 

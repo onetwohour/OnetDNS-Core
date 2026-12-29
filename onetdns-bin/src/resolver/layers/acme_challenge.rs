@@ -25,23 +25,17 @@ impl Resolver for AcmeChallengeLayer {
     /// Once issuance is done nothing is pending, and the query passes through.
     fn resolve_outcome(&self, req: &Message) -> ResolveOutcome {
         if let Some(q) = req.questions.first() {
-            if q.qtype == RecordType::TXT {
-                let name = q.name.to_string();
-                if name.to_ascii_lowercase().starts_with("_acme-challenge.") {
-                    if let Some(txt) = crate::tls_material::acme::dns01_txt(&name) {
-                        let rec =
-                            Record::new(q.name.clone(), 0, RData::Txt(vec![txt.into_bytes()]));
-                        let mut response = answer_message(
-                            req.header.id,
-                            q.name.clone(),
-                            RecordType::TXT,
-                            vec![rec],
-                        );
-                        // The CA's validating resolver discards a non-authoritative answer from
-                        // the server the name is delegated to.
-                        response.header.authoritative = true;
-                        return ResolveOutcome::Response(response);
-                    }
+            let challenge = (q.name.labels().next())
+                .is_some_and(|label| label.eq_ignore_ascii_case(b"_acme-challenge"));
+            if q.qtype == RecordType::TXT && challenge {
+                if let Some(txt) = crate::tls_material::acme::dns01_txt(&q.name.to_string()) {
+                    let rec = Record::new(q.name.clone(), 0, RData::Txt(vec![txt.into_bytes()]));
+                    let mut response =
+                        answer_message(req.header.id, q.name.clone(), RecordType::TXT, vec![rec]);
+                    // The CA's validating resolver discards a non-authoritative answer from the
+                    // server the name is delegated to.
+                    response.header.authoritative = true;
+                    return ResolveOutcome::Response(response);
                 }
             }
         }
@@ -71,6 +65,22 @@ mod tests {
         assert!(
             !passed.header.authoritative,
             "nothing pending reaches the inner resolver"
+        );
+    }
+
+    #[test]
+    /// The CA may ask in any case.
+    fn the_challenge_label_is_matched_in_any_case() {
+        let name = "_acme-challenge.case-test.example";
+        crate::tls_material::acme::set_dns01(name, "proof");
+        let layer = AcmeChallengeLayer::new(Mock::new(1, 0));
+        let query = query("_ACME-Challenge.Case-Test.Example", RecordType::TXT);
+        let response = layer.resolve(&query).unwrap();
+        crate::tls_material::acme::clear_dns01(name);
+
+        assert!(
+            response.header.authoritative,
+            "대소문자가 다른 질의에도 답해야 합니다"
         );
     }
 }

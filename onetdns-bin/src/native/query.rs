@@ -10,17 +10,17 @@ use std::time::SystemTime;
 use onetdns_control::Action;
 use onetdns_core::mac::MacText;
 use onetdns_core::{
-    AclDecision, ClientId, ClientInfo, FilterExplanation, FilterVerdict, RateDecision, RateLimiter,
-    RewriteTarget, Transport,
+    AclDecision, ClientId, ClientInfo, FilterExplanation, FilterVerdict, MatchStage, RateDecision,
+    RateLimiter, RewriteTarget, Transport,
 };
-use onetdns_filter::FilterClient;
+use onetdns_filter::{FilterClient, NameKey};
 use onetdns_proto::{
     DnsClass, Edns, Message, Name as ApName, RData as ApRData, Record as ApRecord,
     RecordType as ApRt, ResponseCode,
 };
 use onetdns_runtime::{RequestCtx, Transport as RtTransport};
 
-use crate::native::observe::{note_dropped, note_rejection, FilterRuleLabel};
+use crate::native::observe::{note_dropped, note_rejection};
 use crate::native::response::{
     base_response, block_rcode, block_resp, dns64_negative_ttl, ede_text, edns_error_resp,
     error_resp, finalize, has_alias_answer, has_negative_soa, is_delegation_referral,
@@ -530,23 +530,24 @@ impl NativeServer {
         }
 
         if !policy_allow {
+            let mut key = NameKey::default();
             let FilterExplanation {
                 verdict,
                 stage,
                 matched,
                 source,
-            } = scope.client.verdict_with_rule(qname, qtype);
+            } = scope.client.verdict_with_rule(qname, qtype, &mut key);
+            let rule = RuleMatch::filter(stage, matched.as_deref(), source);
             match verdict {
                 FilterVerdict::Allow => {}
                 FilterVerdict::Block(br) => {
-                    let rule = FilterRuleLabel::new(stage, matched, source);
                     self.rec_rc_diag(
                         &scope.client,
                         Action::Blocked,
-                        Some(qname),
+                        qname,
                         Some(qtype),
                         onetdns_control::Rcode::Code(block_rcode(&br, qtype).0),
-                        rule.as_match(),
+                        rule,
                     );
                     return ControlFlow::Break(scope.reply(
                         block_resp(request, qname, qtype, br, scope.block_ttl),
@@ -554,12 +555,10 @@ impl NativeServer {
                     ));
                 }
                 FilterVerdict::Drop => {
-                    let rule = FilterRuleLabel::new(stage, matched, source);
-                    self.rec_dropped(&scope.client, qname, qtype, rule.as_match());
+                    self.rec_dropped(&scope.client, qname, qtype, rule);
                     return ControlFlow::Break(None);
                 }
                 FilterVerdict::Rewrite(target) => {
-                    let rule = FilterRuleLabel::new(stage, matched, source);
                     let response = self.rewrite_resp(request, qname, qtype, &target, &scope.client);
                     self.rec_rewrite_response(
                         &scope.client,
@@ -567,7 +566,7 @@ impl NativeServer {
                         qtype,
                         &target,
                         &response,
-                        rule.as_match(),
+                        rule,
                     );
                     return ControlFlow::Break(scope.reply(response, None));
                 }
@@ -1087,6 +1086,16 @@ pub(crate) struct RuleMatch<'a> {
     pub(crate) rule: &'a str,
     /// Empty when the rule belongs to no list.
     pub(crate) list: &'a str,
+}
+
+impl<'a> RuleMatch<'a> {
+    /// The rule and list behind a filter verdict; the stage stands for a verdict with no rule.
+    pub(crate) fn filter(stage: MatchStage, rule: Option<&'a str>, list: Option<&'a str>) -> Self {
+        RuleMatch {
+            rule: rule.unwrap_or(stage.as_str()),
+            list: list.unwrap_or(""),
+        }
+    }
 }
 
 impl<'a> From<&'a str> for RuleMatch<'a> {

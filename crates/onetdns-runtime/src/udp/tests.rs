@@ -315,7 +315,7 @@ impl Handler for DrainingReactor {
         self.drained.load(Ordering::SeqCst) < DRAIN_ROUNDS
     }
 
-    fn reactor_tick(&self, _now: Instant, _out: &mut Vec<(std::net::SocketAddr, Vec<u8>)>) {
+    fn reactor_tick(&self, _now: Instant, _send: &mut dyn FnMut(std::net::SocketAddr, &[u8])) {
         if self.shutdown.load(Ordering::SeqCst) {
             self.drained.fetch_add(1, Ordering::SeqCst);
         }
@@ -506,6 +506,67 @@ fn every_handed_over_socket_is_read() {
     assert_eq!(handler.loops.lock().unwrap().len(), 2);
 }
 
+/// Takes every query on the reactor path and answers it when the round ends, as an exchange that
+/// finished then would be.
+#[cfg(unix)]
+#[derive(Default)]
+struct HeldReactor {
+    held: std::sync::Mutex<Vec<(std::net::SocketAddr, Vec<u8>)>>,
+}
+
+#[cfg(unix)]
+impl Handler for HeldReactor {
+    fn handle(&self, _request: &Message, _ctx: &RequestCtx<'_>) -> Option<Message> {
+        None
+    }
+
+    fn reactor_active(&self) -> bool {
+        true
+    }
+
+    fn reactor_has_capacity(&self) -> bool {
+        true
+    }
+
+    fn reactor_submit(
+        &self,
+        packet: &[u8],
+        ctx: &RequestCtx<'_>,
+        _out: &mut Writer,
+        _now: Instant,
+    ) -> crate::ReactorDisposition {
+        self.held.lock().unwrap().push((ctx.src, packet.to_vec()));
+        crate::ReactorDisposition::Submitted
+    }
+
+    fn reactor_tick(&self, _now: Instant, send: &mut dyn FnMut(std::net::SocketAddr, &[u8])) {
+        for (client, mut packet) in self.held.lock().unwrap().drain(..) {
+            packet[2] |= 0x80;
+            send(client, &packet);
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+/// The reactor answers a query when its exchange ends, after it took the query.
+fn an_answer_the_reactor_finishes_later_goes_out() {
+    let (server, client, addr) = server(Arc::new(HeldReactor::default()), 1, true);
+    for id in 0..3 {
+        client
+            .send_to(&query_wire(id, "held.example"), addr)
+            .unwrap();
+        let mut answer = [0u8; 512];
+        let (_, from) = client
+            .recv_from(&mut answer)
+            .expect("리액터가 끝낸 교환의 답이 나가지 않았습니다");
+        assert_eq!(from, addr);
+        assert_eq!(answer[..2], id.to_be_bytes());
+        assert_ne!(answer[2] & 0x80, 0, "질의가 답으로 표시되지 않았습니다");
+    }
+    server.shutdown();
+}
+
 /// Keeps the reader of the socket, worker 0, in its synchronous loop while its spares wait for
 /// work, as between a config switch and the reader's next receive.
 #[cfg(unix)]
@@ -604,7 +665,7 @@ impl Handler for PanickyReactor {
         echo(packet, out)
     }
 
-    fn reactor_tick(&self, _now: Instant, _out: &mut Vec<(std::net::SocketAddr, Vec<u8>)>) {
+    fn reactor_tick(&self, _now: Instant, _send: &mut dyn FnMut(std::net::SocketAddr, &[u8])) {
         if self.passes.fetch_add(1, Ordering::SeqCst) == 0 {
             panic!("crafted reply");
         }

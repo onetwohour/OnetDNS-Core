@@ -122,9 +122,7 @@ fn query_server_with_case_policy(
     let normalize_key_case = policy != CasePolicy::Exact;
     let exact_wire_echo = policy != CasePolicy::Normalized;
 
-    let wire = request
-        .try_encode()
-        .map_err(|_| ForwardError::BadResponse)?;
+    let wire = crate::with_query_wire(request, <[u8]>::to_vec)?;
     let joined =
         AuthorityQueryKey::for_flight(server, transport, &wire, request, normalize_key_case)
             .map(|key| authority_flights().join(key));

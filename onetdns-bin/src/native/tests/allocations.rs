@@ -40,11 +40,11 @@ fn each_answer_path_allocates_as_often_as_pinned() {
     assert_eq!(
         counts,
         [
-            ("wire hit", 1),
-            ("wire block", 2),
-            ("forward miss", 27),
+            ("wire hit", 0),
+            ("wire block", 0),
+            ("forward miss", 21),
             ("structured hit", 4),
-            ("recursion miss", 49),
+            ("recursion miss", 43),
         ],
         "늘었으면 새 할당을 없애고, 줄었으면 고정값을 낮춥니다"
     );
@@ -62,7 +62,7 @@ fn a_miss_in_the_reactor_lane_allocates_as_often_as_pinned() {
             ("recursion", lane(Parity::Recurse)),
             ("forwarding", lane(Parity::Forward)),
         ],
-        [("recursion", 49), ("forwarding", 33)],
+        [("recursion", 35), ("forwarding", 21)],
         "늘었으면 새 할당을 없애고, 줄었으면 고정값을 낮춥니다"
     );
 }
@@ -137,8 +137,8 @@ fn fewest_in_lane(server: &NativeServer, packets: &[Vec<u8>]) -> u64 {
                 unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, 100) };
                 server.begin_round();
                 let now = Instant::now();
-                server.reactor_pump(&fds, 0, &map, now, &mut out);
-                server.reactor_tick(now, &mut out);
+                server.reactor_pump(&fds, 0, &map, now, &mut collect(&mut out));
+                server.reactor_tick(now, &mut collect(&mut out));
                 server.end_round();
             }
             let allocations = on_this_thread() - before;

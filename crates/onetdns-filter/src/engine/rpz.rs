@@ -14,7 +14,7 @@ use onetdns_proto::name::{parent_canonical_key, MAX_NAME_LEN};
 use onetdns_proto::Name;
 
 use super::client::FilterClient;
-use super::name::{normalize_into, MAX_NAME};
+use super::name::NameKey;
 use super::BlockEngine;
 
 #[derive(Debug, Clone)]
@@ -228,9 +228,9 @@ impl BlockEngine {
         if self.parts.rpz_qnames.is_empty() {
             return false;
         }
-        let mut buf = [0; MAX_NAME];
-        normalize_into(name, &mut buf)
-            .is_some_and(|key| self.parts.rpz_qnames.lookup(&key).is_some())
+        NameKey::default()
+            .normalize(name.labels())
+            .is_some_and(|key| self.parts.rpz_qnames.lookup(key).is_some())
     }
 }
 

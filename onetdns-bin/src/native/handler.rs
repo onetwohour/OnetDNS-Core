@@ -13,10 +13,10 @@ use crate::cache::wire::{scan_query, ScannedQuery};
 use crate::cache::WireHit;
 use crate::native::observe::{scanned_query_flags, wire_rcode, wire_response_flags, wire_size};
 use onetdns_core::{AclDecision, FilterVerdict, RateDecision, RateLimiter, Snapshot};
-use onetdns_filter::BlockEngine;
+use onetdns_filter::{BlockEngine, NameKey};
 #[cfg(unix)]
 use onetdns_proto::Edns;
-use onetdns_proto::{DnsClass, Message, Name as ApName, RecordType as ApRt, ResponseCode};
+use onetdns_proto::{DnsClass, Labels, Message, RecordType as ApRt, ResponseCode};
 use onetdns_runtime::{
     Handler, RequestCtx, Transmit, Transport as RtTransport, WireDisposition as Wire,
 };
@@ -26,9 +26,8 @@ use crate::native::ddr_owner;
 #[cfg(unix)]
 use crate::native::lane::{reactor_response_edns, LaneClient, LaneState, Taken, LANE};
 use crate::native::observe::note_dropped;
-use crate::native::observe::FilterRuleLabel;
 use crate::native::observe::Tap;
-use crate::native::query::negotiate_edns;
+use crate::native::query::{negotiate_edns, RuleMatch};
 use crate::native::response::{
     block_rcode, edns_error_resp, error_resp, finalize, postprocess, with_ede, write_block_wire,
 };
@@ -387,7 +386,7 @@ impl Handler for NativeServer {
         base: usize,
         map: &[usize],
         now: std::time::Instant,
-        out: &mut Vec<(std::net::SocketAddr, Vec<u8>)>,
+        send: &mut dyn FnMut(std::net::SocketAddr, &[u8]),
     ) {
         let Some(_lane) = &self.reactor_lane else {
             return;
@@ -396,7 +395,7 @@ impl Handler for NativeServer {
             let mut st = slot.borrow_mut();
             let Some(st) = st.as_mut() else { return };
             st.pump(fds, base, map, now);
-            self.lane_finish(st, out);
+            self.lane_finish(st, send);
         })
     }
 
@@ -404,7 +403,7 @@ impl Handler for NativeServer {
     fn reactor_tick(
         &self,
         now: std::time::Instant,
-        out: &mut Vec<(std::net::SocketAddr, Vec<u8>)>,
+        send: &mut dyn FnMut(std::net::SocketAddr, &[u8]),
     ) {
         let Some(_lane) = &self.reactor_lane else {
             return;
@@ -413,7 +412,7 @@ impl Handler for NativeServer {
             let mut st = slot.borrow_mut();
             let Some(st) = st.as_mut() else { return };
             st.on_tick(now);
-            self.lane_finish(st, out);
+            self.lane_finish(st, send);
         })
     }
 
@@ -733,11 +732,11 @@ impl NativeServer {
         let qname = if filter.is_trivially_allow() {
             None
         } else {
-            let Some(name) = ApName::from_uncompressed_wire(scanned.qname) else {
+            let Some(name) = Labels::from_uncompressed_wire(scanned.qname) else {
                 return Wire::Fallback;
             };
             if client.safe_search().unwrap_or(false)
-                || !matches!(client.verdict_uncounted(&name, qtype), FilterVerdict::Allow)
+                || !matches!(client.verdict_uncounted(name, qtype), FilterVerdict::Allow)
             {
                 return Wire::Fallback;
             }
@@ -748,7 +747,7 @@ impl NativeServer {
         }
         hit.entry().emit_at_age(scanned, hit.elapsed_secs(), out);
         // Stored answers passed the CNAME check when they were stored.
-        if let Some(name) = &qname {
+        if let Some(name) = qname {
             Self::count_fast_answer(&client, name, qtype, &[]);
         }
         if let Some(recorder) = self.events() {
@@ -796,11 +795,12 @@ impl NativeServer {
         if client.safe_search().unwrap_or(false) {
             return ControlFlow::Break(Wire::Fallback);
         }
-        let Some(qname) = ApName::from_uncompressed_wire(scanned.qname) else {
+        let Some(qname) = Labels::from_uncompressed_wire(scanned.qname) else {
             return ControlFlow::Break(Wire::Fallback);
         };
         let qtype = ApRt(scanned.qtype);
-        let explained = client.verdict_with_rule_uncounted(&qname, qtype);
+        let mut key = NameKey::default();
+        let explained = client.verdict_with_rule_uncounted(qname, qtype, &mut key);
         let block = match explained.verdict {
             FilterVerdict::Allow => return ControlFlow::Continue(()),
             FilterVerdict::Block(block) => block,
@@ -827,18 +827,18 @@ impl NativeServer {
             out.clear();
             return ControlFlow::Break(Wire::Fallback);
         }
-        Self::count_fast_answer(&client, &qname, qtype, &[]);
+        Self::count_fast_answer(&client, qname, qtype, &[]);
         if let Some(recorder) = self.events() {
             let _timer = onetdns_control::RequestTimer::start_at(now);
-            let rule = FilterRuleLabel::new(explained.stage, explained.matched, explained.source);
             let mut pending = PendingResponse::open(Some(recorder));
+            let rule = explained.matched.as_deref();
             self.rec_rc_diag(
                 &client,
                 Action::Blocked,
-                Some(&qname),
+                QueryName::Wire(scanned.qname),
                 Some(qtype),
                 Rcode::Code(block_rcode(&block, qtype).0),
-                rule.as_match(),
+                RuleMatch::filter(explained.stage, rule, explained.source),
             );
             pending.sent(&out.buf);
         }

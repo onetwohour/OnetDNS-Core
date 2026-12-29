@@ -566,7 +566,6 @@ fn reactor_worker<H: Handler>(
     let mut writer = Writer::with_limit(SERVER_UDP_MAX);
     let mut fds: Vec<libc::pollfd> = Vec::new();
     let mut map: Vec<usize> = Vec::new();
-    let mut outq: Vec<(std::net::SocketAddr, Vec<u8>)> = Vec::new();
 
     while !shutdown.load(Ordering::Relaxed) {
         if !handler.reactor_active() || fallbacks.work().owed.load(Ordering::Relaxed) {
@@ -621,10 +620,7 @@ fn reactor_worker<H: Handler>(
         }
 
         let ready = (rc > 0).then_some((&fds[..], 1, &map[..]));
-        reactor_advance(handler, ready, now.instant, &mut outq);
-        for (dst, wire) in outq.drain(..) {
-            send_or_record(sock, &wire, dst);
-        }
+        reactor_advance(handler, sock, ready, now.instant);
         handler.end_round();
     }
 
@@ -641,27 +637,26 @@ fn reactor_worker<H: Handler>(
             .min(remaining.max(1));
         let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) };
         let ready = (rc > 0).then_some((&fds[..], 0, &map[..]));
-        reactor_advance(handler, ready, Instant::now(), &mut outq);
-        for (dst, wire) in outq.drain(..) {
-            send_or_record(sock, &wire, dst);
-        }
+        reactor_advance(handler, sock, ready, Instant::now());
     }
 }
 
 /// Completes the exchanges the poll found ready when `ready` carries its results, then runs retries
-/// and timeouts. Upstream replies are outside input, so a panic one raises ends only this pass.
+/// and timeouts, sending each answer as it is done. Upstream replies are outside input, so a panic
+/// one raises ends only this pass.
 #[cfg(unix)]
 fn reactor_advance<H: Handler>(
     handler: &H,
+    sock: &UdpSocket,
     ready: Option<(&[libc::pollfd], usize, &[usize])>,
     now: Instant,
-    out: &mut Vec<(std::net::SocketAddr, Vec<u8>)>,
 ) {
+    let send = &mut |dst, wire: &[u8]| send_or_record(sock, wire, dst);
     let _ = onetdns_core::isolation::catch_request(|| {
         if let Some((fds, base, map)) = ready {
-            handler.reactor_pump(fds, base, map, now, out);
+            handler.reactor_pump(fds, base, map, now, send);
         }
-        handler.reactor_tick(now, out);
+        handler.reactor_tick(now, send);
     });
 }
 

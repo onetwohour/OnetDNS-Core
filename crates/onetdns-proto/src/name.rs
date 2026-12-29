@@ -6,6 +6,7 @@
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{hash_map::RandomState, HashMap};
+use std::fmt::Write as _;
 use std::hash::{BuildHasher, BuildHasherDefault, Hasher};
 use std::sync::Arc;
 
@@ -38,6 +39,29 @@ pub struct Labels<'a> {
 }
 
 impl<'a> Labels<'a> {
+    /// The labels of an uncompressed wire name, accepted as [`Name::from_uncompressed_wire`]
+    /// accepts it, without copying it into a name.
+    pub fn from_uncompressed_wire(bytes: &'a [u8]) -> Option<Self> {
+        if bytes.is_empty() || bytes.len() > MAX_NAME_LEN {
+            return None;
+        }
+        let mut pos = 0usize;
+        loop {
+            let len = *bytes.get(pos)? as usize;
+            if len == 0 {
+                return (pos + 1 == bytes.len()).then_some(Labels {
+                    wire: bytes,
+                    front: 0,
+                    back: pos,
+                });
+            }
+            if len & 0xC0 != 0 {
+                return None;
+            }
+            pos = pos.checked_add(1)?.checked_add(len)?;
+        }
+    }
+
     pub fn iter(&self) -> Self {
         *self
     }
@@ -96,6 +120,12 @@ impl PartialEq for Labels<'_> {
 }
 
 impl Eq for Labels<'_> {}
+
+impl<'a> From<&'a Name> for Labels<'a> {
+    fn from(name: &'a Name) -> Self {
+        name.labels()
+    }
+}
 
 impl<'a> DoubleEndedIterator for Labels<'a> {
     fn next_back(&mut self) -> Option<Self::Item> {
@@ -447,28 +477,14 @@ impl Name {
     /// end. Trailing bytes and compression pointers are refused: a name read from storage has no
     /// message to resolve pointers against.
     pub fn from_uncompressed_wire(bytes: &[u8]) -> Option<Self> {
-        if bytes.is_empty() || bytes.len() > MAX_NAME_LEN {
-            return None;
-        }
-        let mut pos = 0usize;
-        loop {
-            let len = *bytes.get(pos)? as usize;
-            if len == 0 {
-                return (pos + 1 == bytes.len()).then(|| {
-                    if bytes.len() == 1 {
-                        Self::root()
-                    } else {
-                        Self {
-                            wire: Arc::from(bytes),
-                        }
-                    }
-                });
+        Labels::from_uncompressed_wire(bytes)?;
+        Some(if bytes.len() == 1 {
+            Self::root()
+        } else {
+            Self {
+                wire: Arc::from(bytes),
             }
-            if len & 0xC0 != 0 {
-                return None;
-            }
-            pos = pos.checked_add(1)?.checked_add(len)?;
-        }
+        })
     }
 
     pub fn as_uncompressed_wire(&self) -> &[u8] {
@@ -634,12 +650,36 @@ impl std::fmt::Display for Name {
         if self.is_root() {
             return f.write_str(".");
         }
-        let mut out = String::with_capacity(self.wire.len());
+        // Written once, so a `String` formatted into grows once.
+        let mut text = Text {
+            bytes: [0; SHOWN_MAX],
+            len: 0,
+        };
         for label in self.labels() {
-            write_label(&mut out, label, false)?;
-            out.push('.');
+            write_label(&mut text, label, false)?;
+            text.write_str(".")?;
         }
-        f.write_str(&out)
+        f.write_str(std::str::from_utf8(&text.bytes[..text.len]).map_err(|_| std::fmt::Error)?)
+    }
+}
+
+/// The longest presentation form: a name's label and length octets number at most
+/// `MAX_NAME_LEN - 1`, and each becomes at most four characters, an escape or a label's dot.
+const SHOWN_MAX: usize = 4 * (MAX_NAME_LEN - 1);
+
+/// A name's presentation form on the stack.
+struct Text {
+    bytes: [u8; SHOWN_MAX],
+    len: usize,
+}
+
+impl std::fmt::Write for Text {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        let end = self.len + s.len();
+        let room = self.bytes.get_mut(self.len..end).ok_or(std::fmt::Error)?;
+        room.copy_from_slice(s.as_bytes());
+        self.len = end;
+        Ok(())
     }
 }
 
@@ -873,6 +913,18 @@ mod tests {
     }
 
     #[test]
+    /// A name is shown from a buffer on the stack; one that did not fit would fail to format, and
+    /// `to_string` would panic.
+    fn the_longest_name_of_escapes_is_shown_whole() {
+        let labels = [63, 63, 63, 61].map(|len| vec![0xFF; len]);
+        let name = Name::from_labels(Vec::from(labels)).unwrap();
+        assert_eq!(name.as_uncompressed_wire().len(), MAX_NAME_LEN);
+        let shown = name.to_string();
+        assert_eq!(shown.len(), 4 * 250 + 4);
+        assert_eq!(Name::from_str(&shown).unwrap(), name);
+    }
+
+    #[test]
     fn roundtrip_simple() {
         let n = Name::from_str("www.example.com").unwrap();
         let mut w = Writer::new();
@@ -975,6 +1027,47 @@ mod tests {
                 && !Arc::ptr_eq(&borrowed.wire, &Name::root().wire),
             "루트 이름이 저장 공간을 공유하면 모든 코어가 참조 카운트 하나에 씁니다"
         );
+    }
+
+    #[test]
+    /// Storage holds one whole name; trailing bytes, a pointer, or a label or name over its limit
+    /// would otherwise be read as some other name.
+    fn an_uncompressed_wire_name_is_taken_whole_or_refused() {
+        let wire_of = |lens: &[usize]| -> Vec<u8> {
+            let labels = lens
+                .iter()
+                .flat_map(|&len| std::iter::once(len as u8).chain(std::iter::repeat_n(b'a', len)));
+            labels.chain([0]).collect()
+        };
+        let www = b"\x03www\x07example\x00";
+        let labels: Vec<&[u8]> = Labels::from_uncompressed_wire(www).unwrap().collect();
+        assert_eq!(labels, [b"www".as_slice(), b"example".as_slice()]);
+        assert_eq!(Labels::from_uncompressed_wire(&[0]).unwrap().count(), 0);
+        let longest = wire_of(&[63, 63, 63, 61]);
+        assert_eq!(longest.len(), MAX_NAME_LEN);
+        for whole in [&www[..], &[0][..], &longest[..]] {
+            let name = Name::from_uncompressed_wire(whole).unwrap();
+            assert_eq!(name.as_uncompressed_wire(), whole);
+        }
+
+        let refused = [
+            vec![],
+            b"\x03www".to_vec(),
+            b"\x03www\x00\x00".to_vec(),
+            b"\x03www\xc0\x00".to_vec(),
+            wire_of(&[64]),
+            wire_of(&[63, 63, 63, 62]),
+        ];
+        for wire in &refused {
+            assert!(
+                Labels::from_uncompressed_wire(wire).is_none(),
+                "{wire:?} 를 이름으로 읽었습니다"
+            );
+            assert!(
+                Name::from_uncompressed_wire(wire).is_none(),
+                "{wire:?} 를 이름으로 읽었습니다"
+            );
+        }
     }
 
     #[test]

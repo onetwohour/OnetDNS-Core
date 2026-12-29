@@ -55,6 +55,8 @@ pub(crate) struct LaneState {
     fallback: LaneFallback,
     /// What ended since the lane last settled, kept so the buffer is reused.
     pub(crate) done: Vec<LaneCompletion>,
+    /// Encodes the answers, keeping its buffer and compression table between them.
+    writer: onetdns_proto::Writer,
     _alive: Alive,
 }
 
@@ -232,6 +234,7 @@ impl LaneState {
             next: 0,
             fallback: LaneFallback::new(chain),
             done: Vec::new(),
+            writer: onetdns_proto::Writer::with_limit(onetdns_runtime::SERVER_UDP_MAX),
             _alive: Alive::new(),
         })
     }
@@ -475,7 +478,8 @@ impl NativeServer {
         &self,
         cl: LaneClient,
         failure: &ResolveFailure,
-        out: &mut Vec<(std::net::SocketAddr, Vec<u8>)>,
+        w: &mut onetdns_proto::Writer,
+        send: &mut dyn FnMut(std::net::SocketAddr, &[u8]),
     ) {
         let f = &cl.features;
         let client = cl.filter.client(cl.client);
@@ -502,10 +506,9 @@ impl NativeServer {
         let ctx = RequestCtx::new(cl.src, onetdns_runtime::Transport::Do53Udp);
         reactor_response_edns(f, &mut resp, &cl.request);
         let _ = postprocess(f, &mut resp, &cl.request, &ctx);
-        let mut w = onetdns_proto::Writer::with_limit(onetdns_runtime::SERVER_UDP_MAX);
-        pending.sent(onetdns_runtime::encode_limited(&cl.request, &resp, &mut w));
+        pending.sent(onetdns_runtime::encode_limited(&cl.request, &resp, w));
         if !w.buf.is_empty() {
-            out.push((cl.src, w.buf));
+            send(cl.src, &w.buf);
         }
     }
 
@@ -515,15 +518,16 @@ impl NativeServer {
     pub(crate) fn lane_finish(
         &self,
         st: &mut LaneState,
-        out: &mut Vec<(std::net::SocketAddr, Vec<u8>)>,
+        send: &mut dyn FnMut(std::net::SocketAddr, &[u8]),
     ) {
         st.done.extend(st.fallback.take_done());
         if st.done.is_empty() {
             return;
         }
         let runtime = st.runtime.clone();
-        let mut w = onetdns_proto::Writer::with_limit(onetdns_runtime::SERVER_UDP_MAX);
-        // Settling needs the lane, so the buffer is lent out and returned with its capacity.
+        // Settling needs the lane, so the buffers are lent out and returned with their capacity.
+        let fresh = onetdns_proto::Writer::with_limit(onetdns_runtime::SERVER_UDP_MAX);
+        let mut w = std::mem::replace(&mut st.writer, fresh);
         let mut done = std::mem::take(&mut st.done);
         for completion in done.drain(..) {
             let Some((token, cl, settled)) = st.settle(completion) else {
@@ -541,7 +545,7 @@ impl NativeServer {
             let mut resp = match settled {
                 Settled::Answer(resp) => resp,
                 Settled::Fail(failure) => {
-                    self.lane_fail(cl, &failure, out);
+                    self.lane_fail(cl, &failure, &mut w, send);
                     continue;
                 }
                 Settled::Retry => {
@@ -558,7 +562,7 @@ impl NativeServer {
                                 ResolveOutcome::Response(response)
                                 | ResolveOutcome::NsRule(response, _) => response,
                                 ResolveOutcome::Failure(failure) => {
-                                    self.lane_fail(cl, &failure, out);
+                                    self.lane_fail(cl, &failure, &mut w, send);
                                     continue;
                                 }
                             }
@@ -607,7 +611,6 @@ impl NativeServer {
                 }
                 None => self.rec_final_answer(&client, req, &q.name, q.qtype, &resp),
             }
-            w.clear();
             pending.sent(onetdns_runtime::encode_limited(req, &resp, &mut w));
             if w.buf.is_empty() {
                 continue;
@@ -643,9 +646,10 @@ impl NativeServer {
                     );
                 }
             }
-            out.push((cl.src, w.buf.clone()));
+            send(cl.src, &w.buf);
         }
         st.done = done;
+        st.writer = w;
     }
 }
 

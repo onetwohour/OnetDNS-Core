@@ -245,11 +245,12 @@ impl Session {
             let mut q = make_query(&self.plan.mname, self.plan.mtype, ctx.do_bit);
             q.header.id = u16::from_le_bytes(onetdns_core::rng::ephemeral_random_array::<2>());
             r.apply_outgoing_case(&mut q);
-            let wire = q.try_encode().map_err(|_| ())?;
-            if let Err(error) = self
-                .use_socket_for(target)
-                .and_then(|()| self.sock.send_to(&wire, target))
-            {
+            let sent = onetdns_forward::with_query_wire(&q, |wire| {
+                self.use_socket_for(target)
+                    .and_then(|()| self.sock.send_to(wire, target))
+            })
+            .map_err(|_| ())?;
+            if let Err(error) = sent {
                 self.not_sent(r, target, &error);
                 continue;
             }

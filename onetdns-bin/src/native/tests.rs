@@ -321,6 +321,12 @@ pub(crate) fn ctx<'a>() -> RequestCtx<'a> {
     }
 }
 
+/// Keeps what the reactor sends.
+#[cfg(unix)]
+fn collect(out: &mut Vec<(SocketAddr, Vec<u8>)>) -> impl FnMut(SocketAddr, &[u8]) + '_ {
+    |dst, wire| out.push((dst, wire.to_vec()))
+}
+
 pub(crate) fn q(name: &str) -> Message {
     Message::query(0x1234, ApName::from_str(name).unwrap(), RecordType::A)
 }

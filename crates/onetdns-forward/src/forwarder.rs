@@ -19,7 +19,7 @@ use crate::stats::{ForwardStats, UpstreamStat};
 use crate::trust::system_trust;
 use crate::udp::UPSTREAM_UDP_PAYLOAD;
 use crate::upstream::{exchange_one, Endpoint, Transport, Upstream};
-use crate::{next_id, ForwardError};
+use crate::{next_id, with_query_wire, ForwardError};
 use walk::account;
 pub(crate) use walk::Walk;
 
@@ -385,7 +385,7 @@ fn upstream_wire(request: &Message) -> Result<Vec<u8>, ForwardError> {
         }
         _ => request,
     };
-    request.try_encode().map_err(|_| ForwardError::BadResponse)
+    with_query_wire(request, <[u8]>::to_vec)
 }
 
 #[cfg(test)]

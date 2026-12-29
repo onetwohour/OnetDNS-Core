@@ -1,17 +1,18 @@
 //! The priority ladder one query walks, and the verdict it ends on.
 
+use std::borrow::Cow;
 use std::cell::OnceCell;
 
 use onetdns_core::{
     BlockResponse, ClientInfo, FilterEngine, FilterExplanation, FilterVerdict, MatchStage,
     RewriteTarget,
 };
-use onetdns_proto::{Name, RecordType};
+use onetdns_proto::{Labels, Name, RecordType};
 
 use super::client::{rule_key, ClientPolicy, ClientRule, FilterClient};
 use super::domain_set::{DomainSet, NO_SOURCE};
 use super::local_zone::{LocalZoneAction, StaticAnswer};
-use super::name::{normalize_into, MAX_NAME};
+use super::name::NameKey;
 use super::pattern::{CompiledRegex, RegexMatcher};
 use super::rewrite::RewriteValue;
 use super::rpz::RpzTrigger;
@@ -22,8 +23,23 @@ impl FilterEngine for BlockEngine {
         self.client(*client).verdict(name, qtype)
     }
 
-    fn explain(&self, name: &Name, qtype: RecordType, client: &ClientInfo) -> FilterExplanation {
+    fn explain(
+        &self,
+        name: &Name,
+        qtype: RecordType,
+        client: &ClientInfo,
+    ) -> FilterExplanation<'_> {
         self.client(*client).explain(name, qtype)
+    }
+}
+
+/// Allow by default, for a name with nothing to match.
+fn allowed<'a>() -> FilterExplanation<'a> {
+    FilterExplanation {
+        verdict: FilterVerdict::Allow,
+        stage: MatchStage::DefaultAllow,
+        matched: None,
+        source: None,
     }
 }
 
@@ -65,108 +81,125 @@ fn regex<'a>(regexes: &'a RegexMatcher, q: &Query) -> Option<Matched<'a>> {
 type Classified<'a> = (FilterVerdict, MatchStage, Option<Matched<'a>>);
 
 /// A name on its way down the ladder.
-struct Query<'a> {
+struct Query<'a, 'c> {
     key: &'a str,
     qtype: RecordType,
-    client: &'a ClientInfo<'a>,
+    client: &'c ClientInfo<'c>,
     policy: Option<&'a ClientPolicy>,
     count: bool,
     /// Looked up when a stage first needs it.
     local_zone: OnceCell<Option<(&'a str, &'a LocalZoneAction)>>,
 }
 
-impl FilterClient<'_, '_> {
-    pub fn verdict(&self, name: &Name, qtype: RecordType) -> FilterVerdict {
-        self.verdict_counting(name, qtype, self.engine.track_hits)
+impl<'e> FilterClient<'e, '_> {
+    pub fn verdict<'n>(&self, name: impl Into<Labels<'n>>, qtype: RecordType) -> FilterVerdict {
+        self.verdict_counting(name.into(), qtype, self.engine.track_hits)
     }
 
     /// `verdict` without counting a rule hit, for a check after which the query may still go to
     /// the path that applies the verdict and counts it.
-    pub fn verdict_uncounted(&self, name: &Name, qtype: RecordType) -> FilterVerdict {
-        self.verdict_counting(name, qtype, false)
+    pub fn verdict_uncounted<'n>(
+        &self,
+        name: impl Into<Labels<'n>>,
+        qtype: RecordType,
+    ) -> FilterVerdict {
+        self.verdict_counting(name.into(), qtype, false)
     }
 
-    fn verdict_counting(&self, name: &Name, qtype: RecordType, count: bool) -> FilterVerdict {
+    fn verdict_counting(&self, name: Labels<'_>, qtype: RecordType, count: bool) -> FilterVerdict {
         if !self.engine.has_verdict_rules {
             return FilterVerdict::Allow;
         }
-        let mut buf = [0u8; MAX_NAME];
-        let Some(key) = normalize_into(name, &mut buf) else {
+        let mut key = NameKey::default();
+        let Some(key) = key.normalize(name) else {
             return FilterVerdict::Allow;
         };
         self.engine
-            .classify(&key, qtype, self, self.policy(), count)
+            .classify(key, qtype, self, self.policy(), count)
             .0
     }
 
-    /// `verdict` with the stage, rule, and list behind it from the same lookup. The rule and list
-    /// are filled in only for a verdict other than Allow, so allowed queries still do not allocate.
-    pub fn verdict_with_rule(&self, name: &Name, qtype: RecordType) -> FilterExplanation {
-        self.explain_counting(name, qtype, self.engine.track_hits)
+    /// `verdict` with the stage, rule, and list behind it from the same lookup. A rule matched by
+    /// name is the part of the name, normalized into `key`, that it matched.
+    pub fn verdict_with_rule<'k, 'n>(
+        &self,
+        name: impl Into<Labels<'n>>,
+        qtype: RecordType,
+        key: &'k mut NameKey,
+    ) -> FilterExplanation<'k>
+    where
+        'e: 'k,
+    {
+        self.explain_counting(name.into(), qtype, key, self.engine.track_hits)
     }
 
     /// `verdict_with_rule` without counting the hit, like `verdict_uncounted`.
-    pub fn verdict_with_rule_uncounted(&self, name: &Name, qtype: RecordType) -> FilterExplanation {
-        self.explain_counting(name, qtype, false)
+    pub fn verdict_with_rule_uncounted<'k, 'n>(
+        &self,
+        name: impl Into<Labels<'n>>,
+        qtype: RecordType,
+        key: &'k mut NameKey,
+    ) -> FilterExplanation<'k>
+    where
+        'e: 'k,
+    {
+        self.explain_counting(name.into(), qtype, key, false)
     }
 
-    fn explain_counting(&self, name: &Name, qtype: RecordType, count: bool) -> FilterExplanation {
-        let allow = FilterExplanation {
-            verdict: FilterVerdict::Allow,
-            stage: MatchStage::DefaultAllow,
-            matched: None,
-            source: None,
-        };
+    fn explain_counting<'k>(
+        &self,
+        name: Labels<'_>,
+        qtype: RecordType,
+        key: &'k mut NameKey,
+        count: bool,
+    ) -> FilterExplanation<'k>
+    where
+        'e: 'k,
+    {
         if !self.engine.has_verdict_rules {
-            return allow;
+            return allowed();
         }
-        let mut buf = [0u8; MAX_NAME];
-        let Some(key) = normalize_into(name, &mut buf) else {
-            return allow;
+        let Some(key) = key.normalize(name) else {
+            return allowed();
         };
         let (verdict, stage, matched) =
-            self.engine
-                .classify(&key, qtype, self, self.policy(), count);
-        if matches!(verdict, FilterVerdict::Allow) {
-            return FilterExplanation { stage, ..allow };
-        }
+            self.engine.classify(key, qtype, self, self.policy(), count);
         FilterExplanation {
             verdict,
             stage,
-            matched: matched.map(|m| m.rule.to_string()),
+            matched: matched.map(|m| Cow::Borrowed(m.rule)),
             source: matched.and_then(|m| self.engine.source_name(m.source)),
         }
     }
 
-    /// Also tells which stage matched and on what, for an allowed name too. Counts no hit.
-    pub fn explain(&self, name: &Name, qtype: RecordType) -> FilterExplanation {
-        let mut buf = [0u8; MAX_NAME];
-        let Some(key) = normalize_into(name, &mut buf) else {
-            return FilterExplanation {
-                verdict: FilterVerdict::Allow,
-                stage: MatchStage::DefaultAllow,
-                matched: None,
-                source: None,
-            };
+    /// For diagnostics: walks the ladder even when there are no verdict rules, so a client policy
+    /// still shows. Counts no hit, and keeps a copy of the rule.
+    pub fn explain<'n>(
+        &self,
+        name: impl Into<Labels<'n>>,
+        qtype: RecordType,
+    ) -> FilterExplanation<'e> {
+        let mut key = NameKey::default();
+        let Some(key) = key.normalize(name.into()) else {
+            return allowed();
         };
         let (verdict, stage, matched) =
-            self.engine
-                .classify(&key, qtype, self, self.policy(), false);
+            self.engine.classify(key, qtype, self, self.policy(), false);
         FilterExplanation {
             verdict,
             stage,
-            matched: matched.map(|m| m.rule.to_string()),
+            matched: matched.map(|m| Cow::Owned(m.rule.to_string())),
             source: matched.and_then(|m| self.engine.source_name(m.source)),
         }
     }
 }
 
 impl BlockEngine {
-    fn source_name(&self, source: u32) -> Option<String> {
+    fn source_name(&self, source: u32) -> Option<&str> {
         if source == NO_SOURCE {
             return None;
         }
-        self.parts.sources.get(source as usize).cloned()
+        self.parts.sources.get(source as usize).map(String::as_str)
     }
 
     /// Walks the priority ladder; the core of the engine.
@@ -186,7 +219,7 @@ impl BlockEngine {
         &'a self,
         key: &'a str,
         qtype: RecordType,
-        client: &'a ClientInfo<'a>,
+        client: &ClientInfo<'_>,
         policy: Option<&'a ClientPolicy>,
         count: bool,
     ) -> Classified<'a> {
@@ -220,7 +253,7 @@ impl BlockEngine {
             .unwrap_or((FilterVerdict::Allow, MatchStage::DefaultAllow, None))
     }
 
-    fn client_policy<'a>(&'a self, q: &Query<'a>) -> Option<Classified<'a>> {
+    fn client_policy<'a>(&'a self, q: &Query<'a, '_>) -> Option<Classified<'a>> {
         let policy = q.policy?;
         if policy.disable_filtering {
             return Some((FilterVerdict::Allow, MatchStage::ClientPolicyDisable, None));
@@ -236,7 +269,7 @@ impl BlockEngine {
         ))
     }
 
-    fn rpz_client_ip<'a>(&'a self, q: &Query<'a>) -> Option<Classified<'a>> {
+    fn rpz_client_ip<'a>(&'a self, q: &Query<'a, '_>) -> Option<Classified<'a>> {
         let (_, at) = self.rpz_client_ip_nets.longest(&q.client.source_ip)?;
         let rule = &self.parts.rpz_client_ip[at];
         Some((
@@ -246,7 +279,7 @@ impl BlockEngine {
         ))
     }
 
-    fn client_rules<'a>(&'a self, q: &Query<'a>) -> Option<Classified<'a>> {
+    fn client_rules<'a>(&'a self, q: &Query<'a, '_>) -> Option<Classified<'a>> {
         let rules = &self.parts.client_rules;
         if rules.is_empty() {
             return None;
@@ -286,7 +319,7 @@ impl BlockEngine {
         ))
     }
 
-    fn important_allow<'a>(&'a self, q: &Query<'a>) -> Option<Classified<'a>> {
+    fn important_allow<'a>(&'a self, q: &Query<'a, '_>) -> Option<Classified<'a>> {
         let m = self
             .lookup(&self.parts.allow_important, q)
             .or_else(|| regex(&self.regex_allow_important, q))?;
@@ -295,7 +328,7 @@ impl BlockEngine {
 
     fn no_response<'a>(
         &'a self,
-        q: &Query<'a>,
+        q: &Query<'a, '_>,
         rpz: Option<&RpzTrigger<'a>>,
     ) -> Option<Classified<'a>> {
         if let Some(found) = self.rpz_at(q, rpz, MatchStage::NoResponse) {
@@ -307,7 +340,7 @@ impl BlockEngine {
         Some((FilterVerdict::Drop, MatchStage::NoResponse, Some(m)))
     }
 
-    fn important_block<'a>(&'a self, q: &Query<'a>) -> Option<Classified<'a>> {
+    fn important_block<'a>(&'a self, q: &Query<'a, '_>) -> Option<Classified<'a>> {
         let m = self
             .lookup(&self.parts.block_important, q)
             .or_else(|| regex(&self.regex_block_important, q))?;
@@ -318,7 +351,11 @@ impl BlockEngine {
         ))
     }
 
-    fn refuse<'a>(&'a self, q: &Query<'a>, rpz: Option<&RpzTrigger<'a>>) -> Option<Classified<'a>> {
+    fn refuse<'a>(
+        &'a self,
+        q: &Query<'a, '_>,
+        rpz: Option<&RpzTrigger<'a>>,
+    ) -> Option<Classified<'a>> {
         let refused = |m| {
             Some((
                 FilterVerdict::Block(BlockResponse::Refused),
@@ -345,7 +382,11 @@ impl BlockEngine {
         None
     }
 
-    fn nodata<'a>(&'a self, q: &Query<'a>, rpz: Option<&RpzTrigger<'a>>) -> Option<Classified<'a>> {
+    fn nodata<'a>(
+        &'a self,
+        q: &Query<'a, '_>,
+        rpz: Option<&RpzTrigger<'a>>,
+    ) -> Option<Classified<'a>> {
         if let Some(found) = self.rpz_at(q, rpz, MatchStage::NoData) {
             return Some(found);
         }
@@ -361,7 +402,7 @@ impl BlockEngine {
 
     fn rewrite<'a>(
         &'a self,
-        q: &Query<'a>,
+        q: &Query<'a, '_>,
         rpz: Option<&RpzTrigger<'a>>,
     ) -> Option<Classified<'a>> {
         let key = q.key;
@@ -414,7 +455,11 @@ impl BlockEngine {
         ))
     }
 
-    fn allow<'a>(&'a self, q: &Query<'a>, rpz: Option<&RpzTrigger<'a>>) -> Option<Classified<'a>> {
+    fn allow<'a>(
+        &'a self,
+        q: &Query<'a, '_>,
+        rpz: Option<&RpzTrigger<'a>>,
+    ) -> Option<Classified<'a>> {
         if let Some(m) = self.lookup(&self.parts.allow, q) {
             return Some((FilterVerdict::Allow, MatchStage::Allow, Some(m)));
         }
@@ -425,7 +470,7 @@ impl BlockEngine {
         Some((FilterVerdict::Allow, MatchStage::RegexAllow, Some(m)))
     }
 
-    fn typed_allow<'a>(&'a self, q: &Query<'a>) -> Option<Classified<'a>> {
+    fn typed_allow<'a>(&'a self, q: &Query<'a, '_>) -> Option<Classified<'a>> {
         let (key, qtype) = (q.key, q.qtype);
         let allowed = |stage, m| Some((FilterVerdict::Allow, stage, Some(m)));
         for (excluded, set) in &self.parts.typed_allow_except {
@@ -455,7 +500,11 @@ impl BlockEngine {
         None
     }
 
-    fn block<'a>(&'a self, q: &Query<'a>, rpz: Option<&RpzTrigger<'a>>) -> Option<Classified<'a>> {
+    fn block<'a>(
+        &'a self,
+        q: &Query<'a, '_>,
+        rpz: Option<&RpzTrigger<'a>>,
+    ) -> Option<Classified<'a>> {
         let blocked = |stage, m| Some((FilterVerdict::Block(self.default_block), stage, Some(m)));
         if let Some(m) = self.lookup(&self.parts.block, q) {
             return blocked(MatchStage::Block, m);
@@ -477,7 +526,7 @@ impl BlockEngine {
         blocked(MatchStage::RegexBlock, m)
     }
 
-    fn typed_block<'a>(&'a self, q: &Query<'a>) -> Option<Classified<'a>> {
+    fn typed_block<'a>(&'a self, q: &Query<'a, '_>) -> Option<Classified<'a>> {
         let (key, qtype) = (q.key, q.qtype);
         let blocked = |m| {
             Some((
@@ -513,7 +562,7 @@ impl BlockEngine {
         None
     }
 
-    fn local_zone<'a>(&'a self, q: &Query<'a>) -> Option<(&'a str, &'a LocalZoneAction)> {
+    fn local_zone<'a>(&'a self, q: &Query<'a, '_>) -> Option<(&'a str, &'a LocalZoneAction)> {
         let zones = &self.parts.local_zones;
         if zones.is_empty() {
             return None;
@@ -562,7 +611,7 @@ impl BlockEngine {
     fn coded<'a>(
         &'a self,
         set: &'a DomainSet,
-        q: &Query<'a>,
+        q: &Query<'a, '_>,
         code: RewriteValue,
     ) -> Option<Matched<'a>> {
         let (rule, source) = set.find(q.key, false)?;
@@ -591,7 +640,7 @@ impl BlockEngine {
 
     /// What the name matches in `set`; the hit counts when the query counts.
     #[inline]
-    fn lookup<'a>(&'a self, set: &'a DomainSet, q: &Query<'a>) -> Option<Matched<'a>> {
+    fn lookup<'a>(&'a self, set: &'a DomainSet, q: &Query<'a, '_>) -> Option<Matched<'a>> {
         let (rule, source) = set.find(q.key, q.count)?;
         Some(Matched { rule, source })
     }

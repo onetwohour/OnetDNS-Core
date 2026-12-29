@@ -392,23 +392,24 @@ fn explain_reports_source_list_after_freezing() {
 
     let listed = eng.explain(&name("a.listed.example."), RecordType::A, &client());
     assert_eq!(listed.stage, MatchStage::Block);
-    assert_eq!(listed.source.as_deref(), Some(LIST));
-    let logged = eng
-        .client(client())
-        .verdict_with_rule(&name("a.listed.example."), RecordType::A);
+    assert_eq!(listed.source, Some(LIST));
+    let mut key = NameKey::default();
+    let logged =
+        eng.client(client())
+            .verdict_with_rule(&name("a.listed.example."), RecordType::A, &mut key);
     assert_eq!(
-        logged.source.as_deref(),
+        logged.source,
         Some(LIST),
         "질의 기록에도 같은 목록이 출처로 남아야 합니다"
     );
 
     let allowed = eng.explain(&name("ok.listed.example."), RecordType::A, &client());
     assert_eq!(allowed.stage, MatchStage::Allow);
-    assert_eq!(allowed.source.as_deref(), Some(LIST));
+    assert_eq!(allowed.source, Some(LIST));
 
     let hidden = eng.explain(&name("a.hidden.example."), RecordType::A, &client());
     assert_eq!(hidden.stage, MatchStage::NoResponse);
-    assert_eq!(hidden.source.as_deref(), Some(LIST));
+    assert_eq!(hidden.source, Some(LIST));
 
     let typed = eng.explain(&name("typed.example."), RecordType::A, &client());
     assert_eq!(typed.stage, MatchStage::Block);
@@ -504,21 +505,20 @@ fn explain_verdict_agrees_with_verdict() {
             "{q}: verdict/explain 일치하지 않습니다"
         );
         // The query path logs this instead of asking explain a second time.
+        let mut key = NameKey::default();
         let r = eng
             .client(client())
-            .verdict_with_rule(&name(q), RecordType::A);
+            .verdict_with_rule(&name(q), RecordType::A, &mut key);
         assert_eq!(
             std::mem::discriminant(&v),
             std::mem::discriminant(&r.verdict),
             "{q}"
         );
-        if !matches!(v, FilterVerdict::Allow) {
-            assert_eq!(
-                (r.stage, &r.matched, &r.source),
-                (e.stage, &e.matched, &e.source),
-                "{q}"
-            );
-        }
+        assert_eq!(
+            (r.stage, &r.matched, &r.source),
+            (e.stage, &e.matched, &e.source),
+            "{q}"
+        );
     }
 }
 

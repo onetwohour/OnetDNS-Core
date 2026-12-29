@@ -290,6 +290,7 @@ mod tests {
                 &client,
             )
             .source
+            .map(str::to_string)
         };
 
         build();

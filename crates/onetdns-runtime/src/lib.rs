@@ -289,8 +289,8 @@ pub trait Handler: Send + Sync + 'static {
         false
     }
 
-    /// Collects completed responses from the poll results. `base` is where this handler's
-    /// descriptors start in `fds`.
+    /// Completes the exchanges the poll results show ready, and hands each response to `send` as
+    /// it is done. `base` is where this handler's descriptors start in `fds`.
     #[cfg(unix)]
     fn reactor_pump(
         &self,
@@ -298,7 +298,7 @@ pub trait Handler: Send + Sync + 'static {
         _base: usize,
         _map: &[usize],
         _now: std::time::Instant,
-        _out: &mut Vec<(std::net::SocketAddr, Vec<u8>)>,
+        _send: &mut dyn FnMut(std::net::SocketAddr, &[u8]),
     ) {
     }
 
@@ -307,7 +307,7 @@ pub trait Handler: Send + Sync + 'static {
     fn reactor_tick(
         &self,
         _now: std::time::Instant,
-        _out: &mut Vec<(std::net::SocketAddr, Vec<u8>)>,
+        _send: &mut dyn FnMut(std::net::SocketAddr, &[u8]),
     ) {
     }
 
