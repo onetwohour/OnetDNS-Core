@@ -3,7 +3,7 @@ use ed25519_dalek::Signer;
 use onetdns_proto::RData;
 
 use crate::records::DS_DIGEST_CALLS;
-use crate::testing::{a_record, dnskey_rec, nsec_record, p256_key, sign, test_key};
+use crate::testing::{a_record, dnskey_rec, nsec_record, p256_key, rrsig_rec, sign, test_key};
 use crate::{signed_data, verify_rrsig};
 
 /// The tag sums the RDATA's 16-bit words, so fixing the sum of the first two words gives
@@ -84,7 +84,7 @@ fn unrelated_rrsigs_do_not_consume_the_verification_budget() {
         "공격 픽스처의 무관 서명 자체는 정상이어야 한다"
     );
 
-    let mut signatures = vec![unrelated_sig; MAX_SIGNATURE_VERIFICATIONS + 1];
+    let mut signatures = vec![unrelated_sig; 3];
     signatures.push(sign(&sk, &key, "example.", RecordType::A.0, &answer));
     assert!(
         validate_rrset_in_zone(
@@ -305,14 +305,14 @@ fn dnskey_set_coalesces_repeated_ds_digest_work() {
 }
 
 #[test]
-fn dnskey_set_has_a_ds_digest_computation_budget() {
+fn dnskey_set_hashes_each_named_key_once() {
     let zone = Name::from_str("digest-budget.example.").unwrap();
     let mut signing_key = None;
-    let mut keys = Vec::with_capacity(MAX_DS_DIGEST_COMPUTATIONS + 1);
-    let mut records = Vec::with_capacity(MAX_DS_DIGEST_COMPUTATIONS + 1);
-    let mut trusted_ds = Vec::with_capacity(MAX_DS_DIGEST_COMPUTATIONS + 1);
+    let mut keys = Vec::new();
+    let mut records = Vec::new();
+    let mut trusted_ds = Vec::new();
 
-    for seed in 1..=(MAX_DS_DIGEST_COMPUTATIONS as u8 + 1) {
+    for seed in 1..=64 {
         let (sk, key) = p256_key(seed);
         if signing_key.is_none() {
             signing_key = Some(sk);
@@ -328,41 +328,76 @@ fn dnskey_set_has_a_ds_digest_computation_budget() {
         RecordType::DNSKEY.0,
         &records,
     );
+    let mut broken = signature.clone();
+    broken.signature[0] ^= 1;
 
     DS_DIGEST_CALLS.with(|calls| calls.set(0));
-    assert_eq!(
-        validate_dnskey_set(&records, &[signature], &trusted_ds, &zone, 1),
-        Err(DnssecError::BadSignature),
-        "33번째 DS 해시 전에 fail-closed해야 한다"
+    assert!(
+        validate_dnskey_set(&records, &[broken, signature], &trusted_ds, &zone, 1).is_ok(),
+        "DS 마다 키가 있는 집합을 거부했습니다"
     );
-    DS_DIGEST_CALLS.with(|calls| assert_eq!(calls.get(), MAX_DS_DIGEST_COMPUTATIONS));
+    DS_DIGEST_CALLS.with(|calls| {
+        assert_eq!(calls.get(), 1, "서명이 가리킨 키만 한 번 해시해야 합니다");
+    });
+}
+
+/// A key of `like`'s kind whose public key starts with `marker` and whose tag is `tag`.
+fn key_with_tag(like: &Dnskey, marker: u16, tag: u16) -> Dnskey {
+    let mut key = Dnskey {
+        public_key: vec![0; like.public_key.len()],
+        ..like.clone()
+    };
+    key.public_key[0..2].copy_from_slice(&marker.to_be_bytes());
+    let found = (0..=u16::MAX).any(|word| {
+        key.public_key[2..4].copy_from_slice(&word.to_be_bytes());
+        key.key_tag() == tag
+    });
+    assert!(found, "16비트 key tag 에 맞는 공개키 워드가 없습니다");
+    key
+}
+
+#[test]
+/// Only a key whose digest a DS holds is tried, so a ZSK that shares the KSK's tag costs nothing.
+fn dnskey_set_trusts_only_keys_a_ds_digest_matches() {
+    let (sk, ksk) = p256_key(79);
+    let zone = Name::from_str("tag.example.").unwrap();
+    let zsk = key_with_tag(&ksk, 1, ksk.key_tag());
+    let records = vec![
+        dnskey_rec("tag.example.", &zsk),
+        dnskey_rec("tag.example.", &ksk),
+    ];
+    let signature = sign(&sk, &ksk, "tag.example.", RecordType::DNSKEY.0, &records);
+    let mut zsk_signature = signature.clone();
+    zsk_signature.signature[0] ^= 1;
+    let ds = Ds::from_dnskey(&ksk, &zone, 2).unwrap();
+    assert!(
+        validate_dnskey_set(
+            &records,
+            &[zsk_signature, signature.clone()],
+            std::slice::from_ref(&ds),
+            &zone,
+            1
+        )
+        .is_ok(),
+        "KSK 와 태그가 같은 ZSK 의 서명 뒤에 오는 KSK 서명을 거부했습니다"
+    );
+
+    let mut wrong_digest = ds;
+    wrong_digest.digest[0] ^= 0xFF;
+    assert_eq!(
+        validate_dnskey_set(&records, &[signature], &[wrong_digest], &zone, 1),
+        Err(DnssecError::Invalid),
+        "태그만 DS 와 맞는 키를 신뢰했습니다"
+    );
 }
 
 #[test]
 fn dnskey_set_validation_has_a_public_key_operation_budget() {
     let (sk, trusted_key) = p256_key(92);
     let zone = Name::from_str("budget.example.").unwrap();
-    let target_tag = trusted_key.key_tag();
-    let mut keys = Vec::with_capacity(MAX_SIGNATURE_VERIFICATIONS + 1);
-
-    for marker in 1..=MAX_SIGNATURE_VERIFICATIONS as u16 {
-        let mut fake = Dnskey {
-            flags: trusted_key.flags,
-            protocol: trusted_key.protocol,
-            algorithm: trusted_key.algorithm,
-            public_key: vec![0; trusted_key.public_key.len()],
-        };
-        fake.public_key[0..2].copy_from_slice(&marker.to_be_bytes());
-        let matching_word = (0..=u16::MAX)
-            .find(|word| {
-                fake.public_key[2..4].copy_from_slice(&word.to_be_bytes());
-                fake.key_tag() == target_tag
-            })
-            .expect("16비트 key tag에 맞는 공개키 워드");
-        fake.public_key[2..4].copy_from_slice(&matching_word.to_be_bytes());
-        assert_eq!(fake.key_tag(), target_tag);
-        keys.push(fake);
-    }
+    let mut keys: Vec<Dnskey> = (1..=2)
+        .map(|marker| key_with_tag(&trusted_key, marker, trusted_key.key_tag()))
+        .collect();
     keys.push(trusted_key.clone());
 
     let records: Vec<Record> = keys
@@ -384,7 +419,20 @@ fn dnskey_set_validation_has_a_public_key_operation_budget() {
     assert_eq!(
         validate_dnskey_set(&records, &[signature], &trusted_ds, &zone, 1),
         Err(DnssecError::BadSignature),
-        "아홉 번째 충돌 키가 진짜여도 8회에서 fail-closed 해야 한다"
+        "틀린 키 둘에 실패한 뒤에도 세 번째 키를 검사했습니다"
+    );
+
+    let one_wrong_key: Vec<Record> = records[1..].to_vec();
+    let signature = sign(
+        &sk,
+        &trusted_key,
+        "budget.example.",
+        RecordType::DNSKEY.0,
+        &one_wrong_key,
+    );
+    assert!(
+        validate_dnskey_set(&one_wrong_key, &[signature], &trusted_ds, &zone, 1).is_ok(),
+        "같은 태그의 틀린 키 하나 뒤에 오는 진짜 키를 거부했습니다"
     );
 }
 
@@ -421,9 +469,8 @@ fn chain_validates_root_to_leaf_and_tamper_is_bogus() {
         ds_records: vec![test_ds_rec],
         ds_rrsigs: vec![test_ds_rrsig],
         ds_nsec_records: vec![],
-        ds_nsec_rrsigs: vec![],
+        ds_denial_rrsigs: vec![],
         ds_nsec3_records: vec![],
-        ds_nsec3_rrsigs: vec![],
         ds: vec![test_ds],
     };
 
@@ -436,9 +483,8 @@ fn chain_validates_root_to_leaf_and_tamper_is_bogus() {
         ds_records: vec![],
         ds_rrsigs: vec![],
         ds_nsec_records: vec![],
-        ds_nsec_rrsigs: vec![],
+        ds_denial_rrsigs: vec![],
         ds_nsec3_records: vec![],
-        ds_nsec3_rrsigs: vec![],
         ds: vec![],
     };
 
@@ -527,9 +573,8 @@ fn chain_status_secure_insecure_bogus() {
         ds_records: vec![],
         ds_rrsigs: vec![],
         ds_nsec_records: vec![],
-        ds_nsec_rrsigs: vec![],
+        ds_denial_rrsigs: vec![],
         ds_nsec3_records: vec![],
-        ds_nsec3_rrsigs: vec![],
         ds: vec![],
     };
 
@@ -548,9 +593,8 @@ fn chain_status_secure_insecure_bogus() {
             vec![]
         },
         ds_nsec_records: vec![],
-        ds_nsec_rrsigs: vec![],
+        ds_denial_rrsigs: vec![],
         ds_nsec3_records: vec![],
-        ds_nsec3_rrsigs: vec![],
         ds: if with_ds {
             vec![test_ds.clone()]
         } else {
@@ -588,7 +632,7 @@ fn chain_status_secure_insecure_bogus() {
     );
     let mut proven_insecure_root = mk_root_link(false);
     proven_insecure_root.ds_nsec_records = vec![parent_nsec.clone()];
-    proven_insecure_root.ds_nsec_rrsigs = vec![parent_nsec_sig];
+    proven_insecure_root.ds_denial_rrsigs = vec![rrsig_rec("test", &parent_nsec_sig)];
     assert!(matches!(
         validate_chain_status_with_options(
             &[ds_root.clone()],
@@ -609,7 +653,7 @@ fn chain_status_secure_insecure_bogus() {
     );
     let mut leaf_root = mk_root_link(false);
     leaf_root.ds_nsec_records = vec![leaf_nsec.clone()];
-    leaf_root.ds_nsec_rrsigs = vec![leaf_nsec_sig.clone()];
+    leaf_root.ds_denial_rrsigs = vec![rrsig_rec("test", &leaf_nsec_sig)];
     assert!(
         matches!(
             validate_chain_status_with_options(
@@ -624,15 +668,14 @@ fn chain_status_secure_insecure_bogus() {
     );
     let root = Name::from_str(".").unwrap();
     let child = Name::from_str("test").unwrap();
-    let classify = |records: &[Record], sigs: &[Rrsig], name: &Name| {
+    let classify = |records: &[Record], rrsigs: &[Record], name: &Name| {
         classify_ds_absence(
             &root,
             std::slice::from_ref(&k_root),
             &DenialEvidence {
                 nsec: records,
-                nsec_rrsigs: sigs,
                 nsec3: &[],
-                nsec3_rrsigs: &[],
+                rrsigs,
             },
             name,
             now,
@@ -641,7 +684,7 @@ fn chain_status_secure_insecure_bogus() {
     assert_eq!(
         classify(
             std::slice::from_ref(&leaf_nsec),
-            std::slice::from_ref(&leaf_nsec_sig),
+            &[rrsig_rec("test", &leaf_nsec_sig)],
             &child
         ),
         DsAbsence::NotACut
@@ -649,7 +692,7 @@ fn chain_status_secure_insecure_bogus() {
     assert_eq!(
         classify(
             std::slice::from_ref(&leaf_nsec),
-            std::slice::from_ref(&leaf_nsec_sig),
+            &[rrsig_rec("test", &leaf_nsec_sig)],
             &Name::from_str("tp").unwrap()
         ),
         DsAbsence::Nonexistent,
@@ -666,7 +709,7 @@ fn chain_status_secure_insecure_bogus() {
     assert_eq!(
         classify(
             std::slice::from_ref(&apex_nsec),
-            std::slice::from_ref(&apex_nsec_sig),
+            &[rrsig_rec("test", &apex_nsec_sig)],
             &child
         ),
         DsAbsence::Unproven,
@@ -686,7 +729,7 @@ fn chain_status_secure_insecure_bogus() {
     );
     let mut forged_insecure_root = mk_root_link(false);
     forged_insecure_root.ds_nsec_records = vec![parent_nsec];
-    forged_insecure_root.ds_nsec_rrsigs = vec![wrong_parent_signer];
+    forged_insecure_root.ds_denial_rrsigs = vec![rrsig_rec("test", &wrong_parent_signer)];
     assert!(matches!(
         validate_chain_status_with_options(
             &[ds_root.clone()],
@@ -722,9 +765,8 @@ fn chain_status_secure_insecure_bogus() {
         ds_records: vec![unsupported_rec],
         ds_rrsigs: vec![unsupported_sig],
         ds_nsec_records: vec![],
-        ds_nsec_rrsigs: vec![],
+        ds_denial_rrsigs: vec![],
         ds_nsec3_records: vec![],
-        ds_nsec3_rrsigs: vec![],
         ds: vec![unsupported_ds],
     };
     assert!(matches!(
@@ -779,24 +821,16 @@ fn names_at_any_depth_are_placed_by_the_parent_chain() {
                 .cloned()
                 .collect()
         };
-        let signatures = |covered: RecordType| -> Vec<Rrsig> {
-            records(RecordType::RRSIG)
-                .iter()
-                .filter_map(Rrsig::from_record)
-                .filter(|rrsig| rrsig.type_covered == covered.0)
-                .collect()
-        };
-        let (nsec, nsec_rrsigs) = (records(RecordType::NSEC), signatures(RecordType::NSEC));
-        let (nsec3, nsec3_rrsigs) = (records(RecordType::NSEC3), signatures(RecordType::NSEC3));
+        let (nsec, nsec3) = (records(RecordType::NSEC), records(RecordType::NSEC3));
+        let rrsigs = records(RecordType::RRSIG);
         let classify = |child: &str| {
             classify_ds_absence(
                 &apex,
                 &signer.dnskeys(),
                 &DenialEvidence {
                     nsec: &nsec,
-                    nsec_rrsigs: &nsec_rrsigs,
                     nsec3: &nsec3,
-                    nsec3_rrsigs: &nsec3_rrsigs,
+                    rrsigs: &rrsigs,
                 },
                 &name(child),
                 now,

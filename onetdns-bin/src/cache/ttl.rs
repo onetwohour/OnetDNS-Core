@@ -34,10 +34,7 @@ pub(crate) fn dnssec_ttl_cap(
             Some((record.ttl, covered_ttl, signature))
         })
         .map(|(rrsig_ttl, covered_ttl, signature)| {
-            rrsig_ttl
-                .min(covered_ttl)
-                .min(signature.original_ttl)
-                .min(signature.expiration.wrapping_sub(now))
+            rrsig_ttl.min(covered_ttl).min(signature.lifetime(now))
         })
         .min()
 }
@@ -63,10 +60,7 @@ fn rrsig_record_ttl_cap(
         if !onetdns_dnssec::rrsig_time_valid(&signature, now) {
             continue;
         }
-        let ttl = record
-            .ttl
-            .min(signature.original_ttl)
-            .min(signature.expiration.wrapping_sub(now));
+        let ttl = record.ttl.min(signature.lifetime(now));
         cap = Some(cap.map_or(ttl, |current| current.min(ttl)));
     }
     (has_rrsig, cap)

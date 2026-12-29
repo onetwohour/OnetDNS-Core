@@ -180,7 +180,7 @@ fn ds_rrsig_ttl_bounds_validated_key_cache_lifetime() {
         type_covered: RecordType::DS.0,
         algorithm: 13,
         labels: child.num_labels() as u8,
-        original_ttl: 300,
+        original_ttl: 5,
         expiration: now_secs().wrapping_add(300),
         inception: now_secs().wrapping_sub(1),
         key_tag: 5678,
@@ -195,7 +195,7 @@ fn ds_rrsig_ttl_bounds_validated_key_cache_lifetime() {
     let mut response = Message::default();
     response.authorities = vec![ds_record, signature_record];
 
-    let (ds_records, ds_rrsigs, _, _, _, _, parsed_ds) = extract_ds(&response.authorities, &child);
+    let (ds_records, ds_rrsigs, _, _, _, parsed_ds) = extract_ds(&response.authorities, &child);
     assert_eq!(ds_records[0].ttl, 7);
     assert_eq!(ds_rrsigs.len(), 1);
     assert_eq!(parsed_ds, vec![ds]);
@@ -207,12 +207,11 @@ fn ds_rrsig_ttl_bounds_validated_key_cache_lifetime() {
         ds_records,
         ds_rrsigs,
         ds_nsec_records: vec![],
-        ds_nsec_rrsigs: vec![],
+        ds_denial_rrsigs: vec![],
         ds_nsec3_records: vec![],
-        ds_nsec3_rrsigs: vec![],
         ds: parsed_ds,
     };
-    assert_eq!(chain_validity_ttl(&[link], now_secs()), 7);
+    assert_eq!(chain_validity_ttl(&[link], now_secs()), 5);
 }
 
 #[test]
@@ -234,13 +233,158 @@ fn extract_ds_parses_each_denial_signature_once() {
     let mut response = Message::default();
     response.authorities = vec![nsec.clone(), nsec, signature];
 
-    let (_, _, nsecs, nsec_sigs, _, _, _) = extract_ds(&response.authorities, &child);
+    let (_, _, nsecs, _, nsec_sigs, _) = extract_ds(&response.authorities, &child);
     assert_eq!(nsecs.len(), 2, "입력 RR은 손실 없이 보존한다");
     assert_eq!(
         nsec_sigs.len(),
         1,
         "같은 owner의 NSEC가 중복돼도 RRSIG 한 개를 제곱 복제하면 안 된다"
     );
+}
+
+#[test]
+fn a_denial_signature_bounds_the_chain_lifetime() {
+    let (signing_key, key) = ecdsa_key(93);
+    let nsec = nsec_rec(
+        "child.example",
+        "z.example",
+        &[RecordType::NS.0, RecordType::RRSIG.0, RecordType::NSEC.0],
+    );
+    let signature = rrsig_rec(
+        &signing_key,
+        &key,
+        "example",
+        RecordType::NSEC.0,
+        std::slice::from_ref(&nsec),
+    );
+    let signature = onetdns_dnssec::Rrsig::from_record(&signature).unwrap();
+    let now = now_secs();
+    for (record_ttl, original_ttl, left) in [(9, 3600, 3600), (3600, 8, 3600), (3600, 3600, 7)] {
+        let signature = onetdns_dnssec::Rrsig {
+            original_ttl,
+            expiration: now.wrapping_add(left),
+            inception: now.wrapping_sub(1),
+            ..signature.clone()
+        };
+        let link = onetdns_dnssec::ChainLink {
+            zone: nsec.name.clone(),
+            dnskeys: vec![],
+            dnskey_rrsigs: vec![],
+            ds_records: vec![],
+            ds_rrsigs: vec![],
+            ds_nsec_records: vec![nsec.clone()],
+            ds_nsec3_records: vec![],
+            ds_denial_rrsigs: vec![Record::new(
+                nsec.name.clone(),
+                record_ttl,
+                RData::Unknown(RecordType::RRSIG.0, signature.rdata_bytes()),
+            )],
+            ds: vec![],
+        };
+        assert_eq!(
+            chain_validity_ttl(&[link], now),
+            record_ttl.min(original_ttl).min(left),
+            "부재 증명의 서명이 허락한 것보다 오래 판정을 씁니다"
+        );
+    }
+}
+
+#[test]
+fn a_key_set_is_cached_no_longer_than_its_signatures_allow() {
+    let rec = Recursor::new(vec![], Duration::from_secs(1));
+    let zone = Name::from_str("example").unwrap();
+    let (signing_key, key) = ecdsa_key(95);
+    let dnskey = dnskey_rec("example", &key);
+    let signature = rrsig_rec(
+        &signing_key,
+        &key,
+        "example",
+        RecordType::DNSKEY.0,
+        std::slice::from_ref(&dnskey),
+    );
+    let signature = onetdns_dnssec::Rrsig {
+        original_ttl: 60,
+        ..onetdns_dnssec::Rrsig::from_record(&signature).unwrap()
+    };
+    let mut response = Message::default();
+    response.answers = vec![
+        dnskey,
+        Record::new(
+            zone.clone(),
+            3600,
+            RData::Unknown(RecordType::RRSIG.0, signature.rdata_bytes()),
+        ),
+    ];
+    rec.absorb_dnskey_response(&zone, &response);
+    let (records, _) = rec
+        .dnskey_cached(&name_key("example"))
+        .expect("서명된 키 집합을 캐시하지 않았습니다");
+    assert!(
+        records.iter().all(|record| record.ttl <= 60),
+        "서명의 Original TTL 보다 오래 캐시합니다"
+    );
+}
+
+#[test]
+fn an_unsigned_delegation_proven_in_a_referral_is_insecure() {
+    use onetdns_dnssec::sign::{sign_zone_with, DenialMode, Nsec3Params, ZoneSigner};
+    let parent = Name::from_str("example").unwrap();
+    let child = Name::from_str("child.example").unwrap();
+    let signer = ZoneSigner::generate(parent.clone(), [94; 32]);
+    let delegation = Record::new(
+        child.clone(),
+        3600,
+        RData::Ns(Name::from_str("ns.child.example").unwrap()),
+    );
+    let step = |zone: &Name| ZoneStep {
+        zone: zone.clone(),
+        servers: vec![],
+        ns_names: vec![],
+        ds_records: vec![],
+        ds_rrsigs: vec![],
+        ds_nsec_records: vec![],
+        ds_nsec3_records: vec![],
+        ds_denial_rrsigs: vec![],
+        ds: vec![],
+        start_trust: None,
+    };
+    for mode in [DenialMode::Nsec, DenialMode::Nsec3(Nsec3Params::default())] {
+        let referral = sign_zone_with(
+            std::slice::from_ref(&delegation),
+            &signer,
+            onetdns_core::unix_now(),
+            &mode,
+        );
+        let (ds_records, ds_rrsigs, ds_nsec_records, ds_nsec3_records, ds_denial_rrsigs, ds) =
+            extract_ds(&referral, &child);
+        let chain = [
+            ZoneStep {
+                start_trust: Some(ValidatedKeyEntry {
+                    trust: ZoneTrust::Secure(signer.dnskeys().into()),
+                    anchors: Arc::new(Vec::new()),
+                    lifetime: TtlLifetime::new(3600),
+                }),
+                ..step(&parent)
+            },
+            ZoneStep {
+                ds_records,
+                ds_rrsigs,
+                ds_nsec_records,
+                ds_nsec3_records,
+                ds_denial_rrsigs,
+                ds,
+                ..step(&child)
+            },
+        ];
+        let recursor = Recursor::new(vec![], Duration::from_secs(1)).with_dnssec_strict(true);
+        assert_eq!(
+            recursor
+                .validated_chain_keys(&chain, Instant::now() + Duration::from_secs(1))
+                .err(),
+            Some(SecurityStatus::Insecure),
+            "{mode:?}: 위임에 DS 가 없다는 증명을 받아들이지 않았습니다"
+        );
+    }
 }
 
 #[test]

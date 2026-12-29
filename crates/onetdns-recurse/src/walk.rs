@@ -128,9 +128,8 @@ impl IterationState {
             ds_records: vec![],
             ds_rrsigs: vec![],
             ds_nsec_records: vec![],
-            ds_nsec_rrsigs: vec![],
             ds_nsec3_records: vec![],
-            ds_nsec3_rrsigs: vec![],
+            ds_denial_rrsigs: vec![],
             ds: vec![],
             start_trust: trust,
         }];
@@ -172,10 +171,9 @@ pub(crate) struct ZoneStep {
     pub(crate) ds_rrsigs: Vec<onetdns_dnssec::Rrsig>,
     /// DS absence proven with NSEC.
     pub(crate) ds_nsec_records: Vec<Record>,
-    pub(crate) ds_nsec_rrsigs: Vec<onetdns_dnssec::Rrsig>,
     /// DS absence proven with NSEC3.
     pub(crate) ds_nsec3_records: Vec<Record>,
-    pub(crate) ds_nsec3_rrsigs: Vec<onetdns_dnssec::Rrsig>,
+    pub(crate) ds_denial_rrsigs: Vec<Record>,
     /// Parsed DS, the trust basis for the next step.
     pub(crate) ds: Vec<onetdns_dnssec::Ds>,
     /// Only on the first step of a walk that started below the root: the zone's keys as validated
@@ -638,19 +636,12 @@ impl Recursor {
             self.deleg_store(&nz, &state.servers, address_ttl.map_or(ttl, |a| a.min(ttl)));
         }
 
-        let (
-            ds_records,
-            ds_rrsigs,
-            ds_nsec_records,
-            ds_nsec_rrsigs,
-            ds_nsec3_records,
-            ds_nsec3_rrsigs,
-            ds,
-        ) = if ctx.collect_ds {
-            extract_ds(ds_evidence.as_deref().unwrap_or(&resp.authorities), &nz)
-        } else {
-            (vec![], vec![], vec![], vec![], vec![], vec![], vec![])
-        };
+        let (ds_records, ds_rrsigs, ds_nsec_records, ds_nsec3_records, ds_denial_rrsigs, ds) =
+            if ctx.collect_ds {
+                extract_ds(ds_evidence.as_deref().unwrap_or(&resp.authorities), &nz)
+            } else {
+                (vec![], vec![], vec![], vec![], vec![], vec![])
+            };
         state.chain.push(ZoneStep {
             zone: nz.clone(),
             servers: state.servers.clone(),
@@ -658,9 +649,8 @@ impl Recursor {
             ds_records,
             ds_rrsigs,
             ds_nsec_records,
-            ds_nsec_rrsigs,
             ds_nsec3_records,
-            ds_nsec3_rrsigs,
+            ds_denial_rrsigs,
             ds,
             start_trust: None,
         });

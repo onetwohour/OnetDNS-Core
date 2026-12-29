@@ -115,9 +115,8 @@ fn terminal_denial_requires_leaf_apex_signatures() {
         ds_records: vec![],
         ds_rrsigs: vec![],
         ds_nsec_records: vec![],
-        ds_nsec_rrsigs: vec![],
+        ds_denial_rrsigs: vec![],
         ds_nsec3_records: vec![],
-        ds_nsec3_rrsigs: vec![],
         ds: vec![],
         start_trust: None,
     }];
@@ -203,9 +202,8 @@ fn denial_validation_ignores_superfluous_signed_nsec_records() {
         ds_records: vec![],
         ds_rrsigs: vec![],
         ds_nsec_records: vec![],
-        ds_nsec_rrsigs: vec![],
+        ds_denial_rrsigs: vec![],
         ds_nsec3_records: vec![],
-        ds_nsec3_rrsigs: vec![],
         ds: vec![],
         start_trust: None,
     }];
@@ -292,9 +290,8 @@ fn validated_denial_carries_only_the_proven_records() {
         ds_records: vec![],
         ds_rrsigs: vec![],
         ds_nsec_records: vec![],
-        ds_nsec_rrsigs: vec![],
+        ds_denial_rrsigs: vec![],
         ds_nsec3_records: vec![],
-        ds_nsec3_rrsigs: vec![],
         ds: vec![],
         start_trust: None,
     }];
@@ -406,9 +403,8 @@ fn answer_rrsigs_share_one_verification_budget() {
         ds_records: vec![],
         ds_rrsigs: vec![],
         ds_nsec_records: vec![],
-        ds_nsec_rrsigs: vec![],
+        ds_denial_rrsigs: vec![],
         ds_nsec3_records: vec![],
-        ds_nsec3_rrsigs: vec![],
         ds: vec![],
         start_trust: None,
     }];
@@ -450,14 +446,14 @@ fn answer_rrsigs_share_one_verification_budget() {
     };
 
     assert_eq!(
-        verdict(7),
+        verdict(1),
         SecurityStatus::Secure,
-        "8회째의 정상 서명은 검증해야 한다"
+        "틀린 서명 하나 뒤의 정상 서명은 검증해야 한다"
     );
     assert_eq!(
-        verdict(8),
+        verdict(2),
         SecurityStatus::Bogus(ede_code::DNSSEC_BOGUS),
-        "후보마다 예산을 초기화해 9회째를 검증하면 KeyTrap 상한이 무의미하다"
+        "후보마다 예산을 새로 주면 KeyTrap 을 막지 못한다"
     );
 }
 
@@ -473,9 +469,8 @@ fn denial_rrsets_share_one_response_verification_budget() {
         ds_records: vec![],
         ds_rrsigs: vec![],
         ds_nsec_records: vec![],
-        ds_nsec_rrsigs: vec![],
+        ds_denial_rrsigs: vec![],
         ds_nsec3_records: vec![],
-        ds_nsec3_rrsigs: vec![],
         ds: vec![],
         start_trust: None,
     }];
@@ -492,19 +487,7 @@ fn denial_rrsets_share_one_response_verification_budget() {
             minimum: 300,
         }),
     );
-    let mut other_soa = soa.clone();
-    let RData::Soa(other) = &mut other_soa.rdata else {
-        unreachable!()
-    };
-    other.serial = 2;
-    let invalid_soa_sig = rrsig_rec(
-        &signing_key,
-        &key,
-        "test",
-        RecordType::SOA.0,
-        std::slice::from_ref(&other_soa),
-    );
-    let valid_soa_sig = rrsig_rec(
+    let soa_sig = rrsig_rec(
         &signing_key,
         &key,
         "test",
@@ -523,15 +506,23 @@ fn denial_rrsets_share_one_response_verification_budget() {
         RecordType::NSEC.0,
         std::slice::from_ref(&nsec),
     );
+    let other_nsec = nsec_rec("host.test", "y.test", &[RecordType::A.0]);
+    let invalid_nsec_sig = rrsig_rec(
+        &signing_key,
+        &key,
+        "test",
+        RecordType::NSEC.0,
+        std::slice::from_ref(&other_nsec),
+    );
     let recursor = Recursor::new(vec![], Duration::from_secs(1));
-    let verdict = |invalid_count| {
+    let verdict = |invalid_nsec: usize| {
         let mut response = Message::default();
         response.authorities.push(soa.clone());
+        response.authorities.push(soa_sig.clone());
+        response.authorities.push(nsec.clone());
         response
             .authorities
-            .extend(std::iter::repeat_n(invalid_soa_sig.clone(), invalid_count));
-        response.authorities.push(valid_soa_sig.clone());
-        response.authorities.push(nsec.clone());
+            .extend(std::iter::repeat_n(invalid_nsec_sig.clone(), invalid_nsec));
         response.authorities.push(nsec_sig.clone());
         recursor
             .validate_with_keys(
@@ -546,19 +537,19 @@ fn denial_rrsets_share_one_response_verification_budget() {
     };
 
     assert_eq!(
-        verdict(6),
+        verdict(2),
         SecurityStatus::Secure,
-        "SOA 7회와 NSEC 1회는 응답 예산 안에서 검증해야 한다"
+        "SOA 에서 검증된 서명만큼 NSEC 의 실패를 더 받아야 한다"
     );
     assert_eq!(
-        verdict(7),
+        verdict(3),
         SecurityStatus::Bogus(ede_code::DNSSEC_BOGUS),
-        "SOA가 예산을 소진한 뒤 NSEC에서 새 예산을 만들면 응답 전체 상한이 아니다"
+        "실패한 검사가 검증된 검사보다 둘 넘게 많아졌습니다"
     );
 }
 
 #[test]
-fn a_secure_any_answer_keeps_only_the_rrsets_that_validated() {
+fn a_secure_any_answer_keeps_its_first_rrset() {
     let (signing_key, key) = ecdsa_key(66);
     let apex = Name::from_str("test").unwrap();
     let chain = [ZoneStep {
@@ -568,9 +559,8 @@ fn a_secure_any_answer_keeps_only_the_rrsets_that_validated() {
         ds_records: vec![],
         ds_rrsigs: vec![],
         ds_nsec_records: vec![],
-        ds_nsec_rrsigs: vec![],
+        ds_denial_rrsigs: vec![],
         ds_nsec3_records: vec![],
-        ds_nsec3_rrsigs: vec![],
         ds: vec![],
         start_trust: None,
     }];
@@ -615,8 +605,8 @@ fn a_secure_any_answer_keeps_only_the_rrsets_that_validated() {
     );
     assert_eq!(
         validated.answers.len(),
-        4,
-        "검증한 RRset 과 그 서명만 남아야 합니다"
+        2,
+        "첫 RRset 과 그 서명만 남아야 합니다"
     );
     assert!(
         !validated
@@ -627,9 +617,8 @@ fn a_secure_any_answer_keeps_only_the_rrsets_that_validated() {
     );
 }
 
-/// More RRsets than one response's verification budget covers.
 #[cfg(unix)]
-const ANY_RRSETS: u16 = 9;
+const ANY_RRSETS: u16 = 3;
 
 #[cfg(unix)]
 fn spawn_signed_hierarchy(
@@ -732,7 +721,7 @@ fn spawn_signed_hierarchy(
 
 #[cfg(unix)]
 #[test]
-fn any_keeps_the_rrsets_that_validated_on_both_paths() {
+fn any_keeps_its_first_rrset_on_both_paths() {
     use crate::reactor::{Completion, Reactor, ReactorConfig, SubmitOutcome};
 
     let (root_server, anchor) = spawn_signed_hierarchy(5435, "127.0.0.46", "127.0.0.47", false);
@@ -757,13 +746,10 @@ fn any_keeps_the_rrsets_that_validated_on_both_paths() {
             .filter(|record| record.rtype == RecordType::RRSIG)
             .count();
         let rrsets = msg.answers.len() - signatures;
-        assert!(
-            0 < rrsets && rrsets < usize::from(ANY_RRSETS),
-            "{path}: 예산이 닿지 않은 RRset 을 남겼습니다: {rrsets}"
-        );
         assert_eq!(
-            rrsets, signatures,
-            "{path}: 남긴 RRset 마다 그 서명만 남아야 합니다"
+            (rrsets, signatures),
+            (1, 1),
+            "{path}: ANY 답에는 첫 RRset 과 그 서명만 남아야 합니다"
         );
     };
 

@@ -37,8 +37,8 @@ pub use nsec3::{
 };
 pub use records::{Dnskey, Ds, Rrsig};
 pub use response::{
-    holding_name, rrsigs_over, validate_answer, validate_denial, zone_holds, Denial, ValidAnswer,
-    ZoneKeys,
+    cache_lifetime, holding_name, rrsigs_over, validate_answer, validate_denial, zone_holds,
+    Denial, ValidAnswer, ZoneKeys,
 };
 pub use verify::{
     ds_is_supported, rrsig_time_valid, rrsig_time_valid_accepting, set_accept_expired, signed_data,

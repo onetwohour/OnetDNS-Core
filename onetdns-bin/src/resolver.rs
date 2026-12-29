@@ -159,6 +159,7 @@ struct ValidationPlan {
     dnssec_anchor_file: Option<std::path::PathBuf>,
     val_nsec3_max_iterations: u16,
     query_timeout_secs: u64,
+    max_ttl: u32,
 }
 
 /// Host names are resolved through `bootstrap` at assembly. The default forward upstreams and
@@ -259,6 +260,7 @@ impl ChainPlan {
                 dnssec_anchor_file: cfg.dnssec_anchor_file.clone(),
                 val_nsec3_max_iterations: cfg.val_nsec3_max_iterations,
                 query_timeout_secs: cfg.query_timeout_secs,
+                max_ttl: cfg.max_ttl,
             }),
             cachedb: cfg.cachedb_redis_host.as_ref().map(|host| CacheDbPlan {
                 host: host.clone(),
@@ -641,6 +643,7 @@ fn validation_context(plan: &ValidationPlan) -> String {
         dnssec_anchor_file: _,
         val_nsec3_max_iterations,
         query_timeout_secs: _,
+        max_ttl: _,
     } = plan;
     format!(
         "strict={dnssec_strict};permissive={val_permissive_mode};ignore_cd={ignore_cd_flag};\
@@ -1448,6 +1451,7 @@ fn forward_validation(
             root_key_sentinel: validation.root_key_sentinel,
             nsec3_max_iterations: validation.val_nsec3_max_iterations,
             time_limit: Duration::from_secs(validation.query_timeout_secs),
+            max_ttl: validation.max_ttl,
         },
     ))
 }

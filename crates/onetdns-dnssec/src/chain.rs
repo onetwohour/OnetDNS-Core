@@ -8,6 +8,7 @@ use onetdns_proto::{Name, Record, RecordType};
 use crate::nsec::{nsec_covering_record, unique_records, Nsec};
 use crate::nsec3::{Nsec3HashBudget, Nsec3Ref, ValidatedNsec3Set};
 use crate::records::{digest, ds_digest_input, Dnskey, Ds, Rrsig};
+use crate::response::rrsigs_over;
 use crate::verify::{
     accept_expired_now, ds_is_supported, is_post_quantum, rrsig_applies_to_rrset,
     rrsig_time_valid_accepting, signature_algorithm_supported, validate_rrset_shape,
@@ -33,89 +34,40 @@ pub struct ChainLink {
 
     /// NSEC records proving the DS absent, for a secure end of delegation.
     pub ds_nsec_records: Vec<Record>,
-    pub ds_nsec_rrsigs: Vec<Rrsig>,
     pub ds_nsec3_records: Vec<Record>,
-    pub ds_nsec3_rrsigs: Vec<Rrsig>,
+    pub ds_denial_rrsigs: Vec<Record>,
 
     /// Parsed `ds_records`, the trust basis for the next step.
     pub ds: Vec<Ds>,
 }
 
-/// Public-key operations one validation may make, and failed ones one whole response may make. A
-/// validation is an RRset with its wildcard proof, an ANY answer, or a denial. RFC 4035 says to
-/// try every candidate until one verifies; a zone returning N DNSKEYs with colliding tags and M
-/// RRSIGs would then force N x M operations per query (KeyTrap, CVE-2023-50387). A normal zone
-/// signs with one ZSK, two during a rollover. Exceeding this fails closed as bogus, except that an
-/// ANY answer leaves out the RRsets past it.
-pub(crate) const MAX_SIGNATURE_VERIFICATIONS: usize = 8;
-
-/// DS digest computations allowed per DNSKEY RRset. A normal rollover needs one or two KSKs and
-/// digest types; this stops colliding DNSKEY and DS fan-out from hashing without bound.
-const MAX_DS_DIGEST_COMPUTATIONS: usize = 32;
-
-#[derive(Default)]
-struct DsDigestBudget {
-    computations: usize,
-}
-
-impl DsDigestBudget {
-    /// Fails closed at the cap.
-    fn charge(&mut self) -> Result<(), DnssecError> {
-        if self.computations >= MAX_DS_DIGEST_COMPUTATIONS {
-            return Err(DnssecError::BadSignature);
-        }
-        self.computations += 1;
-        Ok(())
-    }
-}
-
-#[derive(Debug)]
-/// Shared across one DNS response, which may take several validations: a forward answer is checked
-/// at each alias it follows. A signature that verifies counts only against its own validation, so
-/// a long chain still validates; a failed one counts against the whole response, which therefore
-/// wastes no more than one validation may.
+/// The public-key operations of one response. One starts only while the failed ones outnumber the
+/// verified ones by at most one: a key tag can name two keys (RFC 4034), so a signature that
+/// verifies may follow one wrong key. Past that the response is bogus, so colliding keys and
+/// signatures cannot multiply the work (KeyTrap, CVE-2023-50387).
+#[derive(Debug, Default)]
 pub struct VerificationBudget {
-    /// Made by the validation under way.
-    attempts: usize,
-    /// Failed in the whole response.
-    failures: usize,
+    verified: usize,
+    failed: usize,
 }
 
 impl VerificationBudget {
     pub fn new() -> Self {
-        Self {
-            attempts: 0,
-            failures: 0,
-        }
+        Self::default()
     }
 
-    /// Starts the next validation of the same response; its failures still count.
-    pub(crate) fn next_validation(&mut self) {
-        self.attempts = 0;
-    }
-
-    /// Fails closed at either cap.
-    fn charge(&mut self) -> Result<(), DnssecError> {
-        if self.exhausted() {
+    /// Runs `verify` if the budget allows another operation, and counts what it returns.
+    fn spend(&mut self, verify: impl FnOnce(&mut Self) -> bool) -> Result<bool, DnssecError> {
+        if self.failed > self.verified + 1 {
             return Err(DnssecError::BadSignature);
         }
-        self.attempts += 1;
-        Ok(())
-    }
-
-    /// The operation last charged did not verify, or verified a signature that was then refused.
-    fn failed(&mut self) {
-        self.failures += 1;
-    }
-
-    pub(crate) fn exhausted(&self) -> bool {
-        self.attempts >= MAX_SIGNATURE_VERIFICATIONS || self.failures >= MAX_SIGNATURE_VERIFICATIONS
-    }
-}
-
-impl Default for VerificationBudget {
-    fn default() -> Self {
-        Self::new()
+        let verified = verify(self);
+        if verified {
+            self.verified += 1;
+        } else {
+            self.failed += 1;
+        }
+        Ok(verified)
     }
 }
 
@@ -192,8 +144,8 @@ pub fn validate_rrset_in_zone_with_budget_and(
 }
 
 /// Succeeds on the first signature that verifies. Only combinations that pass the cheap filters
-/// (key tag, algorithm, protocol, zone key, revoke) reach a public-key operation, and those never
-/// exceed `MAX_SIGNATURE_VERIFICATIONS`. `expected_signer` of `None` does not enforce the signer.
+/// (key tag, algorithm, protocol, zone key, revoke) reach a public-key operation, which `budget`
+/// bounds. `expected_signer` of `None` does not enforce the signer.
 fn validate_rrset_for_signer(
     rrset: &[Record],
     rrsigs: &[Rrsig],
@@ -204,6 +156,8 @@ fn validate_rrset_for_signer(
     mut predicate: impl FnMut(&Rrsig, &mut VerificationBudget) -> bool,
 ) -> Result<(), DnssecError> {
     let first = validate_rrset_shape(rrset)?;
+    // Computed once: each signature is matched against every key.
+    let tags: Vec<u16> = keys.iter().map(Dnskey::key_tag).collect();
     for sig in rrsigs {
         if expected_signer.is_some_and(|zone| !sig.signer.eq_ignore_case(zone))
             || !rrsig_applies_to_rrset(sig, first)
@@ -212,8 +166,8 @@ fn validate_rrset_for_signer(
         {
             continue;
         }
-        for k in keys {
-            if sig.key_tag != k.key_tag()
+        for (k, &tag) in keys.iter().zip(&tags) {
+            if sig.key_tag != tag
                 || sig.algorithm != k.algorithm
                 || k.protocol != 3
                 || !k.is_zone_key()
@@ -221,21 +175,20 @@ fn validate_rrset_for_signer(
             {
                 continue;
             }
-
-            budget.charge()?;
-            if verify_rrsig_crypto(rrset, sig, k).is_ok() && predicate(sig, budget) {
+            if budget.spend(|budget| {
+                verify_rrsig_crypto(rrset, sig, k).is_ok() && predicate(sig, budget)
+            })? {
                 return Ok(());
             }
-            budget.failed();
         }
     }
     Err(DnssecError::BadSignature)
 }
 
-/// Checks that the DNSKEY records belong to the apex, keeps only keys whose digest matches a
-/// trusted DS as KSK candidates, and trusts the RRset once a candidate validates its signature:
-/// the DS names one KSK, and its signature vouches for the ZSKs. `Invalid` when the records are
-/// malformed or no key matches a DS, `BadSignature` when no candidate validates the RRset.
+/// Checks that the DNSKEY records belong to the apex, and trusts the RRset once a key whose digest
+/// matches a trusted DS validates its signature: the DS names one KSK, and its signature vouches
+/// for the ZSKs. `Invalid` when the records are malformed or no key that signed them matches a DS,
+/// `BadSignature` when no such key validates the RRset.
 ///
 /// When a trusted DS names a post-quantum key, only post-quantum keys are candidates or returned,
 /// so the zone validates only through post-quantum signatures. Otherwise anyone able to forge the
@@ -279,27 +232,11 @@ pub fn validate_dnskey_set(
         .keys()
         .any(|&(_, algorithm, _)| is_post_quantum(algorithm));
 
-    let mut digest_budget = DsDigestBudget::default();
-    let mut candidate_ksks = Vec::new();
-    for key in &keys {
-        if key.protocol != 3
-            || !key.is_zone_key()
-            || key.is_revoked()
-            || post_quantum && !is_post_quantum(key.algorithm)
-        {
-            continue;
-        }
-        let key_tag = key.key_tag();
-        if trusted_ds_matches_key(key, key_tag, zone, &trusted_digests, &mut digest_budget)? {
-            candidate_ksks.push(key);
-        }
-    }
-    if candidate_ksks.is_empty() {
-        return Err(DnssecError::Invalid);
-    }
-
+    // Each key's tag, and whether a DS vouches for it, hashed when a signature first names it.
+    let mut seen: Vec<(u16, Option<bool>)> = keys.iter().map(|key| (key.key_tag(), None)).collect();
     let first = &dnskeys[0];
     let mut budget = VerificationBudget::new();
+    let mut vouched = false;
     for sig in rrsigs {
         if !rrsig_time_valid_accepting(sig, now, accept_expired_now())
             || !sig.signer.eq_ignore_case(zone)
@@ -308,12 +245,21 @@ pub fn validate_dnskey_set(
         {
             continue;
         }
-        for ksk in &candidate_ksks {
-            if sig.key_tag != ksk.key_tag() || sig.algorithm != ksk.algorithm {
+        for (key, (tag, ds_match)) in keys.iter().zip(&mut seen) {
+            if sig.key_tag != *tag
+                || sig.algorithm != key.algorithm
+                || key.protocol != 3
+                || !key.is_zone_key()
+                || key.is_revoked()
+                || post_quantum && !is_post_quantum(key.algorithm)
+                || !*ds_match.get_or_insert_with(|| {
+                    trusted_ds_matches_key(key, *tag, zone, &trusted_digests)
+                })
+            {
                 continue;
             }
-            budget.charge()?;
-            if verify_rrsig_crypto(dnskeys, sig, ksk).is_ok() {
+            vouched = true;
+            if budget.spend(|_| verify_rrsig_crypto(dnskeys, sig, key).is_ok())? {
                 return Ok(if post_quantum {
                     keys.into_iter()
                         .filter(|key| is_post_quantum(key.algorithm))
@@ -324,31 +270,28 @@ pub fn validate_dnskey_set(
             }
         }
     }
-    Err(DnssecError::BadSignature)
+    Err(if vouched {
+        DnssecError::BadSignature
+    } else {
+        DnssecError::Invalid
+    })
 }
 
-/// Hashes once per key and digest type even when DS records repeat, and looks the result up in the
-/// digest set.
+/// Hashes once per digest type, however many DS records repeat it.
 fn trusted_ds_matches_key(
     key: &Dnskey,
     key_tag: u16,
     zone: &Name,
     trusted_digests: &HashMap<(u16, u8, u8), HashSet<&[u8]>>,
-    budget: &mut DsDigestBudget,
-) -> Result<bool, DnssecError> {
+) -> bool {
     let mut input = None;
-    for digest_type in [2, 4] {
+    [2, 4].into_iter().any(|digest_type| {
         let Some(candidates) = trusted_digests.get(&(key_tag, key.algorithm, digest_type)) else {
-            continue;
+            return false;
         };
-        budget.charge()?;
         let input = input.get_or_insert_with(|| ds_digest_input(key, zone));
-        let actual = digest(digest_type, input)?;
-        if candidates.contains(actual.as_slice()) {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+        digest(digest_type, input).is_ok_and(|actual| candidates.contains(actual.as_slice()))
+    })
 }
 
 /// Enforces the leaf zone as the signer, so an answer signed by an intermediate zone's key fails.
@@ -399,10 +342,10 @@ pub fn validate_chain_keys(
 
 /// Selecting from untrusted data is safe, since the selection is trusted only after every
 /// signature here verifies; this keeps unrelated NSEC and RRSIG records from costing public-key
-/// operations.
+/// operations. Each record is checked with the signatures at its owner (RFC 4035).
 fn denial_proof_valid(
     proof: &[Record],
-    sigs: &[Rrsig],
+    rrsigs: &[Record],
     keys: &[Dnskey],
     expected_signer: &Name,
     rtype: RecordType,
@@ -414,7 +357,7 @@ fn denial_proof_valid(
             record.rtype == rtype
                 && validate_rrset_in_zone_with_budget(
                     std::slice::from_ref(record),
-                    sigs,
+                    &rrsigs_over(rrsigs, &record.name, rtype),
                     keys,
                     expected_signer,
                     now,
@@ -438,9 +381,8 @@ fn ds_absence_proven(
         parent_keys,
         &DenialEvidence {
             nsec: &link.ds_nsec_records,
-            nsec_rrsigs: &link.ds_nsec_rrsigs,
             nsec3: &link.ds_nsec3_records,
-            nsec3_rrsigs: &link.ds_nsec3_rrsigs,
+            rrsigs: &link.ds_denial_rrsigs,
         },
         child_zone,
         now,
@@ -450,9 +392,9 @@ fn ds_absence_proven(
 /// Signatures not yet checked.
 pub struct DenialEvidence<'a> {
     pub nsec: &'a [Record],
-    pub nsec_rrsigs: &'a [Rrsig],
     pub nsec3: &'a [Record],
-    pub nsec3_rrsigs: &'a [Rrsig],
+    /// RRSIG records, matched to each record by owner and covered type.
+    pub rrsigs: &'a [Record],
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -500,7 +442,7 @@ pub fn classify_ds_absence(
         if let Some(nsec) = Nsec::from_record(record) {
             if denial_proof_valid(
                 std::slice::from_ref(record),
-                evidence.nsec_rrsigs,
+                evidence.rrsigs,
                 parent_keys,
                 parent_zone,
                 RecordType::NSEC,
@@ -517,7 +459,7 @@ pub fn classify_ds_absence(
     } else if let Some(record) = nsec_covering_record(evidence.nsec, child) {
         if denial_proof_valid(
             std::slice::from_ref(record),
-            evidence.nsec_rrsigs,
+            evidence.rrsigs,
             parent_keys,
             parent_zone,
             RecordType::NSEC,
@@ -546,7 +488,7 @@ pub fn classify_ds_absence(
         };
         if denial_proof_valid(
             std::slice::from_ref(record),
-            evidence.nsec3_rrsigs,
+            evidence.rrsigs,
             parent_keys,
             parent_zone,
             RecordType::NSEC3,
@@ -573,7 +515,7 @@ pub fn classify_ds_absence(
     };
     if !denial_proof_valid(
         &unique_records([encloser_record, covering]),
-        evidence.nsec3_rrsigs,
+        evidence.rrsigs,
         parent_keys,
         parent_zone,
         RecordType::NSEC3,

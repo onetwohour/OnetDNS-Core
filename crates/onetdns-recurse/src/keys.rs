@@ -57,18 +57,9 @@ pub(crate) enum ZoneTrust {
     Insecure,
 }
 
-/// The shortest of the chain's record TTLs and its signatures' remaining lifetimes: using a result
-/// past signature expiry would keep trusting a revoked key. Expiry uses serial arithmetic; an
-/// expired signature gives 0.
+/// The shortest lifetime the chain's records and signatures allow: using a result past signature
+/// expiry would keep trusting a revoked key.
 fn chain_validity_ttl(links: &[onetdns_dnssec::ChainLink], now: u32) -> u32 {
-    let remaining = |expiration: u32| {
-        let left = expiration.wrapping_sub(now);
-        if left < 0x8000_0000 {
-            left
-        } else {
-            0
-        }
-    };
     let mut ttl = u32::MAX;
     for link in links {
         for record in link
@@ -80,14 +71,15 @@ fn chain_validity_ttl(links: &[onetdns_dnssec::ChainLink], now: u32) -> u32 {
         {
             ttl = ttl.min(record.ttl);
         }
-        for signature in link
+        let denial = onetdns_dnssec::cache_lifetime(&link.ds_denial_rrsigs, now, |_, _| true);
+        for lifetime in link
             .dnskey_rrsigs
             .iter()
             .chain(&link.ds_rrsigs)
-            .chain(&link.ds_nsec_rrsigs)
-            .chain(&link.ds_nsec3_rrsigs)
+            .map(|signature| signature.lifetime(now))
+            .chain(denial)
         {
-            ttl = ttl.min(remaining(signature.expiration));
+            ttl = ttl.min(lifetime);
         }
     }
     if ttl == u32::MAX {
@@ -184,8 +176,8 @@ impl Recursor {
         Ok(self.absorb_dnskey_response(zone, &resp))
     }
 
-    /// Cached for the shorter of the record TTL and the signatures' remaining lifetime; keeping
-    /// expired signatures would keep trusting a revoked key.
+    /// Cached no longer than the records and their signatures allow; keeping expired signatures
+    /// would keep trusting a revoked key.
     pub(crate) fn absorb_dnskey_response(
         &self,
         zone: &Name,
@@ -203,37 +195,11 @@ impl Recursor {
             .cloned()
             .collect();
         let sigs = onetdns_dnssec::rrsigs_over(&resp.answers, zone, RecordType::DNSKEY);
-        let ttl = resp
-            .answers
-            .iter()
-            .filter(|record| {
-                record.class == DnsClass::IN
-                    && record.name.eq_ignore_case(zone)
-                    && (record.rtype == RecordType::DNSKEY
-                        || record.rtype == RecordType::RRSIG
-                            && onetdns_dnssec::Rrsig::from_record(record).is_some_and(
-                                |signature| signature.type_covered == RecordType::DNSKEY.0,
-                            ))
-            })
-            .map(|record| record.ttl)
-            .min();
         if !keys.is_empty() && !sigs.is_empty() {
-            if let Some(ttl) = ttl {
-                let now = now_secs();
-                let signature_ttl = sigs
-                    .iter()
-                    .map(|signature| {
-                        let remaining = signature.expiration.wrapping_sub(now);
-                        if remaining < 0x8000_0000 {
-                            remaining
-                        } else {
-                            0
-                        }
-                    })
-                    .min()
-                    .unwrap_or(0);
-                self.dnskey_store(key, keys.clone(), sigs.clone(), ttl.min(signature_ttl));
-            }
+            let ttl = onetdns_dnssec::cache_lifetime(&resp.answers, now_secs(), |owner, rtype| {
+                rtype == RecordType::DNSKEY && owner.eq_ignore_case(zone)
+            });
+            self.dnskey_store(key, keys.clone(), sigs.clone(), ttl.unwrap_or(0));
         }
         (keys, sigs)
     }
@@ -514,17 +480,15 @@ pub(crate) fn extract_ds(
     Vec<Record>,
     Vec<onetdns_dnssec::Rrsig>,
     Vec<Record>,
-    Vec<onetdns_dnssec::Rrsig>,
     Vec<Record>,
-    Vec<onetdns_dnssec::Rrsig>,
+    Vec<Record>,
     Vec<onetdns_dnssec::Ds>,
 ) {
     let mut recs = Vec::new();
     let mut ds = Vec::new();
     let mut nsec = Vec::new();
-    let mut nsec_sigs = Vec::new();
     let mut nsec3 = Vec::new();
-    let mut nsec3_sigs = Vec::new();
+    let mut denial_sigs = Vec::new();
     let mut ds_rrsig_ttl = None;
     let mut nsec_owners = HashSet::new();
     let mut nsec3_owners = HashSet::new();
@@ -560,10 +524,10 @@ pub(crate) fn extract_ds(
                 sigs.push(signature);
             }
             RecordType::NSEC if nsec_owners.contains(&record.name.canonical_key()) => {
-                nsec_sigs.push(signature);
+                denial_sigs.push(record.clone());
             }
             RecordType::NSEC3 if nsec3_owners.contains(&record.name.canonical_key()) => {
-                nsec3_sigs.push(signature);
+                denial_sigs.push(record.clone());
             }
             _ => {}
         }
@@ -574,7 +538,7 @@ pub(crate) fn extract_ds(
             record.ttl = record.ttl.min(ttl);
         }
     }
-    (recs, sigs, nsec, nsec_sigs, nsec3, nsec3_sigs, ds)
+    (recs, sigs, nsec, nsec3, denial_sigs, ds)
 }
 
 #[cfg(test)]

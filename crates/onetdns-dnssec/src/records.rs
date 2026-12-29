@@ -192,6 +192,14 @@ impl Rrsig {
             + onetdns_proto::heap_block(self.signature.capacity())
     }
 
+    /// How long what this signature covers may be cached at `now`: RFC 4035 bounds it by the
+    /// Original TTL and the time left before expiry.
+    pub fn lifetime(&self, now: u32) -> u32 {
+        let left = self.expiration.wrapping_sub(now);
+        self.original_ttl
+            .min(if left < 0x8000_0000 { left } else { 0 })
+    }
+
     /// The signed data uses the RDATA without the signature.
     pub fn rdata_bytes(&self) -> Vec<u8> {
         let mut v = Vec::new();
@@ -275,5 +283,28 @@ mod tests {
         let ds = Ds::parse(&dsraw).unwrap();
         assert_eq!(ds.key_tag, 0x1234);
         assert_eq!(ds.digest, vec![1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn a_signature_lives_until_its_original_ttl_or_expiry() {
+        let now = u32::MAX - 10;
+        let signature = |original_ttl, expiration| Rrsig {
+            type_covered: 1,
+            algorithm: 13,
+            labels: 1,
+            original_ttl,
+            expiration,
+            inception: 0,
+            key_tag: 1,
+            signer: Name::root(),
+            signature: Vec::new(),
+        };
+        assert_eq!(signature(60, now.wrapping_add(300)).lifetime(now), 60);
+        assert_eq!(signature(3600, now.wrapping_add(300)).lifetime(now), 300);
+        assert_eq!(
+            signature(3600, now - 1).lifetime(now),
+            0,
+            "만료된 서명이 수명을 남겼습니다"
+        );
     }
 }

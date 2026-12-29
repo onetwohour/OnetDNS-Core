@@ -25,11 +25,6 @@ fn chain_cache_entries() -> usize {
     onetdns_core::memory::Holder::ForwardChains.bytes() / crate::cache::ENTRY_ALLOWANCE
 }
 
-const CHAIN_CACHE_MAX_TTL: u32 = 3600;
-
-/// Floor, so a short TTL does not make every query rebuild the chain.
-const CHAIN_CACHE_MIN_TTL: u32 = 60;
-
 /// DS and DNSKEY queries validating one response may make: as many as recursion may send for one
 /// client query, so validating a forwarded answer costs upstream no more than resolving it.
 const MAX_CHAIN_QUERIES: usize = onetdns_recurse::MAX_TOTAL_QUERIES;
@@ -101,6 +96,8 @@ pub struct ForwardValidationPolicy {
     pub nsec3_max_iterations: u16,
     /// How long validating one response may keep asking upstream; recursion gives one query as long.
     pub time_limit: Duration,
+    /// Longest a chain stays cached, as for an answer.
+    pub max_ttl: u32,
 }
 
 /// What the walk through a response found.
@@ -200,15 +197,24 @@ struct DsAnswer {
     ds: Vec<Record>,
     ds_rrsigs: Vec<onetdns_dnssec::Rrsig>,
     nsec: Vec<Record>,
-    nsec_rrsigs: Vec<onetdns_dnssec::Rrsig>,
     nsec3: Vec<Record>,
-    nsec3_rrsigs: Vec<onetdns_dnssec::Rrsig>,
+    /// The RRSIG records of the authority section, matched to the denial records by owner.
+    rrsigs: Vec<Record>,
     /// Label count of the deepest signer or SOA owner above the asked name; only a claim.
     zone_labels: Option<usize>,
+    /// How long the DS or the denial, whichever the answer holds, may be trusted.
+    lifetime: Option<u32>,
 }
 
 impl DsAnswer {
-    fn read(response: &Message, name: &Name) -> Self {
+    fn read(response: &Message, name: &Name, now: u32) -> Self {
+        let ds_lifetime = onetdns_dnssec::cache_lifetime(&response.answers, now, |owner, rtype| {
+            rtype == RecordType::DS && owner.eq_ignore_case(name)
+        });
+        let denial_lifetime =
+            onetdns_dnssec::cache_lifetime(&response.authorities, now, |_, rtype| {
+                rtype == RecordType::NSEC || rtype == RecordType::NSEC3
+            });
         let ds_rrsigs = onetdns_dnssec::rrsigs_over(&response.answers, name, RecordType::DS);
         let nsec_rrsigs = rrsigs_covering_type(&response.authorities, RecordType::NSEC);
         let nsec3_rrsigs = rrsigs_covering_type(&response.authorities, RecordType::NSEC3);
@@ -232,10 +238,10 @@ impl DsAnswer {
             ds: section_records(&response.answers, name, RecordType::DS),
             ds_rrsigs,
             nsec: records_of_type(&response.authorities, RecordType::NSEC),
-            nsec_rrsigs,
             nsec3: records_of_type(&response.authorities, RecordType::NSEC3),
-            nsec3_rrsigs,
+            rrsigs: records_of_type(&response.authorities, RecordType::RRSIG),
             zone_labels,
+            lifetime: ds_lifetime.into_iter().chain(denial_lifetime).min(),
         }
     }
 
@@ -253,9 +259,8 @@ impl DsAnswer {
     fn denial(&self) -> onetdns_dnssec::DenialEvidence<'_> {
         onetdns_dnssec::DenialEvidence {
             nsec: &self.nsec,
-            nsec_rrsigs: &self.nsec_rrsigs,
             nsec3: &self.nsec3,
-            nsec3_rrsigs: &self.nsec3_rrsigs,
+            rrsigs: &self.rrsigs,
         }
     }
 }
@@ -398,12 +403,12 @@ impl ForwardValidateLayer {
         self.chains.insert(key, entry, bytes);
     }
 
-    fn expiry(now: u32, ttl: u32) -> u32 {
-        now.saturating_add(ttl.clamp(CHAIN_CACHE_MIN_TTL, CHAIN_CACHE_MAX_TTL))
+    fn expiry(&self, now: u32, lifetime: u32) -> u32 {
+        now.saturating_add(lifetime.min(self.policy.max_ttl))
     }
 
-    /// The zone's DNSKEY set checked against the DS above it, and the set's TTL. None when the set
-    /// cannot be fetched or does not match.
+    /// The zone's DNSKEY set checked against the DS above it, and how long the set may be trusted.
+    /// None when the set cannot be fetched or does not match.
     fn zone_keys(
         &self,
         zone: &Name,
@@ -411,7 +416,7 @@ impl ForwardValidateLayer {
         now: u32,
         budget: &mut Budget,
     ) -> Option<(Arc<[Dnskey]>, u32)> {
-        let Some((dnskeys, dnskey_rrsigs)) = self.dnskey_rrset(zone, budget) else {
+        let Some((dnskeys, dnskey_rrsigs, lifetime)) = self.dnskey_rrset(zone, now, budget) else {
             onetdns_core::debug!(
                 event = "dnssec.forward_no_dnskey",
                 zone = %zone.to_ascii_lower(),
@@ -419,13 +424,8 @@ impl ForwardValidateLayer {
             );
             return None;
         };
-        let ttl = dnskeys
-            .iter()
-            .map(|record| record.ttl)
-            .min()
-            .unwrap_or(CHAIN_CACHE_MIN_TTL);
         match onetdns_dnssec::validate_dnskey_set(&dnskeys, &dnskey_rrsigs, trusted_ds, zone, now) {
-            Ok(keys) => Some((keys.into(), ttl)),
+            Ok(keys) => Some((keys.into(), lifetime)),
             Err(error) => {
                 onetdns_core::debug!(
                     event = "dnssec.forward_chain_bogus",
@@ -445,7 +445,7 @@ impl ForwardValidateLayer {
     /// zone is placed first from the zone above, so a false one costs a query instead of passing.
     /// An answer naming no zone, as an alias does, is walked toward one label at a time. Each name
     /// is asked at most once, and an honest chain costs about one DS per cut. Every name placed is
-    /// cached with its verdict, which expires no later than the zones it was derived from.
+    /// cached with its verdict, which expires no later than the keys and answers it rests on.
     ///
     /// `name` is a signer, the apex an SOA names, or the name whose records came unsigned. None
     /// when the chain cannot be built, which counts as a validation failure.
@@ -466,11 +466,11 @@ impl ForwardValidateLayer {
                 },
             ),
             None => {
-                let (keys, ttl) = self.zone_keys(&Name::root(), &anchors, now, budget)?;
+                let (keys, lifetime) = self.zone_keys(&Name::root(), &anchors, now, budget)?;
                 let reached = Reached {
                     apex: Name::root(),
                     keys,
-                    expires: Self::expiry(now, ttl),
+                    expires: self.expiry(now, lifetime),
                 };
                 self.remember(
                     &reached.apex,
@@ -497,7 +497,7 @@ impl ForwardValidateLayer {
                     goals.push((next, None));
                     continue;
                 }
-                None => self.ds_answer(&goal, budget)?,
+                None => self.ds_answer(&goal, now, budget)?,
             };
             match answer.source(&goal, &reached.apex, placed) {
                 Source::Below(zone) => {
@@ -553,6 +553,9 @@ impl ForwardValidateLayer {
         now: u32,
         budget: &mut Budget,
     ) -> Option<Placement> {
+        if let Some(lifetime) = answer.lifetime {
+            reached.expires = reached.expires.min(self.expiry(now, lifetime));
+        }
         if !answer.ds.is_empty() {
             if onetdns_dnssec::validate_rrset_in_zone(
                 &answer.ds,
@@ -579,11 +582,11 @@ impl ForwardValidateLayer {
             if supported.is_empty() {
                 return Some(Placement::Insecure);
             }
-            let (keys, ttl) = self.zone_keys(name, &supported, now, budget)?;
+            let (keys, lifetime) = self.zone_keys(name, &supported, now, budget)?;
             *reached = Reached {
                 apex: name.clone(),
                 keys,
-                expires: reached.expires.min(Self::expiry(now, ttl)),
+                expires: reached.expires.min(self.expiry(now, lifetime)),
             };
             return Some(Placement::Inside);
         }
@@ -605,22 +608,27 @@ impl ForwardValidateLayer {
         }
     }
 
-    /// None unless both the DNSKEY set and its signatures are present.
+    /// The DNSKEY set, its signatures and their lifetime; None unless the set and its signatures
+    /// are present.
     fn dnskey_rrset(
         &self,
         zone: &Name,
+        now: u32,
         budget: &mut Budget,
-    ) -> Option<(Vec<Record>, Vec<onetdns_dnssec::Rrsig>)> {
+    ) -> Option<(Vec<Record>, Vec<onetdns_dnssec::Rrsig>, u32)> {
         let response = self.ask(zone, RecordType::DNSKEY, budget)?;
         let (dnskeys, dnskey_rrsigs) =
             onetdns_dnssec::anchor::extract_dnskey_rrset(&response.answers, zone);
         if dnskeys.is_empty() || dnskey_rrsigs.is_empty() {
             return None;
         }
-        Some((dnskeys, dnskey_rrsigs))
+        let lifetime = onetdns_dnssec::cache_lifetime(&response.answers, now, |owner, rtype| {
+            rtype == RecordType::DNSKEY && owner.eq_ignore_case(zone)
+        })?;
+        Some((dnskeys, dnskey_rrsigs, lifetime))
     }
 
-    fn ds_answer(&self, name: &Name, budget: &mut Budget) -> Option<DsAnswer> {
+    fn ds_answer(&self, name: &Name, now: u32, budget: &mut Budget) -> Option<DsAnswer> {
         let Some(response) = self.ask(name, RecordType::DS, budget) else {
             onetdns_core::debug!(
                 event = "dnssec.forward_no_ds",
@@ -629,7 +637,7 @@ impl ForwardValidateLayer {
             );
             return None;
         };
-        Some(DsAnswer::read(&response, name))
+        Some(DsAnswer::read(&response, name, now))
     }
 
     /// Follows the aliases from the question to the answer or the denial at the end. NXDOMAIN is
@@ -691,7 +699,7 @@ impl ForwardValidateLayer {
         Verdict::BOGUS
     }
 
-    /// The `rtype` RRset at `owner`, or for ANY the RRsets there, checked with the keys of the
+    /// The `rtype` RRset at `owner`, or for ANY the first one there, checked with the keys of the
     /// deepest signer that can hold it. A signer elsewhere is ignored: naming any unsigned zone
     /// would otherwise pass it as insecure.
     fn check_answer(

@@ -1,3 +1,4 @@
+mod cache;
 mod envelope;
 
 use super::*;
@@ -69,6 +70,7 @@ fn strict_policy() -> ForwardValidationPolicy {
         root_key_sentinel: false,
         nsec3_max_iterations: 0,
         time_limit: Duration::from_secs(onetdns_config::Config::default().query_timeout_secs),
+        max_ttl: onetdns_config::Config::default().max_ttl,
     }
 }
 
@@ -414,78 +416,6 @@ fn names_sharing_ancestors_share_the_chain_walk() {
             ("other.com", RecordType::DS)
         ]),
         "루트와 com 키를 다시 받았습니다"
-    );
-}
-
-#[test]
-/// A cached chain stops counting once it expires or the anchors it was built from change, so a
-/// replaced anchor takes effect at once, both for keys lent from the cache and for walks resumed
-/// from it.
-fn a_cached_chain_ends_with_its_expiry_or_its_anchors() {
-    let tree = SignedTree::new();
-    let anchors = Arc::new(onetdns_core::SnapshotCell::new(Arc::new(vec![tree
-        .anchor
-        .clone()])));
-    let layer = ForwardValidateLayer::new(tree.clone(), anchors.clone(), strict_policy());
-    let host = "a.b.c.d.e.deep.signed.com";
-    tree.answer(
-        host,
-        RecordType::A,
-        ResponseCode::NoError,
-        SignedTree::signed_rrset(tree.zone("signed.com"), &name(host), RecordType::A),
-        Vec::new(),
-    );
-    authenticated(layer.resolve_outcome(&do_query(host, RecordType::A)));
-    assert!(passed_unsigned(
-        &layer.resolve_outcome(&a_query("a.example.com"))
-    ));
-    tree.take_asked();
-
-    let later = onetdns_core::unix_now() as u32 + CHAIN_CACHE_MAX_TTL + 1;
-    let response = tree.resolve(&do_query(host, RecordType::A)).unwrap();
-    tree.take_asked();
-    assert!(matches!(
-        layer.verdict_for(&response, later),
-        Verdict::Secure { .. }
-    ));
-    assert_eq!(
-        tree.take_asked(),
-        asked(&[
-            ("", RecordType::DNSKEY),
-            ("com", RecordType::DS),
-            ("com", RecordType::DNSKEY),
-            ("signed.com", RecordType::DS),
-            ("signed.com", RecordType::DNSKEY),
-        ]),
-        "만료된 키를 캐시에서 빌려 썼습니다"
-    );
-    assert!(matches!(
-        layer.chain_to(&name("b.example.com"), later, &mut layer.budget()),
-        Some(ChainVerdict::Insecure)
-    ));
-    assert_eq!(
-        tree.take_asked(),
-        asked(&[("example.com", RecordType::DS)]),
-        "만료된 체인에서 탐색을 이어 갔습니다"
-    );
-
-    let other = onetdns_dnssec::sign::ZoneSigner::generate(Name::root(), [99; 32]);
-    anchors.store(Arc::new(vec![other.ds().unwrap()]));
-    assert!(
-        bogus(&layer.resolve_outcome(&do_query(host, RecordType::A))),
-        "바뀐 앵커와 맞지 않는 키를 캐시에서 빌려 썼습니다"
-    );
-    assert_eq!(
-        tree.take_asked(),
-        asked(&[(host, RecordType::A), ("", RecordType::DNSKEY)])
-    );
-    assert!(
-        bogus(&layer.resolve_outcome(&a_query("c.example.com"))),
-        "바뀐 앵커와 맞지 않는 체인에서 탐색을 이어 갔습니다"
-    );
-    assert_eq!(
-        tree.take_asked(),
-        asked(&[("c.example.com", RecordType::A), ("", RecordType::DNSKEY)])
     );
 }
 
@@ -938,8 +868,8 @@ fn an_alias_chain_is_followed_up_to_max_aliases() {
     );
 }
 
-/// The whole response is one verification budget: signatures that fail at one step of an alias
-/// chain leave fewer for the next, so a chain cannot waste a full budget at every step.
+/// The whole response is one verification budget, so the signatures earlier steps of an alias chain
+/// verified pay for failures at a later step.
 #[test]
 fn the_steps_of_an_alias_chain_share_one_verification_budget() {
     let tree = SignedTree::new();
@@ -973,7 +903,7 @@ fn the_steps_of_an_alias_chain_share_one_verification_budget() {
             RecordType::A,
             ResponseCode::NoError,
             [
-                wasting("alias.signed.com", RecordType::CNAME, 5),
+                wasting("alias.signed.com", RecordType::CNAME, 0),
                 wasting("www.signed.com", RecordType::A, broken_at_the_end),
             ]
             .concat(),
@@ -984,7 +914,7 @@ fn the_steps_of_an_alias_chain_share_one_verification_budget() {
     authenticated(ask(2));
     assert!(
         bogus(&ask(3)),
-        "체인의 단계마다 예산을 새로 주어, 응답 하나에서 실패한 검증이 예산을 넘었습니다"
+        "응답 하나에서 실패한 검사가 검증된 검사보다 둘 넘게 많아졌습니다"
     );
 }
 
@@ -1366,9 +1296,9 @@ fn a_query_for_signatures_passes_without_ad() {
 }
 
 #[test]
-/// Each RRset at the name is checked; the DS at an apex belongs to the zone above and is left
-/// out, as RFC 8482 lets an ANY answer hold a subset.
-fn an_any_answer_is_checked_rrset_by_rrset() {
+/// RFC 8482 lets an ANY answer hold one RRset: the first the zone holds is checked and kept, and
+/// the DS at an apex belongs to the zone above.
+fn a_forwarded_any_answer_keeps_its_first_rrset() {
     let tree = SignedTree::new();
     let layer = tree.layer();
     let zone = tree.zone("signed.com");
@@ -1378,6 +1308,15 @@ fn an_any_answer_is_checked_rrset_by_rrset() {
             .filter(|record| record.name.eq_ignore_case(&owner))
             .cloned()
             .collect()
+    };
+    let types = |records: &[Record]| -> Vec<RecordType> {
+        let mut types = Vec::new();
+        for record in records {
+            if record.rtype != RecordType::RRSIG && !types.contains(&record.rtype) {
+                types.push(record.rtype);
+            }
+        }
+        types
     };
 
     let apex = at("signed.com");
@@ -1391,12 +1330,13 @@ fn an_any_answer_is_checked_rrset_by_rrset() {
     );
     let response = authenticated(layer.resolve_outcome(&do_query("signed.com", RecordType::ANY)));
     assert_eq!(
-        response.answers.len(),
-        apex.len(),
-        "영역 꼭대기의 RRset 만 남고 위 영역의 DS 는 빠져야 합니다"
+        types(&response.answers),
+        types(&apex)[..1],
+        "영역 꼭대기의 첫 RRset 만 남고 위 영역의 DS 는 빠져야 합니다"
     );
 
     let alias = at("alias.signed.com");
+    assert_eq!(types(&alias)[0], RecordType::CNAME);
     tree.answer(
         "alias.signed.com",
         RecordType::ANY,
@@ -1407,8 +1347,8 @@ fn an_any_answer_is_checked_rrset_by_rrset() {
     let response =
         authenticated(layer.resolve_outcome(&do_query("alias.signed.com", RecordType::ANY)));
     assert_eq!(
-        response.answers.len(),
-        alias.len(),
+        types(&response.answers),
+        [RecordType::CNAME],
         "ANY 의 답인 CNAME 을 따라갔습니다"
     );
 
@@ -1431,7 +1371,7 @@ fn an_any_answer_is_checked_rrset_by_rrset() {
     );
     assert!(
         bogus(&layer.resolve_outcome(&do_query("alias.signed.com", RecordType::ANY))),
-        "서명이 맞지 않는 RRset 이 섞인 ANY 답을 내보냈습니다"
+        "서명이 맞지 않는 첫 RRset 을 내보냈습니다"
     );
 }
 

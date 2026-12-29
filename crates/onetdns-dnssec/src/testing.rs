@@ -72,6 +72,14 @@ pub(crate) fn sign(
     rrsig
 }
 
+pub(crate) fn rrsig_rec(owner: &str, rrsig: &Rrsig) -> Record {
+    Record::new(
+        Name::from_str(owner).unwrap(),
+        3600,
+        RData::Unknown(46, rrsig.rdata_bytes()),
+    )
+}
+
 pub(crate) fn nsec_record(owner: &str, next: &str, types: &[u16]) -> Record {
     let mut rdata = Vec::new();
     for label in next.trim_end_matches('.').split('.') {

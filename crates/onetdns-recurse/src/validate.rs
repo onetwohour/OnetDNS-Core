@@ -183,27 +183,19 @@ impl Recursor {
             } else {
                 self.fetch_dnskey(&step.zone, &step.servers, deadline)?
             };
-            let (
-                ds_records,
-                ds_rrsigs,
-                ds_nsec_records,
-                ds_nsec_rrsigs,
-                ds_nsec3_records,
-                ds_nsec3_rrsigs,
-                ds,
-            ) = if i + 1 < chain.len() {
-                (
-                    chain[i + 1].ds_records.clone(),
-                    chain[i + 1].ds_rrsigs.clone(),
-                    chain[i + 1].ds_nsec_records.clone(),
-                    chain[i + 1].ds_nsec_rrsigs.clone(),
-                    chain[i + 1].ds_nsec3_records.clone(),
-                    chain[i + 1].ds_nsec3_rrsigs.clone(),
-                    chain[i + 1].ds.clone(),
-                )
-            } else {
-                (vec![], vec![], vec![], vec![], vec![], vec![], vec![])
-            };
+            let (ds_records, ds_rrsigs, ds_nsec_records, ds_nsec3_records, ds_denial_rrsigs, ds) =
+                if i + 1 < chain.len() {
+                    (
+                        chain[i + 1].ds_records.clone(),
+                        chain[i + 1].ds_rrsigs.clone(),
+                        chain[i + 1].ds_nsec_records.clone(),
+                        chain[i + 1].ds_nsec3_records.clone(),
+                        chain[i + 1].ds_denial_rrsigs.clone(),
+                        chain[i + 1].ds.clone(),
+                    )
+                } else {
+                    (vec![], vec![], vec![], vec![], vec![], vec![])
+                };
             links.push(onetdns_dnssec::ChainLink {
                 zone: step.zone.clone(),
                 dnskeys,
@@ -211,9 +203,8 @@ impl Recursor {
                 ds_records,
                 ds_rrsigs,
                 ds_nsec_records,
-                ds_nsec_rrsigs,
                 ds_nsec3_records,
-                ds_nsec3_rrsigs,
+                ds_denial_rrsigs,
                 ds,
             });
         }

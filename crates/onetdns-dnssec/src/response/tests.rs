@@ -3,7 +3,6 @@ use std::net::Ipv4Addr;
 use onetdns_proto::{RData, Soa};
 
 use super::*;
-use crate::chain::MAX_SIGNATURE_VERIFICATIONS;
 use crate::sign::{pick_denial_nsecs, sign_zone, ZoneSigner};
 use crate::testing::{p256_key, sign};
 
@@ -284,9 +283,8 @@ fn a_denial_keeps_only_the_records_it_validated() {
         "서명 없는 SOA 로 부재를 증명했습니다"
     );
 
-    // Each denial is a validation of its own; only failures carry over within the response.
     let budget = &mut VerificationBudget::new();
-    for _ in 0..MAX_SIGNATURE_VERIFICATIONS {
+    for _ in 0..64 {
         assert!(
             matches!(
                 validate_denial(&missing, RecordType::A, true, &authorities, &zone, budget),
@@ -316,8 +314,6 @@ fn rrset_types(records: &[Record]) -> Vec<u16> {
 }
 
 /// One response may take several validations, as a forward answer does for each alias it follows.
-/// A signature that verifies counts only against its own validation, so a long chain validates, but
-/// the failures add up across the response.
 #[test]
 fn the_validations_of_one_response_share_its_failures() {
     let apex = name("example.test");
@@ -353,34 +349,36 @@ fn the_validations_of_one_response_share_its_failures() {
     };
 
     let mut budget = VerificationBudget::new();
-    for index in 0..2 * MAX_SIGNATURE_VERIFICATIONS {
+    for index in 0..64 {
         assert!(
             check(index, 0, &mut budget),
             "검증이 모두 성공한 응답을 검증 횟수가 많다는 이유로 거부했습니다"
         );
     }
 
+    assert!(
+        check(0, 1, &mut VerificationBudget::new()),
+        "틀린 서명 하나 뒤의 진짜 서명을 거부했습니다"
+    );
+    assert!(!check(0, 2, &mut VerificationBudget::new()));
     let mut budget = VerificationBudget::new();
-    assert!(check(0, MAX_SIGNATURE_VERIFICATIONS - 2, &mut budget));
+    assert!(check(0, 0, &mut budget));
     assert!(
-        check(1, 1, &mut budget),
-        "응답에 남은 예산으로 할 수 있는 검증을 거부했습니다"
+        check(1, 2, &mut budget),
+        "앞서 검증된 서명만큼 실패를 더 받아들여야 합니다"
     );
     assert!(
-        !check(2, 1, &mut budget),
-        "응답 하나에서 실패한 검증이 예산을 넘었습니다"
+        !check(2, 2, &mut budget),
+        "실패한 검사가 검증된 검사보다 둘 넘게 많아졌습니다"
     );
-    assert!(check(2, 1, &mut VerificationBudget::new()));
 }
 
 #[test]
-fn an_any_answer_keeps_the_rrsets_one_budget_covers() {
+fn an_any_answer_keeps_its_first_rrset() {
     let apex = name("example.test");
     let host = name("host.example.test");
     let signer = ZoneSigner::generate(apex.clone(), [46u8; 32]);
-    let types: Vec<u16> = (0..MAX_SIGNATURE_VERIFICATIONS as u16 + 2)
-        .map(|offset| 65280 + offset)
-        .collect();
+    let types = [65280, 65281, 65282];
     let answers = signed_rrsets(&signer, &host, &types);
     let keys = [signer.dnskey()];
     let zone = ZoneKeys {
@@ -395,18 +393,16 @@ fn an_any_answer_keeps_the_rrsets_one_budget_covers() {
         .expect("서명된 ANY 응답을 거부했습니다");
     assert_eq!(
         rrset_types(&valid.records),
-        types[..MAX_SIGNATURE_VERIFICATIONS],
-        "응답 하나의 예산이 닿는 RRset 까지만 응답 순서대로 남아야 합니다"
+        [types[0]],
+        "ANY 답에는 첫 RRset 만 남아야 합니다"
     );
     assert_eq!(
         of_type(&valid.records, RecordType::RRSIG).len(),
-        MAX_SIGNATURE_VERIFICATIONS,
-        "남긴 RRset 마다 그 서명이 남아야 합니다"
+        1,
+        "남긴 RRset 의 서명이 함께 남아야 합니다"
     );
     assert!(valid.wildcard_proof.is_empty());
 
-    // Signatures that do not verify, ahead of the real one, spend the budget before any RRset
-    // validates.
     let real = &of_type(&answers, RecordType::RRSIG)[0];
     let mut broken = Rrsig::from_record(real).unwrap();
     broken.signature[0] ^= 1;
@@ -415,25 +411,28 @@ fn an_any_answer_keeps_the_rrsets_one_budget_covers() {
         300,
         RData::Unknown(RecordType::RRSIG.0, broken.rdata_bytes()),
     );
-    let mut spent = vec![answers[0].clone()];
-    spent.extend(std::iter::repeat_n(broken, MAX_SIGNATURE_VERIFICATIONS));
-    spent.extend(answers[1..].iter().cloned());
-    assert!(
+    let after_broken = |count: usize| {
+        let mut records = vec![answers[0].clone()];
+        records.extend(std::iter::repeat_n(broken.clone(), count));
+        records.extend(answers[1..].iter().cloned());
         validate_answer(
             &host,
             RecordType::ANY,
-            &spent,
+            &records,
             &[],
             &zone,
-            &mut VerificationBudget::new()
+            &mut VerificationBudget::new(),
         )
-        .is_none(),
-        "검증한 RRset 이 하나도 없는 ANY 응답을 받아들였습니다"
+    };
+    assert!(after_broken(1).is_some());
+    assert!(
+        after_broken(2).is_none(),
+        "첫 RRset 이 예산 안에서 검증되지 않은 ANY 응답을 받아들였습니다"
     );
 }
 
 #[test]
-fn an_any_answer_with_one_rrset_that_fails_is_bogus() {
+fn an_any_answer_is_judged_by_its_first_rrset() {
     let apex = name("example.test");
     let host = name("host.example.test");
     let signer = ZoneSigner::generate(apex.clone(), [47u8; 32]);
@@ -454,29 +453,38 @@ fn an_any_answer_with_one_rrset_that_fails_is_bogus() {
             &zone,
             &mut VerificationBudget::new(),
         )
+        .map(|valid| rrset_types(&valid.records))
     };
-    assert!(check(&answers).is_some());
+    assert_eq!(check(&answers), Some(vec![65280]));
 
     let mut forged = answers.clone();
     forged[1].rdata = RData::Unknown(65281, vec![0xff]);
-    assert!(
-        check(&forged).is_none(),
-        "서명이 맞지 않는 RRset 을 빼고 나머지를 받아들였습니다"
+    assert_eq!(
+        check(&forged),
+        Some(vec![65280]),
+        "검증하지 않은 RRset 을 답에 남겼습니다"
+    );
+    forged[0].rdata = RData::Unknown(65280, vec![0xff]);
+    assert_eq!(
+        check(&forged),
+        None,
+        "서명이 맞지 않는 첫 RRset 을 받아들였습니다"
     );
 
     let mut unsigned = answers.clone();
-    unsigned.push(Record::new(
-        host.clone(),
-        300,
-        RData::A(Ipv4Addr::new(192, 0, 2, 9)),
-    ));
-    assert!(
-        check(&unsigned).is_none(),
-        "서명 없는 RRset 이 섞인 응답을 받아들였습니다"
+    unsigned.insert(
+        0,
+        Record::new(host.clone(), 300, RData::A(Ipv4Addr::new(192, 0, 2, 9))),
+    );
+    assert_eq!(
+        check(&unsigned),
+        None,
+        "서명 없는 첫 RRset 을 받아들였습니다"
     );
 
-    assert!(
-        check(&of_type(&answers, RecordType::RRSIG)).is_none(),
+    assert_eq!(
+        check(&of_type(&answers, RecordType::RRSIG)),
+        None,
         "서명만 있는 응답을 받아들였습니다"
     );
 }
@@ -532,15 +540,12 @@ fn an_any_answer_leaves_out_what_its_zone_does_not_hold() {
 }
 
 #[test]
-fn rrsets_expanded_from_one_wildcard_share_its_proof() {
+fn an_any_answer_expanded_from_a_wildcard_carries_its_proof() {
     let apex = name("example.test");
     let wildcard = name("*.wild.example.test");
     let qname = name("host.wild.example.test");
     let signer = ZoneSigner::generate(apex.clone(), [49u8; 32]);
-    // Checking the proof for each RRset would need twice the budget these take with one check.
-    let types: Vec<u16> = (0..MAX_SIGNATURE_VERIFICATIONS as u16 - 2)
-        .map(|offset| 65280 + offset)
-        .collect();
+    let types = [65280, 65281];
     let signed_wildcard = signed_rrsets(&signer, &wildcard, &types);
     let expanded: Vec<Record> = signed_wildcard
         .into_iter()
@@ -581,12 +586,12 @@ fn rrsets_expanded_from_one_wildcard_share_its_proof() {
     .expect("와일드카드에서 펼친 ANY 응답을 거부했습니다");
     assert_eq!(
         rrset_types(&valid.records),
-        types,
-        "같은 와일드카드에서 펼친 RRset 마다 증명을 다시 확인했습니다"
+        [types[0]],
+        "ANY 답에는 첫 RRset 만 남아야 합니다"
     );
     assert_eq!(
         of_type(&valid.wildcard_proof, RecordType::NSEC).len(),
         1,
-        "증명은 한 번만 실려야 합니다"
+        "펼친 RRset 의 증명이 실려야 합니다"
     );
 }
