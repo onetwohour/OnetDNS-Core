@@ -1,14 +1,12 @@
 //! RFC 9462 DDR: announces the encrypted listeners in _dns.resolver.arpa SVCB records.
 
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
 use onetdns_proto::{DnsClass, Message, Name, RData, Record, RecordType};
 
 use super::{answer_message, outcome_to_option};
-use crate::native::{ResolveOutcome, Resolver};
-
-/// Short, so clients do not hold on to stale endpoints.
-const DDR_TTL: u32 = 300;
+use crate::native::{negative_soa, ResolveOutcome, Resolver};
 
 /// SvcParamKey alpn, RFC 9460.
 const SVCB_KEY_ALPN: u16 = 1;
@@ -61,15 +59,16 @@ impl DdrEndpoint {
     }
 }
 
-/// Lets clients that ask over Do53 upgrade to DoH, DoT, or DoQ. The answer depends on neither the
-/// client nor the time, so it is built once and cloned per query.
+/// Lets clients that ask over Do53 upgrade to DoH, DoT, or DoQ. The records depend on neither the
+/// client nor the time, so they are built once and cloned per query with the current `local_ttl`.
 pub struct DdrLayer {
     inner: Arc<dyn Resolver>,
     owner: Name,
+    /// resolver.arpa, the owner of the SOA in a NODATA to other types: an empty NOERROR needs one
+    /// (RFC 2308), or the outer response check turns it into SERVFAIL.
+    apex: Name,
     records: Vec<Record>,
-    /// For NODATA to other types. An empty NOERROR needs a SOA (RFC 2308); without one, the outer
-    /// response check treats it as broken and turns it into SERVFAIL.
-    negative_soa: Record,
+    local_ttl: Arc<AtomicU32>,
 }
 
 impl DdrLayer {
@@ -79,6 +78,7 @@ impl DdrLayer {
         inner: Arc<dyn Resolver>,
         name: &str,
         endpoints: &[DdrEndpoint],
+        local_ttl: Arc<AtomicU32>,
     ) -> Result<Option<Self>, String> {
         if endpoints.is_empty() {
             return Ok(None);
@@ -92,7 +92,7 @@ impl DdrLayer {
         for endpoint in endpoints {
             records.push(Record::new(
                 owner.clone(),
-                DDR_TTL,
+                0,
                 RData::Svcb {
                     priority: endpoint.priority,
                     target: target.clone(),
@@ -100,28 +100,14 @@ impl DdrLayer {
                 },
             ));
         }
-        // The SOA owner is the zone apex. resolver.arpa is special-use, so this server answers it
-        // locally.
         let apex = Name::from_str("resolver.arpa")
             .map_err(|error| format!("Could not build the resolver.arpa name: {error}"))?;
-        let negative_soa = Record::new(
-            apex.clone(),
-            DDR_TTL,
-            RData::soa(onetdns_proto::Soa {
-                mname: apex.clone(),
-                rname: apex,
-                serial: 1,
-                refresh: DDR_TTL,
-                retry: DDR_TTL,
-                expire: DDR_TTL.saturating_mul(24).max(DDR_TTL),
-                minimum: DDR_TTL,
-            }),
-        );
         Ok(Some(DdrLayer {
             inner,
             owner,
+            apex,
             records,
-            negative_soa,
+            local_ttl,
         }))
     }
 }
@@ -136,12 +122,14 @@ impl Resolver for DdrLayer {
     fn resolve_outcome(&self, req: &Message) -> ResolveOutcome {
         if let Some(q) = req.questions.first() {
             if q.qclass == DnsClass::IN && q.name.eq_ignore_case(&self.owner) {
+                let ttl = self.local_ttl.load(Ordering::Acquire);
                 let answers = if q.qtype == RecordType::SVCB {
                     self.records
                         .iter()
                         .map(|record| {
                             let mut record = record.clone();
                             record.name = q.name.clone();
+                            record.ttl = ttl;
                             record
                         })
                         .collect()
@@ -151,7 +139,12 @@ impl Resolver for DdrLayer {
                 let mut response = answer_message(req.header.id, q.name.clone(), q.qtype, answers);
                 response.header.authoritative = true;
                 if response.answers.is_empty() {
-                    response.authorities.push(self.negative_soa.clone());
+                    response.authorities.push(negative_soa(
+                        self.apex.clone(),
+                        self.apex.clone(),
+                        self.apex.clone(),
+                        ttl,
+                    ));
                 }
                 return ResolveOutcome::Response(response);
             }
@@ -172,6 +165,10 @@ mod tests {
     use crate::native::Resolver;
 
     fn ddr_layer(backend: Arc<dyn Resolver>) -> DdrLayer {
+        ddr_layer_with_ttl(backend, Arc::new(AtomicU32::new(300)))
+    }
+
+    fn ddr_layer_with_ttl(backend: Arc<dyn Resolver>, local_ttl: Arc<AtomicU32>) -> DdrLayer {
         DdrLayer::new(
             backend,
             "dns.example.net",
@@ -191,9 +188,34 @@ mod tests {
                     ohttp: false,
                 },
             ],
+            local_ttl,
         )
         .expect("DDR 계층 생성")
         .expect("알릴 전송이 있으면 계층이 생김")
+    }
+
+    #[test]
+    fn ddr_answers_follow_local_ttl() {
+        let local_ttl = Arc::new(AtomicU32::new(60));
+        let layer = ddr_layer_with_ttl(Mock::new(9, 2), local_ttl.clone());
+        let ask = |qtype| {
+            let name = Name::from_str("_dns.resolver.arpa").unwrap();
+            layer.resolve(&Message::query(1, name, qtype)).unwrap()
+        };
+        for ttl in [60, 30] {
+            local_ttl.store(ttl, Ordering::Release);
+            let svcb = ask(RecordType::SVCB);
+            assert!(
+                svcb.answers.iter().all(|record| record.ttl == ttl),
+                "SVCB 레코드의 TTL 이 local_ttl {ttl} 을 따르지 않습니다"
+            );
+            let nodata = ask(RecordType::A);
+            let soa = &nodata.authorities[0];
+            let RData::Soa(fields) = &soa.rdata else {
+                panic!("NODATA 에 SOA 가 없습니다");
+            };
+            assert_eq!((soa.ttl, fields.minimum), (ttl, ttl));
+        }
     }
 
     #[test]
@@ -283,8 +305,10 @@ mod tests {
     #[test]
     fn ddr_layer_is_absent_without_encrypted_listeners() {
         let backend = Mock::new(9, 2) as Arc<dyn Resolver>;
-        assert!(DdrLayer::new(backend, "dns.example.net", &[])
-            .expect("빈 목록은 오류가 아님")
-            .is_none());
+        assert!(
+            DdrLayer::new(backend, "dns.example.net", &[], Arc::default())
+                .expect("빈 목록은 오류가 아님")
+                .is_none()
+        );
     }
 }

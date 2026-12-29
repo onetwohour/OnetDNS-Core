@@ -17,7 +17,7 @@ use onetdns_tls::hpke::PrivateKey;
 use super::observe;
 use super::ohttp::OhttpRelays;
 use crate::native::RelayAdmission;
-use crate::resolver::upstream::{parse_upstream_url, split_authority, BOOTSTRAP_TIMEOUT};
+use crate::resolver::upstream::{parse_upstream_url, split_authority};
 
 /// How long a relay waits for a target. Fixed rather than `query_timeout_secs`, so changing that
 /// key does not reopen the DoH listener.
@@ -185,13 +185,14 @@ impl Forwarder {
             }
         }
         let cfg = self.lookup.runtime_cfg.load();
+        let timeout = Duration::from_secs(cfg.query_timeout_secs);
         let resolved = if cfg.bootstrap.is_empty() {
-            (self.lookup.resolver)(&to.host, BOOTSTRAP_TIMEOUT)
+            (self.lookup.resolver)(&to.host, timeout)
                 .ok()
                 .and_then(|addresses| addresses.first().copied())
                 .map(|ip| (ip, MIN_TARGET_ADDR_LIFETIME))
         } else {
-            onetdns_forward::resolve_via_bootstrap(&to.host, &cfg.bootstrap, BOOTSTRAP_TIMEOUT).map(
+            onetdns_forward::resolve_via_bootstrap(&to.host, &cfg.bootstrap, timeout).map(
                 |(ip, ttl)| {
                     let lifetime = Duration::from_secs(ttl.into()).max(MIN_TARGET_ADDR_LIFETIME);
                     (ip, lifetime)

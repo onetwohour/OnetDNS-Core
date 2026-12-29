@@ -25,11 +25,9 @@ pub(crate) use answer::retarget;
 pub use handle::CacheHandle;
 pub(crate) use handle::CacheSlot;
 pub(crate) use handle::WireHit;
-#[cfg(test)]
-pub(crate) use key::MAX_CACHED_REQUEST_WIRE;
 pub(crate) use key::{FlightKey, NormalizedRequestKey};
 pub(crate) use layer::note_shared_hit;
 pub use layer::CacheLayer;
 pub(crate) use sharded::{BoundedReadMostly, ReadMostly};
-pub(crate) use store::{CacheEpoch, ENTRY_ALLOWANCE};
+pub(crate) use store::{failure_ttl, CacheEpoch, ENTRY_ALLOWANCE};
 pub(crate) use ttl::{cache_dnssec_ttl_cap, dnssec_ttl_cap};

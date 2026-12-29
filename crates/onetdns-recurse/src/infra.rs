@@ -78,9 +78,10 @@ impl InfraStat {
         else {
             return false;
         };
-        let period = SERVER_DOWN_BASE
-            .saturating_mul(1 << u32::from(extra).min(16))
-            .min(SERVER_DOWN_MAX);
+        let period = 1u32
+            .checked_shl(u32::from(extra))
+            .and_then(|multiplier| SERVER_DOWN_BASE.checked_mul(multiplier))
+            .map_or(SERVER_DOWN_MAX, |period| period.min(SERVER_DOWN_MAX));
         self.failed_within(period, now)
     }
 
@@ -117,8 +118,8 @@ const INFRA_FAIL_COOLDOWN: Duration = Duration::from_secs(30);
 /// query and keep the bin from reaching `fallback_upstreams`.
 const SERVER_DOWN_AFTER_FAILURES: u8 = 3;
 
-/// Equals the minimum time the bin remembers a failed answer.
-const SERVER_DOWN_BASE: Duration = Duration::from_secs(5);
+/// The least time RFC 9520 lets a resolver remember a failure, as the bin does for a failed answer.
+const SERVER_DOWN_BASE: Duration = Duration::from_secs(1);
 
 /// RFC 9520 has resolution failures remembered with exponential back-off, but no longer than five
 /// minutes; longer would notice a recovered server late.

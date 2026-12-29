@@ -270,16 +270,17 @@ fn a_down_server_backs_off_exponentially() {
     );
     assert!(r.order_by_infra(&[server], &zone).is_empty());
 
-    failed_ago(&r, SERVER_DOWN_BASE + Duration::from_secs(1));
+    let half = SERVER_DOWN_BASE / 2;
+    failed_ago(&r, SERVER_DOWN_BASE + half);
     assert_eq!(r.order_by_infra(&[server], &zone), vec![server]);
 
     r.infra_fail(ip, &zone);
-    failed_ago(&r, SERVER_DOWN_BASE + Duration::from_secs(1));
+    failed_ago(&r, SERVER_DOWN_BASE + half);
     assert!(
         r.order_by_infra(&[server], &zone).is_empty(),
         "다시 실패했는데 묻지 않는 기간이 늘지 않았습니다"
     );
-    failed_ago(&r, SERVER_DOWN_BASE * 2 + Duration::from_secs(1));
+    failed_ago(&r, SERVER_DOWN_BASE * 2 + half);
     assert_eq!(r.order_by_infra(&[server], &zone), vec![server]);
 
     // Moves the check time forward rather than the failure time back: Instant counts from

@@ -1,19 +1,15 @@
 //! The resolver layer: answers from the cache, and one upstream query for identical misses.
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use onetdns_core::flight::{FlightTable, Joined};
 use onetdns_proto::Message;
 
-use super::answer::{retarget, servfail};
+use super::answer::retarget;
 use super::handle::CacheHandle;
 use super::key::{FlightKey, NormalizedRequestKey};
 use super::store::{CacheEpoch, NativeCache};
 use crate::native::{ResolveFailure, ResolveOutcome, Resolver};
-
-/// Followers still waiting after this answer SERVFAIL.
-const CLIENT_FLIGHT_TIMEOUT: Duration = Duration::from_secs(15);
 
 thread_local! {
     static SHARED_HIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -135,8 +131,8 @@ impl CacheLayer {
     }
 
     /// Shares one resolution among identical requests: the first leads with `lead` and the rest
-    /// wait for it. A thread that already leads the same request asks upstream itself, since
-    /// waiting on itself would deadlock.
+    /// wait for it as long as it takes, which the leader's own deadline bounds. A thread that
+    /// already leads the same request asks upstream itself, since waiting on itself would deadlock.
     fn coalesce(
         &self,
         key: FlightKey,
@@ -149,10 +145,7 @@ impl CacheLayer {
                 leader.finish(&result);
                 result
             }
-            Joined::Follower(follower) => match follower.wait(CLIENT_FLIGHT_TIMEOUT) {
-                Some(result) => result,
-                None => return ResolveOutcome::Response(servfail(req)),
-            },
+            Joined::Follower(follower) => follower.land(),
             Joined::Alone => {
                 self.count(false);
                 return self.inner.resolve_outcome(req);

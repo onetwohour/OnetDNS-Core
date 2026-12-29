@@ -13,9 +13,6 @@ use super::recursion::{new_recursor, recursor_roots};
 use super::upstream;
 use crate::native;
 
-const HOST_RESOLVER_CACHE_TTL_MAX_SECS: u32 = 300;
-const HOST_RESOLVER_FAILURE_CACHE_TTL: Duration = Duration::from_secs(10);
-
 /// Resolves the host names in the server's own HTTP requests (blocklists, update checks, ACME,
 /// cluster peers, relay targets while `bootstrap` is empty) the way the server resolves
 /// queries, without its filters: through the upstreams when forwarding, from the root when
@@ -117,8 +114,11 @@ fn configured_backend(cfg: &Config) -> Result<Arc<dyn native::Resolver>, String>
 fn recursive_backend(cfg: &Config) -> Arc<dyn native::Resolver> {
     Arc::new(native::NativeBackend::Recurse {
         recursor: Arc::new(
-            new_recursor(recursor_roots(cfg), Duration::from_secs(8))
-                .with_recursive_cache_ttl_max(cfg.max_ttl),
+            new_recursor(
+                recursor_roots(cfg),
+                Duration::from_secs(cfg.query_timeout_secs),
+            )
+            .with_recursive_cache_ttl_max(cfg.max_ttl),
         ),
         ns_rpz: None,
         block_ttl: Arc::default(),
@@ -212,26 +212,26 @@ fn remember(cache: &mut HashMap<String, HostEntry>, host: String, entry: HostEnt
     cache.insert(host, entry);
 }
 
-/// Keeps an answer for its TTL, capped by `max_ttl` and five minutes, and a failure briefly.
+/// Keeps an answer for its TTL, capped by `max_ttl`, and a failure as the response cache does.
 fn cached_host_resolver(
     max_ttl: u32,
     lookup: impl Fn(&str, Duration) -> Result<(Vec<IpAddr>, u32), String> + Send + Sync + 'static,
 ) -> onetdns_http::HostResolver {
-    let success_ttl_cap_secs = max_ttl.min(HOST_RESOLVER_CACHE_TTL_MAX_SECS);
     let cache = Mutex::new(HashMap::<String, HostEntry>::new());
     Arc::new(move |host: &str, timeout: Duration| {
         let cache_key = host.trim_end_matches('.').to_ascii_lowercase();
-        if let Some((stored_at, ttl, result)) = cache.lock_recover().get(&cache_key).cloned() {
-            if stored_at.elapsed() < ttl {
-                return result;
-            }
-        }
+        let cached = cache.lock_recover().get(&cache_key).cloned();
+        let failed_for = match cached {
+            Some((stored_at, ttl, result)) if stored_at.elapsed() < ttl => return result,
+            Some((_, ttl, Err(_))) => Some(ttl),
+            _ => None,
+        };
         let (ttl, result) = match lookup(host, timeout) {
             Ok((addresses, authoritative_ttl)) => (
-                Duration::from_secs(u64::from(authoritative_ttl.min(success_ttl_cap_secs))),
+                Duration::from_secs(u64::from(authoritative_ttl.min(max_ttl))),
                 Ok(addresses),
             ),
-            Err(error) => (HOST_RESOLVER_FAILURE_CACHE_TTL, Err(error)),
+            Err(error) => (crate::cache::failure_ttl(failed_for), Err(error)),
         };
         if !ttl.is_zero() {
             remember(
@@ -266,6 +266,30 @@ mod tests {
             cache.keys().collect::<Vec<_>>(),
             ["fresh"],
             "만료한 호스트가 캐시에 남았습니다"
+        );
+    }
+
+    #[test]
+    fn a_host_that_keeps_failing_is_asked_less_often() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = calls.clone();
+        let resolver = cached_host_resolver(86_400, move |_, _| {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err("down".into())
+        });
+        let ask = || resolver("down.example", Duration::from_secs(1)).unwrap_err();
+        let first = crate::cache::failure_ttl(None);
+        ask();
+        ask();
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        std::thread::sleep(first + first / 20);
+        ask();
+        std::thread::sleep(first + first / 20);
+        ask();
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "되풀이되는 실패를 처음과 같은 시간만 기억했습니다"
         );
     }
 

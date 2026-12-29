@@ -311,9 +311,7 @@ impl ChainPlan {
                 .stub_zones
                 .iter()
                 .map(|zone| {
-                    let direct = upstream::UpstreamRoute::Direct {
-                        bootstrap: cfg.bootstrap.clone(),
-                    };
+                    let direct = upstream::UpstreamRoute::direct(cfg);
                     (zone.suffix.clone(), forwarder(&zone.servers, direct))
                 })
                 .collect(),
@@ -623,7 +621,10 @@ fn upstream_list<T: ToString>(
 /// out.
 fn route_context(route: &upstream::UpstreamRoute) -> String {
     match route {
-        upstream::UpstreamRoute::Direct { bootstrap } => {
+        upstream::UpstreamRoute::Direct {
+            bootstrap,
+            timeout: _,
+        } => {
             format!("bootstrap={:?}", canonical_list(bootstrap.iter()))
         }
         upstream::UpstreamRoute::Socks5(proxy) => {
@@ -1379,7 +1380,12 @@ impl ChainLayers {
         }
 
         if let Some(ddr) = &plan.ddr {
-            if let Some(layer) = layers::DdrLayer::new(chain.clone(), &ddr.name, &ddr.endpoints)? {
+            if let Some(layer) = layers::DdrLayer::new(
+                chain.clone(),
+                &ddr.name,
+                &ddr.endpoints,
+                self.local_ttl.clone(),
+            )? {
                 if report {
                     onetdns_core::info!(
                         event = "ddr.enabled",

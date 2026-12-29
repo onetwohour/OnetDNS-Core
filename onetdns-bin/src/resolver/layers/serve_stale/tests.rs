@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use onetdns_core::{FilterVerdict, MutexExt};
 use onetdns_proto::{ede_code, Edns, Message, Name, RData, Record, RecordType, ResponseCode};
 
-use crate::cache::MAX_CACHED_REQUEST_WIRE;
+use crate::native::MAX_LARGE_QUERY_BYTES;
 use crate::resolver::layers::answer_message;
 
 fn key(request: &Message) -> FlightKey {
@@ -898,8 +898,8 @@ fn oversized_semantic_key_bypasses_stale_state_without_dropping_query() {
     );
     let mut request = query("large.example", RecordType::A);
     let mut option = 65_001u16.to_be_bytes().to_vec();
-    option.extend_from_slice(&(MAX_CACHED_REQUEST_WIRE as u16).to_be_bytes());
-    option.resize(4 + MAX_CACHED_REQUEST_WIRE, 0);
+    option.extend_from_slice(&(MAX_LARGE_QUERY_BYTES as u16).to_be_bytes());
+    option.resize(4 + MAX_LARGE_QUERY_BYTES, 0);
     request.additionals.push(Record::new(
         Name::root(),
         0,

@@ -52,6 +52,7 @@ pub(crate) fn detect_dns53_interception(
     if roots.is_empty() || PROBED.swap(true, Ordering::Relaxed) {
         return None;
     }
+    // RFC 1035 puts the shortest retransmission interval at 2 to 5 s; the probe waits the least.
     let probe_timeout = timeout.min(Duration::from_secs(2));
     match std::thread::Builder::new()
         .name("dns53-hijack-probe".into())

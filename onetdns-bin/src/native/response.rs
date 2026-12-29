@@ -623,8 +623,17 @@ pub(crate) fn policy_negative_resp(
 ) -> Message {
     let mut response = error_resp(request, code);
     let (mname, rname) = POLICY_SOA_NAMES.with(|(mname, rname)| (mname.clone(), rname.clone()));
-    response.authorities.push(ApRecord::new(
-        qname.clone(),
+    response
+        .authorities
+        .push(negative_soa(qname.clone(), mname, rname, ttl));
+    response
+}
+
+/// The SOA of a negative answer this server makes up. A client reads only its TTL and `minimum`
+/// (RFC 2308), so every timer is `ttl`.
+pub(crate) fn negative_soa(owner: ApName, mname: ApName, rname: ApName, ttl: u32) -> ApRecord {
+    ApRecord::new(
+        owner,
         ttl,
         ApRData::soa(onetdns_proto::Soa {
             mname,
@@ -632,11 +641,10 @@ pub(crate) fn policy_negative_resp(
             serial: 1,
             refresh: ttl,
             retry: ttl,
-            expire: ttl.saturating_mul(24).max(ttl),
+            expire: ttl,
             minimum: ttl,
         }),
-    ));
-    response
+    )
 }
 
 pub(crate) fn rcode_str(code: ResponseCode) -> std::borrow::Cow<'static, str> {
@@ -772,8 +780,7 @@ pub(crate) fn write_block_wire(
         buf.extend_from_slice(MNAME);
         buf.extend_from_slice(RNAME_LABEL);
         buf.extend_from_slice(&(0xc000 | mname_at).to_be_bytes());
-        let expire = block_ttl.saturating_mul(24).max(block_ttl);
-        for field in [1, block_ttl, block_ttl, expire, block_ttl] {
+        for field in [1, block_ttl, block_ttl, block_ttl, block_ttl] {
             buf.extend_from_slice(&field.to_be_bytes());
         }
     }

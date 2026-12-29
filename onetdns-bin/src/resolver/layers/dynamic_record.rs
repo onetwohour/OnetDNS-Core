@@ -16,7 +16,8 @@ use crate::native::{ResolveFailure, ResolveOutcome, Resolver};
 
 /// How old the last round of probes may get before the next query starts another.
 const PROBE_AFTER: Duration = Duration::from_secs(5);
-const PROBE_TIMEOUT: Duration = Duration::from_millis(400);
+/// RFC 6298 resends a lost SYN after 1 s and again 2 s later; waiting 3 s survives one loss.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 /// Set in a probe result when the address was up.
 const UP: u64 = 1 << 63;
 

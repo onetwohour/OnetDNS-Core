@@ -13,25 +13,33 @@ use onetdns_forward::{Endpoint, Socks5Proxy, Transport, Upstream};
 
 use crate::native;
 
-pub(crate) const BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(5);
-
 /// How a forwarder reaches its upstreams.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpstreamRoute {
-    /// Host names are resolved through `bootstrap` when the URL is read.
-    Direct { bootstrap: Vec<IpAddr> },
+    /// Host names are resolved through `bootstrap` when the URL is read, each lookup given
+    /// `timeout`.
+    Direct {
+        bootstrap: Vec<IpAddr>,
+        timeout: Duration,
+    },
     /// The proxy is given host names as written, so this server never looks them up. Only DoT and
     /// DoH can use it.
     Socks5(Arc<Socks5Proxy>),
 }
 
 impl UpstreamRoute {
+    /// The route of stub zones, which never take the proxy. A lookup waits as long as a query.
+    pub fn direct(cfg: &Config) -> Self {
+        UpstreamRoute::Direct {
+            bootstrap: cfg.bootstrap.clone(),
+            timeout: Duration::from_secs(cfg.query_timeout_secs),
+        }
+    }
+
     /// The route of the default, fallback, and client forwarders.
     pub fn forwarding(cfg: &Config) -> Self {
         let Some(addr) = cfg.upstream_proxy else {
-            return UpstreamRoute::Direct {
-                bootstrap: cfg.bootstrap.clone(),
-            };
+            return Self::direct(cfg);
         };
         let mut proxy = Socks5Proxy::new(addr);
         if let (Some(username), Some(password)) =
@@ -190,8 +198,8 @@ fn parse_native_upstream(url: &str, route: &UpstreamRoute) -> Option<Upstream> {
             .clone()
             .unwrap_or_else(|| "/dns-query".to_string())
     };
-    let bootstrap = match route {
-        UpstreamRoute::Direct { bootstrap } => bootstrap,
+    let (bootstrap, timeout) = match route {
+        UpstreamRoute::Direct { bootstrap, timeout } => (bootstrap, *timeout),
         UpstreamRoute::Socks5(proxy) => {
             return match parsed.scheme.as_str() {
                 "tls" => Some(Upstream::dot_via(
@@ -211,7 +219,7 @@ fn parse_native_upstream(url: &str, route: &UpstreamRoute) -> Option<Upstream> {
             };
         }
     };
-    let ip = resolve_host(parsed.host, bootstrap)?;
+    let ip = resolve_host(parsed.host, bootstrap, timeout)?;
     match parsed.scheme.as_str() {
         "udp" => Some(Upstream::udp(SocketAddr::new(ip, port.unwrap_or(53)))),
         "tcp" => Some(Upstream::tcp(SocketAddr::new(ip, port.unwrap_or(53)))),
@@ -236,7 +244,7 @@ fn parse_native_upstream(url: &str, route: &UpstreamRoute) -> Option<Upstream> {
         "odoh" => {
             let odoh = onetdns_config::parse_oblivious_upstream_path(parsed.path.as_deref()?)?;
             let (target_name, target_port) = split_authority(odoh.target_host)?;
-            let target_ip = resolve_host(target_name, bootstrap)?;
+            let target_ip = resolve_host(target_name, bootstrap, timeout)?;
             Some(Upstream::odoh(
                 SocketAddr::new(ip, port.unwrap_or(443)),
                 sni(),
@@ -252,7 +260,7 @@ fn parse_native_upstream(url: &str, route: &UpstreamRoute) -> Option<Upstream> {
         "ohttp" => {
             let ohttp = onetdns_config::parse_oblivious_upstream_path(parsed.path.as_deref()?)?;
             let (target_name, target_port) = split_authority(ohttp.target_host)?;
-            let target_ip = resolve_host(target_name, bootstrap)?;
+            let target_ip = resolve_host(target_name, bootstrap, timeout)?;
             Some(Upstream::ohttp(
                 SocketAddr::new(ip, port.unwrap_or(443)),
                 sni(),
@@ -316,8 +324,8 @@ pub(crate) fn parse_upstream_url(url: &str) -> Option<UpstreamUrl<'_>> {
     })
 }
 
-fn resolve_host(host: &str, bootstrap: &[IpAddr]) -> Option<IpAddr> {
-    let resolved = resolve_host_via_bootstrap(host, bootstrap);
+fn resolve_host(host: &str, bootstrap: &[IpAddr], timeout: Duration) -> Option<IpAddr> {
+    let resolved = resolve_host_via_bootstrap(host, bootstrap, timeout);
     if resolved.is_none() && host.parse::<IpAddr>().is_err() {
         if bootstrap.is_empty() {
             onetdns_core::warn!(event = "forward.bootstrap_required", %host, "Upstream DNS servers given by hostname need a bootstrap setting");
@@ -330,10 +338,14 @@ fn resolve_host(host: &str, bootstrap: &[IpAddr]) -> Option<IpAddr> {
 
 /// Never asks this server: it cannot answer during startup, and resolving its own upstreams through
 /// itself is circular.
-pub fn resolve_host_via_bootstrap(host: &str, bootstrap: &[IpAddr]) -> Option<IpAddr> {
+pub fn resolve_host_via_bootstrap(
+    host: &str,
+    bootstrap: &[IpAddr],
+    timeout: Duration,
+) -> Option<IpAddr> {
     host.parse::<IpAddr>().ok().or_else(|| {
         (!bootstrap.is_empty())
-            .then(|| onetdns_forward::resolve_via_bootstrap(host, bootstrap, BOOTSTRAP_TIMEOUT))
+            .then(|| onetdns_forward::resolve_via_bootstrap(host, bootstrap, timeout))
             .flatten()
             .map(|(address, _ttl)| address)
     })
@@ -483,6 +495,7 @@ mod tests {
 
     const DIRECT: UpstreamRoute = UpstreamRoute::Direct {
         bootstrap: Vec::new(),
+        timeout: Duration::from_secs(1),
     };
 
     #[test]
@@ -842,9 +855,10 @@ mod tests {
     #[test]
     fn hostname_without_bootstrap_is_rejected() {
         assert!(parse_native_upstream("https://dns.example/dns-query", &DIRECT).is_none());
-        assert!(resolve_host_via_bootstrap("dns.example", &[]).is_none());
+        let timeout = Duration::from_secs(1);
+        assert!(resolve_host_via_bootstrap("dns.example", &[], timeout).is_none());
         assert_eq!(
-            resolve_host_via_bootstrap("192.0.2.53", &[]),
+            resolve_host_via_bootstrap("192.0.2.53", &[], timeout),
             Some("192.0.2.53".parse().unwrap())
         );
     }

@@ -7,7 +7,7 @@ use std::sync::Arc;
 use onetdns_proto::{Message, Name, RData, Record, RecordType};
 
 use super::{answer_message, configured_name_key, outcome_to_option};
-use crate::native::{ResolveFailure, ResolveOutcome, Resolver};
+use crate::native::{negative_soa, ResolveFailure, ResolveOutcome, Resolver};
 
 /// The TTL is an atomic so a reload applies from the next query.
 pub struct LocalAddressTable {
@@ -114,18 +114,11 @@ impl Resolver for LocalAddressLayer {
             }
             let mut response = answer_message(req.header.id, q.name.clone(), q.qtype, answers);
             if response.answers.is_empty() {
-                response.authorities.push(Record::new(
+                response.authorities.push(negative_soa(
                     q.name.clone(),
+                    Name::root(),
+                    Name::root(),
                     ttl,
-                    RData::Soa(Box::new(onetdns_proto::Soa {
-                        mname: Name::root(),
-                        rname: Name::root(),
-                        serial: 1,
-                        refresh: 3_600,
-                        retry: 600,
-                        expire: 86_400,
-                        minimum: ttl,
-                    })),
                 ));
             }
             return ResolveOutcome::Response(response);

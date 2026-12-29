@@ -35,7 +35,9 @@ mod views;
 pub(crate) use authority::{NotifyKick, NotifySources, UpdateRule, ZoneJournal};
 pub(crate) use query::{core_transport, RelayAdmission};
 use response::{answer_ips, records_resp};
-pub(crate) use response::{block_rcode, error_resp, local_only_negative_response, rcode_str};
+pub(crate) use response::{
+    block_rcode, error_resp, local_only_negative_response, negative_soa, rcode_str,
+};
 pub use views::{NativeView, Views};
 
 const OPT_COOKIE: u16 = 10;
@@ -66,7 +68,7 @@ fn ddr_owner(name: &ApName) -> bool {
 }
 
 /// The longest query this server makes use of; anything longer carries bytes no answer depends on.
-const MAX_LARGE_QUERY_BYTES: usize = {
+pub(crate) const MAX_LARGE_QUERY_BYTES: usize = {
     use onetdns_proto::name::MAX_NAME_LEN as NAME;
     // Type, class, TTL and RDATA length of a record; code and length of an EDNS option.
     const RR: usize = 10;

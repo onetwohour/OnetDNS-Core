@@ -15,10 +15,18 @@ use super::table::{Found, Table, Writer};
 use super::ttl::cache_dnssec_ttl_cap;
 use crate::native::ResolveOutcome;
 
-/// Doubles with each repeated failure, up to `FAILURE_CACHE_MAX_TTL`.
-const FAILURE_CACHE_BASE_TTL: Duration = Duration::from_secs(5);
+/// The least time RFC 9520 lets a resolver remember a failure.
+const FAILURE_CACHE_MIN_TTL: Duration = Duration::from_secs(1);
 /// RFC 9520 remembers a resolution failure no longer than five minutes.
 const FAILURE_CACHE_MAX_TTL: Duration = Duration::from_secs(300);
+
+/// How long to remember a failure: a repeat of one remembered for `previous` doubles it, since
+/// retrying a dead upstream at a fixed interval costs more (RFC 9520).
+pub(crate) fn failure_ttl(previous: Option<Duration>) -> Duration {
+    previous.map_or(FAILURE_CACHE_MIN_TTL, |ttl| {
+        ttl.saturating_mul(2).min(FAILURE_CACHE_MAX_TTL)
+    })
+}
 
 /// What an entry of a cache holding answers may hold on average: the largest answer one datagram
 /// brings. Most answers are far smaller, so such a cache still counts answers.
@@ -32,7 +40,7 @@ pub(super) fn slot_bytes(key: &[u8], entry: &Entry) -> usize {
 #[derive(Clone, Copy)]
 struct FailureEntry {
     expiry: Uptime,
-    attempts: u8,
+    ttl: Duration,
 }
 
 /// Cache generation taken before resolution starts. Every store takes one, so an answer returning
@@ -66,7 +74,7 @@ impl NativeCache {
     ) -> Self {
         Self {
             table: Table::new(capacity, shards, ENTRY_ALLOWANCE),
-            failures: Sharded::maps(capacity),
+            failures: Sharded::weighted_maps(capacity, ENTRY_ALLOWANCE),
             epoch: AtomicU64::new(0),
             min_ttl,
             max_ttl,
@@ -317,8 +325,7 @@ impl NativeCache {
         (Uptime::now() < expiry).then(|| servfail(request))
     }
 
-    /// Each repeat doubles the period, since retrying a dead upstream at a fixed interval costs
-    /// more. A failure still remembered came from the same try, or one alongside it: no query asks
+    /// A failure still remembered came from the same try, or one alongside it: no query asks
     /// upstream while it holds, so it is not a repeat.
     ///
     /// `epoch` is taken before the failed resolution started.
@@ -328,22 +335,19 @@ impl NativeCache {
         if !self.is_current(epoch) {
             return;
         }
-        let attempts = match failures.get(&key) {
+        let previous = match failures.get(&key) {
             Some(entry) if now < entry.expiry => return,
-            Some(entry) => entry.attempts.saturating_add(1).min(8),
-            None => 1,
+            entry => entry.map(|entry| entry.ttl),
         };
-        let multiplier = 1u32 << u32::from(attempts.saturating_sub(1));
-        let ttl = FAILURE_CACHE_BASE_TTL
-            .checked_mul(multiplier)
-            .unwrap_or(FAILURE_CACHE_MAX_TTL)
-            .min(FAILURE_CACHE_MAX_TTL);
-        failures.put(
+        let ttl = failure_ttl(previous);
+        let bytes = key.as_slice().len() + std::mem::size_of::<FailureEntry>();
+        failures.put_weighted(
             key,
             FailureEntry {
                 expiry: now + ttl,
-                attempts,
+                ttl,
             },
+            bytes,
         );
     }
 

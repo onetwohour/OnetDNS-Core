@@ -317,8 +317,8 @@ fn a_failure_reported_while_remembered_is_not_a_repeat() {
     }
     let mut failures = cache.failures.lock(key.as_slice());
     let entry = failures.get_mut(&key).unwrap();
-    assert_eq!(entry.attempts, 1);
-    assert!(entry.expiry <= Uptime::now() + FAILURE_CACHE_BASE_TTL);
+    assert_eq!(entry.ttl, FAILURE_CACHE_MIN_TTL);
+    assert!(entry.expiry <= Uptime::now() + FAILURE_CACHE_MIN_TTL);
 }
 
 #[test]
@@ -335,7 +335,7 @@ fn repeated_failures_increase_backoff_after_expiry() {
     {
         let mut failures = cache.failures.lock(key.as_slice());
         let entry = failures.get_mut(&key).unwrap();
-        assert_eq!(entry.attempts, 1);
+        assert_eq!(entry.ttl, FAILURE_CACHE_MIN_TTL);
         entry.expiry = Uptime::now() - Duration::from_secs(1);
     }
     assert!(cache.failure(key.as_slice(), &request).is_none());
@@ -343,8 +343,62 @@ fn repeated_failures_increase_backoff_after_expiry() {
     cache.remember_failure(cache.epoch(), key.clone());
     let mut failures = cache.failures.lock(key.as_slice());
     let entry = failures.get_mut(&key).unwrap();
-    assert_eq!(entry.attempts, 2);
-    assert!(entry.expiry > Uptime::now() + FAILURE_CACHE_BASE_TTL);
+    assert_eq!(entry.ttl, FAILURE_CACHE_MIN_TTL * 2);
+    assert!(entry.expiry > Uptime::now() + FAILURE_CACHE_MIN_TTL);
+}
+
+#[test]
+fn a_failure_that_keeps_coming_back_is_remembered_for_five_minutes() {
+    let cache = NativeCache::new(64, 1, 0, 1, 0, 1);
+    let request = Message::query(9, Name::from_str("dead.test").unwrap(), RecordType::A);
+    let key = FailureKey::from_request(&request).unwrap();
+    for _ in 0..u8::MAX {
+        cache.remember_failure(cache.epoch(), key.clone());
+        let mut failures = cache.failures.lock(key.as_slice());
+        failures.get_mut(&key).unwrap().expiry = Uptime::now() - Duration::from_secs(1);
+    }
+    cache.remember_failure(cache.epoch(), key.clone());
+    let mut failures = cache.failures.lock(key.as_slice());
+    let expiry = failures.get_mut(&key).unwrap().expiry;
+    assert!(
+        expiry > Uptime::now() + FAILURE_CACHE_MAX_TTL - Duration::from_secs(1),
+        "되풀이되는 실패를 RFC 9520 의 상한인 5분보다 짧게 기억합니다"
+    );
+    assert!(expiry <= Uptime::now() + FAILURE_CACHE_MAX_TTL);
+}
+
+#[test]
+fn failures_together_hold_no_more_than_the_answers_may() {
+    const CAPACITY: usize = 64;
+    let cache = NativeCache::new(CAPACITY, 1, 0, 1, 0, 1);
+    let request = |i: usize| {
+        let mut option = 65_001u16.to_be_bytes().to_vec();
+        option.extend_from_slice(&1_400u16.to_be_bytes());
+        option.resize(4 + 1_400, 0);
+        let name = Name::from_str(&format!("n{i}.failure.test")).unwrap();
+        let mut request = Message::query(1, name, RecordType::A);
+        request.additionals.push(Record::new(
+            Name::root(),
+            0,
+            RData::Unknown(RecordType::OPT.0, option),
+        ));
+        request
+    };
+    let keys: Vec<FailureKey> = (0..CAPACITY * 4)
+        .map(|i| FailureKey::from_request(&request(i)).unwrap())
+        .collect();
+    for key in &keys {
+        cache.remember_failure(cache.epoch(), key.clone());
+    }
+    let held: usize = keys
+        .iter()
+        .filter(|key| cache.failure(key.as_slice(), &request(0)).is_some())
+        .map(|key| key.as_slice().len())
+        .sum();
+    assert!(
+        held <= CAPACITY * ENTRY_ALLOWANCE,
+        "기억한 실패의 키가 {held} 바이트로, 응답 캐시가 쓸 수 있는 메모리를 넘습니다"
+    );
 }
 
 #[test]

@@ -7,7 +7,7 @@ use std::hash::{Hash, Hasher};
 
 use onetdns_proto::{Message, RData, RecordType};
 
-pub(crate) const MAX_CACHED_REQUEST_WIRE: usize = 4_096;
+use crate::native::MAX_LARGE_QUERY_BYTES;
 
 pub(crate) const INLINE_REQUEST_KEY_CAPACITY: usize = 64;
 
@@ -180,7 +180,8 @@ impl NormalizedRequestKey {
         } else {
             0
         })?;
-        if key_len > MAX_CACHED_REQUEST_WIRE {
+        // No key is longer than its query, so this one carries bytes no answer depends on.
+        if key_len > MAX_LARGE_QUERY_BYTES {
             return None;
         }
 

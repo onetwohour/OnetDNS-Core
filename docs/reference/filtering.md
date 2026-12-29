@@ -356,7 +356,8 @@ Keeps queries for special zones that do not exist on the internet, such as priva
 local_ttl = 300
 ```
 
-Default TTL for local records and rewrite responses.
+Default TTL for local records and rewrite responses. The encrypted DNS records that
+[`ddr_name`](administration.md#ddr_name) announces carry it too.
 
 **Unit:** seconds.
 

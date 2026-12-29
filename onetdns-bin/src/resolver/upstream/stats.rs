@@ -3,15 +3,13 @@
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
-use onetdns_core::fs::read_text_limited;
+use onetdns_core::fs::read_regular_text;
 use onetdns_core::MutexExt;
 
 use crate::atomic_file::atomic_write;
 use crate::threads::sleep_or_shutdown;
 
 const UPSTREAM_STATS_FILE: &str = "upstream-stats.json";
-
-const MAX_UPSTREAM_STATS_BYTES: u64 = 16 * 1024 * 1024;
 
 pub(crate) fn upstream_stats_path(
     config_path: Option<&std::path::Path>,
@@ -165,7 +163,7 @@ pub(crate) fn observed_since(
 pub(crate) fn load_upstream_stats(
     path: &std::path::Path,
 ) -> Vec<onetdns_forward::UpstreamStatReport> {
-    let text = match read_text_limited(path, MAX_UPSTREAM_STATS_BYTES) {
+    let text = match read_regular_text(path) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return vec![],
         Err(error) => {

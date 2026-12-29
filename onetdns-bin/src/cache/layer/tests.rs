@@ -8,7 +8,8 @@ use onetdns_core::{FilterVerdict, MutexExt};
 use onetdns_proto::{Name, RData, Record, RecordType, ResponseCode};
 
 use crate::cache::testing::{rec, soa};
-use crate::cache::{FlightKey, MAX_CACHED_REQUEST_WIRE};
+use crate::cache::FlightKey;
+use crate::native::MAX_LARGE_QUERY_BYTES;
 
 struct AlwaysFails {
     calls: Arc<AtomicUsize>,
@@ -426,21 +427,44 @@ fn oversized_or_malformed_cache_keys_bypass_cache_but_still_resolve() {
         0,
         60,
     );
-    let mut oversized = Message::query(1, Name::from_str("large.example").unwrap(), RecordType::A);
-    oversized.additionals.push(Record::new(
-        Name::root(),
-        0,
-        RData::Unknown(65_000, vec![0; MAX_CACHED_REQUEST_WIRE + 1]),
-    ));
+    let query = |id, option_len: usize| {
+        let mut option = 65_001u16.to_be_bytes().to_vec();
+        option.extend_from_slice(&(option_len as u16).to_be_bytes());
+        option.resize(4 + option_len, 0);
+        let mut query = Message::query(id, Name::from_str("large.example").unwrap(), RecordType::A);
+        query.additionals.push(Record::new(
+            Name::root(),
+            0,
+            RData::Unknown(RecordType::OPT.0, option),
+        ));
+        query
+    };
+    let base = FlightKey::from_request(&query(1, 0))
+        .unwrap()
+        .as_slice()
+        .len();
+    let oversized = query(1, MAX_LARGE_QUERY_BYTES - base + 1);
     assert!(layer.resolve(&oversized).is_some());
     assert_eq!(layer.cache.len(), 0);
     assert_eq!(layer.flights.in_flight(), 0);
 
-    let mut malformed = Message::query(2, Name::from_str("bad.example").unwrap(), RecordType::A);
+    let longest = query(2, MAX_LARGE_QUERY_BYTES - base);
+    assert_eq!(
+        FlightKey::from_request(&longest).unwrap().as_slice().len(),
+        MAX_LARGE_QUERY_BYTES
+    );
+    assert!(layer.resolve(&longest).is_some());
+    assert_eq!(
+        layer.cache.len(),
+        1,
+        "서버가 쓰는 가장 긴 질의의 키를 캐시하지 않았습니다"
+    );
+
+    let mut malformed = Message::query(3, Name::from_str("bad.example").unwrap(), RecordType::A);
     malformed.header.rcode = 0x1000;
     assert!(FlightKey::from_request(&malformed).is_none());
     assert!(layer.resolve(&malformed).is_some());
-    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
 }
 
 #[test]
@@ -572,6 +596,45 @@ fn a_query_during_a_refresh_waits_for_its_answer() {
         1,
         "갱신하는 이름을 질의가 따로 물었습니다"
     );
+}
+
+struct Gated(Mutex<std::sync::mpsc::Receiver<()>>);
+
+impl Resolver for Gated {
+    fn resolve(&self, request: &Message) -> Option<Message> {
+        self.0.lock_recover().recv().ok()?;
+        LongTtlAnswer.resolve(request)
+    }
+}
+
+#[test]
+fn a_follower_waits_as_long_as_its_leader() {
+    let (open, gate) = std::sync::mpsc::channel();
+    let layer = CacheLayer::new(Arc::new(Gated(Mutex::new(gate))), 64, 1, 0, 86_400, 0, 60);
+    let request = Message::query(9, Name::from_str("slow.test").unwrap(), RecordType::A);
+
+    std::thread::scope(|scope| {
+        let leader = scope.spawn(|| layer.resolve(&request));
+        crate::testing::wait_until("리더가 업스트림에 묻지 않았습니다", || {
+            layer.flights.in_flight() == 1
+        });
+        let follower = scope.spawn(|| layer.resolve(&request));
+        crate::testing::wait_until(
+            "같은 질의가 리더를 기다리지 않았습니다",
+            || layer.flights.is_followed(|_| true),
+        );
+        std::thread::sleep(Duration::from_millis(300));
+        open.send(()).unwrap();
+        drop(open);
+        let answer = follower.join().unwrap().unwrap();
+        assert_eq!(
+            answer.header.rcode,
+            ResponseCode::NoError.0,
+            "리더가 답하기 전에 기다리던 질의를 SERVFAIL 로 끝냈습니다"
+        );
+        assert_eq!(answer.answers.len(), 1);
+        assert!(leader.join().unwrap().is_some());
+    });
 }
 
 /// Fails the first query and answers the rest.

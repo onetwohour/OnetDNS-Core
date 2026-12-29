@@ -38,8 +38,6 @@ pub struct BelowNxdomainLayer {
     neg_max_ttl: u32,
 }
 
-const MAX_BELOW_NX_PROOF_RECORDS: usize = 16;
-
 impl BelowNxdomainLayer {
     pub fn new(inner: Arc<dyn Resolver>, cap: usize, neg_min_ttl: u32, neg_max_ttl: u32) -> Self {
         BelowNxdomainLayer {
@@ -71,7 +69,8 @@ impl BelowNxdomainLayer {
     }
 
     /// A validating client accepts the synthesized answer only when the proof also covers the
-    /// queried name; any other proof makes it reject the answer.
+    /// queried name; any other proof makes it reject the answer. The proof keeps the SOA and the
+    /// records that deny the name, each with the signatures over it.
     fn authenticated_proof(
         response: &Message,
         denied_name: &Name,
@@ -86,74 +85,63 @@ impl BelowNxdomainLayer {
         if relevant_soa.next().is_some() {
             return None;
         }
-        let apex = &soa.name;
-        let mut proof: Vec<Record> = response
-            .authorities
-            .iter()
-            .filter(|record| {
-                record.class == qclass
-                    && match record.rtype {
-                        RecordType::SOA => record.name.eq_ignore_case(apex),
-                        RecordType::NSEC | RecordType::NSEC3 => {
-                            is_zone_ancestor(apex, &record.name)
-                        }
-                        _ => false,
-                    }
-            })
-            .cloned()
-            .collect();
-        let data_len = proof.len();
-        if !(2..=MAX_BELOW_NX_PROOF_RECORDS).contains(&data_len) {
-            return None;
-        }
-        let now = onetdns_core::unix_now() as u32;
-        let signatures: Vec<Record> = response
-            .authorities
-            .iter()
-            .filter(|record| {
-                if record.class != qclass || record.rtype != RecordType::RRSIG {
-                    return false;
-                }
-                let Some(signature) = onetdns_dnssec::Rrsig::from_record(record) else {
-                    return false;
-                };
-                onetdns_dnssec::rrsig_time_valid(&signature, now)
-                    && proof[..data_len].iter().any(|covered| {
-                        covered.name.eq_ignore_case(&record.name)
-                            && covered.rtype.0 == signature.type_covered
-                    })
-            })
-            .cloned()
-            .collect();
-        proof.extend(signatures);
-        if proof.len() > MAX_BELOW_NX_PROOF_RECORDS
-            || proof[..data_len].iter().any(|covered| {
-                !proof[data_len..].iter().any(|signature_record| {
-                    onetdns_dnssec::Rrsig::from_record(signature_record).is_some_and(|signature| {
-                        covered.name.eq_ignore_case(&signature_record.name)
-                            && covered.rtype.0 == signature.type_covered
-                    })
+        let in_zone = |rtype: RecordType| -> Vec<Record> {
+            response
+                .authorities
+                .iter()
+                .filter(|record| {
+                    record.class == qclass
+                        && record.rtype == rtype
+                        && is_zone_ancestor(&soa.name, &record.name)
                 })
+                .cloned()
+                .collect()
+        };
+        let denial = match onetdns_dnssec::nsec_name_nonexistent_proof(
+            &in_zone(RecordType::NSEC),
+            denied_name,
+        ) {
+            Some(denial) => denial,
+            None => {
+                let nsec3 = in_zone(RecordType::NSEC3);
+                if nsec3_has_optout(&nsec3) {
+                    return None;
+                }
+                onetdns_dnssec::nsec3_name_nonexistent_proof(&nsec3, denied_name)?
+            }
+        };
+        let mut proof = vec![soa.clone()];
+        proof.extend(denial);
+        let signs = |signature: &Record, type_covered: u16, covered: &Record| {
+            covered.name.eq_ignore_case(&signature.name) && covered.rtype.0 == type_covered
+        };
+        let now = onetdns_core::unix_now() as u32;
+        let signatures: Vec<(&Record, u16)> = response
+            .authorities
+            .iter()
+            .filter(|record| record.class == qclass && record.rtype == RecordType::RRSIG)
+            .filter_map(|record| {
+                let signature = onetdns_dnssec::Rrsig::from_record(record)?;
+                (onetdns_dnssec::rrsig_time_valid(&signature, now)
+                    && proof
+                        .iter()
+                        .any(|covered| signs(record, signature.type_covered, covered)))
+                .then_some((record, signature.type_covered))
             })
-        {
+            .collect();
+        let unsigned = proof.iter().any(|covered| {
+            !signatures
+                .iter()
+                .any(|&(signature, type_covered)| signs(signature, type_covered, covered))
+        });
+        if unsigned {
             return None;
         }
-        let nsec: Vec<Record> = proof[..data_len]
-            .iter()
-            .filter(|record| record.rtype == RecordType::NSEC)
-            .cloned()
-            .collect();
-        let nsec3: Vec<Record> = proof[..data_len]
-            .iter()
-            .filter(|record| record.rtype == RecordType::NSEC3)
-            .cloned()
-            .collect();
-        if !onetdns_dnssec::prove_name_nonexistent(&nsec, denied_name)
-            && (nsec3_has_optout(&nsec3)
-                || !onetdns_dnssec::prove_name_nonexistent_nsec3(&nsec3, denied_name))
-        {
-            return None;
-        }
+        proof.extend(
+            signatures
+                .into_iter()
+                .map(|(signature, _)| signature.clone()),
+        );
         Some(proof)
     }
 }
@@ -361,6 +349,65 @@ mod tests {
             .unwrap();
         assert_eq!(r.header.rcode, ResponseCode::NoError.0);
         assert_eq!(inner.calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn below_nxdomain_keeps_only_the_records_its_proof_uses() {
+        struct NxWithNoise {
+            calls: AtomicU32,
+        }
+        impl Resolver for NxWithNoise {
+            fn resolve(&self, req: &Message) -> Option<Message> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                let q = req.questions.first()?;
+                let mut m = answer_message(req.header.id, q.name.clone(), q.qtype, vec![]);
+                m.header.rcode = ResponseCode::NXDomain.0;
+                m.header.authentic_data = true;
+                let mut signed = vec![
+                    soa_record("example"),
+                    nsec_record("example", "a.example", &[6, 46, 47]),
+                    nsec_record("a.example", "z.example", &[6, 46, 47]),
+                ];
+                signed.extend((0..20).map(|i| {
+                    nsec_record(&format!("z{i}.example"), &format!("z{i}a.example"), &[47])
+                }));
+                m.authorities = with_rrsigs(signed);
+                m.authorities
+                    .push(nsec_record("zz.example", "zzz.example", &[47]));
+                Some(m)
+            }
+        }
+        let inner = Arc::new(NxWithNoise {
+            calls: AtomicU32::new(0),
+        });
+        let layer = BelowNxdomainLayer::new(inner.clone() as Arc<dyn Resolver>, 1024, 0, 86_400);
+        layer.resolve(&query("gone.example", RecordType::A));
+
+        let mut descendant = query("deep.gone.example", RecordType::A);
+        descendant.additionals.push(
+            Edns {
+                dnssec_ok: true,
+                ..Default::default()
+            }
+            .try_to_record()
+            .unwrap(),
+        );
+        let r = layer.resolve(&descendant).unwrap();
+        assert_eq!(
+            inner.calls.load(Ordering::SeqCst),
+            1,
+            "증명과 무관한 NSEC 때문에 NXDOMAIN 을 기억하지 않았습니다"
+        );
+        let count = |rtype| r.authorities.iter().filter(|r| r.rtype == rtype).count();
+        assert_eq!(
+            (
+                count(RecordType::SOA),
+                count(RecordType::NSEC),
+                count(RecordType::RRSIG)
+            ),
+            (1, 2, 3),
+            "증명에 쓰지 않은 레코드까지 저장했습니다"
+        );
     }
 
     #[test]
