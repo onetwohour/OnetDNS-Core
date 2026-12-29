@@ -1,9 +1,35 @@
 use super::*;
+use crate::conn::queue::StreamRange;
 use crate::conn::testing::{
     client_cfg, deliver_query, established_doq_pair, install_application_keys, pump, server_cfg,
 };
 use crate::frame;
 use crate::params::TransportParams;
+
+#[test]
+/// While all of an answer is in flight, the packets in flight keep at least
+/// [`Connection::sent_packets_bytes`]. The whole list is measured, not what it grew by, since room
+/// it had spare before holds the answer's packets too.
+fn packets_carrying_an_answer_keep_at_least_their_sent_bytes() {
+    let (mut client, mut server) = established_doq_pair();
+    deliver_query(&mut client, &mut server, 0);
+    // Room for the whole answer at once.
+    server.cwnd = 1 << 40;
+    server.burst_credit = 1 << 40;
+    let answer = vec![0; usize::from(u16::MAX)];
+    server.send_dns_message(0, &answer).unwrap();
+    while server.next_datagram().is_some() {}
+    assert!(
+        !server.send_streams.has_unsent(),
+        "답을 한꺼번에 보내지 못했습니다"
+    );
+    let kept = server.spaces[APP].sent.retained_bytes();
+    let least = Connection::sent_packets_bytes(answer.len() + 2);
+    assert!(
+        kept >= least,
+        "답을 실은 패킷이 쥐는 양을 실제보다 많게 셌습니다: {kept} 바이트를 {least} 바이트로"
+    );
+}
 
 #[test]
 fn huge_ack_range_stays_compact_and_malformed_ranges_are_rejected() {
@@ -55,11 +81,11 @@ fn only_padding_ack_and_close_do_not_elicit_acks() {
         frame_type: Some(0),
         reason: Vec::new(),
     };
-    assert!(!is_ack_eliciting(&Frame::Padding(1)));
-    assert!(!is_ack_eliciting(&ack));
-    assert!(!is_ack_eliciting(&close));
-    assert!(is_ack_eliciting(&Frame::Ping));
-    assert!(is_ack_eliciting(&Frame::HandshakeDone));
+    assert!(!is_ack_eliciting(&Frame::Padding(1).into()));
+    assert!(!is_ack_eliciting(&ack.into()));
+    assert!(!is_ack_eliciting(&close.into()));
+    assert!(is_ack_eliciting(&Frame::Ping.into()));
+    assert!(is_ack_eliciting(&Frame::HandshakeDone.into()));
 }
 
 #[test]
@@ -74,12 +100,13 @@ fn retransmissions_respect_congestion_window() {
     conn.remote_cid = b"CLIENTID".to_vec();
     conn.cwnd = MAX_DATAGRAM as u64;
     let chunk = 900;
+    conn.send_streams.add(0, vec![0; 32 * chunk], false);
     conn.spaces[APP].rtx = (0..32)
-        .map(|i| Frame::Stream {
+        .map(|i| StreamRange {
             id: 0,
             offset: i * chunk as u64,
+            len: chunk,
             fin: false,
-            data: vec![0; chunk],
         })
         .collect();
 
@@ -250,7 +277,7 @@ fn congestion_window_is_reduced_once_per_recovery_period() {
         pn: 0,
         time_ms: 100,
         size: 1000,
-        frames: vec![Frame::Ping],
+        frames: vec![Frame::Ping.into()],
     });
     conn.spaces[APP].largest_acked = Some(3);
     conn.detect_lost(APP);
@@ -265,7 +292,7 @@ fn congestion_window_is_reduced_once_per_recovery_period() {
         pn: 1,
         time_ms: 150,
         size: 1000,
-        frames: vec![Frame::Ping],
+        frames: vec![Frame::Ping.into()],
     });
     conn.spaces[APP].largest_acked = Some(4);
     conn.detect_lost(APP);
@@ -293,7 +320,7 @@ fn window_after_losing(packet_numbers: &[u64], first_sample_ms: u64, ptos: u64) 
             pn,
             time_ms,
             size: 1000,
-            frames: vec![Frame::Ping],
+            frames: vec![Frame::Ping.into()],
         });
         conn.bytes_in_flight += 1000;
     }
@@ -482,7 +509,7 @@ fn pto_requeues_only_what_its_probes_carry() {
 }
 
 #[test]
-/// Frames of a stream the peer stopped are not sent, so they cannot stand in for the PING a probe
+/// Ranges of a stream stopped since are not sent, so they cannot stand in for the PING a probe
 /// needs to draw an acknowledgment.
 fn probe_without_live_frames_sends_a_ping() {
     let mut conn = Connection::new_server(
@@ -490,48 +517,38 @@ fn probe_without_live_frames_sends_a_ping() {
         b"SERVERID".to_vec(),
         TransportParams::server_defaults(),
     );
-    conn.stopped_send_ranges.insert(1);
+    let range = |id, offset, len, fin| StreamRange {
+        id,
+        offset,
+        len,
+        fin,
+    };
+    conn.send_streams.add(1, b"stopped".to_vec(), false);
+    conn.send_streams.stop(1);
+    conn.send_streams.add(5, b"live".to_vec(), false);
     conn.spaces[APP].sent.push(SentPacket {
         pn: 0,
         time_ms: 0,
         size: 100,
-        frames: vec![
-            Frame::Stream {
-                id: 1,
-                offset: 0,
-                fin: false,
-                data: b"stopped".to_vec(),
-            },
-            Frame::Stream {
-                id: 5,
-                offset: 0,
-                fin: false,
-                data: b"live".to_vec(),
-            },
-        ],
+        frames: vec![range(1, 0, 7, false).into(), range(5, 0, 4, false).into()],
     });
     conn.queue_probe(APP);
-    assert!(matches!(
-        conn.spaces[APP].rtx.iter().collect::<Vec<_>>()[..],
-        [Frame::Stream { id: 5, .. }]
-    ));
+    assert_eq!(
+        conn.spaces[APP].rtx.iter().collect::<Vec<_>>(),
+        [&range(5, 0, 4, false).into()]
+    );
 
     conn.spaces[APP].rtx.clear();
     conn.spaces[APP].sent.push(SentPacket {
         pn: 1,
         time_ms: 0,
         size: 100,
-        frames: vec![Frame::Stream {
-            id: 1,
-            offset: 7,
-            fin: true,
-            data: Vec::new(),
-        }],
+        frames: vec![range(1, 7, 0, true).into()],
     });
     conn.queue_probe(APP);
     assert_eq!(
         conn.spaces[APP].rtx.iter().collect::<Vec<_>>(),
-        [&Frame::Ping]
+        [&OutFrame::Frame(Frame::Ping)]
     );
 }
 
@@ -739,7 +756,7 @@ fn negotiated_idle_timeout_closes_and_discards_pending_output() {
     conn.out_datagrams.push_back(vec![1, 2, 3]);
     conn.out_frames_app.push(Frame::Ping);
     conn.send_stream(1, b"pending", true).unwrap();
-    assert!(!conn.pending_stream_sends.is_empty());
+    assert!(conn.send_streams.has_unsent());
 
     let idle = 3 * conn.base_pto_ms();
     assert!(idle > 100);
@@ -758,7 +775,7 @@ fn negotiated_idle_timeout_closes_and_discards_pending_output() {
     );
     assert!(conn.next_datagram().is_none());
     assert!(conn.out_frames_app.is_empty());
-    assert!(conn.pending_stream_sends.is_empty());
+    assert_eq!(conn.send_streams.len(), 0);
 }
 
 #[test]

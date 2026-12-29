@@ -25,6 +25,41 @@ fn client_hello_longer_than_a_packet_goes_out_at_once() {
 }
 
 #[test]
+/// A CRYPTO frame takes as much of the room left in the packet as fits with its fields, and never
+/// more, whatever length the field holding its length takes.
+fn a_crypto_frame_fills_the_room_left_and_no_more() {
+    let offset = 1 << 14;
+    for used in 0..=MAX_PACKET_PAYLOAD {
+        let mut space = SpaceState {
+            out_crypto: vec![0; CRYPTO_CHUNK],
+            send_crypto_offset: offset,
+            ..SpaceState::default()
+        };
+        let mut payload = vec![0; used];
+        let mut ack_eliciting = false;
+        append_crypto_chunk(
+            &mut space,
+            &mut payload,
+            &mut Vec::new(),
+            &mut ack_eliciting,
+            MAX_PACKET_PAYLOAD,
+        );
+        let taken = CRYPTO_CHUNK - space.out_crypto.len();
+        assert!(
+            payload.len() <= MAX_PACKET_PAYLOAD,
+            "{used}바이트 뒤의 CRYPTO 프레임이 넘쳤습니다"
+        );
+        let mut one_more = Vec::new();
+        let data = vec![0; taken + 1];
+        frame::encode(&mut one_more, &Frame::Crypto { offset, data });
+        assert!(
+            taken == CRYPTO_CHUNK || used + one_more.len() > MAX_PACKET_PAYLOAD,
+            "{used}바이트 뒤에 {taken}바이트만 실었습니다"
+        );
+    }
+}
+
+#[test]
 /// RFC 9000 requires datagrams carrying an Initial to be at least 1200 bytes, and a receiver
 /// may drop smaller ones, stalling the handshake without an error. The rule applies to the
 /// server's datagrams too.

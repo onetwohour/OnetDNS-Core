@@ -376,7 +376,7 @@ fn zero_rtt_carries_connection_id_and_path_challenge_frames() {
     assert!(server
         .out_limits
         .iter()
-        .any(|frame| *frame == Frame::PathResponse([7; 8])));
+        .any(|frame| *frame == Frame::PathResponse([7; 8]).into()));
 
     let retire = encode_frames(&[Frame::RetireConnectionId(0)]);
     assert_eq!(

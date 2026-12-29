@@ -2,7 +2,7 @@
 
 use super::error::QuicError;
 use super::limits::{MAX_DATAGRAM, MAX_PACKET_PAYLOAD};
-use super::queue::SentPacket;
+use super::queue::{OutFrame, SentPacket, SentPackets};
 use super::{Connection, APP, HANDSHAKE, INITIAL};
 use crate::frame::Frame;
 use crate::params::DEFAULT_MAX_ACK_DELAY_MS;
@@ -29,7 +29,7 @@ impl Connection {
         pn: u64,
         ack_eliciting: bool,
         size: u64,
-        frames: Vec<Frame>,
+        frames: Vec<OutFrame>,
     ) {
         if !ack_eliciting {
             return;
@@ -71,14 +71,19 @@ impl Connection {
         let now = self.now_ms;
         let recovery_start = self.recovery_start_ms;
         let retiring = &mut self.retiring_peer_cids;
+        let streams = &mut self.send_streams;
         let mut newly_largest_time: Option<u64> = None;
         let mut acked_bytes = 0u64;
         let mut congestion_acked_bytes = 0u64;
         for &(low, high) in &acked {
             self.spaces[space].sent.remove_range(low, high, |packet| {
                 for frame_value in &packet.frames {
-                    if let Frame::RetireConnectionId(sequence) = frame_value {
-                        retiring.retain(|retiring| retiring != sequence);
+                    match frame_value {
+                        OutFrame::Stream(range) => streams.acked(range),
+                        OutFrame::Frame(Frame::RetireConnectionId(sequence)) => {
+                            retiring.retain(|retiring| retiring != sequence);
+                        }
+                        OutFrame::Frame(_) => {}
                     }
                 }
                 acked_bytes += packet.size;
@@ -228,10 +233,10 @@ impl Connection {
     /// PTO with the interval doubling each time, and data whose copies keep getting lost would
     /// never arrive; moving everything would resend the whole window on one lost tail. Loss
     /// detection handles the rest once a probe is acknowledged. The original packets stay for
-    /// acknowledgment and RTT; only their frames move, less those of streams the peer stopped. With
-    /// nothing to resend, a PING goes out.
+    /// acknowledgment and RTT; only their frames move, less the stream data of streams stopped
+    /// since. With nothing to resend, a PING goes out.
     fn queue_probe(&mut self, space: usize) {
-        let stopped = &self.stopped_send_ranges;
+        let streams = &self.send_streams;
         let state = &mut self.spaces[space];
         let mut budget = usize::from(PROBE_PACKETS) * MAX_PACKET_PAYLOAD;
         let mut requeued = false;
@@ -246,7 +251,10 @@ impl Connection {
                 requeued = true;
                 true
             },
-            |frame| !stopped.has_stream_of(frame),
+            |frame| match frame {
+                OutFrame::Stream(range) => streams.resend(range).is_some(),
+                OutFrame::Frame(_) => true,
+            },
         );
         if state.rtx.is_empty() {
             state.rtx.push(Frame::Ping);
@@ -352,11 +360,18 @@ impl Connection {
         self.bytes_in_flight
     }
 
+    /// What the packets that carry `len` bytes of a stream's data keep until acknowledged at the
+    /// least, as [`Connection::retained_payload_bytes`] counts them: one packet for each full
+    /// packet's worth of the data, carrying nothing else.
+    pub const fn sent_packets_bytes(len: usize) -> usize {
+        len.div_ceil(MAX_PACKET_PAYLOAD) * SentPackets::ONE_RANGE_BYTES
+    }
+
     /// Whether everything queued went out and the peer acknowledged every packet it must, so
     /// closing now loses nothing the peer is owed. Only ack-eliciting packets are kept as sent.
     pub fn is_delivered(&self) -> bool {
         self.out_datagrams.is_empty()
-            && self.pending_stream_sends.is_empty()
+            && !self.send_streams.has_unsent()
             && self.out_frames_app.is_empty()
             && self.out_limits.is_empty()
             && self.spaces.iter().all(|space| {
@@ -448,19 +463,21 @@ impl Connection {
 }
 
 /// PADDING, ACK and CONNECTION_CLOSE are not, per RFC 9002.
-pub(super) fn is_ack_eliciting(f: &Frame) -> bool {
+pub(super) fn is_ack_eliciting(f: &OutFrame) -> bool {
     !matches!(
         f,
-        Frame::Padding(_) | Frame::Ack { .. } | Frame::ConnectionClose { .. }
+        OutFrame::Frame(Frame::Padding(_) | Frame::Ack { .. } | Frame::ConnectionClose { .. })
     )
 }
 
 /// ACK and PADDING are never resent.
-pub(super) fn is_retransmittable(f: &Frame) -> bool {
+pub(super) fn is_retransmittable(f: &OutFrame) -> bool {
+    let OutFrame::Frame(f) = f else {
+        return true;
+    };
     matches!(
         f,
         Frame::Crypto { .. }
-            | Frame::Stream { .. }
             | Frame::ResetStream { .. }
             | Frame::StopSending { .. }
             | Frame::MaxData(_)

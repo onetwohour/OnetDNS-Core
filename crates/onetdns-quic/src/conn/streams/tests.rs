@@ -1,6 +1,7 @@
 use onetdns_core::test_alloc;
 
 use super::*;
+use crate::conn::queue::StreamRange;
 use crate::conn::recovery::is_retransmittable;
 use crate::conn::testing::{
     client_cfg, established_doq_pair, forge_packet, install_application_keys, pump, server_cfg,
@@ -23,22 +24,29 @@ fn keyed_server() -> Connection {
     conn
 }
 
-/// The stream's data the packets awaiting acknowledgment carry, in order.
-fn sent_stream_data(conn: &Connection, stream: u64) -> Vec<u8> {
+/// The ranges of the stream's data the packets awaiting acknowledgment carry, in order.
+fn sent_ranges(conn: &Connection, stream: u64) -> Vec<StreamRange> {
     conn.spaces[APP]
         .sent
         .iter()
         .flat_map(|packet| &packet.frames)
         .filter_map(|frame| match frame {
-            Frame::Stream { id, data, .. } if *id == stream => Some(data.as_slice()),
+            OutFrame::Stream(range) if range.id == stream => Some(*range),
             _ => None,
         })
-        .flatten()
+        .collect()
+}
+
+/// The stream's data the packets awaiting acknowledgment carry, in order.
+fn sent_stream_data(conn: &Connection, stream: u64) -> Vec<u8> {
+    sent_ranges(conn, stream)
+        .iter()
+        .flat_map(|range| conn.send_streams.resend(range).unwrap())
         .copied()
         .collect()
 }
 
-fn sent_frames(conn: &Connection) -> Vec<&Frame> {
+fn sent_frames(conn: &Connection) -> Vec<&OutFrame> {
     conn.spaces[APP]
         .sent
         .iter()
@@ -47,17 +55,19 @@ fn sent_frames(conn: &Connection) -> Vec<&Frame> {
 }
 
 #[test]
-/// What each stream the peer opens makes the connection keep is at least
-/// [`Connection::PEER_STREAM_BYTES`].
+/// What a stream the peer opens keeps while its request comes in, added to what it keeps while its
+/// answer goes out, is at least [`Connection::PEER_STREAM_BYTES`].
 fn a_peer_stream_keeps_at_least_its_stream_bytes() {
-    let mut conn = Connection::new_server(
-        server_cfg(vec![b"doq".to_vec()]),
-        b"SERVERID".to_vec(),
-        TransportParams::server_defaults(),
-    );
+    let mut conn = keyed_server();
     let before = conn.retained_payload_bytes();
-    // Fills a map to its capacity, so no slack hides an overcount.
+    // Each map ends full, so no slack hides an overcount. The requests answered come and go before
+    // the requests that stay, as an entry removed among others can leave a map grown.
     let streams = 56;
+    for id in (streams..2 * streams).map(|number| number << 2) {
+        conn.on_stream(id, 0, true, b"\x00\x01q".to_vec()).unwrap();
+        assert_eq!(conn.take_stream_requests().len(), 1);
+        conn.send_stream(id, &[], true).unwrap();
+    }
     for number in 0..streams {
         conn.on_stream(number << 2, 0, false, b"\x00".to_vec())
             .unwrap();
@@ -242,7 +252,7 @@ fn peer_stream_credit_follows_the_room_it_is_given() {
         let queued: Vec<_> = conn
             .out_limits
             .iter()
-            .filter(|frame| matches!(frame, Frame::MaxStreams { .. }))
+            .filter(|frame| matches!(frame, OutFrame::Frame(Frame::MaxStreams { .. })))
             .cloned()
             .collect();
         let raised = (after > limit).then_some(Frame::MaxStreams {
@@ -251,7 +261,7 @@ fn peer_stream_credit_follows_the_room_it_is_given() {
         });
         assert_eq!(
             (conn.local_max_streams_bidi, queued),
-            (after, raised.into_iter().collect()),
+            (after, raised.into_iter().map(OutFrame::from).collect()),
             "{opened}개를 열고 {done}개를 마친 상대의 한도 {limit}에서 한 번에 {open}개를 허락한 \
              결과가 틀렸습니다"
         );
@@ -268,8 +278,8 @@ fn peer_stream_credit_follows_the_room_it_is_given() {
 }
 
 #[test]
-/// Answers a peer never acknowledges are all taken, and the frames that carry them count in what
-/// the connection holds, so the listener's memory lease bounds them.
+/// Answers a peer never acknowledges are all taken, and they and the packets that carry them count
+/// in what the connection holds, so the listener's memory lease bounds them.
 fn unacknowledged_answers_are_taken_and_counted() {
     let (mut client, _server) = established_doq_pair();
     client.cwnd = 1 << 40;
@@ -283,10 +293,10 @@ fn unacknowledged_answers_are_taken_and_counted() {
         while client.next_datagram().is_some() {}
     }
 
-    assert!(client.pending_stream_sends.is_empty());
+    assert!(!client.send_streams.has_unsent());
     assert!(!client.is_closed());
     let grown = client.retained_payload_bytes() - before;
-    let carried = answers as usize * (size_of::<Frame>() + 30);
+    let carried = answers as usize * (size_of::<OutFrame>() + 30);
     assert!(
         grown >= carried,
         "확인받지 못한 답 {answers}개 가운데 {grown} 바이트만 셌다"
@@ -303,7 +313,7 @@ fn local_stream_and_flow_limits_are_non_destructive_backpressure() {
     assert_eq!(conn.open_uni_stream(), Ok(3));
     assert_eq!(conn.send_stream(1, b"response", true), Ok(()));
     conn.flush();
-    assert_eq!(conn.pending_stream_sends.len(), 1);
+    assert_eq!(conn.send_streams.len(), 1);
     assert!(sent_stream_data(&conn, 1).is_empty());
     assert!(!conn.is_closed());
 
@@ -315,7 +325,7 @@ fn local_stream_and_flow_limits_are_non_destructive_backpressure() {
     frame::encode(&mut credit, &Frame::MaxData(1024));
     conn.process_packet(APP, 1, &credit).unwrap();
     conn.flush();
-    assert!(conn.pending_stream_sends.is_empty());
+    assert!(!conn.send_streams.has_unsent());
     assert_eq!(sent_stream_data(&conn, 1), b"response");
     assert!(!conn.is_closed());
 }
@@ -326,8 +336,8 @@ fn local_stream_and_flow_limits_are_non_destructive_backpressure() {
 fn credit_in_small_steps_finishes_one_answer_before_the_next() {
     let mut conn = keyed_server();
     conn.peer_max_streams_bidi = 2;
-    conn.peer_stream_max.insert(1, 16);
-    conn.peer_stream_max.insert(5, 16);
+    conn.send_streams.raise_limit(1, 16);
+    conn.send_streams.raise_limit(5, 16);
     conn.peer_max_data = 4;
 
     conn.send_stream(1, b"abcdef", true).unwrap();
@@ -345,7 +355,7 @@ fn credit_in_small_steps_finishes_one_answer_before_the_next() {
 
     conn.peer_max_data = 12;
     conn.flush();
-    assert!(conn.pending_stream_sends.is_empty());
+    assert!(!conn.send_streams.has_unsent());
     assert_eq!(conn.send_total, 12);
     assert_eq!(sent_stream_data(&conn, 1), b"abcdef");
     assert_eq!(sent_stream_data(&conn, 5), b"uvwxyz");
@@ -363,18 +373,25 @@ fn waiting_streams_cost_nothing_until_their_limit_rises() {
             .unwrap();
     }
     conn.flush();
-    assert_eq!(conn.pending_stream_sends.len(), 1000);
+    assert_eq!(conn.send_streams.len(), 1000);
     assert_eq!(
-        conn.pending_stream_sends.first_turn(),
+        conn.send_streams.first_turn().map(|next| next.id),
         None,
         "한도를 기다리는 스트림은 차례에 없다"
     );
 
     conn.on_max_stream_data(17, 6).unwrap();
-    assert_eq!(conn.pending_stream_sends.first_turn(), Some(17));
+    assert_eq!(conn.send_streams.first_turn().map(|next| next.id), Some(17));
     conn.flush();
     assert_eq!(sent_stream_data(&conn, 17), b"answer");
-    assert_eq!(conn.pending_stream_sends.len(), 999);
+    let waiting = (0..1000)
+        .filter(|number| {
+            conn.send_streams
+                .get((number << 2) | 1)
+                .is_some_and(SendStream::has_unsent)
+        })
+        .count();
+    assert_eq!(waiting, 999);
 }
 
 #[test]
@@ -393,10 +410,10 @@ fn credit_raised_a_byte_at_a_time_cuts_frames_only_as_packets_go_out() {
     assert!(conn.out_frames_app.is_empty());
     assert!(sent_frames(&conn).is_empty());
     assert_eq!(
-        conn.pending_stream_sends
-            .get(1)
-            .map(PendingStreamSend::next_offset),
-        Some(0)
+        conn.send_streams
+            .first_turn()
+            .map(|next| (next.id, next.offset)),
+        Some((1, 0))
     );
 
     conn.bytes_in_flight = 0;
@@ -407,33 +424,41 @@ fn credit_raised_a_byte_at_a_time_cuts_frames_only_as_packets_go_out() {
 }
 
 #[test]
-/// RFC 9000 makes the final size the bytes framed, which the peer counts against flow control; the
+/// RFC 9000 makes the final size the bytes sent, which the peer counts against flow control; the
 /// bytes still queued are not in it.
 fn stop_sending_resets_at_the_framed_size_and_drops_the_rest() {
     let mut conn = keyed_server();
     conn.peer_max_streams_bidi = 1;
-    conn.peer_stream_max.insert(1, 16);
+    conn.send_streams.raise_limit(1, 16);
     conn.peer_max_data = 3;
 
     conn.send_stream(1, b"abcdef", true).unwrap();
     conn.flush();
     assert_eq!(conn.send_total, 3);
 
+    assert_eq!(sent_stream_data(&conn, 1), b"abc");
+
     conn.on_stop_sending(1, 0x42).unwrap();
     conn.peer_max_data = 16;
     conn.flush();
-    assert!(conn.pending_stream_sends.is_empty());
+    assert!(!conn.send_streams.has_unsent());
     assert_eq!(
-        sent_stream_data(&conn, 1),
-        b"abc",
+        sent_ranges(&conn, 1)
+            .iter()
+            .map(|range| range.len)
+            .sum::<usize>(),
+        3,
         "멈춘 스트림의 남은 데이터는 보내지 않는다"
     );
     assert_eq!(conn.send_total, 3);
-    assert!(sent_frames(&conn).contains(&&Frame::ResetStream {
-        id: 1,
-        error_code: 0x42,
-        final_size: 3
-    }));
+    assert!(sent_frames(&conn).contains(
+        &&Frame::ResetStream {
+            id: 1,
+            error_code: 0x42,
+            final_size: 3
+        }
+        .into()
+    ));
 }
 
 #[test]
@@ -454,10 +479,10 @@ fn empty_sends_are_counted() {
         }
     });
 
-    assert_eq!(conn.pending_stream_sends.len(), sends as usize);
+    assert_eq!(conn.send_streams.len(), sends as usize);
     assert_eq!(
-        conn.peer_stream_max.len(),
-        sends as usize,
+        conn.send_streams.peer_max(1),
+        1 << 20,
         "대조군이 무효입니다. 올린 한도가 남지 않았습니다"
     );
     let grown = conn.retained_payload_bytes() - before;
@@ -528,7 +553,7 @@ fn request_credit_is_never_sent_alone() {
     )
     .unwrap();
     pump(&mut client, &mut server);
-    let sent = |server: &Connection, wanted: fn(&Frame) -> bool| {
+    let sent = |server: &Connection, wanted: fn(&OutFrame) -> bool| {
         sent_frames(server).into_iter().any(wanted)
     };
 
@@ -546,11 +571,17 @@ fn request_credit_is_never_sent_alone() {
         "확인과 흐름 제어 갱신은 한 패킷이어야 한다"
     );
     assert!(
-        sent(&server, |frame| matches!(frame, Frame::MaxData(_))),
+        sent(&server, |frame| matches!(
+            frame,
+            OutFrame::Frame(Frame::MaxData(_))
+        )),
         "흐름 제어 갱신을 보내지 않았다"
     );
     assert!(
-        !sent(&server, |frame| matches!(frame, Frame::MaxStreams { .. })),
+        !sent(&server, |frame| matches!(
+            frame,
+            OutFrame::Frame(Frame::MaxStreams { .. })
+        )),
         "답하기 전에 스트림을 돌려주었다"
     );
     server.send_dns_message(0, b"response").unwrap();
@@ -561,7 +592,7 @@ fn request_credit_is_never_sent_alone() {
     assert!(
         sent(&server, |frame| matches!(
             frame,
-            Frame::MaxStreams { uni: false, .. }
+            OutFrame::Frame(Frame::MaxStreams { uni: false, .. })
         )),
         "응답과 함께 스트림을 돌려주지 않았다"
     );
@@ -806,7 +837,7 @@ fn a_client_keeps_its_first_window_as_it_takes_data() {
         conn.out_limits
             .iter()
             .filter_map(|frame| match frame {
-                Frame::MaxData(max) => Some(*max),
+                OutFrame::Frame(Frame::MaxData(max)) => Some(*max),
                 _ => None,
             })
             .collect()
@@ -1024,11 +1055,11 @@ fn reset_stream_releases_credit_once_and_reports_cancellation() {
             .filter(|frame| {
                 matches!(
                     frame,
-                    Frame::ResetStream {
+                    OutFrame::Frame(Frame::ResetStream {
                         id: 0,
                         error_code: 0x10,
                         ..
-                    }
+                    })
                 )
             })
             .count()
@@ -1076,7 +1107,7 @@ fn stop_sending_drops_stream_frames_waiting_to_be_resent() {
     assert!(space
         .rtx
         .iter()
-        .any(|frame| matches!(frame, Frame::Stream { id: 0, .. })));
+        .any(|frame| matches!(frame, OutFrame::Stream(range) if range.id == 0)));
     server.bytes_in_flight = 0;
 
     let mut payload = Vec::new();
@@ -1092,12 +1123,15 @@ fn stop_sending_drops_stream_frames_waiting_to_be_resent() {
         .unwrap();
     while server.next_datagram().is_some() {}
 
-    assert!(sent_stream_data(&server, 0).is_empty());
-    assert!(sent_frames(&server).contains(&&Frame::ResetStream {
-        id: 0,
-        error_code: 0x20,
-        final_size: 6
-    }));
+    assert!(sent_ranges(&server, 0).is_empty());
+    assert!(sent_frames(&server).contains(
+        &&Frame::ResetStream {
+            id: 0,
+            error_code: 0x20,
+            final_size: 6
+        }
+        .into()
+    ));
     assert!(server.spaces[APP].rtx.is_empty());
 }
 
@@ -1112,23 +1146,19 @@ fn stop_sending_before_response_prevents_late_stream_send() {
     conn.on_stop_sending(0, 0x21).unwrap();
     assert!(conn.out_frames_app.iter().any(|frame| matches!(
         frame,
-        Frame::ResetStream {
+        OutFrame::Frame(Frame::ResetStream {
             id: 0,
             error_code: 0x21,
             final_size: 0
-        }
+        })
     )));
 
     conn.peer_max_data = 1024;
-    conn.peer_stream_max.insert(0, 1024);
     assert_eq!(
         conn.send_stream(0, b"late response", true),
         Err(QuicError::StreamClosed)
     );
-    assert!(!conn
-        .out_frames_app
-        .iter()
-        .any(|frame| matches!(frame, Frame::Stream { id: 0, .. })));
+    assert!(!conn.send_streams.has_unsent());
     assert!(!conn.is_closed());
 }
 
@@ -1154,7 +1184,7 @@ fn stop_sending_skips_streams_that_already_ended() {
         .out_frames_app
         .iter()
         .filter_map(|frame| match frame {
-            Frame::StopSending { id, .. } => Some(*id),
+            OutFrame::Frame(Frame::StopSending { id, .. }) => Some(*id),
             _ => None,
         })
         .collect();
@@ -1175,7 +1205,7 @@ fn stop_sending_skips_our_streams_past_the_peer_limit() {
         .out_frames_app
         .iter()
         .filter_map(|frame| match frame {
-            Frame::StopSending { id, .. } => Some(*id),
+            OutFrame::Frame(Frame::StopSending { id, .. }) => Some(*id),
             _ => None,
         })
         .collect();
@@ -1198,11 +1228,11 @@ fn an_abandoned_request_never_goes_out() {
     let ended = |conn: &Connection| -> Vec<(u64, &str)> {
         (sent_frames(conn).into_iter())
             .filter_map(|frame| match frame {
-                Frame::ResetStream {
+                OutFrame::Frame(Frame::ResetStream {
                     id, final_size: 0, ..
-                } => Some((*id, "reset")),
-                Frame::ResetStream { id, .. } => Some((*id, "reset after data")),
-                Frame::StopSending { id, .. } => Some((*id, "stop")),
+                }) => Some((*id, "reset")),
+                OutFrame::Frame(Frame::ResetStream { id, .. }) => Some((*id, "reset after data")),
+                OutFrame::Frame(Frame::StopSending { id, .. }) => Some((*id, "stop")),
                 _ => None,
             })
             .collect()
@@ -1220,7 +1250,7 @@ fn an_abandoned_request_never_goes_out() {
     assert_eq!(ended(&conn)[4..], [(9, "reset"), (9, "stop")]);
     for id in [1, 5, 9] {
         assert!(
-            sent_stream_data(&conn, id).is_empty(),
+            sent_ranges(&conn, id).is_empty(),
             "포기한 질의 {id}가 나갔습니다"
         );
     }
@@ -1262,14 +1292,14 @@ fn send_side_frames_follow_stream_direction_and_limits() {
     assert_eq!(conn.on_stop_sending(0, 7), Ok(()));
     assert!(conn.out_frames_app.iter().any(|frame| matches!(
         frame,
-        Frame::ResetStream {
+        OutFrame::Frame(Frame::ResetStream {
             id: 0,
             error_code: 7,
             final_size: 0
-        }
+        })
     )));
     assert_eq!(conn.on_max_stream_data(4, 2048), Ok(()));
-    assert_eq!(conn.peer_stream_max.get(&4), Some(&2048));
+    assert_eq!(conn.send_streams.peer_max(4), 2048);
 
     for id in [1, 2, 3] {
         assert_eq!(conn.on_stop_sending(id, 0), Err(QuicError::StreamState));
@@ -1299,37 +1329,51 @@ fn peer_cannot_open_or_grant_credit_to_local_stream_ids() {
     assert_eq!(conn.on_max_stream_data(1, 10), Err(QuicError::StreamState));
     assert_eq!(conn.on_max_stream_data(2, 10), Err(QuicError::StreamState));
     assert!(conn.streams.is_empty());
-    assert!(conn.peer_stream_max.is_empty());
+    assert_eq!(conn.send_streams.len(), 0);
 }
 
 #[test]
+/// Once its FIN is sent a stream needs no more credit, so MAX_STREAM_DATA changes nothing, and once
+/// the peer has the stream it does not bring its state back.
 fn max_stream_data_after_send_fin_does_not_recreate_state() {
     let mut conn = keyed_server();
     conn.peer_max_data = 1024;
     conn.peer_max_streams_bidi = 1;
-    conn.peer_stream_max.insert(1, 1024);
+    conn.send_streams.raise_limit(1, 1024);
     conn.send_stream(1, b"done", true).unwrap();
     conn.flush();
-    assert!(conn.peer_stream_max.is_empty());
-
     conn.on_max_stream_data(1, 2048).unwrap();
-    assert!(conn.peer_stream_max.is_empty());
+    assert_eq!(conn.send_streams.peer_max(1), 1024);
+
+    let largest = conn.spaces[APP].next_pn - 1;
+    conn.on_ack(APP, largest, 0, largest, &[]).unwrap();
+    assert_eq!(conn.send_streams.len(), 0);
+    conn.on_max_stream_data(1, 4096).unwrap();
+    assert_eq!(conn.send_streams.len(), 0);
 }
 
 #[test]
 /// A lost update would leave the peer blocked for good.
 fn flow_control_updates_are_retransmittable() {
-    assert!(is_retransmittable(&Frame::MaxData(10)));
-    assert!(is_retransmittable(&Frame::MaxStreamData { id: 0, max: 10 }));
-    assert!(is_retransmittable(&Frame::MaxStreams {
-        uni: false,
-        max: 10
-    }));
-    assert!(is_retransmittable(&Frame::ResetStream {
-        id: 0,
-        error_code: 0,
-        final_size: 0
-    }));
+    assert!(is_retransmittable(&Frame::MaxData(10).into()));
+    assert!(is_retransmittable(
+        &Frame::MaxStreamData { id: 0, max: 10 }.into()
+    ));
+    assert!(is_retransmittable(
+        &Frame::MaxStreams {
+            uni: false,
+            max: 10
+        }
+        .into()
+    ));
+    assert!(is_retransmittable(
+        &Frame::ResetStream {
+            id: 0,
+            error_code: 0,
+            final_size: 0
+        }
+        .into()
+    ));
 }
 
 #[test]
@@ -1352,7 +1396,7 @@ fn reset_cycles_leave_no_per_stream_state() {
     }
     assert!(server.streams.is_empty(), "끊은 스트림의 상태가 남았습니다");
     assert!(server.local_stream_max.is_empty());
-    assert!(server.send_offsets.is_empty());
+    assert_eq!(server.send_streams.len(), 0);
     assert_eq!(server.recv_buffered, 0);
     for ranges in [&server.closed_recv_ranges, &server.stopped_send_ranges] {
         assert_eq!(
@@ -1396,7 +1440,7 @@ fn peer_streams_are_held_to_the_limit_actually_sent() {
         server
             .out_limits
             .iter()
-            .filter(|frame| matches!(frame, Frame::MaxStreams { .. }))
+            .filter(|frame| matches!(frame, OutFrame::Frame(Frame::MaxStreams { .. })))
             .count()
     };
 

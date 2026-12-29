@@ -330,22 +330,7 @@ pub fn encode(out: &mut Vec<u8>, f: &Frame) {
             offset,
             fin,
             data,
-        } => {
-            let mut t = ftype::STREAM | 0x02;
-            if *offset != 0 {
-                t |= 0x04;
-            }
-            if *fin {
-                t |= 0x01;
-            }
-            varint::write(out, t);
-            varint::write(out, *id);
-            if *offset != 0 {
-                varint::write(out, *offset);
-            }
-            varint::write(out, data.len() as u64);
-            out.extend_from_slice(data);
-        }
+        } => encode_stream(out, *id, *offset, *fin, data),
         Frame::ResetStream {
             id,
             error_code,
@@ -449,6 +434,24 @@ pub fn encode(out: &mut Vec<u8>, f: &Frame) {
         }
         Frame::Other(_) => {}
     }
+}
+
+/// A STREAM frame carrying `data`, which need not be a buffer of its own.
+pub(crate) fn encode_stream(out: &mut Vec<u8>, id: u64, offset: u64, fin: bool, data: &[u8]) {
+    let mut t = ftype::STREAM | 0x02;
+    if offset != 0 {
+        t |= 0x04;
+    }
+    if fin {
+        t |= 0x01;
+    }
+    varint::write(out, t);
+    varint::write(out, id);
+    if offset != 0 {
+        varint::write(out, offset);
+    }
+    varint::write(out, data.len() as u64);
+    out.extend_from_slice(data);
 }
 
 #[cfg(test)]

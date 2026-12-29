@@ -105,6 +105,24 @@ pub fn decode_pn(largest_pn: u64, truncated: u64, pn_nbits: u32) -> u64 {
     }
 }
 
+/// The length of the packet [`protect_long`] makes of a payload of `payload_len` bytes.
+pub fn protected_long_len(
+    ptype_val: u8,
+    dcid_len: usize,
+    scid_len: usize,
+    token_len: usize,
+    pn_len: usize,
+    payload_len: usize,
+) -> usize {
+    let token_field = if ptype_val == ptype::INITIAL {
+        varint::len(token_len as u64) + token_len
+    } else {
+        0
+    };
+    let length = pn_len + padded_len(payload_len, pn_len) + TAG_LEN;
+    1 + 4 + 1 + dcid_len + 1 + scid_len + token_field + varint::len(length as u64) + length
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn protect_long(
     keys: &PacketKeys,
@@ -123,15 +141,15 @@ pub fn protect_long(
     {
         return Vec::new();
     }
-    let token_field = if ptype_val == ptype::INITIAL {
-        varint::len(token.len() as u64) + token.len()
-    } else {
-        0
-    };
     let length = pn_len + padded_len(payload.len(), pn_len) + TAG_LEN;
-    let mut pkt = Vec::with_capacity(
-        1 + 4 + 1 + dcid.len() + 1 + scid.len() + token_field + varint::len(length as u64) + length,
-    );
+    let mut pkt = Vec::with_capacity(protected_long_len(
+        ptype_val,
+        dcid.len(),
+        scid.len(),
+        token.len(),
+        pn_len,
+        payload.len(),
+    ));
     pkt.push(0xc0 | (ptype_val << 4) | ((pn_len - 1) as u8));
     pkt.extend_from_slice(&VERSION_1.to_be_bytes());
     pkt.push(dcid.len() as u8);

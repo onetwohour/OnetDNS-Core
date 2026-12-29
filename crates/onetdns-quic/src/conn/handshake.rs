@@ -178,7 +178,7 @@ impl Connection {
                         self.peer_max_data = tp.initial_max_data;
                         self.peer_max_streams_bidi = tp.initial_max_streams_bidi;
                         self.peer_max_streams_uni = tp.initial_max_streams_uni;
-                        self.pending_stream_sends.limits_changed(
+                        self.send_streams.limits_changed(
                             tp.initial_max_streams_bidi,
                             tp.initial_max_streams_uni,
                         );

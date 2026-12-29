@@ -5,13 +5,13 @@ mod handshake;
 mod keys;
 mod limits;
 mod memory;
-mod pending;
 mod queue;
 mod ranges;
 mod reassembly;
 mod recovery;
 mod recv;
 mod send;
+mod sending;
 mod streams;
 #[cfg(test)]
 pub(crate) mod testing;
@@ -32,11 +32,11 @@ use crate::protect::{PacketKeys, Suite};
 use cid::PeerCid;
 use keys::KeyUpdate;
 use limits::normalize_local_transport_params;
-use pending::PendingSends;
 use queue::{FrameQueue, SentPackets};
 use ranges::StreamRanges;
 use reassembly::Reasm;
 use recovery::INITIAL_WINDOW;
+use sending::SendStreams;
 use streams::StreamRecv;
 
 const INITIAL: usize = 0;
@@ -196,8 +196,7 @@ pub struct Connection {
     recv_payload: usize,
     /// Stream data waits for its stream to end and is taken whole.
     whole_streams: bool,
-    send_offsets: CountedMap<u64, u64>,
-    pending_stream_sends: PendingSends,
+    send_streams: SendStreams,
     sealed_send_ranges: StreamRanges,
     opened_send_ranges: StreamRanges,
     closed_send_ranges: StreamRanges,
@@ -206,7 +205,6 @@ pub struct Connection {
     stopped_send_ranges: StreamRanges,
     send_total: u64,
     peer_max_data: u64,
-    peer_stream_max: CountedMap<u64, u64>,
     peer_max_streams_bidi: u64,
     peer_max_streams_uni: u64,
 
@@ -355,15 +353,13 @@ impl Connection {
             readable: Vec::new(),
             recv_payload: 0,
             whole_streams: true,
-            send_offsets: CountedMap::default(),
-            pending_stream_sends: PendingSends::default(),
+            send_streams: SendStreams::default(),
             sealed_send_ranges: Default::default(),
             opened_send_ranges: Default::default(),
             closed_send_ranges: Default::default(),
             stopped_send_ranges: Default::default(),
             send_total: 0,
             peer_max_data: 0,
-            peer_stream_max: CountedMap::default(),
             peer_max_streams_bidi: 0,
             peer_max_streams_uni: 0,
             early_peer_tp: None,
@@ -473,15 +469,13 @@ impl Connection {
             readable: Vec::new(),
             recv_payload: 0,
             whole_streams: true,
-            send_offsets: CountedMap::default(),
-            pending_stream_sends: PendingSends::default(),
+            send_streams: SendStreams::default(),
             sealed_send_ranges: Default::default(),
             opened_send_ranges: Default::default(),
             closed_send_ranges: Default::default(),
             stopped_send_ranges: Default::default(),
             send_total: 0,
             peer_max_data: remembered_tp.as_ref().map_or(0, |tp| tp.initial_max_data),
-            peer_stream_max: CountedMap::default(),
             peer_max_streams_bidi: remembered_tp
                 .as_ref()
                 .map_or(0, |tp| tp.initial_max_streams_bidi),

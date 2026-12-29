@@ -3,7 +3,6 @@
 use std::collections::BTreeMap;
 
 use super::memory::btree_retained_bytes;
-use crate::frame::Frame;
 
 /// Contiguous numbers merge into one range; an entry per ID would let a peer that opens many
 /// streams drag memory along. The peer picks which IDs it leaves out, so a lookup or an insert
@@ -18,11 +17,6 @@ impl StreamRanges {
             .range(..=number)
             .next_back()
             .is_some_and(|(_, &high)| number <= high)
-    }
-
-    /// Whether `frame` is a STREAM frame of a stream in the set.
-    pub(super) fn has_stream_of(&self, frame: &Frame) -> bool {
-        matches!(frame, Frame::Stream { id, .. } if self.contains(*id))
     }
 
     pub(super) fn insert(&mut self, id: u64) {

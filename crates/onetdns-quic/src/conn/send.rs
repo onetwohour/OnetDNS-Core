@@ -4,12 +4,13 @@ use super::limits::{
     CRYPTO_CHUNK, MAX_ACK_RANGES, MAX_DATAGRAM, MAX_LONG_HEADER_OVERHEAD, MAX_PACKET_PAYLOAD,
     MIN_INITIAL_DATAGRAM,
 };
-use super::queue::FrameQueue;
-use super::ranges::StreamRanges;
+use super::queue::{keep_to_resend, FrameQueue, OutFrame};
 use super::recovery::{is_ack_eliciting, is_retransmittable};
+use super::sending::SendStreams;
 use super::{Connection, Role, SpaceState, APP, HANDSHAKE, INITIAL};
 use crate::frame::{self, Frame};
 use crate::packet::{self, ptype};
+use crate::varint;
 
 impl Connection {
     fn build_ack(&mut self, space: usize) -> Option<Frame> {
@@ -48,16 +49,17 @@ impl Connection {
     }
 
     /// `probe` counts the probe packets left that may exceed the congestion window; one is used
-    /// when this packet does.
+    /// when this packet does. `payload` is where the frames are written, reused across packets.
     fn build_long_packet(
         &mut self,
         space: usize,
         pad_to: usize,
         probe: &mut u8,
+        payload: &mut Vec<u8>,
     ) -> Option<Vec<u8>> {
         self.spaces[space].send_keys.as_ref()?;
-        let mut payload = Vec::new();
-        let mut rtx_frames: Vec<Frame> = Vec::new();
+        payload.clear();
+        let mut rtx_frames: Vec<OutFrame> = Vec::new();
         let mut ack_eliciting = false;
         let budget = if space == INITIAL {
             initial_payload_budget(&self.retry_token)
@@ -67,7 +69,7 @@ impl Connection {
 
         if self.spaces[space].ack_pending {
             if let Some(ack) = self.build_ack(space) {
-                frame::encode(&mut payload, &ack);
+                frame::encode(payload, &ack);
             }
             self.spaces[space].ack_pending = false;
         }
@@ -75,16 +77,16 @@ impl Connection {
         if window_open || *probe > 0 {
             append_queued_frames(
                 &mut self.spaces[space].rtx,
-                &mut payload,
+                payload,
                 &mut rtx_frames,
                 &mut ack_eliciting,
                 budget,
-                &self.stopped_send_ranges,
+                &self.send_streams,
             );
 
             append_crypto_chunk(
                 &mut self.spaces[space],
-                &mut payload,
+                payload,
                 &mut rtx_frames,
                 &mut ack_eliciting,
                 budget,
@@ -93,22 +95,8 @@ impl Connection {
         if payload.is_empty() {
             return None;
         }
-        let ptype_val = if space == INITIAL {
-            ptype::INITIAL
-        } else {
-            ptype::HANDSHAKE
-        };
         let pn = self.spaces[space].next_pn;
-        let token: &[u8] = if space == INITIAL {
-            &self.retry_token
-        } else {
-            &[]
-        };
-        let keys = self.spaces[space].send_keys.as_ref()?;
-        let (dcid, scid) = (&self.remote_cid, &self.local_cid);
-        let pkt = seal_padded(&mut payload, pad_to, |payload| {
-            packet::protect_long(keys, ptype_val, dcid, scid, token, pn, 4, payload)
-        });
+        let pkt = self.seal_long(space, pn, payload, pad_to)?;
         self.spaces[space].next_pn += 1;
         if ack_eliciting && !window_open {
             *probe = probe.saturating_sub(1);
@@ -117,16 +105,53 @@ impl Connection {
         Some(pkt)
     }
 
-    /// `probe` works as in build_long_packet.
-    fn build_short_packet(&mut self, probe: &mut u8) -> Option<Vec<u8>> {
+    /// Seals `payload` as packet `pn` of an Initial or Handshake space, first padding it with
+    /// PADDING frames so the packet is `pad_to` long. The length field takes its shortest form, so
+    /// when padding makes it a byte longer the payload is padded that much less. None without keys.
+    pub(super) fn seal_long(
+        &self,
+        space: usize,
+        pn: u64,
+        payload: &mut Vec<u8>,
+        pad_to: usize,
+    ) -> Option<Vec<u8>> {
+        let keys = self.spaces[space].send_keys.as_ref()?;
+        let (ptype_val, token): (u8, &[u8]) = if space == INITIAL {
+            (ptype::INITIAL, &self.retry_token)
+        } else {
+            (ptype::HANDSHAKE, &[])
+        };
+        let (dcid, scid) = (&self.remote_cid, &self.local_cid);
+        let len = |payload_len| {
+            packet::protected_long_len(
+                ptype_val,
+                dcid.len(),
+                scid.len(),
+                token.len(),
+                4,
+                payload_len,
+            )
+        };
+        let unpadded = len(payload.len());
+        if unpadded < pad_to {
+            let padded = payload.len() + (pad_to - unpadded);
+            payload.resize(padded - (len(padded) - pad_to), 0);
+        }
+        Some(packet::protect_long(
+            keys, ptype_val, dcid, scid, token, pn, 4, payload,
+        ))
+    }
+
+    /// `probe` and `payload` work as in build_long_packet.
+    fn build_short_packet(&mut self, probe: &mut u8, payload: &mut Vec<u8>) -> Option<Vec<u8>> {
         self.spaces[APP].send_keys.as_ref()?;
-        let mut payload = Vec::new();
-        let mut rtx_frames: Vec<Frame> = Vec::new();
+        payload.clear();
+        let mut rtx_frames: Vec<OutFrame> = Vec::new();
         let mut ack_eliciting = false;
 
         if self.spaces[APP].ack_pending {
             if let Some(ack) = self.build_ack(APP) {
-                frame::encode(&mut payload, &ack);
+                frame::encode(payload, &ack);
             }
             self.spaces[APP].ack_pending = false;
         }
@@ -135,16 +160,16 @@ impl Connection {
         if window_open || *probe > 0 {
             append_queued_frames(
                 &mut self.spaces[APP].rtx,
-                &mut payload,
+                payload,
                 &mut rtx_frames,
                 &mut ack_eliciting,
                 MAX_PACKET_PAYLOAD,
-                &self.stopped_send_ranges,
+                &self.send_streams,
             );
 
             append_crypto_chunk(
                 &mut self.spaces[APP],
-                &mut payload,
+                payload,
                 &mut rtx_frames,
                 &mut ack_eliciting,
                 MAX_PACKET_PAYLOAD,
@@ -153,15 +178,15 @@ impl Connection {
             for queue in [&mut self.out_limits, &mut self.out_frames_app] {
                 append_queued_frames(
                     queue,
-                    &mut payload,
+                    payload,
                     &mut rtx_frames,
                     &mut ack_eliciting,
                     MAX_PACKET_PAYLOAD,
-                    &self.stopped_send_ranges,
+                    &self.send_streams,
                 );
             }
             self.append_stream_frames(
-                &mut payload,
+                payload,
                 &mut rtx_frames,
                 &mut ack_eliciting,
                 MAX_PACKET_PAYLOAD,
@@ -170,7 +195,7 @@ impl Connection {
         if payload.is_empty() {
             return None;
         }
-        let Some((pn, pkt)) = self.protect_one_rtt(&payload) else {
+        let Some((pn, pkt)) = self.protect_one_rtt(payload) else {
             // RFC 9001 has a connection stop once its key may seal no more packets.
             self.enter_draining();
             return None;
@@ -179,7 +204,7 @@ impl Connection {
             *probe = probe.saturating_sub(1);
         }
         for frame in &rtx_frames {
-            if let Frame::MaxStreams { uni, max } = *frame {
+            if let OutFrame::Frame(Frame::MaxStreams { uni, max }) = *frame {
                 let sent = if uni {
                     &mut self.sent_max_streams_uni
                 } else {
@@ -192,26 +217,27 @@ impl Connection {
         Some(pkt)
     }
 
-    fn build_zero_rtt_packet(&mut self) -> Option<Vec<u8>> {
+    /// `payload` works as in build_long_packet.
+    fn build_zero_rtt_packet(&mut self, payload: &mut Vec<u8>) -> Option<Vec<u8>> {
         if !self.can_send_early()
             || !self.can_send_new()
-            || (self.out_frames_early.is_empty() && self.pending_stream_sends.is_empty())
+            || (self.out_frames_early.is_empty() && !self.send_streams.has_turn())
         {
             return None;
         }
-        let mut payload = Vec::new();
-        let mut rtx_frames: Vec<Frame> = Vec::new();
+        payload.clear();
+        let mut rtx_frames: Vec<OutFrame> = Vec::new();
         let mut ack_eliciting = false;
         append_queued_frames(
             &mut self.out_frames_early,
-            &mut payload,
+            payload,
             &mut rtx_frames,
             &mut ack_eliciting,
             MAX_PACKET_PAYLOAD,
-            &self.stopped_send_ranges,
+            &self.send_streams,
         );
         self.append_stream_frames(
-            &mut payload,
+            payload,
             &mut rtx_frames,
             &mut ack_eliciting,
             MAX_PACKET_PAYLOAD,
@@ -230,7 +256,7 @@ impl Connection {
             &[],
             pn,
             4,
-            &payload,
+            payload,
         );
         self.early_sent = true;
         self.track_sent(APP, pn, ack_eliciting, pkt.len() as u64, rtx_frames);
@@ -250,9 +276,7 @@ impl Connection {
         self.out_limits.clear();
         self.out_frames_early.clear();
         self.early_backup.clear();
-        self.pending_stream_sends.clear();
-        self.send_offsets.clear();
-        self.peer_stream_max.clear();
+        self.send_streams.clear();
         for space in &mut self.spaces {
             space.rtx.clear();
             space.sent.clear();
@@ -274,7 +298,7 @@ impl Connection {
             || !self.out_limits.is_empty()
             || !self.out_frames_app.is_empty()
             || !self.out_frames_early.is_empty()
-            || self.send_total < self.peer_max_data && self.pending_stream_sends.has_turn()
+            || self.send_total < self.peer_max_data && self.send_streams.has_turn()
     }
 
     /// `probe` is how many packets may exceed the congestion window; only PTO probes pass a nonzero
@@ -287,6 +311,7 @@ impl Connection {
         self.refill_burst_credit();
         // Short header, Initial, packet bytes.
         let mut packets: Vec<(bool, bool, Vec<u8>)> = Vec::new();
+        let mut payload = Vec::new();
 
         // A hello with a post-quantum key share does not fit one packet, so Initial packets are
         // built until the data runs out. Packet numbers continue after a Retry, so the
@@ -298,17 +323,17 @@ impl Connection {
             } else {
                 0
             };
-            let Some(p) = self.build_long_packet(INITIAL, pad, &mut probe) else {
+            let Some(p) = self.build_long_packet(INITIAL, pad, &mut probe, &mut payload) else {
                 break;
             };
             packets.push((false, true, p));
         }
 
-        while let Some(p) = self.build_zero_rtt_packet() {
+        while let Some(p) = self.build_zero_rtt_packet(&mut payload) {
             packets.push((false, false, p));
         }
         let mut sent_handshake = false;
-        while let Some(p) = self.build_long_packet(HANDSHAKE, 0, &mut probe) {
+        while let Some(p) = self.build_long_packet(HANDSHAKE, 0, &mut probe, &mut payload) {
             sent_handshake = true;
             packets.push((false, false, p));
         }
@@ -317,7 +342,7 @@ impl Connection {
         if sent_handshake && self.role == Role::Client && !self.spaces[INITIAL].discarded {
             self.discard_space(INITIAL);
         }
-        while let Some(p) = self.build_short_packet(&mut probe) {
+        while let Some(p) = self.build_short_packet(&mut probe, &mut payload) {
             packets.push((true, false, p));
         }
         // Building stops the connection when its key may seal no more packets.
@@ -395,64 +420,46 @@ impl Connection {
 /// Frame bytes for an Initial carrying this token; without the reduction, an Initial after a Retry
 /// would exceed MAX_DATAGRAM.
 fn initial_payload_budget(token: &[u8]) -> usize {
-    let token_field = crate::varint::len(token.len() as u64) + token.len();
+    let token_field = varint::len(token.len() as u64) + token.len();
     MAX_DATAGRAM
         .saturating_sub(MAX_LONG_HEADER_OVERHEAD + token_field)
         .min(MAX_PACKET_PAYLOAD)
 }
 
-/// Protects a long header packet and, when it is below `pad_to`, pads the payload to fit. The
-/// length field is written in its shortest form, so if padding makes it a byte longer the packet
-/// would exceed `pad_to`; then it pads that much less.
-///
-/// `seal` takes a payload and returns the protected packet.
-pub(super) fn seal_padded(
-    payload: &mut Vec<u8>,
-    pad_to: usize,
-    seal: impl Fn(&[u8]) -> Vec<u8>,
-) -> Vec<u8> {
-    let packet = seal(payload);
-    if packet.len() >= pad_to {
-        return packet;
-    }
-    payload.resize(payload.len() + (pad_to - packet.len()), 0);
-    let packet = seal(payload);
-    if packet.len() <= pad_to {
-        return packet;
-    }
-    payload.truncate(payload.len() - (packet.len() - pad_to));
-    seal(payload)
-}
-
-/// Takes frames from the front while they fit. STREAM frames of a stream the peer stopped are
-/// dropped here rather than searched out when STOP_SENDING arrives.
+/// Takes frames from the front while they fit. A range of stream data whose stream was stopped
+/// since has no data left and is dropped here, rather than searched out when STOP_SENDING arrives.
 fn append_queued_frames(
     queue: &mut FrameQueue,
     payload: &mut Vec<u8>,
-    retransmittable: &mut Vec<Frame>,
+    retransmittable: &mut Vec<OutFrame>,
     ack_eliciting: &mut bool,
     max_payload: usize,
-    stopped: &StreamRanges,
+    streams: &SendStreams,
 ) {
     while payload.len() < max_payload {
-        let Some(frame_value) = queue.pop_front() else {
+        let Some(item) = queue.pop_front() else {
             break;
         };
-        if stopped.has_stream_of(&frame_value) {
-            continue;
-        }
         let start = payload.len();
-        frame::encode(payload, &frame_value);
+        match &item {
+            OutFrame::Frame(frame_value) => frame::encode(payload, frame_value),
+            OutFrame::Stream(range) => {
+                let Some(data) = streams.resend(range) else {
+                    continue;
+                };
+                frame::encode_stream(payload, range.id, range.offset, range.fin, data);
+            }
+        }
         if payload.len() > max_payload {
             payload.truncate(start);
-            queue.push_front(frame_value);
+            queue.push_front(item);
             break;
         }
-        if is_ack_eliciting(&frame_value) {
+        if is_ack_eliciting(&item) {
             *ack_eliciting = true;
         }
-        if is_retransmittable(&frame_value) {
-            retransmittable.push(frame_value);
+        if is_retransmittable(&item) {
+            keep_to_resend(retransmittable, item);
         }
     }
 }
@@ -460,32 +467,27 @@ fn append_queued_frames(
 fn append_crypto_chunk(
     space: &mut SpaceState,
     payload: &mut Vec<u8>,
-    retransmittable: &mut Vec<Frame>,
+    retransmittable: &mut Vec<OutFrame>,
     ack_eliciting: &mut bool,
     max_payload: usize,
 ) {
-    if space.out_crypto.is_empty() || payload.len() >= max_payload {
-        return;
-    }
-    let available = max_payload.saturating_sub(payload.len());
-    let mut n = space.out_crypto.len().min(CRYPTO_CHUNK).min(available);
-    while n > 0 {
-        let frame_value = Frame::Crypto {
-            offset: space.send_crypto_offset,
-            data: space.out_crypto[..n].to_vec(),
-        };
-        let mut encoded = Vec::new();
-        frame::encode(&mut encoded, &frame_value);
-        if payload.len().saturating_add(encoded.len()) <= max_payload {
-            space.out_crypto.drain(..n);
-            space.send_crypto_offset = space.send_crypto_offset.saturating_add(n as u64);
-            payload.extend_from_slice(&encoded);
-            *ack_eliciting = true;
-            retransmittable.push(frame_value);
-            return;
-        }
+    let offset = space.send_crypto_offset;
+    let room = max_payload.saturating_sub(payload.len() + 1 + varint::len(offset));
+    let mut n = space.out_crypto.len().min(CRYPTO_CHUNK).min(room);
+    while n > 0 && n + varint::len(n as u64) > room {
         n -= 1;
     }
+    if n == 0 {
+        return;
+    }
+    let frame_value = Frame::Crypto {
+        offset,
+        data: space.out_crypto.drain(..n).collect(),
+    };
+    space.send_crypto_offset = offset.saturating_add(n as u64);
+    frame::encode(payload, &frame_value);
+    *ack_eliciting = true;
+    keep_to_resend(retransmittable, frame_value.into());
 }
 
 #[cfg(test)]

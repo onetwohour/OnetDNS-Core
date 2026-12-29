@@ -2,11 +2,9 @@ use std::collections::BTreeMap;
 
 use super::*;
 
-fn stream(id: u64, len: usize) -> Frame {
-    Frame::Stream {
-        id,
-        offset: 0,
-        fin: false,
+fn crypto(offset: u64, len: usize) -> Frame {
+    Frame::Crypto {
+        offset,
         data: vec![0; len],
     }
 }
@@ -16,33 +14,51 @@ fn packet(pn: u64, frames: Vec<Frame>) -> SentPacket {
         pn,
         time_ms: pn,
         size: 100 + pn,
-        frames,
+        frames: frames.into_iter().map(OutFrame::from).collect(),
     }
 }
 
 #[test]
 fn frame_queue_counts_what_its_frames_own() {
     let mut queue = FrameQueue::default();
-    queue.push(stream(1, 100));
+    queue.push(crypto(1, 100));
     queue.push(Frame::MaxData(5));
-    queue.push_front(stream(5, 30));
-    let mut other: FrameQueue = [stream(9, 7), Frame::Ping].into_iter().collect();
+    queue.push_front(crypto(5, 30).into());
+    let range = StreamRange {
+        id: 13,
+        offset: 0,
+        len: 50,
+        fin: true,
+    };
+    let mut other: FrameQueue = [crypto(9, 7), Frame::Ping].into_iter().collect();
+    other.push(range);
     queue.append(&mut other);
     assert!(other.is_empty());
     assert_eq!(other.heap, 0);
-    assert_eq!((queue.len(), queue.heap), (5, 137));
+    assert_eq!(
+        (queue.len(), queue.heap),
+        (6, 137),
+        "스트림 범위는 데이터를 쥐지 않는다"
+    );
 
     assert!(matches!(
         queue.pop_front(),
-        Some(Frame::Stream { id: 5, .. })
+        Some(OutFrame::Frame(Frame::Crypto { offset: 5, .. }))
     ));
-    assert_eq!((queue.len(), queue.heap), (4, 107));
+    assert_eq!((queue.len(), queue.heap), (5, 107));
     queue.clear();
     assert_eq!(queue.heap, 0);
     assert!(
-        queue.retained_bytes() >= 5 * size_of::<Frame>(),
+        queue.retained_bytes() >= 6 * size_of::<OutFrame>(),
         "비운 큐의 용량은 남는다"
     );
+}
+
+#[test]
+fn a_packet_with_one_frame_to_resend_keeps_room_for_that_frame_alone() {
+    let mut frames = Vec::new();
+    keep_to_resend(&mut frames, Frame::Ping.into());
+    assert_eq!(frames.capacity(), 1);
 }
 
 #[test]
@@ -72,6 +88,7 @@ fn a_newer_limit_replaces_the_queued_one_of_its_kind() {
             Frame::MaxStreamData { id: 4, max: 2 },
             Frame::PathResponse([2; 8]),
         ]
+        .map(OutFrame::from)
     );
 }
 
@@ -94,7 +111,7 @@ fn acknowledged_and_lost_packets_leave_in_any_order() {
         let expected: Vec<u64> = match random(4) {
             0 | 1 => {
                 let len = usize::try_from(random(50)).unwrap();
-                sent.push(packet(next, vec![stream(next, len)]));
+                sent.push(packet(next, vec![crypto(next, len)]));
                 model.insert(next, 100 + next);
                 next += 1 + random(3);
                 Vec::new()
@@ -143,12 +160,12 @@ fn acknowledged_and_lost_packets_leave_in_any_order() {
 fn a_probe_moves_the_oldest_frames_and_keeps_the_packets() {
     let mut sent = SentPackets::default();
     for pn in 0..4 {
-        sent.push(packet(pn, vec![stream(pn, 10)]));
+        sent.push(packet(pn, vec![crypto(pn, 10)]));
     }
     let in_flight = sent.in_flight();
     let mut rtx = FrameQueue::default();
     let mut taken = 0;
-    let keep = |_: &Frame| true;
+    let keep = |_: &OutFrame| true;
     sent.requeue_oldest(
         &mut rtx,
         |_| {
@@ -160,7 +177,7 @@ fn a_probe_moves_the_oldest_frames_and_keeps_the_packets() {
     let ids = |rtx: &FrameQueue| -> Vec<u64> {
         rtx.iter()
             .filter_map(|frame| match frame {
-                Frame::Stream { id, .. } => Some(*id),
+                OutFrame::Frame(Frame::Crypto { offset, .. }) => Some(*offset),
                 _ => None,
             })
             .collect()
@@ -168,7 +185,7 @@ fn a_probe_moves_the_oldest_frames_and_keeps_the_packets() {
     assert_eq!(ids(&rtx), [0, 1]);
     assert_eq!(sent.len(), 4);
     assert_eq!(sent.in_flight(), in_flight);
-    assert_eq!(sent.heap, 2 * (size_of::<Frame>() + 10));
+    assert_eq!(sent.heap, 2 * (size_of::<OutFrame>() + 10));
 
     sent.requeue_oldest(&mut rtx, |_| true, keep);
     assert_eq!(ids(&rtx), [0, 1, 2, 3], "옮긴 패킷은 건너뛴다");
@@ -176,9 +193,10 @@ fn a_probe_moves_the_oldest_frames_and_keeps_the_packets() {
     assert_eq!(rtx.heap, 4 * 10);
 
     let mut sent = SentPackets::default();
-    sent.push(packet(0, vec![stream(0, 10), Frame::Ping]));
+    sent.push(packet(0, vec![crypto(0, 10), Frame::Ping]));
     let mut rtx = FrameQueue::default();
-    sent.requeue_oldest(&mut rtx, |_| true, |frame| *frame == Frame::Ping);
-    assert_eq!(rtx.iter().collect::<Vec<_>>(), [&Frame::Ping]);
+    let ping = OutFrame::Frame(Frame::Ping);
+    sent.requeue_oldest(&mut rtx, |_| true, |frame| *frame == ping);
+    assert_eq!(rtx.iter().collect::<Vec<_>>(), [&ping]);
     assert_eq!(sent.heap, 0);
 }

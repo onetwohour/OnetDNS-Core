@@ -380,18 +380,21 @@ fn a_connection_opens_only_when_the_budget_covers_what_it_opens_with() {
 
 #[test]
 /// A connection is first allowed as many streams as its lease has room for once it holds what it
-/// opens with, each with a query and an answer as large as a DNS message can be and room for one
-/// answer more kept, and at least one. It may send a query that large on each of them, and never
-/// less than one DoQ stream can carry.
+/// opens with, each with a query and an answer as large as a DNS message can be and the packets
+/// that carry the answer, and at least one. It may send a query that large on each of them, and
+/// never less than one DoQ stream can carry.
 fn a_connection_is_first_allowed_what_its_lease_has_room_for() {
-    let stream = ConnEntry::<Connection>::STREAM + 2 * MAX_DNS_WIRE_LEN;
-    let kept = MAX_DNS_WIRE_LEN;
+    let stream = ConnEntry::<Connection>::STREAM
+        + 2 * MAX_DNS_WIRE_LEN
+        + Connection::sent_packets_bytes(MAX_DNS_WIRE_LEN);
     let one = onetdns_quic::doq::MAX_STREAM_BYTES as u64;
-    let three = 3 * MAX_DNS_WIRE_LEN as u64;
-    // DoQ carries everything on bidirectional streams, so the peer may open no other.
+    let queries = |streams: u64| streams * MAX_DNS_WIRE_LEN as u64;
+    // DoQ carries everything on bidirectional streams, so the peer may open no other. A byte less
+    // than three streams' worth allows two, so no part of a stream may go uncounted.
     for (room, first) in [
-        (kept + stream - 1, (1, one, 0)),
-        (kept + 3 * stream, (3, three, 0)),
+        (stream - 1, (1, one, 0)),
+        (3 * stream - 1, (2, queries(2), 0)),
+        (3 * stream, (3, queries(3), 0)),
     ] {
         let client_socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
         let wait = RecvWait::new(Duration::from_millis(50));

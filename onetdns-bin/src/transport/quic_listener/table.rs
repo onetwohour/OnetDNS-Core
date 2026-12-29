@@ -9,7 +9,7 @@ use onetdns_core::memory::{map_entry_bytes, queue_entry_bytes};
 use onetdns_core::shrink_if_sparse;
 use onetdns_core::workers::{waiting_bytes, Flow};
 use onetdns_proto::wire::MAX_DNS_WIRE_LEN;
-use onetdns_quic::ClosePeriod;
+use onetdns_quic::{ClosePeriod, Connection};
 
 use super::{
     connection_survives, random_cid, send_datagram, Abandon, ConnKey, QuicService, ServerConn,
@@ -98,11 +98,12 @@ impl<C: ServerConn> ConnEntry<C> {
     }
 
     /// The streams the peer may have open at once in `room`, each holding [`Self::STREAM`], a query
-    /// and an answer as large as `largest` allows. Room for one answer more is kept: the answer
-    /// being framed holds the frames cut from it besides its data until its last frame is cut.
+    /// and an answer as large as `largest` allows, and the packets that carry the answer.
     pub(super) fn streams_room(room: usize, largest: Largest) -> u64 {
-        let stream = Self::STREAM + largest.query_bytes() + largest.answer_bytes();
-        (room.saturating_sub(largest.answer_bytes()) / stream) as u64
+        let answer = largest.answer_bytes();
+        let stream =
+            Self::STREAM + largest.query_bytes() + answer + Connection::sent_packets_bytes(answer);
+        (room / stream) as u64
     }
 
     /// The stream data the peer may have sent that the connection has not taken: a query as large

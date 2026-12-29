@@ -6,10 +6,9 @@ use super::error::{QuicError, APPLICATION_ERROR};
 use super::limits::{
     MAX_DATAGRAM, MAX_LONG_HEADER_OVERHEAD, MAX_SHORT_HEADER_OVERHEAD, MIN_INITIAL_DATAGRAM,
 };
-use super::send::seal_padded;
 use super::{Connection, Role, APP, HANDSHAKE, INITIAL};
 use crate::frame::{self, Frame};
-use crate::packet::{self, ptype, MAX_RETRY_TOKEN};
+use crate::packet::{self, MAX_RETRY_TOKEN};
 
 /// Frame type, error code, offending frame type, and reason length.
 const MAX_CLOSE_FRAME_OVERHEAD: usize = 1 + 8 + 8 + 2;
@@ -288,22 +287,7 @@ impl Connection {
         }
         let pn = self.spaces[space].next_pn;
         self.spaces[space].next_pn += 1;
-        let keys = self.spaces[space].send_keys.as_ref()?;
-        let ptype_val = if space == INITIAL {
-            ptype::INITIAL
-        } else {
-            ptype::HANDSHAKE
-        };
-        let token: &[u8] = if space == INITIAL {
-            &self.retry_token
-        } else {
-            &[]
-        };
-        let dcid = &self.remote_cid;
-        let scid = &self.local_cid;
-        Some(seal_padded(&mut payload, pad_to, |payload| {
-            packet::protect_long(keys, ptype_val, dcid, scid, token, pn, 4, payload)
-        }))
+        self.seal_long(space, pn, &mut payload, pad_to)
     }
 
     pub fn peer_close(&self) -> Option<&PeerClose> {

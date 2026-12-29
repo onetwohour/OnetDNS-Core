@@ -1,4 +1,5 @@
 use super::*;
+use crate::conn::queue::OutFrame;
 use crate::conn::testing::{
     client_cfg, deliver_query, encode_frames, established_doq_pair, forge_packet, issued_cid,
     issued_token, new_cid, peer_sequences, preferred_address, pump, server_cfg,
@@ -117,7 +118,7 @@ fn unacknowledged_path_challenges_queue_one_response() {
     );
     assert_eq!(
         server.out_limits.iter().next(),
-        Some(&Frame::PathResponse(newest)),
+        Some(&Frame::PathResponse(newest).into()),
         "가장 최근 도전에 답해야 합니다"
     );
 }
@@ -157,7 +158,7 @@ fn peer_connection_ids_are_retired_as_the_peer_asks() {
         .iter()
         .flat_map(|packet| &packet.frames)
         .filter_map(|frame_value| match frame_value {
-            Frame::RetireConnectionId(sequence) => Some(*sequence),
+            OutFrame::Frame(Frame::RetireConnectionId(sequence)) => Some(*sequence),
             _ => None,
         })
         .collect();

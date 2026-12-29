@@ -8,29 +8,70 @@ use std::mem::size_of;
 
 use crate::frame::Frame;
 
+/// The stream data a STREAM frame carries, by where it lies in its stream. The data stays with the
+/// stream until the peer acknowledges it, and a lost range is read from there again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct StreamRange {
+    pub(super) id: u64,
+    pub(super) offset: u64,
+    pub(super) len: usize,
+    pub(super) fin: bool,
+}
+
+/// A frame waiting to go out, or kept with its packet until the peer acknowledges it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum OutFrame {
+    Frame(Frame),
+    Stream(StreamRange),
+}
+
+impl From<Frame> for OutFrame {
+    fn from(frame: Frame) -> Self {
+        OutFrame::Frame(frame)
+    }
+}
+
+impl From<StreamRange> for OutFrame {
+    fn from(range: StreamRange) -> Self {
+        OutFrame::Stream(range)
+    }
+}
+
 /// Heap the frame owns, by capacity.
-fn frame_heap(frame: &Frame) -> usize {
+fn frame_heap(frame: &OutFrame) -> usize {
     match frame {
-        Frame::Ack { ranges, .. } => ranges.capacity() * size_of::<(u64, u64)>(),
-        Frame::Crypto { data, .. } | Frame::Stream { data, .. } => data.capacity(),
-        Frame::ConnectionClose { reason, .. } => reason.capacity(),
-        Frame::NewConnectionId { cid, .. } => cid.capacity(),
+        OutFrame::Frame(Frame::Ack { ranges, .. }) => ranges.capacity() * size_of::<(u64, u64)>(),
+        OutFrame::Frame(Frame::Crypto { data, .. }) => data.capacity(),
+        OutFrame::Frame(Frame::ConnectionClose { reason, .. }) => reason.capacity(),
+        OutFrame::Frame(Frame::NewConnectionId { cid, .. }) => cid.capacity(),
         _ => 0,
     }
 }
 
+/// Adds `frame` to those a packet keeps to send again if it is lost. The list starts with room for
+/// exactly one: a packet that carries part of one answer keeps only that.
+pub(super) fn keep_to_resend(frames: &mut Vec<OutFrame>, frame: OutFrame) {
+    if frames.capacity() == 0 {
+        frames.reserve_exact(1);
+    }
+    frames.push(frame);
+}
+
 /// Heap a packet's frame list owns: its slots and what each frame owns.
-fn frames_heap(frames: &[Frame], capacity: usize) -> usize {
+fn frames_heap(frames: &[OutFrame], capacity: usize) -> usize {
     frames
         .iter()
-        .fold(capacity * size_of::<Frame>(), |total, frame| {
+        .fold(capacity * size_of::<OutFrame>(), |total, frame| {
             total + frame_heap(frame)
         })
 }
 
 /// Whether `new` makes `queued` stale: a newer limit of the same kind, or a newer PATH_RESPONSE on
 /// this connection's single path.
-fn supersedes(new: &Frame, queued: &Frame) -> bool {
+fn supersedes(new: &Frame, queued: &OutFrame) -> bool {
+    let OutFrame::Frame(queued) = queued else {
+        return false;
+    };
     match (new, queued) {
         (Frame::MaxData(_), Frame::MaxData(_))
         | (Frame::PathResponse(_), Frame::PathResponse(_)) => true,
@@ -43,24 +84,25 @@ fn supersedes(new: &Frame, queued: &Frame) -> bool {
 /// Frames in the order they go out.
 #[derive(Default, Clone)]
 pub(super) struct FrameQueue {
-    frames: VecDeque<Frame>,
+    frames: VecDeque<OutFrame>,
     /// Heap the queued frames own.
     heap: usize,
 }
 
 impl FrameQueue {
-    pub(super) fn push(&mut self, frame: Frame) {
+    pub(super) fn push(&mut self, frame: impl Into<OutFrame>) {
+        let frame = frame.into();
         self.heap += frame_heap(&frame);
         self.frames.push_back(frame);
     }
 
     /// Puts back a frame taken from the front.
-    pub(super) fn push_front(&mut self, frame: Frame) {
+    pub(super) fn push_front(&mut self, frame: OutFrame) {
         self.heap += frame_heap(&frame);
         self.frames.push_front(frame);
     }
 
-    pub(super) fn pop_front(&mut self) -> Option<Frame> {
+    pub(super) fn pop_front(&mut self) -> Option<OutFrame> {
         let frame = self.frames.pop_front()?;
         self.heap -= frame_heap(&frame);
         Some(frame)
@@ -81,6 +123,7 @@ impl FrameQueue {
             .find(|queued| supersedes(&frame, queued))
         {
             Some(queued) => {
+                let frame = OutFrame::Frame(frame);
                 self.heap = self.heap - frame_heap(queued) + frame_heap(&frame);
                 *queued = frame;
             }
@@ -103,25 +146,25 @@ impl FrameQueue {
     }
 
     #[cfg(test)]
-    pub(super) fn iter(&self) -> std::collections::vec_deque::Iter<'_, Frame> {
+    pub(super) fn iter(&self) -> std::collections::vec_deque::Iter<'_, OutFrame> {
         self.frames.iter()
     }
 
     pub(super) fn retained_bytes(&self) -> usize {
-        self.frames.capacity() * size_of::<Frame>() + self.heap
+        self.frames.capacity() * size_of::<OutFrame>() + self.heap
     }
 }
 
-impl Extend<Frame> for FrameQueue {
-    fn extend<I: IntoIterator<Item = Frame>>(&mut self, frames: I) {
+impl<T: Into<OutFrame>> Extend<T> for FrameQueue {
+    fn extend<I: IntoIterator<Item = T>>(&mut self, frames: I) {
         for frame in frames {
             self.push(frame);
         }
     }
 }
 
-impl FromIterator<Frame> for FrameQueue {
-    fn from_iter<I: IntoIterator<Item = Frame>>(frames: I) -> Self {
+impl<T: Into<OutFrame>> FromIterator<T> for FrameQueue {
+    fn from_iter<I: IntoIterator<Item = T>>(frames: I) -> Self {
         let mut queue = FrameQueue::default();
         queue.extend(frames);
         queue
@@ -135,7 +178,7 @@ pub(super) struct SentPacket {
     /// Counted as bytes in flight.
     pub(super) size: u64,
     /// Resent if the packet is lost.
-    pub(super) frames: Vec<Frame>,
+    pub(super) frames: Vec<OutFrame>,
 }
 
 enum Slot {
@@ -175,6 +218,10 @@ pub(super) struct SentPackets {
 }
 
 impl SentPackets {
+    /// What a packet carrying one range of stream data keeps at the least: its slot in a full list
+    /// and a frame list with room for that range alone.
+    pub(super) const ONE_RANGE_BYTES: usize = size_of::<Slot>() + size_of::<OutFrame>();
+
     /// Packet numbers only grow, so the list stays sorted.
     pub(super) fn push(&mut self, packet: SentPacket) {
         debug_assert!(self.slots.back().is_none_or(|slot| slot.pn() < packet.pn));
@@ -258,7 +305,7 @@ impl SentPackets {
         &mut self,
         out: &mut FrameQueue,
         mut more: impl FnMut(u64) -> bool,
-        keep: impl Fn(&Frame) -> bool,
+        keep: impl Fn(&OutFrame) -> bool,
     ) {
         for slot in &mut self.slots {
             let Slot::Live(packet) = slot else {
