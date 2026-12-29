@@ -409,7 +409,7 @@ impl Exchange {
         while let Some((positions, timeout)) = self.walk.take(batch, batch) {
             let deadline = now.checked_add(timeout).unwrap_or(now);
             for position in positions {
-                let upstream = self.walk.upstream(position);
+                let upstream = self.walk.upstream(&self.ask.forwarder, position);
                 match Attempt::start(&self.ask, upstream, deadline, links, now) {
                     Ok(attempt) => self.attempts.push(attempt),
                     // A failure is never final, so it only moves the walk on.

@@ -178,6 +178,10 @@ impl DoqConn {
         self.sock.socket()
     }
 
+    pub(crate) fn rtt(&self) -> Duration {
+        Duration::from_millis(self.client.conn().srtt_ms())
+    }
+
     fn now_ms(&self) -> u64 {
         self.created.elapsed().as_millis() as u64
     }

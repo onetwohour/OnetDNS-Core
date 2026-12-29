@@ -12,13 +12,12 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use onetdns_core::Uptime;
 use onetdns_http2::{H2Connection, H2Error, H2Response};
 use onetdns_tls::{RecordReader, TlsConnection, TlsSession, TrustStore, MAX_FRAGMENT};
 
 use super::{LinkServer, Protocol, Reply};
 use crate::connect::{Connected, TlsKey};
-use crate::deadline::{bounded_first_try, deadline_after, tcp_idle_reuse_max};
+use crate::deadline::{deadline_after, kept_try_until};
 use crate::dot::{self, tls_io};
 use crate::forwarder::Forwarder;
 use crate::quicdrive::READS_PER_PUMP;
@@ -70,9 +69,6 @@ struct Up {
     plain: Vec<u8>,
     /// When bytes last arrived.
     heard: Instant,
-    /// When an answer last arrived. Servers drop idle connections in real time, so this counts
-    /// time spent suspended.
-    answered: Uptime,
 }
 
 /// How a thread makes the connection, as the blocking path makes one.
@@ -138,14 +134,9 @@ impl TlsConn {
         matches!(self.state, State::Connecting { .. })
     }
 
-    /// False once the connection has been idle longer than a kept one stays usable, or its HTTP/2
-    /// server is going away.
+    /// False once its HTTP/2 server is going away.
     pub(super) fn takes_queries(&self) -> bool {
-        let fresh = match &self.state {
-            State::Connecting { .. } => true,
-            State::Up(up) => up.answered.elapsed() < tcp_idle_reuse_max(),
-        };
-        fresh && !matches!(&self.app, App::Doh(h2) if h2.is_going_away())
+        !matches!(&self.app, App::Doh(h2) if h2.is_going_away())
     }
 
     /// Whether a query of `len` bytes can go out now. HTTP/2 caps the requests in flight and the
@@ -168,19 +159,18 @@ impl TlsConn {
     /// Readies the check of a connection kept from before: returns when the query sent next gives
     /// the connection up unless the server has sent something since, as on the blocking path. A DoH
     /// server is sent a PING ahead of the query, which it acknowledges before it works on the
-    /// query, so it has a few round trips; a DoT server can only answer, so it has as long as a
-    /// first try on a kept connection has.
+    /// query; a DoT server can only answer.
     pub(super) fn probe(&mut self, deadline: Instant) -> Instant {
-        match (&mut self.app, &self.state) {
-            (App::Doh(h2), State::Up(up)) => {
-                // The acknowledgement of a PING still unanswered comes after the query too.
-                if !h2.awaits_ping() {
-                    h2.ping();
-                }
-                doh::probe_deadline(up.rtt, deadline)
+        let State::Up(up) = &self.state else {
+            return deadline;
+        };
+        if let App::Doh(h2) = &mut self.app {
+            // The acknowledgement of a PING still unanswered comes after the query too.
+            if !h2.awaits_ping() {
+                h2.ping();
             }
-            _ => bounded_first_try(deadline),
         }
+        kept_try_until(up.rtt, deadline)
     }
 
     /// The thread's end of the line while it connects, then the socket: polled for room to write
@@ -302,7 +292,6 @@ impl TlsConn {
             records: RecordReader::new(),
             plain: Vec::new(),
             heard: now,
-            answered: Uptime::now(),
         }));
         Ok(())
     }
@@ -358,12 +347,12 @@ impl App {
     }
 
     /// Hands each answer that is whole in `plain` to `arrived` under the stream it came on, and
-    /// drops what it took. Whether any came.
+    /// drops what it took.
     fn take(
         &mut self,
         plain: &mut Vec<u8>,
         arrived: &mut impl FnMut(u64, Reply),
-    ) -> Result<bool, ForwardError> {
+    ) -> Result<(), ForwardError> {
         match self {
             App::Dot { .. } => {
                 let mut taken = 0;
@@ -388,17 +377,13 @@ impl App {
                     taken = end;
                 }
                 plain.drain(..taken);
-                found.map(|()| taken > 0)
+                found
             }
-            App::Doh(h2) => {
-                let mut any = false;
-                let received = h2.receive_bytes(plain, |stream, response| {
-                    any = true;
+            App::Doh(h2) => h2
+                .receive_bytes(plain, |stream, response| {
                     arrived(u64::from(stream), reply(response));
-                });
-                received.map_err(|_| ForwardError::BadResponse)?;
-                Ok(any)
-            }
+                })
+                .map_err(|_| ForwardError::BadResponse),
         }
     }
 }
@@ -476,9 +461,7 @@ impl Up {
                 Ok(None) => {}
                 Err(error) => return Err(tls_io(error)),
             }
-            if app.take(&mut self.plain, arrived)? {
-                self.answered = Uptime::now();
-            }
+            app.take(&mut self.plain, arrived)?;
         }
     }
 }

@@ -483,7 +483,9 @@ impl EncryptedConn {
 
 fn connect_dot(endpoint: SocketAddr, deadline: Instant) -> Result<Box<DotConn>, ForwardError> {
     let cfg = unauthenticated_config(endpoint, Encryption::Dot);
+    let started = Instant::now();
     let mut tcp = crate::connect::connect_upstream(endpoint, deadline).map_err(crate::io_err)?;
+    let rtt = started.elapsed();
     let tls = client_handshake(&mut tcp, &cfg).map_err(|error| {
         if Instant::now() >= deadline {
             ForwardError::Timeout
@@ -491,7 +493,7 @@ fn connect_dot(endpoint: SocketAddr, deadline: Instant) -> Result<Box<DotConn>, 
             ForwardError::Io(format!("DoT handshake failed: {error}"))
         }
     })?;
-    Ok(Box::new(DotConn::new(tcp, tls)))
+    Ok(Box::new(DotConn::new(tcp, tls, rtt)))
 }
 
 /// Starts the handshake without waiting for it.
@@ -589,7 +591,7 @@ fn ask_dot(
         Encryption::Dot,
     );
     if let Some(EncryptedConn::Dot(mut conn)) = take_idle(&key) {
-        let first_try = crate::deadline::bounded_first_try(deadline);
+        let first_try = conn.kept_try_until(deadline);
         match dot::roundtrip(&mut conn, wire, wire_id, request, first_try) {
             Ok(response) => {
                 put_idle(key, EncryptedConn::Dot(conn));
@@ -616,8 +618,9 @@ fn put_idle(key: PoolKey, mut conn: EncryptedConn) {
 
 /// One query over DoQ that never blocks: `advance` does what the socket allows, and the caller
 /// waits on `socket` until `wake_by`, so one thread can drive several. Asks over a kept connection
-/// first; a kept connection may have died, so its first try is cut short and a failure retries on
-/// a new one.
+/// first; a kept connection may have died, or its server may answer no second query on it while
+/// its QUIC stack still acknowledges, so it is given up unless answered within the silence limit,
+/// and a failure retries on a new one.
 ///
 /// The outcome is recorded when the exchange ends, in `close` or in a failed `start`. One dropped
 /// before it ends records nothing: whether the server would have answered is unknown.
@@ -648,7 +651,8 @@ impl DoqExchange {
         );
         let (conn, kept, until) = match take_idle(&key) {
             Some(EncryptedConn::Doq(conn)) => {
-                (conn, true, crate::deadline::bounded_first_try(deadline))
+                let until = crate::deadline::kept_try_until(conn.rtt(), deadline);
+                (conn, true, until)
             }
             _ => {
                 let conn = connect_doq(key.0, endpoint, deadline).inspect_err(|error| {
@@ -1257,7 +1261,7 @@ mod tests {
             .expect("답하지 않는 연결을 버리고 새 연결로 물어야 합니다");
         assert!(
             started.elapsed() < Duration::from_secs(2),
-            "이어 둔 연결의 첫 시도 기한에 깨어나지 않고 질의 기한까지 기다렸습니다"
+            "이어 둔 연결의 침묵 한도에 깨어나지 않고 질의 기한까지 기다렸습니다"
         );
         assert_eq!(peers.load(Ordering::SeqCst), 2);
     }

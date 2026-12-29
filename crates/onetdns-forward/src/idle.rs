@@ -9,11 +9,10 @@ use std::time::Duration;
 use onetdns_core::{BoundedMap, Hashed, HashedMap, Sharded, Uptime};
 
 use crate::authority::server_table_bytes;
-use crate::deadline::tcp_idle_reuse_max;
 
 struct Idle<C> {
     conn: C,
-    /// Servers drop idle connections in real time, so this counts time spent suspended.
+    /// When the connection was put back, to tell which one went unused longest.
     last_used: Uptime,
 }
 
@@ -29,7 +28,7 @@ pub(crate) struct SharedIdle<K, C> {
 
 impl<K: std::hash::Hash + Eq + Clone, C> SharedIdle<K, C> {
     fn new(open: fn(&C) -> bool) -> Self {
-        let no_reuse = server_table_bytes() / BoundedMap::<K, Uptime>::ENTRY_BYTES;
+        let no_reuse = server_table_bytes() / BoundedMap::<K, ()>::ENTRY_BYTES;
         Self {
             shards: Sharded::with_hasher(IDLE_TOTAL, |cap, hasher| {
                 IdlePool::new(cap, cap * no_reuse / IDLE_TOTAL, hasher)
@@ -38,13 +37,13 @@ impl<K: std::hash::Hash + Eq + Clone, C> SharedIdle<K, C> {
         }
     }
 
-    /// Skips connections idle too long or closed by the server. One closed after this check makes
-    /// its first exchange fail at once, and the caller retries on a new connection.
+    /// Skips connections the server closed. One closed after this check makes its first exchange
+    /// fail at once, and the caller retries on a new connection.
     pub(crate) fn take(&self, key: &K) -> Option<C> {
         let key = self.shards.hashed(key.clone());
         loop {
             let idle = self.shards.lock_for(&key).pop(&key)?;
-            if usable(&idle, self.open) {
+            if (self.open)(&idle.conn) {
                 return Some(idle.conn);
             }
         }
@@ -73,33 +72,27 @@ impl<K: std::hash::Hash + Eq + Clone, C> SharedIdle<K, C> {
     }
 }
 
-fn usable<C>(idle: &Idle<C>, open: fn(&C) -> bool) -> bool {
-    idle.last_used.elapsed() < tcp_idle_reuse_max() && open(&idle.conn)
-}
-
 /// One shard of a [`SharedIdle`], found by the key hash that picked the shard. Hands back the
 /// connections it lets go, for the caller to close after unlocking.
 struct IdlePool<K, C> {
     idle: HashedMap<K, Vec<Idle<C>>>,
     total: usize,
     cap: usize,
-    /// Servers whose connections are not kept, and until when. Built with the shards' hasher.
-    no_reuse: BoundedMap<K, Uptime>,
+    /// Servers whose connections are not kept: some acknowledge a second query on a connection and
+    /// never answer it, which would make each query wait out the silence limit. Built with the
+    /// shards' hasher.
+    no_reuse: BoundedMap<K, ()>,
 }
 
 /// As many as concurrent queries to one server need.
 pub(crate) const IDLE_PER_SERVER: usize = 2;
 
-/// Some servers acknowledge a second query on a connection and never answer it. Each query
-/// would then wait out the first-try deadline before asking on a new connection.
-const NO_REUSE_FOR: Duration = Duration::from_secs(24 * 60 * 60);
-
 /// Recursion goes through hundreds of servers; without a cap idle connections would use up file
 /// descriptors.
 const IDLE_TOTAL: usize = 256;
 
-/// How often kept connections that servers closed or that sat past the reuse limit are closed.
-/// Without it they would hold descriptors until their server is asked again.
+/// How often kept connections that servers closed are closed. Without it they would hold
+/// descriptors until their server is asked again.
 const IDLE_SWEEP_EVERY: Duration = Duration::from_secs(10);
 
 impl<K: std::hash::Hash + Eq + Clone, C> IdlePool<K, C> {
@@ -116,20 +109,17 @@ impl<K: std::hash::Hash + Eq + Clone, C> IdlePool<K, C> {
     fn stop_reusing(&mut self, key: &Hashed<K>) -> Vec<Idle<C>> {
         let dropped = self.idle.remove(key).unwrap_or_default();
         self.total -= dropped.len();
-        self.no_reuse
-            .put(key.key().clone(), Uptime::now() + NO_REUSE_FOR);
+        self.no_reuse.put(key.key().clone(), ());
         dropped
     }
 
-    /// Returns the connections no longer usable.
+    /// Returns the connections the server closed.
     fn sweep(&mut self, open: fn(&C) -> bool) -> Vec<Idle<C>> {
-        let now = Uptime::now();
-        self.no_reuse.retain(|_, until| now < *until);
         let mut closing = Vec::new();
         self.idle.retain(|_, conns| {
             let mut index = 0;
             while index < conns.len() {
-                if usable(&conns[index], open) {
+                if open(&conns[index].conn) {
                     index += 1;
                 } else {
                     closing.push(conns.remove(index));
@@ -163,7 +153,7 @@ impl<K: std::hash::Hash + Eq + Clone, C> IdlePool<K, C> {
             || self
                 .no_reuse
                 .get_hashed(key.hash_value(), key.key())
-                .is_some_and(|until| Uptime::now() < *until)
+                .is_some()
         {
             return Some(conn);
         }
@@ -266,15 +256,11 @@ mod tests {
         assert_eq!(pool.put(key(1), 11), Some(11));
         assert!(pool.pop(&key(1)).is_none());
         assert_eq!(pool.pop(&key(2)).map(|idle| idle.conn), Some(20));
-
-        let until = pool.no_reuse.peek_mut(&1).unwrap();
-        *until = *until - NO_REUSE_FOR;
         pool.sweep(|_| true);
-        assert_eq!(pool.put(key(1), 12), None);
         assert_eq!(
-            pool.pop(&key(1)).map(|idle| idle.conn),
+            pool.put(key(1), 12),
             Some(12),
-            "기한이 지나면 다시 보관합니다"
+            "답하지 않던 서버의 연결을 시간이 지났다고 다시 보관했습니다"
         );
 
         for server in 0..no_reuse + 10 {
@@ -286,7 +272,7 @@ mod tests {
     #[test]
     fn servers_not_reused_take_their_part_of_the_share() {
         let shared: SharedIdle<usize, usize> = SharedIdle::new(|_| true);
-        let entry = BoundedMap::<usize, Uptime>::ENTRY_BYTES;
+        let entry = BoundedMap::<usize, ()>::ENTRY_BYTES;
         let shards = shared.shards.each().count();
         let held = entry
             * shared

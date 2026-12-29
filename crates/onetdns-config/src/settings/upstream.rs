@@ -8,9 +8,6 @@ use super::formats::{valid_dns_name, valid_doh_path};
 use super::load::ConfigError;
 use crate::keys::Config;
 
-/// Every upstream adds work per query.
-const MAX_UPSTREAMS_PER_RESOLVER: usize = 256;
-
 /// DNS-over-HTTP/3 servers used when no upstream is configured. Some networks intercept plain
 /// UDP 53 and answer from their own resolver; encrypted transport on 443 cannot be intercepted
 /// and the certificate proves the peer. Addresses are IP literals with a certificate name, so no
@@ -136,7 +133,6 @@ impl Config {
         Ok(())
     }
 
-    #[expect(clippy::too_many_lines)]
     pub(super) fn check_upstream(&self, soft: &mut Vec<String>) -> Result<(), ConfigError> {
         if matches!(self.backend, BackendKind::Forward | BackendKind::Split)
             && self.upstreams.is_empty()
@@ -154,38 +150,6 @@ impl Config {
             );
         }
 
-        let reject_upstream_count = |label: &str, count: usize| -> Result<(), ConfigError> {
-            if count > MAX_UPSTREAMS_PER_RESOLVER {
-                return Err(ConfigError::Invalid(format!(
-                    "{label} can have at most {MAX_UPSTREAMS_PER_RESOLVER} upstream DNS servers; {count} are set"
-                )));
-            }
-            Ok(())
-        };
-        reject_upstream_count(
-            "default forwarding path",
-            self.upstreams
-                .len()
-                .saturating_add(self.upstream_urls.len()),
-        )?;
-        reject_upstream_count(
-            "fallback forwarding path used when the default path fails",
-            self.fallback_upstreams.len(),
-        )?;
-        reject_upstream_count(
-            "address lookup path for encrypted DNS servers",
-            self.bootstrap.len(),
-        )?;
-        reject_upstream_count("root DNS server list", self.root_hints.len())?;
-        for zone in &self.stub_zones {
-            reject_upstream_count(&format!("stub zone '{}'", zone.suffix), zone.servers.len())?;
-        }
-        for client in &self.clients {
-            reject_upstream_count(
-                &format!("dedicated forwarding path of client '{}'", client.name),
-                client.upstreams.len(),
-            )?;
-        }
         if let Some(z) = self.stub_zones.iter().find(|z| z.servers.is_empty()) {
             return Err(ConfigError::Invalid(format!(
                 "Add at least one DNS server to the `servers` list of stub zone '{}'",

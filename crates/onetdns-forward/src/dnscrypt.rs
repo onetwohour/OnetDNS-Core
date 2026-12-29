@@ -24,9 +24,11 @@ use crate::{io_err, validate_response, ForwardError};
 /// the current one ends.
 const CERT_REFRESH_SECS: u32 = 3_600;
 
-/// A failed refresh is tried again this much later rather than on every query, while the held
-/// certificate stays valid.
-const CERT_RETRY_SECS: u32 = 60;
+/// When to fetch again a certificate that ends at `ts_end`: in an hour, or halfway to its end if
+/// that is sooner. A failed refresh goes by the same rule, so retries come faster as the end nears.
+fn next_refresh(now: u32, ts_end: u32) -> u32 {
+    now.saturating_add(CERT_REFRESH_SECS.min(ts_end.saturating_sub(now) / 2))
+}
 
 /// Where the UDP query size starts. The server's answer may be no larger than the query, so this
 /// leaves room for most answers; the draft allows starting here.
@@ -128,10 +130,8 @@ impl State {
         let fetched = self.fetch(server, deadline);
         self.refreshing.store(false, Ordering::Release);
         fetched.or_else(|_| {
-            held.refresh_at.store(
-                unix_now().saturating_add(CERT_RETRY_SECS),
-                Ordering::Relaxed,
-            );
+            held.refresh_at
+                .store(next_refresh(unix_now(), held.ts_end), Ordering::Relaxed);
             Ok(held)
         })
     }
@@ -177,14 +177,10 @@ impl State {
         let active = fetch_certificate(server, deadline)
             .and_then(|cert| {
                 let session = Session::new(&cert).ok_or(ForwardError::BadResponse)?;
-                let fetched_at = unix_now();
-                let refresh_at = fetched_at.saturating_add(
-                    CERT_REFRESH_SECS.min(cert.ts_end.saturating_sub(fetched_at) / 2),
-                );
                 Ok(Arc::new(Active {
                     session,
                     ts_end: cert.ts_end,
-                    refresh_at: AtomicU32::new(refresh_at),
+                    refresh_at: AtomicU32::new(next_refresh(unix_now(), cert.ts_end)),
                 }))
             })
             .inspect_err(|error| {
@@ -263,8 +259,9 @@ pub(crate) fn exchange(
         .ok_or(ForwardError::BadResponse)
 }
 
-/// TXT records of the provider name, each holding one certificate. UDP gets part of the budget so
-/// TCP, which the spec falls back to on any UDP failure, keeps the rest.
+/// TXT records of the provider name, each holding one certificate. UDP waits as long as a path with
+/// no measured round trip is given, so TCP, which the spec falls back to on any UDP failure, keeps
+/// the rest of the budget.
 fn fetch_certificate(server: &Server<'_>, deadline: Instant) -> Result<Certificate, ForwardError> {
     let name = Name::from_str(server.provider_name).map_err(|_| ForwardError::BadResponse)?;
     let id = crate::next_id();
@@ -290,7 +287,7 @@ fn fetch_certificate(server: &Server<'_>, deadline: Instant) -> Result<Certifica
     let over_udp = udp_roundtrip(
         dest,
         &wire,
-        crate::deadline::bounded_first_try(deadline),
+        crate::deadline::deadline_after(crate::deadline::INITIAL_RTO).min(deadline),
         |bytes| Message::parse_udp_reply(bytes).and_then(valid),
     );
     let response = match over_udp {
@@ -659,5 +656,17 @@ pub(crate) mod tests {
             after_failure,
             "실패한 갱신을 질의마다 다시 시도했습니다"
         );
+    }
+
+    #[test]
+    fn a_failed_refresh_is_tried_again_halfway_to_the_end() {
+        let now = 1_000_000;
+        assert_eq!(
+            next_refresh(now, now + 10 * CERT_REFRESH_SECS),
+            now + CERT_REFRESH_SECS
+        );
+        assert_eq!(next_refresh(now, now + 600), now + 300);
+        assert_eq!(next_refresh(now, now), now);
+        assert_eq!(next_refresh(now, now - 1), now);
     }
 }

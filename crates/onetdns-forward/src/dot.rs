@@ -5,11 +5,11 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use onetdns_core::Uptime;
 use onetdns_proto::Message;
 use onetdns_tls::{ClientConfig, TlsConnection, TlsSession, TrustStore};
 
 use crate::connect::{connect_tls, Connected, TlsFailure, TlsKey, UpstreamTcp};
+use crate::deadline::kept_try_until;
 use crate::trust::{tls_cache_scope, RevocationCheck};
 use crate::upstream::Endpoint;
 use crate::{validate_response, ForwardError};
@@ -21,8 +21,8 @@ pub(crate) struct DotConn {
     /// Lives with the connection, so it is not reallocated per query.
     buf: Vec<u8>,
 
-    /// Servers drop idle connections in real time, so this counts time spent suspended.
-    last_used: Uptime,
+    /// How long TCP took to connect: about one round trip.
+    rtt: Duration,
 }
 
 impl DotConn {
@@ -30,13 +30,18 @@ impl DotConn {
         crate::idle::peer_open(self.tcp.get_ref())
     }
 
-    pub(crate) fn new(tcp: UpstreamTcp, tls: TlsConnection) -> Self {
+    pub(crate) fn new(tcp: UpstreamTcp, tls: TlsConnection, rtt: Duration) -> Self {
         Self {
             tcp,
             tls,
             buf: Vec::new(),
-            last_used: Uptime::now(),
+            rtt,
         }
+    }
+
+    /// The end of a try sent now, the connection being kept from before.
+    pub(crate) fn kept_try_until(&self, deadline: Instant) -> Instant {
+        kept_try_until(self.rtt, deadline)
     }
 }
 
@@ -59,10 +64,10 @@ pub(crate) fn keep_session(key: &TlsKey, tls: &mut TlsConnection) {
     }
 }
 
-/// Tries a kept connection first with a short deadline, so a dead one does not use up the budget
-/// before moving to a new connection. A failed connection leaves the pool. The query is asked
-/// once more on a new one if the failed one was kept from before, as [`Lost::asks_again`] has it;
-/// a DoT server cannot leave a query unprocessed.
+/// Tries a kept connection first, giving it up once the server stays silent past the silence limit,
+/// so a dead one does not use up the budget before moving to a new connection. A failed connection
+/// leaves the pool. The query is asked once more on a new one if the failed one was kept from
+/// before, as [`Lost::asks_again`] has it; a DoT server cannot leave a query unprocessed.
 ///
 /// [`Lost::asks_again`]: crate::Lost::asks_again
 pub(crate) fn exchange(
@@ -83,38 +88,24 @@ pub(crate) fn exchange(
             tls_cache_scope(trust),
         );
 
-        let idle = { pool.borrow().get(&key).map(|c| c.last_used.elapsed()) };
-        if idle.is_some_and(|idle| idle >= crate::deadline::tcp_idle_reuse_max()) {
-            pool.borrow_mut().remove(&key);
-            onetdns_core::debug!(event = "forward.conn_idle_closed",
-                transport = "dot",
-                addr = %endpoint,
-                idle_ms = idle.unwrap_or_default().as_millis() as u64,
-                "Closed an idle pooled connection"
-            );
-        }
-
         loop {
             let reused = { pool.borrow().contains_key(&key) };
             if !reused {
                 let revocation = RevocationCheck::current();
-                let (tcp, tls, _) =
+                let (tcp, tls, rtt) =
                     connect(&key, trust, &revocation, kept_session(&key), deadline)?;
                 pool.borrow_mut()
-                    .insert(key.clone(), DotConn::new(tcp, tls));
+                    .insert(key.clone(), DotConn::new(tcp, tls, rtt));
             }
-            let rt_deadline = if reused {
-                crate::deadline::bounded_first_try(deadline)
-            } else {
-                deadline
-            };
             let res = {
                 let mut p = pool.borrow_mut();
                 let conn = p.get_mut(&key).expect("Just inserted");
-                let r = roundtrip(conn, wire, wire_id, request, rt_deadline);
-                if r.is_ok() {
-                    conn.last_used = Uptime::now();
-                }
+                let until = if reused {
+                    conn.kept_try_until(deadline)
+                } else {
+                    deadline
+                };
+                let r = roundtrip(conn, wire, wire_id, request, until);
                 keep_session(&key, &mut conn.tls);
                 r
             };
@@ -335,42 +326,28 @@ mod tests {
     }
 
     #[test]
-    fn dot_drops_idle_pooled_connection() {
-        crate::deadline::set_reuse_caps_for_test(
-            Duration::from_millis(1500),
-            Duration::from_millis(30),
-        );
-        let (addr, trust, accepts, signatures) = dot_server_ex(Ipv4Addr::new(7, 7, 7, 7));
+    fn dot_resumes_the_session_after_the_server_ended_the_kept_connection() {
+        let upstream = dot_upstream(Ipv4Addr::new(7, 7, 7, 7), Script::Ends);
         let fwd = Forwarder::with_upstreams(
-            vec![Upstream::dot(addr, "dns.test")],
+            vec![Upstream::dot(upstream.addr, "dns.test")],
             Duration::from_secs(5),
         )
-        .with_trust(trust);
+        .with_trust(upstream.trust);
 
         fwd.resolve(&q(0x1, "a.test")).unwrap();
-        std::thread::sleep(Duration::from_millis(45));
         let r = fwd.resolve(&q(0x2, "b.test")).unwrap();
         assert_eq!(r.answers.len(), 1);
+        assert_eq!(upstream.accepts.load(Ordering::Relaxed), 2);
         assert_eq!(
-            accepts.load(Ordering::Relaxed),
-            2,
-            "유휴 초과 → 재사용 대신 새 TCP 연결"
-        );
-        assert_eq!(
-            signatures.load(Ordering::Relaxed),
+            upstream.signatures.load(Ordering::Relaxed),
             1,
             "두 번째 연결은 TLS 1.3 PSK-DHE 재개라 인증서 서명이 없어야 함"
         );
-        crate::deadline::clear_reuse_caps_for_test();
     }
 
     #[test]
     /// A kept connection may have died while idle, so the query it lost goes to a new one.
     fn dot_query_lost_on_a_kept_connection_is_asked_again() {
-        crate::deadline::set_reuse_caps_for_test(
-            Duration::from_millis(200),
-            Duration::from_secs(60),
-        );
         let upstream = dot_upstream(Ipv4Addr::new(7, 7, 7, 8), Script::FirstOnly);
         let fwd = Forwarder::with_upstreams(
             vec![Upstream::dot(upstream.addr, "dns.test")],
@@ -379,9 +356,7 @@ mod tests {
         .with_trust(upstream.trust);
 
         fwd.resolve(&q(0x1, "a.test")).unwrap();
-        let second = fwd.resolve(&q(0x2, "b.test"));
-        crate::deadline::clear_reuse_caps_for_test();
-        assert_eq!(second.unwrap().header.id, 0x2);
+        assert_eq!(fwd.resolve(&q(0x2, "b.test")).unwrap().header.id, 0x2);
         assert_eq!(upstream.accepts.load(Ordering::Relaxed), 2);
     }
 
@@ -590,32 +565,30 @@ mod tests {
 
     #[test]
     fn dot_through_socks5_reconnects_with_session_resumption() {
-        crate::deadline::set_reuse_caps_for_test(
-            Duration::from_millis(1500),
-            Duration::from_millis(30),
-        );
-        let (addr, trust, accepts, signatures) = dot_server_ex(Ipv4Addr::new(9, 9, 9, 4));
-        let proxy = test_proxy::spawn(Mode::Open, &named(addr));
+        let upstream = dot_upstream(Ipv4Addr::new(9, 9, 9, 4), Script::Ends);
+        let proxy = test_proxy::spawn(Mode::Open, &named(upstream.addr));
         let fwd = Forwarder::with_upstreams(
-            vec![via(Socks5Proxy::new(proxy.addr), addr.port(), "dns.test")],
+            vec![via(
+                Socks5Proxy::new(proxy.addr),
+                upstream.addr.port(),
+                "dns.test",
+            )],
             Duration::from_secs(5),
         )
-        .with_trust(trust);
+        .with_trust(upstream.trust);
 
         fwd.resolve(&q(1, "a.test")).unwrap();
-        std::thread::sleep(Duration::from_millis(45));
         assert_eq!(fwd.resolve(&q(2, "b.test")).unwrap().answers.len(), 1);
-        crate::deadline::clear_reuse_caps_for_test();
         assert_eq!(
             proxy.requests().len(),
             2,
-            "the idle tunnel should be replaced"
+            "서버가 끝낸 터널을 새 터널로 바꾸지 않았습니다"
         );
-        assert_eq!(accepts.load(Ordering::Relaxed), 2);
+        assert_eq!(upstream.accepts.load(Ordering::Relaxed), 2);
         assert_eq!(
-            signatures.load(Ordering::Relaxed),
+            upstream.signatures.load(Ordering::Relaxed),
             1,
-            "the new tunnel should resume the TLS session"
+            "새 터널에서 TLS 세션을 재개하지 않았습니다"
         );
     }
 }

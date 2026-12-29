@@ -222,7 +222,7 @@ impl Forwarder {
     ) -> Result<(Message, usize), ForwardError> {
         let trust = self.trust_store();
         while let Some((positions, timeout)) = walk.take(1, 1) {
-            let upstream = walk.upstream(positions.start);
+            let upstream = walk.upstream(self, positions.start);
             if let Some(answer) = self.ask(&mut walk, upstream, request, query, timeout, trust) {
                 return Ok((answer, upstream));
             }
@@ -275,7 +275,7 @@ impl Forwarder {
             let mut submitted = 0usize;
             let mut unsent = Vec::new();
             for position in positions {
-                let index = walk.upstream(position);
+                let index = walk.upstream(self, position);
                 let job_upstream = self.upstreams[index].clone();
                 let job_wire = shared_wire.clone();
                 let job_request = shared_request.clone();

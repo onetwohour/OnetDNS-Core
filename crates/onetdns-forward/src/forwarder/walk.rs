@@ -15,23 +15,18 @@ use crate::stats::UpstreamStat;
 use crate::upstream::Upstream;
 use crate::ForwardError;
 
-/// Upstreams ranked without allocating; past this many, the ranking goes on the heap. An index
-/// below it fits in a byte.
-const RANKED_ON_STACK: usize = 16;
-
 /// Which upstream is asked at each position.
 enum Order {
     /// `(start + position) % len`.
-    Rotated {
-        start: usize,
-        len: usize,
-    },
-    /// Best rank first.
+    Rotated { start: usize, len: usize },
+    /// Best rank first. Most queries end at the best, so only it is found up front; the others are
+    /// ranked once the walk gets past it.
     Ranked {
         len: usize,
-        upstreams: [u8; RANKED_ON_STACK],
+        best: usize,
+        probe_start: usize,
+        rest: Vec<(f64, usize)>,
     },
-    RankedLong(Box<[usize]>),
 }
 
 impl Order {
@@ -39,49 +34,60 @@ impl Order {
     /// never excluded, so they keep a chance to show recovery.
     fn ranked(forwarder: &Forwarder) -> Self {
         let stats = &forwarder.stats[..];
-        let len = stats.len();
         // The shared counter is written only while some upstream still lacks samples.
         let probe_start = if stats.iter().any(|stat| stat.unmeasured()) {
             forwarder.rr.fetch_add(1, Ordering::Relaxed)
         } else {
             0
         };
-        let rank = |index: usize| stats[index].rank(index, len, probe_start);
-        // Ranks are read once each: they change under other queries, and a sort comparing values
-        // that move may panic.
-        let by_rank = |a: &(f64, usize), b: &(f64, usize)| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1));
-        if len <= RANKED_ON_STACK {
-            let mut ranked = [(0.0, 0); RANKED_ON_STACK];
-            for (index, entry) in ranked[..len].iter_mut().enumerate() {
-                *entry = (rank(index), index);
-            }
-            ranked[..len].sort_unstable_by(by_rank);
-            let mut upstreams = [0; RANKED_ON_STACK];
-            for (slot, &(_, index)) in upstreams.iter_mut().zip(&ranked[..len]) {
-                *slot = index as u8;
-            }
-            Order::Ranked { len, upstreams }
-        } else {
-            let mut ranked: Vec<_> = (0..len).map(|index| (rank(index), index)).collect();
-            ranked.sort_unstable_by(by_rank);
-            Order::RankedLong(ranked.into_iter().map(|(_, index)| index).collect())
+        let best = ranks(forwarder, probe_start)
+            .min_by(by_rank)
+            .map_or(0, |(_, index)| index);
+        Order::Ranked {
+            len: stats.len(),
+            best,
+            probe_start,
+            rest: Vec::new(),
         }
     }
 
     fn len(&self) -> usize {
         match self {
             Order::Rotated { len, .. } | Order::Ranked { len, .. } => *len,
-            Order::RankedLong(upstreams) => upstreams.len(),
         }
     }
 
-    fn at(&self, position: usize) -> usize {
+    fn at(&mut self, forwarder: &Forwarder, position: usize) -> usize {
         match self {
-            Order::Rotated { start, len } => (start + position) % len,
-            Order::Ranked { upstreams, .. } => usize::from(upstreams[position]),
-            Order::RankedLong(upstreams) => upstreams[position],
+            Order::Rotated { start, len } => (*start + position) % *len,
+            Order::Ranked { best, .. } if position == 0 => *best,
+            Order::Ranked {
+                len,
+                best,
+                probe_start,
+                rest,
+            } => {
+                if rest.is_empty() {
+                    let best = *best;
+                    rest.reserve_exact(*len - 1);
+                    rest.extend(ranks(forwarder, *probe_start).filter(|&(_, index)| index != best));
+                    // Ranks are read once each: they change under other queries, and a sort
+                    // comparing values that move may panic.
+                    rest.sort_unstable_by(by_rank);
+                }
+                rest[position - 1].1
+            }
         }
     }
+}
+
+fn ranks(forwarder: &Forwarder, probe_start: usize) -> impl Iterator<Item = (f64, usize)> + '_ {
+    let len = forwarder.stats.len();
+    (0..len).map(move |index| (forwarder.stats[index].rank(index, len, probe_start), index))
+}
+
+fn by_rank(a: &(f64, usize), b: &(f64, usize)) -> std::cmp::Ordering {
+    a.0.total_cmp(&b.0).then(a.1.cmp(&b.1))
 }
 
 pub(crate) struct Walk {
@@ -142,8 +148,8 @@ impl Walk {
     }
 
     /// The upstream asked at `position`.
-    pub(crate) fn upstream(&self, position: usize) -> usize {
-        self.order.at(position)
+    pub(crate) fn upstream(&mut self, forwarder: &Forwarder, position: usize) -> usize {
+        self.order.at(forwarder, position)
     }
 
     /// Takes `upstream`'s result. Some once it is the final answer, which ends the walk; other

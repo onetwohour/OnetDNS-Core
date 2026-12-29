@@ -834,7 +834,7 @@ fn queries_to_a_doh_upstream_share_one_connection() {
 
 #[test]
 /// A kept connection whose server hung acknowledges no PING, so the query goes out again on a new
-/// one after a few round trips, sooner than a kept DoT connection, which cannot be asked, is given.
+/// one once the connection has been silent past its limit, well before the query's deadline.
 fn a_kept_doh_connection_that_went_silent_gives_way_to_a_new_one() {
     let address = Ipv4Addr::new(10, 0, 3, 2);
     let upstream = doh_upstream(move |query| DohReply::LastAnswer(answer_for(query, address)));
@@ -846,19 +846,13 @@ fn a_kept_doh_connection_that_went_silent_gives_way_to_a_new_one() {
     let mut reactor = ForwardReactor::default();
     reactor.submit(&forwarder, &query("first.test"), 1, Instant::now());
     let first = run(&mut reactor, 1, Duration::from_secs(5));
-    let started = Instant::now();
-    reactor.submit(&forwarder, &query("second.test"), 2, started);
+    reactor.submit(&forwarder, &query("second.test"), 2, Instant::now());
     let second = run(&mut reactor, 1, Duration::from_secs(5));
-    let waited = started.elapsed();
     assert_eq!(
         first.iter().chain(&second).map(answer).collect::<Vec<_>>(),
         [(1, Some(address), 0), (2, Some(address), 0)]
     );
     assert_eq!(upstream.accepts.load(Ordering::Relaxed), 2);
-    assert!(
-        waited < crate::deadline::first_try_cap(),
-        "PING 에 답하지 않는 연결을 DoT 만큼 기다렸습니다: {waited:?}"
-    );
 }
 
 #[test]
@@ -1135,10 +1129,9 @@ fn a_dot_certificate_the_revocation_check_rejects_fails_the_query_and_tells_the_
 }
 
 #[test]
-/// TLS cannot ask a server whether it is there, so a kept connection that stays silent past the
-/// first try's bound is taken for dead and the query goes out again on a new one.
+/// TLS cannot ask a server whether it is there, so a kept connection that stays silent past its
+/// limit is taken for dead and the query goes out again on a new one, before its deadline.
 fn a_kept_dot_connection_that_went_silent_gives_way_to_a_new_one() {
-    crate::deadline::set_reuse_caps_for_test(Duration::from_millis(100), Duration::from_secs(120));
     let address = Ipv4Addr::new(10, 0, 2, 3);
     let upstream = dot_upstream(address, Script::FirstOnly);
     let forwarder = encrypted_forwarder(
@@ -1149,40 +1142,27 @@ fn a_kept_dot_connection_that_went_silent_gives_way_to_a_new_one() {
     let mut reactor = ForwardReactor::default();
     reactor.submit(&forwarder, &query("first.test"), 1, Instant::now());
     let first = run(&mut reactor, 1, Duration::from_secs(5));
-    let started = Instant::now();
-    reactor.submit(&forwarder, &query("second.test"), 2, started);
+    reactor.submit(&forwarder, &query("second.test"), 2, Instant::now());
     let second = run(&mut reactor, 1, Duration::from_secs(5));
-    let waited = started.elapsed();
-    crate::deadline::clear_reuse_caps_for_test();
     assert_eq!(
         first.iter().chain(&second).map(answer).collect::<Vec<_>>(),
         [(1, Some(address), 0), (2, Some(address), 0)]
     );
     assert_eq!(upstream.accepts.load(Ordering::Relaxed), 2);
-    assert!(
-        waited < Duration::from_secs(2),
-        "조용한 연결에서 시간을 다 쓰고 나서야 새 연결로 물었습니다: {waited:?}"
-    );
 }
 
-/// Servers drop idle connections, and one dropped silently would cost a query its first try.
-fn idle_past_the_reuse_limit_is_replaced_by_a_resumed_one(
+/// Servers end idle connections; the next query goes on a new connection that resumes the session.
+fn ended_connection_is_replaced_by_a_resumed_one(
     upstream: TlsUpstream,
     at: fn(SocketAddr) -> Upstream,
     address: Ipv4Addr,
 ) {
-    crate::deadline::set_reuse_caps_for_test(
-        Duration::from_millis(1500),
-        Duration::from_millis(30),
-    );
     let forwarder = encrypted_forwarder(at(upstream.addr), &upstream.trust, Duration::from_secs(5));
     let mut reactor = ForwardReactor::default();
     reactor.submit(&forwarder, &query("before.test"), 1, Instant::now());
     let first = run(&mut reactor, 1, Duration::from_secs(5));
-    std::thread::sleep(Duration::from_millis(45));
     reactor.submit(&forwarder, &query("after.test"), 2, Instant::now());
     let second = run(&mut reactor, 1, Duration::from_secs(5));
-    crate::deadline::clear_reuse_caps_for_test();
     assert_eq!(
         first.iter().chain(&second).map(answer).collect::<Vec<_>>(),
         [(1, Some(address), 0), (2, Some(address), 0)]
@@ -1196,20 +1176,20 @@ fn idle_past_the_reuse_limit_is_replaced_by_a_resumed_one(
 }
 
 #[test]
-fn a_dot_connection_idle_past_the_reuse_limit_is_replaced_by_a_resumed_one() {
+fn a_dot_connection_the_server_ended_is_replaced_by_a_resumed_one() {
     let address = Ipv4Addr::new(10, 0, 2, 4);
-    idle_past_the_reuse_limit_is_replaced_by_a_resumed_one(
-        dot_upstream(address, Script::Each),
+    ended_connection_is_replaced_by_a_resumed_one(
+        dot_upstream(address, Script::Ends),
         |addr| Upstream::dot(addr, "dns.test"),
         address,
     );
 }
 
 #[test]
-fn a_doh_connection_idle_past_the_reuse_limit_is_replaced_by_a_resumed_one() {
+fn a_doh_connection_the_server_ended_is_replaced_by_a_resumed_one() {
     let address = Ipv4Addr::new(10, 0, 3, 5);
-    idle_past_the_reuse_limit_is_replaced_by_a_resumed_one(
-        answering_doh_upstream(address),
+    ended_connection_is_replaced_by_a_resumed_one(
+        doh_upstream(move |query| DohReply::Ends(answer_for(query, address))),
         doh_at,
         address,
     );

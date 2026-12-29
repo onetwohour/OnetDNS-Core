@@ -11,7 +11,7 @@ use onetdns_core::poll::{AsSocket, Interest};
 use onetdns_proto::Message;
 
 use crate::connect::outgoing_bind;
-use crate::deadline::{bounded_first_try, deadline_after};
+use crate::deadline::{deadline_after, kept_try_until};
 use crate::idle::{nonblocking_peer_open, shared_idle_pool, SharedIdle};
 use crate::{io_err, validate_response, ForwardError};
 
@@ -19,7 +19,8 @@ type Stream = onetdns_core::upstream::Socket<TcpStream>;
 
 /// One query over plain TCP. Asks over a kept connection to the server first: a new connection costs
 /// another handshake round trip, hundreds of milliseconds per query for distant servers. A kept
-/// connection may have died, so its first try is cut short and a failure retries on a new one.
+/// connection may have died, so it is given up once the server stays silent past the silence limit,
+/// and a failure retries on a new one.
 pub(crate) struct TcpExchange {
     upstream: SocketAddr,
     bind: SocketAddr,
@@ -37,10 +38,18 @@ struct Conn {
     /// When this connection's try ends.
     until: Instant,
     step: Step,
+    /// How long TCP took to connect: about one round trip.
+    rtt: Duration,
+}
+
+struct Kept {
+    stream: Stream,
+    rtt: Duration,
 }
 
 enum Step {
-    Connecting,
+    /// When the connect started.
+    Connecting(Instant),
     /// Bytes of the query written.
     Writing(usize),
     /// Bytes of the answer's length read.
@@ -61,12 +70,13 @@ impl TcpExchange {
         framed.extend_from_slice(&len.to_be_bytes());
         framed.extend_from_slice(wire);
         let bind = outgoing_bind(upstream);
-        let conn = match take_idle_tcp(bind, upstream) {
-            Some(stream) => Conn {
+        let conn = match tcp_idle_pool().take(&(bind, upstream)) {
+            Some(Kept { stream, rtt }) => Conn {
                 stream,
                 kept: true,
-                until: bounded_first_try(deadline),
+                until: kept_try_until(rtt, deadline),
                 step: Step::Writing(0),
+                rtt,
             },
             None => Conn::open(bind, upstream, deadline)?,
         };
@@ -86,7 +96,7 @@ impl TcpExchange {
 
     pub(crate) fn interest(&self) -> Interest {
         match self.conn.step {
-            Step::Connecting | Step::Writing(_) => Interest::Write,
+            Step::Connecting(_) | Step::Writing(_) => Interest::Write,
             Step::Length(..) | Step::Body(..) => Interest::Read,
         }
     }
@@ -126,7 +136,11 @@ impl TcpExchange {
     /// Keeps the connection only when its answer was read in full.
     pub(crate) fn close(self, result: &Result<Message, ForwardError>) {
         if result.is_ok() {
-            return_idle_tcp(self.bind, self.upstream, self.conn.stream);
+            let kept = Kept {
+                stream: self.conn.stream,
+                rtt: self.conn.rtt,
+            };
+            tcp_idle_pool().put((self.bind, self.upstream), kept);
         }
     }
 
@@ -161,7 +175,8 @@ impl Conn {
             stream,
             kept: false,
             until: deadline,
-            step: Step::Connecting,
+            step: Step::Connecting(Instant::now()),
+            rtt: Duration::ZERO,
         })
     }
 
@@ -178,7 +193,7 @@ impl Conn {
         self.stream.reconnect(upstream, bind).map_err(io_err)?;
         self.kept = false;
         self.until = deadline;
-        self.step = Step::Connecting;
+        self.step = Step::Connecting(Instant::now());
         Ok(())
     }
 
@@ -192,10 +207,11 @@ impl Conn {
     ) -> Result<Option<Message>, ForwardError> {
         loop {
             match &mut self.step {
-                Step::Connecting => {
+                Step::Connecting(started) => {
                     if !onetdns_core::tcp::connect_done(&self.stream).map_err(io_err)? {
                         return Ok(None);
                     }
+                    self.rtt = started.elapsed();
                     self.step = Step::Writing(0);
                 }
                 Step::Writing(written) => {
@@ -271,17 +287,9 @@ pub(crate) fn tcp_exchange(
 }
 
 /// Keyed by bind address and server address. Its connections are non-blocking.
-fn tcp_idle_pool() -> &'static SharedIdle<(SocketAddr, SocketAddr), Stream> {
-    static POOL: OnceLock<SharedIdle<(SocketAddr, SocketAddr), Stream>> = OnceLock::new();
-    shared_idle_pool(&POOL, |stream| nonblocking_peer_open(stream))
-}
-
-fn take_idle_tcp(bind: SocketAddr, upstream: SocketAddr) -> Option<Stream> {
-    tcp_idle_pool().take(&(bind, upstream))
-}
-
-fn return_idle_tcp(bind: SocketAddr, upstream: SocketAddr, stream: Stream) {
-    tcp_idle_pool().put((bind, upstream), stream);
+fn tcp_idle_pool() -> &'static SharedIdle<(SocketAddr, SocketAddr), Kept> {
+    static POOL: OnceLock<SharedIdle<(SocketAddr, SocketAddr), Kept>> = OnceLock::new();
+    shared_idle_pool(&POOL, |kept| nonblocking_peer_open(&kept.stream))
 }
 
 #[cfg(test)]

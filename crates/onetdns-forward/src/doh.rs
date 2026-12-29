@@ -231,20 +231,10 @@ fn client_config(
     }
 }
 
-/// When a probed request on a connection whose round trip is about `rtt` gives up unless the
-/// server has sent something since: a live server acknowledges the PING sent with it at once.
-pub(crate) fn probe_deadline(rtt: Duration, deadline: Instant) -> Instant {
-    let silence = rtt
-        .saturating_mul(3)
-        .clamp(Duration::from_millis(500), Duration::from_millis(1500));
-    Instant::now()
-        .checked_add(silence)
-        .map_or(deadline, |at| at.min(deadline))
-}
-
 /// Sets the short deadline a probed request starts with; its `on_alive` moves it out to `deadline`.
+/// A live server acknowledges the PING sent with the request at once.
 pub(crate) fn arm_probe(conn: &mut DohConn, deadline: Instant) {
-    let probe_deadline = probe_deadline(conn.rtt_hint, deadline);
+    let probe_deadline = crate::deadline::kept_try_until(conn.rtt_hint, deadline);
     conn.client
         .stream_mut()
         .inner_mut()

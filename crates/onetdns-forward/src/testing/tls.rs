@@ -89,6 +89,8 @@ pub(crate) enum Script {
     FirstOnly,
     /// Closes the connection at the first query, without answering it.
     Drops,
+    /// Answers the first query, then ends the connection, as a server ends one left idle.
+    Ends,
 }
 
 /// A DoT upstream that answers each question with an A record of `ip`, as `script` says.
@@ -106,6 +108,8 @@ pub(crate) enum DohReply {
     Status(&'static str),
     /// Answers, then reads nothing more on the connection, as a server that hung would.
     LastAnswer(Message),
+    /// Answers, then ends the connection, as a server ends one left idle.
+    Ends(Message),
     /// Ends the connection with a GOAWAY that leaves every request on it unprocessed.
     Refuse,
 }
@@ -116,10 +120,11 @@ pub(crate) fn doh_upstream(
     reply: impl Fn(&Message) -> DohReply + Send + Sync + 'static,
 ) -> TlsUpstream {
     tls_upstream(b"h2", move |conn, stream| {
-        let (hung, refused) = (Cell::new(false), Cell::new(false));
+        let (hung, ended, refused) = (Cell::new(false), Cell::new(false), Cell::new(false));
         let mut stream = Hangs {
             stream: TlsStream::new(conn, stream),
             hung: &hung,
+            ended: &ended,
         };
         let _ = serve_doh(&mut stream, "/dns-query", |query, _| {
             let query = Message::parse(query).map_err(|_| "400")?;
@@ -128,6 +133,10 @@ pub(crate) fn doh_upstream(
                 DohReply::Status(status) => return Err(status),
                 DohReply::LastAnswer(message) => {
                     hung.set(true);
+                    message
+                }
+                DohReply::Ends(message) => {
+                    ended.set(true);
                     message
                 }
                 // serve_doh stops without a word, for the GOAWAY to follow.
@@ -231,16 +240,20 @@ fn refuse_all(stream: &mut (impl Read + Write)) {
     }
 }
 
-/// A stream that reads nothing once `hung` is set.
+/// A stream that reads nothing once `hung` is set, and reads its end once `ended` is.
 struct Hangs<'a, S> {
     stream: S,
     hung: &'a Cell<bool>,
+    ended: &'a Cell<bool>,
 }
 
 impl<S: Read> Read for Hangs<'_, S> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         while self.hung.get() {
             std::thread::park();
+        }
+        if self.ended.get() {
+            return Ok(0);
         }
         self.stream.read(buf)
     }
@@ -277,6 +290,10 @@ fn serve_dot(conn: &mut TlsConnection, stream: &mut TcpStream, ip: Ipv4Addr, scr
             Script::FirstOnly if answered == 0 => held.push(answer),
             Script::FirstOnly => continue,
             Script::Drops => return,
+            Script::Ends => {
+                let _ = write_message(conn, stream, &answer);
+                return;
+            }
         }
         for answer in held.drain(..) {
             if write_message(conn, stream, &answer).is_err() {

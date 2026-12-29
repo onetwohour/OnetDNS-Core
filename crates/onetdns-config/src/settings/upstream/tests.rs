@@ -1,5 +1,5 @@
 use super::*;
-use crate::settings::entries::{ClientConfig, StubZone};
+use crate::settings::entries::ClientConfig;
 
 #[test]
 fn upstream_proxy_is_parsed_and_its_password_kept_secret() {
@@ -148,35 +148,6 @@ fn upstream_proxy_credentials_go_together_and_fit_socks5() {
         .advisories()
         .iter()
         .any(|warning| warning.contains("upstream_proxy_username")));
-}
-
-#[test]
-fn rejects_upstream_sets_that_amplify_per_query_work() {
-    let ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
-
-    let mut primary = Config::default();
-    primary.upstreams = vec![ip; MAX_UPSTREAMS_PER_RESOLVER + 1];
-    assert!(primary.validate().is_err());
-
-    let mut fallback = Config::default();
-    fallback.fallback_upstreams = vec!["192.0.2.1".into(); MAX_UPSTREAMS_PER_RESOLVER + 1];
-    assert!(fallback.validate().is_err());
-
-    let mut stub = Config::default();
-    stub.stub_zones.push(StubZone {
-        suffix: "internal.example".into(),
-        servers: vec!["192.0.2.1".into(); MAX_UPSTREAMS_PER_RESOLVER + 1],
-    });
-    assert!(stub.validate().is_err());
-
-    let mut client = Config::default();
-    client.clients.push(ClientConfig {
-        name: "bounded-client".into(),
-        client_ids: vec!["client-id".into()],
-        upstreams: vec!["192.0.2.1".into(); MAX_UPSTREAMS_PER_RESOLVER + 1],
-        ..Default::default()
-    });
-    assert!(client.validate().is_err());
 }
 
 #[test]

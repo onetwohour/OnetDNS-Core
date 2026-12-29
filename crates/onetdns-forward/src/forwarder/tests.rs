@@ -332,6 +332,23 @@ fn a_walk_with_an_upstream_unasked_fails_as_busy_whatever_the_others_did() {
 }
 
 #[test]
+fn a_ranked_walk_asks_the_fastest_first_and_the_rest_by_rank() {
+    let upstreams = (1..=4)
+        .map(|port| SocketAddr::from(([192, 0, 2, 1], port)))
+        .collect();
+    let forwarder =
+        Forwarder::new(upstreams, Duration::from_secs(2)).with_strategy(Strategy::QueryStatistics);
+    for (index, ms) in [(0, 40), (1, 10), (2, 30), (3, 20)] {
+        forwarder.record_upstream_result(index, Duration::from_millis(ms), true);
+    }
+    let mut walk = Walk::start(&forwarder);
+    let order: Vec<_> = (0..4)
+        .map(|position| walk.upstream(&forwarder, position))
+        .collect();
+    assert_eq!(order, [1, 3, 2, 0], "빠른 상위 서버부터 묻지 않았습니다");
+}
+
+#[test]
 fn fails_over_on_empty_noerror() {
     let lame = mock_udp_empty(ResponseCode::NoError.0, Duration::ZERO);
     let healthy = mock_udp(Ipv4Addr::new(6, 5, 4, 3));

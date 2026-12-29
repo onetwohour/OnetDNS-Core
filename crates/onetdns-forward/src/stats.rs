@@ -131,14 +131,15 @@ impl UpstreamStat {
         counter.fetch_add(1, Ordering::Relaxed).saturating_add(1)
     }
 
-    /// Lower ranks first. An upstream with no samples yet goes before every measured one, in
-    /// rotating order, so each gets measured.
+    /// Lower ranks first. An upstream with no samples yet ranks below zero, before every measured
+    /// one, in rotating order, so each gets measured.
     pub(crate) fn rank(&self, index: usize, upstreams: usize, probe_start: usize) -> f64 {
         if self.unmeasured() {
-            ((index + upstreams - probe_start % upstreams) % upstreams) as f64
+            let turn = (index + upstreams - probe_start % upstreams) % upstreams;
+            turn as f64 - upstreams as f64
         } else {
             let failures = self.failures.load(Ordering::Relaxed).min(100);
-            10_000.0 + f64::from(self.latency().ms) + f64::from(failures) * 250.0
+            f64::from(self.latency().ms) + f64::from(failures) * 250.0
         }
     }
 }
@@ -376,5 +377,17 @@ mod tests {
         assert_eq!(snap[0].queries, 1);
         assert_eq!(snap[0].fail, 1);
         assert_eq!(snap[0].ok, 0);
+    }
+
+    #[test]
+    fn an_unmeasured_upstream_ranks_first_however_many_there_are() {
+        let upstreams = 1 << 20;
+        let measured = UpstreamStat::default();
+        measured.record(Duration::ZERO, true);
+        let unmeasured = UpstreamStat::default();
+        assert!(
+            unmeasured.rank(upstreams - 1, upstreams, 0) < measured.rank(0, upstreams, 0),
+            "측정하지 않은 상위 서버가 측정한 서버 뒤로 밀렸습니다"
+        );
     }
 }
