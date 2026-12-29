@@ -181,7 +181,7 @@ pub(super) fn web_reply(response: &[u8]) -> Option<HttpReply> {
         match name.as_str() {
             "content-length" => length = Some(value.parse::<usize>().ok()?),
             "connection" | "keep-alive" | "proxy-connection" | "transfer-encoding" | "upgrade" => {}
-            _ => fields.push((Cow::Owned(name), value.to_string())),
+            _ => fields.push((Cow::Owned(name), Cow::Owned(value.to_owned()))),
         }
     }
     let body = &response[end + 4..];
@@ -189,8 +189,8 @@ pub(super) fn web_reply(response: &[u8]) -> Option<HttpReply> {
         return None;
     }
     Some(HttpReply {
-        status: status.to_string(),
-        fields,
+        status: Cow::Owned(status.to_owned()),
+        fields: Cow::Owned(fields),
         body: body.to_vec(),
     })
 }

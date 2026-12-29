@@ -1,7 +1,7 @@
 use super::*;
 
 use onetdns_proto::wire::MAX_DNS_WIRE_LEN;
-use onetdns_proto::{Message, Name, RecordType};
+use onetdns_proto::{Message, Name, RecordType, Writer};
 use onetdns_tls::ClientConfig;
 
 use crate::transport::doq::Doq;
@@ -103,19 +103,34 @@ struct Probe {
     dispatched: std::cell::Cell<usize>,
 }
 
+impl qworker::Codec for Probe {
+    fn refusal(request: &Message) -> Option<qworker::Refusal> {
+        Doq::refusal(request)
+    }
+    fn frame(head: &mut Vec<u8>, dns: &mut [u8], max_age: u32) -> bool {
+        Doq::frame(head, dns, max_age)
+    }
+}
+
 impl QuicService for Probe {
     type Conn = Connection;
     const NAME: &'static str = "quic-probe";
-    fn dispatch(&self, _conn: &mut Connection, _intake: &mut Intake<'_>) {
+    fn dispatch(&self, _conn: &mut Connection, _intake: &mut Intake<'_, Self>) {
         self.dispatched.set(self.dispatched.get() + 1);
     }
     fn send_answer(
         conn: &mut Connection,
         stream_id: u64,
-        wire: Vec<u8>,
-        _max_age: u32,
+        answer: Vec<u8>,
     ) -> Result<(), QuicError> {
-        conn.send_dns_message_owned(stream_id, wire)
+        Doq::send_answer(conn, stream_id, answer)
+    }
+    fn refuse(
+        conn: &mut Connection,
+        stream_id: u64,
+        reason: &'static str,
+    ) -> Result<(), QuicError> {
+        Doq::refuse(conn, stream_id, reason)
     }
     fn cancel(conn: &mut Connection, stream_id: u64) -> Result<(), QuicError> {
         Doq::cancel(conn, stream_id)
@@ -129,7 +144,7 @@ impl QuicService for Probe {
 struct Idle(bool);
 
 impl qworker::Resolve for Idle {
-    fn resolve(&self, _: &QueryJob) -> Option<qworker::ResolvedAnswer> {
+    fn resolve(&self, _: &QueryJob, _: &Message, _: &mut Writer) -> Option<u32> {
         None
     }
 
@@ -146,7 +161,7 @@ struct Held {
 }
 
 impl qworker::Resolve for Held {
-    fn resolve(&self, _: &QueryJob) -> Option<qworker::ResolvedAnswer> {
+    fn resolve(&self, _: &QueryJob, _: &Message, _: &mut Writer) -> Option<u32> {
         let _ = self.taken.lock().unwrap().send(());
         let _ = self.release.lock().unwrap().recv();
         None
@@ -161,16 +176,26 @@ impl qworker::Resolve for Held {
 fn done_for<S: QuicService>(
     table: &ConnTable<S>,
     stream_id: u64,
-    wire: Option<Vec<u8>>,
+    dns: Option<Vec<u8>>,
 ) -> QueryDone {
     QueryDone {
         conn_key: SERVER_KEY,
         epoch: 7,
         stream_id,
-        wire,
-        max_age: 0,
+        outcome: dns.map_or(qworker::Outcome::Unanswered, answered::<S>),
         charge: QueryCharge::new(table.conns[&SERVER_KEY].memory.clone()),
     }
+}
+
+/// Answer `dns` as a worker of `S` frames it.
+fn answered<S: QuicService>(mut dns: Vec<u8>) -> qworker::Outcome {
+    let mut answer = Vec::new();
+    assert!(
+        S::frame(&mut answer, &mut dns, 0),
+        "답의 틀을 짜지 못했습니다"
+    );
+    answer.extend_from_slice(&dns);
+    qworker::Outcome::Answer(answer)
 }
 
 /// The connection's epoch is 7.
@@ -403,12 +428,35 @@ fn an_unanswered_query_resets_only_its_stream() {
     assert!(!client.is_closed());
 }
 
-fn query_job(intake: &Intake<'_>, stream_id: u64) -> QueryJob {
+#[test]
+/// Workers refuse what breaks the transport's rules, and DoQ makes that fatal to the connection.
+fn a_refused_doq_query_closes_its_connection() {
+    let (mut client, server) = handshaked_pair(b"doq");
+    let mut socket = Socket::new(onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap());
+    let client_socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
+    let mut table = conn_table::<Doq>(
+        server,
+        client_socket.local_addr().unwrap(),
+        crate::transport::quic_memory::budget(),
+        1,
+    );
+    let refused = QueryDone {
+        outcome: qworker::Outcome::Refused("DNS message ID over QUIC must be zero"),
+        ..done_for(&table, 0, None)
+    };
+    table.apply_completions(&mut socket, &mut VecDeque::from([refused]), 0);
+    assert_eq!(
+        received_close(&client_socket, &mut client),
+        Some((onetdns_quic::doq::PROTOCOL_ERROR, None))
+    );
+}
+
+fn query_job<S: QuicService>(intake: &Intake<'_, S>, stream_id: u64) -> QueryJob {
     QueryJob {
         conn_key: intake.key(),
         epoch: intake.epoch(),
         stream_id,
-        query: vec![0; 64],
+        query: busy_query(),
         peer: intake.peer(),
         transport: onetdns_runtime::Transport::DoQ,
         auth_identity: None,
@@ -715,12 +763,10 @@ struct Answers {
 }
 
 impl qworker::Resolve for Answers {
-    fn resolve(&self, _: &QueryJob) -> Option<qworker::ResolvedAnswer> {
+    fn resolve(&self, _: &QueryJob, _: &Message, out: &mut Writer) -> Option<u32> {
         drop(self.gate.lock());
-        Some(qworker::ResolvedAnswer {
-            wire: vec![0; self.bytes],
-            max_age: 0,
-        })
+        out.buf.resize(self.bytes, 0);
+        Some(0)
     }
 
     fn recursion_available(&self, _: u8) -> bool {
@@ -755,7 +801,7 @@ impl Busy {
             gate,
         };
         let listener = Listener {
-            pool: WorkerPool::new(Arc::new(answers), 1, None).unwrap(),
+            pool: WorkerPool::without_extras(Arc::new(answers), 1).unwrap(),
             control: QuicRunControl::new(
                 Arc::new(AtomicBool::new(false)),
                 Arc::new(AtomicBool::new(false)),

@@ -31,65 +31,89 @@ enum AppResponse {
     Reset,
 }
 
-/// A response that is not a DNS answer: status, fields after it, and body.
+/// A header field's name and value.
+type Field = (Cow<'static, str>, Cow<'static, str>);
+
+/// A response that is not a DNS answer: status, fields after it, and body. The replies this server
+/// makes borrow their status and fields; only what it relays is copied.
 struct HttpReply {
-    status: String,
-    fields: Vec<(Cow<'static, str>, String)>,
+    status: Cow<'static, str>,
+    fields: Cow<'static, [Field]>,
     body: Vec<u8>,
 }
 
 impl HttpReply {
-    /// RFC 9230: ODoH requests and responses must not be cached.
-    fn oblivious_message(body: Vec<u8>) -> Self {
+    fn ok(fields: &'static [Field], body: Vec<u8>) -> Self {
         Self {
-            status: "200".to_string(),
-            fields: vec![
-                ("content-type".into(), ODOH_MEDIA_TYPE.to_string()),
-                ("cache-control".into(), "no-cache, no-store".to_string()),
-            ],
+            status: Cow::Borrowed("200"),
+            fields: Cow::Borrowed(fields),
             body,
         }
+    }
+
+    /// RFC 9230: ODoH requests and responses must not be cached.
+    fn oblivious_message(body: Vec<u8>) -> Self {
+        const FIELDS: &[Field] = &[
+            (
+                Cow::Borrowed("content-type"),
+                Cow::Borrowed(ODOH_MEDIA_TYPE),
+            ),
+            (
+                Cow::Borrowed("cache-control"),
+                Cow::Borrowed("no-cache, no-store"),
+            ),
+        ];
+        Self::ok(FIELDS, body)
     }
 
     fn odoh_configs(body: Vec<u8>) -> Self {
-        Self {
-            status: "200".to_string(),
-            fields: vec![(
-                "content-type".into(),
-                "application/octet-stream".to_string(),
-            )],
-            body,
-        }
+        const FIELDS: &[Field] = &[(
+            Cow::Borrowed("content-type"),
+            Cow::Borrowed("application/octet-stream"),
+        )];
+        Self::ok(FIELDS, body)
     }
 
     /// A status the proxy sends for the target, with an RFC 9209 Proxy-Status naming this proxy.
-    fn proxy_status(status: String, parameter: String) -> Self {
+    fn proxy_status(status: Cow<'static, str>, parameter: std::fmt::Arguments<'_>) -> Self {
         Self {
             status,
-            fields: vec![("proxy-status".into(), format!("OnetDNS; {parameter}"))],
+            fields: Cow::Owned(vec![(
+                Cow::Borrowed("proxy-status"),
+                Cow::Owned(format!("OnetDNS; {parameter}")),
+            )]),
             body: Vec::new(),
         }
     }
 
     /// RFC 9458 allows only fields that say nothing about the encapsulated response.
     fn ohttp_response(body: Vec<u8>) -> Self {
-        Self {
-            status: "200".to_string(),
-            fields: vec![
-                ("content-type".into(), OHTTP_RESPONSE_MEDIA_TYPE.to_string()),
-                ("cache-control".into(), "private, no-store".to_string()),
-            ],
-            body,
-        }
+        const FIELDS: &[Field] = &[
+            (
+                Cow::Borrowed("content-type"),
+                Cow::Borrowed(OHTTP_RESPONSE_MEDIA_TYPE),
+            ),
+            (
+                Cow::Borrowed("cache-control"),
+                Cow::Borrowed("private, no-store"),
+            ),
+        ];
+        Self::ok(FIELDS, body)
     }
 
     fn ohttp_keys(body: Vec<u8>) -> Self {
-        Self {
-            status: "200".to_string(),
-            fields: vec![("content-type".into(), OHTTP_KEYS_MEDIA_TYPE.to_string())],
-            body,
-        }
+        const FIELDS: &[Field] = &[(
+            Cow::Borrowed("content-type"),
+            Cow::Borrowed(OHTTP_KEYS_MEDIA_TYPE),
+        )];
+        Self::ok(FIELDS, body)
     }
+}
+
+fn field_pairs(fields: &[Field]) -> impl Iterator<Item = (&str, &str)> + Clone {
+    fields
+        .iter()
+        .map(|(name, value)| (name.as_ref(), value.as_ref()))
 }
 
 /// What a DoH request body carries, by its content-type.

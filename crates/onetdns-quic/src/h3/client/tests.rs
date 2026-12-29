@@ -198,7 +198,7 @@ fn malformed_response_is_reported_without_waiting_for_timeout() {
     let mut data_first = Vec::new();
     encode_frame(&mut data_first, FRAME_DATA, b"not a response");
     assert_eq!(
-        client.try_extract(0, &data_first),
+        client.try_extract(0, data_first),
         Err(H3Error::FrameUnexpected.into())
     );
 
@@ -210,7 +210,7 @@ fn malformed_response_is_reported_without_waiting_for_timeout() {
     );
     encode_frame(&mut without_status, FRAME_DATA, b"dns");
     assert_eq!(
-        client.try_extract(4, &without_status),
+        client.try_extract(4, without_status),
         Err(H3Error::Message.into())
     );
 }

@@ -64,7 +64,7 @@ fn grease_before_headers_is_ignored() {
     encode_frame(&mut response, FRAME_DATA, dns);
     let mut response_decoder = qpack::Decoder::default();
     assert!(matches!(
-        extract_dns_response(&mut response_decoder, &response),
+        extract_dns_response(&mut response_decoder, response),
         Extracted::Done(H3Response::Dns { body, .. }) if body == dns
     ));
 }
@@ -288,7 +288,7 @@ fn response_rejects_bad_order_duplicate_status_and_invalid_metadata() {
     encode_frame(&mut settings, FRAME_SETTINGS, b"");
     for buf in [data_first, settings] {
         assert!(matches!(
-            extract_dns_response(&mut qpack::Decoder::default(), &buf),
+            extract_dns_response(&mut qpack::Decoder::default(), buf),
             Extracted::Fatal(H3Error::FrameUnexpected)
         ));
     }
@@ -314,7 +314,7 @@ fn response_rejects_bad_order_duplicate_status_and_invalid_metadata() {
         encode_frame(&mut buf, FRAME_DATA, b"dns");
         let mut dec = qpack::Decoder::default();
         assert!(matches!(
-            extract_dns_response(&mut dec, &buf),
+            extract_dns_response(&mut dec, buf),
             Extracted::Bad
         ));
     }
@@ -341,7 +341,7 @@ fn response_rejects_invalid_field_syntax() {
         encode_frame(&mut buf, FRAME_DATA, b"dns");
         let mut dec = qpack::Decoder::default();
         assert!(matches!(
-            extract_dns_response(&mut dec, &buf),
+            extract_dns_response(&mut dec, buf),
             Extracted::Bad
         ));
     }
@@ -353,7 +353,7 @@ fn response_rejects_invalid_field_syntax() {
     encode_frame(&mut buf, FRAME_DATA, b"dns");
     let mut dec = qpack::Decoder::default();
     assert!(matches!(
-        extract_dns_response(&mut dec, &buf),
+        extract_dns_response(&mut dec, buf),
         Extracted::Bad
     ));
 }
@@ -365,7 +365,7 @@ fn answers_without_a_dns_message_are_not_malformed() {
     fn answer(headers: &[(&[u8], &[u8])], body: &[u8]) -> H3Response {
         match extract_dns_response(
             &mut qpack::Decoder::default(),
-            &message(&encoded_headers(headers), &[(FRAME_DATA, body)]),
+            message(&encoded_headers(headers), &[(FRAME_DATA, body)]),
         ) {
             Extracted::Done(response) => response,
             other => panic!("형식이 온전한 응답을 거부했습니다: {}", outcome(other)),
@@ -484,7 +484,7 @@ fn message_stream_frame_errors_close_the_connection() {
             Extracted::Fatal(error) => Some(error),
             _ => None,
         },
-        Role::Client => match extract_dns_response(&mut qpack::Decoder::default(), buf) {
+        Role::Client => match extract_dns_response(&mut qpack::Decoder::default(), buf.to_vec()) {
             Extracted::Fatal(error) => Some(error),
             _ => None,
         },
@@ -586,7 +586,7 @@ fn trailers_and_interim_responses_are_accepted() {
         ],
     );
     assert!(matches!(
-        extract_dns_response(&mut qpack::Decoder::default(), &response),
+        extract_dns_response(&mut qpack::Decoder::default(), response),
         Extracted::Done(H3Response::Dns { body, .. }) if body == dns
     ));
 }
@@ -617,7 +617,7 @@ fn trailer_and_interim_violations_are_rejected() {
     let response = |head: &[u8], rest: &[(u64, &[u8])]| {
         outcome(extract_dns_response(
             &mut qpack::Decoder::default(),
-            &message(head, rest),
+            message(head, rest),
         ))
     };
 
@@ -723,27 +723,63 @@ fn oversized_response_reports_its_final_status() {
 }
 
 #[test]
-/// A response is written behind its DNS body and rotated into place, so it must come out byte for
-/// byte as the copying path writes it, and read back as the same answer.
-fn messages_encode_the_same_either_way() {
+/// A worker writes the head and the answer behind it, so the two must make the response the
+/// message encoder makes, and read back as the same answer with the freshness it was given.
+fn an_answer_after_its_head_is_the_whole_response() {
     let headers: [(&[u8], &[u8]); 3] = [
         (b":status", b"200"),
         (b"content-type", b"application/dns-message"),
         (b"cache-control", b"private, max-age=60"),
     ];
-    for dns in [&b""[..], b"\x12\x34", &[0x5a; 300]] {
-        let owned = encode_message_owned(&headers, dns.to_vec());
+    // The DATA frame's length takes one, two and four bytes.
+    for dns in [&b"\x12\x34"[..], &[0x5a; 300], &[0xa5; 20_000]] {
+        let mut response = Vec::new();
+        answer_head(&mut response, dns.len(), 60);
+        response.extend_from_slice(dns);
         assert_eq!(
-            owned,
+            response,
             encode_message(&headers, dns),
             "본문 {} 바이트",
             dns.len()
         );
-        let Extracted::Done(H3Response::Dns { body: answer, .. }) =
-            extract_dns_response(&mut qpack::Decoder::default(), &owned)
+        let Extracted::Done(H3Response::Dns { body, age }) =
+            extract_dns_response(&mut qpack::Decoder::default(), response)
         else {
             panic!("본문 {} 바이트 응답을 읽지 못했습니다", dns.len());
         };
-        assert_eq!(answer, dns);
+        assert_eq!((body.as_slice(), age), (dns, 0));
     }
+}
+
+#[test]
+/// The body is taken in the buffer the response arrived in, whatever frames it is split over and
+/// whatever frames lie between.
+fn a_body_in_pieces_is_taken_in_place() {
+    let dns: &[u8] = b"\x12\x34 an answer in three pieces";
+    let trailer = encoded_headers(&[(b"x-checksum", b"abc")]);
+    let response = message(
+        &encoded_headers(&[(b":status", b"103")]),
+        &[
+            (
+                FRAME_HEADERS,
+                &encoded_headers(&[
+                    (b":status", b"200"),
+                    (b"content-type", b"application/dns-message"),
+                ]),
+            ),
+            (FRAME_DATA, &dns[..5]),
+            (0x21, b"reserved"),
+            (FRAME_DATA, &dns[5..]),
+            (FRAME_DATA, b""),
+            (FRAME_HEADERS, &trailer),
+        ],
+    );
+    let arrived = response.as_ptr();
+    let Extracted::Done(H3Response::Dns { body, .. }) =
+        extract_dns_response(&mut qpack::Decoder::default(), response)
+    else {
+        panic!("나뉜 본문을 읽지 못했습니다");
+    };
+    assert_eq!(body, dns);
+    assert_eq!(body.as_ptr(), arrived, "본문을 새 버퍼에 옮겼습니다");
 }

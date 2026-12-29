@@ -85,36 +85,80 @@ impl Message {
         })
     }
 
-    /// Known-length framing with an empty trailer section and no padding.
-    pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(self.content.len() + 64);
-        match &self.control {
+    /// Known-length framing with an empty trailer section, padded with zeros to a multiple of
+    /// `block` bytes.
+    pub fn encode(&self, block: usize) -> Vec<u8> {
+        let fields = self
+            .fields
+            .iter()
+            .map(|(name, value)| (name.as_slice(), value.as_slice()));
+        encode(&self.control, fields, &self.content, block)
+    }
+}
+
+impl Control {
+    fn encoded_len(&self) -> usize {
+        match self {
             Control::Request {
                 method,
                 scheme,
                 authority,
                 path,
             } => {
-                put_varint(&mut out, 0);
+                1 + [method, scheme, authority, path]
+                    .map(|part| prefixed_len(part.len()))
+                    .iter()
+                    .sum::<usize>()
+            }
+            Control::Response(status) => 1 + varint_len(u64::from(*status)),
+        }
+    }
+
+    fn encode(&self, out: &mut Vec<u8>) {
+        match self {
+            Control::Request {
+                method,
+                scheme,
+                authority,
+                path,
+            } => {
+                put_varint(out, 0);
                 for part in [method, scheme, authority, path] {
-                    put_prefixed(&mut out, part);
+                    put_prefixed(out, part);
                 }
             }
             Control::Response(status) => {
-                put_varint(&mut out, 1);
-                put_varint(&mut out, u64::from(*status));
+                put_varint(out, 1);
+                put_varint(out, u64::from(*status));
             }
         }
-        let mut section = Vec::new();
-        for (name, value) in &self.fields {
-            put_prefixed(&mut section, name);
-            put_prefixed(&mut section, value);
-        }
-        put_prefixed(&mut out, &section);
-        put_prefixed(&mut out, &self.content);
-        put_varint(&mut out, 0);
-        out
     }
+}
+
+/// See [`Message::encode`]. Writes into one buffer of the padded length.
+fn encode<'f>(
+    control: &Control,
+    fields: impl Iterator<Item = (&'f [u8], &'f [u8])> + Clone,
+    content: &[u8],
+    block: usize,
+) -> Vec<u8> {
+    let section = fields
+        .clone()
+        .map(|(name, value)| prefixed_len(name.len()) + prefixed_len(value.len()))
+        .sum::<usize>();
+    let len = control.encoded_len() + prefixed_len(section) + prefixed_len(content.len()) + 1;
+    let padded = len.next_multiple_of(block);
+    let mut out = Vec::with_capacity(padded);
+    control.encode(&mut out);
+    put_varint(&mut out, section as u64);
+    for (name, value) in fields {
+        put_prefixed(&mut out, name);
+        put_prefixed(&mut out, value);
+    }
+    put_prefixed(&mut out, content);
+    put_varint(&mut out, 0);
+    out.resize(padded, 0);
+    out
 }
 
 /// The DNS query a Binary HTTP request for DoH at `doh_path` or `/` carries, read as the DoH listener
@@ -178,42 +222,32 @@ pub fn doh_query(request: &[u8], doh_path: &str) -> Result<Vec<u8>, &'static str
 /// The Binary HTTP response carrying a DoH answer, or a status in its place, padded to a multiple
 /// of RFC 8467's response block.
 pub fn doh_response(answer: Result<DohAnswer, &'static str>) -> Vec<u8> {
-    let message = match answer {
-        Ok(answer) if answer.body.len() <= MAX_H2_RESPONSE => Message {
-            control: Control::Response(200),
-            fields: vec![
-                (
-                    b"content-type".to_vec(),
-                    b"application/dns-message".to_vec(),
-                ),
-                (
-                    b"cache-control".to_vec(),
-                    DohCacheControl(answer.max_age).to_string().into_bytes(),
-                ),
-            ],
-            content: answer.body,
-        },
+    match answer {
+        Ok(answer) if answer.body.len() <= MAX_H2_RESPONSE => {
+            let cache_control = DohCacheControl(answer.max_age).value();
+            let fields: [(&[u8], &[u8]); 2] = [
+                (b"content-type", b"application/dns-message"),
+                (b"cache-control", cache_control.as_str().as_bytes()),
+            ];
+            encode(
+                &Control::Response(200),
+                fields.into_iter(),
+                &answer.body,
+                RESPONSE_PADDING_BLOCK,
+            )
+        }
         // An answer that cannot be sent is a server problem, as on the DoH path.
-        Ok(_) => status_message(STATUS_BAD_GATEWAY),
-        Err(status) => status_message(status),
-    };
-    let mut bytes = message.encode();
-    bytes.resize(bytes.len().next_multiple_of(RESPONSE_PADDING_BLOCK), 0);
-    bytes
+        Ok(_) => status_response(STATUS_BAD_GATEWAY),
+        Err(status) => status_response(status),
+    }
 }
 
-fn status_message(status: &str) -> Message {
+fn status_response(status: &str) -> Vec<u8> {
     // A 405 must list the accepted methods, or the client cannot know what to retry with.
-    let fields = if status == STATUS_METHOD_NOT_ALLOWED {
-        vec![(b"allow".to_vec(), ALLOWED_METHODS.as_bytes().to_vec())]
-    } else {
-        Vec::new()
-    };
-    Message {
-        control: Control::Response(status.parse().unwrap_or(500)),
-        fields,
-        content: Vec::new(),
-    }
+    let allow = (status == STATUS_METHOD_NOT_ALLOWED)
+        .then_some((&b"allow"[..], ALLOWED_METHODS.as_bytes()));
+    let control = Control::Response(status.parse().unwrap_or(500));
+    encode(&control, allow.into_iter(), &[], RESPONSE_PADDING_BLOCK)
 }
 
 struct Reader<'a> {
@@ -352,9 +386,23 @@ fn put_varint(out: &mut Vec<u8>, value: u64) {
     }
 }
 
+fn varint_len(value: u64) -> usize {
+    match value {
+        0..=0x3f => 1,
+        0x40..=0x3fff => 2,
+        0x4000..=0x3fff_ffff => 4,
+        _ => 8,
+    }
+}
+
 fn put_prefixed(out: &mut Vec<u8>, bytes: &[u8]) {
     put_varint(out, bytes.len() as u64);
     out.extend_from_slice(bytes);
+}
+
+/// What [`put_prefixed`] writes for `len` bytes.
+fn prefixed_len(len: usize) -> usize {
+    varint_len(len as u64) + len
 }
 
 #[cfg(test)]
@@ -434,7 +482,7 @@ mod tests {
         let known = hex(KNOWN_LENGTH_REQUEST);
         assert_eq!(Message::decode(&known), Ok(hello_request()));
         assert_eq!(
-            hello_request().encode(),
+            hello_request().encode(1),
             known,
             "the encoder writes figure 8 byte for byte"
         );
@@ -625,7 +673,7 @@ mod tests {
                 .collect(),
             content: content.to_vec(),
         }
-        .encode()
+        .encode(1)
     }
 
     const DNS: (&str, &str) = ("content-type", "application/dns-message");
@@ -700,7 +748,7 @@ mod tests {
         if let Control::Request { scheme, .. } = &mut http.control {
             *scheme = b"http".to_vec();
         }
-        assert_eq!(doh_query(&http.encode(), "/dns-query"), Err("400"));
+        assert_eq!(doh_query(&http.encode(1), "/dns-query"), Err("400"));
         assert_eq!(doh_query(b"\x04", "/dns-query"), Err("400"));
         assert_eq!(doh_query(&hex("0140c8"), "/dns-query"), Err("400"));
     }
@@ -740,5 +788,17 @@ mod tests {
             Message::decode(&too_long).unwrap().control,
             Control::Response(502)
         );
+    }
+
+    #[test]
+    /// Whatever lengths its varints take, a response is one buffer of its padded length.
+    fn a_doh_response_is_one_buffer_of_its_padded_length() {
+        let answer = |body| Ok(DohAnswer { body, max_age: 60 });
+        for len in [0, 6, 64, 1000, 20_000] {
+            let padded = doh_response(answer(vec![1; len])).len();
+            let body = vec![1; len];
+            let peak = onetdns_core::test_alloc::peak(|| doh_response(answer(body)));
+            assert_eq!(peak, padded, "{len} 바이트 답");
+        }
     }
 }

@@ -14,8 +14,8 @@ use super::oblivious::{route_oblivious, route_ohttp, Oblivious, ObliviousHttp, R
 use super::target::{get_dns_param, match_doh_path};
 use super::web::{h2_serves_dns, relayed, web_request, NotRelayed, Refusal, Web};
 use super::{
-    AppResponse, DohAnswer, DohCacheControl, Media, StackStr, ALLOWED_METHODS, MAX_H2_RESPONSE,
-    STATUS_BAD_GATEWAY, STATUS_BAD_REQUEST, STATUS_METHOD_NOT_ALLOWED,
+    field_pairs, AppResponse, DohAnswer, DohCacheControl, Media, StackStr, ALLOWED_METHODS,
+    MAX_H2_RESPONSE, STATUS_BAD_GATEWAY, STATUS_BAD_REQUEST, STATUS_METHOD_NOT_ALLOWED,
 };
 use crate::fields::Fields;
 use crate::frame::{self, error_code, flags, frame_type, settings, FrameHeader, DEFAULT_MAX_FRAME};
@@ -896,10 +896,7 @@ where
                 );
             }
             AppResponse::Http(http) => {
-                let fields = http
-                    .fields
-                    .iter()
-                    .map(|(name, value)| (name.as_ref(), value.as_str()));
+                let fields = field_pairs(&http.fields);
                 return self.queue_reply(stream, sid, &http.status, fields, http.body, reply);
             }
             AppResponse::Reset => {

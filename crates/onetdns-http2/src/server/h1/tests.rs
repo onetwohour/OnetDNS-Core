@@ -233,12 +233,13 @@ fn doh_h1_caps_handler_response_to_dns_message_size() {
 }
 
 /// A peer whose whole request has arrived, handed out `per_read` bytes at a time. What the server
-/// writes is kept.
+/// writes is kept, and how many writes it took.
 struct Peer {
     request: Vec<u8>,
     read: usize,
     per_read: usize,
     response: Vec<u8>,
+    writes: usize,
 }
 
 impl Read for Peer {
@@ -254,6 +255,7 @@ impl Read for Peer {
 impl Write for Peer {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         self.response.extend_from_slice(buf);
+        self.writes += 1;
         Ok(buf.len())
     }
 
@@ -264,14 +266,73 @@ impl Write for Peer {
 
 /// The server's response to `request` arriving `per_read` bytes at a time.
 fn respond_to(request: &[u8], per_read: usize) -> String {
+    String::from_utf8(answered(request, per_read).response).unwrap()
+}
+
+fn answered(request: &[u8], per_read: usize) -> Peer {
     let mut peer = Peer {
         request: request.to_vec(),
         read: 0,
         per_read,
         response: Vec::new(),
+        writes: 0,
     };
     serve_doh_h1(&mut peer, "/dns-query", |query, _| answer(query.to_vec())).ok();
-    String::from_utf8(peer.response).unwrap()
+    peer
+}
+
+/// A request answered with a DNS message, and one refused without a body.
+const ANSWERED_AND_REFUSED: [&[u8]; 2] = [
+    b"POST /dns-query HTTP/1.1\r\nHost: dns.test\r\nContent-Type: application/dns-message\r\nContent-Length: 3\r\n\r\ndns",
+    b"DELETE /dns-query HTTP/1.1\r\nHost: dns.test\r\n\r\n",
+];
+
+#[test]
+/// A TLS stream seals each write in records of its own.
+fn a_response_is_one_write() {
+    for request in ANSWERED_AND_REFUSED {
+        let peer = answered(request, usize::MAX);
+        assert_eq!(
+            peer.writes,
+            1,
+            "{}",
+            String::from_utf8_lossy(&peer.response)
+        );
+    }
+}
+
+#[test]
+fn a_response_says_how_long_its_body_is() {
+    for request in ANSWERED_AND_REFUSED {
+        let response = answered(request, usize::MAX).response;
+        let end = find_sub(&response, b"\r\n\r\n").expect("응답 머리의 끝");
+        let head = std::str::from_utf8(&response[..end]).unwrap();
+        let length = head
+            .lines()
+            .find_map(|line| line.strip_prefix("Content-Length: "))
+            .expect("Content-Length");
+        assert_eq!(
+            length.parse::<usize>(),
+            Ok(response.len() - end - 4),
+            "{head}"
+        );
+    }
+}
+
+#[test]
+fn a_response_is_one_buffer_of_its_size() {
+    let mut answer = Vec::new();
+    write_h1_response(&mut answer, b"answer", 300).unwrap();
+    let peak =
+        onetdns_core::test_alloc::peak(|| write_h1_response(&mut std::io::sink(), b"answer", 300));
+    assert_eq!(peak, answer.len(), "DNS 답");
+
+    let mut refusal = Vec::new();
+    write_h1_status(&mut refusal, STATUS_METHOD_NOT_ALLOWED).unwrap();
+    let peak = onetdns_core::test_alloc::peak(|| {
+        write_h1_status(&mut std::io::sink(), STATUS_METHOD_NOT_ALLOWED)
+    });
+    assert_eq!(peak, refusal.len(), "405");
 }
 
 #[test]

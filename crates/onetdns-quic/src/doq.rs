@@ -18,6 +18,13 @@ pub const MAX_STREAM_BYTES: usize = 2 + u16::MAX as usize;
 /// None: RFC 9250 carries each query and its answer on a bidirectional stream the client opens.
 pub const PEER_UNI_STREAMS: u64 = 0;
 
+/// The 2-byte length a DNS message follows on its stream. None for a message no stream carries:
+/// empty, or longer than the length can say.
+pub fn length_prefix(dns: &[u8]) -> Option<[u8; 2]> {
+    let len = u16::try_from(dns.len()).ok().filter(|&len| len > 0)?;
+    Some(len.to_be_bytes())
+}
+
 /// Where the message a stream begins with ends, once its 2-byte length has come.
 pub(crate) fn message_end(stream: &[u8]) -> Option<usize> {
     let len = stream.get(..2)?;

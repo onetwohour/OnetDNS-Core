@@ -1,19 +1,20 @@
 //! DoH3 listener: DNS over HTTP/3 over QUIC. quic_listener accepts and keeps connections; this
-//! checks requests, hands them to workers, and writes responses to streams.
+//! checks request paths, hands queries to workers, says how they frame an answer, and writes what
+//! they made to streams.
 
 use std::io;
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
+use onetdns_http2::server::STATUS_BAD_REQUEST;
 use onetdns_proto::Message;
-use onetdns_quic::{H3Connection, H3Error, QuicError};
+use onetdns_quic::{h3, H3Connection, H3Error, QuicError};
 use onetdns_runtime::Transport as RtTransport;
 use onetdns_tls::ServerConfig;
 
-use super::observe;
 use super::quic_listener::{self, Abandon, Intake, QuicCommon, QuicListener, QuicService};
-use super::qworker::QueryJob;
+use super::qworker::{Codec, QueryJob, Refusal};
 use crate::native::NativeServer;
 
 /// Serves DoH3 on `socket`, already bound.
@@ -50,11 +51,22 @@ pub(crate) struct Doh3 {
     handler: Arc<NativeServer>,
 }
 
+impl Codec for Doh3 {
+    fn refusal(_: &Message) -> Option<Refusal> {
+        None
+    }
+
+    fn frame(head: &mut Vec<u8>, dns: &mut [u8], max_age: u32) -> bool {
+        h3::answer_head(head, dns.len(), max_age);
+        true
+    }
+}
+
 impl QuicService for Doh3 {
     type Conn = H3Connection;
     const NAME: &'static str = "doh3";
 
-    fn dispatch(&self, h3: &mut H3Connection, intake: &mut Intake<'_>) {
+    fn dispatch(&self, h3: &mut H3Connection, intake: &mut Intake<'_, Self>) {
         while let Some(r) = h3.next_request() {
             let Some(token) = match_doh_path(r.path(), &self.doh_path) else {
                 if !send_status(h3, intake.peer(), r.stream_id, b"404") {
@@ -76,31 +88,6 @@ impl QuicService for Doh3 {
                     }
                 }
             };
-            match Message::parse(r.wire()) {
-                Ok(req) if !req.header.response => {}
-                Ok(_) => {
-                    observe::record_error(
-                        Self::NAME,
-                        "dns_response_as_query",
-                        Some(intake.peer()),
-                        "unsolicited DNS response",
-                    );
-                    if !send_status(h3, intake.peer(), r.stream_id, b"400") {
-                        return;
-                    }
-                    continue;
-                }
-                Err(error) => {
-                    // An unreadable body is the request's fault. Sending nothing would leave the
-                    // stream hanging until the client's deadline, so it gets the same status as a
-                    // response sent as a query.
-                    observe::record_error(Self::NAME, "dns_parse", Some(intake.peer()), error);
-                    if !send_status(h3, intake.peer(), r.stream_id, b"400") {
-                        return;
-                    }
-                    continue;
-                }
-            }
             let job = QueryJob {
                 conn_key: intake.key(),
                 epoch: intake.epoch(),
@@ -112,7 +99,7 @@ impl QuicService for Doh3 {
                 token,
                 charge: intake.charge(),
             };
-            if !intake.submit::<Self>(h3, job) {
+            if !intake.submit(h3, job) {
                 return;
             }
         }
@@ -121,10 +108,15 @@ impl QuicService for Doh3 {
     fn send_answer(
         h3: &mut H3Connection,
         stream_id: u64,
-        wire: Vec<u8>,
-        max_age: u32,
+        answer: Vec<u8>,
     ) -> Result<(), QuicError> {
-        h3.send_response_owned(stream_id, wire, max_age)
+        h3.send_encoded_response(stream_id, answer)
+    }
+
+    /// An unreadable body, or a response sent as a query, is the request's fault. Sending nothing
+    /// would leave the stream hanging until the client's deadline.
+    fn refuse(h3: &mut H3Connection, stream_id: u64, _: &'static str) -> Result<(), QuicError> {
+        h3.send_status(stream_id, STATUS_BAD_REQUEST.as_bytes())
     }
 
     fn cancel(h3: &mut H3Connection, stream_id: u64) -> Result<(), QuicError> {
@@ -254,6 +246,10 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(1));
     }
 
+    fn query(name: &str, qtype: RecordType) -> Message {
+        Message::query(0x4242, ApName::from_str(name).unwrap(), qtype)
+    }
+
     fn doh3_query(
         server: SocketAddr,
         path: &str,
@@ -261,18 +257,18 @@ mod tests {
         qtype: RecordType,
         client_cert: Option<&ClientCert>,
     ) -> Message {
-        let (status, answer) = doh3_post(server, path, name, qtype, client_cert);
+        let query = query(name, qtype).try_encode().unwrap();
+        let (status, answer) = doh3_post(server, path, &query, client_cert);
         assert_eq!(status, "200", "{path}");
         answer.expect("200 응답에는 DNS 답이 있어야 합니다")
     }
 
-    /// Returns the response's `:status` and DNS answer, and checks the unidirectional streams the
-    /// listener allows.
+    /// Posts `query` and returns the response's `:status` and DNS answer, and checks the
+    /// unidirectional streams the listener allows.
     fn doh3_post(
         server: SocketAddr,
         path: &str,
-        name: &str,
-        qtype: RecordType,
+        query: &[u8],
         client_cert: Option<&ClientCert>,
     ) -> (String, Option<Message>) {
         let sock = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
@@ -301,9 +297,6 @@ mod tests {
         .unwrap();
         client.read_streams_as_they_arrive();
 
-        let query = Message::query(0x4242, ApName::from_str(name).unwrap(), qtype)
-            .try_encode()
-            .unwrap();
         let mut sent = false;
         let mut stream0: Vec<u8> = Vec::new();
         let mut finished = false;
@@ -342,7 +335,7 @@ mod tests {
                 qpack::encode_field_section(&mut section, &headers);
                 let mut payload = Vec::new();
                 h3::encode_frame(&mut payload, h3::FRAME_HEADERS, &section);
-                h3::encode_frame(&mut payload, h3::FRAME_DATA, &query);
+                h3::encode_frame(&mut payload, h3::FRAME_DATA, query);
                 client.send_stream(0, &payload, true).unwrap();
                 sent = true;
                 let mut dg = Vec::new();
@@ -429,6 +422,26 @@ mod tests {
     }
 
     #[test]
+    fn a_body_that_is_no_query_is_a_bad_request() {
+        let l = serve_doh3(
+            onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap(),
+            Arc::new(onetdns_core::SnapshotCell::new(self_signed_h3())),
+            native_handler(),
+            "/dns-query".into(),
+            Arc::new(AtomicBool::new(false)),
+            common(),
+        )
+        .unwrap();
+        let mut response = query("allowed.test", RecordType::A);
+        response.header.response = true;
+        for body in [vec![0x42], response.try_encode().unwrap()] {
+            let (status, answer) = doh3_post(l.addr(), "/dns-query", &body, None);
+            assert_eq!(status, "400", "{body:?}");
+            assert!(answer.is_none());
+        }
+    }
+
+    #[test]
     fn a_path_token_names_the_doh3_client_only_while_a_client_entry_lists_it() {
         let l = serve_doh3(
             onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap(),
@@ -439,9 +452,10 @@ mod tests {
             common(),
         )
         .unwrap();
-        PathTokens::assert_checked(|path| {
-            doh3_post(l.addr(), path, PathTokens::BLOCKED, RecordType::A, None)
-        });
+        let blocked = query(PathTokens::BLOCKED, RecordType::A)
+            .try_encode()
+            .unwrap();
+        PathTokens::assert_checked(|path| doh3_post(l.addr(), path, &blocked, None));
     }
 
     #[test]
@@ -475,8 +489,7 @@ mod tests {
         let (status, _) = doh3_post(
             l.addr(),
             &format!("/dns-query/{}", PathTokens::UNLISTED),
-            "printer.test",
-            RecordType::A,
+            &query("printer.test", RecordType::A).try_encode().unwrap(),
             Some(&clients.known.cert),
         );
         assert_eq!(

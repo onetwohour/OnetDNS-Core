@@ -17,7 +17,7 @@ use super::{
 };
 use crate::transport::observe;
 use crate::transport::quic_memory::{QuicMemoryLease, LEASE_BYTES};
-use crate::transport::qworker::{QueryDone, QueryJob};
+use crate::transport::qworker::{Outcome, QueryDone, QueryJob};
 
 /// A closed connection stays in the table until its closing or draining period ends, to answer
 /// late packets with the close again and to keep its connection IDs known; RFC 9000 does not let a
@@ -234,12 +234,13 @@ impl<S: QuicService> ConnTable<S> {
                 continue;
             }
             conn.set_now(now_ms);
-            let sent = match d.wire {
-                Some(wire) => {
-                    entry.largest.answer = entry.largest.answer.max(wire.capacity());
-                    S::send_answer(conn, d.stream_id, wire, d.max_age)
+            let sent = match d.outcome {
+                Outcome::Answer(answer) => {
+                    entry.largest.answer = entry.largest.answer.max(answer.capacity());
+                    S::send_answer(conn, d.stream_id, answer)
                 }
-                None => S::cancel(conn, d.stream_id),
+                Outcome::Unanswered => S::cancel(conn, d.stream_id),
+                Outcome::Refused(reason) => S::refuse(conn, d.stream_id, reason),
             };
             // The answer now counts in the connection's payload, which `settle` charges.
             drop(d.charge);

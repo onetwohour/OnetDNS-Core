@@ -10,8 +10,9 @@ use super::oblivious::{
 use super::target::{get_dns_param, match_doh_path};
 use super::web::serves_dns;
 use super::{
-    find_sub, AppResponse, DohAnswer, DohCacheControl, HttpReply, Media, ALLOWED_METHODS,
-    MAX_H2_RESPONSE, STATUS_METHOD_NOT_ALLOWED,
+    field_pairs, find_sub, AppResponse, DohAnswer, DohCacheControl, Media, StackStr,
+    ALLOWED_METHODS, MAX_H2_RESPONSE, STATUS_BAD_GATEWAY, STATUS_BAD_REQUEST,
+    STATUS_METHOD_NOT_ALLOWED, STATUS_UNSUPPORTED_MEDIA_TYPE,
 };
 use crate::H2Error;
 
@@ -102,10 +103,10 @@ where
     reset_deadline(stream);
     let max_head = web.as_ref().map_or(MAX_H1_HEAD, |(_, web_head)| *web_head);
     let Some((buf, head_end)) = read_h1_head(stream, max_head)? else {
-        return write_h1_status(stream, "431 Request Header Fields Too Large");
+        return write_h1_status(stream, "431");
     };
     let Some(head) = H1Head::parse(&buf[..head_end]) else {
-        return write_h1_status(stream, "400 Bad Request");
+        return write_h1_status(stream, STATUS_BAD_REQUEST);
     };
     if let Some((web, _)) = web {
         if !serves_dns(
@@ -128,7 +129,7 @@ where
         && path_only != OHTTP_GATEWAY_PATH.as_bytes()
         && !ohttp.is_some_and(|ohttp| ohttp.relays(path_only))
     {
-        return write_h1_status(stream, "404 Not Found");
+        return write_h1_status(stream, "404");
     }
 
     let received = &buf[head_end + 4..];
@@ -139,17 +140,17 @@ where
                 Err(status) => return write_h1_status(stream, status),
             };
             let Some(body) = read_h1_body(stream, received, length)? else {
-                return write_h1_status(stream, "400 Bad Request");
+                return write_h1_status(stream, STATUS_BAD_REQUEST);
             };
             Some(body)
         }
         b"GET" => {
             if head.content_length.is_some_and(|length| length != 0) || !received.is_empty() {
-                return write_h1_status(stream, "400 Bad Request");
+                return write_h1_status(stream, STATUS_BAD_REQUEST);
             }
             get_dns_param(head.target)
         }
-        _ => return write_h1_status(stream, "405 Method Not Allowed"),
+        _ => return write_h1_status(stream, STATUS_METHOD_NOT_ALLOWED),
     };
 
     let body_of = |kind| {
@@ -179,7 +180,7 @@ where
         Route::Drop => return Ok(()),
     }
     let Some(token) = token else {
-        return write_h1_status(stream, "404 Not Found");
+        return write_h1_status(stream, "404");
     };
 
     match query {
@@ -187,11 +188,11 @@ where
             Ok(Some(answer)) if answer.body.len() <= MAX_H2_RESPONSE => {
                 write_h1_response(stream, &answer.body, answer.max_age)
             }
-            Ok(Some(_)) => write_h1_status(stream, "502 Bad Gateway"),
+            Ok(Some(_)) => write_h1_status(stream, STATUS_BAD_GATEWAY),
             Ok(None) => Ok(()),
-            Err(status) => write_h1_status(stream, &h1_status_line(status)),
+            Err(status) => write_h1_status(stream, status),
         },
-        _ => write_h1_status(stream, "400 Bad Request"),
+        _ => write_h1_status(stream, STATUS_BAD_REQUEST),
     }
 }
 
@@ -306,11 +307,11 @@ impl<'a> H1Head<'a> {
             self.content_type,
             Some(Media::Dns | Media::Oblivious | Media::OhttpRequest)
         ) {
-            return Err("415 Unsupported Media Type");
+            return Err(STATUS_UNSUPPORTED_MEDIA_TYPE);
         }
-        let length = self.content_length.ok_or("411 Length Required")?;
+        let length = self.content_length.ok_or("411")?;
         if length > MAX_H1_BODY {
-            return Err("413 Payload Too Large");
+            return Err("413");
         }
         Ok(length)
     }
@@ -340,67 +341,92 @@ fn read_h1_body<S: Read>(
 }
 
 fn write_h1_response<S: Write>(stream: &mut S, body: &[u8], max_age: u32) -> Result<(), H2Error> {
-    let head = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: {}\r\nCache-Control: {}\r\nConnection: close\r\n\r\n",
-        body.len(),
-        DohCacheControl(max_age)
-    );
-    stream.write_all(head.as_bytes()).map_err(|_| H2Error::Io)?;
-    stream.write_all(body).map_err(|_| H2Error::Io)?;
-    Ok(())
+    let cache_control = DohCacheControl(max_age).value();
+    let fields = [
+        ("Content-Type", "application/dns-message"),
+        ("Cache-Control", cache_control.as_str()),
+    ];
+    write_h1(stream, "200", fields.into_iter(), body)
 }
 
 fn write_h1_app_response<S: Write>(stream: &mut S, response: AppResponse) -> Result<(), H2Error> {
     match response {
-        AppResponse::Status(status) => write_h1_status(stream, &h1_status_line(status)),
+        AppResponse::Status(status) => write_h1_status(stream, status),
         AppResponse::Dns(answer) => write_h1_response(stream, &answer.body, answer.max_age),
-        AppResponse::Http(reply) => write_h1_reply(stream, reply),
+        AppResponse::Http(reply) => write_h1(
+            stream,
+            &reply.status,
+            field_pairs(&reply.fields),
+            &reply.body,
+        ),
         // Every HTTP/1.1 response here closes the connection, which then carries nothing else.
         AppResponse::Reset => Ok(()),
     }
 }
 
-fn write_h1_reply<S: Write>(stream: &mut S, reply: HttpReply) -> Result<(), H2Error> {
-    let mut head = format!("HTTP/1.1 {}\r\n", h1_status_line(&reply.status));
-    for (name, value) in &reply.fields {
-        head.push_str(&format!("{name}: {value}\r\n"));
-    }
-    head.push_str(&format!(
-        "Content-Length: {}\r\nConnection: close\r\n\r\n",
-        reply.body.len()
-    ));
-    stream.write_all(head.as_bytes()).map_err(|_| H2Error::Io)?;
-    stream.write_all(&reply.body).map_err(|_| H2Error::Io)
+fn write_h1_status<S: Write>(stream: &mut S, status: &str) -> Result<(), H2Error> {
+    // A 405 must list the accepted methods, or the client cannot know what to retry with.
+    let allow = (status == STATUS_METHOD_NOT_ALLOWED).then_some(("Allow", ALLOWED_METHODS));
+    write_h1(stream, status, allow.into_iter(), &[])
 }
 
-/// HTTP/1.1 status line text after the version. Clients read only the code.
-fn h1_status_line(status: &str) -> String {
-    let reason = match status {
+/// Writes a response that closes the connection. It goes out in one write, because a TLS stream
+/// seals each write in records of its own.
+fn write_h1<'f, S: Write>(
+    stream: &mut S,
+    status: &str,
+    fields: impl Iterator<Item = (&'f str, &'f str)> + Clone,
+    body: &[u8],
+) -> Result<(), H2Error> {
+    let length = StackStr::<20>::new(body.len());
+    let last = [("Content-Length", length.as_str()), ("Connection", "close")];
+    let reason = reason(status);
+    let line = |(name, value): (&str, &str)| name.len() + ": ".len() + value.len() + 2;
+    let mut response = Vec::with_capacity(
+        "HTTP/1.1 ".len()
+            + status.len()
+            + 1
+            + reason.len()
+            + 2
+            + fields.clone().map(line).sum::<usize>()
+            + last.into_iter().map(line).sum::<usize>()
+            + 2
+            + body.len(),
+    );
+    for part in ["HTTP/1.1 ", status, " ", reason, "\r\n"] {
+        response.extend_from_slice(part.as_bytes());
+    }
+    let mut put = |(name, value): (&str, &str)| {
+        for part in [name, ": ", value, "\r\n"] {
+            response.extend_from_slice(part.as_bytes());
+        }
+    };
+    fields.for_each(&mut put);
+    last.into_iter().for_each(put);
+    response.extend_from_slice(b"\r\n");
+    response.extend_from_slice(body);
+    stream.write_all(&response).map_err(|_| H2Error::Io)
+}
+
+/// The reason phrase after a status code. Clients read only the code.
+fn reason(status: &str) -> &'static str {
+    match status {
         "200" => "OK",
         "400" => "Bad Request",
         "401" => "Unauthorized",
         "403" => "Forbidden",
         "404" => "Not Found",
+        "405" => "Method Not Allowed",
+        "411" => "Length Required",
+        "413" => "Payload Too Large",
         "415" => "Unsupported Media Type",
         "422" => "Unprocessable Content",
         "429" => "Too Many Requests",
+        "431" => "Request Header Fields Too Large",
         "502" => "Bad Gateway",
         "504" => "Gateway Timeout",
         _ => "Error",
-    };
-    format!("{status} {reason}")
-}
-
-fn write_h1_status<S: Write>(stream: &mut S, status: &str) -> Result<(), H2Error> {
-    // A 405 must list the accepted methods, or the client cannot know what to retry with.
-    let allow = if status.starts_with(STATUS_METHOD_NOT_ALLOWED) {
-        format!("Allow: {ALLOWED_METHODS}\r\n")
-    } else {
-        String::new()
-    };
-    let head =
-        format!("HTTP/1.1 {status}\r\n{allow}Content-Length: 0\r\nConnection: close\r\n\r\n");
-    stream.write_all(head.as_bytes()).map_err(|_| H2Error::Io)
+    }
 }
 
 fn trim_cr(line: &[u8]) -> &[u8] {

@@ -448,14 +448,12 @@ impl Connection {
     }
 
     pub fn send_dns_message_owned(&mut self, id: u64, mut dns: Vec<u8>) -> Result<(), QuicError> {
-        if dns.is_empty() || dns.len() > u16::MAX as usize {
-            return Err(QuicError::Frame);
-        }
+        let prefix = crate::doq::length_prefix(&dns).ok_or(QuicError::Frame)?;
         let length = dns.len();
         dns.reserve_exact(2);
         dns.resize(length + 2, 0);
         dns.copy_within(..length, 2);
-        dns[..2].copy_from_slice(&(length as u16).to_be_bytes());
+        dns[..2].copy_from_slice(&prefix);
         self.send_stream_owned(id, dns, true)
     }
 

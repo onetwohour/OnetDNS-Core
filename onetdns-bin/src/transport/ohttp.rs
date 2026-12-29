@@ -164,7 +164,7 @@ mod tests {
                 )],
                 content: dns.try_encode().unwrap(),
             }
-            .encode()
+            .encode(1)
         };
         let answer = |dns: &onetdns_proto::Message, status: Option<&'static str>| {
             let conn = OhttpConn {

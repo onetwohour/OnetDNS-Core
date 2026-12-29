@@ -612,7 +612,7 @@ fn ohttp_requests_resolve_through_the_doh_listener() {
         };
         let (encapsulated, client) = KeyConfig::from_keys(&keys)
             .unwrap()
-            .encapsulate(&request.encode())
+            .encapsulate(&request.encode(1))
             .unwrap();
         let (head, body) = https_post_path_h1(
             l.addr(),
@@ -919,7 +919,7 @@ fn ohttp_relay_passes_requests_to_its_gateway() {
         )],
         content: query.try_encode().unwrap(),
     }
-    .encode();
+    .encode(1);
     let send = |relay: SocketAddr, path: &str, keys: &[u8]| {
         let (encapsulated, client) = KeyConfig::from_keys(keys)
             .unwrap()

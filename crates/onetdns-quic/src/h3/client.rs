@@ -123,8 +123,8 @@ impl H3Client {
 
     /// One malformed response closes the connection: the next response from that upstream on it
     /// cannot be trusted either.
-    fn try_extract(&mut self, id: u64, buf: &[u8]) -> Result<(), QuicError> {
-        match extract_dns_response(&mut self.decoder, buf) {
+    fn try_extract(&mut self, id: u64, response: Vec<u8>) -> Result<(), QuicError> {
+        match extract_dns_response(&mut self.decoder, response) {
             Extracted::Done(response) => {
                 self.in_flight.remove(&id);
                 self.ready.push_back((id, response));
@@ -212,7 +212,7 @@ impl H3Client {
             extend_within(&mut response, &data, MAX_H3_STREAM_BUFFER);
         }
         if fin {
-            self.try_extract(id, &response)
+            self.try_extract(id, response)
         } else {
             self.resp.insert(id, response);
             Ok(())

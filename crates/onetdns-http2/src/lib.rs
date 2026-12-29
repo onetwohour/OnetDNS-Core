@@ -14,6 +14,10 @@ pub mod server;
 pub(crate) mod table;
 pub(crate) mod wire;
 
+#[cfg(test)]
+#[global_allocator]
+static ALLOCATOR: onetdns_core::test_alloc::Counting = onetdns_core::test_alloc::Counting;
+
 pub use client::{H2Client, H2Connection, H2Response, ObliviousMedia};
 pub use fields::Fields;
 pub use server::{

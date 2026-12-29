@@ -285,7 +285,7 @@ pub(crate) fn exchange(
     else {
         return Err(ForwardError::BadResponse);
     };
-    let mut doh = Bhttp {
+    let doh = Bhttp {
         control: Control::Request {
             method: b"POST".to_vec(),
             scheme: b"https".to_vec(),
@@ -301,8 +301,7 @@ pub(crate) fn exchange(
         ],
         content: query,
     }
-    .encode();
-    doh.resize(doh.len().next_multiple_of(REQUEST_PADDING_BLOCK), 0);
+    .encode(REQUEST_PADDING_BLOCK);
     let (message, pending) = config
         .encapsulate(&doh)
         .map_err(|_| ForwardError::BadResponse)?;

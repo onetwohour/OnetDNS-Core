@@ -146,12 +146,12 @@ fn relayed_route(reply: ObliviousReply, message: fn(Vec<u8>) -> HttpReply, max: 
         ObliviousReply::Drop => return Route::Drop,
         ObliviousReply::Unanswered => AppResponse::Reset,
         ObliviousReply::TargetStatus(status) => AppResponse::Http(HttpReply::proxy_status(
-            status.to_string(),
-            format!("received-status={status}"),
+            status.to_string().into(),
+            format_args!("received-status={status}"),
         )),
         ObliviousReply::ProxyError { status, error } => AppResponse::Http(HttpReply::proxy_status(
-            status.to_string(),
-            format!("error={error}"),
+            status.into(),
+            format_args!("error={error}"),
         )),
     };
     Route::Respond(response)

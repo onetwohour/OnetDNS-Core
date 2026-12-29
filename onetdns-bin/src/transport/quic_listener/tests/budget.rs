@@ -16,7 +16,8 @@ fn waiting_queries_hold_their_connections_charge_until_answered() {
         taken: taken.into(),
         release: released.into(),
     };
-    let pool = WorkerPool::new(Arc::new(resolver), 1, None).unwrap();
+    // Otherwise each held query takes one of the extra worker places all tests share.
+    let pool = WorkerPool::<Probe>::without_extras(Arc::new(resolver), 1).unwrap();
     let mut charged = 0;
     let entry = table.conns.get_mut(&SERVER_KEY).unwrap();
     let ConnState::Open(conn) = &mut entry.state else {
@@ -36,7 +37,7 @@ fn waiting_queries_hold_their_connections_charge_until_answered() {
     for stream_id in (0..512).map(|n| n * 4) {
         let job = query_job(&intake, stream_id);
         charged += job.held();
-        assert!(intake.submit::<Probe>(conn, job), "질의를 받지 않았습니다");
+        assert!(intake.submit(conn, job), "질의를 받지 않았습니다");
         if stream_id == 0 {
             held.recv_timeout(Duration::from_secs(5)).unwrap();
         }
@@ -79,7 +80,7 @@ fn a_query_past_its_share_of_a_full_budget_closes_the_connection() {
     let holds = ConnEntry::<Connection>::holds(&server);
     let budget = Arc::new(Budget::new(holds));
     let mut table = conn_table::<Probe>(server, peer, budget.clone(), 0);
-    let pool = WorkerPool::new(Arc::new(Idle(false)), 1, None).unwrap();
+    let pool = WorkerPool::<Probe>::new(Arc::new(Idle(false)), 1, None).unwrap();
     let entry = table.conns.get_mut(&SERVER_KEY).unwrap();
     let ConnState::Open(conn) = &mut entry.state else {
         unreachable!()
@@ -95,10 +96,7 @@ fn a_query_past_its_share_of_a_full_budget_closes_the_connection() {
         pool: &pool,
     };
     let job = query_job(&intake, 0);
-    assert!(
-        !intake.submit::<Probe>(conn, job),
-        "몫을 넘는 질의를 받았습니다"
-    );
+    assert!(!intake.submit(conn, job), "몫을 넘는 질의를 받았습니다");
     assert_eq!(entry.inflight, 0);
     assert_eq!(budget.used(), holds);
     assert_eq!(
@@ -120,7 +118,7 @@ fn a_query_taken_from_its_connection_is_charged_once() {
     let job_bytes = onetdns_core::workers::waiting_bytes::<QueryJob>() + query.capacity();
     let budget = Arc::new(Budget::new(with_query + job_bytes - 1));
     let mut table = conn_table::<Probe>(server, peer, budget, 0);
-    let pool = WorkerPool::new(Arc::new(Idle(false)), 1, None).unwrap();
+    let pool = WorkerPool::<Probe>::new(Arc::new(Idle(false)), 1, None).unwrap();
     let entry = table.conns.get_mut(&SERVER_KEY).unwrap();
     // As the last settle left it, before the query was taken.
     assert!(entry.memory.refresh(with_query));
@@ -143,7 +141,7 @@ fn a_query_taken_from_its_connection_is_charged_once() {
     };
     assert_eq!(job.held(), job_bytes);
     assert!(
-        intake.submit::<Probe>(conn, job),
+        intake.submit(conn, job),
         "연결에서 꺼낸 질의를 연결과 질의에 두 번 청구했습니다"
     );
 }
@@ -337,8 +335,7 @@ fn answers_to_a_spent_budget_close_only_the_connections_they_need_to() {
             conn_key,
             epoch,
             stream_id: 0,
-            wire: Some(answer.clone()),
-            max_age: 0,
+            outcome: answered::<Doq>(answer.clone()),
             charge: QueryCharge::new(table.conns[&conn_key].memory.clone()),
         })
         .collect();

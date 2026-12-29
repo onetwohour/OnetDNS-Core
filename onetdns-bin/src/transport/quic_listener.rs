@@ -168,21 +168,22 @@ pub(crate) enum Abandon {
     ExcessiveLoad,
 }
 
-/// What differs between DoQ and DoH3 listeners.
-pub(crate) trait QuicService: Send + 'static {
+/// What differs between DoQ and DoH3 listeners. Workers read queries and frame answers by the
+/// service's [`qworker::Codec`].
+pub(crate) trait QuicService: qworker::Codec + Send + Sized + 'static {
     type Conn: ServerConn;
     const NAME: &'static str;
     /// Checks requests `recv_datagram` completed and hands them to workers or answers at once.
     /// Called on open connections only; a connection that becomes unusable is closed here, and the
     /// listener keeps it until its closing period ends.
-    fn dispatch(&self, conn: &mut Self::Conn, intake: &mut Intake<'_>);
-    /// Called on open connections only. `max_age` is ignored by transports without HTTP.
-    fn send_answer(
-        conn: &mut Self::Conn,
-        stream_id: u64,
-        wire: Vec<u8>,
-        max_age: u32,
-    ) -> Result<(), QuicError>;
+    fn dispatch(&self, conn: &mut Self::Conn, intake: &mut Intake<'_, Self>);
+    /// Sends what a worker framed. Called on open connections only.
+    fn send_answer(conn: &mut Self::Conn, stream_id: u64, answer: Vec<u8>)
+        -> Result<(), QuicError>;
+    /// Refuses a query that broke the transport's rules, telling the peer `reason`. Called on open
+    /// connections only.
+    fn refuse(conn: &mut Self::Conn, stream_id: u64, reason: &'static str)
+        -> Result<(), QuicError>;
     /// Ends a request that gets no answer, which frees its stream for the peer's next query.
     /// Called on open connections only.
     fn cancel(conn: &mut Self::Conn, stream_id: u64) -> Result<(), QuicError>;
@@ -214,7 +215,7 @@ pub(crate) fn connection_survives<S: QuicService>(
 
 /// Hands requests from one connection to workers, tagged with the connection key and epoch so a
 /// late answer for a finished connection can be dropped.
-pub(crate) struct Intake<'a> {
+pub(crate) struct Intake<'a, S: QuicService> {
     key: ConnKey,
     /// The validated peer address.
     peer: SocketAddr,
@@ -223,10 +224,10 @@ pub(crate) struct Intake<'a> {
     flow: &'a mut Flow,
     lease: &'a Arc<QuicMemoryLease>,
     largest: &'a mut Largest,
-    pool: &'a WorkerPool,
+    pool: &'a WorkerPool<S>,
 }
 
-impl Intake<'_> {
+impl<S: QuicService> Intake<'_, S> {
     pub(crate) fn key(&self) -> ConnKey {
         self.key
     }
@@ -250,7 +251,7 @@ impl Intake<'_> {
     /// or an answer is larger than any before it, or when the budget filled after the streams were
     /// allowed. The query has left the connection, so the connection is charged what it holds
     /// without it first.
-    pub(crate) fn submit<S: QuicService>(&mut self, conn: &mut S::Conn, mut job: QueryJob) -> bool {
+    pub(crate) fn submit(&mut self, conn: &mut S::Conn, mut job: QueryJob) -> bool {
         if !self.lease.refresh(ConnEntry::<S::Conn>::holds(conn)) || !job.charge.set(job.held()) {
             observe::record_error(
                 S::NAME,
@@ -434,7 +435,7 @@ struct Listener<S: QuicService> {
     service: S,
     socket: Socket,
     tls: Arc<onetdns_core::SnapshotCell<ServerConfig>>,
-    pool: WorkerPool,
+    pool: WorkerPool<S>,
     /// Source of the datagram a worker sends to wake the loop.
     wake_source: SocketAddr,
     /// Datagrams from these addresses are dropped without any reply.

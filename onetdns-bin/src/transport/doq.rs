@@ -1,5 +1,6 @@
 //! DoQ listener: one query per QUIC stream. quic_listener accepts and keeps connections; this
-//! checks queries, hands them to workers, and writes responses to streams.
+//! hands queries to workers, says how they check a query and frame its answer, and writes what
+//! they made to streams.
 
 use std::io;
 use std::net::UdpSocket;
@@ -11,9 +12,8 @@ use onetdns_quic::{doq, Connection, QuicError};
 use onetdns_runtime::Transport as RtTransport;
 use onetdns_tls::ServerConfig;
 
-use super::observe;
 use super::quic_listener::{self, Abandon, Intake, QuicCommon, QuicListener, QuicService};
-use super::qworker::QueryJob;
+use super::qworker::{Codec, QueryJob, Refusal};
 use crate::native::NativeServer;
 
 /// Serves DoQ on `socket`, already bound.
@@ -46,41 +46,35 @@ fn doq_protocol_error(req: &Message) -> Option<&'static str> {
 
 pub(crate) struct Doq;
 
+impl Codec for Doq {
+    fn refusal(request: &Message) -> Option<Refusal> {
+        let reason = doq_protocol_error(request)?;
+        Some(Refusal {
+            stage: "doq_protocol_error",
+            reason,
+        })
+    }
+
+    fn frame(head: &mut Vec<u8>, dns: &mut [u8], _max_age: u32) -> bool {
+        let Some(length) = doq::length_prefix(dns) else {
+            return false;
+        };
+        // Forced on every answer, so no path can send a non-zero ID.
+        if let Some(id) = dns.get_mut(..2) {
+            id.fill(0);
+        }
+        head.extend_from_slice(&length);
+        true
+    }
+}
+
 impl QuicService for Doq {
     type Conn = Connection;
     const NAME: &'static str = "doq";
 
-    fn dispatch(&self, conn: &mut Connection, intake: &mut Intake<'_>) {
+    fn dispatch(&self, conn: &mut Connection, intake: &mut Intake<'_, Self>) {
         while conn.next_reset().is_some() {}
         while let Some((stream_id, query)) = conn.next_stream_request() {
-            let req = match Message::parse(&query) {
-                Ok(req) if !req.header.response => req,
-                Ok(_) => {
-                    observe::record_error(
-                        Self::NAME,
-                        "dns_response_as_query",
-                        Some(intake.peer()),
-                        "unsolicited DNS response",
-                    );
-                    conn.close(doq::PROTOCOL_ERROR, "unsolicited DNS response");
-                    return;
-                }
-                Err(error) => {
-                    observe::record_error(Self::NAME, "dns_parse", Some(intake.peer()), error);
-                    conn.close(doq::PROTOCOL_ERROR, "malformed DNS message");
-                    return;
-                }
-            };
-            if let Some(reason) = doq_protocol_error(&req) {
-                observe::record_error(
-                    Self::NAME,
-                    "doq_protocol_error",
-                    Some(intake.peer()),
-                    reason,
-                );
-                conn.close(doq::PROTOCOL_ERROR, reason);
-                return;
-            }
             let job = QueryJob {
                 conn_key: intake.key(),
                 epoch: intake.epoch(),
@@ -92,7 +86,7 @@ impl QuicService for Doq {
                 token: None,
                 charge: intake.charge(),
             };
-            if !intake.submit::<Self>(conn, job) {
+            if !intake.submit(conn, job) {
                 return;
             }
         }
@@ -101,14 +95,15 @@ impl QuicService for Doq {
     fn send_answer(
         conn: &mut Connection,
         stream_id: u64,
-        mut wire: Vec<u8>,
-        _max_age: u32,
+        answer: Vec<u8>,
     ) -> Result<(), QuicError> {
-        // Forced on send too, so no path can send a non-zero ID.
-        if let Some(id) = wire.get_mut(..2) {
-            id.fill(0);
-        }
-        conn.send_dns_message_owned(stream_id, wire)
+        conn.send_stream_owned(stream_id, answer, true)
+    }
+
+    /// RFC 9250 makes a query that breaks its rules fatal to the connection.
+    fn refuse(conn: &mut Connection, _: u64, reason: &'static str) -> Result<(), QuicError> {
+        conn.close(doq::PROTOCOL_ERROR, reason);
+        Ok(())
     }
 
     /// A query the server chose not to answer is no internal error, so its stream ends with
@@ -582,6 +577,21 @@ mod tests {
             doq_protocol_error(&keepalive).is_some(),
             "edns-tcp-keepalive는 TCP 전용이라 QUIC에서는 오류다"
         );
+    }
+
+    #[test]
+    fn a_doq_answer_goes_out_with_id_zero() {
+        let mut answer = Message::query(
+            0x4242,
+            ApName::from_str("allowed.test").unwrap(),
+            RecordType::A,
+        )
+        .try_encode()
+        .unwrap();
+        let mut head = Vec::new();
+        assert!(Doq::frame(&mut head, &mut answer, 0));
+        assert_eq!(head, u16::try_from(answer.len()).unwrap().to_be_bytes());
+        assert_eq!(answer[..2], [0, 0], "RFC 9250: QUIC 위 메시지 ID는 0");
     }
 
     #[test]

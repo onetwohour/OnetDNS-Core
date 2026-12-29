@@ -288,9 +288,12 @@ fn read_final_head(
 
 /// Same strictness as requests: frame order, duplicate status, and length match. A response is
 /// interim responses, the final response, the body, and at most one trailer section. A well-formed
-/// final response is a result even without a DNS message.
-pub(super) fn extract_dns_response(dec: &mut qpack::Decoder, buf: &[u8]) -> Extracted<H3Response> {
-    let Some(mut frames) = parse_frames(buf) else {
+/// final response is a result even without a DNS message. A DNS message is taken in `message`.
+pub(super) fn extract_dns_response(
+    dec: &mut qpack::Decoder,
+    mut message: Vec<u8>,
+) -> Extracted<H3Response> {
+    let Some(mut frames) = parse_frames(&message) else {
         return Extracted::Fatal(H3Error::FrameError);
     };
     if let Err(error) = check_message_frames(frames.clone(), Role::Client) {
@@ -302,7 +305,7 @@ pub(super) fn extract_dns_response(dec: &mut qpack::Decoder, buf: &[u8]) -> Extr
         Err(outcome) => return outcome,
     };
     let mut trailer_seen = false;
-    let mut body = Vec::new();
+    let mut body_len = 0;
     for (t, payload) in frames {
         match t {
             FRAME_HEADERS | FRAME_DATA if trailer_seen => {
@@ -316,24 +319,42 @@ pub(super) fn extract_dns_response(dec: &mut qpack::Decoder, buf: &[u8]) -> Extr
                 }
                 trailer_seen = true;
             }
-            FRAME_DATA => body.extend_from_slice(payload),
+            FRAME_DATA => body_len += payload.len(),
             _ => {}
         }
     }
-    if head
-        .content_length
-        .is_some_and(|length| length != body.len())
-    {
+    if head.content_length.is_some_and(|length| length != body_len) {
         return Extracted::Bad;
     }
-    if head.status == 200 && head.dns_content_type && body.len() <= MAX_DNS_BODY {
+    if head.status == 200 && head.dns_content_type && body_len <= MAX_DNS_BODY {
+        keep_data(&mut message);
         Extracted::Done(H3Response::Dns {
-            body,
+            body: message,
             age: head.age,
         })
     } else {
         Extracted::Done(H3Response::NotDns(head.status))
     }
+}
+
+/// Moves the payloads of the DATA frames in a whole message to its front, in order, and drops the
+/// rest, so the body needs no buffer of its own.
+fn keep_data(message: &mut Vec<u8>) {
+    let (mut read, mut kept) = (0, 0);
+    loop {
+        let mut frames = Frames::new(&message[read..]);
+        let Some((frame_type, payload)) = frames.next() else {
+            break;
+        };
+        let end = message.len() - frames.unread();
+        let start = end - payload.len();
+        if frame_type == FRAME_DATA {
+            message.copy_within(start..end, kept);
+            kept += end - start;
+        }
+        read = end;
+    }
+    message.truncate(kept);
 }
 
 /// Looks only at the complete frames received and decodes up to the final response headers, not the
@@ -381,19 +402,21 @@ pub(super) fn encode_message(headers: &[(&[u8], &[u8])], body: &[u8]) -> Vec<u8>
     message
 }
 
-/// encode_message for a body in its own buffer, which then carries the whole message: the frames
-/// before the body are written after it and rotated in front.
-pub(super) fn encode_message_owned(headers: &[(&[u8], &[u8])], mut body: Vec<u8>) -> Vec<u8> {
-    let body_len = body.len();
-    body.reserve(head_capacity(headers, body_len));
-    push_headers_frame(&mut body, headers);
-    if body_len > 0 {
-        varint::write(&mut body, FRAME_DATA);
-        varint::write(&mut body, body_len as u64);
-    }
-    let head_len = body.len() - body_len;
-    body.rotate_right(head_len);
-    body
+/// Appends what goes before a DoH answer of `dns_len` bytes on its request stream: the response
+/// head and the header of the DATA frame the answer fills. The answer follows as it is, and none
+/// of it depends on the connection, so a response can be encoded on any thread. `max_age` is the
+/// HTTP freshness lifetime; RFC 8484 caps it at the smallest TTL in the answer section, so the
+/// caller computes it.
+pub fn answer_head(out: &mut Vec<u8>, dns_len: usize, max_age: u32) {
+    let cache_control = onetdns_http2::DohCacheControl(max_age).value();
+    let headers: [(&[u8], &[u8]); 3] = [
+        (b":status", b"200"),
+        (b"content-type", b"application/dns-message"),
+        (b"cache-control", cache_control.as_str().as_bytes()),
+    ];
+    push_headers_frame(out, &headers);
+    varint::write(out, FRAME_DATA);
+    varint::write(out, dns_len as u64);
 }
 
 #[cfg(test)]

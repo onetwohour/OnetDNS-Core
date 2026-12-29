@@ -8,9 +8,7 @@ use onetdns_http2::server::{ALLOWED_METHODS, STATUS_BAD_REQUEST, STATUS_METHOD_N
 
 use super::control::{send_critical, Control};
 use super::frames::{encode_frame, FRAME_GOAWAY};
-use super::message::{
-    encode_message, encode_message_owned, extract_dns_request, Extracted, H3DnsRequest,
-};
+use super::message::{answer_head, encode_message, extract_dns_request, Extracted, H3DnsRequest};
 use super::{
     close_on_stream_error, H3Error, H3_REQUEST_CANCELLED, H3_REQUEST_REJECTED, MAX_H3_STREAM_BUFFER,
 };
@@ -221,26 +219,18 @@ impl H3Connection {
             .collect()
     }
 
+    /// See [`answer_head`] for `max_age`.
     pub fn send_response(&mut self, id: u64, dns: &[u8], max_age: u32) -> Result<(), QuicError> {
-        self.send_response_owned(id, dns.to_vec(), max_age)
+        let mut response = Vec::new();
+        answer_head(&mut response, dns.len(), max_age);
+        response.extend_from_slice(dns);
+        self.send_encoded_response(id, response)
     }
 
-    /// `max_age` is the HTTP freshness lifetime. RFC 8484 caps it at the smallest TTL in the answer
-    /// section, so the caller computes it.
-    pub fn send_response_owned(
-        &mut self,
-        id: u64,
-        dns: Vec<u8>,
-        max_age: u32,
-    ) -> Result<(), QuicError> {
-        let cache_control = onetdns_http2::DohCacheControl(max_age).value();
-        let headers: [(&[u8], &[u8]); 3] = [
-            (b":status", b"200"),
-            (b"content-type", b"application/dns-message"),
-            (b"cache-control", cache_control.as_str().as_bytes()),
-        ];
-        self.conn
-            .send_stream_owned(id, encode_message_owned(&headers, dns), true)
+    /// Sends on request stream `id` a response that is a DNS answer after what [`answer_head`]
+    /// wrote for it.
+    pub fn send_encoded_response(&mut self, id: u64, response: Vec<u8>) -> Result<(), QuicError> {
+        self.conn.send_stream_owned(id, response, true)
     }
 
     /// Ends request `id` without a response, as RFC 9114 has a server end a request it processed

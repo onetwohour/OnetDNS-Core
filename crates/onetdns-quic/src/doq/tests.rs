@@ -94,3 +94,11 @@ fn a_query_cancelled_before_it_is_sent_never_reaches_the_server() {
     assert_eq!(server.take_stream_requests(), []);
     assert_eq!(server.take_resets(), [(cancelled, REQUEST_CANCELLED)]);
 }
+
+#[test]
+fn only_a_message_two_bytes_can_measure_gets_a_length() {
+    assert_eq!(length_prefix(&[]), None);
+    assert_eq!(length_prefix(&[7]), Some([0, 1]));
+    assert_eq!(length_prefix(&[0; u16::MAX as usize]), Some([0xFF, 0xFF]));
+    assert_eq!(length_prefix(&[0; u16::MAX as usize + 1]), None);
+}
