@@ -1,7 +1,7 @@
 use super::*;
 use std::sync::Arc;
 
-use crate::cert::{CertificateMsg, CertificateVerify};
+use crate::cert::{CertificateList, CertificateVerify};
 use crate::config::{ClientConfig, ServerConfig};
 use crate::engine::testing::{
     make_server_cfg, resumable_pair, resuming_client, rewrite_messages, run_handshake, test_client,
@@ -821,9 +821,8 @@ fn quic_engine_client_certificate_rules() {
     let flight = client.take_crypto();
     let messages = handshake_messages(&flight[0].1);
     assert_eq!(messages[0].msg_type, HandshakeType::Certificate);
-    assert!(CertificateMsg::parse(&messages[0].body)
+    assert!(CertificateList::tls13(&messages[0].body)
         .unwrap()
-        .entries
         .is_empty());
     assert_eq!(
         messages.get(1).map(|message| message.msg_type),

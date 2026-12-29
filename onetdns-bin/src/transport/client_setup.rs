@@ -199,9 +199,10 @@ impl Endpoints {
                     .find(|name| !name.starts_with('*'))
                     .map(|name| name.to_ascii_lowercase());
             }
-            let trusted = hostname
-                .as_deref()
-                .is_some_and(|name| onetdns_tls::verify_chain(&parsed, store, name, now).is_ok());
+            let trusted = hostname.as_deref().is_some_and(|name| {
+                let chain = served.chain.iter().map(Vec::as_slice);
+                onetdns_tls::verify_chain(chain, store, name, now).is_ok()
+            });
             certificate = Some(ServedCertificate {
                 der: served.chain,
                 parsed,

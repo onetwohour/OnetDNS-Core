@@ -31,7 +31,7 @@ pub mod x509;
 
 pub use aead::{Aead, RecordCrypto};
 pub use cert::CertificateRequestMsg;
-pub use cert::{certificate_verify_content, verify_signature, CertificateMsg, CertificateVerify};
+pub use cert::{certificate_verify_content, verify_signature, CertificateList, CertificateVerify};
 pub use config::{
     pkcs8_public_key, signer_from_pkcs8_der, ClientCert, ClientConfig, InsecureVerifier,
     ServerConfig, ServerResumption,
@@ -57,9 +57,12 @@ pub use x509::X509;
 /// one more CRLF between certificates: what fits one Certificate message, in base64 padded per
 /// certificate at 64 characters a line.
 pub const MAX_CHAIN_PEM: u64 = {
-    let entries = cert::MAX_CERTIFICATE_ENTRIES as u64;
     let message = handshake::HandshakeType::Certificate.max_len() as u64;
-    let base64 = (4 * (message + 2 * entries)).div_ceil(3);
+    // Lengths take four bytes of the message and five per certificate, which holds at least one
+    // byte; armor costs more than DER, so the most certificates make the longest PEM.
+    let entries = (message - 4) / 6;
+    let der = message - 4 - 5 * entries;
+    let base64 = (4 * (der + 2 * entries)).div_ceil(3);
     let lines = base64 / 64 + entries;
     let armor = "-----BEGIN CERTIFICATE-----\r\n-----END CERTIFICATE-----\r\n\r\n".len() as u64;
     base64 + 2 * lines + entries * armor

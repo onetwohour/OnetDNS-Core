@@ -7,7 +7,7 @@ use zeroize::Zeroizing;
 use super::{send, Level, Secret, SecretPair, EXT_QUIC_TRANSPORT_PARAMETERS};
 use crate::cert::{
     certificate_message, certificate_request_message, certificate_verify_content,
-    certificate_verify_message, CertificateMsg, CertificateVerify, REQUESTED_SIGNATURE_SCHEMES,
+    certificate_verify_message, CertificateList, CertificateVerify, REQUESTED_SIGNATURE_SCHEMES,
 };
 use crate::config::{server_config_wire_is_valid, ServerConfig};
 use crate::handshake::{HandshakeMsg, HandshakeReader, HandshakeType};
@@ -506,19 +506,13 @@ impl ServerHandshake {
     }
 
     fn on_client_certificate(&mut self, msg: &HandshakeMsg) -> Result<(), TlsError> {
-        let ccert = CertificateMsg::parse(&msg.body)?;
-
-        if ccert.entries.is_empty() {
+        let certificates = CertificateList::tls13(&msg.body)?;
+        if certificates.is_empty() {
             return Err(TlsError::CertificateRequired);
         }
-        let chain: Vec<X509> = ccert
-            .entries
-            .iter()
-            .map(|e| X509::parse(&e.cert_data))
-            .collect::<Result<_, _>>()?;
         let store = self.cfg.client_ca.as_ref().ok_or(TlsError::Internal)?;
-        crate::trust::verify_client_chain(&chain, store, now_epoch())?;
-        self.client_cert = Some(chain.first().ok_or(TlsError::Internal)?.clone());
+        let leaf = crate::trust::verify_client_chain(certificates.iter(), store, now_epoch())?;
+        self.client_cert = Some(leaf);
         let transcript = self.transcript.as_mut().ok_or(TlsError::Internal)?;
         transcript.update(&msg.encode());
         self.state = SState::ExpectClientCertVerify;

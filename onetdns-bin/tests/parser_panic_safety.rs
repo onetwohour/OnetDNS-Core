@@ -427,7 +427,7 @@ fn parsers_never_panic_on_malformed_input() {
             _ => tls_handshake(&mut rng),
         };
         {
-            use onetdns_tls::cert::{CertificateMsg, CertificateRequestMsg, CertificateVerify};
+            use onetdns_tls::cert::{CertificateList, CertificateRequestMsg, CertificateVerify};
             use onetdns_tls::handshake::HandshakeMsg;
             use onetdns_tls::msg::{ClientHello, Extension, NewSessionTicket, ServerHello};
             use onetdns_tls::record::TlsRecord;
@@ -440,13 +440,13 @@ fn parsers_never_panic_on_malformed_input() {
                 let _ = ServerHello::parse(t);
                 let _ = Extension::parse_list(t);
                 let _ = NewSessionTicket::parse(t);
-                let _ = CertificateMsg::parse(t);
+                let _ = CertificateList::tls13(t).map(|list| list.iter().count());
+                let _ = CertificateList::tls12(t).map(|list| list.iter().count());
                 let _ = CertificateRequestMsg::parse(t);
                 let _ = CertificateVerify::parse(t);
                 let _ = X509::parse(t);
 
                 let _ = onetdns_tls::tls12::parse_server_key_exchange(t);
-                let _ = onetdns_tls::tls12::parse_certificate(t);
                 let _ = onetdns_tls::tls12::parse_client_key_exchange(t);
             });
         }

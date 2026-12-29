@@ -178,6 +178,64 @@ impl NameConstraints {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static SIGNATURE_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The TBSCertificate fields up to the subject, read in place.
+struct TbsHead<'a> {
+    serial: &'a [u8],
+    sig_algid: &'a [u8],
+    issuer_raw: &'a [u8],
+    validity: &'a [u8],
+    subject_raw: &'a [u8],
+    rest: Der<'a>,
+}
+
+impl<'a> TbsHead<'a> {
+    fn read(tbs: &'a [u8]) -> Result<Self, TlsError> {
+        let mut t = Der::new(tbs);
+        let f = t.next()?;
+        let serial = if f.tag == der::context(0) {
+            t.expect(der::INTEGER)?
+        } else if f.tag == der::INTEGER {
+            f.value
+        } else {
+            return Err(TlsError::BadCert);
+        };
+        let sig_algid = t.expect(der::SEQUENCE)?;
+        let (issuer_raw, issuer) = t.next_raw()?;
+        if issuer.tag != der::SEQUENCE {
+            return Err(TlsError::BadCert);
+        }
+        let validity = t.expect(der::SEQUENCE)?;
+        let (subject_raw, subject) = t.next_raw()?;
+        if subject.tag != der::SEQUENCE {
+            return Err(TlsError::BadCert);
+        }
+        Ok(TbsHead {
+            serial,
+            sig_algid,
+            issuer_raw,
+            validity,
+            subject_raw,
+            rest: t,
+        })
+    }
+}
+
+/// A certificate's issuer and subject, without reading the rest of it.
+pub(crate) fn names(der: &[u8]) -> Result<(&[u8], &[u8]), TlsError> {
+    let mut top = Der::new(der);
+    let (_, tbs) = Der::new(top.expect(der::SEQUENCE)?).next_raw()?;
+    if !top.is_empty() || tbs.tag != der::SEQUENCE {
+        return Err(TlsError::BadCert);
+    }
+    let head = TbsHead::read(tbs.value)?;
+    Ok((head.issuer_raw, head.subject_raw))
+}
+
 impl X509 {
     /// Rejects an extension that appears twice: which one applies is undefined, and implementations
     /// choosing differently opens a way around constraints.
@@ -206,30 +264,11 @@ impl X509 {
             return Err(TlsError::BadCert);
         }
 
-        let mut t = Der::new(tbs.value);
-        let f = t.next()?;
-
-        let serial = if f.tag == der::context(0) {
-            t.expect(der::INTEGER)?.to_vec()
-        } else if f.tag == der::INTEGER {
-            f.value.to_vec()
-        } else {
-            return Err(TlsError::BadCert);
-        };
-
-        let tbs_sig_algid = t.expect(der::SEQUENCE)?;
-        if tbs_sig_algid != sig_algid {
+        let head = TbsHead::read(tbs.value)?;
+        if head.sig_algid != sig_algid {
             return Err(TlsError::BadCert);
         }
-        let (issuer_raw, issuer_tlv) = t.next_raw()?;
-        if issuer_tlv.tag != der::SEQUENCE {
-            return Err(TlsError::BadCert);
-        }
-        let validity = t.expect(der::SEQUENCE)?;
-        let (subject_raw, subject_tlv) = t.next_raw()?;
-        if subject_tlv.tag != der::SEQUENCE {
-            return Err(TlsError::BadCert);
-        }
+        let mut t = head.rest;
         let (spki_raw, spki_tlv) = t.next_raw()?;
         if spki_tlv.tag != der::SEQUENCE {
             return Err(TlsError::BadCert);
@@ -244,7 +283,7 @@ impl X509 {
             }
         }
 
-        let mut v = Der::new(validity);
+        let mut v = Der::new(head.validity);
         let not_before = parse_time(v.next()?)?;
         let not_after = parse_time(v.next()?)?;
 
@@ -279,15 +318,15 @@ impl X509 {
             not_after,
             san_dns: ext.san_dns,
             san_ip: ext.san_ip,
-            issuer_raw: issuer_raw.to_vec(),
-            subject_raw: subject_raw.to_vec(),
+            issuer_raw: head.issuer_raw.to_vec(),
+            subject_raw: head.subject_raw.to_vec(),
             is_ca: ext.is_ca,
             path_len: ext.path_len,
             key_usage: ext.key_usage,
             eku_server_auth: ext.eku_server_auth,
             eku_client_auth: ext.eku_client_auth,
             name_constraints: ext.name_constraints,
-            serial,
+            serial: head.serial.to_vec(),
             ocsp_urls: ext.ocsp_urls,
             crl_urls: ext.crl_urls,
             eku_ocsp_signing: ext.eku_ocsp_signing,
@@ -349,6 +388,8 @@ impl X509 {
     }
 
     pub fn verify_signed_by(&self, issuer: &X509) -> Result<(), TlsError> {
+        #[cfg(test)]
+        SIGNATURE_CHECKS.with(|checks| checks.set(checks.get() + 1));
         issuer.verify_signature(self.sig_scheme, &self.tbs_raw, &self.signature)
     }
 

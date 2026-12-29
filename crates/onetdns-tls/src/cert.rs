@@ -2,19 +2,20 @@
 
 use onetdns_core::ml_dsa;
 
+use crate::config::ClientConfig;
 use crate::handshake::{HandshakeMsg, HandshakeType};
 use crate::msg::consts;
+use crate::sys::now_epoch;
 use crate::wire::{Reader, Writer};
+use crate::x509::X509;
 use crate::TlsError;
 
-pub(crate) const MAX_CERTIFICATE_ENTRIES: usize = 16;
-
-/// Rejects empty entries and overlong chains.
+/// Rejects empty entries and a chain that does not fit one Certificate message.
 pub(crate) fn certificate_chain_is_valid(chain: &[Vec<u8>], allow_empty: bool) -> bool {
     if chain.is_empty() {
         return allow_empty;
     }
-    if chain.len() > MAX_CERTIFICATE_ENTRIES || chain.iter().any(Vec::is_empty) {
+    if chain.iter().any(Vec::is_empty) {
         return false;
     }
     chain
@@ -25,66 +26,89 @@ pub(crate) fn certificate_chain_is_valid(chain: &[Vec<u8>], allow_empty: bool) -
         .is_some_and(|size| size <= HandshakeType::Certificate.max_len())
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CertEntry {
-    pub cert_data: Vec<u8>,
-    pub extensions: Vec<u8>,
+#[derive(Debug, Clone, Copy)]
+/// The certificates of a received Certificate message, leaf first, read where they lie.
+pub struct CertificateList<'a> {
+    list: &'a [u8],
+    /// TLS 1.3 entries carry extensions after each certificate.
+    extensions: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CertificateMsg {
-    pub request_context: Vec<u8>,
-    /// Leaf first.
-    pub entries: Vec<CertEntry>,
-}
-
-impl CertificateMsg {
-    /// Fails with `Decode` on a malformed message or an empty certificate, and with `BadCert` when
-    /// the chain is longer than this side verifies.
-    pub fn parse(body: &[u8]) -> Result<CertificateMsg, TlsError> {
+impl<'a> CertificateList<'a> {
+    /// IllegalParameter on a request context: the server's is empty, and so is the one this side
+    /// puts in a CertificateRequest.
+    pub fn tls13(body: &'a [u8]) -> Result<Self, TlsError> {
         let mut r = Reader::new(body);
-        let request_context = r.vec8()?.to_vec();
-        let list = r.vec24()?;
+        if !r.vec8()?.is_empty() {
+            return Err(TlsError::IllegalParameter);
+        }
+        Self::read(r, true)
+    }
+
+    pub fn tls12(body: &'a [u8]) -> Result<Self, TlsError> {
+        Self::read(Reader::new(body), false)
+    }
+
+    /// Decode on a malformed list or an empty certificate.
+    fn read(mut r: Reader<'a>, extensions: bool) -> Result<Self, TlsError> {
+        let certificates = CertificateList {
+            list: r.vec24()?,
+            extensions,
+        };
         if !r.is_empty() {
             return Err(TlsError::Decode);
         }
-        let mut lr = Reader::new(list);
-        let mut entries = Vec::new();
-        while !lr.is_empty() {
-            let cert_data = lr.vec24()?.to_vec();
-            if cert_data.is_empty() {
+        let mut entries = Reader::new(certificates.list);
+        while !entries.is_empty() {
+            if certificates.entry(&mut entries)?.is_empty() {
                 return Err(TlsError::Decode);
             }
-            if entries.len() >= MAX_CERTIFICATE_ENTRIES {
-                return Err(TlsError::BadCert);
-            }
-            let extensions = lr.vec16()?.to_vec();
-            entries.push(CertEntry {
-                cert_data,
-                extensions,
-            });
         }
-        Ok(CertificateMsg {
-            request_context,
-            entries,
-        })
+        Ok(certificates)
     }
 
-    pub fn encode(&self) -> Vec<u8> {
-        let mut w = Writer::new();
-        w.vec8(|w| w.bytes(&self.request_context));
-        w.vec24(|w| {
-            for e in &self.entries {
-                w.vec24(|w| w.bytes(&e.cert_data));
-                w.vec16(|w| w.bytes(&e.extensions));
-            }
-        });
-        w.buf
+    fn entry(&self, r: &mut Reader<'a>) -> Result<&'a [u8], TlsError> {
+        let certificate = r.vec24()?;
+        if self.extensions {
+            r.vec16()?;
+        }
+        Ok(certificate)
     }
 
-    pub fn leaf(&self) -> Option<&[u8]> {
-        self.entries.first().map(|e| e.cert_data.as_slice())
+    pub fn is_empty(&self) -> bool {
+        self.list.is_empty()
     }
+
+    pub fn leaf(&self) -> Option<&'a [u8]> {
+        self.iter().next()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &'a [u8]> + Clone {
+        let certificates = *self;
+        let mut r = Reader::new(self.list);
+        std::iter::from_fn(move || certificates.entry(&mut r).ok())
+    }
+}
+
+/// The server's leaf, and its chain verified to a root in this side's store; empty without a
+/// store, which only the insecure verifier allows.
+pub(crate) fn server_certificate(
+    cfg: &ClientConfig,
+    certificates: CertificateList<'_>,
+) -> Result<(X509, Vec<X509>), TlsError> {
+    let leaf = certificates.leaf().ok_or(TlsError::Decode)?;
+    let Some(store) = &cfg.roots else {
+        let leaf = X509::parse(leaf)?;
+        if cfg.insecure_verifier.is_none()
+            || (cfg.verify_name && !leaf.matches_hostname(&cfg.server_name))
+        {
+            return Err(TlsError::BadCert);
+        }
+        return Ok((leaf, Vec::new()));
+    };
+    let path =
+        crate::trust::verify_chain(certificates.iter(), store, &cfg.server_name, now_epoch())?;
+    Ok((path[0].clone(), path))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -232,18 +256,15 @@ pub(crate) fn certificate_request_message() -> HandshakeMsg {
 /// A TLS 1.3 Certificate presenting `chain`, leaf first. An empty chain answers a
 /// CertificateRequest without a certificate.
 pub(crate) fn certificate_message(chain: &[Vec<u8>]) -> HandshakeMsg {
-    let entries = chain
-        .iter()
-        .map(|der| CertEntry {
-            cert_data: der.clone(),
-            extensions: Vec::new(),
-        })
-        .collect();
-    let certificate = CertificateMsg {
-        request_context: Vec::new(),
-        entries,
-    };
-    HandshakeMsg::new(HandshakeType::Certificate, certificate.encode())
+    let mut w = Writer::new();
+    w.vec8(|_| {});
+    w.vec24(|w| {
+        for der in chain {
+            w.vec24(|w| w.bytes(der));
+            w.vec16(|_| {});
+        }
+    });
+    HandshakeMsg::new(HandshakeType::Certificate, w.buf)
 }
 
 /// A TLS 1.3 CertificateVerify that signs, with `sign` under `scheme`, the transcript through the
@@ -405,61 +426,51 @@ mod tests {
     use super::*;
 
     #[test]
-    fn certificate_msg_roundtrip() {
-        let cm = CertificateMsg {
-            request_context: vec![],
-            entries: vec![
-                CertEntry {
-                    cert_data: vec![0xAA; 50],
-                    extensions: vec![],
-                },
-                CertEntry {
-                    cert_data: vec![0xBB; 30],
-                    extensions: vec![],
-                },
-            ],
-        };
-        let body = cm.encode();
-        let back = CertificateMsg::parse(&body).unwrap();
-        assert_eq!(back, cm);
+    fn certificate_list_roundtrip() {
+        let chain = vec![vec![0xAA; 50], vec![0xBB; 30]];
+        let message = certificate_message(&chain);
+        let back = CertificateList::tls13(&message.body).unwrap();
+        assert_eq!(back.iter().collect::<Vec<_>>(), chain);
         assert_eq!(back.leaf().unwrap().len(), 50);
+        assert!(!back.is_empty());
+
+        let mut extended = Writer::new();
+        extended.vec8(|_| {});
+        extended.vec24(|w| {
+            w.vec24(|w| w.bytes(&[1, 2]));
+            w.vec16(|w| w.bytes(&[0, 5, 0, 0]));
+            w.vec24(|w| w.bytes(&[3]));
+            w.vec16(|_| {});
+        });
+        let extended = CertificateList::tls13(&extended.buf).unwrap();
+        assert_eq!(
+            extended.iter().collect::<Vec<_>>(),
+            [&[1u8, 2][..], &[3]],
+            "항목 확장을 인증서로 읽었습니다"
+        );
     }
 
     #[test]
-    fn certificate_message_rejects_trailing_empty_and_excessive_entries() {
-        let valid = CertificateMsg {
-            request_context: Vec::new(),
-            entries: vec![CertEntry {
-                cert_data: vec![1],
-                extensions: Vec::new(),
-            }],
-        }
-        .encode();
+    fn certificate_list_rejects_trailing_bytes_empty_entries_and_a_context() {
+        let valid = certificate_message(&[vec![1]]).body;
+        assert!(CertificateList::tls13(&valid).is_ok());
         let mut trailing = valid.clone();
         trailing.push(0);
-        assert!(CertificateMsg::parse(&trailing).is_err());
+        assert_eq!(
+            CertificateList::tls13(&trailing).err(),
+            Some(TlsError::Decode)
+        );
+        let empty = certificate_message(&[vec![1], Vec::new()]).body;
+        assert_eq!(CertificateList::tls13(&empty).err(), Some(TlsError::Decode));
 
-        let empty = CertificateMsg {
-            request_context: Vec::new(),
-            entries: vec![CertEntry {
-                cert_data: Vec::new(),
-                extensions: Vec::new(),
-            }],
-        }
-        .encode();
-        assert!(CertificateMsg::parse(&empty).is_err());
-
-        let excessive = CertificateMsg {
-            request_context: Vec::new(),
-            entries: (0..=MAX_CERTIFICATE_ENTRIES)
-                .map(|_| CertEntry {
-                    cert_data: vec![1],
-                    extensions: Vec::new(),
-                })
-                .collect(),
-        }
-        .encode();
-        assert!(CertificateMsg::parse(&excessive).is_err());
+        let mut context = valid.clone();
+        context[0] = 1;
+        context.insert(1, 7);
+        assert_eq!(
+            CertificateList::tls13(&context).err(),
+            Some(TlsError::IllegalParameter),
+            "요청 맥락이 든 Certificate 를 받아들였습니다"
+        );
     }
 
     #[test]

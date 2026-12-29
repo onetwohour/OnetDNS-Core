@@ -453,29 +453,6 @@ pub fn certificate(chain: &[Vec<u8>]) -> Vec<u8> {
     w.buf
 }
 
-/// Decode on malformed input or an empty certificate; BadCert when there are more certificates than
-/// this side will verify.
-pub fn parse_certificate(body: &[u8]) -> Result<Vec<Vec<u8>>, TlsError> {
-    let mut r = Reader::new(body);
-    let list = r.vec24()?;
-    if !r.is_empty() {
-        return Err(TlsError::Decode);
-    }
-    let mut lr = Reader::new(list);
-    let mut out = Vec::new();
-    while !lr.is_empty() {
-        let certificate = lr.vec24()?;
-        if certificate.is_empty() {
-            return Err(TlsError::Decode);
-        }
-        if out.len() >= crate::cert::MAX_CERTIFICATE_ENTRIES {
-            return Err(TlsError::BadCert);
-        }
-        out.push(certificate.to_vec());
-    }
-    Ok(out)
-}
-
 /// The parts of a TLS 1.2 CertificateRequest this side uses.
 pub struct CertificateRequest12 {
     pub certificate_types: Vec<u8>,
@@ -768,17 +745,12 @@ mod tests {
     fn certificate_roundtrip() {
         let chain = vec![vec![1u8, 2, 3], vec![4u8, 5]];
         let body = certificate(&chain);
-        assert_eq!(parse_certificate(&body).unwrap(), chain);
-    }
+        let list = crate::cert::CertificateList::tls12(&body).unwrap();
+        assert_eq!(list.iter().collect::<Vec<_>>(), chain);
 
-    #[test]
-    fn certificate_parser_rejects_trailing_and_excessive_entries() {
-        let mut trailing = certificate(&[vec![1]]);
+        let mut trailing = body;
         trailing.push(0);
-        assert!(parse_certificate(&trailing).is_err());
-
-        let excessive = vec![vec![1]; crate::cert::MAX_CERTIFICATE_ENTRIES + 1];
-        assert!(parse_certificate(&certificate(&excessive)).is_err());
+        assert!(crate::cert::CertificateList::tls12(&trailing).is_err());
     }
 
     #[test]

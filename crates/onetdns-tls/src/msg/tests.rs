@@ -678,7 +678,7 @@ fn tls13_hello_requires_the_extensions_rfc_8446_mandates() {
 
 #[test]
 fn tls_parsers_no_panic_on_adversarial_input() {
-    use crate::cert::{CertificateMsg, CertificateRequestMsg, CertificateVerify};
+    use crate::cert::{CertificateList, CertificateRequestMsg, CertificateVerify};
     use crate::handshake::HandshakeMsg;
     use crate::record::TlsRecord;
     use crate::x509::X509;
@@ -690,7 +690,8 @@ fn tls_parsers_no_panic_on_adversarial_input() {
         let _ = ServerHello::parse(b);
         let _ = Extension::parse_list(b);
         let _ = NewSessionTicket::parse(b);
-        let _ = CertificateMsg::parse(b);
+        let _ = CertificateList::tls13(b);
+        let _ = CertificateList::tls12(b).map(|list| list.iter().count());
         let _ = CertificateRequestMsg::parse(b);
         let _ = CertificateVerify::parse(b);
         let _ = X509::parse(b);

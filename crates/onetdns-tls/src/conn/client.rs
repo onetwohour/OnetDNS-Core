@@ -10,8 +10,8 @@ use super::resume::{encode_client_hello, fresh_client_session};
 use super::{ReadWrite, Tls13Traffic, TlsConnection, DOWNGRADE_TLS11, DOWNGRADE_TLS12};
 use crate::aead::{aead_for_suite, Aead, RecordCrypto};
 use crate::cert::{
-    certificate_message, certificate_verify_content, certificate_verify_message, CertificateMsg,
-    CertificateVerify,
+    certificate_message, certificate_verify_content, certificate_verify_message,
+    server_certificate, CertificateList, CertificateVerify,
 };
 use crate::config::{client_config_wire_is_valid, ClientConfig};
 use crate::handshake::{HandshakeMsg, HandshakeReader, HandshakeType};
@@ -26,7 +26,7 @@ use crate::negotiate::{
     CLIENT_SIGNATURE_SCHEMES, TLS13_SUITES,
 };
 use crate::session::{ClientResumption, TlsSession};
-use crate::sys::{now_epoch, random_32};
+use crate::sys::random_32;
 use crate::tls12::{self, Tls12RecordCrypto};
 use crate::wire::Reader;
 use crate::x509::X509;
@@ -459,8 +459,8 @@ impl<'c> Tls13Client<'c> {
             self.transcript.update(&message.encode());
             message = self.next(s, &[HandshakeType::Certificate])?;
         }
-        let certificate = CertificateMsg::parse(&message.body)?;
-        let (leaf, verified_chain) = server_certificate(self.cfg, &certificate)?;
+        let certificates = CertificateList::tls13(&message.body)?;
+        let (leaf, verified_chain) = server_certificate(self.cfg, certificates)?;
         self.transcript.update(&message.encode());
 
         let signed = self.transcript.hash();
@@ -573,35 +573,6 @@ impl<'c> Tls13Client<'c> {
     }
 }
 
-/// The server's leaf, and its chain verified to a root in this side's store; empty without a
-/// store, which only the insecure verifier allows.
-fn server_certificate(
-    cfg: &ClientConfig,
-    certificate: &CertificateMsg,
-) -> Result<(X509, Vec<X509>), TlsError> {
-    let leaf = X509::parse(certificate.leaf().ok_or(TlsError::Decode)?)?;
-    let verified_chain = match &cfg.roots {
-        Some(store) => {
-            let chain: Vec<X509> = certificate
-                .entries
-                .iter()
-                .map(|e| X509::parse(&e.cert_data))
-                .collect::<Result<_, _>>()?;
-            crate::trust::verify_chain(&chain, store, &cfg.server_name, now_epoch())?
-        }
-        None => {
-            if cfg.insecure_verifier.is_none() {
-                return Err(TlsError::BadCert);
-            }
-            if cfg.verify_name && !leaf.matches_hostname(&cfg.server_name) {
-                return Err(TlsError::BadCert);
-            }
-            Vec::new()
-        }
-    };
-    Ok((leaf, verified_chain))
-}
-
 #[allow(clippy::too_many_arguments)]
 /// Alerts go out in plaintext until this side's ChangeCipherSpec, which switches the write key
 /// in 1.2. A certificate is sent only when one matches the requested type and scheme; otherwise
@@ -628,7 +599,7 @@ pub(super) fn client_handshake_tls12(
     phr.drop_ccs = false;
 
     let cert_message = phr.next(s, &[HandshakeType::Certificate])?;
-    let cert_chain = tls12::parse_certificate(&cert_message.body)?;
+    let certificates = CertificateList::tls12(&cert_message.body)?;
     transcript.extend_from_slice(&cert_message.encode());
 
     let ske_message = phr.next(s, &[HandshakeType::ServerKeyExchange])?;
@@ -665,26 +636,7 @@ pub(super) fn client_handshake_tls12(
         return Err(TlsError::IllegalParameter);
     }
 
-    let leaf = cert_chain.first().ok_or(TlsError::Decode)?;
-    let x = X509::parse(leaf)?;
-    let verified_chain = match &cfg.roots {
-        Some(store) => {
-            let chain: Vec<X509> = cert_chain
-                .iter()
-                .map(|d| X509::parse(d))
-                .collect::<Result<_, _>>()?;
-            crate::trust::verify_chain(&chain, store, &cfg.server_name, now_epoch())?
-        }
-        None => {
-            if cfg.insecure_verifier.is_none() {
-                return Err(TlsError::BadCert);
-            }
-            if cfg.verify_name && !x.matches_hostname(&cfg.server_name) {
-                return Err(TlsError::BadCert);
-            }
-            Vec::new()
-        }
-    };
+    let (x, verified_chain) = server_certificate(cfg, certificates)?;
 
     let signed = tls12::ske_signed_content(&client_random, &server_random, &params_bytes);
     x.verify_tls_signature(sig_scheme, &signed, &signature)?;

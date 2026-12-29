@@ -5,6 +5,7 @@
 
 use crate::TlsError;
 
+#[derive(Clone)]
 pub struct Reader<'a> {
     buf: &'a [u8],
     pos: usize,

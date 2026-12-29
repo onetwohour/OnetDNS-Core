@@ -5,7 +5,7 @@ use zeroize::Zeroizing;
 use super::{send, Level, Secret, SecretPair, EXT_QUIC_TRANSPORT_PARAMETERS};
 use crate::cert::{
     certificate_message, certificate_verify_content, certificate_verify_message,
-    tls13_signature_scheme_allowed, CertificateMsg, CertificateVerify,
+    tls13_signature_scheme_allowed, CertificateList, CertificateVerify,
 };
 use crate::config::{client_config_wire_is_valid, ClientConfig};
 use crate::handshake::{HandshakeMsg, HandshakeReader, HandshakeType};
@@ -20,7 +20,7 @@ use crate::negotiate::{
     CLIENT_SIGNATURE_SCHEMES, TLS13_SUITES,
 };
 use crate::session::ClientResumption;
-use crate::sys::{now_epoch, random_32};
+use crate::sys::random_32;
 use crate::x509::X509;
 use crate::TlsError;
 
@@ -497,35 +497,11 @@ impl ClientHandshake {
                 Ok(())
             }
             HandshakeType::Certificate => {
-                let cert = CertificateMsg::parse(&msg.body)?;
-                let leaf = cert.leaf().ok_or(TlsError::Decode)?;
-                let x = X509::parse(leaf)?;
-
-                self.verified_chain = match &self.cfg.roots {
-                    Some(store) => {
-                        let chain: Vec<X509> = cert
-                            .entries
-                            .iter()
-                            .map(|e| X509::parse(&e.cert_data))
-                            .collect::<Result<_, _>>()?;
-                        crate::trust::verify_chain(
-                            &chain,
-                            store,
-                            &self.cfg.server_name,
-                            now_epoch(),
-                        )?
-                    }
-                    None => {
-                        if self.cfg.insecure_verifier.is_none() {
-                            return Err(TlsError::BadCert);
-                        }
-                        if self.cfg.verify_name && !x.matches_hostname(&self.cfg.server_name) {
-                            return Err(TlsError::BadCert);
-                        }
-                        Vec::new()
-                    }
-                };
-                self.leaf_cert = Some(x);
+                let certificates = CertificateList::tls13(&msg.body)?;
+                let (leaf, verified_chain) =
+                    crate::cert::server_certificate(&self.cfg, certificates)?;
+                self.verified_chain = verified_chain;
+                self.leaf_cert = Some(leaf);
                 self.flight_state = CFlightState::CertificateVerify;
                 transcript.update(&msg.encode());
                 Ok(())

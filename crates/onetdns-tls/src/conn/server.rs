@@ -11,7 +11,7 @@ use super::{ReadWrite, Tls13Traffic, TlsConnection, DOWNGRADE_TLS12};
 use crate::aead::{aead_for_suite, Aead, RecordCrypto};
 use crate::cert::{
     certificate_message, certificate_request_message, certificate_verify_content,
-    certificate_verify_message, CertificateMsg, CertificateVerify,
+    certificate_verify_message, CertificateList, CertificateVerify,
 };
 use crate::config::{server_config_wire_is_valid, ServerConfig};
 use crate::handshake::{HandshakeMsg, HandshakeReader, HandshakeType};
@@ -27,7 +27,6 @@ use crate::negotiate::{
 use crate::sys::{fill_random, now_epoch, random_32};
 use crate::tls12::{self, Tls12RecordCrypto};
 use crate::wire::{Reader, Writer};
-use crate::x509::X509;
 use crate::TlsError;
 
 /// The compression list need only contain null, which RFC 5246 requires and the server picks.
@@ -336,26 +335,20 @@ impl<'c> Tls13Server<'c> {
     /// identity.
     fn authenticate_client(&mut self, s: &mut dyn ReadWrite) -> Result<String, TlsError> {
         let message = self.next(s, HandshakeType::Certificate)?;
-        let certificate = CertificateMsg::parse(&message.body)?;
-        if certificate.entries.is_empty() {
+        let certificates = CertificateList::tls13(&message.body)?;
+        if certificates.is_empty() {
             return Err(TlsError::CertificateRequired);
         }
-        let chain: Vec<X509> = certificate
-            .entries
-            .iter()
-            .map(|e| X509::parse(&e.cert_data))
-            .collect::<Result<_, _>>()?;
         let store = self.cfg.client_ca.as_ref().ok_or(TlsError::Internal)?;
-        crate::trust::verify_client_chain(&chain, store, now_epoch())?;
-        let leaf = chain.first().ok_or(TlsError::Internal)?;
-        let identity = crate::trust::client_identity(leaf);
+        let leaf = crate::trust::verify_client_chain(certificates.iter(), store, now_epoch())?;
+        let identity = crate::trust::client_identity(&leaf);
         self.transcript.update(&message.encode());
 
         let signed = self.transcript.hash();
         let message = self.next(s, HandshakeType::CertificateVerify)?;
         let cv = CertificateVerify::parse(&message.body)?;
         let content = certificate_verify_content(&signed, false);
-        cv.verify_tls13(leaf, &crate::cert::REQUESTED_SIGNATURE_SCHEMES, &content)?;
+        cv.verify_tls13(&leaf, &crate::cert::REQUESTED_SIGNATURE_SCHEMES, &content)?;
         self.transcript.update(&message.encode());
         Ok(identity)
     }
