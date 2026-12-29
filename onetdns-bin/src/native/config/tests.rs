@@ -42,6 +42,15 @@ fn query_command_reads_every_registered_type() {
 }
 
 #[test]
+fn a_policy_window_reads_its_times_as_the_config_check_does() {
+    let window =
+        |start: &str, end: &str| parse_time_window(&[], &Some(start.into()), &Some(end.into()));
+    let read = window(" 08:00", "09:00 ").expect("설정 검사가 받는 시각을 읽지 못했습니다");
+    assert_eq!((read.start_min, read.end_min), (480, 540));
+    assert!(window("65535:65535", "09:00").is_none());
+}
+
+#[test]
 /// The bit is set in one place and read in another, so changing only one would shift every time
 /// window rule by a day while each unit test still passes.
 fn policy_time_window_day_names_match_the_local_weekday_fold() {

@@ -30,7 +30,7 @@ pub use aggressive_nsec::AggressiveNsecLayer;
 pub(crate) use authority::authority_message;
 pub use authority::AuthorityLayer;
 pub use below_nxdomain::BelowNxdomainLayer;
-pub use cache_db::{CacheDbLayer, CacheDbScope};
+pub use cache_db::{CacheDbLayer, CacheDbScope, LONGEST_SHARED_VALUE};
 pub use ddr::{DdrEndpoint, DdrLayer};
 pub use dhcp_dns::DhcpDnsLayer;
 pub(crate) use dhcp_dns::LeaseNameScope;

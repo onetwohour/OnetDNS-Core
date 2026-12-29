@@ -10,8 +10,7 @@ use onetdns_core::IpNet;
 use super::authority::validate_update_policy_values;
 use super::entries::{garr, listed_domain, LocalZoneKind, WhenDown};
 use super::formats::{
-    parse_hhmm_checked, valid_client_id, valid_qtype, validate_optional_time_pair,
-    TOKEN_IDENTITY_HINT,
+    parse_hhmm, valid_client_id, valid_qtype, validate_optional_time_pair, TOKEN_IDENTITY_HINT,
 };
 use super::load::ConfigError;
 use super::upstream::valid_upstream_spec;
@@ -388,10 +387,10 @@ fn check_service_window(entry: &Entry) -> Result<(), ConfigError> {
     }
     let start = entry.required_str("start")?;
     let end = entry.required_str("end")?;
-    let start_min = parse_hhmm_checked(start).ok_or_else(|| {
+    let start_min = parse_hhmm(start).ok_or_else(|| {
         ConfigError::Invalid(format!("{entry}.start: expected HH:MM (00:00..23:59)"))
     })?;
-    let end_min = parse_hhmm_checked(end).ok_or_else(|| {
+    let end_min = parse_hhmm(end).ok_or_else(|| {
         ConfigError::Invalid(format!("{entry}.end: expected HH:MM (00:00..23:59)"))
     })?;
     if start_min == end_min {

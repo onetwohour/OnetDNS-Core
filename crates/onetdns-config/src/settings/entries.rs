@@ -887,4 +887,18 @@ mod tests {
             assert!(Config::from_toml_str(&text).is_err(), "{removed_alias}");
         }
     }
+
+    #[test]
+    fn a_schedule_time_out_of_range_is_refused() {
+        for (start, end) in [
+            ("24:00", "09:00"),
+            ("08:60", "09:00"),
+            ("08:00", "65535:65535"),
+        ] {
+            let text = format!(
+                "service_schedule = [{{ days = [\"all\"], start = \"{start}\", end = \"{end}\" }}]\n"
+            );
+            assert!(Config::from_toml_str(&text).is_err(), "{start}-{end}");
+        }
+    }
 }

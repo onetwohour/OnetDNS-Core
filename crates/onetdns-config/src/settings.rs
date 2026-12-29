@@ -33,8 +33,8 @@ pub use entries::{
     UserConfig, ViewConfig, WasmPluginConfig, WhenDown, ZoneConfig,
 };
 pub use filtering::MAX_DYNAMIC_RECORD_VALUES;
-pub use formats::configured_name_key;
 pub(crate) use formats::valid_dns_name;
+pub use formats::{configured_name_key, parse_hhmm};
 pub use listen::{bind_overlap, dns_endpoint_conflicts, ListenAddrs};
 pub use load::{decode_config, ConfigError};
 pub use tls::validate_acme_request;

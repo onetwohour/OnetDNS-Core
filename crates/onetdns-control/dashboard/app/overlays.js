@@ -77,7 +77,7 @@ class Overlays extends Part {
     const at=this.boxOf(button),was=this.state.pickerAt;
     if(Object.keys(at).some(key=>at[key]!==was[key]))this.setState({pickerAt:at});
   }
-  /** Opens the list toward the side with more room and keeps it inside the window, even once the button left it. */
+  /** Opens the list below the button, or above when it does not fit below and there is more room above, and keeps it inside the window, even once the button left it. */
   pickerStyle(){
     const {pickerAt:at,vw,vh}=this.state,gap=6,edge=8;
     const below=vh-at.bottom-gap-edge,above=at.top-gap-edge,up=below<PICKER_HEIGHT&&above>below;

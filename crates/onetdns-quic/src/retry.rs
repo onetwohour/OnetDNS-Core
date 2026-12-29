@@ -15,8 +15,6 @@ use crate::packet::{ptype, VERSION_1};
 
 /// Bump when the token format changes.
 const TOKEN_VERSION: u8 = 1;
-/// Short, to narrow the window for reuse.
-const TOKEN_TTL_SECS: u64 = 30;
 const TOKEN_TAG_LEN: usize = 16;
 /// Fixed by RFC 9001.
 const RETRY_INTEGRITY_KEY: [u8; 16] = [
@@ -46,7 +44,7 @@ impl RetryKey {
     }
 
     /// Writes to `out` the Retry packet that asks the client of `header` to come back from `ip`
-    /// with a token for `retry_scid`.
+    /// with a token for `retry_scid`, issued at `now` on the caller's clock.
     pub fn write_retry(
         &self,
         out: &mut Vec<u8>,
@@ -89,8 +87,9 @@ impl RetryKey {
         token
     }
 
-    /// Returns the original destination connection ID when the token is valid for this address now.
-    pub fn validate(&self, token: &[u8], ip: IpAddr, dcid: &[u8], now: u64) -> Option<Vec<u8>> {
+    /// Returns the original destination connection ID when the token is for this address and was
+    /// issued at `oldest` or later.
+    pub fn validate(&self, token: &[u8], ip: IpAddr, dcid: &[u8], oldest: u64) -> Option<Vec<u8>> {
         if token.len() < 1 + 8 + 1 + 4 + 1 + 1 + TOKEN_TAG_LEN {
             return None;
         }
@@ -106,7 +105,7 @@ impl RetryKey {
         pos += 1;
         let issued = u64::from_be_bytes(body.get(pos..pos + 8)?.try_into().ok()?);
         pos += 8;
-        if issued > now.saturating_add(5) || now.saturating_sub(issued) > TOKEN_TTL_SECS {
+        if issued < oldest {
             return None;
         }
         let (bound_ip, used) = decode_ip(body.get(pos..)?)?;
@@ -321,17 +320,17 @@ mod tests {
         let ip: IpAddr = "192.0.2.10".parse().unwrap();
         let token = key.issue(ip, b"original", b"retrycid", 100);
         assert_eq!(
-            key.validate(&token, ip, b"retrycid", 110),
+            key.validate(&token, ip, b"retrycid", 100),
             Some(b"original".to_vec())
         );
         assert!(key
-            .validate(&token, "192.0.2.11".parse().unwrap(), b"retrycid", 110)
+            .validate(&token, "192.0.2.11".parse().unwrap(), b"retrycid", 100)
             .is_none());
-        assert!(key.validate(&token, ip, b"othercid", 110).is_none());
-        assert!(key.validate(&token, ip, b"retrycid", 131).is_none());
+        assert!(key.validate(&token, ip, b"othercid", 100).is_none());
+        assert!(key.validate(&token, ip, b"retrycid", 101).is_none());
         let mut forged = token;
         forged[3] ^= 1;
-        assert!(key.validate(&forged, ip, b"retrycid", 110).is_none());
+        assert!(key.validate(&forged, ip, b"retrycid", 100).is_none());
     }
 
     #[test]

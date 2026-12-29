@@ -11,6 +11,7 @@ use std::sync::Arc;
 use hmac::{Hmac, Mac};
 use onetdns_core::{SecretString, Snapshot, SnapshotCell};
 use onetdns_dnssec::Ds;
+use onetdns_proto::wire::MAX_DNS_WIRE_LEN;
 use onetdns_proto::{Message, RecordType, ResponseCode};
 use sha2::Sha256;
 
@@ -25,6 +26,8 @@ const KEY_PREFIX: &str = "onetdns:v5:";
 /// 128 bits.
 const NAMESPACE_HEX: usize = 32;
 const MAC_LEN: usize = 32;
+/// The longest value this layer stores: the HMAC, the storage time and a DNS message.
+pub const LONGEST_SHARED_VALUE: usize = MAC_LEN + 8 + MAX_DNS_WIRE_LEN;
 /// Keeps the namespace input apart from the value HMAC input.
 const NAMESPACE_LABEL: &[u8] = b"onetdns cachedb namespace\0";
 const VALUE_LABEL: &[u8] = b"onetdns cachedb value\0";
@@ -616,6 +619,12 @@ mod tests {
             Vec::new(),
         );
         assert!(stranger.open(&key, &sealed).is_none(), "different secret");
+    }
+
+    #[test]
+    fn the_longest_value_seals_a_message_of_the_largest_size() {
+        let sealed = offline("ctx").seal(b"key", 0, &[0; MAX_DNS_WIRE_LEN]);
+        assert_eq!(sealed.len(), LONGEST_SHARED_VALUE);
     }
 
     #[test]

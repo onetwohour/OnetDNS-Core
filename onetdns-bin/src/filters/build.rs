@@ -5,7 +5,7 @@ use std::io::Read;
 use std::path::Path;
 use std::time::SystemTime;
 
-use onetdns_config::Config;
+use onetdns_config::{parse_hhmm, Config};
 use onetdns_filter::services::{self, Catalog, Service};
 use onetdns_filter::{
     BlockEngine, ClientPolicy, EngineParts, ParsedListStore, SubscriptionSource, MAX_LIST_BYTES,
@@ -18,7 +18,7 @@ use super::compiled_cache::{
 use super::config_rules::merge_config_filters;
 use super::sources::{self, Kind, ListCopy, SourceStore};
 use crate::native;
-use crate::native::config::{days_mask, map_block, parse_hhmm};
+use crate::native::config::{days_mask, map_block};
 
 fn named_services<'c>(catalog: &'c Catalog, names: &[String]) -> Result<Vec<&'c Service>, String> {
     names
@@ -39,8 +39,8 @@ pub(super) fn service_blocking_paused(cfg: &Config, now: SystemTime) -> bool {
         .iter()
         .filter_map(|window| {
             let days = days_mask(&window.days);
-            let start_min = parse_hhmm(&window.start)?;
-            let end_min = parse_hhmm(&window.end)?;
+            let start_min = parse_hhmm(&window.start)?.into();
+            let end_min = parse_hhmm(&window.end)?.into();
             (days != 0).then_some(native::SchedWindow {
                 days,
                 start_min,

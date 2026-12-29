@@ -1107,6 +1107,38 @@ fn an_initial_below_the_minimum_gets_no_retry() {
 }
 
 #[test]
+fn a_retry_token_lasts_as_long_as_an_idle_connection() {
+    let client_socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
+    let peer = client_socket.local_addr().unwrap();
+    let mut client = client_connection(b"doq");
+    let mut initial = Vec::new();
+    assert!(client.next_datagram(&mut initial));
+    let mut listener = listener_with(Probe::default(), ConnTable::new());
+    listener.on_datagram(&mut initial, peer, &mut None);
+    let mut retry = next_datagram_on(&client_socket, &listener.socket.udp)
+        .expect("첫 패킷에 Retry 가 나가지 않았습니다");
+    client.recv_datagram(&mut retry).unwrap();
+    let mut with_token = Vec::new();
+    assert!(client.next_datagram(&mut with_token));
+
+    let issued = listener.clock;
+    let aged = |age: Duration| issued.checked_sub(age).unwrap();
+    listener.clock = aged(IDLE_TIMEOUT + Duration::from_millis(1));
+    listener.on_datagram(&mut with_token.clone(), peer, &mut None);
+    assert!(
+        listener.table.conns.is_empty(),
+        "연결을 두는 시간보다 오래된 토큰을 받았습니다"
+    );
+    listener.clock = aged(IDLE_TIMEOUT - Duration::from_secs(1));
+    listener.on_datagram(&mut with_token, peer, &mut None);
+    assert_eq!(
+        listener.table.conns.len(),
+        1,
+        "연결을 두는 시간 안의 토큰을 받지 않았습니다"
+    );
+}
+
+#[test]
 /// A connection idle for IDLE_TIMEOUT goes with its memory share; one idle for just under it
 /// stays.
 fn idle_sweep_drops_stale_connections_with_all_their_state() {

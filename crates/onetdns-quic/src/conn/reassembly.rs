@@ -1,13 +1,13 @@
 //! Reassembly of CRYPTO and STREAM data that arrives out of order.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::ops::Range;
 use std::sync::Arc;
 
 use onetdns_core::memory::{Budget, Share};
 
 use super::error::QuicError;
-use super::limits::MAX_PENDING_FRAGMENTS;
+use super::memory::btree_retained_bytes;
 use crate::varint;
 
 #[cfg(test)]
@@ -21,24 +21,24 @@ thread_local! {
 pub(super) struct Reasm {
     /// Contiguous up to here.
     pub(super) recv_offset: u64,
-    /// Data past a gap, as pieces sorted by offset with a gap before each.
-    pending: Vec<(u64, VecDeque<u8>)>,
+    /// Data past a gap, as pieces by offset with a gap before each.
+    pending: BTreeMap<u64, VecDeque<u8>>,
     /// Capacity of the pieces.
     held: usize,
 }
 
 impl Reasm {
-    /// Includes the spare capacity of the list and of each piece.
+    /// Includes the tree and the spare capacity of each piece.
     pub(super) fn retained_payload_bytes(&self) -> usize {
-        self.pending.capacity() * std::mem::size_of::<(u64, VecDeque<u8>)>() + self.held
+        btree_retained_bytes::<u64, VecDeque<u8>>(self.pending.len()) + self.held
     }
 
     pub(super) fn has_pending(&self) -> bool {
         !self.pending.is_empty()
     }
 
-    /// Takes a piece and returns what became contiguous. FlowControl past the largest offset or for
-    /// a full list, Frame when the data differs from what was received.
+    /// Takes a piece and returns what became contiguous. FlowControl past the largest offset, Frame
+    /// when the data differs from what was received.
     pub(super) fn push(&mut self, offset: u64, mut data: Vec<u8>) -> Result<Vec<u8>, QuicError> {
         let end = offset
             .checked_add(u64::try_from(data.len()).map_err(|_| QuicError::FlowControl)?)
@@ -46,7 +46,7 @@ impl Reasm {
         if end > varint::MAX {
             return Err(QuicError::FlowControl);
         }
-        if end <= self.recv_offset {
+        if end <= self.recv_offset || data.is_empty() {
             return Ok(Vec::new());
         }
         let start = offset.max(self.recv_offset);
@@ -55,43 +55,85 @@ impl Reasm {
         // The pieces the data overlaps or touches; with them it makes one piece.
         let first = self
             .pending
-            .partition_point(|(piece_offset, piece)| end_of(*piece_offset, piece.len()) < start);
-        let last =
-            first + self.pending[first..].partition_point(|(piece_offset, _)| *piece_offset <= end);
-        let touched = &self.pending[first..last];
+            .range(..start)
+            .next_back()
+            .filter(|(piece_offset, piece)| end_of(**piece_offset, piece.len()) >= start)
+            .map_or(start, |(piece_offset, _)| *piece_offset);
+        let mut touched = self.pending.range(first..=end);
         if !touched
-            .iter()
+            .clone()
             .all(|(piece_offset, piece)| agrees(start, &data, *piece_offset, piece))
         {
             return Err(QuicError::Frame);
         }
-        if touched.is_empty()
-            && start > self.recv_offset
-            && self.pending.len() >= MAX_PENDING_FRAGMENTS
-        {
-            return Err(QuicError::FlowControl);
-        }
-
-        self.held -= touched
-            .iter()
-            .map(|(_, piece)| piece.capacity())
-            .sum::<usize>();
-        let (piece_offset, piece) = if touched.is_empty() {
-            (start, VecDeque::from(data))
-        } else {
-            join(start, &data, &mut self.pending[first..last])
+        let (piece_offset, piece) = match touched.next_back() {
+            Some((&last, _)) => self.join(start, &data, first, last),
+            None => (start, VecDeque::from(data)),
         };
         if piece_offset > self.recv_offset {
             self.held += piece.capacity();
-            self.pending.splice(first..last, [(piece_offset, piece)]);
+            self.pending.insert(piece_offset, piece);
             return Ok(Vec::new());
         }
-        self.pending.drain(first..last);
         if self.pending.is_empty() {
-            self.pending = Vec::new();
+            // An emptied tree keeps its root node.
+            self.pending = BTreeMap::new();
         }
         self.recv_offset = end_of(piece_offset, piece.len());
         Ok(Vec::from(piece))
+    }
+
+    /// The data at `start` and the pieces from `first` to `last`, the ones it overlaps or touches,
+    /// as one piece. The data holds every byte of the pieces in its range, so only the first piece
+    /// adds bytes before it and only the last after it. The longest piece keeps its bytes and the
+    /// rest move in around it, so a stored byte moves only when the piece it is in at least
+    /// doubles, however the peer cuts and orders the data.
+    fn join(&mut self, start: u64, data: &[u8], first: u64, last: u64) -> (u64, VecDeque<u8>) {
+        let base_offset = self
+            .pending
+            .range(first..=last)
+            .max_by_key(|(_, piece)| piece.len())
+            .map_or(first, |(piece_offset, _)| *piece_offset);
+        let mut joined = self.remove(base_offset);
+        let head = if first == base_offset {
+            VecDeque::new()
+        } else {
+            self.remove(first)
+        };
+        let tail = if last == base_offset {
+            VecDeque::new()
+        } else {
+            self.remove(last)
+        };
+        while let Some((&middle, _)) = self.pending.range(first..=last).next() {
+            self.remove(middle);
+        }
+        let base_end = end_of(base_offset, joined.len());
+        #[cfg(test)]
+        let base_len = joined.len();
+
+        let (head_front, head_back) = stored(&head, 0..before(first, head.len(), start));
+        let data_before = &data[..before(start, data.len(), base_offset)];
+        joined.extend(head_front);
+        joined.extend(head_back);
+        joined.extend(data_before);
+        joined.rotate_right(head_front.len() + head_back.len() + data_before.len());
+
+        let data_end = end_of(start, data.len());
+        let (tail_front, tail_back) = stored(&tail, before(last, tail.len(), data_end)..tail.len());
+        joined.extend(&data[before(start, data.len(), base_end)..]);
+        joined.extend(tail_front);
+        joined.extend(tail_back);
+
+        #[cfg(test)]
+        MOVED.with(|moved| moved.set(moved.get() + joined.len() - base_len));
+        (first.min(start), joined)
+    }
+
+    fn remove(&mut self, piece_offset: u64) -> VecDeque<u8> {
+        let piece = self.pending.remove(&piece_offset).unwrap_or_default();
+        self.held -= piece.capacity();
+        piece
     }
 }
 
@@ -163,44 +205,6 @@ impl CryptoIn {
     }
 }
 
-/// The data at `start` and `pieces`, the pieces it overlaps or touches, as one piece. The data
-/// holds every byte of the pieces in its range, so only the first piece adds bytes before it and
-/// only the last after it. The longest piece keeps its bytes and the rest move in around it, so a
-/// stored byte moves only when the piece it is in at least doubles, however the peer cuts and
-/// orders the data.
-fn join(start: u64, data: &[u8], pieces: &mut [(u64, VecDeque<u8>)]) -> (u64, VecDeque<u8>) {
-    let longest = (0..pieces.len())
-        .max_by_key(|&piece| pieces[piece].1.len())
-        .unwrap_or_default();
-    let joined_start = pieces[0].0.min(start);
-    let base_offset = pieces[longest].0;
-    let mut joined = std::mem::take(&mut pieces[longest].1);
-    let base_end = end_of(base_offset, joined.len());
-    #[cfg(test)]
-    let base_len = joined.len();
-
-    // The base left an empty piece behind, so as the first or the last piece it adds nothing.
-    let (first_offset, first) = &pieces[0];
-    let (head_front, head_back) = stored(first, 0..before(*first_offset, first.len(), start));
-    let data_before = &data[..before(start, data.len(), base_offset)];
-    joined.extend(head_front);
-    joined.extend(head_back);
-    joined.extend(data_before);
-    joined.rotate_right(head_front.len() + head_back.len() + data_before.len());
-
-    let (last_offset, last) = &pieces[pieces.len() - 1];
-    let data_end = end_of(start, data.len());
-    let tail = before(*last_offset, last.len(), data_end)..last.len();
-    let (tail_front, tail_back) = stored(last, tail);
-    joined.extend(&data[before(start, data.len(), base_end)..]);
-    joined.extend(tail_front);
-    joined.extend(tail_back);
-
-    #[cfg(test)]
-    MOVED.with(|moved| moved.set(moved.get() + joined.len() - base_len));
-    (joined_start, joined)
-}
-
 /// Whether the data at `start` and the piece at `piece_offset` hold the same bytes where they
 /// overlap; a peer that sends the same bytes twice must send the same contents.
 fn agrees(start: u64, data: &[u8], piece_offset: u64, piece: &VecDeque<u8>) -> bool {
@@ -238,11 +242,11 @@ mod tests {
     #[test]
     fn reassembly_deduplicates_retransmitted_future_fragment() {
         let mut reasm = Reasm::default();
-        for _ in 0..(MAX_PENDING_FRAGMENTS * 4) {
+        for _ in 0..3 {
             assert!(reasm.push(100, b"future".to_vec()).unwrap().is_empty());
         }
         assert_eq!(reasm.pending.len(), 1);
-        assert_eq!(reasm.pending[0].1.len(), 6);
+        assert_eq!(reasm.pending[&100].len(), 6);
     }
 
     #[test]
@@ -264,16 +268,21 @@ mod tests {
     }
 
     #[test]
-    /// A full list refuses another piece that would wait, not data that comes out at once.
-    fn a_full_list_refuses_only_data_that_would_wait() {
+    fn pieces_wait_however_many_there_are() {
+        let total: u16 = 4096;
+        let byte = |offset: u16| offset.to_le_bytes()[0] ^ offset.to_le_bytes()[1];
         let mut reasm = Reasm::default();
-        let pieces = u64::try_from(MAX_PENDING_FRAGMENTS).unwrap();
-        for piece in 0..pieces {
-            assert!(reasm.push(10 + 2 * piece, vec![0]).unwrap().is_empty());
+        for offset in (1..total).step_by(2).rev() {
+            let newly = reasm.push(u64::from(offset), vec![byte(offset)]);
+            assert!(newly.unwrap().is_empty());
         }
-        assert_eq!(reasm.push(1000, vec![0]), Err(QuicError::FlowControl));
-        assert_eq!(reasm.push(0, b"abc".to_vec()).unwrap(), b"abc");
-        assert_eq!(reasm.pending.len(), MAX_PENDING_FRAGMENTS);
+        assert_eq!(reasm.pending.len(), usize::from(total / 2));
+        let mut out = Vec::new();
+        for offset in (0..total).step_by(2) {
+            out.extend(reasm.push(u64::from(offset), vec![byte(offset)]).unwrap());
+        }
+        assert_eq!(out, (0..total).map(byte).collect::<Vec<_>>());
+        assert_eq!(reasm.retained_payload_bytes(), 0);
     }
 
     #[test]
@@ -386,11 +395,7 @@ mod tests {
         for piece in pieces {
             let offset = u64::try_from(piece.start).unwrap();
             out.extend(reasm.push(offset, stream[piece].to_vec()).unwrap());
-            let walked: usize = reasm
-                .pending
-                .iter()
-                .map(|(_, piece)| piece.capacity())
-                .sum();
+            let walked: usize = reasm.pending.values().map(VecDeque::capacity).sum();
             assert_eq!(reasm.held, walked, "조각 용량 합계가 실제와 같아야 합니다");
         }
         assert_eq!(

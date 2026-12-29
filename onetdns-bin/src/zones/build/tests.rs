@@ -388,10 +388,7 @@ fn a_store_build_signs_a_zone_whose_keys_changed_under_a_new_serial_it_saves() {
     );
     assert_eq!(
         zone.records_of_type(onetdns_proto::RecordType(48)),
-        after[0]
-            .1
-            .signer
-            .dnskey_records(onetdns_dnssec::sign::DNSKEY_TTL)
+        after[0].1.signer.dnskey_records(zone.soa_record().ttl)
     );
     assert!(signed_only_with(zone, &after), "옛 키의 서명이 남았습니다");
     assert_eq!(rolled.unsaved, [unsaved(&origin, true)]);

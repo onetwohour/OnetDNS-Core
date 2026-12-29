@@ -188,7 +188,8 @@ def version_key(entry: Entry) -> tuple[str, list[int], str]:
 
 
 def render(entries: list[Entry]) -> str:
-    # One section per distinct text, compared without line breaks, in the order of first use.
+    # One section per distinct text, compared without line breaks. The sections of a license come
+    # together, licenses in the order of first use and a license's texts in theirs.
     # A license used with two different texts gets a numbered section for each.
     sections: dict[str, dict[str, str]] = {}
     for entry in entries:

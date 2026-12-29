@@ -21,10 +21,6 @@ use crate::zonemd;
 use denial_chain::{build_nsec3_chain, build_nsec_chain, nsec3param_record};
 use reuse::ReusableSignatures;
 
-/// How long validators may cache a signed zone's DNSKEY set; a ZSK rollover waits at least this
-/// long after publishing a new key.
-pub const DNSKEY_TTL: u32 = 3_600;
-
 pub fn sign_zone(records: &[Record], signer: &ZoneSigner, now: u64) -> Vec<Record> {
     sign_zone_with(records, signer, now, &DenialMode::Nsec)
 }
@@ -73,17 +69,22 @@ pub fn sign_zone_reusing(
     // An RRset is served, signed and digested under one TTL.
     onetdns_proto::normalize_ttls(&mut out);
     zonemd::keep_computed(&mut out, &signer.owner);
-    out.extend(signer.dnskey_records(DNSKEY_TTL));
-    out.extend(signer.cds_cdnskey_records(3_600));
+    let (soa_ttl, denial_ttl) = soa_ttls(records);
+    out.extend(signer.dnskey_records(soa_ttl));
+    out.extend(signer.cds_cdnskey_records(soa_ttl));
 
     let delegations = Delegations::new(&out, &signer.owner);
     let owners = chain_owners(&out, &signer.owner, &delegations);
-    let ttl = denial_ttl(records);
     match mode {
-        DenialMode::Nsec => out.extend(build_nsec_chain(&owners, ttl)),
+        DenialMode::Nsec => out.extend(build_nsec_chain(&owners, denial_ttl)),
         DenialMode::Nsec3(params) => {
-            out.push(nsec3param_record(&signer.owner, params, ttl));
-            out.extend(build_nsec3_chain(&signer.owner, &owners, params, ttl));
+            out.push(nsec3param_record(&signer.owner, params, denial_ttl));
+            out.extend(build_nsec3_chain(
+                &signer.owner,
+                &owners,
+                params,
+                denial_ttl,
+            ));
         }
     }
 
@@ -127,16 +128,16 @@ pub fn sign_zone_reusing(
     }
 }
 
-/// The TTL of the zone's NSEC, NSEC3 and NSEC3PARAM records: the lower of the SOA's TTL and its
-/// MINIMUM (RFC 9077), so a denial is not cached longer than the SOA that comes with it.
-fn denial_ttl(records: &[Record]) -> u32 {
+/// The SOA's TTL, which DNSKEY, CDS and CDNSKEY take, and the TTL of denials: the lower of the
+/// SOA's TTL and its MINIMUM (RFC 9077), so a denial is not cached longer than its SOA.
+fn soa_ttls(records: &[Record]) -> (u32, u32) {
     records
         .iter()
         .find_map(|r| match &r.rdata {
-            RData::Soa(s) => Some(r.ttl.min(s.minimum)),
+            RData::Soa(s) => Some((r.ttl, r.ttl.min(s.minimum))),
             _ => None,
         })
-        .unwrap_or(300)
+        .unwrap_or((300, 300))
 }
 
 /// Where a name stands against the zone's delegations.

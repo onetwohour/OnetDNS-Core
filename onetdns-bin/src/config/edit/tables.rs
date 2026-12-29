@@ -112,7 +112,7 @@ enum TableEdit {
 
 /// Edits the `[[root]]` tables in place, so their comments stay and so does their order, which
 /// decides the client entry a client matches first. Returns the new text and how many tables `edit`
-/// changed.
+/// picked, by naming keys or removing the table, even where the text stays as it was.
 fn edit_array_tables(
     text: &str,
     root: &str,
@@ -121,7 +121,7 @@ fn edit_array_tables(
     let text = &inline_written_as_tables(text, root)?;
     let entries = onetdns_config::toml::top_entries(text)?;
     let mut splices = Vec::new();
-    let mut changed = 0;
+    let mut picked = 0;
     for block in toml_blocks(text, &entries) {
         if !(block.is_array && block.root == root) {
             continue;
@@ -133,12 +133,12 @@ fn edit_array_tables(
         let keys = match edit(&table) {
             TableEdit::Keys(keys) => keys,
             TableEdit::Remove => {
-                changed += 1;
+                picked += 1;
                 splices.push((block.start, block.end, String::new()));
                 continue;
             }
         };
-        changed += usize::from(!keys.is_empty());
+        picked += usize::from(!keys.is_empty());
         for (key, value) in keys {
             let line = value.map(|value| format!("{key} = {value}\n"));
             match (table.assigned(key), line) {
@@ -155,7 +155,7 @@ fn edit_array_tables(
             }
         }
     }
-    Ok((splice_config_edits(text, splices), changed))
+    Ok((splice_config_edits(text, splices), picked))
 }
 
 /// `text` with an inline `root = [...]` written as `[[root]]` tables, the form edits work on. They
@@ -215,14 +215,14 @@ fn edit_named_tables(
     name: &str,
     edit: impl Fn(&ArrayTable<'_>) -> TableEdit,
 ) -> Result<Option<String>, String> {
-    let (out, changed) = edit_array_tables(text, root, |table| {
+    let (out, picked) = edit_array_tables(text, root, |table| {
         if table.is_named(name) {
             edit(table)
         } else {
             TableEdit::Keys(Vec::new())
         }
     })?;
-    Ok((changed > 0).then_some(out))
+    Ok((picked > 0).then_some(out))
 }
 
 /// `text` with `table` at its end: anywhere else the table would take the keys after it.
@@ -289,7 +289,7 @@ pub(crate) fn replace_client_mac(
     use onetdns_core::mac::{parse_mac, MacText};
     let to_text = MacText::new(to);
     let mut named = false;
-    let (out, changed) = edit_array_tables(text, "clients", |client| {
+    let (out, picked) = edit_array_tables(text, "clients", |client| {
         if !client.is_named(name) {
             return TableEdit::Keys(Vec::new());
         }
@@ -319,7 +319,7 @@ pub(crate) fn replace_client_mac(
     if !named {
         return Err(format!("Client not found: {name}"));
     }
-    if changed == 0 {
+    if picked == 0 {
         return Err(format!(
             "Client {name} does not list {}",
             MacText::new(from)

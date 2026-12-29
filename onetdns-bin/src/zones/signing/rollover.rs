@@ -13,7 +13,7 @@ use std::sync::Arc;
 use onetdns_config::Config;
 use onetdns_core::fs::{read_regular_text, read_text_limited};
 use onetdns_core::unix_now;
-use onetdns_dnssec::sign::{SignAlgorithm, ZoneSigner, DNSKEY_TTL};
+use onetdns_dnssec::sign::{SignAlgorithm, ZoneSigner};
 use onetdns_proto::Name;
 use zeroize::Zeroizing;
 
@@ -102,7 +102,7 @@ impl RollState {
     fn wait(&self, interval: u64) -> u64 {
         match self.phase {
             Phase::Stable => interval,
-            Phase::Publish => (interval / 24).max(u64::from(DNSKEY_TTL)),
+            Phase::Publish => (interval / 24).max(u64::from(self.ttl)),
             Phase::Activate => (interval / 12).max(u64::from(self.ttl)),
         }
     }

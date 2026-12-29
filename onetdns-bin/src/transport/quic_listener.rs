@@ -694,12 +694,14 @@ impl<S: QuicService> Listener<S> {
             self.send_retry(&header, peer);
             return None;
         }
-        let Some(original_dcid) = self.retry_key.validate(
-            header.token,
-            peer.ip(),
-            header.dcid,
-            onetdns_core::unix_now(),
-        ) else {
+        // A token lasts as long as a connection that hears nothing is kept.
+        let oldest = self
+            .now_ms()
+            .saturating_sub(IDLE_TIMEOUT.as_millis() as u64);
+        let Some(original_dcid) =
+            self.retry_key
+                .validate(header.token, peer.ip(), header.dcid, oldest)
+        else {
             observe::record_error(
                 S::NAME,
                 "retry_token",
@@ -739,8 +741,8 @@ impl<S: QuicService> Listener<S> {
     /// Asks the client to prove its address before any state is kept for it.
     fn send_retry(&mut self, header: &InitialHeader<'_>, peer: SocketAddr) {
         let retry_cid = self.table.unique_cid();
+        let now = self.now_ms();
         let retry = &mut self.socket.datagram;
-        let now = onetdns_core::unix_now();
         self.retry_key
             .write_retry(retry, header, peer.ip(), &retry_cid, now);
         send_datagram(&self.socket.udp, retry, peer, S::NAME, "send_retry");

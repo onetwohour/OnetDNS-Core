@@ -90,11 +90,11 @@ pub(super) fn normalized_dns_name(raw: &str) -> Option<String> {
 }
 
 /// Minutes since midnight; `None` when out of range.
-pub(super) fn parse_hhmm_checked(raw: &str) -> Option<u16> {
+pub fn parse_hhmm(raw: &str) -> Option<u16> {
     let (hour, minute) = raw.split_once(':')?;
     let hour: u16 = hour.trim().parse().ok()?;
     let minute: u16 = minute.trim().parse().ok()?;
-    (hour < 24 && minute < 60).then_some(hour * 60 + minute)
+    (hour < 24 && minute < 60).then(|| hour * 60 + minute)
 }
 
 pub(super) fn validate_optional_time_pair(
@@ -107,10 +107,10 @@ pub(super) fn validate_optional_time_pair(
     match (start, end) {
         (None, None) => Ok(()),
         (Some(start), Some(end)) => {
-            let start = start.as_str().and_then(parse_hhmm_checked).ok_or_else(|| {
+            let start = start.as_str().and_then(parse_hhmm).ok_or_else(|| {
                 ConfigError::Invalid(format!("{array}[{index}].start must be HH:MM"))
             })?;
-            let end = end.as_str().and_then(parse_hhmm_checked).ok_or_else(|| {
+            let end = end.as_str().and_then(parse_hhmm).ok_or_else(|| {
                 ConfigError::Invalid(format!("{array}[{index}].end must be HH:MM"))
             })?;
             if start == end {

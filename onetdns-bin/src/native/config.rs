@@ -489,17 +489,11 @@ fn parse_time_window(
             mask |= 1u8 << wd;
         }
     }
-    let to_min = |s: &str| -> Option<u16> {
-        let (hour, minute) = s.split_once(':')?;
-        let hour = hour.parse::<u16>().ok()?;
-        let minute = minute.parse::<u16>().ok()?;
-        (hour < 24 && minute < 60).then_some(hour * 60 + minute)
-    };
     let (start_min, end_min) = match (start.as_deref(), end.as_deref()) {
         (None, None) => (0, 1440),
         (Some(start), Some(end)) => {
-            let start = to_min(start)?;
-            let end = to_min(end)?;
+            let start = onetdns_config::parse_hhmm(start)?;
+            let end = onetdns_config::parse_hhmm(end)?;
             if start == end {
                 return None;
             }
@@ -701,14 +695,6 @@ pub(crate) fn days_mask(days: &[String]) -> u8 {
         m |= 1 << bit;
     }
     m
-}
-
-/// Minutes since midnight.
-pub(crate) fn parse_hhmm(s: &str) -> Option<u32> {
-    let (h, m) = s.split_once(':')?;
-    let h: u32 = h.trim().parse().ok()?;
-    let m: u32 = m.trim().parse().ok()?;
-    (h < 24 && m < 60).then_some(h * 60 + m)
 }
 
 pub(crate) fn map_block(cfg: &Config) -> BlockResponse {

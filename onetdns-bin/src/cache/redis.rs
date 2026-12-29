@@ -21,10 +21,9 @@ use onetdns_tls::{client_handshake, ClientConfig, TlsStream, TrustStore, MAX_FRA
 use zeroize::Zeroizing;
 
 const MAX_RESP_LINE: usize = 4 * 1024;
-/// Values this server stores are one DNS message plus its envelope, just over 64 KiB. Each
-/// connection may hold this much at once, so this times the connection count bounds the memory for
-/// reply values.
-const MAX_BULK_REPLY: usize = 128 * 1024;
+/// No value this server stores is longer. Each connection may hold this much at once, so this times
+/// the connection count bounds the memory for reply values.
+const MAX_BULK_REPLY: usize = crate::resolver::layers::LONGEST_SHARED_VALUE;
 /// Covers connecting, TLS, authentication, and resending on a new connection after an idle one
 /// dropped.
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(1);

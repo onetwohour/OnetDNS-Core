@@ -72,6 +72,25 @@ fn denial_records_take_the_lower_of_the_soa_ttl_and_minimum() {
 }
 
 #[test]
+fn keys_at_the_apex_take_the_soa_ttl() {
+    let signer = ZoneSigner::generate_split(n("example.com"), [3u8; 32], [9u8; 32]);
+    let mut records = zone_records();
+    records[0].ttl = 900;
+    let signed = sign_zone(&records, &signer, 1_700_000_000);
+    for rtype in [48, 59, 60] {
+        let ttls: Vec<u32> = signed
+            .iter()
+            .filter(|record| record.rtype.0 == rtype)
+            .map(|record| record.ttl)
+            .collect();
+        assert!(
+            !ttls.is_empty() && ttls.iter().all(|&ttl| ttl == 900),
+            "타입 {rtype}: {ttls:?}"
+        );
+    }
+}
+
+#[test]
 fn cds_cdnskey_published_and_signed() {
     let signer = ZoneSigner::generate_split(n("example.com"), [3u8; 32], [9u8; 32]);
     let now = 1_700_000_000u64;

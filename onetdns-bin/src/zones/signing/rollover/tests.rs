@@ -411,5 +411,5 @@ fn waits_scale_with_the_period_and_outlast_cached_keys_and_signatures() {
     };
     let month = 30 * 86_400;
     assert_eq!(waits(month), [month, month / 24, month / 12]);
-    assert_eq!(waits(60), [60, u64::from(DNSKEY_TTL), 86_400]);
+    assert_eq!(waits(60), [60, 86_400, 86_400]);
 }

@@ -46,7 +46,7 @@ fn retry_path_handshake_completes_like_doq_listener() {
     assert_eq!(header2.dcid, retry_scid.as_slice(), "새 DCID는 retry_scid");
 
     let original_dcid = retry_key
-        .validate(header2.token, ip, header2.dcid, 1_010)
+        .validate(header2.token, ip, header2.dcid, 1_000)
         .expect("토큰 검증");
     assert_eq!(original_dcid, b"ORIGDCID".to_vec());
     let mut tp = TransportParams::server_defaults();

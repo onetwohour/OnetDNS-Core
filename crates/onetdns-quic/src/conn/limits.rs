@@ -74,8 +74,6 @@ pub(crate) const MAX_RETRY_TOKEN: usize = {
 const _: () = assert!(varint::len(MAX_RETRY_TOKEN as u64) == 2);
 const _: usize = close_reason_room(MAX_RETRY_TOKEN);
 
-pub(super) const MAX_PENDING_FRAGMENTS: usize = 256;
-
 /// Sets what this side advertises. No stream gets a window of its own: the connection window,
 /// [`super::Connection::allow_peer_data`], counts every stream up to its highest offset.
 pub(super) fn normalize_local_transport_params(mut tp: TransportParams) -> TransportParams {
