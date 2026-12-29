@@ -1,8 +1,8 @@
 //! HTTP/1.1 connections: the fallback for clients without h2, and the first request on a shared
 //! listener.
 
+use std::borrow::Cow;
 use std::io::{Read, Write};
-use std::ops::Deref;
 use std::sync::Arc;
 
 use onetdns_core::memory::{Budget, Buffer, Share};
@@ -14,16 +14,11 @@ use super::oblivious::{
 use super::target::{get_dns_param, match_doh_path};
 use super::web::serves_dns;
 use super::{
-    field_pairs, find_sub, AppResponse, DohAnswer, DohCacheControl, Media, StackStr,
-    ALLOWED_METHODS, MAX_H2_RESPONSE, STATUS_BAD_GATEWAY, STATUS_BAD_REQUEST,
-    STATUS_METHOD_NOT_ALLOWED, STATUS_UNSUPPORTED_MEDIA_TYPE,
+    doh_budget, field_pairs, find_sub, AppResponse, DohAnswer, DohCacheControl, Media, StackStr,
+    ALLOWED_METHODS, MAX_DNS_MESSAGE, STATUS_BAD_GATEWAY, STATUS_BAD_REQUEST,
+    STATUS_CONTENT_TOO_LARGE, STATUS_METHOD_NOT_ALLOWED, STATUS_UNSUPPORTED_MEDIA_TYPE,
 };
 use crate::H2Error;
-
-/// The longest request head read, its blank line included.
-const MAX_H1_HEAD: usize = 16 * 1024;
-
-const MAX_H1_BODY: usize = 64 * 1024;
 
 /// Fallback for clients that did not negotiate h2 in ALPN.
 pub fn serve_doh_h1<S, H>(stream: &mut S, expected_path: &str, handler: H) -> Result<(), H2Error>
@@ -104,13 +99,16 @@ where
     R: FnMut(&mut S),
 {
     reset_deadline(stream);
-    let (mut own, mut paid) = (Vec::new(), None);
-    let requests = web.as_ref().map(|(_, requests)| *requests);
-    let head_end = match read_head(stream, &mut own, &mut paid, requests)? {
+    // Until it is routed, a shared listener's request takes the web server's memory.
+    let requests = web
+        .as_ref()
+        .map_or_else(doh_budget, |(_, requests)| Arc::clone(requests));
+    let limit = requests.limit();
+    let mut buf = Buffer::new(Share::new(requests));
+    let head_end = match read_h1_head(stream, &mut buf, limit)? {
         Ok(end) => end,
         Err(status) => return write_h1_status(stream, status),
     };
-    let buf: &[u8] = paid.as_deref().unwrap_or(&own);
     let Some(head) = H1Head::parse(&buf[..head_end]) else {
         return write_h1_status(stream, STATUS_BAD_REQUEST);
     };
@@ -122,7 +120,7 @@ where
             expected_path,
             ohttp,
         ) {
-            *web = paid;
+            *web = Some(buf);
             return Ok(());
         }
     }
@@ -139,22 +137,24 @@ where
     }
 
     let received = &buf[head_end + 4..];
+    let body;
     let query = match head.method {
         b"POST" => {
             let length = match head.post_body_length() {
                 Ok(length) => length,
                 Err(status) => return write_h1_status(stream, status),
             };
-            let Some(body) = read_h1_body(stream, received, length)? else {
-                return write_h1_status(stream, STATUS_BAD_REQUEST);
+            body = match read_h1_body(stream, received, length)? {
+                Ok(body) => body,
+                Err(status) => return write_h1_status(stream, status),
             };
-            Some(body)
+            Some(Cow::Borrowed(&body[..]))
         }
         b"GET" => {
             if head.content_length.is_some_and(|length| length != 0) || !received.is_empty() {
                 return write_h1_status(stream, STATUS_BAD_REQUEST);
             }
-            get_dns_param(head.target)
+            get_dns_param(head.target).map(Cow::Owned)
         }
         _ => return write_h1_status(stream, STATUS_METHOD_NOT_ALLOWED),
     };
@@ -191,7 +191,7 @@ where
 
     match query {
         Some(q) if !q.is_empty() => match handler(&q, token) {
-            Ok(Some(answer)) if answer.body.len() <= MAX_H2_RESPONSE => {
+            Ok(Some(answer)) if answer.body.len() <= MAX_DNS_MESSAGE => {
                 write_h1_response(stream, &answer.body, answer.max_age)
             }
             Ok(Some(_)) => write_h1_status(stream, STATUS_BAD_GATEWAY),
@@ -202,56 +202,18 @@ where
     }
 }
 
-/// [`read_h1_head`] into `own`, or on a listener shared with the web server into `paid`, which its
-/// `requests` pay for: until it is routed, the head may take the web server's memory.
-fn read_head<S: Read>(
+/// Reads into `buf` until the head ends and returns where, or the refusing status.
+fn read_h1_head<S: Read>(
     stream: &mut S,
-    own: &mut Vec<u8>,
-    paid: &mut Option<Buffer>,
-    requests: Option<&Arc<Budget>>,
-) -> Result<Result<usize, &'static str>, H2Error> {
-    let Some(requests) = requests else {
-        return read_h1_head(stream, own, MAX_H1_HEAD, |own, bytes| {
-            own.extend_from_slice(bytes);
-            Ok(())
-        });
-    };
-    let limit = requests.limit();
-    let paid = paid.insert(Buffer::new(Share::new(Arc::clone(requests))));
-    read_h1_head(stream, paid, limit, |paid, bytes| {
-        if paid.len() + bytes.len() > limit {
-            Err("431")
-        } else if paid.extend(bytes, limit) {
-            Ok(())
-        } else {
-            // Once others are answered, the web server's memory may hold it.
-            Err("503")
-        }
-    })
-}
-
-/// Reads into `buf` until the head ends and returns where, or the refusing status: 431 past `max`
-/// bytes, or `append`'s. Only new bytes are searched, so a byte at a time costs linear time.
-fn read_h1_head<S: Read, B: Deref<Target = [u8]>>(
-    stream: &mut S,
-    buf: &mut B,
-    max: usize,
-    mut append: impl FnMut(&mut B, &[u8]) -> Result<(), &'static str>,
+    buf: &mut Buffer,
+    limit: usize,
 ) -> Result<Result<usize, &'static str>, H2Error> {
     const END: &[u8] = b"\r\n\r\n";
     let mut chunk = [0u8; 1024];
     let mut searched = 0;
     loop {
         if let Some(at) = find_sub(&buf[searched..], END) {
-            let end = searched + at;
-            return Ok(if end + END.len() <= max {
-                Ok(end)
-            } else {
-                Err("431")
-            });
-        }
-        if buf.len() > max {
-            return Ok(Err("431"));
+            return Ok(Ok(searched + at));
         }
         // The end may straddle the next read.
         searched = buf.len().saturating_sub(END.len() - 1);
@@ -259,8 +221,11 @@ fn read_h1_head<S: Read, B: Deref<Target = [u8]>>(
         if read == 0 {
             return Err(H2Error::Closed);
         }
-        if let Err(status) = append(buf, &chunk[..read]) {
-            return Ok(Err(status));
+        if buf.len() + read > limit {
+            return Ok(Err("431"));
+        }
+        if !buf.extend(&chunk[..read], limit) {
+            return Ok(Err("503"));
         }
     }
 }
@@ -343,41 +308,47 @@ impl<'a> H1Head<'a> {
 
     /// The length of the POST body to read, or the status that refuses it.
     fn post_body_length(&self) -> Result<usize, &'static str> {
-        if !matches!(
-            self.content_type,
-            Some(Media::Dns | Media::Oblivious | Media::OhttpRequest)
-        ) {
+        let Some(media) = self.content_type.filter(|media| *media != Media::Other) else {
             return Err(STATUS_UNSUPPORTED_MEDIA_TYPE);
-        }
+        };
         let length = self.content_length.ok_or("411")?;
-        if length > MAX_H1_BODY {
-            return Err("413");
+        if media.max_body().is_some_and(|max| length > max) {
+            return Err(STATUS_CONTENT_TOO_LARGE);
         }
         Ok(length)
     }
 }
 
-/// The `length`-byte body, of which `received` came with the head. None when the peer sends more
-/// than `length` or closes first.
+/// Reads the `length`-byte body, of which `received` came with the head, or the refusing status.
 fn read_h1_body<S: Read>(
     stream: &mut S,
     received: &[u8],
     length: usize,
-) -> Result<Option<Vec<u8>>, H2Error> {
+) -> Result<Result<Buffer, &'static str>, H2Error> {
     if received.len() > length {
-        return Ok(None);
+        return Ok(Err(STATUS_BAD_REQUEST));
     }
-    let mut body = received.to_vec();
+    let requests = doh_budget();
+    if length > requests.limit() {
+        return Ok(Err(STATUS_CONTENT_TOO_LARGE));
+    }
+    let mut body = Buffer::new(Share::new(requests));
     let mut chunk = [0u8; 1024];
-    while body.len() < length {
+    let mut next = received;
+    loop {
+        if !body.extend(next, length) {
+            return Ok(Err("503"));
+        }
+        if body.len() == length {
+            return Ok(Ok(body));
+        }
         let wanted = (length - body.len()).min(chunk.len());
         let read = stream.read(&mut chunk[..wanted]).map_err(|_| H2Error::Io)?;
         if read == 0 {
-            return Ok(None);
+            return Ok(Err(STATUS_BAD_REQUEST));
         }
-        body.extend_from_slice(&chunk[..read]);
+        next = &chunk[..read];
     }
-    Ok(Some(body))
 }
 
 fn write_h1_response<S: Write>(stream: &mut S, body: &[u8], max_age: u32) -> Result<(), H2Error> {

@@ -158,10 +158,9 @@ mod tests {
                     authority: Vec::new(),
                     path: b"/dns-query".to_vec(),
                 },
-                fields: vec![(
-                    b"content-type".to_vec(),
-                    b"application/dns-message".to_vec(),
-                )],
+                fields: [(&b"content-type"[..], &b"application/dns-message"[..])]
+                    .into_iter()
+                    .collect(),
                 content: dns.try_encode().unwrap(),
             }
             .encode(1)

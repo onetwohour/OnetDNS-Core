@@ -3,9 +3,6 @@
 use super::{Media, STATUS_BAD_REQUEST, STATUS_METHOD_NOT_ALLOWED, STATUS_UNSUPPORTED_MEDIA_TYPE};
 use crate::{is_connection_specific_field, valid_header_field, Fields};
 
-/// DoH queries are far smaller.
-pub(super) const MAX_H2_BODY: usize = 64 * 1024;
-
 /// Header checks shared by DoH and web requests.
 pub(super) struct RequestHead<'a> {
     pub(super) method: &'a [u8],
@@ -18,10 +15,7 @@ pub(super) struct RequestHead<'a> {
 /// Pseudo-headers come before regular ones, once each. Loosening the order or duplicate rules is a
 /// request smuggling path: a front end and this server would read the same bytes as different
 /// requests.
-pub(super) fn request_head(
-    headers: &Fields,
-    max_body: usize,
-) -> Result<RequestHead<'_>, &'static str> {
+pub(super) fn request_head(headers: &Fields) -> Result<RequestHead<'_>, &'static str> {
     let mut method = None;
     let mut scheme = None;
     let mut authority = None;
@@ -64,7 +58,7 @@ pub(super) fn request_head(
                 .ok()
                 .and_then(|text| text.parse::<usize>().ok())
                 .ok_or(STATUS_BAD_REQUEST)?;
-            if length > max_body || content_length.replace(length).is_some() {
+            if content_length.replace(length).is_some() {
                 return Err(STATUS_BAD_REQUEST);
             }
         } else if name == b"content-type" {
@@ -114,7 +108,7 @@ pub fn valid_doh_request_headers(
         content_length,
         content_type,
         ..
-    } = request_head(headers, MAX_H2_BODY)?;
+    } = request_head(headers)?;
     match method {
         b"POST" => {
             if content_length.is_some_and(|length| length != body_len) {

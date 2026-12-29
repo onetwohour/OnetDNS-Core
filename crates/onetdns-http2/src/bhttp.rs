@@ -3,15 +3,11 @@
 //! whatever RFC 9292 calls invalid; encoding writes the known-length framing.
 
 use crate::server::{
-    get_dns_param, DohAnswer, DohCacheControl, Media, ALLOWED_METHODS, MAX_H2_RESPONSE,
+    get_dns_param, DohAnswer, DohCacheControl, Media, ALLOWED_METHODS, MAX_DNS_MESSAGE,
     STATUS_BAD_GATEWAY, STATUS_BAD_REQUEST, STATUS_METHOD_NOT_ALLOWED,
     STATUS_UNSUPPORTED_MEDIA_TYPE,
 };
-use crate::{token_byte, valid_field_value};
-
-/// Field lines one message may carry, counting informational responses and trailers. DoH needs a
-/// few; the cap bounds what decoding one message allocates.
-const MAX_FIELD_LINES: usize = 64;
+use crate::{token_byte, valid_field_value, Fields};
 
 /// RFC 8467's block for DNS responses. Padding the whole response to it hides the answer's size
 /// from anyone who sees only the encapsulated response.
@@ -39,7 +35,7 @@ pub struct Message {
     pub control: Control,
     /// The header section, names in the case they were sent. Trailers are checked and dropped:
     /// DoH has no use for them.
-    pub fields: Vec<(Vec<u8>, Vec<u8>)>,
+    pub fields: Fields,
     pub content: Vec<u8>,
 }
 
@@ -48,6 +44,17 @@ pub struct Malformed;
 
 impl Message {
     pub fn decode(bytes: &[u8]) -> Result<Self, Malformed> {
+        let mut fields = Fields::default();
+        let message = Self::decode_each(bytes, |name, value| fields.push(name, value))?;
+        Ok(Self { fields, ..message })
+    }
+
+    /// Decodes `bytes`, handing the header fields to `each` instead of keeping them.
+    pub fn decode_each(
+        bytes: &[u8],
+        mut each: impl FnMut(&[u8], &[u8]),
+    ) -> Result<Self, Malformed> {
+        let mut skip = |_: &[u8], _: &[u8]| {};
         let mut reader = Reader::new(bytes);
         let framing = reader.varint()?;
         if framing > 3 {
@@ -65,22 +72,22 @@ impl Message {
             loop {
                 match reader.varint()? {
                     100..=199 => {
-                        reader.section(known_length, false)?;
+                        reader.section(known_length, false, &mut skip)?;
                     }
                     status @ 200..=599 => break Control::Response(status as u16),
                     _ => return Err(Malformed),
                 }
             }
         };
-        let fields = reader.section(known_length, false)?;
+        reader.section(known_length, false, &mut each)?;
         let content = reader.content(known_length)?;
-        reader.section(known_length, true)?;
+        reader.section(known_length, true, &mut skip)?;
         if reader.rest.iter().any(|&byte| byte != 0) {
             return Err(Malformed);
         }
         Ok(Self {
             control,
-            fields,
+            fields: Fields::default(),
             content,
         })
     }
@@ -88,11 +95,7 @@ impl Message {
     /// Known-length framing with an empty trailer section, padded with zeros to a multiple of
     /// `block` bytes.
     pub fn encode(&self, block: usize) -> Vec<u8> {
-        let fields = self
-            .fields
-            .iter()
-            .map(|(name, value)| (name.as_slice(), value.as_slice()));
-        encode(&self.control, fields, &self.content, block)
+        encode(&self.control, self.fields.iter(), &self.content, block)
     }
 }
 
@@ -165,6 +168,29 @@ fn encode<'f>(
 /// reads one. `Err` is the status to answer with. The authority is not checked: the gateway only
 /// ever answers for this server's own DoH path.
 pub fn doh_query(request: &[u8], doh_path: &str) -> Result<Vec<u8>, &'static str> {
+    let mut refused = None;
+    let mut content_type = None;
+    let mut declared = None;
+    let decoded = Message::decode_each(request, |name, value| {
+        if refused.is_some() {
+            return;
+        }
+        if name.eq_ignore_ascii_case(b"expect") {
+            refused = Some(STATUS_EXPECTATION_FAILED);
+        } else if name.eq_ignore_ascii_case(b"content-type") {
+            if content_type.replace(Media::of(value)).is_some() {
+                refused = Some(STATUS_BAD_REQUEST);
+            }
+        } else if name.eq_ignore_ascii_case(b"content-length") {
+            let length = std::str::from_utf8(value)
+                .ok()
+                .filter(|text| text.bytes().all(|byte| byte.is_ascii_digit()))
+                .and_then(|text| text.parse::<usize>().ok());
+            if length.is_none_or(|length| *declared.get_or_insert(length) != length) {
+                refused = Some(STATUS_BAD_REQUEST);
+            }
+        }
+    });
     let Ok(Message {
         control:
             Control::Request {
@@ -173,34 +199,20 @@ pub fn doh_query(request: &[u8], doh_path: &str) -> Result<Vec<u8>, &'static str
                 path,
                 ..
             },
-        fields,
         content,
-    }) = Message::decode(request)
+        ..
+    }) = decoded
     else {
         return Err(STATUS_BAD_REQUEST);
     };
     if scheme != b"https" {
         return Err(STATUS_BAD_REQUEST);
     }
-    let mut content_type = None;
-    for (name, value) in &fields {
-        if name.eq_ignore_ascii_case(b"expect") {
-            return Err(STATUS_EXPECTATION_FAILED);
-        }
-        if name.eq_ignore_ascii_case(b"content-type")
-            && content_type.replace(Media::of(value)).is_some()
-        {
-            return Err(STATUS_BAD_REQUEST);
-        }
-        if name.eq_ignore_ascii_case(b"content-length")
-            && std::str::from_utf8(value)
-                .ok()
-                .filter(|text| text.bytes().all(|byte| byte.is_ascii_digit()))
-                .and_then(|text| text.parse::<usize>().ok())
-                != Some(content.len())
-        {
-            return Err(STATUS_BAD_REQUEST);
-        }
+    if let Some(status) = refused {
+        return Err(status);
+    }
+    if declared.is_some_and(|length| length != content.len()) {
+        return Err(STATUS_BAD_REQUEST);
     }
     let path_only = path.split(|&byte| byte == b'?').next().unwrap_or(b"");
     if path_only != doh_path.as_bytes() && path_only != b"/" {
@@ -223,7 +235,7 @@ pub fn doh_query(request: &[u8], doh_path: &str) -> Result<Vec<u8>, &'static str
 /// of RFC 8467's response block.
 pub fn doh_response(answer: Result<DohAnswer, &'static str>) -> Vec<u8> {
     match answer {
-        Ok(answer) if answer.body.len() <= MAX_H2_RESPONSE => {
+        Ok(answer) if answer.body.len() <= MAX_DNS_MESSAGE => {
             let cache_control = DohCacheControl(answer.max_age).value();
             let fields: [(&[u8], &[u8]); 2] = [
                 (b"content-type", b"application/dns-message"),
@@ -252,15 +264,11 @@ fn status_response(status: &str) -> Vec<u8> {
 
 struct Reader<'a> {
     rest: &'a [u8],
-    field_lines: usize,
 }
 
 impl<'a> Reader<'a> {
     fn new(rest: &'a [u8]) -> Self {
-        Self {
-            rest,
-            field_lines: 0,
-        }
+        Self { rest }
     }
 
     /// Checks the length against what is left before slicing, so no length field sizes anything.
@@ -296,17 +304,22 @@ impl<'a> Reader<'a> {
         &mut self,
         known_length: bool,
         trailers: bool,
-    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, Malformed> {
-        let mut lines = Vec::new();
+        each: &mut impl FnMut(&[u8], &[u8]),
+    ) -> Result<(), Malformed> {
         if self.rest.is_empty() {
-            return Ok(lines);
+            return Ok(());
         }
+        let mut regular_seen = false;
+        let mut line = |name: &[u8], value: &[u8]| -> Result<(), Malformed> {
+            check_line(name, value, trailers, &mut regular_seen)?;
+            each(name, value);
+            Ok(())
+        };
         if known_length {
             let mut section = Reader::new(self.prefixed()?);
             while !section.rest.is_empty() {
                 let name = section.prefixed()?;
-                let value = section.prefixed()?;
-                self.push_line(&mut lines, name, value, trailers)?;
+                line(name, section.prefixed()?)?;
             }
         } else {
             loop {
@@ -314,47 +327,9 @@ impl<'a> Reader<'a> {
                 if name.is_empty() {
                     break;
                 }
-                let value = self.prefixed()?;
-                self.push_line(&mut lines, name, value, trailers)?;
+                line(name, self.prefixed()?)?;
             }
         }
-        Ok(lines)
-    }
-
-    fn push_line(
-        &mut self,
-        lines: &mut Vec<(Vec<u8>, Vec<u8>)>,
-        name: &[u8],
-        value: &[u8],
-        trailers: bool,
-    ) -> Result<(), Malformed> {
-        self.field_lines += 1;
-        if self.field_lines > MAX_FIELD_LINES {
-            return Err(Malformed);
-        }
-        let token = match name.strip_prefix(b":") {
-            // Control data carries these five. Other pseudo-fields come before the regular ones
-            // and never in trailers.
-            Some(_)
-                if trailers
-                    || matches!(
-                        name,
-                        b":method" | b":scheme" | b":authority" | b":path" | b":status"
-                    )
-                    || lines.iter().any(|(seen, _)| !seen.starts_with(b":")) =>
-            {
-                return Err(Malformed);
-            }
-            Some(pseudo) => pseudo,
-            None => name,
-        };
-        if token.is_empty() || !token.iter().all(|&byte| token_byte(byte)) {
-            return Err(Malformed);
-        }
-        if !valid_field_value(value) {
-            return Err(Malformed);
-        }
-        lines.push((name.to_vec(), value.to_vec()));
         Ok(())
     }
 
@@ -374,6 +349,38 @@ impl<'a> Reader<'a> {
             content.extend_from_slice(chunk);
         }
     }
+}
+
+fn check_line(
+    name: &[u8],
+    value: &[u8],
+    trailers: bool,
+    regular_seen: &mut bool,
+) -> Result<(), Malformed> {
+    let token = match name.strip_prefix(b":") {
+        // Control data carries these five. Other pseudo-fields come before the regular ones and
+        // never in trailers.
+        Some(_)
+            if trailers
+                || *regular_seen
+                || matches!(
+                    name,
+                    b":method" | b":scheme" | b":authority" | b":path" | b":status"
+                ) =>
+        {
+            return Err(Malformed);
+        }
+        Some(pseudo) => pseudo,
+        None => {
+            *regular_seen = true;
+            name
+        }
+    };
+    if token.is_empty() || !token.iter().all(|&byte| token_byte(byte)) || !valid_field_value(value)
+    {
+        return Err(Malformed);
+    }
+    Ok(())
 }
 
 /// Callers pass in-memory lengths and status codes, all far below the 2^62 limit.
@@ -417,8 +424,11 @@ mod tests {
             .collect()
     }
 
-    fn field(name: &str, value: &str) -> (Vec<u8>, Vec<u8>) {
-        (name.as_bytes().to_vec(), value.as_bytes().to_vec())
+    fn fields(lines: &[(&str, &str)]) -> Fields {
+        lines
+            .iter()
+            .map(|(name, value)| (name.as_bytes(), value.as_bytes()))
+            .collect()
     }
 
     // RFC 9292 figure 8: a known-length request.
@@ -465,14 +475,14 @@ mod tests {
                 authority: Vec::new(),
                 path: b"/hello.txt".to_vec(),
             },
-            fields: vec![
-                field(
+            fields: fields(&[
+                (
                     "user-agent",
                     "curl/7.16.3 libcurl/7.16.3 OpenSSL/0.9.7l zlib/1.2.3",
                 ),
-                field("host", "www.example.com"),
-                field("accept-language", "en, mi"),
-            ],
+                ("host", "www.example.com"),
+                ("accept-language", "en, mi"),
+            ]),
             content: Vec::new(),
         }
     }
@@ -501,12 +511,15 @@ mod tests {
     fn responses_decode_past_informational_responses_and_trailers() {
         let response = Message::decode(&hex(INFORMATIONAL_RESPONSE)).unwrap();
         assert_eq!(response.control, Control::Response(200));
-        assert_eq!(response.fields.len(), 8);
+        assert_eq!(response.fields.iter().len(), 8);
         assert_eq!(
-            response.fields[0],
-            field("date", "Mon, 27 Jul 2009 12:28:53 GMT")
+            response.fields.iter().next(),
+            Some((&b"date"[..], &b"Mon, 27 Jul 2009 12:28:53 GMT"[..]))
         );
-        assert_eq!(response.fields[7], field("content-type", "text/plain"));
+        assert_eq!(
+            response.fields.last(),
+            Some((&b"content-type"[..], &b"text/plain"[..]))
+        );
         assert_eq!(
             response.content,
             b"Hello World! My content includes a trailing CRLF.\r\n"
@@ -608,39 +621,28 @@ mod tests {
         let mut out = hex("00 03474554 056874747073 00 012f");
         put_prefixed(&mut out, b"\x09:protocol\x01x\x04Host\x01y");
         let message = Message::decode(&out).unwrap();
-        assert_eq!(
-            message.fields,
-            vec![field(":protocol", "x"), field("Host", "y")]
-        );
+        assert_eq!(message.fields, fields(&[(":protocol", "x"), ("Host", "y")]));
     }
 
     #[test]
-    fn field_lines_are_capped_per_message() {
-        let section = |count: usize| b"\x01a\x01b".repeat(count);
-        let request = |count: usize| {
-            let mut out = hex("00 03474554 056874747073 00 012f");
-            put_prefixed(&mut out, &section(count));
+    fn doh_fields_are_read_in_place() {
+        let request = |lines: usize| {
+            let mut out = hex("00 04504f5354 056874747073 00 0a2f646e732d7175657279");
+            let mut section = b"\x0ccontent-type\x17application/dns-message".to_vec();
+            section.extend(b"\x01a\x01b".repeat(lines));
+            put_prefixed(&mut out, &section);
+            put_prefixed(&mut out, b"query");
             out
         };
+        let peak = |lines| {
+            let request = request(lines);
+            onetdns_core::test_alloc::peak(|| doh_query(&request, "/dns-query"))
+        };
         assert_eq!(
-            Message::decode(&request(MAX_FIELD_LINES))
-                .unwrap()
-                .fields
-                .len(),
-            MAX_FIELD_LINES
+            doh_query(&request(10_000), "/dns-query"),
+            Ok(b"query".to_vec())
         );
-        assert_eq!(
-            Message::decode(&request(MAX_FIELD_LINES + 1)),
-            Err(Malformed)
-        );
-        let mut with_trailers = request(MAX_FIELD_LINES);
-        with_trailers.push(0);
-        put_prefixed(&mut with_trailers, &section(1));
-        assert_eq!(
-            Message::decode(&with_trailers),
-            Err(Malformed),
-            "trailers count toward the cap"
-        );
+        assert_eq!(peak(10_000), peak(0));
     }
 
     #[test]
@@ -659,7 +661,7 @@ mod tests {
         );
     }
 
-    fn doh_request(method: &str, path: &str, fields: &[(&str, &str)], content: &[u8]) -> Vec<u8> {
+    fn doh_request(method: &str, path: &str, lines: &[(&str, &str)], content: &[u8]) -> Vec<u8> {
         Message {
             control: Control::Request {
                 method: method.as_bytes().to_vec(),
@@ -667,10 +669,7 @@ mod tests {
                 authority: b"dns.test".to_vec(),
                 path: path.as_bytes().to_vec(),
             },
-            fields: fields
-                .iter()
-                .map(|(name, value)| field(name, value))
-                .collect(),
+            fields: fields(lines),
             content: content.to_vec(),
         }
         .encode(1)
@@ -736,10 +735,14 @@ mod tests {
             Err("417")
         );
         assert_eq!(query("POST", "/dns-query", &[DNS, DNS], b"q"), Err("400"));
+        let expected = [("expect", "100-continue"), DNS, DNS];
+        assert_eq!(query("POST", "/dns-query", &expected, b"q"), Err("417"));
         assert_eq!(
             query("POST", "/dns-query", &[DNS, ("content-length", "4")], b"q"),
             Err("400")
         );
+        let lengths = [DNS, ("content-length", "1"), ("content-length", "2")];
+        assert_eq!(query("POST", "/dns-query", &lengths, b"q"), Err("400"));
         assert_eq!(query("POST", "/dns-query", &[DNS], b""), Err("400"));
         assert_eq!(query("GET", "/dns-query?dns=AAAB", &[], b"q"), Err("400"));
         assert_eq!(query("GET", "/dns-query", &[], b""), Err("400"));
@@ -764,10 +767,7 @@ mod tests {
         assert_eq!(response.control, Control::Response(200));
         assert_eq!(
             response.fields,
-            vec![DNS, ("cache-control", "private, max-age=60")]
-                .into_iter()
-                .map(|(name, value)| field(name, value))
-                .collect::<Vec<_>>()
+            fields(&[DNS, ("cache-control", "private, max-age=60")])
         );
         assert_eq!(response.content, b"answer");
 
@@ -779,9 +779,9 @@ mod tests {
 
         let refused = Message::decode(&doh_response(Err("405"))).unwrap();
         assert_eq!(refused.control, Control::Response(405));
-        assert_eq!(refused.fields, vec![field("allow", ALLOWED_METHODS)]);
+        assert_eq!(refused.fields, fields(&[("allow", ALLOWED_METHODS)]));
         let too_long = doh_response(Ok(DohAnswer {
-            body: vec![0; MAX_H2_RESPONSE + 1],
+            body: vec![0; MAX_DNS_MESSAGE + 1],
             max_age: 0,
         }));
         assert_eq!(

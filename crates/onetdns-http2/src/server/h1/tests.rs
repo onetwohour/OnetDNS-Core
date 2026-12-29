@@ -126,11 +126,21 @@ fn doh_h1_rejects_malformed_or_ambiguous_requests() {
     let control_in_value =
         b"GET /dns-query?dns=ZG5z HTTP/1.1\r\nHost: dns.test\r\nX-Test: a\0b\r\n\r\n";
     assert!(h1_status(control_in_value.to_vec()).starts_with("HTTP/1.1 400"));
+}
 
-    let mut oversized = b"GET /dns-query?dns=ZG5z HTTP/1.1\r\nHost: dns.test\r\nX-Fill: ".to_vec();
-    oversized.extend(std::iter::repeat_n(b'a', MAX_H1_HEAD));
-    oversized.extend_from_slice(b"\r\n\r\n");
-    assert!(h1_status(oversized).starts_with("HTTP/1.1 431"));
+#[test]
+fn a_head_is_held_in_its_budget() {
+    let head = b"GET /dns-query?dns=ZG5z HTTP/1.1\r\nHost: dns.test\r\n\r\n";
+    let read = |limit: usize, taken: usize| {
+        let budget = Arc::new(Budget::new(limit));
+        let other = Share::new(Arc::clone(&budget));
+        assert!(other.resize(0, taken));
+        let mut buf = Buffer::new(Share::new(budget));
+        read_h1_head(&mut &head[..], &mut buf, limit).unwrap()
+    };
+    assert_eq!(read(head.len(), 0), Ok(head.len() - 4));
+    assert_eq!(read(head.len() - 1, 0), Err("431"));
+    assert_eq!(read(head.len(), head.len()), Err("503"));
 }
 
 #[test]
@@ -222,7 +232,7 @@ fn doh_h1_caps_handler_response_to_dns_message_size() {
     let server = thread::spawn(move || {
         let mut stream = deadline_accept(&listener);
         serve_doh_h1(&mut stream, "/dns-query", |_, _| {
-            answer(vec![0; MAX_H2_RESPONSE + 1])
+            answer(vec![0; MAX_DNS_MESSAGE + 1])
         })
         .ok();
     });
@@ -401,10 +411,15 @@ fn post_bodies_are_read_by_their_declared_length() {
         )
         .into_bytes()
     };
-    let too_long = format!("Content-Length: {}\r\n", MAX_H1_BODY + 1);
+    let too_long = format!("Content-Length: {}\r\n", MAX_DNS_MESSAGE + 1);
+    let past_budget = format!(
+        "POST /dns-query HTTP/1.1\r\nHost: dns.test\r\nContent-Type: message/ohttp-req\r\nContent-Length: {}\r\n\r\n",
+        doh_budget().limit() + 1
+    );
     for (label, request, status) in [
         ("길이 없음", post("", "dns"), "411"),
         ("DNS 메시지보다 긴 본문", post(&too_long, ""), "413"),
+        ("DoH 요청 예산보다 긴 본문", past_budget.into_bytes(), "413"),
         (
             "선언보다 긴 본문",
             post("Content-Length: 2\r\n", "dns"),

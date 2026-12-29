@@ -219,7 +219,7 @@ fn doh_post(
     while let Some((h, payload)) = read_frame(&mut s) {
         match h.frame_type {
             frame_type::HEADERS => {
-                dec.decode(&payload, &mut hs).unwrap();
+                dec.decode(&payload, &mut hs, |_| true).unwrap();
                 if let Some(value) = hs.get(b":status") {
                     status = String::from_utf8_lossy(value).into_owned();
                 }
@@ -592,14 +592,8 @@ fn ohttp_requests_resolve_through_the_doh_listener() {
     );
 
     let send = |method: &str, path: String, content: Vec<u8>| {
-        let fields = if method == "POST" {
-            vec![(
-                b"content-type".to_vec(),
-                b"application/dns-message".to_vec(),
-            )]
-        } else {
-            Vec::new()
-        };
+        let dns = (&b"content-type"[..], &b"application/dns-message"[..]);
+        let fields = (method == "POST").then_some(dns).into_iter().collect();
         let request = Bhttp {
             control: Control::Request {
                 method: method.as_bytes().to_vec(),
@@ -913,10 +907,9 @@ fn ohttp_relay_passes_requests_to_its_gateway() {
             authority: b"dns.test".to_vec(),
             path: b"/dns-query".to_vec(),
         },
-        fields: vec![(
-            b"content-type".to_vec(),
-            b"application/dns-message".to_vec(),
-        )],
+        fields: [(&b"content-type"[..], &b"application/dns-message"[..])]
+            .into_iter()
+            .collect(),
         content: query.try_encode().unwrap(),
     }
     .encode(1);

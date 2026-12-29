@@ -93,12 +93,17 @@ pub fn age_seconds(value: &[u8]) -> u32 {
 /// Trailers may not carry pseudo-headers, connection-specific fields, or TE. Their values are never
 /// used to read a DNS message.
 pub fn valid_trailer_section(fields: &Fields) -> bool {
-    fields.iter().all(|(name, value)| {
-        valid_header_field(name, value)
-            && !name.starts_with(b":")
-            && !is_connection_specific_field(name)
-            && name != b"te"
-    })
+    fields
+        .iter()
+        .all(|(name, value)| valid_trailer_field(name, value))
+}
+
+/// A field [`valid_trailer_section`] allows.
+pub(crate) fn valid_trailer_field(name: &[u8], value: &[u8]) -> bool {
+    valid_header_field(name, value)
+        && !name.starts_with(b":")
+        && !is_connection_specific_field(name)
+        && name != b"te"
 }
 
 /// Makes room for `len` items in a buffer kept from use to use. It doubles as `Vec` does, but not

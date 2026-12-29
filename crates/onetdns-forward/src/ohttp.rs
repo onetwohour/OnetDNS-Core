@@ -292,13 +292,12 @@ pub(crate) fn exchange(
             authority: target_host.as_bytes().to_vec(),
             path: target_path.as_bytes().to_vec(),
         },
-        fields: vec![
-            (
-                b"content-type".to_vec(),
-                b"application/dns-message".to_vec(),
-            ),
-            (b"accept".to_vec(), b"application/dns-message".to_vec()),
-        ],
+        fields: [
+            (&b"content-type"[..], &b"application/dns-message"[..]),
+            (b"accept", b"application/dns-message"),
+        ]
+        .into_iter()
+        .collect(),
         content: query,
     }
     .encode(REQUEST_PADDING_BLOCK);
@@ -318,7 +317,8 @@ pub(crate) fn exchange(
             let plaintext = pending
                 .open_response(&body)
                 .map_err(|_| ForwardError::BadResponse)?;
-            let response = Bhttp::decode(&plaintext).map_err(|_| ForwardError::BadResponse)?;
+            let response =
+                Bhttp::decode_each(&plaintext, |_, _| {}).map_err(|_| ForwardError::BadResponse)?;
             match response.control {
                 Control::Response(200) => {}
                 Control::Response(status) => {

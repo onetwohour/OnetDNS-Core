@@ -500,9 +500,7 @@ mod tests {
     #[test]
     /// The client resets an error response's stream with CANCEL without reading the body. The body
     /// and trailers the server sent before seeing the reset arrive while the next query is read.
-    /// The body is dropped but its connection window is returned; the trailers are dropped but
-    /// still decoded, because the server refers by index to fields it added to the HPACK dynamic
-    /// table.
+    /// The body is dropped but its connection window is returned; the trailers are dropped.
     fn error_status_cancels_only_that_stream() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -515,18 +513,14 @@ mod tests {
                 hpack::encode_response(&[(":status", "404"), ("content-type", "text/html")]);
             send_headers(&mut stream, 1, &error_head, false);
             send_frame(&mut stream, frame_type::DATA, 0, 1, &page).unwrap();
-            // Trailer with a new-name literal added to the dynamic table, as entry 62.
-            let mut trailer = vec![0x40, 9];
-            trailer.extend_from_slice(b"x-trailer");
-            trailer.extend_from_slice(&[1, b't']);
+            let trailer = hpack::encode_response(&[("x-trailer", "t")]);
             send_headers(&mut stream, 1, &trailer, true);
 
             let mut received = read_request(&mut stream, 3);
-            let mut head = hpack::encode_response(&[
+            let head = hpack::encode_response(&[
                 (":status", "200"),
                 ("content-type", "application/dns-message"),
             ]);
-            head.push(0x80 | 62);
             send_headers(&mut stream, 3, &head, false);
             send_frame(
                 &mut stream,
@@ -828,10 +822,10 @@ mod tests {
                 0,
                 0,
                 0,
-                settings::MAX_HEADER_LIST_SIZE as u8,
+                settings::HEADER_TABLE_SIZE as u8,
                 0,
                 0,
-                0x80,
+                0,
                 0,
             ]
         );

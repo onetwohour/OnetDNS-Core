@@ -22,6 +22,17 @@ pub use target::{get_dns_param, match_doh_path};
 pub use web::{Refusal, Web};
 
 use std::borrow::Cow;
+use std::sync::{Arc, OnceLock};
+
+use onetdns_core::memory::{Budget, Holder};
+
+/// What the requests on every DoH listener over TCP may hold together.
+fn doh_budget() -> Arc<Budget> {
+    static BUDGET: OnceLock<Arc<Budget>> = OnceLock::new();
+    BUDGET
+        .get_or_init(|| Arc::new(Budget::new(Holder::DohRequests.bytes())))
+        .clone()
+}
 
 enum AppResponse {
     Status(&'static str),
@@ -137,6 +148,15 @@ impl Media {
             Media::Other
         }
     }
+
+    /// The largest body of this type, or None when only the memory for requests bounds it.
+    pub(crate) fn max_body(self) -> Option<usize> {
+        match self {
+            Media::Dns => Some(MAX_DNS_MESSAGE),
+            Media::Oblivious => Some(MAX_ODOH_MESSAGE),
+            Media::OhttpRequest | Media::Other => None,
+        }
+    }
 }
 
 /// DoH response body and its HTTP freshness lifetime. This layer does not parse DNS, so whoever
@@ -202,13 +222,14 @@ impl<const N: usize> std::fmt::Write for StackStr<N> {
 }
 
 /// The largest DNS message.
-pub(crate) const MAX_H2_RESPONSE: usize = u16::MAX as usize;
+pub(crate) const MAX_DNS_MESSAGE: usize = u16::MAX as usize;
 
 pub const STATUS_BAD_REQUEST: &str = "400";
 
 /// An answer exists but cannot be sent as is: a server problem, not a bad request.
 pub(crate) const STATUS_BAD_GATEWAY: &str = "502";
 pub const STATUS_METHOD_NOT_ALLOWED: &str = "405";
+pub(crate) const STATUS_CONTENT_TOO_LARGE: &str = "413";
 /// RFC 8484 names this code for a body type the server does not handle.
 pub const STATUS_UNSUPPORTED_MEDIA_TYPE: &str = "415";
 /// Sent in the Allow header of a 405.

@@ -6,10 +6,6 @@ use crate::fields::{Coded, Fields};
 use crate::huffman;
 use crate::table::{entry_size, Table};
 
-/// HPACK allows compression bombs: a few bytes that keep referencing a dynamic table entry build a
-/// huge header list, so the decoded total itself is capped. SETTINGS advertise it to the peer.
-pub(crate) const MAX_DECODED_HEADER_LIST: usize = 32 * 1024;
-
 /// The RFC 7541 static table; indexes start at 1.
 const STATIC: [(&str, &str); 61] = [
     (":authority", ""),
@@ -205,14 +201,50 @@ impl Decoder {
         true
     }
 
-    /// Replaces `out` with the header list in `buf`. Stops at the cap on total decoded size, which
-    /// defends against compression bombs. Table size updates are allowed only at the start of a
-    /// block; elsewhere, implementations would disagree on the table state and later headers would
-    /// desync.
-    ///
-    /// `None` on any violation; the caller treats it as a connection error.
-    pub fn decode(&mut self, mut buf: &[u8], out: &mut Fields) -> Option<()> {
+    /// Decodes `buf` into `out` while `keep` agrees, the rest only into the table.
+    pub fn decode(
+        &mut self,
+        buf: &[u8],
+        out: &mut Fields,
+        mut keep: impl FnMut(&Fields) -> bool,
+    ) -> Option<bool> {
         out.clear();
+        let mut kept = true;
+        self.each_field(buf, out, |out| {
+            kept = kept && keep(out);
+            if !kept {
+                out.clear();
+            }
+        })?;
+        Some(kept)
+    }
+
+    /// Hands each field in `buf` to `each` through `scratch`; true if `each` took them all.
+    pub fn decode_each(
+        &mut self,
+        buf: &[u8],
+        scratch: &mut Fields,
+        mut each: impl FnMut(&[u8], &[u8]) -> bool,
+    ) -> Option<bool> {
+        scratch.clear();
+        let mut took = true;
+        self.each_field(buf, scratch, |scratch| {
+            if let Some((name, value)) = scratch.last() {
+                took &= each(name, value);
+            }
+            scratch.clear();
+        })?;
+        Some(took)
+    }
+
+    /// Appends each field in `buf` to `out`, then calls `after`, which may clear it.
+    fn each_field(
+        &mut self,
+        mut buf: &[u8],
+        out: &mut Fields,
+        mut after: impl FnMut(&mut Fields),
+    ) -> Option<()> {
+        let mut started = false;
         let mut size_updates = 0u8;
         let mut first_size_update = None;
         while let Some(&first) = buf.first() {
@@ -229,7 +261,8 @@ impl Decoder {
             } else if first & 0x20 != 0 {
                 let (new_size, n) = decode_int(buf, 5)?;
                 let new_size = usize::try_from(new_size).ok()?;
-                if !out.is_empty()
+                // Anywhere but the start of a block, the two tables would part ways.
+                if started
                     || size_updates >= 2
                     || first_size_update.is_some_and(|first| new_size < first)
                     || !self.set_max(new_size)
@@ -238,13 +271,13 @@ impl Decoder {
                 }
                 size_updates += 1;
                 first_size_update.get_or_insert(new_size);
-                n
+                buf = &buf[n..];
+                continue;
             } else {
                 self.read_literal(buf, 4, out)?
             };
-            if out.list_size() > MAX_DECODED_HEADER_LIST {
-                return None;
-            }
+            started = true;
+            after(out);
             buf = &buf[consumed..];
         }
         Some(())
@@ -269,10 +302,10 @@ impl Decoder {
 
 #[cfg(test)]
 impl Decoder {
-    /// `decode` into a new list.
+    /// `decode` into a new list of any size.
     pub(crate) fn decoded(&mut self, block: &[u8]) -> Option<Fields> {
         let mut fields = Fields::default();
-        self.decode(block, &mut fields)?;
+        self.decode(block, &mut fields, |_| true)?;
         Some(fields)
     }
 }
@@ -311,8 +344,7 @@ mod tests {
 
     /// The header list in `block`, as text.
     fn decoded(d: &mut Decoder, block: &[u8]) -> Option<Vec<(String, String)>> {
-        let mut fields = Fields::default();
-        d.decode(block, &mut fields)?;
+        let fields = d.decoded(block)?;
         Some(fields.iter().map(|(n, v)| (s(n), s(v))).collect())
     }
 
@@ -350,7 +382,9 @@ mod tests {
         let mut fields: Fields = [(b"stale".as_slice(), b"line".as_slice())]
             .into_iter()
             .collect();
-        Decoder::new(4096).decode(&[0x82], &mut fields).unwrap();
+        Decoder::new(4096)
+            .decode(&[0x82], &mut fields, |_| true)
+            .unwrap();
         let expected: [(&[u8], &[u8]); 1] = [(b":method", b"GET")];
         assert_eq!(fields.iter().collect::<Vec<_>>(), expected);
     }
@@ -539,9 +573,31 @@ mod tests {
     }
 
     #[test]
-    fn decoded_header_list_is_bounded_at_the_advertised_limit() {
-        let block = vec![0x82; 1024];
-        assert!(decoded(&mut Decoder::new(4096), &block).is_none());
+    fn a_list_let_go_still_updates_the_table() {
+        let mut block = vec![0x82, 0x82, 0x40];
+        encode_string(&mut block, b"x-custom", false);
+        encode_string(&mut block, b"hello", false);
+        let custom = lines(&[("x-custom", "hello")]);
+        let mut fields = Fields::default();
+
+        let mut d = Decoder::new(4096);
+        let mut asked = 0;
+        let kept = d.decode(&block, &mut fields, |fields| {
+            asked += 1;
+            fields.iter().count() < 2
+        });
+        assert_eq!((kept, asked), (Some(false), 2), "놓은 뒤에도 물었습니다");
+        assert!(fields.is_empty(), "놓은 목록을 남겼습니다");
+        assert_eq!(decoded(&mut d, &[0xbe]).unwrap(), custom);
+
+        let mut d = Decoder::new(4096);
+        let mut seen = 0;
+        let took = d.decode_each(&block, &mut fields, |name, _| {
+            seen += 1;
+            name != b":method"
+        });
+        assert_eq!((took, seen), (Some(false), 3), "거절한 줄에서 멈췄습니다");
+        assert_eq!(decoded(&mut d, &[0xbe]).unwrap(), custom);
     }
 
     #[cfg(target_pointer_width = "32")]

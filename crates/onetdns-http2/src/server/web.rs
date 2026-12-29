@@ -95,7 +95,7 @@ pub(super) fn web_request(
     mut body: Buffer,
     limit: usize,
 ) -> Result<Buffer, NotRelayed> {
-    let head = request_head(headers, limit).map_err(|_| NotRelayed::Malformed)?;
+    let head = request_head(headers).map_err(|_| NotRelayed::Malformed)?;
     if head
         .content_length
         .is_some_and(|length| length != body.len())

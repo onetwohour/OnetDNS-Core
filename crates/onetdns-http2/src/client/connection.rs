@@ -7,16 +7,13 @@ use crate::frame::{
     error_code, flags, frame_type, settings, write_frame, FrameHeader, DEFAULT_MAX_FRAME,
     FRAME_HEADER_LEN, PREFACE,
 };
-use crate::hpack::{encode_field, Decoder, MAX_DECODED_HEADER_LIST};
-use crate::server::StackStr;
+use crate::hpack::{encode_field, Decoder};
+use crate::server::{StackStr, MAX_DNS_MESSAGE};
 use crate::wire::{payload_len, strip_headers, strip_padding};
 use crate::{
-    age_seconds, is_connection_specific_field, valid_header_field, valid_trailer_section, Fields,
+    age_seconds, is_connection_specific_field, valid_header_field, valid_trailer_field, Fields,
     H2Error,
 };
-
-/// The largest DNS message.
-const MAX_DNS_RESPONSE: usize = u16::MAX as usize;
 
 /// The media type a POST carries, the one a 200 response must carry back, and the body cap. A GET
 /// without a response media type takes any.
@@ -30,7 +27,7 @@ pub(super) struct Payload {
 const DNS: Payload = Payload {
     request_type: Some("application/dns-message"),
     response_type: Some("application/dns-message"),
-    max_body: MAX_DNS_RESPONSE,
+    max_body: MAX_DNS_MESSAGE,
 };
 
 pub(super) const OBLIVIOUS: Payload = Payload {
@@ -73,79 +70,84 @@ struct ResponseHead {
     age: u32,
 }
 
-/// Extracts status, content length and age from response headers. Exactly one :status is allowed;
-/// with a duplicate pseudo-header, implementations disagree on which value counts. Interim 1xx and
-/// final responses follow the same rules, and HTTP/2 has no 101.
-///
-/// A 200 must carry one content-type, the request's, and a body within its cap. Other statuses are
-/// not read, so neither is checked: rejecting a 404 text/html here would turn a status error into a
-/// protocol error.
-///
-/// `None` means a rule was broken; the caller treats it as a protocol error.
-fn response_metadata(headers: &Fields, payload: Payload) -> Option<ResponseHead> {
-    let mut status = None;
-    let mut content_length = None;
-    let mut age = 0;
-    let mut content_types = 0usize;
-    let mut expected_type = false;
-    let mut regular_seen = false;
+/// Reads a response's status, content length and age a field at a time.
+#[derive(Default)]
+struct HeadReader {
+    status: Option<u16>,
+    length: Option<usize>,
+    age: u32,
+    content_types: usize,
+    expected_type: bool,
+    regular_seen: bool,
+}
 
-    for (name, value) in headers.iter() {
+impl HeadReader {
+    /// Takes the next field; false if it breaks a rule.
+    fn field(&mut self, name: &[u8], value: &[u8], payload: Payload) -> bool {
         if !valid_header_field(name, value) {
-            return None;
+            return false;
         }
         if name.starts_with(b":") {
-            if regular_seen || name != b":status" || status.is_some() {
-                return None;
+            if self.regular_seen || name != b":status" || self.status.is_some() {
+                return false;
             }
             if value.len() != 3 || !value.iter().all(u8::is_ascii_digit) {
-                return None;
+                return false;
             }
             let parsed = ((value[0] - b'0') as u16) * 100
                 + ((value[1] - b'0') as u16) * 10
                 + (value[2] - b'0') as u16;
             if !(100..=599).contains(&parsed) || parsed == 101 {
-                return None;
+                return false;
             }
-            status = Some(parsed);
-            continue;
+            self.status = Some(parsed);
+            return true;
         }
 
-        regular_seen = true;
+        self.regular_seen = true;
         if is_connection_specific_field(name) || name == b"te" {
-            return None;
+            return false;
         }
         if name == b"content-length" {
             if value.is_empty() || !value.iter().all(u8::is_ascii_digit) {
-                return None;
+                return false;
             }
-            let length = std::str::from_utf8(value).ok()?.parse::<usize>().ok()?;
-            if content_length.replace(length).is_some() {
-                return None;
-            }
-        } else if name == b"content-type" {
-            content_types += 1;
-            expected_type = payload
+            let parsed = std::str::from_utf8(value)
+                .ok()
+                .and_then(|text| text.parse().ok());
+            let Some(length) = parsed else {
+                return false;
+            };
+            return self.length.replace(length).is_none();
+        }
+        if name == b"content-type" {
+            self.content_types += 1;
+            self.expected_type = payload
                 .response_type
                 .is_none_or(|media_type| value.eq_ignore_ascii_case(media_type.as_bytes()));
         } else if name == b"age" {
-            age = age.max(age_seconds(value));
+            self.age = self.age.max(age_seconds(value));
         }
+        true
     }
 
-    let status = status?;
-    let typed = match payload.response_type {
-        Some(_) => content_types == 1 && expected_type,
-        None => content_types <= 1,
-    };
-    if status == 200 && (!typed || content_length.is_some_and(|length| length > payload.max_body)) {
-        return None;
+    /// The head once every field is in; only a 200, whose body is read, must be typed and fit.
+    fn finish(self, payload: Payload) -> Option<ResponseHead> {
+        let status = self.status?;
+        let typed = match payload.response_type {
+            Some(_) => self.content_types == 1 && self.expected_type,
+            None => self.content_types <= 1,
+        };
+        let oversized = self.length.is_some_and(|length| length > payload.max_body);
+        if status == 200 && (!typed || oversized) {
+            return None;
+        }
+        Some(ResponseHead {
+            status,
+            length: self.length,
+            age: self.age,
+        })
     }
-    Some(ResponseHead {
-        status,
-        length: content_length,
-        age,
-    })
 }
 
 /// A body that differs from the announced length is a protocol error.
@@ -196,8 +198,9 @@ pub struct H2Connection {
     /// The streams from this ID on have their frames in `out` still. 0 until `output` first hands
     /// `out` over, which until then starts with the connection preface.
     unsent_from: u32,
+    /// Has no dynamic table, so a byte of a header block decodes to at most a static entry.
     dec: Decoder,
-    /// The last header block decoded, kept so decoding allocates nothing.
+    /// Where header fields are decoded one at a time, kept so decoding allocates nothing.
     fields: Fields,
     /// The ID the next stream opens with. Every odd ID below it was opened.
     next_id: u32,
@@ -226,20 +229,17 @@ impl Default for H2Connection {
 }
 
 impl H2Connection {
-    /// Queues the preface and SETTINGS. Server push is disabled: this client does not handle it,
-    /// and a push it did not disable is a protocol error that drops the connection. The header list
-    /// cap is advertised too, so the server does not send oversized headers.
+    /// Queues the preface and SETTINGS: no server push and no HPACK dynamic table.
     pub fn new() -> Self {
         let mut settings_payload = [0u8; 12];
         settings_payload[..2].copy_from_slice(&settings::ENABLE_PUSH.to_be_bytes());
-        settings_payload[6..8].copy_from_slice(&settings::MAX_HEADER_LIST_SIZE.to_be_bytes());
-        settings_payload[8..].copy_from_slice(&(MAX_DECODED_HEADER_LIST as u32).to_be_bytes());
+        settings_payload[6..8].copy_from_slice(&settings::HEADER_TABLE_SIZE.to_be_bytes());
         let mut out = PREFACE.to_vec();
         write_frame(&mut out, frame_type::SETTINGS, 0, 0, &settings_payload);
         H2Connection {
             out,
             unsent_from: 0,
-            dec: Decoder::new(4096),
+            dec: Decoder::new(0),
             fields: Fields::default(),
             next_id: 1,
             peer_settings_seen: false,
@@ -620,14 +620,11 @@ impl H2Connection {
             return Err(H2Error::Protocol);
         }
         let block = strip_headers(payload, header.flags)?;
-        // Decoded even for a stream no longer awaited: the block may add to the HPACK dynamic table
-        // that the server's later blocks refer to.
-        self.dec
-            .decode(block, &mut self.fields)
-            .ok_or(H2Error::Protocol)?;
         let id = header.stream_id;
+        // Decoded even for a stream no longer awaited, to check the block.
         let Some(at) = self.find(id)? else {
-            return Ok(());
+            let decoded = self.dec.decode_each(block, &mut self.fields, |_, _| true);
+            return decoded.map(drop).ok_or(H2Error::Protocol);
         };
         let end_stream = header.has_flag(flags::END_STREAM);
         let open = &mut self.open[at];
@@ -635,7 +632,10 @@ impl H2Connection {
         let response = match &mut open.phase {
             // HEADERS after the final response are trailers, and trailers end the stream.
             Phase::Body { length, age, body } => {
-                if !end_stream || !valid_trailer_section(&self.fields) {
+                let valid = self
+                    .dec
+                    .decode_each(block, &mut self.fields, valid_trailer_field);
+                if !end_stream || valid != Some(true) {
                     return Err(H2Error::Protocol);
                 }
                 H2Response::Body {
@@ -644,7 +644,16 @@ impl H2Connection {
                 }
             }
             Phase::Head => {
-                let head = response_metadata(&self.fields, payload).ok_or(H2Error::Protocol)?;
+                let mut reader = HeadReader::default();
+                let valid = self
+                    .dec
+                    .decode_each(block, &mut self.fields, |name, value| {
+                        reader.field(name, value, payload)
+                    });
+                let head = reader
+                    .finish(payload)
+                    .filter(|_| valid == Some(true))
+                    .ok_or(H2Error::Protocol)?;
                 match head.status {
                     // An interim response only delays the final one: it has no body and does not
                     // end the stream.

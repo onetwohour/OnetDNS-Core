@@ -51,6 +51,8 @@ pub enum Holder {
     FirstFrames,
     /// Management API requests, from their first byte until they are answered.
     ControlRequests,
+    /// DoH requests over TCP, from their first byte until their answers are sent.
+    DohRequests,
     /// What is kept about authoritative servers between queries: which answer over encryption,
     /// tickets to resume with them, and which leave reused connections unanswered.
     AuthorityServers,
@@ -79,12 +81,13 @@ impl Holder {
             | Self::SharedCacheWrites
             | Self::FirstFrames
             | Self::ControlRequests
+            | Self::DohRequests
             | Self::AuthorityServers
             | Self::HandshakeMessages
             | Self::QueryLogWrites
             | Self::RateLimitBuckets
             | Self::DhcpLeases
-            | Self::TsigSignatures => 14,
+            | Self::TsigSignatures => 15,
         };
         limit() / 2 / holders
     }

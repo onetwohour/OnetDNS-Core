@@ -1,7 +1,9 @@
 use super::*;
 use std::net::{TcpListener, TcpStream};
+use std::sync::Arc;
 use std::thread;
 
+use onetdns_core::memory::Budget;
 use onetdns_core::test_sockets::{deadline_accept, deadline_connect};
 
 use crate::frame;
@@ -12,6 +14,8 @@ use crate::server::testing::{
     response_headers, spawn_shared,
 };
 use crate::wire::read_frame;
+
+mod memory;
 
 fn h2_client_doh(addr: std::net::SocketAddr, dns_query: &[u8], use_get: bool) -> Vec<u8> {
     let mut c = deadline_connect(addr);
@@ -152,10 +156,6 @@ fn server_rejects_client_push_promise() {
         announced,
         [
             (settings::MAX_CONCURRENT_STREAMS, MAX_H2_STREAMS as u32),
-            (
-                settings::MAX_HEADER_LIST_SIZE,
-                MAX_DECODED_HEADER_LIST as u32
-            ),
             (settings::ENABLE_PUSH, 0),
         ]
     );
@@ -404,56 +404,6 @@ fn idle_connection_ends_with_goaway_while_draining() {
 }
 
 #[test]
-/// Past the limit the block is not decoded, so the connection must end; otherwise the peer can
-/// postpone END_HEADERS forever and fill memory.
-fn continuation_flood_ends_the_connection_at_the_header_block_limit() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    let server = thread::spawn(move || {
-        let mut stream = deadline_accept(&listener);
-        serve_doh(&mut stream, "/dns-query", |query, _| answer(query.to_vec()))
-    });
-
-    let mut client = h2_connect(addr);
-    send_frame(
-        &mut client,
-        frame_type::HEADERS,
-        0,
-        1,
-        &doh_post_header_block(),
-    )
-    .unwrap();
-
-    let chunk = vec![0u8; 4096];
-    let mut sent = 0usize;
-    let mut goaway = None;
-    while sent <= MAX_H2_HEADER_BLOCK * 2 {
-        if send_frame(&mut client, frame_type::CONTINUATION, 0, 1, &chunk).is_err() {
-            break;
-        }
-        sent += chunk.len();
-        client
-            .set_read_timeout(Some(std::time::Duration::from_millis(50)))
-            .unwrap();
-        if let Ok((h, payload)) = read_frame(&mut client) {
-            if h.frame_type == frame_type::GOAWAY {
-                goaway = Some(u32::from_be_bytes(payload[4..8].try_into().unwrap()));
-                break;
-            }
-        }
-    }
-    assert_eq!(
-        goaway,
-        Some(error_code::COMPRESSION_ERROR),
-        "헤더 상한을 넘겨도 연결을 끊지 않았습니다. {sent}바이트를 버퍼에 쌓았습니다"
-    );
-    assert!(
-        server.join().unwrap().is_err(),
-        "풀지 않은 헤더 블록 뒤에도 연결을 이어 갔습니다"
-    );
-}
-
-#[test]
 /// A reset stream that kept its budget would refuse normal queries after enough cycles.
 /// Requests finish synchronously in the frame loop, so the cycles add no work either.
 fn rapid_reset_cycles_do_not_leak_the_stream_budget() {
@@ -615,17 +565,6 @@ fn opening_and_answering_a_request_move_the_deadline() {
         resets, 3,
         "연결을 열 때, 스트림을 열 때, 답할 때마다 데드라인을 옮겨야 합니다"
     );
-}
-
-/// Sends `len` body bytes without ending the stream.
-fn send_body(client: &mut TcpStream, sid: u32, len: usize) {
-    let chunk = vec![0u8; DEFAULT_MAX_FRAME];
-    let mut left = len;
-    while left > 0 {
-        let n = left.min(chunk.len());
-        send_frame(client, frame_type::DATA, 0, sid, &chunk[..n]).unwrap();
-        left -= n;
-    }
 }
 
 #[test]
@@ -810,8 +749,13 @@ type Echo = fn(&[u8], Option<&str>) -> Result<Option<DohAnswer>, &'static str>;
 
 /// A connection run frame by frame, without the frame loop's reads and flushes.
 fn driven() -> Connection<'static, Echo> {
+    driven_within(usize::MAX)
+}
+
+fn driven_within(limit: usize) -> Connection<'static, Echo> {
     let echo: Echo = |query, _| answer(query.to_vec());
-    Connection::new("/dns-query", echo, None, None, None)
+    let paid = Share::new(Arc::new(Budget::new(limit)));
+    Connection::new("/dns-query", echo, None, None, None, paid)
 }
 
 /// Hands `conn` one frame and returns the frames it wrote: type, stream, payload.
@@ -934,50 +878,6 @@ fn receive_credit_comes_back_when_the_client_needs_it() {
 }
 
 #[test]
-/// The connection keeps the header and body bytes its streams buffer as sums instead of adding them
-/// up on every frame, so the sums must follow each way a stream leaves.
-fn buffered_sums_follow_the_streams() {
-    let mut conn = driven();
-    let block = doh_post_header_block();
-    let check = |conn: &Connection<'_, Echo>| {
-        let streams = conn.streams.values();
-        let headers: usize = streams.clone().map(|st| st.headers.list_size()).sum();
-        let bodies: usize = streams.map(|st| st.body.len()).sum();
-        let sums = (conn.buffered_headers, conn.buffered_requests);
-        assert_eq!(sums, (headers, bodies), "합계가 스트림과 어긋났습니다");
-    };
-    for sid in [1, 3, 5, 7] {
-        drive(
-            &mut conn,
-            frame_type::HEADERS,
-            flags::END_HEADERS,
-            sid,
-            &block,
-        );
-        drive(&mut conn, frame_type::DATA, 0, sid, b"part");
-        check(&conn);
-    }
-    let cancel = error_code::CANCEL.to_be_bytes();
-    drive(&mut conn, frame_type::RST_STREAM, 0, 1, &cancel);
-    check(&conn);
-    drive(&mut conn, frame_type::DATA, flags::END_STREAM, 3, QUERY);
-    check(&conn);
-    let malformed = hpack::encode_response(&[("connection", "close")]);
-    let whole = flags::END_HEADERS | flags::END_STREAM;
-    drive(&mut conn, frame_type::HEADERS, whole, 5, &malformed);
-    check(&conn);
-    // Past the body limit on the fourth frame.
-    for _ in 0..4 {
-        drive(&mut conn, frame_type::DATA, 0, 7, &[0; DEFAULT_MAX_FRAME]);
-        check(&conn);
-    }
-    assert!(
-        conn.streams.is_empty(),
-        "대조군이 무효입니다. 스트림이 남았습니다"
-    );
-}
-
-#[test]
 fn data_on_a_stream_never_opened_ends_the_connection() {
     for sid in [1, 2] {
         let (addr, server) = spawn_server(|query, _| answer(query.to_vec()));
@@ -1061,159 +961,9 @@ fn answers_waiting_for_window_hold_their_stream_slots() {
     let _ = server.join().unwrap();
 }
 
-#[test]
-/// Answers waiting for window are bounded in bytes as well, and sending them returns the bytes. The
-/// query over the bound was answered, so its stream is cancelled, not refused.
-fn answers_waiting_for_window_are_bounded_in_bytes() {
-    let (addr, server) = spawn_server(|_, _| answer(vec![0x5a; MAX_H2_RESPONSE]));
-    let mut client = h2_connect_with(addr, &initial_window(0));
-    let block = doh_post_header_block();
-    let fit = (MAX_H2_BUFFERED_RESPONSES / MAX_H2_RESPONSE) as u32;
-    let over = fit * 2 + 1;
-    for sid in (1..=over).step_by(2) {
-        open_stream(&mut client, sid, &block);
-        send_frame(&mut client, frame_type::DATA, flags::END_STREAM, sid, QUERY).unwrap();
-    }
-    assert_eq!(
-        resets(&barrier(&mut client)),
-        vec![(over, error_code::CANCEL)],
-        "창을 기다리는 답의 바이트 상한을 넘은 스트림을 끊지 않았습니다"
-    );
-
-    let opened = initial_window(INITIAL_WINDOW as u32);
-    send_frame(&mut client, frame_type::SETTINGS, 0, 0, &opened).unwrap();
-    let all_answers = MAX_H2_RESPONSE as u32 * (fit + 1);
-    send_frame(
-        &mut client,
-        frame_type::WINDOW_UPDATE,
-        0,
-        0,
-        &all_answers.to_be_bytes(),
-    )
-    .unwrap();
-    assert_eq!(
-        h2_exchange_on(&mut client, over + 2, QUERY).len(),
-        MAX_H2_RESPONSE,
-        "보낸 답의 바이트가 돌아오지 않았습니다"
-    );
-    drop(client);
-    let _ = server.join().unwrap();
-}
-
-#[test]
-/// A request body is cut past MAX_H2_BODY, and the bodies of all open streams past
-/// MAX_H2_BUFFERED_REQUESTS. A stream cut early would draw a second reset from its next DATA
-/// frame, so the exact reset lists also pin the boundaries.
-fn request_bodies_are_bounded_per_stream_and_per_connection() {
-    let (addr, server) = spawn_server(|query, _| answer(query.to_vec()));
-    let mut client = h2_connect(addr);
-    let block = doh_post_header_block();
-    open_stream(&mut client, 1, &block);
-    send_body(&mut client, 1, MAX_H2_BODY + 1);
-    assert_eq!(
-        resets(&barrier(&mut client)),
-        vec![(1, error_code::CANCEL)],
-        "본문 상한을 넘은 스트림을 끊지 않았습니다"
-    );
-
-    let fit = (MAX_H2_BUFFERED_REQUESTS / MAX_H2_BODY) as u32;
-    let first = 3;
-    let over = first + fit * 2;
-    for sid in (first..over).step_by(2) {
-        open_stream(&mut client, sid, &block);
-        send_body(&mut client, sid, MAX_H2_BODY);
-    }
-    open_stream(&mut client, over, &block);
-    send_body(&mut client, over, 1);
-    assert_eq!(
-        resets(&barrier(&mut client)),
-        vec![(over, error_code::CANCEL)],
-        "연결 전체의 본문 상한을 넘은 스트림을 끊지 않았습니다"
-    );
-
-    send_frame(
-        &mut client,
-        frame_type::RST_STREAM,
-        0,
-        first,
-        &error_code::CANCEL.to_be_bytes(),
-    )
-    .unwrap();
-    open_stream(&mut client, over + 2, &block);
-    send_body(&mut client, over + 2, MAX_H2_BODY);
-    assert_eq!(
-        resets(&barrier(&mut client)),
-        vec![],
-        "클라이언트가 끊은 스트림의 본문 몫이 돌아오지 않았습니다"
-    );
-    drop(client);
-    let _ = server.join().unwrap();
-}
-
-/// A request header block that decodes to nearly MAX_H2_HEADER_BLOCK but stays small on the
-/// wire, by repeating one dynamic table entry. `insert` adds the entry first.
-fn bulky_header_block(insert: bool) -> Vec<u8> {
-    const NAME: &[u8] = b"x-pad";
-    const VALUE_LEN: usize = 4000;
-    let mut block = doh_post_header_block();
-    let mut copies = 8;
-    if insert {
-        block.push(0x40);
-        hpack::encode_int(&mut block, NAME.len() as u64, 7, 0);
-        block.extend_from_slice(NAME);
-        hpack::encode_int(&mut block, VALUE_LEN as u64, 7, 0);
-        block.resize(block.len() + VALUE_LEN, b'a');
-        copies -= 1;
-    }
-    // Index 62 is the newest dynamic table entry.
-    block.extend(std::iter::repeat_n(0xbe, copies));
-    block
-}
-
-#[test]
-fn buffered_header_lists_are_connection_bounded() {
-    let (addr, server) = spawn_server(|query, _| answer(query.to_vec()));
-    let mut client = h2_connect(addr);
-    let per_stream = Decoder::new(4096)
-        .decoded(&bulky_header_block(true))
-        .unwrap()
-        .list_size();
-    assert!(
-        per_stream <= MAX_H2_HEADER_BLOCK,
-        "대조군이 무효입니다. 스트림 하나의 헤더가 이미 상한을 넘습니다"
-    );
-    let fit = (MAX_H2_BUFFERED_HEADERS / per_stream) as u32;
-    let over = fit * 2 + 1;
-    open_stream(&mut client, 1, &bulky_header_block(true));
-    for sid in (3..=over).step_by(2) {
-        open_stream(&mut client, sid, &bulky_header_block(false));
-    }
-    assert_eq!(
-        resets(&barrier(&mut client)),
-        vec![(over, error_code::CANCEL)],
-        "연결 전체의 헤더 상한을 넘은 스트림을 끊지 않았습니다"
-    );
-
-    send_frame(
-        &mut client,
-        frame_type::RST_STREAM,
-        0,
-        1,
-        &error_code::CANCEL.to_be_bytes(),
-    )
-    .unwrap();
-    open_stream(&mut client, over + 2, &bulky_header_block(false));
-    assert_eq!(
-        resets(&barrier(&mut client)),
-        vec![],
-        "클라이언트가 끊은 스트림의 헤더 몫이 돌아오지 않았습니다"
-    );
-    drop(client);
-    let _ = server.join().unwrap();
-}
-
 /// A connection whose handler never answers, for driving its response queue directly.
 fn idle_connection(
+    limit: usize,
 ) -> Connection<'static, impl Fn(&[u8], Option<&str>) -> Result<Option<DohAnswer>, &'static str>> {
     Connection::new(
         "/dns-query",
@@ -1221,6 +971,7 @@ fn idle_connection(
         None,
         None,
         None,
+        Share::new(Arc::new(Budget::new(limit))),
     )
 }
 
@@ -1228,7 +979,7 @@ fn idle_connection(
 /// A request error keeps its 4xx on HTTP/2 as on HTTP/1.1; a 5xx would make the client resend.
 fn doh_body_rejections_are_client_errors_not_server_errors() {
     let mut output = Vec::new();
-    idle_connection()
+    idle_connection(usize::MAX)
         .queue_response(
             &mut output,
             1,
@@ -1258,7 +1009,7 @@ fn a_bodiless_response_stops_a_request_still_arriving() {
             relayed(b"HTTP/1.1 413 Payload Too Large\r\n\r\n"),
         ] {
             let mut output = Vec::new();
-            idle_connection()
+            idle_connection(usize::MAX)
                 .queue_response(&mut output, 1, response, request_open, true)
                 .unwrap();
             let mut wire = std::io::Cursor::new(output);
@@ -1334,7 +1085,7 @@ fn withheld_answers_end_the_connection_without_a_response() {
 #[test]
 /// RFC 8484 requires explicit freshness no longer than the minimum TTL of the answer section.
 fn doh_responses_declare_their_freshness() {
-    let mut conn = idle_connection();
+    let mut conn = idle_connection(usize::MAX);
     for (max_age, cache_control) in [
         (42, "private, max-age=42"),
         (u32::MAX, "private, max-age=4294967295"),
@@ -1389,45 +1140,8 @@ fn pending_responses_consume_concurrent_stream_budget() {
 }
 
 #[test]
-/// REFUSED_STREAM tells the client nothing was done, so a request the handler acted on gets
-/// another code: the client would send it again.
-fn pending_response_bytes_are_connection_bounded() {
-    for (handled, code) in [
-        (true, error_code::CANCEL),
-        (false, error_code::REFUSED_STREAM),
-    ] {
-        let mut conn = idle_connection();
-        conn.pending.insert(
-            1,
-            PendingBody {
-                body: vec![0; MAX_H2_BUFFERED_RESPONSES],
-                offset: 0,
-                request_open: false,
-            },
-        );
-        conn.send_stream_windows.insert(3, INITIAL_WINDOW);
-        let mut output = Vec::new();
-        let answer = AppResponse::Dns(DohAnswer {
-            body: vec![1],
-            max_age: 0,
-        });
-        conn.queue_response(&mut output, 3, answer, false, handled)
-            .unwrap();
-        assert!(!conn.pending.contains_key(&3));
-        assert!(!conn.send_stream_windows.contains_key(&3));
-
-        let mut wire = std::io::Cursor::new(output);
-        let (header, payload) = read_frame(&mut wire).unwrap();
-        assert_eq!(header.frame_type, frame_type::RST_STREAM);
-        assert_eq!(header.stream_id, 3);
-        assert_eq!(payload, code.to_be_bytes(), "handled={handled}");
-    }
-}
-
-#[test]
-/// A page larger than the response buffer is sent when nothing else is queued.
-fn a_large_page_is_sent_when_it_waits_alone() {
-    let body = vec![b'x'; MAX_H2_BUFFERED_RESPONSES * 2];
+fn a_large_page_waits_for_window() {
+    let body = vec![b'x'; INITIAL_WINDOW as usize * 2];
     let mut response =
         format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len()).into_bytes();
     response.extend_from_slice(&body);

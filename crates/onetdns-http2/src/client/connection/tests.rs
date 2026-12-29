@@ -5,6 +5,15 @@ fn owned_headers(headers: &[(&[u8], &[u8])]) -> Fields {
     headers.iter().copied().collect()
 }
 
+/// What `HeadReader` makes of `headers`.
+fn response_metadata(headers: &Fields, payload: Payload) -> Option<ResponseHead> {
+    let mut reader = HeadReader::default();
+    let valid = headers
+        .iter()
+        .all(|(name, value)| reader.field(name, value, payload));
+    reader.finish(payload).filter(|_| valid)
+}
+
 /// The status and content length `response_metadata` reads.
 fn status_and_length(headers: &Fields, payload: Payload) -> Option<(u16, Option<usize>)> {
     response_metadata(headers, payload).map(|head| (head.status, head.length))
@@ -95,13 +104,27 @@ fn goaway(last_stream: u32) -> Vec<u8> {
 }
 
 #[test]
-fn response_headers_reject_duplicate_status_bad_type_and_oversized_length() {
+fn response_heads_that_break_a_rule_are_rejected() {
     let duplicate: [(&[u8], &[u8]); 3] = [
         (b":status", b"200"),
         (b":status", b"200"),
         (b"content-type", b"application/dns-message"),
     ];
     assert!(response_metadata(&owned_headers(&duplicate), DNS).is_none());
+
+    let late_status = owned_headers(&[
+        (b"content-type", b"application/dns-message"),
+        (b":status", b"200"),
+    ]);
+    assert!(response_metadata(&late_status, DNS).is_none());
+
+    let two_lengths = owned_headers(&[
+        (b":status", b"200"),
+        (b"content-type", b"application/dns-message"),
+        (b"content-length", b"3"),
+        (b"content-length", b"4"),
+    ]);
+    assert!(response_metadata(&two_lengths, DNS).is_none());
 
     let bad_type: [(&[u8], &[u8]); 2] = [(b":status", b"200"), (b"content-type", b"text/plain")];
     assert!(response_metadata(&owned_headers(&bad_type), DNS).is_none());
@@ -113,7 +136,7 @@ fn response_headers_reject_duplicate_status_bad_type_and_oversized_length() {
     ]);
     assert!(response_metadata(&two_types, DNS).is_none());
 
-    let oversized = (MAX_DNS_RESPONSE + 1).to_string();
+    let oversized = (MAX_DNS_MESSAGE + 1).to_string();
     let oversized_headers = owned_headers(&[
         (b":status", b"200"),
         (b"content-type", b"application/dns-message"),
@@ -174,7 +197,7 @@ fn error_status_is_not_judged_as_a_dns_answer() {
     let html = owned_headers(&[(b":status", b"404"), (b"content-type", b"text/html")]);
     assert_eq!(status_and_length(&html, DNS), Some((404, None)));
 
-    let page_length = (MAX_DNS_RESPONSE + 1).to_string();
+    let page_length = (MAX_DNS_MESSAGE + 1).to_string();
     let long_page = owned_headers(&[
         (b":status", b"404"),
         (b"content-type", b"text/html"),
@@ -182,7 +205,7 @@ fn error_status_is_not_judged_as_a_dns_answer() {
     ]);
     assert_eq!(
         status_and_length(&long_page, DNS),
-        Some((404, Some(MAX_DNS_RESPONSE + 1)))
+        Some((404, Some(MAX_DNS_MESSAGE + 1)))
     );
 
     let bare = owned_headers(&[(b":status", b"503")]);
@@ -251,8 +274,7 @@ fn a_query_is_a_dns_message_post_with_id_zero() {
         ]
     );
     assert_eq!(sent[1].3, [0, 0, 1, 2]);
-    let mut fields = Fields::default();
-    Decoder::new(4096).decode(&sent[0].3, &mut fields).unwrap();
+    let fields = Decoder::new(4096).decoded(&sent[0].3).unwrap();
     let expected: [(&[u8], &[u8]); 7] = [
         (b":method", b"POST"),
         (b":scheme", b"https"),
@@ -392,8 +414,7 @@ fn frames_for_streams_never_opened_break_the_protocol() {
 
 #[test]
 /// The server may send on a stream until it reads the reset. Its DATA still takes connection
-/// window, and its header block may add to the HPACK dynamic table that later blocks refer to, so
-/// both are taken in, however many streams were left since.
+/// window, however many streams were left since.
 fn frames_for_a_stream_given_up_are_dropped_in_step() {
     let mut conn = connected(&[]);
     let left: Vec<u32> = (0..20).map(|_| query(&mut conn)).collect();
@@ -408,17 +429,13 @@ fn frames_for_a_stream_given_up_are_dropped_in_step() {
     assert_eq!(resets.len(), left.len());
     conn.output().clear();
 
-    // A new-name literal added to the dynamic table, as entry 62.
-    let mut block = vec![0x40, 9];
-    block.extend_from_slice(b"x-trailer");
-    block.extend_from_slice(&[1, b't']);
     let oldest = left[0];
     let late = feed(
         &mut conn,
         frame_type::HEADERS,
         flags::END_HEADERS,
         oldest,
-        &block,
+        &head("200"),
     );
     assert!(late.unwrap().is_empty());
     let late = feed(
@@ -442,26 +459,49 @@ fn frames_for_a_stream_given_up_are_dropped_in_step() {
         ),
         "버린 본문만큼 연결 윈도우를 돌려주지 않았습니다"
     );
-    let mut head = head("200");
-    head.push(0x80 | 62);
-    feed(
+    assert_eq!(
+        answer(&mut conn, next, b"answer"),
+        [(next, fresh(b"answer"))]
+    );
+}
+
+#[test]
+fn the_server_may_not_refer_to_a_dynamic_table() {
+    let mut conn = connected(&[]);
+    let stream = query(&mut conn);
+    let mut block = head("200");
+    block.extend_from_slice(&[0x40, 1, b'x', 1, b'y']);
+    let indexed = feed(
         &mut conn,
         frame_type::HEADERS,
         flags::END_HEADERS,
-        next,
-        &head,
-    )
-    .unwrap();
-    assert_eq!(
-        feed(
-            &mut conn,
-            frame_type::DATA,
-            flags::END_STREAM,
-            next,
-            b"answer"
-        )
-        .unwrap(),
-        [(next, fresh(b"answer"))]
+        stream,
+        &block,
+    );
+    assert!(indexed.unwrap().is_empty());
+    let trailers = [0x80 | 62];
+    let flags = flags::END_HEADERS | flags::END_STREAM;
+    let referred = feed(&mut conn, frame_type::HEADERS, flags, stream, &trailers);
+    assert!(
+        matches!(referred, Err(H2Error::Protocol)),
+        "남기지 않은 항목을 읽었습니다"
+    );
+}
+
+#[test]
+fn a_head_with_a_forbidden_field_ends_the_connection() {
+    let mut conn = connected(&[]);
+    let stream = query(&mut conn);
+    let block = hpack::encode_response(&[
+        (":status", "200"),
+        ("content-type", "application/dns-message"),
+        ("connection", "close"),
+    ]);
+    let flags = flags::END_HEADERS;
+    let head = feed(&mut conn, frame_type::HEADERS, flags, stream, &block);
+    assert!(
+        matches!(head, Err(H2Error::Protocol)),
+        "연결 전용 필드가 든 응답 헤드를 받았습니다"
     );
 }
 

@@ -77,7 +77,9 @@ impl Fields {
         )
     }
 
-    pub fn iter(&self) -> impl DoubleEndedIterator<Item = (&[u8], &[u8])> + ExactSizeIterator {
+    pub fn iter(
+        &self,
+    ) -> impl DoubleEndedIterator<Item = (&[u8], &[u8])> + ExactSizeIterator + Clone {
         (0..self.ends.len()).map(|index| self.line(index))
     }
 

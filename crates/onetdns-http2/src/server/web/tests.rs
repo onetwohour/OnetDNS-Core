@@ -281,8 +281,8 @@ fn web_requests_keep_the_request_line_and_header_rules() {
             8
         )
         .err(),
-        Some(NotRelayed::Malformed),
-        "요청 메모리보다 길다고 밝힌 본문"
+        Some(NotRelayed::Refused(Refusal::TooLarge(9))),
+        "요청 메모리보다 긴 본문"
     );
 }
 
