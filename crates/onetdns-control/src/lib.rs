@@ -7,6 +7,10 @@ pub mod password;
 mod persist;
 pub mod querylog;
 
+#[cfg(test)]
+#[global_allocator]
+static ALLOCATOR: onetdns_core::test_alloc::Counting = onetdns_core::test_alloc::Counting;
+
 pub use api::{
     adopt_credential_key, clear_acme_http01, cluster_status_without_raft, config_etag,
     credential_key, request_budget, serve_https_listener, serve_listener, set_acme_http01,

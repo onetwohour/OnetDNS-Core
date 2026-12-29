@@ -1,15 +1,16 @@
 //! dnstap query log: protobuf messages in a Frame Streams file, encoding only the fields
-//! this server writes. Queries hand frames to one writer thread through a queue that a share of
-//! the query log's budget pays for, so a slow or stalled file never holds them up; a frame the
-//! share cannot pay for is dropped and counted.
+//! this server writes. Each thread encodes its frames straight into its own slot of the stream,
+//! and one writer thread takes the slots' frames to the file, so a slow or stalled file never
+//! holds up a query and no lock or counter is shared by every core. A share of the query log's
+//! budget pays for the slots; a frame it cannot pay for is dropped and counted.
 
 use std::fs::File;
-use std::io::{self, BufWriter, Write};
+use std::io::{self, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, Sender};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::thread::Thread;
 use std::time::SystemTime;
 
 use onetdns_core::memory::{Budget, Share};
@@ -21,8 +22,6 @@ const CONTENT_TYPE: &[u8] = b"protobuf:dnstap.Dnstap";
 const CONTROL_START: u32 = 0x02;
 const CONTROL_STOP: u32 = 0x03;
 const FIELD_CONTENT_TYPE: u32 = 0x01;
-/// Frames written between flushes at most.
-const BATCH_FRAMES: usize = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DnstapProtocol {
@@ -61,29 +60,140 @@ impl DnstapProtocol {
 /// second stream's stop frame would land in the middle of the first, and the collector drops what
 /// follows.
 struct Stream {
-    frames: Sender<Vec<u8>>,
-    backlog: Arc<Backlog>,
+    queue: Arc<Queue>,
     path: PathBuf,
 }
 
-struct Backlog {
-    /// Pays for the frames waiting for the writer.
+/// The frames waiting for the writer thread, one slot per thread.
+struct Queue {
+    slots: Box<[Slot]>,
+    /// Pays for what the slots' buffers can hold. Only a buffer that grows or is freed touches it.
     share: Share,
-    /// Frames that did not reach the file: dropped at a full queue or lost to a failed write.
-    lost: AtomicU64,
+    /// Frames lost to a failed write.
+    failed: AtomicU64,
+    /// Set while the writer sleeps, so the frame that makes a slot non-empty wakes it.
+    idle: AtomicBool,
+    writer: OnceLock<Thread>,
+    /// Set once every writer of the stream is gone.
+    closed: AtomicBool,
 }
 
-impl Backlog {
-    /// True when the count crosses a power of two, so a lasting failure logs rarely.
-    fn lose(&self, frames: u64) -> bool {
-        let before = self.lost.fetch_add(frames, Ordering::Relaxed);
-        before == 0 || (before + frames).ilog2() != before.ilog2()
+/// Aligned so that two slots never share a cache line.
+#[repr(align(128))]
+#[derive(Default)]
+struct Slot(Mutex<Frames>);
+
+#[derive(Default)]
+struct Frames {
+    /// Data frames back to back.
+    bytes: Vec<u8>,
+    count: u64,
+    /// The buffer the writer emptied last, kept while frames keep coming so neither side
+    /// allocates again.
+    spare: Vec<u8>,
+    /// What the share pays for this slot, the buffer the writer has out included.
+    held: usize,
+    /// Frames dropped for want of memory.
+    dropped: u64,
+}
+
+impl Frames {
+    /// Ok says whether the slot was empty before; Err, when the frame did not fit, gives how many
+    /// this slot has dropped.
+    fn push(&mut self, frame: &Frame, share: &Share) -> Result<bool, u64> {
+        let need = self.bytes.len() + frame.len();
+        let capacity = self.bytes.capacity();
+        if need > capacity {
+            // As `Vec` itself grows, but paid for before it allocates.
+            let grown = need.max(2 * capacity);
+            let held = self.held - capacity + grown;
+            if !share.resize(self.held, held) {
+                self.dropped += 1;
+                return Err(self.dropped);
+            }
+            self.bytes.reserve_exact(grown - self.bytes.len());
+            self.held = held;
+        }
+        let was_empty = self.bytes.is_empty();
+        frame.write(&mut self.bytes);
+        debug_assert_eq!(
+            self.bytes.len(),
+            need,
+            "a frame wrote other than it counted"
+        );
+        self.count += 1;
+        Ok(was_empty)
     }
 }
 
-/// What a frame holds while it waits: its bytes and its place in the queue.
-fn held(frame: &Vec<u8>) -> usize {
-    size_of::<Vec<u8>>() + frame.capacity()
+impl Slot {
+    /// The slot's frames and how many they are, leaving the spare buffer in their place.
+    fn take(&self) -> Option<(Vec<u8>, u64)> {
+        let mut frames = self.0.lock_recover();
+        if frames.bytes.is_empty() {
+            return None;
+        }
+        let Frames { bytes, spare, .. } = &mut *frames;
+        std::mem::swap(bytes, spare);
+        let taken = std::mem::take(spare);
+        Some((taken, std::mem::take(&mut frames.count)))
+    }
+
+    /// Takes back a buffer the writer emptied. It stays as the spare while queries keep coming and
+    /// it is at most twice what they filled, as large as [`Frames::push`] would have grown it; a
+    /// larger one is left over from a burst. A slot that stayed empty meanwhile has no queries
+    /// coming, so both its buffers are freed.
+    fn give_back(&self, mut buffer: Vec<u8>, share: &Share) {
+        let mut frames = self.0.lock_recover();
+        if frames.bytes.is_empty() {
+            let unused = std::mem::take(&mut frames.bytes);
+            share.resize(std::mem::take(&mut frames.held), 0);
+            drop(frames);
+            drop((unused, buffer));
+        } else if buffer.len() * 2 >= buffer.capacity() {
+            buffer.clear();
+            frames.spare = buffer;
+        } else {
+            let held = frames.held - buffer.capacity();
+            share.resize(frames.held, held);
+            frames.held = held;
+            drop(frames);
+            drop(buffer);
+        }
+    }
+
+    fn waiting(&self) -> bool {
+        !self.0.lock_recover().bytes.is_empty()
+    }
+}
+
+impl Queue {
+    /// Wakes the writer if it sleeps.
+    fn wake(&self) {
+        if self.idle.swap(false, Ordering::SeqCst) {
+            if let Some(writer) = self.writer.get() {
+                writer.unpark();
+            }
+        }
+    }
+
+    /// Counts frames a write lost. Logs when the count crosses a power of two, so a lasting
+    /// failure logs rarely.
+    fn fail(&self, frames: u64, error: &io::Error) {
+        let before = self.failed.fetch_add(frames, Ordering::Relaxed);
+        if before == 0 || (before + frames).ilog2() != before.ilog2() {
+            onetdns_core::warn!(event = "dnstap.write_failed", %error, lost = before + frames, "Could not write dnstap frames; they are dropped and counted");
+        }
+    }
+}
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        self.queue.closed.store(true, Ordering::SeqCst);
+        if let Some(writer) = self.queue.writer.get() {
+            writer.unpark();
+        }
+    }
 }
 
 /// Files whose writer thread is still running.
@@ -91,56 +201,63 @@ static OPEN: Mutex<Vec<(PathBuf, Weak<Stream>)>> = Mutex::new(Vec::new());
 
 impl Stream {
     fn start(path: &Path, budget: &Arc<Budget>) -> io::Result<Self> {
-        let file = onetdns_core::fs::open_private(path, onetdns_core::fs::PrivateOpen::Append)?;
-        let mut out = BufWriter::new(file);
-        write_control_start(&mut out)?;
-        out.flush()?;
-        let (frames, queue) = std::sync::mpsc::channel();
-        let backlog = Arc::new(Backlog {
+        let mut file = onetdns_core::fs::open_private(path, onetdns_core::fs::PrivateOpen::Append)?;
+        write_control_start(&mut file)?;
+        let queue = Arc::new(Queue {
+            slots: (0..onetdns_core::slot_count())
+                .map(|_| Slot::default())
+                .collect(),
             share: Share::new(budget.clone()),
-            lost: AtomicU64::new(0),
+            failed: AtomicU64::new(0),
+            idle: AtomicBool::new(false),
+            writer: OnceLock::new(),
+            closed: AtomicBool::new(false),
         });
-        let (writer_backlog, writer_path) = (backlog.clone(), path.to_path_buf());
-        std::thread::Builder::new()
+        let (writer_queue, writer_path) = (queue.clone(), path.to_path_buf());
+        let writer = std::thread::Builder::new()
             .name("dnstap-writer".into())
-            .spawn(move || write_frames(out, &queue, &writer_backlog, &writer_path))?;
+            .spawn(move || write_frames(file, &writer_queue, &writer_path))?;
+        let _ = queue.writer.set(writer.thread().clone());
         Ok(Stream {
-            frames,
-            backlog,
+            queue,
             path: path.to_path_buf(),
         })
     }
 }
 
-/// Runs until every writer of the stream is gone and the queue is empty, then ends the stream and
-/// frees its file for the next one.
-fn write_frames(
-    mut out: BufWriter<File>,
-    queue: &Receiver<Vec<u8>>,
-    backlog: &Backlog,
-    path: &Path,
-) {
-    while let Ok(first) = queue.recv() {
-        let mut result = Ok(());
-        let mut frames = 0u64;
-        let batch = std::iter::once(first).chain(std::iter::from_fn(|| queue.try_recv().ok()));
-        for frame in batch.take(BATCH_FRAMES) {
-            frames += 1;
-            if result.is_ok() {
-                result = write_data_frame(&mut out, &frame);
-            }
-            backlog.share.resize(held(&frame), 0);
-        }
-        if let Err(error) = result.and_then(|()| out.flush()) {
-            if backlog.lose(frames) {
-                onetdns_core::warn!(event = "dnstap.write_failed", %error, lost = backlog.lost.load(Ordering::Relaxed), "Could not write dnstap frames; they are dropped and counted");
+/// Runs until every writer of the stream is gone and the slots are empty, then ends the stream and
+/// frees its file for the next one. Sleeps while the slots are empty.
+fn write_frames(mut file: File, queue: &Queue, path: &Path) {
+    loop {
+        let closed = queue.closed.load(Ordering::SeqCst);
+        let mut wrote = false;
+        for slot in &queue.slots {
+            if let Some((frames, count)) = slot.take() {
+                if let Err(error) = file.write_all(&frames) {
+                    queue.fail(count, &error);
+                }
+                slot.give_back(frames, &queue.share);
+                wrote = true;
             }
         }
+        if wrote {
+            continue;
+        }
+        if closed {
+            break;
+        }
+        queue.idle.store(true, Ordering::SeqCst);
+        if queue.closed.load(Ordering::SeqCst) || queue.slots.iter().any(Slot::waiting) {
+            queue.idle.store(false, Ordering::SeqCst);
+            continue;
+        }
+        std::thread::park();
+        queue.idle.store(false, Ordering::SeqCst);
     }
-    if let Err(error) = write_control_stop(&mut out).and_then(|()| out.flush()) {
+    if let Err(error) = write_control_stop(&mut file) {
         onetdns_core::warn!(event = "dnstap.stop_frame_failed", %error, "Could not write the dnstap stop frame; the collector will see this stream as ending abnormally");
     }
-    drop(out);
+    drop(file);
     OPEN.lock_recover().retain(|(open, _)| open != path);
 }
 
@@ -194,7 +311,13 @@ impl DnstapWriter {
 
     /// Frames that did not reach the file.
     pub fn failures(&self) -> u64 {
-        self.stream.backlog.lost.load(Ordering::Relaxed)
+        let queue = &self.stream.queue;
+        queue
+            .slots
+            .iter()
+            .fold(queue.failed.load(Ordering::Relaxed), |total, slot| {
+                total.saturating_add(slot.0.lock_recover().dropped)
+            })
     }
 
     /// Records a response sent to a client just now, for a query that arrived at `received`.
@@ -206,22 +329,27 @@ impl DnstapWriter {
         received: SystemTime,
         response_wire: &[u8],
     ) {
-        let msg = encode_message(client, proto, received, SystemTime::now(), response_wire);
-        let frame = encode_dnstap(&self.identity, &self.version, &msg);
-        let backlog = &self.stream.backlog;
-        let bytes = held(&frame);
-        if backlog.share.resize(0, bytes) {
-            if self.stream.frames.send(frame).is_ok() {
-                return;
-            }
-            backlog.share.resize(bytes, 0);
-        }
-        if backlog.lose(1) {
-            onetdns_core::warn!(
+        let message = Message {
+            client,
+            proto,
+            received,
+            sent: SystemTime::now(),
+            response: response_wire,
+        };
+        let frame = Frame::new(&self.identity, &self.version, &message);
+        let queue = &self.stream.queue;
+        let slot = &queue.slots[onetdns_core::thread_slot(queue.slots.len())];
+        let pushed = slot.0.lock_recover().push(&frame, &queue.share);
+        match pushed {
+            Ok(true) => queue.wake(),
+            Ok(false) => {}
+            // `dropped` counts one slot, so each slot logs on its own powers of two.
+            Err(dropped) if dropped.is_power_of_two() => onetdns_core::warn!(
                 event = "dnstap.queue_full",
-                lost = backlog.lost.load(Ordering::Relaxed),
+                dropped,
                 "The dnstap writer is behind; dropping frames and counting them"
-            );
+            ),
+            Err(_) => {}
         }
     }
 }
@@ -246,79 +374,61 @@ fn write_control_frame<W: Write>(w: &mut W, payload: &[u8]) -> io::Result<()> {
     w.write_all(payload)
 }
 
-fn write_data_frame<W: Write>(w: &mut W, data: &[u8]) -> io::Result<()> {
-    w.write_all(&(data.len() as u32).to_be_bytes())?;
-    w.write_all(data)
+/// Where the encoders put bytes: a buffer, or a count of them. Counting first lets a frame state
+/// its lengths before its bytes without being built anywhere else.
+trait Out {
+    fn put(&mut self, bytes: &[u8]);
 }
 
-fn pb_varint(out: &mut Vec<u8>, mut v: u64) {
-    loop {
-        let b = (v & 0x7f) as u8;
-        v >>= 7;
-        if v != 0 {
-            out.push(b | 0x80);
-        } else {
-            out.push(b);
-            break;
-        }
+impl Out for Vec<u8> {
+    fn put(&mut self, bytes: &[u8]) {
+        self.extend_from_slice(bytes);
     }
 }
 
-fn pb_key(out: &mut Vec<u8>, field: u32, wire: u32) {
-    pb_varint(out, ((field << 3) | wire) as u64);
+impl Out for usize {
+    fn put(&mut self, bytes: &[u8]) {
+        *self += bytes.len();
+    }
 }
 
-fn pb_uint(out: &mut Vec<u8>, field: u32, v: u64) {
+fn pb_varint(out: &mut impl Out, mut v: u64) {
+    let mut bytes = [0u8; 10];
+    let mut len = 0;
+    loop {
+        let low = (v & 0x7f) as u8;
+        v >>= 7;
+        bytes[len] = if v == 0 { low } else { low | 0x80 };
+        len += 1;
+        if v == 0 {
+            break;
+        }
+    }
+    out.put(&bytes[..len]);
+}
+
+fn pb_key(out: &mut impl Out, field: u32, wire: u32) {
+    pb_varint(out, u64::from((field << 3) | wire));
+}
+
+fn pb_uint(out: &mut impl Out, field: u32, v: u64) {
     pb_key(out, field, 0);
     pb_varint(out, v);
 }
 
-fn pb_bytes(out: &mut Vec<u8>, field: u32, d: &[u8]) {
+fn pb_bytes(out: &mut impl Out, field: u32, d: &[u8]) {
     pb_key(out, field, 2);
     pb_varint(out, d.len() as u64);
-    out.extend_from_slice(d);
+    out.put(d);
 }
 
-fn pb_fixed32(out: &mut Vec<u8>, field: u32, v: u32) {
+fn pb_fixed32(out: &mut impl Out, field: u32, v: u32) {
     pb_key(out, field, 5);
-    out.extend_from_slice(&v.to_le_bytes());
-}
-
-fn encode_message(
-    client: SocketAddr,
-    proto: DnstapProtocol,
-    received: SystemTime,
-    sent: SystemTime,
-    response_wire: &[u8],
-) -> Vec<u8> {
-    let mut m = Vec::with_capacity(64 + response_wire.len());
-    pb_uint(&mut m, 1, 6);
-    let (v4, v6);
-    let (family, addr): (u64, &[u8]) = match client.ip() {
-        IpAddr::V4(a) => {
-            v4 = a.octets();
-            (1, &v4)
-        }
-        IpAddr::V6(a) => {
-            v6 = a.octets();
-            (2, &v6)
-        }
-    };
-    pb_uint(&mut m, 2, family);
-    pb_uint(&mut m, 3, proto.code());
-    pb_bytes(&mut m, 4, addr);
-    pb_uint(&mut m, 6, client.port() as u64);
-    pb_time(&mut m, 8, received);
-    pb_time(&mut m, 12, sent);
-    pb_bytes(&mut m, 14, response_wire);
-    if let Some(http) = proto.http() {
-        pb_uint(&mut m, 16, http);
-    }
-    m
+    out.put(&v.to_le_bytes());
 }
 
 /// A time as the schema stores it: seconds since the epoch in `field`, nanoseconds in the next.
-fn pb_time(out: &mut Vec<u8>, field: u32, time: SystemTime) {
+fn pb_time(out: &mut impl Out, field: u32, time: SystemTime) {
     let since = time
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default();
@@ -326,17 +436,97 @@ fn pb_time(out: &mut Vec<u8>, field: u32, time: SystemTime) {
     pb_fixed32(out, field + 1, since.subsec_nanos());
 }
 
-fn encode_dnstap(identity: &[u8], version: &[u8], message: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(16 + identity.len() + version.len() + message.len());
-    if !identity.is_empty() {
-        pb_bytes(&mut out, 1, identity);
+/// A CLIENT_RESPONSE message.
+struct Message<'a> {
+    client: SocketAddr,
+    proto: DnstapProtocol,
+    received: SystemTime,
+    sent: SystemTime,
+    response: &'a [u8],
+}
+
+impl Message<'_> {
+    fn encode(&self, out: &mut impl Out) {
+        pb_uint(out, 1, 6);
+        let (v4, v6);
+        let (family, addr): (u64, &[u8]) = match self.client.ip() {
+            IpAddr::V4(a) => {
+                v4 = a.octets();
+                (1, &v4)
+            }
+            IpAddr::V6(a) => {
+                v6 = a.octets();
+                (2, &v6)
+            }
+        };
+        pb_uint(out, 2, family);
+        pb_uint(out, 3, self.proto.code());
+        pb_bytes(out, 4, addr);
+        pb_uint(out, 6, u64::from(self.client.port()));
+        pb_time(out, 8, self.received);
+        pb_time(out, 12, self.sent);
+        pb_bytes(out, 14, self.response);
+        if let Some(http) = self.proto.http() {
+            pb_uint(out, 16, http);
+        }
     }
-    if !version.is_empty() {
-        pb_bytes(&mut out, 2, version);
+}
+
+/// A Frame Streams data frame holding one Dnstap of `message`.
+struct Frame<'a> {
+    identity: &'a [u8],
+    version: &'a [u8],
+    message: &'a Message<'a>,
+    message_len: usize,
+    /// The Dnstap's length, which the frame states first.
+    data_len: usize,
+}
+
+impl<'a> Frame<'a> {
+    fn new(identity: &'a [u8], version: &'a [u8], message: &'a Message<'a>) -> Self {
+        let mut message_len = 0;
+        message.encode(&mut message_len);
+        let mut frame = Frame {
+            identity,
+            version,
+            message,
+            message_len,
+            data_len: 0,
+        };
+        let mut data_len = message_len;
+        frame.head(&mut data_len);
+        Self::tail(&mut data_len);
+        frame.data_len = data_len;
+        frame
     }
-    pb_bytes(&mut out, 14, message);
-    pb_uint(&mut out, 15, 1);
-    out
+
+    /// The Dnstap fields before the message's bytes.
+    fn head(&self, out: &mut impl Out) {
+        if !self.identity.is_empty() {
+            pb_bytes(out, 1, self.identity);
+        }
+        if !self.version.is_empty() {
+            pb_bytes(out, 2, self.version);
+        }
+        pb_key(out, 14, 2);
+        pb_varint(out, self.message_len as u64);
+    }
+
+    /// The Dnstap fields after the message.
+    fn tail(out: &mut impl Out) {
+        pb_uint(out, 15, 1);
+    }
+
+    fn len(&self) -> usize {
+        4 + self.data_len
+    }
+
+    fn write(&self, out: &mut Vec<u8>) {
+        out.put(&(self.data_len as u32).to_be_bytes());
+        self.head(out);
+        self.message.encode(out);
+        Self::tail(out);
+    }
 }
 
 #[cfg(test)]
@@ -356,6 +546,25 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(2));
         }
+    }
+
+    fn encode_message(
+        client: SocketAddr,
+        proto: DnstapProtocol,
+        received: SystemTime,
+        sent: SystemTime,
+        response: &[u8],
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        Message {
+            client,
+            proto,
+            received,
+            sent,
+            response,
+        }
+        .encode(&mut out);
+        out
     }
 
     #[cfg(unix)]
@@ -524,10 +733,199 @@ mod tests {
 
         assert_eq!(pb_find_bytes(&m, 4), Some(vec![203, 0, 113, 9]));
 
-        let dt = encode_dnstap(b"id", b"onetdns", &m);
+        let message = Message {
+            client: "203.0.113.9:5353".parse().unwrap(),
+            proto: DnstapProtocol::Udp,
+            received,
+            sent,
+            response: resp,
+        };
+        let dt = &framed(b"id", &message)[4..];
+        let inner = pb_find_bytes(dt, 14).unwrap();
+        assert_eq!(inner, m);
+        assert_eq!(
+            (pb_find_bytes(dt, 1), pb_find_bytes(dt, 2), pb_find(dt, 15)),
+            (
+                Some(b"id".to_vec()),
+                Some(b"OnetDNS".to_vec()),
+                Some(Pb::Varint(1))
+            )
+        );
+        let anonymous = &framed(b"", &message)[4..];
+        assert_eq!(
+            pb_find(anonymous, 1),
+            None,
+            "빈 identity 를 필드로 남겼습니다"
+        );
+    }
 
-        let inner = pb_find_bytes(&dt, 14).unwrap();
-        assert_eq!(pb_find_bytes(&inner, 14).as_deref(), Some(resp.as_slice()));
+    /// `message` in a frame, checked against the length the frame counted for itself.
+    fn framed(identity: &[u8], message: &Message) -> Vec<u8> {
+        let frame = Frame::new(identity, b"OnetDNS", message);
+        let mut bytes = Vec::new();
+        frame.write(&mut bytes);
+        assert_eq!(bytes.len(), frame.len(), "센 길이와 쓴 길이가 다릅니다");
+        let stated = u32::from_be_bytes(bytes[..4].try_into().unwrap());
+        assert_eq!(stated as usize, bytes.len() - 4);
+        bytes
+    }
+
+    #[test]
+    /// The lengths a frame states come from counting the bytes it writes, so they agree whatever
+    /// width the lengths take.
+    fn a_frame_states_the_lengths_it_writes() {
+        let client = SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 443));
+        for size in [0, 1, 127, 128, 16_383, 16_384, u16::MAX as usize] {
+            let response = vec![0xA5; size];
+            let message = Message {
+                client,
+                proto: DnstapProtocol::Doh3,
+                received: SystemTime::now(),
+                sent: SystemTime::now(),
+                response: &response,
+            };
+            let bytes = framed(b"id", &message);
+            let inner = pb_find_bytes(&bytes[4..], 14).unwrap();
+            assert_eq!(pb_find_bytes(&inner, 14), Some(response), "{size}");
+        }
+    }
+
+    #[test]
+    /// Once its slot has room, a query's frame is encoded straight into it: nothing is allocated.
+    fn a_frame_takes_no_allocation_once_its_slot_has_room() {
+        let message = Message {
+            client: "192.0.2.1:1234".parse().unwrap(),
+            proto: DnstapProtocol::Udp,
+            received: SystemTime::UNIX_EPOCH,
+            sent: SystemTime::UNIX_EPOCH,
+            response: &[0; 512],
+        };
+        let frame = Frame::new(b"id", b"OnetDNS", &message);
+        let share = Share::new(Arc::new(Budget::new(1 << 20)));
+        let mut frames = Frames::default();
+        assert_eq!(frames.push(&frame, &share), Ok(true));
+        for _ in 0..2 {
+            assert_eq!(frames.push(&frame, &share), Ok(false));
+        }
+        assert_eq!(frames.bytes.capacity(), 4 * frame.len());
+        assert_eq!(share.held(), frames.held);
+        let peak = onetdns_core::test_alloc::peak(|| {
+            frames.push(&Frame::new(b"id", b"OnetDNS", &message), &share)
+        });
+        assert_eq!(peak, 0, "자리가 있는 슬롯에 프레임을 넣으며 할당했습니다");
+        assert_eq!(frames.count, 4);
+    }
+
+    #[test]
+    /// A slot whose queries keep coming keeps the buffer the writer emptied, so neither side
+    /// allocates again; one that stays empty frees both buffers and gives their memory back.
+    fn a_slot_keeps_its_buffers_only_while_queries_come() {
+        let message = Message {
+            client: "192.0.2.1:1234".parse().unwrap(),
+            proto: DnstapProtocol::Udp,
+            received: SystemTime::UNIX_EPOCH,
+            sent: SystemTime::UNIX_EPOCH,
+            response: &[0; 512],
+        };
+        let frame = Frame::new(b"id", b"OnetDNS", &message);
+        let budget = Arc::new(Budget::new(1 << 20));
+        let share = Share::new(budget.clone());
+        let slot = Slot::default();
+        let push = |frames: usize| {
+            for _ in 0..frames {
+                slot.0.lock_recover().push(&frame, &share).unwrap();
+            }
+        };
+        let capacity = |slot: &Slot| {
+            let frames = slot.0.lock_recover();
+            (frames.bytes.capacity(), frames.spare.capacity())
+        };
+        push(1);
+        let (taken, count) = slot.take().unwrap();
+        assert_eq!((taken.len(), count), (frame.len(), 1));
+        push(1);
+        assert_eq!(
+            share.held(),
+            taken.capacity() + capacity(&slot).0,
+            "기록 스레드가 쓰는 버퍼를 몫이 치르지 않습니다"
+        );
+        let held = share.held();
+        slot.give_back(taken, &share);
+        assert_eq!(share.held(), held, "비운 버퍼를 슬롯이 돌려받지 않았습니다");
+        assert_eq!(capacity(&slot).1, frame.len());
+
+        // A burst grows a buffer to four frames; once the queries fill one a cycle, it goes.
+        push(3);
+        let (burst, _) = slot.take().unwrap();
+        assert_eq!(burst.capacity(), 4 * frame.len());
+        push(1);
+        slot.give_back(burst, &share);
+        for _ in 0..2 {
+            let (taken, _) = slot.take().unwrap();
+            push(1);
+            slot.give_back(taken, &share);
+        }
+        let (bytes, spare) = capacity(&slot);
+        assert!(
+            bytes.max(spare) < 4 * frame.len(),
+            "몰릴 때 키운 버퍼를 계속 쥡니다"
+        );
+        assert_eq!(share.held(), bytes + spare);
+
+        let (taken, _) = slot.take().unwrap();
+        slot.give_back(taken, &share);
+        assert_eq!(budget.used(), 0, "쉬는 슬롯이 버퍼를 놓지 않았습니다");
+        assert!(slot.take().is_none());
+    }
+
+    #[test]
+    /// A frame the stream's share cannot pay for is dropped and counted, never waited for.
+    fn a_frame_the_share_cannot_pay_for_is_dropped_and_counted() {
+        let dir = ScratchDir::new();
+        let path = dir.join("dnstap_poor.fstrm");
+        let budget = Arc::new(Budget::new(64));
+        let writer = DnstapWriter::create_with_budget(&path, "a", &budget).unwrap();
+        for _ in 0..3 {
+            writer.log_client_response(
+                "192.0.2.1:1234".parse().unwrap(),
+                DnstapProtocol::Udp,
+                SystemTime::UNIX_EPOCH,
+                &[0; 512],
+            );
+        }
+        assert_eq!((writer.failures(), budget.used()), (3, 0));
+        drop(writer);
+        finished(&path);
+    }
+
+    #[test]
+    /// A frame put into an empty slot wakes the writer, which takes it to the file while the
+    /// stream goes on.
+    fn a_frame_wakes_the_sleeping_writer() {
+        let dir = ScratchDir::new();
+        let path = dir.join("dnstap_wake.fstrm");
+        let writer = DnstapWriter::create(&path, "a").unwrap();
+        let started = std::fs::metadata(&path).unwrap().len();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !writer.stream.queue.idle.load(Ordering::SeqCst) {
+            assert!(Instant::now() < deadline, "기록 스레드가 잠들지 않았습니다");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        writer.log_client_response(
+            "192.0.2.1:1234".parse().unwrap(),
+            DnstapProtocol::Udp,
+            SystemTime::UNIX_EPOCH,
+            b"\x00\x01response",
+        );
+        while std::fs::metadata(&path).unwrap().len() == started {
+            assert!(
+                Instant::now() < deadline,
+                "잠든 기록 스레드가 깨지 않았습니다"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        drop(writer);
+        finished(&path);
     }
 
     #[test]

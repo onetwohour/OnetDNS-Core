@@ -64,7 +64,7 @@ impl<T: ?Sized + std::fmt::Debug> std::fmt::Debug for Snapshot<T> {
 
 /// How many per-thread slots a holder keeps: four per core, so the threads besides the workers
 /// rarely share one.
-pub(crate) fn slot_count() -> usize {
+pub fn slot_count() -> usize {
     let threads = std::thread::available_parallelism().map_or(1, usize::from);
     (threads * 4).next_power_of_two().min(256)
 }

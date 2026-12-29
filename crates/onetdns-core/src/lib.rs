@@ -86,7 +86,7 @@ pub use rng::{
 };
 pub use secret::{split_url_credentials, SecretBytes, SecretString};
 pub use sharded::{Hashed, HashedMap, Sharded};
-pub use snapshot::{thread_slot, Snapshot, SnapshotCell};
+pub use snapshot::{slot_count, thread_slot, Snapshot, SnapshotCell};
 
 use std::collections::HashMap;
 use std::hash::Hash;
