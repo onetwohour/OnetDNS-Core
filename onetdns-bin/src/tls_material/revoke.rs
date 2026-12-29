@@ -130,11 +130,9 @@ impl RevocationChecker {
         leaf: &X509,
         issuer: &X509,
     ) -> Option<RevocationStatus> {
-        let mut request = onetdns_http::post(url)
+        let mut request = onetdns_http::post(url, Some(timeout), MAX_OCSP_RESPONSE)
             .header("Content-Type", "application/ocsp-request")
             .header("Accept", "application/ocsp-response")
-            .timeout(timeout)
-            .max_body(MAX_OCSP_RESPONSE)
             .deny_private_targets()
             .body_bytes(build_ocsp_request(leaf, issuer));
         if let Some(resolver) = &self.resolver {
@@ -174,10 +172,8 @@ impl RevocationChecker {
         leaf: &X509,
         issuer: &X509,
     ) -> Option<RevocationStatus> {
-        let mut request = onetdns_http::get(url)
-            .timeout(timeout)
-            .max_body(MAX_CRL_RESPONSE)
-            .deny_private_targets();
+        let mut request =
+            onetdns_http::get(url, Some(timeout), MAX_CRL_RESPONSE).deny_private_targets();
         if let Some(resolver) = &self.resolver {
             request = request.resolver(resolver.clone());
         }

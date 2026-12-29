@@ -1,4 +1,5 @@
-//! The ctl command, which calls a running server's management API.
+//! The ctl command, which calls a running server's management API. It waits as long as the server
+//! takes and reads all it sends: a reload answers once the lists are rebuilt.
 
 use std::net::{IpAddr, SocketAddr};
 
@@ -72,7 +73,7 @@ fn bearer(token: &str) -> String {
 pub(crate) fn ctl_stats(ctl: &CtlArgs) -> BoxResult<()> {
     let (base, token) = resolve_ctl(ctl)?;
     let resolver = blocklist_host_resolver(&Config::default());
-    let resp = onetdns_http::get(&format!("{base}/v1/stats"))
+    let resp = onetdns_http::get(&format!("{base}/v1/stats"), None, u64::MAX)
         .header("Authorization", &bearer(&token))
         .resolver(resolver)
         .call()
@@ -86,7 +87,7 @@ pub(crate) fn ctl_stats(ctl: &CtlArgs) -> BoxResult<()> {
 pub(crate) fn ctl_top(ctl: &CtlArgs) -> BoxResult<()> {
     let (base, token) = resolve_ctl(ctl)?;
     let resolver = blocklist_host_resolver(&Config::default());
-    let resp = onetdns_http::get(&format!("{base}/v1/top"))
+    let resp = onetdns_http::get(&format!("{base}/v1/top"), None, u64::MAX)
         .header("Authorization", &bearer(&token))
         .resolver(resolver)
         .call()
@@ -115,7 +116,7 @@ pub(crate) fn ctl_top(ctl: &CtlArgs) -> BoxResult<()> {
 pub(crate) fn ctl_reload(ctl: &CtlArgs) -> BoxResult<()> {
     let (base, token) = resolve_ctl(ctl)?;
     let resolver = blocklist_host_resolver(&Config::default());
-    let resp = onetdns_http::post(&format!("{base}/v1/reload"))
+    let resp = onetdns_http::post(&format!("{base}/v1/reload"), None, u64::MAX)
         .header("Authorization", &bearer(&token))
         .resolver(resolver)
         .call()
@@ -129,7 +130,7 @@ pub(crate) fn ctl_add(kind: &str, domain: &str, ctl: &CtlArgs) -> BoxResult<()> 
     let (base, token) = resolve_ctl(ctl)?;
     let resolver = blocklist_host_resolver(&Config::default());
     let json = format!("{{\"domain\":{}}}", onetdns_core::json::escape(domain));
-    let resp = onetdns_http::post(&format!("{base}/v1/{kind}"))
+    let resp = onetdns_http::post(&format!("{base}/v1/{kind}"), None, u64::MAX)
         .header("Authorization", &bearer(&token))
         .header("Content-Type", "application/json")
         .resolver(resolver)

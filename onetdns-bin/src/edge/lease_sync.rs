@@ -43,17 +43,7 @@ fn spawn_lease_sync(
             }
             for peer in &peers {
                 let url = format!("{}/v1/dhcp/leases", peer.trim_end_matches('/'));
-                let mut post = |body: &str| {
-                    let response = onetdns_http::post(&url)
-                        .header("Authorization", &format!("Bearer {}", token.as_str()))
-                        .header("Content-Type", "application/json")
-                        .timeout(Duration::from_secs(3))
-                        .resolver(resolver.clone())
-                        .body_string(body)
-                        .call()
-                        .map_err(|error| error.to_string())?;
-                    answer(response.status, &response.body)
-                };
+                let mut post = |body: &str| send(&url, token.as_str(), &resolver, body);
                 match deliver(&items, &mut post) {
                     Ok(requests) => onetdns_core::debug!(
                         event = "dhcp.lease_sync_sent",
@@ -73,6 +63,25 @@ fn spawn_lease_sync(
             }
         })
         .map(Some)
+}
+
+/// Posts one request of bindings to a peer.
+fn send(
+    url: &str,
+    token: &str,
+    resolver: &onetdns_http::HostResolver,
+    body: &str,
+) -> Result<Answer, String> {
+    // The answer is a count or the reason the peer refused this request; a reason longer than the
+    // request is cut.
+    let response = onetdns_http::post(url, Some(Duration::from_secs(3)), body.len() as u64)
+        .header("Authorization", &format!("Bearer {token}"))
+        .header("Content-Type", "application/json")
+        .resolver(resolver.clone())
+        .body_string(body)
+        .call()
+        .map_err(|error| error.to_string())?;
+    answer(response.status, &response.body)
 }
 
 /// How a peer answered one request.

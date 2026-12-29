@@ -19,7 +19,7 @@ const COOKIE_VERSION: u8 = 1;
 /// RFC 9018 recommends one hour.
 const ACCEPT_PAST_SECS: i64 = 3600;
 
-/// Slack for peers whose clock runs slightly ahead.
+/// RFC 9018 recommends five minutes, for servers of one anycast set whose clocks differ.
 const ACCEPT_FUTURE_SECS: i64 = 300;
 
 /// RFC 9018 recommends rotating the server secret monthly.

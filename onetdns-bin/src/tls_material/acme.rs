@@ -390,9 +390,7 @@ impl AcmeClient {
         resolver: onetdns_http::HostResolver,
         stop: Arc<AtomicBool>,
     ) -> Result<Self, String> {
-        let resp = onetdns_http::get(directory_url)
-            .timeout(timeout)
-            .max_body(MAX_RESPONSE)
+        let resp = onetdns_http::get(directory_url, Some(timeout), MAX_RESPONSE)
             .resolver(resolver.clone())
             .stop_on(stop.clone())
             .call()
@@ -422,9 +420,7 @@ impl AcmeClient {
         if let Some(n) = self.nonce.take() {
             return Ok(n);
         }
-        let resp = onetdns_http::get(&self.dir.new_nonce)
-            .timeout(self.timeout)
-            .max_body(MAX_RESPONSE)
+        let resp = onetdns_http::get(&self.dir.new_nonce, Some(self.timeout), MAX_RESPONSE)
             .resolver(self.resolver.clone())
             .stop_on(self.stop.clone())
             .call()
@@ -442,10 +438,8 @@ impl AcmeClient {
             self.account_url.as_deref()
         };
         let body = self.key.jws(url, payload, &nonce, kid);
-        let resp = onetdns_http::post(url)
+        let resp = onetdns_http::post(url, Some(self.timeout), MAX_RESPONSE)
             .header("Content-Type", "application/jose+json")
-            .timeout(self.timeout)
-            .max_body(MAX_RESPONSE)
             .resolver(self.resolver.clone())
             .stop_on(self.stop.clone())
             .body_bytes(body.into_bytes())

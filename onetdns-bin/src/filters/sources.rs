@@ -416,9 +416,11 @@ impl Claim {
     fn fetch(&self, stop: &Arc<AtomicBool>) -> Result<Download, String> {
         let sent = self.validators();
         let response = sent
-            .apply(onetdns_http::get(&self.source.url))
-            .timeout(DOWNLOAD_TIMEOUT)
-            .max_body(onetdns_filter::MAX_LIST_BYTES)
+            .apply(onetdns_http::get(
+                &self.source.url,
+                Some(DOWNLOAD_TIMEOUT),
+                onetdns_filter::MAX_LIST_BYTES,
+            ))
             .resolver(self.store.resolver.clone())
             .deny_private_targets()
             .stop_on(stop.clone())

@@ -1096,6 +1096,18 @@ fn applying_to_file(dir: &std::path::Path, text: &str) -> (PathBuf, Arc<RaftAppl
     (file_path, context)
 }
 
+#[test]
+fn a_peer_answering_ok_is_healthy() {
+    let peer =
+        onetdns_core::test_sockets::answer_once(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+    let resolver: onetdns_http::HostResolver = Arc::new(|_, _| Ok(Vec::new()));
+    let status = peer_cluster_status_json(&[format!("http://{peer}")], "forward", 1, &resolver);
+    assert!(
+        status.contains(&format!("\"url\":\"http://{peer}\",\"healthy\":true")),
+        "ok 로 답한 상대를 건강하지 않다고 봤습니다: {status}"
+    );
+}
+
 /// Whether `done` comes true within ten seconds, far longer than any of these waits takes.
 fn within(done: impl Fn() -> bool) -> bool {
     let deadline = std::time::Instant::now() + Duration::from_secs(10);

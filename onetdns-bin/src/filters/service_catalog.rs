@@ -104,9 +104,7 @@ fn fetch(
     cache_dir: Option<&Path>,
     stop: &Arc<AtomicBool>,
 ) -> Result<bool, String> {
-    let response = onetdns_http::get(CATALOG_URL)
-        .timeout(FETCH_TIMEOUT)
-        .max_body(MAX_CATALOG_BYTES as u64)
+    let response = onetdns_http::get(CATALOG_URL, Some(FETCH_TIMEOUT), MAX_CATALOG_BYTES as u64)
         .resolver(resolver.clone())
         .deny_private_targets()
         .stop_on(stop.clone())

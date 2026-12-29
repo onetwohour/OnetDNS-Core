@@ -13,13 +13,15 @@ use std::sync::Arc;
 use crate::wire::{Reader, Writer};
 use crate::ProtoError;
 
-/// Compression pointers one name may follow. Without a cap, pointers aiming at each other loop
-/// forever; even with backward-only pointers, the chain length must be bounded to bound expansion
-/// cost.
-const MAX_JUMPS: usize = 20;
-
 /// Including length octets and the root label (RFC 1035).
 pub const MAX_NAME_LEN: usize = 255;
+
+/// Each label below the root takes at least two octets.
+const MAX_LABELS: usize = (MAX_NAME_LEN - 1) / 2;
+
+/// Compression pointers one name may follow. A compressor points where a name it wrote starts, so
+/// each pointer leads to a label or to the root: one per label a name holds, and one more.
+const MAX_JUMPS: usize = MAX_LABELS + 1;
 
 /// Entries NameMap::clear keeps for reuse. Compression state is discarded per message; keeping the
 /// capacity left by one pathological message would tie up that memory for the worker's lifetime, so
@@ -446,10 +448,8 @@ impl Name {
     /// RFC 4034 canonical order: labels compared from the TLD end, by octet with case folded, so
     /// siblings sit next to each other and an NSEC interval holds. A shorter name sorts first.
     pub fn canonical_cmp(&self, other: &Name) -> Ordering {
-        // Each label below the root takes at least two octets. The labels are collected once and
-        // read backwards: reversing the label iterator rescans the name per step, and a sort
-        // comparator would turn quadratic.
-        const MAX_LABELS: usize = (MAX_NAME_LEN - 1) / 2;
+        // The labels are collected once and read backwards: reversing the label iterator rescans
+        // the name per step, and a sort comparator would turn quadratic.
         fn collect<'a>(name: &'a Name, out: &mut [&'a [u8]; MAX_LABELS]) -> usize {
             let mut count = 0;
             for (slot, label) in out.iter_mut().zip(name.labels()) {
@@ -1141,22 +1141,33 @@ mod tests {
         (wire, last)
     }
 
+    /// The longest name, with the root and every label behind its own pointer.
+    fn pointer_per_label() -> (Vec<u8>, usize) {
+        let mut wire = vec![0u8];
+        let mut target = 0usize;
+        for _ in 0..MAX_LABELS {
+            let start = wire.len();
+            wire.extend([1, b'a', 0xC0 | (target >> 8) as u8, target as u8]);
+            target = start;
+        }
+        let start = wire.len();
+        wire.extend([0xC0 | (target >> 8) as u8, target as u8]);
+        (wire, start)
+    }
+
     #[test]
     /// Without a cap, a short packet keeps the parser busy.
     fn wire_parse_bounds_pointer_jumps() {
-        for count in [1usize, 20] {
-            let (wire, last) = backward_pointer_chain(count);
-            let mut reader = Reader::new(&wire);
-            reader.pos = last;
-            assert!(
-                Name::parse(&mut reader).is_ok(),
-                "점프 {count}회는 예산 안이다"
-            );
-        }
-        let (wire, last) = backward_pointer_chain(21);
+        let (wire, start) = pointer_per_label();
+        let mut reader = Reader::new(&wire);
+        reader.pos = start;
+        let name = Name::parse(&mut reader).expect("라벨마다 포인터를 둔 가장 긴 이름을 거절했다");
+        assert_eq!(name.num_labels(), MAX_LABELS);
+        let (wire, last) = backward_pointer_chain(MAX_LABELS + 2);
         let mut reader = Reader::new(&wire);
         reader.pos = last;
-        let error = Name::parse(&mut reader).expect_err("점프 21회는 예산을 넘는다");
+        let error =
+            Name::parse(&mut reader).expect_err("이름 하나가 따를 수 없는 사슬을 받아들였다");
         assert!(
             error.to_string().contains("Compression pointer loop"),
             "{error}"

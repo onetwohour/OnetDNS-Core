@@ -7,7 +7,7 @@ mod response;
 mod url;
 
 use std::io::{Read, Write};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -19,10 +19,9 @@ use response::ResponseParser;
 pub use response::MAX_HEADER_BYTES;
 use url::{host_header, parse_url, resolve_redirect, same_origin, Scheme, Url};
 
-const MAX_BODY: u64 = 64 * 1024 * 1024;
-
-const MAX_REDIRECTS: usize = 6;
-/// Resolves host names; the operating system resolver may be this server itself.
+/// Resolves host names; the operating system resolver may be this server itself. Gets the time the
+/// request has left, or `Duration::MAX` for a request with no deadline, which only a resolver that
+/// ends its own lookups can serve.
 pub type HostResolver =
     Arc<dyn Fn(&str, Duration) -> Result<Vec<IpAddr>, String> + Send + Sync + 'static>;
 
@@ -35,7 +34,6 @@ pub enum HttpError {
     Tls(String),
     Io(String),
     Protocol(String),
-    TooManyRedirects,
     /// The stop flag passed to `Req::stop_on` was set.
     Stopped,
 }
@@ -48,7 +46,6 @@ impl std::fmt::Display for HttpError {
             HttpError::Tls(s) => write!(f, "TLS error: {s}"),
             HttpError::Io(s) => write!(f, "I/O error: {s}"),
             HttpError::Protocol(s) => write!(f, "HTTP protocol error: {s}"),
-            HttpError::TooManyRedirects => write!(f, "Followed too many HTTP redirects"),
             HttpError::Stopped => f.write_str(STOPPED),
         }
     }
@@ -56,12 +53,16 @@ impl std::fmt::Display for HttpError {
 
 impl std::error::Error for HttpError {}
 
-pub fn get(url: &str) -> Req {
-    Req::new("GET", url)
+/// `timeout` bounds the whole call, redirects included; `None` waits as long as the server takes.
+/// A success body past `max_body` fails the call. The body of any other status only explains the
+/// status, so it is cut there instead.
+pub fn get(url: &str, timeout: Option<Duration>, max_body: u64) -> Req {
+    Req::new("GET", url, timeout, max_body)
 }
 
-pub fn post(url: &str) -> Req {
-    Req::new("POST", url)
+/// Takes `timeout` and `max_body` as [`get`] does.
+pub fn post(url: &str, timeout: Option<Duration>, max_body: u64) -> Req {
+    Req::new("POST", url, timeout, max_body)
 }
 
 pub struct Req {
@@ -69,8 +70,7 @@ pub struct Req {
     url: String,
     headers: Vec<(String, String)>,
     body: Vec<u8>,
-    /// Deadline for the whole call, redirects included.
-    timeout: Duration,
+    timeout: Option<Duration>,
     max_body: u64,
     deny_private_targets: bool,
     /// Without one, only IP-literal and localhost URLs work.
@@ -82,14 +82,14 @@ pub struct Req {
 }
 
 impl Req {
-    fn new(method: &'static str, url: &str) -> Self {
+    fn new(method: &'static str, url: &str, timeout: Option<Duration>, max_body: u64) -> Self {
         Req {
             method,
             url: url.to_string(),
             headers: Vec::new(),
             body: Vec::new(),
-            timeout: Duration::from_secs(30),
-            max_body: MAX_BODY,
+            timeout,
+            max_body,
             deny_private_targets: false,
             resolver: None,
             stop: None,
@@ -100,19 +100,6 @@ impl Req {
 
     pub fn header(mut self, k: &str, v: &str) -> Self {
         self.headers.push((k.to_string(), v.to_string()));
-        self
-    }
-
-    /// Deadline for the whole call, redirects included.
-    pub fn timeout(mut self, d: Duration) -> Self {
-        self.timeout = d;
-        self
-    }
-
-    /// A success body past this fails the call. The body of any other status only explains the
-    /// status, so it is cut here instead.
-    pub fn max_body(mut self, bytes: u64) -> Self {
-        self.max_body = bytes;
         self
     }
 
@@ -127,7 +114,7 @@ impl Req {
         self
     }
 
-    /// Ends the call with `HttpError::Stopped` soon after `flag` is set, instead of at the deadline.
+    /// With a timeout, ends the call with `HttpError::Stopped` soon after `flag` is set.
     pub fn stop_on(mut self, flag: Arc<AtomicBool>) -> Self {
         self.stop = Some(flag);
         self
@@ -161,10 +148,11 @@ impl Req {
         self
     }
 
-    /// Follows redirects up to a limit, dropping credentials when one leaves the origin.
+    /// Follows redirects, dropping credentials when one leaves the origin. Each one drops the
+    /// response before it, and the deadline ends a loop.
     pub fn call(mut self) -> Result<Resp, HttpError> {
-        let deadline = Instant::now() + self.timeout;
-        for _ in 0..MAX_REDIRECTS {
+        let deadline = self.timeout.map(|timeout| Instant::now() + timeout);
+        loop {
             if self.stopped() {
                 return Err(HttpError::Stopped);
             }
@@ -207,7 +195,6 @@ impl Req {
             }
             return Ok(resp);
         }
-        Err(HttpError::TooManyRedirects)
     }
 }
 
@@ -238,27 +225,40 @@ impl Resp {
     }
 }
 
-fn send_one(req: &Req, deadline: Instant) -> Result<Resp, HttpError> {
+fn send_one(req: &Req, deadline: Option<Instant>) -> Result<Resp, HttpError> {
     let url = parse_url(&req.url)?;
-    let mut tcp = connect(
+    let stream = connect(
         &url.host,
         url.port,
         deadline,
         req.deny_private_targets,
         req.resolver.as_ref(),
     )?;
+    let request = build_request(req, &url)?;
+    let Some(deadline) = deadline else {
+        return exchange(req, &url, stream, &request);
+    };
+    let mut tcp = DeadlineTcp::new(stream, deadline);
     if let Some(flag) = &req.stop {
         tcp = tcp.stop_on(flag.clone());
     }
-    let request = build_request(req, &url)?;
+    exchange(req, &url, tcp, &request)
+}
+
+fn exchange<S: Read + Write>(
+    req: &Req,
+    url: &Url,
+    stream: S,
+    request: &[u8],
+) -> Result<Resp, HttpError> {
     match url.scheme {
-        Scheme::Http => send_plain(tcp, &request, req.max_body),
+        Scheme::Http => send_plain(stream, request, req.max_body),
         Scheme::Https => {
             let roots = match &req.roots {
                 Some(roots) => roots,
                 None => system_roots(),
             };
-            send_tls(&url.host, roots, tcp, &request, req.max_body)
+            send_tls(&url.host, roots, stream, request, req.max_body)
         }
     }
 }
@@ -266,23 +266,23 @@ fn send_one(req: &Req, deadline: Instant) -> Result<Resp, HttpError> {
 fn connect(
     host: &str,
     port: u16,
-    deadline: Instant,
+    deadline: Option<Instant>,
     deny_private_targets: bool,
     resolver: Option<&HostResolver>,
-) -> Result<DeadlineTcp, HttpError> {
-    let remaining = deadline
-        .checked_duration_since(Instant::now())
-        .filter(|duration| !duration.is_zero())
-        .ok_or_else(|| {
+) -> Result<TcpStream, HttpError> {
+    let remaining = match deadline {
+        Some(deadline) => onetdns_core::tcp::time_left(deadline).map_err(|_| {
             HttpError::Connect(format!("{host}: the request took longer than allowed"))
-        })?;
+        })?,
+        None => Duration::MAX,
+    };
     let lookup_host = host.trim_start_matches('[').trim_end_matches(']');
     let addrs: Vec<SocketAddr> = if let Ok(ip) = lookup_host.parse::<IpAddr>() {
         vec![SocketAddr::new(ip, port)]
     } else if lookup_host.eq_ignore_ascii_case("localhost") {
         vec![SocketAddr::new(Ipv4Addr::LOCALHOST.into(), port)]
     } else if let Some(resolve) = resolver {
-        resolve(lookup_host, remaining.min(Duration::from_secs(8)))
+        resolve(lookup_host, remaining)
             .map_err(|error| HttpError::Connect(format!("{host}: {error}")))?
             .into_iter()
             .map(|ip| SocketAddr::new(ip, port))
@@ -300,7 +300,7 @@ fn connect(
             "Refusing a private, loopback, or special-purpose address: {host}"
         )));
     }
-    connect_first(&addrs, deadline, ADDRESS_CONNECT_TIMEOUT).map_err(|last| {
+    connect_first(&addrs, deadline).map_err(|last| {
         HttpError::Connect(
             last.map(|e| e.to_string())
                 .unwrap_or_else(|| format!("Could not connect to {host}")),
@@ -308,28 +308,27 @@ fn connect(
     })
 }
 
-/// Caps each connect attempt but the last, so an unreachable address leaves time for the rest.
-const ADDRESS_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// Connects to the first address that answers. The error is the last attempt's, or `None` when
-/// the deadline passed before any attempt.
+/// Connects to the first address that answers. Each attempt gets an even share of the time left,
+/// so an unreachable address leaves the others their turn. The error is the last attempt's, or
+/// `None` when the deadline passed before any attempt.
 fn connect_first(
     addrs: &[SocketAddr],
-    deadline: Instant,
-    per_address: Duration,
-) -> Result<DeadlineTcp, Option<std::io::Error>> {
+    deadline: Option<Instant>,
+) -> Result<TcpStream, Option<std::io::Error>> {
     let mut last = None;
     for (index, addr) in addrs.iter().enumerate() {
-        let Ok(left) = onetdns_core::tcp::time_left(deadline) else {
-            break;
+        let attempt = match deadline {
+            Some(deadline) => {
+                let Ok(left) = onetdns_core::tcp::time_left(deadline) else {
+                    break;
+                };
+                let tries_left = u32::try_from(addrs.len() - index).unwrap_or(u32::MAX);
+                TcpStream::connect_timeout(addr, left / tries_left)
+            }
+            None => TcpStream::connect(addr),
         };
-        let attempt = if index + 1 < addrs.len() {
-            left.min(per_address)
-        } else {
-            left
-        };
-        match std::net::TcpStream::connect_timeout(addr, attempt) {
-            Ok(stream) => return Ok(DeadlineTcp::new(stream, deadline)),
+        match attempt {
+            Ok(stream) => return Ok(stream),
             Err(e) => last = Some(e),
         }
     }
@@ -424,7 +423,11 @@ fn build_request(req: &Req, url: &Url) -> Result<Vec<u8>, HttpError> {
     Ok(bytes)
 }
 
-fn send_plain(mut tcp: DeadlineTcp, request: &[u8], max_body: u64) -> Result<Resp, HttpError> {
+fn send_plain<S: Read + Write>(
+    mut tcp: S,
+    request: &[u8],
+    max_body: u64,
+) -> Result<Resp, HttpError> {
     tcp.write_all(request)
         .map_err(|e| HttpError::Io(e.to_string()))?;
     let mut response = ResponseParser::new(max_body);
@@ -444,10 +447,10 @@ fn system_roots() -> &'static TrustStore {
     ROOTS.get_or_init(TrustStore::system)
 }
 
-fn send_tls(
+fn send_tls<S: Read + Write>(
     host: &str,
     roots: &TrustStore,
-    mut tcp: DeadlineTcp,
+    mut tcp: S,
     request: &[u8],
     max_body: u64,
 ) -> Result<Resp, HttpError> {
@@ -508,7 +511,7 @@ mod tests {
     fn get_plain_content_length() {
         let url =
             mock_server(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello");
-        let resp = get(&url).call().unwrap();
+        let resp = get(&url, None, 5).call().unwrap();
         assert_eq!(resp.status, 200);
         assert_eq!(resp.into_string().unwrap(), "hello");
     }
@@ -519,9 +522,56 @@ mod tests {
         // TEST-NET-1 is never routed, so a connect there hangs or fails at once.
         let unreachable = SocketAddr::from(([192, 0, 2, 1], listener.local_addr().unwrap().port()));
         let addrs = [unreachable, listener.local_addr().unwrap()];
-        let deadline = Instant::now() + Duration::from_secs(3);
-        assert!(connect_first(&addrs, deadline, Duration::from_millis(300)).is_ok());
+        let deadline = Instant::now() + Duration::from_secs(1);
+        assert!(connect_first(&addrs, Some(deadline)).is_ok());
         deadline_accept(&listener);
+    }
+
+    fn redirect_chain(hops: usize) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        thread::spawn(move || {
+            for hop in 0..=hops {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let mut request = [0u8; 1024];
+                let _ = stream.read(&mut request);
+                let response = if hop < hops {
+                    format!(
+                        "HTTP/1.1 302 Found\r\nLocation: /{}\r\nContent-Length: 0\r\n\r\n",
+                        hop + 1
+                    )
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_string()
+                };
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        format!("http://{addr}/0")
+    }
+
+    #[test]
+    fn redirects_are_followed_until_the_deadline() {
+        let resp = get(&redirect_chain(16), Some(Duration::from_secs(5)), 2)
+            .call()
+            .expect("리다이렉트 16번을 따라가지 못했습니다");
+        assert_eq!(resp.body, b"ok");
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let url = redirect_chain(usize::MAX);
+            let _ = sender.send(
+                get(&url, Some(Duration::from_millis(200)), 2)
+                    .call()
+                    .is_err(),
+            );
+        });
+        assert_eq!(
+            receiver.recv_timeout(Duration::from_secs(2)),
+            Ok(true),
+            "끝없는 리다이렉트가 기한에 끝나지 않았습니다"
+        );
     }
 
     #[test]
@@ -541,9 +591,12 @@ mod tests {
         });
 
         let started = Instant::now();
-        let result = get(&format!("http://{addr}/slow"))
-            .timeout(Duration::from_millis(120))
-            .call();
+        let result = get(
+            &format!("http://{addr}/slow"),
+            Some(Duration::from_millis(120)),
+            u64::MAX,
+        )
+        .call();
         assert!(
             matches!(result, Err(HttpError::Io(_))),
             "응답을 읽다가 기한에 끝나지 않았습니다: {:?}",
@@ -580,10 +633,13 @@ h",
         };
 
         let started = Instant::now();
-        let result = get(&format!("http://{addr}/stalled"))
-            .timeout(Duration::from_secs(60))
-            .stop_on(stop)
-            .call();
+        let result = get(
+            &format!("http://{addr}/stalled"),
+            Some(Duration::from_secs(60)),
+            u64::MAX,
+        )
+        .stop_on(stop)
+        .call();
         match result {
             Err(HttpError::Stopped) => {}
             Err(error) => panic!("중단 대신 다른 오류로 끝났습니다: {error}"),
@@ -619,16 +675,22 @@ h",
             Ok(vec!["127.0.0.1".parse().unwrap()])
         });
         let url = format!("http://updates.test:{}/list.txt", addr.port());
-        let response = get(&url).resolver(resolver).call().unwrap();
+        let response = get(&url, Some(Duration::from_secs(5)), 2)
+            .resolver(resolver)
+            .call()
+            .unwrap();
         assert_eq!(response.into_string().unwrap(), "ok");
         assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1);
     }
 
     #[test]
     fn hostname_never_falls_back_to_system_dns() {
-        let error = match get("http://unconfigured.invalid/")
-            .timeout(Duration::from_millis(50))
-            .call()
+        let error = match get(
+            "http://unconfigured.invalid/",
+            Some(Duration::from_millis(50)),
+            0,
+        )
+        .call()
         {
             Err(error) => error.to_string(),
             Ok(_) => panic!("resolver 없는 hostname 요청은 실패해야 함"),
@@ -657,9 +719,8 @@ h",
 
     #[test]
     fn private_target_filter_rejects_localhost_before_connecting() {
-        let result = get("http://localhost/")
+        let result = get("http://localhost/", Some(Duration::from_millis(50)), 0)
             .deny_private_targets()
-            .timeout(Duration::from_millis(50))
             .call();
         let error = match result {
             Err(error) => error.to_string(),
@@ -673,7 +734,7 @@ h",
         let url = mock_server(
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n4\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\n",
         );
-        let resp = get(&url).call().unwrap();
+        let resp = get(&url, Some(Duration::from_secs(5)), 9).call().unwrap();
         assert_eq!(resp.into_string().unwrap(), "Wikipedia");
     }
 
@@ -681,7 +742,7 @@ h",
     fn post_with_body_and_header() {
         let url =
             mock_server(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
-        let resp = post(&url)
+        let resp = post(&url, Some(Duration::from_secs(5)), 2)
             .header("Content-Type", "application/json")
             .body_string("{\"domain\":\"x.test\"}")
             .call()
@@ -707,9 +768,7 @@ h",
                 stream.write_all(response).unwrap();
                 let _ = done_rx.recv();
             });
-            let result = get(&format!("http://{addr}/"))
-                .timeout(Duration::from_secs(5))
-                .call();
+            let result = get(&format!("http://{addr}/"), Some(Duration::from_secs(5)), 2).call();
             let _ = done_tx.send(());
             server.join().unwrap();
             let body = result
@@ -724,9 +783,8 @@ h",
         let url = mock_server(
             b"HTTP/1.1 307 Temporary Redirect\r\nLocation: http://192.0.2.1/\r\nContent-Length: 0\r\n\r\n",
         );
-        let resp = post(&url)
+        let resp = post(&url, Some(Duration::from_secs(2)), 0)
             .no_redirects()
-            .timeout(Duration::from_secs(2))
             .call()
             .expect("리디렉트를 따라갔습니다");
         assert_eq!(resp.status, 307);
@@ -745,10 +803,14 @@ h",
                 .map(|(ip, _ttl)| vec![ip])
                 .ok_or_else(|| format!("bootstrap 해석 실패: {host}"))
         });
-        let resp = get("https://example.com/")
-            .resolver(resolver)
-            .call()
-            .expect("HTTPS 요청");
+        let resp = get(
+            "https://example.com/",
+            Some(Duration::from_secs(10)),
+            u64::MAX,
+        )
+        .resolver(resolver)
+        .call()
+        .expect("HTTPS 요청");
         assert_eq!(resp.status, 200);
         let body = resp.into_string().unwrap();
         assert!(
@@ -762,9 +824,9 @@ h",
     fn rejects_request_header_injection_and_bad_ports() {
         assert!(parse_url("http://example.com:0/").is_err());
         let url = parse_url("https://example.com/").unwrap();
-        let req = get("https://example.com/").header("X-Test", "ok\r\nInjected: yes");
+        let req = get("https://example.com/", None, 0).header("X-Test", "ok\r\nInjected: yes");
         assert!(build_request(&req, &url).is_err());
-        let req = get("https://example.com/").header("Content-Length", "3");
+        let req = get("https://example.com/", None, 0).header("Content-Length", "3");
         assert!(build_request(&req, &url).is_err());
     }
 }

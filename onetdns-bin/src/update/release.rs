@@ -109,9 +109,7 @@ fn fetch(
     timeout: Duration,
     resolver: &HostResolver,
 ) -> Result<Option<Vec<u8>>, String> {
-    let response = onetdns_http::get(url)
-        .timeout(timeout)
-        .max_body(limit)
+    let response = onetdns_http::get(url, Some(timeout), limit)
         .resolver(resolver.clone())
         .deny_private_targets()
         .call()

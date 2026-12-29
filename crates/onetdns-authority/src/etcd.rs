@@ -176,11 +176,9 @@ impl EtcdZoneSource {
     /// not worth the state. A redirect is an error: `check` judged the endpoint, not where a
     /// redirect would lead.
     fn post(&self, url: &str, body: &str, token: Option<&str>) -> Result<String, HttpError> {
-        let mut req = onetdns_http::post(url)
+        let mut req = onetdns_http::post(url, Some(HTTP_TIMEOUT), SOURCE_BYTES as u64)
             .header("Content-Type", "application/json")
             .body_string(body)
-            .timeout(HTTP_TIMEOUT)
-            .max_body(SOURCE_BYTES as u64)
             .no_redirects();
         if let Some(token) = token {
             req = req.header("Authorization", token);

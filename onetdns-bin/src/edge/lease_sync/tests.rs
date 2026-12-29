@@ -289,3 +289,22 @@ fn only_a_2xx_answer_counts_as_taken() {
     );
     assert_eq!(answer(500, b"not json"), Err("HTTP 500".into()));
 }
+
+#[test]
+fn the_count_a_peer_answers_fits_the_smallest_request() {
+    let peer = onetdns_core::test_sockets::answer_once(
+        b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\n\r\n{\"synced\":1}",
+    );
+    let resolver: onetdns_http::HostResolver = Arc::new(|_, _| Ok(Vec::new()));
+    let body = "[{\"identity\":\"id:01\",\"mac\":\"aa:bb:cc:dd:ee:01\",\"ip\":\"192.0.2.1\",\"expiry\":\"0\"}]";
+    assert_eq!(
+        send(
+            &format!("http://{peer}/v1/dhcp/leases"),
+            "token",
+            &resolver,
+            body
+        ),
+        Ok(Answer::Took),
+        "상대가 받은 바인딩 수를 끝까지 읽지 못했습니다"
+    );
+}

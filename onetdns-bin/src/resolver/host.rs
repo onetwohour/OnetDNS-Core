@@ -140,7 +140,8 @@ fn resolve_host_addresses(
 ) -> Result<(Vec<IpAddr>, u32), String> {
     let name = onetdns_proto::Name::from_str(host)
         .map_err(|_| format!("Invalid host name in the URL: {host}"))?;
-    let deadline = std::time::Instant::now() + timeout;
+    // `Duration::MAX` overflows to no deadline: the backend's own timeout ends each lookup.
+    let mut wait_until = std::time::Instant::now().checked_add(timeout);
     let qtypes = [
         onetdns_proto::RecordType::A,
         onetdns_proto::RecordType::AAAA,
@@ -161,14 +162,17 @@ fn resolve_host_addresses(
     let mut addresses = Vec::new();
     let mut ttl: Option<u32> = None;
     let mut timed_out = false;
-    let mut wait_until = deadline;
     for _ in qtypes {
         if !addresses.is_empty() {
-            wait_until = wait_until.min(std::time::Instant::now() + RESOLUTION_DELAY);
+            let delay = std::time::Instant::now() + RESOLUTION_DELAY;
+            wait_until = Some(wait_until.map_or(delay, |until| until.min(delay)));
         }
-        let response = onetdns_core::tcp::time_left(wait_until)
-            .ok()
-            .and_then(|left| responses.recv_timeout(left).ok());
+        let response = match wait_until {
+            Some(until) => onetdns_core::tcp::time_left(until)
+                .ok()
+                .and_then(|left| responses.recv_timeout(left).ok()),
+            None => responses.recv().ok(),
+        };
         let Some(response) = response else {
             timed_out = true;
             break;
