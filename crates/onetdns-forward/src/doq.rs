@@ -45,10 +45,8 @@ impl Drop for DoqConn {
 
 thread_local! {
     static POOL: RefCell<crate::connect::SourcedPool<(SocketAddr, String, TlsCacheScope), DoqConn>> =
-        RefCell::new(crate::connect::SourcedPool::new(MAX_POOLED_CONNECTIONS));
+        RefCell::new(crate::connect::SourcedPool::default());
 }
-
-const MAX_POOLED_CONNECTIONS: usize = 256;
 
 /// A failed connection leaves the pool. The query is asked once more on a new one if the failed
 /// one was kept from before, as [`Lost::asks_again`] has it; DoQ has no GOAWAY to leave a query
@@ -73,7 +71,7 @@ pub(crate) fn exchange(
             let reused = { pool.borrow().contains_key(&key) };
             if !reused {
                 let c = connect(addr, server_name, deadline, trust, scope)?;
-                pool.borrow_mut().put(key.clone(), c);
+                pool.borrow_mut().insert(key.clone(), c);
             }
             let res = {
                 let mut p = pool.borrow_mut();
@@ -88,7 +86,7 @@ pub(crate) fn exchange(
                 Ok(resp) => return Ok(resp),
                 Err(error) => error,
             };
-            pool.borrow_mut().pop(&key);
+            pool.borrow_mut().remove(&key);
             if !reused {
                 return Err(error);
             }

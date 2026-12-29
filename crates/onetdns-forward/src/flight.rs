@@ -36,15 +36,14 @@ impl AuthorityQueryKey {
             .or_else(|| Self::from_request(server, transport, request, normalize_question_case))
     }
 
-    /// `normalize_question_case` folds case for 0x20 encoding. None when the key material exceeds
-    /// the limit; that query is not grouped.
+    /// `normalize_question_case` folds case for 0x20 encoding.
     fn from_wire(
         server: SocketAddr,
         transport: AuthorityTransport,
         wire: &[u8],
         normalize_question_case: bool,
     ) -> Option<Self> {
-        if wire.len() < 12 || wire.len() > MAX_AUTHORITY_FLIGHT_KEY_BYTES {
+        if wire.len() < 12 {
             return None;
         }
         if wire[4] != 0 || wire[5] != 1 {
@@ -100,9 +99,6 @@ impl AuthorityQueryKey {
             }
         }
         let normalized_wire = normalized.try_encode().ok()?;
-        if normalized_wire.len() > MAX_AUTHORITY_FLIGHT_KEY_BYTES {
-            return None;
-        }
         Some(Self {
             server,
             transport,
@@ -114,9 +110,6 @@ impl AuthorityQueryKey {
 /// Without it, a cold cache would pass every concurrent query for a name straight upstream.
 static AUTHORITY_FLIGHTS: OnceLock<FlightTable<AuthorityQueryKey, Result<Message, ForwardError>>> =
     OnceLock::new();
-
-/// Keeps large queries from bloating the key map.
-const MAX_AUTHORITY_FLIGHT_KEY_BYTES: usize = 4_096;
 
 /// A leader that ends without an answer gives its followers the timeout they would have waited out.
 pub(crate) fn authority_flights(

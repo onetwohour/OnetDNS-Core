@@ -19,9 +19,6 @@ const POLL: Duration = Duration::from_millis(200);
 /// reports the socket again while more wait.
 pub(crate) const READS_PER_PUMP: usize = 64;
 
-/// Session tickets kept for resumption.
-const MAX_CACHED_SESSIONS: usize = 256;
-
 /// Keyed by address, server name, ALPN, and security policy; shared across workers.
 static SESSIONS: Mutex<Option<HashMap<(SocketAddr, String, Vec<u8>, TlsCacheScope), TlsSession>>> =
     Mutex::new(None);
@@ -43,7 +40,7 @@ pub(crate) fn cached_session(
     map.get(&key).cloned()
 }
 
-/// Evicts the oldest past the limit.
+/// Drops expired tickets, so those of upstreams a reload removed do not stay.
 fn cache_session(
     map: &mut HashMap<(SocketAddr, String, Vec<u8>, TlsCacheScope), TlsSession>,
     key: (SocketAddr, String, Vec<u8>, TlsCacheScope),
@@ -51,15 +48,6 @@ fn cache_session(
     now_ms: u64,
 ) {
     map.retain(|_, cached| cached.is_fresh(now_ms));
-    if !map.contains_key(&key) && map.len() >= MAX_CACHED_SESSIONS {
-        if let Some(oldest) = map
-            .iter()
-            .min_by_key(|(_, cached)| cached.obtained_at_ms)
-            .map(|(key, _)| key.clone())
-        {
-            map.remove(&oldest);
-        }
-    }
     map.insert(key, session);
 }
 
@@ -131,9 +119,10 @@ pub(crate) fn read_answer(
     Ok(answer)
 }
 
-/// How long total silence lasts before giving up, as a multiple of the PTO.
+/// Three PTOs: RFC 9000 lets an idle connection end after that, and RFC 9002 calls losses that long
+/// persistent congestion.
 pub(crate) fn silence_limit_ms(base_pto_ms: u64) -> u64 {
-    (3 * base_pto_ms).clamp(500, 1500)
+    base_pto_ms.saturating_mul(3)
 }
 
 /// While a query waits on `conn`, tells a server slow to answer from one that is gone; false once
@@ -451,7 +440,7 @@ mod tests {
     }
 
     #[test]
-    fn session_cache_prunes_expired_entries_and_stays_bounded() {
+    fn session_cache_drops_expired_tickets_and_keeps_every_upstream() {
         let mut map = HashMap::new();
         let scope = crate::trust::tls_cache_scope(&TrustStore::empty());
         map.insert(
@@ -464,7 +453,8 @@ mod tests {
             session(0, 1),
         );
 
-        for port in 2..=(MAX_CACHED_SESSIONS as u16 + 2) {
+        let upstreams = 1_000u16;
+        for port in 2..upstreams + 2 {
             cache_session(
                 &mut map,
                 (
@@ -473,14 +463,30 @@ mod tests {
                     b"h3".to_vec(),
                     scope,
                 ),
-                session(port as u64, 3600),
+                session(u64::from(port), 3600),
                 2_000,
             );
         }
 
-        assert_eq!(map.len(), MAX_CACHED_SESSIONS);
-        assert!(!map.keys().any(|(_, name, _, _)| name == "expired"));
-        assert!(!map.keys().any(|(addr, _, _, _)| addr.port() == 2));
-        assert!(map.keys().any(|(addr, _, _, _)| addr.port() == 258));
+        assert_eq!(
+            map.len(),
+            usize::from(upstreams),
+            "업스트림마다 받은 티켓이 남아야 합니다"
+        );
+        assert!(
+            !map.keys().any(|(_, name, _, _)| name == "expired"),
+            "만료된 티켓이 남았습니다"
+        );
+    }
+
+    #[test]
+    fn silence_lasts_three_ptos_however_short_or_long_the_path() {
+        for pto_ms in [1, 26, 1_100, 10_000] {
+            assert_eq!(
+                silence_limit_ms(pto_ms),
+                3 * pto_ms,
+                "PTO {pto_ms}ms 인 경로의 침묵 한도가 PTO 의 세 배가 아닙니다"
+            );
+        }
     }
 }

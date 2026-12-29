@@ -38,16 +38,24 @@ fn wire_key_matches_message_key_and_collapses_case() {
 }
 
 #[test]
-fn oversized_authority_queries_bypass_global_single_flight_state() {
+fn a_large_authority_query_is_grouped_like_any_other() {
     let server = SocketAddr::from(([192, 0, 2, 1], 53));
-    let mut request = Message::query(1, Name::from_str("large.example").unwrap(), RecordType::A);
-    request.additionals.push(Record::new(
-        Name::root(),
-        0,
-        RData::Unknown(65_000, vec![0; MAX_AUTHORITY_FLIGHT_KEY_BYTES + 1]),
-    ));
-    assert!(
-        AuthorityQueryKey::from_request(server, AuthorityTransport::Udp, &request, true).is_none()
+    let large = |id| {
+        let mut request =
+            Message::query(id, Name::from_str("large.example").unwrap(), RecordType::A);
+        request.additionals.push(Record::new(
+            Name::root(),
+            0,
+            RData::Unknown(65_000, vec![0; 60_000]),
+        ));
+        request
+    };
+    let first = AuthorityQueryKey::from_request(server, AuthorityTransport::Udp, &large(1), true);
+    assert!(first.is_some(), "큰 질의가 묶이지 않았습니다");
+    assert_eq!(
+        first,
+        AuthorityQueryKey::from_request(server, AuthorityTransport::Udp, &large(2), true),
+        "ID 만 다른 큰 질의가 다른 비행으로 나갑니다"
     );
 }
 

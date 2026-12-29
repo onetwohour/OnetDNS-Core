@@ -1,9 +1,9 @@
 //! DNS over HTTPS upstream on HTTP/2 (RFC 8484).
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use onetdns_core::BoundedMap;
 use onetdns_http2::{H2Client, H2Error};
 use onetdns_proto::Message;
 use onetdns_tls::{ClientConfig, KeyExchangePolicy, TlsSession, TlsStream, TrustStore};
@@ -61,22 +61,18 @@ impl From<TlsFailure> for ConnectError {
 
 thread_local! {
     static POOL: RefCell<crate::connect::SourcedPool<(Endpoint, String, String, crate::trust::TlsCacheScope), DohConn>> =
-        RefCell::new(crate::connect::SourcedPool::new(MAX_POOLED_CONNECTIONS));
+        RefCell::new(crate::connect::SourcedPool::default());
     /// Sessions for resuming dropped HTTP/2 connections quickly.
-    static SESSIONS: RefCell<BoundedMap<TlsKey, TlsSession>> =
-        RefCell::new(BoundedMap::new(MAX_CACHED_SESSIONS));
+    static SESSIONS: RefCell<HashMap<TlsKey, TlsSession>> = RefCell::new(HashMap::new());
 }
-
-const MAX_POOLED_CONNECTIONS: usize = 256;
-const MAX_CACHED_SESSIONS: usize = 64;
 
 /// The session this thread kept for resuming a connection to `key`.
 pub(crate) fn kept_session(key: &TlsKey) -> Option<TlsSession> {
-    SESSIONS.with(|sessions| sessions.borrow().peek(key).cloned())
+    SESSIONS.with(|sessions| sessions.borrow().get(key).cloned())
 }
 
 fn keep(key: &TlsKey, session: TlsSession) {
-    SESSIONS.with(|sessions| sessions.borrow_mut().put(key.clone(), session));
+    SESSIONS.with(|sessions| sessions.borrow_mut().insert(key.clone(), session));
 }
 
 /// Keeps the newest session `tls` received, for this thread's next connection to `key`.
@@ -143,7 +139,7 @@ pub(crate) fn with_pooled<T>(
                     kept_session(&session_key),
                 )
                 .map_err(|error| forward_error(endpoint, server_name, error))?;
-                pool.borrow_mut().put(key.clone(), c);
+                pool.borrow_mut().insert(key.clone(), c);
             }
             let (res, session) = {
                 let mut p = pool.borrow_mut();
@@ -159,7 +155,7 @@ pub(crate) fn with_pooled<T>(
                 Ok(answer) => return Ok(answer),
                 Err(lost) => lost,
             };
-            pool.borrow_mut().pop(&key);
+            pool.borrow_mut().remove(&key);
             if retried || !lost.asks_again(reused) {
                 return Err(lost.error);
             }
@@ -238,8 +234,9 @@ fn client_config(
 /// When a probed request on a connection whose round trip is about `rtt` gives up unless the
 /// server has sent something since: a live server acknowledges the PING sent with it at once.
 pub(crate) fn probe_deadline(rtt: Duration, deadline: Instant) -> Instant {
-    let rtt_ms = u64::try_from(rtt.as_millis()).unwrap_or(u64::MAX);
-    let silence = Duration::from_millis(crate::quicdrive::silence_limit_ms(rtt_ms));
+    let silence = rtt
+        .saturating_mul(3)
+        .clamp(Duration::from_millis(500), Duration::from_millis(1500));
     Instant::now()
         .checked_add(silence)
         .map_or(deadline, |at| at.min(deadline))

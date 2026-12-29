@@ -2,9 +2,10 @@
 //! query would make DoT far slower than plain DNS.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use onetdns_core::{BoundedMap, Uptime};
+use onetdns_core::Uptime;
 use onetdns_proto::Message;
 use onetdns_tls::{ClientConfig, TlsConnection, TlsSession, TrustStore};
 
@@ -41,24 +42,20 @@ impl DotConn {
 
 thread_local! {
     static POOL: RefCell<crate::connect::SourcedPool<TlsKey, DotConn>> =
-        RefCell::new(crate::connect::SourcedPool::new(MAX_POOLED_CONNECTIONS));
+        RefCell::new(crate::connect::SourcedPool::default());
     /// Recent sessions for resuming dropped connections with PSK-DHE.
-    static SESSIONS: RefCell<BoundedMap<TlsKey, TlsSession>> =
-        RefCell::new(BoundedMap::new(MAX_CACHED_SESSIONS));
+    static SESSIONS: RefCell<HashMap<TlsKey, TlsSession>> = RefCell::new(HashMap::new());
 }
-
-const MAX_POOLED_CONNECTIONS: usize = 256;
-const MAX_CACHED_SESSIONS: usize = 64;
 
 /// The session this thread kept for resuming a connection to `key`.
 pub(crate) fn kept_session(key: &TlsKey) -> Option<TlsSession> {
-    SESSIONS.with(|sessions| sessions.borrow().peek(key).cloned())
+    SESSIONS.with(|sessions| sessions.borrow().get(key).cloned())
 }
 
 /// Keeps the newest session `tls` received, for this thread's next connection to `key`.
 pub(crate) fn keep_session(key: &TlsKey, tls: &mut TlsConnection) {
     if let Some(session) = tls.take_session() {
-        SESSIONS.with(|sessions| sessions.borrow_mut().put(key.clone(), session));
+        SESSIONS.with(|sessions| sessions.borrow_mut().insert(key.clone(), session));
     }
 }
 
@@ -86,9 +83,9 @@ pub(crate) fn exchange(
             tls_cache_scope(trust),
         );
 
-        let idle = { pool.borrow().peek(&key).map(|c| c.last_used.elapsed()) };
+        let idle = { pool.borrow().get(&key).map(|c| c.last_used.elapsed()) };
         if idle.is_some_and(|idle| idle >= crate::deadline::tcp_idle_reuse_max()) {
-            pool.borrow_mut().pop(&key);
+            pool.borrow_mut().remove(&key);
             onetdns_core::debug!(event = "forward.conn_idle_closed",
                 transport = "dot",
                 addr = %endpoint,
@@ -103,7 +100,8 @@ pub(crate) fn exchange(
                 let revocation = RevocationCheck::current();
                 let (tcp, tls, _) =
                     connect(&key, trust, &revocation, kept_session(&key), deadline)?;
-                pool.borrow_mut().put(key.clone(), DotConn::new(tcp, tls));
+                pool.borrow_mut()
+                    .insert(key.clone(), DotConn::new(tcp, tls));
             }
             let rt_deadline = if reused {
                 crate::deadline::bounded_first_try(deadline)
@@ -124,7 +122,7 @@ pub(crate) fn exchange(
                 Ok(resp) => return Ok(resp),
                 Err(error) => error,
             };
-            pool.borrow_mut().pop(&key);
+            pool.borrow_mut().remove(&key);
             if !reused {
                 return Err(error);
             }

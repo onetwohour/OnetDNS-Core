@@ -6,7 +6,8 @@ use crate::native::config::stable_resource_id;
 
 impl ControlDeps {
     pub(super) fn upstream_test(&self, body: &str) -> Result<String, String> {
-        let route = upstream::UpstreamRoute::forwarding(&self.runtime_cfg.load());
+        let cfg = self.runtime_cfg.load();
+        let route = upstream::UpstreamRoute::forwarding(&cfg);
         let j = onetdns_core::json::parse(body)
             .map_err(|_| "Could not parse the JSON request body".to_string())?;
         let addr_s = j
@@ -33,7 +34,10 @@ impl ControlDeps {
                 ),
             });
         };
-        let fwd = onetdns_forward::Forwarder::with_upstreams(vec![up], Duration::from_secs(3));
+        let fwd = onetdns_forward::Forwarder::with_upstreams(
+            vec![up],
+            Duration::from_secs(cfg.query_timeout_secs),
+        );
         let probe = onetdns_proto::Message::query(
             0x4f54,
             onetdns_proto::Name::from_str("example.com")

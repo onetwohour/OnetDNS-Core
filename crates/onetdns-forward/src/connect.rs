@@ -2,6 +2,7 @@
 //! through SOCKS5, and TLS over that TCP.
 
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::hash::Hash;
 use std::marker::PhantomData;
 use std::net::{SocketAddr, TcpStream};
@@ -10,7 +11,6 @@ use std::time::{Duration, Instant};
 
 use onetdns_core::tcp::DeadlineTcp;
 use onetdns_core::upstream;
-use onetdns_core::BoundedMap;
 use onetdns_tls::{client_handshake, ClientConfig, TlsConnection, TlsError};
 
 use crate::socks5;
@@ -76,22 +76,25 @@ fn query_source() -> QuerySource {
     TRIAL_SRC.get().unwrap_or_else(|| *QUERY_SRC.load())
 }
 
-/// A thread's kept connections. They are dropped together once a new connection would leave from
+/// A thread's kept connections, one per configured upstream; their sockets hold places that
+/// [`upstream::limit`] counts. They are dropped together once a new connection would leave from
 /// another source address, after the source changed or around preparing a config: a kept one
 /// would go on sending from the old address.
 pub(crate) struct SourcedPool<K, V> {
     from: Option<QuerySource>,
-    connections: BoundedMap<K, V>,
+    connections: HashMap<K, V>,
+}
+
+impl<K, V> Default for SourcedPool<K, V> {
+    fn default() -> Self {
+        SourcedPool {
+            from: None,
+            connections: HashMap::new(),
+        }
+    }
 }
 
 impl<K: Hash + Eq, V> SourcedPool<K, V> {
-    pub(crate) fn new(capacity: usize) -> Self {
-        SourcedPool {
-            from: None,
-            connections: BoundedMap::new(capacity),
-        }
-    }
-
     /// Checked once per query: checking on each access could empty the pool between storing a
     /// connection and using it.
     pub(crate) fn retire_moved(&mut self) {
@@ -104,15 +107,15 @@ impl<K: Hash + Eq, V> SourcedPool<K, V> {
 }
 
 impl<K, V> std::ops::Deref for SourcedPool<K, V> {
-    type Target = BoundedMap<K, V>;
+    type Target = HashMap<K, V>;
 
-    fn deref(&self) -> &BoundedMap<K, V> {
+    fn deref(&self) -> &HashMap<K, V> {
         &self.connections
     }
 }
 
 impl<K, V> std::ops::DerefMut for SourcedPool<K, V> {
-    fn deref_mut(&mut self) -> &mut BoundedMap<K, V> {
+    fn deref_mut(&mut self) -> &mut HashMap<K, V> {
         &mut self.connections
     }
 }
@@ -218,15 +221,15 @@ mod tests {
 
     #[test]
     fn kept_connections_go_when_the_source_moves() {
-        let mut pool: SourcedPool<u8, u8> = SourcedPool::new(4);
+        let mut pool: SourcedPool<u8, u8> = SourcedPool::default();
         pool.retire_moved();
-        pool.put(1, 1);
+        pool.insert(1, 1);
         pool.retire_moved();
         assert!(pool.contains_key(&1));
         let trial = trial_query_source(Some(Ipv4Addr::new(127, 0, 0, 2)), None);
         pool.retire_moved();
         assert!(pool.is_empty(), "옛 주소에서 연 연결을 다시 씁니다");
-        pool.put(2, 2);
+        pool.insert(2, 2);
         drop(trial);
         pool.retire_moved();
         assert!(pool.is_empty(), "준비 중이던 주소에서 연 연결이 남았습니다");

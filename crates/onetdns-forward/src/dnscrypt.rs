@@ -7,10 +7,11 @@ use std::borrow::Cow;
 use std::io::{Read, Write};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
-use onetdns_core::{BoundedMap, MutexExt};
+use onetdns_core::flight::{FlightTable, Joined};
+use onetdns_core::{Snapshot, SnapshotCell};
 use onetdns_dnscrypt::client::{best_certificate, Certificate, Session, QUERY_OVERHEAD};
 use onetdns_dnscrypt::relay;
 use onetdns_proto::{Edns, Message, Name, RData, RecordType};
@@ -37,9 +38,6 @@ const UDP_QUERY_MAX: usize =
 
 const UDP_QUERY_STEP: usize = 64;
 
-/// Upstreams with state kept at once; one forgotten past this fetches its certificate again.
-const MAX_UPSTREAMS: usize = 256;
-
 /// The server to ask and how to trust it, as a DNSCrypt stamp gives them.
 pub(crate) struct Server<'a> {
     pub(crate) addr: SocketAddr,
@@ -64,33 +62,46 @@ struct Active {
     refresh_at: AtomicU32,
 }
 
-#[derive(Default)]
+/// What a DNSCrypt upstream learns while it is asked: its certificate, and how large a UDP query
+/// lets its answers through. The upstream's clones share it; upstreams compare by configuration.
+#[derive(Clone, Default)]
+pub struct DnscryptState(Arc<State>);
+
+impl PartialEq for DnscryptState {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for DnscryptState {}
+
+/// Prints no session keys.
+impl std::fmt::Debug for DnscryptState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DnscryptState")
+    }
+}
+
 struct State {
-    active: Mutex<Option<Arc<Active>>>,
+    /// Every query reads it, so each thread loads it without taking a lock the others take.
+    active: OnceLock<SnapshotCell<Active>>,
     /// Set while one query refreshes a certificate the others keep using.
     refreshing: AtomicBool,
+    /// Queries that find no valid certificate wait for the one fetching it.
+    fetches: FlightTable<(), Result<(), ForwardError>>,
     /// 0 until a truncated answer first grows it.
     udp_query_len: AtomicUsize,
 }
 
-type Key = (SocketAddr, String, [u8; 32]);
-
-fn state(server: &Server<'_>) -> Arc<State> {
-    static STATES: OnceLock<Mutex<BoundedMap<Key, Arc<State>>>> = OnceLock::new();
-    let key = (
-        server.addr,
-        server.provider_name.to_string(),
-        *server.public_key,
-    );
-    let mut states = STATES
-        .get_or_init(|| Mutex::new(BoundedMap::new(MAX_UPSTREAMS)))
-        .lock_recover();
-    if let Some(found) = states.get(&key) {
-        return found.clone();
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            active: OnceLock::new(),
+            refreshing: AtomicBool::new(false),
+            fetches: FlightTable::new(|| Err(ForwardError::Timeout)),
+            udp_query_len: AtomicUsize::new(0),
+        }
     }
-    let fresh = Arc::new(State::default());
-    states.put(key, fresh.clone());
-    fresh
 }
 
 fn unix_now() -> u32 {
@@ -99,55 +110,98 @@ fn unix_now() -> u32 {
 
 impl State {
     /// The session to seal with. A certificate due for refresh is fetched again by one query while
-    /// the others keep using it; a failed fetch keeps it until it expires.
-    fn session(&self, server: &Server<'_>, deadline: Instant) -> Result<Arc<Active>, ForwardError> {
+    /// the others keep using it; a failed refresh keeps it until it expires.
+    fn session(
+        &self,
+        server: &Server<'_>,
+        deadline: Instant,
+    ) -> Result<Snapshot<Active>, ForwardError> {
         let now = unix_now();
-        let held = self
-            .active
-            .lock_recover()
-            .clone()
-            .filter(|active| now <= active.ts_end);
-        if let Some(active) = &held {
-            if now < active.refresh_at.load(Ordering::Relaxed)
-                || self.refreshing.swap(true, Ordering::AcqRel)
-            {
-                return Ok(active.clone());
-            }
+        let Some(held) = self.held(now) else {
+            return self.first(server, deadline);
+        };
+        if now < held.refresh_at.load(Ordering::Relaxed)
+            || self.refreshing.swap(true, Ordering::AcqRel)
+        {
+            return Ok(held);
         }
-        let fetched = fetch_certificate(server, deadline).and_then(|cert| {
-            let session = Session::new(&cert).ok_or(ForwardError::BadResponse)?;
-            let fetched_at = unix_now();
-            let refresh_at = fetched_at
-                .saturating_add(CERT_REFRESH_SECS.min(cert.ts_end.saturating_sub(fetched_at) / 2));
-            Ok(Arc::new(Active {
-                session,
-                ts_end: cert.ts_end,
-                refresh_at: AtomicU32::new(refresh_at),
-            }))
-        });
-        if held.is_some() {
-            self.refreshing.store(false, Ordering::Release);
-        }
-        match fetched {
-            Ok(active) => {
-                *self.active.lock_recover() = Some(active.clone());
-                Ok(active)
+        let fetched = self.fetch(server, deadline);
+        self.refreshing.store(false, Ordering::Release);
+        fetched.or_else(|_| {
+            held.refresh_at.store(
+                unix_now().saturating_add(CERT_RETRY_SECS),
+                Ordering::Relaxed,
+            );
+            Ok(held)
+        })
+    }
+
+    fn held(&self, now: u32) -> Option<Snapshot<Active>> {
+        self.active
+            .get()
+            .map(SnapshotCell::load)
+            .filter(|active| now <= active.ts_end)
+    }
+
+    /// With no valid certificate held, one query fetches it and the others wait for that until
+    /// their deadlines.
+    fn first(
+        &self,
+        server: &Server<'_>,
+        deadline: Instant,
+    ) -> Result<Snapshot<Active>, ForwardError> {
+        let leader = match self.fetches.join(()) {
+            Joined::Leader(leader) => leader,
+            Joined::Follower(follower) => {
+                let wait = deadline.saturating_duration_since(Instant::now());
+                follower.wait(wait).unwrap_or(Err(ForwardError::Timeout))?;
+                return self.held(unix_now()).ok_or(ForwardError::Timeout);
             }
-            Err(error) => {
+            Joined::Alone => return self.fetch(server, deadline),
+        };
+        // A flight that landed after this query looked may have kept one.
+        let fetched = match self.held(unix_now()) {
+            Some(held) => Ok(held),
+            None => self.fetch(server, deadline),
+        };
+        leader.finish(&fetched.as_ref().map(|_| ()).map_err(Clone::clone));
+        fetched
+    }
+
+    /// Fetches a certificate and keeps the session it makes.
+    fn fetch(
+        &self,
+        server: &Server<'_>,
+        deadline: Instant,
+    ) -> Result<Snapshot<Active>, ForwardError> {
+        let active = fetch_certificate(server, deadline)
+            .and_then(|cert| {
+                let session = Session::new(&cert).ok_or(ForwardError::BadResponse)?;
+                let fetched_at = unix_now();
+                let refresh_at = fetched_at.saturating_add(
+                    CERT_REFRESH_SECS.min(cert.ts_end.saturating_sub(fetched_at) / 2),
+                );
+                Ok(Arc::new(Active {
+                    session,
+                    ts_end: cert.ts_end,
+                    refresh_at: AtomicU32::new(refresh_at),
+                }))
+            })
+            .inspect_err(|error| {
                 crate::note_upstream_connect_failure(
                     "dnscrypt",
                     server.addr,
                     server.provider_name,
-                    &error,
+                    error,
                 );
-                let held = held.ok_or(error)?;
-                held.refresh_at.store(
-                    unix_now().saturating_add(CERT_RETRY_SECS),
-                    Ordering::Relaxed,
-                );
-                Ok(held)
+            })?;
+        match self.active.get() {
+            Some(cell) => cell.store(active.clone()),
+            None => {
+                let _ = self.active.set(SnapshotCell::new(active.clone()));
             }
         }
+        Ok(Snapshot::from(active))
     }
 
     fn udp_query_len(&self) -> usize {
@@ -165,13 +219,13 @@ impl State {
 
 pub(crate) fn exchange(
     server: Server<'_>,
+    DnscryptState(state): &DnscryptState,
     wire: &[u8],
     wire_id: u16,
     request: &Message,
     timeout: std::time::Duration,
 ) -> Result<Message, ForwardError> {
     let deadline = deadline_after(timeout);
-    let state = state(&server);
     let active = state.session(&server, deadline)?;
     let answer = |plain: Vec<u8>| {
         Message::parse(&plain)
@@ -294,11 +348,12 @@ fn tcp_roundtrip(
 pub(crate) mod tests {
     use super::*;
     use crate::forwarder::Forwarder;
-    use crate::upstream::Upstream;
+    use crate::upstream::{Transport, Upstream};
     use onetdns_dnscrypt::server::{Handler, Local};
     use onetdns_dnscrypt::Provider;
     use onetdns_proto::Record;
     use std::net::{TcpListener, UdpSocket};
+    use std::sync::Barrier;
     use std::time::Duration;
 
     pub(crate) const PROVIDER: &str = "2.dnscrypt-cert.test";
@@ -427,8 +482,11 @@ pub(crate) mod tests {
         server
     }
 
-    fn ask(upstream: Upstream) -> Result<Message, ForwardError> {
-        let forwarder = Forwarder::with_upstreams(vec![upstream], Duration::from_secs(2));
+    fn forwarder(upstream: Upstream) -> Forwarder {
+        Forwarder::with_upstreams(vec![upstream], Duration::from_secs(2))
+    }
+
+    fn ask(forwarder: &Forwarder) -> Result<Message, ForwardError> {
         let name = Name::from_str("dnscrypt.example").unwrap();
         forwarder.resolve(&Message::query(0x4242, name, RecordType::A))
     }
@@ -437,22 +495,21 @@ pub(crate) mod tests {
         Upstream::dnscrypt(server.addr, PROVIDER, server.public_key, None)
     }
 
-    fn held_state(server: &TestServer) -> Arc<State> {
-        state(&Server {
-            addr: server.addr,
-            provider_name: PROVIDER,
-            public_key: &server.public_key,
-            relay: None,
-        })
+    fn state_of(upstream: &Upstream) -> Arc<State> {
+        match &upstream.transport {
+            Transport::Dnscrypt { state, .. } => state.0.clone(),
+            other => panic!("DNSCrypt 업스트림이 아닙니다: {other:?}"),
+        }
     }
 
     #[test]
     fn a_dnscrypt_upstream_answers_under_a_verified_certificate() {
         let server = spawn_server(1);
-        let response = ask(upstream(&server)).expect("DNSCrypt 업스트림 응답");
+        let forwarder = forwarder(upstream(&server));
+        let response = ask(&forwarder).expect("DNSCrypt 업스트림 응답");
         assert_eq!(response.header.id, 0x4242);
         assert_eq!(response.answers.len(), 1);
-        ask(upstream(&server)).expect("두 번째 질의");
+        ask(&forwarder).expect("두 번째 질의");
         assert_eq!(
             server.cert_lookups.load(Ordering::Relaxed),
             1,
@@ -461,10 +518,43 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn queries_with_no_certificate_wait_for_the_one_fetching_it() {
+        let server = spawn_server(1);
+        let forwarder = Arc::new(forwarder(upstream(&server)));
+        let askers = 8;
+        let start = Arc::new(Barrier::new(askers));
+        let asked: Vec<_> = (0..askers)
+            .map(|_| {
+                let (forwarder, start) = (forwarder.clone(), start.clone());
+                std::thread::spawn(move || {
+                    start.wait();
+                    ask(&forwarder)
+                })
+            })
+            .collect();
+        for asker in asked {
+            asker
+                .join()
+                .unwrap()
+                .expect("인증서를 기다린 질의도 답을 받아야 합니다");
+        }
+        assert_eq!(
+            server.cert_lookups.load(Ordering::Relaxed),
+            1,
+            "인증서가 없는 동안 들어온 질의마다 인증서를 받았습니다"
+        );
+    }
+
+    #[test]
     fn a_certificate_not_signed_by_the_stamp_key_is_refused() {
         let server = spawn_server(1);
         let stranger = Provider::generate(PROVIDER, 3_600).provider_public_key();
-        let refused = ask(Upstream::dnscrypt(server.addr, PROVIDER, stranger, None));
+        let refused = ask(&forwarder(Upstream::dnscrypt(
+            server.addr,
+            PROVIDER,
+            stranger,
+            None,
+        )));
         assert!(
             refused.is_err(),
             "스탬프 키가 서명하지 않은 인증서를 믿었습니다"
@@ -519,7 +609,7 @@ pub(crate) mod tests {
         });
         let relayed_upstream =
             Upstream::dnscrypt(server.addr, PROVIDER, server.public_key, Some(relay_addr));
-        let response = ask(relayed_upstream).expect("릴레이를 거친 응답");
+        let response = ask(&forwarder(relayed_upstream)).expect("릴레이를 거친 응답");
         assert_eq!(response.answers.len(), 1);
         assert_eq!(
             relayed.load(Ordering::Relaxed),
@@ -531,12 +621,13 @@ pub(crate) mod tests {
     #[test]
     fn a_truncated_answer_is_asked_again_over_tcp_and_grows_the_udp_query() {
         let server = spawn_server(40);
-        let response = ask(upstream(&server)).expect("TCP 로 다시 물은 응답");
+        let upstream = upstream(&server);
+        let response = ask(&forwarder(upstream.clone())).expect("TCP 로 다시 물은 응답");
         assert_eq!(response.answers.len(), 40);
         assert!(!response.header.truncated);
         assert_eq!(server.tcp_queries.load(Ordering::Relaxed), 1);
         assert_eq!(
-            held_state(&server).udp_query_len(),
+            state_of(&upstream).udp_query_len(),
             UDP_QUERY_START + UDP_QUERY_STEP
         );
     }
@@ -546,21 +637,23 @@ pub(crate) mod tests {
     /// again on the very next query.
     fn a_certificate_due_for_refresh_is_fetched_again_and_kept_when_that_fails() {
         let server = spawn_server(1);
-        ask(upstream(&server)).unwrap();
-        let state = held_state(&server);
+        let upstream = upstream(&server);
+        let forwarder = forwarder(upstream.clone());
+        ask(&forwarder).unwrap();
+        let state = state_of(&upstream);
         let due = || {
-            let active = state.active.lock_recover().clone().unwrap();
+            let active = state.active.get().unwrap().load();
             active.refresh_at.store(0, Ordering::Relaxed);
         };
         due();
-        ask(upstream(&server)).unwrap();
+        ask(&forwarder).unwrap();
         assert_eq!(server.cert_lookups.load(Ordering::Relaxed), 2, "갱신");
 
         due();
         server.refuse_certificates.store(true, Ordering::Relaxed);
-        ask(upstream(&server)).expect("갱신에 실패해도 유효한 인증서로 답해야 합니다");
+        ask(&forwarder).expect("갱신에 실패해도 유효한 인증서로 답해야 합니다");
         let after_failure = server.cert_lookups.load(Ordering::Relaxed);
-        ask(upstream(&server)).unwrap();
+        ask(&forwarder).unwrap();
         assert_eq!(
             server.cert_lookups.load(Ordering::Relaxed),
             after_failure,

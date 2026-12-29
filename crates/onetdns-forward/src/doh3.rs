@@ -46,11 +46,8 @@ impl Drop for Doh3Conn {
 thread_local! {
     /// Keyed by address, server name, path, and security policy.
     static POOL: RefCell<crate::connect::SourcedPool<(SocketAddr, String, String, TlsCacheScope), Doh3Conn>> =
-        RefCell::new(crate::connect::SourcedPool::new(MAX_POOLED_CONNECTIONS));
+        RefCell::new(crate::connect::SourcedPool::default());
 }
-
-/// Per thread.
-const MAX_POOLED_CONNECTIONS: usize = 256;
 
 /// A failed connection leaves the pool, and the query is asked once more on a new one if
 /// [`Lost::asks_again`]. An error status from the server leaves the connection in place and is not
@@ -77,7 +74,7 @@ pub(crate) fn exchange(
             let reused = { pool.borrow().contains_key(&key) };
             if !reused {
                 let c = connect(addr, server_name, deadline, trust, scope)?;
-                pool.borrow_mut().put(key.clone(), c);
+                pool.borrow_mut().insert(key.clone(), c);
             }
             let res = {
                 let mut p = pool.borrow_mut();
@@ -92,7 +89,7 @@ pub(crate) fn exchange(
                 Ok(answer) => return answer,
                 Err(lost) => lost,
             };
-            pool.borrow_mut().pop(&key);
+            pool.borrow_mut().remove(&key);
             if retried || !lost.asks_again(reused) {
                 return Err(lost.error);
             }

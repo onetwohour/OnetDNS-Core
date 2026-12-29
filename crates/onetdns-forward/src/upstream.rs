@@ -7,6 +7,7 @@ use std::time::Duration;
 use onetdns_proto::Message;
 use onetdns_tls::TrustStore;
 
+use crate::dnscrypt::DnscryptState;
 use crate::socks5::Socks5Proxy;
 use crate::tcp_query::tcp_exchange;
 use crate::udp::udp_exchange;
@@ -42,6 +43,7 @@ pub enum Transport {
         provider_name: String,
         public_key: [u8; 32],
         relay: Option<SocketAddr>,
+        state: DnscryptState,
     },
 
     /// Oblivious DoH through the proxy at the upstream's address. `path` already names the target
@@ -234,6 +236,7 @@ impl Upstream {
                 provider_name: provider_name.into(),
                 public_key,
                 relay,
+                state: DnscryptState::default(),
             },
         }
     }
@@ -328,6 +331,7 @@ pub(crate) fn exchange_one(
                 provider_name,
                 public_key,
                 relay,
+                state,
             },
             Endpoint::Direct(addr),
         ) => dnscrypt::exchange(
@@ -337,6 +341,7 @@ pub(crate) fn exchange_one(
                 public_key,
                 relay: *relay,
             },
+            state,
             wire,
             wire_id,
             request,
