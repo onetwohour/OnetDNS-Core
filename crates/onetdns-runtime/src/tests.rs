@@ -760,6 +760,44 @@ fn unspecified_udp_listener_with_many_workers_stops() {
 }
 
 #[test]
+fn a_signal_alone_ends_the_udp_workers() {
+    let mut cfg = test_cfg();
+    cfg.tcp = false;
+    cfg.udp_workers = 4;
+    let mut server = Server::bind(local(0), EchoA::new(), cfg).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let wait = |done: &dyn Fn() -> bool, failure: &str| {
+        while !done() {
+            assert!(Instant::now() < deadline, "{failure}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    wait(
+        &|| udp_readers(&server.workers.queues) == 4,
+        "UDP 워커가 모두 읽기 시작하지 않았습니다",
+    );
+    let client = onetdns_core::udp::bind(local(0)).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    client
+        .send_to(
+            &query_bytes(1, "wake.example.com"),
+            server.udp_addr().unwrap(),
+        )
+        .unwrap();
+    client
+        .recv_from(&mut [0u8; 512])
+        .expect("답하지 않았습니다");
+
+    server.signal_stop();
+    wait(
+        &|| server.workers.udp.iter().all(JoinHandle::is_finished),
+        "멈추라는 신호만으로는 UDP 워커가 끝나지 않았습니다",
+    );
+}
+
+#[test]
 fn worker_count_logic() {
     assert_eq!(sys::worker_count(4), 4);
     assert_eq!(

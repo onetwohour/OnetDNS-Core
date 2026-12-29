@@ -99,29 +99,56 @@ pub fn shared_read_timeout(poll: Duration) -> Option<Duration> {
 /// stop flag before the next receive; one busy with a slow request gets its wake-up after finishing
 /// it.
 pub fn wake_readers(addr: SocketAddr, running: impl Fn() -> usize) -> io::Result<()> {
-    let target = if addr.ip().is_unspecified() {
-        match addr {
-            SocketAddr::V4(v4) => SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, v4.port())),
-            SocketAddr::V6(v6) => SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, v6.port())),
-        }
-    } else {
-        addr
-    };
-    let local: SocketAddr = if target.is_ipv4() {
-        (std::net::Ipv4Addr::UNSPECIFIED, 0).into()
-    } else {
-        (std::net::Ipv6Addr::UNSPECIFIED, 0).into()
-    };
-    let sender = bind(local)?;
+    let wake = Wake::new(addr)?;
     loop {
         let running = running();
         if running == 0 {
             return Ok(());
         }
-        for _ in 0..running {
-            let _ = sender.send_to(&[0], target);
-        }
+        wake.send(running);
         std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Sends one such datagram for each of `readers` and returns, so the readers of many sockets are
+/// all woken before any is waited for.
+pub fn ring_readers(addr: SocketAddr, readers: usize) -> io::Result<()> {
+    if readers > 0 {
+        Wake::new(addr)?.send(readers);
+    }
+    Ok(())
+}
+
+struct Wake {
+    sender: UdpSocket,
+    target: SocketAddr,
+}
+
+impl Wake {
+    fn new(addr: SocketAddr) -> io::Result<Self> {
+        let target = if addr.ip().is_unspecified() {
+            match addr {
+                SocketAddr::V4(v4) => SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, v4.port())),
+                SocketAddr::V6(v6) => SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, v6.port())),
+            }
+        } else {
+            addr
+        };
+        let local: SocketAddr = if target.is_ipv4() {
+            (std::net::Ipv4Addr::UNSPECIFIED, 0).into()
+        } else {
+            (std::net::Ipv6Addr::UNSPECIFIED, 0).into()
+        };
+        Ok(Wake {
+            sender: bind(local)?,
+            target,
+        })
+    }
+
+    fn send(&self, readers: usize) {
+        for _ in 0..readers {
+            let _ = self.sender.send_to(&[0], self.target);
+        }
     }
 }
 

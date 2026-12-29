@@ -626,7 +626,7 @@ impl Server {
     /// Tells the workers that read the listening sockets to stop, without waiting for them. Servers
     /// stopped together are all told first, so their waits overlap.
     pub fn signal_stop(&mut self) {
-        self.workers.signal(&self.stop);
+        self.workers.signal(&self.stop, self.udp_addr);
     }
 
     /// Stops reading the listening sockets and closes this server's handles to them, returning
@@ -676,7 +676,7 @@ struct Workers {
 }
 
 impl Workers {
-    fn signal(&mut self, stop: &tcp::ConnectionStop) {
+    fn signal(&mut self, stop: &tcp::ConnectionStop, udp_addr: Option<SocketAddr>) {
         let since = *self.draining_since.get_or_insert_with(Instant::now);
         self.udp_drain
             .get_or_init(|| since + onetdns_core::udp::DRAIN_LIMIT);
@@ -687,6 +687,10 @@ impl Workers {
             for queue in &self.queues {
                 queue.wake();
             }
+            if let Some(addr) = woken_udp(udp_addr) {
+                // `stop_reading` wakes them again until none is left, and reports a failure.
+                let _ = onetdns_core::udp::ring_readers(addr, udp_readers(&self.queues));
+            }
         }
     }
 
@@ -694,11 +698,9 @@ impl Workers {
     /// query they resolve without the socket, which their queues give up then once no worker reads
     /// it. Returns how many ended outside a request boundary.
     fn stop_reading(&mut self, stop: &tcp::ConnectionStop, udp_addr: Option<SocketAddr>) -> usize {
-        self.signal(stop);
-        if onetdns_core::udp::shared_read_timeout(Duration::ZERO).is_none() {
-            if let Some(addr) = udp_addr {
-                wake_udp_workers(&self.queues, addr);
-            }
+        self.signal(stop, udp_addr);
+        if let Some(addr) = woken_udp(udp_addr) {
+            wake_udp_workers(&self.queues, addr);
         }
         let mut panicked = joined_with_panic(self.acceptors.drain(..));
         let until = self.udp_drain.get().copied().unwrap_or_else(Instant::now);
@@ -742,11 +744,19 @@ fn joined_by(threads: Vec<JoinHandle<()>>, until: Instant) -> usize {
     joined_with_panic(threads.into_iter().filter(JoinHandle::is_finished))
 }
 
+/// Where the UDP workers must be woken to stop: on Windows they read without a timeout.
+fn woken_udp(udp_addr: Option<SocketAddr>) -> Option<SocketAddr> {
+    udp_addr.filter(|_| onetdns_core::udp::shared_read_timeout(Duration::ZERO).is_none())
+}
+
+fn udp_readers(queues: &[Arc<udp::Fallbacks>]) -> usize {
+    queues.iter().map(|queue| queue.work().readers()).sum()
+}
+
 /// Wakes the workers reading the UDP sockets until none does; one resolving without the socket
 /// needs no wake-up.
 fn wake_udp_workers(queues: &[Arc<udp::Fallbacks>], addr: SocketAddr) {
-    let running = || queues.iter().map(|queue| queue.work().readers()).sum();
-    if onetdns_core::udp::wake_readers(addr, running).is_err() {
+    if onetdns_core::udp::wake_readers(addr, || udp_readers(queues)).is_err() {
         onetdns_core::error!(event = "server.udp_wake_failed", %addr, "Could not open the socket used to wake UDP workers; shutdown waits until each worker receives its next query");
     }
 }

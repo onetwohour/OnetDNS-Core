@@ -100,8 +100,8 @@ fn listeners_hand_their_sockets_over_without_dropping_queries() {
 }
 
 #[test]
-/// Each accept and read loop notices a stop only at its next check, up to a poll interval later.
-/// Every listener is told before any is waited for, so stopping many takes about as long as one.
+/// Every listener is told before any is waited for, so stopping many takes about as long as one:
+/// up to a poll interval where a UDP receive has a timeout.
 fn stopping_many_listeners_waits_about_as_long_as_one() {
     let mut pool = SocketPool::default();
     let mut listen = Vec::new();
