@@ -317,7 +317,8 @@ mod tests {
             let now_ms = clock.elapsed().as_millis() as u64;
             client.set_now(now_ms);
             client.on_timeout(now_ms);
-            while let Some(dg) = client.next_datagram() {
+            let mut dg = Vec::new();
+            while client.next_datagram(&mut dg) {
                 sock.send_to(&dg, server).unwrap();
             }
             if client.is_handshake_complete() && !sent {
@@ -344,7 +345,8 @@ mod tests {
                 h3::encode_frame(&mut payload, h3::FRAME_DATA, &query);
                 client.send_stream(0, &payload, true).unwrap();
                 sent = true;
-                while let Some(dg) = client.next_datagram() {
+                let mut dg = Vec::new();
+                while client.next_datagram(&mut dg) {
                     sock.send_to(&dg, server).unwrap();
                 }
             }
@@ -358,7 +360,7 @@ mod tests {
                 return read_response(&stream0);
             }
             if let Ok((n, _)) = sock.recv_from(&mut b) {
-                client.recv_datagram(&b[..n]).unwrap();
+                client.recv_datagram(&mut b[..n]).unwrap();
             }
         }
         panic!("DoH3 응답 없음");

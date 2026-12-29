@@ -90,7 +90,7 @@ impl Client {
 }
 
 impl QuicDriven for Client {
-    fn recv_datagram(&mut self, dg: &[u8]) -> Result<(), QuicError> {
+    fn recv_datagram(&mut self, dg: &mut [u8]) -> Result<(), QuicError> {
         match self {
             Client::Doq(doq) => doq.conn_mut().recv_datagram(dg),
             Client::Doh3(h3) => h3.recv_datagram(dg),
@@ -124,7 +124,7 @@ impl Drop for QuicConn {
     /// until its own idle deadline.
     fn drop(&mut self) {
         self.client.close(Close::NoError);
-        let _ = flush_out(&self.sock, &mut self.client);
+        let _ = flush_out(&mut self.sock, &mut self.client);
     }
 }
 
@@ -219,7 +219,7 @@ impl QuicConn {
 
     /// Sends what the connection has queued.
     pub(super) fn flush(&mut self) -> Result<(), ForwardError> {
-        flush_out(&self.sock, &mut self.client)
+        flush_out(&mut self.sock, &mut self.client)
     }
 
     /// Reads what arrived, runs the timers that are due, checks on the server while a query waits,
@@ -260,7 +260,7 @@ impl QuicConn {
             let Some(n) = self.sock.try_recv(&mut buf).map_err(io_err)? else {
                 break;
             };
-            feed(&mut self.client, &buf[..n])?;
+            feed(&mut self.client, &mut buf[..n])?;
         }
         let conn = self.client.conn_mut();
         if conn.next_timeout_ms().is_some_and(|due| clock >= due) {

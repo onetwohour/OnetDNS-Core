@@ -42,9 +42,10 @@ pub(crate) trait ServerConn {
     fn from_quic(conn: Connection) -> Self;
     fn set_now(&mut self, now_ms: u64);
     fn on_timeout(&mut self, now_ms: u64);
-    /// After an error the connection is unusable.
-    fn recv_datagram(&mut self, datagram: &[u8]) -> Result<(), QuicError>;
-    fn next_datagram(&mut self) -> Option<Vec<u8>>;
+    /// See [`Connection::recv_datagram`]. After an error the connection is unusable.
+    fn recv_datagram(&mut self, datagram: &mut [u8]) -> Result<(), QuicError>;
+    /// See [`Connection::next_datagram`].
+    fn next_datagram(&mut self, out: &mut Vec<u8>) -> bool;
     fn is_closed(&self) -> bool;
     /// See [`Connection::is_delivered`].
     fn is_delivered(&self) -> bool;
@@ -78,11 +79,11 @@ impl ServerConn for Connection {
     fn on_timeout(&mut self, now_ms: u64) {
         Connection::on_timeout(self, now_ms);
     }
-    fn recv_datagram(&mut self, datagram: &[u8]) -> Result<(), QuicError> {
+    fn recv_datagram(&mut self, datagram: &mut [u8]) -> Result<(), QuicError> {
         Connection::recv_datagram(self, datagram)
     }
-    fn next_datagram(&mut self) -> Option<Vec<u8>> {
-        Connection::next_datagram(self)
+    fn next_datagram(&mut self, out: &mut Vec<u8>) -> bool {
+        Connection::next_datagram(self, out)
     }
     fn is_closed(&self) -> bool {
         Connection::is_closed(self)
@@ -123,11 +124,11 @@ impl ServerConn for H3Connection {
     fn on_timeout(&mut self, now_ms: u64) {
         H3Connection::on_timeout(self, now_ms);
     }
-    fn recv_datagram(&mut self, datagram: &[u8]) -> Result<(), QuicError> {
+    fn recv_datagram(&mut self, datagram: &mut [u8]) -> Result<(), QuicError> {
         H3Connection::recv_datagram(self, datagram)
     }
-    fn next_datagram(&mut self) -> Option<Vec<u8>> {
-        H3Connection::next_datagram(self)
+    fn next_datagram(&mut self, out: &mut Vec<u8>) -> bool {
+        H3Connection::next_datagram(self, out)
     }
     fn is_closed(&self) -> bool {
         H3Connection::is_closed(self)
@@ -349,7 +350,7 @@ pub(crate) fn serve<S: QuicService>(
         .spawn(move || {
             Listener {
                 service,
-                socket,
+                socket: Socket::new(socket),
                 tls,
                 pool,
                 wake_source,
@@ -401,9 +402,37 @@ fn send_datagram(
     }
 }
 
+/// The listening socket, with the one buffer every connection's datagrams are built in.
+pub(super) struct Socket {
+    pub(super) udp: UdpSocket,
+    datagram: Vec<u8>,
+}
+
+impl Socket {
+    fn new(udp: UdpSocket) -> Self {
+        Self {
+            udp,
+            datagram: Vec::new(),
+        }
+    }
+
+    /// Sends everything `conn` has to send to `peer`.
+    pub(super) fn flush<C: ServerConn>(
+        &mut self,
+        conn: &mut C,
+        peer: SocketAddr,
+        name: &'static str,
+        stage: &'static str,
+    ) {
+        while conn.next_datagram(&mut self.datagram) {
+            send_datagram(&self.udp, &self.datagram, peer, name, stage);
+        }
+    }
+}
+
 struct Listener<S: QuicService> {
     service: S,
-    socket: UdpSocket,
+    socket: Socket,
     tls: Arc<onetdns_core::SnapshotCell<ServerConfig>>,
     pool: WorkerPool,
     /// Source of the datagram a worker sends to wake the loop.
@@ -453,7 +482,7 @@ impl<S: QuicService> Listener<S> {
             {
                 break;
             }
-            let (n, peer) = match wait.recv_from(&self.socket, &mut buf) {
+            let (n, peer) = match wait.recv_from(&self.socket.udp, &mut buf) {
                 Ok(received) => received,
                 Err(ref e)
                     if e.kind() == io::ErrorKind::WouldBlock
@@ -468,7 +497,7 @@ impl<S: QuicService> Listener<S> {
             };
             let mut panic_key = None;
             let packet = onetdns_core::isolation::catch_request(|| {
-                self.on_datagram(&buf[..n], peer, &mut panic_key)
+                self.on_datagram(&mut buf[..n], peer, &mut panic_key)
             });
             if packet.is_err() {
                 if let Some(key) = panic_key {
@@ -480,7 +509,7 @@ impl<S: QuicService> Listener<S> {
         // Workers must stop even if sending the closes panics; remaining connections go with this
         // function.
         let _ = onetdns_core::isolation::catch_request(|| {
-            self.table.close_all(&self.socket, now_ms);
+            self.table.close_all(&mut self.socket, now_ms);
         });
         self.pool
             .shutdown_by(self.draining_until.unwrap_or_else(Instant::now));
@@ -492,17 +521,17 @@ impl<S: QuicService> Listener<S> {
     fn maintain(&mut self, drain_starts: bool, done: &mut VecDeque<QueryDone>) -> bool {
         if drain_starts {
             let now_ms = self.now_ms();
-            self.table.go_away(&self.socket, now_ms);
+            self.table.go_away(&mut self.socket, now_ms);
         }
         // Draining once per datagram is what bounds `done` (transports.md).
         self.pool.drain_done(done);
         if !done.is_empty() {
             let now_ms = self.now_ms();
-            self.table.apply_completions(&self.socket, done, now_ms);
+            self.table.apply_completions(&mut self.socket, done, now_ms);
         }
         if self.last_timer.elapsed() >= TIMER_INTERVAL {
             let now_ms = self.now_ms();
-            self.table.drive_timeouts(&self.socket, now_ms);
+            self.table.drive_timeouts(&mut self.socket, now_ms);
             self.last_timer = Instant::now();
         }
         if self.last_sweep.elapsed() >= SWEEP_INTERVAL {
@@ -513,11 +542,12 @@ impl<S: QuicService> Listener<S> {
             return true;
         }
         let now_ms = self.now_ms();
-        self.table.close_finished(&self.socket, now_ms)
+        self.table.close_finished(&mut self.socket, now_ms)
     }
 
-    /// `panic_key` is set to the connection being handled, so a panic drops only that one.
-    fn on_datagram(&mut self, bytes: &[u8], peer: SocketAddr, panic_key: &mut Option<ConnKey>) {
+    /// `panic_key` is set to the connection being handled, so a panic drops only that one. The
+    /// connection opens its packets in `bytes`.
+    fn on_datagram(&mut self, bytes: &mut [u8], peer: SocketAddr, panic_key: &mut Option<ConnKey>) {
         if qworker::is_completion_wake(peer, self.wake_source, bytes) {
             return;
         }
@@ -570,7 +600,7 @@ impl<S: QuicService> Listener<S> {
     }
 
     /// Hands the datagram to connection `key` and dispatches the requests it completed.
-    fn receive(&mut self, key: ConnKey, bytes: &[u8], peer: SocketAddr, now: Instant) {
+    fn receive(&mut self, key: ConnKey, bytes: &mut [u8], peer: SocketAddr, now: Instant) {
         let now_ms = self.now_ms();
         let Some(entry) = self.table.conns.get_mut(&key) else {
             return;
@@ -592,8 +622,8 @@ impl<S: QuicService> Listener<S> {
             ConnState::Closing(period) => {
                 if let Some(datagram) = period.answer(bytes.len()) {
                     send_datagram(
-                        &self.socket,
-                        &datagram,
+                        &self.socket.udp,
+                        datagram,
                         entry.peer,
                         S::NAME,
                         "send_datagram",
@@ -627,7 +657,7 @@ impl<S: QuicService> Listener<S> {
                 self.service.dispatch(conn, &mut intake);
             }
         }
-        if !entry.settle::<S>(&self.socket, "send_datagram") {
+        if !entry.settle::<S>(&mut self.socket, "send_datagram") {
             self.table.retire(key);
         }
     }
@@ -693,7 +723,13 @@ impl<S: QuicService> Listener<S> {
             .then(|| self.reset_key.reset_for(dcid, bytes.len()))
             .flatten()
         {
-            send_datagram(&self.socket, &reset, peer, S::NAME, "send_stateless_reset");
+            send_datagram(
+                &self.socket.udp,
+                &reset,
+                peer,
+                S::NAME,
+                "send_stateless_reset",
+            );
         }
     }
 
@@ -704,7 +740,7 @@ impl<S: QuicService> Listener<S> {
             self.retry_key
                 .issue(peer.ip(), header.dcid, &retry_cid, onetdns_core::unix_now());
         let retry = build_retry(header.dcid, header.scid, &retry_cid, &token);
-        send_datagram(&self.socket, &retry, peer, S::NAME, "send_retry");
+        send_datagram(&self.socket.udp, &retry, peer, S::NAME, "send_retry");
     }
 
     /// Opens the connection a Retry token admitted, with as many streams and as much data as its

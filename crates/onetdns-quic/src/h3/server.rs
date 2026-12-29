@@ -133,7 +133,7 @@ impl H3Connection {
     /// returned; the QUIC layer has already reported its own errors. A datagram for a closed
     /// connection goes to the QUIC layer only: closing ends every stream, so their requests cannot
     /// be answered.
-    pub fn recv_datagram(&mut self, dg: &[u8]) -> Result<(), QuicError> {
+    pub fn recv_datagram(&mut self, dg: &mut [u8]) -> Result<(), QuicError> {
         self.conn.recv_datagram(dg)?;
         if self.conn.is_closed() {
             return Ok(());
@@ -264,8 +264,21 @@ impl H3Connection {
             .send_stream_owned(id, encode_message(lines, &[]), true)
     }
 
-    pub fn next_datagram(&mut self) -> Option<Vec<u8>> {
-        self.conn.next_datagram()
+    /// See [`Connection::next_datagram`].
+    pub fn next_datagram(&mut self, out: &mut Vec<u8>) -> bool {
+        self.conn.next_datagram(out)
+    }
+
+    /// The next datagram in a buffer of its own.
+    #[cfg(test)]
+    pub(crate) fn take_datagram(&mut self) -> Option<Vec<u8>> {
+        self.conn.take_datagram()
+    }
+
+    /// Takes a copy of `dg` in, so the caller keeps it as it was.
+    #[cfg(test)]
+    pub(crate) fn recv_copy(&mut self, dg: &[u8]) -> Result<(), QuicError> {
+        self.recv_datagram(&mut dg.to_vec())
     }
 
     pub fn is_handshake_complete(&self) -> bool {

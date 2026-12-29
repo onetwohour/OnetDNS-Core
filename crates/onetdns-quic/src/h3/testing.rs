@@ -93,12 +93,12 @@ pub(super) fn h3_pair() -> (H3Client, H3Connection) {
 pub(super) fn pump_h3(client: &mut H3Client, server: &mut H3Connection) {
     for _ in 0..30 {
         let mut moved = false;
-        while let Some(dg) = client.next_datagram() {
-            server.recv_datagram(&dg).unwrap();
+        while let Some(dg) = client.take_datagram() {
+            server.recv_copy(&dg).unwrap();
             moved = true;
         }
-        while let Some(dg) = server.next_datagram() {
-            client.recv_datagram(&dg).unwrap();
+        while let Some(dg) = server.take_datagram() {
+            client.recv_copy(&dg).unwrap();
             moved = true;
         }
         if !moved {

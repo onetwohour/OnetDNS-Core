@@ -197,8 +197,8 @@ fn an_h3_client_keeps_room_for_every_response() {
             id
         })
         .collect();
-    while let Some(dg) = client.next_datagram() {
-        server.recv_datagram(&dg).unwrap();
+    while let Some(dg) = client.take_datagram() {
+        server.recv_copy(&dg).unwrap();
     }
     for &id in &asked {
         client
@@ -207,8 +207,8 @@ fn an_h3_client_keeps_room_for_every_response() {
             .unwrap();
     }
     // The server's acknowledgment of the requests makes the client take the data.
-    while let Some(dg) = server.next_datagram() {
-        client.recv_datagram(&dg).unwrap();
+    while let Some(dg) = server.take_datagram() {
+        client.recv_copy(&dg).unwrap();
     }
     assert_room(&client, 3);
 }
@@ -278,7 +278,7 @@ fn unacknowledged_answers_are_taken_and_counted() {
     let answers = 4096u64;
     for id in (0..answers).map(|n| n << 2) {
         client.send_stream(id, &[0x5a; 30], true).unwrap();
-        while client.next_datagram().is_some() {}
+        while client.take_datagram().is_some() {}
     }
 
     assert!(!client.send_streams.has_unsent());
@@ -499,8 +499,8 @@ fn loopback_doq_query_response() {
 
     let dns_query = b"\xAB\xCD QUERY-DNS-MESSAGE-BYTES";
     client.send_dns_message(0, dns_query).unwrap();
-    while let Some(dg) = client.next_datagram() {
-        server.recv_datagram(&dg).unwrap();
+    while let Some(dg) = client.take_datagram() {
+        server.recv_copy(&dg).unwrap();
     }
 
     let reqs = server.take_stream_requests();
@@ -510,8 +510,8 @@ fn loopback_doq_query_response() {
 
     let dns_resp = b"\xAB\xCD RESPONSE-DNS-MESSAGE";
     server.send_dns_message(0, dns_resp).unwrap();
-    while let Some(dg) = server.next_datagram() {
-        client.recv_datagram(&dg).unwrap();
+    while let Some(dg) = server.take_datagram() {
+        client.recv_copy(&dg).unwrap();
     }
     let resps = client.take_stream_requests();
     assert_eq!(resps.len(), 1);
@@ -546,13 +546,13 @@ fn request_credit_is_never_sent_alone() {
     };
 
     client.send_dns_message(0, b"query").unwrap();
-    while let Some(datagram) = client.next_datagram() {
-        server.recv_datagram(&datagram).unwrap();
+    while let Some(datagram) = client.take_datagram() {
+        server.recv_copy(&datagram).unwrap();
     }
     assert_eq!(server.take_stream_requests(), vec![(0, b"query".to_vec())]);
     server.allow_peer_streams(1);
     server.allow_peer_data(window);
-    let acknowledgment: Vec<_> = std::iter::from_fn(|| server.next_datagram()).collect();
+    let acknowledgment: Vec<_> = std::iter::from_fn(|| server.take_datagram()).collect();
     assert_eq!(
         acknowledgment.len(),
         1,
@@ -575,7 +575,7 @@ fn request_credit_is_never_sent_alone() {
     server.send_dns_message(0, b"response").unwrap();
     server.allow_peer_streams(1);
     server.allow_peer_data(window);
-    let response: Vec<_> = std::iter::from_fn(|| server.next_datagram()).collect();
+    let response: Vec<_> = std::iter::from_fn(|| server.take_datagram()).collect();
     assert_eq!(response.len(), 1);
     assert!(
         sent(&server, |frame| matches!(
@@ -585,20 +585,20 @@ fn request_credit_is_never_sent_alone() {
         "응답과 함께 스트림을 돌려주지 않았다"
     );
     for datagram in acknowledgment.iter().chain(&response) {
-        client.recv_datagram(datagram).unwrap();
+        client.recv_copy(datagram).unwrap();
     }
     pump(&mut client, &mut server);
 
     client.send_dns_message(4, b"query").unwrap();
-    while let Some(datagram) = client.next_datagram() {
-        server.recv_datagram(&datagram).unwrap();
+    while let Some(datagram) = client.take_datagram() {
+        server.recv_copy(&datagram).unwrap();
     }
     assert_eq!(server.take_stream_requests(), vec![(4, b"query".to_vec())]);
     server.send_dns_message(4, b"response").unwrap();
     server.allow_peer_streams(1);
     server.allow_peer_data(window);
     assert_eq!(
-        std::iter::from_fn(|| server.next_datagram()).count(),
+        std::iter::from_fn(|| server.take_datagram()).count(),
         1,
         "확인, 흐름 제어 갱신, 작은 응답은 한 패킷이어야 한다"
     );
@@ -1080,12 +1080,12 @@ fn reset_stream_releases_credit_once_and_reports_cancellation() {
 fn stop_sending_drops_stream_frames_waiting_to_be_resent() {
     let (mut client, mut server) = established_doq_pair();
     client.send_dns_message(0, b"query").unwrap();
-    while let Some(datagram) = client.next_datagram() {
-        server.recv_datagram(&datagram).unwrap();
+    while let Some(datagram) = client.take_datagram() {
+        server.recv_copy(&datagram).unwrap();
     }
     server.take_stream_requests();
     server.send_stream(0, b"queued", false).unwrap();
-    while server.next_datagram().is_some() {}
+    while server.take_datagram().is_some() {}
     let space = &mut server.spaces[APP];
     let mut lost = Vec::new();
     space
@@ -1107,9 +1107,9 @@ fn stop_sending_drops_stream_frames_waiting_to_be_resent() {
         },
     );
     server
-        .recv_datagram(&forge_packet(&mut client, APP, &payload))
+        .recv_copy(&forge_packet(&mut client, APP, &payload))
         .unwrap();
-    while server.next_datagram().is_some() {}
+    while server.take_datagram().is_some() {}
 
     assert!(sent_ranges(&server, 0).is_empty());
     assert!(sent_frames(&server).contains(
@@ -1418,7 +1418,7 @@ fn peer_streams_are_held_to_the_limit_actually_sent() {
                     final_size: 0,
                 },
             );
-            server.recv_datagram(&forge_packet(client, APP, &payload))?;
+            server.recv_copy(&forge_packet(client, APP, &payload))?;
             server.take_resets();
             server.allow_peer_streams(limit);
         }
@@ -1442,7 +1442,6 @@ fn peer_streams_are_held_to_the_limit_actually_sent() {
 
     server.bytes_in_flight = 0;
     server.flush();
-    while server.next_datagram().is_some() {}
     assert_eq!(
         max_streams_queued(&server),
         0,

@@ -1,7 +1,7 @@
 //! The connections one listener holds: open ones, and closing ones that still answer late packets.
 
 use std::collections::{HashMap, VecDeque};
-use std::net::{SocketAddr, UdpSocket};
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -12,7 +12,7 @@ use onetdns_proto::wire::MAX_DNS_WIRE_LEN;
 use onetdns_quic::{ClosePeriod, Connection};
 
 use super::{
-    connection_survives, random_cid, send_datagram, Abandon, ConnKey, QuicService, ServerConn,
+    connection_survives, random_cid, Abandon, ConnKey, QuicService, ServerConn, Socket,
     IDLE_TIMEOUT,
 };
 use crate::transport::observe;
@@ -70,18 +70,6 @@ fn or_most(largest: usize) -> usize {
     }
 }
 
-fn flush<C: ServerConn>(
-    conn: &mut C,
-    peer: SocketAddr,
-    socket: &UdpSocket,
-    name: &'static str,
-    stage: &'static str,
-) {
-    while let Some(datagram) = conn.next_datagram() {
-        send_datagram(socket, &datagram, peer, name, stage);
-    }
-}
-
 impl<C: ServerConn> ConnEntry<C> {
     /// What the entry holds in either state: its slot in the table and its lease.
     pub(super) const KEPT: usize = map_entry_bytes::<(ConnKey, Self)>() + LEASE_BYTES;
@@ -123,7 +111,7 @@ impl<C: ServerConn> ConnEntry<C> {
     /// it.
     pub(super) fn settle<S: QuicService<Conn = C>>(
         &mut self,
-        socket: &UdpSocket,
+        socket: &mut Socket,
         stage: &'static str,
     ) -> bool {
         let ConnState::Open(conn) = &mut self.state else {
@@ -134,7 +122,7 @@ impl<C: ServerConn> ConnEntry<C> {
         conn.allow_peer_streams(open);
         let unfinished = conn.untaken_stream_bytes();
         conn.allow_peer_data(Self::data_room(open, self.largest, unfinished));
-        flush(&mut **conn, self.peer, socket, S::NAME, stage);
+        socket.flush(&mut **conn, self.peer, S::NAME, stage);
         if !self.memory.refresh(Self::holds(conn)) {
             observe::record_error(
                 S::NAME,
@@ -143,7 +131,7 @@ impl<C: ServerConn> ConnEntry<C> {
                 "QUIC connection holds more than its share of the full memory budget",
             );
             S::abandon(conn, Abandon::ExcessiveLoad);
-            flush(&mut **conn, self.peer, socket, S::NAME, stage);
+            socket.flush(&mut **conn, self.peer, S::NAME, stage);
         }
         !conn.is_closed()
     }
@@ -225,7 +213,7 @@ impl<S: QuicService> ConnTable<S> {
     /// early.
     pub(super) fn apply_completions(
         &mut self,
-        socket: &UdpSocket,
+        socket: &mut Socket,
         done: &mut VecDeque<QueryDone>,
         now_ms: u64,
     ) {
@@ -265,7 +253,7 @@ impl<S: QuicService> ConnTable<S> {
     /// Runs due retransmissions and drops connections whose closing period ended. Each connection
     /// closed for its share gives its memory back before the next is checked, so a spent budget
     /// closes only as many as bring it back within its limit.
-    pub(super) fn drive_timeouts(&mut self, socket: &UdpSocket, now_ms: u64) {
+    pub(super) fn drive_timeouts(&mut self, socket: &mut Socket, now_ms: u64) {
         self.conns.retain(|_, entry| match &mut entry.state {
             ConnState::Open(conn) => {
                 conn.set_now(now_ms);
@@ -279,7 +267,7 @@ impl<S: QuicService> ConnTable<S> {
 
     /// Tells every open connection's peer that new requests will not be processed, closing the
     /// connection where that cannot be said.
-    pub(super) fn go_away(&mut self, socket: &UdpSocket, now_ms: u64) {
+    pub(super) fn go_away(&mut self, socket: &mut Socket, now_ms: u64) {
         let mut closed = Vec::new();
         for (key, entry) in self.conns.iter_mut() {
             let ConnState::Open(conn) = &mut entry.state else {
@@ -301,7 +289,7 @@ impl<S: QuicService> ConnTable<S> {
     /// Closes the open connections with no query in flight and every answer acknowledged: one the
     /// congestion window holds back, or one in a lost packet, would go with the connection. Returns
     /// whether any stays open.
-    pub(super) fn close_finished(&mut self, socket: &UdpSocket, now_ms: u64) -> bool {
+    pub(super) fn close_finished(&mut self, socket: &mut Socket, now_ms: u64) -> bool {
         let mut closed = Vec::new();
         let mut open = false;
         for (key, entry) in self.conns.iter_mut() {
@@ -314,7 +302,7 @@ impl<S: QuicService> ConnTable<S> {
             }
             conn.set_now(now_ms);
             S::abandon(conn, Abandon::Shutdown);
-            flush(&mut **conn, entry.peer, socket, S::NAME, "shutdown_send");
+            socket.flush(&mut **conn, entry.peer, S::NAME, "shutdown_send");
             closed.push(*key);
         }
         for key in closed {
@@ -327,12 +315,12 @@ impl<S: QuicService> ConnTable<S> {
     /// period. A late packet then draws a stateless reset from the next listener instead of the
     /// close again; both tell the client the connection is gone. Without the close, clients would
     /// wait for their idle timeout.
-    pub(super) fn close_all(&mut self, socket: &UdpSocket, now_ms: u64) {
+    pub(super) fn close_all(&mut self, socket: &mut Socket, now_ms: u64) {
         for entry in self.conns.values_mut() {
             if let ConnState::Open(conn) = &mut entry.state {
                 conn.set_now(now_ms);
                 S::abandon(conn, Abandon::Shutdown);
-                flush(&mut **conn, entry.peer, socket, S::NAME, "shutdown_send");
+                socket.flush(&mut **conn, entry.peer, S::NAME, "shutdown_send");
             }
         }
         self.clear();

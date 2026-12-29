@@ -20,7 +20,6 @@ pub use close::{ClosePeriod, PeerClose};
 pub use error::{QuicDiagnostic, QuicError};
 pub use limits::{MAX_RECV_UDP_PAYLOAD, MIN_INITIAL_DATAGRAM};
 
-use std::collections::VecDeque;
 use std::sync::Arc;
 
 use onetdns_core::memory::CountedMap;
@@ -155,12 +154,13 @@ pub struct Connection {
     closed: bool,
     /// None means a closed connection can be dropped at once.
     close_period: Option<ClosePeriod>,
+    /// The close datagram waits to go out once more.
+    close_owed: bool,
     diagnostic: Option<QuicDiagnostic>,
     peer_close: Option<PeerClose>,
     peer_tp: Option<TransportParams>,
     alpn: Option<Vec<u8>>,
     client_auth_identity: Option<Arc<str>>,
-    out_datagrams: VecDeque<Vec<u8>>,
 
     out_frames_app: FrameQueue,
     /// Frames a newer value replaces: MAX_DATA, MAX_STREAMS, MAX_STREAM_DATA and PATH_RESPONSE.
@@ -246,6 +246,10 @@ pub struct Connection {
 
     /// Consecutive PTO expirations; each doubles the next deadline.
     pto_count: u32,
+    /// Packets the next datagrams may send past the congestion window, which a PTO sets. A probe
+    /// held by the window would stall recovery: the window opens only on acknowledgments, which
+    /// come only after a probe goes out.
+    probes: u8,
 
     cwnd: u64,
 
@@ -327,12 +331,12 @@ impl Connection {
             handshake_early_accepted: false,
             closed: !cid_valid,
             close_period: None,
+            close_owed: false,
             diagnostic: None,
             peer_close: None,
             peer_tp: None,
             alpn: None,
             client_auth_identity: None,
-            out_datagrams: VecDeque::new(),
             out_frames_app: FrameQueue::default(),
             out_limits: FrameQueue::default(),
             streams: CountedMap::default(),
@@ -376,6 +380,7 @@ impl Connection {
             min_rtt_ms: u64::MAX,
             latest_rtt_ms: 0,
             pto_count: 0,
+            probes: 0,
             cwnd: INITIAL_WINDOW,
             ssthresh: u64::MAX,
             bytes_in_flight: 0,
@@ -443,12 +448,12 @@ impl Connection {
             handshake_early_accepted: false,
             closed: false,
             close_period: None,
+            close_owed: false,
             diagnostic: None,
             peer_close: None,
             peer_tp: None,
             alpn: None,
             client_auth_identity: None,
-            out_datagrams: VecDeque::new(),
             out_frames_app: FrameQueue::default(),
             out_limits: FrameQueue::default(),
             streams: CountedMap::default(),
@@ -496,6 +501,7 @@ impl Connection {
             min_rtt_ms: u64::MAX,
             latest_rtt_ms: 0,
             pto_count: 0,
+            probes: 0,
             cwnd: INITIAL_WINDOW,
             ssthresh: u64::MAX,
             bytes_in_flight: 0,

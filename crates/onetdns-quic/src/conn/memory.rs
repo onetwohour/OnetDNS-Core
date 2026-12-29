@@ -89,14 +89,6 @@ impl Connection {
             )
             .saturating_add(self.alpn.as_ref().map_or(0, Vec::capacity))
             .saturating_add(self.client_auth_identity.as_ref().map_or(0, |id| id.len()))
-            .saturating_add(
-                self.out_datagrams
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<Vec<u8>>()),
-            )
-            .saturating_add(self.out_datagrams.iter().fold(0usize, |sum, datagram| {
-                sum.saturating_add(datagram.capacity())
-            }))
             .saturating_add(self.out_frames_app.retained_bytes())
             .saturating_add(self.out_limits.retained_bytes())
             .saturating_add(self.streams.held())
@@ -192,8 +184,8 @@ mod tests {
             TransportParams::server_defaults(),
         )
         .unwrap();
-        let initial = client.next_datagram().unwrap();
-        server.recv_datagram(&initial).unwrap();
+        let initial = client.take_datagram().unwrap();
+        server.recv_copy(&initial).unwrap();
 
         assert!(
             server.cfg_server.is_none(),

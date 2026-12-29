@@ -306,14 +306,16 @@ mod tests {
             if blackout.is_zero() || !asked {
                 client.on_timeout(now_ms);
             }
-            while let Some(dg) = client.next_datagram() {
+            let mut dg = Vec::new();
+            while client.next_datagram(&mut dg) {
                 sock.send_to(&dg, server).unwrap();
             }
             if client.is_handshake_complete() && !asked {
                 client.send_dns_message(0, &query).unwrap();
                 asked = true;
                 blackout_started = Some(Instant::now());
-                while let Some(dg) = client.next_datagram() {
+                let mut dg = Vec::new();
+                while client.next_datagram(&mut dg) {
                     sock.send_to(&dg, server).unwrap();
                 }
             }
@@ -327,7 +329,7 @@ mod tests {
                     if blackout_started.is_some_and(|started| started.elapsed() < blackout) {
                         continue;
                     }
-                    client.recv_datagram(&b[..n]).unwrap();
+                    client.recv_datagram(&mut b[..n]).unwrap();
                 }
                 Err(_) => {}
             }
@@ -384,9 +386,11 @@ mod tests {
         // Connected, so a datagram another test's server sends to a port this socket took over is
         // not taken for an answer.
         let sock = onetdns_core::udp::connect(listener.addr()).unwrap();
-        let initial = client
-            .next_datagram()
-            .expect("클라이언트가 첫 패킷을 만들지 않았습니다");
+        let mut initial = Vec::new();
+        assert!(
+            client.next_datagram(&mut initial),
+            "클라이언트가 첫 패킷을 만들지 않았습니다"
+        );
         sock.send(&initial).unwrap();
         let wait = RecvWait::new(wait);
         wait.install(&sock).unwrap();
@@ -456,11 +460,12 @@ mod tests {
             let now_ms = clock.elapsed().as_millis() as u64;
             client.set_now(now_ms);
             client.on_timeout(now_ms);
-            while let Some(dg) = client.next_datagram() {
+            let mut dg = Vec::new();
+            while client.next_datagram(&mut dg) {
                 sock.send_to(&dg, listener.addr()).unwrap();
             }
             if let Ok((n, _)) = wait.recv_from(&sock, &mut b) {
-                client.recv_datagram(&b[..n]).unwrap();
+                client.recv_datagram(&mut b[..n]).unwrap();
             }
         }
         let close = client
@@ -530,7 +535,8 @@ mod tests {
                 client.send_dns_message(0, &query).unwrap();
                 asked_at = Some(Instant::now());
             }
-            while let Some(dg) = client.next_datagram() {
+            let mut dg = Vec::new();
+            while client.next_datagram(&mut dg) {
                 let _ = sock.send_to(&dg, server);
             }
             // The upstream holds the query for 400 ms, so it is in flight when the listener stops.
@@ -541,7 +547,7 @@ mod tests {
             }
             answered |= !client.take_stream_requests().is_empty();
             if let Ok((n, _)) = wait.recv_from(&sock, &mut b) {
-                let _ = client.recv_datagram(&b[..n]);
+                let _ = client.recv_datagram(&mut b[..n]);
             }
         }
         answered |= !client.take_stream_requests().is_empty();

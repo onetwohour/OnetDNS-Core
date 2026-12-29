@@ -38,8 +38,8 @@ fn closing_tells_the_peer_why() {
     server.close(0x2, "malformed DNS message");
     assert!(server.is_closed());
     let mut delivered = false;
-    while let Some(dg) = server.next_datagram() {
-        client.recv_datagram(&dg).expect("client recv");
+    while let Some(dg) = server.take_datagram() {
+        client.recv_copy(&dg).expect("client recv");
         delivered = true;
     }
     assert!(delivered, "닫으면서 아무것도 내보내지 않았습니다");
@@ -51,7 +51,7 @@ fn closing_tells_the_peer_why() {
 
     // A second call sends nothing more.
     server.close(0x2, "again");
-    assert!(server.next_datagram().is_none());
+    assert!(server.take_datagram().is_none());
 }
 
 #[test]
@@ -90,8 +90,8 @@ fn closing_is_not_held_back_by_the_congestion_window() {
         "닫은 연결이 다시는 보내지 못할 출력을 붙들고 있습니다"
     );
     let mut delivered = false;
-    while let Some(dg) = server.next_datagram() {
-        let _ = client.recv_datagram(&dg);
+    while let Some(dg) = server.take_datagram() {
+        let _ = client.recv_copy(&dg);
         delivered = true;
     }
     assert!(delivered, "윈도우가 찼다고 종료 사유를 삼켰습니다");
@@ -151,12 +151,12 @@ fn tls_rejection_reaches_the_peer_as_a_crypto_error() {
         TransportParams::server_defaults(),
     )
     .unwrap();
-    while let Some(dg) = client.next_datagram() {
-        server.recv_datagram(&dg).unwrap();
+    while let Some(dg) = client.take_datagram() {
+        server.recv_copy(&dg).unwrap();
     }
     let mut rejected = None;
-    while let Some(dg) = server.next_datagram() {
-        if let Err(error) = client.recv_datagram(&dg) {
+    while let Some(dg) = server.take_datagram() {
+        if let Err(error) = client.recv_copy(&dg) {
             rejected = Some(error);
             break;
         }
@@ -165,8 +165,8 @@ fn tls_rejection_reaches_the_peer_as_a_crypto_error() {
     assert!(client.is_closed());
 
     let mut delivered = false;
-    while let Some(dg) = client.next_datagram() {
-        server.recv_datagram(&dg).unwrap();
+    while let Some(dg) = client.take_datagram() {
+        server.recv_copy(&dg).unwrap();
         delivered = true;
     }
     assert!(delivered, "TLS 가 거부한 뒤 아무것도 내보내지 않았습니다");
@@ -200,16 +200,16 @@ fn closing_before_confirmation_uses_every_space_with_keys() {
         TransportParams::server_defaults(),
     )
     .unwrap();
-    while let Some(dg) = client.next_datagram() {
-        server.recv_datagram(&dg).unwrap();
+    while let Some(dg) = client.take_datagram() {
+        server.recv_copy(&dg).unwrap();
     }
-    while let Some(dg) = server.next_datagram() {
-        client.recv_datagram(&dg).unwrap();
+    while let Some(dg) = server.take_datagram() {
+        client.recv_copy(&dg).unwrap();
     }
 
     let mut rejected = None;
-    while let Some(dg) = client.next_datagram() {
-        if let Err(error) = server.recv_datagram(&dg) {
+    while let Some(dg) = client.take_datagram() {
+        if let Err(error) = server.recv_copy(&dg) {
             rejected = Some(error);
             break;
         }
@@ -237,7 +237,7 @@ fn closing_before_confirmation_uses_every_space_with_keys() {
         expected.contains(&"Handshake") && expected.contains(&"1-RTT"),
         "서버가 Handshake 와 1-RTT 키를 갖추지 않아 이 테스트가 재려던 것을 측정하지 못했습니다"
     );
-    let closing: Vec<Vec<u8>> = std::iter::from_fn(|| server.next_datagram()).collect();
+    let closing: Vec<Vec<u8>> = std::iter::from_fn(|| server.take_datagram()).collect();
     let kinds: Vec<&str> = closing.iter().flat_map(|dg| packet_kinds(dg)).collect();
     assert_eq!(kinds, expected);
     let stray: Vec<Frame> = closing
@@ -256,7 +256,7 @@ fn closing_before_confirmation_uses_every_space_with_keys() {
     );
 
     for dg in &closing {
-        client.recv_datagram(dg).unwrap();
+        client.recv_copy(dg).unwrap();
     }
     assert_eq!(
         client.peer_close().map(|close| close.error_code),
@@ -281,21 +281,21 @@ fn closing_before_the_handshake_conceals_the_application_reason() {
         TransportParams::server_defaults(),
     )
     .unwrap();
-    while let Some(dg) = client.next_datagram() {
-        server.recv_datagram(&dg).unwrap();
+    while let Some(dg) = client.take_datagram() {
+        server.recv_copy(&dg).unwrap();
     }
 
     client.close(0x2, "application detail");
     assert!(client.is_closed());
     let mut delivered = false;
-    while let Some(dg) = client.next_datagram() {
+    while let Some(dg) = client.take_datagram() {
         assert_eq!(packet_kinds(&dg), ["Initial"]);
         assert!(
             dg.len() >= MIN_INITIAL_DATAGRAM,
             "클라이언트가 Initial 종료를 {}바이트 데이터그램으로 보냈습니다",
             dg.len()
         );
-        server.recv_datagram(&dg).unwrap();
+        server.recv_copy(&dg).unwrap();
         delivered = true;
     }
     assert!(delivered, "1-RTT 키가 없다고 종료를 알리지 않았습니다");
@@ -315,14 +315,14 @@ fn closing_before_the_handshake_conceals_the_application_reason() {
 fn closing_endpoint_repeats_its_close_to_late_packets() {
     let (mut client, mut server) = established_doq_pair();
     server.close(0x2, "bye");
-    let close = server.next_datagram().expect("종료 데이터그램이 없습니다");
-    assert!(server.next_datagram().is_none());
+    let close = server.take_datagram().expect("종료 데이터그램이 없습니다");
+    assert!(server.take_datagram().is_none());
 
     let late = vec![0x40; 100];
     let mut answered = Vec::new();
     for _ in 0..8 {
-        server.recv_datagram(&late).unwrap();
-        let replies: Vec<Vec<u8>> = std::iter::from_fn(|| server.next_datagram()).collect();
+        server.recv_copy(&late).unwrap();
+        let replies: Vec<Vec<u8>> = std::iter::from_fn(|| server.take_datagram()).collect();
         assert!(
             replies.iter().all(|reply| *reply == close),
             "처음과 다른 데이터그램으로 답했습니다"
@@ -331,7 +331,7 @@ fn closing_endpoint_repeats_its_close_to_late_packets() {
     }
     assert_eq!(answered, [1, 1, 0, 1, 0, 0, 0, 1]);
 
-    client.recv_datagram(&close).unwrap();
+    client.recv_copy(&close).unwrap();
     assert_eq!(client.peer_close().map(|close| close.error_code), Some(0x2));
 }
 
@@ -341,16 +341,16 @@ fn closing_endpoint_repeats_its_close_to_late_packets() {
 fn closing_replies_stay_within_three_times_the_received_bytes() {
     let (_client, mut server) = established_doq_pair();
     server.close(0x2, "bye");
-    let close = server.next_datagram().expect("종료 데이터그램이 없습니다");
+    let close = server.take_datagram().expect("종료 데이터그램이 없습니다");
     for _ in 0..3 {
-        server.recv_datagram(&[0x40]).unwrap();
+        server.recv_copy(&[0x40]).unwrap();
         assert!(
-            server.next_datagram().is_none(),
+            server.take_datagram().is_none(),
             "받은 양의 세 배보다 많이 보냈습니다"
         );
     }
-    server.recv_datagram(&vec![0x40; close.len()]).unwrap();
-    assert_eq!(server.next_datagram(), Some(close));
+    server.recv_copy(&vec![0x40; close.len()]).unwrap();
+    assert_eq!(server.take_datagram(), Some(close));
 }
 
 #[test]
@@ -359,19 +359,19 @@ fn closing_replies_stay_within_three_times_the_received_bytes() {
 fn draining_endpoint_sends_nothing() {
     let (mut client, mut server) = established_doq_pair();
     server.close(0x2, "bye");
-    let close = server.next_datagram().expect("종료 데이터그램이 없습니다");
+    let close = server.take_datagram().expect("종료 데이터그램이 없습니다");
 
     client.send_dns_message(0, b"\x00\x00 QUERY").unwrap();
-    client.recv_datagram(&close).unwrap();
+    client.recv_copy(&close).unwrap();
     assert!(client.is_closed() && !client.is_terminated());
     assert!(
-        client.next_datagram().is_none(),
+        client.take_datagram().is_none(),
         "쌓여 있던 출력을 보냈습니다"
     );
     for _ in 0..4 {
-        client.recv_datagram(&[0x40; 100]).unwrap();
+        client.recv_copy(&[0x40; 100]).unwrap();
         assert!(
-            client.next_datagram().is_none(),
+            client.take_datagram().is_none(),
             "draining 상태에서 답했습니다"
         );
     }
@@ -386,7 +386,7 @@ fn close_period_ends_after_three_probe_timeouts() {
     server.set_now(1_000);
     let closing = server.base_pto_ms() * 3;
     server.close(0x2, "bye");
-    let close = server.next_datagram().expect("종료 데이터그램이 없습니다");
+    let close = server.take_datagram().expect("종료 데이터그램이 없습니다");
     assert!(!server.is_terminated());
     assert_eq!(server.next_timeout_ms(), Some(1_000 + closing));
     assert!(!server.on_timeout(1_000 + closing - 1));
@@ -394,15 +394,15 @@ fn close_period_ends_after_three_probe_timeouts() {
     assert!(!server.on_timeout(1_000 + closing));
     assert!(server.is_terminated());
     assert_eq!(server.next_timeout_ms(), None);
-    server.recv_datagram(&[0x40; 100]).unwrap();
+    server.recv_copy(&[0x40; 100]).unwrap();
     assert!(
-        server.next_datagram().is_none(),
+        server.take_datagram().is_none(),
         "기간이 끝난 뒤에도 종료로 답했습니다"
     );
 
     client.set_now(1_000);
     let draining = client.base_pto_ms() * 3;
-    client.recv_datagram(&close).unwrap();
+    client.recv_copy(&close).unwrap();
     assert!(!client.is_terminated());
     client.on_timeout(1_000 + draining - 1);
     assert!(!client.is_terminated());
@@ -426,11 +426,11 @@ fn unconfirmed_pair() -> (Connection, Connection) {
         TransportParams::server_defaults(),
     )
     .unwrap();
-    while let Some(dg) = client.next_datagram() {
-        server.recv_datagram(&dg).unwrap();
+    while let Some(dg) = client.take_datagram() {
+        server.recv_copy(&dg).unwrap();
     }
-    while let Some(dg) = server.next_datagram() {
-        client.recv_datagram(&dg).unwrap();
+    while let Some(dg) = server.take_datagram() {
+        client.recv_copy(&dg).unwrap();
     }
     assert!(
         client.is_handshake_complete()
@@ -470,7 +470,7 @@ fn only_the_close_is_read_from_packets_coalesced_after_a_close() {
             },
         ]),
     ));
-    client.recv_datagram(&datagram).unwrap();
+    client.recv_copy(&datagram).unwrap();
 
     assert!(client.is_closed());
     assert_eq!(
@@ -494,13 +494,13 @@ fn only_the_close_is_read_from_packets_coalesced_after_a_close() {
 fn application_close_before_confirmation_keeps_its_reason() {
     let (mut client, mut server) = unconfirmed_pair();
     server.close(0x2, "application detail");
-    let close = server.next_datagram().expect("종료 데이터그램이 없습니다");
+    let close = server.take_datagram().expect("종료 데이터그램이 없습니다");
     assert!(
         packet_kinds(&close).ends_with(&["Handshake", "1-RTT"]),
         "종료를 Handshake 와 1-RTT 패킷에 함께 싣지 않았습니다: {:?}",
         packet_kinds(&close)
     );
-    client.recv_datagram(&close).unwrap();
+    client.recv_copy(&close).unwrap();
     assert_eq!(
         client.peer_close(),
         Some(&PeerClose {
@@ -553,11 +553,11 @@ fn transport_code_for(payload: &[u8]) -> u64 {
     let (mut client, mut server) = established_doq_pair();
     let datagram = forge_packet(&mut client, APP, payload);
     assert!(
-        server.recv_datagram(&datagram).is_err(),
+        server.recv_copy(&datagram).is_err(),
         "서버가 페이로드를 받아들였습니다"
     );
-    while let Some(dg) = server.next_datagram() {
-        client.recv_datagram(&dg).unwrap();
+    while let Some(dg) = server.take_datagram() {
+        client.recv_copy(&dg).unwrap();
     }
     let close = client.peer_close().expect("종료 사유가 오지 않았습니다");
     assert!(close.frame_type.is_some(), "전송 계층 종료여야 합니다");
@@ -697,9 +697,9 @@ fn close_datagrams_stay_within_the_datagram_limit() {
     let long_reason = "x".repeat(4 * MAX_DATAGRAM);
 
     let (mut client, _) = client_after_longest_retry();
-    while client.next_datagram().is_some() {}
+    while client.take_datagram().is_some() {}
     client.close_on_error(PROTOCOL_VIOLATION, &long_reason);
-    let close = client.next_datagram().expect("종료 데이터그램이 없습니다");
+    let close = client.take_datagram().expect("종료 데이터그램이 없습니다");
     assert_eq!(packet_kinds(&close), ["Initial"]);
     assert!(
         (MIN_INITIAL_DATAGRAM..=MAX_DATAGRAM).contains(&close.len()),
@@ -719,19 +719,19 @@ fn close_datagrams_stay_within_the_datagram_limit() {
         TransportParams::server_defaults(),
     )
     .unwrap();
-    while let Some(dg) = client.next_datagram() {
-        server.recv_datagram(&dg).unwrap();
+    while let Some(dg) = client.take_datagram() {
+        server.recv_copy(&dg).unwrap();
     }
-    while server.next_datagram().is_some() {}
+    while server.take_datagram().is_some() {}
     server.close_on_error(PROTOCOL_VIOLATION, &long_reason);
-    let close = server.next_datagram().expect("종료 데이터그램이 없습니다");
+    let close = server.take_datagram().expect("종료 데이터그램이 없습니다");
     assert_eq!(packet_kinds(&close), ["Initial", "Handshake", "1-RTT"]);
     assert!(
         close.len() <= MAX_DATAGRAM,
         "서버가 {}바이트 종료 데이터그램을 보냈습니다",
         close.len()
     );
-    client.recv_datagram(&close).unwrap();
+    client.recv_copy(&close).unwrap();
     let reason = client.peer_close().map(|close| close.reason.clone());
     assert_eq!(reason, Some(vec![b'x'; MAX_CLOSE_REASON]));
 }
@@ -747,9 +747,9 @@ fn short_client_close_is_padded_to_exactly_the_minimum() {
         TransportParams::server_defaults(),
     )
     .unwrap();
-    while client.next_datagram().is_some() {}
+    while client.take_datagram().is_some() {}
     client.close(0x2, "");
-    let close = client.next_datagram().expect("종료 데이터그램이 없습니다");
+    let close = client.take_datagram().expect("종료 데이터그램이 없습니다");
     assert_eq!(close.len(), MIN_INITIAL_DATAGRAM);
 }
 

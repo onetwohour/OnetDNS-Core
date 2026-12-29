@@ -7,7 +7,7 @@ use onetdns_tls::msg::consts::TLS_AES_128_GCM_SHA256;
 use onetdns_tls::{ClientConfig, ServerConfig};
 use p256::pkcs8::DecodePrivateKey;
 
-use crate::conn::{Connection, APP, HANDSHAKE, INITIAL};
+use crate::conn::{Connection, QuicError, APP, HANDSHAKE, INITIAL};
 use crate::frame::{self, Frame};
 use crate::packet::{self, ptype, MAX_RETRY_TOKEN};
 use crate::params::TransportParams;
@@ -45,15 +45,34 @@ pub(super) fn client_cfg(alpn: Vec<Vec<u8>>) -> ClientConfig {
     }
 }
 
+impl Connection {
+    /// The next datagram in a buffer of its own.
+    pub(crate) fn take_datagram(&mut self) -> Option<Vec<u8>> {
+        let mut out = Vec::new();
+        self.next_datagram(&mut out).then_some(out)
+    }
+
+    /// Takes a copy of `dg` in, so the caller keeps it as it was.
+    pub(crate) fn recv_copy(&mut self, dg: &[u8]) -> Result<(), QuicError> {
+        self.recv_datagram(&mut dg.to_vec())
+    }
+
+    /// Builds every datagram that may go out now and drops them, as if all were lost.
+    pub(crate) fn flush(&mut self) {
+        let mut out = Vec::new();
+        while self.next_datagram(&mut out) {}
+    }
+}
+
 pub(crate) fn pump(client: &mut Connection, server: &mut Connection) {
     for _ in 0..20 {
         let mut moved = false;
-        while let Some(dg) = client.next_datagram() {
-            server.recv_datagram(&dg).expect("server recv");
+        while let Some(dg) = client.take_datagram() {
+            server.recv_copy(&dg).expect("server recv");
             moved = true;
         }
-        while let Some(dg) = server.next_datagram() {
-            client.recv_datagram(&dg).expect("client recv");
+        while let Some(dg) = server.take_datagram() {
+            client.recv_copy(&dg).expect("client recv");
             moved = true;
         }
         if !moved {
@@ -92,11 +111,13 @@ pub(super) fn packet_kinds(dg: &[u8]) -> Vec<&'static str> {
 /// shows only with the sender's keys.
 pub(super) fn sent_packets(sender: &Connection, dg: &[u8]) -> Vec<(usize, Vec<Frame>)> {
     let mut packets = Vec::new();
-    let mut rest = dg;
-    while let Some(&first) = rest.first() {
+    let mut opened = dg.to_vec();
+    let mut pos = 0;
+    while let Some(&first) = opened.get(pos) {
         if first & 0x40 == 0 {
             break;
         }
+        let rest = &mut opened[pos..];
         let (space, payload) = if first & 0x80 == 0 {
             let keys = sender.spaces[APP]
                 .send_keys
@@ -111,7 +132,7 @@ pub(super) fn sent_packets(sender: &Connection, dg: &[u8]) -> Vec<(usize, Vec<Fr
                 0,
             )
             .expect("1-RTT 패킷을 풀지 못했습니다");
-            rest = &[];
+            pos = dg.len();
             (APP, pkt.payload)
         } else {
             let space = if (first & 0x30) >> 4 == ptype::INITIAL {
@@ -124,12 +145,12 @@ pub(super) fn sent_packets(sender: &Connection, dg: &[u8]) -> Vec<(usize, Vec<Fr
                 .send_keys
                 .as_ref()
                 .expect("긴 헤더 송신 키가 없습니다");
-            let pkt = packet::unprotect_long(keys, &rest[..len], 0)
+            let pkt = packet::unprotect_long(keys, &mut rest[..len], 0)
                 .expect("긴 헤더 패킷을 풀지 못했습니다");
-            rest = &rest[len..];
+            pos += len;
             (space, pkt.payload)
         };
-        let frames = frame::parse(&payload).expect("프레임을 읽지 못했습니다");
+        let frames = frame::parse(payload).expect("프레임을 읽지 못했습니다");
         packets.push((space, frames));
     }
     packets
@@ -211,12 +232,12 @@ pub(super) fn client_after_longest_retry() -> (Connection, Vec<u8>) {
         TransportParams::server_defaults(),
     )
     .unwrap();
-    let first = client.next_datagram().expect("첫 Initial 이 없습니다");
-    while client.next_datagram().is_some() {}
+    let first = client.take_datagram().expect("첫 Initial 이 없습니다");
+    while client.take_datagram().is_some() {}
     let header = crate::retry::parse_initial_header(&first).expect("Initial 파싱");
     let token = vec![0xab; MAX_RETRY_TOKEN];
     let retry = crate::retry::build_retry(header.dcid, header.scid, b"RETRYCID", &token);
-    client.recv_datagram(&retry).unwrap();
+    client.recv_copy(&retry).unwrap();
     (client, token)
 }
 
@@ -266,12 +287,12 @@ pub(crate) fn established_doq_pair() -> (Connection, Connection) {
 /// Also relays the server's acknowledgment back to the client.
 pub(super) fn deliver_query(client: &mut Connection, server: &mut Connection, stream: u64) {
     client.send_dns_message(stream, b"\x00\x00 QUERY").unwrap();
-    while let Some(dg) = client.next_datagram() {
-        server.recv_datagram(&dg).unwrap();
+    while let Some(dg) = client.take_datagram() {
+        server.recv_copy(&dg).unwrap();
     }
     assert_eq!(server.take_stream_requests().len(), 1);
-    while let Some(dg) = server.next_datagram() {
-        client.recv_datagram(&dg).unwrap();
+    while let Some(dg) = server.take_datagram() {
+        client.recv_copy(&dg).unwrap();
     }
 }
 

@@ -71,15 +71,15 @@ impl Connection {
         }
     }
 
-    /// Writes an Initial or Handshake packet into `dg`. `probe` counts the probe packets left that
-    /// may exceed the congestion window; one is used when this packet does.
-    fn build_long_packet(&mut self, space: usize, dg: &mut Datagram, probe: &mut u8) -> Built {
+    /// Writes an Initial or Handshake packet into `dg`, saying whether it did. A packet past the
+    /// congestion window uses one of the probes.
+    fn build_long_packet(&mut self, space: usize, dg: &mut Datagram) -> bool {
         let window_open = self.can_send_new();
         let state = &self.spaces[space];
-        let has_frames =
-            (window_open || *probe > 0) && !(state.rtx.is_empty() && state.out_crypto.is_empty());
+        let has_frames = (window_open || self.probes > 0)
+            && !(state.rtx.is_empty() && state.out_crypto.is_empty());
         if state.send_keys.is_none() || !(state.ack_pending || has_frames) {
-            return Built::Nothing;
+            return false;
         }
         let kind = if space == INITIAL {
             ptype::INITIAL
@@ -93,11 +93,11 @@ impl Connection {
         };
         let mut rtx_frames: Vec<OutFrame> = Vec::new();
         let mut ack_eliciting = false;
-        self.append_ack(space, &mut dg.buf, FRAMES_END);
+        self.append_ack(space, dg.buf, FRAMES_END);
         if has_frames {
             append_queued_frames(
                 &mut self.spaces[space].rtx,
-                &mut dg.buf,
+                dg.buf,
                 &mut rtx_frames,
                 &mut ack_eliciting,
                 FRAMES_END,
@@ -105,7 +105,7 @@ impl Connection {
             );
             append_crypto_chunk(
                 &mut self.spaces[space],
-                &mut dg.buf,
+                dg.buf,
                 &mut rtx_frames,
                 &mut ack_eliciting,
                 FRAMES_END,
@@ -115,36 +115,37 @@ impl Connection {
             return dg.abandon(start);
         }
         let keys = self.spaces[space].send_keys.as_ref();
-        packet::seal(keys.expect("Checked above"), &mut dg.buf, &packet);
+        packet::seal(keys.expect("Checked above"), dg.buf, &packet);
         self.spaces[space].next_pn += 1;
         // RFC 9000 has a client pad every datagram carrying an Initial, and a server only those
         // carrying an ack-eliciting one.
         dg.padded |= space == INITIAL && (ack_eliciting || self.role == Role::Client);
         if ack_eliciting && !window_open {
-            *probe = probe.saturating_sub(1);
+            self.probes = self.probes.saturating_sub(1);
         }
         let len = (dg.buf.len() - start) as u64;
         self.track_sent(space, packet.pn(), ack_eliciting, len, rtx_frames);
-        Built::Packet
+        true
     }
 
-    /// Writes a 1-RTT packet into `dg`; `probe` works as in build_long_packet.
-    fn build_short_packet(&mut self, dg: &mut Datagram, probe: &mut u8) -> Built {
+    /// Writes a 1-RTT packet into `dg`, saying whether it did; probes work as in
+    /// build_long_packet.
+    fn build_short_packet(&mut self, dg: &mut Datagram) -> bool {
         let window_open = self.can_send_new();
         let state = &self.spaces[APP];
-        let has_frames = (window_open || *probe > 0)
+        let has_frames = (window_open || self.probes > 0)
             && !(state.rtx.is_empty()
                 && state.out_crypto.is_empty()
                 && self.out_limits.is_empty()
                 && self.out_frames_app.is_empty()
                 && !self.send_streams.has_turn());
         if state.send_keys.is_none() || !(state.ack_pending || has_frames) {
-            return Built::Nothing;
+            return false;
         }
         if !self.one_rtt_key_ready() {
             // RFC 9001 has a connection stop once its key may seal no more packets.
             self.enter_draining();
-            return Built::Nothing;
+            return false;
         }
         let start = dg.buf.len();
         if dg.padded {
@@ -156,11 +157,11 @@ impl Connection {
         };
         let mut rtx_frames: Vec<OutFrame> = Vec::new();
         let mut ack_eliciting = false;
-        self.append_ack(APP, &mut dg.buf, FRAMES_END);
+        self.append_ack(APP, dg.buf, FRAMES_END);
         if has_frames {
             append_queued_frames(
                 &mut self.spaces[APP].rtx,
-                &mut dg.buf,
+                dg.buf,
                 &mut rtx_frames,
                 &mut ack_eliciting,
                 FRAMES_END,
@@ -168,7 +169,7 @@ impl Connection {
             );
             append_crypto_chunk(
                 &mut self.spaces[APP],
-                &mut dg.buf,
+                dg.buf,
                 &mut rtx_frames,
                 &mut ack_eliciting,
                 FRAMES_END,
@@ -176,23 +177,22 @@ impl Connection {
             for queue in [&mut self.out_limits, &mut self.out_frames_app] {
                 append_queued_frames(
                     queue,
-                    &mut dg.buf,
+                    dg.buf,
                     &mut rtx_frames,
                     &mut ack_eliciting,
                     FRAMES_END,
                     &self.send_streams,
                 );
             }
-            let buf = &mut dg.buf;
-            self.append_stream_frames(buf, &mut rtx_frames, &mut ack_eliciting, FRAMES_END);
+            self.append_stream_frames(dg.buf, &mut rtx_frames, &mut ack_eliciting, FRAMES_END);
         }
         if dg.buf.len() == packet.payload_start() {
             return dg.abandon(start);
         }
-        self.seal_one_rtt(&mut dg.buf, &packet);
+        self.seal_one_rtt(dg.buf, &packet);
         dg.ended = true;
         if ack_eliciting && !window_open {
-            *probe = probe.saturating_sub(1);
+            self.probes = self.probes.saturating_sub(1);
         }
         for frame in &rtx_frames {
             if let OutFrame::Frame(Frame::MaxStreams { uni, max }) = *frame {
@@ -206,15 +206,15 @@ impl Connection {
         }
         let len = (dg.buf.len() - start) as u64;
         self.track_sent(APP, packet.pn(), ack_eliciting, len, rtx_frames);
-        Built::Packet
+        true
     }
 
-    fn build_zero_rtt_packet(&mut self, dg: &mut Datagram) -> Built {
+    fn build_zero_rtt_packet(&mut self, dg: &mut Datagram) -> bool {
         if !self.can_send_early()
             || !self.can_send_new()
             || (self.out_frames_early.is_empty() && !self.send_streams.has_turn())
         {
-            return Built::Nothing;
+            return false;
         }
         let start = dg.buf.len();
         let header = Header::Long {
@@ -230,30 +230,23 @@ impl Connection {
         let mut ack_eliciting = false;
         append_queued_frames(
             &mut self.out_frames_early,
-            &mut dg.buf,
+            dg.buf,
             &mut rtx_frames,
             &mut ack_eliciting,
             FRAMES_END,
             &self.send_streams,
         );
-        let buf = &mut dg.buf;
-        self.append_stream_frames(buf, &mut rtx_frames, &mut ack_eliciting, FRAMES_END);
+        self.append_stream_frames(dg.buf, &mut rtx_frames, &mut ack_eliciting, FRAMES_END);
         if dg.buf.len() == packet.payload_start() {
             return dg.abandon(start);
         }
         let keys = self.early_send_keys.as_ref();
-        packet::seal(keys.expect("can_send_early checked"), &mut dg.buf, &packet);
+        packet::seal(keys.expect("can_send_early checked"), dg.buf, &packet);
         self.spaces[APP].next_pn += 1;
         self.early_sent = true;
         let len = (dg.buf.len() - start) as u64;
         self.track_sent(APP, packet.pn(), ack_eliciting, len, rtx_frames);
-        Built::Packet
-    }
-
-    /// Also drops unsent handshake data.
-    pub(super) fn discard_send_output(&mut self) {
-        self.out_datagrams.clear();
-        self.discard_unsent_frames();
+        true
     }
 
     /// A closed connection sends nothing but the close datagram; kept, these would only hold the
@@ -272,10 +265,6 @@ impl Connection {
         self.bytes_in_flight = 0;
     }
 
-    pub(super) fn flush(&mut self) {
-        self.flush_packets(0);
-    }
-
     /// Ack-eliciting data that waits only for the congestion window or the burst credit, as far as
     /// the queues tell without building a packet.
     pub(super) fn has_unsent(&self) -> bool {
@@ -288,67 +277,44 @@ impl Connection {
             || self.send_total < self.peer_max_data && self.send_streams.has_turn()
     }
 
-    /// `probe` is how many packets may exceed the congestion window; only PTO probes pass a nonzero
-    /// value. A probe blocked by the window would stall recovery: the window opens only on
-    /// acknowledgments, which come only after a probe goes out.
-    pub(super) fn flush_packets(&mut self, mut probe: u8) {
+    /// Writes the next datagram into `out`, replacing what it held, and says whether there was one.
+    /// Packets are built here from everything pending, so the frames that calls queue between two
+    /// datagrams share a packet.
+    pub fn next_datagram(&mut self, out: &mut Vec<u8>) -> bool {
+        out.clear();
         if self.closed {
-            return;
+            return self.write_owed_close(out);
         }
         self.refill_burst_credit();
-        let mut dg = Datagram::default();
-        self.fill(&mut dg, |conn, dg| {
-            conn.build_long_packet(INITIAL, dg, &mut probe)
-        });
-        self.fill(&mut dg, Self::build_zero_rtt_packet);
-        let sent_handshake = self.fill(&mut dg, |conn, dg| {
-            conn.build_long_packet(HANDSHAKE, dg, &mut probe)
-        });
+        let mut dg = Datagram {
+            buf: out,
+            padded: false,
+            ended: false,
+        };
+        while self.build_long_packet(INITIAL, &mut dg) {}
+        while self.build_zero_rtt_packet(&mut dg) {}
+        let start = dg.buf.len();
+        while self.build_long_packet(HANDSHAKE, &mut dg) {}
         // Under RFC 9001 a client drops Initial when it first sends a Handshake packet. Initial
         // packets already built still go out.
+        let sent_handshake = dg.buf.len() > start;
         if sent_handshake && self.role == Role::Client && !self.spaces[INITIAL].discarded {
             self.discard_space(INITIAL);
         }
-        self.fill(&mut dg, |conn, dg| conn.build_short_packet(dg, &mut probe));
+        while self.build_short_packet(&mut dg) {}
         // Building stops the connection when its key may seal no more packets.
-        if !self.closed && !dg.buf.is_empty() {
-            self.queue_datagram(dg);
+        if self.closed || dg.buf.is_empty() {
+            dg.buf.clear();
+            // A PTO's probes go with the datagrams that follow it.
+            self.probes = 0;
+            return false;
         }
-    }
-
-    /// Builds packets until `build` has nothing more to send, starting a new datagram when the next
-    /// packet does not fit. Whether it built any.
-    fn fill(
-        &mut self,
-        dg: &mut Datagram,
-        mut build: impl FnMut(&mut Self, &mut Datagram) -> Built,
-    ) -> bool {
-        let mut built = false;
-        loop {
-            match build(self, dg) {
-                Built::Packet => built = true,
-                Built::NoRoom => self.queue_datagram(std::mem::take(dg)),
-                Built::Nothing => return built,
-            }
-        }
-    }
-
-    /// Padding goes only after long header packets; receivers drop those bytes, whose fixed bit is
-    /// 0, as not a packet.
-    fn queue_datagram(&mut self, mut dg: Datagram) {
+        // Padding goes only after long header packets; receivers drop those bytes, whose fixed bit
+        // is 0, as not a packet.
         if dg.padded && dg.buf.len() < MIN_INITIAL_DATAGRAM {
             dg.buf.resize(MIN_INITIAL_DATAGRAM, 0);
         }
-        self.out_datagrams.push_back(dg.buf);
-    }
-
-    /// Packets are built here, from everything pending once the datagrams built before are taken.
-    /// Calls that produce frames only queue them, so the frames of one step share a packet.
-    pub fn next_datagram(&mut self) -> Option<Vec<u8>> {
-        if self.out_datagrams.is_empty() {
-            self.flush();
-        }
-        self.out_datagrams.pop_front()
+        true
     }
 
     /// Queues a PING, which the peer must acknowledge, for the next 1-RTT packet.
@@ -377,45 +343,33 @@ impl Connection {
 /// Where the frames of any packet end, so the tag that seals them stays in the datagram.
 const FRAMES_END: usize = MAX_DATAGRAM - TAG_LEN;
 
-/// What a builder made of the datagram it was given.
-enum Built {
-    Packet,
-    /// Nothing waits to go in a packet of its kind.
-    Nothing,
-    /// What waits does not fit the room left; the datagram is not empty, and the next one takes it.
-    NoRoom,
-}
-
 /// A datagram being filled with packets. Its buffer holds a whole datagram, so frames are written
 /// and sealed in place.
-#[derive(Default)]
-struct Datagram {
-    buf: Vec<u8>,
-    /// Padded to MIN_INITIAL_DATAGRAM when queued, so no short header packet may join it.
+struct Datagram<'a> {
+    buf: &'a mut Vec<u8>,
+    /// Padded to MIN_INITIAL_DATAGRAM once done, so no short header packet may join it.
     padded: bool,
-    /// A short header packet has no length and reads to the datagram's end, so nothing may follow
-    /// it, padding included.
+    /// Nothing more may join: a short header packet has no length and reads to the datagram's
+    /// end, padding included, or a packet did not fit.
     ended: bool,
 }
 
-impl Datagram {
+impl Datagram<'_> {
     /// Writes the header of packet `pn` when the room left holds it and a frame.
     fn begin(&mut self, header: &Header<'_>, pn: u64) -> Option<Unsealed> {
         if self.ended || self.buf.len() + header.len(PN_LEN) + TAG_LEN >= MAX_DATAGRAM {
             return None;
         }
         self.buf.reserve_exact(MAX_DATAGRAM - self.buf.len());
-        packet::begin(&mut self.buf, header, pn, PN_LEN)
+        packet::begin(self.buf, header, pn, PN_LEN)
     }
 
-    /// Drops the packet started at `start`, which holds no frame.
-    fn abandon(&mut self, start: usize) -> Built {
+    /// Drops the packet started at `start`, which got no frame. When packets came before it, the
+    /// datagram ends there, so a later space never goes ahead of what did not fit.
+    fn abandon(&mut self, start: usize) -> bool {
         self.buf.truncate(start);
-        if start == 0 {
-            Built::Nothing
-        } else {
-            Built::NoRoom
-        }
+        self.ended |= start > 0;
+        false
     }
 }
 

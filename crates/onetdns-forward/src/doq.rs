@@ -39,7 +39,7 @@ impl Drop for DoqConn {
         if !self.client.conn().is_closed() {
             self.client.conn_mut().close(doq::NO_ERROR, "");
         }
-        let _ = flush_out(&self.sock, &mut self.client);
+        let _ = flush_out(&mut self.sock, &mut self.client);
     }
 }
 
@@ -171,7 +171,7 @@ impl DoqConn {
     ) -> Result<Self, ForwardError> {
         let mut c = DoqConn::new(sock, conn, created, server_name, checks_revocation);
         if !c.client.conn().can_send_early() {
-            pump_handshake(&c.sock, &mut c.client, created, deadline)?;
+            pump_handshake(&mut c.sock, &mut c.client, created, deadline)?;
         }
         Ok(c)
     }
@@ -212,14 +212,14 @@ impl DoqConn {
             let Some(n) = self.sock.try_recv(&mut buf).map_err(io_err)? else {
                 break;
             };
-            feed(&mut self.client, &buf[..n])?;
+            feed(&mut self.client, &mut buf[..n])?;
         }
         let now = self.now_ms();
         let conn = self.client.conn_mut();
         if conn.next_timeout_ms().is_some_and(|due| now >= due) {
             conn.on_timeout(now);
         }
-        flush_out(&self.sock, &mut self.client)
+        flush_out(&mut self.sock, &mut self.client)
     }
 
     /// Returns the query's stream.
@@ -247,7 +247,7 @@ impl DoqConn {
                 )));
             }
         };
-        flush_out(&self.sock, &mut self.client)?;
+        flush_out(&mut self.sock, &mut self.client)?;
         Ok(sid)
     }
 
@@ -314,7 +314,7 @@ impl DoqConn {
         if !check_liveness(self.client.conn_mut(), now) {
             return Some(Err(silent()));
         }
-        flush_out(&self.sock, &mut self.client).err().map(Err)
+        flush_out(&mut self.sock, &mut self.client).err().map(Err)
     }
 }
 
@@ -352,7 +352,7 @@ fn roundtrip(
         if !check_liveness(c.client.conn_mut(), now) {
             return Err(silent());
         }
-        flush_out(&c.sock, &mut c.client)?;
+        flush_out(&mut c.sock, &mut c.client)?;
         if let Some(result) = c.answer(sid, request) {
             return result;
         }

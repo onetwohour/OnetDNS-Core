@@ -132,8 +132,8 @@ mod tests {
                 close_on_stream_error(server.conn_mut(), error),
                 expected.into()
             );
-            while let Some(dg) = server.next_datagram() {
-                client.conn_mut().recv_datagram(&dg).unwrap();
+            while let Some(dg) = server.take_datagram() {
+                client.conn_mut().recv_copy(&dg).unwrap();
             }
             assert_eq!(
                 client.conn_mut().peer_close().map(|close| close.error_code),

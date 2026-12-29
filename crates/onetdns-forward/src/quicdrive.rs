@@ -89,13 +89,13 @@ pub(crate) fn harvest_sessions(
 /// receive datagrams itself; this trait connects its DoQ and DoH3 clients to a real socket.
 pub(crate) trait QuicDriven {
     /// Takes a datagram in, with what the protocol above QUIC does with it.
-    fn recv_datagram(&mut self, dg: &[u8]) -> Result<(), QuicError>;
+    fn recv_datagram(&mut self, dg: &mut [u8]) -> Result<(), QuicError>;
     fn conn(&self) -> &Connection;
     fn conn_mut(&mut self) -> &mut Connection;
 }
 
 impl QuicDriven for DoqClient {
-    fn recv_datagram(&mut self, dg: &[u8]) -> Result<(), QuicError> {
+    fn recv_datagram(&mut self, dg: &mut [u8]) -> Result<(), QuicError> {
         self.conn_mut().recv_datagram(dg)
     }
     fn conn(&self) -> &Connection {
@@ -107,7 +107,7 @@ impl QuicDriven for DoqClient {
 }
 
 impl QuicDriven for H3Client {
-    fn recv_datagram(&mut self, dg: &[u8]) -> Result<(), QuicError> {
+    fn recv_datagram(&mut self, dg: &mut [u8]) -> Result<(), QuicError> {
         H3Client::recv_datagram(self, dg)
     }
     fn conn(&self) -> &Connection {
@@ -207,6 +207,8 @@ pub(crate) struct QuicSocket {
     /// None for a non-blocking socket, which its owner waits on with poll and reads with
     /// `try_recv`.
     wait: Option<RecvWait>,
+    /// Each datagram sent is built here.
+    out: Vec<u8>,
 }
 
 impl QuicSocket {
@@ -289,7 +291,12 @@ pub(crate) fn open_client_connection(
     };
     let conn = Connection::new_client(cfg, random_cid(), random_cid(), transport)
         .map_err(|_| ForwardError::Io("Could not create QUIC client".into()))?;
-    Ok((QuicSocket { sock, wait }, conn))
+    let sock = QuicSocket {
+        sock,
+        wait,
+        out: Vec::new(),
+    };
+    Ok((sock, conn))
 }
 
 /// Once per connection, right after the handshake, shared by DoQ and DoH3. A rejection closes with
@@ -315,9 +322,12 @@ pub(crate) fn check_peer_revocation(
 
 /// A non-blocking socket with a full send buffer drops the datagram, as the network might; loss
 /// recovery sends it again.
-pub(crate) fn flush_out<D: QuicDriven>(sock: &QuicSocket, d: &mut D) -> Result<(), ForwardError> {
-    while let Some(dg) = d.conn_mut().next_datagram() {
-        match sock.sock.send(&dg) {
+pub(crate) fn flush_out<D: QuicDriven>(
+    sock: &mut QuicSocket,
+    d: &mut D,
+) -> Result<(), ForwardError> {
+    while d.conn_mut().next_datagram(&mut sock.out) {
+        match sock.sock.send(&sock.out) {
             Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
             Err(e) => return Err(io_err(e)),
@@ -340,7 +350,7 @@ pub(crate) fn recv_once<D: QuicDriven>(
     match sock.recv(buf) {
         Ok(n) => {
             d.conn_mut().set_now(created.elapsed().as_millis() as u64);
-            feed(d, &buf[..n])?;
+            feed(d, &mut buf[..n])?;
             Ok(true)
         }
         Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => Ok(false),
@@ -348,8 +358,9 @@ pub(crate) fn recv_once<D: QuicDriven>(
     }
 }
 
-/// A connection error queues a close frame and closes the state, as in `recv_once`.
-pub(crate) fn feed<D: QuicDriven>(d: &mut D, datagram: &[u8]) -> Result<(), ForwardError> {
+/// A connection error queues a close frame and closes the state, as in `recv_once`. Packets are
+/// opened in place, so `datagram` is left changed.
+pub(crate) fn feed<D: QuicDriven>(d: &mut D, datagram: &mut [u8]) -> Result<(), ForwardError> {
     d.recv_datagram(datagram)
         .map_err(|error| ForwardError::Io(format!("Could not process QUIC datagram: {error}")))
 }
@@ -364,7 +375,7 @@ pub(crate) fn handshake_failed(conn: &Connection) -> ForwardError {
 /// Ends at the deadline or when the connection closes. A peer that answers without progress is cut
 /// off by the deadline too.
 pub(crate) fn pump_handshake<D: QuicDriven>(
-    sock: &QuicSocket,
+    sock: &mut QuicSocket,
     d: &mut D,
     created: Instant,
     deadline: Instant,

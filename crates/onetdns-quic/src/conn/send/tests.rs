@@ -18,7 +18,7 @@ fn client_hello_longer_than_a_packet_goes_out_at_once() {
         TransportParams::server_defaults(),
     )
     .unwrap();
-    let flight: Vec<Vec<u8>> = std::iter::from_fn(|| client.next_datagram()).collect();
+    let flight: Vec<Vec<u8>> = std::iter::from_fn(|| client.take_datagram()).collect();
     assert!(flight.len() >= 2, "데이터그램 {}개", flight.len());
     assert!(flight
         .iter()
@@ -82,7 +82,7 @@ fn datagrams_carrying_initial_packets_are_padded_to_the_minimum() {
     let mut checked = 0usize;
     for _ in 0..8 {
         let mut moved = false;
-        while let Some(dg) = client.next_datagram() {
+        while let Some(dg) = client.take_datagram() {
             if carries_initial(&dg) {
                 assert!(
                     dg.len() >= MIN_INITIAL_DATAGRAM,
@@ -91,10 +91,10 @@ fn datagrams_carrying_initial_packets_are_padded_to_the_minimum() {
                 );
                 checked += 1;
             }
-            server.recv_datagram(&dg).expect("server recv");
+            server.recv_copy(&dg).expect("server recv");
             moved = true;
         }
-        while let Some(dg) = server.next_datagram() {
+        while let Some(dg) = server.take_datagram() {
             if carries_initial(&dg) {
                 assert!(
                     dg.len() >= MIN_INITIAL_DATAGRAM,
@@ -103,7 +103,7 @@ fn datagrams_carrying_initial_packets_are_padded_to_the_minimum() {
                 );
                 checked += 1;
             }
-            client.recv_datagram(&dg).expect("client recv");
+            client.recv_copy(&dg).expect("client recv");
             moved = true;
         }
         if !moved {
@@ -137,20 +137,20 @@ fn a_server_initial_that_only_acknowledges_is_not_padded() {
         TransportParams::server_defaults(),
     )
     .unwrap();
-    let first = client.next_datagram().expect("첫 데이터그램");
+    let first = client.take_datagram().expect("첫 데이터그램");
     assert!(
-        client.next_datagram().is_some(),
+        client.take_datagram().is_some(),
         "hello 가 데이터그램 하나에 들어가 재려던 것을 재지 못했습니다"
     );
-    server.recv_datagram(&first).unwrap();
-    let ack = server.next_datagram().expect("ACK 데이터그램");
+    server.recv_copy(&first).unwrap();
+    let ack = server.take_datagram().expect("ACK 데이터그램");
     assert_eq!(packet_kinds(&ack), ["Initial"]);
     assert!(
         ack.len() < MIN_INITIAL_DATAGRAM,
         "ACK 만 담은 Initial 을 {}바이트로 채웠습니다",
         ack.len()
     );
-    assert!(server.next_datagram().is_none());
+    assert!(server.take_datagram().is_none());
 }
 
 #[test]
@@ -170,13 +170,13 @@ fn initial_datagram_is_padded_when_one_rtt_data_is_ready() {
     )
     .unwrap();
     client.send_dns_message(0, b"\x00\x00 QUERY").unwrap();
-    while let Some(dg) = client.next_datagram() {
-        server.recv_datagram(&dg).unwrap();
+    while let Some(dg) = client.take_datagram() {
+        server.recv_copy(&dg).unwrap();
     }
-    while let Some(dg) = server.next_datagram() {
-        client.recv_datagram(&dg).unwrap();
+    while let Some(dg) = server.take_datagram() {
+        client.recv_copy(&dg).unwrap();
     }
-    let answer: Vec<Vec<u8>> = std::iter::from_fn(|| client.next_datagram()).collect();
+    let answer: Vec<Vec<u8>> = std::iter::from_fn(|| client.take_datagram()).collect();
     let kinds: Vec<Vec<&str>> = answer.iter().map(|dg| packet_kinds(dg)).collect();
     assert!(
         kinds.iter().flatten().any(|kind| *kind == "Initial")
@@ -194,7 +194,7 @@ fn initial_datagram_is_padded_when_one_rtt_data_is_ready() {
     }
 
     for dg in &answer {
-        server.recv_datagram(dg).unwrap();
+        server.recv_copy(dg).unwrap();
     }
     assert!(server.is_handshake_complete());
 }
@@ -208,7 +208,7 @@ fn an_ack_repeats_what_earlier_acks_covered() {
     let mut acked = None;
     for pn in 1..=4 {
         conn.process_packet(APP, pn, &ping).unwrap();
-        let datagram = conn.next_datagram().expect("ACK 를 보내지 않았습니다");
+        let datagram = conn.take_datagram().expect("ACK 를 보내지 않았습니다");
         acked = sent_frames(&conn, &datagram)
             .into_iter()
             .find_map(|frame| match frame {
@@ -217,7 +217,7 @@ fn an_ack_repeats_what_earlier_acks_covered() {
                     first_range,
                     ranges,
                     ..
-                } => ack_ranges(largest, first_range, &ranges),
+                } => ack_ranges(largest, first_range, &ranges).map(Iterator::collect::<Vec<_>>),
                 _ => None,
             });
     }
@@ -251,7 +251,7 @@ fn ack_build_encodes_disjoint_received_ranges() {
     assert_eq!((largest, first_range), (9, 1));
     assert_eq!(ranges, vec![(1, 0), (1, 1)]);
     assert_eq!(
-        ack_ranges(largest, first_range, &ranges),
+        ack_ranges(largest, first_range, &ranges).map(Iterator::collect::<Vec<_>>),
         Some(vec![(8, 9), (5, 5), (1, 2)])
     );
 }
@@ -299,17 +299,17 @@ fn large_stream_is_packetized_within_datagram_limit() {
     let mut total_datagrams = 0usize;
     for _ in 0..100 {
         let mut moved = false;
-        while let Some(datagram) = client.next_datagram() {
+        while let Some(datagram) = client.take_datagram() {
             assert!(
                 datagram.len() <= MAX_DATAGRAM,
                 "모든 UDP 데이터그램이 로컬 상한 이하"
             );
             total_datagrams += 1;
-            server.recv_datagram(&datagram).unwrap();
+            server.recv_copy(&datagram).unwrap();
             moved = true;
         }
-        while let Some(datagram) = server.next_datagram() {
-            client.recv_datagram(&datagram).unwrap();
+        while let Some(datagram) = server.take_datagram() {
+            client.recv_copy(&datagram).unwrap();
             moved = true;
         }
         if !moved {
@@ -343,25 +343,24 @@ fn coalesced_datagrams_stay_within_the_unprobed_path_limit() {
         TransportParams::server_defaults(),
     )
     .unwrap();
-    while let Some(dg) = client.next_datagram() {
-        server.recv_datagram(&dg).unwrap();
+    while let Some(dg) = client.take_datagram() {
+        server.recv_copy(&dg).unwrap();
     }
-    while let Some(dg) = server.next_datagram() {
-        client.recv_datagram(&dg).unwrap();
+    while let Some(dg) = server.take_datagram() {
+        client.recv_copy(&dg).unwrap();
     }
     let advertised = client.peer_tp.as_ref().map(|tp| tp.max_udp_payload_size);
     assert!(
         advertised.is_some_and(|limit| limit > unprobed_path_limit as u64),
         "상대가 1200바이트보다 큰 크기를 알리지 않아 재려던 것을 재지 못했습니다: {advertised:?}"
     );
-    while client.next_datagram().is_some() {}
+    while client.take_datagram().is_some() {}
 
     client.spaces[HANDSHAKE]
         .out_crypto
         .extend_from_slice(&[0; 250]);
     client.send_stream(0, &[0x5a; 900], true).unwrap();
-    client.flush();
-    let sizes: Vec<usize> = std::iter::from_fn(|| client.next_datagram())
+    let sizes: Vec<usize> = std::iter::from_fn(|| client.take_datagram())
         .map(|dg| dg.len())
         .collect();
     let total: usize = sizes.iter().sum();
@@ -383,11 +382,7 @@ fn initial_with_the_longest_retry_token_fits_the_datagram_limit() {
     client.spaces[INITIAL]
         .out_crypto
         .extend_from_slice(&[0; 2 * MAX_DATAGRAM]);
-    let mut datagrams = Vec::new();
-    for _ in 0..8 {
-        client.flush();
-        datagrams.extend(std::iter::from_fn(|| client.next_datagram()));
-    }
+    let datagrams: Vec<Vec<u8>> = std::iter::from_fn(|| client.take_datagram()).collect();
     assert!(
         datagrams.len() > 2,
         "Initial 이 여러 데이터그램으로 나뉘지 않아 재려던 것을 재지 못했습니다: {}",
@@ -412,17 +407,17 @@ fn a_ping_is_acknowledged() {
     assert_eq!(client.bytes_in_flight(), 0);
     client.set_now(1_000);
     client.ping();
-    let ping = client.next_datagram().expect("PING 을 실은 패킷");
+    let ping = client.take_datagram().expect("PING 을 실은 패킷");
     assert!(
         client.bytes_in_flight() > 0,
         "PING 이 ACK 를 요구하지 않았습니다"
     );
-    server.recv_datagram(&ping).unwrap();
+    server.recv_copy(&ping).unwrap();
     let ack = server
-        .next_datagram()
+        .take_datagram()
         .expect("서버가 PING 에 ACK 하지 않았습니다");
     client.set_now(1_040);
-    client.recv_datagram(&ack).unwrap();
+    client.recv_copy(&ack).unwrap();
     assert_eq!(client.bytes_in_flight(), 0);
     assert_eq!(client.last_activity_ms(), 1_040);
 }
@@ -580,17 +575,64 @@ fn a_fin_alone_waits_for_room_for_its_frame() {
 /// however much room is left.
 fn nothing_follows_a_short_header_packet() {
     let mut conn = keyed_server();
-    let mut dg = Datagram::default();
-    let mut probe = 0;
+    let mut buf = Vec::new();
+    let mut dg = Datagram {
+        buf: &mut buf,
+        padded: false,
+        ended: false,
+    };
     conn.ping();
-    assert!(matches!(
-        conn.build_short_packet(&mut dg, &mut probe),
-        Built::Packet
-    ));
+    assert!(conn.build_short_packet(&mut dg));
     conn.ping();
     assert!(
-        matches!(conn.build_short_packet(&mut dg, &mut probe), Built::NoRoom),
+        !conn.build_short_packet(&mut dg),
         "1-RTT 패킷 뒤에 패킷을 붙였습니다"
+    );
+}
+
+#[test]
+/// A short header packet fits where a Handshake packet does not, so ending the datagram at the one
+/// that did not fit is what keeps a later space from going ahead of it.
+fn no_packet_goes_ahead_of_one_that_did_not_fit() {
+    let mut server = Connection::new_server(
+        server_cfg(vec![b"doq".to_vec()]),
+        b"SERVERID".to_vec(),
+        TransportParams::server_defaults(),
+    );
+    let mut client = Connection::new_client(
+        client_cfg(vec![b"doq".to_vec()]),
+        b"INITDCID".to_vec(),
+        b"CLIENTID".to_vec(),
+        TransportParams::server_defaults(),
+    )
+    .unwrap();
+    while let Some(datagram) = client.take_datagram() {
+        server.recv_copy(&datagram).unwrap();
+    }
+    let filled = MAX_DATAGRAM - TAG_LEN - server.long_header(ptype::HANDSHAKE).len(PN_LEN);
+    let datagram = |buf| Datagram {
+        buf,
+        padded: false,
+        ended: false,
+    };
+    let mut buf = vec![0; filled];
+    let mut dg = datagram(&mut buf);
+    assert!(!server.build_long_packet(HANDSHAKE, &mut dg));
+    server.ping();
+    assert!(
+        !server.build_short_packet(&mut dg),
+        "들어가지 못한 Handshake 패킷보다 1-RTT 패킷을 먼저 실었습니다"
+    );
+
+    let mut control = vec![0; filled];
+    assert!(
+        server.build_short_packet(&mut datagram(&mut control)),
+        "대조군이 무효입니다. 1-RTT 패킷이 남은 자리에 들어가지 않습니다"
+    );
+    let mut empty = Vec::new();
+    assert!(
+        server.build_long_packet(HANDSHAKE, &mut datagram(&mut empty)),
+        "대조군이 무효입니다. 보낼 Handshake 패킷이 없습니다"
     );
 }
 
@@ -600,7 +642,7 @@ fn nothing_follows_a_short_header_packet() {
 fn a_flush_that_sends_nothing_allocates_nothing() {
     let (mut client, mut server) = established_doq_pair();
     let mut sent = None;
-    let held = onetdns_core::test_alloc::peak(|| sent = server.next_datagram());
+    let held = onetdns_core::test_alloc::peak(|| sent = server.take_datagram());
     assert!(
         sent.is_none() && held == 0,
         "할 일 없는 flush 가 {held}바이트를 잡았습니다"
@@ -608,7 +650,7 @@ fn a_flush_that_sends_nothing_allocates_nothing() {
 
     client.send_dns_message(0, b"\x00\x00 QUERY").unwrap();
     client.bytes_in_flight = client.cwnd;
-    let held = onetdns_core::test_alloc::peak(|| sent = client.next_datagram());
+    let held = onetdns_core::test_alloc::peak(|| sent = client.take_datagram());
     assert!(
         sent.is_none() && held == 0,
         "창이 닫힌 flush 가 {held}바이트를 잡았습니다"
@@ -625,20 +667,20 @@ fn answer_datagrams_are_full_but_the_last() {
     let mut sizes = Vec::new();
     let mut answered = false;
     for _ in 0..100 {
-        while let Some(dg) = client.conn_mut().next_datagram() {
-            server.recv_datagram(&dg).unwrap();
+        while let Some(dg) = client.conn_mut().take_datagram() {
+            server.recv_copy(&dg).unwrap();
         }
         for (id, _) in server.take_stream_requests() {
             server.send_dns_message(id, &[0x5a; 16_000]).unwrap();
         }
-        while let Some(dg) = server.next_datagram() {
+        while let Some(dg) = server.take_datagram() {
             assert_eq!(
                 dg.capacity(),
                 MAX_DATAGRAM,
                 "데이터그램 버퍼를 한 번에 잡지 않았습니다"
             );
             sizes.push(dg.len());
-            client.conn_mut().recv_datagram(&dg).unwrap();
+            client.conn_mut().recv_copy(&dg).unwrap();
         }
         answered |= !client.take_responses().is_empty();
         if answered {

@@ -93,7 +93,7 @@ enum Server {
 }
 
 impl Server {
-    fn recv_datagram(&mut self, datagram: &[u8]) -> Result<(), QuicError> {
+    fn recv_datagram(&mut self, datagram: &mut [u8]) -> Result<(), QuicError> {
         match self {
             Server::Doq(conn) => conn.recv_datagram(datagram),
             Server::Doh3(h3c) => h3c.recv_datagram(datagram),
@@ -188,7 +188,7 @@ pub(crate) fn quic_upstream(
                 };
                 (number, server)
             });
-            let received = server.recv_datagram(&buf[..n]);
+            let received = server.recv_datagram(&mut buf[..n]);
             if let Some(close) = server.conn_mut().peer_close().cloned() {
                 servers.remove(&peer);
                 let _ = report.send(close);
@@ -231,7 +231,8 @@ pub(crate) fn quic_upstream(
                     .conn_mut()
                     .allow_peer_streams(first.initial_max_streams_bidi);
                 server.conn_mut().allow_peer_data(first.initial_max_data);
-                while let Some(datagram) = server.conn_mut().next_datagram() {
+                let mut datagram = Vec::new();
+                while server.conn_mut().next_datagram(&mut datagram) {
                     let _ = sock.send_to(&datagram, peer);
                 }
             }

@@ -19,8 +19,8 @@ fn a_request_that_refers_to_the_table_closes_the_connection() {
     encode_frame(&mut request, FRAME_DATA, b"\x00\x00 query");
     client.conn_mut().send_stream(0, &request, true).unwrap();
     let mut rejected = None;
-    while let Some(dg) = client.next_datagram() {
-        if let Err(error) = server.recv_datagram(&dg) {
+    while let Some(dg) = client.take_datagram() {
+        if let Err(error) = server.recv_copy(&dg) {
             rejected = Some(error);
             break;
         }
@@ -161,15 +161,15 @@ fn request_frame_order_violation_closes_the_connection() {
     encode_frame(&mut data_first, FRAME_DATA, b"not a request");
     client.conn_mut().send_stream(0, &data_first, true).unwrap();
     let mut rejected = None;
-    while let Some(dg) = client.next_datagram() {
-        if let Err(error) = server.recv_datagram(&dg) {
+    while let Some(dg) = client.take_datagram() {
+        if let Err(error) = server.recv_copy(&dg) {
             rejected = Some(error);
             break;
         }
     }
     assert_eq!(rejected, Some(H3Error::FrameUnexpected.into()));
-    while let Some(dg) = server.next_datagram() {
-        client.conn_mut().recv_datagram(&dg).unwrap();
+    while let Some(dg) = server.take_datagram() {
+        client.conn_mut().recv_copy(&dg).unwrap();
     }
     assert_eq!(
         client.conn_mut().peer_close().map(|close| close.error_code),
@@ -273,11 +273,11 @@ fn requests_refused_by_go_away_are_rejected() {
     let raced = client
         .send_request("dns.example", "/dns-query", b"\x00\x00 raced")
         .unwrap();
-    while let Some(datagram) = client.next_datagram() {
-        server.recv_datagram(&datagram).unwrap();
+    while let Some(datagram) = client.take_datagram() {
+        server.recv_copy(&datagram).unwrap();
     }
-    while let Some(datagram) = server.next_datagram() {
-        client.conn_mut().recv_datagram(&datagram).unwrap();
+    while let Some(datagram) = server.take_datagram() {
+        client.conn_mut().recv_copy(&datagram).unwrap();
     }
     assert_eq!(
         client.conn_mut().take_resets(),
@@ -319,16 +319,16 @@ fn stopped_control_stream_is_a_connection_error() {
     client.conn_mut().stop_sending(control, 0);
     // The server's RESET_STREAM would end a critical stream for the client too, so only the
     // client's datagrams are relayed, to see the server's verdict alone.
-    while let Some(dg) = client.next_datagram() {
-        server.recv_datagram(&dg).unwrap();
+    while let Some(dg) = client.take_datagram() {
+        server.recv_copy(&dg).unwrap();
     }
     assert_eq!(server.go_away(), Err(H3Error::ClosedCriticalStream.into()));
     assert!(
         server.is_closed(),
         "필수 스트림이 닫혔는데 연결을 닫지 않았습니다"
     );
-    while let Some(dg) = server.next_datagram() {
-        client.conn_mut().recv_datagram(&dg).unwrap();
+    while let Some(dg) = server.take_datagram() {
+        client.conn_mut().recv_copy(&dg).unwrap();
     }
     assert_eq!(
         client.conn_mut().peer_close().map(|close| close.error_code),
@@ -348,8 +348,8 @@ fn doh3_answers_keep_out_of_shared_caches() {
     assert_eq!(server.take_requests().len(), 1);
 
     server.send_response(id, b"\x00\x00 answer", 137).unwrap();
-    while let Some(dg) = server.next_datagram() {
-        client.conn_mut().recv_datagram(&dg).unwrap();
+    while let Some(dg) = server.take_datagram() {
+        client.conn_mut().recv_copy(&dg).unwrap();
     }
     let (_, stream, _) = client
         .conn_mut()
@@ -381,8 +381,8 @@ fn http3_connection_error_reaches_the_peer() {
 
     send_second_control_stream(client.conn_mut());
     let mut rejected = None;
-    while let Some(dg) = client.next_datagram() {
-        if let Err(error) = server.recv_datagram(&dg) {
+    while let Some(dg) = client.take_datagram() {
+        if let Err(error) = server.recv_copy(&dg) {
             rejected = Some(error);
             break;
         }
@@ -394,8 +394,8 @@ fn http3_connection_error_reaches_the_peer() {
     );
     assert!(server.is_closed());
 
-    while let Some(dg) = server.next_datagram() {
-        client.conn_mut().recv_datagram(&dg).unwrap();
+    while let Some(dg) = server.take_datagram() {
+        client.conn_mut().recv_copy(&dg).unwrap();
     }
     let close = client
         .conn_mut()
@@ -416,21 +416,21 @@ fn closed_connection_leaves_pending_requests_alone() {
     client
         .send_request("dns.example", "/dns-query", b"\x00\x00 pending")
         .unwrap();
-    while let Some(dg) = client.next_datagram() {
-        server.conn_mut().recv_datagram(&dg).unwrap();
+    while let Some(dg) = client.take_datagram() {
+        server.conn_mut().recv_copy(&dg).unwrap();
     }
     server.conn_mut().close(H3Error::Internal.code(), "");
-    while server.next_datagram().is_some() {}
+    while server.take_datagram().is_some() {}
 
     client
         .send_request("dns.example", "/dns-query", b"\x00\x00 late")
         .unwrap();
-    while let Some(dg) = client.next_datagram() {
-        assert_eq!(server.recv_datagram(&dg), Ok(()));
+    while let Some(dg) = client.take_datagram() {
+        assert_eq!(server.recv_copy(&dg), Ok(()));
     }
     assert!(server.take_requests().is_empty());
     assert!(
-        server.next_datagram().is_some(),
+        server.take_datagram().is_some(),
         "closing 기간에는 늦게 온 패킷에 종료 프레임으로 답해야 합니다"
     );
 }

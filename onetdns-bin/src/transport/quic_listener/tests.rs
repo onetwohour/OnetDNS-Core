@@ -33,12 +33,14 @@ fn server_config(alpn: &[u8]) -> Arc<ServerConfig> {
 fn pump(client: &mut Connection, server: &mut Connection) {
     for _ in 0..20 {
         let mut moved = false;
-        while let Some(datagram) = client.next_datagram() {
-            server.recv_datagram(&datagram).unwrap();
+        let mut datagram = Vec::new();
+        while client.next_datagram(&mut datagram) {
+            server.recv_datagram(&mut datagram).unwrap();
             moved = true;
         }
-        while let Some(datagram) = server.next_datagram() {
-            client.recv_datagram(&datagram).unwrap();
+        let mut datagram = Vec::new();
+        while server.next_datagram(&mut datagram) {
+            client.recv_datagram(&mut datagram).unwrap();
             moved = true;
         }
         if !moved {
@@ -66,6 +68,16 @@ fn client_connection(alpn: &[u8]) -> Connection {
         TransportParams::server_defaults(),
     )
     .unwrap()
+}
+
+/// The first datagram a new DoQ client sends.
+fn client_initial() -> Vec<u8> {
+    let mut initial = Vec::new();
+    assert!(
+        client_connection(b"doq").next_datagram(&mut initial),
+        "클라이언트가 첫 패킷을 만들지 않았습니다"
+    );
+    initial
 }
 
 fn handshaked_pair(alpn: &[u8]) -> (Connection, Connection) {
@@ -185,7 +197,7 @@ fn conn_table<S: QuicService<Conn = Connection>>(
 fn listener_with<S: QuicService>(service: S, table: ConnTable<S>) -> Listener<S> {
     Listener {
         service,
-        socket: onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap(),
+        socket: Socket::new(onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap()),
         tls: Arc::new(onetdns_core::SnapshotCell::new(server_config(b"doq"))),
         pool: WorkerPool::new(Arc::new(Idle(false)), 1, None).unwrap(),
         wake_source: "127.0.0.1:9".parse().unwrap(),
@@ -217,8 +229,9 @@ fn delivered_close<C: ServerConn>(
     server: &mut C,
     client: &mut Connection,
 ) -> Option<(u64, Option<u64>)> {
-    while let Some(datagram) = server.next_datagram() {
-        let _ = client.recv_datagram(&datagram);
+    let mut datagram = Vec::new();
+    while server.next_datagram(&mut datagram) {
+        let _ = client.recv_datagram(&mut datagram);
     }
     close_of(client)
 }
@@ -230,7 +243,7 @@ fn received_close(socket: &UdpSocket, client: &mut Connection) -> Option<(u64, O
     let deadline = Instant::now() + Duration::from_secs(5);
     while client.peer_close().is_none() && Instant::now() < deadline {
         if let Ok((n, _)) = wait.recv_from(socket, &mut buf) {
-            let _ = client.recv_datagram(&buf[..n]);
+            let _ = client.recv_datagram(&mut buf[..n]);
         }
     }
     close_of(client)
@@ -252,7 +265,7 @@ fn late_answer_to_a_closed_stream_keeps_the_connection() {
     pump(&mut client, &mut server);
     assert_eq!(client.take_stream_requests().len(), 1);
 
-    let socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
+    let mut socket = Socket::new(onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap());
     let client_socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     let mut table = conn_table::<Doq>(
         server,
@@ -264,7 +277,7 @@ fn late_answer_to_a_closed_stream_keeps_the_connection() {
         .into_iter()
         .map(|stream_id| done_for(&table, stream_id, Some(answer.clone())))
         .collect();
-    table.apply_completions(&socket, &mut done, 0);
+    table.apply_completions(&mut socket, &mut done, 0);
     let entry = table
         .conns
         .get(&SERVER_KEY)
@@ -278,7 +291,7 @@ fn late_answer_to_a_closed_stream_keeps_the_connection() {
     let mut answered = Vec::new();
     while answered.is_empty() && Instant::now() < deadline {
         if let Ok((n, _)) = wait.recv_from(&client_socket, &mut buf) {
-            client.recv_datagram(&buf[..n]).unwrap();
+            client.recv_datagram(&mut buf[..n]).unwrap();
         }
         answered = client.take_stream_requests();
     }
@@ -303,7 +316,7 @@ fn a_draining_connection_stays_until_its_last_answer_is_acknowledged() {
     pump(&mut client, &mut server);
     assert_eq!(server.take_stream_requests().len(), 1);
 
-    let socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
+    let mut socket = Socket::new(onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap());
     let client_socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     let mut table = conn_table::<Doq>(
         server,
@@ -313,9 +326,9 @@ fn a_draining_connection_stays_until_its_last_answer_is_acknowledged() {
     );
     let answer = answer.try_encode().unwrap();
     let mut done = VecDeque::from([done_for(&table, 0, Some(answer.clone()))]);
-    table.apply_completions(&socket, &mut done, 0);
+    table.apply_completions(&mut socket, &mut done, 0);
     assert!(
-        table.close_finished(&socket, 0),
+        table.close_finished(&mut socket, 0),
         "답에 대한 확인 응답을 받기 전에 연결을 닫았습니다"
     );
 
@@ -325,7 +338,7 @@ fn a_draining_connection_stays_until_its_last_answer_is_acknowledged() {
     let mut answered = Vec::new();
     // The flush already sent every datagram, so the first quiet wait ends them.
     while let Ok((n, _)) = wait.recv_from(&client_socket, &mut buf) {
-        client.recv_datagram(&buf[..n]).unwrap();
+        client.recv_datagram(&mut buf[..n]).unwrap();
         answered.extend(client.take_stream_requests());
     }
     assert_eq!(answered, vec![(0, answer)]);
@@ -333,11 +346,12 @@ fn a_draining_connection_stays_until_its_last_answer_is_acknowledged() {
     else {
         panic!("확인 응답을 기다리던 연결이 사라졌습니다");
     };
-    while let Some(ack) = client.next_datagram() {
-        server.recv_datagram(&ack).unwrap();
+    let mut ack = Vec::new();
+    while client.next_datagram(&mut ack) {
+        server.recv_datagram(&mut ack).unwrap();
     }
     assert!(
-        !table.close_finished(&socket, 0),
+        !table.close_finished(&mut socket, 0),
         "마지막 답에 대한 확인 응답을 받은 연결을 닫지 않았습니다"
     );
     assert!(received_close(&client_socket, &mut client).is_some());
@@ -355,7 +369,7 @@ fn an_unanswered_query_resets_only_its_stream() {
     pump(&mut client, &mut server);
     assert_eq!(server.take_stream_requests().len(), 1);
 
-    let socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
+    let mut socket = Socket::new(onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap());
     let client_socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     let mut table = conn_table::<Doq>(
         server,
@@ -364,7 +378,7 @@ fn an_unanswered_query_resets_only_its_stream() {
         1,
     );
     let mut done = VecDeque::from([done_for(&table, 0, None)]);
-    table.apply_completions(&socket, &mut done, 0);
+    table.apply_completions(&mut socket, &mut done, 0);
     assert_eq!(
         table.conns.get(&SERVER_KEY).map(|entry| entry.inflight),
         Some(0)
@@ -377,7 +391,7 @@ fn an_unanswered_query_resets_only_its_stream() {
     let mut resets = Vec::new();
     while resets.is_empty() && Instant::now() < deadline {
         if let Ok((n, _)) = wait.recv_from(&client_socket, &mut buf) {
-            client.recv_datagram(&buf[..n]).unwrap();
+            client.recv_datagram(&mut buf[..n]).unwrap();
         }
         resets = client.take_resets();
     }
@@ -469,7 +483,7 @@ fn answers_a_peer_does_not_read_wait_on_its_connection() {
     pump(&mut client, &mut server);
     assert_eq!(server.take_stream_requests().len(), streams.len());
 
-    let socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
+    let mut socket = Socket::new(onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap());
     let client_socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     let budget = crate::transport::quic_memory::budget();
     let peer = client_socket.local_addr().unwrap();
@@ -480,7 +494,7 @@ fn answers_a_peer_does_not_read_wait_on_its_connection() {
         .iter()
         .map(|&id| done_for(&table, id, Some(answer.clone())))
         .collect();
-    table.apply_completions(&socket, &mut done, 0);
+    table.apply_completions(&mut socket, &mut done, 0);
 
     assert!(
         table
@@ -501,7 +515,7 @@ fn answers_a_peer_does_not_read_wait_on_its_connection() {
 fn closed_connection_stays_until_its_closing_period_ends() {
     let (_client, mut server) = handshaked_pair(b"doq");
     Doq::abandon(&mut server, Abandon::Internal);
-    let socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
+    let mut socket = Socket::new(onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap());
     let client_socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     let budget = crate::transport::quic_memory::budget();
     let mut table = conn_table::<Doq>(
@@ -511,7 +525,7 @@ fn closed_connection_stays_until_its_closing_period_ends() {
         0,
     );
 
-    table.drive_timeouts(&socket, 0);
+    table.drive_timeouts(&mut socket, 0);
     let entry = table
         .conns
         .get(&SERVER_KEY)
@@ -529,7 +543,7 @@ fn closed_connection_stays_until_its_closing_period_ends() {
         "closing 기간의 연결이 항목과 종료 데이터그램보다 많은 몫을 쥐고 있습니다"
     );
 
-    table.drive_timeouts(&socket, 60_000);
+    table.drive_timeouts(&mut socket, 60_000);
     assert!(
         table.conns.is_empty(),
         "closing 기간이 끝난 연결이 남았습니다"
@@ -541,7 +555,7 @@ fn closed_connection_stays_until_its_closing_period_ends() {
 fn late_answer_to_a_closed_connection_keeps_its_closing_period() {
     let (_client, mut server) = handshaked_pair(b"doq");
     Doq::abandon(&mut server, Abandon::Internal);
-    let socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
+    let mut socket = Socket::new(onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap());
     let client_socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     let mut table = conn_table::<Probe>(
         server,
@@ -552,7 +566,7 @@ fn late_answer_to_a_closed_connection_keeps_its_closing_period() {
     let mut answer = Message::query(0, Name::from_str("late.test").unwrap(), RecordType::A);
     answer.header.response = true;
     let mut done = VecDeque::from([done_for(&table, 0, Some(answer.try_encode().unwrap()))]);
-    table.apply_completions(&socket, &mut done, 0);
+    table.apply_completions(&mut socket, &mut done, 0);
     let entry = table
         .conns
         .get(&SERVER_KEY)
@@ -570,7 +584,8 @@ fn late_answer_to_a_closed_connection_keeps_its_closing_period() {
 fn late_packet_to_a_closing_connection_gets_the_close_again() {
     let (mut client, mut server) = handshaked_pair(b"doq");
     Doq::abandon(&mut server, Abandon::Internal);
-    while server.next_datagram().is_some() {}
+    let mut lost = Vec::new();
+    while server.next_datagram(&mut lost) {}
 
     let client_socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     let peer = client_socket.local_addr().unwrap();
@@ -582,8 +597,9 @@ fn late_packet_to_a_closing_connection_gets_the_close_again() {
         .try_encode()
         .unwrap();
     client.send_dns_message(0, &query).unwrap();
-    while let Some(datagram) = client.next_datagram() {
-        listener.on_datagram(&datagram, peer, &mut None);
+    let mut datagram = Vec::new();
+    while client.next_datagram(&mut datagram) {
+        listener.on_datagram(&mut datagram, peer, &mut None);
     }
 
     assert!(
@@ -610,12 +626,13 @@ fn exchange_once<S: QuicService>(
     wait: &RecvWait,
 ) {
     let peer = socket.local_addr().unwrap();
-    while let Some(datagram) = client.next_datagram() {
-        listener.on_datagram(&datagram, peer, &mut None);
+    let mut datagram = Vec::new();
+    while client.next_datagram(&mut datagram) {
+        listener.on_datagram(&mut datagram, peer, &mut None);
     }
     let mut buf = [0u8; 2048];
     while let Ok((n, _)) = wait.recv_from(socket, &mut buf) {
-        let _ = client.recv_datagram(&buf[..n]);
+        let _ = client.recv_datagram(&mut buf[..n]);
     }
 }
 
@@ -970,20 +987,18 @@ fn stays_silent(socket: &UdpSocket, sender: &UdpSocket) -> bool {
 fn dropped_peer_gets_no_datagram_and_loses_its_connection() {
     let client_socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     let peer = client_socket.local_addr().unwrap();
-    let initial = client_connection(b"doq")
-        .next_datagram()
-        .expect("클라이언트가 첫 패킷을 만들지 않았습니다");
+    let initial = client_initial();
 
     let mut listener = listener_with(Probe::default(), ConnTable::new());
-    listener.on_datagram(&initial, peer, &mut None);
+    listener.on_datagram(&mut initial.clone(), peer, &mut None);
     assert!(
-        next_datagram_on(&client_socket, &listener.socket).is_some(),
+        next_datagram_on(&client_socket, &listener.socket.udp).is_some(),
         "대조군이 무효입니다. 버리지 않는 주소의 첫 패킷에 Retry 가 나가지 않았습니다"
     );
     listener.drops = Box::new(|source| source.is_loopback());
-    listener.on_datagram(&initial, peer, &mut None);
+    listener.on_datagram(&mut initial.clone(), peer, &mut None);
     assert!(
-        stays_silent(&client_socket, &listener.socket),
+        stays_silent(&client_socket, &listener.socket.udp),
         "버리는 주소의 첫 패킷에 답했습니다"
     );
 
@@ -997,11 +1012,12 @@ fn dropped_peer_gets_no_datagram_and_loses_its_connection() {
         .try_encode()
         .unwrap();
     client.send_dns_message(0, &query).unwrap();
-    while let Some(datagram) = client.next_datagram() {
-        listener.on_datagram(&datagram, peer, &mut None);
+    let mut datagram = Vec::new();
+    while client.next_datagram(&mut datagram) {
+        listener.on_datagram(&mut datagram, peer, &mut None);
     }
     assert!(
-        stays_silent(&client_socket, &listener.socket),
+        stays_silent(&client_socket, &listener.socket.udp),
         "버리는 주소의 열린 연결에 답했습니다"
     );
     assert_eq!(
@@ -1021,23 +1037,21 @@ fn dropped_peer_gets_no_datagram_and_loses_its_connection() {
 fn an_initial_below_the_minimum_gets_no_retry() {
     let client_socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     let peer = client_socket.local_addr().unwrap();
-    let initial = client_connection(b"doq")
-        .next_datagram()
-        .expect("클라이언트가 첫 패킷을 만들지 않았습니다");
+    let initial = client_initial();
 
     let mut listener = listener_with(Probe::default(), ConnTable::new());
     listener.on_datagram(
-        &initial[..onetdns_quic::MIN_INITIAL_DATAGRAM - 1],
+        &mut initial.clone()[..onetdns_quic::MIN_INITIAL_DATAGRAM - 1],
         peer,
         &mut None,
     );
     assert!(
-        stays_silent(&client_socket, &listener.socket),
+        stays_silent(&client_socket, &listener.socket.udp),
         "최소 크기보다 작은 첫 패킷에 Retry 를 보냈습니다"
     );
-    listener.on_datagram(&initial, peer, &mut None);
+    listener.on_datagram(&mut initial.clone(), peer, &mut None);
     assert!(
-        next_datagram_on(&client_socket, &listener.socket).is_some(),
+        next_datagram_on(&client_socket, &listener.socket.udp).is_some(),
         "대조군이 무효입니다. 온전한 첫 패킷에 Retry 가 나가지 않았습니다"
     );
 }
@@ -1099,15 +1113,16 @@ fn quiet_peer_with_unfinished_streams_is_dropped_at_the_idle_deadline() {
     for index in 0..streams {
         client.send_stream(index * 4, &unfinished, false).unwrap();
     }
-    while let Some(datagram) = client.next_datagram() {
-        listener.on_datagram(&datagram, peer, &mut None);
+    let mut datagram = Vec::new();
+    while client.next_datagram(&mut datagram) {
+        listener.on_datagram(&mut datagram, peer, &mut None);
     }
     assert!(
         budget.used() >= before + streams as usize * unfinished.len(),
         "대조군이 무효입니다. 끝나지 않은 요청이 메모리 몫에 잡히지 않았습니다"
     );
 
-    listener.table.drive_timeouts(&listener.socket, 60_000);
+    listener.table.drive_timeouts(&mut listener.socket, 60_000);
     assert!(
         listener.table.conns.is_empty(),
         "쉬는 시간이 지난 연결이 남았습니다"

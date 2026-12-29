@@ -160,7 +160,7 @@ mod tests {
             TransportParams::server_defaults(),
         )
         .expect("client");
-        let mut datagram = client.next_datagram().expect("initial datagram");
+        let mut datagram = client.take_datagram().expect("initial datagram");
         *datagram.last_mut().expect("protected payload") ^= 1;
 
         let mut server = Connection::new_server(
@@ -168,7 +168,7 @@ mod tests {
             b"SERVERID".to_vec(),
             TransportParams::server_defaults(),
         );
-        server.recv_datagram(&datagram).expect("silent packet drop");
+        server.recv_copy(&datagram).expect("silent packet drop");
 
         assert_eq!(
             server.take_diagnostic(),

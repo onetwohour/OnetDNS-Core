@@ -18,7 +18,7 @@ fn packets_carrying_an_answer_keep_at_least_their_sent_bytes() {
     server.burst_credit = 1 << 40;
     let answer = vec![0; usize::from(u16::MAX)];
     server.send_dns_message(0, &answer).unwrap();
-    while server.next_datagram().is_some() {}
+    while server.take_datagram().is_some() {}
     assert!(
         !server.send_streams.has_unsent(),
         "답을 한꺼번에 보내지 못했습니다"
@@ -42,7 +42,10 @@ fn huge_ack_range_stays_compact_and_malformed_ranges_are_rejected() {
     conn.spaces[APP].next_pn = largest + 1;
 
     assert_eq!(conn.on_ack(APP, largest, 0, largest, &[]), Ok(()));
-    assert_eq!(ack_ranges(largest, largest, &[]), Some(vec![(0, largest)]));
+    assert_eq!(
+        ack_ranges(largest, largest, &[]).map(Iterator::collect::<Vec<_>>),
+        Some(vec![(0, largest)])
+    );
     assert_eq!(
         conn.on_ack(APP, 0, 0, 1, &[]),
         Err(QuicError::FrameEncoding)
@@ -154,7 +157,7 @@ fn loss_recovery_retransmits_dropped_query() {
     client.set_now(1000);
     let dns_query = b"\xAB\xCD QUERY";
     client.send_dns_message(0, dns_query).unwrap();
-    let dropped: Vec<Vec<u8>> = std::iter::from_fn(|| client.next_datagram()).collect();
+    let dropped: Vec<Vec<u8>> = std::iter::from_fn(|| client.take_datagram()).collect();
     assert!(!dropped.is_empty(), "질의 데이터그램 생성됨");
 
     assert!(
@@ -163,11 +166,11 @@ fn loss_recovery_retransmits_dropped_query() {
     );
 
     client.on_timeout(1000 + 10_000);
-    let retransmitted: Vec<Vec<u8>> = std::iter::from_fn(|| client.next_datagram()).collect();
+    let retransmitted: Vec<Vec<u8>> = std::iter::from_fn(|| client.take_datagram()).collect();
     assert!(!retransmitted.is_empty(), "PTO로 질의가 재전송됨");
 
     for dg in &retransmitted {
-        server.recv_datagram(dg).unwrap();
+        server.recv_copy(dg).unwrap();
     }
     let reqs = server.take_stream_requests();
     assert_eq!(reqs.len(), 1, "재전송으로 질의가 결국 도착");
@@ -246,13 +249,13 @@ fn only_data_the_burst_credit_holds_back_grows_an_underused_window() {
     let (mut client, mut server) = established_doq_pair();
     let window = 4 * INITIAL_WINDOW;
     let deliver = |client: &mut Connection, server: &mut Connection| {
-        let sent: Vec<Vec<u8>> = std::iter::from_fn(|| server.next_datagram()).collect();
+        let sent: Vec<Vec<u8>> = std::iter::from_fn(|| server.take_datagram()).collect();
         server.burst_credit = 0;
         for datagram in &sent {
-            client.recv_datagram(datagram).unwrap();
+            client.recv_copy(datagram).unwrap();
         }
-        while let Some(ack) = client.next_datagram() {
-            server.recv_datagram(&ack).unwrap();
+        while let Some(ack) = client.take_datagram() {
+            server.recv_copy(&ack).unwrap();
         }
     };
 
@@ -377,7 +380,7 @@ fn a_large_window_still_sends_at_most_the_initial_window_at_once() {
     server.send_stream(0, &vec![0x5a; 200_000], true).unwrap();
 
     let in_flight = server.bytes_in_flight;
-    let burst: Vec<Vec<u8>> = std::iter::from_fn(|| server.next_datagram()).collect();
+    let burst: Vec<Vec<u8>> = std::iter::from_fn(|| server.take_datagram()).collect();
     let sent = server.bytes_in_flight - in_flight;
     assert!(
         sent <= INITIAL_WINDOW + MAX_DATAGRAM as u64,
@@ -387,18 +390,18 @@ fn a_large_window_still_sends_at_most_the_initial_window_at_once() {
 
     server.set_now(1_000 + server.srtt_ms);
     assert!(
-        server.next_datagram().is_some(),
+        server.take_datagram().is_some(),
         "시간이 지나면 다시 보낸다"
     );
-    while server.next_datagram().is_some() {}
+    while server.take_datagram().is_some() {}
 
     for datagram in &burst {
-        client.recv_datagram(datagram).unwrap();
+        client.recv_copy(datagram).unwrap();
     }
-    while let Some(ack) = client.next_datagram() {
-        server.recv_datagram(&ack).unwrap();
+    while let Some(ack) = client.take_datagram() {
+        server.recv_copy(&ack).unwrap();
     }
-    assert!(server.next_datagram().is_some(), "확인이 오면 다시 보낸다");
+    assert!(server.take_datagram().is_some(), "확인이 오면 다시 보낸다");
 }
 
 #[test]
@@ -412,16 +415,15 @@ fn ack_of_ack_only_packets_detects_earlier_loss() {
 
     server.set_now(1_000);
     server.send_dns_message(0, b"\x00\x00 RESPONSE").unwrap();
-    while server.next_datagram().is_some() {}
+    while server.take_datagram().is_some() {}
     let lost = server.spaces[APP].sent.iter().last().expect("응답 패킷").pn;
 
     for _ in 0..3 {
         client.out_frames_app.push(Frame::Ping);
-        client.flush();
-        while let Some(datagram) = client.next_datagram() {
-            server.recv_datagram(&datagram).unwrap();
+        while let Some(datagram) = client.take_datagram() {
+            server.recv_copy(&datagram).unwrap();
         }
-        while server.next_datagram().is_some() {}
+        while server.take_datagram().is_some() {}
     }
     let largest = server.spaces[APP].next_pn - 1;
     assert!(
@@ -444,9 +446,8 @@ fn ack_of_ack_only_packets_detects_earlier_loss() {
         },
     );
     server.process_packet(APP, 1_000, &ack).unwrap();
-    server.flush();
-    while let Some(datagram) = server.next_datagram() {
-        client.recv_datagram(&datagram).unwrap();
+    while let Some(datagram) = server.take_datagram() {
+        client.recv_copy(&datagram).unwrap();
     }
     let responses = client.take_stream_requests();
     assert_eq!(
@@ -468,9 +469,11 @@ fn first_probe_carries_data_behind_the_oldest_packet() {
 
     server.set_now(1_000);
     server.out_frames_app.push(Frame::HandshakeDone);
-    server.flush();
+    let handshake_done = server.take_datagram();
     server.send_dns_message(0, b"\x00\x00 RESPONSE").unwrap();
-    let lost: Vec<Vec<u8>> = std::iter::from_fn(|| server.next_datagram()).collect();
+    let lost: Vec<Vec<u8>> = (handshake_done.into_iter())
+        .chain(std::iter::from_fn(|| server.take_datagram()))
+        .collect();
     assert_eq!(
         lost.len(),
         2,
@@ -478,10 +481,10 @@ fn first_probe_carries_data_behind_the_oldest_packet() {
     );
 
     server.on_timeout(1_000 + server.base_pto_ms());
-    let probes: Vec<Vec<u8>> = std::iter::from_fn(|| server.next_datagram()).collect();
+    let probes: Vec<Vec<u8>> = std::iter::from_fn(|| server.take_datagram()).collect();
     assert!(!probes.is_empty(), "PTO 에 프로브가 나가야 합니다");
     for datagram in &probes {
-        client.recv_datagram(datagram).unwrap();
+        client.recv_copy(datagram).unwrap();
     }
     let responses = client.take_stream_requests();
     assert_eq!(responses.len(), 1, "첫 프로브가 응답을 싣지 않았습니다");
@@ -497,7 +500,7 @@ fn pto_requeues_only_what_its_probes_carry() {
 
     server.set_now(1_000);
     server.send_dns_message(0, &[0x5a; 8_000]).unwrap();
-    while server.next_datagram().is_some() {}
+    while server.take_datagram().is_some() {}
     let carrying = |conn: &Connection| {
         conn.spaces[APP]
             .sent
@@ -572,7 +575,7 @@ fn next_pto_waits_twice_as_long_after_the_latest_probe() {
 
     server.set_now(1_000);
     server.send_dns_message(0, b"\x00\x00 RESPONSE").unwrap();
-    while server.next_datagram().is_some() {}
+    while server.take_datagram().is_some() {}
 
     let base = server.base_pto_ms();
     let first_probe_at = 1_000 + base;
@@ -583,27 +586,27 @@ fn next_pto_waits_twice_as_long_after_the_latest_probe() {
     );
     server.on_timeout(first_probe_at - 1);
     assert!(
-        server.next_datagram().is_none(),
+        server.take_datagram().is_none(),
         "PTO 가 너무 일찍 났습니다"
     );
     server.on_timeout(first_probe_at);
     assert!(
-        server.next_datagram().is_some(),
+        server.take_datagram().is_some(),
         "첫 PTO 에 프로브가 나가야 합니다"
     );
-    while server.next_datagram().is_some() {}
+    while server.take_datagram().is_some() {}
 
     assert_eq!(server.next_timeout_ms(), Some(first_probe_at + 2 * base));
     server.on_timeout(first_probe_at + 2 * base - 1);
     assert!(
-        server.next_datagram().is_none(),
+        server.take_datagram().is_none(),
         "다음 PTO 는 마지막 프로브로부터 두 배를 기다려야 합니다"
     );
     server.on_timeout(first_probe_at + 2 * base);
-    let probes: Vec<Vec<u8>> = std::iter::from_fn(|| server.next_datagram()).collect();
+    let probes: Vec<Vec<u8>> = std::iter::from_fn(|| server.take_datagram()).collect();
     assert!(!probes.is_empty(), "두 번째 PTO 에 프로브가 나가야 합니다");
     for datagram in &probes {
-        client.recv_datagram(datagram).unwrap();
+        client.recv_copy(datagram).unwrap();
     }
     assert_eq!(client.take_stream_requests().len(), 1);
 }
@@ -617,20 +620,45 @@ fn probe_is_sent_when_congestion_window_is_full() {
 
     server.set_now(1_000);
     server.send_dns_message(0, b"\x00\x00 RESPONSE").unwrap();
-    while server.next_datagram().is_some() {}
+    while server.take_datagram().is_some() {}
     server.bytes_in_flight = server.cwnd;
     assert!(!server.can_send_new());
 
     server.on_timeout(1_000 + server.base_pto_ms());
-    let probes: Vec<Vec<u8>> = std::iter::from_fn(|| server.next_datagram()).collect();
+    let probes: Vec<Vec<u8>> = std::iter::from_fn(|| server.take_datagram()).collect();
     assert!(
         !probes.is_empty(),
         "윈도우가 찼다고 프로브를 보내지 않았습니다"
     );
     for datagram in &probes {
-        client.recv_datagram(datagram).unwrap();
+        client.recv_copy(datagram).unwrap();
     }
     assert_eq!(client.take_stream_requests().len(), 1);
+}
+
+#[test]
+/// The probes a PTO allows end with the datagrams that follow it, so data queued later still waits
+/// for the window.
+fn probes_a_pto_leaves_unused_do_not_pass_the_window_later() {
+    let (mut client, mut server) = established_doq_pair();
+    deliver_query(&mut client, &mut server, 0);
+    deliver_query(&mut client, &mut server, 4);
+    server.set_now(1_000);
+    server.send_dns_message(0, b"\x00\x00 RESPONSE").unwrap();
+    while server.take_datagram().is_some() {}
+    server.bytes_in_flight = server.cwnd;
+
+    server.on_timeout(1_000 + server.base_pto_ms());
+    assert_eq!(
+        std::iter::from_fn(|| server.take_datagram()).count(),
+        1,
+        "대조군이 무효입니다. 작은 답의 PTO 가 프로브를 하나만 써야 하나가 남습니다"
+    );
+    server.send_dns_message(4, b"\x00\x00 LATER").unwrap();
+    assert!(
+        server.take_datagram().is_none(),
+        "PTO 가 쓰고 남은 프로브로 윈도우를 넘겨 보냈습니다"
+    );
 }
 
 #[test]
@@ -641,12 +669,12 @@ fn a_pto_sends_two_probes_of_the_oldest_data() {
     deliver_query(&mut client, &mut server, 0);
     server.set_now(1_000);
     server.send_dns_message(0, &[0x5a; 6_000]).unwrap();
-    while server.next_datagram().is_some() {}
+    while server.take_datagram().is_some() {}
     assert!(!server.send_streams.has_turn(), "답을 다 보내지 못했습니다");
     server.bytes_in_flight = server.cwnd;
 
     server.on_timeout(1_000 + server.base_pto_ms());
-    let probes: Vec<Vec<u8>> = std::iter::from_fn(|| server.next_datagram()).collect();
+    let probes: Vec<Vec<u8>> = std::iter::from_fn(|| server.take_datagram()).collect();
     let sizes: Vec<usize> = probes.iter().map(Vec::len).collect();
     assert!(
         sizes.len() == 2 && sizes[0] == MAX_DATAGRAM,
@@ -668,17 +696,17 @@ fn time_threshold_loss_fires_without_another_ack() {
 
     server.set_now(1_000);
     server.send_dns_message(0, b"\x00\x00 FIRST").unwrap();
-    while server.next_datagram().is_some() {}
+    while server.take_datagram().is_some() {}
     server.set_now(1_010);
     server.send_dns_message(4, b"\x00\x00 SECOND").unwrap();
-    while let Some(datagram) = server.next_datagram() {
-        client.recv_datagram(&datagram).unwrap();
+    while let Some(datagram) = server.take_datagram() {
+        client.recv_copy(&datagram).unwrap();
     }
     server.set_now(1_020);
-    while let Some(datagram) = client.next_datagram() {
-        server.recv_datagram(&datagram).unwrap();
+    while let Some(datagram) = client.take_datagram() {
+        server.recv_copy(&datagram).unwrap();
     }
-    while server.next_datagram().is_some() {}
+    while server.take_datagram().is_some() {}
 
     let due = server.spaces[APP]
         .loss_time_ms
@@ -688,13 +716,13 @@ fn time_threshold_loss_fires_without_another_ack() {
         "손실 판정이 PTO 보다 먼저 와야 이 시험이 의미가 있습니다"
     );
     server.on_timeout(due - 1);
-    assert!(server.next_datagram().is_none());
+    assert!(server.take_datagram().is_none());
 
     server.on_timeout(due);
-    let resent: Vec<Vec<u8>> = std::iter::from_fn(|| server.next_datagram()).collect();
+    let resent: Vec<Vec<u8>> = std::iter::from_fn(|| server.take_datagram()).collect();
     assert!(!resent.is_empty(), "판정 시각에 다시 보내지 않았습니다");
     for datagram in &resent {
-        client.recv_datagram(datagram).unwrap();
+        client.recv_copy(datagram).unwrap();
     }
     let responses = client.take_stream_requests();
     assert!(responses
@@ -710,16 +738,16 @@ fn only_the_first_packet_sent_after_a_receive_restarts_the_idle_timer() {
 
     server.set_now(1_000);
     server.send_dns_message(0, b"\x00\x00 RESPONSE").unwrap();
-    while server.next_datagram().is_some() {}
+    while server.take_datagram().is_some() {}
     let deadline = server.idle_deadline_ms().unwrap();
     let idle = deadline - server.last_activity_ms;
 
     server.on_timeout(1_000 + server.base_pto_ms());
     assert!(
-        server.next_datagram().is_some(),
+        server.take_datagram().is_some(),
         "PTO 에 프로브가 나가야 합니다"
     );
-    while server.next_datagram().is_some() {}
+    while server.take_datagram().is_some() {}
     assert_eq!(
         server.idle_deadline_ms(),
         Some(deadline),
@@ -743,8 +771,8 @@ fn only_the_application_pto_waits_for_the_peers_ack_delay() {
     )
     .unwrap();
     client.set_now(1_000);
-    assert!(client.next_datagram().is_some());
-    while client.next_datagram().is_some() {}
+    assert!(client.take_datagram().is_some());
+    while client.take_datagram().is_some() {}
     assert_eq!(
         client.next_timeout_ms(),
         Some(1_000 + client.base_pto_ms() - DEFAULT_MAX_ACK_DELAY_MS),
@@ -763,7 +791,7 @@ fn the_pto_keeps_doubling_until_the_idle_timeout() {
     deliver_query(&mut client, &mut server, 0);
     server.set_now(1_000);
     server.send_dns_message(0, b"\x00\x00 RESPONSE").unwrap();
-    while server.next_datagram().is_some() {}
+    while server.take_datagram().is_some() {}
 
     let base = server.base_pto_ms();
     let mut probe_at = 1_000;
@@ -775,7 +803,7 @@ fn the_pto_keeps_doubling_until_the_idle_timeout() {
             "{doubling}번 두 배로 늘린 PTO"
         );
         server.on_timeout(probe_at);
-        while server.next_datagram().is_some() {}
+        while server.take_datagram().is_some() {}
     }
 }
 
@@ -785,7 +813,6 @@ fn negotiated_idle_timeout_closes_and_discards_pending_output() {
     tp.max_idle_timeout = 100;
     let mut conn =
         Connection::new_server(server_cfg(vec![b"doq".to_vec()]), b"SERVERID".to_vec(), tp);
-    conn.out_datagrams.push_back(vec![1, 2, 3]);
     conn.out_frames_app.push(Frame::Ping);
     conn.send_stream(1, b"pending", true).unwrap();
     assert!(conn.send_streams.has_unsent());
@@ -805,7 +832,7 @@ fn negotiated_idle_timeout_closes_and_discards_pending_output() {
         conn.is_terminated(),
         "유휴 종료는 RFC 9000 대로 기다릴 기간 없이 상태를 버려야 합니다"
     );
-    assert!(conn.next_datagram().is_none());
+    assert!(conn.take_datagram().is_none());
     assert!(conn.out_frames_app.is_empty());
     assert_eq!(conn.send_streams.len(), 0);
 }
@@ -829,7 +856,7 @@ fn an_answer_is_delivered_only_once_the_peer_acknowledged_it() {
         !server.is_delivered(),
         "아직 내보내지 않은 답을 전한 것으로 봤습니다"
     );
-    let lost: Vec<Vec<u8>> = std::iter::from_fn(|| server.next_datagram()).collect();
+    let lost: Vec<Vec<u8>> = std::iter::from_fn(|| server.take_datagram()).collect();
     assert!(!lost.is_empty());
     assert!(
         !server.is_delivered(),
@@ -839,12 +866,12 @@ fn an_answer_is_delivered_only_once_the_peer_acknowledged_it() {
     // Three later packets the peer acknowledges make the first one lost.
     for stream in [4, 8, 12] {
         server.send_dns_message(stream, b"\x00\x00 ANSWER").unwrap();
-        while let Some(datagram) = server.next_datagram() {
-            client.recv_datagram(&datagram).unwrap();
+        while let Some(datagram) = server.take_datagram() {
+            client.recv_copy(&datagram).unwrap();
         }
     }
-    while let Some(ack) = client.next_datagram() {
-        server.recv_datagram(&ack).unwrap();
+    while let Some(ack) = client.take_datagram() {
+        server.recv_copy(&ack).unwrap();
     }
     assert!(!server.spaces[APP].rtx.is_empty());
     assert!(

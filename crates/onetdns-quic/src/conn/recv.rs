@@ -17,11 +17,13 @@ pub(super) enum PacketKind {
 }
 
 impl Connection {
-    /// When a connection error is returned, the close frame for it is already queued and the
-    /// connection closed: RFC 9000 has connection errors reported with CONNECTION_CLOSE, so the
-    /// caller still sends the queued datagrams. A closed connection does not decrypt packets;
+    /// When a connection error is returned, the connection is closed and its close is the next
+    /// datagram out: RFC 9000 has connection errors reported with CONNECTION_CLOSE, so the caller
+    /// still sends what next_datagram writes. A closed connection does not decrypt packets;
     /// during the closing period it only decides whether to resend the close datagram.
-    pub fn recv_datagram(&mut self, dg: &[u8]) -> Result<(), QuicError> {
+    ///
+    /// Packets are decrypted where they lie, so `dg` is left changed.
+    pub fn recv_datagram(&mut self, dg: &mut [u8]) -> Result<(), QuicError> {
         if self.closed {
             self.answer_while_closing(dg.len());
             return Ok(());
@@ -40,17 +42,18 @@ impl Connection {
     /// The bytes are unauthenticated: lengths and IDs are all checked, and a packet that fails to
     /// decrypt is dropped silently, since an error would be a probing signal.
     #[expect(clippy::too_many_lines)]
-    fn recv_packets(&mut self, dg: &[u8]) -> Result<(), QuicError> {
+    fn recv_packets(&mut self, dg: &mut [u8]) -> Result<(), QuicError> {
+        let len = dg.len();
         if let Some(token) = self.peer_reset_token {
-            if dg.len() >= 16 && ct_eq(&dg[dg.len() - 16..], &token) {
+            if len >= 16 && ct_eq(&dg[len - 16..], &token) {
                 self.reset_received = true;
                 self.enter_draining();
                 return Ok(());
             }
         }
         let mut pos = 0usize;
-        while pos < dg.len() && !self.closed {
-            let rest = &dg[pos..];
+        while pos < len && !self.closed {
+            let rest = &mut dg[pos..];
             let first = rest[0];
             if first & 0x80 == 0 {
                 if first & 0x40 == 0 {
@@ -70,11 +73,11 @@ impl Connection {
                 if phase_changed {
                     self.commit_key_update();
                 }
-                pos = dg.len();
+                pos = len;
                 if sp.reserved_bits != 0 {
                     return Err(QuicError::Frame);
                 }
-                self.process_packet_kind(APP, sp.pn, &sp.payload, PacketKind::OneRtt)?;
+                self.process_packet_kind(APP, sp.pn, sp.payload, PacketKind::OneRtt)?;
             } else {
                 if first & 0x40 == 0 {
                     break;
@@ -137,6 +140,10 @@ impl Connection {
                 pos += lp.consumed;
 
                 if space == INITIAL {
+                    // RFC 9000 has a client discard a server Initial that carries a token.
+                    if self.role == Role::Client && !lp.token.is_empty() {
+                        continue;
+                    }
                     // RFC 9000 sets the destination from the peer's first Initial only and drops
                     // later Initials with another source ID. Anyone who knows the destination ID
                     // can derive Initial keys, so switching on every Initial would let one forged
@@ -159,11 +166,11 @@ impl Connection {
                 if lp.reserved_bits != 0 {
                     return Err(QuicError::Frame);
                 }
-                self.process_packet_kind(space, lp.pn, &lp.payload, kind)?;
+                self.process_packet_kind(space, lp.pn, lp.payload, kind)?;
             }
         }
-        if self.closed && pos < dg.len() {
-            self.take_one_rtt_close(&dg[pos..]);
+        if self.closed && pos < len {
+            self.take_one_rtt_close(&mut dg[pos..]);
         }
         self.discard_finished_spaces();
         Ok(())
@@ -184,6 +191,8 @@ impl Connection {
         self.process_packet_kind(space, pn, payload, kind)
     }
 
+    /// Frames are handled as they are read, so a packet that turns out malformed has had the frames
+    /// before the bad one handled when the connection closes over it.
     #[expect(clippy::too_many_lines)]
     pub(super) fn process_packet_kind(
         &mut self,
@@ -195,13 +204,13 @@ impl Connection {
         if !self.spaces[space].accept_packet_number(pn) {
             return Ok(());
         }
-        let frames = frame::parse(payload).ok_or(QuicError::FrameEncoding)?;
-        if frames.is_empty() {
+        // RFC 9000 makes a packet without frames a protocol violation.
+        if payload.is_empty() {
             return Err(QuicError::Frame);
         }
         let mut ack_eliciting = false;
-        for f in frames {
-            match f {
+        for f in frame::frames(payload) {
+            match f.ok_or(QuicError::FrameEncoding)? {
                 Frame::Padding(_) => {}
                 Frame::Ack {
                     largest,

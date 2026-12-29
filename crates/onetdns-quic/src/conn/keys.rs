@@ -174,10 +174,10 @@ impl Connection {
     /// Returns the packet and whether the peer moved to the next key phase; None without 1-RTT
     /// keys, for a packet that does not open, or for a next-phase packet before the handshake
     /// completes, since a peer may update keys only after that.
-    pub(super) fn unprotect_one_rtt(
+    pub(super) fn unprotect_one_rtt<'a>(
         &mut self,
-        pkt: &[u8],
-    ) -> Result<Option<(packet::ShortPacket, bool)>, QuicError> {
+        pkt: &'a mut [u8],
+    ) -> Result<Option<(packet::ShortPacket<'a>, bool)>, QuicError> {
         let (Some(keys), Some(update)) = (
             self.spaces[APP].recv_keys.as_ref(),
             self.key_update.as_ref(),
@@ -281,7 +281,7 @@ mod tests {
         };
         let suite = Suite::from_tls(TLS_AES_256_GCM_SHA384).unwrap();
         server.install_secrets(pair(Level::Handshake));
-        let sealed = packet::protect_long(
+        let mut sealed = packet::protect_long(
             &suite.keys(&secret),
             ptype::HANDSHAKE,
             b"SERVERID",
@@ -292,18 +292,20 @@ mod tests {
             b"handshake",
         );
         let recv = server.spaces[HANDSHAKE].recv_keys.as_ref().unwrap();
-        let opened = packet::unprotect_long(recv, &sealed, 0)
+        let opened = packet::unprotect_long(recv, &mut sealed, 0)
             .expect("Handshake 수신 키는 협상한 스위트로 유도해야 합니다");
         assert_eq!(opened.payload, b"handshake");
 
         server.install_secrets(pair(Level::Application));
         server.update_send_key();
         let send = server.spaces[APP].send_keys.as_ref().unwrap();
-        let sealed = packet::protect_short(send, b"CLIENTID", 0, 4, b"updated", true);
+        let mut sealed = packet::protect_short(send, b"CLIENTID", 0, 4, b"updated", true);
         let mut expected = suite.keys(&secret);
         expected.packet = suite.packet_key(&suite.next_secret(&secret));
-        let (opened, _) = packet::unprotect_short(&expected, &expected.packet, true, &sealed, 8, 0)
-            .expect("키 업데이트는 다음 비밀값의 키로 바꾸고 헤더 보호 키는 그대로 둬야 합니다");
+        let (opened, _) =
+            packet::unprotect_short(&expected, &expected.packet, true, &mut sealed, 8, 0).expect(
+                "키 업데이트는 다음 비밀값의 키로 바꾸고 헤더 보호 키는 그대로 둬야 합니다",
+            );
         assert_eq!(opened.payload, b"updated");
     }
 
@@ -313,14 +315,14 @@ mod tests {
     fn next_phase_packet_before_the_handshake_completes_is_dropped() {
         let (mut client, mut server) = established_doq_pair();
         client.send_dns_message(0, b"\xAB\xCD Q").unwrap();
-        while let Some(dg) = client.next_datagram() {
-            server.recv_datagram(&dg).unwrap();
+        while let Some(dg) = client.take_datagram() {
+            server.recv_copy(&dg).unwrap();
         }
         server.update_send_key();
         server.send_dns_message(0, b"\xAB\xCD R").unwrap();
         client.handshake_complete = false;
-        while let Some(dg) = server.next_datagram() {
-            client.recv_datagram(&dg).unwrap();
+        while let Some(dg) = server.take_datagram() {
+            client.recv_copy(&dg).unwrap();
         }
         assert!(
             client.take_stream_requests().is_empty(),
@@ -382,7 +384,7 @@ mod tests {
             client.send_key_phase, phase,
             "한도에 이른 키는 바꿔야 합니다"
         );
-        server.recv_datagram(&pkt).unwrap();
+        server.recv_copy(&pkt).unwrap();
         assert_eq!(server.recv_key_phase, client.send_key_phase);
 
         let phase = client.send_key_phase;
@@ -398,7 +400,7 @@ mod tests {
         client.key_update.as_mut().unwrap().sealed = client.suite.confidentiality_limit() - 1;
         client.spaces[APP].largest_acked = None;
         client.send_dns_message(0, &[0; 2000]).unwrap();
-        assert_eq!(client.next_datagram(), None);
+        assert_eq!(client.take_datagram(), None);
         assert!(client.is_closed());
     }
 
@@ -416,21 +418,21 @@ mod tests {
         };
         let limit = server.suite.integrity_limit();
         server.auth_failures = limit - 1;
-        assert_eq!(server.recv_datagram(&forged()), Ok(()));
+        assert_eq!(server.recv_copy(&forged()), Ok(()));
         assert_eq!(
             server.auth_failures, limit,
             "인증에 실패한 패킷을 세야 합니다"
         );
 
         let sample_end = 1 + server.local_cid.len() + 20;
-        assert_eq!(server.recv_datagram(&forged()[..sample_end - 1]), Ok(()));
+        assert_eq!(server.recv_copy(&forged()[..sample_end - 1]), Ok(()));
         assert_eq!(
             server.auth_failures, limit,
             "키를 대 보지 못한 패킷은 세지 않습니다"
         );
 
-        assert_eq!(server.recv_datagram(&forged()), Err(QuicError::AeadLimit));
-        let close = server.next_datagram().expect("CONNECTION_CLOSE 데이터그램");
+        assert_eq!(server.recv_copy(&forged()), Err(QuicError::AeadLimit));
+        let close = server.take_datagram().expect("CONNECTION_CLOSE 데이터그램");
         assert!(
             sent_frames(&server, &close).iter().any(|frame| matches!(
                 frame,
@@ -472,7 +474,7 @@ mod tests {
             &encode_frames(&[Frame::Ping]),
         );
         server.auth_failures = 1 << 36;
-        assert_eq!(server.recv_datagram(&forged), Err(QuicError::AeadLimit));
+        assert_eq!(server.recv_copy(&forged), Err(QuicError::AeadLimit));
     }
 
     #[test]
@@ -498,8 +500,8 @@ mod tests {
         assert_ne!(client.send_key_phase, before, "송신 페이즈 토글");
 
         client.send_dns_message(4, b"\xAB\xCD Q2-after-KU").unwrap();
-        while let Some(dg) = client.next_datagram() {
-            server.recv_datagram(&dg).unwrap();
+        while let Some(dg) = client.take_datagram() {
+            server.recv_copy(&dg).unwrap();
         }
         let reqs = server.take_stream_requests();
         assert_eq!(reqs.len(), 1, "키 업데이트 후에도 질의 도착");
@@ -510,8 +512,8 @@ mod tests {
         );
 
         server.send_dns_message(4, b"\xAB\xCD R2").unwrap();
-        while let Some(dg) = server.next_datagram() {
-            client.recv_datagram(&dg).unwrap();
+        while let Some(dg) = server.take_datagram() {
+            client.recv_copy(&dg).unwrap();
         }
         let resps = client.take_stream_requests();
         assert_eq!(resps.len(), 1);
@@ -553,15 +555,15 @@ mod tests {
             TransportParams::server_defaults(),
         )
         .unwrap();
-        let first_flight = client.next_datagram().expect("첫 Initial");
-        server.recv_datagram(&first_flight).unwrap();
+        let first_flight = client.take_datagram().expect("첫 Initial");
+        server.recv_copy(&first_flight).unwrap();
         pump(&mut client, &mut server);
         assert!(server.spaces[INITIAL].discarded);
 
-        server.recv_datagram(&first_flight).unwrap();
+        server.recv_copy(&first_flight).unwrap();
         assert!(server.spaces[INITIAL].recv_keys.is_none());
         assert!(server.spaces[INITIAL].send_keys.is_none());
         assert!(!server.is_closed());
-        assert!(server.next_datagram().is_none());
+        assert!(server.take_datagram().is_none());
     }
 }

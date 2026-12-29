@@ -4,6 +4,8 @@
 //! The parser reads unauthenticated bytes: every length and connection ID size is checked, and no
 //! input may panic.
 
+use std::ops::Range;
+
 use onetdns_tls::aead::TAG_LEN;
 
 use crate::protect::{PacketKey, PacketKeys};
@@ -22,25 +24,24 @@ pub mod ptype {
     pub const RETRY: u8 = 0x03;
 }
 
+/// A packet opened in the datagram that carried it; the payload is the plaintext there.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LongPacket<'a> {
-    pub ptype: u8,
-    pub version: u32,
-    pub dcid: &'a [u8],
     pub scid: &'a [u8],
     pub token: &'a [u8],
     pub pn: u64,
-    pub payload: Vec<u8>,
+    pub payload: &'a [u8],
     pub reserved_bits: u8,
 
     /// Bytes this packet took from the datagram; coalesced packets may follow.
     pub consumed: usize,
 }
 
+/// A packet opened in the datagram that carried it; the payload is the plaintext there.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ShortPacket {
+pub struct ShortPacket<'a> {
     pub pn: u64,
-    pub payload: Vec<u8>,
+    pub payload: &'a [u8],
     pub reserved_bits: u8,
 }
 
@@ -310,84 +311,63 @@ fn protect(
     pkt
 }
 
+/// Opens the packet at the start of `pkt` where it lies, so a packet that does not open is left
+/// changed and good only for dropping.
 pub fn unprotect_long<'a>(
     keys: &PacketKeys,
-    pkt: &'a [u8],
+    pkt: &'a mut [u8],
     largest_pn: u64,
 ) -> Result<LongPacket<'a>, OpenError> {
     let header = parse_long_header(pkt).ok_or(OpenError::Malformed)?;
     let (first, pn, payload) = open(
         keys,
-        pkt.get(..header.end).ok_or(OpenError::Malformed)?,
+        &mut pkt[..header.end],
         header.pn_offset,
         largest_pn,
         |_| &keys.packet,
     )?;
+    let pkt: &'a [u8] = pkt;
     Ok(LongPacket {
-        ptype: header.ptype,
-        version: header.version,
-        dcid: header.dcid,
-        scid: header.scid,
-        token: header.token,
+        scid: &pkt[header.scid],
+        token: &pkt[header.token],
         pn,
-        payload,
+        payload: &pkt[payload],
         reserved_bits: reserved_bits(first),
         consumed: header.end,
     })
 }
 
-/// Long header fields readable before decryption.
-struct LongHeader<'a> {
-    ptype: u8,
-    version: u32,
-    dcid: &'a [u8],
-    scid: &'a [u8],
+/// Where the parts of a long header packet lie.
+struct LongHeader {
+    scid: Range<usize>,
     /// Empty unless Initial.
-    token: &'a [u8],
+    token: Range<usize>,
     pn_offset: usize,
     /// Coalesced packets may follow.
     end: usize,
 }
 
-/// Reads up to the length field. Retry has no length field, so it is refused.
-fn parse_long_header(pkt: &[u8]) -> Option<LongHeader<'_>> {
+/// Reads up to the length field. Refuses Retry, which has no length field, and versions other than
+/// 1, the only one spoken.
+fn parse_long_header(pkt: &[u8]) -> Option<LongHeader> {
     let first = *pkt.first()?;
-    if first & 0x80 == 0 {
-        return None;
-    }
     let ptype_val = (first & 0x30) >> 4;
-    if ptype_val == ptype::RETRY {
+    if first & 0x80 == 0 || ptype_val == ptype::RETRY || pkt.get(1..5)? != VERSION_1.to_be_bytes() {
         return None;
     }
-    let mut pos = 1usize;
-    let version = u32::from_be_bytes(pkt.get(pos..pos + 4)?.try_into().ok()?);
-    pos += 4;
-    let dcid_len = *pkt.get(pos)? as usize;
-    if dcid_len > 20 {
-        return None;
-    }
-    pos += 1;
-    let dcid = pkt.get(pos..pos + dcid_len)?;
-    pos += dcid_len;
-    let scid_len = *pkt.get(pos)? as usize;
-    if scid_len > 20 {
-        return None;
-    }
-    pos += 1;
-    let scid = pkt.get(pos..pos + scid_len)?;
-    pos += scid_len;
-    let token: &[u8] = if ptype_val == ptype::INITIAL {
+    let mut pos = 5;
+    cid_at(pkt, &mut pos)?;
+    let scid = cid_at(pkt, &mut pos)?;
+    let token = if ptype_val == ptype::INITIAL {
         let (tl, n) = varint::read(pkt.get(pos..)?)?;
         let tl = usize::try_from(tl).ok()?;
         if tl > MAX_RETRY_TOKEN {
             return None;
         }
-        pos += n;
-        let t = pkt.get(pos..pos + tl)?;
-        pos += tl;
-        t
+        pos += n + tl;
+        pos - tl..pos
     } else {
-        &[]
+        pos..pos
     };
     let (length, n) = varint::read(pkt.get(pos..)?)?;
     pos += n;
@@ -396,14 +376,22 @@ fn parse_long_header(pkt: &[u8]) -> Option<LongHeader<'_>> {
         return None;
     }
     Some(LongHeader {
-        ptype: ptype_val,
-        version,
-        dcid,
         scid,
         token,
         pn_offset: pos,
         end,
     })
+}
+
+/// The connection ID whose length byte is at `pos`, which moves past it.
+fn cid_at(pkt: &[u8], pos: &mut usize) -> Option<Range<usize>> {
+    let len = usize::from(*pkt.get(*pos)?);
+    let start = *pos + 1;
+    if len > 20 || pkt.len() < start + len {
+        return None;
+    }
+    *pos = start + len;
+    Some(start..*pos)
 }
 
 /// Lets the caller skip a packet it cannot decrypt and go on with the packets coalesced after it,
@@ -412,16 +400,16 @@ pub fn long_packet_len(pkt: &[u8]) -> Option<usize> {
     parse_long_header(pkt).map(|header| header.end)
 }
 
-/// `next` opens a packet whose Key Phase bit differs from `key_phase`, and the bool returned says
-/// it did.
-pub fn unprotect_short(
+/// Opens `pkt` where it lies, as [`unprotect_long`] does. `next` opens a packet whose Key Phase bit
+/// differs from `key_phase`, and the bool returned says it did.
+pub fn unprotect_short<'a>(
     keys: &PacketKeys,
     next: &PacketKey,
     key_phase: bool,
-    pkt: &[u8],
+    pkt: &'a mut [u8],
     dcid_len: usize,
     largest_pn: u64,
-) -> Result<(ShortPacket, bool), OpenError> {
+) -> Result<(ShortPacket<'a>, bool), OpenError> {
     if pkt.first().is_none_or(|first| first & 0x80 != 0) {
         return Err(OpenError::Malformed);
     }
@@ -433,41 +421,39 @@ pub fn unprotect_short(
             &keys.packet
         }
     })?;
+    let pkt: &'a [u8] = pkt;
     let packet = ShortPacket {
         pn,
-        payload,
+        payload: &pkt[payload],
         reserved_bits: reserved_bits(first),
     };
     Ok((packet, next_phase(first)))
 }
 
-/// Removes header protection from a copy of `pkt` and opens the copy in place with the key `key`
-/// picks by the unmasked first byte. Returns that byte, the packet number, and the plaintext.
+/// Removes header protection from `pkt` and opens it in place with the key `key` picks by the
+/// unmasked first byte. Returns that byte, the packet number, and where the plaintext lies.
 fn open<'k>(
     keys: &PacketKeys,
-    pkt: &[u8],
+    pkt: &mut [u8],
     pn_offset: usize,
     largest_pn: u64,
     key: impl FnOnce(u8) -> &'k PacketKey,
-) -> Result<(u8, u64, Vec<u8>), OpenError> {
+) -> Result<(u8, u64, Range<usize>), OpenError> {
     let mask = keys
         .header_mask(pkt, pn_offset)
         .ok_or(OpenError::Malformed)?;
-    let mut packet = pkt.to_vec();
-    let pn_len = mask.remove(&mut packet, pn_offset);
+    let pn_len = mask.remove(pkt, pn_offset);
     let header_len = pn_offset + pn_len;
-    let truncated = packet[pn_offset..header_len]
+    let truncated = pkt[pn_offset..header_len]
         .iter()
         .fold(0, |pn, &byte| (pn << 8) | u64::from(byte));
     let pn = decode_pn(largest_pn, truncated, 8 * pn_len as u32);
-    let first = packet[0];
-    let (header, sealed) = packet.split_at_mut(header_len);
+    let first = pkt[0];
+    let (header, sealed) = pkt.split_at_mut(header_len);
     let len = key(first)
         .open(pn, header, sealed)
         .ok_or(OpenError::Unauthenticated)?;
-    packet.copy_within(header_len..header_len + len, 0);
-    packet.truncate(len);
-    Ok((first, pn, packet))
+    Ok((first, pn, header_len..header_len + len))
 }
 
 /// What a peer that breaks RFC 9000 sends: `pkt`, which `keys` protect, sealed again with `bits`
@@ -483,13 +469,14 @@ pub(crate) fn set_first_byte_bits(
         Some(header) => header.pn_offset,
         None => 1 + dcid_len,
     };
-    let (first, pn, payload) =
-        open(keys, pkt, pn_offset, 0, |_| &keys.packet).expect("These keys protect the packet");
+    let mut opened = pkt.to_vec();
+    let (first, pn, payload) = open(keys, &mut opened, pn_offset, 0, |_| &keys.packet)
+        .expect("These keys protect the packet");
     let pn_len = usize::from(first & 0x03) + 1;
     let mut packet = pkt[..pn_offset].to_vec();
     packet[0] = first | bits;
     packet.extend_from_slice(&pn.to_be_bytes()[8 - pn_len..]);
-    packet.extend_from_slice(&payload);
+    packet.extend_from_slice(&opened[payload]);
     // A long header keeps its length field: the payload is as long as before.
     let unsealed = Unsealed {
         start: 0,
@@ -526,7 +513,7 @@ mod tests {
             "89690b84d08a60993c144eca684d1081287c834d5311bcf32bb9da1a002b0002",
             "0304"
         ));
-        let protected = hex(concat!(
+        let mut protected = hex(concat!(
             "cf000000010008f067a5502a4262b5004075c0d95a482cd0991cd25b0aac406a",
             "5816b6394100f37a1c69797554780bb38cc5a99f5ede4cf73c3ec2493a1839b3",
             "dbcba3f6ea46c5b7684df3548e7ddeb9c3bf9c73cc3f3bded74b562bfb19fb84",
@@ -537,7 +524,7 @@ mod tests {
         let sealed = protect_long(&server, ptype::INITIAL, &[], &scid, &[], 1, 2, &payload);
         assert_eq!(sealed, protected);
 
-        let lp = unprotect_long(&server, &protected, 0).expect("해제");
+        let lp = unprotect_long(&server, &mut protected, 0).expect("해제");
         assert_eq!((lp.pn, lp.scid), (1, &scid[..]));
         assert_eq!(lp.payload, payload);
     }
@@ -547,15 +534,15 @@ mod tests {
         let suite = Suite::from_tls(0x1303).unwrap();
         let secret = hex("9ac312a7f877468ebe69422748ad00a15443f18203a07d6060f688f30f21632b");
         let keys = suite.keys(&secret);
-        let protected = hex("4cfe4189655e5cd55c41f69080575d7999c25a5bfb");
+        let mut protected = hex("4cfe4189655e5cd55c41f69080575d7999c25a5bfb");
         let pn = 654_360_564;
         assert_eq!(protect_short(&keys, &[], pn, 3, &[0x01], false), protected);
 
         let next = suite.packet_key(&suite.next_secret(&secret));
         let (sp, next_phase) =
-            unprotect_short(&keys, &next, false, &protected, 0, pn - 1).expect("해제");
+            unprotect_short(&keys, &next, false, &mut protected, 0, pn - 1).expect("해제");
         assert!(!next_phase);
-        assert_eq!((sp.pn, sp.payload), (pn, vec![0x01]));
+        assert_eq!((sp.pn, sp.payload), (pn, &[0x01][..]));
     }
 
     #[test]
@@ -563,9 +550,9 @@ mod tests {
         let (client, _) = initial_keys();
         let dcid = hex("8394c8f03e515708");
         let payload = b"CRYPTO frame: ClientHello bytes would go here (>=padding)";
-        let pkt = protect_long(&client, ptype::INITIAL, &dcid, b"scid", b"", 2, 4, payload);
+        let mut pkt = protect_long(&client, ptype::INITIAL, &dcid, b"scid", b"", 2, 4, payload);
 
-        let lp = unprotect_long(&client, &pkt, 0).expect("해제");
+        let lp = unprotect_long(&client, &mut pkt, 0).expect("해제");
         assert_eq!(lp.pn, 2);
         assert_eq!(lp.payload, payload);
     }
@@ -574,8 +561,8 @@ mod tests {
     fn server_keys_roundtrip_with_pn_len_1() {
         let (_, server) = initial_keys();
         let payload = vec![0xABu8; 40];
-        let pkt = protect_long(&server, ptype::INITIAL, b"", b"", b"", 1, 1, &payload);
-        let lp = unprotect_long(&server, &pkt, 0).unwrap();
+        let mut pkt = protect_long(&server, ptype::INITIAL, b"", b"", b"", 1, 1, &payload);
+        let lp = unprotect_long(&server, &mut pkt, 0).unwrap();
         assert_eq!(lp.pn, 1);
         assert_eq!(lp.payload, payload);
     }
@@ -598,7 +585,7 @@ mod tests {
         let last = pkt.len() - 1;
         pkt[last] ^= 0xFF;
         assert_eq!(
-            unprotect_long(&client, &pkt, 0),
+            unprotect_long(&client, &mut pkt, 0),
             Err(OpenError::Unauthenticated)
         );
     }
@@ -610,19 +597,16 @@ mod tests {
         let secret = [0x77u8; 32];
         let keys = Suite::INITIAL.keys(&secret);
         let next = next_key(&secret);
-        let pkt = protect_short(&keys, b"SRVCID01", 9, 4, b"", false);
+        let mut pkt = protect_short(&keys, b"SRVCID01", 9, 4, b"", false);
+        let len = pkt.len();
+        assert_eq!(len, 1 + 8 + 4 + 16, "표본만 겨우 담는 패킷이어야 합니다");
+        assert!(unprotect_short(&keys, &next, false, &mut pkt.clone(), 8, 0).is_ok());
         assert_eq!(
-            pkt.len(),
-            1 + 8 + 4 + 16,
-            "표본만 겨우 담는 패킷이어야 합니다"
-        );
-        assert!(unprotect_short(&keys, &next, false, &pkt, 8, 0).is_ok());
-        assert_eq!(
-            unprotect_short(&keys, &next, false, &pkt[..pkt.len() - 1], 8, 0),
+            unprotect_short(&keys, &next, false, &mut pkt[..len - 1], 8, 0),
             Err(OpenError::Malformed)
         );
         assert_eq!(
-            unprotect_short(&keys, &next, false, &[0xc0; 40], 8, 0),
+            unprotect_short(&keys, &next, false, &mut [0xc0; 40], 8, 0),
             Err(OpenError::Malformed),
             "긴 헤더는 짧은 헤더로 열지 않습니다"
         );
@@ -640,7 +624,7 @@ mod tests {
     fn handshake_packet_roundtrip() {
         let keys = Suite::INITIAL.keys(&[0x5a; 32]);
         let payload = b"CRYPTO frame: EncryptedExtensions..Finished bytes";
-        let pkt = protect_long(
+        let mut pkt = protect_long(
             &keys,
             ptype::HANDSHAKE,
             b"dcid8888",
@@ -650,15 +634,31 @@ mod tests {
             2,
             payload,
         );
-        let lp = unprotect_long(&keys, &pkt, 0).expect("해제");
-        assert_eq!(lp.ptype, ptype::HANDSHAKE);
-        assert_eq!(lp.version, VERSION_1);
-        assert_eq!(lp.dcid, b"dcid8888");
+        let len = pkt.len();
+        let lp = unprotect_long(&keys, &mut pkt, 0).expect("해제");
         assert_eq!(lp.scid, b"scid4");
-        assert!(lp.token.is_empty());
         assert_eq!(lp.pn, 7);
         assert_eq!(lp.payload, payload);
-        assert_eq!(lp.consumed, pkt.len());
+        assert_eq!(lp.consumed, len);
+    }
+
+    #[test]
+    fn long_headers_of_another_version_or_past_the_accepted_lengths_are_refused() {
+        let initial = |version: u32, dcid_len: u8, token_len: usize| {
+            let mut pkt = vec![0xc0];
+            pkt.extend_from_slice(&version.to_be_bytes());
+            pkt.push(dcid_len);
+            pkt.resize(pkt.len() + usize::from(dcid_len), 0);
+            pkt.push(0);
+            varint::write(&mut pkt, token_len as u64);
+            pkt.resize(pkt.len() + token_len, 0);
+            pkt.extend_from_slice(&[1, 0]);
+            pkt
+        };
+        assert!(long_packet_len(&initial(VERSION_1, 20, MAX_RETRY_TOKEN)).is_some());
+        assert!(long_packet_len(&initial(VERSION_1, 21, 0)).is_none());
+        assert!(long_packet_len(&initial(VERSION_1, 20, MAX_RETRY_TOKEN + 1)).is_none());
+        assert!(long_packet_len(&initial(2, 20, 0)).is_none());
     }
 
     #[test]
@@ -667,11 +667,12 @@ mod tests {
         let keys = Suite::INITIAL.keys(&secret);
         let dcid = b"SRVCID01";
         let payload = b"\x00\x20 DoQ STREAM frame with DNS message would be here";
-        let pkt = protect_short(&keys, dcid, 42, 2, payload, false);
+        let mut pkt = protect_short(&keys, dcid, 42, 2, payload, false);
 
         assert_eq!(pkt[0] & 0x80, 0);
         let (sp, next_phase) =
-            unprotect_short(&keys, &next_key(&secret), false, &pkt, dcid.len(), 0).expect("해제");
+            unprotect_short(&keys, &next_key(&secret), false, &mut pkt, dcid.len(), 0)
+                .expect("해제");
         assert!(!next_phase);
         assert_eq!(sp.pn, 42);
         assert_eq!(sp.payload, payload);
@@ -684,14 +685,15 @@ mod tests {
         let receiver = Suite::INITIAL.keys(&secret);
         let mut sender = Suite::INITIAL.keys(&secret);
         sender.packet = next_key(&secret);
-        let pkt = protect_short(&sender, b"SRVCID01", 9, 2, b"next phase", true);
+        let mut pkt = protect_short(&sender, b"SRVCID01", 9, 2, b"next phase", true);
 
+        let mut copy = pkt.clone();
         let (sp, next_phase) =
-            unprotect_short(&receiver, &next_key(&secret), false, &pkt, 8, 0).expect("해제");
+            unprotect_short(&receiver, &next_key(&secret), false, &mut copy, 8, 0).expect("해제");
         assert!(next_phase);
         assert_eq!(sp.payload, b"next phase");
         assert_eq!(
-            unprotect_short(&receiver, &next_key(&secret), true, &pkt, 8, 0),
+            unprotect_short(&receiver, &next_key(&secret), true, &mut pkt, 8, 0),
             Err(OpenError::Unauthenticated),
             "Key Phase 비트가 현재 단계와 같으면 현재 키로만 열어야 합니다"
         );
@@ -715,12 +717,14 @@ mod tests {
         let short = protect_short(&client, b"DCID", 2, 4, &[1; 30], true);
         let next = next_key(&[0; 32]);
         let open_long = |pkt: &[u8]| {
-            let packet = unprotect_long(&client, pkt, 1).expect("해제");
-            (packet.reserved_bits, packet.payload)
+            let mut pkt = pkt.to_vec();
+            let packet = unprotect_long(&client, &mut pkt, 1).expect("해제");
+            (packet.reserved_bits, packet.payload.to_vec())
         };
         let open_short = |pkt: &[u8]| {
-            let (packet, _) = unprotect_short(&client, &next, true, pkt, 4, 1).expect("해제");
-            (packet.reserved_bits, packet.payload)
+            let mut pkt = pkt.to_vec();
+            let (packet, _) = unprotect_short(&client, &next, true, &mut pkt, 4, 1).expect("해제");
+            (packet.reserved_bits, packet.payload.to_vec())
         };
 
         assert_eq!(open_long(&long), (0, vec![1; 30]));
@@ -737,10 +741,11 @@ mod tests {
     fn short_payload_is_padded_for_the_sample() {
         let secret = [0x5au8; 32];
         let keys = Suite::INITIAL.keys(&secret);
-        let pkt = protect_short(&keys, &[], 3, 1, &[0x01], false);
+        let mut pkt = protect_short(&keys, &[], 3, 1, &[0x01], false);
         assert_eq!(pkt.len(), 1 + 1 + 3 + 16);
 
-        let (sp, _) = unprotect_short(&keys, &next_key(&secret), false, &pkt, 0, 2).expect("해제");
+        let (sp, _) =
+            unprotect_short(&keys, &next_key(&secret), false, &mut pkt, 0, 2).expect("해제");
         assert_eq!(sp.payload, [0x01, 0, 0]);
     }
 
@@ -749,10 +754,11 @@ mod tests {
     fn short_packet_with_zero_length_dcid_roundtrips() {
         let secret = [0x5au8; 32];
         let keys = Suite::INITIAL.keys(&secret);
-        let pkt = protect_short(&keys, &[], 7, 4, &[0x1e], false);
+        let mut pkt = protect_short(&keys, &[], 7, 4, &[0x1e], false);
         assert!(!pkt.is_empty());
 
-        let (sp, _) = unprotect_short(&keys, &next_key(&secret), false, &pkt, 0, 0).expect("해제");
+        let (sp, _) =
+            unprotect_short(&keys, &next_key(&secret), false, &mut pkt, 0, 0).expect("해제");
         assert_eq!(sp.pn, 7);
         assert_eq!(sp.payload[0], 0x1e);
     }
@@ -763,10 +769,17 @@ mod tests {
         let keys = Suite::INITIAL.keys(&secret);
         let dcid = b"cid00001";
         let pn = 0x10001u64;
-        let pkt = protect_short(&keys, dcid, pn, 2, &[0xCD; 40], false);
+        let mut pkt = protect_short(&keys, dcid, pn, 2, &[0xCD; 40], false);
 
-        let (sp, _) =
-            unprotect_short(&keys, &next_key(&secret), false, &pkt, dcid.len(), 0x10000).unwrap();
+        let (sp, _) = unprotect_short(
+            &keys,
+            &next_key(&secret),
+            false,
+            &mut pkt,
+            dcid.len(),
+            0x10000,
+        )
+        .unwrap();
         assert_eq!(sp.pn, pn);
     }
 
@@ -785,7 +798,7 @@ mod tests {
         );
         let first_len = pkt.len();
         pkt.extend_from_slice(&[0xFF; 17]);
-        let lp = unprotect_long(&keys, &pkt, 0).unwrap();
+        let lp = unprotect_long(&keys, &mut pkt, 0).unwrap();
         assert_eq!(lp.consumed, first_len);
         assert_eq!(lp.payload, vec![0xAB; 30]);
     }

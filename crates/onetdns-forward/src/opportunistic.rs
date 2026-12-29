@@ -918,7 +918,7 @@ mod tests {
                     );
                     (conn, 0)
                 });
-                if conn.recv_datagram(&buf[..n]).is_err() {
+                if conn.recv_datagram(&mut buf[..n]).is_err() {
                     conns.remove(&peer);
                     continue;
                 }
@@ -931,7 +931,8 @@ mod tests {
                         let _ = conn.send_dns_message(stream, &answer(&query));
                     }
                 }
-                while let Some(datagram) = conn.next_datagram() {
+                let mut datagram = Vec::new();
+                while conn.next_datagram(&mut datagram) {
                     let _ = sock.send_to(&datagram, peer);
                 }
             }

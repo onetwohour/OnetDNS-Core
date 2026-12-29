@@ -151,7 +151,7 @@ fn a_query_taken_from_its_connection_is_charged_once() {
 #[test]
 fn an_open_connection_is_charged_its_entry_its_state_and_its_buffers() {
     let (_client, server) = handshaked_pair(b"doq");
-    let socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
+    let mut socket = Socket::new(onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap());
     let client_socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     let budget = crate::transport::quic_memory::budget();
     let mut table = conn_table::<Doq>(
@@ -161,7 +161,7 @@ fn an_open_connection_is_charged_its_entry_its_state_and_its_buffers() {
         0,
     );
 
-    table.drive_timeouts(&socket, 0);
+    table.drive_timeouts(&mut socket, 0);
     let ConnState::Open(conn) = &table.conns[&SERVER_KEY].state else {
         panic!("열린 연결을 닫았습니다");
     };
@@ -183,10 +183,10 @@ fn memory_budget_overrun_keeps_only_the_closing_period() {
         conn_table(server, peer, budget.clone(), 0),
     );
 
-    listener.table.drive_timeouts(&listener.socket, 0);
+    listener.table.drive_timeouts(&mut listener.socket, 0);
     let close =
-        next_datagram_on(&client_socket, &listener.socket).expect("과부하를 알리지 않았습니다");
-    let _ = client.recv_datagram(&close);
+        next_datagram_on(&client_socket, &listener.socket.udp).expect("과부하를 알리지 않았습니다");
+    let _ = client.recv_datagram(&mut close.clone());
     assert_eq!(
         close_of(&client),
         Some((0x4, None)),
@@ -205,14 +205,14 @@ fn memory_budget_overrun_keeps_only_the_closing_period() {
     let mut late = vec![0x40];
     late.extend_from_slice(&SERVER_KEY);
     late.resize(100, 0);
-    listener.on_datagram(&late, peer, &mut None);
+    listener.on_datagram(&mut late, peer, &mut None);
     assert_eq!(
-        next_datagram_on(&client_socket, &listener.socket),
+        next_datagram_on(&client_socket, &listener.socket.udp),
         Some(close),
         "늦게 온 패킷에 종료를 다시 알리지 않았습니다"
     );
 
-    listener.table.drive_timeouts(&listener.socket, 60_000);
+    listener.table.drive_timeouts(&mut listener.socket, 60_000);
     assert!(
         listener.table.conns.is_empty(),
         "closing 기간이 끝난 연결이 남았습니다"
@@ -234,7 +234,7 @@ fn a_full_budget_spares_a_connection_within_its_share() {
     let rest = budget.limit() - OPENING;
     let other = QuicMemoryLease::try_new(budget.clone(), rest).unwrap();
 
-    listener.table.drive_timeouts(&listener.socket, 0);
+    listener.table.drive_timeouts(&mut listener.socket, 0);
     assert!(
         matches!(listener.table.conns[&SERVER_KEY].state, ConnState::Open(_)),
         "몫 안에서 자란 연결을 닫았습니다"
@@ -297,9 +297,9 @@ fn a_spent_budget_closes_only_the_connections_it_needs_to() {
     let (_first_client, first) = handshaked_pair(b"doq");
     let (_second_client, second) = handshaked_pair(b"doq");
     let (mut table, budget, _newcomer) = past_their_share(first, second);
-    let socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
+    let mut socket = Socket::new(onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap());
 
-    table.drive_timeouts(&socket, 0);
+    table.drive_timeouts(&mut socket, 0);
     assert_eq!(
         table.conns.len(),
         2,
@@ -330,7 +330,7 @@ fn answers_to_a_spent_budget_close_only_the_connections_they_need_to() {
     };
     let ((_first_client, first), (_second_client, second)) = (asked(), asked());
     let (mut table, budget, _newcomer) = past_their_share(first, second);
-    let socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
+    let mut socket = Socket::new(onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap());
     let mut done: VecDeque<QueryDone> = [(SERVER_KEY, 7), (OTHER_KEY, 8)]
         .into_iter()
         .map(|(conn_key, epoch)| QueryDone {
@@ -343,7 +343,7 @@ fn answers_to_a_spent_budget_close_only_the_connections_they_need_to() {
         })
         .collect();
 
-    table.apply_completions(&socket, &mut done, 0);
+    table.apply_completions(&mut socket, &mut done, 0);
     assert!(
         !is_open(&table, SERVER_KEY),
         "몫을 넘긴 첫 연결이 열려 있습니다"

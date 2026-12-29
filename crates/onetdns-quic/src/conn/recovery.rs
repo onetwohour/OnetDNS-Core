@@ -75,7 +75,7 @@ impl Connection {
         let mut newly_largest_time: Option<u64> = None;
         let mut acked_bytes = 0u64;
         let mut congestion_acked_bytes = 0u64;
-        for &(low, high) in &acked {
+        for (low, high) in acked {
             self.spaces[space].sent.remove_range(low, high, |packet| {
                 for frame_value in &packet.frames {
                     match frame_value {
@@ -280,7 +280,7 @@ impl Connection {
         if self.idle_deadline_ms().is_some_and(|due| now_ms >= due) {
             self.closed = true;
             self.idle_timed_out = true;
-            self.discard_send_output();
+            self.discard_unsent_frames();
             return false;
         }
 
@@ -314,7 +314,7 @@ impl Connection {
         }
         // The idle timeout, which probes do not restart, ends probing a peer that is gone.
         self.pto_count = self.pto_count.saturating_add(1);
-        self.flush_packets(PROBE_PACKETS);
+        self.probes = PROBE_PACKETS;
         true
     }
 
@@ -370,8 +370,7 @@ impl Connection {
     /// Whether everything queued went out and the peer acknowledged every packet it must, so
     /// closing now loses nothing the peer is owed. Only ack-eliciting packets are kept as sent.
     pub fn is_delivered(&self) -> bool {
-        self.out_datagrams.is_empty()
-            && !self.send_streams.has_unsent()
+        !self.send_streams.has_unsent()
             && self.out_frames_app.is_empty()
             && self.out_limits.is_empty()
             && self.spaces.iter().all(|space| {
@@ -490,23 +489,24 @@ pub(super) fn is_retransmittable(f: &OutFrame) -> bool {
     )
 }
 
-/// Expands ACK frame ranges into packet number ranges; None when malformed.
+/// The packet number ranges an ACK frame acknowledges, largest first; None when one would go below
+/// 0, which is found before any range is given out.
 pub(super) fn ack_ranges(
     largest: u64,
     first_range: u64,
     ranges: &[(u64, u64)],
-) -> Option<Vec<(u64, u64)>> {
-    let lo = largest.checked_sub(first_range)?;
-    let mut out = Vec::with_capacity(ranges.len().saturating_add(1));
-    out.push((lo, largest));
-    let mut cur = lo;
-    for &(gap, len) in ranges {
-        let next_hi = cur.checked_sub(gap.checked_add(2)?)?;
-        let next_lo = next_hi.checked_sub(len)?;
-        out.push((next_lo, next_hi));
-        cur = next_lo;
-    }
-    Some(out)
+) -> Option<impl Iterator<Item = (u64, u64)> + '_> {
+    let first_low = largest.checked_sub(first_range)?;
+    ranges.iter().try_fold(first_low, |low, &(gap, len)| {
+        low.checked_sub(gap.checked_add(2)?)?.checked_sub(len)
+    })?;
+    let mut low = first_low;
+    let rest = ranges.iter().map(move |&(gap, len)| {
+        let high = low - (gap + 2);
+        low = high - len;
+        (low, high)
+    });
+    Some(std::iter::once((first_low, largest)).chain(rest))
 }
 
 #[cfg(test)]

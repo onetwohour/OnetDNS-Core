@@ -395,15 +395,15 @@ fn reset_qpack_stream_closes_with_closed_critical_stream() {
     pump_h3(&mut client, &mut server);
     client.conn_mut().reset_stream(encoder, 0).unwrap();
     let mut rejected = None;
-    while let Some(dg) = client.next_datagram() {
-        if let Err(error) = server.recv_datagram(&dg) {
+    while let Some(dg) = client.take_datagram() {
+        if let Err(error) = server.recv_copy(&dg) {
             rejected = Some(error);
             break;
         }
     }
     assert_eq!(rejected, Some(H3Error::ClosedCriticalStream.into()));
-    while let Some(dg) = server.next_datagram() {
-        client.conn_mut().recv_datagram(&dg).unwrap();
+    while let Some(dg) = server.take_datagram() {
+        client.conn_mut().recv_copy(&dg).unwrap();
     }
     let close = client
         .conn_mut()
@@ -422,8 +422,8 @@ fn http3_client_connection_error_reaches_the_server() {
 
     send_second_control_stream(server.conn_mut());
     let mut rejected = None;
-    while let Some(dg) = server.next_datagram() {
-        if let Err(error) = client.recv_datagram(&dg) {
+    while let Some(dg) = server.take_datagram() {
+        if let Err(error) = client.recv_copy(&dg) {
             rejected = Some(error);
             break;
         }
@@ -435,8 +435,8 @@ fn http3_client_connection_error_reaches_the_server() {
     );
     assert!(client.is_closed());
 
-    while let Some(dg) = client.next_datagram() {
-        server.conn_mut().recv_datagram(&dg).unwrap();
+    while let Some(dg) = client.take_datagram() {
+        server.conn_mut().recv_copy(&dg).unwrap();
     }
     let close = server
         .conn_mut()
@@ -561,8 +561,8 @@ fn h3_first_request_rides_zero_rtt() {
     let dns = b"\x00\x00 zero-rtt h3 query";
     let sid2 = c2.send_request("dns.example", "/dns-query", dns).unwrap();
 
-    while let Some(dg) = c2.next_datagram() {
-        s2.recv_datagram(&dg).unwrap();
+    while let Some(dg) = c2.take_datagram() {
+        s2.recv_copy(&dg).unwrap();
     }
     assert!(!s2.is_handshake_complete(), "클라 Finished 전");
     let reqs = s2.take_requests();

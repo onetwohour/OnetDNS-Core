@@ -28,7 +28,7 @@ fn server_reset_token_is_installed_from_transport_parameters() {
     pump(&mut client, &mut server);
 
     assert_eq!(client.peer_reset_token, Some(token));
-    client.recv_datagram(&token).unwrap();
+    client.recv_copy(&token).unwrap();
     assert!(client.reset_received());
     assert!(client.is_closed());
 }
@@ -55,11 +55,11 @@ fn path_validation_challenge_response() {
         "핸드셰이크 후 검증 시작 가능"
     );
     assert!(!client.path_validated());
-    while let Some(dg) = client.next_datagram() {
-        server.recv_datagram(&dg).unwrap();
+    while let Some(dg) = client.take_datagram() {
+        server.recv_copy(&dg).unwrap();
     }
-    while let Some(dg) = server.next_datagram() {
-        client.recv_datagram(&dg).unwrap();
+    while let Some(dg) = server.take_datagram() {
+        client.recv_copy(&dg).unwrap();
     }
     assert!(
         client.path_validated(),
@@ -82,13 +82,13 @@ fn stateless_reset_closes_connection() {
 
     let mut dg = vec![0x40u8; 30];
     dg.extend_from_slice(&token);
-    client.recv_datagram(&dg).unwrap();
+    client.recv_copy(&dg).unwrap();
     assert!(
         client.reset_received() && client.is_closed(),
         "리셋 인지 → 종료"
     );
     assert!(
-        client.next_datagram().is_none() && !client.is_terminated(),
+        client.take_datagram().is_none() && !client.is_terminated(),
         "상태 없는 재설정을 받으면 아무것도 보내지 않는 draining 기간에 들어가야 합니다"
     );
 }
@@ -107,9 +107,9 @@ fn unacknowledged_path_challenges_queue_one_response() {
             frame::encode(&mut payload, &Frame::PathChallenge(newest));
         }
         server
-            .recv_datagram(&forge_packet(&mut client, APP, &payload))
+            .recv_copy(&forge_packet(&mut client, APP, &payload))
             .unwrap();
-        while server.next_datagram().is_some() {}
+        while server.take_datagram().is_some() {}
     }
     assert_eq!(
         server.out_limits.len(),
@@ -129,7 +129,7 @@ fn deliver_frames(
     frames: &[Frame],
 ) -> Result<(), QuicError> {
     let datagram = forge_packet(client, APP, &encode_frames(frames));
-    server.recv_datagram(&datagram)
+    server.recv_copy(&datagram)
 }
 
 #[test]
@@ -145,14 +145,14 @@ fn peer_connection_ids_are_retired_as_the_peer_asks() {
         .expect("재전송으로 다시 온 같은 프레임을 오류로 처리했습니다");
     assert_eq!(peer_sequences(&server), [0, 1]);
     assert_eq!(server.remote_cid, b"CLIENTID");
-    while server.next_datagram().is_some() {}
+    while server.take_datagram().is_some() {}
 
     deliver_frames(&mut client, &mut server, &[new_cid(2, 2)]).unwrap();
     assert_eq!(peer_sequences(&server), [2]);
     assert_eq!(server.remote_cid, issued_cid(2));
     assert_eq!(server.peer_reset_token, Some(issued_token(2)));
     assert_eq!(server.retiring_peer_cids, [0, 1]);
-    let datagram = server.next_datagram().expect("버림 알림 데이터그램");
+    let datagram = server.take_datagram().expect("버림 알림 데이터그램");
     let mut announced: Vec<u64> = server.spaces[APP]
         .sent
         .iter()
@@ -194,14 +194,14 @@ fn peer_connection_ids_are_retired_as_the_peer_asks() {
 
     let mut stale = vec![0x40u8; 30];
     stale.extend_from_slice(&issued_token(1));
-    server.recv_datagram(&stale).unwrap();
+    server.recv_copy(&stale).unwrap();
     assert!(
         !server.reset_received(),
         "버린 식별자의 토큰으로 재설정을 받아들였습니다"
     );
     let mut current = vec![0x40u8; 30];
     current.extend_from_slice(&issued_token(2));
-    server.recv_datagram(&current).unwrap();
+    server.recv_copy(&current).unwrap();
     assert!(server.reset_received());
 }
 
@@ -256,11 +256,11 @@ fn preferred_address_connection_id_counts_as_sequence_one() {
         reset_token: [0x3c; 16],
     };
     let datagram = forge_packet(&mut server, APP, &encode_frames(&[repeated]));
-    client.recv_datagram(&datagram).unwrap();
+    client.recv_copy(&datagram).unwrap();
 
     let datagram = forge_packet(&mut server, APP, &encode_frames(&[new_cid(2, 0)]));
     assert_eq!(
-        client.recv_datagram(&datagram),
+        client.recv_copy(&datagram),
         Err(QuicError::ConnectionIdLimit)
     );
 }
@@ -287,8 +287,8 @@ fn client_with_zero_length_connection_id_exchanges_query() {
 
     deliver_query(&mut client, &mut server, 0);
     server.send_dns_message(0, b"\x00\x00 RESPONSE").unwrap();
-    while let Some(datagram) = server.next_datagram() {
-        client.recv_datagram(&datagram).unwrap();
+    while let Some(datagram) = server.take_datagram() {
+        client.recv_copy(&datagram).unwrap();
     }
     let responses = client.take_stream_requests();
     assert_eq!(responses.len(), 1);

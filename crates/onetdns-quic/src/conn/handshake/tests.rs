@@ -27,17 +27,17 @@ fn retry_path_handshake_completes_like_doq_listener() {
     )
     .expect("client");
 
-    let initial1 = client.next_datagram().expect("무토큰 Initial");
+    let initial1 = client.take_datagram().expect("무토큰 Initial");
     let header = parse_initial_header(&initial1).expect("Initial 파싱");
     assert!(header.token.is_empty(), "첫 Initial에는 토큰이 없어야");
-    while client.next_datagram().is_some() {}
+    while client.take_datagram().is_some() {}
 
     let retry_scid = b"RETRYCID".to_vec();
     let token = retry_key.issue(ip, header.dcid, &retry_scid, 1_000);
     let retry = build_retry(header.dcid, header.scid, &retry_scid, &token);
-    client.recv_datagram(&retry).expect("클라이언트 Retry 수용");
+    client.recv_copy(&retry).expect("클라이언트 Retry 수용");
 
-    let initial2 = client.next_datagram().expect("토큰 포함 Initial 재전송");
+    let initial2 = client.take_datagram().expect("토큰 포함 Initial 재전송");
     let header2 = parse_initial_header(&initial2).expect("두 번째 Initial 파싱");
     assert!(
         !header2.token.is_empty(),
@@ -62,7 +62,7 @@ fn retry_path_handshake_completes_like_doq_listener() {
         Connection::new_server(server_cfg(vec![b"doq".to_vec()]), server_scid.clone(), tp);
 
     server
-        .recv_datagram(&initial2)
+        .recv_copy(&initial2)
         .expect("서버가 post-Retry Initial 수용");
 
     pump(&mut client, &mut server);
@@ -124,11 +124,11 @@ fn client_cannot_send_stateless_reset_token_parameter() {
     )
     .unwrap();
 
-    while let Some(dg) = client.next_datagram() {
-        server.recv_datagram(&dg).unwrap();
+    while let Some(dg) = client.take_datagram() {
+        server.recv_copy(&dg).unwrap();
     }
     assert!(server.is_closed());
-    let closing: Vec<Vec<u8>> = std::iter::from_fn(|| server.next_datagram()).collect();
+    let closing: Vec<Vec<u8>> = std::iter::from_fn(|| server.take_datagram()).collect();
     let frames: Vec<Frame> = closing
         .iter()
         .flat_map(|dg| sent_frames(&server, dg))
@@ -147,7 +147,7 @@ fn client_cannot_send_stateless_reset_token_parameter() {
     );
 
     for dg in &closing {
-        client.recv_datagram(dg).unwrap();
+        client.recv_copy(dg).unwrap();
     }
     assert_eq!(
         client.peer_close(),
@@ -195,11 +195,11 @@ fn handshake_data_beyond_the_reassembly_limit_is_reported() {
         TransportParams::server_defaults(),
     )
     .unwrap();
-    while let Some(dg) = client.next_datagram() {
-        server.recv_datagram(&dg).unwrap();
+    while let Some(dg) = client.take_datagram() {
+        server.recv_copy(&dg).unwrap();
     }
-    while let Some(dg) = server.next_datagram() {
-        client.recv_datagram(&dg).unwrap();
+    while let Some(dg) = server.take_datagram() {
+        client.recv_copy(&dg).unwrap();
     }
     let far = encode_frames(&[Frame::Crypto {
         offset: MAX_CRYPTO_REASSEMBLY,
@@ -207,11 +207,11 @@ fn handshake_data_beyond_the_reassembly_limit_is_reported() {
     }]);
     let datagram = forge_packet(&mut client, HANDSHAKE, &far);
     assert_eq!(
-        server.recv_datagram(&datagram),
+        server.recv_copy(&datagram),
         Err(QuicError::CryptoBufferExceeded)
     );
-    while let Some(dg) = server.next_datagram() {
-        let _ = client.recv_datagram(&dg);
+    while let Some(dg) = server.take_datagram() {
+        let _ = client.recv_copy(&dg);
     }
     assert_eq!(
         client.peer_close().map(|close| close.error_code),
@@ -235,8 +235,8 @@ fn handshake_data_at_a_finished_level_is_only_accepted_as_retransmission() {
         TransportParams::server_defaults(),
     )
     .unwrap();
-    while let Some(dg) = client.next_datagram() {
-        server.recv_datagram(&dg).unwrap();
+    while let Some(dg) = client.take_datagram() {
+        server.recv_copy(&dg).unwrap();
     }
     assert_eq!(server.tls_receive_level(), Level::Handshake);
     let received = server.spaces[INITIAL].crypto_asm.recv_offset;
@@ -273,10 +273,10 @@ fn bytes_left_behind_a_level_change_are_a_protocol_violation() {
         TransportParams::server_defaults(),
     )
     .unwrap();
-    while let Some(dg) = client.next_datagram() {
-        server.recv_datagram(&dg).unwrap();
+    while let Some(dg) = client.take_datagram() {
+        server.recv_copy(&dg).unwrap();
     }
-    let flight: Vec<Vec<u8>> = std::iter::from_fn(|| server.next_datagram()).collect();
+    let flight: Vec<Vec<u8>> = std::iter::from_fn(|| server.take_datagram()).collect();
     let [mut hello, _] = sent_crypto(&server, &flight);
     hello.extend_from_slice(&[8, 0]);
 
@@ -299,10 +299,10 @@ fn handshake_data_ahead_of_the_tls_level_waits_for_it() {
         TransportParams::server_defaults(),
     )
     .unwrap();
-    while let Some(dg) = client.next_datagram() {
-        server.recv_datagram(&dg).unwrap();
+    while let Some(dg) = client.take_datagram() {
+        server.recv_copy(&dg).unwrap();
     }
-    let flight: Vec<Vec<u8>> = std::iter::from_fn(|| server.next_datagram()).collect();
+    let flight: Vec<Vec<u8>> = std::iter::from_fn(|| server.take_datagram()).collect();
     let [hello, handshake] = sent_crypto(&server, &flight);
     assert!(!hello.is_empty() && !handshake.is_empty());
 
@@ -327,10 +327,10 @@ fn retry_after_handshake_is_ignored() {
     let remote_before = client.remote_connection_id().to_vec();
     let retry = crate::retry::build_retry(b"INITDCID", b"CLIENTID", b"NEWSCID1", b"token");
 
-    client.recv_datagram(&retry).unwrap();
+    client.recv_copy(&retry).unwrap();
     assert_eq!(client.remote_connection_id(), remote_before.as_slice());
     assert!(client.spaces[INITIAL].send_keys.is_none());
-    assert!(client.next_datagram().is_none());
+    assert!(client.take_datagram().is_none());
     assert!(!client.is_closed());
 }
 
@@ -435,8 +435,8 @@ fn zero_rtt_query_delivered_before_handshake_completes() {
     let dns_query = b"\x00\x00 ZERO-RTT-DNS-QUERY";
     client2.send_dns_message(0, dns_query).unwrap();
 
-    while let Some(dg) = client2.next_datagram() {
-        server2.recv_datagram(&dg).unwrap();
+    while let Some(dg) = client2.take_datagram() {
+        server2.recv_copy(&dg).unwrap();
     }
     assert!(
         !server2.is_handshake_complete(),
@@ -459,8 +459,8 @@ fn zero_rtt_query_delivered_before_handshake_completes() {
 
     let dns_resp = b"\x00\x00 ZERO-RTT-RESPONSE";
     server2.send_dns_message(0, dns_resp).unwrap();
-    while let Some(dg) = server2.next_datagram() {
-        client2.recv_datagram(&dg).unwrap();
+    while let Some(dg) = server2.take_datagram() {
+        client2.recv_copy(&dg).unwrap();
     }
     let resps = client2.take_stream_requests();
     assert_eq!(resps.len(), 1);
@@ -504,8 +504,8 @@ fn zero_rtt_rejected_replays_in_1rtt() {
     assert_eq!(reqs[0].1, dns_query);
 
     server2.send_dns_message(0, b"\x00\x00 OK").unwrap();
-    while let Some(dg) = server2.next_datagram() {
-        client2.recv_datagram(&dg).unwrap();
+    while let Some(dg) = server2.take_datagram() {
+        client2.recv_copy(&dg).unwrap();
     }
     assert_eq!(client2.take_stream_requests().len(), 1);
 }
@@ -532,7 +532,7 @@ fn retry_keeps_packet_numbers_and_resends_early_data() {
     .unwrap();
     let query = b"\x00\x00 QUERY-BEFORE-RETRY";
     client.send_dns_message(0, query).unwrap();
-    let first_flight: Vec<Vec<u8>> = std::iter::from_fn(|| client.next_datagram()).collect();
+    let first_flight: Vec<Vec<u8>> = std::iter::from_fn(|| client.take_datagram()).collect();
     let used = [client.spaces[INITIAL].next_pn, client.spaces[APP].next_pn];
     assert!(
         used.iter().all(|&next| next > 0),
@@ -544,13 +544,13 @@ fn retry_keeps_packet_numbers_and_resends_early_data() {
     let retry_scid = b"RETRYCID".to_vec();
     let token = RetryKey::generate().issue(ip, header.dcid, &retry_scid, 1_000);
     let retry = build_retry(header.dcid, header.scid, &retry_scid, &token);
-    client.recv_datagram(&retry).unwrap();
+    client.recv_copy(&retry).unwrap();
 
     let mut tp = TransportParams::server_defaults();
     tp.original_destination_connection_id = Some(b"ORIGDCID".to_vec());
     tp.retry_source_connection_id = Some(retry_scid);
     let mut server = Connection::new_server(server_cfg_resumable(&res), b"AFTERRTY".to_vec(), tp);
-    for dg in std::iter::from_fn(|| client.next_datagram()) {
+    for dg in std::iter::from_fn(|| client.take_datagram()) {
         if packet_kinds(&dg).contains(&"Initial") {
             assert_eq!(
                 dg.len(),
@@ -558,7 +558,7 @@ fn retry_keeps_packet_numbers_and_resends_early_data() {
                 "Retry 뒤 Initial 의 데이터그램 크기"
             );
         }
-        server.recv_datagram(&dg).unwrap();
+        server.recv_copy(&dg).unwrap();
     }
     assert!(!server.is_handshake_complete());
     assert_eq!(
@@ -623,8 +623,8 @@ fn resumed_connection_without_early_data() {
     client2
         .send_dns_message(0, b"\x00\x00 RESUMED-1RTT")
         .unwrap();
-    while let Some(dg) = client2.next_datagram() {
-        server2.recv_datagram(&dg).unwrap();
+    while let Some(dg) = client2.take_datagram() {
+        server2.recv_copy(&dg).unwrap();
     }
     assert_eq!(server2.take_stream_requests().len(), 1);
 }

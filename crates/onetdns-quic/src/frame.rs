@@ -1,10 +1,8 @@
-//! QUIC frame encoding and parsing. A decrypted payload still comes from the peer, so frame and ACK
-//! range counts are capped; otherwise one packet could take unbounded memory and time.
+//! QUIC frame encoding and parsing. Frames are read one at a time from the payload, and nothing is
+//! held for a count the peer claims, so what a packet costs grows only with its size.
 
 use crate::varint;
 
-const MAX_PARSED_FRAMES: usize = 1024;
-const MAX_PARSED_ACK_RANGES: u64 = 256;
 /// Stream IDs must stay below 2^62.
 pub const MAX_STREAM_COUNT: u64 = 1 << 60;
 
@@ -137,180 +135,194 @@ impl<'a> Cursor<'a> {
     }
 }
 
-/// An unknown frame type fails the whole parse, as RFC 9000 requires: frames carry no length, so
-/// the bytes after it cannot be read.
-///
-/// None on malformed input or past a limit.
-#[expect(clippy::too_many_lines)]
-pub fn parse(buf: &[u8]) -> Option<Vec<Frame>> {
-    let mut c = Cursor { b: buf, pos: 0 };
-    let mut out = Vec::new();
-    while !c.empty() {
-        if out.len() >= MAX_PARSED_FRAMES {
+/// The frames of a decrypted payload, read as they are taken. A frame that cannot be read comes out
+/// as None and ends the payload: an unknown type fails the whole packet, as RFC 9000 requires,
+/// since frames carry no length and the bytes after it cannot be read.
+pub fn frames(payload: &[u8]) -> Frames<'_> {
+    Frames(Cursor { b: payload, pos: 0 })
+}
+
+pub struct Frames<'a>(Cursor<'a>);
+
+impl Iterator for Frames<'_> {
+    type Item = Option<Frame>;
+
+    fn next(&mut self) -> Option<Option<Frame>> {
+        if self.0.empty() {
             return None;
         }
-        let t = c.vi()?;
-        let f = match t {
-            ftype::PADDING => {
-                let mut n = 1;
-                while c.b.get(c.pos) == Some(&0) {
-                    c.pos += 1;
-                    n += 1;
-                }
-                Frame::Padding(n)
-            }
-            ftype::PING => Frame::Ping,
-            ftype::ACK | ftype::ACK_ECN => {
-                let largest = c.vi()?;
-                let delay = c.vi()?;
-                let count = c.vi()?;
-                if count > MAX_PARSED_ACK_RANGES {
-                    return None;
-                }
-                let first_range = c.vi()?;
-                let mut ranges = Vec::with_capacity(usize::try_from(count).ok()?);
-                for _ in 0..count {
-                    let gap = c.vi()?;
-                    let len = c.vi()?;
-                    ranges.push((gap, len));
-                }
-                if t == ftype::ACK_ECN {
-                    c.vi()?;
-                    c.vi()?;
-                    c.vi()?;
-                }
-                Frame::Ack {
-                    largest,
-                    delay,
-                    first_range,
-                    ranges,
-                }
-            }
-            ftype::CRYPTO => {
-                let offset = c.vi()?;
-                let len = usize::try_from(c.vi()?).ok()?;
-                let data = c.take(len)?.to_vec();
-                Frame::Crypto { offset, data }
-            }
-            t if (ftype::STREAM..=ftype::STREAM + 7).contains(&t) => {
-                let id = c.vi()?;
-                let offset = if t & 0x04 != 0 { c.vi()? } else { 0 };
-                let fin = t & 0x01 != 0;
-                let data = if t & 0x02 != 0 {
-                    let len = usize::try_from(c.vi()?).ok()?;
-                    c.take(len)?.to_vec()
-                } else {
-                    c.rest().to_vec()
-                };
-                Frame::Stream {
-                    id,
-                    offset,
-                    fin,
-                    data,
-                }
-            }
-            ftype::MAX_DATA => Frame::MaxData(c.vi()?),
-            ftype::MAX_STREAM_DATA => {
-                let id = c.vi()?;
-                Frame::MaxStreamData { id, max: c.vi()? }
-            }
-            ftype::MAX_STREAMS_BIDI | ftype::MAX_STREAMS_UNI => {
-                let max = c.vi()?;
-                if max > MAX_STREAM_COUNT {
-                    return None;
-                }
-                Frame::MaxStreams {
-                    uni: t == ftype::MAX_STREAMS_UNI,
-                    max,
-                }
-            }
-            ftype::CONNECTION_CLOSE | ftype::CONNECTION_CLOSE_APP => {
-                let error_code = c.vi()?;
-                let frame_type = if t == ftype::CONNECTION_CLOSE {
-                    Some(c.vi()?)
-                } else {
-                    None
-                };
-                let len = usize::try_from(c.vi()?).ok()?;
-                let reason = c.take(len)?.to_vec();
-                Frame::ConnectionClose {
-                    error_code,
-                    frame_type,
-                    reason,
-                }
-            }
-            ftype::HANDSHAKE_DONE => Frame::HandshakeDone,
-
-            ftype::RESET_STREAM => {
-                let id = c.vi()?;
-                let error_code = c.vi()?;
-                let final_size = c.vi()?;
-                Frame::ResetStream {
-                    id,
-                    error_code,
-                    final_size,
-                }
-            }
-            ftype::STOP_SENDING => Frame::StopSending {
-                id: c.vi()?,
-                error_code: c.vi()?,
-            },
-            ftype::NEW_TOKEN => {
-                let len = usize::try_from(c.vi()?).ok()?;
-                if len == 0 {
-                    return None;
-                }
-                c.take(len)?;
-                Frame::Other(t)
-            }
-            ftype::DATA_BLOCKED => {
-                c.vi()?;
-                Frame::Other(t)
-            }
-            ftype::STREAM_DATA_BLOCKED => {
-                let id = c.vi()?;
-                Frame::StreamDataBlocked { id, limit: c.vi()? }
-            }
-            ftype::STREAMS_BLOCKED_BIDI | ftype::STREAMS_BLOCKED_UNI => {
-                // RFC 9000 makes a count above 2^60 a connection error.
-                if c.vi()? > MAX_STREAM_COUNT {
-                    return None;
-                }
-                Frame::Other(t)
-            }
-            ftype::NEW_CONNECTION_ID => {
-                let sequence = c.vi()?;
-                let retire_prior_to = c.vi()?;
-                if retire_prior_to > sequence {
-                    return None;
-                }
-                let cid_len = usize::from(*c.take(1)?.first()?);
-                if !(1..=20).contains(&cid_len) {
-                    return None;
-                }
-                let cid = c.take(cid_len)?.to_vec();
-                let reset_token = c.take(16)?.try_into().ok()?;
-                Frame::NewConnectionId {
-                    sequence,
-                    retire_prior_to,
-                    cid,
-                    reset_token,
-                }
-            }
-            ftype::RETIRE_CONNECTION_ID => Frame::RetireConnectionId(c.vi()?),
-            ftype::PATH_CHALLENGE => {
-                let d: [u8; 8] = c.take(8)?.try_into().ok()?;
-                Frame::PathChallenge(d)
-            }
-            ftype::PATH_RESPONSE => {
-                let d: [u8; 8] = c.take(8)?.try_into().ok()?;
-                Frame::PathResponse(d)
-            }
-            _ => return None,
-        };
-        out.push(f);
+        let frame = read_frame(&mut self.0);
+        if frame.is_none() {
+            self.0.pos = self.0.b.len();
+        }
+        Some(frame)
     }
-    Some(out)
+}
+
+/// Every frame of `payload`, or None when one cannot be read.
+#[cfg(test)]
+pub(crate) fn parse(payload: &[u8]) -> Option<Vec<Frame>> {
+    frames(payload).collect()
+}
+
+fn read_frame(c: &mut Cursor<'_>) -> Option<Frame> {
+    let t = c.vi()?;
+    let f = match t {
+        ftype::PADDING => {
+            let mut n = 1;
+            while c.b.get(c.pos) == Some(&0) {
+                c.pos += 1;
+                n += 1;
+            }
+            Frame::Padding(n)
+        }
+        ftype::PING => Frame::Ping,
+        ftype::ACK | ftype::ACK_ECN => read_ack(c, t == ftype::ACK_ECN)?,
+        ftype::CRYPTO => {
+            let offset = c.vi()?;
+            let len = usize::try_from(c.vi()?).ok()?;
+            let data = c.take(len)?.to_vec();
+            Frame::Crypto { offset, data }
+        }
+        t if (ftype::STREAM..=ftype::STREAM + 7).contains(&t) => read_stream(c, t)?,
+        ftype::MAX_DATA => Frame::MaxData(c.vi()?),
+        ftype::MAX_STREAM_DATA => {
+            let id = c.vi()?;
+            Frame::MaxStreamData { id, max: c.vi()? }
+        }
+        ftype::MAX_STREAMS_BIDI | ftype::MAX_STREAMS_UNI => {
+            let max = c.vi()?;
+            if max > MAX_STREAM_COUNT {
+                return None;
+            }
+            Frame::MaxStreams {
+                uni: t == ftype::MAX_STREAMS_UNI,
+                max,
+            }
+        }
+        ftype::CONNECTION_CLOSE | ftype::CONNECTION_CLOSE_APP => {
+            let error_code = c.vi()?;
+            let frame_type = if t == ftype::CONNECTION_CLOSE {
+                Some(c.vi()?)
+            } else {
+                None
+            };
+            let len = usize::try_from(c.vi()?).ok()?;
+            let reason = c.take(len)?.to_vec();
+            Frame::ConnectionClose {
+                error_code,
+                frame_type,
+                reason,
+            }
+        }
+        ftype::HANDSHAKE_DONE => Frame::HandshakeDone,
+        ftype::RESET_STREAM => {
+            let id = c.vi()?;
+            let error_code = c.vi()?;
+            let final_size = c.vi()?;
+            Frame::ResetStream {
+                id,
+                error_code,
+                final_size,
+            }
+        }
+        ftype::STOP_SENDING => Frame::StopSending {
+            id: c.vi()?,
+            error_code: c.vi()?,
+        },
+        ftype::NEW_TOKEN => {
+            let len = usize::try_from(c.vi()?).ok()?;
+            if len == 0 {
+                return None;
+            }
+            c.take(len)?;
+            Frame::Other(t)
+        }
+        ftype::DATA_BLOCKED => {
+            c.vi()?;
+            Frame::Other(t)
+        }
+        ftype::STREAM_DATA_BLOCKED => {
+            let id = c.vi()?;
+            Frame::StreamDataBlocked { id, limit: c.vi()? }
+        }
+        ftype::STREAMS_BLOCKED_BIDI | ftype::STREAMS_BLOCKED_UNI => {
+            // RFC 9000 makes a count above 2^60 a connection error.
+            if c.vi()? > MAX_STREAM_COUNT {
+                return None;
+            }
+            Frame::Other(t)
+        }
+        ftype::NEW_CONNECTION_ID => read_new_connection_id(c)?,
+        ftype::RETIRE_CONNECTION_ID => Frame::RetireConnectionId(c.vi()?),
+        ftype::PATH_CHALLENGE => Frame::PathChallenge(c.take(8)?.try_into().ok()?),
+        ftype::PATH_RESPONSE => Frame::PathResponse(c.take(8)?.try_into().ok()?),
+        _ => return None,
+    };
+    Some(f)
+}
+
+/// The range count is not trusted for an allocation: ranges are kept only as they are read.
+fn read_ack(c: &mut Cursor<'_>, ecn: bool) -> Option<Frame> {
+    let largest = c.vi()?;
+    let delay = c.vi()?;
+    let count = c.vi()?;
+    let first_range = c.vi()?;
+    let mut ranges = Vec::new();
+    for _ in 0..count {
+        let gap = c.vi()?;
+        let len = c.vi()?;
+        ranges.push((gap, len));
+    }
+    if ecn {
+        c.vi()?;
+        c.vi()?;
+        c.vi()?;
+    }
+    Some(Frame::Ack {
+        largest,
+        delay,
+        first_range,
+        ranges,
+    })
+}
+
+fn read_stream(c: &mut Cursor<'_>, t: u64) -> Option<Frame> {
+    let id = c.vi()?;
+    let offset = if t & 0x04 != 0 { c.vi()? } else { 0 };
+    let fin = t & 0x01 != 0;
+    let data = if t & 0x02 != 0 {
+        let len = usize::try_from(c.vi()?).ok()?;
+        c.take(len)?.to_vec()
+    } else {
+        c.rest().to_vec()
+    };
+    Some(Frame::Stream {
+        id,
+        offset,
+        fin,
+        data,
+    })
+}
+
+fn read_new_connection_id(c: &mut Cursor<'_>) -> Option<Frame> {
+    let sequence = c.vi()?;
+    let retire_prior_to = c.vi()?;
+    if retire_prior_to > sequence {
+        return None;
+    }
+    let cid_len = usize::from(*c.take(1)?.first()?);
+    if !(1..=20).contains(&cid_len) {
+        return None;
+    }
+    let cid = c.take(cid_len)?.to_vec();
+    let reset_token = c.take(16)?.try_into().ok()?;
+    Some(Frame::NewConnectionId {
+        sequence,
+        retire_prior_to,
+        cid,
+        reset_token,
+    })
 }
 
 #[expect(clippy::too_many_lines)]
@@ -755,22 +767,24 @@ mod tests {
     }
 
     #[test]
-    fn parser_rejects_excessive_counts_and_invalid_connection_ids() {
-        let mut too_many_frames = vec![ftype::PING as u8; MAX_PARSED_FRAMES + 1];
-        assert!(parse(&too_many_frames).is_none());
-        too_many_frames.pop();
-        assert_eq!(parse(&too_many_frames).unwrap().len(), MAX_PARSED_FRAMES);
-
-        let mut too_many_ack_ranges = Vec::new();
-        varint::write(&mut too_many_ack_ranges, ftype::ACK);
-        varint::write(&mut too_many_ack_ranges, 0);
-        varint::write(&mut too_many_ack_ranges, 0);
-        varint::write(
-            &mut too_many_ack_ranges,
-            MAX_PARSED_ACK_RANGES.saturating_add(1),
+    /// A range count the payload does not hold fails when the ranges run out, and the parser holds
+    /// no more for it than for the ranges that are there.
+    fn parser_rejects_claimed_counts_and_invalid_connection_ids() {
+        let ack_claiming = |count: u64| {
+            let mut ack = Vec::new();
+            for field in [ftype::ACK, 9, 0, count, 0, 1, 2] {
+                varint::write(&mut ack, field);
+            }
+            ack
+        };
+        let one = ack_claiming(1);
+        let claimed = ack_claiming((1 << 62) - 1);
+        assert_eq!(parse(&one).unwrap().len(), 1);
+        assert!(parse(&claimed).is_none());
+        assert!(
+            onetdns_core::test_alloc::peak(|| parse(&claimed))
+                <= onetdns_core::test_alloc::peak(|| parse(&one))
         );
-        varint::write(&mut too_many_ack_ranges, 0);
-        assert!(parse(&too_many_ack_ranges).is_none());
 
         let mut bad_cid = Vec::new();
         varint::write(&mut bad_cid, ftype::NEW_CONNECTION_ID);
@@ -781,6 +795,12 @@ mod tests {
         assert!(parse(&bad_cid).is_none());
 
         assert!(parse(&[ftype::NEW_TOKEN as u8, 0]).is_none());
+    }
+
+    #[test]
+    fn frames_end_at_the_first_frame_that_cannot_be_read() {
+        let payload = [0x1f, ftype::PING as u8];
+        assert_eq!(frames(&payload).collect::<Vec<_>>(), [None]);
     }
 
     #[test]

@@ -39,7 +39,7 @@ impl Drop for Doh3Conn {
         if !self.h3.is_closed() {
             self.h3.close(H3Error::NoError);
         }
-        let _ = flush_out(&self.sock, &mut self.h3);
+        let _ = flush_out(&mut self.sock, &mut self.h3);
     }
 }
 
@@ -138,7 +138,7 @@ fn connect(
         revocation_checked: !scope.checks_revocation(),
     };
     if !c.h3.can_send_early() {
-        pump_handshake(&c.sock, &mut c.h3, created, deadline).inspect_err(|error| {
+        pump_handshake(&mut c.sock, &mut c.h3, created, deadline).inspect_err(|error| {
             crate::note_upstream_connect_failure("doh3", addr, server_name, error);
         })?;
     }
@@ -182,7 +182,7 @@ fn roundtrip(
             return Err(ForwardError::Io(format!("DoH3 request send: {error}")).into());
         }
     };
-    flush_out(&c.sock, &mut c.h3)?;
+    flush_out(&mut c.sock, &mut c.h3)?;
 
     let mut buf = [0u8; onetdns_quic::MAX_RECV_UDP_PAYLOAD as usize];
     while Instant::now() < deadline {
@@ -197,7 +197,7 @@ fn roundtrip(
                 ForwardError::Io("DoH3 transport unresponsive; path considered dead".into());
             return Err(error.into());
         }
-        flush_out(&c.sock, &mut c.h3)?;
+        flush_out(&mut c.sock, &mut c.h3)?;
 
         check_peer_revocation(c.h3.conn_mut(), &c.server_name, &mut c.revocation_checked)?;
         for (rid, response) in c.h3.take_responses() {
@@ -366,7 +366,7 @@ mod tests {
                         },
                     ))
                 });
-                let received = h3c.recv_datagram(&buf[..n]);
+                let received = h3c.recv_datagram(&mut buf[..n]);
                 if let Some(close) = h3c.conn_mut().peer_close().cloned() {
                     conns.remove(&peer);
                     if closes.send(close).is_err() {
@@ -383,7 +383,8 @@ mod tests {
                         respond(h3c, sid, &req);
                     }
                 }
-                while let Some(dg) = h3c.next_datagram() {
+                let mut dg = Vec::new();
+                while h3c.next_datagram(&mut dg) {
                     let _ = sock.send_to(&dg, peer);
                 }
             }
@@ -423,7 +424,8 @@ mod tests {
                             continue;
                         };
                         send_goaway(h3c, *first_unprocessed);
-                        while let Some(dg) = h3c.next_datagram() {
+                        let mut dg = Vec::new();
+                        while h3c.next_datagram(&mut dg) {
                             let _ = sock.send_to(&dg, peer);
                         }
                     }
@@ -440,7 +442,7 @@ mod tests {
                         },
                     ))
                 });
-                let received = h3c.recv_datagram(&buf[..n]);
+                let received = h3c.recv_datagram(&mut buf[..n]);
                 if let Some(close) = h3c.conn_mut().peer_close().cloned() {
                     conns.remove(&peer);
                     refused.remove(&peer);
@@ -471,7 +473,8 @@ mod tests {
                         refused.insert(peer, sid);
                     }
                 }
-                while let Some(dg) = h3c.next_datagram() {
+                let mut dg = Vec::new();
+                while h3c.next_datagram(&mut dg) {
                     let _ = sock.send_to(&dg, peer);
                 }
             }
