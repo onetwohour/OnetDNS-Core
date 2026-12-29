@@ -293,13 +293,6 @@ pub(super) fn handle_login(
 pub(super) fn refusal_answer(refusal: &Refusal) -> Option<(&'static str, Option<u64>, String)> {
     match refusal {
         Refusal::Wrong => None,
-        Refusal::Wait(secs) => Some((
-            "429 Too Many Requests",
-            Some(*secs),
-            format!(
-                "{{\"ok\":false,\"error\":\"Too many wrong passwords\",\"retry_after\":{secs}}}"
-            ),
-        )),
         Refusal::Locked => Some((
             "423 Locked",
             None,

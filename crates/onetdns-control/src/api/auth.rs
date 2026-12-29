@@ -151,8 +151,8 @@ fn decode_sessions(state: &[u8], now: u64) -> Result<Vec<([u8; 32], Session)>, S
     Ok(sessions)
 }
 
-/// Milliseconds since boot, which sessions and sign-in limits are timed by: setting the wall clock
-/// neither stretches nor ends them.
+/// Milliseconds since boot, which sessions are timed by: setting the wall clock neither stretches
+/// nor ends them.
 fn now_ms() -> u64 {
     onetdns_core::uptime().as_millis() as u64
 }
@@ -168,9 +168,7 @@ pub(super) const MAX_USER_SESSIONS: usize = 8;
 /// would tell a valid user their password is wrong because of someone else's load.
 pub(super) enum Refusal {
     Wrong,
-    /// Seconds until this network may try again.
-    Wait(u64),
-    /// Too many wrong passwords in a row; only a new password signs in.
+    /// Too many wrong passwords in a row for this network to try.
     Locked,
     /// No KDF slot free, or this network already has a check running.
     Busy,
@@ -326,13 +324,13 @@ impl Auth {
 
     /// The wrong passwords counted, for a successor process. Keyed by digests as the sessions are.
     pub fn export_password_guesses(&self) -> Vec<u8> {
-        self.guesses.export(now_ms())
+        self.guesses.export()
     }
 
     /// Takes the wrong passwords a predecessor counted, then drops the accounts this process's
     /// config does not have.
     pub fn adopt_password_guesses(&self, state: &[u8]) -> Result<(), String> {
-        self.guesses.adopt(state, now_ms())?;
+        self.guesses.adopt(state)?;
         self.reconcile_guesses();
         Ok(())
     }
@@ -509,13 +507,8 @@ impl Auth {
             .cloned();
         let name = name_digest(name);
         let stored = user.as_ref().map(password_digest);
-        match self
-            .guesses
-            .claim(&name, stored.as_ref(), &network, now_ms())
-        {
-            Turn::Go => {}
-            Turn::Wait(secs) => return Err(Refusal::Wait(secs)),
-            Turn::Locked => return Err(Refusal::Locked),
+        if self.guesses.claim(&name, stored.as_ref(), &network) == Turn::Locked {
+            return Err(Refusal::Locked);
         }
         let hash = user.as_ref().map(|user| user.hash.as_str());
         if !crate::password::verify_password(&slot, password, hash) {

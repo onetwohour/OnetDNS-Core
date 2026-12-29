@@ -22,7 +22,7 @@ The dashboard signs in with `POST /v1/login` and uses the session cookie it gets
 
 A session ends an hour after its last activity or a day after sign-in, whichever comes first. A request that sends `X-OnetDNS-Background: 1` does not count as activity; the dashboard sends it with the requests it makes on its own, so a screen left open signs out.
 
-A wrong password, at sign-in or as the current password of `POST /v1/password`, makes the network it came from wait before trying again: 30 seconds after the first, growing to an hour as the account nears 100 wrong passwords in a row. Until then both return 429, with the seconds left in `retry_after` and, for sign-in, in `Retry-After`. A network the account signed in from before waits only for its own wrong passwords. The 100th wrong password in a row locks the password, and both return 423 until the account gets a new one: run `OnetDNS --cli passwd` and replace the account's `password_hash` in the config file. A correct password clears the count, and a restart forgets it. Both return 503 while too many password checks are running, or while another from the same network is.
+A wrong password, at sign-in or as the current password of `POST /v1/password`, counts against the account. The 100th wrong password in a row locks the password, and both return 423 until the account gets a new one: run `OnetDNS --cli passwd` and replace the account's `password_hash` in the config file. Only a network the account signed in from before can make the 100th attempt; after 99, any other network gets 423, so guesses from elsewhere cannot lock the password. A correct password clears the count, and a restart forgets it. Both return 503 while too many password checks are running, or while another from the same network is.
 
 ## Access
 
@@ -162,8 +162,7 @@ Request body (`application/json`):
 |---|---|
 | 200 | Session cookie and {authenticated,role,user} |
 | 401 | Credentials do not match |
-| 423 | 100 wrong passwords in a row locked the password; only a new one signs in |
-| 429 | Wrong passwords from this network; {retry_after} seconds until the next attempt, also in Retry-After |
+| 423 | Too many wrong passwords in a row: 100, or 99 for a network the account never signed in from |
 | 503 | Too many password checks running |
 
 #### `POST /v1/logout`
@@ -185,8 +184,7 @@ Request body (`application/json`):
 |---|---|
 | 200 | `{changed,reloading}` |
 | 403 | Current password does not match |
-| 423 | 100 wrong passwords in a row locked the password |
-| 429 | Wrong passwords from this network; {retry_after} seconds until the next attempt |
+| 423 | Too many wrong passwords in a row: 100, or 99 for a network the account never signed in from |
 | 503 | Too many password checks running |
 
 #### `GET /v1/tokens`
