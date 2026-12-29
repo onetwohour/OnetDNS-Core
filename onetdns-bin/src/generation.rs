@@ -744,6 +744,8 @@ impl Generation {
             tls_material::self_signed_file(self.config_path.as_deref()),
             dashboard.clone(),
         );
+        // The dashboard opens before Raft moves.
+        crate::cluster::release_port(&self.cfg);
         self.exclusive
             .install(&self.restarts.control, control, &self.cfg)
             .map_err(std::io::Error::other)?;

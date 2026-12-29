@@ -411,6 +411,105 @@ fn a_stats_file_never_read_goes_over_unread() {
 }
 
 #[test]
+/// A stats file still unread when taken back goes over unread again, so the next successor adds
+/// what it holds instead of writing over it: the counts no process read, or what a cancelled
+/// successor saved there. Neither side adds what it already has.
+fn a_stats_file_still_unread_goes_over_unread_again() {
+    let path = |persist: &PersistOpts| persist.stats_file.clone().unwrap();
+    // A directory where the file goes cannot be read.
+    let hide = |persist: &PersistOpts| {
+        std::fs::rename(path(persist), path(persist).with_extension("hidden")).unwrap();
+        std::fs::create_dir(path(persist)).unwrap();
+    };
+    let show = |persist: &PersistOpts| {
+        std::fs::remove_dir(path(persist)).unwrap();
+        std::fs::rename(path(persist).with_extension("hidden"), path(persist)).unwrap();
+    };
+    let release = |old: &Recorder, old_stats: &Stats| {
+        let state = old.export_state(usize::MAX).unwrap();
+        old_stats
+            .reconfigure_persist(PersistOpts::default())
+            .unwrap();
+        state
+    };
+    let successor = |state: &[u8], persist: &PersistOpts| {
+        let (new, new_stats) = channel(8, 8, 60, RecorderOpts::default(), PersistOpts::default());
+        new.merge_state(state, persist).unwrap();
+        new_stats.reconfigure_persist(persist.clone()).unwrap();
+        ask(&new, "new.example", Action::Resolved, true);
+        // Dropping it saves what it counted, where it can.
+        new.metrics().snapshot().total
+    };
+    let start = |persist: &PersistOpts| {
+        let (old, old_stats) = channel(8, 8, 60, RecorderOpts::default(), persist.clone());
+        ask(&old, "old.example", Action::Resolved, true);
+        (old, old_stats)
+    };
+
+    // No process read the file, and the first successor could not write it.
+    let dir = ScratchDir::new();
+    let persist = unreadable_stats_file(&dir);
+    let (old, old_stats) = start(&persist);
+    successor(&release(&old, &old_stats), &persist);
+    old_stats.reconfigure_persist(persist.clone()).unwrap();
+    let state = release(&old, &old_stats);
+    std::fs::remove_dir(path(&persist)).unwrap();
+    let earlier = Totals {
+        total: 5,
+        ..Totals::default()
+    };
+    crate::persist::save_stats(&path(&persist), earlier, &TopCounters::default(), None).unwrap();
+    assert_eq!(
+        successor(&state, &persist),
+        7,
+        "두 번째 후임이 아무도 읽지 못한 통계 파일을 덮었습니다"
+    );
+    old_stats.reconfigure_persist(persist.clone()).unwrap();
+    assert_eq!(old.metrics().snapshot().total, 7);
+
+    // The first successor saved under the mark, and the predecessor could not read that.
+    let dir = ScratchDir::new();
+    let persist = unreadable_stats_file(&dir);
+    let (old, old_stats) = start(&persist);
+    let state = release(&old, &old_stats);
+    std::fs::remove_dir(path(&persist)).unwrap();
+    crate::persist::save_stats(&path(&persist), earlier, &TopCounters::default(), None).unwrap();
+    assert_eq!(successor(&state, &persist), 7);
+    hide(&persist);
+    old_stats.reconfigure_persist(persist.clone()).unwrap();
+    let state = release(&old, &old_stats);
+    show(&persist);
+    assert_eq!(
+        successor(&state, &persist),
+        8,
+        "앞선 후임이 표지와 함께 저장한 몫을 잃었거나 넘긴 몫을 두 번 더했습니다"
+    );
+    old_stats.reconfigure_persist(persist.clone()).unwrap();
+    assert_eq!(old.metrics().snapshot().total, 8);
+
+    // The predecessor read the file and handed it over as such; the successor's save is unread.
+    let dir = ScratchDir::new();
+    let persist = PersistOpts {
+        stats_file: Some(dir.join("stats.json")),
+        flush_secs: 3_600,
+        querylog_store: None,
+    };
+    let (old, old_stats) = start(&persist);
+    assert_eq!(successor(&release(&old, &old_stats), &persist), 2);
+    hide(&persist);
+    old_stats.reconfigure_persist(persist.clone()).unwrap();
+    let state = release(&old, &old_stats);
+    show(&persist);
+    assert_eq!(
+        successor(&state, &persist),
+        3,
+        "앞선 후임이 저장한 몫을 잃었거나 넘긴 몫을 두 번 더했습니다"
+    );
+    old_stats.reconfigure_persist(persist.clone()).unwrap();
+    assert_eq!(old.metrics().snapshot().total, 3);
+}
+
+#[test]
 /// Searches read the store switched to, which already has the record: memory goes on from its
 /// IDs, so the record is not written twice.
 fn a_store_switched_to_shows_what_it_held() {

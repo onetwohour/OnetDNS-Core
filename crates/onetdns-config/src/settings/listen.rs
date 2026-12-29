@@ -128,8 +128,7 @@ impl Config {
             }
         }
         // Raft may take any free port, so it joins after the port check.
-        let raft = self.cluster_raft.then(|| self.raft_listen().ok()).flatten();
-        tcp_addrs.extend(raft.map(|addr| (addr, "cluster_raft_listen")));
+        tcp_addrs.extend(self.raft_addr().map(|addr| (addr, "cluster_raft_listen")));
         if let Some(msg) =
             first_bind_conflict(&tcp_addrs).or_else(|| first_bind_conflict(&udp_addrs))
         {
@@ -193,6 +192,14 @@ impl Config {
         let http = self.control_listen.map(|addr| (addr, "control_listen"));
         http.into_iter()
             .chain(https.map(|addr| (addr, "control_listen_https")))
+    }
+
+    /// Whether a DNS listener or the dashboard takes the port of `addr` over TCP.
+    pub fn takes_tcp_port(&self, addr: SocketAddr) -> bool {
+        let (tcp, _) = self.dns_listen_addrs();
+        tcp.into_iter()
+            .chain(self.dashboard_addrs())
+            .any(|(claim, _)| bind_overlap(claim, addr))
     }
 }
 

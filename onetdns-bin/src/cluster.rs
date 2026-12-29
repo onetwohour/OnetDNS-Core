@@ -279,6 +279,22 @@ pub(crate) fn stop_raft() {
     stop(&RAFT);
 }
 
+/// Stops the running node when a DNS listener or the dashboard of `next` takes its port, so they
+/// can open before it starts again where `next` puts it.
+pub(crate) fn release_port(next: &Config) {
+    release_port_in(&RAFT, next);
+}
+
+fn release_port_in(slot: &RaftSlot, next: &Config) {
+    let held = slot
+        .lock_recover()
+        .as_ref()
+        .map(|runtime| runtime.identity.listen);
+    if held.is_some_and(|held| next.takes_tcp_port(held)) {
+        stop(slot);
+    }
+}
+
 fn stop(slot: &RaftSlot) {
     let runtime = slot.lock_recover().take();
     if let Some(runtime) = runtime {

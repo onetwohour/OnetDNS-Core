@@ -1035,6 +1035,50 @@ fn a_new_generation_keeps_the_running_node_unless_its_identity_changes() {
     );
 }
 
+#[test]
+/// A generation whose dashboard takes the port of the running node stops the node first, so the
+/// dashboard can open there; one that leaves the port keeps the node.
+fn a_generation_taking_the_raft_port_stops_the_node_first() {
+    let dir = ScratchDir::new();
+    let (listener, _, port) = crate::testing::tcp_udp_test_listeners();
+    drop(listener);
+    let cfg = Config::from_toml_str(&format!(
+        "cluster_raft = true\ncluster_node_id = 1\ncluster_raft_listen = \"{port}\"\n\
+         cluster_raft_secret = \"{}\"\ncluster_raft_node_key = \"{}\"\n",
+        "a".repeat(32),
+        "11".repeat(32)
+    ))
+    .unwrap();
+    let slot: RaftSlot = Mutex::new(None);
+    ensure_raft_runtime(
+        &slot,
+        &cfg,
+        None,
+        Some(dir.join("onetdns.toml")),
+        Arc::new(Mutex::new(None)),
+        Arc::new(Mutex::new(None)),
+        RaftGenerationApply {
+            reload: Arc::default(),
+            hot_apply: Arc::new(|_, changed| Ok((true, changed.to_vec()))),
+        },
+    )
+    .unwrap();
+    let dashboard = |addr| Config {
+        control_listen: Some(addr),
+        ..cfg.clone()
+    };
+
+    let elsewhere = crate::testing::tcp_udp_test_listeners().2;
+    release_port_in(&slot, &dashboard(elsewhere));
+    assert!(
+        slot.lock().unwrap().is_some(),
+        "Raft 의 포트를 쓰지 않는 세대가 노드를 멈췄습니다"
+    );
+    release_port_in(&slot, &dashboard(port));
+    assert!(slot.lock().unwrap().is_none());
+    std::net::TcpListener::bind(port).expect("멈춘 노드가 포트를 놓지 않았습니다");
+}
+
 /// A config file holding `text`, and a context that applies entries to it.
 fn applying_to_file(dir: &std::path::Path, text: &str) -> (PathBuf, Arc<RaftApplyContext>) {
     let file_path = dir.join("OnetDNS.toml");

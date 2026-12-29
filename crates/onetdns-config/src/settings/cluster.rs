@@ -63,6 +63,11 @@ impl Config {
             })
     }
 
+    /// The address Raft listens on when it is on.
+    pub fn raft_addr(&self) -> Option<SocketAddr> {
+        self.cluster_raft.then(|| self.raft_listen().ok()).flatten()
+    }
+
     pub fn raft_peers(&self) -> Result<Vec<RaftPeer>, ConfigError> {
         self.cluster_raft_peers
             .iter()

@@ -247,7 +247,7 @@ pub(crate) fn read_stats(path: &Path) -> std::io::Result<Option<SavedStats>> {
     }
 }
 
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 /// Statistics as a file holds them. Those read from one are fully validated; only this form is
 /// applied.
 pub(crate) struct SavedStats {
@@ -318,12 +318,16 @@ pub(crate) struct CarriedStats {
     pub(crate) unread: Option<UnreadStats>,
 }
 
-/// A stats file the process handing over could not read, so `saved` does not hold its counts. The
+/// A stats file the process handing over could not read, so `saved` may not hold its counts. The
 /// successor reads it before writing it, and marks each save with `handover`: the process taking
 /// the file back after a cancelled handoff then knows the file holds what it handed over.
 pub(crate) struct UnreadStats {
     pub(crate) path: PathBuf,
     pub(crate) handover: u64,
+    /// An earlier process read the file, so whoever wrote it since started from what `saved`
+    /// holds, as did a cancelled successor that saved under the mark. Otherwise a file without
+    /// the mark is the one no process read.
+    pub(crate) read: bool,
 }
 
 /// A header line with the next query log ID, the graph history and the stats file left unread, a
@@ -345,6 +349,9 @@ pub(crate) fn encode_carried(
         let path = json::escape(&unread.path.to_string_lossy());
         let _ = write!(s, ",\"unread_stats\":{{\"path\":{path},");
         write_count(&mut s, HANDOVER, unread.handover);
+        if unread.read {
+            s.push_str(",\"read\":true");
+        }
         s.push('}');
     }
     s.push_str(",\"seconds\":");
@@ -470,9 +477,15 @@ fn parse_unread(header: &Json) -> Result<Option<UnreadStats>, String> {
         .get(HANDOVER)
         .ok_or_else(|| format!("{HANDOVER}: missing"))
         .and_then(exact_u64)?;
+    let read = match unread.get("read") {
+        None => false,
+        Some(Json::Bool(read)) => *read,
+        Some(_) => return Err("read: must be true or false".into()),
+    };
     Ok(Some(UnreadStats {
         path: PathBuf::from(path),
         handover,
+        read,
     }))
 }
 
@@ -1048,15 +1061,21 @@ mod tests {
     /// The stats file the process handing over could not read goes over with the mark its
     /// successor's saves carry.
     fn an_unread_stats_file_goes_over_with_its_mark() {
-        let unread = UnreadStats {
-            path: PathBuf::from("dir/stats \"x\".json"),
-            handover: u64::MAX,
-        };
         let line = stats_json(Totals::default(), &TopCounters::default(), None);
         let none = VecDeque::new();
-        let state = encode_carried(&line, Some(&unread), None, 0, &none, &none, usize::MAX);
-        let read = decode_carried(&state).unwrap().unread.unwrap();
-        assert_eq!((read.path, read.handover), (unread.path, u64::MAX));
+        for read in [false, true] {
+            let unread = UnreadStats {
+                path: PathBuf::from("dir/stats \"x\".json"),
+                handover: u64::MAX,
+                read,
+            };
+            let state = encode_carried(&line, Some(&unread), None, 0, &none, &none, usize::MAX);
+            let got = decode_carried(&state).unwrap().unread.unwrap();
+            assert_eq!(
+                (got.path, got.handover, got.read),
+                (unread.path, u64::MAX, read)
+            );
+        }
 
         let header = r#"{"next_event_id":"3","#;
         let marked =
@@ -1066,6 +1085,7 @@ mod tests {
             r#""unread_stats":{"path":"s.json","handover":7}"#,
             r#""unread_stats":{"path":"s.json"}"#,
             r#""unread_stats":{"path":1,"handover":"7"}"#,
+            r#""unread_stats":{"path":"s.json","handover":"7","read":1}"#,
         ] {
             let state = carried(&marked(broken), &records);
             assert!(decode_carried(&state).is_err(), "{broken}");

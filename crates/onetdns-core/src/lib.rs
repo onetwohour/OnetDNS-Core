@@ -259,13 +259,33 @@ pub struct Clocks {
     pub uptime: u64,
 }
 
+/// The wall clock less uptime that [`Clocks::now`] keeps; `i64::MIN` until the first read.
+static WALL_LESS_UPTIME: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(i64::MIN);
+
 impl Clocks {
-    /// In seconds.
+    /// In seconds. The difference between the two clocks is kept from one read to the next until
+    /// the wall clock moves ([`Clocks::wall_moved_since`]), so a time moved to the other clock and
+    /// back is the time it was, however the whole seconds of each read fall.
     pub fn now() -> Self {
-        Clocks {
-            wall: unix_now(),
-            uptime: uptime().as_secs(),
+        Self::read(unix_now(), uptime().as_secs(), &WALL_LESS_UPTIME)
+    }
+
+    /// `uptime` with the difference `kept` holds, or with `wall` when the wall clock moved from it.
+    fn read(wall: u64, uptime: u64, kept: &std::sync::atomic::AtomicI64) -> Self {
+        use std::sync::atomic::Ordering::Relaxed;
+        let read = Clocks { wall, uptime };
+        let held = kept.load(Relaxed);
+        if held != i64::MIN {
+            let steady = Clocks {
+                wall: uptime.saturating_add_signed(held),
+                uptime,
+            };
+            if !read.wall_moved_since(steady) {
+                return steady;
+            }
         }
+        kept.store((wall as i64).wrapping_sub(uptime as i64), Relaxed);
+        read
     }
 
     /// The uptime second a wall-clock deadline falls on; one already past is now.
@@ -398,5 +418,31 @@ mod tests {
             later(1_800_000_597).wall_moved_since(earlier),
             "뒤로 맞춘 벽시계도 움직인 것입니다"
         );
+    }
+
+    #[test]
+    fn a_time_moved_to_the_wall_clock_and_back_is_the_same_until_the_wall_clock_moves() {
+        let kept = std::sync::atomic::AtomicI64::new(i64::MIN);
+        let first = Clocks::read(1_800_000_000, 5_000, &kept);
+        // Two whole-second reads straddle a second of one clock and not of the other.
+        for wall in [1_799_999_998, 1_800_000_002] {
+            let next = Clocks::read(wall, 5_000, &kept);
+            assert_eq!(
+                (next.uptime_of(first.wall_of(5_600)), next.wall),
+                (5_600, 1_800_000_000),
+                "벽시계가 움직이지 않았는데 시각을 옮길 때마다 어긋납니다"
+            );
+        }
+        let set = Clocks::read(1_800_000_003, 5_000, &kept);
+        assert_eq!(set.wall, 1_800_000_003, "맞춘 벽시계를 따르지 않습니다");
+        assert!(set.wall_moved_since(first));
+        assert_eq!(
+            Clocks::read(1_800_000_002, 5_000, &kept).wall,
+            1_800_000_003
+        );
+        // Without a battery-backed clock, the wall clock starts at 1970 shortly after boot.
+        let unset = Clocks::read(4_990, 5_000, &kept);
+        assert_eq!((unset.wall, unset.uptime), (4_990, 5_000));
+        assert_eq!(Clocks::read(4_991, 5_000, &kept).wall, 4_990);
     }
 }

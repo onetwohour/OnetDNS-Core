@@ -148,11 +148,7 @@ pub(crate) struct HotApplyDeps {
 struct Prepared {
     /// `None` when no group changes it.
     native_state: Option<NativeHotState>,
-    listeners: Option<RestartHook>,
-    raft: Option<RestartHook>,
-    lease_sync: Option<RestartHook>,
-    /// `None` when neither the dashboard address nor its sharing with DoH changes.
-    rebind: Option<RestartHook>,
+    reopen: Reopen,
     chain: Option<ChainRebuild>,
     tls: Option<(PreparedTls, Arc<TlsSlots>)>,
     filter: Option<BuiltFilter>,
@@ -170,25 +166,41 @@ struct Prepared {
     zone_jobs: Vec<Start>,
 }
 
-impl Prepared {
+/// The restarts of what listens on ports or talks to peers; `None` where the change leaves it.
+struct Reopen {
+    listeners: Option<RestartHook>,
+    raft: Option<RestartHook>,
+    lease_sync: Option<RestartHook>,
+    /// Also `None` when neither the dashboard address nor its sharing with DoH changes.
+    rebind: Option<RestartHook>,
+}
+
+impl Reopen {
     /// Reopens listening addresses, the cluster and lease sync under `next`.
-    fn reopen_listeners<'a>(
+    fn run<'a>(
         &'a self,
         previous: &'a Config,
         next: &Config,
         undo: &mut Undo<'a>,
     ) -> Result<(), String> {
-        // A DNS listener cannot bind a port the dashboard still holds, as when sharing starts, and
-        // the dashboard cannot bind one the listener sync has yet to free; the two may trade ports.
-        // So the dashboard lets go of what the new listeners take first, and opens where it goes
-        // last.
-        let released = self
+        // Nothing binds a port another still holds, and any two may trade ports: the dashboard
+        // and Raft first let go of the ports the others take, and the dashboard opens its new
+        // ones last.
+        let dashboard = self
             .rebind
             .as_ref()
             .and_then(|_| dashboard_released(previous, next));
-        if let (Some(rebind), Some(released)) = (&self.rebind, &released) {
+        let raft = self
+            .raft
+            .as_ref()
+            .and_then(|_| raft_released(previous, next));
+        if let (Some(rebind), Some(released)) = (&self.rebind, &dashboard) {
             undo.push(move || rebind(previous));
             undo.check(rebind(released))?;
+        }
+        if let (Some(restart), Some(released)) = (&self.raft, &raft) {
+            undo.push(move || restart(previous));
+            undo.check(restart(released))?;
         }
         if let Some(sync) = &self.listeners {
             undo.push(move || sync(previous));
@@ -200,7 +212,10 @@ impl Prepared {
             );
         }
         if let Some(restart) = &self.raft {
-            undo.push(move || restart(previous));
+            match raft {
+                Some(released) => undo.push(move || restart(&released)),
+                None => undo.push(move || restart(previous)),
+            }
             undo.check(restart(next))?;
             onetdns_core::info!(
                 event = "cluster.reloaded",
@@ -214,7 +229,7 @@ impl Prepared {
             undo.check(sync(next))?;
         }
         if let Some(rebind) = &self.rebind {
-            match released {
+            match dashboard {
                 Some(released) => undo.push(move || rebind(&released)),
                 None => undo.push(move || rebind(previous)),
             }
@@ -224,13 +239,14 @@ impl Prepared {
     }
 }
 
-/// `previous` without the dashboard addresses DNS listeners take in `next`, or None when they take
-/// none.
+/// `previous` without the dashboard addresses DNS listeners or Raft take in `next`, or None when
+/// they take none.
 fn dashboard_released(previous: &Config, next: &Config) -> Option<Config> {
-    let (dns_tcp, _) = next.dns_listen_addrs();
+    let (mut claims, _) = next.dns_listen_addrs();
+    claims.extend(next.raft_addr().map(|addr| (addr, "cluster_raft_listen")));
     let taken = |held: Option<std::net::SocketAddr>| {
         held.is_some_and(|held| {
-            dns_tcp
+            claims
                 .iter()
                 .any(|(claim, _)| onetdns_config::bind_overlap(*claim, held))
         })
@@ -246,6 +262,16 @@ fn dashboard_released(previous: &Config, next: &Config) -> Option<Config> {
             released.control_listen_https = None;
         }
         released
+    })
+}
+
+/// `previous` with Raft off when a DNS listener or the dashboard takes its port in `next`, or None
+/// when none does.
+fn raft_released(previous: &Config, next: &Config) -> Option<Config> {
+    let held = previous.raft_addr()?;
+    next.takes_tcp_port(held).then(|| Config {
+        cluster_raft: false,
+        ..previous.clone()
     })
 }
 
@@ -536,10 +562,12 @@ impl HotApplyDeps {
         };
         Ok(Some(Box::new(Prepared {
             native_state,
-            listeners,
-            raft,
-            lease_sync,
-            rebind,
+            reopen: Reopen {
+                listeners,
+                raft,
+                lease_sync,
+                rebind,
+            },
             chain,
             tls,
             filter,
@@ -689,7 +717,7 @@ impl HotApplyDeps {
             Some(chain) => Some(undo.check(chain.chain.prepare(&resolver::ChainPlan::new(next)))?),
             None => None,
         };
-        prepared.reopen_listeners(previous, next, &mut undo)?;
+        prepared.reopen.run(previous, next, &mut undo)?;
         let notices = match authority {
             Some(authority) => undo.check(self.swap_zones(next, authority))?,
             None => Vec::new(),
@@ -1076,6 +1104,109 @@ mod tests {
         );
         assert!(undo.check(Err::<(), _>("again".to_string())).is_err());
         assert_eq!(order.borrow().len(), 3);
+    }
+
+    #[test]
+    /// DNS, Raft and the dashboard each take a port another leaves in the same change and any two
+    /// trade ports; a change that fails leaves every port where it was.
+    fn ports_move_between_dns_raft_and_the_dashboard() {
+        use super::{Reopen, RestartHook};
+        use onetdns_config::Config;
+        use std::net::SocketAddr;
+        use std::sync::{Arc, Mutex};
+
+        type Bound = Arc<Mutex<Vec<(&'static str, SocketAddr)>>>;
+        let bound: Bound = Arc::default();
+        // Binds the ports `ports` gives for `owner`, refusing one another holds.
+        let hook = |owner: &'static str, ports: fn(&Config) -> Vec<SocketAddr>| {
+            let bound = bound.clone();
+            let hook: RestartHook = Arc::new(move |cfg: &Config| {
+                let mut bound = bound.lock().unwrap();
+                let wanted = ports(cfg);
+                let taken = |(holder, held): &&(&str, SocketAddr)| {
+                    *holder != owner
+                        && wanted
+                            .iter()
+                            .any(|port| onetdns_config::bind_overlap(*port, *held))
+                };
+                if let Some((holder, held)) = bound.iter().find(taken) {
+                    return Err(format!(
+                        "{owner} could not bind {held}, which {holder} holds"
+                    ));
+                }
+                bound.retain(|(holder, _)| *holder != owner);
+                bound.extend(wanted.into_iter().map(|port| (owner, port)));
+                Ok(())
+            });
+            hook
+        };
+        let reopen = Reopen {
+            listeners: Some(hook("dns", |cfg| {
+                cfg.dns_listen_addrs()
+                    .0
+                    .into_iter()
+                    .map(|(addr, _)| addr)
+                    .collect()
+            })),
+            raft: Some(hook("raft", |cfg| cfg.raft_addr().into_iter().collect())),
+            lease_sync: None,
+            rebind: Some(hook("dashboard", |cfg| {
+                cfg.dashboard_addrs().map(|(addr, _)| addr).collect()
+            })),
+        };
+        let port = |port: u16| SocketAddr::from(([127, 0, 0, 1], port));
+        let config = |dns: u16, raft: u16, dashboard: u16| Config {
+            listen: vec![port(dns)],
+            do_udp: false,
+            cluster_raft: true,
+            cluster_raft_listen: Some(port(raft).to_string()),
+            control_listen: Some(port(dashboard)),
+            ..Config::default()
+        };
+        let held = || {
+            let mut held = bound.lock().unwrap().clone();
+            held.sort();
+            held
+        };
+        let holding = |dns: u16, raft: u16, dashboard: u16| {
+            let mut holding = vec![
+                ("dashboard", port(dashboard)),
+                ("dns", port(dns)),
+                ("raft", port(raft)),
+            ];
+            holding.sort();
+            holding
+        };
+
+        let mut previous = config(1, 2, 3);
+        for hook in [&reopen.listeners, &reopen.raft, &reopen.rebind] {
+            hook.as_ref().unwrap()(&previous).unwrap();
+        }
+        for ((dns, raft, dashboard), why) in [
+            ((2, 4, 3), "DNS 가 Raft 가 떠난 포트를 열지 못했습니다"),
+            ((2, 3, 5), "Raft 가 관리 서버가 떠난 포트를 열지 못했습니다"),
+            ((3, 2, 5), "DNS 와 Raft 가 포트를 맞바꾸지 못했습니다"),
+            ((3, 5, 2), "Raft 와 관리 서버가 포트를 맞바꾸지 못했습니다"),
+            ((2, 5, 3), "DNS 와 관리 서버가 포트를 맞바꾸지 못했습니다"),
+        ] {
+            let next = config(dns, raft, dashboard);
+            let applied = reopen.run(&previous, &next, &mut super::Undo::default());
+            assert_eq!(applied, Ok(()), "{why}");
+            assert_eq!(held(), holding(dns, raft, dashboard), "{why}");
+            previous = next;
+        }
+
+        bound.lock().unwrap().push(("outside", port(9)));
+        let failed = reopen.run(&previous, &config(5, 9, 3), &mut super::Undo::default());
+        assert_eq!(
+            failed,
+            Err("raft could not bind 127.0.0.1:9, which outside holds".to_string()),
+            "다른 프로그램이 쥔 포트를 열었거나, 되돌리는 단계가 실패했습니다"
+        );
+        let mut before = holding(2, 5, 3);
+        before.push(("outside", port(9)));
+        before.sort();
+        assert_eq!(held(), before, "실패한 변경이 포트를 되돌리지 않았습니다");
     }
 
     #[test]

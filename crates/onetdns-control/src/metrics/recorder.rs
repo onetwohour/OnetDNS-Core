@@ -343,11 +343,18 @@ impl Recorder {
         let carried = crate::persist::decode_carried(state)?;
         let named = persist.stats_file.as_ref();
         if let Some(unread) = carried.unread.as_ref().filter(|u| Some(&u.path) == named) {
-            // Its counts are not in the state, so it is read before it is written.
+            // Its counts may not be in the state, so it is read before it is written. What a
+            // process wrote there since the file was last read started from the state.
+            let saved = carried.saved.clone();
+            let (base, handed) = if unread.read {
+                (Some(saved), None)
+            } else {
+                (None, Some((unread.handover, saved)))
+            };
             *self.unread.lock_recover() = Some(Unread {
                 path: unread.path.clone(),
-                base: None,
-                handed: None,
+                base,
+                handed,
             });
             let _ = self.handover.set(unread.handover);
         }

@@ -59,8 +59,9 @@ pub struct Stats {
 pub(super) struct Unread {
     pub(super) path: PathBuf,
     pub(super) base: Option<SavedStats>,
-    /// Handed over unread with this mark and these counts. A file carrying the mark was written by
-    /// the successor after it read the file, so it holds them too.
+    /// Handed over unread with this mark and these counts, the last ones when handed over again. A
+    /// file carrying the mark was written by a successor that read it and started from no more
+    /// than these, so what it holds beyond them memory does not have.
     pub(super) handed: Option<(u64, SavedStats)>,
 }
 
@@ -474,8 +475,9 @@ impl Stats {
 
     /// Gives the stats file up to a successor, with `counted` as what the shards counted, and
     /// returns the totals handed over. The file gets the last state; taking it back adds only what
-    /// it holds beyond what was handed over, which a successor saves with its own. A file never
-    /// read goes over as such, with a mark for the successor's saves.
+    /// it holds beyond what was handed over, which a successor saves with its own. A file this
+    /// process has not read goes over as such, with a mark for the successor's saves that stays the
+    /// same each time it goes over.
     pub(super) fn release_file(
         &self,
         counted: Totals,
@@ -498,14 +500,24 @@ impl Stats {
         let handed = SavedStats::of(totals, &self.top.lock_recover());
         let mut unread = self.unread.lock_recover();
         match unread.as_mut().filter(|pending| pending.path == path) {
-            Some(pending) if pending.base.is_none() && pending.handed.is_none() => {
-                let handover = u64::from_ne_bytes(onetdns_core::random_array());
+            Some(pending) => {
+                let handover = match &pending.handed {
+                    Some((handover, _)) => *handover,
+                    None => u64::from_ne_bytes(onetdns_core::random_array()),
+                };
                 pending.handed = Some((handover, handed));
-                (totals, Some(UnreadStats { path, handover }))
+                let read = pending.base.is_some();
+                (
+                    totals,
+                    Some(UnreadStats {
+                        path,
+                        handover,
+                        read,
+                    }),
+                )
             }
-            // A successor writes over it, so taking it back adds what it saved; what the file held
-            // past memory, from one taken back unread, is lost rather than counted twice.
-            _ => {
+            // A successor writes over it, so taking it back adds what it saved.
+            None => {
                 *unread = Some(Unread {
                     path,
                     base: Some(handed),
