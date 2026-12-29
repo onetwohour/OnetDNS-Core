@@ -178,4 +178,22 @@ mod tests {
         assert!(small.refresh(OPENING + 100));
         assert!(budget.used() <= budget.limit());
     }
+
+    #[test]
+    fn no_connection_opens_while_the_budget_is_overspent() {
+        let budget = Arc::new(Budget::new(OPENING * 4));
+        let large = QuicMemoryLease::try_new(budget.clone(), OPENING).unwrap();
+        assert!(large.refresh(OPENING * 4));
+        let _small = QuicMemoryLease::try_new(budget.clone(), OPENING).unwrap();
+        assert!(budget.used() > budget.limit());
+        assert!(
+            QuicMemoryLease::try_new(budget.clone(), OPENING).is_none(),
+            "넘친 예산에서 새 연결을 받았습니다"
+        );
+        drop(large);
+        assert!(
+            QuicMemoryLease::try_new(budget.clone(), OPENING).is_some(),
+            "넘친 상태가 끝났는데 새 연결을 받지 않았습니다"
+        );
+    }
 }

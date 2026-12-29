@@ -56,6 +56,8 @@ pub(crate) trait ServerConn {
     const PEER_STREAM_BYTES: usize;
     /// The most stream data one request takes.
     const REQUEST_BYTES: usize;
+    /// The unidirectional streams the peer may have open.
+    const PEER_UNI_STREAMS: u64;
     /// See [`Connection::allow_peer_streams`].
     fn allow_peer_streams(&mut self, open: u64);
     /// See [`Connection::allow_peer_data`].
@@ -96,6 +98,7 @@ impl ServerConn for Connection {
     }
     const PEER_STREAM_BYTES: usize = Connection::PEER_STREAM_BYTES;
     const REQUEST_BYTES: usize = onetdns_quic::doq::MAX_STREAM_BYTES;
+    const PEER_UNI_STREAMS: u64 = onetdns_quic::doq::PEER_UNI_STREAMS;
     fn allow_peer_streams(&mut self, open: u64) {
         Connection::allow_peer_streams(self, open);
     }
@@ -140,11 +143,12 @@ impl ServerConn for H3Connection {
     }
     const PEER_STREAM_BYTES: usize = H3Connection::PEER_STREAM_BYTES;
     const REQUEST_BYTES: usize = H3Connection::MAX_REQUEST_BYTES;
+    const PEER_UNI_STREAMS: u64 = onetdns_quic::h3::PEER_UNI_STREAMS;
     fn allow_peer_streams(&mut self, open: u64) {
         self.conn_mut().allow_peer_streams(open);
     }
     fn allow_peer_data(&mut self, window: u64) {
-        self.conn_mut().allow_peer_data(window);
+        H3Connection::allow_peer_data(self, window);
     }
     fn untaken_stream_bytes(&self) -> u64 {
         H3Connection::untaken_stream_bytes(self)
@@ -734,6 +738,7 @@ impl<S: QuicService> Listener<S> {
         let mut transport = self.base_tp.clone();
         let open = ConnEntry::<S::Conn>::streams_room(memory.room(), Largest::default()).max(1);
         transport.initial_max_streams_bidi = open;
+        transport.initial_max_streams_uni = S::Conn::PEER_UNI_STREAMS;
         transport.initial_max_data = ConnEntry::<S::Conn>::data_room(open, Largest::default(), 0);
         transport.original_destination_connection_id = Some(original_dcid);
         transport.retry_source_connection_id = Some(key.to_vec());

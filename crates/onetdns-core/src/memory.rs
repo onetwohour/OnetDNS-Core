@@ -1,6 +1,10 @@
 //! The memory this process may use. Budgets for what clients can make the process hold are shares
 //! of it, so they follow the machine instead of a fixed figure.
 
+use std::borrow::Borrow;
+use std::collections::hash_map::{self, HashMap};
+use std::hash::Hash;
+use std::ops::Deref;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
@@ -89,9 +93,94 @@ impl Holder {
 /// The most a std `HashMap` or `HashSet` keeps per entry of type `T`, a key and value pair for a
 /// map: each of its slots holds a `T` and a control byte. Removed entries leave tombstones, and a
 /// table over 7/16 full of entries doubles rather than clear them, so it can reach nearly 32/7
-/// slots per entry.
+/// slots per entry, as long as [`crate::shrink_if_sparse`] gives back what removals leave.
 pub const fn map_entry_bytes<T>() -> usize {
     (32 * (size_of::<T>() + 1)).div_ceil(7)
+}
+
+/// A std `HashMap` that knows what it holds. A removed entry can leave a tombstone, whose slot
+/// stays taken but which `HashMap::capacity` no longer counts. Only removals lower that capacity
+/// and growth sets it to the table's, so the map notes it before anything that may remove.
+pub struct CountedMap<K, V> {
+    map: HashMap<K, V>,
+    /// The table's capacity as of the last removal.
+    capacity: usize,
+}
+
+impl<K, V> CountedMap<K, V> {
+    /// The least each entry adds to [`Self::held`]: a table has at least 8/7 slots for each entry
+    /// it has room for.
+    pub const LEAST_ENTRY_BYTES: usize = 8 * (size_of::<(K, V)>() + 1) / 7;
+
+    /// What the table holds: a power of two slots, 7/8 of them usable (all but one below eight),
+    /// each a key and value pair and a control byte, then a group of at most 16 more control
+    /// bytes, aligned to the group.
+    pub fn held(&self) -> usize {
+        let capacity = self.capacity.max(self.map.capacity());
+        if capacity == 0 {
+            return 0;
+        }
+        let slots = (capacity * 8).div_ceil(7).next_power_of_two();
+        let group = align_of::<(K, V)>().max(16);
+        (slots * size_of::<(K, V)>()).next_multiple_of(group) + slots + 16
+    }
+}
+
+impl<K: Eq + Hash, V> CountedMap<K, V> {
+    pub fn insert(&mut self, key: K, value: V) -> Option<V> {
+        self.map.insert(key, value)
+    }
+
+    pub fn get_mut<Q: Eq + Hash + ?Sized>(&mut self, key: &Q) -> Option<&mut V>
+    where
+        K: Borrow<Q>,
+    {
+        self.map.get_mut(key)
+    }
+
+    pub fn iter_mut(&mut self) -> hash_map::IterMut<'_, K, V> {
+        self.map.iter_mut()
+    }
+
+    pub fn remove<Q: Eq + Hash + ?Sized>(&mut self, key: &Q) -> Option<V>
+    where
+        K: Borrow<Q>,
+    {
+        self.note();
+        self.map.remove(key)
+    }
+
+    /// An occupied entry may be removed.
+    pub fn entry(&mut self, key: K) -> hash_map::Entry<'_, K, V> {
+        self.note();
+        self.map.entry(key)
+    }
+
+    /// Leaves no tombstones, so the capacity is the table's again.
+    pub fn clear(&mut self) {
+        self.map.clear();
+    }
+
+    fn note(&mut self) {
+        self.capacity = self.capacity.max(self.map.capacity());
+    }
+}
+
+impl<K, V> Default for CountedMap<K, V> {
+    fn default() -> Self {
+        Self {
+            map: HashMap::new(),
+            capacity: 0,
+        }
+    }
+}
+
+impl<K, V> Deref for CountedMap<K, V> {
+    type Target = HashMap<K, V>;
+
+    fn deref(&self) -> &HashMap<K, V> {
+        &self.map
+    }
 }
 
 /// What a std `BTreeMap` from `K` to `V`, or a `BTreeSet` of `K` with `V` as `()`, holds: n
@@ -131,6 +220,18 @@ pub fn queue_room(len: usize, capacity: usize) -> Option<usize> {
     (capacity > room.saturating_mul(2)).then_some(room)
 }
 
+/// Appends `data` to `buf`, growing it by doubling as a `Vec` does but not past `end`, the most it
+/// is meant to hold. Data that overruns `end` grows it by doubling again, so data cut into single
+/// bytes still moves each byte only a few times.
+pub fn extend_within(buf: &mut Vec<u8>, data: &[u8], end: usize) {
+    let needed = buf.len() + data.len();
+    if needed > buf.capacity() && needed <= end {
+        let room = buf.capacity().saturating_mul(2).clamp(needed, end);
+        buf.reserve_exact(room - buf.len());
+    }
+    buf.extend_from_slice(data);
+}
+
 /// Bytes that many shares draw on, such as the connections of every listener. A share may keep the
 /// limit divided by the number of shares even when the budget is spent; past that it grows only
 /// into room left, so a few large shares cannot get the others refused.
@@ -158,8 +259,13 @@ impl Budget {
         self.limit
     }
 
-    /// What each share may keep however full the budget is.
-    fn part(&self) -> usize {
+    /// What a share holding `held` may keep however full the budget is, with `used` spent. A share
+    /// holding nothing has none while the budget is overspent, or each share that joins then would
+    /// add its part to what the others still hold above theirs.
+    fn part(&self, held: usize, used: usize) -> usize {
+        if held == 0 && used > self.limit {
+            return 0;
+        }
         self.limit / self.shares.load(Ordering::Relaxed).max(1)
     }
 }
@@ -194,10 +300,10 @@ impl Share {
                 .used
                 .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
                     used.checked_add(more).filter(|next| *next <= budget.limit)
-                })
-                .is_ok();
-            if !room {
-                if self.held().saturating_add(more) > budget.part() {
+                });
+            if let Err(used) = room {
+                let held = self.held();
+                if held.saturating_add(more) > budget.part(held, used) {
                     return false;
                 }
                 budget.used.fetch_add(more, Ordering::Relaxed);
@@ -223,14 +329,16 @@ impl Share {
     pub fn room_with(&self, current: usize, target: usize) -> usize {
         let budget = &self.budget;
         let changed = |bytes: usize| bytes.saturating_sub(current).saturating_add(target);
-        let left = budget.limit.saturating_sub(changed(budget.used()));
-        left.max(budget.part().saturating_sub(changed(self.held())))
+        let (used, held) = (changed(budget.used()), changed(self.held()));
+        let left = budget.limit.saturating_sub(used);
+        left.max(budget.part(held, used).saturating_sub(held))
     }
 
     /// False while the budget is overspent and this share keeps more than its part; its owner then
     /// lets it go. Shares within their part fit the limit together, so they never have to.
     pub fn fits(&self) -> bool {
-        self.budget.used() <= self.budget.limit || self.held() <= self.budget.part()
+        let (used, held) = (self.budget.used(), self.held());
+        used <= self.budget.limit || held <= self.budget.part(held, used)
     }
 }
 
@@ -483,7 +591,34 @@ mod tests {
     use std::collections::VecDeque;
     use std::sync::Arc;
 
-    use super::{queue_room, Budget, Buffer, Replay, Share};
+    use super::{extend_within, queue_room, Budget, Buffer, Replay, Share};
+
+    #[test]
+    /// Bytes appended one at a time grow a buffer by doubling, never past the end it is meant for
+    /// while they fit there, and by doubling again past it.
+    fn appended_buffers_stop_at_their_end() {
+        for end in [1, 100, 65_537] {
+            let mut buf = Vec::new();
+            let mut grown = 0;
+            for _ in 0..end + 1_000 {
+                let room = buf.capacity();
+                extend_within(&mut buf, &[0x5a], end);
+                grown += usize::from(buf.capacity() != room);
+                if buf.len() <= end {
+                    assert!(
+                        buf.capacity() <= end,
+                        "끝 {end}을 넘어 {}칸을 잡았습니다",
+                        buf.capacity()
+                    );
+                }
+            }
+            let bound = 2 * (end + 1_000).ilog2() as usize + 2;
+            assert!(grown <= bound, "끝 {end}까지 {grown}번 늘었습니다");
+        }
+        let mut whole_but_one = vec![0; 65_536];
+        extend_within(&mut whole_but_one, &[0], 65_537);
+        assert_eq!(whole_but_one.capacity(), 65_537);
+    }
 
     #[test]
     /// However high the peak a queue drains from, it keeps four slots per entry, or eight with
@@ -682,7 +817,8 @@ mod tests {
                 _ if !shares.is_empty() => {
                     let i = pick % shares.len();
                     let target = (state >> 16) as usize % (LIMIT / 2);
-                    let within = target <= LIMIT / shares.len();
+                    let within = target <= LIMIT / shares.len()
+                        && (shares[i].1 > 0 || budget.used() <= LIMIT);
                     let (share, held) = &mut shares[i];
                     let kept = share.resize(*held, target) && share.fits();
                     if kept {
@@ -696,11 +832,46 @@ mod tests {
             }
             let held: usize = shares.iter().map(|(_, held)| held).sum();
             assert_eq!(budget.used(), held);
+            assert!(budget.used() <= 2 * LIMIT, "넘친 양이 한도를 넘었다");
             if round % 64 == 0 {
                 shares.retain(|(share, _)| share.fits());
                 assert!(budget.used() <= LIMIT, "한 번 훑었는데도 예산이 넘쳤다");
             }
         }
+    }
+
+    #[test]
+    /// Shares joining one after another while the budget is overspent would each add their part to
+    /// what the others still hold above theirs, by the harmonic series.
+    fn a_share_holding_nothing_waits_out_an_overspend() {
+        const LIMIT: usize = 1000;
+        let budget = Arc::new(Budget::new(LIMIT));
+        let large = Share::new(budget.clone());
+        assert!(large.resize(0, 990));
+        let small = Share::new(budget.clone());
+        assert!(small.resize(0, 10));
+        let first = Share::new(budget.clone());
+        assert!(
+            first.resize(0, LIMIT / 3),
+            "찬 예산에서 새 몫이 제 몫을 받지 못했다"
+        );
+        assert!(budget.used() > LIMIT);
+        let late = Share::new(budget.clone());
+        assert_eq!(late.room(), 0, "넘친 예산에서 빈 몫의 자리를 셌다");
+        assert!(!late.resize(0, 1), "넘친 예산에서 빈 몫이 자랐다");
+        drop(late);
+        assert!(
+            small.resize(10, LIMIT / 3),
+            "넘치기 전부터 쥐던 몫이 제 몫까지 자라지 못했다"
+        );
+        assert!(!large.fits());
+        drop(large);
+        let after = Share::new(budget.clone());
+        assert!(
+            after.resize(0, LIMIT / 4),
+            "넘친 상태가 끝났는데 새 몫이 자라지 못했다"
+        );
+        drop(first);
     }
 
     #[test]

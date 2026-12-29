@@ -19,11 +19,11 @@ pub(crate) mod testing;
 pub use close::{ClosePeriod, PeerClose};
 pub use error::{QuicDiagnostic, QuicError};
 pub use limits::{MAX_RECV_UDP_PAYLOAD, MIN_INITIAL_DATAGRAM};
-pub(crate) use memory::{hash_map_entry_bytes, hash_map_retained_bytes};
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::sync::Arc;
 
+use onetdns_core::memory::CountedMap;
 use onetdns_tls::engine::{ClientHandshake, ServerHandshake};
 use onetdns_tls::{ClientConfig, ServerConfig};
 
@@ -167,7 +167,7 @@ pub struct Connection {
     /// Frames a newer value replaces: MAX_DATA, MAX_STREAMS, MAX_STREAM_DATA and PATH_RESPONSE.
     /// Kept apart from out_frames_app so replacing one does not walk the data waiting to go out.
     out_limits: FrameQueue,
-    streams: HashMap<u64, StreamRecv>,
+    streams: CountedMap<u64, StreamRecv>,
     /// Finished streams, so an ID cannot be reopened.
     closed_recv_ranges: StreamRanges,
     reset_streams: Vec<(u64, u64)>,
@@ -178,7 +178,7 @@ pub struct Connection {
     /// Held and not yet taken by the caller.
     recv_buffered: u64,
     local_max_data: u64,
-    local_stream_max: HashMap<u64, u64>,
+    local_stream_max: CountedMap<u64, u64>,
     local_max_streams_bidi: u64,
     local_max_streams_uni: u64,
     /// The peer's bidirectional streams: those opened, one past the highest number seen, and
@@ -196,7 +196,7 @@ pub struct Connection {
     recv_payload: usize,
     /// Stream data waits for its stream to end and is taken whole.
     whole_streams: bool,
-    send_offsets: HashMap<u64, u64>,
+    send_offsets: CountedMap<u64, u64>,
     pending_stream_sends: PendingSends,
     sealed_send_ranges: StreamRanges,
     opened_send_ranges: StreamRanges,
@@ -206,7 +206,7 @@ pub struct Connection {
     stopped_send_ranges: StreamRanges,
     send_total: u64,
     peer_max_data: u64,
-    peer_stream_max: HashMap<u64, u64>,
+    peer_stream_max: CountedMap<u64, u64>,
     peer_max_streams_bidi: u64,
     peer_max_streams_uni: u64,
 
@@ -338,14 +338,14 @@ impl Connection {
             out_datagrams: VecDeque::new(),
             out_frames_app: FrameQueue::default(),
             out_limits: FrameQueue::default(),
-            streams: HashMap::new(),
+            streams: CountedMap::default(),
             closed_recv_ranges: Default::default(),
             reset_streams: Vec::new(),
             completed_streams: Vec::new(),
             recv_total_highest: 0,
             recv_buffered: 0,
             local_max_data,
-            local_stream_max: HashMap::new(),
+            local_stream_max: CountedMap::default(),
             local_max_streams_bidi,
             local_max_streams_uni,
             peer_opened_bidi: 0,
@@ -355,7 +355,7 @@ impl Connection {
             readable: Vec::new(),
             recv_payload: 0,
             whole_streams: true,
-            send_offsets: HashMap::new(),
+            send_offsets: CountedMap::default(),
             pending_stream_sends: PendingSends::default(),
             sealed_send_ranges: Default::default(),
             opened_send_ranges: Default::default(),
@@ -363,7 +363,7 @@ impl Connection {
             stopped_send_ranges: Default::default(),
             send_total: 0,
             peer_max_data: 0,
-            peer_stream_max: HashMap::new(),
+            peer_stream_max: CountedMap::default(),
             peer_max_streams_bidi: 0,
             peer_max_streams_uni: 0,
             early_peer_tp: None,
@@ -456,14 +456,14 @@ impl Connection {
             out_datagrams: VecDeque::new(),
             out_frames_app: FrameQueue::default(),
             out_limits: FrameQueue::default(),
-            streams: HashMap::new(),
+            streams: CountedMap::default(),
             closed_recv_ranges: Default::default(),
             reset_streams: Vec::new(),
             completed_streams: Vec::new(),
             recv_total_highest: 0,
             recv_buffered: 0,
             local_max_data,
-            local_stream_max: HashMap::new(),
+            local_stream_max: CountedMap::default(),
             local_max_streams_bidi,
             local_max_streams_uni,
             peer_opened_bidi: 0,
@@ -473,7 +473,7 @@ impl Connection {
             readable: Vec::new(),
             recv_payload: 0,
             whole_streams: true,
-            send_offsets: HashMap::new(),
+            send_offsets: CountedMap::default(),
             pending_stream_sends: PendingSends::default(),
             sealed_send_ranges: Default::default(),
             opened_send_ranges: Default::default(),
@@ -481,7 +481,7 @@ impl Connection {
             stopped_send_ranges: Default::default(),
             send_total: 0,
             peer_max_data: remembered_tp.as_ref().map_or(0, |tp| tp.initial_max_data),
-            peer_stream_max: HashMap::new(),
+            peer_stream_max: CountedMap::default(),
             peer_max_streams_bidi: remembered_tp
                 .as_ref()
                 .map_or(0, |tp| tp.initial_max_streams_bidi),

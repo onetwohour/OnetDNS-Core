@@ -1,5 +1,7 @@
 use std::collections::HashMap;
 
+use onetdns_core::test_alloc;
+
 use super::*;
 
 fn bytes(offset: u64, len: usize) -> Vec<u8> {
@@ -26,7 +28,7 @@ fn check(pending: &PendingSends) {
     for &id in &pending.turns {
         *places.entry(id).or_default() += 1;
     }
-    for (&id, entry) in &pending.streams {
+    for (&id, entry) in pending.streams.iter() {
         let in_turn = matches!(entry.turn, Turn::Queued | Turn::Gone);
         assert_eq!(
             places.remove(&id).unwrap_or(0),
@@ -162,6 +164,34 @@ fn a_stopped_stream_frees_its_data_at_once() {
     assert!(pending.is_empty());
     pending.limits_changed(u64::MAX, u64::MAX);
     assert_eq!(pending.first_turn(), None);
+}
+
+#[test]
+/// What the pending data holds is no more than it counts, also once streams that waited over the
+/// limit or were given up there have left.
+fn pending_sends_hold_no_more_than_they_count() {
+    let mut counted = 0;
+    let kept = test_alloc::kept(|| {
+        let mut pending = PendingSends::default();
+        for id in [1, 5, 9, 13, 3] {
+            pending.add(id, 0, bytes(0, 100), true);
+        }
+        while let Some(id) = pending.first_turn() {
+            pending.wait_for_streams(id);
+        }
+        pending.abandon(13, 7);
+        pending.abandon(3, 8);
+        pending.streams_raised(false, 4);
+        assert_eq!(pending.take_abandoned(false, 4), Some((13, 7)));
+        assert_eq!(pending.take_abandoned(true, 1), Some((3, 8)));
+        assert_eq!(drain(&mut pending), [1, 5, 9]);
+        counted = pending.retained_bytes();
+        pending
+    });
+    assert!(
+        kept <= counted,
+        "보낼 데이터가 {kept}바이트를 쥐었는데 {counted}바이트로 셌습니다"
+    );
 }
 
 #[test]

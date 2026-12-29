@@ -136,10 +136,16 @@ impl QuicConn {
         trust: &TrustStore,
         now: Instant,
     ) -> Result<Self, ForwardError> {
+        let doh3 = server.protocol == Protocol::Doh3;
+        let uni = if doh3 {
+            onetdns_quic::h3::PEER_UNI_STREAMS
+        } else {
+            doq::PEER_UNI_STREAMS
+        };
         let alpn = server.protocol.alpn();
         let (sock, conn) =
-            new_client_connection(server.addr, server.name, alpn, None, trust, scope)?;
-        let client = if server.protocol == Protocol::Doh3 {
+            new_client_connection(server.addr, server.name, alpn, uni, None, trust, scope)?;
+        let client = if doh3 {
             Client::Doh3(Box::new(H3Client::new(conn)))
         } else {
             Client::Doq(Box::new(DoqClient::new(conn)))

@@ -17,6 +17,10 @@ pub mod varint;
 #[cfg(test)]
 mod testing;
 
+#[cfg(test)]
+#[global_allocator]
+static ALLOCATOR: onetdns_core::test_alloc::Counting = onetdns_core::test_alloc::Counting;
+
 pub use conn::{
     ClosePeriod, Connection, PeerClose, QuicDiagnostic, QuicError, Role, MAX_RECV_UDP_PAYLOAD,
     MIN_INITIAL_DATAGRAM,

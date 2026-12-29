@@ -2,28 +2,26 @@
 
 use std::collections::{HashMap, HashSet};
 
+use onetdns_core::memory::extend_within;
+
 use super::control::Control;
 use super::message::{
     encode_message, extract_dns_response, oversized_response_status, Extracted, H3Response,
 };
 use super::{
-    close_on_stream_error, fits_connection_buffer, H3Error, H3_REQUEST_CANCELLED,
-    H3_REQUEST_REJECTED, MAX_H3_STREAM_BUFFER,
+    close_on_stream_error, H3Error, H3_REQUEST_CANCELLED, H3_REQUEST_REJECTED, MAX_H3_STREAM_BUFFER,
 };
 use crate::conn::{Connection, QuicError, Role};
 use crate::qpack;
 
-#[derive(Default)]
-struct RespBuf {
-    buf: Vec<u8>,
-    done: bool,
-}
-
+/// What it holds grows with the requests in flight: a response each, up to the stream buffer limit,
+/// until the caller takes the result.
 pub struct H3Client {
     conn: Connection,
 
     next_bidi: u64,
-    resp: HashMap<u64, RespBuf>,
+    /// Responses that have not ended yet.
+    resp: HashMap<u64, Vec<u8>>,
 
     ready: Vec<(u64, H3Response)>,
     control: Control,
@@ -100,7 +98,15 @@ impl H3Client {
         self.conn.send_stream_owned(id, message, true)?;
         self.next_bidi += 1;
         self.in_flight.insert(id);
+        self.keep_room_for_responses();
         Ok(id)
+    }
+
+    /// Room in the flow control window for a whole response to each request in flight, beyond what
+    /// was taken, so the server need not wait on the window to answer them all.
+    fn keep_room_for_responses(&mut self) {
+        let responses = self.in_flight.len() as u64 * MAX_H3_STREAM_BUFFER as u64;
+        self.conn.allow_peer_data(responses);
     }
 
     /// Sends `message` as it is as a request on a new stream, for tests of the requests a server
@@ -114,22 +120,11 @@ impl H3Client {
         Ok(id)
     }
 
-    fn buffered_bytes(&self) -> usize {
-        self.resp
-            .values()
-            .map(|response| response.buf.len())
-            .chain(self.ready.iter().map(|(_, response)| response.held_bytes()))
-            .fold(0usize, usize::saturating_add)
-    }
-
     /// One malformed response closes the connection: the next response from that upstream on it
     /// cannot be trusted either.
     fn try_extract(&mut self, id: u64, buf: &[u8]) -> Result<(), QuicError> {
         match extract_dns_response(&mut self.decoder, buf) {
             Extracted::Done(response) => {
-                if !fits_connection_buffer(self.buffered_bytes(), response.held_bytes()) {
-                    return Err(H3Error::ExcessiveLoad.into());
-                }
                 self.in_flight.remove(&id);
                 self.ready.push((id, response));
                 Ok(())
@@ -172,47 +167,12 @@ impl H3Client {
         self.maybe_send_setup()?;
         let resets = self.conn.take_resets();
         let events = self.conn.take_readable();
-        let mut completed: Vec<(u64, Vec<u8>)> = Vec::new();
-        let mut buffered = self.buffered_bytes();
         for (id, data, fin) in events {
-            if id & 0x03 == 0x03 {
-                self.control.on_uni(id, &data, fin)?;
-                continue;
+            match id & 0x03 {
+                0x00 => self.on_response(id, data, fin)?,
+                0x03 => self.control.on_uni(id, &data, fin)?,
+                _ => {}
             }
-            if id & 0x03 != 0x00 {
-                continue;
-            }
-            // A request excluded by GOAWAY ends unanswered, so data on its stream is dropped.
-            if self.left_out(id) {
-                continue;
-            }
-            // Its result is out, or it was cancelled: what the server sent before seeing
-            // STOP_SENDING still arrives, and no state is kept for it.
-            if !self.in_flight.contains(&id) {
-                continue;
-            }
-            let rb = self.resp.entry(id).or_default();
-            if rb.buf.len().saturating_add(data.len()) > MAX_H3_STREAM_BUFFER {
-                let mut received = std::mem::take(&mut rb.buf);
-                buffered = buffered.saturating_sub(received.len());
-                received.extend_from_slice(&data);
-                rb.done = true;
-                self.stop_oversized_response(id, &received)?;
-                continue;
-            }
-            if !fits_connection_buffer(buffered, data.len()) {
-                return Err(H3Error::ExcessiveLoad.into());
-            }
-            rb.buf.extend_from_slice(&data);
-            buffered += data.len();
-            if fin && !rb.done {
-                rb.done = true;
-                completed.push((id, std::mem::take(&mut rb.buf)));
-            }
-        }
-        self.resp.retain(|_, response| !response.done);
-        for (id, buf) in completed {
-            self.try_extract(id, &buf)?;
         }
         // After the control stream, so a GOAWAY that came with a reset counts for it.
         for (id, error_code) in resets {
@@ -228,7 +188,34 @@ impl H3Client {
         for id in left_out {
             self.end_unanswered(id, true);
         }
+        self.keep_room_for_responses();
         Ok(())
+    }
+
+    /// Response data on request stream `id` as it arrives. The connection reports a stream's end
+    /// once, with its last data.
+    fn on_response(&mut self, id: u64, data: Vec<u8>, fin: bool) -> Result<(), QuicError> {
+        // A request left out by GOAWAY ends unanswered, and one whose result is out or that was
+        // cancelled keeps no state: what the server sent before seeing STOP_SENDING still arrives.
+        if self.left_out(id) || !self.in_flight.contains(&id) {
+            return Ok(());
+        }
+        let mut response = self.resp.remove(&id).unwrap_or_default();
+        if response.len() + data.len() > MAX_H3_STREAM_BUFFER {
+            response.extend_from_slice(&data);
+            return self.stop_oversized_response(id, &response);
+        }
+        if response.is_empty() {
+            response = data;
+        } else {
+            extend_within(&mut response, &data, MAX_H3_STREAM_BUFFER);
+        }
+        if fin {
+            self.try_extract(id, &response)
+        } else {
+            self.resp.insert(id, response);
+            Ok(())
+        }
     }
 
     /// Whether the server's GOAWAY leaves request `id` out.

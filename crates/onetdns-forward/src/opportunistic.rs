@@ -506,7 +506,13 @@ fn connect_doq(
     let cfg = unauthenticated_config(endpoint, Encryption::Doq);
     let created = Instant::now();
     let server_name = cfg.server_name.clone();
-    let (sock, conn) = crate::quicdrive::open_client_connection(endpoint, bind, cfg, None)?;
+    let (sock, conn) = crate::quicdrive::open_client_connection(
+        endpoint,
+        bind,
+        cfg,
+        onetdns_quic::doq::PEER_UNI_STREAMS,
+        None,
+    )?;
     // No certificate is verified, so there is none to check for revocation.
     Ok(Box::new(DoqConn::new(
         sock,

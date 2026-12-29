@@ -245,19 +245,28 @@ pub(crate) fn new_client_connection(
     addr: SocketAddr,
     server_name: &str,
     alpn: &[u8],
+    peer_uni_streams: u64,
     read_timeout: Option<Duration>,
     trust: &TrustStore,
     scope: TlsCacheScope,
 ) -> Result<(QuicSocket, Connection), ForwardError> {
     let cfg = client_tls_config(addr, server_name, alpn, trust, scope);
-    open_client_connection(addr, outgoing_bind(addr), cfg, read_timeout)
+    open_client_connection(
+        addr,
+        outgoing_bind(addr),
+        cfg,
+        peer_uni_streams,
+        read_timeout,
+    )
 }
 
-/// `read_timeout` None leaves the socket non-blocking.
+/// `peer_uni_streams` is what the protocol lets the server open. `read_timeout` None leaves the
+/// socket non-blocking.
 pub(crate) fn open_client_connection(
     addr: SocketAddr,
     bind: SocketAddr,
     cfg: ClientConfig,
+    peer_uni_streams: u64,
     read_timeout: Option<Duration>,
 ) -> Result<(QuicSocket, Connection), ForwardError> {
     let sock = onetdns_core::upstream::udp(bind).map_err(io_err)?;
@@ -274,13 +283,12 @@ pub(crate) fn open_client_connection(
         }
     };
 
-    let conn = Connection::new_client(
-        cfg,
-        random_cid(),
-        random_cid(),
-        TransportParams::client_defaults(),
-    )
-    .map_err(|_| ForwardError::Io("Could not create QUIC client".into()))?;
+    let transport = TransportParams {
+        initial_max_streams_uni: peer_uni_streams,
+        ..TransportParams::client_defaults()
+    };
+    let conn = Connection::new_client(cfg, random_cid(), random_cid(), transport)
+        .map_err(|_| ForwardError::Io("Could not create QUIC client".into()))?;
     Ok((QuicSocket { sock, wait }, conn))
 }
 

@@ -1,10 +1,14 @@
+use onetdns_core::test_alloc;
+
 use super::*;
 use crate::conn::recovery::is_retransmittable;
 use crate::conn::testing::{
     client_cfg, established_doq_pair, forge_packet, install_application_keys, pump, server_cfg,
 };
 use crate::conn::APP;
+use crate::doq::{DoqClient, DoqResponse, MAX_STREAM_BYTES};
 use crate::frame;
+use crate::h3::{H3Client, MAX_H3_STREAM_BUFFER};
 use crate::params::TransportParams;
 
 /// A server that builds 1-RTT packets without a handshake.
@@ -63,6 +67,152 @@ fn a_peer_stream_keeps_at_least_its_stream_bytes() {
         kept >= streams as usize * Connection::PEER_STREAM_BYTES,
         "스트림 하나가 쥐는 양을 실제보다 많게 셌습니다: 스트림 {streams}개가 {kept} 바이트"
     );
+}
+
+/// The largest DNS message as a DoQ stream carries it.
+fn largest_doq_message() -> Vec<u8> {
+    let mut message = vec![0x5a; MAX_STREAM_BYTES];
+    message[..2].copy_from_slice(&u16::MAX.to_be_bytes());
+    message
+}
+
+#[test]
+/// A DoQ message keeps no more room than its length gives, however the peer cuts it: whole but
+/// for its last byte, or its end before its start.
+fn doq_messages_keep_no_more_than_their_length() {
+    let message = largest_doq_message();
+    let (whole, last) = (message.len(), message.len() - 1);
+    for pieces in [[(0, last), (last, whole)], [(1000, whole), (0, 1000)]] {
+        let mut conn = Connection::new_server(
+            server_cfg(vec![b"doq".to_vec()]),
+            b"SERVERID".to_vec(),
+            TransportParams::server_defaults(),
+        );
+        for (start, end) in pieces {
+            let piece = message[start..end].to_vec();
+            conn.on_stream(0, start as u64, end == whole, piece)
+                .unwrap();
+        }
+        let taken = conn.take_stream_requests();
+        assert_eq!(
+            taken.len(),
+            1,
+            "{pieces:?}로 자른 메시지가 끝나지 않았습니다"
+        );
+        let query = &taken[0].1;
+        assert_eq!(query[..], message[2..]);
+        assert!(
+            query.capacity() <= MAX_STREAM_BYTES,
+            "{pieces:?}로 자른 메시지가 {} 바이트를 쥡니다",
+            query.capacity()
+        );
+    }
+}
+
+/// A client with the client defaults and its server, past the handshake.
+fn established_with_client_defaults() -> (Connection, Connection) {
+    let mut server = Connection::new_server(
+        server_cfg(vec![b"doq".to_vec()]),
+        b"SERVERID".to_vec(),
+        TransportParams::server_defaults(),
+    );
+    let mut client = Connection::new_client(
+        client_cfg(vec![b"doq".to_vec()]),
+        b"INITDCID".to_vec(),
+        b"CLIENTID".to_vec(),
+        TransportParams::client_defaults(),
+    )
+    .unwrap();
+    pump(&mut client, &mut server);
+    (client, server)
+}
+
+#[test]
+/// A DoQ client takes answers whole, so it keeps room for a whole answer to each query it waits
+/// on, also after answers that each sent part of themselves filled the window it had.
+fn a_doq_client_keeps_room_for_every_answer() {
+    let mut client = DoqClient::new(established_with_client_defaults().0);
+    let asked: Vec<u64> = (0..3)
+        .map(|_| client.send_query(b"\x00\x00 query").unwrap())
+        .collect();
+
+    let answer = largest_doq_message();
+    let cut = 43_000;
+    for &id in &asked {
+        let part = answer[..cut].to_vec();
+        client.conn_mut().on_stream(id, 0, false, part).unwrap();
+    }
+    assert!(client.take_responses().is_empty());
+    for &id in &asked {
+        let rest = answer[cut..].to_vec();
+        client
+            .conn_mut()
+            .on_stream(id, cut as u64, true, rest)
+            .expect("창이 기다리는 답을 모두 담지 못합니다");
+    }
+    let answers = client.take_responses();
+    assert_eq!(answers.len(), asked.len());
+    for (_, response) in answers {
+        assert_eq!(response, DoqResponse::Dns(answer[2..].to_vec()));
+    }
+}
+
+#[test]
+/// What an upstream may send a DoQ client that it has not taken is a whole answer for each query in
+/// flight and no more, from the first query on.
+fn a_doq_client_lets_in_no_more_than_an_answer_per_query() {
+    let mut client = DoqClient::new(established_with_client_defaults().0);
+    let id = client.send_query(b"\x00\x00 query").unwrap();
+    // Without its first byte, so none of it can be taken.
+    let answer = largest_doq_message();
+    let rest = answer[1..].to_vec();
+    client.conn_mut().on_stream(id, 1, false, rest).unwrap();
+    assert_eq!(
+        client
+            .conn_mut()
+            .on_stream(id, MAX_STREAM_BYTES as u64, false, vec![0]),
+        Err(QuicError::FlowControl)
+    );
+}
+
+#[test]
+/// An HTTP/3 client takes responses as they arrive, yet keeps room for a whole response to each
+/// request in flight, both as it sends requests and as it takes data. As with the room for
+/// streams, the limit rises once the peer has used half of it, so the peer always has half.
+fn an_h3_client_keeps_room_for_every_response() {
+    fn assert_room(client: &H3Client, requests: u64) {
+        let conn = client.conn();
+        let room = conn.local_max_data - conn.recv_total_highest;
+        assert!(
+            room >= requests * MAX_H3_STREAM_BUFFER as u64 / 2,
+            "요청 {requests}개를 기다리는데 창이 {room} 바이트입니다"
+        );
+    }
+    let (conn, mut server) = established_with_client_defaults();
+    let mut client = H3Client::new(conn);
+    let asked: Vec<u64> = (1..=3)
+        .map(|requests| {
+            let id = client
+                .send_request("dns.example", "/dns-query", b"\x00\x00 query")
+                .unwrap();
+            assert_room(&client, requests);
+            id
+        })
+        .collect();
+    while let Some(dg) = client.next_datagram() {
+        server.recv_datagram(&dg).unwrap();
+    }
+    for &id in &asked {
+        client
+            .conn_mut()
+            .on_stream(id, 0, false, vec![0; 80_000])
+            .unwrap();
+    }
+    // The server's acknowledgment of the requests makes the client take the data.
+    while let Some(dg) = server.next_datagram() {
+        client.recv_datagram(&dg).unwrap();
+    }
+    assert_room(&client, 3);
 }
 
 #[test]
@@ -287,8 +437,8 @@ fn stop_sending_resets_at_the_framed_size_and_drops_the_rest() {
 }
 
 #[test]
-/// A send of nothing but a FIN holds entries without data, and they count in what the connection
-/// holds too.
+/// A send of nothing but a FIN holds entries without data, and so does a limit the peer raised;
+/// what they hold counts in what the connection holds too.
 fn empty_sends_are_counted() {
     let mut conn = Connection::new_server(
         server_cfg(vec![b"h3".to_vec()]),
@@ -297,17 +447,23 @@ fn empty_sends_are_counted() {
     );
     let before = conn.retained_payload_bytes();
     let sends = 4096u64;
-    for id in (0..sends).map(|n| (n << 2) | 1) {
-        conn.send_stream(id, &[], true).unwrap();
-    }
+    let kept = test_alloc::kept(|| {
+        for id in (0..sends).map(|n| (n << 2) | 1) {
+            conn.send_stream(id, &[], true).unwrap();
+            conn.on_max_stream_data(id, 1 << 20).unwrap();
+        }
+    });
 
     assert_eq!(conn.pending_stream_sends.len(), sends as usize);
+    assert_eq!(
+        conn.peer_stream_max.len(),
+        sends as usize,
+        "대조군이 무효입니다. 올린 한도가 남지 않았습니다"
+    );
     let grown = conn.retained_payload_bytes() - before;
-    let entries = sends as usize
-        * (size_of::<(u64, PendingStreamSend)>() + size_of::<u64>() + size_of::<(u64, u64)>());
     assert!(
-        grown >= entries,
-        "빈 송신 {sends}개 가운데 {grown} 바이트만 셌다"
+        kept <= grown,
+        "빈 송신 {sends}개가 {kept} 바이트를 쥐었는데 {grown} 바이트만 셌다"
     );
 }
 

@@ -121,8 +121,15 @@ fn connect(
         .filter(|d| !d.is_zero())
         .ok_or(ForwardError::Timeout)?;
     let created = Instant::now();
-    let (sock, conn) =
-        new_client_connection(addr, server_name, b"h3", Some(timeout), trust, scope)?;
+    let (sock, conn) = new_client_connection(
+        addr,
+        server_name,
+        b"h3",
+        onetdns_quic::h3::PEER_UNI_STREAMS,
+        Some(timeout),
+        trust,
+        scope,
+    )?;
     let mut c = Doh3Conn {
         sock,
         h3: H3Client::new(conn),
@@ -353,7 +360,10 @@ mod tests {
                     H3Connection::new(Connection::new_server(
                         scfg.clone(),
                         random_cid(),
-                        TransportParams::server_defaults(),
+                        TransportParams {
+                            initial_max_streams_uni: onetdns_quic::h3::PEER_UNI_STREAMS,
+                            ..TransportParams::server_defaults()
+                        },
                     ))
                 });
                 let received = h3c.recv_datagram(&buf[..n]);
@@ -424,7 +434,10 @@ mod tests {
                     H3Connection::new(Connection::new_server(
                         scfg.clone(),
                         random_cid(),
-                        TransportParams::server_defaults(),
+                        TransportParams {
+                            initial_max_streams_uni: onetdns_quic::h3::PEER_UNI_STREAMS,
+                            ..TransportParams::server_defaults()
+                        },
                     ))
                 });
                 let received = h3c.recv_datagram(&buf[..n]);

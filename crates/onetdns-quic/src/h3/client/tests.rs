@@ -4,7 +4,7 @@ use crate::h3::testing::{
     encoded_headers, fresh, h3_pair, h3_pair_with, h3_pair_with_server_tp, pump_h3,
     send_second_control_stream,
 };
-use crate::h3::{H3Connection, MAX_H3_CONNECTION_BUFFER};
+use crate::h3::H3Connection;
 use crate::params::TransportParams;
 use crate::varint;
 
@@ -218,37 +218,6 @@ fn many_answers_arriving_at_once_keep_the_connection() {
     pump_h3(&mut client, &mut server);
     assert!(!client.is_closed(), "쌓인 답의 수 때문에 연결이 닫혔습니다");
     assert_eq!(client.take_responses().len() as u64, requests);
-}
-
-#[test]
-fn queued_responses_count_toward_in_progress_client_buffer_limit() {
-    let (mut client, mut server) = h3_pair();
-    pump_h3(&mut client, &mut server);
-    let stream_id = client
-        .send_request("dns.example", "/dns-query", b"\x00\x00 query")
-        .unwrap();
-    pump_h3(&mut client, &mut server);
-    assert_eq!(
-        server.take_requests(),
-        vec![(stream_id, b"\x00\x00 query".to_vec())]
-    );
-    client
-        .ready
-        .push((100, fresh(&vec![0; MAX_H3_CONNECTION_BUFFER - 512])));
-
-    server.send_response(stream_id, &[0x5a; 1024], 0).unwrap();
-    let mut rejected = false;
-    while let Some(datagram) = server.next_datagram() {
-        match client.recv_datagram(&datagram) {
-            Ok(()) => {}
-            Err(error) if error == H3Error::ExcessiveLoad.into() => {
-                rejected = true;
-                break;
-            }
-            Err(error) => panic!("unexpected QUIC error: {error:?}"),
-        }
-    }
-    assert!(rejected);
 }
 
 #[test]
@@ -494,6 +463,24 @@ fn each_side_opens_only_its_control_stream() {
     assert_eq!(server.control.stream(), Some(3));
     assert_eq!(client.conn_mut().open_uni_stream(), Ok(6));
     assert_eq!(server.conn_mut().open_uni_stream(), Ok(7));
+}
+
+#[test]
+/// A response that has not ended keeps no more room than the most of one the client takes,
+/// however its data is cut.
+fn an_unfinished_response_keeps_no_more_than_the_client_takes() {
+    let (mut client, mut server) = h3_pair();
+    pump_h3(&mut client, &mut server);
+    let id = client
+        .send_request("dns.example", "/dns-query", b"\x00\x00 query")
+        .unwrap();
+    client.on_response(id, vec![0x5a; 70_000], false).unwrap();
+    client.on_response(id, vec![0x5a; 30_000], false).unwrap();
+    let held = client.resp[&id].capacity();
+    assert!(
+        held <= MAX_H3_STREAM_BUFFER,
+        "끝나지 않은 응답 100000 바이트가 {held} 바이트를 쥡니다"
+    );
 }
 
 #[test]

@@ -266,7 +266,8 @@ mod tests {
         answer.expect("200 응답에는 DNS 답이 있어야 합니다")
     }
 
-    /// Returns the response's `:status` and DNS answer.
+    /// Returns the response's `:status` and DNS answer, and checks the unidirectional streams the
+    /// listener allows.
     fn doh3_post(
         server: SocketAddr,
         path: &str,
@@ -292,7 +293,10 @@ mod tests {
             cfg,
             random_cid().to_vec(),
             random_cid().to_vec(),
-            TransportParams::server_defaults(),
+            TransportParams {
+                initial_max_streams_uni: h3::PEER_UNI_STREAMS,
+                ..TransportParams::server_defaults()
+            },
         )
         .unwrap();
         client.read_streams_as_they_arrive();
@@ -317,6 +321,13 @@ mod tests {
                 sock.send_to(&dg, server).unwrap();
             }
             if client.is_handshake_complete() && !sent {
+                assert_eq!(
+                    client
+                        .peer_transport_params()
+                        .map(|params| params.initial_max_streams_uni),
+                    Some(3),
+                    "리스너가 RFC 9114 대로 제어 스트림과 QPACK 스트림 두 개를 허락하지 않습니다"
+                );
                 let length = query.len().to_string();
                 let headers: [(&[u8], &[u8]); 6] = [
                     (b":method", b"POST"),

@@ -15,15 +15,16 @@ pub use frames::{encode_frame, parse_frames, FRAME_DATA, FRAME_HEADERS, FRAME_SE
 pub use message::{H3DnsRequest, H3Response};
 pub use server::H3Connection;
 
-use crate::conn::{hash_map_retained_bytes, Connection, QuicError};
+use crate::conn::{Connection, QuicError};
 
-const MAX_H3_STREAM_BUFFER: usize = 128 * 1024;
+pub(crate) const MAX_H3_STREAM_BUFFER: usize = 128 * 1024;
 /// RFC 9114's code for a request the server refused before processing it.
 const H3_REQUEST_REJECTED: u64 = 0x010b;
 /// RFC 9114's code for a request or response abandoned after processing began.
 pub const H3_REQUEST_CANCELLED: u64 = 0x010c;
-/// Per-stream caps alone could be bypassed by opening many streams.
-const MAX_H3_CONNECTION_BUFFER: usize = 1024 * 1024;
+/// The unidirectional streams the peer may have open: its control stream and its two QPACK
+/// streams, which RFC 9114 has each side allow. A stream of any other type carries nothing read.
+pub const PEER_UNI_STREAMS: u64 = 3;
 
 /// Reasons for closing the connection, each sent with its RFC 9114 or RFC 9204 error code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -114,23 +115,10 @@ fn close_on_stream_error(conn: &mut Connection, error: QuicError) -> QuicError {
     error
 }
 
-fn fits_connection_buffer(buffered: usize, incoming: usize) -> bool {
-    buffered
-        .checked_add(incoming)
-        .is_some_and(|total| total <= MAX_H3_CONNECTION_BUFFER)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::h3::testing::{h3_pair, pump_h3};
-
-    #[test]
-    fn h3_application_buffers_are_connection_bounded() {
-        assert!(fits_connection_buffer(MAX_H3_CONNECTION_BUFFER - 1, 1));
-        assert!(!fits_connection_buffer(MAX_H3_CONNECTION_BUFFER, 1));
-        assert!(!fits_connection_buffer(usize::MAX, 1));
-    }
 
     #[test]
     fn stream_processing_failures_close_with_matching_codes() {

@@ -1,9 +1,11 @@
 use super::*;
 use crate::h3::frames::{FRAME_DATA, FRAME_HEADERS};
 use crate::h3::testing::{
-    fresh, h3_pair, pump_h3, request_without_path, send_second_control_stream,
+    fresh, h3_pair, h3_pair_with_server_tp, h3_params, pump_h3, request_without_path,
+    send_second_control_stream,
 };
-use crate::h3::{H3Response, MAX_H3_CONNECTION_BUFFER};
+use crate::h3::H3Response;
+use crate::params::TransportParams;
 
 #[test]
 /// This side allows no QPACK table, so a request that refers to one cannot be decoded, which RFC
@@ -27,33 +29,49 @@ fn a_request_that_refers_to_the_table_closes_the_connection() {
 }
 
 #[test]
-fn queued_requests_count_toward_in_progress_server_buffer_limit() {
-    let (mut client, mut server) = h3_pair();
-    pump_h3(&mut client, &mut server);
-    let queued = H3DnsRequest {
-        stream_id: 100,
-        wire: vec![0; MAX_H3_CONNECTION_BUFFER - 512],
-        path: b"/dns-query".to_vec(),
+/// HTTP/3 reads request data from its stream as it arrives, but what it keeps of requests that have
+/// not ended still counts against the window, as unread stream data does.
+fn unfinished_requests_count_against_the_window() {
+    let window = 3000;
+    let tp = TransportParams {
+        initial_max_data: window,
+        ..h3_params()
     };
-    server.buffered += queued.wire.len();
-    server.held += request_held(&queued);
-    server.ready.push(queued);
-
+    let (mut client, mut server) = h3_pair_with_server_tp(None, None, tp);
+    pump_h3(&mut client, &mut server);
     client
-        .send_request("dns.example", "/dns-query", &[0x5a; 1024])
+        .conn_mut()
+        .send_stream(0, &[0x5a; 2000], false)
         .unwrap();
-    let mut rejected = false;
-    while let Some(datagram) = client.next_datagram() {
-        match server.recv_datagram(&datagram) {
-            Ok(()) => {}
-            Err(error) if error == H3Error::ExcessiveLoad.into() => {
-                rejected = true;
-                break;
-            }
-            Err(error) => panic!("unexpected QUIC error: {error:?}"),
-        }
-    }
-    assert!(rejected);
+    pump_h3(&mut client, &mut server);
+    assert_eq!(server.untaken_stream_bytes(), 2000);
+
+    server.allow_peer_data(window);
+    client
+        .conn_mut()
+        .send_stream(4, &[0x5a; 4000], false)
+        .unwrap();
+    pump_h3(&mut client, &mut server);
+    let untaken = server.untaken_stream_bytes();
+    assert!(
+        untaken <= window,
+        "끝나지 않은 요청이 창 {window}바이트를 넘어 {untaken}바이트 들어왔습니다"
+    );
+}
+
+#[test]
+/// A request that has not ended keeps no more room than a request stream may carry, however its
+/// data is cut.
+fn an_unfinished_request_keeps_no_more_than_a_stream_carries() {
+    let (_, mut server) = h3_pair();
+    server.on_request(0, vec![0x5a; 70_000], false).unwrap();
+    server.on_request(0, vec![0x5a; 30_000], false).unwrap();
+    assert_eq!(server.buffered, 100_000);
+    assert!(
+        server.held <= H3Connection::MAX_REQUEST_BYTES,
+        "끝나지 않은 요청 100000 바이트가 {} 바이트를 쥡니다",
+        server.held
+    );
 }
 
 #[test]

@@ -2,12 +2,14 @@
 
 use std::collections::HashMap;
 
+use onetdns_core::memory::{extend_within, CountedMap};
+
 use super::error::QuicError;
 use super::limits::{MAX_FLOW_CONTROL, MAX_STREAM_REASSEMBLY};
-use super::memory::hash_map_entry_bytes;
 use super::pending::PendingStreamSend;
 use super::reassembly::Reasm;
 use super::{Connection, Role};
+use crate::doq::message_end;
 use crate::frame::{self, Frame};
 use crate::params::MAX_STREAMS_LIMIT;
 use crate::varint;
@@ -250,8 +252,8 @@ impl Connection {
 
     /// What a stream the peer opens makes the connection keep at the least: its receive state and
     /// its flow control limit, as [`Connection::retained_payload_bytes`] counts them.
-    pub const PEER_STREAM_BYTES: usize =
-        hash_map_entry_bytes::<u64, StreamRecv>() + hash_map_entry_bytes::<u64, u64>();
+    pub const PEER_STREAM_BYTES: usize = CountedMap::<u64, StreamRecv>::LEAST_ENTRY_BYTES
+        + CountedMap::<u64, u64>::LEAST_ENTRY_BYTES;
 
     /// Lets the peer have `open` bidirectional streams that are not done at once. The limit never
     /// goes down, and is raised once the peer has used half of what it may have, so a raise rarely
@@ -385,8 +387,11 @@ impl Connection {
         if whole {
             if sr.buf.is_empty() {
                 sr.buf = std::mem::take(&mut newly);
+                // Data joined from pieces that came out of order can have room to spare.
+                sr.buf.shrink_to(message_end(&sr.buf).unwrap_or(usize::MAX));
             } else {
-                sr.buf.extend_from_slice(&newly);
+                let end = message_end(&sr.buf).unwrap_or(usize::MAX);
+                extend_within(&mut sr.buf, &newly, end);
             }
         }
         let ended = !sr.done && sr.fin_offset == Some(sr.asm.recv_offset);
@@ -416,10 +421,7 @@ impl Connection {
             let Some(mut message) = self.release_recv_stream(id) else {
                 continue;
             };
-            let framed = message
-                .get(..2)
-                .map(|len| u16::from_be_bytes([len[0], len[1]]) as usize);
-            if framed.is_none_or(|len| len == 0 || message.len() != 2 + len) {
+            if message.len() == 2 || message_end(&message) != Some(message.len()) {
                 self.close(
                     crate::doq::PROTOCOL_ERROR,
                     "DoQ message length does not match",

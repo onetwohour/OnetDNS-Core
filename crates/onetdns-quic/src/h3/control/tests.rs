@@ -1,4 +1,5 @@
 use super::*;
+use crate::h3::PEER_UNI_STREAMS;
 
 #[test]
 fn closed_unknown_uni_streams_do_not_exhaust_connection_state() {
@@ -6,7 +7,7 @@ fn closed_unknown_uni_streams_do_not_exhaust_connection_state() {
     let mut stream_type = Vec::new();
     varint::write(&mut stream_type, 0x21);
 
-    for id in 0..(MAX_H3_UNI_STREAMS * 4) as u64 {
+    for id in (0..64).map(|n| (n << 2) | 2) {
         assert_eq!(control.on_uni(id, &stream_type, true), Ok(()));
         assert!(control.uni_in.is_empty());
     }
@@ -298,17 +299,6 @@ fn uni_stream_errors_carry_their_rfc_codes() {
     );
 
     let mut control = Control::new(Role::Server);
-    let mut unknown = Vec::new();
-    varint::write(&mut unknown, 0x21);
-    for index in 0..MAX_H3_UNI_STREAMS as u64 {
-        assert_eq!(control.on_uni(index * 4 + 2, &unknown, false), Ok(()));
-    }
-    assert_eq!(
-        control.on_uni(MAX_H3_UNI_STREAMS as u64 * 4 + 2, &unknown, false),
-        Err(H3Error::ExcessiveLoad)
-    );
-
-    let mut control = Control::new(Role::Server);
     assert_eq!(
         control.on_uni(2, &vec![0x21; MAX_H3_UNI_BUFFER + 1], false),
         Err(H3Error::ExcessiveLoad)
@@ -336,4 +326,26 @@ fn settings_advertise_only_the_field_section_limit() {
     varint::write(&mut expected, SETTINGS_MAX_FIELD_SECTION_SIZE);
     varint::write(&mut expected, qpack::MAX_FIELD_SECTION as u64);
     assert_eq!(our_settings(), expected);
+}
+
+#[test]
+/// What the peer's open unidirectional streams hold is no more than counted, the table they wait in
+/// included.
+fn open_uni_streams_hold_no_more_than_counted() {
+    let mut control = Control::new(Role::Server);
+    let before = control.retained_payload_bytes();
+    let kept = onetdns_core::test_alloc::kept(|| {
+        for id in (0..PEER_UNI_STREAMS).map(|n| (n << 2) | 2) {
+            let mut data = Vec::new();
+            varint::write(&mut data, 0x21);
+            data.extend([0; 100]);
+            assert_eq!(control.on_uni(id, &data, false), Ok(()));
+        }
+    });
+    assert_eq!(control.uni_in.len() as u64, PEER_UNI_STREAMS);
+    let grown = control.retained_payload_bytes() - before;
+    assert!(
+        kept <= grown,
+        "열린 단방향 스트림이 {kept} 바이트를 쥐었는데 {grown} 바이트만 셌다"
+    );
 }

@@ -2,19 +2,20 @@
 //! peer opens. Neither side uses a QPACK dynamic table, and RFC 9204 lets an endpoint without one
 //! open no QPACK stream.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
+
+use onetdns_core::memory::{extend_within, CountedMap};
 
 use super::frames::{
     encode_frame, is_reserved_http2_frame, single_varint, Frames, FRAME_CANCEL_PUSH, FRAME_DATA,
     FRAME_GOAWAY, FRAME_HEADERS, FRAME_MAX_PUSH_ID, FRAME_PUSH_PROMISE, FRAME_SETTINGS,
 };
-use super::{close_with, hash_map_retained_bytes, H3Error};
+use super::{close_with, H3Error};
 use crate::conn::{Connection, QuicError, Role};
 use crate::{qpack, varint};
 
 pub const SETTINGS_MAX_FIELD_SECTION_SIZE: u64 = 0x06;
 
-const MAX_H3_UNI_STREAMS: usize = 16;
 const MAX_H3_UNI_BUFFER: usize = 64 * 1024;
 
 pub(super) const UNI_CONTROL: u64 = 0x00;
@@ -112,7 +113,7 @@ pub(super) struct Control {
     peer_enc_sid: Option<u64>,
     peer_dec_sid: Option<u64>,
     decoder_instructions: qpack::DecoderInstructions,
-    uni_in: HashMap<u64, UniIn>,
+    uni_in: CountedMap<u64, UniIn>,
     pub(super) peer: PeerControl,
 }
 
@@ -125,17 +126,17 @@ impl Control {
             peer_enc_sid: None,
             peer_dec_sid: None,
             decoder_instructions: qpack::DecoderInstructions::default(),
-            uni_in: HashMap::new(),
+            uni_in: CountedMap::default(),
             peer: PeerControl::default(),
         }
     }
 
     pub(super) fn retained_payload_bytes(&self) -> usize {
-        hash_map_retained_bytes(&self.uni_in).saturating_add(
-            self.uni_in.values().fold(0usize, |total, stream| {
+        self.uni_in
+            .held()
+            .saturating_add(self.uni_in.values().fold(0usize, |total, stream| {
                 total.saturating_add(stream.buf.capacity())
-            }),
-        )
+            }))
     }
 
     /// Opens the control stream and sends SETTINGS on it, once.
@@ -160,15 +161,12 @@ impl Control {
     /// There is one control stream per connection; a second one, or one not starting with SETTINGS,
     /// closes the connection.
     pub(super) fn on_uni(&mut self, id: u64, data: &[u8], fin: bool) -> Result<(), H3Error> {
-        if !self.uni_in.contains_key(&id) && self.uni_in.len() >= MAX_H3_UNI_STREAMS {
-            return Err(H3Error::ExcessiveLoad);
-        }
         let critical = {
             let u = self.uni_in.entry(id).or_default();
-            if u.buf.len().saturating_add(data.len()) > MAX_H3_UNI_BUFFER {
+            if u.buf.len() + data.len() > MAX_H3_UNI_BUFFER {
                 return Err(H3Error::ExcessiveLoad);
             }
-            u.buf.extend_from_slice(data);
+            extend_within(&mut u.buf, data, MAX_H3_UNI_BUFFER);
             if u.stype.is_none() {
                 match varint::read(&u.buf) {
                     Some((UNI_PUSH, _)) => {

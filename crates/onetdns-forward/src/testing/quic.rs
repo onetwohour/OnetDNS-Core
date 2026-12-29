@@ -171,11 +171,20 @@ pub(crate) fn quic_upstream(
             }
             let (_, server) = servers.entry(peer).or_insert_with(|| {
                 let number = accepted.fetch_add(1, Ordering::Relaxed) + 1;
-                let params = TransportParams::server_defaults();
+                let h3 = alpn == b"h3";
+                let params = TransportParams {
+                    initial_max_streams_uni: if h3 {
+                        onetdns_quic::h3::PEER_UNI_STREAMS
+                    } else {
+                        onetdns_quic::doq::PEER_UNI_STREAMS
+                    },
+                    ..TransportParams::server_defaults()
+                };
                 let conn = Connection::new_server(config.clone(), random_cid(), params);
-                let server = match alpn {
-                    b"h3" => Server::Doh3(Box::new(H3Connection::new(conn))),
-                    _ => Server::Doq(Box::new(conn)),
+                let server = if h3 {
+                    Server::Doh3(Box::new(H3Connection::new(conn)))
+                } else {
+                    Server::Doq(Box::new(conn))
                 };
                 (number, server)
             });

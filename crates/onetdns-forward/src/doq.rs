@@ -114,8 +114,15 @@ fn connect(
         .filter(|d| !d.is_zero())
         .ok_or(ForwardError::Timeout)?;
     let created = Instant::now();
-    let (sock, conn) =
-        new_client_connection(addr, server_name, b"doq", Some(timeout), trust, scope)?;
+    let (sock, conn) = new_client_connection(
+        addr,
+        server_name,
+        b"doq",
+        doq::PEER_UNI_STREAMS,
+        Some(timeout),
+        trust,
+        scope,
+    )?;
     let checks_revocation = scope.checks_revocation();
     DoqConn::establish(
         sock,

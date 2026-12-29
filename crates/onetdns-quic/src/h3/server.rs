@@ -1,8 +1,8 @@
 //! The server side of DoH3: requests in, DNS answers and status codes out.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
+use onetdns_core::memory::{extend_within, CountedMap};
 use onetdns_http2::server::{ALLOWED_METHODS, STATUS_BAD_REQUEST, STATUS_METHOD_NOT_ALLOWED};
 
 use super::control::{send_critical, Control};
@@ -11,10 +11,9 @@ use super::message::{
     encode_message, encode_message_owned, extract_dns_request, Extracted, H3DnsRequest,
 };
 use super::{
-    close_on_stream_error, fits_connection_buffer, hash_map_retained_bytes, H3Error,
-    H3_REQUEST_CANCELLED, H3_REQUEST_REJECTED, MAX_H3_STREAM_BUFFER,
+    close_on_stream_error, H3Error, H3_REQUEST_CANCELLED, H3_REQUEST_REJECTED, MAX_H3_STREAM_BUFFER,
 };
-use crate::conn::{hash_map_entry_bytes, ClosePeriod, Connection, QuicError, Role};
+use crate::conn::{ClosePeriod, Connection, QuicError, Role};
 use crate::{qpack, varint};
 
 pub struct H3Connection {
@@ -24,9 +23,10 @@ pub struct H3Connection {
     /// The ID our GOAWAY announced; requests on it or later streams are not processed.
     goaway: Option<u64>,
     /// Requests whose streams have not ended yet.
-    requests: HashMap<u64, Vec<u8>>,
+    requests: CountedMap<u64, Vec<u8>>,
     ready: Vec<H3DnsRequest>,
-    /// The request bytes in `requests` and `ready`, which the connection buffer limit counts.
+    /// The request bytes in `requests` and `ready`: taken from their streams, but not handed on, so
+    /// they still count against the peer's flow control window.
     buffered: usize,
     /// What `requests` and `ready` hold in data, by capacity.
     held: usize,
@@ -43,7 +43,7 @@ impl H3Connection {
     /// What a request stream makes the connection keep at the least: the QUIC stream's state and
     /// the request's entry while it arrives.
     pub const PEER_STREAM_BYTES: usize =
-        Connection::PEER_STREAM_BYTES + hash_map_entry_bytes::<u64, Vec<u8>>();
+        Connection::PEER_STREAM_BYTES + CountedMap::<u64, Vec<u8>>::LEAST_ENTRY_BYTES;
 
     /// The most a request stream may carry; more closes the connection with H3_EXCESSIVE_LOAD.
     pub const MAX_REQUEST_BYTES: usize = MAX_H3_STREAM_BUFFER;
@@ -54,7 +54,7 @@ impl H3Connection {
             conn,
             next_request: 0,
             goaway: None,
-            requests: HashMap::new(),
+            requests: CountedMap::default(),
             ready: Vec::new(),
             buffered: 0,
             held: 0,
@@ -95,7 +95,8 @@ impl H3Connection {
     /// Mutable payload bytes held by HTTP/3 and the QUIC connection under it. The DoH3 listener's
     /// global memory budget uses it so per-connection caps cannot multiply.
     pub fn retained_payload_bytes(&self) -> usize {
-        hash_map_retained_bytes(&self.requests)
+        self.requests
+            .held()
             .saturating_add(
                 self.ready
                     .capacity()
@@ -110,9 +111,6 @@ impl H3Connection {
     fn try_extract(&mut self, id: u64, buf: &[u8]) -> Result<(), QuicError> {
         let status = match extract_dns_request(&mut self.decoder, id, buf) {
             Extracted::Done(q) => {
-                if !fits_connection_buffer(self.buffered, q.wire.len()) {
-                    return Err(H3Error::ExcessiveLoad.into());
-                }
                 self.buffered += q.wire.len();
                 self.held += request_held(&q);
                 self.ready.push(q);
@@ -166,48 +164,47 @@ impl H3Connection {
             });
         }
         let events = self.conn.take_readable();
-        let mut completed: Vec<(u64, Vec<u8>)> = Vec::new();
         for (id, data, fin) in events {
-            if id & 0x03 == 0x02 {
-                self.control.on_uni(id, &data, fin)?;
-                continue;
+            match id & 0x03 {
+                0x00 => self.on_request(id, data, fin)?,
+                0x02 => self.control.on_uni(id, &data, fin)?,
+                _ => {}
             }
-            if id & 0x03 != 0x00 {
-                continue;
-            }
-            if self.goaway.is_some_and(|refused| id >= refused) {
-                // RFC 9114 has the server cancel the requests its GOAWAY refused, freeing their
-                // streams.
-                if self.conn.reset_stream(id, H3_REQUEST_REJECTED).is_ok() {
-                    self.conn.stop_sending(id, H3_REQUEST_REJECTED);
-                }
-                continue;
-            }
-            self.next_request = self.next_request.max(id + 4);
-            if !fits_connection_buffer(self.buffered, data.len()) {
-                return Err(H3Error::ExcessiveLoad.into());
-            }
-            let request = self.requests.entry(id).or_default();
-            if request.len().saturating_add(data.len()) > MAX_H3_STREAM_BUFFER {
-                return Err(H3Error::ExcessiveLoad.into());
-            }
-            let capacity = request.capacity();
-            request.extend_from_slice(&data);
-            self.buffered += data.len();
-            self.held += request.capacity() - capacity;
-            // The connection reports a stream's end once, with its last data.
-            if fin {
-                let request = self.requests.remove(&id).unwrap_or_default();
-                self.buffered -= request.len();
-                self.held -= request.capacity();
-                completed.push((id, request));
-            }
-        }
-
-        for (id, buf) in completed {
-            self.try_extract(id, &buf)?;
         }
         Ok(())
+    }
+
+    /// Data of request stream `id` as it arrives. The connection reports a stream's end once, with
+    /// its last data.
+    fn on_request(&mut self, id: u64, data: Vec<u8>, fin: bool) -> Result<(), QuicError> {
+        if self.goaway.is_some_and(|refused| id >= refused) {
+            // RFC 9114 has the server cancel the requests its GOAWAY refused, freeing their
+            // streams.
+            if self.conn.reset_stream(id, H3_REQUEST_REJECTED).is_ok() {
+                self.conn.stop_sending(id, H3_REQUEST_REJECTED);
+            }
+            return Ok(());
+        }
+        self.next_request = self.next_request.max(id + 4);
+        let mut request = self.requests.remove(&id).unwrap_or_default();
+        self.buffered -= request.len();
+        self.held -= request.capacity();
+        if request.len() + data.len() > MAX_H3_STREAM_BUFFER {
+            return Err(H3Error::ExcessiveLoad.into());
+        }
+        if request.is_empty() {
+            request = data;
+        } else {
+            extend_within(&mut request, &data, MAX_H3_STREAM_BUFFER);
+        }
+        if fin {
+            self.try_extract(id, &request)
+        } else {
+            self.buffered += request.len();
+            self.held += request.capacity();
+            self.requests.insert(id, request);
+            Ok(())
+        }
     }
 
     pub fn take_requests_meta(&mut self) -> Vec<H3DnsRequest> {
@@ -315,9 +312,16 @@ impl H3Connection {
         self.conn.is_delivered()
     }
 
-    /// HTTP/3 reads stream data as it arrives, so this is only what arrived since its last read.
+    /// Request bytes not yet taken as requests, whether the QUIC connection or HTTP/3 holds them.
     pub fn untaken_stream_bytes(&self) -> u64 {
-        self.conn.untaken_stream_bytes()
+        self.conn.untaken_stream_bytes() + self.buffered as u64
+    }
+
+    /// See [`Connection::allow_peer_data`]. HTTP/3 reads requests from their streams as they
+    /// arrive, so the request bytes it holds come out of `window` too.
+    pub fn allow_peer_data(&mut self, window: u64) {
+        self.conn
+            .allow_peer_data(window.saturating_sub(self.buffered as u64));
     }
 
     pub fn set_now(&mut self, now_ms: u64) {

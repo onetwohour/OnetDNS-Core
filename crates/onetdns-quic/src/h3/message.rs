@@ -169,16 +169,6 @@ pub enum H3Response {
     Reset,
 }
 
-impl H3Response {
-    /// Counted toward the connection buffer limit.
-    pub(super) fn held_bytes(&self) -> usize {
-        match self {
-            H3Response::Dns { body, .. } => body.len(),
-            H3Response::NotDns(_) | H3Response::Unprocessed | H3Response::Reset => 0,
-        }
-    }
-}
-
 struct ResponseHead {
     /// 1xx is an interim response before the final one.
     status: u16,

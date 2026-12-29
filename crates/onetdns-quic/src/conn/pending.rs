@@ -3,10 +3,12 @@
 //! out, not a frame for every byte it allowed.
 
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::mem::size_of;
 
-use super::memory::{btree_retained_bytes, hash_map_retained_bytes};
+use onetdns_core::memory::CountedMap;
+
+use super::memory::btree_retained_bytes;
 use crate::frame::Frame;
 
 /// Where a stream waits for its turn.
@@ -49,10 +51,11 @@ impl PendingStreamSend {
 /// looks at it.
 #[derive(Default)]
 pub(super) struct PendingSends {
-    streams: HashMap<u64, PendingStreamSend>,
+    streams: CountedMap<u64, PendingStreamSend>,
     /// IDs of the Queued and Gone entries, one each, in turn order.
     turns: VecDeque<u64>,
-    /// This side's streams over the peer's stream limit: bidirectional, then unidirectional.
+    /// This side's streams over the peer's stream limit: bidirectional, then unidirectional. This
+    /// tree and the next are replaced once empty, as an emptied tree keeps its root leaf.
     over_limit: [BTreeSet<u64>; 2],
     /// Streams given up while over the limit, by kind as in `over_limit`, with the code each is
     /// reset with once the limit covers it. The peer opens such a stream when it sees a later one,
@@ -64,17 +67,17 @@ pub(super) struct PendingSends {
 
 impl PendingSends {
     pub(super) fn retained_bytes(&self) -> usize {
-        hash_map_retained_bytes(&self.streams)
+        self.streams.held()
             + self.turns.capacity() * size_of::<u64>()
             + self
                 .over_limit
                 .iter()
-                .map(|ids| btree_retained_bytes(ids.len(), size_of::<u64>()))
+                .map(|ids| btree_retained_bytes::<u64, ()>(ids.len()))
                 .sum::<usize>()
             + self
                 .abandoned
                 .iter()
-                .map(|ids| btree_retained_bytes(ids.len(), 2 * size_of::<u64>()))
+                .map(|ids| btree_retained_bytes::<u64, u64>(ids.len()))
                 .sum::<usize>()
             + self.heap
     }
@@ -224,12 +227,15 @@ impl PendingSends {
                 self.turns.push_back(id);
             }
         }
+        if waiting.is_empty() {
+            *waiting = BTreeSet::new();
+        }
     }
 
     /// Every limit may have changed, as when the peer's transport parameters arrive, so every
     /// waiting stream looks again.
     pub(super) fn limits_changed(&mut self, max_streams_bidi: u64, max_streams_uni: u64) {
-        for (&id, pending) in &mut self.streams {
+        for (&id, pending) in self.streams.iter_mut() {
             if pending.turn == Turn::Credit {
                 pending.turn = Turn::Queued;
                 self.turns.push_back(id);
@@ -256,7 +262,11 @@ impl PendingSends {
                 self.streams.remove(&id);
             }
             Turn::Streams => {
-                self.over_limit[kind(id)].remove(&id);
+                let waiting = &mut self.over_limit[kind(id)];
+                waiting.remove(&id);
+                if waiting.is_empty() {
+                    *waiting = BTreeSet::new();
+                }
                 self.streams.remove(&id);
             }
         }
@@ -272,8 +282,15 @@ impl PendingSends {
     /// A stream given up while over the limit that the peer's limit `max` on its kind now covers,
     /// with the code to reset it with.
     pub(super) fn take_abandoned(&mut self, uni: bool, max: u64) -> Option<(u64, u64)> {
-        let first = self.abandoned[usize::from(uni)].first_entry()?;
-        (*first.key() >> 2 < max).then(|| first.remove_entry())
+        let abandoned = &mut self.abandoned[usize::from(uni)];
+        let first = abandoned
+            .first_entry()
+            .filter(|first| *first.key() >> 2 < max)?;
+        let taken = first.remove_entry();
+        if abandoned.is_empty() {
+            *abandoned = BTreeMap::new();
+        }
+        Some(taken)
     }
 
     pub(super) fn clear(&mut self) {

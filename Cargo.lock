@@ -1124,6 +1124,7 @@ version = "0.2.0"
 dependencies = [
  "aes",
  "chacha20 0.9.1",
+ "onetdns-core",
  "onetdns-http2",
  "onetdns-tls",
  "p256",

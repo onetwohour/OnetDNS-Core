@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+onetdns-core.workspace = true
 onetdns-tls.workspace = true
 onetdns-http2.workspace = true
 sha2.workspace = true
@@ -14,6 +15,7 @@ chacha20 = "0.9"
 zeroize.workspace = true
 
 [dev-dependencies]
+onetdns-core = { workspace = true, features = ["test-alloc"] }
 rcgen = "0.13"
 p256 = { version = "0.14", features = ["ecdsa", "pkcs8"] }
 

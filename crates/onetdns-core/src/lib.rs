@@ -126,16 +126,15 @@ impl<T: ?Sized> MutexExt<T> for std::sync::Mutex<T> {
     }
 }
 
-/// Returns bucket memory after a peak, shrinking only when sparse so it does not churn.
+/// Returns bucket memory after a peak: shrinks to room for twice the entries once that needs fewer
+/// slots, about when a quarter of the room is used, so it does not churn. Removed entries keep
+/// slots that `HashMap::capacity` leaves out, so only `shrink_to` can tell.
 pub fn shrink_if_sparse<K: Eq + Hash, V>(map: &mut HashMap<K, V>) {
     if map.is_empty() {
         map.shrink_to_fit();
         return;
     }
-    let target = map.len().saturating_mul(2).saturating_add(1);
-    if map.capacity() > target.saturating_mul(2) {
-        map.shrink_to(target);
-    }
+    map.shrink_to(map.len().saturating_mul(2));
 }
 
 /// Seconds since 1970; 0 when the clock reads earlier.

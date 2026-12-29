@@ -1,7 +1,6 @@
 //! Sets of stream IDs, as ranges of stream numbers for each of the four stream types.
 
 use std::collections::BTreeMap;
-use std::mem::size_of;
 
 use super::memory::btree_retained_bytes;
 use crate::frame::Frame;
@@ -45,7 +44,7 @@ impl StreamRanges {
     pub(super) fn retained_bytes(&self) -> usize {
         self.0
             .iter()
-            .map(|ranges| btree_retained_bytes(ranges.len(), size_of::<(u64, u64)>()))
+            .map(|ranges| btree_retained_bytes::<u64, u64>(ranges.len()))
             .sum()
     }
 

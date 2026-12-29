@@ -388,9 +388,10 @@ fn a_connection_is_first_allowed_what_its_lease_has_room_for() {
     let kept = MAX_DNS_WIRE_LEN;
     let one = onetdns_quic::doq::MAX_STREAM_BYTES as u64;
     let three = 3 * MAX_DNS_WIRE_LEN as u64;
+    // DoQ carries everything on bidirectional streams, so the peer may open no other.
     for (room, first) in [
-        (kept + stream - 1, (1, one)),
-        (kept + 3 * stream, (3, three)),
+        (kept + stream - 1, (1, one, 0)),
+        (kept + 3 * stream, (3, three, 0)),
     ] {
         let client_socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
         let wait = RecvWait::new(Duration::from_millis(50));
@@ -409,9 +410,13 @@ fn a_connection_is_first_allowed_what_its_lease_has_room_for() {
             exchange_once(&mut client, &mut listener, &client_socket, &wait);
         }
         assert_eq!(
-            client
-                .peer_transport_params()
-                .map(|params| (params.initial_max_streams_bidi, params.initial_max_data)),
+            client.peer_transport_params().map(|params| {
+                (
+                    params.initial_max_streams_bidi,
+                    params.initial_max_data,
+                    params.initial_max_streams_uni,
+                )
+            }),
             Some(first),
             "남은 자리 {room} 바이트에 처음 허락한 스트림 수와 데이터가 틀렸습니다"
         );

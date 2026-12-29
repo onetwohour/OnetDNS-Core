@@ -1,7 +1,6 @@
 //! Bytes a connection holds, counted by capacity, so a listener can cap memory per connection.
 
-use std::collections::HashMap;
-
+use onetdns_core::memory::tree_bytes;
 use onetdns_tls::engine::ServerHandshake;
 
 use super::cid::PeerCid;
@@ -11,35 +10,14 @@ use super::Connection;
 use crate::params::TransportParams;
 use crate::protect::PacketKeys;
 
-/// Twice an entry and its control byte. `capacity` counts entries that fit without reallocating,
-/// which is fewer than the buckets, so this stays above the current SwissTable layout.
-pub(crate) const fn hash_map_entry_bytes<K, V>() -> usize {
-    2 * (size_of::<(K, V)>() + 1)
-}
-
-/// A conservative charge for HashMap's reserved buckets: [`hash_map_entry_bytes`] for each entry
-/// it has room for, plus a small constant. An upper bound an attacker can drive, not an RSS
-/// estimate.
-pub(crate) fn hash_map_retained_bytes<K, V>(map: &HashMap<K, V>) -> usize {
-    if map.capacity() == 0 {
-        return 0;
-    }
-    map.capacity()
-        .saturating_mul(hash_map_entry_bytes::<K, V>())
-        .saturating_add(64)
-}
-
-/// Above what a std B-tree of `len` entries of `entry` bytes allocates. A node holds at most 11
-/// entries, 12 edges and its parent link, and every node below the root holds at least 5 entries.
-pub(super) fn btree_retained_bytes(len: usize, entry: usize) -> usize {
+/// What a std B-tree of `len` entries from `K` to `V` holds. An empty one holds nothing only if
+/// it never held an entry, as an emptied tree keeps its root leaf.
+pub(super) fn btree_retained_bytes<K, V>(len: usize) -> usize {
     if len == 0 {
         return 0;
     }
-    len * btree_node_bytes(entry).div_ceil(5) + btree_node_bytes(entry)
-}
-
-const fn btree_node_bytes(entry: usize) -> usize {
-    11 * entry + 12 * std::mem::size_of::<usize>() + 16
+    let (first, each) = tree_bytes::<K, V>();
+    first + len * each
 }
 
 fn transport_params_retained_bytes(params: &TransportParams) -> usize {
@@ -121,7 +99,7 @@ impl Connection {
             }))
             .saturating_add(self.out_frames_app.retained_bytes())
             .saturating_add(self.out_limits.retained_bytes())
-            .saturating_add(hash_map_retained_bytes(&self.streams))
+            .saturating_add(self.streams.held())
             .saturating_add(
                 self.reset_streams
                     .capacity()
@@ -133,20 +111,20 @@ impl Connection {
                     .capacity()
                     .saturating_mul(std::mem::size_of::<u64>()),
             )
-            .saturating_add(hash_map_retained_bytes(&self.local_stream_max))
+            .saturating_add(self.local_stream_max.held())
             .saturating_add(
                 self.readable
                     .capacity()
                     .saturating_mul(std::mem::size_of::<(u64, Vec<u8>, bool)>()),
             )
             .saturating_add(self.recv_payload)
-            .saturating_add(hash_map_retained_bytes(&self.send_offsets))
+            .saturating_add(self.send_offsets.held())
             .saturating_add(self.pending_stream_sends.retained_bytes())
             .saturating_add(self.sealed_send_ranges.retained_bytes())
             .saturating_add(self.opened_send_ranges.retained_bytes())
             .saturating_add(self.closed_send_ranges.retained_bytes())
             .saturating_add(self.stopped_send_ranges.retained_bytes())
-            .saturating_add(hash_map_retained_bytes(&self.peer_stream_max))
+            .saturating_add(self.peer_stream_max.held())
             .saturating_add(self.retry_token.capacity())
             .saturating_add(self.retry_scid.as_ref().map_or(0, Vec::capacity))
             .saturating_add(self.initial_crypto.capacity())

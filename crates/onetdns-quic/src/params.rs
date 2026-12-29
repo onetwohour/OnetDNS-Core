@@ -138,6 +138,8 @@ fn put_bytes(out: &mut Vec<u8>, pid: u64, value: &[u8]) {
 }
 
 impl TransportParams {
+    /// The peer may open no unidirectional streams; HTTP/3 allows its own
+    /// ([`crate::h3::PEER_UNI_STREAMS`]).
     pub fn server_defaults() -> Self {
         Self {
             max_idle_timeout: 30_000,
@@ -147,7 +149,6 @@ impl TransportParams {
             initial_max_stream_data_bidi_remote: 1 << 18,
             initial_max_stream_data_uni: 1 << 18,
             initial_max_streams_bidi: 128,
-            initial_max_streams_uni: 16,
             active_connection_id_limit: 2,
             disable_active_migration: true,
             ..Default::default()
@@ -156,9 +157,12 @@ impl TransportParams {
 
     /// The server's defaults, but the server may open no bidirectional streams: DoQ and DoH3
     /// servers answer on the client's streams, and HTTP/3 makes one opened by a server an error.
+    /// The first window holds one DoQ answer, as the first query can go out in early data; the
+    /// clients widen it to a whole answer for each query in flight.
     pub fn client_defaults() -> Self {
         Self {
             initial_max_streams_bidi: 0,
+            initial_max_data: crate::doq::MAX_STREAM_BYTES as u64,
             ..Self::server_defaults()
         }
     }

@@ -15,6 +15,15 @@ pub const UNSPECIFIED_ERROR: u64 = 0x5;
 /// What one stream carries at most: a DNS message after its 2-byte length.
 pub const MAX_STREAM_BYTES: usize = 2 + u16::MAX as usize;
 
+/// None: RFC 9250 carries each query and its answer on a bidirectional stream the client opens.
+pub const PEER_UNI_STREAMS: u64 = 0;
+
+/// Where the message a stream begins with ends, once its 2-byte length has come.
+pub(crate) fn message_end(stream: &[u8]) -> Option<usize> {
+    let len = stream.get(..2)?;
+    Some(2 + usize::from(u16::from_be_bytes([len[0], len[1]])))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DoqResponse {
     /// The DNS message the server sent back on the query's stream.
@@ -54,7 +63,16 @@ impl DoqClient {
         self.conn.send_dns_message_owned(id, message)?;
         self.next_bidi += 1;
         self.in_flight.insert(id);
+        self.keep_room_for_answers();
         Ok(id)
+    }
+
+    /// Room in the flow control window for a whole answer to each query in flight, beyond what was
+    /// taken. Answers are taken whole, so answers that each sent part of themselves could otherwise
+    /// fill a smaller window and none of them finish.
+    fn keep_room_for_answers(&mut self) {
+        let answers = self.in_flight.len() as u64 * MAX_STREAM_BYTES as u64;
+        self.conn.allow_peer_data(answers);
     }
 
     /// The queries whose stream the server has ended or reset since the last call. A stream that
@@ -72,6 +90,7 @@ impl DoqClient {
                 ended.push((id, DoqResponse::Dns(message)));
             }
         }
+        self.keep_room_for_answers();
         ended
     }
 

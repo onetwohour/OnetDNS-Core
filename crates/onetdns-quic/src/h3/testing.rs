@@ -2,7 +2,10 @@
 
 use crate::conn::Connection;
 use crate::h3::control::{our_settings, UNI_CONTROL};
-use crate::h3::{encode_frame, H3Client, H3Connection, FRAME_DATA, FRAME_HEADERS, FRAME_SETTINGS};
+use crate::h3::{
+    encode_frame, H3Client, H3Connection, FRAME_DATA, FRAME_HEADERS, FRAME_SETTINGS,
+    PEER_UNI_STREAMS,
+};
 use crate::params::TransportParams;
 use crate::{qpack, varint};
 
@@ -20,11 +23,19 @@ pub(super) fn encoded_headers(headers: &[(&[u8], &[u8])]) -> Vec<u8> {
     section
 }
 
+/// What either side of an HTTP/3 connection allows.
+pub(super) fn h3_params() -> TransportParams {
+    TransportParams {
+        initial_max_streams_uni: PEER_UNI_STREAMS,
+        ..TransportParams::server_defaults()
+    }
+}
+
 pub(super) fn h3_pair_with(
     resumption: Option<onetdns_tls::ServerResumption>,
     session: Option<onetdns_tls::TlsSession>,
 ) -> (H3Client, H3Connection) {
-    h3_pair_with_server_tp(resumption, session, TransportParams::server_defaults())
+    h3_pair_with_server_tp(resumption, session, h3_params())
 }
 
 pub(super) fn h3_pair_with_server_tp(
@@ -70,13 +81,7 @@ pub(super) fn h3_pair_with_server_tp(
         server_tp,
     ));
     let client = H3Client::new(
-        Connection::new_client(
-            ccfg,
-            b"DCID0000".to_vec(),
-            b"CLI0".to_vec(),
-            TransportParams::server_defaults(),
-        )
-        .unwrap(),
+        Connection::new_client(ccfg, b"DCID0000".to_vec(), b"CLI0".to_vec(), h3_params()).unwrap(),
     );
     (client, server)
 }
