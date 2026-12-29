@@ -117,7 +117,7 @@ fn doh_get_roundtrip() {
 }
 
 #[test]
-/// Only servers may push.
+/// Only servers may push. The SETTINGS say so and give the limits the client is held to.
 fn server_rejects_client_push_promise() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
@@ -137,8 +137,28 @@ fn server_rejects_client_push_promise() {
         &[0, 0, 0, 2],
     )
     .unwrap();
-    let (initial, _) = read_frame(&mut client).unwrap();
+    let (initial, payload) = read_frame(&mut client).unwrap();
     assert_eq!(initial.frame_type, frame_type::SETTINGS);
+    let announced: Vec<(u16, u32)> = payload
+        .chunks(6)
+        .map(|s| {
+            (
+                u16::from_be_bytes([s[0], s[1]]),
+                u32::from_be_bytes([s[2], s[3], s[4], s[5]]),
+            )
+        })
+        .collect();
+    assert_eq!(
+        announced,
+        [
+            (settings::MAX_CONCURRENT_STREAMS, MAX_H2_STREAMS as u32),
+            (
+                settings::MAX_HEADER_LIST_SIZE,
+                MAX_DECODED_HEADER_LIST as u32
+            ),
+            (settings::ENABLE_PUSH, 0),
+        ]
+    );
     let (ack, _) = read_frame(&mut client).unwrap();
     assert_eq!(ack.frame_type, frame_type::SETTINGS);
     assert!(ack.has_flag(flags::ACK));
@@ -562,7 +582,8 @@ impl Write for Scripted {
 
 #[test]
 /// Each write is a TLS record and a system call, so what the server has to say goes out together
-/// before it next reads: an answer travels with the window updates for its request.
+/// before it next reads. A request that ends on its first DATA frame needs no window back: its
+/// stream takes no more, and the connection's credit returns once half the window is spent.
 fn frames_go_out_together_before_the_next_read() {
     let mut stream = Scripted::post(b"query");
     serve_doh(&mut stream, "/dns-query", |query, _| answer(query.to_vec())).unwrap();
@@ -571,12 +592,7 @@ fn frames_go_out_together_before_the_next_read() {
         [
             vec![frame_type::SETTINGS],
             vec![frame_type::SETTINGS],
-            vec![
-                frame_type::WINDOW_UPDATE,
-                frame_type::WINDOW_UPDATE,
-                frame_type::HEADERS,
-                frame_type::DATA,
-            ],
+            vec![frame_type::HEADERS, frame_type::DATA],
         ]
     );
 }
@@ -721,6 +737,248 @@ fn a_request_that_ends_on_trailers_is_answered() {
     assert_eq!(h2_exchange_on(&mut client, 5, QUERY), QUERY);
     drop(client);
     let _ = server.join().unwrap();
+}
+
+#[test]
+/// Trailers may not carry pseudo-headers or connection-specific fields (RFC 9113). Such a request
+/// is malformed and gets the 400 a malformed head gets, and its decoded block keeps the HPACK table
+/// in step for the requests after it.
+fn a_request_with_malformed_trailers_is_answered_400() {
+    let (addr, server) = spawn_server(|query, _| answer(query.to_vec()));
+    let mut client = h2_connect(addr);
+    let whole = flags::END_HEADERS | flags::END_STREAM;
+    open_stream(&mut client, 1, &doh_post_header_block());
+    send_frame(&mut client, frame_type::DATA, 0, 1, QUERY).unwrap();
+    let trailers = hpack::encode_response(&[(":path", "/dns-query")]);
+    send_frame(&mut client, frame_type::HEADERS, whole, 1, &trailers).unwrap();
+    open_stream(&mut client, 3, &doh_post_header_block());
+    send_frame(&mut client, frame_type::DATA, 0, 3, QUERY).unwrap();
+    let trailers = hpack::encode_response(&[("connection", "close")]);
+    let (first, rest) = trailers.split_at(1);
+    send_frame(
+        &mut client,
+        frame_type::HEADERS,
+        flags::END_STREAM,
+        3,
+        first,
+    )
+    .unwrap();
+    let end = flags::END_HEADERS;
+    send_frame(&mut client, frame_type::CONTINUATION, end, 3, rest).unwrap();
+    let frames = barrier(&mut client);
+    for sid in [1, 3] {
+        assert!(
+            response_headers(&frames, sid)
+                .iter()
+                .any(|(name, value)| name == b":status" && value == b"400"),
+            "잘못된 트레일러로 끝난 {sid}번 요청에 400 으로 답하지 않았습니다"
+        );
+        assert!(
+            answered_on(&frames, sid).is_empty(),
+            "{sid}번 질의에 답했습니다"
+        );
+    }
+    assert_eq!(h2_exchange_on(&mut client, 5, QUERY), QUERY);
+    drop(client);
+    let _ = server.join().unwrap();
+}
+
+#[test]
+/// A refused stream may already have DATA and trailers on the way. RFC 9113 has frames the client
+/// sent before it read the RST_STREAM ignored; resetting the stream again for each only adds
+/// frames.
+fn frames_sent_before_a_reset_arrived_are_ignored() {
+    let (addr, server) = spawn_server(|query, _| answer(query.to_vec()));
+    let mut client = h2_connect(addr);
+    let block = doh_post_header_block();
+    let refused = 2 * MAX_H2_STREAMS as u32 + 1;
+    for sid in (1..=refused).step_by(2) {
+        open_stream(&mut client, sid, &block);
+    }
+    send_frame(&mut client, frame_type::DATA, 0, refused, QUERY).unwrap();
+    let trailers = hpack::encode_response(&[("x-checksum", "done")]);
+    let whole = flags::END_HEADERS | flags::END_STREAM;
+    send_frame(&mut client, frame_type::HEADERS, whole, refused, &trailers).unwrap();
+    let frames = barrier(&mut client);
+    assert_eq!(
+        resets(&frames),
+        vec![(refused, error_code::REFUSED_STREAM)],
+        "거절한 스트림에 늦게 온 프레임마다 스트림을 다시 끊었습니다"
+    );
+    drop(client);
+    let _ = server.join().unwrap();
+}
+
+/// A handler that answers each query with itself.
+type Echo = fn(&[u8], Option<&str>) -> Result<Option<DohAnswer>, &'static str>;
+
+/// A connection run frame by frame, without the frame loop's reads and flushes.
+fn driven() -> Connection<'static, Echo> {
+    let echo: Echo = |query, _| answer(query.to_vec());
+    Connection::new("/dns-query", echo, None, None, None)
+}
+
+/// Hands `conn` one frame and returns the frames it wrote: type, stream, payload.
+fn drive(
+    conn: &mut Connection<'_, Echo>,
+    kind: u8,
+    flags: u8,
+    sid: u32,
+    payload: &[u8],
+) -> Vec<(u8, u32, Vec<u8>)> {
+    let mut out = Vec::new();
+    let h = FrameHeader {
+        length: payload.len() as u32,
+        frame_type: kind,
+        flags,
+        stream_id: sid,
+    };
+    assert!(conn.frame(&mut out, h, payload).unwrap().is_continue());
+    let mut frames = Vec::new();
+    let mut rest = out.as_slice();
+    while let Some(h) = FrameHeader::parse(rest) {
+        let end = frame::FRAME_HEADER_LEN + h.length as usize;
+        let payload = rest[frame::FRAME_HEADER_LEN..end].to_vec();
+        frames.push((h.frame_type, h.stream_id, payload));
+        rest = &rest[end..];
+    }
+    frames
+}
+
+/// The WINDOW_UPDATE frames among `frames`: stream and increment.
+fn window_updates(frames: &[(u8, u32, Vec<u8>)]) -> Vec<(u32, u32)> {
+    frames
+        .iter()
+        .filter(|(kind, ..)| *kind == frame_type::WINDOW_UPDATE)
+        .map(|(_, sid, payload)| (*sid, u32::from_be_bytes(payload[..4].try_into().unwrap())))
+        .collect()
+}
+
+#[test]
+/// The client cannot have sent frames on more streams reset before it read their RST_STREAM than
+/// it may have open at once, so that many are remembered, and no more memory is kept.
+fn reset_streams_are_remembered_up_to_the_stream_limit() {
+    let mut conn = driven();
+    let ended = flags::END_HEADERS | flags::END_STREAM;
+    let block = doh_post_header_block();
+    let closed = error_code::STREAM_CLOSED.to_be_bytes().to_vec();
+    // Two more than are remembered, so the first two are forgotten.
+    let streams: Vec<u32> = (0..MAX_H2_STREAMS as u32 + 2).map(|i| 2 * i + 1).collect();
+    for &sid in &streams {
+        // An empty POST is answered 400, and DATA after its END_STREAM resets the stream.
+        drive(&mut conn, frame_type::HEADERS, ended, sid, &block);
+        let frames = drive(&mut conn, frame_type::DATA, 0, sid, b"late");
+        assert_eq!(frames, [(frame_type::RST_STREAM, sid, closed.clone())]);
+    }
+    let capacity = conn.resets.ids.capacity();
+    assert_eq!(
+        capacity, MAX_H2_STREAMS,
+        "끊은 스트림 {capacity}개 자리를 둡니다"
+    );
+    for &sid in &streams[2..] {
+        assert!(
+            drive(&mut conn, frame_type::DATA, 0, sid, b"late").is_empty(),
+            "기억하는 {sid}번 스트림에 늦게 온 DATA 에 스트림을 다시 끊었습니다"
+        );
+    }
+    for &sid in &streams[..2] {
+        assert_eq!(
+            drive(&mut conn, frame_type::DATA, 0, sid, b"late").len(),
+            1,
+            "가장 오래전에 끊은 {sid}번 스트림을 잊지 않았습니다"
+        );
+    }
+}
+
+#[test]
+/// A trailer block on a stream that has ended is a closed stream's frame, as DATA is.
+fn trailers_on_an_ended_stream_reset_it() {
+    let mut conn = driven();
+    let ended = flags::END_HEADERS | flags::END_STREAM;
+    drive(
+        &mut conn,
+        frame_type::HEADERS,
+        ended,
+        1,
+        &doh_post_header_block(),
+    );
+    let trailers = hpack::encode_response(&[("x-checksum", "done")]);
+    let code = error_code::STREAM_CLOSED.to_be_bytes().to_vec();
+    assert_eq!(
+        drive(&mut conn, frame_type::HEADERS, ended, 1, &trailers),
+        [(frame_type::RST_STREAM, 1, code)]
+    );
+}
+
+#[test]
+/// A stream still sending gets its credit back with each DATA frame, and one that has ended needs
+/// none. The connection's comes back in one WINDOW_UPDATE once half its window is spent.
+fn receive_credit_comes_back_when_the_client_needs_it() {
+    let mut conn = driven();
+    let block = doh_post_header_block();
+    drive(
+        &mut conn,
+        frame_type::HEADERS,
+        flags::END_HEADERS,
+        1,
+        &block,
+    );
+    let frame = vec![0; DEFAULT_MAX_FRAME];
+    let full = DEFAULT_MAX_FRAME as u32;
+    let sent = drive(&mut conn, frame_type::DATA, 0, 1, &frame);
+    assert_eq!(window_updates(&sent), [(1, full)]);
+    let sent = drive(&mut conn, frame_type::DATA, 0, 1, &frame);
+    assert_eq!(window_updates(&sent), [(0, 2 * full), (1, full)]);
+    let sent = drive(&mut conn, frame_type::DATA, flags::END_STREAM, 1, QUERY);
+    assert!(
+        window_updates(&sent).is_empty(),
+        "{:?}",
+        window_updates(&sent)
+    );
+}
+
+#[test]
+/// The connection keeps the header and body bytes its streams buffer as sums instead of adding them
+/// up on every frame, so the sums must follow each way a stream leaves.
+fn buffered_sums_follow_the_streams() {
+    let mut conn = driven();
+    let block = doh_post_header_block();
+    let check = |conn: &Connection<'_, Echo>| {
+        let streams = conn.streams.values();
+        let headers: usize = streams.clone().map(|st| st.headers.list_size()).sum();
+        let bodies: usize = streams.map(|st| st.body.len()).sum();
+        let sums = (conn.buffered_headers, conn.buffered_requests);
+        assert_eq!(sums, (headers, bodies), "합계가 스트림과 어긋났습니다");
+    };
+    for sid in [1, 3, 5, 7] {
+        drive(
+            &mut conn,
+            frame_type::HEADERS,
+            flags::END_HEADERS,
+            sid,
+            &block,
+        );
+        drive(&mut conn, frame_type::DATA, 0, sid, b"part");
+        check(&conn);
+    }
+    let cancel = error_code::CANCEL.to_be_bytes();
+    drive(&mut conn, frame_type::RST_STREAM, 0, 1, &cancel);
+    check(&conn);
+    drive(&mut conn, frame_type::DATA, flags::END_STREAM, 3, QUERY);
+    check(&conn);
+    let malformed = hpack::encode_response(&[("connection", "close")]);
+    let whole = flags::END_HEADERS | flags::END_STREAM;
+    drive(&mut conn, frame_type::HEADERS, whole, 5, &malformed);
+    check(&conn);
+    // Past the body limit on the fourth frame.
+    for _ in 0..4 {
+        drive(&mut conn, frame_type::DATA, 0, 7, &[0; DEFAULT_MAX_FRAME]);
+        check(&conn);
+    }
+    assert!(
+        conn.streams.is_empty(),
+        "대조군이 무효입니다. 스트림이 남았습니다"
+    );
 }
 
 #[test]

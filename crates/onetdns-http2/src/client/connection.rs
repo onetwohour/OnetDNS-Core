@@ -7,7 +7,7 @@ use crate::frame::{
     error_code, flags, frame_type, settings, write_frame, FrameHeader, DEFAULT_MAX_FRAME,
     FRAME_HEADER_LEN, PREFACE,
 };
-use crate::hpack::{encode_field, Decoder};
+use crate::hpack::{encode_field, Decoder, MAX_DECODED_HEADER_LIST};
 use crate::server::StackStr;
 use crate::wire::{payload_len, strip_headers, strip_padding};
 use crate::{
@@ -53,9 +53,6 @@ pub(super) const KEY_CONFIGS: Payload = Payload {
     max_body: 2 + u16::MAX as usize,
 };
 
-/// Also advertised to the peer in SETTINGS.
-const MAX_RESPONSE_HEADERS: usize = 32 * 1024;
-
 /// The flow-control window each side starts with. This side never raises its own, so the server
 /// can have no more than this outstanding on the connection.
 const INITIAL_WINDOW: u32 = 65_535;
@@ -93,9 +90,6 @@ fn response_metadata(headers: &Fields, payload: Payload) -> Option<ResponseHead>
     let mut expected_type = false;
     let mut regular_seen = false;
 
-    if headers.list_size() > MAX_RESPONSE_HEADERS {
-        return None;
-    }
     for (name, value) in headers.iter() {
         if !valid_header_field(name, value) {
             return None;
@@ -239,7 +233,7 @@ impl H2Connection {
         let mut settings_payload = [0u8; 12];
         settings_payload[..2].copy_from_slice(&settings::ENABLE_PUSH.to_be_bytes());
         settings_payload[6..8].copy_from_slice(&settings::MAX_HEADER_LIST_SIZE.to_be_bytes());
-        settings_payload[8..].copy_from_slice(&(MAX_RESPONSE_HEADERS as u32).to_be_bytes());
+        settings_payload[8..].copy_from_slice(&(MAX_DECODED_HEADER_LIST as u32).to_be_bytes());
         let mut out = PREFACE.to_vec();
         write_frame(&mut out, frame_type::SETTINGS, 0, 0, &settings_payload);
         H2Connection {

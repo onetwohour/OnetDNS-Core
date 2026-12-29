@@ -7,8 +7,8 @@ use crate::huffman;
 use crate::table::{entry_size, Table};
 
 /// HPACK allows compression bombs: a few bytes that keep referencing a dynamic table entry build a
-/// huge header list, so the decoded total itself is capped.
-const MAX_DECODED_HEADER_LIST: usize = 32 * 1024;
+/// huge header list, so the decoded total itself is capped. SETTINGS advertise it to the peer.
+pub(crate) const MAX_DECODED_HEADER_LIST: usize = 32 * 1024;
 
 /// The RFC 7541 static table; indexes start at 1.
 const STATIC: [(&str, &str); 61] = [

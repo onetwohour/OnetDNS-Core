@@ -97,9 +97,9 @@ pub fn valid_trailer_section(fields: &Fields) -> bool {
     })
 }
 
-/// Makes room for `len` bytes in a buffer kept from use to use. It doubles as `Vec` does, but not
+/// Makes room for `len` items in a buffer kept from use to use. It doubles as `Vec` does, but not
 /// past `limit`, the most the buffer is ever asked to hold, so keeping it costs no more than that.
-pub(crate) fn reserve_within(buf: &mut Vec<u8>, len: usize, limit: usize) {
+pub(crate) fn reserve_within<T>(buf: &mut Vec<T>, len: usize, limit: usize) {
     if len > buf.capacity() {
         let grown = (2 * buf.capacity()).min(limit).max(len);
         buf.reserve_exact(grown - buf.len());

@@ -19,11 +19,11 @@ use super::{
 };
 use crate::fields::Fields;
 use crate::frame::{self, error_code, flags, frame_type, settings, FrameHeader, DEFAULT_MAX_FRAME};
-use crate::hpack::{self, Decoder};
+use crate::hpack::{self, Decoder, MAX_DECODED_HEADER_LIST};
 use crate::wire::{
     read_exact, read_frame_into, send_frame, strip_headers, strip_padding, Outgoing,
 };
-use crate::H2Error;
+use crate::{reserve_within, valid_trailer_section, H2Error};
 
 struct StreamState {
     headers: Fields,
@@ -85,6 +85,36 @@ struct PendingBody {
     /// The request is still arriving, though the response does not need the rest: its DATA is
     /// dropped, and RST_STREAM NO_ERROR after the response stops it (RFC 9113).
     request_open: bool,
+}
+
+/// The streams this side reset most recently. The client may have sent frames on a stream before
+/// it read the RST_STREAM, and RFC 9113 has them ignored rather than answered. It sent them while
+/// it counted that stream and every stream reset after it as open, so once it has the SETTINGS
+/// that limit open streams, no more than `MAX_H2_STREAMS` need remembering.
+#[derive(Default)]
+struct ResetStreams {
+    ids: Vec<u32>,
+    /// The entry the next reset replaces once `ids` is full.
+    oldest: usize,
+}
+
+impl ResetStreams {
+    /// Resets a stream; the connection stays up.
+    fn send<S: Write>(&mut self, stream: &mut S, sid: u32, code: u32) -> Result<(), H2Error> {
+        let len = self.ids.len();
+        if len < MAX_H2_STREAMS {
+            reserve_within(&mut self.ids, len + 1, MAX_H2_STREAMS);
+            self.ids.push(sid);
+        } else {
+            self.ids[self.oldest] = sid;
+            self.oldest = (self.oldest + 1) % MAX_H2_STREAMS;
+        }
+        send_frame(stream, frame_type::RST_STREAM, 0, sid, &code.to_be_bytes())
+    }
+
+    fn contains(&self, sid: u32) -> bool {
+        self.ids.contains(&sid)
+    }
 }
 
 const MAX_H2_STREAMS: usize = 128;
@@ -231,13 +261,13 @@ where
         return Err(H2Error::Protocol);
     }
 
-    let mut settings_payload = Vec::with_capacity(18);
-    settings_payload.extend_from_slice(&settings::MAX_CONCURRENT_STREAMS.to_be_bytes());
-    settings_payload.extend_from_slice(&(MAX_H2_STREAMS as u32).to_be_bytes());
-    settings_payload.extend_from_slice(&settings::MAX_HEADER_LIST_SIZE.to_be_bytes());
-    settings_payload.extend_from_slice(&(MAX_H2_HEADER_BLOCK as u32).to_be_bytes());
-    settings_payload.extend_from_slice(&settings::ENABLE_PUSH.to_be_bytes());
-    settings_payload.extend_from_slice(&0u32.to_be_bytes());
+    let mut settings_payload = [0u8; 18];
+    settings_payload[..2].copy_from_slice(&settings::MAX_CONCURRENT_STREAMS.to_be_bytes());
+    settings_payload[2..6].copy_from_slice(&(MAX_H2_STREAMS as u32).to_be_bytes());
+    settings_payload[6..8].copy_from_slice(&settings::MAX_HEADER_LIST_SIZE.to_be_bytes());
+    settings_payload[8..12].copy_from_slice(&(MAX_DECODED_HEADER_LIST as u32).to_be_bytes());
+    // ENABLE_PUSH is 0.
+    settings_payload[12..14].copy_from_slice(&settings::ENABLE_PUSH.to_be_bytes());
     let mut out = Outgoing::new(stream);
     send_frame(&mut out, frame_type::SETTINGS, 0, 0, &settings_payload)?;
 
@@ -258,8 +288,12 @@ struct Connection<'a, H> {
     web: Option<&'a dyn Web>,
     dec: Decoder,
     streams: HashMap<u32, StreamState>,
+    /// Header list and body bytes that `streams` hold.
+    buffered_headers: usize,
+    buffered_requests: usize,
     /// The next stream's state, in the buffers of the last finished stream. It also takes the
-    /// headers of a refused stream, which are decoded only to keep the HPACK table in step.
+    /// header blocks no stream keeps, a refused stream's and trailers, which are decoded only to
+    /// keep the HPACK table in step and to check the trailers.
     spare: StreamState,
     /// The header block CONTINUATION frames are extending, its stream, and whether it holds the
     /// stream's trailers.
@@ -273,6 +307,7 @@ struct Connection<'a, H> {
     peer_max_frame: usize,
     send_stream_windows: HashMap<u32, i64>,
     pending: HashMap<u32, PendingBody>,
+    resets: ResetStreams,
     /// Where response header blocks are encoded, kept so a response does not allocate one.
     block: Vec<u8>,
     shutdown_announced: bool,
@@ -300,6 +335,8 @@ where
             web,
             dec: Decoder::new(4096),
             streams: HashMap::new(),
+            buffered_headers: 0,
+            buffered_requests: 0,
             spare: StreamState::default(),
             cont_block: Vec::new(),
             cont_stream: None,
@@ -311,6 +348,7 @@ where
             peer_max_frame: DEFAULT_MAX_FRAME,
             send_stream_windows: HashMap::new(),
             pending: HashMap::new(),
+            resets: ResetStreams::default(),
             block: Vec::new(),
             shutdown_announced: false,
             goaway_sent: false,
@@ -338,6 +376,7 @@ where
                 &mut self.send_stream_windows,
                 &mut self.send_conn_window,
                 self.peer_max_frame,
+                &mut self.resets,
             )?;
 
             if !self.shutdown_announced && draining.load(Ordering::Relaxed) {
@@ -433,10 +472,6 @@ where
                 }
                 self.close_stream(h.stream_id);
                 self.pending.remove(&h.stream_id);
-                if self.cont_stream == Some(h.stream_id) {
-                    self.cont_stream = None;
-                    self.cont_block.clear();
-                }
             }
             frame_type::WINDOW_UPDATE => self.window_update(h, payload)?,
             frame_type::PRIORITY if (h.stream_id == 0 || payload.len() != 5) => {
@@ -527,7 +562,8 @@ where
             } else {
                 self.continue_block(h.stream_id, block);
             }
-            send_rst_stream(stream, h.stream_id, error_code::REFUSED_STREAM)?;
+            self.resets
+                .send(stream, h.stream_id, error_code::REFUSED_STREAM)?;
             return Ok(ControlFlow::Continue(()));
         }
         if block.len() > MAX_H2_HEADER_BLOCK {
@@ -574,9 +610,12 @@ where
             return Ok(ControlFlow::Continue(()));
         }
         self.cont_stream = None;
-        let trailers = std::mem::take(&mut self.cont_trailers);
-        let kept = self.streams.get_mut(&h.stream_id).filter(|_| !trailers);
-        let decoded = match kept {
+        if std::mem::take(&mut self.cont_trailers) {
+            let valid = decode_trailers(&mut self.dec, &self.cont_block, &mut self.spare.headers);
+            self.cont_block.clear();
+            return self.request_ended(stream, h.stream_id, valid?);
+        }
+        let decoded = match self.streams.get_mut(&h.stream_id) {
             Some(st) => self
                 .dec
                 .decode(&self.cont_block, &mut st.headers)
@@ -585,14 +624,10 @@ where
         };
         self.cont_block.clear();
         decoded?;
-        if trailers {
-            return self.request_ended(stream, h.stream_id);
-        }
         self.headers_complete(stream, h.stream_id)
     }
 
-    /// A header block on a stream already open carries its trailers, which end it (RFC 9113). It is
-    /// decoded only to keep the HPACK table in step: DoH reads no trailer field.
+    /// A header block on a stream already open carries its trailers, which end it (RFC 9113).
     fn trailers<S: Write>(
         &mut self,
         stream: &mut S,
@@ -611,50 +646,68 @@ where
             self.cont_trailers = true;
             return Ok(ControlFlow::Continue(()));
         }
-        decode_unkept(&mut self.dec, block, &mut self.spare.headers)?;
-        self.request_ended(stream, h.stream_id)
+        let valid = decode_trailers(&mut self.dec, block, &mut self.spare.headers)?;
+        self.request_ended(stream, h.stream_id, valid)
     }
 
-    /// Ends a request on its trailers: answers it, lets a response already sent stop waiting for
-    /// it, or refuses a stream that had ended before.
+    /// Ends a request on its trailers and answers it, with 400 if RFC 9113 does not allow them. On
+    /// a stream no longer receiving they are a closed stream's frame.
     fn request_ended<S: Write>(
         &mut self,
         stream: &mut S,
         sid: u32,
+        valid: bool,
     ) -> Result<ControlFlow<()>, H2Error> {
-        if let Some(st) = self.streams.get_mut(&sid) {
-            st.end_stream = true;
-            return self.answer(stream, sid);
-        }
-        match self.pending.get_mut(&sid) {
-            Some(response) if response.request_open => response.request_open = false,
-            _ => {
-                self.pending.remove(&sid);
-                self.send_stream_windows.remove(&sid);
-                send_rst_stream(stream, sid, error_code::STREAM_CLOSED)?;
+        match self.streams.get_mut(&sid) {
+            Some(st) if valid => {
+                st.end_stream = true;
+                return self.answer(stream, sid);
             }
+            Some(_) => {
+                self.close_stream(sid);
+                let response = AppResponse::Status(STATUS_BAD_REQUEST);
+                self.queue_response(stream, sid, response, false, false)?;
+            }
+            None => self.closed_stream_frame(stream, sid, true)?,
         }
         Ok(ControlFlow::Continue(()))
     }
 
-    /// Checks a kept stream's decoded header list against the limits, and answers the request if
-    /// its body is complete.
+    /// A frame on a stream that no longer receives: the rest of a request answered before it ended,
+    /// a frame the client sent before it read this side's RST_STREAM, which is ignored, or an error
+    /// that resets the stream.
+    fn closed_stream_frame<S: Write>(
+        &mut self,
+        stream: &mut S,
+        sid: u32,
+        end_stream: bool,
+    ) -> Result<(), H2Error> {
+        match self.pending.get_mut(&sid) {
+            Some(response) if response.request_open => response.request_open = !end_stream,
+            _ if self.resets.contains(sid) => {}
+            _ => {
+                self.pending.remove(&sid);
+                self.send_stream_windows.remove(&sid);
+                self.resets.send(stream, sid, error_code::STREAM_CLOSED)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Counts a kept stream's decoded header list against the connection's limit, and answers the
+    /// request if its body is complete. The decoder holds each list to its own limit.
     fn headers_complete<S: Write>(
         &mut self,
         stream: &mut S,
         sid: u32,
     ) -> Result<ControlFlow<()>, H2Error> {
-        let buffered_headers = self.streams.values().fold(0usize, |size, stream| {
-            size.saturating_add(stream.headers.list_size())
-        });
         let Some(st) = self.streams.get_mut(&sid) else {
             return Ok(ControlFlow::Continue(()));
         };
-        if st.headers.list_size() > MAX_H2_HEADER_BLOCK
-            || buffered_headers > MAX_H2_BUFFERED_HEADERS
-        {
+        self.buffered_headers += st.headers.list_size();
+        if self.buffered_headers > MAX_H2_BUFFERED_HEADERS {
             self.close_stream(sid);
-            send_rst_stream(stream, sid, error_code::CANCEL)?;
+            self.resets.send(stream, sid, error_code::CANCEL)?;
             return Ok(ControlFlow::Continue(()));
         }
         st.web = self
@@ -670,10 +723,17 @@ where
 
     /// Forgets a stream that is still receiving, keeping its buffers for the next one.
     fn close_stream(&mut self, sid: u32) {
-        if let Some(st) = self.streams.remove(&sid) {
+        if let Some(st) = self.take_stream(sid) {
             self.spare = st.reused();
         }
         self.send_stream_windows.remove(&sid);
+    }
+
+    fn take_stream(&mut self, sid: u32) -> Option<StreamState> {
+        let st = self.streams.remove(&sid)?;
+        self.buffered_headers -= st.headers.list_size();
+        self.buffered_requests -= st.body.len();
+        Some(st)
     }
 
     /// Buffers request body, gives the receive window back, and answers the request at its end.
@@ -683,7 +743,7 @@ where
         h: FrameHeader,
         payload: &[u8],
     ) -> Result<ControlFlow<()>, H2Error> {
-        if h.stream_id == 0 {
+        if h.stream_id & 1 == 0 || h.stream_id > self.last_client_stream {
             return Err(H2Error::Protocol);
         }
         let flow = i64::try_from(payload.len()).map_err(|_| H2Error::Protocol)?;
@@ -691,27 +751,11 @@ where
         if self.recv_conn_window < 0 {
             return Err(H2Error::Protocol);
         }
-        let buffered_requests = self.streams.values().fold(0usize, |size, stream| {
-            size.saturating_add(stream.body.len())
-        });
+        restore_connection_credit(stream, &mut self.recv_conn_window)?;
+        let ended = h.has_flag(flags::END_STREAM);
         let web_limit = self.web.map_or(0, |web| web.requests().limit());
         let Some(st) = self.streams.get_mut(&h.stream_id) else {
-            if h.stream_id & 1 == 0 || h.stream_id > self.last_client_stream {
-                return Err(H2Error::Protocol);
-            }
-            restore_receive_credit(stream, 0, flow, &mut self.recv_conn_window)?;
-            match self.pending.get_mut(&h.stream_id) {
-                // Sent before the client heard of the refusal; a request that ends here needs no
-                // stopping.
-                Some(response) if response.request_open => {
-                    response.request_open = !h.has_flag(flags::END_STREAM);
-                }
-                _ => {
-                    self.pending.remove(&h.stream_id);
-                    self.send_stream_windows.remove(&h.stream_id);
-                    send_rst_stream(stream, h.stream_id, error_code::STREAM_CLOSED)?;
-                }
-            }
+            self.closed_stream_frame(stream, h.stream_id, ended)?;
             return Ok(ControlFlow::Continue(()));
         };
         st.recv_window -= flow;
@@ -731,26 +775,22 @@ where
             }),
             None => {
                 let too_large = st.body.len().saturating_add(data.len()) > MAX_H2_BODY
-                    || buffered_requests.saturating_add(data.len()) > MAX_H2_BUFFERED_REQUESTS;
+                    || self.buffered_requests.saturating_add(data.len()) > MAX_H2_BUFFERED_REQUESTS;
                 if !too_large {
                     st.body.extend_from_slice(data);
+                    self.buffered_requests += data.len();
                 }
                 too_large.then_some(Overflow::Reset)
             }
         };
-        restore_receive_credit(stream, 0, flow, &mut self.recv_conn_window)?;
-        let ended = h.has_flag(flags::END_STREAM);
         match overflow {
-            None => {
-                restore_receive_credit(stream, h.stream_id, flow, &mut st.recv_window)?;
-                if ended {
-                    return self.answer(stream, h.stream_id);
-                }
-            }
+            // A stream that has ended needs no more credit.
+            None if ended => return self.answer(stream, h.stream_id),
+            None => restore_receive_credit(stream, h.stream_id, flow, &mut st.recv_window)?,
             Some(Overflow::Reset) => {
                 self.close_stream(h.stream_id);
                 self.pending.remove(&h.stream_id);
-                send_rst_stream(stream, h.stream_id, error_code::CANCEL)?;
+                self.resets.send(stream, h.stream_id, error_code::CANCEL)?;
             }
             // The stream's window stays spent, so little more of the body comes.
             Some(Overflow::Refused(refusal)) => {
@@ -769,7 +809,7 @@ where
         refusal: Refusal,
         request_open: bool,
     ) -> Result<(), H2Error> {
-        if let Some(st) = self.streams.remove(&sid) {
+        if let Some(st) = self.take_stream(sid) {
             self.spare = st.reused();
         }
         let response = self
@@ -783,7 +823,7 @@ where
     /// Answers the complete request on `sid`. Breaks when the handler chose not to answer: the
     /// connection then closes with nothing sent.
     fn answer<S: Write>(&mut self, stream: &mut S, sid: u32) -> Result<ControlFlow<()>, H2Error> {
-        let Some(mut st) = self.streams.remove(&sid) else {
+        let Some(mut st) = self.take_stream(sid) else {
             return Ok(ControlFlow::Continue(()));
         };
         let response = process_request(
@@ -837,7 +877,7 @@ where
                 self.pending.remove(&sid);
                 self.send_stream_windows.remove(&sid);
                 if request_open {
-                    send_rst_stream(stream, sid, error_code::NO_ERROR)?;
+                    self.resets.send(stream, sid, error_code::NO_ERROR)?;
                 }
             }
             AppResponse::Dns(answer) => {
@@ -863,7 +903,7 @@ where
                 return self.queue_reply(stream, sid, &http.status, fields, http.body, reply);
             }
             AppResponse::Reset => {
-                send_rst_stream(stream, sid, error_code::CANCEL)?;
+                self.resets.send(stream, sid, error_code::CANCEL)?;
                 self.pending.remove(&sid);
                 self.send_stream_windows.remove(&sid);
             }
@@ -896,7 +936,7 @@ where
             } else {
                 error_code::REFUSED_STREAM
             };
-            return send_rst_stream(stream, sid, code);
+            return self.resets.send(stream, sid, code);
         }
         self.block.clear();
         hpack::encode_field(&mut self.block, ":status", status);
@@ -923,7 +963,7 @@ where
         }
         self.send_stream_windows.remove(&sid);
         if reply.request_open {
-            send_rst_stream(stream, sid, error_code::NO_ERROR)?;
+            self.resets.send(stream, sid, error_code::NO_ERROR)?;
         }
         Ok(())
     }
@@ -948,7 +988,17 @@ fn add_window(current: i64, increment: u32) -> Result<i64, H2Error> {
     Ok(next)
 }
 
-/// Returns consumed receive window to both the connection and the stream.
+/// Gives the connection credit DATA spent back once half the window is spent, so the client always
+/// has at least half to send in and one WINDOW_UPDATE answers many requests.
+fn restore_connection_credit<S: Write>(stream: &mut S, window: &mut i64) -> Result<(), H2Error> {
+    let spent = INITIAL_WINDOW - *window;
+    if spent < INITIAL_WINDOW / 2 {
+        return Ok(());
+    }
+    restore_receive_credit(stream, 0, spent, window)
+}
+
+/// Gives `amount` of receive window back on stream `sid`, or on the connection when it is 0.
 fn restore_receive_credit<S: Write>(
     stream: &mut S,
     sid: u32,
@@ -977,6 +1027,7 @@ fn flush_pending<S: Write>(
     stream_windows: &mut HashMap<u32, i64>,
     conn_window: &mut i64,
     peer_max_frame: usize,
+    resets: &mut ResetStreams,
 ) -> Result<(), H2Error> {
     loop {
         let action = pending.iter().find_map(|(sid, body)| {
@@ -1011,7 +1062,7 @@ fn flush_pending<S: Write>(
         }
         stream_windows.remove(&sid);
         if pending.remove(&sid).is_some_and(|body| body.request_open) {
-            send_rst_stream(stream, sid, error_code::NO_ERROR)?;
+            resets.send(stream, sid, error_code::NO_ERROR)?;
         }
     }
     Ok(())
@@ -1032,16 +1083,20 @@ fn decode_unkept(dec: &mut Decoder, block: &[u8], scratch: &mut Fields) -> Resul
     decoded.ok_or(H2Error::Protocol)
 }
 
+/// `decode_unkept` for trailers, which DoH does not read, saying whether RFC 9113 allows them.
+fn decode_trailers(dec: &mut Decoder, block: &[u8], scratch: &mut Fields) -> Result<bool, H2Error> {
+    let valid = dec
+        .decode(block, scratch)
+        .map(|()| valid_trailer_section(scratch));
+    scratch.clear();
+    valid.ok_or(H2Error::Protocol)
+}
+
 /// A header block left undecoded leaves the HPACK table out of step with the client's, so RFC 9113
 /// ends the connection rather than the stream.
 fn undecoded_header_block<S: Write, T>(stream: &mut S, last_stream: u32) -> Result<T, H2Error> {
     send_goaway(stream, last_stream, error_code::COMPRESSION_ERROR)?;
     Err(H2Error::Protocol)
-}
-
-/// Resets one stream; the connection stays up.
-fn send_rst_stream<S: Write>(stream: &mut S, sid: u32, code: u32) -> Result<(), H2Error> {
-    send_frame(stream, frame_type::RST_STREAM, 0, sid, &code.to_be_bytes())
 }
 
 /// GET decodes the base64url `dns` parameter; POST uses the body as is. `None` means the handler

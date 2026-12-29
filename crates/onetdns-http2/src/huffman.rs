@@ -262,86 +262,102 @@ pub const CODES: [(u32, u8); 257] = [
     (0x3fffffff, 30),
 ];
 
-/// Decoding trie. Following input bits costs time proportional to code length, where a scan of the
-/// code table checks 257 entries per symbol.
-struct Trie {
-    /// Children for bits 0 and 1.
-    nodes: Vec<[Option<u32>; 2]>,
+const SHORTEST: usize = 5;
+/// EOS's length.
+const LONGEST: usize = 30;
 
-    /// Symbol ending at this node; `None` for inner nodes.
-    sym: Vec<Option<u16>>,
+/// Decoding tables. The code is canonical: the codes of one length are consecutive numbers, and the
+/// first code of each length follows the last code of the length before. Left-aligned in 32 bits,
+/// the codes of a length and of every shorter one then lie below that length's `limit`, and longer
+/// codes do not; a code's distance from the `first` code of its length finds its symbol.
+struct Canonical {
+    first: [u32; LONGEST + 1],
+    /// Where the symbols of each length start in `symbols`.
+    offset: [u16; LONGEST + 1],
+    limit: [u64; LONGEST + 1],
+    /// Symbols in code order.
+    symbols: [u16; 257],
 }
 
-impl Trie {
-    fn build() -> Trie {
-        let mut t = Trie {
-            nodes: vec![[None, None]],
-            sym: vec![None],
-        };
-        for (s, &(code, bits)) in CODES.iter().enumerate() {
-            let mut node = 0usize;
-            for i in (0..bits).rev() {
-                let bit = ((code >> i) & 1) as usize;
-                let next = t.nodes[node][bit];
-                node = match next {
-                    Some(n) => n as usize,
-                    None => {
-                        let new = t.nodes.len() as u32;
-                        t.nodes.push([None, None]);
-                        t.sym.push(None);
-                        t.nodes[node][bit] = Some(new);
-                        new as usize
-                    }
-                };
-            }
-            t.sym[node] = Some(s as u16);
-        }
-        t
+static CANONICAL: Canonical = {
+    let mut count = [0u32; LONGEST + 1];
+    let mut s = 0;
+    while s < CODES.len() {
+        let len = CODES[s].1 as usize;
+        assert!(SHORTEST <= len && len <= LONGEST);
+        count[len] += 1;
+        s += 1;
     }
-}
+    let mut first = [0u32; LONGEST + 1];
+    let mut offset = [0u16; LONGEST + 1];
+    let mut limit = [0u64; LONGEST + 1];
+    let (mut code, mut index) = (0u32, 0u16);
+    let mut len = 1;
+    while len <= LONGEST {
+        first[len] = code;
+        offset[len] = index;
+        code += count[len];
+        index += count[len] as u16;
+        limit[len] = (code as u64) << (32 - len);
+        code <<= 1;
+        len += 1;
+    }
+    // Every 32 bits begin with a code.
+    assert!(limit[LONGEST] == 1 << 32);
+    let mut symbols = [0u16; 257];
+    let mut s = 0;
+    while s < CODES.len() {
+        let (code, len) = (CODES[s].0, CODES[s].1 as usize);
+        assert!(
+            first[len] <= code && code - first[len] < count[len],
+            "not canonical"
+        );
+        symbols[offset[len] as usize + (code - first[len]) as usize] = s as u16;
+        s += 1;
+    }
+    Canonical {
+        first,
+        offset,
+        limit,
+        symbols,
+    }
+};
 
-static TRIE: std::sync::OnceLock<Trie> = std::sync::OnceLock::new();
-
-/// The most bytes `decode` appends for `input_len` bytes of input: the shortest code is 5 bits.
-pub fn max_decoded_len(input_len: usize) -> usize {
-    input_len.saturating_mul(8) / 5
-}
-
-/// Appends the decoded `input` to `out`, at most `max_decoded_len` bytes. Rejects an EOS symbol in
-/// the data, and padding that is not all ones or is longer than 7 bits; `out` may then hold part of
-/// the string.
+/// Appends the decoded `input` to `out`. Rejects an EOS symbol in the data, and padding that is not
+/// all ones or is longer than 7 bits; `out` may then hold part of the string.
 pub fn decode(out: &mut Vec<u8>, input: &[u8]) -> Option<()> {
-    let trie = TRIE.get_or_init(Trie::build);
-    let mut node = 0usize;
-    let mut tail_bits = 0u8;
-    let mut tail_value = 0u8;
-    for &byte in input {
-        for i in (0..8).rev() {
-            let bit = (byte >> i) & 1;
-            node = trie.nodes[node][bit as usize]? as usize;
-            tail_bits = tail_bits.saturating_add(1);
-            tail_value = (tail_value << 1) | bit;
-            if let Some(symbol) = trie.sym[node] {
-                if symbol == 256 {
-                    return None;
-                }
-                out.push(symbol as u8);
-                node = 0;
-                tail_bits = 0;
-                tail_value = 0;
-            }
+    let table = &CANONICAL;
+    // Input bits not yet decoded, from the top, and zeros below them.
+    let (mut acc, mut bits) = (0u64, 0u32);
+    let mut bytes = input.iter();
+    loop {
+        while bits <= 56 {
+            let Some(&byte) = bytes.next() else {
+                break;
+            };
+            acc |= u64::from(byte) << (56 - bits);
+            bits += 8;
         }
-    }
-    if node != 0 {
-        if tail_bits == 0 || tail_bits > 7 {
+        if bits == 0 {
+            return Some(());
+        }
+        let window = acc >> 32;
+        let len = (SHORTEST..LONGEST)
+            .find(|&len| window < table.limit[len])
+            .unwrap_or(LONGEST);
+        if len > bits as usize {
+            // No code ends in the bits left, so they are padding: at most 7 bits, all ones.
+            return (bits <= 7 && acc >> (64 - bits) == (1 << bits) - 1).then_some(());
+        }
+        let rank = (window >> (32 - len)) as usize - table.first[len] as usize;
+        let symbol = table.symbols[usize::from(table.offset[len]) + rank];
+        if symbol == 256 {
             return None;
         }
-        let expected = (1u16 << tail_bits) - 1;
-        if u16::from(tail_value) != expected {
-            return None;
-        }
+        out.push(symbol as u8);
+        acc <<= len;
+        bits -= len as u32;
     }
-    Some(())
 }
 
 /// The bytes `encode` appends for `input`.
@@ -432,12 +448,42 @@ mod tests {
         }
     }
 
+    /// Bit by bit against the code table, which is what decoding means.
+    fn reference(input: &[u8]) -> Option<Vec<u8>> {
+        let mut out = Vec::new();
+        let (mut code, mut len) = (0u32, 0u8);
+        for i in 0..input.len() * 8 {
+            code = code << 1 | u32::from(input[i / 8] >> (7 - i % 8) & 1);
+            len += 1;
+            if let Some(symbol) = CODES.iter().position(|&known| known == (code, len)) {
+                if symbol == 256 {
+                    return None;
+                }
+                out.push(symbol as u8);
+                (code, len) = (0, 0);
+            }
+        }
+        (len <= 7 && code == (1 << len) - 1).then_some(out)
+    }
+
     #[test]
-    /// '0' has one of the 5-bit codes, the shortest.
-    fn the_decoded_length_bound_is_reached_by_the_shortest_codes() {
-        let zeros = encoded(&[b'0'; 80]);
-        assert_eq!(zeros.len(), 50);
-        assert_eq!(decoded(&zeros).unwrap().len(), max_decoded_len(zeros.len()));
+    fn decodes_as_the_code_table_does() {
+        let mut seed = 0x9e37_79b9u32;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        // 'a', then EOS in the data.
+        let eos = vec![0x1f, 0xff, 0xff, 0xff, 0xff];
+        assert_eq!((decoded(&eos), reference(&eos)), (None, None));
+        for round in 0..4000 {
+            let text: Vec<u8> = (0..next() % 64).map(|_| next() as u8).collect();
+            // Arbitrary bytes often end in a partial code that is not padding.
+            let input = if round % 2 == 0 { encoded(&text) } else { text };
+            assert_eq!(decoded(&input), reference(&input), "{input:02x?}");
+        }
     }
 
     #[test]
