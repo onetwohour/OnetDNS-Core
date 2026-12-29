@@ -41,7 +41,7 @@ pub(crate) fn read_frame<S: Read>(stream: &mut S) -> Result<(FrameHeader, Vec<u8
 }
 
 /// A TLS record carries at most this much plaintext.
-const RECORD: usize = 16 * 1024;
+pub(crate) const RECORD: usize = 16 * 1024;
 
 /// Frames queued for the peer, and the stream they go out on. They leave together before the
 /// connection next reads, so an answer and the window updates for its request share a TLS record

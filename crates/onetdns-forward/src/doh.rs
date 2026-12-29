@@ -20,10 +20,15 @@ pub(crate) struct DohConn {
     pub(crate) rtt_hint: Duration,
 }
 
-/// The status `peer` answered a request with, or the request lost with the connection.
-pub(crate) fn status_or_lost(peer: &str, error: H2Error) -> Result<u16, Lost> {
+/// The status `peer` answered a request with, why this side gave up that request alone, or the
+/// request lost with the connection.
+pub(crate) fn status_or_lost(
+    peer: &str,
+    error: H2Error,
+) -> Result<Result<u16, ForwardError>, Lost> {
     let error = match error {
-        H2Error::BadStatus(status) => return Ok(status),
+        H2Error::BadStatus(status) => return Ok(Ok(status)),
+        H2Error::NoRoom => return Ok(Err(ForwardError::Busy)),
         H2Error::Refused => {
             let error = ForwardError::Io(format!("{peer} left the request unprocessed"));
             return Err(Lost::unprocessed(error));
@@ -249,8 +254,8 @@ pub(crate) fn arm_probe(conn: &mut DohConn, deadline: Instant) {
         .set_deadline(probe_deadline);
 }
 
-/// An outer Err means the connection is unusable. An inner Err means the server answered this query
-/// alone with an error status, and the connection is still good.
+/// An outer Err means the connection is unusable. An inner Err means this query alone failed and
+/// the connection is still good.
 fn roundtrip(
     conn: &mut DohConn,
     server_name: &str,
@@ -270,10 +275,10 @@ fn roundtrip(
     let (body, age) = match answer {
         Ok(answer) => answer,
         Err(error) => {
-            let status = status_or_lost("DoH server", error)?;
-            return Ok(Err(ForwardError::Io(format!(
-                "DoH non-200 status: {status}"
-            ))));
+            return Ok(Err(match status_or_lost("DoH server", error)? {
+                Ok(status) => ForwardError::Io(format!("DoH non-200 status: {status}")),
+                Err(error) => error,
+            }));
         }
     };
     let mut resp = Message::parse(&body).map_err(|_| ForwardError::BadResponse)?;

@@ -5,15 +5,17 @@ mod copy;
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
-use std::io::BufReader;
-use std::path::PathBuf;
+use std::io::{BufReader, Read, Seek};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use onetdns_config::Config;
+use onetdns_core::fs::unnamed_copy;
 use onetdns_core::{unix_now, MutexExt, SnapshotCell, Uptime};
 use onetdns_filter::presets::{PARENTAL_LISTS, SAFE_BROWSING_LISTS};
+use onetdns_filter::MAX_LIST_BYTES;
 
 use self::copy::{Header, Summary, Validators};
 use super::builds::{BuildTurn, FilterBuilds};
@@ -222,7 +224,7 @@ impl SourceStore {
         })
     }
 
-    pub(super) fn dir(&self) -> Option<&std::path::Path> {
+    pub(super) fn dir(&self) -> Option<&Path> {
         self.dir.as_deref()
     }
 
@@ -361,11 +363,10 @@ impl SourceStore {
 }
 
 /// A downloaded list that is not saved yet.
-struct Download(Fetched);
-
-enum Fetched {
+enum Download {
+    /// On disk, since a list may be larger than memory.
     New {
-        list: String,
+        list: File,
         summary: Summary,
         validators: Validators,
     },
@@ -374,35 +375,6 @@ enum Fetched {
         sent: Validators,
         validators: Validators,
     },
-}
-
-impl Download {
-    fn from_response(
-        kind: Kind,
-        sent: Validators,
-        response: onetdns_http::Resp,
-    ) -> Result<Self, String> {
-        // Only a request that described a copy can be told that nothing changed.
-        if response.status == 304 && !sent.is_empty() {
-            return Ok(Self(Fetched::Unchanged {
-                validators: sent.refreshed(&response),
-                sent,
-            }));
-        }
-        if !(200..300).contains(&response.status) {
-            return Err(format!(
-                "The list server answered with HTTP status {}",
-                response.status
-            ));
-        }
-        let validators = Validators::from_response(&response);
-        let list = response.into_string().map_err(|error| error.to_string())?;
-        Ok(Self(Fetched::New {
-            summary: copy::summarize(kind, list.as_bytes())?,
-            list,
-            validators,
-        }))
-    }
 }
 
 /// The right to fetch one list, which one job has at a time.
@@ -416,25 +388,57 @@ impl Claim {
     fn fetch(&self, stop: &Arc<AtomicBool>) -> Result<Download, String> {
         let sent = self.validators();
         let response = sent
-            .apply(onetdns_http::get(
-                &self.source.url,
-                Some(DOWNLOAD_TIMEOUT),
-                onetdns_filter::MAX_LIST_BYTES,
-            ))
+            .apply(onetdns_http::get(&self.source.url, Some(DOWNLOAD_TIMEOUT)))
             .resolver(self.store.resolver.clone())
             .deny_private_targets()
             .stop_on(stop.clone())
             .call()
             .map_err(|error| format!("Could not download the list: {error}"))?;
-        Download::from_response(self.source.kind, sent, response)
+        self.receive(sent, response)
+    }
+
+    /// Takes the answer to a request that sent the validators `sent`.
+    fn receive(&self, sent: Validators, response: onetdns_http::Resp) -> Result<Download, String> {
+        // Only a request that described a copy can be told that nothing changed.
+        if response.status == 304 && !sent.is_empty() {
+            return Ok(Download::Unchanged {
+                validators: sent.refreshed(&response),
+                sent,
+            });
+        }
+        if !(200..300).contains(&response.status) {
+            return Err(format!(
+                "The list server answered with HTTP status {}",
+                response.status
+            ));
+        }
+        let failed = |error: std::io::Error| format!("Could not download the list: {error}");
+        let validators = Validators::from_response(&response);
+        let dir = self.dir()?;
+        // A longer list is cut where `summarize` still refuses it.
+        let mut list = std::fs::create_dir_all(dir)
+            .and_then(|()| unnamed_copy(dir, response.body.take(MAX_LIST_BYTES + 1)))
+            .map_err(failed)?;
+        let summary = copy::summarize(self.source.kind, BufReader::new(&list))?;
+        list.rewind().map_err(failed)?;
+        Ok(Download::New {
+            list,
+            summary,
+            validators,
+        })
+    }
+
+    fn dir(&self) -> Result<&Path, String> {
+        self.store
+            .dir()
+            .ok_or_else(|| "Lists cannot be saved without a configuration file path".to_string())
     }
 
     /// Those of the copy. Without a usable copy a 304 would leave nothing to use, so none are sent.
     fn validators(&self) -> Validators {
         let usable = self.store.status(&self.source).saved.is_some();
         self.store
-            .dir
-            .as_ref()
+            .dir()
             .filter(|_| usable)
             .map(|dir| dir.join(self.source.file_name()))
             .and_then(|path| copy::open(&path, &self.source.url_line()).ok())
@@ -446,16 +450,11 @@ impl Claim {
     /// changed.
     fn commit(&self, _turn: &BuildTurn<'_>, download: Download) -> Result<bool, String> {
         let failed = |error: std::io::Error| format!("Could not save the list: {error}");
-        let dir =
-            self.store.dir.as_ref().ok_or_else(|| {
-                "Lists cannot be saved without a configuration file path".to_string()
-            })?;
-        std::fs::create_dir_all(dir).map_err(failed)?;
-        let path = dir.join(self.source.file_name());
+        let path = self.dir()?.join(self.source.file_name());
         let url_line = self.source.url_line();
         let updated_unix = unix_now();
-        let new = match download.0 {
-            Fetched::New {
+        let new = match download {
+            Download::New {
                 list,
                 summary,
                 validators,
@@ -464,10 +463,10 @@ impl Claim {
                     updated_unix,
                     validators,
                 };
-                copy::write(&path, &url_line, &header, list.as_bytes()).map_err(failed)?;
+                copy::write(&path, &url_line, &header, list).map_err(failed)?;
                 Some(summary)
             }
-            Fetched::Unchanged { sent, validators } => {
+            Download::Unchanged { sent, validators } => {
                 let (header, list) = copy::open(&path, &url_line).map_err(failed)?;
                 if header.validators != sent {
                     return Err("The saved copy changed during the download".to_string());

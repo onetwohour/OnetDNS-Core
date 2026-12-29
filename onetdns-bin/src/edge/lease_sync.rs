@@ -72,16 +72,14 @@ fn send(
     resolver: &onetdns_http::HostResolver,
     body: &str,
 ) -> Result<Answer, String> {
-    // The answer is a count or the reason the peer refused this request; a reason longer than the
-    // request is cut.
-    let response = onetdns_http::post(url, Some(Duration::from_secs(3)), body.len() as u64)
+    let response = onetdns_http::post(url, Some(Duration::from_secs(3)))
         .header("Authorization", &format!("Bearer {token}"))
         .header("Content-Type", "application/json")
         .resolver(resolver.clone())
         .body_string(body)
         .call()
         .map_err(|error| error.to_string())?;
-    answer(response.status, &response.body)
+    answer(response)
 }
 
 /// How a peer answered one request.
@@ -91,15 +89,15 @@ enum Answer {
     TooLarge,
 }
 
-fn answer(status: u16, body: &[u8]) -> Result<Answer, String> {
-    match status {
+fn answer(response: onetdns_http::Resp) -> Result<Answer, String> {
+    match response.status {
         200..=299 => Ok(Answer::Took),
         413 => Ok(Answer::TooLarge),
-        _ => {
-            let error = std::str::from_utf8(body)
-                .ok()
-                .and_then(|text| json::parse(text).ok())
-                .and_then(|reply| reply.get("error")?.as_str().map(str::to_owned));
+        status => {
+            let reply = response.into_json().ok();
+            let error = reply
+                .as_ref()
+                .and_then(|reply| reply.get("error")?.as_str());
             Err(match error {
                 Some(error) => format!("HTTP {status}: {error}"),
                 None => format!("HTTP {status}"),

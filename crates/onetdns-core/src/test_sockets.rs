@@ -40,6 +40,28 @@ pub fn answer_once(response: &'static [u8]) -> SocketAddr {
     addr
 }
 
+/// Interrupts whatever `waiter` waits for every 10 ms, until it ends or `limit` passes.
+#[cfg(unix)]
+pub fn interrupt<T>(waiter: &std::thread::JoinHandle<T>, limit: Duration) {
+    use std::os::unix::thread::JoinHandleExt;
+
+    extern "C" fn ignore(_: libc::c_int) {}
+    // SAFETY: a handler that does nothing, for a signal no other test sends. Without SA_RESTART,
+    // whatever the thread waits for fails with EINTR when it runs.
+    unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = ignore as *const () as libc::sighandler_t;
+        libc::sigemptyset(&mut action.sa_mask);
+        libc::sigaction(libc::SIGUSR1, &action, std::ptr::null_mut());
+    }
+    let until = std::time::Instant::now() + limit;
+    while !waiter.is_finished() && std::time::Instant::now() < until {
+        // SAFETY: the thread is not joined yet, so its ID is still valid.
+        unsafe { libc::pthread_kill(waiter.as_pthread_t(), libc::SIGUSR1) };
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 fn arm(stream: TcpStream) -> TcpStream {
     stream.set_read_timeout(Some(DEADLINE)).unwrap();
     stream.set_write_timeout(Some(DEADLINE)).unwrap();

@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use onetdns_config::Config;
 use onetdns_core::Uptime;
-use onetdns_filter::services::{self, Catalog, MAX_CATALOG_BYTES};
-use onetdns_http::HostResolver;
+use onetdns_filter::services::{self, Catalog};
+use onetdns_http::{HostResolver, HttpError};
 
 use super::sources::Failure;
 
@@ -78,14 +78,12 @@ pub(crate) fn load_cache(cache_dir: Option<&Path>) {
     let Some(path) = cache_dir.map(|dir| dir.join(CACHE_FILE)) else {
         return;
     };
-    let text = match std::fs::metadata(&path) {
+    let text = match std::fs::read_to_string(&path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
-        Ok(meta) if meta.len() > MAX_CATALOG_BYTES as u64 => {
-            Err("the file is larger than a catalog can be".to_string())
-        }
-        _ => std::fs::read_to_string(&path).map_err(|error| error.to_string()),
+        text => text,
     };
     if let Err(error) = text
+        .map_err(|error| error.to_string())
         .and_then(|text| Catalog::parse(&text))
         .and_then(services::adopt)
     {
@@ -104,26 +102,27 @@ fn fetch(
     cache_dir: Option<&Path>,
     stop: &Arc<AtomicBool>,
 ) -> Result<bool, String> {
-    let response = onetdns_http::get(CATALOG_URL, Some(FETCH_TIMEOUT), MAX_CATALOG_BYTES as u64)
+    let failed = |error: HttpError| format!("Could not download the service catalog: {error}");
+    let response = onetdns_http::get(CATALOG_URL, Some(FETCH_TIMEOUT))
         .resolver(resolver.clone())
         .deny_private_targets()
         .stop_on(stop.clone())
         .call()
-        .map_err(|error| format!("Could not download the service catalog: {error}"))?;
+        .map_err(failed)?;
     if response.status != 200 {
         return Err(format!(
             "The service catalog download answered with HTTP status {}",
             response.status
         ));
     }
-    let text = String::from_utf8(response.body)
-        .map_err(|_| "The service catalog is not UTF-8 text".to_string())?;
-    let catalog = Catalog::parse(&text)?;
+    let received = response.into_json().map_err(failed)?;
+    let catalog = Catalog::from_json(&received)?;
     let revision = catalog.revision;
     if !services::adopt(catalog)? {
         return Ok(false);
     }
     if let Some(dir) = cache_dir {
+        let text = received.to_text();
         if let Err(error) = std::fs::create_dir_all(dir)
             .and_then(|()| crate::atomic_file::atomic_write(&dir.join(CACHE_FILE), text.as_bytes()))
         {

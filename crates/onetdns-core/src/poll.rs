@@ -456,17 +456,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn signals_during_a_wait_do_not_start_its_timeout_over() {
-        use std::os::unix::thread::JoinHandleExt;
-
-        extern "C" fn ignore(_: libc::c_int) {}
-        // SAFETY: a handler that does nothing, for a signal no other test sends. Whenever a handler
-        // runs, poll fails with EINTR, SA_RESTART or not.
-        unsafe {
-            let mut action: libc::sigaction = std::mem::zeroed();
-            action.sa_sigaction = ignore as *const () as libc::sighandler_t;
-            libc::sigemptyset(&mut action.sa_mask);
-            libc::sigaction(libc::SIGUSR1, &action, std::ptr::null_mut());
-        }
         let timeout = Duration::from_millis(200);
         let socket = crate::udp::bind(([127, 0, 0, 1], 0)).unwrap();
         let waiter = std::thread::spawn(move || {
@@ -475,12 +464,7 @@ mod tests {
             started.elapsed()
         });
         // A wait that starts over at each signal is still waiting when these stop.
-        let until = Instant::now() + timeout * 20;
-        while !waiter.is_finished() && Instant::now() < until {
-            // SAFETY: the thread is not joined yet, so its ID is still valid.
-            unsafe { libc::pthread_kill(waiter.as_pthread_t(), libc::SIGUSR1) };
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        crate::test_sockets::interrupt(&waiter, timeout * 20);
         let waited = waiter.join().unwrap();
         assert!(
             waited < timeout * 10,

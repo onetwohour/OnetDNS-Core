@@ -408,16 +408,14 @@ impl<S: SocketTimeouts> DeadlineTcp<S> {
             left
         })
     }
+}
 
-    /// Restarts a timed-out wait that ended before the deadline: one cut short to check the flags,
-    /// or a socket timeout that ended slightly early. If a stop flag was set meanwhile, the next wait
-    /// ends with ConnectionAborted.
-    fn waits_again(&self, error: &io::Error, deadline: Instant) -> bool {
-        matches!(
-            error.kind(),
-            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
-        ) && Instant::now() < deadline
-    }
+/// The next wait reports a passed deadline or a stop, so neither depends on how this one ended.
+fn waits_again(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+    )
 }
 
 impl<S: Read + SocketTimeouts> Read for DeadlineTcp<S> {
@@ -426,7 +424,7 @@ impl<S: Read + SocketTimeouts> Read for DeadlineTcp<S> {
             let wait = self.wait(self.read_deadline())?;
             self.stream.set_read_timeout(Some(wait))?;
             match self.stream.read(buf) {
-                Err(error) if self.waits_again(&error, self.read_deadline()) => {}
+                Err(error) if waits_again(&error) => {}
                 result => {
                     if matches!(result, Ok(n) if n > 0) {
                         if let Some(request) = self.request.take() {
@@ -449,7 +447,7 @@ impl<S: Write + SocketTimeouts> Write for DeadlineTcp<S> {
                 .stream
                 .send_by(&[IoSlice::new(buf)], Instant::now() + wait)
             {
-                Err(error) if self.waits_again(&error, self.deadline) => {}
+                Err(error) if waits_again(&error) => {}
                 result => return result,
             }
         }
@@ -530,6 +528,21 @@ mod tests {
             matches!(&read, Err(error) if error.kind() == io::ErrorKind::ConnectionReset),
             "닫힌 연결이 RST 로 끝나지 않았습니다: {read:?}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_signal_does_not_fail_a_read() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        let wait = Duration::from_millis(200);
+        let reader = std::thread::spawn(move || {
+            DeadlineTcp::new(server, Instant::now() + wait).read(&mut [0; 1])
+        });
+        crate::test_sockets::interrupt(&reader, wait * 20);
+        let error = reader.join().unwrap().unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
     }
 
     #[test]
@@ -621,10 +634,7 @@ mod tests {
         let mut stream = DeadlineTcp::connect(addr, started + Duration::from_millis(120)).unwrap();
         let mut bytes = [0u8; 10];
         let error = stream.read_exact(&mut bytes).unwrap_err();
-        assert!(matches!(
-            error.kind(),
-            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
-        ));
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
         assert!(started.elapsed() < Duration::from_millis(500));
         peer.join().unwrap();
     }
@@ -639,10 +649,7 @@ mod tests {
             .stop_on(Arc::new(AtomicBool::new(false)));
         let mut bytes = [0u8; 10];
         let error = stream.read_exact(&mut bytes).unwrap_err();
-        assert!(matches!(
-            error.kind(),
-            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
-        ));
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
         assert!(started.elapsed() < Duration::from_millis(500));
         peer.join().unwrap();
     }
@@ -690,7 +697,6 @@ mod tests {
     }
 
     #[test]
-    /// Callers tell a timeout from other failures by the deadline having passed.
     fn a_socket_timeout_ending_before_the_deadline_waits_again() {
         // Times out once before the deadline, as a socket timeout can.
         struct EarlyTimeout(bool);

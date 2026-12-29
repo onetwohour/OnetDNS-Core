@@ -45,18 +45,16 @@ fn invalid(why: &str) -> io::Error {
 /// Opens the copy saved under `url_line` and reads its header. The reader is left at the list.
 pub(super) fn open(path: &Path, url_line: &str) -> io::Result<(Header, BufReader<File>)> {
     let mut reader = BufReader::new(File::open(path)?);
-    // The URL line and one response head after it: the validators came from one, and a header that
-    // runs longer only loses them.
-    let mut left = (url_line.len() + onetdns_http::MAX_HEADER_BYTES) as u64;
     let mut lines = Vec::new();
     loop {
         let mut line = Vec::new();
-        let read = reader.by_ref().take(left).read_until(b'\n', &mut line)?;
-        if !line.starts_with(HEADER_PREFIX.as_bytes()) {
+        let mut start = reader.by_ref().take(HEADER_PREFIX.len() as u64);
+        let read = start.read_until(b'\n', &mut line)?;
+        if line != HEADER_PREFIX.as_bytes() {
             reader.seek_relative(-(read as i64))?;
             break;
         }
-        left -= read as u64;
+        reader.read_until(b'\n', &mut line)?;
         lines.push(String::from_utf8(line).map_err(|_| invalid("The header is not UTF-8"))?);
     }
     let mut lines = lines.iter().map(|line| line.trim_end_matches(['\r', '\n']));
@@ -90,7 +88,7 @@ pub(super) fn write(
     list: impl Read,
 ) -> io::Result<()> {
     let header = header.text(url_line);
-    let room = MAX_LIST_BYTES - header.len() as u64;
+    let room = MAX_LIST_BYTES.saturating_sub(header.len() as u64);
     // Windows does not replace an open file, so `list`, which may read the old copy, has to be
     // closed when this returns.
     atomic_write_with(path, false, move |file| {
@@ -191,7 +189,7 @@ pub(super) struct Validators {
 
 impl Validators {
     pub(super) fn from_response(response: &onetdns_http::Resp) -> Self {
-        let value = |name| header_value(&response.header(name)?);
+        let value = |name| header_value(response.header(name)?);
         Self {
             etag: value("etag"),
             last_modified: value("last-modified"),
@@ -271,20 +269,24 @@ mod tests {
     }
 
     #[test]
-    /// The first line of a list can be longer than a header may be.
-    fn a_header_ends_at_the_first_other_line_however_long_that_is() {
+    fn a_header_ends_at_the_first_other_line_however_long_the_lines_are() {
         let dir = ScratchDir::new();
         let path = dir.join("long.list");
+        let long = "a".repeat(20_000);
         let header = Header {
             updated_unix: 7,
-            validators: Validators::default(),
+            validators: Validators {
+                etag: Some(long.clone()),
+                last_modified: None,
+            },
         };
-        let list = format!("||{}^\n", "a".repeat(2 * onetdns_http::MAX_HEADER_BYTES));
-        write(&path, URL_LINE, &header, list.as_bytes()).unwrap();
-        let (_, mut reader) = open(&path, URL_LINE).unwrap();
-        let mut rest = String::new();
-        reader.read_to_string(&mut rest).unwrap();
-        assert!(rest == list, "목록의 첫 줄을 잃었습니다");
+        for list in [format!("||{long}^\n"), "# onetdns\n".into(), "#".into()] {
+            write(&path, URL_LINE, &header, list.as_bytes()).unwrap();
+            let (read, reader) = open(&path, URL_LINE).unwrap();
+            assert!(read == header, "머리를 잃었습니다");
+            let rest = io::read_to_string(reader).unwrap();
+            assert!(rest == list, "목록의 첫 줄을 잃었습니다");
+        }
     }
 
     #[test]

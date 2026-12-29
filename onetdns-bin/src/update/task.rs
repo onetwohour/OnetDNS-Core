@@ -173,10 +173,10 @@ pub(crate) fn install_release(
     file_runs: &dyn Fn() -> Result<(), String>,
 ) -> Result<Swapped, String> {
     apply::ready_to_apply()
-        .and_then(|()| release::download(release, resolver))
+        .and_then(|dir| release::download(release, dir, resolver))
         .and_then(|executable| {
             file_runs()?;
-            apply::apply(&executable, &release.asset.sha256, &release.version, config)
+            apply::apply(executable, &release.asset.sha256, &release.version, config)
         })
         .inspect_err(|error| {
             onetdns_core::warn!(

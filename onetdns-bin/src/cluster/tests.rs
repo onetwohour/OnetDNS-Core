@@ -932,7 +932,8 @@ fn a_node_stops_under_the_config_lock_while_an_entry_waits_for_it() {
                 .and_then(Json::as_u64)
                 .unwrap()
         };
-        index("commit_index") > index("last_applied")
+        // The first entry is the leader's own.
+        index("commit_index") == 2 && index("last_applied") == 1
     };
     assert!(within(committed), "항목이 커밋되지 않았습니다");
     // Lets the apply thread reach the wait, so the stop has to wake it.
@@ -1111,8 +1112,11 @@ fn a_peer_answering_ok_is_healthy() {
 /// Whether `done` comes true within ten seconds, far longer than any of these waits takes.
 fn within(done: impl Fn() -> bool) -> bool {
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while !done() && std::time::Instant::now() < deadline {
+    while !done() {
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
         std::thread::sleep(Duration::from_millis(1));
     }
-    done()
+    true
 }

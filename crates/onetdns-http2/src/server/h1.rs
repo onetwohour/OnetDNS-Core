@@ -18,6 +18,7 @@ use super::{
     ALLOWED_METHODS, MAX_DNS_MESSAGE, STATUS_BAD_GATEWAY, STATUS_BAD_REQUEST,
     STATUS_CONTENT_TOO_LARGE, STATUS_METHOD_NOT_ALLOWED, STATUS_UNSUPPORTED_MEDIA_TYPE,
 };
+use crate::wire::RECORD;
 use crate::H2Error;
 
 /// Fallback for clients that did not negotiate h2 in ALPN.
@@ -164,25 +165,16 @@ where
             .as_deref()
             .filter(|_| head.method == b"POST" && head.content_type == Some(kind))
     };
-    match route_ohttp(
-        head.method,
-        head.target,
-        body_of(Media::OhttpRequest),
-        ohttp,
-    ) {
+    let (method, target) = (head.method, head.target);
+    let route = route_ohttp(method, target, body_of(Media::OhttpRequest), ohttp).or_else(|| {
+        let message = body_of(Media::Oblivious);
+        route_oblivious(method, target, message, expected_path, oblivious)
+    });
+    match route {
         Route::Doh => {}
-        Route::Respond(response) => return write_h1_app_response(stream, response),
-        Route::Drop => return Ok(()),
-    }
-    match route_oblivious(
-        head.method,
-        head.target,
-        body_of(Media::Oblivious),
-        expected_path,
-        oblivious,
-    ) {
-        Route::Doh => {}
-        Route::Respond(response) => return write_h1_app_response(stream, response),
+        Route::Respond(response) => {
+            return write_h1_app_response(stream, response, Share::new(doh_budget()))
+        }
         Route::Drop => return Ok(()),
     }
     let Some(token) = token else {
@@ -360,16 +352,18 @@ fn write_h1_response<S: Write>(stream: &mut S, body: &[u8], max_age: u32) -> Res
     write_h1(stream, "200", fields.into_iter(), body)
 }
 
-fn write_h1_app_response<S: Write>(stream: &mut S, response: AppResponse) -> Result<(), H2Error> {
+fn write_h1_app_response<S: Write>(
+    stream: &mut S,
+    response: AppResponse,
+    paid: Share,
+) -> Result<(), H2Error> {
     match response {
         AppResponse::Status(status) => write_h1_status(stream, status),
         AppResponse::Dns(answer) => write_h1_response(stream, &answer.body, answer.max_age),
-        AppResponse::Http(reply) => write_h1(
-            stream,
-            &reply.status,
-            field_pairs(&reply.fields),
-            &reply.body,
-        ),
+        AppResponse::Http(reply) => match Buffer::adopt(paid, reply.body) {
+            Ok(body) => write_h1(stream, &reply.status, field_pairs(&reply.fields), &body),
+            Err(_) => write_h1_status(stream, "503"),
+        },
         // Every HTTP/1.1 response here closes the connection, which then carries nothing else.
         AppResponse::Reset => Ok(()),
     }
@@ -381,8 +375,8 @@ fn write_h1_status<S: Write>(stream: &mut S, status: &str) -> Result<(), H2Error
     write_h1(stream, status, allow.into_iter(), &[])
 }
 
-/// Writes a response that closes the connection. It goes out in one write, because a TLS stream
-/// seals each write in records of its own.
+/// Writes a response that closes the connection. The head and as much of the body as fills a TLS
+/// record go out in one write, because a TLS stream seals each write in records of its own.
 fn write_h1<'f, S: Write>(
     stream: &mut S,
     status: &str,
@@ -393,17 +387,16 @@ fn write_h1<'f, S: Write>(
     let last = [("Content-Length", length.as_str()), ("Connection", "close")];
     let reason = reason(status);
     let line = |(name, value): (&str, &str)| name.len() + ": ".len() + value.len() + 2;
-    let mut response = Vec::with_capacity(
-        "HTTP/1.1 ".len()
-            + status.len()
-            + 1
-            + reason.len()
-            + 2
-            + fields.clone().map(line).sum::<usize>()
-            + last.into_iter().map(line).sum::<usize>()
-            + 2
-            + body.len(),
-    );
+    let head = "HTTP/1.1 ".len()
+        + status.len()
+        + 1
+        + reason.len()
+        + 2
+        + fields.clone().map(line).sum::<usize>()
+        + last.into_iter().map(line).sum::<usize>()
+        + 2;
+    let (beside, rest) = body.split_at(body.len().min(RECORD.saturating_sub(head)));
+    let mut response = Vec::with_capacity(head + beside.len());
     for part in ["HTTP/1.1 ", status, " ", reason, "\r\n"] {
         response.extend_from_slice(part.as_bytes());
     }
@@ -415,8 +408,11 @@ fn write_h1<'f, S: Write>(
     fields.for_each(&mut put);
     last.into_iter().for_each(put);
     response.extend_from_slice(b"\r\n");
-    response.extend_from_slice(body);
-    stream.write_all(&response).map_err(|_| H2Error::Io)
+    response.extend_from_slice(beside);
+    stream
+        .write_all(&response)
+        .and_then(|()| stream.write_all(rest))
+        .map_err(|_| H2Error::Io)
 }
 
 /// The reason phrase after a status code. Clients read only the code.

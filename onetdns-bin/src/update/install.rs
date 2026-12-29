@@ -131,6 +131,10 @@ impl Install {
         &self.path
     }
 
+    pub(crate) fn dir(&self) -> &Path {
+        &self.dir
+    }
+
     /// `executable` appends the extension back.
     fn sibling(&self, suffix: &str, executable: bool) -> PathBuf {
         let mut name = self.stem.clone();
@@ -244,8 +248,13 @@ impl Install {
     /// file capabilities, since an update cannot reproduce such install steps. On Windows the file
     /// takes the directory's inherited ACL.
     ///
-    /// Returns the SHA-256 of the written file.
-    pub(crate) fn stage(&self, _lock: &UpdateLock, executable: &[u8]) -> Result<[u8; 32], String> {
+    /// Leaves no .new that does not read back as `sha256`.
+    pub(crate) fn stage(
+        &self,
+        lock: &UpdateLock,
+        mut executable: impl Read,
+        sha256: &[u8; 32],
+    ) -> Result<(), String> {
         let staged = self.staged();
         let attributes = InstalledAttributes::read(&self.path)?;
         remove_if_present(&staged).map_err(|error| {
@@ -263,23 +272,20 @@ impl Install {
                 options.mode(0o600);
             }
             let mut file = options.open(&staged)?;
-            file.write_all(executable)?;
+            io::copy(&mut executable, &mut file)?;
             attributes.apply(&file)?;
             file.sync_all()
         })();
-        if let Err(error) = written {
-            let _ = std::fs::remove_file(&staged);
-            return Err(format!(
-                "Could not write the new executable to {}: {error}",
-                staged.display()
-            ));
-        }
-        sha256_file(&staged).map_err(|error| {
-            format!(
-                "Could not read back the new executable {}: {error}",
-                staged.display()
-            )
-        })
+        let checked = match written.and_then(|()| sha256_file(&staged)) {
+            Ok(found) if found == *sha256 => return Ok(()),
+            Ok(_) => "it does not match the SHA-256 in the update manifest".to_string(),
+            Err(error) => error.to_string(),
+        };
+        self.discard_staged(lock);
+        Err(format!(
+            "Could not write the new executable to {}: {checked}",
+            staged.display()
+        ))
     }
 
     /// Running processes keep the old image. Unix hard-links the install path to .previous and
@@ -636,6 +642,7 @@ mod tests {
     use super::*;
     use crate::update::scratch::install_in;
     use onetdns_core::test_scratch::ScratchDir;
+    use sha2::{Digest, Sha256};
 
     #[test]
     /// On Windows, only the executable siblings end in .exe.
@@ -777,6 +784,27 @@ mod tests {
         );
     }
 
+    fn stage(install: &Install, lock: &UpdateLock, executable: &[u8]) -> Result<(), String> {
+        install.stage(lock, executable, &Sha256::digest(executable).into())
+    }
+
+    #[test]
+    fn a_staged_executable_must_match_the_manifest() {
+        let scratch = ScratchDir::new();
+        let install = install_in(&scratch);
+        std::fs::write(install.path(), b"old").expect("이전 파일");
+        let lock = install.lock(Duration::ZERO).expect("잠금");
+        let expected = Sha256::digest(b"new").into();
+        for received in [b"nEw".as_slice(), b"ne", b"new!"] {
+            assert!(install.stage(&lock, received, &expected).is_err());
+            assert!(
+                !install.staged().exists(),
+                "확인하지 못한 파일을 남겼습니다"
+            );
+        }
+        install.stage(&lock, &b"new"[..], &expected).expect(".new");
+    }
+
     /// A process actually running from the install path. The swap only means something against a
     /// running image: Windows cannot delete a running file, and Unix cannot write one.
     struct Running(std::process::Child);
@@ -844,8 +872,7 @@ mod tests {
 
         let lock = install.lock(Duration::ZERO).expect("잠금");
         let new_bytes = b"new executable bytes".to_vec();
-        let staged = install.stage(&lock, &new_bytes).expect(".new 쓰기");
-        assert_eq!(staged, sha256_file(&install.staged()).expect(".new 해시"));
+        stage(&install, &lock, &new_bytes).expect(".new 쓰기");
         install.swap(&lock).expect("맞바꾸기");
         assert_eq!(std::fs::read(install.path()).expect("설치 경로"), new_bytes);
         assert_eq!(sha256_file(&install.previous()).expect(".previous"), old);
@@ -874,7 +901,7 @@ mod tests {
         let image = sha256_file(install.path()).expect("실행 중인 이미지");
         let lock = install.lock(Duration::ZERO).expect("잠금");
         for update in [b"second".as_slice(), b"third".as_slice()] {
-            install.stage(&lock, update).expect(".new 쓰기");
+            stage(&install, &lock, update).expect(".new 쓰기");
             install.swap(&lock).expect("맞바꾸기");
             assert_eq!(std::fs::read(install.path()).expect("설치 경로"), update);
         }
@@ -936,7 +963,7 @@ mod tests {
         std::fs::set_permissions(install.path(), std::fs::Permissions::from_mode(0o750))
             .expect("권한");
         let lock = install.lock(Duration::ZERO).expect("잠금");
-        install.stage(&lock, b"new").expect(".new");
+        stage(&install, &lock, b"new").expect(".new");
         let mode = std::fs::metadata(install.staged())
             .expect(".new")
             .permissions()
@@ -945,6 +972,6 @@ mod tests {
 
         std::fs::set_permissions(install.path(), std::fs::Permissions::from_mode(0o4755))
             .expect("setuid");
-        assert!(install.stage(&lock, b"new").is_err());
+        assert!(stage(&install, &lock, b"new").is_err());
     }
 }

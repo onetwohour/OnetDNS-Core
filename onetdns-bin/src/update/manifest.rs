@@ -10,11 +10,6 @@ use super::{decode_sha256, version::Version, CONTRACT};
 use crate::PRODUCT_NAME;
 
 pub(crate) const MANIFEST_FILE: &str = "OnetDNS-release.toml";
-/// Room for dozens of targets.
-pub(crate) const MAX_MANIFEST_BYTES: usize = 64 * 1024;
-/// A manifest declaring a larger size is rejected.
-pub(crate) const MAX_EXECUTABLE_BYTES: u64 = 256 * 1024 * 1024;
-const MAX_TARGET_LEN: usize = 64;
 
 /// The release workflow verifies signatures with this file too.
 const TRUSTED_KEYS: &str = include_str!("../../release-keys.txt");
@@ -317,7 +312,6 @@ fn parse_asset(entry: &onetdns_config::toml::Value, version: &str) -> Result<Ass
         .and_then(Value::as_str)
         .filter(|target| {
             !target.is_empty()
-                && target.len() <= MAX_TARGET_LEN
                 && target
                     .bytes()
                     .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
@@ -338,7 +332,7 @@ fn parse_asset(entry: &onetdns_config::toml::Value, version: &str) -> Result<Ass
         .get("size")
         .and_then(Value::as_int)
         .and_then(|size| u64::try_from(size).ok())
-        .filter(|size| (1..=MAX_EXECUTABLE_BYTES).contains(size))
+        .filter(|size| *size > 0)
         .ok_or_else(|| ManifestError::Invalid(format!("target {target} has no valid size")))?;
     let sha256 = table
         .get("sha256")
@@ -568,11 +562,6 @@ mod tests {
             (
                 "크기 0",
                 good.replace("size = 11836928", "size = 0"),
-                "0.1.0-alpha.6",
-            ),
-            (
-                "크기 상한 초과",
-                good.replace("size = 11836928", "size = 268435457"),
                 "0.1.0-alpha.6",
             ),
             (

@@ -5,6 +5,7 @@ use std::thread;
 use onetdns_core::test_sockets::deadline_accept;
 
 use crate::server::testing::{answer, base64url_encode, h1_request};
+use crate::server::HttpReply;
 
 fn run_h1(get: bool) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -343,6 +344,54 @@ fn a_response_is_one_buffer_of_its_size() {
         write_h1_status(&mut std::io::sink(), STATUS_METHOD_NOT_ALLOWED)
     });
     assert_eq!(peak, refusal.len(), "405");
+}
+
+#[test]
+fn a_long_body_goes_out_uncopied() {
+    let body = vec![7; 3 * RECORD];
+    let mut sent = Vec::new();
+    write_h1(&mut sent, "200", std::iter::empty(), &body).unwrap();
+    let end = find_sub(&sent, b"\r\n\r\n").expect("응답 머리의 끝") + 4;
+    assert!(sent[end..] == body, "보낸 본문이 다릅니다");
+    let peak = onetdns_core::test_alloc::peak(|| {
+        write_h1(&mut std::io::sink(), "200", std::iter::empty(), &body)
+    });
+    assert_eq!(peak, RECORD);
+}
+
+struct Watched<'a> {
+    budget: &'a Budget,
+    held: usize,
+    response: Vec<u8>,
+}
+
+impl Write for Watched<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.held = self.budget.used();
+        self.response.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_relayed_body_is_paid_for_until_it_is_sent() {
+    let budget = Arc::new(Budget::new(100));
+    for (length, status, held) in [(100, "200", 100), (101, "503", 0)] {
+        let mut peer = Watched {
+            budget: &budget,
+            held: 0,
+            response: Vec::new(),
+        };
+        let reply = AppResponse::Http(HttpReply::ohttp_response(vec![7; length]));
+        write_h1_app_response(&mut peer, reply, Share::new(budget.clone())).unwrap();
+        let answered = format!("HTTP/1.1 {status} ");
+        assert!(peer.response.starts_with(answered.as_bytes()), "{length}");
+        assert_eq!(peer.held, held, "{length}");
+        assert_eq!(budget.used(), 0, "보낸 답의 몫이 남았습니다");
+    }
 }
 
 #[test]

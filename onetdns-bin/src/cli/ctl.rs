@@ -4,6 +4,7 @@
 use std::net::{IpAddr, SocketAddr};
 
 use onetdns_config::Config;
+use onetdns_core::memory::Paid;
 
 use super::CtlArgs;
 use crate::error::BoxResult;
@@ -50,9 +51,9 @@ fn base_url(addr: SocketAddr) -> String {
 /// A rejected request still gets an HTTP response, so without checking the status an auth failure
 /// or a non-leader's refusal would print as success. The server's error text, when present, becomes
 /// the error.
-fn ctl_body(resp: onetdns_http::Resp) -> BoxResult<String> {
+fn ctl_body(resp: onetdns_http::Resp) -> BoxResult<Paid<String>> {
     let status = resp.status;
-    let body = resp.into_string()?;
+    let body = resp.into_text()?;
     if (200..300).contains(&status) {
         return Ok(body);
     }
@@ -73,21 +74,21 @@ fn bearer(token: &str) -> String {
 pub(crate) fn ctl_stats(ctl: &CtlArgs) -> BoxResult<()> {
     let (base, token) = resolve_ctl(ctl)?;
     let resolver = blocklist_host_resolver(&Config::default());
-    let resp = onetdns_http::get(&format!("{base}/v1/stats"), None, u64::MAX)
+    let resp = onetdns_http::get(&format!("{base}/v1/stats"), None)
         .header("Authorization", &bearer(&token))
         .resolver(resolver)
         .call()
         .map_err(|e| crate::anyhow!("Management API request failed: {e}"))?;
     let body = ctl_body(resp)?;
 
-    println!("{body}");
+    println!("{}", *body);
     Ok(())
 }
 
 pub(crate) fn ctl_top(ctl: &CtlArgs) -> BoxResult<()> {
     let (base, token) = resolve_ctl(ctl)?;
     let resolver = blocklist_host_resolver(&Config::default());
-    let resp = onetdns_http::get(&format!("{base}/v1/top"), None, u64::MAX)
+    let resp = onetdns_http::get(&format!("{base}/v1/top"), None)
         .header("Authorization", &bearer(&token))
         .resolver(resolver)
         .call()
@@ -116,13 +117,13 @@ pub(crate) fn ctl_top(ctl: &CtlArgs) -> BoxResult<()> {
 pub(crate) fn ctl_reload(ctl: &CtlArgs) -> BoxResult<()> {
     let (base, token) = resolve_ctl(ctl)?;
     let resolver = blocklist_host_resolver(&Config::default());
-    let resp = onetdns_http::post(&format!("{base}/v1/reload"), None, u64::MAX)
+    let resp = onetdns_http::post(&format!("{base}/v1/reload"), None)
         .header("Authorization", &bearer(&token))
         .resolver(resolver)
         .call()
         .map_err(|e| crate::anyhow!("Management API request failed: {e}"))?;
     let body = ctl_body(resp)?;
-    println!("Configuration reloaded: {body}");
+    println!("Configuration reloaded: {}", *body);
     Ok(())
 }
 
@@ -130,7 +131,7 @@ pub(crate) fn ctl_add(kind: &str, domain: &str, ctl: &CtlArgs) -> BoxResult<()> 
     let (base, token) = resolve_ctl(ctl)?;
     let resolver = blocklist_host_resolver(&Config::default());
     let json = format!("{{\"domain\":{}}}", onetdns_core::json::escape(domain));
-    let resp = onetdns_http::post(&format!("{base}/v1/{kind}"), None, u64::MAX)
+    let resp = onetdns_http::post(&format!("{base}/v1/{kind}"), None)
         .header("Authorization", &bearer(&token))
         .header("Content-Type", "application/json")
         .resolver(resolver)
@@ -138,7 +139,7 @@ pub(crate) fn ctl_add(kind: &str, domain: &str, ctl: &CtlArgs) -> BoxResult<()> 
         .call()
         .map_err(|e| crate::anyhow!("Management API request failed: {e}"))?;
     let body = ctl_body(resp)?;
-    println!("Added {domain} to the {kind} rules: {body}");
+    println!("Added {domain} to the {kind} rules: {}", *body);
     Ok(())
 }
 

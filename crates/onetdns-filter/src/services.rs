@@ -9,8 +9,6 @@ use std::sync::{Arc, Mutex, OnceLock};
 use onetdns_core::json::{self, Json};
 use onetdns_core::MutexExt;
 
-pub const MAX_CATALOG_BYTES: usize = 1 << 20;
-
 pub struct Service {
     /// The name written in config.
     pub id: String,
@@ -36,8 +34,12 @@ pub struct Catalog {
 
 impl Catalog {
     pub fn parse(text: &str) -> Result<Self, String> {
-        let root = json::parse_with_limit(text, MAX_CATALOG_BYTES)
+        let root = json::parse(text)
             .map_err(|error| format!("The service catalog is not valid JSON: {error}"))?;
+        Self::from_json(&root)
+    }
+
+    pub fn from_json(root: &Json) -> Result<Self, String> {
         let revision = root
             .get("revision")
             .and_then(Json::as_u64)
@@ -108,7 +110,6 @@ fn parse_service(entry: &Json) -> Result<Service, String> {
     let text = |key: &str| entry.get(key).and_then(Json::as_str).unwrap_or_default();
     let id = text("id");
     if id.is_empty()
-        || id.len() > 64
         || !id
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
@@ -119,8 +120,8 @@ fn parse_service(entry: &Json) -> Result<Service, String> {
     }
     let name = text("name");
     let group = text("group");
-    if name.is_empty() || name.len() > 100 {
-        return Err(format!("The service {id} has no usable name"));
+    if name.is_empty() {
+        return Err(format!("The service {id} has no name"));
     }
     if group.is_empty() || !group.bytes().all(|b| b.is_ascii_lowercase() || b == b'_') {
         return Err(format!("The service {id} has an invalid group: {group:?}"));
@@ -253,7 +254,6 @@ mod tests {
         ] {
             assert!(Catalog::parse(bad).is_err(), "{bad}");
         }
-        assert!(Catalog::parse(&" ".repeat(MAX_CATALOG_BYTES + 1)).is_err());
     }
 
     #[test]

@@ -2,6 +2,7 @@
 //! with .previous as the source. This only swaps; the caller starts the new version in whatever way
 //! the server runs.
 
+use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -38,20 +39,19 @@ pub(crate) struct Swapped {
 /// Checked before the download: takes the lock and releases it at once. A read-only install
 /// directory or an unfinished earlier update fails here, before the executable is fetched. The lock
 /// is not held during the download, so a server starting meanwhile does not wait for it; applying
-/// takes it again.
-pub(crate) fn ready_to_apply() -> Result<(), String> {
+/// takes it again. Returns the directory the download goes to.
+pub(crate) fn ready_to_apply() -> Result<&'static Path, String> {
     let install = install::current()?;
     let _lock = install
         .lock(Duration::ZERO)
         .map_err(|error| error.to_string())?;
-    refuse_unfinished(install)
+    refuse_unfinished(install)?;
+    Ok(install.dir())
 }
 
-/// `executable` has been size- and hash-checked against the manifest; the written file is read back
-/// and compared with `sha256` again. Before the swap, the new binary must accept `config`, the
-/// server's config file.
+/// Before the swap, the new binary must accept `config`, the server's config file.
 pub(crate) fn apply(
-    executable: &[u8],
+    executable: File,
     sha256: &[u8; 32],
     version: &str,
     config: Option<&Path>,
@@ -67,14 +67,7 @@ pub(crate) fn apply(
             install.path().display()
         )
     })?;
-    let staged = install.stage(&lock, executable)?;
-    if staged != *sha256 {
-        install.discard_staged(&lock);
-        return Err(format!(
-            "The new executable written to {} does not match the release; the disk may be failing",
-            install.staged().display()
-        ));
-    }
+    install.stage(&lock, executable, sha256)?;
     if let Err(error) = preflight(&install.staged(), version, config) {
         install.discard_staged(&lock);
         return Err(error);
@@ -84,7 +77,7 @@ pub(crate) fn apply(
         from: VERSION.to_string(),
         to: version.to_string(),
         from_sha256,
-        to_sha256: staged,
+        to_sha256: *sha256,
         reason: None,
     };
     swap(install, &lock, pending).inspect_err(|_| install.discard_staged(&lock))

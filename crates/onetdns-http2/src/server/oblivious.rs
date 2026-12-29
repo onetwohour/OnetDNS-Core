@@ -1,9 +1,7 @@
 //! Oblivious DoH (RFC 9230) and Oblivious HTTP (RFC 9458) on a DoH listener: the traits an
 //! implementor fills in, and the routes that reach them.
 
-use super::{
-    AppResponse, HttpReply, STATUS_BAD_GATEWAY, STATUS_BAD_REQUEST, STATUS_UNSUPPORTED_MEDIA_TYPE,
-};
+use super::{AppResponse, HttpReply, STATUS_BAD_REQUEST, STATUS_UNSUPPORTED_MEDIA_TYPE};
 
 pub const ODOH_MEDIA_TYPE: &str = "application/oblivious-dns-message";
 
@@ -53,10 +51,6 @@ pub const OHTTP_REQUEST_MEDIA_TYPE: &str = "message/ohttp-req";
 pub const OHTTP_RESPONSE_MEDIA_TYPE: &str = "message/ohttp-res";
 pub const OHTTP_KEYS_MEDIA_TYPE: &str = "application/ohttp-keys";
 
-/// The largest Encapsulated Response a relay passes on. A DNS answer of any size fits with its
-/// Binary HTTP framing and padding.
-pub const MAX_OHTTP_RESPONSE: usize = 128 * 1024;
-
 /// Oblivious HTTP (RFC 9458) on this listener: a gateway in front of its DoH path, relay resources,
 /// or both. This crate routes the requests; the implementor decapsulates, answers, encapsulates
 /// and relays.
@@ -93,6 +87,15 @@ pub(super) enum Route {
     Respond(AppResponse),
     /// Send nothing and close the connection.
     Drop,
+}
+
+impl Route {
+    pub(super) fn or_else(self, next: impl FnOnce() -> Route) -> Route {
+        match self {
+            Route::Doh => next(),
+            found => found,
+        }
+    }
 }
 
 /// Routes the Oblivious DoH requests; everything else stays DoH. `oblivious_body` is the body of a
@@ -133,15 +136,14 @@ pub(super) fn route_oblivious(
             error: "http_request_error",
         },
     };
-    relayed_route(reply, HttpReply::oblivious_message, MAX_ODOH_MESSAGE)
+    relayed_route(reply, HttpReply::oblivious_message)
 }
 
 /// The response for what the ODoH or OHTTP implementor decided. `message` wraps a 200 body in the
-/// protocol's media type; a body over `max` is a server problem.
-fn relayed_route(reply: ObliviousReply, message: fn(Vec<u8>) -> HttpReply, max: usize) -> Route {
+/// protocol's media type.
+fn relayed_route(reply: ObliviousReply, message: fn(Vec<u8>) -> HttpReply) -> Route {
     let response = match reply {
-        ObliviousReply::Message(body) if body.len() <= max => AppResponse::Http(message(body)),
-        ObliviousReply::Message(_) => AppResponse::Status(STATUS_BAD_GATEWAY),
+        ObliviousReply::Message(body) => AppResponse::Http(message(body)),
         ObliviousReply::Status(status) => AppResponse::Status(status),
         ObliviousReply::Drop => return Route::Drop,
         ObliviousReply::Unanswered => AppResponse::Reset,
@@ -188,11 +190,7 @@ pub(super) fn route_ohttp(
         return Route::Respond(AppResponse::Status(STATUS_BAD_REQUEST));
     }
     if relays {
-        return relayed_route(
-            ohttp.relay(path_only, body),
-            HttpReply::ohttp_response,
-            MAX_OHTTP_RESPONSE,
-        );
+        return relayed_route(ohttp.relay(path_only, body), HttpReply::ohttp_response);
     }
     Route::Respond(match ohttp.answer(body) {
         None => AppResponse::Status("404"),

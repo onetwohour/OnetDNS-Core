@@ -12,7 +12,9 @@ use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 use onetdns_core::json::{self, Json};
+use onetdns_core::memory::Paid;
 use onetdns_core::MutexExt;
+use onetdns_http::Resp;
 
 /// Pending dns-01 answers, by name.
 static DNS01: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
@@ -368,9 +370,6 @@ pub enum Provision<'a> {
     Http01(&'a dyn Fn(&str, &str)),
 }
 
-/// No ACME response is larger than the certificate chain, and no longer chain could be served.
-const MAX_RESPONSE: u64 = onetdns_tls::MAX_CHAIN_PEM;
-
 pub struct AcmeClient {
     key: AccountKey,
     dir: Directory,
@@ -390,14 +389,13 @@ impl AcmeClient {
         resolver: onetdns_http::HostResolver,
         stop: Arc<AtomicBool>,
     ) -> Result<Self, String> {
-        let resp = onetdns_http::get(directory_url, Some(timeout), MAX_RESPONSE)
+        let directory = onetdns_http::get(directory_url, Some(timeout))
             .resolver(resolver.clone())
             .stop_on(stop.clone())
             .call()
+            .and_then(Resp::into_json)
             .map_err(|e| format!("Could not fetch the ACME directory: {e}"))?;
-        let body = String::from_utf8_lossy(&resp.body);
-        let j = json::parse(&body).map_err(|e| format!("ACME directory is not valid JSON: {e}"))?;
-        let get = |k: &str| j.get(k).and_then(|v| v.as_str()).map(String::from);
+        let get = |k: &str| directory.get(k)?.as_str().map(String::from);
         let dir = Directory {
             new_nonce: get("newNonce").ok_or("ACME directory has no newNonce URL")?,
             new_account: get("newAccount")
@@ -420,17 +418,16 @@ impl AcmeClient {
         if let Some(n) = self.nonce.take() {
             return Ok(n);
         }
-        let resp = onetdns_http::get(&self.dir.new_nonce, Some(self.timeout), MAX_RESPONSE)
+        let resp = onetdns_http::get(&self.dir.new_nonce, Some(self.timeout))
             .resolver(self.resolver.clone())
             .stop_on(self.stop.clone())
             .call()
             .map_err(|e| format!("Could not fetch a nonce: {e}"))?;
-        resp.header("replay-nonce")
-            .ok_or("Response has no Replay-Nonce header".to_string())
+        replay_nonce(&resp).ok_or("Response has no Replay-Nonce header".to_string())
     }
 
     /// Keeps the nonce the response carries.
-    fn post(&mut self, url: &str, payload: &str, jwk: bool) -> Result<onetdns_http::Resp, String> {
+    fn post(&mut self, url: &str, payload: &str, jwk: bool) -> Result<Resp, String> {
         let nonce = self.fresh_nonce()?;
         let kid = if jwk {
             None
@@ -438,17 +435,22 @@ impl AcmeClient {
             self.account_url.as_deref()
         };
         let body = self.key.jws(url, payload, &nonce, kid);
-        let resp = onetdns_http::post(url, Some(self.timeout), MAX_RESPONSE)
+        let resp = onetdns_http::post(url, Some(self.timeout))
             .header("Content-Type", "application/jose+json")
             .resolver(self.resolver.clone())
             .stop_on(self.stop.clone())
             .body_bytes(body.into_bytes())
             .call()
             .map_err(|e| format!("Could not send the request to the ACME server ({url}): {e}"))?;
-        if let Some(n) = resp.header("replay-nonce") {
-            self.nonce = Some(n);
-        }
+        self.nonce = replay_nonce(&resp);
         Ok(resp)
+    }
+
+    /// Reads an object of the CA, which answers only signed requests.
+    fn object(&mut self, url: &str) -> Result<Paid<Json>, String> {
+        self.post(url, "", false)?
+            .into_json()
+            .map_err(|e| format!("Could not read the ACME server's answer ({url}): {e}"))
     }
 
     pub fn register_account(&mut self, contact_email: Option<&str>) -> Result<String, String> {
@@ -462,17 +464,13 @@ impl AcmeClient {
         let url = self.dir.new_account.clone();
         let resp = self.post(&url, &payload, true)?;
         if resp.status != 200 && resp.status != 201 {
-            return Err(format!(
-                "Could not register the ACME account (HTTP {}): {}",
-                resp.status,
-                String::from_utf8_lossy(&resp.body)
-            ));
+            return Err(refusal("Could not register the ACME account", resp));
         }
-        let loc = resp
+        let url = resp
             .header("location")
             .ok_or("Account response has no Location header")?;
-        self.account_url = Some(loc.clone());
-        Ok(loc)
+        self.account_url = Some(url.to_string());
+        Ok(url.to_string())
     }
 
     /// Places the order, answers each domain's challenge, submits the CSR and waits for issuance.
@@ -506,45 +504,39 @@ impl AcmeClient {
         let url = self.dir.new_order.clone();
         let resp = self.post(&url, &payload, false)?;
         if resp.status != 201 && resp.status != 200 {
-            return Err(format!(
-                "Could not create the ACME certificate order (HTTP {}): {}",
-                resp.status,
-                String::from_utf8_lossy(&resp.body)
-            ));
+            let failed = "Could not create the ACME certificate order";
+            return Err(refusal(failed, resp));
         }
-        let loc = resp
+        let url = resp
             .header("location")
-            .ok_or("Order response has no Location header")?;
-        let body = String::from_utf8_lossy(&resp.body);
-        let j = json::parse(&body)
-            .map_err(|e| format!("Could not parse the ACME order response JSON: {e}"))?;
-        let finalize = j
+            .ok_or("Order response has no Location header")?
+            .to_string();
+        let order = resp
+            .into_json()
+            .map_err(|e| format!("Could not read the ACME certificate order: {e}"))?;
+        let finalize = order
             .get("finalize")
             .and_then(|v| v.as_str())
             .ok_or("Order response has no finalize URL")?
             .to_string();
-        let authorizations = str_array(&j, "authorizations");
         Ok(Order {
-            url: loc,
+            url,
             finalize,
-            authorizations,
+            authorizations: str_array(&order, "authorizations"),
         })
     }
 
     /// Sets the answer before asking for validation and clears it afterwards; otherwise the name
     /// keeps answering the challenge value.
     fn do_authz(&mut self, authz_url: &str, provision: &Provision) -> Result<(), String> {
-        let resp = self.post(authz_url, "", false)?;
-        let body = String::from_utf8_lossy(&resp.body);
-        let j = json::parse(&body)
-            .map_err(|e| format!("Could not parse the ACME authorization response JSON: {e}"))?;
-        let domain = j
+        let authz = self.object(authz_url)?;
+        let domain = authz
             .get("identifier")
             .and_then(|i| i.get("value"))
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
-        let challenges = j.get("challenges").and_then(|v| v.as_array());
+        let challenges = authz.get("challenges").and_then(|v| v.as_array());
         let want_type = match provision {
             Provision::Dns01(_) => "dns-01",
             Provision::Http01(_) => "http-01",
@@ -588,13 +580,10 @@ impl AcmeClient {
 
     fn poll_authz(&mut self, authz_url: &str) -> Result<(), String> {
         for _ in 0..20 {
-            let resp = self.post(authz_url, "", false)?;
-            let body = String::from_utf8_lossy(&resp.body);
-            let j = json::parse(&body)
-                .map_err(|e| format!("Could not parse the ACME authorization status JSON: {e}"))?;
-            match j.get("status").and_then(|v| v.as_str()) {
+            let authz = self.object(authz_url)?;
+            match authz.get("status").and_then(|v| v.as_str()) {
                 Some("valid") => return Ok(()),
-                Some("invalid") => return Err(authz_failure(&j, &body)),
+                Some("invalid") => return Err(authz_failure(&authz)),
                 _ => std::thread::sleep(Duration::from_secs(2)),
             }
         }
@@ -605,30 +594,29 @@ impl AcmeClient {
         let payload = format!("{{\"csr\":{}}}", json::escape(&b64url(csr_der)));
         let resp = self.post(finalize_url, &payload, false)?;
         if resp.status >= 400 {
-            return Err(format!(
-                "Could not finalize the ACME certificate order (HTTP {}): {}",
-                resp.status,
-                String::from_utf8_lossy(&resp.body)
-            ));
+            let failed = "Could not finalize the ACME certificate order";
+            return Err(refusal(failed, resp));
         }
         Ok(())
     }
 
     fn poll_order_cert(&mut self, order_url: &str) -> Result<String, String> {
         for _ in 0..20 {
-            let resp = self.post(order_url, "", false)?;
-            let body = String::from_utf8_lossy(&resp.body);
-            let j = json::parse(&body)
-                .map_err(|e| format!("Could not parse the ACME order status JSON: {e}"))?;
-            match j.get("status").and_then(|v| v.as_str()) {
+            let order = self.object(order_url)?;
+            match order.get("status").and_then(|v| v.as_str()) {
                 Some("valid") => {
-                    return j
+                    return order
                         .get("certificate")
                         .and_then(|v| v.as_str())
                         .map(String::from)
                         .ok_or("Order has no certificate download URL".to_string());
                 }
-                Some("invalid") => return Err(format!("ACME certificate order failed: {body}")),
+                Some("invalid") => {
+                    return Err(format!(
+                        "ACME certificate order failed: {}",
+                        order.to_text()
+                    ))
+                }
                 _ => std::thread::sleep(Duration::from_secs(2)),
             }
         }
@@ -636,15 +624,26 @@ impl AcmeClient {
     }
 
     fn download_cert(&mut self, cert_url: &str) -> Result<String, String> {
+        let failed = "Could not download the ACME certificate";
         let resp = self.post(cert_url, "", false)?;
         if resp.status != 200 {
-            return Err(format!(
-                "Could not download the ACME certificate (HTTP {})",
-                resp.status
-            ));
+            return Err(refusal(failed, resp));
         }
-        String::from_utf8(resp.body)
-            .map_err(|_| "Downloaded certificate is not UTF-8 text".to_string())
+        let chain = resp.into_text().map_err(|e| format!("{failed}: {e}"))?;
+        Ok(chain.into_parts().0)
+    }
+}
+
+fn replay_nonce(resp: &Resp) -> Option<String> {
+    resp.header("replay-nonce").map(String::from)
+}
+
+/// `failed` with what the CA said about it.
+fn refusal(failed: &str, resp: Resp) -> String {
+    let status = resp.status;
+    match resp.into_text() {
+        Ok(reason) => format!("{failed} (HTTP {status}): {}", *reason),
+        Err(error) => format!("{failed} (HTTP {status}): {error}"),
     }
 }
 
@@ -727,7 +726,7 @@ pub fn run_issue(
 }
 
 /// The CA gives the reason on the challenge that failed.
-fn authz_failure(authz: &Json, body: &str) -> String {
+fn authz_failure(authz: &Json) -> String {
     let domain = authz
         .get("identifier")
         .and_then(|i| i.get("value"))
@@ -741,7 +740,7 @@ fn authz_failure(authz: &Json, body: &str) -> String {
         .find_map(|c| c.get("error")?.get("detail")?.as_str());
     match detail {
         Some(detail) => format!("The CA could not validate {domain}: {detail}"),
-        None => format!("The CA could not validate {domain}: {body}"),
+        None => format!("The CA could not validate {domain}: {}", authz.to_text()),
     }
 }
 
@@ -808,7 +807,7 @@ mod tests {
         let body = r#"{"identifier":{"type":"dns","value":"dns.example"},"status":"invalid","challenges":[{"type":"dns-01","url":"https://ca.example/chall/1","status":"invalid","error":{"type":"urn:ietf:params:acme:error:unauthorized","detail":"No TXT record found at _acme-challenge.dns.example","status":403},"token":"t"}]}"#;
         let authz = json::parse(body).unwrap();
         assert_eq!(
-            authz_failure(&authz, body),
+            authz_failure(&authz),
             "The CA could not validate dns.example: No TXT record found at _acme-challenge.dns.example"
         );
     }

@@ -159,7 +159,7 @@ impl TlsConnection {
     /// its rest and fail authentication, so the connection is marked failed.
     fn send_record<S: Write>(&mut self, s: &mut S, record: &[u8]) -> Result<(), TlsError> {
         s.write_all(record)
-            .map_err(|_| TlsError::Io)
+            .map_err(TlsError::from)
             .inspect_err(|error| self.failed = Some(error.clone()))
     }
 

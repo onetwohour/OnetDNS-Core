@@ -281,30 +281,15 @@ fn a_request_too_large_for_the_peer_goes_in_halves() {
 #[test]
 /// A peer that refused the bindings must not read as one that took them.
 fn only_a_2xx_answer_counts_as_taken() {
-    assert_eq!(answer(200, b"{\"synced\":1}"), Ok(Answer::Took));
-    assert_eq!(answer(413, b""), Ok(Answer::TooLarge));
+    let answer = |status: u16, body: &str| {
+        let raw = format!("HTTP/1.1 {status} X\r\n\r\n{body}");
+        answer(onetdns_http::Resp::parsed(raw.as_bytes()))
+    };
+    assert_eq!(answer(200, "{\"synced\":1}"), Ok(Answer::Took));
+    assert_eq!(answer(413, ""), Ok(Answer::TooLarge));
     assert_eq!(
-        answer(409, b"{\"error\":\"cannot be read yet\"}"),
+        answer(409, "{\"error\":\"cannot be read yet\"}"),
         Err("HTTP 409: cannot be read yet".into())
     );
-    assert_eq!(answer(500, b"not json"), Err("HTTP 500".into()));
-}
-
-#[test]
-fn the_count_a_peer_answers_fits_the_smallest_request() {
-    let peer = onetdns_core::test_sockets::answer_once(
-        b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\n\r\n{\"synced\":1}",
-    );
-    let resolver: onetdns_http::HostResolver = Arc::new(|_, _| Ok(Vec::new()));
-    let body = "[{\"identity\":\"id:01\",\"mac\":\"aa:bb:cc:dd:ee:01\",\"ip\":\"192.0.2.1\",\"expiry\":\"0\"}]";
-    assert_eq!(
-        send(
-            &format!("http://{peer}/v1/dhcp/leases"),
-            "token",
-            &resolver,
-            body
-        ),
-        Ok(Answer::Took),
-        "상대가 받은 바인딩 수를 끝까지 읽지 못했습니다"
-    );
+    assert_eq!(answer(500, "not json"), Err("HTTP 500".into()));
 }

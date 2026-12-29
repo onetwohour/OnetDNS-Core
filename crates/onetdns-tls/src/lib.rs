@@ -53,21 +53,6 @@ pub use trust::{verify_chain, verify_client_chain, TrustStore};
 pub use wire::{Reader, Writer};
 pub use x509::X509;
 
-/// The longest chain this side can send, as strict PEM (RFC 7468) with CRLF line ends and at most
-/// one more CRLF between certificates: what fits one Certificate message, in base64 padded per
-/// certificate at 64 characters a line.
-pub const MAX_CHAIN_PEM: u64 = {
-    let message = handshake::HandshakeType::Certificate.max_len() as u64;
-    // Lengths take four bytes of the message and five per certificate, which holds at least one
-    // byte; armor costs more than DER, so the most certificates make the longest PEM.
-    let entries = (message - 4) / 6;
-    let der = message - 4 - 5 * entries;
-    let base64 = (4 * (der + 2 * entries)).div_ceil(3);
-    let lines = base64 / 64 + entries;
-    let armor = "-----BEGIN CERTIFICATE-----\r\n-----END CERTIFICATE-----\r\n\r\n".len() as u64;
-    base64 + 2 * lines + entries * armor
-};
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 /// Each reason maps to exactly one fatal alert, chosen by `alert`. The rejecting site does not pick
 /// an alert, so the same rejection never goes out as different alerts depending on the path.
@@ -100,7 +85,7 @@ pub enum TlsError {
 
     UnsupportedSig(u16),
 
-    Io,
+    Io(std::io::ErrorKind),
 
     UnexpectedMessage,
 
@@ -162,7 +147,7 @@ impl TlsError {
             TlsError::UnsupportedExtension => Some(110),
             TlsError::CertificateRequired => Some(116),
             TlsError::NoApplicationProtocol => Some(120),
-            TlsError::Io
+            TlsError::Io(_)
             | TlsError::CloseNotify
             | TlsError::Eof
             | TlsError::PeerAlert { .. }
@@ -184,7 +169,7 @@ impl std::fmt::Display for TlsError {
             TlsError::NoApplicationProtocol => write!(f, "No common application protocol"),
             TlsError::BadSignature => write!(f, "Signature verification failed"),
             TlsError::UnsupportedSig(s) => write!(f, "Unsupported signature scheme: {s}"),
-            TlsError::Io => write!(f, "I/O error on the TLS connection"),
+            TlsError::Io(kind) => write!(f, "I/O error on the TLS connection: {kind}"),
             TlsError::UnexpectedMessage => write!(f, "Unexpected TLS message"),
             TlsError::IllegalParameter => write!(f, "Illegal TLS parameter"),
             TlsError::HandshakeFailure => write!(f, "No acceptable TLS parameters"),
@@ -208,6 +193,23 @@ impl std::fmt::Display for TlsError {
 }
 
 impl std::error::Error for TlsError {}
+
+impl From<std::io::Error> for TlsError {
+    fn from(error: std::io::Error) -> Self {
+        TlsError::Io(error.kind())
+    }
+}
+
+impl From<TlsError> for std::io::Error {
+    fn from(error: TlsError) -> Self {
+        let kind = match error {
+            TlsError::Io(kind) => return kind.into(),
+            TlsError::Eof => std::io::ErrorKind::UnexpectedEof,
+            _ => std::io::ErrorKind::InvalidData,
+        };
+        std::io::Error::new(kind, error)
+    }
+}
 
 #[cfg(test)]
 mod tests {

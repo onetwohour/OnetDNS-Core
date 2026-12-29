@@ -1,4 +1,5 @@
 use super::*;
+use crate::server::HttpReply;
 
 /// Checks that the share pays for exactly what the connection holds.
 fn assert_paid<H>(conn: &Connection<'_, H>) {
@@ -359,4 +360,23 @@ fn answers_the_share_cannot_hold_are_refused() {
         assert_eq!(header.stream_id, 3);
         assert_eq!(payload, code.to_be_bytes(), "handled={handled}");
     }
+}
+
+#[test]
+fn a_body_longer_than_a_dns_message_is_paid_for_within_the_windows() {
+    let first_frame = |limit, length| {
+        let mut conn = idle_connection(limit);
+        conn.send_stream_windows.insert(1, MAX_WINDOW);
+        conn.send_conn_window = MAX_WINDOW;
+        let mut output = Vec::new();
+        let reply = AppResponse::Http(HttpReply::ohttp_response(vec![1; length]));
+        conn.queue_response(&mut output, 1, reply, false, true)
+            .unwrap();
+        assert_eq!(conn.paid.held(), 0, "보낸 답의 몫이 남았습니다");
+        FrameHeader::parse(&output).unwrap().frame_type
+    };
+    let longer = MAX_DNS_MESSAGE + 1;
+    assert_eq!(first_frame(0, MAX_DNS_MESSAGE), frame_type::HEADERS);
+    assert_eq!(first_frame(longer, longer), frame_type::HEADERS);
+    assert_eq!(first_frame(0, longer), frame_type::RST_STREAM);
 }

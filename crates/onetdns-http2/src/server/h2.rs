@@ -923,7 +923,8 @@ where
     ) -> Result<(), H2Error> {
         let window = self.send_stream_windows.get(&sid).copied().unwrap_or(0);
         let sendable = usize::try_from(self.send_conn_window.min(window)).unwrap_or(0);
-        if body.len() > sendable && !self.paid.resize(0, body.capacity()) {
+        let paid = body.len() > sendable.min(MAX_DNS_MESSAGE);
+        if paid && !self.paid.resize(0, body.capacity()) {
             self.forget(sid);
             // REFUSED_STREAM tells the client nothing was done, so it may send the request again
             // (RFC 9113).
@@ -960,6 +961,9 @@ where
                 self.pending.insert(sid, pending);
                 return Ok(());
             }
+        }
+        if paid {
+            self.paid.resize(body.capacity(), 0);
         }
         self.send_stream_windows.remove(&sid);
         if reply.request_open {
@@ -1137,18 +1141,11 @@ where
     };
     let path_only = path.split(|&b| b == b'?').next().unwrap_or(b"");
     let body_of = |kind| (media == Some(kind)).then_some(st.body.as_slice());
-    match route_ohttp(method, path, body_of(Media::OhttpRequest), ohttp) {
-        Route::Doh => {}
-        Route::Respond(response) => return Ok(Some(response)),
-        Route::Drop => return Ok(None),
-    }
-    match route_oblivious(
-        method,
-        path,
-        body_of(Media::Oblivious),
-        expected_path,
-        oblivious,
-    ) {
+    let route = route_ohttp(method, path, body_of(Media::OhttpRequest), ohttp).or_else(|| {
+        let message = body_of(Media::Oblivious);
+        route_oblivious(method, path, message, expected_path, oblivious)
+    });
+    match route {
         Route::Doh => {}
         Route::Respond(response) => return Ok(Some(response)),
         Route::Drop => return Ok(None),

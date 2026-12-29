@@ -412,8 +412,9 @@ fn normalize_positive_integer(value: &[u8]) -> &[u8] {
 }
 
 /// A CRL whose signature has been verified.
-pub struct Crl {
-    revoked: Vec<Vec<u8>>,
+pub struct Crl<'a> {
+    /// The entries, which `parse` has checked.
+    revoked: &'a [u8],
     pub this_update: i64,
     pub next_update: Option<i64>,
     scope: CrlScope,
@@ -492,9 +493,9 @@ impl CrlScope {
     }
 }
 
-impl Crl {
+impl<'a> Crl<'a> {
     /// Verifies the issuer's signature.
-    pub fn parse(der_bytes: &[u8], issuer: &X509) -> Result<Crl, TlsError> {
+    pub fn parse(der_bytes: &'a [u8], issuer: &X509) -> Result<Self, TlsError> {
         let mut top = Der::new(der_bytes);
         let body = top.expect(der::SEQUENCE)?;
         if !top.is_empty() {
@@ -510,17 +511,17 @@ impl Crl {
         if scheme == 0 {
             return Err(TlsError::BadCert);
         }
-        let signature = bit_string_bytes(c.expect(der::BIT_STRING)?)?.to_vec();
+        let signature = bit_string_bytes(c.expect(der::BIT_STRING)?)?;
         if !c.is_empty() {
             return Err(TlsError::BadCert);
         }
-        issuer.verify_signature(scheme, tbs_raw, &signature)?;
+        issuer.verify_signature(scheme, tbs_raw, signature)?;
 
         Self::parse_tbs(tbs_tlv.value, sig_alg, issuer)
     }
 
     /// The outer and inner algorithms must match.
-    fn parse_tbs(tbs: &[u8], outer_sig_alg: &[u8], issuer: &X509) -> Result<Crl, TlsError> {
+    fn parse_tbs(tbs: &'a [u8], outer_sig_alg: &[u8], issuer: &X509) -> Result<Self, TlsError> {
         let mut d = Der::new(tbs);
         let mut cur = d.next()?;
 
@@ -543,18 +544,17 @@ impl Crl {
         let this_update = parse_time(d.next()?)?;
 
         let mut next_update = None;
-        let mut revoked = Vec::new();
+        let mut revoked = None;
         let mut scope = CrlScope::default();
-        let mut seen_revoked = false;
         while !d.is_empty() {
             let field = d.next()?;
             match field.tag {
-                0x17 | 0x18 if next_update.is_none() && !seen_revoked => {
+                0x17 | 0x18 if next_update.is_none() && revoked.is_none() => {
                     next_update = Some(parse_time(field)?);
                 }
-                der::SEQUENCE if !seen_revoked => {
-                    Self::collect_revoked(field.value, &mut revoked)?;
-                    seen_revoked = true;
+                der::SEQUENCE if revoked.is_none() => {
+                    Self::check_revoked(field.value)?;
+                    revoked = Some(field.value);
                 }
                 t if t == der::context(0) && d.is_empty() => {
                     scope = Self::read_extensions(field.value)?;
@@ -566,7 +566,7 @@ impl Crl {
             return Err(TlsError::BadCert);
         }
         Ok(Crl {
-            revoked,
+            revoked: revoked.unwrap_or_default(),
             this_update,
             next_update,
             scope,
@@ -594,15 +594,11 @@ impl Crl {
     /// A critical entry extension that cannot be interpreted makes the whole CRL unused. Other
     /// extensions, such as reason codes and invalidity dates, do not change whether a certificate
     /// is revoked, so they are skipped.
-    fn collect_revoked(seq_of: &[u8], out: &mut Vec<Vec<u8>>) -> Result<(), TlsError> {
+    fn check_revoked(seq_of: &[u8]) -> Result<(), TlsError> {
         let mut entries = Der::new(seq_of);
         while !entries.is_empty() {
-            let entry = entries.next()?;
-            if entry.tag != der::SEQUENCE {
-                return Err(TlsError::BadCert);
-            }
-            let mut fields = Der::new(entry.value);
-            let serial = fields.expect(der::INTEGER)?.to_vec();
+            let mut fields = Der::new(entries.expect(der::SEQUENCE)?);
+            fields.expect(der::INTEGER)?;
             parse_time(fields.next()?)?;
             if !fields.is_empty() {
                 let entry_extensions = fields.expect(der::SEQUENCE)?;
@@ -612,7 +608,6 @@ impl Crl {
                     return Err(TlsError::BadCert);
                 }
             }
-            out.push(serial);
         }
         Ok(())
     }
@@ -630,12 +625,12 @@ impl Crl {
             return RevocationStatus::Unknown;
         }
         let serial = normalize_positive_integer(&cert.serial);
-        if self
-            .revoked
-            .iter()
-            .any(|value| normalize_positive_integer(value) == serial)
-        {
-            return RevocationStatus::Revoked;
+        let mut entries = Der::new(self.revoked);
+        while let Ok(entry) = entries.next() {
+            let listed = Der::new(entry.value).expect(der::INTEGER);
+            if listed.is_ok_and(|value| normalize_positive_integer(value) == serial) {
+                return RevocationStatus::Revoked;
+            }
         }
         let current = self.this_update <= now + CLOCK_TOLERANCE_SECS
             && self
@@ -1204,7 +1199,8 @@ mod tests {
         use RevocationStatus::{Good, Revoked, Unknown};
         let (ca, leaf, sk, _) = gen_ca_and_leaf();
         let now = 1_700_000_000i64;
-        let crl = Crl::parse(&build_crl(&sk, &ca, &[&leaf.serial], now), &ca).unwrap();
+        let der = build_crl(&sk, &ca, &[&leaf.serial], now);
+        let crl = Crl::parse(&der, &ca).unwrap();
         let mut other = leaf.clone();
         other.serial = vec![0x99, 0x88];
         let (this_update, next_update) = (now - 600, now + 86400);
@@ -1341,17 +1337,16 @@ mod tests {
     fn crl_shard_for_another_distribution_point_does_not_vouch() {
         let issuer = crl_issuer();
         let leaf = issued_with_crl_url(&issuer, 0x2001, "http://crl.test/7.crl", false);
-        let shard = |url: &str| {
-            let der = rcgen_crl(&issuer, &[0x2002], Some(idp(url, None)));
-            Crl::parse(&der, &issuer.x509).unwrap()
-        };
+        let shard = |url: &str| rcgen_crl(&issuer, &[0x2002], Some(idp(url, None)));
         let other = shard("http://crl.test/8.crl");
+        let other = Crl::parse(&other, &issuer.x509).unwrap();
         assert!(!other.covers(&leaf));
         assert_eq!(
             other.status(&leaf, RCGEN_CRL_NOW),
             RevocationStatus::Unknown
         );
         let own = shard("http://crl.test/7.crl");
+        let own = Crl::parse(&own, &issuer.x509).unwrap();
         assert!(own.covers(&leaf));
         assert_eq!(own.status(&leaf, RCGEN_CRL_NOW), RevocationStatus::Good);
     }
@@ -1362,12 +1357,10 @@ mod tests {
         let url = "http://crl.test/7.crl";
         let leaf = issued_with_crl_url(&issuer, 0x3001, url, false);
         let sub_ca = issued_with_crl_url(&issuer, 0x3002, url, true);
-        let scoped = |scope| {
-            let der = rcgen_crl(&issuer, &[], Some(idp(url, Some(scope))));
-            Crl::parse(&der, &issuer.x509).unwrap()
-        };
+        let scoped = |scope| rcgen_crl(&issuer, &[], Some(idp(url, Some(scope))));
 
         let users = scoped(rcgen::CrlScope::UserCertsOnly);
+        let users = Crl::parse(&users, &issuer.x509).unwrap();
         assert_eq!(users.status(&leaf, RCGEN_CRL_NOW), RevocationStatus::Good);
         assert_eq!(
             users.status(&sub_ca, RCGEN_CRL_NOW),
@@ -1375,6 +1368,7 @@ mod tests {
         );
 
         let cas = scoped(rcgen::CrlScope::CaCertsOnly);
+        let cas = Crl::parse(&cas, &issuer.x509).unwrap();
         assert_eq!(cas.status(&leaf, RCGEN_CRL_NOW), RevocationStatus::Unknown);
         assert_eq!(cas.status(&sub_ca, RCGEN_CRL_NOW), RevocationStatus::Good);
     }
@@ -1464,7 +1458,8 @@ mod tests {
     fn crl_serial_comparison_ignores_leading_zeros() {
         let (ca, leaf, sk, _) = gen_ca_and_leaf();
         let now = 1_700_000_000i64;
-        let crl = Crl::parse(&build_crl(&sk, &ca, &[&[0x00, 0x01, 0x02]], now), &ca).unwrap();
+        let der = build_crl(&sk, &ca, &[&[0x00, 0x01, 0x02]], now);
+        let crl = Crl::parse(&der, &ca).unwrap();
         let mut padded = leaf.clone();
         padded.serial = vec![0x01, 0x02];
         assert_eq!(crl.status(&padded, now), RevocationStatus::Revoked);

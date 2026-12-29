@@ -8,11 +8,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use onetdns_config::Config;
+use onetdns_core::memory::Buffer;
+use onetdns_http::{HttpError, Req};
 use onetdns_tls::revoke::{build_ocsp_request, check_ocsp_response, Crl, RevocationStatus};
 use onetdns_tls::X509;
-
-const MAX_OCSP_RESPONSE: u64 = 1024 * 1024;
-const MAX_CRL_RESPONSE: u64 = 16 * 1024 * 1024;
 
 /// Warned at powers of two.
 static SOFT_PASSES: AtomicU64 = AtomicU64::new(0);
@@ -115,6 +114,23 @@ impl RevocationChecker {
         }
     }
 
+    fn fetch(&self, url: &str, mut request: Req) -> Option<Buffer> {
+        if let Some(resolver) = &self.resolver {
+            request = request.resolver(resolver.clone());
+        }
+        let body = request.deny_private_targets().call().and_then(|response| {
+            let status = response.status;
+            match status {
+                200 => response.into_bytes(),
+                _ => Err(HttpError::Protocol(format!("HTTP status {status}"))),
+            }
+        });
+        body.inspect_err(|error| {
+            onetdns_core::debug!(event = "tls.revocation_fetch_failed", url = %url, %error, "Could not fetch the revocation status of a certificate");
+        })
+        .ok()
+    }
+
     fn via_ocsp(&self, leaf: &X509, issuer: &X509) -> Option<RevocationStatus> {
         first_definitive(&leaf.ocsp_urls, self.timeout, |url, remaining| {
             self.ocsp_once(url, remaining, leaf, issuer)
@@ -130,27 +146,13 @@ impl RevocationChecker {
         leaf: &X509,
         issuer: &X509,
     ) -> Option<RevocationStatus> {
-        let mut request = onetdns_http::post(url, Some(timeout), MAX_OCSP_RESPONSE)
+        let request = onetdns_http::post(url, Some(timeout))
             .header("Content-Type", "application/ocsp-request")
             .header("Accept", "application/ocsp-response")
-            .deny_private_targets()
             .body_bytes(build_ocsp_request(leaf, issuer));
-        if let Some(resolver) = &self.resolver {
-            request = request.resolver(resolver.clone());
-        }
-        let resp = match request.call() {
-            Ok(resp) => resp,
-            Err(e) => {
-                onetdns_core::debug!(event = "tls.ocsp_fetch_failed", url = %url, error = %e, "Could not reach the OCSP responder");
-                return None;
-            }
-        };
-        if resp.status != 200 {
-            onetdns_core::debug!(event = "tls.ocsp_status_unexpected", url = %url, status = resp.status, "OCSP responder returned a non-200 status");
-            return None;
-        }
+        let response = self.fetch(url, request)?;
         let now = onetdns_core::unix_now() as i64;
-        match check_ocsp_response(&resp.body, issuer, &leaf.serial, now) {
+        match check_ocsp_response(&response, issuer, &leaf.serial, now) {
             Ok(status) => Some(status),
             Err(e) => {
                 onetdns_core::debug!(event = "tls.ocsp_response_invalid", url = %url, error = %e, "Could not verify the OCSP response");
@@ -172,23 +174,8 @@ impl RevocationChecker {
         leaf: &X509,
         issuer: &X509,
     ) -> Option<RevocationStatus> {
-        let mut request =
-            onetdns_http::get(url, Some(timeout), MAX_CRL_RESPONSE).deny_private_targets();
-        if let Some(resolver) = &self.resolver {
-            request = request.resolver(resolver.clone());
-        }
-        let resp = match request.call() {
-            Ok(resp) => resp,
-            Err(e) => {
-                onetdns_core::debug!(event = "tls.crl_fetch_failed", url = %url, error = %e, "Could not fetch the revocation list");
-                return None;
-            }
-        };
-        if resp.status != 200 {
-            onetdns_core::debug!(event = "tls.crl_status_unexpected", url = %url, status = resp.status, "Revocation list server returned a non-200 status");
-            return None;
-        }
-        let crl = match Crl::parse(&resp.body, issuer) {
+        let list = self.fetch(url, onetdns_http::get(url, Some(timeout)))?;
+        let crl = match Crl::parse(&list, issuer) {
             Ok(crl) => crl,
             Err(e) => {
                 onetdns_core::debug!(event = "tls.crl_invalid", url = %url, error = %e, "Could not verify the revocation list");

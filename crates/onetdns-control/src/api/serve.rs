@@ -102,12 +102,9 @@ fn spawn_control_connection(
                             served
                         }
                         // The peer closed or stalled; logged like any other closed connection.
-                        Err(error @ (onetdns_tls::TlsError::Io | onetdns_tls::TlsError::Eof)) => {
-                            Err(std::io::Error::new(
-                                std::io::ErrorKind::UnexpectedEof,
-                                error.to_string(),
-                            ))
-                        }
+                        Err(
+                            error @ (onetdns_tls::TlsError::Io(_) | onetdns_tls::TlsError::Eof),
+                        ) => Err(error.into()),
                         Err(error) => {
                             record_control_error("tls_handshake", Some(peer), error);
                             Ok(())

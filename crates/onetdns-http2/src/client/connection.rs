@@ -3,6 +3,10 @@
 //! blocking stream, a request at a time; a reactor runs one over a socket it polls, with many
 //! requests in flight.
 
+use std::sync::Arc;
+
+use onetdns_core::memory::{upstream_responses, Budget, Buffer, Share};
+
 use crate::frame::{
     error_code, flags, frame_type, settings, write_frame, FrameHeader, DEFAULT_MAX_FRAME,
     FRAME_HEADER_LEN, PREFACE,
@@ -12,39 +16,40 @@ use crate::server::{StackStr, MAX_DNS_MESSAGE};
 use crate::wire::{payload_len, strip_headers, strip_padding};
 use crate::{valid_trailer_field, Fields, H2Error, ResponseHead};
 
-/// The media type a POST carries, the one a 200 response must carry back, and the body cap. A GET
-/// without a response media type takes any.
+/// The media type a POST carries and the one a 200 response must carry back. A GET without a
+/// response media type takes any.
 #[derive(Clone, Copy)]
 pub(super) struct Payload {
     request_type: Option<&'static str>,
     response_type: Option<&'static str>,
-    max_body: usize,
+    /// The largest response body its media type allows, if that has a limit.
+    max_body: Option<usize>,
 }
 
 const DNS: Payload = Payload {
     request_type: Some("application/dns-message"),
     response_type: Some("application/dns-message"),
-    max_body: MAX_DNS_MESSAGE,
+    max_body: Some(MAX_DNS_MESSAGE),
 };
 
 pub(super) const OBLIVIOUS: Payload = Payload {
     request_type: Some(crate::server::ODOH_MEDIA_TYPE),
     response_type: Some(crate::server::ODOH_MEDIA_TYPE),
-    max_body: crate::server::MAX_ODOH_MESSAGE,
+    max_body: Some(crate::server::MAX_ODOH_MESSAGE),
 };
 
 pub(super) const OHTTP: Payload = Payload {
     request_type: Some(crate::server::OHTTP_REQUEST_MEDIA_TYPE),
     response_type: Some(crate::server::OHTTP_RESPONSE_MEDIA_TYPE),
-    max_body: crate::server::MAX_OHTTP_RESPONSE,
+    max_body: None,
 };
 
-/// ObliviousDoHConfigs, a list with a 16-bit length, or Oblivious HTTP key configurations. Targets
-/// serve them with differing media types.
+/// ObliviousDoHConfigs or Oblivious HTTP key configurations, which targets serve with differing
+/// media types.
 pub(super) const KEY_CONFIGS: Payload = Payload {
     request_type: None,
     response_type: None,
-    max_body: 2 + u16::MAX as usize,
+    max_body: None,
 };
 
 /// The flow-control window each side starts with. This side never raises its own, so the server
@@ -63,19 +68,17 @@ const STREAMS_BEFORE_SETTINGS: u32 = 100;
 /// and fit.
 fn final_status(head: &ResponseHead, payload: Payload) -> Option<u16> {
     let status = head.status()?;
-    let fits = head.typed()
-        && head
-            .length()
-            .is_none_or(|length| length <= payload.max_body);
+    let within = |max| head.length().is_none_or(|length| length <= max);
+    let fits = head.typed() && payload.max_body.is_none_or(within);
     (status != 200 || fits).then_some(status)
 }
 
 /// A body that differs from the announced length is a protocol error.
-fn complete_body(body: Vec<u8>, content_length: Option<usize>) -> Result<Vec<u8>, H2Error> {
-    if content_length.is_some_and(|length| length != body.len()) {
+fn complete(body: Vec<u8>, length: Option<usize>, age: u32) -> Result<H2Response, H2Error> {
+    if length.is_some_and(|length| length != body.len()) {
         return Err(H2Error::Protocol);
     }
-    Ok(body)
+    Ok(H2Response::Body { body, age })
 }
 
 /// How the server answered one request.
@@ -86,6 +89,8 @@ pub enum H2Response {
     Body { body: Vec<u8>, age: u32 },
     /// A final status other than 200. Its body is not read.
     Status(u16),
+    /// No memory was left to gather the body. The stream is reset.
+    NoRoom,
     /// The server reset the stream.
     Reset,
     /// The server processed nothing of the request: it refused the stream, or a GOAWAY left the
@@ -103,11 +108,11 @@ struct Open {
 enum Phase {
     /// No final response yet.
     Head,
-    /// The final response came with this content-length and age; the body so far.
+    /// The final response came with this content-length and age; the body so far, if any.
     Body {
         length: Option<usize>,
         age: u32,
-        body: Vec<u8>,
+        held: Option<Buffer>,
     },
 }
 
@@ -140,6 +145,7 @@ pub struct H2Connection {
     pings: u64,
     /// The last PING has not been acknowledged.
     awaiting_ping: bool,
+    budget: Arc<Budget>,
 }
 
 impl Default for H2Connection {
@@ -171,6 +177,7 @@ impl H2Connection {
             owed: 0,
             pings: 0,
             awaiting_ping: false,
+            budget: upstream_responses().clone(),
         }
     }
 
@@ -551,17 +558,17 @@ impl H2Connection {
         let payload = open.payload;
         let response = match &mut open.phase {
             // HEADERS after the final response are trailers, and trailers end the stream.
-            Phase::Body { length, age, body } => {
+            Phase::Body { length, age, held } => {
                 let valid = self
                     .dec
                     .decode_each(block, &mut self.fields, valid_trailer_field);
                 if !end_stream || valid != Some(true) {
                     return Err(H2Error::Protocol);
                 }
-                H2Response::Body {
-                    body: complete_body(std::mem::take(body), *length)?,
-                    age: *age,
-                }
+                let body = held
+                    .take()
+                    .map_or_else(Vec::new, |held| held.into_parts().0);
+                complete(body, *length, *age)?
             }
             Phase::Head => {
                 let mut head = ResponseHead::new(payload.response_type);
@@ -578,15 +585,12 @@ impl H2Connection {
                     // end the stream.
                     100..=199 if end_stream => return Err(H2Error::Protocol),
                     100..=199 => return Ok(()),
-                    200 if end_stream => H2Response::Body {
-                        body: complete_body(Vec::new(), head.length())?,
-                        age: head.age(),
-                    },
+                    200 if end_stream => complete(Vec::new(), head.length(), head.age())?,
                     200 => {
                         open.phase = Phase::Body {
                             length: head.length(),
                             age: head.age(),
-                            body: Vec::new(),
+                            held: None,
                         };
                         return Ok(());
                     }
@@ -621,32 +625,44 @@ impl H2Connection {
             return Ok(());
         };
         let open = &mut self.open[at];
-        let Phase::Body { length, age, body } = &mut open.phase else {
+        let Phase::Body { length, age, held } = &mut open.phase else {
             return Err(H2Error::Protocol);
         };
         let data = strip_padding(payload, header.flags)?;
-        if body.len().saturating_add(data.len()) > open.payload.max_body {
+        let limit = length.or(open.payload.max_body).unwrap_or(usize::MAX);
+        if data.len() > limit - held.as_ref().map_or(0, |held| held.len()) {
             return Err(H2Error::Protocol);
         }
-        body.extend_from_slice(data);
-        if !header.has_flag(flags::END_STREAM) {
-            // The stream needs its window back to finish.
-            if used > 0 {
-                write_frame(
-                    &mut self.out,
-                    frame_type::WINDOW_UPDATE,
-                    0,
-                    id,
-                    &used.to_be_bytes(),
-                );
+        let ended = header.has_flag(flags::END_STREAM);
+        let response = if ended && held.is_none() {
+            complete(data.to_vec(), *length, *age)?
+        } else {
+            let mut body = held
+                .take()
+                .unwrap_or_else(|| Buffer::new(Share::new(self.budget.clone())));
+            if !body.extend(data, limit) {
+                H2Response::NoRoom
+            } else if ended {
+                complete(body.into_parts().0, *length, *age)?
+            } else {
+                *held = Some(body);
+                // The stream needs its window back to finish.
+                if used > 0 {
+                    write_frame(
+                        &mut self.out,
+                        frame_type::WINDOW_UPDATE,
+                        0,
+                        id,
+                        &used.to_be_bytes(),
+                    );
+                }
+                return Ok(());
             }
-            return Ok(());
-        }
-        let response = H2Response::Body {
-            body: complete_body(std::mem::take(body), *length)?,
-            age: *age,
         };
         self.open.remove(at);
+        if !ended {
+            self.reset(id);
+        }
         each(id, response);
         Ok(())
     }

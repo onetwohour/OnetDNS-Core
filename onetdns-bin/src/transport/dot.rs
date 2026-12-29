@@ -103,7 +103,7 @@ fn serve_conn(
     signals: &ConnectionSignals,
     io_timeout: Duration,
 ) -> Result<(), ConnError> {
-    let src = stream.peer_addr().map_err(|_| TlsError::Io)?;
+    let src = stream.peer_addr().map_err(TlsError::from)?;
 
     let mut stream = signals.watch(DeadlineTcp::new(stream, Instant::now() + io_timeout));
     let mut conn = server_handshake(&mut stream, tls)?;
@@ -158,7 +158,7 @@ fn serve_queries(
             Err(TlsError::CloseNotify | TlsError::Eof) if buf.is_empty() => return Ok(()),
             // The deadline passed before the next query's first byte: an idle connection. Unlike
             // one that stalled mid-query, it lost nothing.
-            Err(TlsError::Io) if buf.is_empty() && stream.idle_expired() => return Ok(()),
+            Err(TlsError::Io(_)) if buf.is_empty() && stream.idle_expired() => return Ok(()),
             Err(error) => return Err(error.into()),
         };
         let len = u16::from_be_bytes([len_bytes[0], len_bytes[1]]) as usize;
@@ -275,11 +275,7 @@ fn read_n<S: Read + Write>(
     n: usize,
 ) -> Result<Vec<u8>, TlsError> {
     while buf.len() < n {
-        let pt = conn.read_app(stream)?;
-        if pt.is_empty() {
-            return Err(TlsError::Io);
-        }
-        buf.extend_from_slice(&pt);
+        buf.extend_from_slice(&conn.read_app(stream)?);
     }
     let out = buf[..n].to_vec();
     buf.drain(..n);

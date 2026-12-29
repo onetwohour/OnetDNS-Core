@@ -31,7 +31,7 @@ fn config(text: &str) -> Config {
 fn receive(claim: &Claim, answer: &str) -> Result<bool, String> {
     let sent = claim.validators();
     let response = onetdns_http::Resp::parsed(answer.as_bytes());
-    let download = Download::from_response(claim.source.kind, sent, response)?;
+    let download = claim.receive(sent, response)?;
     claim.commit(&FilterBuilds::default().idle_turn(), download)
 }
 
@@ -138,7 +138,7 @@ fn a_304_does_not_stand_for_a_copy_saved_after_the_request() {
     receive(&claim, &ok("\"2\"", "||new.example^\n")).unwrap();
 
     let unchanged = onetdns_http::Resp::parsed(b"HTTP/1.1 304 Not Modified\r\n\r\n");
-    let download = Download::from_response(Kind::Blocklist, sent, unchanged).unwrap();
+    let download = claim.receive(sent, unchanged).unwrap();
     let turn = FilterBuilds::default();
     assert!(claim.commit(&turn.idle_turn(), download).is_err());
     assert_eq!(claim.validators().etag.as_deref(), Some("\"2\""));

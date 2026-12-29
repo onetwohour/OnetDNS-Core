@@ -81,6 +81,15 @@ fn head(status: &str) -> Vec<u8> {
 
 /// Answers `stream` with `body` and returns the responses that ended.
 fn answer(conn: &mut H2Connection, stream: u32, body: &[u8]) -> Vec<(u32, H2Response)> {
+    respond(conn, stream, flags::END_STREAM, body)
+}
+
+fn respond(
+    conn: &mut H2Connection,
+    stream: u32,
+    data_flags: u8,
+    body: &[u8],
+) -> Vec<(u32, H2Response)> {
     let ended = feed(
         conn,
         frame_type::HEADERS,
@@ -90,7 +99,7 @@ fn answer(conn: &mut H2Connection, stream: u32, body: &[u8]) -> Vec<(u32, H2Resp
     )
     .unwrap();
     assert!(ended.is_empty());
-    feed(conn, frame_type::DATA, flags::END_STREAM, stream, body).unwrap()
+    feed(conn, frame_type::DATA, data_flags, stream, body).unwrap()
 }
 
 fn goaway(last_stream: u32) -> Vec<u8> {
@@ -180,13 +189,90 @@ fn oblivious_responses_carry_their_own_media_type() {
         response_metadata(&request_typed, OHTTP).is_none(),
         "a relay must not pass on a request as a response"
     );
-    let too_long = (crate::server::MAX_OHTTP_RESPONSE + 1).to_string();
-    let too_long = owned_headers(&[
-        (b":status", b"200"),
-        (b"content-type", b"message/ohttp-res"),
-        (b"content-length", too_long.as_bytes()),
-    ]);
-    assert!(response_metadata(&too_long, OHTTP).is_none());
+}
+
+#[test]
+fn only_memory_bounds_an_encapsulated_response() {
+    let mut conn = connected(&[]);
+    conn.budget = Arc::new(Budget::new(usize::MAX));
+    let stream = conn
+        .request("relay.test", "/", Some(b"query"), OHTTP)
+        .unwrap();
+    let head = hpack::encode_response(&[(":status", "200"), ("content-type", "message/ohttp-res")]);
+    feed(
+        &mut conn,
+        frame_type::HEADERS,
+        flags::END_HEADERS,
+        stream,
+        &head,
+    )
+    .unwrap();
+    let body = [7; 20 * DEFAULT_MAX_FRAME];
+    for frame in body.chunks(DEFAULT_MAX_FRAME) {
+        let ended = feed(&mut conn, frame_type::DATA, 0, stream, frame).unwrap();
+        assert!(ended.is_empty());
+        conn.output().clear();
+    }
+    let ended = feed(&mut conn, frame_type::DATA, flags::END_STREAM, stream, &[]).unwrap();
+    assert!(ended == [(stream, fresh(&body))], "받은 본문과 다릅니다");
+}
+
+#[test]
+fn a_body_past_its_announced_length_ends_the_connection() {
+    for payload in [DNS, OHTTP] {
+        let mut conn = connected(&[]);
+        let stream = conn
+            .request("dns.test", "/", Some(b"query"), payload)
+            .unwrap();
+        let head = hpack::encode_response(&[
+            (":status", "200"),
+            ("content-type", payload.response_type.unwrap()),
+            ("content-length", "3"),
+        ]);
+        feed(
+            &mut conn,
+            frame_type::HEADERS,
+            flags::END_HEADERS,
+            stream,
+            &head,
+        )
+        .unwrap();
+        let past = feed(&mut conn, frame_type::DATA, 0, stream, b"four");
+        assert!(matches!(past, Err(H2Error::Protocol)), "{past:?}");
+    }
+}
+
+#[test]
+fn a_response_without_room_ends_only_its_stream() {
+    let mut conn = connected(&[]);
+    let budget = Arc::new(Budget::new(200));
+    conn.budget = budget.clone();
+    let [gathered, refused, whole] = [(); 3].map(|()| query(&mut conn));
+    conn.output().clear();
+    assert!(respond(&mut conn, gathered, 0, &[1; 80]).is_empty());
+    assert_eq!(budget.used(), 80);
+
+    assert_eq!(
+        respond(&mut conn, refused, 0, &[2; 130]),
+        [(refused, H2Response::NoRoom)]
+    );
+    let cancel = error_code::CANCEL.to_be_bytes().to_vec();
+    assert!(frames(conn.output()).contains(&(frame_type::RST_STREAM, 0, refused, cancel)));
+    assert_eq!(
+        answer(&mut conn, whole, &[3; 190]),
+        [(whole, fresh(&[3; 190]))],
+        "한 프레임에 다 온 답은 예산을 쓰지 않아야 합니다"
+    );
+
+    let rest = feed(
+        &mut conn,
+        frame_type::DATA,
+        flags::END_STREAM,
+        gathered,
+        &[1; 10],
+    );
+    assert_eq!(rest.unwrap(), [(gathered, fresh(&[1; 90]))]);
+    assert_eq!(budget.used(), 0, "끝난 응답의 몫이 남았습니다");
 }
 
 #[test]

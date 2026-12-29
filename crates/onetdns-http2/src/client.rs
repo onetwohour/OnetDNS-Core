@@ -174,6 +174,7 @@ fn answer(response: H2Response) -> Result<(Vec<u8>, u32), H2Error> {
     match response {
         H2Response::Body { body, age } => Ok((body, age)),
         H2Response::Status(status) => Err(H2Error::BadStatus(status)),
+        H2Response::NoRoom => Err(H2Error::NoRoom),
         H2Response::Refused => Err(H2Error::Refused),
         // The connection is replaced rather than trusted after its server reset a request.
         H2Response::Reset => Err(H2Error::Protocol),

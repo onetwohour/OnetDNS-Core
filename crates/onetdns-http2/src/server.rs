@@ -14,9 +14,9 @@ pub use h1::{serve_doh_h1, serve_doh_h1_with_deadline_reset, serve_shared_h1_wit
 pub use h2::{serve_doh, serve_doh_with_deadline_reset, serve_shared_with_deadline_reset};
 pub use headers::valid_doh_request_headers;
 pub use oblivious::{
-    GatewayReply, Oblivious, ObliviousHttp, ObliviousReply, MAX_ODOH_MESSAGE, MAX_OHTTP_RESPONSE,
-    ODOH_CONFIGS_PATH, ODOH_MEDIA_TYPE, OHTTP_GATEWAY_PATH, OHTTP_KEYS_MEDIA_TYPE,
-    OHTTP_REQUEST_MEDIA_TYPE, OHTTP_RESPONSE_MEDIA_TYPE,
+    GatewayReply, Oblivious, ObliviousHttp, ObliviousReply, MAX_ODOH_MESSAGE, ODOH_CONFIGS_PATH,
+    ODOH_MEDIA_TYPE, OHTTP_GATEWAY_PATH, OHTTP_KEYS_MEDIA_TYPE, OHTTP_REQUEST_MEDIA_TYPE,
+    OHTTP_RESPONSE_MEDIA_TYPE,
 };
 pub use target::{get_dns_param, match_doh_path};
 pub use web::{Refusal, Web};

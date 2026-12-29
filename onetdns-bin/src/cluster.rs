@@ -1164,14 +1164,14 @@ pub(crate) fn peer_cluster_status_json(
                 .spawn(move || {
                     let base = probe_url.trim_end_matches('/');
                     let started = std::time::Instant::now();
-                    let healthy = onetdns_http::get(
-                        &format!("{base}/healthz"),
-                        Some(Duration::from_secs(2)),
-                        b"ok".len() as u64,
-                    )
-                    .resolver(resolver)
-                    .call()
-                    .is_ok_and(|response| response.status == 200 && response.body == b"ok");
+                    let url = format!("{base}/healthz");
+                    let healthy = onetdns_http::get(&url, Some(Duration::from_secs(2)))
+                        .resolver(resolver)
+                        .call()
+                        .is_ok_and(|response| {
+                            response.status == 200
+                                && response.into_bytes().is_ok_and(|body| *body == *b"ok")
+                        });
                     (healthy, started.elapsed())
                 });
             if let Err(error) = &spawned {

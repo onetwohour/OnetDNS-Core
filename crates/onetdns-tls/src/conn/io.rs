@@ -121,7 +121,7 @@ impl HandshakeWrite {
             HandshakeWrite::Protected(layer) => {
                 for chunk in encoded.chunks(MAX_FRAGMENT) {
                     let record = layer.seal(ContentType::Handshake, chunk)?;
-                    s.write_all(&record).map_err(|_| TlsError::Io)?;
+                    s.write_all(&record)?;
                 }
                 Ok(())
             }
@@ -166,16 +166,16 @@ pub(super) fn read_record<S: Read + ?Sized>(s: &mut S) -> Result<TlsRecord, TlsE
             Ok(0) => return Err(TlsError::Eof),
             Ok(n) => break n,
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => return Err(TlsError::Io),
+            Err(error) => return Err(error.into()),
         }
     };
-    s.read_exact(&mut hdr[first..]).map_err(|_| TlsError::Io)?;
+    s.read_exact(&mut hdr[first..])?;
     let len = u16::from_be_bytes([hdr[3], hdr[4]]) as usize;
     if len > MAX_CIPHERTEXT {
         return Err(TlsError::RecordOverflow);
     }
     let mut frag = vec![0u8; len];
-    s.read_exact(&mut frag).map_err(|_| TlsError::Io)?;
+    s.read_exact(&mut frag)?;
     Ok(TlsRecord {
         content_type: ContentType(hdr[0]),
         version: u16::from_be_bytes([hdr[1], hdr[2]]),
@@ -189,7 +189,7 @@ pub(super) fn write_record<S: Write + ?Sized>(s: &mut S, rec: &TlsRecord) -> Res
     if rec.fragment.len() > MAX_CIPHERTEXT {
         return Err(TlsError::Internal);
     }
-    s.write_all(&rec.encode()).map_err(|_| TlsError::Io)
+    Ok(s.write_all(&rec.encode())?)
 }
 
 fn write_plain_handshake<S: Write + ?Sized>(s: &mut S, encoded: &[u8]) -> Result<(), TlsError> {
@@ -413,13 +413,11 @@ mod tests {
     /// mid-record EOF the same would miss a truncation.
     fn read_record_separates_boundary_eof_from_truncation() {
         assert_eq!(read_record(&mut &[][..]).unwrap_err(), TlsError::Eof);
-        assert_eq!(
-            read_record(&mut &[23u8, 3, 3][..]).unwrap_err(),
-            TlsError::Io
-        );
+        let truncated = TlsError::Io(std::io::ErrorKind::UnexpectedEof);
+        assert_eq!(read_record(&mut &[23u8, 3, 3][..]).unwrap_err(), truncated);
         assert_eq!(
             read_record(&mut &[23u8, 3, 3, 0, 4, 1, 2][..]).unwrap_err(),
-            TlsError::Io
+            truncated
         );
         let record = read_record(&mut &[23u8, 3, 3, 0, 2, 7, 8][..]).unwrap();
         assert_eq!(record.fragment, vec![7, 8]);
@@ -550,7 +548,7 @@ mod tests {
         assert_eq!(plain, [21, 3, 3, 0, 2, 2, 50]);
 
         for error in [
-            TlsError::Io,
+            TlsError::Io(std::io::ErrorKind::TimedOut),
             TlsError::Eof,
             TlsError::PeerAlert {
                 level: 2,

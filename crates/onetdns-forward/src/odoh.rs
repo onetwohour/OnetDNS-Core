@@ -388,6 +388,7 @@ pub enum RelayError {
     TlsCertificate,
     TlsProtocol,
     HttpProtocol,
+    HttpResponseBodySize,
     HttpResponseTimeout,
 }
 
@@ -400,6 +401,7 @@ impl RelayError {
             RelayError::TlsCertificate => "tls_certificate_error",
             RelayError::TlsProtocol => "tls_protocol_error",
             RelayError::HttpProtocol => "http_protocol_error",
+            RelayError::HttpResponseBodySize => "http_response_body_size",
             RelayError::HttpResponseTimeout => "http_response_timeout",
         }
     }
@@ -471,8 +473,9 @@ impl Relay {
                         stream.inner_mut().set_deadline(deadline)
                     });
             let relayed = match result {
-                Ok(body) => Relayed::Message(body),
-                Err(H2Error::BadStatus(status)) => Relayed::Status(status),
+                Ok(body) => Ok(Relayed::Message(body)),
+                Err(H2Error::BadStatus(status)) => Ok(Relayed::Status(status)),
+                Err(H2Error::NoRoom) => Err(RelayError::HttpResponseBodySize),
                 Err(error)
                     if reused
                         && !retried
@@ -495,7 +498,7 @@ impl Relay {
                 idle.remove(0);
             }
             idle.push((key, conn));
-            return Ok(relayed);
+            return relayed;
         }
     }
 }
@@ -757,11 +760,11 @@ pub(crate) fn post(
                     stream.inner_mut().set_deadline(deadline)
                 });
             match sent {
-                Ok(body) => Ok(Ok(body)),
-                Err(error) => doh::status_or_lost(peer, error).map(Err),
+                Ok(body) => Ok(Ok(Ok(body))),
+                Err(error) => doh::status_or_lost(peer, error).map(|status| status.map(Err)),
             }
         },
-    )
+    )?
 }
 
 /// Only the first query to a target fetches its keys itself.
@@ -850,6 +853,7 @@ fn fetch_keys(
             H2Error::BadStatus(status) => {
                 ForwardError::Io(format!("{target} key config status {status}"))
             }
+            H2Error::NoRoom => ForwardError::Busy,
             _ => ForwardError::Io(format!("Could not fetch the {target} key config")),
         })?;
     source.parse(&body).ok_or(ForwardError::BadResponse)

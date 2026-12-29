@@ -1,6 +1,6 @@
 //! `TlsStream`: a connection and its socket as one `Read + Write`.
 
-use std::io::{Read, Write};
+use std::io::{self, BufRead, Read, Write};
 
 use super::TlsConnection;
 use crate::x509::X509;
@@ -57,50 +57,46 @@ impl<S: Read + Write> TlsStream<S> {
 }
 
 impl<S: Read + Write> Read for TlsStream<S> {
-    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
         if out.is_empty() {
             return Ok(0);
         }
+        let read = self.fill_buf()?.read(out)?;
+        self.consume(read);
+        Ok(read)
+    }
+}
+
+impl<S: Read + Write> BufRead for TlsStream<S> {
+    /// Nothing once the peer has sent close_notify.
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
         while self.rpos >= self.rbuf.len() {
             match self.conn.read_app(&mut self.inner) {
-                Ok(data) if !data.is_empty() => {
+                Ok(data) => {
                     self.rbuf = data;
                     self.rpos = 0;
                 }
-                Ok(_) => continue,
-                Err(TlsError::CloseNotify) => return Ok(0),
-                Err(TlsError::Eof) => {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::UnexpectedEof,
-                        TlsError::Eof.to_string(),
-                    ))
-                }
-                Err(error) => {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        error.to_string(),
-                    ))
-                }
+                Err(TlsError::CloseNotify) => break,
+                Err(error) => return Err(error.into()),
             }
         }
-        let n = (self.rbuf.len() - self.rpos).min(out.len());
-        out[..n].copy_from_slice(&self.rbuf[self.rpos..self.rpos + n]);
-        self.rpos += n;
-        Ok(n)
+        Ok(&self.rbuf[self.rpos..])
+    }
+
+    fn consume(&mut self, amount: usize) {
+        self.rpos += amount;
     }
 }
 
 impl<S: Read + Write> Write for TlsStream<S> {
-    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
         if data.is_empty() {
             return Ok(0);
         }
-        self.conn
-            .write_app(&mut self.inner, data)
-            .map_err(|_| std::io::Error::other("Could not write TLS data"))?;
+        self.conn.write_app(&mut self.inner, data)?;
         Ok(data.len())
     }
-    fn flush(&mut self) -> std::io::Result<()> {
+    fn flush(&mut self) -> io::Result<()> {
         self.inner.flush()
     }
 }
@@ -115,5 +111,28 @@ mod tests {
         let mut stream = TlsStream::new(test_tls13_connection(), NoIo);
         assert_eq!(stream.read(&mut []).unwrap(), 0);
         assert_eq!(stream.write(&[]).unwrap(), 0);
+    }
+
+    #[test]
+    fn a_failed_wait_keeps_its_reason() {
+        struct Stalled;
+        impl Read for Stalled {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::ErrorKind::TimedOut.into())
+            }
+        }
+        impl Write for Stalled {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(io::ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut stream = TlsStream::new(test_tls13_connection(), Stalled);
+        let read = stream.read(&mut [0; 1]).unwrap_err();
+        assert_eq!(read.kind(), io::ErrorKind::TimedOut);
+        let written = stream.write(b"x").unwrap_err();
+        assert_eq!(written.kind(), io::ErrorKind::BrokenPipe);
     }
 }

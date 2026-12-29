@@ -562,7 +562,10 @@ fn handshake_does_not_answer_eof_io_or_peer_alerts() {
     let cfg = insecure_test_client("localhost");
     for (input, expected) in [
         (Vec::new(), TlsError::Eof),
-        (vec![22, 3, 3, 0, 10, 2], TlsError::Io),
+        (
+            vec![22, 3, 3, 0, 10, 2],
+            TlsError::Io(std::io::ErrorKind::UnexpectedEof),
+        ),
         (
             vec![21, 3, 3, 0, 2, 2, 40],
             TlsError::PeerAlert {

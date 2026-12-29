@@ -2,10 +2,14 @@
 //! the listing; download URLs are built under the fixed repository, and versions and hashes come
 //! only from the signed manifest.
 
+use std::fs::File;
+use std::io::Read;
+use std::path::Path;
 use std::time::Duration;
 
 use onetdns_config::UpdateChannel;
-use onetdns_http::HostResolver;
+use onetdns_core::fs::unnamed_copy;
+use onetdns_http::{HostResolver, HttpError, Resp};
 
 use super::manifest::{self, Asset, ManifestError, Scheme, TrustedKeys};
 use super::version::Version;
@@ -14,8 +18,6 @@ use super::version::Version;
 const RELEASES_API: &str = "https://api.github.com/repos/onetwohour/OnetDNS-Core/releases";
 const DOWNLOAD_BASE: &str = "https://github.com/onetwohour/OnetDNS-Core/releases/download";
 const RELEASE_PAGE_BASE: &str = "https://github.com/onetwohour/OnetDNS-Core/releases/tag";
-/// Room for long release notes.
-const MAX_LISTING_BYTES: u64 = 4 * 1024 * 1024;
 const SMALL_TIMEOUT: Duration = Duration::from_secs(30);
 const EXECUTABLE_TIMEOUT: Duration = Duration::from_secs(600);
 
@@ -51,26 +53,29 @@ pub(crate) fn check(
     keys: &TrustedKeys,
     resolver: &HostResolver,
 ) -> Result<Finding, String> {
-    let listing = fetch(RELEASES_API, MAX_LISTING_BYTES, SMALL_TIMEOUT, resolver)?
+    let listing = fetch(RELEASES_API, SMALL_TIMEOUT, resolver)?
         .ok_or_else(|| "GitHub did not find the OnetDNS release list".to_string())?;
-    let listing = String::from_utf8(listing)
-        .map_err(|_| "The GitHub release list is not UTF-8 text".to_string())?;
-    let Some(candidate) = newest_candidate(&listing, current, channel)? else {
+    let newest = newest_candidate(listing, current, channel)
+        .map_err(|error| format!("Could not read the GitHub release list: {error}"))?;
+    let Some(candidate) = newest else {
         return Ok(Finding::UpToDate);
     };
     let version = candidate.to_string();
-    let manifest = fetch(
-        &asset_url(&version, manifest::MANIFEST_FILE),
-        manifest::MAX_MANIFEST_BYTES as u64,
-        SMALL_TIMEOUT,
-        resolver,
-    )?;
+    let url = asset_url(&version, manifest::MANIFEST_FILE);
+    let manifest = match fetch(&url, SMALL_TIMEOUT, resolver)? {
+        Some(response) => Some(response.into_bytes().map_err(|error| failed(&url, error))?),
+        None => None,
+    };
     let mut signatures = Vec::new();
     if manifest.is_some() {
         for scheme in keys.schemes() {
             let url = asset_url(&version, scheme.file());
-            let limit = scheme.signature_len() as u64;
-            if let Some(signature) = fetch(&url, limit, SMALL_TIMEOUT, resolver)? {
+            if let Some(response) = fetch(&url, SMALL_TIMEOUT, resolver)? {
+                // One byte over the length is enough to refuse a longer one.
+                let mut body = response.body.take(scheme.signature_len() as u64 + 1);
+                let mut signature = Vec::new();
+                body.read_to_end(&mut signature)
+                    .map_err(|error| failed(&url, error))?;
                 signatures.push((scheme, signature));
             }
         }
@@ -78,22 +83,21 @@ pub(crate) fn check(
     open_release(manifest.as_deref(), &signatures, &version, target, keys)
 }
 
-/// Checks size and SHA-256 against the manifest.
-pub(crate) fn download(release: &Release, resolver: &HostResolver) -> Result<Vec<u8>, String> {
-    let body = fetch(
-        &asset_url(&release.version, &release.asset.file),
-        release.asset.size,
-        EXECUTABLE_TIMEOUT,
-        resolver,
-    )?
-    .ok_or_else(|| {
+/// Downloads the executable to a file in `folder`. What it holds is checked when it is staged.
+pub(crate) fn download(
+    release: &Release,
+    folder: &Path,
+    resolver: &HostResolver,
+) -> Result<File, String> {
+    let url = asset_url(&release.version, &release.asset.file);
+    let response = fetch(&url, EXECUTABLE_TIMEOUT, resolver)?.ok_or_else(|| {
         format!(
             "The update manifest of version {} lists {}, but the release does not have that file",
             release.version, release.asset.file
         )
     })?;
-    verify_executable(&body, &release.asset)?;
-    Ok(body)
+    unnamed_copy(folder, response.body.take(release.asset.size))
+        .map_err(|error| failed(&url, error))
 }
 
 /// The version is signature-checked or parsed from a tag, so it goes into the path as is.
@@ -103,41 +107,37 @@ fn asset_url(version: &str, file: &str) -> String {
 
 /// None for a 404. Names resolve only through `resolver`, and internal addresses are never
 /// connected to, redirects included.
-fn fetch(
-    url: &str,
-    limit: u64,
-    timeout: Duration,
-    resolver: &HostResolver,
-) -> Result<Option<Vec<u8>>, String> {
-    let response = onetdns_http::get(url, Some(timeout), limit)
+fn fetch(url: &str, timeout: Duration, resolver: &HostResolver) -> Result<Option<Resp>, String> {
+    let response = onetdns_http::get(url, Some(timeout))
         .resolver(resolver.clone())
         .deny_private_targets()
         .call()
-        .map_err(|error| format!("Could not download {url}: {error}"))?;
+        .map_err(|error| failed(url, error))?;
     match response.status {
-        200 => Ok(Some(response.body)),
+        200 => Ok(Some(response)),
         404 => Ok(None),
         status => Err(format!("{url} answered with HTTP status {status}")),
     }
 }
 
+fn failed(url: &str, error: impl std::fmt::Display) -> String {
+    format!("Could not download {url}: {error}")
+}
+
 /// Only tag names are read; tags that do not start with v or do not parse as versions are skipped.
 fn newest_candidate(
-    listing: &str,
+    listing: Resp,
     current: &Version,
     channel: UpdateChannel,
-) -> Result<Option<Version>, String> {
-    let parsed = onetdns_core::json::parse_with_limit(listing, MAX_LISTING_BYTES as usize)
-        .map_err(|error| format!("Could not read the GitHub release list: {error}"))?;
-    let releases = parsed
-        .as_array()
-        .ok_or_else(|| "The GitHub release list is not a JSON array".to_string())?;
-    Ok(releases
-        .iter()
-        .filter_map(|release| release.get("tag_name")?.as_str())
-        .filter_map(Version::from_tag)
-        .filter(|candidate| current.accepts(candidate, channel))
-        .max())
+) -> Result<Option<Version>, HttpError> {
+    let mut newest = None;
+    listing.for_each_json(|release| {
+        let tag = release.get("tag_name").and_then(|tag| tag.as_str());
+        let version = tag.and_then(Version::from_tag);
+        let candidate = version.filter(|version| current.accepts(version, channel));
+        newest = candidate.max(newest.take());
+    })?;
+    Ok(newest)
 }
 
 /// `manifest` is None when the release lacks it, and `signatures` holds the signatures it has. A
@@ -182,26 +182,6 @@ fn open_release(
     }
 }
 
-fn verify_executable(body: &[u8], asset: &Asset) -> Result<(), String> {
-    use sha2::{Digest, Sha256};
-
-    if body.len() as u64 != asset.size {
-        return Err(format!(
-            "The downloaded {} is {} bytes, but the update manifest says {} bytes",
-            asset.file,
-            body.len(),
-            asset.size
-        ));
-    }
-    if <[u8; 32]>::from(Sha256::digest(body)) != asset.sha256 {
-        return Err(format!(
-            "The downloaded {} does not match the SHA-256 in the update manifest",
-            asset.file
-        ));
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -212,6 +192,11 @@ mod tests {
 
     fn v(text: &str) -> Version {
         Version::parse(text).unwrap_or_else(|| panic!("{text} 를 읽지 못했습니다"))
+    }
+
+    fn newest(body: &str, current: &str, channel: UpdateChannel) -> Option<Option<Version>> {
+        let listing = Resp::parsed(format!("HTTP/1.1 200 OK\r\n\r\n{body}").as_bytes());
+        newest_candidate(listing, &v(current), channel).ok()
     }
 
     /// With other fields, like a GitHub response.
@@ -258,9 +243,9 @@ mod tests {
     fn newest_candidate_follows_the_version_rules() {
         let tags = listing(&[
             "v0.1.0-alpha.7",
+            "v0.2.0-beta.1",
             "v0.1.0-alpha.12",
             "v0.1.0",
-            "v0.2.0-beta.1",
             "v0.0.9",
             "nightly",
             "0.9.0",
@@ -269,54 +254,45 @@ mod tests {
         ]);
         use UpdateChannel::{Alpha, Stable};
         assert_eq!(
-            newest_candidate(&tags, &v("0.0.9"), Alpha),
-            Ok(Some(v("0.2.0-beta.1"))),
+            newest(&tags, "0.0.9", Alpha),
+            Some(Some(v("0.2.0-beta.1"))),
             "알파 채널은 시험판과 정식판을 모두 봅니다"
         );
         assert_eq!(
-            newest_candidate(&tags, &v("0.0.9"), Stable),
-            Ok(Some(v("0.1.0"))),
+            newest(&tags, "0.0.9", Stable),
+            Some(Some(v("0.1.0"))),
             "정식판 채널은 시험판으로 가지 않습니다"
         );
         assert_eq!(
-            newest_candidate(&tags, &v("0.1.0-alpha.5"), Stable),
-            Ok(Some(v("0.1.0"))),
+            newest(&tags, "0.1.0-alpha.5", Stable),
+            Some(Some(v("0.1.0"))),
             "시험판을 쓰다가 정식판 채널로 바꾸면 다음 정식판을 기다립니다"
         );
         assert_eq!(
-            newest_candidate(&tags, &v("0.2.0-beta.1"), Alpha),
-            Ok(None),
+            newest(&tags, "0.2.0-beta.1", Alpha),
+            Some(None),
             "같은 버전으로는 가지 않습니다"
         );
-        assert_eq!(
-            newest_candidate(&listing(&[]), &v("0.1.0"), Alpha),
-            Ok(None)
-        );
+        assert_eq!(newest(&listing(&[]), "0.1.0", Alpha), Some(None));
     }
 
     #[test]
     fn malformed_listings_fail_the_check() {
+        use UpdateChannel::Stable;
         for body in ["{\"message\":\"API rate limit exceeded\"}", "not json", ""] {
-            assert!(
-                newest_candidate(body, &v("0.1.0"), UpdateChannel::Stable).is_err(),
-                "{body:?}"
-            );
+            assert_eq!(newest(body, "0.1.0", Stable), None, "{body:?}");
         }
+        let nameless = "[{\"tag_name\":7},{\"name\":\"v9.0.0\"}]";
         assert_eq!(
-            newest_candidate(
-                "[{\"tag_name\":7},{\"name\":\"v9.0.0\"}]",
-                &v("0.1.0"),
-                UpdateChannel::Stable
-            ),
-            Ok(None),
+            newest(nameless, "0.1.0", Stable),
+            Some(None),
             "태그 이름이 문자열이 아닌 항목은 건너뜁니다"
         );
     }
 
     #[test]
     fn signed_release_with_this_target_is_available() {
-        let executable = b"new executable".as_slice();
-        let text = manifest_for("0.1.0", TARGET, executable);
+        let text = manifest_for("0.1.0", TARGET, b"new executable");
         let finding = open_release(
             Some(text.as_bytes()),
             &signed(&signing_key(), &text),
@@ -329,7 +305,6 @@ mod tests {
         };
         assert_eq!(release.version, "0.1.0");
         assert_eq!(release.asset.target, TARGET);
-        assert_eq!(verify_executable(executable, &release.asset), Ok(()));
     }
 
     #[test]
@@ -372,29 +347,6 @@ mod tests {
         let text = manifest_for("0.1.0", TARGET, b"x");
         let foreign = signed(&SigningKey::from_bytes(&[10; 32]), &text);
         assert!(open_release(Some(text.as_bytes()), &foreign, "0.1.0", TARGET, &keys()).is_err());
-    }
-
-    #[test]
-    fn downloaded_executables_must_match_the_manifest() {
-        let executable = b"new executable".to_vec();
-        let asset = Asset {
-            target: TARGET.to_string(),
-            file: manifest::asset_file_name("0.1.0", TARGET),
-            size: executable.len() as u64,
-            sha256: Sha256::digest(&executable).into(),
-        };
-        assert_eq!(verify_executable(&executable, &asset), Ok(()));
-
-        let mut altered = executable.clone();
-        altered[0] ^= 1;
-        assert!(verify_executable(&altered, &asset).is_err(), "바뀐 바이트");
-        assert!(
-            verify_executable(&executable[1..], &asset).is_err(),
-            "짧은 파일"
-        );
-        let mut longer = executable.clone();
-        longer.push(0);
-        assert!(verify_executable(&longer, &asset).is_err(), "긴 파일");
     }
 
     #[test]

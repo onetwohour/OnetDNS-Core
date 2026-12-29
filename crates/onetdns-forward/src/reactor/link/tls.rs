@@ -487,6 +487,7 @@ fn reply(response: H2Response) -> Reply {
     match response {
         H2Response::Body { body, age } => Reply::Dns { message: body, age },
         H2Response::Status(status) => Reply::Status(status),
+        H2Response::NoRoom => Reply::NoRoom,
         H2Response::Reset => Reply::Reset,
         H2Response::Refused => Reply::Refused,
     }

@@ -53,7 +53,7 @@ pub enum Holder {
     ControlRequests,
     /// DoH requests over TCP, from their first byte until their answers are sent.
     DohRequests,
-    /// DoH3 responses from upstream servers, from their first byte until they are taken.
+    /// HTTP responses to this server's own requests, from their first byte until they are taken.
     UpstreamResponses,
     /// What is kept about authoritative servers between queries: which answer over encryption,
     /// tickets to resume with them, and which leave reused connections unanswered.
@@ -94,6 +94,12 @@ impl Holder {
         };
         limit() / 2 / holders
     }
+}
+
+/// The budget of [`Holder::UpstreamResponses`], which the HTTP clients of several crates share.
+pub fn upstream_responses() -> &'static Arc<Budget> {
+    static BUDGET: OnceLock<Arc<Budget>> = OnceLock::new();
+    BUDGET.get_or_init(|| Arc::new(Budget::new(Holder::UpstreamResponses.bytes())))
 }
 
 /// The most a std `HashMap` or `HashSet` keeps per entry of type `T`, a key and value pair for a
@@ -436,6 +442,31 @@ impl std::ops::Deref for Buffer {
 impl std::ops::DerefMut for Buffer {
     fn deref_mut(&mut self) -> &mut [u8] {
         &mut self.bytes
+    }
+}
+
+/// A value and the share that pays for what it holds.
+#[derive(Debug)]
+pub struct Paid<T> {
+    value: T,
+    share: Share,
+}
+
+impl<T> Paid<T> {
+    pub fn new(value: T, share: Share) -> Self {
+        Self { value, share }
+    }
+
+    pub fn into_parts(self) -> (T, Share) {
+        (self.value, self.share)
+    }
+}
+
+impl<T> Deref for Paid<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.value
     }
 }
 

@@ -1,9 +1,9 @@
 //! The client side of DoH3: DNS queries out, one result per request in.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
-use onetdns_core::memory::{queue_room, Budget, Buffer, Holder, Share};
+use onetdns_core::memory::{queue_room, upstream_responses, Budget, Buffer, Share};
 use onetdns_http2::server::{StackStr, MAX_DNS_MESSAGE};
 use onetdns_http2::Fields;
 
@@ -11,11 +11,6 @@ use super::control::Control;
 use super::message::{encode_message, extract_dns_response, Extracted, H3Response};
 use super::{close_on_stream_error, H3Error, H3_REQUEST_CANCELLED, H3_REQUEST_REJECTED};
 use crate::conn::{Connection, QuicError, Role};
-
-fn shared_budget() -> &'static Arc<Budget> {
-    static BUDGET: OnceLock<Arc<Budget>> = OnceLock::new();
-    BUDGET.get_or_init(|| Arc::new(Budget::new(Holder::UpstreamResponses.bytes())))
-}
 
 /// Holds a response per request in flight until the caller takes it, each paid for by a share.
 pub struct H3Client {
@@ -48,7 +43,7 @@ impl H3Client {
             control: Control::new(Role::Client),
             fields: Fields::default(),
             in_flight: HashSet::new(),
-            budget: shared_budget().clone(),
+            budget: upstream_responses().clone(),
         }
     }
 

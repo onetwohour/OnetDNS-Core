@@ -1,10 +1,13 @@
 //! Zone source backed by etcd through its v3 JSON gateway over HTTP/1.1, instead of a gRPC stack.
 //! Every key under the prefix is one zone.
 
+use std::io::Read;
 use std::net::IpAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use onetdns_core::json::Json;
+use onetdns_core::memory::{Budget, Paid};
 use onetdns_tls::TrustStore;
 
 use crate::budget::{SourceZones, SOURCE_BYTES};
@@ -45,6 +48,19 @@ struct Revisions {
     cluster: u64,
     /// In the order of the answer, which etcd sorts by key.
     keys: Vec<(String, u64)>,
+}
+
+impl Revisions {
+    fn of(answer: &Json) -> Result<Self, String> {
+        let cluster = answer.get("header");
+        let cluster = cluster.map_or(0, |header| num_field(header, "cluster_id"));
+        let mut keys = Vec::new();
+        for entry in entries(answer) {
+            let key = text_field(entry, "key").map_err(|error| format!("An etcd key {error}"))?;
+            keys.push((key, num_field(entry, "mod_revision")));
+        }
+        Ok(Self { cluster, keys })
+    }
 }
 
 impl EtcdZoneSource {
@@ -132,10 +148,8 @@ impl EtcdZoneSource {
             onetdns_core::json::escape(user),
             onetdns_core::json::escape(pass)
         );
-        let resp = self.request(AUTHENTICATE, &body)?;
-        let j = onetdns_core::json::parse(&resp)
-            .map_err(|e| format!("Could not parse the etcd authentication response JSON: {e}"))?;
-        let token = j
+        let answer = self.request(AUTHENTICATE, &body)?;
+        let token = answer
             .get("token")
             .and_then(|v| v.as_str())
             .ok_or_else(|| "The etcd authentication response has no token".to_string())?;
@@ -146,7 +160,7 @@ impl EtcdZoneSource {
     /// Gets a new token and retries once when the server rejects the current one; retrying only
     /// once keeps wrong credentials from signing in endlessly. Refuses https without roots, since
     /// TLS that does not verify the server would let any server feed zones.
-    fn request(&mut self, path: &str, body: &str) -> Result<String, String> {
+    fn request(&mut self, path: &str, body: &str) -> Result<Paid<Json>, String> {
         let endpoint = self.checked_endpoint()?;
         if endpoint.https && self.tls.is_none() {
             return Err(
@@ -175,8 +189,9 @@ impl EtcdZoneSource {
     /// A new connection per call; etcd is called a few times per reload, so keeping one open is
     /// not worth the state. A redirect is an error: `check` judged the endpoint, not where a
     /// redirect would lead.
-    fn post(&self, url: &str, body: &str, token: Option<&str>) -> Result<String, HttpError> {
-        let mut req = onetdns_http::post(url, Some(HTTP_TIMEOUT), SOURCE_BYTES as u64)
+    fn post(&self, url: &str, body: &str, token: Option<&str>) -> Result<Paid<Json>, HttpError> {
+        let mut req = onetdns_http::post(url, Some(HTTP_TIMEOUT))
+            .budget(Arc::new(Budget::new(SOURCE_BYTES)))
             .header("Content-Type", "application/json")
             .body_string(body)
             .no_redirects();
@@ -189,78 +204,51 @@ impl EtcdZoneSource {
         if let Some(resolver) = &self.resolver {
             req = req.resolver(resolver.clone());
         }
-        let resp = req
-            .call()
-            .map_err(|error| HttpError::Other(format!("etcd request failed: {error}")))?;
+        let resp = req.call()?;
         match resp.status {
-            200 => resp
-                .into_string()
-                .map_err(|_| HttpError::Other("etcd JSON is not valid UTF-8".into())),
+            200 => Ok(resp.into_json()?),
             401 => Err(HttpError::Unauthorized),
-            status => Err(HttpError::Other(format!(
-                "etcd returned HTTP error {status}: {}",
-                String::from_utf8_lossy(&resp.body[..resp.body.len().min(200)])
-            ))),
+            status => {
+                let mut said = Vec::new();
+                // What arrived says more than the status alone.
+                let _ = resp.body.take(200).read_to_end(&mut said);
+                let said = String::from_utf8_lossy(&said);
+                Err(HttpError::Other(format!(
+                    "etcd returned HTTP error {status}: {said}"
+                )))
+            }
         }
     }
 
-    /// With `keys_only`, values are left out: change detection needs only keys and revisions, not
-    /// the zone text every cycle.
-    fn range_body(&self, keys_only: bool) -> String {
+    /// The keys under the prefix. With `keys_only`, values are left out: change detection needs
+    /// only keys and revisions, not the zone text every cycle.
+    fn range(&mut self, keys_only: bool) -> Result<Paid<Json>, String> {
         let key = b64(self.prefix.as_bytes());
         let range_end = b64(&prefix_end(self.prefix.as_bytes()));
-        if keys_only {
-            format!("{{\"key\":\"{key}\",\"range_end\":\"{range_end}\",\"keys_only\":true}}")
-        } else {
-            format!("{{\"key\":\"{key}\",\"range_end\":\"{range_end}\"}}")
-        }
-    }
-
-    /// The entries under the prefix, with the text of their values unless `keys_only`.
-    fn range(&mut self, keys_only: bool) -> Result<(Revisions, Vec<String>), String> {
-        let query = self.range_body(keys_only);
-        let answer = onetdns_core::json::parse(&self.request("/v3/kv/range", &query)?)
-            .map_err(|e| format!("Invalid etcd response JSON: {e}"))?;
-        let mut revisions = Revisions {
-            cluster: answer
-                .get("header")
-                .map_or(0, |header| num_field(header, "cluster_id")),
-            keys: Vec::new(),
-        };
-        let mut texts = Vec::new();
-        for entry in answer
-            .get("kvs")
-            .and_then(Json::as_array)
-            .into_iter()
-            .flatten()
-        {
-            let key = text_field(entry, "key").map_err(|error| format!("An etcd key {error}"))?;
-            if !keys_only {
-                let text = text_field(entry, "value")
-                    .map_err(|error| format!("The value of etcd key {key} {error}"))?;
-                texts.push(text);
-            }
-            revisions.keys.push((key, num_field(entry, "mod_revision")));
-        }
-        Ok((revisions, texts))
+        let keys_only = if keys_only { ",\"keys_only\":true" } else { "" };
+        let query = format!("{{\"key\":\"{key}\",\"range_end\":\"{range_end}\"{keys_only}}}");
+        self.request("/v3/kv/range", &query)
     }
 
     fn read_changes(&mut self) -> Result<Option<ZoneStore>, String> {
         if self.seen.is_some() {
-            let (now, _) = self.range(true)?;
+            let now = Revisions::of(&*self.range(true)?)?;
             if self.seen.as_ref() == Some(&now) {
                 return Ok(None);
             }
         }
-        let (revisions, texts) = self.range(false)?;
+        let answer = self.range(false)?;
+        let revisions = Revisions::of(&answer)?;
         let mut read = SourceZones::default();
-        for ((key, _), text) in revisions.keys.iter().zip(&texts) {
+        for (entry, (key, _)) in entries(&answer).zip(&revisions.keys) {
             let origin = key
                 .strip_prefix(&self.prefix)
                 .ok_or_else(|| format!("etcd returned a key outside the prefix: '{key}'"))?;
             // The prefix itself names no zone.
             if !origin.is_empty() {
-                read.push(origin.to_string(), self.held.read_row(origin, text)?)?;
+                let text = text_field(entry, "value")
+                    .map_err(|error| format!("The value of etcd key {key} {error}"))?;
+                read.push(origin.to_string(), self.held.read_row(origin, &text)?)?;
             }
         }
         self.seen = Some(revisions);
@@ -285,6 +273,11 @@ impl ZoneSource for EtcdZoneSource {
     fn describe(&self) -> String {
         format!("etcd({}, prefix={})", self.endpoint, self.prefix)
     }
+}
+
+fn entries(answer: &Json) -> impl Iterator<Item = &Json> {
+    let pairs = answer.get("kvs").and_then(Json::as_array);
+    pairs.into_iter().flatten()
 }
 
 /// The text in a field, which etcd sends in base64 and leaves out when it is empty.
@@ -335,6 +328,18 @@ impl std::fmt::Display for HttpError {
             HttpError::Unauthorized => write!(f, "etcd HTTP 401 (authentication failed)"),
             HttpError::Other(s) => write!(f, "{s}"),
         }
+    }
+}
+
+impl From<onetdns_http::HttpError> for HttpError {
+    fn from(error: onetdns_http::HttpError) -> Self {
+        HttpError::Other(match error {
+            onetdns_http::HttpError::NoRoom => format!(
+                "The etcd answer exceeds the size limit ({} MiB)",
+                SOURCE_BYTES >> 20
+            ),
+            error => format!("etcd request failed: {error}"),
+        })
     }
 }
 

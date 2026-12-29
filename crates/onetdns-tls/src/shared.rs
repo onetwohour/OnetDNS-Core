@@ -29,10 +29,6 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-fn tls_io_error(error: TlsError) -> std::io::Error {
-    std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string())
-}
-
 impl<S: Clone> Clone for SharedTlsStream<S> {
     fn clone(&self) -> Self {
         Self {
@@ -66,9 +62,7 @@ impl<S> SharedTlsStream<S> {
 impl<S: Write> SharedTlsStream<S> {
     /// RFC 8446 requires it before closing the write side, or the peer sees a truncation.
     pub fn send_close_notify(&mut self) -> std::io::Result<()> {
-        lock(&self.conn)
-            .send_close_notify(&mut self.io)
-            .map_err(tls_io_error)
+        Ok(lock(&self.conn).send_close_notify(&mut self.io)?)
     }
 }
 
@@ -88,20 +82,13 @@ impl<S: Read + Write> Read for SharedTlsStream<S> {
             }
             let record = match received.records.next_record() {
                 Ok(record) => record,
-                Err(error) => {
-                    return Err(tls_io_error(
-                        lock(&self.conn).fail_read(&mut self.io, error),
-                    ))
-                }
+                Err(error) => return Err(lock(&self.conn).fail_read(&mut self.io, error).into()),
             };
             let Some(record) = record else {
                 let mut chunk = [0u8; 8192];
                 let n = self.io.read(&mut chunk)?;
                 if n == 0 {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::UnexpectedEof,
-                        TlsError::Eof.to_string(),
-                    ));
+                    return Err(TlsError::Eof.into());
                 }
                 received.records.feed(&chunk[..n]);
                 continue;
@@ -113,7 +100,7 @@ impl<S: Read + Write> Read for SharedTlsStream<S> {
                 }
                 Ok(None) => {}
                 Err(TlsError::CloseNotify) => return Ok(0),
-                Err(error) => return Err(tls_io_error(error)),
+                Err(error) => return Err(error.into()),
             }
         }
     }
@@ -124,9 +111,7 @@ impl<S: Write> Write for SharedTlsStream<S> {
         if data.is_empty() {
             return Ok(0);
         }
-        lock(&self.conn)
-            .write_app(&mut self.io, data)
-            .map_err(|_| std::io::Error::other("Could not write TLS data"))?;
+        lock(&self.conn).write_app(&mut self.io, data)?;
         Ok(data.len())
     }
 

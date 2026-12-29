@@ -12,7 +12,7 @@ mod stamp;
 pub use stamp::FileStamp;
 
 use std::fs::File;
-use std::io::{self, Write};
+use std::io::{self, Read, Seek, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -47,6 +47,41 @@ pub fn open_private(path: &Path, how: PrivateOpen) -> io::Result<File> {
             options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
         }
         options.open(path)
+    }
+}
+
+/// Copies `contents` to a file in `folder` for this process alone, gone once it is closed, however
+/// that comes about. The file is left at its start.
+pub fn unnamed_copy(folder: &Path, mut contents: impl Read) -> io::Result<File> {
+    let mut file = create_unnamed(folder)?;
+    io::copy(&mut contents, &mut file)?;
+    file.rewind()?;
+    Ok(file)
+}
+
+fn create_unnamed(folder: &Path) -> io::Result<File> {
+    let path = replacement_path(&folder.join("unnamed"))?;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create_new(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_ATTRIBUTE_TEMPORARY: u32 = 0x0000_0100;
+        const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+
+        options
+            .share_mode(0)
+            .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
+            .attributes(FILE_ATTRIBUTE_TEMPORARY)
+            .open(path)
+    }
+    #[cfg(not(windows))]
+    {
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let file = options.open(&path)?;
+        std::fs::remove_file(&path)?;
+        Ok(file)
     }
 }
 
@@ -1184,6 +1219,22 @@ mod tests {
         let error = open_private(&path, PrivateOpen::CreateNew).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(std::fs::read(&path).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn an_unnamed_file_is_out_of_reach_and_gone_once_closed() {
+        let dir = ScratchDir::new();
+        let names = || -> Vec<_> {
+            let entries = std::fs::read_dir(&*dir).unwrap();
+            entries.map(|entry| entry.unwrap().path()).collect()
+        };
+        let file = unnamed_copy(&dir, b"held".as_slice()).unwrap();
+        assert_eq!(io::read_to_string(&file).unwrap(), "held");
+        for name in names() {
+            assert!(File::open(name).is_err(), "쥐고 있는 파일이 열립니다");
+        }
+        drop(file);
+        assert!(names().is_empty(), "닫은 파일이 남았습니다");
     }
 
     #[test]

@@ -341,20 +341,15 @@ fn unfinished_record_write_stops_later_writes() {
         }
     }
 
+    let blocked = Err(TlsError::Io(std::io::ErrorKind::WouldBlock));
     let mut conn = test_tls13_connection();
-    assert_eq!(
-        conn.write_app(&mut SendBuffer(10), b"dns answer"),
-        Err(TlsError::Io)
-    );
-    assert_eq!(conn.send_close_notify(&mut NoIo), Err(TlsError::Io));
-    assert_eq!(conn.write_app(&mut NoIo, b"dns"), Err(TlsError::Io));
+    assert_eq!(conn.write_app(&mut SendBuffer(10), b"dns answer"), blocked);
+    assert_eq!(conn.send_close_notify(&mut NoIo), blocked);
+    assert_eq!(conn.write_app(&mut NoIo, b"dns"), blocked);
 
     let mut conn = test_tls13_connection();
-    assert_eq!(
-        conn.send_close_notify(&mut SendBuffer(3)),
-        Err(TlsError::Io)
-    );
-    assert_eq!(conn.write_app(&mut NoIo, b"dns"), Err(TlsError::Io));
+    assert_eq!(conn.send_close_notify(&mut SendBuffer(3)), blocked);
+    assert_eq!(conn.write_app(&mut NoIo, b"dns"), blocked);
 }
 
 #[test]
