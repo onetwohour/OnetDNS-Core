@@ -183,6 +183,28 @@ pub(crate) fn mock_udp(ip: Ipv4Addr) -> SocketAddr {
     addr
 }
 
+/// Answers one query; the handle gives the address it came from.
+pub(crate) fn answer_once(ip: Ipv4Addr) -> (SocketAddr, std::thread::JoinHandle<SocketAddr>) {
+    let sock = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
+    let addr = sock.local_addr().unwrap();
+    let asker = std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        let (n, from) = sock.recv_from(&mut buf).unwrap();
+        let req = Message::parse(&buf[..n]).unwrap();
+        sock.send_to(&answer_for(&req, ip).try_encode().unwrap(), from)
+            .unwrap();
+        from
+    });
+    (addr, asker)
+}
+
+pub(crate) fn assert_port_free(port: u16) {
+    assert!(
+        onetdns_core::udp::bind((Ipv4Addr::UNSPECIFIED, port)).is_ok(),
+        "질의를 마친 소켓이 포트 {port} 를 쥐고 있습니다. 다음 질의가 공격자가 본 포트로 나갈 수 있습니다"
+    );
+}
+
 pub(crate) fn query(name: &str) -> Message {
     Message::query(0xBEEF, Name::from_str(name).unwrap(), RecordType::A)
 }

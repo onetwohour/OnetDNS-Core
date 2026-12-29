@@ -9,14 +9,12 @@ use onetdns_proto::{Message, Name, RData, RecordType};
 
 use crate::authority::{query_server_over, AuthorityTransport};
 use crate::authority_query::{wait_any, AuthorityQuery};
-use crate::connect::outgoing_bind;
 use crate::flight::flight_followed;
 use crate::opportunistic::Encryption;
 use crate::testing::{
-    answer_for, mock_udp, query, spawn_tcp_answerer, spawn_udp_tcp_upstream, wait_until,
-    AfterAnswer,
+    answer_for, answer_once, assert_port_free, query, spawn_tcp_answerer, spawn_udp_tcp_upstream,
+    wait_until, AfterAnswer,
 };
-use crate::udp::{udp_pool_counts, UDP_SOCKET_POOL_SIZE};
 use crate::ForwardError;
 
 fn run_authority_query(query: &mut AuthorityQuery) -> Result<Message, ForwardError> {
@@ -53,27 +51,23 @@ fn counting_udp(delay: Duration, skip: usize) -> (SocketAddr, Arc<AtomicUsize>) 
 }
 
 #[test]
-fn an_authority_query_runs_on_the_calling_thread_and_keeps_its_socket() {
-    let server = mock_udp(Ipv4Addr::new(192, 0, 2, 10));
+fn an_answered_authority_query_lets_go_of_its_port() {
+    let (server, asked) = answer_once(Ipv4Addr::new(192, 0, 2, 10));
     let request = Arc::new(query("inline.example"));
-    let mut asked = AuthorityQuery::start(
+    let mut pending = AuthorityQuery::start(
         server,
         &request,
         Duration::from_secs(5),
         AuthorityTransport::Udp,
         false,
     );
-    let answer = run_authority_query(&mut asked).expect("답을 받아야 합니다");
+    let answer = run_authority_query(&mut pending).expect("답을 받아야 합니다");
     assert_eq!(answer.header.id, request.header.id);
     assert!(matches!(
         answer.answers.first().map(|r| &r.rdata),
         Some(RData::A(ip)) if *ip == Ipv4Addr::new(192, 0, 2, 10)
     ));
-    let (idle, _) = udp_pool_counts(outgoing_bind(server));
-    assert_eq!(
-        idle, 1,
-        "교환에 쓴 소켓이 이 스레드의 풀로 돌아오지 않았습니다"
-    );
+    assert_port_free(asked.join().unwrap().port());
 }
 
 #[test]
@@ -195,39 +189,6 @@ fn a_dropped_query_others_joined_is_finished_for_them() {
         1,
         "같은 질의를 한 번 더 보냈습니다"
     );
-}
-
-#[test]
-/// The fourth SAD DNS layer on the path recursion takes; see `udp_exchange`'s test.
-fn an_unanswered_or_dropped_authority_query_never_parks_its_socket() {
-    let silent = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
-    let server = silent.local_addr().unwrap();
-    let bind = outgoing_bind(server);
-    let pooled = || udp_pool_counts(bind);
-    let request = Arc::new(query("unanswered.example"));
-    for _ in 0..UDP_SOCKET_POOL_SIZE * 2 {
-        let mut asked = AuthorityQuery::start(
-            server,
-            &request,
-            Duration::from_millis(20),
-            AuthorityTransport::Udp,
-            false,
-        );
-        assert!(run_authority_query(&mut asked).is_err());
-        drop(AuthorityQuery::start(
-            server,
-            &request,
-            Duration::from_secs(5),
-            AuthorityTransport::Udp,
-            false,
-        ));
-    }
-    assert_eq!(
-        pooled(),
-        (0, 0),
-        "답을 못 받은 소켓이 풀에 들어갔습니다. 다음 질의가 관측된 포트로 나갑니다"
-    );
-    drop(silent);
 }
 
 #[test]

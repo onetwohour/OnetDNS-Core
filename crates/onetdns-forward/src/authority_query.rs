@@ -5,13 +5,14 @@
 
 use std::cell::RefCell;
 use std::io::ErrorKind;
-use std::net::SocketAddr;
+use std::net::{SocketAddr, UdpSocket};
 use std::sync::mpsc::{sync_channel, Receiver};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use onetdns_core::flight::{FlightLeader, Follower, Joined};
 use onetdns_core::poll::{AsSocket, Bell, Interest};
+use onetdns_core::upstream;
 use onetdns_core::workers::{self, Extra};
 use onetdns_proto::Message;
 
@@ -19,15 +20,11 @@ use crate::authority::{
     conform_authority_answer, query_server_over, questions_case_exact, AuthorityTransport,
     CasePolicy,
 };
-use crate::connect::outgoing_bind;
 use crate::deadline::deadline_after;
 use crate::flight::{authority_flights, AuthorityQueryKey};
 use crate::opportunistic::{DoqExchange, Encryption};
 use crate::tcp_query::{tcp_exchange, TcpExchange};
-use crate::udp::{
-    discard_pooled_udp_socket, return_pooled_udp_socket, take_pooled_udp_socket, unpool_udp_socket,
-    PooledUdpSocket, UDP_RECV_BUFFER,
-};
+use crate::udp::{query_socket, UDP_RECV_BUFFER};
 use crate::{io_err, next_id, validate_response, with_query_wire, ForwardError};
 
 /// Datagrams read per call, so forged answers flooding the socket cannot hold the caller.
@@ -70,8 +67,7 @@ enum Leg {
 }
 
 struct UdpLeg {
-    socket: PooledUdpSocket,
-    bind: SocketAddr,
+    socket: upstream::Socket<UdpSocket>,
     wire: Vec<u8>,
     wire_id: u16,
     exact_case: bool,
@@ -187,19 +183,15 @@ impl AuthorityQuery {
 
     /// Asks again over TCP, still leading the same flight.
     fn retry_over_tcp(&mut self) {
-        let Leg::Udp(leg) = std::mem::replace(&mut self.leg, Leg::Done) else {
-            return;
-        };
-        let UdpLeg {
-            socket,
-            bind,
+        let Leg::Udp(UdpLeg {
             wire,
             wire_id,
             flight,
             ..
-        } = leg;
-        // The exchange's answer has yet to come, so the socket is not reused.
-        discard_pooled_udp_socket(bind, socket);
+        }) = std::mem::replace(&mut self.leg, Leg::Done)
+        else {
+            return;
+        };
         self.leg = start_tcp(self.server, &wire, wire_id, self.deadline, flight);
     }
 }
@@ -256,18 +248,15 @@ fn start_here(
             };
         }
     }
-    let bind = outgoing_bind(server);
-    let socket = match take_pooled_udp_socket(bind, true) {
+    let socket = match query_socket(server, true) {
         Ok(socket) => socket,
         Err(error) => return failed(flight, io_err(error)),
     };
-    if let Err(error) = socket.sock.send_to(&wire, server) {
-        discard_pooled_udp_socket(bind, socket);
+    if let Err(error) = socket.send_to(&wire, server) {
         return failed(flight, io_err(error));
     }
     Leg::Udp(UdpLeg {
         socket,
-        bind,
         wire,
         wire_id,
         exact_case: policy != CasePolicy::Normalized,
@@ -349,7 +338,7 @@ impl UdpLeg {
         UDP_RECV_BUFFER.with(|slot| {
             let mut buf = slot.borrow_mut();
             for _ in 0..READS_PER_POLL {
-                let (len, from) = match self.socket.sock.recv_from(&mut buf) {
+                let (len, from) = match self.socket.recv_from(&mut buf) {
                     Ok(received) => received,
                     Err(error) if error.kind() == ErrorKind::WouldBlock => return None,
                     Err(error) if error.kind() == ErrorKind::Interrupted => continue,
@@ -385,20 +374,13 @@ impl UdpLeg {
         }
     }
 
-    /// Only a socket that ended in an answer goes back to the pool, as in the blocking exchange.
     fn close(self, result: &Result<Message, ForwardError>) {
-        if result.is_ok() {
-            return_pooled_udp_socket(self.bind, self.socket);
-        } else {
-            discard_pooled_udp_socket(self.bind, self.socket);
-        }
         if let Some(led) = self.flight {
             led.finish(result);
         }
     }
 
     fn abandon(mut self, request: Arc<Message>, server: SocketAddr, deadline: Instant) {
-        unpool_udp_socket(self.bind, &mut self.socket);
         let led = self.flight.take();
         hand_off(led, move || self.finish(&request, server, deadline));
     }
@@ -415,7 +397,7 @@ impl UdpLeg {
             if remaining.is_zero() {
                 return Err(self.timeout_error());
             }
-            if !onetdns_core::poll::readable(&self.socket.sock, remaining).map_err(io_err)? {
+            if !onetdns_core::poll::readable(&self.socket, remaining).map_err(io_err)? {
                 continue;
             }
             match self.read(request, server) {
@@ -523,7 +505,7 @@ pub fn wait_any<'a>(queries: impl Iterator<Item = &'a AuthorityQuery> + Clone, u
         };
         let sockets = queries
             .filter_map(|query| match &query.leg {
-                Leg::Udp(leg) => Some((&leg.socket.sock as &dyn AsSocket, Interest::Read)),
+                Leg::Udp(leg) => Some((&leg.socket as &dyn AsSocket, Interest::Read)),
                 Leg::Conn(leg) => Some(leg.exchange.watched()),
                 _ => None,
             })

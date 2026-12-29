@@ -11,7 +11,9 @@ use crate::testing::quic::{quic_upstream, slow_upstream, Act};
 use crate::testing::tls::{
     doh_upstream, dot_upstream, stream_refusing_doh_upstream, DohReply, Script, TlsUpstream,
 };
-use crate::testing::{answer_for, mock_udp, query, spawn_udp_tcp_upstream};
+use crate::testing::{
+    answer_for, answer_once, assert_port_free, mock_udp, query, spawn_udp_tcp_upstream,
+};
 use crate::upstream::Upstream;
 use crate::Socks5Proxy;
 
@@ -193,6 +195,21 @@ fn a_servfail_moves_on_to_the_next_upstream() {
     let stats = forwarder.stats_handle().snapshot();
     assert_eq!((stats[0].ok, stats[0].fail), (0, 1));
     assert_eq!((stats[1].ok, stats[1].fail), (1, 0));
+}
+
+#[test]
+fn an_answered_udp_try_lets_go_of_its_port() {
+    let (upstream, asked) = answer_once(Ipv4Addr::new(10, 0, 0, 9));
+    let forwarder = forwarder(vec![Upstream::udp(upstream)], Strategy::Sequential);
+    let mut reactor = ForwardReactor::default();
+    reactor.submit(&forwarder, &query("port.test"), 1, Instant::now());
+
+    let done = run(&mut reactor, 1, Duration::from_secs(2));
+    assert_eq!(
+        done.iter().map(answer).collect::<Vec<_>>(),
+        [(1, Some(Ipv4Addr::new(10, 0, 0, 9)), 0)]
+    );
+    assert_port_free(asked.join().unwrap().port());
 }
 
 #[test]

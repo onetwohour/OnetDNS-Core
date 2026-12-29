@@ -15,15 +15,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use onetdns_core::poll::Interest;
+use onetdns_core::upstream;
 use onetdns_proto::Message;
 
-use crate::connect::outgoing_bind;
 use crate::forwarder::{Forwarder, UpstreamQuery, Walk};
 use crate::tcp_query::TcpExchange;
-use crate::udp::{
-    discard_pooled_udp_socket, return_pooled_udp_socket, take_pooled_udp_socket, PooledUdpSocket,
-    UDP_RECV_BUFFER,
-};
+use crate::udp::{query_socket, UDP_RECV_BUFFER};
 use crate::upstream::{Endpoint, Transport};
 use crate::{io_err, validate_response, ForwardError};
 use link::{LinkTry, Links, LINK};
@@ -122,10 +119,7 @@ struct Attempt {
 }
 
 enum Io {
-    Udp {
-        socket: PooledUdpSocket,
-        bind: SocketAddr,
-    },
+    Udp(upstream::Socket<UdpSocket>),
     /// Asked again after a truncated answer, or the upstream speaks only TCP.
     Tcp(TcpExchange),
     /// DoT, DoQ or DoH3, on a link other exchanges may share.
@@ -454,13 +448,9 @@ impl Attempt {
         let query = &ask.query;
         let io = match server.transport {
             Transport::Udp => {
-                let bind = outgoing_bind(to);
-                let socket = take_pooled_udp_socket(bind, true).map_err(io_err)?;
-                if let Err(error) = socket.sock.send_to(&query.wire, to) {
-                    discard_pooled_udp_socket(bind, socket);
-                    return Err(io_err(error).into());
-                }
-                Io::Udp { socket, bind }
+                let socket = query_socket(to, true).map_err(io_err)?;
+                socket.send_to(&query.wire, to).map_err(io_err)?;
+                Io::Udp(socket)
             }
             Transport::Tcp => Io::Tcp(TcpExchange::start(to, &query.wire, query.id, deadline)?),
             _ => Io::Link(LinkTry::start(server, ask, deadline, links, now)?),
@@ -477,7 +467,7 @@ impl Attempt {
     /// The socket to poll and what for; None on a link, whose own socket is polled.
     fn polled(&self) -> Option<(RawFd, Interest)> {
         match &self.io {
-            Io::Udp { socket, .. } => Some((socket.sock.as_raw_fd(), Interest::Read)),
+            Io::Udp(socket) => Some((socket.as_raw_fd(), Interest::Read)),
             Io::Tcp(tcp) => Some((tcp.stream().as_raw_fd(), tcp.interest())),
             Io::Link(_) => None,
         }
@@ -494,7 +484,7 @@ impl Attempt {
     /// When `advance` has something to do even if the socket stays quiet.
     fn wake_by(&self) -> Instant {
         match &self.io {
-            Io::Udp { .. } => self.deadline,
+            Io::Udp(_) => self.deadline,
             Io::Tcp(tcp) => tcp.wake_by(),
             Io::Link(link) => link.wake_by(self.deadline),
         }
@@ -514,7 +504,7 @@ impl Attempt {
                 let upstream = &ask.forwarder.upstreams()[self.upstream];
                 return link.advance(upstream, ask, self.deadline, links, now);
             }
-            Io::Udp { socket, .. } => match read_answer(&socket.sock, self.to, request, query.id) {
+            Io::Udp(socket) => match read_answer(socket, self.to, request, query.id) {
                 Some(Ok(answer)) => answer,
                 Some(Err(error)) => return Some(Err(error)),
                 None if now < self.deadline => return None,
@@ -524,25 +514,19 @@ impl Attempt {
         if !answer.header.truncated {
             return Some(Ok(answer));
         }
-        // Asked again over TCP within this try's time. The UDP socket got the answer it waited for,
-        // so it goes back to the pool.
-        let tcp = match TcpExchange::start(self.to, &query.wire, query.id, self.deadline) {
-            Ok(tcp) => tcp,
+        // Asked again over TCP within this try's time.
+        self.io = match TcpExchange::start(self.to, &query.wire, query.id, self.deadline) {
+            Ok(tcp) => Io::Tcp(tcp),
             Err(error) => return Some(Err(error)),
         };
-        if let Io::Udp { socket, bind } = std::mem::replace(&mut self.io, Io::Tcp(tcp)) {
-            return_pooled_udp_socket(bind, socket);
-        }
         self.advance(ask, links, now)
     }
 
-    /// A UDP socket goes back to the pool only after the answer it waited for: a port that saw a
-    /// failed or spoofed exchange should not send the next query. A TCP connection is kept only
-    /// after an answer read in full. A query still waiting on a link stops waiting.
+    /// A TCP connection is kept only after an answer read in full. A query still waiting on a link
+    /// stops waiting.
     fn close(self, result: &Result<Message, ForwardError>, links: &mut Links, now: Instant) {
         match self.io {
-            Io::Udp { socket, bind } if result.is_ok() => return_pooled_udp_socket(bind, socket),
-            Io::Udp { socket, bind } => discard_pooled_udp_socket(bind, socket),
+            Io::Udp(_) => {}
             Io::Tcp(tcp) => tcp.close(result),
             Io::Link(mut link) => link.leave(links, now),
         }
