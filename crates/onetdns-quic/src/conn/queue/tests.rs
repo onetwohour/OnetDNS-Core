@@ -94,7 +94,7 @@ fn a_newer_limit_replaces_the_queued_one_of_its_kind() {
 
 #[test]
 /// Whatever order packets are acknowledged and lost in, the list holds the rest in order, the
-/// totals match them, and no hole stays at either end.
+/// totals match them, no hole stays at either end, and the room left behind is given back.
 fn acknowledged_and_lost_packets_leave_in_any_order() {
     let mut state = 0x9e37_79b9_7f4a_7c15_u64;
     let mut random = |bound: u64| {
@@ -153,7 +153,27 @@ fn acknowledged_and_lost_packets_leave_in_any_order() {
         assert_eq!(sent.heap, heap);
         assert!(!matches!(sent.slots.front(), Some(Slot::Gone(_))));
         assert!(!matches!(sent.slots.back(), Some(Slot::Gone(_))));
+        assert!(
+            sent.slots.capacity() <= 4 * sent.slots.len().max(2),
+            "패킷이 빠진 만큼 목록을 줄이지 않았습니다"
+        );
     }
+}
+
+#[test]
+/// A list that grew while many packets were in flight gives the room back once they are gone.
+fn the_list_gives_back_its_room_after_a_peak() {
+    let mut sent = SentPackets::default();
+    for pn in 0..64 {
+        sent.push(packet(pn, vec![crypto(pn, 10)]));
+    }
+    sent.remove_range(0, 62, |_| {});
+    assert_eq!(sent.len(), 1);
+    assert!(
+        sent.slots.capacity() <= 4 * 2,
+        "패킷이 빠진 만큼 목록을 줄이지 않았습니다: {}",
+        sent.slots.capacity()
+    );
 }
 
 #[test]

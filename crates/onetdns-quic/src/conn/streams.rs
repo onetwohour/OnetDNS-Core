@@ -11,9 +11,8 @@ use super::reassembly::Reasm;
 use super::sending::SendStream;
 use super::{Connection, Role};
 use crate::doq::message_end;
-use crate::frame::Frame;
+use crate::frame::{self, Frame};
 use crate::params::MAX_STREAMS_LIMIT;
-use crate::varint;
 
 #[derive(Default)]
 pub(super) struct StreamRecv {
@@ -639,12 +638,8 @@ impl Connection {
                 self.send_streams.wait_for_streams(id);
                 continue;
             }
-            let offset_len = if next.offset == 0 {
-                0
-            } else {
-                varint::len(next.offset)
-            };
-            let room = max_payload.saturating_sub(payload.len() + 1 + varint::len(id) + offset_len);
+            let room = max_payload.saturating_sub(payload.len());
+            let fits = frame::data_fits(frame::stream_fields(id, next.offset), room);
             let len = if next.remaining == 0 {
                 0
             } else {
@@ -656,12 +651,11 @@ impl Connection {
                     continue;
                 }
                 let credit = stream_credit.min(self.peer_max_data.saturating_sub(self.send_total));
-                let fits = room.saturating_sub(varint::len(room as u64));
                 next.remaining
-                    .min(fits)
+                    .min(fits.unwrap_or(0))
                     .min(usize::try_from(credit).unwrap_or(usize::MAX))
             };
-            if room == 0 || (next.remaining > 0 && len == 0) {
+            if fits.is_none() || (next.remaining > 0 && len == 0) {
                 return;
             }
             let Some(range) = self.send_streams.send(id, len, payload) else {

@@ -114,13 +114,24 @@ fn retransmissions_respect_congestion_window() {
 
     assert!(conn.bytes_in_flight <= conn.cwnd + MAX_DATAGRAM as u64);
     assert!(conn.spaces[APP].sent.len() <= 2);
-    let outstanding = conn.spaces[APP].rtx.len()
-        + conn.spaces[APP]
-            .sent
-            .iter()
-            .map(|packet| packet.frames.len())
-            .sum::<usize>();
-    assert_eq!(outstanding, 32);
+    // A range cut to fit a packet leaves its rest queued, so the ranges still cover the data once.
+    let mut outstanding: Vec<(u64, usize)> = conn.spaces[APP]
+        .sent
+        .iter()
+        .flat_map(|packet| packet.frames.iter())
+        .chain(conn.spaces[APP].rtx.iter())
+        .map(|frame| match frame {
+            OutFrame::Stream(range) => (range.offset, range.len),
+            OutFrame::Frame(other) => panic!("{other:?} 를 다시 보내려 합니다"),
+        })
+        .collect();
+    outstanding.sort_unstable();
+    let mut end = 0;
+    for (offset, len) in outstanding {
+        assert_eq!(offset, end, "다시 보낼 데이터가 비거나 겹칩니다");
+        end += len as u64;
+    }
+    assert_eq!(end, 32 * chunk as u64);
 }
 
 #[test]
@@ -620,6 +631,27 @@ fn probe_is_sent_when_congestion_window_is_full() {
         client.recv_datagram(datagram).unwrap();
     }
     assert_eq!(client.take_stream_requests().len(), 1);
+}
+
+#[test]
+/// A PTO resends the oldest unacknowledged data in two probes, the first filling its datagram,
+/// so data whose copies keep getting lost goes out twice as fast as with one probe.
+fn a_pto_sends_two_probes_of_the_oldest_data() {
+    let (mut client, mut server) = established_doq_pair();
+    deliver_query(&mut client, &mut server, 0);
+    server.set_now(1_000);
+    server.send_dns_message(0, &[0x5a; 6_000]).unwrap();
+    while server.next_datagram().is_some() {}
+    assert!(!server.send_streams.has_turn(), "답을 다 보내지 못했습니다");
+    server.bytes_in_flight = server.cwnd;
+
+    server.on_timeout(1_000 + server.base_pto_ms());
+    let probes: Vec<Vec<u8>> = std::iter::from_fn(|| server.next_datagram()).collect();
+    let sizes: Vec<usize> = probes.iter().map(Vec::len).collect();
+    assert!(
+        sizes.len() == 2 && sizes[0] == MAX_DATAGRAM,
+        "프로브 데이터그램: {sizes:?}"
+    );
 }
 
 #[test]

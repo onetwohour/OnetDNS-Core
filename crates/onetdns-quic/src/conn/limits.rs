@@ -25,28 +25,21 @@ pub const MAX_RECV_UDP_PAYLOAD: u64 = 1350;
 const _: [(); 0] = [(); (MAX_RECV_UDP_PAYLOAD < 1200) as usize];
 const _: [(); 0] = [(); (MAX_RECV_UDP_PAYLOAD < MAX_DATAGRAM as u64) as usize];
 
-/// Frame bytes per packet, after header and tag.
-pub(super) const MAX_PACKET_PAYLOAD: usize = 1000;
-
 /// Most non-frame bytes in a long header packet, not counting an Initial token: first byte,
 /// version, two length-prefixed connection IDs of up to 20 bytes, a 2-byte length, a 4-byte packet
 /// number, and a 16-byte tag.
 pub(super) const MAX_LONG_HEADER_OVERHEAD: usize = 1 + 4 + (1 + 20) + (1 + 20) + 2 + 4 + 16;
 pub(super) const MAX_SHORT_HEADER_OVERHEAD: usize = 1 + 20 + 4 + 16;
 
-/// A full long header packet without a token must fit one datagram; the 1 is the empty token length
-/// of an Initial.
-const _: [(); 0] =
-    [(); (MAX_LONG_HEADER_OVERHEAD + 1 + MAX_PACKET_PAYLOAD > MAX_DATAGRAM) as usize];
+/// Packet numbers go out in four bytes, the longest encoding, so the peer decodes them however many
+/// packets go unacknowledged.
+pub(super) const PN_LEN: usize = 4;
 
-pub(super) const CRYPTO_CHUNK: usize = 900;
 /// Without it, one large offset could hold memory.
 pub(super) const MAX_CRYPTO_REASSEMBLY: u64 = 1 << 20;
 pub(super) const MAX_STREAM_REASSEMBLY: u64 = 1 << 18;
 pub(super) const MAX_PENDING_FRAGMENTS: usize = 256;
 pub(super) const MAX_ACK_RANGES: usize = 32;
-/// Packet numbers remembered for duplicate detection; one u128 bitmap.
-pub(super) const MAX_RECV_PACKET_HISTORY: usize = u128::BITS as usize;
 /// Peer flow control values are clamped to this.
 pub(super) const MAX_FLOW_CONTROL: u64 = 1 << 60;
 

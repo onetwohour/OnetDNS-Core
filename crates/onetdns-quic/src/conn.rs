@@ -55,10 +55,9 @@ struct SpaceState {
     recv_keys: Option<PacketKeys>,
     next_pn: u64,
     largest_recv: Option<u64>,
-    /// Bits for packets received just below largest_recv.
+    /// Bit i is set once packet largest_recv - i is received. Replays are checked and ACK frames
+    /// built against it.
     recv_mask: u128,
-    /// Not yet acknowledged.
-    recv_pns: Vec<u64>,
     ack_pending: bool,
     send_crypto_offset: u64,
     out_crypto: Vec<u8>,

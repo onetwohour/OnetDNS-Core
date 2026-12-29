@@ -151,12 +151,6 @@ impl Connection {
 
         for space in &self.spaces {
             total = total
-                .saturating_add(
-                    space
-                        .recv_pns
-                        .capacity()
-                        .saturating_mul(std::mem::size_of::<u64>()),
-                )
                 .saturating_add(space.out_crypto.capacity())
                 .saturating_add(space.crypto_asm.retained_payload_bytes())
                 .saturating_add(space.crypto_ready.capacity())

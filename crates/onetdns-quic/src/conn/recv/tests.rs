@@ -154,7 +154,9 @@ fn frame_encryption_level_and_sender_are_enforced() {
 }
 
 #[test]
-fn receive_packet_history_is_bounded_before_ack_keys_exist() {
+/// No ACK goes out before 1-RTT keys exist, so the packets received meanwhile must keep nothing
+/// each.
+fn packets_received_before_ack_keys_exist_keep_nothing_each() {
     let mut conn = Connection::new_server(
         server_cfg(vec![b"doq".to_vec()]),
         b"SERVERID".to_vec(),
@@ -162,17 +164,15 @@ fn receive_packet_history_is_bounded_before_ack_keys_exist() {
     );
     let mut ping = Vec::new();
     frame::encode(&mut ping, &Frame::Ping);
+    conn.process_packet_kind(APP, 0, &ping, PacketKind::ZeroRtt)
+        .unwrap();
+    let kept = conn.retained_payload_bytes();
 
-    for pn in 0..(MAX_RECV_PACKET_HISTORY as u64 * 4) {
+    for pn in 1..4 * u64::from(u128::BITS) {
         conn.process_packet_kind(APP, pn, &ping, PacketKind::ZeroRtt)
             .unwrap();
     }
-
-    assert_eq!(conn.spaces[APP].recv_pns.len(), MAX_RECV_PACKET_HISTORY);
-    assert_eq!(
-        conn.spaces[APP].recv_pns.iter().copied().min(),
-        Some(MAX_RECV_PACKET_HISTORY as u64 * 3)
-    );
+    assert_eq!(conn.retained_payload_bytes(), kept);
 }
 
 #[test]

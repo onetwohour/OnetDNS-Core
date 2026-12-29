@@ -4,25 +4,13 @@ use super::*;
 use crate::conn::queue::StreamRange;
 use crate::conn::recovery::is_retransmittable;
 use crate::conn::testing::{
-    client_cfg, established_doq_pair, forge_packet, install_application_keys, pump, server_cfg,
+    client_cfg, established_doq_pair, forge_packet, keyed_server, pump, server_cfg,
 };
 use crate::conn::APP;
 use crate::doq::{DoqClient, DoqResponse, MAX_STREAM_BYTES};
 use crate::frame;
 use crate::h3::{H3Client, MAX_H3_STREAM_BUFFER};
 use crate::params::TransportParams;
-
-/// A server that builds 1-RTT packets without a handshake.
-fn keyed_server() -> Connection {
-    let mut conn = Connection::new_server(
-        server_cfg(vec![b"doq".to_vec()]),
-        b"SERVERID".to_vec(),
-        TransportParams::server_defaults(),
-    );
-    install_application_keys(&mut conn, &[7; 32]);
-    conn.remote_cid = b"CLIENTID".to_vec();
-    conn
-}
 
 /// The ranges of the stream's data the packets awaiting acknowledgment carry, in order.
 fn sent_ranges(conn: &Connection, stream: u64) -> Vec<StreamRange> {

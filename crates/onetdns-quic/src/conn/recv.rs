@@ -4,7 +4,6 @@ use onetdns_tls::engine::ServerHandshake;
 
 use super::close::PeerClose;
 use super::error::{QuicDiagnostic, QuicError};
-use super::limits::MAX_RECV_PACKET_HISTORY;
 use super::{Connection, Role, APP, HANDSHAKE, INITIAL};
 use crate::frame::{self, Frame};
 use crate::packet::{self, ptype};
@@ -372,15 +371,8 @@ impl Connection {
                 }
             }
         }
-        let st = &mut self.spaces[space];
-        st.recv_pns.push(pn);
-        if st.recv_pns.len() > MAX_RECV_PACKET_HISTORY {
-            if let Some((oldest, _)) = st.recv_pns.iter().enumerate().min_by_key(|(_, pn)| *pn) {
-                st.recv_pns.swap_remove(oldest);
-            }
-        }
         if ack_eliciting {
-            st.ack_pending = true;
+            self.spaces[space].ack_pending = true;
         }
         self.last_activity_ms = self.now_ms;
         self.sent_since_receive = false;

@@ -1,8 +1,10 @@
 use super::*;
-use crate::conn::limits::MAX_RECV_UDP_PAYLOAD;
+use crate::conn::limits::{MAX_LONG_HEADER_OVERHEAD, MAX_RECV_UDP_PAYLOAD};
+use crate::conn::queue::StreamRange;
 use crate::conn::recovery::ack_ranges;
 use crate::conn::testing::{
-    client_after_longest_retry, client_cfg, established_doq_pair, packet_kinds, pump, server_cfg,
+    client_after_longest_retry, client_cfg, established_doq_pair, keyed_server, packet_kinds, pump,
+    sent_frames, server_cfg,
 };
 use crate::frame;
 use crate::params::TransportParams;
@@ -29,31 +31,31 @@ fn client_hello_longer_than_a_packet_goes_out_at_once() {
 /// more, whatever length the field holding its length takes.
 fn a_crypto_frame_fills_the_room_left_and_no_more() {
     let offset = 1 << 14;
-    for used in 0..=MAX_PACKET_PAYLOAD {
+    for used in 0..=FRAMES_END {
         let mut space = SpaceState {
-            out_crypto: vec![0; CRYPTO_CHUNK],
+            out_crypto: vec![0; FRAMES_END],
             send_crypto_offset: offset,
             ..SpaceState::default()
         };
-        let mut payload = vec![0; used];
+        let mut buf = vec![0; used];
         let mut ack_eliciting = false;
         append_crypto_chunk(
             &mut space,
-            &mut payload,
+            &mut buf,
             &mut Vec::new(),
             &mut ack_eliciting,
-            MAX_PACKET_PAYLOAD,
+            FRAMES_END,
         );
-        let taken = CRYPTO_CHUNK - space.out_crypto.len();
+        let taken = FRAMES_END - space.out_crypto.len();
         assert!(
-            payload.len() <= MAX_PACKET_PAYLOAD,
+            buf.len() <= FRAMES_END,
             "{used}바이트 뒤의 CRYPTO 프레임이 넘쳤습니다"
         );
         let mut one_more = Vec::new();
         let data = vec![0; taken + 1];
         frame::encode(&mut one_more, &Frame::Crypto { offset, data });
         assert!(
-            taken == CRYPTO_CHUNK || used + one_more.len() > MAX_PACKET_PAYLOAD,
+            used + one_more.len() > FRAMES_END,
             "{used}바이트 뒤에 {taken}바이트만 실었습니다"
         );
     }
@@ -61,8 +63,8 @@ fn a_crypto_frame_fills_the_room_left_and_no_more() {
 
 #[test]
 /// RFC 9000 requires datagrams carrying an Initial to be at least 1200 bytes, and a receiver
-/// may drop smaller ones, stalling the handshake without an error. The rule applies to the
-/// server's datagrams too.
+/// may drop smaller ones, stalling the handshake without an error. The server's Initial packets
+/// here all carry its hello, which the rule covers too.
 fn datagrams_carrying_initial_packets_are_padded_to_the_minimum() {
     let mut server = Connection::new_server(
         server_cfg(vec![b"doq".to_vec()]),
@@ -120,6 +122,38 @@ fn carries_initial(dg: &[u8]) -> bool {
 }
 
 #[test]
+/// RFC 9000 has a server pad only datagrams carrying an ack-eliciting Initial, so acknowledging
+/// part of a hello that spans datagrams costs a small datagram, not 1200 bytes.
+fn a_server_initial_that_only_acknowledges_is_not_padded() {
+    let mut server = Connection::new_server(
+        server_cfg(vec![b"doq".to_vec()]),
+        b"SERVERID".to_vec(),
+        TransportParams::server_defaults(),
+    );
+    let mut client = Connection::new_client(
+        client_cfg(vec![b"doq".to_vec()]),
+        b"INITDCID".to_vec(),
+        b"CLIENTID".to_vec(),
+        TransportParams::server_defaults(),
+    )
+    .unwrap();
+    let first = client.next_datagram().expect("첫 데이터그램");
+    assert!(
+        client.next_datagram().is_some(),
+        "hello 가 데이터그램 하나에 들어가 재려던 것을 재지 못했습니다"
+    );
+    server.recv_datagram(&first).unwrap();
+    let ack = server.next_datagram().expect("ACK 데이터그램");
+    assert_eq!(packet_kinds(&ack), ["Initial"]);
+    assert!(
+        ack.len() < MIN_INITIAL_DATAGRAM,
+        "ACK 만 담은 Initial 을 {}바이트로 채웠습니다",
+        ack.len()
+    );
+    assert!(server.next_datagram().is_none());
+}
+
+#[test]
 /// A 1-RTT packet reads to the datagram's end, so no padding can follow it; it must go
 /// separately for the Initial datagram to be padded.
 fn initial_datagram_is_padded_when_one_rtt_data_is_ready() {
@@ -166,21 +200,32 @@ fn initial_datagram_is_padded_when_one_rtt_data_is_ready() {
 }
 
 #[test]
-fn ack_build_releases_received_packet_history() {
-    let mut conn = Connection::new_server(
-        server_cfg(vec![b"doq".to_vec()]),
-        b"SERVERID".to_vec(),
-        TransportParams::server_defaults(),
-    );
+/// An ACK covers what earlier ACKs did, so the peer counts nothing lost when one of them is.
+fn an_ack_repeats_what_earlier_acks_covered() {
+    let mut conn = keyed_server();
     let mut ping = Vec::new();
     frame::encode(&mut ping, &Frame::Ping);
-    for pn in 1..=32 {
+    let mut acked = None;
+    for pn in 1..=4 {
         conn.process_packet(APP, pn, &ping).unwrap();
+        let datagram = conn.next_datagram().expect("ACK 를 보내지 않았습니다");
+        acked = sent_frames(&conn, &datagram)
+            .into_iter()
+            .find_map(|frame| match frame {
+                Frame::Ack {
+                    largest,
+                    first_range,
+                    ranges,
+                    ..
+                } => ack_ranges(largest, first_range, &ranges),
+                _ => None,
+            });
     }
-
-    assert_eq!(conn.spaces[APP].recv_pns.len(), 32);
-    assert!(conn.build_ack(APP).is_some());
-    assert!(conn.spaces[APP].recv_pns.is_empty());
+    assert_eq!(
+        acked,
+        Some(vec![(1, 4)]),
+        "앞서 보낸 ACK 가 덮은 패킷을 다시 확인하지 않았습니다"
+    );
 }
 
 #[test]
@@ -190,7 +235,9 @@ fn ack_build_encodes_disjoint_received_ranges() {
         b"SERVERID".to_vec(),
         TransportParams::server_defaults(),
     );
-    conn.spaces[APP].recv_pns = vec![1, 2, 5, 8, 9];
+    for pn in [9, 1, 5, 2, 8] {
+        assert!(conn.spaces[APP].accept_packet_number(pn));
+    }
 
     let Frame::Ack {
         largest,
@@ -216,15 +263,17 @@ fn ack_build_caps_sparse_ranges_and_packet_size() {
         b"SERVERID".to_vec(),
         TransportParams::server_defaults(),
     );
-    conn.spaces[APP].recv_pns = (0..100u64).step_by(2).collect();
+    for pn in (0..100).step_by(2) {
+        assert!(conn.spaces[APP].accept_packet_number(pn));
+    }
     let ack = conn.build_ack(APP).unwrap();
     let Frame::Ack { ranges, .. } = &ack else {
         panic!("ACK frame expected");
     };
     assert_eq!(ranges.len(), MAX_ACK_RANGES);
-    let mut encoded = Vec::new();
-    frame::encode(&mut encoded, &ack);
-    assert!(encoded.len() <= MAX_PACKET_PAYLOAD);
+    // An ACK is never cut, so it must fit even an Initial carrying the longest token.
+    let longest_header = MAX_LONG_HEADER_OVERHEAD + 2 + crate::packet::MAX_RETRY_TOKEN;
+    assert!(frame::encoded_len(&ack) + longest_header <= MAX_DATAGRAM);
 }
 
 #[test]
@@ -376,6 +425,236 @@ fn a_ping_is_acknowledged() {
     client.recv_datagram(&ack).unwrap();
     assert_eq!(client.bytes_in_flight(), 0);
     assert_eq!(client.last_activity_ms(), 1_040);
+}
+
+#[test]
+/// Data resent after a loss is cut to the room its packet has left, the rest staying in front, so
+/// the packet is filled and a packet whose header grew since the first send still takes the data.
+fn resent_data_is_cut_to_the_room_left() {
+    let mut streams = SendStreams::default();
+    streams.add(0, vec![7; 2000], true);
+    for queued in [
+        OutFrame::from(Frame::Crypto {
+            offset: 0,
+            data: vec![9; 2000],
+        }),
+        OutFrame::from(StreamRange {
+            id: 0,
+            offset: 0,
+            len: 2000,
+            fin: true,
+        }),
+    ] {
+        let mut queue = FrameQueue::default();
+        queue.push(queued.clone());
+        let mut buf = vec![0; FRAMES_END - 700];
+        let mut kept = Vec::new();
+        let mut ack_eliciting = false;
+        append_queued_frames(
+            &mut queue,
+            &mut buf,
+            &mut kept,
+            &mut ack_eliciting,
+            FRAMES_END,
+            &streams,
+        );
+        assert_eq!(
+            buf.len(),
+            FRAMES_END,
+            "{queued:?} 로 남은 자리를 채우지 않았습니다"
+        );
+        let rest = queue.pop_front();
+        let (sent, rest) = match (kept.as_slice(), rest) {
+            (
+                [OutFrame::Frame(Frame::Crypto { offset: 0, data })],
+                Some(OutFrame::Frame(Frame::Crypto { offset, data: rest })),
+            ) => {
+                assert_eq!(offset, data.len() as u64);
+                (data.len(), rest.len())
+            }
+            ([OutFrame::Stream(sent)], Some(OutFrame::Stream(rest))) => {
+                assert!(!sent.fin && rest.fin && rest.offset == sent.len as u64);
+                (sent.len, rest.len)
+            }
+            (kept, rest) => panic!("{queued:?} 를 잘못 잘랐습니다: {kept:?}, {rest:?}"),
+        };
+        assert!(sent > 0 && sent + rest == 2000 && queue.is_empty());
+    }
+
+    // Room for a frame's fields and length but no data takes no frame of data, and a FIN alone
+    // goes once that room is there.
+    let append = |queue: &mut FrameQueue, buf: &mut Vec<u8>| {
+        append_queued_frames(
+            queue,
+            buf,
+            &mut Vec::new(),
+            &mut false,
+            FRAMES_END,
+            &streams,
+        );
+    };
+    let data = StreamRange {
+        id: 0,
+        offset: 0,
+        len: 2000,
+        fin: true,
+    };
+    let no_data = FRAMES_END - frame::stream_fields(data.id, data.offset) - 1;
+    let mut queue = FrameQueue::default();
+    queue.push(data);
+    let mut buf = vec![0; no_data];
+    append(&mut queue, &mut buf);
+    assert!(
+        buf.len() == no_data && queue.len() == 1,
+        "데이터 없는 STREAM 프레임을 썼습니다"
+    );
+
+    let fin_only = StreamRange {
+        id: 0,
+        offset: 2000,
+        len: 0,
+        fin: true,
+    };
+    let fields = frame::stream_fields(fin_only.id, fin_only.offset);
+    let mut queue = FrameQueue::default();
+    queue.push(fin_only);
+    let mut buf = vec![0; FRAMES_END - fields];
+    append(&mut queue, &mut buf);
+    assert_eq!(
+        queue.len(),
+        1,
+        "길이 필드가 들어갈 자리 없이 FIN 을 썼습니다"
+    );
+    buf.truncate(FRAMES_END - fields - 1);
+    append(&mut queue, &mut buf);
+    assert!(
+        queue.is_empty() && buf.len() == FRAMES_END,
+        "들어갈 자리가 있는 FIN 을 쓰지 않았습니다"
+    );
+}
+
+#[test]
+/// An ACK that does not fit the room left stays owed for the next packet rather than being lost.
+fn an_ack_that_does_not_fit_stays_owed() {
+    let mut conn = Connection::new_server(
+        server_cfg(vec![b"doq".to_vec()]),
+        b"SERVERID".to_vec(),
+        TransportParams::server_defaults(),
+    );
+    assert!(conn.spaces[APP].accept_packet_number(7));
+    conn.spaces[APP].ack_pending = true;
+    let need = frame::encoded_len(&conn.build_ack(APP).unwrap());
+    let mut buf = Vec::new();
+    conn.append_ack(APP, &mut buf, need - 1);
+    assert!(
+        buf.is_empty() && conn.spaces[APP].ack_pending,
+        "들어가지 않는 ACK 를 버렸습니다"
+    );
+    conn.append_ack(APP, &mut buf, need);
+    assert!(buf.len() == need && !conn.spaces[APP].ack_pending);
+}
+
+#[test]
+/// A stream with only its FIN left waits for room for the frame like one with data.
+fn a_fin_alone_waits_for_room_for_its_frame() {
+    let mut conn = keyed_server();
+    conn.send_streams.add(0, Vec::new(), true);
+    let fields = frame::stream_fields(0, 0);
+    let mut buf = vec![0; FRAMES_END - fields];
+    let mut kept = Vec::new();
+    conn.append_stream_frames(&mut buf, &mut kept, &mut false, FRAMES_END);
+    assert!(
+        buf.len() == FRAMES_END - fields && kept.is_empty(),
+        "길이 필드가 들어갈 자리 없이 FIN 을 썼습니다"
+    );
+    buf.truncate(FRAMES_END - fields - 1);
+    conn.append_stream_frames(&mut buf, &mut kept, &mut false, FRAMES_END);
+    assert!(
+        buf.len() == FRAMES_END && kept.len() == 1,
+        "들어갈 자리가 있는 FIN 을 쓰지 않았습니다"
+    );
+}
+
+#[test]
+/// A short header packet reads to the datagram's end, so the next packet starts a new datagram
+/// however much room is left.
+fn nothing_follows_a_short_header_packet() {
+    let mut conn = keyed_server();
+    let mut dg = Datagram::default();
+    let mut probe = 0;
+    conn.ping();
+    assert!(matches!(
+        conn.build_short_packet(&mut dg, &mut probe),
+        Built::Packet
+    ));
+    conn.ping();
+    assert!(
+        matches!(conn.build_short_packet(&mut dg, &mut probe), Built::NoRoom),
+        "1-RTT 패킷 뒤에 패킷을 붙였습니다"
+    );
+}
+
+#[test]
+/// A connection flushes after every datagram it receives, mostly with nothing to send, and a
+/// closed congestion window holds back what waits; neither may cost an allocation.
+fn a_flush_that_sends_nothing_allocates_nothing() {
+    let (mut client, mut server) = established_doq_pair();
+    let mut sent = None;
+    let held = onetdns_core::test_alloc::peak(|| sent = server.next_datagram());
+    assert!(
+        sent.is_none() && held == 0,
+        "할 일 없는 flush 가 {held}바이트를 잡았습니다"
+    );
+
+    client.send_dns_message(0, b"\x00\x00 QUERY").unwrap();
+    client.bytes_in_flight = client.cwnd;
+    let held = onetdns_core::test_alloc::peak(|| sent = client.next_datagram());
+    assert!(
+        sent.is_none() && held == 0,
+        "창이 닫힌 flush 가 {held}바이트를 잡았습니다"
+    );
+}
+
+#[test]
+/// Packets fill the datagram they go in, whatever their headers take, so an answer goes out in as
+/// few datagrams as the path limit allows.
+fn answer_datagrams_are_full_but_the_last() {
+    let (client, mut server) = established_doq_pair();
+    let mut client = crate::doq::DoqClient::new(client);
+    client.send_query(b"\x00\x00 QUERY").unwrap();
+    let mut sizes = Vec::new();
+    let mut answered = false;
+    for _ in 0..100 {
+        while let Some(dg) = client.conn_mut().next_datagram() {
+            server.recv_datagram(&dg).unwrap();
+        }
+        for (id, _) in server.take_stream_requests() {
+            server.send_dns_message(id, &[0x5a; 16_000]).unwrap();
+        }
+        while let Some(dg) = server.next_datagram() {
+            assert_eq!(
+                dg.capacity(),
+                MAX_DATAGRAM,
+                "데이터그램 버퍼를 한 번에 잡지 않았습니다"
+            );
+            sizes.push(dg.len());
+            client.conn_mut().recv_datagram(&dg).unwrap();
+        }
+        answered |= !client.take_responses().is_empty();
+        if answered {
+            break;
+        }
+    }
+    assert!(
+        answered && sizes.len() > 2,
+        "답이 오지 않았습니다: {sizes:?}"
+    );
+    assert!(
+        sizes[..sizes.len() - 1]
+            .iter()
+            .all(|&size| size == MAX_DATAGRAM),
+        "덜 채운 데이터그램을 보냈습니다: {sizes:?}"
+    );
 }
 
 #[test]

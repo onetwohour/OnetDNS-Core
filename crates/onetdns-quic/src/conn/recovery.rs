@@ -1,7 +1,7 @@
 //! Loss recovery and congestion control: acknowledgments, RTT, lost packets, and timers.
 
 use super::error::QuicError;
-use super::limits::{MAX_DATAGRAM, MAX_PACKET_PAYLOAD};
+use super::limits::MAX_DATAGRAM;
 use super::queue::{OutFrame, SentPacket, SentPackets};
 use super::{Connection, APP, HANDSHAKE, INITIAL};
 use crate::frame::Frame;
@@ -238,7 +238,7 @@ impl Connection {
     fn queue_probe(&mut self, space: usize) {
         let streams = &self.send_streams;
         let state = &mut self.spaces[space];
-        let mut budget = usize::from(PROBE_PACKETS) * MAX_PACKET_PAYLOAD;
+        let mut budget = usize::from(PROBE_PACKETS) * MAX_DATAGRAM;
         let mut requeued = false;
         state.sent.requeue_oldest(
             &mut state.rtx,
@@ -361,10 +361,10 @@ impl Connection {
     }
 
     /// What the packets that carry `len` bytes of a stream's data keep until acknowledged at the
-    /// least, as [`Connection::retained_payload_bytes`] counts them: one packet for each full
-    /// packet's worth of the data, carrying nothing else.
+    /// least, as [`Connection::retained_payload_bytes`] counts them: one packet for each datagram's
+    /// worth of the data, carrying nothing else.
     pub const fn sent_packets_bytes(len: usize) -> usize {
-        len.div_ceil(MAX_PACKET_PAYLOAD) * SentPackets::ONE_RANGE_BYTES
+        len.div_ceil(MAX_DATAGRAM) * SentPackets::ONE_RANGE_BYTES
     }
 
     /// Whether everything queued went out and the peer acknowledged every packet it must, so

@@ -233,6 +233,18 @@ pub(super) fn install_application_keys(conn: &mut Connection, secret: &[u8]) {
     });
 }
 
+/// A server that builds 1-RTT packets without a handshake.
+pub(super) fn keyed_server() -> Connection {
+    let mut conn = Connection::new_server(
+        server_cfg(vec![b"doq".to_vec()]),
+        b"SERVERID".to_vec(),
+        TransportParams::server_defaults(),
+    );
+    install_application_keys(&mut conn, &[7; 32]);
+    conn.remote_cid = b"CLIENTID".to_vec();
+    conn
+}
+
 pub(crate) fn established_doq_pair() -> (Connection, Connection) {
     let mut server = Connection::new_server(
         server_cfg(vec![b"doq".to_vec()]),

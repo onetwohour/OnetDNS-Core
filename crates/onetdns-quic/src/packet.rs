@@ -105,26 +105,157 @@ pub fn decode_pn(largest_pn: u64, truncated: u64, pn_nbits: u32) -> u64 {
     }
 }
 
-/// The length of the packet [`protect_long`] makes of a payload of `payload_len` bytes.
-pub fn protected_long_len(
-    ptype_val: u8,
-    dcid_len: usize,
-    scid_len: usize,
-    token_len: usize,
-    pn_len: usize,
-    payload_len: usize,
-) -> usize {
-    let token_field = if ptype_val == ptype::INITIAL {
-        varint::len(token_len as u64) + token_len
-    } else {
-        0
-    };
-    let length = pn_len + padded_len(payload_len, pn_len) + TAG_LEN;
-    1 + 4 + 1 + dcid_len + 1 + scid_len + token_field + varint::len(length as u64) + length
+/// Bytes a long header gives its length field. The payload is written after the header, so the
+/// field is filled in when the packet is sealed; RFC 9000 lets a variable-length integer take more
+/// bytes than its value needs, and two hold lengths up to 16383, past any datagram this side sends.
+const LENGTH_FIELD: usize = 2;
+
+/// The fields of a packet header to write.
+pub(crate) enum Header<'a> {
+    Long {
+        ptype: u8,
+        dcid: &'a [u8],
+        scid: &'a [u8],
+        /// Written only in an Initial.
+        token: &'a [u8],
+    },
+    Short {
+        dcid: &'a [u8],
+        key_phase: bool,
+    },
 }
 
+impl Header<'_> {
+    /// The bytes [`begin`] writes for it with a packet number of `pn_len` bytes.
+    pub(crate) fn len(&self, pn_len: usize) -> usize {
+        match *self {
+            Header::Long {
+                ptype: kind,
+                dcid,
+                scid,
+                token,
+            } => {
+                let token_field = if kind == ptype::INITIAL {
+                    varint::len(token.len() as u64) + token.len()
+                } else {
+                    0
+                };
+                1 + 4 + 1 + dcid.len() + 1 + scid.len() + token_field + LENGTH_FIELD + pn_len
+            }
+            Header::Short { dcid, .. } => 1 + dcid.len() + pn_len,
+        }
+    }
+}
+
+/// A packet whose header is written into a buffer and whose payload runs from the header to the
+/// end of the buffer, until [`seal`] protects it.
+pub(crate) struct Unsealed {
+    start: usize,
+    pn_offset: usize,
+    pn_len: usize,
+    pn: u64,
+    /// Where a long header's length field is.
+    length_at: Option<usize>,
+}
+
+impl Unsealed {
+    /// Where the payload starts in the buffer.
+    pub(crate) fn payload_start(&self) -> usize {
+        self.pn_offset + self.pn_len
+    }
+
+    pub(crate) fn pn(&self) -> u64 {
+        self.pn
+    }
+}
+
+/// Appends `header` for packet `pn` to `buf`. None, with nothing written, when a field does not fit
+/// its encoding.
+pub(crate) fn begin(
+    buf: &mut Vec<u8>,
+    header: &Header<'_>,
+    pn: u64,
+    pn_len: usize,
+) -> Option<Unsealed> {
+    if !(1..=4).contains(&pn_len) {
+        return None;
+    }
+    let start = buf.len();
+    let pn_bits = (pn_len - 1) as u8;
+    let length_at = match *header {
+        Header::Long {
+            ptype: kind,
+            dcid,
+            scid,
+            token,
+        } => {
+            if dcid.len() > 20 || scid.len() > 20 || token.len() > MAX_RETRY_TOKEN {
+                return None;
+            }
+            buf.push(0xc0 | (kind << 4) | pn_bits);
+            buf.extend_from_slice(&VERSION_1.to_be_bytes());
+            buf.push(dcid.len() as u8);
+            buf.extend_from_slice(dcid);
+            buf.push(scid.len() as u8);
+            buf.extend_from_slice(scid);
+            if kind == ptype::INITIAL {
+                varint::write(buf, token.len() as u64);
+                buf.extend_from_slice(token);
+            }
+            buf.extend_from_slice(&[0; LENGTH_FIELD]);
+            Some(buf.len() - LENGTH_FIELD)
+        }
+        Header::Short { dcid, key_phase } => {
+            if dcid.len() > 20 {
+                return None;
+            }
+            buf.push(0x40 | (if key_phase { 0x04 } else { 0 }) | pn_bits);
+            buf.extend_from_slice(dcid);
+            None
+        }
+    };
+    let pn_offset = buf.len();
+    buf.extend_from_slice(&pn.to_be_bytes()[8 - pn_len..]);
+    Some(Unsealed {
+        start,
+        pn_offset,
+        pn_len,
+        pn,
+        length_at,
+    })
+}
+
+/// Protects `packet` in place: pads the payload so header protection has its sample, fills in a
+/// long header's length, encrypts the payload under the header, appends the tag, and masks the
+/// header.
+pub(crate) fn seal(keys: &PacketKeys, buf: &mut Vec<u8>, packet: &Unsealed) {
+    // RFC 9001 samples 16 bytes from 4 past the start of the packet number, so PADDING frames make
+    // the packet number and payload together at least 4 bytes long.
+    let least = packet.pn_offset + 4;
+    if buf.len() < least {
+        buf.resize(least, 0);
+    }
+    if let Some(at) = packet.length_at {
+        let length = buf.len() - packet.pn_offset + TAG_LEN;
+        debug_assert!(length < 1 << 14, "A long header packet fits a datagram");
+        buf[at..at + LENGTH_FIELD].copy_from_slice(&(0x4000 | length as u16).to_be_bytes());
+    }
+    let (header, payload) = buf.split_at_mut(packet.payload_start());
+    let tag = keys
+        .packet
+        .seal(packet.pn, &header[packet.start..], payload);
+    buf.extend_from_slice(&tag);
+    let sealed = &mut buf[packet.start..];
+    let pn_offset = packet.pn_offset - packet.start;
+    keys.header_mask(sealed, pn_offset)
+        .expect("A padded packet holds the header protection sample")
+        .apply(sealed, pn_offset, packet.pn_len);
+}
+
+/// Seals `payload` as one long header packet; empty when a field does not fit its encoding.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
-pub fn protect_long(
+pub(crate) fn protect_long(
     keys: &PacketKeys,
     ptype_val: u8,
     dcid: &[u8],
@@ -134,37 +265,18 @@ pub fn protect_long(
     pn_len: usize,
     payload: &[u8],
 ) -> Vec<u8> {
-    if !(1..=4).contains(&pn_len)
-        || dcid.len() > 20
-        || scid.len() > 20
-        || token.len() > MAX_RETRY_TOKEN
-    {
-        return Vec::new();
-    }
-    let length = pn_len + padded_len(payload.len(), pn_len) + TAG_LEN;
-    let mut pkt = Vec::with_capacity(protected_long_len(
-        ptype_val,
-        dcid.len(),
-        scid.len(),
-        token.len(),
-        pn_len,
-        payload.len(),
-    ));
-    pkt.push(0xc0 | (ptype_val << 4) | ((pn_len - 1) as u8));
-    pkt.extend_from_slice(&VERSION_1.to_be_bytes());
-    pkt.push(dcid.len() as u8);
-    pkt.extend_from_slice(dcid);
-    pkt.push(scid.len() as u8);
-    pkt.extend_from_slice(scid);
-    if ptype_val == ptype::INITIAL {
-        varint::write(&mut pkt, token.len() as u64);
-        pkt.extend_from_slice(token);
-    }
-    varint::write(&mut pkt, length as u64);
-    seal(keys, pkt, pn, pn_len, payload)
+    let header = Header::Long {
+        ptype: ptype_val,
+        dcid,
+        scid,
+        token,
+    };
+    protect(keys, &header, pn, pn_len, payload)
 }
 
-pub fn protect_short(
+/// Seals `payload` as one short header packet; empty when a field does not fit its encoding.
+#[cfg(test)]
+pub(crate) fn protect_short(
     keys: &PacketKeys,
     dcid: &[u8],
     pn: u64,
@@ -172,34 +284,29 @@ pub fn protect_short(
     payload: &[u8],
     key_phase: bool,
 ) -> Vec<u8> {
-    if !(1..=4).contains(&pn_len) || dcid.len() > 20 {
+    protect(
+        keys,
+        &Header::Short { dcid, key_phase },
+        pn,
+        pn_len,
+        payload,
+    )
+}
+
+#[cfg(test)]
+fn protect(
+    keys: &PacketKeys,
+    header: &Header<'_>,
+    pn: u64,
+    pn_len: usize,
+    payload: &[u8],
+) -> Vec<u8> {
+    let mut pkt = Vec::new();
+    let Some(packet) = begin(&mut pkt, header, pn, pn_len) else {
         return Vec::new();
-    }
-    let mut pkt =
-        Vec::with_capacity(1 + dcid.len() + pn_len + padded_len(payload.len(), pn_len) + TAG_LEN);
-    pkt.push(0x40 | (if key_phase { 0x04 } else { 0 }) | ((pn_len - 1) as u8));
-    pkt.extend_from_slice(dcid);
-    seal(keys, pkt, pn, pn_len, payload)
-}
-
-/// RFC 9001 samples 16 bytes for header protection from 4 past the start of the packet number, so
-/// PADDING frames make the packet number and payload together at least 4 bytes long.
-fn padded_len(payload_len: usize, pn_len: usize) -> usize {
-    payload_len.max(4 - pn_len)
-}
-
-/// Appends the packet number and the sealed payload to `pkt`, a header with room reserved for both,
-/// and masks the header.
-fn seal(keys: &PacketKeys, mut pkt: Vec<u8>, pn: u64, pn_len: usize, payload: &[u8]) -> Vec<u8> {
-    let pn_offset = pkt.len();
-    pkt.extend_from_slice(&pn.to_be_bytes()[8 - pn_len..]);
-    let header_len = pkt.len();
+    };
     pkt.extend_from_slice(payload);
-    pkt.resize(header_len + padded_len(payload.len(), pn_len), 0);
-    keys.packet.seal(pn, &mut pkt, header_len);
-    keys.header_mask(&pkt, pn_offset)
-        .expect("A padded packet holds the header protection sample")
-        .apply(&mut pkt, pn_offset, pn_len);
+    seal(keys, &mut pkt, &packet);
     pkt
 }
 
@@ -379,9 +486,20 @@ pub(crate) fn set_first_byte_bits(
     let (first, pn, payload) =
         open(keys, pkt, pn_offset, 0, |_| &keys.packet).expect("These keys protect the packet");
     let pn_len = usize::from(first & 0x03) + 1;
-    let mut header = pkt[..pn_offset].to_vec();
-    header[0] = first | bits;
-    seal(keys, header, pn, pn_len, &payload)
+    let mut packet = pkt[..pn_offset].to_vec();
+    packet[0] = first | bits;
+    packet.extend_from_slice(&pn.to_be_bytes()[8 - pn_len..]);
+    packet.extend_from_slice(&payload);
+    // A long header keeps its length field: the payload is as long as before.
+    let unsealed = Unsealed {
+        start: 0,
+        pn_offset,
+        pn_len,
+        pn,
+        length_at: None,
+    };
+    seal(keys, &mut packet, &unsealed);
+    packet
 }
 
 #[cfg(test)]

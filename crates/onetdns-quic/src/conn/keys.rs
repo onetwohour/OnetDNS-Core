@@ -7,7 +7,7 @@ use zeroize::Zeroizing;
 use super::error::QuicError;
 use super::{Connection, Role, APP, HANDSHAKE, INITIAL};
 use crate::initial_secrets;
-use crate::packet::{self, OpenError};
+use crate::packet::{self, OpenError, Unsealed};
 use crate::protect::{PacketKey, Suite};
 
 pub(super) fn level_space(level: Level) -> usize {
@@ -131,21 +131,28 @@ impl Connection {
         self.send_key_phase = !self.send_key_phase;
     }
 
-    /// Seals a 1-RTT packet with the next packet number. RFC 9001 caps the packets one key may
-    /// seal, so a key at the cap is updated first; None when it may not be updated yet, after which
-    /// no packet may go out.
-    pub(super) fn protect_one_rtt(&mut self, payload: &[u8]) -> Option<(u64, Vec<u8>)> {
-        let update = self.key_update.as_ref()?;
-        if update.sealed >= self.suite.confidentiality_limit() && !self.initiate_key_update() {
-            return None;
-        }
-        let pn = self.spaces[APP].next_pn;
+    /// Whether the 1-RTT key may seal one more packet. RFC 9001 caps the packets one key may seal,
+    /// so a key at the cap is updated first; false when it may not be updated yet, after which no
+    /// packet may go out.
+    pub(super) fn one_rtt_key_ready(&mut self) -> bool {
+        let Some(update) = &self.key_update else {
+            return false;
+        };
+        update.sealed < self.suite.confidentiality_limit() || self.initiate_key_update()
+    }
+
+    /// Seals a 1-RTT packet started once [`Connection::one_rtt_key_ready`] held, and takes its
+    /// number.
+    pub(super) fn seal_one_rtt(&mut self, buf: &mut Vec<u8>, packet: &Unsealed) {
+        let (Some(keys), Some(update)) = (
+            self.spaces[APP].send_keys.as_ref(),
+            self.key_update.as_mut(),
+        ) else {
+            unreachable!("A ready 1-RTT key has both");
+        };
+        packet::seal(keys, buf, packet);
+        update.sealed += 1;
         self.spaces[APP].next_pn += 1;
-        let keys = self.spaces[APP].send_keys.as_ref()?;
-        let pkt =
-            packet::protect_short(keys, &self.remote_cid, pn, 4, payload, self.send_key_phase);
-        self.key_update.as_mut()?.sealed += 1;
-        Some((pn, pkt))
     }
 
     /// The peer moved to the next phase: its packets open with the next receive key from now on,
@@ -242,11 +249,12 @@ mod tests {
     use onetdns_tls::engine::Secret;
     use onetdns_tls::msg::consts::{TLS_AES_256_GCM_SHA384, TLS_CHACHA20_POLY1305_SHA256};
 
+    use crate::conn::limits::PN_LEN;
     use crate::conn::testing::{
         client_cfg, deliver_query, encode_frames, established_doq_pair, forge_packet, pump,
         sent_frames, server_cfg,
     };
-    use crate::frame::Frame;
+    use crate::frame::{ftype, Frame};
     use crate::packet::ptype;
     use crate::params::TransportParams;
 
@@ -349,18 +357,27 @@ mod tests {
     /// RFC 9001 caps the packets one AES-GCM key may seal, so the key changes before the packet
     /// that would pass the cap, and the peer follows.
     fn send_key_is_updated_at_its_packet_limit() {
+        let ping = |conn: &mut Connection| {
+            if !conn.one_rtt_key_ready() {
+                return None;
+            }
+            let mut pkt = Vec::new();
+            let pn = conn.spaces[APP].next_pn;
+            let packet = packet::begin(&mut pkt, &conn.one_rtt_header(), pn, PN_LEN)?;
+            pkt.push(ftype::PING as u8);
+            conn.seal_one_rtt(&mut pkt, &packet);
+            Some(pkt)
+        };
         let (mut client, mut server) = established_doq_pair();
         deliver_query(&mut client, &mut server, 0);
         client.key_update.as_mut().unwrap().sealed = client.suite.confidentiality_limit() - 1;
         let phase = client.send_key_phase;
-        client.protect_one_rtt(&[0x01]).expect("한도 안의 패킷");
+        ping(&mut client).expect("한도 안의 패킷");
         assert_eq!(
             client.send_key_phase, phase,
             "한도 안에서는 키를 그대로 씁니다"
         );
-        let (_, pkt) = client
-            .protect_one_rtt(&[0x01])
-            .expect("키를 바꾼 뒤의 패킷");
+        let pkt = ping(&mut client).expect("키를 바꾼 뒤의 패킷");
         assert_ne!(
             client.send_key_phase, phase,
             "한도에 이른 키는 바꿔야 합니다"
@@ -369,9 +386,7 @@ mod tests {
         assert_eq!(server.recv_key_phase, client.send_key_phase);
 
         let phase = client.send_key_phase;
-        client
-            .protect_one_rtt(&[0x01])
-            .expect("새 키는 봉인한 패킷을 처음부터 셉니다");
+        ping(&mut client).expect("새 키는 봉인한 패킷을 처음부터 셉니다");
         assert_eq!(client.send_key_phase, phase);
     }
 

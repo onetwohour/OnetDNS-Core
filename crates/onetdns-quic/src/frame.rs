@@ -319,12 +319,7 @@ pub fn encode(out: &mut Vec<u8>, f: &Frame) {
         Frame::Padding(n) => out.extend(std::iter::repeat_n(0u8, *n)),
         Frame::Ping => varint::write(out, ftype::PING),
         Frame::HandshakeDone => varint::write(out, ftype::HANDSHAKE_DONE),
-        Frame::Crypto { offset, data } => {
-            varint::write(out, ftype::CRYPTO);
-            varint::write(out, *offset);
-            varint::write(out, data.len() as u64);
-            out.extend_from_slice(data);
-        }
+        Frame::Crypto { offset, data } => encode_crypto(out, *offset, data),
         Frame::Stream {
             id,
             offset,
@@ -436,6 +431,13 @@ pub fn encode(out: &mut Vec<u8>, f: &Frame) {
     }
 }
 
+pub(crate) fn encode_crypto(out: &mut Vec<u8>, offset: u64, data: &[u8]) {
+    varint::write(out, ftype::CRYPTO);
+    varint::write(out, offset);
+    varint::write(out, data.len() as u64);
+    out.extend_from_slice(data);
+}
+
 /// A STREAM frame carrying `data`, which need not be a buffer of its own.
 pub(crate) fn encode_stream(out: &mut Vec<u8>, id: u64, offset: u64, fin: bool, data: &[u8]) {
     let mut t = ftype::STREAM | 0x02;
@@ -454,6 +456,107 @@ pub(crate) fn encode_stream(out: &mut Vec<u8>, id: u64, offset: u64, fin: bool, 
     out.extend_from_slice(data);
 }
 
+/// The bytes [`encode`] writes for `f`, so a frame goes into a packet only where it fits.
+pub(crate) fn encoded_len(f: &Frame) -> usize {
+    use varint::len as v;
+    match f {
+        Frame::Padding(n) => *n,
+        Frame::Ping => v(ftype::PING),
+        Frame::HandshakeDone => v(ftype::HANDSHAKE_DONE),
+        Frame::Crypto { offset, data } => {
+            v(ftype::CRYPTO) + v(*offset) + v(data.len() as u64) + data.len()
+        }
+        Frame::Stream {
+            id, offset, data, ..
+        } => stream_fields(*id, *offset) + v(data.len() as u64) + data.len(),
+        Frame::ResetStream {
+            id,
+            error_code,
+            final_size,
+        } => v(ftype::RESET_STREAM) + v(*id) + v(*error_code) + v(*final_size),
+        Frame::StopSending { id, error_code } => v(ftype::STOP_SENDING) + v(*id) + v(*error_code),
+        Frame::Ack {
+            largest,
+            delay,
+            first_range,
+            ranges,
+        } => {
+            v(ftype::ACK)
+                + v(*largest)
+                + v(*delay)
+                + v(ranges.len() as u64)
+                + v(*first_range)
+                + ranges
+                    .iter()
+                    .map(|&(gap, len)| v(gap) + v(len))
+                    .sum::<usize>()
+        }
+        Frame::MaxData(max) => v(ftype::MAX_DATA) + v(*max),
+        Frame::MaxStreamData { id, max } => v(ftype::MAX_STREAM_DATA) + v(*id) + v(*max),
+        Frame::MaxStreams { uni, max } => {
+            let kind = if *uni {
+                ftype::MAX_STREAMS_UNI
+            } else {
+                ftype::MAX_STREAMS_BIDI
+            };
+            v(kind) + v(*max)
+        }
+        Frame::StreamDataBlocked { id, limit } => {
+            v(ftype::STREAM_DATA_BLOCKED) + v(*id) + v(*limit)
+        }
+        Frame::ConnectionClose {
+            error_code,
+            frame_type,
+            reason,
+        } => {
+            let kind = if frame_type.is_some() {
+                ftype::CONNECTION_CLOSE
+            } else {
+                ftype::CONNECTION_CLOSE_APP
+            };
+            v(kind)
+                + v(*error_code)
+                + frame_type.map_or(0, v)
+                + v(reason.len() as u64)
+                + reason.len()
+        }
+        Frame::NewConnectionId {
+            sequence,
+            retire_prior_to,
+            cid,
+            reset_token,
+        } => {
+            v(ftype::NEW_CONNECTION_ID)
+                + v(*sequence)
+                + v(*retire_prior_to)
+                + 1
+                + cid.len()
+                + reset_token.len()
+        }
+        Frame::RetireConnectionId(sequence) => v(ftype::RETIRE_CONNECTION_ID) + v(*sequence),
+        Frame::PathChallenge(d) => v(ftype::PATH_CHALLENGE) + d.len(),
+        Frame::PathResponse(d) => v(ftype::PATH_RESPONSE) + d.len(),
+        Frame::Other(_) => 0,
+    }
+}
+
+/// The bytes [`encode_stream`] writes before the data's length.
+pub(crate) fn stream_fields(id: u64, offset: u64) -> usize {
+    let offset_len = if offset == 0 { 0 } else { varint::len(offset) };
+    1 + varint::len(id) + offset_len
+}
+
+/// The most data a STREAM or CRYPTO frame carries in `room` bytes, `fields` of them taken by the
+/// fields before its length; None when not even an empty one fits.
+pub(crate) fn data_fits(fields: usize, room: usize) -> Option<usize> {
+    let room = room.checked_sub(fields)?;
+    let mut n = room.checked_sub(1)?;
+    while n > 0 && n + varint::len(n as u64) > room {
+        n -= 1;
+    }
+    Some(n)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -461,9 +564,66 @@ mod tests {
     fn roundtrip(f: Frame) {
         let mut buf = Vec::new();
         encode(&mut buf, &f);
+        assert_eq!(encoded_len(&f), buf.len(), "{f:?} 의 길이를 잘못 셉니다");
         let parsed = parse(&buf).unwrap();
         assert_eq!(parsed.len(), 1, "프레임 1개");
         assert_eq!(parsed[0], f);
+    }
+
+    #[test]
+    /// Every frame sent is measured before it is written, so each length must match the encoding
+    /// at every varint width.
+    fn encoded_len_matches_encode_at_every_varint_width() {
+        for n in [
+            0,
+            63,
+            64,
+            16_383,
+            16_384,
+            (1 << 30) - 1,
+            1 << 30,
+            (1 << 62) - 1,
+        ] {
+            for f in [
+                Frame::Padding(3),
+                Frame::MaxData(n),
+                Frame::MaxStreamData { id: n, max: n },
+                Frame::StreamDataBlocked { id: n, limit: n },
+                Frame::MaxStreams { uni: true, max: n },
+                Frame::ResetStream {
+                    id: n,
+                    error_code: n,
+                    final_size: n,
+                },
+                Frame::Crypto {
+                    offset: n,
+                    data: vec![7; 70],
+                },
+                Frame::Stream {
+                    id: n,
+                    offset: n,
+                    fin: false,
+                    data: vec![7; 70],
+                },
+                Frame::Ack {
+                    largest: n,
+                    delay: n,
+                    first_range: n,
+                    ranges: vec![(n, n), (1, 2)],
+                },
+                Frame::ConnectionClose {
+                    error_code: n,
+                    frame_type: Some(n),
+                    reason: vec![b'x'; 70],
+                },
+                Frame::PathChallenge([1; 8]),
+                Frame::PathResponse([2; 8]),
+            ] {
+                let mut buf = Vec::new();
+                encode(&mut buf, &f);
+                assert_eq!(encoded_len(&f), buf.len(), "{f:?} 의 길이를 잘못 셉니다");
+            }
+        }
     }
 
     #[test]

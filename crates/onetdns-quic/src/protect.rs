@@ -5,7 +5,7 @@
 use aes::cipher::generic_array::GenericArray;
 use aes::cipher::{BlockEncrypt, KeyInit};
 use aes::{Aes128, Aes256};
-use onetdns_tls::aead::{aead_for_suite, Aead, AeadKey, WipedBox};
+use onetdns_tls::aead::{aead_for_suite, Aead, AeadKey, WipedBox, TAG_LEN};
 use onetdns_tls::keyschedule::{hkdf_expand_label, suite_params, Hash};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -161,14 +161,11 @@ impl PacketKey {
         nonce
     }
 
-    /// Encrypts `packet[header_len..]` in place under the header before it and appends the tag.
-    pub(crate) fn seal(&self, pn: u64, packet: &mut Vec<u8>, header_len: usize) {
-        let (header, payload) = packet.split_at_mut(header_len);
-        let tag = self
-            .key
+    /// Encrypts `payload` in place under `header` and returns the tag.
+    pub(crate) fn seal(&self, pn: u64, header: &[u8], payload: &mut [u8]) -> [u8; TAG_LEN] {
+        self.key
             .seal_detached(&self.nonce(pn), header, payload)
-            .expect("A packet is far below the AEAD message limit");
-        packet.extend_from_slice(&tag);
+            .expect("A packet is far below the AEAD message limit")
     }
 
     /// Opens `sealed`, the payload and its tag, in place under `header`; the plaintext length, or
@@ -373,17 +370,16 @@ mod tests {
         ] {
             let packet_key = PacketKey::new(aead, &key, &hex("fa044b2f42a3fd3b46fb255c"));
             let (header, plain) = (b"\x42header", b"DNS-over-QUIC payload");
-            let mut packet = [&header[..], &plain[..]].concat();
-            packet_key.seal(2, &mut packet, header.len());
-            assert_eq!(packet.len(), header.len() + plain.len() + 16);
-            let sealed = &packet[header.len()..];
+            let mut sealed = plain.to_vec();
+            let tag = packet_key.seal(2, header, &mut sealed);
+            sealed.extend_from_slice(&tag);
 
-            let mut opened = sealed.to_vec();
+            let mut opened = sealed.clone();
             let len = packet_key.open(2, header, &mut opened).unwrap();
             assert_eq!(&opened[..len], plain);
-            assert!(packet_key.open(3, header, &mut sealed.to_vec()).is_none());
+            assert!(packet_key.open(3, header, &mut sealed.clone()).is_none());
             assert!(packet_key
-                .open(2, b"\x42HEADER", &mut sealed.to_vec())
+                .open(2, b"\x42HEADER", &mut sealed.clone())
                 .is_none());
         }
     }

@@ -1,14 +1,15 @@
 //! Closing: CONNECTION_CLOSE in each space with keys, then the closing or draining period.
 
+use onetdns_tls::aead::TAG_LEN;
 use onetdns_tls::TlsError;
 
 use super::error::{QuicError, APPLICATION_ERROR};
 use super::limits::{
-    MAX_DATAGRAM, MAX_LONG_HEADER_OVERHEAD, MAX_SHORT_HEADER_OVERHEAD, MIN_INITIAL_DATAGRAM,
+    MAX_DATAGRAM, MAX_LONG_HEADER_OVERHEAD, MAX_SHORT_HEADER_OVERHEAD, MIN_INITIAL_DATAGRAM, PN_LEN,
 };
 use super::{Connection, Role, APP, HANDSHAKE, INITIAL};
 use crate::frame::{self, Frame};
-use crate::packet::{self, MAX_RETRY_TOKEN};
+use crate::packet::{self, ptype, MAX_RETRY_TOKEN};
 
 /// Frame type, error code, offending frame type, and reason length.
 const MAX_CLOSE_FRAME_OVERHEAD: usize = 1 + 8 + 8 + 2;
@@ -280,14 +281,28 @@ impl Connection {
         pad_to: usize,
     ) -> Option<Vec<u8>> {
         self.spaces[space].send_keys.as_ref()?;
-        let mut payload = Vec::new();
-        frame::encode(&mut payload, close);
-        if space == APP {
-            return self.protect_one_rtt(&payload).map(|(_, pkt)| pkt);
+        if space == APP && !self.one_rtt_key_ready() {
+            return None;
         }
-        let pn = self.spaces[space].next_pn;
-        self.spaces[space].next_pn += 1;
-        self.seal_long(space, pn, &mut payload, pad_to)
+        let header = match space {
+            INITIAL => self.long_header(ptype::INITIAL),
+            HANDSHAKE => self.long_header(ptype::HANDSHAKE),
+            _ => self.one_rtt_header(),
+        };
+        let mut pkt = Vec::new();
+        let packet = packet::begin(&mut pkt, &header, self.spaces[space].next_pn, PN_LEN)?;
+        frame::encode(&mut pkt, close);
+        if pkt.len() + TAG_LEN < pad_to {
+            pkt.resize(pad_to - TAG_LEN, 0);
+        }
+        if space == APP {
+            self.seal_one_rtt(&mut pkt, &packet);
+        } else {
+            let keys = self.spaces[space].send_keys.as_ref()?;
+            packet::seal(keys, &mut pkt, &packet);
+            self.spaces[space].next_pn += 1;
+        }
+        Some(pkt)
     }
 
     pub fn peer_close(&self) -> Option<&PeerClose> {

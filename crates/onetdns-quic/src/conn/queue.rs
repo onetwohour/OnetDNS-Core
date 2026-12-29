@@ -6,6 +6,8 @@
 use std::collections::VecDeque;
 use std::mem::size_of;
 
+use onetdns_core::memory::queue_room;
+
 use crate::frame::Frame;
 
 /// The stream data a STREAM frame carries, by where it lies in its stream. The data stays with the
@@ -16,6 +18,20 @@ pub(super) struct StreamRange {
     pub(super) offset: u64,
     pub(super) len: usize,
     pub(super) fin: bool,
+}
+
+impl StreamRange {
+    /// Keeps the first `n` bytes and returns the rest, which takes the FIN.
+    pub(super) fn split_off(&mut self, n: usize) -> StreamRange {
+        let rest = StreamRange {
+            offset: self.offset + n as u64,
+            len: self.len - n,
+            ..*self
+        };
+        self.len = n;
+        self.fin = false;
+        rest
+    }
 }
 
 /// A frame waiting to go out, or kept with its packet until the peer acknowledges it.
@@ -348,6 +364,9 @@ impl SentPackets {
         }
         while matches!(self.slots.back(), Some(Slot::Gone(_))) {
             self.slots.pop_back();
+        }
+        if let Some(room) = queue_room(self.slots.len(), self.slots.capacity()) {
+            self.slots.shrink_to(room);
         }
     }
 }
