@@ -217,15 +217,15 @@ fn skips_without_a_socket() {
 }
 
 #[test]
-fn failover_answers_every_address_up_up_to_the_last_value() {
-    let (layer, _) = failover(64, WhenDown::First);
+fn failover_answers_every_address_up_however_many_there_are() {
+    let (layer, _) = failover(255, WhenDown::First);
     let start = uptime_ns();
-    probed(&layer, start + 1, &[true; 64]);
-    assert_eq!(answered(&layer), (1..=64).collect::<Vec<u8>>());
-    let mut results = [false; 64];
-    results[63] = true;
+    probed(&layer, start + 1, &[true; 255]);
+    assert_eq!(answered(&layer), (1..=255).collect::<Vec<u8>>());
+    let mut results = [false; 255];
+    results[254] = true;
     probed(&layer, start + 2, &results);
-    assert_eq!(answered(&layer), [64], "마지막 값만 살아 있다");
+    assert_eq!(answered(&layer), [255], "마지막 값만 살아 있다");
 }
 
 #[test]

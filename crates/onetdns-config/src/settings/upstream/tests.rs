@@ -1,6 +1,5 @@
 use super::*;
-use crate::settings::entries::{ClientConfig, DynamicRecord, StubZone};
-use crate::settings::filtering::MAX_DYNAMIC_RECORD_VALUES;
+use crate::settings::entries::{ClientConfig, StubZone};
 
 #[test]
 fn upstream_proxy_is_parsed_and_its_password_kept_secret() {
@@ -178,22 +177,6 @@ fn rejects_upstream_sets_that_amplify_per_query_work() {
         ..Default::default()
     });
     assert!(client.validate().is_err());
-
-    let mut concurrency = Config::default();
-    concurrency.upstream_concurrency = MAX_UPSTREAMS_PER_RESOLVER + 1;
-    assert!(concurrency.validate().is_err());
-
-    let mut dynamic = Config::default();
-    dynamic.dynamic_records.push(DynamicRecord {
-        name: "pool.example".into(),
-        qtype: "A".into(),
-        mode: "failover".into(),
-        values: vec!["192.0.2.1".into(); MAX_DYNAMIC_RECORD_VALUES + 1],
-        ttl: 60,
-        probe_port: 443,
-        ..Default::default()
-    });
-    assert!(dynamic.validate().is_err());
 }
 
 #[test]

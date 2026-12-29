@@ -1,5 +1,7 @@
 //! Recursion keys: address families, split routing, and what recursion may answer.
 
+use onetdns_core::bounded_map::MAX_CAPACITY;
+
 use super::choices::{BackendKind, EcsMode};
 use super::formats::normalized_dns_name;
 use super::load::ConfigError;
@@ -61,10 +63,10 @@ impl Config {
                 }
             }
         }
-        if self.ns_cache_size > 1_000_000 {
-            return Err(ConfigError::Invalid(
-                "Set `ns_cache_size` to at most 1,000,000".into(),
-            ));
+        if self.ns_cache_size > MAX_CAPACITY {
+            return Err(ConfigError::Invalid(format!(
+                "Set `ns_cache_size` to at most {MAX_CAPACITY}"
+            )));
         }
         if self.use_caps_for_id && self.lowercase_outgoing {
             return Err(ConfigError::Invalid(
@@ -103,7 +105,9 @@ mod tests {
     #[test]
     fn rejects_unbounded_recursive_state_cache() {
         let mut config = Config::default();
-        config.ns_cache_size = 1_000_001;
+        config.ns_cache_size = MAX_CAPACITY;
+        assert!(config.validate().is_ok());
+        config.ns_cache_size = MAX_CAPACITY + 1;
         assert!(config.validate().is_err());
     }
 

@@ -10,8 +10,6 @@ use super::formats::{normalized_dns_name, valid_dns_name};
 use super::load::ConfigError;
 use crate::keys::Config;
 
-pub const MAX_DYNAMIC_RECORD_VALUES: usize = 64;
-
 impl Config {
     /// Whether a client profile, a view or `acl_deny_ids` names a device by MAC address, which the
     /// neighbor table or a DHCPv4 lease tells. `acl_allow_ids` does not count: a MAC address allows no one.
@@ -38,13 +36,6 @@ impl Config {
             if !records.insert((key, record.qtype.as_str())) {
                 return Err(ConfigError::Invalid(format!(
                     "dynamic_records[{index}] defines the same name and qtype twice"
-                )));
-            }
-            if record.values.len() > MAX_DYNAMIC_RECORD_VALUES {
-                return Err(ConfigError::Invalid(format!(
-                    "Dynamic record '{}' can have at most {MAX_DYNAMIC_RECORD_VALUES} values; {} are set",
-                    record.name,
-                    record.values.len()
                 )));
             }
         }

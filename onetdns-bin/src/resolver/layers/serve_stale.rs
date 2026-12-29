@@ -324,17 +324,11 @@ impl ServeStaleLayer {
                 }
                 let record_ttl = Duration::from_secs(u64::from(record.ttl));
                 let record_stale_until = if record_ttl >= entry.original_ttl {
-                    entry
-                        .stale_until
-                        .checked_add(record_ttl - entry.original_ttl)
+                    entry.stale_until + (record_ttl - entry.original_ttl)
                 } else {
-                    entry
-                        .stale_until
-                        .checked_sub(entry.original_ttl - record_ttl)
+                    entry.stale_until - (entry.original_ttl - record_ttl)
                 };
-                let still_eligible =
-                    record_stale_until.is_some_and(|stale_until| stale_until > now);
-                if !still_eligible {
+                if record_stale_until <= now {
                     return false;
                 }
                 record.ttl = self.reply_ttl;

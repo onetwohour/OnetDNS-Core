@@ -315,7 +315,7 @@ One process uses a directory at a time; a directory another process is using cou
 querylog_max_bytes = "1GiB"
 ```
 
-Largest size of `querylog_dir`; past it, the oldest records are deleted. A value below 16 MiB is read as 16 MiB and reported as a warning.
+Largest size of `querylog_dir`; past it, the oldest records are deleted.
 
 **Unit:** bytes.
 

@@ -255,12 +255,6 @@ impl Config {
                 }
             }
         }
-        if self.upstream_concurrency > MAX_UPSTREAMS_PER_RESOLVER {
-            return Err(ConfigError::Invalid(format!(
-                "Set `upstream_concurrency` to at most {MAX_UPSTREAMS_PER_RESOLVER}"
-            )));
-        }
-
         Ok(())
     }
 

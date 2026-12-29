@@ -654,3 +654,18 @@ fn an_answer_sent_before_the_deadline_passed_is_taken() {
         "기다리던 답을 버렸습니다"
     );
 }
+
+#[test]
+fn a_parallel_limit_above_the_upstream_count_asks_each_upstream_once() {
+    let upstreams = (9..12)
+        .map(|port| SocketAddr::from(([127, 0, 0, 1], port)))
+        .collect();
+    let forwarder = Forwarder::new(upstreams, Duration::from_millis(50))
+        .with_strategy(Strategy::Parallel)
+        .with_parallel_limit(usize::MAX);
+    assert_eq!(
+        forwarder.batch(),
+        3,
+        "한 번에 묻는 수가 업스트림 수를 넘었습니다"
+    );
+}

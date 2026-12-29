@@ -1,5 +1,7 @@
 //! Cache keys: TTL bounds, serve-stale, and prefetch.
 
+use onetdns_core::bounded_map::MAX_CAPACITY;
+
 use super::load::ConfigError;
 use crate::keys::Config;
 
@@ -10,20 +12,9 @@ impl Config {
                 "The minimum TTL cannot be greater than the maximum TTL".into(),
             ));
         }
-        if self.serve_stale_secs > 31_536_000 {
+        if self.prefetch && self.prefetch_interval_secs == 0 {
             return Err(ConfigError::Invalid(
-                "Set `serve_stale_secs` to at most 31,536,000 seconds (1 year)".into(),
-            ));
-        }
-        if self.serve_expired_client_timeout_ms > 3_600_000 {
-            return Err(ConfigError::Invalid(
-                "Set `serve_expired_client_timeout_ms` to at most 3,600,000 milliseconds (1 hour)"
-                    .into(),
-            ));
-        }
-        if self.prefetch && !(1..=3_600).contains(&self.prefetch_interval_secs) {
-            return Err(ConfigError::Invalid(
-                "With prefetch on, set `prefetch_interval_secs` between 1 and 3,600 seconds".into(),
+                "With prefetch on, set `prefetch_interval_secs` to at least 1 second".into(),
             ));
         }
         let response_cache_available =
@@ -36,9 +27,9 @@ impl Config {
                 "`serve_stale_secs` needs an enabled response cache with a TTL above 0".into(),
             );
         }
-        if !(10..=99).contains(&self.prefetch_ttl_pct) {
+        if !(1..=99).contains(&self.prefetch_ttl_pct) {
             return Err(ConfigError::Invalid(
-                "Set `prefetch_ttl_pct` between 10 and 99".into(),
+                "Set `prefetch_ttl_pct` between 1 and 99".into(),
             ));
         }
         if self.neg_min_ttl > self.neg_max_ttl {
@@ -47,16 +38,10 @@ impl Config {
             ));
         }
 
-        if self.cache_size > 10_000_000 {
-            return Err(ConfigError::Invalid(
-                "Set `cache_size` to at most 10,000,000".into(),
-            ));
-        }
-
-        if self.cache_shards > 4096 {
-            return Err(ConfigError::Invalid(
-                "Set `cache_shards` to at most 4,096".into(),
-            ));
+        if self.cache_size > MAX_CAPACITY {
+            return Err(ConfigError::Invalid(format!(
+                "Set `cache_size` to at most {MAX_CAPACITY}"
+            )));
         }
         Ok(())
     }
@@ -71,16 +56,28 @@ mod tests {
         assert!(Config::from_toml_str("max_ttl = 4294967296\n").is_err());
 
         let mut config = Config::default();
-        config.serve_stale_secs = 31_536_001;
-        assert!(config.validate().is_err());
-
-        config = Config::default();
-        config.serve_expired_client_timeout_ms = 3_600_001;
-        assert!(config.validate().is_err());
-
-        config = Config::default();
         config.prefetch = true;
         config.prefetch_interval_secs = 0;
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn cache_settings_accept_whatever_their_types_and_the_map_hold() {
+        let config = Config {
+            serve_stale_secs: u64::MAX,
+            serve_expired_client_timeout_ms: u64::MAX,
+            cache_size: MAX_CAPACITY,
+            cache_shards: usize::MAX,
+            prefetch: true,
+            prefetch_interval_secs: u64::MAX,
+            ..Config::default()
+        };
+        assert!(config.validate().is_ok());
+
+        let config = Config {
+            cache_size: MAX_CAPACITY + 1,
+            ..Config::default()
+        };
         assert!(config.validate().is_err());
     }
 
@@ -92,13 +89,13 @@ mod tests {
 
     #[test]
     fn invalid_prefetch_ttl_percentage_is_rejected_instead_of_ignored() {
-        assert!(Config::from_toml_str("prefetch_ttl_pct = 9\n").is_err());
+        assert!(Config::from_toml_str("prefetch_ttl_pct = 0\n").is_err());
         assert!(Config::from_toml_str("prefetch_ttl_pct = 100\n").is_err());
         assert_eq!(
-            Config::from_toml_str("prefetch_ttl_pct = 10\n")
+            Config::from_toml_str("prefetch_ttl_pct = 1\n")
                 .unwrap()
                 .prefetch_ttl_pct,
-            10
+            1
         );
     }
 

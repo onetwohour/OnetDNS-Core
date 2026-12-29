@@ -63,9 +63,9 @@ pub(crate) struct Limits {
 }
 
 impl Limits {
-    /// Small limits get small segments, or one segment would be most of the allowance.
+    /// Trimming deletes whole segments, so a quarter of the limit leaves about three quarters.
     fn segment_bytes(&self) -> u64 {
-        (self.max_bytes / 4).clamp(1 << 20, SEGMENT_MAX)
+        (self.max_bytes / 4).min(SEGMENT_MAX)
     }
 
     /// Whether a record from `ts_us` is past retention at `now_us`.

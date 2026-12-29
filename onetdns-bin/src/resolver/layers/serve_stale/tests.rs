@@ -126,6 +126,36 @@ fn serve_stale_on_failure() {
 }
 
 #[test]
+fn a_stale_window_too_long_to_count_keeps_every_record() {
+    let layer = ServeStaleLayer::new(
+        Mock::new(0, ResponseCode::ServFail.0),
+        cache(),
+        Duration::from_secs(u64::MAX),
+        1,
+        0,
+        86_400,
+        30,
+        false,
+        None,
+        false,
+    );
+    let request = query("x.test", RecordType::A);
+    let name = request.questions[0].name.clone();
+    let records = [(1, 1), (5, 2)].map(|(ttl, last)| {
+        Record::new(name.clone(), ttl, RData::A(Ipv4Addr::new(192, 0, 2, last)))
+    });
+    let answer = answer_message(1, name, RecordType::A, records.to_vec());
+    let entry =
+        ServeStaleLayer::stale_entry(layer.keep, layer.cache.epoch(), &request, &answer).unwrap();
+    let stale = layer.build_stale(&request, &entry, entry.fresh_until + Duration::from_secs(1));
+    assert_eq!(
+        stale.answers.len(),
+        2,
+        "TTL 이 긴 레코드가 오래된 답에서 빠졌습니다"
+    );
+}
+
+#[test]
 fn serve_stale_reply_ttl_is_never_zero() {
     let layer = ServeStaleLayer::new(
         Mock::new(1, ResponseCode::ServFail.0),

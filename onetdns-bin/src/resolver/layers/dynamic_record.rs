@@ -6,16 +6,13 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
-use onetdns_config::{WhenDown, MAX_DYNAMIC_RECORD_VALUES};
+use onetdns_config::WhenDown;
 use onetdns_core::poll::{AsSocket, Interest, PacedPoll};
 use onetdns_core::{upstream, MutexExt};
 use onetdns_proto::{Message, Name, RData, Record, RecordType};
 
 use super::{answer_message, configured_name_key, outcome_to_option};
 use crate::native::{ResolveFailure, ResolveOutcome, Resolver};
-
-// A set of a record's values is a bit set in a `u64`.
-const _: () = assert!(MAX_DYNAMIC_RECORD_VALUES <= u64::BITS as usize);
 
 /// How old the last round of probes may get before the next query starts another.
 const PROBE_AFTER: Duration = Duration::from_secs(5);
@@ -40,23 +37,18 @@ enum Pick {
     Failover(Arc<Probes>),
 }
 
-enum Selection {
-    /// Positions in the record's values.
-    Values(u64),
-    ServFail,
-}
-
 impl DynRec {
-    fn select(&self) -> Selection {
+    /// None fails the query.
+    fn answer(&self, name: &Name) -> Option<Vec<Record>> {
         let count = self.values.len();
-        let one = |index: usize| Selection::Values(bit(index));
-        match &self.pick {
-            Pick::Random => one((random_u64() % count as u64) as usize),
-            Pick::Weighted(total) => one(self.weighted(*total)),
-            Pick::RoundRobin(next) => one(next.fetch_add(1, Ordering::Relaxed) % count),
-            Pick::Every => Selection::Values(u64::MAX >> (u64::BITS as usize - count)),
-            Pick::Failover(probes) => probes.select(),
-        }
+        let index = match &self.pick {
+            Pick::Random => (random_u64() % count as u64) as usize,
+            Pick::Weighted(total) => self.weighted(*total),
+            Pick::RoundRobin(next) => next.fetch_add(1, Ordering::Relaxed) % count,
+            Pick::Every => return Some(self.records(name, |_| true)),
+            Pick::Failover(probes) => return probes.answer(self, name),
+        };
+        Some(vec![self.record(name, index)])
     }
 
     fn weighted(&self, total: u64) -> usize {
@@ -74,15 +66,18 @@ impl DynRec {
         0
     }
 
-    fn records(&self, name: &Name, chosen: u64) -> Vec<Record> {
-        positions(chosen)
-            .map(|index| {
-                let data = match self.values[index].0 {
-                    IpAddr::V4(address) => RData::A(address),
-                    IpAddr::V6(address) => RData::Aaaa(address),
-                };
-                Record::new(name.clone(), self.ttl, data)
-            })
+    fn record(&self, name: &Name, index: usize) -> Record {
+        let data = match self.values[index].0 {
+            IpAddr::V4(address) => RData::A(address),
+            IpAddr::V6(address) => RData::Aaaa(address),
+        };
+        Record::new(name.clone(), self.ttl, data)
+    }
+
+    fn records(&self, name: &Name, chosen: impl Fn(usize) -> bool) -> Vec<Record> {
+        (0..self.values.len())
+            .filter(|&index| chosen(index))
+            .map(|index| self.record(name, index))
             .collect()
     }
 }
@@ -147,47 +142,34 @@ impl Probe {
 impl Probes {
     /// Answers from what the last rounds found, counting an address not probed yet as up, and
     /// starts the next round once the last is old enough; queries never wait for a probe.
-    fn select(self: &Arc<Self>) -> Selection {
-        let up = self.up();
+    fn answer(self: &Arc<Self>, rec: &DynRec, name: &Name) -> Option<Vec<Record>> {
+        let up = rec.records(name, |index| {
+            let last = self.addresses[index].last.load(Ordering::Relaxed);
+            last == 0 || last & UP != 0
+        });
         self.probe_if_due(uptime_ns());
-        if up != 0 {
-            return Selection::Values(up);
+        if !up.is_empty() {
+            return Some(up);
         }
+        let first = || vec![rec.record(name, 0)];
         match self.when_down {
-            WhenDown::First => Selection::Values(bit(0)),
-            WhenDown::LastKnownHealthy => Selection::Values(match self.up_last() {
-                0 => bit(0),
-                last => last,
-            }),
-            WhenDown::NoData => Selection::Values(0),
-            WhenDown::ServFail => Selection::ServFail,
-        }
-    }
-
-    fn up(&self) -> u64 {
-        let mut up = 0;
-        for (index, probe) in self.addresses.iter().enumerate() {
-            let last = probe.last.load(Ordering::Relaxed);
-            if last == 0 || last & UP != 0 {
-                up |= bit(index);
+            WhenDown::First => Some(first()),
+            WhenDown::LastKnownHealthy => {
+                let last = self.up_last(rec, name);
+                Some(if last.is_empty() { first() } else { last })
             }
+            WhenDown::NoData => Some(Vec::new()),
+            WhenDown::ServFail => None,
         }
-        up
     }
 
     /// The addresses found up by the latest round that found any up.
-    fn up_last(&self) -> u64 {
-        let (mut latest, mut set) = (0, 0);
-        for (index, probe) in self.addresses.iter().enumerate() {
-            let at = probe.up_at.load(Ordering::Relaxed);
-            if at > latest {
-                (latest, set) = (at, 0);
-            }
-            if at != 0 && at == latest {
-                set |= bit(index);
-            }
+    fn up_last(&self, rec: &DynRec, name: &Name) -> Vec<Record> {
+        let up_at = |index: usize| self.addresses[index].up_at.load(Ordering::Relaxed);
+        match (0..self.addresses.len()).map(up_at).max() {
+            None | Some(0) => Vec::new(),
+            Some(latest) => rec.records(name, |index| up_at(index) == latest),
         }
-        set
     }
 
     fn probe_if_due(self: &Arc<Self>, now: u64) {
@@ -377,20 +359,6 @@ fn start(round: Round, connecting: &mut Vec<Connecting>) {
     }
 }
 
-fn bit(index: usize) -> u64 {
-    1 << index
-}
-
-fn positions(mut set: u64) -> impl Iterator<Item = usize> {
-    std::iter::from_fn(move || {
-        (set != 0).then(|| {
-            let index = set.trailing_zeros() as usize;
-            set &= set - 1;
-            index
-        })
-    })
-}
-
 fn random_u64() -> u64 {
     u64::from_le_bytes(onetdns_core::ephemeral_random_array())
 }
@@ -457,11 +425,6 @@ fn dyn_rec(
     if values.is_empty() {
         return Err(format!(
             "dynamic_records[{index}].values needs at least one IP address"
-        ));
-    }
-    if values.len() > MAX_DYNAMIC_RECORD_VALUES {
-        return Err(format!(
-            "dynamic_records[{index}].values has more than {MAX_DYNAMIC_RECORD_VALUES} addresses"
         ));
     }
     let pick = match r.mode.as_str() {
@@ -538,14 +501,14 @@ impl Resolver for DynamicRecordLayer {
         let Some(rec) = rec else {
             return self.inner.resolve_outcome(req);
         };
-        match rec.select() {
-            Selection::Values(chosen) => ResolveOutcome::Response(answer_message(
+        match rec.answer(&q.name) {
+            Some(records) => ResolveOutcome::Response(answer_message(
                 req.header.id,
                 q.name.clone(),
                 rec.qtype,
-                rec.records(&q.name, chosen),
+                records,
             )),
-            Selection::ServFail => ResolveOutcome::Failure(ResolveFailure::Permanent(None)),
+            None => ResolveOutcome::Failure(ResolveFailure::Permanent(None)),
         }
     }
 }

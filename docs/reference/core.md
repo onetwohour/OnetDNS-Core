@@ -708,7 +708,7 @@ Only cache entries used at least this many times are prefetched.
 prefetch_ttl_pct = 90
 ```
 
-Prefetches an entry once this percentage of its original TTL has elapsed; 90 refreshes it when 10% of the TTL remains. Values from 10 to 99 are accepted.
+Prefetches an entry once this percentage of its original TTL has elapsed; 90 refreshes it when 10% of the TTL remains. Values from 1 to 99 are accepted.
 
 **Unit:** %.
 

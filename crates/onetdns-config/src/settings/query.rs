@@ -34,11 +34,6 @@ impl Config {
                 "Set `query_timeout_secs` between 1 and 3,600 seconds".into(),
             ));
         }
-        if self.max_inflight > 1_000_000 {
-            return Err(ConfigError::Invalid(
-                "Set `max_inflight` to at most 1,000,000".into(),
-            ));
-        }
         if let Some(raw) = &self.dns64_prefix {
             validate_dns64_prefix(raw)?;
         }

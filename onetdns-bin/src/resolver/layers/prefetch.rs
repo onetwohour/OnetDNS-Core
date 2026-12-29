@@ -12,10 +12,9 @@ use super::outcome_to_option;
 use crate::cache::{CacheHandle, FlightKey, NormalizedRequestKey};
 use crate::native::{ResolveOutcome, Resolver};
 
-/// When `pct` percent of the TTL has passed, clamped to 10–99.
+/// When `pct` percent of the TTL has passed.
 fn refresh_at_pct(now: Uptime, ttl: u32, pct: u32) -> Uptime {
-    let pct = pct.clamp(10, 99) as u64;
-    now + Duration::from_secs(((ttl as u64) * pct / 100).max(1))
+    now + Duration::from_secs((u64::from(ttl) * u64::from(pct) / 100).max(1))
 }
 
 /// How far the expiry derived from one answer can drift. The cache rounds the elapsed time down to
@@ -89,8 +88,6 @@ impl PrefetchLayer {
         ttl_pct: u32,
         shutdown: Arc<AtomicBool>,
     ) -> Self {
-        let ttl_pct = ttl_pct.clamp(10, 99);
-        let tick = tick.max(Duration::from_millis(100));
         let tracked = Arc::new(Tracked::maps(cap));
         let stop = Arc::new(AtomicBool::new(false));
         let worker = std::thread::Builder::new()

@@ -1306,7 +1306,7 @@ impl ChainLayers {
             chain = Arc::new(layers::PrefetchLayer::with_policy(
                 chain,
                 response_cache.clone(),
-                Duration::from_secs(plan.prefetch_interval_secs.max(1)),
+                Duration::from_secs(plan.prefetch_interval_secs),
                 plan.cache_size,
                 plan.prefetch_min_hits,
                 plan.prefetch_ttl_pct,

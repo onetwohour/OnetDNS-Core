@@ -32,7 +32,6 @@ pub use entries::{
     PolicyRule, Rewrite, ScheduleWindow, SecondaryZone, StubZone, TsigKeyConfig, UpdatePolicyRule,
     UserConfig, ViewConfig, WasmPluginConfig, WhenDown, ZoneConfig,
 };
-pub use filtering::MAX_DYNAMIC_RECORD_VALUES;
 pub(crate) use formats::valid_dns_name;
 pub use formats::{configured_name_key, parse_hhmm};
 pub use listen::{bind_overlap, dns_endpoint_conflicts, ListenAddrs};

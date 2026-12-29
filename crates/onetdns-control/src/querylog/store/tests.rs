@@ -431,6 +431,26 @@ fn segments_rotate_and_the_oldest_go_past_the_size_limit() {
 }
 
 #[test]
+fn a_small_limit_keeps_most_of_what_it_allows() {
+    let dir = Dir::new();
+    let limits = Limits {
+        max_bytes: 512 << 10,
+        retention_us: 0,
+    };
+    let mut store = open(&dir, limits);
+    while store.catalog.load().bytes() <= limits.max_bytes / 4 * 5 {
+        append(&mut store, 100);
+    }
+    store.tick(T0).unwrap();
+    let kept = store.catalog.load().bytes();
+    assert!(
+        (limits.max_bytes / 2..=limits.max_bytes).contains(&kept),
+        "한도 {} 바이트에 {kept} 바이트를 남겼다",
+        limits.max_bytes
+    );
+}
+
+#[test]
 /// A limit lowered below the open segment closes it, so that it goes like the closed ones.
 fn a_lowered_limit_takes_the_open_segment_too() {
     let dir = Dir::new();

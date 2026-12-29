@@ -100,7 +100,7 @@ fn querylog_store(
     };
     Some(onetdns_control::StoreOpts {
         dir,
-        max_bytes: cfg.querylog_store_bytes(),
+        max_bytes: cfg.querylog_max_bytes,
         retention_secs: cfg.querylog_retention_secs,
         optional,
     })

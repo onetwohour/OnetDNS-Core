@@ -13,6 +13,9 @@ type NodeIndex = u32;
 /// Empty link. new keeps the capacity below this, so it never collides with an index.
 const NIL: NodeIndex = NodeIndex::MAX;
 
+/// The most entries one map holds.
+pub const MAX_CAPACITY: usize = NIL as usize - 1;
+
 type Digest = u32;
 
 /// Uses counted per entry, each worth one more round in the main queue.
@@ -152,7 +155,7 @@ impl<K, V> BoundedMap<K, V> {
 }
 
 impl<K: Hash + Eq, V> BoundedMap<K, V> {
-    /// `cap` 0 becomes 1. Panics unless cap < u32::MAX: silently truncating a bad setting would
+    /// `cap` 0 becomes 1. Panics above [`MAX_CAPACITY`]: silently truncating a bad setting would
     /// make link indexes collide with NIL and corrupt the queues.
     pub fn new(cap: usize) -> Self {
         Self::with_hasher(cap, RandomState::new())
@@ -170,7 +173,7 @@ impl<K: Hash + Eq, V> BoundedMap<K, V> {
     pub fn weighted(cap: usize, budget: usize, hasher: RandomState) -> Self {
         let cap = cap.max(1);
         assert!(
-            cap < NIL as usize,
+            cap <= MAX_CAPACITY,
             "map capacity must be less than u32::MAX"
         );
         // Whole units only, so a budget smaller than one holds nothing.

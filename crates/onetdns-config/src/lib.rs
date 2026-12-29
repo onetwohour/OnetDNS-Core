@@ -25,5 +25,4 @@ pub use settings::{
     ObliviousUpstreamPath, OhttpRelay, PolicyRule, RaftPeer, Rewrite, ScheduleWindow,
     SecondaryZone, SplitTarget, StubZone, TsigKeyConfig, UpdateChannel, UpdatePolicyRule,
     UpstreamStrategy, UserConfig, ViewConfig, WasmPluginConfig, WhenDown, ZoneConfig,
-    MAX_DYNAMIC_RECORD_VALUES,
 };

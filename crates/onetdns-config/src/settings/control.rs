@@ -7,21 +7,12 @@ use onetdns_core::{HttpsOrigin, IpNet};
 use super::load::ConfigError;
 use crate::keys::Config;
 
-/// Below this, segments would be deleted about as fast as they fill.
-const MIN_QUERYLOG_MAX_BYTES: u64 = 16 << 20;
-
 impl Config {
     /// Entries the query log keeps in memory; at least one, as live views read new records there.
     pub fn querylog_capacity(&self) -> usize {
         self.querylog_size.max(1)
     }
 
-    /// The most the query log directory may hold.
-    pub fn querylog_store_bytes(&self) -> u64 {
-        self.querylog_max_bytes.max(MIN_QUERYLOG_MAX_BYTES)
-    }
-
-    #[expect(clippy::too_many_lines)]
     pub(super) fn check_control(&self, soft: &mut Vec<String>) -> Result<(), ConfigError> {
         for (key, value, max) in [
             (
@@ -40,11 +31,6 @@ impl Config {
                     "Set `{key}` to a value from 0 to {max}"
                 )));
             }
-        }
-        if self.querylog_max_bytes < MIN_QUERYLOG_MAX_BYTES {
-            soft.push(format!(
-                "`querylog_max_bytes` is below {MIN_QUERYLOG_MAX_BYTES}; the query log directory may hold {MIN_QUERYLOG_MAX_BYTES} bytes"
-            ));
         }
         let mut admin_tokens = std::collections::HashSet::new();
         let mut readonly_tokens = std::collections::HashSet::new();
