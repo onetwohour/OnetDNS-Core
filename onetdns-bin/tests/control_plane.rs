@@ -18,7 +18,7 @@ const BIN_REQUIRED: &[&str] = &[
     "event = \"stats.channel_reused\"",
     "saved_config(self.config_path.as_deref(), &self.runtime_cfg.load())",
     "self.runtime_cfg.load().effective_json()",
-    "config_status_json(file, &self.runtime_cfg.load(), &self.start_failure)",
+    "self.runtime_cfg.load().as_arc(),",
     r#"\"effective_changed\":[{}]"#,
     "let changed = config_changed_keys(&previous_cfg, next);",
     "pending_non_hot_file_change_cannot_be_hidden_by_a_hot_edit",
@@ -46,11 +46,11 @@ const BIN_REQUIRED: &[&str] = &[
 ];
 
 const METRICS_REQUIRED: &[&str] = &[
-    "pub fn reconfigure_persist(&self, persist: PersistOpts)",
+    "pub fn reconfigure_persist(&self, next: PersistOpts)",
     "disabling_persistence_flushes_the_previous_files",
     "persistence_paths_can_change_without_resetting_stats",
     "clearing_keeps_memory_when_the_disk_cannot_be_cleared",
-    "disk.clear()?;",
+    "disk.clear(recent.next_id())?;",
     "event = \"metrics.minute_summary\"",
     "event = \"stats.slot_full\"",
     "dropped_log_events",

@@ -569,6 +569,17 @@ pub(super) fn hash_eventually(password: &str) -> String {
     }
 }
 
+/// Waits between tries, since each one leaves a local port in TIME_WAIT.
+pub(super) fn exchange_eventually(st: &AppState, request: &str) -> String {
+    loop {
+        let response = exchange(st, request);
+        if !response.starts_with("HTTP/1.1 503") {
+            return response;
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
 /// The production code of every file of the api module, with LF line ends.
 pub(super) fn production_source() -> String {
     let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");

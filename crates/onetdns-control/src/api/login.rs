@@ -336,12 +336,9 @@ pub(super) fn handle_logout<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
-    use std::net::TcpListener;
     use std::sync::Arc;
 
     use onetdns_core::memory::Budget;
-    use onetdns_core::test_sockets::{deadline_accept, deadline_connect};
     use onetdns_core::SnapshotCell;
 
     use crate::api::audit::AuditLog;
@@ -350,8 +347,8 @@ mod tests {
     use crate::api::controls::{Controls, FilterApply};
     use crate::api::route::route;
     use crate::api::testing::{
-        call, exchange, handle_conn, hash_eventually, login_eventually, proxied_policy, test_state,
-        TEST_REQUEST_BYTES,
+        call, exchange, exchange_eventually, hash_eventually, login_eventually, proxied_policy,
+        test_state, TEST_REQUEST_BYTES,
     };
     use crate::metrics::{channel, PersistOpts, RecorderOpts};
 
@@ -374,34 +371,12 @@ mod tests {
         }
     }
 
-    fn setup_request(st: &AppState, body: &str) -> String {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let request = format!(
+    fn setup_request(body: &str) -> String {
+        format!(
             "POST /v1/setup HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n\
              Content-Length: {}\r\n\r\n{body}",
             body.len()
-        );
-        std::thread::scope(|scope| {
-            scope.spawn(|| handle_conn(deadline_accept(&listener), st).unwrap());
-            let mut client = deadline_connect(addr);
-            client.write_all(request.as_bytes()).unwrap();
-            client.shutdown(std::net::Shutdown::Write).unwrap();
-            let mut response = String::new();
-            std::io::Read::read_to_string(&mut client, &mut response).unwrap();
-            response
-        })
-    }
-
-    /// Retries the 503 that comes while other tests are hashing passwords; it does not consume
-    /// the setup code.
-    fn setup_request_eventually(st: &AppState, body: &str) -> String {
-        loop {
-            let response = setup_request(st, body);
-            if !response.starts_with("HTTP/1.1 503") {
-                return response;
-            }
-        }
+        )
     }
 
     #[test]
@@ -421,7 +396,7 @@ mod tests {
 
         let body =
             "{\"user\":\"owner\",\"password\":\"correct-horse-battery\",\"code\":\"test-setup-code\"}";
-        let first = setup_request_eventually(&st, body);
+        let first = exchange_eventually(&st, &setup_request(body));
         assert!(
             first.starts_with("HTTP/1.1 200 OK"),
             "첫 계정 만들기가 실패함: {}",
@@ -437,9 +412,9 @@ mod tests {
             "설정 파일 기록이 한 번이 아님"
         );
 
-        let second = setup_request(
+        let second = exchange(
             &st,
-            "{\"user\":\"other\",\"password\":\"another-long-secret\"}",
+            &setup_request("{\"user\":\"other\",\"password\":\"another-long-secret\"}"),
         );
         assert!(
             second.starts_with("HTTP/1.1 409 Conflict"),
@@ -462,7 +437,7 @@ mod tests {
             "{\"user\":\"owner\",\"password\":\"short\",\"code\":\"test-setup-code\"}",
             "{\"user\":\"ow\\\"ner\",\"password\":\"correct-horse-battery\",\"code\":\"test-setup-code\"}",
         ] {
-            let response = setup_request(&st, body);
+            let response = exchange(&st, &setup_request(body));
             assert!(
                 response.starts_with("HTTP/1.1 400 Bad Request"),
                 "{body} 가 거부되지 않음: {}",
@@ -596,12 +571,7 @@ mod tests {
              X-Forwarded-For: 198.51.100.7\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
             body.len()
         );
-        let response = loop {
-            let response = exchange(&st, &login);
-            if !response.starts_with("HTTP/1.1 503") {
-                break response;
-            }
-        };
+        let response = exchange_eventually(&st, &login);
         assert!(response.starts_with("HTTP/1.1 200"), "{response}");
         let cookie = response
             .lines()
@@ -663,12 +633,7 @@ mod tests {
         );
         assert!(!st.auth.has_users());
 
-        let response = loop {
-            let response = exchange(&st, &setup(TEST_SETUP_CODE));
-            if !response.starts_with("HTTP/1.1 503") {
-                break response;
-            }
-        };
+        let response = exchange_eventually(&st, &setup(TEST_SETUP_CODE));
         assert!(response.starts_with("HTTP/1.1 200"), "{response}");
         assert!(st.auth.has_users());
         assert!(
@@ -691,7 +656,7 @@ mod tests {
             )
         };
         for wrong in ["", "wrong-code"] {
-            let response = setup_request(&st, &body(wrong));
+            let response = exchange(&st, &setup_request(&body(wrong)));
             assert!(response.starts_with("HTTP/1.1 403"), "{response}");
         }
         assert_eq!(*created.lock_recover(), 0, "틀린 코드로 계정을 만듦");
@@ -705,7 +670,7 @@ mod tests {
             "설정 화면에 코드 파일 경로를 알려 주지 않음: {status}"
         );
 
-        let response = setup_request_eventually(&st, &body(TEST_SETUP_CODE));
+        let response = exchange_eventually(&st, &setup_request(&body(TEST_SETUP_CODE)));
         assert!(response.starts_with("HTTP/1.1 200"), "{response}");
         assert_eq!(*created.lock_recover(), 1);
         assert!(
@@ -715,7 +680,7 @@ mod tests {
 
         let without_code = state_without_accounts(Box::new(|_, _| panic!("코드 없이 계정을 만듦")));
         without_code.auth.clear_setup_code();
-        let response = setup_request(&without_code, &body(TEST_SETUP_CODE));
+        let response = exchange(&without_code, &setup_request(&body(TEST_SETUP_CODE)));
         assert!(response.starts_with("HTTP/1.1 403"), "{response}");
     }
 }
