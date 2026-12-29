@@ -3,13 +3,13 @@
 use onetdns_core::memory::{extend_within, queue_room, CountedMap};
 
 use super::error::QuicError;
-use super::limits::{MAX_FLOW_CONTROL, MAX_STREAM_REASSEMBLY};
 use super::reassembly::Reasm;
 use super::sending::SendStream;
 use super::{Connection, Role, APP};
 use crate::doq::message_end;
 use crate::frame::{self, Frame};
 use crate::params::MAX_STREAMS_LIMIT;
+use crate::varint;
 
 #[derive(Default)]
 pub(super) struct StreamRecv {
@@ -40,38 +40,16 @@ impl Connection {
         self.whole_streams = false;
     }
 
-    /// Returns the initial window.
-    ///
     /// StreamLimit when the peer opened more streams than allowed; StreamState for a send-only
     /// stream of this side or one of this side's streams not yet opened.
-    pub(super) fn recv_stream_properties(
-        &mut self,
-        id: u64,
-    ) -> Result<(bool, bool, u64), QuicError> {
-        let initiated_by_peer = !self.initiated_locally(id);
-        let unidirectional = id & 0x02 != 0;
-
-        if initiated_by_peer {
-            self.open_peer_stream(id)?;
-        } else if unidirectional || !self.opened_send_ranges.contains(id) {
+    pub(super) fn check_recv_stream(&mut self, id: u64) -> Result<(), QuicError> {
+        if !self.initiated_locally(id) {
+            return self.open_peer_stream(id);
+        }
+        if id & 0x02 != 0 || !self.opened_send_ranges.contains(id) {
             return Err(QuicError::StreamState);
         }
-
-        let initial_stream_limit = if unidirectional {
-            self.base_tp.initial_max_stream_data_uni
-        } else if initiated_by_peer {
-            self.base_tp.initial_max_stream_data_bidi_remote
-        } else {
-            self.base_tp.initial_max_stream_data_bidi_local
-        }
-        .min(MAX_STREAM_REASSEMBLY);
-        let stream_limit = self
-            .local_stream_max
-            .get(&id)
-            .copied()
-            .unwrap_or(initial_stream_limit)
-            .max(initial_stream_limit);
-        Ok((initiated_by_peer, unidirectional, stream_limit))
+        Ok(())
     }
 
     /// Opens the peer's stream `id` and, as RFC 9000 has it, every stream of its kind below it.
@@ -100,17 +78,6 @@ impl Connection {
         self.closed_recv_ranges.insert(id);
     }
 
-    fn ensure_recv_stream_credit(&mut self, id: u64, initial_limit: u64) {
-        if self.local_stream_max.contains_key(&id) {
-            return;
-        }
-        let target = initial_limit.max(MAX_STREAM_REASSEMBLY);
-        self.local_stream_max.insert(id, target);
-        if target > initial_limit {
-            self.queue_superseding(Frame::MaxStreamData { id, max: target });
-        }
-    }
-
     /// Drops buffered data and settles flow control. Neither DoQ nor DoH3 hands on a request
     /// before its stream ends, so a request reset before then gets no answer, and this side resets
     /// its own sending part with the peer's code. What the stream left for the caller to take is
@@ -124,11 +91,7 @@ impl Connection {
         if self.recv_stream_closed(id) {
             return Ok(());
         }
-        let (_, _, stream_limit) = self.recv_stream_properties(id)?;
-        if final_size > stream_limit {
-            return Err(QuicError::FlowControl);
-        }
-
+        self.check_recv_stream(id)?;
         let (previous_highest, app_consumed) = self.streams.get(&id).map_or((0, 0), |stream| {
             if stream.fin_offset.is_some_and(|fin| fin != final_size)
                 || final_size < stream.highest_offset
@@ -154,7 +117,6 @@ impl Connection {
             .recv_buffered
             .saturating_sub(previous_highest.saturating_sub(app_consumed));
         self.remove_recv_stream(id);
-        self.local_stream_max.remove(&id);
         self.mark_recv_stream_closed(id);
         self.data_taken();
         let request = !self.initiated_locally(id) && id & 0x02 == 0;
@@ -277,7 +239,7 @@ impl Connection {
         }
         let received = self.recv_total_highest;
         let taken = received.saturating_sub(self.recv_buffered);
-        let max = taken.saturating_add(window).min(MAX_FLOW_CONTROL);
+        let max = taken.saturating_add(window).min(varint::MAX);
         let unused = self.local_max_data.saturating_sub(received);
         if max > self.local_max_data && unused <= (max - received) / 2 {
             self.local_max_data = max;
@@ -343,14 +305,10 @@ impl Connection {
         if self.recv_stream_closed(id) {
             return Ok(());
         }
-        let (_initiated_by_peer, _unidirectional, stream_limit) =
-            self.recv_stream_properties(id)?;
+        self.check_recv_stream(id)?;
         let end = offset
             .checked_add(u64::try_from(data.len()).map_err(|_| QuicError::FlowControl)?)
             .ok_or(QuicError::FlowControl)?;
-        if end > stream_limit {
-            return Err(QuicError::FlowControl);
-        }
 
         let whole = self.whole_streams;
         let sr = self.streams.entry(id).or_default();
@@ -372,7 +330,7 @@ impl Connection {
             sr.highest_offset = end;
         }
         let held = sr.held();
-        let mut newly = sr.asm.push(offset, data, stream_limit)?;
+        let mut newly = sr.asm.push(offset, data, varint::MAX)?;
         if fin {
             sr.fin_offset = Some(end);
         }
@@ -390,7 +348,6 @@ impl Connection {
         sr.done |= ended;
         self.recv_payload = self.recv_payload - held + sr.held();
 
-        self.ensure_recv_stream_credit(id, stream_limit);
         if whole {
             if ended {
                 self.completed_streams.push_back(id);
@@ -529,13 +486,9 @@ impl Connection {
                 .app_consumed
                 .saturating_add(consumed)
                 .min(stream.highest_offset);
-            // Once its final size is known, the peer needs no more credit for the stream.
-            let size_known = stream.fin_offset.is_some();
             self.recv_buffered = self.recv_buffered.saturating_sub(consumed);
             if fin {
                 self.release_recv_stream(id);
-            } else if !size_known {
-                self.extend_recv_stream_credit(id, consumed);
             }
             return Some((id, data, fin));
         }
@@ -569,7 +522,6 @@ impl Connection {
         let stream = self.remove_recv_stream(id)?;
         let remaining = stream.highest_offset.saturating_sub(stream.app_consumed);
         self.recv_buffered = self.recv_buffered.saturating_sub(remaining);
-        self.local_stream_max.remove(&id);
         self.mark_recv_stream_closed(id);
         self.retire_peer_stream(id);
         Some(stream.buf)
@@ -579,20 +531,6 @@ impl Connection {
         let stream = self.streams.remove(&id)?;
         self.recv_payload -= stream.held();
         Some(stream)
-    }
-
-    fn extend_recv_stream_credit(&mut self, id: u64, consumed: u64) {
-        if consumed == 0 || self.recv_stream_closed(id) {
-            return;
-        }
-        let Some(current) = self.local_stream_max.get_mut(&id) else {
-            return;
-        };
-        let next = current.saturating_add(consumed).min(MAX_FLOW_CONTROL);
-        if next > *current {
-            *current = next;
-            self.queue_superseding(Frame::MaxStreamData { id, max: next });
-        }
     }
 
     fn initiated_locally(&self, id: u64) -> bool {

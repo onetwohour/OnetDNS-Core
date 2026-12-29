@@ -2,7 +2,7 @@
 
 use onetdns_tls::aead::TAG_LEN;
 
-use super::limits::{MAX_ACK_RANGES, MAX_DATAGRAM, MIN_INITIAL_DATAGRAM, PN_LEN};
+use super::limits::{MAX_DATAGRAM, MIN_INITIAL_DATAGRAM, PN_LEN};
 use super::queue::{FrameQueue, OutFrame, SentPackets};
 use super::recovery::{is_ack_eliciting, is_retransmittable};
 use super::sending::SendStreams;
@@ -13,8 +13,7 @@ use crate::varint;
 
 impl Connection {
     /// Acknowledges every packet in the replay window, not only those received since the last ACK,
-    /// so losing an ACK does not make the peer count packets lost. Past [`MAX_ACK_RANGES`] ranges,
-    /// the oldest are left out.
+    /// so losing an ACK does not make the peer count packets lost.
     fn build_ack(&self, space: usize) -> Option<Frame> {
         let state = &self.spaces[space];
         let largest = state.largest_recv?;
@@ -22,7 +21,7 @@ impl Connection {
         let mut run = mask.trailing_ones();
         let first_range = u64::from(run).checked_sub(1)?;
         let mut ranges = Vec::new();
-        while ranges.len() < MAX_ACK_RANGES {
+        loop {
             mask = mask.checked_shr(run).unwrap_or(0);
             if mask == 0 {
                 break;

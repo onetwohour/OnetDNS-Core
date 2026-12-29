@@ -18,6 +18,7 @@ pub(crate) mod testing;
 
 pub use close::{ClosePeriod, PeerClose};
 pub use error::{QuicDiagnostic, QuicError};
+pub(crate) use limits::MAX_RETRY_TOKEN;
 pub use limits::{MAX_RECV_UDP_PAYLOAD, MIN_INITIAL_DATAGRAM};
 
 use std::collections::VecDeque;
@@ -178,7 +179,6 @@ pub struct Connection {
     /// Held and not yet taken by the caller.
     recv_buffered: u64,
     local_max_data: u64,
-    local_stream_max: CountedMap<u64, u64>,
     local_max_streams_bidi: u64,
     local_max_streams_uni: u64,
     /// The peer's bidirectional streams: those opened, one past the highest number seen, and
@@ -347,7 +347,6 @@ impl Connection {
             recv_total_highest: 0,
             recv_buffered: 0,
             local_max_data,
-            local_stream_max: CountedMap::default(),
             local_max_streams_bidi,
             local_max_streams_uni,
             peer_opened_bidi: 0,
@@ -464,7 +463,6 @@ impl Connection {
             recv_total_highest: 0,
             recv_buffered: 0,
             local_max_data,
-            local_stream_max: CountedMap::default(),
             local_max_streams_bidi,
             local_max_streams_uni,
             peer_opened_bidi: 0,

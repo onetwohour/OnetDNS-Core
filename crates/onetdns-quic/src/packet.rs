@@ -8,14 +8,11 @@ use std::ops::Range;
 
 use onetdns_tls::aead::TAG_LEN;
 
+use crate::conn::MAX_RETRY_TOKEN;
 use crate::protect::{PacketKey, PacketKeys};
 use crate::varint;
 
 pub const VERSION_1: u32 = 0x0000_0001;
-
-/// Longest address validation token accepted or sent. A client repeats the token in every Initial,
-/// so it comes out of each one's payload.
-pub(crate) const MAX_RETRY_TOKEN: usize = 256;
 
 pub mod ptype {
     pub const INITIAL: u8 = 0x00;
@@ -574,7 +571,8 @@ mod tests {
             protect_long(&keys, ptype::INITIAL, dcid, b"scid", token, 1, 1, &[0; 32])
         };
         assert!(initial(&[0; 21], b"").is_empty());
-        assert!(initial(b"dcid", &[0; 257]).is_empty());
+        assert!(!initial(b"dcid", &[0; MAX_RETRY_TOKEN]).is_empty());
+        assert!(initial(b"dcid", &[0; MAX_RETRY_TOKEN + 1]).is_empty());
     }
 
     #[test]

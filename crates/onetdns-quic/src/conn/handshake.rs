@@ -8,10 +8,9 @@ use onetdns_tls::TlsError;
 use super::cid::PeerCid;
 use super::error::{QuicDiagnostic, QuicError, TRANSPORT_PARAMETER_ERROR};
 use super::keys::level_space;
-use super::limits::MAX_CRYPTO_REASSEMBLY;
+use super::limits::{MAX_CRYPTO_REASSEMBLY, MAX_RETRY_TOKEN};
 use super::{Connection, Role, SpaceState, APP, INITIAL};
 use crate::frame::Frame;
-use crate::packet::MAX_RETRY_TOKEN;
 use crate::params::TransportParams;
 use crate::protect::Suite;
 

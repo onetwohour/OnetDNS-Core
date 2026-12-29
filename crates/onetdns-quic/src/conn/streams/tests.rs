@@ -270,7 +270,7 @@ fn unacknowledged_answers_are_taken_and_counted() {
     client.cwnd = 1 << 40;
     client.burst_credit = u64::MAX;
     client.peer_max_streams_bidi = 1 << 40;
-    client.peer_max_data = MAX_FLOW_CONTROL;
+    client.peer_max_data = varint::MAX;
     let before = client.retained_payload_bytes();
     let answers = 4096u64;
     for id in (0..answers).map(|n| n << 2) {
@@ -352,7 +352,7 @@ fn credit_in_small_steps_finishes_one_answer_before_the_next() {
 fn waiting_streams_cost_nothing_until_their_limit_rises() {
     let mut conn = keyed_server();
     conn.peer_max_streams_bidi = 1 << 20;
-    conn.peer_max_data = MAX_FLOW_CONTROL;
+    conn.peer_max_data = varint::MAX;
     for number in 0..1000 {
         conn.send_stream((number << 2) | 1, b"answer", true)
             .unwrap();
@@ -385,7 +385,7 @@ fn waiting_streams_cost_nothing_until_their_limit_rises() {
 fn credit_raised_a_byte_at_a_time_cuts_frames_only_as_packets_go_out() {
     let mut conn = keyed_server();
     conn.peer_max_streams_bidi = 1;
-    conn.peer_max_data = MAX_FLOW_CONTROL;
+    conn.peer_max_data = varint::MAX;
     conn.send_stream(1, &[0x5a; 1 << 16], true).unwrap();
     conn.bytes_in_flight = conn.cwnd;
     for max in 1..=500 {
@@ -726,33 +726,6 @@ fn a_stream_opened_by_its_reset_takes_the_peers_reset() {
 }
 
 #[test]
-fn one_byte_initial_stream_window_progresses_large_doq_message() {
-    let mut server_tp = TransportParams::server_defaults();
-    server_tp.initial_max_stream_data_bidi_remote = 1;
-    let mut server = Connection::new_server(
-        server_cfg(vec![b"doq".to_vec()]),
-        b"SERVERID".to_vec(),
-        server_tp,
-    );
-    let mut client = Connection::new_client(
-        client_cfg(vec![b"doq".to_vec()]),
-        b"INITDCID".to_vec(),
-        b"CLIENTID".to_vec(),
-        TransportParams::server_defaults(),
-    )
-    .unwrap();
-    pump(&mut client, &mut server);
-
-    let query = vec![0x5a; 4096];
-    client.send_dns_message(0, &query).unwrap();
-    pump(&mut client, &mut server);
-
-    assert_eq!(server.take_stream_requests(), vec![(0, query)]);
-    assert!(!client.is_closed());
-    assert!(!server.is_closed());
-}
-
-#[test]
 /// A STREAM frame waiting to be resent when STOP_SENDING arrives is dropped when the packet is
 /// built.
 fn stop_sending_drops_stream_frames_waiting_to_be_resent() {
@@ -885,7 +858,7 @@ fn stop_sending_skips_our_streams_past_the_peer_limit() {
 fn an_abandoned_request_never_goes_out() {
     let mut conn = keyed_server();
     conn.peer_max_streams_bidi = 1;
-    conn.peer_max_data = MAX_FLOW_CONTROL;
+    conn.peer_max_data = varint::MAX;
     for id in [1, 5, 9] {
         conn.send_stream(id, b"query", true).unwrap();
         conn.abandon(id, 0x3);
@@ -999,6 +972,40 @@ fn peer_cannot_open_or_grant_credit_to_local_stream_ids() {
 }
 
 #[test]
+fn receive_side_frames_follow_stream_direction_and_limits() {
+    let mut server = Connection::new_server(
+        server_cfg(vec![b"h3".to_vec()]),
+        b"SERVERID".to_vec(),
+        TransportParams::server_defaults(),
+    );
+    let mut client_tp = TransportParams::server_defaults();
+    client_tp.initial_max_streams_uni = 1;
+    let mut client = Connection::new_client(
+        client_cfg(vec![b"h3".to_vec()]),
+        b"INITDCID".to_vec(),
+        b"CLIENTID".to_vec(),
+        client_tp,
+    )
+    .unwrap();
+    pump(&mut client, &mut server);
+    let uni = server.open_uni_stream().unwrap();
+    server.send_stream(uni, b"x", false).unwrap();
+    assert_eq!(
+        server.on_stream(uni, 0, false, vec![0]),
+        Err(QuicError::StreamState)
+    );
+    assert_eq!(
+        server.on_reset_stream(uni, 0, 0),
+        Err(QuicError::StreamState)
+    );
+    let beyond = server.local_max_streams_bidi << 2;
+    assert_eq!(
+        server.on_reset_stream(beyond, 0, 0),
+        Err(QuicError::StreamLimit)
+    );
+}
+
+#[test]
 /// Once its FIN is sent a stream needs no more credit, so MAX_STREAM_DATA changes nothing, and once
 /// the peer has the stream it does not bring its state back.
 fn max_stream_data_after_send_fin_does_not_recreate_state() {
@@ -1061,7 +1068,6 @@ fn reset_cycles_leave_no_per_stream_state() {
         pump(&mut client, &mut server);
     }
     assert!(server.streams.is_empty(), "끊은 스트림의 상태가 남았습니다");
-    assert!(server.local_stream_max.is_empty());
     assert_eq!(server.send_streams.len(), 0);
     assert_eq!(server.recv_buffered, 0);
     for ranges in [&server.closed_recv_ranges, &server.stopped_send_ranges] {

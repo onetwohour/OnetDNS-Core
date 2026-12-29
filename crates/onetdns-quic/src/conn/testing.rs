@@ -7,9 +7,9 @@ use onetdns_tls::msg::consts::TLS_AES_128_GCM_SHA256;
 use onetdns_tls::{ClientConfig, ServerConfig};
 use p256::pkcs8::DecodePrivateKey;
 
-use crate::conn::{Connection, QuicError, APP, HANDSHAKE, INITIAL};
+use crate::conn::{Connection, QuicError, APP, HANDSHAKE, INITIAL, MAX_RETRY_TOKEN};
 use crate::frame::{self, Frame};
-use crate::packet::{self, ptype, MAX_RETRY_TOKEN};
+use crate::packet::{self, ptype};
 use crate::params::TransportParams;
 
 pub(super) fn server_cfg(alpn: Vec<Vec<u8>>) -> Arc<ServerConfig> {

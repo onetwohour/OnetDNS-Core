@@ -10,7 +10,8 @@ use std::sync::OnceLock;
 use onetdns_tls::aead::{Aead, AeadKey, TAG_LEN};
 use sha2::{Digest, Sha256};
 
-use crate::packet::{ptype, MAX_RETRY_TOKEN, VERSION_1};
+use crate::conn::MAX_RETRY_TOKEN;
+use crate::packet::{ptype, VERSION_1};
 
 /// Bump when the token format changes.
 const TOKEN_VERSION: u8 = 1;

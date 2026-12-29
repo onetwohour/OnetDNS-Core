@@ -48,7 +48,6 @@ fn transport_params_retained_bytes(params: &TransportParams) -> usize {
 impl Connection {
     /// Mutable payload bytes the connection holds in separate buffers, for the server listener's
     /// global budget. The struct itself is left to the listener, which knows where it keeps it.
-    #[expect(clippy::too_many_lines)]
     pub fn retained_payload_bytes(&self) -> usize {
         let mut total = self
             .tls_server
@@ -103,7 +102,6 @@ impl Connection {
                     .capacity()
                     .saturating_mul(std::mem::size_of::<u64>()),
             )
-            .saturating_add(self.local_stream_max.held())
             .saturating_add(
                 self.readable
                     .capacity()

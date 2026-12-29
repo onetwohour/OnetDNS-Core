@@ -4,6 +4,7 @@
 //! Reading accepts non-minimal encodings; writing always uses the shortest one.
 
 pub const MAX_LEN: usize = 8;
+pub const MAX: u64 = (1 << 62) - 1;
 
 /// Returns the value and the bytes consumed; None when truncated.
 pub fn read(buf: &[u8]) -> Option<(u64, usize)> {
@@ -28,7 +29,7 @@ pub fn write(out: &mut Vec<u8>, v: u64) {
     }
 }
 
-pub fn len(v: u64) -> usize {
+pub const fn len(v: u64) -> usize {
     if v < (1 << 6) {
         1
     } else if v < (1 << 14) {

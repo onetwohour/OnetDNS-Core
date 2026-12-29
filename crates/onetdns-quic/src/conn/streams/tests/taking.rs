@@ -34,7 +34,6 @@ fn a_doq_length_that_disagrees_with_the_stream_closes_the_connection() {
 fn application_reads_release_buffer_and_slide_flow_control_windows() {
     let mut tp = TransportParams::server_defaults();
     tp.initial_max_data = 4;
-    tp.initial_max_stream_data_bidi_remote = 2;
     let mut conn =
         Connection::new_server(server_cfg(vec![b"h3".to_vec()]), b"SERVERID".to_vec(), tp);
     conn.read_streams_as_they_arrive();
@@ -49,7 +48,6 @@ fn application_reads_release_buffer_and_slide_flow_control_windows() {
         conn.local_max_data, 4,
         "서버가 꺼낸 데이터만큼 연결 한도를 올렸습니다"
     );
-    assert_eq!(conn.local_stream_max[&0], MAX_STREAM_REASSEMBLY + 2);
     conn.allow_peer_data(4);
     assert_eq!(conn.local_max_data, 6);
 
@@ -66,7 +64,6 @@ fn application_reads_release_buffer_and_slide_flow_control_windows() {
 fn reset_after_application_read_releases_only_unconsumed_credit() {
     let mut tp = TransportParams::server_defaults();
     tp.initial_max_data = 4;
-    tp.initial_max_stream_data_bidi_remote = 2;
     let mut conn =
         Connection::new_server(server_cfg(vec![b"h3".to_vec()]), b"SERVERID".to_vec(), tp);
     conn.read_streams_as_they_arrive();
@@ -80,7 +77,6 @@ fn reset_after_application_read_releases_only_unconsumed_credit() {
     conn.allow_peer_data(4);
     assert_eq!(conn.local_max_data, 9);
     assert_eq!(conn.recv_buffered, 0);
-    assert!(!conn.local_stream_max.contains_key(&0));
     assert_eq!(conn.take_resets(), vec![(0, 0x10)]);
 }
 
@@ -363,36 +359,38 @@ fn a_closing_connection_hands_out_no_more_requests() {
 }
 
 #[test]
-/// Once a stream's final size is known, taking its data raises no limit for it: the peer may send
-/// nothing past that size.
-fn a_stream_of_known_size_gets_no_more_credit() {
+fn a_stream_is_bounded_by_the_connection_window_alone() {
+    let mut tp = TransportParams::server_defaults();
+    tp.initial_max_data = 1 << 20;
+    let mut conn =
+        Connection::new_server(server_cfg(vec![b"h3".to_vec()]), b"SERVERID".to_vec(), tp);
+    conn.read_streams_as_they_arrive();
+    let last = (1 << 20) - 1;
+    conn.on_stream(0, last, false, vec![1]).unwrap();
+    conn.on_stream(0, 0, false, vec![0; last as usize]).unwrap();
+    assert_eq!(conn.untaken_stream_bytes(), 1 << 20);
+    assert_eq!(
+        conn.on_stream(4, 0, false, vec![0]),
+        Err(QuicError::FlowControl)
+    );
+    assert!(
+        !conn
+            .out_limits
+            .iter()
+            .any(|frame| matches!(frame, OutFrame::Frame(Frame::MaxStreamData { .. }))),
+        "스트림별 한도를 보냈습니다"
+    );
+}
+
+#[test]
+fn the_connection_window_stops_at_the_largest_varint() {
     let mut conn = Connection::new_server(
         server_cfg(vec![b"h3".to_vec()]),
         b"SERVERID".to_vec(),
         TransportParams::server_defaults(),
     );
-    conn.read_streams_as_they_arrive();
-    let limits = |conn: &Connection| -> Vec<u64> {
-        conn.out_limits
-            .iter()
-            .filter_map(|frame| match frame {
-                OutFrame::Frame(Frame::MaxStreamData { id: 0, max }) => Some(*max),
-                _ => None,
-            })
-            .collect()
-    };
-    conn.on_stream(0, 0, false, b"ab".to_vec()).unwrap();
-    conn.on_stream(0, 2, true, b"cd".to_vec()).unwrap();
-    let before = limits(&conn);
-    assert_eq!(
-        conn.take_readable(),
-        vec![(0, b"ab".to_vec(), false), (0, b"cd".to_vec(), true)]
-    );
-    assert_eq!(
-        limits(&conn),
-        before,
-        "끝이 알려진 스트림의 한도를 올렸습니다"
-    );
+    conn.allow_peer_data(u64::MAX);
+    assert_eq!(conn.local_max_data, varint::MAX);
 }
 
 #[test]

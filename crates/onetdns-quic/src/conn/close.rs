@@ -4,25 +4,10 @@ use onetdns_tls::aead::TAG_LEN;
 use onetdns_tls::TlsError;
 
 use super::error::{QuicError, APPLICATION_ERROR};
-use super::limits::{
-    MAX_DATAGRAM, MAX_LONG_HEADER_OVERHEAD, MAX_SHORT_HEADER_OVERHEAD, MIN_INITIAL_DATAGRAM, PN_LEN,
-};
+use super::limits::{close_reason_room, MIN_INITIAL_DATAGRAM, PN_LEN};
 use super::{Connection, Role, APP, HANDSHAKE, INITIAL};
 use crate::frame::{self, Frame};
-use crate::packet::{self, ptype, MAX_RETRY_TOKEN};
-
-/// Frame type, error code, offending frame type, and reason length.
-const MAX_CLOSE_FRAME_OVERHEAD: usize = 1 + 8 + 8 + 2;
-
-/// Before the handshake is confirmed, a close datagram carries a close frame in each of an Initial,
-/// a Handshake, and a 1-RTT packet. This keeps it within MAX_DATAGRAM even with the longest Retry
-/// token in the Initial.
-const MAX_CLOSE_REASON: usize = (MAX_DATAGRAM
-    - (MAX_LONG_HEADER_OVERHEAD + 2 + MAX_RETRY_TOKEN)
-    - MAX_LONG_HEADER_OVERHEAD
-    - MAX_SHORT_HEADER_OVERHEAD)
-    / 3
-    - MAX_CLOSE_FRAME_OVERHEAD;
+use crate::packet::{self, ptype};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerClose {
@@ -174,7 +159,7 @@ impl Connection {
         let application = Frame::ConnectionClose {
             error_code,
             frame_type: None,
-            reason: close_reason(reason),
+            reason: self.close_reason(reason),
         };
         let concealed = Frame::ConnectionClose {
             error_code: APPLICATION_ERROR,
@@ -200,9 +185,19 @@ impl Connection {
         let close = Frame::ConnectionClose {
             error_code,
             frame_type: Some(0),
-            reason: close_reason(&reason.to_string()),
+            reason: self.close_reason(&reason.to_string()),
         };
         self.send_close(close.clone(), close);
+    }
+
+    /// Cut to what each close frame may carry beside this side's token, never inside a UTF-8
+    /// character.
+    fn close_reason(&self, reason: &str) -> Vec<u8> {
+        let mut end = reason.len().min(close_reason_room(self.retry_token.len()));
+        while !reason.is_char_boundary(end) {
+            end -= 1;
+        }
+        reason.as_bytes()[..end].to_vec()
     }
 
     /// The close datagram is the next one out; output not yet sent is dropped, since an immediate
@@ -343,15 +338,6 @@ impl Connection {
         }
         Some("Closed without a reason".to_string())
     }
-}
-
-/// Truncated to MAX_CLOSE_REASON bytes, never inside a UTF-8 character.
-fn close_reason(reason: &str) -> Vec<u8> {
-    let mut end = reason.len().min(MAX_CLOSE_REASON);
-    while !reason.is_char_boundary(end) {
-        end -= 1;
-    }
-    reason.as_bytes()[..end].to_vec()
 }
 
 #[cfg(test)]

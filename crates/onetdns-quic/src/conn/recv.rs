@@ -344,7 +344,7 @@ impl Connection {
                     }
                     ack_eliciting = true;
                     if !self.recv_stream_closed(id) {
-                        self.recv_stream_properties(id)?;
+                        self.check_recv_stream(id)?;
                     }
                 }
                 Frame::NewConnectionId {

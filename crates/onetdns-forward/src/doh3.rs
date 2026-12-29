@@ -366,7 +366,7 @@ mod tests {
                         },
                     ))
                 });
-                let received = h3c.recv_datagram(&mut buf[..n]);
+                let received = h3c.recv_datagram(&mut buf[..n], usize::MAX);
                 if let Some(close) = h3c.conn_mut().peer_close().cloned() {
                     conns.remove(&peer);
                     if closes.send(close).is_err() {
@@ -443,7 +443,7 @@ mod tests {
                         },
                     ))
                 });
-                let received = h3c.recv_datagram(&mut buf[..n]);
+                let received = h3c.recv_datagram(&mut buf[..n], usize::MAX);
                 if let Some(close) = h3c.conn_mut().peer_close().cloned() {
                     conns.remove(&peer);
                     refused.remove(&peer);

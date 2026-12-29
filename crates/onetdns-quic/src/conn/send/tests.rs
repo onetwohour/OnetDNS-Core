@@ -1,5 +1,7 @@
 use super::*;
-use crate::conn::limits::{MAX_LONG_HEADER_OVERHEAD, MAX_RECV_UDP_PAYLOAD};
+use crate::conn::limits::{
+    MAX_ACK_FRAME, MAX_LONG_HEADER_OVERHEAD, MAX_RECV_UDP_PAYLOAD, MAX_RETRY_TOKEN,
+};
 use crate::conn::queue::StreamRange;
 use crate::conn::recovery::ack_ranges;
 use crate::conn::testing::{
@@ -251,22 +253,24 @@ fn ack_build_encodes_disjoint_received_ranges() {
 }
 
 #[test]
-fn ack_build_caps_sparse_ranges_and_packet_size() {
+/// Every other packet of the window makes the most ranges.
+fn the_longest_ack_fits_beside_the_longest_token() {
     let mut conn = Connection::new_server(
         server_cfg(vec![b"doq".to_vec()]),
         b"SERVERID".to_vec(),
         TransportParams::server_defaults(),
     );
-    for pn in (0..100).step_by(2) {
+    let first = 1 << 40;
+    for pn in (first..first + u64::from(u128::BITS)).step_by(2) {
         assert!(conn.spaces[APP].accept_packet_number(pn));
     }
     let ack = conn.build_ack(APP).unwrap();
     let Frame::Ack { ranges, .. } = &ack else {
         panic!("ACK frame expected");
     };
-    assert_eq!(ranges.len(), MAX_ACK_RANGES);
-    // An ACK is never cut, so it must fit even an Initial carrying the longest token.
-    let longest_header = MAX_LONG_HEADER_OVERHEAD + 2 + crate::packet::MAX_RETRY_TOKEN;
+    assert_eq!(ranges.len() as u32, u128::BITS / 2 - 1);
+    assert_eq!(frame::encoded_len(&ack), MAX_ACK_FRAME);
+    let longest_header = MAX_LONG_HEADER_OVERHEAD + 2 + MAX_RETRY_TOKEN;
     assert!(frame::encoded_len(&ack) + longest_header <= MAX_DATAGRAM);
 }
 

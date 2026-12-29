@@ -96,7 +96,7 @@ impl Server {
     fn recv_datagram(&mut self, datagram: &mut [u8]) -> Result<(), QuicError> {
         match self {
             Server::Doq(conn) => conn.recv_datagram(datagram),
-            Server::Doh3(h3c) => h3c.recv_datagram(datagram),
+            Server::Doh3(h3c) => h3c.recv_datagram(datagram, usize::MAX),
         }
     }
 

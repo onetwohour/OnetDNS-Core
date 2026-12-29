@@ -1,6 +1,7 @@
 //! Bounds on datagram sizes and on what a peer can make a connection buffer.
 
 use crate::params::{TransportParams, MAX_STREAMS_LIMIT};
+use crate::varint;
 
 /// RFC 9000 floor for a datagram that carries an Initial packet. Servers drop smaller ones, so a
 /// small spoofed datagram cannot draw a larger reply; this side pads its own up to it.
@@ -13,13 +14,9 @@ pub const MIN_INITIAL_DATAGRAM: usize = 1200;
 /// Raising it needs path MTU discovery and must respect the peer's max_udp_payload_size.
 pub(super) const MAX_DATAGRAM: usize = 1200;
 
-/// Advertised as max_udp_payload_size, and the socket read buffer must use it too: advertising more
-/// lets the peer send datagrams that get truncated, fail authentication, and are dropped, stalling
-/// the handshake. Peers doing path MTU discovery may send more than 1200 bytes, so this goes up to
-/// a size common internet paths carry unfragmented.
-///
-/// At least the RFC 9000 minimum of 1200, and no smaller than what this side sends.
-pub const MAX_RECV_UDP_PAYLOAD: u64 = 1350;
+/// The UDP payload of a 1500-byte Ethernet frame over IPv4. Advertised as max_udp_payload_size and
+/// used as the socket read buffer, so a larger datagram is cut short and dropped.
+pub const MAX_RECV_UDP_PAYLOAD: u64 = 1500 - 20 - 8;
 
 /// Build-time checks of the two bounds.
 const _: [(); 0] = [(); (MAX_RECV_UDP_PAYLOAD < 1200) as usize];
@@ -35,28 +32,59 @@ pub(super) const MAX_SHORT_HEADER_OVERHEAD: usize = 1 + 20 + 4 + 16;
 /// packets go unacknowledged.
 pub(super) const PN_LEN: usize = 4;
 
+/// The packet numbers a space remembers, one bit each of `SpaceState::recv_mask`.
+const ACK_WINDOW: u64 = u128::BITS as u64;
+
+/// The longest ACK this side sends, which has no delay: one-byte ranges over every other packet of
+/// the window. A gap or length too long for one byte takes up the packets that would make more
+/// ranges.
+pub(super) const MAX_ACK_FRAME: usize = {
+    let ranges = ACK_WINDOW / 2 - 1;
+    1 + varint::MAX_LEN + 1 + varint::len(ranges) + 1 + 2 * ranges as usize
+};
+
+/// Frame type, error code, offending frame type, and reason length of a CONNECTION_CLOSE.
+pub(super) const MAX_CLOSE_FRAME_OVERHEAD: usize = 1 + 8 + 8 + 2;
+
+/// The reason each close frame may carry beside a `token` of this many bytes, when a close datagram
+/// carries one in each of an Initial, a Handshake, and a 1-RTT packet.
+pub(super) const fn close_reason_room(token: usize) -> usize {
+    let frames = MAX_DATAGRAM
+        - (MAX_LONG_HEADER_OVERHEAD + 2 + token)
+        - MAX_LONG_HEADER_OVERHEAD
+        - MAX_SHORT_HEADER_OVERHEAD;
+    frames / 3 - MAX_CLOSE_FRAME_OVERHEAD
+}
+
+/// Longest address validation token accepted or sent. A client repeats it in every Initial, so it
+/// leaves room for the longest ACK, which is never cut, and for three close frames.
+pub(crate) const MAX_RETRY_TOKEN: usize = {
+    let beside_ack = MAX_DATAGRAM - MAX_LONG_HEADER_OVERHEAD - 2 - MAX_ACK_FRAME;
+    let beside_close = MAX_DATAGRAM
+        - (MAX_LONG_HEADER_OVERHEAD + 2)
+        - MAX_LONG_HEADER_OVERHEAD
+        - MAX_SHORT_HEADER_OVERHEAD
+        - 3 * MAX_CLOSE_FRAME_OVERHEAD;
+    if beside_ack < beside_close {
+        beside_ack
+    } else {
+        beside_close
+    }
+};
+const _: () = assert!(varint::len(MAX_RETRY_TOKEN as u64) == 2);
+const _: usize = close_reason_room(MAX_RETRY_TOKEN);
+
 /// Without it, one large offset could hold memory.
 pub(super) const MAX_CRYPTO_REASSEMBLY: u64 = 1 << 20;
-pub(super) const MAX_STREAM_REASSEMBLY: u64 = 1 << 18;
 pub(super) const MAX_PENDING_FRAGMENTS: usize = 256;
-pub(super) const MAX_ACK_RANGES: usize = 32;
-/// Peer flow control values are clamped to this.
-pub(super) const MAX_FLOW_CONTROL: u64 = 1 << 60;
 
-/// Clamps what this side advertises, whatever the configuration says: a large flow control window
-/// lets the peer hold that much of this side's memory. The connection window is the caller's to
-/// size, as [`super::Connection::allow_peer_data`] is.
+/// Sets what this side advertises. No stream gets a window of its own: the connection window,
+/// [`super::Connection::allow_peer_data`], counts every stream up to its highest offset.
 pub(super) fn normalize_local_transport_params(mut tp: TransportParams) -> TransportParams {
     tp.max_udp_payload_size = MAX_RECV_UDP_PAYLOAD;
-    tp.initial_max_stream_data_bidi_local = tp
-        .initial_max_stream_data_bidi_local
-        .clamp(1, MAX_STREAM_REASSEMBLY);
-    tp.initial_max_stream_data_bidi_remote = tp
-        .initial_max_stream_data_bidi_remote
-        .clamp(1, MAX_STREAM_REASSEMBLY);
-    tp.initial_max_stream_data_uni = tp
-        .initial_max_stream_data_uni
-        .clamp(1, MAX_STREAM_REASSEMBLY);
+    tp.initial_max_stream_data_bidi_local = varint::MAX;
+    tp.initial_max_stream_data_bidi_remote = varint::MAX;
+    tp.initial_max_stream_data_uni = varint::MAX;
     tp.initial_max_streams_bidi = tp.initial_max_streams_bidi.min(MAX_STREAMS_LIMIT);
     tp.initial_max_streams_uni = tp.initial_max_streams_uni.min(MAX_STREAMS_LIMIT);
     tp
@@ -81,11 +109,10 @@ mod tests {
     }
 
     #[test]
-    /// A mismatch starves the peer or overflows this side.
-    fn local_transport_params_match_receive_resource_limits() {
+    fn every_stream_window_is_advertised_at_the_largest_varint() {
         let mut tp = TransportParams::server_defaults();
         tp.initial_max_stream_data_bidi_local = 0;
-        tp.initial_max_stream_data_bidi_remote = MAX_STREAM_REASSEMBLY + 1;
+        tp.initial_max_stream_data_bidi_remote = 1;
         tp.initial_max_stream_data_uni = u64::MAX;
         tp.initial_max_streams_bidi = u64::MAX;
         tp.initial_max_streams_uni = u64::MAX;
@@ -93,15 +120,13 @@ mod tests {
         let conn =
             Connection::new_server(server_cfg(vec![b"doq".to_vec()]), b"SERVERID".to_vec(), tp);
 
-        assert_eq!(conn.base_tp.initial_max_stream_data_bidi_local, 1);
-        assert_eq!(
+        for window in [
+            conn.base_tp.initial_max_stream_data_bidi_local,
             conn.base_tp.initial_max_stream_data_bidi_remote,
-            MAX_STREAM_REASSEMBLY
-        );
-        assert_eq!(
             conn.base_tp.initial_max_stream_data_uni,
-            MAX_STREAM_REASSEMBLY
-        );
+        ] {
+            assert_eq!(window, varint::MAX);
+        }
         assert_eq!(conn.base_tp.initial_max_streams_bidi, MAX_STREAMS_LIMIT);
         assert_eq!(conn.base_tp.initial_max_streams_uni, MAX_STREAMS_LIMIT);
     }

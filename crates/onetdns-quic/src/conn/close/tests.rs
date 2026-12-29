@@ -7,6 +7,7 @@ use crate::conn::error::{
     CONNECTION_ID_LIMIT_ERROR, CRYPTO_ERROR, FINAL_SIZE_ERROR, FRAME_ENCODING_ERROR,
     PROTOCOL_VIOLATION, STREAM_STATE_ERROR,
 };
+use crate::conn::limits::MAX_DATAGRAM;
 use crate::conn::recv::PacketKind;
 use crate::conn::testing::{
     client_after_longest_retry, client_cfg, encode_frames, established_doq_pair, forge_packet,
@@ -733,7 +734,7 @@ fn close_datagrams_stay_within_the_datagram_limit() {
     );
     client.recv_copy(&close).unwrap();
     let reason = client.peer_close().map(|close| close.reason.clone());
-    assert_eq!(reason, Some(vec![b'x'; MAX_CLOSE_REASON]));
+    assert_eq!(reason, Some(vec![b'x'; close_reason_room(0)]));
 }
 
 #[test]
@@ -756,9 +757,14 @@ fn short_client_close_is_padded_to_exactly_the_minimum() {
 #[test]
 /// The truncated reason must still be UTF-8.
 fn close_reason_is_cut_on_a_character_boundary() {
-    let reason = "가".repeat(MAX_CLOSE_REASON);
-    let cut = close_reason(&reason);
-    assert!(cut.len() <= MAX_CLOSE_REASON && cut.len() > MAX_CLOSE_REASON - 3);
+    let server = Connection::new_server(
+        server_cfg(vec![b"doq".to_vec()]),
+        b"SERVERID".to_vec(),
+        TransportParams::server_defaults(),
+    );
+    let room = close_reason_room(0);
+    let cut = server.close_reason(&"가".repeat(room));
+    assert!(cut.len() <= room && cut.len() > room - 3);
     assert!(std::str::from_utf8(&cut).is_ok());
-    assert_eq!(close_reason("bye"), b"bye");
+    assert_eq!(server.close_reason("bye"), b"bye");
 }
