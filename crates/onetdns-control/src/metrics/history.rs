@@ -176,7 +176,7 @@ impl MetricHistory {
     fn trim(&mut self, now_sec: u64) {
         let retention_secs = match self.retention_secs {
             0 => WEEK.secs,
-            secs => secs.clamp(60, WEEK.secs),
+            secs => secs.clamp(GRAPH_RANGES[0].secs, WEEK.secs),
         };
         let kept = GRAPH_RANGES
             .iter()

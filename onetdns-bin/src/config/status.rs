@@ -110,9 +110,7 @@ fn pending(text: &str, runtime: &Config) -> Pending {
     Ok(config_changed_keys_for_status(runtime, &desired))
 }
 
-/// What the status last found, and for which running config and file text: only those two decide
-/// it. The dashboard asks every few seconds about a file that rarely changes, and hashing the text
-/// costs much less than building a config from it.
+/// The last status, kept while the running config and the file's text stay the same.
 #[derive(Default)]
 pub(crate) struct StatusMemo(Mutex<Option<Judged>>);
 

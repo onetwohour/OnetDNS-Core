@@ -3,7 +3,7 @@ use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::thread;
 
-use onetdns_core::memory::Share;
+use onetdns_core::memory::{Budget, Share};
 use onetdns_core::test_sockets::{deadline_accept, deadline_connect};
 
 use crate::frame::{error_code, flags, frame_type};
@@ -346,11 +346,12 @@ fn web_replies_that_cannot_pass_as_they_are_become_502() {
     assert!(reply.fields.is_empty());
 }
 
-/// One HTTP/1.1 connection on a shared listener whose web server reads heads up to `web_head`:
-/// the request handed to the web server, or else the response.
-fn serve_shared_h1(request: &[u8], web_head: usize) -> (Option<Vec<u8>>, Vec<u8>) {
+/// One HTTP/1.1 connection on a shared listener whose web server has `requests`: the request
+/// handed to the web server, or else the response.
+fn serve_shared_h1(request: &[u8], requests: &Arc<Budget>) -> (Option<Vec<u8>>, Vec<u8>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
+    let requests = requests.clone();
     let server = thread::spawn(move || {
         let mut stream = deadline_accept(&listener);
         serve_shared_h1_with_deadline_reset(
@@ -360,9 +361,10 @@ fn serve_shared_h1(request: &[u8], web_head: usize) -> (Option<Vec<u8>>, Vec<u8>
             |_| {},
             None,
             None,
-            web_head,
+            &requests,
         )
         .unwrap()
+        .map(|request| request.to_vec())
     });
     let mut client = deadline_connect(addr);
     client.write_all(request).unwrap();
@@ -378,11 +380,12 @@ fn serve_shared_h1(request: &[u8], web_head: usize) -> (Option<Vec<u8>>, Vec<u8>
 /// HTTP/1.1 is routed by its first request; a non-DNS request is returned unanswered.
 fn a_shared_http1_connection_goes_to_the_web_server_on_its_first_request() {
     let page: &[u8] = b"POST /v1/login HTTP/1.1\r\nHost: dns.test\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}";
-    let (handed, _) = serve_shared_h1(page, 1024);
+    let requests = Arc::new(Budget::new(1024));
+    let (handed, _) = serve_shared_h1(page, &requests);
     assert_eq!(handed.as_deref(), Some(page));
     let (handed, response) = serve_shared_h1(
         b"POST /dns-query HTTP/1.1\r\nHost: dns.test\r\nContent-Type: application/dns-message\r\nContent-Length: 2\r\n\r\nqq",
-        1024,
+        &requests,
     );
     assert_eq!(handed, None, "DNS 질의를 웹 서버로 넘김");
     assert!(response.starts_with(b"HTTP/1.1 200"), "{response:?}");
@@ -390,19 +393,28 @@ fn a_shared_http1_connection_goes_to_the_web_server_on_its_first_request() {
 }
 
 #[test]
-/// Before routing, a head is bounded by what the web server reads, larger or smaller than DoH's.
-fn a_shared_http1_head_may_be_as_long_as_the_web_server_reads() {
+/// Before routing, a head may take the web server's memory for requests, more or less than DoH's.
+fn a_shared_http1_head_may_take_the_memory_for_web_requests() {
     let head = |len: usize| {
         let mut head = b"GET / HTTP/1.1\r\nHost: dns.test\r\nX-Fill: ".to_vec();
         head.resize(len - b"\r\n\r\n".len(), b'a');
         head.extend_from_slice(b"\r\n\r\n");
         head
     };
-    for web_head in [4 * 1024, 64 * 1024] {
-        let (handed, _) = serve_shared_h1(&head(web_head), web_head);
-        assert_eq!(handed.map(|request| request.len()), Some(web_head));
-        let (handed, response) = serve_shared_h1(&head(web_head + 1), web_head);
-        assert_eq!(handed, None, "웹 서버가 읽지 않을 헤드를 넘김");
+    for limit in [4 * 1024, 64 * 1024] {
+        let requests = Arc::new(Budget::new(limit));
+        let (handed, _) = serve_shared_h1(&head(limit), &requests);
+        assert_eq!(handed.map(|request| request.len()), Some(limit));
+        let (handed, response) = serve_shared_h1(&head(limit + 1), &requests);
+        assert_eq!(handed, None, "웹 서버가 담지 못할 헤드를 넘김");
         assert!(response.starts_with(b"HTTP/1.1 431"), "{response:?}");
+        assert_eq!(requests.used(), 0, "헤드의 몫을 돌려주지 않았습니다");
     }
+    // A head that fits once others give their memory back gets 503, not 431.
+    let requests = Arc::new(Budget::new(4 * 1024));
+    let held = Share::new(requests.clone());
+    assert!(held.resize(0, 4 * 1024 - 100));
+    let (handed, response) = serve_shared_h1(&head(3000), &requests);
+    assert_eq!(handed, None);
+    assert!(response.starts_with(b"HTTP/1.1 503"), "{response:?}");
 }

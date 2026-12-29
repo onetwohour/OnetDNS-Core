@@ -197,9 +197,7 @@ fn reactor_lane_retry_is_resolved_by_the_sync_chain_not_servfail() {
 }
 
 #[test]
-/// A retry waits for the fallback thread however many wait before it. Their clients count against
-/// the lane's share, and a query resolved on the receive loop holds up every other query of the
-/// socket.
+/// A retry waits for the fallback thread, never resolving on the receive loop.
 fn a_retry_waits_for_the_fallback_thread_however_many_queue() {
     use crate::native::lane::{LaneState, LANE};
     use onetdns_runtime::ReactorDisposition;
@@ -302,9 +300,7 @@ fn a_retry_waits_for_the_fallback_thread_however_many_queue() {
 }
 
 #[test]
-/// The fallback thread rings the lane's bell, so a loop that waits without a deadline still wakes
-/// for its answer; and a lane with nothing left says so, or a shutdown would wait out its whole
-/// drain budget.
+/// The fallback thread wakes the lane, and a lane with nothing left says so.
 fn a_fallback_answer_wakes_a_poll_without_a_deadline() {
     use onetdns_runtime::ReactorDisposition;
 

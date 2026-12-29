@@ -56,7 +56,7 @@ pub enum Holder {
     AuthorityServers,
     /// TLS handshake messages still arriving.
     HandshakeMessages,
-    /// Query log records and dnstap frames waiting to be written.
+    /// Query records the collector or the query log's disk has yet to take, and dnstap frames.
     QueryLogWrites,
     /// Token buckets the query rate limits keep, one per source or subnet.
     RateLimitBuckets,
@@ -318,6 +318,25 @@ impl Share {
         true
     }
 
+    /// Grows `bytes` to fit `more`, doubling up to `limit`, paid first. False if refused.
+    pub fn reserve(&self, bytes: &mut Vec<u8>, more: usize, limit: usize) -> bool {
+        let needed = bytes.len() + more;
+        let capacity = bytes.capacity();
+        if needed <= capacity {
+            return true;
+        }
+        let target = (capacity * 2).min(limit).max(needed);
+        if !self.resize(capacity, target) {
+            return false;
+        }
+        if bytes.try_reserve_exact(target - bytes.len()).is_err() {
+            self.resize(target, capacity);
+            return false;
+        }
+        debug_assert_eq!(bytes.capacity(), target, "the share paid for other room");
+        true
+    }
+
     /// What [`Share::resize`] lets this share grow by now: the room left in the budget, or what is
     /// left of its part, whichever is more.
     pub fn room(&self) -> usize {
@@ -351,8 +370,7 @@ impl Drop for Share {
     }
 }
 
-/// Bytes whose memory a [`Share`] pays for. The buffer doubles as it grows, so bytes that arrive
-/// one at a time are not each copied with all that came before.
+/// Bytes whose memory a [`Share`] pays for, grown by [`Share::reserve`].
 #[derive(Debug)]
 pub struct Buffer {
     bytes: Vec<u8>,
@@ -371,24 +389,10 @@ impl Buffer {
         &self.share
     }
 
-    /// Appends `more`, doubling the buffer no further than `limit`, the most it is meant to hold.
-    /// False, appending nothing, when the share or the allocator refuses the room.
+    /// Appends `more`, grown by [`Share::reserve`]. False, appending nothing, if refused.
     pub fn extend(&mut self, more: &[u8], limit: usize) -> bool {
-        let needed = self.bytes.len() + more.len();
-        let capacity = self.bytes.capacity();
-        if needed > capacity {
-            let target = (capacity * 2).min(limit).max(needed);
-            if !self.share.resize(capacity, target) {
-                return false;
-            }
-            if self
-                .bytes
-                .try_reserve_exact(target - self.bytes.len())
-                .is_err()
-            {
-                self.share.resize(target, capacity);
-                return false;
-            }
+        if !self.share.reserve(&mut self.bytes, more.len(), limit) {
+            return false;
         }
         self.bytes.extend_from_slice(more);
         true
@@ -716,6 +720,18 @@ mod tests {
         );
         assert_eq!(&*buffer, &[1; 40]);
         assert_eq!(buffer.share().held(), 40);
+    }
+
+    #[test]
+    /// Room the share pays for but the allocator refuses is given back to the budget.
+    fn room_the_allocator_refuses_is_not_paid_for() {
+        let budget = Arc::new(Budget::new(usize::MAX));
+        let share = Share::new(budget.clone());
+        let mut bytes = vec![0u8; 8];
+        assert!(!share.reserve(&mut bytes, isize::MAX as usize, usize::MAX));
+        assert_eq!(bytes.capacity(), 8);
+        assert_eq!(share.held(), 0, "할당기가 거절한 자리의 몫을 쥐고 있습니다");
+        assert_eq!(budget.used(), 0);
     }
 
     #[test]

@@ -740,9 +740,7 @@ fn a_request_that_ends_on_trailers_is_answered() {
 }
 
 #[test]
-/// Trailers may not carry pseudo-headers or connection-specific fields (RFC 9113). Such a request
-/// is malformed and gets the 400 a malformed head gets, and its decoded block keeps the HPACK table
-/// in step for the requests after it.
+/// Trailers with pseudo-headers or connection fields get 400, and the HPACK table stays in step.
 fn a_request_with_malformed_trailers_is_answered_400() {
     let (addr, server) = spawn_server(|query, _| answer(query.to_vec()));
     let mut client = h2_connect(addr);
@@ -784,9 +782,7 @@ fn a_request_with_malformed_trailers_is_answered_400() {
 }
 
 #[test]
-/// A refused stream may already have DATA and trailers on the way. RFC 9113 has frames the client
-/// sent before it read the RST_STREAM ignored; resetting the stream again for each only adds
-/// frames.
+/// Frames already on the way to a refused stream are ignored, not reset again (RFC 9113).
 fn frames_sent_before_a_reset_arrived_are_ignored() {
     let (addr, server) = spawn_server(|query, _| answer(query.to_vec()));
     let mut client = h2_connect(addr);

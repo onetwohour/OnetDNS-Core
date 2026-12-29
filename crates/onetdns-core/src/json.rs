@@ -320,8 +320,7 @@ impl<'a> P<'a> {
         self.i += 1;
         Ok(self.sizes.next().unwrap_or(0))
     }
-    /// After a comma comes a value, never the closing bracket: RFC 8259 has no trailing comma, and
-    /// a parser that takes one reads some bodies differently from one that does not.
+    /// RFC 8259 has no trailing comma.
     fn array(&mut self, depth: usize) -> Result<Json, String> {
         let mut out = Vec::with_capacity(self.open(depth)?);
         self.ws();

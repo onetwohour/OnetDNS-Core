@@ -1,7 +1,7 @@
 //! HTTP/1.1 on a control connection: requests, cookies, and responses.
 
 use std::borrow::Cow;
-use std::io::{BufRead, Read, Write};
+use std::io::{Read, Write};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -22,13 +22,6 @@ use super::serve::{ConnectionEnd, CONTROL_WRITE_TIMEOUT_SECS};
 use super::websocket::{handle_dashboard_websocket, Handshake};
 use super::AppState;
 
-const MAX_REQUEST_LINE: usize = 8 * 1024;
-const MAX_HEADER_LINE: usize = 16 * 1024;
-const MAX_HEADER_BYTES: usize = 64 * 1024;
-/// The longest request head read: the request line, the header lines and the blank line, each
-/// with its CRLF.
-pub(super) const MAX_REQUEST_HEAD: usize = MAX_REQUEST_LINE + MAX_HEADER_BYTES;
-const MAX_HEADERS: usize = 100;
 /// The methods the API knows. Any other gets 501 before it reaches a handler, as RFC 9110 asks.
 const METHODS: [&str; 7] = ["GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE"];
 
@@ -38,15 +31,6 @@ pub(super) const SESSION_COOKIE: &str = "onetdns_session";
 /// For requests to an HTTPS public origin. Browsers accept a `__Host-` cookie only with Secure,
 /// Path=/ and no Domain, so other subdomains cannot overwrite it.
 pub(super) const SECURE_SESSION_COOKIE: &str = "__Host-onetdns_session";
-
-/// Errors when the line exceeds the limit.
-fn read_bounded_line<R: BufRead>(
-    reader: &mut R,
-    out: &mut String,
-    max: usize,
-) -> std::io::Result<usize> {
-    reader.take(max.saturating_add(1) as u64).read_line(out)
-}
 
 /// Strips the line ending; `None` when malformed.
 fn http_line(value: &str) -> Option<&str> {
@@ -112,15 +96,14 @@ pub(super) fn handle_conn_inner(
     for stop in &end.stop {
         reader = reader.stop_on(stop.clone());
     }
-    if let Err(halt) = read_request(&mut reader, &mut received, st.requests.limit(), peer) {
+    let limit = st.requests.limit();
+    if let Err(halt) = read_request(&mut reader, &mut received, limit, peer) {
         return halt.end(stream);
     }
-    let mut rest: &[u8] = &received;
-    let head = match read_head(&mut rest) {
-        Ok(head) => head,
+    let (head, head_len) = match read_head(&received, limit, peer) {
+        Ok(read) => read,
         Err(halt) => return halt.end(stream),
     };
-    let head_len = received.len() - rest.len();
     // The CA sends the domain being issued as Host. This read-only GET returns only values meant
     // to be public, so rebinding gains nothing and the Host check is skipped.
     if head.method == "GET" && head.path().starts_with("/.well-known/acme-challenge/") {
@@ -136,7 +119,7 @@ pub(super) fn handle_conn_inner(
         return write_simple(stream, answer.status, answer.ctype, "", &answer.body);
     }
     match accept(
-        head,
+        &head,
         received,
         head_len,
         peer,
@@ -366,20 +349,52 @@ fn append_list(list: &mut String, value: &str) {
     list.push_str(value);
 }
 
-/// Reads the request line and the header fields, refusing what breaks HTTP/1.1 framing or the
-/// limits.
-fn read_head<R: BufRead>(reader: &mut R) -> Result<Head, Halt> {
-    let mut line = String::new();
-    if read_bounded_line(reader, &mut line, MAX_REQUEST_LINE)? == 0 {
+/// The head at the start of `received` and its length. The share of `received` then also pays
+/// for the head's fields, [`head_fields`] bytes.
+fn read_head(
+    received: &Buffer,
+    limit: usize,
+    peer: Option<SocketAddr>,
+) -> Result<(Head, usize), Halt> {
+    // Without its end, the head is all of `received`; the parser finds what is missing.
+    let len = received
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .map_or(received.len(), |at| at + 4);
+    let paid = received.share();
+    if !paid.resize(0, head_fields(len)) {
+        if paid.held().saturating_add(head_fields(len)) > limit {
+            return Err(head_too_large(peer, len));
+        }
+        record_overloaded(peer);
+        return Err(Halt::Overloaded);
+    }
+    let Ok(text) = std::str::from_utf8(&received[..len]) else {
+        return bad_request("HTTP head is not UTF-8");
+    };
+    Ok((parse_head(text)?, len))
+}
+
+/// Fields copied out of a head of `len` bytes take at most twice that: a joined list doubles.
+fn head_fields(len: usize) -> usize {
+    2 * len
+}
+
+fn head_too_large(peer: Option<SocketAddr>, bytes: usize) -> Halt {
+    record_control_error("head_too_large", peer, bytes);
+    Halt::Refused(
+        "431 Request Header Fields Too Large",
+        "Request head is too large",
+    )
+}
+
+/// The request line and header fields in `text`, refusing what breaks HTTP/1.1 framing.
+fn parse_head(text: &str) -> Result<Head, Halt> {
+    let mut lines = text.split_inclusive('\n');
+    let Some(line) = lines.next() else {
         return Err(Halt::Closed);
-    }
-    if line.len() > MAX_REQUEST_LINE {
-        return Err(Halt::Refused(
-            "414 URI Too Long",
-            "Request target is too long",
-        ));
-    }
-    let Some(request_line) = http_line(&line) else {
+    };
+    let Some(request_line) = http_line(line) else {
         return bad_request("HTTP request line must end with CRLF");
     };
     let mut parts = request_line.split(' ');
@@ -407,36 +422,15 @@ fn read_head<R: BufRead>(reader: &mut R) -> Result<Head, Halt> {
         target: target.to_string(),
         ..Head::default()
     };
-    read_fields(reader, &mut head)?;
-    if head.host.is_none() {
-        return bad_request("Missing Host header");
-    }
-    Ok(head)
-}
-
-/// Reads header fields up to the empty line that ends them.
-fn read_fields<R: BufRead>(reader: &mut R, head: &mut Head) -> Result<(), Halt> {
-    let mut bytes = 0usize;
-    let mut count = 0usize;
-    let mut line = String::new();
-    loop {
-        line.clear();
-        if read_bounded_line(reader, &mut line, MAX_HEADER_LINE)? == 0 {
-            return bad_request("HTTP headers were not fully received");
-        }
-        bytes = bytes.saturating_add(line.len());
-        count = count.saturating_add(1);
-        if line.len() > MAX_HEADER_LINE || bytes > MAX_HEADER_BYTES || count > MAX_HEADERS {
-            return Err(Halt::Refused(
-                "431 Request Header Fields Too Large",
-                "HTTP headers exceed the size or count limit",
-            ));
-        }
-        let Some(field) = http_line(&line) else {
+    for line in lines {
+        let Some(field) = http_line(line) else {
             return bad_request("HTTP header line must end with CRLF");
         };
         if field.is_empty() {
-            return Ok(());
+            if head.host.is_none() {
+                return bad_request("Missing Host header");
+            }
+            return Ok(head);
         }
         if field.starts_with([' ', '\t']) {
             return bad_request("Folded HTTP headers are not allowed");
@@ -449,31 +443,31 @@ fn read_fields<R: BufRead>(reader: &mut R, head: &mut Head) -> Result<(), Halt> 
         }
         head.read_field(name, value.trim_matches([' ', '\t']))?;
     }
+    bad_request("HTTP headers were not fully received")
 }
 
 /// A request that passed every check before its handler.
-struct Request {
-    head: Head,
+struct Request<'a> {
+    head: &'a Head,
     caller: Caller,
-    /// Every session cookie sent; signing out ends them all.
-    sessions: Vec<String>,
-    session: String,
+    session: &'a str,
     body: String,
-    /// Pays for `body`, and for the JSON its handler parses from it, until the request is answered.
-    _paid: Option<Share>,
+    /// Pays for `body`, the JSON its handler parses from it, and the head's fields.
+    paid: Share,
+    head_len: usize,
 }
 
 /// Checks who sent the request, its size, and its CSRF token, then takes the body from `received`,
 /// the whole request, whose head is its first `head_len` bytes.
-fn accept(
-    head: Head,
+fn accept<'a>(
+    head: &'a Head,
     received: Buffer,
     head_len: usize,
     peer: Option<SocketAddr>,
     local_port: u16,
     https: bool,
     st: &AppState,
-) -> Result<Request, Halt> {
+) -> Result<Request<'a>, Halt> {
     let mut caller = control_caller(
         &st.proxy.load(),
         peer,
@@ -501,8 +495,10 @@ fn accept(
     if head_len.saturating_add(length) > st.requests.limit() {
         return Err(too_large(peer, length));
     }
-    let sessions = cookie_values(&head.cookie, caller.session_cookie());
-    let session = select_session_cookie(&sessions, &st.auth);
+    let session = select_session_cookie(
+        session_cookies(&head.cookie, caller.session_cookie()),
+        &st.auth,
+    );
     let bearer = head.authorization().strip_prefix("Bearer ").unwrap_or("");
     let mutating = !matches!(head.method.as_str(), "GET" | "HEAD" | "OPTIONS");
     if mutating
@@ -521,16 +517,16 @@ fn accept(
     // The dashboard marks the requests it makes on its own and opens its stream on its own. Counted
     // as activity, they would keep an unattended screen signed in until the absolute limit.
     if bearer.is_empty() && !head.background && head.path() != "/v1/dashboard/ws" {
-        st.auth.note_activity(&session);
+        st.auth.note_activity(session);
     }
-    let (body, paid) = take_body(&head, received, head_len, length, peer, st)?;
+    let (body, paid) = take_body(head, received, head_len, length, peer, st)?;
     Ok(Request {
         head,
         caller,
-        sessions,
         session,
         body,
-        _paid: paid,
+        paid,
+        head_len,
     })
 }
 
@@ -560,10 +556,8 @@ fn host_refusal(rejection: HostRejection, peer: Option<SocketAddr>) -> Halt {
     Halt::Refused(status, reason)
 }
 
-/// Takes the body of `length` bytes that follows the head in `received`, once its content type is
-/// one the path takes, so it stays in the memory its share pays for. That share then also pays for
-/// the most its handler's parser can hold for a JSON body or a config fragment. A request without
-/// a body gives its memory back at once: the dashboard stream is one, and it stays open for hours.
+/// Takes the body that follows the head once its content type fits the path. The share then pays
+/// for the body, the most its parser holds, and the head's fields; without a body, for the fields.
 fn take_body(
     head: &Head,
     received: Buffer,
@@ -571,9 +565,11 @@ fn take_body(
     length: usize,
     peer: Option<SocketAddr>,
     st: &AppState,
-) -> Result<(String, Option<Share>), Halt> {
+) -> Result<(String, Share), Halt> {
     if length == 0 {
-        return Ok((String::new(), None));
+        let (bytes, paid) = received.into_parts();
+        paid.resize(bytes.capacity(), 0);
+        return Ok((String::new(), paid));
     }
     if !content_type_allowed(&head.method, head.path(), head.content_type.as_deref()) {
         record_control_error(
@@ -606,19 +602,19 @@ fn take_body(
         record_overloaded(peer);
         return Err(Halt::Overloaded);
     }
-    Ok((text, Some(paid)))
+    Ok((text, paid))
 }
 
-impl Request {
+impl Request<'_> {
     /// Hands the request to the handler for its path.
     fn serve(self, stream: SharedTcp, st: &AppState, end: &ConnectionEnd) -> std::io::Result<()> {
         let Self {
             head,
             caller,
-            sessions,
             session,
             body,
-            _paid: paid,
+            paid,
+            head_len,
         } = self;
         let auth = head.authorization();
         let (method, path) = (head.method.as_str(), head.path());
@@ -631,28 +627,27 @@ impl Request {
         match (method, path) {
             ("POST", "/v1/setup") => handle_setup(stream, &body, &caller, st),
             ("POST", "/v1/login") => handle_login(stream, &body, &caller, st),
-            ("POST", "/v1/logout") => handle_logout(stream, &sessions, &caller, st),
-            ("GET", "/v1/auth") => handle_auth(stream, auth, &session, &caller, st),
-            ("GET", "/v1/dashboard/ws") => handle_dashboard_websocket(
-                stream,
-                auth,
-                &session,
-                &head.websocket,
-                &caller,
-                st,
-                end,
-            ),
+            ("POST", "/v1/logout") => {
+                let sessions = session_cookies(&head.cookie, caller.session_cookie());
+                handle_logout(stream, sessions, &caller, st)
+            }
+            ("GET", "/v1/auth") => handle_auth(stream, auth, session, &caller, st),
+            ("GET", "/v1/dashboard/ws") => {
+                handle_dashboard_websocket(stream, auth, session, &head.websocket, &caller, st, end)
+            }
             _ => {
                 let answer = route(
                     &head.method,
                     &head.target,
                     auth,
-                    &session,
+                    session,
                     &body,
                     &caller,
                     st,
                 );
-                drop((body, paid));
+                drop(body);
+                // The head stays until the request is answered.
+                paid.resize(paid.held(), head_fields(head_len));
                 let etag = answer
                     .etag
                     .as_ref()
@@ -677,10 +672,7 @@ impl Request {
     }
 }
 
-/// A response is held until the client has read it all, which a slow client can stretch to the
-/// write limit, so the memory for requests pays for it as it does for a request. When that memory
-/// cannot, a request that changed nothing is turned away as one would be that it cannot hold. A
-/// change is already made, so its response goes out unpaid rather than tell the client otherwise.
+/// The response pays like a request. Unpaid, a read is refused, but a change still goes out.
 fn pay_for_response(
     st: &AppState,
     method: &str,
@@ -765,41 +757,33 @@ fn append_cookie_header(cookie: &mut String, value: &str) {
     cookie.push_str(value);
 }
 
-/// Every value with this name; names can repeat.
-fn cookie_values(cookie: &str, key: &str) -> Vec<String> {
-    let mut values: Vec<String> = Vec::new();
-    for part in cookie.split(';') {
-        let part = part.trim();
-        if let Some((k, v)) = part.split_once('=') {
-            if k.trim() == key {
-                let value = v.trim();
-                if !value.is_empty() && !values.iter().any(|item| item.as_str() == value) {
-                    values.push(value.to_string());
-                }
-            }
-        }
-    }
-    values
+/// Every value of the cookie named `key`; names can repeat.
+fn session_cookies<'a>(cookie: &'a str, key: &'a str) -> impl Iterator<Item = &'a str> + Clone {
+    cookie.split(';').filter_map(move |part| {
+        let (name, value) = part.split_once('=')?;
+        let value = value.trim();
+        (name.trim() == key && !value.is_empty()).then_some(value)
+    })
 }
 
 /// Picks the valid one among several session cookies. Browsers send same-named cookies with
 /// different paths or domains, and taking only the first can make a stale value look like a
 /// sign-out.
-fn select_session_cookie(candidates: &[String], auth: &Auth) -> String {
+fn select_session_cookie<'a>(
+    mut candidates: impl Iterator<Item = &'a str> + Clone,
+    auth: &Auth,
+) -> &'a str {
+    let first = candidates.clone().next().unwrap_or_default();
     candidates
-        .iter()
-        .find(|token| auth.role_for_session(token.as_str()).is_some())
-        .cloned()
-        .or_else(|| candidates.first().cloned())
-        .unwrap_or_default()
+        .find(|token| auth.role_for_session(token).is_some())
+        .unwrap_or(first)
 }
 
 fn control_security_headers() -> &'static str {
     "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nPermissions-Policy: camera=(), microphone=(), geolocation=()\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' ws: wss:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'\r\n"
 }
 
-/// What follows `ctype` in the header. Without a charset, text responses may be read as ISO-8859-1
-/// and Korean bodies break. JSON is UTF-8 by spec, so it gets none.
+/// UTF-8 for text, which browsers may otherwise read as ISO-8859-1; none for JSON, always UTF-8.
 fn charset(ctype: &str) -> &'static str {
     let named = ctype
         .as_bytes()
@@ -822,10 +806,7 @@ pub(super) fn write_simple(
     Response::new(status, ctype, extra, body.as_ref()).send(stream)
 }
 
-/// A response as it goes out: its head and as much of the body as one TLS record carries in one
-/// buffer, then the rest of the body from where it is. A short response is one write, and so one
-/// record over TLS; a long one is cut into records where one write of it all would cut it, and its
-/// body is never copied whole.
+/// The head and the body's first TLS record in one buffer, then the rest of the body in place.
 pub(super) struct Response<'a> {
     first: Vec<u8>,
     rest: &'a [u8],
@@ -948,36 +929,32 @@ mod tests {
     }
 
     #[test]
-    /// A listener that reads the head before handing the connection over reads this much.
-    fn the_longest_head_read_is_max_request_head() {
-        // The longest request line, then header lines that bring the head to the limit plus
-        // `extra`.
-        let request = |extra: usize| {
-            let mut head = b"GET /v1/auth?".to_vec();
-            head.resize(MAX_REQUEST_LINE - b" HTTP/1.1\r\n".len(), b'q');
-            head.extend_from_slice(b" HTTP/1.1\r\nHost: localhost\r\n");
-            let mut fill = MAX_REQUEST_HEAD + extra - head.len() - b"\r\n".len();
-            while fill > 0 {
-                let line = fill.min(MAX_HEADER_LINE);
-                head.extend_from_slice(b"X-Fill: ");
-                head.resize(head.len() + line - b"X-Fill: \r\n".len(), b'a');
-                head.extend_from_slice(b"\r\n");
-                fill -= line;
-            }
-            head.extend_from_slice(b"\r\n");
-            head
-        };
+    /// Only the memory for requests bounds a head.
+    fn a_head_is_read_until_it_outgrows_the_memory_for_requests() {
         let status = |request: &[u8]| {
             let response = raw_control_request(request);
             response.lines().next().unwrap_or_default().to_string()
         };
-        assert_eq!(request(0).len(), MAX_REQUEST_HEAD);
+        let mut long = b"GET /v1/auth?".to_vec();
+        long.resize(100_000, b'q');
+        long.extend_from_slice(b" HTTP/1.1\r\nHost: localhost\r\n");
+        for _ in 0..1000 {
+            long.extend_from_slice(b"X-Fill: a\r\n");
+        }
+        long.extend_from_slice(b"\r\n");
         assert_eq!(
-            status(&request(0)),
+            status(&long),
             status(b"GET /v1/auth HTTP/1.1\r\nHost: localhost\r\n\r\n"),
-            "상한 길이의 헤드를 받지 않았습니다"
+            "긴 헤드를 받지 않았습니다"
         );
-        assert!(status(&request(1)).starts_with("HTTP/1.1 431"));
+        // Its fields are copied out, so a head that fits only alone is too large.
+        let mut wide = b"GET /v1/auth HTTP/1.1\r\nHost: localhost\r\nX-Fill: ".to_vec();
+        wide.resize(TEST_REQUEST_BYTES * 2 / 5, b'a');
+        wide.extend_from_slice(b"\r\n\r\n");
+        assert!(status(&wide).starts_with("HTTP/1.1 431"));
+        let mut endless = b"GET /v1/auth HTTP/1.1\r\nHost: localhost\r\nX-Fill: ".to_vec();
+        endless.resize(TEST_REQUEST_BYTES, b'a');
+        assert!(status(&endless).starts_with("HTTP/1.1 431"));
     }
 
     #[test]
@@ -1103,19 +1080,13 @@ mod tests {
         append_cookie_header(&mut cookie, "onetdns_session=token-a; lang=ko");
 
         assert_eq!(cookie, "theme=dark; onetdns_session=token-a; lang=ko");
-        assert_eq!(
-            cookie_values(&cookie, "onetdns_session"),
-            vec!["token-a".to_string()]
-        );
+        assert!(session_cookies(&cookie, "onetdns_session").eq(["token-a"]));
     }
 
     #[test]
-    fn same_name_session_cookies_keep_distinct_values_without_duplicates() {
+    fn every_session_cookie_of_a_name_is_seen() {
         let cookie = "onetdns_session=stale; onetdns_session=active; onetdns_session=active";
-        assert_eq!(
-            cookie_values(cookie, "onetdns_session"),
-            vec!["stale".to_string(), "active".to_string()]
-        );
+        assert!(session_cookies(cookie, "onetdns_session").eq(["stale", "active", "active"]));
     }
 
     #[test]
@@ -1128,9 +1099,8 @@ mod tests {
         let Ok((active, _, _)) = login_eventually(&auth, "alice", "s3cret-passphrase") else {
             panic!("login");
         };
-        let candidates = vec!["stale".to_string(), active.clone()];
-
-        assert_eq!(select_session_cookie(&candidates, &auth), active);
+        let candidates = ["stale", active.as_str()];
+        assert_eq!(select_session_cookie(candidates.into_iter(), &auth), active);
     }
 
     #[test]
@@ -1168,6 +1138,38 @@ mod tests {
         );
         let response = exchange(&st, &request);
         assert!(response.starts_with("HTTP/1.1 401"), "{response}");
+    }
+
+    #[test]
+    fn signing_out_ends_every_session_cookie() {
+        let mut st = test_state("adm", "ro");
+        st.auth = Arc::new(Auth::new(vec![], vec![]).with_users(vec![UserCred {
+            name: "alice".into(),
+            hash: hash_eventually("s3cret-passphrase").into(),
+            role: Role::Admin,
+        }]));
+        let sessions: Vec<String> = (0..2)
+            .map(
+                |_| match login_eventually(st.auth.as_ref(), "alice", "s3cret-passphrase") {
+                    Ok((session, _, _)) => session,
+                    Err(_) => panic!("login ok"),
+                },
+            )
+            .collect();
+        let request = format!(
+            "POST /v1/logout HTTP/1.1\r\nHost: localhost\r\nX-OnetDNS-CSRF: 1\r\nCookie: \
+             onetdns_session=stale; onetdns_session={}; onetdns_session={}\r\nContent-Length: 0\r\n\r\n",
+            sessions[0], sessions[1]
+        );
+        let response = exchange(&st, &request);
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        for session in &sessions {
+            assert_eq!(
+                st.auth.role_for_session(session),
+                None,
+                "로그아웃 뒤에 세션이 남았습니다"
+            );
+        }
     }
 
     #[test]
@@ -1274,25 +1276,23 @@ mod tests {
     }
 
     #[test]
-    /// The dashboard stream has no body and stays open for hours, so its request memory goes before
-    /// it is served.
-    fn a_request_without_a_body_holds_no_memory() {
+    /// The dashboard stream has no body and stays open for hours, so it keeps only its head.
+    fn a_request_without_a_body_keeps_only_its_head() {
         let st = test_state("adm", "ro");
         let request = b"GET /v1/dashboard/ws HTTP/1.1\r\nHost: localhost\r\n\r\n";
-        let head = Head {
-            method: "GET".into(),
-            target: "/v1/dashboard/ws".into(),
-            ..Head::default()
-        };
         let received = paid(&st.requests, request);
-        let Ok((body, share)) = take_body(&head, received, request.len(), 0, None, &st) else {
+        let Ok((head, head_len)) = read_head(&received, st.requests.limit(), None) else {
+            panic!("헤드를 읽지 못했습니다");
+        };
+        let Ok((body, share)) = take_body(&head, received, head_len, 0, None, &st) else {
             panic!("본문 없는 요청을 거절했습니다");
         };
-        assert!(body.is_empty() && share.is_none());
+        assert!(body.is_empty());
+        assert_eq!(share.held(), head_fields(request.len()));
         assert_eq!(
             st.requests.used(),
-            0,
-            "본문 없는 요청이 메모리를 쥐었습니다"
+            share.held(),
+            "받은 바이트를 놓지 않았습니다"
         );
     }
 
@@ -1320,7 +1320,7 @@ mod tests {
         };
 
         let st = state_with(needed);
-        let Ok((text, Some(share))) = take(&st) else {
+        let Ok((text, share)) = take(&st) else {
             panic!("요청 메모리에 맞는 본문을 거절했습니다");
         };
         assert_eq!(text, body);
@@ -1380,8 +1380,7 @@ mod tests {
             };
             let received = paid(&st.requests, request.as_bytes());
             let head_len = request.len() - body.len();
-            let Ok((_, Some(share))) = take_body(&head, received, head_len, body.len(), None, &st)
-            else {
+            let Ok((_, share)) = take_body(&head, received, head_len, body.len(), None, &st) else {
                 panic!("{path}: 요청 메모리에 맞는 본문을 거절했습니다");
             };
             let parsed = if pays { parse(body) } else { 0 };
@@ -1394,8 +1393,7 @@ mod tests {
     }
 
     #[test]
-    /// What the memory for requests cannot hold beside the others waits, what it cannot hold at all
-    /// is not sent, and the response to a change goes out either way.
+    /// Too big for now waits, too big ever is not sent, and a change's response goes out anyway.
     fn a_response_is_paid_for_like_a_request() {
         let st = state_with(1000);
         let Ok(Some(paid)) = pay_for_response(&st, "GET", "/v1/backup", 1000, None) else {
@@ -1427,9 +1425,7 @@ mod tests {
     }
 
     #[test]
-    /// A page built into the binary is sent from where it is, so it costs only the buffer of its
-    /// first record. A built body pays for itself beside that buffer, and is not sent when the
-    /// memory for requests cannot hold both.
+    /// A built-in page costs only its first record's buffer; a built body pays for itself too.
     fn a_response_pays_for_the_memory_it_holds() {
         let budget = 2 * onetdns_tls::MAX_FRAGMENT;
         let st = AppState {
@@ -1460,23 +1456,20 @@ mod tests {
     }
 
     #[test]
-    /// A response may take all the memory for requests: the request it answers lets go of its own
-    /// first.
     fn a_request_lets_go_of_its_memory_before_its_response() {
-        let budget = 4 * onetdns_tls::MAX_FRAGMENT;
+        const REQUEST: &str = "POST /v1/policies/simulate HTTP/1.1\r\nHost: localhost\r\n\
+             Authorization: Bearer adm\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}";
+        // Only the head's fields stay paid for while the response goes out.
+        let room = 4 * onetdns_tls::MAX_FRAGMENT - head_fields(REQUEST.len() - 2);
         let st = AppState {
-            requests: Arc::new(Budget::new(budget)),
+            requests: Arc::new(Budget::new(4 * onetdns_tls::MAX_FRAGMENT)),
             controls: Arc::new(Controls {
-                policy_simulate: Box::new(move |_| "x".repeat(budget - onetdns_tls::MAX_FRAGMENT)),
+                policy_simulate: Box::new(move |_| "x".repeat(room - onetdns_tls::MAX_FRAGMENT)),
                 ..Controls::noop()
             }),
             ..test_state("adm", "ro")
         };
-        let response = exchange(
-            &st,
-            "POST /v1/policies/simulate HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer adm\r\n\
-             Content-Type: application/json\r\nContent-Length: 2\r\n\r\n{}",
-        );
+        let response = exchange(&st, REQUEST);
         assert!(
             response.starts_with("HTTP/1.1 200 OK"),
             "{}",

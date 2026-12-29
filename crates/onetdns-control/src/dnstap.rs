@@ -1,8 +1,5 @@
-//! dnstap query log: protobuf messages in a Frame Streams file, encoding only the fields
-//! this server writes. Each thread encodes its frames straight into its own slot of the stream,
-//! and one writer thread takes the slots' frames to the file, so a slow or stalled file never
-//! holds up a query and no lock or counter is shared by every core. A share of the query log's
-//! budget pays for the slots; a frame it cannot pay for is dropped and counted.
+//! dnstap query log: protobuf messages in a Frame Streams file. Each thread encodes frames into
+//! its own slot, and one writer thread takes them to the file.
 
 use std::fs::File;
 use std::io::{self, Write};
@@ -17,8 +14,7 @@ use onetdns_core::memory::{Budget, Share};
 use onetdns_core::MutexExt;
 
 const CONTENT_TYPE: &[u8] = b"protobuf:dnstap.Dnstap";
-/// A one-way file stream opens with START; 0x01 is ACCEPT, which only bidirectional
-/// connections use.
+/// 0x01 is ACCEPT, which only bidirectional streams use.
 const CONTROL_START: u32 = 0x02;
 const CONTROL_STOP: u32 = 0x03;
 const FIELD_CONTENT_TYPE: u32 = 0x01;
@@ -56,9 +52,7 @@ impl DnstapProtocol {
     }
 }
 
-/// One Frame Streams file, written only by its writer thread. Only one stream may write a file: a
-/// second stream's stop frame would land in the middle of the first, and the collector drops what
-/// follows.
+/// One Frame Streams file. A second stream on it would end the first in the middle.
 struct Stream {
     queue: Arc<Queue>,
     path: PathBuf,
@@ -67,7 +61,7 @@ struct Stream {
 /// The frames waiting for the writer thread, one slot per thread.
 struct Queue {
     slots: Box<[Slot]>,
-    /// Pays for what the slots' buffers can hold. Only a buffer that grows or is freed touches it.
+    /// Pays for the slots' buffers.
     share: Share,
     /// Frames lost to a failed write.
     failed: AtomicU64,
@@ -88,8 +82,7 @@ struct Frames {
     /// Data frames back to back.
     bytes: Vec<u8>,
     count: u64,
-    /// The buffer the writer emptied last, kept while frames keep coming so neither side
-    /// allocates again.
+    /// The buffer the writer emptied last, reused while frames keep coming.
     spare: Vec<u8>,
     /// What the share pays for this slot, the buffer the writer has out included.
     held: usize,
@@ -98,22 +91,15 @@ struct Frames {
 }
 
 impl Frames {
-    /// Ok says whether the slot was empty before; Err, when the frame did not fit, gives how many
-    /// this slot has dropped.
+    /// Ok: whether the slot was empty. Err: how many frames this slot has dropped.
     fn push(&mut self, frame: &Frame, share: &Share) -> Result<bool, u64> {
         let need = self.bytes.len() + frame.len();
         let capacity = self.bytes.capacity();
-        if need > capacity {
-            // As `Vec` itself grows, but paid for before it allocates.
-            let grown = need.max(2 * capacity);
-            let held = self.held - capacity + grown;
-            if !share.resize(self.held, held) {
-                self.dropped += 1;
-                return Err(self.dropped);
-            }
-            self.bytes.reserve_exact(grown - self.bytes.len());
-            self.held = held;
+        if !share.reserve(&mut self.bytes, frame.len(), usize::MAX) {
+            self.dropped += 1;
+            return Err(self.dropped);
         }
+        self.held += self.bytes.capacity() - capacity;
         let was_empty = self.bytes.is_empty();
         frame.write(&mut self.bytes);
         debug_assert_eq!(
@@ -139,10 +125,8 @@ impl Slot {
         Some((taken, std::mem::take(&mut frames.count)))
     }
 
-    /// Takes back a buffer the writer emptied. It stays as the spare while queries keep coming and
-    /// it is at most twice what they filled, as large as [`Frames::push`] would have grown it; a
-    /// larger one is left over from a burst. A slot that stayed empty meanwhile has no queries
-    /// coming, so both its buffers are freed.
+    /// Keeps the emptied buffer as the spare, unless the slot went idle or a burst grew it past
+    /// twice its use.
     fn give_back(&self, mut buffer: Vec<u8>, share: &Share) {
         let mut frames = self.0.lock_recover();
         if frames.bytes.is_empty() {
@@ -177,8 +161,7 @@ impl Queue {
         }
     }
 
-    /// Counts frames a write lost. Logs when the count crosses a power of two, so a lasting
-    /// failure logs rarely.
+    /// Counts frames a write lost, logging at each power of two.
     fn fail(&self, frames: u64, error: &io::Error) {
         let before = self.failed.fetch_add(frames, Ordering::Relaxed);
         if before == 0 || (before + frames).ilog2() != before.ilog2() {
@@ -225,8 +208,7 @@ impl Stream {
     }
 }
 
-/// Runs until every writer of the stream is gone and the slots are empty, then ends the stream and
-/// frees its file for the next one. Sleeps while the slots are empty.
+/// Writes the slots' frames until the stream is gone and they are empty, then stops the stream.
 fn write_frames(mut file: File, queue: &Queue, path: &Path) {
     loop {
         let closed = queue.closed.load(Ordering::SeqCst);
@@ -269,8 +251,7 @@ pub struct DnstapWriter {
 }
 
 impl DnstapWriter {
-    /// Opens the file and writes the start frame, or joins the stream already writing it. A new
-    /// file is readable only by the owner, since it records client addresses and every query.
+    /// Opens the file, readable only by its owner, or joins the stream already writing it.
     pub fn create(path: &Path, identity: &str) -> io::Result<Self> {
         Self::create_with_budget(path, identity, &crate::querylog::writer::waiting())
     }
@@ -295,8 +276,7 @@ impl DnstapWriter {
         })
     }
 
-    /// A writer with another server identity on the same stream. The identity is stored per
-    /// message, so there is no reason to open a new stream.
+    /// A writer with another identity on the same stream.
     pub fn with_identity(&self, identity: &str) -> Self {
         DnstapWriter {
             stream: self.stream.clone(),
@@ -320,8 +300,7 @@ impl DnstapWriter {
             })
     }
 
-    /// Records a response sent to a client just now, for a query that arrived at `received`.
-    /// Never waits: a frame the stream's share cannot pay for is dropped and counted.
+    /// Records a response sent now to a query that arrived at `received`. Never waits.
     pub fn log_client_response(
         &self,
         client: SocketAddr,
@@ -374,8 +353,7 @@ fn write_control_frame<W: Write>(w: &mut W, payload: &[u8]) -> io::Result<()> {
     w.write_all(payload)
 }
 
-/// Where the encoders put bytes: a buffer, or a count of them. Counting first lets a frame state
-/// its lengths before its bytes without being built anywhere else.
+/// Where encoders put bytes: a buffer, or a count, so a frame can state its lengths first.
 trait Out {
     fn put(&mut self, bytes: &[u8]);
 }
@@ -569,9 +547,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    /// While the collector does not read, frames wait as far as the stream's share pays and the
-    /// rest are dropped rather than waited for. Once it reads, the frames written give the share
-    /// back.
+    /// Frames past what the share pays for are dropped, not waited for.
     fn a_stalled_reader_does_not_hold_up_queries() {
         let dir = ScratchDir::new();
         let path = dir.join("dnstap_fifo");
@@ -771,8 +747,7 @@ mod tests {
     }
 
     #[test]
-    /// The lengths a frame states come from counting the bytes it writes, so they agree whatever
-    /// width the lengths take.
+    /// The lengths a frame states match the bytes it writes, at every length width.
     fn a_frame_states_the_lengths_it_writes() {
         let client = SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 443));
         for size in [0, 1, 127, 128, 16_383, 16_384, u16::MAX as usize] {
@@ -817,8 +792,7 @@ mod tests {
     }
 
     #[test]
-    /// A slot whose queries keep coming keeps the buffer the writer emptied, so neither side
-    /// allocates again; one that stays empty frees both buffers and gives their memory back.
+    /// A busy slot keeps the emptied buffer; an idle one frees both.
     fn a_slot_keeps_its_buffers_only_while_queries_come() {
         let message = Message {
             client: "192.0.2.1:1234".parse().unwrap(),
@@ -899,8 +873,7 @@ mod tests {
     }
 
     #[test]
-    /// A frame put into an empty slot wakes the writer, which takes it to the file while the
-    /// stream goes on.
+    /// A frame put into an empty slot wakes the writer.
     fn a_frame_wakes_the_sleeping_writer() {
         let dir = ScratchDir::new();
         let path = dir.join("dnstap_wake.fstrm");
@@ -1022,8 +995,7 @@ mod tests {
     }
 
     #[test]
-    // Opening a second stream on the same file would put the first one's stop frame in the
-    // middle of the second, and the collector drops what follows.
+    // A second stream on the file would put its stop frame in the middle of the first.
     fn identity_change_keeps_one_stream() {
         let dir = ScratchDir::new();
         let path = dir.join("dnstap_identity.fstrm");

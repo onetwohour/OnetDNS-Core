@@ -534,7 +534,7 @@ impl Recorder {
     }
 
     fn push(&self, record: &[u8], tally: &Tally, log: bool, stat: bool) {
-        let pushed = self.metrics.shard().push(record, tally, log, stat);
+        let pushed = self.metrics.push(record, tally, log, stat);
         match pushed {
             Ok(true) => self.wake(),
             Ok(false) => {}

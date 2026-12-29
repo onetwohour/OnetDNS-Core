@@ -11,8 +11,6 @@ use onetdns_core::tcp::send_by;
 use onetdns_core::MutexExt;
 use onetdns_tls::record::{ClientHelloScan, MAX_CLIENT_HELLO_PREFIX};
 
-use super::http::MAX_REQUEST_HEAD;
-
 const MAX_CONTROL_CONNECTIONS: usize = 128;
 
 /// Streaming connections stay open long, so they get a smaller limit of their own.
@@ -326,7 +324,8 @@ pub(super) fn acquire_stream_slot() -> Option<StreamSlotGuard> {
     Some(StreamSlotGuard)
 }
 
-pub(super) const CONTROL_ADMISSION_READ_BYTES: usize = 16 * 1024;
+/// The most one read of a TLS stream returns: one record's plaintext.
+pub(super) const CONTROL_ADMISSION_READ_BYTES: usize = onetdns_tls::record::MAX_FRAGMENT;
 
 /// A control connection held without a thread until its request is complete.
 pub(super) struct PendingControlConnection {
@@ -397,8 +396,8 @@ impl RequestScan {
                     *self = Self::Head {
                         searched: received.len().saturating_sub(END.len() - 1),
                     };
-                    // A byte past the longest head without its end shows the parser a limit passed.
-                    return MAX_REQUEST_HEAD + 1;
+                    // Until it ends, a head may take all the memory for requests.
+                    return limit;
                 };
                 let required =
                     control_request_required_bytes(received, searched + at + END.len(), limit);
@@ -890,7 +889,7 @@ mod tests {
         let mut scan = RequestScan::Head { searched: 0 };
         for end in 0..=request.len() {
             let expected = if end < head_end {
-                MAX_REQUEST_HEAD + 1
+                TEST_REQUEST_BYTES
             } else {
                 request.len()
             };

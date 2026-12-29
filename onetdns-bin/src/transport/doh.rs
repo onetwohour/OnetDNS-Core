@@ -375,18 +375,18 @@ fn serve_conn(
             reset,
             oblivious,
             ohttp,
-            web.max_head(),
+            web.requests(),
         ) {
-            Ok(Some(mut request)) => {
+            Ok(Some(request)) => {
                 // The web server takes the connection, and closes it as it closes its own.
                 let (conn, tcp, unread) = stream.into_parts();
-                request.extend_from_slice(&unread);
                 let (socket, ciphertext) = tcp.into_inner().into_parts();
                 web.serve_connection(
                     socket,
                     conn,
                     &ciphertext,
                     request,
+                    &unread,
                     onetdns_control::HandoffSignals {
                         drain: signals.drain.clone(),
                         stop: signals.stop_flags(),

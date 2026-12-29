@@ -103,9 +103,8 @@ pub(super) fn log(stats: &Stats, name: &str, ts_us: u64) {
         diag: &EventDiag::default(),
     };
     record::encode(&mut encoded, &entry);
-    let shard = stats.metrics.shard();
     let resolved = super::totals::Tally::bare(Transport::Do53Udp, Action::Resolved);
-    let pushed = shard.push(&encoded, &resolved, true, true);
+    let pushed = stats.metrics.push(&encoded, &resolved, true, true);
     pushed.expect("샤드에 기록이 들어가야 합니다");
 }
 

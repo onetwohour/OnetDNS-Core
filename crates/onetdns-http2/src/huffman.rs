@@ -266,10 +266,8 @@ const SHORTEST: usize = 5;
 /// EOS's length.
 const LONGEST: usize = 30;
 
-/// Decoding tables. The code is canonical: the codes of one length are consecutive numbers, and the
-/// first code of each length follows the last code of the length before. Left-aligned in 32 bits,
-/// the codes of a length and of every shorter one then lie below that length's `limit`, and longer
-/// codes do not; a code's distance from the `first` code of its length finds its symbol.
+/// Canonical-code tables: left-aligned in 32 bits, a code of a length lies below its `limit`,
+/// and its distance from that length's `first` code finds the symbol.
 struct Canonical {
     first: [u32; LONGEST + 1],
     /// Where the symbols of each length start in `symbols`.

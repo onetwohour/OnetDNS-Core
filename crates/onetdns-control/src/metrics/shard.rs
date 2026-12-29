@@ -4,18 +4,13 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
+use onetdns_core::memory::Share;
 use onetdns_core::MutexExt;
 
 use super::totals::{Tally, Totals};
 
 /// Threads take shards in turn, so no lock or counter is shared by every core.
 const SHARDS: usize = 16;
-/// Past this, a shard drops query log records until the collector empties it.
-const SHARD_LOG_CAP: usize = 512 * 1024;
-/// Past this, a shard drops what only the top lists would count.
-const SHARD_STAT_CAP: usize = 256 * 1024;
-// Every shard and the collector's spare full, each grown to twice its cap.
-const _: () = assert!((SHARDS + 1) * (SHARD_LOG_CAP + SHARD_STAT_CAP) * 2 <= 32 << 20);
 
 /// One worker group's counters and the records waiting for the collector. Aligned so that two
 /// shards never share a cache line.
@@ -37,27 +32,24 @@ struct ShardState {
 }
 
 impl ShardState {
-    /// Counts the query and adds its record. Ok says whether the shard was empty before; Err,
-    /// when the record did not fit, gives how many of its kind this shard has dropped.
-    fn push(&mut self, record: &[u8], tally: &Tally, log: bool, stat: bool) -> Result<bool, u64> {
+    /// Ok: whether the shard was empty. Err: this shard's drops of the record's kind.
+    fn push(
+        &mut self,
+        record: &[u8],
+        tally: &Tally,
+        (log, stat): (bool, bool),
+        share: &Share,
+    ) -> Result<bool, u64> {
         if stat {
             self.counted.count(tally);
         }
         let was_empty = self.log.is_empty() && self.stat.is_empty();
-        let (buffer, cap, dropped) = if log {
-            (
-                &mut self.log,
-                SHARD_LOG_CAP,
-                &mut self.counted.dropped_log_events,
-            )
+        let (buffer, dropped) = if log {
+            (&mut self.log, &mut self.counted.dropped_log_events)
         } else {
-            (
-                &mut self.stat,
-                SHARD_STAT_CAP,
-                &mut self.counted.dropped_stat_events,
-            )
+            (&mut self.stat, &mut self.counted.dropped_stat_events)
         };
-        if buffer.len() + record.len() > cap {
+        if !share.reserve(buffer, record.len(), usize::MAX) {
             *dropped = dropped.saturating_add(1);
             return Err(*dropped);
         }
@@ -70,17 +62,6 @@ impl ShardState {
 }
 
 impl Shard {
-    /// [`ShardState::push`] under the shard lock.
-    pub(super) fn push(
-        &self,
-        record: &[u8],
-        tally: &Tally,
-        log: bool,
-        stat: bool,
-    ) -> Result<bool, u64> {
-        self.state.lock_recover().push(record, tally, log, stat)
-    }
-
     /// Swaps the record buffers with `spare`, so neither side allocates again, and returns how many
     /// query log records they held. None when the shard held no records. With `cut`, adds what the
     /// shard counted, the queries of those records and of every one before.
@@ -112,22 +93,41 @@ impl Shard {
     }
 }
 
-pub(super) struct Shards(Box<[Shard]>);
+pub(super) struct Shards {
+    shards: Box<[Shard]>,
+    /// Pays for the shards' buffers and the collector's spare.
+    share: Share,
+}
 
 impl Default for Shards {
     fn default() -> Self {
-        Self((0..SHARDS).map(|_| Shard::default()).collect())
+        Self {
+            shards: (0..SHARDS).map(|_| Shard::default()).collect(),
+            share: Share::new(crate::querylog::writer::waiting()),
+        }
     }
 }
 
 impl Shards {
     /// The calling thread's shard.
     pub(super) fn current(&self) -> &Shard {
-        &self.0[shard_index()]
+        &self.shards[shard_index()]
+    }
+
+    /// [`ShardState::push`] into the calling thread's shard, under its lock.
+    pub(super) fn push(
+        &self,
+        record: &[u8],
+        tally: &Tally,
+        log: bool,
+        stat: bool,
+    ) -> Result<bool, u64> {
+        let mut state = self.current().state.lock_recover();
+        state.push(record, tally, (log, stat), &self.share)
     }
 
     pub(super) fn iter(&self) -> impl Iterator<Item = &Shard> {
-        self.0.iter()
+        self.shards.iter()
     }
 
     /// What every shard counted.
@@ -162,7 +162,9 @@ fn shard_index() -> usize {
 mod tests {
     use super::*;
     use std::net::IpAddr;
+    use std::sync::Arc;
 
+    use onetdns_core::memory::Budget;
     use onetdns_core::Transport;
     use onetdns_proto::{Name, RecordType};
 
@@ -174,7 +176,7 @@ mod tests {
     /// however the reads fall between the counts.
     fn hits_never_grow_more_than_lookups_between_reads() {
         const HITS: usize = 200_000;
-        let shard = Shard::default();
+        let shards = Shards::default();
         let hit = Tally {
             cache: (1, 1),
             ..Tally::bare(Transport::Do53Udp, Action::Resolved)
@@ -182,12 +184,12 @@ mod tests {
         std::thread::scope(|scope| {
             scope.spawn(|| {
                 for _ in 0..HITS {
-                    shard.push(&[], &hit, false, true).unwrap();
+                    shards.push(&[], &hit, false, true).unwrap();
                 }
             });
-            let mut last = shard.totals();
+            let mut last = shards.totals();
             while last.cache_hits < HITS as u64 {
-                let now = shard.totals();
+                let now = shards.totals();
                 assert!(
                     now.cache_hits - last.cache_hits <= now.cache_lookups - last.cache_lookups,
                     "적중이 조회보다 많이 늘었다"
@@ -228,31 +230,40 @@ mod tests {
     }
 
     #[test]
-    /// A full shard drops the record; the totals still count it.
-    fn a_full_shard_drops_records_but_not_totals() {
+    /// A record the share cannot make room for is dropped; the totals still count it.
+    fn a_record_the_share_cannot_pay_for_is_dropped_but_counted() {
         let record = vec![0u8; 1000];
         let resolved = Tally::bare(Transport::Do53Udp, Action::Resolved);
+        let budget = Arc::new(Budget::new(4 * record.len()));
+        let share = Share::new(budget.clone());
         let mut state = ShardState::default();
         assert_eq!(
-            state.push(&record, &resolved, true, true),
+            state.push(&record, &resolved, (true, true), &share),
             Ok(true),
             "빈 샤드에 들어간 첫 레코드는 수집기를 깨워야 한다"
         );
-        assert_eq!(state.push(&record, &resolved, false, true), Ok(false));
+        assert_eq!(
+            state.push(&record, &resolved, (false, true), &share),
+            Ok(false)
+        );
         let mut accepted = 2;
-        while state.push(&record, &resolved, true, true).is_ok() {
+        while state.push(&record, &resolved, (true, true), &share).is_ok() {
             accepted += 1;
         }
-        assert_eq!(accepted - 1, SHARD_LOG_CAP / record.len());
+        assert_eq!(
+            share.held(),
+            state.log.capacity() + state.stat.capacity(),
+            "몫이 버퍼가 쥔 만큼 치르지 않습니다"
+        );
+        assert!(budget.used() <= budget.limit());
         assert_eq!(state.log_count as usize, accepted - 1);
-        assert!(state.log.len() <= SHARD_LOG_CAP);
         assert_eq!(
             state.counted.total,
             accepted as u64 + 1,
             "버린 레코드도 세야 한다"
         );
         assert_eq!(
-            state.push(&record, &resolved, true, false),
+            state.push(&record, &resolved, (true, false), &share),
             Err(2),
             "샤드가 버린 수를 세지 않는다"
         );

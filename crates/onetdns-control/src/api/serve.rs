@@ -17,7 +17,7 @@ use super::admission::{
 use super::failures::record_control_error;
 use super::http::{
     handle_conn_inner, handle_conn_until_shutdown, record_overloaded, write_overloaded,
-    write_simple, write_too_large, MAX_REQUEST_HEAD,
+    write_simple, write_too_large,
 };
 use super::AppState;
 
@@ -371,19 +371,16 @@ impl SharedWeb {
         &self.state.requests
     }
 
-    /// The longest request head read, its blank line included.
-    pub fn max_head(&self) -> usize {
-        MAX_REQUEST_HEAD
-    }
-
     /// Takes over an HTTP/1.1 connection after DoH's TLS handshake. `ciphertext`: bytes DoH read
-    /// but did not decrypt. `request`: plaintext DoH already read, from the start of the request.
+    /// but did not decrypt. `request`: plaintext DoH read from the start of the request, paid for
+    /// by [`Self::requests`]; `unread`: plaintext DoH decrypted but did not read.
     pub fn serve_connection(
         &self,
         socket: TcpStream,
         tls: onetdns_tls::TlsConnection,
         ciphertext: &[u8],
-        request: Vec<u8>,
+        request: Buffer,
+        unread: &[u8],
         signals: HandoffSignals,
     ) {
         let Ok(peer) = socket.peer_addr() else {
@@ -415,14 +412,13 @@ impl SharedWeb {
             stream.finish();
             return;
         };
-        let mut received = Buffer::new(Share::new(self.state.requests.clone()));
-        if !received.extend(&request, request.len()) {
+        let mut received = request;
+        if !received.extend(unread, self.state.requests.limit()) {
             record_overloaded(Some(peer));
             let _ = write_overloaded(stream.clone());
             stream.finish();
             return;
         }
-        drop(request);
         let mut stop = signals.stop;
         stop.push(self.retired.clone());
         let end = ConnectionEnd {
@@ -933,13 +929,14 @@ mod tests {
             let mut first = [0u8; 4];
             tls.read_exact(&mut first).unwrap();
             let (conn, tcp, unread) = tls.into_parts();
-            let mut request = first.to_vec();
-            request.extend_from_slice(&unread);
+            let mut request = Buffer::new(Share::new(web.requests().clone()));
+            assert!(request.extend(&first, first.len()));
             web.serve_connection(
                 tcp,
                 conn,
                 &[],
                 request,
+                &unread,
                 HandoffSignals {
                     drain,
                     stop: Vec::new(),

@@ -2,6 +2,10 @@
 //! listener.
 
 use std::io::{Read, Write};
+use std::ops::Deref;
+use std::sync::Arc;
+
+use onetdns_core::memory::{Budget, Buffer, Share};
 
 use super::oblivious::{
     route_oblivious, route_ohttp, Oblivious, ObliviousHttp, Route, ODOH_CONFIGS_PATH,
@@ -57,8 +61,7 @@ where
 }
 
 /// `serve_doh_h1_with_deadline_reset` for a shared listener. A non-DNS request is not answered;
-/// the bytes read so far are returned so the web server can take over the connection. Until the
-/// request is routed, its head may be as long as the web server reads, `web_head`.
+/// the bytes read so far come back, paid for by the web server's `requests`, for it to take over.
 pub fn serve_shared_h1_with_deadline_reset<S, H, R>(
     stream: &mut S,
     expected_path: &str,
@@ -66,8 +69,8 @@ pub fn serve_shared_h1_with_deadline_reset<S, H, R>(
     reset_deadline: R,
     oblivious: Option<&dyn Oblivious>,
     ohttp: Option<&dyn ObliviousHttp>,
-    web_head: usize,
-) -> Result<Option<Vec<u8>>, H2Error>
+    requests: &Arc<Budget>,
+) -> Result<Option<Buffer>, H2Error>
 where
     S: Read + Write,
     H: Fn(&[u8], Option<&str>) -> Result<Option<DohAnswer>, &'static str>,
@@ -81,7 +84,7 @@ where
         reset_deadline,
         oblivious,
         ohttp,
-        Some((&mut web, web_head)),
+        Some((&mut web, requests)),
     )?;
     Ok(web)
 }
@@ -93,7 +96,7 @@ fn serve_h1<S, H, R>(
     mut reset_deadline: R,
     oblivious: Option<&dyn Oblivious>,
     ohttp: Option<&dyn ObliviousHttp>,
-    web: Option<(&mut Option<Vec<u8>>, usize)>,
+    web: Option<(&mut Option<Buffer>, &Arc<Budget>)>,
 ) -> Result<(), H2Error>
 where
     S: Read + Write,
@@ -101,10 +104,13 @@ where
     R: FnMut(&mut S),
 {
     reset_deadline(stream);
-    let max_head = web.as_ref().map_or(MAX_H1_HEAD, |(_, web_head)| *web_head);
-    let Some((buf, head_end)) = read_h1_head(stream, max_head)? else {
-        return write_h1_status(stream, "431");
+    let (mut own, mut paid) = (Vec::new(), None);
+    let requests = web.as_ref().map(|(_, requests)| *requests);
+    let head_end = match read_head(stream, &mut own, &mut paid, requests)? {
+        Ok(end) => end,
+        Err(status) => return write_h1_status(stream, status),
     };
+    let buf: &[u8] = paid.as_deref().unwrap_or(&own);
     let Some(head) = H1Head::parse(&buf[..head_end]) else {
         return write_h1_status(stream, STATUS_BAD_REQUEST);
     };
@@ -116,7 +122,7 @@ where
             expected_path,
             ohttp,
         ) {
-            *web = Some(buf);
+            *web = paid;
             return Ok(());
         }
     }
@@ -196,24 +202,56 @@ where
     }
 }
 
-/// Reads up to the blank line that ends the head, whose index comes back with the bytes read. None
-/// when the head runs past `max_head`. Only new bytes are searched, so a peer sending one byte at a
-/// time costs time linear in the head.
-fn read_h1_head<S: Read>(
+/// [`read_h1_head`] into `own`, or on a listener shared with the web server into `paid`, which its
+/// `requests` pay for: until it is routed, the head may take the web server's memory.
+fn read_head<S: Read>(
     stream: &mut S,
-    max_head: usize,
-) -> Result<Option<(Vec<u8>, usize)>, H2Error> {
+    own: &mut Vec<u8>,
+    paid: &mut Option<Buffer>,
+    requests: Option<&Arc<Budget>>,
+) -> Result<Result<usize, &'static str>, H2Error> {
+    let Some(requests) = requests else {
+        return read_h1_head(stream, own, MAX_H1_HEAD, |own, bytes| {
+            own.extend_from_slice(bytes);
+            Ok(())
+        });
+    };
+    let limit = requests.limit();
+    let paid = paid.insert(Buffer::new(Share::new(Arc::clone(requests))));
+    read_h1_head(stream, paid, limit, |paid, bytes| {
+        if paid.len() + bytes.len() > limit {
+            Err("431")
+        } else if paid.extend(bytes, limit) {
+            Ok(())
+        } else {
+            // Once others are answered, the web server's memory may hold it.
+            Err("503")
+        }
+    })
+}
+
+/// Reads into `buf` until the head ends and returns where, or the refusing status: 431 past `max`
+/// bytes, or `append`'s. Only new bytes are searched, so a byte at a time costs linear time.
+fn read_h1_head<S: Read, B: Deref<Target = [u8]>>(
+    stream: &mut S,
+    buf: &mut B,
+    max: usize,
+    mut append: impl FnMut(&mut B, &[u8]) -> Result<(), &'static str>,
+) -> Result<Result<usize, &'static str>, H2Error> {
     const END: &[u8] = b"\r\n\r\n";
-    let mut buf = Vec::new();
     let mut chunk = [0u8; 1024];
     let mut searched = 0;
     loop {
         if let Some(at) = find_sub(&buf[searched..], END) {
             let end = searched + at;
-            return Ok((end + END.len() <= max_head).then_some((buf, end)));
+            return Ok(if end + END.len() <= max {
+                Ok(end)
+            } else {
+                Err("431")
+            });
         }
-        if buf.len() > max_head {
-            return Ok(None);
+        if buf.len() > max {
+            return Ok(Err("431"));
         }
         // The end may straddle the next read.
         searched = buf.len().saturating_sub(END.len() - 1);
@@ -221,7 +259,9 @@ fn read_h1_head<S: Read>(
         if read == 0 {
             return Err(H2Error::Closed);
         }
-        buf.extend_from_slice(&chunk[..read]);
+        if let Err(status) = append(buf, &chunk[..read]) {
+            return Ok(Err(status));
+        }
     }
 }
 
@@ -424,6 +464,7 @@ fn reason(status: &str) -> &'static str {
         "429" => "Too Many Requests",
         "431" => "Request Header Fields Too Large",
         "502" => "Bad Gateway",
+        "503" => "Service Unavailable",
         "504" => "Gateway Timeout",
         _ => "Error",
     }

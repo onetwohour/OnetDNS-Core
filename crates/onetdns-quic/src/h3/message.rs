@@ -402,11 +402,8 @@ pub(super) fn encode_message(headers: &[(&[u8], &[u8])], body: &[u8]) -> Vec<u8>
     message
 }
 
-/// Appends what goes before a DoH answer of `dns_len` bytes on its request stream: the response
-/// head and the header of the DATA frame the answer fills. The answer follows as it is, and none
-/// of it depends on the connection, so a response can be encoded on any thread. `max_age` is the
-/// HTTP freshness lifetime; RFC 8484 caps it at the smallest TTL in the answer section, so the
-/// caller computes it.
+/// Appends the response head and DATA frame header for a DoH answer of `dns_len` bytes.
+/// `max_age` is at most the answer's smallest TTL (RFC 8484).
 pub fn answer_head(out: &mut Vec<u8>, dns_len: usize, max_age: u32) {
     let cache_control = onetdns_http2::DohCacheControl(max_age).value();
     let headers: [(&[u8], &[u8]); 3] = [

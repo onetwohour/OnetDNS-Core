@@ -223,7 +223,7 @@ fn a_successor_reads_the_query_log_from_the_store_its_predecessor_closed() {
 #[expect(clippy::too_many_lines)]
 fn bench_record_path() {
     const ROUNDS: usize = 200;
-    // Well inside a shard's cap, so the rounds measure the push and not the drop.
+    // Well inside the shards' share, so the rounds measure the push and not the drop.
     const PER_ROUND: usize = 2_000;
     let name = Name::from_str("bench.example.com").unwrap();
     let answers: Vec<onetdns_proto::Record> = (1..=2)
@@ -329,7 +329,6 @@ fn bench_record_path() {
                 });
             }
             for round in 0..ROUNDS {
-                let shard = stats.metrics.shard();
                 for i in 0..PER_ROUND {
                     encoded.clear();
                     record::encode(
@@ -347,7 +346,8 @@ fn bench_record_path() {
                         },
                     );
                     let resolved = Tally::bare(Transport::Do53Udp, Action::Resolved);
-                    shard
+                    stats
+                        .metrics
                         .push(&encoded, &resolved, querylog, true)
                         .expect("한 라운드가 샤드에 다 들어가야 한다");
                 }

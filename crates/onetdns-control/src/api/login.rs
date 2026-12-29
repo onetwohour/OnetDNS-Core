@@ -314,9 +314,9 @@ pub(super) fn refusal_answer(refusal: &Refusal) -> Option<(&'static str, Option<
     }
 }
 
-pub(super) fn handle_logout(
+pub(super) fn handle_logout<'a>(
     stream: SharedTcp,
-    sessions: &[String],
+    sessions: impl Iterator<Item = &'a str>,
     caller: &Caller,
     st: &AppState,
 ) -> std::io::Result<()> {

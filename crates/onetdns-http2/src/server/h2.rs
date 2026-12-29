@@ -87,10 +87,8 @@ struct PendingBody {
     request_open: bool,
 }
 
-/// The streams this side reset most recently. The client may have sent frames on a stream before
-/// it read the RST_STREAM, and RFC 9113 has them ignored rather than answered. It sent them while
-/// it counted that stream and every stream reset after it as open, so once it has the SETTINGS
-/// that limit open streams, no more than `MAX_H2_STREAMS` need remembering.
+/// Streams this side reset lately, whose late frames RFC 9113 has ignored. The client counts them
+/// as open, so `MAX_H2_STREAMS` bounds them.
 #[derive(Default)]
 struct ResetStreams {
     ids: Vec<u32>,
@@ -673,9 +671,7 @@ where
         Ok(ControlFlow::Continue(()))
     }
 
-    /// A frame on a stream that no longer receives: the rest of a request answered before it ended,
-    /// a frame the client sent before it read this side's RST_STREAM, which is ignored, or an error
-    /// that resets the stream.
+    /// A frame on a stream that no longer receives: it may end the request, follow a reset, or err.
     fn closed_stream_frame<S: Write>(
         &mut self,
         stream: &mut S,

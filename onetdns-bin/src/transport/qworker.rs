@@ -101,9 +101,7 @@ impl Transmit for Reply<'_> {
 
 /// What the workers run.
 pub trait Resolve: Send + Sync + 'static {
-    /// Writes the answer to `request`, which `job` carried, into `out`, which is empty. Returns
-    /// its HTTP freshness lifetime, which only HTTP transports use and only the code that built the
-    /// response knows; None sends no answer.
+    /// Writes the answer to `request` into the empty `out`. Returns its max-age; None sends none.
     fn resolve(&self, job: &QueryJob, request: &Message, out: &mut Writer) -> Option<u32>;
 
     /// RA of a response to a query with this opcode, for the SERVFAIL the pool sends when no

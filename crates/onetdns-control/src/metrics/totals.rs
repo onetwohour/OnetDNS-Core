@@ -185,8 +185,19 @@ pub struct Metrics {
 }
 
 impl Metrics {
+    #[cfg(test)]
     pub(super) fn shard(&self) -> &Shard {
         self.shards.current()
+    }
+
+    pub(super) fn push(
+        &self,
+        record: &[u8],
+        tally: &Tally,
+        log: bool,
+        stat: bool,
+    ) -> Result<bool, u64> {
+        self.shards.push(record, tally, log, stat)
     }
 
     pub(super) fn shards(&self) -> impl Iterator<Item = &Shard> {
@@ -268,9 +279,8 @@ mod tests {
     fn carried_totals_show_in_no_graph() {
         let metrics = Metrics::default();
         let ask = || {
-            let shard = metrics.shard();
             let resolved = Tally::bare(Transport::Do53Udp, Action::Resolved);
-            let counted = shard.push(&[], &resolved, false, true);
+            let counted = metrics.push(&[], &resolved, false, true);
             assert!(counted.is_ok());
         };
         let before = metrics.sample_now();

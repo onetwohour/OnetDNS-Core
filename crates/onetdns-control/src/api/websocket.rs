@@ -1,9 +1,10 @@
 //! The dashboard's live WebSocket stream.
 
 use std::io::{BufWriter, Read, Write};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use onetdns_core::{json, unix_now};
+use onetdns_core::{json, unix_now, MutexExt};
 use sha1::{Digest, Sha1};
 
 use super::admission::{acquire_stream_slot, SharedTcp};
@@ -29,12 +30,12 @@ const CLOSE_POLICY_VIOLATION: u16 = 1008;
 /// A graph with wider bins is sent this often, as its last bin fills.
 const HISTORY_SECS: u64 = 5;
 
-/// Requests the dashboard sends over the WebSocket.
-enum DashboardCommand {
-    /// The graph on the screen, whose history is sent until the next request.
-    History(Option<GraphRange>),
-    Pong(Vec<u8>),
-    Close,
+/// The browser's latest requests; RFC 6455 lets a pong answer only the most recent ping.
+#[derive(Default)]
+struct Asked {
+    graph: Option<Option<GraphRange>>,
+    ping: Option<([u8; MAX_BROWSER_PAYLOAD], usize)>,
+    closed: bool,
 }
 
 /// The request header fields a WebSocket upgrade reads.
@@ -221,15 +222,14 @@ fn follow(
 ) -> std::io::Result<u16> {
     let mut schedule = Schedule::after_replay(Instant::now());
     loop {
-        let mut closed = false;
-        while let Ok(command) = reader.commands().try_recv() {
-            match command {
-                DashboardCommand::History(graph) => schedule.show_graph(graph),
-                DashboardCommand::Pong(payload) => ws_write_frame(out, 0xA, &payload)?,
-                DashboardCommand::Close => closed = true,
-            }
+        let asked = std::mem::take(&mut *reader.asked.lock_recover());
+        if let Some(graph) = asked.graph {
+            schedule.show_graph(graph);
         }
-        if closed {
+        if let Some((ping, len)) = asked.ping {
+            ws_write_frame(out, 0xA, &ping[..len])?;
+        }
+        if asked.closed {
             return Ok(CLOSE_NORMAL);
         }
         if let Some(code) = interrupted() {
@@ -313,14 +313,10 @@ fn websocket_accept(key: &str) -> String {
     base64_standard(&hasher.finalize())
 }
 
-/// The thread reading browser frames on the dashboard WebSocket, and its cleanup. The thread
-/// shares the socket and does not end while it is open, so every drop path shuts the socket down,
-/// drops the command receiver and joins, in that order; a handler leaving early on a write error
-/// leaves no thread or socket behind. The receiver must go before the join: a reader blocked
-/// sending Close into a full channel keeps the join waiting while it lives.
+/// Reads browser frames on its own thread; dropping it shuts the socket down and joins.
 struct DashboardReader {
     stream: SharedTcp,
-    commands: Option<std::sync::mpsc::Receiver<DashboardCommand>>,
+    asked: Arc<Mutex<Asked>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -331,7 +327,8 @@ impl DashboardReader {
         // On Windows a shutdown does not wake a read already waiting on the socket. The wait ends
         // within a second instead, and the next read fails on the shut-down socket.
         read_stream.set_read_timeout(Some(std::time::Duration::from_secs(1)))?;
-        let (command_tx, commands) = std::sync::mpsc::sync_channel::<DashboardCommand>(64);
+        let asked = Arc::new(Mutex::new(Asked::default()));
+        let mailbox = asked.clone();
         let thread = std::thread::Builder::new()
             .name("onetdns-dashboard-ws-read".to_string())
             .stack_size(CONTROL_CONNECTION_STACK_BYTES)
@@ -341,47 +338,37 @@ impl DashboardReader {
                     match frames.read(&mut read_stream) {
                         Ok((0x1, payload)) => {
                             if let Some(graph) = requested_graph(payload) {
-                                let _ = command_tx.try_send(DashboardCommand::History(graph));
+                                mailbox.lock_recover().graph = Some(graph);
                             }
                         }
-                        Ok((0x8, _)) => {
-                            let _ = command_tx.send(DashboardCommand::Close);
-                            break;
-                        }
                         Ok((0x9, payload)) => {
-                            let _ = command_tx.try_send(DashboardCommand::Pong(payload.to_vec()));
+                            let mut ping = [0; MAX_BROWSER_PAYLOAD];
+                            ping[..payload.len()].copy_from_slice(payload);
+                            mailbox.lock_recover().ping = Some((ping, payload.len()));
                         }
+                        Ok((0x8, _)) => break,
                         Ok(_) => {}
                         Err(error)
                             if matches!(
                                 error.kind(),
                                 std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
                             ) => {}
-                        Err(_) => {
-                            let _ = command_tx.send(DashboardCommand::Close);
-                            break;
-                        }
+                        Err(_) => break,
                     }
                 }
+                mailbox.lock_recover().closed = true;
             })?;
         Ok(Self {
             stream: stream.clone(),
-            commands: Some(commands),
+            asked,
             thread: Some(thread),
         })
-    }
-
-    fn commands(&self) -> &std::sync::mpsc::Receiver<DashboardCommand> {
-        self.commands
-            .as_ref()
-            .expect("commands are released only in drop")
     }
 }
 
 impl Drop for DashboardReader {
     fn drop(&mut self) {
         let _ = self.stream.shutdown(std::net::Shutdown::Both);
-        drop(self.commands.take());
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -992,9 +979,8 @@ mod tests {
     }
 
     #[test]
-    /// Fills the command channel and sends Close so the reader blocks in `send`; unless the guard
-    /// drops the receiver before joining, the drop never ends.
-    fn dropping_the_dashboard_reader_joins_a_blocked_reader() {
+    /// Of several unanswered pings, only the last gets a pong.
+    fn unanswered_pings_leave_one_pong_for_the_last() {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind test listener");
         let mut client =
             TcpStream::connect(listener.local_addr().unwrap()).expect("connect test client");
@@ -1002,12 +988,24 @@ mod tests {
         let reader = DashboardReader::spawn(&SharedTcp::new(server)).expect("spawn reader");
 
         let mut frames = Vec::new();
-        for _ in 0..80 {
-            frames.extend_from_slice(&[0x89, 0x80, 1, 2, 3, 4]);
+        for ping in 0..80u8 {
+            // A one-byte payload, masked with zeros.
+            frames.extend_from_slice(&[0x89, 0x81, 0, 0, 0, 0, ping]);
         }
         frames.extend_from_slice(&[0x88, 0x80, 1, 2, 3, 4]);
         std::io::Write::write_all(&mut client, &frames).expect("write frames");
-        std::thread::sleep(Duration::from_millis(200));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !reader.asked.lock_recover().closed {
+            assert!(
+                Instant::now() < deadline,
+                "리더가 Close 를 알리지 않았습니다"
+            );
+            std::thread::yield_now();
+        }
+        let asked = std::mem::take(&mut *reader.asked.lock_recover());
+        let (ping, len) = asked.ping.expect("ping 이 남지 않았습니다");
+        assert_eq!(&ping[..len], &[79], "가장 최근 ping 이 아닌 것에 답합니다");
+        assert!(asked.graph.is_none());
 
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
