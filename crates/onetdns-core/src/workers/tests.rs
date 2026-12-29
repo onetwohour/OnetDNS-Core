@@ -207,6 +207,45 @@ fn a_lent_thread_leaves_only_while_no_job_waits() {
 }
 
 #[test]
+/// A job no thread can take waits, while it fits, for the thread its owner lends.
+fn a_held_job_waits_for_its_owner_to_serve_it() {
+    let bytes = std::mem::size_of::<Box<dyn FnOnce() + Send>>();
+    let pool = Pool::taking("test-held", Closures, bytes, IDLE, || None);
+    let done = Arc::new(AtomicUsize::new(0));
+    let Err(Refused::Unserved(held)) = pool.submit_with(bytes, || counting(&done)) else {
+        panic!("받을 스레드가 없는데 작업을 받았습니다");
+    };
+    assert!(pool.hold_with(bytes, held).is_ok());
+    assert!(
+        matches!(
+            pool.hold_with(bytes, || counting(&done)),
+            Err(Refused::Full(_))
+        ),
+        "자리를 넘는 작업을 맡았습니다"
+    );
+    assert_eq!(
+        done.load(Ordering::SeqCst),
+        0,
+        "빌려준 스레드 없이 작업이 돌았습니다"
+    );
+    pool.serve(&mut (), || false);
+    assert_eq!(
+        done.load(Ordering::SeqCst),
+        1,
+        "맡은 작업을 풀지 않았습니다"
+    );
+    assert_eq!(pool.lock().threads, 0);
+    pool.close(None);
+    assert!(
+        matches!(
+            pool.hold_with(bytes, || counting(&done)),
+            Err(Refused::Full(_))
+        ),
+        "닫힌 풀이 작업을 맡았습니다"
+    );
+}
+
+#[test]
 /// A lent thread waits without a period, so only its owner's wake makes it ask again.
 fn a_woken_lent_thread_asks_its_owner_again() {
     let pool = Pool::taking("test-woken", Closures, 0, IDLE, || None);

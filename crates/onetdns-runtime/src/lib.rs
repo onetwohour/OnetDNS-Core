@@ -546,16 +546,18 @@ impl Server {
         if let Some(socks) = udp_socks {
             *udp_addr = Some(socks[0].local_addr()?);
             let batch_size = udp::worker_batch_size(socks.len());
+            for sock in &socks {
+                sock.set_read_timeout(onetdns_core::udp::shared_read_timeout(cfg.poll_interval))?;
+            }
             let (roles, queues) = udp::roles(
-                &socks,
+                socks,
                 udp_sockets,
                 cfg.udp_reactor,
                 handler,
                 &workers.udp_drain,
             )?;
             workers.queues = queues;
-            for (i, (sock, reactor)) in socks.into_iter().zip(roles).enumerate() {
-                sock.set_read_timeout(onetdns_core::udp::shared_read_timeout(cfg.poll_interval))?;
+            for (i, reactor) in roles.into_iter().enumerate() {
                 let h = handler.clone();
                 let sd = stop.shutdown.clone();
                 let queue = workers.queues[i % workers.queues.len()].clone();
@@ -566,7 +568,7 @@ impl Server {
                     if pin {
                         sys::pin_to_core(i);
                     }
-                    udp::worker(sock, h, sd, batch_size, reactor, queue);
+                    udp::worker(h, sd, batch_size, reactor, queue);
                 })?;
                 if spare {
                     workers.spares.push(thread);
@@ -688,20 +690,21 @@ impl Workers {
         }
     }
 
-    /// Joins the workers that read the listening sockets, and the spares that end by the UDP drain
-    /// deadline. The rest finish the query they resolve without the socket, which their queues give
-    /// up then. Returns how many ended outside a request boundary.
+    /// Joins the acceptors, and the UDP workers that end by the drain deadline. The rest finish the
+    /// query they resolve without the socket, which their queues give up then once no worker reads
+    /// it. Returns how many ended outside a request boundary.
     fn stop_reading(&mut self, stop: &tcp::ConnectionStop, udp_addr: Option<SocketAddr>) -> usize {
         self.signal(stop);
         if onetdns_core::udp::shared_read_timeout(Duration::ZERO).is_none() {
             if let Some(addr) = udp_addr {
-                wake_udp_workers(&self.udp, addr);
+                wake_udp_workers(&self.queues, addr);
             }
         }
-        let mut panicked = joined_with_panic(self.udp.drain(..).chain(self.acceptors.drain(..)));
+        let mut panicked = joined_with_panic(self.acceptors.drain(..));
         let until = self.udp_drain.get().copied().unwrap_or_else(Instant::now);
-        panicked += joined_by(std::mem::take(&mut self.spares), until);
-        // Only the readers hold queries, so with them gone no queue starts another spare.
+        let mut udp = std::mem::take(&mut self.udp);
+        udp.append(&mut self.spares);
+        panicked += joined_by(udp, until);
         for queue in self.queues.drain(..) {
             panicked += queue.close(Some(until));
             queue.work().release();
@@ -739,13 +742,10 @@ fn joined_by(threads: Vec<JoinHandle<()>>, until: Instant) -> usize {
     joined_with_panic(threads.into_iter().filter(JoinHandle::is_finished))
 }
 
-fn wake_udp_workers(handles: &[JoinHandle<()>], addr: SocketAddr) {
-    let running = || {
-        handles
-            .iter()
-            .filter(|handle| !handle.is_finished())
-            .count()
-    };
+/// Wakes the workers reading the UDP sockets until none does; one resolving without the socket
+/// needs no wake-up.
+fn wake_udp_workers(queues: &[Arc<udp::Fallbacks>], addr: SocketAddr) {
+    let running = || queues.iter().map(|queue| queue.work().readers()).sum();
     if onetdns_core::udp::wake_readers(addr, running).is_err() {
         onetdns_core::error!(event = "server.udp_wake_failed", %addr, "Could not open the socket used to wake UDP workers; shutdown waits until each worker receives its next query");
     }

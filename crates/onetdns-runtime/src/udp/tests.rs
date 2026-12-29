@@ -253,7 +253,13 @@ fn a_full_reactor_waits_for_room_instead_of_spinning() {
         submitted: AtomicU64::new(0),
     });
     let shutdown = Arc::new(AtomicBool::new(false));
-    let queue = fallbacks(&sock, 1, handler.clone(), &Arc::default()).unwrap();
+    let queue = fallbacks(
+        sock.try_clone().unwrap(),
+        1,
+        handler.clone(),
+        &Arc::default(),
+    )
+    .unwrap();
     let worker = std::thread::spawn({
         let (handler, shutdown) = (handler.clone(), shutdown.clone());
         move || reactor_worker(&sock, handler.as_ref(), &shutdown, &queue)
@@ -331,7 +337,13 @@ fn the_drain_lasts_while_the_reactor_has_work() {
         shutdown: shutdown.clone(),
         drained: AtomicU64::new(0),
     });
-    let queue = fallbacks(&sock, 1, handler.clone(), &Arc::default()).unwrap();
+    let queue = fallbacks(
+        sock.try_clone().unwrap(),
+        1,
+        handler.clone(),
+        &Arc::default(),
+    )
+    .unwrap();
     let worker = std::thread::spawn({
         let (handler, shutdown) = (handler.clone(), shutdown.clone());
         move || reactor_worker(&sock, handler.as_ref(), &shutdown, &queue)
@@ -348,6 +360,12 @@ fn the_drain_lasts_while_the_reactor_has_work() {
         stopped.elapsed() < DRAIN_LIMIT,
         "할 일이 끝났는데 비우기 시한까지 기다렸습니다"
     );
+}
+
+thread_local! {
+    /// Servers bound on this thread start no spare, so a reader with no worker lent to its queue
+    /// resolves what it holds itself.
+    pub(super) static WITHOUT_SPARES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// A server whose `workers` workers all read one loopback socket, and a client for it.
@@ -734,7 +752,7 @@ fn answer_or_hold_from(
 fn a_held_query_is_answered_by_a_started_spare() {
     let handler = Arc::new(SlowFallback::default());
     let sock = onetdns_core::udp::bind(LOOPBACK).unwrap();
-    let fallbacks = fallbacks(&sock, 1, handler.clone(), &Arc::default()).unwrap();
+    let fallbacks = fallbacks(sock, 1, handler.clone(), &Arc::default()).unwrap();
     let client = loopback_client();
     let mut writer = Writer::with_limit(SERVER_UDP_MAX);
     let query = query_wire(1, "fast.example");
@@ -755,30 +773,32 @@ fn a_held_query_is_answered_by_a_started_spare() {
 
 #[test]
 /// While every spare is busy the queue holds no more than its share of the socket's receive buffer,
-/// as the kernel would, and counts what it drops; a reader no spare can serve resolves the query
-/// itself.
+/// as the kernel would, and counts what it drops. A reader no spare can serve holds the query for
+/// itself, to resolve once it has let go of the socket.
 fn fallbacks_beyond_the_receive_buffer_are_dropped() {
     let handler = Arc::new(SlowFallback::default());
     let sock = onetdns_core::udp::bind(LOOPBACK).unwrap();
     let slow = query_wire(1, "slow.example");
-    let spares = Spares {
-        sock: RwLock::new(Some(sock.try_clone().unwrap())),
-        handler: handler.clone(),
-        drain_until: Arc::default(),
-    };
+    let spares = Spares::new(sock, handler.clone(), Arc::default());
     let fallbacks = Pool::without_extras("test-fallbacks", spares, Fallback::bytes(slow.len()));
     let client = loopback_client();
     let mut writer = Writer::with_limit(SERVER_UDP_MAX);
     assert!(
-        answer_or_hold_from(
+        !answer_or_hold_from(
             &handler,
             &query_wire(2, "fast.example"),
             &client,
             &mut writer,
             &fallbacks
         ),
-        "받을 spare 가 없는데 리더가 직접 풀지 않았습니다"
+        "받을 spare 가 없는데 리더가 소켓을 쥔 채 질의를 풀었습니다"
     );
+    serve_owed(&fallbacks);
+    let mut wire = [0u8; 512];
+    let (n, _) = client
+        .recv_from(&mut wire)
+        .expect("리더가 맡아 둔 질의에 답하지 않았습니다");
+    assert_eq!(Message::parse(&wire[..n]).unwrap().header.id, 2);
 
     let stay = Arc::new(AtomicBool::new(true));
     let lent = std::thread::spawn({
@@ -833,10 +853,8 @@ fn fallbacks_beyond_the_receive_buffer_are_dropped() {
 fn a_held_query_is_dropped_once_the_drain_limit_passes() {
     let sock = onetdns_core::udp::bind(LOOPBACK).unwrap();
     let handler = Arc::new(SlowFallback::default());
-    let spares = |until: &Arc<OnceLock<Instant>>| Spares {
-        sock: RwLock::new(Some(sock.try_clone().unwrap())),
-        handler: handler.clone(),
-        drain_until: until.clone(),
+    let spares = |until: &Arc<OnceLock<Instant>>| {
+        Spares::new(sock.try_clone().unwrap(), handler.clone(), until.clone())
     };
     let at = |until: Instant| Arc::new(OnceLock::from(until));
     let client = loopback_client();
@@ -896,62 +914,68 @@ fn a_held_query_is_dropped_once_the_drain_limit_passes() {
 }
 
 #[test]
-/// A reader no spare can serve resolves the query itself by the drain deadline, as a spare would:
-/// an answer the deadline passes while it resolves is dropped, and so is a query read after it.
-fn a_reader_resolving_a_query_itself_keeps_the_drain_deadline() {
-    let handler = Arc::new(SlowFallback::default());
-    let sock = onetdns_core::udp::bind(LOOPBACK).unwrap();
-    let until = Arc::new(OnceLock::new());
-    let spares = Spares {
-        sock: RwLock::new(Some(sock.try_clone().unwrap())),
-        handler: handler.clone(),
-        drain_until: until.clone(),
+/// A reader no spare serves answers what it held for itself, and resolves it without its handle on
+/// the socket: a stop leaves it at the drain deadline as it leaves a spare, the port is free, and
+/// the answer never goes out.
+fn a_reader_resolving_what_it_held_is_left_behind() {
+    let modes = if cfg!(unix) {
+        vec![false, true]
+    } else {
+        vec![false]
     };
-    let fallbacks = Pool::without_extras("test-fallbacks", spares, 0);
-    let client = loopback_client();
-    let mut writer = Writer::with_limit(SERVER_UDP_MAX);
-    let slow = query_wire(1, "slow.example");
-    let dropped = fallbacks_dropped();
-    std::thread::scope(|scope| {
-        let reader =
-            scope.spawn(|| answer_or_hold_from(&handler, &slow, &client, &mut writer, &fallbacks));
+    for reactor in modes {
+        let handler = Arc::new(SlowFallback::default());
+        WITHOUT_SPARES.set(true);
+        let (server, client, addr) = server(handler.clone(), 1, reactor);
+        WITHOUT_SPARES.set(false);
+        client
+            .send_to(&query_wire(1, "fast.example"), addr)
+            .unwrap();
+        let mut wire = [0u8; 512];
+        let answered = client.recv_from(&mut wire);
+        assert!(
+            answered.is_ok(),
+            "리액터 {reactor}: 리더가 맡아 둔 질의에 답하지 않았습니다"
+        );
+        client
+            .send_to(&query_wire(2, "slow.example"), addr)
+            .unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         while handler.entered.load(Ordering::SeqCst) == 0 {
             assert!(
                 Instant::now() < deadline,
-                "리더가 질의를 직접 풀지 않았습니다"
+                "리액터 {reactor}: 리더가 질의를 풀지 않았습니다"
             );
             std::thread::sleep(Duration::from_millis(1));
         }
-        until.set(Instant::now()).unwrap();
+        let dropped = fallbacks_dropped();
+        let stopped = Instant::now();
+        server.shutdown();
+        let took = stopped.elapsed();
+        let rebound = onetdns_core::udp::bind(addr);
         handler.open();
+        client
+            .set_read_timeout(Some(Duration::from_millis(300)))
+            .unwrap();
+        let late = client.recv_from(&mut wire);
         assert!(
-            !reader.join().unwrap(),
-            "해석하는 사이 유예가 지난 답을 보내려 했습니다"
+            took < DRAIN_LIMIT + Duration::from_millis(500),
+            "리액터 {reactor}: 멈춤이 {took:?} 걸렸습니다"
         );
-    });
-    assert!(
-        fallbacks_dropped() > dropped,
-        "해석하는 사이 유예가 지난 답을 세지 않았습니다"
-    );
-    let dropped = fallbacks_dropped();
-    assert!(!answer_or_hold_from(
-        &handler,
-        &slow,
-        &client,
-        &mut writer,
-        &fallbacks
-    ));
-    assert_eq!(
-        handler.entered.load(Ordering::SeqCst),
-        1,
-        "유예가 지난 질의를 해석했습니다"
-    );
-    assert!(
-        fallbacks_dropped() > dropped,
-        "유예가 지나 버린 질의를 세지 않았습니다"
-    );
-    assert_eq!(fallbacks.close(None), 0);
+        assert!(
+            rebound.is_ok(),
+            "리액터 {reactor}: 기한이 지나도 소켓을 놓지 않았습니다: {rebound:?}"
+        );
+        assert!(late.is_err(), "리액터 {reactor}: 기한 뒤에 답했습니다");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while fallbacks_dropped() == dropped {
+            assert!(
+                Instant::now() < deadline,
+                "리액터 {reactor}: 기한 뒤에 버린 답을 세지 않았습니다"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
 }
 
 #[test]

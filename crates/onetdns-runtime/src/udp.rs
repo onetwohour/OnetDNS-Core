@@ -6,7 +6,7 @@
 #[cfg(not(target_os = "linux"))]
 use std::io::ErrorKind;
 use std::net::UdpSocket;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, PoisonError, RwLock, RwLockReadGuard};
 #[cfg(not(target_os = "linux"))]
 use std::time::Duration;
@@ -102,19 +102,22 @@ impl Reactor {
 /// `sys::fan_out_udp` deals them, and the queues worker `i` takes as `queues[i % queues.len()]`.
 /// While a reactor runs only the first worker on a socket reads it, and the others are its spares;
 /// otherwise every worker reads. Each reader holds into a queue of its own, so readers share no
-/// lock, and the queues of a socket split its receive buffer.
+/// lock, and the queues of a socket split its receive buffer. The queues keep the handles their
+/// workers read through and close the rest.
 pub(crate) fn roles<H: Handler>(
-    socks: &[UdpSocket],
+    socks: Vec<UdpSocket>,
     sockets: usize,
     reactor: bool,
     handler: &Arc<H>,
     drain_until: &Arc<OnceLock<Instant>>,
 ) -> std::io::Result<(Vec<Reactor>, Vec<Arc<Fallbacks>>)> {
     let reactor = cfg!(unix) && reactor;
-    let readers = if reactor { sockets } else { socks.len() };
+    let workers = socks.len();
+    let readers = if reactor { sockets } else { workers };
     let share = readers.div_ceil(sockets);
-    let queues = socks[..readers]
-        .iter()
+    let queues = socks
+        .into_iter()
+        .take(readers)
         .map(|sock| fallbacks(sock, share, handler.clone(), drain_until))
         .collect::<std::io::Result<_>>()?;
     #[cfg(unix)]
@@ -125,15 +128,18 @@ pub(crate) fn roles<H: Handler>(
     };
     #[cfg(not(unix))]
     let role = |_| Reactor::Off;
-    Ok(((0..socks.len()).map(role).collect(), queues))
+    Ok(((0..workers).map(role).collect(), queues))
 }
 
 /// In a reactor server the worker switches loops whenever the handler's answer changes. That
 /// answer changes when the config is replaced, so reading it once at thread start would keep
 /// queries away from a reactor enabled later. A spare with nothing to resolve waits without a
 /// period: the reactor loop wakes it when it stops, and so does the server's stop.
+///
+/// Every worker reads through its queue's handle on the socket, and resolves what it held for
+/// itself only after letting go of it, so the stop takes the socket back at the drain deadline
+/// from any worker still resolving.
 pub fn worker<H: Handler>(
-    sock: UdpSocket,
     handler: Arc<H>,
     shutdown: Arc<AtomicBool>,
     batch_size: usize,
@@ -141,42 +147,52 @@ pub fn worker<H: Handler>(
     fallbacks: Arc<Fallbacks>,
 ) {
     let handler = handler.as_ref();
+    let spares = fallbacks.work();
     #[cfg(unix)]
     if !matches!(reactor, Reactor::Off) {
-        // A spare reads through its queue's handle on the socket, which the stop takes back from a
-        // spare still resolving at the drain deadline.
-        let own = matches!(reactor, Reactor::Drive).then_some(sock);
         while !shutdown.load(Ordering::Relaxed) {
-            if !handler.reactor_active() {
-                let shared;
-                let sock = match &own {
-                    Some(sock) => sock,
-                    None => {
-                        shared = fallbacks.work().socket();
-                        match shared.as_ref() {
-                            Some(sock) => sock,
-                            None => return,
-                        }
-                    }
-                };
-                read(sock, handler, &shutdown, batch_size, &fallbacks, || {
-                    handler.reactor_active()
+            let open = if !handler.reactor_active() {
+                spares.read_with(&shutdown, |sock| {
+                    read(sock, handler, &shutdown, batch_size, &fallbacks, || {
+                        handler.reactor_active()
+                    });
+                })
+            } else if matches!(reactor, Reactor::Drive) {
+                let open = spares.read_with(&shutdown, |sock| {
+                    reactor_worker(sock, handler, &shutdown, &fallbacks);
                 });
-            } else if let Some(sock) = &own {
-                reactor_worker(sock, handler, &shutdown, &fallbacks);
                 // So the spares see at once that the reactor loop stopped.
                 fallbacks.wake();
+                open
             } else {
-                let mut writer = fallbacks.work().local();
+                let mut writer = spares.local();
                 fallbacks.serve(&mut writer, || {
                     !shutdown.load(Ordering::Relaxed) && handler.reactor_active()
                 });
+                true
+            };
+            if !open {
+                return;
             }
+            serve_owed(&fallbacks);
         }
         return;
     }
     let _ = reactor;
-    read(&sock, handler, &shutdown, batch_size, &fallbacks, || false);
+    while spares.read_with(&shutdown, |sock| {
+        read(sock, handler, &shutdown, batch_size, &fallbacks, || false);
+    }) {
+        serve_owed(&fallbacks);
+    }
+}
+
+/// Resolves what a worker held for itself while no spare could take it, without a handle on the
+/// socket, so a stop leaves it at the drain deadline as it leaves a spare.
+fn serve_owed(fallbacks: &Fallbacks) {
+    if fallbacks.work().owed.swap(false, Ordering::Relaxed) {
+        let mut writer = fallbacks.work().local();
+        fallbacks.serve(&mut writer, || false);
+    }
 }
 
 static FALLBACKS_DROPPED: AtomicU64 = AtomicU64::new(0);
@@ -189,8 +205,8 @@ pub fn fallbacks_dropped() -> u64 {
 
 /// The queries a reader leaves to the synchronous path until a spare takes them. The synchronous
 /// path may wait on an upstream, and a reader that waited along would leave its socket unread. The
-/// spares are the socket's other workers while its reactor runs, and threads the pool starts while
-/// none is free.
+/// spares are the socket's other workers while its reactor runs, threads the pool starts while none
+/// is free, and the reader itself, once it has let go of the socket, while the pool can start none.
 pub(crate) type Fallbacks = Pool<Spares>;
 
 /// What the spares of a reader do with the queries it held: resolve each as the synchronous loop
@@ -203,11 +219,47 @@ pub(crate) struct Spares {
     /// Set by the server's stop, the same for every queue; what is held or answered past it is
     /// dropped.
     drain_until: Arc<OnceLock<Instant>>,
+    /// Queries wait that were held while no thread served the queue, for a worker to resolve.
+    owed: AtomicBool,
+    /// The workers reading the socket, which a stop wakes where a receive has no timeout.
+    readers: AtomicUsize,
 }
 
 impl Spares {
+    pub(crate) fn new(
+        sock: UdpSocket,
+        handler: Arc<dyn Handler>,
+        drain_until: Arc<OnceLock<Instant>>,
+    ) -> Self {
+        Self {
+            sock: RwLock::new(Some(sock)),
+            handler,
+            drain_until,
+            owed: AtomicBool::new(false),
+            readers: AtomicUsize::new(0),
+        }
+    }
+
     fn socket(&self) -> RwLockReadGuard<'_, Option<UdpSocket>> {
         self.sock.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Runs `read` on the socket unless the stop has begun or taken the handle back, when this
+    /// returns false. Counted among the readers meanwhile.
+    fn read_with(&self, shutdown: &AtomicBool, read: impl FnOnce(&UdpSocket)) -> bool {
+        let sock = self.socket();
+        self.readers.fetch_add(1, Ordering::SeqCst);
+        // Only after counting itself, so a stop that counted no reader is one this sees.
+        let open = sock.as_ref().filter(|_| !shutdown.load(Ordering::SeqCst));
+        if let Some(sock) = open {
+            read(sock);
+        }
+        self.readers.fetch_sub(1, Ordering::SeqCst);
+        open.is_some()
+    }
+
+    pub(crate) fn readers(&self) -> usize {
+        self.readers.load(Ordering::SeqCst)
     }
 
     /// Closes this queue's handle on the socket, once the spares that will still answer are done.
@@ -295,21 +347,21 @@ impl Work for Spares {
 /// memory the kernel would have spent on the datagrams it holds had they stayed unread, so a full
 /// queue drops what arrives as a full buffer would.
 fn fallbacks(
-    sock: &UdpSocket,
+    sock: UdpSocket,
     share: usize,
     handler: Arc<dyn Handler>,
     drain_until: &Arc<OnceLock<Instant>>,
 ) -> std::io::Result<Arc<Fallbacks>> {
-    let capacity = onetdns_core::udp::receive_buffer(sock)? / share;
-    let spares = Spares {
-        sock: RwLock::new(Some(sock.try_clone()?)),
-        handler,
-        drain_until: drain_until.clone(),
-    };
+    let capacity = onetdns_core::udp::receive_buffer(&sock)? / share;
+    let spares = Spares::new(sock, handler, drain_until.clone());
+    #[cfg(test)]
+    if tests::WITHOUT_SPARES.get() {
+        return Ok(Pool::without_extras("onetdns-udp-spare", spares, capacity));
+    }
     Ok(Pool::new("onetdns-udp-spare", spares, capacity))
 }
 
-/// Reads the socket until `leave` returns true.
+/// Reads the socket until `leave` returns true, or a query waits that the worker held for itself.
 fn read<H: Handler>(
     sock: &UdpSocket,
     handler: &H,
@@ -318,6 +370,7 @@ fn read<H: Handler>(
     fallbacks: &Arc<Fallbacks>,
     leave: impl Fn() -> bool,
 ) {
+    let leave = || leave() || fallbacks.work().owed.load(Ordering::Relaxed);
     #[cfg(target_os = "linux")]
     batch::worker(sock, handler, shutdown, batch_size, fallbacks, leave);
     #[cfg(not(target_os = "linux"))]
@@ -354,8 +407,8 @@ fn read_datagram<H: Handler>(
 }
 
 /// Answers what waits on no upstream and holds the rest for a spare: resolving it here would leave
-/// the socket unread while it waits. Resolves it here, as a spare would, only when no spare can
-/// take it.
+/// the socket unread while it waits. With no spare to take it, holds it for this worker, which
+/// resolves it once it has let go of the socket ([`serve_owed`]).
 fn answer_or_hold<H: Handler>(
     handler: &H,
     packet: &[u8],
@@ -370,20 +423,20 @@ fn answer_or_hold<H: Handler>(
         crate::WireDisposition::Drop => return false,
         crate::WireDisposition::Fallback => {}
     }
-    let held = fallbacks.submit_with(Fallback::bytes(packet.len()), || Fallback {
+    let bytes = Fallback::bytes(packet.len());
+    let held = match fallbacks.submit_with(bytes, || Fallback {
         packet: packet.into(),
         src: ctx.src,
-    });
-    match held {
-        Ok(()) => false,
-        Err(Refused::Full(_)) => {
-            FALLBACKS_DROPPED.fetch_add(1, Ordering::Relaxed);
-            false
-        }
-        Err(Refused::Unserved(_)) => fallbacks
-            .work()
-            .answer(handler, packet, ctx.src, now, writer),
+    }) {
+        Err(Refused::Unserved(query)) => fallbacks
+            .hold_with(bytes, query)
+            .map(|()| fallbacks.work().owed.store(true, Ordering::Relaxed)),
+        held => held,
+    };
+    if held.is_err() {
+        FALLBACKS_DROPPED.fetch_add(1, Ordering::Relaxed);
     }
+    false
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -516,7 +569,7 @@ fn reactor_worker<H: Handler>(
     let mut outq: Vec<(std::net::SocketAddr, Vec<u8>)> = Vec::new();
 
     while !shutdown.load(Ordering::Relaxed) {
-        if !handler.reactor_active() {
+        if !handler.reactor_active() || fallbacks.work().owed.load(Ordering::Relaxed) {
             return;
         }
         fds.clear();

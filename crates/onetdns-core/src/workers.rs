@@ -387,6 +387,23 @@ impl<W: Work> Pool<W> {
         Ok(())
     }
 
+    /// Queues a job `submit_with` gave back as unserved, for its owner to run by lending a thread
+    /// with [`Pool::serve`]. Refused as full when `bytes` more do not fit or the pool has closed.
+    pub fn hold_with<F>(&self, bytes: usize, make: F) -> Result<(), Refused<F>>
+    where
+        F: FnOnce() -> W::Job,
+    {
+        let mut state = self.lock();
+        if state.closed || state.bytes.saturating_add(bytes) > self.capacity {
+            return Err(Refused::Full(make));
+        }
+        state.bytes += bytes;
+        state.jobs.push(None, make(), bytes);
+        drop(state);
+        self.ready.notify_one();
+        Ok(())
+    }
+
     /// `submit_with` for a job already built, counted as its inline size.
     pub fn submit(self: &Arc<Self>, job: W::Job) -> Result<(), Refused<W::Job>> {
         self.submit_with(std::mem::size_of::<W::Job>(), || job)
