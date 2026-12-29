@@ -10,10 +10,7 @@ use crate::frame::{
 use crate::hpack::{encode_field, Decoder};
 use crate::server::{StackStr, MAX_DNS_MESSAGE};
 use crate::wire::{payload_len, strip_headers, strip_padding};
-use crate::{
-    age_seconds, is_connection_specific_field, valid_header_field, valid_trailer_field, Fields,
-    H2Error,
-};
+use crate::{valid_trailer_field, Fields, H2Error, ResponseHead};
 
 /// The media type a POST carries, the one a 200 response must carry back, and the body cap. A GET
 /// without a response media type takes any.
@@ -62,92 +59,15 @@ const MAX_STREAM_ID: u32 = 0x7fff_ffff;
 /// allow at least this many, so opening no more is never refused for it.
 const STREAMS_BEFORE_SETTINGS: u32 = 100;
 
-/// What the header section of a response says about it.
-struct ResponseHead {
-    status: u16,
-    length: Option<usize>,
-    /// Seconds an HTTP cache held the response; of several Age fields, the largest.
-    age: u32,
-}
-
-/// Reads a response's status, content length and age a field at a time.
-#[derive(Default)]
-struct HeadReader {
-    status: Option<u16>,
-    length: Option<usize>,
-    age: u32,
-    content_types: usize,
-    expected_type: bool,
-    regular_seen: bool,
-}
-
-impl HeadReader {
-    /// Takes the next field; false if it breaks a rule.
-    fn field(&mut self, name: &[u8], value: &[u8], payload: Payload) -> bool {
-        if !valid_header_field(name, value) {
-            return false;
-        }
-        if name.starts_with(b":") {
-            if self.regular_seen || name != b":status" || self.status.is_some() {
-                return false;
-            }
-            if value.len() != 3 || !value.iter().all(u8::is_ascii_digit) {
-                return false;
-            }
-            let parsed = ((value[0] - b'0') as u16) * 100
-                + ((value[1] - b'0') as u16) * 10
-                + (value[2] - b'0') as u16;
-            if !(100..=599).contains(&parsed) || parsed == 101 {
-                return false;
-            }
-            self.status = Some(parsed);
-            return true;
-        }
-
-        self.regular_seen = true;
-        if is_connection_specific_field(name) || name == b"te" {
-            return false;
-        }
-        if name == b"content-length" {
-            if value.is_empty() || !value.iter().all(u8::is_ascii_digit) {
-                return false;
-            }
-            let parsed = std::str::from_utf8(value)
-                .ok()
-                .and_then(|text| text.parse().ok());
-            let Some(length) = parsed else {
-                return false;
-            };
-            return self.length.replace(length).is_none();
-        }
-        if name == b"content-type" {
-            self.content_types += 1;
-            self.expected_type = payload
-                .response_type
-                .is_none_or(|media_type| value.eq_ignore_ascii_case(media_type.as_bytes()));
-        } else if name == b"age" {
-            self.age = self.age.max(age_seconds(value));
-        }
-        true
-    }
-
-    /// The head once every field is in; only a 200, whose body is read, must be typed and fit.
-    fn finish(self, payload: Payload) -> Option<ResponseHead> {
-        let status = self.status?;
-        let typed = match payload.response_type {
-            Some(_) => self.content_types == 1 && self.expected_type,
-            None => self.content_types <= 1,
-        };
-        let oversized = self.length.is_some_and(|length| length > payload.max_body);
-        if status == 200 && (!typed || oversized) {
-            return None;
-        }
-        Some(ResponseHead {
-            status,
-            length: self.length,
-            age: self.age,
-        })
-    }
+/// The status of a response whose head is all in; only a 200, whose body is read, must be typed
+/// and fit.
+fn final_status(head: &ResponseHead, payload: Payload) -> Option<u16> {
+    let status = head.status()?;
+    let fits = head.typed()
+        && head
+            .length()
+            .is_none_or(|length| length <= payload.max_body);
+    (status != 200 || fits).then_some(status)
 }
 
 /// A body that differs from the announced length is a protocol error.
@@ -644,29 +564,28 @@ impl H2Connection {
                 }
             }
             Phase::Head => {
-                let mut reader = HeadReader::default();
+                let mut head = ResponseHead::new(payload.response_type);
                 let valid = self
                     .dec
                     .decode_each(block, &mut self.fields, |name, value| {
-                        reader.field(name, value, payload)
+                        head.field(name, value)
                     });
-                let head = reader
-                    .finish(payload)
+                let status = final_status(&head, payload)
                     .filter(|_| valid == Some(true))
                     .ok_or(H2Error::Protocol)?;
-                match head.status {
+                match status {
                     // An interim response only delays the final one: it has no body and does not
                     // end the stream.
                     100..=199 if end_stream => return Err(H2Error::Protocol),
                     100..=199 => return Ok(()),
                     200 if end_stream => H2Response::Body {
-                        body: complete_body(Vec::new(), head.length)?,
-                        age: head.age,
+                        body: complete_body(Vec::new(), head.length())?,
+                        age: head.age(),
                     },
                     200 => {
                         open.phase = Phase::Body {
-                            length: head.length,
-                            age: head.age,
+                            length: head.length(),
+                            age: head.age(),
                             body: Vec::new(),
                         };
                         return Ok(());

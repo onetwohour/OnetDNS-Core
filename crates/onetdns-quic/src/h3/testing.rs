@@ -1,7 +1,7 @@
 //! Client and server pairs and header sections that the tests of several modules share.
 
 use crate::conn::Connection;
-use crate::h3::control::{our_settings, UNI_CONTROL};
+use crate::h3::control::UNI_CONTROL;
 use crate::h3::{
     encode_frame, H3Client, H3Connection, FRAME_DATA, FRAME_HEADERS, FRAME_SETTINGS,
     PEER_UNI_STREAMS,
@@ -127,6 +127,6 @@ pub(super) fn send_second_control_stream(conn: &mut Connection) {
     let id = conn.open_uni_stream().unwrap();
     let mut data = Vec::new();
     varint::write(&mut data, UNI_CONTROL);
-    encode_frame(&mut data, FRAME_SETTINGS, &our_settings());
+    encode_frame(&mut data, FRAME_SETTINGS, &[]);
     conn.send_stream(id, &data, false).unwrap();
 }

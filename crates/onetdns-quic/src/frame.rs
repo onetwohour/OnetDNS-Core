@@ -822,7 +822,7 @@ mod tests {
 
     #[test]
     fn quic_parsers_no_panic_on_adversarial_input() {
-        use crate::qpack::Decoder as QpackDecoder;
+        let mut fields = onetdns_http2::Fields::default();
         let mut seed: u32 = 0x1357_9bdf;
         let mut rng = || {
             seed ^= seed << 13;
@@ -835,7 +835,7 @@ mod tests {
             let v: Vec<u8> = (0..len).map(|_| (rng() & 0xff) as u8).collect();
             let _ = parse(&v);
             let _ = crate::varint::read(&v);
-            let _ = QpackDecoder::default().decode_field_section(&v);
+            let _ = crate::qpack::decode(&v, &mut fields, |_| true);
             let _ = crate::h3::parse_frames(&v);
             let _ = crate::params::TransportParams::decode(&v);
         }

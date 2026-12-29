@@ -95,10 +95,10 @@ impl<C: ServerConn> ConnEntry<C> {
     }
 
     /// The stream data the peer may have sent that the connection has not taken: a query as large
-    /// as `largest` allows on each of `open` streams, and never less than the largest request a
-    /// stream may carry on top of the `unfinished` ones. The room a request holds comes back only
-    /// once it is whole, so requests that each sent part of themselves could otherwise fill the
-    /// window and none of them finish.
+    /// as `largest` allows on each of `open` streams, and never less than one request more
+    /// ([`ServerConn::REQUEST_BYTES`]) on top of the `unfinished` ones. The room a request holds
+    /// comes back only once it is whole, so requests that each sent part of themselves could
+    /// otherwise fill the window and none of them finish.
     pub(super) fn data_room(open: u64, largest: Largest, unfinished: u64) -> u64 {
         open.saturating_mul(largest.query_bytes() as u64)
             .max(unfinished.saturating_add(C::REQUEST_BYTES as u64))

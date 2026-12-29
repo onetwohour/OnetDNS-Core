@@ -36,6 +36,14 @@ pub(super) fn frame_header_len(frame_type: u64, payload_len: usize) -> usize {
     varint::len(frame_type) + varint::len(payload_len as u64)
 }
 
+/// The type and payload length of the frame at the start of `buf`, and the bytes they take; None
+/// when they are cut short.
+pub(super) fn frame_header(buf: &[u8]) -> Option<(u64, u64, usize)> {
+    let (frame_type, type_len) = varint::read(buf)?;
+    let (len, len_len) = varint::read(buf.get(type_len..)?)?;
+    Some((frame_type, len, type_len + len_len))
+}
+
 /// The frames in a buffer as type and payload, read in place. Stops before a frame that is cut
 /// short, so stream data that arrives in pieces leaves its partial frame unread.
 #[derive(Clone)]
@@ -58,9 +66,7 @@ impl<'a> Iterator for Frames<'a> {
     type Item = (u64, &'a [u8]);
 
     fn next(&mut self) -> Option<Self::Item> {
-        let (frame_type, type_len) = varint::read(self.unread)?;
-        let (len, len_len) = varint::read(self.unread.get(type_len..)?)?;
-        let start = type_len + len_len;
+        let (frame_type, len, start) = frame_header(self.unread)?;
         let end = start.checked_add(usize::try_from(len).ok()?)?;
         let payload = self.unread.get(start..end)?;
         self.unread = &self.unread[end..];

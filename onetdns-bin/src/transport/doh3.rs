@@ -368,9 +368,8 @@ mod tests {
         {
             match kind {
                 h3::FRAME_HEADERS => {
-                    let mut decoder = qpack::Decoder::default();
-                    let fields = decoder
-                        .decode_field_section(payload)
+                    let mut fields = onetdns_http2::Fields::default();
+                    qpack::decode(payload, &mut fields, |_| true)
                         .expect("응답 헤더를 읽지 못했습니다");
                     if let Some(value) = fields.get(b":status") {
                         status = String::from_utf8_lossy(value).into_owned();

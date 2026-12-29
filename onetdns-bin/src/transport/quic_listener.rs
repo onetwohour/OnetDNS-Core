@@ -42,8 +42,10 @@ pub(crate) trait ServerConn {
     fn from_quic(conn: Connection) -> Self;
     fn set_now(&mut self, now_ms: u64);
     fn on_timeout(&mut self, now_ms: u64);
-    /// See [`Connection::recv_datagram`]. After an error the connection is unusable.
-    fn recv_datagram(&mut self, datagram: &mut [u8]) -> Result<(), QuicError>;
+    /// See [`Connection::recv_datagram`]. `room` is what the connection may grow by, which only
+    /// DoH3 needs: header compression lets a request take more room than its bytes. After an error
+    /// the connection is unusable.
+    fn recv_datagram(&mut self, datagram: &mut [u8], room: usize) -> Result<(), QuicError>;
     /// See [`Connection::next_datagram`].
     fn next_datagram(&mut self, out: &mut Vec<u8>) -> bool;
     fn is_closed(&self) -> bool;
@@ -55,7 +57,8 @@ pub(crate) trait ServerConn {
     fn retained_payload_bytes(&self) -> usize;
     /// What a stream the peer opens makes the connection keep at the least.
     const PEER_STREAM_BYTES: usize;
-    /// The most stream data one request takes.
+    /// Stream data for one request with the largest DNS message; for DoH3 the message alone, since
+    /// its headers have no bound.
     const REQUEST_BYTES: usize;
     /// The unidirectional streams the peer may have open.
     const PEER_UNI_STREAMS: u64;
@@ -79,7 +82,7 @@ impl ServerConn for Connection {
     fn on_timeout(&mut self, now_ms: u64) {
         Connection::on_timeout(self, now_ms);
     }
-    fn recv_datagram(&mut self, datagram: &mut [u8]) -> Result<(), QuicError> {
+    fn recv_datagram(&mut self, datagram: &mut [u8], _room: usize) -> Result<(), QuicError> {
         Connection::recv_datagram(self, datagram)
     }
     fn next_datagram(&mut self, out: &mut Vec<u8>) -> bool {
@@ -124,8 +127,8 @@ impl ServerConn for H3Connection {
     fn on_timeout(&mut self, now_ms: u64) {
         H3Connection::on_timeout(self, now_ms);
     }
-    fn recv_datagram(&mut self, datagram: &mut [u8]) -> Result<(), QuicError> {
-        H3Connection::recv_datagram(self, datagram)
+    fn recv_datagram(&mut self, datagram: &mut [u8], room: usize) -> Result<(), QuicError> {
+        H3Connection::recv_datagram(self, datagram, room)
     }
     fn next_datagram(&mut self, out: &mut Vec<u8>) -> bool {
         H3Connection::next_datagram(self, out)
@@ -143,7 +146,7 @@ impl ServerConn for H3Connection {
         H3Connection::retained_payload_bytes(self)
     }
     const PEER_STREAM_BYTES: usize = H3Connection::PEER_STREAM_BYTES;
-    const REQUEST_BYTES: usize = H3Connection::MAX_REQUEST_BYTES;
+    const REQUEST_BYTES: usize = onetdns_http2::server::MAX_DNS_MESSAGE;
     const PEER_UNI_STREAMS: u64 = onetdns_quic::h3::PEER_UNI_STREAMS;
     fn allow_peer_streams(&mut self, open: u64) {
         self.conn_mut().allow_peer_streams(open);
@@ -634,7 +637,8 @@ impl<S: QuicService> Listener<S> {
             }
         };
         conn.set_now(now_ms);
-        let received = conn.recv_datagram(bytes);
+        let room = entry.memory.room_with(ConnEntry::<S::Conn>::holds(conn));
+        let received = conn.recv_datagram(bytes, room);
         if let Some(diagnostic) = conn.take_diagnostic() {
             observe::record_quic_diagnostic(S::NAME, Some(entry.peer), diagnostic);
         }

@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use onetdns_core::memory::{extend_within, queue_room};
 use onetdns_http2::server::StackStr;
+use onetdns_http2::Fields;
 
 use super::control::Control;
 use super::message::{
@@ -13,7 +14,6 @@ use super::{
     close_on_stream_error, H3Error, H3_REQUEST_CANCELLED, H3_REQUEST_REJECTED, MAX_H3_STREAM_BUFFER,
 };
 use crate::conn::{Connection, QuicError, Role};
-use crate::qpack;
 
 /// What it holds grows with the requests in flight: a response each, up to the stream buffer limit,
 /// until the caller takes the result.
@@ -26,7 +26,8 @@ pub struct H3Client {
 
     ready: VecDeque<(u64, H3Response)>,
     control: Control,
-    decoder: qpack::Decoder,
+    /// Response heads are read a field at a time through it.
+    fields: Fields,
 
     /// Sent but unanswered. Requests at or above the server's GOAWAY ID are not processed; picking
     /// them from here lets the caller retry them on another connection.
@@ -42,7 +43,7 @@ impl H3Client {
             resp: HashMap::new(),
             ready: VecDeque::new(),
             control: Control::new(Role::Client),
-            decoder: qpack::Decoder::default(),
+            fields: Fields::default(),
             in_flight: HashSet::new(),
         }
     }
@@ -124,14 +125,16 @@ impl H3Client {
     /// One malformed response closes the connection: the next response from that upstream on it
     /// cannot be trusted either.
     fn try_extract(&mut self, id: u64, response: Vec<u8>) -> Result<(), QuicError> {
-        match extract_dns_response(&mut self.decoder, response) {
+        match extract_dns_response(&mut self.fields, response) {
             Extracted::Done(response) => {
                 self.in_flight.remove(&id);
                 self.ready.push_back((id, response));
                 Ok(())
             }
             Extracted::Fatal(error) => Err(error.into()),
-            Extracted::Bad | Extracted::Refused(_) => Err(H3Error::Message.into()),
+            Extracted::Bad | Extracted::Refused(_) | Extracted::Unpaid => {
+                Err(H3Error::Message.into())
+            }
         }
     }
 
@@ -143,7 +146,7 @@ impl H3Client {
     /// ExcessiveLoad when the final response headers have not arrived; a response of unknown status
     /// cannot be buffered past the limit.
     fn stop_oversized_response(&mut self, id: u64, received: &[u8]) -> Result<(), QuicError> {
-        let Some(status) = oversized_response_status(&mut self.decoder, received)? else {
+        let Some(status) = oversized_response_status(&mut self.fields, received)? else {
             return Err(H3Error::ExcessiveLoad.into());
         };
         self.in_flight.remove(&id);

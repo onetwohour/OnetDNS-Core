@@ -92,18 +92,108 @@ pub fn age_seconds(value: &[u8]) -> u32 {
 
 /// Trailers may not carry pseudo-headers, connection-specific fields, or TE. Their values are never
 /// used to read a DNS message.
-pub fn valid_trailer_section(fields: &Fields) -> bool {
-    fields
-        .iter()
-        .all(|(name, value)| valid_trailer_field(name, value))
-}
-
-/// A field [`valid_trailer_section`] allows.
-pub(crate) fn valid_trailer_field(name: &[u8], value: &[u8]) -> bool {
+pub fn valid_trailer_field(name: &[u8], value: &[u8]) -> bool {
     valid_header_field(name, value)
         && !name.starts_with(b":")
         && !is_connection_specific_field(name)
         && name != b"te"
+}
+
+/// A response head read a field at a time, by the rules HTTP/2 and HTTP/3 share: `:status` once
+/// and before every other field, no connection-specific field or TE, and one content-length.
+pub struct ResponseHead {
+    /// The content type a body must have, when one is asked for.
+    media: Option<&'static str>,
+    status: Option<u16>,
+    length: Option<usize>,
+    age: u32,
+    content_types: usize,
+    expected_type: bool,
+    regular_seen: bool,
+}
+
+impl ResponseHead {
+    pub fn new(media: Option<&'static str>) -> Self {
+        Self {
+            media,
+            status: None,
+            length: None,
+            age: 0,
+            content_types: 0,
+            expected_type: false,
+            regular_seen: false,
+        }
+    }
+
+    /// Takes the next field; false if it breaks a rule.
+    pub fn field(&mut self, name: &[u8], value: &[u8]) -> bool {
+        if !valid_header_field(name, value) {
+            return false;
+        }
+        if name.starts_with(b":") {
+            if self.regular_seen || name != b":status" || self.status.is_some() {
+                return false;
+            }
+            if value.len() != 3 || !value.iter().all(u8::is_ascii_digit) {
+                return false;
+            }
+            let parsed = ((value[0] - b'0') as u16) * 100
+                + ((value[1] - b'0') as u16) * 10
+                + (value[2] - b'0') as u16;
+            if !(100..=599).contains(&parsed) || parsed == 101 {
+                return false;
+            }
+            self.status = Some(parsed);
+            return true;
+        }
+
+        self.regular_seen = true;
+        if is_connection_specific_field(name) || name == b"te" {
+            return false;
+        }
+        if name == b"content-length" {
+            if value.is_empty() || !value.iter().all(u8::is_ascii_digit) {
+                return false;
+            }
+            let parsed = std::str::from_utf8(value)
+                .ok()
+                .and_then(|text| text.parse().ok());
+            let Some(length) = parsed else {
+                return false;
+            };
+            return self.length.replace(length).is_none();
+        }
+        if name == b"content-type" {
+            self.content_types += 1;
+            self.expected_type = self
+                .media
+                .is_none_or(|media| value.eq_ignore_ascii_case(media.as_bytes()));
+        } else if name == b"age" {
+            self.age = self.age.max(age_seconds(value));
+        }
+        true
+    }
+
+    pub fn status(&self) -> Option<u16> {
+        self.status
+    }
+
+    pub fn length(&self) -> Option<usize> {
+        self.length
+    }
+
+    /// Seconds an HTTP cache held the response; of several Age fields, the largest.
+    pub fn age(&self) -> u32 {
+        self.age
+    }
+
+    /// One content type, the one asked for; with none asked for, at most one.
+    pub fn typed(&self) -> bool {
+        match self.media {
+            Some(_) => self.content_types == 1 && self.expected_type,
+            None => self.content_types <= 1,
+        }
+    }
 }
 
 /// Makes room for `len` items in a buffer kept from use to use. It doubles as `Vec` does, but not

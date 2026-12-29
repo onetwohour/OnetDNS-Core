@@ -461,7 +461,10 @@ fn parsers_never_panic_on_malformed_input() {
             rec.run("quic", qq, || {
                 onetdns_quic::frame::frames(qq).for_each(drop);
                 let _ = onetdns_quic::varint::read(qq);
-                let _ = onetdns_quic::qpack::Decoder::default().decode_field_section(qq);
+                let _ =
+                    onetdns_quic::qpack::decode(qq, &mut onetdns_http2::Fields::default(), |_| {
+                        true
+                    });
                 let _ = onetdns_quic::h3::parse_frames(qq);
                 let _ = onetdns_quic::params::TransportParams::decode(qq);
             });

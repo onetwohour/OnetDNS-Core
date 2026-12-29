@@ -60,18 +60,65 @@ fn unfinished_requests_count_against_the_window() {
 }
 
 #[test]
-/// A request that has not ended keeps no more room than a request stream may carry, however its
-/// data is cut.
-fn an_unfinished_request_keeps_no_more_than_a_stream_carries() {
-    let (_, mut server) = h3_pair();
-    server.on_request(0, vec![0x5a; 70_000], false).unwrap();
-    server.on_request(0, vec![0x5a; 30_000], false).unwrap();
-    assert_eq!(server.buffered, 100_000);
-    assert!(
-        server.held <= H3Connection::MAX_REQUEST_BYTES,
-        "끝나지 않은 요청 100000 바이트가 {} 바이트를 쥡니다",
-        server.held
+/// The request it came in takes part of the room too, so a short header list on a long body may not
+/// fit either.
+fn a_request_whose_header_list_outgrows_the_room_is_rejected_unprocessed() {
+    let (mut client, mut server) = h3_pair();
+    pump_h3(&mut client, &mut server);
+    let request = |pad: &[u8], body: &[u8]| {
+        encode_message(
+            &[
+                (b":method", b"POST"),
+                (b":scheme", b"https"),
+                (b":authority", b"dns.example"),
+                (b":path", b"/dns-query"),
+                (b"content-type", b"application/dns-message"),
+                (b"x-pad", pad),
+            ],
+            body,
+        )
+    };
+    let long_head = request(&[b'a'; 4000], b"\x00\x00 query");
+    let long_body = request(b"a", &[0; 900]);
+    for (id, request, room) in [
+        (0, &long_head, 1000),
+        (4, &long_body, 1000),
+        (8, &long_head, usize::MAX),
+    ] {
+        client.conn_mut().send_stream(id, request, true).unwrap();
+        while let Some(dg) = client.take_datagram() {
+            server.recv_datagram(&mut dg.clone(), room).unwrap();
+        }
+        while let Some(dg) = server.take_datagram() {
+            client.conn_mut().recv_copy(&dg).unwrap();
+        }
+    }
+    assert_eq!(
+        client.conn_mut().take_resets(),
+        vec![(0, H3_REQUEST_REJECTED), (4, H3_REQUEST_REJECTED)]
     );
+    assert_eq!(
+        server.take_requests(),
+        vec![(8, b"\x00\x00 query".to_vec())]
+    );
+    assert!(!server.is_closed());
+}
+
+#[test]
+fn a_rejected_header_list_gives_its_buffer_back() {
+    let (mut client, mut server) = h3_pair();
+    pump_h3(&mut client, &mut server);
+    let mut request = Vec::new();
+    // Each byte names a whole line of the static table.
+    let mut section = vec![0, 0];
+    section.extend([0xc0 | 20; 2000]);
+    encode_frame(&mut request, FRAME_HEADERS, &section);
+    client.conn_mut().send_stream(0, &request, true).unwrap();
+    while let Some(dg) = client.take_datagram() {
+        server.recv_datagram(&mut dg.clone(), 1000).unwrap();
+    }
+    assert_eq!(server.head.retained_bytes(), 0);
+    assert!(server.take_requests().is_empty());
 }
 
 #[test]
@@ -381,10 +428,8 @@ fn doh3_answers_keep_out_of_shared_caches() {
         .unwrap()
         .find(|(frame_type, _)| *frame_type == FRAME_HEADERS)
         .expect("응답에 HEADERS 프레임이 있어야 합니다");
-    let mut decoder = crate::qpack::Decoder::default();
-    let fields = decoder
-        .decode_field_section(section)
-        .expect("응답 헤더를 읽어야 합니다");
+    let mut fields = onetdns_http2::Fields::default();
+    crate::qpack::decode(section, &mut fields, |_| true).expect("응답 헤더를 읽어야 합니다");
     assert_eq!(
         fields.get(b"cache-control"),
         Some(b"private, max-age=137".as_slice()),

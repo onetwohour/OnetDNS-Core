@@ -3,8 +3,8 @@
 //! and no field section waits for or acknowledges table updates. The static table already holds the
 //! DoH media type.
 //!
-//! Compression amplifies: a small input can expand into a large header list, so the expanded size
-//! is capped.
+//! Compression amplifies: a byte that names a static entry decodes to the whole entry, so a caller
+//! that keeps the lines it decodes says how many it may keep.
 
 use onetdns_http2::fields::Coded;
 use onetdns_http2::Fields;
@@ -192,41 +192,53 @@ fn push_string(out: &mut Vec<u8>, s: &[u8]) {
     out.extend_from_slice(s);
 }
 
-/// Largest decoded field section, counted as table entries are; advertised to the peer as
-/// SETTINGS_MAX_FIELD_SECTION_SIZE.
-pub(crate) const MAX_FIELD_SECTION: usize = 32 * 1024;
-
-/// Decodes field sections into one header list kept from section to section, so decoding allocates
-/// nothing once the list has grown.
-#[derive(Default)]
-pub struct Decoder {
-    fields: Fields,
+/// Decodes the field section `buf` into `out` while `keep` agrees with the list so far, and the
+/// rest only to check it. None when the section is malformed or refers to the dynamic table;
+/// otherwise whether every line was kept.
+pub fn decode(buf: &[u8], out: &mut Fields, mut keep: impl FnMut(&Fields) -> bool) -> Option<bool> {
+    out.clear();
+    let mut kept = true;
+    each_line(buf, out, |out| {
+        kept = kept && keep(out);
+        if !kept {
+            out.clear();
+        }
+    })?;
+    Some(kept)
 }
 
-impl Decoder {
-    pub(crate) fn retained_payload_bytes(&self) -> usize {
-        self.fields.retained_bytes()
-    }
+/// Hands each line of the field section `buf` to `each` through `scratch`; true if `each` took
+/// them all.
+pub fn decode_each(
+    buf: &[u8],
+    scratch: &mut Fields,
+    mut each: impl FnMut(&[u8], &[u8]) -> bool,
+) -> Option<bool> {
+    scratch.clear();
+    let mut took = true;
+    each_line(buf, scratch, |scratch| {
+        if let Some((name, value)) = scratch.last() {
+            took &= each(name, value);
+        }
+        scratch.clear();
+    })?;
+    Some(took)
+}
 
-    /// None when the section is malformed, refers to the dynamic table, or expands past
-    /// MAX_FIELD_SECTION.
-    pub fn decode_field_section(&mut self, buf: &[u8]) -> Option<&Fields> {
-        let mut pos = 0;
-        // With no table the Required Insert Count is zero and the Base goes unused, but RFC 9204
-        // still rejects the negative Base a sign bit would give.
-        if read_int(buf, &mut pos, 8)? != 0 || buf.get(pos)? & 0x80 != 0 {
-            return None;
-        }
-        read_int(buf, &mut pos, 7)?;
-        self.fields.clear();
-        while pos < buf.len() {
-            read_line(&mut self.fields, buf, &mut pos)?;
-            if self.fields.list_size() > MAX_FIELD_SECTION {
-                return None;
-            }
-        }
-        Some(&self.fields)
+/// Appends each line of `buf` to `out`, then calls `after`, which may clear it.
+fn each_line(buf: &[u8], out: &mut Fields, mut after: impl FnMut(&mut Fields)) -> Option<()> {
+    let mut pos = 0;
+    // With no table the Required Insert Count is zero and the Base goes unused, but RFC 9204
+    // still rejects the negative Base a sign bit would give.
+    if read_int(buf, &mut pos, 8)? != 0 || buf.get(pos)? & 0x80 != 0 {
+        return None;
     }
+    read_int(buf, &mut pos, 7)?;
+    while pos < buf.len() {
+        read_line(out, buf, &mut pos)?;
+        after(out);
+    }
+    Some(())
 }
 
 /// Appends the field line at `pos`. A line that refers to the dynamic table fails: the table is
@@ -356,20 +368,48 @@ mod tests {
     }
 
     fn decoded(buf: &[u8]) -> Option<Fields> {
-        Decoder::default().decode_field_section(buf).cloned()
+        let mut out = Fields::default();
+        decode(buf, &mut out, |_| true).map(|_| out)
     }
 
     #[test]
-    fn retained_memory_counts_capacity_after_clear() {
-        let mut decoder = Decoder::default();
-        let value = [b'v'; 4096];
-        decoder
-            .decode_field_section(&encoded(&[(b"x-name", &value)]))
-            .unwrap();
-        let retained = decoder.retained_payload_bytes();
-        assert!(retained >= value.len());
-        decoder.decode_field_section(&[0, 0]).unwrap();
-        assert_eq!(decoder.retained_payload_bytes(), retained);
+    fn a_refused_list_is_dropped_and_the_rest_still_checked() {
+        let section = encoded(&[
+            (b"x-name", &[b'v'; 100]),
+            (b"x-other", b"value"),
+            (b"x-last", b"v"),
+        ]);
+        let mut out = Fields::default();
+        assert_eq!(
+            decode(&section, &mut out, |fields| fields.iter().len() < 2),
+            Some(false)
+        );
+        assert!(out.is_empty(), "거절한 목록을 남겼습니다");
+        let mut table_reference = section.clone();
+        table_reference.push(0x80);
+        assert_eq!(
+            decode(&table_reference, &mut out, |_| false),
+            None,
+            "거절한 뒤의 줄도 검사해야 합니다"
+        );
+        let mut lines = Vec::new();
+        let took = decode_each(&section, &mut out, |name, value| {
+            lines.push((name.to_vec(), value.len()));
+            true
+        });
+        assert_eq!(took, Some(true));
+        assert_eq!(
+            lines,
+            [
+                (b"x-name".to_vec(), 100),
+                (b"x-other".to_vec(), 5),
+                (b"x-last".to_vec(), 1)
+            ]
+        );
+        assert_eq!(
+            decode_each(&section, &mut out, |name, _| name != b"x-other"),
+            Some(false)
+        );
     }
 
     #[test]
@@ -464,19 +504,6 @@ mod tests {
         ] {
             assert_eq!(decoded(section), None, "거부해야 할 섹션: {section:02x?}");
         }
-    }
-
-    #[test]
-    /// A few bytes of static references expand to more than the advertised section size.
-    fn expanded_field_sections_are_bounded() {
-        let mut line = Fields::default();
-        line.push(b":method", b"POST");
-        let fits = MAX_FIELD_SECTION / line.list_size();
-        let mut buf = vec![0, 0];
-        buf.extend(std::iter::repeat_n(0xc0 | 20, fits));
-        assert_eq!(decoded(&buf).map(|fields| fields.iter().len()), Some(fits));
-        buf.push(0xc0 | 20);
-        assert_eq!(decoded(&buf), None);
     }
 
     #[test]

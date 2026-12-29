@@ -10,7 +10,6 @@ mod server;
 mod testing;
 
 pub use client::H3Client;
-pub use control::SETTINGS_MAX_FIELD_SECTION_SIZE;
 pub use frames::{encode_frame, parse_frames, FRAME_DATA, FRAME_HEADERS, FRAME_SETTINGS};
 pub use message::{answer_head, H3DnsRequest, H3Response};
 pub use server::H3Connection;

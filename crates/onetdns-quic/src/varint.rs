@@ -3,6 +3,8 @@
 //!
 //! Reading accepts non-minimal encodings; writing always uses the shortest one.
 
+pub const MAX_LEN: usize = 8;
+
 /// Returns the value and the bytes consumed; None when truncated.
 pub fn read(buf: &[u8]) -> Option<(u64, usize)> {
     let first = *buf.first()?;

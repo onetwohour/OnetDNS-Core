@@ -5,18 +5,16 @@ fn owned_headers(headers: &[(&[u8], &[u8])]) -> Fields {
     headers.iter().copied().collect()
 }
 
-/// What `HeadReader` makes of `headers`.
+/// The head the client reads in `headers`, if it takes it.
 fn response_metadata(headers: &Fields, payload: Payload) -> Option<ResponseHead> {
-    let mut reader = HeadReader::default();
-    let valid = headers
-        .iter()
-        .all(|(name, value)| reader.field(name, value, payload));
-    reader.finish(payload).filter(|_| valid)
+    let mut head = ResponseHead::new(payload.response_type);
+    let valid = headers.iter().all(|(name, value)| head.field(name, value));
+    final_status(&head, payload).filter(|_| valid).map(|_| head)
 }
 
 /// The status and content length `response_metadata` reads.
 fn status_and_length(headers: &Fields, payload: Payload) -> Option<(u16, Option<usize>)> {
-    response_metadata(headers, payload).map(|head| (head.status, head.length))
+    response_metadata(headers, payload).and_then(|head| Some((head.status()?, head.length())))
 }
 
 /// The body a 200 response ends with, from no HTTP cache.
@@ -222,7 +220,7 @@ fn the_age_of_a_cached_response_comes_with_it() {
             (b"content-type", b"application/dns-message"),
         ];
         headers.extend(values.iter().map(|value| (&b"age"[..], *value)));
-        response_metadata(&owned_headers(&headers), DNS).map(|head| head.age)
+        response_metadata(&owned_headers(&headers), DNS).map(|head| head.age())
     };
     assert_eq!(age_of(&[]), Some(0));
     assert_eq!(age_of(&[b"250"]), Some(250));

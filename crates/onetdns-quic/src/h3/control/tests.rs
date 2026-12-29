@@ -58,6 +58,18 @@ fn duplicate_critical_uni_stream_is_rejected() {
     }
 }
 
+const MAX_FIELD_SECTION_SIZE: u64 = 0x06;
+
+/// A SETTINGS payload with a known setting and an unknown one, each of two varints of more than a
+/// byte.
+fn settings() -> Vec<u8> {
+    let mut payload = Vec::new();
+    for value in [MAX_FIELD_SECTION_SIZE, 16_384, 0x1f * 7 + 0x21, 1 << 40] {
+        varint::write(&mut payload, value);
+    }
+    payload
+}
+
 fn control_bytes(frame_type: u64, payload: &[u8]) -> Vec<u8> {
     let mut data = Vec::new();
     varint::write(&mut data, UNI_CONTROL);
@@ -75,7 +87,7 @@ fn control_stream_requires_exactly_one_initial_settings_frame() {
 
     let mut control = Control::new(Role::Server);
     assert_eq!(
-        control.on_uni(2, &control_bytes(FRAME_SETTINGS, &our_settings()), false),
+        control.on_uni(2, &control_bytes(FRAME_SETTINGS, &settings()), false),
         Ok(())
     );
     let mut second = Vec::new();
@@ -87,35 +99,60 @@ fn control_stream_requires_exactly_one_initial_settings_frame() {
 }
 
 #[test]
-fn control_frames_that_arrive_a_byte_at_a_time_are_read_once() {
-    let mut stream = control_bytes(FRAME_SETTINGS, &our_settings());
+fn control_frames_are_read_once_however_they_are_cut() {
+    let mut stream = control_bytes(FRAME_SETTINGS, &settings());
+    encode_frame(&mut stream, 0x21, &[0x5a; 300]);
     for goaway in [8, 4] {
         let mut id = Vec::new();
         varint::write(&mut id, goaway);
         encode_frame(&mut stream, FRAME_GOAWAY, &id);
     }
-    let mut control = Control::new(Role::Client);
-    for byte in stream {
-        assert_eq!(control.on_uni(3, &[byte], false), Ok(()));
+    for piece in 1..=stream.len() {
+        let mut control = Control::new(Role::Client);
+        for part in stream.chunks(piece) {
+            assert_eq!(control.on_uni(3, part, false), Ok(()), "{piece} 바이트씩");
+        }
+        assert_eq!(control.peer.goaway, Some(4), "{piece} 바이트씩");
     }
-    assert_eq!(control.peer.goaway, Some(4));
 }
 
 #[test]
-fn settings_reject_duplicate_ids_and_truncated_values() {
-    let mut duplicate = Vec::new();
-    for value in [1, 2] {
-        varint::write(&mut duplicate, SETTINGS_MAX_FIELD_SECTION_SIZE);
-        varint::write(&mut duplicate, value);
+fn settings_reject_repeated_known_ids_and_truncated_values() {
+    let settings_of = |pairs: &[(u64, u64)]| {
+        let mut payload = Vec::new();
+        for &(id, value) in pairs {
+            varint::write(&mut payload, id);
+            varint::write(&mut payload, value);
+        }
+        Control::new(Role::Server).on_uni(2, &control_bytes(FRAME_SETTINGS, &payload), false)
+    };
+    for known in [0x01, MAX_FIELD_SECTION_SIZE, 0x07] {
+        assert_eq!(
+            settings_of(&[(known, 1), (known, 2)]),
+            Err(H3Error::SettingsError),
+            "겹친 설정 0x{known:x}"
+        );
     }
-    let mut control = Control::new(Role::Server);
     assert_eq!(
-        control.on_uni(2, &control_bytes(FRAME_SETTINGS, &duplicate), false),
-        Err(H3Error::SettingsError)
+        settings_of(&[(0x01, 0), (MAX_FIELD_SECTION_SIZE, 0), (0x07, 0)]),
+        Ok(())
+    );
+    assert_eq!(
+        settings_of(&[(0x21, 1), (0x21, 2)]),
+        Ok(()),
+        "모르는 설정은 겹쳐도 무시합니다"
+    );
+
+    let mut cut_by_the_frame = control_bytes(FRAME_SETTINGS, &[0x06, 0x40]);
+    cut_by_the_frame.push(0);
+    assert_eq!(
+        Control::new(Role::Server).on_uni(2, &cut_by_the_frame, false),
+        Err(H3Error::FrameError),
+        "프레임 끝에서 잘린 값을 다음 프레임에서 이어 읽었습니다"
     );
 
     let mut truncated = Vec::new();
-    varint::write(&mut truncated, SETTINGS_MAX_FIELD_SECTION_SIZE);
+    varint::write(&mut truncated, MAX_FIELD_SECTION_SIZE);
     let mut control = Control::new(Role::Server);
     assert_eq!(
         control.on_uni(2, &control_bytes(FRAME_SETTINGS, &truncated), false),
@@ -164,7 +201,7 @@ fn control_stream_rejects_frames_that_belong_elsewhere() {
     ];
     for (frame_type, role, expected) in cases {
         let mut control = Control::new(role);
-        let mut data = control_bytes(FRAME_SETTINGS, &our_settings());
+        let mut data = control_bytes(FRAME_SETTINGS, &settings());
         encode_frame(&mut data, frame_type, &[0]);
         assert_eq!(
             control.on_uni(3, &data, false),
@@ -183,7 +220,7 @@ fn control_frame_identifiers_follow_rfc_9114() {
         varint::write(&mut out, value);
         out
     };
-    let cases: [(Role, Vec<(u64, Vec<u8>)>, Result<(), H3Error>); 11] = [
+    let cases: [(Role, Vec<(u64, Vec<u8>)>, Result<(), H3Error>); 12] = [
         (
             Role::Client,
             vec![
@@ -238,6 +275,11 @@ fn control_frame_identifiers_follow_rfc_9114() {
             Err(H3Error::FrameError),
         ),
         (
+            Role::Client,
+            vec![(FRAME_GOAWAY, vec![0; 9])],
+            Err(H3Error::FrameError),
+        ),
+        (
             Role::Server,
             vec![(FRAME_MAX_PUSH_ID, vec![0x40])],
             Err(H3Error::FrameError),
@@ -249,7 +291,7 @@ fn control_frame_identifiers_follow_rfc_9114() {
         ),
     ];
     for (role, frames, expected) in cases {
-        let mut data = control_bytes(FRAME_SETTINGS, &our_settings());
+        let mut data = control_bytes(FRAME_SETTINGS, &settings());
         for (frame_type, payload) in &frames {
             encode_frame(&mut data, *frame_type, payload);
         }
@@ -263,6 +305,14 @@ fn control_frame_identifiers_follow_rfc_9114() {
             "{role:?} 가 받은 제어 프레임 {frames:?}"
         );
     }
+    let mut header_only = control_bytes(FRAME_SETTINGS, &settings());
+    varint::write(&mut header_only, FRAME_GOAWAY);
+    varint::write(&mut header_only, 9);
+    assert_eq!(
+        Control::new(Role::Client).on_uni(3, &header_only, false),
+        Err(H3Error::FrameError),
+        "값 하나보다 긴 프레임을 머리에서 거절하지 않았습니다"
+    );
 }
 
 #[test]
@@ -297,12 +347,6 @@ fn uni_stream_errors_carry_their_rfc_codes() {
         Err(H3Error::DecoderStream),
         "0 만큼 늘리라는 확인 지시"
     );
-
-    let mut control = Control::new(Role::Server);
-    assert_eq!(
-        control.on_uni(2, &vec![0x21; MAX_H3_UNI_BUFFER + 1], false),
-        Err(H3Error::ExcessiveLoad)
-    );
 }
 
 #[test]
@@ -320,12 +364,28 @@ fn qpack_streams_take_what_a_peer_without_a_table_sends() {
 }
 
 #[test]
-/// The QPACK settings are left out, so they keep their default of zero.
-fn settings_advertise_only_the_field_section_limit() {
-    let mut expected = Vec::new();
-    varint::write(&mut expected, SETTINGS_MAX_FIELD_SECTION_SIZE);
-    varint::write(&mut expected, qpack::MAX_FIELD_SECTION as u64);
-    assert_eq!(our_settings(), expected);
+fn what_a_peer_sends_on_its_streams_is_not_held() {
+    let mut control = Control::new(Role::Server);
+    let mut unknown_stream = Vec::new();
+    varint::write(&mut unknown_stream, 0x21);
+    assert_eq!(control.on_uni(6, &unknown_stream, false), Ok(()));
+    let mut stream = control_bytes(FRAME_SETTINGS, &settings());
+    varint::write(&mut stream, 0x21);
+    varint::write(&mut stream, 1 << 20);
+    assert_eq!(control.on_uni(2, &stream, false), Ok(()));
+    let held = control.retained_payload_bytes();
+    let piece = vec![0x5a; 1 << 16];
+    let peak = onetdns_core::test_alloc::peak(|| {
+        for _ in 0..16 {
+            assert_eq!(control.on_uni(2, &piece, false), Ok(()));
+            assert_eq!(control.on_uni(6, &piece, false), Ok(()));
+        }
+    });
+    assert_eq!((peak, control.retained_payload_bytes()), (0, held));
+    let mut goaway = Vec::new();
+    encode_frame(&mut goaway, FRAME_GOAWAY, &[4]);
+    assert_eq!(control.on_uni(2, &goaway, false), Ok(()));
+    assert_eq!(control.peer.goaway, Some(4), "건너뛴 프레임 뒤의 프레임");
 }
 
 #[test]

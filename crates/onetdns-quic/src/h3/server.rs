@@ -3,17 +3,16 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use onetdns_core::memory::{extend_within, queue_room, CountedMap};
+use onetdns_core::memory::{queue_room, CountedMap};
 use onetdns_http2::server::{ALLOWED_METHODS, STATUS_BAD_REQUEST, STATUS_METHOD_NOT_ALLOWED};
+use onetdns_http2::Fields;
 
 use super::control::{send_critical, Control};
 use super::frames::{encode_frame, FRAME_GOAWAY};
 use super::message::{answer_head, encode_message, extract_dns_request, Extracted, H3DnsRequest};
-use super::{
-    close_on_stream_error, H3Error, H3_REQUEST_CANCELLED, H3_REQUEST_REJECTED, MAX_H3_STREAM_BUFFER,
-};
+use super::{close_on_stream_error, H3Error, H3_REQUEST_CANCELLED, H3_REQUEST_REJECTED};
 use crate::conn::{ClosePeriod, Connection, QuicError, Role};
-use crate::{qpack, varint};
+use crate::varint;
 
 pub struct H3Connection {
     pub(super) conn: Connection,
@@ -30,7 +29,8 @@ pub struct H3Connection {
     /// What `requests` and `ready` hold in data, by capacity.
     held: usize,
     pub(super) control: Control,
-    decoder: qpack::Decoder,
+    /// The header list of the request being read, kept from request to request.
+    head: Fields,
 }
 
 impl H3Connection {
@@ -38,9 +38,6 @@ impl H3Connection {
     /// the request's entry while it arrives.
     pub const PEER_STREAM_BYTES: usize =
         Connection::PEER_STREAM_BYTES + CountedMap::<u64, Vec<u8>>::LEAST_ENTRY_BYTES;
-
-    /// The most a request stream may carry; more closes the connection with H3_EXCESSIVE_LOAD.
-    pub const MAX_REQUEST_BYTES: usize = MAX_H3_STREAM_BUFFER;
 
     pub fn new(mut conn: Connection) -> Self {
         conn.read_streams_as_they_arrive();
@@ -53,7 +50,7 @@ impl H3Connection {
             buffered: 0,
             held: 0,
             control: Control::new(Role::Server),
-            decoder: qpack::Decoder::default(),
+            head: Fields::default(),
         }
     }
 
@@ -99,11 +96,15 @@ impl H3Connection {
             .saturating_add(self.held)
             .saturating_add(self.conn.retained_payload_bytes())
             .saturating_add(self.control.retained_payload_bytes())
-            .saturating_add(self.decoder.retained_payload_bytes())
+            .saturating_add(self.head.retained_bytes())
     }
 
-    fn try_extract(&mut self, id: u64, buf: &[u8]) -> Result<(), QuicError> {
-        let status = match extract_dns_request(&mut self.decoder, id, buf) {
+    /// Takes request `id`, whole in `buf`, if its header list fits while the connection holds no
+    /// more than `ceiling`, and rejects it unprocessed otherwise.
+    fn try_extract(&mut self, id: u64, buf: &[u8], ceiling: usize) -> Result<(), QuicError> {
+        let besides = self.retained_payload_bytes() - self.head.retained_bytes();
+        let limit = ceiling.saturating_sub(besides);
+        let sent = match extract_dns_request(&mut self.head, limit, id, buf) {
             Extracted::Done(q) => {
                 self.buffered += q.wire().len();
                 self.held += q.held();
@@ -111,13 +112,18 @@ impl H3Connection {
                 return Ok(());
             }
             Extracted::Fatal(error) => return Err(error.into()),
-            Extracted::Bad => STATUS_BAD_REQUEST.as_bytes(),
-            Extracted::Refused(status) => status,
+            Extracted::Unpaid => {
+                // The list grew to the room left; dropping its buffer gives that back.
+                self.head = Fields::default();
+                self.conn.reset_stream(id, H3_REQUEST_REJECTED)
+            }
+            Extracted::Bad => self.send_status(id, STATUS_BAD_REQUEST.as_bytes()),
+            Extracted::Refused(status) => self.send_status(id, status),
         };
         // The peer already refused this stream's reply, so there is just nowhere to send it.
         // Returning the error would fail recv_datagram, and the caller would drop the whole
         // connection.
-        match self.send_status(id, status) {
+        match sent {
             Ok(()) | Err(QuicError::StreamClosed) => Ok(()),
             Err(error) => Err(error),
         }
@@ -126,17 +132,19 @@ impl H3Connection {
     /// An HTTP/3 connection error is sent to the peer, the connection is closed, and the error is
     /// returned; the QUIC layer has already reported its own errors. A datagram for a closed
     /// connection goes to the QUIC layer only: closing ends every stream, so their requests cannot
-    /// be answered.
-    pub fn recv_datagram(&mut self, dg: &mut [u8]) -> Result<(), QuicError> {
+    /// be answered. `room` is what the connection may grow by; a request whose header list does not
+    /// fit in what is left of it is rejected unprocessed.
+    pub fn recv_datagram(&mut self, dg: &mut [u8], room: usize) -> Result<(), QuicError> {
+        let ceiling = self.retained_payload_bytes().saturating_add(room);
         self.conn.recv_datagram(dg)?;
         if self.conn.is_closed() {
             return Ok(());
         }
-        self.process_streams()
+        self.process_streams(ceiling)
             .map_err(|error| close_on_stream_error(&mut self.conn, error))
     }
 
-    fn process_streams(&mut self) -> Result<(), QuicError> {
+    fn process_streams(&mut self, ceiling: usize) -> Result<(), QuicError> {
         self.maybe_send_control()?;
         while let Some((id, _)) = self.conn.next_reset() {
             if id & 0x03 == 0x02 {
@@ -159,7 +167,7 @@ impl H3Connection {
         }
         while let Some((id, data, fin)) = self.conn.next_readable() {
             match id & 0x03 {
-                0x00 => self.on_request(id, data, fin)?,
+                0x00 => self.on_request(id, data, fin, ceiling)?,
                 0x02 => self.control.on_uni(id, &data, fin)?,
                 _ => {}
             }
@@ -169,7 +177,13 @@ impl H3Connection {
 
     /// Data of request stream `id` as it arrives. The connection reports a stream's end once, with
     /// its last data.
-    fn on_request(&mut self, id: u64, data: Vec<u8>, fin: bool) -> Result<(), QuicError> {
+    fn on_request(
+        &mut self,
+        id: u64,
+        data: Vec<u8>,
+        fin: bool,
+        ceiling: usize,
+    ) -> Result<(), QuicError> {
         if self.goaway.is_some_and(|refused| id >= refused) {
             // RFC 9114 has the server cancel the requests its GOAWAY refused, freeing their
             // streams.
@@ -182,16 +196,14 @@ impl H3Connection {
         let mut request = self.requests.remove(&id).unwrap_or_default();
         self.buffered -= request.len();
         self.held -= request.capacity();
-        if request.len() + data.len() > MAX_H3_STREAM_BUFFER {
-            return Err(H3Error::ExcessiveLoad.into());
-        }
         if request.is_empty() {
             request = data;
         } else {
-            extend_within(&mut request, &data, MAX_H3_STREAM_BUFFER);
+            request.extend_from_slice(&data);
         }
         if fin {
-            self.try_extract(id, &request)
+            // The request in hand takes part of the room too.
+            self.try_extract(id, &request, ceiling.saturating_sub(request.capacity()))
         } else {
             self.buffered += request.len();
             self.held += request.capacity();
@@ -266,7 +278,7 @@ impl H3Connection {
     /// Takes a copy of `dg` in, so the caller keeps it as it was.
     #[cfg(test)]
     pub(crate) fn recv_copy(&mut self, dg: &[u8]) -> Result<(), QuicError> {
-        self.recv_datagram(&mut dg.to_vec())
+        self.recv_datagram(&mut dg.to_vec(), usize::MAX)
     }
 
     pub fn is_handshake_complete(&self) -> bool {

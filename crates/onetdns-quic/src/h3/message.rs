@@ -2,12 +2,10 @@
 //! order, header fields, and the DNS body.
 
 use onetdns_http2::server::{
-    get_dns_param, valid_doh_request_headers, Media, STATUS_BAD_REQUEST,
-    STATUS_UNSUPPORTED_MEDIA_TYPE,
+    get_dns_param, valid_doh_request_headers, Media, MAX_DNS_MESSAGE, STATUS_BAD_REQUEST,
+    STATUS_CONTENT_TOO_LARGE, STATUS_UNSUPPORTED_MEDIA_TYPE,
 };
-use onetdns_http2::{
-    age_seconds, is_connection_specific_field, valid_header_field, valid_trailer_section, Fields,
-};
+use onetdns_http2::{valid_trailer_field, Fields, ResponseHead};
 
 use super::frames::{
     encode_frame, frame_header_len, is_reserved_http2_frame, parse_frames, Frames,
@@ -17,8 +15,6 @@ use super::frames::{
 use super::H3Error;
 use crate::conn::Role;
 use crate::{qpack, varint};
-
-const MAX_DNS_BODY: usize = 64 * 1024;
 
 /// Checked before the message content, since RFC 9114 makes control-only frames, reserved HTTP/2
 /// types, and DATA before HEADERS connection errors. Only a server may send PUSH_PROMISE, and this
@@ -53,6 +49,9 @@ pub(super) enum Extracted<T> {
     /// Valid, but not accepted by this resource; the status code says why. Folding everything into
     /// 400 would not tell the client whether to fix its headers or change the method.
     Refused(&'static [u8]),
+    /// The request's header list does not fit in the room the connection has left, so the request
+    /// is rejected unprocessed and may be sent again.
+    Unpaid,
 }
 
 #[derive(Debug, Clone)]
@@ -85,23 +84,23 @@ impl H3DnsRequest {
     }
 }
 
-/// The header list in a field section. RFC 9204 makes a section that does not decode a connection
-/// error.
-fn decoded<'a, T>(dec: &'a mut qpack::Decoder, section: &[u8]) -> Result<&'a Fields, Extracted<T>> {
-    dec.decode_field_section(section)
-        .ok_or(Extracted::Fatal(H3Error::DecompressionFailed))
+/// What [`qpack::decode`] or [`qpack::decode_each`] said of a section. RFC 9204 makes a section
+/// that does not decode a connection error.
+fn decoded<T>(outcome: Option<bool>) -> Result<bool, Extracted<T>> {
+    outcome.ok_or(Extracted::Fatal(H3Error::DecompressionFailed))
 }
 
 /// Strict about frame order and header rules: HEADERS before DATA, the request header rules HTTP/2
 /// follows too, and a declared length that matches the body. A request is a header section, a
 /// body, and at most one trailer section; HEADERS or DATA after the trailers is a connection error
-/// under RFC 9114.
+/// under RFC 9114. The header list goes in `head` while it holds no more than `limit` bytes.
 ///
 /// Reading loosely lets implementations disagree about one request, and that disagreement is a way
 /// past front-end devices. For the same reason both header sections are decoded whatever the head
 /// says, so a section that does not decode closes the connection either way.
 pub(super) fn extract_dns_request(
-    dec: &mut qpack::Decoder,
+    head: &mut Fields,
+    limit: usize,
     sid: u64,
     buf: &[u8],
 ) -> Extracted<H3DnsRequest> {
@@ -126,14 +125,18 @@ pub(super) fn extract_dns_request(
     let Some(head_section) = head_section else {
         return Extracted::Bad;
     };
-    let request = match decoded(dec, head_section) {
-        Ok(head) => dns_request(head, sid, frames),
+    let kept = qpack::decode(head_section, head, |fields| {
+        fields.retained_bytes() <= limit
+    });
+    let request = match decoded(kept) {
+        Ok(true) => dns_request(head, sid, frames),
+        Ok(false) => Extracted::Unpaid,
         Err(outcome) => return outcome,
     };
     if let Some(section) = trailer_section {
-        match decoded(dec, section) {
-            Ok(trailers) if valid_trailer_section(trailers) => {}
-            Ok(_) => return Extracted::Bad,
+        match decoded(qpack::decode_each(section, head, valid_trailer_field)) {
+            Ok(true) => {}
+            Ok(false) => return Extracted::Bad,
             Err(outcome) => return outcome,
         }
     }
@@ -146,23 +149,25 @@ fn dns_request(head: &Fields, stream_id: u64, frames: Frames<'_>) -> Extracted<H
         .filter(|&(frame_type, _)| frame_type == FRAME_DATA)
         .map(|(_, payload)| payload);
     let body_len = body.clone().map(<[u8]>::len).fold(0, usize::saturating_add);
-    if body_len > MAX_DNS_BODY {
-        return Extracted::Bad;
-    }
     let (method, path, media) = match valid_doh_request_headers(head, body_len) {
         Ok(request) => request,
         Err(STATUS_BAD_REQUEST) => return Extracted::Bad,
         Err(status) => return Extracted::Refused(status.as_bytes()),
     };
     let mut buf = match method {
-        b"POST" if media == Some(Media::Dns) => body.fold(
+        b"POST" if media != Some(Media::Dns) => {
+            return Extracted::Refused(STATUS_UNSUPPORTED_MEDIA_TYPE.as_bytes())
+        }
+        b"POST" if body_len > MAX_DNS_MESSAGE => {
+            return Extracted::Refused(STATUS_CONTENT_TOO_LARGE.as_bytes())
+        }
+        b"POST" => body.fold(
             Vec::with_capacity(body_len + path.len()),
             |mut wire, payload| {
                 wire.extend_from_slice(payload);
                 wire
             },
         ),
-        b"POST" => return Extracted::Refused(STATUS_UNSUPPORTED_MEDIA_TYPE.as_bytes()),
         _ => match get_dns_param(path) {
             Some(mut wire) => {
                 wire.reserve_exact(path.len());
@@ -196,87 +201,29 @@ pub enum H3Response {
     Reset,
 }
 
-struct ResponseHead {
-    /// 1xx is an interim response before the final one.
-    status: u16,
-    content_length: Option<usize>,
-    /// Exactly one content-type, equal to application/dns-message.
-    dns_content_type: bool,
-    /// Seconds an HTTP cache held the response; of several Age fields, the largest.
-    age: u32,
-}
-
-/// Interim and final responses follow the same rules; HTTP/3 has no 101. content-type only decides
-/// whether the body is a DNS message: a 404 text/html is still a well-formed HTTP message.
-///
-/// None when malformed.
-fn response_head(fields: &Fields) -> Option<ResponseHead> {
-    let mut status: Option<u16> = None;
-    let mut content_length: Option<usize> = None;
-    let mut content_types = 0usize;
-    let mut dns_content_type = false;
-    let mut age = 0;
-    let mut regular_seen = false;
-    for (n, v) in fields.iter() {
-        if !valid_header_field(n, v) {
-            return None;
-        }
-        if n.starts_with(b":") {
-            if regular_seen || n != b":status" || status.is_some() {
-                return None;
-            }
-            if v.len() != 3 || !v.iter().all(u8::is_ascii_digit) {
-                return None;
-            }
-            let parsed =
-                ((v[0] - b'0') as u16) * 100 + ((v[1] - b'0') as u16) * 10 + (v[2] - b'0') as u16;
-            if !(100..=599).contains(&parsed) || parsed == 101 {
-                return None;
-            }
-            status = Some(parsed);
-            continue;
-        }
-        regular_seen = true;
-        if is_connection_specific_field(n) || n == b"te" {
-            return None;
-        }
-        if n == b"content-length" {
-            if content_length.is_some() || v.is_empty() || !v.iter().all(u8::is_ascii_digit) {
-                return None;
-            }
-            content_length = Some(std::str::from_utf8(v).ok()?.parse::<usize>().ok()?);
-        } else if n == b"content-type" {
-            content_types += 1;
-            dns_content_type = v.eq_ignore_ascii_case(b"application/dns-message");
-        } else if n == b"age" {
-            age = age.max(age_seconds(v));
-        }
-    }
-    Some(ResponseHead {
-        status: status?,
-        content_length,
-        dns_content_type: content_types == 1 && dns_content_type,
-        age,
-    })
-}
-
-/// A response is any number of 1xx interim responses, then the final one. Which HEADERS is which
-/// shows only after decoding, so they are decoded in order. Interim responses have no body, so DATA
-/// before the final response is malformed; DATA before any HEADERS is caught earlier by the frame
-/// layout check. Frames after the final response stay in `frames`.
+/// A response is any number of 1xx interim responses, then the final one; HTTP/3 has no 101. Which
+/// HEADERS is which shows only after decoding, so they are decoded in order, through `scratch`.
+/// Interim responses have no body, so DATA before the final response is malformed; DATA before any
+/// HEADERS is caught earlier by the frame layout check. Frames after the final response stay in
+/// `frames`. content-type only decides whether the body is a DNS message: a 404 text/html is still
+/// a well-formed HTTP message.
 ///
 /// None when there is no final response.
 fn read_final_head(
-    dec: &mut qpack::Decoder,
+    scratch: &mut Fields,
     frames: &mut Frames<'_>,
-) -> Result<Option<ResponseHead>, Extracted<H3Response>> {
+) -> Result<Option<(u16, ResponseHead)>, Extracted<H3Response>> {
     for (t, payload) in frames {
         match t {
             FRAME_HEADERS => {
-                let fields = decoded(dec, payload)?;
-                let head = response_head(fields).ok_or(Extracted::Bad)?;
-                if head.status >= 200 {
-                    return Ok(Some(head));
+                let mut head = ResponseHead::new(Some("application/dns-message"));
+                let valid = decoded(qpack::decode_each(payload, scratch, |name, value| {
+                    head.field(name, value)
+                }))?;
+                match head.status() {
+                    Some(status) if valid && status >= 200 => return Ok(Some((status, head))),
+                    Some(_) if valid => {}
+                    _ => return Err(Extracted::Bad),
                 }
             }
             FRAME_DATA => return Err(Extracted::Bad),
@@ -290,7 +237,7 @@ fn read_final_head(
 /// interim responses, the final response, the body, and at most one trailer section. A well-formed
 /// final response is a result even without a DNS message. A DNS message is taken in `message`.
 pub(super) fn extract_dns_response(
-    dec: &mut qpack::Decoder,
+    scratch: &mut Fields,
     mut message: Vec<u8>,
 ) -> Extracted<H3Response> {
     let Some(mut frames) = parse_frames(&message) else {
@@ -299,7 +246,7 @@ pub(super) fn extract_dns_response(
     if let Err(error) = check_message_frames(frames.clone(), Role::Client) {
         return Extracted::Fatal(error);
     }
-    let head = match read_final_head(dec, &mut frames) {
+    let (status, head) = match read_final_head(scratch, &mut frames) {
         Ok(Some(head)) => head,
         Ok(None) => return Extracted::Bad,
         Err(outcome) => return outcome,
@@ -312,9 +259,9 @@ pub(super) fn extract_dns_response(
                 return Extracted::Fatal(H3Error::FrameUnexpected)
             }
             FRAME_HEADERS => {
-                match decoded(dec, payload) {
-                    Ok(trailers) if valid_trailer_section(trailers) => {}
-                    Ok(_) => return Extracted::Bad,
+                match decoded(qpack::decode_each(payload, scratch, valid_trailer_field)) {
+                    Ok(true) => {}
+                    Ok(false) => return Extracted::Bad,
                     Err(outcome) => return outcome,
                 }
                 trailer_seen = true;
@@ -323,17 +270,17 @@ pub(super) fn extract_dns_response(
             _ => {}
         }
     }
-    if head.content_length.is_some_and(|length| length != body_len) {
+    if head.length().is_some_and(|length| length != body_len) {
         return Extracted::Bad;
     }
-    if head.status == 200 && head.dns_content_type && body_len <= MAX_DNS_BODY {
+    if status == 200 && head.typed() && body_len <= MAX_DNS_MESSAGE {
         keep_data(&mut message);
         Extracted::Done(H3Response::Dns {
             body: message,
-            age: head.age,
+            age: head.age(),
         })
     } else {
-        Extracted::Done(H3Response::NotDns(head.status))
+        Extracted::Done(H3Response::NotDns(status))
     }
 }
 
@@ -362,13 +309,13 @@ fn keep_data(message: &mut Vec<u8>) {
 ///
 /// None when the final headers have not arrived.
 pub(super) fn oversized_response_status(
-    dec: &mut qpack::Decoder,
+    scratch: &mut Fields,
     received: &[u8],
 ) -> Result<Option<u16>, H3Error> {
     let mut frames = Frames::new(received);
     check_message_frames(frames.clone(), Role::Client)?;
-    match read_final_head(dec, &mut frames) {
-        Ok(head) => Ok(head.map(|head| head.status)),
+    match read_final_head(scratch, &mut frames) {
+        Ok(head) => Ok(head.map(|(status, _)| status)),
         Err(Extracted::Fatal(error)) => Err(error),
         Err(_) => Err(H3Error::Message),
     }

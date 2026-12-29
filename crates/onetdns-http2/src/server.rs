@@ -222,14 +222,14 @@ impl<const N: usize> std::fmt::Write for StackStr<N> {
 }
 
 /// The largest DNS message.
-pub(crate) const MAX_DNS_MESSAGE: usize = u16::MAX as usize;
+pub const MAX_DNS_MESSAGE: usize = u16::MAX as usize;
 
 pub const STATUS_BAD_REQUEST: &str = "400";
 
 /// An answer exists but cannot be sent as is: a server problem, not a bad request.
 pub(crate) const STATUS_BAD_GATEWAY: &str = "502";
 pub const STATUS_METHOD_NOT_ALLOWED: &str = "405";
-pub(crate) const STATUS_CONTENT_TOO_LARGE: &str = "413";
+pub const STATUS_CONTENT_TOO_LARGE: &str = "413";
 /// RFC 8484 names this code for a body type the server does not handle.
 pub const STATUS_UNSUPPORTED_MEDIA_TYPE: &str = "415";
 /// Sent in the Allow header of a 405.
