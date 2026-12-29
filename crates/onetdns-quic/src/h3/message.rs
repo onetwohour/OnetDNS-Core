@@ -58,10 +58,31 @@ pub(super) enum Extracted<T> {
 #[derive(Debug, Clone)]
 pub struct H3DnsRequest {
     pub stream_id: u64,
+    /// The DNS query, then the request target.
+    buf: Vec<u8>,
+    wire_len: usize,
+}
+
+impl H3DnsRequest {
     /// The DNS query.
-    pub wire: Vec<u8>,
+    pub fn wire(&self) -> &[u8] {
+        &self.buf[..self.wire_len]
+    }
+
     /// The request target; the listener reads the DoH path and the client ID from it.
-    pub path: Vec<u8>,
+    pub fn path(&self) -> &[u8] {
+        &self.buf[self.wire_len..]
+    }
+
+    pub fn into_wire(mut self) -> Vec<u8> {
+        self.buf.truncate(self.wire_len);
+        self.buf
+    }
+
+    /// What it holds in data, by capacity.
+    pub(super) fn held(&self) -> usize {
+        self.buf.capacity()
+    }
 }
 
 /// The header list in a field section. RFC 9204 makes a section that does not decode a connection
@@ -133,23 +154,29 @@ fn dns_request(head: &Fields, stream_id: u64, frames: Frames<'_>) -> Extracted<H
         Err(STATUS_BAD_REQUEST) => return Extracted::Bad,
         Err(status) => return Extracted::Refused(status.as_bytes()),
     };
-    let wire = match method {
-        b"POST" if media == Some(Media::Dns) => {
-            body.fold(Vec::with_capacity(body_len), |mut wire, payload| {
+    let mut buf = match method {
+        b"POST" if media == Some(Media::Dns) => body.fold(
+            Vec::with_capacity(body_len + path.len()),
+            |mut wire, payload| {
                 wire.extend_from_slice(payload);
                 wire
-            })
-        }
+            },
+        ),
         b"POST" => return Extracted::Refused(STATUS_UNSUPPORTED_MEDIA_TYPE.as_bytes()),
         _ => match get_dns_param(path) {
-            Some(wire) => wire,
+            Some(mut wire) => {
+                wire.reserve_exact(path.len());
+                wire
+            }
             None => return Extracted::Bad,
         },
     };
+    let wire_len = buf.len();
+    buf.extend_from_slice(path);
     Extracted::Done(H3DnsRequest {
         stream_id,
-        wire,
-        path: path.to_vec(),
+        buf,
+        wire_len,
     })
 }
 

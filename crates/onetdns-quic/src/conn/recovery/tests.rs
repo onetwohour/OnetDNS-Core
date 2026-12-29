@@ -120,8 +120,7 @@ fn retransmissions_respect_congestion_window() {
     // A range cut to fit a packet leaves its rest queued, so the ranges still cover the data once.
     let mut outstanding: Vec<(u64, usize)> = conn.spaces[APP]
         .sent
-        .iter()
-        .flat_map(|packet| packet.frames.iter())
+        .kept()
         .chain(conn.spaces[APP].rtx.iter())
         .map(|frame| match frame {
             OutFrame::Stream(range) => (range.offset, range.len),
@@ -287,12 +286,7 @@ fn congestion_window_is_reduced_once_per_recovery_period() {
     );
     conn.cwnd = 16 * MAX_DATAGRAM as u64;
     conn.now_ms = 200;
-    conn.spaces[APP].sent.push(SentPacket {
-        pn: 0,
-        time_ms: 100,
-        size: 1000,
-        frames: vec![Frame::Ping.into()],
-    });
+    conn.spaces[APP].sent.push_with(0, 100, 1000, []);
     conn.spaces[APP].largest_acked = Some(3);
     conn.detect_lost(APP);
     let once = conn.cwnd;
@@ -302,12 +296,7 @@ fn congestion_window_is_reduced_once_per_recovery_period() {
     );
 
     conn.now_ms = 201;
-    conn.spaces[APP].sent.push(SentPacket {
-        pn: 1,
-        time_ms: 150,
-        size: 1000,
-        frames: vec![Frame::Ping.into()],
-    });
+    conn.spaces[APP].sent.push_with(1, 150, 1000, []);
     conn.spaces[APP].largest_acked = Some(4);
     conn.detect_lost(APP);
 
@@ -330,12 +319,7 @@ fn window_after_losing(packet_numbers: &[u64], first_sample_ms: u64, ptos: u64) 
     let last = packet_numbers.len() as u64 - 1;
     for (index, &pn) in packet_numbers.iter().enumerate() {
         let time_ms = 100 + span * index as u64 / last.max(1);
-        conn.spaces[APP].sent.push(SentPacket {
-            pn,
-            time_ms,
-            size: 1000,
-            frames: vec![Frame::Ping.into()],
-        });
+        conn.spaces[APP].sent.push_with(pn, time_ms, 1000, []);
         conn.bytes_in_flight += 1000;
     }
     conn.now_ms = 100 + span + 1;
@@ -540,12 +524,12 @@ fn probe_without_live_frames_sends_a_ping() {
     conn.send_streams.add(1, b"stopped".to_vec(), false);
     conn.send_streams.stop(1);
     conn.send_streams.add(5, b"live".to_vec(), false);
-    conn.spaces[APP].sent.push(SentPacket {
-        pn: 0,
-        time_ms: 0,
-        size: 100,
-        frames: vec![range(1, 0, 7, false).into(), range(5, 0, 4, false).into()],
-    });
+    conn.spaces[APP].sent.push_with(
+        0,
+        0,
+        100,
+        [range(1, 0, 7, false).into(), range(5, 0, 4, false).into()],
+    );
     conn.queue_probe(APP);
     assert_eq!(
         conn.spaces[APP].rtx.iter().collect::<Vec<_>>(),
@@ -553,12 +537,9 @@ fn probe_without_live_frames_sends_a_ping() {
     );
 
     conn.spaces[APP].rtx.clear();
-    conn.spaces[APP].sent.push(SentPacket {
-        pn: 1,
-        time_ms: 0,
-        size: 100,
-        frames: vec![range(1, 7, 0, true).into()],
-    });
+    conn.spaces[APP]
+        .sent
+        .push_with(1, 0, 100, [range(1, 7, 0, true).into()]);
     conn.queue_probe(APP);
     assert_eq!(
         conn.spaces[APP].rtx.iter().collect::<Vec<_>>(),

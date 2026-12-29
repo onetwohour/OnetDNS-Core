@@ -922,7 +922,7 @@ mod tests {
                     conns.remove(&peer);
                     continue;
                 }
-                for (stream, query) in conn.take_stream_requests() {
+                while let Some((stream, query)) = conn.next_stream_request() {
                     if conn.early_data_accepted() {
                         counted_early.fetch_add(1, Ordering::SeqCst);
                     }

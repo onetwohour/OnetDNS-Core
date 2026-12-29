@@ -39,13 +39,7 @@ fn a_crypto_frame_fills_the_room_left_and_no_more() {
         };
         let mut buf = vec![0; used];
         let mut ack_eliciting = false;
-        append_crypto_chunk(
-            &mut space,
-            &mut buf,
-            &mut Vec::new(),
-            &mut ack_eliciting,
-            FRAMES_END,
-        );
+        append_crypto_chunk(&mut space, &mut buf, &mut ack_eliciting, FRAMES_END);
         let taken = FRAMES_END - space.out_crypto.len();
         assert!(
             buf.len() <= FRAMES_END,
@@ -443,7 +437,7 @@ fn resent_data_is_cut_to_the_room_left() {
         let mut queue = FrameQueue::default();
         queue.push(queued.clone());
         let mut buf = vec![0; FRAMES_END - 700];
-        let mut kept = Vec::new();
+        let mut kept = SentPackets::default();
         let mut ack_eliciting = false;
         append_queued_frames(
             &mut queue,
@@ -459,6 +453,7 @@ fn resent_data_is_cut_to_the_room_left() {
             "{queued:?} 로 남은 자리를 채우지 않았습니다"
         );
         let rest = queue.pop_front();
+        let kept: Vec<OutFrame> = kept.building().cloned().collect();
         let (sent, rest) = match (kept.as_slice(), rest) {
             (
                 [OutFrame::Frame(Frame::Crypto { offset: 0, data })],
@@ -482,7 +477,7 @@ fn resent_data_is_cut_to_the_room_left() {
         append_queued_frames(
             queue,
             buf,
-            &mut Vec::new(),
+            &mut SentPackets::default(),
             &mut false,
             FRAMES_END,
             &streams,
@@ -556,16 +551,16 @@ fn a_fin_alone_waits_for_room_for_its_frame() {
     conn.send_streams.add(0, Vec::new(), true);
     let fields = frame::stream_fields(0, 0);
     let mut buf = vec![0; FRAMES_END - fields];
-    let mut kept = Vec::new();
-    conn.append_stream_frames(&mut buf, &mut kept, &mut false, FRAMES_END);
+    conn.append_stream_frames(&mut buf, &mut false, FRAMES_END);
+    let kept = |conn: &Connection| conn.spaces[APP].sent.building().count();
     assert!(
-        buf.len() == FRAMES_END - fields && kept.is_empty(),
+        buf.len() == FRAMES_END - fields && kept(&conn) == 0,
         "길이 필드가 들어갈 자리 없이 FIN 을 썼습니다"
     );
     buf.truncate(FRAMES_END - fields - 1);
-    conn.append_stream_frames(&mut buf, &mut kept, &mut false, FRAMES_END);
+    conn.append_stream_frames(&mut buf, &mut false, FRAMES_END);
     assert!(
-        buf.len() == FRAMES_END && kept.len() == 1,
+        buf.len() == FRAMES_END && kept(&conn) == 1,
         "들어갈 자리가 있는 FIN 을 쓰지 않았습니다"
     );
 }

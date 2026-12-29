@@ -75,23 +75,28 @@ impl DoqClient {
         self.conn.allow_peer_data(answers);
     }
 
-    /// The queries whose stream the server has ended or reset since the last call. A stream that
-    /// ends without exactly one length-prefixed message gives no result; the caller's deadline ends
-    /// that query.
-    pub fn take_responses(&mut self) -> Vec<(u64, DoqResponse)> {
-        let mut ended = Vec::new();
-        for (id, _) in self.conn.take_resets() {
+    /// The next query whose stream the server has ended or reset. A stream that ends without
+    /// exactly one length-prefixed message gives no result; the caller's deadline ends that query.
+    pub fn next_response(&mut self) -> Option<(u64, DoqResponse)> {
+        let next = loop {
+            let (id, response) = if let Some((id, _)) = self.conn.next_reset() {
+                (id, DoqResponse::Unanswered)
+            } else if let Some((id, message)) = self.conn.next_stream_request() {
+                (id, DoqResponse::Dns(message))
+            } else {
+                break None;
+            };
             if self.in_flight.remove(&id) {
-                ended.push((id, DoqResponse::Unanswered));
+                break Some((id, response));
             }
-        }
-        for (id, message) in self.conn.take_stream_requests() {
-            if self.in_flight.remove(&id) {
-                ended.push((id, DoqResponse::Dns(message)));
-            }
-        }
+        };
         self.keep_room_for_answers();
-        ended
+        next
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_responses(&mut self) -> Vec<(u64, DoqResponse)> {
+        std::iter::from_fn(|| self.next_response()).collect()
     }
 
     /// Stops waiting for the answer on stream `id`. STOP_SENDING with DOQ_REQUEST_CANCELLED asks

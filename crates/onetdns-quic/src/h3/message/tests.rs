@@ -23,7 +23,14 @@ fn extract_post_request() {
     encode_frame(&mut buf, FRAME_DATA, dns);
     let mut dec = qpack::Decoder::default();
     match extract_dns_request(&mut dec, 0, &buf) {
-        Extracted::Done(q) => assert_eq!(q.wire, dns),
+        Extracted::Done(q) => {
+            assert_eq!((q.wire(), q.path()), (&dns[..], &b"/dns-query"[..]));
+            assert_eq!(
+                q.held(),
+                dns.len() + q.path().len(),
+                "요청이 질의와 경로보다 많이 쥡니다"
+            );
+        }
         _ => panic!("정적 요청 추출 실패"),
     }
 }
@@ -41,7 +48,7 @@ fn grease_before_headers_is_ignored() {
     let mut request_decoder = qpack::Decoder::default();
     assert!(matches!(
         extract_dns_request(&mut request_decoder, 0, &request),
-        Extracted::Done(request) if request.wire == dns
+        Extracted::Done(request) if request.wire() == dns
     ));
 
     let mut response = Vec::new();
@@ -82,8 +89,13 @@ fn get_carries_the_query_in_the_dns_parameter() {
     let Extracted::Done(request) = get(path, b"") else {
         panic!("dns 매개변수로 온 질의를 받지 않았습니다");
     };
-    assert_eq!(request.wire, [0, 0, 1, 0, 0, 1]);
-    assert_eq!(request.path, path);
+    assert_eq!(request.wire(), [0, 0, 1, 0, 0, 1]);
+    assert_eq!(request.path(), path);
+    assert_eq!(
+        request.held(),
+        6 + path.len(),
+        "요청이 질의와 경로보다 많이 쥡니다"
+    );
 
     for path in [
         &b"/dns-query"[..],
@@ -264,7 +276,7 @@ fn request_rejects_invalid_field_syntax_and_authority_conflicts() {
     let mut dec = qpack::Decoder::default();
     assert!(matches!(
         extract_dns_request(&mut dec, 0, &buf),
-        Extracted::Done(request) if request.wire == b"dns"
+        Extracted::Done(request) if request.wire() == b"dns"
     ));
 }
 
@@ -556,7 +568,7 @@ fn trailers_and_interim_responses_are_accepted() {
     );
     assert!(matches!(
         extract_dns_request(&mut qpack::Decoder::default(), 0, &request),
-        Extracted::Done(request) if request.wire == dns
+        Extracted::Done(request) if request.wire() == dns
     ));
 
     let response = message(

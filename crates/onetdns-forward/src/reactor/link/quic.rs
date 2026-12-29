@@ -48,7 +48,7 @@ impl Client {
     fn replies(&mut self, mut each: impl FnMut(u64, Reply)) {
         match self {
             Client::Doq(doq) => {
-                for (stream, response) in doq.take_responses() {
+                while let Some((stream, response)) = doq.next_response() {
                     let reply = match response {
                         DoqResponse::Dns(message) => Reply::Dns { message, age: 0 },
                         DoqResponse::Unanswered => Reply::Reset,
@@ -57,7 +57,7 @@ impl Client {
                 }
             }
             Client::Doh3(h3) => {
-                for (stream, response) in h3.take_responses() {
+                while let Some((stream, response)) = h3.next_response() {
                     let reply = match response {
                         H3Response::Dns { body, age } => Reply::Dns { message: body, age },
                         H3Response::NotDns(status) => Reply::Status(status),

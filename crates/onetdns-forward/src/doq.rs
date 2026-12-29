@@ -260,11 +260,12 @@ impl DoqConn {
         ) {
             return Some(Err(error));
         }
-        let (_, response) = self
-            .client
-            .take_responses()
-            .into_iter()
-            .find(|(stream_id, _)| *stream_id == sid)?;
+        let response = loop {
+            let (stream_id, response) = self.client.next_response()?;
+            if stream_id == sid {
+                break response;
+            }
+        };
         let DoqResponse::Dns(dns) = response else {
             return Some(Err(ForwardError::Io(
                 "DoQ server reset the request stream".into(),

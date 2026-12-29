@@ -2,7 +2,7 @@
 
 use super::error::QuicError;
 use super::limits::MAX_DATAGRAM;
-use super::queue::{OutFrame, SentPacket, SentPackets};
+use super::queue::{OutFrame, SentPackets};
 use super::{Connection, APP, HANDSHAKE, INITIAL};
 use crate::frame::Frame;
 use crate::params::DEFAULT_MAX_ACK_DELAY_MS;
@@ -23,15 +23,11 @@ const MINIMUM_WINDOW: u64 = 2 * MAX_DATAGRAM as u64;
 const PERSISTENT_CONGESTION_PTOS: u64 = 3;
 
 impl Connection {
-    pub(super) fn track_sent(
-        &mut self,
-        space: usize,
-        pn: u64,
-        ack_eliciting: bool,
-        size: u64,
-        frames: Vec<OutFrame>,
-    ) {
+    /// Lists the packet with the frames kept while it was built. A frame kept to resend makes its
+    /// packet ack-eliciting, so a packet that is not has none.
+    pub(super) fn track_sent(&mut self, space: usize, pn: u64, ack_eliciting: bool, size: u64) {
         if !ack_eliciting {
+            debug_assert!(self.spaces[space].sent.building().next().is_none());
             return;
         }
         self.bytes_in_flight += size;
@@ -42,12 +38,7 @@ impl Connection {
             self.last_activity_ms = self.now_ms;
         }
         self.spaces[space].last_ack_eliciting_ms = self.now_ms;
-        self.spaces[space].sent.push(SentPacket {
-            pn,
-            time_ms: self.now_ms,
-            size,
-            frames,
-        });
+        self.spaces[space].sent.push(pn, self.now_ms, size);
     }
 
     /// Bytes no longer in the network, acknowledged, lost or abandoned, may go out again at once.
@@ -76,24 +67,26 @@ impl Connection {
         let mut acked_bytes = 0u64;
         let mut congestion_acked_bytes = 0u64;
         for (low, high) in acked {
-            self.spaces[space].sent.remove_range(low, high, |packet| {
-                for frame_value in &packet.frames {
-                    match frame_value {
-                        OutFrame::Stream(range) => streams.acked(range),
-                        OutFrame::Frame(Frame::RetireConnectionId(sequence)) => {
-                            retiring.retain(|retiring| retiring != sequence);
+            self.spaces[space]
+                .sent
+                .remove_range(low, high, |packet, frames| {
+                    for frame_value in frames {
+                        match frame_value {
+                            OutFrame::Stream(range) => streams.acked(&range),
+                            OutFrame::Frame(Frame::RetireConnectionId(sequence)) => {
+                                retiring.retain(|&retiring| retiring != sequence);
+                            }
+                            OutFrame::Frame(_) => {}
                         }
-                        OutFrame::Frame(_) => {}
                     }
-                }
-                acked_bytes += packet.size;
-                if recovery_start.is_none_or(|start| packet.time_ms > start) {
-                    congestion_acked_bytes += packet.size;
-                }
-                if packet.pn == largest {
-                    newly_largest_time = Some(packet.time_ms);
-                }
-            });
+                    acked_bytes += packet.size;
+                    if recovery_start.is_none_or(|start| packet.time_ms > start) {
+                        congestion_acked_bytes += packet.size;
+                    }
+                    if packet.pn == largest {
+                        newly_largest_time = Some(packet.time_ms);
+                    }
+                });
         }
         let state = &mut self.spaces[space];
         let largest_advanced = state.largest_acked.is_none_or(|prev| largest > prev);
@@ -165,7 +158,7 @@ impl Connection {
                 packet.pn + PACKET_THRESHOLD <= largest_acked
                     || now.saturating_sub(packet.time_ms) >= loss_delay
             },
-            |packet| {
+            |packet, frames| {
                 lost_bytes += packet.size;
                 newest_lost_time =
                     Some(newest_lost_time.map_or(packet.time_ms, |t| t.max(packet.time_ms)));
@@ -180,7 +173,7 @@ impl Connection {
                 } else {
                     run = None;
                 }
-                rtx.extend(packet.frames);
+                rtx.extend(frames);
             },
         );
         state.loss_time_ms = state

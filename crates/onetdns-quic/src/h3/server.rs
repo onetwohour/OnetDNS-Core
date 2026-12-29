@@ -1,8 +1,9 @@
 //! The server side of DoH3: requests in, DNS answers and status codes out.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 
-use onetdns_core::memory::{extend_within, CountedMap};
+use onetdns_core::memory::{extend_within, queue_room, CountedMap};
 use onetdns_http2::server::{ALLOWED_METHODS, STATUS_BAD_REQUEST, STATUS_METHOD_NOT_ALLOWED};
 
 use super::control::{send_critical, Control};
@@ -24,7 +25,7 @@ pub struct H3Connection {
     goaway: Option<u64>,
     /// Requests whose streams have not ended yet.
     requests: CountedMap<u64, Vec<u8>>,
-    ready: Vec<H3DnsRequest>,
+    ready: VecDeque<H3DnsRequest>,
     /// The request bytes in `requests` and `ready`: taken from their streams, but not handed on, so
     /// they still count against the peer's flow control window.
     buffered: usize,
@@ -32,11 +33,6 @@ pub struct H3Connection {
     held: usize,
     pub(super) control: Control,
     decoder: qpack::Decoder,
-}
-
-/// What a request ready to be taken holds in data, by capacity.
-fn request_held(request: &H3DnsRequest) -> usize {
-    request.wire.capacity() + request.path.capacity()
 }
 
 impl H3Connection {
@@ -55,7 +51,7 @@ impl H3Connection {
             next_request: 0,
             goaway: None,
             requests: CountedMap::default(),
-            ready: Vec::new(),
+            ready: VecDeque::new(),
             buffered: 0,
             held: 0,
             control: Control::new(Role::Server),
@@ -111,9 +107,9 @@ impl H3Connection {
     fn try_extract(&mut self, id: u64, buf: &[u8]) -> Result<(), QuicError> {
         let status = match extract_dns_request(&mut self.decoder, id, buf) {
             Extracted::Done(q) => {
-                self.buffered += q.wire.len();
-                self.held += request_held(&q);
-                self.ready.push(q);
+                self.buffered += q.wire().len();
+                self.held += q.held();
+                self.ready.push_back(q);
                 return Ok(());
             }
             Extracted::Fatal(error) => return Err(error.into()),
@@ -144,7 +140,7 @@ impl H3Connection {
 
     fn process_streams(&mut self) -> Result<(), QuicError> {
         self.maybe_send_control()?;
-        for (id, _) in self.conn.take_resets() {
+        while let Some((id, _)) = self.conn.next_reset() {
             if id & 0x03 == 0x02 {
                 self.control.on_reset(id)?;
                 continue;
@@ -157,14 +153,13 @@ impl H3Connection {
             self.ready.retain(|request| {
                 let reset = request.stream_id == id;
                 if reset {
-                    self.buffered -= request.wire.len();
-                    self.held -= request_held(request);
+                    self.buffered -= request.wire().len();
+                    self.held -= request.held();
                 }
                 !reset
             });
         }
-        let events = self.conn.take_readable();
-        for (id, data, fin) in events {
+        while let Some((id, data, fin)) = self.conn.next_readable() {
             match id & 0x03 {
                 0x00 => self.on_request(id, data, fin)?,
                 0x02 => self.control.on_uni(id, &data, fin)?,
@@ -207,19 +202,22 @@ impl H3Connection {
         }
     }
 
-    pub fn take_requests_meta(&mut self) -> Vec<H3DnsRequest> {
-        let ready = std::mem::take(&mut self.ready);
-        for request in &ready {
-            self.buffered -= request.wire.len();
-            self.held -= request_held(request);
+    /// The next request whose stream has ended.
+    pub fn next_request(&mut self) -> Option<H3DnsRequest> {
+        let request = self.ready.pop_front()?;
+        if let Some(room) = queue_room(self.ready.len(), self.ready.capacity()) {
+            self.ready.shrink_to(room);
         }
-        ready
+        self.buffered -= request.wire().len();
+        self.held -= request.held();
+        Some(request)
     }
 
-    pub fn take_requests(&mut self) -> Vec<(u64, Vec<u8>)> {
-        self.take_requests_meta()
-            .into_iter()
-            .map(|r| (r.stream_id, r.wire))
+    /// Every request [`H3Connection::next_request`] would give, as (stream, DNS query).
+    #[cfg(test)]
+    pub(crate) fn take_requests(&mut self) -> Vec<(u64, Vec<u8>)> {
+        std::iter::from_fn(|| self.next_request())
+            .map(|r| (r.stream_id, r.into_wire()))
             .collect()
     }
 

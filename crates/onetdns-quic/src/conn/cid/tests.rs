@@ -155,8 +155,7 @@ fn peer_connection_ids_are_retired_as_the_peer_asks() {
     let datagram = server.take_datagram().expect("버림 알림 데이터그램");
     let mut announced: Vec<u64> = server.spaces[APP]
         .sent
-        .iter()
-        .flat_map(|packet| &packet.frames)
+        .kept()
         .filter_map(|frame_value| match frame_value {
             OutFrame::Frame(Frame::RetireConnectionId(sequence)) => Some(*sequence),
             _ => None,

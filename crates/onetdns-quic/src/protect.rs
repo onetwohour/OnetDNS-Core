@@ -6,8 +6,11 @@ use aes::cipher::generic_array::GenericArray;
 use aes::cipher::{BlockEncrypt, KeyInit};
 use aes::{Aes128, Aes256};
 use onetdns_tls::aead::{aead_for_suite, Aead, AeadKey, WipedBox, TAG_LEN};
-use onetdns_tls::keyschedule::{hkdf_expand_label, suite_params, Hash};
+use onetdns_tls::keyschedule::{hkdf_expand_label_into, suite_params, Hash};
 use zeroize::{Zeroize, Zeroizing};
+
+/// The keys of AES-256-GCM and ChaCha20-Poly1305; those of AES-128-GCM are shorter.
+const MAX_KEY_LEN: usize = 32;
 
 /// A TLS 1.3 suite as QUIC uses it: RFC 9001 seals packets with its AEAD and derives every key with
 /// its hash.
@@ -36,28 +39,36 @@ impl Suite {
         })
     }
 
-    fn expand(self, secret: &[u8], label: &str, len: usize) -> Zeroizing<Vec<u8>> {
-        Zeroizing::new(hkdf_expand_label(self.hash, secret, label, b"", len))
+    fn expand(self, secret: &[u8], label: &str, out: &mut [u8]) {
+        hkdf_expand_label_into(self.hash, secret, label, b"", out);
     }
 
     /// One direction's keys, from its traffic secret.
     pub fn keys(self, secret: &[u8]) -> PacketKeys {
+        let mut header = Zeroizing::new([0u8; MAX_KEY_LEN]);
+        let header = &mut header[..self.key_len];
+        self.expand(secret, "quic hp", header);
         PacketKeys {
             packet: self.packet_key(secret),
-            header: HeaderKey::new(self.aead, &self.expand(secret, "quic hp", self.key_len)),
+            header: HeaderKey::new(self.aead, header),
         }
     }
 
     /// The AEAD key and IV alone; a key update keeps the header protection key.
     pub fn packet_key(self, secret: &[u8]) -> PacketKey {
-        let key = self.expand(secret, "quic key", self.key_len);
-        let iv = self.expand(secret, "quic iv", 12);
-        PacketKey::new(self.aead, &key, &iv)
+        let mut key = Zeroizing::new([0u8; MAX_KEY_LEN]);
+        let key = &mut key[..self.key_len];
+        let mut iv = Zeroizing::new([0u8; 12]);
+        self.expand(secret, "quic key", key);
+        self.expand(secret, "quic iv", &mut iv[..]);
+        PacketKey::new(self.aead, key, &iv[..])
     }
 
     /// The secret of the next key phase.
     pub fn next_secret(self, secret: &[u8]) -> Zeroizing<Vec<u8>> {
-        self.expand(secret, "quic ku", secret.len())
+        let mut next = Zeroizing::new(vec![0; secret.len()]);
+        self.expand(secret, "quic ku", &mut next);
+        next
     }
 
     /// How many packets one key may seal (RFC 9001). ChaCha20-Poly1305's limit is above the 2^62
@@ -238,6 +249,12 @@ mod tests {
     use super::*;
     use crate::testing::hex;
 
+    fn expanded(suite: Suite, secret: &[u8], label: &str, len: usize) -> Vec<u8> {
+        let mut out = vec![0; len];
+        suite.expand(secret, label, &mut out);
+        out
+    }
+
     fn sample(s: &str) -> [u8; 16] {
         hex(s).try_into().unwrap()
     }
@@ -267,11 +284,11 @@ mod tests {
     fn rfc9001_a1_initial_keys() {
         let (client, server) = crate::initial_secrets(&hex("8394c8f03e515708"));
         assert_eq!(
-            client,
+            client[..],
             hex("c00cf151ca5be075ed0ebfb5c80323c42d6b7db67881289af4008f1f6c357aea")
         );
         assert_eq!(
-            server,
+            server[..],
             hex("3c199828fd139efd216c155ad844cc81fb82fa8d7446fa7d78be803acdda951b")
         );
         let initial = Suite::INITIAL;
@@ -289,9 +306,9 @@ mod tests {
                 "c206b8d9b9f0f37644430b490eeaa314",
             ),
         ] {
-            assert_eq!(*initial.expand(secret, "quic key", 16), hex(key));
-            assert_eq!(*initial.expand(secret, "quic iv", 12), hex(iv));
-            assert_eq!(*initial.expand(secret, "quic hp", 16), hex(hp));
+            assert_eq!(expanded(initial, secret, "quic key", 16), hex(key));
+            assert_eq!(expanded(initial, secret, "quic iv", 12), hex(iv));
+            assert_eq!(expanded(initial, secret, "quic hp", 16), hex(hp));
         }
     }
 
@@ -301,15 +318,15 @@ mod tests {
         let suite = Suite::from_tls(0x1302).unwrap();
         let secret: Vec<u8> = (0..48).collect();
         assert_eq!(
-            *suite.expand(&secret, "quic key", suite.key_len),
+            expanded(suite, &secret, "quic key", suite.key_len),
             hex("95c517eea81b6469ff8f27a065fd04c1a27b3023591b93e273a9df5f921d1f68")
         );
         assert_eq!(
-            *suite.expand(&secret, "quic iv", 12),
+            expanded(suite, &secret, "quic iv", 12),
             hex("a8d8316bf5bb0bbfa74cbf17")
         );
         assert_eq!(
-            *suite.expand(&secret, "quic hp", suite.key_len),
+            expanded(suite, &secret, "quic hp", suite.key_len),
             hex("307135de335efef95873468a03d3dfa1e38050df7cc6ab7f22fd7aced73b66e5")
         );
         assert_eq!(

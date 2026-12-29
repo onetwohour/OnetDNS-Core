@@ -49,6 +49,10 @@ fn pump(client: &mut Connection, server: &mut Connection) {
     }
 }
 
+fn requests(conn: &mut Connection) -> Vec<(u64, Vec<u8>)> {
+    std::iter::from_fn(|| conn.next_stream_request()).collect()
+}
+
 /// Skips certificate checks and has sent nothing yet.
 fn client_connection(alpn: &[u8]) -> Connection {
     let client_cfg = ClientConfig {
@@ -260,10 +264,10 @@ fn late_answer_to_a_closed_stream_keeps_the_connection() {
     client.send_dns_message(0, &answer).unwrap();
     client.send_dns_message(4, &answer).unwrap();
     pump(&mut client, &mut server);
-    assert_eq!(server.take_stream_requests().len(), 2);
+    assert_eq!(requests(&mut server).len(), 2);
     server.send_dns_message(0, &answer).unwrap();
     pump(&mut client, &mut server);
-    assert_eq!(client.take_stream_requests().len(), 1);
+    assert_eq!(requests(&mut client).len(), 1);
 
     let mut socket = Socket::new(onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap());
     let client_socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
@@ -293,7 +297,7 @@ fn late_answer_to_a_closed_stream_keeps_the_connection() {
         if let Ok((n, _)) = wait.recv_from(&client_socket, &mut buf) {
             client.recv_datagram(&mut buf[..n]).unwrap();
         }
-        answered = client.take_stream_requests();
+        answered = requests(&mut client);
     }
     assert_eq!(
         answered,
@@ -314,7 +318,7 @@ fn a_draining_connection_stays_until_its_last_answer_is_acknowledged() {
         .send_dns_message(0, &query.try_encode().unwrap())
         .unwrap();
     pump(&mut client, &mut server);
-    assert_eq!(server.take_stream_requests().len(), 1);
+    assert_eq!(requests(&mut server).len(), 1);
 
     let mut socket = Socket::new(onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap());
     let client_socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
@@ -339,7 +343,7 @@ fn a_draining_connection_stays_until_its_last_answer_is_acknowledged() {
     // The flush already sent every datagram, so the first quiet wait ends them.
     while let Ok((n, _)) = wait.recv_from(&client_socket, &mut buf) {
         client.recv_datagram(&mut buf[..n]).unwrap();
-        answered.extend(client.take_stream_requests());
+        answered.extend(requests(&mut client));
     }
     assert_eq!(answered, vec![(0, answer)]);
     let Some(ConnState::Open(server)) = table.conns.get_mut(&SERVER_KEY).map(|e| &mut e.state)
@@ -367,7 +371,7 @@ fn an_unanswered_query_resets_only_its_stream() {
         .send_dns_message(0, &query.try_encode().unwrap())
         .unwrap();
     pump(&mut client, &mut server);
-    assert_eq!(server.take_stream_requests().len(), 1);
+    assert_eq!(requests(&mut server).len(), 1);
 
     let mut socket = Socket::new(onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap());
     let client_socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
@@ -393,7 +397,7 @@ fn an_unanswered_query_resets_only_its_stream() {
         if let Ok((n, _)) = wait.recv_from(&client_socket, &mut buf) {
             client.recv_datagram(&mut buf[..n]).unwrap();
         }
-        resets = client.take_resets();
+        resets.extend(std::iter::from_fn(|| client.next_reset()));
     }
     assert_eq!(resets, vec![(0, onetdns_quic::doq::UNSPECIFIED_ERROR)]);
     assert!(!client.is_closed());
@@ -481,7 +485,7 @@ fn answers_a_peer_does_not_read_wait_on_its_connection() {
         client.send_dns_message(id, &query).unwrap();
     }
     pump(&mut client, &mut server);
-    assert_eq!(server.take_stream_requests().len(), streams.len());
+    assert_eq!(requests(&mut server).len(), streams.len());
 
     let mut socket = Socket::new(onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap());
     let client_socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
@@ -807,7 +811,7 @@ impl Busy {
             &self.wait,
         );
         self.listener.maintain(false, &mut VecDeque::new());
-        self.answered += self.client.take_stream_requests().len() as u64;
+        self.answered += requests(&mut self.client).len() as u64;
         let answer = self.answer;
         assert_eq!(
             close_of(&self.client),
@@ -815,7 +819,7 @@ impl Busy {
             "답이 {answer} 바이트일 때 바쁜 상대의 연결이 닫혔습니다"
         );
         assert!(
-            self.client.take_resets().is_empty(),
+            self.client.next_reset().is_none(),
             "답이 {answer} 바이트일 때 바쁜 상대의 답을 버렸습니다"
         );
     }

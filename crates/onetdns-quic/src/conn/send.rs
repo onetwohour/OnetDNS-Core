@@ -3,7 +3,7 @@
 use onetdns_tls::aead::TAG_LEN;
 
 use super::limits::{MAX_ACK_RANGES, MAX_DATAGRAM, MIN_INITIAL_DATAGRAM, PN_LEN};
-use super::queue::{keep_to_resend, FrameQueue, OutFrame};
+use super::queue::{FrameQueue, OutFrame, SentPackets};
 use super::recovery::{is_ack_eliciting, is_retransmittable};
 use super::sending::SendStreams;
 use super::{Connection, Role, SpaceState, APP, HANDSHAKE, INITIAL};
@@ -91,25 +91,19 @@ impl Connection {
         let Some(packet) = dg.begin(&header, state.next_pn) else {
             return dg.abandon(start);
         };
-        let mut rtx_frames: Vec<OutFrame> = Vec::new();
         let mut ack_eliciting = false;
         self.append_ack(space, dg.buf, FRAMES_END);
         if has_frames {
+            let state = &mut self.spaces[space];
             append_queued_frames(
-                &mut self.spaces[space].rtx,
+                &mut state.rtx,
                 dg.buf,
-                &mut rtx_frames,
+                &mut state.sent,
                 &mut ack_eliciting,
                 FRAMES_END,
                 &self.send_streams,
             );
-            append_crypto_chunk(
-                &mut self.spaces[space],
-                dg.buf,
-                &mut rtx_frames,
-                &mut ack_eliciting,
-                FRAMES_END,
-            );
+            append_crypto_chunk(state, dg.buf, &mut ack_eliciting, FRAMES_END);
         }
         if dg.buf.len() == packet.payload_start() {
             return dg.abandon(start);
@@ -124,7 +118,7 @@ impl Connection {
             self.probes = self.probes.saturating_sub(1);
         }
         let len = (dg.buf.len() - start) as u64;
-        self.track_sent(space, packet.pn(), ack_eliciting, len, rtx_frames);
+        self.track_sent(space, packet.pn(), ack_eliciting, len);
         true
     }
 
@@ -155,36 +149,30 @@ impl Connection {
         let Some(packet) = dg.begin(&header, self.spaces[APP].next_pn) else {
             return dg.abandon(start);
         };
-        let mut rtx_frames: Vec<OutFrame> = Vec::new();
         let mut ack_eliciting = false;
         self.append_ack(APP, dg.buf, FRAMES_END);
         if has_frames {
+            let state = &mut self.spaces[APP];
             append_queued_frames(
-                &mut self.spaces[APP].rtx,
+                &mut state.rtx,
                 dg.buf,
-                &mut rtx_frames,
+                &mut state.sent,
                 &mut ack_eliciting,
                 FRAMES_END,
                 &self.send_streams,
             );
-            append_crypto_chunk(
-                &mut self.spaces[APP],
-                dg.buf,
-                &mut rtx_frames,
-                &mut ack_eliciting,
-                FRAMES_END,
-            );
+            append_crypto_chunk(state, dg.buf, &mut ack_eliciting, FRAMES_END);
             for queue in [&mut self.out_limits, &mut self.out_frames_app] {
                 append_queued_frames(
                     queue,
                     dg.buf,
-                    &mut rtx_frames,
+                    &mut self.spaces[APP].sent,
                     &mut ack_eliciting,
                     FRAMES_END,
                     &self.send_streams,
                 );
             }
-            self.append_stream_frames(dg.buf, &mut rtx_frames, &mut ack_eliciting, FRAMES_END);
+            self.append_stream_frames(dg.buf, &mut ack_eliciting, FRAMES_END);
         }
         if dg.buf.len() == packet.payload_start() {
             return dg.abandon(start);
@@ -194,7 +182,7 @@ impl Connection {
         if ack_eliciting && !window_open {
             self.probes = self.probes.saturating_sub(1);
         }
-        for frame in &rtx_frames {
+        for frame in self.spaces[APP].sent.building() {
             if let OutFrame::Frame(Frame::MaxStreams { uni, max }) = *frame {
                 let sent = if uni {
                     &mut self.sent_max_streams_uni
@@ -205,7 +193,7 @@ impl Connection {
             }
         }
         let len = (dg.buf.len() - start) as u64;
-        self.track_sent(APP, packet.pn(), ack_eliciting, len, rtx_frames);
+        self.track_sent(APP, packet.pn(), ack_eliciting, len);
         true
     }
 
@@ -226,17 +214,16 @@ impl Connection {
         let Some(packet) = dg.begin(&header, self.spaces[APP].next_pn) else {
             return dg.abandon(start);
         };
-        let mut rtx_frames: Vec<OutFrame> = Vec::new();
         let mut ack_eliciting = false;
         append_queued_frames(
             &mut self.out_frames_early,
             dg.buf,
-            &mut rtx_frames,
+            &mut self.spaces[APP].sent,
             &mut ack_eliciting,
             FRAMES_END,
             &self.send_streams,
         );
-        self.append_stream_frames(dg.buf, &mut rtx_frames, &mut ack_eliciting, FRAMES_END);
+        self.append_stream_frames(dg.buf, &mut ack_eliciting, FRAMES_END);
         if dg.buf.len() == packet.payload_start() {
             return dg.abandon(start);
         }
@@ -245,7 +232,7 @@ impl Connection {
         self.spaces[APP].next_pn += 1;
         self.early_sent = true;
         let len = (dg.buf.len() - start) as u64;
-        self.track_sent(APP, packet.pn(), ack_eliciting, len, rtx_frames);
+        self.track_sent(APP, packet.pn(), ack_eliciting, len);
         true
     }
 
@@ -380,7 +367,7 @@ impl Datagram<'_> {
 fn append_queued_frames(
     queue: &mut FrameQueue,
     buf: &mut Vec<u8>,
-    retransmittable: &mut Vec<OutFrame>,
+    sent: &mut SentPackets,
     ack_eliciting: &mut bool,
     limit: usize,
     streams: &SendStreams,
@@ -434,7 +421,7 @@ fn append_queued_frames(
             *ack_eliciting = true;
         }
         if is_retransmittable(&item) {
-            keep_to_resend(retransmittable, item);
+            sent.keep(item);
         }
     }
 }
@@ -442,7 +429,6 @@ fn append_queued_frames(
 fn append_crypto_chunk(
     space: &mut SpaceState,
     buf: &mut Vec<u8>,
-    retransmittable: &mut Vec<OutFrame>,
     ack_eliciting: &mut bool,
     limit: usize,
 ) {
@@ -460,7 +446,7 @@ fn append_crypto_chunk(
     space.send_crypto_offset = offset.saturating_add(n as u64);
     frame::encode(buf, &frame_value);
     *ack_eliciting = true;
-    keep_to_resend(retransmittable, frame_value.into());
+    space.sent.keep(frame_value.into());
 }
 
 #[cfg(test)]

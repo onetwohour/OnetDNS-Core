@@ -239,8 +239,8 @@ mod tests {
         let baseline = server.retained_payload_bytes();
 
         server.retry_token = vec![0; 4 * 1024];
-        server.reset_streams = Vec::with_capacity(64);
-        server.reset_streams.push((0, 0));
+        server.reset_streams = std::collections::VecDeque::with_capacity(64);
+        server.reset_streams.push_back((0, 0));
         let retained = server.retained_payload_bytes();
         let minimum_growth = server.retry_token.capacity().saturating_add(
             server

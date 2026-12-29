@@ -20,6 +20,7 @@ pub use close::{ClosePeriod, PeerClose};
 pub use error::{QuicDiagnostic, QuicError};
 pub use limits::{MAX_RECV_UDP_PAYLOAD, MIN_INITIAL_DATAGRAM};
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use onetdns_core::memory::CountedMap;
@@ -169,9 +170,9 @@ pub struct Connection {
     streams: CountedMap<u64, StreamRecv>,
     /// Finished streams, so an ID cannot be reopened.
     closed_recv_ranges: StreamRanges,
-    reset_streams: Vec<(u64, u64)>,
+    reset_streams: VecDeque<(u64, u64)>,
     /// Streams whose data has all arrived, in that order; it waits in `streams` to be taken whole.
-    completed_streams: Vec<u64>,
+    completed_streams: VecDeque<u64>,
     /// Sum of the highest offsets across streams, for flow control.
     recv_total_highest: u64,
     /// Held and not yet taken by the caller.
@@ -190,7 +191,7 @@ pub struct Connection {
     sent_max_streams_uni: u64,
 
     /// Data handed out as it arrives and not yet taken.
-    readable: Vec<(u64, Vec<u8>, bool)>,
+    readable: VecDeque<(u64, Vec<u8>, bool)>,
     /// What `streams` and `readable` hold in stream data, by capacity.
     recv_payload: usize,
     /// Stream data waits for its stream to end and is taken whole.
@@ -341,8 +342,8 @@ impl Connection {
             out_limits: FrameQueue::default(),
             streams: CountedMap::default(),
             closed_recv_ranges: Default::default(),
-            reset_streams: Vec::new(),
-            completed_streams: Vec::new(),
+            reset_streams: VecDeque::new(),
+            completed_streams: VecDeque::new(),
             recv_total_highest: 0,
             recv_buffered: 0,
             local_max_data,
@@ -353,7 +354,7 @@ impl Connection {
             peer_retired_bidi: 0,
             sent_max_streams_bidi: local_max_streams_bidi,
             sent_max_streams_uni: local_max_streams_uni,
-            readable: Vec::new(),
+            readable: VecDeque::new(),
             recv_payload: 0,
             whole_streams: true,
             send_streams: SendStreams::default(),
@@ -458,8 +459,8 @@ impl Connection {
             out_limits: FrameQueue::default(),
             streams: CountedMap::default(),
             closed_recv_ranges: Default::default(),
-            reset_streams: Vec::new(),
-            completed_streams: Vec::new(),
+            reset_streams: VecDeque::new(),
+            completed_streams: VecDeque::new(),
             recv_total_highest: 0,
             recv_buffered: 0,
             local_max_data,
@@ -470,7 +471,7 @@ impl Connection {
             peer_retired_bidi: 0,
             sent_max_streams_bidi: local_max_streams_bidi,
             sent_max_streams_uni: local_max_streams_uni,
-            readable: Vec::new(),
+            readable: VecDeque::new(),
             recv_payload: 0,
             whole_streams: true,
             send_streams: SendStreams::default(),

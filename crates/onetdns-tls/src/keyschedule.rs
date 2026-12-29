@@ -53,21 +53,22 @@ pub fn hkdf_extract(hash: Hash, salt: &[u8], ikm: &[u8]) -> Vec<u8> {
 
 pub fn hkdf_expand(hash: Hash, prk: &[u8], info: &[u8], len: usize) -> Vec<u8> {
     let mut okm = vec![0u8; len];
-    match hash {
-        Hash::Sha256 => {
-            hkdf::Hkdf::<sha2::Sha256>::from_prk(prk)
-                .expect("PRK length")
-                .expand(info, &mut okm)
-                .expect("OKM length");
-        }
-        Hash::Sha384 => {
-            hkdf::Hkdf::<sha2::Sha384>::from_prk(prk)
-                .expect("PRK length")
-                .expand(info, &mut okm)
-                .expect("OKM length");
-        }
-    }
+    expand_into(hash, prk, &[info], &mut okm);
     okm
+}
+
+/// HKDF-Expand with the parts of `info` as one, filling `out`.
+fn expand_into(hash: Hash, prk: &[u8], info: &[&[u8]], out: &mut [u8]) {
+    match hash {
+        Hash::Sha256 => hkdf::Hkdf::<sha2::Sha256>::from_prk(prk)
+            .expect("PRK length")
+            .expand_multi_info(info, out)
+            .expect("OKM length"),
+        Hash::Sha384 => hkdf::Hkdf::<sha2::Sha384>::from_prk(prk)
+            .expect("PRK length")
+            .expand_multi_info(info, out)
+            .expect("OKM length"),
+    }
 }
 
 /// A fixed prefix on the label makes keys for different uses come out of the same secret
@@ -79,14 +80,32 @@ pub fn hkdf_expand_label(
     context: &[u8],
     len: usize,
 ) -> Vec<u8> {
-    let mut info = Vec::new();
-    info.extend_from_slice(&(len as u16).to_be_bytes());
-    let full = format!("tls13 {label}");
-    info.push(full.len() as u8);
-    info.extend_from_slice(full.as_bytes());
-    info.push(context.len() as u8);
-    info.extend_from_slice(context);
-    hkdf_expand(hash, secret, &info, len)
+    let mut okm = vec![0u8; len];
+    hkdf_expand_label_into(hash, secret, label, context, &mut okm);
+    okm
+}
+
+/// [`hkdf_expand_label`] filling `out`.
+pub fn hkdf_expand_label_into(
+    hash: Hash,
+    secret: &[u8],
+    label: &str,
+    context: &[u8],
+    out: &mut [u8],
+) {
+    const PREFIX: &[u8] = b"tls13 ";
+    let length = (out.len() as u16).to_be_bytes();
+    let label_length = [(PREFIX.len() + label.len()) as u8];
+    let context_length = [context.len() as u8];
+    let info = [
+        &length[..],
+        &label_length,
+        PREFIX,
+        label.as_bytes(),
+        &context_length,
+        context,
+    ];
+    expand_into(hash, secret, &info, out);
 }
 
 pub fn derive_secret(hash: Hash, secret: &[u8], label: &str, transcript_hash: &[u8]) -> Vec<u8> {

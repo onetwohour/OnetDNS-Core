@@ -1,5 +1,7 @@
 use std::collections::BTreeMap;
 
+use onetdns_core::test_alloc;
+
 use super::*;
 
 fn crypto(offset: u64, len: usize) -> Frame {
@@ -9,12 +11,14 @@ fn crypto(offset: u64, len: usize) -> Frame {
     }
 }
 
-fn packet(pn: u64, frames: Vec<Frame>) -> SentPacket {
-    SentPacket {
-        pn,
-        time_ms: pn,
-        size: 100 + pn,
-        frames: frames.into_iter().map(OutFrame::from).collect(),
+fn send(sent: &mut SentPackets, pn: u64, frames: Vec<Frame>) {
+    sent.push_with(pn, pn, 100 + pn, frames.into_iter().map(OutFrame::from));
+}
+
+fn offset(frame: &OutFrame) -> u64 {
+    match frame {
+        OutFrame::Frame(Frame::Crypto { offset, .. }) => *offset,
+        other => panic!("{other:?}"),
     }
 }
 
@@ -55,10 +59,14 @@ fn frame_queue_counts_what_its_frames_own() {
 }
 
 #[test]
-fn a_packet_with_one_frame_to_resend_keeps_room_for_that_frame_alone() {
-    let mut frames = Vec::new();
-    keep_to_resend(&mut frames, Frame::Ping.into());
-    assert_eq!(frames.capacity(), 1);
+fn a_packet_allocates_nothing_once_the_list_has_room() {
+    let mut sent = SentPackets::default();
+    let round = |sent: &mut SentPackets, pn| {
+        sent.push_with(pn, pn, 100, [Frame::MaxData(pn).into()]);
+        sent.remove_range(pn, pn, |_, frames| assert_eq!(frames.count(), 1));
+    };
+    round(&mut sent, 0);
+    assert_eq!(test_alloc::peak(|| round(&mut sent, 1)), 0);
 }
 
 #[test]
@@ -93,9 +101,10 @@ fn a_newer_limit_replaces_the_queued_one_of_its_kind() {
 }
 
 #[test]
-/// Whatever order packets are acknowledged and lost in, the list holds the rest in order, the
-/// totals match them, no hole stays at either end, and the room left behind is given back.
-fn acknowledged_and_lost_packets_leave_in_any_order() {
+/// Whatever order packets are acknowledged, lost and probed in, the list holds the rest in order
+/// with their own frames, the totals match them, no hole stays at either end, and the room left
+/// behind is given back.
+fn acknowledged_lost_and_probed_packets_leave_in_any_order() {
     let mut state = 0x9e37_79b9_7f4a_7c15_u64;
     let mut random = |bound: u64| {
         state ^= state << 13;
@@ -104,30 +113,36 @@ fn acknowledged_and_lost_packets_leave_in_any_order() {
         state % bound
     };
     let mut sent = SentPackets::default();
-    let mut model = BTreeMap::new();
+    // Each packet's size and the data of its one frame, 0 once a probe moved the frame.
+    let mut model: BTreeMap<u64, (u64, usize)> = BTreeMap::new();
+    let carried = |pn, len| if len > 0 { vec![pn] } else { Vec::new() };
     let mut next = 0u64;
     for _ in 0..4000 {
-        let mut removed = Vec::new();
-        let expected: Vec<u64> = match random(4) {
+        let mut removed: Vec<(u64, Vec<u64>)> = Vec::new();
+        let gone: Vec<u64> = match random(5) {
             0 | 1 => {
-                let len = usize::try_from(random(50)).unwrap();
-                sent.push(packet(next, vec![crypto(next, len)]));
-                model.insert(next, 100 + next);
+                let len = 1 + usize::try_from(random(50)).unwrap();
+                send(&mut sent, next, vec![crypto(next, len)]);
+                model.insert(next, (100 + next, len));
                 next += 1 + random(3);
                 Vec::new()
             }
             2 => {
                 let low = random(next + 1);
                 let high = low + random(8);
-                sent.remove_range(low, high, |packet| removed.push(packet.pn));
+                sent.remove_range(low, high, |packet, frames| {
+                    removed.push((packet.pn, frames.map(|frame| offset(&frame)).collect()));
+                });
                 model.range(low..=high).map(|(&pn, _)| pn).collect()
             }
-            _ => {
+            3 => {
                 let largest = random(next + 1);
                 sent.remove_lost(
                     largest,
                     |packet| packet.pn % 3 == 0,
-                    |packet| removed.push(packet.pn),
+                    |packet, frames| {
+                        removed.push((packet.pn, frames.map(|frame| offset(&frame)).collect()));
+                    },
                 );
                 model
                     .range(..=largest)
@@ -135,26 +150,53 @@ fn acknowledged_and_lost_packets_leave_in_any_order() {
                     .filter(|pn| pn % 3 == 0)
                     .collect()
             }
+            _ => {
+                let probes = random(3);
+                let mut taken = 0;
+                let mut moved = FrameQueue::default();
+                sent.requeue_oldest(
+                    &mut moved,
+                    |_| {
+                        taken += 1;
+                        taken <= probes
+                    },
+                    |_| true,
+                );
+                let mut expected = Vec::new();
+                for (&pn, packet) in model.iter_mut().filter(|(_, packet)| packet.1 > 0) {
+                    if expected.len() as u64 == probes {
+                        break;
+                    }
+                    expected.push(pn);
+                    packet.1 = 0;
+                }
+                assert_eq!(moved.iter().map(offset).collect::<Vec<_>>(), expected);
+                Vec::new()
+            }
         };
-        for pn in &expected {
-            model.remove(pn);
-        }
-        assert_eq!(removed, expected);
+        let gone: Vec<(u64, Vec<u64>)> = gone
+            .into_iter()
+            .map(|pn| (pn, carried(pn, model.remove(&pn).unwrap().1)))
+            .collect();
+        assert_eq!(removed, gone);
         assert_eq!(
-            sent.iter().map(|packet| packet.pn).collect::<Vec<_>>(),
-            model.keys().copied().collect::<Vec<_>>()
+            sent.iter()
+                .map(|packet| (packet.pn, sent.frames_of(packet).map(offset).collect()))
+                .collect::<Vec<_>>(),
+            model
+                .iter()
+                .map(|(&pn, &(_, len))| (pn, carried(pn, len)))
+                .collect::<Vec<_>>()
         );
         assert_eq!(sent.len(), model.len());
-        assert_eq!(sent.in_flight(), model.values().sum::<u64>());
-        let heap: usize = sent
-            .iter()
-            .map(|packet| frames_heap(&packet.frames, packet.frames.capacity()))
-            .sum();
-        assert_eq!(sent.heap, heap);
+        assert_eq!(sent.in_flight(), model.values().map(|p| p.0).sum::<u64>());
+        assert_eq!(sent.heap, model.values().map(|p| p.1).sum::<usize>());
         assert!(!matches!(sent.slots.front(), Some(Slot::Gone(_))));
         assert!(!matches!(sent.slots.back(), Some(Slot::Gone(_))));
+        assert!(!matches!(sent.frames.front(), Some(None)));
         assert!(
-            sent.slots.capacity() <= 4 * sent.slots.len().max(2),
+            sent.slots.capacity() <= 4 * sent.slots.len().max(2)
+                && sent.frames.capacity() <= 4 * sent.frames.len().max(2),
             "패킷이 빠진 만큼 목록을 줄이지 않았습니다"
         );
     }
@@ -165,22 +207,36 @@ fn acknowledged_and_lost_packets_leave_in_any_order() {
 fn the_list_gives_back_its_room_after_a_peak() {
     let mut sent = SentPackets::default();
     for pn in 0..64 {
-        sent.push(packet(pn, vec![crypto(pn, 10)]));
+        send(&mut sent, pn, vec![crypto(pn, 10)]);
     }
-    sent.remove_range(0, 62, |_| {});
+    sent.remove_range(0, 62, |_, _| {});
     assert_eq!(sent.len(), 1);
     assert!(
-        sent.slots.capacity() <= 4 * 2,
-        "패킷이 빠진 만큼 목록을 줄이지 않았습니다: {}",
-        sent.slots.capacity()
+        sent.slots.capacity() <= 4 * 2 && sent.frames.capacity() <= 4 * 2,
+        "패킷이 빠진 만큼 목록을 줄이지 않았습니다: {} {}",
+        sent.slots.capacity(),
+        sent.frames.capacity()
     );
+}
+
+#[test]
+/// A packet carrying one frame keeps a slot and a frame's place, what
+/// [`SentPackets::ONE_RANGE_BYTES`] counts for it.
+fn a_packet_of_one_frame_keeps_one_range() {
+    let mut sent = SentPackets::default();
+    for pn in 0..5 {
+        send(&mut sent, pn, vec![Frame::Ping]);
+    }
+    sent.slots.shrink_to_fit();
+    sent.frames.shrink_to_fit();
+    assert_eq!(sent.retained_bytes(), 5 * SentPackets::ONE_RANGE_BYTES);
 }
 
 #[test]
 fn a_probe_moves_the_oldest_frames_and_keeps_the_packets() {
     let mut sent = SentPackets::default();
     for pn in 0..4 {
-        sent.push(packet(pn, vec![crypto(pn, 10)]));
+        send(&mut sent, pn, vec![crypto(pn, 10)]);
     }
     let in_flight = sent.in_flight();
     let mut rtx = FrameQueue::default();
@@ -194,18 +250,11 @@ fn a_probe_moves_the_oldest_frames_and_keeps_the_packets() {
         },
         keep,
     );
-    let ids = |rtx: &FrameQueue| -> Vec<u64> {
-        rtx.iter()
-            .filter_map(|frame| match frame {
-                OutFrame::Frame(Frame::Crypto { offset, .. }) => Some(*offset),
-                _ => None,
-            })
-            .collect()
-    };
+    let ids = |rtx: &FrameQueue| rtx.iter().map(offset).collect::<Vec<_>>();
     assert_eq!(ids(&rtx), [0, 1]);
     assert_eq!(sent.len(), 4);
     assert_eq!(sent.in_flight(), in_flight);
-    assert_eq!(sent.heap, 2 * (size_of::<OutFrame>() + 10));
+    assert_eq!(sent.heap, 2 * 10);
 
     sent.requeue_oldest(&mut rtx, |_| true, keep);
     assert_eq!(ids(&rtx), [0, 1, 2, 3], "옮긴 패킷은 건너뛴다");
@@ -213,7 +262,7 @@ fn a_probe_moves_the_oldest_frames_and_keeps_the_packets() {
     assert_eq!(rtx.heap, 4 * 10);
 
     let mut sent = SentPackets::default();
-    sent.push(packet(0, vec![crypto(0, 10), Frame::Ping]));
+    send(&mut sent, 0, vec![crypto(0, 10), Frame::Ping]);
     let mut rtx = FrameQueue::default();
     let ping = OutFrame::Frame(Frame::Ping);
     sent.requeue_oldest(&mut rtx, |_| true, |frame| *frame == ping);

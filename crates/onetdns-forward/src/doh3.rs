@@ -200,7 +200,7 @@ fn roundtrip(
         flush_out(&mut c.sock, &mut c.h3)?;
 
         check_peer_revocation(c.h3.conn_mut(), &c.server_name, &mut c.revocation_checked)?;
-        for (rid, response) in c.h3.take_responses() {
+        while let Some((rid, response)) = c.h3.next_response() {
             if rid != sid {
                 continue;
             }
@@ -378,7 +378,8 @@ mod tests {
                     conns.remove(&peer);
                     continue;
                 }
-                for (sid, query) in h3c.take_requests() {
+                while let Some(request) = h3c.next_request() {
+                    let (sid, query) = (request.stream_id, request.into_wire());
                     if let Ok(req) = Message::parse(&query) {
                         respond(h3c, sid, &req);
                     }
@@ -456,7 +457,8 @@ mod tests {
                     refused.remove(&peer);
                     continue;
                 }
-                for (sid, query) in h3c.take_requests() {
+                while let Some(request) = h3c.next_request() {
+                    let (sid, query) = (request.stream_id, request.into_wire());
                     let Ok(req) = Message::parse(&query) else {
                         continue;
                     };

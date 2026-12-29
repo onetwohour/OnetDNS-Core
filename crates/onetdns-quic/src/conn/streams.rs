@@ -1,15 +1,12 @@
 //! Streams: receiving and reassembling data, flow control credit, and queueing data to send.
 
-use std::collections::HashMap;
-
-use onetdns_core::memory::{extend_within, CountedMap};
+use onetdns_core::memory::{extend_within, queue_room, CountedMap};
 
 use super::error::QuicError;
 use super::limits::{MAX_FLOW_CONTROL, MAX_STREAM_REASSEMBLY};
-use super::queue::{keep_to_resend, OutFrame};
 use super::reassembly::Reasm;
 use super::sending::SendStream;
-use super::{Connection, Role};
+use super::{Connection, Role, APP};
 use crate::doq::message_end;
 use crate::frame::{self, Frame};
 use crate::params::MAX_STREAMS_LIMIT;
@@ -36,8 +33,8 @@ impl StreamRecv {
 }
 
 impl Connection {
-    /// Hands stream data to [`Connection::take_readable`] as it arrives, instead of each stream
-    /// whole to [`Connection::take_stream_requests`] once it ends. HTTP/3 reads this way, since its
+    /// Hands stream data to [`Connection::next_readable`] as it arrives, instead of each stream
+    /// whole to [`Connection::next_stream_request`] once it ends. HTTP/3 reads this way, since its
     /// control streams never end. Called before the first datagram.
     pub fn read_streams_as_they_arrive(&mut self) {
         self.whole_streams = false;
@@ -165,7 +162,7 @@ impl Connection {
             self.abort_send(id, error_code);
         }
         self.retire_peer_stream(id);
-        self.reset_streams.push((id, error_code));
+        self.reset_streams.push_back((id, error_code));
         Ok(())
     }
 
@@ -396,38 +393,54 @@ impl Connection {
         self.ensure_recv_stream_credit(id, stream_limit);
         if whole {
             if ended {
-                self.completed_streams.push(id);
+                self.completed_streams.push_back(id);
             }
         } else if !newly.is_empty() || ended {
             self.recv_payload += newly.capacity();
-            self.readable.push((id, newly, ended));
+            self.readable.push_back((id, newly, ended));
         }
         Ok(())
     }
 
-    /// The DoQ messages whose streams have ended, without their length prefix. A stream whose
+    /// The DoQ message of the next stream that ended, without its length prefix. A stream whose
     /// length prefix does not match what it carried closes the connection with DOQ_PROTOCOL_ERROR,
     /// as RFC 9250 asks; it would otherwise hold its place under the stream limit unanswered.
-    pub fn take_stream_requests(&mut self) -> Vec<(u64, Vec<u8>)> {
-        let ended = std::mem::take(&mut self.completed_streams);
-        let mut out = Vec::with_capacity(ended.len());
-        for id in ended {
+    pub fn next_stream_request(&mut self) -> Option<(u64, Vec<u8>)> {
+        let next = self.next_ended_message();
+        if let Some(room) = queue_room(
+            self.completed_streams.len(),
+            self.completed_streams.capacity(),
+        ) {
+            self.completed_streams.shrink_to(room);
+        }
+        self.data_taken();
+        next
+    }
+
+    fn next_ended_message(&mut self) -> Option<(u64, Vec<u8>)> {
+        while let Some(id) = self.completed_streams.pop_front() {
             // A stream reset after it ended has nothing left.
             let Some(mut message) = self.release_recv_stream(id) else {
                 continue;
             };
             if message.len() == 2 || message_end(&message) != Some(message.len()) {
+                self.completed_streams.clear();
                 self.close(
                     crate::doq::PROTOCOL_ERROR,
                     "DoQ message length does not match",
                 );
-                return Vec::new();
+                return None;
             }
             message.drain(..2);
-            out.push((id, message));
+            return Some((id, message));
         }
-        self.data_taken();
-        out
+        None
+    }
+
+    /// Every DoQ message [`Connection::next_stream_request`] would give.
+    #[cfg(test)]
+    pub(crate) fn take_stream_requests(&mut self) -> Vec<(u64, Vec<u8>)> {
+        std::iter::from_fn(|| self.next_stream_request()).collect()
     }
 
     pub fn send_dns_message(&mut self, id: u64, dns: &[u8]) -> Result<(), QuicError> {
@@ -495,47 +508,61 @@ impl Connection {
         }
     }
 
-    pub fn take_readable(&mut self) -> Vec<(u64, Vec<u8>, bool)> {
-        let mut events = std::mem::take(&mut self.readable);
-        self.recv_payload -= events
-            .iter()
-            .map(|(_, data, _)| data.capacity())
-            .sum::<usize>();
-        // A stream reset since has no state left, and what it sent before is not handed on.
-        events.retain(|(id, _, _)| self.streams.contains_key(id));
-        let finished: std::collections::HashSet<u64> = events
-            .iter()
-            .filter_map(|(id, _, fin)| fin.then_some(*id))
-            .collect();
-        let mut consumed_by_stream: HashMap<u64, u64> = HashMap::new();
-        for (id, data, _) in &events {
-            let consumed = data.len() as u64;
-            consumed_by_stream
-                .entry(*id)
-                .and_modify(|total| *total = total.saturating_add(consumed))
-                .or_insert(consumed);
-        }
-        for (id, consumed) in consumed_by_stream {
-            if let Some(stream) = self.streams.get_mut(&id) {
-                stream.app_consumed = stream
-                    .app_consumed
-                    .saturating_add(consumed)
-                    .min(stream.highest_offset);
-            }
-            self.recv_buffered = self.recv_buffered.saturating_sub(consumed);
-            if !finished.contains(&id) {
-                self.extend_recv_stream_credit(id, consumed);
-            }
-        }
-        for id in &finished {
-            self.release_recv_stream(*id);
+    /// The next piece of data a stream read as it arrives received, and whether it ended the
+    /// stream.
+    pub fn next_readable(&mut self) -> Option<(u64, Vec<u8>, bool)> {
+        let next = self.next_readable_piece();
+        if let Some(room) = queue_room(self.readable.len(), self.readable.capacity()) {
+            self.readable.shrink_to(room);
         }
         self.data_taken();
-        events
+        next
     }
 
-    pub fn take_resets(&mut self) -> Vec<(u64, u64)> {
-        std::mem::take(&mut self.reset_streams)
+    fn next_readable_piece(&mut self) -> Option<(u64, Vec<u8>, bool)> {
+        while let Some((id, data, fin)) = self.readable.pop_front() {
+            self.recv_payload -= data.capacity();
+            // A stream reset since has no state left, and what it sent before is not handed on.
+            let Some(stream) = self.streams.get_mut(&id) else {
+                continue;
+            };
+            let consumed = data.len() as u64;
+            stream.app_consumed = stream
+                .app_consumed
+                .saturating_add(consumed)
+                .min(stream.highest_offset);
+            // Once its final size is known, the peer needs no more credit for the stream.
+            let size_known = stream.fin_offset.is_some();
+            self.recv_buffered = self.recv_buffered.saturating_sub(consumed);
+            if fin {
+                self.release_recv_stream(id);
+            } else if !size_known {
+                self.extend_recv_stream_credit(id, consumed);
+            }
+            return Some((id, data, fin));
+        }
+        None
+    }
+
+    /// Every piece [`Connection::next_readable`] would give.
+    #[cfg(test)]
+    pub(crate) fn take_readable(&mut self) -> Vec<(u64, Vec<u8>, bool)> {
+        std::iter::from_fn(|| self.next_readable()).collect()
+    }
+
+    /// The next stream the peer reset, as (stream, error code).
+    pub fn next_reset(&mut self) -> Option<(u64, u64)> {
+        let reset = self.reset_streams.pop_front();
+        if let Some(room) = queue_room(self.reset_streams.len(), self.reset_streams.capacity()) {
+            self.reset_streams.shrink_to(room);
+        }
+        reset
+    }
+
+    /// Every reset [`Connection::next_reset`] would give.
+    #[cfg(test)]
+    pub(crate) fn take_resets(&mut self) -> Vec<(u64, u64)> {
+        std::iter::from_fn(|| self.next_reset()).collect()
     }
 
     /// Ends the stream's receive part and returns the data it kept whole, which no longer counts as
@@ -623,11 +650,11 @@ impl Connection {
 
     /// Cuts STREAM frames from queued data into the room left in the packet, each stream's data
     /// whole before the next's. A stream short of credit waits out of turn until the peer raises
-    /// its limit; without connection credit, nothing more is cut.
+    /// its limit; without connection credit, nothing more is cut. The frames are kept with the
+    /// application space's packet being built.
     pub(super) fn append_stream_frames(
         &mut self,
         payload: &mut Vec<u8>,
-        retransmittable: &mut Vec<OutFrame>,
         ack_eliciting: &mut bool,
         max_payload: usize,
     ) {
@@ -669,7 +696,7 @@ impl Connection {
             if early {
                 self.early_backup.push(range);
             }
-            keep_to_resend(retransmittable, range.into());
+            self.spaces[APP].sent.keep(range.into());
         }
     }
 

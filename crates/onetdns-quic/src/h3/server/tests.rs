@@ -119,6 +119,26 @@ fn retained_memory_counts_a_request_until_it_is_reset_or_taken() {
 }
 
 #[test]
+/// The queue of finished requests gives back the room a burst took once they are taken.
+fn ready_requests_give_back_their_room_after_a_peak() {
+    const REQUESTS: usize = 64;
+    let (mut client, mut server) = h3_pair();
+    pump_h3(&mut client, &mut server);
+    for _ in 0..REQUESTS {
+        client
+            .send_request("dns.example", "/dns-query", b"\x00\x00 query")
+            .unwrap();
+    }
+    pump_h3(&mut client, &mut server);
+    assert_eq!(server.take_requests().len(), REQUESTS);
+    let capacity = server.ready.capacity();
+    assert!(
+        capacity <= 4 * 2,
+        "요청 대기열이 정점의 자리 {capacity}칸을 쥐고 있습니다"
+    );
+}
+
+#[test]
 /// What each request stream makes HTTP/3 keep, beyond what its QUIC stream does, is at least what
 /// [`H3Connection::PEER_STREAM_BYTES`] adds to [`Connection::PEER_STREAM_BYTES`].
 fn a_request_stream_keeps_at_least_its_stream_bytes() {

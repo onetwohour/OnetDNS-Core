@@ -44,7 +44,8 @@ fn base64url_decode(input: &[u8]) -> Option<Vec<u8>> {
     if input.is_empty() || input.len() % 4 == 1 || input.contains(&b'=') {
         return None;
     }
-    let mut out = Vec::new();
+    // Each character carries six bits.
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
     let mut acc = 0u32;
     let mut bits = 0u32;
     for &c in input {

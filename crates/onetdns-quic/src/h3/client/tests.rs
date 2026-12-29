@@ -23,6 +23,30 @@ fn a_request_goes_out_with_transaction_id_0() {
 }
 
 #[test]
+/// The queue of results gives back the room a burst took once they are taken.
+fn ready_responses_give_back_their_room_after_a_peak() {
+    const REQUESTS: usize = 64;
+    let (mut client, mut server) = h3_pair();
+    pump_h3(&mut client, &mut server);
+    for _ in 0..REQUESTS {
+        client
+            .send_request("dns.example", "/dns-query", b"\x00\x00 query")
+            .unwrap();
+    }
+    pump_h3(&mut client, &mut server);
+    for (id, _) in server.take_requests() {
+        server.send_response(id, b"\x00\x00 answer", 60).unwrap();
+    }
+    pump_h3(&mut client, &mut server);
+    assert_eq!(client.take_responses().len(), REQUESTS);
+    let capacity = client.ready.capacity();
+    assert!(
+        capacity <= 4 * 2,
+        "응답 대기열이 정점의 자리 {capacity}칸을 쥐고 있습니다"
+    );
+}
+
+#[test]
 /// A 404 only means that request failed; closing the connection would lose its other requests.
 fn answer_without_a_dns_message_keeps_the_connection() {
     let (mut client, mut server) = h3_pair();

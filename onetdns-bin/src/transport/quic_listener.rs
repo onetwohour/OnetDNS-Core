@@ -18,7 +18,7 @@ use onetdns_core::udp::RecvWait;
 use onetdns_core::workers::Flow;
 use onetdns_quic::params::TransportParams;
 use onetdns_quic::reset::ResetKey;
-use onetdns_quic::retry::{build_retry, parse_initial_header, InitialHeader, RetryKey};
+use onetdns_quic::retry::{parse_initial_header, InitialHeader, RetryKey};
 use onetdns_quic::{packet, ClosePeriod, Connection, H3Connection, QuicDiagnostic, QuicError};
 use onetdns_tls::ServerConfig;
 
@@ -711,7 +711,7 @@ impl<S: QuicService> Listener<S> {
     /// Records a packet for a connection this listener does not have. A short header packet comes
     /// from a client that still has the connection, for example one this server had before it
     /// restarted, so it gets a stateless reset.
-    fn reset_unknown(&self, bytes: &[u8], peer: SocketAddr, dcid: &[u8]) {
+    fn reset_unknown(&mut self, bytes: &[u8], peer: SocketAddr, dcid: &[u8]) {
         observe::record_error(
             S::NAME,
             "unknown_connection",
@@ -719,13 +719,11 @@ impl<S: QuicService> Listener<S> {
             "non-initial packet for unknown connection",
         );
         let short_header = bytes.first().is_some_and(|first| first & 0x80 == 0);
-        if let Some(reset) = short_header
-            .then(|| self.reset_key.reset_for(dcid, bytes.len()))
-            .flatten()
-        {
+        let reset = &mut self.socket.datagram;
+        if short_header && self.reset_key.reset_for(dcid, bytes.len(), reset) {
             send_datagram(
                 &self.socket.udp,
-                &reset,
+                reset,
                 peer,
                 S::NAME,
                 "send_stateless_reset",
@@ -734,13 +732,13 @@ impl<S: QuicService> Listener<S> {
     }
 
     /// Asks the client to prove its address before any state is kept for it.
-    fn send_retry(&self, header: &InitialHeader<'_>, peer: SocketAddr) {
+    fn send_retry(&mut self, header: &InitialHeader<'_>, peer: SocketAddr) {
         let retry_cid = self.table.unique_cid();
-        let token =
-            self.retry_key
-                .issue(peer.ip(), header.dcid, &retry_cid, onetdns_core::unix_now());
-        let retry = build_retry(header.dcid, header.scid, &retry_cid, &token);
-        send_datagram(&self.socket.udp, &retry, peer, S::NAME, "send_retry");
+        let retry = &mut self.socket.datagram;
+        let now = onetdns_core::unix_now();
+        self.retry_key
+            .write_retry(retry, header, peer.ip(), &retry_cid, now);
+        send_datagram(&self.socket.udp, retry, peer, S::NAME, "send_retry");
     }
 
     /// Opens the connection a Retry token admitted, with as many streams and as much data as its

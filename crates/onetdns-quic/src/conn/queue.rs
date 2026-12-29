@@ -5,6 +5,7 @@
 
 use std::collections::VecDeque;
 use std::mem::size_of;
+use std::ops::Range;
 
 use onetdns_core::memory::queue_room;
 
@@ -62,24 +63,6 @@ fn frame_heap(frame: &OutFrame) -> usize {
         OutFrame::Frame(Frame::NewConnectionId { cid, .. }) => cid.capacity(),
         _ => 0,
     }
-}
-
-/// Adds `frame` to those a packet keeps to send again if it is lost. The list starts with room for
-/// exactly one: a packet that carries part of one answer keeps only that.
-pub(super) fn keep_to_resend(frames: &mut Vec<OutFrame>, frame: OutFrame) {
-    if frames.capacity() == 0 {
-        frames.reserve_exact(1);
-    }
-    frames.push(frame);
-}
-
-/// Heap a packet's frame list owns: its slots and what each frame owns.
-fn frames_heap(frames: &[OutFrame], capacity: usize) -> usize {
-    frames
-        .iter()
-        .fold(capacity * size_of::<OutFrame>(), |total, frame| {
-            total + frame_heap(frame)
-        })
 }
 
 /// Whether `new` makes `queued` stale: a newer limit of the same kind, or a newer PATH_RESPONSE on
@@ -193,8 +176,9 @@ pub(super) struct SentPacket {
     pub(super) time_ms: u64,
     /// Counted as bytes in flight.
     pub(super) size: u64,
-    /// Resent if the packet is lost.
-    pub(super) frames: Vec<OutFrame>,
+    /// The frames it would resend if lost, numbered as the list kept them; none once a PTO moved
+    /// them.
+    pub(super) frames: Range<u64>,
 }
 
 enum Slot {
@@ -219,32 +203,81 @@ impl Slot {
     }
 }
 
-/// Packets awaiting acknowledgment, in packet number order. A packet acknowledged or lost leaves a
-/// hole that goes once it reaches either end. Loss detection after an acknowledgment clears every
-/// packet a few numbers below it, so holes stay next to the largest acknowledged packet, and an
-/// acknowledged range costs a search rather than a pass over every packet in flight.
+/// Packets awaiting acknowledgment, in packet number order, and the frames they would resend. A
+/// packet acknowledged or lost leaves a hole that goes once it reaches either end. Loss detection
+/// after an acknowledgment clears every packet a few numbers below it, so holes stay next to the
+/// largest acknowledged packet, and an acknowledged range costs a search rather than a pass over
+/// every packet in flight. The frames of all packets lie in one queue in the order they were kept,
+/// so a packet allocates nothing of its own; a leaving packet's frames are taken, and the places
+/// they leave go once they reach the front.
 #[derive(Default)]
 pub(super) struct SentPackets {
     slots: VecDeque<Slot>,
+    frames: VecDeque<Option<OutFrame>>,
+    /// Frames gone from the front, so frame `n` lies at `n - dropped`.
+    dropped: u64,
+    /// The first frame of the packet being built; those before it belong to listed packets.
+    building: u64,
     live: usize,
-    /// Heap the live packets' frame lists own.
+    /// Heap the kept frames own.
     heap: usize,
     /// Sizes of the live packets.
     in_flight: u64,
 }
 
-impl SentPackets {
-    /// What a packet carrying one range of stream data keeps at the least: its slot in a full list
-    /// and a frame list with room for that range alone.
-    pub(super) const ONE_RANGE_BYTES: usize = size_of::<Slot>() + size_of::<OutFrame>();
+/// The frames of a packet that left the list, each taken as it is read; those not read go too.
+pub(super) struct Taken<'a> {
+    frames: std::collections::vec_deque::IterMut<'a, Option<OutFrame>>,
+    heap: &'a mut usize,
+}
 
-    /// Packet numbers only grow, so the list stays sorted.
-    pub(super) fn push(&mut self, packet: SentPacket) {
-        debug_assert!(self.slots.back().is_none_or(|slot| slot.pn() < packet.pn));
+impl Iterator for Taken<'_> {
+    type Item = OutFrame;
+
+    fn next(&mut self) -> Option<OutFrame> {
+        let frame = self.frames.find_map(Option::take)?;
+        *self.heap -= frame_heap(&frame);
+        Some(frame)
+    }
+}
+
+impl Drop for Taken<'_> {
+    fn drop(&mut self) {
+        self.for_each(drop);
+    }
+}
+
+impl SentPackets {
+    /// What a packet carrying one range of stream data keeps at the least: its slot and that range,
+    /// each in a full queue.
+    pub(super) const ONE_RANGE_BYTES: usize = size_of::<Slot>() + size_of::<Option<OutFrame>>();
+
+    /// Keeps `frame` to resend if the packet being built is lost.
+    pub(super) fn keep(&mut self, frame: OutFrame) {
+        self.heap += frame_heap(&frame);
+        self.frames.push_back(Some(frame));
+    }
+
+    /// The frames kept for the packet being built.
+    pub(super) fn building(&self) -> impl Iterator<Item = &OutFrame> {
+        let start = (self.building - self.dropped) as usize;
+        self.frames.range(start..).flatten()
+    }
+
+    /// Lists the packet being built with the frames kept since the last. Packet numbers only grow,
+    /// so the list stays sorted.
+    pub(super) fn push(&mut self, pn: u64, time_ms: u64, size: u64) {
+        debug_assert!(self.slots.back().is_none_or(|slot| slot.pn() < pn));
+        let end = self.dropped + self.frames.len() as u64;
+        let frames = std::mem::replace(&mut self.building, end)..end;
         self.live += 1;
-        self.heap += frames_heap(&packet.frames, packet.frames.capacity());
-        self.in_flight += packet.size;
-        self.slots.push_back(Slot::Live(packet));
+        self.in_flight += size;
+        self.slots.push_back(Slot::Live(SentPacket {
+            pn,
+            time_ms,
+            size,
+            frames,
+        }));
     }
 
     pub(super) fn is_empty(&self) -> bool {
@@ -266,6 +299,30 @@ impl SentPackets {
         self.slots.iter().filter_map(Slot::live)
     }
 
+    /// The frames `packet` would resend.
+    #[cfg(test)]
+    pub(super) fn frames_of(&self, packet: &SentPacket) -> impl Iterator<Item = &OutFrame> {
+        self.frames.range(self.at(&packet.frames)).flatten()
+    }
+
+    /// The frames all listed packets would resend, oldest first.
+    #[cfg(test)]
+    pub(super) fn kept(&self) -> impl Iterator<Item = &OutFrame> {
+        self.frames.iter().flatten()
+    }
+
+    #[cfg(test)]
+    pub(super) fn push_with(
+        &mut self,
+        pn: u64,
+        time_ms: u64,
+        size: u64,
+        frames: impl IntoIterator<Item = OutFrame>,
+    ) {
+        frames.into_iter().for_each(|frame| self.keep(frame));
+        self.push(pn, time_ms, size);
+    }
+
     /// Those numbered up to `largest`, oldest first.
     pub(super) fn up_to(&self, largest: u64) -> impl Iterator<Item = &SentPacket> {
         self.slots
@@ -274,12 +331,12 @@ impl SentPackets {
             .filter_map(Slot::live)
     }
 
-    /// Removes those numbered `low..=high` and hands each to `removed`.
+    /// Removes those numbered `low..=high` and hands each to `removed` with its frames.
     pub(super) fn remove_range(
         &mut self,
         low: u64,
         high: u64,
-        mut removed: impl FnMut(SentPacket),
+        mut removed: impl FnMut(SentPacket, Taken<'_>),
     ) {
         let start = self.slots.partition_point(|slot| slot.pn() < low);
         for index in start..self.slots.len() {
@@ -287,18 +344,20 @@ impl SentPackets {
                 break;
             }
             if let Some(packet) = self.take(index) {
-                removed(packet);
+                let frames = self.take_frames(&packet.frames);
+                removed(packet, frames);
             }
         }
         self.trim();
     }
 
-    /// Removes those numbered up to `largest` that `lost` picks and hands each to `removed`.
+    /// Removes those numbered up to `largest` that `lost` picks and hands each to `removed` with
+    /// its frames.
     pub(super) fn remove_lost(
         &mut self,
         largest: u64,
         mut lost: impl FnMut(&SentPacket) -> bool,
-        mut removed: impl FnMut(SentPacket),
+        mut removed: impl FnMut(SentPacket, Taken<'_>),
     ) {
         for index in 0..self.slots.len() {
             let slot = &self.slots[index];
@@ -307,7 +366,8 @@ impl SentPackets {
             }
             if slot.live().is_some_and(&mut lost) {
                 if let Some(packet) = self.take(index) {
-                    removed(packet);
+                    let frames = self.take_frames(&packet.frames);
+                    removed(packet, frames);
                 }
             }
         }
@@ -323,8 +383,8 @@ impl SentPackets {
         mut more: impl FnMut(u64) -> bool,
         keep: impl Fn(&OutFrame) -> bool,
     ) {
-        for slot in &mut self.slots {
-            let Slot::Live(packet) = slot else {
+        for index in 0..self.slots.len() {
+            let Slot::Live(packet) = &mut self.slots[index] else {
                 continue;
             };
             if packet.frames.is_empty() {
@@ -333,9 +393,10 @@ impl SentPackets {
             if !more(packet.size) {
                 break;
             }
-            self.heap -= frames_heap(&packet.frames, packet.frames.capacity());
-            out.extend(std::mem::take(&mut packet.frames).into_iter().filter(&keep));
+            let frames = std::mem::replace(&mut packet.frames, 0..0);
+            out.extend(self.take_frames(&frames).filter(&keep));
         }
+        self.trim();
     }
 
     pub(super) fn clear(&mut self) {
@@ -343,7 +404,9 @@ impl SentPackets {
     }
 
     pub(super) fn retained_bytes(&self) -> usize {
-        self.slots.capacity() * size_of::<Slot>() + self.heap
+        self.slots.capacity() * size_of::<Slot>()
+            + self.frames.capacity() * size_of::<Option<OutFrame>>()
+            + self.heap
     }
 
     fn take(&mut self, index: usize) -> Option<SentPacket> {
@@ -353,9 +416,25 @@ impl SentPackets {
             return None;
         };
         self.live -= 1;
-        self.heap -= frames_heap(&packet.frames, packet.frames.capacity());
         self.in_flight -= packet.size;
         Some(packet)
+    }
+
+    fn take_frames(&mut self, frames: &Range<u64>) -> Taken<'_> {
+        let at = self.at(frames);
+        Taken {
+            frames: self.frames.range_mut(at),
+            heap: &mut self.heap,
+        }
+    }
+
+    /// Where `frames` lie in the queue. A packet's frames stay until it leaves or a PTO moves them,
+    /// so none of them is gone from the front.
+    fn at(&self, frames: &Range<u64>) -> Range<usize> {
+        if frames.is_empty() {
+            return 0..0;
+        }
+        (frames.start - self.dropped) as usize..(frames.end - self.dropped) as usize
     }
 
     fn trim(&mut self) {
@@ -367,6 +446,13 @@ impl SentPackets {
         }
         if let Some(room) = queue_room(self.slots.len(), self.slots.capacity()) {
             self.slots.shrink_to(room);
+        }
+        while matches!(self.frames.front(), Some(None)) {
+            self.frames.pop_front();
+            self.dropped += 1;
+        }
+        if let Some(room) = queue_room(self.frames.len(), self.frames.capacity()) {
+            self.frames.shrink_to(room);
         }
     }
 }

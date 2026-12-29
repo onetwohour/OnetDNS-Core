@@ -116,7 +116,7 @@ fn a_query_taken_from_its_connection_is_charged_once() {
     client.send_dns_message(0, &[0; 4096]).unwrap();
     pump(&mut client, &mut server);
     let with_query = ConnEntry::<Connection>::holds(&server);
-    let (stream_id, query) = server.take_stream_requests().pop().unwrap();
+    let (stream_id, query) = requests(&mut server).pop().unwrap();
     let job_bytes = onetdns_core::workers::waiting_bytes::<QueryJob>() + query.capacity();
     let budget = Arc::new(Budget::new(with_query + job_bytes - 1));
     let mut table = conn_table::<Probe>(server, peer, budget, 0);
@@ -325,7 +325,7 @@ fn answers_to_a_spent_budget_close_only_the_connections_they_need_to() {
         let (mut client, mut server) = handshaked_pair(b"doq");
         client.send_dns_message(0, &query).unwrap();
         pump(&mut client, &mut server);
-        assert_eq!(server.take_stream_requests().len(), 1);
+        assert_eq!(requests(&mut server).len(), 1);
         (client, server)
     };
     let ((_first_client, first), (_second_client, second)) = (asked(), asked());
@@ -453,7 +453,7 @@ fn a_peer_with_room_gets_more_streams_than_it_was_first_allowed() {
         else {
             panic!("연결이 닫혔습니다");
         };
-        waiting += conn.take_stream_requests().len() as u64;
+        waiting += requests(conn).len() as u64;
     }
     assert_eq!(
         waiting,

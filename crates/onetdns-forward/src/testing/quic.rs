@@ -109,8 +109,10 @@ impl Server {
 
     fn take_queries(&mut self) -> Vec<(u64, Vec<u8>)> {
         match self {
-            Server::Doq(conn) => conn.take_stream_requests(),
-            Server::Doh3(h3c) => h3c.take_requests(),
+            Server::Doq(conn) => std::iter::from_fn(|| conn.next_stream_request()).collect(),
+            Server::Doh3(h3c) => std::iter::from_fn(|| h3c.next_request())
+                .map(|request| (request.stream_id, request.into_wire()))
+                .collect(),
         }
     }
 

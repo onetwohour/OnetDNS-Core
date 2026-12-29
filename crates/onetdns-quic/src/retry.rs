@@ -5,8 +5,9 @@
 //! Tokens are authenticated; a client that could forge one would skip validation.
 
 use std::net::IpAddr;
+use std::sync::OnceLock;
 
-use onetdns_tls::aead::{aead_seal, Aead};
+use onetdns_tls::aead::{Aead, AeadKey, TAG_LEN};
 use sha2::{Digest, Sha256};
 
 use crate::packet::{ptype, MAX_RETRY_TOKEN, VERSION_1};
@@ -43,19 +44,47 @@ impl RetryKey {
         Self(key)
     }
 
+    /// Writes to `out` the Retry packet that asks the client of `header` to come back from `ip`
+    /// with a token for `retry_scid`.
+    pub fn write_retry(
+        &self,
+        out: &mut Vec<u8>,
+        header: &InitialHeader<'_>,
+        ip: IpAddr,
+        retry_scid: &[u8],
+        now: u64,
+    ) {
+        write_retry(out, header.dcid, header.scid, retry_scid, |out| {
+            self.write_token(out, ip, header.dcid, retry_scid, now);
+        });
+    }
+
     /// Binds the token to the client address, the original connection ID, and the time, and
     /// authenticates all of it.
-    pub fn issue(&self, ip: IpAddr, odcid: &[u8], retry_scid: &[u8], now: u64) -> Vec<u8> {
-        let mut token = Vec::with_capacity(64);
-        token.push(TOKEN_VERSION);
-        token.extend_from_slice(&now.to_be_bytes());
-        encode_ip(&mut token, ip);
-        token.push(odcid.len() as u8);
-        token.extend_from_slice(odcid);
-        token.push(retry_scid.len() as u8);
-        token.extend_from_slice(retry_scid);
-        let tag = hmac_sha256(&self.0, &token);
-        token.extend_from_slice(&tag[..TOKEN_TAG_LEN]);
+    fn write_token(
+        &self,
+        out: &mut Vec<u8>,
+        ip: IpAddr,
+        odcid: &[u8],
+        retry_scid: &[u8],
+        now: u64,
+    ) {
+        let start = out.len();
+        out.push(TOKEN_VERSION);
+        out.extend_from_slice(&now.to_be_bytes());
+        encode_ip(out, ip);
+        out.push(odcid.len() as u8);
+        out.extend_from_slice(odcid);
+        out.push(retry_scid.len() as u8);
+        out.extend_from_slice(retry_scid);
+        let tag = hmac_sha256(&self.0, &out[start..]);
+        out.extend_from_slice(&tag[..TOKEN_TAG_LEN]);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn issue(&self, ip: IpAddr, odcid: &[u8], retry_scid: &[u8], now: u64) -> Vec<u8> {
+        let mut token = Vec::new();
+        self.write_token(&mut token, ip, odcid, retry_scid, now);
         token
     }
 
@@ -138,50 +167,68 @@ pub fn parse_initial_header(packet: &[u8]) -> Option<InitialHeader<'_>> {
     Some(InitialHeader { dcid, scid, token })
 }
 
-pub fn build_retry(odcid: &[u8], client_scid: &[u8], retry_scid: &[u8], token: &[u8]) -> Vec<u8> {
-    let mut packet =
-        Vec::with_capacity(7 + client_scid.len() + retry_scid.len() + token.len() + 16);
-    packet.push(0xf0);
-    packet.extend_from_slice(&VERSION_1.to_be_bytes());
-    packet.push(client_scid.len() as u8);
-    packet.extend_from_slice(client_scid);
-    packet.push(retry_scid.len() as u8);
-    packet.extend_from_slice(retry_scid);
-    packet.extend_from_slice(token);
-    let mut aad = Vec::with_capacity(1 + odcid.len() + packet.len());
-    aad.push(odcid.len() as u8);
-    aad.extend_from_slice(odcid);
-    aad.extend_from_slice(&packet);
-    let tag = aead_seal(
-        Aead::Aes128Gcm,
-        &RETRY_INTEGRITY_KEY,
-        &RETRY_INTEGRITY_NONCE,
-        &aad,
-        &[],
-    );
-    packet.extend_from_slice(&tag);
+/// Writes to `out` a Retry packet for a client whose Initial went to `odcid`; `token` writes the
+/// token.
+fn write_retry(
+    out: &mut Vec<u8>,
+    odcid: &[u8],
+    client_scid: &[u8],
+    retry_scid: &[u8],
+    token: impl FnOnce(&mut Vec<u8>),
+) {
+    out.clear();
+    // The integrity tag covers the original destination connection ID, then the packet.
+    out.push(odcid.len() as u8);
+    out.extend_from_slice(odcid);
+    let packet = out.len();
+    out.push(0xf0);
+    out.extend_from_slice(&VERSION_1.to_be_bytes());
+    out.push(client_scid.len() as u8);
+    out.extend_from_slice(client_scid);
+    out.push(retry_scid.len() as u8);
+    out.extend_from_slice(retry_scid);
+    token(out);
+    let tag = integrity_tag(out);
+    out.drain(..packet);
+    out.extend_from_slice(&tag);
+}
+
+#[cfg(test)]
+pub(crate) fn build_retry(
+    odcid: &[u8],
+    client_scid: &[u8],
+    retry_scid: &[u8],
+    token: &[u8],
+) -> Vec<u8> {
+    let mut packet = Vec::new();
+    write_retry(&mut packet, odcid, client_scid, retry_scid, |out| {
+        out.extend_from_slice(token);
+    });
     packet
+}
+
+/// The Retry integrity tag of RFC 9001 over `pseudo_packet`.
+fn integrity_tag(pseudo_packet: &[u8]) -> [u8; TAG_LEN] {
+    static KEY: OnceLock<AeadKey> = OnceLock::new();
+    KEY.get_or_init(|| {
+        AeadKey::new(Aead::Aes128Gcm, &RETRY_INTEGRITY_KEY).expect("The key fits AES-128-GCM")
+    })
+    .seal_detached(&RETRY_INTEGRITY_NONCE, pseudo_packet, &mut [])
+    .expect("An empty message always seals")
 }
 
 /// The tag shows the sender saw the client's Initial; without this check, an off-path attacker
 /// could inject a Retry.
 pub(crate) fn verify_integrity(odcid: &[u8], packet: &[u8]) -> bool {
-    if packet.len() < 16 {
+    let Some(body) = packet.len().checked_sub(TAG_LEN) else {
         return false;
-    }
-    let (body, tag) = packet.split_at(packet.len() - 16);
-    let mut aad = Vec::with_capacity(1 + odcid.len() + body.len());
-    aad.push(odcid.len() as u8);
-    aad.extend_from_slice(odcid);
-    aad.extend_from_slice(body);
-    let expected = aead_seal(
-        Aead::Aes128Gcm,
-        &RETRY_INTEGRITY_KEY,
-        &RETRY_INTEGRITY_NONCE,
-        &aad,
-        &[],
-    );
-    ct_eq(tag, &expected)
+    };
+    let (body, tag) = packet.split_at(body);
+    let mut pseudo_packet = Vec::with_capacity(1 + odcid.len() + body.len());
+    pseudo_packet.push(odcid.len() as u8);
+    pseudo_packet.extend_from_slice(odcid);
+    pseudo_packet.extend_from_slice(body);
+    ct_eq(tag, &integrity_tag(&pseudo_packet))
 }
 
 fn encode_ip(out: &mut Vec<u8>, ip: IpAddr) {
@@ -284,6 +331,33 @@ mod tests {
         let mut forged = token;
         forged[3] ^= 1;
         assert!(key.validate(&forged, ip, b"retrycid", 110).is_none());
+    }
+
+    #[test]
+    /// The longest token: an IPv6 address and connection IDs of 20 bytes.
+    fn a_retry_written_in_place_carries_an_issued_token_and_allocates_nothing() {
+        let key = RetryKey([7; 32]);
+        let ip: IpAddr = "2001:db8::1".parse().unwrap();
+        let header = InitialHeader {
+            dcid: &[0xd; 20],
+            scid: &[0x5; 20],
+            token: &[],
+        };
+        let mut out = vec![0xee; 3];
+        key.write_retry(&mut out, &header, ip, &[0x7; 20], 100);
+        let token = key.issue(ip, header.dcid, &[0x7; 20], 100);
+        assert_eq!(
+            out,
+            build_retry(header.dcid, header.scid, &[0x7; 20], &token)
+        );
+        assert!(verify_integrity(header.dcid, &out));
+        assert_eq!(
+            onetdns_core::test_alloc::peak(|| {
+                key.write_retry(&mut out, &header, ip, &[0x7; 20], 101);
+            }),
+            0,
+            "Retry 를 만드는 데 할당했습니다"
+        );
     }
 
     #[test]

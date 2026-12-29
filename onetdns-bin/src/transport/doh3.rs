@@ -55,8 +55,8 @@ impl QuicService for Doh3 {
     const NAME: &'static str = "doh3";
 
     fn dispatch(&self, h3: &mut H3Connection, intake: &mut Intake<'_>) {
-        for r in h3.take_requests_meta() {
-            let Some(token) = match_doh_path(&r.path, &self.doh_path) else {
+        while let Some(r) = h3.next_request() {
+            let Some(token) = match_doh_path(r.path(), &self.doh_path) else {
                 if !send_status(h3, intake.peer(), r.stream_id, b"404") {
                     return;
                 }
@@ -76,7 +76,7 @@ impl QuicService for Doh3 {
                     }
                 }
             };
-            match Message::parse(&r.wire) {
+            match Message::parse(r.wire()) {
                 Ok(req) if !req.header.response => {}
                 Ok(_) => {
                     observe::record_error(
@@ -105,7 +105,7 @@ impl QuicService for Doh3 {
                 conn_key: intake.key(),
                 epoch: intake.epoch(),
                 stream_id: r.stream_id,
-                query: r.wire,
+                query: r.into_wire(),
                 peer: intake.peer(),
                 transport: RtTransport::DoH3,
                 auth_identity: h3.client_auth_identity().cloned(),
@@ -350,7 +350,7 @@ mod tests {
                     sock.send_to(&dg, server).unwrap();
                 }
             }
-            for (id, data, fin) in client.take_readable() {
+            while let Some((id, data, fin)) = client.next_readable() {
                 if id == 0 {
                     stream0.extend_from_slice(&data);
                     finished |= fin;

@@ -51,8 +51,8 @@ impl QuicService for Doq {
     const NAME: &'static str = "doq";
 
     fn dispatch(&self, conn: &mut Connection, intake: &mut Intake<'_>) {
-        let _ = conn.take_resets();
-        for (stream_id, query) in conn.take_stream_requests() {
+        while conn.next_reset().is_some() {}
+        while let Some((stream_id, query)) = conn.next_stream_request() {
             let req = match Message::parse(&query) {
                 Ok(req) if !req.header.response => req,
                 Ok(_) => {
@@ -320,7 +320,7 @@ mod tests {
                 }
             }
             if asked {
-                if let Some((_, resp)) = client.take_stream_requests().into_iter().next() {
+                if let Some((_, resp)) = client.next_stream_request() {
                     return Message::parse(&resp).unwrap();
                 }
             }
@@ -545,12 +545,12 @@ mod tests {
                     stopper = Some(thread::spawn(move || drop(listener)));
                 }
             }
-            answered |= !client.take_stream_requests().is_empty();
+            answered |= client.next_stream_request().is_some();
             if let Ok((n, _)) = wait.recv_from(&sock, &mut b) {
                 let _ = client.recv_datagram(&mut b[..n]);
             }
         }
-        answered |= !client.take_stream_requests().is_empty();
+        answered |= client.next_stream_request().is_some();
         stopper.expect("질의를 보내지 못했습니다").join().unwrap();
         assert!(answered, "처리 중이던 질의에 답하지 않고 닫았습니다");
         let close = client

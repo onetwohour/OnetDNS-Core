@@ -1,8 +1,9 @@
 //! The client side of DoH3: DNS queries out, one result per request in.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
-use onetdns_core::memory::extend_within;
+use onetdns_core::memory::{extend_within, queue_room};
+use onetdns_http2::server::StackStr;
 
 use super::control::Control;
 use super::message::{
@@ -23,7 +24,7 @@ pub struct H3Client {
     /// Responses that have not ended yet.
     resp: HashMap<u64, Vec<u8>>,
 
-    ready: Vec<(u64, H3Response)>,
+    ready: VecDeque<(u64, H3Response)>,
     control: Control,
     decoder: qpack::Decoder,
 
@@ -39,7 +40,7 @@ impl H3Client {
             conn,
             next_bidi: 0,
             resp: HashMap::new(),
-            ready: Vec::new(),
+            ready: VecDeque::new(),
             control: Control::new(Role::Client),
             decoder: qpack::Decoder::default(),
             in_flight: HashSet::new(),
@@ -80,14 +81,14 @@ impl H3Client {
         }
         self.maybe_send_setup()?;
         let id = self.next_bidi << 2;
-        let len_s = query.len().to_string();
+        let len_s = StackStr::<20>::new(query.len());
         let headers: [(&[u8], &[u8]); 6] = [
             (b":method", b"POST"),
             (b":scheme", b"https"),
             (b":authority", authority.as_bytes()),
             (b":path", path.as_bytes()),
             (b"content-type", b"application/dns-message"),
-            (b"content-length", len_s.as_bytes()),
+            (b"content-length", len_s.as_str().as_bytes()),
         ];
         let mut message = encode_message(&headers, query);
         // The DATA frame ends the message and carries the query as it is.
@@ -126,7 +127,7 @@ impl H3Client {
         match extract_dns_response(&mut self.decoder, buf) {
             Extracted::Done(response) => {
                 self.in_flight.remove(&id);
-                self.ready.push((id, response));
+                self.ready.push_back((id, response));
                 Ok(())
             }
             Extracted::Fatal(error) => Err(error.into()),
@@ -146,7 +147,7 @@ impl H3Client {
             return Err(H3Error::ExcessiveLoad.into());
         };
         self.in_flight.remove(&id);
-        self.ready.push((id, H3Response::NotDns(status)));
+        self.ready.push_back((id, H3Response::NotDns(status)));
         self.conn.stop_sending(id, H3_REQUEST_CANCELLED);
         Ok(())
     }
@@ -165,9 +166,7 @@ impl H3Client {
 
     fn process_streams(&mut self) -> Result<(), QuicError> {
         self.maybe_send_setup()?;
-        let resets = self.conn.take_resets();
-        let events = self.conn.take_readable();
-        for (id, data, fin) in events {
+        while let Some((id, data, fin)) = self.conn.next_readable() {
             match id & 0x03 {
                 0x00 => self.on_response(id, data, fin)?,
                 0x03 => self.control.on_uni(id, &data, fin)?,
@@ -175,18 +174,20 @@ impl H3Client {
             }
         }
         // After the control stream, so a GOAWAY that came with a reset counts for it.
-        for (id, error_code) in resets {
+        while let Some((id, error_code)) = self.conn.next_reset() {
             if id & 0x03 == 0x03 {
                 self.control.on_reset(id)?;
             } else {
                 self.end_unanswered(id, error_code == H3_REQUEST_REJECTED || self.left_out(id));
             }
         }
-        let left_out: Vec<u64> = (self.in_flight.iter().copied())
-            .filter(|&id| self.left_out(id))
-            .collect();
-        for id in left_out {
-            self.end_unanswered(id, true);
+        if self.control.peer.goaway.is_some() {
+            let left_out: Vec<u64> = (self.in_flight.iter().copied())
+                .filter(|&id| self.left_out(id))
+                .collect();
+            for id in left_out {
+                self.end_unanswered(id, true);
+            }
         }
         self.keep_room_for_responses();
         Ok(())
@@ -233,13 +234,24 @@ impl H3Client {
             } else {
                 H3Response::Reset
             };
-            self.ready.push((id, result));
+            self.ready.push_back((id, result));
         }
     }
 
-    /// One result for each request sent with send_request and not cancelled before it ended.
-    pub fn take_responses(&mut self) -> Vec<(u64, H3Response)> {
-        std::mem::take(&mut self.ready)
+    /// The next result: one for each request sent with send_request and not cancelled before it
+    /// ended.
+    pub fn next_response(&mut self) -> Option<(u64, H3Response)> {
+        let next = self.ready.pop_front()?;
+        if let Some(room) = queue_room(self.ready.len(), self.ready.capacity()) {
+            self.ready.shrink_to(room);
+        }
+        Some(next)
+    }
+
+    /// Every result [`H3Client::next_response`] would give.
+    #[cfg(test)]
+    pub(crate) fn take_responses(&mut self) -> Vec<(u64, H3Response)> {
+        std::iter::from_fn(|| self.next_response()).collect()
     }
 
     /// Stops waiting for the response to request `id`. STOP_SENDING with H3_REQUEST_CANCELLED asks
