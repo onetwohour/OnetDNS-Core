@@ -1,30 +1,32 @@
 //! The client side of DoH3: DNS queries out, one result per request in.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::{Arc, OnceLock};
 
-use onetdns_core::memory::{extend_within, queue_room};
-use onetdns_http2::server::StackStr;
+use onetdns_core::memory::{queue_room, Budget, Buffer, Holder, Share};
+use onetdns_http2::server::{StackStr, MAX_DNS_MESSAGE};
 use onetdns_http2::Fields;
 
 use super::control::Control;
-use super::message::{
-    encode_message, extract_dns_response, oversized_response_status, Extracted, H3Response,
-};
-use super::{
-    close_on_stream_error, H3Error, H3_REQUEST_CANCELLED, H3_REQUEST_REJECTED, MAX_H3_STREAM_BUFFER,
-};
+use super::message::{encode_message, extract_dns_response, Extracted, H3Response};
+use super::{close_on_stream_error, H3Error, H3_REQUEST_CANCELLED, H3_REQUEST_REJECTED};
 use crate::conn::{Connection, QuicError, Role};
 
-/// What it holds grows with the requests in flight: a response each, up to the stream buffer limit,
-/// until the caller takes the result.
+fn shared_budget() -> &'static Arc<Budget> {
+    static BUDGET: OnceLock<Arc<Budget>> = OnceLock::new();
+    BUDGET.get_or_init(|| Arc::new(Budget::new(Holder::UpstreamResponses.bytes())))
+}
+
+/// Holds a response per request in flight until the caller takes it, each paid for by a share.
 pub struct H3Client {
     conn: Connection,
 
     next_bidi: u64,
     /// Responses that have not ended yet.
-    resp: HashMap<u64, Vec<u8>>,
+    resp: HashMap<u64, Buffer>,
 
-    ready: VecDeque<(u64, H3Response)>,
+    /// A DNS answer keeps its share until it is taken.
+    ready: VecDeque<(u64, H3Response, Option<Share>)>,
     control: Control,
     /// Response heads are read a field at a time through it.
     fields: Fields,
@@ -32,6 +34,7 @@ pub struct H3Client {
     /// Sent but unanswered. Requests at or above the server's GOAWAY ID are not processed; picking
     /// them from here lets the caller retry them on another connection.
     in_flight: HashSet<u64>,
+    budget: Arc<Budget>,
 }
 
 impl H3Client {
@@ -45,6 +48,7 @@ impl H3Client {
             control: Control::new(Role::Client),
             fields: Fields::default(),
             in_flight: HashSet::new(),
+            budget: shared_budget().clone(),
         }
     }
 
@@ -104,10 +108,10 @@ impl H3Client {
         Ok(id)
     }
 
-    /// Room in the flow control window for a whole response to each request in flight, beyond what
-    /// was taken, so the server need not wait on the window to answer them all.
+    /// Room in the flow control window for a DNS message to each request in flight, beyond what was
+    /// taken. Responses are taken as they arrive, so the window holds back only data out of order.
     fn keep_room_for_responses(&mut self) {
-        let responses = self.in_flight.len() as u64 * MAX_H3_STREAM_BUFFER as u64;
+        let responses = self.in_flight.len() as u64 * MAX_DNS_MESSAGE as u64;
         self.conn.allow_peer_data(responses);
     }
 
@@ -124,11 +128,13 @@ impl H3Client {
 
     /// One malformed response closes the connection: the next response from that upstream on it
     /// cannot be trusted either.
-    fn try_extract(&mut self, id: u64, response: Vec<u8>) -> Result<(), QuicError> {
-        match extract_dns_response(&mut self.fields, response) {
+    fn try_extract(&mut self, id: u64, response: Buffer) -> Result<(), QuicError> {
+        let (message, share) = response.into_parts();
+        match extract_dns_response(&mut self.fields, message) {
             Extracted::Done(response) => {
                 self.in_flight.remove(&id);
-                self.ready.push_back((id, response));
+                let share = matches!(response, H3Response::Dns { .. }).then_some(share);
+                self.ready.push_back((id, response, share));
                 Ok(())
             }
             Extracted::Fatal(error) => Err(error.into()),
@@ -138,21 +144,11 @@ impl H3Client {
         }
     }
 
-    /// Ends a response over the stream buffer limit at its final status and refuses the rest of the
-    /// body. DNS messages are far below that limit, so such a response has no DNS answer. Closing
-    /// the connection would lose its other requests, so only this request ends: the rest of the
-    /// body is refused with H3_REQUEST_CANCELLED.
-    ///
-    /// ExcessiveLoad when the final response headers have not arrived; a response of unknown status
-    /// cannot be buffered past the limit.
-    fn stop_oversized_response(&mut self, id: u64, received: &[u8]) -> Result<(), QuicError> {
-        let Some(status) = oversized_response_status(&mut self.fields, received)? else {
-            return Err(H3Error::ExcessiveLoad.into());
-        };
+    /// Ends only request `id`: closing the connection would lose its other requests.
+    fn refuse_response(&mut self, id: u64) {
         self.in_flight.remove(&id);
-        self.ready.push_back((id, H3Response::NotDns(status)));
+        self.ready.push_back((id, H3Response::NoRoom, None));
         self.conn.stop_sending(id, H3_REQUEST_CANCELLED);
-        Ok(())
     }
 
     /// An HTTP/3 connection error is sent to the peer, the connection is closed, and the error is
@@ -204,16 +200,14 @@ impl H3Client {
         if self.left_out(id) || !self.in_flight.contains(&id) {
             return Ok(());
         }
-        let mut response = self.resp.remove(&id).unwrap_or_default();
-        if response.len() + data.len() > MAX_H3_STREAM_BUFFER {
-            response.extend_from_slice(&data);
-            return self.stop_oversized_response(id, &response);
-        }
-        if response.is_empty() {
-            response = data;
-        } else {
-            extend_within(&mut response, &data, MAX_H3_STREAM_BUFFER);
-        }
+        let held = match self.resp.remove(&id) {
+            None => Buffer::adopt(Share::new(self.budget.clone()), data).ok(),
+            Some(mut response) => response.extend(&data, usize::MAX).then_some(response),
+        };
+        let Some(response) = held else {
+            self.refuse_response(id);
+            return Ok(());
+        };
         if fin {
             self.try_extract(id, response)
         } else {
@@ -237,18 +231,18 @@ impl H3Client {
             } else {
                 H3Response::Reset
             };
-            self.ready.push_back((id, result));
+            self.ready.push_back((id, result, None));
         }
     }
 
     /// The next result: one for each request sent with send_request and not cancelled before it
     /// ended.
     pub fn next_response(&mut self) -> Option<(u64, H3Response)> {
-        let next = self.ready.pop_front()?;
+        let (id, response, _) = self.ready.pop_front()?;
         if let Some(room) = queue_room(self.ready.len(), self.ready.capacity()) {
             self.ready.shrink_to(room);
         }
-        Some(next)
+        Some((id, response))
     }
 
     /// Every result [`H3Client::next_response`] would give.

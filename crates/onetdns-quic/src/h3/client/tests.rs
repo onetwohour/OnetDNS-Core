@@ -95,91 +95,69 @@ fn answer_without_a_dns_message_keeps_the_connection() {
 }
 
 #[test]
-/// The result is the final status, the rest of the body is refused with STOP_SENDING, and data
-/// arriving meanwhile is dropped.
-fn oversized_response_fails_only_that_request() {
+fn a_response_without_room_fails_only_that_request() {
+    const BUDGET: usize = 4096;
     let (mut client, mut server) = h3_pair();
     pump_h3(&mut client, &mut server);
-    let stopped = client
-        .send_request("dns.example", "/dns-query", b"\x00\x00 stopped")
-        .unwrap();
-    let finished = client
-        .send_request("dns.example", "/dns-query", b"\x00\x00 finished")
-        .unwrap();
-    let oversized_dns = client
-        .send_request("dns.example", "/dns-query", b"\x00\x00 oversized")
-        .unwrap();
-    let ended = client
-        .send_request("dns.example", "/dns-query", b"\x00\x00 ended")
-        .unwrap();
+    let budget = Arc::new(Budget::new(BUDGET));
+    client.budget = budget.clone();
     let answered = client
         .send_request("dns.example", "/dns-query", b"\x00\x00 answered")
         .unwrap();
     pump_h3(&mut client, &mut server);
-    assert_eq!(server.take_requests().len(), 5);
+    assert_eq!(server.take_requests().len(), 1);
 
-    // Sends up to just below the limit first and the rest later. With a long rest, data past
-    // the limit and FIN would reach the client before STOP_SENDING, so a short rest is sent
-    // alone to put the crossing piece and FIN in one packet.
-    let long_page = vec![b'x'; MAX_H3_STREAM_BUFFER + 4096];
-    let short_page = vec![b'x'; MAX_H3_STREAM_BUFFER];
-    let long_head = MAX_H3_STREAM_BUFFER - 1024;
-    let short_head = MAX_H3_STREAM_BUFFER - 100;
-    let html: &[u8] = b"text/html";
-    let dns: &[u8] = b"application/dns-message";
-    let mut tails = Vec::new();
-    for (id, status, content_type, page, head_len, fin) in [
-        (stopped, b"404", html, &long_page, long_head, false),
-        (finished, b"503", html, &long_page, long_head, true),
-        (oversized_dns, b"200", dns, &long_page, long_head, false),
-        (ended, b"404", html, &short_page, short_head, true),
-    ] {
+    let page = |status: &[u8], content_type: &[u8]| {
         let headers: [(&[u8], &[u8]); 2] = [(b":status", status), (b"content-type", content_type)];
         let mut payload = Vec::new();
         encode_frame(&mut payload, FRAME_HEADERS, &encoded_headers(&headers));
-        encode_frame(&mut payload, FRAME_DATA, page);
-        let tail = payload.split_off(head_len);
-        server.conn_mut().send_stream(id, &payload, false).unwrap();
-        tails.push((id, tail, fin));
+        encode_frame(&mut payload, FRAME_DATA, &[b'x'; 4 * BUDGET]);
+        payload
+    };
+    let mut head_only = Vec::new();
+    varint::write(&mut head_only, FRAME_HEADERS);
+    varint::write(&mut head_only, 8 * BUDGET as u64);
+    head_only.resize(head_only.len() + 2 * BUDGET, 0);
+    for (response, fin) in [
+        (page(b"404", b"text/html"), false),
+        (page(b"200", b"application/dns-message"), true),
+        (head_only, false),
+    ] {
+        let id = client
+            .send_request("dns.example", "/dns-query", b"\x00\x00 query")
+            .unwrap();
+        pump_h3(&mut client, &mut server);
+        assert_eq!(server.take_requests().len(), 1);
+        server.conn_mut().send_stream(id, &response, fin).unwrap();
+        pump_h3(&mut client, &mut server);
+        assert_eq!(client.take_responses(), vec![(id, H3Response::NoRoom)]);
+        assert_eq!(budget.used(), 0, "끝난 응답의 몫이 남았습니다");
+        if !fin {
+            assert_eq!(
+                server.conn_mut().send_stream(id, b"more", false),
+                Err(QuicError::StreamClosed),
+                "남은 응답을 STOP_SENDING 으로 거절해야 합니다"
+            );
+        }
     }
-    pump_h3(&mut client, &mut server);
-    assert!(client.take_responses().is_empty());
-    let (_, short_tail, _) = tails.pop().expect("짧은 나머지");
-    for (id, tail, fin) in tails {
-        server.conn_mut().send_stream(id, &tail, fin).unwrap();
-    }
-    pump_h3(&mut client, &mut server);
-    server
-        .conn_mut()
-        .send_stream(ended, &short_tail, true)
-        .unwrap();
-    pump_h3(&mut client, &mut server);
 
-    let mut responses = client.take_responses();
-    responses.sort_by_key(|(id, _)| *id);
-    assert_eq!(
-        responses,
-        vec![
-            (stopped, H3Response::NotDns(404)),
-            (finished, H3Response::NotDns(503)),
-            (oversized_dns, H3Response::NotDns(200)),
-            (ended, H3Response::NotDns(404)),
-        ]
-    );
+    let ended = client
+        .send_request("dns.example", "/dns-query", b"\x00\x00 query")
+        .unwrap();
+    let mut first = page(b"404", b"text/html");
+    let rest = first.split_off(100);
+    client.on_response(ended, first, false).unwrap();
+    client.on_response(ended, rest, true).unwrap();
+    assert_eq!(client.take_responses(), vec![(ended, H3Response::NoRoom)]);
+
     assert!(
         !client.is_closed() && !server.is_closed(),
-        "버퍼 상한을 넘은 응답에 연결이 닫혔습니다"
-    );
-    assert_eq!(
-        server.conn_mut().send_stream(stopped, b"more", false),
-        Err(QuicError::StreamClosed),
-        "남은 본문을 STOP_SENDING 으로 거절해야 합니다"
+        "예산을 넘은 응답에 연결이 닫혔습니다"
     );
     assert!(
         client.resp.is_empty(),
         "끝난 응답 스트림의 상태가 남았습니다"
     );
-
     server
         .send_response(answered, b"\x00\x00 answer", 0)
         .unwrap();
@@ -195,10 +173,11 @@ fn oversized_response_fails_only_that_request() {
 /// content errors get different codes.
 fn malformed_response_is_reported_without_waiting_for_timeout() {
     let (mut client, _) = h3_pair();
+    client.in_flight.extend([0, 4]);
     let mut data_first = Vec::new();
     encode_frame(&mut data_first, FRAME_DATA, b"not a response");
     assert_eq!(
-        client.try_extract(0, data_first),
+        client.on_response(0, data_first, true),
         Err(H3Error::FrameUnexpected.into())
     );
 
@@ -210,7 +189,7 @@ fn malformed_response_is_reported_without_waiting_for_timeout() {
     );
     encode_frame(&mut without_status, FRAME_DATA, b"dns");
     assert_eq!(
-        client.try_extract(4, without_status),
+        client.on_response(4, without_status, true),
         Err(H3Error::Message.into())
     );
 }
@@ -490,21 +469,36 @@ fn each_side_opens_only_its_control_stream() {
 }
 
 #[test]
-/// A response that has not ended keeps no more room than the most of one the client takes,
-/// however its data is cut.
-fn an_unfinished_response_keeps_no_more_than_the_client_takes() {
+fn a_response_holds_its_share_until_its_request_ends() {
     let (mut client, mut server) = h3_pair();
     pump_h3(&mut client, &mut server);
-    let id = client
+    let budget = Arc::new(Budget::new(1 << 20));
+    client.budget = budget.clone();
+    let cancelled = client
         .send_request("dns.example", "/dns-query", b"\x00\x00 query")
         .unwrap();
-    client.on_response(id, vec![0x5a; 70_000], false).unwrap();
-    client.on_response(id, vec![0x5a; 30_000], false).unwrap();
-    let held = client.resp[&id].capacity();
-    assert!(
-        held <= MAX_H3_STREAM_BUFFER,
-        "끝나지 않은 응답 100000 바이트가 {held} 바이트를 쥡니다"
-    );
+    client
+        .on_response(cancelled, vec![0x5a; 70_000], false)
+        .unwrap();
+    client
+        .on_response(cancelled, vec![0x5a; 30_000], false)
+        .unwrap();
+    assert!(budget.used() >= 100_000);
+    client.cancel(cancelled);
+    assert_eq!(budget.used(), 0, "취소한 요청의 몫이 남았습니다");
+
+    let answered = client
+        .send_request("dns.example", "/dns-query", b"\x00\x00 query")
+        .unwrap();
+    pump_h3(&mut client, &mut server);
+    assert_eq!(server.take_requests().len(), 1);
+    server
+        .send_response(answered, b"\x00\x00 answer", 0)
+        .unwrap();
+    pump_h3(&mut client, &mut server);
+    assert!(budget.used() > 0, "가져가기 전에 답의 몫을 내려놓았습니다");
+    assert_eq!(client.take_responses().len(), 1);
+    assert_eq!(budget.used(), 0, "가져간 답의 몫이 남았습니다");
 }
 
 #[test]

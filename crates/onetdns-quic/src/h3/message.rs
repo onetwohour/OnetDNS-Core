@@ -191,14 +191,16 @@ pub enum H3Response {
     /// 0 when no cache did.
     Dns { body: Vec<u8>, age: u32 },
     /// The status of a final response without a DNS message; the body is dropped. A 200 lands here
-    /// too when content-type is not exactly application/dns-message, the body exceeds the DNS
-    /// message limit, or the response exceeds the stream buffer limit.
+    /// too when content-type is not exactly application/dns-message or the body exceeds the DNS
+    /// message limit.
     NotDns(u16),
     /// The server did not process the request, so it may go again: it reset the stream with
     /// H3_REQUEST_REJECTED, or its GOAWAY left the request out.
     Unprocessed,
     /// The stream was reset, and the server may have acted on the request.
     Reset,
+    /// This side had no room for the response and refused the rest of it.
+    NoRoom,
 }
 
 /// A response is any number of 1xx interim responses, then the final one; HTTP/3 has no 101. Which
@@ -302,23 +304,6 @@ fn keep_data(message: &mut Vec<u8>) {
         read = end;
     }
     message.truncate(kept);
-}
-
-/// Looks only at the complete frames received and decodes up to the final response headers, not the
-/// body or trailers. Frame layout or header errors are reported as for a complete response.
-///
-/// None when the final headers have not arrived.
-pub(super) fn oversized_response_status(
-    scratch: &mut Fields,
-    received: &[u8],
-) -> Result<Option<u16>, H3Error> {
-    let mut frames = Frames::new(received);
-    check_message_frames(frames.clone(), Role::Client)?;
-    match read_final_head(scratch, &mut frames) {
-        Ok(head) => Ok(head.map(|(status, _)| status)),
-        Err(Extracted::Fatal(error)) => Err(error),
-        Err(_) => Err(H3Error::Message),
-    }
 }
 
 /// Appends a HEADERS frame for `headers`. Its length goes before the field section but is known

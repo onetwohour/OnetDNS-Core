@@ -142,8 +142,7 @@ impl Connection {
         for space in &self.spaces {
             total = total
                 .saturating_add(space.out_crypto.capacity())
-                .saturating_add(space.crypto_asm.retained_payload_bytes())
-                .saturating_add(space.crypto_ready.capacity())
+                .saturating_add(space.crypto_in.retained_payload_bytes())
                 .saturating_add(space.send_keys.as_ref().map_or(0, PacketKeys::heap_bytes))
                 .saturating_add(space.recv_keys.as_ref().map_or(0, PacketKeys::heap_bytes))
                 .saturating_add(space.sent.retained_bytes())

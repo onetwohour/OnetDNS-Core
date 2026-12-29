@@ -330,7 +330,7 @@ impl Connection {
             sr.highest_offset = end;
         }
         let held = sr.held();
-        let mut newly = sr.asm.push(offset, data, varint::MAX)?;
+        let mut newly = sr.asm.push(offset, data)?;
         if fin {
             sr.fin_offset = Some(end);
         }

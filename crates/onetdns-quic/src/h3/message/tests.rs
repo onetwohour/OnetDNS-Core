@@ -723,57 +723,6 @@ fn trailer_and_interim_violations_are_rejected() {
 }
 
 #[test]
-/// Interim responses are skipped and an incomplete last frame is ignored. The status is unknown
-/// when the final headers are missing; format errors match those of a complete response.
-fn oversized_response_reports_its_final_status() {
-    let status = |received: Vec<u8>| oversized_response_status(&mut Fields::default(), &received);
-    let unfinished = |mut received: Vec<u8>| {
-        received.pop();
-        received
-    };
-    let interim = encoded_headers(&[(b":status", b"103")]);
-    let not_found = encoded_headers(&[(b":status", b"404"), (b"content-type", b"text/html")]);
-    let dns = encoded_headers(&[
-        (b":status", b"200"),
-        (b"content-type", b"application/dns-message"),
-    ]);
-
-    assert_eq!(
-        status(unfinished(message(
-            &interim,
-            &[(FRAME_HEADERS, &not_found), (FRAME_DATA, b"page")]
-        ))),
-        Ok(Some(404))
-    );
-    assert_eq!(
-        status(unfinished(message(&dns, &[(FRAME_DATA, b"\x12\x34dns")]))),
-        Ok(Some(200))
-    );
-    assert_eq!(
-        status(unfinished(message(&not_found, &[]))),
-        Ok(None),
-        "덜 온 최종 응답 헤더"
-    );
-    assert_eq!(
-        status(message(&interim, &[])),
-        Ok(None),
-        "중간 응답뿐인 앞부분"
-    );
-    assert_eq!(
-        status(message(&interim, &[(FRAME_DATA, b"page")])),
-        Err(H3Error::Message),
-        "중간 응답 뒤의 본문"
-    );
-    let mut data_first = Vec::new();
-    encode_frame(&mut data_first, FRAME_DATA, b"page");
-    assert_eq!(
-        status(data_first),
-        Err(H3Error::FrameUnexpected),
-        "헤더보다 앞선 본문"
-    );
-}
-
-#[test]
 /// A worker writes the head and the answer behind it, so the two must make the response the
 /// message encoder makes, and read back as the same answer with the freshness it was given.
 fn an_answer_after_its_head_is_the_whole_response() {

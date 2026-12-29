@@ -1,4 +1,5 @@
 use onetdns_core::test_alloc;
+use onetdns_http2::server::MAX_DNS_MESSAGE;
 
 use super::*;
 use crate::conn::queue::{OutFrame, StreamRange};
@@ -9,7 +10,7 @@ use crate::conn::testing::{
 use crate::conn::APP;
 use crate::doq::{DoqClient, DoqResponse, MAX_STREAM_BYTES};
 use crate::frame;
-use crate::h3::{H3Client, MAX_H3_STREAM_BUFFER};
+use crate::h3::H3Client;
 use crate::params::TransportParams;
 
 mod taking;
@@ -171,7 +172,7 @@ fn a_doq_client_lets_in_no_more_than_an_answer_per_query() {
 }
 
 #[test]
-/// An HTTP/3 client takes responses as they arrive, yet keeps room for a whole response to each
+/// An HTTP/3 client takes responses as they arrive, yet keeps room for a DNS message for each
 /// request in flight, both as it sends requests and as it takes data. As with the room for
 /// streams, the limit rises once the peer has used half of it, so the peer always has half.
 fn an_h3_client_keeps_room_for_every_response() {
@@ -179,7 +180,7 @@ fn an_h3_client_keeps_room_for_every_response() {
         let conn = client.conn();
         let room = conn.local_max_data - conn.recv_total_highest;
         assert!(
-            room >= requests * MAX_H3_STREAM_BUFFER as u64 / 2,
+            room >= requests * MAX_DNS_MESSAGE as u64 / 2,
             "요청 {requests}개를 기다리는데 창이 {room} 바이트입니다"
         );
     }
@@ -200,7 +201,7 @@ fn an_h3_client_keeps_room_for_every_response() {
     for &id in &asked {
         client
             .conn_mut()
-            .on_stream(id, 0, false, vec![0; 80_000])
+            .on_stream(id, 0, false, vec![0; MAX_DNS_MESSAGE])
             .unwrap();
     }
     // The server's acknowledgment of the requests makes the client take the data.

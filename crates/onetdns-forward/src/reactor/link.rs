@@ -113,6 +113,8 @@ enum Reply {
     Status(u16),
     /// The server reset the stream.
     Reset,
+    /// This side had no room for the answer.
+    NoRoom,
     /// The server left the query unprocessed, for another connection to take: it refused the
     /// stream, or is going away.
     Refused,
@@ -669,6 +671,7 @@ impl LinkTry {
                 let error = format!("{} server reset the request stream", self.protocol.name());
                 return Some(Err(ForwardError::Io(error)));
             }
+            Ok(Reply::NoRoom) => return Some(Err(ForwardError::Busy)),
             Ok(Reply::Refused) => {
                 let error = format!(
                     "{} server left the request unprocessed",

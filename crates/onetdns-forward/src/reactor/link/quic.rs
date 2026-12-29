@@ -63,6 +63,7 @@ impl Client {
                         H3Response::NotDns(status) => Reply::Status(status),
                         H3Response::Unprocessed => Reply::Refused,
                         H3Response::Reset => Reply::Reset,
+                        H3Response::NoRoom => Reply::NoRoom,
                     };
                     each(stream, reply);
                 }

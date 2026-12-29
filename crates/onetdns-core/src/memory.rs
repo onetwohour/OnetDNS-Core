@@ -53,6 +53,8 @@ pub enum Holder {
     ControlRequests,
     /// DoH requests over TCP, from their first byte until their answers are sent.
     DohRequests,
+    /// DoH3 responses from upstream servers, from their first byte until they are taken.
+    UpstreamResponses,
     /// What is kept about authoritative servers between queries: which answer over encryption,
     /// tickets to resume with them, and which leave reused connections unanswered.
     AuthorityServers,
@@ -82,12 +84,13 @@ impl Holder {
             | Self::FirstFrames
             | Self::ControlRequests
             | Self::DohRequests
+            | Self::UpstreamResponses
             | Self::AuthorityServers
             | Self::HandshakeMessages
             | Self::QueryLogWrites
             | Self::RateLimitBuckets
             | Self::DhcpLeases
-            | Self::TsigSignatures => 15,
+            | Self::TsigSignatures => 16,
         };
         limit() / 2 / holders
     }
@@ -385,6 +388,15 @@ impl Buffer {
         Self {
             bytes: Vec::new(),
             share,
+        }
+    }
+
+    /// `bytes` as they are, paid for by their capacity.
+    pub fn adopt(share: Share, bytes: Vec<u8>) -> Result<Self, Vec<u8>> {
+        if share.resize(0, bytes.capacity()) {
+            Ok(Self { bytes, share })
+        } else {
+            Err(bytes)
         }
     }
 
@@ -726,6 +738,23 @@ mod tests {
     }
 
     #[test]
+    fn an_adopted_buffer_pays_for_its_capacity() {
+        let budget = Arc::new(Budget::new(100));
+        let mut bytes = Vec::with_capacity(60);
+        bytes.extend_from_slice(&[1; 10]);
+        let buffer = Buffer::adopt(Share::new(budget.clone()), bytes).unwrap();
+        assert_eq!(&*buffer, &[1; 10]);
+        assert_eq!(buffer.share().held(), buffer.into_parts().0.capacity());
+        assert_eq!(budget.used(), 0, "버린 버퍼의 몫이 남았습니다");
+
+        let other = Share::new(budget.clone());
+        assert!(other.resize(0, 100));
+        let refused = Buffer::adopt(Share::new(budget.clone()), vec![2; 60]).unwrap_err();
+        assert_eq!(refused, [2; 60]);
+        assert_eq!(budget.used(), 100);
+    }
+
+    #[test]
     /// Room the share pays for but the allocator refuses is given back to the budget.
     fn room_the_allocator_refuses_is_not_paid_for() {
         let budget = Arc::new(Budget::new(usize::MAX));
@@ -912,6 +941,8 @@ mod tests {
             SharedCacheWrites,
             FirstFrames,
             ControlRequests,
+            DohRequests,
+            UpstreamResponses,
             AuthorityServers,
             HandshakeMessages,
             QueryLogWrites,

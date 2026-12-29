@@ -479,8 +479,8 @@ pub enum ResolveFailure {
     /// Asking again gives the same; carries the reason code for the client.
     Permanent(Option<u16>),
 
-    /// No socket was free to ask upstream. Another way would need one too, and the name may
-    /// resolve once one is free.
+    /// No socket or memory was free to ask upstream. Another way would need it too, and the name
+    /// may resolve once it is free.
     Busy,
 }
 

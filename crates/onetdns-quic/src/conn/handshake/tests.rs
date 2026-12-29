@@ -182,7 +182,7 @@ fn sent_crypto(sender: &Connection, dgs: &[Vec<u8>]) -> [Vec<u8>; 2] {
 }
 
 #[test]
-fn handshake_data_beyond_the_reassembly_limit_is_reported() {
+fn handshake_data_past_the_largest_offset_is_reported() {
     let mut server = Connection::new_server(
         server_cfg(vec![b"doq".to_vec()]),
         b"SERVERID".to_vec(),
@@ -202,7 +202,7 @@ fn handshake_data_beyond_the_reassembly_limit_is_reported() {
         client.recv_copy(&dg).unwrap();
     }
     let far = encode_frames(&[Frame::Crypto {
-        offset: MAX_CRYPTO_REASSEMBLY,
+        offset: crate::varint::MAX,
         data: vec![0],
     }]);
     let datagram = forge_packet(&mut client, HANDSHAKE, &far);
@@ -217,6 +217,37 @@ fn handshake_data_beyond_the_reassembly_limit_is_reported() {
         client.peer_close().map(|close| close.error_code),
         Some(CRYPTO_BUFFER_EXCEEDED)
     );
+}
+
+#[test]
+fn handshake_data_waiting_for_a_gap_is_paid_for_by_the_handshake_budget() {
+    let mut server = Connection::new_server(
+        server_cfg(vec![b"doq".to_vec()]),
+        b"SERVERID".to_vec(),
+        TransportParams::server_defaults(),
+    );
+    let mut client = Connection::new_client(
+        client_cfg(vec![b"doq".to_vec()]),
+        b"INITDCID".to_vec(),
+        b"CLIENTID".to_vec(),
+        TransportParams::server_defaults(),
+    )
+    .unwrap();
+    while let Some(dg) = client.take_datagram() {
+        server.recv_copy(&dg).unwrap();
+    }
+    while let Some(dg) = server.take_datagram() {
+        client.recv_copy(&dg).unwrap();
+    }
+    let ahead = encode_frames(&[Frame::Crypto {
+        offset: 100,
+        data: vec![0; 50],
+    }]);
+    let datagram = forge_packet(&mut client, HANDSHAKE, &ahead);
+    server.recv_copy(&datagram).unwrap();
+    let waiting = &server.spaces[HANDSHAKE].crypto_in;
+    assert!(waiting.has_pending());
+    assert_eq!(waiting.paid(), Some(waiting.retained_payload_bytes()));
 }
 
 #[test]
@@ -239,7 +270,7 @@ fn handshake_data_at_a_finished_level_is_only_accepted_as_retransmission() {
         server.recv_copy(&dg).unwrap();
     }
     assert_eq!(server.tls_receive_level(), Level::Handshake);
-    let received = server.spaces[INITIAL].crypto_asm.recv_offset;
+    let received = server.spaces[INITIAL].crypto_in.received();
     assert!(received > 0, "ClientHello 를 받지 못했습니다");
 
     let retransmission = encode_frames(&[Frame::Crypto {

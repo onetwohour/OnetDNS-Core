@@ -223,6 +223,7 @@ fn roundtrip(
                     let error = ForwardError::Io("DoH3 server reset the request stream".into());
                     return Err(error.into());
                 }
+                H3Response::NoRoom => return Ok(Err(ForwardError::Busy)),
             };
             if resp.is_err() {
                 c.h3.close(H3Error::GeneralProtocol);

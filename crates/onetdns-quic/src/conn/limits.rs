@@ -74,8 +74,6 @@ pub(crate) const MAX_RETRY_TOKEN: usize = {
 const _: () = assert!(varint::len(MAX_RETRY_TOKEN as u64) == 2);
 const _: usize = close_reason_room(MAX_RETRY_TOKEN);
 
-/// Without it, one large offset could hold memory.
-pub(super) const MAX_CRYPTO_REASSEMBLY: u64 = 1 << 20;
 pub(super) const MAX_PENDING_FRAGMENTS: usize = 256;
 
 /// Sets what this side advertises. No stream gets a window of its own: the connection window,

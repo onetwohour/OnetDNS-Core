@@ -35,7 +35,7 @@ use keys::KeyUpdate;
 use limits::normalize_local_transport_params;
 use queue::{FrameQueue, SentPackets};
 use ranges::StreamRanges;
-use reassembly::Reasm;
+use reassembly::CryptoIn;
 use recovery::INITIAL_WINDOW;
 use sending::SendStreams;
 use streams::StreamRecv;
@@ -62,10 +62,7 @@ struct SpaceState {
     ack_pending: bool,
     send_crypto_offset: u64,
     out_crypto: Vec<u8>,
-    crypto_asm: Reasm,
-    /// In order, but TLS does not read this level yet. RFC 9001 has data above TLS's current level
-    /// buffered until TLS reaches it.
-    crypto_ready: Vec<u8>,
+    crypto_in: CryptoIn,
 
     sent: SentPackets,
 

@@ -57,7 +57,6 @@ fn containers() -> Vec<(&'static str, String)> {
             "안쪽이 더 넓은 객체",
             format!("{{\"a\":{{{}}},\"b\":0}}", keys()),
         ),
-        ("끝에 쉼표가 붙은 배열", format!("[{}]", "0,".repeat(ITEMS))),
         (
             "설정 변경",
             format!(
@@ -94,6 +93,7 @@ fn strings() -> Vec<(&'static str, String)> {
 fn errors() -> Vec<(&'static str, String)> {
     vec![
         ("끝나지 않은 배열", format!("[{}", "0,".repeat(ITEMS))),
+        ("끝에 쉼표가 붙은 배열", format!("[{}]", "0,".repeat(ITEMS))),
         ("끝나지 않은 객체", format!("{{{}", keys())),
         ("끝나지 않은 문자열", format!("[\"{}", "x".repeat(50_000))),
         (

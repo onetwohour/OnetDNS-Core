@@ -3,12 +3,12 @@
 use std::sync::Arc;
 
 use onetdns_tls::engine::{ClientHandshake, Level, ServerHandshake};
-use onetdns_tls::TlsError;
+use onetdns_tls::{handshake, TlsError};
 
 use super::cid::PeerCid;
 use super::error::{QuicDiagnostic, QuicError, TRANSPORT_PARAMETER_ERROR};
 use super::keys::level_space;
-use super::limits::{MAX_CRYPTO_REASSEMBLY, MAX_RETRY_TOKEN};
+use super::limits::MAX_RETRY_TOKEN;
 use super::{Connection, Role, SpaceState, APP, INITIAL};
 use crate::frame::Frame;
 use crate::params::TransportParams;
@@ -307,8 +307,8 @@ impl Connection {
     /// is accepted only as a retransmission. A server that finished the handshake has dropped TLS,
     /// so a handshake message from the client is unexpected.
     ///
-    /// Frame when past-level data goes beyond what was received; CryptoBufferExceeded when buffered
-    /// data exceeds the limit.
+    /// Frame when past-level data goes beyond what was received; CryptoBufferExceeded when the data
+    /// cannot wait.
     pub(super) fn on_crypto(
         &mut self,
         space: usize,
@@ -321,7 +321,7 @@ impl Connection {
         let current = level_space(self.tls_receive_level());
         if space < current {
             let end = offset.saturating_add(data.len() as u64);
-            if end > self.spaces[space].crypto_asm.recv_offset {
+            if end > self.spaces[space].crypto_in.received() {
                 return Err(QuicError::Frame);
             }
             return Ok(());
@@ -329,16 +329,13 @@ impl Connection {
         if space == current && !self.has_tls_engine() {
             return Err(QuicError::Tls(TlsError::UnexpectedMessage));
         }
-        let state = &mut self.spaces[space];
-        let contiguous = state
-            .crypto_asm
-            .push(offset, data, MAX_CRYPTO_REASSEMBLY)
-            .map_err(|error| match error {
-                QuicError::FlowControl => QuicError::CryptoBufferExceeded,
-                other => other,
-            })?;
-        state.crypto_ready.extend_from_slice(&contiguous);
-        self.deliver_crypto()
+        self.spaces[space].crypto_in.push(offset, data)?;
+        self.deliver_crypto()?;
+        if self.spaces[space].crypto_in.pay(handshake::budget()) {
+            Ok(())
+        } else {
+            Err(QuicError::CryptoBufferExceeded)
+        }
     }
 
     /// When TLS moves up a level, the data buffered for that level follows. A piece with a gap
@@ -348,15 +345,15 @@ impl Connection {
         while !self.closed {
             let level = self.tls_receive_level();
             let space = level_space(level);
-            if self.spaces[space].crypto_ready.is_empty() {
+            if !self.spaces[space].crypto_in.has_ready() {
                 break;
             }
-            let ready = std::mem::take(&mut self.spaces[space].crypto_ready);
+            let ready = self.spaces[space].crypto_in.take_ready();
             self.tls_provide(level, &ready)?;
             if self.tls_receive_level() == level {
                 break;
             }
-            if self.spaces[space].crypto_asm.has_pending() {
+            if self.spaces[space].crypto_in.has_pending() {
                 return Err(QuicError::Frame);
             }
         }

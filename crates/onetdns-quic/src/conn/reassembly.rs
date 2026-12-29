@@ -2,9 +2,13 @@
 
 use std::collections::VecDeque;
 use std::ops::Range;
+use std::sync::Arc;
+
+use onetdns_core::memory::{Budget, Share};
 
 use super::error::QuicError;
 use super::limits::MAX_PENDING_FRAGMENTS;
+use crate::varint;
 
 #[cfg(test)]
 thread_local! {
@@ -33,18 +37,13 @@ impl Reasm {
         !self.pending.is_empty()
     }
 
-    /// Takes a piece and returns what became contiguous. Data must end by `max_offset`, which bounds
-    /// what waits; otherwise one byte at a large offset could hold memory.
-    pub(super) fn push(
-        &mut self,
-        offset: u64,
-        mut data: Vec<u8>,
-        max_offset: u64,
-    ) -> Result<Vec<u8>, QuicError> {
+    /// Takes a piece and returns what became contiguous. FlowControl past the largest offset or for
+    /// a full list, Frame when the data differs from what was received.
+    pub(super) fn push(&mut self, offset: u64, mut data: Vec<u8>) -> Result<Vec<u8>, QuicError> {
         let end = offset
             .checked_add(u64::try_from(data.len()).map_err(|_| QuicError::FlowControl)?)
             .ok_or(QuicError::FlowControl)?;
-        if end > max_offset {
+        if end > varint::MAX {
             return Err(QuicError::FlowControl);
         }
         if end <= self.recv_offset {
@@ -88,8 +87,79 @@ impl Reasm {
             return Ok(Vec::new());
         }
         self.pending.drain(first..last);
+        if self.pending.is_empty() {
+            self.pending = Vec::new();
+        }
         self.recv_offset = end_of(piece_offset, piece.len());
         Ok(Vec::from(piece))
+    }
+}
+
+/// The CRYPTO data of one level that TLS has not read, which waits under the handshake budget.
+#[derive(Default)]
+pub(super) struct CryptoIn {
+    asm: Reasm,
+    ready: Vec<u8>,
+    share: Option<Share>,
+}
+
+impl CryptoIn {
+    pub(super) fn received(&self) -> u64 {
+        self.asm.recv_offset
+    }
+
+    pub(super) fn has_pending(&self) -> bool {
+        self.asm.has_pending()
+    }
+
+    pub(super) fn has_ready(&self) -> bool {
+        !self.ready.is_empty()
+    }
+
+    pub(super) fn retained_payload_bytes(&self) -> usize {
+        self.asm.retained_payload_bytes() + self.ready.capacity()
+    }
+
+    /// Unpaid until [`CryptoIn::pay`]; FlowControl from [`Reasm::push`] is CryptoBufferExceeded.
+    pub(super) fn push(&mut self, offset: u64, data: Vec<u8>) -> Result<(), QuicError> {
+        let contiguous = self.asm.push(offset, data).map_err(|error| match error {
+            QuicError::FlowControl => QuicError::CryptoBufferExceeded,
+            other => other,
+        })?;
+        if self.ready.is_empty() {
+            self.ready = contiguous;
+        } else {
+            self.ready.extend_from_slice(&contiguous);
+        }
+        Ok(())
+    }
+
+    pub(super) fn take_ready(&mut self) -> Vec<u8> {
+        let ready = std::mem::take(&mut self.ready);
+        let held = self.retained_payload_bytes();
+        match &self.share {
+            Some(_) if held == 0 => self.share = None,
+            Some(share) if held < share.held() => {
+                share.resize(share.held(), held);
+            }
+            _ => {}
+        }
+        ready
+    }
+
+    #[cfg(test)]
+    pub(super) fn paid(&self) -> Option<usize> {
+        self.share.as_ref().map(Share::held)
+    }
+
+    /// Has a share of `budget` pay for what waits. False when the budget refuses.
+    pub(super) fn pay(&mut self, budget: &Arc<Budget>) -> bool {
+        let held = self.retained_payload_bytes();
+        if held == 0 {
+            return true;
+        }
+        let share = self.share.get_or_insert_with(|| Share::new(budget.clone()));
+        share.resize(share.held(), held)
     }
 }
 
@@ -169,10 +239,7 @@ mod tests {
     fn reassembly_deduplicates_retransmitted_future_fragment() {
         let mut reasm = Reasm::default();
         for _ in 0..(MAX_PENDING_FRAGMENTS * 4) {
-            assert!(reasm
-                .push(100, b"future".to_vec(), 1024)
-                .unwrap()
-                .is_empty());
+            assert!(reasm.push(100, b"future".to_vec()).unwrap().is_empty());
         }
         assert_eq!(reasm.pending.len(), 1);
         assert_eq!(reasm.pending[0].1.len(), 6);
@@ -181,8 +248,8 @@ mod tests {
     #[test]
     fn reassembly_merges_consistent_overlaps_and_delivers_once() {
         let mut reasm = Reasm::default();
-        assert!(reasm.push(3, b"def".to_vec(), 1024).unwrap().is_empty());
-        assert_eq!(reasm.push(0, b"abcdef".to_vec(), 1024).unwrap(), b"abcdef");
+        assert!(reasm.push(3, b"def".to_vec()).unwrap().is_empty());
+        assert_eq!(reasm.push(0, b"abcdef".to_vec()).unwrap(), b"abcdef");
         assert!(reasm.pending.is_empty());
         assert_eq!(reasm.recv_offset, 6);
     }
@@ -190,9 +257,9 @@ mod tests {
     #[test]
     fn reassembly_rejects_conflicting_overlap_without_corrupting_state() {
         let mut reasm = Reasm::default();
-        assert!(reasm.push(3, b"def".to_vec(), 1024).unwrap().is_empty());
-        assert_eq!(reasm.push(4, b"XX".to_vec(), 1024), Err(QuicError::Frame));
-        assert_eq!(reasm.push(0, b"abc".to_vec(), 1024).unwrap(), b"abcdef");
+        assert!(reasm.push(3, b"def".to_vec()).unwrap().is_empty());
+        assert_eq!(reasm.push(4, b"XX".to_vec()), Err(QuicError::Frame));
+        assert_eq!(reasm.push(0, b"abc".to_vec()).unwrap(), b"abcdef");
         assert!(reasm.pending.is_empty());
     }
 
@@ -202,14 +269,56 @@ mod tests {
         let mut reasm = Reasm::default();
         let pieces = u64::try_from(MAX_PENDING_FRAGMENTS).unwrap();
         for piece in 0..pieces {
-            assert!(reasm
-                .push(10 + 2 * piece, vec![0], 1024)
-                .unwrap()
-                .is_empty());
+            assert!(reasm.push(10 + 2 * piece, vec![0]).unwrap().is_empty());
         }
-        assert_eq!(reasm.push(1000, vec![0], 1024), Err(QuicError::FlowControl));
-        assert_eq!(reasm.push(0, b"abc".to_vec(), 1024).unwrap(), b"abc");
+        assert_eq!(reasm.push(1000, vec![0]), Err(QuicError::FlowControl));
+        assert_eq!(reasm.push(0, b"abc".to_vec()).unwrap(), b"abc");
         assert_eq!(reasm.pending.len(), MAX_PENDING_FRAGMENTS);
+    }
+
+    #[test]
+    fn crypto_data_waits_only_under_its_budget() {
+        let budget = Arc::new(Budget::new(4096));
+        let mut crypto = CryptoIn::default();
+        crypto.push(100, vec![1; 50]).unwrap();
+        assert!(crypto.pay(&budget));
+        assert_eq!(budget.used(), crypto.retained_payload_bytes());
+        crypto.push(200, vec![1; 8192]).unwrap();
+        assert!(
+            !crypto.pay(&budget),
+            "예산을 넘는 데이터를 기다리게 했습니다"
+        );
+        drop(crypto);
+        assert_eq!(budget.used(), 0, "버린 단계의 몫이 남았습니다");
+
+        let mut crypto = CryptoIn::default();
+        crypto.push(0, vec![1; 10]).unwrap();
+        assert_eq!(crypto.take_ready(), [1; 10]);
+        assert!(crypto.pay(&budget));
+        assert_eq!(crypto.paid(), None, "바로 읽은 데이터에 몫을 잡았습니다");
+
+        crypto.push(30, vec![3; 5]).unwrap();
+        crypto.push(20, vec![2; 5]).unwrap();
+        assert!(crypto.pay(&budget));
+        crypto.push(10, vec![1; 10]).unwrap();
+        assert!(crypto.pay(&budget));
+        assert_eq!(budget.used(), crypto.retained_payload_bytes());
+        assert_eq!(crypto.take_ready(), [[1; 10].as_slice(), &[2; 5]].concat());
+        assert!(crypto.has_pending());
+        assert_eq!(
+            budget.used(),
+            crypto.retained_payload_bytes(),
+            "읽은 데이터의 몫이 남았습니다"
+        );
+        crypto.push(25, vec![2; 5]).unwrap();
+        crypto.take_ready();
+        assert_eq!(budget.used(), 0, "TLS 가 읽은 데이터의 몫이 남았습니다");
+        assert_eq!(crypto.paid(), None);
+
+        assert_eq!(
+            crypto.push(varint::MAX, vec![0]),
+            Err(QuicError::CryptoBufferExceeded)
+        );
     }
 
     #[test]
@@ -231,10 +340,10 @@ mod tests {
             let mut reasm = Reasm::default();
             MOVED.with(|moved| moved.set(0));
             for offset in order {
-                let newly = reasm.push(u64::from(offset), vec![byte(offset)], u64::from(total));
+                let newly = reasm.push(u64::from(offset), vec![byte(offset)]);
                 assert!(newly.unwrap().is_empty());
             }
-            let out = reasm.push(0, vec![byte(0)], u64::from(total)).unwrap();
+            let out = reasm.push(0, vec![byte(0)]).unwrap();
             assert_eq!(out, (0..total).map(byte).collect::<Vec<_>>());
             assert_eq!(
                 MOVED.with(std::cell::Cell::get),
@@ -272,12 +381,11 @@ mod tests {
             pieces.swap(index, random(index + 1));
         }
 
-        let limit = u64::try_from(stream.len()).unwrap();
         let mut reasm = Reasm::default();
         let mut out = Vec::new();
         for piece in pieces {
             let offset = u64::try_from(piece.start).unwrap();
-            out.extend(reasm.push(offset, stream[piece].to_vec(), limit).unwrap());
+            out.extend(reasm.push(offset, stream[piece].to_vec()).unwrap());
             let walked: usize = reasm
                 .pending
                 .iter()

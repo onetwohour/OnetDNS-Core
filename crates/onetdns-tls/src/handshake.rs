@@ -132,12 +132,10 @@ fn body_len(buf: &[u8]) -> Option<usize> {
     Some(usize::from(header[1]) << 16 | usize::from(header[2]) << 8 | usize::from(header[3]))
 }
 
-/// What the messages still arriving at every reader hold together.
-fn shared_budget() -> Arc<Budget> {
+/// What handshake messages still arriving hold together.
+pub fn budget() -> &'static Arc<Budget> {
     static BUDGET: OnceLock<Arc<Budget>> = OnceLock::new();
-    BUDGET
-        .get_or_init(|| Arc::new(Budget::new(Holder::HandshakeMessages.bytes())))
-        .clone()
+    BUDGET.get_or_init(|| Arc::new(Budget::new(Holder::HandshakeMessages.bytes())))
 }
 
 /// Needed because messages ignore record boundaries. The bytes of messages still arriving draw on
@@ -156,7 +154,7 @@ impl Default for HandshakeReader {
 
 impl HandshakeReader {
     pub fn new() -> Self {
-        Self::drawing_on(shared_budget())
+        Self::drawing_on(budget().clone())
     }
 
     fn drawing_on(budget: Arc<Budget>) -> Self {

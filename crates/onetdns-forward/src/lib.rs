@@ -84,8 +84,8 @@ pub enum ForwardError {
     /// The response does not match the query, which may also mean spoofing.
     BadResponse,
 
-    /// No socket or thread was free to ask with, so the upstream was not asked. Says nothing about
-    /// the upstream.
+    /// No socket or thread was free to ask with, or no memory to take the answer in. Says nothing
+    /// about the upstream.
     Busy,
 }
 
@@ -101,7 +101,10 @@ impl std::fmt::Display for ForwardError {
                     "Upstream DNS server sent a response that does not match the query"
                 )
             }
-            ForwardError::Busy => write!(f, "No socket was free to ask the upstream DNS server"),
+            ForwardError::Busy => write!(
+                f,
+                "No socket or memory was free to ask the upstream DNS server"
+            ),
         }
     }
 }
