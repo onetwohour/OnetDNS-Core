@@ -125,7 +125,12 @@ impl ControlDeps {
 
     pub(super) fn config_status(&self) -> String {
         let file = self.config_path.as_deref();
-        config_status_json(file, &self.runtime_cfg.load(), &self.start_failure)
+        config_status_json(
+            file,
+            self.runtime_cfg.load().as_arc(),
+            &self.start_failure,
+            &self.status_memo,
+        )
     }
 
     /// Applies the saved file. When it already runs, re-reads the certificate files, which can be
@@ -273,7 +278,13 @@ mod tests {
                 let _ = saved_config_etag(Some(path));
             }),
             ("설정 상태", |path, runtime| {
-                let _ = config_status_json(Some(path), runtime, &Default::default());
+                let runtime = std::sync::Arc::new(runtime.clone());
+                let _ = config_status_json(
+                    Some(path),
+                    &runtime,
+                    &Default::default(),
+                    &Default::default(),
+                );
             }),
             (
                 "새 버전으로 다시 시작하기 전의 검사",

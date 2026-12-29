@@ -320,14 +320,16 @@ impl<'a> P<'a> {
         self.i += 1;
         Ok(self.sizes.next().unwrap_or(0))
     }
+    /// After a comma comes a value, never the closing bracket: RFC 8259 has no trailing comma, and
+    /// a parser that takes one reads some bodies differently from one that does not.
     fn array(&mut self, depth: usize) -> Result<Json, String> {
         let mut out = Vec::with_capacity(self.open(depth)?);
+        self.ws();
+        if self.s.get(self.i) == Some(&b']') {
+            self.i += 1;
+            return Ok(Json::Arr(out));
+        }
         loop {
-            self.ws();
-            if self.s.get(self.i) == Some(&b']') {
-                self.i += 1;
-                return Ok(Json::Arr(out));
-            }
             out.push(self.value(depth)?);
             self.ws();
             match self.s.get(self.i) {
@@ -341,14 +343,16 @@ impl<'a> P<'a> {
         }
     }
     /// Rejects duplicate keys. Taking the last value would let implementations disagree on which
-    /// value counts, a path for config injection.
+    /// value counts, a path for config injection. After a comma comes an entry, as in an array.
     fn object(&mut self, depth: usize) -> Result<Json, String> {
         let mut out = Vec::with_capacity(self.open(depth)?);
+        self.ws();
+        if self.s.get(self.i) == Some(&b'}') {
+            self.i += 1;
+            return Ok(Json::Obj(out));
+        }
         loop {
             self.ws();
-            if self.s.get(self.i) == Some(&b'}') {
-                break;
-            }
             if self.s.get(self.i) != Some(&b'"') {
                 return Err("Object keys must be strings".into());
             }
@@ -603,6 +607,36 @@ mod tests {
     fn preserves_utf8_and_rejects_trailing_data() {
         assert_eq!(parse(r#""한글""#).unwrap().as_str(), Some("한글"));
         assert!(parse("null true").is_err());
+    }
+
+    #[test]
+    fn a_comma_comes_only_between_items() {
+        for input in [
+            "[1,]",
+            "[1 , ]",
+            "[,]",
+            "[,1]",
+            "[1,,2]",
+            r#"{"a":1,}"#,
+            r#"{"a":1 , }"#,
+            "{,}",
+            r#"{,"a":1}"#,
+            r#"{"a":1,,"b":2}"#,
+            r#"{"a":[1,],"b":2}"#,
+        ] {
+            assert!(
+                parse(input).is_err(),
+                "쉼표가 어긋난 입력을 받았습니다: {input}"
+            );
+        }
+        assert_eq!(parse(" [ ] ").unwrap(), Json::Arr(Vec::new()));
+        assert_eq!(parse(" { } ").unwrap(), Json::Obj(Vec::new()));
+        assert_eq!(
+            parse(r#"{ "a" : [ 1 , 2 ] , "b" : { } }"#)
+                .unwrap()
+                .to_text(),
+            r#"{"a":[1,2],"b":{}}"#
+        );
     }
 
     #[test]

@@ -14,7 +14,7 @@ mod status;
 mod write_lock;
 
 pub(crate) use status::{
-    config_status_json, file_runs, saved_config, saved_config_etag, SavedText,
+    config_status_json, file_runs, saved_config, saved_config_etag, SavedText, StatusMemo,
 };
 pub(crate) use write_lock::{config_write_lock, ConfigWriteGuard};
 

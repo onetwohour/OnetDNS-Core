@@ -161,8 +161,8 @@ const SPEC: &str = r##"{
 pub(super) const LONGEST_PATH: usize = 34;
 
 /// Served without authentication.
-pub(super) fn openapi_json() -> String {
-    SPEC.to_string()
+pub(super) fn openapi_json() -> &'static str {
+    SPEC
 }
 
 /// Object fields in written order; empty when missing or not an object.
@@ -314,7 +314,7 @@ mod tests {
             implemented.insert((method.to_string(), path.to_string()));
         }
 
-        let parsed = json::parse(&openapi_json()).expect("OpenAPI JSON must parse");
+        let parsed = json::parse(openapi_json()).expect("OpenAPI JSON must parse");
         let paths = match parsed.get("paths") {
             Some(json::Json::Obj(paths)) => paths,
             _ => panic!("OpenAPI paths object missing"),
@@ -336,7 +336,7 @@ mod tests {
     #[test]
     /// A client that follows the spec must not send a password the server refuses.
     fn password_fields_state_the_minimum_the_server_enforces() {
-        let parsed = json::parse(&openapi_json()).expect("OpenAPI JSON must parse");
+        let parsed = json::parse(openapi_json()).expect("OpenAPI JSON must parse");
         for (path, field) in [("/v1/setup", "password"), ("/v1/password", "new_password")] {
             let min = [
                 "paths",
@@ -361,7 +361,7 @@ mod tests {
     #[test]
     /// API.md states the rule once for all bodies, so every body that lists its fields closes them.
     fn every_body_that_lists_its_fields_closes_them() {
-        let parsed = json::parse(&openapi_json()).expect("OpenAPI JSON must parse");
+        let parsed = json::parse(openapi_json()).expect("OpenAPI JSON must parse");
         let mut listed = 0;
         for (path, item) in fields(parsed.get("paths")) {
             for (method, operation) in fields(Some(item)) {

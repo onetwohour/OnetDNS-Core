@@ -1,7 +1,7 @@
 //! Whether the config file holds the settings that run.
 
 use std::ops::Deref;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use onetdns_config::Config;
 use onetdns_control::SavedConfig;
@@ -102,9 +102,44 @@ fn config_changed_keys_for_status(
     (changed, restart)
 }
 
-fn pending(text: &str, runtime: &Config) -> Result<(Vec<String>, Vec<String>), String> {
+/// The keys applying the file would change, and those that restart the service.
+type Pending = Result<(Vec<String>, Vec<String>), String>;
+
+fn pending(text: &str, runtime: &Config) -> Pending {
     let desired = Config::from_toml_str(text).map_err(|error| error.to_string())?;
     Ok(config_changed_keys_for_status(runtime, &desired))
+}
+
+/// What the status last found, and for which running config and file text: only those two decide
+/// it. The dashboard asks every few seconds about a file that rarely changes, and hashing the text
+/// costs much less than building a config from it.
+#[derive(Default)]
+pub(crate) struct StatusMemo(Mutex<Option<Judged>>);
+
+struct Judged {
+    /// Keeps the old config's allocation, so a new config cannot take its address and pass for it.
+    runtime: Weak<Config>,
+    etag: String,
+    pending: Pending,
+}
+
+impl StatusMemo {
+    /// `pending` for `text`, whose tag is `etag`.
+    fn pending(&self, text: &str, etag: &str, runtime: &Arc<Config>) -> Pending {
+        let same = |found: &&Judged| {
+            found.etag == etag && std::ptr::eq(found.runtime.as_ptr(), Arc::as_ptr(runtime))
+        };
+        if let Some(found) = self.0.lock_recover().as_ref().filter(same) {
+            return found.pending.clone();
+        }
+        let pending = pending(text, runtime);
+        *self.0.lock_recover() = Some(Judged {
+            runtime: Arc::downgrade(runtime),
+            etag: etag.to_owned(),
+            pending: pending.clone(),
+        });
+        pending
+    }
 }
 
 /// Whether the file and the running config diverge, plus the keys that could restart under the
@@ -115,8 +150,9 @@ fn pending(text: &str, runtime: &Config) -> Result<(Vec<String>, Vec<String>), S
 /// becoming ready waits for it.
 pub(crate) fn config_status_json(
     path: Option<&std::path::Path>,
-    runtime: &Config,
+    runtime: &Arc<Config>,
     failed: &StartFailureSlot,
+    memo: &StatusMemo,
 ) -> String {
     use onetdns_core::json::escape;
     let list = |keys: &[String]| keys.iter().map(|key| escape(key)).collect::<Vec<_>>();
@@ -131,13 +167,14 @@ pub(crate) fn config_status_json(
         Some(path) => (
             "disk",
             SavedText::read(path).and_then(|text| {
-                etag = escape(&format!("\"{}\"", onetdns_control::config_etag(&text)));
+                let tag = onetdns_control::config_etag(&text);
+                etag = escape(&format!("\"{tag}\""));
                 if let Some(failure) = failed.lock_recover().as_ref() {
                     if failure.text == *text {
                         start_error = escape(&failure.error);
                     }
                 }
-                pending(&text, runtime)
+                memo.pending(&text, &tag, runtime)
             }),
         ),
     };
@@ -205,6 +242,59 @@ mod tests {
         fn write(&self, text: &str) {
             std::fs::write(&self.path, text).unwrap();
         }
+    }
+
+    /// The status a first look finds, with nothing found before.
+    fn status_of(
+        path: Option<&std::path::Path>,
+        runtime: &Config,
+        failed: &StartFailureSlot,
+    ) -> String {
+        let runtime = Arc::new(runtime.clone());
+        config_status_json(path, &runtime, failed, &StatusMemo::default())
+    }
+
+    #[test]
+    /// The dashboard asks every few seconds. While the file and the running config stay as they
+    /// were, the answer found for them stands: asking again reads and hashes the file, but builds
+    /// no config from it.
+    fn an_unchanged_file_is_not_read_into_a_config_again() {
+        let rules: Vec<String> = (0..1000)
+            .map(|rule| format!("\"ads{rule}.test\""))
+            .collect();
+        let text = format!("block_rules = [{}]\n", rules.join(","));
+        let file = ConfigFile::new(&text);
+        let runtime = Arc::new(Config::from_toml_str(&text).unwrap());
+        let (failed, memo) = (StartFailureSlot::default(), StatusMemo::default());
+        let status = |runtime| config_status_json(Some(&file.path), runtime, &failed, &memo);
+        let made = |run: &dyn Fn()| {
+            let before = crate::testing::allocations::on_this_thread();
+            run();
+            crate::testing::allocations::on_this_thread() - before
+        };
+
+        let first = status(&runtime);
+        assert!(first.contains("\"in_sync\":true"), "{first}");
+        let build = made(&|| drop(Config::from_toml_str(&text)));
+        let again = made(&|| assert_eq!(status(&runtime), first));
+        assert!(
+            again < build,
+            "다시 물을 때 {again}번, 설정을 만들 때 {build}번 할당했습니다"
+        );
+
+        file.write("block_rules = []\n");
+        let changed = status(&runtime);
+        assert!(changed.contains("\"in_sync\":false"), "파일");
+        assert_eq!(status(&runtime), changed, "기억한 답");
+        let emptied = Arc::new(Config::from_toml_str("block_rules = []\n").unwrap());
+        assert!(
+            status(&emptied).contains("\"in_sync\":true"),
+            "실행 중인 설정"
+        );
+        assert!(
+            status(&runtime).contains("\"in_sync\":false"),
+            "되돌린 설정"
+        );
     }
 
     #[test]
@@ -294,11 +384,11 @@ mod tests {
         let runtime = Config::from_toml_str(base).unwrap();
         let failed = StartFailureSlot::default();
 
-        let status = config_status_json(Some(&file.path), &runtime, &failed);
+        let status = status_of(Some(&file.path), &runtime, &failed);
         assert!(status.contains("\"in_sync\":true"), "{status}");
 
         file.write("upstreams = [\"1.1.1.1\"]\ncache_size = 8192\n");
-        let status = config_status_json(Some(&file.path), &runtime, &failed);
+        let status = status_of(Some(&file.path), &runtime, &failed);
         assert!(status.contains("\"in_sync\":false"), "{status}");
         assert!(status.contains("cache_size"), "{status}");
         assert!(
@@ -311,7 +401,7 @@ mod tests {
         );
 
         file.write("cache_size = [broken");
-        let status = config_status_json(Some(&file.path), &runtime, &failed);
+        let status = status_of(Some(&file.path), &runtime, &failed);
         assert!(status.contains("\"in_sync\":false"), "{status}");
         assert!(status.contains("error"), "{status}");
     }
@@ -321,7 +411,7 @@ mod tests {
     fn config_status_carries_the_tag_of_the_file() {
         let file = ConfigFile::new("");
         let runtime = Config::from_toml_str("").unwrap();
-        let status = |path| config_status_json(path, &runtime, &StartFailureSlot::default());
+        let status = |path| status_of(path, &runtime, &StartFailureSlot::default());
 
         for text in ["cache_size = 4096\n", "cache_size = [broken"] {
             file.write(text);
@@ -347,14 +437,14 @@ mod tests {
             error: "could not bind 127.0.0.1:53".to_string(),
         });
 
-        let status = config_status_json(Some(&file.path), &runtime, &slot);
+        let status = status_of(Some(&file.path), &runtime, &slot);
         assert!(
             status.contains("\"start_error\":\"could not bind 127.0.0.1:53\""),
             "{status}"
         );
 
         file.write("cache_size = 2048\n");
-        let status = config_status_json(Some(&file.path), &runtime, &slot);
+        let status = status_of(Some(&file.path), &runtime, &slot);
         assert!(status.contains("\"start_error\":null"), "{status}");
     }
 

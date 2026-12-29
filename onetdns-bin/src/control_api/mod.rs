@@ -81,6 +81,7 @@ pub(crate) struct ControlDeps {
     pub(crate) config_prev: ConfigTextSlot,
     pub(crate) applied_config_text: ConfigTextSlot,
     pub(crate) start_failure: crate::generation::StartFailureSlot,
+    pub(crate) status_memo: crate::config::StatusMemo,
     pub(crate) hot_config_apply: HotConfigApply,
     /// Like `hot_config_apply`, but leaves the filter build to the background.
     pub(crate) hot_config_apply_background: HotConfigApply,

@@ -497,7 +497,7 @@ pub(super) fn call(st: &AppState, m: &str, p: &str, tok: &str, body: &str) -> (u
     let answer = route(m, p, &auth, "", body, &Caller::direct(None), st);
     (
         status_code(answer.status),
-        String::from_utf8(answer.body).expect("텍스트 응답"),
+        String::from_utf8(answer.body.into_owned()).expect("텍스트 응답"),
     )
 }
 

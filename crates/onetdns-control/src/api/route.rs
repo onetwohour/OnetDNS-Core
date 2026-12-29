@@ -1,5 +1,6 @@
 //! Sends a request to its endpoint once the caller may use it.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
@@ -205,7 +206,11 @@ pub(super) fn route(
     let Some(role) = role else {
         st.audit
             .record_actor(None, &actor, method, path, &peer_s, 401);
-        return Answer::bytes("401 Unauthorized", "text/plain", "Authentication required");
+        return Answer::bytes(
+            "401 Unauthorized",
+            "text/plain",
+            "Authentication required".as_bytes(),
+        );
     };
 
     if !role.allows(method, path) {
@@ -214,7 +219,7 @@ pub(super) fn route(
         return Answer::bytes(
             "403 Forbidden",
             "text/plain",
-            "Read-only access cannot perform this action",
+            "Read-only access cannot perform this action".as_bytes(),
         );
     }
 
@@ -226,7 +231,7 @@ pub(super) fn route(
         return Answer::bytes(
             "503 Service Unavailable",
             "text/plain",
-            "DNS service settings are being applied. Try again when they are ready",
+            "DNS service settings are being applied. Try again when they are ready".as_bytes(),
         );
     }
 
@@ -269,35 +274,29 @@ fn public_route(
     session: &str,
     caller: &Caller,
     st: &AppState,
-) -> Option<(&'static str, &'static str, Vec<u8>)> {
+) -> Option<(&'static str, &'static str, Cow<'static, [u8]>)> {
     if method == "GET" {
         if let Some(token) = path.strip_prefix("/.well-known/acme-challenge/") {
             let key = acme_http01().lock_recover().get(token).cloned();
             let (status, kind, text) =
                 key.map_or_else(not_found, |key| ("200 OK", "text/plain", key));
-            return Some((status, kind, text.into_bytes()));
+            return Some((status, kind, text.into_bytes().into()));
         }
         if let Some(&(_, kind, body)) = PAGE_FILES.iter().find(|&&(at, ..)| at == path) {
-            return Some(("200 OK", kind, body.to_vec()));
+            return Some(("200 OK", kind, body.into()));
         }
     }
-    let (status, kind, text) = match (method, path) {
-        ("GET", "/healthz") => ("200 OK", "text/plain", "ok".to_string()),
-        ("GET", "/readyz") => {
-            if st.readiness.load(std::sync::atomic::Ordering::Acquire) {
-                ("200 OK", "text/plain", "ready".to_string())
-            } else {
-                (
-                    "503 Service Unavailable",
-                    "text/plain",
-                    "not ready".to_string(),
-                )
-            }
+    let fixed = |status, kind, text: &'static str| Some((status, kind, text.as_bytes().into()));
+    match (method, path) {
+        ("GET", "/healthz") => fixed("200 OK", "text/plain", "ok"),
+        ("GET", "/readyz") if st.readiness.load(std::sync::atomic::Ordering::Acquire) => {
+            fixed("200 OK", "text/plain", "ready")
         }
-        ("GET", "/openapi.json") => ok_json(openapi_json()),
+        ("GET", "/readyz") => fixed("503 Service Unavailable", "text/plain", "not ready"),
+        ("GET", "/openapi.json") => fixed("200 OK", "application/json", openapi_json()),
         ("GET", "/v1/auth") => {
             let token = auth.strip_prefix("Bearer ").unwrap_or("");
-            ok_json(match st.auth.resolve(token, session) {
+            let body = match st.auth.resolve(token, session) {
                 Some(role) => {
                     let user = st
                         .auth
@@ -306,11 +305,11 @@ fn public_route(
                     auth_status_body(st, caller, true, role.as_str(), &user)
                 }
                 None => auth_status_body(st, caller, false, "none", ""),
-            })
+            };
+            Some(("200 OK", "application/json", body.into_bytes().into()))
         }
-        _ => return None,
-    };
-    Some((status, kind, text.into_bytes()))
+        _ => None,
+    }
 }
 
 /// A request already authenticated and authorized, as the endpoints see it.
@@ -324,17 +323,21 @@ struct Request<'a> {
     st: &'a AppState,
 }
 
-/// What `route` sends back.
+/// What `route` sends back. A body built into the binary is sent from where it is.
 pub(super) struct Answer {
     pub(super) status: &'static str,
     pub(super) ctype: &'static str,
-    pub(super) body: Vec<u8>,
+    pub(super) body: Cow<'static, [u8]>,
     /// The `ETag` of the config file the body shows.
     pub(super) etag: Option<String>,
 }
 
 impl Answer {
-    fn bytes(status: &'static str, ctype: &'static str, body: impl Into<Vec<u8>>) -> Self {
+    fn bytes(
+        status: &'static str,
+        ctype: &'static str,
+        body: impl Into<Cow<'static, [u8]>>,
+    ) -> Self {
         Self {
             status,
             ctype,
@@ -346,7 +349,7 @@ impl Answer {
 
 impl From<ApiResponse> for Answer {
     fn from((status, ctype, text): ApiResponse) -> Self {
-        Self::bytes(status, ctype, text)
+        Self::bytes(status, ctype, text.into_bytes())
     }
 }
 

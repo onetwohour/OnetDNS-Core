@@ -17,7 +17,7 @@ use super::controls::FilterApply;
 use super::failures::record_control_error;
 use super::login::{handle_auth, handle_login, handle_logout, handle_setup};
 use super::precondition::IfMatch;
-use super::route::{refuse_unlisted_field, route};
+use super::route::{is_state_changing_request, refuse_unlisted_field, route};
 use super::serve::{ConnectionEnd, CONTROL_WRITE_TIMEOUT_SECS};
 use super::websocket::{handle_dashboard_websocket, Handshake};
 use super::AppState;
@@ -611,41 +611,99 @@ fn take_body(
 
 impl Request {
     /// Hands the request to the handler for its path.
-    fn serve(&self, stream: SharedTcp, st: &AppState, end: &ConnectionEnd) -> std::io::Result<()> {
+    fn serve(self, stream: SharedTcp, st: &AppState, end: &ConnectionEnd) -> std::io::Result<()> {
         let Self {
             head,
             caller,
             sessions,
             session,
             body,
-            _paid: _,
+            _paid: paid,
         } = self;
         let auth = head.authorization();
         let (method, path) = (head.method.as_str(), head.path());
         // Setup and sign-in come before any session, so `route` never sees their bodies.
         if matches!((method, path), ("POST", "/v1/setup" | "/v1/login")) {
-            if let Some((status, ctype, text)) = refuse_unlisted_field(method, path, body) {
+            if let Some((status, ctype, text)) = refuse_unlisted_field(method, path, &body) {
                 return write_simple(stream, status, ctype, "", text.as_bytes());
             }
         }
         match (method, path) {
-            ("POST", "/v1/setup") => handle_setup(stream, body, caller, st),
-            ("POST", "/v1/login") => handle_login(stream, body, caller, st),
-            ("POST", "/v1/logout") => handle_logout(stream, sessions, caller, st),
-            ("GET", "/v1/auth") => handle_auth(stream, auth, session, caller, st),
-            ("GET", "/v1/dashboard/ws") => {
-                handle_dashboard_websocket(stream, auth, session, &head.websocket, caller, st, end)
-            }
+            ("POST", "/v1/setup") => handle_setup(stream, &body, &caller, st),
+            ("POST", "/v1/login") => handle_login(stream, &body, &caller, st),
+            ("POST", "/v1/logout") => handle_logout(stream, &sessions, &caller, st),
+            ("GET", "/v1/auth") => handle_auth(stream, auth, &session, &caller, st),
+            ("GET", "/v1/dashboard/ws") => handle_dashboard_websocket(
+                stream,
+                auth,
+                &session,
+                &head.websocket,
+                &caller,
+                st,
+                end,
+            ),
             _ => {
-                let answer = route(&head.method, &head.target, auth, session, body, caller, st);
+                let answer = route(
+                    &head.method,
+                    &head.target,
+                    auth,
+                    &session,
+                    &body,
+                    &caller,
+                    st,
+                );
+                drop((body, paid));
                 let etag = answer
                     .etag
+                    .as_ref()
                     .map(|tag| format!("ETag: \"{tag}\"\r\n"))
                     .unwrap_or_default();
-                write_simple(stream, answer.status, answer.ctype, &etag, &answer.body)
+                let response = Response::new(answer.status, answer.ctype, &etag, &answer.body);
+                let owned = match &answer.body {
+                    Cow::Owned(body) => body.capacity(),
+                    Cow::Borrowed(_) => 0,
+                };
+                let bytes = owned + response.held();
+                match pay_for_response(st, method, path, bytes, caller.peer) {
+                    Ok(_paid) => response.send(stream),
+                    Err(halt) => {
+                        drop(response);
+                        drop(answer);
+                        halt.end(stream)
+                    }
+                }
             }
         }
     }
+}
+
+/// A response is held until the client has read it all, which a slow client can stretch to the
+/// write limit, so the memory for requests pays for it as it does for a request. When that memory
+/// cannot, a request that changed nothing is turned away as one would be that it cannot hold. A
+/// change is already made, so its response goes out unpaid rather than tell the client otherwise.
+fn pay_for_response(
+    st: &AppState,
+    method: &str,
+    path: &str,
+    bytes: usize,
+    peer: Option<SocketAddr>,
+) -> Result<Option<Share>, Halt> {
+    let paid = Share::new(st.requests.clone());
+    if paid.resize(0, bytes) {
+        return Ok(Some(paid));
+    }
+    if is_state_changing_request(method, path) {
+        return Ok(None);
+    }
+    if bytes > st.requests.limit() {
+        record_control_error("response_too_large", peer, bytes);
+        return Err(Halt::Refused(
+            "500 Internal Server Error",
+            "Response is too large to send",
+        ));
+    }
+    record_overloaded(peer);
+    Err(Halt::Overloaded)
 }
 
 /// A Content-Type value without its parameters; empty when there is none.
@@ -740,36 +798,82 @@ fn control_security_headers() -> &'static str {
     "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nPermissions-Policy: camera=(), microphone=(), geolocation=()\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' ws: wss:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'\r\n"
 }
 
-/// Without a charset, text responses may be read as ISO-8859-1 and Korean bodies break. JSON is
-/// UTF-8 by spec, so it gets none.
-fn with_charset(ctype: &str) -> Cow<'_, str> {
-    if ctype.starts_with("text/") && !ctype.to_ascii_lowercase().contains("charset=") {
-        Cow::Owned(format!("{ctype}; charset=utf-8"))
+/// What follows `ctype` in the header. Without a charset, text responses may be read as ISO-8859-1
+/// and Korean bodies break. JSON is UTF-8 by spec, so it gets none.
+fn charset(ctype: &str) -> &'static str {
+    let named = ctype
+        .as_bytes()
+        .windows(8)
+        .any(|word| word.eq_ignore_ascii_case(b"charset="));
+    if ctype.starts_with("text/") && !named {
+        "; charset=utf-8"
     } else {
-        Cow::Borrowed(ctype)
+        ""
     }
 }
 
-/// Head and body go out in one write, so over TLS a short response is one record.
 pub(super) fn write_simple(
-    mut stream: SharedTcp,
+    stream: SharedTcp,
     status: &str,
     ctype: &str,
     extra: &str,
     body: impl AsRef<[u8]>,
 ) -> std::io::Result<()> {
-    let body = body.as_ref();
-    let ctype = with_charset(ctype);
-    let mut response = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\n{}{extra}Content-Length: {}\r\nConnection: close\r\n\r\n",
-        control_security_headers(),
-        body.len()
-    )
-    .into_bytes();
-    response.extend_from_slice(body);
-    stream.set_write_deadline(Instant::now() + Duration::from_secs(CONTROL_WRITE_TIMEOUT_SECS));
-    stream.write_all(&response)?;
-    stream.flush()
+    Response::new(status, ctype, extra, body.as_ref()).send(stream)
+}
+
+/// A response as it goes out: its head and as much of the body as one TLS record carries in one
+/// buffer, then the rest of the body from where it is. A short response is one write, and so one
+/// record over TLS; a long one is cut into records where one write of it all would cut it, and its
+/// body is never copied whole.
+pub(super) struct Response<'a> {
+    first: Vec<u8>,
+    rest: &'a [u8],
+}
+
+impl<'a> Response<'a> {
+    /// Sizes the head before writing it, so the buffer is allocated once and holds nothing more.
+    pub(super) fn new(status: &str, ctype: &str, extra: &str, body: &'a [u8]) -> Self {
+        let head = [
+            "HTTP/1.1 ",
+            status,
+            "\r\nContent-Type: ",
+            ctype,
+            charset(ctype),
+            "\r\n",
+            control_security_headers(),
+            extra,
+            "Content-Length: ",
+        ];
+        let end = "\r\nConnection: close\r\n\r\n";
+        let digits = body
+            .len()
+            .checked_ilog10()
+            .map_or(1, |log| log as usize + 1);
+        let head_len = head.iter().map(|part| part.len()).sum::<usize>() + digits + end.len();
+        let room = onetdns_tls::MAX_FRAGMENT.saturating_sub(head_len);
+        let (start, rest) = body.split_at(room.min(body.len()));
+        let mut first = Vec::with_capacity(head_len + start.len());
+        for part in head {
+            first.extend_from_slice(part.as_bytes());
+        }
+        let _ = write!(first, "{}{end}", body.len());
+        debug_assert_eq!(first.len(), head_len);
+        first.extend_from_slice(start);
+        Self { first, rest }
+    }
+
+    /// What it holds besides the body it borrows.
+    pub(super) fn held(&self) -> usize {
+        self.first.capacity()
+    }
+
+    pub(super) fn send(self, mut stream: SharedTcp) -> std::io::Result<()> {
+        stream.set_write_deadline(Instant::now() + Duration::from_secs(CONTROL_WRITE_TIMEOUT_SECS));
+        stream.write_all(&self.first)?;
+        stream.write_all(self.rest)?;
+        stream.flush()
+    }
 }
 
 /// A `max_age` of 0 deletes the cookie. Secure is set only for an HTTPS public origin; some
@@ -893,18 +997,24 @@ mod tests {
 
     #[test]
     fn text_responses_declare_utf8() {
-        assert_eq!(with_charset("text/plain"), "text/plain; charset=utf-8");
+        let declared = |ctype| {
+            let response = Response::new("200 OK", ctype, "", b"");
+            let head = String::from_utf8(response.first).unwrap();
+            let line = head.lines().find(|line| line.starts_with("Content-Type: "));
+            line.unwrap()["Content-Type: ".len()..].to_string()
+        };
+        assert_eq!(declared("text/plain"), "text/plain; charset=utf-8");
         assert_eq!(
-            with_charset("text/plain; version=0.0.4"),
+            declared("text/plain; version=0.0.4"),
             "text/plain; version=0.0.4; charset=utf-8"
         );
         assert_eq!(
-            with_charset("text/html; charset=utf-8"),
-            "text/html; charset=utf-8",
+            declared("text/html; Charset=UTF-8"),
+            "text/html; Charset=UTF-8",
             "이미 밝혔으면 덧붙이지 않습니다"
         );
         assert_eq!(
-            with_charset("application/json"),
+            declared("application/json"),
             "application/json",
             "JSON은 규격상 UTF-8이라 붙이지 않습니다"
         );
@@ -1281,5 +1391,97 @@ mod tests {
                 "{path}: 본문의 몫이 파싱에 치를 메모리와 맞지 않습니다"
             );
         }
+    }
+
+    #[test]
+    /// What the memory for requests cannot hold beside the others waits, what it cannot hold at all
+    /// is not sent, and the response to a change goes out either way.
+    fn a_response_is_paid_for_like_a_request() {
+        let st = state_with(1000);
+        let Ok(Some(paid)) = pay_for_response(&st, "GET", "/v1/backup", 1000, None) else {
+            panic!("요청 메모리에 맞는 응답을 거절했습니다");
+        };
+        assert_eq!(paid.held(), 1000);
+        drop(paid);
+
+        let other = Share::new(st.requests.clone());
+        assert!(other.resize(0, 1000));
+        let before = control_error_count("request_budget");
+        let waits = pay_for_response(&st, "POST", "/v1/config/diff", 600, None);
+        assert!(matches!(waits, Err(Halt::Overloaded)));
+        assert!(control_error_count("request_budget") > before);
+        let fits_alone = pay_for_response(&st, "GET", "/v1/backup", 1000, None);
+        assert!(matches!(fits_alone, Err(Halt::Overloaded)));
+        let change = pay_for_response(&st, "POST", "/v1/config/apply", 600, None);
+        assert!(matches!(change, Ok(None)));
+        drop(other);
+
+        let before = control_error_count("response_too_large");
+        let too_large = pay_for_response(&st, "GET", "/v1/backup", 1001, None);
+        assert!(matches!(
+            too_large,
+            Err(Halt::Refused("500 Internal Server Error", _))
+        ));
+        assert!(control_error_count("response_too_large") > before);
+        assert_eq!(st.requests.used(), 0, "응답이 메모리를 놓지 않았습니다");
+    }
+
+    #[test]
+    /// A page built into the binary is sent from where it is, so it costs only the buffer of its
+    /// first record. A built body pays for itself beside that buffer, and is not sent when the
+    /// memory for requests cannot hold both.
+    fn a_response_pays_for_the_memory_it_holds() {
+        let budget = 2 * onetdns_tls::MAX_FRAGMENT;
+        let st = AppState {
+            requests: Arc::new(Budget::new(budget)),
+            controls: Arc::new(Controls {
+                export: Box::new(move || "x".repeat(budget)),
+                ..Controls::noop()
+            }),
+            ..test_state("adm", "ro")
+        };
+        let page = exchange(&st, "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(page.starts_with("HTTP/1.1 200 OK"), "{}", &page[..64]);
+        assert!(page.len() > budget, "{}", page.len());
+
+        let backup = exchange(
+            &st,
+            "GET /v1/backup HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer adm\r\n\r\n",
+        );
+        assert!(backup.starts_with("HTTP/1.1 500 "), "{}", &backup[..64]);
+        assert_eq!(st.requests.used(), 0, "응답이 메모리를 놓지 않았습니다");
+
+        let response = Response::new("200 OK", "text/html", "", &[b'x'; 1 << 20]);
+        assert_eq!(response.held(), onetdns_tls::MAX_FRAGMENT);
+        for body in [&b""[..], b"ok", &[b'x'; 1000]] {
+            let response = Response::new("200 OK", "text/plain", "ETag: \"x\"\r\n", body);
+            assert_eq!(response.held(), response.first.len(), "{}", body.len());
+        }
+    }
+
+    #[test]
+    /// A response may take all the memory for requests: the request it answers lets go of its own
+    /// first.
+    fn a_request_lets_go_of_its_memory_before_its_response() {
+        let budget = 4 * onetdns_tls::MAX_FRAGMENT;
+        let st = AppState {
+            requests: Arc::new(Budget::new(budget)),
+            controls: Arc::new(Controls {
+                policy_simulate: Box::new(move |_| "x".repeat(budget - onetdns_tls::MAX_FRAGMENT)),
+                ..Controls::noop()
+            }),
+            ..test_state("adm", "ro")
+        };
+        let response = exchange(
+            &st,
+            "POST /v1/policies/simulate HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer adm\r\n\
+             Content-Type: application/json\r\nContent-Length: 2\r\n\r\n{}",
+        );
+        assert!(
+            response.starts_with("HTTP/1.1 200 OK"),
+            "{}",
+            &response[..64]
+        );
+        assert_eq!(st.requests.used(), 0);
     }
 }

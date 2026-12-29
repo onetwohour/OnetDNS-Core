@@ -475,7 +475,7 @@ mod tests {
         let answer = route(m, p, "", session, body, &Caller::direct(None), st);
         (
             status_code(answer.status),
-            String::from_utf8(answer.body).expect("텍스트 응답"),
+            String::from_utf8(answer.body.into_owned()).expect("텍스트 응답"),
         )
     }
 

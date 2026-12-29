@@ -807,6 +807,7 @@ impl Generation {
             config_prev: shared.previous_config_text.clone(),
             applied_config_text: shared.applied_config_text.clone(),
             start_failure: shared.start_failure.clone(),
+            status_memo: Default::default(),
             hot_config_apply: hot_appliers.wait.clone(),
             hot_config_apply_background: hot_appliers.background.clone(),
             policy_engine: parts.policy_engine.clone(),

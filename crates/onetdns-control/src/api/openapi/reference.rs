@@ -218,7 +218,7 @@ fn render_operation(out: &mut String, operation: &Operation) {
 /// with no tag or several, undeclared tags, and unused tags fail; allowing any would let an
 /// operation drop out of the document silently.
 fn render() -> String {
-    let spec = json::parse(&openapi_json()).expect("OpenAPI 문서를 읽지 못했습니다");
+    let spec = json::parse(openapi_json()).expect("OpenAPI 문서를 읽지 못했습니다");
     let operations: Vec<Operation> = fields(spec.get("paths"))
         .iter()
         .flat_map(|(path, item)| {

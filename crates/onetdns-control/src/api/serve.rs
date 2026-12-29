@@ -852,6 +852,14 @@ mod tests {
             1,
             "짧은 응답의 헤더와 본문이 TLS 레코드 하나에 담기지 않음"
         );
+        let page_request = "GET / HTTP/1.1\r\nHost: admin.example.com\r\n\r\n";
+        let page = https_exchange(addr, page_request);
+        assert!(page.starts_with("HTTP/1.1 200 OK"), "{}", &page[..64]);
+        assert_eq!(
+            https_response_records(addr, page_request),
+            page.len().div_ceil(onetdns_tls::MAX_FRAGMENT),
+            "긴 응답이 한 번에 쓴 것과 다른 레코드로 나뉨"
+        );
 
         let response = https_exchange(
             addr,
