@@ -633,7 +633,7 @@ fn ask_dot(
         session,
         ..Default::default()
     };
-    let mut conn = onetdns_tls::client_handshake(&mut socket, &client).unwrap();
+    let mut conn = onetdns_tls::client_handshake(&mut socket, client).unwrap();
     let wire = crate::testing::query(7, "dot.handover.test");
     let mut framed = (wire.len() as u16).to_be_bytes().to_vec();
     framed.extend_from_slice(&wire);

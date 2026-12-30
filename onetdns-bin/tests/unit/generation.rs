@@ -279,7 +279,7 @@ fn the_management_api_answers_over_http_and_https_together() {
         alpn: vec![b"http/1.1".to_vec()],
         ..Default::default()
     };
-    let conn = onetdns_tls::client_handshake(&mut tcp, &client).expect("TLS 핸드셰이크");
+    let conn = onetdns_tls::client_handshake(&mut tcp, client).expect("TLS 핸드셰이크");
     let mut tls = onetdns_tls::TlsStream::new(conn, tcp);
     tls.write_all(b"GET /v1/auth HTTP/1.1\r\nHost: admin.example.com\r\n\r\n")
         .unwrap();

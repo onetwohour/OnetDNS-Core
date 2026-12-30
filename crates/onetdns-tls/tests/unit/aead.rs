@@ -1,7 +1,15 @@
 use super::*;
-use crate::testing::library_seal;
+use crate::testing::{appended, library_seal};
 
 impl RecordCrypto {
+    pub(crate) fn seal(
+        &mut self,
+        content_type: ContentType,
+        plaintext: &[u8],
+    ) -> Result<Vec<u8>, TlsError> {
+        appended(|out| self.seal_into(content_type, plaintext, out))
+    }
+
     pub(crate) fn move_to_last_encryption_for_test(&mut self) {
         self.seq = self.key.aead().encryption_limit().saturating_sub(1);
     }

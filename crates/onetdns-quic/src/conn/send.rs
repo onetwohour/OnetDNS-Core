@@ -229,7 +229,6 @@ impl Connection {
         let keys = self.early_send_keys.as_ref();
         packet::seal(keys.expect("can_send_early checked"), dg.buf, &packet);
         self.spaces[APP].next_pn += 1;
-        self.early_sent = true;
         let len = (dg.buf.len() - start) as u64;
         self.track_sent(APP, packet.pn(), ack_eliciting, len);
         true

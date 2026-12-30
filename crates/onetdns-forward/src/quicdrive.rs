@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::net::{SocketAddr, UdpSocket};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use onetdns_core::udp::RecvWait;
@@ -173,7 +173,7 @@ pub(crate) fn client_tls_config(
     addr: SocketAddr,
     server_name: &str,
     alpn: &[u8],
-    trust: &TrustStore,
+    trust: &Arc<TrustStore>,
     scope: TlsCacheScope,
 ) -> ClientConfig {
     ClientConfig {
@@ -238,7 +238,7 @@ pub(crate) fn new_client_connection(
     alpn: &[u8],
     peer_uni_streams: u64,
     read_timeout: Option<Duration>,
-    trust: &TrustStore,
+    trust: &Arc<TrustStore>,
     scope: TlsCacheScope,
 ) -> Result<(QuicSocket, Connection), ForwardError> {
     let cfg = client_tls_config(addr, server_name, alpn, trust, scope);

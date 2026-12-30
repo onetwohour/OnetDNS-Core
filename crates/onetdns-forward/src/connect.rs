@@ -163,7 +163,7 @@ pub(crate) fn connect_upstream(
 /// round trip to the server.
 pub(crate) fn connect_tls(
     endpoint: &Endpoint,
-    cfg: &ClientConfig,
+    cfg: ClientConfig,
     revocation: &RevocationCheck,
     deadline: Instant,
 ) -> Result<Connected, TlsFailure> {
@@ -174,10 +174,11 @@ pub(crate) fn connect_tls(
     }
     .map_err(TlsFailure::Tcp)?;
     let rtt = started.elapsed();
+    let server_name = cfg.server_name.clone();
     let mut tls = client_handshake(&mut tcp, cfg).map_err(TlsFailure::Handshake)?;
     if !tls.is_resumed() {
         revocation
-            .run(tls.verified_chain(), &cfg.server_name)
+            .run(tls.verified_chain(), &server_name)
             .inspect_err(|_| tls.reject_peer_certificate(&mut tcp))
             .map_err(TlsFailure::Revoked)?;
     }

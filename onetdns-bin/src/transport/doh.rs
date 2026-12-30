@@ -171,7 +171,7 @@ pub(crate) fn serve_doh(
                 let result = onetdns_core::isolation::catch_request(|| {
                     serve_conn(
                         stream,
-                        &tls.load(),
+                        tls.load().as_arc().clone(),
                         &handler,
                         &path,
                         oblivious.as_deref(),
@@ -233,7 +233,7 @@ pub(crate) fn auth_identity<'a>(
 #[expect(clippy::too_many_lines)]
 fn serve_conn(
     tcp: PrefixedTcp,
-    tls: &ServerConfig,
+    tls: Arc<ServerConfig>,
     handler: &NativeServer,
     path: &str,
     oblivious: Option<&ObliviousDoh>,

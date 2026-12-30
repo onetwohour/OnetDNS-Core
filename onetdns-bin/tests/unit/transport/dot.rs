@@ -94,17 +94,10 @@ fn dot_query(
 ) -> Message {
     let mut stream = deadline_connect(addr);
     let cfg = ClientConfig {
-        server_name: "dns.test".into(),
-        verify_name: false,
-        roots: None,
-        insecure_verifier: Some(
-            onetdns_tls::InsecureVerifier::dangerously_disable_certificate_verification(),
-        ),
-        alpn: vec![],
         client_cert: client_cert.cloned(),
-        ..Default::default()
+        ..client_config()
     };
-    let mut conn = client_handshake(&mut stream, &cfg).expect("클라 핸드셰이크");
+    let mut conn = client_handshake(&mut stream, cfg).expect("클라 핸드셰이크");
 
     let q = Message::query(0x4242, ApName::from_str(name).unwrap(), qtype);
     let body = q.try_encode().unwrap();
@@ -139,17 +132,7 @@ fn dot_clean_client_close_is_not_counted_as_an_error() {
     let before = error_count("dot", "connection");
 
     let mut stream = deadline_connect(listener.addr());
-    let cfg = ClientConfig {
-        server_name: "dns.test".into(),
-        verify_name: false,
-        roots: None,
-        insecure_verifier: Some(
-            onetdns_tls::InsecureVerifier::dangerously_disable_certificate_verification(),
-        ),
-        alpn: vec![],
-        ..Default::default()
-    };
-    let mut conn = client_handshake(&mut stream, &cfg).expect("클라 핸드셰이크");
+    let mut conn = client_handshake(&mut stream, client_config()).expect("클라 핸드셰이크");
 
     let query = Message::query(
         0x4242,
@@ -198,17 +181,7 @@ fn dot_eof_between_messages_is_not_counted_as_an_error() {
     let before = error_count("dot", "connection");
 
     let mut stream = deadline_connect(listener.addr());
-    let cfg = ClientConfig {
-        server_name: "dns.test".into(),
-        verify_name: false,
-        roots: None,
-        insecure_verifier: Some(
-            onetdns_tls::InsecureVerifier::dangerously_disable_certificate_verification(),
-        ),
-        alpn: vec![],
-        ..Default::default()
-    };
-    let mut conn = client_handshake(&mut stream, &cfg).expect("클라 핸드셰이크");
+    let mut conn = client_handshake(&mut stream, client_config()).expect("클라 핸드셰이크");
     let body = Message::query(
         0x4343,
         ApName::from_str("allowed.test").unwrap(),
@@ -253,17 +226,7 @@ fn dot_dns_framing_error_closes_with_close_notify() {
     stream
         .set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
-    let cfg = ClientConfig {
-        server_name: "dns.test".into(),
-        verify_name: false,
-        roots: None,
-        insecure_verifier: Some(
-            onetdns_tls::InsecureVerifier::dangerously_disable_certificate_verification(),
-        ),
-        alpn: vec![],
-        ..Default::default()
-    };
-    let mut conn = client_handshake(&mut stream, &cfg).expect("클라 핸드셰이크");
+    let mut conn = client_handshake(&mut stream, client_config()).expect("클라 핸드셰이크");
     conn.write_app(&mut stream, &[0, 5]).unwrap();
     assert_eq!(
         conn.read_app(&mut stream),
@@ -345,7 +308,7 @@ fn served_connection_with(
     let serving = thread::spawn(move || {
         serve_conn(
             PrefixedTcp::new(server, Vec::new(), None),
-            &tls,
+            tls,
             &handler,
             &signals,
             io_timeout,
@@ -364,7 +327,7 @@ fn calm() -> Arc<AtomicBool> {
 /// connection, and counting it as an error would let long-lived clients fill the error metrics.
 fn dot_idle_timeout_closes_with_close_notify() {
     let (mut client, serving) = served_connection(Duration::from_secs(2), calm(), calm());
-    let mut conn = client_handshake(&mut client, &client_config()).expect("클라 핸드셰이크");
+    let mut conn = client_handshake(&mut client, client_config()).expect("클라 핸드셰이크");
     exchange(&mut conn, &mut client);
     assert_eq!(
         conn.read_app(&mut client),
@@ -387,7 +350,7 @@ fn dot_idle_limit_is_the_advertised_keepalive() {
     handler.features.store(Arc::new(features));
     let io_timeout = Duration::from_secs(10);
     let (mut client, serving) = served_connection_with(handler, io_timeout, calm(), calm());
-    let mut conn = client_handshake(&mut client, &client_config()).expect("클라 핸드셰이크");
+    let mut conn = client_handshake(&mut client, client_config()).expect("클라 핸드셰이크");
     exchange(&mut conn, &mut client);
     let answered = Instant::now();
     assert_eq!(conn.read_app(&mut client), Err(TlsError::CloseNotify));
@@ -406,16 +369,16 @@ fn dot_idle_limit_is_the_advertised_keepalive() {
 fn dot_stalled_query_ends_with_an_error() {
     let idle = Duration::from_secs(2);
     let (mut half_prefix, prefix_served) = served_connection(idle, calm(), calm());
-    let mut conn = client_handshake(&mut half_prefix, &client_config()).expect("클라 핸드셰이크");
+    let mut conn = client_handshake(&mut half_prefix, client_config()).expect("클라 핸드셰이크");
     conn.write_app(&mut half_prefix, &[0]).unwrap();
 
     let (mut half_record, record_served) = served_connection(idle, calm(), calm());
-    client_handshake(&mut half_record, &client_config()).expect("클라 핸드셰이크");
+    client_handshake(&mut half_record, client_config()).expect("클라 핸드셰이크");
     half_record.write_all(&[23, 3, 3]).unwrap();
 
     let (mut leftover, leftover_served) = served_connection(idle, calm(), calm());
     let mut leftover_conn =
-        client_handshake(&mut leftover, &client_config()).expect("클라 핸드셰이크");
+        client_handshake(&mut leftover, client_config()).expect("클라 핸드셰이크");
     let mut pipelined = framed_query("allowed.test", RecordType::A);
     pipelined.push(0);
     leftover_conn.write_app(&mut leftover, &pipelined).unwrap();
@@ -442,7 +405,7 @@ fn dot_stop_closes_open_connections_with_close_notify() {
         let (shutdown, stop) = (calm(), calm());
         let (mut client, serving) =
             served_connection(DOT_IO_TIMEOUT, shutdown.clone(), stop.clone());
-        let mut conn = client_handshake(&mut client, &client_config()).expect("클라 핸드셰이크");
+        let mut conn = client_handshake(&mut client, client_config()).expect("클라 핸드셰이크");
         exchange(&mut conn, &mut client);
 
         let started = Instant::now();
@@ -469,10 +432,10 @@ fn close_notify_does_not_wait_for_a_full_send_buffer() {
     let handshake = TcpListener::bind("127.0.0.1:0").unwrap();
     let mut client_stream = deadline_connect(handshake.local_addr().unwrap());
     let client = thread::spawn(move || {
-        client_handshake(&mut client_stream, &client_config()).expect("클라 핸드셰이크");
+        client_handshake(&mut client_stream, client_config()).expect("클라 핸드셰이크");
     });
     let mut stream = deadline_accept(&handshake);
-    let mut conn = server_handshake(&mut stream, &tls).expect("서버 핸드셰이크");
+    let mut conn = server_handshake(&mut stream, tls).expect("서버 핸드셰이크");
     client.join().unwrap();
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -506,7 +469,7 @@ fn close_notify_does_not_wait_for_a_full_send_buffer() {
 /// answer AXFR.
 fn dot_declined_query_closes_without_an_error() {
     let (mut client, serving) = served_connection(DOT_IO_TIMEOUT, calm(), calm());
-    let mut conn = client_handshake(&mut client, &client_config()).expect("클라 핸드셰이크");
+    let mut conn = client_handshake(&mut client, client_config()).expect("클라 핸드셰이크");
     conn.write_app(&mut client, &framed_query("zone.test", RecordType(252)))
         .unwrap();
     assert_eq!(
@@ -614,7 +577,7 @@ fn dot_handshake_under(acl: IpAcl) -> (bool, usize) {
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
     let mut tally = Tally(stream, 0);
-    let finished = client_handshake(&mut tally, &client_config()).is_ok();
+    let finished = client_handshake(&mut tally, client_config()).is_ok();
     (finished, tally.1)
 }
 

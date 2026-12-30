@@ -97,7 +97,7 @@ impl AeadKey {
         Ok(tag.into())
     }
 
-    /// Encrypts `buf[from..]` in place and appends the tag.
+    /// Encrypts `buf[from..]` in place and appends the tag; a failure leaves none of it in `buf`.
     pub(crate) fn seal_in_place(
         &self,
         nonce: &[u8; 12],
@@ -105,7 +105,9 @@ impl AeadKey {
         buf: &mut Vec<u8>,
         from: usize,
     ) -> Result<(), TlsError> {
-        let tag = self.seal_detached(nonce, aad, &mut buf[from..])?;
+        let tag = self
+            .seal_detached(nonce, aad, &mut buf[from..])
+            .inspect_err(|_| buf.truncate(from))?;
         buf.extend_from_slice(&tag);
         Ok(())
     }
@@ -209,14 +211,16 @@ impl RecordCrypto {
         record::header(ContentType::ApplicationData, ct_len)
     }
 
-    /// The protected record carrying `plaintext`, header included. Fails when the sequence number
-    /// would overflow; wrapping would repeat the nonce. Internal when the plaintext exceeds the
-    /// record limit: the caller failed to split it, so the peer must not be told record_overflow.
-    pub fn seal(
+    /// Appends the protected record carrying `plaintext`, header included, to `out`. Fails when the
+    /// sequence number would overflow; wrapping would repeat the nonce. Internal when the plaintext
+    /// exceeds the record limit: the caller failed to split it, so the peer must not be told
+    /// record_overflow.
+    pub fn seal_into(
         &mut self,
         content_type: ContentType,
         plaintext: &[u8],
-    ) -> Result<Vec<u8>, TlsError> {
+        out: &mut Vec<u8>,
+    ) -> Result<(), TlsError> {
         if plaintext.len() > MAX_FRAGMENT {
             return Err(TlsError::Internal);
         }
@@ -224,14 +228,14 @@ impl RecordCrypto {
             return Err(TlsError::SeqExhausted);
         }
         let header = Self::aad(plaintext.len() + 1 + TAG_LEN);
-        let mut record = Vec::with_capacity(header.len() + plaintext.len() + 1 + TAG_LEN);
-        record.extend_from_slice(&header);
-        record.extend_from_slice(plaintext);
-        record.push(content_type.0);
-        self.key
-            .seal_in_place(&self.nonce(), &header, &mut record, header.len())?;
+        out.reserve(header.len() + plaintext.len() + 1 + TAG_LEN);
+        out.extend_from_slice(&header);
+        let body = out.len();
+        out.extend_from_slice(plaintext);
+        out.push(content_type.0);
+        self.key.seal_in_place(&self.nonce(), &header, out, body)?;
         self.seq = self.seq.checked_add(1).ok_or(TlsError::SeqExhausted)?;
-        Ok(record)
+        Ok(())
     }
 
     /// Leaves room for the update message itself.

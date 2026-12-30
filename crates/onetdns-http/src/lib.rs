@@ -9,7 +9,7 @@ mod url;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use onetdns_core::memory::{upstream_responses, Budget, Share};
@@ -91,7 +91,7 @@ pub struct Req {
     resolver: Option<HostResolver>,
     stop: Option<Arc<AtomicBool>>,
     /// `None` trusts the system's roots.
-    roots: Option<TrustStore>,
+    roots: Option<Arc<TrustStore>>,
     follow_redirects: bool,
     budget: Arc<Budget>,
 }
@@ -136,7 +136,7 @@ impl Req {
     }
 
     /// Verifies HTTPS servers against these roots instead of the system's.
-    pub fn roots(mut self, roots: TrustStore) -> Self {
+    pub fn roots(mut self, roots: Arc<TrustStore>) -> Self {
         self.roots = Some(roots);
         self
     }
@@ -249,7 +249,7 @@ fn exchange<S: Read + Write + 'static>(
             Box::new(BufReader::new(tcp))
         }
         Scheme::Https => {
-            let roots = req.roots.as_ref().unwrap_or_else(|| system_roots());
+            let roots = req.roots.as_ref().unwrap_or_else(|| TrustStore::system());
             let cfg = ClientConfig {
                 server_name: url.host.clone(),
                 verify_name: true,
@@ -257,7 +257,7 @@ fn exchange<S: Read + Write + 'static>(
                 alpn: vec![b"http/1.1".to_vec()],
                 ..Default::default()
             };
-            let conn = client_handshake(&mut tcp, &cfg)
+            let conn = client_handshake(&mut tcp, cfg)
                 .map_err(|error| HttpError::Tls(error.to_string()))?;
             let mut tls = TlsStream::new(conn, tcp);
             tls.write_all(&request)?;
@@ -425,11 +425,6 @@ fn build_request(req: &Req, url: &Url) -> Result<Vec<u8>, HttpError> {
     let mut bytes = s.into_bytes();
     bytes.extend_from_slice(&req.body);
     Ok(bytes)
-}
-
-fn system_roots() -> &'static TrustStore {
-    static ROOTS: OnceLock<TrustStore> = OnceLock::new();
-    ROOTS.get_or_init(TrustStore::system)
 }
 
 #[cfg(test)]

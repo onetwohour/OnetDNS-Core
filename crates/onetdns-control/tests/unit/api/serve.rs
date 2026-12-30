@@ -11,7 +11,8 @@ use crate::api::caller::{control_caller, HostRejection, ProxyPolicy, Route};
 use crate::api::controls::Controls;
 use crate::api::http::SECURE_SESSION_COOKIE;
 use crate::api::testing::{
-    control_error_count, proxied_policy, test_certificate, test_state, TEST_REQUEST_BYTES,
+    control_error_count, https_client, proxied_policy, test_certificate, test_state,
+    TEST_REQUEST_BYTES,
 };
 use crate::metrics::{channel, PersistOpts, RecorderOpts};
 
@@ -141,23 +142,11 @@ fn an_overspent_budget_turns_away_the_request_past_its_part() {
     assert!(response.starts_with("HTTP/1.1 503"), "{response}");
 }
 
-fn https_client() -> onetdns_tls::ClientConfig {
-    onetdns_tls::ClientConfig {
-        server_name: "admin.example.com".to_string(),
-        verify_name: true,
-        roots: None,
-        insecure_verifier: Some(
-            onetdns_tls::InsecureVerifier::dangerously_disable_certificate_verification(),
-        ),
-        ..Default::default()
-    }
-}
-
 /// A TLS client of the HTTPS listener at `addr`; returns the whole response.
 fn https_exchange(addr: SocketAddr, request: &str) -> String {
     let mut tcp = TcpStream::connect(addr).unwrap();
     tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-    let conn = onetdns_tls::client_handshake(&mut tcp, &https_client()).expect("TLS 핸드셰이크");
+    let conn = onetdns_tls::client_handshake(&mut tcp, https_client()).expect("TLS 핸드셰이크");
     let mut tls = onetdns_tls::TlsStream::new(conn, tcp);
     tls.write_all(request.as_bytes()).unwrap();
     let mut response = String::new();
@@ -170,8 +159,7 @@ fn https_exchange(addr: SocketAddr, request: &str) -> String {
 fn https_response_records(addr: SocketAddr, request: &str) -> usize {
     let mut tcp = TcpStream::connect(addr).unwrap();
     tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-    let mut conn =
-        onetdns_tls::client_handshake(&mut tcp, &https_client()).expect("TLS 핸드셰이크");
+    let mut conn = onetdns_tls::client_handshake(&mut tcp, https_client()).expect("TLS 핸드셰이크");
     conn.write_app(&mut tcp, request.as_bytes()).unwrap();
     let mut received = Vec::new();
     let _ = tcp.read_to_end(&mut received);
@@ -300,7 +288,7 @@ fn hand_over_one_connection(
     let server = std::thread::spawn(move || {
         let mut tcp = deadline_accept(&listener);
         tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        let conn = onetdns_tls::server_handshake(&mut tcp, &config).expect("TLS 핸드셰이크");
+        let conn = onetdns_tls::server_handshake(&mut tcp, config).expect("TLS 핸드셰이크");
         let mut tls = onetdns_tls::TlsStream::new(conn, tcp);
         let mut first = [0u8; 4];
         tls.read_exact(&mut first).unwrap();
@@ -345,16 +333,7 @@ fn the_dashboard_stream_closes_when_the_shared_server_retires() {
     let (addr, server) = hand_over_one_connection(web, drain);
     let mut tcp = TcpStream::connect(addr).unwrap();
     tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-    let client = onetdns_tls::ClientConfig {
-        server_name: "admin.example.com".to_string(),
-        verify_name: true,
-        roots: None,
-        insecure_verifier: Some(
-            onetdns_tls::InsecureVerifier::dangerously_disable_certificate_verification(),
-        ),
-        ..Default::default()
-    };
-    let conn = onetdns_tls::client_handshake(&mut tcp, &client).expect("TLS 핸드셰이크");
+    let conn = onetdns_tls::client_handshake(&mut tcp, https_client()).expect("TLS 핸드셰이크");
     let mut tls = onetdns_tls::TlsStream::new(conn, tcp);
     tls.write_all(
         concat!(

@@ -1,6 +1,5 @@
-//! TLS 1.2 and 1.3 in two implementations: conn reads and writes sockets directly and blocks, and
-//! engine is sans-IO for QUIC. They share the wire primitives, config, and negotiate, but each
-//! keeps its own state machine and the two are not mixed.
+//! TLS 1.3 for QUIC and TCP, and 1.2 for TCP peers without it. `engine` runs the 1.3 handshake
+//! without I/O; `conn` puts it in records and adds 1.2.
 //!
 //! This code decides who the peer is. If certificate validation, signature checks, or name matching
 //! is loose anywhere, the connection is encrypted without checking whom it talks to.
@@ -37,10 +36,10 @@ pub use config::{
     pkcs8_public_key, signer_from_pkcs8_der, ClientCert, ClientConfig, InsecureVerifier,
     ServerConfig, ServerResumption,
 };
-pub use conn::{client_handshake, server_handshake, ReadWrite, TlsConnection, TlsStream};
-pub use engine::{
-    ClientHandshake, Level, Secret, SecretPair, ServerHandshake, EXT_QUIC_TRANSPORT_PARAMETERS,
+pub use conn::{
+    client_handshake, server_handshake, ReadWrite, TlsConnection, TlsHandshake, TlsStream,
 };
+pub use engine::{Handshake, Level, Output, Secret, SecretPair, EXT_QUIC_TRANSPORT_PARAMETERS};
 pub use handshake::{HandshakeMsg, HandshakeReader, HandshakeType};
 pub use keyschedule::{Hash, KeySchedule, Transcript};
 pub use kx::KeyExchange;

@@ -89,7 +89,7 @@ fn spawn_control_connection(
                 }
                 Awaiting::Hello { config, .. } => {
                     let (client_hello, share) = received.into_parts();
-                    match accept_tls(stream, client_hello, share, &config, deadline) {
+                    match accept_tls(stream, client_hello, share, config, deadline) {
                         Ok(mut stream) => {
                             let served = handle_conn_until_shutdown(
                                 stream.clone(),
@@ -146,7 +146,7 @@ fn accept_tls(
     stream: SharedTcp,
     client_hello: Vec<u8>,
     share: Share,
-    config: &onetdns_tls::ServerConfig,
+    config: Arc<onetdns_tls::ServerConfig>,
     deadline: Instant,
 ) -> Result<SharedTcp, onetdns_tls::TlsError> {
     let mut handshake = DeadlineTcp::new(

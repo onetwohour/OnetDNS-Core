@@ -416,7 +416,7 @@ impl std::fmt::Display for RelayError {
 
 impl Default for Relay {
     fn default() -> Self {
-        Self::with_trust(crate::trust::system_trust().clone())
+        Self::with_trust(TrustStore::system().clone())
     }
 }
 
@@ -580,7 +580,7 @@ type ConfigKey = (KeySource, String, SocketAddr, crate::trust::TlsCacheScope);
 
 struct CachedConfig {
     keys: TargetKeys,
-    trust: TrustStore,
+    trust: Arc<TrustStore>,
     /// How long a query using these keys may take, and so a refresh of them.
     timeout: Duration,
     refresh_at: Uptime,
@@ -705,7 +705,7 @@ pub(crate) fn exchange(
     wire: &[u8],
     request: &Message,
     timeout: Duration,
-    trust: &TrustStore,
+    trust: &Arc<TrustStore>,
 ) -> Result<Message, ForwardError> {
     let deadline = crate::deadline::deadline_after(timeout);
     if wire.len() < 2 {
@@ -758,7 +758,7 @@ pub(crate) fn post(
     message: &[u8],
     media: ObliviousMedia,
     deadline: Instant,
-    trust: &TrustStore,
+    trust: &Arc<TrustStore>,
 ) -> Result<Result<Vec<u8>, u16>, ForwardError> {
     let peer = match media {
         ObliviousMedia::Odoh => "ODoH proxy",
@@ -791,7 +791,7 @@ pub(crate) fn target_keys(
     source: KeySource,
     (name, addr): (&str, SocketAddr),
     (timeout, deadline): (Duration, Instant),
-    trust: &TrustStore,
+    trust: &Arc<TrustStore>,
 ) -> Result<TargetKeys, ForwardError> {
     let key = (
         source,
@@ -825,7 +825,7 @@ pub(crate) fn target_keys(
 pub(crate) fn refetch_later(
     source: KeySource,
     (name, addr): (&str, SocketAddr),
-    trust: &TrustStore,
+    trust: &Arc<TrustStore>,
 ) {
     let key = (
         source,
@@ -849,7 +849,7 @@ fn fetch_keys(
     source: KeySource,
     (name, addr): (&str, SocketAddr),
     deadline: Instant,
-    trust: &TrustStore,
+    trust: &Arc<TrustStore>,
 ) -> Result<TargetKeys, ForwardError> {
     let target = source.name();
     let key_exchange = crate::trust::key_exchange_policy();

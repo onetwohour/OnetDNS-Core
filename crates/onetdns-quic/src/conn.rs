@@ -26,8 +26,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use onetdns_core::memory::CountedMap;
-use onetdns_tls::engine::{ClientHandshake, ServerHandshake};
-use onetdns_tls::{ClientConfig, ServerConfig};
+use onetdns_tls::{ClientConfig, Handshake, ServerConfig};
 
 use crate::params::TransportParams;
 use crate::protect::{PacketKeys, Suite};
@@ -120,11 +119,12 @@ impl SpaceState {
 pub struct Connection {
     role: Role,
 
-    tls_server: Option<ServerHandshake>,
+    /// A server has it from the first Initial until the handshake ends. A client keeps it for the
+    /// session tickets.
+    tls: Option<Box<Handshake>>,
     /// Shared, so large certificate material is not copied per connection, even before the Initial.
     cfg_server: Option<Arc<ServerConfig>>,
     base_tp: TransportParams,
-    tls_client: Option<ClientHandshake>,
     spaces: [SpaceState; 3],
     local_cid: Vec<u8>,
     /// Entry peer_cid_in_use of peer_cids.
@@ -296,25 +296,60 @@ pub struct Connection {
 
     out_frames_early: FrameQueue,
 
-    /// A copy, resent as 1-RTT if the peer rejects 0-RTT.
+    /// All the early frames so far, sent or not, to go out as 1-RTT if the peer refuses them.
     early_backup: FrameQueue,
-
-    early_sent: bool,
 }
 
 impl Connection {
     pub fn new_server(cfg: Arc<ServerConfig>, local_cid: Vec<u8>, tp: TransportParams) -> Self {
         let tp = normalize_local_transport_params(tp);
-        let cid_valid = (1..=20).contains(&local_cid.len());
+        let mut c = Self::new(Role::Server, local_cid, tp);
+        c.closed = !(1..=20).contains(&c.local_cid.len());
+        c.cfg_server = Some(cfg);
+        c
+    }
+
+    pub fn new_client(
+        cfg: ClientConfig,
+        dcid: Vec<u8>,
+        scid: Vec<u8>,
+        tp: TransportParams,
+    ) -> Result<Self, QuicError> {
+        if !(1..=20).contains(&dcid.len()) || scid.len() > 20 {
+            return Err(QuicError::Frame);
+        }
+        let mut tp = normalize_local_transport_params(tp);
+        tp.initial_source_connection_id = Some(scid.clone());
+        let remembered = cfg
+            .session
+            .as_ref()
+            .and_then(|session| TransportParams::decode(&session.server_transport_params));
+        let tls = Handshake::client(cfg, Some(tp.encode())).map_err(QuicError::Tls)?;
+        let mut c = Self::new(Role::Client, scid, tp);
+        c.tls = Some(Box::new(tls));
+        if let Some(remembered) = remembered {
+            c.peer_max_data = remembered.initial_max_data;
+            c.peer_max_streams_bidi = remembered.initial_max_streams_bidi;
+            c.peer_max_streams_uni = remembered.initial_max_streams_uni;
+            c.early_peer_tp = Some(remembered);
+        }
+        c.install_initial_keys(&dcid);
+        c.remote_cid = dcid.clone();
+        c.initial_dcid = dcid;
+        c.pump_tls();
+        c.initial_crypto = c.spaces[INITIAL].out_crypto.clone();
+        Ok(c)
+    }
+
+    fn new(role: Role, local_cid: Vec<u8>, tp: TransportParams) -> Self {
         let local_max_data = tp.initial_max_data;
         let local_max_streams_bidi = tp.initial_max_streams_bidi;
         let local_max_streams_uni = tp.initial_max_streams_uni;
         Connection {
-            role: Role::Server,
-            tls_server: None,
-            cfg_server: Some(cfg),
+            role,
+            tls: None,
+            cfg_server: None,
             base_tp: tp,
-            tls_client: None,
             spaces: Default::default(),
             local_cid,
             remote_cid: Vec::new(),
@@ -328,7 +363,7 @@ impl Connection {
             handshake_confirmed: false,
             handshake_resumed: false,
             handshake_early_accepted: false,
-            closed: !cid_valid,
+            closed: false,
             close_period: None,
             close_owed: false,
             diagnostic: None,
@@ -399,132 +434,7 @@ impl Connection {
             early_recv_keys: None,
             out_frames_early: FrameQueue::default(),
             early_backup: FrameQueue::default(),
-            early_sent: false,
         }
-    }
-
-    #[expect(clippy::too_many_lines)]
-    pub fn new_client(
-        cfg: ClientConfig,
-        dcid: Vec<u8>,
-        scid: Vec<u8>,
-        tp: TransportParams,
-    ) -> Result<Self, QuicError> {
-        if !(1..=20).contains(&dcid.len()) || scid.len() > 20 {
-            return Err(QuicError::Frame);
-        }
-        let mut local_tp = normalize_local_transport_params(tp);
-        local_tp.initial_source_connection_id = Some(scid.clone());
-
-        let remembered_tp = cfg
-            .session
-            .as_ref()
-            .and_then(|s| TransportParams::decode(&s.server_transport_params));
-        let engine = ClientHandshake::new(cfg, local_tp.encode()).map_err(QuicError::Tls)?;
-        let local_base_tp = local_tp.clone();
-        let local_max_data = local_base_tp.initial_max_data;
-        let local_max_streams_bidi = local_base_tp.initial_max_streams_bidi;
-        let local_max_streams_uni = local_base_tp.initial_max_streams_uni;
-        let mut c = Connection {
-            role: Role::Client,
-            tls_server: None,
-            cfg_server: None,
-            base_tp: local_base_tp,
-            tls_client: Some(engine),
-            spaces: Default::default(),
-            local_cid: scid,
-            remote_cid: dcid.clone(),
-            initial_dcid: dcid.clone(),
-            peer_initial_scid: None,
-            peer_cids: Vec::new(),
-            peer_cid_in_use: 0,
-            peer_retire_prior_to: 0,
-            retiring_peer_cids: Vec::new(),
-            handshake_complete: false,
-            handshake_confirmed: false,
-            handshake_resumed: false,
-            handshake_early_accepted: false,
-            closed: false,
-            close_period: None,
-            close_owed: false,
-            diagnostic: None,
-            peer_close: None,
-            peer_tp: None,
-            alpn: None,
-            client_auth_identity: None,
-            out_frames_app: FrameQueue::default(),
-            out_limits: FrameQueue::default(),
-            streams: CountedMap::default(),
-            closed_recv_ranges: Default::default(),
-            reset_streams: VecDeque::new(),
-            completed_streams: VecDeque::new(),
-            recv_total_highest: 0,
-            recv_buffered: 0,
-            local_max_data,
-            local_max_streams_bidi,
-            local_max_streams_uni,
-            peer_opened_bidi: 0,
-            peer_retired_bidi: 0,
-            sent_max_streams_bidi: local_max_streams_bidi,
-            sent_max_streams_uni: local_max_streams_uni,
-            readable: VecDeque::new(),
-            recv_payload: 0,
-            whole_streams: true,
-            send_streams: SendStreams::default(),
-            sealed_send_ranges: Default::default(),
-            opened_send_ranges: Default::default(),
-            closed_send_ranges: Default::default(),
-            stopped_send_ranges: Default::default(),
-            send_total: 0,
-            peer_max_data: remembered_tp.as_ref().map_or(0, |tp| tp.initial_max_data),
-            peer_max_streams_bidi: remembered_tp
-                .as_ref()
-                .map_or(0, |tp| tp.initial_max_streams_bidi),
-            peer_max_streams_uni: remembered_tp
-                .as_ref()
-                .map_or(0, |tp| tp.initial_max_streams_uni),
-            early_peer_tp: remembered_tp,
-            next_uni: 0,
-            retry_token: Vec::new(),
-            retry_done: false,
-            retry_scid: None,
-            initial_crypto: Vec::new(),
-            now_ms: 0,
-            last_activity_ms: 0,
-            sent_since_receive: false,
-            srtt_ms: 333,
-            rttvar_ms: 166,
-            first_rtt_sample_ms: None,
-            min_rtt_ms: u64::MAX,
-            latest_rtt_ms: 0,
-            pto_count: 0,
-            probes: 0,
-            cwnd: INITIAL_WINDOW,
-            ssthresh: u64::MAX,
-            bytes_in_flight: 0,
-            burst_credit: INITIAL_WINDOW,
-            credit_refilled_ms: 0,
-            recovery_start_ms: None,
-            suite: Suite::INITIAL,
-            auth_failures: 0,
-            key_update: None,
-            send_key_phase: false,
-            recv_key_phase: false,
-            peer_reset_token: None,
-            reset_received: false,
-            idle_timed_out: false,
-            path_challenge_pending: None,
-            path_validated: false,
-            early_send_keys: None,
-            early_recv_keys: None,
-            out_frames_early: FrameQueue::default(),
-            early_backup: FrameQueue::default(),
-            early_sent: false,
-        };
-        c.install_initial_keys(&dcid);
-        c.pump_tls();
-        c.initial_crypto = c.spaces[INITIAL].out_crypto.clone();
-        Ok(c)
     }
 
     pub fn role(&self) -> Role {

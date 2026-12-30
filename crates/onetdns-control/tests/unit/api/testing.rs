@@ -513,6 +513,18 @@ pub(super) fn test_certificate() -> Arc<onetdns_tls::ServerConfig> {
     )
 }
 
+pub(super) fn https_client() -> onetdns_tls::ClientConfig {
+    onetdns_tls::ClientConfig {
+        server_name: "admin.example.com".to_string(),
+        verify_name: true,
+        roots: None,
+        insecure_verifier: Some(
+            onetdns_tls::InsecureVerifier::dangerously_disable_certificate_verification(),
+        ),
+        ..Default::default()
+    }
+}
+
 /// Trusts 127.0.0.1 as the proxy and serves https://admin.example.com.
 pub(super) fn proxied_policy() -> ProxyPolicy {
     ProxyPolicy {

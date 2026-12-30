@@ -219,7 +219,7 @@ mod client {
                 let Ok(mut tcp) = stream else { continue };
                 let (tls, server) = (tls.clone(), shared.clone());
                 thread::spawn(move || {
-                    let Ok(conn) = server_handshake(&mut tcp, &tls) else {
+                    let Ok(conn) = server_handshake(&mut tcp, tls) else {
                         return;
                     };
                     let mut stream = TlsStream::new(conn, tcp);

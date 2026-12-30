@@ -1,5 +1,5 @@
 use super::*;
-use crate::testing::SIGNATURE_CHECKS;
+use crate::testing::{issued_certificate, SIGNATURE_CHECKS};
 use onetdns_core::test_scratch::ScratchDir;
 use rcgen::{
     BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, GeneralSubtree, IsCa, KeyPair,
@@ -7,20 +7,8 @@ use rcgen::{
 };
 
 fn ca_and_leaf(host: &str) -> (Vec<u8>, Vec<u8>) {
-    let ca_key = KeyPair::generate().unwrap();
-    let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
-    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-    ca_params.distinguished_name.push(
-        rcgen::DnType::CommonName,
-        format!("OnetDNS Test Root for {host}"),
-    );
-    let ca_cert = ca_params.self_signed(&ca_key).unwrap();
-
-    let leaf_key = KeyPair::generate().unwrap();
-    let leaf_params = CertificateParams::new(vec![host.to_string()]).unwrap();
-    let leaf_cert = leaf_params.signed_by(&leaf_key, &ca_cert, &ca_key).unwrap();
-
-    (ca_cert.der().to_vec(), leaf_cert.der().to_vec())
+    let (ca, leaf, _) = issued_certificate(host);
+    (ca, leaf)
 }
 
 fn now() -> i64 {

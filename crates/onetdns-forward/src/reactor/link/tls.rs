@@ -74,7 +74,7 @@ struct Up {
 /// How a thread makes the connection, as the blocking path makes one.
 type Connect = fn(
     &TlsKey,
-    &TrustStore,
+    &Arc<TrustStore>,
     &RevocationCheck,
     Option<TlsSession>,
     Instant,

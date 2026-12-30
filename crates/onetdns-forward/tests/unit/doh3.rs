@@ -370,7 +370,7 @@ fn doh3_mismatched_answer_closes_with_general_protocol_error() {
 }
 
 /// The connection goes into this thread's pool and is dropped with the thread.
-fn exchange_once(addr: SocketAddr, trust: &TrustStore) -> Result<Message, ForwardError> {
+fn exchange_once(addr: SocketAddr, trust: &Arc<TrustStore>) -> Result<Message, ForwardError> {
     let request = q(1, "page.test");
     let wire = request.try_encode().unwrap();
     exchange(

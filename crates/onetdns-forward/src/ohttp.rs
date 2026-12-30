@@ -2,6 +2,7 @@
 //! sends DoH queries through a relay to a gateway.
 
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use onetdns_http2::bhttp::{Control, Message as Bhttp};
@@ -273,7 +274,7 @@ pub(crate) fn exchange(
     wire: &[u8],
     request: &Message,
     timeout: Duration,
-    trust: &TrustStore,
+    trust: &Arc<TrustStore>,
 ) -> Result<Message, ForwardError> {
     let deadline = crate::deadline::deadline_after(timeout);
     if wire.len() < 2 {

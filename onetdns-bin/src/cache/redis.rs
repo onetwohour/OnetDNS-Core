@@ -203,7 +203,7 @@ impl Write for Connection {
 pub struct RedisTls {
     /// The Redis host from the config.
     pub server_name: String,
-    pub roots: TrustStore,
+    pub roots: Arc<TrustStore>,
 }
 
 /// Sent with AUTH after connecting.
@@ -480,7 +480,7 @@ impl RedisClient {
         let mut connection = match &self.tls {
             None => Connection::Plain(BufReader::new(tcp)),
             Some(config) => {
-                let session = client_handshake(&mut tcp, config).map_err(|error| {
+                let session = client_handshake(&mut tcp, config.clone()).map_err(|error| {
                     std::io::Error::new(
                         std::io::ErrorKind::InvalidData,
                         format!("TLS handshake with the shared cache failed: {error}"),

@@ -89,7 +89,7 @@ mod client {
                 let Ok(mut tcp) = stream else { continue };
                 let (tls, server) = (tls.clone(), shared.clone());
                 thread::spawn(move || {
-                    let Ok(conn) = server_handshake(&mut tcp, &tls) else {
+                    let Ok(conn) = server_handshake(&mut tcp, tls) else {
                         return;
                     };
                     let mut stream = TlsStream::new(conn, tcp);
@@ -232,7 +232,7 @@ mod client {
                 let Ok(mut tcp) = stream else { continue };
                 let (tls, requests) = (tls.clone(), counted.clone());
                 thread::spawn(move || {
-                    let Ok(conn) = server_handshake(&mut tcp, &tls) else {
+                    let Ok(conn) = server_handshake(&mut tcp, tls) else {
                         return;
                     };
                     let mut stream = TlsStream::new(conn, tcp);
@@ -375,7 +375,7 @@ fn relay_reports_a_target_it_cannot_reach() {
 fn a_refresh_waits_as_long_as_the_queries_using_the_keys() {
     let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = silent.local_addr().unwrap();
-    let trust = (**crate::trust::system_trust()).clone();
+    let trust = TrustStore::system().clone();
     let scope = crate::trust::tls_cache_scope(&trust);
     let key = (KeySource::Odoh, "silent.test".to_string(), addr, scope);
     let now = Uptime::now();

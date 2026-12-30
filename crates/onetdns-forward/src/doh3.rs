@@ -2,6 +2,7 @@
 
 use std::cell::RefCell;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use onetdns_proto::Message;
@@ -59,7 +60,7 @@ pub(crate) fn exchange(
     wire: &[u8],
     request: &Message,
     timeout: Duration,
-    trust: &TrustStore,
+    trust: &Arc<TrustStore>,
 ) -> Result<Message, ForwardError> {
     let deadline = crate::deadline::deadline_after(timeout);
     POOL.with(|pool| {
@@ -108,7 +109,7 @@ fn connect(
     addr: SocketAddr,
     server_name: &str,
     deadline: Instant,
-    trust: &TrustStore,
+    trust: &Arc<TrustStore>,
     scope: TlsCacheScope,
 ) -> Result<Doh3Conn, ForwardError> {
     let timeout = deadline

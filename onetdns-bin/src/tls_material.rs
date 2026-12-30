@@ -218,9 +218,9 @@ pub(crate) fn load_client_ca(path: &std::path::Path) -> Result<onetdns_tls::Trus
 /// Trust store for the Redis TLS connection; the system store when no CA file is given.
 pub(crate) fn cachedb_redis_roots(
     ca: Option<&std::path::Path>,
-) -> Result<onetdns_tls::TrustStore, String> {
+) -> Result<Arc<onetdns_tls::TrustStore>, String> {
     let Some(path) = ca else {
-        return Ok(onetdns_tls::TrustStore::system());
+        return Ok(onetdns_tls::TrustStore::system().clone());
     };
     let pem = read_regular(path).map_err(|error| {
         format!(
@@ -228,11 +228,12 @@ pub(crate) fn cachedb_redis_roots(
             path.display()
         )
     })?;
-    onetdns_tls::TrustStore::try_from_pem(&pem).map_err(|error| {
+    let roots = onetdns_tls::TrustStore::try_from_pem(&pem).map_err(|error| {
         format!(
             "The shared cache TLS CA file contains a corrupted or unsupported certificate: {error}"
         )
-    })
+    })?;
+    Ok(Arc::new(roots))
 }
 
 pub(crate) fn gen_cert(host: String, cert_out: PathBuf, key_out: PathBuf) -> BoxResult<()> {

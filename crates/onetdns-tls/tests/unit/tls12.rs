@@ -1,5 +1,11 @@
 use super::*;
-use crate::testing::library_seal;
+use crate::testing::{appended, library_seal};
+
+impl Tls12RecordCrypto {
+    fn seal(&mut self, content_type: ContentType, plaintext: &[u8]) -> Result<Vec<u8>, TlsError> {
+        appended(|out| self.seal_into(content_type, plaintext, out))
+    }
+}
 
 #[test]
 fn prf_deterministic_and_length() {
@@ -24,7 +30,7 @@ fn master_and_keyblock_symmetry() {
     let pms = [7u8; 32];
     let cr = [1u8; 32];
     let sr = [2u8; 32];
-    let ms = master_secret(Hash::Sha256, &pms, &cr, &sr);
+    let ms = extended_master_secret(Hash::Sha256, &pms, &[3; 32]);
     assert_eq!(ms.len(), 48);
     let gcm = suite_info(suites::ECDHE_ECDSA_AES128_GCM_SHA256).unwrap();
     let km = key_material(&gcm, &ms, &cr, &sr);

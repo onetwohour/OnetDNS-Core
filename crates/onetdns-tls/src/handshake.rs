@@ -9,7 +9,6 @@ use std::sync::{Arc, OnceLock};
 use onetdns_core::memory::{Budget, Buffer, Holder, Share};
 
 use crate::keyschedule::Hash;
-use crate::wire::Writer;
 use crate::TlsError;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,7 +40,8 @@ impl HandshakeType {
     pub const KeyUpdate: HandshakeType = HandshakeType(24);
 
     /// The longest body of this type, with every field at its longest in RFC 8446, or in RFC 5246
-    /// and RFC 8422 for the TLS 1.2 forms. Zero for a type this side never reads.
+    /// and RFC 8422 for the TLS 1.2 forms. Zero for ServerHelloDone, which has none, and for a type
+    /// this side never reads.
     pub(crate) const fn max_len(self) -> usize {
         match self {
             Self::ClientHello => 2 + 32 + (1 + 32) + (2 + 0xfffe) + (1 + 0xff) + (2 + 0xffff),
@@ -75,11 +75,15 @@ impl HandshakeMsg {
         Self { msg_type, body }
     }
 
+    /// What stands before the body: the type and the length.
+    pub(crate) fn header(&self) -> [u8; 4] {
+        let [_, a, b, c] = (self.body.len() as u32).to_be_bytes();
+        [self.msg_type.0, a, b, c]
+    }
+
     pub fn encode_into(&self, out: &mut Vec<u8>) {
-        let mut w = Writer::new();
-        w.u8(self.msg_type.0);
-        w.vec24(|w| w.bytes(&self.body));
-        out.extend_from_slice(&w.buf);
+        out.extend_from_slice(&self.header());
+        out.extend_from_slice(&self.body);
     }
 
     pub fn encode(&self) -> Vec<u8> {

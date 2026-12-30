@@ -1,6 +1,6 @@
 //! Incoming datagrams: removing protection, rejecting replays, and handling each frame.
 
-use onetdns_tls::engine::ServerHandshake;
+use onetdns_tls::Handshake;
 
 use super::close::PeerClose;
 use super::error::{QuicDiagnostic, QuicError};
@@ -114,7 +114,9 @@ impl Connection {
                                 tp.original_destination_connection_id = Some(dcid);
                             }
                             tp.initial_source_connection_id = Some(self.local_cid.clone());
-                            self.tls_server = Some(ServerHandshake::new(cfg, tp.encode()));
+                            let tls = Handshake::server(cfg, Some(tp.encode()))
+                                .map_err(QuicError::Tls)?;
+                            self.tls = Some(Box::new(tls));
                         }
                     }
                 }

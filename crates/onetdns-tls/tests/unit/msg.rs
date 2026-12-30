@@ -392,63 +392,6 @@ fn tls13_psk_identity_and_binder_minimums_are_enforced() {
         .is_some());
 }
 
-#[test]
-fn tls13_retry_client_hello_preserves_the_first_context() {
-    let first = ClientHello {
-        legacy_version: TLS12,
-        random: [7; 32],
-        session_id: vec![9; 32],
-        cipher_suites: vec![TLS_AES_128_GCM_SHA256],
-        compression_methods: vec![0],
-        extensions: vec![
-            Extension::supported_versions_client(&[TLS13]),
-            Extension::supported_groups(&[X25519]),
-            Extension::signature_algorithms(&[ECDSA_SECP256R1_SHA256]),
-            Extension::key_share_client(&[]),
-            Extension::server_name("dns.example"),
-            Extension::psk_key_exchange_modes(&[PSK_DHE_KE]),
-            Extension::early_data(),
-            Extension::pre_shared_key_client(b"ticket", 1, 32),
-        ],
-    };
-    let mut retry = first.clone();
-    *retry
-        .extensions
-        .iter_mut()
-        .find(|extension| extension.ext_type == EXT_KEY_SHARE)
-        .unwrap() = Extension::key_share_client(&[(X25519, vec![3; 32])]);
-    retry
-        .extensions
-        .retain(|extension| extension.ext_type != EXT_EARLY_DATA);
-    let psk_at = retry.extensions.len() - 1;
-    retry
-        .extensions
-        .insert(psk_at, Extension::cookie(b"retry-cookie"));
-    *retry.extensions.last_mut().unwrap() = Extension::pre_shared_key_client(b"ticket", 2, 32);
-    assert_eq!(retry.validate_tls13(), Ok(()));
-    assert!(retry.is_valid_retry_of(&first));
-
-    let mut changed_name = retry.clone();
-    *changed_name
-        .extensions
-        .iter_mut()
-        .find(|extension| extension.ext_type == EXT_SERVER_NAME)
-        .unwrap() = Extension::server_name("other.example");
-    assert!(!changed_name.is_valid_retry_of(&first));
-
-    let mut new_psk = retry.clone();
-    *new_psk.extensions.last_mut().unwrap() =
-        Extension::pre_shared_key_client(b"other-ticket", 2, 32);
-    assert!(!new_psk.is_valid_retry_of(&first));
-
-    let mut retained_early_data = retry;
-    let psk_at = retained_early_data.extensions.len() - 1;
-    retained_early_data
-        .extensions
-        .insert(psk_at, Extension::early_data());
-    assert!(!retained_early_data.is_valid_retry_of(&first));
-}
-
 fn hello_with(extensions: Vec<Extension>) -> ClientHello {
     ClientHello {
         legacy_version: TLS12,

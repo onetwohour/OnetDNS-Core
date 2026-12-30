@@ -90,12 +90,12 @@ impl<'a> CertificateList<'a> {
     }
 }
 
-/// The server's leaf, and its chain verified to a root in this side's store; empty without a
-/// store, which only the insecure verifier allows.
+/// The server's chain, leaf first: verified to a root in this side's store, or the leaf alone
+/// without a store, which only the insecure verifier allows.
 pub(crate) fn server_certificate(
     cfg: &ClientConfig,
     certificates: CertificateList<'_>,
-) -> Result<(X509, Vec<X509>), TlsError> {
+) -> Result<Vec<X509>, TlsError> {
     let leaf = certificates.leaf().ok_or(TlsError::Decode)?;
     let Some(store) = &cfg.roots else {
         let leaf = X509::parse(leaf)?;
@@ -104,11 +104,9 @@ pub(crate) fn server_certificate(
         {
             return Err(TlsError::BadCert);
         }
-        return Ok((leaf, Vec::new()));
+        return Ok(vec![leaf]);
     };
-    let path =
-        crate::trust::verify_chain(certificates.iter(), store, &cfg.server_name, now_epoch())?;
-    Ok((path[0].clone(), path))
+    crate::trust::verify_chain(certificates.iter(), store, &cfg.server_name, now_epoch())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

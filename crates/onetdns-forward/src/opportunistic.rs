@@ -478,7 +478,7 @@ fn connect_dot(endpoint: SocketAddr, deadline: Instant) -> Result<Box<DotConn>, 
     let started = Instant::now();
     let mut tcp = crate::connect::connect_upstream(endpoint, deadline)?;
     let rtt = started.elapsed();
-    let tls = client_handshake(&mut tcp, &cfg).map_err(|error| {
+    let tls = client_handshake(&mut tcp, cfg).map_err(|error| {
         if Instant::now() >= deadline {
             ForwardError::Timeout
         } else {

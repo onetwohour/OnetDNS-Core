@@ -7,7 +7,7 @@
 
 use std::ffi::OsString;
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use crate::x509::{IpConstraint, NameConstraints, X509};
 use crate::TlsError;
@@ -118,16 +118,11 @@ impl TrustStore {
         self.cache_key
     }
 
-    /// Read on the first call in the process; later calls get a copy. Roots added to the OS store
-    /// take effect after a restart. The default client config holds this store, so reading it per
-    /// call would reread and parse the whole store on every connection.
-    ///
-    /// As in OpenSSL, a PEM bundle named by `SSL_CERT_FILE` replaces the OS store.
-    pub fn system() -> TrustStore {
-        static SYSTEM: OnceLock<TrustStore> = OnceLock::new();
-        SYSTEM
-            .get_or_init(|| load_system_store(std::env::var_os("SSL_CERT_FILE")))
-            .clone()
+    /// Read on the first call in the process, so roots added to the OS store take effect after a
+    /// restart. As in OpenSSL, a PEM bundle named by `SSL_CERT_FILE` replaces the OS store.
+    pub fn system() -> &'static Arc<TrustStore> {
+        static SYSTEM: OnceLock<Arc<TrustStore>> = OnceLock::new();
+        SYSTEM.get_or_init(|| Arc::new(load_system_store(std::env::var_os("SSL_CERT_FILE"))))
     }
 }
 

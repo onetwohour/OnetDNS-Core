@@ -345,7 +345,7 @@ fn rejected_credentials_open_the_circuit_before_any_command() {
 #[test]
 fn tls_connection_checks_the_certificate_name() {
     let (certs, key) = onetdns_transport::self_signed_material("redis.test").unwrap();
-    let roots = TrustStore::from_ders([certs[0].as_slice()]);
+    let roots = Arc::new(TrustStore::from_ders([certs[0].as_slice()]));
     let server = Arc::new(onetdns_tls::ServerConfig::from_pkcs8(certs[0].clone(), &key).unwrap());
     let fake = FakeRedis::start(Behavior {
         tls: Some(server),

@@ -194,12 +194,13 @@ impl InsecureVerifier {
     }
 }
 
+#[derive(Clone)]
 pub struct ClientConfig {
     pub server_name: String,
 
     pub verify_name: bool,
 
-    pub roots: Option<crate::trust::TrustStore>,
+    pub roots: Option<Arc<crate::trust::TrustStore>>,
 
     /// Accepts any certificate when `roots` is None.
     pub insecure_verifier: Option<InsecureVerifier>,
@@ -218,18 +219,17 @@ pub struct ClientConfig {
 }
 
 pub(crate) fn alpn_protocols_are_valid(protocols: &[Vec<u8>]) -> bool {
-    let mut total = 0usize;
-    let mut seen = std::collections::HashSet::new();
-    for protocol in protocols {
-        if protocol.is_empty() || protocol.len() > u8::MAX as usize || !seen.insert(protocol) {
+    let mut total = 0;
+    for (i, protocol) in protocols.iter().enumerate() {
+        if protocol.is_empty()
+            || protocol.len() > usize::from(u8::MAX)
+            || protocols[..i].contains(protocol)
+        {
             return false;
         }
-        let Some(next) = total.checked_add(1 + protocol.len()) else {
-            return false;
-        };
-        total = next;
+        total += 1 + protocol.len();
     }
-    total <= u16::MAX as usize
+    total <= usize::from(u16::MAX)
 }
 
 /// Checked before the handshake.
@@ -277,7 +277,7 @@ impl Default for ClientConfig {
         ClientConfig {
             server_name: String::new(),
             verify_name: true,
-            roots: Some(crate::trust::TrustStore::system()),
+            roots: Some(crate::trust::TrustStore::system().clone()),
             insecure_verifier: None,
             alpn: Vec::new(),
             client_cert: None,

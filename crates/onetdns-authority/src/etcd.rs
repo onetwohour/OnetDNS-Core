@@ -29,7 +29,7 @@ pub struct EtcdZoneSource {
     resolver: Option<onetdns_http::HostResolver>,
 
     /// Required for https.
-    tls: Option<TrustStore>,
+    tls: Option<Arc<TrustStore>>,
 
     /// `None` connects without authentication.
     creds: Option<(String, onetdns_core::SecretString)>,
@@ -83,7 +83,7 @@ impl EtcdZoneSource {
 
     /// Required for https endpoints.
     pub fn with_tls(mut self, roots: TrustStore) -> Self {
-        self.tls = Some(roots);
+        self.tls = Some(Arc::new(roots));
         self
     }
 

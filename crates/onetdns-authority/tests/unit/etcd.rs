@@ -28,7 +28,7 @@ fn bootstrap_address_preserves_hostname_authority() {
     let port = listener.local_addr().unwrap().port();
     let server = std::thread::spawn(move || {
         let mut stream = deadline_accept(&listener);
-        let mut conn = onetdns_tls::server_handshake(&mut stream, &server_config).unwrap();
+        let mut conn = onetdns_tls::server_handshake(&mut stream, server_config).unwrap();
         let request = conn.read_app(&mut stream).unwrap();
         let body = "{\"kvs\":[],\"count\":\"0\"}";
         let response = format!(
@@ -160,27 +160,12 @@ fn fake_etcd(zones: Vec<(&'static str, Vec<u8>, u64)>) -> (String, Arc<Mutex<Fak
 }
 
 /// A server certificate for `name`, and the DER to trust it by.
-fn self_signed(name: &str) -> (onetdns_tls::ServerConfig, Vec<u8>) {
-    use p256::pkcs8::DecodePrivateKey;
-
+fn self_signed(name: &str) -> (Arc<onetdns_tls::ServerConfig>, Vec<u8>) {
     let ck = rcgen::generate_simple_self_signed(vec![name.to_string()]).unwrap();
-    let cert_der = ck.cert.der().as_ref().to_vec();
-    let key_der = ck.key_pair.serialize_der();
-    let signing = p256::ecdsa::SigningKey::from(p256::SecretKey::from_pkcs8_der(&key_der).unwrap());
-    let config = onetdns_tls::ServerConfig {
-        cert_chain: vec![cert_der.clone()],
-        sign_scheme: 0x0403,
-        sign: std::sync::Arc::new(move |content: &[u8]| {
-            use p256::ecdsa::{signature::Signer, Signature};
-            let sig: Signature = signing.sign(content);
-            sig.to_der().as_bytes().to_vec()
-        }),
-        alpn: vec![],
-        client_ca: None,
-        resumption: None,
-        key_exchange: Default::default(),
-    };
-    (config, cert_der)
+    let certificate = ck.cert.der().to_vec();
+    let key = ck.key_pair.serialize_der();
+    let config = onetdns_tls::ServerConfig::from_pkcs8(certificate.clone(), &key).unwrap();
+    (Arc::new(config), certificate)
 }
 
 /// etcd over TLS requiring authentication: issues `tok-<generation>` and rejects requests
@@ -199,7 +184,7 @@ fn fake_etcd_auth(
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut s) = stream else { continue };
-            let Ok(mut conn) = onetdns_tls::server_handshake(&mut s, &server_config) else {
+            let Ok(mut conn) = onetdns_tls::server_handshake(&mut s, server_config.clone()) else {
                 continue;
             };
             let mut got = Vec::new();
@@ -524,7 +509,7 @@ fn https_etcd_self_tls() {
         );
         std::thread::spawn(move || {
             if let Ok((mut s, _)) = listener.accept() {
-                if let Ok(mut conn) = server_handshake(&mut s, &scfg) {
+                if let Ok(mut conn) = server_handshake(&mut s, scfg) {
                     let _ = conn.read_app(&mut s);
                     let _ = conn.write_app(&mut s, frame(&body).as_bytes());
                     let _ = conn.send_close_notify(&mut s);

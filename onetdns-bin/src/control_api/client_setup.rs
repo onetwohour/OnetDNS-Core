@@ -43,7 +43,7 @@ impl ControlDeps {
             served,
             address,
             text("hostname"),
-            &onetdns_tls::TrustStore::system(),
+            onetdns_tls::TrustStore::system(),
             onetdns_core::unix_now() as i64,
         )?;
         Ok(match token {

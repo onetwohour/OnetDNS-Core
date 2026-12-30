@@ -1,12 +1,13 @@
-//! Records on the socket: the protection each direction uses, alerts, and the readers handshake
-//! messages come through.
+//! What a connection and its handshake share about records: the protection each direction uses,
+//! alerts, and what a record may hold while the handshake runs.
 
-use std::io::{Read, Write};
+use std::io::Read;
 
-use super::TlsConnection;
-use crate::aead::RecordCrypto;
-use crate::handshake::{HandshakeMsg, HandshakeReader, HandshakeType};
-use crate::record::{ContentType, TlsRecord, MAX_CIPHERTEXT, MAX_FRAGMENT};
+use crate::aead::{aead_for_suite, RecordCrypto};
+use crate::engine::Secret;
+use crate::handshake::HandshakeMsg;
+use crate::keyschedule::{suite_params, traffic_keys};
+use crate::record::{self, ContentType, TlsRecord, LEGACY_VERSION, MAX_CIPHERTEXT, MAX_FRAGMENT};
 use crate::tls12::Tls12RecordCrypto;
 use crate::TlsError;
 
@@ -17,6 +18,8 @@ const ALERT_LEVEL_WARNING: u8 = 1;
 const ALERT_CLOSE_NOTIFY: u8 = 0;
 
 pub(super) const ALERT_USER_CANCELED: u8 = 90;
+
+pub(super) const CHANGE_CIPHER_SPEC: [u8; 6] = [20, 3, 3, 0, 1, 1];
 
 /// Keeps close_notify apart from errors. A warning-level user_canceled is not an error: RFC 8446
 /// counts it as a closure alert and the sender follows it with close_notify, which is read next. A
@@ -55,26 +58,23 @@ pub(super) enum RecordLayer {
 }
 
 impl RecordLayer {
-    /// The protected record, header included.
-    pub(super) fn seal(&mut self, ct: ContentType, pt: &[u8]) -> Result<Vec<u8>, TlsError> {
+    /// Appends the protected record, header included, to `out`.
+    pub(super) fn seal_into(
+        &mut self,
+        ct: ContentType,
+        pt: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<(), TlsError> {
         match self {
-            RecordLayer::Tls13(c) => c.seal(ct, pt),
-            RecordLayer::Tls12(c) => c.seal(ct, pt),
-        }
-    }
-
-    /// Sending may fail; the connection has already failed and the caller returns the original
-    /// error.
-    pub(super) fn send_fatal_alert<S: Write + ?Sized>(&mut self, s: &mut S, description: u8) {
-        if let Ok(record) = self.seal(ContentType::Alert, &[ALERT_LEVEL_FATAL, description]) {
-            let _ = s.write_all(&record);
+            RecordLayer::Tls13(c) => c.seal_into(ct, pt, out),
+            RecordLayer::Tls12(c) => c.seal_into(ct, pt, out),
         }
     }
 
     /// The decrypting side checks the plaintext limit. A changed record version is `Decrypt`: the
     /// version is AEAD additional data, so it fails authentication.
     pub(super) fn open(&mut self, rec: TlsRecord) -> Result<(ContentType, Vec<u8>), TlsError> {
-        if rec.version != crate::record::LEGACY_VERSION {
+        if rec.version != LEGACY_VERSION {
             return Err(TlsError::Decrypt);
         }
         match self {
@@ -87,75 +87,38 @@ impl RecordLayer {
     }
 }
 
-/// The write protection during the handshake. Handshake messages and fatal alerts both go
-/// through it, as RFC 8446 sends alerts under the current write protection; since it alone holds
-/// the write key and sequence number, an alert at a failure never reuses a nonce.
-pub(super) enum HandshakeWrite {
-    /// Nothing sent yet; a failure here sends no alert.
-    Silent,
-    Plain,
-    Protected(RecordLayer),
+/// Appends `data` in records of `content_type`, split to the record limit, under `write` or in
+/// plaintext.
+pub(super) fn seal(
+    write: &mut Option<RecordLayer>,
+    content_type: ContentType,
+    data: &[u8],
+    out: &mut Vec<u8>,
+) -> Result<(), TlsError> {
+    for chunk in data.chunks(MAX_FRAGMENT) {
+        match write {
+            Some(layer) => layer.seal_into(content_type, chunk, out)?,
+            None => {
+                out.extend_from_slice(&record::header(content_type, chunk.len()));
+                out.extend_from_slice(chunk);
+            }
+        }
+    }
+    Ok(())
 }
 
-impl HandshakeWrite {
-    /// On failure, reports the reason under the current write protection.
-    pub(super) fn run<S: Write + ?Sized>(
-        mut self,
-        s: &mut S,
-        handshake: impl FnOnce(&mut S, &mut HandshakeWrite) -> Result<TlsConnection, TlsError>,
-    ) -> Result<TlsConnection, TlsError> {
-        let result = handshake(s, &mut self);
-        if let Err(error) = &result {
-            self.send_alert(s, error);
-        }
-        result
-    }
+/// What tells the peer of `error`, when it hears of that one.
+pub(super) fn fatal_alert(error: &TlsError) -> Option<[u8; 2]> {
+    Some([ALERT_LEVEL_FATAL, error.alert()?])
+}
 
-    /// Fragments to the record limit.
-    pub(super) fn send<S: Write + ?Sized>(
-        &mut self,
-        s: &mut S,
-        encoded: &[u8],
-    ) -> Result<(), TlsError> {
-        match self {
-            HandshakeWrite::Protected(layer) => {
-                for chunk in encoded.chunks(MAX_FRAGMENT) {
-                    let record = layer.seal(ContentType::Handshake, chunk)?;
-                    s.write_all(&record)?;
-                }
-                Ok(())
-            }
-            HandshakeWrite::Silent | HandshakeWrite::Plain => {
-                *self = HandshakeWrite::Plain;
-                write_plain_handshake(s, encoded)
-            }
-        }
-    }
-
-    pub(super) fn protect(&mut self, layer: RecordLayer) {
-        *self = HandshakeWrite::Protected(layer);
-    }
-
-    pub(super) fn take_layer(&mut self) -> Result<RecordLayer, TlsError> {
-        match std::mem::replace(self, HandshakeWrite::Silent) {
-            HandshakeWrite::Protected(layer) => Ok(layer),
-            _ => Err(TlsError::Internal),
-        }
-    }
-
-    fn send_alert<S: Write + ?Sized>(&mut self, s: &mut S, error: &TlsError) {
-        let Some(description) = error.alert() else {
-            return;
-        };
-        match self {
-            HandshakeWrite::Silent => {}
-            HandshakeWrite::Plain => {
-                let alert = vec![ALERT_LEVEL_FATAL, description];
-                let _ = write_record(s, &TlsRecord::new(ContentType::Alert, alert));
-            }
-            HandshakeWrite::Protected(layer) => layer.send_fatal_alert(s, description),
-        }
-    }
+/// Record protection under a TLS 1.3 traffic secret.
+pub(super) fn record_crypto(secret: &Secret) -> Result<RecordCrypto, TlsError> {
+    let (hash, key_len) = suite_params(secret.suite).ok_or(TlsError::Internal)?;
+    let aead = aead_for_suite(secret.suite).ok_or(TlsError::Internal)?;
+    let (key, iv) = traffic_keys(hash, &secret.secret, key_len);
+    let iv = iv.try_into().map_err(|_| TlsError::Internal)?;
+    Ok(RecordCrypto::new(aead, key, iv))
 }
 
 /// `Eof` when the connection closes before the first byte.
@@ -183,207 +146,44 @@ pub(super) fn read_record<S: Read + ?Sized>(s: &mut S) -> Result<TlsRecord, TlsE
     })
 }
 
-/// `Internal` when the record exceeds the limit: this side built it, so record_overflow is not
-/// the peer's to hear.
-pub(super) fn write_record<S: Write + ?Sized>(s: &mut S, rec: &TlsRecord) -> Result<(), TlsError> {
-    if rec.fragment.len() > MAX_CIPHERTEXT {
-        return Err(TlsError::Internal);
+/// The handshake data a plaintext record carries, or `None` for an alert that ends nothing and for
+/// a ChangeCipherSpec a middlebox may expect, which only `drop_ccs` allows.
+pub(super) fn plain_data(record: TlsRecord, drop_ccs: bool) -> Result<Option<Vec<u8>>, TlsError> {
+    if record.fragment.len() > MAX_FRAGMENT {
+        return Err(TlsError::RecordOverflow);
     }
-    Ok(s.write_all(&rec.encode())?)
-}
-
-fn write_plain_handshake<S: Write + ?Sized>(s: &mut S, encoded: &[u8]) -> Result<(), TlsError> {
-    for chunk in encoded.chunks(MAX_FRAGMENT) {
-        write_record(s, &TlsRecord::new(ContentType::Handshake, chunk.to_vec()))?;
-    }
-    Ok(())
-}
-
-/// Enforces the plaintext record rules: at most 2^14 bytes, no empty handshake record.
-/// Compatibility ChangeCipherSpec is allowed only after the first ClientHello (RFC 8446), so only
-/// readers created after it drop one; TLS 1.2 never allows it here.
-pub(super) struct PlainHsReader {
-    hr: HandshakeReader,
-    /// When false, a ChangeCipherSpec is unexpected_message.
-    pub(super) drop_ccs: bool,
-}
-
-impl PlainHsReader {
-    pub(super) fn new(drop_ccs: bool) -> Self {
-        Self {
-            hr: HandshakeReader::new(),
-            drop_ccs,
-        }
-    }
-
-    /// The next message, of one of the types in `accepts`.
-    pub(super) fn next<S: Read + ?Sized>(
-        &mut self,
-        s: &mut S,
-        accepts: &[HandshakeType],
-    ) -> Result<HandshakeMsg, TlsError> {
-        loop {
-            if let Some(m) = self.hr.next_message(accepts)? {
-                return Ok(m);
-            }
-            let rec = read_record(s)?;
-            if rec.fragment.len() > MAX_FRAGMENT {
-                return Err(TlsError::RecordOverflow);
-            }
-            match rec.content_type {
-                ContentType::Handshake if rec.fragment.is_empty() => {
-                    return Err(TlsError::UnexpectedMessage)
-                }
-                ContentType::Handshake => self.hr.feed(&rec.fragment)?,
-                ContentType::ChangeCipherSpec if self.drop_ccs && valid_ccs_record(&rec) => {}
-                ContentType::Alert => {
-                    if let Some(error) = alert_error(&rec.fragment) {
-                        return Err(error);
-                    }
-                }
-                _ => return Err(TlsError::UnexpectedMessage),
-            }
-        }
-    }
-
-    /// Reads the last message before a key change. Leftover bytes are unexpected_message: RFC 8446
-    /// forbids a handshake message spanning a key change, and those bytes are unreadable under the
-    /// new key.
-    pub(super) fn next_at_boundary<S: Read + ?Sized>(
-        &mut self,
-        s: &mut S,
-        accepts: &[HandshakeType],
-    ) -> Result<HandshakeMsg, TlsError> {
-        let message = self.next(s, accepts)?;
-        self.ensure_boundary()?;
-        Ok(message)
-    }
-
-    pub(super) fn ensure_boundary(&self) -> Result<(), TlsError> {
-        if self.hr.has_pending() {
-            return Err(TlsError::UnexpectedMessage);
-        }
-        Ok(())
+    match record.content_type {
+        ContentType::Handshake if !record.fragment.is_empty() => Ok(Some(record.fragment)),
+        ContentType::ChangeCipherSpec if drop_ccs && is_ccs(&record) => Ok(None),
+        ContentType::Alert => alert_error(&record.fragment).map_or(Ok(None), Err),
+        _ => Err(TlsError::UnexpectedMessage),
     }
 }
 
-pub(super) struct EncReader {
-    hr: HandshakeReader,
-}
-
-impl EncReader {
-    pub(super) fn new() -> Self {
-        Self {
-            hr: HandshakeReader::new(),
-        }
+/// `plain_data` once the peer protects its records. Plaintext alerts still count: a peer failing on
+/// this side's ServerHello has no handshake keys yet.
+pub(super) fn protected_data(
+    record: TlsRecord,
+    read: &mut RecordCrypto,
+) -> Result<Option<Vec<u8>>, TlsError> {
+    if matches!(
+        record.content_type,
+        ContentType::ChangeCipherSpec | ContentType::Alert
+    ) {
+        return plain_data(record, true);
     }
-
-    /// The next message, of one of the types in `accepts`. Takes plaintext alerts too: a peer
-    /// failing on this side's ServerHello has no handshake keys yet. A compatibility
-    /// ChangeCipherSpec may come any time before the peer's Finished.
-    pub(super) fn next<S: Read + ?Sized>(
-        &mut self,
-        s: &mut S,
-        c: &mut RecordCrypto,
-        accepts: &[HandshakeType],
-    ) -> Result<HandshakeMsg, TlsError> {
-        loop {
-            if let Some(m) = self.hr.next_message(accepts)? {
-                return Ok(m);
-            }
-            let rec = read_record(s)?;
-            match rec.content_type {
-                ContentType::ChangeCipherSpec if valid_ccs_record(&rec) => continue,
-                ContentType::ChangeCipherSpec => return Err(TlsError::UnexpectedMessage),
-                ContentType::Alert if rec.fragment.len() > MAX_FRAGMENT => {
-                    return Err(TlsError::RecordOverflow)
-                }
-                ContentType::Alert => match alert_error(&rec.fragment) {
-                    Some(error) => return Err(error),
-                    None => continue,
-                },
-                _ => {}
-            }
-            let (ct, pt) = c.open(rec)?;
-            match ct {
-                ContentType::Handshake if pt.is_empty() => return Err(TlsError::UnexpectedMessage),
-                ContentType::Handshake => self.hr.feed(&pt)?,
-                ContentType::Alert => {
-                    if let Some(error) = tls13_alert_error(&pt) {
-                        return Err(error);
-                    }
-                }
-                _ => return Err(TlsError::UnexpectedMessage),
-            }
-        }
-    }
-
-    /// Leftover bytes after the message are unexpected_message.
-    pub(super) fn next_at_boundary<S: Read + ?Sized>(
-        &mut self,
-        s: &mut S,
-        c: &mut RecordCrypto,
-        accepts: &[HandshakeType],
-    ) -> Result<HandshakeMsg, TlsError> {
-        let message = self.next(s, c, accepts)?;
-        if self.hr.has_pending() {
-            return Err(TlsError::UnexpectedMessage);
-        }
-        Ok(message)
-    }
-}
-
-pub(super) fn iv12(v: Vec<u8>) -> [u8; 12] {
-    let mut a = [0u8; 12];
-    a.copy_from_slice(&v[..12]);
-    a
-}
-
-/// An alert in its place is the peer's failure.
-pub(super) fn expect_ccs<S: Read + ?Sized>(s: &mut S) -> Result<(), TlsError> {
-    loop {
-        let rec = read_record(s)?;
-        if rec.fragment.len() > MAX_FRAGMENT {
-            return Err(TlsError::RecordOverflow);
-        }
-        if valid_ccs_record(&rec) {
-            return Ok(());
-        }
-        if rec.content_type != ContentType::Alert {
-            return Err(TlsError::UnexpectedMessage);
-        }
-        if let Some(error) = alert_error(&rec.fragment) {
-            return Err(error);
-        }
-    }
-}
-
-/// The peer has switched keys, so every record here is protected, alerts included.
-pub(super) fn read_tls12_finished<S: Read + ?Sized>(
-    s: &mut S,
-    read_c: &mut Tls12RecordCrypto,
-) -> Result<HandshakeMsg, TlsError> {
-    loop {
-        let record = read_record(s)?;
-        if record.version != crate::record::LEGACY_VERSION {
-            return Err(TlsError::Decrypt);
-        }
-        match record.content_type {
-            ContentType::Handshake => return parse_exact_handshake(&read_c.open(record)?),
-            ContentType::Alert => {
-                if let Some(error) = alert_error(&read_c.open(record)?) {
-                    return Err(error);
-                }
-            }
-            _ => return Err(TlsError::UnexpectedMessage),
-        }
+    let (content_type, data) = read.open(record)?;
+    match content_type {
+        ContentType::Handshake if !data.is_empty() => Ok(Some(data)),
+        ContentType::Alert => tls13_alert_error(&data).map_or(Ok(None), Err),
+        _ => Err(TlsError::UnexpectedMessage),
     }
 }
 
 /// Accepting arbitrary bytes would open a path through.
-fn valid_ccs_record(record: &TlsRecord) -> bool {
+pub(super) fn is_ccs(record: &TlsRecord) -> bool {
     record.content_type == ContentType::ChangeCipherSpec
-        && record.version == crate::record::LEGACY_VERSION
+        && record.version == LEGACY_VERSION
         && record.fragment == [1]
 }
 
@@ -395,10 +195,6 @@ pub(super) fn parse_exact_handshake(bytes: &[u8]) -> Result<HandshakeMsg, TlsErr
         return Err(TlsError::UnexpectedMessage);
     }
     Ok(message)
-}
-
-pub(super) fn ccs_record() -> TlsRecord {
-    TlsRecord::new(ContentType::ChangeCipherSpec, vec![1])
 }
 
 #[cfg(test)]

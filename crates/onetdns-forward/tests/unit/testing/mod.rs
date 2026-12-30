@@ -25,6 +25,7 @@ pub(crate) fn tls_first_read_recorder(
     std::sync::mpsc::Receiver<Result<Vec<u8>, onetdns_tls::TlsError>>,
 ) {
     let (cfg, trust) = tls::server_config(alpn);
+    let cfg = Arc::new(cfg);
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let (reads, received) = std::sync::mpsc::channel();
@@ -33,7 +34,7 @@ pub(crate) fn tls_first_read_recorder(
             let Ok(mut stream) = stream else {
                 continue;
             };
-            let Ok(mut conn) = onetdns_tls::server_handshake(&mut stream, &cfg) else {
+            let Ok(mut conn) = onetdns_tls::server_handshake(&mut stream, cfg.clone()) else {
                 continue;
             };
             if reads.send(conn.read_app(&mut stream)).is_err() {

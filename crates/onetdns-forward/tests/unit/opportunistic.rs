@@ -119,7 +119,7 @@ fn dot_server() -> (SocketAddr, Arc<AtomicUsize>) {
             counted.fetch_add(1, Ordering::SeqCst);
             let cfg = cfg.clone();
             thread::spawn(move || {
-                let Ok(mut tls) = server_handshake(&mut stream, &cfg) else {
+                let Ok(mut tls) = server_handshake(&mut stream, cfg) else {
                     return;
                 };
                 let mut buf = Vec::new();

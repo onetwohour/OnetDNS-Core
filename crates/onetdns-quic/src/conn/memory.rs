@@ -1,12 +1,12 @@
 //! Bytes a connection holds, counted by capacity, so a listener can cap memory per connection.
 
 use onetdns_core::memory::tree_bytes;
-use onetdns_tls::engine::ServerHandshake;
+use onetdns_tls::Handshake;
 
 use super::cid::PeerCid;
 use super::close::ClosePeriod;
 use super::keys::KeyUpdate;
-use super::Connection;
+use super::{Connection, SpaceState};
 use crate::params::TransportParams;
 use crate::protect::PacketKeys;
 
@@ -45,14 +45,27 @@ fn transport_params_retained_bytes(params: &TransportParams) -> usize {
         )
 }
 
+impl SpaceState {
+    fn retained_payload_bytes(&self) -> usize {
+        self.out_crypto.capacity()
+            + self.crypto_in.retained_payload_bytes()
+            + self.send_keys.as_ref().map_or(0, PacketKeys::heap_bytes)
+            + self.recv_keys.as_ref().map_or(0, PacketKeys::heap_bytes)
+            + self.sent.retained_bytes()
+            + self.rtx.retained_bytes()
+    }
+}
+
 impl Connection {
     /// Mutable payload bytes the connection holds in separate buffers, for the server listener's
     /// global budget. The struct itself is left to the listener, which knows where it keeps it.
     pub fn retained_payload_bytes(&self) -> usize {
-        let mut total = self
-            .tls_server
+        let spaces = self.spaces.iter().map(SpaceState::retained_payload_bytes);
+        self.tls
             .as_ref()
-            .map_or(0, ServerHandshake::retained_payload_bytes)
+            .map_or(0, |tls| {
+                size_of::<Handshake>() + tls.retained_payload_bytes()
+            })
             .saturating_add(transport_params_retained_bytes(&self.base_tp))
             .saturating_add(
                 self.peer_tp
@@ -137,18 +150,8 @@ impl Connection {
                 self.close_period
                     .as_ref()
                     .map_or(0, ClosePeriod::retained_bytes),
-            );
-
-        for space in &self.spaces {
-            total = total
-                .saturating_add(space.out_crypto.capacity())
-                .saturating_add(space.crypto_in.retained_payload_bytes())
-                .saturating_add(space.send_keys.as_ref().map_or(0, PacketKeys::heap_bytes))
-                .saturating_add(space.recv_keys.as_ref().map_or(0, PacketKeys::heap_bytes))
-                .saturating_add(space.sent.retained_bytes())
-                .saturating_add(space.rtx.retained_bytes());
-        }
-        total
+            )
+            .saturating_add(spaces.sum())
     }
 }
 

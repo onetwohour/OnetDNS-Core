@@ -1,121 +1,287 @@
 use super::*;
-use crate::config::ClientConfig;
-use crate::engine::testing::{make_server_cfg, rewrite_messages, run_handshake, test_client};
-use crate::engine::ClientHandshake;
-use crate::kx::KeyExchange;
+
+use crate::config::{ClientCert, ClientConfig};
+use crate::engine::testing::{
+    client_config, is_retry, quic_client, quic_server, remove_extension, resumable_pair, resuming,
+    run_handshake, server_config,
+};
+use crate::engine::{Handshake, Side};
+use crate::kx::{KeyExchange, SEED_LEN};
 use crate::msg::ServerHello;
-use crate::testing::{handshake_messages, insecure_test_client};
+use crate::negotiate::KeyExchangePolicy::{PreferHybrid, RequireHybrid};
+use crate::session::ResumptionState;
+use crate::testing::{
+    handshake_messages, insecure_test_client, issued_certificate, replace_extension,
+    rsa_certificate, rsa_signer, self_signed_server,
+};
+use crate::trust::TrustStore;
+
+fn key_share(group: u16) -> KeyExchange {
+    KeyExchange::from_seed(group, &[0x31; SEED_LEN]).unwrap()
+}
+
+fn key_shares(groups: &[u16]) -> Extension {
+    let shares: Vec<_> = groups
+        .iter()
+        .map(|group| (*group, key_share(*group).public_bytes()))
+        .collect();
+    Extension::key_share_client(&shares)
+}
 
 #[test]
+/// From kdig over GnuTLS.
 fn kdig_gnutls_client_hello_produces_server_hello() {
-    let ch_wire = onetdns_core::from_hex("01000152030373c67427c6b2c1c098088176799beb520c0fe6eacadb08e91a61293356a5cdd90000081302130313011304010001210039003c0f1401fe406eefb89ce19ac3f4e60e199bf31a56fed90508ffffffffffffffff0408ffffffffffffffff0b0243e80102538811080000000100000001002d000302010000170000000500050100000000002b0003020304ff01000100001c00024001000b00020100000a000a0008001d001700180019000d00220020040108090804040308070501080a0805050308080601080b08060603020102030033006b0069001d0020715352b8da70c372eaad650b085d39b492052afcc8cd1210fb700d301e73110c0017004104f94eccac641524772d8d098b30afda56d38a6a7d043824537d906b3c5ccdd66895c057ce35c1016cce7f6351714017c375b8a93e0a90f9cb2c9b8eedc53431f0002300000016000000100006000403646f71").unwrap();
+    let hello = onetdns_core::from_hex("01000152030373c67427c6b2c1c098088176799beb520c0fe6eacadb08e91a61293356a5cdd90000081302130313011304010001210039003c0f1401fe406eefb89ce19ac3f4e60e199bf31a56fed90508ffffffffffffffff0408ffffffffffffffff0b0243e80102538811080000000100000001002d000302010000170000000500050100000000002b0003020304ff01000100001c00024001000b00020100000a000a0008001d001700180019000d00220020040108090804040308070501080a0805050308080601080b08060603020102030033006b0069001d0020715352b8da70c372eaad650b085d39b492052afcc8cd1210fb700d301e73110c0017004104f94eccac641524772d8d098b30afda56d38a6a7d043824537d906b3c5ccdd66895c057ce35c1016cce7f6351714017c375b8a93e0a90f9cb2c9b8eedc53431f0002300000016000000100006000403646f71").unwrap();
+    let mut server = quic_server(server_config());
+    server.provide(Level::Initial, &hello).unwrap();
+    let (level, reply) = &server.take_crypto()[0];
+    assert_eq!(*level, Level::Initial);
+    let reply = ServerHello::from_handshake(&handshake_messages(reply)[0]);
+    assert_eq!(reply.map(is_retry), Ok(false));
+}
 
-    let mut server = ServerHandshake::new(
-        Arc::new(make_server_cfg(vec![b"doq".to_vec()])),
-        b"stp".to_vec(),
+#[test]
+/// The hello is one for records, which carries more extensions than one for QUIC.
+fn server_answers_only_acceptable_client_hellos() {
+    let cfg = Arc::new(server_config());
+    let original = Handshake::client(client_config(), None)
+        .unwrap()
+        .take_hello();
+    let answer = |edit: &dyn Fn(&mut ClientHello)| {
+        let mut hello = original.clone();
+        edit(&mut hello);
+        let mut server = Handshake::server(Arc::clone(&cfg), None).unwrap();
+        server.answer(&hello).map(is_retry)
+    };
+    assert_eq!(answer(&|_| {}), Ok(false));
+    assert_eq!(
+        quic_server(Arc::clone(&cfg))
+            .answer(&original)
+            .map(is_retry),
+        Err(TlsError::MissingExtension),
+        "QUIC 으로 온 ClientHello 에는 전송 매개변수가 있어야 한다"
     );
-    server
-        .provide(Level::Initial, &ch_wire)
-        .expect("kdig CH 수용");
-    let flight = server.take_crypto();
-    assert!(
-        !flight.is_empty(),
-        "kdig CH에 서버가 아무 crypto도 내지 않았다. DoQ 무응답의 근본 원인"
+    let unknown = Extension::new(0xfe0d, vec![0xff; 5]);
+    assert_eq!(
+        answer(&|hello| hello.extensions.push(unknown.clone())),
+        Ok(false),
+        "해석하지 않는 확장은 내용을 보지 않아야 한다"
     );
-
-    let initial: Vec<u8> = flight
-        .iter()
-        .filter(|(l, _)| *l == Level::Initial)
-        .flat_map(|(_, d)| d.clone())
-        .collect();
-    assert!(
-        !initial.is_empty(),
-        "Initial 레벨 출력 없음(ServerHello 미생성)"
+    let other_schemes = Extension::signature_algorithms(&[ED25519]);
+    assert_eq!(
+        answer(&|hello| replace_extension(&mut hello.extensions, other_schemes.clone())),
+        Ok(false),
+        "이쪽 서명 방식이 목록에 없어도 RFC 8446 대로 가진 인증서로 답해야 한다"
     );
     assert_eq!(
-        initial[0], 0x02,
-        "첫 핸드셰이크 메시지가 ServerHello(0x02)가 아님"
+        answer(&|hello| replace_extension(&mut hello.extensions, key_shares(&[]))),
+        Ok(true),
+        "키 공유가 비었으면 다시 시도를 요청해야 한다"
+    );
+
+    for extension in &original.extensions {
+        if extension.client_hello_syntax_ok().is_none() {
+            continue;
+        }
+        let mut broken = extension.clone();
+        broken.data.push(0);
+        assert_eq!(
+            answer(&|hello| replace_extension(&mut hello.extensions, broken.clone())),
+            Err(TlsError::Decode),
+            "형식이 깨진 확장 {}",
+            extension.ext_type
+        );
+    }
+    for ext_type in [
+        EXT_SIGNATURE_ALGORITHMS,
+        EXT_SUPPORTED_GROUPS,
+        EXT_KEY_SHARE,
+    ] {
+        assert_eq!(
+            answer(&|hello| remove_extension(hello, ext_type)),
+            Err(TlsError::MissingExtension),
+            "빠진 확장 {ext_type}"
+        );
+    }
+    assert_eq!(
+        answer(&|hello| {
+            remove_extension(hello, EXT_PSK_KEY_EXCHANGE_MODES);
+            let offer = Extension::pre_shared_key_client(b"ticket", 0, 32);
+            hello.extensions.push(offer);
+        }),
+        Err(TlsError::MissingExtension),
+        "재개 방식 없이 재개를 제안하면 답하지 않아야 한다"
     );
 }
 
 #[test]
-/// A hello whose signature algorithms omit this side's scheme is answered with the certificate
-/// at hand, as RFC 8446 allows.
-fn quic_server_answers_only_acceptable_client_hellos() {
-    let client_cfg = ClientConfig {
-        alpn: vec![b"doq".to_vec()],
-        ..insecure_test_client("localhost")
-    };
-    let mut client = ClientHandshake::new(client_cfg, b"ctp".to_vec()).unwrap();
-    let initial = client.take_crypto();
-    let hello = ClientHello::parse(&handshake_messages(&initial[0].1)[0].body).unwrap();
-
-    let cfg = Arc::new(make_server_cfg(vec![b"doq".to_vec()]));
-    let answer = |hello: &ClientHello| {
-        let mut server = ServerHandshake::new(Arc::clone(&cfg), b"stp".to_vec());
-        let accepted = server
-            .provide(Level::Initial, &hello.to_handshake().encode())
-            .is_ok();
-        (accepted, !server.take_crypto().is_empty())
-    };
-    assert_eq!(
-        answer(&hello),
-        (true, true),
-        "정상 ClientHello 에는 답해야 한다"
-    );
-
-    let mut broken_share = hello.clone();
-    broken_share
-        .extensions
-        .iter_mut()
-        .find(|extension| extension.ext_type == EXT_KEY_SHARE)
+/// RFC 8446 makes every implementation take secp256r1.
+fn server_takes_the_key_share_it_prefers_or_asks_for_one() {
+    const TAKES: bool = false;
+    const ASKS: bool = true;
+    let none = Err(TlsError::HandshakeFailure);
+    let cfg = self_signed_server("localhost");
+    let original = Handshake::client(insecure_test_client("localhost"), None)
         .unwrap()
-        .data
-        .push(0);
-    assert_eq!(
-        answer(&broken_share),
-        (false, false),
-        "키 공유가 깨진 ClientHello 에는 HelloRetryRequest 도 보내지 않아야 한다"
-    );
+        .take_hello();
+    for (policy, shared, supported, expected) in [
+        (
+            PreferHybrid,
+            &[SECP256R1][..],
+            &[SECP256R1][..],
+            Ok((TAKES, SECP256R1)),
+        ),
+        (
+            PreferHybrid,
+            &[SECP256R1, X25519],
+            &[SECP256R1, X25519],
+            Ok((TAKES, X25519)),
+        ),
+        (
+            PreferHybrid,
+            &[X25519, X25519MLKEM768],
+            &[X25519, X25519MLKEM768],
+            Ok((TAKES, X25519MLKEM768)),
+        ),
+        (
+            PreferHybrid,
+            &[X25519, SECP256R1MLKEM768],
+            &[X25519, SECP256R1MLKEM768],
+            Ok((TAKES, SECP256R1MLKEM768)),
+        ),
+        (
+            PreferHybrid,
+            &[X25519, SECP384R1MLKEM1024],
+            &[X25519, SECP384R1MLKEM1024],
+            Ok((TAKES, SECP384R1MLKEM1024)),
+        ),
+        (
+            PreferHybrid,
+            &[X25519],
+            &[X25519MLKEM768, X25519],
+            Ok((TAKES, X25519)),
+        ),
+        (PreferHybrid, &[], &[SECP256R1], Ok((ASKS, SECP256R1))),
+        (PreferHybrid, &[], &[SECP384R1], none.clone()),
+        (
+            RequireHybrid,
+            &[X25519, X25519MLKEM768],
+            &[X25519, X25519MLKEM768],
+            Ok((TAKES, X25519MLKEM768)),
+        ),
+        (
+            RequireHybrid,
+            &[X25519],
+            &[X25519, X25519MLKEM768],
+            Ok((ASKS, X25519MLKEM768)),
+        ),
+        (
+            RequireHybrid,
+            &[X25519],
+            &[X25519, SECP384R1MLKEM1024],
+            Ok((ASKS, SECP384R1MLKEM1024)),
+        ),
+        (RequireHybrid, &[X25519], &[X25519, SECP256R1], none),
+    ] {
+        let mut hello = original.clone();
+        replace_extension(&mut hello.extensions, key_shares(shared));
+        replace_extension(
+            &mut hello.extensions,
+            Extension::supported_groups(supported),
+        );
+        let cfg = Arc::new(cfg.clone().with_key_exchange(policy));
+        let reply = Handshake::server(cfg, None).unwrap().answer(&hello);
+        let chosen = reply.map(|reply| {
+            let share = reply.ext(EXT_KEY_SHARE).unwrap().clone();
+            if is_retry(reply) {
+                (ASKS, share.as_key_share_hrr().unwrap())
+            } else {
+                let (group, public) = share.as_key_share_server().unwrap();
+                assert!(key_share(group).shared_secret(&public).is_some());
+                (TAKES, group)
+            }
+        });
+        assert_eq!(
+            chosen, expected,
+            "{policy:?}, 키 공유 {shared:04x?}, 지원 그룹 {supported:04x?}"
+        );
+    }
+}
 
-    let other_schemes = |hello: &ClientHello| {
-        let mut changed = hello.clone();
-        let signature_algorithms = changed
-            .extensions
-            .iter_mut()
-            .find(|extension| extension.ext_type == EXT_SIGNATURE_ALGORITHMS)
-            .unwrap();
-        let offered: Vec<u16> = signature_algorithms
-            .as_signature_algorithms()
-            .unwrap()
-            .into_iter()
-            .filter(|scheme| *scheme != cfg.sign_scheme)
-            .collect();
-        *signature_algorithms = Extension::signature_algorithms(&offered);
-        changed
+#[test]
+/// It may change what this side does not read, such as padding, and settles the rest alone.
+fn quic_engine_server_checks_the_retried_client_hello() {
+    const PADDING: u16 = 21;
+    const REFUSED: Result<bool, TlsError> = Err(TlsError::IllegalParameter);
+    let cfg = Arc::new(server_config());
+    let mut first = quic_client(client_config()).take_hello();
+    replace_extension(&mut first.extensions, key_shares(&[]));
+    replace_extension(
+        &mut first.extensions,
+        Extension::supported_groups(&[SECP256R1, X25519]),
+    );
+    let retried = |edit: &dyn Fn(&mut ClientHello)| {
+        let mut server = quic_server(Arc::clone(&cfg));
+        assert_eq!(server.answer(&first).map(is_retry), Ok(true));
+        assert_eq!(
+            (server.alpn(), server.peer_transport_params()),
+            (None, None)
+        );
+        let mut second = first.clone();
+        replace_extension(&mut second.extensions, key_shares(&[X25519]));
+        edit(&mut second);
+        let reply = server.answer(&second).map(is_retry);
+        if reply.is_ok() {
+            let params = second.ext(EXT_QUIC_TRANSPORT_PARAMETERS).unwrap();
+            assert_eq!(server.peer_transport_params(), Some(&params.data[..]));
+            assert!(server.alpn().is_some());
+        }
+        reply
     };
-    assert_eq!(
-        answer(&other_schemes(&hello)),
-        (true, true),
-        "이쪽 서명 방식이 목록에 없어도 가진 인증서로 답해야 한다"
-    );
+    let add = |extension: Extension| {
+        move |hello: &mut ClientHello| hello.extensions.push(extension.clone())
+    };
+    let replace = |extension: Extension| {
+        move |hello: &mut ClientHello| {
+            replace_extension(&mut hello.extensions, extension.clone());
+        }
+    };
+    let other_params = Extension::new(EXT_QUIC_TRANSPORT_PARAMETERS, vec![7; 4]);
+    let another_suite = |hello: &mut ClientHello| {
+        hello.cipher_suites = vec![TLS_AES_256_GCM_SHA384];
+    };
+    let cases: [(&str, &dyn Fn(&mut ClientHello), Result<bool, TlsError>); 9] = [
+        ("그대로", &|_| {}, Ok(false)),
+        (
+            "padding",
+            &add(Extension::new(PADDING, vec![0; 64])),
+            Ok(false),
+        ),
+        ("다른 전송 파라미터", &replace(other_params), Ok(false)),
+        ("쿠키", &add(Extension::cookie(&[7; 32])), REFUSED),
+        ("조기 데이터", &add(Extension::early_data()), REFUSED),
+        ("다른 스위트", &another_suite, REFUSED),
+        (
+            "다른 그룹의 키 공유",
+            &replace(key_shares(&[SECP256R1])),
+            REFUSED,
+        ),
+        (
+            "키 공유 둘",
+            &replace(key_shares(&[X25519, SECP256R1])),
+            REFUSED,
+        ),
+        ("빈 키 공유", &replace(key_shares(&[])), REFUSED),
+    ];
+    for (case, edit, expected) in cases {
+        assert_eq!(retried(edit), expected, "{case}");
+    }
 
-    let mut empty_shares = hello;
-    empty_shares
-        .extensions
-        .iter_mut()
-        .find(|extension| extension.ext_type == EXT_KEY_SHARE)
-        .unwrap()
-        .data = vec![0, 0];
+    first.extensions.push(Extension::cookie(&[7; 32]));
     assert_eq!(
-        answer(&empty_shares),
-        (true, true),
-        "키 공유가 비었으면 다시 시도를 요청해야 한다"
-    );
-    assert_eq!(
-        answer(&other_schemes(&empty_shares)),
-        (true, true),
-        "서명 방식 목록과 무관하게 다시 시도를 요청해야 한다"
+        quic_server(cfg).answer(&first).map(is_retry),
+        REFUSED,
+        "HelloRetryRequest 전의 쿠키"
     );
 }
 
@@ -130,12 +296,8 @@ fn a_refused_header_fails_before_its_body() {
         ),
         ([HandshakeType::Finished.0, 0x10, 0, 0], TlsError::Decode),
     ] {
-        let cfg = Arc::new(make_server_cfg(vec![b"doq".to_vec()]));
-        let mut server = ServerHandshake::new(cfg, b"stp".to_vec());
-        let mut client = test_client(&[b"doq"]);
-        for (level, data) in client.take_crypto() {
-            server.provide(level, &data).unwrap();
-        }
+        let mut server = quic_server(server_config());
+        quic_client(client_config()).send_to(&mut server).unwrap();
         assert_eq!(
             server.provide(Level::Handshake, &header),
             Err(expected),
@@ -145,253 +307,157 @@ fn a_refused_header_fails_before_its_body() {
 }
 
 #[test]
-fn server_handshake_retains_shared_server_config() {
-    let config = Arc::new(make_server_cfg(vec![b"doq".to_vec()]));
-    let certificate = config.cert_chain[0].as_ptr();
-    let handshake = ServerHandshake::new(config.clone(), b"transport".to_vec());
-
-    assert!(Arc::ptr_eq(&handshake.cfg, &config));
-    assert_eq!(handshake.cfg.cert_chain[0].as_ptr(), certificate);
+fn server_handshake_shares_its_configuration() {
+    let config = Arc::new(server_config());
+    let handshake = quic_server(Arc::clone(&config));
     assert_eq!(Arc::strong_count(&config), 2);
-}
-
-#[test]
-fn quic_engine_mtls_rejects_missing_cert() {
-    use crate::trust::TrustStore;
-    use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair};
-
-    let ca_key = KeyPair::generate().unwrap();
-    let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
-    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-    let ca_cert = ca_params.self_signed(&ca_key).unwrap();
-
-    let mut scfg = make_server_cfg(vec![]);
-    scfg.client_ca = Some(TrustStore::from_ders([ca_cert.der().as_ref()]));
-    let mut server = ServerHandshake::new(Arc::new(scfg), b"stp".to_vec());
-
-    let client_cfg = ClientConfig {
-        server_name: "localhost".to_string(),
-        verify_name: true,
-        roots: None,
-        insecure_verifier: Some(
-            crate::config::InsecureVerifier::dangerously_disable_certificate_verification(),
-        ),
-        alpn: vec![],
-        ..Default::default()
-    };
-    let mut client = ClientHandshake::new(client_cfg, b"ctp".to_vec()).unwrap();
-
-    for (lvl, d) in client.take_crypto().drain(..) {
-        server.provide(lvl, &d).unwrap();
-    }
-    for (lvl, d) in server.take_crypto().drain(..) {
-        client.provide(lvl, &d).unwrap();
-    }
-
-    let mut err = None;
-    for (lvl, d) in client.take_crypto().drain(..) {
-        if let Err(e) = server.provide(lvl, &d) {
-            err = Some(e);
-            break;
-        }
-    }
-    assert_eq!(err, Some(TlsError::CertificateRequired));
-    assert!(!server.is_complete());
+    drop(handshake);
 }
 
 #[test]
 /// Otherwise mimicking a ticket would resume.
 fn quic_engine_psk_forged_binder_rejected() {
-    use crate::config::ServerResumption;
-
-    let res = ServerResumption::secure_default();
-    let make = || make_server_cfg(vec![b"doq".to_vec()]).with_resumption(res.clone());
-
-    let mut server = ServerHandshake::new(Arc::new(make()), b"stp".to_vec());
-    let client_cfg = ClientConfig {
-        verify_name: true,
-        alpn: vec![b"doq".to_vec()],
-        ..insecure_test_client("localhost")
-    };
-    let mut client = ClientHandshake::new(client_cfg, b"ctp".to_vec()).unwrap();
-    let (_, _, post) = run_handshake(&mut server, &mut client);
-    for (lvl, d) in post {
-        client.provide(lvl, &d).unwrap();
-    }
-    let mut session = client.take_session().unwrap();
-
-    session.psk[0] ^= 0xFF;
-    let mut server2 = ServerHandshake::new(Arc::new(make()), b"stp".to_vec());
-    let client_cfg2 = ClientConfig {
-        verify_name: true,
-        alpn: vec![b"doq".to_vec()],
-        session: Some(session),
-        ..insecure_test_client("localhost")
-    };
-    let mut client2 = ClientHandshake::new(client_cfg2, b"ctp".to_vec()).unwrap();
-    let mut err = None;
-    for (lvl, d) in client2.take_crypto().drain(..) {
-        if let Err(e) = server2.provide(lvl, &d) {
-            err = Some(e);
-        }
-    }
+    let (server_cfg, mut session) = resumable_pair(|_| {});
+    session.psk[0] ^= 0xff;
     assert_eq!(
-        err,
-        Some(TlsError::BadSignature),
-        "위조 binder는 거부되어야"
+        quic_client(resuming(session)).send_to(&mut quic_server(server_cfg)),
+        Err(TlsError::BadSignature)
     );
 }
 
 #[test]
-/// RFC 8446 requires secp256r1 key exchange. The hellos are the engine client's with only
-/// supported groups and key shares changed.
-fn quic_engine_server_negotiates_p256_key_exchange() {
-    let p256 = KeyExchange::from_seed(SECP256R1, &[0x32; 32]).unwrap();
-    let x25519 = KeyExchange::from_seed(X25519, &[0x31; 32]).unwrap();
-    let share = |kx: &KeyExchange| (kx.group(), kx.public_bytes());
-    let original = test_client(&[b"doq"]).take_crypto().remove(0).1;
-    let hello = |shares: Vec<(u16, Vec<u8>)>, cookie: Option<Vec<u8>>| {
-        rewrite_messages(&original, &|message| {
-            let mut ch = ClientHello::from_handshake(message).unwrap();
-            for extension in &mut ch.extensions {
-                match extension.ext_type {
-                    EXT_KEY_SHARE => *extension = Extension::key_share_client(&shares),
-                    EXT_SUPPORTED_GROUPS => *extension = Extension::supported_groups(&[SECP256R1]),
-                    _ => {}
-                }
-            }
-            if let Some(cookie) = &cookie {
-                ch.extensions.push(Extension::cookie(cookie));
-            }
-            *message = ch.to_handshake();
-        })
-    };
-    let new_server = || {
-        ServerHandshake::new(
-            Arc::new(make_server_cfg(vec![b"doq".to_vec()])),
-            b"stp".to_vec(),
-        )
-    };
-    let server_hello = |server: &mut ServerHandshake| {
-        let flight = server.take_crypto();
-        assert_eq!(flight[0].0, Level::Initial);
-        let message = HandshakeMsg::parse(&flight[0].1).unwrap().unwrap().0;
-        ServerHello::from_handshake(&message).unwrap()
-    };
-    let agreed = |reply: &ServerHello, kx: &KeyExchange| {
-        let (group, public) = reply
-            .ext(EXT_KEY_SHARE)
-            .and_then(Extension::as_key_share_server)
+/// RFC 8446 lets a ticket resume with another suite of the same hash, and early data only with the
+/// suite of the ticket. The server prefers AES-128. Its clock alone says how old the ticket is.
+fn a_ticket_resumes_where_it_was_issued_until_it_expires() {
+    let cases: [(&str, &dyn Fn(&mut ResumptionState), bool, bool); 7] = [
+        ("고치지 않은 티켓", &|_| {}, true, true),
+        (
+            "해시가 같은 스위트",
+            &|state| state.suite = TLS_CHACHA20_POLY1305_SHA256,
+            true,
+            false,
+        ),
+        (
+            "해시가 다른 스위트",
+            &|state| state.suite = TLS_AES_256_GCM_SHA384,
+            false,
+            false,
+        ),
+        (
+            "다른 이름",
+            &|state| state.server_name = Some("other.example".to_string()),
+            false,
+            false,
+        ),
+        (
+            "다른 프로토콜",
+            &|state| state.alpn = Some(b"h3".to_vec()),
+            false,
+            false,
+        ),
+        (
+            "수명 안에서 60초 전에 발급",
+            &|state| state.issued_ms -= 60_000,
+            true,
+            true,
+        ),
+        (
+            "수명이 지남",
+            &|state| state.issued_ms -= 121_000,
+            false,
+            false,
+        ),
+    ];
+    for (case, edit, resumed, early) in cases {
+        let (server_cfg, session) = resumable_pair(edit);
+        let mut client = quic_client(resuming(session));
+        let mut server = quic_server(server_cfg);
+        let secrets = run_handshake(&mut client, &mut server);
+        assert_eq!(secrets[1].client.suite, TLS_AES_128_GCM_SHA256, "{case}");
+        for side in [client, server] {
+            let taken = (side.is_resumed(), side.early_data_accepted());
+            assert_eq!(taken, (resumed, early), "{case}");
+        }
+    }
+}
+
+#[test]
+/// A ticket does not say which certificate the client proved.
+fn a_server_that_asks_for_a_certificate_does_not_resume() {
+    let (server_cfg, session) = resumable_pair(|_| {});
+    let (ca, leaf, key) = issued_certificate("client.example");
+    let store = TrustStore::from_ders([ca.as_slice()]);
+    let mut server = quic_server(server_cfg.with_client_ca(store));
+    let mut client = quic_client(ClientConfig {
+        client_cert: ClientCert::from_pkcs8(vec![leaf], &key),
+        ..resuming(session)
+    });
+    run_handshake(&mut client, &mut server);
+    assert!(!client.is_resumed() && !server.is_resumed());
+    assert_eq!(server.take_output(), []);
+}
+
+#[test]
+fn a_ticket_goes_to_a_client_that_can_resume_with_it() {
+    const PSK_KE: u8 = 0;
+    let (cfg, _) = resumable_pair(|_| {});
+    let original = quic_client(client_config()).take_hello();
+    for (mode, tickets) in [(Some(PSK_DHE_KE), 1), (Some(PSK_KE), 0), (None, 0)] {
+        let mut hello = original.clone();
+        remove_extension(&mut hello, EXT_PSK_KEY_EXCHANGE_MODES);
+        let modes = mode.map(|mode| Extension::psk_key_exchange_modes(&[mode]));
+        hello.extensions.extend(modes);
+        let mut server = quic_server(cfg.clone());
+        server.answer(&hello).unwrap();
+
+        let Side::Server(side) = &server.side else {
+            unreachable!()
+        };
+        let State::Finished(Answered { keys, .. }, _) = &side.state else {
+            panic!("클라이언트의 Finished 를 기다려야 한다")
+        };
+        let finished = keys.verify_data(&keys.handshake.client);
+        let finished = HandshakeMsg::new(HandshakeType::Finished, finished);
+        server
+            .provide(Level::Handshake, &finished.encode())
             .unwrap();
-        reply.random != crate::msg::HRR_RANDOM
-            && group == kx.group()
-            && kx.shared_secret(&public).is_some()
-    };
+        assert_eq!(server.take_crypto().len(), tickets, "재개 방식 {mode:?}");
+    }
+}
 
-    let mut server = new_server();
-    server
-        .provide(Level::Initial, &hello(vec![share(&p256)], None))
-        .unwrap();
-    assert!(
-        agreed(&server_hello(&mut server), &p256),
-        "P-256 키 공유만 보낸 ClientHello 에는 P-256 으로 답해야 한다"
-    );
-
-    for (retry_share, expected) in [
-        (share(&p256), Ok(())),
-        (share(&x25519), Err(TlsError::IllegalParameter)),
+#[test]
+/// The signatures are valid and only the scheme label changes, so the scheme check rejects them,
+/// not the key type check.
+fn server_takes_only_client_signature_schemes_it_asked_for() {
+    let (certificate, key) = rsa_certificate("client.example");
+    for (scheme, expected) in [
+        (RSA_PSS_RSAE_SHA256, Ok(())),
+        (RSA_PKCS1_SHA256, Err(TlsError::IllegalParameter)),
+        (RSA_PSS_RSAE_SHA384, Err(TlsError::IllegalParameter)),
     ] {
-        let group = retry_share.0;
-        let mut server = new_server();
-        server
-            .provide(Level::Initial, &hello(Vec::new(), None))
-            .unwrap();
-        let retry = server_hello(&mut server);
-        assert_eq!(retry.random, crate::msg::HRR_RANDOM);
-        assert_eq!(
-            retry
-                .ext(EXT_KEY_SHARE)
-                .and_then(Extension::as_key_share_hrr),
-            Some(SECP256R1)
-        );
-        let cookie = retry.ext(EXT_COOKIE).and_then(Extension::as_cookie);
-        assert_eq!(
-            server.provide(Level::Initial, &hello(vec![retry_share], cookie)),
-            expected,
-            "다시 보낸 ClientHello 의 키 공유 곡선 {group:#06x}"
-        );
-        if expected.is_ok() {
-            assert!(agreed(&server_hello(&mut server), &p256));
+        let store = TrustStore::from_ders([certificate.as_slice()]);
+        let mut server = quic_server(server_config().with_client_ca(store));
+        let mut client = quic_client(ClientConfig {
+            client_cert: Some(ClientCert {
+                chain: vec![certificate.clone()],
+                sign_scheme: RSA_PSS_RSAE_SHA256,
+                sign: rsa_signer(key.clone(), scheme),
+            }),
+            ..client_config()
+        });
+        client.send_to(&mut server).unwrap();
+        server.send_to(&mut client).unwrap();
+        let mut flight = Vec::new();
+        for mut message in handshake_messages(&client.take_crypto()[0].1) {
+            if message.msg_type == HandshakeType::CertificateVerify {
+                let mut verify = CertificateVerify::parse(&message.body).unwrap();
+                verify.algorithm = scheme;
+                message.body = verify.encode();
+            }
+            message.encode_into(&mut flight);
         }
+        let result = server.provide(Level::Handshake, &flight);
+        assert_eq!(server.is_complete(), result.is_ok());
+        assert_eq!(result, expected, "서명 방식 {scheme:#06x}");
     }
-}
-
-#[test]
-fn quic_engine_server_checks_the_retried_client_hello() {
-    let p256 = KeyExchange::from_seed(SECP256R1, &[0x32; 32]).unwrap();
-    let share = [(SECP256R1, p256.public_bytes())];
-    let original = test_client(&[b"doq"]).take_crypto().remove(0).1;
-    let hello = |shares: &[(u16, Vec<u8>)], cookie: Option<&[u8]>, server_name: &str| {
-        rewrite_messages(&original, &|message| {
-            let mut ch = ClientHello::from_handshake(message).unwrap();
-            for extension in &mut ch.extensions {
-                match extension.ext_type {
-                    EXT_KEY_SHARE => *extension = Extension::key_share_client(shares),
-                    EXT_SUPPORTED_GROUPS => *extension = Extension::supported_groups(&[SECP256R1]),
-                    EXT_SERVER_NAME => *extension = Extension::server_name(server_name),
-                    _ => {}
-                }
-            }
-            if let Some(cookie) = cookie {
-                ch.extensions.push(Extension::cookie(cookie));
-            }
-            *message = ch.to_handshake();
-        })
-    };
-    let new_server = || {
-        ServerHandshake::new(
-            Arc::new(make_server_cfg(vec![b"doq".to_vec()])),
-            b"stp".to_vec(),
-        )
-    };
-    let retried = |second: &dyn Fn(&[u8]) -> Vec<u8>| {
-        let mut server = new_server();
-        server
-            .provide(Level::Initial, &hello(&[], None, "localhost"))
-            .unwrap();
-        let flight = server.take_crypto();
-        let message = HandshakeMsg::parse(&flight[0].1).unwrap().unwrap().0;
-        let cookie = ServerHello::from_handshake(&message)
-            .unwrap()
-            .ext(EXT_COOKIE)
-            .and_then(Extension::as_cookie)
-            .unwrap();
-        server.provide(Level::Initial, &second(&cookie))
-    };
-
-    assert_eq!(
-        retried(&|cookie| hello(&share, Some(cookie), "localhost")),
-        Ok(()),
-        "쿠키를 그대로 돌려준 ClientHello 는 받아야 한다"
-    );
-    assert_eq!(
-        retried(&|_| hello(&share, None, "localhost")),
-        Err(TlsError::MissingExtension),
-        "HelloRetryRequest 뒤의 ClientHello 에 쿠키가 없으면 거절해야 한다"
-    );
-    assert_eq!(
-        retried(&|_| hello(&share, Some(&[7; 32]), "localhost")),
-        Err(TlsError::IllegalParameter),
-        "다른 쿠키를 돌려준 ClientHello 는 거절해야 한다"
-    );
-    assert_eq!(
-        retried(&|cookie| hello(&share, Some(cookie), "other.test")),
-        Err(TlsError::IllegalParameter),
-        "SNI 를 바꾼 ClientHello 는 거절해야 한다"
-    );
-    assert_eq!(
-        new_server().provide(Level::Initial, &hello(&share, Some(&[7; 32]), "localhost")),
-        Err(TlsError::IllegalParameter),
-        "HelloRetryRequest 전에 쿠키를 보낸 ClientHello 는 거절해야 한다"
-    );
 }

@@ -1,6 +1,7 @@
 //! The QUIC side of a link: a DoQ or DoH3 connection, driven by the datagrams its socket receives
 //! and by its timers.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use onetdns_core::poll::{AsSocket, Interest};
@@ -134,7 +135,7 @@ impl QuicConn {
     pub(super) fn open(
         server: LinkServer<'_>,
         scope: TlsCacheScope,
-        trust: &TrustStore,
+        trust: &Arc<TrustStore>,
         now: Instant,
     ) -> Result<Self, ForwardError> {
         let doh3 = server.protocol == Protocol::Doh3;

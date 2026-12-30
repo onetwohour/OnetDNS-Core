@@ -403,7 +403,7 @@ mod opportunistic_encryption {
             std::thread::spawn(move || {
                 for stream in listener.incoming().flatten() {
                     let (cfg, reply, asked) = (cfg.clone(), reply.clone(), asked.clone());
-                    std::thread::spawn(move || Self::serve(stream, &cfg, &reply, &asked));
+                    std::thread::spawn(move || Self::serve(stream, cfg, &reply, &asked));
                 }
             });
             server
@@ -411,7 +411,7 @@ mod opportunistic_encryption {
 
         fn serve(
             mut stream: TcpStream,
-            cfg: &ServerConfig,
+            cfg: Arc<ServerConfig>,
             reply: &Mutex<Reply>,
             asked: &AtomicUsize,
         ) {

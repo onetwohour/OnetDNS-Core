@@ -16,7 +16,6 @@ use crate::classify::RespClass;
 use crate::deadline::attempt_timeout;
 use crate::source::note_response_source;
 use crate::stats::{ForwardStats, UpstreamStat};
-use crate::trust::system_trust;
 use crate::udp::UPSTREAM_UDP_PAYLOAD;
 use crate::upstream::{exchange_one, Endpoint, Transport, Upstream};
 use crate::{next_id, with_query_wire, ForwardError};
@@ -181,13 +180,9 @@ impl Forwarder {
         }
     }
 
-    fn trust(&self) -> Arc<TrustStore> {
-        self.trust.clone().unwrap_or_else(|| system_trust().clone())
-    }
-
     /// Borrowed, so a caller per query does not write the shared count.
-    pub(crate) fn trust_store(&self) -> &TrustStore {
-        self.trust.as_deref().unwrap_or_else(|| system_trust())
+    pub(crate) fn trust_store(&self) -> &Arc<TrustStore> {
+        self.trust.as_ref().unwrap_or_else(|| TrustStore::system())
     }
 
     /// Picks a fresh outgoing transaction ID and restores the original on the response: reusing the
@@ -233,7 +228,7 @@ impl Forwarder {
         request: &Message,
         query: &UpstreamQuery,
         timeout: Duration,
-        trust: &TrustStore,
+        trust: &Arc<TrustStore>,
     ) -> Option<Message> {
         let started = Instant::now();
         let result = exchange_one(
@@ -259,7 +254,7 @@ impl Forwarder {
         mut walk: Walk,
     ) -> Result<(Message, usize), ForwardError> {
         let batch = self.batch();
-        let trust = self.trust();
+        let trust = self.trust_store();
         let wire_id = query.id;
         let shared_wire: Arc<[u8]> = Arc::from(query.wire.as_slice());
         let shared_request = Arc::new(request.clone());
@@ -311,7 +306,7 @@ impl Forwarder {
                 let Some(timeout) = attempt_timeout(batch_deadline, unsent.len() - asked) else {
                     break;
                 };
-                if let Some(answer) = self.ask(&mut walk, index, request, query, timeout, &trust) {
+                if let Some(answer) = self.ask(&mut walk, index, request, query, timeout, trust) {
                     return Ok((answer, index));
                 }
             }

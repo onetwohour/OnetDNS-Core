@@ -299,7 +299,7 @@ pub(crate) fn exchange_one(
     wire_id: u16,
     request: &Message,
     timeout: Duration,
-    trust: &TrustStore,
+    trust: &Arc<TrustStore>,
 ) -> Result<Message, ForwardError> {
     match (&up.transport, &up.endpoint) {
         (Transport::Dot { server_name }, endpoint) => dot::exchange(

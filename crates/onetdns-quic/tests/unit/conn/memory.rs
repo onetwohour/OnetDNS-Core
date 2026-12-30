@@ -59,7 +59,7 @@ fn server_releases_completed_tls_state_and_config_generation() {
     pump(&mut client, &mut server);
 
     assert!(server.is_handshake_complete());
-    assert!(server.tls_server.is_none());
+    assert!(server.tls.is_none());
     assert_eq!(server.alpn(), Some(b"doq".as_slice()));
     assert!(!server.is_resumed());
     assert!(!server.early_data_accepted());

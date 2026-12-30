@@ -105,7 +105,7 @@ fn serve(
     match &behavior.tls {
         None => handle(&mut stream, store, commands, behavior),
         Some(config) => {
-            let Ok(session) = onetdns_tls::server_handshake(&mut stream, config) else {
+            let Ok(session) = onetdns_tls::server_handshake(&mut stream, config.clone()) else {
                 return;
             };
             let mut tls = onetdns_tls::TlsStream::new(session, stream);

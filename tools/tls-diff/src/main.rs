@@ -117,8 +117,8 @@ impl Write for Replay {
 
 /// Only checks whether the server answers the first message. The certificate and signature just
 /// need to be well-formed: the server uses them after it has already sent ServerHello.
-fn probe_server() -> ServerConfig {
-    ServerConfig {
+fn probe_server() -> Arc<ServerConfig> {
+    Arc::new(ServerConfig {
         cert_chain: vec![vec![0x30, 0x00]],
         sign_scheme: onetdns_tls::msg::consts::ECDSA_SECP256R1_SHA256,
         sign: Arc::new(|_| Vec::new()),
@@ -126,12 +126,12 @@ fn probe_server() -> ServerConfig {
         client_ca: None,
         resumption: None,
         key_exchange: Default::default(),
-    }
+    })
 }
 
 /// Sends the message as one plaintext handshake record and checks that the first record written is
 /// a handshake. A HelloRetryRequest has the same form and counts as an answer.
-fn ours_server_answers(data: &[u8], cfg: &ServerConfig) -> bool {
+fn ours_server_answers(data: &[u8], cfg: &Arc<ServerConfig>) -> bool {
     let Ok(len) = u16::try_from(data.len()) else {
         return false;
     };
@@ -143,7 +143,7 @@ fn ours_server_answers(data: &[u8], cfg: &ServerConfig) -> bool {
         input: Cursor::new(record),
         output: Vec::new(),
     };
-    let _ = server_handshake(&mut conn, cfg);
+    let _ = server_handshake(&mut conn, cfg.clone());
     conn.output.first() == Some(&handshake)
 }
 

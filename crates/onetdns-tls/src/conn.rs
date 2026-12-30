@@ -1,70 +1,97 @@
-//! Blocking TLS over a socket, for DoT and DoH over TCP. Tries TLS 1.3 first and falls back to
-//! 1.2. Separate from the sans-IO engine: the two share wire primitives, config, and negotiate
-//! but keep their own state machines.
+//! TLS over records, for TCP: 1.3, and 1.2 for peers without it.
 
-mod client;
+mod handshake;
 mod io;
-mod resume;
-mod server;
 mod stream;
 #[cfg(test)]
 #[path = "../tests/unit/conn/testing.rs"]
 mod testing;
+mod tls12;
 
-pub use client::client_handshake;
-pub use server::server_handshake;
+pub use handshake::TlsHandshake;
 pub use stream::TlsStream;
 
 use std::io::{Read, Write};
+use std::sync::Arc;
 
-use crate::aead::{Aead, RecordCrypto};
+use crate::config::{ClientConfig, ServerConfig};
+use crate::engine::{Outcome, Secret};
 use crate::handshake::{HandshakeMsg, HandshakeReader, HandshakeType};
-use crate::keyschedule::{traffic_keys, traffic_update, Hash};
+use crate::keyschedule::{suite_params, traffic_update};
 use crate::msg::consts::*;
+use crate::msg::NewSessionTicket;
 use crate::record::{ContentType, TlsRecord, MAX_FRAGMENT};
-use crate::session::ClientResumption;
+use crate::session::TlsSession;
 use crate::x509::X509;
 use crate::TlsError;
-use io::{alert_error, iv12, read_record, tls13_alert_error, RecordLayer};
+use io::{alert_error, fatal_alert, read_record, record_crypto, tls13_alert_error, RecordLayer};
 
 /// What a handshake runs over, as a trait object so the binary holds one copy of each handshake.
 pub trait ReadWrite: Read + Write {}
 
 impl<T: Read + Write> ReadWrite for T {}
 
+/// A failure tells the peer with a fatal alert under the write protection of that moment.
+/// `Internal` when the configuration does not fit the wire, and then nothing is sent.
+pub fn client_handshake(
+    s: &mut dyn ReadWrite,
+    cfg: ClientConfig,
+) -> Result<TlsConnection, TlsError> {
+    let mut out = Vec::new();
+    let handshake = TlsHandshake::client(cfg, &mut out)?;
+    run(s, handshake, out)
+}
+
+/// Fails as `client_handshake` does.
+pub fn server_handshake(
+    s: &mut dyn ReadWrite,
+    cfg: Arc<ServerConfig>,
+) -> Result<TlsConnection, TlsError> {
+    run(s, TlsHandshake::server(cfg)?, Vec::new())
+}
+
+/// `out` holds what this side sends before it reads.
+fn run(
+    s: &mut dyn ReadWrite,
+    mut handshake: TlsHandshake,
+    mut out: Vec<u8>,
+) -> Result<TlsConnection, TlsError> {
+    loop {
+        s.write_all(&out)?;
+        out.clear();
+        let step = read_record(s)
+            .inspect_err(|error| handshake.fail(error, &mut out))
+            .and_then(|record| handshake.read(record, &mut out));
+        match step {
+            Ok(None) => {}
+            Ok(Some(connection)) => {
+                s.write_all(&out)?;
+                return Ok(connection);
+            }
+            Err(error) => {
+                let _ = s.write_all(&out);
+                return Err(error);
+            }
+        }
+    }
+}
+
 const MAX_TLS13_KEY_UPDATES: u64 = (1u64 << 48) - 1;
-
-/// RFC 8446 requires a 1.3-capable server negotiating 1.2 to put this at the end of server
-/// random, so a 1.3 client can detect a downgrade.
-const DOWNGRADE_TLS12: [u8; 8] = [0x44, 0x4f, 0x57, 0x4e, 0x47, 0x52, 0x44, 0x01];
-
-const DOWNGRADE_TLS11: [u8; 8] = [0x44, 0x4f, 0x57, 0x4e, 0x47, 0x52, 0x44, 0x00];
 
 pub struct TlsConnection {
     read: RecordLayer,
     write: RecordLayer,
 
-    version: u16,
-
-    alpn: Option<Vec<u8>>,
-
-    client_auth_identity: Option<String>,
-
-    verified_chain: Vec<X509>,
-
     /// Checks the direction of post-handshake messages.
     is_client: bool,
+
+    /// What KeyUpdate needs. None on TLS 1.2, which has no such message.
+    traffic: Option<Tls13Traffic>,
 
     /// Post-handshake message fragments spanning records.
     post_handshake: HandshakeReader,
 
-    /// TLS 1.3 per-direction application secrets, needed only for KeyUpdate.
-    traffic: Option<Tls13Traffic>,
-
-    resumed: bool,
-
-    /// On a client, the tickets the server sends.
-    resumption: Option<ClientResumption>,
+    outcome: Outcome,
 
     /// A requested KeyUpdate was answered since the last application data. RFC 8446 lets one answer
     /// cover every request that came while this side sent nothing.
@@ -76,77 +103,82 @@ pub struct TlsConnection {
     failed: Option<TlsError>,
 }
 
+/// The application secrets of each direction.
 struct Tls13Traffic {
-    aead: Aead,
-    hash: Hash,
-    key_len: usize,
-    read_secret: Vec<u8>,
-    write_secret: Vec<u8>,
+    read: Secret,
+    write: Secret,
     write_updates: u64,
 }
 
-impl Drop for Tls13Traffic {
-    fn drop(&mut self) {
-        use zeroize::Zeroize;
-        self.read_secret.zeroize();
-        self.write_secret.zeroize();
-    }
+/// The secret a KeyUpdate replaces `secret` with, and the record protection under it.
+fn updated(secret: &Secret) -> Result<(Secret, RecordLayer), TlsError> {
+    let (hash, _) = suite_params(secret.suite).ok_or(TlsError::Internal)?;
+    let next = Secret {
+        suite: secret.suite,
+        secret: traffic_update(hash, &secret.secret),
+    };
+    let crypto = record_crypto(&next)?;
+    Ok((next, RecordLayer::Tls13(crypto)))
 }
 
 impl TlsConnection {
+    fn new(
+        is_client: bool,
+        read: RecordLayer,
+        write: RecordLayer,
+        traffic: Option<Tls13Traffic>,
+        outcome: Outcome,
+    ) -> Self {
+        Self {
+            read,
+            write,
+            is_client,
+            traffic,
+            post_handshake: HandshakeReader::new(),
+            outcome,
+            answered_key_update: false,
+            failed: None,
+        }
+    }
+
     pub fn alpn(&self) -> Option<&[u8]> {
-        self.alpn.as_deref()
+        self.outcome.alpn.as_deref()
     }
 
     /// From the leaf to a root in this side's store; empty for a resumed or unverified connection.
     /// Take the leaf's issuer from here, not from the chain the peer sent.
     pub fn verified_chain(&self) -> &[X509] {
-        &self.verified_chain
+        &self.outcome.verified_chain
     }
 
     pub fn version(&self) -> u16 {
-        self.version
+        if self.traffic.is_some() {
+            TLS13
+        } else {
+            TLS12
+        }
     }
 
     /// Some only when the client proved a certificate from the configured client CA.
     pub fn client_auth_identity(&self) -> Option<&str> {
-        self.client_auth_identity.as_deref()
+        self.outcome.client_auth_identity.as_deref()
     }
 
     pub fn is_resumed(&self) -> bool {
-        self.resumed
+        self.outcome.resumed
     }
 
     /// The session from the newest ticket the server sent since the last call.
-    pub fn take_session(&mut self) -> Option<crate::session::TlsSession> {
-        self.resumption
-            .as_mut()?
-            .take_session(self.alpn.as_deref(), &[])
+    pub fn take_session(&mut self) -> Option<TlsSession> {
+        let Outcome {
+            resumption, alpn, ..
+        } = &mut self.outcome;
+        resumption.as_mut()?.take_session(alpn.as_deref(), &[])
     }
 
     fn update_read_key(&mut self) -> Result<(), TlsError> {
         let traffic = self.traffic.as_mut().ok_or(TlsError::Internal)?;
-        let secret = traffic_update(traffic.hash, &traffic.read_secret);
-        let (key, iv) = traffic_keys(traffic.hash, &secret, traffic.key_len);
-        use zeroize::Zeroize;
-        traffic.read_secret.zeroize();
-        traffic.read_secret = secret;
-        self.read = RecordLayer::Tls13(RecordCrypto::new(traffic.aead, key, iv12(iv)));
-        Ok(())
-    }
-
-    fn update_write_key(&mut self) -> Result<(), TlsError> {
-        let traffic = self.traffic.as_mut().ok_or(TlsError::Internal)?;
-        if traffic.write_updates >= MAX_TLS13_KEY_UPDATES {
-            return Err(TlsError::SeqExhausted);
-        }
-        let secret = traffic_update(traffic.hash, &traffic.write_secret);
-        let (key, iv) = traffic_keys(traffic.hash, &secret, traffic.key_len);
-        use zeroize::Zeroize;
-        traffic.write_secret.zeroize();
-        traffic.write_secret = secret;
-        traffic.write_updates += 1;
-        self.write = RecordLayer::Tls13(RecordCrypto::new(traffic.aead, key, iv12(iv)));
+        (traffic.read, self.read) = updated(&traffic.read)?;
         Ok(())
     }
 
@@ -164,6 +196,7 @@ impl TlsConnection {
             .inspect_err(|error| self.failed = Some(error.clone()))
     }
 
+    /// Moves to the next write key once the peer has been told.
     fn send_key_update<S: Write>(
         &mut self,
         s: &mut S,
@@ -172,46 +205,40 @@ impl TlsConnection {
         if !self.can_update_write_key() {
             return Err(TlsError::SeqExhausted);
         }
-        let encoded = HandshakeMsg::new(
-            HandshakeType::KeyUpdate,
-            vec![u8::from(request_peer_update)],
-        )
-        .encode();
-        let record = match &mut self.write {
-            RecordLayer::Tls13(crypto) => crypto.seal(ContentType::Handshake, &encoded)?,
-            RecordLayer::Tls12(_) => return Err(TlsError::Internal),
-        };
+        let body = vec![u8::from(request_peer_update)];
+        let message = HandshakeMsg::new(HandshakeType::KeyUpdate, body).encode();
+        let mut record = Vec::new();
+        self.write
+            .seal_into(ContentType::Handshake, &message, &mut record)?;
         self.send_record(s, &record)?;
-        self.update_write_key()
+        let traffic = self.traffic.as_mut().ok_or(TlsError::Internal)?;
+        (traffic.write, self.write) = updated(&traffic.write)?;
+        traffic.write_updates += 1;
+        Ok(())
     }
 
     /// Keeps the last record before the AES-GCM and sequence limits for the KeyUpdate.
     fn ensure_write_key_capacity<S: Write>(&mut self, s: &mut S) -> Result<(), TlsError> {
-        let update = match &self.write {
-            RecordLayer::Tls13(crypto) => crypto.needs_key_update(),
-            RecordLayer::Tls12(_) => false,
-        };
-        if update && self.traffic.is_some() {
-            self.send_key_update(s, false)?;
+        match &self.write {
+            RecordLayer::Tls13(crypto) if crypto.needs_key_update() => {
+                self.send_key_update(s, false)
+            }
+            _ => Ok(()),
         }
-        Ok(())
     }
 
     /// Fragments to the plaintext limit, which the peer enforces.
     pub fn write_app<S: Write>(&mut self, s: &mut S, data: &[u8]) -> Result<(), TlsError> {
-        const APP_CHUNK: usize = MAX_FRAGMENT;
         if let Some(error) = &self.failed {
             return Err(error.clone());
         }
-        if data.is_empty() {
+        let mut record = Vec::new();
+        for chunk in data.chunks(MAX_FRAGMENT) {
             self.ensure_write_key_capacity(s)?;
-            let rec = self.write.seal(ContentType::ApplicationData, data)?;
-            return self.send_record(s, &rec);
-        }
-        for chunk in data.chunks(APP_CHUNK) {
-            self.ensure_write_key_capacity(s)?;
-            let rec = self.write.seal(ContentType::ApplicationData, chunk)?;
-            self.send_record(s, &rec)?;
+            record.clear();
+            self.write
+                .seal_into(ContentType::ApplicationData, chunk, &mut record)?;
+            self.send_record(s, &record)?;
         }
         Ok(())
     }
@@ -223,22 +250,19 @@ impl TlsConnection {
         if let Some(error) = &self.failed {
             return Err(error.clone());
         }
-        let rec = self.write.seal(ContentType::Alert, &CLOSE_NOTIFY)?;
-        self.send_record(s, &rec)
+        let mut record = Vec::new();
+        self.write
+            .seal_into(ContentType::Alert, &CLOSE_NOTIFY, &mut record)?;
+        self.send_record(s, &record)
     }
 
     /// For policy outside TLS verification, such as revocation. Sends certificate_unknown as a
     /// rejection inside the handshake would; closing TCP alone looks like a truncation to the peer.
     /// Later reads and writes fail with this reason.
     pub fn reject_peer_certificate<S: Write>(&mut self, s: &mut S) {
-        if self.failed.is_some() {
-            return;
+        if self.failed.is_none() {
+            self.note_failure(s, &TlsError::CertificateUnknown);
         }
-        let error = TlsError::CertificateUnknown;
-        if let Some(description) = error.alert() {
-            self.write.send_fatal_alert(s, description);
-        }
-        self.failed = Some(error);
     }
 
     /// Also handles post-handshake messages. A failure caused by a received record sends a fatal
@@ -250,7 +274,7 @@ impl TlsConnection {
         }
         let result = self.read_application_data(s);
         if let Err(error) = &result {
-            self.note_read_failure(s, error);
+            self.note_failure(s, error);
         }
         result
     }
@@ -268,7 +292,7 @@ impl TlsConnection {
         }
         let result = self.open_record(rec, s);
         if let Err(error) = &result {
-            self.note_read_failure(s, error);
+            self.note_failure(s, error);
         }
         result
     }
@@ -276,13 +300,21 @@ impl TlsConnection {
     /// For a received record the caller could not frame: sends the alert `read_app` would and
     /// returns the error.
     pub fn fail_read<S: Write>(&mut self, s: &mut S, error: TlsError) -> TlsError {
-        self.note_read_failure(s, &error);
+        self.note_failure(s, &error);
         error
     }
 
-    fn note_read_failure<S: Write>(&mut self, s: &mut S, error: &TlsError) {
-        if let Some(description) = error.alert() {
-            self.write.send_fatal_alert(s, description);
+    /// Whether the alert goes out changes nothing: the connection has failed with `error` already.
+    fn note_failure<S: Write>(&mut self, s: &mut S, error: &TlsError) {
+        if let Some(alert) = fatal_alert(error) {
+            let mut record = Vec::new();
+            if self
+                .write
+                .seal_into(ContentType::Alert, &alert, &mut record)
+                .is_ok()
+            {
+                let _ = s.write_all(&record);
+            }
             self.failed = Some(error.clone());
         } else if matches!(error, TlsError::PeerAlert { .. }) {
             self.failed = Some(error.clone());
@@ -322,50 +354,9 @@ impl TlsConnection {
                 return Ok(Some(pt));
             }
             ContentType::Handshake if pt.is_empty() => return Err(TlsError::UnexpectedMessage),
-            ContentType::Handshake => {
-                if self.version != TLS13 {
-                    return Err(TlsError::UnexpectedMessage);
-                }
-                let had_pending = self.post_handshake.has_pending();
-                self.post_handshake.feed(&pt)?;
-                let accepts: &[HandshakeType] = if self.is_client {
-                    &[HandshakeType::NewSessionTicket, HandshakeType::KeyUpdate]
-                } else {
-                    &[HandshakeType::KeyUpdate]
-                };
-                while let Some(msg) = self.post_handshake.next_message(accepts)? {
-                    match msg.msg_type {
-                        HandshakeType::NewSessionTicket => {
-                            let ticket = crate::msg::NewSessionTicket::parse(&msg.body)?;
-                            if let Some(resumption) = &mut self.resumption {
-                                resumption.receive(ticket);
-                            }
-                        }
-                        HandshakeType::KeyUpdate => {
-                            if msg.body.len() != 1 {
-                                return Err(TlsError::Decode);
-                            }
-                            if msg.body[0] > 1 {
-                                return Err(TlsError::IllegalParameter);
-                            }
-                            if had_pending || pt.len() != 5 {
-                                return Err(TlsError::UnexpectedMessage);
-                            }
-                            self.update_read_key()?;
-                            if msg.body[0] == 1
-                                && !self.answered_key_update
-                                && self.can_update_write_key()
-                            {
-                                self.send_key_update(s, false)?;
-                                self.answered_key_update = true;
-                            }
-                        }
-                        _ => return Err(TlsError::UnexpectedMessage),
-                    }
-                }
-            }
+            ContentType::Handshake => self.read_post_handshake(&pt, s)?,
             ContentType::Alert => {
-                let error = if self.version == TLS13 {
+                let error = if self.traffic.is_some() {
                     tls13_alert_error(&pt)
                 } else {
                     alert_error(&pt)
@@ -380,6 +371,45 @@ impl TlsConnection {
             _ => return Err(TlsError::UnexpectedMessage),
         }
         Ok(None)
+    }
+
+    /// `data` is one record of handshake data, which only TLS 1.3 has after the handshake.
+    fn read_post_handshake<S: Write>(&mut self, data: &[u8], s: &mut S) -> Result<(), TlsError> {
+        if self.traffic.is_none() {
+            return Err(TlsError::UnexpectedMessage);
+        }
+        let had_pending = self.post_handshake.has_pending();
+        self.post_handshake.feed(data)?;
+        let accepts: &[HandshakeType] = if self.is_client {
+            &[HandshakeType::NewSessionTicket, HandshakeType::KeyUpdate]
+        } else {
+            &[HandshakeType::KeyUpdate]
+        };
+        while let Some(msg) = self.post_handshake.next_message(accepts)? {
+            if msg.msg_type == HandshakeType::NewSessionTicket {
+                let ticket = NewSessionTicket::parse(&msg.body)?;
+                if let Some(resumption) = &mut self.outcome.resumption {
+                    resumption.receive(ticket);
+                }
+                continue;
+            }
+            let answer = match msg.body[..] {
+                [0] => false,
+                [1] => true,
+                [_] => return Err(TlsError::IllegalParameter),
+                _ => return Err(TlsError::Decode),
+            };
+            // The key changes behind it, so it fills its record alone.
+            if had_pending || data.len() != 5 {
+                return Err(TlsError::UnexpectedMessage);
+            }
+            self.update_read_key()?;
+            if answer && !self.answered_key_update && self.can_update_write_key() {
+                self.send_key_update(s, false)?;
+                self.answered_key_update = true;
+            }
+        }
+        Ok(())
     }
 }
 

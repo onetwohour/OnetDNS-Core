@@ -187,12 +187,12 @@ fn doh_post(
     let cfg = ClientConfig {
         server_name: "dns.test".into(),
         verify_name: true,
-        roots: Some((*trust).clone()),
+        roots: Some(trust.clone()),
         alpn: vec![b"h2".to_vec()],
         client_cert: client_cert.cloned(),
         ..Default::default()
     };
-    let conn = client_handshake(&mut tcp, &cfg).expect("클라 핸드셰이크");
+    let conn = client_handshake(&mut tcp, cfg).expect("클라 핸드셰이크");
     assert_eq!(conn.alpn(), Some(b"h2".as_slice()), "h2 협상");
     let mut s = TlsStream::new(conn, tcp);
 
@@ -403,11 +403,11 @@ fn https_h1(addr: SocketAddr, trust: Arc<TrustStore>, req: &[u8]) -> (String, Ve
     let cfg = ClientConfig {
         server_name: "dns.test".into(),
         verify_name: true,
-        roots: Some((*trust).clone()),
+        roots: Some(trust.clone()),
         alpn: vec![b"http/1.1".to_vec()],
         ..Default::default()
     };
-    let conn = client_handshake(&mut tcp, &cfg).expect("클라 핸드셰이크");
+    let conn = client_handshake(&mut tcp, cfg).expect("클라 핸드셰이크");
     assert_eq!(conn.alpn(), Some(b"http/1.1".as_slice()), "http/1.1 협상");
     let mut s = TlsStream::new(conn, tcp);
     s.write_all(req).unwrap();
@@ -470,11 +470,11 @@ fn a_doh_connection_ends_with_close_notify() {
     let cfg = ClientConfig {
         server_name: "dns.test".into(),
         verify_name: true,
-        roots: Some((*trust).clone()),
+        roots: Some(trust.clone()),
         alpn: vec![b"http/1.1".to_vec()],
         ..Default::default()
     };
-    let mut s = TlsStream::new(client_handshake(&mut tcp, &cfg).unwrap(), tcp);
+    let mut s = TlsStream::new(client_handshake(&mut tcp, cfg).unwrap(), tcp);
     s.write_all(&req).unwrap();
     let mut response = Vec::new();
     let ended = s.read_to_end(&mut response);
@@ -1044,7 +1044,7 @@ fn doh_drops_listed_clients_without_an_http_status() {
     let cfg = ClientConfig {
         server_name: "dns.test".into(),
         verify_name: true,
-        roots: Some((*trust).clone()),
+        roots: Some(trust.clone()),
         alpn: vec![b"h2".to_vec()],
         ..Default::default()
     };
@@ -1056,13 +1056,13 @@ fn doh_drops_listed_clients_without_an_http_status() {
 
     let mut tcp = connect();
     assert!(
-        client_handshake(&mut tcp, &cfg).is_err(),
+        client_handshake(&mut tcp, cfg.clone()).is_err(),
         "버리는 주소와 TLS 핸드셰이크를 마쳤습니다"
     );
 
     acl.replace(Arc::new(IpAcl::allow_all()));
     let mut tcp = connect();
-    let conn = client_handshake(&mut tcp, &cfg).expect("허용한 주소와 핸드셰이크하지 못했습니다");
+    let conn = client_handshake(&mut tcp, cfg).expect("허용한 주소와 핸드셰이크하지 못했습니다");
     let mut s = TlsStream::new(conn, tcp);
     let mut f = Vec::new();
     f.extend_from_slice(frame::PREFACE);

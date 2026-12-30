@@ -190,18 +190,7 @@ pub fn prf(hash: Hash, secret: &[u8], label: &str, seed: &[u8], out_len: usize) 
     p_hash(hash, secret, &ls, out_len)
 }
 
-pub fn master_secret(
-    hash: Hash,
-    pms: &[u8],
-    client_random: &[u8],
-    server_random: &[u8],
-) -> Vec<u8> {
-    let mut seed = client_random.to_vec();
-    seed.extend_from_slice(server_random);
-    prf(hash, pms, "master secret", &seed, 48)
-}
-
-/// Use this one: the original derivation uses only the randoms, so different handshakes can reach
+/// The original derivation is left out: it uses only the randoms, so different handshakes can reach
 /// the same secret, which allows session confusion attacks.
 pub fn extended_master_secret(hash: Hash, pms: &[u8], session_hash: &[u8]) -> Vec<u8> {
     prf(hash, pms, "extended master secret", session_hash, 48)
@@ -334,14 +323,16 @@ impl Tls12RecordCrypto {
         }
     }
 
-    /// The protected record carrying `plaintext`, header included. Fails when the sequence number
-    /// would overflow; wrapping would repeat the nonce. Internal when the plaintext exceeds the
-    /// record limit: the caller failed to split it, so the peer must not be told record_overflow.
-    pub fn seal(
+    /// Appends the protected record carrying `plaintext`, header included, to `out`. Fails when the
+    /// sequence number would overflow; wrapping would repeat the nonce. Internal when the plaintext
+    /// exceeds the record limit: the caller failed to split it, so the peer must not be told
+    /// record_overflow.
+    pub fn seal_into(
         &mut self,
         content_type: ContentType,
         plaintext: &[u8],
-    ) -> Result<Vec<u8>, TlsError> {
+        out: &mut Vec<u8>,
+    ) -> Result<(), TlsError> {
         if plaintext.len() > MAX_FRAGMENT {
             return Err(TlsError::Internal);
         }
@@ -351,16 +342,15 @@ impl Tls12RecordCrypto {
         let seq = self.seq.to_be_bytes();
         let explicit = &seq[..self.explicit_len()];
         let header = record::header(content_type, explicit.len() + plaintext.len() + TAG_LEN);
-        let body = header.len() + explicit.len();
-        let mut record = Vec::with_capacity(body + plaintext.len() + TAG_LEN);
-        record.extend_from_slice(&header);
-        record.extend_from_slice(explicit);
-        record.extend_from_slice(plaintext);
+        out.reserve(header.len() + explicit.len() + plaintext.len() + TAG_LEN);
+        out.extend_from_slice(&header);
+        out.extend_from_slice(explicit);
+        let body = out.len();
+        out.extend_from_slice(plaintext);
         let aad = Self::aad(self.seq, content_type, plaintext.len());
-        self.key
-            .seal_in_place(&self.nonce(&seq), &aad, &mut record, body)?;
+        self.key.seal_in_place(&self.nonce(&seq), &aad, out, body)?;
         self.seq = self.seq.checked_add(1).ok_or(TlsError::SeqExhausted)?;
-        Ok(record)
+        Ok(())
     }
 
     /// Fails on a sequence mismatch. RecordOverflow when the plaintext exceeds 2^14 bytes; without

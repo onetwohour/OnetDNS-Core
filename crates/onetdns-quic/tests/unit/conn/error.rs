@@ -44,8 +44,21 @@ fn reports_rejected_peer_transport_parameters() {
         b"SERVERID".to_vec(),
         TransportParams::server_defaults(),
     );
+    let mut client = Connection::new_client(
+        client_cfg(vec![b"doq".to_vec()]),
+        b"SERVERID".to_vec(),
+        b"CLIENTID".to_vec(),
+        TransportParams {
+            stateless_reset_token: Some([7; 16]),
+            ..TransportParams::server_defaults()
+        },
+    )
+    .expect("client");
+    while let Some(datagram) = client.take_datagram() {
+        server.recv_copy(&datagram).expect("a refused handshake");
+    }
 
-    assert!(server.decode_peer_transport_params(&[0x01]).is_none());
+    assert!(server.is_closed());
     assert_eq!(
         server.take_diagnostic(),
         Some(QuicDiagnostic::TransportParameters)

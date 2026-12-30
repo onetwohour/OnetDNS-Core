@@ -1,4 +1,5 @@
 use super::*;
+use crate::handshake::HandshakeType;
 
 fn hx(s: &str) -> Vec<u8> {
     onetdns_core::from_hex(s).unwrap()
@@ -70,6 +71,29 @@ fn key_schedule_progression_deterministic() {
     let cap = ks.client_application_traffic_secret(&th);
     assert_eq!(cap.len(), 32);
     assert_ne!(cap, chs);
+}
+
+#[test]
+/// After a HelloRetryRequest RFC 8446 puts the hash of the first hello, as a message_hash message,
+/// where the hello was.
+fn a_retry_replaces_the_first_hello_with_its_hash() {
+    let message = |kind, body: &[u8]| HandshakeMsg::new(kind, body.to_vec());
+    let first = message(HandshakeType::ClientHello, b"first hello");
+    let retry = message(HandshakeType::ServerHello, b"retry");
+    for hash in [Hash::Sha256, Hash::Sha384] {
+        let mut transcript = Transcript::new(hash);
+        transcript.add(&first);
+        assert_eq!(transcript.hash(), hash.digest(&first.encode()));
+        transcript.replace_with_message_hash();
+        transcript.add(&retry);
+        let replaced = [254, 0, 0, hash.len() as u8];
+        let whole = [
+            &replaced[..],
+            &hash.digest(&first.encode()),
+            &retry.encode(),
+        ];
+        assert_eq!(transcript.hash(), hash.digest(&whole.concat()));
+    }
 }
 
 #[test]

@@ -55,7 +55,8 @@ pub fn serve_dot(
                     ..
                 } = connection;
                 let result = onetdns_core::isolation::catch_request(|| {
-                    serve_conn(stream, &tls.load(), &handler, &signals, DOT_IO_TIMEOUT)
+                    let tls = tls.load().as_arc().clone();
+                    serve_conn(stream, tls, &handler, &signals, DOT_IO_TIMEOUT)
                 });
                 if let Ok(Err(error)) = result {
                     if !signals.stopping() {
@@ -96,7 +97,7 @@ impl From<TlsError> for ConnError {
 /// the handler sets one.
 fn serve_conn(
     stream: PrefixedTcp,
-    tls: &ServerConfig,
+    tls: Arc<ServerConfig>,
     handler: &NativeServer,
     signals: &ConnectionSignals,
     io_timeout: Duration,

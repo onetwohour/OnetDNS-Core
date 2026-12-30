@@ -20,7 +20,7 @@ fn session(obtained_at_ms: u64, lifetime_secs: u32) -> TlsSession {
 /// here instead of relying on the default, since this one value keeps configured upstreams from
 /// sending it.
 fn forward_quic_client_never_offers_early_data() {
-    let trust = TrustStore::empty();
+    let trust = Arc::new(TrustStore::empty());
     for alpn in [b"doq".as_slice(), b"h3".as_slice()] {
         let cfg = client_tls_config(
             "127.0.0.1:853".parse().expect("고정 주소"),

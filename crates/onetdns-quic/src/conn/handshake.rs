@@ -2,8 +2,7 @@
 
 use std::sync::Arc;
 
-use onetdns_tls::engine::{ClientHandshake, Level, ServerHandshake};
-use onetdns_tls::{handshake, TlsError};
+use onetdns_tls::{handshake, Handshake, Level, Output, TlsError};
 
 use super::cid::PeerCid;
 use super::error::{QuicDiagnostic, QuicError, TRANSPORT_PARAMETER_ERROR};
@@ -67,238 +66,168 @@ impl Connection {
         self.retry_done = true;
     }
 
-    #[expect(clippy::too_many_lines)]
+    /// Takes what TLS has ready: keys, data to send, and the peer's parameters and protocol.
     pub(super) fn pump_tls(&mut self) {
-        let (
-            outs,
-            secrets,
-            complete,
-            peer_tp,
-            alpn,
-            early_secret,
-            resumed,
-            early_accepted,
-            client_identity,
-        ) = match self.role {
-            Role::Server => {
-                let Some(e) = self.tls_server.as_mut() else {
-                    return;
-                };
-                (
-                    e.take_crypto(),
-                    e.take_secrets(),
-                    e.is_complete(),
-                    e.peer_transport_params().map(|t| t.to_vec()),
-                    e.alpn().map(|a| a.to_vec()),
-                    e.take_early_secret(),
-                    e.is_resumed(),
-                    e.early_data_accepted(),
-                    e.client_auth_identity(),
-                )
-            }
-            Role::Client => {
-                let Some(e) = self.tls_client.as_mut() else {
-                    return;
-                };
-                (
-                    e.take_crypto(),
-                    e.take_secrets(),
-                    e.is_complete(),
-                    e.peer_transport_params().map(|t| t.to_vec()),
-                    e.alpn().map(|a| a.to_vec()),
-                    e.take_early_secret(),
-                    e.is_resumed(),
-                    e.early_data_accepted(),
-                    None,
-                )
-            }
+        let Some(mut tls) = self.tls.take() else {
+            return;
         };
-        for sp in secrets {
-            self.install_secrets(sp);
-        }
-
-        if let Some(sec) = early_secret {
-            if let Some(suite) = Suite::from_tls(sec.suite) {
-                let keys = suite.keys(&sec.secret);
-                match self.role {
-                    Role::Client => self.early_send_keys = Some(keys),
-                    Role::Server => self.early_recv_keys = Some(keys),
-                }
-            }
-        }
-        for (level, data) in outs {
-            let space = &mut self.spaces[level_space(level)];
-            if !space.discarded {
-                space.out_crypto.extend_from_slice(&data);
-            }
-        }
-        if self.peer_tp.is_none() {
-            if let Some(raw) = peer_tp {
-                match self.decode_peer_transport_params(&raw) {
-                    Some(tp) => {
-                        let initial_scid_valid = tp.initial_source_connection_id.is_some()
-                            && tp.initial_source_connection_id == self.peer_initial_scid;
-                        // RFC 9000 lets only a server send a preferred address, and not a server
-                        // using a zero-length connection ID.
-                        let preferred_address_valid = tp.preferred_address.is_none()
-                            || (self.role == Role::Client
-                                && tp
-                                    .initial_source_connection_id
-                                    .as_ref()
-                                    .is_some_and(|scid| !scid.is_empty()));
-                        let cid_valid = initial_scid_valid
-                            && preferred_address_valid
-                            && match self.role {
-                                Role::Client => {
-                                    tp.original_destination_connection_id.as_deref()
-                                        == Some(self.initial_dcid.as_slice())
-                                        && match &self.retry_scid {
-                                            Some(expected) => {
-                                                tp.retry_source_connection_id.as_deref()
-                                                    == Some(expected.as_slice())
-                                            }
-                                            None => tp.retry_source_connection_id.is_none(),
-                                        }
-                                }
-                                Role::Server => {
-                                    tp.original_destination_connection_id.is_none()
-                                        && tp.retry_source_connection_id.is_none()
-                                        && tp.stateless_reset_token.is_none()
-                                }
-                            };
-                        if !cid_valid {
-                            self.note_diagnostic(QuicDiagnostic::TransportParameters);
-                            self.close_on_error(
-                                TRANSPORT_PARAMETER_ERROR,
-                                QuicDiagnostic::TransportParameters,
-                            );
-                            return;
-                        }
-                        self.peer_max_data = tp.initial_max_data;
-                        self.peer_max_streams_bidi = tp.initial_max_streams_bidi;
-                        self.peer_max_streams_uni = tp.initial_max_streams_uni;
-                        self.send_streams.limits_changed(
-                            tp.initial_max_streams_bidi,
-                            tp.initial_max_streams_uni,
-                        );
-                        self.end_abandoned();
-                        self.peer_reset_token = tp.stateless_reset_token;
-                        self.peer_cids = vec![PeerCid {
-                            sequence: 0,
-                            cid: self.remote_cid.clone(),
-                            reset_token: tp.stateless_reset_token,
-                        }];
-                        if let Some(address) = &tp.preferred_address {
-                            self.peer_cids.push(PeerCid {
-                                sequence: 1,
-                                cid: address.cid.clone(),
-                                reset_token: Some(address.reset_token),
-                            });
-                        }
-                        self.peer_tp = Some(tp);
+        for output in tls.take_output() {
+            match output {
+                Output::Secrets(secrets) => self.install_secrets(secrets),
+                Output::Send(level, data) => {
+                    // The hello that answers a HelloRetryRequest offers no early data.
+                    if level == Level::Initial && self.can_send_early() {
+                        self.on_early_data_refused();
                     }
-                    None => {
-                        self.note_diagnostic(QuicDiagnostic::TransportParameters);
-                        self.close_on_error(
-                            TRANSPORT_PARAMETER_ERROR,
-                            QuicDiagnostic::TransportParameters,
-                        );
-                        return;
+                    let space = &mut self.spaces[level_space(level)];
+                    if !space.discarded {
+                        space.out_crypto.extend_from_slice(&data);
                     }
                 }
             }
+        }
+        if let Some(early) = tls.take_early_secret() {
+            let keys = Suite::from_tls(early.suite).map(|suite| suite.keys(&early.secret));
+            match self.role {
+                Role::Client => self.early_send_keys = keys,
+                Role::Server => self.early_recv_keys = keys,
+            }
+        }
+        if self.peer_tp.is_none()
+            && tls
+                .peer_transport_params()
+                .is_some_and(|raw| !self.accept_transport_params(raw))
+        {
+            self.note_diagnostic(QuicDiagnostic::TransportParameters);
+            self.close_on_error(
+                TRANSPORT_PARAMETER_ERROR,
+                QuicDiagnostic::TransportParameters,
+            );
+            return;
         }
         if self.alpn.is_none() {
-            self.alpn = alpn;
+            self.alpn = tls.alpn().map(<[u8]>::to_vec);
         }
-        if complete && !self.handshake_complete {
-            self.handshake_complete = true;
-            self.handshake_resumed = resumed;
-            self.handshake_early_accepted = early_accepted;
-            self.client_auth_identity = client_identity.map(Arc::from);
+        if tls.is_complete() && !self.handshake_complete {
+            self.on_handshake_complete(&tls);
+        }
+        // A server's has nothing left to do, as QUIC does not use TLS KeyUpdate, and would hold
+        // its memory for as long as the connection idles.
+        if self.role == Role::Client || !self.handshake_complete {
+            self.tls = Some(tls);
+        }
+    }
 
-            if self.role == Role::Server {
-                // Under RFC 9001 a server's handshake is confirmed when it completes; the client's
-                // is confirmed when it receives this HANDSHAKE_DONE.
-                self.handshake_confirmed = true;
-                self.out_frames_app.push(Frame::HandshakeDone);
-                // A QUIC server does not use TLS KeyUpdate, and the output, including
-                // NewSessionTicket, and the handshake result have been moved out above. There is no
-                // reason to keep a state machine holding the transcript, the ClientHello, and mTLS
-                // certificates for the connection's idle lifetime.
-                self.tls_server = None;
+    /// False when the parameters are malformed or do not go with this handshake.
+    fn accept_transport_params(&mut self, raw: &[u8]) -> bool {
+        let Some(tp) = TransportParams::decode(raw).filter(|tp| self.goes_with_handshake(tp))
+        else {
+            return false;
+        };
+        self.peer_max_data = tp.initial_max_data;
+        self.peer_max_streams_bidi = tp.initial_max_streams_bidi;
+        self.peer_max_streams_uni = tp.initial_max_streams_uni;
+        self.send_streams
+            .limits_changed(tp.initial_max_streams_bidi, tp.initial_max_streams_uni);
+        self.end_abandoned();
+        self.peer_reset_token = tp.stateless_reset_token;
+        self.peer_cids = vec![PeerCid {
+            sequence: 0,
+            cid: self.remote_cid.clone(),
+            reset_token: tp.stateless_reset_token,
+        }];
+        if let Some(address) = &tp.preferred_address {
+            self.peer_cids.push(PeerCid {
+                sequence: 1,
+                cid: address.cid.clone(),
+                reset_token: Some(address.reset_token),
+            });
+        }
+        self.peer_tp = Some(tp);
+        true
+    }
+
+    /// Whether `tp` names the connection IDs this handshake used, which RFC 9000 authenticates that
+    /// way, and holds nothing its sender may not send. Only a server sends a preferred address, and
+    /// not one using a zero-length connection ID.
+    fn goes_with_handshake(&self, tp: &TransportParams) -> bool {
+        let Some(scid) = &tp.initial_source_connection_id else {
+            return false;
+        };
+        if self.peer_initial_scid.as_ref() != Some(scid) {
+            return false;
+        }
+        match self.role {
+            Role::Client => {
+                tp.original_destination_connection_id.as_ref() == Some(&self.initial_dcid)
+                    && tp.retry_source_connection_id == self.retry_scid
+                    && (tp.preferred_address.is_none() || !scid.is_empty())
             }
-            if self.role == Role::Client {
-                if self.early_sent && !early_accepted {
-                    let rejected = std::mem::take(&mut self.spaces[APP].sent);
-                    self.leave_flight(rejected.in_flight());
-                    self.spaces[APP].rtx.clear();
-                    self.out_frames_early.clear();
-                    self.out_frames_app.append(&mut self.early_backup);
-                } else {
-                    self.out_frames_app.append(&mut self.out_frames_early);
-                    self.early_backup.clear();
-                }
-                self.early_send_keys = None;
+            Role::Server => {
+                tp.original_destination_connection_id.is_none()
+                    && tp.retry_source_connection_id.is_none()
+                    && tp.stateless_reset_token.is_none()
+                    && tp.preferred_address.is_none()
             }
         }
+    }
+
+    fn on_handshake_complete(&mut self, tls: &Handshake) {
+        self.handshake_complete = true;
+        self.handshake_resumed = tls.is_resumed();
+        self.handshake_early_accepted = tls.early_data_accepted();
+        self.client_auth_identity = tls.client_auth_identity().map(Arc::from);
+        if self.role == Role::Server {
+            // Under RFC 9001 a server's handshake is confirmed when it completes; the client's is
+            // confirmed when it receives this HANDSHAKE_DONE.
+            self.handshake_confirmed = true;
+            self.out_frames_app.push(Frame::HandshakeDone);
+            return;
+        }
+        if self.handshake_early_accepted {
+            self.out_frames_app.append(&mut self.out_frames_early);
+            self.early_backup.clear();
+            self.early_send_keys = None;
+        } else {
+            self.on_early_data_refused();
+        }
+    }
+
+    /// Before the 1-RTT keys, so all the application space sent so far is early data.
+    fn on_early_data_refused(&mut self) {
+        let refused = std::mem::take(&mut self.spaces[APP].sent);
+        self.leave_flight(refused.in_flight());
+        self.spaces[APP].rtx.clear();
+        self.out_frames_early.clear();
+        self.out_frames_app.append(&mut self.early_backup);
+        self.early_send_keys = None;
     }
 
     /// Tls when TLS refuses the data. The server drops its state machine once the handshake ends,
     /// so handshake data after that is an unexpected message.
     ///
-    /// Frame when bytes of the same level remain after a message that changes the receive level,
-    /// the PROTOCOL_VIOLATION of RFC 9001. Checked here because the server drops its state machine
-    /// in pump_tls.
+    /// Frame when bytes remain behind a message that ends its flight, the PROTOCOL_VIOLATION of RFC
+    /// 9001. Checked here because the server drops its state machine in pump_tls.
     fn tls_provide(&mut self, level: Level, data: &[u8]) -> Result<(), QuicError> {
-        let provided = match self.role {
-            Role::Server => self.tls_server.as_mut().map(|e| e.provide(level, data)),
-            Role::Client => self.tls_client.as_mut().map(|e| e.provide(level, data)),
+        let Some(tls) = &mut self.tls else {
+            return Err(QuicError::Tls(TlsError::UnexpectedMessage));
         };
-        provided
-            .unwrap_or(Err(TlsError::UnexpectedMessage))
-            .map_err(QuicError::Tls)?;
-        if self.tls_receive_level() != level && self.tls_has_unconsumed_input() {
+        tls.provide(level, data).map_err(QuicError::Tls)?;
+        if tls.has_unconsumed_input() {
             return Err(QuicError::Frame);
         }
         self.pump_tls();
         Ok(())
     }
 
-    fn has_tls_engine(&self) -> bool {
-        match self.role {
-            Role::Server => self.tls_server.is_some(),
-            Role::Client => self.tls_client.is_some(),
-        }
-    }
-
     /// The server creates its TLS state machine at the first Initial and drops it when the
     /// handshake ends: before that it waits for a ClientHello, after it sits at the application
     /// level.
     fn tls_receive_level(&self) -> Level {
-        match self.role {
-            Role::Server => match &self.tls_server {
-                Some(engine) => engine.receive_level(),
-                None if self.handshake_complete => Level::Application,
-                None => Level::Initial,
-            },
-            Role::Client => self
-                .tls_client
-                .as_ref()
-                .map_or(Level::Application, ClientHandshake::receive_level),
-        }
-    }
-
-    fn tls_has_unconsumed_input(&self) -> bool {
-        match self.role {
-            Role::Server => self
-                .tls_server
-                .as_ref()
-                .is_some_and(ServerHandshake::has_unconsumed_input),
-            Role::Client => self
-                .tls_client
-                .as_ref()
-                .is_some_and(ClientHandshake::has_unconsumed_input),
+        match &self.tls {
+            Some(tls) => tls.receive_level(),
+            None if self.handshake_complete => Level::Application,
+            None => Level::Initial,
         }
     }
 
@@ -326,7 +255,7 @@ impl Connection {
             }
             return Ok(());
         }
-        if space == current && !self.has_tls_engine() {
+        if space == current && self.tls.is_none() {
             return Err(QuicError::Tls(TlsError::UnexpectedMessage));
         }
         self.spaces[space].crypto_in.push(offset, data)?;
@@ -358,14 +287,6 @@ impl Connection {
             }
         }
         Ok(())
-    }
-
-    pub(super) fn decode_peer_transport_params(&mut self, raw: &[u8]) -> Option<TransportParams> {
-        let decoded = TransportParams::decode(raw);
-        if decoded.is_none() {
-            self.note_diagnostic(QuicDiagnostic::TransportParameters);
-        }
-        decoded
     }
 
     pub fn can_send_early(&self) -> bool {
@@ -400,45 +321,28 @@ impl Connection {
     }
 
     pub fn is_resumed(&self) -> bool {
-        if self.handshake_complete {
-            self.handshake_resumed
-        } else {
-            match self.role {
-                Role::Client => self.tls_client.as_ref().is_some_and(|e| e.is_resumed()),
-                Role::Server => self.tls_server.as_ref().is_some_and(|e| e.is_resumed()),
-            }
+        match &self.tls {
+            Some(tls) => tls.is_resumed(),
+            None => self.handshake_resumed,
         }
     }
 
     /// Rejected early data has to be resent.
     pub fn early_data_accepted(&self) -> bool {
-        if self.handshake_complete {
-            self.handshake_early_accepted
-        } else {
-            match self.role {
-                Role::Client => self
-                    .tls_client
-                    .as_ref()
-                    .is_some_and(|e| e.early_data_accepted()),
-                Role::Server => self
-                    .tls_server
-                    .as_ref()
-                    .is_some_and(|e| e.early_data_accepted()),
-            }
+        match &self.tls {
+            Some(tls) => tls.early_data_accepted(),
+            None => self.handshake_early_accepted,
         }
     }
 
     /// For resuming the next connection: the session from the newest ticket since the last call.
     pub fn take_new_session(&mut self) -> Option<onetdns_tls::TlsSession> {
-        self.tls_client.as_mut()?.take_session()
+        self.tls.as_mut()?.take_session()
     }
 
     /// Empty on a server-side connection.
     pub fn verified_chain(&self) -> &[onetdns_tls::X509] {
-        match self.tls_client.as_ref() {
-            Some(e) => e.verified_chain(),
-            None => &[],
-        }
+        self.tls.as_ref().map_or(&[], |tls| tls.verified_chain())
     }
 }
 

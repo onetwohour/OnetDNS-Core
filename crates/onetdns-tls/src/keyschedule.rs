@@ -6,6 +6,7 @@
 
 use hmac::Mac;
 
+use crate::handshake::HandshakeMsg;
 use crate::msg::consts;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -159,43 +160,61 @@ pub fn finished_verify_data(hash: Hash, finished_key: &[u8], transcript_hash: &[
     }
 }
 
-pub struct Transcript {
-    hash: Hash,
-    data: Vec<u8>,
+/// The running hash of the handshake messages, so none of them is kept.
+#[derive(Clone)]
+pub struct Transcript(Running);
+
+#[derive(Clone)]
+enum Running {
+    Sha256(sha2::Sha256),
+    Sha384(sha2::Sha384),
 }
 
 impl Transcript {
     pub fn new(hash: Hash) -> Self {
-        Self {
-            hash,
-            data: Vec::new(),
-        }
+        use sha2::Digest as _;
+        Self(match hash {
+            Hash::Sha256 => Running::Sha256(sha2::Sha256::new()),
+            Hash::Sha384 => Running::Sha384(sha2::Sha384::new()),
+        })
     }
 
-    pub(crate) fn retained_payload_bytes(&self) -> usize {
-        self.data.capacity()
+    pub(crate) fn algorithm(&self) -> Hash {
+        match &self.0 {
+            Running::Sha256(_) => Hash::Sha256,
+            Running::Sha384(_) => Hash::Sha384,
+        }
     }
 
     /// Wire bytes as is.
     pub fn update(&mut self, msg_wire: &[u8]) {
-        self.data.extend_from_slice(msg_wire);
+        use sha2::Digest as _;
+        match &mut self.0 {
+            Running::Sha256(running) => running.update(msg_wire),
+            Running::Sha384(running) => running.update(msg_wire),
+        }
+    }
+
+    pub(crate) fn add(&mut self, message: &HandshakeMsg) {
+        self.update(&message.header());
+        self.update(&message.body);
     }
 
     pub fn hash(&self) -> Vec<u8> {
-        self.hash.digest(&self.data)
-    }
-
-    pub fn as_bytes(&self) -> &[u8] {
-        &self.data
+        use sha2::Digest as _;
+        match &self.0 {
+            Running::Sha256(running) => running.clone().finalize().to_vec(),
+            Running::Sha384(running) => running.clone().finalize().to_vec(),
+        }
     }
 
     /// Required when the server sends HelloRetryRequest; keeping the original would split the two
     /// sides' transcripts.
     pub fn replace_with_message_hash(&mut self) {
-        let ch_hash = self.hash.digest(&self.data);
-        let mut synthetic = vec![254u8, 0x00, 0x00, ch_hash.len() as u8];
-        synthetic.extend_from_slice(&ch_hash);
-        self.data = synthetic;
+        let first_hello = self.hash();
+        *self = Self::new(self.algorithm());
+        self.update(&[254, 0, 0, first_hello.len() as u8]);
+        self.update(&first_hello);
     }
 }
 

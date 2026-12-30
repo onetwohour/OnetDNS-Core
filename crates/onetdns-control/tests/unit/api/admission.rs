@@ -100,7 +100,7 @@ mod slow_reader {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    use crate::api::testing::test_certificate;
+    use crate::api::testing::{https_client, test_certificate};
 
     /// Reads 256 KiB every 25 ms until `done`: often enough that no single write waits long,
     /// slowly enough that a 64 MiB response takes seconds. Only a deadline on the whole
@@ -146,21 +146,12 @@ mod slow_reader {
         let done = Arc::new(AtomicBool::new(false));
         let client_done = done.clone();
         let client = std::thread::spawn(move || {
-            let config = onetdns_tls::ClientConfig {
-                server_name: "admin.example.com".to_string(),
-                verify_name: true,
-                roots: None,
-                insecure_verifier: Some(
-                    onetdns_tls::InsecureVerifier::dangerously_disable_certificate_verification(),
-                ),
-                ..Default::default()
-            };
-            onetdns_tls::client_handshake(&mut tcp, &config).expect("TLS 핸드셰이크");
+            onetdns_tls::client_handshake(&mut tcp, https_client()).expect("TLS 핸드셰이크");
             read_slowly(tcp, client_done);
         });
         let (mut server, _) = listener.accept().unwrap();
-        let conn = onetdns_tls::server_handshake(&mut server, &test_certificate())
-            .expect("TLS 핸드셰이크");
+        let conn =
+            onetdns_tls::server_handshake(&mut server, test_certificate()).expect("TLS 핸드셰이크");
         assert_write_ends_by_its_deadline(SharedTcp::new(server).with_tls(conn, &[]), &done);
         client.join().unwrap();
     }

@@ -1,6 +1,6 @@
 use super::*;
-use crate::config::{ClientConfig, InsecureVerifier, ServerConfig};
 use crate::conn::{client_handshake, server_handshake};
+use crate::testing::{insecure_test_client, self_signed_server};
 use std::net::{TcpListener, TcpStream};
 
 use onetdns_core::test_sockets::{deadline_accept, deadline_connect};
@@ -27,28 +27,17 @@ impl Write for Socket {
 
 /// A server stream and the client end with its TLS connection.
 fn connected() -> (SharedTlsStream<Socket>, TcpStream, TlsConnection) {
-    let ck = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
-    let config = ServerConfig::from_pkcs8(
-        ck.cert.der().as_ref().to_vec(),
-        &ck.key_pair.serialize_der(),
-    )
-    .unwrap();
+    let config = Arc::new(self_signed_server("localhost"));
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let server = std::thread::spawn(move || {
         let mut socket = deadline_accept(&listener);
-        let conn = server_handshake(&mut socket, &config).expect("서버 핸드셰이크");
+        let conn = server_handshake(&mut socket, config).expect("서버 핸드셰이크");
         SharedTlsStream::new(conn, Socket(Arc::new(socket)), &[])
     });
     let mut client = deadline_connect(addr);
-    let config = ClientConfig {
-        server_name: "localhost".to_string(),
-        verify_name: true,
-        roots: None,
-        insecure_verifier: Some(InsecureVerifier::dangerously_disable_certificate_verification()),
-        ..Default::default()
-    };
-    let conn = client_handshake(&mut client, &config).expect("클라이언트 핸드셰이크");
+    let config = insecure_test_client("localhost");
+    let conn = client_handshake(&mut client, config).expect("클라이언트 핸드셰이크");
     (server.join().unwrap(), client, conn)
 }
 

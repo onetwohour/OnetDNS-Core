@@ -1,13 +1,14 @@
-//! A test client, RSA and ML-DSA certificates, AEAD output and handshake flights the tests of
-//! several modules share.
+//! Configurations, certificates, AEAD output and handshake flights the tests of several modules
+//! share.
 
 use onetdns_core::ml_dsa::ParameterSet;
 use onetdns_core::rsa::RsaHash;
 
 use crate::aead::Aead;
-use crate::config::{ClientConfig, InsecureVerifier};
+use crate::config::{ClientConfig, InsecureVerifier, ServerConfig};
 use crate::handshake::HandshakeMsg;
-use crate::msg::consts;
+use crate::msg::{consts, Extension};
+use crate::TlsError;
 
 thread_local! {
     pub(crate) static SIGNATURE_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -22,6 +23,30 @@ pub(crate) fn handshake_messages(mut flight: &[u8]) -> Vec<HandshakeMsg> {
     }
     assert!(flight.is_empty(), "끝에 온전하지 않은 메시지가 남았습니다");
     messages
+}
+
+/// Puts `with` in the place of the extension of its type.
+pub(crate) fn replace_extension(extensions: &mut [Extension], with: Extension) {
+    let at = extensions
+        .iter()
+        .position(|extension| extension.ext_type == with.ext_type);
+    extensions[at.unwrap()] = with;
+}
+
+/// What `seal` appends behind the bytes already in its buffer, which it leaves alone. A refusal
+/// appends nothing.
+pub(crate) fn appended(
+    seal: impl FnOnce(&mut Vec<u8>) -> Result<(), TlsError>,
+) -> Result<Vec<u8>, TlsError> {
+    let mut out = vec![0xee; 3];
+    let result = seal(&mut out);
+    let sealed = out.split_off(3);
+    assert_eq!(out, [0xee; 3]);
+    assert!(
+        result.is_ok() || sealed.is_empty(),
+        "거절한 레코드가 버퍼에 남았습니다"
+    );
+    result.map(|()| sealed)
 }
 
 /// What the AEAD crates' own allocating interface makes, to check the in-place sealing against.
@@ -55,6 +80,28 @@ pub(crate) fn insecure_test_client(server_name: &str) -> ClientConfig {
         insecure_verifier: Some(InsecureVerifier::dangerously_disable_certificate_verification()),
         ..Default::default()
     }
+}
+
+pub(crate) fn self_signed_server(name: &str) -> ServerConfig {
+    let ck = rcgen::generate_simple_self_signed(vec![name.to_string()]).unwrap();
+    ServerConfig::from_pkcs8(ck.cert.der().to_vec(), &ck.key_pair.serialize_der()).unwrap()
+}
+
+/// A CA, the leaf it issued for `name`, and the key of the leaf. The CA is called after the leaf.
+pub(crate) fn issued_certificate(name: &str) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, KeyPair};
+    let ca_key = KeyPair::generate().unwrap();
+    let mut ca = CertificateParams::new(Vec::<String>::new()).unwrap();
+    ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    ca.distinguished_name
+        .push(DnType::CommonName, format!("{name} CA"));
+    let ca = ca.self_signed(&ca_key).unwrap();
+    let key = KeyPair::generate().unwrap();
+    let leaf = CertificateParams::new(vec![name.to_string()])
+        .unwrap()
+        .signed_by(&key, &ca, &ca_key)
+        .unwrap();
+    (ca.der().to_vec(), leaf.der().to_vec(), key.serialize_der())
 }
 
 pub(crate) fn der_tlv(tag: u8, content: &[u8]) -> Vec<u8> {

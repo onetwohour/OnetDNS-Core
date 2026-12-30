@@ -80,7 +80,7 @@ fn tls_upstream(
             accepted.fetch_add(1, Ordering::Relaxed);
             let (config, serve, done) = (config.clone(), serve.clone(), done.clone());
             std::thread::spawn(move || {
-                if let Ok(conn) = server_handshake(&mut stream, &config) {
+                if let Ok(conn) = server_handshake(&mut stream, config) {
                     serve(conn, stream);
                     let _ = done.send(());
                 }

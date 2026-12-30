@@ -2,6 +2,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use onetdns_http2::{H2Client, H2Error};
@@ -96,7 +97,7 @@ pub(crate) fn exchange(
     wire: &[u8],
     request: &Message,
     timeout: Duration,
-    trust: &TrustStore,
+    trust: &Arc<TrustStore>,
 ) -> Result<Message, ForwardError> {
     let deadline = crate::deadline::deadline_after(timeout);
     with_pooled(endpoint, server_name, path, deadline, trust, |conn| {
@@ -112,7 +113,7 @@ pub(crate) fn with_pooled<T>(
     server_name: &str,
     path: &str,
     deadline: Instant,
-    trust: &TrustStore,
+    trust: &Arc<TrustStore>,
     mut roundtrip: impl FnMut(&mut DohConn) -> Result<T, Lost>,
 ) -> Result<T, ForwardError> {
     POOL.with(|pool| {
@@ -188,12 +189,12 @@ pub(crate) fn connect_h2(
     endpoint: &Endpoint,
     server_name: &str,
     deadline: Instant,
-    trust: &TrustStore,
+    trust: &Arc<TrustStore>,
     key_exchange: KeyExchangePolicy,
     session: Option<TlsSession>,
 ) -> Result<DohConn, ConnectError> {
     let cfg = client_config(server_name, trust, key_exchange, session);
-    let (tcp, tls, rtt_hint) = connect_tls(endpoint, &cfg, &RevocationCheck::current(), deadline)?;
+    let (tcp, tls, rtt_hint) = connect_tls(endpoint, cfg, &RevocationCheck::current(), deadline)?;
     let client = H2Client::connect(TlsStream::new(tls, tcp)).map_err(|_| ConnectError::Preface)?;
     Ok(DohConn { client, rtt_hint })
 }
@@ -203,20 +204,20 @@ pub(crate) fn connect_h2(
 #[cfg(unix)]
 pub(crate) fn connect(
     key: &TlsKey,
-    trust: &TrustStore,
+    trust: &Arc<TrustStore>,
     revocation: &RevocationCheck,
     session: Option<TlsSession>,
     deadline: Instant,
 ) -> Result<crate::connect::Connected, ForwardError> {
     let (endpoint, server_name, scope) = key;
     let cfg = client_config(server_name, trust, scope.key_exchange(), session);
-    connect_tls(endpoint, &cfg, revocation, deadline)
+    connect_tls(endpoint, cfg, revocation, deadline)
         .map_err(|failure| forward_error(endpoint, server_name, failure.into()))
 }
 
 fn client_config(
     server_name: &str,
-    trust: &TrustStore,
+    trust: &Arc<TrustStore>,
     key_exchange: KeyExchangePolicy,
     session: Option<TlsSession>,
 ) -> ClientConfig {

@@ -1,7 +1,6 @@
 use super::*;
-use crate::aead::Aead;
-use crate::conn::testing::{encrypted_records, test_peer_crypto};
-use crate::keyschedule::{traffic_keys, Hash};
+use crate::conn::testing::{encrypted_records, records, test_peer_crypto};
+use crate::handshake::HandshakeType;
 
 #[test]
 /// Upper layers may treat only an EOF at a record boundary as a clean close; treating a
@@ -50,176 +49,97 @@ fn close_notify_is_distinct_from_fatal_alerts() {
 }
 
 #[test]
-fn encrypted_handshake_reader_rejects_unexpected_records() {
-    for (content_type, plaintext, expected) in [
-        (
-            ContentType::ApplicationData,
-            &b"x"[..],
-            TlsError::UnexpectedMessage,
-        ),
-        (
-            ContentType::Handshake,
-            &b""[..],
-            TlsError::UnexpectedMessage,
-        ),
-        (ContentType::Alert, &[1, 0, 1, 0][..], TlsError::Decode),
-        (
-            ContentType::Alert,
-            &[2, 42][..],
-            TlsError::PeerAlert {
-                level: 2,
-                description: 42,
-            },
-        ),
-    ] {
-        let mut reader = EncReader::new();
-        let secret = vec![0x42; Hash::Sha256.len()];
-        let (key, iv) = traffic_keys(Hash::Sha256, &secret, 16);
-        let mut crypto = RecordCrypto::new(Aead::Aes128Gcm, key, iv12(iv));
-        assert_eq!(
-            reader.next(
-                &mut encrypted_records(&[(content_type, plaintext)]),
-                &mut crypto,
-                &[HandshakeType::Finished]
-            ),
-            Err(expected)
-        );
-    }
-}
-
-#[test]
-/// A header the read does not take ends it before the next record, whose absence would
-/// otherwise show as Eof.
-fn a_refused_header_ends_the_read_before_the_next_record() {
-    for (header, expected) in [
-        (
-            [HandshakeType::Certificate.0, 0x10, 0, 0],
-            TlsError::UnexpectedMessage,
-        ),
-        ([HandshakeType::Finished.0, 0x10, 0, 0], TlsError::Decode),
-    ] {
-        let records = &[(ContentType::Handshake, &header[..])];
-        assert_eq!(
-            EncReader::new().next(
-                &mut encrypted_records(records),
-                &mut test_peer_crypto(),
-                &[HandshakeType::Finished]
-            ),
-            Err(expected.clone())
-        );
-        let mut plain = Vec::new();
-        write_plain_handshake(&mut plain, &header).unwrap();
-        assert_eq!(
-            PlainHsReader::new(false)
-                .next(&mut std::io::Cursor::new(plain), &[HandshakeType::Finished]),
-            Err(expected)
-        );
-    }
-}
-
-#[test]
-/// Before anything is sent the peer does not know the connection, so nothing is sent. I/O
-/// failures and peer alerts get no reply.
-fn handshake_failure_alert_follows_the_write_protection() {
-    let fail = |error: TlsError| {
-        move |_: &mut Vec<u8>, _: &mut HandshakeWrite| -> Result<TlsConnection, TlsError> {
-            Err(error)
-        }
+/// Alerts and a ChangeCipherSpec still count in plaintext, and handshake data does not.
+fn protected_handshake_data_comes_only_in_handshake_records() {
+    let sealed = |content_type, plaintext: &[u8]| {
+        TlsRecord::from_wire(encrypted_records(&[(content_type, plaintext)]).get_ref())
     };
-
-    let mut silent = Vec::new();
-    assert_eq!(
-        HandshakeWrite::Silent
-            .run(&mut silent, fail(TlsError::Decode))
-            .err(),
-        Some(TlsError::Decode)
-    );
-    assert!(silent.is_empty(), "아무것도 보내기 전에 경고를 보냈습니다");
-
-    let mut plain = Vec::new();
-    assert!(HandshakeWrite::Plain
-        .run(&mut plain, fail(TlsError::Decode))
-        .is_err());
-    assert_eq!(plain, [21, 3, 3, 0, 2, 2, 50]);
-
-    for error in [
-        TlsError::Io(std::io::ErrorKind::TimedOut),
-        TlsError::Eof,
-        TlsError::PeerAlert {
-            level: 2,
-            description: 40,
-        },
+    let handshake_failure = TlsError::PeerAlert {
+        level: 2,
+        description: 40,
+    };
+    for (record, expected) in [
+        (
+            sealed(ContentType::Handshake, b"x"),
+            Ok(Some(b"x".to_vec())),
+        ),
+        (
+            sealed(ContentType::Alert, &[1, ALERT_USER_CANCELED]),
+            Ok(None),
+        ),
+        (
+            sealed(ContentType::Handshake, b""),
+            Err(TlsError::UnexpectedMessage),
+        ),
+        (
+            sealed(ContentType::ApplicationData, b"x"),
+            Err(TlsError::UnexpectedMessage),
+        ),
+        (
+            sealed(ContentType::Alert, &[1, 0, 1, 0]),
+            Err(TlsError::Decode),
+        ),
+        (
+            sealed(ContentType::Alert, &[2, 40]),
+            Err(handshake_failure.clone()),
+        ),
+        (
+            TlsRecord::new(ContentType::Alert, vec![1, ALERT_USER_CANCELED]),
+            Ok(None),
+        ),
+        (
+            TlsRecord::new(ContentType::Alert, vec![2, 40]),
+            Err(handshake_failure),
+        ),
+        (
+            TlsRecord::new(ContentType::ChangeCipherSpec, vec![1]),
+            Ok(None),
+        ),
+        (
+            TlsRecord::new(ContentType::Handshake, vec![1]),
+            Err(TlsError::UnexpectedMessage),
+        ),
     ] {
-        let mut quiet = Vec::new();
-        assert!(HandshakeWrite::Plain
-            .run(&mut quiet, fail(error.clone()))
-            .is_err());
-        assert!(quiet.is_empty(), "{error:?} 에 경고로 답했습니다");
+        assert_eq!(
+            protected_data(record.clone(), &mut test_peer_crypto()),
+            expected,
+            "{record:?}"
+        );
     }
+}
 
-    let protected = HandshakeWrite::Protected(RecordLayer::Tls13(test_peer_crypto()));
-    let mut sealed = Vec::new();
-    assert!(protected.run(&mut sealed, fail(TlsError::BadCert)).is_err());
-    let record = read_record(&mut sealed.as_slice()).unwrap();
+#[test]
+fn a_message_before_a_key_change_fills_its_record() {
+    let finished = HandshakeMsg::new(HandshakeType::Finished, vec![1; 12]).encode();
+    assert!(parse_exact_handshake(&finished).is_ok());
     assert_eq!(
-        record.content_type,
-        ContentType::ApplicationData,
-        "키를 바꾼 뒤의 경고를 평문으로 보냈습니다"
+        parse_exact_handshake(&finished[..finished.len() - 1]),
+        Err(TlsError::Decode)
     );
     assert_eq!(
-        test_peer_crypto().open(record),
-        Ok((ContentType::Alert, vec![2, 42]))
+        parse_exact_handshake(&[&finished[..], &[0]].concat()),
+        Err(TlsError::UnexpectedMessage)
     );
 }
 
 #[test]
-fn plaintext_handshake_is_fragmented_at_the_record_limit() {
-    let payload = vec![0x5a; MAX_FRAGMENT + 17];
-    let mut wire = Vec::new();
-    write_plain_handshake(&mut wire, &payload).unwrap();
-
-    let mut decoded = Vec::new();
-    let mut records = 0;
-    while !wire.is_empty() {
-        let (record, consumed) = TlsRecord::parse(&wire).unwrap().unwrap();
-        assert_eq!(record.content_type, ContentType::Handshake);
-        assert!(record.fragment.len() <= MAX_FRAGMENT);
-        decoded.extend_from_slice(&record.fragment);
-        wire.drain(..consumed);
-        records += 1;
+fn handshake_data_is_split_at_the_record_limit() {
+    let data = vec![0x5a; MAX_FRAGMENT + 17];
+    let protected = RecordLayer::Tls13(test_peer_crypto());
+    for (mut write, mut read) in [(None, None), (Some(protected), Some(test_peer_crypto()))] {
+        let mut wire = Vec::new();
+        seal(&mut write, ContentType::Handshake, &data, &mut wire).unwrap();
+        let fragments: Vec<Vec<u8>> = records(&wire)
+            .into_iter()
+            .map(|record| match &mut read {
+                Some(read) => protected_data(record, read).unwrap().unwrap(),
+                None => plain_data(record, false).unwrap().unwrap(),
+            })
+            .collect();
+        let lengths: Vec<usize> = fragments.iter().map(Vec::len).collect();
+        assert_eq!(lengths, [MAX_FRAGMENT, 17]);
+        assert_eq!(fragments.concat(), data);
     }
-    assert_eq!(decoded, payload);
-    assert_eq!(records, 2);
-}
-
-#[test]
-fn encrypted_handshake_is_fragmented_at_the_record_limit() {
-    let key = vec![0x33; 16];
-    let iv = [0x44; 12];
-    let message = HandshakeMsg::new(HandshakeType::Certificate, vec![0x5a; MAX_FRAGMENT + 17]);
-    let expected = message.encode();
-    let mut sender = HandshakeWrite::Protected(RecordLayer::Tls13(RecordCrypto::new(
-        Aead::Aes128Gcm,
-        key.clone(),
-        iv,
-    )));
-    let mut wire = Vec::new();
-    sender.send(&mut wire, &expected).unwrap();
-
-    let mut receiver = RecordCrypto::new(Aead::Aes128Gcm, key, iv);
-    let mut decoded = Vec::new();
-    let mut records = 0;
-    while !wire.is_empty() {
-        let (record, consumed) = TlsRecord::parse(&wire).unwrap().unwrap();
-        let (content_type, fragment) = receiver.open(record).unwrap();
-        assert_eq!(content_type, ContentType::Handshake);
-        assert!(fragment.len() <= MAX_FRAGMENT);
-        decoded.extend_from_slice(&fragment);
-        wire.drain(..consumed);
-        records += 1;
-    }
-    assert_eq!(decoded, expected);
-    assert_eq!(records, 2);
 }
 
 #[test]

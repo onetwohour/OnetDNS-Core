@@ -133,25 +133,6 @@ pub struct ClientHello {
 }
 
 impl ClientHello {
-    pub(crate) fn retained_payload_bytes(&self) -> usize {
-        self.session_id
-            .capacity()
-            .saturating_add(
-                self.cipher_suites
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<u16>()),
-            )
-            .saturating_add(self.compression_methods.capacity())
-            .saturating_add(
-                self.extensions
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<Extension>()),
-            )
-            .saturating_add(self.extensions.iter().fold(0usize, |total, extension| {
-                total.saturating_add(extension.data.capacity())
-            }))
-    }
-
     /// Follows RFC 8446: with supported_versions, only that list counts and legacy_version is
     /// ignored; without it, a legacy_version of 1.2 or higher offers 1.2. A legacy_version of
     /// 0x0304 without the extension still gets a 1.2 answer. ProtocolVersion when legacy_version is
@@ -232,67 +213,6 @@ impl ClientHello {
 
     pub(crate) fn offers_signature_scheme(&self, scheme: u16) -> bool {
         self.signature_algorithms().contains(&scheme)
-    }
-
-    /// Whether the second ClientHello after a HelloRetryRequest changed only what is allowed.
-    pub(crate) fn is_valid_retry_of(&self, first: &ClientHello) -> bool {
-        if self.legacy_version != first.legacy_version
-            || self.random != first.random
-            || self.session_id != first.session_id
-            || self.cipher_suites != first.cipher_suites
-            || self.compression_methods != first.compression_methods
-            || self.ext(EXT_EARLY_DATA).is_some()
-        {
-            return false;
-        }
-
-        let unchanged = |extension: &Extension, other: &ClientHello| {
-            other
-                .ext(extension.ext_type)
-                .is_some_and(|candidate| candidate.data == extension.data)
-        };
-        for extension in &first.extensions {
-            if !matches!(
-                extension.ext_type,
-                EXT_KEY_SHARE | EXT_COOKIE | EXT_EARLY_DATA | EXT_PRE_SHARED_KEY
-            ) && !unchanged(extension, self)
-            {
-                return false;
-            }
-        }
-        for extension in &self.extensions {
-            if !matches!(
-                extension.ext_type,
-                EXT_KEY_SHARE | EXT_COOKIE | EXT_PRE_SHARED_KEY
-            ) && !unchanged(extension, first)
-            {
-                return false;
-            }
-        }
-
-        let first_psks = first
-            .ext(EXT_PRE_SHARED_KEY)
-            .map(Extension::as_pre_shared_key_client);
-        let retry_psks = self
-            .ext(EXT_PRE_SHARED_KEY)
-            .map(Extension::as_pre_shared_key_client);
-        match (first_psks, retry_psks) {
-            (Some(None), _) | (_, Some(None)) | (None, Some(Some(_))) => false,
-            (_, None) => true,
-            (Some(Some((first_ids, _))), Some(Some((retry_ids, _)))) => {
-                let mut remaining = first_ids.as_slice();
-                retry_ids.into_iter().all(|(retry_id, _)| {
-                    let Some(position) = remaining
-                        .iter()
-                        .position(|(first_id, _)| *first_id == retry_id)
-                    else {
-                        return false;
-                    };
-                    remaining = &remaining[position + 1..];
-                    true
-                })
-            }
-        }
     }
 
     /// Rejects the whole hello when an extension this stack interprets is malformed. Treating it as

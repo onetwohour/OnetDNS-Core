@@ -3,6 +3,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use onetdns_proto::Message;
@@ -77,7 +78,7 @@ pub(crate) fn exchange(
     wire_id: u16,
     request: &Message,
     timeout: Duration,
-    trust: &TrustStore,
+    trust: &Arc<TrustStore>,
 ) -> Result<Message, ForwardError> {
     let deadline = crate::deadline::deadline_after(timeout);
     POOL.with(|pool| {
@@ -130,7 +131,7 @@ pub(crate) fn exchange(
 /// Connects to the DoT server `key` names as [`connect_tls`] does.
 pub(crate) fn connect(
     key: &TlsKey,
-    trust: &TrustStore,
+    trust: &Arc<TrustStore>,
     revocation: &RevocationCheck,
     session: Option<TlsSession>,
     deadline: Instant,
@@ -145,7 +146,7 @@ pub(crate) fn connect(
         key_exchange: scope.key_exchange(),
         ..Default::default()
     };
-    connect_tls(endpoint, &cfg, revocation, deadline).map_err(|failure| match failure {
+    connect_tls(endpoint, cfg, revocation, deadline).map_err(|failure| match failure {
         TlsFailure::Handshake(e) => {
             crate::note_upstream_connect_failure("dot", endpoint, server_name, &e);
             ForwardError::Io(format!("DoT handshake failed: {e}"))

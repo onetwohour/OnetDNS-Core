@@ -1,17 +1,11 @@
-//! Trust in TLS upstreams: the system roots, the revocation hook run after each handshake, the key
-//! exchange policy, and the scope that ties cached connections to them.
+//! Trust in TLS upstreams: the revocation hook run after each handshake, the key exchange policy,
+//! and the scope that ties cached connections to them and to the trust store.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use onetdns_tls::{KeyExchangePolicy, TrustStore};
 
 use crate::ForwardError;
-
-/// Read once and shared by every TLS upstream.
-pub(crate) fn system_trust() -> &'static Arc<TrustStore> {
-    static S: OnceLock<Arc<TrustStore>> = OnceLock::new();
-    S.get_or_init(|| Arc::new(TrustStore::system()))
-}
 
 type RevocationHook = Arc<dyn Fn(&[onetdns_tls::X509], &str) -> Result<(), String> + Send + Sync>;
 

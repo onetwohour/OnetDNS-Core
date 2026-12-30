@@ -1,5 +1,5 @@
-//! TLS 1.3 choices conn and engine make alike: suites, groups, signature schemes, key shares, and
-//! resumption, and the server hellos that carry them.
+//! What the handshake settles: suites, groups, signature schemes, key shares, and resumption, and
+//! the TLS 1.3 server hellos that carry them.
 
 use zeroize::Zeroizing;
 
@@ -80,6 +80,14 @@ pub(crate) fn new_key_exchange(group: u16) -> Result<KeyExchange, TlsError> {
     KeyExchange::from_seed(group, &*seed).ok_or(TlsError::Internal)
 }
 
+/// This side's share answering `peer`, the peer's in `group`, and the secret agreed.
+/// `IllegalParameter` when `peer` is malformed.
+pub(crate) fn respond(group: u16, peer: &[u8]) -> Result<(Vec<u8>, Zeroizing<Vec<u8>>), TlsError> {
+    let mut seed = Zeroizing::new([0u8; crate::kx::SEED_LEN]);
+    fill_random(&mut *seed);
+    KeyExchange::respond(group, peer, &*seed).ok_or(TlsError::IllegalParameter)
+}
+
 /// The ServerHello answering `hello` with `suite` and a key share agreed with `client_share`, the
 /// client's share in `group`, and the shared secret. With `resumed` it accepts the client's first
 /// PSK. `IllegalParameter` for a malformed client share.
@@ -90,10 +98,7 @@ pub(crate) fn server_hello(
     client_share: &[u8],
     resumed: bool,
 ) -> Result<(HandshakeMsg, Zeroizing<Vec<u8>>), TlsError> {
-    let mut seed = Zeroizing::new([0u8; crate::kx::SEED_LEN]);
-    fill_random(&mut *seed);
-    let (share, secret) =
-        KeyExchange::respond(group, client_share, &*seed).ok_or(TlsError::IllegalParameter)?;
+    let (share, secret) = respond(group, client_share)?;
     let mut extensions = vec![
         Extension::supported_versions_server(TLS13),
         Extension::key_share_server(group, &share),
@@ -111,14 +116,8 @@ pub(crate) fn server_hello(
     Ok((reply.to_handshake(), secret))
 }
 
-/// Asks the client that sent `hello` for a key share in `group`; the retried hello must echo
-/// `cookie`.
-pub(crate) fn hello_retry_request(
-    hello: &ClientHello,
-    suite: u16,
-    group: u16,
-    cookie: &[u8],
-) -> HandshakeMsg {
+/// Asks the client that sent `hello` for a key share in `group`.
+pub(crate) fn hello_retry_request(hello: &ClientHello, suite: u16, group: u16) -> HandshakeMsg {
     let request = ServerHello {
         legacy_version: TLS12,
         random: crate::msg::HRR_RANDOM,
@@ -127,31 +126,9 @@ pub(crate) fn hello_retry_request(
         extensions: vec![
             Extension::supported_versions_server(TLS13),
             Extension::key_share_hrr(group),
-            Extension::cookie(cookie),
         ],
     };
     request.to_handshake()
-}
-
-/// RFC 8446 lets the hello retried after HelloRetryRequest differ from `first` only as the retry
-/// asks, and it must echo `cookie`.
-pub(crate) fn check_retried_hello(
-    retried: &ClientHello,
-    first: &ClientHello,
-    cookie: &[u8],
-) -> Result<(), TlsError> {
-    if !retried.is_valid_retry_of(first) {
-        return Err(TlsError::IllegalParameter);
-    }
-    let echoed = retried
-        .ext(EXT_COOKIE)
-        .ok_or(TlsError::MissingExtension)?
-        .as_cookie()
-        .ok_or(TlsError::Decode)?;
-    if echoed != cookie {
-        return Err(TlsError::IllegalParameter);
-    }
-    Ok(())
 }
 
 /// The key shares a client's first hello carries: X25519MLKEM768, and X25519 for servers without
@@ -213,9 +190,8 @@ pub(crate) enum ServerKeyShare {
     Retry(u16),
 }
 
-/// Shared by the TCP server and the QUIC engine. Picks the client's key share in the order of
-/// `groups`, else asks for a retry with one of them the client lists. `HandshakeFailure` when
-/// there is no common group.
+/// Picks the client's key share in the order of `groups`, else asks for a retry with one of them
+/// the client lists. `HandshakeFailure` when there is no common group.
 pub(crate) fn choose_server_key_share(
     ch: &ClientHello,
     groups: &[u16],

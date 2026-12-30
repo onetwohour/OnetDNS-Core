@@ -482,9 +482,17 @@ fn zero_rtt_query_delivered_before_handshake_completes() {
     );
     assert_eq!(reqs[0].1, dns_query);
 
+    while let Some(dg) = server2.take_datagram() {
+        client2.recv_copy(&dg).unwrap();
+    }
+    assert!(client2.is_handshake_complete());
+    assert!(
+        client2.out_frames_app.is_empty(),
+        "받아들인 0-RTT 질의를 다시 보내려 합니다"
+    );
     pump(&mut client2, &mut server2);
     assert!(server2.is_handshake_complete() && client2.is_handshake_complete());
-    assert!(server2.tls_server.is_none());
+    assert!(server2.tls.is_none());
     assert!(server2.is_resumed(), "PSK 재개");
     assert!(client2.is_resumed());
     assert!(server2.early_data_accepted() && client2.early_data_accepted());
@@ -540,6 +548,57 @@ fn zero_rtt_rejected_replays_in_1rtt() {
         client2.recv_copy(&dg).unwrap();
     }
     assert_eq!(client2.take_stream_requests().len(), 1);
+}
+
+#[test]
+fn a_hello_retry_request_refuses_early_data_at_once() {
+    let mut res = onetdns_tls::ServerResumption::secure_default();
+    res.max_early_data = 0xffff_ffff;
+    let mut cfg = client_cfg(vec![b"doq".to_vec()]);
+    cfg.session = Some(obtain_session(&res));
+    cfg.enable_early_data = true;
+    cfg.send_key_share = false;
+    let mut client = Connection::new_client(
+        cfg,
+        b"INITDCI5".to_vec(),
+        b"CLIENTI5".to_vec(),
+        TransportParams::server_defaults(),
+    )
+    .unwrap();
+    let mut server = Connection::new_server(
+        server_cfg_resumable(&res),
+        b"SERVERI5".to_vec(),
+        TransportParams::server_defaults(),
+    );
+    let (before, after) = (b"\x00\x00 BEFORE", b"\x00\x00 AFTER");
+    assert!(client.can_send_early());
+    client.send_dns_message(0, before).unwrap();
+    while let Some(dg) = client.take_datagram() {
+        server.recv_copy(&dg).unwrap();
+    }
+    while let Some(dg) = server.take_datagram() {
+        client.recv_copy(&dg).unwrap();
+    }
+    assert!(!client.can_send_early());
+    assert_eq!(client.bytes_in_flight(), 0);
+
+    client.send_dns_message(4, after).unwrap();
+    let used = client.spaces[APP].next_pn;
+    while let Some(dg) = client.take_datagram() {
+        server.recv_copy(&dg).unwrap();
+    }
+    assert_eq!(
+        client.spaces[APP].next_pn, used,
+        "거절된 뒤에도 0-RTT 패킷을 보냈습니다"
+    );
+
+    pump(&mut client, &mut server);
+    assert!(client.is_resumed() && server.is_resumed());
+    assert!(!client.early_data_accepted() && !server.early_data_accepted());
+    assert_eq!(
+        server.take_stream_requests(),
+        [(0, before.to_vec()), (4, after.to_vec())]
+    );
 }
 
 #[test]
