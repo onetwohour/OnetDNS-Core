@@ -231,20 +231,42 @@ mod windows {
     use std::io;
     use std::net::{SocketAddr, UdpSocket};
     use std::os::windows::io::{AsRawSocket, FromRawSocket, RawSocket};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 
     use crate::winsock;
 
     const SIO_UDP_CONNRESET: u32 = 0x9800_000C;
     const SIO_UDP_NETRESET: u32 = 0x9800_000F;
     const WSAENOBUFS: i32 = 10_055;
-    /// A random port that lands among taken ones can fail the bind with WSAENOBUFS while other
-    /// ports are free; the next pick almost always succeeds.
-    const RANDOM_PORT_BINDS: usize = 4;
+
+    /// The ports Windows picks from unless told otherwise.
+    const DYNAMIC_PORTS: usize = 1 << 14;
+    /// Tries at a random port. Even if every other try gives the same port, that one is left as the
+    /// last no more often than any other of the dynamic ports.
+    const RANDOM_PORT_TRIES: u32 = DYNAMIC_PORTS.ilog2();
+
+    /// For IPv4 and IPv6, whose taken ports differ.
+    static PICKS: [Picks; 2] = [const { Picks::new() }; 2];
 
     /// Binds through Winsock to set options that std's `UdpSocket::bind` gives no chance to set
-    /// before `bind`: `SO_RANDOMIZE_PORT` on port 0, so Windows picks a random free port rather
-    /// than the next one, and dual-stack.
+    /// before `bind`: dual-stack, and on port 0 a random port rather than the next one.
     pub(super) fn bind_raw(addr: SocketAddr, dual_stack: bool) -> io::Result<UdpSocket> {
+        if addr.port() != 0 {
+            return bind_once(addr, dual_stack);
+        }
+        let picks = &PICKS[usize::from(addr.is_ipv6())];
+        for _ in 1..RANDOM_PORT_TRIES {
+            match bind_once(addr, dual_stack) {
+                Ok(socket) if picks.stands_in(socket.local_addr()?.port()) => {}
+                // A pick that lands among taken ports can fail while others are free.
+                Err(error) if error.raw_os_error() == Some(WSAENOBUFS) => {}
+                result => return result,
+            }
+        }
+        bind_once(addr, dual_stack)
+    }
+
+    fn bind_once(addr: SocketAddr, dual_stack: bool) -> io::Result<UdpSocket> {
         let handle = winsock::open(&addr, winsock::SOCK_DGRAM, winsock::IPPROTO_UDP)?;
         // SAFETY: the socket was just opened and has no other owner; `socket` closes it.
         let socket = unsafe { UdpSocket::from_raw_socket(handle as RawSocket) };
@@ -254,17 +276,51 @@ mod windows {
         if dual_stack {
             winsock::set_option(handle, winsock::IPPROTO_IPV6, winsock::IPV6_V6ONLY, 0)?;
         }
-        let mut binds = if addr.port() == 0 {
-            RANDOM_PORT_BINDS
-        } else {
-            1
-        };
-        loop {
-            binds -= 1;
-            match winsock::bind(handle, addr) {
-                Err(error) if binds > 0 && error.raw_os_error() == Some(WSAENOBUFS) => {}
-                result => return result.map(|()| socket),
+        winsock::bind(handle, addr)?;
+        Ok(socket)
+    }
+
+    /// The random ports Windows picked lately. For a taken port it gives the next free one, so the
+    /// port above a run of taken ones, such as the blocks Hyper-V reserves, comes up for the whole
+    /// run, and whoever knows that port can forge answers to it. It gives itself away by coming up
+    /// again while the port below it does not.
+    pub(super) struct Picks {
+        count: AtomicUsize,
+        /// A bit for each port, in this round of picks and in the one before.
+        seen: [[AtomicU64; 1 << 10]; 2],
+    }
+
+    impl Picks {
+        /// Picks in a round, enough that one in e^4 free ports at most goes unseen through it.
+        const ROUND: usize = 4 * DYNAMIC_PORTS;
+
+        pub(super) const fn new() -> Self {
+            Picks {
+                count: AtomicUsize::new(0),
+                seen: [const { [const { AtomicU64::new(0) }; 1 << 10] }; 2],
             }
+        }
+
+        /// Notes that Windows picked `port`, and tells whether it stands in for taken ones.
+        pub(super) fn stands_in(&self, port: u16) -> bool {
+            let pick = self.count.fetch_add(1, Relaxed);
+            let round = &self.seen[pick / Self::ROUND % 2];
+            if pick % Self::ROUND == 0 {
+                for word in round {
+                    word.store(0, Relaxed);
+                }
+            }
+            let place = |port: u16| (usize::from(port / 64), 1 << (port % 64));
+            let seen = |port| {
+                let (word, bit) = place(port);
+                self.seen
+                    .iter()
+                    .any(|round| round[word].load(Relaxed) & bit != 0)
+            };
+            let stands_in = seen(port) && !seen(port.wrapping_sub(1));
+            let (word, bit) = place(port);
+            round[word].fetch_or(bit, Relaxed);
+            stands_in
         }
     }
 

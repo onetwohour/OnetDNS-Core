@@ -34,25 +34,28 @@ fn large_datagrams_may_be_fragmented() {
     }
 }
 
-fn ports_in_sequence(ip: IpAddr) -> usize {
-    let sockets: Vec<UdpSocket> = (0..16).map(|_| bind((ip, 0)).expect("bind")).collect();
-    let ports: Vec<u16> = sockets
-        .iter()
-        .map(|socket| {
-            let local = socket.local_addr().unwrap();
-            assert_eq!(local.ip(), ip);
-            local.port()
-        })
-        .collect();
-    ports
+/// A system that does not randomize counts up, past the ports other sockets take meanwhile.
+fn assert_unpredictable(ports: &[u16]) {
+    let near = ports
         .windows(2)
-        .filter(|pair| pair[1] == pair[0].wrapping_add(1))
-        .count()
+        .filter(|pair| (1..100).contains(&pair[1].wrapping_sub(pair[0])))
+        .count();
+    assert!(near < ports.len() / 2, "{ports:?}");
+}
+
+fn ports_given(ip: IpAddr) -> Vec<u16> {
+    let sockets: Vec<UdpSocket> = (0..16).map(|_| bind((ip, 0)).expect("bind")).collect();
+    let given = sockets.iter().map(|socket| {
+        let local = socket.local_addr().unwrap();
+        assert_eq!(local.ip(), ip);
+        local.port()
+    });
+    given.collect()
 }
 
 #[test]
 fn port_zero_gets_an_unpredictable_port() {
-    assert!(ports_in_sequence(IpAddr::from([127, 0, 0, 1])) < 4);
+    assert_unpredictable(&ports_given(IpAddr::from([127, 0, 0, 1])));
 }
 
 #[test]
@@ -60,7 +63,53 @@ fn port_zero_gets_an_unpredictable_port_over_ipv6() {
     if bind((std::net::Ipv6Addr::LOCALHOST, 0)).is_err() {
         return;
     }
-    assert!(ports_in_sequence("::1".parse().unwrap()) < 4);
+    assert_unpredictable(&ports_given("::1".parse().unwrap()));
+}
+
+#[cfg(windows)]
+#[test]
+fn a_port_that_stands_in_for_taken_ones_is_used_no_more_than_others() {
+    const OPENED: usize = 300_000;
+    let picks = windows::Picks::new();
+    assert!(!picks.stands_in(50_000), "처음 나온 포트를 거절했습니다");
+    let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+    // A hypervisor may reserve a block of ports at any time.
+    for (block, tries_at_most) in [(0..0, 1.05), (50_000..52_000, 1.2)] {
+        let mut open = || {
+            for tries in 1.. {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                let mut port = 0xC000 | (state >> 50) as u16;
+                while block.contains(&port) || port % 100 == 7 {
+                    port += 1;
+                }
+                if !picks.stands_in(port) {
+                    return (port, tries);
+                }
+            }
+            unreachable!()
+        };
+        // Until the ports seen before the block was taken are forgotten.
+        for _ in 0..1 << 17 {
+            open();
+        }
+        let mut used = std::collections::HashMap::new();
+        let mut tries = 0;
+        for _ in 0..OPENED {
+            let (port, tried) = open();
+            *used.entry(port).or_insert(0) += 1;
+            tries += tried;
+        }
+        let mean = OPENED / used.len();
+        let (port, most) = used.into_iter().max_by_key(|&(_, times)| times).unwrap();
+        assert!(
+            most < 3 * mean,
+            "포트 {port} 을 {most}번 썼습니다. 평균은 {mean}번입니다"
+        );
+        let tries = f64::from(tries) / OPENED as f64;
+        assert!(tries < tries_at_most, "한 번 여는 데 {tries}번 골랐습니다");
+    }
 }
 
 #[test]
@@ -83,22 +132,14 @@ fn an_outgoing_socket_leaves_from_an_unpredictable_port_and_hears_the_reply() {
         assert_eq!(socket.recv(&mut buf).unwrap(), 1);
         ports.push(from.port());
     }
-    let in_sequence = ports
-        .windows(2)
-        .filter(|pair| pair[1] == pair[0].wrapping_add(1))
-        .count();
-    assert!(in_sequence < 4, "{ports:?}");
+    assert_unpredictable(&ports);
 }
 
 #[test]
 fn a_fixed_port_is_kept() {
-    let port = bind(([127, 0, 0, 1], 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    let socket = bind(([127, 0, 0, 1], port)).expect("bind");
-    assert_eq!(socket.local_addr().unwrap().port(), port);
+    let addr = crate::test_sockets::free_addr();
+    let socket = bind(addr).expect("bind");
+    assert_eq!(socket.local_addr().unwrap(), addr);
 }
 
 /// Windows would fail the first receive with a connection reset.
