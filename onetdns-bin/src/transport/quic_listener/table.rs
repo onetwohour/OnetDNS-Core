@@ -15,9 +15,9 @@ use super::{
     connection_survives, random_cid, Abandon, ConnKey, QuicService, ServerConn, Socket,
     IDLE_TIMEOUT,
 };
-use crate::transport::observe;
 use crate::transport::quic_memory::{QuicMemoryLease, LEASE_BYTES};
 use crate::transport::qworker::{Outcome, QueryDone, QueryJob};
+use onetdns_runtime::observe;
 
 /// A closed connection stays in the table until its closing or draining period ends, to answer
 /// late packets with the close again and to keep its connection IDs known; RFC 9000 does not let a

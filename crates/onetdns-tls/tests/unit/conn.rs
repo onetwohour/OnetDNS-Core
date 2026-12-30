@@ -379,6 +379,72 @@ fn application_writes_are_fragmented_to_tls_plaintext_limits() {
 }
 
 #[test]
+fn data_sealed_where_it_lies_reads_as_data_written() {
+    let (mut client, mut server) = talk(
+        Party::client(insecure_test_client("localhost")),
+        Party::server(self_signed_server("localhost")),
+    );
+    let mut wire = b"before".to_vec();
+    let mut finish = |client: &mut TlsConnection, data: &[u8]| {
+        let start = client.begin(data.len(), &mut wire);
+        let room = wire.capacity();
+        wire.extend_from_slice(data);
+        client.finish(start, &mut wire).unwrap();
+        let one_record = data.len() <= MAX_FRAGMENT && data != b"new key";
+        assert!(!one_record || wire.capacity() == room, "{}", data.len());
+        wire.len()
+    };
+    let nothing = finish(&mut client, b"");
+    assert_eq!(nothing, b"before".len(), "없는 데이터를 보냈습니다");
+
+    let long = vec![0x5a; MAX_FRAGMENT + 1];
+    finish(&mut client, b"first");
+    finish(&mut client, &long[..MAX_FRAGMENT]);
+    finish(&mut client, &long);
+    let mut request = Vec::new();
+    request_key_update(&mut server, &mut request);
+    server.write_app(&mut request, b"ask").unwrap();
+    let asked = client.read_app(&mut Cursor::new(request));
+    assert_eq!(asked, Ok(b"ask".to_vec()));
+    finish(&mut client, b"new key");
+
+    let count = records(&wire[b"before".len()..]).len();
+    assert_eq!(
+        count,
+        1 + 1 + 2 + 2,
+        "KeyUpdate 가 데이터보다 앞서야 합니다"
+    );
+    let mut wire = Cursor::new(wire.split_off(b"before".len()));
+    for expected in [
+        b"first",
+        &long[..MAX_FRAGMENT],
+        &long[1..],
+        b"Z",
+        b"new key",
+    ] {
+        assert_eq!(server.read_app(&mut wire).unwrap(), expected);
+    }
+}
+
+#[test]
+fn plaintext_that_cannot_be_sealed_does_not_stay_in_the_buffer() {
+    let mut conn = test_tls13_connection();
+    conn.reject_peer_certificate(&mut Vec::new());
+    let mut wire = b"before".to_vec();
+    let start = conn.begin(6, &mut wire);
+    wire.extend_from_slice(b"secret");
+    let refused = Err(TlsError::CertificateUnknown);
+    assert_eq!(conn.finish(start, &mut wire), refused);
+    assert_eq!(wire, b"before");
+
+    let mut layer = RecordLayer::Tls13(test_peer_crypto());
+    let oversized = vec![0; MAX_FRAGMENT + 1];
+    let refused = layer.seal_into(ContentType::ApplicationData, &oversized, &mut wire);
+    assert_eq!(refused, Err(TlsError::Internal));
+    assert_eq!(wire, b"before");
+}
+
+#[test]
 fn full_tls13_handshake_over_tcp() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();

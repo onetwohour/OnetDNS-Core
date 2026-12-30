@@ -50,6 +50,42 @@ pub(super) enum Then {
     Done { paid: usize, close: bool },
 }
 
+/// The answer to something asked on a connection, which code outside the loop gives. The
+/// connection closes when it is dropped without one.
+pub struct Promise {
+    inbox: Arc<Inbox>,
+    tag: Tag,
+    paid: usize,
+    wire: Option<Vec<u8>>,
+}
+
+impl Promise {
+    pub(super) fn new(inbox: Arc<Inbox>, tag: Tag, paid: usize) -> Self {
+        Self {
+            inbox,
+            tag,
+            paid,
+            wire: None,
+        }
+    }
+
+    /// `wire` comes to `Session::answer`, empty or not.
+    pub fn keep(mut self, wire: Vec<u8>) {
+        self.wire = Some(wire);
+    }
+}
+
+impl Drop for Promise {
+    fn drop(&mut self) {
+        let then = Then::Done {
+            paid: self.paid,
+            close: self.wire.is_none(),
+        };
+        let (tag, wire) = (self.tag, self.wire.take().unwrap_or_default());
+        self.inbox.post(Event::Answer { tag, wire, then });
+    }
+}
+
 pub(super) struct Inbox {
     /// None once the loop has ended.
     events: Mutex<Option<Vec<Event>>>,

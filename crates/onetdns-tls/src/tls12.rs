@@ -9,7 +9,7 @@ use zeroize::Zeroizing;
 use crate::aead::{Aead, AeadKey, TAG_LEN};
 use crate::keyschedule::Hash;
 use crate::msg::consts::{SECP256R1, X25519};
-use crate::record::{self, ContentType, TlsRecord, LEGACY_VERSION, MAX_FRAGMENT};
+use crate::record::{self, ContentType, TlsRecord, HEADER_LEN, LEGACY_VERSION, MAX_FRAGMENT};
 use crate::wire::{Reader, Writer};
 use crate::TlsError;
 
@@ -324,31 +324,27 @@ impl Tls12RecordCrypto {
         }
     }
 
-    /// Appends the protected record carrying `plaintext`, header included, to `out`. Fails when the
-    /// sequence number would overflow; wrapping would repeat the nonce. Internal when the plaintext
-    /// exceeds the record limit: the caller failed to split it, so the peer must not be told
-    /// record_overflow.
-    pub fn seal_into(
+    /// `RecordCrypto::seal_from`, with room for the explicit nonce behind that for the header.
+    pub(crate) fn seal_from(
         &mut self,
         content_type: ContentType,
-        plaintext: &[u8],
+        start: usize,
         out: &mut Vec<u8>,
     ) -> Result<(), TlsError> {
-        if plaintext.len() > MAX_FRAGMENT {
+        let fragment = start + HEADER_LEN;
+        let body = fragment + self.explicit_len();
+        let len = out.len() - body;
+        if len > MAX_FRAGMENT {
             return Err(TlsError::Internal);
         }
         if self.seq >= self.key.aead().encryption_limit() {
             return Err(TlsError::SeqExhausted);
         }
         let seq = self.seq.to_be_bytes();
-        let explicit = &seq[..self.explicit_len()];
-        let header = record::header(content_type, explicit.len() + plaintext.len() + TAG_LEN);
-        out.reserve(header.len() + explicit.len() + plaintext.len() + TAG_LEN);
-        out.extend_from_slice(&header);
-        out.extend_from_slice(explicit);
-        let body = out.len();
-        out.extend_from_slice(plaintext);
-        let aad = Self::aad(self.seq, content_type, plaintext.len());
+        let header = record::header(content_type, body - fragment + len + TAG_LEN);
+        out[start..fragment].copy_from_slice(&header);
+        out[fragment..body].copy_from_slice(&seq[..body - fragment]);
+        let aad = Self::aad(self.seq, content_type, len);
         self.key.seal_in_place(&self.nonce(&seq), &aad, out, body)?;
         self.seq = self.seq.checked_add(1).ok_or(TlsError::SeqExhausted)?;
         Ok(())

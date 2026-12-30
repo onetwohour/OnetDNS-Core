@@ -1,28 +1,24 @@
 use super::*;
+use crate::transport::testing::listen_on;
 use onetdns_core::test_scratch::ScratchDir;
 use onetdns_core::test_sockets::{tcp_udp_pair, udp_server};
-use std::net::TcpStream;
+use onetdns_dnscrypt::relay;
+use std::net::TcpListener;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
-#[test]
-fn a_tcp_response_goes_out_in_one_write() {
-    struct Writes(Vec<Vec<u8>>);
-    impl Write for Writes {
-        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-            self.0.push(data.to_vec());
-            Ok(data.len())
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut writes = Writes(Vec::new());
-    write_framed(&mut writes, b"answer").unwrap();
-    assert_eq!(
-        writes.0,
-        [b"\x00\x06answer".to_vec()],
-        "길이 접두사가 따로 나가지 않아야 합니다"
-    );
+fn listen_tcp(
+    socket: TcpListener,
+    handler: &Arc<NativeServer>,
+    provider: &Provider,
+    relay: Option<Arc<Relay>>,
+) -> StreamListener {
+    let server = Server {
+        provider: provider.clone(),
+        handler: handler.clone(),
+        relay,
+    };
+    listen_on(socket, DnscryptTcp(Arc::new(server)), handler.clone())
 }
 
 #[test]
@@ -87,33 +83,6 @@ fn the_relay_reaches_only_public_servers_on_allowed_ports() {
     ));
 }
 
-#[test]
-/// A partial frame must not hold shutdown until the I/O deadline.
-fn stalled_tcp_read_observes_listener_stop() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-    let (server, _) = listener.accept().unwrap();
-    let signals = crate::transport::connection_limit::ConnectionSignals::default();
-    let mut server = signals.watch(DeadlineTcp::new(
-        PrefixedTcp::new(server, Vec::new(), None),
-        std::time::Instant::now() + IO_TIMEOUT,
-    ));
-    let worker = std::thread::spawn(move || {
-        let mut length = [0u8; 2];
-        server.read_exact(&mut length).unwrap_err().kind()
-    });
-
-    std::thread::sleep(Duration::from_millis(20));
-    let started = std::time::Instant::now();
-    signals.stop.store(true, Ordering::Release);
-    assert_eq!(worker.join().unwrap(), io::ErrorKind::ConnectionAborted);
-    assert!(
-        started.elapsed() < Duration::from_secs(1),
-        "리스너 종료가 DNSCrypt 30초 I/O 데드라인까지 지연됐습니다"
-    );
-    drop(client);
-}
-
 fn native_handler(acl: onetdns_security::IpAcl, upstream: SocketAddr) -> Arc<NativeServer> {
     Arc::new(NativeServer::new(
         Arc::new(onetdns_filter::SharedFilter::from_pointee(
@@ -126,85 +95,6 @@ fn native_handler(acl: onetdns_security::IpAcl, upstream: SocketAddr) -> Arc<Nat
         )),
         60,
     ))
-}
-
-/// A listener with this ACL, and a certificate query to send it.
-fn certificate_listener(
-    acl: onetdns_security::IpAcl,
-) -> (
-    crate::transport::connection_limit::EncryptedTcpListener,
-    Vec<u8>,
-) {
-    let listener = serve_tcp(
-        std::net::TcpListener::bind("127.0.0.1:0").unwrap(),
-        native_handler(acl, "127.0.0.1:1".parse().unwrap()),
-        Provider::generate("2.dnscrypt-cert.onetdns", 86400),
-        None,
-        Arc::new(ConnectionLimiter::default()),
-    )
-    .expect("TCP 리스너");
-
-    let mut question = vec![0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
-    for label in "2.dnscrypt-cert.onetdns".split('.') {
-        question.push(label.len() as u8);
-        question.extend_from_slice(label.as_bytes());
-    }
-    question.extend_from_slice(&[0, 0, 16, 0, 1]);
-    (listener, question)
-}
-
-#[test]
-/// Clients need the certificate before they can send an encrypted query, so without this every
-/// TCP client fails.
-fn tcp_listener_answers_a_certificate_lookup_and_closes() {
-    let (listener, question) = certificate_listener(onetdns_security::IpAcl::allow_all());
-    let mut stream = TcpStream::connect(listener.addr()).expect("연결");
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .expect("수신 제한 시간");
-    let mut framed = (question.len() as u16).to_be_bytes().to_vec();
-    framed.extend_from_slice(&question);
-    stream.write_all(&framed).expect("질의 전송");
-
-    let mut length = [0u8; 2];
-    stream.read_exact(&mut length).expect("응답 길이");
-    let mut response = vec![0u8; u16::from_be_bytes(length) as usize];
-    stream.read_exact(&mut response).expect("응답 본문");
-    assert_eq!(
-        &response[..2],
-        &question[..2],
-        "응답이 질의 ID를 되울립니다"
-    );
-    assert!(
-        response.windows(4).any(|window| window == b"DNSC"),
-        "TXT 레코드에 인증서가 실려 있지 않습니다"
-    );
-
-    let mut extra = [0u8; 1];
-    assert_eq!(
-        stream.read(&mut extra).expect("연결 종료 확인"),
-        0,
-        "거래 하나를 마친 뒤에도 연결이 열려 있습니다"
-    );
-}
-
-#[test]
-/// Even a certificate response shows that a DNSCrypt server is at this address.
-fn tcp_listener_sends_nothing_to_dropped_clients() {
-    let (listener, question) = certificate_listener(
-        onetdns_security::IpAcl::allow_all().with_drop(vec!["127.0.0.0/8".parse().unwrap()]),
-    );
-    let mut stream = TcpStream::connect(listener.addr()).expect("연결");
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .expect("수신 제한 시간");
-    let mut framed = (question.len() as u16).to_be_bytes().to_vec();
-    framed.extend_from_slice(&question);
-    // The server may already have closed; only what was received matters.
-    let _ = stream.write_all(&framed);
-    let mut received = Vec::new();
-    let _ = stream.read_to_end(&mut received);
-    assert!(received.is_empty(), "버리는 주소에 인증서를 보냈습니다");
 }
 
 /// A plain DNS server answering every query with `answers` A records.
@@ -257,14 +147,7 @@ fn a_query_through_a_relay_is_answered_by_the_listener() {
     .unwrap();
     let (relay_tcp, relay_udp, relay_addr) = tcp_udp_pair();
     let relay_provider = Provider::generate("2.dnscrypt-cert.relay", 86_400);
-    let _relay_tcp = serve_tcp(
-        relay_tcp,
-        handler.clone(),
-        relay_provider.clone(),
-        relay(&cfg),
-        Arc::new(ConnectionLimiter::default()),
-    )
-    .expect("릴레이 TCP 리스너");
+    let _relay_tcp = listen_tcp(relay_tcp, &handler, &relay_provider, relay(&cfg));
     let (relay_handler, relay_stop) = (handler.clone(), stop.clone());
     std::thread::spawn(move || {
         serve(
@@ -318,14 +201,7 @@ fn dnstap_tells_dnscrypt_over_tcp_from_udp() {
 
     let (tcp, udp, addr) = tcp_udp_pair();
     let provider = Provider::generate("2.dnscrypt-cert.onetdns", 86_400);
-    let _tcp = serve_tcp(
-        tcp,
-        handler.clone(),
-        provider.clone(),
-        None,
-        Arc::new(ConnectionLimiter::default()),
-    )
-    .expect("TCP 리스너");
+    let _tcp = listen_tcp(tcp, &handler, &provider, None);
     let stop = Arc::new(AtomicBool::new(false));
     let (udp_handler, udp_provider, udp_stop) = (handler.clone(), provider.clone(), stop.clone());
     std::thread::spawn(move || serve(udp_handler, udp, udp_provider, None, 2, udp_stop, || {}));
@@ -496,10 +372,7 @@ fn cached_pipeline(addresses: u8) -> Pipeline {
         crate::cache::wire::WireEntryFactory::new(0, 86_400),
         cache,
     )));
-    Pipeline {
-        server: Arc::new(server),
-        transport: RtTransport::DnsCryptUdp,
-    }
+    Pipeline(Arc::new(server))
 }
 
 fn query_for(name: &str) -> Vec<u8> {

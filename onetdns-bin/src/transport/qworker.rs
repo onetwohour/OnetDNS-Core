@@ -19,10 +19,10 @@ use onetdns_core::workers::{self, Flow, Pool, Work};
 use onetdns_proto::{Message, ResponseCode, Writer};
 use onetdns_runtime::{Handler, RequestCtx, Transmit, Transport as RtTransport};
 
-use super::observe;
 use super::quic_listener::ConnKey;
 use super::quic_memory::QueryCharge;
-use crate::native::{core_transport, NativeServer};
+use crate::native::NativeServer;
+use onetdns_runtime::observe;
 
 pub struct QueryJob {
     pub conn_key: ConnKey,
@@ -94,7 +94,7 @@ impl Transmit for Reply<'_> {
     fn send(&mut self, response: &Message) -> Option<&[u8]> {
         self.out.clear();
         response.try_encode_into(self.out).ok()?;
-        self.max_age = Some(super::doh::http_freshness_secs(response));
+        self.max_age = Some(super::doh::http_freshness_secs(&self.out.buf));
         Some(&self.out.buf)
     }
 }
@@ -190,7 +190,7 @@ impl<C: Codec> Work for Queries<C> {
         {
             // Counted apart from queries the server chose not to answer.
             observe::record_error(
-                core_transport(job.transport).name(),
+                job.transport.name(),
                 "answer_memory_budget",
                 Some(job.peer),
                 "The answer did not fit the connection's share of the memory budget",
@@ -241,7 +241,7 @@ impl<C: Codec> Queries<C> {
         scratch.head.clear();
         if !C::frame(&mut scratch.head, &mut dns.buf, max_age) {
             observe::record_error(
-                core_transport(job.transport).name(),
+                job.transport.name(),
                 "send_response",
                 Some(job.peer),
                 "The answer does not fit a stream",
@@ -262,7 +262,7 @@ fn read_and_resolve<C: Codec>(
     job: &QueryJob,
     out: &mut Writer,
 ) -> Result<Option<u32>, &'static str> {
-    let transport = core_transport(job.transport).name();
+    let transport = job.transport.name();
     let refusal = match Message::parse(&job.query) {
         Ok(request) if !request.header.response => match C::refusal(&request) {
             None => return Ok(resolver.resolve(job, &request, out)),

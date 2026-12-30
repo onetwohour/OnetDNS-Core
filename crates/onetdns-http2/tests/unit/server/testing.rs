@@ -2,7 +2,6 @@
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::thread;
 
@@ -11,9 +10,9 @@ use onetdns_core::test_sockets::{deadline_accept, deadline_connect};
 
 use crate::frame::{self, flags, frame_type, settings};
 use crate::hpack::{self, Decoder};
-use crate::server::{serve_shared_with_deadline_reset, DohAnswer, Refusal, Web};
-use crate::testing::read_frame;
-use crate::wire::{send_frame, strip_headers, strip_padding};
+use crate::server::{DohAnswer, Refusal, TestServer, TestWeb, Web};
+use crate::testing::{read_frame, send_frame};
+use crate::wire::{strip_headers, strip_padding};
 use crate::{Fields, H2Error};
 
 pub(super) fn base64url_encode(data: &[u8]) -> String {
@@ -181,11 +180,6 @@ impl Web for FixedWeb {
         &self.requests
     }
 
-    fn answer(&self, request: Buffer) -> Vec<u8> {
-        self.seen.lock().unwrap().push(request.into_parts().0);
-        self.response.clone()
-    }
-
     fn refuse(&self, refusal: Refusal) -> Vec<u8> {
         self.refused.lock().unwrap().push(refusal);
         match refusal {
@@ -193,6 +187,13 @@ impl Web for FixedWeb {
             Refusal::Overloaded => OVERLOADED,
         }
         .to_vec()
+    }
+}
+
+impl TestWeb for FixedWeb {
+    fn answer(&self, request: Buffer) -> Vec<u8> {
+        self.seen.lock().unwrap().push(request.into_parts().0);
+        self.response.clone()
     }
 }
 
@@ -220,16 +221,11 @@ pub(super) fn spawn_shared(
     let addr = listener.local_addr().unwrap();
     let server = thread::spawn(move || {
         let mut stream = deadline_accept(&listener);
-        serve_shared_with_deadline_reset(
-            &mut stream,
-            "/dns-query",
-            |query: &[u8], _: Option<&str>| answer(query.to_vec()),
-            |_| {},
-            &AtomicBool::new(false),
-            None,
-            None,
-            &*web,
-        )
+        TestServer::new("/dns-query", |query: &[u8], _: Option<&str>| {
+            answer(query.to_vec())
+        })
+        .web_by(&*web)
+        .h2(&mut stream)
     });
     (addr, server)
 }

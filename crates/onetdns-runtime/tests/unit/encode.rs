@@ -75,10 +75,33 @@ fn a_stream_takes_the_response_a_datagram_has_no_room_for() {
     assert!(wire.len() <= NON_EDNS_UDP_MAX);
     assert!(Message::parse(wire).unwrap().header.truncated);
 
-    let wire = encode_for(Transport::Do53Tcp, &request, &response, &mut writer);
-    let whole = Message::parse(wire).unwrap();
-    assert!(!whole.header.truncated);
-    assert_eq!(whole.answers.len(), 64);
+    for transport in [Transport::Do53Tcp, Transport::DnsCryptTcp] {
+        let wire = encode_for(transport, &request, &response, &mut writer);
+        let whole = Message::parse(wire).unwrap();
+        assert!(!whole.header.truncated);
+        assert_eq!(whole.answers.len(), 64);
+    }
+}
+
+#[test]
+fn an_answer_a_dnscrypt_packet_has_no_room_for_is_cut() {
+    let request = Message::query(6, Name::from_str("large.example").unwrap(), RecordType::TXT);
+    let empty = response_to(&request).try_encode().unwrap().len();
+    // A record of the root name: its type, class, TTL and length take 11 bytes with the name.
+    let answer = |len: usize| {
+        let mut response = response_to(&request);
+        let data = RData::Unknown(65_280, vec![0; len - empty - 11]);
+        response.answers.push(Record::new(Name::root(), 0, data));
+        response
+    };
+    let mut writer = Writer::new();
+    for (len, cut) in [(DNSCRYPT_TCP_MAX, false), (DNSCRYPT_TCP_MAX + 1, true)] {
+        let wire = encode_for(Transport::DnsCryptTcp, &request, &answer(len), &mut writer);
+        assert_eq!(wire.len() == len, !cut);
+        assert_eq!(Message::parse(wire).unwrap().header.truncated, cut);
+        let wire = encode_for(Transport::DoT, &request, &answer(len), &mut writer);
+        assert_eq!(wire.len(), len);
+    }
 }
 
 #[test]

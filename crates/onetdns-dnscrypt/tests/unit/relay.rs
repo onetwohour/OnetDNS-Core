@@ -32,6 +32,14 @@ fn open_relay() -> Relay {
     Relay::new(|_target| true).unwrap()
 }
 
+/// What comes back through `relay` for `packet`; None once the relay has given up.
+fn exchange(relay: &Relay, target: SocketAddr, packet: &[u8]) -> Option<Vec<u8>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let forward = relay.accept(&wrap(target, packet)).unwrap();
+    relay.send(forward, move |answer| drop(tx.send(answer.to_vec())));
+    rx.recv_timeout(2 * RELAY_TIMEOUT).ok()
+}
+
 #[test]
 /// What goes out must be DNSCrypt: a sealed query of plausible size or a certificate lookup.
 fn only_dnscrypt_packets_are_accepted() {
@@ -118,16 +126,11 @@ fn only_a_sealed_answer_no_larger_than_the_query_comes_back() {
     let (session, sealed, nonce) = sealed_query(&provider);
     let server_provider = provider.clone();
     let (addr, _server) = fake_server(move |packet| {
-        let real = crate::server::respond(
-            &server_provider,
-            packet,
-            "127.0.0.1:1".parse().unwrap(),
-            &crate::testing::Answering::new(|query: &[u8]| {
-                let mut answer = query.to_vec();
-                answer[2] |= 0x80;
-                Some(answer)
-            }),
-        )
+        let real = crate::testing::respond(&server_provider, packet, |query| {
+            let mut answer = query.to_vec();
+            answer[2] |= 0x80;
+            Some(answer)
+        })
         .unwrap();
         let mut unsealed = real.clone();
         unsealed[0] ^= 1;
@@ -136,8 +139,7 @@ fn only_a_sealed_answer_no_larger_than_the_query_comes_back() {
         big.resize(packet.len() + 1, 0);
         vec![unsealed, short, big, real]
     });
-    let forward = open_relay().accept(&wrap(addr, &sealed)).unwrap();
-    let answer = forward.exchange().expect("서버 응답");
+    let answer = exchange(&open_relay(), addr, &sealed).expect("서버 응답");
     assert!(answer.len() <= sealed.len());
     let plain = session
         .open(&answer, &nonce)
@@ -174,8 +176,8 @@ fn answers_come_back_whatever_precedes_the_nonce() {
         let mut query = prefix;
         query.extend_from_slice(&[0x42; crate::CLIENT_NONCE_LEN]);
         query.resize(query.len() + SEALED, 0x99);
-        let forward = open_relay().accept(&wrap(addr, &query)).unwrap();
-        assert!(forward.exchange().is_some(), "{}바이트 질의", query.len());
+        let answer = exchange(&open_relay(), addr, &query);
+        assert!(answer.is_some(), "{}바이트 질의", query.len());
     }
 }
 
@@ -198,8 +200,7 @@ fn a_certificate_answer_must_echo_the_lookup() {
         other_id[1] ^= 1;
         vec![other_id, real]
     });
-    let forward = open_relay().accept(&wrap(addr, &lookup)).unwrap();
-    let answer = forward.exchange().expect("인증서 응답");
+    let answer = exchange(&open_relay(), addr, &lookup).expect("인증서 응답");
     assert_eq!(&answer[..2], &lookup[..2]);
     assert!(answer.windows(4).any(|window| window == b"DNSC"));
 }
@@ -345,9 +346,8 @@ fn a_closed_target_port_ends_the_exchange_at_once() {
     let closed = onetdns_core::udp::bind(([127, 0, 0, 103], 0)).unwrap();
     let target = closed.local_addr().unwrap();
     drop(closed);
-    let forward = open_relay().accept(&wrap(target, &[0x11; 256])).unwrap();
     let started = Instant::now();
-    assert!(forward.exchange().is_none());
+    assert!(exchange(&open_relay(), target, &[0x11; 256]).is_none());
     assert!(
         started.elapsed() < Duration::from_secs(2),
         "닫힌 포트의 답을 시간 초과까지 기다렸습니다"

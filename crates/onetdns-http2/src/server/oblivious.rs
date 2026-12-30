@@ -1,6 +1,7 @@
 //! Oblivious DoH (RFC 9230) and Oblivious HTTP (RFC 9458) on a DoH listener: the traits an
 //! implementor fills in, and the routes that reach them.
 
+use super::site::path_of;
 use super::{AppResponse, HttpReply, STATUS_BAD_REQUEST, STATUS_UNSUPPORTED_MEDIA_TYPE};
 
 pub const ODOH_MEDIA_TYPE: &str = "application/oblivious-dns-message";
@@ -84,7 +85,7 @@ pub enum GatewayReply {
 
 pub(super) enum Route {
     Doh,
-    Respond(AppResponse),
+    Respond(AppResponse<'static>),
     /// Send nothing and close the connection.
     Drop,
 }
@@ -107,7 +108,7 @@ pub(super) fn route_oblivious(
     expected_path: &str,
     oblivious: Option<&dyn Oblivious>,
 ) -> Route {
-    let path_only = path.split(|&b| b == b'?').next().unwrap_or(b"");
+    let path_only = path_of(path);
     if method == b"GET" && path_only == ODOH_CONFIGS_PATH.as_bytes() {
         return match oblivious.and_then(Oblivious::configs) {
             Some(configs) => Route::Respond(AppResponse::Http(HttpReply::odoh_configs(configs))),
@@ -168,7 +169,7 @@ pub(super) fn route_ohttp(
     ohttp_body: Option<&[u8]>,
     ohttp: Option<&dyn ObliviousHttp>,
 ) -> Route {
-    let path_only = path.split(|&b| b == b'?').next().unwrap_or(b"");
+    let path_only = path_of(path);
     let at_gateway = path_only == OHTTP_GATEWAY_PATH.as_bytes();
     if method == b"GET" && at_gateway {
         return Route::Respond(match ohttp.and_then(|ohttp| ohttp.keys()) {

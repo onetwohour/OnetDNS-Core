@@ -231,6 +231,30 @@ impl TlsConnection {
         Ok(())
     }
 
+    /// Starts application data at the end of `out`, which the caller appends and `finish` protects
+    /// where it lies. About `expected` bytes need no other allocation. Returns where it starts.
+    pub fn begin(&self, expected: usize, out: &mut Vec<u8>) -> usize {
+        self.write.begin(expected, out)
+    }
+
+    /// Protects what was appended to `out` since `begin` returned `start`. Nothing goes out for no
+    /// data, and a failure leaves none of the plaintext.
+    pub fn finish(&mut self, start: usize, out: &mut Vec<u8>) -> Result<(), TlsError> {
+        let body = start + self.write.prefix_len();
+        let len = out.len() - body;
+        if len == 0 {
+            out.truncate(start);
+            return Ok(());
+        }
+        if self.failed.is_none() && len <= MAX_FRAGMENT && !self.needs_key_update() {
+            return self.write.finish(ContentType::ApplicationData, start, out);
+        }
+        // Takes more than one record.
+        let data = out.split_off(body);
+        out.truncate(start);
+        self.seal(&data, out)
+    }
+
     /// A failed send may have written part of a record; the peer would read the next one as its
     /// rest and fail authentication, so the connection is marked failed.
     fn send<S: Write>(&mut self, s: &mut S, records: &[u8]) -> Result<(), TlsError> {

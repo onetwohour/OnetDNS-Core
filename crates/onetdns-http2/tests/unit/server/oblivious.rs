@@ -1,6 +1,5 @@
 use super::*;
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::AtomicBool;
 use std::thread;
 
 use onetdns_core::test_sockets::{deadline_accept, deadline_connect};
@@ -10,9 +9,9 @@ use crate::hpack::{self, Decoder};
 use crate::server::testing::{
     answer, barrier, h1_request, h2_connect, h2_exchange_on, open_stream, resets,
 };
-use crate::server::{serve_doh_h1_with_deadline_reset, serve_doh_with_deadline_reset};
-use crate::testing::read_frame;
-use crate::wire::{send_frame, strip_headers, strip_padding};
+use crate::server::TestServer;
+use crate::testing::{read_frame, send_frame};
+use crate::wire::{strip_headers, strip_padding};
 use crate::{Fields, H2Error, ObliviousMedia};
 
 /// Reverses the message; "unknown" stands for another key, "drop" for a relay refused outright
@@ -123,15 +122,11 @@ fn h1_serve(raw: Vec<u8>, oblivious: Option<EchoTarget>, ohttp: EchoOhttp) -> St
     let addr = listener.local_addr().unwrap();
     let server = thread::spawn(move || {
         let mut s = deadline_accept(&listener);
-        serve_doh_h1_with_deadline_reset(
-            &mut s,
-            "/dns-query",
-            |q, _| answer(q.to_vec()),
-            |_| {},
-            oblivious.as_ref().map(|target| target as &dyn Oblivious),
-            ohttp.map(|ohttp| ohttp as &dyn ObliviousHttp),
-        )
-        .ok();
+        TestServer::new("/dns-query", |q, _| answer(q.to_vec()))
+            .oblivious_by(oblivious.as_ref().map(|target| target as &dyn Oblivious))
+            .ohttp_by(ohttp.map(|ohttp| ohttp as &dyn ObliviousHttp))
+            .h1(&mut s)
+            .ok();
     });
     let response = String::from_utf8_lossy(&h1_request(addr, &raw)).to_string();
     server.join().unwrap();
@@ -405,16 +400,10 @@ fn h2_serves_oblivious_messages_and_configs_beside_doh() {
     let server = thread::spawn(move || {
         let mut s = deadline_accept(&listener);
         let target = EchoTarget { is_target: true };
-        serve_doh_with_deadline_reset(
-            &mut s,
-            "/dns-query",
-            |q, _| answer(q.to_vec()),
-            |_| {},
-            &AtomicBool::new(false),
-            Some(&target),
-            None,
-        )
-        .ok();
+        TestServer::new("/dns-query", |q, _| answer(q.to_vec()))
+            .oblivious_by(Some(&target))
+            .h2(&mut s)
+            .ok();
     });
     let mut client = h2_connect(addr);
     let post = |path| {
@@ -481,16 +470,10 @@ fn h2_relays_encapsulated_requests_beside_doh() {
     let addr = listener.local_addr().unwrap();
     let server = thread::spawn(move || {
         let mut s = deadline_accept(&listener);
-        serve_doh_with_deadline_reset(
-            &mut s,
-            "/dns-query",
-            |q, _| answer(q.to_vec()),
-            |_| {},
-            &AtomicBool::new(false),
-            None,
-            Some(&EchoRelay),
-        )
-        .ok();
+        TestServer::new("/dns-query", |q, _| answer(q.to_vec()))
+            .ohttp_by(Some(&EchoRelay))
+            .h2(&mut s)
+            .ok();
     });
     let mut client = h2_connect(addr);
     let post = |path, content_type| {
@@ -541,16 +524,10 @@ fn h2_serves_the_gateway_beside_doh() {
     let addr = listener.local_addr().unwrap();
     let server = thread::spawn(move || {
         let mut s = deadline_accept(&listener);
-        serve_doh_with_deadline_reset(
-            &mut s,
-            "/dns-query",
-            |q, _| answer(q.to_vec()),
-            |_| {},
-            &AtomicBool::new(false),
-            None,
-            Some(&EchoGateway),
-        )
-        .ok();
+        TestServer::new("/dns-query", |q, _| answer(q.to_vec()))
+            .ohttp_by(Some(&EchoGateway))
+            .h2(&mut s)
+            .ok();
     });
     let mut client = h2_connect(addr);
     let post = |path, content_type| {
@@ -630,16 +607,11 @@ fn h2_client_fetches_configs_and_sends_oblivious_messages() {
     let server = thread::spawn(move || {
         let mut s = deadline_accept(&listener);
         let target = EchoTarget { is_target: true };
-        serve_doh_with_deadline_reset(
-            &mut s,
-            "/dns-query",
-            |q, _| answer(q.to_vec()),
-            |_| {},
-            &AtomicBool::new(false),
-            Some(&target),
-            Some(&EchoGateway),
-        )
-        .ok();
+        TestServer::new("/dns-query", |q, _| answer(q.to_vec()))
+            .oblivious_by(Some(&target))
+            .ohttp_by(Some(&EchoGateway))
+            .h2(&mut s)
+            .ok();
     });
     let mut client = crate::H2Client::connect(deadline_connect(addr)).unwrap();
     assert_eq!(

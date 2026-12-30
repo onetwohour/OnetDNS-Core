@@ -232,19 +232,55 @@ fn a_proxied_port_answers_only_behind_a_proxy_header() {
 }
 
 #[test]
-fn closing_ends_once_the_open_connections_have_closed() {
-    let generation = Generation::new(Ipv4Addr::new(192, 0, 2, 1));
-    let cfg = Config {
-        listen: vec![free_addr()],
+fn each_protocol_holds_the_loops_until_its_connections_have_closed() {
+    let dir = ScratchDir::new();
+    let config_path = Some(dir.join(CONFIG_FILE_NAME));
+    let addr = free_addr();
+    let none = Config {
+        listen: vec![],
         do_udp: false,
+        tls_self_signed_host: Some("dns.test".into()),
         ..Config::default()
     };
-    generation.open(&cfg, SocketPool::default());
-    let mut client = answered_connection(cfg.listen[0], b"");
-    generation.close();
-    client.set_read_timeout(Some(DRAIN_IDLE / 2)).unwrap();
-    let closed = matches!(client.read(&mut [0; 1]), Ok(0));
-    assert!(closed, "연결을 남겨 두고 돌아왔습니다");
+    let configs = [
+        Config {
+            listen: vec![addr],
+            ..none.clone()
+        },
+        Config {
+            listen_dot: vec![addr],
+            ..none.clone()
+        },
+        Config {
+            listen_doh: vec![addr],
+            ..none.clone()
+        },
+        Config {
+            listen_dnscrypt: vec![addr],
+            ..none
+        },
+    ];
+    for (at, cfg) in configs.iter().enumerate() {
+        let generation = Generation::new(Ipv4Addr::new(192, 0, 2, 1));
+        dnscrypt::reconcile_dnscrypt(
+            cfg,
+            &generation.set,
+            &generation.handler,
+            &config_path,
+            &Arc::default(),
+            &Arc::default(),
+            &Arc::default(),
+        )
+        .unwrap();
+        generation.open(cfg, SocketPool::default());
+        assert!(generation.set.streams.lock_recover().is_some(), "{at}");
+        let mut client = TcpStream::connect(addr).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        generation.close();
+        client.set_read_timeout(Some(DRAIN_IDLE / 10)).unwrap();
+        let closed = matches!(client.read(&mut [0; 1]), Ok(0));
+        assert!(closed, "{at}: 연결을 남겨 두고 돌아왔습니다");
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -432,7 +468,12 @@ fn a_dnscrypt_address_keeps_its_resolver_key_when_reopened_from_its_export() {
     let old = Generation::new(Ipv4Addr::new(192, 0, 2, 1));
     open(&old);
     let served = dnscrypt_resolver_key(addr, &cfg.dnscrypt_provider_name);
-    let pool = old.set.export().unwrap();
+    let mut pool = old.set.export().unwrap();
+    let tcp = pool.take_tcp(SocketRole::Dnscrypt, addr);
+    assert!(!tcp.is_empty(), "TCP 소켓을 넘기지 않았습니다");
+    for socket in tcp {
+        pool.put(SocketRole::Dnscrypt, addr, ListeningSocket::Tcp(socket));
+    }
     old.close();
 
     let new = Generation::new(Ipv4Addr::new(192, 0, 2, 2));

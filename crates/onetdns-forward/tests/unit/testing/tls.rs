@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use onetdns_http2::frame::{error_code, flags, frame_type, write_frame, FrameHeader};
-use onetdns_http2::{serve_doh, DohAnswer};
+use onetdns_http2::{DohAnswer, TestServer};
 use onetdns_proto::Message;
 use onetdns_tls::{
     server_handshake, signer_from_pkcs8_der, ServerConfig, ServerResumption, TlsConnection,
@@ -144,7 +144,7 @@ pub(crate) enum DohReply {
 }
 
 /// A DoH upstream at /dns-query that replies to each query as `reply` says. It works on one
-/// request at a time, as [`serve_doh`] does.
+/// request at a time, as [`TestServer`] does.
 pub(crate) fn doh_upstream(
     reply: impl Fn(&Message) -> DohReply + Send + Sync + 'static,
 ) -> TlsUpstream {
@@ -155,7 +155,7 @@ pub(crate) fn doh_upstream(
             hung: &hung,
             ended: &ended,
         };
-        let _ = serve_doh(&mut stream, "/dns-query", |query, _| {
+        let _ = TestServer::new("/dns-query", |query, _| {
             let query = Message::parse(query).map_err(|_| "400")?;
             let message = match reply(&query) {
                 DohReply::Answer(message) => message,
@@ -168,7 +168,7 @@ pub(crate) fn doh_upstream(
                     ended.set(true);
                     message
                 }
-                // serve_doh stops without a word, for the GOAWAY to follow.
+                // The server stops without a word, for the GOAWAY to follow.
                 DohReply::Refuse => {
                     refused.set(true);
                     return Ok(None);
@@ -178,7 +178,8 @@ pub(crate) fn doh_upstream(
                 body: message.try_encode().unwrap(),
                 max_age: 0,
             }))
-        });
+        })
+        .h2(&mut stream);
         if refused.get() {
             refuse_all(&mut stream);
         } else if ended.get() {
@@ -196,13 +197,14 @@ pub(crate) fn stream_refusing_doh_upstream(address: Ipv4Addr) -> TlsUpstream {
         if opened.fetch_add(1, Ordering::Relaxed) == 0 {
             return refuse_streams(&mut stream);
         }
-        let _ = serve_doh(&mut stream, "/dns-query", |query, _| {
+        let _ = TestServer::new("/dns-query", |query, _| {
             let query = Message::parse(query).map_err(|_| "400")?;
             Ok(Some(DohAnswer {
                 body: answer_for(&query, address).try_encode().unwrap(),
                 max_age: 0,
             }))
-        });
+        })
+        .h2(&mut stream);
     })
 }
 

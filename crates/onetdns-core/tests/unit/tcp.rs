@@ -214,9 +214,6 @@ fn a_slow_reader_cannot_stretch_a_write_past_the_deadline() {
     assert_a_slow_reader_cannot_stretch(|server, deadline, data| {
         DeadlineTcp::new(server, deadline).write_all(data)
     });
-    assert_a_slow_reader_cannot_stretch(|server, deadline, data| {
-        WriteBy::new(&server, deadline).write_all(data)
-    });
 }
 
 #[test]
@@ -278,7 +275,7 @@ fn stop_ends_a_blocked_write_before_the_deadline() {
     let flag = stop.clone();
     let writer = std::thread::spawn(move || {
         let deadline = Instant::now() + Duration::from_secs(30);
-        let mut stream = WriteBy::new(&server, deadline).stop_on(&flag);
+        let mut stream = DeadlineTcp::new(server, deadline).stop_on(flag);
         let chunk = vec![0u8; 1 << 20];
         loop {
             if let Err(error) = stream.write_all(&chunk) {
@@ -363,88 +360,10 @@ fn draining_ends_only_an_idle_wait() {
     assert!(started.elapsed() >= DRAIN_IDLE);
 
     assert!(idle.read(&mut [0u8; 1]).is_err());
-    assert!(idle.idle_expired());
     idle.write_all(&[0]).expect("the drain must not end writes");
     assert!(started.elapsed() < Duration::from_secs(10));
     drop(idle_client);
     drop(sender.join().unwrap());
-}
-
-#[test]
-/// Treating a peer that sent part of a request as idle would hide a stalled request among
-/// normal closes.
-fn idle_expiry_requires_silence_since_the_deadline() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-    let (server, _) = listener.accept().unwrap();
-    let wait = Duration::from_millis(100);
-    let mut stream =
-        DeadlineTcp::new(server, Instant::now() + wait).stop_on(Arc::new(AtomicBool::new(false)));
-    assert!(stream.read(&mut [0u8; 1]).is_err());
-    assert!(
-        stream.idle_expired(),
-        "아무것도 받지 못한 대기를 쉬다가 끝난 것으로 보지 않았습니다"
-    );
-
-    client.write_all(&[1]).unwrap();
-    stream.set_deadline(Instant::now() + wait);
-    assert!(stream.read_exact(&mut [0u8; 2]).is_err());
-    assert!(
-        !stream.idle_expired(),
-        "요청 일부를 받은 대기를 쉬다가 끝난 것으로 보았습니다"
-    );
-
-    stream.set_deadline(Instant::now() + wait);
-    assert!(stream.read(&mut [0u8; 1]).is_err());
-    assert!(
-        stream.idle_expired(),
-        "데드라인을 다시 잡았는데 앞 대기에서 받은 기록이 남았습니다"
-    );
-    drop(client);
-}
-
-#[test]
-/// A server advertises its idle limit to clients, so the limit ends where a request starts
-/// arriving, and the request has its own time from that byte.
-fn an_awaited_request_gets_its_time_from_its_first_byte() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-    let (server, _) = listener.accept().unwrap();
-    let mut stream = DeadlineTcp::new(server, Instant::now());
-    let (short, long) = (Duration::from_millis(500), Duration::from_secs(30));
-
-    client.write_all(&[1]).unwrap();
-    stream.await_request(Instant::now() + short, long);
-    let mut byte = [0u8; 1];
-    stream.read_exact(&mut byte).unwrap();
-    std::thread::sleep(short);
-    client.write_all(&[2]).unwrap();
-    stream
-        .read_exact(&mut byte)
-        .expect("유휴 한도 안에 시작한 요청을 그 한도에서 끊었습니다");
-
-    stream.await_request(Instant::now() + short, long);
-    assert!(stream.read(&mut byte).is_err());
-    assert!(
-        stream.idle_expired(),
-        "아무것도 오지 않은 대기를 쉬다가 끝난 것으로 보지 않았습니다"
-    );
-
-    let started = Instant::now();
-    stream.await_request(started + long, short);
-    let drip = std::thread::spawn(move || {
-        while client.write_all(&[3]).is_ok() {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-    });
-    assert!(stream.read_exact(&mut [0u8; 4096]).is_err());
-    assert!(!stream.idle_expired());
-    assert!(
-        started.elapsed() < long / 3,
-        "요청 시간을 첫 바이트가 아니라 마지막 바이트부터 쟀습니다"
-    );
-    drop(stream);
-    drip.join().unwrap();
 }
 
 #[test]

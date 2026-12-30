@@ -7,7 +7,7 @@ use onetdns_tls::ClientConfig;
 use crate::transport::doq::Doq;
 
 mod budget;
-use crate::transport::testing::error_count;
+use crate::testing::error_count;
 
 #[test]
 fn a_validated_path_takes_no_packets_from_another_port() {

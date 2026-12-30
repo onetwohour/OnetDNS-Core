@@ -52,61 +52,6 @@ pub fn send_by(stream: &TcpStream, bufs: &[IoSlice<'_>], deadline: Instant) -> i
     sys::send_by(stream, bufs, deadline)
 }
 
-/// A socket whose writes each end by one deadline, however slowly the peer reads.
-pub struct WriteBy<'a> {
-    stream: &'a TcpStream,
-    deadline: Instant,
-    stop: Option<&'a AtomicBool>,
-}
-
-impl<'a> WriteBy<'a> {
-    pub fn new(stream: &'a TcpStream, deadline: Instant) -> Self {
-        Self {
-            stream,
-            deadline,
-            stop: None,
-        }
-    }
-
-    /// Ends a write with ConnectionAborted once `flag` is set, checked every STOP_POLL.
-    pub fn stop_on(mut self, flag: &'a AtomicBool) -> Self {
-        self.stop = Some(flag);
-        self
-    }
-
-    fn send(&self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
-        let Some(stop) = self.stop else {
-            return send_by(self.stream, bufs, self.deadline);
-        };
-        loop {
-            if stop.load(Ordering::Relaxed) {
-                return Err(io::ErrorKind::ConnectionAborted.into());
-            }
-            let slice = self.deadline.min(Instant::now() + STOP_POLL);
-            match send_by(self.stream, bufs, slice) {
-                Err(error)
-                    if error.kind() == io::ErrorKind::TimedOut
-                        && Instant::now() < self.deadline => {}
-                result => return result,
-            }
-        }
-    }
-}
-
-impl Write for WriteBy<'_> {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.send(&[IoSlice::new(buf)])
-    }
-
-    fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
-        self.send(bufs)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
 /// Starts connecting to `addr` and returns at once with a non-blocking socket that child processes
 /// do not inherit. The socket turns writable when the connect ends; `connect_done` then tells how.
 /// `source` picks the source address, unless it is unspecified.
@@ -289,10 +234,9 @@ mod sys {
     }
 }
 
-/// The deadline covers all work on the connection, not one read, until set_deadline moves it or a
-/// request awaited with await_request starts arriving. Past it, reads and writes fail with
-/// TimedOut; once a stop flag is set, with ConnectionAborted. With no flag to watch, the whole
-/// remaining time goes into one wait.
+/// The deadline covers all work on the connection, not one read, until set_deadline moves it.
+/// Past it, reads and writes fail with TimedOut; once a stop flag is set, with ConnectionAborted.
+/// With no flag to watch, the whole remaining time goes into one wait.
 pub struct DeadlineTcp<S = TcpStream> {
     stream: S,
     deadline: Instant,
@@ -303,8 +247,6 @@ pub struct DeadlineTcp<S = TcpStream> {
     received: bool,
     /// When the deadline was last set.
     since: Instant,
-    /// While waiting for a request: the time it has from its first byte.
-    request: Option<Duration>,
 }
 
 impl DeadlineTcp {
@@ -323,7 +265,6 @@ impl<S> DeadlineTcp<S> {
             drain: None,
             received: false,
             since: Instant::now(),
-            request: None,
         }
     }
 
@@ -348,22 +289,6 @@ impl<S> DeadlineTcp<S> {
         self.deadline = deadline;
         self.received = false;
         self.since = Instant::now();
-        self.request = None;
-    }
-
-    /// For waiting on the next request after finishing one: the connection may stay idle until
-    /// `idle_until`, which a server advertises to clients, and the request has `request` from its
-    /// first byte.
-    pub fn await_request(&mut self, idle_until: Instant, request: Duration) {
-        self.set_deadline(idle_until);
-        self.request = Some(request);
-    }
-
-    /// Whether the deadline passed with nothing read since it was set. With the deadline set to
-    /// wait for the next request, that is a connection that went idle; a peer that stalls
-    /// mid-request sent something, so it does not count.
-    pub fn idle_expired(&self) -> bool {
-        !self.received && Instant::now() >= self.read_deadline()
     }
 
     pub fn get_ref(&self) -> &S {
@@ -427,9 +352,6 @@ impl<S: Read + SocketTimeouts> Read for DeadlineTcp<S> {
                 Err(error) if waits_again(&error) => {}
                 result => {
                     if matches!(result, Ok(n) if n > 0) {
-                        if let Some(request) = self.request.take() {
-                            self.deadline = Instant::now() + request;
-                        }
                         self.received = true;
                     }
                     return result;

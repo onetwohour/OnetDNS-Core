@@ -1,4 +1,5 @@
 use super::*;
+use crate::testing::{pad, respond, secretbox_seal, unsealed};
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 
 fn txt_query(label: &[u8]) -> Vec<u8> {
@@ -52,27 +53,28 @@ fn secretbox_matches_libsodium_layout() {
     let expected = "a1fcfe60564f2a1ecdf820a26ad00cac009a7ff9d75c488b3932a1d50f363073\
                     a341f062e01d631d6d0441e05f6959575c1297c3884bfbaea75cf251c10acfe9\
                     2fd3331fc443a4d5ac3d05cb4d7e1a7cc4652850";
-    let sealed = secretbox_seal(&key, &nonce, msg);
+    let mut sealed = secretbox_seal(&key, &nonce, msg);
     let hex: String = sealed.iter().map(|b| format!("{b:02x}")).collect();
     assert_eq!(hex, expected);
     assert_eq!(
-        secretbox_open(&key, &nonce, &sealed).as_deref(),
+        secretbox_open(&key, &nonce, &mut sealed).as_deref(),
         Some(&msg[..])
     );
 }
 
 #[test]
 fn malformed_padding_is_rejected() {
-    assert_eq!(unpad(&[]), Vec::<u8>::new());
-    assert_eq!(unpad(&[1, 2, 0, 0]), Vec::<u8>::new());
-    assert_eq!(unpad(&[1, 2, 0x80, 0]), vec![1, 2]);
+    assert_eq!(unpadded_len(&[]), None);
+    assert_eq!(unpadded_len(&[0, 0]), None);
+    assert_eq!(unpadded_len(&[1, 2, 0, 0]), None);
+    assert_eq!(unpadded_len(&[1, 2, 0x80, 0]), Some(2));
 
     let key = [7u8; 32];
     let client_nonce = [3u8; 12];
     let mut nonce = [0u8; 24];
     nonce[..12].copy_from_slice(&client_nonce);
-    let ciphertext = secretbox_seal(&key, &nonce, &[1, 2, 0, 0]);
-    assert_eq!(decrypt_query(&key, &client_nonce, &ciphertext), None);
+    let mut ciphertext = secretbox_seal(&key, &nonce, &[1, 2, 0, 0]);
+    assert_eq!(decrypt_query(&key, &client_nonce, &mut ciphertext), None);
 }
 
 #[test]
@@ -179,20 +181,15 @@ fn a_restarted_server_answers_clients_holding_the_old_certificate() {
 
     let answer: &[u8] =
         b"\x12\x34\x81\x80\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01";
-    let reply = crate::server::respond(
-        &restarted,
-        &packet,
-        "127.0.0.1:5353".parse().unwrap(),
-        &crate::testing::Answering::new(|received: &[u8]| {
-            assert_eq!(received, query);
-            Some(answer.to_vec())
-        }),
-    )
+    let reply = respond(&restarted, &packet, |received| {
+        assert_eq!(received, query);
+        Some(answer.to_vec())
+    })
     .expect("재시작한 서버는 이전 인증서로 봉한 질의에 답해야 합니다");
     let mut response_nonce = [0u8; 24];
     response_nonce.copy_from_slice(&reply[8..32]);
-    let plain = secretbox_open(&shared, &response_nonce, &reply[32..]).expect("응답 복호화");
-    assert_eq!(unpad(&plain), answer);
+    let plain = unsealed(&shared, &response_nonce, &reply[32..]).expect("응답 복호화");
+    assert_eq!(plain, answer);
 }
 
 #[test]
@@ -250,22 +247,27 @@ fn full_dnscrypt_roundtrip() {
         "MAC 곳을 가리는 우연이 아닌지 확인합니다"
     );
 
-    let decrypted = decrypt_query(&server_shared, &client_nonce, &qct).expect("서버 복호화");
+    let mut received = qct.clone();
+    let decrypted =
+        decrypt_query(&server_shared, &client_nonce, &mut received).expect("서버 복호화");
     assert_eq!(decrypted, dns_query, "복호화된 질의 = 원본");
 
     // A MAC moved to the end must be rejected; this pins it to the front.
     let mut tag_appended = qct[16..].to_vec();
     tag_appended.extend_from_slice(&qct[..16]);
     assert_eq!(
-        decrypt_query(&server_shared, &client_nonce, &tag_appended),
+        decrypt_query(&server_shared, &client_nonce, &mut tag_appended),
         None,
         "MAC 은 암호문 앞에 옵니다"
     );
 
     let dns_response: &[u8] = b"\x12\x34\x81\x80\x00\x01\x00\x01\x00\x00\x00\x00fake-response";
-    let (rnonce, rct) = encrypt_response(&server_shared, &client_nonce, dns_response);
-    let rpt = secretbox_open(&client_shared, &rnonce, &rct).expect("클라이언트 복호화");
-    assert_eq!(unpad(&rpt), dns_response, "복호화된 응답 = 원본");
+    let mut sent = b"before".to_vec();
+    encrypt_response(&server_shared, &client_nonce, dns_response, &mut sent);
+    let (rnonce, rct) = sent[b"before".len()..].split_first_chunk().unwrap();
+    assert_eq!(rct.len() % 64, 16);
+    let plain = unsealed(&client_shared, rnonce, rct).expect("클라이언트 복호화");
+    assert_eq!(plain, dns_response, "복호화된 응답 = 원본");
 }
 
 #[test]
@@ -360,12 +362,8 @@ fn dnscrypt_listener_answers_over_a_real_socket() {
         &client_nonce,
         "논스 앞절반은 클라이언트 것"
     );
-    let plain = secretbox_open(&shared, &response_nonce, &buf[32..n]).expect("응답 복호화");
-    assert_eq!(
-        unpad(&plain),
-        answer,
-        "와이어로 받은 응답 = 서버가 만든 응답"
-    );
+    let plain = unsealed(&shared, &response_nonce, &buf[32..n]).expect("응답 복호화");
+    assert_eq!(plain, answer, "와이어로 받은 응답 = 서버가 만든 응답");
 
     shutdown.store(true, Ordering::Release);
     listener

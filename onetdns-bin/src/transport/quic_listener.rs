@@ -22,10 +22,10 @@ use onetdns_quic::retry::{parse_initial_header, InitialHeader, RetryKey};
 use onetdns_quic::{packet, ClosePeriod, Connection, H3Connection, QuicDiagnostic, QuicError};
 use onetdns_tls::ServerConfig;
 
-use super::observe;
 use super::quic_memory::{QueryCharge, QuicMemoryLease, QuicRunControl};
 use super::qworker::{self, QueryDone, QueryJob, WorkerPool};
 use crate::native::NativeServer;
+use onetdns_runtime::observe;
 use table::{ConnEntry, ConnState, ConnTable, Largest};
 
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -308,12 +308,6 @@ impl QuicListener {
             let _ = thread.join();
         }
         self.socket = None;
-    }
-
-    /// Lets the listener go once its connections end: the socket stays with them until then. QUIC
-    /// carries no admin request, so none of them waits on this.
-    pub(crate) fn retire(mut self) {
-        self.stop_reading();
     }
 }
 
@@ -641,7 +635,8 @@ impl<S: QuicService> Listener<S> {
         let room = entry.memory.room_with(ConnEntry::<S::Conn>::holds(conn));
         let received = conn.recv_datagram(bytes, room);
         if let Some(diagnostic) = conn.take_diagnostic() {
-            observe::record_quic_diagnostic(S::NAME, Some(entry.peer), diagnostic);
+            let stage = diagnostic.stage();
+            observe::record_error(S::NAME, stage, Some(entry.peer), diagnostic);
         }
         match received {
             Err(error) => {

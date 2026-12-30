@@ -8,6 +8,10 @@ license.workspace = true
 [dependencies]
 onetdns-core.workspace = true
 
+[features]
+# 연결 하나를 그 스레드에서 처리하는 시험용 서버(server::TestServer)를 외부 크레이트 테스트에 노출한다.
+test-server = []
+
 [dev-dependencies]
 onetdns-core = { workspace = true, features = ["test-alloc", "test-sockets"] }
 

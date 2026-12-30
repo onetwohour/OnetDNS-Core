@@ -38,10 +38,7 @@ use crate::generation::ConfigTextSlot;
 use crate::native::config::qtype_numbers;
 use crate::transport::TlsSlots;
 use crate::zones::ZoneState;
-use crate::{
-    cache, config::keys, native, os, os::mac, resolver::upstream, tls_material::revoke,
-    transport::observe,
-};
+use crate::{cache, config::keys, native, os, os::mac, resolver::upstream, tls_material::revoke};
 
 /// State-changing management requests go through here. A successor taking over may already have
 /// read the configuration, so they wait until the handoff ends.

@@ -1,4 +1,4 @@
-use std::io::{Read, Write};
+use std::io::Read;
 
 use crate::frame::{flags, FrameHeader, DEFAULT_MAX_FRAME, FRAME_HEADER_LEN};
 use crate::{reserve_within, H2Error};
@@ -34,88 +34,8 @@ pub(crate) fn payload_len(header: &FrameHeader) -> Result<usize, H2Error> {
     Ok(len)
 }
 
-/// A TLS record carries at most this much plaintext.
-pub(crate) const RECORD: usize = 16 * 1024;
-
-/// Frames queued for the peer, and the stream they go out on. They leave together before the
-/// connection next reads, so an answer and the window updates for its request share a TLS record
-/// and a system call.
-pub(crate) struct Outgoing<S> {
-    stream: S,
-    /// Less than a record.
-    queued: Vec<u8>,
-}
-
-impl<S: Write> Outgoing<S> {
-    pub(crate) fn new(stream: S) -> Self {
-        Self {
-            stream,
-            queued: Vec::new(),
-        }
-    }
-
-    /// The stream itself, to read from and to move its deadline. Send before reading: the peer may
-    /// wait for the queued frames before it sends anything more.
-    pub(crate) fn stream(&mut self) -> &mut S {
-        &mut self.stream
-    }
-
-    pub(crate) fn send(&mut self) -> Result<(), H2Error> {
-        self.send_queued().map_err(|_| H2Error::Io)
-    }
-
-    fn send_queued(&mut self) -> std::io::Result<()> {
-        if self.queued.is_empty() {
-            return Ok(());
-        }
-        let sent = self.stream.write_all(&self.queued);
-        // After a failed write the peer may hold part of a frame, so nothing queued can follow it.
-        self.queued.clear();
-        sent
-    }
-}
-
-impl<S: Write> Write for Outgoing<S> {
-    /// Fills the queue to a record and sends it. Of the rest, whole records go out without being
-    /// copied and what is left is queued, so records leave full and the queue stays under one.
-    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
-        let Some((head, rest)) = data.split_at_checked(RECORD - self.queued.len()) else {
-            self.queued.extend_from_slice(data);
-            return Ok(data.len());
-        };
-        self.queued.extend_from_slice(head);
-        self.send_queued()?;
-        let (whole, left) = rest.split_at(rest.len() - rest.len() % RECORD);
-        if !whole.is_empty() {
-            self.stream.write_all(whole)?;
-        }
-        self.queued.extend_from_slice(left);
-        Ok(data.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.send_queued()?;
-        self.stream.flush()
-    }
-}
-
-/// Writes the header and the payload apart; `Outgoing` gathers them into one write.
-pub(crate) fn send_frame<S: Write>(
-    stream: &mut S,
-    frame_type: u8,
-    flags: u8,
-    stream_id: u32,
-    payload: &[u8],
-) -> Result<(), H2Error> {
-    let header = FrameHeader::new(frame_type, flags, stream_id, payload.len() as u32).encode();
-    stream
-        .write_all(&header)
-        .and_then(|()| stream.write_all(payload))
-        .map_err(|_| H2Error::Io)
-}
-
 /// Distinguishes a closed connection from other errors.
-pub(crate) fn read_exact<S: Read>(stream: &mut S, buf: &mut [u8]) -> Result<(), H2Error> {
+fn read_exact<S: Read>(stream: &mut S, buf: &mut [u8]) -> Result<(), H2Error> {
     match stream.read_exact(buf) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Err(H2Error::Closed),

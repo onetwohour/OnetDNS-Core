@@ -1,4 +1,5 @@
 use super::*;
+use std::io::Write;
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
 use std::thread;
@@ -13,9 +14,13 @@ use crate::server::testing::{
     h2_connect, h2_connect_with, h2_exchange_on, initial_window, open_stream, resets,
     response_headers, spawn_shared,
 };
-use crate::testing::read_frame;
+use crate::server::{DohAnswer, TestServer};
+use crate::testing::{read_frame, send_frame};
 
+mod later;
 mod memory;
+
+const PATIENCE: Duration = Duration::from_secs(10);
 
 fn h2_client_doh(addr: std::net::SocketAddr, dns_query: &[u8], use_get: bool) -> Vec<u8> {
     let mut c = deadline_connect(addr);
@@ -94,11 +99,12 @@ fn run(use_get: bool) {
     let addr = listener.local_addr().unwrap();
     let server = thread::spawn(move || {
         let mut s = deadline_accept(&listener);
-        serve_doh(&mut s, "/dns-query", |q, _token| {
+        TestServer::new("/dns-query", |q, _token| {
             let mut r = q.to_vec();
             r.reverse();
             answer(r)
         })
+        .h2(&mut s)
         .ok();
     });
 
@@ -127,7 +133,7 @@ fn server_rejects_client_push_promise() {
     let addr = listener.local_addr().unwrap();
     let server = thread::spawn(move || {
         let mut stream = deadline_accept(&listener);
-        serve_doh(&mut stream, "/dns-query", |query, _| answer(query.to_vec()))
+        TestServer::new("/dns-query", |query, _| answer(query.to_vec())).h2(&mut stream)
     });
 
     let mut client = deadline_connect(addr);
@@ -173,7 +179,7 @@ fn server_requires_client_settings_as_first_frame() {
     let addr = listener.local_addr().unwrap();
     let server = thread::spawn(move || {
         let mut stream = deadline_accept(&listener);
-        serve_doh(&mut stream, "/dns-query", |query, _| answer(query.to_vec()))
+        TestServer::new("/dns-query", |query, _| answer(query.to_vec())).h2(&mut stream)
     });
 
     let mut client = deadline_connect(addr);
@@ -184,40 +190,6 @@ fn server_requires_client_settings_as_first_frame() {
     drop(client);
 
     assert!(matches!(server.join().unwrap(), Err(H2Error::Protocol)));
-}
-
-#[test]
-fn deadline_reset_ignores_control_only_traffic() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Arc;
-
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    let resets = Arc::new(AtomicUsize::new(0));
-    let server_resets = resets.clone();
-    let server = thread::spawn(move || {
-        let mut stream = deadline_accept(&listener);
-        serve_doh_with_deadline_reset(
-            &mut stream,
-            "/dns-query",
-            |query, _| answer(query.to_vec()),
-            |_| {
-                server_resets.fetch_add(1, Ordering::Relaxed);
-            },
-            &std::sync::atomic::AtomicBool::new(false),
-            None,
-            None,
-        )
-    });
-
-    let mut client = deadline_connect(addr);
-    client.write_all(frame::PREFACE).unwrap();
-    send_frame(&mut client, frame_type::SETTINGS, 0, 0, &[]).unwrap();
-    send_frame(&mut client, frame_type::PING, 0, 0, &[7; 8]).unwrap();
-    send_frame(&mut client, frame_type::GOAWAY, 0, 0, &[0; 8]).unwrap();
-
-    assert!(server.join().unwrap().is_ok());
-    assert_eq!(resets.load(Ordering::Relaxed), 1);
 }
 
 /// Frames the server sends until it closes the connection.
@@ -271,15 +243,9 @@ fn draining_announces_goaway_and_finishes_streams_it_took() {
     let server_draining = draining.clone();
     let server = thread::spawn(move || {
         let mut stream = deadline_accept(&listener);
-        serve_doh_with_deadline_reset(
-            &mut stream,
-            "/dns-query",
-            |query, _| answer(query.to_vec()),
-            |_| {},
-            &server_draining,
-            None,
-            None,
-        )
+        TestServer::new("/dns-query", |query, _| answer(query.to_vec()))
+            .stopping_at(&server_draining)
+            .h2(&mut stream)
     });
 
     let mut client = h2_connect(addr);
@@ -353,15 +319,9 @@ fn a_connection_accepted_while_draining_answers_its_first_request() {
     let addr = listener.local_addr().unwrap();
     let server = thread::spawn(move || {
         let mut stream = deadline_accept(&listener);
-        serve_doh_with_deadline_reset(
-            &mut stream,
-            "/dns-query",
-            |query, _| answer(query.to_vec()),
-            |_| {},
-            &std::sync::atomic::AtomicBool::new(true),
-            None,
-            None,
-        )
+        TestServer::new("/dns-query", |query, _| answer(query.to_vec()))
+            .stopping_at(&std::sync::atomic::AtomicBool::new(true))
+            .h2(&mut stream)
     });
 
     let mut client = h2_connect(addr);
@@ -384,15 +344,9 @@ fn idle_connection_ends_with_goaway_while_draining() {
         stream
             .set_read_timeout(Some(std::time::Duration::from_millis(200)))
             .unwrap();
-        serve_doh_with_deadline_reset(
-            &mut stream,
-            "/dns-query",
-            |query, _| answer(query.to_vec()),
-            |_| {},
-            &server_draining,
-            None,
-            None,
-        )
+        TestServer::new("/dns-query", |query, _| answer(query.to_vec()))
+            .stopping_at(&server_draining)
+            .h2(&mut stream)
     });
 
     let mut client = h2_connect(addr);
@@ -405,13 +359,12 @@ fn idle_connection_ends_with_goaway_while_draining() {
 
 #[test]
 /// A reset stream that kept its budget would refuse normal queries after enough cycles.
-/// Requests finish synchronously in the frame loop, so the cycles add no work either.
 fn rapid_reset_cycles_do_not_leak_the_stream_budget() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let server = thread::spawn(move || {
         let mut stream = deadline_accept(&listener);
-        serve_doh(&mut stream, "/dns-query", |query, _| answer(query.to_vec()))
+        TestServer::new("/dns-query", |query, _| answer(query.to_vec())).h2(&mut stream)
     });
 
     let mut client = h2_connect(addr);
@@ -465,106 +418,9 @@ where
     let addr = listener.local_addr().unwrap();
     let server = thread::spawn(move || {
         let mut stream = deadline_accept(&listener);
-        serve_doh(&mut stream, "/dns-query", handler)
+        TestServer::new("/dns-query", handler).h2(&mut stream)
     });
     (addr, server)
-}
-
-/// Plays a client's bytes from a script and keeps each write the server makes apart.
-struct Scripted {
-    input: std::io::Cursor<Vec<u8>>,
-    writes: Vec<Vec<u8>>,
-}
-
-impl Scripted {
-    /// A client that sends its preface, an empty SETTINGS and a POST of `query` on stream 1.
-    fn post(query: &[u8]) -> Self {
-        let mut input = frame::PREFACE.to_vec();
-        frame::write_frame(&mut input, frame_type::SETTINGS, 0, 0, &[]);
-        let block = doh_post_header_block();
-        frame::write_frame(
-            &mut input,
-            frame_type::HEADERS,
-            flags::END_HEADERS,
-            1,
-            &block,
-        );
-        frame::write_frame(&mut input, frame_type::DATA, flags::END_STREAM, 1, query);
-        Self {
-            input: std::io::Cursor::new(input),
-            writes: Vec::new(),
-        }
-    }
-
-    /// The frame types in each write.
-    fn frame_types(&self) -> Vec<Vec<u8>> {
-        self.writes
-            .iter()
-            .map(|write| {
-                let mut types = Vec::new();
-                let mut rest = write.as_slice();
-                while let Some(h) = frame::FrameHeader::parse(rest) {
-                    types.push(h.frame_type);
-                    rest = &rest[frame::FRAME_HEADER_LEN + h.length as usize..];
-                }
-                types
-            })
-            .collect()
-    }
-}
-
-impl Read for Scripted {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        self.input.read(buf)
-    }
-}
-
-impl Write for Scripted {
-    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
-        self.writes.push(data.to_vec());
-        Ok(data.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-#[test]
-/// Each write is a TLS record and a system call, so what the server has to say goes out together
-/// before it next reads. A request that ends on its first DATA frame needs no window back: its
-/// stream takes no more, and the connection's credit returns once half the window is spent.
-fn frames_go_out_together_before_the_next_read() {
-    let mut stream = Scripted::post(b"query");
-    serve_doh(&mut stream, "/dns-query", |query, _| answer(query.to_vec())).unwrap();
-    assert_eq!(
-        stream.frame_types(),
-        [
-            vec![frame_type::SETTINGS],
-            vec![frame_type::SETTINGS],
-            vec![frame_type::HEADERS, frame_type::DATA],
-        ]
-    );
-}
-
-#[test]
-fn opening_and_answering_a_request_move_the_deadline() {
-    let mut stream = Scripted::post(b"query");
-    let mut resets = 0;
-    serve_doh_with_deadline_reset(
-        &mut stream,
-        "/dns-query",
-        |query, _| answer(query.to_vec()),
-        |_| resets += 1,
-        &std::sync::atomic::AtomicBool::new(false),
-        None,
-        None,
-    )
-    .unwrap();
-    assert_eq!(
-        resets, 3,
-        "연결을 열 때, 스트림을 열 때, 답할 때마다 데드라인을 옮겨야 합니다"
-    );
 }
 
 #[test]
@@ -744,28 +600,22 @@ fn frames_sent_before_a_reset_arrived_are_ignored() {
     let _ = server.join().unwrap();
 }
 
-/// A handler that answers each query with itself.
-type Echo = fn(&[u8], Option<&str>) -> Result<Option<DohAnswer>, &'static str>;
+/// Answers each query with itself.
+fn echo() -> impl Site {
+    TestServer::new("/dns-query", |query, _| answer(query.to_vec()))
+}
 
-/// A connection run frame by frame, without the frame loop's reads and flushes.
-fn driven() -> Connection<'static, Echo> {
+/// A connection run frame by frame, without the frame loop's flushes.
+fn driven() -> H2 {
     driven_within(usize::MAX)
 }
 
-fn driven_within(limit: usize) -> Connection<'static, Echo> {
-    let echo: Echo = |query, _| answer(query.to_vec());
-    let paid = Share::new(Arc::new(Budget::new(limit)));
-    Connection::new("/dns-query", echo, None, None, None, paid)
+fn driven_within(limit: usize) -> H2 {
+    H2::paid_by(Share::new(Arc::new(Budget::new(limit))), PATIENCE)
 }
 
 /// Hands `conn` one frame and returns the frames it wrote: type, stream, payload.
-fn drive(
-    conn: &mut Connection<'_, Echo>,
-    kind: u8,
-    flags: u8,
-    sid: u32,
-    payload: &[u8],
-) -> Vec<(u8, u32, Vec<u8>)> {
+fn drive(conn: &mut H2, kind: u8, flags: u8, sid: u32, payload: &[u8]) -> Vec<(u8, u32, Vec<u8>)> {
     let mut out = Vec::new();
     let h = FrameHeader {
         length: payload.len() as u32,
@@ -773,9 +623,14 @@ fn drive(
         flags,
         stream_id: sid,
     };
-    assert!(conn.frame(&mut out, h, payload).unwrap().is_continue());
+    let flow = conn.frame(&mut echo(), &mut out, h, payload);
+    assert!(flow.unwrap().is_continue());
+    frames_in(&out)
+}
+
+fn frames_in(out: &[u8]) -> Vec<(u8, u32, Vec<u8>)> {
     let mut frames = Vec::new();
-    let mut rest = out.as_slice();
+    let mut rest = out;
     while let Some(h) = FrameHeader::parse(rest) {
         let end = frame::FRAME_HEADER_LEN + h.length as usize;
         let payload = rest[frame::FRAME_HEADER_LEN..end].to_vec();
@@ -961,33 +816,16 @@ fn answers_waiting_for_window_hold_their_stream_slots() {
     let _ = server.join().unwrap();
 }
 
-/// A connection whose handler never answers, for driving its response queue directly.
-fn idle_connection(
-    limit: usize,
-) -> Connection<'static, impl Fn(&[u8], Option<&str>) -> Result<Option<DohAnswer>, &'static str>> {
-    Connection::new(
-        "/dns-query",
-        |_: &[u8], _: Option<&str>| Ok(None),
-        None,
-        None,
-        None,
-        Share::new(Arc::new(Budget::new(limit))),
-    )
-}
-
 #[test]
 /// A request error keeps its 4xx on HTTP/2 as on HTTP/1.1; a 5xx would make the client resend.
 fn doh_body_rejections_are_client_errors_not_server_errors() {
     let mut output = Vec::new();
-    idle_connection(usize::MAX)
-        .queue_response(
-            &mut output,
-            1,
-            AppResponse::Status(STATUS_BAD_REQUEST),
-            false,
-            true,
-        )
-        .unwrap();
+    driven().queue_response(
+        &mut output,
+        1,
+        AppResponse::Status(STATUS_BAD_REQUEST),
+        false,
+    );
     let mut wire = std::io::Cursor::new(output);
     let (frame_header, payload) = read_frame(&mut wire).unwrap();
     let block = strip_headers(&payload, frame_header.flags).unwrap();
@@ -1009,9 +847,7 @@ fn a_bodiless_response_stops_a_request_still_arriving() {
             relayed(b"HTTP/1.1 413 Payload Too Large\r\n\r\n"),
         ] {
             let mut output = Vec::new();
-            idle_connection(usize::MAX)
-                .queue_response(&mut output, 1, response, request_open, true)
-                .unwrap();
+            driven().queue_response(&mut output, 1, response, request_open);
             let mut wire = std::io::Cursor::new(output);
             let mut frames = Vec::new();
             while let Ok((header, payload)) = read_frame(&mut wire) {
@@ -1044,7 +880,7 @@ fn withheld_answers_end_the_connection_without_a_response() {
     let addr = listener.local_addr().unwrap();
     let server = thread::spawn(move || {
         let mut stream = deadline_accept(&listener);
-        serve_doh(&mut stream, "/dns-query", |_, _| Ok(None))
+        TestServer::new("/dns-query", |_, _| Ok(None)).h2(&mut stream)
     });
     let mut client = deadline_connect(addr);
     client.write_all(frame::PREFACE).unwrap();
@@ -1085,7 +921,7 @@ fn withheld_answers_end_the_connection_without_a_response() {
 #[test]
 /// RFC 8484 requires explicit freshness no longer than the minimum TTL of the answer section.
 fn doh_responses_declare_their_freshness() {
-    let mut conn = idle_connection(usize::MAX);
+    let mut conn = driven();
     for (max_age, cache_control) in [
         (42, "private, max-age=42"),
         (u32::MAX, "private, max-age=4294967295"),
@@ -1094,14 +930,12 @@ fn doh_responses_declare_their_freshness() {
         conn.queue_response(
             &mut output,
             1,
-            AppResponse::Dns(DohAnswer {
-                body: vec![1, 2, 3],
+            AppResponse::Dns {
+                wire: &[1, 2, 3],
                 max_age,
-            }),
+            },
             false,
-            true,
-        )
-        .unwrap();
+        );
         let mut wire = std::io::Cursor::new(output);
         let (frame_header, payload) = read_frame(&mut wire).unwrap();
         assert_eq!(frame_header.frame_type, frame_type::HEADERS);
@@ -1118,25 +952,6 @@ fn doh_responses_declare_their_freshness() {
             "HTTP/2 응답이 공유 캐시를 막고 신선도와 길이를 알려야 합니다"
         );
     }
-}
-
-#[test]
-/// Uncounted pending responses would make the limit meaningless.
-fn pending_responses_consume_concurrent_stream_budget() {
-    let streams = HashMap::new();
-    let pending = (0..MAX_H2_STREAMS)
-        .map(|index| {
-            (
-                (index as u32) * 2 + 1,
-                PendingBody {
-                    body: vec![0],
-                    offset: 0,
-                    request_open: false,
-                },
-            )
-        })
-        .collect();
-    assert_eq!(concurrent_streams(&streams, &pending), MAX_H2_STREAMS);
 }
 
 #[test]

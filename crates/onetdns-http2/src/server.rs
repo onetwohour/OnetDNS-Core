@@ -5,21 +5,27 @@ mod h1;
 mod h2;
 mod headers;
 mod oblivious;
+mod site;
 mod target;
+#[cfg(any(test, feature = "test-server"))]
+mod test_server;
 #[cfg(test)]
 #[path = "../tests/unit/server/testing.rs"]
 mod testing;
 mod web;
 
-pub use h1::{serve_doh_h1, serve_doh_h1_with_deadline_reset, serve_shared_h1_with_deadline_reset};
-pub use h2::{serve_doh, serve_doh_with_deadline_reset, serve_shared_with_deadline_reset};
+pub use h1::H1;
+pub use h2::H2;
 pub use headers::valid_doh_request_headers;
 pub use oblivious::{
     GatewayReply, Oblivious, ObliviousHttp, ObliviousReply, MAX_ODOH_MESSAGE, ODOH_CONFIGS_PATH,
     ODOH_MEDIA_TYPE, OHTTP_GATEWAY_PATH, OHTTP_KEYS_MEDIA_TYPE, OHTTP_REQUEST_MEDIA_TYPE,
     OHTTP_RESPONSE_MEDIA_TYPE,
 };
+pub use site::{Errand, Need, Reply, Request, Site};
 pub use target::{get_dns_param, match_doh_path};
+#[cfg(any(test, feature = "test-server"))]
+pub use test_server::{TestServer, TestWeb};
 pub use web::{Refusal, Web};
 
 use std::borrow::Cow;
@@ -35,9 +41,12 @@ fn doh_budget() -> Arc<Budget> {
         .clone()
 }
 
-enum AppResponse {
+enum AppResponse<'a> {
     Status(&'static str),
-    Dns(DohAnswer),
+    Dns {
+        wire: &'a [u8],
+        max_age: u32,
+    },
     Http(HttpReply),
     /// No answer for this request alone: HTTP/2 resets its stream and keeps the connection.
     Reset,
@@ -160,9 +169,8 @@ impl Media {
     }
 }
 
-/// DoH response body and its HTTP freshness lifetime. This layer does not parse DNS, so whoever
-/// built the response measures the lifetime; RFC 8484 caps it at the minimum TTL of the answer
-/// section.
+/// A DNS answer over HTTP. RFC 8484 caps `max_age` at the minimum TTL of the answer section, which
+/// this layer does not parse.
 pub struct DohAnswer {
     pub body: Vec<u8>,
     /// Cache-Control max-age, in seconds.

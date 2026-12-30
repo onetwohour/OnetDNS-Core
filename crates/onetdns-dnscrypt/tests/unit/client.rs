@@ -122,15 +122,10 @@ fn a_sealed_query_round_trips_through_the_server_path() {
 
     let answer: &[u8] =
         b"\x12\x34\x81\x80\x00\x01\x00\x00\x00\x00\x00\x00\x01a\x04test\x00\x00\x01\x00\x01";
-    let reply = crate::server::respond(
-        &provider,
-        &packet,
-        "127.0.0.1:5353".parse().unwrap(),
-        &crate::testing::Answering::new(|received: &[u8]| {
-            assert_eq!(received, query);
-            Some(answer.to_vec())
-        }),
-    )
+    let reply = crate::testing::respond(&provider, &packet, |received| {
+        assert_eq!(received, query);
+        Some(answer.to_vec())
+    })
     .unwrap();
     assert_eq!(session.open(&reply, &nonce).as_deref(), Some(answer));
     let (_, other_nonce) = session.seal(query, 256);

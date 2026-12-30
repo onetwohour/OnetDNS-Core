@@ -344,10 +344,21 @@ pub struct SharedWeb {
     retired: Arc<std::sync::atomic::AtomicBool>,
 }
 
-/// The DoH connection's flags: `drain` when its listener stops accepting, `stop` to end now.
-pub struct HandoffSignals {
+/// An HTTP/1.1 connection DoH gives up after its TLS handshake, before its first request.
+pub struct HandedOver<P> {
+    pub peer: SocketAddr,
+    pub socket: TcpStream,
+    pub tls: onetdns_tls::TlsConnection,
+    /// Received but not decrypted.
+    pub ciphertext: Vec<u8>,
+    /// Decrypted but not read.
+    pub plaintext: Vec<u8>,
+    /// DoH's listener has stopped, so the connection is to end when idle.
     pub drain: Arc<std::sync::atomic::AtomicBool>,
-    pub stop: Vec<Arc<std::sync::atomic::AtomicBool>>,
+    /// The connection is to end now.
+    pub stop: Arc<std::sync::atomic::AtomicBool>,
+    /// Dropped once the socket has closed.
+    pub place: P,
 }
 
 impl SharedWeb {
@@ -364,23 +375,36 @@ impl SharedWeb {
         &self.state.requests
     }
 
-    /// Takes over an HTTP/1.1 connection after DoH's TLS handshake. `ciphertext`: bytes DoH read
-    /// but did not decrypt. `request`: plaintext DoH read from the start of the request, paid for
-    /// by [`Self::requests`]; `unread`: plaintext DoH decrypted but did not read.
-    pub fn serve_connection(
-        &self,
-        socket: TcpStream,
-        tls: onetdns_tls::TlsConnection,
-        ciphertext: &[u8],
-        request: Buffer,
-        unread: &[u8],
-        signals: HandoffSignals,
-    ) {
-        let Ok(peer) = socket.peer_addr() else {
-            return;
-        };
+    /// Serves the connection on a thread of its own.
+    pub fn take_over<P: Send + 'static>(self: Arc<Self>, connection: HandedOver<P>) {
+        let peer = connection.peer;
+        let spawned = std::thread::Builder::new()
+            .name("onetdns-control-client".to_string())
+            .stack_size(CONTROL_CONNECTION_STACK_BYTES)
+            .spawn(move || {
+                let _ = onetdns_core::isolation::catch_request(|| self.serve(connection));
+            });
+        if let Err(error) = spawned {
+            record_control_error("thread_spawn", Some(peer), error);
+        }
+    }
+
+    fn serve<P>(&self, connection: HandedOver<P>) {
+        let HandedOver {
+            peer,
+            place: _place,
+            socket,
+            tls,
+            ciphertext,
+            plaintext,
+            drain,
+            stop,
+        } = connection;
         let timeouts = socket
-            .set_read_timeout(Some(Duration::from_secs(CONTROL_READ_TIMEOUT_SECS)))
+            .set_nonblocking(false)
+            .and_then(|()| {
+                socket.set_read_timeout(Some(Duration::from_secs(CONTROL_READ_TIMEOUT_SECS)))
+            })
             .and_then(|()| {
                 socket.set_write_timeout(Some(Duration::from_secs(CONTROL_WRITE_TIMEOUT_SECS)))
             });
@@ -388,7 +412,7 @@ impl SharedWeb {
             record_control_error("socket_options", Some(peer), error);
             return;
         }
-        let mut stream = SharedTcp::new(socket).with_tls(tls, ciphertext);
+        let mut stream = SharedTcp::new(socket).with_tls(tls, &ciphertext);
         let Some(_slot) = acquire_connection_slot(&self.active) else {
             record_control_error(
                 "connection_limit",
@@ -405,18 +429,18 @@ impl SharedWeb {
             stream.finish();
             return;
         };
-        let mut received = request;
-        if !received.extend(unread, self.state.requests.limit()) {
+        let mut received = Buffer::new(Share::new(self.state.requests.clone()));
+        let read = received.extend(&plaintext, self.state.requests.limit());
+        drop(plaintext);
+        if !read {
             record_overloaded(Some(peer));
             let _ = write_overloaded(stream.clone());
             stream.finish();
             return;
         }
-        let mut stop = signals.stop;
-        stop.push(self.retired.clone());
         let end = ConnectionEnd {
-            drain: Some(signals.drain),
-            stop,
+            drain: Some(drain),
+            stop: vec![stop, self.retired.clone()],
         };
         let served = handle_conn_inner(
             stream.clone(),

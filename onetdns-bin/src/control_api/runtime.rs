@@ -116,7 +116,7 @@ pub(super) fn cluster_propose(body: &str) -> Result<String, String> {
 /// Metrics the data path keeps outside the control plane's counters.
 pub(super) fn metrics_extra() -> String {
     let mut s = String::new();
-    let failures = observe::snapshot();
+    let failures = onetdns_runtime::observe::snapshot();
     if !failures.is_empty() {
         s.push_str(
             "# TYPE onetdns_transport_errors_total counter\n# HELP onetdns_transport_errors_total Total handling failures by transport stage\n",
@@ -165,21 +165,6 @@ pub(super) fn metrics_extra() -> String {
         s.push_str(&format!("onetdns_dnscrypt_dropped_total {dropped}\n"));
     }
 
-    let mut drops = onetdns_runtime::stream::TcpDrop::ALL
-        .iter()
-        .map(|reason| (reason.name(), reason.count()))
-        .filter(|(_, count)| *count > 0)
-        .peekable();
-    if drops.peek().is_some() {
-        s.push_str(
-            "# TYPE onetdns_tcp_dropped_total counter\n# HELP onetdns_tcp_dropped_total TCP connections closed right after accept, by reason\n",
-        );
-        for (reason, count) in drops {
-            s.push_str(&format!(
-                "onetdns_tcp_dropped_total{{reason=\"{reason}\"}} {count}\n"
-            ));
-        }
-    }
     s
 }
 

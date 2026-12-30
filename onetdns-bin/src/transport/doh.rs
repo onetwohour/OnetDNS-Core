@@ -1,28 +1,25 @@
 //! DoH listener: DNS over HTTP/2 over TLS, with HTTP/1.1 for clients that do not negotiate h2.
 
-use std::io;
-use std::net::{SocketAddr, TcpListener};
-use std::sync::atomic::AtomicBool;
+use std::io::ErrorKind;
+use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
-use onetdns_core::memory::{Budget, Buffer};
-use onetdns_core::tcp::DeadlineTcp;
+use onetdns_core::memory::Budget;
 use onetdns_core::token::TokenIdentity;
-use onetdns_proto::Message;
-use onetdns_runtime::{Handler, RequestCtx, Transmit, Transport as RtTransport};
-use onetdns_tls::{server_handshake, ServerConfig, TlsStream};
-
-use super::connection_limit::{
-    spawn_bounded_connection_thread, AdmissionProtocol, AdmittedConnection, ConnectionLimiter,
-    ConnectionSignals, EncryptedTcpListener, PrefixedTcp,
+use onetdns_http2::{
+    DohAnswer, Errand, Need, Oblivious, ObliviousHttp, Refusal, Reply, Request, Site, Web, H1, H2,
 };
-use super::observe;
+use onetdns_proto::{Message, RecordType};
+use onetdns_runtime::stream::{Asked, Left, Next, Queries, Received, Session, MESSAGE_DEADLINE};
+use onetdns_runtime::{observe, Handler, RequestCtx, Transmit, Transport};
+use onetdns_tls::TlsConnection;
+
 use super::odoh::{ObliviousConn, ObliviousDoh};
 use super::ohttp::OhttpConn;
+use super::tls::Protocol;
+use crate::cache::wire::skip_name;
 use crate::native::NativeServer;
-
-const DOH_IO_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The management server, set while `control_listen_https` equals a `listen_doh` address. The DoH
 /// listener there forwards non-DNS requests to it.
@@ -59,138 +56,86 @@ pub(crate) struct DashboardAt {
 
 impl DashboardAt {
     /// Read per connection, so new connections stop reaching it once the dashboard moves.
-    fn current(&self) -> Option<Arc<onetdns_control::SharedWeb>> {
-        self.slot
-            .0
-            .load()
-            .as_ref()
-            .as_ref()
-            .filter(|(addr, _)| *addr == self.addr)
-            .map(|(_, web)| web.clone())
+    fn for_client(&self, peer: SocketAddr) -> Option<Dashboard> {
+        let slot = self.slot.0.load();
+        let (addr, web) = slot.as_ref().as_ref()?;
+        (*addr == self.addr).then(|| Dashboard {
+            web: web.clone(),
+            peer,
+            local: self.addr,
+        })
     }
 }
 
-/// The management server as the web server of one HTTP/2 connection.
-struct DashboardConn<'a> {
-    web: &'a onetdns_control::SharedWeb,
+/// The management server as the web server of one connection.
+#[derive(Clone)]
+struct Dashboard {
+    web: Arc<onetdns_control::SharedWeb>,
     peer: SocketAddr,
     local: SocketAddr,
 }
 
-impl onetdns_http2::Web for DashboardConn<'_> {
+impl Web for Dashboard {
     fn requests(&self) -> &Arc<Budget> {
         self.web.requests()
     }
 
-    fn answer(&self, request: Buffer) -> Vec<u8> {
-        self.web.answer(request, self.peer, self.local)
-    }
-
-    fn refuse(&self, refusal: onetdns_http2::Refusal) -> Vec<u8> {
+    fn refuse(&self, refusal: Refusal) -> Vec<u8> {
         match refusal {
-            onetdns_http2::Refusal::TooLarge(bytes) => {
-                self.web.too_large(bytes, self.peer, self.local)
-            }
-            onetdns_http2::Refusal::Overloaded => self.web.overloaded(self.peer, self.local),
+            Refusal::TooLarge(bytes) => self.web.too_large(bytes, self.peer, self.local),
+            Refusal::Overloaded => self.web.overloaded(self.peer, self.local),
         }
     }
 }
 
-/// max-age for the response. RFC 8484 caps it at the smallest answer TTL and, for a negative
+/// max-age for the response `wire`. RFC 8484 caps it at the smallest answer TTL and, for a negative
 /// answer, at the SOA MINIMUM, which also holds behind an alias; 0 when there is neither. Without
 /// it, intermediate caches would guess a lifetime and could keep the answer past its TTL.
-pub(crate) fn http_freshness_secs(msg: &Message) -> u32 {
-    let negative = msg
-        .authorities
-        .iter()
-        .filter_map(|record| match &record.rdata {
-            onetdns_proto::RData::Soa(soa) => Some(record.ttl.min(soa.minimum)),
-            _ => None,
-        });
-    msg.answers
-        .iter()
-        .map(|record| record.ttl)
-        .chain(negative)
-        .min()
-        .unwrap_or(0)
+pub(crate) fn http_freshness_secs(wire: &[u8]) -> u32 {
+    shortest_life(wire).unwrap_or(0)
 }
 
-fn doh_answer(response: &Message) -> Result<onetdns_http2::DohAnswer, &'static str> {
-    Ok(onetdns_http2::DohAnswer {
-        body: response.try_encode().map_err(|_| "502")?,
-        max_age: http_freshness_secs(response),
-    })
+fn shortest_life(wire: &[u8]) -> Option<u32> {
+    let [_, _, _, _, q0, q1, a0, a1, n0, n1, ..] = *wire else {
+        return None;
+    };
+    let questions = u16::from_be_bytes([q0, q1]);
+    let answers = u32::from(u16::from_be_bytes([a0, a1]));
+    let authorities = u32::from(u16::from_be_bytes([n0, n1]));
+    let mut pos = 12;
+    for _ in 0..questions {
+        pos = skip_name(wire, pos)? + 4;
+    }
+    let mut shortest = None;
+    for at in 0..answers + authorities {
+        let (fixed, rest) = wire.get(skip_name(wire, pos)?..)?.split_first_chunk()?;
+        let [t0, t1, _, _, ttl @ .., l0, l1]: [u8; 10] = *fixed;
+        let rdata = rest.get(..usize::from(u16::from_be_bytes([l0, l1])))?;
+        pos = wire.len() - rest.len() + rdata.len();
+        let mut life = u32::from_be_bytes(ttl);
+        if at >= answers {
+            if u16::from_be_bytes([t0, t1]) != RecordType::SOA.0 {
+                continue;
+            }
+            life = life.min(u32::from_be_bytes(*rdata.last_chunk()?));
+        }
+        shortest = Some(shortest.map_or(life, |shortest: u32| shortest.min(life)));
+    }
+    shortest
 }
 
 /// The response as an HTTP body; one that cannot be encoded becomes a 502.
-struct Body(Option<Result<onetdns_http2::DohAnswer, &'static str>>);
+struct Body(Option<Result<DohAnswer, &'static str>>);
 
 impl Transmit for Body {
     fn send(&mut self, response: &Message) -> Option<&[u8]> {
-        let answer = self.0.insert(doh_answer(response)).as_ref().ok()?;
-        Some(&answer.body)
+        let encoded = response.try_encode().map_err(|_| "502");
+        let answer = encoded.map(|body| DohAnswer {
+            max_age: http_freshness_secs(&body),
+            body,
+        });
+        Some(&self.0.insert(answer).as_ref().ok()?.body)
     }
-}
-
-/// Serves DoH on the bound `listener`, the `oblivious` services, and the management server while
-/// `dashboard` holds one.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn serve_doh(
-    listener: TcpListener,
-    tls: Arc<onetdns_core::SnapshotCell<ServerConfig>>,
-    handler: Arc<NativeServer>,
-    path: String,
-    oblivious: Option<Arc<ObliviousDoh>>,
-    admission: Arc<ConnectionLimiter>,
-    shutdown: Arc<AtomicBool>,
-    dashboard: Option<DashboardAt>,
-) -> io::Result<EncryptedTcpListener> {
-    let path = Arc::new(path);
-    let drops = handler.clone();
-    EncryptedTcpListener::spawn(
-        listener,
-        "doh",
-        AdmissionProtocol::Tls,
-        admission,
-        move |source| drops.drops_source(source),
-        Some(shutdown),
-        move |connection: AdmittedConnection| {
-            let peer = connection.peer;
-            let tls = tls.clone();
-            let handler = handler.clone();
-            let path = path.clone();
-            let oblivious = oblivious.clone();
-            let dashboard = dashboard.clone();
-            let spawned = spawn_bounded_connection_thread("doh-connection", move || {
-                let AdmittedConnection {
-                    stream,
-                    signals,
-                    hold: _hold,
-                    ..
-                } = connection;
-                let result = onetdns_core::isolation::catch_request(|| {
-                    serve_conn(
-                        stream,
-                        tls.load().as_arc().clone(),
-                        &handler,
-                        &path,
-                        oblivious.as_deref(),
-                        dashboard.as_ref(),
-                        &signals,
-                    )
-                });
-                if let Ok(Err(stage)) = result {
-                    if !signals.stopping() {
-                        observe::record_error("doh", stage, Some(peer), stage);
-                    }
-                }
-            });
-            match spawned {
-                Ok(thread) => drop(thread),
-                Err(error) => observe::record_error("doh", "thread_spawn", Some(peer), error),
-            }
-        },
-    )
 }
 
 /// The identity of a client's path token, if a client entry lists it: anyone can make one up. A
@@ -230,175 +175,285 @@ pub(crate) fn auth_identity<'a>(
     certificate.or(token.map(TokenIdentity::as_str))
 }
 
-#[expect(clippy::too_many_lines)]
-fn serve_conn(
-    tcp: PrefixedTcp,
-    tls: Arc<ServerConfig>,
-    handler: &NativeServer,
-    path: &str,
-    oblivious: Option<&ObliviousDoh>,
-    dashboard: Option<&DashboardAt>,
-    signals: &ConnectionSignals,
-) -> Result<(), &'static str> {
-    let src = tcp.peer_addr().map_err(|_| "peer_addr")?;
-    let local = tcp.local_addr().map_err(|_| "local_addr")?;
-    let mut tcp = signals.watch(DeadlineTcp::new(tcp, Instant::now() + DOH_IO_TIMEOUT));
-    let conn = server_handshake(&mut tcp, tls).map_err(|_| "tls_handshake")?;
+/// What a DoH listener serves: DNS, the `oblivious` services, and the management server while
+/// `dashboard` holds one.
+pub(super) struct Doh {
+    pub handler: Arc<NativeServer>,
+    pub path: String,
+    pub oblivious: Option<Arc<ObliviousDoh>>,
+    pub dashboard: Option<DashboardAt>,
+}
 
-    let alpn = conn.alpn().map(|a| a.to_vec());
-    let tls_auth_identity = conn.client_auth_identity().map(|s| s.to_string());
-    let mut stream = TlsStream::new(conn, tcp);
+impl Protocol for Doh {
+    type Session = Http;
 
-    // Failures are HTTP statuses. An unreadable body is the request's fault, so it gets a 4xx; a
-    // 5xx means a server fault, and clients would resend to the same server. A query the handler
-    // chose not to answer gets no status; the connection just ends.
-    let answer = |q: &[u8],
-                  auth_identity: Option<&str>|
-     -> Result<Option<onetdns_http2::DohAnswer>, &'static str> {
-        let request = match Message::parse(q) {
-            Ok(request) => request,
-            Err(error) => {
-                observe::record_error("doh", "dns_parse", Some(src), error);
-                return Err("400");
-            }
+    const TRANSPORT: Transport = Transport::DoH;
+
+    fn start(self: &Arc<Self>, peer: SocketAddr, tls: &TlsConnection) -> Http {
+        let version = if tls.alpn() == Some(b"h2") {
+            Version::H2(Box::new(H2::new(MESSAGE_DEADLINE)))
+        } else {
+            Version::H1(H1::new(MESSAGE_DEADLINE))
         };
-        if request.header.response {
-            observe::record_error(
-                "doh",
-                "dns_response_as_query",
-                Some(src),
-                "unsolicited DNS response",
-            );
+        let dashboard = self.dashboard.as_ref();
+        let client = Client {
+            doh: self.clone(),
+            peer,
+            certificate: tls.client_auth_identity().map(Box::from),
+            dashboard: dashboard.and_then(|dashboard| dashboard.for_client(peer)),
+        };
+        Http { client, version }
+    }
+
+    fn leave(session: Http, tls: TlsConnection, data: Vec<u8>, left: Left) {
+        let Client {
+            peer, dashboard, ..
+        } = session.client;
+        if let Some(dashboard) = dashboard {
+            dashboard.web.take_over(onetdns_control::HandedOver {
+                peer,
+                socket: left.stream,
+                tls,
+                ciphertext: left.unread,
+                plaintext: data,
+                drain: left.place.stopping.clone(),
+                stop: left.place.cut.clone(),
+                place: left.place,
+            });
+        }
+    }
+}
+
+pub(super) struct Http {
+    client: Client,
+    version: Version,
+}
+
+enum Version {
+    H1(H1),
+    H2(Box<H2>),
+}
+
+impl Session for Http {
+    fn receive(
+        &mut self,
+        input: &mut [u8],
+        queries: &mut Queries<'_>,
+        out: &mut Vec<u8>,
+    ) -> Received {
+        let now = queries.now();
+        let client = &self.client;
+        let mut visit = Visit { client, queries };
+        let received = match &mut self.version {
+            Version::H1(h1) => {
+                let need = h1.receive(input, &mut visit, now, out);
+                let used = if need == Need::End { input.len() } else { 0 };
+                Ok((used, need))
+            }
+            Version::H2(h2) => h2.receive(input, &mut visit, now, out),
+        };
+        let (used, need) = received.unwrap_or_else(|error| {
+            client.record("http2_connection", format_args!("{error:?}"));
+            (input.len(), Need::End)
+        });
+        let next = match need {
+            Need::Input => Next::Input,
+            Need::Room => Next::Room,
+            Need::Output => Next::Output,
+            Need::Leave => Next::Leave,
+            Need::End => Next::End,
+        };
+        Received { used, next }
+    }
+
+    fn answer(&mut self, stream: u32, wire: &[u8], out: &mut Vec<u8>) -> bool {
+        match &mut self.version {
+            Version::H1(_) if wire.is_empty() => false,
+            Version::H1(h1) => {
+                h1.answer(wire, http_freshness_secs, out);
+                true
+            }
+            Version::H2(h2) => h2.answer(stream, wire, http_freshness_secs, out),
+        }
+    }
+
+    fn deadline(&self) -> Option<Instant> {
+        match &self.version {
+            Version::H1(h1) => h1.deadline(),
+            Version::H2(h2) => h2.deadline(),
+        }
+    }
+
+    fn stop(&mut self, out: &mut Vec<u8>) {
+        if let Version::H2(h2) = &mut self.version {
+            h2.stop(out);
+        }
+    }
+
+    fn close(&mut self, _: Option<ErrorKind>, out: &mut Vec<u8>) {
+        if let Version::H2(h2) = &mut self.version {
+            h2.close(out);
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Client {
+    doh: Arc<Doh>,
+    peer: SocketAddr,
+    certificate: Option<Box<str>>,
+    dashboard: Option<Dashboard>,
+}
+
+impl Client {
+    fn record(&self, stage: &'static str, detail: impl std::fmt::Display) {
+        observe::record_error("doh", stage, Some(self.peer), detail);
+    }
+
+    fn ctx<'a>(
+        &'a self,
+        raw: Option<&'a [u8]>,
+        token: Option<&'a TokenIdentity>,
+    ) -> RequestCtx<'a> {
+        RequestCtx {
+            src: self.peer,
+            transport: Doh::TRANSPORT,
+            raw,
+            auth_identity: auth_identity(self.certificate.as_deref(), token),
+        }
+    }
+
+    /// Refuses what has no answer in DNS. It is the request's fault, so it gets a 4xx; a 5xx means
+    /// a server fault, and clients would resend to the same server.
+    fn check(&self, query: &[u8]) -> Result<(), &'static str> {
+        if query.len() < 12 {
+            self.record("dns_short_message", "DNS message shorter than its header");
             return Err("400");
         }
-        let ctx = RequestCtx {
-            src,
-            transport: RtTransport::DoH,
-            raw: Some(q),
-            auth_identity,
-        };
+        if query[2] & 0x80 != 0 {
+            self.record("dns_response_as_query", "unsolicited DNS response");
+            return Err("400");
+        }
+        Ok(())
+    }
+
+    fn resolve(&self, query: &[u8]) -> Result<Option<DohAnswer>, &'static str> {
+        self.check(query)?;
+        let request = Message::parse(query).map_err(|error| {
+            self.record("dns_parse", error);
+            "400"
+        })?;
         let mut body = Body(None);
-        handler.respond(&request, &ctx, Instant::now(), &mut body);
+        let ctx = self.ctx(Some(query), None);
+        self.doh
+            .handler
+            .respond(&request, &ctx, Instant::now(), &mut body);
         body.0.transpose()
-    };
-    let resolve = |q: &[u8]| answer(q, tls_auth_identity.as_deref());
-    let dns =
-        |q: &[u8], token: Option<&str>| -> Result<Option<onetdns_http2::DohAnswer>, &'static str> {
-            let token = token
-                .map(|token| path_token(handler, "doh", src, token).ok_or("403"))
-                .transpose()?;
-            answer(
-                q,
-                auth_identity(tls_auth_identity.as_deref(), token.as_ref()),
-            )
-        };
-    let admit_relay = || {
-        handler.admit_relay(&RequestCtx {
-            src,
-            transport: RtTransport::DoH,
-            raw: None,
-            auth_identity: tls_auth_identity.as_deref(),
-        })
-    };
-    let ohttp = oblivious
-        .filter(|service| service.gateway.is_some() || service.ohttp_relays.is_some())
-        .map(|service| OhttpConn {
+    }
+
+    /// The HTTP/1.1 response to `errand`, which may wait for a target or a gateway.
+    fn run(&self, errand: &Errand) -> Option<Vec<u8>> {
+        let service = self.doh.oblivious.as_deref()?;
+        let resolve = |query: &[u8]| self.resolve(query);
+        let admit_relay = || self.doh.handler.admit_relay(&self.ctx(None, None));
+        let ohttp = OhttpConn {
             gateway: service.gateway.as_ref(),
             relays: service.ohttp_relays.as_ref(),
-            peer: src,
-            doh_path: path,
+            peer: self.peer,
+            doh_path: &self.doh.path,
             resolve,
             admit_relay,
-        });
-    let ohttp = ohttp
-        .as_ref()
-        .map(|conn| conn as &dyn onetdns_http2::ObliviousHttp);
-    let oblivious = oblivious
-        .filter(|service| service.target.is_some() || service.proxy.is_some())
-        .map(|service| ObliviousConn {
+        };
+        let odoh = ObliviousConn {
             service,
-            peer: src,
+            peer: self.peer,
             resolve,
             admit_relay,
-        });
-    let oblivious = oblivious
-        .as_ref()
-        .map(|conn| conn as &dyn onetdns_http2::Oblivious);
+        };
+        let serves_ohttp = service.gateway.is_some() || service.ohttp_relays.is_some();
+        let serves_odoh = service.target.is_some() || service.proxy.is_some();
+        errand.run(
+            &self.doh.path,
+            serves_odoh.then_some(&odoh as &dyn Oblivious),
+            serves_ohttp.then_some(&ohttp as &dyn ObliviousHttp),
+        )
+    }
+}
 
-    let reset = |stream: &mut TlsStream<DeadlineTcp<PrefixedTcp>>| {
-        stream
-            .inner_mut()
-            .set_deadline(Instant::now() + DOH_IO_TIMEOUT)
-    };
-    let web = dashboard.and_then(DashboardAt::current);
-    let served = match (alpn.as_deref(), web) {
-        (Some(b"h2"), None) => onetdns_http2::serve_doh_with_deadline_reset(
-            &mut stream,
-            path,
-            dns,
-            reset,
-            &signals.drain,
-            oblivious,
-            ohttp,
-        )
-        .map_err(|_| "http2_connection"),
-        (Some(b"h2"), Some(web)) => onetdns_http2::serve_shared_with_deadline_reset(
-            &mut stream,
-            path,
-            dns,
-            reset,
-            &signals.drain,
-            oblivious,
-            ohttp,
-            &DashboardConn {
-                web: &web,
-                peer: src,
-                local,
-            },
-        )
-        .map_err(|_| "http2_connection"),
-        (_, None) => onetdns_http2::serve_doh_h1_with_deadline_reset(
-            &mut stream,
-            path,
-            dns,
-            reset,
-            oblivious,
-            ohttp,
-        )
-        .map_err(|_| "http1_connection"),
-        (_, Some(web)) => match onetdns_http2::serve_shared_h1_with_deadline_reset(
-            &mut stream,
-            path,
-            dns,
-            reset,
-            oblivious,
-            ohttp,
-            web.requests(),
-        ) {
-            Ok(Some(request)) => {
-                // The web server takes the connection, and closes it as it closes its own.
-                let (conn, tcp, unread) = stream.into_parts();
-                let (socket, ciphertext) = tcp.into_inner().into_parts();
-                web.serve_connection(
-                    socket,
-                    conn,
-                    &ciphertext,
-                    request,
-                    &unread,
-                    onetdns_control::HandoffSignals {
-                        drain: signals.drain.clone(),
-                        stop: signals.stop_flags(),
-                    },
-                );
-                return Ok(());
+/// A connection's client while its input is read.
+struct Visit<'a, 'q> {
+    client: &'a Client,
+    queries: &'a mut Queries<'q>,
+}
+
+impl Site for Visit<'_, '_> {
+    fn doh_path(&self) -> &str {
+        &self.client.doh.path
+    }
+
+    fn web(&self) -> Option<&dyn Web> {
+        let dashboard = self.client.dashboard.as_ref();
+        dashboard.map(|dashboard| dashboard as &dyn Web)
+    }
+
+    fn oblivious(&self) -> bool {
+        self.client.doh.oblivious.is_some()
+    }
+
+    fn relays(&self, path: &[u8]) -> bool {
+        let service = self.client.doh.oblivious.as_ref();
+        service
+            .and_then(|service| service.ohttp_relays.as_ref()?.gateway(path))
+            .is_some()
+    }
+
+    fn ask(&mut self, stream: u32, request: Request<'_>) -> Reply<'_> {
+        let taken = match request {
+            Request::Dns { query, token } => return self.resolve(stream, query, token),
+            Request::Errand(errand) => {
+                let client = self.client.clone();
+                let held = errand.held();
+                self.queries.run(stream, held, move || client.run(&errand))
             }
-            Ok(None) => Ok(()),
-            Err(_) => Err("http1_connection"),
-        },
-    };
-    let (mut conn, tcp, _) = stream.into_parts();
-    super::dot::send_close_notify_without_waiting(&mut conn, &mut tcp.into_inner());
-    served
+            Request::Web(request) => {
+                let Some(dashboard) = self.client.dashboard.clone() else {
+                    return Reply::Status("404");
+                };
+                self.queries.run(stream, 0, move || {
+                    let Dashboard { web, peer, local } = dashboard;
+                    Some(web.answer(request, peer, local))
+                })
+            }
+        };
+        if taken {
+            Reply::LaterHttp
+        } else {
+            Reply::Status("503")
+        }
+    }
+}
+
+impl Visit<'_, '_> {
+    fn resolve(&mut self, stream: u32, query: &[u8], token: Option<&str>) -> Reply<'_> {
+        let client = self.client;
+        if let Err(status) = client.check(query) {
+            return Reply::Status(status);
+        }
+        let named = token.map(|token| path_token(&client.doh.handler, "doh", client.peer, token));
+        let Ok(token) = named.map_or(Ok(None), |named| named.map(Some).ok_or(())) else {
+            return Reply::Status("403");
+        };
+        let ctx = client.ctx(Some(query), token.as_ref());
+        match self.queries.ask(stream, query, &ctx) {
+            Asked::Answer(wire) => Reply::Dns {
+                wire,
+                max_age: http_freshness_secs(wire),
+            },
+            Asked::Later => Reply::LaterDns,
+            Asked::Full => Reply::Full,
+            Asked::Silent => Reply::Silent,
+        }
+    }
 }
 
 #[cfg(test)]

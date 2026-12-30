@@ -1,224 +1,149 @@
 //! HTTP/1.1 connections: the fallback for clients without h2, and the first request on a shared
-//! listener.
+//! listener. Each connection takes one request.
 
-use std::borrow::Cow;
-use std::io::{Read, Write};
-use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use onetdns_core::memory::{Budget, Buffer, Share};
-
-use super::oblivious::{
-    route_oblivious, route_ohttp, Oblivious, ObliviousHttp, Route, ODOH_CONFIGS_PATH,
-    OHTTP_GATEWAY_PATH,
-};
-use super::target::{get_dns_param, match_doh_path};
+use super::site::{ask, path_of, Need, Pace, Reply, Site};
+use super::target::match_doh_path;
 use super::web::serves_dns;
 use super::{
-    doh_budget, field_pairs, find_sub, AppResponse, DohAnswer, DohCacheControl, Media, StackStr,
-    ALLOWED_METHODS, MAX_DNS_MESSAGE, STATUS_BAD_GATEWAY, STATUS_BAD_REQUEST,
+    doh_budget, field_pairs, find_sub, AppResponse, DohCacheControl, Media, StackStr,
+    ALLOWED_METHODS, ODOH_CONFIGS_PATH, OHTTP_GATEWAY_PATH, STATUS_BAD_REQUEST,
     STATUS_CONTENT_TOO_LARGE, STATUS_METHOD_NOT_ALLOWED, STATUS_UNSUPPORTED_MEDIA_TYPE,
 };
-use crate::wire::RECORD;
-use crate::H2Error;
 
-/// Fallback for clients that did not negotiate h2 in ALPN.
-pub fn serve_doh_h1<S, H>(stream: &mut S, expected_path: &str, handler: H) -> Result<(), H2Error>
-where
-    S: Read + Write,
-    H: Fn(&[u8], Option<&str>) -> Result<Option<DohAnswer>, &'static str>,
-{
-    serve_doh_h1_with_deadline_reset(stream, expected_path, handler, |_| {}, None, None)
+pub struct H1 {
+    pace: Pace,
+    /// How much input has been counted, and how much of it cannot hold the end of the head.
+    seen: usize,
+    searched: usize,
+    /// How long the request is, once its head has been read.
+    whole: usize,
+    /// Whether the answer still to come is a DNS message.
+    dns: bool,
 }
 
-/// Only Content-Length bodies are accepted, not chunked. An encoding the front end reads
-/// differently is a request smuggling path, so unsupported encodings are refused.
-pub fn serve_doh_h1_with_deadline_reset<S, H, R>(
-    stream: &mut S,
-    expected_path: &str,
-    handler: H,
-    reset_deadline: R,
-    oblivious: Option<&dyn Oblivious>,
-    ohttp: Option<&dyn ObliviousHttp>,
-) -> Result<(), H2Error>
-where
-    S: Read + Write,
-    H: Fn(&[u8], Option<&str>) -> Result<Option<DohAnswer>, &'static str>,
-    R: FnMut(&mut S),
-{
-    serve_h1(
-        stream,
-        expected_path,
-        handler,
-        reset_deadline,
-        oblivious,
-        ohttp,
-        None,
-    )
-}
-
-/// `serve_doh_h1_with_deadline_reset` for a shared listener. A non-DNS request is not answered;
-/// the bytes read so far come back, paid for by the web server's `requests`, for it to take over.
-pub fn serve_shared_h1_with_deadline_reset<S, H, R>(
-    stream: &mut S,
-    expected_path: &str,
-    handler: H,
-    reset_deadline: R,
-    oblivious: Option<&dyn Oblivious>,
-    ohttp: Option<&dyn ObliviousHttp>,
-    requests: &Arc<Budget>,
-) -> Result<Option<Buffer>, H2Error>
-where
-    S: Read + Write,
-    H: Fn(&[u8], Option<&str>) -> Result<Option<DohAnswer>, &'static str>,
-    R: FnMut(&mut S),
-{
-    let mut web = None;
-    serve_h1(
-        stream,
-        expected_path,
-        handler,
-        reset_deadline,
-        oblivious,
-        ohttp,
-        Some((&mut web, requests)),
-    )?;
-    Ok(web)
-}
-
-fn serve_h1<S, H, R>(
-    stream: &mut S,
-    expected_path: &str,
-    handler: H,
-    mut reset_deadline: R,
-    oblivious: Option<&dyn Oblivious>,
-    ohttp: Option<&dyn ObliviousHttp>,
-    web: Option<(&mut Option<Buffer>, &Arc<Budget>)>,
-) -> Result<(), H2Error>
-where
-    S: Read + Write,
-    H: Fn(&[u8], Option<&str>) -> Result<Option<DohAnswer>, &'static str>,
-    R: FnMut(&mut S),
-{
-    reset_deadline(stream);
-    // Until it is routed, a shared listener's request takes the web server's memory.
-    let requests = web
-        .as_ref()
-        .map_or_else(doh_budget, |(_, requests)| Arc::clone(requests));
-    let limit = requests.limit();
-    let mut buf = Buffer::new(Share::new(requests));
-    let head_end = match read_h1_head(stream, &mut buf, limit)? {
-        Ok(end) => end,
-        Err(status) => return write_h1_status(stream, status),
-    };
-    let Some(head) = H1Head::parse(&buf[..head_end]) else {
-        return write_h1_status(stream, STATUS_BAD_REQUEST);
-    };
-    if let Some((web, _)) = web {
-        if !serves_dns(
-            head.method,
-            head.target,
-            head.content_type,
-            expected_path,
-            ohttp,
-        ) {
-            *web = Some(buf);
-            return Ok(());
+impl H1 {
+    /// `patience` is the time to send the largest DNS message in.
+    pub fn new(patience: Duration) -> Self {
+        Self {
+            pace: Pace::new(patience),
+            seen: 0,
+            searched: 0,
+            whole: 0,
+            dns: false,
         }
     }
 
-    let path_only = head.target.split(|&b| b == b'?').next().unwrap_or(b"");
-    let is_configs = head.method == b"GET" && path_only == ODOH_CONFIGS_PATH.as_bytes();
-    let token = match_doh_path(path_only, expected_path);
-    if token.is_none()
-        && !is_configs
-        && path_only != OHTTP_GATEWAY_PATH.as_bytes()
-        && !ohttp.is_some_and(|ohttp| ohttp.relays(path_only))
-    {
-        return write_h1_status(stream, "404");
+    /// When the request that has begun to arrive must be whole.
+    pub fn deadline(&self) -> Option<Instant> {
+        self.pace.by()
     }
 
-    let received = &buf[head_end + 4..];
-    let body;
-    let query = match head.method {
-        b"POST" => {
-            let length = match head.post_body_length() {
-                Ok(length) => length,
-                Err(status) => return write_h1_status(stream, status),
-            };
-            body = match read_h1_body(stream, received, length)? {
-                Ok(body) => body,
-                Err(status) => return write_h1_status(stream, status),
-            };
-            Some(Cow::Borrowed(&body[..]))
-        }
-        b"GET" => {
-            if head.content_length.is_some_and(|length| length != 0) || !received.is_empty() {
-                return write_h1_status(stream, STATUS_BAD_REQUEST);
+    /// Uses none of `input` until it ends, so each call has all there is.
+    pub fn receive(
+        &mut self,
+        input: &[u8],
+        site: &mut impl Site,
+        now: Instant,
+        out: &mut Vec<u8>,
+    ) -> Need {
+        match self.read(input, site, out) {
+            Ok(Need::Input) if input.is_empty() => Need::Input,
+            Ok(Need::Input) => {
+                self.pace.moved(input.len() - self.seen, now);
+                self.seen = input.len();
+                Need::Input
             }
-            get_dns_param(head.target).map(Cow::Owned)
-        }
-        _ => return write_h1_status(stream, STATUS_METHOD_NOT_ALLOWED),
-    };
-
-    let body_of = |kind| {
-        query
-            .as_deref()
-            .filter(|_| head.method == b"POST" && head.content_type == Some(kind))
-    };
-    let (method, target) = (head.method, head.target);
-    let route = route_ohttp(method, target, body_of(Media::OhttpRequest), ohttp).or_else(|| {
-        let message = body_of(Media::Oblivious);
-        route_oblivious(method, target, message, expected_path, oblivious)
-    });
-    match route {
-        Route::Doh => {}
-        Route::Respond(response) => {
-            return write_h1_app_response(stream, response, Share::new(doh_budget()))
-        }
-        Route::Drop => return Ok(()),
-    }
-    let Some(token) = token else {
-        return write_h1_status(stream, "404");
-    };
-
-    match query {
-        Some(q) if !q.is_empty() => match handler(&q, token) {
-            Ok(Some(answer)) if answer.body.len() <= MAX_DNS_MESSAGE => {
-                write_h1_response(stream, &answer.body, answer.max_age)
+            Ok(need) => {
+                self.pace.rest();
+                need
             }
-            Ok(Some(_)) => write_h1_status(stream, STATUS_BAD_GATEWAY),
-            Ok(None) => Ok(()),
-            Err(status) => write_h1_status(stream, status),
-        },
-        _ => write_h1_status(stream, STATUS_BAD_REQUEST),
+            Err(status) => {
+                self.pace.rest();
+                write_status(out, status);
+                Need::End
+            }
+        }
     }
-}
 
-/// Reads into `buf` until the head ends and returns where, or the refusing status.
-fn read_h1_head<S: Read>(
-    stream: &mut S,
-    buf: &mut Buffer,
-    limit: usize,
-) -> Result<Result<usize, &'static str>, H2Error> {
-    const END: &[u8] = b"\r\n\r\n";
-    let mut chunk = [0u8; 1024];
-    let mut searched = 0;
-    loop {
-        if let Some(at) = find_sub(&buf[searched..], END) {
-            return Ok(Ok(searched + at));
+    /// The answer to the request, which the site said would come later.
+    pub fn answer(&mut self, wire: &[u8], max_age: fn(&[u8]) -> u32, out: &mut Vec<u8>) {
+        if self.dns {
+            write_dns(out, wire, max_age(wire));
+        } else {
+            out.extend_from_slice(wire);
         }
-        // The end may straddle the next read.
-        searched = buf.len().saturating_sub(END.len() - 1);
-        let read = stream.read(&mut chunk).map_err(|_| H2Error::Io)?;
-        if read == 0 {
-            return Err(H2Error::Closed);
+    }
+
+    /// Only Content-Length bodies are accepted, not chunked. An encoding the front end reads
+    /// differently is a request smuggling path, so unsupported encodings are refused.
+    fn read(
+        &mut self,
+        input: &[u8],
+        site: &mut impl Site,
+        out: &mut Vec<u8>,
+    ) -> Result<Need, &'static str> {
+        const END: &[u8] = b"\r\n\r\n";
+        if input.len() < self.whole {
+            return Ok(Need::Input);
         }
-        if buf.len() + read > limit {
-            return Ok(Err("431"));
+        let end = find_sub(&input[self.searched..], END).map(|at| self.searched + at);
+        let limit = site
+            .web()
+            .map_or_else(|| doh_budget().limit(), |web| web.requests().limit());
+        if end.map_or(input.len(), |end| end + END.len()) > limit {
+            return Err("431");
         }
-        if !buf.extend(&chunk[..read], limit) {
-            return Ok(Err("503"));
+        let Some(end) = end else {
+            // The end may straddle the next read.
+            self.searched = input.len().saturating_sub(END.len() - 1);
+            return Ok(Need::Input);
+        };
+        self.searched = end;
+        let (head, received) = (&input[..self.searched], &input[self.searched + END.len()..]);
+        let head = H1Head::parse(head).ok_or(STATUS_BAD_REQUEST)?;
+        let relays = |path: &[u8]| site.relays(path);
+        let (path, doh_path) = (path_of(head.target), site.doh_path());
+        let (method, target, media) = (head.method, head.target, head.content_type);
+        if site.web().is_some() && !serves_dns(method, target, media, doh_path, relays) {
+            return Ok(Need::Leave);
         }
+        if match_doh_path(path, doh_path).is_none()
+            && !(method == b"GET" && path == ODOH_CONFIGS_PATH.as_bytes())
+            && path != OHTTP_GATEWAY_PATH.as_bytes()
+            && !site.relays(path)
+        {
+            return Err("404");
+        }
+        match method {
+            b"POST" => {
+                let length = head.post_body_length()?;
+                if received.len() > length {
+                    return Err(STATUS_BAD_REQUEST);
+                }
+                self.whole = self.searched + END.len() + length;
+                if received.len() < length {
+                    return Ok(Need::Input);
+                }
+            }
+            b"GET" if head.content_length.is_none_or(|length| length == 0) => {
+                if !received.is_empty() {
+                    return Err(STATUS_BAD_REQUEST);
+                }
+            }
+            b"GET" => return Err(STATUS_BAD_REQUEST),
+            _ => return Err(STATUS_METHOD_NOT_ALLOWED),
+        }
+        match ask(site, 0, method, target, media, received) {
+            Reply::Dns { wire, max_age } => write_dns(out, wire, max_age),
+            Reply::Status(status) => return Err(status),
+            Reply::Http(response) => out.extend_from_slice(&response),
+            Reply::LaterDns => self.dns = true,
+            Reply::Full => return Ok(Need::Room),
+            Reply::LaterHttp | Reply::Silent => {}
+        }
+        Ok(Need::End)
     }
 }
 
@@ -304,85 +229,46 @@ impl<'a> H1Head<'a> {
             return Err(STATUS_UNSUPPORTED_MEDIA_TYPE);
         };
         let length = self.content_length.ok_or("411")?;
-        if media.max_body().is_some_and(|max| length > max) {
+        if length > media.max_body().unwrap_or_else(|| doh_budget().limit()) {
             return Err(STATUS_CONTENT_TOO_LARGE);
         }
         Ok(length)
     }
 }
 
-/// Reads the `length`-byte body, of which `received` came with the head, or the refusing status.
-fn read_h1_body<S: Read>(
-    stream: &mut S,
-    received: &[u8],
-    length: usize,
-) -> Result<Result<Buffer, &'static str>, H2Error> {
-    if received.len() > length {
-        return Ok(Err(STATUS_BAD_REQUEST));
-    }
-    let requests = doh_budget();
-    if length > requests.limit() {
-        return Ok(Err(STATUS_CONTENT_TOO_LARGE));
-    }
-    let mut body = Buffer::new(Share::new(requests));
-    let mut chunk = [0u8; 1024];
-    let mut next = received;
-    loop {
-        if !body.extend(next, length) {
-            return Ok(Err("503"));
-        }
-        if body.len() == length {
-            return Ok(Ok(body));
-        }
-        let wanted = (length - body.len()).min(chunk.len());
-        let read = stream.read(&mut chunk[..wanted]).map_err(|_| H2Error::Io)?;
-        if read == 0 {
-            return Ok(Err(STATUS_BAD_REQUEST));
-        }
-        next = &chunk[..read];
-    }
-}
-
-fn write_h1_response<S: Write>(stream: &mut S, body: &[u8], max_age: u32) -> Result<(), H2Error> {
+fn write_dns(out: &mut Vec<u8>, wire: &[u8], max_age: u32) {
     let cache_control = DohCacheControl(max_age).value();
     let fields = [
         ("Content-Type", "application/dns-message"),
         ("Cache-Control", cache_control.as_str()),
     ];
-    write_h1(stream, "200", fields.into_iter(), body)
+    write_response(out, "200", fields.into_iter(), wire);
 }
 
-fn write_h1_app_response<S: Write>(
-    stream: &mut S,
-    response: AppResponse,
-    paid: Share,
-) -> Result<(), H2Error> {
+/// Every HTTP/1.1 response here closes the connection, so `Reset` leaves nothing to write.
+pub(super) fn write_app_response(out: &mut Vec<u8>, response: AppResponse<'_>) {
     match response {
-        AppResponse::Status(status) => write_h1_status(stream, status),
-        AppResponse::Dns(answer) => write_h1_response(stream, &answer.body, answer.max_age),
-        AppResponse::Http(reply) => match Buffer::adopt(paid, reply.body) {
-            Ok(body) => write_h1(stream, &reply.status, field_pairs(&reply.fields), &body),
-            Err(_) => write_h1_status(stream, "503"),
-        },
-        // Every HTTP/1.1 response here closes the connection, which then carries nothing else.
-        AppResponse::Reset => Ok(()),
+        AppResponse::Status(status) => write_status(out, status),
+        AppResponse::Dns { wire, max_age } => write_dns(out, wire, max_age),
+        AppResponse::Http(reply) => {
+            write_response(out, &reply.status, field_pairs(&reply.fields), &reply.body);
+        }
+        AppResponse::Reset => {}
     }
 }
 
-fn write_h1_status<S: Write>(stream: &mut S, status: &str) -> Result<(), H2Error> {
+fn write_status(out: &mut Vec<u8>, status: &str) {
     // A 405 must list the accepted methods, or the client cannot know what to retry with.
     let allow = (status == STATUS_METHOD_NOT_ALLOWED).then_some(("Allow", ALLOWED_METHODS));
-    write_h1(stream, status, allow.into_iter(), &[])
+    write_response(out, status, allow.into_iter(), &[]);
 }
 
-/// Writes a response that closes the connection. The head and as much of the body as fills a TLS
-/// record go out in one write, because a TLS stream seals each write in records of its own.
-fn write_h1<'f, S: Write>(
-    stream: &mut S,
+fn write_response<'f>(
+    out: &mut Vec<u8>,
     status: &str,
     fields: impl Iterator<Item = (&'f str, &'f str)> + Clone,
     body: &[u8],
-) -> Result<(), H2Error> {
+) {
     let length = StackStr::<20>::new(body.len());
     let last = [("Content-Length", length.as_str()), ("Connection", "close")];
     let reason = reason(status);
@@ -395,24 +281,19 @@ fn write_h1<'f, S: Write>(
         + fields.clone().map(line).sum::<usize>()
         + last.into_iter().map(line).sum::<usize>()
         + 2;
-    let (beside, rest) = body.split_at(body.len().min(RECORD.saturating_sub(head)));
-    let mut response = Vec::with_capacity(head + beside.len());
+    out.reserve(head + body.len());
     for part in ["HTTP/1.1 ", status, " ", reason, "\r\n"] {
-        response.extend_from_slice(part.as_bytes());
+        out.extend_from_slice(part.as_bytes());
     }
     let mut put = |(name, value): (&str, &str)| {
         for part in [name, ": ", value, "\r\n"] {
-            response.extend_from_slice(part.as_bytes());
+            out.extend_from_slice(part.as_bytes());
         }
     };
     fields.for_each(&mut put);
     last.into_iter().for_each(put);
-    response.extend_from_slice(b"\r\n");
-    response.extend_from_slice(beside);
-    stream
-        .write_all(&response)
-        .and_then(|()| stream.write_all(rest))
-        .map_err(|_| H2Error::Io)
+    out.extend_from_slice(b"\r\n");
+    out.extend_from_slice(body);
 }
 
 /// The reason phrase after a status code. Clients read only the code.

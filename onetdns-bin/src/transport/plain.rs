@@ -7,7 +7,7 @@ use std::sync::Arc;
 use onetdns_config::Config;
 use onetdns_core::MutexExt;
 use onetdns_runtime::stream::{PlainDns, StreamListener};
-use onetdns_runtime::{bind_tcp, bind_udp, UdpConfig, UdpServer};
+use onetdns_runtime::{bind_udp, UdpConfig, UdpServer};
 
 use super::ListenerSet;
 use crate::generation::handoff::{ListeningSocket, SocketPool, SocketRole};
@@ -28,16 +28,20 @@ impl PlainListener {
         addr: SocketAddr,
         workers: usize,
     ) -> io::Result<Self> {
-        let mut inherited = set.inherited.lock_recover();
         let udp = cfg.do_udp.then(|| {
+            let mut inherited = set.inherited.lock_recover();
             let adopted = inherited.take_udp(SocketRole::Do53, addr);
-            or_bind(adopted, || bind_udp(addr, workers))
+            drop(inherited);
+            // One handed over keeps the queries queued on it.
+            if adopted.is_empty() {
+                bind_udp(addr, workers)
+            } else {
+                Ok(adopted)
+            }
         });
-        let tcp = cfg.do_tcp.then(|| {
-            let adopted = inherited.take_tcp(SocketRole::Do53, addr);
-            or_bind(adopted, || bind_tcp(addr, workers))
-        });
-        drop(inherited);
+        let tcp = cfg
+            .do_tcp
+            .then(|| set.tcp_sockets(SocketRole::Do53, addr, workers));
         let (udp, tcp) = (udp.transpose()?, tcp.transpose()?);
 
         let config = UdpConfig {
@@ -102,20 +106,8 @@ impl PlainListener {
             }
         }
         if let Some(tcp) = &self.tcp {
-            for socket in tcp.sockets()? {
-                let addr = socket.local_addr()?;
-                pool.put(SocketRole::Do53, addr, ListeningSocket::Tcp(socket));
-            }
+            pool.put_tcp(SocketRole::Do53, tcp)?;
         }
         Ok(())
-    }
-}
-
-/// `adopted`, or new sockets when there are none: one handed over keeps the queries queued on it.
-fn or_bind<S>(adopted: Vec<S>, bind: impl FnOnce() -> io::Result<Vec<S>>) -> io::Result<Vec<S>> {
-    if adopted.is_empty() {
-        bind()
-    } else {
-        Ok(adopted)
     }
 }

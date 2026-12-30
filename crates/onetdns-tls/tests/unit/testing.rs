@@ -38,20 +38,18 @@ pub(crate) fn record(content_type: ContentType, fragment: &[u8]) -> Vec<u8> {
     [&header(content_type, fragment.len())[..], fragment].concat()
 }
 
-/// What `seal` appends behind the bytes already in its buffer, which it leaves alone. A refusal
-/// appends nothing.
+/// The record `seal` makes of `plaintext`, which lies behind `prefix` bytes of room for it. What
+/// the buffer holds before that is left alone.
 pub(crate) fn appended(
-    seal: impl FnOnce(&mut Vec<u8>) -> Result<(), TlsError>,
+    prefix: usize,
+    plaintext: &[u8],
+    seal: impl FnOnce(usize, &mut Vec<u8>) -> Result<(), TlsError>,
 ) -> Result<Vec<u8>, TlsError> {
-    let mut out = vec![0xee; 3];
-    let result = seal(&mut out);
+    let mut out = [&[0xee; 3][..], &vec![0; prefix], plaintext].concat();
+    seal(3, &mut out)?;
     let sealed = out.split_off(3);
     assert_eq!(out, [0xee; 3]);
-    assert!(
-        result.is_ok() || sealed.is_empty(),
-        "거절한 레코드가 버퍼에 남았습니다"
-    );
-    result.map(|()| sealed)
+    Ok(sealed)
 }
 
 /// What the AEAD crates' own allocating interface makes, to check the in-place sealing against.

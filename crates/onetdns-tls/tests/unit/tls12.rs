@@ -4,7 +4,10 @@ use crate::testing::{appended, library_seal, record};
 
 impl Tls12RecordCrypto {
     fn seal(&mut self, content_type: ContentType, plaintext: &[u8]) -> Result<Vec<u8>, TlsError> {
-        appended(|out| self.seal_into(content_type, plaintext, out))
+        let prefix = HEADER_LEN + self.explicit_len();
+        appended(prefix, plaintext, |start, out| {
+            self.seal_from(content_type, start, out)
+        })
     }
 
     fn unseal(&mut self, wire: &[u8]) -> Result<Vec<u8>, TlsError> {

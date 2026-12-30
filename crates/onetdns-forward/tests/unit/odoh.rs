@@ -93,15 +93,9 @@ mod client {
                         return;
                     };
                     let mut stream = TlsStream::new(conn, tcp);
-                    let _ = onetdns_http2::serve_doh_with_deadline_reset(
-                        &mut stream,
-                        "/dns-query",
-                        |_, _| Err("404"),
-                        |_| {},
-                        &AtomicBool::new(false),
-                        Some(&*server as &dyn Oblivious),
-                        None,
-                    );
+                    let _ = onetdns_http2::TestServer::new("/dns-query", |_, _| Err("404"))
+                        .oblivious_by(Some(&*server as &dyn Oblivious))
+                        .h2(&mut stream);
                 });
             }
         });
@@ -240,15 +234,10 @@ mod client {
                         answered: AtomicBool::new(false),
                         requests,
                     };
-                    let _ = onetdns_http2::serve_doh_with_deadline_reset(
-                        &mut stream,
-                        "/dns-query",
-                        |_, _| Err("404"),
-                        |_| {},
-                        &AtomicBool::new(false),
-                        Some(&upstream),
-                        Some(&upstream),
-                    );
+                    let _ = onetdns_http2::TestServer::new("/dns-query", |_, _| Err("404"))
+                        .oblivious_by(Some(&upstream))
+                        .ohttp_by(Some(&upstream))
+                        .h2(&mut stream);
                 });
             }
         });

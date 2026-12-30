@@ -8,8 +8,10 @@ use onetdns_proto::{Message, Name, RData, Record, RecordType, Writer};
 
 use crate::{Handler, Lane, LaneDisposition, Now, RequestCtx, Tag, UdpConfig, UdpServer};
 
+mod commands;
 mod script;
 
+pub(crate) use commands::Commands;
 pub(crate) use script::{seen, Finish, Script};
 
 pub(crate) const LOOPBACK: SocketAddr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
@@ -49,6 +51,14 @@ pub(crate) fn wait_until(failure: &str, done: impl Fn() -> bool) {
         assert!(Instant::now() < deadline, "{failure}");
         std::thread::sleep(Duration::from_millis(1));
     }
+}
+
+pub(crate) fn error_count(transport: &str, stage: &str) -> u64 {
+    let counts = crate::observe::snapshot();
+    let found = counts
+        .iter()
+        .find(|count| (count.0, count.1) == (transport, stage));
+    found.map_or(0, |count| count.2)
 }
 
 pub(crate) fn query_wire(id: u16, name: &str) -> Vec<u8> {

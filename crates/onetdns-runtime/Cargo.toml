@@ -9,6 +9,10 @@ license.workspace = true
 onetdns-proto.workspace = true
 onetdns-core.workspace = true
 
+[features]
+# 세션 하나를 소켓 없이 모는 시험용 도구(stream::TestSession)를 외부 크레이트 테스트에 노출한다.
+test-session = []
+
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
 

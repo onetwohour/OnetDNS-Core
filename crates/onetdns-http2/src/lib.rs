@@ -21,12 +21,13 @@ mod testing;
 pub use client::{H2Client, H2Connection, H2Response, ObliviousMedia};
 pub use fields::Fields;
 pub use server::{
-    serve_doh, serve_doh_h1, serve_doh_h1_with_deadline_reset, serve_doh_with_deadline_reset,
-    serve_shared_h1_with_deadline_reset, serve_shared_with_deadline_reset, DohAnswer,
-    DohCacheControl, GatewayReply, Oblivious, ObliviousHttp, ObliviousReply, Refusal, Web,
-    MAX_ODOH_MESSAGE, ODOH_CONFIGS_PATH, ODOH_MEDIA_TYPE, OHTTP_GATEWAY_PATH,
-    OHTTP_KEYS_MEDIA_TYPE, OHTTP_REQUEST_MEDIA_TYPE, OHTTP_RESPONSE_MEDIA_TYPE,
+    DohAnswer, DohCacheControl, Errand, GatewayReply, Need, Oblivious, ObliviousHttp,
+    ObliviousReply, Refusal, Reply, Request, Site, Web, H1, H2, MAX_ODOH_MESSAGE,
+    ODOH_CONFIGS_PATH, ODOH_MEDIA_TYPE, OHTTP_GATEWAY_PATH, OHTTP_KEYS_MEDIA_TYPE,
+    OHTTP_REQUEST_MEDIA_TYPE, OHTTP_RESPONSE_MEDIA_TYPE,
 };
+#[cfg(any(test, feature = "test-server"))]
+pub use server::{TestServer, TestWeb};
 
 /// Whether a header field follows the HTTP/2 rules: a lowercase name of token characters, and a
 /// value without NUL, CR, LF, or leading or trailing whitespace. This is the header injection

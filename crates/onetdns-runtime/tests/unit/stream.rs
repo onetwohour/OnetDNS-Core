@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicUsize};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::thread::ThreadId;
 
@@ -14,10 +14,10 @@ use onetdns_proto::{Message, Writer};
 use super::inbox::Accepted;
 use super::*;
 use crate::testing::{
-    echo, framed, id, query_wire, response_to, seen, unparsable, v2_ipv4, wait_until, EchoA,
-    Finish, FormErr, Script, SlowFallback, LOOPBACK,
+    echo, error_count, framed, id, query_wire, response_to, seen, unparsable, v2_ipv4, wait_until,
+    Commands, EchoA, Finish, FormErr, Script, SlowFallback, LOOPBACK,
 };
-use crate::{Lane, LaneDisposition, Now, RequestCtx, Tag, Transport, WireDisposition};
+use crate::{Lane, LaneDisposition, Now, RequestCtx, Tag, Transmit, Transport, WireDisposition};
 
 fn config(loops: usize) -> StreamConfig {
     StreamConfig {
@@ -156,12 +156,14 @@ mod messages {
         let listener = serve(handler.clone());
         let mut response = query_wire(1, "loop.example");
         response[2] |= 0x80;
+        let short = error_count("do53-tcp", "dns_short_message");
         for packet in [response, vec![0; 11], Vec::new()] {
             let mut client = Client::of(&listener);
             client.send(&framed(&packet));
             assert!(client.closed(), "{}바이트", packet.len());
         }
         assert_eq!(handler.asked.load(Ordering::SeqCst), 0);
+        assert!(error_count("do53-tcp", "dns_short_message") >= short + 2);
     }
 
     #[test]
@@ -178,8 +180,10 @@ mod messages {
         let listener = serve(Arc::new(EchoA::default()));
         let mut client = Client::of(&listener);
         client.send(&framed(&unparsable(1)));
-        let stays = client.asked(2) && client.asked(3);
-        assert!(stays, "답하지 않은 메시지 뒤에 연결을 닫았습니다");
+        assert!(
+            client.closed(),
+            "답하지 않기로 한 메시지 뒤에 연결을 두었습니다"
+        );
     }
 
     struct Silent(WireDisposition);
@@ -252,6 +256,50 @@ mod messages {
                 assert_eq!((message.header.id, message.header.rcode), (id, number));
             }
         }
+    }
+
+    struct Mute;
+
+    impl Handler for Mute {
+        fn handle(&self, _: &Message, _: &RequestCtx<'_>) -> Option<Message> {
+            None
+        }
+
+        fn handle_stream(&self, _: &Message, _: &RequestCtx<'_>, _: &mut dyn Transmit) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn a_query_that_ends_without_an_answer_closes_its_connection() {
+        let listener = listen(&start(Arc::new(Mute), 1), PlainDns::new(None));
+        let mut client = Client::of(&listener);
+        client.ask([1], "example.com");
+        assert!(client.closed());
+    }
+
+    struct OverHttp;
+
+    impl Service for OverHttp {
+        fn transport(&self) -> Transport {
+            Transport::DoH
+        }
+
+        fn idle_timeout(&self) -> Duration {
+            Duration::from_secs(30)
+        }
+
+        fn open(&self, client: SocketAddr) -> Option<Box<dyn Session>> {
+            Some(Box::new(Messages::new(client, self.transport(), None)))
+        }
+    }
+
+    #[test]
+    fn a_query_over_http_is_not_asked_for_many_messages() {
+        let listener = listen(&start(Arc::new(Triple), 1), OverHttp);
+        let mut client = Client::of(&listener);
+        client.ask([1], "transfer.example");
+        assert!(client.closed());
     }
 
     #[test]
@@ -349,6 +397,205 @@ mod messages {
         for id in 0..QUERIES {
             assert_eq!(client.answered(), Some(id));
         }
+    }
+}
+
+mod session {
+    use super::*;
+
+    fn all(client: &mut Client) -> String {
+        let mut bytes = Vec::new();
+        client.0.read_to_end(&mut bytes).unwrap();
+        String::from_utf8(bytes).unwrap()
+    }
+
+    fn take(client: &mut Client, count: usize) -> Vec<u8> {
+        let mut bytes = vec![0; count];
+        client.0.read_exact(&mut bytes).unwrap();
+        bytes
+    }
+
+    #[test]
+    fn each_round_goes_on_with_one_handshake() {
+        const EACH: usize = 20;
+        let handler = Arc::new(Script::new(Finish::Never));
+        let listener = listen(&start(handler.clone(), 1), Commands::default());
+        let mut clients = [(); 2].map(|()| Client::of(&listener));
+        let rounds = handler.rounds();
+        for client in &mut clients {
+            client.send(&[b'h'; EACH]);
+        }
+        let started = Instant::now();
+        for client in &mut clients {
+            assert_eq!(take(client, EACH), [b'H'; EACH]);
+        }
+        assert!(handler.rounds() - rounds >= 2 * EACH);
+        let took = started.elapsed();
+        assert!(took < Duration::from_secs(5), "{took:?}");
+    }
+
+    #[test]
+    fn a_session_hears_why_it_ended_and_has_the_last_word() {
+        let service = Commands::default();
+        let mut listener = listen(&start(Arc::new(EchoA::default()), 1), service.clone());
+        let ended = || service.cuts.lock().unwrap().pop();
+
+        let mut client = Client::of(&listener);
+        client.send(b"x");
+        assert_eq!(all(&mut client), "bye");
+        assert_eq!(ended(), Some(None), "세션이 끝냄");
+
+        let mut client = Client::of(&listener);
+        client.0.shutdown(Shutdown::Write).unwrap();
+        assert_eq!(all(&mut client), "bye");
+        assert_eq!(ended(), Some(Some(ErrorKind::UnexpectedEof)));
+
+        let mut client = Client::of(&listener);
+        client.send(b"d");
+        assert_eq!(all(&mut client), "bye");
+        assert_eq!(ended(), Some(Some(ErrorKind::TimedOut)));
+
+        let mut client = Client::of(&listener);
+        client.send(b"h");
+        assert_eq!(take(&mut client, 1), b"H");
+        listener.drain();
+        assert_eq!(all(&mut client), "stopbye");
+        assert_eq!(ended(), Some(None), "리스너가 멈춤");
+    }
+
+    #[test]
+    fn a_connection_rests_as_long_as_its_service_says() {
+        let streams = start(Arc::new(EchoA::default()), 1);
+        let brief = Commands {
+            idle: Duration::from_millis(50),
+            ..Default::default()
+        };
+        let (brief, long) = (
+            listen(&streams, brief),
+            listen(&streams, Commands::default()),
+        );
+        let mut stays = Client::of(&long);
+        assert_eq!(all(&mut Client::of(&brief)), "bye");
+        stays.send(b"h");
+        assert_eq!(take(&mut stays, 1), b"H");
+    }
+
+    #[test]
+    fn a_promise_answers_its_connection_or_closes_it() {
+        let service = Commands::default();
+        let listener = listen(&start(Arc::new(EchoA::default()), 1), service.clone());
+        let promised = |client: &mut Client| {
+            client.send(b"p");
+            let promises = &service.promises;
+            wait_until("약속을 받지 못했습니다", || {
+                !promises.lock().unwrap().is_empty()
+            });
+            let promise = promises.lock().unwrap().pop();
+            promise.unwrap()
+        };
+        let mut client = Client::of(&listener);
+        promised(&mut client).keep(b"kept".to_vec());
+        assert_eq!(take(&mut client, 4), b"kept");
+        promised(&mut client).keep(Vec::new());
+        assert_eq!(take(&mut client, 4), b"none", "답이 없어도 연결은 이어짐");
+        promised(&mut client).keep(b"last".to_vec());
+        assert_eq!(all(&mut client), "lastbye", "세션이 더 보낼 수 없음");
+        assert_eq!(service.cuts.lock().unwrap().pop(), Some(None));
+
+        let mut client = Client::of(&listener);
+        drop(promised(&mut client));
+        assert_eq!(all(&mut client), "bye");
+    }
+
+    #[test]
+    fn a_connection_that_left_its_loop_still_belongs_to_the_listener() {
+        let service = Commands::default();
+        let handler = Arc::new(Script::new(Finish::Never));
+        let mut listener = listen(&start(handler.clone(), 1), service.clone());
+        let mut client = Client::of(&listener);
+        client.send(b"h");
+        assert_eq!(take(&mut client, 1), b"H");
+        client.send(b"lrest");
+        assert_eq!(take(&mut client, 1), b"L");
+        wait_until("연결을 넘기지 않았습니다", || {
+            !service.left.lock().unwrap().is_empty()
+        });
+        let left = service.left.lock().unwrap().pop();
+        let Left {
+            stream,
+            unread,
+            place,
+        } = left.unwrap();
+        assert_eq!(unread, b"rest");
+        let rounds = handler.rounds();
+        client.send(b"more");
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(handler.rounds(), rounds, "넘긴 소켓이 루프를 깨웠습니다");
+        wait_until("넘긴 소켓을 읽지 못했습니다", || {
+            matches!((&stream).read(&mut [0; 8]), Ok(4))
+        });
+        let told = || [&place.stopping, &place.cut].map(|flag| flag.load(Ordering::Relaxed));
+        assert_eq!(told(), [false, false]);
+        listener.stop_reading();
+        assert_eq!(told(), [true, false]);
+        let started = Instant::now();
+        listener.drain();
+        assert!(
+            started.elapsed() >= DRAIN_LIMIT,
+            "연결을 기다리지 않았습니다"
+        );
+        assert_eq!(told(), [true, true]);
+        assert!(!listener.drained());
+        drop((stream, place));
+        assert!(listener.drained());
+        assert!(service.cuts.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_stop_reaches_only_the_connections_of_its_listener() {
+        let streams = start(Arc::new(EchoA::default()), 1);
+        let [mut stopped, going] = [(); 2].map(|()| listen(&streams, Commands::default()));
+        let mut other = Client::of(&going);
+        other.send(b"h");
+        assert_eq!(take(&mut other, 1), b"H");
+        let mut resting = Client::of(&stopped);
+        resting.send(b"h");
+        assert_eq!(take(&mut resting, 1), b"H");
+        stopped.stop_reading();
+        assert_eq!(take(&mut resting, 4), b"stop");
+        other.send(b"h");
+        assert_eq!(take(&mut other, 1), b"H");
+    }
+
+    #[test]
+    fn a_connection_dealt_out_before_the_stop_hears_of_it() {
+        let streams = start(Arc::new(EchoA::default()), 1);
+        let mut stopped = listen(&streams, Commands::default());
+        let listener = stopped.listener.clone().unwrap();
+        stopped.stop_reading();
+        let acceptor = TcpListener::bind(LOOPBACK).unwrap();
+        let mut client = Client::to(acceptor.local_addr().unwrap());
+        let (stream, peer) = acceptor.accept().unwrap();
+        let place = ConnectionLimiter::new(1).try_acquire().unwrap();
+        streams.0 .0[0].post(Event::Connection(Accepted {
+            stream,
+            peer,
+            place,
+            listener,
+        }));
+        assert_eq!(take(&mut client, 4), b"stop");
+    }
+
+    #[test]
+    fn a_job_answers_its_connection_or_closes_it() {
+        let listener = listen(&start(Arc::new(EchoA::default()), 1), Commands::default());
+        let mut client = Client::of(&listener);
+        client.send(b"j");
+        assert_eq!(take(&mut client, 4), b"done");
+        client.send(b"j");
+        assert_eq!(take(&mut client, 4), b"done");
+        client.send(b"q");
+        assert_eq!(all(&mut client), "bye");
     }
 }
 
@@ -464,9 +711,9 @@ mod limit {
         let listener = listen(&streams, PlainDns::new(None));
         let mut first = Client::of(&listener);
         assert!(first.asked(1));
-        let refused = TcpDrop::ConnectionLimit.count();
+        let refused = error_count("do53-tcp", "connection_limit");
         assert!(Client::of(&listener).closed());
-        assert!(TcpDrop::ConnectionLimit.count() > refused);
+        assert!(error_count("do53-tcp", "connection_limit") > refused);
         drop(first);
         wait_until(
             "닫힌 연결이 자리를 돌려주지 않았습니다",
@@ -784,17 +1031,17 @@ mod proxy_header {
         let mut line = b"PROXY TCP4 ".to_vec();
         line.resize(V1_MAX + 20, b'1');
         line.extend_from_slice(b"\r\n");
-        let refused = TcpDrop::ProxyHeader.count();
+        let refused = error_count("do53-tcp", "proxy_header");
         assert_eq!(client_behind(&line, usize::MAX), None);
-        assert!(TcpDrop::ProxyHeader.count() > refused);
+        assert!(error_count("do53-tcp", "proxy_header") > refused);
     }
 
     #[test]
     fn a_header_from_an_untrusted_address_is_refused() {
         let handler = Arc::new(Sources::default());
         let listener = listen(&start(handler, 1), PlainDns::new(Some(Vec::new())));
-        let refused = TcpDrop::UntrustedProxy.count();
+        let refused = error_count("do53-tcp", "untrusted_proxy");
         assert!(Client::of(&listener).closed());
-        assert!(TcpDrop::UntrustedProxy.count() > refused);
+        assert!(error_count("do53-tcp", "untrusted_proxy") > refused);
     }
 }

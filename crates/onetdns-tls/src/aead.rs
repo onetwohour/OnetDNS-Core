@@ -12,7 +12,7 @@ use chacha20poly1305::ChaCha20Poly1305;
 use zeroize::Zeroize;
 
 use crate::msg::consts;
-use crate::record::{self, ContentType, TlsRecord, LEGACY_VERSION, MAX_FRAGMENT};
+use crate::record::{self, ContentType, TlsRecord, HEADER_LEN, LEGACY_VERSION, MAX_FRAGMENT};
 use crate::TlsError;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -211,27 +211,26 @@ impl RecordCrypto {
         record::header(ContentType::ApplicationData, ct_len)
     }
 
-    /// Appends the protected record carrying `plaintext`, header included, to `out`. Fails when the
-    /// sequence number would overflow; wrapping would repeat the nonce. Internal when the plaintext
-    /// exceeds the record limit: the caller failed to split it, so the peer must not be told
-    /// record_overflow.
-    pub fn seal_into(
+    /// Protects the plaintext at the end of `out` where it lies, as the record that starts at
+    /// `start` with room for its header. Fails when the sequence number would overflow; wrapping
+    /// would repeat the nonce. Internal when the plaintext exceeds the record limit: the caller
+    /// failed to split it, so the peer must not be told record_overflow.
+    pub(crate) fn seal_from(
         &mut self,
         content_type: ContentType,
-        plaintext: &[u8],
+        start: usize,
         out: &mut Vec<u8>,
     ) -> Result<(), TlsError> {
-        if plaintext.len() > MAX_FRAGMENT {
+        let body = start + HEADER_LEN;
+        let len = out.len() - body;
+        if len > MAX_FRAGMENT {
             return Err(TlsError::Internal);
         }
         if self.seq >= self.key.aead().encryption_limit() {
             return Err(TlsError::SeqExhausted);
         }
-        let header = Self::aad(plaintext.len() + 1 + TAG_LEN);
-        out.reserve(header.len() + plaintext.len() + 1 + TAG_LEN);
-        out.extend_from_slice(&header);
-        let body = out.len();
-        out.extend_from_slice(plaintext);
+        let header = Self::aad(len + 1 + TAG_LEN);
+        out[start..body].copy_from_slice(&header);
         out.push(content_type.0);
         self.key.seal_in_place(&self.nonce(), &header, out, body)?;
         self.seq = self.seq.checked_add(1).ok_or(TlsError::SeqExhausted)?;

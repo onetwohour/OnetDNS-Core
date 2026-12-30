@@ -506,11 +506,6 @@ impl Replay {
     pub fn unread(&self) -> &[u8] {
         &self.bytes[self.offset..]
     }
-
-    pub fn into_unread(mut self) -> Vec<u8> {
-        self.bytes.drain(..self.offset);
-        self.bytes
-    }
 }
 
 #[cfg(unix)]

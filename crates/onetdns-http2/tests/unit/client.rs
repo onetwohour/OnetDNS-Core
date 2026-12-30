@@ -1,9 +1,8 @@
 use super::*;
 use crate::frame::{error_code, flags, settings, FrameHeader, DEFAULT_MAX_FRAME, FRAME_HEADER_LEN};
 use crate::hpack;
-use crate::serve_doh;
-use crate::testing::read_frame;
-use crate::wire::send_frame;
+use crate::testing::{read_frame, send_frame};
+use crate::TestServer;
 use onetdns_core::test_sockets::{deadline_accept, deadline_connect};
 use std::net::{TcpListener, TcpStream};
 use std::thread;
@@ -424,7 +423,9 @@ fn receive_window_is_replenished_across_large_responses() {
     let addr = listener.local_addr().unwrap();
     let server = thread::spawn(move || {
         let mut stream = deadline_accept(&listener);
-        serve_doh(&mut stream, "/dns-query", |_, _| answer(vec![7; 40_000])).unwrap();
+        TestServer::new("/dns-query", |_, _| answer(vec![7; 40_000]))
+            .h2(&mut stream)
+            .unwrap();
     });
 
     let tcp = deadline_connect(addr);
@@ -656,11 +657,12 @@ fn doh_post_roundtrip_against_serve_doh() {
     let addr = listener.local_addr().unwrap();
     let server = thread::spawn(move || {
         let mut s = deadline_accept(&listener);
-        serve_doh(&mut s, "/dns-query", |q, _cid| {
+        TestServer::new("/dns-query", |q, _cid| {
             let mut r = q.to_vec();
             r.reverse();
             answer(r)
         })
+        .h2(&mut s)
         .ok();
     });
 
@@ -690,12 +692,13 @@ fn a_probe_is_answered_before_the_query_it_goes_with() {
     let (alive, heard) = std::sync::mpsc::channel();
     let server = thread::spawn(move || {
         let mut s = deadline_accept(&listener);
-        serve_doh(&mut s, "/dns-query", |q, _cid| {
+        TestServer::new("/dns-query", |q, _cid| {
             heard
                 .recv_timeout(std::time::Duration::from_secs(5))
                 .map_err(|_| "503")?;
             answer(q.to_vec())
         })
+        .h2(&mut s)
         .ok();
     });
 
@@ -718,7 +721,9 @@ fn doh_bad_path_yields_bad_status() {
     let addr = listener.local_addr().unwrap();
     let server = thread::spawn(move || {
         let mut s = deadline_accept(&listener);
-        serve_doh(&mut s, "/dns-query", |q, _cid| answer(q.to_vec())).ok();
+        TestServer::new("/dns-query", |q, _cid| answer(q.to_vec()))
+            .h2(&mut s)
+            .ok();
     });
 
     let tcp = deadline_connect(addr);
@@ -737,9 +742,10 @@ fn doh_large_body_chunked() {
     let server = thread::spawn(move || {
         let mut s = deadline_accept(&listener);
 
-        serve_doh(&mut s, "/dns-query", |q, _cid| {
+        TestServer::new("/dns-query", |q, _cid| {
             answer((q.len() as u32).to_be_bytes().to_vec())
         })
+        .h2(&mut s)
         .ok();
     });
 

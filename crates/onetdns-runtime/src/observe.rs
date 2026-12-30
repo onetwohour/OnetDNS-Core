@@ -64,14 +64,6 @@ pub fn record_error(
     }
 }
 
-pub fn record_quic_diagnostic(
-    transport: &'static str,
-    peer: Option<SocketAddr>,
-    diagnostic: onetdns_quic::QuicDiagnostic,
-) {
-    record_error(transport, diagnostic.stage(), peer, diagnostic);
-}
-
 pub fn snapshot() -> Vec<(&'static str, &'static str, u64)> {
     let mut items: Vec<_> = COUNTERS
         .lock()
@@ -84,5 +76,5 @@ pub fn snapshot() -> Vec<(&'static str, &'static str, u64)> {
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/transport/observe.rs"]
+#[path = "../tests/unit/observe.rs"]
 mod tests;

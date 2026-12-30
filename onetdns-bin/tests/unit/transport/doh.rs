@@ -1,7 +1,30 @@
 use super::*;
 use std::net::SocketAddr;
 use std::net::TcpStream;
-use std::thread;
+use std::time::Duration;
+
+use onetdns_runtime::stream::{StreamListener, TestSession};
+use onetdns_tls::ServerConfig;
+
+use super::super::testing::{client_config, counting, listen_with, session_with, Taking};
+
+fn serve(
+    tls: ServerConfig,
+    handler: Arc<NativeServer>,
+    oblivious: Option<Arc<ObliviousDoh>>,
+) -> StreamListener {
+    let doh = Doh {
+        handler: handler.clone(),
+        path: "/dns-query".to_string(),
+        oblivious,
+        dashboard: None,
+    };
+    listen_with(tls, doh, handler)
+}
+
+fn freshness_of(message: &Message) -> u32 {
+    http_freshness_secs(&message.try_encode().unwrap())
+}
 
 fn soa(minimum: u32) -> onetdns_proto::RData {
     onetdns_proto::RData::Soa(Box::new(onetdns_proto::Soa {
@@ -30,23 +53,30 @@ fn http_freshness_never_outlives_the_dns_answer() {
         120,
         onetdns_proto::RData::A(std::net::Ipv4Addr::new(192, 0, 2, 2)),
     ));
-    assert_eq!(http_freshness_secs(&positive), 120, "답변부 최소 TTL");
+    assert_eq!(freshness_of(&positive), 120, "답변부 최소 TTL");
 
     let mut negative = Message::default();
     negative
         .authorities
         .push(onetdns_proto::Record::new(name.clone(), 3600, soa(300)));
-    assert_eq!(
-        http_freshness_secs(&negative),
-        300,
-        "SOA MINIMUM을 넘지 못한다"
-    );
+    assert_eq!(freshness_of(&negative), 300, "SOA MINIMUM을 넘지 못한다");
 
     let mut shorter_soa_ttl = Message::default();
     shorter_soa_ttl
         .authorities
         .push(onetdns_proto::Record::new(name.clone(), 60, soa(300)));
-    assert_eq!(http_freshness_secs(&shorter_soa_ttl), 60);
+    assert_eq!(freshness_of(&shorter_soa_ttl), 60);
+
+    let mut beside_ns = negative.clone();
+    let ns = onetdns_proto::RData::Ns(name.clone());
+    beside_ns
+        .authorities
+        .push(onetdns_proto::Record::new(name.clone(), 5, ns));
+    assert_eq!(
+        freshness_of(&beside_ns),
+        300,
+        "NS 는 부정 응답의 수명이 아니다"
+    );
 
     let mut behind_alias = Message::default();
     behind_alias.answers.push(onetdns_proto::Record::new(
@@ -58,40 +88,18 @@ fn http_freshness_never_outlives_the_dns_answer() {
         .authorities
         .push(onetdns_proto::Record::new(name, 3600, soa(5)));
     assert_eq!(
-        http_freshness_secs(&behind_alias),
+        freshness_of(&behind_alias),
         5,
         "별칭 뒤 부정 응답도 SOA MINIMUM 을 넘지 못한다"
     );
 
     assert_eq!(
-        http_freshness_secs(&Message::default()),
+        freshness_of(&Message::default()),
         0,
         "근거가 없으면 신선하다고 말하지 않는다"
     );
 }
 use std::io::{Read, Write};
-
-#[test]
-fn dropping_doh_listener_joins_idle_handshake() {
-    let (tls, _) = self_signed();
-    let listener = serve_doh(
-        std::net::TcpListener::bind("127.0.0.1:0").unwrap(),
-        std::sync::Arc::new(onetdns_core::SnapshotCell::new(tls)),
-        native_handler(),
-        "/dns-query".to_string(),
-        None,
-        Arc::new(ConnectionLimiter::default()),
-        Arc::new(AtomicBool::new(false)),
-        None,
-    )
-    .unwrap();
-    let client = TcpStream::connect(listener.addr()).unwrap();
-    thread::sleep(Duration::from_millis(150));
-    let started = Instant::now();
-    drop(listener);
-    assert!(started.elapsed() < onetdns_core::tcp::DRAIN_LIMIT);
-    drop(client);
-}
 
 use onetdns_core::BlockResponse;
 use onetdns_filter::{build_from_str, SharedFilter};
@@ -123,11 +131,11 @@ fn native_handler_with(acl: Arc<dyn onetdns_core::AccessControl>) -> Arc<NativeS
     ))
 }
 
-fn self_signed() -> (Arc<ServerConfig>, Arc<TrustStore>) {
+fn self_signed() -> (ServerConfig, Arc<TrustStore>) {
     self_signed_alpn(vec![b"h2".to_vec()])
 }
 
-fn self_signed_alpn(alpn: Vec<Vec<u8>>) -> (Arc<ServerConfig>, Arc<TrustStore>) {
+fn self_signed_alpn(alpn: Vec<Vec<u8>>) -> (ServerConfig, Arc<TrustStore>) {
     let (certs, key) = onetdns_transport::self_signed_material("dns.test").unwrap();
     let cert_der = certs[0].clone();
     let key_der = key.clone();
@@ -135,7 +143,7 @@ fn self_signed_alpn(alpn: Vec<Vec<u8>>) -> (Arc<ServerConfig>, Arc<TrustStore>) 
     let cfg = ServerConfig::from_pkcs8(cert_der, &key_der)
         .unwrap()
         .with_alpn(alpn);
-    (Arc::new(cfg), trust)
+    (cfg, trust)
 }
 
 fn read_frame<S: Read>(s: &mut S) -> Option<(FrameHeader, Vec<u8>)> {
@@ -222,17 +230,7 @@ fn doh_post(
 #[test]
 fn a_path_token_names_the_doh_client_only_while_a_client_entry_lists_it() {
     let (tls, trust) = self_signed();
-    let l = serve_doh(
-        std::net::TcpListener::bind("127.0.0.1:0").unwrap(),
-        Arc::new(onetdns_core::SnapshotCell::new(tls)),
-        PathTokens::server(),
-        "/dns-query".to_string(),
-        None,
-        Arc::new(ConnectionLimiter::default()),
-        Arc::new(AtomicBool::new(false)),
-        None,
-    )
-    .unwrap();
+    let l = serve(tls, PathTokens::server(), None);
     let query = crate::testing::query(0, PathTokens::BLOCKED);
     PathTokens::assert_checked(|path| {
         let (status, body) = doh_post(l.addr(), trust.clone(), path, None, &query);
@@ -247,17 +245,7 @@ fn a_path_token_names_the_doh_client_only_while_a_client_entry_lists_it() {
 fn doh_h2_over_self_tls_resolves() {
     let (tls, trust) = self_signed();
     let handler = native_handler();
-    let l = serve_doh(
-        std::net::TcpListener::bind("127.0.0.1:0").unwrap(),
-        std::sync::Arc::new(onetdns_core::SnapshotCell::new(tls)),
-        handler,
-        "/dns-query".to_string(),
-        None,
-        Arc::new(ConnectionLimiter::default()),
-        Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        None,
-    )
-    .unwrap();
+    let l = serve(tls, handler, None);
 
     let query = Message::query(
         0x7777,
@@ -289,18 +277,8 @@ fn doh_h2_over_self_tls_resolves() {
 fn a_client_certificate_identifies_the_doh_client() {
     let clients = CertifiedClients::new();
     let (tls, trust) = self_signed();
-    let tls = ServerConfig::clone(&tls).with_client_ca(clients.ca.clone());
-    let l = serve_doh(
-        std::net::TcpListener::bind("127.0.0.1:0").unwrap(),
-        Arc::new(onetdns_core::SnapshotCell::new(Arc::new(tls))),
-        clients.server(),
-        "/dns-query".to_string(),
-        None,
-        Arc::new(ConnectionLimiter::default()),
-        Arc::new(AtomicBool::new(false)),
-        None,
-    )
-    .unwrap();
+    let tls = tls.with_client_ca(clients.ca.clone());
+    let l = serve(tls, clients.server(), None);
     let post = |path: &str, name: &str, client: &CertifiedClient| {
         let query = Message::query(0, ApName::from_str(name).unwrap(), RecordType::A);
         let query = query.try_encode().unwrap();
@@ -418,17 +396,7 @@ fn https_h1(addr: SocketAddr, trust: Arc<TrustStore>, req: &[u8]) -> (String, Ve
 /// Only close_notify tells the client that the connection did not cut the response (RFC 8446).
 fn a_doh_connection_ends_with_close_notify() {
     let (tls, trust) = self_signed_alpn(vec![b"http/1.1".to_vec()]);
-    let l = serve_doh(
-        std::net::TcpListener::bind("127.0.0.1:0").unwrap(),
-        Arc::new(onetdns_core::SnapshotCell::new(tls)),
-        native_handler(),
-        "/dns-query".to_string(),
-        None,
-        Arc::new(ConnectionLimiter::default()),
-        Arc::new(AtomicBool::new(false)),
-        None,
-    )
-    .unwrap();
+    let l = serve(tls, native_handler(), None);
     let query = Message::query(7, ApName::from_str("allowed.test").unwrap(), RecordType::A)
         .try_encode()
         .unwrap();
@@ -467,17 +435,7 @@ fn odoh_queries_resolve_through_the_doh_listener() {
     use onetdns_tls::hpke::PrivateKey;
 
     let (tls, trust) = self_signed_alpn(vec![b"h2".to_vec(), b"http/1.1".to_vec()]);
-    let l = serve_doh(
-        std::net::TcpListener::bind("127.0.0.1:0").unwrap(),
-        Arc::new(onetdns_core::SnapshotCell::new(tls)),
-        native_handler(),
-        "/dns-query".to_string(),
-        Some(odoh_target()),
-        Arc::new(ConnectionLimiter::default()),
-        Arc::new(AtomicBool::new(false)),
-        None,
-    )
-    .unwrap();
+    let l = serve(tls, native_handler(), Some(odoh_target()));
 
     let get =
         b"GET /.well-known/odohconfigs HTTP/1.1\r\nHost: dns.test\r\nConnection: close\r\n\r\n";
@@ -532,22 +490,16 @@ fn ohttp_requests_resolve_through_the_doh_listener() {
     use onetdns_tls::hpke::PrivateKey;
 
     let (tls, trust) = self_signed_alpn(vec![b"h2".to_vec(), b"http/1.1".to_vec()]);
-    let l = serve_doh(
-        std::net::TcpListener::bind("127.0.0.1:0").unwrap(),
-        Arc::new(onetdns_core::SnapshotCell::new(tls)),
+    let l = serve(
+        tls,
         native_handler(),
-        "/dns-query".to_string(),
         Some(Arc::new(ObliviousDoh {
             target: None,
             proxy: None,
             gateway: Some(GatewayKey::new(PrivateKey::generate())),
             ohttp_relays: None,
         })),
-        Arc::new(ConnectionLimiter::default()),
-        Arc::new(AtomicBool::new(false)),
-        None,
-    )
-    .unwrap();
+    );
 
     let get = b"GET /.well-known/ohttp-gateway HTTP/1.1\r\nHost: dns.test\r\nAccept: application/ohttp-keys\r\nConnection: close\r\n\r\n";
     let (head, keys) = https_h1(l.addr(), trust.clone(), get);
@@ -672,25 +624,12 @@ fn odoh_proxy_relays_only_to_listed_targets() {
     use onetdns_tls::hpke::PrivateKey;
 
     let (tls, trust) = self_signed_alpn(vec![b"h2".to_vec(), b"http/1.1".to_vec()]);
-    let tls = Arc::new(onetdns_core::SnapshotCell::new(tls));
-    let target = serve_doh(
-        std::net::TcpListener::bind("127.0.0.1:0").unwrap(),
-        tls.clone(),
-        native_handler(),
-        "/dns-query".to_string(),
-        Some(odoh_target()),
-        Arc::new(ConnectionLimiter::default()),
-        Arc::new(AtomicBool::new(false)),
-        None,
-    )
-    .unwrap();
+    let target = serve(tls.clone(), native_handler(), Some(odoh_target()));
     let listed = format!("https://{}/dns-query#dns.test", target.addr());
     let serve_proxy = |acl: Arc<dyn onetdns_core::AccessControl>| {
-        serve_doh(
-            std::net::TcpListener::bind("127.0.0.1:0").unwrap(),
+        serve(
             tls.clone(),
             native_handler_with(acl),
-            "/dns-query".to_string(),
             Some(Arc::new(ObliviousDoh {
                 target: None,
                 proxy: Some(crate::transport::odoh::OdohProxy::new(
@@ -701,11 +640,7 @@ fn odoh_proxy_relays_only_to_listed_targets() {
                 gateway: None,
                 ohttp_relays: None,
             })),
-            Arc::new(ConnectionLimiter::default()),
-            Arc::new(AtomicBool::new(false)),
-            None,
         )
-        .unwrap()
     };
     let proxy = serve_proxy(Arc::new(IpAcl::allow_all()));
 
@@ -819,25 +754,18 @@ fn ohttp_relay_passes_requests_to_its_gateway() {
     use onetdns_tls::hpke::PrivateKey;
 
     let (tls, trust) = self_signed_alpn(vec![b"h2".to_vec(), b"http/1.1".to_vec()]);
-    let tls = Arc::new(onetdns_core::SnapshotCell::new(tls));
     let key = GatewayKey::new(PrivateKey::generate());
     let keys = key.keys().to_vec();
-    let gateway = serve_doh(
-        std::net::TcpListener::bind("127.0.0.1:0").unwrap(),
+    let gateway = serve(
         tls.clone(),
         native_handler(),
-        "/dns-query".to_string(),
         Some(Arc::new(ObliviousDoh {
             target: None,
             proxy: None,
             gateway: Some(key),
             ohttp_relays: None,
         })),
-        Arc::new(ConnectionLimiter::default()),
-        Arc::new(AtomicBool::new(false)),
-        None,
-    )
-    .unwrap();
+    );
     let resources = [onetdns_config::OhttpRelay {
         path: "/relay".to_string(),
         gateway: format!(
@@ -847,11 +775,9 @@ fn ohttp_relay_passes_requests_to_its_gateway() {
         ),
     }];
     let serve_relay = |acl: Arc<dyn onetdns_core::AccessControl>| {
-        serve_doh(
-            std::net::TcpListener::bind("127.0.0.1:0").unwrap(),
+        serve(
             tls.clone(),
             native_handler_with(acl),
-            "/dns-query".to_string(),
             Some(Arc::new(ObliviousDoh {
                 target: None,
                 proxy: None,
@@ -862,11 +788,7 @@ fn ohttp_relay_passes_requests_to_its_gateway() {
                     Relay::with_trust(trust.clone()),
                 )),
             })),
-            Arc::new(ConnectionLimiter::default()),
-            Arc::new(AtomicBool::new(false)),
-            None,
         )
-        .unwrap()
     };
     let relay = serve_relay(Arc::new(IpAcl::allow_all()));
 
@@ -971,17 +893,7 @@ fn ohttp_relay_passes_requests_to_its_gateway() {
 fn doh_h1_over_self_tls_resolves() {
     let (tls, trust) = self_signed_alpn(vec![b"h2".to_vec(), b"http/1.1".to_vec()]);
     let handler = native_handler();
-    let l = serve_doh(
-        std::net::TcpListener::bind("127.0.0.1:0").unwrap(),
-        std::sync::Arc::new(onetdns_core::SnapshotCell::new(tls)),
-        handler,
-        "/dns-query".to_string(),
-        None,
-        Arc::new(ConnectionLimiter::default()),
-        Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        None,
-    )
-    .unwrap();
+    let l = serve(tls, handler, None);
 
     let query = Message::query(
         0x4242,
@@ -1004,17 +916,7 @@ fn doh_drops_listed_clients_without_an_http_status() {
     };
     let acl = Arc::new(crate::native::config::DynamicAccessControl::new(dropping()));
     let (tls, trust) = self_signed();
-    let l = serve_doh(
-        std::net::TcpListener::bind("127.0.0.1:0").unwrap(),
-        Arc::new(onetdns_core::SnapshotCell::new(tls)),
-        native_handler_with(acl.clone()),
-        "/dns-query".to_string(),
-        None,
-        Arc::new(ConnectionLimiter::default()),
-        Arc::new(AtomicBool::new(false)),
-        None,
-    )
-    .unwrap();
+    let l = serve(tls, native_handler_with(acl.clone()), None);
     let cfg = ClientConfig {
         server_name: "dns.test".into(),
         verify_name: true,
@@ -1075,4 +977,128 @@ fn doh_drops_listed_clients_without_an_http_status() {
         started.elapsed() < Duration::from_secs(4),
         "버리게 된 주소의 연결을 닫지 않고 붙들고 있었습니다"
     );
+}
+
+#[test]
+fn what_has_no_answer_in_dns_is_a_bad_request_and_the_rest_a_dns_error() {
+    let _alone = counting();
+    let (tls, trust) = self_signed_alpn(vec![b"h2".to_vec(), b"http/1.1".to_vec()]);
+    let l = serve(tls, native_handler(), None);
+    let query = crate::testing::query(7, "allowed.test");
+    let mut response = query.clone();
+    response[2] |= 0x80;
+    let mut malformed = query.clone();
+    malformed[5] = 2;
+    let refused = [
+        ("dns_short_message", &query[..11]),
+        ("dns_response_as_query", &response),
+    ];
+    for (stage, sent) in refused {
+        let before = crate::testing::error_count("doh", stage);
+        let (status, _) = doh_post(l.addr(), trust.clone(), "/dns-query", None, sent);
+        assert_eq!(status, "400", "{stage}");
+        let media = "application/dns-message";
+        let (head, _) = https_post_h1(l.addr(), trust.clone(), media, sent);
+        assert!(head.starts_with("HTTP/1.1 400"), "{stage}: {head}");
+        assert_eq!(crate::testing::error_count("doh", stage), before + 2);
+    }
+    let (status, body) = doh_post(l.addr(), trust.clone(), "/dns-query", None, &malformed);
+    assert_eq!(status, "200");
+    let by_h1 = doh_post_h1(l.addr(), trust, &malformed);
+    for body in [body, by_h1] {
+        let answer = Message::parse(&body).unwrap().header;
+        assert_eq!((answer.id, answer.rcode), (7, 1));
+    }
+}
+
+/// A session that `lane` answers, and what its client offers.
+fn doh_session(alpn: &[u8], lane: Taking) -> (TestSession, ClientConfig) {
+    let (tls, _) = self_signed_alpn(vec![alpn.to_vec()]);
+    let doh = Doh {
+        handler: native_handler(),
+        path: "/dns-query".to_string(),
+        oblivious: None,
+        dashboard: None,
+    };
+    let config = ClientConfig {
+        alpn: vec![alpn.to_vec()],
+        ..client_config()
+    };
+    (session_with(tls, doh, Arc::new(lane)), config)
+}
+
+#[test]
+fn a_client_whose_handshake_the_stop_interrupts_is_sent_away_after_it() {
+    let (mut session, config) = doh_session(b"h2", Taking::default());
+    session.session.stop(&mut session.out);
+    assert!(session.out.is_empty());
+    let tls = client_handshake(&mut session, config).unwrap();
+    let mut s = TlsStream::new(tls, session);
+    s.write_all(frame::PREFACE).unwrap();
+    let mut kinds = Vec::new();
+    while let Some((header, _)) = read_frame(&mut s) {
+        kinds.push(header.frame_type);
+    }
+    assert!(kinds.contains(&frame_type::GOAWAY), "{kinds:?}");
+}
+
+#[test]
+fn an_http1_query_without_an_answer_ends_its_connection() {
+    let lane = Taking {
+        room: 1.into(),
+        later: true,
+    };
+    let (mut session, config) = doh_session(b"http/1.1", lane);
+    let mut client = client_handshake(&mut session, config).unwrap();
+    session.out.clear();
+    let query = crate::testing::query(7, "allowed.test");
+    let head = format!(
+        "POST /dns-query HTTP/1.1\r\nHost: dns.test\r\nContent-Type: application/dns-message\r\nContent-Length: {}\r\n\r\n",
+        query.len()
+    );
+    let request = [head.as_bytes(), &query].concat();
+    client.write_app(&mut session, &request).unwrap();
+    assert_eq!((session.next, session.out.len()), (Next::End, 0));
+    assert!(!session.session.answer(0, b"", &mut session.out));
+    assert!(session.out.is_empty());
+}
+
+#[test]
+fn a_stopped_listener_sends_its_h2_clients_away_before_it_closes() {
+    let (tls, trust) = self_signed();
+    let mut l = serve(tls, native_handler(), None);
+    let mut tcp = TcpStream::connect(l.addr()).unwrap();
+    tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let config = ClientConfig {
+        server_name: "dns.test".into(),
+        verify_name: true,
+        roots: Some(trust),
+        alpn: vec![b"h2".to_vec()],
+        ..Default::default()
+    };
+    let conn = client_handshake(&mut tcp, config).unwrap();
+    let mut s = TlsStream::new(conn, tcp);
+    let mut hello = frame::PREFACE.to_vec();
+    frame::write_frame(&mut hello, frame_type::SETTINGS, 0, 0, &[]);
+    s.write_all(&hello).unwrap();
+    for _ in 0..2 {
+        assert_eq!(
+            read_frame(&mut s).unwrap().0.frame_type,
+            frame_type::SETTINGS
+        );
+    }
+    l.drain();
+    let mut rest = Vec::new();
+    s.read_to_end(&mut rest)
+        .expect("close_notify 없이 연결을 닫았습니다");
+    let mut told = Vec::new();
+    let mut rest = &rest[..];
+    while let Some((header, payload)) = read_frame(&mut rest) {
+        told.push((header.frame_type, payload));
+    }
+    let kinds: Vec<u8> = told.iter().map(|(kind, _)| *kind).collect();
+    let expected = [frame_type::GOAWAY, frame_type::PING, frame_type::GOAWAY];
+    assert_eq!(kinds, expected);
+    assert_eq!(told[0].1[..4], 0x7fff_ffff_u32.to_be_bytes());
+    assert_eq!(told[2].1[..4], [0; 4]);
 }

@@ -7,15 +7,39 @@ use std::sync::Mutex;
 /// The budget is the DNS message length; magic, nonce, tag and padding to a multiple of 64 make
 /// up the rest of the packet.
 fn a_response_never_outgrows_the_query_that_asked_for_it() {
-    for query_len in [132usize, 256, 324, 512, 1024, 1500, 4096] {
-        let budget = response_budget(query_len);
-        let padded = crate::pad(&vec![0u8; budget], PAD_BLOCK).len();
-        let packet = RESPONSE_OVERHEAD + padded;
+    for query_len in [132usize, 256, 324, 512, 1024, 1500, 4096, 65535] {
+        let envelope = Envelope {
+            budget: response_budget(query_len),
+            key: Zeroizing::new([7; 32]),
+            nonce: [0; CLIENT_NONCE_LEN],
+        };
+        let budget = envelope.budget;
+        let mut packet = Vec::new();
+        assert!(!envelope.seal(&vec![0; budget + 1], &mut packet));
+        assert!(packet.is_empty());
+        assert!(envelope.seal(&vec![0; budget], &mut packet));
+        let packet = packet.len();
+        assert!(packet + PAD_BLOCK > query_len, "{query_len}B 를 남겼습니다");
         assert!(
             packet <= query_len,
             "질의 {query_len}B 에 응답 {packet}B 는 증폭입니다 (예산 {budget})"
         );
     }
+}
+
+#[test]
+fn each_answer_is_padded_and_has_a_nonce_of_its_own() {
+    let packets = [PAD_BLOCK - 1, PAD_BLOCK, PAD_BLOCK].map(|len| {
+        let mut packet = Vec::new();
+        assert!(envelope().seal(&vec![0; len], &mut packet));
+        packet
+    });
+    let lengths = packets
+        .each_ref()
+        .map(|packet| packet.len() - RESPONSE_OVERHEAD);
+    assert_eq!(lengths, [PAD_BLOCK, 2 * PAD_BLOCK, 2 * PAD_BLOCK]);
+    let nonce = |packet: &[u8]| packet[RESOLVER_MAGIC.len()..][..24].to_vec();
+    assert_ne!(nonce(&packets[1]), nonce(&packets[2]));
 }
 
 #[test]
@@ -27,6 +51,22 @@ fn a_query_too_short_to_carry_an_answer_gets_no_budget() {
 
 const QUERY: &[u8] =
     b"\x00\x09\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x01a\x04test\x00\x00\x01\x00\x01";
+
+fn envelope() -> Envelope {
+    Envelope {
+        budget: 256,
+        key: Zeroizing::new([7; 32]),
+        nonce: [0; CLIENT_NONCE_LEN],
+    }
+}
+
+fn query(src: SocketAddr) -> Query {
+    Query {
+        message: QUERY.into(),
+        src,
+        envelope: envelope(),
+    }
+}
 
 /// The query itself, flagged as a response.
 fn echo(query: &[u8]) -> Option<Vec<u8>> {
@@ -69,14 +109,9 @@ fn a_reader_drops_what_its_busy_spares_have_no_room_for() {
             echo(query)
         }
     }));
-    let query = || Query {
-        message: QUERY.to_vec(),
-        src: client.local_addr().unwrap(),
-        budget: 256,
-        key: Zeroizing::new([7; 32]),
-        nonce: [0; CLIENT_NONCE_LEN],
-    };
-    let room = query().bytes();
+    let src = client.local_addr().unwrap();
+    let room = std::mem::size_of::<Query>() + QUERY.len();
+    let mut out = Vec::new();
     let spares = Spares {
         socket,
         handler,
@@ -84,7 +119,7 @@ fn a_reader_drops_what_its_busy_spares_have_no_room_for() {
     };
     let spares = Pool::without_extras("test-spares", spares, room);
 
-    answer_or_hand_off(&spares, query());
+    answer_or_hand_off(&spares, QUERY, src, envelope(), &mut out);
     assert_eq!(
         entered.load(Ordering::SeqCst),
         1,
@@ -95,15 +130,15 @@ fn a_reader_drops_what_its_busy_spares_have_no_room_for() {
     let stay = Arc::new(AtomicBool::new(true));
     let lent = std::thread::spawn({
         let (spares, stay) = (spares.clone(), stay.clone());
-        move || spares.serve(&mut (), || stay.load(Ordering::SeqCst))
+        move || spares.serve(&mut Vec::new(), || stay.load(Ordering::SeqCst))
     });
-    while let Err(Refused::Unserved(_)) = spares.submit_with(room, query) {
+    while let Err(Refused::Unserved(_)) = spares.submit_with(room, || query(src)) {
         std::thread::sleep(Duration::from_millis(1));
     }
     assert!(eventually(|| entered.load(Ordering::SeqCst) == 2));
     let before = dropped();
-    answer_or_hand_off(&spares, query());
-    answer_or_hand_off(&spares, query());
+    answer_or_hand_off(&spares, QUERY, src, envelope(), &mut out);
+    answer_or_hand_off(&spares, QUERY, src, envelope(), &mut out);
     assert!(dropped() > before, "넘치는 질의를 세지 않았습니다");
 
     stay.store(false, Ordering::SeqCst);
@@ -135,23 +170,17 @@ fn a_query_still_waiting_past_the_drain_limit_is_dropped() {
         handler: Arc::new(Answering::new(echo)),
         drain_until,
     };
-    let query = || Query {
-        message: QUERY.to_vec(),
-        src: client.local_addr().unwrap(),
-        budget: 256,
-        key: Zeroizing::new([7; 32]),
-        nonce: [0; CLIENT_NONCE_LEN],
-    };
+    let src = client.local_addr().unwrap();
     let mut buf = [0u8; 512];
 
-    spares(OnceLock::from(Instant::now() + DRAIN_LIMIT)).run(&mut (), query());
+    spares(OnceLock::from(Instant::now() + DRAIN_LIMIT)).run(&mut Vec::new(), query(src));
     assert!(
         client.recv_from(&mut buf).is_ok(),
         "유예 안에 꺼낸 질의에 답하지 않았습니다"
     );
 
     let before = dropped();
-    spares(OnceLock::from(Instant::now())).run(&mut (), query());
+    spares(OnceLock::from(Instant::now())).run(&mut Vec::new(), query(src));
     assert!(
         dropped() > before,
         "유예가 지나 버린 질의를 세지 않았습니다"
@@ -226,15 +255,18 @@ fn build_query(provider: &Provider, dns: &[u8], pad_to: usize) -> Vec<u8> {
     packet.extend_from_slice(&provider.client_magic);
     packet.extend_from_slice(&client_pk);
     packet.extend_from_slice(&client_nonce);
-    packet.extend_from_slice(&crate::secretbox_seal(&shared, &nonce, &padded));
+    packet.extend_from_slice(&crate::testing::secretbox_seal(&shared, &nonce, &padded));
     packet
 }
 
 /// The budget `packet` opens with; None when it does not open as a query.
 fn budget(provider: &Provider, packet: &[u8], over_udp: bool) -> Option<usize> {
-    let src: SocketAddr = "127.0.0.1:1234".parse().unwrap();
-    match open(provider, packet, src, over_udp, &Answering::new(echo))? {
-        Packet::Query(query) => Some(query.budget),
+    let largest = if over_udp { packet.len() } else { 65535 };
+    match open(provider, &mut packet.to_vec(), largest, || true)? {
+        Packet::Query(message, envelope) => {
+            assert_eq!(message, QUERY);
+            Some(envelope.budget)
+        }
         Packet::Certificate(_) => None,
     }
 }
@@ -363,6 +395,70 @@ fn the_certificate_lookup_answers_only_allowed_clients() {
         !ask_for_cert(true, true),
         "주소로 버리는 클라이언트에게는 아무것도 보내면 안 됩니다"
     );
+}
+
+/// Answers on the reader, `long.` queries beyond any budget and the others with themselves.
+struct Inline;
+
+impl Handler for Inline {
+    fn local(&self, query: &[u8], _: SocketAddr, _: usize) -> Local {
+        if query[0] == 1 {
+            return Local::Answer(vec![0; 1_000]);
+        }
+        Local::Answer(echo(query).unwrap())
+    }
+
+    fn resolve(&self, _: &[u8], _: SocketAddr, _: usize) -> Option<Vec<u8>> {
+        None
+    }
+
+    fn allowed(&self, _: SocketAddr) -> bool {
+        true
+    }
+
+    fn drops(&self, _: SocketAddr) -> bool {
+        false
+    }
+}
+
+#[test]
+fn an_answer_over_udp_is_sent_whole_and_alone_or_not_at_all() {
+    let provider = Provider::generate("2.dnscrypt-cert.test", 3_600);
+    let cert = crate::client::Certificate::verify(
+        &provider.cert_bytes(),
+        &provider.provider_public_key(),
+        crate::unix_now(),
+    )
+    .unwrap();
+    let socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
+    let client = onetdns_core::udp::connect(socket.local_addr().unwrap()).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let serving = {
+        let stop = stop.clone();
+        std::thread::spawn(move || serve(provider, socket, Arc::new(Inline), None, 1, &stop, || {}))
+    };
+    let session = crate::client::Session::new(&cert).unwrap();
+    let send = |first: u8| {
+        let mut query = QUERY.to_vec();
+        query[0] = first;
+        let (sealed, nonce) = session.seal(&query, 256);
+        client.send(&sealed).unwrap();
+        nonce
+    };
+    send(1);
+    let nonces = [2, 3].map(|first| (first, send(first)));
+    let wait = onetdns_core::udp::RecvWait::new(Duration::from_secs(5));
+    wait.install(&client).unwrap();
+    for (first, nonce) in nonces {
+        let mut buf = [0u8; 4096];
+        let len = wait.recv(&client, &mut buf).unwrap();
+        assert!(len <= 256);
+        let answer = session.open(&buf[..len], &nonce).expect("봉인한 답");
+        assert_eq!(answer[0], first);
+    }
+    stop.store(true, Ordering::Release);
+    client.send(&[0]).unwrap();
+    serving.join().unwrap().unwrap();
 }
 
 /// Leaves every query to `resolve`, which echoes it once the test lets it go.

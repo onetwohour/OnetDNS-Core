@@ -1,14 +1,13 @@
-//! Plain DNS over TCP: messages behind their length, after the PROXY header of a front proxy.
+//! Plain DNS over TCP, after the PROXY header of a front proxy.
 
 use std::net::SocketAddr;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use onetdns_core::IpNet;
-use onetdns_proto::wire::MAX_DNS_WIRE_LEN;
 
-use super::{Asked, Next, Queries, Received, Service, Session, TcpDrop, MESSAGE_DEADLINE};
+use super::{Messages, Next, Queries, Received, Service, Session};
 use crate::proxy::{parse, ProxyParse};
-use crate::{RequestCtx, Transport};
+use crate::Transport;
 
 pub struct PlainDns {
     trusted_proxies: Option<Vec<IpNet>>,
@@ -23,136 +22,88 @@ impl PlainDns {
 }
 
 impl Service for PlainDns {
+    fn transport(&self) -> Transport {
+        Transport::Do53Tcp
+    }
+
+    fn idle_timeout(&self) -> Duration {
+        Duration::from_secs(10)
+    }
+
     fn open(&self, peer: SocketAddr) -> Option<Box<dyn Session>> {
-        let header = match &self.trusted_proxies {
-            None => Header::Left(0),
-            Some(trusted) if trusted.iter().any(|net| net.contains(&peer.ip())) => Header::Expected,
-            Some(_) => {
-                let detail = "Connection from an address not in trusted_proxies";
-                TcpDrop::UntrustedProxy.note(peer, detail);
-                return None;
-            }
+        let messages = Messages::new(peer, self.transport(), None);
+        let Some(trusted) = &self.trusted_proxies else {
+            return Some(Box::new(messages));
         };
-        Some(Box::new(Plain {
-            client: peer,
-            header,
-            by: None,
-        }))
+        if !trusted.iter().any(|net| net.contains(&peer.ip())) {
+            let detail = "Connection from an address not in trusted_proxies";
+            messages.record("untrusted_proxy", detail);
+            return None;
+        }
+        let left = None;
+        Some(Box::new(Proxied { left, messages }))
     }
 }
 
-struct Plain {
-    /// The proxy's own address until its header names another.
-    client: SocketAddr,
-    header: Header,
-    /// Set by the first byte of a message, and by that of the header for the first one too.
-    by: Option<Instant>,
+/// The client is the proxy itself until its header names another.
+struct Proxied {
+    /// How much of the header is yet to come, once its start says how long it is.
+    left: Option<usize>,
+    messages: Messages,
 }
 
-#[derive(Clone, Copy)]
-enum Header {
-    Expected,
-    /// Bytes of it yet to come.
-    Left(usize),
-}
-
-impl Session for Plain {
-    fn receive(&mut self, input: &[u8], queries: &mut Queries<'_>, out: &mut Vec<u8>) -> Received {
-        let mut used = 0;
-        let next = loop {
-            let input = &input[used..];
-            let step = match self.header {
-                Header::Expected => self.parse_header(input),
-                Header::Left(0) => self.ask(input, queries, out),
-                Header::Left(_) if input.is_empty() => Err(Next::Input),
-                Header::Left(len) => {
-                    let skipped = len.min(input.len());
-                    self.header = Header::Left(len - skipped);
-                    Ok(skipped)
+impl Session for Proxied {
+    fn receive(
+        &mut self,
+        input: &mut [u8],
+        queries: &mut Queries<'_>,
+        out: &mut Vec<u8>,
+    ) -> Received {
+        let left = self.left.map_or_else(|| self.parse_header(input), Ok);
+        let (used, next) = match left {
+            Ok(left) => {
+                let used = left.min(input.len());
+                self.left = Some(left - used);
+                if used == left {
+                    queries.begin();
+                    let after = self.messages.receive(&mut input[used..], queries, out);
+                    return Received {
+                        used: used + after.used,
+                        next: after.next,
+                    };
                 }
-            };
-            match step {
-                Ok(count) => used += count,
-                Err(next) => break next,
+                (used, Next::Input)
             }
+            Err(next) => (0, next),
         };
-        if used == input.len() && matches!(self.header, Header::Left(0)) {
-            self.by = None;
-        } else {
-            self.by
-                .get_or_insert_with(|| queries.now() + MESSAGE_DEADLINE);
-        }
+        self.messages.begin(queries.now());
         Received { used, next }
     }
 
-    fn answer(&mut self, _: u32, wire: &[u8], out: &mut Vec<u8>) {
-        push_message(out, wire);
+    fn answer(&mut self, stream: u32, wire: &[u8], out: &mut Vec<u8>) -> bool {
+        self.messages.answer(stream, wire, out)
     }
 
     fn deadline(&self) -> Option<Instant> {
-        self.by
+        self.messages.deadline()
     }
 }
 
-/// Each step returns how much of `input` it used, or what it needs first.
-impl Plain {
+impl Proxied {
+    /// Returns how long the header is, or what it needs first.
     fn parse_header(&mut self, input: &[u8]) -> Result<usize, Next> {
-        let len = match parse(input) {
+        match parse(input) {
             ProxyParse::Addr(client, len) => {
-                self.client = client;
-                len
+                self.messages.client = client;
+                Ok(len)
             }
-            ProxyParse::Local(len) => len,
-            ProxyParse::Incomplete => return Err(Next::Input),
+            ProxyParse::Local(len) => Ok(len),
+            ProxyParse::Incomplete => Err(Next::Input),
             ProxyParse::NotProxy => {
-                TcpDrop::ProxyHeader.note(self.client, "PROXY header is missing or malformed");
-                return Err(Next::End);
+                let detail = "PROXY header is missing or malformed";
+                self.messages.record("proxy_header", detail);
+                Err(Next::End)
             }
-        };
-        self.header = Header::Left(len);
-        Ok(0)
+        }
     }
-
-    fn ask(
-        &mut self,
-        input: &[u8],
-        queries: &mut Queries<'_>,
-        out: &mut Vec<u8>,
-    ) -> Result<usize, Next> {
-        let (len, rest) = input.split_first_chunk().ok_or(Next::Input)?;
-        let len = usize::from(u16::from_be_bytes(*len));
-        if len < 12 {
-            return Err(Next::End);
-        }
-        let packet = rest.get(..len).ok_or(Next::Input)?;
-        // Answering an answer could go on forever.
-        if packet[2] & 0x80 != 0 {
-            return Err(Next::End);
-        }
-        if out.len() >= MAX_DNS_WIRE_LEN {
-            return Err(Next::Output);
-        }
-        let ctx = RequestCtx {
-            src: self.client,
-            transport: Transport::Do53Tcp,
-            raw: Some(packet),
-            auth_identity: None,
-        };
-        match queries.ask(0, packet, &ctx) {
-            Asked::Answer(wire) => push_message(out, wire),
-            Asked::Later => {}
-            Asked::Full => return Err(Next::Room),
-            Asked::Silent => return Err(Next::End),
-        }
-        self.by = None;
-        Ok(2 + len)
-    }
-}
-
-/// `wire` comes from a `Writer`, whose limit is the longest message a length can tell.
-fn push_message(out: &mut Vec<u8>, wire: &[u8]) {
-    debug_assert!(wire.len() <= MAX_DNS_WIRE_LEN);
-    out.reserve(2 + wire.len());
-    out.extend_from_slice(&(wire.len() as u16).to_be_bytes());
-    out.extend_from_slice(wire);
 }

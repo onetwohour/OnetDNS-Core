@@ -3,7 +3,7 @@
 
 use std::io::Read;
 
-use crate::aead::{aead_for_suite, RecordCrypto};
+use crate::aead::{aead_for_suite, RecordCrypto, TAG_LEN};
 use crate::engine::Secret;
 use crate::handshake::HandshakeMsg;
 use crate::keyschedule::{suite_params, traffic_keys};
@@ -65,10 +65,38 @@ impl RecordLayer {
         pt: &[u8],
         out: &mut Vec<u8>,
     ) -> Result<(), TlsError> {
+        let start = self.begin(pt.len(), out);
+        out.extend_from_slice(pt);
+        self.finish(ct, start, out)
+    }
+
+    /// Makes room at the end of `out` for what precedes the plaintext of a record, with capacity
+    /// for `expected` bytes of it, and returns where the record starts.
+    pub(super) fn begin(&self, expected: usize, out: &mut Vec<u8>) -> usize {
+        let start = out.len();
+        let prefix = self.prefix_len();
+        out.reserve(prefix + expected + 1 + TAG_LEN);
+        out.resize(start + prefix, 0);
+        start
+    }
+
+    /// Protects what follows the room `begin` made. A failure takes all of it back out of `out`.
+    pub(super) fn finish(
+        &mut self,
+        ct: ContentType,
+        start: usize,
+        out: &mut Vec<u8>,
+    ) -> Result<(), TlsError> {
         match self {
-            RecordLayer::Tls13(c) => c.seal_into(ct, pt, out),
-            RecordLayer::Tls12(c) => c.seal_into(ct, pt, out),
+            RecordLayer::Tls13(c) => c.seal_from(ct, start, out),
+            RecordLayer::Tls12(c) => c.seal_from(ct, start, out),
         }
+        .inspect_err(|_| out.truncate(start))
+    }
+
+    /// How much of a record comes before its plaintext.
+    pub(super) fn prefix_len(&self) -> usize {
+        HEADER_LEN + self.explicit_len()
     }
 
     /// How much of a fragment comes before what it protects.

@@ -1,43 +1,79 @@
 //! Client connections over TCP, served by a few loops instead of a thread each.
 
-use std::io;
-use std::net::{SocketAddr, TcpListener};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::fmt::Display;
+use std::io::{self, ErrorKind};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
-use onetdns_core::admission::ConnectionLimiter;
+use onetdns_core::admission::{ConnectionGuard, ConnectionLimiter};
+use onetdns_core::tcp::DRAIN_LIMIT;
 
-use crate::{sys, Handler};
+use crate::{observe, sys, Handler, Transport};
 
 mod connection;
 mod event_loop;
 mod fallback;
 mod inbox;
+mod messages;
 mod plain;
 
+#[cfg(feature = "test-session")]
+pub use connection::TestSession;
 pub use connection::{Asked, Queries};
 use event_loop::Setup;
+pub use inbox::Promise;
 use inbox::{Event, Inbox, Listen};
+pub use messages::Messages;
 pub use plain::PlainDns;
 
 /// How long a client has to send a message from its first byte, and to take the largest one.
 pub const MESSAGE_DEADLINE: Duration = Duration::from_secs(10);
 
 pub trait Service: Send + Sync + 'static {
+    /// What its connections are counted under.
+    fn transport(&self) -> Transport;
+
+    /// How long a connection waits for its next query when the handler sets no idle timeout.
+    fn idle_timeout(&self) -> Duration;
+
     /// None closes the connection at once; the service records why.
     fn open(&self, peer: SocketAddr) -> Option<Box<dyn Session>>;
 }
 
 pub trait Session {
     /// Input it leaves unused comes again, ahead of what arrives next.
-    fn receive(&mut self, input: &[u8], queries: &mut Queries<'_>, out: &mut Vec<u8>) -> Received;
+    fn receive(
+        &mut self,
+        input: &mut [u8],
+        queries: &mut Queries<'_>,
+        out: &mut Vec<u8>,
+    ) -> Received;
 
-    fn answer(&mut self, stream: u32, wire: &[u8], out: &mut Vec<u8>);
+    /// An empty `wire` is no answer, though the connection may go on. False when it can carry no
+    /// more.
+    fn answer(&mut self, stream: u32, wire: &[u8], out: &mut Vec<u8>) -> bool;
 
     /// When the message that has begun to arrive must be whole.
     fn deadline(&self) -> Option<Instant>;
+
+    /// Input it took but could not use yet, in bytes of memory.
+    fn held(&self) -> usize {
+        0
+    }
+
+    /// The listener has stopped, so `out` may tell the client to go elsewhere. The connection
+    /// closes once it is idle.
+    fn stop(&mut self, _out: &mut Vec<u8>) {}
+
+    /// Takes the connection after `Next::Leave`.
+    fn leave(self: Box<Self>, _left: Left) {}
+
+    /// Leaves in `out` what goes ahead of the close, sent only as far as the socket takes it at
+    /// once. `cut` is why the client's input ended before this side meant it to.
+    fn close(&mut self, _cut: Option<ErrorKind>, _out: &mut Vec<u8>) {}
 }
 
 pub struct Received {
@@ -51,10 +87,43 @@ pub enum Next {
     Input,
     /// Room in the lane for the query its input starts with.
     Room,
+    /// Its turn for the handshake its input goes on with.
+    Handshake,
     /// To have its output taken.
     Output,
+    /// To leave the loop with its socket.
+    Leave,
     /// Nothing. The connection closes once the queries asked on it have ended.
     End,
+}
+
+/// A connection that has left its loop. The socket does not block.
+pub struct Left {
+    pub stream: TcpStream,
+    /// Input the session left unused.
+    pub unread: Vec<u8>,
+    pub place: Place,
+}
+
+/// Counts the connection as open. Drop it once the socket has closed.
+pub struct Place {
+    _guard: ConnectionGuard,
+    /// The listener has stopped, so the connection is to close when idle.
+    pub stopping: Arc<AtomicBool>,
+    /// The connection is to close at once.
+    pub cut: Arc<AtomicBool>,
+    _left: Sender<()>,
+}
+
+impl Place {
+    fn new(guard: ConnectionGuard, listener: &Listener) -> Self {
+        Self {
+            _guard: guard,
+            stopping: listener.stopping.clone(),
+            cut: listener.cut.clone(),
+            _left: listener.left.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -96,8 +165,31 @@ impl Drop for Loops {
 #[repr(align(128))]
 struct Listener {
     service: Box<dyn Service>,
+    idle: Duration,
     stopped: OnceLock<Instant>,
+    /// What connections that left the loops watch.
+    stopping: Arc<AtomicBool>,
+    cut: Arc<AtomicBool>,
+    left: Sender<()>,
     _open: Sender<()>,
+}
+
+impl Listener {
+    fn new(service: Box<dyn Service>, open: Sender<()>, left: Sender<()>) -> Self {
+        Self {
+            idle: service.idle_timeout(),
+            service,
+            stopped: OnceLock::new(),
+            stopping: Arc::default(),
+            cut: Arc::default(),
+            left,
+            _open: open,
+        }
+    }
+
+    fn record(&self, stage: &'static str, peer: Option<SocketAddr>, detail: impl Display) {
+        observe::record_error(self.service.transport().name(), stage, peer, detail);
+    }
 }
 
 impl Streams {
@@ -143,20 +235,19 @@ impl Streams {
             socket.set_nonblocking(true)?;
         }
         let (open, ended) = mpsc::channel();
+        let (left, gone) = mpsc::channel();
         let (reading, read) = mpsc::channel();
         let (outcome, outcomes) = mpsc::channel();
-        let listener = Arc::new(Listener {
-            service: Box::new(service),
-            stopped: OnceLock::new(),
-            _open: open,
-        });
+        let listener = Arc::new(Listener::new(Box::new(service), open, left));
         let deal = sockets.len() < loops.len();
         let mut served = StreamListener {
             addr,
             sockets: Vec::with_capacity(sockets.len()),
+            cut: listener.cut.clone(),
             listener: Some(listener.clone()),
             read,
             open: ended,
+            left: gone,
             streams: self.clone(),
         };
         for (at, socket) in sockets.into_iter().enumerate() {
@@ -192,10 +283,13 @@ pub struct StreamListener {
     sockets: Vec<Weak<TcpListener>>,
     /// None once it has been told to stop.
     listener: Option<Arc<Listener>>,
+    cut: Arc<AtomicBool>,
     /// Disconnected once no loop reads the sockets.
     read: Receiver<()>,
-    /// Disconnected once every connection has closed.
+    /// Disconnected once every connection of the loops has closed.
     open: Receiver<()>,
+    /// Disconnected once those that left the loops have closed as well.
+    left: Receiver<()>,
     streams: Streams,
 }
 
@@ -216,6 +310,7 @@ impl StreamListener {
             return;
         };
         listener.stopped.get_or_init(Instant::now);
+        listener.stopping.store(true, Ordering::Relaxed);
         for inbox in self.streams.0 .0.iter() {
             inbox.post(Event::Stop(listener.clone()));
         }
@@ -229,69 +324,26 @@ impl StreamListener {
     }
 
     pub fn drained(&self) -> bool {
-        matches!(self.open.try_recv(), Err(TryRecvError::Disconnected))
+        let closed = |ended: &Receiver<()>| ended.try_recv() == Err(TryRecvError::Disconnected);
+        closed(&self.open) && closed(&self.left)
     }
 
-    /// Stops and returns once every connection has closed.
+    /// Stops and returns once every connection has closed. One that left the loops may be what
+    /// called this, so it is not waited for past DRAIN_LIMIT.
     pub fn drain(&mut self) {
+        let by = Instant::now() + DRAIN_LIMIT;
         self.stop_reading();
         let _ = self.open.recv();
+        let _ = self
+            .left
+            .recv_timeout(by.saturating_duration_since(Instant::now()));
+        self.cut.store(true, Ordering::Relaxed);
     }
 }
 
 impl Drop for StreamListener {
     fn drop(&mut self) {
         self.stop_reading();
-    }
-}
-
-/// Why a connection was closed right after accept.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TcpDrop {
-    ConnectionLimit,
-    SocketOptions,
-    UntrustedProxy,
-    ProxyHeader,
-}
-
-static TCP_DROPS: [AtomicU64; TcpDrop::ALL.len()] =
-    [const { AtomicU64::new(0) }; TcpDrop::ALL.len()];
-
-impl TcpDrop {
-    pub const ALL: [Self; 4] = [
-        Self::ConnectionLimit,
-        Self::SocketOptions,
-        Self::UntrustedProxy,
-        Self::ProxyHeader,
-    ];
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::ConnectionLimit => "connection_limit",
-            Self::SocketOptions => "socket_options",
-            Self::UntrustedProxy => "untrusted_proxy",
-            Self::ProxyHeader => "proxy_header",
-        }
-    }
-
-    pub fn count(self) -> u64 {
-        TCP_DROPS[self as usize].load(Ordering::Relaxed)
-    }
-
-    /// Logged by the count of each reason, so a flood of one cannot hide the first of another.
-    fn note(self, peer: SocketAddr, detail: &str) {
-        let count = TCP_DROPS[self as usize].fetch_add(1, Ordering::Relaxed) + 1;
-        if count.is_power_of_two() {
-            onetdns_core::warn!(event = "tcp.connection_dropped", reason = self.name(), peer = %peer, count = count, detail = detail, "Connection dropped right after accept");
-        }
-    }
-}
-
-fn record_accept_error(stage: &'static str, error: &io::Error) {
-    static ERRORS: AtomicU64 = AtomicU64::new(0);
-    let count = ERRORS.fetch_add(1, Ordering::Relaxed) + 1;
-    if count.is_power_of_two() {
-        onetdns_core::warn!(event = "tcp.accept_failed", stage = stage, %error, count = count, "Could not accept a DNS/TCP connection");
     }
 }
 

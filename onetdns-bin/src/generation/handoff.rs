@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use onetdns_config::Config;
 use onetdns_control::{PersistOpts, Recorder, Stats};
 use onetdns_core::{MutexExt, SnapshotCell};
+use onetdns_runtime::stream::StreamListener;
 use zeroize::Zeroizing;
 
 use super::GenerationJobs;
@@ -85,6 +86,17 @@ impl SocketPool {
 
     pub(crate) fn put(&mut self, role: SocketRole, addr: SocketAddr, socket: ListeningSocket) {
         self.entries.push((role, addr, socket));
+    }
+
+    pub(crate) fn put_tcp(
+        &mut self,
+        role: SocketRole,
+        listener: &StreamListener,
+    ) -> std::io::Result<()> {
+        let sockets = listener.sockets()?.into_iter();
+        self.entries
+            .extend(sockets.map(|socket| (role, listener.addr(), ListeningSocket::Tcp(socket))));
+        Ok(())
     }
 
     /// Every UDP socket for `role` at `addr`; several when they form a reuseport group.

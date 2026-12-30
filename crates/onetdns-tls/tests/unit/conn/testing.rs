@@ -42,7 +42,7 @@ pub(super) fn test_tls13_connection() -> TlsConnection {
 }
 
 pub(super) fn encrypted_records(records: &[(ContentType, &[u8])]) -> Cursor<Vec<u8>> {
-    let mut crypto = test_peer_crypto();
+    let mut crypto = RecordLayer::Tls13(test_peer_crypto());
     let mut wire = Vec::new();
     for &(content_type, plaintext) in records {
         crypto

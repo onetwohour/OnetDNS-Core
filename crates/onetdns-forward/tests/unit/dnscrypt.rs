@@ -1,7 +1,7 @@
 use super::*;
 use crate::forwarder::Forwarder;
 use crate::upstream::{Transport, Upstream};
-use onetdns_dnscrypt::server::{Handler, Local};
+use onetdns_dnscrypt::server::{open, Handler, Local, Packet};
 use onetdns_dnscrypt::Provider;
 use onetdns_proto::Record;
 use std::sync::Barrier;
@@ -106,8 +106,17 @@ fn spawn_server(answers: usize) -> TestServer {
             if packet[..8] == provider.client_magic {
                 tcp_queries.fetch_add(1, Ordering::Relaxed);
             }
-            let reply =
-                onetdns_dnscrypt::server::respond(&provider, &packet, peer, handler.as_ref());
+            let largest = usize::from(u16::MAX);
+            let allowed = || handler.allowed(peer);
+            let reply = match open(&provider, &mut packet, largest, allowed) {
+                Some(Packet::Query(query, envelope)) => {
+                    let mut sealed = Vec::new();
+                    let answer = handler.resolve(query, peer, largest).unwrap();
+                    envelope.seal(&answer, &mut sealed).then_some(sealed)
+                }
+                Some(Packet::Certificate(answer)) => Some(answer),
+                None => None,
+            };
             if let Some(reply) = reply {
                 let mut framed = (reply.len() as u16).to_be_bytes().to_vec();
                 framed.extend_from_slice(&reply);

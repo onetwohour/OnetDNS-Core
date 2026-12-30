@@ -13,7 +13,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use onetdns_core::poll::{AsSocket, Interest, PollSet, Waker};
-use onetdns_core::udp::RecvWait;
 
 use crate::{read_qname, CLIENT_MAGIC_LEN, RESOLVER_MAGIC};
 
@@ -178,8 +177,8 @@ impl Relay {
         })
     }
 
-    /// For UDP, whose listener cannot wait: sends the packet on and leaves the wait to the relay
-    /// thread, which passes the answer to `reply`. Dropped when that thread has fallen behind.
+    /// Sends the packet on and leaves the wait to the relay thread, which passes the answer to
+    /// `reply`. No answer drops `reply`: at once when that thread has fallen behind.
     pub fn send(&self, forward: Forward, reply: impl FnOnce(&[u8]) + Send + 'static) {
         let room = self
             .queued
@@ -312,26 +311,6 @@ impl Waiting {
 }
 
 impl Forward {
-    /// Sends the packet to its target and waits for the answer.
-    pub fn exchange(&self) -> Option<Vec<u8>> {
-        let socket = self.open()?;
-        socket.send(&self.packet).ok()?;
-        let deadline = Instant::now() + RELAY_TIMEOUT;
-        // One byte more than the query, so a larger answer shows as such.
-        let mut buf = vec![0u8; self.packet.len() + 1];
-        loop {
-            let wait = RecvWait::new(deadline.saturating_duration_since(Instant::now()));
-            wait.install(&socket).ok()?;
-            let received = wait.recv(&socket, &mut buf);
-            match self.hear(received, &buf) {
-                Heard::Answer(len) => return Some(buf[..len].to_vec()),
-                Heard::Nothing | Heard::Refused => return None,
-                Heard::Other if Instant::now() >= deadline => return None,
-                Heard::Other => {}
-            }
-        }
-    }
-
     /// A new socket on an ephemeral port, connected to the target so the kernel drops datagrams
     /// from anywhere else.
     fn open(&self) -> Option<UdpSocket> {

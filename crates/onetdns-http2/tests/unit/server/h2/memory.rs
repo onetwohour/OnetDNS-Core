@@ -1,8 +1,7 @@
 use super::*;
-use crate::server::HttpReply;
 
 /// Checks that the share pays for exactly what the connection holds.
-fn assert_paid<H>(conn: &Connection<'_, H>) {
+fn assert_paid(conn: &H2) {
     let paid = |st: &StreamState| {
         assert_eq!(st.paid, st.held(), "치른 몫이 버퍼와 어긋났습니다");
         st.paid
@@ -14,7 +13,7 @@ fn assert_paid<H>(conn: &Connection<'_, H>) {
 }
 
 /// Sends `body` as the whole request on a new stream `sid` and returns the frames that answered.
-fn request(conn: &mut Connection<'_, Echo>, sid: u32, body: &[u8]) -> Vec<(u8, u32, Vec<u8>)> {
+fn request(conn: &mut H2, sid: u32, body: &[u8]) -> Vec<(u8, u32, Vec<u8>)> {
     let block = doh_post_header_block();
     drive(conn, frame_type::HEADERS, flags::END_HEADERS, sid, &block);
     drive(conn, frame_type::DATA, flags::END_STREAM, sid, body)
@@ -49,7 +48,7 @@ fn a_header_block_the_share_cannot_pay_for_ends_the_connection() {
     };
     let mut out = Vec::new();
     let mut taken = 0;
-    while conn.frame(&mut out, h, &chunk).is_ok() {
+    while conn.frame(&mut echo(), &mut out, h, &chunk).is_ok() {
         taken += chunk.len();
         assert!(taken <= limit, "몫을 넘겨 {taken}바이트를 모았습니다");
     }
@@ -145,7 +144,7 @@ fn answers_waiting_for_window_are_paid_for_until_sent() {
 
     let opened = initial_window(INITIAL_WINDOW as u32);
     drive(&mut conn, frame_type::SETTINGS, 0, 0, &opened);
-    conn.flush(&mut Vec::new()).unwrap();
+    conn.flush(&mut Vec::new());
     assert!(conn.pending.is_empty(), "창이 열렸는데 답이 남았습니다");
     assert_eq!(conn.paid.held(), waiting - QUERY.len());
     drive(&mut conn, frame_type::SETTINGS, 0, 0, &closed);
@@ -159,9 +158,8 @@ fn answers_waiting_for_window_are_paid_for_until_sent() {
 #[test]
 fn an_overspent_budget_takes_a_finished_streams_buffers_back() {
     let budget = Arc::new(Budget::new(3 * DEFAULT_MAX_FRAME));
-    let echo: Echo = |query, _| answer(query.to_vec());
     let paid = Share::new(Arc::clone(&budget));
-    let mut conn = Connection::new("/dns-query", echo, None, None, None, paid);
+    let mut conn = H2::paid_by(paid, PATIENCE);
     let block = doh_post_header_block();
     drive(
         &mut conn,
@@ -316,67 +314,22 @@ fn header_lists_the_share_cannot_pay_for_are_refused() {
 }
 
 #[test]
-/// REFUSED_STREAM tells the client nothing was done, so a request the handler acted on gets
-/// another code: the client would send it again.
-fn answers_the_share_cannot_hold_are_refused() {
-    let mut conn = idle_connection(0);
-    conn.send_stream_windows.insert(1, 1);
-    let mut output = Vec::new();
-    let answer = AppResponse::Dns(DohAnswer {
-        body: vec![1],
+fn answers_the_share_cannot_hold_are_cancelled() {
+    let answer = || AppResponse::Dns {
+        wire: &[1],
         max_age: 0,
-    });
-    conn.queue_response(&mut output, 1, answer, false, true)
-        .unwrap();
-    let mut wire = std::io::Cursor::new(output);
-    let (header, _) = read_frame(&mut wire).unwrap();
-    assert_eq!(header.frame_type, frame_type::HEADERS);
-    let (header, _) = read_frame(&mut wire).unwrap();
-    assert_eq!(
-        header.frame_type,
-        frame_type::DATA,
-        "창 안의 답을 막았습니다"
-    );
-
-    for (handled, code) in [
-        (true, error_code::CANCEL),
-        (false, error_code::REFUSED_STREAM),
-    ] {
-        let mut conn = idle_connection(0);
-        conn.send_stream_windows.insert(3, 0);
-        let mut output = Vec::new();
-        let answer = AppResponse::Dns(DohAnswer {
-            body: vec![1],
-            max_age: 0,
-        });
-        conn.queue_response(&mut output, 3, answer, false, handled)
-            .unwrap();
-        assert!(!conn.pending.contains_key(&3));
-        assert!(!conn.send_stream_windows.contains_key(&3));
-
-        let mut wire = std::io::Cursor::new(output);
-        let (header, payload) = read_frame(&mut wire).unwrap();
-        assert_eq!(header.frame_type, frame_type::RST_STREAM);
-        assert_eq!(header.stream_id, 3);
-        assert_eq!(payload, code.to_be_bytes(), "handled={handled}");
-    }
-}
-
-#[test]
-fn a_body_longer_than_a_dns_message_is_paid_for_within_the_windows() {
-    let first_frame = |limit, length| {
-        let mut conn = idle_connection(limit);
-        conn.send_stream_windows.insert(1, MAX_WINDOW);
-        conn.send_conn_window = MAX_WINDOW;
-        let mut output = Vec::new();
-        let reply = AppResponse::Http(HttpReply::ohttp_response(vec![1; length]));
-        conn.queue_response(&mut output, 1, reply, false, true)
-            .unwrap();
-        assert_eq!(conn.paid.held(), 0, "보낸 답의 몫이 남았습니다");
-        FrameHeader::parse(&output).unwrap().frame_type
     };
-    let longer = MAX_DNS_MESSAGE + 1;
-    assert_eq!(first_frame(0, MAX_DNS_MESSAGE), frame_type::HEADERS);
-    assert_eq!(first_frame(longer, longer), frame_type::HEADERS);
-    assert_eq!(first_frame(0, longer), frame_type::RST_STREAM);
+    let mut conn = driven_within(0);
+    conn.send_stream_windows.insert(1, 1);
+    let mut out = Vec::new();
+    conn.queue_response(&mut out, 1, answer(), false);
+    let kinds: Vec<u8> = frames_in(&out).iter().map(|(kind, ..)| *kind).collect();
+    assert_eq!(kinds, [frame_type::HEADERS, frame_type::DATA]);
+
+    conn.send_stream_windows.insert(3, 0);
+    out.clear();
+    conn.queue_response(&mut out, 3, answer(), false);
+    assert!(!conn.pending.contains_key(&3));
+    assert!(!conn.send_stream_windows.contains_key(&3));
+    assert_eq!(stream_resets(&frames_in(&out)), [(3, error_code::CANCEL)]);
 }

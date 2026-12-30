@@ -1,5 +1,5 @@
 use super::*;
-use crate::transport::testing::error_count;
+use crate::testing::error_count;
 
 #[test]
 fn records_stage_counter() {
@@ -24,16 +24,4 @@ fn snapshot_reports_recorded_counters() {
     assert!(snapshot()
         .iter()
         .any(|(t, s, c)| *t == "test_snapshot" && *s == "stage" && *c >= 1));
-}
-
-#[test]
-fn quic_diagnostics_use_bounded_stage_counters() {
-    let stage = onetdns_quic::QuicDiagnostic::LongPacketProtection.stage();
-    let before = error_count("test_quic", stage);
-    record_quic_diagnostic(
-        "test_quic",
-        None,
-        onetdns_quic::QuicDiagnostic::LongPacketProtection,
-    );
-    assert_eq!(error_count("test_quic", stage), before.saturating_add(1));
 }

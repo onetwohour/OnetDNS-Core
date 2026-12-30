@@ -6,8 +6,8 @@ use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::Zeroizing;
 
 use crate::{
-    box_beforenm, secretbox_open, secretbox_seal, unpad_checked, CERT_MAGIC, CLIENT_MAGIC_LEN,
-    CLIENT_NONCE_LEN, ES_VERSION_XCHACHA, PUBKEY_LEN, RESOLVER_MAGIC,
+    box_beforenm, seal_in_place, secretbox_open, unpadded_len, CERT_MAGIC, CLIENT_MAGIC_LEN,
+    CLIENT_NONCE_LEN, ES_VERSION_XCHACHA, PAD_BLOCK, PUBKEY_LEN, RESOLVER_MAGIC,
 };
 
 const CERT_LEN: usize = 124;
@@ -22,8 +22,6 @@ pub const QUERY_OVERHEAD: usize = QUERY_HEADER_LEN + TAG_LEN;
 
 /// Resolver magic and the full nonce.
 const RESPONSE_HEADER_LEN: usize = RESOLVER_MAGIC.len() + 24;
-
-const PAD_BLOCK: usize = 64;
 
 /// A certificate whose signature, es-version and validity window checked out.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -121,17 +119,15 @@ impl Session {
         let packet_len = min_len
             .max(QUERY_OVERHEAD + query.len() + 1)
             .next_multiple_of(PAD_BLOCK);
-        let mut padded = Vec::with_capacity(packet_len - QUERY_OVERHEAD);
-        padded.extend_from_slice(query);
-        padded.push(0x80);
-        padded.resize(packet_len - QUERY_OVERHEAD, 0);
-
-        let sealed = secretbox_seal(&self.shared, &full_nonce, &padded);
-        let mut packet = Vec::with_capacity(QUERY_HEADER_LEN + sealed.len());
+        let mut packet = Vec::with_capacity(packet_len);
         packet.extend_from_slice(&self.client_magic);
         packet.extend_from_slice(&self.client_pk);
         packet.extend_from_slice(&nonce);
-        packet.extend_from_slice(&sealed);
+        packet.extend_from_slice(&[0; TAG_LEN]);
+        packet.extend_from_slice(query);
+        packet.push(0x80);
+        packet.resize(packet_len, 0);
+        seal_in_place(&self.shared, &full_nonce, &mut packet[QUERY_HEADER_LEN..]);
         (packet, nonce)
     }
 
@@ -146,8 +142,12 @@ impl Session {
         }
         let mut full_nonce = [0u8; 24];
         full_nonce.copy_from_slice(&packet[RESOLVER_MAGIC.len()..RESPONSE_HEADER_LEN]);
-        let plain = secretbox_open(&self.shared, &full_nonce, &packet[RESPONSE_HEADER_LEN..])?;
-        unpad_checked(&plain)
+        let mut message = packet[RESPONSE_HEADER_LEN..].to_vec();
+        let padded = secretbox_open(&self.shared, &full_nonce, &mut message)?;
+        let len = unpadded_len(padded)?;
+        message.truncate(TAG_LEN + len);
+        message.drain(..TAG_LEN);
+        Some(message)
     }
 }
 

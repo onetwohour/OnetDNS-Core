@@ -651,7 +651,7 @@ fn walk_response(wire: &[u8]) -> Option<(Vec<(u32, u32)>, u32)> {
 }
 
 /// Stops after a compression pointer.
-fn skip_name(wire: &[u8], mut pos: usize) -> Option<usize> {
+pub(crate) fn skip_name(wire: &[u8], mut pos: usize) -> Option<usize> {
     loop {
         let len = *wire.get(pos)? as usize;
         match len & 0xC0 {

@@ -119,7 +119,7 @@ fn the_client_picks_a_configuration_it_supports() {
 mod client {
     use super::*;
     use std::net::{Ipv4Addr, TcpListener};
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::thread;
 
@@ -223,15 +223,9 @@ mod client {
                         return;
                     };
                     let mut stream = TlsStream::new(conn, tcp);
-                    let _ = onetdns_http2::serve_doh_with_deadline_reset(
-                        &mut stream,
-                        "/dns-query",
-                        |_, _| Err("404"),
-                        |_| {},
-                        &AtomicBool::new(false),
-                        None,
-                        Some(&*server as &dyn ObliviousHttp),
-                    );
+                    let _ = onetdns_http2::TestServer::new("/dns-query", |_, _| Err("404"))
+                        .ohttp_by(Some(&*server as &dyn ObliviousHttp))
+                        .h2(&mut stream);
                 });
             }
         });

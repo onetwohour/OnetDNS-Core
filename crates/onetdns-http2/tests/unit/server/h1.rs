@@ -1,22 +1,24 @@
 use super::*;
+use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::thread;
 
 use onetdns_core::test_sockets::deadline_accept;
 
 use crate::server::testing::{answer, base64url_encode, h1_request};
-use crate::server::HttpReply;
+use crate::server::{DohAnswer, Request, TestServer, Web, MAX_DNS_MESSAGE};
 
 fn run_h1(get: bool) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let server = thread::spawn(move || {
         let mut s = deadline_accept(&listener);
-        serve_doh_h1(&mut s, "/dns-query", |q, _id| {
+        TestServer::new("/dns-query", |q, _id| {
             let mut r = q.to_vec();
             r.reverse();
             answer(r)
         })
+        .h1(&mut s)
         .ok();
     });
 
@@ -61,7 +63,9 @@ fn doh_h1_rejects_bad_path() {
     let addr = listener.local_addr().unwrap();
     let server = thread::spawn(move || {
         let mut s = deadline_accept(&listener);
-        serve_doh_h1(&mut s, "/dns-query", |_q, _id| answer(vec![1, 2, 3])).ok();
+        TestServer::new("/dns-query", |_q, _id| answer(vec![1, 2, 3]))
+            .h1(&mut s)
+            .ok();
     });
     let resp = h1_request(addr, b"GET /wrong HTTP/1.1\r\nHost: x\r\n\r\n");
     let head = std::str::from_utf8(&resp).unwrap();
@@ -84,7 +88,9 @@ fn h1_status(raw: Vec<u8>) -> String {
     let addr = listener.local_addr().unwrap();
     let server = thread::spawn(move || {
         let mut stream = deadline_accept(&listener);
-        serve_doh_h1(&mut stream, "/dns-query", |query, _| answer(query.to_vec())).ok();
+        TestServer::new("/dns-query", |query, _| answer(query.to_vec()))
+            .h1(&mut stream)
+            .ok();
     });
     let response = h1_request(addr, &raw);
     server.join().unwrap();
@@ -121,27 +127,19 @@ fn doh_h1_rejects_malformed_or_ambiguous_requests() {
         b"GET /dns-query?dns=ZG5z HTTP/1.1\r\nHost: dns.test\r\nContent-Length: 1\r\n\r\nx";
     assert!(h1_status(get_body.to_vec()).starts_with("HTTP/1.1 400"));
 
+    let past_the_end =
+        b"GET /dns-query?dns=ZG5z HTTP/1.1\r\nHost: dns.test\r\n\r\nGET / HTTP/1.1\r\n";
+    assert!(h1_status(past_the_end.to_vec()).starts_with("HTTP/1.1 400"));
+
+    let no_query = b"GET /dns-query HTTP/1.1\r\nHost: dns.test\r\n\r\n";
+    assert!(h1_status(no_query.to_vec()).starts_with("HTTP/1.1 400"));
+
     let signed_length = b"POST /dns-query HTTP/1.1\r\nHost: dns.test\r\nContent-Type: application/dns-message\r\nContent-Length: +3\r\n\r\ndns";
     assert!(h1_status(signed_length.to_vec()).starts_with("HTTP/1.1 400"));
 
     let control_in_value =
         b"GET /dns-query?dns=ZG5z HTTP/1.1\r\nHost: dns.test\r\nX-Test: a\0b\r\n\r\n";
     assert!(h1_status(control_in_value.to_vec()).starts_with("HTTP/1.1 400"));
-}
-
-#[test]
-fn a_head_is_held_in_its_budget() {
-    let head = b"GET /dns-query?dns=ZG5z HTTP/1.1\r\nHost: dns.test\r\n\r\n";
-    let read = |limit: usize, taken: usize| {
-        let budget = Arc::new(Budget::new(limit));
-        let other = Share::new(Arc::clone(&budget));
-        assert!(other.resize(0, taken));
-        let mut buf = Buffer::new(Share::new(budget));
-        read_h1_head(&mut &head[..], &mut buf, limit).unwrap()
-    };
-    assert_eq!(read(head.len(), 0), Ok(head.len() - 4));
-    assert_eq!(read(head.len() - 1, 0), Err("431"));
-    assert_eq!(read(head.len(), head.len()), Err("503"));
 }
 
 #[test]
@@ -155,7 +153,9 @@ fn doh_body_rejections_are_client_errors_not_server_errors() {
         let addr = listener.local_addr().unwrap();
         let server = thread::spawn(move || {
             let mut s = deadline_accept(&listener);
-            serve_doh_h1(&mut s, "/dns-query", move |_q, _id| Err(reply)).ok();
+            TestServer::new("/dns-query", move |_q, _id| Err(reply))
+                .h1(&mut s)
+                .ok();
         });
         let raw = b"POST /dns-query HTTP/1.1\r\nHost: dns.test\r\nContent-Type: application/dns-message\r\nContent-Length: 3\r\n\r\ndns";
         let resp = String::from_utf8_lossy(&h1_request(addr, raw)).to_string();
@@ -187,12 +187,12 @@ fn withheld_answers_end_the_connection_without_a_response() {
     let addr = listener.local_addr().unwrap();
     let server = thread::spawn(move || {
         let mut stream = deadline_accept(&listener);
-        serve_doh_h1(&mut stream, "/dns-query", |_, _| Ok(None))
+        TestServer::new("/dns-query", |_, _| Ok(None)).h1(&mut stream)
     });
     let raw = b"POST /dns-query HTTP/1.1\r\nHost: dns.test\r\nContent-Type: application/dns-message\r\nContent-Length: 3\r\n\r\ndns";
     let response = h1_request(addr, raw);
     assert!(
-        matches!(server.join().unwrap(), Ok(())),
+        matches!(server.join().unwrap(), Ok(None)),
         "답하지 않기로 한 것을 HTTP/1.1 연결 오류로 끝냈습니다"
     );
     assert!(
@@ -209,12 +209,13 @@ fn doh_responses_declare_their_freshness() {
     let addr = listener.local_addr().unwrap();
     let server = thread::spawn(move || {
         let mut s = deadline_accept(&listener);
-        serve_doh_h1(&mut s, "/dns-query", |_q, _id| {
+        TestServer::new("/dns-query", |_q, _id| {
             Ok(Some(DohAnswer {
                 body: vec![1, 2, 3],
                 max_age: 137,
             }))
         })
+        .h1(&mut s)
         .ok();
     });
     let raw = b"POST /dns-query HTTP/1.1\r\nHost: dns.test\r\nContent-Type: application/dns-message\r\nContent-Length: 3\r\n\r\ndns";
@@ -224,23 +225,6 @@ fn doh_responses_declare_their_freshness() {
         resp.contains("cache-control: private, max-age=137"),
         "HTTP/1.1 응답이 공유 캐시를 막고 신선도를 알려야 합니다: {resp}"
     );
-}
-
-#[test]
-fn doh_h1_caps_handler_response_to_dns_message_size() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    let server = thread::spawn(move || {
-        let mut stream = deadline_accept(&listener);
-        serve_doh_h1(&mut stream, "/dns-query", |_, _| {
-            answer(vec![0; MAX_DNS_MESSAGE + 1])
-        })
-        .ok();
-    });
-    let raw = b"POST /dns-query HTTP/1.1\r\nHost: dns.test\r\nContent-Type: application/dns-message\r\nContent-Length: 3\r\n\r\ndns";
-    let response = h1_request(addr, raw);
-    server.join().unwrap();
-    assert!(response.starts_with(b"HTTP/1.1 502"));
 }
 
 /// A peer whose whole request has arrived, handed out `per_read` bytes at a time. What the server
@@ -288,7 +272,9 @@ fn answered(request: &[u8], per_read: usize) -> Peer {
         response: Vec::new(),
         writes: 0,
     };
-    serve_doh_h1(&mut peer, "/dns-query", |query, _| answer(query.to_vec())).ok();
+    TestServer::new("/dns-query", |query, _| answer(query.to_vec()))
+        .h1(&mut peer)
+        .ok();
     peer
 }
 
@@ -333,65 +319,16 @@ fn a_response_says_how_long_its_body_is() {
 #[test]
 fn a_response_is_one_buffer_of_its_size() {
     let mut answer = Vec::new();
-    write_h1_response(&mut answer, b"answer", 300).unwrap();
-    let peak =
-        onetdns_core::test_alloc::peak(|| write_h1_response(&mut std::io::sink(), b"answer", 300));
+    write_dns(&mut answer, b"answer", 300);
+    let peak = onetdns_core::test_alloc::peak(|| write_dns(&mut Vec::new(), b"answer", 300));
     assert_eq!(peak, answer.len(), "DNS 답");
 
     let mut refusal = Vec::new();
-    write_h1_status(&mut refusal, STATUS_METHOD_NOT_ALLOWED).unwrap();
+    write_status(&mut refusal, STATUS_METHOD_NOT_ALLOWED);
     let peak = onetdns_core::test_alloc::peak(|| {
-        write_h1_status(&mut std::io::sink(), STATUS_METHOD_NOT_ALLOWED)
+        write_status(&mut Vec::new(), STATUS_METHOD_NOT_ALLOWED);
     });
     assert_eq!(peak, refusal.len(), "405");
-}
-
-#[test]
-fn a_long_body_goes_out_uncopied() {
-    let body = vec![7; 3 * RECORD];
-    let mut sent = Vec::new();
-    write_h1(&mut sent, "200", std::iter::empty(), &body).unwrap();
-    let end = find_sub(&sent, b"\r\n\r\n").expect("응답 머리의 끝") + 4;
-    assert!(sent[end..] == body, "보낸 본문이 다릅니다");
-    let peak = onetdns_core::test_alloc::peak(|| {
-        write_h1(&mut std::io::sink(), "200", std::iter::empty(), &body)
-    });
-    assert_eq!(peak, RECORD);
-}
-
-struct Watched<'a> {
-    budget: &'a Budget,
-    held: usize,
-    response: Vec<u8>,
-}
-
-impl Write for Watched<'_> {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.held = self.budget.used();
-        self.response.write(buf)
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-#[test]
-fn a_relayed_body_is_paid_for_until_it_is_sent() {
-    let budget = Arc::new(Budget::new(100));
-    for (length, status, held) in [(100, "200", 100), (101, "503", 0)] {
-        let mut peer = Watched {
-            budget: &budget,
-            held: 0,
-            response: Vec::new(),
-        };
-        let reply = AppResponse::Http(HttpReply::ohttp_response(vec![7; length]));
-        write_h1_app_response(&mut peer, reply, Share::new(budget.clone())).unwrap();
-        let answered = format!("HTTP/1.1 {status} ");
-        assert!(peer.response.starts_with(answered.as_bytes()), "{length}");
-        assert_eq!(peer.held, held, "{length}");
-        assert_eq!(budget.used(), 0, "보낸 답의 몫이 남았습니다");
-    }
 }
 
 #[test]
@@ -475,11 +412,6 @@ fn post_bodies_are_read_by_their_declared_length() {
             "400",
         ),
         (
-            "선언보다 짧은 본문",
-            post("Content-Length: 4\r\n", "dns"),
-            "400",
-        ),
-        (
             "선언과 같은 본문",
             post("Content-Length: 3\r\n", "dns"),
             "200",
@@ -505,5 +437,124 @@ fn a_head_split_across_reads_is_found() {
             response.starts_with("HTTP/1.1 200 "),
             "{per_read}바이트씩 읽어도 헤더 끝을 찾아야 합니다: {response:?}"
         );
+        let response = respond_to(ANSWERED_AND_REFUSED[0], per_read);
+        assert!(
+            response.ends_with("\r\n\r\ndns"),
+            "{per_read}: {response:?}"
+        );
     }
+}
+
+/// Answers every request later, while it has `room`.
+struct Later {
+    room: bool,
+    oblivious: bool,
+    asked: usize,
+}
+
+impl Site for Later {
+    fn doh_path(&self) -> &str {
+        "/dns-query"
+    }
+
+    fn web(&self) -> Option<&dyn Web> {
+        None
+    }
+
+    fn oblivious(&self) -> bool {
+        self.oblivious
+    }
+
+    fn relays(&self, _: &[u8]) -> bool {
+        false
+    }
+
+    fn ask(&mut self, _: u32, request: Request<'_>) -> Reply<'_> {
+        if !self.room {
+            return Reply::Full;
+        }
+        self.asked += 1;
+        match request {
+            Request::Dns { query, .. } => {
+                assert_eq!(query, b"dns");
+                Reply::LaterDns
+            }
+            Request::Errand(errand) => {
+                assert!(errand.held() >= "/.well-known/odohconfigs".len());
+                Reply::LaterHttp
+            }
+            Request::Web(_) => Reply::LaterHttp,
+        }
+    }
+}
+
+impl Later {
+    fn new() -> Self {
+        Self {
+            room: true,
+            oblivious: true,
+            asked: 0,
+        }
+    }
+}
+
+const PATIENCE: Duration = Duration::from_secs(10);
+
+#[test]
+fn a_query_without_room_is_asked_again_and_answered_later() {
+    let (mut h1, now) = (H1::new(PATIENCE), Instant::now());
+    let mut site = Later::new();
+    site.room = false;
+    let mut out = Vec::new();
+    let post = ANSWERED_AND_REFUSED[0];
+    let begun = &post[..post.len() - 1];
+    assert_eq!(h1.receive(begun, &mut site, now, &mut out), Need::Input);
+    assert!(h1.deadline().is_some());
+    assert_eq!(h1.receive(post, &mut site, now, &mut out), Need::Room);
+    assert_eq!(h1.deadline(), None, "서버를 기다리는 요청입니다");
+    site.room = true;
+    assert_eq!(h1.receive(post, &mut site, now, &mut out), Need::End);
+    assert_eq!((site.asked, out.len()), (1, 0));
+    h1.answer(b"answer", |_| 7, &mut out);
+    let response = String::from_utf8(out).unwrap();
+    assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+    assert!(response.contains("max-age=7\r\n"), "{response}");
+    assert!(response.ends_with("\r\n\r\nanswer"), "{response}");
+}
+
+#[test]
+fn an_errand_is_answered_as_it_comes() {
+    let mut h1 = H1::new(PATIENCE);
+    let mut site = Later::new();
+    let get = b"GET /.well-known/odohconfigs HTTP/1.1\r\nHost: dns.test\r\n\r\n";
+    let mut out = Vec::new();
+    let need = h1.receive(get, &mut site, Instant::now(), &mut out);
+    assert_eq!((need, site.asked), (Need::End, 1));
+    h1.answer(b"HTTP/1.1 404 Not Found\r\n\r\n", |_| 7, &mut out);
+    assert_eq!(out, b"HTTP/1.1 404 Not Found\r\n\r\n");
+
+    let mut plain = Later::new();
+    plain.oblivious = false;
+    out.clear();
+    H1::new(PATIENCE).receive(get, &mut plain, Instant::now(), &mut out);
+    assert!(out.starts_with(b"HTTP/1.1 404 "));
+    assert_eq!(plain.asked, 0, "맡을 서비스가 없는 요청을 넘겼습니다");
+}
+
+#[test]
+/// Bytes earn time, so a request that trickles in ends, and a head alone starts the clock.
+fn a_request_must_arrive_at_the_pace_of_a_dns_message() {
+    let (mut h1, start) = (H1::new(PATIENCE), Instant::now());
+    let mut site = Later::new();
+    let mut out = Vec::new();
+    let mut receive = |h1: &mut H1, input: &[u8], now| {
+        assert_eq!(h1.receive(input, &mut site, now, &mut out), Need::Input);
+        h1.deadline().map(|by| by - start)
+    };
+    assert_eq!(receive(&mut h1, b"", start), None);
+    let head = b"GET / HTTP/1.1\r\nHost: ";
+    assert_eq!(receive(&mut h1, &head[..4], start), Some(PATIENCE));
+    let later = start + PATIENCE / 2;
+    let earned = PATIENCE * (head.len() - 4) as u32 / MAX_DNS_MESSAGE as u32;
+    assert_eq!(receive(&mut h1, head, later), Some(PATIENCE + earned));
 }

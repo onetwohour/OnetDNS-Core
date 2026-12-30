@@ -14,10 +14,10 @@ use onetdns_forward::ohttp::GatewayKey;
 use onetdns_http2::{DohAnswer, Oblivious, ObliviousMedia, ObliviousReply};
 use onetdns_tls::hpke::PrivateKey;
 
-use super::observe;
 use super::ohttp::OhttpRelays;
 use crate::native::RelayAdmission;
 use crate::resolver::upstream::{parse_upstream_url, split_authority};
+use onetdns_runtime::observe;
 
 /// A target address is kept at least this long, whatever its TTL, and a failed lookup keeps the
 /// old address this long before trying again.

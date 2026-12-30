@@ -13,7 +13,11 @@ pub const SERVER_UDP_MAX: usize = onetdns_proto::UNFRAGMENTED_UDP_PAYLOAD as usi
 /// that ignores this sends answers the client cannot receive.
 pub const NON_EDNS_UDP_MAX: usize = 512;
 
-/// Encodes `response` for `transport`: cut to what the client takes in a datagram, or whole.
+/// The longest answer a DNSCrypt packet over TCP carries: 48 bytes of its two-byte length go to the
+/// envelope, and padding of at least one byte fills the rest up to a multiple of 64.
+pub const DNSCRYPT_TCP_MAX: usize = (u16::MAX as usize - 48) / 64 * 64 - 1;
+
+/// Encodes `response` for `transport`: cut to what the client can take, or whole.
 pub fn encode_for<'w>(
     transport: Transport,
     request: &Message,
@@ -27,6 +31,7 @@ pub fn encode_for<'w>(
             let limit = writer.limit();
             encode_within(request, response, writer, limit)
         }
+        Transport::DnsCryptTcp => encode_within(request, response, writer, DNSCRYPT_TCP_MAX),
         _ => {
             if !encode(response, writer) {
                 let encoded = encode(&encoding_failure_response(request, response), writer);

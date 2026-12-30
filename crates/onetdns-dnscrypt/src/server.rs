@@ -12,8 +12,8 @@ use zeroize::Zeroizing;
 
 use crate::relay::{self, Relay};
 use crate::{
-    decrypt_query, encrypt_response, Provider, CLIENT_MAGIC_LEN, CLIENT_NONCE_LEN, PUBKEY_LEN,
-    RESOLVER_MAGIC,
+    decrypt_query, encrypt_response, padded_len, Provider, CLIENT_MAGIC_LEN, CLIENT_NONCE_LEN,
+    PAD_BLOCK, PUBKEY_LEN, RESOLVER_MAGIC,
 };
 
 const HEADER_LEN: usize = CLIENT_MAGIC_LEN + PUBKEY_LEN + CLIENT_NONCE_LEN;
@@ -22,26 +22,15 @@ const AEAD_TAG_LEN: usize = 16;
 
 const RESPONSE_OVERHEAD: usize = RESOLVER_MAGIC.len() + 24 + AEAD_TAG_LEN;
 
-const PAD_BLOCK: usize = 64;
-
-/// A UDP response must not be longer than the query that asked for it, or a small spoofed query
-/// becomes an amplifier. The plaintext is padded to a multiple of 64 with at least one byte of
-/// padding, so the budget is what remains after that. Zero means no answer fits.
-fn response_budget(query_len: usize) -> usize {
-    let room = query_len.saturating_sub(RESPONSE_OVERHEAD);
+/// How long an answer may be when its packet may take `largest` bytes. The plaintext is padded to a
+/// multiple of 64 with at least one byte of padding. Zero means no answer fits.
+fn response_budget(largest: usize) -> usize {
+    let room = largest.saturating_sub(RESPONSE_OVERHEAD);
     (room / PAD_BLOCK * PAD_BLOCK).saturating_sub(1)
 }
 
-/// TCP confirms the source with its handshake, so amplification does not apply; only the 16-bit
-/// length prefix limits the answer.
-const TCP_RESPONSE_BUDGET: usize = u16::MAX as usize - RESPONSE_OVERHEAD - PAD_BLOCK;
-
-/// A TCP query has no reason to grow with the answer, and trusting the length prefix alone would
-/// let the sender choose how much memory we allocate.
-pub const MAX_TCP_QUERY: usize = 8192;
-
-/// The DNS server behind a listener. It sees plain DNS messages, never their envelopes, and answers
-/// within `budget` bytes.
+/// The DNS server behind a UDP listener. It sees plain DNS messages, never their envelopes, and
+/// answers within `budget` bytes.
 pub trait Handler {
     /// Answers what needs no upstream, on the thread that read the query.
     fn local(&self, query: &[u8], src: SocketAddr, budget: usize) -> Local;
@@ -68,63 +57,63 @@ pub enum Local {
     Resolve,
 }
 
-/// A query out of its envelope, with the key and nonce that seal its answer.
-struct Query {
-    message: Vec<u8>,
-    src: SocketAddr,
+/// What seals the answer to one query.
+pub struct Envelope {
     budget: usize,
     key: Zeroizing<[u8; 32]>,
     nonce: [u8; CLIENT_NONCE_LEN],
 }
 
-impl Query {
-    /// The memory it holds while it waits for a spare.
-    fn bytes(&self) -> usize {
-        std::mem::size_of::<Self>() + self.message.capacity()
-    }
-
-    /// None when the answer is over the budget.
-    fn seal(&self, answer: &[u8]) -> Option<Vec<u8>> {
+impl Envelope {
+    /// Appends the packet that carries `answer` to `out`, or nothing when it is over the budget.
+    #[must_use]
+    pub fn seal(&self, answer: &[u8], out: &mut Vec<u8>) -> bool {
         if answer.len() > self.budget {
-            onetdns_core::debug!(event = "dnscrypt.response_over_budget", client = %self.src, len = answer.len(), budget = self.budget, "Response exceeds the size budget; not sent");
-            return None;
+            onetdns_core::debug!(
+                event = "dnscrypt.response_over_budget",
+                len = answer.len(),
+                budget = self.budget,
+                "Response exceeds the size budget; not sent"
+            );
+            return false;
         }
-        let (nonce, ct) = encrypt_response(&self.key, &self.nonce, answer);
-        let mut out = Vec::with_capacity(RESOLVER_MAGIC.len() + nonce.len() + ct.len());
+        out.reserve(RESPONSE_OVERHEAD + padded_len(answer.len()));
         out.extend_from_slice(&RESOLVER_MAGIC);
-        out.extend_from_slice(&nonce);
-        out.extend_from_slice(&ct);
-        Some(out)
+        encrypt_response(&self.key, &self.nonce, answer, out);
+        true
     }
 }
 
-enum Packet {
-    Query(Query),
+/// A query that waits for a spare.
+struct Query {
+    message: Box<[u8]>,
+    src: SocketAddr,
+    envelope: Envelope,
+}
+
+pub enum Packet<'a> {
+    Query(&'a [u8], Envelope),
     /// The answer to a certificate lookup.
     Certificate(Vec<u8>),
 }
 
-/// Shared by UDP and TCP. The first 8 bytes tell an encrypted query (client magic) from a possible
-/// certificate lookup; anything else gets nothing. Over UDP the budget keeps the answer within the
-/// query length.
-fn open<H: Handler>(
+/// The first 8 bytes tell an encrypted query (client magic), which is decrypted where it lies, from
+/// a possible certificate lookup, answered when `allowed`; anything else gets nothing. The answer
+/// takes `largest` bytes at most: over UDP no more than the query, or a small spoofed query becomes
+/// an amplifier.
+pub fn open<'a>(
     provider: &Provider,
-    packet: &[u8],
-    src: SocketAddr,
-    over_udp: bool,
-    handler: &H,
-) -> Option<Packet> {
-    if packet.len() >= CLIENT_MAGIC_LEN && packet[..CLIENT_MAGIC_LEN] == provider.client_magic {
+    packet: &'a mut [u8],
+    largest: usize,
+    allowed: impl FnOnce() -> bool,
+) -> Option<Packet<'a>> {
+    if packet.starts_with(&provider.client_magic) {
         if packet.len() < HEADER_LEN + AEAD_TAG_LEN {
             return None;
         }
         // Before the key exchange: a packet too short to carry any answer must not cost a scalar
         // multiplication and a decryption.
-        let budget = if over_udp {
-            response_budget(packet.len())
-        } else {
-            TCP_RESPONSE_BUDGET
-        };
+        let budget = response_budget(largest);
         if budget == 0 {
             return None;
         }
@@ -134,36 +123,13 @@ fn open<H: Handler>(
         nonce.copy_from_slice(&packet[CLIENT_MAGIC_LEN + PUBKEY_LEN..HEADER_LEN]);
 
         let key = provider.shared_key(&client_pk);
-        let Some(message) = decrypt_query(&key, &nonce, &packet[HEADER_LEN..]) else {
-            onetdns_core::trace!(%src, "Could not decrypt DNSCrypt request");
-            return None;
-        };
-        Some(Packet::Query(Query {
-            message,
-            src,
-            budget,
-            key,
-            nonce,
-        }))
-    } else if handler.allowed(src) {
+        let message = decrypt_query(&key, &nonce, &mut packet[HEADER_LEN..])?;
+        let envelope = Envelope { budget, key, nonce };
+        Some(Packet::Query(message, envelope))
+    } else if allowed() {
         provider.cert_txt_response(packet).map(Packet::Certificate)
     } else {
         None
-    }
-}
-
-/// One TCP transaction. The returned payload has no length prefix.
-pub fn respond<H: Handler>(
-    provider: &Provider,
-    packet: &[u8],
-    src: SocketAddr,
-    handler: &H,
-) -> Option<Vec<u8>> {
-    match open(provider, packet, src, false, handler)? {
-        Packet::Query(query) => {
-            query.seal(&handler.resolve(&query.message, query.src, query.budget)?)
-        }
-        Packet::Certificate(answer) => Some(answer),
     }
 }
 
@@ -181,10 +147,17 @@ fn send(socket: &UdpSocket, packet: &[u8], to: SocketAddr) {
     }
 }
 
-/// Seals `answer` and sends it to whoever asked.
-fn reply(socket: &UdpSocket, query: &Query, answer: &[u8]) {
-    if let Some(sealed) = query.seal(answer) {
-        send(socket, &sealed, query.src);
+/// Seals `answer` in `out` and sends it to whoever asked.
+fn reply(
+    socket: &UdpSocket,
+    src: SocketAddr,
+    envelope: &Envelope,
+    answer: &[u8],
+    out: &mut Vec<u8>,
+) {
+    out.clear();
+    if envelope.seal(answer, out) {
+        send(socket, out, src);
     }
 }
 
@@ -206,23 +179,22 @@ struct Spares<H> {
 }
 
 impl<H: Handler> Spares<H> {
-    fn resolve(&self, query: &Query) {
-        if let Some(answer) = self
-            .handler
-            .resolve(&query.message, query.src, query.budget)
-        {
-            reply(&self.socket.udp, query, &answer);
+    fn resolve(&self, message: &[u8], src: SocketAddr, envelope: &Envelope, out: &mut Vec<u8>) {
+        if let Some(answer) = self.handler.resolve(message, src, envelope.budget) {
+            reply(&self.socket.udp, src, envelope, &answer, out);
         }
     }
 }
 
 impl<H: Handler + Send + Sync + 'static> Work for Spares<H> {
     type Job = Query;
-    type Local = ();
+    type Local = Vec<u8>;
 
-    fn local(&self) {}
+    fn local(&self) -> Vec<u8> {
+        Vec::new()
+    }
 
-    fn run(&self, (): &mut (), query: Query) {
+    fn run(&self, out: &mut Vec<u8>, query: Query) {
         if self
             .drain_until
             .get()
@@ -231,7 +203,7 @@ impl<H: Handler + Send + Sync + 'static> Work for Spares<H> {
             DROPPED.add(1);
             return;
         }
-        self.resolve(&query);
+        self.resolve(&query.message, query.src, &query.envelope, out);
     }
 }
 
@@ -350,6 +322,7 @@ fn read_and_answer<H: Handler + Send + Sync + 'static>(
         socket, handler, ..
     } = spares.work();
     let mut buf = vec![0u8; relay::MAX_ANONYMIZED];
+    let mut out = Vec::new();
     // Checked before receiving, not after: a query read during a handoff must still be answered.
     while !shutdown.load(Ordering::Relaxed) {
         let (n, src) = match socket.udp.recv_from(&mut buf) {
@@ -365,7 +338,7 @@ fn read_and_answer<H: Handler + Send + Sync + 'static>(
                 continue;
             }
         };
-        let packet = &buf[..n];
+        let packet = &mut buf[..n];
 
         let _ = onetdns_core::isolation::catch_request(|| {
             if handler.drops(src) {
@@ -383,8 +356,10 @@ fn read_and_answer<H: Handler + Send + Sync + 'static>(
                 }
                 return;
             }
-            match open(provider, packet, src, true, handler.as_ref()) {
-                Some(Packet::Query(query)) => answer_or_hand_off(spares, query),
+            match open(provider, packet, n, || handler.allowed(src)) {
+                Some(Packet::Query(message, envelope)) => {
+                    answer_or_hand_off(spares, message, src, envelope, &mut out)
+                }
                 Some(Packet::Certificate(answer)) => send(&socket.udp, &answer, src),
                 None => {}
             }
@@ -395,20 +370,33 @@ fn read_and_answer<H: Handler + Send + Sync + 'static>(
 /// Answers on this thread what needs no upstream and leaves the rest to a spare.
 fn answer_or_hand_off<H: Handler + Send + Sync + 'static>(
     spares: &Arc<Pool<Spares<H>>>,
-    query: Query,
+    message: &[u8],
+    src: SocketAddr,
+    envelope: Envelope,
+    out: &mut Vec<u8>,
 ) {
     let work = spares.work();
-    match work.handler.local(&query.message, query.src, query.budget) {
-        Local::Answer(answer) => reply(&work.socket.udp, &query, &answer),
-        Local::Drop => {}
-        Local::Resolve => match spares.submit_with(query.bytes(), || query) {
-            Ok(()) => {}
-            Err(Refused::Full(_)) => {
-                DROPPED.add(1);
-            }
-            // With no spare at all the socket waits here, as it does behind a busy Do53 reader.
-            Err(Refused::Unserved(query)) => work.resolve(&query()),
-        },
+    match work.handler.local(message, src, envelope.budget) {
+        Local::Answer(answer) => return reply(&work.socket.udp, src, &envelope, &answer, out),
+        Local::Drop => return,
+        Local::Resolve => {}
+    }
+    let bytes = std::mem::size_of::<Query>() + message.len();
+    let query = || Query {
+        message: message.into(),
+        src,
+        envelope,
+    };
+    match spares.submit_with(bytes, query) {
+        Ok(()) => {}
+        Err(Refused::Full(_)) => {
+            DROPPED.add(1);
+        }
+        // With no spare at all the socket waits here, as it does behind a busy Do53 reader.
+        Err(Refused::Unserved(query)) => {
+            let query = query();
+            work.resolve(&query.message, src, &query.envelope, out);
+        }
     }
 }
 

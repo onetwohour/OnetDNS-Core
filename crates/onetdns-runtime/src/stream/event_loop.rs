@@ -15,11 +15,11 @@ use onetdns_core::timers::Timers;
 use onetdns_core::workers::Pool;
 use onetdns_proto::Writer;
 
-use super::connection::{Connection, Context, Engine};
+use super::connection::{Connection, Context, Engine, Turn};
 use super::fallback::{Fallbacks, Resolve};
 use super::inbox::{Accepted, Event, Inbox, Listen, Then};
-use super::{record_accept_error, Listener, TcpDrop};
-use crate::{Asker, Handler, LaneSink, Now, Tag};
+use super::Listener;
+use crate::{observe, Asker, Handler, LaneSink, Now, Tag};
 
 const INBOX: u32 = u32::MAX;
 
@@ -28,9 +28,6 @@ const ACCEPTOR: u32 = WAITER >> 1;
 
 /// What one connection may bring in a round, so a client that sends much waits its turn.
 const READ_BYTES: usize = 16 << 10;
-
-/// How long a connection waits for its next query when the handler sets no idle timeout.
-const IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(super) struct Setup {
     pub at: usize,
@@ -90,7 +87,7 @@ pub(super) fn run(setup: &Setup, started: Sender<io::Result<()>>) {
             connections: &setup.connections,
             out: Vec::new(),
             now: Now::read(),
-            idle: IDLE_TIMEOUT,
+            idle: None,
         },
     );
     while serving.turn(&mut engine) {}
@@ -113,11 +110,13 @@ impl Acceptor {
     }
 }
 
-/// Its flags keep it from entering `waiting` or `answered` twice, also for its next connection.
+/// Its flags keep it from entering `waiting`, `shaking` or `answered` twice, also for its next
+/// connection.
 #[derive(Default)]
 struct Slot {
     connection: Option<Box<Connection>>,
     waits: bool,
+    shakes: bool,
     answered: bool,
 }
 
@@ -130,6 +129,9 @@ struct Loop<'a> {
     free: Vec<u32>,
     timers: Timers,
     waiting: VecDeque<u32>,
+    /// Whose handshake goes on, one a round: its public key operations take longer than anything
+    /// else the loop does.
+    shaking: VecDeque<u32>,
     answered: Vec<u32>,
     events: Vec<Event>,
     ready: Vec<Ready>,
@@ -152,6 +154,7 @@ impl<'a> Loop<'a> {
             free: Vec::new(),
             timers: Timers::default(),
             waiting: VecDeque::new(),
+            shaking: VecDeque::new(),
             answered: Vec::new(),
             events: Vec::new(),
             ready: Vec::new(),
@@ -167,13 +170,13 @@ impl<'a> Loop<'a> {
         let mut ready = std::mem::take(&mut self.ready);
         let patience = self.patience(engine);
         if let Err(error) = self.cx.poller.wait(&mut ready, patience) {
-            record_accept_error("wait", &error);
+            observe::record_error("tcp", "wait", None, &error);
             std::thread::sleep(ACCEPT_RETRY);
         }
         let handler = &self.setup.handler;
         handler.begin_round();
         self.cx.now = Now::read();
-        self.cx.idle = handler.stream_idle_timeout().unwrap_or(IDLE_TIMEOUT);
+        self.cx.idle = handler.stream_idle_timeout();
 
         let mut woken = false;
         ready.retain(|event| {
@@ -198,6 +201,7 @@ impl<'a> Loop<'a> {
 
         self.send_answers(engine);
         self.let_in(engine);
+        self.shake_one(engine);
         self.close_due();
         if self.accept_at.is_some_and(|at| at <= now) {
             self.accept_again();
@@ -207,7 +211,7 @@ impl<'a> Loop<'a> {
     }
 
     fn patience(&self, engine: &mut Engine<'a>) -> Option<Duration> {
-        if !self.waiting.is_empty() && engine.lane.has_room() {
+        if !self.shaking.is_empty() || (!self.waiting.is_empty() && engine.lane.has_room()) {
             return Some(Duration::ZERO);
         }
         let times = [
@@ -265,11 +269,14 @@ impl<'a> Loop<'a> {
                 let _ = acceptor.watch.end(self.cx.poller, &*acceptor.socket);
             }
         }
-        for (slot, place) in self.slots.iter().enumerate() {
-            let connection = place.connection.as_ref();
+        for slot in 0..self.slots.len() {
+            let connection = self.slots[slot].connection.as_ref();
             let stopped = connection.filter(|connection| connection.is_from(listener));
-            if let Some(at) = stopped.and_then(|connection| connection.due(self.cx.idle)) {
-                self.timers.arm(slot, at);
+            if let Some(tag) = stopped.map(|connection| connection.tag()) {
+                self.touch(tag, |connection, cx| {
+                    connection.stop(cx.now.instant);
+                    true
+                });
             }
         }
     }
@@ -284,14 +291,17 @@ impl<'a> Loop<'a> {
                 Err(error) if error.kind() == ErrorKind::WouldBlock => break,
                 Err(error) if accept_may_continue(&error) => continue,
                 Err(error) => {
-                    record_accept_error("accept", &error);
+                    acceptor.listener.record("accept", None, &error);
                     let _ = acceptor.watch.end(self.cx.poller, &*acceptor.socket);
                     self.accept_at = Some(self.cx.now.instant + ACCEPT_RETRY);
                     break;
                 }
             };
             let Some(place) = self.cx.connections.try_acquire() else {
-                TcpDrop::ConnectionLimit.note(peer, "maximum concurrent connections reached");
+                let detail = "maximum concurrent connections reached";
+                acceptor
+                    .listener
+                    .record("connection_limit", Some(peer), detail);
                 continue;
             };
             let accepted = Accepted {
@@ -315,11 +325,11 @@ impl<'a> Loop<'a> {
     fn accept_again(&mut self) {
         self.accept_at = None;
         for (at, acceptor) in self.acceptors.iter_mut().enumerate() {
-            let watched = acceptor
-                .as_mut()
-                .map_or(Ok(()), |acceptor| acceptor.follow(self.cx.poller, at));
-            if let Err(error) = watched {
-                record_accept_error("watch", &error);
+            let Some(acceptor) = acceptor else {
+                continue;
+            };
+            if let Err(error) = acceptor.follow(self.cx.poller, at) {
+                acceptor.listener.record("watch", None, &error);
                 self.accept_at = Some(self.cx.now.instant + ACCEPT_RETRY);
             }
         }
@@ -330,7 +340,9 @@ impl<'a> Loop<'a> {
         let (stream, peer) = (&accepted.stream, accepted.peer);
         let set = stream.set_nonblocking(true);
         if let Err(error) = set.and_then(|()| stream.set_nodelay(true)) {
-            TcpDrop::SocketOptions.note(peer, &error.to_string());
+            accepted
+                .listener
+                .record("socket_options", Some(peer), &error);
             return;
         }
         let Ok(Some(session)) = catch_request(|| accepted.listener.service.open(peer)) else {
@@ -346,7 +358,10 @@ impl<'a> Loop<'a> {
             generation: self.generation,
             stream: 0,
         };
-        let connection = Connection::new(accepted, session, tag, self.cx.now.instant);
+        let mut connection = Connection::new(accepted, session, tag, self.cx.now.instant);
+        if connection.is_stopped() {
+            connection.stop(self.cx.now.instant);
+        }
         self.slots[slot as usize].connection = Some(Box::new(connection));
         self.serve(slot, engine, Connection::read);
     }
@@ -363,7 +378,17 @@ impl<'a> Loop<'a> {
         };
         let (input, cx) = (&mut self.input, &mut self.cx);
         let served = catch_request(move || {
-            (act(&mut connection, input, engine, cx) && connection.settle(cx)).then_some(connection)
+            if act(&mut connection, input, engine, cx) {
+                if connection.wants_to_leave() {
+                    connection.leave(cx);
+                    return None;
+                }
+                if connection.settle(cx) {
+                    return Some(connection);
+                }
+            }
+            connection.close(cx);
+            None
         });
         let Ok(Some(connection)) = served else {
             self.free.push(slot);
@@ -372,6 +397,10 @@ impl<'a> Loop<'a> {
         if connection.wants_room() && !place.waits {
             place.waits = true;
             self.waiting.push_back(slot);
+        }
+        if connection.wants_handshake() && !place.shakes {
+            place.shakes = true;
+            self.shaking.push_back(slot);
         }
         if let Some(at) = connection.due(self.cx.idle) {
             self.timers.arm(slot as usize, at);
@@ -386,8 +415,15 @@ impl<'a> Loop<'a> {
         let Some(connection) = connection.filter(|connection| connection.asked(tag)) else {
             return;
         };
-        let cx = &self.cx;
-        if catch_request(|| act(connection, cx)) != Ok(true) {
+        let cx = &mut self.cx;
+        let going = catch_request(|| {
+            let going = act(connection, cx);
+            if !going {
+                connection.close(cx);
+            }
+            going
+        });
+        if going != Ok(true) {
             place.connection = None;
             self.free.push(tag.slot);
         } else if !place.answered {
@@ -422,20 +458,45 @@ impl<'a> Loop<'a> {
                 return;
             };
             self.slots[slot as usize].waits = false;
+            let turn = Turn {
+                queries: 1,
+                handshake: false,
+            };
             self.serve(slot, engine, |connection, _, engine, cx| {
-                !connection.wants_room() || connection.resume(1, engine, cx)
+                !connection.wants_room() || connection.resume(turn, engine, cx)
             });
         }
+    }
+
+    fn shake_one(&mut self, engine: &mut Engine<'a>) {
+        let Some(slot) = self.shaking.pop_front() else {
+            return;
+        };
+        self.slots[slot as usize].shakes = false;
+        let turn = Turn {
+            queries: u32::MAX,
+            handshake: true,
+        };
+        self.serve(slot, engine, |connection, _, engine, cx| {
+            !connection.wants_handshake() || connection.resume(turn, engine, cx)
+        });
     }
 
     fn close_due(&mut self) {
         let now = self.cx.now.instant;
         while let Some(slot) = self.timers.due(now) {
-            let connection = &mut self.slots[slot].connection;
-            let due = connection.as_ref().and_then(|c| c.due(self.cx.idle));
-            match due {
+            let place = &mut self.slots[slot].connection;
+            let Some(connection) = place else {
+                continue;
+            };
+            match connection.due(self.cx.idle) {
                 Some(at) if at <= now => {
-                    *connection = None;
+                    let cx = &mut self.cx;
+                    let _ = catch_request(|| {
+                        connection.is_overdue();
+                        connection.close(cx);
+                    });
+                    *place = None;
                     self.free.push(slot as u32);
                 }
                 Some(at) => self.timers.arm(slot, at),

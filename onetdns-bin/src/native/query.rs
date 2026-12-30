@@ -108,7 +108,7 @@ impl NativeServer {
                 self.mac_cache
                     .lookup(source_ip, query.and_then(relayed_mac))
             }),
-            transport: core_transport(ctx.transport),
+            transport: ctx.transport.into(),
             authenticated: ctx.auth_identity.is_some(),
         }
     }
@@ -1071,18 +1071,6 @@ impl<'a> RuleMatch<'a> {
 impl<'a> From<&'a str> for RuleMatch<'a> {
     fn from(rule: &'a str) -> Self {
         RuleMatch { rule, list: "" }
-    }
-}
-
-pub(crate) fn core_transport(t: RtTransport) -> Transport {
-    match t {
-        RtTransport::Do53Udp => Transport::Do53Udp,
-        RtTransport::Do53Tcp => Transport::Do53Tcp,
-        RtTransport::DoT => Transport::DoT,
-        RtTransport::DoH => Transport::DoH,
-        RtTransport::DoH3 => Transport::DoH3,
-        RtTransport::DoQ => Transport::DoQ,
-        RtTransport::DnsCryptUdp | RtTransport::DnsCryptTcp => Transport::DnsCrypt,
     }
 }
 

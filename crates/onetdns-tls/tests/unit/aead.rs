@@ -8,7 +8,9 @@ impl RecordCrypto {
         content_type: ContentType,
         plaintext: &[u8],
     ) -> Result<Vec<u8>, TlsError> {
-        appended(|out| self.seal_into(content_type, plaintext, out))
+        appended(HEADER_LEN, plaintext, |start, out| {
+            self.seal_from(content_type, start, out)
+        })
     }
 
     pub(crate) fn unseal(&mut self, wire: &[u8]) -> Result<(ContentType, Vec<u8>), TlsError> {

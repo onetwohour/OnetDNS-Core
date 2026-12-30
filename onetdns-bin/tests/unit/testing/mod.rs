@@ -11,7 +11,15 @@ use std::time::{Duration, Instant};
 use onetdns_core::test_sockets::udp_server;
 use onetdns_core::MutexExt;
 use onetdns_proto::{Message, RData, Record};
-use onetdns_runtime::stream::TcpDrop;
+use onetdns_runtime::observe;
+
+pub(crate) fn error_count(transport: &str, stage: &str) -> u64 {
+    let counts = observe::snapshot();
+    let found = counts
+        .iter()
+        .find(|count| (count.0, count.1) == (transport, stage));
+    found.map_or(0, |count| count.2)
+}
 
 /// How many failed queries a load describes; the rest are only counted.
 const DESCRIBED_FAILURES: usize = 8;
@@ -378,7 +386,7 @@ pub(crate) struct QueryLoad {
 
 struct Tally {
     started: Instant,
-    /// `TcpDrop::ConnectionLimit` when the load started.
+    /// The connections refused at the limit when the load started.
     refused_before: u64,
     answers: [Ipv4Addr; 2],
     answered: [AtomicUsize; 2],
@@ -455,7 +463,7 @@ impl QueryLoad {
         let stop = Arc::new(AtomicBool::new(false));
         let tally = Arc::new(Tally {
             started: Instant::now(),
-            refused_before: TcpDrop::ConnectionLimit.count(),
+            refused_before: error_count("do53-tcp", "connection_limit"),
             answers,
             answered: Default::default(),
             unanswered: Mutex::default(),
@@ -512,7 +520,8 @@ impl QueryLoad {
         assert_eq!(self.stop_clients(), 0, "질의하던 스레드가 패닉했습니다");
         let mut unanswered = std::mem::take(&mut *self.tally.unanswered.lock_recover());
         // Read after the clients stopped: a client sees its refusal only after it was counted.
-        unanswered.refused = TcpDrop::ConnectionLimit.count() - self.tally.refused_before;
+        let refused = error_count("do53-tcp", "connection_limit");
+        unanswered.refused = refused - self.tally.refused_before;
         unanswered
     }
 

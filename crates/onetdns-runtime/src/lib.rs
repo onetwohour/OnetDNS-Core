@@ -2,12 +2,16 @@
 //! transport and the handler that answers its queries ask of each other.
 
 mod encode;
+pub mod observe;
 pub mod proxy;
 pub mod stream;
 mod sys;
 mod udp;
 
-pub use encode::{encode_for, encode_limited, max_udp, Datagram, NON_EDNS_UDP_MAX, SERVER_UDP_MAX};
+pub use encode::{
+    encode_for, encode_limited, max_udp, Datagram, DNSCRYPT_TCP_MAX, NON_EDNS_UDP_MAX,
+    SERVER_UDP_MAX,
+};
 pub use sys::{bind_tcp, bind_udp};
 pub use udp::{
     fallbacks_dropped, process_datagram, recv_batch_counters, UdpConfig, UdpServer, MAX_UDP_REQUEST,
@@ -21,8 +25,7 @@ use onetdns_proto::Writer;
 
 pub use onetdns_proto::Message;
 
-/// Not the same type as `onetdns_core::client::Transport`, despite the name; neither re-exports the
-/// other and callers convert at the boundary.
+/// Tells more apart than `onetdns_core::Transport`, which it converts into.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Transport {
     Do53Udp,
@@ -48,6 +51,24 @@ impl Transport {
     /// assumes one response per query.
     pub fn supports_xfr(self) -> bool {
         matches!(self, Transport::Do53Tcp | Transport::DoT)
+    }
+
+    pub fn name(self) -> &'static str {
+        onetdns_core::Transport::from(self).name()
+    }
+}
+
+impl From<Transport> for onetdns_core::Transport {
+    fn from(transport: Transport) -> Self {
+        match transport {
+            Transport::Do53Udp => Self::Do53Udp,
+            Transport::Do53Tcp => Self::Do53Tcp,
+            Transport::DoT => Self::DoT,
+            Transport::DoH => Self::DoH,
+            Transport::DoH3 => Self::DoH3,
+            Transport::DoQ => Self::DoQ,
+            Transport::DnsCryptUdp | Transport::DnsCryptTcp => Self::DnsCrypt,
+        }
     }
 }
 

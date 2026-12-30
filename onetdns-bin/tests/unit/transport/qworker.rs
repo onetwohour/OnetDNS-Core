@@ -274,7 +274,7 @@ fn taking_answers_trades_queues_and_gives_back_room() {
 /// The listener then resets the answer's stream, as for any query left unanswered, but the
 /// drop is counted apart from those.
 fn an_answer_past_its_share_of_a_full_budget_is_dropped() {
-    let counted = || crate::transport::testing::error_count("doq", "answer_memory_budget");
+    let counted = || crate::testing::error_count("doq", "answer_memory_budget");
     let before = counted();
     let opening = 4096;
     // Each answer is as long as its stream's ID.

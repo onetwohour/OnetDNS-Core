@@ -9,14 +9,21 @@ use onetdns_core::workers::{Pool, Work};
 use onetdns_core::Uptime;
 use onetdns_proto::{Message, Writer};
 
-use super::inbox::{Event, Inbox, Then};
-use crate::{encode_for, Asker, Handler, Now, RequestCtx, Transmit, WireDisposition};
+use super::inbox::{Event, Inbox, Promise, Then};
+use crate::{
+    encode_for, observe, Asker, Handler, Now, RequestCtx, Transmit, Transport, WireDisposition,
+};
 
 pub(super) type Fallbacks = Pool<Resolve>;
 
 pub(super) struct Resolve {
     pub handler: Arc<dyn Handler>,
     pub inbox: Arc<Inbox>,
+}
+
+pub(super) enum Task {
+    Query(Query),
+    Job(Promise, Box<dyn FnOnce() -> Option<Vec<u8>> + Send>),
 }
 
 pub(super) struct Query {
@@ -29,14 +36,23 @@ pub(super) struct Query {
 }
 
 impl Work for Resolve {
-    type Job = Query;
+    type Job = Task;
     type Local = Writer;
 
     fn local(&self) -> Writer {
         Writer::new()
     }
 
-    fn run(&self, writer: &mut Writer, query: Query) {
+    fn run(&self, writer: &mut Writer, task: Task) {
+        let query = match task {
+            Task::Query(query) => query,
+            Task::Job(promise, job) => {
+                if let Some(wire) = job() {
+                    promise.keep(wire);
+                }
+                return;
+            }
+        };
         self.handler.begin_round();
         let mut reply = Reply {
             inbox: &self.inbox,
@@ -46,7 +62,7 @@ impl Work for Resolve {
             close: true,
         };
         let answered = catch_request(|| self.answer(&query, writer, &mut reply));
-        reply.close = answered != Ok(true);
+        reply.close = answered != Ok(true) || reply.last.is_empty();
         drop(reply);
         self.handler.end_round();
     }
@@ -72,19 +88,32 @@ impl Resolve {
             WireDisposition::Drop => return false,
             WireDisposition::Fallback => {}
         }
-        let Ok(request) = Message::parse(packet) else {
-            // Its framing still marks where the next message starts, so the connection goes on.
-            let response = self.handler.handle_unparsable(packet, &ctx);
-            return response.is_none_or(|response| {
-                writer.clear();
-                response.try_encode_into(writer).is_err() || reply.send(&writer.buf)
-            });
+        let request = match Message::parse(packet) {
+            Ok(request) => request,
+            Err(error) => {
+                observe::record_error(ctx.transport.name(), "dns_parse", Some(ctx.src), error);
+                // Its framing still marks where the next message starts, so the connection goes on.
+                let response = self.handler.handle_unparsable(packet, &ctx);
+                return response.is_some_and(|response| {
+                    writer.clear();
+                    response.try_encode_into(writer).is_ok() && reply.send(&writer.buf)
+                });
+            }
         };
         let handler = &self.handler;
+        // An HTTP response carries one message.
+        if ctx.transport == Transport::DoH {
+            let mut out = Responses {
+                request: &request,
+                writer,
+                reply,
+            };
+            return handler.respond(&request, &ctx, query.received, &mut out);
+        }
         let sent =
             handler.handle_preencoded_stream(&request, &ctx, writer, &mut |wire| reply.send(wire));
         sent.unwrap_or_else(|| {
-            let mut out = Messages {
+            let mut out = Responses {
                 request: &request,
                 writer,
                 reply,
@@ -94,13 +123,13 @@ impl Resolve {
     }
 }
 
-struct Messages<'a, 'b> {
+struct Responses<'a, 'b> {
     request: &'a Message,
     writer: &'a mut Writer,
     reply: &'a mut Reply<'b>,
 }
 
-impl Transmit for Messages<'_, '_> {
+impl Transmit for Responses<'_, '_> {
     fn send(&mut self, response: &Message) -> Option<&[u8]> {
         let transport = self.reply.asker.transport;
         let wire = encode_for(transport, self.request, response, self.writer);

@@ -7,21 +7,18 @@ use std::sync::Arc;
 use onetdns_core::memory::{Budget, Buffer};
 
 use super::headers::request_head;
-use super::oblivious::{ObliviousHttp, ODOH_CONFIGS_PATH, OHTTP_GATEWAY_PATH};
+use super::oblivious::{ODOH_CONFIGS_PATH, OHTTP_GATEWAY_PATH};
+use super::site::path_of;
 use super::target::{get_dns_param, match_doh_path};
 use super::{find_sub, AppResponse, HttpReply, Media, STATUS_BAD_GATEWAY};
 use crate::{token_byte, valid_header_field, Fields};
 
 /// A web server sharing a DoH listener. It gets non-DNS requests as HTTP/1.1; its HTTP/1.1
-/// response is sent in the client's protocol.
+/// response is sent in the client's protocol, or 502 if it cannot be read as one.
 pub trait Web {
     /// Pays for a request from its first body byte until it is answered; a request it cannot pay
-    /// for goes to `refuse` instead of `answer`.
+    /// for goes to `refuse` instead.
     fn requests(&self) -> &Arc<Budget>;
-
-    /// `request` is a complete HTTP/1.1 request with Content-Length, paid for by a share of
-    /// `requests`. An empty or unparsable response becomes 502.
-    fn answer(&self, request: Buffer) -> Vec<u8>;
 
     /// The HTTP/1.1 response to a request `requests` cannot pay for, which the web server records
     /// as it records an HTTP/1.1 request it turns away for the same reason.
@@ -52,10 +49,10 @@ pub(super) fn serves_dns(
     method: &[u8],
     target: &[u8],
     media: Option<Media>,
-    expected_path: &str,
-    ohttp: Option<&dyn ObliviousHttp>,
+    doh_path: &str,
+    relays: impl Fn(&[u8]) -> bool,
 ) -> bool {
-    let path_only = target.split(|&b| b == b'?').next().unwrap_or(b"");
+    let path_only = path_of(target);
     if path_only == b"/" {
         return match method {
             b"GET" => get_dns_param(target).is_some(),
@@ -65,15 +62,15 @@ pub(super) fn serves_dns(
     }
     path_only == ODOH_CONFIGS_PATH.as_bytes()
         || path_only == OHTTP_GATEWAY_PATH.as_bytes()
-        || ohttp.is_some_and(|ohttp| ohttp.relays(path_only))
-        || match_doh_path(path_only, expected_path).is_some()
+        || relays(path_only)
+        || match_doh_path(path_only, doh_path).is_some()
 }
 
 /// `serves_dns` for HTTP/2 headers. No `:path` means malformed; the DoH checks reject it.
 pub(super) fn h2_serves_dns(
     headers: &Fields,
-    expected_path: &str,
-    ohttp: Option<&dyn ObliviousHttp>,
+    doh_path: &str,
+    relays: impl Fn(&[u8]) -> bool,
 ) -> bool {
     let Some(path) = headers.get(b":path") else {
         return true;
@@ -82,8 +79,8 @@ pub(super) fn h2_serves_dns(
         headers.get(b":method").unwrap_or_default(),
         path,
         headers.get(b"content-type").map(Media::of),
-        expected_path,
-        ohttp,
+        doh_path,
+        relays,
     )
 }
 
@@ -155,7 +152,7 @@ pub(super) fn web_request(
 }
 
 /// The web server's HTTP/1.1 response as HTTP/2 sends it; one `web_reply` cannot convert is 502.
-pub(super) fn relayed(response: &[u8]) -> AppResponse {
+pub(super) fn relayed(response: &[u8]) -> AppResponse<'static> {
     web_reply(response).map_or(AppResponse::Status(STATUS_BAD_GATEWAY), AppResponse::Http)
 }
 

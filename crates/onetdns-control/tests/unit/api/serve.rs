@@ -143,11 +143,18 @@ fn an_overspent_budget_turns_away_the_request_past_its_part() {
 
 /// A TLS client of the HTTPS listener at `addr`; returns the whole response.
 fn https_exchange(addr: SocketAddr, request: &str) -> String {
+    https_exchange_in_pieces(addr, &[request])
+}
+
+fn https_exchange_in_pieces(addr: SocketAddr, pieces: &[&str]) -> String {
     let mut tcp = TcpStream::connect(addr).unwrap();
     tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     let conn = onetdns_tls::client_handshake(&mut tcp, https_client()).expect("TLS 핸드셰이크");
     let mut tls = onetdns_tls::TlsStream::new(conn, tcp);
-    tls.write_all(request.as_bytes()).unwrap();
+    for piece in pieces {
+        tls.write_all(piece.as_bytes()).unwrap();
+        std::thread::sleep(Duration::from_millis(50 * (pieces.len() as u64 - 1)));
+    }
     let mut response = String::new();
     tls.read_to_string(&mut response)
         .expect("응답 끝에 close_notify가 와야 합니다");
@@ -280,6 +287,7 @@ fn shared_web() -> (Arc<SharedWeb>, Arc<std::sync::atomic::AtomicBool>) {
 fn hand_over_one_connection(
     web: Arc<SharedWeb>,
     drain: Arc<std::sync::atomic::AtomicBool>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
 ) -> (SocketAddr, std::thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
@@ -292,19 +300,17 @@ fn hand_over_one_connection(
         let mut first = [0u8; 4];
         tls.read_exact(&mut first).unwrap();
         let (conn, tcp, unread) = tls.into_parts();
-        let mut request = Buffer::new(Share::new(web.requests().clone()));
-        assert!(request.extend(&first, first.len()));
-        web.serve_connection(
-            tcp,
-            conn,
-            &[],
-            request,
-            &unread,
-            HandoffSignals {
-                drain,
-                stop: Vec::new(),
-            },
-        );
+        tcp.set_nonblocking(true).unwrap();
+        web.serve(HandedOver {
+            peer: tcp.peer_addr().unwrap(),
+            socket: tcp,
+            tls: conn,
+            ciphertext: Vec::new(),
+            plaintext: [&first[..], &unread].concat(),
+            drain,
+            stop,
+            place: (),
+        });
     });
     (addr, server)
 }
@@ -313,11 +319,13 @@ fn hand_over_one_connection(
 /// Bytes DoH already read reach the parser first; the response uses DoH's TLS session.
 fn a_connection_doh_hands_over_is_answered_at_the_public_origin() {
     let (web, _) = shared_web();
-    let drain = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let (addr, server) = hand_over_one_connection(web, drain);
-    let response = https_exchange(
+    let (addr, server) = hand_over_one_connection(web, Arc::default(), Arc::default());
+    let response = https_exchange_in_pieces(
         addr,
-        "GET /v1/auth HTTP/1.1\r\nHost: admin.example.com\r\n\r\n",
+        &[
+            "GET /v1/auth HTTP/1.1\r\n",
+            "Host: admin.example.com\r\n\r\n",
+        ],
     );
     assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
     assert!(response.contains("\"route\":\"https\""), "{response}");
@@ -325,11 +333,19 @@ fn a_connection_doh_hands_over_is_answered_at_the_public_origin() {
 }
 
 #[test]
-/// The WebSocket closes with 1001 when the shared server retires.
-fn the_dashboard_stream_closes_when_the_shared_server_retires() {
-    let (web, retired) = shared_web();
-    let drain = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let (addr, server) = hand_over_one_connection(web, drain);
+/// The WebSocket closes with 1001 when the shared server retires or DoH's listener stops.
+fn the_dashboard_stream_closes_when_either_server_ends() {
+    for ending in 0..3 {
+        let (web, retired) = shared_web();
+        let (drain, stop) = (Arc::default(), Arc::default());
+        let ends = [retired, Arc::clone(&drain), Arc::clone(&stop)];
+        let (addr, server) = hand_over_one_connection(web, drain, stop);
+        assert_dashboard_stream_closes(addr, &ends[ending]);
+        server.join().unwrap();
+    }
+}
+
+fn assert_dashboard_stream_closes(addr: SocketAddr, end: &std::sync::atomic::AtomicBool) {
     let mut tcp = TcpStream::connect(addr).unwrap();
     tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     let conn = onetdns_tls::client_handshake(&mut tcp, https_client()).expect("TLS 핸드셰이크");
@@ -361,7 +377,7 @@ fn the_dashboard_stream_closes_when_the_shared_server_retires() {
         "{}",
         String::from_utf8_lossy(&received)
     );
-    retired.store(true, std::sync::atomic::Ordering::Release);
+    end.store(true, std::sync::atomic::Ordering::Release);
     let started = Instant::now();
     while let Ok(read @ 1..) = tls.read(&mut chunk) {
         received.extend_from_slice(&chunk[..read]);
@@ -376,7 +392,6 @@ fn the_dashboard_stream_closes_when_the_shared_server_retires() {
         started.elapsed() < Duration::from_secs(3),
         "스트림이 늦게 닫힘"
     );
-    server.join().unwrap();
 }
 
 #[test]

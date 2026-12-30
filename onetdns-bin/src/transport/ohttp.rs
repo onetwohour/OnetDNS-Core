@@ -10,9 +10,9 @@ use onetdns_http2::{
     bhttp, DohAnswer, GatewayReply, ObliviousHttp, ObliviousMedia, ObliviousReply,
 };
 
-use super::observe;
 use super::odoh::{admitted, refused_unless_query, Destination, Forwarder, TargetLookup};
 use crate::native::RelayAdmission;
+use onetdns_runtime::observe;
 
 /// The relay resources of a DoH listener, each passing requests to its one gateway.
 pub(crate) struct OhttpRelays {
@@ -40,7 +40,7 @@ impl OhttpRelays {
         }
     }
 
-    fn gateway(&self, path: &[u8]) -> Option<&Destination> {
+    pub(crate) fn gateway(&self, path: &[u8]) -> Option<&Destination> {
         self.resources
             .iter()
             .find(|(resource, _)| resource.as_bytes() == path)

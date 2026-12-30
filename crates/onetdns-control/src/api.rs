@@ -34,9 +34,7 @@ pub use controls::{
 pub use guesses::PasswordGuesses;
 pub use precondition::config_etag;
 pub use route::{clear_acme_http01, control_mutation_lock, set_acme_http01};
-pub use serve::{
-    serve_https_listener, serve_listener, CertificateSource, HandoffSignals, SharedWeb,
-};
+pub use serve::{serve_https_listener, serve_listener, CertificateSource, HandedOver, SharedWeb};
 
 use std::sync::Arc;
 

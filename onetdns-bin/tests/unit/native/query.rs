@@ -266,7 +266,7 @@ fn encrypted_runtime_transport_is_preserved() {
         ),
     ] {
         assert_eq!(
-            (core_transport(runtime), dnstap_proto(runtime)),
+            (Transport::from(runtime), dnstap_proto(runtime)),
             (core, tap),
             "{runtime:?} 의 전송 구분이 바뀌었습니다"
         );

@@ -292,15 +292,16 @@ fn configured_qname_key(name: &str) -> Option<Vec<u8>> {
 /// The client fills only the first 12 nonce bytes and the rest are zero; in the query direction the
 /// client nonce alone is unique. Returns `None` on an authentication or padding failure, without
 /// telling which.
-pub fn decrypt_query(
+pub fn decrypt_query<'a>(
     key: &[u8; 32],
     client_nonce: &[u8; 12],
-    ciphertext: &[u8],
-) -> Option<Vec<u8>> {
+    ciphertext: &'a mut [u8],
+) -> Option<&'a mut [u8]> {
     let mut nonce = [0u8; 24];
     nonce[..12].copy_from_slice(client_nonce);
-    let pt = secretbox_open(key, &nonce, ciphertext)?;
-    unpad_checked(&pt)
+    let padded = secretbox_open(key, &nonce, ciphertext)?;
+    let len = unpadded_len(padded)?;
+    Some(&mut padded[..len])
 }
 
 fn box_beforenm(raw_shared: &[u8; 32]) -> [u8; 32] {
@@ -353,29 +354,30 @@ fn secretbox_parts(key: &[u8; 32], nonce: &[u8; 24]) -> (Poly1305, SecretboxStre
 }
 
 /// The 16-byte MAC comes before the ciphertext.
-fn secretbox_seal(key: &[u8; 32], nonce: &[u8; 24], plaintext: &[u8]) -> Vec<u8> {
+/// `boxed` is the plaintext behind room for the MAC.
+fn seal_in_place(key: &[u8; 32], nonce: &[u8; 24], boxed: &mut [u8]) {
+    let (tag, body) = boxed.split_at_mut(16);
     let (mac, stream) = secretbox_parts(key, nonce);
-    let mut body = plaintext.to_vec();
-    stream.apply(&mut body);
-    let tag = mac.compute_unpadded(&body);
-    let mut out = Vec::with_capacity(16 + body.len());
-    out.extend_from_slice(&tag);
-    out.extend_from_slice(&body);
-    out
+    stream.apply(body);
+    tag.copy_from_slice(&mac.compute_unpadded(body));
 }
 
-fn secretbox_open(key: &[u8; 32], nonce: &[u8; 24], boxed: &[u8]) -> Option<Vec<u8>> {
+/// Decrypts `boxed` where it lies.
+fn secretbox_open<'a>(
+    key: &[u8; 32],
+    nonce: &[u8; 24],
+    boxed: &'a mut [u8],
+) -> Option<&'a mut [u8]> {
     if boxed.len() < 16 {
         return None;
     }
-    let (tag, body) = boxed.split_at(16);
+    let (tag, body) = boxed.split_at_mut(16);
     let (mac, stream) = secretbox_parts(key, nonce);
     if !ct_eq(&mac.compute_unpadded(body), tag) {
         return None;
     }
-    let mut out = body.to_vec();
-    stream.apply(&mut out);
-    Some(out)
+    stream.apply(body);
+    Some(body)
 }
 
 /// Constant time: an early exit would let an attacker guess the MAC byte by byte.
@@ -391,48 +393,41 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 /// The server fills the last 12 nonce bytes at random, so several responses to one query nonce
-/// never reuse a nonce. Returns the full nonce, which the response carries, and the ciphertext.
+/// never reuse a nonce. Appends the full nonce, which the response carries, and the ciphertext to
+/// `out`.
 pub fn encrypt_response(
     key: &[u8; 32],
     client_nonce: &[u8; 12],
     dns_response: &[u8],
-) -> ([u8; 24], Vec<u8>) {
-    let mut server_nonce = [0u8; 12];
-    onetdns_core::fill_random(&mut server_nonce);
+    out: &mut Vec<u8>,
+) {
     let mut nonce = [0u8; 24];
     nonce[..12].copy_from_slice(client_nonce);
-    nonce[12..].copy_from_slice(&server_nonce);
+    onetdns_core::fill_random(&mut nonce[12..]);
 
-    let padded = pad(dns_response, 64);
-    (nonce, secretbox_seal(key, &nonce, &padded))
+    let padded = padded_len(dns_response.len());
+    out.reserve(nonce.len() + 16 + padded);
+    out.extend_from_slice(&nonce);
+    let boxed = out.len();
+    out.extend_from_slice(&[0; 16]);
+    out.extend_from_slice(dns_response);
+    out.push(0x80);
+    out.resize(boxed + 16 + padded, 0);
+    seal_in_place(key, &nonce, &mut out[boxed..]);
 }
 
-/// ISO/IEC 7816-4 padding: 0x80, then zeros up to a multiple of `block`.
-pub fn pad(msg: &[u8], block: usize) -> Vec<u8> {
-    let block = block.max(1);
-    let mut v = msg.to_vec();
-    v.push(0x80);
-    while v.len() % block != 0 {
-        v.push(0x00);
-    }
-    v
-}
+const PAD_BLOCK: usize = 64;
 
-pub fn unpad(padded: &[u8]) -> Vec<u8> {
-    unpad_checked(padded).unwrap_or_default()
+/// ISO/IEC 7816-4 padding: 0x80, then zeros up to a multiple of the block.
+fn padded_len(message: usize) -> usize {
+    (message + 1).next_multiple_of(PAD_BLOCK)
 }
 
 /// Returns `None` when no 0x80 precedes the zeros or everything is zero; accepting bad padding
 /// would let a tampered plaintext length through.
-fn unpad_checked(padded: &[u8]) -> Option<Vec<u8>> {
-    let mut i = padded.len();
-    while i > 0 && padded[i - 1] == 0x00 {
-        i -= 1;
-    }
-    if i == 0 || padded[i - 1] != 0x80 {
-        return None;
-    }
-    Some(padded[..i - 1].to_vec())
+fn unpadded_len(padded: &[u8]) -> Option<usize> {
+    let end = padded.iter().rposition(|byte| *byte != 0)?;
+    (padded[end] == 0x80).then_some(end)
 }
 
 fn unix_now() -> u32 {
