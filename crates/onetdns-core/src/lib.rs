@@ -272,33 +272,37 @@ pub struct Clocks {
     pub uptime: u64,
 }
 
-/// The wall clock less uptime that [`Clocks::now`] keeps; `i64::MIN` until the first read.
+/// Wall clock less uptime in whole seconds, kept by [`Clocks::now`]; `i64::MIN` until it runs.
 static WALL_LESS_UPTIME: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(i64::MIN);
 
 impl Clocks {
     /// In seconds. The difference between the two clocks is kept from one read to the next until
     /// the wall clock moves ([`Clocks::wall_moved_since`]), so a time moved to the other clock and
-    /// back is the time it was, however the whole seconds of each read fall.
+    /// back is the time it was. `wall` never runs ahead of the wall clock, so a time saved with it
+    /// is never in the future to the next process.
     pub fn now() -> Self {
-        Self::read(unix_now(), uptime().as_secs(), &WALL_LESS_UPTIME)
+        Self::read(since_epoch(), uptime(), &WALL_LESS_UPTIME)
     }
 
-    /// `uptime` with the difference `kept` holds, or with `wall` when the wall clock moved from it.
-    fn read(wall: u64, uptime: u64, kept: &std::sync::atomic::AtomicI64) -> Self {
+    /// `uptime` in both clocks, by the difference `kept` holds unless the wall clock moved from it.
+    fn read(
+        wall: std::time::Duration,
+        uptime: std::time::Duration,
+        kept: &std::sync::atomic::AtomicI64,
+    ) -> Self {
         use std::sync::atomic::Ordering::Relaxed;
-        let read = Clocks { wall, uptime };
-        let held = kept.load(Relaxed);
-        if held != i64::MIN {
-            let steady = Clocks {
-                wall: uptime.saturating_add_signed(held),
-                uptime,
-            };
-            if !read.wall_moved_since(steady) {
-                return steady;
-            }
+        let apart = wall.as_millis() as i64 - uptime.as_millis() as i64;
+        let mut held = kept.load(Relaxed);
+        // A second to spare, or a difference near a whole second would move at every read.
+        if !(0..2_000).contains(&apart.saturating_sub(held.saturating_mul(1_000))) {
+            held = apart.div_euclid(1_000);
+            kept.store(held, Relaxed);
         }
-        kept.store((wall as i64).wrapping_sub(uptime as i64), Relaxed);
-        read
+        let uptime = uptime.as_secs();
+        Clocks {
+            wall: uptime.saturating_add_signed(held),
+            uptime,
+        }
     }
 
     /// The uptime second a wall-clock deadline falls on; one already past is now.
@@ -318,12 +322,10 @@ impl Clocks {
     }
 
     /// Whether the wall clock moved against uptime since `earlier`, both read by [`Clocks::now`]:
-    /// someone set it, or a time service slewed it. Whole-second reads taken one after the other
-    /// differ by up to two seconds without either.
+    /// someone set it, or a time service slewed it.
     pub fn wall_moved_since(self, earlier: Clocks) -> bool {
-        let now = self.wall.saturating_add(earlier.uptime);
-        let then = earlier.wall.saturating_add(self.uptime);
-        now.abs_diff(then) > 2
+        let apart = |clocks: Clocks| clocks.wall.wrapping_sub(clocks.uptime);
+        apart(self) != apart(earlier)
     }
 }
 

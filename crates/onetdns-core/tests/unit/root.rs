@@ -1,4 +1,5 @@
 use super::*;
+use std::sync::atomic::AtomicI64;
 
 #[test]
 fn sparse_maps_release_reserved_buckets() {
@@ -90,54 +91,65 @@ fn a_deadline_keeps_its_distance_from_now_on_either_clock() {
     }
 }
 
+/// `wall` and `uptime` in milliseconds.
+fn read(wall: u64, uptime: u64, kept: &AtomicI64) -> Clocks {
+    let millis = std::time::Duration::from_millis;
+    Clocks::read(millis(wall), millis(uptime), kept)
+}
+
 #[test]
 fn only_a_wall_clock_set_or_slewed_against_uptime_counts_as_moved() {
-    let earlier = Clocks {
-        wall: 1_800_000_000,
-        uptime: 5_000,
+    let moved_by = |step: i64| {
+        let kept = AtomicI64::new(i64::MIN);
+        let earlier = read(1_800_000_000_700, 5_000_000, &kept);
+        [1, 300, 999, 600_000].map(|later| {
+            let wall = (1_800_000_000_700_u64 + later).saturating_add_signed(step);
+            read(wall, 5_000_000 + later, &kept).wall_moved_since(earlier)
+        })
     };
-    let later = |wall| Clocks {
-        wall,
-        uptime: 5_600,
-    };
-    assert!(
-        !later(1_800_000_600).wall_moved_since(earlier),
-        "함께 흐른 두 시계는 움직인 것이 아닙니다"
-    );
-    assert!(
-        !later(1_800_000_602).wall_moved_since(earlier)
-            && !later(1_800_000_598).wall_moved_since(earlier),
-        "초 단위로 하나씩 읽으면 2초까지는 시계가 움직이지 않아도 어긋납니다"
-    );
-    assert!(later(1_800_000_603).wall_moved_since(earlier));
-    assert!(
-        later(1_800_000_597).wall_moved_since(earlier),
-        "뒤로 맞춘 벽시계도 움직인 것입니다"
-    );
+    for step in [0, -700, 1_299] {
+        assert_eq!(moved_by(step), [false; 4], "{step}ms");
+    }
+    for step in [-701, 1_300, -3_600_000, 3_600_000] {
+        assert_eq!(moved_by(step), [true; 4], "{step}ms");
+    }
 }
 
 #[test]
 fn a_time_moved_to_the_wall_clock_and_back_is_the_same_until_the_wall_clock_moves() {
-    let kept = std::sync::atomic::AtomicI64::new(i64::MIN);
-    let first = Clocks::read(1_800_000_000, 5_000, &kept);
-    // Two whole-second reads straddle a second of one clock and not of the other.
-    for wall in [1_799_999_998, 1_800_000_002] {
-        let next = Clocks::read(wall, 5_000, &kept);
+    let kept = AtomicI64::new(i64::MIN);
+    let first = read(1_800_000_000_700, 5_000_000, &kept);
+    let saved = first.wall_of(5_600);
+    // The seconds of the two clocks start apart.
+    for later in (0..2_000).step_by(100) {
+        let next = read(1_800_000_000_700 + later, 5_000_000 + later, &kept);
         assert_eq!(
-            (next.uptime_of(first.wall_of(5_600)), next.wall),
-            (5_600, 1_800_000_000),
+            next.uptime_of(saved),
+            5_600,
             "벽시계가 움직이지 않았는데 시각을 옮길 때마다 어긋납니다"
         );
     }
-    let set = Clocks::read(1_800_000_003, 5_000, &kept);
-    assert_eq!(set.wall, 1_800_000_003, "맞춘 벽시계를 따르지 않습니다");
-    assert!(set.wall_moved_since(first));
-    assert_eq!(
-        Clocks::read(1_800_000_002, 5_000, &kept).wall,
-        1_800_000_003
-    );
+    let set = read(1_800_003_600_700, 5_000_000, &kept);
+    assert_eq!(set.wall, 1_800_003_600, "맞춘 벽시계를 따르지 않습니다");
     // Without a battery-backed clock, the wall clock starts at 1970 shortly after boot.
-    let unset = Clocks::read(4_990, 5_000, &kept);
+    let unset = read(4_990_000, 5_000_000, &kept);
     assert_eq!((unset.wall, unset.uptime), (4_990, 5_000));
-    assert_eq!(Clocks::read(4_991, 5_000, &kept).wall, 4_990);
+}
+
+#[test]
+fn a_time_read_now_is_never_ahead_of_the_wall_clock() {
+    for apart in (0..1_000).step_by(100) {
+        for step in [-1_500, -300, 0, 300, 1_500] {
+            let kept = AtomicI64::new(i64::MIN);
+            read(1_800_000_000_000 + apart, 5_000_000, &kept);
+            for later in (0..2_000).step_by(100) {
+                let wall = (1_800_000_000_000 + apart + later).saturating_add_signed(step);
+                let second = read(wall, 5_000_000 + later, &kept).wall;
+                assert!(
+                    (wall / 1_000 - 2..=wall / 1_000).contains(&second),
+                    "벽시계 {wall}ms 를 {second}초로 읽었습니다"
+                );
+            }
+        }
+    }
 }
