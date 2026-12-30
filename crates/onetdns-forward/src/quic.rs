@@ -201,7 +201,6 @@ impl Client {
         }
     }
 
-    #[cfg(unix)]
     fn cancel(&mut self, stream: u64) {
         match self {
             Client::Doq(doq) => doq.cancel(stream),
@@ -425,7 +424,6 @@ impl QuicConn {
     }
 
     /// Asks the server to stop on `stream`.
-    #[cfg(unix)]
     pub(crate) fn cancel(&mut self, stream: u64) {
         self.client.cancel(stream);
     }

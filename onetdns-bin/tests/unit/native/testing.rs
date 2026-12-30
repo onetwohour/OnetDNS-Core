@@ -93,54 +93,70 @@ pub(super) fn ctx<'a>() -> RequestCtx<'a> {
     }
 }
 
-/// A lane driven as its UDP worker drives it, keeping what comes out.
-#[cfg(unix)]
+/// A lane driven as its thread drives it, keeping what comes out.
 pub(super) struct TestLane<'a> {
     pub(super) lane: crate::native::lane::ServerLane<'a>,
     poller: &'a onetdns_core::poll::Poller,
+    writer: onetdns_proto::Writer,
     pub(super) out: Outbox,
 }
 
-/// What the clients got, and the queries handed to the spare workers.
-#[cfg(unix)]
+/// What the clients got, how many got nothing, and the queries handed to the synchronous path.
 #[derive(Default)]
 pub(super) struct Outbox {
     pub(super) sent: Vec<Message>,
-    pub(super) held: Vec<(SocketAddr, Box<[u8]>, Instant)>,
+    pub(super) silent: usize,
+    pub(super) held: Vec<(onetdns_runtime::Asker, Box<[u8]>, Instant)>,
 }
 
-#[cfg(unix)]
 impl onetdns_runtime::LaneSink for Outbox {
-    fn answer(&mut self, _client: SocketAddr, wire: &[u8]) {
+    fn answer(&mut self, _asker: &onetdns_runtime::Asker, wire: &[u8]) {
+        if wire.is_empty() {
+            self.silent += 1;
+            return;
+        }
         self.sent
             .push(Message::parse(wire).expect("레인이 보낸 답"));
     }
 
-    fn hold(&mut self, client: SocketAddr, packet: Box<[u8]>, received: Instant) {
-        self.held.push((client, packet, received));
+    fn hold(&mut self, asker: onetdns_runtime::Asker, packet: Box<[u8]>, received: Instant) {
+        self.held.push((asker, packet, received));
     }
 }
 
-#[cfg(unix)]
 impl<'a> TestLane<'a> {
     pub(super) fn new(server: &'a NativeServer, poller: &'a onetdns_core::poll::Poller) -> Self {
         TestLane {
             lane: crate::native::lane::ServerLane::new(server, poller),
             poller,
+            writer: onetdns_proto::Writer::new(),
             out: Outbox::default(),
         }
     }
 
     pub(super) fn submit(&mut self, request: &Message) -> onetdns_runtime::LaneDisposition {
-        use onetdns_runtime::{Lane, LaneDisposition, LaneSink, Now, SERVER_UDP_MAX};
+        self.submit_from(request, &ctx())
+    }
+
+    pub(super) fn submit_from(
+        &mut self,
+        request: &Message,
+        ctx: &RequestCtx,
+    ) -> onetdns_runtime::LaneDisposition {
+        use onetdns_runtime::{Asker, Lane, LaneDisposition, LaneSink, Now, Tag};
         let packet = request.try_encode().unwrap();
-        let mut writer = onetdns_proto::Writer::with_limit(SERVER_UDP_MAX);
-        let now = Now::read();
+        let (now, tag) = (Now::read(), Tag::default());
+        self.writer.clear();
         let disposition = self
             .lane
-            .submit(&packet, &ctx(), now.instant, now, &mut writer);
-        if disposition == LaneDisposition::Respond && !writer.buf.is_empty() {
-            self.out.answer(ctx().src, &writer.buf);
+            .submit(&packet, ctx, tag, now.instant, now, &mut self.writer);
+        if disposition == LaneDisposition::Respond && !self.writer.buf.is_empty() {
+            let asker = Asker {
+                src: ctx.src,
+                transport: ctx.transport,
+                tag,
+            };
+            self.out.answer(&asker, &self.writer.buf);
         }
         disposition
     }
@@ -152,7 +168,8 @@ impl<'a> TestLane<'a> {
         let mut ready = Vec::new();
         loop {
             let now = Instant::now();
-            self.lane.advance(&ready, now, &mut self.out);
+            self.lane
+                .advance(&ready, now, &mut self.writer, &mut self.out);
             if !self.lane.busy() {
                 return;
             }
@@ -349,7 +366,6 @@ fn parity_answer(request: &Message) -> Option<Message> {
 /// to it.
 pub(super) enum Parity {
     Recurse,
-    #[cfg_attr(not(unix), allow(dead_code))]
     Forward,
 }
 

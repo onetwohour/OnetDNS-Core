@@ -13,7 +13,6 @@ use onetdns_proto::{
     Edns, Labels, Message, Name as ApName, ProtoError, RData as ApRData, Record as ApRecord,
     RecordType as ApRt, ResponseCode,
 };
-use onetdns_runtime::{RequestCtx, Transport as RtTransport};
 
 use crate::cache::wire::ScannedQuery;
 use crate::native::query::{base_edns, RuleMatch};
@@ -244,25 +243,15 @@ fn is_denial_proof(record: &ApRecord) -> bool {
 /// Sets RA and what the server adds to every response, or puts SERVFAIL in its place when EDNS
 /// cannot hold that. A signed response is left as it is: the MAC covers the whole message and the
 /// TSIG must stay last, so whoever signs one sets RA first.
-pub(crate) fn postprocess(
-    f: &NativeFeatures,
-    msg: &mut Message,
-    request: &Message,
-    ctx: &RequestCtx,
-) {
-    if let Err(error) = extend(f, msg, request, ctx) {
+pub(crate) fn postprocess(f: &NativeFeatures, msg: &mut Message, request: &Message) {
+    if let Err(error) = extend(f, msg, request) {
         onetdns_core::error!(event = "dns.response_postprocess_failed", %error,
             "EDNS post-processing of the response failed; replacing it with SERVFAIL");
         *msg = error_resp(request, ResponseCode::ServFail);
     }
 }
 
-fn extend(
-    f: &NativeFeatures,
-    msg: &mut Message,
-    request: &Message,
-    ctx: &RequestCtx,
-) -> Result<(), ProtoError> {
+fn extend(f: &NativeFeatures, msg: &mut Message, request: &Message) -> Result<(), ProtoError> {
     if msg
         .additionals
         .last()
@@ -280,17 +269,6 @@ fn extend(
         msg.authorities.retain(is_denial_proof);
         msg.additionals
             .retain(|r| r.rtype == onetdns_proto::RecordType::OPT);
-    }
-    if let Some(to) = f.tcp_keepalive_100ms {
-        let tcp = matches!(ctx.transport, RtTransport::Do53Tcp | RtTransport::DoT);
-        let asked = request
-            .opt()
-            .and_then(Edns::from_record)
-            .map(|e| e.has_option(onetdns_proto::EDNS_TCP_KEEPALIVE))
-            .unwrap_or(false);
-        if tcp && asked {
-            msg.set_tcp_keepalive(to)?;
-        }
     }
 
     // RFC 7871: while ECS is in use, a response carries the option back exactly when the query had

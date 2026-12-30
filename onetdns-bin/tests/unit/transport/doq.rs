@@ -418,7 +418,9 @@ fn doq_protocol_errors_are_recognized() {
     );
 
     let mut keepalive = ok.clone();
-    keepalive.set_tcp_keepalive(100).unwrap();
+    let mut edns = onetdns_proto::Edns::default();
+    edns.set_tcp_keepalive(100);
+    keepalive.additionals.push(edns.try_to_record().unwrap());
     assert!(
         doq_protocol_error(&keepalive).is_some(),
         "edns-tcp-keepalive는 TCP 전용이라 QUIC에서는 오류다"

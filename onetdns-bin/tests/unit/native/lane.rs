@@ -1,5 +1,5 @@
 use super::*;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
 use onetdns_core::test_sockets::udp_server;
@@ -7,7 +7,7 @@ use onetdns_core::{BlockResponse, SnapshotCell};
 use onetdns_filter::SharedFilter;
 use onetdns_proto::{Name as ApName, RData as ApRData, Record as ApRecord, ResponseCode};
 use onetdns_recurse::Recursor;
-use onetdns_runtime::{process_datagram, Handler, SERVER_UDP_MAX};
+use onetdns_runtime::{process_datagram, Handler, Transport, SERVER_UDP_MAX};
 use onetdns_security::{CookieKeeper, IpAcl};
 
 use crate::cache::wire::WireEntryFactory;
@@ -82,7 +82,7 @@ fn addresses(answer: &Message) -> Vec<IpAddr> {
 fn on_wire(server: &NativeServer, request: &Message) -> bool {
     let packet = request.try_encode().unwrap();
     let mut out = Writer::with_limit(SERVER_UDP_MAX);
-    server.handle_udp_wire_local(&packet, &ctx(), &mut out, Now::read()) == WireDisposition::Respond
+    server.handle_wire_local(&packet, &ctx(), &mut out, Now::read()) == WireDisposition::Respond
 }
 
 #[test]
@@ -716,10 +716,10 @@ fn a_query_a_rule_gives_another_name_is_handed_over_as_it_came() {
             lane.out.sent.is_empty(),
             "레인이 끝내지 못한 질의에 답했습니다"
         );
-        let [(client, packet, received)] = lane.out.held.as_slice() else {
+        let [(asker, packet, received)] = lane.out.held.as_slice() else {
             panic!("질의 하나를 한 번 넘겨야 합니다: {}", lane.out.held.len());
         };
-        assert_eq!(*client, ctx().src);
+        assert_eq!((asker.src, asker.transport), (ctx().src, ctx().transport));
         assert_eq!(packet[..], request.try_encode().unwrap()[..]);
         assert!(
             (before..=after).contains(received),
@@ -733,7 +733,7 @@ fn a_query_a_rule_gives_another_name_is_handed_over_as_it_came() {
         assert!(process_datagram(
             &server,
             packet,
-            *client,
+            asker.src,
             Now::read(),
             &mut writer
         ));
@@ -827,10 +827,11 @@ fn a_lane_leaves_a_query_scanned_under_conditions_since_replaced() {
     let (server, _) = lane_server(SILENT, no_rules());
     let bytes = q("ok.example").try_encode().unwrap();
     let packet = WirePacket::new(&bytes, &server.features);
-    assert!(server.lane_query(&packet, &ctx(), Instant::now()).is_some());
+    let taken = || server.lane_query(&packet, &ctx(), Tag::default(), Instant::now());
+    assert!(taken().is_some());
     update_features(&server, |features| features.wire_epoch += 1);
     assert!(
-        server.lane_query(&packet, &ctx(), Instant::now()).is_none(),
+        taken().is_none(),
         "옛 조건으로 고른 답이 새 조건의 캐시 세대에 담깁니다"
     );
 }
@@ -997,12 +998,17 @@ fn a_panic_in_the_engine_hands_its_clients_to_the_sync_path() {
     let mut lane = TestLane::new(&server, &poller);
     let request = q("ok.");
     assert_eq!(lane.submit(&request), LaneDisposition::Submitted);
-    let generation = &mut lane.lane.generations[0];
-    let panicked = onetdns_core::isolation::catch_request(|| {
-        generation.drive::<()>(|_| panic!("시험이 일으킨 패닉"))
+    let engine = &mut lane.lane.generations[0].engine;
+    let panicked = catch_request(|| {
+        drive(engine, |_| panic!("시험이 일으킨 패닉"));
     });
     assert!(panicked.is_err());
     assert!(lane.lane.busy(), "기다리는 클라이언트를 잊었습니다");
+    let wake = lane.lane.next_wake();
+    assert!(
+        wake.is_some_and(|at| at <= Instant::now()),
+        "기다리는 클라이언트를 넘길 차례가 오지 않습니다: {wake:?}"
+    );
     lane.finish();
     assert!(lane.out.sent.is_empty());
     assert_eq!(lane.out.held.len(), 1);
@@ -1014,6 +1020,88 @@ fn a_panic_in_the_engine_hands_its_clients_to_the_sync_path() {
         lane.out.sent.len(),
         1,
         "패닉 뒤에 레인이 다시 답해야 합니다"
+    );
+}
+
+#[test]
+fn a_panic_while_answering_ends_that_query_alone() {
+    let (server, _) = lane_server(spawn_parity_authority(), no_rules());
+    let poller = Poller::new().unwrap();
+    let mut lane = TestLane::new(&server, &poller);
+    for name in ["okfirst.", "oksecond."] {
+        assert_eq!(lane.submit(&q(name)), LaneDisposition::Submitted, "{name}");
+    }
+    let Generation {
+        clients, runtime, ..
+    } = &mut lane.lane.generations[0];
+    let first = *clients.keys().min().unwrap();
+    let mut waiting = Waiting {
+        clients,
+        cache: &runtime.cache,
+        server: &server,
+        out: &mut Writer::new(),
+        sink: &mut lane.out,
+    };
+    waiting.end(first, |_| panic!("시험이 일으킨 패닉"));
+    assert_eq!((lane.out.silent, lane.out.sent.len()), (1, 0));
+    lane.finish();
+    assert_eq!((lane.out.silent, lane.out.held.len()), (1, 0));
+    let [answer] = lane.out.sent.as_slice() else {
+        panic!("다른 질의가 답을 받지 못했습니다");
+    };
+    assert_eq!(answer.questions[0].name.to_ascii_lower(), "oksecond");
+    assert_eq!(server.inflight.load(Ordering::Relaxed), 0, "max_inflight");
+}
+
+#[test]
+fn a_lane_answers_a_connection_in_full_and_keeps_only_what_fits_a_datagram() {
+    let authority = udp_server(([127, 0, 0, 1], 0), |request| {
+        let address = |last| ApRData::A(Ipv4Addr::new(192, 0, 2, last));
+        let name = &request.questions[0].name;
+        let more = if name.to_ascii_lower() == "wide" {
+            40
+        } else {
+            1
+        };
+        let mut response = answer_for(request, address(1));
+        let record = |last| ApRecord::new(name.clone(), 60, address(last));
+        response.answers.extend((2..=more).map(record));
+        response.header.authoritative = true;
+        response
+    });
+    let (server, _) = lane_server(authority, no_rules());
+    let poller = Poller::new().unwrap();
+    let mut lane = TestLane::new(&server, &poller);
+    let tcp = RequestCtx {
+        transport: Transport::Do53Tcp,
+        ..ctx()
+    };
+    for (name, records, kept) in [("short.", 1, true), ("wide.", 40, false)] {
+        let request = q(name);
+        assert_eq!(
+            lane.submit_from(&request, &tcp),
+            LaneDisposition::Submitted,
+            "{name}"
+        );
+        lane.finish();
+        assert_eq!(on_wire(&server, &request), kept, "{name}");
+        assert_eq!(
+            lane.submit_from(&request, &tcp),
+            LaneDisposition::Respond,
+            "{name}"
+        );
+        assert_eq!(on_wire(&server, &request), kept, "{name}");
+        let answers = std::mem::take(&mut lane.out.sent);
+        let shapes: Vec<_> = answers
+            .iter()
+            .map(|answer| (answer.header.truncated, answer.answers.len()))
+            .collect();
+        assert_eq!(shapes, [(false, records); 2], "{name}");
+    }
+    assert_eq!(lane.submit(&q("wide.")), LaneDisposition::Respond);
+    assert!(
+        lane.out.sent[0].header.truncated,
+        "512바이트를 넘는 답을 EDNS 없는 UDP 로 그대로 내보냈습니다"
     );
 }
 
@@ -1083,6 +1171,7 @@ fn a_lane_answers_nothing_when_the_alias_has_noresponse() {
         "질의 이름 자체는 허용이라 레인이 맡아야 합니다"
     );
     lane.finish();
+    assert_eq!(lane.out.silent, 1, "답이 없다고 알리지 않았습니다");
     assert_eq!(lane.submit(&request), LaneDisposition::Respond);
     assert!(
         lane.out.sent.is_empty(),

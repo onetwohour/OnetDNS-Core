@@ -373,7 +373,7 @@ impl Handler for Pipeline {
         let ctx = self.ctx(src, Some(query));
         match self
             .server
-            .handle_udp_wire_local(query, &ctx, &mut out, Now::read())
+            .handle_wire_local(query, &ctx, &mut out, Now::read())
         {
             WireDisposition::Respond if !out.buf.is_empty() => Local::Answer(out.buf),
             WireDisposition::Respond | WireDisposition::Drop => Local::Drop,
@@ -391,7 +391,7 @@ impl Handler for Pipeline {
         let ctx = self.ctx(src, Some(query));
         let now = Now::read();
         if self.transport == RtTransport::DnsCryptUdp {
-            match self.server.handle_udp_wire(query, &ctx, &mut out, now) {
+            match self.server.handle_wire(query, &ctx, &mut out, now) {
                 WireDisposition::Respond => return (!out.buf.is_empty()).then_some(out.buf),
                 WireDisposition::Drop => return None,
                 WireDisposition::Fallback => out.clear(),

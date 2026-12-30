@@ -151,7 +151,7 @@ pub(crate) type Blocks = fn(&Config, &LaneFacts) -> bool;
 /// current generation on a hit, so their keys leave it open.
 #[derive(Clone, Copy)]
 pub(crate) struct Lanes {
-    /// UDP fast path for cache hits.
+    /// Fast path for cache hits.
     pub(crate) wire: Option<Blocks>,
     /// Lane for recursive queries not in the cache.
     pub(crate) reactor: Option<Blocks>,
@@ -315,7 +315,7 @@ pub(crate) const SHARED: KeyTotals = {
 
 #[derive(Clone, Copy)]
 pub(crate) enum Lane {
-    /// UDP fast path for cache hits.
+    /// Fast path for cache hits.
     Wire,
     Reactor,
     /// Wire fast path for authoritative answers.

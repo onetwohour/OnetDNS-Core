@@ -1,4 +1,4 @@
-use std::io;
+use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -65,6 +65,9 @@ pub struct Ready {
     pub socket: Handle,
     pub tag: u32,
 }
+
+/// Set in the tags of whoever waits on a poller, and clear in those of a reactor that shares it.
+pub const WAITER: u32 = 1 << (u32::BITS - 1);
 
 /// What a wait watches a socket for. An error state ends the wait either way.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -257,6 +260,65 @@ impl PacedPoll {
 
     pub fn ready(&self, index: usize) -> bool {
         self.failed || self.set.ready(index)
+    }
+}
+
+#[cfg(unix)]
+pub type Pipe = std::os::unix::net::UnixStream;
+#[cfg(windows)]
+pub type Pipe = std::net::TcpStream;
+
+/// The ends of a stream within the process. Each is readable once the other has written or closed.
+#[cfg(unix)]
+pub fn pipe() -> io::Result<(Pipe, Pipe)> {
+    Pipe::pair()
+}
+
+#[cfg(windows)]
+pub fn pipe() -> io::Result<(Pipe, Pipe)> {
+    let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let writer = Pipe::connect(listener.local_addr()?)?;
+    writer.set_nodelay(true)?;
+    let from = writer.local_addr()?;
+    loop {
+        // Any process on the machine can connect here first.
+        let (reader, peer) = listener.accept()?;
+        if peer == from {
+            return Ok((reader, writer));
+        }
+    }
+}
+
+/// Ends the wait of a thread that watches its socket. No wake is lost: a stream delivers it, and
+/// one too full to take it has others to deliver.
+pub struct Waker {
+    reader: Pipe,
+    writer: Pipe,
+}
+
+impl Waker {
+    pub fn new() -> io::Result<Self> {
+        let (reader, writer) = pipe()?;
+        reader.set_nonblocking(true)?;
+        writer.set_nonblocking(true)?;
+        Ok(Self { reader, writer })
+    }
+
+    /// Readable once woken, until `clear`.
+    pub fn socket(&self) -> &impl AsSocket {
+        &self.reader
+    }
+
+    pub fn wake(&self) {
+        let _ = (&self.writer).write(&[0]);
+    }
+
+    pub fn clear(&self) {
+        let mut wakes = [0; 64];
+        while (&self.reader)
+            .read(&mut wakes)
+            .is_ok_and(|read| read == wakes.len())
+        {}
     }
 }
 

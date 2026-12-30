@@ -59,7 +59,6 @@ fn each_answer_path_allocates_as_often_as_pinned() {
     );
 }
 
-#[cfg(unix)]
 #[test]
 fn a_miss_in_the_reactor_lane_allocates_as_often_as_pinned() {
     let lane = |parity| {
@@ -119,19 +118,18 @@ fn fewest(server: &NativeServer, packets: &[Vec<u8>]) -> u64 {
 
 /// Answers each packet as the worker that drives a lane answers a miss: the lane takes the query in
 /// one round and sends its answer in a later one.
-#[cfg(unix)]
 fn fewest_in_lane(server: &NativeServer, packets: &[Vec<u8>]) -> u64 {
     use onetdns_core::poll::Poller;
-    use onetdns_runtime::{LaneDisposition, LaneSink};
+    use onetdns_runtime::{Asker, LaneDisposition, LaneSink, Tag};
 
     struct Sent(usize);
 
     impl LaneSink for Sent {
-        fn answer(&mut self, _client: SocketAddr, _wire: &[u8]) {
+        fn answer(&mut self, _asker: &Asker, _wire: &[u8]) {
             self.0 += 1;
         }
 
-        fn hold(&mut self, _client: SocketAddr, _packet: Box<[u8]>, _received: Instant) {
+        fn hold(&mut self, _asker: Asker, _packet: Box<[u8]>, _received: Instant) {
             panic!("레인이 답 대신 질의를 넘겼습니다");
         }
     }
@@ -151,15 +149,16 @@ fn fewest_in_lane(server: &NativeServer, packets: &[Vec<u8>]) -> u64 {
             server.begin_round();
             let now = Now::read();
             writer.clear();
-            let submitted = lane.submit(packet, &ctx, now.instant, now, &mut writer);
-            lane.advance(&[], now.instant, &mut sent);
+            let submitted =
+                lane.submit(packet, &ctx, Tag::default(), now.instant, now, &mut writer);
+            lane.advance(&[], now.instant, &mut writer, &mut sent);
             server.end_round();
             while sent.0 == 0 && Instant::now() < deadline {
                 let wake = lane.next_wake().unwrap_or(deadline).min(deadline);
                 let timeout = wake.saturating_duration_since(Instant::now());
                 poller.wait(&mut ready, Some(timeout)).unwrap();
                 server.begin_round();
-                lane.advance(&ready, Instant::now(), &mut sent);
+                lane.advance(&ready, Instant::now(), &mut writer, &mut sent);
                 server.end_round();
             }
             let allocations = on_this_thread() - before;
@@ -179,7 +178,7 @@ fn fewest_in_lane(server: &NativeServer, packets: &[Vec<u8>]) -> u64 {
 fn on_wire(server: &NativeServer, name: &str) -> bool {
     let packet = crate::testing::query(7, name);
     let mut writer = Writer::with_limit(SERVER_UDP_MAX);
-    let disposition = server.handle_udp_wire(&packet, &udp_ctx(&packet), &mut writer, Now::read());
+    let disposition = server.handle_wire(&packet, &udp_ctx(&packet), &mut writer, Now::read());
     disposition == WireDisposition::Respond
 }
 

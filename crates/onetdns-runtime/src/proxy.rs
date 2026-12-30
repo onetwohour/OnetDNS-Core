@@ -2,8 +2,8 @@
 //! balancer.
 //!
 //! Accept the header only from trusted sources: allowed from anyone, it lets anyone forge the
-//! source address and bypass the ACL and rate limiting. The caller (the TCP worker) decides trust;
-//! this parser checks only the format.
+//! source address and bypass the ACL and rate limiting. The caller decides trust; this parser
+//! checks only the format.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
@@ -13,11 +13,7 @@ const V2_SIG: [u8; 12] = [
 ];
 
 /// The longest v1 line the specification allows, CRLF included.
-const V1_MAX: usize = 107;
-
-/// The most `parse` looks at: a whole v1 line, or the fixed v2 part and an IPv6 address block.
-pub const MAX_PARSED: usize = V1_MAX;
-const _: () = assert!(16 + 36 <= MAX_PARSED);
+pub(crate) const V1_MAX: usize = 107;
 
 pub enum ProxyParse {
     /// Original client address and the header length. A v2 header's TLVs come after the address
@@ -30,12 +26,11 @@ pub enum ProxyParse {
     /// Read more and call again.
     Incomplete,
 
-    /// Treat everything as DNS data.
+    /// Not a header, whatever follows.
     NotProxy,
 }
 
-/// Returns `Incomplete` when the buffer is too short to tell either signature; calling that
-/// `NotProxy` would read the header as DNS data.
+/// No more than `V1_MAX` bytes are `Incomplete`.
 pub fn parse(buf: &[u8]) -> ProxyParse {
     if buf.len() >= 12 && buf[..12] == V2_SIG {
         return parse_v2(buf);
@@ -101,7 +96,7 @@ fn parse_v1(buf: &[u8]) -> ProxyParse {
         (proto, src, dst),
         ("TCP4", IpAddr::V4(_), IpAddr::V4(_)) | ("TCP6", IpAddr::V6(_), IpAddr::V6(_))
     );
-    if !family_ok || sport == 0 {
+    if !family_ok {
         return ProxyParse::NotProxy;
     }
     ProxyParse::Addr(SocketAddr::new(src, sport), consumed)
@@ -150,11 +145,7 @@ fn parse_v2(buf: &[u8]) -> ProxyParse {
             u16::from_be_bytes([addr[32], addr[33]]),
         )
     };
-    if port == 0 {
-        ProxyParse::NotProxy
-    } else {
-        ProxyParse::Addr(SocketAddr::new(ip, port), total)
-    }
+    ProxyParse::Addr(SocketAddr::new(ip, port), total)
 }
 
 #[cfg(test)]

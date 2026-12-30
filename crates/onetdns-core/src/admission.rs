@@ -4,15 +4,14 @@ use std::sync::Arc;
 
 use crate::memory::{Budget, Holder, Share};
 
-/// Client connections open at once over every TCP transport of a process, and the memory those
-/// without a thread hold of their first frame. Each connection holds a descriptor, so by default
-/// they may take half the descriptor limit and leave the rest to upstream sockets, listeners and
-/// files.
+/// Client connections open at once over every TCP transport of a process, and the memory held for
+/// those without a thread of their own. Each connection holds a descriptor, so by default they may
+/// take half the descriptor limit and leave the rest to upstream sockets, listeners and files.
 #[derive(Debug)]
 pub struct ConnectionLimiter {
     max: usize,
     open: AtomicUsize,
-    first_frames: Arc<Budget>,
+    memory: Arc<Budget>,
 }
 
 /// A taken slot, returned on drop however the connection ends.
@@ -35,13 +34,13 @@ impl ConnectionLimiter {
         Self {
             max,
             open: AtomicUsize::new(0),
-            first_frames: Arc::new(Budget::new(Holder::FirstFrames.bytes())),
+            memory: Arc::new(Budget::new(Holder::Connections.bytes())),
         }
     }
 
-    /// A share of the memory connections may hold of their first frame before a thread takes them.
-    pub fn first_frame_share(&self) -> Share {
-        Share::new(self.first_frames.clone())
+    /// One connection's share of the memory.
+    pub fn share(&self) -> Share {
+        Share::new(self.memory.clone())
     }
 
     /// `None` at the limit; the caller closes the connection.

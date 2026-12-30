@@ -5,25 +5,24 @@
 use std::collections::VecDeque;
 use std::io;
 use std::net::{SocketAddr, UdpSocket};
-use std::os::fd::AsRawFd;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use onetdns_core::memory::queue_room;
-use onetdns_core::poll::{Interest, Poller, Ready, Watch};
+use onetdns_core::poll::{Interest, Poller, Ready, Watch, WAITER};
 use onetdns_core::udp::DRAIN_LIMIT;
 use onetdns_proto::Writer;
 
 use super::batch::{recv_failed, send_or_record, Batch};
-use super::{
-    hold, on_query, serve_owed, Fallbacks, Held, Reader, FALLBACKS_DROPPED, SERVER_UDP_MAX,
+use super::{hold, on_query, serve_owed, Fallbacks, Held, Reader, FALLBACKS_DROPPED};
+use crate::{
+    Asker, Handler, Lane, LaneDisposition, LaneSink, Now, RequestCtx, Tag, SERVER_UDP_MAX,
 };
-use crate::{Handler, Lane, LaneDisposition, LaneSink, Now};
 
 /// What driving the lane of a socket takes, opened before the worker's thread starts so that a
 /// failure is the server's.
-pub(crate) struct Post {
+pub(super) struct Post {
     poller: Poller,
     listener: Watch,
     /// Bytes of queries that may wait for room in the lane: the memory the kernel would have spent
@@ -37,7 +36,7 @@ impl Post {
     pub(super) fn new(sock: &UdpSocket, poll: Duration) -> io::Result<Self> {
         let poller = Poller::new()?;
         let mut listener = Watch::default();
-        listener.follow(&poller, sock, Interest::Read, 0)?;
+        listener.follow(&poller, sock, Interest::Read, WAITER)?;
         Ok(Self {
             poller,
             listener,
@@ -149,8 +148,8 @@ impl<'a, H: Handler> Driver<'a, H> {
         }
         let now = Now::read();
         self.now = now.instant;
-        let listener = sock.as_raw_fd();
-        let arrived = self.ready.iter().position(|event| event.socket == listener);
+        let mut arrived = self.ready.iter();
+        let arrived = arrived.position(|event| event.tag == WAITER);
 
         self.reader.handler.begin_round();
         if let Some(event) = arrived {
@@ -178,9 +177,9 @@ impl<'a, H: Handler> Driver<'a, H> {
         let mut sink = Sink { sock, fallbacks };
         // Upstream replies are outside input, so a panic one raises ends only this pass.
         let _ = onetdns_core::isolation::catch_request(|| {
-            self.intake
-                .lane
-                .advance(&self.ready, now.instant, &mut sink);
+            let (ready, writer) = (&self.ready, &mut self.writer);
+            let lane = &mut self.intake.lane;
+            lane.advance(ready, now.instant, writer, &mut sink);
         });
         self.reader.handler.end_round();
     }
@@ -216,7 +215,7 @@ impl Intake<'_> {
                 src,
                 received,
             };
-            match self.lane.submit(packet, ctx, received, now, writer) {
+            match self.take(packet, ctx, received, now, writer) {
                 LaneDisposition::Respond => return !writer.buf.is_empty(),
                 LaneDisposition::Submitted => {}
                 LaneDisposition::Full => self.keep(query()),
@@ -226,6 +225,19 @@ impl Intake<'_> {
             }
             false
         })
+    }
+
+    fn take(
+        &mut self,
+        packet: &[u8],
+        ctx: &RequestCtx<'_>,
+        received: Instant,
+        now: Now,
+        writer: &mut Writer,
+    ) -> LaneDisposition {
+        let datagram = Tag::default();
+        self.lane
+            .submit(packet, ctx, datagram, received, now, writer)
     }
 
     /// Keeps a query until the lane has room. In a full queue the oldest gives way, since its
@@ -269,14 +281,16 @@ struct Sink<'a> {
 }
 
 impl LaneSink for Sink<'_> {
-    fn answer(&mut self, client: SocketAddr, wire: &[u8]) {
-        send_or_record(self.sock, wire, client);
+    fn answer(&mut self, asker: &Asker, wire: &[u8]) {
+        if !wire.is_empty() {
+            send_or_record(self.sock, wire, asker.src);
+        }
     }
 
-    fn hold(&mut self, client: SocketAddr, packet: Box<[u8]>, received: Instant) {
+    fn hold(&mut self, asker: Asker, packet: Box<[u8]>, received: Instant) {
         hold(self.fallbacks, Held::bytes(packet.len()), || Held {
             packet,
-            src: client,
+            src: asker.src,
             received,
         });
     }

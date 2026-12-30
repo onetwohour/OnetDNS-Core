@@ -2,11 +2,10 @@ use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 
 use super::*;
-#[cfg(unix)]
-use crate::testing::echo;
-use crate::testing::{loopback_client, query_wire, server, LOOPBACK};
+use crate::testing::{
+    loopback_client, query_wire, server, unparsable, FormErr, SlowFallback, LOOPBACK,
+};
 use onetdns_core::udp::DRAIN_LIMIT;
-use onetdns_proto::{Edns, Name, Question, RecordType};
 
 struct CountingWireHandler(AtomicU64);
 
@@ -15,7 +14,7 @@ impl Handler for CountingWireHandler {
         None
     }
 
-    fn handle_udp_wire(
+    fn handle_wire(
         &self,
         _packet: &[u8],
         _ctx: &RequestCtx<'_>,
@@ -27,37 +26,14 @@ impl Handler for CountingWireHandler {
     }
 }
 
-struct FormErrHandler;
-
-impl Handler for FormErrHandler {
-    fn handle(&self, _request: &Message, _ctx: &RequestCtx<'_>) -> Option<Message> {
-        None
-    }
-
-    fn handle_unparsable(&self, packet: &[u8], _ctx: &RequestCtx<'_>) -> Option<Message> {
-        let mut response = Message::default();
-        response.header.id = u16::from_be_bytes([packet[0], packet[1]]);
-        response.header.response = true;
-        response.header.rcode = 1;
-        Some(response)
-    }
-}
-
 #[test]
 /// Without this the client gets no response, the failure RFC 8906 points out. Handler unit
 /// tests cannot see this wiring, so the worker side is checked here.
 fn an_unparsable_datagram_reaches_the_handler_instead_of_being_dropped() {
-    // A header that announces two questions but carries one.
-    let mut packet = vec![0u8; 12];
-    packet[0..2].copy_from_slice(&0x0abcu16.to_be_bytes());
-    packet[4..6].copy_from_slice(&2u16.to_be_bytes());
-    packet.extend_from_slice(&[2, b'n', b's', 0, 0, 1, 0, 1]);
-    assert!(Message::parse(&packet).is_err(), "대조군이 무효입니다");
-
     let mut writer = Writer::with_limit(SERVER_UDP_MAX);
     assert!(process_datagram(
-        &FormErrHandler,
-        &packet,
+        &FormErr,
+        &unparsable(0x0abc),
         "192.0.2.1:53000".parse().unwrap(),
         Now::read(),
         &mut writer,
@@ -100,99 +76,6 @@ fn oversized_udp_payload_is_dropped_before_the_wire_handler() {
         &mut writer,
     ));
     assert_eq!(handler.0.load(Ordering::Relaxed), 1);
-}
-
-#[test]
-fn truncated_response_never_exceeds_negotiated_udp_limit() {
-    let mut request = Message::default();
-    request.header.id = 7;
-    for index in 0..40 {
-        request.questions.push(Question {
-            name: Name::from_str(&format!(
-                "question-{index:02}-aaaaaaaaaaaaaaaa.unique-{index:02}-bbbbbbbbbbbbbbbb"
-            ))
-            .unwrap(),
-            qtype: RecordType::A,
-            qclass: onetdns_proto::DnsClass::IN,
-        });
-    }
-    let mut response = request.clone();
-    response.header.response = true;
-    response.answers = Vec::new();
-    let mut writer = Writer::with_limit(SERVER_UDP_MAX);
-    let wire = encode_limited(&request, &response, &mut writer);
-
-    assert!(wire.len() <= 512);
-    let parsed = Message::parse(wire).unwrap();
-    assert!(parsed.header.truncated);
-    assert!(parsed.questions.is_empty(), "과대 question section 제거");
-}
-
-#[test]
-fn a_response_that_fits_goes_out_whole() {
-    let request = Message::query(5, Name::from_str("fits.example").unwrap(), RecordType::A);
-    let mut response = request.clone();
-    response.header.response = true;
-    let mut writer = Writer::with_limit(SERVER_UDP_MAX);
-    let wire = encode_limited(&request, &response, &mut writer);
-    assert_eq!(wire, response.try_encode().unwrap());
-}
-
-#[test]
-fn truncated_response_preserves_small_opt() {
-    let mut request = Message::query(9, Name::from_str("large.example").unwrap(), RecordType::A);
-    request.additionals.push(
-        Edns {
-            udp_payload: 1232,
-            dnssec_ok: true,
-            ..Default::default()
-        }
-        .try_to_record()
-        .unwrap(),
-    );
-    let mut response = request.clone();
-    response.header.response = true;
-    response.header.truncated = false;
-    response.additionals.push(onetdns_proto::Record::new(
-        Name::root(),
-        0,
-        onetdns_proto::RData::Unknown(16, vec![0; 2000]),
-    ));
-    let mut writer = Writer::with_limit(SERVER_UDP_MAX);
-    encode_limited(&request, &response, &mut writer);
-
-    assert!(writer.buf.len() <= 1232);
-    let parsed = Message::parse(&writer.buf).unwrap();
-    assert!(parsed.header.truncated);
-    assert!(parsed.opt().is_some(), "작은 OPT 협상 정보 유지");
-}
-
-#[test]
-/// The SERVFAIL keeps the RA the handler set, since it says what the server offers.
-fn invalid_internal_response_never_emits_an_empty_datagram() {
-    let request = Message::query(
-        11,
-        Name::from_str("invalid.example").unwrap(),
-        RecordType::A,
-    );
-    for recursion_available in [false, true] {
-        let mut response = request.clone();
-        response.header.response = true;
-        response.header.recursion_available = recursion_available;
-        response.header.rcode = 0x1fff;
-        let mut writer = Writer::with_limit(SERVER_UDP_MAX);
-
-        let wire = encode_limited(&request, &response, &mut writer);
-
-        assert!(wire.len() <= 512);
-        let parsed = Message::parse(wire).unwrap();
-        assert!(parsed.header.response && !parsed.header.truncated);
-        assert_eq!(parsed.header.rcode, onetdns_proto::ResponseCode::ServFail.0);
-        assert_eq!(
-            parsed.header.recursion_available, recursion_available,
-            "the SERVFAIL changed RA"
-        );
-    }
 }
 
 thread_local! {
@@ -254,7 +137,7 @@ fn a_stop_wakes_the_spares_waiting_for_work() {
         );
         std::thread::sleep(Duration::from_millis(1));
     }
-    let stopping = std::thread::spawn(move || server.shutdown());
+    let stopping = std::thread::spawn(move || drop(server));
     let deadline = Instant::now() + Duration::from_secs(5);
     while !stopping.is_finished() {
         assert!(
@@ -262,68 +145,6 @@ fn a_stop_wakes_the_spares_waiting_for_work() {
             "멈춤 신호가 일을 기다리는 예비 워커에 닿지 않았습니다"
         );
         std::thread::sleep(Duration::from_millis(1));
-    }
-}
-
-/// Waits on `slow.example` until `open` is called, as on an upstream, and answers the rest at
-/// once. Its lane leaves `slow.example` to the synchronous path and answers the rest.
-#[derive(Default)]
-struct SlowFallback {
-    open: std::sync::Mutex<bool>,
-    opened: std::sync::Condvar,
-    /// Slow queries that began to wait.
-    entered: std::sync::atomic::AtomicUsize,
-}
-
-impl SlowFallback {
-    fn open(&self) {
-        *self.open.lock().unwrap() = true;
-        self.opened.notify_all();
-    }
-}
-
-fn is_slow(packet: &[u8]) -> bool {
-    packet.windows(5).any(|label| label == b"\x04slow")
-}
-
-impl Handler for SlowFallback {
-    fn handle(&self, request: &Message, ctx: &RequestCtx<'_>) -> Option<Message> {
-        if ctx.raw.is_some_and(is_slow) {
-            self.entered.fetch_add(1, Ordering::SeqCst);
-            let open = self.open.lock().unwrap();
-            let wait = std::time::Duration::from_secs(5);
-            drop(self.opened.wait_timeout_while(open, wait, |open| !*open));
-        }
-        let mut response = request.clone();
-        response.header.response = true;
-        Some(response)
-    }
-
-    #[cfg(unix)]
-    fn reactor_active(&self) -> bool {
-        true
-    }
-
-    #[cfg(unix)]
-    fn lane<'a>(&'a self, _: &'a onetdns_core::poll::Poller) -> Box<dyn crate::Lane + 'a> {
-        Box::new(self)
-    }
-}
-
-#[cfg(unix)]
-impl crate::Lane for &SlowFallback {
-    fn submit(
-        &mut self,
-        packet: &[u8],
-        _ctx: &RequestCtx<'_>,
-        _received: Instant,
-        _now: Now,
-        out: &mut Writer,
-    ) -> crate::LaneDisposition {
-        if is_slow(packet) {
-            return crate::LaneDisposition::Fallback;
-        }
-        echo(packet, out)
     }
 }
 
@@ -348,7 +169,7 @@ fn a_slow_query_leaves_the_socket_answering() {
         let first = answered();
         handler.open();
         let second = answered();
-        server.shutdown();
+        drop(server);
         assert_eq!(
             first,
             Some(2),
@@ -553,7 +374,7 @@ fn a_reader_resolving_what_it_held_is_left_behind() {
         }
         let dropped = fallbacks_dropped();
         let stopped = Instant::now();
-        server.shutdown();
+        drop(server);
         let took = stopped.elapsed();
         let rebound = onetdns_core::udp::bind(addr);
         handler.open();
@@ -603,7 +424,7 @@ fn a_spare_resolving_past_the_drain_deadline_is_left_behind() {
         }
         let dropped = fallbacks_dropped();
         let stopped = Instant::now();
-        server.shutdown();
+        drop(server);
         let took = stopped.elapsed();
         let rebound = onetdns_core::udp::bind(addr);
         handler.open();

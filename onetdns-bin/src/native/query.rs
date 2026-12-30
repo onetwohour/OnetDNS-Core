@@ -1036,7 +1036,6 @@ pub(super) struct Resolved<'r> {
     nameserver: Option<FilterVerdict>,
 }
 
-#[cfg(unix)]
 impl<'r> Resolved<'r> {
     pub(super) fn new(
         response: Message,
@@ -1176,8 +1175,8 @@ pub(crate) fn base_edns(request: &Message, buffer: EdnsBuffer) -> Edns {
     edns
 }
 
-/// The OPT of the answer to `request`: what `negotiate_edns` settles, with the server cookie and
-/// name server ID it asks for. `Err` is the response to a request that gets no other.
+/// The OPT of the answer to `request`: what `negotiate_edns` settles, with the idle timeout, server
+/// cookie and name server ID it asks for. `Err` is the response to a request that gets no other.
 pub(crate) fn answer_edns(
     f: &NativeFeatures,
     request: &Message,
@@ -1189,6 +1188,12 @@ pub(crate) fn answer_edns(
             .find(|&(sent, _)| sent == code)
             .map(|(_, data)| data)
     };
+    let kept_open = matches!(client.transport, Transport::Do53Tcp | Transport::DoT);
+    if let (true, Some(edns), Some(timeout)) = (kept_open, &mut edns, f.tcp_keepalive_100ms) {
+        if sent(onetdns_proto::EDNS_TCP_KEEPALIVE).is_some() {
+            edns.set_tcp_keepalive(timeout);
+        }
+    }
     if let Some(keeper) = &f.cookies.keeper {
         let strict = f.cookies.strict && client.transport == Transport::Do53Udp;
         match sent(OPT_COOKIE) {

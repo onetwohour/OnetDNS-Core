@@ -11,7 +11,6 @@ use crate::poll::{handle, Handle, Interest, Poller, Watch};
 
 /// A UDP socket on a random port, watched by a poller. Its reads do not block.
 pub struct Udp {
-    /// Before the socket, so the poller lets go of it first.
     watch: Watch,
     socket: Socket<UdpSocket>,
     source: SocketAddr,

@@ -330,7 +330,7 @@ fn the_holders_together_keep_at_most_half() {
         DnscryptKeys,
         ExtraWorkers,
         SharedCacheWrites,
-        FirstFrames,
+        Connections,
         ControlRequests,
         DohRequests,
         UpstreamResponses,

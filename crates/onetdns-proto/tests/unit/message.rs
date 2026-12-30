@@ -147,16 +147,11 @@ mod edns_option {
     }
 
     #[test]
-    fn tcp_keepalive_attaches_option() {
-        let mut m = Message::query(1, Name::from_str("x.test").unwrap(), RecordType::A);
-        m.set_tcp_keepalive(100).unwrap();
-        let edns = Edns::from_record(m.opt().unwrap()).unwrap();
-        let kv = edns
-            .options
-            .iter()
-            .find(|(c, _)| *c == EDNS_TCP_KEEPALIVE)
-            .unwrap();
-        assert_eq!(kv.1, vec![0x00, 0x64]);
+    fn a_tcp_keepalive_takes_the_place_of_the_one_before() {
+        let mut edns = Edns::default();
+        edns.set_tcp_keepalive(7);
+        edns.set_tcp_keepalive(100);
+        assert_eq!(edns.options, [(EDNS_TCP_KEEPALIVE, vec![0x00, 0x64])]);
     }
 
     #[test]

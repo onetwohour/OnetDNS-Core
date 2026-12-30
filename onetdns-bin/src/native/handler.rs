@@ -1,4 +1,4 @@
-//! Entry points the transports call, and the wire fast path that sends cached UDP answers without
+//! Entry points the transports call, and the wire fast path that sends cached answers without
 //! parsing.
 
 use std::cell::OnceCell;
@@ -15,7 +15,7 @@ use onetdns_core::{AclDecision, FilterVerdict, RateDecision, RateLimiter, Snapsh
 use onetdns_filter::{BlockEngine, NameKey};
 use onetdns_proto::{DnsClass, Labels, Message, RecordType as ApRt, ResponseCode};
 use onetdns_runtime::{
-    Handler, RequestCtx, Transmit, Transport as RtTransport, WireDisposition as Wire,
+    encode_for, max_udp, Handler, RequestCtx, Transmit, WireDisposition as Wire,
 };
 
 use crate::native::observe::note_dropped;
@@ -67,14 +67,14 @@ impl Handler for NativeServer {
         true
     }
 
-    /// The timeout `postprocess` advertises in EDNS TCP Keepalive.
+    /// The timeout `answer_edns` advertises in EDNS TCP Keepalive.
     fn stream_idle_timeout(&self) -> Option<std::time::Duration> {
         let timeout = self.features.load().tcp_keepalive_100ms?;
         Some(std::time::Duration::from_millis(u64::from(timeout) * 100))
     }
 
     /// Tries the fast path before parsing.
-    fn handle_udp_wire(
+    fn handle_wire(
         &self,
         packet: &[u8],
         ctx: &RequestCtx,
@@ -88,7 +88,7 @@ impl Handler for NativeServer {
         }
     }
 
-    fn handle_udp_wire_local(
+    fn handle_wire_local(
         &self,
         packet: &[u8],
         ctx: &RequestCtx,
@@ -96,18 +96,6 @@ impl Handler for NativeServer {
         now: onetdns_runtime::Now,
     ) -> Wire {
         self.wire_local(&WirePacket::new(packet, &self.features), ctx, out, now)
-    }
-
-    /// Tries the authority fast path before parsing.
-    fn handle_tcp_wire(
-        &self,
-        packet: &[u8],
-        ctx: &RequestCtx,
-        out: &mut onetdns_proto::Writer,
-        now: onetdns_runtime::Now,
-    ) -> Wire {
-        let packet = WirePacket::new(packet, &self.features);
-        self.authority_wire_dispatch(&packet, ctx, out, now.instant)
     }
 
     fn handle_preencoded_stream(
@@ -129,12 +117,10 @@ impl Handler for NativeServer {
         })
     }
 
-    #[cfg(unix)]
     fn reactor_active(&self) -> bool {
         self.features.lanes_hint().reactor && self.features.load().reactor_resolves()
     }
 
-    #[cfg(unix)]
     fn lane<'a>(
         &'a self,
         poller: &'a onetdns_core::poll::Poller,
@@ -198,7 +184,7 @@ impl Handler for NativeServer {
     }
 }
 
-/// A datagram on its way through the fast paths, which share its scan, one feature set and what the
+/// A query on its way through the fast paths, which share its scan, one feature set and what the
 /// filter said. Each is made by the first path that needs it.
 pub(crate) struct WirePacket<'a> {
     pub(crate) bytes: &'a [u8],
@@ -271,7 +257,7 @@ impl NativeServer {
             std::ops::ControlFlow::Continue(reply) => (reply?, true),
             std::ops::ControlFlow::Break(reply) => (reply?, false),
         };
-        postprocess(features, &mut resp, request, ctx);
+        postprocess(features, &mut resp, request);
         if let Some((key, request_tsig)) = query_tsig {
             resp.additionals.retain(|record| record.rtype != ApRt(250));
             if onetdns_dnssec::tsig::sign_response_message(
@@ -395,31 +381,19 @@ impl NativeServer {
         let Some((response, completed)) = self.answer(f, &request, ctx, now.instant) else {
             return Wire::Drop;
         };
-        let negotiated = onetdns_runtime::max_udp(&request);
-        // DNSCrypt limits an answer by its query packet, which `out` is limited to, not by EDNS.
-        let limit = match ctx.transport {
-            RtTransport::DnsCryptUdp => out.limit(),
-            _ => negotiated,
-        };
-        pending.sent(onetdns_runtime::encode_within(
-            &request, &response, out, limit,
-        ));
-        if out.buf.is_empty() {
-            return Wire::Fallback;
+        let wire = encode_for(ctx.transport, &request, &response, out);
+        pending.sent(wire);
+        // Datagrams hit what is stored, so it must fit the size they negotiate.
+        if completed && wire.len() <= max_udp(&request) {
+            runtime.store_wire_response(
+                epoch,
+                scanned.key(),
+                wire,
+                f.wire_tag(filter),
+                self.events().map(|_| response.answers.as_slice()),
+                now.uptime,
+            );
         }
-        // Do53 clients hit what is stored, so it must fit the size they negotiate.
-        if !completed || out.buf.len() > negotiated {
-            return Wire::Respond;
-        }
-
-        runtime.store_wire_response(
-            epoch,
-            scanned.key(),
-            &out.buf,
-            f.wire_tag(filter),
-            self.events().map(|_| response.answers.as_slice()),
-            now.uptime,
-        );
         Wire::Respond
     }
 

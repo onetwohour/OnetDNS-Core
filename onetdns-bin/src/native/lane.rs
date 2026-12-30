@@ -1,14 +1,14 @@
-//! The lane of one UDP worker: it answers what the wire path can and keeps the other queries it can
-//! resolve in flight, without a thread waiting on any of them.
+//! The lane of one thread that reads queries: it answers what the wire path can and keeps the other
+//! queries it can resolve in flight, without a thread waiting on any of them.
 
 use std::collections::HashMap;
-use std::net::SocketAddr;
 use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
 use onetdns_control::{PendingResponse, RequestTimer};
+use onetdns_core::isolation::{catch_request, RequestPanicked};
 use onetdns_core::memory::queue_room;
 use onetdns_core::poll::{Poller, Ready};
 use onetdns_core::{
@@ -16,16 +16,17 @@ use onetdns_core::{
     Uptime,
 };
 use onetdns_filter::BlockEngine;
-use onetdns_forward::reactor::{Completion as Forwarded, ForwardReactor, Submit, Token};
+use onetdns_forward::reactor::{Completion, ForwardReactor, Submit, Token};
 use onetdns_forward::Forwarder;
 use onetdns_proto::{DnsClass, Edns, Message, RecordType, Writer};
-use onetdns_recurse::reactor::{Completion as Recursed, Reactor, SubmitOutcome};
+use onetdns_recurse::reactor::{Reactor, SubmitOutcome};
 use onetdns_runtime::{
-    Lane, LaneDisposition, LaneSink, Now, RequestCtx, Transport, WireDisposition,
+    encode_for, max_udp, Asker, Lane, LaneDisposition, LaneSink, Now, RequestCtx, Tag,
+    WireDisposition,
 };
 
 use crate::cache::wire::{scan_query, ScannedQuery};
-use crate::cache::CacheEpoch;
+use crate::cache::{CacheEpoch, CacheHandle};
 use crate::native::handler::WirePacket;
 use crate::native::query::{
     answer_edns, is_client_hop_option, strip_client_hop_edns, QueryScope, Resolved,
@@ -68,8 +69,6 @@ pub(crate) struct ServerLane<'a> {
     poller: &'a Poller,
     /// The one in force, and those it replaced that still have queries in flight.
     generations: Vec<Generation<'a>>,
-    /// Encodes the answers, keeping its buffer and compression table between them.
-    writer: Writer,
 }
 
 /// The queries in flight on one generation of the cache and resolver.
@@ -102,7 +101,7 @@ struct Client<'a> {
 }
 
 struct LaneQuery {
-    src: SocketAddr,
+    asker: Asker,
     received: Instant,
     /// Without the options that end at this server.
     request: Message,
@@ -125,6 +124,7 @@ impl Lane for ServerLane<'_> {
         &mut self,
         packet: &[u8],
         ctx: &RequestCtx<'_>,
+        tag: Tag,
         received: Instant,
         now: Now,
         out: &mut Writer,
@@ -141,7 +141,7 @@ impl Lane for ServerLane<'_> {
                 LaneDisposition::Respond
             }
             WireDisposition::Fallback => self
-                .resolve(&packet, ctx, received, now, out)
+                .resolve(&packet, ctx, tag, received, now, out)
                 .unwrap_or(LaneDisposition::Fallback),
         }
     }
@@ -167,9 +167,15 @@ impl Lane for ServerLane<'_> {
         wakes.min()
     }
 
-    fn advance(&mut self, ready: &[Ready], now: Instant, sink: &mut dyn LaneSink) {
+    fn advance(
+        &mut self,
+        ready: &[Ready],
+        now: Instant,
+        out: &mut Writer,
+        sink: &mut dyn LaneSink,
+    ) {
         for generation in &mut self.generations {
-            generation.advance(self.server, ready, now, &mut self.writer, sink);
+            generation.advance(self.server, ready, now, out, sink);
         }
         let features = self.server.features.load();
         self.generations.retain(|generation| {
@@ -185,7 +191,6 @@ impl<'a> ServerLane<'a> {
             server,
             poller,
             generations: Vec::new(),
-            writer: Writer::with_limit(onetdns_runtime::SERVER_UDP_MAX),
         }
     }
 
@@ -195,6 +200,7 @@ impl<'a> ServerLane<'a> {
         &mut self,
         packet: &WirePacket,
         ctx: &RequestCtx,
+        tag: Tag,
         received: Instant,
         now: Now,
         out: &mut Writer,
@@ -205,7 +211,7 @@ impl<'a> ServerLane<'a> {
             return None;
         }
         let runtime = features.lane_runtime.as_ref()?;
-        let mut query = server.lane_query(packet, ctx, received)?;
+        let mut query = server.lane_query(packet, ctx, tag, received)?;
         let client = query.client;
         if let Some(outcome) = runtime.cache.lane_answer(&query.request) {
             if query.may_redirect(&outcome)
@@ -278,15 +284,11 @@ impl<'a> Generation<'a> {
     }
 
     fn next_wake(&self) -> Option<Instant> {
-        self.engine.as_ref()?.next_wake()
-    }
-
-    /// Runs the engine out of its place, so that one that panics is gone.
-    fn drive<T>(&mut self, run: impl FnOnce(&mut Engine<'a>) -> T) -> Option<T> {
-        let mut engine = self.engine.take()?;
-        let result = run(&mut engine);
-        self.engine = Some(engine);
-        Some(result)
+        match &self.engine {
+            Some(engine) => engine.next_wake(),
+            // Its clients are handed over at once.
+            None => self.busy().then(Instant::now),
+        }
     }
 
     fn start(
@@ -302,7 +304,7 @@ impl<'a> Generation<'a> {
         }
         let token = self.next;
         let submit = |engine: &mut Engine| engine.submit(&query.request, token, sockets, now);
-        let submitted = self.drive(submit).unwrap_or(Submit::Rejected);
+        let submitted = drive(&mut self.engine, submit).unwrap_or(Submit::Rejected);
         match submitted {
             Submit::Accepted => {}
             Submit::Merged => query.epoch = None,
@@ -324,92 +326,85 @@ impl<'a> Generation<'a> {
         server: &NativeServer,
         ready: &[Ready],
         now: Instant,
-        writer: &mut Writer,
+        out: &mut Writer,
         sink: &mut dyn LaneSink,
     ) {
-        if self.drive(|engine| engine.advance(ready, now)).is_none() {
+        let mut waiting = Waiting {
+            clients: &mut self.clients,
+            cache: &self.runtime.cache,
+            server,
+            out,
+            sink,
+        };
+        let ran = drive(&mut self.engine, |engine| {
+            engine.advance(ready, now);
+            engine.settle(&mut waiting);
+        });
+        if ran.is_none() {
             for (_, client) in self.clients.drain() {
                 client.hand_over(server, sink);
-            }
-            return;
-        }
-        while let Some((client, outcome)) = self.next_ended() {
-            let Client { query, .. } = &client;
-            let outcome = outcome.map(|mut outcome| {
-                let cache = &self.runtime.cache;
-                cache.lane_store(query.epoch, &query.request, &mut outcome);
-                outcome
-            });
-            let Some(outcome) = outcome.filter(|outcome| !query.may_redirect(outcome)) else {
-                client.hand_over(server, sink);
-                continue;
-            };
-            let Client {
-                mut query,
-                packet,
-                permit: _permit,
-            } = client;
-            let _timer = RequestTimer::start_at(query.received);
-            if let Some(recorder) = server.events() {
-                recorder.record_cache(false);
-            }
-            let scanned = query.shared.then(|| scan_query(&packet)).flatten();
-            writer.clear();
-            server.lane_reply(&mut query, outcome, scanned.as_ref(), Uptime::now(), writer);
-            if !writer.buf.is_empty() {
-                sink.answer(query.src, &writer.buf);
             }
         }
         if let Some(room) = queue_room(self.clients.len(), self.clients.capacity()) {
             self.clients.shrink_to(room);
         }
     }
+}
 
-    /// A query that ended, with what the end of the chain would return for it, or None when only
-    /// the synchronous path can resolve it. Notes for the query log which upstream answered.
-    fn next_ended(&mut self) -> Option<(Client<'a>, Option<ResolveOutcome>)> {
-        onetdns_forward::clear_response_source();
-        match self.engine.as_deref_mut()? {
-            Engine::Recurse { recursion, reactor } => {
-                let Recursed {
-                    leader,
-                    merged,
-                    result,
-                } = reactor.done.last_mut()?;
-                let joined = merged.pop();
-                let client = self.clients.remove(&joined.unwrap_or(*leader))?;
-                let request = &client.query.request;
-                let outcome = match result {
-                    Ok(found) => {
-                        let answer = match joined {
-                            Some(_) => found.message.clone(),
-                            None => std::mem::take(&mut found.message),
-                        };
-                        recursion.outcome(request, answer, found)
-                    }
-                    Err(error) => ResolveOutcome::Failure(recurse_failure(error)),
-                };
-                if joined.is_none() {
-                    reactor.done.pop();
-                }
-                Some((client, Some(outcome)))
-            }
-            Engine::Forward { forwarder, reactor } => {
-                let (token, outcome) = match reactor.done.pop()? {
-                    Forwarded::Answer(token, answer, upstream) => {
-                        onetdns_forward::note_response_source(forwarder.label(upstream));
-                        let answer = forwarded_answer(answer);
-                        (token, Some(ResolveOutcome::Response(answer)))
-                    }
-                    Forwarded::Fail(token, error) => {
-                        let failure = forward_failure(&error);
-                        (token, Some(ResolveOutcome::Failure(failure)))
-                    }
-                    Forwarded::Retry(token) => (token, None),
-                };
-                Some((self.clients.remove(&token)?, outcome))
-            }
+/// Runs the engine out of its place, so that one that panics is gone.
+fn drive<'a, T>(
+    place: &mut Option<Box<Engine<'a>>>,
+    run: impl FnOnce(&mut Engine<'a>) -> T,
+) -> Option<T> {
+    let mut engine = place.take()?;
+    let result = run(&mut engine);
+    *place = Some(engine);
+    Some(result)
+}
+
+struct Waiting<'l, 'a> {
+    clients: &'l mut HashMap<Token, Client<'a>>,
+    cache: &'l CacheHandle,
+    server: &'l NativeServer,
+    out: &'l mut Writer,
+    sink: &'l mut dyn LaneSink,
+}
+
+impl Waiting<'_, '_> {
+    /// None from `outcome` leaves the query to the synchronous path. A panic ends this query alone.
+    fn end(&mut self, token: Token, outcome: impl FnOnce(&Message) -> Option<ResolveOutcome>) {
+        let Some(mut client) = self.clients.remove(&token) else {
+            return;
+        };
+        let answered = catch_request(|| {
+            onetdns_forward::clear_response_source();
+            let outcome = outcome(&client.query.request)?;
+            self.answer(&mut client, outcome)
+        });
+        match answered {
+            Ok(Some(())) => self.sink.answer(&client.query.asker, &self.out.buf),
+            Ok(None) => client.hand_over(self.server, self.sink),
+            Err(RequestPanicked) => self.sink.answer(&client.query.asker, &[]),
         }
+    }
+
+    /// None when only the synchronous path can finish the query.
+    fn answer(&mut self, client: &mut Client<'_>, mut outcome: ResolveOutcome) -> Option<()> {
+        let Client { query, packet, .. } = client;
+        self.cache
+            .lane_store(query.epoch, &query.request, &mut outcome);
+        if query.may_redirect(&outcome) {
+            return None;
+        }
+        let _timer = RequestTimer::start_at(query.received);
+        if let Some(recorder) = self.server.events() {
+            recorder.record_cache(false);
+        }
+        let scanned = query.shared.then(|| scan_query(packet)).flatten();
+        self.out.clear();
+        self.server
+            .lane_reply(query, outcome, scanned.as_ref(), Uptime::now(), self.out);
+        Some(())
     }
 }
 
@@ -471,6 +466,45 @@ impl<'a> Engine<'a> {
         }
     }
 
+    fn settle(&mut self, waiting: &mut Waiting<'_, '_>) {
+        match self {
+            Engine::Recurse { recursion, reactor } => {
+                for ended in reactor.done.drain(..) {
+                    let mut result = ended.result;
+                    let mut outcome = |request: &Message, last: bool| match &mut result {
+                        Ok(found) => {
+                            let answer = if last {
+                                std::mem::take(&mut found.message)
+                            } else {
+                                found.message.clone()
+                            };
+                            recursion.outcome(request, answer, found)
+                        }
+                        Err(error) => ResolveOutcome::Failure(recurse_failure(error)),
+                    };
+                    for token in ended.merged {
+                        waiting.end(token, |request| Some(outcome(request, false)));
+                    }
+                    waiting.end(ended.leader, |request| Some(outcome(request, true)));
+                }
+            }
+            Engine::Forward { forwarder, reactor } => {
+                for ended in reactor.done.drain(..) {
+                    match ended {
+                        Completion::Answer(token, answer, upstream) => waiting.end(token, |_| {
+                            onetdns_forward::note_response_source(forwarder.label(upstream));
+                            Some(ResolveOutcome::Response(forwarded_answer(answer)))
+                        }),
+                        Completion::Fail(token, error) => waiting.end(token, |_| {
+                            Some(ResolveOutcome::Failure(forward_failure(&error)))
+                        }),
+                        Completion::Retry(token) => waiting.end(token, |_| None),
+                    }
+                }
+            }
+        }
+    }
+
     fn next_wake(&self) -> Option<Instant> {
         match self {
             Engine::Recurse { reactor, .. } => reactor.next_wake(),
@@ -484,7 +518,7 @@ impl Client<'_> {
     fn hand_over(self, server: &NativeServer, sink: &mut dyn LaneSink) {
         drop(self.permit);
         server.rate_limiters.refund(&self.query.client);
-        sink.hold(self.query.src, self.packet, self.query.received);
+        sink.hold(self.query.asker, self.packet, self.query.received);
     }
 }
 
@@ -539,6 +573,7 @@ impl NativeServer {
         &self,
         packet: &WirePacket,
         ctx: &RequestCtx,
+        tag: Tag,
         received: Instant,
     ) -> Option<LaneQuery> {
         let features = packet.features();
@@ -564,7 +599,11 @@ impl NativeServer {
             None => self.filter_allowing(client, &request)?,
         };
         Some(LaneQuery {
-            src: ctx.src,
+            asker: Asker {
+                src: ctx.src,
+                transport: ctx.transport,
+                tag,
+            },
             received,
             request,
             edns,
@@ -626,15 +665,17 @@ impl NativeServer {
         let Some(mut response) = response else {
             return;
         };
-        let ctx = RequestCtx::new(query.src, Transport::Do53Udp);
-        postprocess(f, &mut response, request, &ctx);
-        pending.sent(onetdns_runtime::encode_limited(request, &response, out));
+        postprocess(f, &mut response, request);
+        let wire = encode_for(query.asker.transport, request, &response, out);
+        pending.sent(wire);
+        // Datagrams hit what is stored, so it must fit the size they negotiate.
+        let stored = completed && wire.len() <= max_udp(request);
         if let (true, Some(scanned), Some(epoch), Some(runtime)) =
-            (completed, scanned, query.epoch, &f.lane_runtime)
+            (stored, scanned, query.epoch, &f.lane_runtime)
         {
             let logged = self.events().map(|_| response.answers.as_slice());
             let tag = f.wire_tag(&query.filter);
-            runtime.store_wire_response(epoch, scanned.key(), &out.buf, tag, logged, now);
+            runtime.store_wire_response(epoch, scanned.key(), wire, tag, logged, now);
         }
     }
 }

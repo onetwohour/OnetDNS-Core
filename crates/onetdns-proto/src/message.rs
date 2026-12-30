@@ -499,28 +499,6 @@ impl Message {
         Ok(())
     }
 
-    /// Adds an OPT if there is none. `timeout_100ms` is the idle timeout in units of 100 ms (RFC
-    /// 7828).
-    pub fn set_tcp_keepalive(&mut self, timeout_100ms: u16) -> Result<(), ProtoError> {
-        match self
-            .additionals
-            .iter()
-            .position(|r| r.rtype == RecordType::OPT)
-        {
-            Some(idx) => {
-                let mut edns = Edns::try_from_record(&self.additionals[idx])?;
-                edns.set_tcp_keepalive(timeout_100ms);
-                self.additionals[idx] = edns.try_to_record()?;
-            }
-            None => {
-                let mut edns = Edns::default();
-                edns.set_tcp_keepalive(timeout_100ms);
-                self.additionals.push(edns.try_to_record()?);
-            }
-        }
-        Ok(())
-    }
-
     /// Adds an OPT if there is none. `option` holds FAMILY, SOURCE PREFIX-LENGTH, SCOPE
     /// PREFIX-LENGTH, and ADDRESS, raw.
     pub fn set_client_subnet(&mut self, option: Vec<u8>) -> Result<(), ProtoError> {
@@ -718,7 +696,8 @@ impl Edns {
         self.options.iter().any(|(c, _)| *c == code)
     }
 
-    /// Replaces any existing value.
+    /// Replaces any existing value. `timeout_100ms` is the idle timeout in units of 100 ms (RFC
+    /// 7828).
     pub fn set_tcp_keepalive(&mut self, timeout_100ms: u16) {
         self.options.retain(|(c, _)| *c != EDNS_TCP_KEEPALIVE);
         self.options

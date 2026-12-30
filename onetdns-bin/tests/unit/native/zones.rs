@@ -69,7 +69,7 @@ fn authoritative_wire_exact_address_is_direct_and_optional_features_fall_back() 
     let packet = request.try_encode().unwrap();
     let mut output = onetdns_proto::Writer::with_limit(1232);
     assert_eq!(
-        server.handle_udp_wire(&packet, &ctx(), &mut output, onetdns_runtime::Now::read()),
+        server.handle_wire(&packet, &ctx(), &mut output, onetdns_runtime::Now::read()),
         onetdns_runtime::WireDisposition::Respond
     );
     let response = Message::parse(&output.buf).unwrap();
@@ -91,7 +91,7 @@ fn authoritative_wire_exact_address_is_direct_and_optional_features_fall_back() 
     };
     output.clear();
     assert_eq!(
-        server.handle_tcp_wire(
+        server.handle_wire(
             &packet,
             &tcp_context,
             &mut output,
@@ -113,7 +113,7 @@ fn authoritative_wire_exact_address_is_direct_and_optional_features_fall_back() 
     let missing_packet = missing.try_encode().unwrap();
     output.clear();
     assert_eq!(
-        server.handle_udp_wire(
+        server.handle_wire(
             &missing_packet,
             &ctx(),
             &mut output,
@@ -141,7 +141,7 @@ fn authoritative_wire_exact_address_is_direct_and_optional_features_fall_back() 
     let wildcard_packet = wildcard.try_encode().unwrap();
     output.clear();
     assert_eq!(
-        server.handle_udp_wire(
+        server.handle_wire(
             &wildcard_packet,
             &ctx(),
             &mut output,
@@ -167,7 +167,7 @@ fn authoritative_wire_exact_address_is_direct_and_optional_features_fall_back() 
     let packet = with_edns.try_encode().unwrap();
     output.clear();
     assert_eq!(
-        server.handle_udp_wire(&packet, &ctx(), &mut output, onetdns_runtime::Now::read()),
+        server.handle_wire(&packet, &ctx(), &mut output, onetdns_runtime::Now::read()),
         onetdns_runtime::WireDisposition::Respond,
         "옵션 없는 EDNS 질의는 빠른 경로가 맡아야 합니다"
     );
@@ -196,7 +196,7 @@ fn authoritative_wire_exact_address_is_direct_and_optional_features_fall_back() 
     with_do.additionals.push(do_edns.try_to_record().unwrap());
     output.clear();
     assert_eq!(
-        server.handle_udp_wire(
+        server.handle_wire(
             &with_do.try_encode().unwrap(),
             &ctx(),
             &mut output,
@@ -217,7 +217,7 @@ fn authoritative_wire_exact_address_is_direct_and_optional_features_fall_back() 
         .push(padded.try_to_record().unwrap());
     output.clear();
     assert_eq!(
-        server.handle_udp_wire(
+        server.handle_wire(
             &with_option.try_encode().unwrap(),
             &ctx(),
             &mut output,
@@ -234,7 +234,7 @@ fn authoritative_wire_exact_address_is_direct_and_optional_features_fall_back() 
     small_buffer.additionals.push(tiny.try_to_record().unwrap());
     output.clear();
     assert_eq!(
-        server.handle_udp_wire(
+        server.handle_wire(
             &small_buffer.try_encode().unwrap(),
             &ctx(),
             &mut output,
@@ -248,7 +248,7 @@ fn authoritative_wire_exact_address_is_direct_and_optional_features_fall_back() 
     update_features(&server, |features| features.lanes.authority = false);
     output.clear();
     assert_eq!(
-        server.handle_udp_wire(
+        server.handle_wire(
             &wildcard_packet,
             &ctx(),
             &mut output,
@@ -258,7 +258,7 @@ fn authoritative_wire_exact_address_is_direct_and_optional_features_fall_back() 
         "권한 경로 조건이 닫히면 단순 질의도 구조적 경로가 맡아야 합니다"
     );
     assert_eq!(
-        server.handle_tcp_wire(
+        server.handle_wire(
             &wildcard_packet,
             &tcp_context,
             &mut output,
@@ -307,7 +307,7 @@ fn ddr_only_preempts_its_owner_in_the_authority_wire_lane() {
     .unwrap();
     let mut output = onetdns_proto::Writer::with_limit(1232);
     assert_eq!(
-        server.handle_udp_wire(&special, &ctx(), &mut output, onetdns_runtime::Now::read()),
+        server.handle_wire(&special, &ctx(), &mut output, onetdns_runtime::Now::read()),
         onetdns_runtime::WireDisposition::Fallback,
         "DDR 계층이 NODATA로 닫아야 할 이름을 권한 A 레코드가 가로채면 안 됩니다"
     );
@@ -320,7 +320,7 @@ fn ddr_only_preempts_its_owner_in_the_authority_wire_lane() {
     .try_encode()
     .unwrap();
     assert_eq!(
-        server.handle_udp_wire(&ordinary, &ctx(), &mut output, onetdns_runtime::Now::read()),
+        server.handle_wire(&ordinary, &ctx(), &mut output, onetdns_runtime::Now::read()),
         onetdns_runtime::WireDisposition::Respond,
         "DDR 때문에 관계없는 권한 이름까지 느린 경로로 보내면 안 됩니다"
     );
@@ -390,7 +390,7 @@ fn authority_lane_answers_ignore_settings_that_leave_it_open() {
             .push(Edns::default().try_to_record().unwrap());
         output.clear();
         assert_eq!(
-            server.handle_udp_wire(
+            server.handle_wire(
                 &request.try_encode().unwrap(),
                 &ctx(),
                 &mut output,
@@ -420,7 +420,7 @@ fn authority_lane_answers_ignore_settings_that_leave_it_open() {
     asks_nsid.additionals.push(edns.try_to_record().unwrap());
     output.clear();
     assert_eq!(
-        server.handle_udp_wire(
+        server.handle_wire(
             &asks_nsid.try_encode().unwrap(),
             &ctx(),
             &mut output,
@@ -443,7 +443,7 @@ fn authority_lane_answers_ignore_settings_that_leave_it_open() {
     );
     output.clear();
     assert_eq!(
-        server.handle_udp_wire(
+        server.handle_wire(
             &challenge.try_encode().unwrap(),
             &ctx(),
             &mut output,
@@ -554,7 +554,7 @@ fn bench_authoritative_exact_wire_vs_structured_path() {
         output: &mut onetdns_proto::Writer,
         now: onetdns_runtime::Now,
     ) {
-        if server.handle_udp_wire(packet, context, output, now)
+        if server.handle_wire(packet, context, output, now)
             == onetdns_runtime::WireDisposition::Fallback
         {
             let request = Message::parse(packet).unwrap();
@@ -699,7 +699,7 @@ fn authority_wire_survives_limiter_activating_mid_dispatch() {
     // The limiter came on after being seen off, so no client was built. This must fall back rather
     // than panic; falling back is always correct.
     assert_eq!(
-        server.handle_udp_wire(&packet, &ctx(), &mut output, onetdns_runtime::Now::read()),
+        server.handle_wire(&packet, &ctx(), &mut output, onetdns_runtime::Now::read()),
         onetdns_runtime::WireDisposition::Fallback
     );
     assert!(
@@ -1039,7 +1039,7 @@ fn authority_wire_answers_are_recorded_like_the_structured_path() {
         output.clear();
         server.features.take_test_loads();
         assert_eq!(
-            server.handle_udp_wire(&request.try_encode().unwrap(), &ctx(), &mut output, arrived),
+            server.handle_wire(&request.try_encode().unwrap(), &ctx(), &mut output, arrived),
             onetdns_runtime::WireDisposition::Respond,
             "{name}은 무할당 경로가 맡아야 합니다"
         );
@@ -1379,7 +1379,7 @@ fn ra_follows_whether_the_server_offers_recursion() {
         }));
         let mut fast = onetdns_proto::Writer::with_limit(1232);
         assert_eq!(
-            srv.handle_udp_wire(&address, &ctx(), &mut fast, onetdns_runtime::Now::read()),
+            srv.handle_wire(&address, &ctx(), &mut fast, onetdns_runtime::Now::read()),
             onetdns_runtime::WireDisposition::Respond,
             "대조군이 무효입니다: 권한 빠른 경로가 답해야 합니다"
         );

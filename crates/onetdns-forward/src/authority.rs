@@ -25,7 +25,6 @@ pub(crate) fn server_table_bytes() -> usize {
 /// poller; call it again once its socket is ready or `wake_by` comes. The request goes out with its
 /// own ID.
 pub struct AuthorityExchange {
-    /// Before the connection, so the poller lets go of its socket first.
     watch: Watch,
     connection: Connection,
 }

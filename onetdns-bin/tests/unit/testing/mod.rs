@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use onetdns_core::test_sockets::udp_server;
 use onetdns_core::MutexExt;
 use onetdns_proto::{Message, RData, Record};
-use onetdns_runtime::TcpDrop;
+use onetdns_runtime::stream::TcpDrop;
 
 /// How many failed queries a load describes; the rest are only counted.
 const DESCRIBED_FAILURES: usize = 8;

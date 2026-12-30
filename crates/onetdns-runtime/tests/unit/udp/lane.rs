@@ -1,222 +1,21 @@
 use std::sync::atomic::{AtomicBool, AtomicUsize};
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 
 use onetdns_proto::Message;
 
 use super::*;
-use crate::testing::{config, echo, loopback_client, query_wire, server, LOOPBACK};
+use crate::testing::{
+    config, echo, id, loopback_client, query_wire, response_to, seen, server, wait_until, Finish,
+    Script, LOOPBACK,
+};
 use crate::udp::{fallbacks, fallbacks_dropped};
-use crate::{RequestCtx, Transmit};
-
-/// How often a busy lane asks to be driven.
-const TICK: Duration = Duration::from_millis(10);
-
-const SIDE: u32 = 7;
-
-#[derive(Clone, Copy, PartialEq)]
-enum Finish {
-    Never,
-    Answer,
-    GiveBack,
-}
-
-/// Queries by ID, with when each was received.
-type Seen = Mutex<Vec<(u16, Instant)>>;
-
-/// Answers `hit.example` at once, panics on `panic.example`, and has its lane do with the rest what
-/// the test tells it to.
-struct Script {
-    active: AtomicBool,
-    /// Queries it takes at once.
-    room: AtomicUsize,
-    crash: AtomicBool,
-    finish: Mutex<Finish>,
-    /// Lanes watch it, and answer what they hold once it is written to.
-    side: Option<UdpSocket>,
-    opened: AtomicUsize,
-    closed: AtomicUsize,
-    rounds: AtomicUsize,
-    /// Events that belong to no socket of the lane.
-    strays: AtomicUsize,
-    full: Seen,
-    taken: Seen,
-    /// What the synchronous path resolved.
-    resolved: Seen,
-}
-
-impl Script {
-    fn new(finish: Finish) -> Self {
-        Self {
-            active: AtomicBool::new(true),
-            room: AtomicUsize::new(usize::MAX),
-            crash: AtomicBool::new(false),
-            finish: Mutex::new(finish),
-            side: None,
-            opened: AtomicUsize::new(0),
-            closed: AtomicUsize::new(0),
-            rounds: AtomicUsize::new(0),
-            strays: AtomicUsize::new(0),
-            full: Seen::default(),
-            taken: Seen::default(),
-            resolved: Seen::default(),
-        }
-    }
-
-    fn finish(&self, finish: Finish) {
-        *self.finish.lock().unwrap() = finish;
-    }
-
-    fn rounds(&self) -> usize {
-        self.rounds.load(Ordering::SeqCst)
-    }
-}
-
-fn seen(queries: &Seen) -> Vec<(u16, Instant)> {
-    queries.lock().unwrap().clone()
-}
-
-fn wait_until(failure: &str, done: impl Fn() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !done() {
-        assert!(Instant::now() < deadline, "{failure}");
-        std::thread::sleep(Duration::from_millis(1));
-    }
-}
-
-fn id(packet: &[u8]) -> u16 {
-    u16::from_be_bytes([packet[0], packet[1]])
-}
-
-fn asks(packet: &[u8], label: &[u8]) -> bool {
-    packet.windows(label.len()).any(|window| window == label)
-}
+use crate::{UdpConfig, UdpServer};
 
 fn answered(client: &UdpSocket) -> Option<u16> {
     let mut wire = [0u8; 512];
     let (len, _) = client.recv_from(&mut wire).ok()?;
     let message = Message::parse(&wire[..len]).ok()?;
     message.header.response.then_some(message.header.id)
-}
-
-impl Handler for Script {
-    fn handle(&self, _request: &Message, _ctx: &RequestCtx<'_>) -> Option<Message> {
-        None
-    }
-
-    fn respond(
-        &self,
-        request: &Message,
-        _ctx: &RequestCtx<'_>,
-        received: Instant,
-        out: &mut dyn Transmit,
-    ) -> bool {
-        let query = (request.header.id, received);
-        self.resolved.lock().unwrap().push(query);
-        let mut response = request.clone();
-        response.header.response = true;
-        out.send(&response).is_some()
-    }
-
-    fn reactor_active(&self) -> bool {
-        self.active.load(Ordering::SeqCst)
-    }
-
-    fn lane<'a>(&'a self, poller: &'a Poller) -> Box<dyn Lane + 'a> {
-        self.opened.fetch_add(1, Ordering::SeqCst);
-        if let Some(side) = &self.side {
-            poller.add(side, Interest::Read, SIDE).unwrap();
-        }
-        Box::new(Taken {
-            script: self,
-            queries: Vec::new(),
-            driven: Instant::now(),
-        })
-    }
-}
-
-struct Taken<'a> {
-    script: &'a Script,
-    queries: Vec<(SocketAddr, Box<[u8]>, Instant)>,
-    driven: Instant,
-}
-
-impl Drop for Taken<'_> {
-    fn drop(&mut self) {
-        self.script.closed.fetch_add(1, Ordering::SeqCst);
-    }
-}
-
-impl Lane for Taken<'_> {
-    fn submit(
-        &mut self,
-        packet: &[u8],
-        ctx: &RequestCtx<'_>,
-        received: Instant,
-        _now: Now,
-        out: &mut Writer,
-    ) -> LaneDisposition {
-        assert!(!asks(packet, b"\x05panic"), "crafted query");
-        if asks(packet, b"\x03hit") {
-            return echo(packet, out);
-        }
-        if !self.script.reactor_active() {
-            return LaneDisposition::Fallback;
-        }
-        let query = (id(packet), received);
-        if !self.has_room() {
-            self.script.full.lock().unwrap().push(query);
-            return LaneDisposition::Full;
-        }
-        self.script.taken.lock().unwrap().push(query);
-        self.queries.push((ctx.src, packet.into(), received));
-        LaneDisposition::Submitted
-    }
-
-    fn has_room(&mut self) -> bool {
-        self.queries.len() < self.script.room.load(Ordering::SeqCst)
-    }
-
-    fn busy(&self) -> bool {
-        !self.queries.is_empty()
-    }
-
-    fn next_wake(&self) -> Option<Instant> {
-        (self.busy() && self.script.side.is_none()).then(|| self.driven + TICK)
-    }
-
-    fn advance(&mut self, ready: &[Ready], now: Instant, sink: &mut dyn LaneSink) {
-        self.script.rounds.fetch_add(1, Ordering::SeqCst);
-        self.driven = now;
-        assert!(
-            !self.script.crash.swap(false, Ordering::SeqCst),
-            "crafted reply"
-        );
-        for event in ready {
-            match &self.script.side {
-                Some(side) if event.tag == SIDE => {
-                    side.recv_from(&mut [0u8; 1]).unwrap();
-                    self.script.finish(Finish::Answer);
-                }
-                _ => {
-                    self.script.strays.fetch_add(1, Ordering::SeqCst);
-                }
-            }
-        }
-        match *self.script.finish.lock().unwrap() {
-            Finish::Never => {}
-            Finish::Answer => {
-                for (client, mut packet, _) in self.queries.drain(..) {
-                    packet[2] |= 0x80;
-                    sink.answer(client, &packet);
-                }
-            }
-            Finish::GiveBack => {
-                for (client, packet, received) in self.queries.drain(..) {
-                    sink.hold(client, packet, received);
-                }
-            }
-        }
-    }
 }
 
 /// Runs `test` with a lane of `script` that only the test drives, on a socket of its own.
@@ -251,7 +50,7 @@ fn one_worker_per_socket_drives_a_lane() {
             .unwrap();
         assert_eq!(answered(&client), Some(id));
     }
-    server.shutdown();
+    drop(server);
     assert_eq!(
         script.opened.load(Ordering::SeqCst),
         1,
@@ -262,15 +61,14 @@ fn one_worker_per_socket_drives_a_lane() {
 #[test]
 fn every_handed_over_socket_is_read() {
     let script = Arc::new(Script::new(Finish::Answer));
-    let udp: Vec<UdpSocket> = (0..2)
+    let sockets: Vec<UdpSocket> = (0..2)
         .map(|_| onetdns_core::udp::bind(LOOPBACK).unwrap())
         .collect();
-    let addrs: Vec<_> = udp.iter().map(|sock| sock.local_addr().unwrap()).collect();
-    let sockets = crate::ServerSockets {
-        udp,
-        ..Default::default()
-    };
-    let server = crate::Server::serve(sockets, script.clone(), config(1, true)).unwrap();
+    let addrs: Vec<_> = sockets
+        .iter()
+        .map(|sock| sock.local_addr().unwrap())
+        .collect();
+    let server = UdpServer::serve(sockets, &script, &config(1, true)).unwrap();
     let client = loopback_client();
     for (id, addr) in (0u16..).zip(&addrs) {
         client
@@ -282,7 +80,7 @@ fn every_handed_over_socket_is_read() {
             "넘겨받은 소켓 가운데 읽지 않는 것이 있습니다"
         );
     }
-    server.shutdown();
+    drop(server);
     assert_eq!(script.opened.load(Ordering::SeqCst), 2);
 }
 
@@ -295,13 +93,14 @@ fn a_ready_socket_and_room_for_a_waiting_query_end_the_wait() {
         room: AtomicUsize::new(1),
         ..Script::new(Finish::Never)
     });
-    let config = crate::ServerConfig {
+    let config = UdpConfig {
         poll_interval: Duration::from_secs(1),
         ..config(1, true)
     };
-    let server = crate::Server::bind(LOOPBACK, script.clone(), config).unwrap();
+    let socket = onetdns_core::udp::bind(LOOPBACK).unwrap();
+    let server = UdpServer::serve(vec![socket], &script, &config).unwrap();
     let client = loopback_client();
-    let addr = server.udp_addr().unwrap();
+    let addr = server.addr();
     for (id, seen_by) in [(3, &script.taken), (4, &script.full)] {
         client
             .send_to(&query_wire(id, "miss.example"), addr)
@@ -322,7 +121,7 @@ fn a_ready_socket_and_room_for_a_waiting_query_end_the_wait() {
             "{ready} {took:?} 뒤에야 답했습니다"
         );
     }
-    server.shutdown();
+    drop(server);
     assert_eq!(
         script.strays.load(Ordering::SeqCst),
         0,
@@ -345,7 +144,7 @@ fn a_panic_in_the_lane_spares_the_socket() {
         .send_to(&query_wire(2, "miss.example"), addr)
         .unwrap();
     let answer = answered(&client);
-    server.shutdown();
+    drop(server);
     assert_eq!(answer, Some(2), "패닉 뒤에 소켓이 답하지 않았습니다");
 }
 
@@ -375,7 +174,7 @@ fn a_full_lane_answers_the_rest_and_then_takes_the_newest_first() {
 
     script.room.store(usize::MAX, Ordering::SeqCst);
     let answers: Vec<_> = (0..3).map(|_| answered(&client)).collect();
-    server.shutdown();
+    drop(server);
     assert_eq!(answers, [Some(3), Some(2), Some(1)]);
     let mut full = seen(&script.full);
     full.reverse();
@@ -420,13 +219,26 @@ fn a_query_the_lane_gives_back_is_resolved_by_a_spare() {
         .send_to(&query_wire(7, "miss.example"), addr)
         .unwrap();
     let answer = answered(&client);
-    server.shutdown();
+    drop(server);
     assert_eq!(answer, Some(7), "레인이 돌려준 질의에 답하지 않았습니다");
     assert_eq!(
         seen(&script.resolved),
         seen(&script.taken),
         "예비 워커가 푼 질의의 받은 시각이 바뀌었습니다"
     );
+}
+
+#[test]
+fn a_query_the_lane_drops_gets_no_datagram() {
+    let script = Arc::new(Script::new(Finish::Drop));
+    let (_server, client, addr) = server(script.clone(), 1, true);
+    let ask = |id, name| client.send_to(&query_wire(id, name), addr).unwrap();
+    ask(1, "miss.example");
+    wait_until("레인이 질의를 받지 않았습니다", || {
+        !seen(&script.taken).is_empty()
+    });
+    ask(2, "hit.example");
+    assert_eq!(answered(&client), Some(2));
 }
 
 #[test]
@@ -461,7 +273,7 @@ fn a_lane_finishes_what_it_took_once_the_reactor_is_off() {
         .send_to(&query_wire(3, "miss.example"), addr)
         .unwrap();
     assert_eq!(answered(&client), Some(3));
-    server.shutdown();
+    drop(server);
     assert_eq!(seen(&script.taken).len(), 1);
 }
 
@@ -469,7 +281,7 @@ fn a_lane_finishes_what_it_took_once_the_reactor_is_off() {
 fn every_worker_reads_again_once_the_reactor_is_off() {
     let script = Arc::new(Script::new(Finish::Answer));
     let (server, _, _) = server(script.clone(), 3, true);
-    let readers = || server.workers.queues[0].work().readers();
+    let readers = || server.readers();
     wait_until(
         "레인을 모는 워커만 소켓을 읽어야 합니다",
         || script.opened.load(Ordering::SeqCst) == 1 && readers() == 1,
@@ -481,7 +293,7 @@ fn every_worker_reads_again_once_the_reactor_is_off() {
         "리액터를 껐는데 소켓을 읽지 않는 워커가 있습니다",
         || readers() == 3,
     );
-    server.shutdown();
+    drop(server);
 }
 
 #[test]
@@ -498,7 +310,7 @@ fn a_stop_waits_for_the_lane_and_no_longer() {
     server.signal_stop();
     std::thread::sleep(Duration::from_millis(100));
     script.finish(Finish::Answer);
-    server.shutdown();
+    drop(server);
     let took = stopped.elapsed();
     assert_eq!(
         answered(&client),
@@ -540,4 +352,106 @@ fn a_draining_lane_leaves_new_datagrams_unread() {
             .expect("비우는 동안 온 질의를 읽어 버렸습니다");
         assert_eq!(id(&left), 2);
     });
+}
+
+struct SwitchingReactor {
+    active: AtomicBool,
+    asked: AtomicUsize,
+    submitted: AtomicUsize,
+    handled: AtomicUsize,
+}
+
+impl Handler for SwitchingReactor {
+    fn handle(&self, request: &Message, _ctx: &RequestCtx<'_>) -> Option<Message> {
+        self.handled.fetch_add(1, Ordering::SeqCst);
+        Some(response_to(request))
+    }
+
+    fn reactor_active(&self) -> bool {
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        self.active.load(Ordering::SeqCst)
+    }
+
+    fn lane<'a>(&'a self, _poller: &'a Poller) -> Box<dyn Lane + 'a> {
+        Box::new(self)
+    }
+}
+
+impl Lane for &SwitchingReactor {
+    fn submit(
+        &mut self,
+        packet: &[u8],
+        _ctx: &RequestCtx<'_>,
+        _tag: Tag,
+        _received: Instant,
+        _now: Now,
+        out: &mut Writer,
+    ) -> LaneDisposition {
+        self.submitted.fetch_add(1, Ordering::SeqCst);
+        echo(packet, out)
+    }
+}
+
+#[test]
+/// Reactor use changes when the config is replaced: reading it once at thread start would keep
+/// queries away from a reactor turned on later. A lane that left the socket non-blocking would make
+/// the synchronous loop's receives spin.
+fn udp_worker_follows_the_reactor_switch_at_runtime() {
+    let handler = Arc::new(SwitchingReactor {
+        active: AtomicBool::new(false),
+        asked: AtomicUsize::new(0),
+        submitted: AtomicUsize::new(0),
+        handled: AtomicUsize::new(0),
+    });
+    let (_server, client, addr) = server(handler.clone(), 1, true);
+    client
+        .set_read_timeout(Some(Duration::from_secs(1)))
+        .unwrap();
+    // A worker that switched loops takes effect from the next query, so keep sending until the
+    // condition holds.
+    let query_until = |failure: &str, done: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut id = 0u16;
+        while !done() {
+            assert!(Instant::now() < deadline, "{failure}");
+            id = id.wrapping_add(1);
+            client
+                .send_to(&query_wire(id, "switch.example"), addr)
+                .unwrap();
+            let _ = client.recv_from(&mut [0u8; 512]);
+        }
+    };
+
+    query_until(
+        "리액터를 끈 채로 띄운 워커가 동기 경로로 답하지 않았습니다",
+        &|| handler.handled.load(Ordering::SeqCst) > 0,
+    );
+    assert_eq!(
+        handler.submitted.load(Ordering::SeqCst),
+        0,
+        "리액터가 꺼져 있는데 질의를 리액터에 넘겼습니다"
+    );
+
+    handler.active.store(true, Ordering::SeqCst);
+    query_until(
+        "리액터를 켠 뒤에도 질의가 리액터로 가지 않았습니다",
+        &|| handler.submitted.load(Ordering::SeqCst) > 0,
+    );
+
+    handler.active.store(false, Ordering::SeqCst);
+    let handled = handler.handled.load(Ordering::SeqCst);
+    query_until(
+        "리액터를 끈 뒤에도 동기 경로로 돌아오지 않았습니다",
+        &|| handler.handled.load(Ordering::SeqCst) > handled,
+    );
+
+    // The receive timeout is 100 ms, so a pause asks only a few times; spinning would ask tens
+    // of thousands of times.
+    let asked = handler.asked.load(Ordering::SeqCst);
+    std::thread::sleep(Duration::from_millis(500));
+    let idle = handler.asked.load(Ordering::SeqCst) - asked;
+    assert!(
+        idle < 50,
+        "쉬는 동안 리액터 사용 여부를 {idle}번 물었습니다. 수신이 기다리지 않고 헛돕니다"
+    );
 }

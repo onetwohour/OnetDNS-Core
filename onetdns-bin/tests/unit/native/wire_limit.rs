@@ -30,7 +30,7 @@ fn local_within(
 ) -> (WireDisposition, onetdns_proto::Writer, usize) {
     limiter.0.store(0, Ordering::Relaxed);
     let mut out = onetdns_proto::Writer::with_limit(limit);
-    let disposition = server.handle_udp_wire_local(query, &ctx(), &mut out, Now::read());
+    let disposition = server.handle_wire_local(query, &ctx(), &mut out, Now::read());
     (disposition, out, limiter.0.load(Ordering::Relaxed))
 }
 
@@ -43,7 +43,7 @@ fn a_wire_hit_over_the_writer_limit_goes_the_structured_way() {
         .unwrap();
     let mut stored = onetdns_proto::Writer::with_limit(1232);
     assert_eq!(
-        server.handle_udp_wire(&query, &ctx(), &mut stored, Now::read()),
+        server.handle_wire(&query, &ctx(), &mut stored, Now::read()),
         WireDisposition::Respond
     );
     let full = stored.buf.len();

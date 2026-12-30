@@ -245,6 +245,36 @@ fn a_closed_socket_ends_no_wait() {
 }
 
 #[test]
+fn a_watch_that_outlives_its_socket_lets_go_of_no_other() {
+    let poller = Poller::new().unwrap();
+    let open = || crate::udp::bind(([127, 0, 0, 1], 0)).unwrap();
+    let mut reused = 0;
+    for tag in 0..64 {
+        let mut watch = Watch::default();
+        let socket = {
+            let mut outliving = Watch::default();
+            let closed = open();
+            outliving
+                .follow(&poller, &closed, Interest::Read, 100)
+                .unwrap();
+            let number = handle(&closed);
+            drop(closed);
+            let socket = open();
+            watch.follow(&poller, &socket, Interest::Read, tag).unwrap();
+            reused += u32::from(handle(&socket) == number);
+            socket
+        };
+        socket.send_to(b"x", socket.local_addr().unwrap()).unwrap();
+        let tags = waited(&poller, SOON).into_iter().map(|ready| ready.tag);
+        assert_eq!(tags.collect::<Vec<_>>(), [tag]);
+    }
+    assert!(
+        reused > 0,
+        "닫은 소켓의 번호가 한 번도 다시 쓰이지 않았습니다"
+    );
+}
+
+#[test]
 fn a_connection_the_peer_ended_ends_a_wait() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
@@ -254,6 +284,29 @@ fn a_connection_the_peer_ended_ends_a_wait() {
     watch.follow(&poller, &stream, Interest::Read, 5).unwrap();
     drop(peer);
     assert_eq!(waited(&poller, SOON).len(), 1);
+}
+
+#[test]
+fn a_waker_ends_waits_until_it_is_cleared() {
+    let waker = Waker::new().unwrap();
+    let poller = Poller::new().unwrap();
+    let mut watch = Watch::default();
+    watch
+        .follow(&poller, waker.socket(), Interest::Read, 6)
+        .unwrap();
+    assert_eq!(waited(&poller, Duration::ZERO), []);
+    std::thread::scope(|scope| {
+        scope.spawn(|| waker.wake());
+        assert_eq!(waited(&poller, SOON).len(), 1);
+    });
+    // On Unix more than the stream has room for. Windows may still deliver some after the clear.
+    let wakes = if cfg!(unix) { 1000 } else { 1 };
+    for _ in 0..wakes {
+        waker.wake();
+    }
+    assert_eq!(waited(&poller, SOON).len(), 1);
+    waker.clear();
+    assert_eq!(waited(&poller, Duration::ZERO), []);
 }
 
 #[test]

@@ -276,7 +276,7 @@ fn pending_connection_observes_absolute_deadline() {
         server,
         peer,
         limiter.try_acquire().unwrap(),
-        limiter.first_frame_share(),
+        limiter.share(),
         AdmissionProtocol::Tls,
         Instant::now(),
     )
@@ -312,7 +312,7 @@ fn failed_admission(
         server,
         peer,
         limiter.try_acquire().unwrap(),
-        limiter.first_frame_share(),
+        limiter.share(),
         protocol,
         Instant::now() + deadline,
     )

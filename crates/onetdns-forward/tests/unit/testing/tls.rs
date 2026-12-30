@@ -27,7 +27,6 @@ pub(crate) struct TlsUpstream {
     /// Handshakes the upstream signed; a resumed one is not signed.
     pub(crate) signatures: Arc<AtomicUsize>,
     /// A message for each connection the upstream is done with.
-    #[cfg_attr(not(unix), allow(dead_code))]
     pub(crate) over: Receiver<()>,
 }
 
@@ -108,7 +107,6 @@ fn end_idle(mut stream: &TcpStream) {
 
 /// What the DoT upstream does with the queries on a connection.
 #[derive(Clone, Copy)]
-#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) enum Script {
     /// Answers each query as it comes.
     Each,
@@ -130,7 +128,6 @@ pub(crate) fn dot_upstream(ip: Ipv4Addr, script: Script) -> TlsUpstream {
 }
 
 /// What the DoH upstream sends back for a query.
-#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) enum DohReply {
     Answer(Message),
     /// An HTTP status and no message.
@@ -189,7 +186,6 @@ pub(crate) fn doh_upstream(
 
 /// A DoH upstream whose first connection refuses every request with REFUSED_STREAM and stays up,
 /// as a server at its stream limit does; later connections answer with an A record of `address`.
-#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) fn stream_refusing_doh_upstream(address: Ipv4Addr) -> TlsUpstream {
     let opened = AtomicUsize::new(0);
     tls_upstream(b"h2", move |conn, stream| {
@@ -208,7 +204,6 @@ pub(crate) fn stream_refusing_doh_upstream(address: Ipv4Addr) -> TlsUpstream {
 }
 
 /// Speaks enough HTTP/2 to refuse each request stream, and answers pings so the link stays up.
-#[cfg_attr(not(unix), allow(dead_code))]
 fn refuse_streams(stream: &mut (impl Read + Write)) {
     let mut preface = [0; 24];
     if stream.read_exact(&mut preface).is_err() {

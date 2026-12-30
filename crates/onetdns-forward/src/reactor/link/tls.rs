@@ -6,12 +6,11 @@
 
 use std::io::{ErrorKind, Read, Write};
 use std::net::TcpStream;
-use std::os::unix::net::UnixStream;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use onetdns_core::poll::{AsSocket, Interest};
+use onetdns_core::poll::{pipe, AsSocket, Interest, Pipe};
 use onetdns_http2::{H2Connection, H2Error, H2Response};
 use onetdns_tls::{RecordReader, TlsConnection, TlsSession, TrustStore, MAX_FRAGMENT};
 
@@ -52,7 +51,7 @@ enum State {
     /// A thread is making the connection. It hangs up its end of `hangup` once `opened` holds the
     /// outcome.
     Connecting {
-        hangup: UnixStream,
+        hangup: Pipe,
         opened: Receiver<Result<Connected, ForwardError>>,
     },
     Up(Box<Up>),
@@ -102,7 +101,7 @@ impl TlsConn {
     ) -> Result<Self, ForwardError> {
         let key: TlsKey = (Endpoint::Direct(server.addr), server.name.into(), scope);
         let app = App::of(server.protocol);
-        let (hangup, hung) = UnixStream::pair()?;
+        let (hangup, hung) = pipe()?;
         let (outcome, opened) = mpsc::sync_channel(1);
         let (to, forwarder, connect) = (key.clone(), forwarder.clone(), app.connect());
         let (revocation, session) = (RevocationCheck::current(), app.kept_session(&key));

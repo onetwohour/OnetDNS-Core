@@ -579,7 +579,7 @@ fn parallel_survives_dead_upstream() {
 
 #[test]
 fn e2e_runtime_plus_forwarder() {
-    use onetdns_runtime::{Handler, RequestCtx, Server, ServerConfig};
+    use onetdns_runtime::{Handler, RequestCtx, UdpConfig, UdpServer};
 
     let up = mock_udp(Ipv4Addr::new(2, 2, 2, 2));
 
@@ -595,14 +595,14 @@ fn e2e_runtime_plus_forwarder() {
     let handler = Arc::new(FwdHandler {
         fwd: Forwarder::new(vec![up], Duration::from_secs(2)),
     });
-    let cfg = ServerConfig {
+    let cfg = UdpConfig {
         pin_cores: false,
-        tcp: false,
         poll_interval: Duration::from_millis(100),
         ..Default::default()
     };
-    let server = Server::bind(([127, 0, 0, 1], 0).into(), handler, cfg).unwrap();
-    let addr = server.udp_addr().unwrap();
+    let socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
+    let server = UdpServer::serve(vec![socket], &handler, &cfg).unwrap();
+    let addr = server.addr();
 
     let client = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     client
@@ -621,7 +621,6 @@ fn e2e_runtime_plus_forwarder() {
         RData::A(ip) => assert_eq!(*ip, Ipv4Addr::new(2, 2, 2, 2)),
         _ => panic!("A 기대"),
     }
-    server.shutdown();
 }
 
 #[test]

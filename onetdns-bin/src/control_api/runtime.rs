@@ -165,7 +165,7 @@ pub(super) fn metrics_extra() -> String {
         s.push_str(&format!("onetdns_dnscrypt_dropped_total {dropped}\n"));
     }
 
-    let mut drops = onetdns_runtime::TcpDrop::ALL
+    let mut drops = onetdns_runtime::stream::TcpDrop::ALL
         .iter()
         .map(|reason| (reason.name(), reason.count()))
         .filter(|(_, count)| *count > 0)

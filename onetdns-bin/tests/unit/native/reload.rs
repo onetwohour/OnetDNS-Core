@@ -131,13 +131,13 @@ fn one_query_loads_the_feature_set_once() {
     let packet = request.try_encode().unwrap();
     let mut out = onetdns_proto::Writer::with_limit(1232);
     assert_eq!(
-        wire.handle_udp_wire(&packet, &ctx(), &mut out, onetdns_runtime::Now::read()),
+        wire.handle_wire(&packet, &ctx(), &mut out, onetdns_runtime::Now::read()),
         WireDisposition::Respond
     );
     out.clear();
     wire.features.take_test_loads();
     assert_eq!(
-        wire.handle_udp_wire(&packet, &ctx(), &mut out, onetdns_runtime::Now::read()),
+        wire.handle_wire(&packet, &ctx(), &mut out, onetdns_runtime::Now::read()),
         WireDisposition::Respond,
         "두 번째 질의는 캐시에서 답해야 합니다"
     );
@@ -154,7 +154,7 @@ fn one_query_loads_the_feature_set_once() {
     wire.features.take_test_loads();
     out.clear();
     assert_eq!(
-        wire.handle_udp_wire(&packet, &ctx(), &mut out, onetdns_runtime::Now::read()),
+        wire.handle_wire(&packet, &ctx(), &mut out, onetdns_runtime::Now::read()),
         WireDisposition::Fallback
     );
     assert_eq!(
@@ -281,7 +281,7 @@ fn lane_runtime_replacement_applies_the_new_ttl_policy() {
         .unwrap();
     let mut output = onetdns_proto::Writer::with_limit(1232);
     assert_eq!(
-        server.handle_udp_wire(&packet, &ctx(), &mut output, onetdns_runtime::Now::read()),
+        server.handle_wire(&packet, &ctx(), &mut output, onetdns_runtime::Now::read()),
         WireDisposition::Respond
     );
     assert_eq!(Message::parse(&output.buf).unwrap().answers[0].ttl, 7);
@@ -300,7 +300,7 @@ fn lane_runtime_replacement_applies_the_new_ttl_policy() {
 
     output.clear();
     assert_eq!(
-        server.handle_udp_wire(&packet, &ctx(), &mut output, onetdns_runtime::Now::read()),
+        server.handle_wire(&packet, &ctx(), &mut output, onetdns_runtime::Now::read()),
         WireDisposition::Respond
     );
     assert_eq!(

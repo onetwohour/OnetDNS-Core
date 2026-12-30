@@ -20,7 +20,6 @@ pub mod odoh;
 pub mod ohttp;
 mod opportunistic;
 mod quic;
-#[cfg(unix)]
 pub mod reactor;
 mod reply;
 mod socks5;

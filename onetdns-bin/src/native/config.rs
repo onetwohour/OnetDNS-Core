@@ -185,7 +185,7 @@ pub(crate) fn evaluate_lane_gates(cfg: &Config, facts: &LaneFacts) -> native::La
     use keys::{lane_unblocked, Lane};
     let wire = lane_unblocked(Lane::Wire, cfg, facts);
     let authority = cfg.has_zone_sources() && lane_unblocked(Lane::Authority, cfg, facts);
-    let reactor = cfg!(unix) && wire && lane_unblocked(Lane::Reactor, cfg, facts);
+    let reactor = wire && lane_unblocked(Lane::Reactor, cfg, facts);
     native::LaneGates {
         wire,
         authority,

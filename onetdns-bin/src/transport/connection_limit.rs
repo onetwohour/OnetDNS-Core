@@ -153,7 +153,7 @@ impl PendingEncryptedConnection {
             return Ok(None);
         };
         let deadline = Instant::now() + ENCRYPTED_PREFIX_TIMEOUT;
-        let share = limiter.first_frame_share();
+        let share = limiter.share();
         Self::with_deadline(stream, peer, guard, share, protocol, deadline).map(Some)
     }
 

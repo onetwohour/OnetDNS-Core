@@ -77,7 +77,6 @@ fn keep(key: &TlsKey, session: TlsSession) {
 }
 
 /// Keeps the newest session `tls` received, for this thread's next connection to `key`.
-#[cfg(unix)]
 pub(crate) fn keep_session(key: &TlsKey, tls: &mut onetdns_tls::TlsConnection) {
     if let Some(session) = tls.take_session() {
         keep(key, session);
@@ -201,7 +200,6 @@ pub(crate) fn connect_h2(
 
 /// Connects to the DoH server `key` names as [`connect_tls`] does, for a caller that runs HTTP/2
 /// itself.
-#[cfg(unix)]
 pub(crate) fn connect(
     key: &TlsKey,
     trust: &Arc<TrustStore>,

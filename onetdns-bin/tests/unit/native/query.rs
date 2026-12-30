@@ -85,7 +85,7 @@ fn lenient_cookie_keeps_plain_wire_and_handles_cookie_requests_structurally() {
     let plain = q("cookie-wire.example");
     let mut output = onetdns_proto::Writer::with_limit(1232);
     assert_eq!(
-        server.handle_udp_wire(
+        server.handle_wire(
             &plain.try_encode().unwrap(),
             &ctx(),
             &mut output,
@@ -104,7 +104,7 @@ fn lenient_cookie_keeps_plain_wire_and_handles_cookie_requests_structurally() {
         .push(edns.try_to_record().unwrap());
     output.clear();
     assert_eq!(
-        server.handle_udp_wire(
+        server.handle_wire(
             &cookie_request.try_encode().unwrap(),
             &ctx(),
             &mut output,
@@ -201,6 +201,49 @@ fn malformed_cookie_is_formerr_that_still_carries_opt() {
         ResponseCode::FormErr.0,
         "8바이트 클라이언트 쿠키는 규격에 맞습니다"
     );
+}
+
+#[test]
+/// A datagram keeps no connection open, and HTTP and QUIC manage their own.
+fn only_a_tcp_or_dot_client_learns_how_long_an_idle_connection_stays() {
+    let features = NativeFeatures {
+        tcp_keepalive_100ms: Some(300),
+        ..NativeFeatures::default()
+    };
+    let told = |transport, options: &[(u16, Vec<u8>)]| {
+        let mut request = q("keepalive.example");
+        let edns = Edns {
+            options: options.to_vec(),
+            ..Edns::default()
+        };
+        request.additionals.push(edns.try_to_record().unwrap());
+        let client = ClientInfo {
+            source_ip: ctx().src.ip(),
+            client_id: None,
+            transport,
+            authenticated: false,
+        };
+        let edns = answer_edns(&features, &request, &client).unwrap().unwrap();
+        edns.options
+    };
+    let asking = [(onetdns_proto::EDNS_TCP_KEEPALIVE, Vec::new())];
+    let timeout = vec![(
+        onetdns_proto::EDNS_TCP_KEEPALIVE,
+        300u16.to_be_bytes().to_vec(),
+    )];
+    for transport in [Transport::Do53Tcp, Transport::DoT] {
+        assert_eq!(told(transport, &asking), timeout, "{transport:?}");
+        assert!(told(transport, &[]).is_empty(), "{transport:?}: 묻지 않음");
+    }
+    for transport in [
+        Transport::Do53Udp,
+        Transport::DoH,
+        Transport::DoH3,
+        Transport::DoQ,
+        Transport::DnsCrypt,
+    ] {
+        assert!(told(transport, &asking).is_empty(), "{transport:?}");
+    }
 }
 
 #[test]

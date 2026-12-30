@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::time::Instant;
 
-use onetdns_core::poll::{AsSocket, Interest, Poller, Watch};
+use onetdns_core::poll::{AsSocket, Interest, Poller, Watch, WAITER};
 use onetdns_proto::Message;
 
 use super::{Ask, NotAsked};
@@ -26,7 +26,7 @@ use crate::{note_upstream_connect_failure, ForwardError, Lost};
 use tls::TlsConn;
 
 /// Marks the tag of a link's socket. The rest of the tag is its index; an exchange's is its slot.
-pub(super) const LINK: u32 = 1 << (u32::BITS - 1);
+pub(super) const LINK: u32 = WAITER >> 1;
 
 /// A DoT, DoH, DoQ or DoH3 upstream asked straight at its address.
 #[derive(Clone, Copy)]

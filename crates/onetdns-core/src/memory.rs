@@ -50,8 +50,8 @@ pub enum Holder {
     ExtraWorkers,
     /// Answers waiting to be written to the shared cache.
     SharedCacheWrites,
-    /// First frames of encrypted TCP connections, read before a thread takes the connection.
-    FirstFrames,
+    /// Input, queries and output held for client TCP connections without a thread of their own.
+    Connections,
     /// Management API requests, from their first byte until they are answered.
     ControlRequests,
     /// DoH requests over TCP, from their first byte until their answers are sent.
@@ -84,7 +84,7 @@ impl Holder {
             | Self::DnscryptKeys
             | Self::ExtraWorkers
             | Self::SharedCacheWrites
-            | Self::FirstFrames
+            | Self::Connections
             | Self::ControlRequests
             | Self::DohRequests
             | Self::UpstreamResponses

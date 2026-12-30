@@ -13,7 +13,6 @@ use crate::token::TOKEN_PREFIX;
 /// Do not swap them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Transport {
-    /// The only transport the wire fast path serves.
     Do53Udp,
     Do53Tcp,
     DoT,

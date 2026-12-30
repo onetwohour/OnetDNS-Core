@@ -13,6 +13,7 @@ mod dot;
 pub(crate) mod observe;
 pub(crate) mod odoh;
 mod ohttp;
+mod plain;
 /// Connection table and receive loop shared by DoQ and DoH3.
 mod quic_listener;
 /// Global connection memory budget for DoQ and DoH3.
@@ -31,6 +32,7 @@ use onetdns_config::Config;
 use onetdns_core::fs::{read_regular, read_regular_text};
 use onetdns_core::MutexExt;
 use onetdns_forward::ohttp::GatewayKey;
+use onetdns_runtime::stream::{StreamConfig, Streams};
 use zeroize::Zeroizing;
 
 use crate::atomic_file::atomic_write_private;
@@ -40,6 +42,7 @@ use crate::{native, threads};
 use connection_limit::EncryptedTcpListener;
 use odoh::{ObliviousDoh, OdohProxy, OdohTarget};
 use ohttp::OhttpRelays;
+use plain::PlainListener;
 
 /// The HPKE key a DoH listener's oblivious `role` decrypts with, kept in `file_name` next to the
 /// config. Clients and relays cache its public half, so it must not change on restart.
@@ -459,7 +462,9 @@ pub(crate) fn tls_configs_from(
 /// New listeners all open before the old ones close; the other way around would leave a gap with
 /// nobody receiving. On Linux, SO_REUSEPORT lets the same address be opened twice.
 pub(crate) struct ListenerSet {
-    plain: Mutex<Vec<(String, onetdns_runtime::Server)>>,
+    plain: Mutex<Vec<(String, PlainListener)>>,
+    /// The loops plain DNS connections share, with their number, while a listener needs them.
+    streams: Mutex<Option<(usize, Streams)>>,
     dot: Mutex<Vec<(String, EncryptedTcpListener)>>,
     doh: Mutex<Vec<(String, EncryptedTcpListener)>>,
     doq: Mutex<Vec<(String, quic_listener::QuicListener)>>,
@@ -479,6 +484,7 @@ impl Default for ListenerSet {
     fn default() -> Self {
         Self {
             plain: Mutex::default(),
+            streams: Mutex::default(),
             dot: Mutex::default(),
             doh: Mutex::default(),
             doq: Mutex::default(),
@@ -495,12 +501,20 @@ impl Default for ListenerSet {
 /// Listeners that no longer read their sockets. Dropping them waits until the connections they
 /// accepted are idle, for at most DRAIN_LIMIT.
 pub(crate) struct Closed {
-    _plain: Vec<(String, onetdns_runtime::Server)>,
+    plain: Vec<(String, PlainListener)>,
     _dot: Vec<(String, EncryptedTcpListener)>,
     _doh: Vec<(String, EncryptedTcpListener)>,
     _doq: Vec<(String, quic_listener::QuicListener)>,
     _doh3: Vec<(String, quic_listener::QuicListener)>,
     _dnscrypt: Vec<dnscrypt::Listener>,
+}
+
+impl Drop for Closed {
+    fn drop(&mut self) {
+        for (_, listener) in &mut self.plain {
+            listener.drain();
+        }
+    }
 }
 
 impl ListenerSet {
@@ -515,8 +529,8 @@ impl ListenerSet {
     /// once none reads them. All are told before any is waited for, so their waits overlap.
     /// Connections already accepted are served until `close_all`.
     pub(crate) fn stop_reading(&self) {
-        for (_, server) in self.plain.lock_recover().iter_mut() {
-            server.signal_stop();
+        for (_, listener) in self.plain.lock_recover().iter_mut() {
+            listener.signal_stop();
         }
         for listeners in [&self.dot, &self.doh] {
             for (_, listener) in listeners.lock_recover().iter() {
@@ -527,8 +541,8 @@ impl ListenerSet {
             listener.signal_stop();
         }
         self.stop_reading_quic();
-        for (_, server) in self.plain.lock_recover().iter_mut() {
-            server.stop_reading();
+        for (_, listener) in self.plain.lock_recover().iter_mut() {
+            listener.stop_reading();
         }
         for listeners in [&self.dot, &self.doh] {
             for (_, listener) in listeners.lock_recover().iter_mut() {
@@ -546,7 +560,7 @@ impl ListenerSet {
         self.plain
             .lock_recover()
             .iter()
-            .all(|(_, server)| server.drained())
+            .all(|(_, listener)| listener.drained())
             && [&self.dot, &self.doh].iter().all(|listeners| {
                 listeners
                     .lock_recover()
@@ -585,8 +599,9 @@ impl ListenerSet {
     /// they accepted drain.
     pub(crate) fn take_all(&self) -> Closed {
         self.stop_reading();
+        self.streams.lock_recover().take();
         Closed {
-            _plain: std::mem::take(&mut *self.plain.lock_recover()),
+            plain: std::mem::take(&mut *self.plain.lock_recover()),
             _dot: std::mem::take(&mut *self.dot.lock_recover()),
             _doh: std::mem::take(&mut *self.doh.lock_recover()),
             _doq: std::mem::take(&mut *self.doq.lock_recover()),
@@ -616,16 +631,8 @@ impl ListenerSet {
     /// listeners, in this process or another, can take them over.
     pub(crate) fn export(&self) -> std::io::Result<SocketPool> {
         let mut pool = SocketPool::default();
-        for (_, server) in self.plain.lock_recover().iter() {
-            let sockets = server.sockets()?;
-            for socket in sockets.udp {
-                let addr = socket.local_addr()?;
-                pool.put(SocketRole::Do53, addr, ListeningSocket::Udp(socket));
-            }
-            for socket in sockets.tcp {
-                let addr = socket.local_addr()?;
-                pool.put(SocketRole::Do53, addr, ListeningSocket::Tcp(socket));
-            }
+        for (_, listener) in self.plain.lock_recover().iter() {
+            listener.export(&mut pool)?;
         }
         for (role, listeners) in [(SocketRole::Dot, &self.dot), (SocketRole::Doh, &self.doh)] {
             for (_, listener) in listeners.lock_recover().iter() {
@@ -649,6 +656,25 @@ impl ListenerSet {
             listener.export(&mut pool)?;
         }
         Ok(pool)
+    }
+
+    fn streams(
+        &self,
+        handler: &Arc<native::NativeServer>,
+        loops: usize,
+    ) -> std::io::Result<Streams> {
+        let mut streams = self.streams.lock_recover();
+        if let Some((_, running)) = streams.as_ref().filter(|(count, _)| *count == loops) {
+            return Ok(running.clone());
+        }
+        let config = StreamConfig {
+            loops,
+            connections: self.tcp_connections.clone(),
+            ..Default::default()
+        };
+        let started = Streams::start(handler.clone(), &config)?;
+        *streams = Some((loops, started.clone()));
+        Ok(started)
     }
 
     fn take_udp(&self, role: SocketRole, addr: SocketAddr) -> Option<UdpSocket> {
@@ -730,12 +756,12 @@ fn forget_listener(
 
 fn forget_plain(
     registry: &Arc<Mutex<Vec<(&'static str, String, String)>>>,
-    server: &onetdns_runtime::Server,
+    listener: &PlainListener,
 ) {
-    if let Some(bound) = server.udp_addr() {
+    if let Some(bound) = listener.udp_addr() {
         forget_listener(registry, "do53-udp", &bound.to_string());
     }
-    if let Some(bound) = server.tcp_addr() {
+    if let Some(bound) = listener.tcp_addr() {
         forget_listener(registry, "do53-tcp", &bound.to_string());
     }
 }
@@ -756,15 +782,15 @@ fn free_taken_ports(
                 .iter()
                 .any(|(claim, _)| onetdns_config::bind_overlap(*claim, at))
     };
-    set.plain.lock_recover().retain(|(_, server)| {
-        let freed = server
+    set.plain.lock_recover().retain(|(_, listener)| {
+        let freed = listener
             .tcp_addr()
             .is_some_and(|at| taken(&tcp, &cfg.listen, at))
-            || server
+            || listener
                 .udp_addr()
                 .is_some_and(|at| taken(&udp, &cfg.listen, at));
         if freed {
-            forget_plain(registry, server);
+            forget_plain(registry, listener);
         }
         !freed
     });
@@ -833,33 +859,16 @@ pub(crate) fn reconcile_listeners(
             continue;
         }
         // The old listener must release the port before the same address reopens; its drop waits
-        // for the workers to join.
+        // until nothing reads its sockets.
         let same_addr = format!("{addr}|");
-        plain.retain(|(have, server)| {
+        plain.retain(|(have, listener)| {
             let replaced = have.starts_with(&same_addr);
             if replaced {
-                forget_plain(registry, server);
+                forget_plain(registry, listener);
             }
             !replaced
         });
-        let server = plain_sockets(cfg, set, *addr, workers)
-            .and_then(|sockets| {
-                onetdns_runtime::Server::serve(
-                    sockets,
-                    handler.clone(),
-                    onetdns_runtime::ServerConfig {
-                        proxy_protocol: cfg.proxy_protocol_ports.contains(&addr.port()),
-                        trusted_proxies: cfg.proxy_protocol_trusted.clone(),
-                        udp: cfg.do_udp,
-                        tcp: cfg.do_tcp,
-                        udp_workers: workers,
-                        tcp_acceptors: workers,
-                        udp_reactor: true,
-                        tcp_connections: set.tcp_connections.clone(),
-                        ..Default::default()
-                    },
-                )
-            })
+        let listener = PlainListener::open(cfg, set, handler, *addr, workers)
             .map_err(|error| listener_open_error("Plain DNS", *addr, &error))?;
         onetdns_core::info!(
             event = "do53.started",
@@ -870,28 +879,34 @@ pub(crate) fn reconcile_listeners(
             backend = ?cfg.backend,
             "Listening for plain DNS"
         );
-        fresh_plain.push((key.clone(), *addr, server));
+        fresh_plain.push((key.clone(), *addr, listener));
     }
     // Old listeners close, through Drop, only after all new ones are open.
-    plain.retain(|(key, server)| {
+    plain.retain(|(key, listener)| {
         let keep = wanted_plain.iter().any(|(want, _)| want == key);
         if !keep {
-            forget_plain(registry, server);
+            forget_plain(registry, listener);
         }
         keep
     });
     // Listed once every address opened: a failure closes the ones opened before it.
     let mut entries = registry.lock_recover();
-    for (key, addr, server) in fresh_plain {
-        if let Some(bound) = server.udp_addr() {
+    for (key, addr, listener) in fresh_plain {
+        if let Some(bound) = listener.udp_addr() {
             entries.push(("do53-udp", addr.to_string(), bound.to_string()));
         }
-        if let Some(bound) = server.tcp_addr() {
+        if let Some(bound) = listener.tcp_addr() {
             entries.push(("do53-tcp", addr.to_string(), bound.to_string()));
         }
-        plain.push((key, server));
+        plain.push((key, listener));
     }
     drop(entries);
+    if plain
+        .iter()
+        .all(|(_, listener)| listener.tcp_addr().is_none())
+    {
+        set.streams.lock_recover().take();
+    }
     drop(plain);
 
     reconcile_encrypted(
@@ -904,35 +919,6 @@ pub(crate) fn reconcile_listeners(
         config_path,
         lookup,
     )
-}
-
-/// Adopted sockets first, so a socket handed over keeps the queries queued on it.
-fn plain_sockets(
-    cfg: &Config,
-    set: &ListenerSet,
-    addr: SocketAddr,
-    workers: usize,
-) -> std::io::Result<onetdns_runtime::ServerSockets> {
-    let mut sockets = onetdns_runtime::ServerSockets::default();
-    if cfg.do_udp {
-        sockets.udp = set
-            .inherited
-            .lock_recover()
-            .take_udp(SocketRole::Do53, addr);
-        if sockets.udp.is_empty() {
-            sockets.udp = onetdns_runtime::bind_udp(addr, workers)?;
-        }
-    }
-    if cfg.do_tcp {
-        sockets.tcp = set
-            .inherited
-            .lock_recover()
-            .take_tcp(SocketRole::Do53, addr);
-        if sockets.tcp.is_empty() {
-            sockets.tcp = onetdns_runtime::bind_tcp(addr, workers)?;
-        }
-    }
-    Ok(sockets)
 }
 
 fn tcp_socket(

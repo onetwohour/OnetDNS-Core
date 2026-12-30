@@ -1,7 +1,6 @@
 //! Platform-specific socket binding and CPU placement. SO_REUSEPORT is used only on Linux; other
-//! platforms duplicate one socket and let the kernel spread work among the workers, except that the
-//! Windows TCP listening socket is never duplicated. CPU placement is hard affinity on Linux, an
-//! ideal processor on Windows, and nothing elsewhere.
+//! platforms open one socket. CPU placement is hard affinity on Linux, an ideal processor on
+//! Windows, and nothing elsewhere.
 
 use std::io;
 use std::net::{SocketAddr, TcpListener, UdpSocket};
@@ -90,9 +89,9 @@ pub fn bind_udp(addr: SocketAddr, n: usize) -> io::Result<Vec<UdpSocket>> {
     Ok(vec![onetdns_core::listen::udp(addr)?])
 }
 
-/// The distinct sockets `n` TCP acceptors listen on: one per acceptor in one SO_REUSEPORT group on
-/// Linux, otherwise one. TCP has a different 4-tuple per connection, so one listener per acceptor
-/// has no UDP-style pinning problem.
+/// The distinct sockets `n` threads accept from: one each in one SO_REUSEPORT group on Linux,
+/// otherwise one. TCP has a different 4-tuple per connection, so one listener per thread has no
+/// UDP-style pinning problem.
 pub fn bind_tcp(addr: SocketAddr, n: usize) -> io::Result<Vec<TcpListener>> {
     #[cfg(target_os = "linux")]
     {
@@ -104,32 +103,7 @@ pub fn bind_tcp(addr: SocketAddr, n: usize) -> io::Result<Vec<TcpListener>> {
     }
     #[cfg(not(target_os = "linux"))]
     let _ = n;
-    let base = onetdns_core::listen::tcp(addr)?;
-    base.set_nonblocking(true)?;
-    Ok(vec![base])
-}
-
-/// Handles for the acceptors: each socket of a reuseport group once, or one socket shared by `n`
-/// acceptors.
-///
-/// On Windows the one socket is never duplicated: accepting concurrently on duplicated handles can
-/// leave a non-blocking handle asleep inside accept until a connection arrives, so that acceptor
-/// never sees shutdown and the side stopping the server waits forever on the join. Windows has no
-/// kernel distribution across handles anyway, so nothing is lost.
-pub(crate) fn acceptor_sockets(sockets: &[TcpListener], n: usize) -> io::Result<Vec<TcpListener>> {
-    if sockets.is_empty() {
-        return Err(io::Error::other("no TCP socket to serve"));
-    }
-    let n = if sockets.len() > 1 { sockets.len() } else { n };
-    #[cfg(windows)]
-    let n = n.min(1);
-    let mut listeners = Vec::with_capacity(n);
-    for idx in 0..n {
-        let listener = sockets[idx % sockets.len()].try_clone()?;
-        listener.set_nonblocking(true)?;
-        listeners.push(listener);
-    }
-    Ok(listeners)
+    Ok(vec![onetdns_core::listen::tcp(addr)?])
 }
 
 /// Does nothing where unsupported. Linux pins with hard affinity and Windows only states a
@@ -268,7 +242,6 @@ mod linux {
             if l.local_addr().ok().map(|la| la.port()) != Some(addr.port()) {
                 return Err(io::Error::other("reuseport port does not match"));
             }
-            l.set_nonblocking(true)?;
             out.push(l);
         }
         Ok(out)

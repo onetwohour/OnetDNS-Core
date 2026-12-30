@@ -3,8 +3,8 @@
 //! control, rate limits, cookies, policy, blocking, safe search, and client subnet before passing a
 //! query down the chain.
 //!
-//! Blocking happens up here, so caches below cannot skip per-client policy. Fast paths send
-//! cache-hit UDP queries without parsing and simple queries for this server's zones without
+//! Blocking happens up here, so caches below cannot skip per-client policy. Fast paths answer
+//! queries the cache has without parsing and simple queries for this server's zones without
 //! assembly; any feature that changes the response turns them off.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
@@ -25,7 +25,6 @@ mod authority;
 /// Builds query handler parts from config.
 pub(crate) mod config;
 mod handler;
-#[cfg(unix)]
 mod lane;
 mod observe;
 mod query;
@@ -61,7 +60,6 @@ const OPT_NSID: u16 = 3;
 const DDR_OWNER_WIRE: &[u8] = b"\x04_dns\x08resolver\x04arpa\x00";
 
 /// Compares case-insensitively, without allocating.
-#[cfg_attr(not(unix), allow(dead_code))]
 fn ddr_owner(name: &ApName) -> bool {
     name.as_uncompressed_wire()
         .eq_ignore_ascii_case(DDR_OWNER_WIRE)
@@ -269,7 +267,6 @@ impl NativeFeatures {
     }
 
     /// The reactor lane is open and this generation has a resolver it can drive.
-    #[cfg(unix)]
     pub(crate) fn reactor_resolves(&self) -> bool {
         self.lanes.reactor
             && self

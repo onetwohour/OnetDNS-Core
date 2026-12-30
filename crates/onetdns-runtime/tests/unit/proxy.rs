@@ -68,6 +68,18 @@ fn v2_ipv4() {
 }
 
 #[test]
+fn a_source_port_the_sender_left_at_zero_is_accepted() {
+    let client = "192.168.0.1:0".parse().unwrap();
+    let line = b"PROXY TCP4 192.168.0.1 10.0.0.1 0 53\r\n";
+    assert_eq!(addr(parse(line)), (client, line.len()));
+
+    let mut h = V2_SIG.to_vec();
+    h.extend_from_slice(&[0x21, 0x11, 0, 12]);
+    h.extend_from_slice(&[192, 168, 0, 1, 10, 0, 0, 1, 0, 0, 0, 53]);
+    assert_eq!(addr(parse(&h)), (client, h.len()));
+}
+
+#[test]
 /// TLVs can be longer than anything worth buffering; the reader skips them by the length.
 fn v2_address_is_known_before_its_tlvs_arrive() {
     let tlvs = 300u16;

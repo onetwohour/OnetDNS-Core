@@ -1,0 +1,152 @@
+//! The synchronous path of the stream transports. It may wait on an upstream, so a pool runs it.
+
+use std::sync::mpsc;
+use std::sync::Arc;
+use std::time::Instant;
+
+use onetdns_core::isolation::catch_request;
+use onetdns_core::workers::{Pool, Work};
+use onetdns_core::Uptime;
+use onetdns_proto::{Message, Writer};
+
+use super::inbox::{Event, Inbox, Then};
+use crate::{encode_for, Asker, Handler, Now, RequestCtx, Transmit, WireDisposition};
+
+pub(super) type Fallbacks = Pool<Resolve>;
+
+pub(super) struct Resolve {
+    pub handler: Arc<dyn Handler>,
+    pub inbox: Arc<Inbox>,
+}
+
+pub(super) struct Query {
+    pub packet: Box<[u8]>,
+    pub asker: Asker,
+    pub identity: Option<Box<str>>,
+    pub received: Instant,
+    /// What it takes of its connection's share until it ends.
+    pub paid: usize,
+}
+
+impl Work for Resolve {
+    type Job = Query;
+    type Local = Writer;
+
+    fn local(&self) -> Writer {
+        Writer::new()
+    }
+
+    fn run(&self, writer: &mut Writer, query: Query) {
+        self.handler.begin_round();
+        let mut reply = Reply {
+            inbox: &self.inbox,
+            asker: query.asker,
+            paid: query.paid,
+            last: Vec::new(),
+            close: true,
+        };
+        let answered = catch_request(|| self.answer(&query, writer, &mut reply));
+        reply.close = answered != Ok(true);
+        drop(reply);
+        self.handler.end_round();
+    }
+}
+
+impl Resolve {
+    /// False when the connection is to close.
+    fn answer(&self, query: &Query, writer: &mut Writer, reply: &mut Reply<'_>) -> bool {
+        let packet = &query.packet;
+        let ctx = RequestCtx {
+            src: query.asker.src,
+            transport: query.asker.transport,
+            raw: Some(packet),
+            auth_identity: query.identity.as_deref(),
+        };
+        let now = Now {
+            instant: query.received,
+            uptime: Uptime::now(),
+        };
+        writer.clear();
+        match self.handler.handle_wire(packet, &ctx, writer, now) {
+            WireDisposition::Respond => return !writer.buf.is_empty() && reply.send(&writer.buf),
+            WireDisposition::Drop => return false,
+            WireDisposition::Fallback => {}
+        }
+        let Ok(request) = Message::parse(packet) else {
+            // Its framing still marks where the next message starts, so the connection goes on.
+            let response = self.handler.handle_unparsable(packet, &ctx);
+            return response.is_none_or(|response| {
+                writer.clear();
+                response.try_encode_into(writer).is_err() || reply.send(&writer.buf)
+            });
+        };
+        let handler = &self.handler;
+        let sent =
+            handler.handle_preencoded_stream(&request, &ctx, writer, &mut |wire| reply.send(wire));
+        sent.unwrap_or_else(|| {
+            let mut out = Messages {
+                request: &request,
+                writer,
+                reply,
+            };
+            handler.handle_stream(&request, &ctx, &mut out)
+        })
+    }
+}
+
+struct Messages<'a, 'b> {
+    request: &'a Message,
+    writer: &'a mut Writer,
+    reply: &'a mut Reply<'b>,
+}
+
+impl Transmit for Messages<'_, '_> {
+    fn send(&mut self, response: &Message) -> Option<&[u8]> {
+        let transport = self.reply.asker.transport;
+        let wire = encode_for(transport, self.request, response, self.writer);
+        self.reply.send(wire).then_some(wire)
+    }
+}
+
+/// Keeps each message until the next one comes, as the last goes with the end of the query.
+struct Reply<'a> {
+    inbox: &'a Inbox,
+    asker: Asker,
+    paid: usize,
+    last: Vec<u8>,
+    close: bool,
+}
+
+impl Reply<'_> {
+    /// Waits until the message before has left, so a slow client makes a transfer hold two at most.
+    fn send(&mut self, wire: &[u8]) -> bool {
+        let before = std::mem::replace(&mut self.last, wire.to_vec());
+        if before.is_empty() {
+            return true;
+        }
+        let (more, left) = mpsc::channel();
+        self.inbox.post(Event::Answer {
+            tag: self.asker.tag,
+            wire: before,
+            then: Then::More(more),
+        });
+        let sent = left.recv().is_ok();
+        if !sent {
+            self.last = Vec::new();
+        }
+        sent
+    }
+}
+
+impl Drop for Reply<'_> {
+    fn drop(&mut self) {
+        self.inbox.post(Event::Answer {
+            tag: self.asker.tag,
+            wire: std::mem::take(&mut self.last),
+            then: Then::Done {
+                paid: self.paid,
+                close: self.close,
+            },
+        });
+    }
+}

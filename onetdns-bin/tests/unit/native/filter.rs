@@ -1248,7 +1248,7 @@ fn each_answered_query_counts_its_rule_once() {
     let wire = |name: &str| {
         let request = Message::query(0x0202, ApName::from_str(name).unwrap(), ApRt::A);
         let mut out = onetdns_proto::Writer::with_limit(1232);
-        let disposition = server.handle_udp_wire(
+        let disposition = server.handle_wire(
             &request.try_encode().unwrap(),
             &ctx(),
             &mut out,

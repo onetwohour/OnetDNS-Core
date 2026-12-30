@@ -1,11 +1,16 @@
 use super::*;
 use onetdns_config::Config;
+use onetdns_core::tcp::DRAIN_IDLE;
 use onetdns_core::test_scratch::ScratchDir;
 use onetdns_core::test_sockets::{free_addr, tcp_udp_pair};
+use onetdns_core::IpNet;
+use std::io::{Read, Write};
 use std::net::{Ipv4Addr, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::testing::{dnscrypt_resolver_key, handler_answering, QueryLoad};
+use crate::testing::{ask_tcp, dnscrypt_resolver_key, handler_answering, query, QueryLoad};
+#[cfg(target_os = "linux")]
+use crate::testing::{in_child, run_alone};
 use crate::CONFIG_FILE_NAME;
 
 struct Generation {
@@ -43,6 +48,24 @@ impl Generation {
         self.shutdown.store(true, Ordering::Release);
         self.set.close_all();
     }
+}
+
+/// A connection the server has answered a query on, sent behind `prefix`.
+fn answered_connection(addr: SocketAddr, prefix: &[u8]) -> TcpStream {
+    let mut stream = TcpStream::connect(addr).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .unwrap();
+    let query = query(1, "open.test");
+    let length = (query.len() as u16).to_be_bytes();
+    stream
+        .write_all(&[prefix, &length, &query].concat())
+        .unwrap();
+    let mut length = [0; 2];
+    stream.read_exact(&mut length).expect("답하지 않았습니다");
+    let mut answer = vec![0; usize::from(u16::from_be_bytes(length))];
+    stream.read_exact(&mut answer).unwrap();
+    stream
 }
 
 #[test]
@@ -124,7 +147,7 @@ fn stopping_many_listeners_waits_about_as_long_as_one() {
     generation.set.stop_reading();
     let stopped = stopping.elapsed();
     generation.close();
-    let poll = onetdns_runtime::ServerConfig::default().poll_interval;
+    let poll = onetdns_runtime::UdpConfig::default().poll_interval;
     assert!(
         stopped < poll * 3,
         "수신 주소 16개를 멈추는 데 하나를 멈출 때만큼만 걸려야 합니다: {stopped:?}"
@@ -134,7 +157,6 @@ fn stopping_many_listeners_waits_about_as_long_as_one() {
 #[test]
 /// Listeners that stopped reading are drained only once the connections they accepted have closed.
 fn stopped_listeners_are_drained_once_their_connections_close() {
-    use std::io::{Read, Write};
     let udp = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     let addr = udp.local_addr().unwrap();
     let Ok(tcp) = TcpListener::bind(addr) else {
@@ -151,19 +173,7 @@ fn stopped_listeners_are_drained_once_their_connections_close() {
     let generation = Generation::new(Ipv4Addr::new(192, 0, 2, 1));
     generation.open(&cfg, pool);
 
-    let mut stream = TcpStream::connect(addr).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
-    let wire = crate::testing::query(1, "drain.handover.test");
-    let mut framed = (wire.len() as u16).to_be_bytes().to_vec();
-    framed.extend_from_slice(&wire);
-    stream.write_all(&framed).unwrap();
-    let mut len = [0u8; 2];
-    stream.read_exact(&mut len).unwrap();
-    stream
-        .read_exact(&mut vec![0u8; usize::from(u16::from_be_bytes(len))])
-        .unwrap();
+    let mut stream = answered_connection(addr, b"");
     // Half a length prefix: a request has started, so the connection does not close when idle.
     stream.write_all(&[0]).unwrap();
 
@@ -177,6 +187,86 @@ fn stopped_listeners_are_drained_once_their_connections_close() {
         "수락한 연결이 닫히면 다 비웠다고 알려야 합니다",
         || generation.set.drained(),
     );
+    generation.close();
+}
+
+#[test]
+fn the_connection_loops_follow_the_workers_and_end_with_tcp() {
+    let generation = Generation::new(Ipv4Addr::new(192, 0, 2, 1));
+    let loops = || {
+        let streams = generation.set.streams.lock_recover();
+        streams.as_ref().map(|(loops, _)| *loops)
+    };
+    let mut cfg = Config {
+        listen: vec![free_addr()],
+        ..Config::default()
+    };
+    for (workers, do_tcp) in [(1, true), (2, true), (2, false), (1, true)] {
+        (cfg.workers, cfg.do_tcp) = (workers, do_tcp);
+        generation.open(&cfg, SocketPool::default());
+        assert_eq!(
+            loops(),
+            do_tcp.then_some(workers),
+            "workers {workers}, TCP {do_tcp}"
+        );
+        assert_eq!(TcpStream::connect(cfg.listen[0]).is_ok(), do_tcp);
+    }
+    generation.close();
+    assert_eq!(loops(), None);
+}
+
+#[test]
+fn a_proxied_port_answers_only_behind_a_proxy_header() {
+    let generation = Generation::new(Ipv4Addr::new(192, 0, 2, 1));
+    let addr = free_addr();
+    let cfg = Config {
+        listen: vec![addr],
+        proxy_protocol_ports: vec![addr.port()],
+        proxy_protocol_trusted: vec![IpNet::host(addr.ip())],
+        ..Config::default()
+    };
+    generation.open(&cfg, SocketPool::default());
+    assert!(ask_tcp(addr, 1, "bare.test").is_err());
+    answered_connection(addr, b"PROXY TCP4 127.0.0.1 127.0.0.1 1111 53\r\n");
+    generation.close();
+}
+
+#[test]
+fn closing_ends_once_the_open_connections_have_closed() {
+    let generation = Generation::new(Ipv4Addr::new(192, 0, 2, 1));
+    let cfg = Config {
+        listen: vec![free_addr()],
+        do_udp: false,
+        ..Config::default()
+    };
+    generation.open(&cfg, SocketPool::default());
+    let mut client = answered_connection(cfg.listen[0], b"");
+    generation.close();
+    client.set_read_timeout(Some(DRAIN_IDLE / 2)).unwrap();
+    let closed = matches!(client.read(&mut [0; 1]), Ok(0));
+    assert!(closed, "연결을 남겨 두고 돌아왔습니다");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn every_address_shares_the_connection_loops() {
+    if !in_child() {
+        return run_alone("transport::tests::every_address_shares_the_connection_loops");
+    }
+    let generation = Generation::new(Ipv4Addr::new(192, 0, 2, 1));
+    let cfg = Config {
+        listen: vec![free_addr(), free_addr()],
+        workers: 2,
+        ..Config::default()
+    };
+    generation.open(&cfg, SocketPool::default());
+    let threads = std::fs::read_dir("/proc/self/task").unwrap();
+    let names = threads.map(|thread| {
+        let name = thread.unwrap().path().join("comm");
+        std::fs::read_to_string(name).unwrap()
+    });
+    let loops = names.filter(|name| name.starts_with("onetdns-tcp-"));
+    assert_eq!(loops.count(), cfg.workers);
     generation.close();
 }
 

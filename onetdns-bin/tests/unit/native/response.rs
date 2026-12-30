@@ -494,7 +494,7 @@ fn postprocess_minimal_responses_and_padding() {
     e.options.push((onetdns_proto::EDNS_PADDING, vec![]));
     req.additionals.push(e.try_to_record().unwrap());
 
-    postprocess(&f, &mut msg, &req, &ctx());
+    postprocess(&f, &mut msg, &req);
     assert!(
         msg.authorities.is_empty(),
         "minimal-responses가 권한 섹션 제거"
@@ -512,7 +512,7 @@ fn postprocess_minimal_responses_and_padding() {
     let plain = Message::query(9, ApName::from_str("x.test").unwrap(), RecordType::A);
     f.minimal_responses = false;
     let before = msg2.try_encode().unwrap().len();
-    postprocess(&f, &mut msg2, &plain, &ctx());
+    postprocess(&f, &mut msg2, &plain);
     assert_eq!(
         msg2.try_encode().unwrap().len(),
         before,
@@ -553,7 +553,7 @@ fn minimal_responses_keep_what_the_answer_needs() {
         (ApRData::Ns(name("ns.y.test")), "위임의 NS"),
     ] {
         let mut alias = response(ApRData::Cname(name("y.test")), vec![authority]);
-        postprocess(&f, &mut alias, &request, &ctx());
+        postprocess(&f, &mut alias, &request);
         assert_eq!(
             alias.authorities.len(),
             1,
@@ -572,7 +572,7 @@ fn minimal_responses_keep_what_the_answer_needs() {
             covering(ApRt::NS),
         ],
     );
-    postprocess(&f, &mut wildcard, &request, &ctx());
+    postprocess(&f, &mut wildcard, &request);
     let kept: Vec<_> = wildcard.authorities.iter().map(is_denial_proof).collect();
     assert_eq!(kept, [true, true], "와일드카드 답의 증명만 남겨야 합니다");
 }
@@ -658,7 +658,7 @@ fn wire_store_does_not_leak_client_specific_cname_block() {
 
     let mut out = onetdns_proto::Writer::with_limit(1232);
     assert_eq!(
-        server.handle_udp_wire(
+        server.handle_wire(
             &packet,
             &blocked_ctx,
             &mut out,
@@ -670,7 +670,7 @@ fn wire_store_does_not_leak_client_specific_cname_block() {
 
     let mut out2 = onetdns_proto::Writer::with_limit(1232);
     assert_eq!(
-        server.handle_udp_wire(&packet, &ctx(), &mut out2, onetdns_runtime::Now::read()),
+        server.handle_wire(&packet, &ctx(), &mut out2, onetdns_runtime::Now::read()),
         WireDisposition::Fallback
     );
 
@@ -715,7 +715,7 @@ fn wire_store_does_not_leak_client_specific_cname_block() {
     )));
     let mut out3 = onetdns_proto::Writer::with_limit(1232);
     assert_eq!(
-        plain.handle_udp_wire(&packet, &ctx(), &mut out3, onetdns_runtime::Now::read()),
+        plain.handle_wire(&packet, &ctx(), &mut out3, onetdns_runtime::Now::read()),
         WireDisposition::Respond,
         "클라이언트별 규칙이 없으면 기존대로 wire 경로가 동작한다"
     );

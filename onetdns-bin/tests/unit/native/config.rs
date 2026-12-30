@@ -651,9 +651,8 @@ fn hot_settings_that_break_a_lane_close_that_lane() {
         recurse_opportunistic_encryption: true,
         ..base
     };
-    assert_eq!(
+    assert!(
         evaluate_lane_gates(&kept, &facts).reactor,
-        cfg!(unix),
         "레인이 스스로 지키는 설정이 리액터 레인을 닫았습니다"
     );
 }
@@ -796,9 +795,6 @@ fn cookie_secret_survives_reloads_that_keep_its_root() {
 /// Forwarding adds none of the layers only recursion adds, so their keys leave its reactor lane
 /// open; validating forwarded answers is a layer the lane would skip, so it closes the lane.
 fn the_reactor_lane_closes_only_for_layers_the_backend_adds() {
-    if !cfg!(unix) {
-        return;
-    }
     let facts = LaneFacts {
         views_present: false,
         policy_present: false,
@@ -848,7 +844,7 @@ fn the_reactor_lane_closes_only_for_layers_the_backend_adds() {
 
 #[test]
 /// DDR intercepts one special name only, so the other cache-hit and cold-miss lanes stay open.
-fn ddr_keeps_general_udp_lanes_open() {
+fn ddr_keeps_general_lanes_open() {
     let mut cfg = Config {
         backend: BackendKind::Recurse,
         cache_enabled: true,
@@ -865,10 +861,7 @@ fn ddr_keeps_general_udp_lanes_open() {
             policy_present: false,
         },
     );
-    assert!(gates.wire);
-    if cfg!(unix) {
-        assert!(gates.reactor);
-    }
+    assert!(gates.wire && gates.reactor);
 }
 
 #[test]

@@ -1,14 +1,24 @@
 use super::*;
 
-#[cfg(windows)]
 #[test]
-/// Accepting concurrently on duplicated handles can leave an acceptor asleep inside accept so
-/// the server never stops. That shows up only by chance, so the configuration that causes it is
-/// prevented.
-fn windows_tcp_listener_is_never_duplicated() {
-    let sockets = bind_tcp("127.0.0.1:0".parse().unwrap(), 22).unwrap();
-    let listeners = acceptor_sockets(&sockets, 22).unwrap();
-    assert_eq!(listeners.len(), 1);
+fn worker_count_logic() {
+    assert_eq!(worker_count(4), 4);
+    assert_eq!(worker_count(1024), 1024, "설정한 수는 그대로 써야 합니다");
+    assert_eq!(
+        worker_count(0),
+        std::thread::available_parallelism().map_or(1, |n| n.get())
+    );
+}
+
+#[test]
+fn poll_interval_is_bounded_for_public_runtime_callers() {
+    let kept = Duration::from_millis(100);
+    assert_eq!(poll_interval(Duration::ZERO), Duration::from_millis(1));
+    assert_eq!(poll_interval(kept), kept);
+    assert_eq!(
+        poll_interval(Duration::from_secs(60)),
+        Duration::from_secs(1)
+    );
 }
 
 #[test]

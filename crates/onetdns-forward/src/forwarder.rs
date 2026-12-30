@@ -164,7 +164,6 @@ impl Forwarder {
     }
 
     /// How long one query may take across all its upstreams.
-    #[cfg(unix)]
     pub(crate) fn timeout(&self) -> Duration {
         self.timeout
     }

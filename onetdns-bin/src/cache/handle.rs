@@ -229,7 +229,6 @@ impl CacheHandle {
         }
     }
 
-    #[cfg_attr(not(unix), allow(dead_code))]
     pub(crate) fn lane_answer(&self, request: &Message) -> Option<ResolveOutcome> {
         let key = NormalizedRequestKey::from_request(request)?;
         self.answer(key.as_slice(), request)
@@ -237,7 +236,6 @@ impl CacheHandle {
 
     /// Keeps what a lane resolved as the cache layer does. `epoch` is None for a query that joined
     /// a resolution in flight, whose outcome the query that started it keeps.
-    #[cfg_attr(not(unix), allow(dead_code))]
     pub(crate) fn lane_store(
         &self,
         epoch: Option<CacheEpoch>,
