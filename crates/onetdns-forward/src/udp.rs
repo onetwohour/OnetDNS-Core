@@ -8,7 +8,7 @@ use onetdns_core::upstream;
 use onetdns_proto::Message;
 
 use crate::connect::outgoing_bind;
-use crate::deadline::deadline_after;
+use crate::deadline::{deadline_after, Resend};
 use crate::tcp_query::tcp_exchange;
 use crate::{validate_response, ForwardError};
 
@@ -44,9 +44,9 @@ pub(crate) fn udp_exchange(
     tcp_exchange(upstream, wire, wire_id, request, remaining)
 }
 
-/// Sends `packet` to `dest` and returns the first datagram from `dest` that `accept` takes. The rest
-/// are dropped, so a spoofed answer cannot take the real one's place, and the loop never runs past
-/// the deadline, so a flood of them cannot extend the budget.
+/// Sends `packet` to `dest`, again each time `Resend` says so, and returns the first datagram from
+/// `dest` that `accept` takes. The rest are dropped, so a spoofed answer cannot take the real one's
+/// place, and the loop never runs past the deadline, so a flood of them cannot extend the budget.
 pub(crate) fn udp_roundtrip<T>(
     dest: SocketAddr,
     packet: &[u8],
@@ -55,12 +55,17 @@ pub(crate) fn udp_roundtrip<T>(
 ) -> Result<T, ForwardError> {
     let socket = upstream::udp(outgoing_bind(dest))?;
     socket.send_to(packet, dest)?;
+    let mut resend = Resend::new(None, Instant::now());
     loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
+        let now = Instant::now();
+        if deadline <= now {
             return Err(ForwardError::Timeout);
         }
-        socket.set_read_timeout(Some(remaining))?;
+        if resend.due(now) {
+            socket.send_to(packet, dest)?;
+        }
+        let wait = resend.at().min(deadline).saturating_duration_since(now);
+        socket.set_read_timeout(Some(wait))?;
         // Datagrams from elsewhere are dropped before paying for `accept`.
         let received = onetdns_core::udp::receive(&socket, |bytes, from| {
             (from == dest).then(|| accept(bytes)).flatten()

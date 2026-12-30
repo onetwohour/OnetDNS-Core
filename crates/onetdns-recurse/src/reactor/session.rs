@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use onetdns_core::poll::{handle, Handle};
 use onetdns_core::upstream::{Udp, UdpSockets};
-use onetdns_forward::{AuthorityExchange, EncryptedRoute, ForwardError};
+use onetdns_forward::{AuthorityExchange, EncryptedRoute, ForwardError, Resend};
 use onetdns_proto::{Message, Name, RecordType};
 
 use super::budget::QueryBudget;
@@ -38,19 +38,59 @@ struct Attempt {
     deadline: Instant,
     /// When to look at it though its socket is quiet.
     due: Instant,
-    /// None for one over the session's UDP socket.
-    connection: Option<Box<AuthorityExchange>>,
+    via: Via,
+}
+
+enum Via {
+    /// The session's UDP socket.
+    Udp(Resend),
+    Connection(Box<AuthorityExchange>),
+}
+
+/// An exchange that ended with a reply.
+struct Answered {
+    rung: Rung,
+    sent: Message,
+    /// None when it was not timed.
+    rtt: Option<Duration>,
 }
 
 impl Attempt {
     fn is_over_udp(&self) -> bool {
-        self.connection.is_none()
+        matches!(self.via, Via::Udp(_))
     }
 
     /// Whether `socket` is its connection's.
     fn waits_on(&self, socket: Handle) -> bool {
-        let connection = self.connection.as_ref();
-        connection.is_some_and(|connection| connection.waits_on(socket))
+        matches!(&self.via, Via::Connection(connection) if connection.waits_on(socket))
+    }
+
+    /// Does what is due. Some once the exchange is over.
+    fn go_on(
+        &mut self,
+        udp: &[Option<Udp>; 2],
+        place: &Place<'_, '_>,
+        now: Instant,
+    ) -> Option<Result<Message, ForwardError>> {
+        self.due = match &mut self.via {
+            Via::Udp(_) if self.deadline <= now => return Some(Err(ForwardError::Timeout)),
+            Via::Udp(resend) => {
+                if resend.due(now) {
+                    if let Err(error) = send(udp, &self.sent, self.rung.endpoint) {
+                        return Some(Err(error));
+                    }
+                }
+                resend.at().min(self.deadline)
+            }
+            Via::Connection(connection) => {
+                let result = connection.advance(&self.sent, place.udp.poller, place.tag);
+                if result.is_some() {
+                    return result;
+                }
+                connection.wake_by()
+            }
+        };
+        None
     }
 }
 
@@ -256,15 +296,10 @@ impl Session {
                     .then(|| self.step_over(r, place, now))
                     .flatten();
             };
-            match self.start_attempt(r, rung, place, now) {
-                Ok(()) => {
-                    self.ask_next_at = Some(now + r.rung_patience(rung).min(self.per_server));
-                }
-                Err(error) => {
-                    let failed = self.failed(r, rung, &error, Duration::ZERO, now);
-                    if failed.is_some() {
-                        return failed;
-                    }
+            if let Err(error) = self.start_attempt(r, rung, place, now) {
+                let failed = self.failed(r, rung, &error, Duration::ZERO, now);
+                if failed.is_some() {
+                    return failed;
                 }
             }
         }
@@ -290,35 +325,39 @@ impl Session {
         r.apply_outgoing_case(&mut sent);
         let time_left = self.budget.deadline.saturating_duration_since(now);
         let deadline = now + self.per_server.min(time_left);
-        let connection = match rung.over {
+        let usual = r.answers_within(server.ip());
+        let (via, due) = match rung.over {
             Over::Plain if over_udp => {
-                let udp = match udp {
-                    Some(udp) => udp,
-                    closed => {
-                        let source = onetdns_forward::outgoing_bind(server);
-                        let opened = place.udp.open(source, place.tag);
-                        closed.insert(opened.inspect_err(note_no_socket)?)
-                    }
-                };
-                onetdns_forward::with_query_wire(&sent, |wire| udp.send_to(wire, server))??;
-                None
+                if udp.is_none() {
+                    let source = onetdns_forward::outgoing_bind(server);
+                    let opened = place.udp.open(source, place.tag);
+                    *udp = Some(opened.inspect_err(note_no_socket)?);
+                }
+                send(&self.udp, &sent, server)?;
+                let resend = Resend::new(usual, now);
+                (Via::Udp(resend), resend.at().min(deadline))
             }
-            Over::Plain | Over::Tcp => Some(AuthorityExchange::tcp(server, &sent, deadline)?),
+            Over::Plain | Over::Tcp => {
+                let connection = AuthorityExchange::tcp(server, &sent, deadline)?;
+                (Via::Connection(Box::new(connection)), now)
+            }
             Over::Encrypted(encryption) => {
                 let route = EncryptedRoute {
                     endpoint: server,
                     encryption,
                 };
-                Some(AuthorityExchange::encrypted(route, &sent, deadline)?)
+                let connection = AuthorityExchange::encrypted(route, &sent, deadline)?;
+                (Via::Connection(Box::new(connection)), now)
             }
         };
+        self.ask_next_at = Some(now + rung.patience(usual));
         self.attempts.push(Attempt {
             rung,
             sent,
             sent_at: now,
             deadline,
-            due: if over_udp { deadline } else { now },
-            connection: connection.map(Box::new),
+            due,
+            via,
         });
         Ok(())
     }
@@ -439,18 +478,24 @@ impl Session {
                 && attempt.rung.endpoint == from
                 && onetdns_forward::validate_response(sent, &reply, Some(sent.header.id)).is_ok()
         })?;
-        let answered = self.attempts.swap_remove(at);
-        let rtt = now.saturating_duration_since(answered.sent_at);
-        let echoed = !r.caps_for_id || reply.questions == answered.sent.questions;
+        let Attempt {
+            rung,
+            sent,
+            sent_at,
+            ..
+        } = self.attempts.swap_remove(at);
+        let rtt = now.saturating_duration_since(sent_at);
+        let echoed = !r.caps_for_id || reply.questions == sent.questions;
         if echoed && !reply.header.truncated {
-            return self.on_reply(r, place, answered, reply, Some(rtt), now);
+            let rtt = Some(rtt);
+            return self.on_reply(r, place, Answered { rung, sent, rtt }, reply, now);
         }
         if echoed {
             r.record_rtt(from.ip(), rtt);
         }
         self.left.push(Rung {
             over: Over::Tcp,
-            ..answered.rung
+            ..rung
         });
         self.ask_next_at = Some(now);
         self.go_on_asking(r, place, now)
@@ -464,34 +509,31 @@ impl Session {
     ) -> Option<SessionEnd> {
         let mut at = 0;
         while let Some(attempt) = self.attempts.get_mut(at) {
-            if attempt.due > now {
+            let gone_on = (attempt.due <= now).then(|| attempt.go_on(&self.udp, place, now));
+            let Some(result) = gone_on.flatten() else {
                 at += 1;
                 continue;
-            }
-            let result = match &mut attempt.connection {
-                None => Err(ForwardError::Timeout),
-                Some(connection) => {
-                    match connection.advance(&attempt.sent, place.udp.poller, place.tag) {
-                        Some(result) => result,
-                        None => {
-                            attempt.due = connection.wake_by();
-                            at += 1;
-                            continue;
-                        }
-                    }
-                }
             };
-            let mut ended = self.attempts.swap_remove(at);
+            let Attempt {
+                rung,
+                sent,
+                sent_at,
+                deadline,
+                via,
+                ..
+            } = self.attempts.swap_remove(at);
             let mut rtt = None;
-            if let Some(connection) = ended.connection.take() {
+            if let Via::Connection(connection) = via {
                 rtt = connection.rtt();
                 connection.close(place.udp.poller, &result);
             }
             let end = match result {
-                Ok(reply) => return self.on_reply(r, place, ended, reply, rtt, now),
+                Ok(reply) => {
+                    return self.on_reply(r, place, Answered { rung, sent, rtt }, reply, now)
+                }
                 Err(error) => {
-                    let given = ended.deadline.saturating_duration_since(ended.sent_at);
-                    self.failed(r, ended.rung, &error, given, now)
+                    let given = deadline.saturating_duration_since(sent_at);
+                    self.failed(r, rung, &error, given, now)
                 }
             };
             if end.is_some() {
@@ -505,9 +547,8 @@ impl Session {
         &mut self,
         r: &Recursor,
         place: &mut Place<'_, '_>,
-        answered: Attempt,
+        answered: Answered,
         reply: Message,
-        rtt: Option<Duration>,
         now: Instant,
     ) -> Option<SessionEnd> {
         let (ip, zone) = (answered.rung.endpoint.ip(), self.walk.zone());
@@ -522,7 +563,7 @@ impl Session {
             self.ask_next_at = Some(now);
             return self.go_on_asking(r, place, now);
         }
-        match rtt {
+        match answered.rtt {
             Some(rtt) => r.infra_success(ip, zone, rtt),
             None => r.infra_answered(ip, zone),
         }
@@ -557,7 +598,8 @@ impl Session {
             let waited = now.saturating_duration_since(attempt.sent_at);
             match (over, r.opportunistic) {
                 (Over::Encrypted(encryption), Some(routes)) => {
-                    if waited >= r.rung_patience(attempt.rung) {
+                    let usual = r.answers_within(endpoint.ip());
+                    if waited >= attempt.rung.patience(usual) {
                         routes.outlasted(EncryptedRoute {
                             endpoint,
                             encryption,
@@ -565,7 +607,10 @@ impl Session {
                     }
                 }
                 _ => {
-                    let connecting = attempt.connection.and_then(|connection| connection.rtt());
+                    let connecting = match attempt.via {
+                        Via::Udp(_) => None,
+                        Via::Connection(connection) => connection.rtt(),
+                    };
                     let asked = waited.saturating_sub(connecting.unwrap_or_default());
                     r.record_rtt_at_least(endpoint.ip(), asked);
                 }
@@ -701,6 +746,13 @@ impl Session {
             sockets.close(udp);
         }
     }
+}
+
+/// Out of the one of a session's UDP sockets that reaches `server`.
+fn send(udp: &[Option<Udp>; 2], query: &Message, server: SocketAddr) -> Result<(), ForwardError> {
+    let udp = udp[family(server)].as_ref().ok_or(ForwardError::Busy)?;
+    onetdns_forward::with_query_wire(query, |wire| udp.send_to(wire, server))??;
+    Ok(())
 }
 
 /// Which of a session's UDP sockets reaches `server`.

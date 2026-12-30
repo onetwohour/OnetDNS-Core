@@ -3,6 +3,7 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
+use onetdns_core::test_sockets::udp_server;
 use onetdns_proto::{Header, Message, Name, RData, Record, RecordType, ResponseCode};
 
 use crate::walk::ZoneStep;
@@ -69,17 +70,7 @@ pub(crate) fn spawn_server(
     respond: impl Fn(&Message) -> Message + Send + 'static,
 ) -> SocketAddr {
     let addr: SocketAddr = format!("{bind_ip}:{port}").parse().unwrap();
-    let sock = onetdns_core::udp::bind(addr).unwrap();
-    let addr = sock.local_addr().unwrap();
-    std::thread::spawn(move || {
-        let mut buf = [0u8; 4096];
-        while let Ok((n, from)) = sock.recv_from(&mut buf) {
-            if let Ok(req) = Message::parse(&buf[..n]) {
-                let _ = sock.send_to(&respond(&req).try_encode().unwrap(), from);
-            }
-        }
-    });
-    addr
+    udp_server(addr, respond)
 }
 
 pub(crate) fn spawn_tcp_server(
@@ -126,27 +117,19 @@ pub(crate) fn spawn_authority(
     respond: impl Fn(&Message) -> Message + Send + Sync + 'static,
 ) -> SocketAddr {
     let respond = std::sync::Arc::new(respond);
-    let addr: SocketAddr = format!("{bind_ip}:{port}").parse().unwrap();
-    let sock = onetdns_core::udp::bind(addr).unwrap();
     let udp = respond.clone();
-    std::thread::spawn(move || {
-        let mut buf = [0u8; 4096];
-        while let Ok((n, from)) = sock.recv_from(&mut buf) {
-            let Ok(req) = Message::parse(&buf[..n]) else {
-                continue;
-            };
-            let limit = req
-                .opt()
-                .and_then(onetdns_proto::Edns::from_record)
-                .map_or(512, |edns| usize::from(edns.udp_payload).max(512));
-            let mut wire = udp(&req).try_encode().unwrap();
-            if wire.len() > limit {
-                let mut truncated = base(&req);
-                truncated.header.truncated = true;
-                wire = truncated.try_encode().unwrap();
-            }
-            let _ = sock.send_to(&wire, from);
+    let addr = spawn_server(bind_ip, port, move |req| {
+        let limit = req
+            .opt()
+            .and_then(onetdns_proto::Edns::from_record)
+            .map_or(512, |edns| usize::from(edns.udp_payload).max(512));
+        let whole = udp(req);
+        if whole.try_encode().unwrap().len() <= limit {
+            return whole;
         }
+        let mut truncated = base(req);
+        truncated.header.truncated = true;
+        truncated
     });
     spawn_tcp_server(addr, move |req| respond(req))
 }

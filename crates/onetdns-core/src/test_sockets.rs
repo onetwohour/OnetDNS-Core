@@ -2,11 +2,16 @@
 //! and without a deadline a defect that leaves both ends waiting hangs the test until the CI time
 //! limit, with nothing to say which test or why.
 
+use std::collections::HashMap;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::LazyLock;
+#[cfg(unix)]
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
+
+use onetdns_proto::Message;
 
 use crate::upstream;
 
@@ -40,6 +45,35 @@ pub fn answer_once(response: &'static [u8]) -> SocketAddr {
             let _ = stream.write_all(response);
         }
         while stream.read(&mut request).is_ok_and(|read| read > 0) {}
+    });
+    addr
+}
+
+/// A DNS server over UDP, silent where `respond` gives None. A query sent again gets the answer it
+/// had, so `respond` sees each query once.
+pub fn udp_server<A: Into<Option<Message>>>(
+    at: impl Into<SocketAddr>,
+    respond: impl Fn(&Message) -> A + Send + 'static,
+) -> SocketAddr {
+    let socket = crate::udp::bind(at).expect("binding the test server");
+    let addr = socket.local_addr().expect("the test server's address");
+    std::thread::spawn(move || {
+        let mut answers = HashMap::new();
+        let mut buf = [0u8; 4096];
+        while let Ok((len, from)) = socket.recv_from(&mut buf) {
+            let Ok(query) = Message::parse(&buf[..len]) else {
+                continue;
+            };
+            let answer = answers
+                .entry((from, buf[..len].to_vec()))
+                .or_insert_with(|| {
+                    let answer = respond(&query).into();
+                    answer.map(|answer| answer.try_encode().expect("encoding an answer"))
+                });
+            if let Some(answer) = answer {
+                let _ = socket.send_to(answer, from);
+            }
+        }
     });
     addr
 }
@@ -87,6 +121,16 @@ pub fn lower_descriptor_limit() {
         limit.rlim_cur = limit.rlim_cur.min(128);
         assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &limit), 0);
     }
+}
+
+/// For the tests of a process that take every upstream place: they run one at a time, with few
+/// places to take.
+#[cfg(unix)]
+pub fn alone() -> MutexGuard<'static, ()> {
+    static ALONE: Mutex<()> = Mutex::new(());
+    let alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
+    lower_descriptor_limit();
+    alone
 }
 
 /// Takes every place left for an upstream socket.

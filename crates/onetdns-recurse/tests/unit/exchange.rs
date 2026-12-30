@@ -315,20 +315,13 @@ mod opportunistic_encryption {
 
     /// Counts the queries it answers.
     fn plain_server(ip: Ipv4Addr) -> (SocketAddr, Arc<AtomicUsize>) {
-        let sock = onetdns_core::udp::bind((ip, 0)).unwrap();
-        let addr = sock.local_addr().unwrap();
         let asked = Arc::new(AtomicUsize::new(0));
         let counted = asked.clone();
-        std::thread::spawn(move || {
-            let mut buf = [0u8; 4096];
-            while let Ok((n, from)) = sock.recv_from(&mut buf) {
-                if let Ok(req) = Message::parse(&buf[..n]) {
-                    counted.fetch_add(1, Ordering::SeqCst);
-                    let _ = sock.send_to(&answer(&req).try_encode().unwrap(), from);
-                }
-            }
+        let server = spawn_server(&ip.to_string(), 0, move |req| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            answer(req)
         });
-        (addr, asked)
+        (server, asked)
     }
 
     /// What a DoT server does with a query.

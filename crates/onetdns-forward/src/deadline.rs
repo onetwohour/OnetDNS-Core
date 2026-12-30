@@ -22,6 +22,38 @@ pub(crate) fn deadline_after(timeout: Duration) -> Instant {
 /// timeout may be (RFC 6298, RFC 8961).
 pub(crate) const INITIAL_RTO: Duration = Duration::from_secs(1);
 
+/// When a query sent over UDP goes out again: nothing but silence tells that a datagram was lost.
+/// Each wait is twice the one before (RFC 8961).
+#[derive(Clone, Copy)]
+pub struct Resend {
+    at: Instant,
+    wait: Duration,
+}
+
+impl Resend {
+    /// For a query sent at `now` to a server whose answers take no longer than `usual`, if known.
+    pub fn new(usual: Option<Duration>, now: Instant) -> Self {
+        let wait = usual.unwrap_or(INITIAL_RTO);
+        Self {
+            at: onetdns_core::instant_after(now, wait),
+            wait,
+        }
+    }
+
+    pub fn at(&self) -> Instant {
+        self.at
+    }
+
+    /// Whether to send it again now, which sets when to do so next.
+    pub fn due(&mut self, now: Instant) -> bool {
+        let due = self.at <= now;
+        if due {
+            *self = Self::new(Some(self.wait.saturating_mul(2)), now);
+        }
+        due
+    }
+}
+
 /// How long a server on a connection with round trip `rtt` may stay silent before the connection is
 /// taken for dead: a round trip past the first retransmission, which RFC 6298 times at three round
 /// trips for a first sample, and at no less than `INITIAL_RTO`.

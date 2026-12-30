@@ -1,5 +1,6 @@
 use super::*;
 
+use std::collections::HashSet;
 use std::net::UdpSocket;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -538,7 +539,7 @@ fn waiting_for_keys(reactor: &Reactor) -> usize {
 }
 
 /// Serves `respond`, None being silence, but hands over the queries for keys, to be answered from
-/// the socket.
+/// the socket. One that is sent again is handed over once.
 fn serve_holding_keys(
     server: SocketAddr,
     respond: impl Fn(&Message) -> Option<Message> + Send + 'static,
@@ -548,10 +549,13 @@ fn serve_holding_keys(
     let socket = server.try_clone().unwrap();
     std::thread::spawn(move || {
         let mut buf = [0; 1500];
+        let mut handed_over = HashSet::new();
         while let Ok((n, from)) = socket.recv_from(&mut buf) {
             let req = Message::parse(&buf[..n]).unwrap();
             if req.questions[0].qtype == RecordType::DNSKEY {
-                let _ = held.send((req, from));
+                if handed_over.insert((req.header.id, from)) {
+                    let _ = held.send((req, from));
+                }
             } else if let Some(reply) = respond(&req) {
                 let reply = reply.try_encode().unwrap();
                 socket.send_to(&reply, from).unwrap();

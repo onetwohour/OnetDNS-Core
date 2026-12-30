@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use onetdns_core::test_sockets::udp_server;
 use onetdns_proto::{Message, Name, RData, Record, RecordType};
 
 pub(crate) mod proxy;
@@ -159,17 +160,7 @@ pub(crate) fn answer_for(req: &Message, ip: Ipv4Addr) -> Message {
 }
 
 pub(crate) fn mock_udp(ip: Ipv4Addr) -> SocketAddr {
-    let sock = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
-    let addr = sock.local_addr().unwrap();
-    std::thread::spawn(move || {
-        let mut buf = [0u8; 4096];
-        while let Ok((n, from)) = sock.recv_from(&mut buf) {
-            if let Ok(req) = Message::parse(&buf[..n]) {
-                let _ = sock.send_to(&answer_for(&req, ip).try_encode().unwrap(), from);
-            }
-        }
-    });
-    addr
+    udp_server(([127, 0, 0, 1], 0), move |req| answer_for(req, ip))
 }
 
 /// Answers one query; the handle gives the address it came from.
@@ -199,7 +190,7 @@ pub(crate) fn query(name: &str) -> Message {
 }
 
 /// Fake upstream answering over UDP and TCP on one port. `udp_reply` builds the UDP answer; TCP
-/// always gives a full answer with 9.9.9.9.
+/// always gives a full answer with 9.9.9.9 and sets TC, which over TCP must not be asked again.
 pub(crate) fn spawn_udp_tcp_upstream(udp_reply: fn(&Message) -> Vec<u8>) -> SocketAddr {
     let (tcp, udp, addr) = onetdns_core::test_sockets::tcp_udp_pair();
     std::thread::spawn(move || {
@@ -226,9 +217,9 @@ pub(crate) fn spawn_udp_tcp_upstream(udp_reply: fn(&Message) -> Vec<u8>) -> Sock
                 continue;
             }
             let req = Message::parse(&mbuf).unwrap();
-            let out = answer_for(&req, Ipv4Addr::new(9, 9, 9, 9))
-                .try_encode()
-                .unwrap();
+            let mut answer = answer_for(&req, Ipv4Addr::new(9, 9, 9, 9));
+            answer.header.truncated = true;
+            let out = answer.try_encode().unwrap();
             let _ = s.write_all(&(out.len() as u16).to_be_bytes());
             let _ = s.write_all(&out);
         }

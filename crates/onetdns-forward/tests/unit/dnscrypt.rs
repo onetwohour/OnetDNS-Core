@@ -247,9 +247,8 @@ fn a_relayed_upstream_reaches_its_server_only_through_the_relay() {
         Upstream::dnscrypt(server.addr, PROVIDER, server.public_key, Some(relay_addr));
     let response = ask(&forwarder(relayed_upstream)).expect("릴레이를 거친 응답");
     assert_eq!(response.answers.len(), 1);
-    assert_eq!(
-        relayed.load(Ordering::Relaxed),
-        2,
+    assert!(
+        relayed.load(Ordering::Relaxed) >= 2,
         "인증서 조회와 질의가 모두 릴레이를 거쳐야 합니다"
     );
 }

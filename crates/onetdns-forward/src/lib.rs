@@ -37,6 +37,7 @@ mod upstream;
 pub use authority::AuthorityExchange;
 pub use bootstrap::resolve_via_bootstrap;
 pub use connect::{outgoing_bind, set_query_source, trial_query_source, TrialSource};
+pub use deadline::Resend;
 pub use forwarder::{Forwarder, Strategy};
 pub use onetdns_proto::Message;
 pub use onetdns_tls::TrustStore;

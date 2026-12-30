@@ -2,6 +2,7 @@ use super::*;
 use std::net::Ipv4Addr;
 use std::sync::atomic::Ordering;
 
+use onetdns_core::test_sockets::udp_server;
 use onetdns_proto::{Name, RData, Record, ResponseCode};
 
 use crate::source::{clear_response_source, take_response_source, ResponseSource};
@@ -74,52 +75,22 @@ fn failover_strategies_share_one_overall_deadline() {
 }
 
 fn mock_udp_empty(rcode: u16, delay: Duration) -> SocketAddr {
-    let sock = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
-    let addr = sock.local_addr().unwrap();
-    std::thread::spawn(move || {
-        let mut buf = [0u8; 4096];
-        while let Ok((n, from)) = sock.recv_from(&mut buf) {
-            if let Ok(req) = Message::parse(&buf[..n]) {
-                if !delay.is_zero() {
-                    std::thread::sleep(delay);
-                }
-                let mut response = Message::default();
-                response.header.id = req.header.id;
-                response.header.response = true;
-                response.header.recursion_available = true;
-                response.header.rcode = rcode;
-                response.questions = req.questions.clone();
-                let _ = sock.send_to(&response.try_encode().unwrap(), from);
-            }
-        }
-    });
-    addr
+    udp_server(([127, 0, 0, 1], 0), move |req| {
+        std::thread::sleep(delay);
+        let mut response = answer_for(req, Ipv4Addr::UNSPECIFIED);
+        response.answers.clear();
+        response.header.rcode = rcode;
+        response
+    })
 }
 
 fn mock_udp_cname_only() -> SocketAddr {
-    let sock = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
-    let addr = sock.local_addr().unwrap();
-    std::thread::spawn(move || {
-        let mut buf = [0u8; 4096];
-        while let Ok((n, from)) = sock.recv_from(&mut buf) {
-            if let Ok(req) = Message::parse(&buf[..n]) {
-                let mut response = Message::default();
-                response.header.id = req.header.id;
-                response.header.response = true;
-                response.header.recursion_available = true;
-                response.questions = req.questions.clone();
-                if let Some(question) = req.questions.first() {
-                    response.answers.push(Record::new(
-                        question.name.clone(),
-                        60,
-                        RData::Cname(Name::from_str("target.example").unwrap()),
-                    ));
-                }
-                let _ = sock.send_to(&response.try_encode().unwrap(), from);
-            }
-        }
-    });
-    addr
+    udp_server(([127, 0, 0, 1], 0), |req| {
+        let mut response = answer_for(req, Ipv4Addr::UNSPECIFIED);
+        let target = RData::Cname(Name::from_str("target.example").unwrap());
+        response.answers = vec![Record::new(req.questions[0].name.clone(), 60, target)];
+        response
+    })
 }
 
 #[test]
@@ -192,18 +163,10 @@ fn tcp_fallback_on_reply_cut_without_tc() {
 
 #[test]
 fn a_larger_client_udp_size_is_not_passed_upstream() {
-    let sock = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
-    let addr = sock.local_addr().unwrap();
     let (sizes, seen) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let mut buf = [0u8; 4096];
-        while let Ok((n, from)) = sock.recv_from(&mut buf) {
-            if let Ok(req) = Message::parse(&buf[..n]) {
-                let _ = sizes.send(req.opt().map(|opt| opt.class.0));
-                let answer = answer_for(&req, Ipv4Addr::new(1, 2, 3, 4));
-                let _ = sock.send_to(&answer.try_encode().unwrap(), from);
-            }
-        }
+    let addr = udp_server(([127, 0, 0, 1], 0), move |req| {
+        let _ = sizes.send(req.opt().map(|opt| opt.class.0));
+        answer_for(req, Ipv4Addr::new(1, 2, 3, 4))
     });
     let fwd = Forwarder::new(vec![addr], Duration::from_secs(2));
     for (client, upstream) in [(4096, 1232), (1232, 1232), (512, 512)] {
@@ -429,18 +392,10 @@ fn no_upstream_errors() {
 }
 
 fn mock_udp_slow(ip: Ipv4Addr, delay: Duration) -> SocketAddr {
-    let sock = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
-    let addr = sock.local_addr().unwrap();
-    std::thread::spawn(move || {
-        let mut buf = [0u8; 4096];
-        while let Ok((n, from)) = sock.recv_from(&mut buf) {
-            if let Ok(req) = Message::parse(&buf[..n]) {
-                std::thread::sleep(delay);
-                let _ = sock.send_to(&answer_for(&req, ip).try_encode().unwrap(), from);
-            }
-        }
-    });
-    addr
+    udp_server(([127, 0, 0, 1], 0), move |req| {
+        std::thread::sleep(delay);
+        answer_for(req, ip)
+    })
 }
 
 #[test]

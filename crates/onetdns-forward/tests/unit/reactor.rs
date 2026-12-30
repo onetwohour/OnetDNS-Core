@@ -3,6 +3,7 @@ use std::io::{Read, Write};
 use std::net::{Ipv4Addr, TcpListener};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use onetdns_core::test_sockets::udp_server;
 use onetdns_proto::{RData, ResponseCode};
 use onetdns_tls::TrustStore;
 
@@ -65,11 +66,13 @@ fn gathering_upstream(count: usize) -> SocketAddr {
         let mut held = Vec::new();
         let mut buffer = [0u8; 4096];
         while let Ok((n, from)) = socket.recv_from(&mut buffer) {
-            if let Ok(request) = Message::parse(&buffer[..n]) {
-                held.push((request, from));
+            let query = (buffer[..n].to_vec(), from);
+            if !held.contains(&query) {
+                held.push(query);
             }
             if held.len() == count {
-                for (request, from) in held.drain(..) {
+                for (query, from) in held.drain(..) {
+                    let request = Message::parse(&query).unwrap();
                     let reply = answer_for(&request, Ipv4Addr::new(10, 0, 0, 1));
                     let _ = socket.send_to(&reply.try_encode().unwrap(), from);
                 }
@@ -84,20 +87,12 @@ fn scripted_upstream(
     delay: Duration,
     reply: fn(&Message) -> Message,
 ) -> (SocketAddr, Arc<AtomicUsize>) {
-    let socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
-    let addr = socket.local_addr().unwrap();
     let asked = Arc::new(AtomicUsize::new(0));
     let counter = asked.clone();
-    std::thread::spawn(move || {
-        let mut buffer = [0u8; 4096];
-        while let Ok((n, from)) = socket.recv_from(&mut buffer) {
-            let Ok(request) = Message::parse(&buffer[..n]) else {
-                continue;
-            };
-            counter.fetch_add(1, Ordering::Relaxed);
-            std::thread::sleep(delay);
-            let _ = socket.send_to(&reply(&request).try_encode().unwrap(), from);
-        }
+    let addr = udp_server(([127, 0, 0, 1], 0), move |request| {
+        counter.fetch_add(1, Ordering::Relaxed);
+        std::thread::sleep(delay);
+        reply(request)
     });
     (addr, asked)
 }
@@ -344,6 +339,53 @@ fn a_silent_upstream_moves_on_after_its_share_of_the_time() {
     assert!(
         waited < Duration::from_millis(1_800),
         "답하지 않는 업스트림이 제 몫보다 오래 시간을 썼습니다: {waited:?}"
+    );
+}
+
+#[test]
+fn a_silent_upstream_is_asked_again_until_its_time_is_over() {
+    let upstream = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
+    upstream
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .unwrap();
+    let address = upstream.local_addr().unwrap();
+    let mut buffer = [0; 512];
+    let mut asked = || {
+        let (n, from) = upstream.recv_from(&mut buffer).unwrap();
+        (buffer[..n].to_vec(), from)
+    };
+    let timeout = Duration::from_secs(5);
+    let forwarder = Arc::new(Forwarder::with_upstreams(
+        vec![Upstream::udp(address)],
+        timeout,
+    ));
+    let poller = Poller::new().unwrap();
+    let mut reactor = ForwardReactor::new(&poller);
+    let now = Instant::now();
+    reactor.submit(&forwarder, &query("silent.test"), 1, now);
+    let first = asked();
+    for seconds in [1, 3] {
+        let at = now + Duration::from_secs(seconds);
+        assert_eq!(reactor.next_wake(), Some(at));
+        reactor.advance(&[], at);
+        assert_eq!(
+            asked(),
+            first,
+            "{seconds}초 뒤에 처음과 다른 질의나 포트로 다시 물었습니다"
+        );
+    }
+
+    let end = reactor.next_wake().unwrap();
+    assert!(end <= now + timeout);
+    reactor.advance(&[], end);
+    assert!(matches!(
+        reactor.done.as_slice(),
+        [Completion::Fail(1, ForwardError::Timeout)]
+    ));
+    upstream.set_nonblocking(true).unwrap();
+    assert!(
+        upstream.recv_from(&mut [0; 512]).is_err(),
+        "업스트림의 시간이 다한 뒤에 다시 물었습니다"
     );
 }
 

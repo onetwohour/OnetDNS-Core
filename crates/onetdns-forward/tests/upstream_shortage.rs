@@ -1,21 +1,19 @@
-//! What becomes of the sockets a reactor keeps for its next queries when upstream places are few.
-//! Counting the places left takes them all, so this binary holds only this test.
-#![cfg(any(target_os = "linux", target_os = "android"))]
+//! Forwarding with every upstream socket taken. That leaves none for anything else in the process,
+//! so this binary holds only these tests and runs them one at a time.
+#![cfg(unix)]
 
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpListener};
+use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use onetdns_core::poll::Poller;
-use onetdns_core::test_sockets::{every_upstream_place, lower_descriptor_limit};
-use onetdns_core::upstream;
+use onetdns_core::test_sockets::{alone, every_upstream_place, tcp_udp_pair};
 use onetdns_forward::reactor::{Completion, ForwardReactor, Submit};
 use onetdns_forward::{Forwarder, Upstream};
 use onetdns_proto::{Message, Name, RData, Record, RecordType};
 
-const BURST: u16 = 24;
-const PATIENCE: Duration = Duration::from_secs(5);
+const PATIENCE: Duration = Duration::from_secs(30);
 
 fn answer(query: &[u8]) -> Vec<u8> {
     let mut answer = Message::parse(query).unwrap();
@@ -28,8 +26,17 @@ fn answer(query: &[u8]) -> Vec<u8> {
     answer.try_encode().unwrap()
 }
 
-fn answer_once_over_tcp(address: SocketAddr) {
-    let listener = TcpListener::bind(address).unwrap();
+fn cut_short(query: &[u8]) -> Vec<u8> {
+    let mut answer = Message::parse(query).unwrap();
+    answer.header.response = true;
+    answer.header.truncated = true;
+    answer.try_encode().unwrap()
+}
+
+/// An upstream over UDP that the test answers for, and over TCP one that answers one query.
+fn upstream() -> (UdpSocket, SocketAddr) {
+    let (listener, server, address) = tcp_udp_pair();
+    server.set_read_timeout(Some(PATIENCE)).unwrap();
     std::thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
         let mut len = [0; 2];
@@ -40,6 +47,13 @@ fn answer_once_over_tcp(address: SocketAddr) {
         let len = u16::try_from(answer.len()).unwrap().to_be_bytes();
         stream.write_all(&[&len[..], &answer].concat()).unwrap();
     });
+    (server, address)
+}
+
+fn asked(server: &UdpSocket) -> (Vec<u8>, SocketAddr) {
+    let mut buf = [0; 512];
+    let (n, from) = server.recv_from(&mut buf).unwrap();
+    (buf[..n].to_vec(), from)
 }
 
 fn submit(reactor: &mut ForwardReactor, upstream: Upstream, id: u16) {
@@ -74,34 +88,42 @@ fn all_answered(reactor: &mut ForwardReactor, poller: &Poller, count: usize) {
 }
 
 #[test]
+fn an_answer_cut_short_is_asked_for_over_tcp_without_a_second_socket() {
+    let _alone = alone();
+    let (server, address) = upstream();
+    let poller = Poller::new().unwrap();
+    let mut reactor = ForwardReactor::new(&poller);
+    submit(&mut reactor, Upstream::udp(address), 0);
+    let _held = every_upstream_place();
+    let (query, from) = asked(&server);
+    server.send_to(&cut_short(&query), from).unwrap();
+    all_answered(&mut reactor, &poller, 1);
+}
+
+/// Elsewhere a socket cannot change its port, and closes with its query.
+#[test]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn idle_sockets_give_up_their_places() {
-    lower_descriptor_limit();
-    let server = onetdns_core::udp::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let address = server.local_addr().unwrap();
-    server.set_read_timeout(Some(PATIENCE)).unwrap();
+    const BURST: u16 = 24;
+    let _alone = alone();
+    let (server, address) = upstream();
     let poller = Poller::new().unwrap();
     let mut reactor = ForwardReactor::new(&poller);
 
     for id in 0..BURST {
         submit(&mut reactor, Upstream::udp(address), id);
     }
-    let mut buf = [0; 512];
-    let mut asked = || {
-        let (n, from) = server.recv_from(&mut buf).unwrap();
-        (answer(&buf[..n]), from)
-    };
-    let asked: Vec<_> = (0..BURST).map(|_| asked()).collect();
-    for (answer, from) in asked {
-        server.send_to(&answer, from).unwrap();
+    let asked: Vec<_> = (0..BURST).map(|_| asked(&server)).collect();
+    for (query, from) in asked {
+        server.send_to(&answer(&query), from).unwrap();
     }
     all_answered(&mut reactor, &poller, usize::from(BURST));
     let taken = every_upstream_place();
     assert!(
-        taken.len() > upstream::limit() / 2,
+        taken.len() > onetdns_core::upstream::limit() / 2,
         "몰린 질의가 끝난 뒤에도 소켓이 자리를 쥐고 있습니다"
     );
 
-    answer_once_over_tcp(address);
     submit(&mut reactor, Upstream::tcp(address), BURST);
     all_answered(&mut reactor, &poller, 1);
 }

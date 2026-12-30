@@ -4,21 +4,13 @@
 
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, UdpSocket};
-use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use onetdns_core::poll::Poller;
-use onetdns_core::test_sockets::{every_upstream_place, lower_descriptor_limit};
+use onetdns_core::test_sockets::{alone, every_upstream_place};
 use onetdns_proto::{Header, Message, Name, RData, Record, RecordType};
 use onetdns_recurse::reactor::{Reactor, SubmitOutcome};
 use onetdns_recurse::{RecurseError, Recursor};
-
-fn alone() -> MutexGuard<'static, ()> {
-    static ALONE: Mutex<()> = Mutex::new(());
-    let alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
-    lower_descriptor_limit();
-    alone
-}
 
 /// The root, answering each query as it comes.
 fn spawn_root() -> SocketAddr {

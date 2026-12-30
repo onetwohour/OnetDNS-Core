@@ -40,6 +40,17 @@ impl Rung {
     pub(crate) fn is_encrypted(&self) -> bool {
         matches!(self.over, Over::Encrypted(_))
     }
+
+    /// How long it is waited on before the next is asked too. `usual` is how long its server's
+    /// answers take, if that is known. A new encrypted connection costs more round trips than the
+    /// query alone.
+    pub(crate) fn patience(&self, usual: Option<Duration>) -> Duration {
+        let patience = usual.unwrap_or(UNKNOWN_SERVER_PATIENCE);
+        match self.over {
+            Over::Encrypted(encryption) => patience * encryption.round_trips_on_new_connection(),
+            Over::Plain | Over::Tcp => patience,
+        }
+    }
 }
 
 /// Even a near server can exceed three times its RTT from scheduling delay alone; this keeps that
@@ -98,23 +109,16 @@ impl Recursor {
         Err(RecurseError::NoResponse)
     }
 
-    /// How long a server is waited on before the next is asked too. A new encrypted connection
-    /// costs more round trips than the query alone.
-    pub(crate) fn rung_patience(&self, rung: Rung) -> Duration {
-        let patience = self.server_patience(rung.endpoint.ip());
-        match rung.over {
-            Over::Encrypted(encryption) => patience * encryption.round_trips_on_new_connection(),
-            Over::Plain | Over::Tcp => patience,
-        }
+    /// How long a server's answers take: three times the measured RTT, the retransmission timeout
+    /// RFC 6298 sets after the first measurement; normal jitter stays below it. None before that.
+    pub(crate) fn answers_within(&self, ip: IpAddr) -> Option<Duration> {
+        let rtt = Duration::from_millis(u64::from(self.srtt(ip)?));
+        Some((rtt * 3).max(MIN_SERVER_PATIENCE))
     }
 
-    /// Three times the measured RTT, the retransmission timeout RFC 6298 sets after the first
-    /// measurement; normal jitter stays below it.
+    /// How long a server is waited on before the next is asked too.
     pub(crate) fn server_patience(&self, ip: IpAddr) -> Duration {
-        match self.srtt(ip) {
-            Some(ms) => Duration::from_millis(u64::from(ms) * 3).max(MIN_SERVER_PATIENCE),
-            None => UNKNOWN_SERVER_PATIENCE,
-        }
+        self.answers_within(ip).unwrap_or(UNKNOWN_SERVER_PATIENCE)
     }
 
     /// The query timeout shared among the servers of `rungs` and the `lookups` that may find more.

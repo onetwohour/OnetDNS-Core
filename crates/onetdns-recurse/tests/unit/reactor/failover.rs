@@ -34,6 +34,18 @@ fn answering(rcode: ResponseCode) -> impl Fn(&Message) -> Message {
     }
 }
 
+/// Two servers that never answer, and a recursor that asks them in this order.
+fn silent_servers() -> ([UdpSocket; 2], Recursor) {
+    let servers = [(); 2].map(|()| {
+        let server = onetdns_core::udp::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        server.set_read_timeout(Some(AMPLE)).unwrap();
+        server
+    });
+    let roots = servers.iter().map(|server| server.local_addr().unwrap());
+    let recursor = recursor(roots.collect(), AMPLE);
+    (servers, recursor)
+}
+
 /// A session for `example` whose time is out at `deadline`.
 fn session(recursor: &Recursor, deadline: Instant) -> Session {
     let budget = QueryBudget::new(&Budgets::default(), deadline);
@@ -493,6 +505,68 @@ fn a_resolution_waiting_on_a_lookup_asks_nothing() {
 }
 
 #[test]
+fn a_silent_server_is_asked_again_as_it_was() {
+    let server = onetdns_core::udp::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    server.set_read_timeout(Some(AMPLE)).unwrap();
+    let root = server.local_addr().unwrap();
+    let mut buf = [0; 512];
+    let mut asked = || {
+        let (n, from) = server.recv_from(&mut buf).unwrap();
+        (buf[..n].to_vec(), from)
+    };
+    let poller = Poller::new().unwrap();
+    let mut udp = UdpSockets::new(&poller);
+    let place = &mut place(&mut udp);
+    for (rtt, first) in [(None, 1_000), (Some(50), 150)] {
+        let recursor = recursor(vec![root], AMPLE);
+        if let Some(rtt) = rtt {
+            recursor.record_rtt(root.ip(), Duration::from_millis(rtt));
+        }
+        let mut at = Instant::now();
+        let mut session = session(&recursor, at + AMPLE);
+        assert!(session.ask(&recursor, place, at).is_none());
+        let query = asked();
+        for doublings in 0..3 {
+            at += Duration::from_millis(first << doublings);
+            assert_eq!(session.next_wake(), Some(at));
+            assert!(session.on_timers(&recursor, place, at).is_none());
+            assert_eq!(
+                asked(),
+                query,
+                "잰 왕복 시간 {rtt:?} ms: 처음과 다른 질의나 포트로 다시 물었습니다"
+            );
+        }
+        session.close(place.udp);
+    }
+}
+
+#[test]
+/// Its answers come later than expected of it, so each query to it would go out twice.
+fn a_server_asked_again_before_it_answered_is_given_longer() {
+    let server = onetdns_core::udp::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    server.set_read_timeout(Some(AMPLE)).unwrap();
+    let root = server.local_addr().unwrap();
+    let recursor = recursor(vec![root], AMPLE);
+    recursor.record_rtt(root.ip(), Duration::from_millis(50));
+    let poller = Poller::new().unwrap();
+    let mut reactor = Reactor::new(&poller);
+    start(&mut reactor, &recursor, "example");
+    let mut buf = [0; 512];
+    let (n, from) = server.recv_from(&mut buf).unwrap();
+    let again = reactor.next_wake().unwrap();
+    reactor.advance(&recursor, &[], again);
+    server.recv_from(&mut [0; 512]).unwrap();
+
+    let answer = a_answer(&Message::parse(&buf[..n]).unwrap(), TARGET);
+    server.send_to(&answer.try_encode().unwrap(), from).unwrap();
+    let mut ready = Vec::new();
+    poller.wait(&mut ready, Some(AMPLE)).unwrap();
+    reactor.advance(&recursor, &ready, again + Duration::from_millis(50));
+    assert!(reactor.done[0].result.is_ok());
+    assert_eq!(recursor.srtt(root.ip()), Some((7 * 50 + 200) / 8));
+}
+
+#[test]
 /// The query's time ran out before the server had its patience, so its silence tells nothing. A
 /// server given all of the query's time and silent throughout is at fault.
 fn a_silent_server_is_blamed_only_past_its_patience() {
@@ -522,14 +596,25 @@ fn a_silent_server_is_blamed_only_past_its_patience() {
 }
 
 #[test]
+fn the_next_server_is_asked_once_a_measured_one_is_late() {
+    let ([_first, next], recursor) = silent_servers();
+    recursor.record_rtt(Ipv4Addr::LOCALHOST.into(), Duration::from_millis(40));
+    let poller = Poller::new().unwrap();
+    let mut udp = UdpSockets::new(&poller);
+    let place = &mut place(&mut udp);
+    let now = Instant::now();
+    let mut session = session(&recursor, now + AMPLE);
+    assert!(session.ask(&recursor, place, now).is_none());
+    let late = now + Duration::from_millis(3 * 40);
+    assert_eq!(session.next_wake(), Some(late));
+    assert!(session.on_timers(&recursor, place, late).is_none());
+    next.recv_from(&mut [0; 512])
+        .expect("첫 서버가 평소보다 늦은데도 다음 서버에 묻지 않았습니다");
+}
+
+#[test]
 fn the_next_server_is_not_asked_past_the_deadline() {
-    let servers = [(); 2].map(|()| {
-        let server = onetdns_core::udp::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        server.set_nonblocking(true).unwrap();
-        server
-    });
-    let roots = servers.iter().map(|server| server.local_addr().unwrap());
-    let recursor = recursor(roots.collect(), AMPLE);
+    let ([first, next], recursor) = silent_servers();
     let poller = Poller::new().unwrap();
     let mut udp = UdpSockets::new(&poller);
     let place = &mut place(&mut udp);
@@ -541,8 +626,9 @@ fn the_next_server_is_not_asked_past_the_deadline() {
         session.on_timers(&recursor, place, end),
         Some(SessionEnd::Failed(RecurseError::NoResponse))
     ));
-    let asked = servers.map(|server| server.recv_from(&mut [0; 512]).is_ok());
-    assert_eq!(asked, [true, false]);
+    first.recv_from(&mut [0; 512]).unwrap();
+    next.set_nonblocking(true).unwrap();
+    assert!(next.recv_from(&mut [0; 512]).is_err());
 }
 
 #[test]

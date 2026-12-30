@@ -99,32 +99,25 @@ fn bootstrap_rejects_conflicting_alias_data() {
 /// address.
 fn alias_server(per: usize, end: usize) -> SocketAddr {
     let link = |index: usize| Name::from_str(&format!("n{index}.example")).unwrap();
-    let socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
-    let addr = socket.local_addr().unwrap();
-    std::thread::spawn(move || {
-        let mut buf = [0u8; 512];
-        while let Ok((len, from)) = socket.recv_from(&mut buf) {
-            let request = Message::parse(&buf[..len]).unwrap();
-            let question = &request.questions[0];
-            let name = question.name.to_ascii_lower();
-            let start: usize = name[1..name.find('.').unwrap()].parse().unwrap();
-            let mut response = Message::default();
-            response.header.id = request.header.id;
-            response.header.response = true;
-            response.questions = request.questions.clone();
-            let last = (start + per).min(end);
-            for index in start..last {
-                let alias = RData::Cname(link(index + 1));
-                response.answers.push(Record::new(link(index), 60, alias));
-            }
-            if last == end && question.qtype == RecordType::A {
-                let address = RData::A(Ipv4Addr::new(192, 0, 2, 53));
-                response.answers.push(Record::new(link(end), 60, address));
-            }
-            let _ = socket.send_to(&response.try_encode().unwrap(), from);
+    onetdns_core::test_sockets::udp_server(([127, 0, 0, 1], 0), move |request| {
+        let question = &request.questions[0];
+        let name = question.name.to_ascii_lower();
+        let start: usize = name[1..name.find('.').unwrap()].parse().unwrap();
+        let mut response = Message::default();
+        response.header.id = request.header.id;
+        response.header.response = true;
+        response.questions = request.questions.clone();
+        let last = (start + per).min(end);
+        for index in start..last {
+            let alias = RData::Cname(link(index + 1));
+            response.answers.push(Record::new(link(index), 60, alias));
         }
-    });
-    addr
+        if last == end && question.qtype == RecordType::A {
+            let address = RData::A(Ipv4Addr::new(192, 0, 2, 53));
+            response.answers.push(Record::new(link(end), 60, address));
+        }
+        response
+    })
 }
 
 #[test]

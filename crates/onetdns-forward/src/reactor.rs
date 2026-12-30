@@ -19,6 +19,7 @@ use onetdns_core::upstream::{self, Udp, UdpSockets};
 use onetdns_proto::Message;
 
 use crate::connect::outgoing_bind;
+use crate::deadline::Resend;
 use crate::forwarder::{Forwarder, UpstreamQuery, Walk};
 use crate::tcp_query::TcpExchange;
 use crate::upstream::{Endpoint, Transport};
@@ -128,7 +129,7 @@ struct Attempt {
 }
 
 enum Io {
-    Udp(Udp),
+    Udp(Udp, Resend),
     /// Asked again after a truncated answer, or the upstream speaks only TCP.
     Tcp(TcpExchange, Watch),
     /// DoT, DoQ or DoH3, on a link other exchanges may share.
@@ -341,11 +342,25 @@ impl<'a> ForwardReactor<'a> {
                 position += 1;
                 continue;
             };
-            let attempt = exchange.attempts.swap_remove(position);
-            let upstream = attempt.upstream;
-            let elapsed = now.saturating_duration_since(attempt.started);
-            attempt.close(&result, &mut self.sockets, now);
+            let ended = exchange.attempts.swap_remove(position);
+            let (upstream, started) = (ended.upstream, ended.started);
             let ask = &exchange.ask;
+            let result = match result {
+                Ok(cut_short) if cut_short.header.truncated && ended.is_over_udp() => {
+                    match ended.over_tcp(ask, &mut self.sockets) {
+                        Ok(attempt) => {
+                            exchange.attempts.push(attempt);
+                            continue;
+                        }
+                        Err(error) => Err(error),
+                    }
+                }
+                result => {
+                    ended.close(&result, &mut self.sockets, now);
+                    result
+                }
+            };
+            let elapsed = now.saturating_duration_since(started);
             if let Some(answer) =
                 exchange
                     .walk
@@ -448,10 +463,15 @@ impl Exchange {
 }
 
 impl Io {
-    fn udp(ask: &Ask, to: SocketAddr, sockets: &mut UdpSockets) -> Result<Self, ForwardError> {
+    fn udp(
+        ask: &Ask,
+        to: SocketAddr,
+        sockets: &mut UdpSockets,
+        now: Instant,
+    ) -> Result<Self, ForwardError> {
         let udp = sockets.open(outgoing_bind(to), ask.tag())?;
         udp.send_to(&ask.query.wire, to)?;
-        Ok(Io::Udp(udp))
+        Ok(Io::Udp(udp, Resend::new(None, now)))
     }
 
     fn tcp(
@@ -486,7 +506,7 @@ impl Attempt {
             return Err(ForwardError::NoUpstream.into());
         };
         let io = match server.transport {
-            Transport::Udp => Io::udp(ask, to, &mut sockets.udp)?,
+            Transport::Udp => Io::udp(ask, to, &mut sockets.udp, now)?,
             Transport::Tcp => Io::tcp(ask, to, deadline, sockets.udp.poller)?,
             _ => {
                 let links = &mut sockets.links;
@@ -510,9 +530,13 @@ impl Attempt {
         }
     }
 
+    fn is_over_udp(&self) -> bool {
+        matches!(self.io, Io::Udp(..))
+    }
+
     fn waits_on(&self, socket: Handle) -> bool {
         match &self.io {
-            Io::Udp(udp) => handle(&**udp) == socket,
+            Io::Udp(udp, _) => handle(&**udp) == socket,
             Io::Tcp(tcp, _) => handle(tcp.stream()) == socket,
             Io::Link(_) => false,
         }
@@ -521,7 +545,7 @@ impl Attempt {
     /// When `advance` has something to do even if the socket stays quiet.
     fn wake_by(&self) -> Instant {
         match &self.io {
-            Io::Udp(_) => self.deadline,
+            Io::Udp(_, resend) => resend.at().min(self.deadline),
             Io::Tcp(tcp, _) => tcp.wake_by(),
             Io::Link(link) => link.wake_by(self.deadline),
         }
@@ -534,41 +558,42 @@ impl Attempt {
         sockets: &mut Sockets,
         now: Instant,
     ) -> Option<Result<Message, ForwardError>> {
-        let poller = sockets.udp.poller;
-        let answer = match &mut self.io {
-            Io::Tcp(tcp, watch) => {
-                return tcp.advance(&ask.request).or_else(|| {
-                    let followed = watch.follow(poller, tcp.stream(), tcp.interest(), ask.tag());
-                    followed.err().map(|error| Err(ForwardError::from(error)))
-                });
-            }
+        match &mut self.io {
+            Io::Udp(udp, resend) => match read_answer(udp, self.to, &ask.request, ask.query.id) {
+                None if self.deadline <= now => Some(Err(ForwardError::Timeout)),
+                None if resend.due(now) => {
+                    let sent = udp.send_to(&ask.query.wire, self.to);
+                    sent.err().map(|error| Err(ForwardError::from(error)))
+                }
+                answer => answer,
+            },
+            Io::Tcp(tcp, watch) => tcp.advance(&ask.request).or_else(|| {
+                let poller = sockets.udp.poller;
+                let followed = watch.follow(poller, tcp.stream(), tcp.interest(), ask.tag());
+                followed.err().map(|error| Err(ForwardError::from(error)))
+            }),
             Io::Link(link) => {
                 let upstream = &ask.forwarder.upstreams()[self.upstream];
-                return link.advance(upstream, ask, self.deadline, &mut sockets.links, now);
+                link.advance(upstream, ask, self.deadline, &mut sockets.links, now)
             }
-            Io::Udp(udp) => match read_answer(udp, self.to, &ask.request, ask.query.id) {
-                Some(Ok(answer)) => answer,
-                Some(Err(error)) => return Some(Err(error)),
-                None if now < self.deadline => return None,
-                None => return Some(Err(ForwardError::Timeout)),
-            },
-        };
-        if !answer.header.truncated {
-            return Some(Ok(answer));
         }
-        // Asked again over TCP within this try's time.
-        match Io::tcp(ask, self.to, self.deadline, poller) {
-            Ok(tcp) => self.io = tcp,
-            Err(error) => return Some(Err(error)),
+    }
+
+    /// Asks the same upstream over TCP, within this try's time. The UDP socket goes first: it may
+    /// hold the last place for one.
+    fn over_tcp(self, ask: &Ask, sockets: &mut Sockets) -> Result<Self, ForwardError> {
+        if let Io::Udp(udp, _) = self.io {
+            sockets.udp.close(udp);
         }
-        None
+        let io = Io::tcp(ask, self.to, self.deadline, sockets.udp.poller)?;
+        Ok(Attempt { io, ..self })
     }
 
     /// A TCP connection is kept only after an answer read in full. A query still waiting on a link
     /// stops waiting.
     fn close(self, result: &Result<Message, ForwardError>, sockets: &mut Sockets, now: Instant) {
         match self.io {
-            Io::Udp(udp) => sockets.udp.close(udp),
+            Io::Udp(udp, _) => sockets.udp.close(udp),
             Io::Tcp(tcp, mut watch) => {
                 // Another thread may take a kept connection, and its events must not come here.
                 if result.is_ok() && watch.end(sockets.udp.poller, tcp.stream()).is_ok() {
