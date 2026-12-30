@@ -32,7 +32,6 @@ SECTION = {scenario.name: scenario.section for scenario in SCENARIOS}
 OTHER = "그 밖의 구간"
 
 def ms(value: float) -> str:
-    """Three significant digits, without an exponent."""
     return f"{value:,.0f}" if value >= 100 else f"{value:.3g}"
 
 
