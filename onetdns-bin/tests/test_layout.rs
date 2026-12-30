@@ -79,10 +79,12 @@ fn resolve(file: &str, path: &str) -> String {
     let mut parts: Vec<&str> = file.split('/').collect();
     parts.pop();
     for part in path.split('/') {
-        if part == ".." {
-            parts.pop();
-        } else {
-            parts.push(part);
+        match part {
+            "." => {}
+            ".." => {
+                parts.pop();
+            }
+            part => parts.push(part),
         }
     }
     parts.join("/")
@@ -251,7 +253,7 @@ fn each_layout_rule_catches_its_case() {
             ("c/tests/unit/a/b/part.rs", "mod deeper;"),
             ("c/tests/unit/a/b/part/deeper.rs", ""),
             ("c/tests/unit/a/b/testing.rs", ""),
-            ("c/src/d/mod.rs", &tests("../../tests/unit/d/mod.rs")),
+            ("c/src/d/mod.rs", &tests("./../../tests/./unit/d/mod.rs")),
             ("c/tests/unit/d/mod.rs", ""),
         ]),
         0
