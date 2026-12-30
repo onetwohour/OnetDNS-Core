@@ -18,8 +18,6 @@ use super::record::Record;
 /// Empty when the parent could not determine the install path, which still marks the process as a
 /// child.
 pub(crate) const INSTALL_PATH_ENV: &str = "ONETDNS_SUPERVISOR_INSTALL_PATH";
-/// A normal record is a few hundred bytes.
-const MAX_RECORD_BYTES: u64 = 4096;
 const LOCK_RETRY: Duration = Duration::from_millis(50);
 #[cfg(windows)]
 const ERROR_SHARING_VIOLATION: i32 = 32;
@@ -205,13 +203,11 @@ impl Install {
         }
     }
 
-    /// None when absent. Oversized or non-UTF-8 text reads as empty, which is handled as a stale
-    /// record.
+    /// Text that is not UTF-8 reads as empty, which is handled as a stale record.
     pub(crate) fn read_record(&self) -> io::Result<Option<String>> {
-        match onetdns_core::fs::read_bytes_limited(&self.record_path(), MAX_RECORD_BYTES) {
+        match onetdns_core::fs::read_regular(&self.record_path()) {
             Ok(bytes) => Ok(Some(String::from_utf8(bytes).unwrap_or_default())),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(error) if error.kind() == io::ErrorKind::FileTooLarge => Ok(Some(String::new())),
             Err(error) => Err(error),
         }
     }

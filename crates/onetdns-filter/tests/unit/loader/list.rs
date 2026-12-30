@@ -1,12 +1,13 @@
 use super::*;
 use std::net::IpAddr;
 
+use onetdns_core::test_alloc::{kept, peak};
 use onetdns_core::test_scratch::ScratchDir;
 use onetdns_core::{BlockResponse, ClientInfo, FilterEngine, Transport};
 use onetdns_proto::{Name, RecordType};
 
 use crate::engine::BlockEngine;
-use crate::loader::{load_parts_with_store, SubscriptionSource};
+use crate::loader::{load_parts_with_store, NoRoom, SubscriptionSource};
 
 const LIST_A: &str = "\
 ! Title: list a
@@ -176,6 +177,7 @@ fn load_from_files(
             name: "https://lists.example/d.txt",
             path: &d,
         }],
+        usize::MAX,
         EXTRA_BLOCK,
         EXTRA_ALLOW,
         store,
@@ -393,6 +395,7 @@ fn the_same_rules_as_block_and_allow_are_stored_apart() {
         std::slice::from_ref(&path),
         std::slice::from_ref(&path),
         &[],
+        usize::MAX,
         &[],
         &[],
         Some(&mut store),
@@ -407,6 +410,7 @@ fn the_same_rules_as_block_and_allow_are_stored_apart() {
         empty,
         std::slice::from_ref(&path),
         &[],
+        usize::MAX,
         &[],
         &[],
         Some(&mut store),
@@ -436,6 +440,7 @@ fn a_stopped_build_fails_and_keeps_the_lists_it_parsed() {
         &lists,
         no_lists,
         &[],
+        usize::MAX,
         &[],
         &[],
         Some(&mut store),
@@ -453,6 +458,7 @@ fn a_stopped_build_fails_and_keeps_the_lists_it_parsed() {
         &lists,
         no_lists,
         &[],
+        usize::MAX,
         &[],
         &[],
         Some(&mut store),
@@ -462,6 +468,97 @@ fn a_stopped_build_fails_and_keeps_the_lists_it_parsed() {
     .unwrap();
     assert_eq!(store.hits, 1, "멈춘 빌드가 파싱한 목록을 다시 파싱했습니다");
     assert_eq!(parts.block.len(), 2);
+}
+
+fn parse_within(room: usize, text: &str) -> std::io::Result<Option<ParsedList>> {
+    ParsedList::parse(false, room, |on_line| {
+        text.lines().for_each(on_line);
+        Ok(())
+    })
+}
+
+#[test]
+fn a_parsed_list_counts_what_it_holds() {
+    let plain: String = (0..5000).map(|i| format!("||name{i}.example^\n")).collect();
+    let typed: String = (1..400)
+        .map(|i| format!("||name{i}.example^$dnstype=TYPE{i}\n"))
+        .collect();
+    let deferred: String = (0..5000)
+        .map(|i| format!("/^name{i}\\.example$/\n"))
+        .collect();
+    for text in [plain, typed, deferred] {
+        let kept = kept(|| parse_within(usize::MAX, &text).unwrap());
+        let held = parse_within(usize::MAX, &text).unwrap().unwrap().held();
+        assert!(
+            held <= kept && kept - held < kept / 4,
+            "{held} 바이트로 셌지만 {kept} 바이트를 쥡니다"
+        );
+        let whole = peak(|| parse_within(usize::MAX, &text));
+        let refused = peak(|| assert!(parse_within(held / 2, &text).unwrap().is_none()));
+        assert!(
+            refused < whole,
+            "거절한 목록이 끝까지 읽은 목록만큼 메모리를 썼습니다: {refused}, {whole}"
+        );
+    }
+}
+
+#[test]
+fn a_list_that_the_ones_before_it_leave_no_room_for_is_not_loaded() {
+    let files = ListFiles::new();
+    let path = files.write("a.txt", LIST_A);
+    let mut memory = MemoryStore::default();
+    let mut store: Option<&mut dyn ParsedListStore> = Some(&mut memory);
+    let load = |room, store: &mut _| load_list(&path, false, "blocklist", room, store).unwrap();
+    assert!(load(0, &mut None).is_none());
+    assert!(load(0, &mut store).is_none());
+    assert!(load(usize::MAX, &mut store).is_some());
+    let stored = load(usize::MAX, &mut store).unwrap().held();
+    assert!(load(stored, &mut store).is_some());
+    assert!(load(stored - 1, &mut store).is_none());
+    assert_eq!((memory.hits, memory.saves), (3, 1));
+}
+
+#[test]
+fn of_subscriptions_that_do_not_fit_together_the_largest_is_named() {
+    let files = ListFiles::new();
+    let names = |count: usize, prefix: &str| -> String {
+        let names = (0..count).map(|i| format!("||{prefix}{i}.example^\n"));
+        names.collect()
+    };
+    let small = files.write("small.txt", &names(50, "small"));
+    let large = files.write("large.txt", &names(500, "large"));
+    let mut memory = MemoryStore::default();
+    let mut held = |path: &std::path::Path| {
+        let mut store: Option<&mut dyn ParsedListStore> = Some(&mut memory);
+        load_list(path, false, "blocklist", usize::MAX, &mut store).unwrap();
+        let stored = load_list(path, false, "blocklist", usize::MAX, &mut store).unwrap();
+        stored.unwrap().held()
+    };
+    let (few, many) = (held(&small), held(&large));
+    let mut load = |file: &std::path::Path, lists: [&std::path::Path; 2], room| {
+        let lists = lists.map(|path| SubscriptionSource { name: "list", path });
+        let no_files = &[] as &[std::path::PathBuf];
+        let (block, allow) = (&[], &[]);
+        load_parts_with_store(
+            &[file],
+            no_files,
+            &lists,
+            room,
+            block,
+            allow,
+            Some(&mut memory),
+            &|| false,
+            |_| Ok(()),
+        )
+        .map(|parts| parts.block.len())
+        .map_err(|error| NoRoom::of(&error).unwrap().subscription)
+    };
+    let room = few + many + few;
+    assert_eq!(load(&small, [&large, &small], room), Ok(550));
+    assert_eq!(load(&small, [&large, &small], room - 1), Err(Some(0)));
+    assert_eq!(load(&small, [&small, &large], room), Ok(550));
+    assert_eq!(load(&small, [&small, &large], room - 1), Err(Some(1)));
+    assert_eq!(load(&large, [&small, &small], many - 1), Err(None));
 }
 
 #[test]

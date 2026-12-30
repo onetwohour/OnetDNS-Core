@@ -5,7 +5,6 @@ use onetdns_core::{
 use onetdns_proto::{Name, RData};
 use sha2::Digest;
 
-use crate::cache::codec::MAX_STRING_BYTES;
 use crate::cache::seal::tag_of;
 use crate::engine::{
     ClientCond, ClientRule, LocalZoneAction, LocalZoneSet, RegexRule, RewriteValue, RpzIpRule,
@@ -334,22 +333,6 @@ fn engine_cache_file_reader_restores_and_rejects_like_the_slice_decoder() {
     let mut longer = encoded.clone();
     longer.push(0);
     assert!(read(&longer, fingerprint).is_err());
-}
-
-#[test]
-fn engine_cache_rejects_over_limit_content_at_encode_time() {
-    let mut parts = EngineParts::default();
-    parts.sources = vec!["x".repeat(MAX_STRING_BYTES + 1)];
-    assert!(encode_engine_cache(&mut parts, [1; 32]).is_err());
-
-    let mut parts = EngineParts::default();
-    parts.regex_block = vec![RegexRule::from(""); MAX_ITEMS + 1];
-    assert!(encode_engine_cache(&mut parts, [1; 32]).is_err());
-
-    let mut parts = EngineParts::default();
-    parts.sources = vec!["x".repeat(MAX_STRING_BYTES)];
-    let encoded = encode_engine_cache(&mut parts, [1; 32]).unwrap();
-    assert!(decode_engine_cache(&encoded, [1; 32]).is_ok());
 }
 
 #[test]

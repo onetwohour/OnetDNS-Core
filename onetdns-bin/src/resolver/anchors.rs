@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
-use onetdns_core::fs::read_text_limited;
+use onetdns_core::fs::read_regular_text;
 use onetdns_core::SnapshotCell;
 use onetdns_dnssec::anchor::{extract_dnskey_rrset, AnchorManager};
 use onetdns_dnssec::{Dnskey, Ds, Rrsig};
@@ -13,7 +13,6 @@ use onetdns_proto::{Name, Record};
 
 use super::{JobSignals, RecursivePlan};
 use crate::error::{BoxResult, Context};
-use crate::LOCAL_STATE_MAX_BYTES;
 
 /// What an anchor file holds.
 pub(crate) struct AnchorFile {
@@ -25,7 +24,7 @@ pub(crate) struct AnchorFile {
 /// Reads the state RFC 5011 updates save, or root DS and DNSKEY records in zone file format.
 /// Fails when the file cannot be read or has no root key this server can validate with.
 pub(crate) fn read_anchor_file(path: &Path) -> BoxResult<AnchorFile> {
-    let text = read_text_limited(path, LOCAL_STATE_MAX_BYTES).with_context(|| {
+    let text = read_regular_text(path).with_context(|| {
         format!(
             "Could not read the DNSSEC trust anchor file '{}'",
             path.display()
@@ -74,10 +73,10 @@ fn parse_anchor_file(path: &Path, text: &str) -> BoxResult<AnchorFile> {
 fn record_anchors(text: &str) -> Result<Vec<Ds>, String> {
     let root = Name::root();
     let mut anchors = Vec::new();
-    for record in onetdns_authority::parse_records(text, ".")? {
+    for record in onetdns_authority::parse_records(text, ".")?.iter() {
         let anchor = match record.rtype {
-            onetdns_proto::RecordType::DS => Ds::from_record(&record),
-            onetdns_proto::RecordType::DNSKEY => Dnskey::from_record(&record)
+            onetdns_proto::RecordType::DS => Ds::from_record(record),
+            onetdns_proto::RecordType::DNSKEY => Dnskey::from_record(record)
                 .filter(|key| key.is_zone_key() && !key.is_revoked())
                 .and_then(|key| Ds::from_dnskey(&key, &root, 2)),
             _ => continue,
@@ -113,7 +112,7 @@ pub(crate) fn starting_anchors(plan: &RecursivePlan) -> BoxResult<Option<AnchorF
 
 /// The state RFC 5011 updates saved at `path`; None when none was saved yet.
 fn read_saved_anchors(path: &Path) -> BoxResult<Option<AnchorFile>> {
-    match read_text_limited(path, LOCAL_STATE_MAX_BYTES) {
+    match read_regular_text(path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         read => {
             let text = read.with_context(|| {

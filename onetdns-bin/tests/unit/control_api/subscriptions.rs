@@ -29,6 +29,21 @@ fn a_subscription_edit_keeps_every_title_with_its_list() {
 }
 
 #[test]
+fn a_list_there_is_no_memory_for_says_so_before_how_its_download_failed() {
+    let mut status = Status {
+        error: Some("timed out".to_string()),
+        ..Status::default()
+    };
+    let shows = |status: &Status, error: &str| {
+        let json = list_json("https://a.example", "", true, None, status);
+        json.contains(&format!("\"error\":\"{error}\""))
+    };
+    assert!(shows(&status, "timed out"));
+    status.left_out = Some("no room".to_string());
+    assert!(shows(&status, "no room"));
+}
+
+#[test]
 fn a_subscription_is_disabled_once() {
     let mut cfg = config("blocklist_urls = [\"https://a.example\"]\n");
     for _ in 0..2 {

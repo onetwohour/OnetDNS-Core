@@ -26,32 +26,6 @@ pub struct ZoneStore {
     origin_set_id: u64,
     /// The shards' `depths` together.
     depths: u128,
-    source_bytes: SourceBytes,
-}
-
-/// The `Zone::footprint` of each named source's zones together. A source with no zone left has no
-/// key.
-#[derive(Clone, Default)]
-struct SourceBytes(HashMap<Arc<str>, usize>);
-
-impl SourceBytes {
-    fn add(&mut self, zone: &Zone) {
-        if let Some(source) = &zone.home.source {
-            *self.0.entry(source.clone()).or_default() += zone.footprint;
-        }
-    }
-
-    fn remove(&mut self, zone: &Zone) {
-        let Some(source) = zone.source_name() else {
-            return;
-        };
-        if let Some(bytes) = self.0.get_mut(source) {
-            *bytes -= zone.footprint;
-            if *bytes == 0 {
-                self.0.remove(source);
-            }
-        }
-    }
 }
 
 /// Process-wide, so stores built apart never share an ID by chance: a store rebuilt from the config
@@ -67,6 +41,15 @@ struct Entry {
     hash: u64,
     key: Arc<[u8]>,
     zone: Arc<Zone>,
+}
+
+/// A shard keeps at most four slots an entry; an `Arc` counts owners in two words.
+pub(super) fn entry_bytes(origin: &Name) -> usize {
+    size_of::<Entry>()
+        + 4 * size_of::<Slot>()
+        + 4 * size_of::<usize>()
+        + origin.canonical_key().len()
+        + size_of::<Zone>()
 }
 
 /// 8 bytes, so several fit in a cache line, and the tag turns most mismatches away before an entry
@@ -216,10 +199,6 @@ impl ZoneStore {
 
     fn placed(hasher: RandomState, entries: Vec<Entry>, origin_set_id: u64) -> Self {
         let len = entries.len();
-        let mut source_bytes = SourceBytes::default();
-        for entry in &entries {
-            source_bytes.add(&entry.zone);
-        }
         let count = shard_count(len);
         let mut parts: Vec<Vec<Entry>> = std::iter::repeat_with(Vec::new).take(count).collect();
         for entry in entries {
@@ -235,7 +214,6 @@ impl ZoneStore {
             shards,
             len,
             origin_set_id,
-            source_bytes,
         }
     }
 
@@ -283,12 +261,6 @@ impl ZoneStore {
             for change in group {
                 let held = shard.get(change.hash, &change.key);
                 origins_changed |= held.is_some() != change.zone.is_some();
-                if let Some(held) = held {
-                    next.source_bytes.remove(&held.zone);
-                }
-                if let Some(zone) = &change.zone {
-                    next.source_bytes.add(zone);
-                }
             }
             let entries: Vec<Entry> = shard
                 .entries
@@ -313,12 +285,6 @@ impl ZoneStore {
 
     pub fn len(&self) -> usize {
         self.len
-    }
-
-    /// The `Zone::footprint` of the zones named with `source` together. A source that gives its
-    /// zones one at a time, as a catalog does its members, holds its budget against this.
-    pub fn source_bytes(&self, source: &str) -> usize {
-        self.source_bytes.0.get(source).copied().unwrap_or(0)
     }
 
     /// Stores with the same ID hold zones at the same origins. A change that only replaces zones

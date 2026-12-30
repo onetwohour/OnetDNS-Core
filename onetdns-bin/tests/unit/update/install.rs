@@ -110,13 +110,10 @@ fn lock_is_exclusive_and_released_on_drop() {
 }
 
 #[test]
-/// Both read as empty, handled as a stale record.
-fn oversized_or_binary_records_read_as_empty() {
+fn a_binary_record_reads_as_empty() {
     let scratch = ScratchDir::new();
     let install = install_in(&scratch);
     assert_eq!(install.read_record().expect("없는 기록"), None);
-    std::fs::write(install.record_path(), vec![b'a'; 5000]).expect("큰 기록");
-    assert_eq!(install.read_record().expect("큰 기록"), Some(String::new()));
     std::fs::write(install.record_path(), [0xff, 0xfe]).expect("깨진 기록");
     assert_eq!(
         install.read_record().expect("깨진 기록"),

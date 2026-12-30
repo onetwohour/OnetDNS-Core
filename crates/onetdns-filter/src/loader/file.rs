@@ -1,38 +1,47 @@
-//! Reading a list file: its size and line limits, and the digest of its rule lines that the
-//! parsed-list store is keyed by.
+//! Reading a list file.
 
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read, Seek};
+use std::io::{self, BufRead, BufReader, Seek};
 use std::path::Path;
+
+use onetdns_core::fs::open_regular;
+use onetdns_core::memory;
 
 use super::rule::is_rule_line;
 
-/// The largest list file that is read.
-pub const MAX_LIST_BYTES: u64 = 128 * 1024 * 1024;
-const MAX_LINE_BYTES: u64 = 1024 * 1024;
+/// Half: a one-line list doubles its buffer, and an RPZ zone sits beside its rules.
+pub fn max_list_bytes() -> u64 {
+    memory::configured() as u64 / 2
+}
 
-/// Calls `on_line` with each line of a list, line ending included. Fails partway on a list over
-/// [`MAX_LIST_BYTES`], a line over 1 MiB, or text that is not UTF-8.
-pub fn read_list(list: impl BufRead, mut on_line: impl FnMut(&str)) -> std::io::Result<()> {
-    let refuse = |why: &str| Err(std::io::Error::new(std::io::ErrorKind::InvalidData, why));
-    let mut list = list.take(MAX_LIST_BYTES + 1);
+pub fn read_list(list: impl BufRead, on_line: impl FnMut(&str)) -> io::Result<()> {
+    read_list_within(list, max_list_bytes(), on_line)
+}
+
+fn read_list_within(list: impl BufRead, max: u64, mut on_line: impl FnMut(&str)) -> io::Result<()> {
+    let mut list = list.take(max + 1);
     let mut line = String::new();
-    let mut total = 0;
     loop {
         line.clear();
-        let read = (&mut list).take(MAX_LINE_BYTES + 1).read_line(&mut line)? as u64;
+        let read = list.read_line(&mut line)?;
+        if list.limit() == 0 {
+            return Err(too_large(max));
+        }
         if read == 0 {
             return Ok(());
         }
-        if read > MAX_LINE_BYTES {
-            return refuse("Filter rule line exceeds the 1 MiB size limit");
-        }
-        total += read;
-        if total > MAX_LIST_BYTES {
-            return refuse("Filter list exceeds the 128 MiB size limit");
-        }
         on_line(&line);
     }
+}
+
+pub(super) fn too_large(max: u64) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!(
+            "The list is larger than {} MiB, the most this system's memory allows",
+            max >> 20
+        ),
+    )
 }
 
 /// Reads the whole file once before any rule of it is applied, so a file that fails partway
@@ -40,8 +49,8 @@ pub fn read_list(list: impl BufRead, mut on_line: impl FnMut(&str)) -> std::io::
 pub(super) fn open_validated_list_file(
     path: &Path,
     mut digest: Option<&mut RulesDigest>,
-) -> std::io::Result<File> {
-    let mut file = File::open(path)?;
+) -> io::Result<File> {
+    let mut file = open_regular(path)?;
     read_list(BufReader::new(&file), |line| {
         if let Some(digest) = digest.as_deref_mut() {
             digest.line(line);

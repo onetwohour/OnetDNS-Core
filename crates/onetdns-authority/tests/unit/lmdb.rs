@@ -56,8 +56,17 @@ fn build_lmdb(entries: &[(&str, &[u8])]) -> Vec<u8> {
     file
 }
 
+type Pairs = Vec<(Vec<u8>, Vec<u8>)>;
+
+fn snapshot(src: &mut (impl Read + Seek)) -> Result<(Metas, Pairs), String> {
+    read_snapshot(src, |pairs: &mut Pairs, key, value| {
+        pairs.push((key.to_vec(), value.to_vec()));
+        Ok(())
+    })
+}
+
 fn read(image: Vec<u8>) -> Result<Pairs, String> {
-    read_snapshot(&mut Cursor::new(image)).map(|(_, pairs)| pairs)
+    snapshot(&mut Cursor::new(image)).map(|(_, pairs)| pairs)
 }
 
 /// Commits into the meta slot that was read each time the reader goes to the leaf, `commits`
@@ -199,14 +208,14 @@ fn a_commit_into_the_slot_being_read_reads_again() {
             damage,
             ..BusyWriter::new(1)
         };
-        let (_, pairs) = read_snapshot(&mut writer).ok().unwrap();
+        let (_, pairs) = snapshot(&mut writer).ok().unwrap();
         assert_eq!(pairs, vec![(b"a.test".to_vec(), b"zoneA".to_vec())]);
     }
 }
 
 #[test]
 fn a_database_that_changes_during_every_read_is_not_loaded() {
-    let error = read_snapshot(&mut BusyWriter::new(ATTEMPTS)).err().unwrap();
+    let error = snapshot(&mut BusyWriter::new(ATTEMPTS)).err().unwrap();
     assert!(error.contains("changed during every read"), "{error}");
 }
 
@@ -240,7 +249,7 @@ fn a_commit_that_grows_the_file_as_the_read_begins_is_read() {
         image: Cursor::new(build_lmdb(&[("a.test", b"zoneA")])),
         grown: false,
     };
-    let (metas, pairs) = read_snapshot(&mut writer).ok().unwrap();
+    let (metas, pairs) = snapshot(&mut writer).ok().unwrap();
     assert_eq!(metas.slots[1], Meta { txnid: 3, root: 3 });
     assert_eq!(pairs.len(), 1);
 }
@@ -256,7 +265,7 @@ fn an_oversized_value_is_refused_before_it_is_read() {
     img.resize(4 * PSIZE, 0);
     img[3 * PSIZE + 10..3 * PSIZE + 12].copy_from_slice(&P_OVERFLOW.to_le_bytes());
     let error = read(img).unwrap_err();
-    assert!(error.contains("size limit"), "{error}");
+    assert!(error.contains("past the end"), "{error}");
 }
 
 /// Two nodes on one overflow run would copy the value twice.

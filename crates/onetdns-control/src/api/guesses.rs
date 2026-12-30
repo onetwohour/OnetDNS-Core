@@ -7,8 +7,6 @@ use std::sync::{Arc, Mutex};
 use onetdns_core::json::{self, Json};
 use onetdns_core::{from_lower_hex_array, push_hex, MutexExt};
 
-use super::auth::MAX_USER_SESSIONS;
-
 /// NIST SP 800-63B-4's limit on wrong attempts in a row with one authenticator.
 const MAX_FAILURES: u8 = 100;
 /// Names that are not accounts are counted like accounts, so the answers do not tell which names
@@ -60,11 +58,17 @@ impl PasswordGuesses {
         tally.claim(network)
     }
 
-    pub(super) fn succeeded(&self, name: &[u8; 32], password: &[u8; 32], network: &[u8; 32]) {
+    pub(super) fn succeeded(
+        &self,
+        name: &[u8; 32],
+        password: &[u8; 32],
+        network: &[u8; 32],
+        most: usize,
+    ) {
         self.0
             .lock_recover()
             .account(name, password)
-            .succeeded(network);
+            .succeeded(network, most);
     }
 
     pub(super) fn retain_accounts(&self, names: &[[u8; 32]]) {
@@ -206,13 +210,11 @@ impl Tally {
         Turn::Go
     }
 
-    fn succeeded(&mut self, network: &[u8; 32]) {
+    fn succeeded(&mut self, network: &[u8; 32], most: usize) {
         self.failures = 0;
         self.known.retain(|known| known != network);
-        // As many as the account may hold sessions, so the places it is signed in from stay known.
-        if self.known.len() >= MAX_USER_SESSIONS {
-            self.known.remove(0);
-        }
+        let over = (self.known.len() + 1).saturating_sub(most);
+        self.known.drain(..over);
         self.known.push(*network);
     }
 
@@ -238,9 +240,6 @@ impl Tally {
             .get("networks")
             .and_then(Json::as_array)
             .ok_or("networks must be an array")?;
-        if networks.len() > MAX_USER_SESSIONS {
-            return Err(format!("More than {MAX_USER_SESSIONS} networks"));
-        }
         let known = networks
             .iter()
             .map(|network| digest(network, "network"))

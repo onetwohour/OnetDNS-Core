@@ -21,7 +21,6 @@ fn a_round_gives_waiting_transfers_the_places_its_parsers_free() {
     while let Some(job) = refresh.schedule.pop_due(now) {
         refresh.schedule.wait(job, Some(1));
     }
-    let budget = Arc::new(XfrBufferBudget::new(0));
     while refresh.prepared.len() < SECONDARY_XFR_ADMISSION_MAX_IN_FLIGHT {
         let (job, remote_serial) = refresh.schedule.pop_waiting(true).unwrap();
         let query = build_axfr_query(&job.entry.name);
@@ -33,8 +32,8 @@ fn a_round_gives_waiting_transfers_the_places_its_parsers_free() {
                 query,
                 request_mac: None,
                 messages: Vec::new(),
+                share: budget::share(),
             },
-            reservation: budget.reservation(),
         });
     }
     assert_eq!(

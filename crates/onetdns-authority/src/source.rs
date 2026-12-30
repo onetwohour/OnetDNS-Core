@@ -3,57 +3,40 @@
 
 use std::borrow::Borrow;
 use std::collections::BTreeMap;
+use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use onetdns_core::fs::FileStamp;
+use onetdns_core::fs::{read_paid, FileStamp};
+use onetdns_core::memory::Paid;
 
-use crate::budget::{SourceZones, SOURCE_ZONES, ZONE_BYTES};
+use crate::budget::{no_room, share};
 use crate::{parse_zone, Zone, ZoneStore};
 
-pub(crate) fn read_file_limited(path: &Path, max: u64, kind: &str) -> Result<Vec<u8>, String> {
-    read_file_if_any(path, max, kind)?
-        .ok_or_else(|| format!("{}: there is no such file", path.display()))
-}
-
-/// None for no file. Regular files only: a device or FIFO has no real length, and opening a FIFO
-/// blocks.
-pub(crate) fn read_file_if_any(
-    path: &Path,
-    max: u64,
-    kind: &str,
-) -> Result<Option<Vec<u8>>, String> {
-    use std::io::{Error, ErrorKind};
-    let read = std::fs::metadata(path).and_then(|meta| {
-        if !meta.is_file() {
-            return Err(Error::other(format!("{kind} file is not a regular file")));
-        }
-        onetdns_core::fs::read_bytes_limited(path, max)
-    });
-    let shown = path.display();
-    match read {
+pub fn read_zone_file(path: &Path) -> Result<Option<Paid<Vec<u8>>>, String> {
+    use std::io::ErrorKind;
+    let absent = |error: &std::io::Error| error.kind() == ErrorKind::NotFound;
+    match read_paid(path, share()) {
         Ok(bytes) => Ok(Some(bytes)),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
-        Err(error) if error.kind() == ErrorKind::FileTooLarge => {
-            Err(format!("{shown}: {kind} file exceeds the size limit"))
+        Err(error)
+            if absent(&error) && std::fs::symlink_metadata(path).is_err_and(|e| absent(&e)) =>
+        {
+            Ok(None)
         }
-        Err(error) => Err(format!("{shown}: {error}")),
-    }
-}
-
-/// Rejects non-UTF-8.
-pub fn read_zone_text(path: &Path) -> Result<String, String> {
-    let bytes = read_file_limited(path, ZONE_BYTES as u64, "zone")?;
-    String::from_utf8(bytes).map_err(|_| format!("{}: not valid UTF-8", path.display()))
-}
-
-/// None when the file does not exist; an error when it exists but cannot be read.
-pub fn read_zone_file(path: &Path) -> Result<Option<Vec<u8>>, String> {
-    match std::fs::symlink_metadata(path) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) if error.kind() == ErrorKind::OutOfMemory => {
+            Err(format!("{}: {}", path.display(), no_room()))
+        }
         Err(error) => Err(format!("{}: {error}", path.display())),
-        Ok(_) => read_file_limited(path, ZONE_BYTES as u64, "zone").map(Some),
     }
+}
+
+pub fn read_zone_text(path: &Path) -> Result<Paid<String>, String> {
+    let shown = path.display();
+    let (bytes, share) = read_zone_file(path)?
+        .ok_or_else(|| format!("{shown}: there is no such file"))?
+        .into_parts();
+    let text = String::from_utf8(bytes).map_err(|_| format!("{shown}: not valid UTF-8"))?;
+    Ok(Paid::new(text, share))
 }
 
 /// Where the text of a zone is kept and how it is read. A change to the zone keeps its home.
@@ -81,8 +64,6 @@ impl SourceDigest {
         Self(sha2::Sha256::digest(bytes).into())
     }
 
-    /// The digest of `text`, and whether `text` ends with the line [`mark_signed`] wrote, with
-    /// nothing above it changed since.
     pub fn of_marked(text: &str) -> (Self, bool) {
         use sha2::Digest;
         let body = text.strip_suffix('\n').unwrap_or(text);
@@ -108,20 +89,36 @@ impl SourceDigest {
 /// Ends each zone file this server signs and saves, before the SHA-256 of the text above it.
 const SIGNED_MARK: &str = ";; SHA-256 of the signed zone above, as OnetDNS saved it: ";
 
-/// Ends `text`, a zone this server signed, with the line [`SourceDigest::of_marked`] looks for, and
-/// returns the digest of the result. A start reuses signatures unverified, and only from a file
-/// that still ends with that line.
-pub fn mark_signed(text: &mut String) -> SourceDigest {
-    use sha2::Digest;
-    let mut hasher = sha2::Sha256::new();
-    hasher.update(text.as_bytes());
-    let above: [u8; 32] = hasher.clone().finalize().into();
-    let mark = text.len();
-    text.push_str(SIGNED_MARK);
-    onetdns_core::push_hex(text, &above);
-    text.push('\n');
-    hasher.update(&text.as_bytes()[mark..]);
-    SourceDigest(hasher.finalize().into())
+pub(crate) struct ZoneText<W: Write> {
+    out: BufWriter<W>,
+    hasher: sha2::Sha256,
+}
+
+impl<W: Write> ZoneText<W> {
+    pub(crate) fn new(out: W) -> Self {
+        Self {
+            out: BufWriter::new(out),
+            hasher: sha2::Digest::new(),
+        }
+    }
+
+    pub(crate) fn push(&mut self, text: &str) -> io::Result<()> {
+        sha2::Digest::update(&mut self.hasher, text);
+        self.out.write_all(text.as_bytes())
+    }
+
+    /// A start reuses signatures unverified, but only from a file that still ends with this line.
+    pub(crate) fn finish(mut self, signed: bool) -> io::Result<SourceDigest> {
+        use sha2::Digest;
+        if signed {
+            let mut mark = String::from(SIGNED_MARK);
+            onetdns_core::push_hex(&mut mark, &self.hasher.clone().finalize());
+            mark.push('\n');
+            self.push(&mark)?;
+        }
+        self.out.flush()?;
+        Ok(SourceDigest(self.hasher.finalize().into()))
+    }
 }
 
 /// The zone `text` holds: `held` as it is when it was read from the same text. Every source reads
@@ -132,7 +129,6 @@ pub(crate) fn read_source_zone(
     default_origin: &str,
     held: Option<&Zone>,
 ) -> Result<Zone, String> {
-    fits_zone_text(text)?;
     let digest = SourceDigest::of(text.as_bytes());
     if let Some(held) = held.filter(|held| held.source_digest() == Some(digest)) {
         return Ok(held.clone());
@@ -142,18 +138,6 @@ pub(crate) fn read_source_zone(
         origin: Some(default_origin.into()),
         ..ZoneHome::default()
     }))
-}
-
-/// Whether a source takes `text` as one zone. A zone this server writes to a file must pass too, or
-/// the file would not load again.
-pub fn fits_zone_text(text: &str) -> Result<(), String> {
-    if text.len() > ZONE_BYTES {
-        return Err(format!(
-            "The zone text exceeds the size limit ({} MiB)",
-            ZONE_BYTES >> 20
-        ));
-    }
-    Ok(())
 }
 
 pub fn load_zone_file(path: &Path, default_origin: &str) -> Result<Zone, String> {
@@ -192,7 +176,7 @@ pub trait ZoneSource: Send {
 
 /// The zones a source gave last, each under the key the source keeps it by. Empty until a read
 /// succeeds, which is not the same as a read that found no zones.
-pub(crate) struct HeldZones<K>(Option<SourceZones<K>>);
+pub(crate) struct HeldZones<K>(Option<BTreeMap<K, Zone>>);
 
 impl<K> Default for HeldZones<K> {
     fn default() -> Self {
@@ -210,15 +194,18 @@ impl<K: Ord> HeldZones<K> {
 
     /// None until a read succeeds.
     pub(crate) fn len(&self) -> Option<usize> {
-        self.0.as_ref().map(SourceZones::len)
+        self.0.as_ref().map(BTreeMap::len)
     }
 
-    /// Takes the zones a read found, and gives them unless they are the ones held already.
-    pub(crate) fn replace(&mut self, read: SourceZones<K>) -> Option<ZoneStore> {
-        if self.0.as_ref().is_some_and(|held| held.same_as(&read)) {
+    pub(crate) fn replace(&mut self, read: BTreeMap<K, Zone>) -> Option<ZoneStore> {
+        let same = |held: &BTreeMap<K, Zone>| {
+            held.len() == read.len()
+                && (held.iter().zip(&read)).all(|(a, b)| a.0 == b.0 && a.1.same_build(b.1))
+        };
+        if self.0.as_ref().is_some_and(same) {
             return None;
         }
-        let store = read.store();
+        let store = read.values().cloned().collect();
         self.0 = Some(read);
         Some(store)
     }
@@ -226,19 +213,25 @@ impl<K: Ord> HeldZones<K> {
 
 /// What a database keeps: the text of each zone under its origin, an empty one being the root.
 impl HeldZones<String> {
-    pub(crate) fn read_row(&self, origin: &str, text: &str) -> Result<Zone, String> {
-        let default_origin = if origin.is_empty() { "." } else { origin };
-        read_source_zone(text, default_origin, self.get(origin))
-            .map_err(|error| format!("Zone '{origin}': {error}"))
+    pub(crate) fn read_row(
+        &self,
+        read: &mut BTreeMap<String, Zone>,
+        origin: &str,
+        text: &str,
+    ) -> Result<(), String> {
+        let zone = read_source_zone(text, origin, self.get(origin))
+            .map_err(|error| format!("Zone '{origin}': {error}"))?;
+        read.insert(origin.to_string(), zone);
+        Ok(())
     }
 
     /// [`HeldZones::replace`] for the rows of `source`.
     pub(crate) fn replace_rows(
         &mut self,
         source: &str,
-        read: SourceZones<String>,
+        read: BTreeMap<String, Zone>,
     ) -> Option<ZoneStore> {
-        let root = read.get("").is_some();
+        let root = read.contains_key("");
         let changed = self.replace(read);
         if root && changed.is_some() {
             onetdns_core::warn!(event = "authority.source_origin_missing", %source, "Read an entry with an empty origin as the root zone; check the source if this is unintended");
@@ -264,28 +257,18 @@ impl DirZoneSource {
         }
     }
 
-    /// Sorted. Past the limit it errors instead of truncating: silently dropping files would start
-    /// normally with some zones missing, and their names would get NXDOMAIN.
-    fn zone_files_with_limit(&self, limit: usize) -> Result<Vec<PathBuf>, String> {
-        let mut out = Vec::new();
-        let entries = std::fs::read_dir(&self.dir)
-            .map_err(|error| format!("{}: {error}", self.dir.display()))?;
-        for entry in entries {
-            let entry = entry.map_err(|error| format!("{}: {error}", self.dir.display()))?;
-            let path = entry.path();
-            if path.extension().and_then(|extension| extension.to_str()) != Some("zone") {
-                continue;
+    fn zone_files(&self) -> std::io::Result<Vec<PathBuf>> {
+        let mut files = Vec::new();
+        for entry in std::fs::read_dir(&self.dir)? {
+            let path = entry?.path();
+            if path
+                .extension()
+                .is_some_and(|extension| extension == "zone")
+            {
+                files.push(path);
             }
-            if out.len() >= limit {
-                return Err(format!(
-                    "{}: more than {limit} zone files",
-                    self.dir.display()
-                ));
-            }
-            out.push(path);
         }
-        out.sort();
-        Ok(out)
+        Ok(files)
     }
 }
 
@@ -294,8 +277,11 @@ impl ZoneSource for DirZoneSource {
     /// files whose stamp moved are read.
     fn poll(&mut self) -> Result<Option<ZoneStore>, String> {
         let mut stamps = BTreeMap::new();
-        let mut read = SourceZones::default();
-        for path in self.zone_files_with_limit(SOURCE_ZONES)? {
+        let mut read = BTreeMap::new();
+        let files = self
+            .zone_files()
+            .map_err(|error| format!("{}: {error}", self.dir.display()))?;
+        for path in files {
             let stamp =
                 FileStamp::of(&path).map_err(|error| format!("{}: {error}", path.display()))?;
             // Deleted since it was listed.
@@ -315,7 +301,7 @@ impl ZoneSource for DirZoneSource {
                     read_zone_file_over(&path, stem, held)?
                 }
             };
-            read.push(path.clone(), zone)?;
+            read.insert(path.clone(), zone);
             stamps.insert(path, stamp);
         }
         self.stamps = stamps;

@@ -193,6 +193,11 @@ impl H2Connection {
             && len <= self.stream_window
     }
 
+    pub(crate) fn rest(&mut self) {
+        self.out.shrink_to_fit();
+        self.fields = Fields::default();
+    }
+
     pub fn is_going_away(&self) -> bool {
         self.going_away
     }

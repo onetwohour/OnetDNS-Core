@@ -5,7 +5,7 @@ use std::io::{BufReader, BufWriter, ErrorKind, Read, Write};
 use std::path::Path;
 use std::sync::Arc;
 
-use onetdns_authority::budget::ZoneFootprint;
+use onetdns_authority::budget::Records;
 use onetdns_authority::Zone;
 use onetdns_config::Config;
 use onetdns_core::fs::read_text_limited;
@@ -68,13 +68,11 @@ pub(super) fn save_secondary_cache(path: &Path, zone: &Zone, checked: u64) -> st
     })
 }
 
-/// Read record by record, so whatever the file holds, the zone budget bounds what reading it takes.
-/// A file cut short or followed by more bytes is refused rather than served as a smaller zone.
 fn read_saved(path: &Path) -> std::io::Result<Zone> {
     let invalid = |error: String| std::io::Error::new(ErrorKind::InvalidData, error);
     let mut file = BufReader::new(File::open(path)?);
     let (serial, _) = read_head(&mut file)?;
-    let (mut records, mut footprint, mut frame) = (Vec::new(), ZoneFootprint::default(), vec![]);
+    let (mut records, mut frame) = (Records::default(), Vec::new());
     loop {
         let mut len = [0; 2];
         file.read_exact(&mut len)?;
@@ -89,13 +87,12 @@ fn read_saved(path: &Path) -> std::io::Result<Zone> {
         if reader.pos != len {
             return Err(invalid("A saved record has bytes after it".into()));
         }
-        footprint.add(&record).map_err(invalid)?;
-        records.push(record);
+        records.push(record).map_err(invalid)?;
     }
     if file.read(&mut [0])? != 0 {
         return Err(invalid("The saved zone has bytes after its end".into()));
     }
-    let zone = Zone::from_records(records).map_err(invalid)?;
+    let zone = Zone::from_transfer(records).map_err(invalid)?;
     if zone.soa().serial != serial {
         return Err(invalid(
             "The saved zone has another serial than its header".into(),

@@ -17,9 +17,6 @@ use std::path::PathBuf;
 #[cfg(any(windows, target_os = "linux"))]
 use std::process::Command;
 
-#[cfg(any(test, windows, target_os = "linux"))]
-const MAX_OS_NETWORK_FILE: u64 = 1024 * 1024;
-
 pub struct Adapter {
     pub name: String,
     pub dns: Vec<String>,
@@ -193,7 +190,7 @@ fn backup_blob(adapter: &str, data: &[u8]) -> Vec<u8> {
 /// The adapter recorded inside must match the requested one; restoring another adapter's settings
 /// would cut the network. Options after the adapter, which a later release may add, are skipped.
 fn read_backup(path: &Path, adapter: &str) -> Result<String, String> {
-    let text = onetdns_core::fs::read_text_limited(path, MAX_OS_NETWORK_FILE)
+    let text = onetdns_core::fs::read_regular_text(path)
         .map_err(|error| format!("Could not read the DNS backup file to restore: {error}"))?;
     let Some(rest) = text.strip_prefix("ONETDNS-DNS-BACKUP\n") else {
         return Err("DNS backup file is malformed".to_string());
@@ -256,7 +253,7 @@ pub fn list_adapters() -> Result<Vec<Adapter>, String> {
         "powershell",
         &["-NoProfile", "-NonInteractive", "-Command", &script],
     )?;
-    let out = onetdns_core::fs::read_text_limited(&tmp, MAX_OS_NETWORK_FILE)
+    let out = onetdns_core::fs::read_regular_text(&tmp)
         .map_err(|e| format!("Could not read the adapter temporary file: {e}"));
     let _ = std::fs::remove_file(&tmp);
     parse_windows_adapters(&out?)
@@ -486,7 +483,7 @@ pub fn firewall_remove(port: u16) -> Result<(), String> {
 
 #[cfg(target_os = "linux")]
 fn resolv_conf_dns() -> Vec<String> {
-    onetdns_core::fs::read_text_limited(Path::new("/etc/resolv.conf"), MAX_OS_NETWORK_FILE)
+    onetdns_core::fs::read_regular_text(Path::new("/etc/resolv.conf"))
         .unwrap_or_default()
         .lines()
         .filter_map(|l| l.trim().strip_prefix("nameserver"))
@@ -543,7 +540,7 @@ pub fn set_dns(adapter: &str, servers: &[String], backup_dir: &Path) -> Result<(
     }
 
     let path = "/etc/resolv.conf";
-    let cur = onetdns_core::fs::read_text_limited(Path::new(path), MAX_OS_NETWORK_FILE)
+    let cur = onetdns_core::fs::read_regular_text(Path::new(path))
         .map_err(|error| {
             format!("Could not read the current /etc/resolv.conf, so the DNS settings were not changed: {error}")
         })?;

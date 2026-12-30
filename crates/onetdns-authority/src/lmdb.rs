@@ -5,13 +5,14 @@
 //! The file is not written by this server: every offset is bounds-checked, and trees whose page
 //! numbers form a cycle must not trap the reader.
 
-use std::collections::HashSet;
+use std::collections::BTreeMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::PathBuf;
 
 use onetdns_core::fs::FileStamp;
+use onetdns_core::memory::Share;
 
-use crate::budget::{SourceZones, SOURCE_BYTES, SOURCE_ZONES};
+use crate::budget::{no_room, pay, share};
 use crate::source::{HeldZones, ZoneSource};
 use crate::ZoneStore;
 
@@ -34,8 +35,6 @@ const P_OVERFLOW: u16 = 0x04;
 const P_META: u16 = 0x08;
 /// The node's value is on overflow pages.
 const F_BIGDATA: u16 = 0x01;
-
-type Pairs = Vec<(Vec<u8>, Vec<u8>)>;
 
 /// Keys are origins, values zone text.
 pub struct LmdbZoneSource {
@@ -70,15 +69,13 @@ impl ZoneSource for LmdbZoneSource {
         if self.unchanged(&stamp, &Metas::read(&mut file)?) {
             return Ok(None);
         }
-        let (metas, pairs) = read_snapshot(&mut file)?;
-        let mut read = SourceZones::default();
-        for (key, value) in pairs {
-            let origin = String::from_utf8(key).map_err(|_| "A key is not valid UTF-8")?;
-            let text = String::from_utf8(value)
+        let held = &self.held;
+        let (metas, read) = read_snapshot(&mut file, |read: &mut BTreeMap<_, _>, key, value| {
+            let origin = std::str::from_utf8(key).map_err(|_| "A key is not valid UTF-8")?;
+            let text = std::str::from_utf8(value)
                 .map_err(|_| format!("The value of '{origin}' is not valid UTF-8"))?;
-            let zone = self.held.read_row(&origin, &text)?;
-            read.push(origin, zone)?;
-        }
+            held.read_row(read, origin, text)
+        })?;
         self.seen = Some((stamp, metas));
         let source = self.describe();
         Ok(self.held.replace_rows(&source, read))
@@ -89,19 +86,21 @@ impl ZoneSource for LmdbZoneSource {
     }
 }
 
-/// What the newest meta page leads to, with the meta pages the read began with.
-///
-/// The writer reuses a page only from the second commit after the one that freed it, and commits
-/// write the two meta slots in turn. The tree under a meta page therefore stays whole until the
-/// next commit into the same slot, so what a read found, an error too, counts only if that meta
-/// page is unchanged once the tree has been read.
-fn read_snapshot<R: Read + Seek>(src: &mut R) -> Result<(Metas, Pairs), String> {
+/// LMDB keeps the tree under a meta page whole until the next commit into the same slot.
+fn read_snapshot<R: Read + Seek, T: Default>(
+    src: &mut R,
+    mut each: impl FnMut(&mut T, &[u8], &[u8]) -> Result<(), String>,
+) -> Result<(Metas, T), String> {
     for _ in 0..ATTEMPTS {
         let metas = Metas::read(src)?;
         let newest = metas.newest();
-        let read = Reader::new(src, metas.page_size)?.tree(metas.slots[newest].root);
+        let mut read = T::default();
+        let mut reader = Reader::new(src, metas.page_size)?;
+        let walked = reader.tree(metas.slots[newest].root, &mut |key, value| {
+            each(&mut read, key, value)
+        });
         if Metas::read(src)?.slots[newest] == metas.slots[newest] {
-            return read.map(|pairs| (metas, pairs));
+            return walked.map(|()| (metas, read));
         }
     }
     Err("The database changed during every read".into())
@@ -159,12 +158,16 @@ impl Meta {
     }
 }
 
-/// Reads pages on demand, so memory holds the tree being walked and the values, not the file.
+type Each<'e> = dyn FnMut(&[u8], &[u8]) -> Result<(), String> + 'e;
+
 struct Reader<'a, R> {
     src: &'a mut R,
-    len: u64,
     psize: usize,
-    visited: HashSet<u64>,
+    pages: u64,
+    /// In a valid file every page has one owner, so running out means a cycle.
+    unread: u64,
+    value: Vec<u8>,
+    share: Share,
 }
 
 impl<'a, R: Read + Seek> Reader<'a, R> {
@@ -172,68 +175,43 @@ impl<'a, R: Read + Seek> Reader<'a, R> {
     /// file is by then long enough for the tree they lead to.
     fn new(src: &'a mut R, psize: usize) -> Result<Self, String> {
         let len = src.seek(SeekFrom::End(0)).map_err(|e| e.to_string())?;
+        let pages = len / psize as u64;
         Ok(Reader {
             src,
-            len,
             psize,
-            visited: HashSet::new(),
+            pages,
+            unread: pages.saturating_sub(2),
+            value: Vec::new(),
+            share: share(),
         })
     }
 
-    fn bytes(&mut self, offset: u64, len: usize) -> Result<Vec<u8>, String> {
-        if offset
-            .checked_add(len as u64)
-            .is_none_or(|end| end > self.len)
-        {
-            return Err("Read past the end of the LMDB file".into());
+    fn claim(&mut self, first: u64, count: u64) -> Result<u64, String> {
+        if first.checked_add(count).is_none_or(|end| end > self.pages) {
+            return Err(format!("LMDB page {first} runs past the end of the file"));
         }
-        let mut buf = vec![0; len];
-        self.src
-            .seek(SeekFrom::Start(offset))
-            .and_then(|_| self.src.read_exact(&mut buf))
-            .map_err(|e| e.to_string())?;
-        Ok(buf)
+        self.unread = (self.unread.checked_sub(count))
+            .ok_or_else(|| format!("An LMDB page is used more than once, such as {first}"))?;
+        Ok(first * self.psize as u64)
     }
 
-    fn page(&mut self, pgno: u64) -> Result<Vec<u8>, String> {
-        let offset = pgno
-            .checked_mul(self.psize as u64)
-            .ok_or("Page is out of range")?;
-        self.bytes(offset, self.psize)
-            .map_err(|_| "Page is out of range".into())
-    }
-
-    fn tree(&mut self, root: u64) -> Result<Pairs, String> {
-        let mut out = Vec::new();
-        if root != u64::MAX {
-            self.walk(root, &mut out, 0)?;
+    fn tree(&mut self, root: u64, each: &mut Each<'_>) -> Result<(), String> {
+        if root == u64::MAX {
+            return Ok(());
         }
-        Ok(out)
-    }
-
-    /// In a valid file every page has one owner, so a page claimed twice is a cycle or a shared
-    /// value. Everything copied out lies in claimed pages, so their count bounds memory as well.
-    fn claim(&mut self, first: u64, count: u64) -> Result<(), String> {
-        let budget = (SOURCE_BYTES / self.psize) as u64;
-        if (self.visited.len() as u64).saturating_add(count) > budget {
-            return Err("The LMDB data exceeds the size limit".into());
-        }
-        for page in first..first.saturating_add(count) {
-            if !self.visited.insert(page) {
-                return Err(format!("LMDB page {page} is used more than once"));
-            }
-        }
-        Ok(())
+        self.walk(root, each, 0)
     }
 
     /// Recursive. A crafted file can point a page at itself to recurse forever, which claiming
     /// each page stops.
-    fn walk(&mut self, pgno: u64, out: &mut Pairs, depth: u32) -> Result<(), String> {
+    fn walk(&mut self, pgno: u64, each: &mut Each<'_>, depth: u32) -> Result<(), String> {
         if depth >= MAX_TREE_LEVELS {
             return Err("The LMDB B+tree is deeper than LMDB itself reads".into());
         }
-        self.claim(pgno, 1)?;
-        let page = self.page(pgno)?;
+        let offset = self.claim(pgno, 1)?;
+        pay(&self.share, self.psize)?;
+        let mut page = vec![0; self.psize];
+        read_at(self.src, offset, &mut page)?;
         let flags = u16le(&page, 10).ok_or("Could not read the LMDB page header")?;
         let lower = u16le(&page, 12).ok_or("lower")? as usize;
         if lower < 16 {
@@ -249,8 +227,7 @@ impl<'a, R: Read + Seek> Reader<'a, R> {
             let key_start = ptr + 8;
             let key = page
                 .get(key_start..key_start + ksize)
-                .ok_or("LMDB key crosses the page boundary")?
-                .to_vec();
+                .ok_or("LMDB key crosses the page boundary")?;
 
             if flags & P_LEAF != 0 {
                 let dsize = (lo | (hi << 16)) as usize;
@@ -258,46 +235,45 @@ impl<'a, R: Read + Seek> Reader<'a, R> {
                 let val = if nflags & F_BIGDATA != 0 {
                     let opg =
                         u64le(&page, data_start).ok_or("Invalid LMDB overflow page number")?;
-                    self.overflow(opg, dsize)?
+                    self.overflow(opg, dsize)?;
+                    &self.value
                 } else {
                     page.get(data_start..data_start + dsize)
                         .ok_or("LMDB value crosses the page boundary")?
-                        .to_vec()
                 };
-                if out.len() >= SOURCE_ZONES {
-                    return Err(format!(
-                        "LMDB has more entries than allowed ({SOURCE_ZONES})"
-                    ));
-                }
-                out.push((key, val));
+                each(key, val)?;
             } else if flags & P_BRANCH != 0 {
                 let child = lo | (hi << 16) | ((nflags as u64) << 32);
-                self.walk(child, out, depth + 1)?;
+                self.walk(child, each, depth + 1)?;
             } else {
                 return Err("Page is neither a leaf nor a branch".into());
             }
         }
+        self.share.resize(self.psize, 0);
         Ok(())
     }
 
-    /// Checks the target really is an overflow page; otherwise an arbitrary page number would read
-    /// another part of the file as the value. The run is claimed before it is read, so its size
-    /// is checked before anything is allocated.
-    fn overflow(&mut self, pgno: u64, dsize: usize) -> Result<Vec<u8>, String> {
-        self.claim(pgno, (16 + dsize as u64).div_ceil(self.psize as u64))?;
-        let start = pgno
-            .checked_mul(self.psize as u64)
-            .ok_or("Overflow page number is out of range")?;
-        let header = self
-            .bytes(start, 16)
-            .map_err(|_| "Overflow page number is out of range")?;
+    fn overflow(&mut self, pgno: u64, dsize: usize) -> Result<(), String> {
+        let start = self.claim(pgno, (16 + dsize as u64).div_ceil(self.psize as u64))?;
+        let mut header = [0; 16];
+        read_at(self.src, start, &mut header)?;
         let flags = u16le(&header, 10).ok_or("Invalid overflow page header")?;
         if flags & P_OVERFLOW == 0 {
             return Err("Overflow page flag is missing".into());
         }
-        self.bytes(start + 16, dsize)
-            .map_err(|_| "Overflow data runs past the end of the file".into())
+        self.value.clear();
+        if !self.share.reserve(&mut self.value, dsize, usize::MAX) {
+            return Err(no_room());
+        }
+        self.value.resize(dsize, 0);
+        read_at(self.src, start + 16, &mut self.value)
     }
+}
+
+fn read_at(src: &mut (impl Read + Seek), offset: u64, buf: &mut [u8]) -> Result<(), String> {
+    src.seek(SeekFrom::Start(offset))
+        .and_then(|_| src.read_exact(buf))
+        .map_err(|error| error.to_string())
 }
 
 fn u16le(d: &[u8], o: usize) -> Option<u16> {

@@ -2,10 +2,16 @@ use super::*;
 use crate::parse::parse_zone;
 use crate::testing::{n, zone};
 
+fn written(zone: &Zone) -> String {
+    let mut out = Vec::new();
+    zone.write_master_file(false, &mut out).unwrap();
+    String::from_utf8(out).unwrap()
+}
+
 #[test]
 fn master_file_roundtrip() {
     let z = zone();
-    let text = z.to_master_file();
+    let text = written(&z);
     let z2 = parse_zone(&text, "example.com").expect("재파싱");
     assert_eq!(z.soa(), z2.soa(), "SOA 보존");
     assert_eq!(
@@ -34,7 +40,7 @@ fn master_file_roundtrip() {
         RData::Unknown(99, vec![0xab, 0xcd, 0xef])
     );
 
-    let z4 = parse_zone(&z3.to_master_file(), "example.com").expect("재직렬화 파싱");
+    let z4 = parse_zone(&written(&z3), "example.com").expect("재직렬화 파싱");
     assert_eq!(
         z4.query(&n("x.example.com"), RecordType(99)).answers.len(),
         1
@@ -53,7 +59,7 @@ fn char_string_roundtrip_is_byte_exact_and_injection_safe() {
         RData::Txt(vec![nasty.clone(), b"second".to_vec()]),
     ));
     let z = Zone::from_records(records).unwrap();
-    let text = z.to_master_file();
+    let text = written(&z);
 
     assert!(!text.contains("a\"\\\n"), "원시 개행이 그대로 새면 안 됨");
     assert!(text.contains(r#"a\"\\\010\059\040\041 \000"#), "{text}");
@@ -119,7 +125,7 @@ $TTL 3600
         .expect("issue 태그 레코드");
     assert_eq!(issue, (0u8, b"letsencrypt.org".as_slice()));
 
-    let z2 = parse_zone(&z.to_master_file(), "example.com").expect("CAA 재파싱");
+    let z2 = parse_zone(&written(&z), "example.com").expect("CAA 재파싱");
     assert_eq!(
         z2.query(&n("example.com"), RecordType::CAA).answers.len(),
         2
@@ -147,7 +153,7 @@ fn service_binding_parameters_survive_a_text_round_trip() {
 ",
     );
     let first = parse_zone(source, "rt.test").expect("첫 로드");
-    let text = first.to_master_file();
+    let text = written(&first);
     let second = parse_zone(&text, "rt.test").expect("적어 둔 것을 다시 읽기");
 
     let params = |zone: &Zone| {
@@ -188,7 +194,7 @@ dn 60 IN DNAME a\\b.rt.test.
 sub 60 IN NS a\.b.rt.test.
 "#;
     let first = parse_zone(source, "rt.test").expect("첫 로드");
-    let text = first.to_master_file();
+    let text = written(&first);
     let second = parse_zone(&text, "rt.test").expect("적어 둔 것을 다시 읽기");
 
     let records = |zone: &Zone| {

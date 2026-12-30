@@ -152,7 +152,7 @@ fn list_json(
     if let Some(preset) = preset {
         json.push_str(&format!(",\"preset\":{}", escape(preset)));
     }
-    if let Some(error) = &status.error {
+    if let Some(error) = status.left_out.as_ref().or(status.error.as_ref()) {
         json.push_str(&format!(",\"error\":{}", escape(error)));
     }
     json.push('}');
@@ -169,7 +169,7 @@ impl ControlDeps {
             self.filters.sources.adopt(std::slice::from_ref(&source));
             let status = self.filters.sources.status(&source);
             if enabled {
-                rules += status.saved.as_ref().map_or(0, |saved| saved.rules);
+                rules += status.applied_rules();
             }
             list_json(url, title, enabled, preset, &status)
         };

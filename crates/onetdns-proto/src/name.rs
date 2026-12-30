@@ -456,29 +456,30 @@ impl Name {
     /// RFC 4034 canonical order: labels compared from the TLD end, by octet with case folded, so
     /// siblings sit next to each other and an NSEC interval holds. A shorter name sorts first.
     pub fn canonical_cmp(&self, other: &Name) -> Ordering {
-        // The labels are collected once and read backwards: reversing the label iterator rescans
-        // the name per step, and a sort comparator would turn quadratic.
-        fn collect<'a>(name: &'a Name, out: &mut [&'a [u8]; MAX_LABELS]) -> usize {
-            let mut count = 0;
-            for (slot, label) in out.iter_mut().zip(name.labels()) {
-                *slot = label;
+        fn starts(wire: &[u8]) -> ([u8; MAX_LABELS], usize) {
+            let (mut starts, mut count, mut at) = ([0; MAX_LABELS], 0, 0);
+            while wire[at] != 0 {
+                starts[count] = at as u8;
                 count += 1;
+                at += usize::from(wire[at]) + 1;
             }
-            count
+            (starts, count)
+        }
+        fn label(wire: &[u8], start: u8) -> &[u8] {
+            let start = usize::from(start);
+            &wire[start + 1..][..usize::from(wire[start])]
         }
         fn folded(label: &[u8]) -> impl Iterator<Item = u8> + '_ {
             label.iter().map(u8::to_ascii_lowercase)
         }
-        let mut own = [&[][..]; MAX_LABELS];
-        let mut theirs = [&[][..]; MAX_LABELS];
-        let (own_count, their_count) = (collect(self, &mut own), collect(other, &mut theirs));
-        own[..own_count]
-            .iter()
-            .rev()
-            .zip(theirs[..their_count].iter().rev())
-            .map(|(a, b)| folded(a).cmp(folded(b)))
-            .find(|order| order.is_ne())
-            .unwrap_or(own_count.cmp(&their_count))
+        let ((own, own_count), (theirs, their_count)) = (starts(&self.wire), starts(&other.wire));
+        let own = own[..own_count].iter().rev();
+        own.zip(theirs[..their_count].iter().rev())
+            .map(|(&a, &b)| (label(&self.wire, a), label(&other.wire, b)))
+            .find(|(a, b)| a != b && !a.eq_ignore_ascii_case(b))
+            .map_or(own_count.cmp(&their_count), |(a, b)| {
+                folded(a).cmp(folded(b))
+            })
     }
 
     /// Accepts uncompressed wire bytes whose label chain ends in a 0 octet exactly at the slice

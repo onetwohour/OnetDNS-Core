@@ -1,4 +1,9 @@
 use super::*;
+use std::sync::Arc;
+
+use onetdns_core::memory::Budget;
+
+use crate::testing::rows;
 
 #[test]
 fn url_parsing() {
@@ -31,35 +36,29 @@ fn data_row_parse() {
     body.extend_from_slice(b"abc");
     body.extend_from_slice(&(-1i32).to_be_bytes());
     let [origin, zone] = parse_data_row(&body).unwrap();
-    assert_eq!(origin.as_deref(), Some("abc"));
+    assert_eq!(origin, Some("abc"));
     assert_eq!(zone, None);
 }
 
 #[test]
-fn every_message_is_taken_from_the_budget_before_its_body_is_read() {
+fn a_message_is_paid_for_before_its_body_is_read() {
     let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
     let port = listener.local_addr().unwrap().port();
     let server = std::thread::spawn(move || {
         let (mut socket, _) = listener.accept().unwrap();
-        socket.write_all(&[b'N', 0, 0, 0, 4].repeat(3)).unwrap();
+        socket.write_all(b"N\0\0\0\x0ehello world").unwrap();
         socket.write_all(&[b'D', 0x7f, 0xff, 0xff, 0xff]).unwrap();
         let _ = socket.read(&mut [0; 1]);
     });
     let mut conn = PgConn::connect("127.0.0.1", port, Duration::from_secs(10)).unwrap();
-    conn.budget = 12;
-    assert!(conn.recv().is_ok());
-    assert!(conn.recv().is_ok());
-    let error = conn.recv().unwrap_err();
-    assert!(
-        error.contains("size limit"),
-        "헤더도 예산에서 빼야 합니다: {error}"
+    let budget = Arc::new(Budget::new(10));
+    conn.share = Share::new(budget.clone());
+    assert_eq!(conn.recv(), Ok(b'N'));
+    assert_eq!(
+        (conn.body.as_slice(), budget.used()),
+        (&b"hello worl"[..], 10)
     );
-    conn.budget = 1 << 20;
-    let error = conn.recv().unwrap_err();
-    assert!(
-        error.contains("size limit"),
-        "본문을 기다리기 전에 거부해야 합니다: {error}"
-    );
+    conn.recv_header().ok();
     drop(conn);
     server.join().unwrap();
 }
@@ -256,9 +255,9 @@ fn a_failed_query_leaves_the_connection_ready_for_the_next() {
         socket.write_all(&reply).unwrap();
     });
     let mut conn = PgConn::connect("127.0.0.1", port, Duration::from_secs(2)).unwrap();
-    assert!(conn.simple_query("SELECT 1").is_err());
+    assert!(rows(&mut conn).is_err());
     assert_eq!(
-        conn.simple_query("SELECT 2").unwrap(),
+        rows(&mut conn).unwrap(),
         [("a.test".to_string(), "zone".to_string())],
         "오류 뒤에 남은 ReadyForQuery 를 다음 질의의 답으로 읽었다"
     );

@@ -1,6 +1,8 @@
 use super::*;
 use std::net::Ipv4Addr;
 
+use onetdns_proto::Soa;
+
 use crate::layout::MAX_OWNER_RECORDS;
 use crate::parse::parse_zone;
 use crate::testing::{n, zone};
@@ -24,6 +26,43 @@ fn a_zone_refuses_meta_types_and_keeps_private_use_data() {
     }
     parse_zone(&format!("{head}x TYPE65280 \\# 1 00\n"), "meta.test")
         .expect("사설 용도 타입은 데이터입니다");
+}
+
+#[test]
+fn a_zone_holds_only_records_of_its_own_names_in_class_in() {
+    let host = |owner: &str, class| Record {
+        class,
+        ..Record::new(n(owner), 60, RData::A(Ipv4Addr::LOCALHOST))
+    };
+    for (extra, why) in [
+        (
+            host("host.example.com", DnsClass(3)),
+            "classes other than IN",
+        ),
+        (host("example.net", DnsClass::IN), "outside the zone"),
+    ] {
+        let mut records = zone().axfr_records();
+        records.push(extra);
+        let error = Zone::from_records(records)
+            .err()
+            .expect("영역에 둘 수 없는 레코드를 받았습니다");
+        assert!(error.contains(why), "{error}");
+    }
+}
+
+#[test]
+fn a_set_of_types_has_one_bitmap() {
+    assert!(valid_type_bitmaps(&[0, 1, 0x40, 1, 2, 0, 1]));
+    for (case, raw) in [
+        ("같은 창이 두 번", &[0, 1, 0x40, 0, 1, 0x40][..]),
+        ("줄어드는 창 번호", &[1, 1, 0x40, 0, 1, 0x40]),
+        ("0으로 끝나는 창", &[0, 2, 0x40, 0]),
+        ("빈 창", &[0, 0]),
+        ("잘린 창", &[0, 2, 0x40]),
+        ("33바이트 창", &[&[0, 33][..], &[1; 33]].concat()),
+    ] {
+        assert!(!valid_type_bitmaps(raw), "{case}을 받았습니다");
+    }
 }
 
 #[test]

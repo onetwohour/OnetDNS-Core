@@ -98,10 +98,20 @@ fn a_new_task_adopts_what_the_stopped_one_installed_by_the_entry_that_transferre
             Ok(SecondaryXferOutcome::Zone(zone, SecondaryXferKind::Axfr)),
         );
     }
+    let paid = |refresh: &Refresh| {
+        let catalog = &refresh.schedule.zones[&zone_name("catalog.test")];
+        let listed = catalog.listed.as_ref().unwrap();
+        (listed.members.held(), listed.soa.is_some())
+    };
+    let (members, _) = paid(&stopped);
     stopped.park();
 
     // The secondary left the config; the catalog stayed.
     let next = start(vec![catalog_entry("catalog.test", primary)], &zones, policy);
+    assert!(
+        members > 0 && paid(&next) == (members, false),
+        "이어 받은 구성원의 몫은 넘어오고, 목록은 다시 받도록 SOA 를 비워야 합니다"
+    );
     assert_eq!(
         served(&zones.store.load()),
         ["member.test"],

@@ -1,18 +1,9 @@
 use super::*;
 use crate::compact::layout::STATE_HEADER_BYTES;
-use crate::compact::testing::compact;
+use crate::compact::testing::{compact, MAP_HEADER_BYTES};
 
 impl CompactDomainMap {
     pub(crate) fn encode_into(&self, output: &mut Vec<u8>) -> Result<(), &'static str> {
-        let encoded_len = self
-            .encoded_len()
-            .ok_or("Compact map size computation overflowed")?;
-        if encoded_len > MAX_ENCODED_MAP_BYTES {
-            return Err("Compact filter map is too large");
-        }
-        output
-            .try_reserve(encoded_len)
-            .map_err(|_| "Out of memory storing the compact filter map")?;
         self.encode_chunks(&mut |bytes| output.extend_from_slice(bytes))
     }
 }

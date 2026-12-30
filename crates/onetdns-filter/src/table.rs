@@ -296,6 +296,17 @@ impl KeyRun {
         }
     }
 
+    pub(crate) fn held(&self) -> usize {
+        match self {
+            Self::Parsed(SortedDomains { text, entries }) => {
+                text.capacity() + entries.capacity() * size_of::<Entry>()
+            }
+            Self::Stored { names, offsets } => {
+                names.capacity() + offsets.capacity() * size_of::<u32>()
+            }
+        }
+    }
+
     pub(crate) fn names(&self) -> Box<dyn Iterator<Item = &str> + '_> {
         match self {
             Self::Parsed(sorted) => Box::new(sorted.iter().map(|(name, _)| name)),

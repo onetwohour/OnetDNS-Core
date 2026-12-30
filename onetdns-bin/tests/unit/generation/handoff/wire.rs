@@ -219,6 +219,21 @@ fn messages_off_the_format_are_unreadable() {
 }
 
 #[test]
+fn a_frame_there_is_no_memory_for_is_refused_by_its_header() {
+    let most = max_frame();
+    assert!(fits(most, 0));
+    assert!(!fits(most, 1), "소켓이 쓸 메모리를 세지 않았습니다");
+    assert!(!fits(most.saturating_add(1), 0));
+    let (a, b) = stream_pair();
+    sys::write_frame(&a, &[[RELEASED; 1].as_slice(), &[0xff; 8]].concat(), &[]).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    assert!(matches!(
+        recv(&b, deadline, &|| false),
+        Err(LinkError::Unreadable)
+    ));
+}
+
+#[test]
 /// A frame the peer sent before closing is read after the close too.
 fn a_frame_sent_before_the_peer_closed_still_arrives() {
     let (a, b) = stream_pair();

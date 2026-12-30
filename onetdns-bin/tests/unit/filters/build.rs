@@ -219,6 +219,43 @@ fn a_client_profile_reads_its_lists_in_the_rule_spelling() {
 }
 
 #[test]
+fn of_downloaded_lists_that_do_not_fit_together_the_largest_is_left_out() {
+    let dir = ScratchDir::new();
+    let [first, large, last] =
+        ["first", "large", "last"].map(|name| format!("https://lists.example/{name}.txt"));
+    let feed = Source {
+        kind: Kind::Rpz,
+        url: "https://zones.example/policy.rpz".to_string(),
+    };
+    let store = SourceStore::offline_within(&dir.join("lists"), 64 * 1024);
+    store.save(&Source::blocklist(&first), "||first.example^\n");
+    let names = (0..5000).map(|i| format!("||large{i}.example^\n"));
+    store.save(&Source::blocklist(&large), &names.collect::<String>());
+    store.save(&Source::blocklist(&last), "||last.example^\n");
+    store.save(&feed, "zone.example CNAME .\n");
+    let config = Config {
+        blocklist_urls: vec![first, large.clone(), last],
+        rpz_urls: vec![feed.url],
+        ..Config::default()
+    };
+    let built = build_filter(&config, &store, &|| false).unwrap();
+    let client = from_address("192.0.2.1");
+    let blocks = |name| {
+        matches!(
+            verdict_for(&built.engine, name, &client),
+            FilterVerdict::Block(_)
+        )
+    };
+    assert!(blocks("first.example") && blocks("last.example") && blocks("zone.example"));
+    assert!(!blocks("large0.example"));
+    let [(left_out, error)] = built.left_out.as_slice() else {
+        panic!("뺀 목록이 하나가 아닙니다: {:?}", built.left_out);
+    };
+    assert_eq!(*left_out, Source::blocklist(&large));
+    assert!(error.contains("memory"), "{error}");
+}
+
+#[test]
 /// The operator's zone files rank before the zones downloaded from `rpz_urls`.
 fn an_rpz_file_ranks_before_a_downloaded_zone() {
     let dir = ScratchDir::new();

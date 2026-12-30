@@ -6,7 +6,9 @@ use std::net::{SocketAddr, UdpSocket};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use onetdns_core::unix_now;
+use onetdns_authority::budget;
+use onetdns_core::memory::{map_entry_bytes, queue_room, tree_bytes, Share};
+use onetdns_core::{shrink_if_sparse, unix_now};
 use onetdns_dnssec::tsig::TsigKey;
 
 use super::{SecondaryRefreshJob, XferEntry};
@@ -36,6 +38,16 @@ struct PendingSecondarySoa {
     deadline: Instant,
 }
 
+impl PendingSecondarySoa {
+    fn bytes(&self) -> usize {
+        let (_, due) = tree_bytes::<(Instant, SecondarySoaProbeKey), ()>();
+        map_entry_bytes::<(SecondarySoaProbeKey, Self)>()
+            + due
+            + self.wire.capacity()
+            + self.request_mac.as_ref().map_or(0, Vec::capacity)
+    }
+}
+
 pub(super) struct SecondarySoaProbeResult {
     pub(super) job: SecondaryRefreshJob,
     /// The primary's serial; None when the answer was cut short, and the transfer must tell.
@@ -51,9 +63,27 @@ struct Primary {
     background: VecDeque<SecondaryRefreshJob>,
 }
 
+impl Primary {
+    fn next(&mut self) -> Option<SecondaryRefreshJob> {
+        let line = if self.priority.is_empty() {
+            &mut self.background
+        } else {
+            &mut self.priority
+        };
+        let job = line.pop_front();
+        trim(line);
+        job
+    }
+}
+
+fn trim(line: &mut VecDeque<SecondaryRefreshJob>) {
+    if let Some(room) = queue_room(line.len(), line.capacity()) {
+        line.shrink_to(room);
+    }
+}
+
 /// The queries out, by key and by when each is next due, and the primaries they and the waiting
 /// zones go to, so a round works only on the queries it answers, resends, fails or sends.
-#[derive(Default)]
 struct Queries {
     pending: HashMap<SecondarySoaProbeKey, PendingSecondarySoa>,
     /// Each query out once, by when it is next resent or fails.
@@ -61,6 +91,7 @@ struct Queries {
     primaries: HashMap<SocketAddr, Primary>,
     /// Primaries given a zone or a free place since they last sent: the only ones that can send.
     touched: HashSet<SocketAddr>,
+    share: Share,
 }
 
 impl Queries {
@@ -71,7 +102,9 @@ impl Queries {
         answered: Option<Instant>,
     ) -> Option<PendingSecondarySoa> {
         let probe = self.pending.remove(key)?;
+        shrink_if_sparse(&mut self.pending);
         self.due.remove(&(probe.due, *key));
+        self.share.resize(probe.bytes(), 0);
         if !probe.resent {
             if let Some(primary) = self.primaries.get_mut(&key.source) {
                 primary
@@ -113,7 +146,13 @@ impl SecondarySoaProber {
             ipv4,
             ipv6,
             timeout,
-            queries: Queries::default(),
+            queries: Queries {
+                pending: HashMap::new(),
+                due: BTreeSet::new(),
+                primaries: HashMap::new(),
+                touched: HashSet::new(),
+                share: budget::share(),
+            },
         })
     }
 
@@ -148,8 +187,10 @@ impl SecondarySoaProber {
             self.queries.land(&key, None);
         }
         for primary in self.queries.primaries.values_mut() {
-            primary.priority.retain(&mut keep);
-            primary.background.retain(&mut keep);
+            for line in [&mut primary.priority, &mut primary.background] {
+                line.retain(&mut keep);
+                trim(line);
+            }
         }
     }
 
@@ -289,11 +330,7 @@ impl SecondarySoaProber {
             let limit =
                 primary.window.in_flight() + primary.window.room(zones_at(address), self.timeout);
             while primary.window.in_flight() < limit {
-                let Some(job) = primary
-                    .priority
-                    .pop_front()
-                    .or_else(|| primary.background.pop_front())
-                else {
+                let Some(job) = primary.next() else {
                     break;
                 };
                 let socket = if job.entry.primary.is_ipv4() {
@@ -305,6 +342,7 @@ impl SecondarySoaProber {
                 match send(
                     socket,
                     &self.queries.pending,
+                    &self.queries.share,
                     job,
                     tsig_keys,
                     resend_after,
@@ -335,6 +373,7 @@ impl SecondarySoaProber {
 fn send(
     socket: Option<&UdpSocket>,
     pending: &HashMap<SecondarySoaProbeKey, PendingSecondarySoa>,
+    share: &Share,
     job: SecondaryRefreshJob,
     tsig_keys: &TsigKeys,
     resend_after: Duration,
@@ -389,24 +428,26 @@ fn send(
             )));
         }
     };
-    if let Err(error) = transmit(socket, &wire, source) {
-        return Err(Box::new((job, error)));
-    }
     let sent = Instant::now();
     let deadline = sent + timeout;
-    Ok((
-        key,
-        PendingSecondarySoa {
-            job,
-            tsig_key,
-            request_mac,
-            wire,
-            sent,
-            resent: false,
-            due: (sent + resend_after).min(deadline),
-            deadline,
-        },
-    ))
+    let probe = PendingSecondarySoa {
+        job,
+        tsig_key,
+        request_mac,
+        wire,
+        sent,
+        resent: false,
+        due: (sent + resend_after).min(deadline),
+        deadline,
+    };
+    if let Err(error) = budget::pay(share, probe.bytes()) {
+        return Err(Box::new((probe.job, error)));
+    }
+    if let Err(error) = transmit(socket, &probe.wire, source) {
+        share.resize(probe.bytes(), 0);
+        return Err(Box::new((probe.job, error)));
+    }
+    Ok((key, probe))
 }
 
 fn transmit(socket: Option<&UdpSocket>, wire: &[u8], to: SocketAddr) -> Result<(), String> {

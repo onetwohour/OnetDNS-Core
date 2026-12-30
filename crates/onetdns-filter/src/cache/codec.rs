@@ -9,8 +9,11 @@ use super::CacheError;
 use crate::compact::DecodeInput;
 use crate::engine::FilterLoadReport;
 
-pub(super) const MAX_ITEMS: usize = 5_000_000;
-pub(super) const MAX_STRING_BYTES: usize = 64 * 1024 * 1024;
+pub(super) fn encoded_len(value: usize) -> Result<[u8; 4], CacheError> {
+    u32::try_from(value)
+        .map(u32::to_le_bytes)
+        .map_err(|_| CacheError::new("Compiled filter cache has too many entries"))
+}
 
 #[derive(Default)]
 pub(super) struct Encoder<'a> {
@@ -50,27 +53,19 @@ impl<'a> Encoder<'a> {
         self.write(&value.to_le_bytes());
     }
 
-    pub(super) fn len(&mut self, value: usize, max: usize) -> Result<(), CacheError> {
-        if value > max {
-            return Err(CacheError::new(
-                "Compiled filter cache has too many entries",
-            ));
-        }
-        self.u32(
-            u32::try_from(value)
-                .map_err(|_| CacheError::new("Compiled filter cache has too many entries"))?,
-        );
+    pub(super) fn len(&mut self, value: usize) -> Result<(), CacheError> {
+        self.write(&encoded_len(value)?);
         Ok(())
     }
 
-    fn blob(&mut self, value: &[u8], max: usize) -> Result<(), CacheError> {
-        self.len(value.len(), max)?;
+    fn blob(&mut self, value: &[u8]) -> Result<(), CacheError> {
+        self.len(value.len())?;
         self.write(value);
         Ok(())
     }
 
     pub(super) fn string(&mut self, value: &str) -> Result<(), CacheError> {
-        self.blob(value.as_bytes(), MAX_STRING_BYTES)
+        self.blob(value.as_bytes())
     }
 
     pub(super) fn varint(&mut self, mut value: u32) {
@@ -131,23 +126,21 @@ impl<I: DecodeInput> Decoder<I> {
         )?))
     }
 
-    pub(super) fn len(&mut self, max: usize) -> Result<usize, CacheError> {
-        let value = self.u32()? as usize;
-        if value > max {
-            return Err(CacheError::new(
-                "Compiled filter cache has too many entries",
-            ));
+    pub(super) fn count(&mut self, least_bytes: usize) -> Result<usize, CacheError> {
+        let count = self.u32()? as usize;
+        if count > self.input.remaining() / least_bytes {
+            return Err(CacheError::new("Compiled filter cache is truncated"));
         }
-        Ok(value)
+        Ok(count)
     }
 
-    fn blob(&mut self, max: usize) -> Result<&[u8], CacheError> {
-        let len = self.len(max)?;
+    fn blob(&mut self) -> Result<&[u8], CacheError> {
+        let len = self.u32()? as usize;
         self.take(len)
     }
 
     pub(super) fn string(&mut self) -> Result<String, CacheError> {
-        let bytes = self.blob(MAX_STRING_BYTES)?;
+        let bytes = self.blob()?;
         let value = std::str::from_utf8(bytes)
             .map_err(|_| CacheError::new("Invalid string in compiled filter cache"))?;
         Ok(value.to_owned())
@@ -181,7 +174,7 @@ pub(super) fn encode_vec<T>(
     values: &[T],
     mut encode: impl FnMut(&mut Encoder<'_>, &T) -> Result<(), CacheError>,
 ) -> Result<(), CacheError> {
-    w.len(values.len(), MAX_ITEMS)?;
+    w.len(values.len())?;
     for value in values {
         encode(w, value)?;
     }
@@ -192,12 +185,7 @@ pub(super) fn decode_vec<I: DecodeInput, T>(
     r: &mut Decoder<I>,
     mut decode: impl FnMut(&mut Decoder<I>) -> Result<T, CacheError>,
 ) -> Result<Vec<T>, CacheError> {
-    let count = r.len(MAX_ITEMS)?;
-    // Every element starts with at least one byte, so a count the input cannot hold is rejected
-    // before anything is reserved for it.
-    if count > r.input.remaining() {
-        return Err(CacheError::new("Compiled filter cache is truncated"));
-    }
+    let count = r.count(1)?;
     let mut values = Vec::new();
     values
         .try_reserve_exact(count)
@@ -220,7 +208,7 @@ pub(super) fn encode_record_types(
     w: &mut Encoder<'_>,
     types: &[RecordType],
 ) -> Result<(), CacheError> {
-    w.len(types.len(), MAX_ITEMS)?;
+    w.len(types.len())?;
     for rtype in types {
         w.u16(rtype.0);
     }
@@ -246,7 +234,7 @@ pub(super) fn encode_report(
     ] {
         w.u64(value);
     }
-    w.len(report.unsupported_modifier.len(), MAX_ITEMS)?;
+    w.len(report.unsupported_modifier.len())?;
     for (modifier, count) in &report.unsupported_modifier {
         w.string(modifier)?;
         w.u64(*count);
@@ -288,11 +276,11 @@ pub(super) fn encode_name(w: &mut Encoder<'_>, name: &Name) -> Result<(), CacheE
             "Could not encode a DNS name for the filter cache",
         ));
     }
-    w.blob(&wire.buf, 255)
+    w.blob(&wire.buf)
 }
 
 pub(super) fn decode_name(r: &mut Decoder<impl DecodeInput>) -> Result<Name, CacheError> {
-    let bytes = r.blob(255)?;
+    let bytes = r.blob()?;
     let mut wire = DnsReader::new(bytes);
     let name = Name::parse(&mut wire)
         .map_err(|_| CacheError::new("Invalid DNS name in compiled filter cache"))?;
@@ -313,12 +301,12 @@ pub(super) fn encode_rdata(w: &mut Encoder<'_>, rdata: &RData) -> Result<(), Cac
         ));
     }
     w.u16(rdata.record_type().0);
-    w.blob(&wire.buf, u16::MAX as usize)
+    w.blob(&wire.buf)
 }
 
 pub(super) fn decode_rdata(r: &mut Decoder<impl DecodeInput>) -> Result<RData, CacheError> {
     let rtype = RecordType(r.u16()?);
-    let bytes = r.blob(u16::MAX as usize)?;
+    let bytes = r.blob()?;
     let mut wire = DnsReader::new(bytes);
     let rdata = RData::parse(rtype, &mut wire, bytes.len())
         .map_err(|_| CacheError::new("Invalid record data in compiled filter cache"))?;

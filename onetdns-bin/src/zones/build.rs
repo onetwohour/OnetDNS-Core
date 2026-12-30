@@ -7,6 +7,7 @@ use std::sync::Arc;
 use onetdns_authority::source::{SourceDigest, ZoneHome};
 use onetdns_authority::{Zone, ZoneStore};
 use onetdns_config::{Config, ZoneConfig};
+use onetdns_core::memory::Paid;
 use onetdns_proto::Name;
 
 use super::catalog::{build_catalog, served_catalog, CatalogSerials, Issued};
@@ -227,7 +228,7 @@ struct ZoneFile<'c> {
     config: &'c ZoneConfig,
     path: &'c Path,
     origin: Name,
-    text: String,
+    text: Paid<String>,
     digest: SourceDigest,
     /// This server signed the zone in it and saved it.
     marked: bool,

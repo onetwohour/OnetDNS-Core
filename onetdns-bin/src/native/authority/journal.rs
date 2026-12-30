@@ -1,119 +1,120 @@
 //! The zone change journal that IXFR answers from.
 
 use std::collections::{HashSet, VecDeque};
+use std::sync::Arc;
 
+use onetdns_authority::budget;
+use onetdns_core::memory::{queue_entry_bytes, queue_room, Share};
 use onetdns_proto::{RData as ApRData, Record as ApRecord, RecordType as ApRt};
 
-#[derive(Clone)]
+use crate::zones::serial_gt;
+
 /// What changed from one zone serial to the next.
 struct ZoneDelta {
     from: u32,
     to: u32,
-
-    /// The SOA records at `from` and at `to`, as they were served.
-    old_soa: ApRecord,
-    new_soa: ApRecord,
-
-    deleted: Vec<ApRecord>,
-
-    added: Vec<ApRecord>,
-
-    /// Encoded size; a delta larger than the full zone is dropped.
+    records: Arc<[ApRecord]>,
     wire_bytes: usize,
 }
 
-#[derive(Default)]
-/// Recent zone changes, so secondaries can fetch only what changed. Once the changes add up to
-/// more than the full zone they are dropped, since a full transfer is then cheaper.
+impl ZoneDelta {
+    fn held(&self) -> usize {
+        let records: usize = self.records.iter().map(ApRecord::footprint).sum();
+        queue_entry_bytes::<Self>() + 2 * size_of::<usize>() + records
+    }
+}
+
 pub struct ZoneJournal {
-    /// Oldest first.
     deltas: VecDeque<ZoneDelta>,
+    wire_bytes: usize,
+    share: Share,
+}
+
+impl Default for ZoneJournal {
+    fn default() -> Self {
+        Self {
+            deltas: VecDeque::new(),
+            wire_bytes: 0,
+            share: budget::share(),
+        }
+    }
 }
 
 impl ZoneJournal {
-    const MAX: usize = 64;
-
     /// Journals the change from `old` to `new`, the zone's records before and after, SOA included.
     pub fn record(&mut self, old: &[ApRecord], new: &[ApRecord]) {
         let (Some((old_soa, from)), Some((new_soa, to))) = (soa_of(old), soa_of(new)) else {
-            self.deltas.clear();
+            self.clear();
             return;
         };
         let (deleted, added) = changes(old, new);
-        if from == to {
+        if !serial_gt(to, from) {
             // A secondary at this serial may hold either version, so no change leads on from it.
-            if !deleted.is_empty() || !added.is_empty() || key(old_soa) != key(new_soa) {
-                self.deltas.clear();
+            let same = deleted.is_empty() && added.is_empty() && key(old_soa) == key(new_soa);
+            if !same {
+                self.clear();
             }
             return;
         }
-        let soa_bytes = wire_bytes([new_soa]);
-        let delta_bytes = wire_bytes(&deleted)
-            .saturating_add(wire_bytes(&added))
-            .saturating_add(wire_bytes([old_soa, new_soa]));
-        let axfr_bytes = wire_bytes(new).saturating_add(soa_bytes);
-        if delta_bytes.saturating_add(soa_bytes.saturating_mul(2)) >= axfr_bytes {
-            self.deltas.clear();
-            return;
+        if self.deltas.back().is_some_and(|last| last.to != from) {
+            self.clear();
         }
-        self.deltas.push_back(ZoneDelta {
+        let records: Arc<[ApRecord]> = std::iter::once(old_soa)
+            .chain(deleted)
+            .chain(std::iter::once(new_soa))
+            .chain(added)
+            .cloned()
+            .collect();
+        let delta = ZoneDelta {
             from,
             to,
-            old_soa: old_soa.clone(),
-            new_soa: new_soa.clone(),
-            deleted,
-            added,
-            wire_bytes: delta_bytes,
-        });
-        let mut retained_bytes = self
-            .deltas
-            .iter()
-            .fold(0usize, |sum, delta| sum.saturating_add(delta.wire_bytes));
-        while self.deltas.len() > Self::MAX
-            || retained_bytes.saturating_add(soa_bytes.saturating_mul(2)) >= axfr_bytes
-        {
-            let Some(removed) = self.deltas.pop_front() else {
-                break;
-            };
-            retained_bytes = retained_bytes.saturating_sub(removed.wire_bytes);
-        }
-    }
-
-    /// The IXFR answer for a client behind the zone's current `soa` (RFC 1995): `soa`, then each
-    /// change as its old SOA, the deleted records, its new SOA and the added records, then `soa`
-    /// again. `None` when the journal no longer reaches back to the client's serial `from`.
-    pub fn ixfr_records(&self, from: u32, soa: &ApRecord) -> Option<Vec<ApRecord>> {
-        let ApRData::Soa(current) = &soa.rdata else {
-            return None;
+            wire_bytes: wire_bytes(records.iter()),
+            records,
         };
-        let path = self.path_from(from, current.serial)?;
-        let mut records = vec![soa.clone()];
-        for delta in path {
-            records.push(delta.old_soa.clone());
-            records.extend(delta.deleted.iter().cloned());
-            records.push(delta.new_soa.clone());
-            records.extend(delta.added.iter().cloned());
-        }
-        records.push(soa.clone());
-        Some(records)
-    }
-
-    /// `None` when the chain from `client_serial` is broken.
-    fn path_from(&self, client_serial: u32, current: u32) -> Option<Vec<&ZoneDelta>> {
-        if client_serial == current {
-            return Some(vec![]);
-        }
-        let mut path = Vec::new();
-        let mut cur = client_serial;
-        while cur != current {
-            let d = self.deltas.iter().find(|d| d.from == cur)?;
-            path.push(d);
-            cur = d.to;
-            if path.len() > Self::MAX {
-                return None;
+        // IXFR sends the SOA twice around the changes, AXFR once more than the zone has it.
+        let limit = wire_bytes(new).saturating_sub(wire_bytes([new_soa]));
+        while self.wire_bytes + delta.wire_bytes >= limit || !self.share.resize(0, delta.held()) {
+            if !self.drop_oldest() {
+                return;
             }
         }
-        Some(path)
+        self.wire_bytes += delta.wire_bytes;
+        self.deltas.push_back(delta);
+    }
+
+    fn drop_oldest(&mut self) -> bool {
+        let Some(delta) = self.deltas.pop_front() else {
+            return false;
+        };
+        self.wire_bytes -= delta.wire_bytes;
+        self.share.resize(delta.held(), 0);
+        if let Some(room) = queue_room(self.deltas.len(), self.deltas.capacity()) {
+            self.deltas.shrink_to(room);
+        }
+        true
+    }
+
+    fn clear(&mut self) {
+        while self.drop_oldest() {}
+    }
+
+    pub fn ixfr_records(&self, from: u32, soa: ApRecord) -> Option<impl Iterator<Item = ApRecord>> {
+        let (_, current) = soa_of(std::slice::from_ref(&soa))?;
+        self.deltas.back().filter(|last| last.to == current)?;
+        let first = self.deltas.iter().rposition(|delta| delta.from == from)?;
+        let changes: Vec<Arc<[ApRecord]>> = self
+            .deltas
+            .range(first..)
+            .map(|delta| delta.records.clone())
+            .collect();
+        let changes = changes
+            .into_iter()
+            .flat_map(|records| (0..records.len()).map(move |at| records[at].clone()));
+        Some(
+            std::iter::once(soa.clone())
+                .chain(changes)
+                .chain(std::iter::once(soa)),
+        )
     }
 }
 
@@ -133,7 +134,7 @@ fn key(record: &ApRecord) -> (Vec<u8>, u32) {
 type Keyed<'a> = Vec<((Vec<u8>, u32), &'a ApRecord)>;
 
 /// The records `new` deletes from `old` and those it adds, SOA aside.
-fn changes(old: &[ApRecord], new: &[ApRecord]) -> (Vec<ApRecord>, Vec<ApRecord>) {
+fn changes<'a>(old: &'a [ApRecord], new: &'a [ApRecord]) -> (Vec<&'a ApRecord>, Vec<&'a ApRecord>) {
     fn keyed(records: &[ApRecord]) -> Keyed<'_> {
         records
             .iter()
@@ -141,12 +142,12 @@ fn changes(old: &[ApRecord], new: &[ApRecord]) -> (Vec<ApRecord>, Vec<ApRecord>)
             .map(|record| (key(record), record))
             .collect()
     }
-    fn lacking(records: &Keyed<'_>, other: &Keyed<'_>) -> Vec<ApRecord> {
+    fn lacking<'a>(records: &Keyed<'a>, other: &Keyed<'_>) -> Vec<&'a ApRecord> {
         let other: HashSet<&(Vec<u8>, u32)> = other.iter().map(|(id, _)| id).collect();
         records
             .iter()
             .filter(|(id, _)| !other.contains(id))
-            .map(|&(_, record)| record.clone())
+            .map(|&(_, record)| record)
             .collect()
     }
     let (old, new) = (keyed(old), keyed(new));
@@ -155,11 +156,14 @@ fn changes(old: &[ApRecord], new: &[ApRecord]) -> (Vec<ApRecord>, Vec<ApRecord>)
 
 fn wire_bytes<'a>(records: impl IntoIterator<Item = &'a ApRecord>) -> usize {
     let mut writer = onetdns_proto::Writer::new();
-    records.into_iter().fold(0usize, |sum, record| {
-        writer.clear();
-        record.encode(&mut writer);
-        sum.saturating_add(writer.buf.len())
-    })
+    records
+        .into_iter()
+        .map(|record| {
+            writer.clear();
+            record.encode(&mut writer);
+            writer.buf.len()
+        })
+        .sum()
 }
 
 #[cfg(test)]

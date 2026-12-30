@@ -1,6 +1,7 @@
 //! Catalog members, and the catalog's own SOA timers.
 
 use super::*;
+use onetdns_core::memory::{Budget, Share};
 
 #[test]
 fn members_that_leave_take_their_queries_and_transfers_with_them() {
@@ -49,17 +50,10 @@ fn members_that_leave_take_their_queries_and_transfers_with_them() {
 fn a_catalog_is_checked_on_the_timers_of_the_soa_it_was_transferred_with() {
     let (primary, server) = axfr_test_server(true, false);
     let catalog = catalog_entry("catalog.test", primary);
-    let (prepared, reservation) =
-        prepared_xfr_io(primary, build_axfr_query(&zone_name("catalog.test")));
-    let outcome = run_prepared_secondary_transfer(
-        &catalog,
-        None,
-        Some(5),
-        &Default::default(),
-        prepared,
-        reservation,
-    )
-    .unwrap();
+    let prepared = prepared_xfr_io(primary, build_axfr_query(&zone_name("catalog.test")));
+    let outcome =
+        run_prepared_secondary_transfer(&catalog, None, Some(5), &Default::default(), prepared)
+            .unwrap();
     server.join().unwrap();
     let SecondaryXferOutcome::Catalog { soa, members } = outcome else {
         panic!("카탈로그 전송은 구성원 목록으로 끝나야 합니다");
@@ -232,47 +226,62 @@ fn catalog_configures_and_removes_only_its_own_members() {
 }
 
 #[test]
-fn a_catalogs_members_share_one_budget() {
-    let catalog = catalog_entry("catalog.test", PRIMARY.parse().unwrap());
-    let zone = |origin: &str, hosts: usize| {
-        let mut text =
-            format!("$ORIGIN {origin}.\n@ IN SOA ns admin 1 300 60 86400 60\n@ IN NS ns\n");
-        for host in 0..hosts {
-            text.push_str(&format!("h{host} IN A 192.0.2.1\n"));
+fn a_list_too_long_to_track_leaves_the_last_one_in_place() {
+    let mut refresh = refresh_for(
+        vec![catalog_entry("catalog.test", PRIMARY.parse().unwrap())],
+        ZoneStore::new(),
+        Duration::from_secs(1),
+    );
+    catalog_refreshed(&mut refresh, "catalog.test", 1, &["a.test", "b.test"]);
+    let paid_by = |refresh: &mut Refresh, share: Option<Share>| {
+        let catalog = refresh.schedule.zones.get_mut(&zone_name("catalog.test"));
+        let listed = catalog.unwrap().listed.as_mut().unwrap();
+        if let Some(share) = share {
+            listed.members = share;
         }
-        onetdns_authority::parse_zone(&text, origin).unwrap()
+        listed.members.held()
     };
-    let held = |origin: &str| zone(origin, 1).with_source_name(catalog.source.clone());
-    // c.test came from elsewhere, so it is not one of the members.
-    let store = ZoneStore::from_iter([held("a.test"), held("b.test"), zone("c.test", 1)]);
-    let members = held("a.test").footprint() + held("b.test").footprint();
-    let fits = |origin: &str, incoming: &Zone, budget: usize| {
-        fits_member_budget(&store, &catalog.member(zone_name(origin)), incoming, budget)
+    let both = paid_by(&mut refresh, None);
+    let small = Share::new(Arc::new(Budget::new(both)));
+    assert!(small.resize(0, both));
+    paid_by(&mut refresh, Some(small));
+    let state = |refresh: &Refresh| {
+        let catalog = &refresh.schedule.zones[&zone_name("catalog.test")];
+        let soa = catalog.listed.as_ref().unwrap().soa.as_ref().unwrap();
+        let mut members: Vec<String> = refresh
+            .schedule
+            .zones
+            .keys()
+            .map(Name::to_ascii_lower)
+            .filter(|origin| origin != "catalog.test")
+            .collect();
+        members.sort();
+        (soa.serial, members)
     };
 
-    let new = zone("new.test", 1);
-    assert!(
-        fits("new.test", &new, members + new.footprint()),
-        "구성원 영역을 모두 더해 예산에 들면 받아야 합니다"
+    catalog_refreshed(
+        &mut refresh,
+        "catalog.test",
+        2,
+        &["b.test", "c.test", "d.test"],
     );
-    assert!(
-        !fits("new.test", &new, members + new.footprint() - 1),
-        "구성원 영역을 모두 더해 예산을 넘으면 받지 않아야 합니다"
+    assert_eq!(
+        state(&refresh),
+        (1, vec!["a.test".to_string(), "b.test".to_string()]),
+        "자리가 모자란 목록은 하나도 적용하지 않고, 다음 확인에서 다시 받습니다"
     );
+    assert_eq!(paid_by(&mut refresh, None), both);
 
-    let grown = zone("a.test", 50);
-    let replaced = members - held("a.test").footprint() + grown.footprint();
-    assert!(
-        fits("a.test", &grown, replaced),
-        "구성원을 바꿀 때는 지금 영역 대신 새 영역을 셈해야 합니다"
+    catalog_refreshed(&mut refresh, "catalog.test", 3, &["b.test", "c.test"]);
+    assert_eq!(
+        state(&refresh),
+        (3, vec!["b.test".to_string(), "c.test".to_string()]),
+        "빠진 구성원의 자리에 새 구성원이 들어갑니다"
     );
-    assert!(!fits("a.test", &grown, replaced - 1));
-
-    let configured = zone("c.test", 1);
-    assert!(
-        !fits("c.test", &configured, members + configured.footprint() - 1),
-        "같은 이름이라도 다른 원본의 영역은 구성원이 쥔 몫이 아닙니다"
-    );
+    catalog_refreshed(&mut refresh, "catalog.test", 4, &["c.test"]);
+    assert_eq!(paid_by(&mut refresh, None), both / 2);
+    catalog_refreshed(&mut refresh, "catalog.test", 5, &[]);
+    assert_eq!(paid_by(&mut refresh, None), 0);
 }
 
 #[test]

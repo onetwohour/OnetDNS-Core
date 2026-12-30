@@ -3,6 +3,7 @@
 use std::sync::{Arc, Mutex, OnceLock};
 
 use hmac::{Hmac, Mac};
+use onetdns_core::memory::{map_entry_bytes, queue_entry_bytes, Holder};
 use onetdns_core::{from_lower_hex_array, json, push_hex, MutexExt, SecretString};
 use sha2::Sha256;
 
@@ -63,6 +64,20 @@ struct Session {
     absolute_expires_ms: u64,
 }
 
+impl Session {
+    fn live(&self, now: u64) -> bool {
+        self.idle_expires_ms > now && self.absolute_expires_ms > now
+    }
+
+    fn held(&self) -> usize {
+        map_entry_bytes::<([u8; 32], Session)>() + self.name.len() + self.credential_id.len()
+    }
+}
+
+fn kept_per_account(accounts: usize, bytes: usize) -> usize {
+    (Holder::ControlRequests.bytes() / accounts.max(1) / bytes).max(1)
+}
+
 #[derive(Clone, Default)]
 /// Survives config generations, so applying config does not sign anyone out.
 pub struct SessionStore(Arc<Mutex<std::collections::HashMap<[u8; 32], Session>>>);
@@ -86,7 +101,7 @@ impl SessionStore {
 fn encode_sessions(sessions: &std::collections::HashMap<[u8; 32], Session>, now: u64) -> Vec<u8> {
     let entries: Vec<String> = sessions
         .iter()
-        .filter(|(_, session)| session.idle_expires_ms > now && session.absolute_expires_ms > now)
+        .filter(|(_, session)| session.live(now))
         .map(|(digest, session)| {
             let mut key = String::with_capacity(64);
             push_hex(&mut key, digest);
@@ -113,9 +128,6 @@ fn decode_sessions(state: &[u8], now: u64) -> Result<Vec<([u8; 32], Session)>, S
         .get("sessions")
         .and_then(json::Json::as_array)
         .ok_or("The sessions must be an array")?;
-    if entries.len() > MAX_SESSIONS {
-        return Err(format!("More than {MAX_SESSIONS} sessions"));
-    }
     let mut sessions = Vec::with_capacity(entries.len());
     for (index, entry) in entries.iter().enumerate() {
         let fail = |what: &str| format!("sessions[{index}]: {what}");
@@ -151,6 +163,27 @@ fn decode_sessions(state: &[u8], now: u64) -> Result<Vec<([u8; 32], Session)>, S
     Ok(sessions)
 }
 
+fn admit(
+    sessions: &mut std::collections::HashMap<[u8; 32], Session>,
+    digest: [u8; 32],
+    session: Session,
+    most: usize,
+) {
+    let own = sessions
+        .iter()
+        .filter(|(_, held)| held.name == session.name);
+    let mut own: Vec<(u64, [u8; 32])> = own
+        .map(|(digest, held)| (held.absolute_expires_ms, *digest))
+        .collect();
+    own.sort_unstable();
+    let over = (own.len() + 1).saturating_sub(most);
+    for (_, oldest) in &own[..over] {
+        sessions.remove(oldest);
+    }
+    onetdns_core::shrink_if_sparse(sessions);
+    sessions.insert(digest, session);
+}
+
 /// Milliseconds since boot, which sessions are timed by: setting the wall clock neither stretches
 /// nor ends them.
 fn now_ms() -> u64 {
@@ -160,8 +193,6 @@ fn now_ms() -> u64 {
 /// NIST SP 800-63B-4's AAL2 limits: an hour without activity, a day after sign-in.
 const SESSION_IDLE_TTL_MS: u64 = 60 * 60 * 1000;
 pub(super) const SESSION_ABSOLUTE_TTL_MS: u64 = 24 * 60 * 60 * 1000;
-const MAX_SESSIONS: usize = 1024;
-pub(super) const MAX_USER_SESSIONS: usize = 8;
 
 #[derive(Debug, PartialEq, Eq)]
 /// Why a password was not accepted. A busy KDF stays apart from a wrong password; merging them
@@ -296,9 +327,7 @@ impl Auth {
             valid.insert(user_credential_id(user), user.role);
         }
         self.sessions.0.lock_recover().retain(|_, session| {
-            session.idle_expires_ms > now
-                && session.absolute_expires_ms > now
-                && valid.get(&session.credential_id) == Some(&session.role)
+            session.live(now) && valid.get(&session.credential_id) == Some(&session.role)
         });
     }
 
@@ -419,11 +448,14 @@ impl Auth {
         if token.is_empty() {
             return None;
         }
-        let now = now_ms();
-        let mut map = self.sessions.0.lock_recover();
-        map.retain(|_, s| s.idle_expires_ms > now && s.absolute_expires_ms > now);
-        map.get(&credential_digest("session", &[token]))
-            .map(|s| s.role)
+        self.live_session(token, |session| session.role)
+    }
+
+    fn live_session<T>(&self, token: &str, read: impl FnOnce(&Session) -> T) -> Option<T> {
+        let digest = credential_digest("session", &[token]);
+        let sessions = self.sessions.0.lock_recover();
+        let session = sessions.get(&digest)?;
+        session.live(now_ms()).then(|| read(session))
     }
 
     /// Restarts a live session's idle time, never past its absolute expiry.
@@ -436,56 +468,28 @@ impl Auth {
         let Some(s) = map.get_mut(&credential_digest("session", &[token])) else {
             return;
         };
-        if s.idle_expires_ms > now && s.absolute_expires_ms > now {
+        if s.live(now) {
             s.idle_expires_ms = now
                 .saturating_add(SESSION_IDLE_TTL_MS)
                 .min(s.absolute_expires_ms);
         }
     }
 
-    /// Sessions are capped per user and in total; the oldest go first.
     fn issue_session(&self, role: Role, name: String, credential_id: String) -> String {
         let token = crate::password::new_session_token();
-        let token_digest = credential_digest("session", &[&token]);
         let now = now_ms();
+        let session = Session {
+            role,
+            name,
+            credential_id,
+            idle_expires_ms: now.saturating_add(SESSION_IDLE_TTL_MS),
+            absolute_expires_ms: now.saturating_add(SESSION_ABSOLUTE_TTL_MS),
+        };
+        let most = kept_per_account(self.users.lock_recover().len(), session.held());
         let mut sessions = self.sessions.0.lock_recover();
-        sessions.retain(|_, session| {
-            session.idle_expires_ms > now && session.absolute_expires_ms > now
-        });
-        let mut own: Vec<([u8; 32], u64)> = sessions
-            .iter()
-            .filter(|(_, session)| session.name == name)
-            .map(|(key, session)| (*key, session.absolute_expires_ms))
-            .collect();
-        own.sort_by_key(|(_, expires)| *expires);
-        while own.len() >= MAX_USER_SESSIONS {
-            if let Some((key, _)) = own.first().copied() {
-                sessions.remove(&key);
-                own.remove(0);
-            } else {
-                break;
-            }
-        }
-        while sessions.len() >= MAX_SESSIONS {
-            let Some(oldest) = sessions
-                .iter()
-                .min_by_key(|(_, session)| session.absolute_expires_ms)
-                .map(|(key, _)| *key)
-            else {
-                break;
-            };
-            sessions.remove(&oldest);
-        }
-        sessions.insert(
-            token_digest,
-            Session {
-                role,
-                name,
-                credential_id,
-                idle_expires_ms: now.saturating_add(SESSION_IDLE_TTL_MS),
-                absolute_expires_ms: now.saturating_add(SESSION_ABSOLUTE_TTL_MS),
-            },
-        );
+        sessions.retain(|_, session| session.live(now));
+        let digest = credential_digest("session", &[&token]);
+        admit(&mut sessions, digest, session, most);
         token
     }
 
@@ -517,7 +521,9 @@ impl Auth {
         let (Some(user), Some(stored)) = (user, stored) else {
             return Err(Refusal::Wrong);
         };
-        self.guesses.succeeded(&name, &stored, &network);
+        let accounts = self.users.lock_recover().len();
+        let networks = kept_per_account(accounts, queue_entry_bytes::<[u8; 32]>());
+        self.guesses.succeeded(&name, &stored, &network, networks);
         Ok(user)
     }
 
@@ -536,12 +542,7 @@ impl Auth {
 
     /// For the audit log.
     pub(super) fn session_name(&self, token: &str) -> Option<String> {
-        let digest = credential_digest("session", &[token]);
-        self.sessions
-            .0
-            .lock_recover()
-            .get(&digest)
-            .map(|s| s.name.clone())
+        self.live_session(token, |session| session.name.clone())
     }
 
     /// Opens a session for an account just created, without verifying the password again: this

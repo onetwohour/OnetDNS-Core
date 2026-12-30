@@ -5,14 +5,14 @@ use std::net::SocketAddr;
 use onetdns_proto::{DnsClass, Message, Name, Record, RecordType, ResponseCode};
 
 use crate::keys::{extract_ds, ValidatedKeyEntry};
-use crate::nameservers::{NsLookups, MAX_CACHED_NS_ADDRS};
+use crate::nameservers::NsLookups;
 use crate::response::{
     answer_zone_cut, extract_referral, hidden_zone_cut, is_authoritative_negative, is_closer,
     is_dname_yxdomain, is_relevant_positive, is_terminal_response, is_within,
     strip_out_of_bailiwick_dnames,
 };
 use crate::trace::rtrace;
-use crate::{RecurseError, Recursor};
+use crate::{RecurseError, Recursor, MAX_TOTAL_QUERIES};
 
 pub(crate) struct Walk {
     pub(crate) qname: Name,
@@ -433,9 +433,6 @@ impl Recursor {
         self.finish_referral(walk, pending)
     }
 
-    /// Sorts, deduplicates and caps the addresses; otherwise one delegation packed with addresses
-    /// inflates both the cache and the attempts. Fails when no address is usable, or when the walk
-    /// has followed as many delegations as it may.
     pub(crate) fn finish_referral(&self, walk: &mut Walk, pending: PendingReferral) -> StepOutcome {
         // The chain holds the start and one step for each delegation followed.
         if walk.chain.len() > self.max_referrals {
@@ -456,7 +453,7 @@ impl Recursor {
         } = pending;
         addrs.sort_unstable();
         addrs.dedup();
-        addrs.truncate(MAX_CACHED_NS_ADDRS);
+        addrs.truncate(MAX_TOTAL_QUERIES);
         if addrs.is_empty() {
             rtrace!("  no reachable nameserver for {}", nz.to_ascii_lower());
             return StepOutcome::Failed(RecurseError::NoReachableNs);

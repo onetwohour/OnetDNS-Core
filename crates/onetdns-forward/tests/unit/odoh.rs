@@ -279,31 +279,49 @@ mod client {
         );
     }
 
+    fn ask(conn: &mut DohConn) -> bool {
+        let media = ObliviousMedia::Odoh;
+        let client = &mut conn.client;
+        client
+            .oblivious_probed("dns.test", "/dns-query", b"abc", media, |_| {})
+            .is_ok()
+    }
+
+    fn answered(addr: SocketAddr, trust: &Arc<TrustStore>) -> (Target, DohConn) {
+        let scope = crate::trust::tls_cache_scope(trust);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let Ok(mut conn) = doh::connect_h2(
+            &Endpoint::Direct(addr),
+            "dns.test",
+            deadline,
+            trust,
+            scope.key_exchange(),
+            None,
+        ) else {
+            panic!("테스트 서버에 연결하지 못했습니다");
+        };
+        assert!(ask(&mut conn), "연결마다 첫 요청에는 답합니다");
+        ((addr, "dns.test".to_string(), scope), conn)
+    }
+
     #[test]
-    /// Idle connections to one target sit idle together and are closed together. The retry
-    /// after a dead one must not take the next dead one from the pool.
+    fn a_connection_its_server_closed_is_not_open() {
+        let (addr, trust, _) = serve_answering_once();
+        let (target, mut conn) = answered(addr, &trust);
+        assert!(conn.still_open(&target));
+        assert!(!ask(&mut conn));
+        assert!(!conn.still_open(&target));
+    }
+
+    #[test]
     fn the_retry_after_a_dead_pooled_connection_connects_anew() {
         let (addr, trust, requests) = serve_answering_once();
         let relay = Relay::with_trust(trust.clone());
-        let scope = crate::trust::tls_cache_scope(&trust);
         for _ in 0..2 {
-            let deadline = Instant::now() + Duration::from_secs(5);
-            let Ok(conn) = doh::connect_h2(
-                &Endpoint::Direct(addr),
-                "dns.test",
-                deadline,
-                &trust,
-                scope.key_exchange(),
-                None,
-            ) else {
-                panic!("테스트 서버에 연결하지 못했습니다");
-            };
-            relay
-                .idle
-                .lock_recover()
-                .push(((addr, "dns.test".to_string(), scope), conn));
+            let (target, conn) = answered(addr, &trust);
+            pool().put(target, conn);
         }
-        let send = || {
+        assert_eq!(
             relay.send(
                 addr,
                 "dns.test",
@@ -311,15 +329,8 @@ mod client {
                 b"abc",
                 ObliviousMedia::Odoh,
                 Duration::from_secs(5),
-            )
-        };
-        let answered = Ok(Relayed::Message(b"cba".to_vec()));
-        // Each pooled connection answers once, so after these two both are dead.
-        assert_eq!(send(), answered);
-        assert_eq!(send(), answered);
-        assert_eq!(
-            send(),
-            answered,
+            ),
+            Ok(Relayed::Message(b"cba".to_vec())),
             "두 번째 죽은 연결이 아니라 새 연결로 보내야 합니다"
         );
         assert_eq!(requests.load(Ordering::Relaxed), 4);

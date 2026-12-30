@@ -68,8 +68,6 @@ pub(crate) const CONFIG_FILE_NAME: &str = "OnetDNS.toml";
 pub(crate) const DEFAULT_CONTROL_LISTEN: SocketAddr =
     SocketAddr::V4(std::net::SocketAddrV4::new(Ipv4Addr::LOCALHOST, 8553));
 
-pub(crate) const LOCAL_STATE_MAX_BYTES: u64 = 16 * 1024 * 1024;
-
 fn main() -> BoxResult<()> {
     update::install::init();
     init_tracing();

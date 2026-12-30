@@ -1,6 +1,5 @@
 use super::*;
-use crate::compact::codec::MAP_HEADER_BYTES;
-use crate::compact::testing::compact;
+use crate::compact::testing::{compact, MAP_HEADER_BYTES};
 use crate::compact::CompactDomainMap;
 
 fn source_payload_start(map: &CompactDomainMap) -> usize {

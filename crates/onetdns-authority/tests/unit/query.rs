@@ -38,13 +38,155 @@ fn tld_zone_refers_below_second_level_delegation() {
 }
 
 #[test]
-fn wildcard_owner_preserves_raw_parent_octets() {
-    let parent = Name::from_labels(vec![vec![0xff], b"test".to_vec()]).unwrap();
-    let wildcard = prepend_wildcard(&parent);
-    let labels: Vec<&[u8]> = wildcard.labels().collect();
-    assert_eq!(labels[0], b"*");
-    assert_eq!(labels[1], [0xff]);
-    assert_eq!(labels[2], b"test");
+fn a_wildcard_answers_below_a_parent_of_any_octets() {
+    let name = |labels: &[&[u8]]| {
+        Name::from_labels(
+            labels
+                .iter()
+                .map(|label| label.to_vec())
+                .collect::<Vec<_>>(),
+        )
+        .unwrap()
+    };
+    let mut records = zone().axfr_records();
+    let text = RData::Txt(vec![b"wild".to_vec()]);
+    let wildcard = name(&[b"*", &[0xff, b'.'], b"example", b"com"]);
+    records.push(Record::new(wildcard, 60, text.clone()));
+    let zone = Zone::from_records(records).unwrap();
+    let asked = name(&[b"x", &[0xff, b'.'], b"example", b"com"]);
+    assert_eq!(
+        zone.query(&asked, RecordType::TXT).answers,
+        [Record::new(asked, 60, text)]
+    );
+    let beside = name(&[b"x", &[0xfe, b'.'], b"example", b"com"]);
+    assert_eq!(zone.query(&beside, RecordType::TXT).rcode, 3);
+}
+
+#[test]
+fn an_alias_to_a_wildcard_is_answered_under_the_name_it_leads_to() {
+    let zone = parse_zone(
+        "@ 60 IN SOA ns h 1 60 60 60 60\n@ 60 IN NS ns\n*.wild 60 IN TXT \"any\"\n*.wild 60 IN A 192.0.2.1\nalias 60 IN CNAME x.wild\n",
+        "w.test",
+    )
+    .unwrap();
+    for rtype in [RecordType::TXT, RecordType::A] {
+        let answers = zone.query(&n("alias.w.test"), rtype).answers;
+        assert_eq!((answers.len(), answers[1].rtype), (2, rtype));
+        assert_eq!(answers[1].name, n("x.wild.w.test"));
+    }
+}
+
+#[test]
+fn a_wildcard_that_is_an_empty_nonterminal_leaves_no_data() {
+    let zone = parse_zone(
+        "@ 60 IN SOA ns h 1 60 60 60 60\n@ 60 IN NS ns\nb.*.ent 60 IN A 192.0.2.1\n",
+        "w.test",
+    )
+    .unwrap();
+    for name in ["*.ent.w.test", "x.ent.w.test", "y.x.ent.w.test"] {
+        for rtype in [RecordType::A, RecordType::ANY] {
+            let response = zone.query(&n(name), rtype);
+            assert_eq!((response.rcode, response.answers.len()), (0, 0), "{name}");
+        }
+    }
+    assert_eq!(zone.query(&n("x.w.test"), RecordType::A).rcode, 3);
+}
+
+fn found_plainly(records: &[Record], origin: &Name, name: &Name) -> Option<Vec<Record>> {
+    let owned = |name: &Name| -> Option<Vec<Record>> {
+        let exists = |record: &Record| record.name.ends_with_ignore_case(name);
+        records.iter().any(exists).then(|| {
+            let at = |record: &&Record| record.name.eq_ignore_case(name);
+            records.iter().filter(at).cloned().collect()
+        })
+    };
+    if let Some(records) = owned(name) {
+        return Some(records);
+    }
+    let above = (origin.num_labels()..name.num_labels())
+        .rev()
+        .map(|labels| name.suffix(labels))
+        .find(|above| owned(above).is_some())?;
+    let dname = owned(&above)?
+        .into_iter()
+        .find(|record| record.rtype == RecordType::DNAME);
+    if let Some(dname) = dname {
+        return Some(vec![dname]);
+    }
+    let mut labels = vec![b"*".to_vec()];
+    labels.extend(above.labels().map(<[u8]>::to_vec));
+    owned(&Name::from_labels(labels).unwrap())
+}
+
+#[test]
+fn a_random_zone_finds_what_its_records_say() {
+    const LABELS: [&str; 3] = ["a", "b", "*"];
+    let mut rng = onetdns_core::fuzz::Rng::new(0x5a4f_4e45_0000_0300);
+    let name = |rng: &mut onetdns_core::fuzz::Rng, longest: usize| {
+        let labels = (0..rng.below(longest + 1)).map(|_| LABELS[rng.below(3)]);
+        let labels: Vec<&str> = labels.chain(["m", "test"]).collect();
+        n(&labels.join("."))
+    };
+    let origin = n("m.test");
+    let (mut built, mut wild, mut aliased) = (0, 0, 0);
+    while built < 2000 {
+        let mut records = vec![
+            Record::new(origin.clone(), 60, zone().soa_record().rdata),
+            Record::new(origin.clone(), 60, RData::Ns(n("ns.other.test"))),
+        ];
+        for index in 0..rng.below(7) {
+            let rdata = match rng.below(4) {
+                0 => RData::Dname(n("other.test")),
+                1 => RData::A(Ipv4Addr::from(index as u32)),
+                _ => RData::Txt(vec![vec![index as u8]]),
+            };
+            records.push(Record::new(name(&mut rng, 3), 60, rdata));
+        }
+        let Ok(zone) = Zone::from_records(records.clone()) else {
+            continue;
+        };
+        built += 1;
+        for _ in 0..40 {
+            let asked = name(&mut rng, 5);
+            let expected = found_plainly(&records, &origin, &asked);
+            let found = match zone.find_name(&asked) {
+                Found::Nothing => None,
+                Found::Dname(record) => {
+                    aliased += 1;
+                    Some(vec![record.clone()])
+                }
+                Found::Records(found) => Some(
+                    found
+                        .iter()
+                        .filter_map(|r| zone.at_name(r, &asked))
+                        .collect(),
+                ),
+            };
+            let plain = |records: Option<Vec<Record>>| {
+                records.map(|records| {
+                    let mut values: Vec<_> = records.iter().map(|r| r.rdata.canonical()).collect();
+                    values.sort_unstable();
+                    values.dedup();
+                    values
+                })
+            };
+            let covered = expected.as_ref().is_some_and(|records| {
+                records
+                    .iter()
+                    .any(|record| record.name != asked && record.rtype != RecordType::DNAME)
+            });
+            wild += usize::from(covered);
+            assert_eq!(
+                plain(found),
+                plain(expected),
+                "{asked} 를 {records:?} 에서 찾았습니다"
+            );
+        }
+    }
+    assert!(
+        wild > 1000 && aliased > 1000,
+        "와일드카드 {wild}번, DNAME {aliased}번"
+    );
 }
 
 #[test]
@@ -228,6 +370,26 @@ fn delegation_returns_referral_with_glue() {
             .any(|a| matches!(a.rdata, RData::A(ip) if ip == Ipv4Addr::new(192,0,2,20))),
         "글루 A"
     );
+}
+
+#[test]
+fn of_cuts_below_each_other_the_one_nearest_the_apex_refers() {
+    let zone = parse_zone(
+        "$ORIGIN cut.test.\n@ 60 SOA ns h 1 60 60 60 60\n@ 60 NS ns\nsub 60 NS ns.other.test.\ndeep.sub 60 NS ns.deep.test.\n",
+        "cut.test",
+    )
+    .unwrap();
+    for name in ["sub.cut.test", "deep.sub.cut.test", "a.deep.sub.cut.test"] {
+        let referral = zone.query(&n(name), RecordType::A);
+        assert!(!referral.authoritative);
+        assert_eq!(referral.authority.len(), 1);
+        assert!(
+            referral.authority[0]
+                .name
+                .eq_ignore_case(&n("sub.cut.test")),
+            "{name}: {referral:?}"
+        );
+    }
 }
 
 /// The DS at a cut belongs to the parent.

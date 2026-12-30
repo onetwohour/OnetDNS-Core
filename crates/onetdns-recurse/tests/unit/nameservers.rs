@@ -95,7 +95,7 @@ fn recursive_cache_keys_preserve_raw_name_octets() {
 fn zero_ttl_ns_state_is_not_cached_and_large_entries_are_bounded() {
     let rec = Recursor::new(vec![], Duration::from_secs(1));
     let zone = Name::from_str("example").unwrap();
-    let addresses: Vec<Ipv4Addr> = (0..100).map(|n| Ipv4Addr::new(9, 9, 9, n)).collect();
+    let addresses: Vec<Ipv4Addr> = (0..300).map(|n| Ipv4Addr::from(0x0909_0000 + n)).collect();
     let servers: Vec<SocketAddr> = addresses
         .iter()
         .map(|address| SocketAddr::new((*address).into(), 53))
@@ -113,9 +113,9 @@ fn zero_ttl_ns_state_is_not_cached_and_large_entries_are_bounded() {
         .map(|address| Record::new(ns.clone(), 300, address))
         .collect();
     let (kept, _) = rec.own_addrs(&reply, &ns, RecordType::A);
-    assert_eq!(kept.len(), MAX_CACHED_NS_ADDRS);
+    assert_eq!(kept.len(), MAX_TOTAL_QUERIES);
     rec.deleg_store(&zone, &servers, 300);
-    assert_eq!(rec.deleg_cached(&zone).unwrap().len(), MAX_CACHED_NS_ADDRS);
+    assert_eq!(rec.deleg_cached(&zone).unwrap().len(), MAX_TOTAL_QUERIES);
 }
 
 #[test]
@@ -260,10 +260,8 @@ fn delegation_cache_deepest_evict_and_expiry() {
 }
 
 #[test]
-/// A referral can carry a thousand addresses under a long name. The caches keep a part of them and
-/// charge each entry what it holds.
 fn server_caches_charge_what_they_keep() {
-    let cap = 64;
+    let cap = 127;
     let budget = cap * usize::from(onetdns_forward::UPSTREAM_UDP_PAYLOAD);
     let rec = Recursor::new(vec![], Duration::from_secs(1)).with_ns_cache_max(cap);
     let addrs: Vec<IpAddr> = (0..1_000u32)
@@ -280,14 +278,14 @@ fn server_caches_charge_what_they_keep() {
         rec.ns_addr_store(
             &zone(index),
             RecordType::A,
-            &addrs[..MAX_CACHED_NS_ADDRS],
+            &addrs[..MAX_TOTAL_QUERIES],
             300,
         );
     }
     let last = zone(255);
     assert_eq!(
         rec.deleg_cached(&last).map(|servers| servers.len()),
-        Some(MAX_CACHED_NS_ADDRS),
+        Some(MAX_TOTAL_QUERIES),
         "주소가 많은 위임을 잘라서 담지 않았습니다"
     );
     assert!(addrs_cached(&rec, &last).is_some());
@@ -297,7 +295,7 @@ fn server_caches_charge_what_they_keep() {
     let held = |lens: &mut dyn Iterator<Item = usize>| lens.sum::<usize>();
     let delegations = held(&mut rec.deleg_cache.each().map(|shard| shard.len()));
     let addresses = held(&mut rec.ns_addr_cache.each().map(|shard| shard.len()));
-    let kept = |size: usize| name + MAX_CACHED_NS_ADDRS * size;
+    let kept = |size: usize| name + MAX_TOTAL_QUERIES * size;
     assert!(
         delegations * kept(std::mem::size_of::<SocketAddr>()) <= budget,
         "위임이 예산을 넘게 남았습니다: {delegations}"

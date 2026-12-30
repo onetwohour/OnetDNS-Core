@@ -67,7 +67,7 @@ struct XferEntry {
     file: Option<std::path::PathBuf>,
     primary: std::net::IpAddr,
     port: u16,
-    tsig_key: Option<String>,
+    tsig_key: Option<Arc<str>>,
     role: XferRole,
     /// The source name its zone is served under; a catalog's is the one its members are served
     /// under.
@@ -100,7 +100,7 @@ impl XferEntry {
             file: s.file.clone(),
             primary: s.primary?,
             port: s.primary_port.unwrap_or(53),
-            tsig_key: s.tsig_key.clone(),
+            tsig_key: s.tsig_key.as_deref().map(Arc::from),
             role,
             source,
         })

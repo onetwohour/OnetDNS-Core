@@ -3,6 +3,8 @@
 use crate::compact::CompactDomainMap;
 use crate::table::DomainTable;
 
+pub(super) const MAP_HEADER_BYTES: usize = 3 * 4 + 1;
+
 pub(super) fn compact(entries: &[(&str, u32)]) -> CompactDomainMap {
     CompactDomainMap::try_from_table(table_of(entries)).expect("작은 map은 압축 가능")
 }

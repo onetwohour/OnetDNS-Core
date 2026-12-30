@@ -1,14 +1,28 @@
 //! Response policy zone text: its triggers, and the verdict each action gives.
 
 use std::convert::Infallible;
+use std::io::{self, Read};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use onetdns_core::{BlockResponse, CnameTarget, FilterVerdict, IpNet, RewriteTarget};
 use onetdns_proto::master_file::for_each_logical_line;
 use onetdns_proto::Name;
 
+use super::file::{max_list_bytes, too_large};
 use super::rule::is_unspecified_or_loopback;
 use crate::engine::{EngineParts, RpzIpRule, RpzNameRule};
+
+pub fn read_rpz_list(list: impl Read, parts: &mut EngineParts) -> io::Result<()> {
+    let max = max_list_bytes();
+    let mut list = list.take(max + 1);
+    let mut text = String::new();
+    list.read_to_string(&mut text)?;
+    if list.limit() == 0 {
+        return Err(too_large(max));
+    }
+    parse_rpz_text(&text, parts);
+    Ok(())
+}
 
 /// Reads the zone as a master file (RFC 1035), so `$ORIGIN`, `@`, absolute names, and lines that
 /// leave out the owner mean what they mean in any zone. A trigger is its owner's name below the

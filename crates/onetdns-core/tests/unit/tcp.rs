@@ -53,6 +53,20 @@ fn connect_uses_the_configured_source_address() {
 }
 
 #[test]
+fn work_off_the_clock_leaves_the_deadline_as_far_away() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut stream = DeadlineTcp::connect(listener.local_addr().unwrap(), deadline, None).unwrap();
+    let pause = Duration::from_millis(50);
+    stream.off_the_clock(|| std::thread::sleep(pause));
+    let moved = stream.deadline.unwrap() - deadline;
+    // The clock behind a Windows sleep ticks every 16 ms.
+    assert!(moved >= pause - Duration::from_millis(16), "{moved:?}");
+    stream.set_deadline(None);
+    assert_eq!(stream.off_the_clock(|| 7), 7);
+}
+
+#[test]
 fn a_stream_that_resets_on_close_resets_its_peer() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();

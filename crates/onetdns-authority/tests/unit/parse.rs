@@ -229,7 +229,7 @@ fn known_types_in_the_generic_form_read_as_their_type() {
         "example.test.",
     )
     .unwrap();
-    let rdata: Vec<_> = records.into_iter().map(|record| record.rdata).collect();
+    let rdata: Vec<_> = records.iter().map(|record| record.rdata.clone()).collect();
     assert_eq!(
         rdata,
         [

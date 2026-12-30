@@ -1,7 +1,7 @@
 //! ZONEMD (RFC 8976): the digest of a whole zone, checked when it is loaded and computed again when
 //! this server changes the zone.
 
-use onetdns_proto::{Name, RData, Record};
+use onetdns_proto::{Name, RData, Record, RecordType};
 
 use crate::records::Rrsig;
 
@@ -178,57 +178,54 @@ pub(crate) fn keep_computed(records: &mut Vec<Record>, apex: &Name) {
     });
 }
 
-/// Excludes the apex ZONEMD and its RRSIG, which would make the digest circular, sorts the rest by
-/// name, type and RDATA, and hashes each distinct record once. `None` for an unsupported
-/// algorithm.
 pub fn compute_zonemd_simple(records: &[Record], apex: &Name, hash_alg: u8) -> Option<Vec<u8>> {
-    use sha2::Digest;
-    let mut incl: Vec<&Record> = records
+    match hash_alg {
+        SHA384 => Some(digest_simple::<sha2::Sha384>(records, apex)),
+        SHA512 => Some(digest_simple::<sha2::Sha512>(records, apex)),
+        _ => None,
+    }
+}
+
+/// RFC 8976 leaves out the apex ZONEMD and its RRSIG and hashes duplicates once.
+fn digest_simple<D: sha2::Digest>(records: &[Record], apex: &Name) -> Vec<u8> {
+    let signs_zonemd = |record: &Record| {
+        record.rtype == RecordType::RRSIG
+            && record.name.eq_ignore_case(apex)
+            && Rrsig::from_record(record).is_some_and(|sig| sig.type_covered == ZONEMD_TYPE)
+    };
+    let mut included: Vec<&Record> = records
         .iter()
-        .filter(|r| {
-            if at_apex(r, apex) {
-                return false;
-            }
-            if r.name.eq_ignore_case(apex) && r.rtype.0 == 46 {
-                if let Some(sig) = Rrsig::from_record(r) {
-                    if sig.type_covered == ZONEMD_TYPE {
-                        return false;
-                    }
-                }
-            }
-            true
-        })
+        .filter(|record| !at_apex(record, apex) && !signs_zonemd(record))
         .collect();
-    incl.sort_by(|a, b| {
+    included.sort_by(|a, b| {
         a.name
             .canonical_cmp(&b.name)
             .then(a.rtype.0.cmp(&b.rtype.0))
             .then_with(|| a.rdata.canonical().cmp(&b.rdata.canonical()))
     });
 
-    let mut buf = Vec::new();
-    let mut last: Option<(Vec<u8>, u16, u16, Vec<u8>)> = None;
-    for r in &incl {
-        let crd = r.rdata.canonical();
-        let owner = r.name.canonical_key();
-
-        let key = (owner.clone(), r.rtype.0, r.class.0, crd.clone());
-        if last.as_ref() == Some(&key) {
-            continue;
+    let mut hasher = D::new();
+    let (mut last, mut next) = (Vec::new(), Vec::new());
+    for record in included {
+        let rdata = record.rdata.canonical();
+        let mut head = [0; 10];
+        head[..2].copy_from_slice(&record.rtype.0.to_be_bytes());
+        head[2..4].copy_from_slice(&record.class.0.to_be_bytes());
+        head[4..8].copy_from_slice(&record.ttl.to_be_bytes());
+        head[8..].copy_from_slice(&(rdata.len() as u16).to_be_bytes());
+        next.clear();
+        next.extend_from_slice(&record.name.canonical_key());
+        let owner = next.len();
+        next.extend_from_slice(&head[..4]);
+        next.extend_from_slice(&rdata);
+        if next != last {
+            hasher.update(&next[..owner]);
+            hasher.update(head);
+            hasher.update(&rdata);
+            std::mem::swap(&mut last, &mut next);
         }
-        buf.extend_from_slice(&owner);
-        buf.extend_from_slice(&r.rtype.0.to_be_bytes());
-        buf.extend_from_slice(&r.class.0.to_be_bytes());
-        buf.extend_from_slice(&r.ttl.to_be_bytes());
-        buf.extend_from_slice(&(crd.len() as u16).to_be_bytes());
-        buf.extend_from_slice(&crd);
-        last = Some(key);
     }
-    match hash_alg {
-        SHA384 => Some(sha2::Sha384::digest(&buf).to_vec()),
-        SHA512 => Some(sha2::Sha512::digest(&buf).to_vec()),
-        _ => None,
-    }
+    hasher.finalize().to_vec()
 }
 
 #[cfg(test)]

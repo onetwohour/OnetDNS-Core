@@ -39,16 +39,29 @@ fn configured_entry(origin: &str, primary: std::net::SocketAddr, role: XferRole)
 /// Uses the real nonblocking listener; a test-only receive path would test only itself and
 /// leave the real listener's deadlines and checks untested.
 pub(super) fn admitted_xfr(
-    mut admission: SecondaryXfrAdmission,
     address: std::net::SocketAddr,
     origin: &str,
     current: Option<onetdns_authority::Zone>,
     timeout: Duration,
 ) -> Result<PreparedXfrIo, String> {
+    received(started_xfr(address, origin, current, timeout)?)
+}
+
+pub(super) fn started_xfr(
+    address: std::net::SocketAddr,
+    origin: &str,
+    current: Option<onetdns_authority::Zone>,
+    timeout: Duration,
+) -> Result<SecondaryXfrAdmission, String> {
+    let mut admission = SecondaryXfrAdmission::default();
     let job = SecondaryRefreshJob::new(Arc::new(zone_entry(origin, address)), true);
     admission
         .start(job, Some(1), current, &Default::default(), timeout)
         .map_err(|error| error.1.clone())?;
+    Ok(admission)
+}
+
+pub(super) fn received(mut admission: SecondaryXfrAdmission) -> Result<PreparedXfrIo, String> {
     let limit = std::time::Instant::now() + Duration::from_secs(5);
     loop {
         let (mut ready, failed) = admission.poll();
@@ -100,14 +113,8 @@ pub(super) fn axfr_fetch(
     origin: &onetdns_proto::Name,
     timeout: Duration,
 ) -> Result<Vec<onetdns_proto::Record>, String> {
-    let io = admitted_xfr(
-        SecondaryXfrAdmission::default(),
-        address,
-        &origin.to_ascii_lower(),
-        None,
-        timeout,
-    )?;
-    Ok(axfr_fetch_prepared(origin, None, io)?)
+    let io = admitted_xfr(address, &origin.to_ascii_lower(), None, timeout)?;
+    Ok(axfr_fetch_prepared(origin, None, io)?.into_records())
 }
 
 /// Never panics on socket errors: deadline tests make the client give up and close first, and

@@ -245,9 +245,8 @@ fn ddns_refuses_to_change_a_zone_signed_elsewhere() {
         onetdns_core::unix_now(),
         &onetdns_dnssec::sign::DenialMode::Nsec,
     );
-    let text = onetdns_authority::Zone::from_records(signed)
-        .unwrap()
-        .to_master_file();
+    let text =
+        crate::zones::testing::master_text(&onetdns_authority::Zone::from_records(signed).unwrap());
     let (store, srv, file) = ddns_server(&text, "ext.test");
     let host = ApRecord::new(
         ApName::from_str("new.ext.test").unwrap(),

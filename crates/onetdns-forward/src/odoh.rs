@@ -7,7 +7,7 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use onetdns_core::{MutexExt, Uptime};
+use onetdns_core::{upstream, MutexExt, Uptime};
 use onetdns_http2::{H2Error, ObliviousMedia};
 use onetdns_proto::Message;
 use onetdns_tls::hpke::{
@@ -17,6 +17,7 @@ use onetdns_tls::{TlsError, TrustStore};
 use zeroize::Zeroizing;
 
 use crate::doh::{self, ConnectError, DohConn};
+use crate::idle::{self, Idle, SharedIdle};
 use crate::upstream::Endpoint;
 use crate::{validate_response, ForwardError};
 
@@ -359,16 +360,38 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// Idle target connections a relay keeps, across all targets.
-const MAX_IDLE_RELAY_CONNECTIONS: usize = 16;
+type Target = (SocketAddr, String, crate::trust::TlsCacheScope);
 
-/// Relays ObliviousDoHMessages to ODoH targets and Encapsulated Requests to OHTTP gateways.
-/// Connections are shared by all clients, as RFC 9230 recommends, so a target cannot group queries
-/// by connection; a request takes one out of the pool and puts it back when the target has
-/// answered.
+impl Idle<Target> for DohConn {
+    fn still_open(&mut self, _: &Target) -> bool {
+        match self
+            .client
+            .stream_mut()
+            .inner_mut()
+            .get_ref()
+            .peek(&mut [0])
+        {
+            Ok(waiting) => waiting > 0,
+            Err(error) => error.kind() == std::io::ErrorKind::WouldBlock,
+        }
+    }
+}
+
+/// RFC 9230: shared by all clients, so a target cannot group queries by connection.
+fn pool() -> &'static SharedIdle<Target, DohConn> {
+    static POOL: OnceLock<SharedIdle<Target, DohConn>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        upstream::on_shortage(idle::close_one);
+        SharedIdle::new()
+    })
+}
+
+pub(crate) fn close_idle() -> bool {
+    pool().close_one()
+}
+
 pub struct Relay {
     trust: Arc<TrustStore>,
-    idle: Mutex<Vec<((SocketAddr, String, crate::trust::TlsCacheScope), DohConn)>>,
 }
 
 /// What the target answered.
@@ -422,10 +445,7 @@ impl Default for Relay {
 
 impl Relay {
     pub fn with_trust(trust: Arc<TrustStore>) -> Self {
-        Self {
-            trust,
-            idle: Mutex::new(Vec::new()),
-        }
+        Self { trust }
     }
 
     /// POSTs `message` to the target at `https://server_name/path` on `addr`, without redirects
@@ -447,13 +467,7 @@ impl Relay {
         let mut retried = false;
         loop {
             // The retry connects anew: the other idle connections sat as long and may be as dead.
-            let pooled = (!retried)
-                .then(|| {
-                    let mut idle = self.idle.lock_recover();
-                    let found = idle.iter().position(|(have, _)| *have == key);
-                    found.map(|index| idle.swap_remove(index).1)
-                })
-                .flatten();
+            let pooled = (!retried).then(|| pool().take(&key)).flatten();
             let reused = pooled.is_some();
             let mut conn = match pooled {
                 Some(conn) => conn,
@@ -494,11 +508,8 @@ impl Relay {
                 }
                 Err(H2Error::Protocol) => return Err(RelayError::HttpProtocol),
             };
-            let mut idle = self.idle.lock_recover();
-            if idle.len() == MAX_IDLE_RELAY_CONNECTIONS {
-                idle.remove(0);
-            }
-            idle.push((key, conn));
+            conn.rest();
+            pool().put(key, conn);
             return relayed;
         }
     }

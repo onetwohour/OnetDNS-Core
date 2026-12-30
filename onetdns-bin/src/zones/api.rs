@@ -272,11 +272,11 @@ impl ZoneState {
             if added.iter().any(|record| record.rtype == RecordType::SOA) {
                 return Err("A DNS zone has one SOA record, so another cannot be added".into());
             }
-            for record in &added {
+            for record in added.iter() {
                 self.refuse_signing_type(served, record.rtype)?;
             }
             let mut records = zone_records_without_closing_soa(served);
-            records.extend(added);
+            records.extend(added.into_records());
             let given = Zone::from_records(records)
                 .map_err(invalid)?
                 .with_home(home_for(cfg, &name, Some(served))?);

@@ -9,53 +9,35 @@ use crate::testing::{n, zone};
 #[cfg(target_pointer_width = "64")]
 fn authoritative_storage_layout_stays_compact() {
     assert_eq!(std::mem::size_of::<StoredRecord>(), 8);
-    assert_eq!(std::mem::size_of::<RecordRange>(), 8);
-    assert_eq!(std::mem::size_of::<OwnerSlot>(), 12);
+    assert_eq!(std::mem::size_of::<NameSlot>(), 12);
 }
 
 #[test]
 /// Over-limit TTLs are clamped, and other types must report their type without reading the
 /// arena.
 fn stored_record_packs_tag_and_value_without_losing_either() {
-    let mut aaaa = Vec::new();
-    let mut other = Vec::new();
     let owner = Name::from_str("h.bench.test.").unwrap();
-
-    let a = StoredRecord::from_record(
+    let address = Ipv6Addr::LOCALHOST;
+    let records = [
         Record::new(owner.clone(), 3600, RData::A(Ipv4Addr::new(192, 0, 2, 7))),
-        &mut aaaa,
-        &mut other,
-    )
-    .unwrap();
-    assert_eq!(a.rtype(), RecordType::A);
-    assert_eq!(a.ttl(), 3600);
-    assert_eq!(
-        a.materialize(&owner, &aaaa, &other).unwrap().rdata,
-        RData::A(Ipv4Addr::new(192, 0, 2, 7))
-    );
-
-    let clamped = StoredRecord::from_record(
         Record::new(owner.clone(), u32::MAX, RData::A(Ipv4Addr::LOCALHOST)),
-        &mut aaaa,
-        &mut other,
-    )
-    .unwrap();
-    assert_eq!(clamped.ttl(), STORED_TTL_MAX, "상한을 넘는 TTL은 깎는다");
-    assert_eq!(clamped.rtype(), RecordType::A);
-
-    let ns = StoredRecord::from_record(
         Record::new(owner.clone(), 300, RData::Ns(owner.clone())),
-        &mut aaaa,
-        &mut other,
-    )
-    .unwrap();
-    assert_eq!(ns.rtype(), RecordType::NS, "아레나 없이 타입이 나와야 한다");
-    assert_eq!(
-        ns.full(&other).unwrap().ttl,
-        300,
-        "TTL은 아레나가 가지고 있다"
-    );
-    assert!(a.full(&other).is_none(), "압축 변형은 온전한 레코드가 없다");
+        Record::new(owner.clone(), 60, RData::Aaaa(Ipv6Addr::UNSPECIFIED)),
+        Record::new(owner.clone(), 60, RData::Aaaa(address)),
+        Record::new(owner.clone(), 400, RData::Txt(vec![b"x".to_vec()])),
+    ];
+    let stored = stored(&records);
+    let addresses = [Ipv6Addr::UNSPECIFIED, address];
+    let others = [records[2].clone(), records[5].clone()];
+    for (held, record) in stored.iter().zip(&records) {
+        assert_eq!(held.rtype(), record.rtype, "아레나 없이 타입이 나와야 한다");
+        let mut whole = record.clone();
+        whole.ttl = whole.ttl.min(STORED_TTL_MAX);
+        assert_eq!(held.materialize(&owner, &addresses, &others), Some(whole));
+        let compact = matches!(record.rtype, RecordType::A | RecordType::AAAA);
+        assert_eq!(held.full(&others), (!compact).then_some(record));
+        assert!(!compact || held.ttl() == record.ttl.min(STORED_TTL_MAX));
+    }
 }
 
 #[test]

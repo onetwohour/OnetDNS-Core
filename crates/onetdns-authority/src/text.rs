@@ -1,35 +1,25 @@
 //! Master file text for records and zones; `parse_zone` reads it back.
 
+use std::io::{self, Write};
+
 use onetdns_core::to_hex;
 use onetdns_proto::{Name, RData, Record, RecordType};
 
+use super::source::{SourceDigest, ZoneText};
 use super::{svcb, Zone};
 
 impl Zone {
-    /// Writes the zone as master file text, for persisting dynamic updates. Names are sorted, so
-    /// the same zone always gives the same text and a file comparison shows whether it changed.
-    pub fn to_master_file(&self) -> String {
-        let mut out = String::new();
-        out.push_str(&format!("$ORIGIN {}\n", self.origin));
-        out.push_str(";; File in which OnetDNS saves dynamic DNS updates. Keep the format when editing it by hand.\n");
-        let soa = self.soa_record();
-        out.push_str(&record_to_master_line(&soa));
-        let mut names: Vec<&[u8]> = self.records.keys().collect();
-        names.sort();
-        for n in names {
-            let Some(owner) = Name::from_uncompressed_wire(n) else {
-                continue;
-            };
-            for r in self.records_for_key(n).unwrap_or_default() {
-                if r.rtype() != RecordType::SOA {
-                    if let Some(record) = r.materialize(&owner, &self.aaaa_arena, &self.other_arena)
-                    {
-                        out.push_str(&record_to_master_line(&record));
-                    }
-                }
+    pub fn write_master_file(&self, signed: bool, out: impl Write) -> io::Result<SourceDigest> {
+        let mut text = ZoneText::new(out);
+        text.push(&format!("$ORIGIN {}\n", self.origin))?;
+        text.push(";; File in which OnetDNS saves dynamic DNS updates. Keep the format when editing it by hand.\n")?;
+        text.push(&record_to_master_line(&self.soa_record()))?;
+        for record in self.all_records() {
+            if record.rtype != RecordType::SOA {
+                text.push(&record_to_master_line(&record))?;
             }
         }
-        out
+        text.finish(signed)
     }
 }
 

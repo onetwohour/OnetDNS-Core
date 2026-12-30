@@ -16,10 +16,11 @@ const PARSED_RULES: &str = "\
 ";
 
 fn parsed(text: &str) -> ParsedList {
-    ParsedList::parse(false, |on_line| {
+    ParsedList::parse(false, usize::MAX, |on_line| {
         text.lines().for_each(on_line);
         Ok(())
     })
+    .unwrap()
     .unwrap()
 }
 
@@ -86,6 +87,20 @@ fn parsed_list_rejects_wrong_key_truncation_and_every_single_byte_corruption() {
         damaged[index] ^= 0x5a;
         assert!(decode_list(&damaged, [7; 32]).is_err());
     }
+}
+
+#[test]
+fn names_that_grow_past_the_room_left_for_them_are_rejected() {
+    let list = parsed("||ads.example^\n||tracker.ads.example^\n");
+    let (_, set) = &list.sets[0];
+    let mut w = Encoder::default();
+    encode_names(&mut w, &set.suffix).unwrap();
+    let names: usize = set.suffix.names().map(str::len).sum();
+    let left = |mut room: usize| {
+        decode_names(&mut Decoder::new(w.bytes.as_slice()), &mut room).map(|_| room)
+    };
+    assert_eq!(left(names + 3).ok(), Some(3));
+    assert!(left(names - 1).is_err());
 }
 
 #[test]

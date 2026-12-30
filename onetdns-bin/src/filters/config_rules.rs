@@ -4,7 +4,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
 
 use onetdns_config::{LocalZone, LocalZoneKind, Rewrite};
-use onetdns_core::fs::read_text_limited;
+use onetdns_core::fs::open_regular;
 use onetdns_core::RewriteTarget;
 use onetdns_filter::{EngineParts, LocalZoneAction, StaticZone};
 
@@ -29,9 +29,9 @@ pub(super) fn merge_config_filters(
         apply_local_zone(parts, lz).map_err(|error| format!("local_zones[{index}]: {error}"))?;
     }
     for f in rpz_files {
-        let text = read_text_limited(f, onetdns_filter::MAX_LIST_BYTES)
+        open_regular(f)
+            .and_then(|file| onetdns_filter::read_rpz_list(file, parts))
             .map_err(|error| format!("Could not read the RPZ file ({}): {error}", f.display()))?;
-        onetdns_filter::parse_rpz_text(&text, parts);
     }
     Ok(())
 }

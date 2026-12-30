@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::zones::read_sources;
-use crate::zones::testing::{kept_in, tiny_zone, tiny_zone_text};
+use crate::zones::testing::{kept_in, master_text, tiny_zone, tiny_zone_text};
 
 type Keys = [(onetdns_proto::Name, ZoneSigningCtx)];
 
@@ -252,10 +252,11 @@ fn a_zone_this_server_signs_passes_the_zonemd_check_at_each_start() {
         ),
         "digest.test",
     )
-    .unwrap();
+    .unwrap()
+    .into_records();
     onetdns_dnssec::refresh_zonemd(&mut records);
     let given = onetdns_authority::Zone::from_records(records).unwrap();
-    std::fs::write(&file, given.to_master_file()).unwrap();
+    std::fs::write(&file, master_text(&given)).unwrap();
     let checked = |zone: onetdns_config::ZoneConfig| Config {
         zones: vec![zone],
         zonemd_check: true,
@@ -873,10 +874,8 @@ fn turning_signing_off_removes_what_signing_added_under_a_new_serial() {
     let build = start(&config, &[]);
     let zone = build.store.zone_exact(&origin).unwrap();
     assert_eq!(
-        zone.to_master_file(),
-        onetdns_authority::parse_zone(&tiny_zone_text("unsigned.test", 8), "unsigned.test")
-            .unwrap()
-            .to_master_file(),
+        master_text(zone),
+        master_text(&tiny_zone("unsigned.test", 8)),
         "서명을 끈 영역은 서명하기 전의 영역에서 serial 만 올린 것이어야 합니다"
     );
     assert_eq!(build.unsaved, [unsaved(&origin, false)]);
@@ -928,7 +927,7 @@ fn a_zone_file_not_as_this_server_signed_it_keeps_its_dnssec_records() {
     let records = signed_records(&tiny_zone_text("presigned.test", 7), &signers, 60);
     let signed = onetdns_authority::Zone::from_records(records.clone()).unwrap();
     let presigned = dir.join("presigned.zone");
-    std::fs::write(&presigned, signed.to_master_file()).unwrap();
+    std::fs::write(&presigned, master_text(&signed)).unwrap();
     let edited = dir.join("edited.zone");
     save_signed(&edited, records);
     let text = std::fs::read_to_string(&edited).unwrap();

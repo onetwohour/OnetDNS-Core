@@ -170,6 +170,31 @@ fn failed_authentication_does_not_push_out_who_changed_what() {
 }
 
 #[test]
+fn a_ring_of_the_longest_entries_holds_no_more_than_requests_may() {
+    let mut log = AuditLog::new(4);
+    assert_eq!(log.text, Holder::ControlRequests.bytes() / 4);
+    log.text = 40;
+    let record = |body: &str| {
+        let context = AuditContext {
+            role: Some(Role::ReadOnly),
+            actor: "bob",
+            method: "POST",
+            path: "/v1/explain",
+            peer: "192.0.2.1",
+            status: 200,
+        };
+        log.record_request_actor(context, body, b"");
+        let shown = json::parse(&log.json()).unwrap();
+        let entries = shown.get("entries").and_then(json::Json::as_array).unwrap();
+        let detail = entries.last().unwrap().get("detail").unwrap();
+        detail.as_str().unwrap().to_string()
+    };
+    assert_eq!(record(r#"{"name":"kid"}"#), "request_keys=name name=kid");
+    let cut = record(&format!(r#"{{"{}":1}}"#, "가".repeat(100)));
+    assert_eq!(cut, format!("request_keys={}", "가".repeat(5)));
+}
+
+#[test]
 fn a_path_tried_without_credentials_is_kept_only_as_long_as_a_route() {
     let log = AuditLog::new(2);
     let long = format!("/v1/{}", "a".repeat(8000));

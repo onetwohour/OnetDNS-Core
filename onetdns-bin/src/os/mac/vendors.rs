@@ -4,10 +4,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use onetdns_core::fs::read_text_limited;
-
-const MAX_VENDOR_DB_FILE: u64 = 16 * 1024 * 1024;
-const MAX_VENDOR_ENTRIES: usize = 200_000;
+use onetdns_core::fs::read_regular_text;
 
 /// Common vendors are known without a file.
 const BUILTIN_OUI: &[(u32, &str)] = &[
@@ -65,7 +62,7 @@ impl VendorDb {
     pub fn load(path: Option<&str>) -> Self {
         let mut db = Self::builtin();
         let Some(p) = path else { return db };
-        match read_text_limited(Path::new(p), MAX_VENDOR_DB_FILE) {
+        match read_regular_text(Path::new(p)) {
             Ok(text) => {
                 let n = db.read(&text);
                 onetdns_core::info!(event = "mac.vendor_db_loaded", path = %p, entries = n, "Loaded the MAC vendor database");
@@ -80,7 +77,7 @@ impl VendorDb {
     /// Adds the blocks the text names and returns how many.
     fn read(&mut self, text: &str) -> usize {
         let mut n = 0;
-        for (block, name) in Blocks::new(text).take(MAX_VENDOR_ENTRIES) {
+        for (block, name) in Blocks::new(text) {
             self.insert(block, name);
             n += 1;
         }

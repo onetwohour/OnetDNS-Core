@@ -7,7 +7,6 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use onetdns_authority::budget::SOURCE_BYTES;
 use onetdns_authority::{Zone, ZoneStore};
 use onetdns_config::Config;
 use onetdns_core::poll::{AsSocket, Interest, PollSet, Waker};
@@ -16,8 +15,7 @@ use onetdns_core::{unix_now, uptime, Clocks, MutexExt, SnapshotCell};
 use onetdns_proto::{Name, RData, Soa};
 
 use super::admission::{
-    PreparedSecondaryXfr, SecondaryXfrAdmission, XfrBufferReservation,
-    SECONDARY_XFR_ADMISSION_MAX_IN_FLIGHT,
+    PreparedSecondaryXfr, SecondaryXfrAdmission, SECONDARY_XFR_ADMISSION_MAX_IN_FLIGHT,
 };
 use super::axfr::axfr_fetch_prepared;
 use super::cache::{last_checked, mark_secondary_refresh, save_secondary_cache};
@@ -36,7 +34,7 @@ use crate::zones::{
     catalog_members, remove_zones, serial_gt, swap_zone, zonemd_ok, SharedLedger, ZoneState,
     ZonemdPolicy,
 };
-use schedule::{Checked, Schedule};
+use schedule::{Checked, Listed, Schedule};
 
 /// Transfers parsed at once.
 const SECONDARY_REFRESH_MAX_IN_FLIGHT: usize = 4;
@@ -110,21 +108,12 @@ fn served_elsewhere(store: &ZoneStore, entry: &XferEntry) -> bool {
     !entry.is_catalog() && store.zone_exact(&entry.name).is_some() && held(store, entry).is_none()
 }
 
-/// Whether `zone` may replace what the member `entry` holds: a catalog's members stay within
-/// `budget` together, so a primary cannot make this server hold more by listing more or larger
-/// zones.
-fn fits_member_budget(store: &ZoneStore, entry: &XferEntry, zone: &Zone, budget: usize) -> bool {
-    let held = held(store, entry).map_or(0, Zone::footprint);
-    store.source_bytes(&entry.source) - held + zone.footprint() <= budget
-}
-
 fn run_prepared_secondary_transfer(
     entry: &XferEntry,
     current: Option<&Zone>,
     remote_serial: Option<u32>,
     tsig_keys: &TsigKeys,
     prepared: PreparedXfrIo,
-    _reservation: XfrBufferReservation,
 ) -> Result<SecondaryXferOutcome, String> {
     let key = tsig_keys.find(entry.tsig_key.as_deref()).map(Arc::as_ref);
     if entry.tsig_key.is_some() && key.is_none() {
@@ -168,7 +157,7 @@ fn run_prepared_secondary_transfer(
 
     let records = axfr_fetch_prepared(&entry.name, key, prepared)?;
     let zone =
-        Zone::from_records(records).map_err(|error| format!("Invalid AXFR zone data: {error}"))?;
+        Zone::from_transfer(records).map_err(|error| format!("Invalid AXFR zone data: {error}"))?;
     Ok(SecondaryXferOutcome::Zone(
         Box::new(zone),
         SecondaryXferKind::Axfr,
@@ -211,15 +200,10 @@ fn save_refresh_state(entry: &XferEntry, wall: u64, serial: u32) {
     }
 }
 
-/// Builds the schedule for `entries` and adopts the transferred zones in `held` they own: a
-/// configured secondary's zone, and a member of a configured catalog. Also returns the transferred
-/// zones to stop serving (the rest, and the adopted ones `recheck` rejects), and the adopted zones
-/// to serve again under the source of their new owner. A zone `last` tracked in the same role keeps
-/// its times.
 fn adopt(
     entries: Vec<XferEntry>,
     held: &ZoneStore,
-    last: &Schedule,
+    last: &mut Schedule,
     recheck: Option<ZonemdPolicy>,
 ) -> (Schedule, Vec<Name>, Vec<Zone>) {
     let mut members = Vec::new();
@@ -285,7 +269,20 @@ fn adopt(
         let due = kept
             .filter(|_| expires.is_some())
             .map_or(now, |(due, ..)| due);
-        schedule.add(Arc::new(entry), due, expires).refreshed = refreshed;
+        let listed = last
+            .zones
+            .get_mut(&entry.name)
+            .filter(|_| entry.is_catalog())
+            .and_then(|zone| zone.listed.take())
+            .map(|listed| {
+                Box::new(Listed {
+                    soa: None,
+                    ..*listed
+                })
+            });
+        let zone = schedule.add(Arc::new(entry), due, expires);
+        zone.refreshed = refreshed;
+        zone.listed = listed;
     }
     (schedule, dropped, moved)
 }
@@ -381,7 +378,7 @@ impl StagedRefresh {
         let state_clocks = last
             .as_ref()
             .map_or_else(Clocks::now, |(.., clocks)| *clocks);
-        let last = last.map(|(schedule, ..)| schedule).unwrap_or_default();
+        let mut last = last.map(|(schedule, ..)| schedule).unwrap_or_default();
         let relocated = self
             .entries
             .iter()
@@ -394,7 +391,7 @@ impl StagedRefresh {
         let schedule = {
             let mut ledger = zones.ledger.lock_recover();
             let (schedule, dropped, moved) =
-                adopt(self.entries, &zones.store.load(), &last, recheck);
+                adopt(self.entries, &zones.store.load(), &mut last, recheck);
             if let Some(first) = dropped.first() {
                 onetdns_core::info!(event = "authority.transferred_zones_dropped", origin = %first.to_ascii_lower(), count = dropped.len(), "Stopped serving transferred DNS zones the configuration no longer keeps");
                 remove_zones(&zones.store, &mut ledger, &zones.notify, &dropped);
@@ -534,11 +531,11 @@ impl Refresh {
     /// Returns the zone held; a catalog is not held as a zone.
     fn sync<'s>(&self, job: &mut SecondaryRefreshJob, store: &'s ZoneStore) -> Option<&'s Zone> {
         let (held, soa) = if job.entry.is_catalog() {
-            let applied = self.schedule.current(job);
-            (
-                None,
-                applied.and_then(|catalog| catalog.catalog_soa.as_deref()),
-            )
+            let listed = self
+                .schedule
+                .current(job)
+                .and_then(|zone| zone.listed.as_ref());
+            (None, listed.and_then(|listed| listed.soa.as_deref()))
         } else {
             let held = held(store, &job.entry);
             (held, held.map(Zone::soa))
@@ -710,7 +707,6 @@ impl Refresh {
                             transfer.remote_serial,
                             &task_keys,
                             transfer.io,
-                            transfer.reservation,
                         )
                     }));
                     let _ = report.send(parsed.unwrap_or_else(|_| Err(PARSER_PANICKED.into())));
@@ -855,12 +851,6 @@ impl Refresh {
     fn install(&self, job: &SecondaryRefreshJob, zone: Zone, kind: SecondaryXferKind) -> Checked {
         let entry = &job.entry;
         let serial = zone.soa().serial;
-        if let XferRole::Member(catalog) = &entry.role {
-            if !fits_member_budget(&self.store.load(), entry, &zone, SOURCE_BYTES) {
-                onetdns_core::warn!(event = "authority.catalog_members_over_budget", catalog = %catalog.to_ascii_lower(), origin = %entry.name.to_ascii_lower(), serial, "The catalog's member zones would outgrow their memory budget; not applying the new data, retrying next refresh");
-                return Checked::Failed;
-            }
-        }
         let zone = zone.with_source_name(entry.source.clone());
         let origin = zone.origin().clone();
         {
@@ -905,10 +895,7 @@ impl Refresh {
         Checked::Updated
     }
 
-    /// RFC 9432: a member leaves with the catalog that configured it, and one named like a zone
-    /// configured elsewhere is ignored. A task adopts every transferred zone it owns when it starts,
-    /// so a zone held without an entry is not ours. A list no newer than the one applied is not
-    /// applied.
+    /// RFC 9432: a member leaves with its catalog; one configured elsewhere is ignored.
     fn apply_catalog(
         &mut self,
         catalog: &SecondaryRefreshJob,
@@ -919,7 +906,7 @@ impl Refresh {
         let applied = self
             .schedule
             .current(catalog)
-            .and_then(|tracked| tracked.catalog_soa.as_deref())
+            .and_then(|tracked| tracked.listed.as_ref()?.soa.as_deref())
             .map(|applied| applied.serial);
         if let Some(applied) = applied.filter(|&applied| !serial_gt(soa.serial, applied)) {
             return not_newer(&catalog.entry, soa.serial, applied);
@@ -930,6 +917,10 @@ impl Refresh {
         members.retain(|member| !member.is_root());
         if members.len() < listed {
             onetdns_core::warn!(event = "authority.catalog_root_refused", catalog = %owner.to_ascii_lower(), "Ignored the root zone the catalog lists, which would answer for every name");
+        }
+        if !self.schedule.pay_for_members(owner, &members) {
+            onetdns_core::warn!(event = "authority.catalog_members_over_budget", catalog = %owner.to_ascii_lower(), members = members.len(), serial = soa.serial, "Not enough memory is left for zones to track all the catalog lists; keeping the previous list, retrying next refresh");
+            return Checked::Failed;
         }
         let gone = self.schedule.remove_members(owner, &members);
         if let Some(first) = gone.first() {
@@ -973,8 +964,9 @@ impl Refresh {
         if let Some(first) = clashes.first() {
             onetdns_core::warn!(event = "authority.catalog_member_clash", catalog = %owner.to_ascii_lower(), member = %first.to_ascii_lower(), count = clashes.len(), "Ignored catalog members named like zones configured elsewhere");
         }
-        if let Some(tracked) = self.schedule.zones.get_mut(owner) {
-            tracked.catalog_soa = Some(soa);
+        let tracked = self.schedule.zones.get_mut(owner);
+        if let Some(listed) = tracked.and_then(|tracked| tracked.listed.as_mut()) {
+            listed.soa = Some(soa);
         }
         Checked::Updated
     }

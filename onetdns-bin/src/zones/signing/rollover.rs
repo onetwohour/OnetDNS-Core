@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use onetdns_config::Config;
-use onetdns_core::fs::{read_regular_text, read_text_limited};
+use onetdns_core::fs::read_regular_text;
 use onetdns_core::signal::Signal;
 use onetdns_core::unix_now;
 use onetdns_dnssec::sign::{SignAlgorithm, ZoneSigner};
@@ -23,7 +23,6 @@ use crate::atomic_file::{atomic_write_private, replace_file};
 use crate::config::{config_write_lock, StagedRestart, Start};
 use crate::threads::{JobGroup, ReadyThread};
 use crate::zones::StoreReload;
-use crate::LOCAL_STATE_MAX_BYTES;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Phase {
@@ -150,7 +149,7 @@ pub(super) fn recover_promotion(active: &Path) -> std::io::Result<bool> {
     if !missing(active)? || missing(&prev)? || missing(&next_path(active))? {
         return Ok(false);
     }
-    let saved = match read_text_limited(&state_path(active), LOCAL_STATE_MAX_BYTES) {
+    let saved = match read_regular_text(&state_path(active)) {
         Ok(text) => RollState::parse(&text),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(e),
@@ -261,7 +260,7 @@ impl RollingZone {
     /// other failure to read it leaves the file for the next check.
     fn saved_state(&self) -> Result<Option<RollState>, String> {
         let path = state_path(&self.zsk);
-        let saved = match read_text_limited(&path, LOCAL_STATE_MAX_BYTES) {
+        let saved = match read_regular_text(&path) {
             Ok(text) => RollState::parse(&text),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) if unusable(&e) => None,
@@ -320,9 +319,7 @@ impl RollingZone {
 fn unusable(error: &std::io::Error) -> bool {
     matches!(
         error.kind(),
-        std::io::ErrorKind::NotFound
-            | std::io::ErrorKind::InvalidData
-            | std::io::ErrorKind::FileTooLarge
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidData
     )
 }
 

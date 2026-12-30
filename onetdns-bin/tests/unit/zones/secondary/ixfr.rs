@@ -1,7 +1,6 @@
 use super::*;
 use std::time::Duration;
 
-use crate::zones::secondary::admission::SecondaryXfrAdmission;
 use crate::zones::secondary::testing::{admitted_xfr, xfr_record_server};
 
 fn ixfr_fetch(
@@ -10,7 +9,6 @@ fn ixfr_fetch(
     timeout: Duration,
 ) -> Result<IxfrFetchResult, XfrError> {
     let io = admitted_xfr(
-        SecondaryXfrAdmission::default(),
         address,
         &current.origin().to_ascii_lower(),
         Some(current.clone()),
@@ -20,35 +18,103 @@ fn ixfr_fetch(
 }
 
 #[test]
-/// The closing SOA of a full answer repeats the opening one, so a zone at the record limit still
-/// ends.
-fn a_full_answer_at_the_record_limit_ends_with_its_closing_soa() {
-    use onetdns_authority::budget::ZONE_RECORDS;
-    let zone = |serial| {
+fn an_ixfr_answer_is_read_by_its_shape() {
+    let version = |serial: u32| {
         onetdns_authority::parse_zone(
             &format!(
-                "$ORIGIN ix-limit.test.\n@ IN SOA ns admin {serial} 300 60 86400 60\n@ IN NS ns\n"
+                "$ORIGIN shape.test.\n@ IN SOA ns admin {serial} 300 60 86400 60\n@ IN NS ns\n"
             ),
-            "ix-limit.test",
+            "shape.test",
         )
         .unwrap()
     };
-    let current = zone(1);
-    let records = zone(2).axfr_records();
-    let message = |answers: &[onetdns_proto::Record]| onetdns_proto::Message {
-        answers: answers.to_vec(),
+    let current = version(5);
+    let soa = |serial| version(serial).soa_record();
+    let ns = version(5).axfr_records().remove(1);
+    let read = |answers: &[&Record]| {
+        let ended = |size: usize| {
+            let mut sequence = IxfrSequence::new(&current);
+            let mut ended = Ok(false);
+            for chunk in answers.chunks(size) {
+                assert_eq!(ended, Ok(false), "끝난 뒤에 메시지가 더 왔습니다");
+                let message = Message {
+                    answers: chunk.iter().map(|&record| record.clone()).collect(),
+                    ..Default::default()
+                };
+                ended = sequence.accept(&message);
+                if ended.is_err() {
+                    break;
+                }
+            }
+            let body = match sequence.body {
+                None => "none",
+                Some(IxfrBody::Full) => "full",
+                Some(IxfrBody::Delete(_) | IxfrBody::Add(_)) => "changes",
+            };
+            ended.map(|ended| (ended, body))
+        };
+        let whole = ended(answers.len());
+        assert_eq!(
+            whole,
+            ended(1),
+            "메시지를 나누는 방식에 따라 다르게 읽었습니다"
+        );
+        whole
+    };
+    let ends_with = |body| Ok((true, body));
+    assert_eq!(read(&[&soa(5)]), ends_with("none"));
+    assert_eq!(read(&[&soa(6), &ns, &soa(6)]), ends_with("full"));
+    assert_eq!(
+        read(&[&soa(6), &soa(6)]),
+        ends_with("full"),
+        "SOA 두 개뿐인 답은 변경 목록이 아닙니다"
+    );
+    assert_eq!(
+        read(&[
+            &soa(7),
+            &soa(5),
+            &soa(6),
+            &ns,
+            &soa(6),
+            &ns,
+            &soa(7),
+            &soa(7)
+        ]),
+        ends_with("changes")
+    );
+    assert_eq!(read(&[&soa(7), &soa(5), &soa(6)]), Ok((false, "changes")));
+
+    for (case, answers) in [
+        ("보유한 것보다 오래된 답", vec![soa(4)]),
+        ("SOA 로 시작하지 않는 답", vec![ns.clone(), soa(6)]),
+        (
+            "serial 이 늘지 않는 변경",
+            vec![soa(7), soa(5), soa(5), soa(5), soa(7), soa(7)],
+        ),
+        (
+            "serial 이 줄어드는 변경",
+            vec![soa(7), soa(5), soa(4), soa(4), soa(7), soa(7)],
+        ),
+        (
+            "앞 변경이 끝난 serial 에서 시작하지 않는 변경",
+            vec![soa(8), soa(5), soa(6), soa(7), soa(8), soa(8)],
+        ),
+        (
+            "처음과 다른 SOA 로 닫은 전체 전송",
+            vec![soa(7), ns.clone(), soa(6)],
+        ),
+    ] {
+        let answers: Vec<&Record> = answers.iter().collect();
+        assert!(read(&answers).is_err(), "{case}을 받았습니다");
+    }
+    let trailing = Message {
+        answers: vec![soa(6), ns.clone(), soa(6), ns],
         ..Default::default()
     };
-    for (last, ends) in [(&records[2..], true), (&records[1..2], false)] {
-        let mut sequence = IxfrSequence::new(&current);
-        assert_eq!(sequence.accept(&message(&records[..2])), Ok(false));
-        sequence.record_count = ZONE_RECORDS;
-        assert_eq!(
-            sequence.accept(&message(last)).ok(),
-            ends.then_some(true),
-            "한도만큼 받은 뒤에는 닫는 SOA 만 받습니다"
-        );
-    }
+    assert!(
+        IxfrSequence::new(&current).accept(&trailing).is_err(),
+        "닫는 SOA 뒤에 레코드가 더 있는 답을 받았습니다"
+    );
 }
 
 #[test]
@@ -107,16 +173,12 @@ fn ixfr_client_applies_ordered_deltas_and_rejects_impossible_delete() {
     };
     server.join().unwrap();
     assert_eq!(updated.soa().serial, 12);
-    assert!(updated
-        .query(&middle.name, middle.rtype)
-        .answers
-        .iter()
-        .any(|record| xfr_rr_equal(record, &middle)));
-    assert!(updated
-        .query(&final_record.name, final_record.rtype)
-        .answers
-        .iter()
-        .any(|record| xfr_rr_equal(record, &final_record)));
+    for added in [&middle, &final_record] {
+        assert_eq!(
+            updated.query(&added.name, added.rtype).answers,
+            std::slice::from_ref(added)
+        );
+    }
     assert!(updated
         .query(
             &Name::from_str("old.ix-client.test").unwrap(),
@@ -229,7 +291,7 @@ fn ixfr_changes_find_their_records_by_key() {
         soa(3),
         soa(3),
     ];
-    let zone = apply_ixfr_records(&current, &transfer).unwrap();
+    let zone = apply_ixfr_records(&current, &transfer, &share()).unwrap();
     let ttls = |owner: &str, rtype| -> Vec<u32> {
         zone.query(&name(owner), rtype)
             .answers
@@ -259,7 +321,37 @@ fn ixfr_changes_find_their_records_by_key() {
 
     let deleted_twice = [soa(2), soa(1), mx.clone(), mx, soa(2), soa(2)];
     assert!(
-        apply_ixfr_records(&current, &deleted_twice).is_err(),
+        apply_ixfr_records(&current, &deleted_twice, &share()).is_err(),
         "한 레코드를 두 번 지웠습니다"
     );
+}
+
+#[test]
+fn the_names_and_records_of_a_change_are_paid_for_while_it_is_applied() {
+    let origin = [["l"; 60].concat(), ["m"; 60].concat(), ["n"; 60].concat()].join(".");
+    let version = |serial: u32, hosts: u32| {
+        let hosts: String = (0..hosts)
+            .map(|host| format!("h{host} 60 A 192.0.2.{host}\n"))
+            .collect();
+        onetdns_authority::parse_zone(
+            &format!("@ 60 SOA ns admin {serial} 300 60 86400 60\n@ 60 NS ns\n{hosts}"),
+            &origin,
+        )
+        .unwrap()
+    };
+    let (old, new) = (version(1, 0), version(2, 100));
+    let mut transfer = vec![new.soa_record(), old.soa_record(), new.soa_record()];
+    transfer.extend(new.axfr_records().split_off(2));
+    let index = share();
+    let applied = apply_ixfr_records(&old, &transfer, &index).unwrap();
+    assert_eq!(applied.axfr_records(), new.axfr_records());
+    let least: usize = transfer[3..transfer.len() - 1]
+        .iter()
+        .map(|record| {
+            let (owner, key) = (record.name.canonical_key(), record.canonical_key());
+            let entries = size_of::<Vec<u8>>() + size_of::<(Vec<u8>, Net)>();
+            owner.capacity() + key.capacity() + entries
+        })
+        .sum();
+    assert!(index.held() >= least, "{} < {least}", index.held());
 }

@@ -424,7 +424,9 @@ pub(crate) fn write_config_text(
     new_text: &str,
     current: &str,
 ) -> Result<(), String> {
-    crate::atomic_file::write_over(p, new_text.as_bytes(), Some(current.as_bytes()))
+    crate::atomic_file::write_over(p, Some(current.as_bytes()), |file| {
+        std::io::Write::write_all(file, new_text.as_bytes())
+    })
 }
 
 /// Serializes changes to the running config.

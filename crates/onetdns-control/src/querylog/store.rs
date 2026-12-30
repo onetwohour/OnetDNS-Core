@@ -31,13 +31,11 @@ const VERSION: u16 = 1;
 const FILE_HEADER: u64 = 64;
 const CHUNK_HEADER: usize = 24;
 const ENTRY_FIXED: usize = 80;
-/// Appends are cut into chunks of about this size.
+/// No chunk is longer.
 const CHUNK_TARGET: usize = 64 * 1024;
 /// A block is sealed when its chunks reach this size or the next chunk would take it over. Filters
 /// are capped at `BLOOM_MAX`, so a bigger block would pass more searches it cannot match.
 const BLOCK_TARGET: u64 = 64 * 1024;
-/// Anything longer is not a chunk this store wrote.
-const MAX_CHUNK: usize = 1 << 20;
 const SEGMENT_MAX: u64 = 64 << 20;
 /// A segment is closed after a day, so age limits delete at most a day late.
 const SEGMENT_SPAN_US: u64 = 86_400 * 1_000_000;
@@ -322,7 +320,7 @@ fn random_u64() -> io::Result<u64> {
 fn chunk_at(key: [u64; 2], bytes: &[u8]) -> Option<(usize, u64, Vec<Frame<'_>>)> {
     let header = bytes.get(..CHUNK_HEADER)?;
     let len = u32_at(header, 0) as usize;
-    if len > MAX_CHUNK {
+    if len > CHUNK_TARGET {
         return None;
     }
     let records = bytes.get(CHUNK_HEADER..CHUNK_HEADER + len)?;
@@ -372,7 +370,7 @@ fn read_chunk(file: &mut impl Read, key: [u64; 2], buf: &mut Vec<u8>) -> io::Res
         return Ok(false);
     }
     let len = u32_at(buf, 0) as usize;
-    if len > MAX_CHUNK {
+    if len > CHUNK_TARGET {
         return Ok(false);
     }
     let read = file.by_ref().take(len as u64).read_to_end(buf)?;

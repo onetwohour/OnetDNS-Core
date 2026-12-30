@@ -6,7 +6,8 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use onetdns_config::{Config, LocalZoneKind};
-use onetdns_filter::{EngineParts, MAX_LIST_BYTES};
+use onetdns_core::fs::open_regular;
+use onetdns_filter::EngineParts;
 use sha2::{Digest, Sha256};
 
 use super::sources::{Kind, ListCopy};
@@ -77,7 +78,7 @@ fn fingerprint_files(digest: &mut Sha256, label: &[u8], paths: &[PathBuf]) {
     fingerprint_header(digest, label, paths.len() as u64);
     for path in paths {
         fingerprint_bytes(digest, b"path", path.to_string_lossy().as_bytes());
-        fingerprint_content(digest, File::open(path));
+        fingerprint_content(digest, open_regular(path));
     }
 }
 
@@ -97,14 +98,11 @@ fn fingerprint_lists(digest: &mut Sha256, lists: &[ListCopy]) {
 
 fn fingerprint_content(digest: &mut Sha256, file: std::io::Result<impl Read>) {
     let mut content = Sha256::new();
-    let copied =
-        file.and_then(|file| std::io::copy(&mut file.take(MAX_LIST_BYTES + 1), &mut content));
-    match copied {
-        Ok(length) if length <= MAX_LIST_BYTES => {
+    match file.and_then(|mut file| std::io::copy(&mut file, &mut content)) {
+        Ok(length) => {
             fingerprint_header(digest, b"content", length);
             digest.update(content.finalize());
         }
-        Ok(_) => fingerprint_bytes(digest, b"content-missing", b"oversize"),
         Err(_) => fingerprint_bytes(digest, b"content-missing", b"unreadable"),
     }
 }
@@ -113,11 +111,6 @@ pub(super) fn load_compiled_filter_cache(
     path: &Path,
     fingerprint: [u8; 32],
 ) -> Option<EngineParts> {
-    let metadata = std::fs::metadata(path).ok()?;
-    if metadata.len() > onetdns_filter::MAX_CACHE_BYTES as u64 {
-        onetdns_core::warn!(event = "filter.cache_oversize", path = %path.display(), "Ignored the compiled filter cache because it exceeds the size limit");
-        return None;
-    }
     let mut file = File::open(path).ok()?;
     match onetdns_filter::read_engine_cache(&mut file, fingerprint) {
         Ok(parts) => Some(parts),

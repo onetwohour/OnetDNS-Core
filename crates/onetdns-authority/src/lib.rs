@@ -1,9 +1,4 @@
-//! Authoritative answers for zones this server owns. Storage is laid out so the query path does not
-//! allocate: records sit in one arena, the owner index holds only 8-byte ranges, and common queries
-//! such as A and AAAA are written straight to the wire without assembling a response.
-//!
-//! Every load path ends in Zone::from_flat_records, so zone data from any source gets the same
-//! validation.
+//! Authoritative answers for the zones this server owns.
 
 pub mod budget;
 mod build;
@@ -42,12 +37,13 @@ pub use text::{rdata_text, record_to_master_line};
 pub use transfer::XFR_CHUNK_BUDGET;
 pub use wire::SimpleRequest;
 
-use std::collections::HashMap;
+use std::net::Ipv6Addr;
 use std::sync::{Arc, OnceLock};
 
-use onetdns_proto::{Name, ProtoError, RData, Record, RecordType, Soa};
+use onetdns_core::memory::Share;
+use onetdns_proto::{Name, RData, Record, RecordType, Soa};
 
-use layout::{stored_rrset, OwnerIndex, RecordLocation, StoredRecord};
+use layout::{stored_rrset, NameIndex, StoredRecord};
 
 /// Immutable after load. Records live in one arena and the index points at ranges in it, so queries
 /// walk the structure without allocating. A clone shares that storage.
@@ -57,28 +53,22 @@ pub struct Zone {
     soa: Soa,
     soa_ttl: u32,
 
-    records: OwnerIndex,
-    record_arena: Arc<[StoredRecord]>,
-    /// Kept apart to shrink the stored record variant.
-    aaaa_arena: Arc<[std::net::Ipv6Addr]>,
-    /// Records other than A and AAAA; the stored form holds only an index.
-    other_arena: Arc<[Record]>,
+    names: NameIndex,
+    records: Arc<[StoredRecord]>,
+    addresses: Arc<[Ipv6Addr]>,
+    others: Arc<[Record]>,
+    nsec: Arc<[u32]>,
+    nsec3: Arc<[u32]>,
 
-    /// Existence, wildcard, and DNAME flags per name, empty non-terminals included. None when no
-    /// name has any, so a flat zone's lookups stop here.
-    name_flags: Option<Arc<HashMap<Vec<u8>, u8>>>,
     /// When false, queries skip the delegation search.
     has_delegations: bool,
-    /// No delegation, DNAME, or wildcard: the precondition of the allocation-free path.
-    simple_nxdomain: bool,
-    denial_index: Arc<HashMap<RecordType, Vec<RecordLocation>>>,
+    flat: bool,
 
-    /// Built once on first request.
-    axfr_wire: Arc<OnceLock<Result<Box<[Box<[u8]>]>, ProtoError>>>,
+    axfr_wire: Arc<OnceLock<Option<Box<[Box<[u8]>]>>>>,
     /// Digest of the text this content was read from or last written as.
     digest: Option<source::SourceDigest>,
     home: source::ZoneHome,
-    footprint: usize,
+    share: Arc<Share>,
 }
 
 impl Zone {
@@ -111,14 +101,8 @@ impl Zone {
         self
     }
 
-    /// What a zone is charged against a budget: `Zone` and each record's `Record::footprint`, as
-    /// built. The indexes over the records grow with their count, so they are not counted apart.
-    pub fn footprint(&self) -> usize {
-        self.footprint
-    }
-
     pub(crate) fn same_build(&self, other: &Zone) -> bool {
-        Arc::ptr_eq(&self.record_arena, &other.record_arena)
+        Arc::ptr_eq(&self.records, &other.records)
     }
 
     /// Whether both are clones of one build or were read from the same text against the same
@@ -132,29 +116,23 @@ impl Zone {
 
     /// Whether both hold the same records under the same TTLs, among the types `counted` takes.
     pub fn same_records(&self, other: &Zone, counted: impl Fn(RecordType) -> bool) -> bool {
-        let held = |zone: &Zone, owner: &[u8]| {
-            let name = Name::from_uncompressed_wire(owner);
-            let mut held: Vec<(u16, u32, Vec<u8>)> = zone
-                .records_for_key(owner)
-                .unwrap_or_default()
-                .iter()
-                .filter(|record| counted(record.rtype()))
-                .filter_map(|record| {
-                    record.materialize(name.as_ref()?, &zone.aaaa_arena, &zone.other_arena)
-                })
-                .map(|record| (record.rtype.0, record.ttl, record.rdata.canonical()))
-                .collect();
-            held.sort_unstable();
-            held
-        };
-        let only_there = other
-            .records
-            .keys()
-            .filter(|owner| self.records_for_key(owner).is_none());
-        self.records
-            .keys()
-            .chain(only_there)
-            .all(|owner| held(self, owner) == held(other, owner))
+        fn owners<'a>(
+            zone: &'a Zone,
+            counted: &'a impl Fn(RecordType) -> bool,
+        ) -> impl Iterator<Item = (&'a [u8], Vec<(u16, u32, Vec<u8>)>)> {
+            zone.owners().filter_map(|(owner, records)| {
+                let name = Name::from_uncompressed_wire(owner)?;
+                let mut held: Vec<_> = records
+                    .iter()
+                    .filter(|record| counted(record.rtype()))
+                    .filter_map(|record| zone.at_name(record, &name))
+                    .map(|record| (record.rtype.0, record.ttl, record.rdata.canonical()))
+                    .collect();
+                held.sort_unstable();
+                (!held.is_empty()).then_some((owner, held))
+            })
+        }
+        owners(self, &counted).eq(owners(other, &counted))
     }
 
     pub fn origin(&self) -> &Name {
@@ -176,20 +154,13 @@ impl Zone {
 
     pub fn rrset_ttl(&self, owner: &Name, rtype: RecordType) -> Option<u32> {
         let record = stored_rrset(self.owner(owner)?, rtype).first()?;
-        let full = record.full(&self.other_arena);
+        let full = record.full(&self.others);
         Some(full.map_or_else(|| record.ttl(), |full| full.ttl))
     }
 
     pub fn contains(&self, qname: &Name) -> bool {
-        is_subdomain_or_eq(qname, &self.origin)
+        qname.ends_with_ignore_case(&self.origin)
     }
-}
-
-fn is_subdomain_or_eq(name: &Name, zone: &Name) -> bool {
-    if name.num_labels() < zone.num_labels() {
-        return false;
-    }
-    name.suffix(zone.num_labels()).eq_ignore_case(zone)
 }
 
 #[cfg(test)]

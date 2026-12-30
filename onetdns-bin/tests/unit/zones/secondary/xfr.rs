@@ -1,5 +1,11 @@
 use super::*;
 
+fn paid(frames: impl IntoIterator<Item = usize>) -> Share {
+    let share = onetdns_authority::budget::share();
+    assert!(share.resize(0, frames.into_iter().sum()));
+    share
+}
+
 #[test]
 fn a_later_message_may_repeat_the_question_or_leave_it_out() {
     let origin = onetdns_proto::Name::from_str("repeat.test").unwrap();
@@ -22,6 +28,7 @@ fn a_later_message_may_repeat_the_question_or_leave_it_out() {
                     received: unix_now(),
                 })
                 .into(),
+            share: paid(messages.map(|message| message.try_encode().unwrap().len())),
         };
         let mut seen = 0;
         xfr_exchange_prepared(prepared, None, |_| {
@@ -63,6 +70,7 @@ fn a_frame_is_judged_by_when_it_arrived() {
                 wire: response.try_encode().unwrap().into_boxed_slice(),
                 received,
             }],
+            share: paid([response.try_encode().unwrap().len()]),
         };
         xfr_exchange_prepared(prepared, Some(&key), |_| Ok(true))
     };

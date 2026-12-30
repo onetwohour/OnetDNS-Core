@@ -132,6 +132,7 @@ impl FilterState {
     }
 
     pub(crate) fn install(&self, built: BuiltFilter) {
+        self.sources.leave_out(built.left_out);
         self.services_paused
             .store(built.services_paused, Ordering::Relaxed);
         self.filter.store(Arc::new(built.engine));

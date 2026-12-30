@@ -635,7 +635,7 @@ fn write_name<'a>(
     write_lower_labels(out, labels)
 }
 
-fn cut(text: &str, limit: usize) -> &str {
+pub(crate) fn cut(text: &str, limit: usize) -> &str {
     if text.len() <= limit {
         return text;
     }

@@ -1,4 +1,5 @@
 use super::*;
+use crate::Zone;
 
 const DIALECT: Dialect = Dialect {
     digest: "DIGEST(zone)",
@@ -63,13 +64,19 @@ impl Table {
 }
 
 impl Query for Table {
-    fn rows(&mut self, sql: &str) -> Result<TableRows, String> {
+    fn rows(
+        &mut self,
+        sql: &str,
+        each: &mut dyn FnMut(&str, &str) -> Result<(), String>,
+    ) -> Result<(), String> {
         self.sent.push(sql.to_string());
         let answer = self.answer(sql);
         if let Some(next) = self.next.take() {
             self.rows = next;
         }
-        answer
+        answer?
+            .iter()
+            .try_for_each(|(origin, value)| each(origin, value))
     }
 }
 
@@ -214,25 +221,37 @@ fn a_failed_poll_keeps_the_previous_rows() {
 }
 
 #[test]
-fn too_many_changed_rows_read_the_whole_table() {
-    let texts: Vec<(String, String)> = (0..=MAX_NAMED_ROWS)
-        .map(|index| {
-            let origin = format!("z{index}.test");
-            let text = zone_text(&origin, 1);
-            (origin, text)
-        })
-        .collect();
-    let rows: Vec<(&str, &str)> = texts
-        .iter()
-        .map(|(origin, text)| (origin.as_str(), text.as_str()))
-        .collect();
-    let mut table = Table::new(&rows);
-    let store = RowCache::default()
-        .poll("test", &mut table, &DIALECT, "zones")
-        .unwrap()
-        .unwrap();
-    assert_eq!(store.len(), MAX_NAMED_ROWS + 1);
-    assert_eq!(table.sent.last().unwrap(), "SELECT origin, zone FROM zones");
+fn a_query_longer_than_the_server_reads_becomes_one_for_the_whole_table() {
+    let text = zone_text("a.test", 1);
+    let around = "SELECT origin, zone FROM zones WHERE origin IN ()".len();
+    let queries = |dialect: Dialect| {
+        let mut table = Table::new(&[("a.test", &text), ("a.test", &text)]);
+        let store = RowCache::default()
+            .poll("test", &mut table, &dialect, "zones")
+            .unwrap();
+        assert_eq!(origins(&store.unwrap()), ["a.test"]);
+        table.sent.split_off(1)
+    };
+    let fits = queries(Dialect {
+        literal: |sql, _| {
+            let around = "SELECT origin, zone FROM zones WHERE origin IN ()".len();
+            if !sql.contains('<') {
+                sql.push_str("<612e74657374>");
+                sql.push_str(&" ".repeat((MAX_QUERY - 1 - around).saturating_sub(16)));
+            }
+        },
+        ..DIALECT
+    });
+    assert!(
+        fits[0].len() > around && fits[0].len() < MAX_QUERY,
+        "{}",
+        fits[0].len()
+    );
+    let long = queries(Dialect {
+        literal: |sql, _| sql.push_str(&" ".repeat(MAX_QUERY)),
+        ..DIALECT
+    });
+    assert_eq!(long, ["SELECT origin, zone FROM zones"]);
 }
 
 #[test]

@@ -5,9 +5,20 @@
 use super::*;
 use onetdns_core::test_scratch::ScratchDir;
 
+type Rows = Vec<(String, String)>;
+
+fn read_with_wal(main: &[u8], wal: &[u8], table: &str) -> Result<Rows, String> {
+    let mut rows = Vec::new();
+    super::read_table(main, wal, table, |origin, zone| {
+        rows.push((origin.to_string(), zone.to_string()));
+        Ok(())
+    })?;
+    Ok(rows)
+}
+
 /// Without a WAL.
-fn read_table(data: &[u8], table: &str) -> Result<Vec<(String, String)>, String> {
-    read_table_wal(data, None, table)
+fn read_table(main: &[u8], table: &str) -> Result<Rows, String> {
+    read_with_wal(main, &[], table)
 }
 
 const PAGE: usize = 512;
@@ -155,11 +166,11 @@ fn interior_page(children: &[(u32, u64)], rightmost: u32) -> Vec<u8> {
 /// A schema table row; the parser finds the root page and column names here.
 fn master_record(table: &str, rootpage: i64, sql: &str) -> Vec<u8> {
     record(&[
-        Value::Text("table".into()),
-        Value::Text(table.into()),
-        Value::Text(table.into()),
+        Value::Text("table"),
+        Value::Text(table),
+        Value::Text(table),
         Value::Int(rootpage),
-        Value::Text(sql.into()),
+        Value::Text(sql),
     ])
 }
 
@@ -216,11 +227,8 @@ fn reads_simple_zones_table() {
     let zb = zone_text("beta.db", 0);
     let p2 = leaf_page(
         &[
-            (
-                1,
-                record(&[Value::Text("alpha.db".into()), Value::Text(za)]),
-            ),
-            (2, record(&[Value::Text("beta.db".into()), Value::Text(zb)])),
+            (1, record(&[Value::Text("alpha.db"), Value::Text(&za)])),
+            (2, record(&[Value::Text("beta.db"), Value::Text(&zb)])),
         ],
         &mut ovf,
         &mut ovf_pages,
@@ -258,17 +266,13 @@ fn one_row_db(sql: &str, row: &[Value]) -> Vec<u8> {
         true,
     );
     let leaf = leaf_page(&[(1, record(row))], &mut ovf, &mut overflow, false);
-    assert!(overflow.is_empty());
-    build_db(vec![schema, leaf])
+    build_db([vec![schema, leaf], overflow].concat())
 }
 
 fn one_zone_db(origin: &str) -> Vec<u8> {
     one_row_db(
         "CREATE TABLE zones (origin TEXT, zone TEXT)",
-        &[
-            Value::Text(origin.into()),
-            Value::Text(zone_text(origin, 0)),
-        ],
+        &[Value::Text(origin), Value::Text(&zone_text(origin, 0))],
     )
 }
 
@@ -282,22 +286,14 @@ fn origins(store: &ZoneStore) -> Vec<String> {
 #[test]
 /// A row left out would make its zone seem to have been deleted.
 fn a_row_without_the_text_of_its_zone_fails_the_read() {
-    let text = || Value::Text(zone_text("a.db", 0));
-    let name = || Value::Text("a.db".into());
+    let zone = zone_text("a.db", 0);
+    let (text, name) = (Value::Text(&zone), Value::Text("a.db"));
     let priced = "CREATE TABLE zones (origin TEXT, price DECIMAL(10,2), zone TEXT)";
-    let rows = read_table(
-        &one_row_db(priced, &[name(), Value::Int(1), text()]),
-        "zones",
-    )
-    .unwrap();
+    let rows = read_table(&one_row_db(priced, &[name, Value::Int(1), text]), "zones").unwrap();
     assert_eq!(rows, [("a.db".to_string(), zone_text("a.db", 0))]);
 
     let plain = "CREATE TABLE zones (origin TEXT, zone TEXT)";
-    for row in [
-        &[name(), Value::Int(1)][..],
-        &[name()],
-        &[Value::Int(1), text()],
-    ] {
+    for row in [&[name, Value::Int(1)][..], &[name], &[Value::Int(1), text]] {
         let error = read_table(&one_row_db(plain, row), "zones").unwrap_err();
         assert!(error.contains("has no text"), "{error}");
     }
@@ -348,7 +344,7 @@ fn a_read_that_a_writer_got_in_the_way_of_is_not_taken() {
 
     std::fs::write(&path, one_zone_db("base.db")).unwrap();
     let untouched = read_during(&|| ()).expect("아무도 쓰지 않는 파일을 읽지 못했습니다");
-    assert_eq!(untouched.main, one_zone_db("base.db"));
+    assert_eq!(*untouched.main, one_zone_db("base.db"));
     assert!(untouched.wal.is_empty());
 
     for (what, change) in [
@@ -393,31 +389,12 @@ fn a_database_with_an_open_journal_is_not_read() {
 
 #[test]
 fn reads_large_zone_via_overflow_chain() {
-    let sql = "CREATE TABLE zones (origin TEXT, zone TEXT)";
-    let mut ovf_pages = Vec::new();
     let big = zone_text("big.db", 400);
     assert!(big.len() > 4 * PAGE, "overflow 보장");
-    let mut next_ovf = 3u32;
-    let p1 = leaf_page(
-        &[(1, master_record("zones", 2, sql))],
-        &mut next_ovf,
-        &mut ovf_pages,
-        true,
+    let data = one_row_db(
+        "CREATE TABLE zones (origin TEXT, zone TEXT)",
+        &[Value::Text("big.db"), Value::Text(&big)],
     );
-    assert_eq!(next_ovf, 3);
-    let p2 = leaf_page(
-        &[(
-            1,
-            record(&[Value::Text("big.db".into()), Value::Text(big.clone())]),
-        )],
-        &mut next_ovf,
-        &mut ovf_pages,
-        false,
-    );
-    assert!(!ovf_pages.is_empty(), "overflow 페이지 생성");
-    let mut pages = vec![p1, p2];
-    pages.extend(ovf_pages);
-    let data = build_db(pages);
 
     let rows = read_table(&data, "zones").expect("overflow 포함 읽기");
     assert_eq!(rows.len(), 1);
@@ -425,6 +402,19 @@ fn reads_large_zone_via_overflow_chain() {
 
     let z = crate::parse_zone(&rows[0].1, &rows[0].0).unwrap();
     assert_eq!(z.axfr_records().len(), 400 + 2 + 2);
+}
+
+#[test]
+fn a_value_is_read_whole_wherever_its_page_cuts_it() {
+    for len in PAGE - 64..2 * PAGE + 64 {
+        let text = "z".repeat(len);
+        let data = one_row_db(
+            "CREATE TABLE zones (origin TEXT, zone TEXT)",
+            &[Value::Text("cut.db"), Value::Text(&text)],
+        );
+        let rows = read_table(&data, "zones").unwrap_or_else(|error| panic!("{len}: {error}"));
+        assert!(rows == [("cut.db".to_string(), text)], "{len}바이트 값");
+    }
 }
 
 #[test]
@@ -442,10 +432,7 @@ fn walks_interior_pages() {
     let p3 = leaf_page(
         &[(
             1,
-            record(&[
-                Value::Text("one.db".into()),
-                Value::Text(zone_text("one.db", 0)),
-            ]),
+            record(&[Value::Text("one.db"), Value::Text(&zone_text("one.db", 0))]),
         )],
         &mut ovf,
         &mut ovf_pages,
@@ -454,10 +441,7 @@ fn walks_interior_pages() {
     let p4 = leaf_page(
         &[(
             2,
-            record(&[
-                Value::Text("two.db".into()),
-                Value::Text(zone_text("two.db", 0)),
-            ]),
+            record(&[Value::Text("two.db"), Value::Text(&zone_text("two.db", 0))]),
         )],
         &mut ovf,
         &mut ovf_pages,
@@ -522,8 +506,8 @@ fn two_cells_sharing_an_overflow_chain_are_refused() {
         true,
     );
     let row = record(&[
-        Value::Text("big.db".into()),
-        Value::Text(zone_text("big.db", 400)),
+        Value::Text("big.db"),
+        Value::Text(&zone_text("big.db", 400)),
     ]);
     let mut p2 = leaf_page(&[(1, row)], &mut ovf, &mut overflow, false);
     assert!(!overflow.is_empty(), "overflow 페이지가 생기지 않았습니다");
@@ -533,7 +517,7 @@ fn two_cells_sharing_an_overflow_chain_are_refused() {
     let mut pages = vec![p1, p2];
     pages.extend(overflow);
     let error = read_table(&build_db(pages), "zones").unwrap_err();
-    assert!(error.contains("same page more than once"), "{error}");
+    assert!(error.contains("less data than"), "{error}");
 }
 
 #[test]
@@ -551,10 +535,7 @@ fn a_tree_deeper_than_sqlite_allows_is_refused() {
         for page in 2..=levels {
             pages.push(interior_page(&[], page + 1));
         }
-        let row = record(&[
-            Value::Text("a.db".into()),
-            Value::Text(zone_text("a.db", 0)),
-        ]);
+        let row = record(&[Value::Text("a.db"), Value::Text(&zone_text("a.db", 0))]);
         pages.push(leaf_page(&[(1, row)], &mut ovf, &mut overflow, false));
         read_table(&build_db(pages), "zones")
     };
@@ -570,9 +551,42 @@ fn a_tree_deeper_than_sqlite_allows_is_refused() {
 }
 
 #[test]
-fn decode_value_rejects_offset_overflow() {
-    assert!(decode_value(&[], usize::MAX, 1).is_err());
-    assert!(decode_value(&[], usize::MAX, 13).is_err());
+fn a_value_that_runs_past_its_record_is_refused() {
+    for (serial, bytes) in [
+        (1, 0),
+        (6, 7),
+        (15, 0),
+        (13 + 2 * 5, 4),
+        (1 << 40, 8),
+        (10, 8),
+    ] {
+        let mut header = Vec::new();
+        put_varint(&mut header, serial);
+        let mut record = vec![header.len() as u8 + 1];
+        record.extend(header);
+        record.extend(vec![b'a'; bytes]);
+        for wanted in [0, 1] {
+            assert!(
+                columns(&record, [wanted]).is_err(),
+                "본문 {bytes}바이트에서 유형 {serial} 의 값을 읽었습니다"
+            );
+        }
+    }
+}
+
+#[test]
+fn columns_are_read_by_position_whatever_lies_between_them() {
+    let row = record(&[Value::Text("a"), Value::Int(5), Value::Text("zone")]);
+    assert_eq!(
+        columns(&row, [2, 0, 7]).unwrap(),
+        [Value::Text("zone"), Value::Text("a"), Value::Other]
+    );
+    let mut negative = vec![3, 1, 2];
+    negative.extend([0xff, 0x80, 0x01]);
+    assert_eq!(
+        columns(&negative, [0, 1]).unwrap(),
+        [Value::Int(-1), Value::Int(-32767)]
+    );
 }
 
 #[test]
@@ -629,10 +643,7 @@ fn leaf_for(origin: &str, zone: &str) -> Vec<u8> {
     let mut ovf = 99u32;
     let mut o = Vec::new();
     leaf_page(
-        &[(
-            1,
-            record(&[Value::Text(origin.into()), Value::Text(zone.into())]),
-        )],
+        &[(1, record(&[Value::Text(origin), Value::Text(zone)]))],
         &mut ovf,
         &mut o,
         false,
@@ -653,12 +664,12 @@ fn wal_overrides_main_db_page() {
     let p2 = leaf_for("base.db", &zone_text("base.db", 0));
     let data = build_db(vec![p1, p2]);
 
-    let rows = read_table_wal(&data, None, "zones").unwrap();
+    let rows = read_table(&data, "zones").unwrap();
     assert_eq!(rows[0].0, "base.db");
 
     let new_leaf = leaf_for("wal-new.db", &zone_text("wal-new.db", 0));
     let wal = build_wal(0x1111_1111, 0x2222_2222, &[(2, true, new_leaf)]);
-    let rows = read_table_wal(&data, Some(&wal), "zones").unwrap();
+    let rows = read_with_wal(&data, &wal, "zones").unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(
         rows[0].0, "wal-new.db",
@@ -685,7 +696,7 @@ fn wal_uncommitted_frame_ignored() {
 
     let new_leaf = leaf_for("uncommitted.db", &zone_text("uncommitted.db", 0));
     let wal = build_wal(0x1111_1111, 0x2222_2222, &[(2, false, new_leaf)]);
-    let rows = read_table_wal(&data, Some(&wal), "zones").unwrap();
+    let rows = read_with_wal(&data, &wal, "zones").unwrap();
     assert_eq!(rows[0].0, "base.db", "미커밋 프레임은 무시");
 }
 
@@ -706,7 +717,7 @@ fn wal_latest_commit_wins_over_earlier() {
     let v1 = leaf_for("first.db", &zone_text("first.db", 0));
     let v2 = leaf_for("second.db", &zone_text("second.db", 0));
     let wal = build_wal(0x1111_1111, 0x2222_2222, &[(2, true, v1), (2, true, v2)]);
-    let rows = read_table_wal(&data, Some(&wal), "zones").unwrap();
+    let rows = read_with_wal(&data, &wal, "zones").unwrap();
     assert_eq!(rows[0].0, "second.db", "나중 커밋 프레임이 우선");
 }
 
@@ -729,7 +740,7 @@ fn wal_corrupt_checksum_falls_back_to_main() {
 
     let frame_data_at = 32 + 24;
     wal[frame_data_at + 10] ^= 0xFF;
-    let rows = read_table_wal(&data, Some(&wal), "zones").unwrap();
+    let rows = read_with_wal(&data, &wal, "zones").unwrap();
     assert_eq!(
         rows[0].0, "base.db",
         "체크섬 실패 프레임은 무시(메인 DB 폴백)"

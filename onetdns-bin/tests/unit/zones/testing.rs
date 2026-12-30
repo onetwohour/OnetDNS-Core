@@ -16,6 +16,12 @@ pub(super) fn tiny_zone(origin: &str, serial: u32) -> onetdns_authority::Zone {
     onetdns_authority::parse_zone(&tiny_zone_text(origin, serial), origin).unwrap()
 }
 
+pub(crate) fn master_text(zone: &onetdns_authority::Zone) -> String {
+    let mut text = Vec::new();
+    zone.write_master_file(false, &mut text).unwrap();
+    String::from_utf8(text).unwrap()
+}
+
 /// `zone` as the config serves it from `file`.
 pub(super) fn kept_in(
     zone: onetdns_authority::Zone,

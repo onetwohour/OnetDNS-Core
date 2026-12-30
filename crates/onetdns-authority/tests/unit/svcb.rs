@@ -21,7 +21,7 @@ fn record(priority: u16, params: &[(u16, &[u8])]) -> Record {
 fn round_trip(record: &Record) -> String {
     let line = record_to_master_line(record);
     let read = parse_records(&line, "rt.test").unwrap_or_else(|error| panic!("{line}: {error}"));
-    assert_eq!(read, [record.clone()], "{line}");
+    assert_eq!(*read, [record.clone()], "{line}");
     let (_, params) = line.trim_end().split_once("t.rt.test. ").unwrap();
     params.to_string()
 }

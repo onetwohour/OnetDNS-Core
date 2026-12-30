@@ -15,6 +15,8 @@ pub(super) struct Accum {
 
     pub(super) cur_source: u32,
 
+    pub(super) domains_held: usize,
+
     /// Set while one list is parsed for a `ParsedList`: only domain entries are placed, and a
     /// line with any other rule sets `deferred_line` so its text is kept instead.
     pub(super) defer_others: bool,
@@ -40,7 +42,7 @@ impl Accum {
         } else if badfilter {
             self.cancels.push(placement);
         } else {
-            place(&mut self.parts, placement, self.cur_source);
+            self.domains_held += place(&mut self.parts, placement, self.cur_source);
         }
     }
 }
@@ -180,7 +182,7 @@ fn existing_domain_set<'a>(parts: &'a mut EngineParts, slot: &Slot) -> Option<&'
     }
 }
 
-fn place(parts: &mut EngineParts, placement: Placement, src: u32) {
+fn place(parts: &mut EngineParts, placement: Placement, src: u32) -> usize {
     match placement {
         Placement::Domain {
             slot,
@@ -188,11 +190,13 @@ fn place(parts: &mut EngineParts, placement: Placement, src: u32) {
             exact,
         } => {
             let set = domain_set(parts, slot);
+            let held = if set.is_empty() { 0 } else { set.held() };
             if exact {
                 set.add_exact_src(&domain, src);
             } else {
                 set.add_suffix_src(&domain, src);
             }
+            return set.held() - held;
         }
         Placement::Rewrite {
             domain,
@@ -232,6 +236,7 @@ fn place(parts: &mut EngineParts, placement: Placement, src: u32) {
         Placement::Client(rule) => parts.client_rules.push(rule),
         Placement::RewriteException(exception) => parts.rewrite_exceptions.push(exception),
     }
+    0
 }
 
 fn cancel(parts: &mut EngineParts, placement: &Placement) {

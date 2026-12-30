@@ -209,6 +209,15 @@ impl<S: Borrow<TcpStream>> DeadlineTcp<S> {
         self.deadline = deadline.into();
     }
 
+    pub fn off_the_clock<T>(&mut self, work: impl FnOnce() -> T) -> T {
+        let started = Instant::now();
+        let done = work();
+        if let Some(deadline) = &mut self.deadline {
+            *deadline += started.elapsed();
+        }
+        done
+    }
+
     pub fn get_ref(&self) -> &S {
         &self.stream
     }

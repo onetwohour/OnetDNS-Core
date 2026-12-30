@@ -1,9 +1,16 @@
 //! The zone and names that the tests of several modules share.
 
+use std::alloc::System;
+
+use onetdns_core::test_alloc::Counting;
 use onetdns_proto::Name;
 
 use crate::parse::parse_zone;
+use crate::sql::Query;
 use crate::Zone;
+
+#[global_allocator]
+static ALLOCATOR: Counting<System> = Counting(System);
 
 const ZONE: &str = r#"
 $ORIGIN example.com.
@@ -35,4 +42,13 @@ pub(super) fn zone() -> Zone {
 
 pub(super) fn n(s: &str) -> Name {
     Name::from_str(s).unwrap()
+}
+
+pub(super) fn rows(conn: &mut impl Query) -> Result<Vec<(String, String)>, String> {
+    let mut rows = Vec::new();
+    conn.rows("SELECT origin, zone FROM zones", &mut |origin, zone| {
+        rows.push((origin.to_string(), zone.to_string()));
+        Ok(())
+    })?;
+    Ok(rows)
 }

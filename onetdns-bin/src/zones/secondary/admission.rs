@@ -1,10 +1,10 @@
-//! Transfers received without a thread, from connect to the closing SOA, under deadlines and one
-//! response buffer budget shared by every transfer.
+//! Transfers received without a thread.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use onetdns_authority::budget::ZONE_BYTES;
+use onetdns_authority::budget;
+use onetdns_core::memory::Share;
 use onetdns_core::poll::{AsSocket, Interest, PollSet};
 
 use super::axfr::{build_axfr_query, AxfrSequence};
@@ -66,80 +66,9 @@ impl XfrProgressDeadline {
 /// thread.
 pub(super) const SECONDARY_XFR_ADMISSION_MAX_IN_FLIGHT: usize = 64;
 
-/// What a frame holds besides its message: its slot in the frame list, counted twice because the
-/// list grows by doubling and may have twice the slots it fills.
-pub(super) const SECONDARY_XFR_FRAME_OVERHEAD_BYTES: usize = 2 * size_of::<XfrFrame>();
-
 /// Frames one connection finishes in a round, so the connections share the task. A frame holds at
 /// most 64 KiB, so this also bounds the bytes.
 const SECONDARY_XFR_FRAMES_PER_POLL: usize = 4;
-
-/// Exact response buffer count shared by every transfer listener.
-pub(super) struct XfrBufferBudget {
-    limit: usize,
-    used: std::sync::atomic::AtomicUsize,
-}
-
-impl XfrBufferBudget {
-    pub(super) fn new(limit: usize) -> Self {
-        Self {
-            limit,
-            used: std::sync::atomic::AtomicUsize::new(0),
-        }
-    }
-
-    pub(super) fn reservation(self: &Arc<Self>) -> XfrBufferReservation {
-        XfrBufferReservation {
-            budget: self.clone(),
-            bytes: 0,
-        }
-    }
-}
-
-/// One transfer's share of the global response buffer, returned on drop.
-pub(super) struct XfrBufferReservation {
-    budget: Arc<XfrBufferBudget>,
-    bytes: usize,
-}
-
-impl XfrBufferReservation {
-    /// Fails when this transfer alone would pass the limit, which no retry fixes, or when the
-    /// transfers in flight together would.
-    pub(super) fn try_grow(&mut self, additional: usize) -> Result<(), String> {
-        if self.bytes.saturating_add(additional) > self.budget.limit {
-            return Err("AXFR response exceeds the total size limit".to_string());
-        }
-        let mut used = self.budget.used.load(std::sync::atomic::Ordering::Acquire);
-        loop {
-            let next = used.saturating_add(additional);
-            if next > self.budget.limit {
-                return Err(
-                    "Concurrent XFR response buffers reached the total memory limit".to_string(),
-                );
-            }
-            match self.budget.used.compare_exchange_weak(
-                used,
-                next,
-                std::sync::atomic::Ordering::AcqRel,
-                std::sync::atomic::Ordering::Acquire,
-            ) {
-                Ok(_) => {
-                    self.bytes += additional;
-                    return Ok(());
-                }
-                Err(actual) => used = actual,
-            }
-        }
-    }
-}
-
-impl Drop for XfrBufferReservation {
-    fn drop(&mut self) {
-        self.budget
-            .used
-            .fetch_sub(self.bytes, std::sync::atomic::Ordering::AcqRel);
-    }
-}
 
 enum SecondaryXfrBoundary {
     Axfr(AxfrSequence),
@@ -173,8 +102,8 @@ struct PendingSecondaryXfrAdmission {
     framed_wire: Box<[u8]>,
     request_mac: Option<Vec<u8>>,
     messages: Vec<XfrFrame>,
+    share: Share,
     boundary: SecondaryXfrBoundary,
-    reservation: XfrBufferReservation,
     progress_deadline: XfrProgressDeadline,
     /// Since the last progress.
     idle_deadline: Instant,
@@ -187,15 +116,11 @@ pub(super) struct PreparedSecondaryXfr {
     pub(super) remote_serial: Option<u32>,
     pub(super) current: Option<onetdns_authority::Zone>,
     pub(super) io: PreparedXfrIo,
-    /// Held until the zone is built.
-    pub(super) reservation: XfrBufferReservation,
 }
 
+#[derive(Default)]
 pub(super) struct SecondaryXfrAdmission {
     pending: Vec<PendingSecondaryXfrAdmission>,
-    /// One zone's budget, shared by the frames of every transfer in flight. A single transfer may
-    /// hold all of it, and no more.
-    budget: Arc<XfrBufferBudget>,
     /// Which connections `poll` advances, so a round costs one call for those with nothing to do.
     ready: PollSet,
 }
@@ -285,8 +210,10 @@ impl PendingSecondaryXfrAdmission {
                         if length == 0 {
                             return Err("XFR response frame length is zero".to_string());
                         }
-                        self.reservation
-                            .try_grow(length + SECONDARY_XFR_FRAME_OVERHEAD_BYTES)?;
+                        if !self.share.reserve(&mut self.messages, 1, usize::MAX) {
+                            return Err(budget::no_room());
+                        }
+                        budget::pay(&self.share, length)?;
                         self.state = SecondaryXfrAdmissionState::ReadingMessage {
                             bytes: vec![0; length],
                             offset: 0,
@@ -373,7 +300,7 @@ impl PendingSecondaryXfrAdmission {
             query,
             request_mac,
             messages,
-            reservation,
+            share,
             ..
         } = self;
         PreparedSecondaryXfr {
@@ -384,18 +311,8 @@ impl PendingSecondaryXfrAdmission {
                 query,
                 request_mac,
                 messages,
+                share,
             },
-            reservation,
-        }
-    }
-}
-
-impl Default for SecondaryXfrAdmission {
-    fn default() -> Self {
-        Self {
-            pending: Vec::new(),
-            budget: Arc::new(XfrBufferBudget::new(ZONE_BYTES)),
-            ready: PollSet::default(),
         }
     }
 }
@@ -450,18 +367,15 @@ impl SecondaryXfrAdmission {
         }
 
         let current = if job.force_axfr { None } else { current };
-        let boundary = match current.as_ref() {
-            Some(current) if !job.entry.is_catalog() => {
-                SecondaryXfrBoundary::Ixfr(IxfrSequence::new(current))
-            }
-            _ => SecondaryXfrBoundary::Axfr(AxfrSequence::new(&origin)),
-        };
-        let mut query = match current.as_ref() {
-            Some(current) if !job.entry.is_catalog() => match build_ixfr_query(current) {
-                Ok(query) => query,
-                Err(error) => return Err(Box::new((job, error))),
-            },
-            _ => build_axfr_query(&origin),
+        let (mut query, boundary) = match &current {
+            Some(current) => (
+                build_ixfr_query(current),
+                SecondaryXfrBoundary::Ixfr(IxfrSequence::new(current)),
+            ),
+            None => (
+                build_axfr_query(&origin),
+                SecondaryXfrBoundary::Axfr(AxfrSequence::new(&origin)),
+            ),
         };
         query.header.id = u16::from_ne_bytes(onetdns_core::random_array());
         let encoded = match encode_xfr_request(query, key) {
@@ -493,8 +407,8 @@ impl SecondaryXfrAdmission {
             framed_wire: encoded.framed_wire,
             request_mac: encoded.request_mac,
             messages: Vec::new(),
+            share: budget::share(),
             boundary,
-            reservation: self.budget.reservation(),
             progress_deadline: XfrProgressDeadline::new(now, timeout),
             // Connecting has no bytes to credit, so the base total time applies; after connecting,
             // each read or write moves a short no-progress deadline.

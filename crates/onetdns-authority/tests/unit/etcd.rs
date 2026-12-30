@@ -80,6 +80,7 @@ fn endpoint_parser_handles_ipv6_and_refuses_paths() {
 /// What an etcd for range queries answers, and whether each query so far asked for keys alone.
 #[derive(Default)]
 struct FakeEtcd {
+    cluster: u64,
     /// Origin, value and the revision it was set at.
     zones: Vec<(&'static str, Vec<u8>, u64)>,
     asked: Vec<bool>,
@@ -102,7 +103,8 @@ impl FakeEtcd {
             })
             .collect();
         format!(
-            "{{\"header\":{{\"cluster_id\":\"7\"}},\"kvs\":[{}],\"count\":\"{}\"}}",
+            "{{\"header\":{{\"cluster_id\":\"{}\"}},\"kvs\":[{}],\"count\":\"{}\"}}",
+            self.cluster,
             entries.join(","),
             entries.len()
         )
@@ -114,7 +116,7 @@ fn fake_etcd(zones: Vec<(&'static str, Vec<u8>, u64)>) -> (String, Arc<Mutex<Fak
     let addr = listener.local_addr().unwrap();
     let etcd = Arc::new(Mutex::new(FakeEtcd {
         zones,
-        asked: Vec::new(),
+        ..FakeEtcd::default()
     }));
     let served = etcd.clone();
     std::thread::spawn(move || {
@@ -308,6 +310,16 @@ fn only_a_changed_revision_fetches_the_values_again() {
     etcd.lock().unwrap().zones.remove(0);
     let third = source.poll().unwrap().expect("지운 키를 놓쳤습니다");
     assert!(zone(&third, "a.test").is_none() && third.len() == 1);
+
+    {
+        let mut other = etcd.lock().unwrap();
+        other.cluster = 8;
+        other.zones[0].1 = b.into_bytes();
+    }
+    assert!(
+        source.poll().unwrap().is_some(),
+        "같은 리비전에 이른 다른 클러스터의 값을 놓쳤습니다"
+    );
 }
 
 #[test]
@@ -531,11 +543,12 @@ fn https_etcd_self_tls() {
 #[test]
 fn b64_roundtrip_and_prefix_end() {
     assert_eq!(b64(b"abc"), "YWJj");
-    assert_eq!(b64_decode("YWJj").unwrap(), b"abc");
-    assert_eq!(
-        b64_decode(&b64(b"/onetdns/zones/x.test")).unwrap(),
-        b"/onetdns/zones/x.test"
-    );
+    for plain in [&b""[..], b"a", b"ab", b"abc", b"/onetdns/zones/x.test"] {
+        let mut decoded = Vec::new();
+        b64_decode(&b64(plain), &mut decoded).unwrap();
+        assert_eq!(decoded, plain);
+    }
+    assert!(b64_decode("a-b", &mut Vec::new()).is_none());
     assert_eq!(prefix_end(b"/a/"), b"/a0".to_vec());
     assert_eq!(prefix_end(&[0x2f, 0xff]), vec![0x30]);
     assert_eq!(prefix_end(&[0xff, 0xff]), vec![0]);

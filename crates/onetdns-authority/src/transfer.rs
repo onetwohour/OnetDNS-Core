@@ -1,6 +1,6 @@
 //! The zone's records read back out: in AXFR order, as transfer messages, or by type.
 
-use onetdns_proto::{Message, Name, ProtoError, Record, RecordType, Writer};
+use onetdns_proto::{Message, Name, Record, RecordType, Writer};
 
 use super::Zone;
 
@@ -10,11 +10,7 @@ pub const XFR_CHUNK_BUDGET: usize = 60_000;
 /// Transfers send the same bytes many times, so each message is encoded once as a template, and the
 /// sender writes in the request's ID, the RD and RA flags, and the name's spelling. Only the first
 /// message keeps the question section.
-fn encode_axfr_template(
-    origin: &Name,
-    answers: Vec<Record>,
-    first: bool,
-) -> Result<Box<[u8]>, ProtoError> {
+fn encode_axfr_template(origin: &Name, answers: Vec<Record>, first: bool) -> Option<Box<[u8]>> {
     let mut message = Message::query(0, origin.clone(), RecordType(252));
     message.header.response = true;
     message.header.authoritative = true;
@@ -23,20 +19,19 @@ fn encode_axfr_template(
         message.questions.clear();
     }
     message.answers = answers;
-    Ok(message.try_encode()?.into_boxed_slice())
+    Some(message.try_encode().ok()?.into_boxed_slice())
 }
 
 impl Zone {
-    /// In index order.
     pub fn all_records(&self) -> impl Iterator<Item = Record> + '_ {
-        self.records.keys().flat_map(move |owner_key| {
-            let owner = Name::from_uncompressed_wire(owner_key);
-            let records = self.records_for_key(owner_key).unwrap_or_default();
-            records.iter().filter_map(move |record| {
-                owner
-                    .as_ref()
-                    .and_then(|name| record.materialize(name, &self.aaaa_arena, &self.other_arena))
-            })
+        self.owners().flat_map(move |(owner, records)| {
+            let owner = Name::from_uncompressed_wire(owner);
+            records
+                .iter()
+                .filter_map(move |record| match record.full(&self.others) {
+                    Some(record) => Some(record.clone()),
+                    None => self.at_name(record, owner.as_ref()?),
+                })
         })
     }
 
@@ -55,23 +50,29 @@ impl Zone {
             .chain(std::iter::once(soa))
     }
 
-    /// Built once on first request. A failure is remembered too: retrying on every transfer of a
-    /// zone that cannot be encoded gives the same result.
-    pub fn axfr_wire_templates(&self) -> Result<&[Box<[u8]>], ProtoError> {
-        match self
-            .axfr_wire
-            .get_or_init(|| self.build_axfr_wire_templates())
-        {
-            Ok(templates) => Ok(templates),
-            Err(error) => Err(error.clone()),
-        }
+    pub fn axfr_wire_templates(&self) -> Option<&[Box<[u8]>]> {
+        self.axfr_wire
+            .get_or_init(|| {
+                let before = self.share.held();
+                let templates = self.build_axfr_wire_templates();
+                if templates.is_none() {
+                    self.share.resize(self.share.held(), before);
+                }
+                templates
+            })
+            .as_deref()
     }
 
     /// Splits transfer records into messages within the budget, measuring each record with a trial
     /// encoding. Name compression only makes the real size smaller, so the estimate never exceeds
     /// the message limit.
-    fn build_axfr_wire_templates(&self) -> Result<Box<[Box<[u8]>]>, ProtoError> {
-        let mut templates = Vec::new();
+    fn build_axfr_wire_templates(&self) -> Option<Box<[Box<[u8]>]>> {
+        let mut templates: Vec<Box<[u8]>> = Vec::new();
+        let encode = |answers, first| {
+            let template = encode_axfr_template(&self.origin, answers, first)?;
+            let bytes = size_of::<Box<[u8]>>() + template.len();
+            self.share.resize(0, bytes).then_some(template)
+        };
         let mut chunk = Vec::new();
         let mut estimated = 0usize;
         let mut estimate_writer = Writer::new();
@@ -80,41 +81,20 @@ impl Zone {
             record.encode(&mut estimate_writer);
             let record_estimate = estimate_writer.buf.len();
             if estimated + record_estimate > XFR_CHUNK_BUDGET && !chunk.is_empty() {
-                templates.push(encode_axfr_template(
-                    &self.origin,
-                    std::mem::take(&mut chunk),
-                    templates.is_empty(),
-                )?);
+                templates.push(encode(std::mem::take(&mut chunk), templates.is_empty())?);
                 estimated = 0;
             }
             estimated += record_estimate;
             chunk.push(record);
         }
-        templates.push(encode_axfr_template(
-            &self.origin,
-            chunk,
-            templates.is_empty(),
-        )?);
-        Ok(templates.into_boxed_slice())
+        templates.push(encode(chunk, templates.is_empty())?);
+        Some(templates.into_boxed_slice())
     }
 
     /// For signing and diagnostics.
     pub fn records_of_type(&self, rtype: RecordType) -> Vec<Record> {
-        self.records
-            .keys()
-            .flat_map(|owner_key| {
-                let owner = Name::from_uncompressed_wire(owner_key);
-                let records = self.records_for_key(owner_key).unwrap_or_default();
-                records.iter().filter_map(move |record| {
-                    (record.rtype() == rtype)
-                        .then(|| {
-                            owner.as_ref().and_then(|name| {
-                                record.materialize(name, &self.aaaa_arena, &self.other_arena)
-                            })
-                        })
-                        .flatten()
-                })
-            })
+        self.all_records()
+            .filter(|record| record.rtype == rtype)
             .collect()
     }
 }

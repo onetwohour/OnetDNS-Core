@@ -23,8 +23,12 @@ fn fail(guesses: &PasswordGuesses, network: &[u8; 32], count: u8) {
 }
 
 fn sign_in(guesses: &PasswordGuesses, network: &[u8; 32]) {
+    sign_in_remembering(guesses, network, usize::MAX);
+}
+
+fn sign_in_remembering(guesses: &PasswordGuesses, network: &[u8; 32], most: usize) {
     assert_eq!(claim(guesses, network), Turn::Go);
-    guesses.succeeded(&ALICE, &PASSWORD, network);
+    guesses.succeeded(&ALICE, &PASSWORD, network, most);
 }
 
 #[test]
@@ -186,19 +190,19 @@ fn a_handed_over_state_that_deviates_is_rejected_whole() {
 }
 
 #[test]
-fn an_account_remembers_as_many_networks_as_it_may_hold_sessions() {
+fn an_account_remembers_the_networks_it_signed_in_from_last() {
     let guesses = PasswordGuesses::default();
-    for n in 0..=MAX_USER_SESSIONS as u8 {
-        sign_in(&guesses, &[n; 32]);
+    for network in [0, 1, 0, 2, 2] {
+        sign_in_remembering(&guesses, &[network; 32], 2);
     }
     fail(&guesses, &ELSEWHERE, MAX_FAILURES - 1);
     assert_eq!(
-        claim(&guesses, &[0; 32]),
+        claim(&guesses, &[1; 32]),
         Turn::Locked,
         "가장 오래 전에 로그인한 네트워크를 잊어야 합니다"
     );
     assert_eq!(
-        claim(&guesses, &[MAX_USER_SESSIONS as u8; 32]),
+        claim(&guesses, &[0; 32]),
         Turn::Go,
         "최근에 로그인한 네트워크는 기억해야 합니다"
     );

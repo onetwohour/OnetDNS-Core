@@ -57,6 +57,56 @@ fn sessions_are_timed_from_boot() {
 }
 
 #[test]
+fn an_account_with_all_its_sessions_loses_only_its_own_oldest() {
+    let auth = Auth::default();
+    let open = |name: &str| auth.issue_session(Role::Admin, name.into(), name.into());
+    let bob = open("bob");
+    let alice = [open("alice"), open("alice"), open("alice")];
+    let mut sessions = auth.sessions.0.lock_recover();
+    let digest = |token: &String| credential_digest("session", &[token]);
+    for (order, token) in alice.iter().enumerate() {
+        let session = sessions.get_mut(&digest(token)).unwrap();
+        session.absolute_expires_ms += order as u64;
+    }
+    let newest = sessions[&digest(&alice[2])].clone();
+    admit(&mut sessions, [4; 32], newest.clone(), 4);
+    assert_eq!(sessions.len(), 5);
+    admit(&mut sessions, [5; 32], newest, 3);
+    assert_eq!(sessions.len(), 4);
+    drop(sessions);
+    let open = |token: &String| auth.role_for_session(token).is_some();
+    assert_eq!(alice.each_ref().map(open), [false, false, true]);
+    assert!(open(&bob));
+}
+
+#[test]
+fn what_accounts_have_the_server_keep_fits_what_requests_may_hold() {
+    let kept = |accounts: usize| accounts * kept_per_account(accounts, 100) * 100;
+    let limit = Holder::ControlRequests.bytes();
+    for accounts in [1, 7] {
+        assert!((limit - 100 * accounts..=limit).contains(&kept(accounts)));
+    }
+    assert_eq!(kept_per_account(0, 100), kept_per_account(1, 100));
+    assert_eq!(kept_per_account(usize::MAX, 100), 1);
+}
+
+#[test]
+fn an_expired_session_names_nobody() {
+    let auth = Auth::default();
+    let token = auth.issue_session(Role::Admin, "alice".into(), "alice".into());
+    assert_eq!(auth.session_name(&token).as_deref(), Some("alice"));
+    let digest = credential_digest("session", &[&token]);
+    auth.sessions
+        .0
+        .lock_recover()
+        .get_mut(&digest)
+        .unwrap()
+        .idle_expires_ms = 0;
+    assert_eq!(auth.role_for_session(&token), None);
+    assert_eq!(auth.session_name(&token), None);
+}
+
+#[test]
 fn shared_session_store_survives_auth_rebuild() {
     let store = SessionStore::default();
     let auth1 = Auth::single_admin("tok".into()).with_sessions(store.clone());

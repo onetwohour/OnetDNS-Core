@@ -18,6 +18,8 @@ use std::io::{self, Read, Seek, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::memory::{Paid, Share};
+
 /// How [`open_private`] opens a file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PrivateOpen {
@@ -154,18 +156,19 @@ pub fn atomic_write_private(path: &Path, data: &[u8]) -> io::Result<()> {
 /// Writes a temporary file next to `path` and renames it over `path`. Ok once the new file
 /// survives a crash. An error from flushing the directory after the rename is marked, since the
 /// new file is already what readers see: see [`replaced_before_error`].
-pub fn atomic_write_with(
+pub fn atomic_write_with<T>(
     path: &Path,
     private: bool,
-    write: impl FnOnce(&mut File) -> io::Result<()>,
-) -> io::Result<()> {
+    write: impl FnOnce(&mut File) -> io::Result<T>,
+) -> io::Result<T> {
     let tmp = replacement_path(path)?;
-    let replaced = (|| -> io::Result<()> {
-        {
+    let replaced = (|| -> io::Result<T> {
+        let written = {
             let mut file = create_replacement(&tmp, path, private)?;
-            write(&mut file)?;
+            let written = write(&mut file)?;
             file.sync_all()?;
-        }
+            written
+        };
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -180,17 +183,18 @@ pub fn atomic_write_with(
                 std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode))?;
             }
         }
-        replace_file(&tmp, path)
+        replace_file(&tmp, path)?;
+        Ok(written)
     })();
-    if let Err(error) = replaced {
+    if replaced.is_err() {
         let _ = std::fs::remove_file(&tmp);
-        return Err(error);
+        return replaced;
     }
 
     #[cfg(unix)]
     sync_directory(folder_of(path))
         .map_err(|error| io::Error::new(error.kind(), Replaced(error)))?;
-    Ok(())
+    replaced
 }
 
 /// Whether [`atomic_write_private`] could replace `path`: creates the file it would write first,
@@ -279,8 +283,6 @@ pub fn read_bytes_limited(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
 
 /// [`read_bytes_limited`] for a file the caller opened, so a failed open can be told apart.
 pub fn read_limited(file: File, max_bytes: u64) -> io::Result<Vec<u8>> {
-    use std::io::Read;
-
     let size = file.metadata().map_or(0, |meta| meta.len()).min(max_bytes);
     let mut bytes = Vec::with_capacity(usize::try_from(size).unwrap_or(0));
     file.take(max_bytes.saturating_add(1))
@@ -300,11 +302,8 @@ pub fn read_text_limited(path: &Path, max_bytes: u64) -> io::Result<String> {
     String::from_utf8(bytes).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
-/// Reads a whole file the operator chose, whatever its size. Only a regular file is read: a FIFO
-/// or a device can block or never end.
-pub fn read_regular(path: &Path) -> io::Result<Vec<u8>> {
-    use std::io::Read;
-
+/// Only a regular file: a FIFO or a device can block or never end.
+pub fn open_regular(path: &Path) -> io::Result<File> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -313,16 +312,38 @@ pub fn read_regular(path: &Path) -> io::Result<Vec<u8>> {
         // Opening a FIFO waits for a writer without it; reads of a regular file ignore it.
         options.custom_flags(libc::O_NONBLOCK);
     }
-    let mut file = options.open(path)?;
+    let file = options.open(path)?;
     if !file.metadata()?.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "Not a regular file",
         ));
     }
+    Ok(file)
+}
+
+pub fn read_regular(path: &Path) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
+    open_regular(path)?.read_to_end(&mut bytes)?;
     Ok(bytes)
+}
+
+pub fn read_paid(path: &Path, share: Share) -> io::Result<Paid<Vec<u8>>> {
+    let file = open_regular(path)?;
+    let len = usize::try_from(file.metadata()?.len()).unwrap_or(usize::MAX);
+    let mut bytes = Vec::new();
+    // The read that finds the end needs a byte of room.
+    let mut more = len.saturating_add(1);
+    loop {
+        if !share.reserve(&mut bytes, more, usize::MAX) {
+            return Err(io::ErrorKind::OutOfMemory.into());
+        }
+        let room = bytes.capacity() - bytes.len();
+        if (&file).take(room as u64).read_to_end(&mut bytes)? < room {
+            return Ok(Paid::new(bytes, share));
+        }
+        more = 1;
+    }
 }
 
 /// Like [`read_regular`], and fails with `InvalidData` on text that is not UTF-8.

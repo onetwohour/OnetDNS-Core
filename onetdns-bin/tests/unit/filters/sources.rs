@@ -12,6 +12,12 @@ impl SourceStore {
         Self::new(Some(dir.to_path_buf()), Arc::new(|_, _| Ok(Vec::new())))
     }
 
+    pub(crate) fn offline_within(dir: &Path, room: usize) -> Arc<Self> {
+        let mut store = Self::offline(dir);
+        Arc::get_mut(&mut store).unwrap().room = room;
+        store
+    }
+
     /// Saves `list` as if it had just been downloaded.
     pub(crate) fn save(self: &Arc<Self>, source: &Source, list: &str) {
         let claim = self.claim(source).unwrap();
@@ -187,8 +193,8 @@ fn a_copy_that_cannot_be_read_is_fetched_again() {
     assert!(rules(&restarted, &source).is_none());
     assert_eq!(restarted.due(&[source.clone()], None), [source.clone()]);
 
-    let mut damaged = format!("{}\n# onetdns-updated:7\n||", source.url_line());
-    damaged.extend(std::iter::repeat_n('a', 1024 * 1024 + 1));
+    let mut damaged = format!("{}\n# onetdns-updated:7\n||", source.url_line()).into_bytes();
+    damaged.push(0xff);
     std::fs::write(&path, damaged).unwrap();
     let restarted = store(&dir);
     assert!(rules(&restarted, &source).is_none());
@@ -266,6 +272,23 @@ fn a_failed_download_is_shown_until_one_works() {
         store.status(&source).error.is_none(),
         "멈춘 갱신을 실패로 기록했습니다"
     );
+}
+
+#[test]
+fn a_list_left_out_of_the_running_engine_says_why_until_an_engine_holds_it() {
+    let dir = ScratchDir::new();
+    let store = store(&dir);
+    let [large, small] = ["https://a.example/", "https://b.example/"].map(Source::blocklist);
+    store.save(&large, "||large.example^\n");
+    store.save(&small, "||small.example^\n");
+    let applied = || [&large, &small].map(|source| store.status(source).applied_rules());
+    store.leave_out(vec![(large.clone(), "no room".to_string())]);
+    assert_eq!(store.status(&large).left_out.as_deref(), Some("no room"));
+    assert!(store.status(&small).left_out.is_none());
+    assert_eq!(applied(), [0, 1]);
+    store.leave_out(Vec::new());
+    assert!(store.status(&large).left_out.is_none());
+    assert_eq!(applied(), [1, 1]);
 }
 
 #[test]

@@ -8,10 +8,11 @@
 use std::io::{Read, Write};
 use std::time::{Duration, Instant};
 
+use onetdns_core::memory::Share;
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
 
-use crate::budget::{SOURCE_BYTES, SOURCE_ZONES};
+use crate::budget::{no_room, share};
 use crate::endpoint::{DbUrl, UrlForm};
 use crate::source::ZoneSource;
 use crate::sql::{self, Dialect, RowCache};
@@ -102,20 +103,13 @@ impl ZoneSource for MysqlZoneSource {
     }
 }
 
-impl sql::Query for MyConn {
-    fn rows(&mut self, sql: &str) -> Result<Vec<(String, String)>, String> {
-        self.query(sql)
-    }
-}
-
 /// The packet sequence number travels with the connection, or the protocol falls out of step.
 struct MyConn {
     stream: DeadlineTcp,
     /// Reset to 0 for each command.
     seq: u8,
-    /// Bytes left for the handshake or the current command. Headers count too, so this also
-    /// bounds the packet count.
-    budget: usize,
+    payload: Vec<u8>,
+    share: Share,
 }
 
 impl MyConn {
@@ -127,15 +121,13 @@ impl MyConn {
         Ok(MyConn {
             stream,
             seq: 0,
-            budget: SOURCE_BYTES,
+            payload: Vec::new(),
+            share: share(),
         })
     }
 
-    /// One payload, joined across the packets it continues into. Each packet is taken from the
-    /// budget before its body is read. A mismatched sequence number means the protocol is already
-    /// out of step, and continuing would read the wrong bytes as results.
-    fn read_packet(&mut self) -> Result<Vec<u8>, String> {
-        let mut payload = Vec::new();
+    fn read_packet(&mut self) -> Result<(), String> {
+        self.payload.clear();
         loop {
             let mut head = [0u8; 4];
             self.stream
@@ -149,17 +141,16 @@ impl MyConn {
                 ));
             }
             self.seq = self.seq.wrapping_add(1);
-            self.budget = self
-                .budget
-                .checked_sub(head.len() + len)
-                .ok_or("The MySQL server sent more than the size limit allows")?;
-            let start = payload.len();
-            payload.resize(start + len, 0);
+            if !self.share.reserve(&mut self.payload, len, usize::MAX) {
+                return Err(no_room());
+            }
+            let start = self.payload.len();
+            self.payload.resize(start + len, 0);
             self.stream
-                .read_exact(&mut payload[start..])
+                .read_exact(&mut self.payload[start..])
                 .map_err(|e| e.to_string())?;
             if len < MAX_PACKET_PAYLOAD {
-                return Ok(payload);
+                return Ok(());
             }
         }
     }
@@ -179,23 +170,21 @@ impl MyConn {
         self.stream.write_all(&pkt).map_err(|e| e.to_string())
     }
 
-    /// The server may demand auth method switches, so this can take several round trips; each one
-    /// reads from the budget, so a server that keeps switching runs out of it. caching_sha2 full
-    /// authentication is refused: it sends the password nearly in the clear, which is unsafe
-    /// without TLS.
+    /// Full caching_sha2 authentication is refused: without TLS it exposes the password.
     fn handshake(&mut self, user: &str, password: &str, database: &str) -> Result<(), String> {
-        let hs = self.read_packet()?;
-        let (scramble, plugin) = parse_handshake(&hs)?;
+        self.read_packet()?;
+        let (scramble, plugin) = parse_handshake(&self.payload)?;
 
         let auth = compute_auth(&plugin, password.as_bytes(), &scramble);
         let resp = build_handshake_response(user, &auth, database, &plugin);
         self.write_packet(&resp)?;
 
         loop {
-            let pkt = self.read_packet()?;
+            self.read_packet()?;
+            let pkt = self.payload.as_slice();
             match pkt.first().copied() {
                 Some(0x00) => return Ok(()),
-                Some(0xff) => return Err(err_packet(&pkt)),
+                Some(0xff) => return Err(err_packet(pkt)),
                 Some(0xfe) => {
                     let mut i: usize = 1;
                     let pstart = i;
@@ -223,59 +212,56 @@ impl MyConn {
             }
         }
     }
+}
 
-    /// Sends a query and fetches two text columns. The response is column count, column
-    /// definitions, an optional EOF, rows, and a final EOF; server versions differ on the middle
-    /// EOF, so that slot is checked and skipped.
-    fn query(&mut self, sql: &str) -> Result<Vec<(String, String)>, String> {
+impl sql::Query for MyConn {
+    /// Server versions differ on whether an EOF comes between the columns and the rows.
+    fn rows(
+        &mut self,
+        sql: &str,
+        each: &mut dyn FnMut(&str, &str) -> Result<(), String>,
+    ) -> Result<(), String> {
         self.seq = 0;
-        self.budget = SOURCE_BYTES;
         let mut body = vec![0x03u8];
         body.extend_from_slice(sql.as_bytes());
         self.write_packet(&body)?;
 
-        let first = self.read_packet()?;
-        if first.first() == Some(&0xff) {
-            return Err(err_packet(&first));
+        self.read_packet()?;
+        match self.payload.first() {
+            Some(0xff) => return Err(err_packet(&self.payload)),
+            Some(0x00) => return Ok(()),
+            _ => {}
         }
-        if first.first() == Some(&0x00) {
-            return Ok(Vec::new());
-        }
-
-        let (ncols, _) = lenenc_int(&first, 0).ok_or("Could not parse the column count")?;
+        let (ncols, _) = lenenc_int(&self.payload, 0).ok_or("Could not parse the column count")?;
         if ncols != 2 {
             return Err(format!(
                 "MySQL returned {ncols} columns; the query asks for two"
             ));
         }
-
         for _ in 0..ncols {
             self.read_packet()?;
         }
 
-        let mut peek = self.read_packet()?;
-        let is_eof = |p: &[u8]| p.first() == Some(&0xfe) && p.len() < 9;
-        if is_eof(&peek) {
-            peek = self.read_packet()?;
+        let is_eof = |packet: &[u8]| packet.first() == Some(&0xfe) && packet.len() < 9;
+        self.read_packet()?;
+        if is_eof(&self.payload) {
+            self.read_packet()?;
         }
-
-        let mut rows = Vec::new();
-        let mut cur = peek;
-        loop {
-            if cur.first() == Some(&0xfe) && cur.len() < 9 {
-                break;
+        let mut result = Ok(());
+        while !is_eof(&self.payload) {
+            if self.payload.first() == Some(&0xff) {
+                return Err(err_packet(&self.payload));
             }
-            if cur.first() == Some(&0xff) {
-                return Err(err_packet(&cur));
+            if result.is_ok() {
+                let row = &self.payload;
+                result = self.stream.off_the_clock(|| {
+                    let [origin, zone] = parse_text_row(row)?.map(Option::unwrap_or_default);
+                    each(origin, zone)
+                });
             }
-            let [origin, zone] = parse_text_row(&cur)?.map(Option::unwrap_or_default);
-            if rows.len() >= SOURCE_ZONES {
-                return Err("MySQL result exceeds the row limit".into());
-            }
-            rows.push((origin, zone));
-            cur = self.read_packet()?;
+            self.read_packet()?;
         }
-        Ok(rows)
+        result
     }
 }
 
@@ -477,9 +463,9 @@ fn lenenc_int(b: &[u8], pos: usize) -> Option<(u64, usize)> {
 /// Length arithmetic is overflow-checked: a crafted length that wraps the position would reread
 /// bytes or run out of bounds. NULL is None. The server sends a column of raw bytes as it is
 /// stored, and a value that is not UTF-8 is refused instead of changed.
-fn parse_text_row(b: &[u8]) -> Result<[Option<String>; 2], String> {
+fn parse_text_row(b: &[u8]) -> Result<[Option<&str>; 2], String> {
     let mut pos: usize = 0;
-    let mut column = || -> Result<Option<String>, String> {
+    let mut column = || -> Result<Option<&str>, String> {
         if b.get(pos) == Some(&0xfb) {
             pos += 1;
             return Ok(None);
@@ -493,7 +479,7 @@ fn parse_text_row(b: &[u8]) -> Result<[Option<String>; 2], String> {
         let s = b.get(pos..end).ok_or("Row value is out of range")?;
         pos = end;
         let text = std::str::from_utf8(s).map_err(|_| "A row value is not valid UTF-8")?;
-        Ok(Some(text.to_string()))
+        Ok(Some(text))
     };
     Ok([column()?, column()?])
 }

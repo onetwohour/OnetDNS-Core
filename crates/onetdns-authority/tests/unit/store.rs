@@ -59,25 +59,6 @@ fn listed(store: &ZoneStore) -> Vec<(String, u32)> {
     listed
 }
 
-fn assert_source_bytes_match(store: &ZoneStore, round: u32) {
-    let mut tallied: HashMap<&str, usize> = HashMap::new();
-    for zone in store.zones() {
-        *tallied.entry(zone.source_name().unwrap()).or_default() += zone.footprint();
-    }
-    assert_eq!(
-        store.source_bytes.0.len(),
-        tallied.len(),
-        "{round}회차: 영역이 남지 않은 원본이 합계에 남았습니다"
-    );
-    for (source, bytes) in tallied {
-        assert_eq!(
-            store.source_bytes(source),
-            bytes,
-            "{round}회차: {source} 원본의 영역 크기"
-        );
-    }
-}
-
 #[test]
 fn store_matches_most_specific_zone() {
     let store = ZoneStore::from_iter([
@@ -264,13 +245,10 @@ fn changes_agree_with_a_plain_map_as_the_store_grows_and_shrinks() {
                 .map(|origin| n(&origin.to_ascii_uppercase()))
                 .collect::<Vec<_>>(),
             add.iter()
-                .map(|(origin, serial)| {
-                    tiny(origin, *serial).with_source_name(format!("s{}", serial % 3).into())
-                })
+                .map(|(origin, serial)| tiny(origin, *serial))
                 .collect(),
         );
         largest = largest.max(store.len());
-        assert_source_bytes_match(&store, round);
 
         let listed_expected: Vec<(String, u32)> = expected
             .iter()

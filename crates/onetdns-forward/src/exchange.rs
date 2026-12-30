@@ -15,7 +15,7 @@ use onetdns_tls::TlsConnection;
 use crate::connect::outgoing_bind;
 use crate::deadline::{deadline_after, kept_try_until};
 use crate::framing::{carry, first, framed};
-use crate::idle::{Idle, SharedIdle};
+use crate::idle::{self, Idle, SharedIdle};
 use crate::opportunistic::{self, tickets, EncryptedRoute, Encryption};
 use crate::quic::QuicConn;
 use crate::stream::Stream;
@@ -183,9 +183,13 @@ impl Idle<Path> for Conn {
 fn pool() -> &'static SharedIdle<Path, Conn> {
     static POOL: OnceLock<SharedIdle<Path, Conn>> = OnceLock::new();
     POOL.get_or_init(|| {
-        upstream::on_shortage(|| pool().close_one());
+        upstream::on_shortage(idle::close_one);
         SharedIdle::new()
     })
+}
+
+pub(crate) fn close_idle() -> bool {
+    pool().close_one()
 }
 
 /// One query over a connection of its own. `advance` does what the socket allows and leaves the

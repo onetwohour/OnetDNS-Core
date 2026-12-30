@@ -6,7 +6,7 @@ use onetdns_proto::{DnsClass, Message, Name, RData, RecordType};
 
 use crate::response::is_within;
 use crate::ttl::{cache_now_millis, min_optional_ttl, TtlLifetime};
-use crate::Recursor;
+use crate::{Recursor, MAX_TOTAL_QUERIES};
 
 /// The addresses left to look up for a zone's name servers: each name's preferred type in turn,
 /// then each name's other. A server's two addresses are not asked for in a row, as a dead one would
@@ -48,10 +48,6 @@ impl NsAddrEntry {
         std::mem::size_of::<Self>() + onetdns_proto::heap_block(addrs)
     }
 }
-
-/// An answer packed with addresses keeps this many in the cache, rather than being refused for
-/// what it would hold.
-pub(crate) const MAX_CACHED_NS_ADDRS: usize = 64;
 
 pub(crate) struct DelegationEntry {
     servers: Box<[SocketAddr]>,
@@ -186,7 +182,7 @@ impl Recursor {
         }
         addrs.sort_unstable();
         addrs.dedup();
-        addrs.truncate(MAX_CACHED_NS_ADDRS);
+        addrs.truncate(MAX_TOTAL_QUERIES);
         (addrs, ttl)
     }
 
@@ -252,7 +248,7 @@ impl Recursor {
         let mut servers = servers.to_vec();
         servers.sort_unstable();
         servers.dedup();
-        servers.truncate(MAX_CACHED_NS_ADDRS);
+        servers.truncate(MAX_TOTAL_QUERIES);
         let ttl = ttl_secs.min(self.recursive_cache_ttl_max);
         if ttl == 0 {
             return;
@@ -277,7 +273,7 @@ impl Recursor {
         if let Some((known, remaining)) = cached {
             let mut servers = servers.to_vec();
             servers.extend(known);
-            servers.truncate(MAX_CACHED_NS_ADDRS);
+            servers.truncate(MAX_TOTAL_QUERIES);
             self.deleg_store(zone, &servers, remaining.min(ttl_secs));
         }
     }

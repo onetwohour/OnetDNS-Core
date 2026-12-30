@@ -51,16 +51,15 @@ fn put_back(path: &std::path::Path, previous: Option<&[u8]>) -> std::io::Result<
     }
 }
 
-/// Writes `bytes` to `path` over `previous`, what it holds now (`None` for no file). A write that
-/// fails once the file was replaced puts `previous` back, so a failure leaves the file as it was,
-/// and no restart or reload applies what the caller reported as not saved.
-pub(crate) fn write_over(
+/// A failure puts `previous` back, so no restart applies what was reported as not saved.
+pub(crate) fn write_over<T>(
     path: &std::path::Path,
-    bytes: &[u8],
     previous: Option<&[u8]>,
-) -> Result<(), String> {
-    let Err(error) = atomic_write(path, bytes) else {
-        return Ok(());
+    write: impl FnOnce(&mut std::fs::File) -> std::io::Result<T>,
+) -> Result<T, String> {
+    let error = match atomic_write_with(path, false, write) {
+        Ok(written) => return Ok(written),
+        Err(error) => error,
     };
     if !replaced_before_error(&error) {
         return Err(error.to_string());

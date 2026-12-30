@@ -5,7 +5,8 @@ use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 
 use sha2::{Digest, Sha256};
 
-use super::{CacheError, CacheWriteError, MAX_CACHE_BYTES};
+use super::codec::encoded_len;
+use super::CacheError;
 use crate::compact::DecodeInput;
 
 pub(super) fn tag_of(layout: &str) -> [u8; 4] {
@@ -57,10 +58,8 @@ fn check_header(
     layout: &str,
     expected_fingerprint: [u8; 32],
 ) -> Result<[u8; 32], CacheError> {
-    if !(HEADER_BYTES..=MAX_CACHE_BYTES).contains(&total_len) || header.len() < HEADER_BYTES {
-        return Err(CacheError::new(
-            "Compiled filter cache file size is invalid",
-        ));
+    if header.len() < HEADER_BYTES {
+        return Err(CacheError::new("Compiled filter cache is truncated"));
     }
     if header.get(..8) != Some(magic.as_slice()) {
         return Err(CacheError::new(
@@ -200,7 +199,6 @@ pub(super) struct PayloadStream<'a, W> {
     buffer: Vec<u8>,
     len: usize,
     error: Option<std::io::Error>,
-    overflowed: bool,
 }
 
 impl<'a, W: Write> PayloadStream<'a, W> {
@@ -211,23 +209,14 @@ impl<'a, W: Write> PayloadStream<'a, W> {
             buffer: Vec::with_capacity(STREAM_BUFFER_BYTES),
             len: 0,
             error: None,
-            overflowed: false,
         }
     }
 
     pub(super) fn write(&mut self, bytes: &[u8]) {
-        if self.error.is_some() || self.overflowed {
+        if self.error.is_some() {
             return;
         }
-        let Some(next_len) = self.len.checked_add(bytes.len()) else {
-            self.overflowed = true;
-            return;
-        };
-        if next_len > MAX_CACHE_BYTES - HEADER_BYTES {
-            self.overflowed = true;
-            return;
-        }
-        self.len = next_len;
+        self.len += bytes.len();
 
         if bytes.len() >= STREAM_BUFFER_BYTES {
             self.flush();
@@ -271,25 +260,15 @@ impl<'a, W: Write> PayloadStream<'a, W> {
         self.write(&value.to_le_bytes());
     }
 
-    pub(super) fn len(&mut self, value: usize, max: usize) -> Result<(), CacheError> {
-        if value > max {
-            return Err(CacheError::new(
-                "Compiled filter cache has too many entries",
-            ));
-        }
-        let value = u32::try_from(value)
-            .map_err(|_| CacheError::new("Compiled filter cache has too many entries"))?;
-        self.write(&value.to_le_bytes());
+    pub(super) fn len(&mut self, value: usize) -> Result<(), CacheError> {
+        self.write(&encoded_len(value)?);
         Ok(())
     }
 
-    pub(super) fn finish(mut self) -> Result<(usize, [u8; 32]), CacheWriteError> {
-        if self.overflowed {
-            return Err(CacheError::new("Compiled filter cache is too large").into());
-        }
+    pub(super) fn finish(mut self) -> std::io::Result<(usize, [u8; 32])> {
         self.flush();
         if let Some(error) = self.error {
-            return Err(error.into());
+            return Err(error);
         }
         Ok((self.len, self.digest.finalize().into()))
     }

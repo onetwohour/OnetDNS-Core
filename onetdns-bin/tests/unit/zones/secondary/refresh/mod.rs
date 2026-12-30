@@ -5,10 +5,10 @@ mod restart;
 mod wake;
 
 use super::*;
+use onetdns_authority::budget;
 use onetdns_core::test_scratch::ScratchDir;
 use onetdns_core::test_sockets::{deadline_accept, deadline_connect, tcp_udp_pair};
 
-use crate::zones::secondary::admission::{XfrBufferBudget, SECONDARY_XFR_FRAME_OVERHEAD_BYTES};
 use crate::zones::secondary::axfr::build_axfr_query;
 use crate::zones::secondary::ixfr::build_ixfr_query;
 use crate::zones::secondary::testing::{
@@ -140,7 +140,6 @@ fn axfr_progress_extends_the_total_deadline() {
         remote_serial,
         current,
         io,
-        reservation,
     } = prepared;
     let outcome = run_prepared_secondary_transfer(
         &job.entry,
@@ -148,7 +147,6 @@ fn axfr_progress_extends_the_total_deadline() {
         remote_serial,
         &Default::default(),
         io,
-        reservation,
     )
     .expect("실제 바이트가 충분히 들어오면 전체 데드라인이 진전에 비례해야 합니다");
     assert!(matches!(
@@ -184,10 +182,7 @@ fn xfr_rcode_server(rcode: u16) -> (std::net::SocketAddr, std::thread::JoinHandl
     (address, server)
 }
 
-fn prepared_xfr_io(
-    address: std::net::SocketAddr,
-    query: onetdns_proto::Message,
-) -> (PreparedXfrIo, XfrBufferReservation) {
+fn prepared_xfr_io(address: std::net::SocketAddr, query: onetdns_proto::Message) -> PreparedXfrIo {
     use std::io::{Read, Write};
     let encoded = encode_xfr_request(query, None).unwrap();
     let mut stream = deadline_connect(address);
@@ -196,22 +191,17 @@ fn prepared_xfr_io(
     stream.read_exact(&mut length).unwrap();
     let mut first_message = vec![0u8; u16::from_be_bytes(length) as usize];
     stream.read_exact(&mut first_message).unwrap();
-    let budget = Arc::new(XfrBufferBudget::new(usize::MAX));
-    let mut reservation = budget.reservation();
-    reservation
-        .try_grow(first_message.len() + SECONDARY_XFR_FRAME_OVERHEAD_BYTES)
-        .unwrap();
-    (
-        PreparedXfrIo {
-            query: encoded.query,
-            request_mac: encoded.request_mac,
-            messages: vec![XfrFrame {
-                wire: first_message.into_boxed_slice(),
-                received: unix_now(),
-            }],
-        },
-        reservation,
-    )
+    let share = budget::share();
+    budget::pay(&share, first_message.len()).unwrap();
+    PreparedXfrIo {
+        query: encoded.query,
+        request_mac: encoded.request_mac,
+        messages: vec![XfrFrame {
+            wire: first_message.into_boxed_slice(),
+            received: unix_now(),
+        }],
+        share,
+    }
 }
 
 #[test]
@@ -223,14 +213,13 @@ fn ixfr_notimp_asks_the_coordinator_for_a_full_transfer() {
     .unwrap();
     let (address, server) = xfr_rcode_server(onetdns_proto::ResponseCode::NotImp.0);
     let entry = zone_entry("ix-notimp.test", address);
-    let (prepared, reservation) = prepared_xfr_io(address, build_ixfr_query(&current).unwrap());
+    let prepared = prepared_xfr_io(address, build_ixfr_query(&current));
     let outcome = run_prepared_secondary_transfer(
         &entry,
         Some(&current),
         Some(31),
         &Default::default(),
         prepared,
-        reservation,
     )
     .unwrap();
     server.join().unwrap();

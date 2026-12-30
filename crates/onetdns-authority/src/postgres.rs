@@ -7,9 +7,10 @@ use std::io::{Read, Write};
 use std::time::{Duration, Instant};
 
 use hmac::{Mac, SimpleHmac};
+use onetdns_core::memory::Share;
 use sha2::{Digest, Sha256};
 
-use crate::budget::{SOURCE_BYTES, SOURCE_ZONES};
+use crate::budget::{no_room, share};
 use crate::endpoint::{DbUrl, UrlForm};
 use crate::source::ZoneSource;
 use crate::sql::{self, Dialect, RowCache};
@@ -104,17 +105,10 @@ impl ZoneSource for PostgresZoneSource {
     }
 }
 
-impl sql::Query for PgConn {
-    fn rows(&mut self, sql: &str) -> Result<Vec<(String, String)>, String> {
-        self.simple_query(sql)
-    }
-}
-
 struct PgConn {
     stream: DeadlineTcp,
-    /// Bytes left for startup or the current query. Headers count too, so this also bounds the
-    /// message count.
-    budget: usize,
+    body: Vec<u8>,
+    share: Share,
 }
 
 impl PgConn {
@@ -125,7 +119,8 @@ impl PgConn {
         let stream = DeadlineTcp::connect(addr, deadline, None).map_err(|e| e.to_string())?;
         Ok(PgConn {
             stream,
-            budget: SOURCE_BYTES,
+            body: Vec::new(),
+            share: share(),
         })
     }
 
@@ -146,8 +141,6 @@ impl PgConn {
         self.stream.write_all(&msg).map_err(|e| e.to_string())
     }
 
-    /// Reads a message header and takes the whole message from the budget before its body is
-    /// allocated. Returns the tag and body length; a length under 4 would make that negative.
     fn recv_header(&mut self) -> Result<(u8, usize), String> {
         let mut head = [0u8; 5];
         self.stream
@@ -155,24 +148,24 @@ impl PgConn {
             .map_err(|e| e.to_string())?;
         let len = u32::from_be_bytes([head[1], head[2], head[3], head[4]]) as usize;
         let body_len = len.checked_sub(4).ok_or("Invalid message length")?;
-        self.budget = self
-            .budget
-            .checked_sub(len.saturating_add(1))
-            .ok_or("The Postgres server sent more than the size limit allows")?;
         Ok((head[0], body_len))
     }
 
-    fn recv_body(&mut self, body_len: usize) -> Result<Vec<u8>, String> {
-        let mut body = vec![0u8; body_len];
+    fn recv_body(&mut self, body_len: usize) -> Result<(), String> {
+        self.body.clear();
+        if !self.share.reserve(&mut self.body, body_len, usize::MAX) {
+            return Err(no_room());
+        }
+        self.body.resize(body_len, 0);
         self.stream
-            .read_exact(&mut body)
-            .map_err(|e| e.to_string())?;
-        Ok(body)
+            .read_exact(&mut self.body)
+            .map_err(|e| e.to_string())
     }
 
-    fn recv(&mut self) -> Result<(u8, Vec<u8>), String> {
+    fn recv(&mut self) -> Result<u8, String> {
         let (tag, body_len) = self.recv_header()?;
-        Ok((tag, self.recv_body(body_len)?))
+        self.recv_body(body_len)?;
+        Ok(tag)
     }
 
     /// One authentication request before AuthenticationOk: its code and the data after it. Only
@@ -193,14 +186,15 @@ impl PgConn {
         if body_len + 4 > limit {
             return Err("A PostgreSQL authentication message is longer than libpq accepts".into());
         }
-        let mut body = self.recv_body(body_len)?;
+        self.recv_body(body_len)?;
         if tag == b'E' {
-            return Err(format!("Postgres error: {}", error_text(&body)));
+            return Err(format!("Postgres error: {}", error_text(&self.body)));
         }
-        let code = body.get(..4).ok_or("Authentication message is too short")?;
-        let code = u32::from_be_bytes([code[0], code[1], code[2], code[3]]);
-        body.drain(..4);
-        Ok((code, body))
+        let (code, data) = self
+            .body
+            .split_first_chunk()
+            .ok_or("Authentication message is too short")?;
+        Ok((u32::from_be_bytes(*code), data.to_vec()))
     }
 
     fn startup(&mut self, user: &str, database: &str, password: &str) -> Result<(), String> {
@@ -220,9 +214,8 @@ impl PgConn {
         self.send(0, &body)?;
         self.authenticate(user, password)?;
         loop {
-            let (tag, body) = self.recv()?;
-            match tag {
-                b'E' => return Err(format!("Postgres error: {}", error_text(&body))),
+            match self.recv()? {
+                b'E' => return Err(format!("Postgres error: {}", error_text(&self.body))),
                 b'Z' => return Ok(()),
                 _ => {}
             }
@@ -337,30 +330,32 @@ impl PgConn {
         }
         Ok(())
     }
+}
 
+impl sql::Query for PgConn {
     /// Reads up to ReadyForQuery even after an error, so the next query on this connection starts
     /// clean.
-    fn simple_query(&mut self, sql: &str) -> Result<Vec<(String, String)>, String> {
-        self.budget = SOURCE_BYTES;
-        let mut body = sql.as_bytes().to_vec();
-        body.push(0);
-        self.send(b'Q', &body)?;
+    fn rows(
+        &mut self,
+        sql: &str,
+        each: &mut dyn FnMut(&str, &str) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let mut query = sql.as_bytes().to_vec();
+        query.push(0);
+        self.send(b'Q', &query)?;
 
-        let mut rows = Vec::new();
-        let mut failed = None;
+        let mut result = Ok(());
         loop {
-            let (tag, body) = self.recv()?;
-            match tag {
-                b'D' => {
-                    let [origin, zone] = parse_data_row(&body)?.map(Option::unwrap_or_default);
-                    if rows.len() >= SOURCE_ZONES {
-                        return Err("Postgres result exceeds the row limit".into());
-                    }
-                    rows.push((origin, zone));
+            match self.recv()? {
+                b'D' if result.is_ok() => {
+                    let row = &self.body;
+                    result = self.stream.off_the_clock(|| {
+                        let [origin, zone] = parse_data_row(row)?.map(Option::unwrap_or_default);
+                        each(origin, zone)
+                    });
                 }
-                b'C' => {}
-                b'E' => failed = Some(format!("Query error: {}", error_text(&body))),
-                b'Z' => return failed.map_or(Ok(rows), Err),
+                b'E' => result = Err(format!("Query error: {}", error_text(&self.body))),
+                b'Z' => return result,
                 _ => {}
             }
         }
@@ -370,7 +365,7 @@ impl PgConn {
 /// Column lengths are signed: -1 is NULL, which an unsigned read turns into a huge length. A
 /// database in SQL_ASCII sends bytes as they are stored, so a value that is not UTF-8 is refused
 /// instead of being changed into something else.
-fn parse_data_row(body: &[u8]) -> Result<[Option<String>; 2], String> {
+fn parse_data_row(body: &[u8]) -> Result<[Option<&str>; 2], String> {
     if body.len() < 2 {
         return Err("DataRow is too short".into());
     }
@@ -381,7 +376,7 @@ fn parse_data_row(body: &[u8]) -> Result<[Option<String>; 2], String> {
         ));
     }
     let mut pos: usize = 2;
-    let mut column = || -> Result<Option<String>, String> {
+    let mut column = || -> Result<Option<&str>, String> {
         let Some(header_end) = pos.checked_add(4) else {
             return Err("DataRow length calculation overflowed".into());
         };
@@ -402,7 +397,7 @@ fn parse_data_row(body: &[u8]) -> Result<[Option<String>; 2], String> {
             .ok_or("PostgreSQL row data crosses the message boundary")?;
         pos = end;
         let text = std::str::from_utf8(bytes).map_err(|_| "A row value is not valid UTF-8")?;
-        Ok(Some(text.to_string()))
+        Ok(Some(text))
     };
     Ok([column()?, column()?])
 }

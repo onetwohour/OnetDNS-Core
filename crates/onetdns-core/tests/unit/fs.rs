@@ -20,7 +20,7 @@ fn a_failed_streaming_write_keeps_the_previous_file_and_no_temporary() {
     atomic_write(&path, b"previous").unwrap();
     let result = atomic_write_with(&path, false, |file| {
         file.write_all(b"partial")?;
-        Err(io::Error::other("injected streaming failure"))
+        Err::<(), _>(io::Error::other("injected streaming failure"))
     });
     assert!(result.is_err());
     assert_eq!(std::fs::read(&path).unwrap(), b"previous");
@@ -329,6 +329,46 @@ fn operator_files_are_read_only_when_regular() {
     assert_eq!(
         read_regular_text(&path).unwrap_err().kind(),
         io::ErrorKind::InvalidData
+    );
+}
+
+#[test]
+fn a_file_is_read_only_into_memory_its_share_has() {
+    use crate::memory::Budget;
+
+    let dir = ScratchDir::new();
+    let path = dir.join("paid");
+    for len in [0, 1, 31, 32, 33, 5000] {
+        let content = vec![7; len];
+        std::fs::write(&path, &content).unwrap();
+        let budget = std::sync::Arc::new(Budget::new(len + 1));
+        let read = read_paid(&path, Share::new(budget.clone())).unwrap();
+        assert_eq!(*read, content);
+        assert_eq!(budget.used(), read.capacity(), "{len}바이트 파일");
+        drop(read);
+        assert_eq!(budget.used(), 0);
+        if len > 0 {
+            let budget = std::sync::Arc::new(Budget::new(len - 1));
+            let error = read_paid(&path, Share::new(budget)).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::OutOfMemory);
+        }
+    }
+    let share = Share::new(std::sync::Arc::new(Budget::new(1 << 20)));
+    assert!(
+        read_paid(&dir, share).is_err(),
+        "디렉터리를 파일로 읽었습니다"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_file_longer_than_the_system_says_is_read_whole() {
+    let path = Path::new("/proc/version");
+    assert_eq!(std::fs::metadata(path).unwrap().len(), 0);
+    let share = Share::new(std::sync::Arc::new(crate::memory::Budget::new(1 << 20)));
+    assert_eq!(
+        *read_paid(path, share).unwrap(),
+        std::fs::read(path).unwrap()
     );
 }
 

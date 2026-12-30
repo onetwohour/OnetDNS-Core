@@ -477,6 +477,42 @@ fn canonical_cmp_follows_the_rfc_4034_example_order() {
 }
 
 #[test]
+fn canonical_cmp_is_the_order_of_labels_from_the_root_down() {
+    let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+    let mut random = |below: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % below as u64) as usize
+    };
+    let names: Vec<Name> = (0..200)
+        .map(|_| {
+            let labels = (0..random(5)).map(|_| {
+                let octets =
+                    (0..1 + random(3)).map(|_| [0, b'A', b'a', b'Z', b'[', 0xff][random(6)]);
+                octets.collect::<Vec<u8>>()
+            });
+            Name::from_labels(labels.collect::<Vec<_>>()).unwrap()
+        })
+        .collect();
+    let folded = |name: &Name| -> Vec<Vec<u8>> {
+        name.labels()
+            .rev()
+            .map(<[u8]>::to_ascii_lowercase)
+            .collect()
+    };
+    for left in &names {
+        for right in &names {
+            assert_eq!(
+                left.canonical_cmp(right),
+                folded(left).cmp(&folded(right)),
+                "{left} {right}"
+            );
+        }
+    }
+}
+
+#[test]
 fn parent_canonical_keys_reach_lowercase_names_up_to_the_root() {
     let keys: HashMap<Name, usize> = ["www.example.com", "com", ""]
         .iter()

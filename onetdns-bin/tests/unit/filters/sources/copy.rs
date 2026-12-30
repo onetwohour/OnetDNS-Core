@@ -22,7 +22,19 @@ fn a_copy_gives_back_its_header_and_the_list_as_it_came() {
         },
     };
     let list = "! Title: 예시\r\n||ads.example^";
-    write(&path, URL_LINE, &header, list.as_bytes()).unwrap();
+    let whole = (header.text(URL_LINE).len() + list.len()) as u64;
+    write(&path, URL_LINE, &header, list.as_bytes(), whole).unwrap();
+    assert!(
+        write(
+            &path,
+            URL_LINE,
+            &header,
+            "||b^".as_bytes(),
+            whole - list.len() as u64
+        )
+        .is_err(),
+        "정한 크기보다 긴 사본을 저장했습니다"
+    );
 
     let (read, mut reader) = open(&path, URL_LINE).unwrap();
     assert_eq!(read, header);
@@ -52,7 +64,7 @@ fn a_header_ends_at_the_first_other_line_however_long_the_lines_are() {
         },
     };
     for list in [format!("||{long}^\n"), "# onetdns\n".into(), "#".into()] {
-        write(&path, URL_LINE, &header, list.as_bytes()).unwrap();
+        write(&path, URL_LINE, &header, list.as_bytes(), 1 << 20).unwrap();
         let (read, reader) = open(&path, URL_LINE).unwrap();
         assert!(read == header, "머리를 잃었습니다");
         let rest = io::read_to_string(reader).unwrap();
@@ -82,7 +94,6 @@ fn a_list_is_read_for_its_title_and_rules() {
 #[test]
 /// Saving one of these would leave a copy that every later build fails on.
 fn what_a_build_could_not_use_is_refused() {
-    let long_line = format!("||ads.example^\n||{}^\n", "a".repeat(1024 * 1024));
     for (list, reason) in [
         (
             b"<!DOCTYPE html><html><body>Sign in</body>".as_slice(),
@@ -96,7 +107,6 @@ fn what_a_build_could_not_use_is_refused() {
         (b"! only a comment\n\n".as_slice(), "no rules"),
         (b"".as_slice(), "no rules"),
         (b"||ads.example^\n\xff\xfe\n".as_slice(), "UTF-8"),
-        (long_line.as_bytes(), "1 MiB"),
     ] {
         let error = summarize(Kind::Blocklist, list).unwrap_err();
         assert!(error.contains(reason), "{reason}: {error}");

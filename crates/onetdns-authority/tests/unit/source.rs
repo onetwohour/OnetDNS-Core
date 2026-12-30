@@ -21,11 +21,18 @@ fn a_signed_mark_holds_only_for_the_text_it_was_made_for() {
         assert_eq!(digest, SourceDigest::of(text.as_bytes()));
         marked
     };
-    let mut text =
-        "$ORIGIN mark.test.\n$TTL 300\n@ IN SOA ns admin 1 300 60 86400 60\n@ IN NS ns\nns IN A 192.0.2.1\n"
-            .to_string();
-    let digest = mark_signed(&mut text);
-    assert_eq!(digest, SourceDigest::of(text.as_bytes()));
+    let written = |signed: bool| {
+        let mut out = Vec::new();
+        let mut text = ZoneText::new(&mut out);
+        text.push("$ORIGIN mark.test.\n$TTL 300\n@ IN SOA ns admin 1 300 60 86400 60\n")
+            .unwrap();
+        text.push("@ IN NS ns\nns IN A 192.0.2.1\n").unwrap();
+        let digest = text.finish(signed).unwrap();
+        assert_eq!(digest, SourceDigest::of(&out));
+        String::from_utf8(out).unwrap()
+    };
+    assert!(!marked(&written(false)));
+    let text = written(true);
     assert!(marked(&text));
     parse_zone(&text, "mark.test").unwrap();
 
@@ -114,26 +121,33 @@ fn a_directory_gives_its_zones_again_only_when_a_file_changed() {
 }
 
 #[test]
-fn dir_source_rejects_unreadable_or_truncated_zone_sets() {
-    let scratch = ScratchDir::new();
-    let missing = scratch.join("missing-zones");
+fn a_directory_that_cannot_be_listed_fails_the_read() {
+    let missing = ScratchDir::new().join("missing-zones");
     assert!(DirZoneSource::new(&missing).poll().is_err());
-
-    let dir = scratch.join("zone-limit");
-    let _ = std::fs::create_dir_all(&dir);
-    write_zone(&dir, "a", "alpha.test");
-    write_zone(&dir, "b", "beta.test");
-    write_zone(&dir, "c", "gamma.test");
-    let source = DirZoneSource::new(&dir);
-    assert!(source.zone_files_with_limit(2).is_err());
 }
 
 #[test]
-fn limited_reader_rechecks_actual_bytes() {
+fn only_a_path_with_nothing_at_it_has_no_zone_file() {
     let dir = ScratchDir::new();
-    let path = dir.join("limited-read");
-    std::fs::write(&path, b"12345").unwrap();
-
-    assert_eq!(read_file_limited(&path, 5, "test").unwrap(), b"12345");
-    assert!(read_file_limited(&path, 4, "test").is_err());
+    let path = dir.join("a.zone");
+    assert!(read_zone_file(&path).unwrap().is_none());
+    assert!(read_zone_text(&path).unwrap_err().contains("no such file"));
+    std::fs::write(&path, b"text").unwrap();
+    assert_eq!(**read_zone_file(&path).unwrap().unwrap(), *b"text");
+    assert_eq!(*read_zone_text(&path).unwrap(), "text");
+    std::fs::write(&path, b"caf\xe9").unwrap();
+    assert!(read_zone_text(&path).unwrap_err().contains("UTF-8"));
+    assert!(
+        read_zone_file(&dir).is_err(),
+        "디렉터리를 파일로 읽었습니다"
+    );
+    #[cfg(unix)]
+    {
+        let link = dir.join("link.zone");
+        std::os::unix::fs::symlink(dir.join("gone"), &link).unwrap();
+        assert!(
+            read_zone_file(&link).is_err(),
+            "가리키는 파일이 사라진 링크를 없는 파일로 봤습니다"
+        );
+    }
 }

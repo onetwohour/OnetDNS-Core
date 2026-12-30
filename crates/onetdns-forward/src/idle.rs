@@ -9,11 +9,13 @@ use onetdns_core::admission::CONNECTION_BYTES;
 use onetdns_core::memory::Holder;
 use onetdns_core::{upstream, BoundedMap, Hashed, HashedMap, Sharded};
 
-/// The bytes each table about authoritative servers may hold. Delegations let an attacker pick the
-/// servers, so four tables split the share: which answer over encryption, tickets to resume with
-/// them, connections kept to them, and the servers whose connections are not kept.
+/// Five tables share it: encryption, tickets, connections, no reuse, and relay targets.
 pub(crate) fn server_table_bytes() -> usize {
-    Holder::AuthorityServers.bytes() / 4
+    Holder::AuthorityServers.bytes() / 5
+}
+
+pub(crate) fn close_one() -> bool {
+    crate::exchange::close_idle() || crate::odoh::close_idle()
 }
 
 /// What a kept connection takes: a part here and as much in the kernel.

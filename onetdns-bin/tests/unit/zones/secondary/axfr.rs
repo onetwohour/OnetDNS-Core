@@ -16,29 +16,45 @@ fn axfr_rejects_transfer_without_closing_soa() {
 }
 
 #[test]
-/// The closing SOA repeats the opening one, so a zone at the record limit still ends.
-fn a_zone_at_the_record_limit_ends_with_its_closing_soa() {
-    use onetdns_authority::budget::ZONE_RECORDS;
-    let zone = onetdns_authority::parse_zone(
-        "$ORIGIN limit.test.\n@ IN SOA ns admin 1 300 60 86400 60\n@ IN NS ns\n",
-        "limit.test",
-    )
-    .unwrap();
-    let records = zone.axfr_records();
-    let message = |answers: &[onetdns_proto::Record]| onetdns_proto::Message {
-        answers: answers.to_vec(),
+fn an_axfr_ends_at_a_closing_soa_equal_to_the_opening_one_with_nothing_after_it() {
+    let records = |serial| {
+        onetdns_authority::parse_zone(
+            &format!("$ORIGIN end.test.\n@ IN SOA ns admin {serial} 300 60 86400 60\n@ IN NS ns\n"),
+            "end.test",
+        )
+        .unwrap()
+        .axfr_records()
+    };
+    let [soa, ns, closing] = records(1).try_into().unwrap();
+    let message = |answers: Vec<onetdns_proto::Record>| onetdns_proto::Message {
+        answers,
         ..Default::default()
     };
-    for (last, ends) in [(&records[2..], true), (&records[1..2], false)] {
-        let mut sequence = super::AxfrSequence::new(zone.origin());
-        assert_eq!(sequence.accept(&message(&records[..2])), Ok(false));
-        sequence.record_count = ZONE_RECORDS;
-        assert_eq!(
-            sequence.accept(&message(last)).ok(),
-            ends.then_some(true),
-            "한도만큼 받은 뒤에는 닫는 SOA 만 받습니다"
-        );
-    }
+    let other = onetdns_proto::Name::from_str("other.test").unwrap();
+    assert!(
+        super::AxfrSequence::new(&other)
+            .accept(&message(vec![soa.clone()]))
+            .is_err(),
+        "다른 영역의 SOA 로 시작하는 전송을 받았습니다"
+    );
+    let ends = |rest: &[&onetdns_proto::Record]| {
+        let mut sequence = super::AxfrSequence::new(&soa.name);
+        let opened = sequence.accept(&message(vec![soa.clone(), ns.clone()]));
+        assert_eq!(opened, Ok(false));
+        sequence.accept(&message(
+            rest.iter().map(|&record| record.clone()).collect(),
+        ))
+    };
+    assert_eq!(ends(&[&ns]), Ok(false));
+    assert_eq!(ends(&[&ns, &closing]), Ok(true));
+    assert!(
+        ends(&[&closing, &ns]).is_err(),
+        "닫는 SOA 뒤에 레코드가 더 있는 전송을 받았습니다"
+    );
+    assert!(
+        ends(&[&records(2)[0]]).is_err(),
+        "처음과 다른 SOA 로 닫은 전송을 받았습니다"
+    );
 }
 
 #[test]

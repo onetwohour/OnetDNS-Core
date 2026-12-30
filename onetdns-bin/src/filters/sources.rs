@@ -13,9 +13,9 @@ use std::time::Duration;
 use onetdns_config::Config;
 use onetdns_core::fs::unnamed_copy;
 use onetdns_core::signal::Signal;
-use onetdns_core::{unix_now, MutexExt, SnapshotCell, Uptime};
+use onetdns_core::{memory, unix_now, MutexExt, SnapshotCell, Uptime};
+use onetdns_filter::max_list_bytes;
 use onetdns_filter::presets::{PARENTAL_LISTS, SAFE_BROWSING_LISTS};
-use onetdns_filter::MAX_LIST_BYTES;
 
 use self::copy::{Header, Summary, Validators};
 use super::builds::{BuildTurn, FilterBuilds};
@@ -166,13 +166,22 @@ pub(crate) struct Saved {
 pub(crate) struct Status {
     /// `None` without a usable copy; the list's rules do not apply then.
     pub(crate) saved: Option<Saved>,
+    pub(crate) left_out: Option<String>,
     /// Why the last download failed.
     pub(crate) error: Option<String>,
+}
+
+impl Status {
+    pub(crate) fn applied_rules(&self) -> usize {
+        let applied = self.saved.as_ref().filter(|_| self.left_out.is_none());
+        applied.map_or(0, |saved| saved.rules)
+    }
 }
 
 #[derive(Debug, Default)]
 struct Entry {
     saved: Option<Saved>,
+    left_out: Option<String>,
     failure: Option<Failure>,
     claimed: bool,
 }
@@ -212,6 +221,7 @@ pub(crate) struct SourceStore {
     /// `None` without a config file, which is the only place lists come from.
     dir: Option<PathBuf>,
     resolver: onetdns_http::HostResolver,
+    room: usize,
     entries: Mutex<HashMap<Source, Entry>>,
 }
 
@@ -220,8 +230,13 @@ impl SourceStore {
         Arc::new(Self {
             dir,
             resolver,
+            room: memory::configured(),
             entries: Mutex::default(),
         })
+    }
+
+    pub(super) fn room(&self) -> usize {
+        self.room
     }
 
     pub(super) fn dir(&self) -> Option<&Path> {
@@ -308,12 +323,29 @@ impl SourceStore {
             .collect()
     }
 
+    pub(super) fn leave_out(&self, lists: Vec<(Source, String)>) {
+        let mut entries = self.entries.lock_recover();
+        for entry in entries.values_mut() {
+            entry.left_out = None;
+        }
+        for (source, error) in lists {
+            onetdns_core::warn!(
+                event = "filter.list_left_out",
+                url = %source.url,
+                %error,
+                "A filter list does not fit in memory; its rules do not apply"
+            );
+            entries.entry(source).or_default().left_out = Some(error);
+        }
+    }
+
     pub(crate) fn status(&self, source: &Source) -> Status {
         let entries = self.entries.lock_recover();
         entries
             .get(source)
             .map_or_else(Status::default, |entry| Status {
                 saved: entry.saved.clone(),
+                left_out: entry.left_out.clone(),
                 error: entry.failure.as_ref().map(|failure| failure.error.clone()),
             })
     }
@@ -417,7 +449,7 @@ impl Claim {
         let dir = self.dir()?;
         // A longer list is cut where `summarize` still refuses it.
         let mut list = std::fs::create_dir_all(dir)
-            .and_then(|()| unnamed_copy(dir, response.body.take(MAX_LIST_BYTES + 1)))
+            .and_then(|()| unnamed_copy(dir, response.body.take(max_list_bytes() + 1)))
             .map_err(failed)?;
         let summary = copy::summarize(self.source.kind, BufReader::new(&list))?;
         list.rewind().map_err(failed)?;
@@ -453,6 +485,7 @@ impl Claim {
         let path = self.dir()?.join(self.source.file_name());
         let url_line = self.source.url_line();
         let updated_unix = unix_now();
+        let most = max_list_bytes();
         let new = match download {
             Download::New {
                 list,
@@ -463,7 +496,7 @@ impl Claim {
                     updated_unix,
                     validators,
                 };
-                copy::write(&path, &url_line, &header, list).map_err(failed)?;
+                copy::write(&path, &url_line, &header, list, most).map_err(failed)?;
                 Some(summary)
             }
             Download::Unchanged { sent, validators } => {
@@ -475,7 +508,7 @@ impl Claim {
                     updated_unix,
                     validators,
                 };
-                copy::write(&path, &url_line, &header, list).map_err(failed)?;
+                copy::write(&path, &url_line, &header, list, most).map_err(failed)?;
                 None
             }
         };

@@ -33,9 +33,12 @@ pub fn limit() -> usize {
     })
 }
 
-/// What outsiders decide how much of the process holds. An attacker can fill every holder at once,
-/// so each may keep an equal part of half of `limit()`; the other half is left for what the
-/// operator sizes, such as the answer cache, filters and zones.
+/// The half of `limit()` for what the operator sizes: the answer cache, filters and zones.
+pub fn configured() -> usize {
+    limit() / 2
+}
+
+/// What outsiders fill. An attacker can fill all at once, so each gets an equal part.
 #[derive(Clone, Copy, Debug)]
 pub enum Holder {
     /// What recursion learns about zones and their name servers.
@@ -44,7 +47,6 @@ pub enum Holder {
     ForwardChains,
     /// Keys shared with DNSCrypt clients.
     DnscryptKeys,
-    /// The stacks of the threads `workers::Extra` places count.
     ExtraWorkers,
     /// Answers waiting to be written to the shared cache.
     SharedCacheWrites,
@@ -62,8 +64,6 @@ pub enum Holder {
     DohRequests,
     /// HTTP responses to this server's own requests, from their first byte until they are taken.
     UpstreamResponses,
-    /// What is kept about authoritative servers between queries: which answer over encryption,
-    /// tickets to resume with them, connections to them, and which leave reused ones unanswered.
     AuthorityServers,
     /// TLS handshake messages still arriving.
     HandshakeMessages,
@@ -394,22 +394,23 @@ impl Share {
         self.held.fetch_add(more, Ordering::Relaxed);
     }
 
-    /// Grows `bytes` to fit `more`, doubling up to `limit`, paid first. False if refused.
-    pub fn reserve(&self, bytes: &mut Vec<u8>, more: usize, limit: usize) -> bool {
-        let needed = bytes.len() + more;
-        let capacity = bytes.capacity();
+    /// `limit` counts items; what they hold themselves is not paid for.
+    pub fn reserve<T>(&self, items: &mut Vec<T>, more: usize, limit: usize) -> bool {
+        let needed = items.len().saturating_add(more);
+        let capacity = items.capacity();
         if needed <= capacity {
             return true;
         }
         let target = (capacity * 2).min(limit).max(needed);
-        if !self.resize(capacity, target) {
+        let bytes = |items: usize| items.saturating_mul(size_of::<T>());
+        if !self.resize(bytes(capacity), bytes(target)) {
             return false;
         }
-        if bytes.try_reserve_exact(target - bytes.len()).is_err() {
-            self.resize(target, capacity);
+        if items.try_reserve_exact(target - items.len()).is_err() {
+            self.resize(bytes(target), bytes(capacity));
             return false;
         }
-        debug_assert_eq!(bytes.capacity(), target, "the share paid for other room");
+        debug_assert_eq!(items.capacity(), target, "the share paid for other room");
         true
     }
 

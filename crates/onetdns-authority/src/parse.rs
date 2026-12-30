@@ -9,41 +9,23 @@ use onetdns_core::from_hex;
 use onetdns_proto::master_file::for_each_logical_line;
 use onetdns_proto::{Name, ProtoError, RData, Record, RecordType, Soa};
 
-use crate::budget::{ZoneFootprint, ZONE_RECORDS};
+use crate::budget::Records;
 use crate::{svcb, Zone};
 
 /// Fails when there is no SOA or more than one, or as `parse_records` does. Exactly one SOA: with
 /// two, the zone's serial is undefined and transfers and updates disagree.
 pub fn parse_zone(text: &str, default_origin: &str) -> Result<Zone, String> {
-    let records = parse_records(text, default_origin)?;
-    let (soa_owner, soa_ttl, soa_rec) = {
-        let mut soas = records.iter().filter_map(|record| match &record.rdata {
-            RData::Soa(soa) => Some((record.name.clone(), record.ttl, soa.as_ref().clone())),
-            _ => None,
-        });
-        let soa: (Name, u32, Soa) = soas.next().ok_or("The zone has no SOA".to_string())?;
-        if soas.next().is_some() {
-            return Err("A zone must have exactly one apex SOA".to_string());
-        }
-        soa
-    };
-    Zone::from_flat_records(soa_owner, soa_rec, soa_ttl, records)
+    Zone::build(parse_records(text, default_origin)?)
 }
 
-/// Reads line by line with carried state: directives change the origin and default TTL, and a line
-/// starting with whitespace inherits the previous owner. Class and TTL may come in either order, so
-/// they are taken off the front until the type appears. A leading BOM is dropped; `default_origin`
-/// applies until the first directive. A first record without an owner is the origin's.
-///
-/// Fails when the record count exceeds the zone limit or when a line is malformed.
-pub fn parse_records(text: &str, default_origin: &str) -> Result<Vec<Record>, String> {
+pub fn parse_records(text: &str, default_origin: &str) -> Result<Records, String> {
     let origin = Name::from_str(default_origin).map_err(|_| "Invalid origin".to_string())?;
     read_records(text, origin, |_| None)
 }
 
 /// `parse_records` for records that join `zone`: one written without a TTL takes that of the RRset
 /// it joins.
-pub fn parse_added_records(text: &str, zone: &Zone) -> Result<Vec<Record>, String> {
+pub fn parse_added_records(text: &str, zone: &Zone) -> Result<Records, String> {
     read_records(text, zone.origin().clone(), |record| {
         zone.rrset_ttl(&record.name, record.rtype)
     })
@@ -54,19 +36,10 @@ fn read_records(
     text: &str,
     mut origin: Name,
     joined_ttl: impl Fn(&Record) -> Option<u32>,
-) -> Result<Vec<Record>, String> {
+) -> Result<Records, String> {
     let mut default_ttl: u32 = 3600;
     let mut last_owner: Option<Name> = None;
-    let estimated_records = text
-        .lines()
-        .filter(|line| {
-            let line = line.trim_start();
-            !line.is_empty() && !line.starts_with(';') && !line.starts_with('$')
-        })
-        .count()
-        .min(ZONE_RECORDS);
-    let mut records = Vec::with_capacity(estimated_records);
-    let mut footprint = ZoneFootprint::default();
+    let mut records = Records::default();
 
     for_each_logical_line(text, |started_ws, content| {
         let toks = tokenize(content);
@@ -116,18 +89,11 @@ fn read_records(
         let rtype = toks[i].clone();
         i += 1;
         let rdata = parse_rdata(&rtype, &toks[i..], &origin)?;
-        if records.len() >= ZONE_RECORDS {
-            return Err(format!(
-                "The zone has more records than allowed ({ZONE_RECORDS})"
-            ));
-        }
         let mut record = Record::new(owner.clone(), ttl.unwrap_or(default_ttl), rdata);
         if let (None, Some(joined)) = (ttl, joined_ttl(&record)) {
             record.ttl = joined;
         }
-        footprint.add(&record)?;
-        records.push(record);
-        Ok(())
+        records.push(record)
     })?;
     Ok(records)
 }

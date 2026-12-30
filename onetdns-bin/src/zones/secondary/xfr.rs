@@ -1,7 +1,9 @@
 //! Zone transfer exchanges (RFC 5936, RFC 1995): the request, and the checks every response
 //! message passes before its records are read.
 
+use onetdns_core::memory::Share;
 use onetdns_core::unix_now;
+use onetdns_proto::{Message, Record};
 
 /// Kept to verify the response's TSIG.
 pub(super) struct EncodedXfrRequest {
@@ -15,6 +17,7 @@ pub(super) struct PreparedXfrIo {
     pub(super) query: onetdns_proto::Message,
     pub(super) request_mac: Option<Vec<u8>>,
     pub(super) messages: Vec<XfrFrame>,
+    pub(super) share: Share,
 }
 
 /// One response message and the wall-clock second it arrived. Frames are verified only after the
@@ -79,38 +82,31 @@ impl From<XfrError> for String {
     }
 }
 
-/// Verifies the frames the nonblocking listener collected to the end.
 pub(super) fn xfr_exchange_prepared(
     prepared: PreparedXfrIo,
     tsig: Option<&onetdns_dnssec::tsig::TsigKey>,
-    mut accept: impl FnMut(&onetdns_proto::Message) -> Result<bool, String>,
+    mut accept: impl FnMut(Message) -> Result<bool, String>,
 ) -> Result<(), XfrError> {
     let mut previous_mac = prepared.request_mac;
-    for (message_index, frame) in prepared.messages.into_iter().enumerate() {
-        if accept_xfr_message(
-            &prepared.query,
-            &mut previous_mac,
-            message_index,
-            &frame,
-            tsig,
-            &mut accept,
-        )? {
+    for (index, frame) in prepared.messages.into_iter().enumerate() {
+        let message = parse_xfr_message(&prepared.query, &mut previous_mac, index, &frame, tsig)?;
+        let length = frame.wire.len();
+        drop(frame);
+        prepared.share.resize(length, 0);
+        if accept(message)? {
             return Ok(());
         }
     }
     Err("Zone transfer response has no closing SOA".into())
 }
 
-/// Checks one frame's TSIG and envelope, then hands it to the content consumer. The receiver has
-/// already bounded the frames.
-fn accept_xfr_message(
-    query: &onetdns_proto::Message,
+fn parse_xfr_message(
+    query: &Message,
     previous_mac: &mut Option<Vec<u8>>,
     message_index: usize,
     frame: &XfrFrame,
     tsig: Option<&onetdns_dnssec::tsig::TsigKey>,
-    accept: &mut impl FnMut(&onetdns_proto::Message) -> Result<bool, String>,
-) -> Result<bool, XfrError> {
+) -> Result<Message, XfrError> {
     let buffer = &*frame.wire;
     let stripped_wire;
     let effective = if let Some(key) = tsig {
@@ -140,7 +136,7 @@ fn accept_xfr_message(
     } else {
         buffer
     };
-    let message = onetdns_proto::Message::parse(effective)
+    let message = Message::parse(effective)
         .map_err(|_| "Could not parse the zone transfer response".to_string())?;
     // RFC 5936: a later message repeats the question or leaves it out.
     let question_ok = match message.questions.as_slice() {
@@ -165,11 +161,21 @@ fn accept_xfr_message(
     {
         return Err("Zone transfer response header or question does not match the request".into());
     }
-    Ok(accept(&message)?)
+    Ok(message)
 }
 
-pub(super) fn xfr_rr_equal(left: &onetdns_proto::Record, right: &onetdns_proto::Record) -> bool {
-    left.canonical_key() == right.canonical_key()
+pub(super) fn check_closing(
+    record: &Record,
+    opening: &Record,
+    rest: &[Record],
+) -> Result<(), String> {
+    if record.canonical_key() != opening.canonical_key() {
+        return Err("The closing SOA of the transfer does not match its opening SOA".into());
+    }
+    if !rest.is_empty() {
+        return Err("Records follow the closing SOA of the transfer".into());
+    }
+    Ok(())
 }
 
 #[cfg(test)]

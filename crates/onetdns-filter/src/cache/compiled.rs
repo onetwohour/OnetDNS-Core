@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 use super::codec::{
     decode_name, decode_option, decode_record_types, decode_report, decode_strings, decode_vec,
     encode_name, encode_option, encode_record_types, encode_report, encode_strings, encode_vec,
-    Decoder, Encoder, MAX_ITEMS,
+    Decoder, Encoder,
 };
 use super::rules::{
     decode_client_rule, decode_local_zones, decode_regex_rule, decode_rewrite_set,
@@ -17,7 +17,7 @@ use super::rules::{
     encode_rewrite_value, encode_rpz_ip, encode_verdict,
 };
 use super::seal::{open_sealed, seal, unseal, PayloadStream, HEADER_BYTES};
-use super::{CacheError, CacheWriteError, MAX_CACHE_BYTES};
+use super::{CacheError, CacheWriteError};
 use crate::compact::DecodeInput;
 use crate::engine::{DomainSet, EngineParts, RewriteException, RpzNameRule, RpzQnames};
 
@@ -41,9 +41,6 @@ pub fn encode_engine_cache(
     encode_parts(&mut payload, parts)?;
     let mut output = payload.bytes;
     let payload_len = output.len() - HEADER_BYTES;
-    if payload_len > MAX_CACHE_BYTES.saturating_sub(HEADER_BYTES) {
-        return Err(CacheError::new("Compiled filter cache is too large"));
-    }
     let payload_digest: [u8; 32] = Sha256::digest(&output[HEADER_BYTES..]).into();
     output[..HEADER_BYTES].copy_from_slice(&seal(
         MAGIC,
@@ -169,7 +166,7 @@ fn encode_domain_sets_streaming<W: Write>(
             .map_err(CacheError::new)?;
     }
     for family in [&parts.typed_block, &parts.typed_allow] {
-        w.len(family.len(), MAX_ITEMS)?;
+        w.len(family.len())?;
         for (rtype, set) in family {
             w.u16(rtype.0);
             set.encode_compact_chunks(&mut |bytes| w.write(bytes))
@@ -177,9 +174,9 @@ fn encode_domain_sets_streaming<W: Write>(
         }
     }
     for family in [&parts.typed_block_except, &parts.typed_allow_except] {
-        w.len(family.len(), MAX_ITEMS)?;
+        w.len(family.len())?;
         for (types, set) in family {
-            w.len(types.len(), MAX_ITEMS)?;
+            w.len(types.len())?;
             for rtype in types {
                 w.u16(rtype.0);
             }

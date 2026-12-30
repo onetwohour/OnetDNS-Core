@@ -8,25 +8,30 @@
 
 mod columns;
 
+use std::collections::{BTreeMap, HashMap};
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use onetdns_core::fs::FileStamp;
+use onetdns_core::memory::{map_entry_bytes, Paid, Share};
 
-use crate::budget::{SourceZones, SOURCE_BYTES, SOURCE_ZONES};
-use crate::source::{read_file_if_any, read_file_limited, HeldZones, ZoneSource};
+use crate::budget::{no_room, pay, share};
+use crate::source::{read_zone_file, HeldZones, ZoneSource};
 use crate::ZoneStore;
 use columns::stored_columns;
 
 /// SQLite's own BTCURSOR_MAX_DEPTH: SQLite declares a tree with more levels corrupt.
 const MAX_BTREE_LEVELS: usize = 20;
+/// The smallest usable page SQLite makes.
+const MIN_USABLE: usize = 480;
 /// A read that a writer got in the way of is tried this often; after that the old zones stay.
 const ATTEMPTS: usize = 3;
 /// Between two tries. A commit syncs a disk a few times, each of which takes one tens of
 /// milliseconds at most.
 const RETRY_PAUSE: Duration = Duration::from_millis(100);
 const WAL_HEADER: usize = 32;
+const WAL_FRAME_HEADER: usize = 24;
 
 /// Reads the origin and zone columns.
 pub struct SqliteZoneSource {
@@ -39,9 +44,9 @@ pub struct SqliteZoneSource {
 
 /// A database as one commit left it.
 struct Snapshot {
-    main: Vec<u8>,
+    main: Paid<Vec<u8>>,
     /// Empty when there is none.
-    wal: Vec<u8>,
+    wal: Paid<Vec<u8>>,
 }
 
 impl SqliteZoneSource {
@@ -84,10 +89,9 @@ impl SqliteZoneSource {
     /// runs before that is checked.
     fn try_read(&self, meanwhile: impl FnOnce()) -> Result<Option<Snapshot>, String> {
         let wal_path = self.beside("-wal");
-        // The two share one source budget.
-        let main = read_file_limited(&self.path, SOURCE_BYTES as u64, "database")?;
-        let left = (SOURCE_BYTES - main.len()) as u64;
-        let wal = read_file_if_any(&wal_path, left, "SQLite WAL")?.unwrap_or_default();
+        let main = read_zone_file(&self.path)?
+            .ok_or_else(|| format!("{}: there is no such file", self.path.display()))?;
+        let wal = read_zone_file(&wal_path)?.unwrap_or_else(|| Paid::new(Vec::new(), share()));
         meanwhile();
         let wal_start = &wal[..wal.len().min(WAL_HEADER)];
         let undisturbed = !self.has_open_journal()?
@@ -118,11 +122,13 @@ impl ZoneSource for SqliteZoneSource {
             return Ok(None);
         }
         let snapshot = self.read()?;
-        let mut read = SourceZones::default();
-        for (origin, text) in read_table_wal(&snapshot.main, Some(&snapshot.wal), &self.table)? {
-            let zone = self.held.read_row(&origin, &text)?;
-            read.push(origin, zone)?;
-        }
+        let mut read = BTreeMap::new();
+        read_table(
+            &snapshot.main,
+            &snapshot.wal,
+            &self.table,
+            |origin, text| self.held.read_row(&mut read, origin, text),
+        )?;
         self.stamps = Some(stamps);
         let source = self.describe();
         Ok(self.held.replace_rows(&source, read))
@@ -166,455 +172,305 @@ fn holds(path: &Path, bytes: &[u8]) -> std::io::Result<bool> {
     }
 }
 
-/// SQLite's five storage classes.
-#[derive(Debug, Clone, PartialEq)]
-enum Value {
-    Null,
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Value<'p> {
+    Text(&'p str),
     Int(i64),
-    Real(f64),
-    Text(String),
-    Blob(Vec<u8>),
-}
-
-impl Value {
-    fn as_text(&self) -> Option<&str> {
-        match self {
-            Value::Text(s) => Some(s),
-            _ => None,
-        }
-    }
-    fn as_int(&self) -> Option<i64> {
-        match self {
-            Value::Int(i) => Some(*i),
-            _ => None,
-        }
-    }
+    Other,
 }
 
 struct Db<'a> {
-    data: &'a [u8],
+    main: &'a [u8],
     page_size: usize,
-
     /// Smaller than page_size by the reserved tail.
     usable: usize,
-
-    /// Pages recovered from the WAL; they win over the main file.
-    wal: std::collections::HashMap<u32, Vec<u8>>,
+    wal: &'a [u8],
+    committed: HashMap<u32, usize>,
 }
 
-/// Column order differs between files, so the CREATE statement is parsed to find origin and zone;
-/// fixed positions would swap the values in databases made by other tools. A row without text in
-/// one of them fails the read: leaving it out would make its zone seem to vanish.
-fn read_table_wal(
-    data: &[u8],
-    wal: Option<&[u8]>,
+fn read_table(
+    main: &[u8],
+    wal: &[u8],
     table: &str,
-) -> Result<Vec<(String, String)>, String> {
-    let db = Db::open(data, wal)?;
+    mut each: impl FnMut(&str, &str) -> Result<(), String>,
+) -> Result<(), String> {
+    let share = share();
+    let db = Db::open(main, wal, &share)?;
 
-    let mut master_rows = Vec::new();
-    db.walk_table(1, &mut master_rows)?;
-    let mut rootpage = None;
-    let mut create_sql = String::new();
-    for row in &master_rows {
-        let ty = row.first().and_then(Value::as_text).unwrap_or("");
-        let name = row.get(1).and_then(Value::as_text).unwrap_or("");
-        if ty == "table" && name.eq_ignore_ascii_case(table) {
-            rootpage = row.get(3).and_then(Value::as_int);
-            create_sql = row
-                .get(4)
-                .and_then(Value::as_text)
-                .unwrap_or("")
-                .to_string();
+    let mut found = None;
+    db.walk_table(1, &share, &mut |row| {
+        let [kind, name, root, sql] = columns(row, [0, 1, 3, 4])?;
+        let named = matches!(name, Value::Text(name) if name.eq_ignore_ascii_case(table));
+        if let (Value::Text("table"), true, Value::Int(root)) = (kind, named, root) {
+            let sql = match sql {
+                Value::Text(sql) => sql,
+                _ => "",
+            };
+            let stored = stored_columns(sql);
+            let position = |column: &str| {
+                let mut names = stored.iter();
+                names
+                    .position(|name| name.eq_ignore_ascii_case(column))
+                    .ok_or_else(|| {
+                        format!("The rows of {table} hold no {column} column (schema: {sql})")
+                    })
+            };
+            found = Some((root, [position("origin")?, position("zone")?]));
         }
-    }
-    let rootpage = rootpage.ok_or_else(|| format!("Table not found: {table}"))?;
-    let rootpage = u32::try_from(rootpage)
+        Ok(())
+    })?;
+    let (root, wanted) = found.ok_or_else(|| format!("Table not found: {table}"))?;
+    let root = u32::try_from(root)
         .ok()
         .filter(|page| *page > 0)
-        .ok_or_else(|| format!("Invalid root page for {table}: {rootpage}"))?;
+        .ok_or_else(|| format!("Invalid root page for {table}: {root}"))?;
 
-    let columns = stored_columns(&create_sql);
-    let position = |column: &str| {
-        columns
-            .iter()
-            .position(|name| name.eq_ignore_ascii_case(column))
-            .ok_or_else(|| {
-                format!("The rows of {table} hold no {column} column (schema: {create_sql})")
-            })
-    };
-    let (origin, zone) = (position("origin")?, position("zone")?);
-
-    let mut rows = Vec::new();
-    db.walk_table(rootpage, &mut rows)?;
-    rows.into_iter()
-        .map(|mut row| {
-            let origin = take_text(&mut row, origin)
-                .ok_or_else(|| format!("A row of {table} has no text in its origin column"))?;
-            let zone = take_text(&mut row, zone).ok_or_else(|| {
-                format!("The row of {table} for '{origin}' has no text in its zone column")
-            })?;
-            Ok((origin, zone))
-        })
-        .collect()
-}
-
-fn take_text(row: &mut [Value], column: usize) -> Option<String> {
-    match row.get_mut(column)? {
-        Value::Text(text) => Some(std::mem::take(text)),
-        _ => None,
-    }
+    db.walk_table(root, &share, &mut |row| {
+        let [origin, zone] = columns(row, wanted)?;
+        let Value::Text(origin) = origin else {
+            return Err(format!("A row of {table} has no text in its origin column"));
+        };
+        let Value::Text(zone) = zone else {
+            return Err(format!(
+                "The row of {table} for '{origin}' has no text in its zone column"
+            ));
+        };
+        each(origin, zone)
+    })
 }
 
 impl<'a> Db<'a> {
-    /// Page size must be a power of two in range; reserved bytes larger than the page would make
-    /// the usable space negative. Only UTF-8 encoding is accepted: reading another encoding as
-    /// UTF-8 would silently corrupt zone names.
-    fn open(data: &'a [u8], wal: Option<&[u8]>) -> Result<Db<'a>, String> {
-        if data.len() < 100 || &data[..16] != b"SQLite format 3\0" {
+    fn open(main: &'a [u8], wal: &'a [u8], share: &Share) -> Result<Db<'a>, String> {
+        let Some(header) = main
+            .first_chunk::<100>()
+            .filter(|header| header.starts_with(b"SQLite format 3\0"))
+        else {
             return Err("Invalid SQLite database header".to_string());
-        }
-        let raw = u16::from_be_bytes([data[16], data[17]]);
-        let page_size = if raw == 1 { 65536 } else { raw as usize };
+        };
+        let raw = u16::from_be_bytes([header[16], header[17]]);
+        let page_size = if raw == 1 { 65536 } else { usize::from(raw) };
         if !(512..=65536).contains(&page_size) || !page_size.is_power_of_two() {
             return Err(format!("SQLite page size is out of range: {raw}"));
         }
-        let reserved = data[20] as usize;
-        if reserved >= page_size || data.len() < page_size {
+        let reserved = usize::from(header[20]);
+        let usable = page_size - reserved;
+        if usable < MIN_USABLE || main.len() < page_size {
             return Err(format!(
                 "Invalid usable space in SQLite pages: page_size={page_size}, reserved={reserved}"
             ));
         }
-
-        let enc = u32::from_be_bytes([data[56], data[57], data[58], data[59]]);
-        if enc != 1 && enc != 0 {
-            return Err(format!("This SQLite database's text encoding is not supported; use a UTF-8 database: {enc}"));
+        let encoding = u32::from_be_bytes([header[56], header[57], header[58], header[59]]);
+        if encoding > 1 {
+            return Err(format!("This SQLite database's text encoding is not supported; use a UTF-8 database: {encoding}"));
         }
-
-        let wal_map = match wal {
-            Some(w) if !w.is_empty() => parse_wal(w, page_size)?,
-            _ => std::collections::HashMap::new(),
-        };
         Ok(Db {
-            data,
+            main,
             page_size,
-            usable: page_size - reserved,
-            wal: wal_map,
+            usable,
+            wal,
+            committed: committed_pages(wal, page_size, share)?,
         })
     }
 
-    /// The WAL copy wins. Pages are numbered from 1; 0 is rejected explicitly.
-    fn page(&self, n: u32) -> Result<&[u8], String> {
-        if n == 0 {
-            return Err("SQLite page number 0 is not allowed".to_string());
-        }
-        if let Some(p) = self.wal.get(&n) {
-            if p.len() != self.page_size {
-                return Err(format!("WAL page {n} size mismatch"));
+    fn page(&self, n: u32) -> Result<&'a [u8], String> {
+        let (file, start) = match self.committed.get(&n) {
+            Some(&start) => (self.wal, Some(start)),
+            None => {
+                let index = n
+                    .checked_sub(1)
+                    .and_then(|index| usize::try_from(index).ok());
+                (
+                    self.main,
+                    index.and_then(|index| index.checked_mul(self.page_size)),
+                )
             }
-            return Ok(p.as_slice());
-        }
-        let index = usize::try_from(n - 1)
-            .map_err(|_| format!("Could not convert SQLite page {n} to an internal index"))?;
-        let start = index
-            .checked_mul(self.page_size)
-            .ok_or_else(|| format!("Page {n} offset calculation overflowed"))?;
-        let end = start
-            .checked_add(self.page_size)
-            .ok_or_else(|| format!("Page {n} end offset calculation overflowed"))?;
-        self.data
-            .get(start..end)
+        };
+        start
+            .and_then(|start| file.get(start..)?.get(..self.page_size))
+            .map(|page| &page[..self.usable])
             .ok_or_else(|| format!("The SQLite file has no page {n}"))
     }
 
-    fn walk_table(&self, page_no: u32, out: &mut Vec<Vec<Value>>) -> Result<(), String> {
-        let mut visited = std::collections::HashSet::new();
-        self.walk_table_inner(page_no, out, &mut visited, 0)
+    fn walk_table(
+        &self,
+        root: u32,
+        share: &Share,
+        each: &mut dyn FnMut(&[u8]) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let mut walk = Walk {
+            db: self,
+            unread: self.main.len() / self.page_size + self.committed.len(),
+            spilled: Vec::new(),
+            share,
+        };
+        let walked = walk.page(root, 0, each);
+        share.resize(walk.spilled.capacity(), 0);
+        walked
+    }
+}
+
+struct Walk<'a> {
+    db: &'a Db<'a>,
+    unread: usize,
+    spilled: Vec<u8>,
+    share: &'a Share,
+}
+
+impl<'a> Walk<'a> {
+    fn read(&mut self, n: u32) -> Result<&'a [u8], String> {
+        self.unread = self.unread.checked_sub(1).ok_or_else(|| {
+            format!("SQLite B-tree refers to the same page more than once, such as {n}")
+        })?;
+        self.db.page(n)
     }
 
-    /// Remembers visited pages to break cycles and caps depth beyond any real tree: a crafted file
-    /// can list a page as its own child to recurse forever.
-    fn walk_table_inner(
-        &self,
-        page_no: u32,
-        out: &mut Vec<Vec<Value>>,
-        visited: &mut std::collections::HashSet<u32>,
+    fn page(
+        &mut self,
+        n: u32,
         depth: usize,
+        each: &mut dyn FnMut(&[u8]) -> Result<(), String>,
     ) -> Result<(), String> {
         if depth >= MAX_BTREE_LEVELS {
             return Err(format!(
                 "SQLite B-tree has more than {MAX_BTREE_LEVELS} levels"
             ));
         }
-        if !visited.insert(page_no) {
-            return Err(format!(
-                "SQLite B-tree refers to the same page more than once: {page_no}"
-            ));
-        }
-        let result = (|| {
-            let page = self.page(page_no)?;
-            let usable = self.usable.min(page.len());
-            let hdr = if page_no == 1 { 100 } else { 0 };
-            let base_header = page
-                .get(hdr..hdr + 8)
-                .ok_or_else(|| format!("SQLite page {page_no} has no B-tree header"))?;
-            let ptype = base_header[0];
-            let ncells = u16::from_be_bytes([base_header[3], base_header[4]]) as usize;
-            let header_len = match ptype {
-                0x0D => 8,
-                0x05 => 12,
-                t => {
-                    return Err(format!(
-                        "SQLite page {page_no} is not a table B-tree page: type={t:#x}"
-                    ))
-                }
-            };
-            let cells_at = hdr.checked_add(header_len).ok_or_else(|| {
-                format!("Could not compute the start of the cell pointer array on SQLite page {page_no}")
-            })?;
-            let ptr_bytes = ncells.checked_mul(2).ok_or_else(|| {
-                format!(
-                    "Could not compute the size of the cell pointer array on SQLite page {page_no}"
-                )
-            })?;
-            let ptr_end = cells_at.checked_add(ptr_bytes).ok_or_else(|| {
-                format!(
-                    "Could not compute the end of the cell pointer array on SQLite page {page_no}"
-                )
-            })?;
-            if ptr_end > usable {
+        let page = self.read(n)?;
+        let header = if n == 1 { 100 } else { 0 };
+        let (leaf, cells_at) = match page[header] {
+            0x0D => (true, header + 8),
+            0x05 => (false, header + 12),
+            kind => {
                 return Err(format!(
-                    "The cell pointer array on SQLite page {page_no} is outside the page: cells={ncells}, usable_bytes={usable}"
+                    "SQLite page {n} is not a table B-tree page: type={kind:#x}"
+                ))
+            }
+        };
+        let cells = usize::from(u16::from_be_bytes([page[header + 3], page[header + 4]]));
+        let cells_end = cells_at + 2 * cells;
+        let pointers = page.get(cells_at..cells_end).ok_or_else(|| {
+            format!(
+                "The cell pointer array on SQLite page {n} is outside the page: cells={cells}, usable_bytes={}",
+                page.len()
+            )
+        })?;
+        for (cell, pointer) in pointers.as_chunks().0.iter().enumerate() {
+            let at = usize::from(u16::from_be_bytes(*pointer));
+            if at < cells_end || at >= page.len() {
+                return Err(format!(
+                    "Invalid offset of cell {cell} on SQLite page {n}: offset={at}, valid_range={cells_end}..{}",
+                    page.len()
                 ));
             }
-
-            for i in 0..ncells {
-                let at = cells_at + i * 2;
-                let pointer = page
-                    .get(at..at + 2)
-                    .ok_or_else(|| format!("SQLite page {page_no} has no pointer for cell {i}"))?;
-                let off = u16::from_be_bytes([pointer[0], pointer[1]]) as usize;
-                if off < ptr_end || off >= usable {
-                    return Err(format!(
-                        "Invalid offset of cell {i} on SQLite page {page_no}: offset={off}, valid_range={ptr_end}..{usable}"
-                    ));
-                }
-                match ptype {
-                    0x0D => {
-                        if out.len() >= SOURCE_ZONES {
-                            return Err(format!(
-                                "SQLite table has more rows than allowed ({SOURCE_ZONES})"
-                            ));
-                        }
-                        let payload = self.leaf_cell_payload(page, off, visited)?;
-                        out.push(parse_record(&payload)?);
-                    }
-                    0x05 => {
-                        let child_bytes = page.get(off..off + 4).ok_or_else(|| {
-                            format!("SQLite interior page {page_no} has no child page pointer")
-                        })?;
-                        let child = u32::from_be_bytes(child_bytes.try_into().map_err(|_| {
-                            format!("Malformed child page pointer on SQLite page {page_no}")
-                        })?);
-                        self.walk_table_inner(child, out, visited, depth + 1)?;
-                    }
-                    _ => unreachable!(),
-                }
+            if leaf {
+                each(self.record(page, at)?)?;
+            } else {
+                self.child(n, &page[at..], depth, each)?;
             }
-
-            if ptype == 0x05 {
-                let right_bytes = page.get(hdr + 8..hdr + 12).ok_or_else(|| {
-                    format!("SQLite interior page {page_no} has no rightmost child pointer")
-                })?;
-                let right = u32::from_be_bytes(right_bytes.try_into().map_err(|_| {
-                    format!("Malformed rightmost child pointer on SQLite page {page_no}")
-                })?);
-                self.walk_table_inner(right, out, visited, depth + 1)?;
-            }
-            Ok(())
-        })();
-
-        result
+        }
+        if !leaf {
+            self.child(n, &page[header + 8..], depth, each)?;
+        }
+        Ok(())
     }
 
-    /// Follows the overflow chain for long payloads. How much stays in the cell is SQLite's own
-    /// formula; following it exactly is what lets files from other implementations read. Every
-    /// intermediate step checks for overflow.
-    ///
-    /// Overflow pages join the walk's visited pages: in a valid file every page has one owner, so a
-    /// chain that cycles or that two cells share is refused, and the walk reads no page twice. A
-    /// collected length that differs from the recorded one is an error; passing a short payload on
-    /// would make the record parser read garbage.
-    fn leaf_cell_payload(
-        &self,
-        page: &[u8],
-        off: usize,
-        visited: &mut std::collections::HashSet<u32>,
-    ) -> Result<Vec<u8>, String> {
-        let mut pos = off;
-        let payload_len = usize::try_from(read_varint(page, &mut pos)?)
+    fn child(
+        &mut self,
+        parent: u32,
+        pointer: &[u8],
+        depth: usize,
+        each: &mut dyn FnMut(&[u8]) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let child = pointer
+            .first_chunk()
+            .ok_or_else(|| format!("SQLite interior page {parent} has no child page pointer"))?;
+        self.page(u32::from_be_bytes(*child), depth + 1, each)
+    }
+
+    /// How much stays in the cell is SQLite's own formula.
+    fn record(&mut self, page: &'a [u8], at: usize) -> Result<&[u8], String> {
+        let outside = || "SQLite cell data is outside the page".to_string();
+        let mut start = at;
+        let len = usize::try_from(read_varint(page, &mut start)?)
             .map_err(|_| "SQLite cell payload length is too large for this system".to_string())?;
-        let _rowid = read_varint(page, &mut pos)?;
+        let _rowid = read_varint(page, &mut start)?;
+        let cell = &page[start..];
 
-        let u = self.usable.min(page.len());
-        if u < 480 || off >= u {
-            return Err("SQLite cell starts outside the usable area of the page".to_string());
+        let most = page.len() - 35;
+        if len <= most {
+            return cell.get(..len).ok_or_else(outside);
         }
-        let x = u
-            .checked_sub(35)
-            .ok_or("SQLite usable page area is too small for data")?;
-        if payload_len <= x {
-            let end = pos
-                .checked_add(payload_len)
-                .ok_or_else(|| "Cell payload end offset calculation overflowed".to_string())?;
-            return page
-                .get(pos..end)
-                .map(|s| s.to_vec())
-                .ok_or_else(|| "SQLite cell data is outside the page".to_string());
-        }
+        let spill = page.len() - 4;
+        let least = (page.len() - 12) * 32 / 255 - 23;
+        let local = least + (len - least) % spill;
+        let local = if local <= most { local } else { least };
+        let (first, rest) = cell.split_at_checked(local).ok_or_else(outside)?;
+        let mut next = u32::from_be_bytes(*rest.first_chunk().ok_or_else(outside)?);
 
-        let m = u
-            .checked_sub(12)
-            .and_then(|value| value.checked_mul(32))
-            .map(|value| value / 255)
-            .and_then(|value| value.checked_sub(23))
-            .ok_or("Could not compute the local payload size of a SQLite cell")?;
-        let remainder = u
-            .checked_sub(4)
-            .ok_or("SQLite page size is too small to compute overflow data")?;
-        let k = if payload_len >= m {
-            m.checked_add((payload_len - m) % remainder)
-                .ok_or("Could not compute the local payload length of a SQLite cell")?
-        } else {
-            payload_len
-        };
-        let inline = if k <= x { k } else { m };
-        let inline_end = pos
-            .checked_add(inline)
-            .ok_or_else(|| "Cell inline end offset calculation overflowed".to_string())?;
-        let mut out = page
-            .get(pos..inline_end)
-            .map(|s| s.to_vec())
-            .ok_or_else(|| "SQLite local cell data is outside the page".to_string())?;
-        let op = pos
-            .checked_add(inline)
-            .ok_or("Could not compute the location of the SQLite overflow page pointer")?;
-        let next_bytes = page
-            .get(
-                op..op
-                    .checked_add(4)
-                    .ok_or("Could not compute the end of the SQLite overflow page pointer")?,
-            )
-            .ok_or("The SQLite overflow page pointer is missing")?;
-        let mut next = u32::from_be_bytes(
-            next_bytes
-                .try_into()
-                .map_err(|_| "Malformed SQLite overflow page pointer")?,
-        );
-        while next != 0 && out.len() < payload_len {
-            if !visited.insert(next) {
-                return Err(format!(
-                    "SQLite overflow chain refers to the same page more than once: {next}"
-                ));
+        let short = || "SQLite overflow pages hold less data than the recorded length".to_string();
+        if (len - local).div_ceil(spill) > self.unread {
+            return Err(short());
+        }
+        self.spilled.clear();
+        if !self.share.reserve(&mut self.spilled, len, usize::MAX) {
+            return Err(no_room());
+        }
+        self.spilled.extend_from_slice(first);
+        while self.spilled.len() < len {
+            if next == 0 {
+                return Err(short());
             }
-            let opage = self.page(next)?;
-            let header = opage
-                .get(..4)
-                .ok_or("SQLite overflow page has no next page pointer")?;
-            next = u32::from_be_bytes(
-                header
-                    .try_into()
-                    .map_err(|_| "Malformed next page pointer on a SQLite overflow page")?,
-            );
-            let want = (payload_len - out.len()).min(u - 4);
-            let chunk = opage
-                .get(
-                    4..4usize
-                        .checked_add(want)
-                        .ok_or("Could not compute the end of SQLite overflow data")?,
-                )
-                .ok_or("SQLite overflow data is outside the page")?;
-            out.extend_from_slice(chunk);
+            let (head, data) = self.read(next)?.split_first_chunk().ok_or_else(outside)?;
+            next = u32::from_be_bytes(*head);
+            let more = data.len().min(len - self.spilled.len());
+            self.spilled.extend_from_slice(&data[..more]);
         }
-        if out.len() != payload_len {
-            return Err(
-                "SQLite overflow pages hold less data than the recorded length".to_string(),
-            );
-        }
-        Ok(out)
+        Ok(&self.spilled)
     }
 }
 
-/// Picks the committed pages from the WAL. Frame checksums form a chain, so the first mismatch
-/// stops it, as does a frame with a different salt, which belongs to an earlier generation. Only
-/// frames up to the last commit mark count; later ones are uncommitted.
-///
-/// A malformed WAL or one with a different page size yields an empty map: not an error, but a
-/// decision to ignore the WAL and use the main file.
-fn parse_wal(
+/// Frame checksums form a chain; frames past the last commit mark are uncommitted.
+fn committed_pages(
     wal: &[u8],
-    db_page_size: usize,
-) -> Result<std::collections::HashMap<u32, Vec<u8>>, String> {
-    use std::collections::HashMap;
-    if wal.len() < 32 {
-        return Ok(HashMap::new());
-    }
-    let magic = u32::from_be_bytes([wal[0], wal[1], wal[2], wal[3]]);
-
-    let big_endian = match magic {
+    page_size: usize,
+    share: &Share,
+) -> Result<HashMap<u32, usize>, String> {
+    let mut pages = HashMap::new();
+    let Some((header, frames)) = wal.split_first_chunk::<WAL_HEADER>() else {
+        return Ok(pages);
+    };
+    let word = |bytes: &[u8], at: usize| {
+        u32::from_be_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+    };
+    let big_endian = match word(header, 0) {
         0x377f_0682 => false,
         0x377f_0683 => true,
-        _ => return Ok(HashMap::new()),
+        _ => return Ok(pages),
     };
-    let page_size = u32::from_be_bytes([wal[8], wal[9], wal[10], wal[11]]) as usize;
-    if page_size != db_page_size {
-        return Ok(HashMap::new());
-    }
-    let salt = &wal[16..24];
-
-    let (mut s0, mut s1) = wal_checksum(0, 0, &wal[0..24], big_endian);
-    let hdr_c1 = u32::from_be_bytes([wal[24], wal[25], wal[26], wal[27]]);
-    let hdr_c2 = u32::from_be_bytes([wal[28], wal[29], wal[30], wal[31]]);
-    if (s0, s1) != (hdr_c1, hdr_c2) {
-        return Ok(HashMap::new());
+    let mut sum = wal_checksum(0, 0, &header[..24], big_endian);
+    if word(header, 8) as usize != page_size || sum != (word(header, 24), word(header, 28)) {
+        return Ok(pages);
     }
 
-    let frame_size = 24 + page_size;
-    let mut frames: Vec<(u32, usize)> = Vec::new();
-    let mut commit_upto: Option<usize> = None;
-    let mut pos = 32;
-    while pos + frame_size <= wal.len() {
-        let fh = &wal[pos..pos + 24];
-        let page_no = u32::from_be_bytes([fh[0], fh[1], fh[2], fh[3]]);
-        let commit = u32::from_be_bytes([fh[4], fh[5], fh[6], fh[7]]);
-
-        if &fh[8..16] != salt {
+    let frame_size = WAL_FRAME_HEADER + page_size;
+    let mut committed = 0;
+    for (frame, count) in frames.chunks_exact(frame_size).zip(1..) {
+        let (head, page) = frame.split_at(WAL_FRAME_HEADER);
+        sum = wal_checksum(sum.0, sum.1, &head[..8], big_endian);
+        sum = wal_checksum(sum.0, sum.1, page, big_endian);
+        if head[8..16] != header[16..24] || sum != (word(head, 16), word(head, 20)) {
             break;
         }
-        let page_data = &wal[pos + 24..pos + frame_size];
-        let (n0, n1) = wal_checksum(s0, s1, &fh[0..8], big_endian);
-        let (n0, n1) = wal_checksum(n0, n1, page_data, big_endian);
-        let fc1 = u32::from_be_bytes([fh[16], fh[17], fh[18], fh[19]]);
-        let fc2 = u32::from_be_bytes([fh[20], fh[21], fh[22], fh[23]]);
-        if (n0, n1) != (fc1, fc2) {
-            break;
-        }
-        s0 = n0;
-        s1 = n1;
-        frames.push((page_no, pos + 24));
-        if commit != 0 {
-            commit_upto = Some(frames.len() - 1);
-        }
-        pos += frame_size;
-    }
-
-    let mut map = HashMap::new();
-    if let Some(upto) = commit_upto {
-        for &(page_no, off) in &frames[..=upto] {
-            map.insert(page_no, wal[off..off + page_size].to_vec());
+        if word(head, 4) != 0 {
+            committed = count;
         }
     }
-    Ok(map)
+    pay(share, committed * map_entry_bytes::<(u32, usize)>())?;
+    for (index, frame) in frames.chunks_exact(frame_size).take(committed).enumerate() {
+        let start = WAL_HEADER + index * frame_size + WAL_FRAME_HEADER;
+        pages.insert(word(frame, 0), start);
+    }
+    Ok(pages)
 }
 
 /// Continues from the previous frame's value. `big_endian` comes from the header magic and depends
@@ -639,95 +495,65 @@ fn wal_checksum(mut s0: u32, mut s1: u32, data: &[u8], big_endian: bool) -> (u32
     (s0, s1)
 }
 
-/// The header lists each column's serial type, then the body follows. Reading past the header while
-/// reading serial types is rejected; otherwise body bytes would be read as types.
-fn parse_record(payload: &[u8]) -> Result<Vec<Value>, String> {
-    let mut pos = 0usize;
-    let hdr_len = usize::try_from(read_varint(payload, &mut pos)?)
-        .map_err(|_| "SQLite record header length is too large for this system".to_string())?;
-    if hdr_len < pos || hdr_len > payload.len() {
-        return Err(format!(
-            "Invalid SQLite record header range: header_bytes={hdr_len}, parsed_bytes={pos}, record_bytes={}",
-            payload.len()
-        ));
-    }
-    let mut serials = Vec::new();
-    while pos < hdr_len {
-        serials.push(read_varint(payload, &mut pos)?);
-        if pos > hdr_len {
-            return Err("SQLite record serial types extend past the header".to_string());
-        }
-    }
-    let mut body = hdr_len;
-    let mut out = Vec::with_capacity(serials.len());
-    for st in serials {
-        let (v, n) = decode_value(payload, body, st)?;
-        out.push(v);
-        body = body.checked_add(n).ok_or_else(|| {
-            "Could not compute where to read the next value in the SQLite record body".to_string()
+fn columns<const N: usize>(record: &[u8], wanted: [usize; N]) -> Result<[Value<'_>; N], String> {
+    let mut pos = 0;
+    let header_len = read_varint(record, &mut pos)?;
+    let (header, mut body) = usize::try_from(header_len)
+        .ok()
+        .and_then(|len| record.split_at_checked(len))
+        .ok_or_else(|| {
+            format!(
+                "Invalid SQLite record header range: header_bytes={header_len}, record_bytes={}",
+                record.len()
+            )
         })?;
+    let mut values = [Value::Other; N];
+    let mut column = 0;
+    while pos < header.len() {
+        let serial = read_varint(header, &mut pos)?;
+        let (value, rest) = value_len(serial)
+            .and_then(|len| body.split_at_checked(len))
+            .ok_or_else(|| format!("SQLite record holds no value of serial type {serial}"))?;
+        body = rest;
+        if let Some(at) = wanted.iter().position(|&wanted| wanted == column) {
+            values[at] = decode_value(serial, value)?;
+        }
+        column += 1;
     }
-    Ok(out)
+    Ok(values)
 }
 
-/// Integers take 1, 2, 3, 4, 6, or 8 bytes, sign-extended from the top bit. Types 8 and 9 take no
-/// body and mean 0 and 1. Odd types from 13 are text and even ones from 12 are blobs, with the
-/// length in the type number. Returns the value and the body bytes consumed.
-fn decode_value(buf: &[u8], at: usize, serial: u64) -> Result<(Value, usize), String> {
-    let slice = |len: usize, label: &str| -> Result<&[u8], String> {
-        let end = at
-            .checked_add(len)
-            .ok_or_else(|| format!("Could not compute the end of the {label} data"))?;
-        buf.get(at..end)
-            .ok_or_else(|| format!("{label} data extends past the record"))
-    };
-    let int_be = |n: usize| -> Result<i64, String> {
-        let s = slice(n, "record integer body")?;
-        let mut v: i64 = if s.first().is_some_and(|byte| byte & 0x80 != 0) {
-            -1
-        } else {
-            0
-        };
-        for &b in s {
-            v = (v << 8) | b as i64;
-        }
-        Ok(v)
-    };
+fn value_len(serial: u64) -> Option<usize> {
+    match serial {
+        0 | 8 | 9 => Some(0),
+        1..=4 => Some(serial as usize),
+        5 => Some(6),
+        6 | 7 => Some(8),
+        10 | 11 => None,
+        _ => usize::try_from((serial - 12) / 2).ok(),
+    }
+}
+
+fn decode_value(serial: u64, body: &[u8]) -> Result<Value<'_>, String> {
     Ok(match serial {
-        0 => (Value::Null, 0),
-        1 => (Value::Int(int_be(1)?), 1),
-        2 => (Value::Int(int_be(2)?), 2),
-        3 => (Value::Int(int_be(3)?), 3),
-        4 => (Value::Int(int_be(4)?), 4),
-        5 => (Value::Int(int_be(6)?), 6),
-        6 => (Value::Int(int_be(8)?), 8),
-        7 => {
-            let s = slice(8, "real")?;
-            let bytes: [u8; 8] = s
-                .try_into()
-                .map_err(|_| "Real value byte length mismatch".to_string())?;
-            (Value::Real(f64::from_be_bytes(bytes)), 8)
-        }
-        8 => (Value::Int(0), 0),
-        9 => (Value::Int(1), 0),
-        n if n >= 13 && n % 2 == 1 => {
-            let len = usize::try_from((n - 13) / 2)
-                .map_err(|_| "SQLite text length is too large for this system".to_string())?;
-            let s = slice(len, "text")?;
-            (
-                Value::Text(
-                    String::from_utf8(s.to_vec()).map_err(|_| "SQLite text is not valid UTF-8")?,
-                ),
-                len,
+        1..=6 => {
+            let sign = if body.first().is_some_and(|byte| byte & 0x80 != 0) {
+                -1
+            } else {
+                0
+            };
+            Value::Int(
+                body.iter()
+                    .fold(sign, |v, &byte| (v << 8) | i64::from(byte)),
             )
         }
-        n if n >= 12 => {
-            let len = usize::try_from((n - 12) / 2)
-                .map_err(|_| "SQLite blob length is too large for this system".to_string())?;
-            let s = slice(len, "blob")?;
-            (Value::Blob(s.to_vec()), len)
+        8 => Value::Int(0),
+        9 => Value::Int(1),
+        13.. if serial % 2 == 1 => {
+            let text = std::str::from_utf8(body);
+            Value::Text(text.map_err(|_| "SQLite text is not valid UTF-8")?)
         }
-        n => return Err(format!("Unsupported SQLite serial type: {n}")),
+        _ => Value::Other,
     })
 }
 

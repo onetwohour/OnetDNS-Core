@@ -5,8 +5,14 @@ use onetdns_proto::alias::MAX_ALIASES;
 use onetdns_proto::name::parent_canonical_key;
 use onetdns_proto::{Name, RData, Record, RecordType};
 
-use super::layout::{stored_rrset, StoredRecord, NAME_EXISTS};
+use super::layout::{stored_rrset, StoredRecord, WILDCARD_LABEL};
 use super::Zone;
+
+pub(super) enum Found<'a> {
+    Records(&'a [StoredRecord]),
+    Dname(&'a Record),
+    Nothing,
+}
 
 /// How ANY is answered at a name with data.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -47,6 +53,58 @@ pub struct Response {
 }
 
 impl Zone {
+    /// RFC 6672 and RFC 4592: the nearest existing name above decides alone.
+    pub(super) fn find(&self, key: &[u8]) -> Found<'_> {
+        if let Some(node) = self.node(key) {
+            return Found::Records(node.records);
+        }
+        if self.flat {
+            return Found::Nothing;
+        }
+        let mut above = key;
+        let node = loop {
+            let Some(parent) = parent_canonical_key(above) else {
+                return Found::Nothing;
+            };
+            above = parent;
+            if let Some(node) = self.node(above) {
+                break node;
+            }
+        };
+        if let Some(dname) = stored_rrset(node.records, RecordType::DNAME).first() {
+            return dname
+                .full(&self.others)
+                .map_or(Found::Nothing, Found::Dname);
+        }
+        if !node.wildcard_below {
+            return Found::Nothing;
+        }
+        let mut storage = [0u8; 255];
+        let len = WILDCARD_LABEL.len() + above.len();
+        let wildcard = storage.get_mut(..len).and_then(|wildcard| {
+            let (label, parent) = wildcard.split_at_mut(WILDCARD_LABEL.len());
+            label.copy_from_slice(&WILDCARD_LABEL);
+            parent.copy_from_slice(above);
+            self.node(wildcard)
+        });
+        wildcard.map_or(Found::Nothing, |node| Found::Records(node.records))
+    }
+
+    fn find_name(&self, name: &Name) -> Found<'_> {
+        let mut key = [0u8; 255];
+        name.canonical_key_into(&mut key)
+            .map_or(Found::Nothing, |key| self.find(key))
+    }
+
+    fn negative(&self, rcode: u8) -> Response {
+        Response {
+            rcode,
+            authoritative: true,
+            authority: vec![self.negative_soa_record()],
+            ..Default::default()
+        }
+    }
+
     /// The TTL is the smaller of the SOA's TTL and its minimum field, which sets how long the
     /// negative answer is cached; it must not be cached longer.
     fn negative_soa_record(&self) -> Record {
@@ -85,52 +143,28 @@ impl Zone {
             return self.referral(deleg);
         }
 
-        if let Some(recs) = self.owner(qname) {
-            return self.answer_at(qname, qtype, recs, any);
-        }
-
-        if let Some(resp) = self.dname(qname, qtype) {
-            return resp;
-        }
-
-        if self.node_exists(qname) {
-            return Response {
-                rcode: 0,
-                authoritative: true,
-                authority: vec![self.negative_soa_record()],
-                ..Default::default()
-            };
-        }
-
-        if let Some(resp) = self.wildcard(qname, qtype, any) {
-            return resp;
-        }
-
-        Response {
-            rcode: 3,
-            authoritative: true,
-            authority: vec![self.negative_soa_record()],
-            ..Default::default()
+        match self.find_name(qname) {
+            Found::Records(recs) => self.answer_at(qname, qtype, recs, any),
+            Found::Dname(dname) => self.through_dname(qname, qtype, dname),
+            Found::Nothing => self.negative(3),
         }
     }
 
-    /// Deepest delegation point above the name, looking only below the apex, whose NS belongs to
-    /// the zone itself. The deepest one is the right child in multi-level delegation.
+    /// What a zone has below its highest cut is glue, even another NS.
     fn delegation_for(&self, qname: &Name) -> Option<Name> {
         if !self.has_delegations {
             return None;
         }
         let on = self.origin.num_labels();
-        let qn = qname.num_labels();
         let mut storage = [0u8; 255];
         let mut key = qname.canonical_key_into(&mut storage)?;
-        let mut labels = qn;
+        let mut labels = qname.num_labels();
         let mut delegation = None;
 
         while labels > on {
             if self
-                .records_for_key(key)
-                .is_some_and(|records| records.iter().any(|r| r.rtype() == RecordType::NS))
+                .node(key)
+                .is_some_and(|node| !stored_rrset(node.records, RecordType::NS).is_empty())
             {
                 delegation = Some(labels);
             }
@@ -163,9 +197,6 @@ impl Zone {
         }
     }
 
-    /// Response for an existing name: the exact type if present; otherwise a CNAME, unless the
-    /// query is for CNAME, where the CNAME itself is the answer; otherwise NODATA, never NXDOMAIN,
-    /// since the name exists.
     fn answer_at(
         &self,
         qname: &Name,
@@ -173,15 +204,13 @@ impl Zone {
         recs: &[StoredRecord],
         any: AnyAnswer,
     ) -> Response {
-        if qtype == RecordType::ANY {
+        if qtype == RecordType::ANY && !recs.is_empty() {
             let answers =
                 if any == AnyAnswer::Hinfo && stored_rrset(recs, RecordType::CNAME).is_empty() {
                     vec![Record::rfc8482_hinfo(qname.clone())]
                 } else {
                     recs.iter()
-                        .filter_map(|record| {
-                            record.materialize(qname, &self.aaaa_arena, &self.other_arena)
-                        })
+                        .filter_map(|record| self.at_name(record, qname))
                         .collect()
                 };
             return Response {
@@ -214,12 +243,7 @@ impl Zone {
             }
         }
 
-        Response {
-            rcode: 0,
-            authoritative: true,
-            authority: vec![self.negative_soa_record()],
-            ..Default::default()
-        }
+        self.negative(0)
     }
 
     /// Follows the alias chain within the zone from `target`, where the caller's alias led.
@@ -237,24 +261,17 @@ impl Zone {
             if let Some(deleg) = self.delegation_for(&cur) {
                 return ChaseEnd::Delegated(deleg);
             }
-            let recs = match self.owner(&cur) {
-                Some(recs) => recs,
-                // A DNAME above leaves no name below it, as for the query name (RFC 6672).
-                None => match self.dname_above(&cur) {
-                    Some(_) if last => break,
-                    Some(dname) => match follow_dname(&cur, dname, answers) {
-                        Ok(target) => {
-                            cur = target;
-                            continue;
-                        }
-                        Err(end) => return end,
-                    },
-                    None if self.node_exists(&cur) => return ChaseEnd::NoData,
-                    None => match self.wildcard_records(&cur) {
-                        Some(recs) => recs,
-                        None => return ChaseEnd::NoSuchName,
-                    },
+            let recs = match self.find_name(&cur) {
+                Found::Records(recs) => recs,
+                Found::Dname(_) if last => break,
+                Found::Dname(dname) => match follow_dname(&cur, dname, answers) {
+                    Some(target) => {
+                        cur = target;
+                        continue;
+                    }
+                    None => return ChaseEnd::TooLong,
                 },
+                Found::Nothing => return ChaseEnd::NoSuchName,
             };
             let exact = self.of_type(recs, qtype, &cur);
             if !exact.is_empty() {
@@ -273,18 +290,6 @@ impl Zone {
             }
         }
         ChaseEnd::OutOfZone
-    }
-
-    /// Records of the wildcard owner covering the name, unmodified; the caller stamps the query
-    /// name as owner.
-    fn wildcard_records(&self, qname: &Name) -> Option<&[StoredRecord]> {
-        let closest = self.closest_encloser(qname)?;
-        if closest.eq_ignore_case(qname) {
-            return None;
-        }
-        let source = prepend_wildcard(&closest);
-        let mut key = [0u8; 255];
-        self.records_for_key(source.canonical_key_into(&mut key)?)
     }
 
     /// RFC 6604 requires the rcode to come from the final query cycle, so CNAMEs already in
@@ -310,88 +315,14 @@ impl Zone {
         }
     }
 
-    /// Answers through a DNAME at an ancestor, with the CNAME it synthesizes.
-    fn dname(&self, qname: &Name, qtype: RecordType) -> Option<Response> {
+    fn through_dname(&self, qname: &Name, qtype: RecordType, dname: &Record) -> Response {
         let mut answers = Vec::new();
-        let target = match follow_dname(qname, self.dname_above(qname)?, &mut answers) {
-            Ok(target) => target,
-            Err(end) => return Some(self.cname_response(answers, end)),
+        let end = match follow_dname(qname, dname, &mut answers) {
+            Some(_) if qtype == RecordType::CNAME => ChaseEnd::Answered(Vec::new()),
+            Some(target) => self.chase_cname(&target, qtype, &mut answers),
+            None => ChaseEnd::TooLong,
         };
-        if qtype == RecordType::CNAME {
-            return Some(self.cname_response(answers, ChaseEnd::Answered(Vec::new())));
-        }
-        let end = self.chase_cname(&target, qtype, &mut answers);
-        Some(self.cname_response(answers, end))
-    }
-
-    /// The DNAME at the nearest ancestor of `name` in the zone, and `name` rewritten through it:
-    /// the leading labels kept and the rest replaced with its target, or none past 255 octets.
-    fn dname_above(&self, name: &Name) -> Option<(&Record, Option<Name>)> {
-        let origin_labels = self.origin.num_labels();
-        let mut labels = name.num_labels();
-        let mut storage = [0u8; 255];
-        let mut key = name.canonical_key_into(&mut storage)?;
-        while labels > origin_labels {
-            key = parent_canonical_key(key)?;
-            labels -= 1;
-            let Some(record) = self.records_for_key(key).and_then(|owner_records| {
-                owner_records.iter().find_map(|record| {
-                    (record.rtype() == RecordType::DNAME)
-                        .then(|| record.full(&self.other_arena))
-                        .flatten()
-                })
-            }) else {
-                continue;
-            };
-            let RData::Dname(target_suffix) = &record.rdata else {
-                continue;
-            };
-            let target = name.replace_suffix(labels, target_suffix);
-            return Some((record, target));
-        }
-        None
-    }
-
-    /// No wildcard applies when the closest encloser is the query name itself: that name exists and
-    /// wins over the wildcard. Synthesized records get the query name as owner, not the asterisk.
-    fn wildcard(&self, qname: &Name, qtype: RecordType, any: AnyAnswer) -> Option<Response> {
-        let closest = self.closest_encloser(qname)?;
-        if closest.eq_ignore_case(qname) {
-            return None;
-        }
-        let source = prepend_wildcard(&closest);
-        let mut key = [0u8; 255];
-        let recs = self.records_for_key(source.canonical_key_into(&mut key)?)?;
-        let resp = self.answer_at(qname, qtype, recs, any);
-        Some(synthesize_owner(resp, qname, &source))
-    }
-
-    /// Longest ancestor that exists in the zone, counting empty non-terminals: a name with children
-    /// exists.
-    fn closest_encloser(&self, qname: &Name) -> Option<Name> {
-        let origin_labels = self.origin.num_labels();
-        let mut labels = qname.num_labels();
-        let mut storage = [0u8; 255];
-        let mut key = qname.canonical_key_into(&mut storage)?;
-        loop {
-            if self.records.contains_key(key) || self.name_flag(key) & NAME_EXISTS != 0 {
-                return Some(qname.suffix(labels));
-            }
-            if labels == origin_labels {
-                break;
-            }
-            key = parent_canonical_key(key)?;
-            labels -= 1;
-        }
-        None
-    }
-
-    /// Empty non-terminals count as existing.
-    fn node_exists(&self, name: &Name) -> bool {
-        let mut key = [0u8; 255];
-        name.canonical_key_into(&mut key).is_some_and(|key| {
-            self.records.contains_key(key) || self.name_flag(key) & NAME_EXISTS != 0
-        })
+        self.cname_response(answers, end)
     }
 
     /// Addresses of names the answer points at (NS, MX, SRV, SVCB, HTTPS) go in the additional
@@ -440,39 +371,15 @@ impl Zone {
     }
 }
 
-/// Cannot exceed the length limit, since the parent is already a name in the zone.
-fn prepend_wildcard(parent: &Name) -> Name {
-    let mut labels = Vec::with_capacity(parent.labels().len() + 1);
-    labels.push(b"*".to_vec());
-    labels.extend(parent.labels().map(<[u8]>::to_vec));
-    Name::from_labels(labels).expect("The wildcard name is valid")
-}
-
-/// Appends `dname` and the CNAME it synthesizes for `name`, and gives the rewritten name. A name
-/// rewritten past 255 octets is YXDOMAIN; truncating it would send the client on to the wrong name.
-fn follow_dname(
-    name: &Name,
-    (dname, target): (&Record, Option<Name>),
-    answers: &mut Vec<Record>,
-) -> Result<Name, ChaseEnd> {
-    let Some(target) = target else {
-        answers.push(dname.clone());
-        return Err(ChaseEnd::TooLong);
+fn follow_dname(name: &Name, dname: &Record, answers: &mut Vec<Record>) -> Option<Name> {
+    answers.push(dname.clone());
+    let RData::Dname(suffix) = &dname.rdata else {
+        return None;
     };
-    let cname = Record::new(name.clone(), dname.ttl, RData::Cname(target.clone()));
-    answers.extend([dname.clone(), cname]);
-    Ok(target)
-}
-
-/// Rewrites only the answer section; records of other names added while chasing a CNAME stay as
-/// they are.
-fn synthesize_owner(mut resp: Response, qname: &Name, wildcard_source: &Name) -> Response {
-    for record in &mut resp.answers {
-        if record.name.eq_ignore_case(wildcard_source) {
-            record.name = qname.clone();
-        }
-    }
-    resp
+    let target = name.replace_suffix(dname.name.num_labels(), suffix)?;
+    let cname = RData::Cname(target.clone());
+    answers.push(Record::new(name.clone(), dname.ttl, cname));
+    Some(target)
 }
 
 #[cfg(test)]

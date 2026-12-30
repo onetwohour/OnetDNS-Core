@@ -48,6 +48,12 @@ impl<S: Read + Write> TlsStream<S> {
         &mut self.inner
     }
 
+    pub fn rest(&mut self) {
+        self.rbuf.drain(..self.rpos);
+        self.rbuf.shrink_to_fit();
+        self.rpos = 0;
+    }
+
     /// Splits into the connection, the transport and decrypted bytes not yet read. Records are read
     /// whole, so no partial ciphertext is left behind.
     pub fn into_parts(self) -> (TlsConnection, S, Vec<u8>) {

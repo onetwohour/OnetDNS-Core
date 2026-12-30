@@ -5,18 +5,8 @@ use super::prefilter::Prefilter;
 use super::source::{decode_source_table, source_wire_len, SOURCE_EMPTY};
 use super::{CompactDomainMap, NONE};
 
-pub(super) const MAP_HEADER_BYTES: usize = 13;
-
-const MAX_ENCODED_MAP_BYTES: usize = 512 * 1024 * 1024;
-
 impl CompactDomainMap {
     pub(crate) fn encode_chunks(&self, output: &mut impl FnMut(&[u8])) -> Result<(), &'static str> {
-        let encoded_len = self
-            .encoded_len()
-            .ok_or("Compact map size computation overflowed")?;
-        if encoded_len > MAX_ENCODED_MAP_BYTES {
-            return Err("Compact filter map is too large");
-        }
         for value in [self.states.len(), self.sources.len(), self.tail_bytes.len()] {
             let value =
                 u32::try_from(value).map_err(|_| "Compact filter map length exceeds 32 bits")?;
@@ -52,10 +42,7 @@ impl CompactDomainMap {
             .checked_add(tail_len)
             .and_then(|bytes| bytes.checked_add(source_bytes))
             .ok_or("Could not compute compact domain map size")?;
-        let encoded_len = MAP_HEADER_BYTES
-            .checked_add(body_len)
-            .ok_or("Could not compute compact domain map size")?;
-        if encoded_len > MAX_ENCODED_MAP_BYTES || body_len > input.remaining() {
+        if body_len > input.remaining() {
             return Err("Invalid compact map serialized length");
         }
 
@@ -83,13 +70,6 @@ impl CompactDomainMap {
         })?;
         map.prefilter = prefilter.unwrap_or_default();
         Ok(map)
-    }
-
-    fn encoded_len(&self) -> Option<usize> {
-        MAP_HEADER_BYTES
-            .checked_add(self.states.len())?
-            .checked_add(self.tail_bytes.len())?
-            .checked_add(self.sources.wire_len()?)
     }
 
     #[expect(clippy::too_many_lines)]

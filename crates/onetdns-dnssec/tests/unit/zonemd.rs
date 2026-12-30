@@ -67,6 +67,35 @@ fn rfc8976_a1_simple_vector() {
     );
 }
 
+#[test]
+fn a_digest_is_of_the_set_of_records_without_the_digest_and_its_signature() {
+    let (zone, apex) = rfc_zone();
+    let digest = |records: &[Record]| compute_zonemd_simple(records, &apex, SHA384).unwrap();
+    let expected = digest(&zone);
+    let twice_in_reverse: Vec<Record> = zone.iter().chain(&zone).rev().cloned().collect();
+    assert_eq!(digest(&twice_in_reverse), expected);
+
+    let with = |record: Record| digest(&[&zone[..], &[record]].concat());
+    let signature = |owner: &str, type_covered| {
+        let signature = Rrsig {
+            type_covered,
+            algorithm: 13,
+            labels: 1,
+            original_ttl: 86400,
+            expiration: 1,
+            inception: 0,
+            key_tag: 1,
+            signer: apex.clone(),
+            signature: vec![1; 64],
+        };
+        crate::testing::rrsig_rec(owner, &signature)
+    };
+    assert_eq!(with(stale_digest(&apex, SIMPLE, SHA384, 48)), expected);
+    assert_eq!(with(signature("example", ZONEMD_TYPE)), expected);
+    assert_ne!(with(signature("example", RecordType::NS.0)), expected);
+    assert_ne!(with(signature("ns1.example", ZONEMD_TYPE)), expected);
+}
+
 /// A digest of `len` zero bytes under an old serial, which no zone matches.
 fn stale_digest(apex: &Name, scheme: u8, hash_alg: u8, len: usize) -> Record {
     let mut raw = 1u32.to_be_bytes().to_vec();

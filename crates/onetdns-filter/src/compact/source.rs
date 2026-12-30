@@ -142,16 +142,6 @@ impl SourceTable {
         }
     }
 
-    pub(super) fn wire_len(&self) -> Option<usize> {
-        match self {
-            Self::Empty => Some(0),
-            Self::Uniform { .. } => Some(size_of::<u32>()),
-            Self::U8(values) => Some(values.len()),
-            Self::U16(values) => values.len().checked_mul(size_of::<u16>()),
-            Self::Dense(values) => values.len().checked_mul(size_of::<u32>()),
-        }
-    }
-
     pub(super) fn encode_payload_chunks(&self, output: &mut impl FnMut(&[u8])) {
         match self {
             Self::Empty => {}

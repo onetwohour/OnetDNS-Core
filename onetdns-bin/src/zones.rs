@@ -16,7 +16,7 @@ pub(crate) mod signing;
 mod sources;
 #[cfg(test)]
 #[path = "../tests/unit/zones/testing.rs"]
-mod testing;
+pub(crate) mod testing;
 /// TSIG keys from the config.
 pub(crate) mod tsig;
 mod watch;

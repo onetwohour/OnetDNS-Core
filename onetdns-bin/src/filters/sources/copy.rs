@@ -5,7 +5,7 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::path::Path;
 
-use onetdns_filter::{read_list, MAX_LIST_BYTES};
+use onetdns_filter::read_list;
 
 use super::Kind;
 use crate::atomic_file::atomic_write_with;
@@ -80,22 +80,22 @@ pub(super) fn open(path: &Path, url_line: &str) -> io::Result<(Header, BufReader
     Ok((header, reader))
 }
 
-/// Replaces the copy at `path`. What a build would refuse for its size is not saved.
 pub(super) fn write(
     path: &Path,
     url_line: &str,
     header: &Header,
     list: impl Read,
+    most: u64,
 ) -> io::Result<()> {
     let header = header.text(url_line);
-    let room = MAX_LIST_BYTES.saturating_sub(header.len() as u64);
+    let room = most.saturating_sub(header.len() as u64);
     // Windows does not replace an open file, so `list`, which may read the old copy, has to be
     // closed when this returns.
     atomic_write_with(path, false, move |file| {
         let mut out = BufWriter::new(file);
         out.write_all(header.as_bytes())?;
         if io::copy(&mut list.take(room + 1), &mut out)? > room {
-            return Err(invalid("The list exceeds the 128 MiB size limit"));
+            return Err(invalid("The list is too large for this system's memory"));
         }
         out.flush()
     })

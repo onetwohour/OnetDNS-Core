@@ -14,16 +14,16 @@ mod rule;
 #[path = "../tests/unit/loader/testing.rs"]
 mod testing;
 
-pub use file::{read_list, MAX_LIST_BYTES};
+pub use file::{max_list_bytes, read_list};
 pub(crate) use list::ListSet;
 pub use list::ParsedList;
 pub(crate) use place::{Kind, Slot};
-pub use rpz::parse_rpz_text;
+pub use rpz::{parse_rpz_text, read_rpz_list};
 pub use rule::validate_rule;
 
 use std::path::Path;
 
-use onetdns_core::BlockResponse;
+use onetdns_core::{memory, BlockResponse};
 
 use crate::engine::{BlockEngine, EngineParts};
 use list::{combine, load_list};
@@ -58,6 +58,7 @@ pub fn load_parts_with_subscriptions(
         blocklists,
         allowlists,
         subscriptions,
+        memory::configured(),
         extra_block,
         extra_allow,
         None,
@@ -66,16 +67,38 @@ pub fn load_parts_with_subscriptions(
     )
 }
 
-/// Like [`load_parts_with_subscriptions`], but a list file whose rules `store` already holds is
-/// not parsed again. `tail` then adds rules after every list and user rule, where `$badfilter`
-/// does not reach them; the domain sets it sees hold only the user rules. The domain sets come
-/// back frozen. `stop` is asked before each list and each set is built; once it answers true the
-/// build fails with [`std::io::ErrorKind::Interrupted`].
+#[derive(Debug)]
+pub struct NoRoom {
+    /// The largest subscription. `None` when the files alone do not fit.
+    pub subscription: Option<usize>,
+    room: usize,
+}
+
+impl NoRoom {
+    pub fn of(error: &std::io::Error) -> Option<&Self> {
+        error.get_ref()?.downcast_ref()
+    }
+}
+
+impl std::fmt::Display for NoRoom {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Not enough memory is left for filter lists, which may take {} MiB together",
+            self.room >> 20
+        )
+    }
+}
+
+impl std::error::Error for NoRoom {}
+
+/// `tail` adds rules after every list, where `$badfilter` does not reach them.
 #[allow(clippy::too_many_arguments)]
 pub fn load_parts_with_store(
     blocklists: &[impl AsRef<Path>],
     allowlists: &[impl AsRef<Path>],
     subscriptions: &[SubscriptionSource<'_>],
+    room: usize,
     extra_block: &[&str],
     extra_allow: &[&str],
     mut store: Option<&mut dyn ParsedListStore>,
@@ -83,26 +106,31 @@ pub fn load_parts_with_store(
     tail: impl FnOnce(&mut EngineParts) -> std::io::Result<()>,
 ) -> std::io::Result<EngineParts> {
     let mut lists = Vec::new();
-    for path in blocklists {
+    let mut left = room;
+    let no_room = |subscription| {
+        let error = NoRoom { subscription, room };
+        std::io::Error::new(std::io::ErrorKind::OutOfMemory, error)
+    };
+    let blocklists = blocklists.iter().map(|path| (path.as_ref(), false));
+    let allowlists = allowlists.iter().map(|path| (path.as_ref(), true));
+    for (path, allow) in blocklists.chain(allowlists) {
         checkpoint(stop)?;
-        let path = path.as_ref();
-        let list = load_list(path, false, "blocklist", &mut store)?;
-        lists.push((path.display().to_string(), false, list));
+        let label = if allow { "allowlist" } else { "blocklist" };
+        let list = load_list(path, allow, label, left, &mut store)?.ok_or_else(|| no_room(None))?;
+        left = left.saturating_sub(list.held());
+        lists.push((path.display().to_string(), allow, list));
     }
-    for path in allowlists {
+    let mut most = None;
+    for (at, subscription) in subscriptions.iter().enumerate() {
         checkpoint(stop)?;
-        let path = path.as_ref();
-        let list = load_list(path, true, "allowlist", &mut store)?;
-        lists.push((path.display().to_string(), true, list));
-    }
-    for subscription in subscriptions {
-        checkpoint(stop)?;
-        let list = load_list(
-            subscription.path,
-            false,
-            "subscription blocklist cache",
-            &mut store,
-        )?;
+        let label = "subscription blocklist cache";
+        let Some(list) = load_list(subscription.path, false, label, left, &mut store)? else {
+            let larger = most.filter(|&(held, _)| held > left);
+            return Err(no_room(Some(larger.map_or(at, |(_, at)| at))));
+        };
+        let held = list.held();
+        left = left.saturating_sub(held);
+        most = most.max(Some((held, at)));
         lists.push((subscription.name.to_string(), false, list));
     }
     combine(lists, extra_block, extra_allow, stop, tail)

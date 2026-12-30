@@ -10,7 +10,7 @@ use onetdns_dnssec::sign::ZoneSigner;
 use onetdns_proto::DnsClass;
 
 use crate::zones::signing::ZoneSigningCtx;
-use crate::zones::testing::{serving, started, tiny_zone, tiny_zone_text};
+use crate::zones::testing::{master_text, serving, started, tiny_zone, tiny_zone_text};
 use crate::zones::CatalogSerials;
 
 fn served_from(zones: impl IntoIterator<Item = Zone>) -> ZoneState {
@@ -479,13 +479,12 @@ fn an_edited_zone_passes_the_zonemd_check_of_the_next_load() {
         ),
         "digest.test",
     )
-    .unwrap();
-    let stale = Zone::from_records(records.clone())
-        .unwrap()
-        .to_master_file();
+    .unwrap()
+    .into_records();
+    let stale = master_text(&Zone::from_records(records.clone()).unwrap());
     onetdns_dnssec::refresh_zonemd(&mut records);
     let given = Zone::from_records(records).unwrap();
-    let zones = served_from([from_file(&file, "digest.test", &given.to_master_file())]);
+    let zones = served_from([from_file(&file, "digest.test", &master_text(&given))]);
     let cfg = running("zonemd_check = true\nzonemd_reject_absence = true\n");
     let passes = || {
         let saved = onetdns_authority::source::load_zone_file(&file, "digest.test").unwrap();

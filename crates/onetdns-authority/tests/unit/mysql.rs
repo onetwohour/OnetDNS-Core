@@ -1,4 +1,10 @@
 use super::*;
+use std::sync::Arc;
+
+use onetdns_core::memory::Budget;
+
+use crate::sql::Query;
+use crate::testing::rows;
 
 #[test]
 fn url_parsing() {
@@ -37,7 +43,7 @@ fn text_row_parse_with_null() {
     b.extend_from_slice(b"ex.com");
     b.push(0xfb);
     let [origin, zone] = parse_text_row(&b).unwrap();
-    assert_eq!(origin.as_deref(), Some("ex.com"));
+    assert_eq!(origin, Some("ex.com"));
     assert_eq!(zone, None);
 }
 
@@ -82,9 +88,8 @@ fn a_result_without_exactly_two_columns_is_refused() {
         }
     });
     let query = || {
-        MyConn::connect("127.0.0.1", port, Duration::from_secs(2))
-            .unwrap()
-            .query("SELECT origin, zone FROM zones")
+        let mut conn = MyConn::connect("127.0.0.1", port, Duration::from_secs(2)).unwrap();
+        rows(&mut conn)
     };
     for ncols in [1, 3] {
         assert!(query().is_err(), "열 {ncols}개짜리 결과를 받아들였습니다");
@@ -97,7 +102,7 @@ fn a_result_without_exactly_two_columns_is_refused() {
 }
 
 #[test]
-fn a_payload_continues_across_packets_within_the_budget() {
+fn a_payload_continues_across_packets_and_is_paid_for_before_it_is_read() {
     let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
     let port = listener.local_addr().unwrap().port();
     let server = std::thread::spawn(move || {
@@ -111,20 +116,53 @@ fn a_payload_continues_across_packets_within_the_budget() {
         let _ = socket.read(&mut [0; 1]);
     });
     let connect = || MyConn::connect("127.0.0.1", port, Duration::from_secs(10)).unwrap();
-    let payload = connect().read_packet().unwrap();
-    assert_eq!(payload.len(), MAX_PACKET_PAYLOAD + 3);
+    let mut whole = connect();
+    whole.read_packet().unwrap();
+    assert_eq!(whole.payload.len(), MAX_PACKET_PAYLOAD + 3);
+    assert_eq!(whole.share.held(), whole.payload.capacity());
     assert!(
-        payload.ends_with(b"xabc"),
+        whole.payload.ends_with(b"xabc"),
         "이어지는 패킷을 붙이지 않았습니다"
     );
     let mut small = connect();
-    small.budget = 100;
+    small.share = Share::new(Arc::new(Budget::new(199)));
     let error = small.read_packet().unwrap_err();
     assert!(
-        error.contains("size limit"),
+        error.contains("memory"),
         "본문을 기다리기 전에 거부해야 합니다: {error}"
     );
     drop(small);
+    server.join().unwrap();
+}
+
+#[test]
+fn a_row_the_caller_refuses_leaves_the_connection_ready_for_the_next_query() {
+    let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        for _ in 0..2 {
+            let mut head = [0u8; 4];
+            socket.read_exact(&mut head).unwrap();
+            socket
+                .read_exact(&mut vec![0; usize::from(head[0])])
+                .unwrap();
+            let bodies: [&[u8]; 6] = [&[2], b"def", b"def", b"\x01a\x01x", b"\x01b\x01y", b"\xfe"];
+            for (seq, body) in (1..).zip(bodies) {
+                socket.write_all(&[body.len() as u8, 0, 0, seq]).unwrap();
+                socket.write_all(body).unwrap();
+            }
+        }
+    });
+    let mut conn = MyConn::connect("127.0.0.1", port, Duration::from_secs(5)).unwrap();
+    let mut given = 0;
+    let refused = conn.rows("SELECT 1", &mut |_, _| {
+        given += 1;
+        Err("no".into())
+    });
+    assert_eq!((refused, given), (Err("no".into()), 1));
+    let pair = |a: &str, b: &str| (a.to_string(), b.to_string());
+    assert_eq!(rows(&mut conn).unwrap(), [pair("a", "x"), pair("b", "y")]);
     server.join().unwrap();
 }
 

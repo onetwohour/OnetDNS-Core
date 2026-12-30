@@ -96,14 +96,13 @@ fn changes_that_do_not_fit_the_copy_held_ask_for_a_full_transfer() {
         onetdns_proto::RData::A("192.0.2.99".parse().unwrap()),
     );
     let (address, server) = xfr_record_server(vec![soa(11), soa(10), missing, soa(11), soa(11)]);
-    let (prepared, reservation) = prepared_xfr_io(address, build_ixfr_query(&current).unwrap());
+    let prepared = prepared_xfr_io(address, build_ixfr_query(&current));
     let outcome = run_prepared_secondary_transfer(
         &zone_entry("drift.test", address),
         Some(&current),
         Some(11),
         &Default::default(),
         prepared,
-        reservation,
     )
     .unwrap();
     server.join().unwrap();

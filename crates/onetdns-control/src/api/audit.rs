@@ -6,12 +6,14 @@ use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use onetdns_core::memory::Holder;
 use onetdns_core::{json, unix_now_ms, MutexExt};
 
 use super::auth::{credential_fingerprint, Auth, Role};
 use super::failures::{should_log_repeated_failure, RequestFailures};
 use super::openapi::LONGEST_PATH;
 use super::route::is_state_changing_request;
+use crate::querylog::record::cut;
 
 fn audit_action(method: &str) -> &'static str {
     match method {
@@ -28,7 +30,6 @@ pub(super) fn audit_identity(value: &str, fallback: &str) -> String {
     let cleaned: String = value
         .chars()
         .filter(|character| !character.is_control())
-        .take(80)
         .collect();
     if cleaned.trim().is_empty() {
         fallback.to_string()
@@ -148,13 +149,12 @@ fn changed_keys(answer: &json::Json) -> Option<String> {
 
 /// None unless a scalar.
 fn logged_value(value: &json::Json) -> Option<String> {
-    let text = match value {
-        json::Json::Str(value) => value.clone(),
-        json::Json::Num(value) => value.to_string(),
-        json::Json::Bool(value) => value.to_string(),
-        _ => return None,
-    };
-    Some(text.chars().take(160).collect())
+    match value {
+        json::Json::Str(value) => Some(value.clone()),
+        json::Json::Num(value) => Some(value.to_string()),
+        json::Json::Bool(value) => Some(value.to_string()),
+        _ => None,
+    }
 }
 
 fn role_name(role: Option<Role>) -> &'static str {
@@ -206,6 +206,7 @@ pub(super) struct AuditContext<'a> {
 pub struct AuditLog {
     rings: Arc<Rings>,
     cap: usize,
+    text: usize,
 }
 
 struct Rings {
@@ -292,13 +293,15 @@ impl AuditLog {
     }
 
     fn with(cap: usize, authenticated: Option<PathBuf>, unauthenticated: Option<PathBuf>) -> Self {
+        let cap = cap.max(1);
         AuditLog {
             rings: Arc::new(Rings {
                 authenticated: Ring::new(authenticated),
                 unauthenticated: Ring::new(unauthenticated),
                 failures: RequestFailures::default(),
             }),
-            cap: cap.max(1),
+            cap,
+            text: Holder::ControlRequests.bytes() / cap,
         }
     }
 
@@ -343,18 +346,18 @@ impl AuditLog {
             peer,
             status,
         } = context;
+        let text = role.map_or(LONGEST_PATH, |_| self.text);
+        let path = cut(path, text);
+        let detail = cut(&detail, text - path.len());
         let entry = AuditEntry {
             ts_ms: unix_now_ms(),
             actor: actor.to_string(),
             role,
             method: method.to_string(),
             action: audit_action(method),
-            path: match role {
-                Some(_) => path.to_string(),
-                None => path.chars().take(LONGEST_PATH).collect(),
-            },
+            path: path.to_string(),
             peer: peer.to_string(),
-            detail: detail.clone(),
+            detail: detail.to_string(),
             status,
         };
         let ring = match role {
@@ -367,7 +370,7 @@ impl AuditLog {
         // Diagnostic POSTs change nothing. Logging them as changes would add hundreds of lines per
         // investigation and bury the real changes; the audit log above already has them.
         if is_state_changing_request(method, path) || status >= 400 {
-            let detail: Option<&str> = (!detail.is_empty()).then_some(detail.as_str());
+            let detail = (!detail.is_empty()).then_some(detail);
             if status >= 400 {
                 // Failures are logged on the 1st, 2nd, 4th, ... occurrence with the count, so one
                 // client retrying a wrong token many times a second does not flood the log.

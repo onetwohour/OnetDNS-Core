@@ -2,8 +2,10 @@
 //! set of engine parts.
 
 use std::collections::{BinaryHeap, HashSet};
-use std::io::BufReader;
+use std::io::{self, BufReader};
 use std::path::Path;
+
+use onetdns_core::memory;
 
 use super::file::{open_validated_list_file, read_list, RulesDigest};
 use super::place::{apply_badfilter, plain_set, Accum, Kind, Placement, Slot};
@@ -41,19 +43,29 @@ impl ListSet {
 impl ParsedList {
     pub(crate) fn parse(
         allow: bool,
-        read: impl FnOnce(&mut dyn FnMut(&str)) -> std::io::Result<()>,
-    ) -> std::io::Result<Self> {
+        room: usize,
+        read: impl FnOnce(&mut dyn FnMut(&str)) -> io::Result<()>,
+    ) -> io::Result<Option<Self>> {
         let mut acc = Accum {
             defer_others: true,
             ..Accum::new()
         };
         let mut other_lines = Vec::new();
+        let mut lines_held = 0;
         read(&mut |line| {
+            if acc.domains_held + lines_held > room {
+                return;
+            }
             parse_line(line, &mut acc, allow);
             if std::mem::take(&mut acc.deferred_line) {
-                other_lines.push(line.trim().to_string());
+                let line = line.trim().to_string();
+                lines_held += memory::queue_entry_bytes::<String>() + line.len();
+                other_lines.push(line);
             }
         })?;
+        if acc.domains_held + lines_held > room {
+            return Ok(None);
+        }
         let mut parts = acc.parts;
         let mut sets = Vec::new();
         for kind in Kind::ALL {
@@ -74,46 +86,54 @@ impl ParsedList {
         for (types, mut set) in parts.typed_allow_except {
             sets.push((Slot::TypedAllowExcept(types), ListSet::take(&mut set)));
         }
-        Ok(Self {
+        Ok(Some(Self {
             sets,
             other_lines,
             report: parts.report,
-        })
+        }))
+    }
+
+    pub(super) fn held(&self) -> usize {
+        let sets = self.sets.iter();
+        let names: usize = sets
+            .map(|(_, set)| set.exact.held() + set.suffix.held())
+            .sum();
+        let lines: usize = self.other_lines.iter().map(String::capacity).sum();
+        names
+            + lines
+            + self.sets.capacity() * size_of::<(Slot, ListSet)>()
+            + self.other_lines.capacity() * size_of::<String>()
     }
 }
 
-/// `label` names the kind of list in errors.
 pub(super) fn load_list(
     path: &Path,
     allow: bool,
     label: &str,
+    room: usize,
     store: &mut Option<&mut dyn ParsedListStore>,
-) -> std::io::Result<ParsedList> {
+) -> io::Result<Option<ParsedList>> {
     let mut digest = store.is_some().then(|| RulesDigest::new(allow));
-    let file = open_validated_list_file(path, digest.as_mut()).map_err(|error| {
-        std::io::Error::new(
+    let failed = |error: io::Error| {
+        let path = path.display();
+        io::Error::new(
             error.kind(),
-            format!(
-                "Could not read or validate {label} '{}': {error}",
-                path.display()
-            ),
+            format!("Could not read {label} '{path}': {error}"),
         )
-    })?;
+    };
+    let file = open_validated_list_file(path, digest.as_mut()).map_err(failed)?;
     let digest = digest.map(RulesDigest::finish);
     if let (Some(store), Some(digest)) = (store.as_deref_mut(), &digest) {
         if let Some(list) = store.load(digest) {
-            return Ok(list);
+            return Ok((list.held() <= room).then_some(list));
         }
     }
-    let list = ParsedList::parse(allow, |on_line| read_list(BufReader::new(file), on_line))
-        .map_err(|error| {
-            std::io::Error::new(
-                error.kind(),
-                format!("Could not read {label} '{}': {error}", path.display()),
-            )
-        })?;
-    if let (Some(store), Some(digest)) = (store.as_deref_mut(), &digest) {
-        store.save(digest, &list);
+    let list = ParsedList::parse(allow, room, |on_line| {
+        read_list(BufReader::new(file), on_line)
+    })
+    .map_err(failed)?;
+    if let (Some(store), Some(digest), Some(list)) = (store.as_deref_mut(), &digest, &list) {
+        store.save(digest, list);
     }
     Ok(list)
 }
@@ -126,8 +146,8 @@ pub(super) fn combine(
     extra_block: &[&str],
     extra_allow: &[&str],
     stop: &dyn Fn() -> bool,
-    tail: impl FnOnce(&mut EngineParts) -> std::io::Result<()>,
-) -> std::io::Result<EngineParts> {
+    tail: impl FnOnce(&mut EngineParts) -> io::Result<()>,
+) -> io::Result<EngineParts> {
     let mut acc = Accum::new();
     let mut slots: Vec<(Slot, Vec<(u32, ListSet)>)> = Vec::new();
     for (name, allow, list) in lists {

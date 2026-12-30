@@ -7,7 +7,7 @@ use onetdns_core::{BlockResponse, CnameTarget, FilterVerdict, RewriteTarget};
 
 use super::codec::{
     decode_name, decode_option, decode_rdata, decode_strings, decode_vec, encode_name,
-    encode_option, encode_rdata, encode_strings, encode_vec, Decoder, Encoder, MAX_ITEMS,
+    encode_option, encode_rdata, encode_strings, encode_vec, Decoder, Encoder,
 };
 use super::CacheError;
 use crate::compact::DecodeInput;
@@ -36,7 +36,7 @@ pub(super) fn encode_rewrite_set(w: &mut Encoder<'_>, set: &RewriteSet) -> Resul
     encode_rewrite_map(w, &set.suffix)?;
     let mut rules: Vec<_> = set.rules.iter().collect();
     rules.sort_unstable_by(|left, right| left.0.cmp(right.0));
-    w.len(rules.len(), MAX_ITEMS)?;
+    w.len(rules.len())?;
     for (domain, rewrites) in rules {
         w.string(domain)?;
         encode_vec(w, rewrites, encode_rewrite)?;
@@ -95,7 +95,7 @@ fn encode_rewrite_map(
 ) -> Result<(), CacheError> {
     let mut entries: Vec<_> = map.iter().collect();
     entries.sort_unstable_by(|left, right| left.0.cmp(right.0));
-    w.len(entries.len(), MAX_ITEMS)?;
+    w.len(entries.len())?;
     for (domain, rewrite) in entries {
         w.string(domain)?;
         encode_rewrite(w, rewrite)?;
@@ -155,7 +155,7 @@ pub(super) fn encode_local_zones(
 ) -> Result<(), CacheError> {
     let mut entries: Vec<_> = set.iter().collect();
     entries.sort_unstable_by(|left, right| left.0.cmp(right.0));
-    w.len(entries.len(), MAX_ITEMS)?;
+    w.len(entries.len())?;
     for (zone, action) in entries {
         w.string(zone)?;
         match action {
@@ -170,7 +170,7 @@ pub(super) fn encode_local_zones(
                 w.u8(4);
                 let mut names: Vec<_> = data.iter().collect();
                 names.sort_unstable_by(|left, right| left.0.cmp(right.0));
-                w.len(names.len(), MAX_ITEMS)?;
+                w.len(names.len())?;
                 for (name, target) in names {
                     w.string(name)?;
                     encode_rewrite_target(w, target)?;

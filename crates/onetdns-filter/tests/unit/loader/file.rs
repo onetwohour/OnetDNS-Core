@@ -19,20 +19,21 @@ fn invalid_utf8_file_is_rejected_before_any_rule_is_applied() {
 }
 
 #[test]
-fn oversized_rule_line_is_rejected_before_any_rule_is_applied() {
-    let dir = ScratchDir::new();
-    let path = dir.join("filter-oversized-line.list");
-    let mut contents = b"||partial.example^\n".to_vec();
-    contents.resize(contents.len() + MAX_LINE_BYTES as usize + 1, b'a');
-    std::fs::write(&path, contents).unwrap();
-    let result = load_parts(
-        std::slice::from_ref(&path),
-        &[] as &[std::path::PathBuf],
-        &[],
-        &[],
+fn a_list_is_read_up_to_its_limit_and_refused_past_it() {
+    let list = "||first.example^\n||second.example^";
+    let read = |max: usize| {
+        let mut lines = Vec::new();
+        read_list_within(list.as_bytes(), max as u64, |line| {
+            lines.push(line.to_string())
+        })
+        .map(|()| lines)
+    };
+    assert_eq!(
+        read(list.len()).unwrap(),
+        ["||first.example^\n", "||second.example^"]
     );
-
-    assert!(result.is_err());
+    let error = read(list.len() - 1).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
 }
 
 #[test]

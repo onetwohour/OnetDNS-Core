@@ -389,11 +389,12 @@ fn ddns_keeps_the_zone_digest_the_next_load_checks() {
         ),
         "digest.test",
     )
-    .unwrap();
+    .unwrap()
+    .into_records();
     onetdns_dnssec::refresh_zonemd(&mut records);
-    let text = onetdns_authority::Zone::from_records(records)
-        .unwrap()
-        .to_master_file();
+    let text = crate::zones::testing::master_text(
+        &onetdns_authority::Zone::from_records(records).unwrap(),
+    );
     let (store, srv, file) = ddns_server(&text, "digest.test");
     let mut settings = (*srv.authority.load()).clone();
     settings.zonemd = crate::zones::ZonemdPolicy::of(&onetdns_config::Config {

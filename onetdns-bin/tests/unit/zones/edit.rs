@@ -32,30 +32,24 @@ fn failed_zone_persistence_keeps_store_and_ixfr_journal_unchanged() {
 }
 
 #[test]
-fn a_change_is_not_saved_to_a_file_its_source_could_not_read_back() {
+fn a_zone_text_with_no_room_for_reading_it_back_is_refused() {
     let dir = ScratchDir::new();
-    use onetdns_proto::Name;
-
-    let mut records = onetdns_authority::parse_records(
-        "$ORIGIN big.test.\n@ IN SOA ns admin 1 300 60 86400 60\n@ IN NS ns\nns IN A 192.0.2.1\n",
-        "big.test",
-    )
-    .unwrap();
-    // The text writes each of these bytes as a four-character escape.
-    let strings = vec![vec![0u8; 255]; 255];
-    let owners = onetdns_authority::budget::ZONE_BYTES / (4 * 255 * 255) + 1;
-    for owner in 0..owners {
-        let name = Name::from_str(&format!("t{owner}.big.test")).unwrap();
-        records.push(Record::new(name, 60, RData::Txt(strings.clone())));
-    }
-    let path = dir.join("too-big.zone");
-    let zone = kept_in(Zone::from_records(records).unwrap(), &path);
-    let error = persist_zone(None, zone, false).err();
-    assert!(
-        matches!(&error, Some(ChangeError::Invalid(error)) if error.contains("size limit")),
-        "원본이 다시 읽지 못할 크기의 영역을 저장했습니다: {error:?}"
+    let mut file = std::fs::File::create(dir.join("room.zone")).unwrap();
+    let zone = tiny_zone("room.test", 1);
+    let length = crate::zones::testing::master_text(&zone).len();
+    let share = |limit: usize| Share::new(Arc::new(onetdns_core::memory::Budget::new(limit)));
+    let small = write_zone_text(&zone, false, &mut file, &share(length - 1));
+    assert_eq!(
+        small.map_err(|error| error.to_string()),
+        Err(budget::no_room())
     );
-    assert!(!path.exists(), "다시 읽지 못할 파일을 남겼습니다");
+    let mut file = std::fs::File::create(dir.join("room.zone")).unwrap();
+    let digest = write_zone_text(&zone, false, &mut file, &share(length)).unwrap();
+    let written = std::fs::read(dir.join("room.zone")).unwrap();
+    assert_eq!(
+        (written.len(), digest),
+        (length, SourceDigest::of(&written))
+    );
 }
 
 #[cfg(unix)]
@@ -179,7 +173,8 @@ fn a_zone_signed_elsewhere_changes_only_whole_and_as_given() {
     let served = || zones.store.load().zones().next().unwrap().clone();
 
     let mut added = zone_records_without_closing_soa(&served());
-    added.extend(onetdns_authority::parse_records("new IN A 192.0.2.2\n", "ext.test").unwrap());
+    let new = onetdns_authority::parse_records("new IN A 192.0.2.2\n", "ext.test").unwrap();
+    added.extend(new.into_records());
     assert!(matches!(
         apply(&zones, &Zone::from_records(added).unwrap()),
         Err(ChangeError::Refused(_))

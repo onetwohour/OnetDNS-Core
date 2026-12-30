@@ -7,6 +7,8 @@ use std::net::{SocketAddr, UdpSocket};
 use std::sync::OnceLock;
 use std::time::Duration;
 
+use onetdns_proto::wire::MAX_DNS_WIRE_LEN;
+
 /// Once its server stops, a query the server already read is answered within this or dropped.
 pub const DRAIN_LIMIT: Duration = Duration::from_secs(1);
 
@@ -60,7 +62,7 @@ pub(crate) fn leave_port(socket: &UdpSocket) -> bool {
 /// Hands `read` the next datagram, in a buffer the thread keeps.
 pub fn receive<T>(socket: &UdpSocket, read: impl FnOnce(&[u8], SocketAddr) -> T) -> io::Result<T> {
     thread_local! {
-        static BUFFER: RefCell<Vec<u8>> = RefCell::new(vec![0; 65_535]);
+        static BUFFER: RefCell<Vec<u8>> = RefCell::new(vec![0; MAX_DNS_WIRE_LEN]);
     }
     BUFFER.with_borrow_mut(|buffer| {
         let (len, from) = socket.recv_from(buffer)?;

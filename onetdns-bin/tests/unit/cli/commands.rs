@@ -64,8 +64,8 @@ fn answer_types_read_back_as_query_types() {
         "a.test. 60 IN HTTPS 1 . alpn=h2",
         "a.test. 60 IN TYPE65280 \\# 2 abcd",
     ] {
-        resp.answers
-            .extend(onetdns_authority::parse_records(&format!("{text}\n"), ".").unwrap());
+        let record = onetdns_authority::parse_records(&format!("{text}\n"), ".").unwrap();
+        resp.answers.extend(record.into_records());
     }
     let printed = answer_text(&resp);
     let types: Vec<&str> = printed

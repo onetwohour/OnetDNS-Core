@@ -141,6 +141,24 @@ fn room_the_allocator_refuses_is_not_paid_for() {
 }
 
 #[test]
+fn reserved_items_are_paid_for_by_their_size() {
+    let budget = Arc::new(Budget::new(100));
+    let share = Share::new(budget.clone());
+    let mut items: Vec<u64> = Vec::new();
+    for len in 1..=8 {
+        assert!(share.reserve(&mut items, 1, usize::MAX));
+        items.push(len);
+        assert_eq!(share.held(), items.capacity() * size_of::<u64>());
+    }
+    assert!(
+        !share.reserve(&mut items, 5, usize::MAX),
+        "13개가 차지할 104바이트를 100바이트 예산에서 내줬습니다"
+    );
+    assert_eq!(share.held(), items.capacity() * size_of::<u64>());
+    assert!(!share.reserve(&mut items, usize::MAX, usize::MAX));
+}
+
+#[test]
 fn a_share_past_the_room_left_grows_only_within_its_part() {
     let budget = Arc::new(Budget::new(100));
     let large = Share::new(budget.clone());

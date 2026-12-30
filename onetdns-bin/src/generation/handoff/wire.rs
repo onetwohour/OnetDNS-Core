@@ -6,6 +6,7 @@ use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::time::{Duration, Instant};
 
+use onetdns_core::memory;
 use zeroize::Zeroizing;
 
 use super::{
@@ -38,8 +39,6 @@ pub(crate) const PROTOCOL: u32 = 1;
 
 /// Kind, payload length, and socket count.
 const HEADER: usize = 9;
-const MAX_PAYLOAD: usize = 1 << 28;
-const MAX_FDS: usize = 4096;
 /// A peer that stops reading for this long is treated as gone.
 const SEND_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -73,8 +72,18 @@ impl Frame {
     }
 }
 
+/// Lengths go in 32 bits.
+fn max_frame() -> usize {
+    memory::configured().min(u32::MAX as usize)
+}
+
+fn fits(payload: usize, sockets: usize) -> bool {
+    let each = sys::ATTACHED.max(size_of::<Passed>());
+    payload.saturating_add(sockets.saturating_mul(each)) <= max_frame()
+}
+
 pub(crate) fn send(stream: &Stream, frame: &Frame) -> io::Result<()> {
-    if frame.payload.len() > MAX_PAYLOAD || frame.fds.len() > MAX_FDS {
+    if !fits(frame.payload.len(), frame.fds.len()) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "The handoff message is too large",
@@ -130,7 +139,7 @@ impl FrameReader {
         loop {
             if self.payload.is_none() && self.filled == HEADER {
                 let length = self.declared(1) as usize;
-                if length > MAX_PAYLOAD || self.declared(5) as usize > MAX_FDS {
+                if !fits(length, self.declared(5) as usize) {
                     return Err(LinkError::Unreadable);
                 }
                 self.payload = Some(Zeroizing::new(vec![0u8; length]));
@@ -358,7 +367,7 @@ fn decode_sockets(frame: Frame) -> Result<SocketPool, LinkError> {
 
 /// Bytes a release frame holding `carried` has left.
 pub(super) fn room(carried: &Carried) -> usize {
-    MAX_PAYLOAD.saturating_sub(encode_released(carried).payload.len())
+    max_frame().saturating_sub(encode_released(carried).payload.len())
 }
 
 fn encode_released(carried: &Carried) -> Frame {

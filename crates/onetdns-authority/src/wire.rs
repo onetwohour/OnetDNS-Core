@@ -1,117 +1,14 @@
-//! The allocation-free UDP path: exact A and AAAA answers and a flat zone's absence answers,
-//! written straight to the wire.
+//! The allocation-free UDP path for A and AAAA, written straight to the wire.
 
-use onetdns_proto::name::parent_canonical_key;
 use onetdns_proto::{DnsClass, RData, Record, RecordType, Writer};
 
-use super::layout::{
-    stored_rrset, StoredRecord, NAME_EXISTS, NAME_HAS_DNAME, NAME_HAS_WILDCARD, STORED_TAG_A,
-    STORED_TAG_AAAA,
-};
+use super::layout::{stored_rrset, StoredRecord, STORED_TAG_A, STORED_TAG_AAAA};
+use super::query::Found;
 use super::store::ZoneStore;
 use super::Zone;
 
-/// What the allocation-free path can conclude for a missing name or type. Fallback means it cannot
-/// answer, and the caller takes the structured path.
-enum SimpleAbsent<'a> {
-    NxDomain,
-    NoData,
-    Wildcard(&'a [StoredRecord]),
-    Dname(&'a Record),
-    Fallback,
-}
-
-impl Zone {
-    /// Absence check for the allocation-free path. A flat zone is NXDOMAIN at once; otherwise it
-    /// walks ancestors for DNAME and wildcard branches, DNAME first, since a DNAME match makes
-    /// wildcards irrelevant. No wildcard branch means a definite NXDOMAIN. The wildcard name is
-    /// built in a stack buffer, since the asterisk label is always 2 bytes. Fallback when it cannot
-    /// decide.
-    fn simple_absent_for_key(&self, canonical_qname: &[u8]) -> SimpleAbsent<'_> {
-        if self.simple_nxdomain {
-            return SimpleAbsent::NxDomain;
-        }
-
-        let qname_flags = self.name_flag(canonical_qname);
-        if qname_flags & NAME_HAS_DNAME != 0 {
-            return SimpleAbsent::Fallback;
-        }
-        if qname_flags & NAME_EXISTS != 0 {
-            return SimpleAbsent::NoData;
-        }
-
-        let Some(mut key) = parent_canonical_key(canonical_qname) else {
-            return SimpleAbsent::Fallback;
-        };
-        let origin_len = self.origin.as_uncompressed_wire().len();
-        let mut has_wildcard_branch = false;
-        loop {
-            let flags = self.name_flag(key);
-            if flags != 0 {
-                if flags & NAME_HAS_DNAME != 0 {
-                    let Some(record) = self.records_for_key(key).and_then(|records| {
-                        records.iter().find_map(|record| {
-                            (record.rtype() == RecordType::DNAME)
-                                .then(|| record.full(&self.other_arena))
-                                .flatten()
-                        })
-                    }) else {
-                        return SimpleAbsent::Fallback;
-                    };
-                    return SimpleAbsent::Dname(record);
-                }
-                has_wildcard_branch |= flags & NAME_HAS_WILDCARD != 0;
-            }
-            if key.len() <= origin_len {
-                break;
-            }
-            let Some(parent) = parent_canonical_key(key) else {
-                break;
-            };
-            key = parent;
-        }
-
-        if !has_wildcard_branch {
-            return SimpleAbsent::NxDomain;
-        }
-
-        let mut key = canonical_qname;
-        let closest_encloser = loop {
-            if self.records.contains_key(key) || self.name_flag(key) & NAME_EXISTS != 0 {
-                break key;
-            }
-            let Some(parent) = parent_canonical_key(key) else {
-                return SimpleAbsent::Fallback;
-            };
-            key = parent;
-        };
-        let Some(wildcard_len) = closest_encloser
-            .len()
-            .checked_add(2)
-            .filter(|len| *len <= 255)
-        else {
-            return SimpleAbsent::Fallback;
-        };
-        let mut wildcard = [0u8; 255];
-        wildcard[0] = 1;
-        wildcard[1] = b'*';
-        wildcard[2..wildcard_len].copy_from_slice(closest_encloser);
-        match self.records_for_key(&wildcard[..wildcard_len]) {
-            Some(records) => SimpleAbsent::Wildcard(records),
-            None => SimpleAbsent::NxDomain,
-        }
-    }
-}
-
 impl ZoneStore {
-    /// Writes the answer straight to the wire without assembling a response. Only A and AAAA
-    /// answers and absence answers from flat zones take this path; anything else returns false for
-    /// the structured path.
-    ///
-    /// Must fail closed: EDNS options, additional records, delegation, DNSSEC, or any feature that
-    /// changes the answer must keep a query off this path. These checks and the caller's fast-path
-    /// gate hold that line together. Returns true only when it wrote a response; on false the
-    /// buffer is untouched.
+    /// False, with `out` untouched, for a query the structured path must answer.
     pub fn write_simple_response(
         &self,
         canonical_qname: &[u8],
@@ -130,20 +27,14 @@ impl ZoneStore {
         if zone.has_delegations {
             return false;
         }
-        let Some(records) = zone.records_for_key(canonical_qname) else {
-            return match zone.simple_absent_for_key(canonical_qname) {
-                SimpleAbsent::NxDomain => Self::write_negative_response(zone, request, 3, out),
-                SimpleAbsent::NoData => Self::write_negative_response(zone, request, 0, out),
-                SimpleAbsent::Wildcard(records) => {
-                    Self::write_address_response(zone, records, request, out)
-                }
-                SimpleAbsent::Dname(record) => {
-                    Self::write_external_dname_response(zone, record, canonical_qname, request, out)
-                }
-                SimpleAbsent::Fallback => false,
-            };
-        };
-        Self::write_address_response(zone, records, request, out)
+        match zone.find(canonical_qname) {
+            Found::Records([]) => Self::write_negative_response(zone, request, 0, out),
+            Found::Records(records) => Self::write_address_response(zone, records, request, out),
+            Found::Dname(record) => {
+                Self::write_external_dname_response(zone, record, canonical_qname, request, out)
+            }
+            Found::Nothing => Self::write_negative_response(zone, request, 3, out),
+        }
     }
 
     /// RFC 6891 requires an OPT in the response when the request had one. Queries on this path
@@ -226,7 +117,7 @@ impl ZoneStore {
                 16,
                 |record, answer| {
                     debug_assert_eq!(record.tag(), STORED_TAG_AAAA);
-                    let Some(address) = zone.aaaa_arena.get(record.payload as usize) else {
+                    let Some(address) = zone.addresses.get(record.payload as usize) else {
                         return false;
                     };
                     answer[12..28].copy_from_slice(&address.octets());

@@ -1,6 +1,8 @@
 use super::*;
 use onetdns_core::test_scratch::ScratchDir;
 
+use crate::zones::testing::master_text;
+
 #[test]
 /// A copy is as old as its last check of that serial, whether the transfer that saved it or a
 /// later check recorded it.
@@ -71,12 +73,6 @@ fn a_saved_copy_reads_back_as_the_zone_and_nothing_else() {
     let zone = onetdns_authority::parse_zone(&text, "saved.test").unwrap();
     save_secondary_cache(&path, &zone, unix_now()).unwrap();
     let saved = std::fs::read(&path).unwrap();
-    assert!(
-        saved.len() <= zone.footprint(),
-        "저장한 사본({})이 영역이 메모리에서 차지하는 크기({})보다 큽니다",
-        saved.len(),
-        zone.footprint()
-    );
     let (given, read) = (
         zone.axfr_records(),
         read_saved(&path).unwrap().axfr_records(),
@@ -106,7 +102,7 @@ fn a_saved_copy_reads_back_as_the_zone_and_nothing_else() {
             saved[..saved.len() - 5].to_vec(),
         ),
         ("끝 뒤에 바이트가 더 있는 사본", [&saved[..], &[0]].concat()),
-        ("텍스트로 저장한 사본", zone.to_master_file().into_bytes()),
+        ("텍스트로 저장한 사본", master_text(&zone).into_bytes()),
     ] {
         std::fs::write(&path, bytes).unwrap();
         assert!(read_saved(&path).is_err(), "{case}을 영역으로 읽었습니다");

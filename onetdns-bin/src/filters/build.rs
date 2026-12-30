@@ -1,14 +1,12 @@
 //! Builds the filter engine from every rule source, and checks a config for what a build would
 //! reject.
 
-use std::io::Read;
-use std::path::Path;
 use std::time::SystemTime;
 
 use onetdns_config::{parse_hhmm, Config};
 use onetdns_filter::services::{self, Catalog, Service};
 use onetdns_filter::{
-    BlockEngine, ClientPolicy, EngineParts, ParsedListStore, SubscriptionSource, MAX_LIST_BYTES,
+    BlockEngine, ClientPolicy, EngineParts, NoRoom, ParsedListStore, SubscriptionSource,
 };
 
 use super::compiled_cache::{
@@ -16,7 +14,7 @@ use super::compiled_cache::{
     ParsedListDir,
 };
 use super::config_rules::merge_config_filters;
-use super::sources::{self, Kind, ListCopy, SourceStore};
+use super::sources::{self, Kind, ListCopy, Source, SourceStore};
 use crate::native;
 use crate::native::config::{days_mask, map_block};
 
@@ -56,10 +54,10 @@ pub(crate) struct BuiltFilter {
     pub(super) engine: BlockEngine,
     /// Whether it was built inside a `service_schedule` window.
     pub(super) services_paused: bool,
+    pub(super) left_out: Vec<(Source, String)>,
 }
 
-/// Compiles every rule source into one engine, so the query path takes no lock and does not
-/// allocate. `stop` is asked between lists and sets; true abandons the build.
+/// Leaves out the largest downloads that do not fit: no list server may stop DNS.
 pub(crate) fn build_filter(
     config: &Config,
     store: &SourceStore,
@@ -76,27 +74,45 @@ pub(crate) fn build_filter(
             .collect()
     };
     let policies = client_policies(config, &catalog, services_paused)?;
-    let lists = store.copies(sources::active(config));
-    let parts = compiled_parts(config, &service_rules, &lists, store.dir(), stop)?;
+    let mut lists = store.copies(sources::active(config));
+    let mut left_out = Vec::new();
+    let parts = loop {
+        let error = match compiled_parts(config, &service_rules, &lists, store, stop) {
+            Ok(parts) => break parts,
+            Err(error) => error,
+        };
+        let largest = NoRoom::of(&error)
+            .and_then(|no_room| no_room.subscription)
+            .and_then(|at| {
+                let is_blocklist = |list: &ListCopy| list.source.kind == Kind::Blocklist;
+                let mut blocklists = (0..lists.len()).filter(|&at| is_blocklist(&lists[at]));
+                blocklists.nth(at)
+            })
+            .ok_or_else(|| error.to_string())?;
+        left_out.push((lists.remove(largest).source, error.to_string()));
+    };
     let engine = BlockEngine::new(parts, map_block(config))
         .with_clients(policies)
         .with_hit_tracking(config.track_rule_hits);
     Ok(BuiltFilter {
         engine,
         services_paused,
+        left_out,
     })
 }
 
-/// The rules of the lists and of the config, read from the cache in `dir` while that still matches.
 fn compiled_parts(
     config: &Config,
     service_rules: &[String],
     lists: &[ListCopy],
-    dir: Option<&Path>,
+    store: &SourceStore,
     stop: &dyn Fn() -> bool,
-) -> Result<EngineParts, String> {
-    let Some(dir) = dir else {
-        return compile(config, service_rules, lists, None, stop);
+) -> std::io::Result<EngineParts> {
+    let compile = |parsed: Option<&mut dyn ParsedListStore>| {
+        compile(config, service_rules, lists, store.room(), parsed, stop)
+    };
+    let Some(dir) = store.dir() else {
+        return compile(None);
     };
     let cache = dir.join("compiled-filter.bin");
     let fingerprint = compiled_filter_fingerprint(config, service_rules, lists);
@@ -105,7 +121,7 @@ fn compiled_parts(
         return Ok(parts);
     }
     let mut parsed_lists = ParsedListDir::new(dir.join("parsed-lists"));
-    let mut parts = compile(config, service_rules, lists, Some(&mut parsed_lists), stop)?;
+    let mut parts = compile(Some(&mut parsed_lists))?;
     parsed_lists.remove_unused();
     save_compiled_filter_cache(&cache, &mut parts, fingerprint);
     Ok(parts)
@@ -115,9 +131,10 @@ fn compile(
     config: &Config,
     service_rules: &[String],
     lists: &[ListCopy],
+    room: usize,
     parsed_lists: Option<&mut dyn ParsedListStore>,
     stop: &dyn Fn() -> bool,
-) -> Result<EngineParts, String> {
+) -> std::io::Result<EngineParts> {
     let of_kind = |kind| lists.iter().filter(move |list| list.source.kind == kind);
     let subscriptions: Vec<SubscriptionSource<'_>> = of_kind(Kind::Blocklist)
         .map(|list| SubscriptionSource {
@@ -132,6 +149,7 @@ fn compile(
         &config.blocklists,
         &config.allowlists,
         &subscriptions,
+        room,
         &block_rules,
         &allow_rules,
         parsed_lists,
@@ -146,16 +164,11 @@ fn compile(
             )
             .map_err(std::io::Error::other)?;
             for feed in of_kind(Kind::Rpz) {
-                let mut text = String::new();
-                feed.open()?
-                    .take(MAX_LIST_BYTES)
-                    .read_to_string(&mut text)?;
-                onetdns_filter::parse_rpz_text(&text, parts);
+                onetdns_filter::read_rpz_list(feed.open()?, parts)?;
             }
             Ok(())
         },
     )
-    .map_err(|error| error.to_string())
 }
 
 fn client_policies(

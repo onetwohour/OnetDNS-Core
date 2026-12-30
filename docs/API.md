@@ -605,7 +605,7 @@ Request body (`application/json`):
 
 | Status | Response |
 |---|---|
-| 200 | {lists:[{url,title,enabled,rules,updated_unix,preset?,error?}],count,block_domains}. preset is safe_browsing or parental_control, and error says why the last download failed. A list without a usable copy has 0 rules |
+| 200 | {lists:[{url,title,enabled,rules,updated_unix,preset?,error?}],count,block_domains}. preset is safe_browsing or parental_control, and error says why the last download failed or, for a list there is no memory for, why its rules do not apply. A list without a usable copy has 0 rules |
 
 #### `POST /v1/filter/subscriptions`
 

@@ -48,13 +48,26 @@ fn the_server_starts_without_a_list_whose_copy_is_unusable() {
     for entry in std::fs::read_dir(&lists).unwrap().flatten() {
         if entry.path().extension().is_some_and(|name| name == "list") {
             let mut text = std::fs::read(entry.path()).unwrap();
-            text.extend(std::iter::repeat_n(b'a', 1024 * 1024 + 1));
+            text.push(0xff);
             std::fs::write(entry.path(), text).unwrap();
         }
     }
     let (state, cleanup) = started(&dir, &config);
     assert!(blocks(&state, "own.example"));
     assert!(!blocks(&state, "listed.example"));
+    cleanup.shutdown_and_join();
+}
+
+#[test]
+fn the_status_of_a_list_follows_the_engine_in_use() {
+    let dir = ScratchDir::new();
+    let (state, cleanup) = started(&dir, "");
+    let source = Source::blocklist(URL);
+    let mut built = build_filter(&Config::default(), &state.sources, &|| false).unwrap();
+    built.left_out.push((source.clone(), "no room".to_string()));
+    state.install(built);
+    let status = state.sources.status(&source);
+    assert_eq!(status.left_out.as_deref(), Some("no room"));
     cleanup.shutdown_and_join();
 }
 

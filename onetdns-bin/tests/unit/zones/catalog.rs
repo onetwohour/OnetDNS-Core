@@ -254,10 +254,10 @@ fn the_publisher_follows_zones_that_come_and_go() {
         .lock_recover()
         .journals
         .get(&n("catalog.test").canonical_key())
-        .and_then(|journal| journal.ixfr_records(stale_serial, &catalog.axfr_records()[0]));
+        .and_then(|journal| journal.ixfr_records(stale_serial, catalog.soa_record()));
     let node = format!("{}.zones.catalog.test", catalog_member_id(&n("b.test")));
     assert!(
-        ixfr.is_some_and(|records| records.contains(&ptr(&node, "b.test"))),
+        ixfr.is_some_and(|mut records| records.any(|record| record == ptr(&node, "b.test"))),
         "옛 serial 에서 받을 IXFR 차분이 없습니다"
     );
 

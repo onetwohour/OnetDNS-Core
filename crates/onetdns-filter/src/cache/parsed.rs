@@ -3,14 +3,15 @@
 
 use std::io::{Read, Seek, SeekFrom, Write};
 
+use onetdns_core::memory;
 use onetdns_proto::RecordType;
 
 use super::codec::{
     decode_record_types, decode_report, decode_strings, encode_record_types, encode_report,
-    encode_strings, Decoder, Encoder, MAX_ITEMS,
+    encode_strings, Decoder, Encoder,
 };
 use super::seal::{open_sealed, seal, PayloadStream, HEADER_BYTES};
-use super::{CacheError, CacheWriteError, MAX_CACHE_BYTES};
+use super::{CacheError, CacheWriteError};
 use crate::compact::DecodeInput;
 use crate::loader::{Kind, ListSet, ParsedList, Slot};
 use crate::table::KeyRun;
@@ -61,12 +62,11 @@ pub fn read_parsed_list(
 fn encode_parsed_list(w: &mut Encoder<'_>, list: &ParsedList) -> Result<(), CacheError> {
     encode_report(w, &list.report)?;
     encode_strings(w, &list.other_lines)?;
-    w.len(list.sets.len(), MAX_ITEMS)?;
-    let mut budget = MAX_CACHE_BYTES;
+    w.len(list.sets.len())?;
     for (slot, set) in &list.sets {
         encode_slot(w, slot)?;
-        encode_names(w, &set.exact, &mut budget)?;
-        encode_names(w, &set.suffix, &mut budget)?;
+        encode_names(w, &set.exact)?;
+        encode_names(w, &set.suffix)?;
     }
     Ok(())
 }
@@ -74,9 +74,9 @@ fn encode_parsed_list(w: &mut Encoder<'_>, list: &ParsedList) -> Result<(), Cach
 fn decode_list_payload(r: &mut Decoder<impl DecodeInput>) -> Result<ParsedList, CacheError> {
     let report = decode_report(r)?;
     let other_lines = decode_strings(r)?;
-    let set_count = r.len(MAX_ITEMS)?;
+    let set_count = r.count(1)?;
     let mut sets: Vec<(Slot, ListSet)> = Vec::new();
-    let mut budget = MAX_CACHE_BYTES;
+    let mut room = memory::configured();
     for _ in 0..set_count {
         let slot = decode_slot(r)?;
         if sets.iter().any(|(known, _)| *known == slot) {
@@ -84,8 +84,8 @@ fn decode_list_payload(r: &mut Decoder<impl DecodeInput>) -> Result<ParsedList, 
                 "Compiled filter cache has a duplicate domain set",
             ));
         }
-        let exact = decode_names(r, &mut budget)?;
-        let suffix = decode_names(r, &mut budget)?;
+        let exact = decode_names(r, &mut room)?;
+        let suffix = decode_names(r, &mut room)?;
         sets.push((slot, ListSet { exact, suffix }));
     }
     Ok(ParsedList {
@@ -150,16 +150,9 @@ fn decode_slot(r: &mut Decoder<impl DecodeInput>) -> Result<Slot, CacheError> {
     }
 }
 
-/// Each name is stored as the length of the suffix it shares with the previous one and the bytes
-/// in front of it; sorted by reversed bytes, neighbors share most of their suffix. `budget` bounds
-/// the bytes of every name in the file together.
-fn encode_names(w: &mut Encoder<'_>, run: &KeyRun, budget: &mut usize) -> Result<(), CacheError> {
-    let bytes: usize = run.names().map(str::len).sum();
-    *budget = budget
-        .checked_sub(bytes)
-        .ok_or(CacheError::new("Compiled filter cache is too large"))?;
-    w.len(run.len(), u32::MAX as usize)?;
-    w.len(bytes, u32::MAX as usize)?;
+fn encode_names(w: &mut Encoder<'_>, run: &KeyRun) -> Result<(), CacheError> {
+    w.len(run.len())?;
+    w.len(run.names().map(str::len).sum())?;
     let mut previous: &[u8] = &[];
     for name in run.names() {
         let name = name.as_bytes();
@@ -178,20 +171,13 @@ fn encode_names(w: &mut Encoder<'_>, run: &KeyRun, budget: &mut usize) -> Result
     Ok(())
 }
 
-fn decode_names(
-    r: &mut Decoder<impl DecodeInput>,
-    budget: &mut usize,
-) -> Result<KeyRun, CacheError> {
-    let count = r.len(u32::MAX as usize)?;
-    let bytes = r.len(u32::MAX as usize)?;
-    *budget = budget
-        .checked_sub(bytes)
-        .ok_or(CacheError::new("Compiled filter cache is too large"))?;
-    // Every name takes at least two bytes, so a count the input cannot hold is rejected before
-    // anything is reserved for it.
-    if count > r.input.remaining() / 2 {
-        return Err(CacheError::new("Compiled filter cache is truncated"));
-    }
+/// Names repeat their suffixes, so a small file may hold far more than its size.
+fn decode_names(r: &mut Decoder<impl DecodeInput>, room: &mut usize) -> Result<KeyRun, CacheError> {
+    let count = r.count(2)?;
+    let bytes = r.u32()? as usize;
+    *room = room.checked_sub(bytes).ok_or(CacheError::new(
+        "Out of memory loading compiled filter cache entries",
+    ))?;
     let mut names: Vec<u8> = Vec::new();
     let mut offsets: Vec<u32> = Vec::new();
     names

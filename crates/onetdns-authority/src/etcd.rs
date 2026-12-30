@@ -1,16 +1,18 @@
 //! Zone source backed by etcd through its v3 JSON gateway over HTTP/1.1, instead of a gRPC stack.
 //! Every key under the prefix is one zone.
 
+use std::collections::BTreeMap;
 use std::io::Read;
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use onetdns_core::json::Json;
-use onetdns_core::memory::{Budget, Paid};
+use onetdns_core::memory::Paid;
 use onetdns_tls::TrustStore;
+use sha2::{Digest, Sha256};
 
-use crate::budget::{SourceZones, SOURCE_BYTES};
+use crate::budget::{budget, no_room, share};
 use crate::source::{HeldZones, ZoneSource};
 use crate::ZoneStore;
 
@@ -42,24 +44,19 @@ pub struct EtcdZoneSource {
     held: HeldZones<String>,
 }
 
-/// Which value each key has: a key set again moves to a later revision of the same cluster.
-#[derive(Default, PartialEq, Eq)]
-struct Revisions {
-    cluster: u64,
-    /// In the order of the answer, which etcd sorts by key.
-    keys: Vec<(String, u64)>,
-}
+#[derive(PartialEq, Eq)]
+struct Revisions([u8; 32]);
 
 impl Revisions {
-    fn of(answer: &Json) -> Result<Self, String> {
+    fn of(answer: &Json) -> Self {
         let cluster = answer.get("header");
         let cluster = cluster.map_or(0, |header| num_field(header, "cluster_id"));
-        let mut keys = Vec::new();
+        let mut digest = Sha256::new();
+        digest.update(cluster.to_be_bytes());
         for entry in entries(answer) {
-            let key = text_field(entry, "key").map_err(|error| format!("An etcd key {error}"))?;
-            keys.push((key, num_field(entry, "mod_revision")));
+            digest.update(num_field(entry, "mod_revision").to_be_bytes());
         }
-        Ok(Self { cluster, keys })
+        Self(digest.finalize().into())
     }
 }
 
@@ -191,7 +188,7 @@ impl EtcdZoneSource {
     /// redirect would lead.
     fn post(&self, url: &str, body: &str, token: Option<&str>) -> Result<Paid<Json>, HttpError> {
         let mut req = onetdns_http::post(url, Some(HTTP_TIMEOUT))
-            .budget(Arc::new(Budget::new(SOURCE_BYTES)))
+            .budget(budget().clone())
             .header("Content-Type", "application/json")
             .body_string(body)
             .no_redirects();
@@ -232,26 +229,26 @@ impl EtcdZoneSource {
 
     fn read_changes(&mut self) -> Result<Option<ZoneStore>, String> {
         if self.seen.is_some() {
-            let now = Revisions::of(&*self.range(true)?)?;
+            let now = Revisions::of(&*self.range(true)?);
             if self.seen.as_ref() == Some(&now) {
                 return Ok(None);
             }
         }
         let answer = self.range(false)?;
-        let revisions = Revisions::of(&answer)?;
-        let mut read = SourceZones::default();
-        for (entry, (key, _)) in entries(&answer).zip(&revisions.keys) {
+        let mut read = BTreeMap::new();
+        for entry in entries(&answer) {
+            let key = text_field(entry, "key").map_err(|error| format!("An etcd key: {error}"))?;
             let origin = key
                 .strip_prefix(&self.prefix)
-                .ok_or_else(|| format!("etcd returned a key outside the prefix: '{key}'"))?;
+                .ok_or_else(|| format!("etcd returned a key outside the prefix: '{}'", *key))?;
             // The prefix itself names no zone.
             if !origin.is_empty() {
                 let text = text_field(entry, "value")
-                    .map_err(|error| format!("The value of etcd key {key} {error}"))?;
-                read.push(origin.to_string(), self.held.read_row(origin, &text)?)?;
+                    .map_err(|error| format!("The value of etcd key {}: {error}", *key))?;
+                self.held.read_row(&mut read, origin, &text)?;
             }
         }
-        self.seen = Some(revisions);
+        self.seen = Some(Revisions::of(&answer));
         Ok(self.held.replace(read))
     }
 }
@@ -281,12 +278,20 @@ fn entries(answer: &Json) -> impl Iterator<Item = &Json> {
 }
 
 /// The text in a field, which etcd sends in base64 and leaves out when it is empty.
-fn text_field(entry: &Json, key: &str) -> Result<String, &'static str> {
+fn text_field(entry: &Json, key: &str) -> Result<Paid<String>, String> {
+    let share = share();
     let Some(field) = entry.get(key) else {
-        return Ok(String::new());
+        return Ok(Paid::new(String::new(), share));
     };
-    let bytes = field.as_str().and_then(b64_decode).ok_or("is not base64")?;
-    String::from_utf8(bytes).map_err(|_| "is not valid UTF-8")
+    let field = field.as_str().ok_or("not base64")?;
+    let mut bytes = Vec::new();
+    let len = field.len().div_ceil(4) * 3;
+    if !share.reserve(&mut bytes, len, len) {
+        return Err(no_room());
+    }
+    b64_decode(field, &mut bytes).ok_or("not base64")?;
+    let text = String::from_utf8(bytes).map_err(|_| "not valid UTF-8")?;
+    Ok(Paid::new(text, share))
 }
 
 /// etcd sends 64-bit numbers as strings or numbers.
@@ -334,10 +339,7 @@ impl std::fmt::Display for HttpError {
 impl From<onetdns_http::HttpError> for HttpError {
     fn from(error: onetdns_http::HttpError) -> Self {
         HttpError::Other(match error {
-            onetdns_http::HttpError::NoRoom => format!(
-                "The etcd answer exceeds the size limit ({} MiB)",
-                SOURCE_BYTES >> 20
-            ),
+            onetdns_http::HttpError::NoRoom => no_room(),
             error => format!("etcd request failed: {error}"),
         })
     }
@@ -402,8 +404,7 @@ fn b64(data: &[u8]) -> String {
     out
 }
 
-/// `None` on a character outside the alphabet.
-fn b64_decode(s: &str) -> Option<Vec<u8>> {
+fn b64_decode(s: &str, out: &mut Vec<u8>) -> Option<()> {
     fn val(c: u8) -> Option<u8> {
         match c {
             b'A'..=b'Z' => Some(c - b'A'),
@@ -414,7 +415,6 @@ fn b64_decode(s: &str) -> Option<Vec<u8>> {
             _ => None,
         }
     }
-    let mut out = Vec::new();
     let mut acc = 0u32;
     let mut bits = 0u32;
     for &c in s.as_bytes() {
@@ -428,7 +428,7 @@ fn b64_decode(s: &str) -> Option<Vec<u8>> {
             out.push((acc >> bits) as u8);
         }
     }
-    Some(out)
+    Some(())
 }
 
 #[cfg(test)]

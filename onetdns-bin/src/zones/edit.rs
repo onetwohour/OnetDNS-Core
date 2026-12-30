@@ -1,9 +1,10 @@
 //! Changing one zone while serving: signing the change, saving the zone file, swapping the zone in
 //! and recording the IXFR difference.
 
-use onetdns_authority::source::{SourceDigest, ZoneHome};
-use onetdns_authority::{Zone, ZoneStore};
+use onetdns_authority::source::{read_zone_file, SourceDigest, ZoneHome};
+use onetdns_authority::{budget, Zone, ZoneStore};
 use onetdns_control::ChangeError;
+use onetdns_core::memory::{Paid, Share};
 use onetdns_core::SnapshotCell;
 use onetdns_proto::{RData, Record, RecordType};
 
@@ -65,9 +66,10 @@ pub(super) fn ensure_zone_file_unchanged(
 fn read_unchanged(
     path: &std::path::Path,
     base: Option<&Zone>,
-) -> Result<Option<Vec<u8>>, ChangeError> {
-    let bytes = onetdns_authority::source::read_zone_file(path).map_err(ChangeError::Failed)?;
-    if bytes.as_deref().map(SourceDigest::of) == base.and_then(Zone::source_digest) {
+) -> Result<Option<Paid<Vec<u8>>>, ChangeError> {
+    let bytes = read_zone_file(path).map_err(ChangeError::Failed)?;
+    let digest = bytes.as_ref().map(|bytes| SourceDigest::of(bytes));
+    if digest == base.and_then(Zone::source_digest) {
         return Ok(bytes);
     }
     Err(ChangeError::Refused(format!(
@@ -76,11 +78,6 @@ fn read_unchanged(
     )))
 }
 
-/// Saves `zone` to the file its home names and returns it with the digest of the saved text; a zone
-/// kept in memory only comes back as it is. Writes only when the file is as this server last saw
-/// it: `base` is the zone in memory, None for a new zone. When this server signed `zone`, `signed`
-/// marks the file so a start can reuse its signatures (`mark_signed`). A failed save leaves the
-/// file as it was ([`write_over`]).
 pub(super) fn persist_zone(
     base: Option<&Zone>,
     zone: Zone,
@@ -90,23 +87,29 @@ pub(super) fn persist_zone(
         return Ok(zone);
     };
     let previous = read_unchanged(&path, base)?;
-    let mut text = zone.to_master_file();
-    let digest = if signed {
-        onetdns_authority::source::mark_signed(&mut text)
-    } else {
-        SourceDigest::of(text.as_bytes())
-    };
-    let not_saved = |error: String| {
-        format!(
+    let previous = previous.as_ref().map(|previous| previous.as_slice());
+    let digest = write_over(&path, previous, |file| {
+        write_zone_text(&zone, signed, file, &budget::share())
+    })
+    .map_err(|error| {
+        ChangeError::Failed(format!(
             "Could not save the DNS zone file: {}: {error}",
             path.display()
-        )
-    };
-    onetdns_authority::source::fits_zone_text(&text)
-        .map_err(|error| ChangeError::Invalid(not_saved(error)))?;
-    write_over(&path, text.as_bytes(), previous.as_deref())
-        .map_err(|error| ChangeError::Failed(not_saved(error)))?;
+        ))
+    })?;
     Ok(zone.with_source_digest(digest))
+}
+
+fn write_zone_text(
+    zone: &Zone,
+    signed: bool,
+    file: &mut std::fs::File,
+    share: &Share,
+) -> std::io::Result<SourceDigest> {
+    let digest = zone.write_master_file(signed, &mut *file)?;
+    let text = usize::try_from(file.metadata()?.len()).unwrap_or(usize::MAX);
+    budget::pay(share, text).map_err(std::io::Error::other)?;
+    Ok(digest)
 }
 
 /// The zone a change replaces, with its records minus the closing SOA.

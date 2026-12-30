@@ -70,7 +70,7 @@ impl NativeServer {
         let store = self.xfr_store.as_ref()?.load();
         let question = &request.questions[0];
         let zone = store.zone_exact(&question.name)?;
-        let templates = zone.axfr_wire_templates().ok()?;
+        let templates = zone.axfr_wire_templates()?;
         let question_wire = question.name.as_uncompressed_wire();
         let recursion_available = features.recursion_available(request.header.opcode);
         let filter = self.filter.load();
@@ -218,16 +218,17 @@ impl NativeServer {
 
         if let Some(serial) = ixfr_serial {
             let soa = zone.soa_record();
-            let records = if !behind(serial) {
-                Some(vec![soa])
-            } else {
-                self.ledger
-                    .lock_recover()
-                    .journals
-                    .get(&qname.canonical_key())
-                    .and_then(|journal| journal.ixfr_records(serial, &soa))
-            };
-            if let Some(records) = records {
+            if !behind(serial) {
+                self.rec(client, Action::Resolved, Some(qname), Some(qtype));
+                return reply.stream([soa], emit).then_some(());
+            }
+            let changes = self
+                .ledger
+                .lock_recover()
+                .journals
+                .get(&qname.canonical_key())
+                .and_then(|journal| journal.ixfr_records(serial, soa));
+            if let Some(records) = changes {
                 self.rec(client, Action::Resolved, Some(qname), Some(qtype));
                 return reply.stream(records, emit).then_some(());
             }

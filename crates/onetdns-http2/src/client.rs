@@ -45,6 +45,11 @@ impl<S: Read + Write> H2Client<S> {
         &mut self.stream
     }
 
+    pub fn rest(&mut self) {
+        self.frame = Vec::new();
+        self.conn.rest();
+    }
+
     /// POSTs DNS `dns_wire` with ID 0, as [`H2Connection::query`] does. The answer comes with the
     /// seconds an HTTP cache held it.
     pub fn query(

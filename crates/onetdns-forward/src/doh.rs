@@ -20,6 +20,14 @@ pub(crate) struct DohConn {
     pub(crate) rtt_hint: Duration,
 }
 
+impl DohConn {
+    pub(crate) fn rest(&mut self) {
+        drop(self.client.stream_mut().take_session());
+        self.client.stream_mut().rest();
+        self.client.rest();
+    }
+}
+
 /// The status `peer` answered a request with, why this side gave up that request alone, or the
 /// request lost with the connection.
 pub(crate) fn status_or_lost(

@@ -4,6 +4,9 @@ use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::sync::Arc;
 
+use onetdns_authority::budget;
+use onetdns_core::memory::{map_entry_bytes, queue_entry_bytes, tree_bytes, Share};
+use onetdns_core::shrink_if_sparse;
 use onetdns_proto::{Name, Soa};
 
 use crate::zones::secondary::{SecondaryRefreshJob, XferEntry, XferRole};
@@ -57,9 +60,24 @@ pub(super) struct Tracked {
     /// Doubles with each check a NOTIFY asked for that found nothing new, up to the regular delay.
     /// A check that takes a newer zone or that no NOTIFY asked for clears it.
     notify_wait: u64,
-    /// Catalogs: the SOA of the member list applied. A catalog is not held as a zone, so its serial
-    /// and timers are kept here.
-    pub(super) catalog_soa: Option<Box<Soa>>,
+    pub(super) listed: Option<Box<Listed>>,
+}
+
+pub(super) struct Listed {
+    pub(super) soa: Option<Box<Soa>>,
+    pub(super) members: Share,
+}
+
+fn member_bytes(name: &Name) -> usize {
+    let arc = 2 * size_of::<usize>();
+    let (_, due) = tree_bytes::<(u64, u64), Arc<XferEntry>>();
+    let (_, waiting) = tree_bytes::<WaitKey, (SecondaryRefreshJob, Option<u32>)>();
+    let in_line = queue_entry_bytes::<SecondaryRefreshJob>();
+    (arc + size_of::<XferEntry>())
+        + (arc + name.as_uncompressed_wire().len()).next_multiple_of(align_of::<usize>())
+        + map_entry_bytes::<(Name, Tracked)>()
+        + due
+        + due.max(waiting).max(in_line)
 }
 
 impl Tracked {
@@ -120,7 +138,7 @@ impl Schedule {
             urgent: false,
             notify_at: 0,
             notify_wait: 0,
-            catalog_soa: None,
+            listed: None,
         };
         zone.expire_at(&mut self.expiring, expires);
         *self.primaries.entry(entry.primary_addr()).or_default() += 1;
@@ -318,6 +336,20 @@ impl Schedule {
             .insert((next_check, zone.arrival), zone.entry.clone());
     }
 
+    pub(super) fn pay_for_members(&mut self, catalog: &Name, members: &[Name]) -> bool {
+        let Some(zone) = self.zones.get_mut(catalog) else {
+            return false;
+        };
+        let listed = zone.listed.get_or_insert_with(|| {
+            Box::new(Listed {
+                soa: None,
+                members: budget::share(),
+            })
+        });
+        let bytes = members.iter().map(member_bytes).sum();
+        listed.members.resize(listed.members.held(), bytes)
+    }
+
     /// Drops the members `catalog` no longer lists, with their place in `due` or `waiting`, in
     /// `expiring`, and in `primaries`.
     pub(super) fn remove_members(
@@ -334,7 +366,7 @@ impl Schedule {
             })
             .map(|(origin, _)| origin.clone())
             .collect();
-        leaving
+        let gone = leaving
             .into_iter()
             .filter_map(|origin| {
                 let zone = self.zones.remove(&origin)?;
@@ -355,7 +387,9 @@ impl Schedule {
                 }
                 Some(zone.entry)
             })
-            .collect()
+            .collect();
+        shrink_if_sparse(&mut self.zones);
+        gone
     }
 }
 

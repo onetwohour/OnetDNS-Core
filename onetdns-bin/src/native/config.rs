@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use onetdns_config::{AclUnlisted, BackendKind, BlockResponseKind, Config, EcsMode};
-use onetdns_core::fs::read_bytes_limited;
+use onetdns_core::fs::read_regular;
 use onetdns_core::{to_hex, AccessControl, BlockResponse, RateLimiter};
 use onetdns_security::{CookieKeeper, IpAcl, KeyedRateLimiter, SubnetRateLimiter};
 use sha2::{Digest, Sha256};
@@ -328,8 +328,6 @@ pub(crate) fn runtime_rate_limiters(cfg: &Config) -> Vec<Arc<dyn RateLimiter>> {
     rate_limiters
 }
 
-const WASM_MODULE_MAX_BYTES: u64 = 16 * 1024 * 1024;
-
 pub(crate) fn build_policy_engine(cfg: &Config) -> Result<onetdns_policy::PolicyEngine, String> {
     use onetdns_policy::{Action, Rule, RuleEngine, WasmPolicy};
     let mut rules = Vec::new();
@@ -384,7 +382,7 @@ pub(crate) fn build_policy_engine(cfg: &Config) -> Result<onetdns_policy::Policy
         specs.push((plugin.path.clone(), plugin.name.clone(), mode));
     }
     for (path, name, fail_mode) in specs {
-        match read_bytes_limited(&path, WASM_MODULE_MAX_BYTES) {
+        match read_regular(&path) {
             Ok(bytes) => match WasmPolicy::from_wasm(&bytes) {
                 Ok(w) => {
                     let name = name.unwrap_or_else(|| {

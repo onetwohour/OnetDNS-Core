@@ -43,7 +43,7 @@ enum Ast {
     WordBoundary(bool),
 }
 
-/// Expanding a large count as is would blow up the instruction count.
+/// RE2 and Go refuse larger counts too.
 const MAX_REPEAT: u32 = 1000;
 
 /// So one rule cannot use up memory.

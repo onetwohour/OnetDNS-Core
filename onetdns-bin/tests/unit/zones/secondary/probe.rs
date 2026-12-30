@@ -32,7 +32,7 @@ fn probe_soa_serial(
     key: Option<onetdns_dnssec::tsig::TsigKey>,
 ) -> Result<Option<u32>, String> {
     let entry = XferEntry {
-        tsig_key: key.as_ref().map(|key| key.name.to_ascii_lower()),
+        tsig_key: key.as_ref().map(|key| key.name.to_ascii_lower().into()),
         ..zone_entry(origin, address)
     };
     let keys: crate::zones::tsig::TsigKeys = key.into_iter().collect();
@@ -288,28 +288,40 @@ fn a_query_that_cannot_be_sent_fails_at_once_and_takes_no_place() {
         .unwrap();
     let quiet = silent.local_addr().unwrap();
     let unsigned = XferEntry {
-        tsig_key: Some("missing.key".to_string()),
+        tsig_key: Some("missing.key".into()),
         ..zone_entry("unsigned.test", quiet)
     };
     let mut prober =
         SecondarySoaProber::new(std::slice::from_ref(&unsigned), Duration::from_secs(60)).unwrap();
     prober.start(SecondaryRefreshJob::new(Arc::new(unsigned), false));
     prober.start(job("next.test", quiet, false));
+    prober.start(job(
+        "no-ipv6.test",
+        ([0, 0, 0, 0, 0, 0, 0, 1], 9).into(),
+        false,
+    ));
 
-    let failed: Vec<_> = prober
+    let mut failed: Vec<_> = prober
         .poll(&Default::default(), |_| 2)
         .into_iter()
         .map(|probe| (probe.job.entry.name.to_ascii_lower(), probe.result.is_err()))
         .collect();
+    failed.sort();
     assert_eq!(
         failed,
-        [("unsigned.test".to_string(), true)],
+        ["no-ipv6.test", "unsigned.test"].map(|name| (name.to_string(), true)),
         "보낼 수 없는 질의는 사라지지 않고 곧바로 실패로 돌아옵니다"
     );
     assert_eq!(
         asked(&silent),
         "next.test",
         "보내지 못한 질의는 창의 자리를 차지하지 않습니다"
+    );
+    prober.retain(|_| false);
+    assert_eq!(
+        prober.queries.share.held(),
+        0,
+        "보내지 못했거나 빠진 질의의 몫이 남았습니다"
     );
 }
 

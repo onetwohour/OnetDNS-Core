@@ -893,10 +893,8 @@ fn a_dynamic_update_while_a_change_applies_is_kept() {
         let held = store.zones().next().ok_or("no zone")?;
         let records = zone_records_without_closing_soa(held);
         let mut updated = records.clone();
-        updated.extend(onetdns_authority::parse_added_records(
-            "www IN A 192.0.2.9",
-            held,
-        )?);
+        let added = onetdns_authority::parse_added_records("www IN A 192.0.2.9", held)?;
+        updated.extend(added.into_records());
         let replaced = Replaced {
             zone: held,
             records: &records,

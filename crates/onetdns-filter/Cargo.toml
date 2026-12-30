@@ -11,7 +11,7 @@ onetdns-proto.workspace = true
 sha2.workspace = true
 
 [dev-dependencies]
-onetdns-core = { workspace = true, features = ["test-scratch"] }
+onetdns-core = { workspace = true, features = ["test-alloc", "test-scratch"] }
 
 [[bench]]
 name = "verdict"

@@ -8,6 +8,8 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use onetdns_proto::wire::MAX_DNS_WIRE_LEN;
+
 use crate::memory::{queue_entry_bytes, queue_room};
 use crate::places::{Place, Places};
 
@@ -20,11 +22,12 @@ pub const IDLE: Duration = Duration::from_secs(30);
 
 static RUNNING: Places = Places::new();
 
-/// Extra workers the process may run now. Each may grow its stack to `STACK_BYTES` and waits on at
-/// least one upstream socket.
+/// Its stack and the three messages it keeps between jobs, doubled past the longest.
+const HELD_BYTES: usize = STACK_BYTES + 3 * 2 * MAX_DNS_WIRE_LEN;
+
 pub fn limit() -> usize {
-    let stacks = crate::memory::Holder::ExtraWorkers.bytes() / STACK_BYTES;
-    stacks.min(crate::upstream::left())
+    let paid = crate::memory::Holder::ExtraWorkers.bytes() / HELD_BYTES;
+    paid.min(crate::upstream::left())
 }
 
 /// The place of one extra worker; dropping it gives the place back.

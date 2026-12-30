@@ -396,7 +396,9 @@ fn digested(origin: &str, serial: u32, broken: bool) -> Zone {
         tiny_zone_text(origin, serial),
         "00".repeat(48)
     );
-    let mut records = onetdns_authority::parse_records(&text, origin).unwrap();
+    let mut records = onetdns_authority::parse_records(&text, origin)
+        .unwrap()
+        .into_records();
     if !broken {
         onetdns_dnssec::refresh_zonemd(&mut records);
     }

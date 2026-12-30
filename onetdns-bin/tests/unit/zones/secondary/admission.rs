@@ -1,14 +1,10 @@
 use super::*;
+use onetdns_core::memory::Budget;
 use onetdns_core::test_sockets::deadline_accept;
 
-use crate::zones::secondary::testing::{admitted_xfr, axfr_fetch, axfr_test_server, zone_entry};
-
-impl XfrBufferBudget {
-    /// For tests.
-    fn used(&self) -> usize {
-        self.used.load(std::sync::atomic::Ordering::Acquire)
-    }
-}
+use crate::zones::secondary::testing::{
+    axfr_fetch, axfr_test_server, received, started_xfr, zone_entry,
+};
 
 #[test]
 fn axfr_slow_drip_cannot_extend_transfer_deadline() {
@@ -139,27 +135,6 @@ fn a_connection_is_watched_for_its_next_step_until_its_deadline() {
 }
 
 #[test]
-fn xfr_response_buffer_budget_is_global_and_released_on_drop() {
-    const CROWDED: &str = "Concurrent XFR response buffers reached the total memory limit";
-    const TOO_LARGE: &str = "AXFR response exceeds the total size limit";
-    let budget = Arc::new(XfrBufferBudget::new(64));
-    let mut first = budget.reservation();
-    let mut second = budget.reservation();
-    first.try_grow(40).unwrap();
-    assert_eq!(second.try_grow(25).unwrap_err(), CROWDED);
-    second.try_grow(24).unwrap();
-    assert_eq!(budget.used(), 64);
-
-    drop(first);
-    assert_eq!(budget.used(), 24);
-    assert_eq!(second.try_grow(41).unwrap_err(), TOO_LARGE);
-    second.try_grow(40).unwrap();
-    assert_eq!(budget.used(), 64);
-    drop(second);
-    assert_eq!(budget.used(), 0);
-}
-
-#[test]
 /// Header-only messages pass every check made before the closing SOA, so only the budget stops a
 /// peer that keeps sending them. Their slots count as well, or such a peer would hold more than the
 /// budget.
@@ -178,20 +153,14 @@ fn each_frame_is_charged_its_slot_as_well_as_its_message() {
             .collect();
         stream.write_all(&frames)
     });
+    let mut admission = started_xfr(address, "frames.test", None, Duration::from_secs(5)).unwrap();
     // Room for every message, but not for their slots as well.
-    let admission = SecondaryXfrAdmission {
-        budget: Arc::new(XfrBufferBudget::new(FRAMES * 12)),
-        ..SecondaryXfrAdmission::default()
-    };
-    let Err(error) = admitted_xfr(
-        admission,
-        address,
-        "frames.test",
-        None,
-        Duration::from_secs(5),
-    ) else {
+    let budget = Arc::new(Budget::new(FRAMES * 12));
+    admission.pending[0].share = Share::new(budget.clone());
+    let Err(error) = received(admission) else {
         panic!("닫는 SOA 없이 예산을 넘긴 전송을 받았습니다");
     };
-    assert_eq!(error, "AXFR response exceeds the total size limit");
+    assert_eq!(error, budget::no_room());
+    assert_eq!(budget.used(), 0, "끝난 전송이 몫을 계속 쥡니다");
     peer.join().unwrap().unwrap();
 }

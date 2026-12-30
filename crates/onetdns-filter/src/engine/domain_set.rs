@@ -216,6 +216,10 @@ impl DomainSet {
         self.entry_count
     }
 
+    pub(crate) fn held(&self) -> usize {
+        size_of::<Self>() + self.exact.storage_bytes() + self.suffixes.storage_bytes()
+    }
+
     pub fn storage_bytes(&self) -> usize {
         self.exact_compact.storage_bytes()
             + self.suffix_compact.storage_bytes()
