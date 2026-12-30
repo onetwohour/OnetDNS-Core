@@ -400,7 +400,9 @@ def main() -> None:
         ("127.0.0.1", 8080), functools.partial(QuietFiles, directory=str(data.root)))
     threading.Thread(target=files.serve_forever, daemon=True).start()
     (args.work / "logs").mkdir(exist_ok=True)
-    world = World(args.authority, data, cpus.world, args.work / "logs", network)
+    # A copy, so that no engine shares cached code pages with the upstream.
+    authority = Path(shutil.copy2(args.authority, args.work / "authority"))
+    world = World(authority, data, cpus.world, args.work / "logs", network)
     ctx = Context(args.work, data, data.certificate(), "http://127.0.0.1:8080", world, network,
                   cpus, args.dnsload)
     results = args.results or args.work / "results" / f"{datetime.now():%Y%m%d-%H%M%S}.jsonl"
