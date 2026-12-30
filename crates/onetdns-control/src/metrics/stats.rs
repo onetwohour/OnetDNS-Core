@@ -623,4 +623,5 @@ pub(super) fn mark_unread(unread: &Mutex<Option<Unread>>, path: &Path, error: &s
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/metrics/stats.rs"]
 mod tests;

@@ -252,4 +252,5 @@ fn hex(token: &str) -> Option<(u64, u32)> {
 }
 
 #[cfg(test)]
+#[path = "../../../tests/unit/os/mac/vendors.rs"]
 mod tests;

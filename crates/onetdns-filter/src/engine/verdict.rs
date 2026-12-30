@@ -647,4 +647,5 @@ impl BlockEngine {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/engine/verdict.rs"]
 mod tests;

@@ -13,6 +13,7 @@ mod resolve;
 mod response;
 mod settings;
 #[cfg(test)]
+#[path = "../tests/unit/testing.rs"]
 mod testing;
 mod trace;
 mod ttl;
@@ -176,14 +177,3 @@ pub struct Recursor {
 /// Event-driven resolution lane: the same decisions as the synchronous path without holding a
 /// thread.
 pub mod reactor;
-
-#[cfg(all(test, unix))]
-#[path = "reactor_probe.rs"]
-/// Test-only probe measuring the lane's lifetime and resource use.
-mod reactor_probe;
-
-#[cfg(all(test, target_os = "linux", target_env = "musl"))]
-#[global_allocator]
-/// Swapped in test builds only, so the probe can observe allocations.
-static PROBE_ALLOC: onetdns_core::talloc::ThreadCachedSystem =
-    onetdns_core::talloc::ThreadCachedSystem;

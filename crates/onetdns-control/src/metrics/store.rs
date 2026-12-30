@@ -93,4 +93,5 @@ pub(super) fn continues(recent: &RecentLog, catalog: &Catalog, base: u64) -> boo
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/metrics/store.rs"]
 mod tests;

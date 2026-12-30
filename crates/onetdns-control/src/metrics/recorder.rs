@@ -612,4 +612,5 @@ impl Recorder {
 pub(super) const COLLECTOR_GONE: &str = "The statistics thread is not running";
 
 #[cfg(test)]
+#[path = "../../tests/unit/metrics/recorder.rs"]
 mod tests;

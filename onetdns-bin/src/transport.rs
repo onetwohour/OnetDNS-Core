@@ -19,6 +19,9 @@ mod quic_listener;
 mod quic_memory;
 /// Query worker pool.
 mod qworker;
+#[cfg(test)]
+#[path = "../tests/unit/transport/testing.rs"]
+mod testing;
 
 use std::net::{SocketAddr, TcpListener, UdpSocket};
 use std::sync::{Arc, Mutex};
@@ -1189,4 +1192,5 @@ fn open_when_free<T>(mut open: impl FnMut() -> std::io::Result<T>) -> std::io::R
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/transport.rs"]
 mod tests;

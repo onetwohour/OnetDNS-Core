@@ -476,4 +476,5 @@ fn synthesize_owner(mut resp: Response, qname: &Name, wildcard_source: &Name) ->
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/query.rs"]
 mod tests;

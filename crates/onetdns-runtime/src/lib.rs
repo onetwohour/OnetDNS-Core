@@ -768,4 +768,5 @@ impl Drop for Server {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/root.rs"]
 mod tests;

@@ -532,4 +532,5 @@ fn wake_addr() -> Option<SocketAddr> {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/authority_query.rs"]
 mod tests;

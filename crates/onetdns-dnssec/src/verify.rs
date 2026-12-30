@@ -262,4 +262,5 @@ pub(crate) fn owner_for_signing(name: &Name, labels: u8) -> Name {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/verify.rs"]
 mod tests;

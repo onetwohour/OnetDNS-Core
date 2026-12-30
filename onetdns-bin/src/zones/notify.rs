@@ -97,34 +97,6 @@ impl NotifySender {
             onetdns_core::poll::ring(bell);
         }
     }
-
-    #[cfg(test)]
-    /// Queues for one target and sends nothing, so a test can read what was queued.
-    pub(crate) fn queue_only() -> Self {
-        Self {
-            queue: Arc::default(),
-            targets: Arc::new(onetdns_core::SnapshotCell::new(Arc::new(vec![
-                NotifyRuntimeTarget {
-                    address: std::net::SocketAddr::from(([192, 0, 2, 1], 53)),
-                    tsig_key: None,
-                },
-            ]))),
-        }
-    }
-
-    #[cfg(test)]
-    /// The zones queued and their serials, lowercase and sorted.
-    pub(crate) fn queued(&self) -> Vec<(String, u32)> {
-        let mut queued: Vec<(String, u32)> = self
-            .queue
-            .lock_recover()
-            .jobs
-            .values()
-            .map(|job| (job.origin.to_ascii_lower(), job.serial))
-            .collect();
-        queued.sort();
-        queued
-    }
 }
 
 /// A NOTIFY as it goes out. Resent as is, so the answer to any copy matches its MAC.
@@ -738,4 +710,5 @@ fn notify_runtime_targets(
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/zones/notify.rs"]
 mod tests;

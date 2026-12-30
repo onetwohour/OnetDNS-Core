@@ -112,4 +112,5 @@ pub(super) fn accept_client_psk(
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/conn/resume.rs"]
 mod tests;

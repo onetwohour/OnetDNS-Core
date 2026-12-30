@@ -264,4 +264,5 @@ impl Resolver for PrefetchLayer {
 }
 
 #[cfg(test)]
+#[path = "../../../tests/unit/resolver/layers/prefetch.rs"]
 mod tests;

@@ -613,4 +613,5 @@ fn is_sha1_nsec3_owner(label: &[u8]) -> bool {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/build.rs"]
 mod tests;

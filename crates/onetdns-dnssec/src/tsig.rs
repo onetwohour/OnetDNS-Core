@@ -1231,4 +1231,5 @@ pub fn b64_decode(s: &str) -> Option<Vec<u8>> {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/tsig.rs"]
 mod tests;

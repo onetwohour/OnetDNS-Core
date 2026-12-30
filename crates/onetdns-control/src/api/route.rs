@@ -845,4 +845,5 @@ fn body_bool(body: &str, key: &str) -> bool {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/api/route.rs"]
 mod tests;

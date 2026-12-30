@@ -256,4 +256,5 @@ impl ClientChange {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/control_api/clients.rs"]
 mod tests;

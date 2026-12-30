@@ -101,11 +101,6 @@ impl DoqClient {
         next
     }
 
-    #[cfg(test)]
-    pub(crate) fn take_responses(&mut self) -> Vec<(u64, DoqResponse)> {
-        std::iter::from_fn(|| self.next_response()).collect()
-    }
-
     /// Stops waiting for the answer on stream `id`. STOP_SENDING with DOQ_REQUEST_CANCELLED asks
     /// the server to stop, a query not yet sent never goes, and what still arrives on the stream
     /// is dropped.
@@ -125,4 +120,5 @@ impl DoqClient {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/doq.rs"]
 mod tests;

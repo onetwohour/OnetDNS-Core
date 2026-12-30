@@ -7,6 +7,7 @@
 mod client;
 mod server;
 #[cfg(test)]
+#[path = "../tests/unit/engine/testing.rs"]
 mod testing;
 
 pub use client::ClientHandshake;
@@ -64,4 +65,5 @@ fn send(out: &mut Vec<u8>, transcript: &mut Transcript, msg: &HandshakeMsg) {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/engine.rs"]
 mod tests;

@@ -417,4 +417,5 @@ pub struct SimpleRequest<'a> {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/wire.rs"]
 mod tests;

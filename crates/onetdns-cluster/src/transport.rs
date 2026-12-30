@@ -12,6 +12,7 @@ mod replay;
 mod sender;
 mod status;
 #[cfg(test)]
+#[path = "../tests/unit/transport/testing.rs"]
 mod testing;
 mod threads;
 
@@ -296,4 +297,5 @@ impl Shared {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/transport.rs"]
 mod tests;

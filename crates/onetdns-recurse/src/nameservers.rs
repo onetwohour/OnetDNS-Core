@@ -210,11 +210,6 @@ impl Recursor {
         false
     }
 
-    #[cfg(test)]
-    fn ns_addr_cached(&self, key: &[u8]) -> Option<Vec<IpAddr>> {
-        self.ns_addr_cached_with_ttl(key).map(|(addrs, _)| addrs)
-    }
-
     /// Drops an expired entry on the way out.
     fn ns_addr_cached_with_ttl(&self, key: &[u8]) -> Option<(Vec<IpAddr>, u32)> {
         let hash = self.ns_addr_cache.hash(key);
@@ -287,24 +282,6 @@ impl Recursor {
         None
     }
 
-    #[cfg(test)]
-    /// Drops an expired entry on the way out.
-    pub(crate) fn deleg_cached(&self, zone: &Name) -> Option<Vec<SocketAddr>> {
-        let mut key = [0u8; 255];
-        let key = zone.canonical_key_into(&mut key)?;
-        let hash = self.deleg_cache.hash(key);
-        let mut cache = self.deleg_cache.lock_hashed(hash);
-        let now = cache_now_millis();
-        match cache.get_hashed(hash, key) {
-            Some(entry) if entry.lifetime.is_live(now) => Some(entry.servers.to_vec()),
-            Some(_) => {
-                cache.pop(key);
-                None
-            }
-            None => None,
-        }
-    }
-
     pub(crate) fn deleg_store(&self, zone: &Name, servers: &[SocketAddr], ttl_secs: u32) {
         if servers.is_empty() {
             return;
@@ -368,4 +345,5 @@ fn ipv6_route_available() -> bool {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/nameservers.rs"]
 mod tests;

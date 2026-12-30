@@ -286,4 +286,5 @@ pub(crate) fn type_bitmap_has(bitmap: &[u8], rtype: u16) -> bool {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/nsec.rs"]
 mod tests;

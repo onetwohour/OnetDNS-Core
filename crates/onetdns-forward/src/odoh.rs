@@ -885,4 +885,5 @@ fn fetch_keys(
 }
 
 #[cfg(test)]
-pub(crate) mod tests;
+#[path = "../tests/unit/odoh.rs"]
+mod tests;

@@ -33,19 +33,13 @@ impl Nsec3HashBudget {
     }
 }
 
-#[cfg(test)]
-thread_local! {
-    static NSEC3_HASH_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    static NSEC3_PARSE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
 /// RFC 5155: SHA1(canonical name || salt), then SHA1(previous || salt) `iterations` more times.
 /// The zone, not the querier, picks the count, so code calling this directly owns the cap; the
 /// public denial API enforces 150 iterations and 8192 rounds per proof. SHA-1 is the only
 /// algorithm RFC 5155 defines, and the goal is hiding names, not collision resistance.
 pub fn nsec3_hash(name: &Name, salt: &[u8], iterations: u16) -> Vec<u8> {
     #[cfg(test)]
-    NSEC3_HASH_CALLS.with(|calls| calls.set(calls.get() + 1));
+    tests::HASH_CALLS.with(|calls| calls.set(calls.get() + 1));
     use sha1::{Digest, Sha1};
     let mut wire = Vec::new();
     name.push_canonical_key(&mut wire);
@@ -80,7 +74,7 @@ pub struct Nsec3 {
 impl Nsec3 {
     pub fn parse(raw: &[u8]) -> Option<Nsec3> {
         #[cfg(test)]
-        NSEC3_PARSE_CALLS.with(|calls| calls.set(calls.get() + 1));
+        tests::PARSE_CALLS.with(|calls| calls.set(calls.get() + 1));
         let mut r = Reader::new(raw);
         let hash_alg = r.u8().ok()?;
         let flags = r.u8().ok()?;
@@ -129,7 +123,7 @@ impl<'a> Nsec3Ref<'a> {
             return None;
         };
         #[cfg(test)]
-        NSEC3_PARSE_CALLS.with(|calls| calls.set(calls.get() + 1));
+        tests::PARSE_CALLS.with(|calls| calls.set(calls.get() + 1));
         let mut reader = Reader::new(raw);
         let hash_alg = reader.u8().ok()?;
         let flags = reader.u8().ok()?;
@@ -158,13 +152,8 @@ impl<'a> Nsec3Ref<'a> {
 }
 
 /// The first label decoded from base32hex; the rest is the zone name.
-fn nsec3_owner_hash_fixed(rec: &Record) -> Option<[u8; 20]> {
+pub(crate) fn nsec3_owner_hash(rec: &Record) -> Option<[u8; 20]> {
     onetdns_core::from_base32hex_array(rec.name.labels().first()?)
-}
-
-#[cfg(test)]
-pub(crate) fn nsec3_owner_hash(rec: &Record) -> Option<Vec<u8>> {
-    Some(nsec3_owner_hash_fixed(rec)?.to_vec())
 }
 
 /// Exclusive at both ends; the last NSEC3 wraps (next <= owner), and then either bound alone
@@ -234,7 +223,7 @@ impl<'a> ValidatedNsec3Set<'a> {
             .filter(|record| record.rtype == RecordType::NSEC3)
         {
             let parsed = Nsec3Ref::from_record(record)?;
-            let owner = nsec3_owner_hash_fixed(record)?;
+            let owner = nsec3_owner_hash(record)?;
             if parsed.hash_alg != 1
                 || parsed.flags & !1 != 0
                 || parsed.iterations > MAX_NSEC3_ITERATIONS
@@ -588,4 +577,5 @@ pub fn nsec3_denial_relies_on_opt_out(nsec3_records: &[Record], qname: &Name) ->
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/nsec3.rs"]
 mod tests;

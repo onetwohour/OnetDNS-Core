@@ -214,14 +214,6 @@ impl<J> Jobs<J> {
         }
     }
 
-    #[cfg(test)]
-    fn capacity(&self) -> usize {
-        match self {
-            Jobs::Arrival(jobs) => jobs.capacity(),
-            Jobs::Turns(turns) => turns.waiting.capacity(),
-        }
-    }
-
     /// Every waiting job, leaving none.
     fn take(&mut self) -> Self {
         match self {
@@ -569,4 +561,5 @@ impl<W: Work> Pool<W> {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/workers.rs"]
 mod tests;

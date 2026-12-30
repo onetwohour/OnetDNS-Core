@@ -1310,4 +1310,5 @@ impl LeasePool {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/dhcp/pool/mod.rs"]
 mod tests;

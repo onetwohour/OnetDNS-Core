@@ -348,4 +348,5 @@ impl Recursor {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/resolve.rs"]
 mod tests;

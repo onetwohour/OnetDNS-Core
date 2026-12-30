@@ -16,7 +16,7 @@ use crate::ForwardError;
 /// part of it so a plaintext retry does not wait on the encrypted exchange it falls back from.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct AuthorityQueryKey {
-    server: SocketAddr,
+    pub(crate) server: SocketAddr,
 
     transport: AuthorityTransport,
 
@@ -117,11 +117,6 @@ pub(crate) fn authority_flights(
     AUTHORITY_FLIGHTS.get_or_init(|| FlightTable::new(|| Err(ForwardError::Timeout)))
 }
 
-/// Whether a query follows a flight to `server`.
 #[cfg(test)]
-pub(crate) fn flight_followed(server: SocketAddr) -> bool {
-    authority_flights().is_followed(|key| key.server == server)
-}
-
-#[cfg(test)]
+#[path = "../tests/unit/flight.rs"]
 mod tests;

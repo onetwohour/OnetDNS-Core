@@ -255,8 +255,8 @@ jobs:
         working-directory: dist
         env:
           VERSION: ${{ needs.version.outputs.version }}
-          # Update contract number. A test in onetdns-bin/src/update/mod.rs keeps it equal to
-          # CONTRACT there.
+          # Update contract number. A test keeps it equal to CONTRACT in
+          # onetdns-bin/src/update/mod.rs.
           UPDATE_CONTRACT: 1
         run: |
           set -euo pipefail

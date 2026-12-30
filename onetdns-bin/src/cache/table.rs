@@ -187,35 +187,6 @@ impl Table {
         unsafe { retired.free() };
         removed
     }
-
-    #[cfg(test)]
-    pub(super) fn len(&self) -> usize {
-        self.shards
-            .iter()
-            .map(|shard| shard.state.lock_recover().order.len())
-            .sum()
-    }
-
-    #[cfg(test)]
-    pub(super) fn shard_count(&self) -> usize {
-        self.shards.len()
-    }
-
-    /// Every entry with the bytes it was charged, shard by shard.
-    #[cfg(test)]
-    pub(super) fn charged(&self) -> Vec<Vec<usize>> {
-        self.shards
-            .iter()
-            .map(|shard| {
-                let state = shard.state.lock_recover();
-                let charged = state.order.iter().map(|(slot, ())| {
-                    let slot = slot.slot();
-                    slot_bytes(slot.key.as_slice(), &slot.entry)
-                });
-                charged.collect()
-            })
-            .collect()
-    }
 }
 
 impl Shard {
@@ -588,4 +559,5 @@ impl Writer<'_> {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/cache/table.rs"]
 mod tests;

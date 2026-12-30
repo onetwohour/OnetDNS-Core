@@ -276,4 +276,5 @@ fn push_dnr(options: &mut Vec<(u8, Vec<u8>)>, instances: &[Vec<u8>], capacity: u
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/dhcp/reply.rs"]
 mod tests;

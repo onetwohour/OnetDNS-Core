@@ -668,4 +668,5 @@ mod system {
 }
 
 #[cfg(test)]
+#[path = "../../../tests/unit/os/mac/neighbors.rs"]
 mod tests;

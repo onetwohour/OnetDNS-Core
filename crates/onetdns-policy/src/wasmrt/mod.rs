@@ -8,6 +8,7 @@ mod op;
 mod reader;
 mod simd;
 #[cfg(test)]
+#[path = "../../tests/unit/wasmrt/mod.rs"]
 mod tests;
 mod types;
 mod validate;

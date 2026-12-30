@@ -16,7 +16,8 @@ mod sharded;
 mod store;
 mod table;
 #[cfg(test)]
-mod testing;
+#[path = "../tests/unit/cache/testing.rs"]
+pub(crate) mod testing;
 mod ttl;
 /// Wire-form storage for the UDP fast path.
 pub(crate) mod wire;

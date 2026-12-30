@@ -81,11 +81,6 @@ impl QuerySubscription {
         self.next_id < self.live_from
     }
 
-    #[cfg(test)]
-    pub(super) fn next_id(&self) -> u64 {
-        self.next_id
-    }
-
     /// The next records, oldest first, waiting up to `timeout` for one. None once it fell behind.
     pub fn read(&mut self, timeout: Duration) -> Option<impl Iterator<Item = QueryEvent> + '_> {
         if self.closed {
@@ -186,4 +181,5 @@ impl CopiedRecords {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/metrics/subscription.rs"]
 mod tests;

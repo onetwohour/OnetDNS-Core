@@ -291,4 +291,5 @@ fn canonical_key(name: &Name) -> Vec<Vec<u8>> {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/sign.rs"]
 mod tests;

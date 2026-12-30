@@ -349,4 +349,5 @@ fn above(name: &str) -> impl Iterator<Item = &str> {
 }
 
 #[cfg(test)]
+#[path = "../../../tests/unit/engine/rpz/qname.rs"]
 mod tests;

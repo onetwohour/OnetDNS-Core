@@ -656,4 +656,5 @@ impl ClientHandshake {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/engine/client.rs"]
 mod tests;

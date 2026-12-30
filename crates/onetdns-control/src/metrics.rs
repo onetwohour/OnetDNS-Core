@@ -19,6 +19,7 @@ mod stats;
 mod store;
 mod subscription;
 #[cfg(test)]
+#[path = "../tests/unit/metrics/testing.rs"]
 mod testing;
 mod top;
 mod totals;

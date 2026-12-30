@@ -7,6 +7,7 @@ mod headers;
 mod oblivious;
 mod target;
 #[cfg(test)]
+#[path = "../tests/unit/server/testing.rs"]
 mod testing;
 mod web;
 

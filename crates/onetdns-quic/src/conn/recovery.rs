@@ -503,4 +503,5 @@ pub(super) fn ack_ranges(
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/conn/recovery.rs"]
 mod tests;

@@ -1212,4 +1212,5 @@ pub(crate) fn peer_cluster_status_json(
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/cluster.rs"]
 mod tests;

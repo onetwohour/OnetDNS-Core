@@ -357,4 +357,5 @@ impl ZoneState {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/zones/api.rs"]
 mod tests;

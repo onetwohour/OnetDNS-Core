@@ -1112,4 +1112,5 @@ impl Row {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/tui/view.rs"]
 mod tests;

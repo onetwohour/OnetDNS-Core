@@ -256,14 +256,6 @@ impl Recursor {
 pub static VALIDATION_BOGUS_TOTAL: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
-#[cfg(test)]
-std::thread_local! {
-    /// Observes only this thread's increments, so parallel tests do not interfere.
-    static TEST_THREAD_VALIDATION_BOGUS_TOTAL: std::cell::Cell<u64> = const {
-        std::cell::Cell::new(0)
-    };
-}
-
 pub fn validation_bogus_total() -> u64 {
     VALIDATION_BOGUS_TOTAL.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -271,14 +263,7 @@ pub fn validation_bogus_total() -> u64 {
 fn record_validation_bogus() {
     VALIDATION_BOGUS_TOTAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     #[cfg(test)]
-    TEST_THREAD_VALIDATION_BOGUS_TOTAL.with(|total| {
-        total.set(total.get().saturating_add(1));
-    });
-}
-
-#[cfg(test)]
-pub(crate) fn test_thread_validation_bogus_total() -> u64 {
-    TEST_THREAD_VALIDATION_BOGUS_TOTAL.with(std::cell::Cell::get)
+    crate::testing::BOGUS_ANSWERS.with(|total| total.set(total.get() + 1));
 }
 
 /// Each code gets its own text so operators know what to fix: a broken signature and a refused
@@ -313,4 +298,5 @@ pub(crate) fn now_secs() -> u32 {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/validate.rs"]
 mod tests;

@@ -397,4 +397,5 @@ impl Collector {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/metrics/collector.rs"]
 mod tests;

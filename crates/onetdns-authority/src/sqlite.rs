@@ -202,12 +202,6 @@ struct Db<'a> {
     wal: std::collections::HashMap<u32, Vec<u8>>,
 }
 
-/// Without a WAL.
-#[cfg(test)]
-fn read_table(data: &[u8], table: &str) -> Result<Vec<(String, String)>, String> {
-    read_table_wal(data, None, table)
-}
-
 /// Column order differs between files, so the CREATE statement is parsed to find origin and zone;
 /// fixed positions would swap the values in databases made by other tools. A row without text in
 /// one of them fails the read: leaving it out would make its zone seem to vanish.
@@ -756,8 +750,6 @@ fn read_varint(buf: &[u8], pos: &mut usize) -> Result<u64, String> {
     Ok(v)
 }
 
-/// Builds minimal SQLite images by hand to pin format handling and rejection. Files from real
-/// sqlite3 would test the parser only narrowly; hand-built ones can carry crafted shapes such as
-/// out-of-bounds pointers and cycles.
 #[cfg(test)]
+#[path = "../tests/unit/sqlite.rs"]
 mod tests;

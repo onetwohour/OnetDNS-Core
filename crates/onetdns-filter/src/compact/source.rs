@@ -287,4 +287,5 @@ pub(super) fn source_wire_len(kind: u8, len: usize) -> Result<usize, &'static st
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/compact/source.rs"]
 mod tests;

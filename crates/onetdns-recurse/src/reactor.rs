@@ -403,4 +403,5 @@ impl Reactor {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/reactor/mod.rs"]
 mod tests;

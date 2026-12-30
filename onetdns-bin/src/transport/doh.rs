@@ -1,8 +1,6 @@
 //! DoH listener: DNS over HTTP/2 over TLS, with HTTP/1.1 for clients that do not negotiate h2.
 
 use std::io;
-#[cfg(test)]
-use std::net::TcpStream;
 use std::net::{SocketAddr, TcpListener};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
@@ -404,4 +402,5 @@ fn serve_conn(
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/transport/doh.rs"]
 mod tests;

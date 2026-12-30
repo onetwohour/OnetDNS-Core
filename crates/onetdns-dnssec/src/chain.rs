@@ -677,4 +677,5 @@ impl RootKeySentinel {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/chain.rs"]
 mod tests;

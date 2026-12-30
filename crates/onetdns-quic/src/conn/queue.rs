@@ -139,16 +139,6 @@ impl FrameQueue {
         self.frames.is_empty()
     }
 
-    #[cfg(test)]
-    pub(super) fn len(&self) -> usize {
-        self.frames.len()
-    }
-
-    #[cfg(test)]
-    pub(super) fn iter(&self) -> std::collections::vec_deque::Iter<'_, OutFrame> {
-        self.frames.iter()
-    }
-
     pub(super) fn retained_bytes(&self) -> usize {
         self.frames.capacity() * size_of::<OutFrame>() + self.heap
     }
@@ -284,43 +274,8 @@ impl SentPackets {
         self.live == 0
     }
 
-    #[cfg(test)]
-    pub(super) fn len(&self) -> usize {
-        self.live
-    }
-
     pub(super) fn in_flight(&self) -> u64 {
         self.in_flight
-    }
-
-    /// Oldest first.
-    #[cfg(test)]
-    pub(super) fn iter(&self) -> impl Iterator<Item = &SentPacket> {
-        self.slots.iter().filter_map(Slot::live)
-    }
-
-    /// The frames `packet` would resend.
-    #[cfg(test)]
-    pub(super) fn frames_of(&self, packet: &SentPacket) -> impl Iterator<Item = &OutFrame> {
-        self.frames.range(self.at(&packet.frames)).flatten()
-    }
-
-    /// The frames all listed packets would resend, oldest first.
-    #[cfg(test)]
-    pub(super) fn kept(&self) -> impl Iterator<Item = &OutFrame> {
-        self.frames.iter().flatten()
-    }
-
-    #[cfg(test)]
-    pub(super) fn push_with(
-        &mut self,
-        pn: u64,
-        time_ms: u64,
-        size: u64,
-        frames: impl IntoIterator<Item = OutFrame>,
-    ) {
-        frames.into_iter().for_each(|frame| self.keep(frame));
-        self.push(pn, time_ms, size);
     }
 
     /// Those numbered up to `largest`, oldest first.
@@ -458,4 +413,5 @@ impl SentPackets {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/conn/queue.rs"]
 mod tests;

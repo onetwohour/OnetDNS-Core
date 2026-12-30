@@ -156,4 +156,5 @@ fn lines(text: &str) -> usize {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/lease_log.rs"]
 mod tests;

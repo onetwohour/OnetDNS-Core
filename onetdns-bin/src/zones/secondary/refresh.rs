@@ -980,4 +980,5 @@ impl Refresh {
 }
 
 #[cfg(test)]
+#[path = "../../../tests/unit/zones/secondary/refresh/mod.rs"]
 mod tests;

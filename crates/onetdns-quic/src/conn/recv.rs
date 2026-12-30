@@ -176,21 +176,6 @@ impl Connection {
         Ok(())
     }
 
-    #[cfg(test)]
-    pub(super) fn process_packet(
-        &mut self,
-        space: usize,
-        pn: u64,
-        payload: &[u8],
-    ) -> Result<(), QuicError> {
-        let kind = match space {
-            INITIAL => PacketKind::Initial,
-            HANDSHAKE => PacketKind::Handshake,
-            _ => PacketKind::OneRtt,
-        };
-        self.process_packet_kind(space, pn, payload, kind)
-    }
-
     /// Frames are handled as they are read, so a packet that turns out malformed has had the frames
     /// before the bad one handled when the connection closes over it.
     #[expect(clippy::too_many_lines)]
@@ -407,4 +392,5 @@ fn long_header_dcid(pkt: &[u8]) -> Option<Vec<u8>> {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/conn/recv.rs"]
 mod tests;

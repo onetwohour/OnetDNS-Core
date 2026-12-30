@@ -56,28 +56,19 @@ const UNSET: Policy = Policy {
 static POLICY: std::sync::LazyLock<onetdns_core::SnapshotCell<Policy>> =
     std::sync::LazyLock::new(|| onetdns_core::SnapshotCell::from_pointee(UNSET));
 
-#[cfg(test)]
-thread_local! {
-    /// Per thread in tests, so a policy one test installs does not reach the exchanges of tests
-    /// running beside it.
-    static POLICY: std::cell::RefCell<Policy> = const { std::cell::RefCell::new(UNSET) };
+fn policy<R>(f: impl FnOnce(&onetdns_core::SnapshotCell<Policy>) -> R) -> R {
+    #[cfg(not(test))]
+    return f(&POLICY);
+    #[cfg(test)]
+    tests::POLICY.with(f)
 }
 
 fn read_policy<R>(f: impl FnOnce(&Policy) -> R) -> R {
-    #[cfg(not(test))]
-    return f(&POLICY.load());
-    #[cfg(test)]
-    POLICY.with(|policy| f(&policy.borrow()))
+    policy(|policy| f(&policy.load()))
 }
 
 fn change_policy(f: impl FnOnce(&Policy) -> Policy) {
-    #[cfg(not(test))]
-    POLICY.update(f);
-    #[cfg(test)]
-    POLICY.with(|policy| {
-        let next = f(&policy.borrow());
-        *policy.borrow_mut() = next;
-    });
+    policy(|policy| policy.update(f));
 }
 
 /// Whether connections made now have their certificate checked for revocation.
@@ -168,3 +159,7 @@ impl RevocationCheck {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/trust.rs"]
+mod tests;

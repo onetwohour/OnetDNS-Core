@@ -385,4 +385,5 @@ fn decode_domain_set(r: &mut Decoder<impl DecodeInput>) -> Result<DomainSet, Cac
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/cache/compiled.rs"]
 mod tests;

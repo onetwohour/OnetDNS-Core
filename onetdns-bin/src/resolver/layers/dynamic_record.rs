@@ -515,4 +515,5 @@ impl Resolver for DynamicRecordLayer {
 }
 
 #[cfg(test)]
+#[path = "../../../tests/unit/resolver/layers/dynamic_record.rs"]
 mod tests;

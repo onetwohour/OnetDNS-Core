@@ -227,30 +227,6 @@ pub(crate) type SuccessorLink = Link<FromPredecessor, FromSuccessor>;
 /// Held by the successor.
 pub(crate) type PredecessorLink = Link<FromSuccessor, FromPredecessor>;
 
-/// Both ends in one process.
-#[cfg(all(test, any(target_os = "linux", target_os = "macos", windows)))]
-pub(crate) fn link() -> (SuccessorLink, PredecessorLink) {
-    let (predecessor, successor) = wire::stream_pair();
-    (Link::over(predecessor), Link::over(successor))
-}
-
-/// Both ends in one process.
-#[cfg(all(test, not(any(target_os = "linux", target_os = "macos", windows))))]
-pub(crate) fn link() -> (SuccessorLink, PredecessorLink) {
-    let (to_successor, from_predecessor) = mpsc::channel();
-    let (to_predecessor, from_successor) = mpsc::channel();
-    (
-        Link {
-            tx: to_successor,
-            rx: from_successor,
-        },
-        Link {
-            tx: to_predecessor,
-            rx: from_predecessor,
-        },
-    )
-}
-
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 impl<Out, In> Link<Out, In> {
     pub(crate) fn send(&self, message: Out) -> Result<(), LinkError> {
@@ -854,4 +830,9 @@ fn expect(
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/generation/handoff/testing.rs"]
+pub(super) mod testing;
+
+#[cfg(test)]
+#[path = "../../tests/unit/generation/handoff.rs"]
 mod tests;

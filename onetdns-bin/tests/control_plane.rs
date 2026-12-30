@@ -7,7 +7,7 @@
 
 mod common;
 
-use common::{dashboard_logic, production_files, read, root, rust_sources};
+use common::{dashboard_logic, production_files, read, rust_sources};
 
 const BIN_REQUIRED: &[&str] = &[
     "metrics: tui::MetricsSlot,",
@@ -145,32 +145,40 @@ fn bin_source() -> String {
 
 #[test]
 fn every_control_plane_safeguard_is_present() {
-    let repo = root();
-    // Some required items are test names, so the test files are read too.
-    let sources = |base| {
-        rust_sources(&[base])
+    // Some required items are test names, so the unit tests are read too.
+    let sources = |bases: &[&str]| {
+        rust_sources(bases)
             .iter()
             .map(|path| read(path))
             .collect::<Vec<_>>()
             .join("\n")
     };
     require(
-        &sources("onetdns-bin/src"),
+        &sources(&["onetdns-bin/src", "onetdns-bin/tests/unit"]),
         BIN_REQUIRED,
         "onetdns-bin 관리 평면",
     );
     require(
-        &sources("crates/onetdns-control/src/metrics.rs"),
+        &sources(&[
+            "crates/onetdns-control/src/metrics.rs",
+            "crates/onetdns-control/tests/unit/metrics",
+        ]),
         METRICS_REQUIRED,
         "통계 수명 주기",
     );
     require(
-        &sources("crates/onetdns-control/src/api.rs"),
+        &sources(&[
+            "crates/onetdns-control/src/api.rs",
+            "crates/onetdns-control/tests/unit/api",
+        ]),
         API_REQUIRED,
         "관리 API",
     );
     require(
-        &read(&repo.join("crates/onetdns-control/src/persist.rs")),
+        &sources(&[
+            "crates/onetdns-control/src/persist.rs",
+            "crates/onetdns-control/tests/unit/persist.rs",
+        ]),
         PERSIST_REQUIRED,
         "통계 복구",
     );

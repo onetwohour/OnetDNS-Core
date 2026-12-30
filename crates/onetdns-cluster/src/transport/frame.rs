@@ -365,4 +365,5 @@ fn split_versioned(body: &[u8]) -> Option<(&str, &[u8])> {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/transport/frame.rs"]
 mod tests;

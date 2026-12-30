@@ -347,4 +347,5 @@ pub(super) fn rule_key(r: &ClientRule) -> Option<&str> {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/engine/client.rs"]
 mod tests;

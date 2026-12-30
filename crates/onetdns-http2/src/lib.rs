@@ -15,8 +15,8 @@ pub(crate) mod table;
 pub(crate) mod wire;
 
 #[cfg(test)]
-#[global_allocator]
-static ALLOCATOR: onetdns_core::test_alloc::Counting = onetdns_core::test_alloc::Counting;
+#[path = "../tests/unit/testing.rs"]
+mod testing;
 
 pub use client::{H2Client, H2Connection, H2Response, ObliviousMedia};
 pub use fields::Fields;

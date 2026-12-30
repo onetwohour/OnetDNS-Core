@@ -165,4 +165,5 @@ fn validate_control_proxy(
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/settings/control.rs"]
 mod tests;

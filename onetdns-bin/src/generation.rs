@@ -1239,6 +1239,8 @@ pub(crate) fn warn_advisories(advisories: Vec<String>) {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/generation/testing.rs"]
 pub(crate) mod testing;
 #[cfg(test)]
+#[path = "../tests/unit/generation.rs"]
 mod tests;

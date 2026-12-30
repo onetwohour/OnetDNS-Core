@@ -584,4 +584,5 @@ fn deliver(
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/reactor.rs"]
 mod tests;

@@ -257,4 +257,5 @@ fn percent_decode(raw: &[u8]) -> Result<String, ()> {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/server/oblivious.rs"]
 mod tests;

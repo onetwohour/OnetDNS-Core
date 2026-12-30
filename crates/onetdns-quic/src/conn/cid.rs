@@ -142,4 +142,5 @@ impl Connection {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/conn/cid.rs"]
 mod tests;

@@ -385,4 +385,5 @@ pub(super) fn send_critical(conn: &mut Connection, id: u64, data: &[u8]) -> Resu
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/h3/control.rs"]
 mod tests;

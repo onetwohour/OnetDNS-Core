@@ -311,4 +311,5 @@ fn process_stat_values_locked(
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/metrics/top.rs"]
 mod tests;

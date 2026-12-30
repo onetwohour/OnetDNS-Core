@@ -311,4 +311,5 @@ fn kept_records(checked: Vec<Record>, section: &[Record]) -> Vec<Record> {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/response.rs"]
 mod tests;

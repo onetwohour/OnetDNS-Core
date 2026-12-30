@@ -14,6 +14,7 @@ mod reply;
 mod socket;
 mod store;
 #[cfg(test)]
+#[path = "../tests/unit/dhcp/testing.rs"]
 mod testing;
 
 pub(crate) use addresses::FreeAddresses;

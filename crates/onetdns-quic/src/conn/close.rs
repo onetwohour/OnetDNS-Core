@@ -341,4 +341,5 @@ impl Connection {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/conn/close.rs"]
 mod tests;

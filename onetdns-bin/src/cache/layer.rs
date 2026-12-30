@@ -197,4 +197,5 @@ impl Resolver for CacheLayer {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/cache/layer.rs"]
 mod tests;

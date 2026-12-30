@@ -128,4 +128,5 @@ pub fn valid_doh_request_headers(
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/server/headers.rs"]
 mod tests;

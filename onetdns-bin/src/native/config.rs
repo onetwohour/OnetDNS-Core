@@ -720,4 +720,5 @@ pub(crate) fn parse_qtype(s: Option<&str>) -> BoxResult<onetdns_proto::RecordTyp
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/native/config.rs"]
 mod tests;

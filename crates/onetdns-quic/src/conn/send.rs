@@ -449,4 +449,5 @@ fn append_crypto_chunk(
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/conn/send.rs"]
 mod tests;

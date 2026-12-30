@@ -1483,4 +1483,5 @@ fn stub_resolvers(plan: &ChainPlan) -> Result<Vec<(String, Arc<dyn native::Resol
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/resolver.rs"]
 mod tests;

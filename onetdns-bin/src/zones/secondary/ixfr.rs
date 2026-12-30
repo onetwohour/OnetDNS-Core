@@ -376,4 +376,5 @@ fn changed_slots(
 }
 
 #[cfg(test)]
+#[path = "../../../tests/unit/zones/secondary/ixfr.rs"]
 mod tests;

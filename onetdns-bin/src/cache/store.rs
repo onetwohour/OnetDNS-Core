@@ -367,12 +367,8 @@ impl NativeCache {
         }
         n
     }
-
-    #[cfg(test)]
-    pub(super) fn len(&self) -> usize {
-        self.table.len()
-    }
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/cache/store.rs"]
 mod tests;

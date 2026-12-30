@@ -435,12 +435,6 @@ impl Lease6Pool {
         self.leases().count()
     }
 
-    /// Addresses held, leased or only offered.
-    #[cfg(test)]
-    pub(super) fn held(&self) -> usize {
-        self.bindings.len()
-    }
-
     /// For the dashboard.
     pub fn snapshot(&self) -> Vec<Lease6Info> {
         let clocks = Clocks::now();
@@ -507,4 +501,5 @@ pub fn save_unlocked(pool: &std::sync::Mutex<Lease6Pool>) -> bool {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/dhcp6/pool.rs"]
 mod tests;

@@ -114,4 +114,5 @@ pub(crate) fn udp_roundtrip<T>(
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/udp.rs"]
 mod tests;

@@ -394,12 +394,6 @@ impl Connection {
         None
     }
 
-    /// Every DoQ message [`Connection::next_stream_request`] would give.
-    #[cfg(test)]
-    pub(crate) fn take_stream_requests(&mut self) -> Vec<(u64, Vec<u8>)> {
-        std::iter::from_fn(|| self.next_stream_request()).collect()
-    }
-
     pub fn send_dns_message(&mut self, id: u64, dns: &[u8]) -> Result<(), QuicError> {
         self.send_dns_message_owned(id, dns.to_vec())
     }
@@ -495,12 +489,6 @@ impl Connection {
         None
     }
 
-    /// Every piece [`Connection::next_readable`] would give.
-    #[cfg(test)]
-    pub(crate) fn take_readable(&mut self) -> Vec<(u64, Vec<u8>, bool)> {
-        std::iter::from_fn(|| self.next_readable()).collect()
-    }
-
     /// The next stream the peer reset, as (stream, error code).
     pub fn next_reset(&mut self) -> Option<(u64, u64)> {
         let reset = self.reset_streams.pop_front();
@@ -508,12 +496,6 @@ impl Connection {
             self.reset_streams.shrink_to(room);
         }
         reset
-    }
-
-    /// Every reset [`Connection::next_reset`] would give.
-    #[cfg(test)]
-    pub(crate) fn take_resets(&mut self) -> Vec<(u64, u64)> {
-        std::iter::from_fn(|| self.next_reset()).collect()
     }
 
     /// Ends the stream's receive part and returns the data it kept whole, which no longer counts as
@@ -691,4 +673,5 @@ impl Connection {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/conn/streams/mod.rs"]
 mod tests;

@@ -117,18 +117,6 @@ impl SecondarySoaProber {
         })
     }
 
-    /// Queries out and zones waiting their turn.
-    #[cfg(test)]
-    pub(super) fn len(&self) -> usize {
-        let waiting: usize = self
-            .queries
-            .primaries
-            .values()
-            .map(|primary| primary.priority.len() + primary.background.len())
-            .sum();
-        self.queries.pending.len() + waiting
-    }
-
     /// The sockets answers come in on; none while no query is out, when a late answer would keep
     /// them ready with nothing to read it for.
     pub(super) fn sockets(&self) -> impl Iterator<Item = &UdpSocket> {
@@ -146,16 +134,6 @@ impl SecondarySoaProber {
             return Some(Instant::now());
         }
         self.queries.due.first().map(|&(due, _)| due)
-    }
-
-    /// Queries out to `primary`, without the zones waiting their turn.
-    #[cfg(test)]
-    pub(super) fn in_flight(&self, primary: SocketAddr) -> usize {
-        self.queries
-            .pending
-            .keys()
-            .filter(|key| key.source == primary)
-            .count()
     }
 
     pub(super) fn retain(&mut self, mut keep: impl FnMut(&SecondaryRefreshJob) -> bool) {
@@ -509,4 +487,5 @@ fn soa_response_matches_question(
 }
 
 #[cfg(test)]
+#[path = "../../../tests/unit/zones/secondary/probe.rs"]
 mod tests;

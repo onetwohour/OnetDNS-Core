@@ -265,4 +265,5 @@ fn log_up_to_date(candidate_term: u64, candidate_index: u64, my_term: u64, my_in
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/raft/election.rs"]
 mod tests;

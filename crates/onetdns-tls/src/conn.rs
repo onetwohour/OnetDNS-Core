@@ -8,6 +8,7 @@ mod resume;
 mod server;
 mod stream;
 #[cfg(test)]
+#[path = "../tests/unit/conn/testing.rs"]
 mod testing;
 
 pub use client::client_handshake;
@@ -383,4 +384,5 @@ impl TlsConnection {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/conn.rs"]
 mod tests;

@@ -471,4 +471,5 @@ fn verify_retry_integrity(odcid: &[u8], retry_pkt: &[u8]) -> bool {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/conn/handshake.rs"]
 mod tests;

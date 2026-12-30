@@ -134,4 +134,5 @@ pub(super) fn read_leases6(
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/dhcp6/store.rs"]
 mod tests;

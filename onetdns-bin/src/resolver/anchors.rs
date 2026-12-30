@@ -292,4 +292,5 @@ pub(crate) fn spawn_ta_signaling(
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/resolver/anchors.rs"]
 mod tests;

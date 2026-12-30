@@ -16,11 +16,6 @@ pub(crate) struct InfraKey(Box<[u8]>);
 pub(crate) const INFRA_KEY_MAX: usize = 1 + 16 + 255;
 
 impl InfraKey {
-    #[cfg(test)]
-    pub(crate) fn new(ip: IpAddr, zone: &Name) -> Self {
-        Self(Self::write(ip, zone, &mut [0; INFRA_KEY_MAX]).into())
-    }
-
     fn write<'a>(ip: IpAddr, zone: &Name, buf: &'a mut [u8; INFRA_KEY_MAX]) -> &'a [u8] {
         let len = match ip {
             IpAddr::V4(ip) => {
@@ -268,4 +263,5 @@ fn infra_score(state: Option<&InfraStat>, srtt_ms: Option<u32>, now: Instant) ->
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/infra.rs"]
 mod tests;

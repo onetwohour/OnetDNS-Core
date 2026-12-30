@@ -289,4 +289,5 @@ fn address_trigger<'r>(
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/engine/rpz.rs"]
 mod tests;

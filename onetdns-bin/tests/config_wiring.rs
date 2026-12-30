@@ -7,7 +7,7 @@
 
 mod common;
 
-use common::{read, root, rust_sources};
+use common::{production_files, read, root, rust_sources};
 
 fn dead_fields<'a>(fields: &[&'a str], external: &str, logic: &str) -> Vec<&'a str> {
     fields
@@ -30,7 +30,7 @@ fn every_config_key_is_wired_to_behavior() {
         .collect();
     let fields: Vec<&str> = onetdns_config::KEYS.iter().map(|key| key.name).collect();
 
-    let external: String = rust_sources(&["onetdns-bin/src", "crates"])
+    let external: String = production_files(&["onetdns-bin", "crates"])
         .into_iter()
         .filter(|path| !table.contains(path))
         .map(|path| read(&path))

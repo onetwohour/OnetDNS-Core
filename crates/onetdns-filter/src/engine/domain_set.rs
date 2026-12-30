@@ -163,27 +163,6 @@ impl DomainSet {
         tables
     }
 
-    /// `(exact, name, source)`, sorted.
-    #[cfg(test)]
-    pub(crate) fn entries(&self) -> Vec<(bool, String, u32)> {
-        let mut entries = Vec::new();
-        for (exact, table, compact) in [
-            (true, &self.exact, &self.exact_compact),
-            (false, &self.suffixes, &self.suffix_compact),
-        ] {
-            entries.extend(
-                table
-                    .iter()
-                    .map(|(key, source)| (exact, key.to_string(), source)),
-            );
-            compact
-                .for_each_entry(|_, key, source| entries.push((exact, key.to_string(), source)))
-                .expect("a built set lists its entries");
-        }
-        entries.sort();
-        entries
-    }
-
     /// Once, after loading.
     pub(super) fn finalize(&mut self) {
         Self::compact(&mut self.exact, &mut self.exact_compact);
@@ -397,4 +376,5 @@ impl DomainSet {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/engine/domain_set.rs"]
 mod tests;

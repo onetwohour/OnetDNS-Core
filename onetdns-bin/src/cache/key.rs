@@ -27,13 +27,6 @@ impl FlightKey {
     }
 }
 
-#[cfg(test)]
-impl FlightKey {
-    pub(crate) fn from_normalized_bytes(normalized_wire: Box<[u8]>) -> Self {
-        Self { normalized_wire }
-    }
-}
-
 impl Borrow<[u8]> for FlightKey {
     /// Lets lookups use the bytes without building a key.
     fn borrow(&self) -> &[u8] {
@@ -226,4 +219,5 @@ pub(crate) type CacheKey = FlightKey;
 pub(crate) type FailureKey = FlightKey;
 
 #[cfg(test)]
+#[path = "../../tests/unit/cache/key.rs"]
 mod tests;

@@ -1059,4 +1059,5 @@ fn rrsigs_covering_type(section: &[Record], qtype: RecordType) -> Vec<onetdns_dn
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/resolver/dnssecfwd/mod.rs"]
 mod tests;

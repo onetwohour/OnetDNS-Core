@@ -9,7 +9,8 @@ mod replication;
 mod snapshot;
 mod storage;
 #[cfg(test)]
-mod testing;
+#[path = "../tests/unit/raft/testing.rs"]
+pub(crate) mod testing;
 mod voters;
 
 use std::collections::HashSet;
@@ -25,17 +26,7 @@ pub(crate) use voters::majority_without;
 
 pub type NodeId = u64;
 
-/// Applied entries that make a snapshot due: what the largest snapshot takes, so writing it never
-/// costs more than the log it replaces. Small under test to exercise compaction.
-#[cfg(not(test))]
-const SNAPSHOT_LOG_BYTES: usize = MAX_SNAPSHOT_BYTES;
-#[cfg(test)]
-const SNAPSHOT_LOG_BYTES: usize = 256;
-
 pub const MAX_SNAPSHOT_BYTES: usize = 2 * 1024 * 1024;
-
-#[cfg(test)]
-pub(crate) const TEST_MAX_ENTRY_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
@@ -132,9 +123,8 @@ pub struct Output {
     pub msg: Msg,
 }
 
-/// Timing, in ticks, and the longest entry. The election timeout must stay well above the
-/// heartbeat; otherwise followers start elections under a healthy leader and terms climb without
-/// progress.
+/// Timing is in ticks. The election timeout must stay well above the heartbeat; otherwise followers
+/// start elections under a healthy leader and terms climb without progress.
 #[derive(Debug, Clone)]
 pub struct Config {
     /// Base election timeout; each node adds random jitter.
@@ -143,28 +133,25 @@ pub struct Config {
     /// The longest entry the application proposes. One message carries it, and a snapshot goes out
     /// in chunks no longer.
     pub max_entry_bytes: usize,
+    /// The applied entries that make a snapshot due.
+    pub(crate) snapshot_log_bytes: usize,
 }
 
 impl Config {
-    /// Elections take at least three heartbeats.
+    /// Elections take at least three heartbeats. A snapshot waits for as much log as the largest
+    /// one takes, so writing it never costs more than the log it replaces.
     pub fn new(max_entry_bytes: usize) -> Self {
         Self {
             election_base: 10,
             heartbeat: 3,
             max_entry_bytes,
+            snapshot_log_bytes: MAX_SNAPSHOT_BYTES,
         }
     }
 
     /// Entry headers included.
     pub(crate) fn max_append_bytes(&self) -> usize {
         bytes::ENTRY_HEADER_LEN + self.max_entry_bytes
-    }
-}
-
-#[cfg(test)]
-impl Default for Config {
-    fn default() -> Self {
-        Self::new(TEST_MAX_ENTRY_BYTES)
     }
 }
 
@@ -609,25 +596,5 @@ impl RaftNode {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    /// Otherwise a node could impersonate another.
-    fn message_identity_must_match_transport_sender() {
-        let mut node = RaftNode::new(1, vec![1, 2, 3], Config::default());
-
-        assert!(node
-            .step(
-                2,
-                Msg::RequestVote {
-                    term: 99,
-                    candidate: 3,
-                    last_log_index: 0,
-                    last_log_term: 0,
-                },
-            )
-            .is_empty());
-        assert_eq!(node.term(), 0);
-    }
-}
+#[path = "../tests/unit/raft.rs"]
+mod tests;

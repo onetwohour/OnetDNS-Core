@@ -153,4 +153,5 @@ pub(super) fn handle(
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/dhcp6/reply.rs"]
 mod tests;

@@ -471,4 +471,5 @@ fn numeric_upstream_endpoint(raw: &str) -> Option<SocketAddr> {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/settings/upstream.rs"]
 mod tests;

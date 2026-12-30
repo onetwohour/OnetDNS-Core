@@ -408,4 +408,5 @@ impl PartialEq for MergeHead<'_> {
 impl Eq for MergeHead<'_> {}
 
 #[cfg(test)]
+#[path = "../../tests/unit/loader/list.rs"]
 mod tests;

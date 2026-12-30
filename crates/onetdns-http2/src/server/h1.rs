@@ -453,4 +453,5 @@ fn trim_ows(mut value: &[u8]) -> &[u8] {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/server/h1.rs"]
 mod tests;

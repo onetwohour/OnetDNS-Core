@@ -268,12 +268,6 @@ impl ServeStaleLayer {
         }
     }
 
-    #[cfg(test)]
-    fn store_answer(&self, request: &Message, key: StaleKey, answer: &Message) {
-        let epoch = self.cache.epoch();
-        Self::store_answer_shared(&self.store, self.keep, epoch, request, key, answer);
-    }
-
     fn settle(
         &self,
         epoch: CacheEpoch,
@@ -520,4 +514,5 @@ impl Resolver for ServeStaleLayer {
 }
 
 #[cfg(test)]
+#[path = "../../../tests/unit/resolver/layers/serve_stale.rs"]
 mod tests;

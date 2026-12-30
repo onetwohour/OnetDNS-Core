@@ -123,4 +123,5 @@ fn listed_macs(client: &ClientConfig) -> Vec<[u8; 6]> {
 }
 
 #[cfg(test)]
+#[path = "../../../tests/unit/control_api/clients/rotation.rs"]
 mod tests;

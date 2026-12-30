@@ -110,17 +110,6 @@ impl H3Client {
         self.conn.allow_peer_data(responses);
     }
 
-    /// Sends `message` as it is as a request on a new stream, for tests of the requests a server
-    /// refuses, which `send_request` does not make.
-    #[cfg(test)]
-    pub(crate) fn send_raw_request(&mut self, message: &[u8]) -> Result<u64, QuicError> {
-        let id = self.next_bidi << 2;
-        self.conn.send_stream(id, message, true)?;
-        self.next_bidi += 1;
-        self.in_flight.insert(id);
-        Ok(id)
-    }
-
     /// One malformed response closes the connection: the next response from that upstream on it
     /// cannot be trusted either.
     fn try_extract(&mut self, id: u64, response: Buffer) -> Result<(), QuicError> {
@@ -240,12 +229,6 @@ impl H3Client {
         Some((id, response))
     }
 
-    /// Every result [`H3Client::next_response`] would give.
-    #[cfg(test)]
-    pub(crate) fn take_responses(&mut self) -> Vec<(u64, H3Response)> {
-        std::iter::from_fn(|| self.next_response()).collect()
-    }
-
     /// Stops waiting for the response to request `id`. STOP_SENDING with H3_REQUEST_CANCELLED asks
     /// the server to stop, a request not yet sent never goes, and what still arrives on the stream
     /// is dropped.
@@ -259,18 +242,6 @@ impl H3Client {
     /// See [`Connection::next_datagram`].
     pub fn next_datagram(&mut self, out: &mut Vec<u8>) -> bool {
         self.conn.next_datagram(out)
-    }
-
-    /// The next datagram in a buffer of its own.
-    #[cfg(test)]
-    pub(crate) fn take_datagram(&mut self) -> Option<Vec<u8>> {
-        self.conn.take_datagram()
-    }
-
-    /// Takes a copy of `dg` in, so the caller keeps it as it was.
-    #[cfg(test)]
-    pub(crate) fn recv_copy(&mut self, dg: &[u8]) -> Result<(), QuicError> {
-        self.recv_datagram(&mut dg.to_vec())
     }
 
     pub fn is_handshake_complete(&self) -> bool {
@@ -308,4 +279,5 @@ impl H3Client {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/h3/client.rs"]
 mod tests;

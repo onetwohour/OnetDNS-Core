@@ -496,4 +496,5 @@ fn write_state_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/raft/storage.rs"]
 mod tests;

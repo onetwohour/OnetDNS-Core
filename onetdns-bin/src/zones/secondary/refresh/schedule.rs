@@ -139,12 +139,6 @@ impl Schedule {
         self.primaries.get(&primary).copied().unwrap_or(0)
     }
 
-    /// Transfers waiting for a connection.
-    #[cfg(test)]
-    pub(super) fn waiting(&self) -> usize {
-        self.waiting.len()
-    }
-
     pub(super) fn current(&self, job: &SecondaryRefreshJob) -> Option<&Tracked> {
         self.zones
             .get(&job.entry.name)
@@ -366,4 +360,5 @@ impl Schedule {
 }
 
 #[cfg(test)]
+#[path = "../../../../tests/unit/zones/secondary/refresh/schedule.rs"]
 mod tests;

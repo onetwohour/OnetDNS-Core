@@ -805,4 +805,5 @@ impl<S: QuicService> Listener<S> {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/transport/quic_listener/mod.rs"]
 mod tests;

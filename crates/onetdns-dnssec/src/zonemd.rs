@@ -232,4 +232,5 @@ pub fn compute_zonemd_simple(records: &[Record], apex: &Name, hash_alg: u8) -> O
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/zonemd.rs"]
 mod tests;

@@ -588,4 +588,5 @@ fn encrypted_extensions(alpn: Option<&[u8]>) -> Vec<u8> {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/conn/server.rs"]
 mod tests;

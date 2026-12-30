@@ -90,12 +90,6 @@ impl WirePromotionCandidate {
 }
 
 impl CacheHandle {
-    #[cfg(test)]
-    /// For generation swap tests.
-    pub(crate) fn ptr_eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.cache, &other.cache)
-    }
-
     pub fn clear(&self) -> usize {
         self.cache.clear()
     }
@@ -195,28 +189,6 @@ impl CacheHandle {
         });
     }
 
-    #[cfg(test)]
-    /// For tests.
-    pub(crate) fn wire_entry_for(&self, request: &Message) -> Option<WireEntry> {
-        let key = NormalizedRequestKey::from_request(request)?;
-        match &*self.cache.find(key.as_slice())? {
-            Entry::Wire(wire) | Entry::LocalWire(wire) => Some(wire.clone()),
-            Entry::Structured(_) | Entry::NsRule(_) | Entry::LocalWireMarker(_) => None,
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn install_local_wire_for_test(&self, request: &Message, wire: WireEntry) -> bool {
-        let Some(key) = FlightKey::from_request(request) else {
-            return false;
-        };
-        let entry = Entry::LocalWire(wire);
-        let bytes = slot_bytes(key.as_slice(), &entry);
-        self.cache
-            .write(key.as_slice(), |shard| shard.put(key.clone(), entry, bytes));
-        true
-    }
-
     #[cfg_attr(not(unix), allow(dead_code))]
     /// For other lanes, which look up only the cache and skip the response policy.
     pub(crate) fn lane_response(&self, request: &Message) -> Option<Message> {
@@ -279,4 +251,5 @@ impl CacheHandle {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/cache/handle.rs"]
 mod tests;

@@ -196,4 +196,5 @@ pub(super) fn web_reply(response: &[u8]) -> Option<HttpReply> {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/server/web.rs"]
 mod tests;

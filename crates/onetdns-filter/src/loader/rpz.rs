@@ -253,4 +253,5 @@ fn reversed_v6(reversed: &str) -> Option<Ipv6Addr> {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/loader/rpz.rs"]
 mod tests;

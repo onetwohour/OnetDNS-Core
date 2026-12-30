@@ -11,8 +11,6 @@ mod time;
 pub(crate) use algorithm::rsa_public_key_components;
 pub use algorithm::{scheme_from_sig_algid, PublicKeyAlgorithm};
 pub(crate) use extension::{extensions, Extension};
-#[cfg(test)]
-pub(crate) use time::civil_from_days;
 pub use time::{encode_time, parse_time};
 
 use std::net::IpAddr;
@@ -176,11 +174,6 @@ impl NameConstraints {
                     .saturating_mul(std::mem::size_of::<IpConstraint>()),
             )
     }
-}
-
-#[cfg(test)]
-thread_local! {
-    pub(crate) static SIGNATURE_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The TBSCertificate fields up to the subject, read in place.
@@ -389,7 +382,7 @@ impl X509 {
 
     pub fn verify_signed_by(&self, issuer: &X509) -> Result<(), TlsError> {
         #[cfg(test)]
-        SIGNATURE_CHECKS.with(|checks| checks.set(checks.get() + 1));
+        crate::testing::SIGNATURE_CHECKS.with(|checks| checks.set(checks.get() + 1));
         issuer.verify_signature(self.sig_scheme, &self.tbs_raw, &self.signature)
     }
 
@@ -490,75 +483,5 @@ fn decode_directory_string(tag: u8, value: &[u8]) -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::msg::consts;
-
-    #[test]
-    /// A scheme that does not fit the key is the peer's fault, not the certificate's, and a wrong
-    /// signature is decrypt_error. Mixing them sends the peer the wrong alert.
-    fn tls_signature_failures_name_their_cause() {
-        use p256::ecdsa::{signature::Signer, Signature, SigningKey};
-        use p256::pkcs8::DecodePrivateKey;
-
-        let ck = rcgen::generate_simple_self_signed(vec!["dns.example".to_string()]).unwrap();
-        let mut cert = X509::parse(ck.cert.der().as_ref()).unwrap();
-        let key = SigningKey::from(
-            p256::SecretKey::from_pkcs8_der(&ck.key_pair.serialize_der()).unwrap(),
-        );
-        let signature: Signature = key.sign(b"content");
-        let signature = signature.to_der().as_bytes().to_vec();
-
-        assert_eq!(
-            cert.verify_tls_signature(consts::ECDSA_SECP256R1_SHA256, b"content", &signature),
-            Ok(())
-        );
-        assert_eq!(
-            cert.verify_tls_signature(consts::ECDSA_SECP256R1_SHA256, b"tampered", &signature),
-            Err(TlsError::BadSignature)
-        );
-        assert_eq!(
-            cert.verify_tls_signature(consts::RSA_PSS_RSAE_SHA256, b"content", &signature),
-            Err(TlsError::IllegalParameter)
-        );
-        cert.public_key_algorithm = PublicKeyAlgorithm::RsaPss {
-            scheme: consts::RSA_PSS_RSAE_SHA256,
-        };
-        assert_eq!(
-            cert.verify_tls_signature(consts::RSA_PSS_RSAE_SHA256, b"content", &signature),
-            Err(TlsError::UnsupportedCertificate)
-        );
-    }
-
-    #[test]
-    fn parse_real_cert_and_verify_self_signed() {
-        let ck = rcgen::generate_simple_self_signed(vec![
-            "dns.example.com".to_string(),
-            "*.test.example".to_string(),
-        ])
-        .unwrap();
-        let der = ck.cert.der();
-        let cert = X509::parse(der.as_ref()).expect("X.509 파싱");
-
-        assert!(cert.matches_hostname("dns.example.com"));
-        assert!(cert.matches_hostname("a.test.example"));
-        assert!(!cert.matches_hostname("test.example"));
-        assert!(!cert.matches_hostname("evil.com"));
-
-        assert_eq!(cert.sig_scheme, consts::ECDSA_SECP256R1_SHA256);
-
-        assert_eq!(cert.public_key.len(), 65);
-        assert_eq!(cert.public_key_algorithm, PublicKeyAlgorithm::EcP256);
-        assert_eq!(cert.verify_self_signed(), Ok(()));
-
-        assert!(cert.valid_at(cert.not_before));
-        assert!(cert.valid_at(cert.not_after));
-        assert!(!cert.valid_at(cert.not_before - 1));
-        assert!(!cert.valid_at(cert.not_after + 1));
-
-        let mut bad = cert.clone();
-        let last = bad.tbs_raw.len() - 1;
-        bad.tbs_raw[last] ^= 0xFF;
-        assert!(bad.verify_self_signed().is_err());
-    }
-}
+#[path = "../tests/unit/x509.rs"]
+mod tests;

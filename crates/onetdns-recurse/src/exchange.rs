@@ -441,4 +441,5 @@ pub(crate) fn questions_case_exact(resp: &[Question], sent: &[Question]) -> bool
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/exchange.rs"]
 mod tests;

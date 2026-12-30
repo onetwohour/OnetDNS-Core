@@ -12,6 +12,7 @@ mod records;
 mod response;
 pub mod sign;
 #[cfg(test)]
+#[path = "../tests/unit/testing.rs"]
 mod testing;
 pub mod tsig;
 mod verify;

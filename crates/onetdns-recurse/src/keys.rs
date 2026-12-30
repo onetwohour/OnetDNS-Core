@@ -542,4 +542,5 @@ pub(crate) fn extract_ds(
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/keys.rs"]
 mod tests;

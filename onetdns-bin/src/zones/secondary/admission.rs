@@ -94,12 +94,6 @@ impl XfrBufferBudget {
             bytes: 0,
         }
     }
-
-    #[cfg(test)]
-    /// For tests.
-    fn used(&self) -> usize {
-        self.used.load(std::sync::atomic::Ordering::Acquire)
-    }
 }
 
 /// One transfer's share of the global response buffer, returned on drop.
@@ -562,4 +556,5 @@ impl SecondaryXfrAdmission {
 }
 
 #[cfg(test)]
+#[path = "../../../tests/unit/zones/secondary/admission.rs"]
 mod tests;

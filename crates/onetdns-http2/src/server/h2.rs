@@ -1172,4 +1172,5 @@ where
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/server/h2/mod.rs"]
 mod tests;

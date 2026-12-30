@@ -208,11 +208,6 @@ impl Forwarder {
         Ok(answer)
     }
 
-    #[cfg(test)]
-    pub(crate) fn record_upstream_result(&self, index: usize, elapsed: Duration, success: bool) {
-        self.stats[index].record(elapsed, success);
-    }
-
     /// Asks one upstream at a time.
     fn resolve_in_turn(
         &self,
@@ -389,4 +384,5 @@ fn upstream_wire(request: &Message) -> Result<Vec<u8>, ForwardError> {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/forwarder.rs"]
 mod tests;

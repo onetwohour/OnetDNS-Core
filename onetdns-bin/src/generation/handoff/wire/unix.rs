@@ -193,8 +193,3 @@ pub(super) fn socket_type(fd: &Passed) -> Result<SocketType, LinkError> {
 pub(crate) fn pair() -> io::Result<(Stream, Stream)> {
     UnixStream::pair()
 }
-
-#[cfg(test)]
-pub(crate) fn stream_pair() -> (Stream, Stream) {
-    pair().expect("a socket pair")
-}

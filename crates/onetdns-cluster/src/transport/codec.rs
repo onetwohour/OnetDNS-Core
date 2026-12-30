@@ -169,4 +169,5 @@ pub fn decode_msg(bytes: &[u8]) -> Option<Msg> {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/transport/codec.rs"]
 mod tests;

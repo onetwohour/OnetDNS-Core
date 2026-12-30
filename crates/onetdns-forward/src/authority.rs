@@ -234,4 +234,5 @@ fn query_server_uncollapsed(
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/authority.rs"]
 mod tests;

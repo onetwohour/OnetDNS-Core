@@ -535,4 +535,5 @@ impl Drop for Claim {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/filters/sources.rs"]
 mod tests;

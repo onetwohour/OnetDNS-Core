@@ -420,4 +420,5 @@ pub(crate) fn rollover_restart(
 }
 
 #[cfg(test)]
+#[path = "../../../tests/unit/zones/signing/rollover.rs"]
 mod tests;

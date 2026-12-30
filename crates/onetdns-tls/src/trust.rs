@@ -588,4 +588,5 @@ pub(crate) fn base64_decode(input: &[u8]) -> Option<Vec<u8>> {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/trust.rs"]
 mod tests;

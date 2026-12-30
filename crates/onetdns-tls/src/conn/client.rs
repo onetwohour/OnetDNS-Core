@@ -719,4 +719,5 @@ pub(super) fn client_handshake_tls12(
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/conn/client.rs"]
 mod tests;

@@ -655,35 +655,5 @@ pub fn firewall_remove(_port: u16) -> Result<(), String> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use onetdns_core::test_scratch::ScratchDir;
-
-    #[test]
-    /// A collision would restore another adapter's settings.
-    fn backup_names_do_not_collide_after_sanitizing_adapter_names() {
-        let dir = Path::new("backup");
-        assert_ne!(
-            backup_file(dir, "Ethernet-2"),
-            backup_file(dir, "Ethernet_2")
-        );
-    }
-
-    #[test]
-    fn backup_payload_is_bound_to_the_original_adapter() {
-        let dir = ScratchDir::new();
-        let path = backup_file(&dir, "Ethernet-2");
-        crate::atomic_file::atomic_write(&path, &backup_blob("Ethernet-2", b"1.1.1.1")).unwrap();
-
-        assert_eq!(read_backup(&path, "Ethernet-2").unwrap(), "1.1.1.1");
-        assert!(read_backup(&path, "Ethernet_2").is_err());
-
-        let id = backup_adapter_id("Ethernet-2");
-        let later = format!("ONETDNS-DNS-BACKUP\n{id} later=1\n1.1.1.1");
-        crate::atomic_file::atomic_write(&path, later.as_bytes()).unwrap();
-        assert_eq!(read_backup(&path, "Ethernet-2").unwrap(), "1.1.1.1");
-        let broken = format!("ONETDNS-DNS-BACKUP\n{id} later\n1.1.1.1");
-        crate::atomic_file::atomic_write(&path, broken.as_bytes()).unwrap();
-        assert!(read_backup(&path, "Ethernet-2").is_err());
-    }
-}
+#[path = "../../tests/unit/os/net.rs"]
+mod tests;

@@ -368,4 +368,5 @@ impl ClientIdentity {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/dhcp/message.rs"]
 mod tests;

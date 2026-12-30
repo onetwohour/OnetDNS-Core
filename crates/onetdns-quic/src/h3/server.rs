@@ -223,14 +223,6 @@ impl H3Connection {
         Some(request)
     }
 
-    /// Every request [`H3Connection::next_request`] would give, as (stream, DNS query).
-    #[cfg(test)]
-    pub(crate) fn take_requests(&mut self) -> Vec<(u64, Vec<u8>)> {
-        std::iter::from_fn(|| self.next_request())
-            .map(|r| (r.stream_id, r.into_wire()))
-            .collect()
-    }
-
     /// See [`answer_head`] for `max_age`.
     pub fn send_response(&mut self, id: u64, dns: &[u8], max_age: u32) -> Result<(), QuicError> {
         let mut response = Vec::new();
@@ -267,18 +259,6 @@ impl H3Connection {
     /// See [`Connection::next_datagram`].
     pub fn next_datagram(&mut self, out: &mut Vec<u8>) -> bool {
         self.conn.next_datagram(out)
-    }
-
-    /// The next datagram in a buffer of its own.
-    #[cfg(test)]
-    pub(crate) fn take_datagram(&mut self) -> Option<Vec<u8>> {
-        self.conn.take_datagram()
-    }
-
-    /// Takes a copy of `dg` in, so the caller keeps it as it was.
-    #[cfg(test)]
-    pub(crate) fn recv_copy(&mut self, dg: &[u8]) -> Result<(), QuicError> {
-        self.recv_datagram(&mut dg.to_vec(), usize::MAX)
     }
 
     pub fn is_handshake_complete(&self) -> bool {
@@ -347,4 +327,5 @@ impl H3Connection {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/h3/server.rs"]
 mod tests;

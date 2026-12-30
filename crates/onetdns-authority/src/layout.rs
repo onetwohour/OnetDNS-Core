@@ -460,4 +460,5 @@ impl Zone {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/layout.rs"]
 mod tests;

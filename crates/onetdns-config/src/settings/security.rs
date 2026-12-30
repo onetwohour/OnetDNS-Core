@@ -167,4 +167,5 @@ impl Config {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/settings/security.rs"]
 mod tests;

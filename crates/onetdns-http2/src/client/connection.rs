@@ -693,4 +693,5 @@ impl H2Connection {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/client/connection.rs"]
 mod tests;

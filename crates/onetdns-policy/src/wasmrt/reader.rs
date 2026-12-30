@@ -147,55 +147,5 @@ impl<'a> Reader<'a> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn leb128_rejects_overlong_and_oversized_encodings() {
-        assert_eq!(
-            Reader::new(&[0xff, 0xff, 0xff, 0xff, 0x0f]).u32().unwrap(),
-            u32::MAX
-        );
-        assert!(Reader::new(&[0xff, 0xff, 0xff, 0xff, 0x1f]).u32().is_err());
-        assert!(Reader::new(&[0x80, 0x80, 0x80, 0x80, 0x80, 0x00])
-            .u32()
-            .is_err());
-        assert_eq!(
-            Reader::new(&[0x80, 0x80, 0x80, 0x80, 0x00]).u32().unwrap(),
-            0
-        );
-        assert_eq!(Reader::new(&[0x7f]).s32().unwrap(), -1);
-        assert_eq!(
-            Reader::new(&[0xff, 0xff, 0xff, 0xff, 0x7f]).s32().unwrap(),
-            -1
-        );
-        assert!(Reader::new(&[0xff, 0xff, 0xff, 0xff, 0x4f]).s32().is_err());
-        assert_eq!(
-            Reader::new(&[0x80, 0x80, 0x80, 0x80, 0x78]).s32().unwrap(),
-            i32::MIN
-        );
-        assert!(Reader::new(&[0x80, 0x80, 0x80, 0x80, 0x70]).s32().is_err());
-        assert_eq!(
-            Reader::new(&[0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x7f])
-                .s64()
-                .unwrap(),
-            i64::MIN
-        );
-        assert!(
-            Reader::new(&[0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01])
-                .s64()
-                .is_err()
-        );
-        assert_eq!(
-            Reader::new(&[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01])
-                .u64()
-                .unwrap(),
-            u64::MAX
-        );
-        assert!(
-            Reader::new(&[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x03])
-                .u64()
-                .is_err()
-        );
-    }
-}
+#[path = "../../tests/unit/wasmrt/reader.rs"]
+mod tests;

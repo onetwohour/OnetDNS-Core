@@ -1057,4 +1057,5 @@ fn truncated(req: &Message, original: &Message) -> Message {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/udp.rs"]
 mod tests;

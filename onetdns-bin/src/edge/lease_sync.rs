@@ -278,4 +278,5 @@ fn binding(item: &Json) -> Result<dhcp::Binding, String> {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/edge/lease_sync.rs"]
 mod tests;

@@ -532,4 +532,5 @@ impl ServerHello {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/msg.rs"]
 mod tests;

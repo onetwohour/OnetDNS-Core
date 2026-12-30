@@ -310,4 +310,5 @@ pub(crate) fn sanitize_terminal_response(
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/response.rs"]
 mod tests;

@@ -349,4 +349,5 @@ pub fn answer_head(out: &mut Vec<u8>, dns_len: usize, max_age: u32) {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/h3/message.rs"]
 mod tests;

@@ -293,4 +293,5 @@ fn tcp_idle_pool() -> &'static SharedIdle<(SocketAddr, SocketAddr), Kept> {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/tcp_query.rs"]
 mod tests;

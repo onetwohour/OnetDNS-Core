@@ -10,6 +10,7 @@ mod reply;
 mod socket;
 mod store;
 #[cfg(test)]
+#[path = "../tests/unit/dhcp6/testing.rs"]
 mod testing;
 
 pub use message::{make_server_duid, valid_duid, MAX_DUID_LEN};

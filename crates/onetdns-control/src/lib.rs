@@ -8,8 +8,8 @@ mod persist;
 pub mod querylog;
 
 #[cfg(test)]
-#[global_allocator]
-static ALLOCATOR: onetdns_core::test_alloc::Counting = onetdns_core::test_alloc::Counting;
+#[path = "../tests/unit/testing.rs"]
+mod testing;
 
 pub use api::{
     adopt_credential_key, clear_acme_http01, cluster_status_without_raft, config_etag,

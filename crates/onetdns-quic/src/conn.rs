@@ -14,6 +14,7 @@ mod send;
 mod sending;
 mod streams;
 #[cfg(test)]
+#[path = "../tests/unit/conn/testing.rs"]
 pub(crate) mod testing;
 
 pub use close::{ClosePeriod, PeerClose};
@@ -532,25 +533,5 @@ impl Connection {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::conn::testing::{client_cfg, server_cfg};
-
-    #[test]
-    fn constructors_reject_unsupported_connection_id_lengths() {
-        let client = Connection::new_client(
-            client_cfg(vec![b"doq".to_vec()]),
-            vec![0u8; 21],
-            b"CLIENTID".to_vec(),
-            TransportParams::server_defaults(),
-        );
-        assert!(matches!(client, Err(QuicError::Frame)));
-
-        let server = Connection::new_server(
-            server_cfg(vec![b"doq".to_vec()]),
-            vec![0u8; 21],
-            TransportParams::server_defaults(),
-        );
-        assert!(server.is_closed());
-    }
-}
+#[path = "../tests/unit/conn.rs"]
+mod tests;

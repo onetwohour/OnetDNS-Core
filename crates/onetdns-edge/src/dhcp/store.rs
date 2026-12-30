@@ -390,4 +390,5 @@ pub(super) fn read_leases(
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/dhcp/store.rs"]
 mod tests;

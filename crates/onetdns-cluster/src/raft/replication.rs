@@ -235,4 +235,5 @@ impl RaftNode {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/raft/replication.rs"]
 mod tests;

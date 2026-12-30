@@ -675,4 +675,5 @@ fn min_ns_ttl(resp: &Message, zone: &Name) -> Option<u32> {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/walk.rs"]
 mod tests;

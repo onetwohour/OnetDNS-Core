@@ -1423,4 +1423,5 @@ fn rewrite_masked(
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/querylog/store.rs"]
 mod tests;

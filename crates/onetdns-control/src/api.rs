@@ -17,6 +17,7 @@ mod route;
 mod serve;
 mod stats;
 #[cfg(test)]
+#[path = "../tests/unit/api/testing.rs"]
 mod testing;
 mod websocket;
 

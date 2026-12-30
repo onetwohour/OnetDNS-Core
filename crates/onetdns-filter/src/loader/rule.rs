@@ -583,4 +583,5 @@ pub fn validate_rule(line: &str, allow: bool) -> Result<(), String> {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/loader/rule.rs"]
 mod tests;

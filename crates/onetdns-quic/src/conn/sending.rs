@@ -150,11 +150,6 @@ impl SendStreams {
             + self.heap
     }
 
-    #[cfg(test)]
-    pub(super) fn len(&self) -> usize {
-        self.streams.len()
-    }
-
     /// Some stream has data or its FIN to send, now or once the peer raises a limit.
     pub(super) fn has_unsent(&self) -> bool {
         self.turns.queued + self.turns.waiting > 0
@@ -392,4 +387,5 @@ fn kind(id: u64) -> usize {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/conn/sending.rs"]
 mod tests;

@@ -816,4 +816,5 @@ fn custom_ip_records(
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/native/response.rs"]
 mod tests;

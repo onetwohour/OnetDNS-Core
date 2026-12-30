@@ -10,10 +10,7 @@
 
 mod common;
 
-use common::{
-    collect, is_test_module_file, production_files, production_prefix, read, rel, root,
-    rust_sources,
-};
+use common::{production_files, read, rel, root, rust_sources};
 use std::path::PathBuf;
 
 const MIN_LOG_CALLS: usize = 400;
@@ -81,15 +78,7 @@ fn contains_any(haystack: &str, needles: &[&str]) -> Vec<String> {
 }
 
 fn production_sources() -> Vec<PathBuf> {
-    let repo = root();
-    let mut out = Vec::new();
-    collect(&repo.join("onetdns-bin/src"), "rs", &mut out);
-    let entries = std::fs::read_dir(repo.join("crates")).expect("crates 를 읽지 못했습니다");
-    for entry in entries.flatten() {
-        collect(&entry.path().join("src"), "rs", &mut out);
-    }
-    out.retain(|path| !is_test_module_file(path));
-    out.sort();
+    let out = production_files(&["crates", "onetdns-bin"]);
     assert!(
         out.len() > 50,
         "소스를 거의 찾지 못했습니다. 작업공간 배치가 바뀌었습니까"
@@ -328,10 +317,7 @@ fn every_literal(source: &str) -> Vec<(usize, String)> {
 fn all_log_calls() -> Vec<LogCall> {
     production_sources()
         .iter()
-        .flat_map(|path| {
-            let text = read(path);
-            macro_calls(&rel(path), production_prefix(&text))
-        })
+        .flat_map(|path| macro_calls(&rel(path), &read(path)))
         .collect()
 }
 
@@ -430,7 +416,7 @@ fn user_facing_errors_avoid_implementation_wording() {
     for path in paths {
         let name = rel(&path);
         let text = read(&path);
-        for (line, value) in string_literals(production_prefix(&text)) {
+        for (line, value) in string_literals(&text) {
             let hits = contains_any(&value, BANNED_IN_PUBLIC);
             if !hits.is_empty() {
                 found.push(format!("{name}:{line} {value:?} {hits:?}"));
@@ -453,7 +439,7 @@ fn runtime_strings_are_english() {
             continue;
         }
         let text = read(&path);
-        for (line, value) in every_literal(production_prefix(&text)) {
+        for (line, value) in every_literal(&text) {
             if has_korean(&value) {
                 let shown: String = value.chars().take(80).collect();
                 found.push(format!("{name}:{line} {shown:?}"));
@@ -472,7 +458,7 @@ fn no_terse_diagnostic_remains() {
     let mut found = Vec::new();
     for path in production_sources() {
         let text = read(&path);
-        for (line, value) in string_literals(production_prefix(&text)) {
+        for (line, value) in string_literals(&text) {
             let hits = contains_any(&value, TERSE_DIAGNOSTICS);
             if !hits.is_empty() {
                 found.push(format!("{}:{line} {value:?} {hits:?}", rel(&path)));

@@ -286,4 +286,5 @@ impl Resolver for AggressiveNsecLayer {
 }
 
 #[cfg(test)]
+#[path = "../../../tests/unit/resolver/layers/aggressive_nsec.rs"]
 mod tests;

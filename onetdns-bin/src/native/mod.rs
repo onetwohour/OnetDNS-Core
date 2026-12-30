@@ -315,12 +315,6 @@ impl NativeFeatureSwap {
         self.swap.load()
     }
 
-    /// Returns the count since the last call and resets it.
-    #[cfg(test)]
-    fn take_test_loads(&self) -> usize {
-        self.test_loads.swap(0, Ordering::Relaxed)
-    }
-
     pub fn store(&self, value: Arc<NativeFeatures>) {
         let lanes = value.lanes.bits();
         self.swap.store(value);
@@ -1171,16 +1165,6 @@ impl NativeServer {
         }
     }
 
-    #[cfg(test)]
-    #[allow(dead_code)]
-    pub fn with_reactor_lane(
-        self,
-        recursor: Arc<Recursor>,
-        cache: crate::cache::CacheHandle,
-    ) -> Self {
-        self.with_reactor_lane_runtime(Some(LaneResolver::Recurse(recursor)), cache)
-    }
-
     /// Attaches the slot even to a generation the lane cannot resolve for, so the lane can be
     /// enabled later.
     pub(crate) fn with_reactor_lane_runtime(
@@ -1265,17 +1249,6 @@ impl NativeServer {
         self
     }
 
-    #[cfg(test)]
-    pub fn with_notify_secondaries(
-        mut self,
-        secondaries: Vec<(ApName, std::net::IpAddr, Option<ApName>)>,
-        kick: Arc<NotifyKick>,
-    ) -> Self {
-        self.edit_authority(|a| a.notify = NotifySources::new(secondaries, []));
-        self.notify_kick = kick;
-        self
-    }
-
     pub fn with_features(mut self, features: NativeFeatures) -> Self {
         self.features = Arc::new(NativeFeatureSwap::from_pointee(features));
         self
@@ -1335,25 +1308,6 @@ impl NativeServer {
         self
     }
 
-    #[cfg(test)]
-    /// When required, unsigned requests are rejected.
-    pub fn with_tsig(self, keys: Vec<onetdns_dnssec::tsig::TsigKey>, required: bool) -> Self {
-        self.edit_authority(|a| {
-            a.tsig_keys = keys.into_iter().collect();
-            a.xfr_tsig_required = required;
-        });
-        self
-    }
-
-    #[cfg(test)]
-    pub fn with_ddns(self, allow: Vec<IpNet>, tsig_required: bool) -> Self {
-        self.edit_authority(|a| {
-            a.update_allow = onetdns_core::NetIndex::new(&allow);
-            a.update_tsig_required = tsig_required;
-        });
-        self
-    }
-
     pub fn with_update_notify(mut self, notify: Arc<dyn Fn(&ApName, u32) + Send + Sync>) -> Self {
         self.update_notify = Some(notify);
         self
@@ -1381,4 +1335,9 @@ impl NativeServer {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/native/testing.rs"]
+mod testing;
+
+#[cfg(test)]
+#[path = "../../tests/unit/native/mod.rs"]
 mod tests;

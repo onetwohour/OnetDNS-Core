@@ -310,4 +310,5 @@ impl Reply {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/dhcp6/message.rs"]
 mod tests;

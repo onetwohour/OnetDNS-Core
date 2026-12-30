@@ -1,10 +1,7 @@
 //! Log compaction: taking a snapshot, sending it in chunks, and installing one.
 
 use super::bytes::encoded_len;
-use super::{
-    LogEntry, Msg, NodeId, Output, Peer, RaftNode, Role, Snapshot, MAX_SNAPSHOT_BYTES,
-    SNAPSHOT_LOG_BYTES,
-};
+use super::{LogEntry, Msg, NodeId, Output, Peer, RaftNode, Role, Snapshot, MAX_SNAPSHOT_BYTES};
 
 /// A snapshot arriving in chunks. Remembers the leader and term so chunks from different
 /// snapshots never mix when the leader changes.
@@ -21,8 +18,8 @@ pub(super) struct IncomingSnapshot {
 impl RaftNode {
     /// Whether the entries applied since the snapshot are worth a new one.
     pub fn snapshot_due(&self) -> bool {
-        self.log.bytes() > SNAPSHOT_LOG_BYTES
-            && encoded_len(self.applied_entries_after_snapshot()) > SNAPSHOT_LOG_BYTES
+        let due = self.cfg.snapshot_log_bytes;
+        self.log.bytes() > due && encoded_len(self.applied_entries_after_snapshot()) > due
     }
 
     /// Entries applied since the snapshot; the caller builds the next snapshot from them.
@@ -274,4 +271,5 @@ impl RaftNode {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/raft/snapshot.rs"]
 mod tests;

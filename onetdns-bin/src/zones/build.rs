@@ -467,4 +467,5 @@ fn saved_secondary_zone(
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/zones/build.rs"]
 mod tests;
