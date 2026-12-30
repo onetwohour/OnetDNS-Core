@@ -11,12 +11,13 @@ use crate::frame;
 use crate::hpack;
 use crate::server::testing::{
     answer, answered_on, barrier, base64url_encode, doh_post_header_block, fixed_web, get_block,
-    h2_connect, h2_connect_with, h2_exchange_on, initial_window, open_stream, resets,
-    response_headers, spawn_shared,
+    h2_connect, h2_connect_with, h2_exchange_on, initial_window, open_stream, request_block,
+    resets, response_headers, spawn_shared, FixedWeb,
 };
-use crate::server::{DohAnswer, TestServer};
+use crate::server::{DohAnswer, Request, TestServer, Web};
 use crate::testing::{read_frame, send_frame};
 
+mod frames;
 mod later;
 mod memory;
 
@@ -168,25 +169,6 @@ fn server_rejects_client_push_promise() {
     let (ack, _) = read_frame(&mut client).unwrap();
     assert_eq!(ack.frame_type, frame_type::SETTINGS);
     assert!(ack.has_flag(flags::ACK));
-    drop(client);
-
-    assert!(matches!(server.join().unwrap(), Err(H2Error::Protocol)));
-}
-
-#[test]
-fn server_requires_client_settings_as_first_frame() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    let server = thread::spawn(move || {
-        let mut stream = deadline_accept(&listener);
-        TestServer::new("/dns-query", |query, _| answer(query.to_vec())).h2(&mut stream)
-    });
-
-    let mut client = deadline_connect(addr);
-    client.write_all(frame::PREFACE).unwrap();
-    send_frame(&mut client, frame_type::PING, 0, 0, &[0; 8]).unwrap();
-    let (initial, _) = read_frame(&mut client).unwrap();
-    assert_eq!(initial.frame_type, frame_type::SETTINGS);
     drop(client);
 
     assert!(matches!(server.join().unwrap(), Err(H2Error::Protocol)));
@@ -465,7 +447,6 @@ fn stream_reset_for_late_data_drops_its_pending_answer() {
 }
 
 #[test]
-/// The next stream gets the buffers of the last one closed, and must get them empty.
 fn a_reset_streams_partial_body_does_not_reach_the_next_request() {
     let (addr, server) = spawn_server(|query, _| answer(query.to_vec()));
     let mut client = h2_connect(addr);
@@ -605,7 +586,7 @@ fn echo() -> impl Site {
     TestServer::new("/dns-query", |query, _| answer(query.to_vec()))
 }
 
-/// A connection run frame by frame, without the frame loop's flushes.
+/// A connection run frame by frame.
 fn driven() -> H2 {
     driven_within(usize::MAX)
 }
@@ -614,21 +595,37 @@ fn driven_within(limit: usize) -> H2 {
     H2::paid_by(Share::new(Arc::new(Budget::new(limit))), PATIENCE)
 }
 
-/// Hands `conn` one frame and returns the frames it wrote: type, stream, payload.
-fn drive(conn: &mut H2, kind: u8, flags: u8, sid: u32, payload: &[u8]) -> Vec<(u8, u32, Vec<u8>)> {
-    let mut out = Vec::new();
+fn hand(conn: &mut H2, out: &mut Vec<u8>, kind: u8, flags: u8, sid: u32, payload: &[u8]) -> Flow {
     let h = FrameHeader {
         length: payload.len() as u32,
         frame_type: kind,
         flags,
         stream_id: sid,
     };
-    let flow = conn.frame(&mut echo(), &mut out, h, payload);
+    conn.frame(&mut echo(), out, h, payload)
+}
+
+/// The type, stream and payload of each.
+type Frames = Vec<(u8, u32, Vec<u8>)>;
+
+/// Hands `conn` one frame and returns the frames it wrote.
+fn drive(conn: &mut H2, kind: u8, flags: u8, sid: u32, payload: &[u8]) -> Frames {
+    let mut out = Vec::new();
+    let flow = hand(conn, &mut out, kind, flags, sid, payload);
     assert!(flow.unwrap().is_continue());
     frames_in(&out)
 }
 
-fn frames_in(out: &[u8]) -> Vec<(u8, u32, Vec<u8>)> {
+/// A stream whose client takes `send_window` bytes of a response.
+fn stream(id: u32, send_window: i32) -> Stream {
+    Stream {
+        id,
+        send_window,
+        received: 0,
+    }
+}
+
+fn frames_in(out: &[u8]) -> Frames {
     let mut frames = Vec::new();
     let mut rest = out;
     while let Some(h) = FrameHeader::parse(rest) {
@@ -649,6 +646,34 @@ fn window_updates(frames: &[(u8, u32, Vec<u8>)]) -> Vec<(u32, u32)> {
         .collect()
 }
 
+fn data_on(frames: &Frames, sid: u32) -> Vec<u8> {
+    let data = frames
+        .iter()
+        .filter(|(kind, on, _)| (*kind, *on) == (frame_type::DATA, sid));
+    data.flat_map(|(.., payload)| payload.clone()).collect()
+}
+
+/// The RST_STREAM frames among `frames`: stream and code.
+fn resets_in(frames: &Frames) -> Vec<(u32, u32)> {
+    let resets = frames
+        .iter()
+        .filter(|(kind, ..)| *kind == frame_type::RST_STREAM);
+    let code = |payload: &[u8]| u32::from_be_bytes(payload.try_into().unwrap());
+    resets
+        .map(|(_, sid, payload)| (*sid, code(payload)))
+        .collect()
+}
+
+/// The status of the first response among `frames`.
+fn status_in(frames: &Frames) -> Option<String> {
+    let (.., block) = frames
+        .iter()
+        .find(|(kind, ..)| *kind == frame_type::HEADERS)?;
+    let head = Decoder::new(4096).decoded(block).unwrap();
+    let status = head.get(b":status")?.to_vec();
+    Some(String::from_utf8(status).unwrap())
+}
+
 #[test]
 /// The client cannot have sent frames on more streams reset before it read their RST_STREAM than
 /// it may have open at once, so that many are remembered, and no more memory is kept.
@@ -665,11 +690,8 @@ fn reset_streams_are_remembered_up_to_the_stream_limit() {
         let frames = drive(&mut conn, frame_type::DATA, 0, sid, b"late");
         assert_eq!(frames, [(frame_type::RST_STREAM, sid, closed.clone())]);
     }
-    let capacity = conn.resets.ids.capacity();
-    assert_eq!(
-        capacity, MAX_H2_STREAMS,
-        "끊은 스트림 {capacity}개 자리를 둡니다"
-    );
+    let room = conn.resets.held() / size_of::<u32>();
+    assert_eq!(room, MAX_H2_STREAMS, "끊은 스트림을 기억하는 자리");
     for &sid in &streams[2..] {
         assert!(
             drive(&mut conn, frame_type::DATA, 0, sid, b"late").is_empty(),
@@ -706,8 +728,8 @@ fn trailers_on_an_ended_stream_reset_it() {
 }
 
 #[test]
-/// A stream still sending gets its credit back with each DATA frame, and one that has ended needs
-/// none. The connection's comes back in one WINDOW_UPDATE once half its window is spent.
+/// It comes back in one WINDOW_UPDATE once half the window is spent, on the connection and on a
+/// stream still sending, padding included. A stream that has ended needs none.
 fn receive_credit_comes_back_when_the_client_needs_it() {
     let mut conn = driven();
     let block = doh_post_header_block();
@@ -718,12 +740,13 @@ fn receive_credit_comes_back_when_the_client_needs_it() {
         1,
         &block,
     );
-    let frame = vec![0; DEFAULT_MAX_FRAME];
+    let mut frame = vec![0; DEFAULT_MAX_FRAME];
+    frame[0] = u8::MAX;
     let full = DEFAULT_MAX_FRAME as u32;
-    let sent = drive(&mut conn, frame_type::DATA, 0, 1, &frame);
-    assert_eq!(window_updates(&sent), [(1, full)]);
-    let sent = drive(&mut conn, frame_type::DATA, 0, 1, &frame);
-    assert_eq!(window_updates(&sent), [(0, 2 * full), (1, full)]);
+    let sent = drive(&mut conn, frame_type::DATA, flags::PADDED, 1, &frame);
+    assert_eq!(window_updates(&sent), []);
+    let sent = drive(&mut conn, frame_type::DATA, flags::PADDED, 1, &frame);
+    assert_eq!(window_updates(&sent), [(0, 2 * full), (1, 2 * full)]);
     let sent = drive(&mut conn, frame_type::DATA, flags::END_STREAM, 1, QUERY);
     assert!(
         window_updates(&sent).is_empty(),
@@ -733,20 +756,22 @@ fn receive_credit_comes_back_when_the_client_needs_it() {
 }
 
 #[test]
-fn data_on_a_stream_never_opened_ends_the_connection() {
-    for sid in [1, 2] {
-        let (addr, server) = spawn_server(|query, _| answer(query.to_vec()));
-        let mut client = h2_connect(addr);
-        send_frame(&mut client, frame_type::DATA, flags::END_STREAM, sid, QUERY).unwrap();
-        client
-            .set_read_timeout(Some(std::time::Duration::from_secs(2)))
-            .unwrap();
-        while read_frame(&mut client).is_ok() {}
-        drop(client);
-        assert!(
-            server.join().unwrap().is_err(),
-            "열리지 않은 스트림 {sid} 의 DATA 를 연결 오류로 다루지 않았습니다"
-        );
+fn a_frame_on_a_stream_never_opened_ends_the_connection() {
+    let one = 1u32.to_be_bytes();
+    for (kind, payload) in [
+        (frame_type::DATA, QUERY),
+        (frame_type::RST_STREAM, &one),
+        (frame_type::WINDOW_UPDATE, &one),
+    ] {
+        // One the client may still open, and one only a server could.
+        for sid in [5, 2] {
+            let mut conn = driven();
+            let block = doh_post_header_block();
+            let whole = flags::END_HEADERS | flags::END_STREAM;
+            drive(&mut conn, frame_type::HEADERS, whole, 3, &block);
+            let flow = hand(&mut conn, &mut Vec::new(), kind, 0, sid, payload);
+            assert!(flow.is_err(), "{sid}번 스트림의 {kind}번 프레임");
+        }
     }
 }
 
@@ -820,12 +845,8 @@ fn answers_waiting_for_window_hold_their_stream_slots() {
 /// A request error keeps its 4xx on HTTP/2 as on HTTP/1.1; a 5xx would make the client resend.
 fn doh_body_rejections_are_client_errors_not_server_errors() {
     let mut output = Vec::new();
-    driven().queue_response(
-        &mut output,
-        1,
-        AppResponse::Status(STATUS_BAD_REQUEST),
-        false,
-    );
+    let response = AppResponse::Status(STATUS_BAD_REQUEST);
+    driven().respond(&mut output, stream(1, INITIAL_WINDOW), response, false);
     let mut wire = std::io::Cursor::new(output);
     let (frame_header, payload) = read_frame(&mut wire).unwrap();
     let block = strip_headers(&payload, frame_header.flags).unwrap();
@@ -847,7 +868,8 @@ fn a_bodiless_response_stops_a_request_still_arriving() {
             relayed(b"HTTP/1.1 413 Payload Too Large\r\n\r\n"),
         ] {
             let mut output = Vec::new();
-            driven().queue_response(&mut output, 1, response, request_open);
+            let stream = stream(1, INITIAL_WINDOW);
+            driven().respond(&mut output, stream, response, request_open);
             let mut wire = std::io::Cursor::new(output);
             let mut frames = Vec::new();
             while let Ok((header, payload)) = read_frame(&mut wire) {
@@ -874,51 +896,6 @@ fn a_bodiless_response_stops_a_request_still_arriving() {
 }
 
 #[test]
-/// A 5xx instead would make the client resend the query; no HEADERS may go out.
-fn withheld_answers_end_the_connection_without_a_response() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    let server = thread::spawn(move || {
-        let mut stream = deadline_accept(&listener);
-        TestServer::new("/dns-query", |_, _| Ok(None)).h2(&mut stream)
-    });
-    let mut client = deadline_connect(addr);
-    client.write_all(frame::PREFACE).unwrap();
-    send_frame(&mut client, frame_type::SETTINGS, 0, 0, &[]).unwrap();
-    let path = format!(
-        "/dns-query?dns={}",
-        base64url_encode(&[0xAB, 0xCD, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00])
-    );
-    let block = hpack::encode_response(&[
-        (":method", "GET"),
-        (":scheme", "https"),
-        (":authority", "dns.test"),
-        (":path", &path),
-        ("accept", "application/dns-message"),
-    ]);
-    send_frame(
-        &mut client,
-        frame_type::HEADERS,
-        flags::END_HEADERS | flags::END_STREAM,
-        1,
-        &block,
-    )
-    .unwrap();
-    let mut frames = Vec::new();
-    while let Ok((frame_header, _)) = read_frame(&mut client) {
-        frames.push(frame_header.frame_type);
-    }
-    assert!(
-        matches!(server.join().unwrap(), Ok(())),
-        "답하지 않기로 한 것을 HTTP/2 연결 오류로 끝냈습니다"
-    );
-    assert!(
-        frames.iter().all(|kind| *kind == frame_type::SETTINGS),
-        "답하지 않기로 한 요청에 HTTP/2 프레임을 보냈습니다: {frames:?}"
-    );
-}
-
-#[test]
 /// RFC 8484 requires explicit freshness no longer than the minimum TTL of the answer section.
 fn doh_responses_declare_their_freshness() {
     let mut conn = driven();
@@ -927,15 +904,11 @@ fn doh_responses_declare_their_freshness() {
         (u32::MAX, "private, max-age=4294967295"),
     ] {
         let mut output = Vec::new();
-        conn.queue_response(
-            &mut output,
-            1,
-            AppResponse::Dns {
-                wire: &[1, 2, 3],
-                max_age,
-            },
-            false,
-        );
+        let response = AppResponse::Dns {
+            wire: &[1, 2, 3],
+            max_age,
+        };
+        conn.respond(&mut output, stream(1, INITIAL_WINDOW), response, false);
         let mut wire = std::io::Cursor::new(output);
         let (frame_header, payload) = read_frame(&mut wire).unwrap();
         assert_eq!(frame_header.frame_type, frame_type::HEADERS);

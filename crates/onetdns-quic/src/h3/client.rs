@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
-use onetdns_core::memory::{queue_room, upstream_responses, Budget, Buffer, Share};
+use onetdns_core::memory::{queue_room, Budget, Buffer, Holder, Share};
 use onetdns_http2::server::{StackStr, MAX_DNS_MESSAGE};
 use onetdns_http2::Fields;
 
@@ -43,7 +43,7 @@ impl H3Client {
             control: Control::new(Role::Client),
             fields: Fields::default(),
             in_flight: HashSet::new(),
-            budget: upstream_responses().clone(),
+            budget: Holder::UpstreamResponses.budget().clone(),
         }
     }
 

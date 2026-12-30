@@ -1,10 +1,11 @@
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::thread::ThreadId;
 
+use onetdns_core::admission::CONNECTION_BYTES;
 use onetdns_core::poll::Poller;
 use onetdns_core::tcp::{DRAIN_IDLE, DRAIN_LIMIT};
 use onetdns_core::IpNet;
@@ -38,6 +39,26 @@ fn listen(streams: &Streams, service: impl Service) -> StreamListener {
 
 fn serve(handler: Arc<dyn Handler>) -> StreamListener {
     listen(&start(handler, 1), PlainDns::new(None))
+}
+
+/// A connection that a loop of a stopped `listener` accepted before it heard of the stop.
+fn deal_late(streams: &Streams, listener: Arc<Listener>) -> Client {
+    let socket = TcpListener::bind(LOOPBACK).unwrap();
+    let client = Client::to(socket.local_addr().unwrap());
+    let (stream, peer) = socket.accept().unwrap();
+    stream.set_nonblocking(true).unwrap();
+    let place = limiter(1).try_acquire().unwrap();
+    streams.0 .0[0].post(Event::Connection(Accepted {
+        stream,
+        peer,
+        place,
+        listener,
+    }));
+    client
+}
+
+fn limiter(max: usize) -> Arc<ConnectionLimiter> {
+    Arc::new(ConnectionLimiter::new(max, || usize::MAX))
 }
 
 struct Client(TcpStream);
@@ -515,10 +536,11 @@ mod session {
         let mut client = Client::of(&listener);
         client.send(b"h");
         assert_eq!(take(&mut client, 1), b"H");
+        let rounds = handler.rounds() + 1;
         client.send(b"lrest");
         assert_eq!(take(&mut client, 1), b"L");
         wait_until("연결을 넘기지 않았습니다", || {
-            !service.left.lock().unwrap().is_empty()
+            handler.rounds() == rounds
         });
         let left = service.left.lock().unwrap().pop();
         let Left {
@@ -527,7 +549,6 @@ mod session {
             place,
         } = left.unwrap();
         assert_eq!(unread, b"rest");
-        let rounds = handler.rounds();
         client.send(b"more");
         std::thread::sleep(Duration::from_millis(100));
         assert_eq!(handler.rounds(), rounds, "넘긴 소켓이 루프를 깨웠습니다");
@@ -573,16 +594,7 @@ mod session {
         let mut stopped = listen(&streams, Commands::default());
         let listener = stopped.listener.clone().unwrap();
         stopped.stop_reading();
-        let acceptor = TcpListener::bind(LOOPBACK).unwrap();
-        let mut client = Client::to(acceptor.local_addr().unwrap());
-        let (stream, peer) = acceptor.accept().unwrap();
-        let place = ConnectionLimiter::new(1).try_acquire().unwrap();
-        streams.0 .0[0].post(Event::Connection(Accepted {
-            stream,
-            peer,
-            place,
-            listener,
-        }));
+        let mut client = deal_late(&streams, listener);
         assert_eq!(take(&mut client, 4), b"stop");
     }
 
@@ -700,25 +712,151 @@ mod lane {
 mod limit {
     use super::*;
 
-    #[test]
-    fn a_connection_over_the_limit_is_closed_at_once() {
-        let connections = ConnectionLimiter::new(1);
+    fn limited(loops: usize, connections: Arc<ConnectionLimiter>) -> Streams {
         let config = StreamConfig {
             connections,
+            ..config(loops)
+        };
+        Streams::start(Arc::new(EchoA::default()), &config).unwrap()
+    }
+
+    /// Loops that hold at most `max` connections together.
+    fn with_room(loops: usize, max: usize) -> Streams {
+        limited(loops, limiter(max))
+    }
+
+    #[test]
+    fn connections_give_places_back_one_at_a_time() {
+        static MEMORY: AtomicUsize = AtomicUsize::new(3 * CONNECTION_BYTES);
+        let memory = || MEMORY.load(Ordering::SeqCst);
+        let connections = Arc::new(ConnectionLimiter::new(usize::MAX, memory));
+        let listener = listen(&limited(1, connections), PlainDns::new(None));
+        let connect = || {
+            let mut client = Client::of(&listener);
+            assert!(client.asked(1));
+            client
+        };
+        let mut open: VecDeque<_> = (0..3).map(|_| connect()).collect();
+        MEMORY.store(CONNECTION_BYTES, Ordering::SeqCst);
+        for closed in [2, 2, 1, 1] {
+            open.push_back(connect());
+            for mut replaced in open.drain(..closed) {
+                assert!(replaced.closed());
+            }
+            assert!(open.iter_mut().all(|client| client.asked(2)));
+        }
+    }
+
+    #[test]
+    fn a_new_connection_replaces_one_nobody_uses() {
+        let listener = listen(&with_room(1, 2), PlainDns::new(None));
+        let mut used = Client::of(&listener);
+        assert!(used.asked(1));
+        let mut silent = Client::of(&listener);
+        let limited = error_count("do53-tcp", "connection_limit");
+        let mut new = Client::of(&listener);
+        assert!(new.asked(2));
+        assert!(silent.closed(), "묻지 않은 연결을 남겼습니다");
+        assert!(error_count("do53-tcp", "connection_limit") > limited);
+        assert!(used.asked(3), "쓰던 연결을 닫았습니다");
+
+        assert!(new.asked(4));
+        assert!(Client::of(&listener).asked(5));
+        assert!(used.closed(), "모두 쓰는 중이면 먼저 온 연결의 차례입니다");
+        assert!(new.asked(6));
+    }
+
+    #[test]
+    fn a_new_connection_replaces_one_of_the_network_with_the_most() {
+        let Ok(socket) = onetdns_core::listen::tcp("[::]:0".parse().unwrap()) else {
+            return;
+        };
+        let port = socket.local_addr().unwrap().port();
+        let sockets = vec![socket];
+        let listener = with_room(1, 3).listen(sockets, PlainDns::new(None));
+        let _listener = listener.unwrap();
+        let mut alone = Client::to(([0, 0, 0, 0, 0, 0, 0, 1], port).into());
+        assert!(alone.asked(1));
+        let mut many = [2, 3, 4].map(|id| {
+            let mut client = Client::to(([127, 0, 0, 1], port).into());
+            assert!(client.asked(id));
+            client
+        });
+        assert!(many[0].closed());
+        assert!(alone.asked(5), "하나뿐인 네트워크의 연결을 닫았습니다");
+    }
+
+    #[test]
+    fn a_replaced_connection_has_the_last_word() {
+        let service = Commands::default();
+        let listener = listen(&with_room(1, 1), service.clone());
+        let mut first = Client::of(&listener);
+        first.send(b"h");
+        let mut answer = [0; 1];
+        first.0.read_exact(&mut answer).unwrap();
+        let _second = Client::of(&listener);
+        let mut last = String::new();
+        first.0.read_to_string(&mut last).unwrap();
+        assert_eq!(last, "bye");
+        assert_eq!(service.cuts.lock().unwrap().pop(), Some(None));
+    }
+
+    #[test]
+    fn a_query_the_pool_has_no_memory_for_closes_its_connection() {
+        let script = Arc::new(Script::new(Finish::Never));
+        let connections = limiter(1);
+        let config = StreamConfig {
+            connections: connections.clone(),
             ..config(1)
         };
-        let streams = Streams::start(Arc::new(EchoA::default()), &config).unwrap();
+        let streams = Streams::start(script.clone(), &config).unwrap();
         let listener = listen(&streams, PlainDns::new(None));
-        let mut first = Client::of(&listener);
+        let mut client = Client::of(&listener);
+        client.ask([1], "miss.example");
+        wait_until("레인이 질의를 받지 않았습니다", || {
+            !seen(&script.taken).is_empty()
+        });
+        let shares = [(); 2].map(|()| connections.share());
+        assert!(shares[0].resize(0, shares[0].room()));
+        assert!(shares[1].resize(0, 1));
+        script.finish(Finish::GiveBack);
+        assert!(client.closed());
+    }
+
+    #[test]
+    fn a_loop_with_nothing_to_replace_refuses() {
+        let streams = with_room(2, 1);
+        let sockets = [0, 1].map(|_| TcpListener::bind(LOOPBACK).unwrap());
+        let addrs = [0, 1].map(|at| sockets[at].local_addr().unwrap());
+        let listener = streams.listen(sockets.into(), PlainDns::new(None));
+        let _listener = listener.unwrap();
+        let mut first = Client::to(addrs[0]);
         assert!(first.asked(1));
-        let refused = error_count("do53-tcp", "connection_limit");
-        assert!(Client::of(&listener).closed());
-        assert!(error_count("do53-tcp", "connection_limit") > refused);
+        let limited = error_count("do53-tcp", "connection_limit");
+        assert!(Client::to(addrs[1]).closed());
+        assert!(error_count("do53-tcp", "connection_limit") > limited);
+        assert!(first.asked(2));
         drop(first);
         wait_until(
             "닫힌 연결이 자리를 돌려주지 않았습니다",
-            || Client::of(&listener).asked(2),
+            || Client::to(addrs[1]).asked(3),
         );
+    }
+
+    #[test]
+    fn what_replaces_a_connection_is_not_dealt_out() {
+        let listener = listen(&with_room(2, 2), PlainDns::new(None));
+        let mut dealt = Client::of(&listener);
+        assert!(dealt.asked(1));
+        let mut kept = Client::of(&listener);
+        assert!(kept.asked(2));
+        for id in 3..6 {
+            let mut new = Client::of(&listener);
+            assert!(new.asked(id), "{id}번째 연결을 받지 않았습니다");
+            assert!(kept.closed());
+            kept = new;
+        }
+        assert!(dealt.asked(6));
     }
 
     struct Idle(Duration);
@@ -868,17 +1006,7 @@ mod stop {
         let mut listener = listen(&streams, PlainDns::new(None));
         let shared = listener.listener.clone().unwrap();
         listener.stop_reading();
-
-        let accepting = TcpListener::bind(LOOPBACK).unwrap();
-        let mut client = Client::to(accepting.local_addr().unwrap());
-        let (stream, peer) = accepting.accept().unwrap();
-        let place = ConnectionLimiter::new(1).try_acquire().unwrap();
-        streams.0 .0[0].post(Event::Connection(Accepted {
-            stream,
-            peer,
-            place,
-            listener: shared,
-        }));
+        let mut client = deal_late(&streams, shared);
         assert!(client.asked(1));
         assert!(client.closed());
         listener.drain();

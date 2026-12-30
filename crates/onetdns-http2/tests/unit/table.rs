@@ -11,7 +11,7 @@ impl Table {
 /// matching a list of separate entries.
 fn the_table_matches_a_list_of_separate_entries() {
     let limit = 256;
-    let mut table = Table::new(limit);
+    let mut table = Table::new(limit as u16);
     let mut model: VecDeque<(Vec<u8>, Vec<u8>)> = VecDeque::new();
     let model_size = |model: &VecDeque<(Vec<u8>, Vec<u8>)>| -> usize {
         model

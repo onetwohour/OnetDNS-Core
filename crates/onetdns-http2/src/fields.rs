@@ -36,6 +36,13 @@ impl Coded<'_> {
 }
 
 impl Fields {
+    pub const fn new() -> Self {
+        Self {
+            bytes: Vec::new(),
+            ends: Vec::new(),
+        }
+    }
+
     /// Empties the list and keeps its capacity.
     pub fn clear(&mut self) {
         self.bytes.clear();

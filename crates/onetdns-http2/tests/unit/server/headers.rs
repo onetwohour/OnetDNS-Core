@@ -1,5 +1,8 @@
+use onetdns_core::memory::Holder;
+
 use super::*;
 use crate::server::testing::owned_headers;
+use crate::server::{MAX_DNS_MESSAGE, MAX_ODOH_MESSAGE};
 
 #[test]
 /// Each rejection gets the status that matches its reason, the same on both transports. RFC
@@ -61,6 +64,18 @@ fn doh_header_rejections_carry_the_matching_status() {
         Err("400"),
         "겹친 헤더는 형식 문제가 아니라 요청이 어긋난 것입니다"
     );
+
+    assert!(valid_doh_request_headers(&owned_headers(&base), MAX_DNS_MESSAGE).is_ok());
+    let too_long = MAX_DNS_MESSAGE + 1;
+    let mut declared = owned_headers(&base);
+    declared.push(b"content-length", too_long.to_string().as_bytes());
+    for headers in [owned_headers(&base), declared] {
+        assert_eq!(
+            valid_doh_request_headers(&headers, too_long),
+            Err("413"),
+            "DNS 메시지보다 긴 본문은 413 입니다"
+        );
+    }
 }
 
 #[test]
@@ -121,4 +136,17 @@ fn doh_headers_reject_duplicates_bad_order_and_body_length_mismatch() {
     let mut other_host = owned_headers(&valid);
     other_host.push(b"host", b"other.test");
     assert!(valid_doh_request_headers(&other_host, 3).is_err());
+}
+
+#[test]
+fn a_body_may_be_as_long_as_its_type_allows() {
+    for (media, most) in [
+        (Media::Dns, MAX_DNS_MESSAGE),
+        (Media::Oblivious, MAX_ODOH_MESSAGE),
+        (Media::OhttpRequest, Holder::DohRequests.bytes()),
+    ] {
+        let refused = |length| Content::of(b"POST", Some(media), Some(length)).err();
+        assert_eq!(refused(most), None, "{media:?}");
+        assert_eq!(refused(most + 1), Some("413"), "{media:?}");
+    }
 }

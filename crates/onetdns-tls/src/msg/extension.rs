@@ -6,6 +6,11 @@ use crate::tls12::{EXT_EC_POINT_FORMATS, EXT_EXTENDED_MASTER_SECRET, EXT_RENEGOT
 use crate::wire::{Reader, Writer};
 use crate::TlsError;
 
+/// Whether `name` fits server_name, where RFC 6066 has a DNS host name: 253 bytes of text at most.
+pub(crate) fn is_host_name(name: &[u8]) -> bool {
+    !name.is_empty() && name.len() <= 253 && name.is_ascii() && !name.contains(&0)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Extension {
     pub ext_type: u16,
@@ -237,9 +242,9 @@ impl Extension {
         self.parse_server_name().ok().flatten()
     }
 
-    /// An error when malformed; None when there is no host name entry or it is not UTF-8. The list
-    /// and the host name must not be empty, and there must be only one host name entry. Entries of
-    /// other types are read as length-prefixed values too.
+    /// An error when malformed; None when no entry holds a host name. The list and the host name
+    /// must not be empty, and there must be only one host name entry. Entries of other types are
+    /// read as length-prefixed values too.
     fn parse_server_name(&self) -> Result<Option<String>, TlsError> {
         let mut r = Reader::new(&self.data);
         let list = r.vec16()?;
@@ -258,7 +263,8 @@ impl Extension {
                 host = Some(name);
             }
         }
-        Ok(host.and_then(|name| String::from_utf8(name.to_vec()).ok()))
+        let name = host.filter(|name| is_host_name(name));
+        Ok(name.and_then(|name| String::from_utf8(name.to_vec()).ok()))
     }
 
     pub fn as_alpn(&self) -> Option<Vec<Vec<u8>>> {

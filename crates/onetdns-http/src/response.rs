@@ -5,6 +5,8 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use onetdns_core::json::{self, Json};
+#[cfg(any(test, feature = "resp-test-parse"))]
+use onetdns_core::memory::Holder;
 use onetdns_core::memory::{Buffer, Paid, Share};
 
 use super::{is_set, valid_header_name, HttpError};
@@ -131,7 +133,7 @@ impl Resp {
     #[cfg(any(test, feature = "resp-test-parse"))]
     pub fn parsed(raw: &[u8]) -> Resp {
         let stream = Box::new(io::Cursor::new(raw.to_vec()));
-        let share = Share::new(onetdns_core::memory::upstream_responses().clone());
+        let share = Share::new(Holder::UpstreamResponses.budget().clone());
         Self::read(stream, None, share).unwrap()
     }
 }

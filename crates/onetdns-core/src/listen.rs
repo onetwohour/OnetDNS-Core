@@ -3,7 +3,7 @@
 //! default, which is on in Windows and in Linux with `net.ipv6.bindv6only=1`.
 
 use std::io;
-use std::net::{SocketAddr, TcpListener, UdpSocket};
+use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::time::Duration;
 
 /// The accept queue std's `TcpListener::bind` asks for; listeners opened here ask for the same.
@@ -60,6 +60,19 @@ pub fn tcp(addr: SocketAddr) -> io::Result<TcpListener> {
     }
 }
 
+/// Makes [`accept`] on `listener` return at once, with connections that neither block nor hold back
+/// small writes.
+pub fn prepare(listener: &TcpListener) -> io::Result<()> {
+    listener.set_nonblocking(true)?;
+    // Set on every connection, it would cost a call each.
+    sys::set_nodelay(listener)
+}
+
+/// The next connection of a prepared listener. WouldBlock when none waits.
+pub fn accept(listener: &TcpListener) -> io::Result<(TcpStream, SocketAddr)> {
+    sys::accept(listener)
+}
+
 /// Opened like `crate::udp::bind`.
 pub fn udp(addr: SocketAddr) -> io::Result<UdpSocket> {
     crate::udp::open(addr, is_dual_stack(addr))
@@ -71,10 +84,12 @@ pub(crate) use sys::dual_stack_udp;
 #[cfg(unix)]
 mod sys {
     use std::io;
-    use std::net::{SocketAddr, TcpListener, UdpSocket};
+    use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
     use super::LISTEN_BACKLOG;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    use crate::posix::address;
     use crate::posix::{bind, check, set_option as set};
 
     /// An IPv6 socket bound to `addr` with `IPV6_V6ONLY` off. Closes on exec like std's sockets, or
@@ -114,13 +129,44 @@ mod sys {
     pub(crate) fn dual_stack_udp(addr: SocketAddr) -> io::Result<UdpSocket> {
         Ok(UdpSocket::from(bound(addr, libc::SOCK_DGRAM)?))
     }
+
+    pub(super) fn set_nodelay(listener: &TcpListener) -> io::Result<()> {
+        set(listener, libc::IPPROTO_TCP, libc::TCP_NODELAY, 1)
+    }
+
+    /// Linux does not hand the listener's mode down as the others do.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub(super) fn accept(listener: &TcpListener) -> io::Result<(TcpStream, SocketAddr)> {
+        // SAFETY: all-zero bytes are a valid sockaddr_storage.
+        let mut peer: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+        let mut len = size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+        // SAFETY: a live socket, and `peer` and `len`, which holds its size, outlive the call.
+        let raw = unsafe {
+            libc::accept4(
+                listener.as_raw_fd(),
+                (&mut peer as *mut libc::sockaddr_storage).cast(),
+                &mut len,
+                libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+            )
+        };
+        check(raw)?;
+        // SAFETY: the socket was just opened and nothing else owns it.
+        let stream = unsafe { TcpStream::from_raw_fd(raw) };
+        let peer = address(&peer).ok_or(io::ErrorKind::Unsupported)?;
+        Ok((stream, peer))
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    pub(super) fn accept(listener: &TcpListener) -> io::Result<(TcpStream, SocketAddr)> {
+        listener.accept()
+    }
 }
 
 #[cfg(windows)]
 mod sys {
     use std::io;
-    use std::net::{SocketAddr, TcpListener};
-    use std::os::windows::io::{FromRawSocket, RawSocket};
+    use std::net::{SocketAddr, TcpListener, TcpStream};
+    use std::os::windows::io::{AsRawSocket, FromRawSocket, RawSocket};
 
     use crate::winsock;
 
@@ -132,6 +178,15 @@ mod sys {
         winsock::bind(handle, addr)?;
         winsock::listen(handle)?;
         Ok(listener)
+    }
+
+    pub(super) fn set_nodelay(listener: &TcpListener) -> io::Result<()> {
+        let handle = listener.as_raw_socket() as usize;
+        winsock::set_option(handle, winsock::IPPROTO_TCP, winsock::TCP_NODELAY, 1)
+    }
+
+    pub(super) fn accept(listener: &TcpListener) -> io::Result<(TcpStream, SocketAddr)> {
+        listener.accept()
     }
 }
 

@@ -284,6 +284,13 @@ impl Session for Http {
         }
     }
 
+    fn held(&self) -> usize {
+        match &self.version {
+            Version::H1(_) => 0,
+            Version::H2(h2) => h2.held(),
+        }
+    }
+
     fn stop(&mut self, out: &mut Vec<u8>) {
         if let Version::H2(h2) = &mut self.version {
             h2.stop(out);

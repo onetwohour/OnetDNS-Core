@@ -15,7 +15,7 @@ pub struct TestSession {
     pub out: Vec<u8>,
     /// Whether it is its turn for the work of a handshake.
     pub turn: bool,
-    pub idle_since: Instant,
+    used: Use,
     start: Instant,
     now: Now,
     unread: Vec<u8>,
@@ -39,7 +39,7 @@ impl TestSession {
             next: Next::Input,
             out: Vec::new(),
             turn: true,
-            idle_since: now.instant,
+            used: Use::none(now.instant),
             start: now.instant,
             now,
             unread: Vec::new(),
@@ -58,6 +58,11 @@ impl TestSession {
         self.now.instant = self.at(seconds);
     }
 
+    /// Whether it was used at all, and since when it is idle.
+    pub fn idle(&self) -> (bool, Instant) {
+        (self.used.fresh, self.used.last)
+    }
+
     pub fn receive(&mut self, bytes: &[u8]) -> Next {
         self.unread.extend_from_slice(bytes);
         let poller = Poller::new().unwrap();
@@ -66,7 +71,7 @@ impl TestSession {
             lane: &mut *lane,
             writer: &mut Writer::new(),
             in_flight: &mut self.in_flight,
-            idle_since: &mut self.idle_since,
+            used: &mut self.used,
             connections: &self.connections,
             fallbacks: &self.fallbacks,
             tag: Tag::default(),

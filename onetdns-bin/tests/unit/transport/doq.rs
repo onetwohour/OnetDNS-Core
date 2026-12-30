@@ -51,7 +51,7 @@ fn self_signed_doq() -> Arc<ServerConfig> {
 
 fn common() -> QuicCommon {
     QuicCommon {
-        memory: crate::transport::quic_memory::budget(),
+        memory: crate::transport::testing::quic_budget(),
         reset_key: onetdns_quic::reset::ResetKey::generate(),
         workers: 2,
     }

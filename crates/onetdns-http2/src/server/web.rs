@@ -4,7 +4,7 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use onetdns_core::memory::{Budget, Buffer};
+use onetdns_core::memory::{Budget, Buffer, Share};
 
 use super::headers::request_head;
 use super::oblivious::{ODOH_CONFIGS_PATH, OHTTP_GATEWAY_PATH};
@@ -66,22 +66,23 @@ pub(super) fn serves_dns(
         || match_doh_path(path_only, doh_path).is_some()
 }
 
-/// `serves_dns` for HTTP/2 headers. No `:path` means malformed; the DoH checks reject it.
-pub(super) fn h2_serves_dns(
-    headers: &Fields,
-    doh_path: &str,
-    relays: impl Fn(&[u8]) -> bool,
-) -> bool {
-    let Some(path) = headers.get(b":path") else {
-        return true;
-    };
-    serves_dns(
-        headers.get(b":method").unwrap_or_default(),
-        path,
-        headers.get(b"content-type").map(Media::of),
-        doh_path,
-        relays,
-    )
+/// The body of a request for `web` with `more` after it, if the memory for web requests has room.
+pub(super) fn extend_body(
+    web: &dyn Web,
+    body: Option<Buffer>,
+    more: &[u8],
+) -> Result<Buffer, Refusal> {
+    let budget = web.requests();
+    let mut body = body.unwrap_or_else(|| Buffer::new(Share::new(budget.clone())));
+    if body.extend(more, budget.limit()) {
+        return Ok(body);
+    }
+    let bytes = body.len() + more.len();
+    Err(if bytes > budget.limit() {
+        Refusal::TooLarge(bytes)
+    } else {
+        Refusal::Overloaded
+    })
 }
 
 /// Converts an HTTP/2 request to HTTP/1.1 in the buffer that already holds its body, so the body is

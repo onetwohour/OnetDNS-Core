@@ -150,7 +150,7 @@ impl<P: Protocol> Session for Tls<P> {
 
     fn held(&self) -> usize {
         match &self.stage {
-            Stage::Open(open) => open.plain.capacity(),
+            Stage::Open(open) => open.plain.capacity() + open.session.held(),
             Stage::Handshake(_) | Stage::Over => 0,
         }
     }

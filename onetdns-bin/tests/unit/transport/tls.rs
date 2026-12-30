@@ -4,19 +4,20 @@ use std::net::Shutdown;
 use std::sync::atomic::Ordering;
 use std::thread;
 
+use onetdns_core::admission::CONNECTION_BYTES;
 use onetdns_core::tcp::DRAIN_LIMIT;
 use onetdns_core::test_sockets::udp_server;
 use onetdns_proto::{RData, RecordType};
 use onetdns_runtime::stream::{StreamListener, TestSession};
 use onetdns_security::IpAcl;
-use onetdns_tls::client_handshake;
+use onetdns_tls::{client_handshake, ClientConfig};
 
 use super::*;
 use crate::testing::{answer_for, error_count, upstream_answering, wait_until};
 use crate::transport::dot::Dot;
 use crate::transport::testing::{
-    certificate, client_config, connect, counting, framed, handler, handler_with, listen,
-    session_with, Taking, TlsClient, ANSWER,
+    certificate, client_config, connect, counting, framed, handler, handler_with, larger_keys,
+    listen, memory_per_connection, session_with, tls_service, Taking, TlsClient, ANSWER,
 };
 
 fn serve() -> StreamListener {
@@ -83,7 +84,7 @@ fn a_handshake_waits_for_its_turn_and_each_flight_has_its_own_time() {
 
     let (session, ..) = met();
     assert_eq!(session.session.deadline(), None);
-    assert_eq!(session.idle_since, session.at(3));
+    assert_eq!(session.idle(), (false, session.at(3)));
 }
 
 #[test]
@@ -150,6 +151,43 @@ fn a_session_that_has_ended_waits_for_nothing() {
     let mut session = session_with(certificate(), Dot, handler());
     assert_eq!(session.receive(&[23, 3, 3, 0, 1, 0]), Next::End);
     assert_eq!(session.session.deadline(), None);
+}
+
+#[test]
+fn a_connection_fits_its_place_whatever_its_hello_holds() {
+    let config = ClientConfig {
+        server_name: "a".repeat(253),
+        alpn: (0..40).map(|protocol| vec![protocol; 255]).collect(),
+        ..client_config()
+    };
+    let mut tls13 = Vec::new();
+    TlsHandshake::client(config.clone(), &mut tls13).unwrap();
+    let mut tls12 = tls13.clone();
+    let versions = [0, 43, 0, 5, 4, 3, 4, 3, 3];
+    let mut extensions = tls12.windows(versions.len());
+    let at = extensions.position(|bytes| bytes == versions).unwrap();
+    tls12[at] = 0xfe;
+    let service = || tls_service(certificate(), Dot, handler());
+    let waiting = |hello: &[u8]| {
+        memory_per_connection(service(), |mut stream| {
+            stream.write_all(hello).unwrap();
+            assert_eq!(stream.peek(&mut [0]).unwrap(), 1);
+            stream
+        })
+    };
+    let answered = memory_per_connection(service(), |stream| {
+        let mut client = TlsClient::over(stream, config.clone());
+        client.ask(1, "a.test");
+        client
+    });
+    for (case, bytes) in [
+        ("TLS 1.3 핸드셰이크", waiting(&tls13)),
+        ("TLS 1.2 핸드셰이크", waiting(&tls12)),
+        ("질의 뒤", answered),
+    ] {
+        let bytes = bytes + larger_keys();
+        assert!(bytes <= CONNECTION_BYTES / 2, "{case}: {bytes}바이트");
+    }
 }
 
 #[test]

@@ -1,12 +1,16 @@
 //! The counting allocator, and packets and frames that the tests of several modules share.
 
+use std::alloc::System;
+
+use onetdns_core::test_alloc::Counting;
+
 use crate::frame::{frames, Frame};
 use crate::packet::{begin, seal, Header};
 use crate::protect::PacketKeys;
 use crate::retry::write_retry;
 
 #[global_allocator]
-static ALLOCATOR: onetdns_core::test_alloc::Counting = onetdns_core::test_alloc::Counting;
+static ALLOCATOR: Counting<System> = Counting(System);
 
 pub(crate) fn hex(s: &str) -> Vec<u8> {
     (0..s.len())

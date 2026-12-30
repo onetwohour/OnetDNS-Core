@@ -235,7 +235,7 @@ fn listener_with<S: QuicService>(service: S, table: ConnTable<S>) -> Listener<S>
         control: QuicRunControl::new(
             Arc::new(AtomicBool::new(false)),
             Arc::new(AtomicBool::new(false)),
-            crate::transport::quic_memory::budget(),
+            crate::transport::testing::quic_budget(),
         ),
         table,
         base_tp: TransportParams::server_defaults(),
@@ -300,7 +300,7 @@ fn late_answer_to_a_closed_stream_keeps_the_connection() {
     let mut table = conn_table::<Doq>(
         server,
         client_socket.local_addr().unwrap(),
-        crate::transport::quic_memory::budget(),
+        crate::transport::testing::quic_budget(),
         2,
     );
     let mut done: VecDeque<QueryDone> = [0, 4]
@@ -351,7 +351,7 @@ fn a_draining_connection_stays_until_its_last_answer_is_acknowledged() {
     let mut table = conn_table::<Doq>(
         server,
         client_socket.local_addr().unwrap(),
-        crate::transport::quic_memory::budget(),
+        crate::transport::testing::quic_budget(),
         1,
     );
     let answer = answer.try_encode().unwrap();
@@ -404,7 +404,7 @@ fn an_unanswered_query_resets_only_its_stream() {
     let mut table = conn_table::<Doq>(
         server,
         client_socket.local_addr().unwrap(),
-        crate::transport::quic_memory::budget(),
+        crate::transport::testing::quic_budget(),
         1,
     );
     let mut done = VecDeque::from([done_for(&table, 0, None)]);
@@ -438,7 +438,7 @@ fn a_refused_doq_query_closes_its_connection() {
     let mut table = conn_table::<Doq>(
         server,
         client_socket.local_addr().unwrap(),
-        crate::transport::quic_memory::budget(),
+        crate::transport::testing::quic_budget(),
         1,
     );
     let refused = QueryDone {
@@ -538,7 +538,7 @@ fn answers_a_peer_does_not_read_wait_on_its_connection() {
 
     let mut socket = Socket::new(onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap());
     let client_socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
-    let budget = crate::transport::quic_memory::budget();
+    let budget = crate::transport::testing::quic_budget();
     let peer = client_socket.local_addr().unwrap();
     let mut table = conn_table::<Doq>(server, peer, budget.clone(), streams.len());
     let before = budget.used();
@@ -570,7 +570,7 @@ fn closed_connection_stays_until_its_closing_period_ends() {
     Doq::abandon(&mut server, Abandon::Internal);
     let mut socket = Socket::new(onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap());
     let client_socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
-    let budget = crate::transport::quic_memory::budget();
+    let budget = crate::transport::testing::quic_budget();
     let mut table = conn_table::<Doq>(
         server,
         client_socket.local_addr().unwrap(),
@@ -613,7 +613,7 @@ fn late_answer_to_a_closed_connection_keeps_its_closing_period() {
     let mut table = conn_table::<Probe>(
         server,
         client_socket.local_addr().unwrap(),
-        crate::transport::quic_memory::budget(),
+        crate::transport::testing::quic_budget(),
         1,
     );
     let mut answer = Message::query(0, Name::from_str("late.test").unwrap(), RecordType::A);
@@ -644,7 +644,7 @@ fn late_packet_to_a_closing_connection_gets_the_close_again() {
     let peer = client_socket.local_addr().unwrap();
     let mut listener = listener_with(
         Probe::default(),
-        conn_table(server, peer, crate::transport::quic_memory::budget(), 0),
+        conn_table(server, peer, crate::transport::testing::quic_budget(), 0),
     );
     let query = Message::query(0, Name::from_str("late.test").unwrap(), RecordType::A)
         .try_encode()
@@ -1056,7 +1056,7 @@ fn dropped_peer_gets_no_datagram_and_loses_its_connection() {
     let (mut client, server) = handshaked_pair(b"doq");
     let mut listener = listener_with(
         Probe::default(),
-        conn_table(server, peer, crate::transport::quic_memory::budget(), 0),
+        conn_table(server, peer, crate::transport::testing::quic_budget(), 0),
     );
     listener.drops = Box::new(|source| source.is_loopback());
     let query = Message::query(0, Name::from_str("drop.test").unwrap(), RecordType::A)
@@ -1143,7 +1143,7 @@ fn a_retry_token_lasts_as_long_as_an_idle_connection() {
 /// A connection idle for IDLE_TIMEOUT goes with its memory share; one idle for just under it
 /// stays.
 fn idle_sweep_drops_stale_connections_with_all_their_state() {
-    let budget = crate::transport::quic_memory::budget();
+    let budget = crate::transport::testing::quic_budget();
     let stale_peer: SocketAddr = "192.0.2.1:4433".parse().unwrap();
     let recent_peer: SocketAddr = "192.0.2.2:4433".parse().unwrap();
     let now = Instant::now();
@@ -1183,7 +1183,7 @@ fn quiet_peer_with_unfinished_streams_is_dropped_at_the_idle_deadline() {
     let (mut client, server) = handshaked_pair(b"doq");
     let client_socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     let peer = client_socket.local_addr().unwrap();
-    let budget = crate::transport::quic_memory::budget();
+    let budget = crate::transport::testing::quic_budget();
     let mut listener = listener_with(
         Probe::default(),
         conn_table(server, peer, budget.clone(), 0),

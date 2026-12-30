@@ -48,9 +48,9 @@ fn an_unchanged_file_is_not_read_into_a_config_again() {
     let (failed, memo) = (StartFailureSlot::default(), StatusMemo::default());
     let status = |runtime| config_status_json(Some(&file.path), runtime, &failed, &memo);
     let made = |run: &dyn Fn()| {
-        let before = crate::testing::allocations::on_this_thread();
+        let before = onetdns_core::test_alloc::allocations();
         run();
-        crate::testing::allocations::on_this_thread() - before
+        onetdns_core::test_alloc::allocations() - before
     };
 
     let first = status(&runtime);

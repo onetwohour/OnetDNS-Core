@@ -1,13 +1,16 @@
 //! The counting allocator, and the frames that the tests of several modules exchange.
 
+use std::alloc::System;
 use std::io::{Read, Write};
+
+use onetdns_core::test_alloc::Counting;
 
 use crate::frame::{write_frame, FrameHeader};
 use crate::wire::read_frame_into;
 use crate::H2Error;
 
 #[global_allocator]
-static ALLOCATOR: onetdns_core::test_alloc::Counting = onetdns_core::test_alloc::Counting;
+static ALLOCATOR: Counting<System> = Counting(System);
 
 pub(crate) fn read_frame<S: Read>(stream: &mut S) -> Result<(FrameHeader, Vec<u8>), H2Error> {
     let mut payload = Vec::new();

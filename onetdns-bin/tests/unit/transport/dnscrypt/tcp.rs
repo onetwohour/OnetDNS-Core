@@ -2,6 +2,7 @@ use std::io::{Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::sync::atomic::Ordering;
 
+use onetdns_core::admission::CONNECTION_BYTES;
 use onetdns_core::unix_now;
 use onetdns_dnscrypt::client::{Certificate, Session as Sealer};
 use onetdns_dnscrypt::RESOLVER_MAGIC;
@@ -13,7 +14,8 @@ use onetdns_security::IpAcl;
 use super::*;
 use crate::testing::{error_count, upstream_answering};
 use crate::transport::testing::{
-    connect, counting, framed, handler, handler_with, listen_to, Taking, ANSWER,
+    connect, counting, framed, handler, handler_with, listen_to, memory_per_connection, Taking,
+    ANSWER,
 };
 
 const PROVIDER: &str = "2.dnscrypt-cert.test";
@@ -118,6 +120,12 @@ fn a_packet_waits_for_its_turn_and_its_query_for_room_in_the_lane() {
     assert_eq!(session.receive(b""), Next::End);
     let answer = sealer.open(&session.out[2..], &nonce);
     assert_eq!(answer, Some(query));
+}
+
+#[test]
+fn a_connection_fits_its_place() {
+    let bytes = memory_per_connection(service(&provider(), handler()), |stream| stream);
+    assert!(bytes <= CONNECTION_BYTES / 2, "{bytes}바이트");
 }
 
 #[test]

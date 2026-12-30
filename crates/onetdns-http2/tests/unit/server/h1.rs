@@ -1,4 +1,5 @@
 use super::*;
+use std::cell::Cell;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::thread;
@@ -400,7 +401,7 @@ fn post_bodies_are_read_by_their_declared_length() {
     let too_long = format!("Content-Length: {}\r\n", MAX_DNS_MESSAGE + 1);
     let past_budget = format!(
         "POST /dns-query HTTP/1.1\r\nHost: dns.test\r\nContent-Type: message/ohttp-req\r\nContent-Length: {}\r\n\r\n",
-        doh_budget().limit() + 1
+        Holder::DohRequests.bytes() + 1
     );
     for (label, request, status) in [
         ("길이 없음", post("", "dns"), "411"),
@@ -450,6 +451,8 @@ struct Later {
     room: bool,
     oblivious: bool,
     asked: usize,
+    /// Every head it reads makes the connection look for a web server.
+    read: Cell<bool>,
 }
 
 impl Site for Later {
@@ -458,6 +461,7 @@ impl Site for Later {
     }
 
     fn web(&self) -> Option<&dyn Web> {
+        self.read.set(true);
         None
     }
 
@@ -494,6 +498,7 @@ impl Later {
             room: true,
             oblivious: true,
             asked: 0,
+            read: Cell::new(false),
         }
     }
 }
@@ -520,6 +525,25 @@ fn a_query_without_room_is_asked_again_and_answered_later() {
     assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
     assert!(response.contains("max-age=7\r\n"), "{response}");
     assert!(response.ends_with("\r\n\r\nanswer"), "{response}");
+}
+
+#[test]
+fn a_head_is_read_once_while_its_body_comes() {
+    let (mut h1, mut site) = (H1::new(PATIENCE), Later::new());
+    let post = ANSWERED_AND_REFUSED[0];
+    for (left, need, read) in [
+        (2, Need::Input, true),
+        (1, Need::Input, false),
+        (0, Need::End, true),
+    ] {
+        let input = &post[..post.len() - left];
+        let received = h1.receive(input, &mut site, Instant::now(), &mut Vec::new());
+        assert_eq!(
+            (received, site.read.take()),
+            (need, read),
+            "{left}바이트 남음"
+        );
+    }
 }
 
 #[test]

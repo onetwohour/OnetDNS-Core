@@ -3,7 +3,7 @@
 //! whatever RFC 9292 calls invalid; encoding writes the known-length framing.
 
 use crate::server::{
-    get_dns_param, DohAnswer, DohCacheControl, Media, ALLOWED_METHODS, MAX_DNS_MESSAGE,
+    get_dns_param, Content, DohAnswer, DohCacheControl, Media, ALLOWED_METHODS, MAX_DNS_MESSAGE,
     STATUS_BAD_GATEWAY, STATUS_BAD_REQUEST, STATUS_METHOD_NOT_ALLOWED,
     STATUS_UNSUPPORTED_MEDIA_TYPE,
 };
@@ -211,19 +211,16 @@ pub fn doh_query(request: &[u8], doh_path: &str) -> Result<Vec<u8>, &'static str
     if let Some(status) = refused {
         return Err(status);
     }
-    if declared.is_some_and(|length| length != content.len()) {
-        return Err(STATUS_BAD_REQUEST);
-    }
     let path_only = path.split(|&byte| byte == b'?').next().unwrap_or(b"");
     if path_only != doh_path.as_bytes() && path_only != b"/" {
         return Err("404");
     }
-    let query = match method.as_slice() {
-        b"POST" if content_type != Some(Media::Dns) => return Err(STATUS_UNSUPPORTED_MEDIA_TYPE),
-        b"POST" => content,
-        b"GET" if !content.is_empty() => return Err(STATUS_BAD_REQUEST),
-        b"GET" => get_dns_param(&path).ok_or(STATUS_BAD_REQUEST)?,
-        _ => return Err(STATUS_METHOD_NOT_ALLOWED),
+    let carried = Content::of(&method, content_type, declared)?;
+    carried.check(content.len(), true)?;
+    let query = match carried.media {
+        None => get_dns_param(&path).ok_or(STATUS_BAD_REQUEST)?,
+        Some(Media::Dns) => content,
+        Some(_) => return Err(STATUS_UNSUPPORTED_MEDIA_TYPE),
     };
     if query.is_empty() {
         return Err(STATUS_BAD_REQUEST);

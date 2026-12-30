@@ -17,6 +17,7 @@ mod web;
 pub use h1::H1;
 pub use h2::H2;
 pub use headers::valid_doh_request_headers;
+pub(crate) use headers::Content;
 pub use oblivious::{
     GatewayReply, Oblivious, ObliviousHttp, ObliviousReply, MAX_ODOH_MESSAGE, ODOH_CONFIGS_PATH,
     ODOH_MEDIA_TYPE, OHTTP_GATEWAY_PATH, OHTTP_KEYS_MEDIA_TYPE, OHTTP_REQUEST_MEDIA_TYPE,
@@ -29,17 +30,8 @@ pub use test_server::{TestServer, TestWeb};
 pub use web::{Refusal, Web};
 
 use std::borrow::Cow;
-use std::sync::{Arc, OnceLock};
 
-use onetdns_core::memory::{Budget, Holder};
-
-/// What the requests on every DoH listener over TCP may hold together.
-fn doh_budget() -> Arc<Budget> {
-    static BUDGET: OnceLock<Arc<Budget>> = OnceLock::new();
-    BUDGET
-        .get_or_init(|| Arc::new(Budget::new(Holder::DohRequests.bytes())))
-        .clone()
-}
+use onetdns_core::memory::Holder;
 
 enum AppResponse<'a> {
     Status(&'static str),
@@ -159,12 +151,13 @@ impl Media {
         }
     }
 
-    /// The largest body of this type, or None when only the memory for requests bounds it.
-    pub(crate) fn max_body(self) -> Option<usize> {
+    /// The largest body of this type; one without a limit of its own is bound by the memory for
+    /// requests.
+    pub(crate) fn max_body(self) -> usize {
         match self {
-            Media::Dns => Some(MAX_DNS_MESSAGE),
-            Media::Oblivious => Some(MAX_ODOH_MESSAGE),
-            Media::OhttpRequest | Media::Other => None,
+            Media::Dns => MAX_DNS_MESSAGE,
+            Media::Oblivious => MAX_ODOH_MESSAGE,
+            Media::OhttpRequest | Media::Other => Holder::DohRequests.bytes(),
         }
     }
 }

@@ -1,6 +1,9 @@
-//! HTTP/2 request headers: the rules every request follows, and the checks a DoH request adds.
+//! Request headers: the rules every HTTP/2 request follows, and what a DoH request may carry.
 
-use super::{Media, STATUS_BAD_REQUEST, STATUS_METHOD_NOT_ALLOWED, STATUS_UNSUPPORTED_MEDIA_TYPE};
+use super::{
+    Media, STATUS_BAD_REQUEST, STATUS_CONTENT_TOO_LARGE, STATUS_METHOD_NOT_ALLOWED,
+    STATUS_UNSUPPORTED_MEDIA_TYPE,
+};
 use crate::{is_connection_specific_field, valid_header_field, Fields};
 
 /// Header checks shared by DoH and web requests.
@@ -9,7 +12,7 @@ pub(super) struct RequestHead<'a> {
     pub(super) path: &'a [u8],
     pub(super) authority: &'a [u8],
     pub(super) content_length: Option<usize>,
-    content_type: Option<&'a [u8]>,
+    pub(super) media: Option<Media>,
 }
 
 /// Pseudo-headers come before regular ones, once each. Loosening the order or duplicate rules is a
@@ -22,7 +25,7 @@ pub(super) fn request_head(headers: &Fields) -> Result<RequestHead<'_>, &'static
     let mut host = None;
     let mut path = None;
     let mut content_length = None;
-    let mut content_type = None;
+    let mut media = None;
     let mut regular_seen = false;
 
     for (name, value) in headers.iter() {
@@ -65,7 +68,7 @@ pub(super) fn request_head(headers: &Fields) -> Result<RequestHead<'_>, &'static
             // A different type and a duplicated header mean different things. A duplicate is a
             // request smuggling path and stays 400; a different type is 415, so the client can fix
             // it.
-            if content_type.replace(value).is_some() {
+            if media.replace(Media::of(value)).is_some() {
                 return Err(STATUS_BAD_REQUEST);
             }
         } else if name == b"host" {
@@ -81,6 +84,7 @@ pub(super) fn request_head(headers: &Fields) -> Result<RequestHead<'_>, &'static
     let path = path.ok_or(STATUS_BAD_REQUEST)?;
     let authority = authority.ok_or(STATUS_BAD_REQUEST)?;
     if scheme.ok_or(STATUS_BAD_REQUEST)? != b"https"
+        || path.is_empty()
         || authority.is_empty()
         || host.is_some_and(|host| host != authority)
     {
@@ -91,40 +95,79 @@ pub(super) fn request_head(headers: &Fields) -> Result<RequestHead<'_>, &'static
         path,
         authority,
         content_length,
-        content_type,
+        media,
     })
 }
 
-/// The method, the request target, and the media type of a DoH request over HTTP/2 or HTTP/3, or
-/// the status to answer it with. A content-length must match the body. The media type is that of a
-/// POST body; a GET has none.
+/// What a DoH request carries, by its headers. Its errors are statuses to answer it with, the same
+/// in every HTTP.
+#[derive(Clone, Copy)]
+pub(crate) struct Content {
+    /// A POST has one, and a GET none.
+    pub media: Option<Media>,
+    /// The length it declares, or else the most its type allows.
+    length: usize,
+    declared: bool,
+}
+
+impl Content {
+    pub fn of(
+        method: &[u8],
+        media: Option<Media>,
+        declared: Option<usize>,
+    ) -> Result<Self, &'static str> {
+        let media = match method {
+            b"GET" if declared.is_some_and(|length| length > 0) => return Err(STATUS_BAD_REQUEST),
+            b"GET" => None,
+            b"POST" if matches!(media, None | Some(Media::Other)) => {
+                return Err(STATUS_UNSUPPORTED_MEDIA_TYPE)
+            }
+            b"POST" => media,
+            _ => return Err(STATUS_METHOD_NOT_ALLOWED),
+        };
+        let most = media.map_or(0, Media::max_body);
+        if declared.is_some_and(|length| length > most) {
+            return Err(STATUS_CONTENT_TOO_LARGE);
+        }
+        Ok(Self {
+            media,
+            length: declared.unwrap_or(most),
+            declared: declared.is_some() || media.is_none(),
+        })
+    }
+
+    pub fn declared(self) -> Option<usize> {
+        self.declared.then_some(self.length)
+    }
+
+    /// The most it may grow to.
+    pub fn limit(self) -> usize {
+        self.length
+    }
+
+    /// Whether it may be `len` bytes long so far, or in all once it `ended`.
+    pub fn check(self, len: usize, ended: bool) -> Result<(), &'static str> {
+        let short = ended && self.declared && len < self.length;
+        if len <= self.length && !short {
+            Ok(())
+        } else if self.declared {
+            Err(STATUS_BAD_REQUEST)
+        } else {
+            Err(STATUS_CONTENT_TOO_LARGE)
+        }
+    }
+}
+
+/// The request target of a whole DoH request and the media type of its body, which a GET does not
+/// have, or the status to answer it with.
 pub fn valid_doh_request_headers(
     headers: &Fields,
     body_len: usize,
-) -> Result<(&[u8], &[u8], Option<Media>), &'static str> {
-    let RequestHead {
-        method,
-        path,
-        content_length,
-        content_type,
-        ..
-    } = request_head(headers)?;
-    match method {
-        b"POST" => {
-            if content_length.is_some_and(|length| length != body_len) {
-                return Err(STATUS_BAD_REQUEST);
-            }
-            match content_type.map(Media::of) {
-                Some(Media::Other) | None => Err(STATUS_UNSUPPORTED_MEDIA_TYPE),
-                media => Ok((method, path, media)),
-            }
-        }
-        b"GET" if body_len == 0 && content_length.is_none_or(|length| length == 0) => {
-            Ok((method, path, None))
-        }
-        b"GET" => Err(STATUS_BAD_REQUEST),
-        _ => Err(STATUS_METHOD_NOT_ALLOWED),
-    }
+) -> Result<(&[u8], Option<Media>), &'static str> {
+    let head = request_head(headers)?;
+    let content = Content::of(head.method, head.media, head.content_length)?;
+    content.check(body_len, true)?;
+    Ok((head.path, content.media))
 }
 
 #[cfg(test)]

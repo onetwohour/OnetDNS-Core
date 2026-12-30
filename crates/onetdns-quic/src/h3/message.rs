@@ -3,7 +3,7 @@
 
 use onetdns_http2::server::{
     get_dns_param, valid_doh_request_headers, Media, MAX_DNS_MESSAGE, STATUS_BAD_REQUEST,
-    STATUS_CONTENT_TOO_LARGE, STATUS_UNSUPPORTED_MEDIA_TYPE,
+    STATUS_UNSUPPORTED_MEDIA_TYPE,
 };
 use onetdns_http2::{valid_trailer_field, Fields, ResponseHead};
 
@@ -149,26 +149,21 @@ fn dns_request(head: &Fields, stream_id: u64, frames: Frames<'_>) -> Extracted<H
         .filter(|&(frame_type, _)| frame_type == FRAME_DATA)
         .map(|(_, payload)| payload);
     let body_len = body.clone().map(<[u8]>::len).fold(0, usize::saturating_add);
-    let (method, path, media) = match valid_doh_request_headers(head, body_len) {
+    let (path, media) = match valid_doh_request_headers(head, body_len) {
         Ok(request) => request,
         Err(STATUS_BAD_REQUEST) => return Extracted::Bad,
         Err(status) => return Extracted::Refused(status.as_bytes()),
     };
-    let mut buf = match method {
-        b"POST" if media != Some(Media::Dns) => {
-            return Extracted::Refused(STATUS_UNSUPPORTED_MEDIA_TYPE.as_bytes())
-        }
-        b"POST" if body_len > MAX_DNS_MESSAGE => {
-            return Extracted::Refused(STATUS_CONTENT_TOO_LARGE.as_bytes())
-        }
-        b"POST" => body.fold(
+    let mut buf = match media {
+        Some(Media::Dns) => body.fold(
             Vec::with_capacity(body_len + path.len()),
             |mut wire, payload| {
                 wire.extend_from_slice(payload);
                 wire
             },
         ),
-        _ => match get_dns_param(path) {
+        Some(_) => return Extracted::Refused(STATUS_UNSUPPORTED_MEDIA_TYPE.as_bytes()),
+        None => match get_dns_param(path) {
             Some(mut wire) => {
                 wire.reserve_exact(path.len());
                 wire

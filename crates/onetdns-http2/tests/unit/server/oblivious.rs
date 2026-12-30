@@ -574,8 +574,9 @@ fn h2_serves_the_gateway_beside_doh() {
     .unwrap();
     assert_eq!(
         resets(&barrier(&mut client)),
-        vec![(9, error_code::CANCEL)],
-        "an unanswered request must end its own stream, not the relay's connection"
+        vec![(7, error_code::NO_ERROR), (9, error_code::CANCEL)],
+        "a refused type needs no body, and an unanswered request must end its own stream, not the \
+         relay's connection"
     );
 
     let get = [

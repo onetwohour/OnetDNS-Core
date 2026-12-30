@@ -1,5 +1,7 @@
+use super::testing::memory_per_connection;
 use super::*;
 use onetdns_config::Config;
+use onetdns_core::admission::CONNECTION_BYTES;
 use onetdns_core::tcp::DRAIN_IDLE;
 use onetdns_core::test_scratch::ScratchDir;
 use onetdns_core::test_sockets::{free_addr, tcp_udp_pair};
@@ -52,10 +54,14 @@ impl Generation {
 
 /// A connection the server has answered a query on, sent behind `prefix`.
 fn answered_connection(addr: SocketAddr, prefix: &[u8]) -> TcpStream {
-    let mut stream = TcpStream::connect(addr).unwrap();
+    let stream = TcpStream::connect(addr).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(30)))
         .unwrap();
+    answered(stream, prefix)
+}
+
+fn answered(mut stream: TcpStream, prefix: &[u8]) -> TcpStream {
     let query = query(1, "open.test");
     let length = (query.len() as u16).to_be_bytes();
     stream
@@ -213,6 +219,13 @@ fn the_connection_loops_follow_the_workers_and_end_with_tcp() {
     }
     generation.close();
     assert_eq!(loops(), None);
+}
+
+#[test]
+fn a_plain_connection_fits_its_place_after_a_query() {
+    let service = onetdns_runtime::stream::PlainDns::new(None);
+    let bytes = memory_per_connection(service, |stream| answered(stream, b""));
+    assert!(bytes <= CONNECTION_BYTES / 2, "{bytes}바이트");
 }
 
 #[test]

@@ -115,6 +115,21 @@ pub fn write_frame(out: &mut Vec<u8>, frame_type: u8, flags: u8, stream_id: u32,
     out.extend_from_slice(payload);
 }
 
+/// Writes a frame whose payload is what `write` appends.
+pub(crate) fn write_frame_with(
+    out: &mut Vec<u8>,
+    frame_type: u8,
+    flags: u8,
+    stream_id: u32,
+    write: impl FnOnce(&mut Vec<u8>),
+) {
+    let start = out.len();
+    write_frame(out, frame_type, flags, stream_id, &[]);
+    write(out);
+    let length = (out.len() - start - FRAME_HEADER_LEN) as u32;
+    out[start..start + 3].copy_from_slice(&length.to_be_bytes()[1..]);
+}
+
 #[cfg(test)]
 #[path = "../tests/unit/frame.rs"]
 mod tests;

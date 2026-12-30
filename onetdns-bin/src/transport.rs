@@ -29,6 +29,7 @@ use std::time::Duration;
 use onetdns_config::Config;
 use onetdns_core::admission::ConnectionLimiter;
 use onetdns_core::fs::{read_regular, read_regular_text};
+use onetdns_core::memory::Holder;
 use onetdns_core::MutexExt;
 use onetdns_forward::ohttp::GatewayKey;
 use onetdns_runtime::bind_tcp;
@@ -461,6 +462,7 @@ pub(crate) fn tls_configs_from(
 ///
 /// New listeners all open before the old ones close; the other way around would leave a gap with
 /// nobody receiving. On Linux, SO_REUSEPORT lets the same address be opened twice.
+#[derive(Default)]
 pub(crate) struct ListenerSet {
     plain: Mutex<Vec<(String, PlainListener)>>,
     /// The loops that serve TCP connections, with their number, while a listener needs them.
@@ -469,8 +471,6 @@ pub(crate) struct ListenerSet {
     doh: Mutex<Vec<(String, StreamListener)>>,
     doq: Mutex<Vec<(String, quic_listener::QuicListener)>>,
     doh3: Mutex<Vec<(String, quic_listener::QuicListener)>>,
-    /// Shared by DoQ and DoH3 connections on every address.
-    quic_memory: Arc<onetdns_core::memory::Budget>,
     /// Admission shared by Do53 TCP, DoH, DoT, and DNSCrypt TCP connections on every address.
     tcp_connections: Arc<ConnectionLimiter>,
     dnscrypt: Mutex<Vec<dnscrypt::Listener>>,
@@ -478,24 +478,6 @@ pub(crate) struct ListenerSet {
     inherited: Mutex<SocketPool>,
     /// The management server, for the DoH listener on the shared address.
     dashboard: doh::DashboardSlot,
-}
-
-impl Default for ListenerSet {
-    fn default() -> Self {
-        Self {
-            plain: Mutex::default(),
-            streams: Mutex::default(),
-            dot: Mutex::default(),
-            doh: Mutex::default(),
-            doq: Mutex::default(),
-            doh3: Mutex::default(),
-            quic_memory: quic_memory::budget(),
-            tcp_connections: Arc::default(),
-            dnscrypt: Mutex::default(),
-            inherited: Mutex::default(),
-            dashboard: doh::DashboardSlot::default(),
-        }
-    }
 }
 
 /// Listeners that no longer read their sockets. Dropping them waits until the connections they
@@ -971,7 +953,7 @@ fn reconcile_encrypted(
     let loops = qworker::base_workers(cfg.workers);
     let quic_workers = qworker::base_workers(0);
     let quic_common = |reset_key: &onetdns_quic::reset::ResetKey| quic_listener::QuicCommon {
-        memory: set.quic_memory.clone(),
+        memory: Holder::QuicConnections.budget().clone(),
         reset_key: reset_key.clone(),
         workers: quic_workers,
     };

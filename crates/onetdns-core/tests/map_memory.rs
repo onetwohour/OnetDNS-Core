@@ -1,6 +1,7 @@
 //! The heap tables keep, measured against `memory::map_entry_bytes`, `CountedMap::held`,
 //! `memory::tree_bytes` and `BoundedMap::ENTRY_BYTES`.
 
+use std::alloc::System;
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap};
 
@@ -10,7 +11,7 @@ use onetdns_core::shrink_if_sparse;
 use onetdns_core::test_alloc::{self, Counting};
 
 #[global_allocator]
-static ALLOCATOR: Counting = Counting;
+static ALLOCATOR: Counting<System> = Counting(System);
 
 /// Entries just past 7/16 of a power of two, where a table that doubles to clear its tombstones
 /// ends with the most slots per entry, and two counts further past it.

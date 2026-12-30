@@ -1,6 +1,5 @@
-//! Sockets, servers, and DNS clients that the tests of several modules share.
-
-pub(crate) mod allocations;
+//! The counting allocator, and sockets, servers, and DNS clients that the tests of several modules
+//! share.
 
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
@@ -8,10 +7,20 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use onetdns_core::test_alloc::Counting;
 use onetdns_core::test_sockets::udp_server;
 use onetdns_core::MutexExt;
 use onetdns_proto::{Message, RData, Record};
 use onetdns_runtime::observe;
+
+/// The allocator the release build uses.
+#[cfg(all(target_os = "linux", target_env = "musl"))]
+type Inner = onetdns_core::talloc::ThreadCachedSystem;
+#[cfg(not(all(target_os = "linux", target_env = "musl")))]
+type Inner = std::alloc::System;
+
+#[global_allocator]
+static ALLOCATOR: Counting<Inner> = Counting(Inner {});
 
 pub(crate) fn error_count(transport: &str, stage: &str) -> u64 {
     let counts = observe::snapshot();

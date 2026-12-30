@@ -330,6 +330,7 @@ fn the_holders_together_keep_at_most_half() {
         DnscryptKeys,
         ExtraWorkers,
         SharedCacheWrites,
+        OpenConnections,
         Connections,
         ControlRequests,
         DohRequests,
@@ -341,6 +342,7 @@ fn the_holders_together_keep_at_most_half() {
         DhcpLeases,
         TsigSignatures,
     ];
+    assert_eq!(holders.len(), super::Holder::COUNT);
     assert!(holders.iter().all(|holder| holder.bytes() > 0));
     assert!(
         holders.iter().map(|holder| holder.bytes()).sum::<usize>() <= super::limit() / 2,

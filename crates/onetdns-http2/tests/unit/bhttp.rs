@@ -298,15 +298,11 @@ fn doh_requests_get_the_status_the_doh_listener_would_give() {
     };
     assert_eq!(query("POST", "/dns-query/laptop", &[DNS], b"q"), Err("404"));
     assert_eq!(query("POST", "/other", &[DNS], b"q"), Err("404"));
-    assert_eq!(
-        query(
-            "POST",
-            "/dns-query",
-            &[("content-type", "text/plain")],
-            b"q"
-        ),
-        Err("415")
-    );
+    for kind in ["text/plain", "application/oblivious-dns-message"] {
+        let fields = [("content-type", kind)];
+        let refused = query("POST", "/dns-query", &fields, b"q");
+        assert_eq!(refused, Err("415"), "{kind}");
+    }
     assert_eq!(query("POST", "/dns-query", &[], b"q"), Err("415"));
     assert_eq!(query("PUT", "/dns-query", &[DNS], b"q"), Err("405"));
     assert_eq!(

@@ -1,15 +1,16 @@
 use super::*;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use ed25519_dalek::Signer;
 use onetdns_core::ml_dsa::MlDsa44;
 
+use crate::config::ClientCert;
 use crate::conn::testing::{
     answer, first_hello, first_server_hello, records, talk, valid_tls12_hellos, OwnedRecord, Party,
 };
 use crate::testing::{
-    insecure_test_client, issued_certificate, ml_dsa_cert, record, rsa_certificate, rsa_signer,
-    self_signed_server,
+    handshake_messages, insecure_test_client, issued_certificate, ml_dsa_cert, record,
+    rsa_certificate, rsa_signer, self_signed_server,
 };
 use crate::trust::TrustStore;
 
@@ -188,6 +189,49 @@ fn tls12_client_takes_the_server_flight_in_order() {
 }
 
 #[test]
+fn a_tls12_client_signs_every_message_so_far() {
+    let cfg = self_signed_server("dns.example");
+    let signed = Arc::new(Mutex::new(Vec::new()));
+    let sign = {
+        let signed = signed.clone();
+        move |content: &[u8]| {
+            signed.lock().unwrap().extend_from_slice(content);
+            vec![0; 64]
+        }
+    };
+    let mut client = Party::client(ClientConfig {
+        alpn: vec![b"dot".to_vec()],
+        client_cert: Some(ClientCert {
+            chain: cfg.cert_chain.clone(),
+            sign_scheme: ECDSA_SECP256R1_SHA256,
+            sign: Arc::new(sign),
+        }),
+        ..insecure_test_client("dns.example")
+    });
+    let suite = tls12::suites::ECDHE_ECDSA_AES128_GCM_SHA256;
+    let mut flight = answer_in_tls12(&client, &cfg, suite);
+    // For an ECDSA certificate, `ECDSA_SECP256R1_SHA256` and any authority.
+    let asked = HandshakeMsg::new(
+        HandshakeType::CertificateRequest,
+        vec![1, 64, 0, 2, 4, 3, 0, 0],
+    );
+    let asked = OwnedRecord::new(ContentType::Handshake, asked.encode());
+    flight.insert(3, asked);
+    client.take(&wire(&flight));
+
+    let sent = records(&client.sent);
+    let own = handshake_messages(&sent[1].fragment);
+    assert_eq!(
+        own.last().map(|message| message.msg_type),
+        Some(HandshakeType::CertificateVerify)
+    );
+    let mut messages = sent[0].fragment.clone();
+    messages.extend(flight.iter().flat_map(|record| record.fragment.clone()));
+    messages.extend(own[..own.len() - 1].iter().flat_map(HandshakeMsg::encode));
+    assert_eq!(*signed.lock().unwrap(), messages);
+}
+
+#[test]
 /// The client's keys start behind a ChangeCipherSpec of its own.
 fn tls12_server_takes_the_client_flight_in_order() {
     let refusal = |edit: &dyn Fn(&mut Vec<OwnedRecord>)| {
@@ -304,7 +348,7 @@ fn tls12_finished_must_match_the_transcript() {
         let expected = if at < 3 {
             Ok(false)
         } else {
-            server.transcript.push(0);
+            server.transcript.update(&[0]);
             Err(TlsError::BadSignature)
         };
         let mut wire = record.encode();

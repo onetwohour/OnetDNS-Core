@@ -7,6 +7,7 @@ use onetdns_core::ml_dsa::{self, MlDsa44, MlDsa65, MlDsa87, ParameterSet};
 use crate::cert::certificate_chain_is_valid;
 use crate::keyschedule::suite_params;
 use crate::msg::consts::*;
+use crate::msg::is_host_name;
 use crate::negotiate::KeyExchangePolicy;
 use crate::x509::X509;
 
@@ -234,13 +235,7 @@ pub(crate) fn alpn_protocols_are_valid(protocols: &[Vec<u8>]) -> bool {
 
 /// Checked before the handshake.
 pub(crate) fn client_config_wire_is_valid(cfg: &ClientConfig) -> bool {
-    let server_name = cfg.server_name.as_bytes();
-    if server_name.is_empty()
-        || server_name.len() > 253
-        || !server_name.is_ascii()
-        || server_name.contains(&0)
-        || !alpn_protocols_are_valid(&cfg.alpn)
-    {
+    if !is_host_name(cfg.server_name.as_bytes()) || !alpn_protocols_are_valid(&cfg.alpn) {
         return false;
     }
     if cfg

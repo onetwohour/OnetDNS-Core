@@ -1,10 +1,12 @@
 //! The heap `toml::parse` and `toml::top_entries` hold, measured against `toml::memory_bound`.
 
+use std::alloc::System;
+
 use onetdns_config::toml;
 use onetdns_core::test_alloc::{self, Counting};
 
 #[global_allocator]
-static ALLOCATOR: Counting = Counting;
+static ALLOCATOR: Counting<System> = Counting(System);
 
 /// One past a power of two: a list with this many items has just doubled its slots, and held the
 /// old ones too while it moved them.

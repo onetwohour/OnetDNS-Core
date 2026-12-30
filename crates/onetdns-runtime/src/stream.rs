@@ -18,6 +18,7 @@ mod event_loop;
 mod fallback;
 mod inbox;
 mod messages;
+mod networks;
 mod plain;
 
 #[cfg(feature = "test-session")]
@@ -59,7 +60,7 @@ pub trait Session {
     /// When the message that has begun to arrive must be whole.
     fn deadline(&self) -> Option<Instant>;
 
-    /// Input it took but could not use yet, in bytes of memory.
+    /// The memory it holds for what the client has sent, in bytes.
     fn held(&self) -> usize {
         0
     }
@@ -232,7 +233,7 @@ impl Streams {
         let addr = first.map(TcpListener::local_addr);
         let addr = addr.unwrap_or_else(|| Err(io::Error::other("no TCP socket to serve")))?;
         for socket in &sockets {
-            socket.set_nonblocking(true)?;
+            onetdns_core::listen::prepare(socket)?;
         }
         let (open, ended) = mpsc::channel();
         let (left, gone) = mpsc::channel();

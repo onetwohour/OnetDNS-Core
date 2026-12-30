@@ -1,10 +1,12 @@
 //! The heap `json::parse` holds, measured against `json::memory_bound`.
 
+use std::alloc::System;
+
 use onetdns_core::json::{self, Json};
 use onetdns_core::test_alloc::{self, Counting};
 
 #[global_allocator]
-static ALLOCATOR: Counting = Counting;
+static ALLOCATOR: Counting<System> = Counting(System);
 
 fn nested(open: &str, inner: &str, close: &str, depth: usize) -> String {
     format!("{}{inner}{}", open.repeat(depth), close.repeat(depth))

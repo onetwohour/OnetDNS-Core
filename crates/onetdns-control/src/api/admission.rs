@@ -2,7 +2,7 @@
 
 use std::io::{IoSlice, Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use onetdns_core::memory::{Budget, Buffer, Holder, Replay, Share};
@@ -275,10 +275,7 @@ impl Drop for ActiveConnectionGuard {
 /// The memory the requests of every management listener may hold until they are answered. It is
 /// apart from that of the DNS listeners, so filling a DNS port does not keep anyone off this API.
 pub fn request_budget() -> Arc<Budget> {
-    static BUDGET: OnceLock<Arc<Budget>> = OnceLock::new();
-    BUDGET
-        .get_or_init(|| Arc::new(Budget::new(Holder::ControlRequests.bytes())))
-        .clone()
+    Holder::ControlRequests.budget().clone()
 }
 
 /// Takes a slot atomically; `None` when all are taken.

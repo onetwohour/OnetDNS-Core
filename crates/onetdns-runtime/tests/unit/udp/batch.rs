@@ -102,33 +102,42 @@ fn taking_from_a_quiet_socket_returns_at_once_and_leaves_it_blocking() {
 #[cfg(target_os = "linux")]
 #[test]
 fn an_answer_that_cannot_go_out_does_not_hold_up_the_rest() {
+    use std::sync::Mutex;
+
+    static FAILED: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let (sock, addr) = listener();
-    let clients = [loopback_client(), loopback_client()];
-    for (id, client) in (0u16..).zip(&clients) {
-        client.send_to(&query_wire(id, "a.example"), addr).unwrap();
-    }
-    let mut batch = Batch::new(2);
-    while batch.wait(&sock) < 2 {
+    let clients = [(); 3].map(|()| loopback_client());
+    let ask = || {
         for (id, client) in (0u16..).zip(&clients) {
             client.send_to(&query_wire(id, "a.example"), addr).unwrap();
         }
+    };
+    ask();
+    let mut batch = Batch::new(clients.len());
+    while batch.wait(&sock) < clients.len() {
+        ask();
     }
-    let last = decode_sockaddr(&batch.sources[1]).unwrap();
+    let others = [0, 2].map(|at| address(&batch.sources[at]).unwrap());
     // SAFETY: a zeroed port is still a sockaddr_in.
-    let first =
-        unsafe { &mut *std::ptr::from_mut(&mut batch.sources[0]).cast::<libc::sockaddr_in>() };
-    first.sin_port = 0;
+    let unreachable =
+        unsafe { &mut *std::ptr::from_mut(&mut batch.sources[1]).cast::<libc::sockaddr_in>() };
+    unreachable.sin_port = 0;
+    onetdns_core::log::set_sink(Some(Box::new(|record| {
+        FAILED.lock().unwrap().push(record.fields.to_string());
+    })));
     batch.answer(&sock, |packet, _, out| {
         out.clear();
         out.push_bytes(packet);
         true
     });
-    let client = clients
-        .iter()
-        .find(|client| client.local_addr().unwrap() == last)
-        .unwrap();
-    assert!(
-        answered(client).is_some(),
-        "보내지 못한 답 하나가 나머지를 막았습니다"
-    );
+    onetdns_core::log::set_sink(None);
+    let failed = FAILED.lock().unwrap();
+    let named = |fields: &String| fields.contains("client=127.0.0.1:0 ");
+    assert!(failed.iter().any(named), "{failed:?}");
+    for client in &clients {
+        if others.contains(&client.local_addr().unwrap()) {
+            let failure = "보내지 못한 답 하나가 나머지를 막았습니다";
+            assert!(answered(client).is_some(), "{failure}");
+        }
+    }
 }

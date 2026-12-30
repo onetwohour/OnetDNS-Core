@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use onetdns_core::memory::{upstream_responses, Budget, Buffer, Share};
+use onetdns_core::memory::{Budget, Buffer, Holder, Share};
 
 use crate::frame::{
     error_code, flags, frame_type, settings, write_frame, FrameHeader, DEFAULT_MAX_FRAME,
@@ -177,7 +177,7 @@ impl H2Connection {
             owed: 0,
             pings: 0,
             awaiting_ping: false,
-            budget: upstream_responses().clone(),
+            budget: Holder::UpstreamResponses.budget().clone(),
         }
     }
 

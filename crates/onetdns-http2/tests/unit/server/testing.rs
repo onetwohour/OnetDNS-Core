@@ -44,13 +44,8 @@ pub(super) fn owned_headers(headers: &[(&[u8], &[u8])]) -> Fields {
 }
 
 pub(super) fn doh_post_header_block() -> Vec<u8> {
-    hpack::encode_response(&[
-        (":method", "POST"),
-        (":scheme", "https"),
-        (":authority", "dns.test"),
-        (":path", "/dns-query"),
-        ("content-type", "application/dns-message"),
-    ])
+    let kind = ("content-type", "application/dns-message");
+    request_block("POST", "/dns-query", &[kind])
 }
 
 pub(super) fn h2_connect(addr: std::net::SocketAddr) -> TcpStream {
@@ -231,8 +226,13 @@ pub(super) fn spawn_shared(
 }
 
 pub(super) fn get_block(path: &str, extra: &[(&str, &str)]) -> Vec<u8> {
+    request_block("GET", path, extra)
+}
+
+/// The header block of a request, with `extra` behind its pseudo-headers.
+pub(super) fn request_block(method: &str, path: &str, extra: &[(&str, &str)]) -> Vec<u8> {
     let mut fields = vec![
-        (":method", "GET"),
+        (":method", method),
         (":scheme", "https"),
         (":authority", "dns.test"),
         (":path", path),

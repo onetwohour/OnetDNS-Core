@@ -149,25 +149,26 @@ fn encode_string(out: &mut Vec<u8>, s: &[u8], use_huffman: bool) {
     out.extend_from_slice(s);
 }
 
-/// Keeps the dynamic table for the whole connection. `max_size <= allowed_max_size`, so the peer
-/// cannot grow the table past what this side advertised.
+/// Keeps the dynamic table for the whole connection.
 pub struct Decoder {
-    /// Never set larger than the size advertised to the peer, so its buffer stays within it.
+    /// Its limit is the size advertised to the peer.
     table: Table,
-    /// Current limit, set by table size updates.
+    /// What table size updates set, within that limit.
     max_size: usize,
-    /// Limit advertised to the peer; a larger table size update is refused.
-    allowed_max_size: usize,
 }
 
 impl Decoder {
     /// `max_size` is the table size advertised to the peer.
-    pub fn new(max_size: usize) -> Self {
+    pub fn new(max_size: u16) -> Self {
         Decoder {
             table: Table::new(max_size),
-            max_size,
-            allowed_max_size: max_size,
+            max_size: usize::from(max_size),
         }
+    }
+
+    /// The memory its table holds.
+    pub fn retained_bytes(&self) -> usize {
+        self.table.retained_bytes()
     }
 
     /// Static entries come first, then dynamic ones, newest first. Index 0 is invalid.
@@ -193,7 +194,7 @@ impl Decoder {
     /// Refuses a size above the advertised limit; accepting it would let the peer decide this
     /// side's memory use.
     fn set_max(&mut self, m: usize) -> bool {
-        if m > self.allowed_max_size {
+        if m > self.table.limit() {
             return false;
         }
         self.max_size = m;
@@ -303,16 +304,19 @@ impl Decoder {
 /// Appends one field and never touches the dynamic table. DoH messages carry a few fields, so
 /// compression gains little, and having no encoder table state is simpler.
 pub fn encode_field(out: &mut Vec<u8>, name: &str, value: &str) {
-    if let Some(i) = STATIC.iter().position(|&(n, v)| n == name && v == value) {
-        encode_int(out, (i + 1) as u64, 7, 0x80);
-    } else if let Some(i) = STATIC.iter().position(|&(n, _)| n == name) {
-        encode_int(out, (i + 1) as u64, 4, 0x00);
-        encode_string(out, value.as_bytes(), true);
+    if let Some(first) = STATIC.iter().position(|&(n, _)| n == name) {
+        // Entries of one name are next to each other.
+        let named = STATIC[first..].iter().take_while(|&&(n, _)| n == name);
+        if let Some(at) = named.map(|&(_, v)| v).position(|v| v == value) {
+            encode_int(out, (first + at + 1) as u64, 7, 0x80);
+            return;
+        }
+        encode_int(out, (first + 1) as u64, 4, 0x00);
     } else {
         out.push(0x00);
         encode_string(out, name.as_bytes(), true);
-        encode_string(out, value.as_bytes(), true);
     }
+    encode_string(out, value.as_bytes(), true);
 }
 
 /// A new header block holding `headers`.

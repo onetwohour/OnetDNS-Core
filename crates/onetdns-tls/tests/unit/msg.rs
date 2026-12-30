@@ -513,9 +513,17 @@ fn server_name_list_must_be_well_formed() {
 
     let mixed = list(&[(1, b"opaque"), (0, b"dns.example")]);
     assert_eq!(mixed.as_server_name().as_deref(), Some("dns.example"));
+    let longest = "a".repeat(253);
+    let named = list(&[(0, longest.as_bytes())]);
+    assert_eq!(named.as_server_name(), Some(longest));
     for (case, extension) in [
         ("다른 종류만 있는 목록", list(&[(1, b"opaque")])),
-        ("UTF-8 이 아닌 이름", list(&[(0, &[0xff, 0xfe])])),
+        (
+            "ASCII 가 아닌 이름",
+            list(&[(0, "이름.example".as_bytes())]),
+        ),
+        ("DNS 이름보다 긴 이름", list(&[(0, &[b'a'; 254])])),
+        ("NUL 이 든 이름", list(&[(0, b"dns\0.example")])),
     ] {
         assert_eq!(extension.client_hello_syntax_ok(), Some(true), "{case}");
         assert_eq!(extension.as_server_name(), None, "{case}");

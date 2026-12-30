@@ -8,7 +8,7 @@ use super::*;
 fn waiting_queries_hold_their_connections_charge_until_answered() {
     let peer: SocketAddr = "127.0.0.1:9".parse().unwrap();
     let (_client, server) = handshaked_pair(b"doq");
-    let budget = crate::transport::quic_memory::budget();
+    let budget = crate::transport::testing::quic_budget();
     let mut table = conn_table::<Probe>(server, peer, budget.clone(), 0);
     let (taken, held) = std::sync::mpsc::channel();
     let (release, released) = std::sync::mpsc::channel();
@@ -151,7 +151,7 @@ fn an_open_connection_is_charged_its_entry_its_state_and_its_buffers() {
     let (_client, server) = handshaked_pair(b"doq");
     let mut socket = Socket::new(onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap());
     let client_socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
-    let budget = crate::transport::quic_memory::budget();
+    let budget = crate::transport::testing::quic_budget();
     let mut table = conn_table::<Doq>(
         server,
         client_socket.local_addr().unwrap(),
@@ -432,7 +432,7 @@ fn a_peer_with_room_gets_more_streams_than_it_was_first_allowed() {
     let wait = RecvWait::new(Duration::from_millis(50));
     wait.install(&client_socket).unwrap();
     let peer = client_socket.local_addr().unwrap();
-    let budget = crate::transport::quic_memory::budget();
+    let budget = crate::transport::testing::quic_budget();
     let mut listener = listener_with(Probe::default(), conn_table(server, peer, budget, 0));
     let first = TransportParams::server_defaults().initial_max_streams_bidi;
     let query = Message::query(0, Name::from_str("streams.test").unwrap(), RecordType::A)

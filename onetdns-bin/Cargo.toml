@@ -44,7 +44,7 @@ zeroize.workspace = true
 libc.workspace = true
 
 [dev-dependencies]
-onetdns-core = { workspace = true, features = ["fs-test-faults", "fuzz", "test-scratch", "test-sockets", "test-workers"] }
+onetdns-core = { workspace = true, features = ["fs-test-faults", "fuzz", "test-alloc", "test-scratch", "test-sockets", "test-workers"] }
 onetdns-http = { workspace = true, features = ["resp-test-parse"] }
 onetdns-runtime = { workspace = true, features = ["test-session"] }
 onetdns-transport = { workspace = true, features = ["test-certs"] }

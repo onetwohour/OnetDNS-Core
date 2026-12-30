@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use onetdns_core::memory::{upstream_responses, Budget, Share};
+use onetdns_core::memory::{Budget, Holder, Share};
 use onetdns_core::tcp::DeadlineTcp;
 use onetdns_tls::{client_handshake, ClientConfig, TlsStream, TrustStore};
 
@@ -109,7 +109,7 @@ impl Req {
             stop: None,
             roots: None,
             follow_redirects: true,
-            budget: upstream_responses().clone(),
+            budget: Holder::UpstreamResponses.budget().clone(),
         }
     }
 

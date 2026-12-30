@@ -7,6 +7,8 @@ use std::net::{SocketAddr, UdpSocket};
 use std::sync::LazyLock;
 use std::time::Duration;
 
+#[cfg(unix)]
+use onetdns_core::posix::address;
 use onetdns_core::Counter;
 use onetdns_proto::Writer;
 
@@ -131,7 +133,7 @@ impl Batch {
     ) {
         let mut answers = 0;
         for index in 0..self.received {
-            let Some(src) = decode_sockaddr(&self.sources[index]) else {
+            let Some(src) = address(&self.sources[index]) else {
                 continue;
             };
             let incoming = &self.incoming[index];
@@ -174,7 +176,7 @@ impl Batch {
                 continue;
             }
             // SAFETY: `answer` pointed the name at a source of `self`.
-            let dst = decode_sockaddr(unsafe { &*rest[0].msg_hdr.msg_name.cast() });
+            let dst = address(unsafe { &*rest[0].msg_hdr.msg_name.cast() });
             if let Some(dst) = dst {
                 record_send_error(dst, self.outgoing_parts[sent].iov_len, &error);
             }
@@ -245,32 +247,6 @@ impl Batch {
     }
 }
 
-#[cfg(unix)]
-fn decode_sockaddr(storage: &libc::sockaddr_storage) -> Option<SocketAddr> {
-    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddrV6};
-    match libc::c_int::from(storage.ss_family) {
-        libc::AF_INET => {
-            // SAFETY: ss_family says the storage holds a sockaddr_in.
-            let v4 = unsafe { &*(storage as *const _ as *const libc::sockaddr_in) };
-            Some(SocketAddr::new(
-                IpAddr::V4(Ipv4Addr::from(u32::from_be(v4.sin_addr.s_addr))),
-                u16::from_be(v4.sin_port),
-            ))
-        }
-        libc::AF_INET6 => {
-            // SAFETY: ss_family says the storage holds a sockaddr_in6.
-            let v6 = unsafe { &*(storage as *const _ as *const libc::sockaddr_in6) };
-            Some(SocketAddr::V6(SocketAddrV6::new(
-                Ipv6Addr::from(v6.sin6_addr.s6_addr),
-                u16::from_be(v6.sin6_port),
-                v6.sin6_flowinfo,
-                v6.sin6_scope_id,
-            )))
-        }
-        _ => None,
-    }
-}
-
 /// `recv_from` that fails with `WouldBlock` instead of waiting on a blocking socket.
 #[cfg(all(unix, not(target_os = "linux")))]
 fn recv_from_now(sock: &UdpSocket, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
@@ -292,7 +268,7 @@ fn recv_from_now(sock: &UdpSocket, buf: &mut [u8]) -> io::Result<(usize, SocketA
     if n < 0 {
         return Err(io::Error::last_os_error());
     }
-    let src = decode_sockaddr(&storage)
+    let src = address(&storage)
         .ok_or_else(|| io::Error::other("datagram from an address that is not IP"))?;
     Ok((n as usize, src))
 }

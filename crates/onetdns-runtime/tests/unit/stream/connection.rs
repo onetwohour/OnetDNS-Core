@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::net::{Shutdown, TcpListener};
+use std::net::TcpListener;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 
@@ -21,7 +21,7 @@ const IDLE: Duration = Duration::from_secs(4);
 struct Driven<'a, 'b> {
     start: Instant,
     client: &'b mut TcpStream,
-    connection: &'b mut Connection,
+    connection: Connection,
     engine: &'b mut Engine<'a>,
     cx: &'b mut Context<'a>,
     script: &'b Script,
@@ -59,7 +59,7 @@ fn driven_by(service: impl Service, test: impl FnOnce(Driven<'_, '_>)) {
     let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
     let (stream, peer) = listener.accept().unwrap();
     let now = Now::read();
-    let connections = ConnectionLimiter::new(1);
+    let connections = Arc::new(ConnectionLimiter::new(1, || usize::MAX));
     let service = Box::new(service);
     let session = service.open(peer).unwrap();
     let accepted = Accepted {
@@ -68,7 +68,7 @@ fn driven_by(service: impl Service, test: impl FnOnce(Driven<'_, '_>)) {
         place: connections.try_acquire().unwrap(),
         listener: Arc::new(Listener::new(service, mpsc::channel().0, mpsc::channel().0)),
     };
-    let mut connection = Connection::new(accepted, session, Tag::default(), now.instant);
+    let connection = Connection::new(accepted, session, Tag::default(), now.instant);
     let script = Arc::new(Script::new(Finish::Never));
     let resolve = Resolve {
         handler: script.clone(),
@@ -91,7 +91,7 @@ fn driven_by(service: impl Service, test: impl FnOnce(Driven<'_, '_>)) {
     test(Driven {
         start: now.instant,
         client: &mut client,
-        connection: &mut connection,
+        connection,
         engine: &mut engine,
         cx: &mut cx,
         script: &script,
@@ -175,6 +175,16 @@ fn what_asks_nothing_does_not_keep_a_connection_open() {
 }
 
 #[test]
+fn only_what_a_client_asks_is_a_use() {
+    driven_by(Commands::default(), |mut driven| {
+        for (command, asks) in [(b"b", false), (b"p", true), (b"n", false), (b"j", true)] {
+            assert!(driven.read(command, 1));
+            assert_eq!(driven.connection.take_use(), asks, "{command:?}");
+        }
+    });
+}
+
+#[test]
 fn a_connection_that_waits_for_the_server_is_not_due() {
     driven(None, |mut driven| {
         driven.script.room.store(0, Ordering::SeqCst);
@@ -208,7 +218,7 @@ fn no_more_is_asked_once_the_output_holds_the_longest_message() {
         packet.resize(MAX_DNS_WIRE_LEN, 0);
         let query = framed(&packet);
         let mut input = [&query[..], &query[..]].concat();
-        let connection = driven.connection;
+        let mut connection = driven.connection;
         let used = connection.receive(&mut input, Turn::ORDINARY, driven.engine, driven.cx);
         assert_eq!(used, Some(query.len()));
         assert_eq!(connection.next, Next::Output);
@@ -332,7 +342,7 @@ fn what_the_pool_cannot_take_costs_no_memory() {
 #[test]
 fn a_connection_goes_on_only_once_its_output_has_left() {
     driven(None, |driven| {
-        let connection = driven.connection;
+        let mut connection = driven.connection;
         for (at, next) in [Next::Room, Next::Handshake, Next::Leave]
             .into_iter()
             .enumerate()
@@ -380,10 +390,9 @@ fn a_connection_that_has_ended_keeps_no_input_and_hears_of_no_stop() {
 #[test]
 fn the_last_word_does_not_go_into_an_unfinished_answer() {
     for (left, word) in [(&b""[..], &b"bye"[..]), (b"rest", b"")] {
-        driven_by(Commands::default(), |driven| {
+        driven_by(Commands::default(), |mut driven| {
             driven.connection.out.extend_from_slice(left);
-            driven.connection.close(driven.cx);
-            driven.connection.stream.shutdown(Shutdown::Write).unwrap();
+            drop(driven.connection.close(driven.cx));
             let mut received = Vec::new();
             driven.client.read_to_end(&mut received).unwrap();
             assert_eq!(received, word);

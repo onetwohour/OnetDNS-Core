@@ -3,13 +3,14 @@
 
 use std::time::{Duration, Instant};
 
-use super::site::{ask, path_of, Need, Pace, Reply, Site};
+use onetdns_core::memory::Holder;
+
+use super::headers::Content;
+use super::site::{ask, is_for_web, path_of, Need, Pace, Reply, Site};
 use super::target::match_doh_path;
-use super::web::serves_dns;
 use super::{
-    doh_budget, field_pairs, find_sub, AppResponse, DohCacheControl, Media, StackStr,
-    ALLOWED_METHODS, ODOH_CONFIGS_PATH, OHTTP_GATEWAY_PATH, STATUS_BAD_REQUEST,
-    STATUS_CONTENT_TOO_LARGE, STATUS_METHOD_NOT_ALLOWED, STATUS_UNSUPPORTED_MEDIA_TYPE,
+    field_pairs, find_sub, AppResponse, DohCacheControl, Media, StackStr, ALLOWED_METHODS,
+    ODOH_CONFIGS_PATH, OHTTP_GATEWAY_PATH, STATUS_BAD_REQUEST, STATUS_METHOD_NOT_ALLOWED,
 };
 
 pub struct H1 {
@@ -91,7 +92,7 @@ impl H1 {
         let end = find_sub(&input[self.searched..], END).map(|at| self.searched + at);
         let limit = site
             .web()
-            .map_or_else(|| doh_budget().limit(), |web| web.requests().limit());
+            .map_or_else(|| Holder::DohRequests.bytes(), |web| web.requests().limit());
         if end.map_or(input.len(), |end| end + END.len()) > limit {
             return Err("431");
         }
@@ -103,39 +104,26 @@ impl H1 {
         self.searched = end;
         let (head, received) = (&input[..self.searched], &input[self.searched + END.len()..]);
         let head = H1Head::parse(head).ok_or(STATUS_BAD_REQUEST)?;
-        let relays = |path: &[u8]| site.relays(path);
-        let (path, doh_path) = (path_of(head.target), site.doh_path());
         let (method, target, media) = (head.method, head.target, head.content_type);
-        if site.web().is_some() && !serves_dns(method, target, media, doh_path, relays) {
+        if is_for_web(site, method, target, media) {
             return Ok(Need::Leave);
         }
-        if match_doh_path(path, doh_path).is_none()
+        let path = path_of(target);
+        if match_doh_path(path, site.doh_path()).is_none()
             && !(method == b"GET" && path == ODOH_CONFIGS_PATH.as_bytes())
             && path != OHTTP_GATEWAY_PATH.as_bytes()
             && !site.relays(path)
         {
             return Err("404");
         }
-        match method {
-            b"POST" => {
-                let length = head.post_body_length()?;
-                if received.len() > length {
-                    return Err(STATUS_BAD_REQUEST);
-                }
-                self.whole = self.searched + END.len() + length;
-                if received.len() < length {
-                    return Ok(Need::Input);
-                }
-            }
-            b"GET" if head.content_length.is_none_or(|length| length == 0) => {
-                if !received.is_empty() {
-                    return Err(STATUS_BAD_REQUEST);
-                }
-            }
-            b"GET" => return Err(STATUS_BAD_REQUEST),
-            _ => return Err(STATUS_METHOD_NOT_ALLOWED),
+        let content = Content::of(method, media, head.content_length)?;
+        let length = content.declared().ok_or("411")?;
+        content.check(received.len(), false)?;
+        if received.len() < length {
+            self.whole = self.searched + END.len() + length;
+            return Ok(Need::Input);
         }
-        match ask(site, 0, method, target, media, received) {
+        match ask(site, 0, target, content.media, received) {
             Reply::Dns { wire, max_age } => write_dns(out, wire, max_age),
             Reply::Status(status) => return Err(status),
             Reply::Http(response) => out.extend_from_slice(&response),
@@ -221,18 +209,6 @@ impl<'a> H1Head<'a> {
             }
         }
         host_seen.then_some(parsed)
-    }
-
-    /// The length of the POST body to read, or the status that refuses it.
-    fn post_body_length(&self) -> Result<usize, &'static str> {
-        let Some(media) = self.content_type.filter(|media| *media != Media::Other) else {
-            return Err(STATUS_UNSUPPORTED_MEDIA_TYPE);
-        };
-        let length = self.content_length.ok_or("411")?;
-        if length > media.max_body().unwrap_or_else(|| doh_budget().limit()) {
-            return Err(STATUS_CONTENT_TOO_LARGE);
-        }
-        Ok(length)
     }
 }
 

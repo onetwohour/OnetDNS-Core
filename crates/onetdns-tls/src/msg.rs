@@ -10,6 +10,7 @@ use crate::TlsError;
 
 mod extension;
 
+pub(crate) use extension::is_host_name;
 pub use extension::Extension;
 
 pub mod consts {

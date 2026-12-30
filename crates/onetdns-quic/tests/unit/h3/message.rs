@@ -200,9 +200,11 @@ fn request_rejections_carry_the_matching_status() {
     ];
     assert_eq!(status(&build(&base)), "200");
 
-    let mut wrong_type = base;
-    wrong_type[4] = (b"content-type", b"text/plain");
-    assert_eq!(status(&build(&wrong_type)), "415", "다룰 수 없는 형식");
+    for other in [&b"text/plain"[..], b"application/oblivious-dns-message"] {
+        let mut wrong_type = base;
+        wrong_type[4].1 = other;
+        assert_eq!(status(&build(&wrong_type)), "415", "다룰 수 없는 형식");
+    }
 
     assert_eq!(
         status(&build(&base[..4])),

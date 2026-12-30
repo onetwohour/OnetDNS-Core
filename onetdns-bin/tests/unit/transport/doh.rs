@@ -3,10 +3,14 @@ use std::net::SocketAddr;
 use std::net::TcpStream;
 use std::time::Duration;
 
+use onetdns_core::admission::CONNECTION_BYTES;
 use onetdns_runtime::stream::{StreamListener, TestSession};
 use onetdns_tls::ServerConfig;
 
-use super::super::testing::{client_config, counting, listen_with, session_with, Taking};
+use super::super::testing::{
+    client_config, counting, larger_keys, listen_with, memory_per_connection, session_with,
+    tls_service, Taking,
+};
 
 fn serve(
     tls: ServerConfig,
@@ -1011,20 +1015,65 @@ fn what_has_no_answer_in_dns_is_a_bad_request_and_the_rest_a_dns_error() {
     }
 }
 
-/// A session that `lane` answers, and what its client offers.
-fn doh_session(alpn: &[u8], lane: Taking) -> (TestSession, ClientConfig) {
-    let (tls, _) = self_signed_alpn(vec![alpn.to_vec()]);
-    let doh = Doh {
+fn doh() -> Doh {
+    Doh {
         handler: native_handler(),
         path: "/dns-query".to_string(),
         oblivious: None,
         dashboard: None,
-    };
+    }
+}
+
+/// The configurations of a server and a client that agree on `alpn`.
+fn agreed(alpn: &[u8]) -> (ServerConfig, ClientConfig) {
     let config = ClientConfig {
         alpn: vec![alpn.to_vec()],
         ..client_config()
     };
-    (session_with(tls, doh, Arc::new(lane)), config)
+    (self_signed_alpn(vec![alpn.to_vec()]).0, config)
+}
+
+/// A session that `lane` answers, and what its client offers.
+fn doh_session(alpn: &[u8], lane: Taking) -> (TestSession, ClientConfig) {
+    let (tls, config) = agreed(alpn);
+    (session_with(tls, doh(), Arc::new(lane)), config)
+}
+
+#[test]
+fn a_connection_fits_its_place_over_either_http() {
+    let query = crate::testing::query(7, "allowed.test");
+    let block = hpack::encode_response(&[
+        (":method", "POST"),
+        (":scheme", "https"),
+        (":authority", "dns.test"),
+        (":path", "/dns-query"),
+        ("content-type", "application/dns-message"),
+    ]);
+    let mut h2 = frame::PREFACE.to_vec();
+    frame::write_frame(&mut h2, frame_type::SETTINGS, 0, 0, &[]);
+    frame::write_frame(&mut h2, frame_type::SETTINGS, flags::ACK, 0, &[]);
+    frame::write_frame(&mut h2, frame_type::HEADERS, flags::END_HEADERS, 1, &block);
+    frame::write_frame(&mut h2, frame_type::DATA, flags::END_STREAM, 1, &query);
+
+    // HTTP/1.1 rests only ahead of its one query.
+    for (alpn, request, answer) in [(&b"http/1.1"[..], vec![], &[][..]), (b"h2", h2, &query)] {
+        let (tls, config) = agreed(alpn);
+        let service = tls_service(tls, doh(), native_handler());
+        let bytes = memory_per_connection(service, |mut stream| {
+            let tls = client_handshake(&mut stream, config.clone()).unwrap();
+            let mut client = TlsStream::new(tls, stream);
+            client.write_all(&request).unwrap();
+            let mut received = Vec::new();
+            while !received.ends_with(answer) {
+                let mut byte = [0];
+                client.read_exact(&mut byte).unwrap();
+                received.push(byte[0]);
+            }
+            client
+        });
+        let bytes = bytes + larger_keys();
+        assert!(bytes <= CONNECTION_BYTES / 2, "{alpn:?}: {bytes}바이트");
+    }
 }
 
 #[test]
@@ -1040,6 +1089,24 @@ fn a_client_whose_handshake_the_stop_interrupts_is_sent_away_after_it() {
         kinds.push(header.frame_type);
     }
     assert!(kinds.contains(&frame_type::GOAWAY), "{kinds:?}");
+}
+
+#[test]
+fn a_session_says_what_its_http2_connection_holds() {
+    let (mut session, config) = doh_session(b"h2", Taking::default());
+    let mut client = client_handshake(&mut session, config).unwrap();
+    let mut greeting = frame::PREFACE.to_vec();
+    frame::write_frame(&mut greeting, frame_type::SETTINGS, 0, 0, &[]);
+    client.write_app(&mut session, &greeting).unwrap();
+    let before = session.session.held();
+
+    // Malformed, though the line enters the HPACK table.
+    let block = b"\x40\x01n\x05value";
+    let whole = flags::END_HEADERS | flags::END_STREAM;
+    let mut request = Vec::new();
+    frame::write_frame(&mut request, frame_type::HEADERS, whole, 1, block);
+    client.write_app(&mut session, &request).unwrap();
+    assert!(session.session.held() > before);
 }
 
 #[test]

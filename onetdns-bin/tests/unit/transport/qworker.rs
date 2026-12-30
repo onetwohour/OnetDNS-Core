@@ -1,7 +1,9 @@
 use super::*;
 use crate::transport::doq::Doq;
-use crate::transport::quic_memory::{self, QuicMemoryLease};
+use crate::transport::quic_memory::QuicMemoryLease;
+use crate::transport::testing::quic_budget;
 use onetdns_core::memory::Budget;
+use onetdns_core::test_alloc;
 use onetdns_proto::{Name, RecordType};
 use std::sync::Condvar;
 
@@ -21,7 +23,7 @@ fn query(id: u8) -> Vec<u8> {
 }
 
 fn job(id: u8) -> QueryJob {
-    let budget = quic_memory::budget();
+    let budget = quic_budget();
     QueryJob {
         conn_key: [id; 8],
         epoch: 1,
@@ -157,12 +159,12 @@ fn an_answer_allocates_only_the_buffer_it_leaves_in() {
     let mut scratch = queries.local();
     let job = job(0);
     queries.answer(&mut scratch, &job);
-    let before = crate::testing::allocations::on_this_thread();
+    let before = test_alloc::allocations();
     drop(Message::parse(&job.query));
-    let reading = crate::testing::allocations::on_this_thread() - before;
-    let before = crate::testing::allocations::on_this_thread();
+    let reading = test_alloc::allocations() - before;
+    let before = test_alloc::allocations();
     let outcome = queries.answer(&mut scratch, &job);
-    let allocations = crate::testing::allocations::on_this_thread() - before;
+    let allocations = test_alloc::allocations() - before;
     let Outcome::Answer(answer) = outcome else {
         panic!("답이 나오지 않았습니다");
     };

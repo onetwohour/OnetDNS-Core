@@ -11,6 +11,7 @@ pub(crate) const IPPROTO_TCP: i32 = 6;
 pub(crate) const IPPROTO_UDP: i32 = 17;
 pub(crate) const IPPROTO_IPV6: i32 = 41;
 pub(crate) const IPV6_V6ONLY: i32 = 27;
+pub(crate) const TCP_NODELAY: i32 = 1;
 pub(crate) const SOL_SOCKET: i32 = 0xffff;
 pub(crate) const SO_RANDOMIZE_PORT: i32 = 0x3005;
 pub(crate) const SO_RCVBUF: i32 = 0x1002;

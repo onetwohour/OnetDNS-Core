@@ -36,7 +36,7 @@ pub mod policy;
 /// Waiting for sockets to become readable or writable.
 pub mod poll;
 #[cfg(unix)]
-mod posix;
+pub mod posix;
 mod readers;
 pub mod rng;
 /// RSA signature verification.

@@ -4,7 +4,7 @@
 //! Each read names the types it takes, and a message of another type, or one longer than its type
 //! allows, fails on its header; otherwise one length field could hold this side's memory.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use onetdns_core::memory::{Budget, Buffer, Holder, Share};
 
@@ -138,8 +138,7 @@ fn body_len(buf: &[u8]) -> Option<usize> {
 
 /// What handshake messages still arriving hold together.
 pub fn budget() -> &'static Arc<Budget> {
-    static BUDGET: OnceLock<Arc<Budget>> = OnceLock::new();
-    BUDGET.get_or_init(|| Arc::new(Budget::new(Holder::HandshakeMessages.bytes())))
+    Holder::HandshakeMessages.budget()
 }
 
 /// Needed because messages ignore record boundaries. The bytes of messages still arriving draw on

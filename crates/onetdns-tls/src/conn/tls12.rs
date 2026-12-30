@@ -11,6 +11,7 @@ use crate::cert::{server_certificate, CertificateList, CertificateVerify};
 use crate::config::{ClientConfig, ServerConfig};
 use crate::engine::Outcome;
 use crate::handshake::{HandshakeMsg, HandshakeReader, HandshakeType};
+use crate::keyschedule::Transcript;
 use crate::kx::KeyExchange;
 use crate::msg::consts::*;
 use crate::msg::{ClientHello, Extension, ServerHello};
@@ -37,8 +38,9 @@ pub(super) struct Tls12 {
     state: State,
     reader: HandshakeReader,
     is_client: bool,
-    /// The messages so far, whole: a client signs them as they are.
-    transcript: Vec<u8>,
+    transcript: Transcript,
+    /// The messages of the transcript, for a client that may have to sign them.
+    signed: Option<Vec<u8>>,
     suite: Suite12,
     client_random: [u8; 32],
     server_random: [u8; 32],
@@ -85,19 +87,22 @@ impl Tls12 {
         reader: HandshakeReader,
     ) -> Result<Self, TlsError> {
         let alpn = validate_server_hello(&cfg, hello, reply)?;
-        let mut transcript = sent.encode();
-        message.encode_into(&mut transcript);
-        Ok(Self {
+        let suite = tls12::suite_info(reply.cipher_suite).ok_or(TlsError::Internal)?;
+        let mut client = Self {
+            signed: cfg.client_cert.is_some().then(Vec::new),
             state: State::Certificate(cfg),
             reader,
             is_client: true,
-            transcript,
-            suite: tls12::suite_info(reply.cipher_suite).ok_or(TlsError::Internal)?,
+            transcript: Transcript::new(suite.hash),
+            suite,
             client_random: hello.random,
             server_random: reply.random,
             alpn,
             verified_chain: Vec::new(),
-        })
+        };
+        client.add(sent);
+        client.add(message);
+        Ok(client)
     }
 
     /// Answers `hello`, which came as `message`, with the server's first flight.
@@ -143,9 +148,7 @@ impl Tls12 {
         let signed = tls12::ske_signed_content(&hello.random, &server_random, &params);
         let signature = (cfg.sign)(&signed);
 
-        let mut transcript = message.encode();
-        let flight = transcript.len();
-        reply.to_handshake().encode_into(&mut transcript);
+        let mut flight = reply.to_handshake().encode();
         for (kind, body) in [
             (
                 HandshakeType::Certificate,
@@ -157,20 +160,20 @@ impl Tls12 {
             ),
             (HandshakeType::ServerHelloDone, Vec::new()),
         ] {
-            HandshakeMsg::new(kind, body).encode_into(&mut transcript);
+            HandshakeMsg::new(kind, body).encode_into(&mut flight);
         }
-        seal(
-            &mut None,
-            ContentType::Handshake,
-            &transcript[flight..],
-            out,
-        )?;
+        seal(&mut None, ContentType::Handshake, &flight, out)?;
+        let suite = tls12::suite_info(suite).ok_or(TlsError::Internal)?;
+        let mut transcript = Transcript::new(suite.hash);
+        transcript.add(message);
+        transcript.update(&flight);
         Ok(Self {
             state: State::ClientKeyExchange(exchange),
             reader: HandshakeReader::new(),
             is_client: false,
             transcript,
-            suite: tls12::suite_info(suite).ok_or(TlsError::Internal)?,
+            signed: None,
+            suite,
             client_random: hello.random,
             server_random,
             alpn,
@@ -216,7 +219,7 @@ impl Tls12 {
         out: &mut Vec<u8>,
     ) -> Result<(), TlsError> {
         while let Some(message) = self.reader.next_message(self.accepts())? {
-            message.encode_into(&mut self.transcript);
+            self.add(&message);
             self.state = match std::mem::replace(&mut self.state, State::Failed) {
                 State::Certificate(cfg) => {
                     let certificates = CertificateList::tls12(&message.body)?;
@@ -299,28 +302,30 @@ impl Tls12 {
         write: &mut Option<RecordLayer>,
         out: &mut Vec<u8>,
     ) -> Result<State, TlsError> {
-        let flight = self.transcript.len();
         let own = cfg.client_cert.as_ref();
         let own = own.filter(|own| request.is_some_and(|asked| asked.accepts(own.sign_scheme)));
+        let mut flight = Vec::new();
         if request.is_some() {
             let chain = own.map_or(&[][..], |own| own.chain.as_slice());
-            HandshakeMsg::new(HandshakeType::Certificate, tls12::certificate(chain))
-                .encode_into(&mut self.transcript);
+            let certificate = tls12::certificate(chain);
+            self.send(HandshakeType::Certificate, certificate, &mut flight);
         }
         let exchange = tls12::client_key_exchange(&agreed.public);
-        HandshakeMsg::new(HandshakeType::ClientKeyExchange, exchange)
-            .encode_into(&mut self.transcript);
+        self.send(HandshakeType::ClientKeyExchange, exchange, &mut flight);
         let master = self.master_secret(&agreed.secret);
         if let Some(own) = own {
+            let signed = self.signed.take().ok_or(TlsError::Internal)?;
             let verify = CertificateVerify {
                 algorithm: own.sign_scheme,
-                signature: (own.sign)(&self.transcript),
+                signature: (own.sign)(&signed),
             };
-            HandshakeMsg::new(HandshakeType::CertificateVerify, verify.encode())
-                .encode_into(&mut self.transcript);
+            self.send(
+                HandshakeType::CertificateVerify,
+                verify.encode(),
+                &mut flight,
+            );
         }
-        let flight = &self.transcript[flight..];
-        seal(&mut None, ContentType::Handshake, flight, out)?;
+        seal(&mut None, ContentType::Handshake, &flight, out)?;
         let (write_key, read) = self.record_keys(&master)?;
         self.send_finished(&master, write_key, write, out)?;
         Ok(State::ChangeCipherSpec(Keys {
@@ -354,7 +359,7 @@ impl Tls12 {
         }
         let message = parse_exact_handshake(keys.read.open(record)?)?;
         message.verify_finished(&self.verify_data(&keys.master, !self.is_client))?;
-        message.encode_into(&mut self.transcript);
+        self.add(&message);
         if let Some(write_key) = keys.write {
             self.send_finished(&keys.master, write_key, write, out)?;
         }
@@ -373,14 +378,23 @@ impl Tls12 {
         out.extend_from_slice(&CHANGE_CIPHER_SPEC);
         *write = Some(RecordLayer::Tls12(write_key));
         let verify_data = self.verify_data(master, self.is_client);
-        let start = self.transcript.len();
-        HandshakeMsg::new(HandshakeType::Finished, verify_data).encode_into(&mut self.transcript);
-        seal(
-            write,
-            ContentType::Handshake,
-            &self.transcript[start..],
-            out,
-        )
+        let mut finished = Vec::new();
+        self.send(HandshakeType::Finished, verify_data, &mut finished);
+        seal(write, ContentType::Handshake, &finished, out)
+    }
+
+    /// Appends this side's next message to `flight`.
+    fn send(&mut self, kind: HandshakeType, body: Vec<u8>, flight: &mut Vec<u8>) {
+        let message = HandshakeMsg::new(kind, body);
+        self.add(&message);
+        message.encode_into(flight);
+    }
+
+    fn add(&mut self, message: &HandshakeMsg) {
+        self.transcript.add(message);
+        if let Some(signed) = &mut self.signed {
+            message.encode_into(signed);
+        }
     }
 
     fn verify_data(&self, master: &[u8], of_client: bool) -> Vec<u8> {
@@ -389,13 +403,12 @@ impl Tls12 {
         } else {
             "server finished"
         };
-        tls12::finished_verify_data(self.suite.hash, master, label, &self.transcript)
+        tls12::finished_verify_data(self.suite.hash, master, label, &self.transcript.hash())
     }
 
     /// The transcript ends at ClientKeyExchange, as RFC 7627 asks.
     fn master_secret(&self, agreed: &[u8]) -> Zeroizing<Vec<u8>> {
-        let hash = self.suite.hash;
-        let session_hash = hash.digest(&self.transcript);
+        let (hash, session_hash) = (self.suite.hash, self.transcript.hash());
         Zeroizing::new(tls12::extended_master_secret(hash, agreed, &session_hash))
     }
 

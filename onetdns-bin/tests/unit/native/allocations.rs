@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::generation::testing::QueryHandler;
-use crate::testing::allocations::on_this_thread;
+use onetdns_core::test_alloc;
 use onetdns_proto::Writer;
 use onetdns_runtime::{process_datagram, Now, WireDisposition, SERVER_UDP_MAX};
 
@@ -104,11 +104,11 @@ fn fewest(server: &NativeServer, packets: &[Vec<u8>]) -> u64 {
     packets
         .iter()
         .map(|packet| {
-            let before = on_this_thread();
+            let before = test_alloc::allocations();
             server.begin_round();
             let answered = process_datagram(server, packet, CLIENT, Now::read(), &mut writer);
             server.end_round();
-            let allocations = on_this_thread() - before;
+            let allocations = test_alloc::allocations() - before;
             assert!(answered, "응답이 나가야 합니다");
             allocations
         })
@@ -145,7 +145,7 @@ fn fewest_in_lane(server: &NativeServer, packets: &[Vec<u8>]) -> u64 {
             let mut sent = Sent(0);
             // The resolver gives up after its timeout and the lane then answers SERVFAIL.
             let deadline = Instant::now() + Duration::from_secs(5);
-            let before = on_this_thread();
+            let before = test_alloc::allocations();
             server.begin_round();
             let now = Now::read();
             writer.clear();
@@ -161,7 +161,7 @@ fn fewest_in_lane(server: &NativeServer, packets: &[Vec<u8>]) -> u64 {
                 lane.advance(&ready, Instant::now(), &mut writer, &mut sent);
                 server.end_round();
             }
-            let allocations = on_this_thread() - before;
+            let allocations = test_alloc::allocations() - before;
             assert_eq!(
                 submitted,
                 LaneDisposition::Submitted,

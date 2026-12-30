@@ -1,7 +1,9 @@
 use super::*;
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, TcpStream};
-use std::time::Duration;
+use std::net::Ipv4Addr;
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::thread;
+use std::time::{Duration, Instant};
 
 /// Hosts without IPv6 cannot open the listener at all.
 fn ipv6_available() -> bool {
@@ -71,6 +73,52 @@ fn unspecified_ipv6_tcp_listener_accepts_ipv4() {
         TcpStream::connect(("::1", port)).is_ok(),
         "IPv6 still works"
     );
+}
+
+#[test]
+fn a_prepared_listener_hands_out_connections_that_neither_block_nor_delay() {
+    let limit = Duration::from_secs(10);
+    for addr in ["127.0.0.1:0", "[::1]:0"] {
+        let Ok(listener) = tcp(addr.parse().unwrap()) else {
+            continue;
+        };
+        prepare(&listener).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (returned, waiting) = mpsc::channel::<()>();
+        // Ends an accept that waits.
+        let late = thread::spawn(move || {
+            let waits = waiting.recv_timeout(limit) == Err(RecvTimeoutError::Timeout);
+            waits.then(|| TcpStream::connect(addr))
+        });
+        let none = accept(&listener);
+        drop(returned);
+        late.join().unwrap();
+        assert_eq!(none.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+
+        let client = TcpStream::connect(addr).unwrap();
+        assert!(crate::poll::readable(&listener, limit).unwrap());
+        let (mut accepted, peer) = accept(&listener).unwrap();
+        assert_eq!(peer, client.local_addr().unwrap());
+        assert!(accepted.nodelay().unwrap(), "작은 쓰기를 붙잡아 둡니다");
+        accepted.set_read_timeout(Some(limit)).unwrap();
+        let started = Instant::now();
+        let error = accepted.read(&mut [0; 1]).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        assert!(started.elapsed() < limit, "읽기가 기다렸습니다");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn an_accepted_connection_is_not_inherited_by_children() {
+    use std::os::fd::AsRawFd;
+
+    let listener = tcp("127.0.0.1:0".parse().unwrap()).unwrap();
+    let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (accepted, _) = accept(&listener).unwrap();
+    // SAFETY: a live socket.
+    let flags = unsafe { libc::fcntl(accepted.as_raw_fd(), libc::F_GETFD) };
+    assert_eq!(flags, libc::FD_CLOEXEC);
 }
 
 #[test]

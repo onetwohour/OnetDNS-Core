@@ -1,7 +1,6 @@
 //! Requests the site answers after the frames that brought them, and the time a client has.
 
 use super::*;
-use crate::server::web::Web;
 
 /// Takes queries while it has `room`, and answers none itself.
 struct Lane {
@@ -49,16 +48,18 @@ struct Client {
     out: Vec<u8>,
 }
 
-type Frames = Vec<(u8, u32, Vec<u8>)>;
-
 impl Client {
     fn greeted() -> Self {
         Self::greeted_with(&[])
     }
 
     fn greeted_with(settings: &[u8]) -> Self {
+        Self::on(H2::new(PATIENCE), settings)
+    }
+
+    fn on(conn: H2, settings: &[u8]) -> Self {
         let mut client = Self {
-            conn: H2::new(PATIENCE),
+            conn,
             lane: Lane {
                 room: true,
                 asked: Vec::new(),
@@ -108,23 +109,6 @@ impl Client {
     fn time_left(&self) -> Option<Duration> {
         self.conn.deadline().map(|by| by - self.now)
     }
-}
-
-fn data_on(frames: &Frames, sid: u32) -> Vec<u8> {
-    let data = frames
-        .iter()
-        .filter(|(kind, on, _)| (*kind, *on) == (frame_type::DATA, sid));
-    data.flat_map(|(.., payload)| payload.clone()).collect()
-}
-
-fn resets_in(frames: &Frames) -> Vec<(u32, u32)> {
-    let resets = frames
-        .iter()
-        .filter(|(kind, ..)| *kind == frame_type::RST_STREAM);
-    let code = |payload: &[u8]| u32::from_be_bytes(payload.try_into().unwrap());
-    resets
-        .map(|(_, sid, payload)| (*sid, code(payload)))
-        .collect()
 }
 
 fn goaways_in(frames: &Frames) -> Vec<u32> {
@@ -214,6 +198,60 @@ fn a_query_without_room_is_asked_again_before_what_follows_it() {
 }
 
 #[test]
+/// It keeps the query, and the target only where the query is in it. A budget a byte short makes
+/// the client send the request again.
+fn a_query_without_room_is_kept_whole_however_it_came() {
+    let path = format!("/dns-query?dns={}", base64url_encode(QUERY));
+    let (get, post) = (get_block(&path, &[]), doh_post_header_block());
+    let trailers = hpack::encode_response(&[("x-checksum", "done")]);
+    let (first, rest) = QUERY.split_at(5);
+    let (head, last) = (flags::END_HEADERS, flags::END_STREAM);
+    let (headers, data) = (frame_type::HEADERS, frame_type::DATA);
+    let ways: [(usize, &[(u8, u8, &[u8])]); 5] = [
+        (path.len(), &[(headers, head | last, &get)]),
+        (path.len(), &[(headers, head, &get), (data, last, b"")]),
+        (QUERY.len(), &[(headers, head, &post), (data, last, QUERY)]),
+        (
+            QUERY.len(),
+            &[(headers, head, &post), (data, 0, first), (data, last, rest)],
+        ),
+        (
+            QUERY.len(),
+            &[
+                (headers, head, &post),
+                (data, 0, QUERY),
+                (headers, head | last, &trailers),
+            ],
+        ),
+    ];
+    for (way, (kept, frames)) in ways.into_iter().enumerate() {
+        let send = |limit: usize| {
+            let mut client = Client::on(driven_within(limit), &[]);
+            client.lane.room = false;
+            let mut resets = Vec::new();
+            for &(kind, flags, payload) in frames {
+                resets.extend(resets_in(&client.frame(kind, flags, 1, payload).0));
+            }
+            client.lane.room = true;
+            let (_, need) = client.send(&[]);
+            assert_eq!(need, Need::Input, "{way}");
+            (client, resets)
+        };
+        let (mut client, resets) = send(kept);
+        assert_eq!(resets, [], "{way}");
+        assert_eq!(client.lane.asked, [(1, QUERY.to_vec())], "{way}");
+        assert_eq!(client.conn.paid.held(), 0, "{way}");
+        assert_eq!(data_on(&client.answer(1, QUERY).0, 1), QUERY, "{way}");
+
+        let (mut client, resets) = send(kept - 1);
+        assert_eq!(resets, [(1, error_code::REFUSED_STREAM)], "{way}");
+        assert_eq!(client.lane.asked, [], "{way}");
+        client.post(3, QUERY);
+        assert_eq!(client.lane.asked, [(3, QUERY.to_vec())], "{way}");
+    }
+}
+
+#[test]
 fn a_stopped_connection_ends_with_its_last_answer() {
     let mut client = Client::greeted();
     client.post(1, QUERY);
@@ -244,12 +282,24 @@ fn only_the_acknowledgement_of_the_stop_names_the_last_stream() {
 }
 
 #[test]
+/// Its GOAWAY speaks of streams the server would open, so those it opened itself go on to the end.
 fn a_client_that_leaves_is_still_answered() {
-    let mut client = Client::greeted();
+    let leave = |client: &mut Client| client.frame(frame_type::GOAWAY, 0, 0, &[0; 8]).1;
+    assert_eq!(leave(&mut Client::greeted()), Need::End);
+
+    let mut client = Client::greeted_with(&initial_window(0));
     client.post(1, QUERY);
-    let (_, need) = client.frame(frame_type::GOAWAY, 0, 0, &[0; 8]);
-    assert_eq!(need, Need::End);
-    assert_eq!(data_on(&client.answer(1, QUERY).0, 1), QUERY);
+    client.open(3);
+    assert_eq!(leave(&mut client), Need::Input);
+    client.frame(frame_type::DATA, flags::END_STREAM, 3, QUERY);
+    let (frames, _) = client.open(5);
+    assert_eq!(resets_in(&frames), [(5, error_code::REFUSED_STREAM)]);
+    let window = (QUERY.len() as u32).to_be_bytes();
+    for (sid, then) in [(1, Need::Input), (3, Need::End)] {
+        assert!(client.answer(sid, QUERY).1);
+        let (frames, need) = client.frame(frame_type::WINDOW_UPDATE, 0, sid, &window);
+        assert_eq!((data_on(&frames, sid), need), (QUERY.to_vec(), then));
+    }
 }
 
 #[test]
@@ -300,7 +350,7 @@ fn frames_split_anywhere_are_read_alike() {
 
 #[test]
 fn output_leaves_before_more_frames_are_read() {
-    let mut client = Client::greeted_with(&initial_window(MAX_WINDOW as u32));
+    let mut client = Client::greeted_with(&initial_window(i32::MAX as u32));
     client.frame(frame_type::WINDOW_UPDATE, 0, 0, &(1u32 << 30).to_be_bytes());
     let mut conn = client.conn;
     let mut input = Vec::new();
@@ -394,4 +444,76 @@ fn a_connection_stopped_before_its_preface_is_told_after_the_settings() {
     let kinds: Vec<u8> = frames_in(&out).iter().map(|(kind, ..)| *kind).collect();
     let expected = [frame_type::SETTINGS, frame_type::GOAWAY, frame_type::PING];
     assert_eq!(kinds, expected);
+}
+
+#[test]
+fn nothing_comes_between_the_frames_of_a_header_block() {
+    let block = doh_post_header_block();
+    let (first, rest) = block.split_at(3);
+    let (more, whole) = (frame_type::CONTINUATION, flags::END_HEADERS);
+    let begun = || {
+        let mut client = Client::greeted();
+        client.frame(frame_type::HEADERS, 0, 1, first);
+        assert_eq!(client.time_left(), Some(PATIENCE));
+        client
+    };
+    assert_eq!(begun().frame(more, whole, 1, rest).1, Need::Input);
+    assert_eq!(begun().frame(more, whole, 3, rest).1, Need::End);
+    assert_eq!(begun().frame(frame_type::PING, 0, 0, &[1; 8]).1, Need::End);
+    assert_eq!(Client::greeted().frame(more, whole, 1, rest).1, Need::End);
+}
+
+#[test]
+fn answers_share_the_window_of_the_connection() {
+    let mut client = Client::greeted_with(&initial_window(i32::MAX as u32));
+    client.post(1, QUERY);
+    client.post(3, QUERY);
+    let wire = vec![7; 60_000];
+    assert_eq!(data_on(&client.answer(1, &wire).0, 1), wire);
+    let left = INITIAL_WINDOW as usize - wire.len();
+    assert_eq!(data_on(&client.answer(3, &wire).0, 3).len(), left);
+    let more = 60_000u32.to_be_bytes();
+    let (frames, _) = client.frame(frame_type::WINDOW_UPDATE, 0, 0, &more);
+    assert_eq!(data_on(&frames, 3).len(), wire.len() - left);
+}
+
+#[test]
+fn an_answer_gives_a_client_no_new_time_for_what_it_had_begun() {
+    let mut client = Client::greeted();
+    client.post(1, QUERY);
+    client.answer(1, QUERY);
+    assert_eq!(client.time_left(), None);
+    client.now -= PATIENCE / 2;
+    client.post(3, QUERY);
+    client.open(5);
+    client.answer(3, QUERY);
+    assert_eq!(client.time_left(), Some(PATIENCE));
+}
+
+#[test]
+fn a_body_of_another_length_than_declared_is_not_asked() {
+    for media in [
+        "application/dns-message",
+        "application/oblivious-dns-message",
+    ] {
+        let fields = [("content-type", media), ("content-length", "5")];
+        let block = request_block("POST", "/dns-query", &fields);
+        for len in [0, 4, 5, 6] {
+            let mut client = Client::greeted();
+            let ended = if len == 0 { flags::END_STREAM } else { 0 };
+            let opening = flags::END_HEADERS | ended;
+            let (mut frames, _) = client.frame(frame_type::HEADERS, opening, 1, &block);
+            if len > 0 {
+                let body = &[7; 6][..len];
+                frames = client.frame(frame_type::DATA, flags::END_STREAM, 1, body).0;
+            }
+            let expected = if len == 5 {
+                (None, 1)
+            } else {
+                (Some("400".to_string()), 0)
+            };
+            let asked = client.lane.asked.len();
+            assert_eq!((status_in(&frames), asked), expected, "{media} {len}바이트");
+        }
+    }
 }

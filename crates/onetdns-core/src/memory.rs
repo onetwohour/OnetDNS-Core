@@ -50,7 +50,9 @@ pub enum Holder {
     ExtraWorkers,
     /// Answers waiting to be written to the shared cache.
     SharedCacheWrites,
-    /// Input, queries and output held for client TCP connections without a thread of their own.
+    /// Client TCP connections without a thread of their own, as they are when they ask nothing.
+    OpenConnections,
+    /// Input, queries and output held for those connections.
     Connections,
     /// Management API requests, from their first byte until they are answered.
     ControlRequests,
@@ -74,16 +76,19 @@ pub enum Holder {
 }
 
 impl Holder {
+    const COUNT: usize = 17;
+
     /// Bytes this holder may keep.
     pub fn bytes(self) -> usize {
-        // Naming every holder makes a new one fail to compile until it is counted here.
-        let holders = match self {
+        // Naming every holder makes a new one fail to compile until it is counted.
+        match self {
             Self::QuicConnections
             | Self::RecursionCaches
             | Self::ForwardChains
             | Self::DnscryptKeys
             | Self::ExtraWorkers
             | Self::SharedCacheWrites
+            | Self::OpenConnections
             | Self::Connections
             | Self::ControlRequests
             | Self::DohRequests
@@ -93,16 +98,16 @@ impl Holder {
             | Self::QueryLogWrites
             | Self::RateLimitBuckets
             | Self::DhcpLeases
-            | Self::TsigSignatures => 16,
-        };
-        limit() / 2 / holders
+            | Self::TsigSignatures => limit() / 2 / Self::COUNT,
+        }
     }
-}
 
-/// The budget of [`Holder::UpstreamResponses`], which the HTTP clients of several crates share.
-pub fn upstream_responses() -> &'static Arc<Budget> {
-    static BUDGET: OnceLock<Arc<Budget>> = OnceLock::new();
-    BUDGET.get_or_init(|| Arc::new(Budget::new(Holder::UpstreamResponses.bytes())))
+    /// What the whole process pays from for this holder.
+    pub fn budget(self) -> &'static Arc<Budget> {
+        static BUDGETS: [OnceLock<Arc<Budget>>; Holder::COUNT] =
+            [const { OnceLock::new() }; Holder::COUNT];
+        BUDGETS[self as usize].get_or_init(|| Arc::new(Budget::new(self.bytes())))
+    }
 }
 
 /// The most a std `HashMap` or `HashSet` keeps per entry of type `T`, a key and value pair for a
@@ -272,6 +277,10 @@ impl Budget {
 
     pub fn limit(&self) -> usize {
         self.limit
+    }
+
+    pub fn unused(&self) -> usize {
+        self.limit.saturating_sub(self.used())
     }
 
     /// What a share holding `held` may keep however full the budget is, with `used` spent. A share

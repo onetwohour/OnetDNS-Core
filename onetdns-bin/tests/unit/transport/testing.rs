@@ -1,19 +1,23 @@
 //! A listener for one TLS protocol, and clients for it.
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use onetdns_core::memory::{Budget, Holder};
 use onetdns_core::poll::Poller;
-use onetdns_core::{BlockResponse, MutexExt, SnapshotCell};
+use onetdns_core::{test_alloc, upstream, BlockResponse, MutexExt, SnapshotCell};
 use onetdns_filter::{build_from_str, SharedFilter};
 use onetdns_forward::Forwarder;
 use onetdns_proto::{Message, Name, RecordType, Writer};
-use onetdns_runtime::stream::{Service, StreamConfig, StreamListener, Streams, TestSession};
+use onetdns_runtime::stream::{
+    PlainDns, Service, StreamConfig, StreamListener, Streams, TestSession,
+};
 use onetdns_runtime::{Handler, Lane, LaneDisposition, Now, RequestCtx, Tag};
 use onetdns_security::IpAcl;
+use onetdns_tls::aead::{Aead, AeadKey};
 use onetdns_tls::{
     client_handshake, ClientConfig, InsecureVerifier, ServerConfig, TlsConnection, TlsError,
 };
@@ -23,6 +27,11 @@ use crate::native::{NativeBackend, NativeServer};
 use crate::testing::upstream_answering;
 
 pub(super) const ANSWER: std::net::Ipv4Addr = std::net::Ipv4Addr::new(9, 9, 9, 9);
+
+/// As large as the listeners share, for one test alone.
+pub(super) fn quic_budget() -> Arc<Budget> {
+    Arc::new(Budget::new(Holder::QuicConnections.bytes()))
+}
 
 /// Held by each test that causes or counts errors of an open connection: every listener of the
 /// process counts them together.
@@ -60,12 +69,19 @@ pub(super) fn listen_with(
     protocol: impl Protocol,
     handler: Arc<NativeServer>,
 ) -> StreamListener {
-    let service = TlsService {
+    listen_to(tls_service(tls, protocol, handler.clone()), handler)
+}
+
+pub(super) fn tls_service<P: Protocol>(
+    tls: ServerConfig,
+    protocol: P,
+    handler: Arc<NativeServer>,
+) -> TlsService<P> {
+    TlsService {
         tls: Arc::new(SnapshotCell::new(Arc::new(tls))),
-        handler: handler.clone(),
+        handler,
         protocol: Arc::new(protocol),
-    };
-    listen_to(service, handler)
+    }
 }
 
 /// Takes as many queries as it has room for, and answers each with the query itself unless the
@@ -117,12 +133,84 @@ pub(super) fn session_with(
     protocol: impl Protocol,
     lane: Arc<dyn Handler>,
 ) -> TestSession {
-    let service = TlsService {
-        tls: Arc::new(SnapshotCell::new(Arc::new(tls))),
-        handler: handler(),
-        protocol: Arc::new(protocol),
+    TestSession::open(&tls_service(tls, protocol, handler()), lane).unwrap()
+}
+
+/// Answers as its lane does, and tells what the loop holds whenever a round ends.
+struct Weighed {
+    lane: Taking,
+    held: Arc<AtomicIsize>,
+}
+
+impl Handler for Weighed {
+    fn handle(&self, query: &Message, ctx: &RequestCtx<'_>) -> Option<Message> {
+        self.lane.handle(query, ctx)
+    }
+
+    fn lane<'a>(&'a self, poller: &'a Poller) -> Box<dyn Lane + 'a> {
+        self.lane.lane(poller)
+    }
+
+    fn end_round(&self) {
+        self.held.store(test_alloc::held(), Ordering::Relaxed);
+    }
+}
+
+/// The memory a loop holds for each connection to `service` that `rest` has left with nothing to
+/// do.
+pub(super) fn memory_per_connection<C>(
+    service: impl Service,
+    rest: impl Fn(TcpStream) -> C,
+) -> usize {
+    let held = Arc::new(AtomicIsize::default());
+    let lane = Taking {
+        room: usize::MAX.into(),
+        later: false,
     };
-    TestSession::open(&service, lane).unwrap()
+    let handler = Weighed {
+        lane,
+        held: held.clone(),
+    };
+    let config = StreamConfig {
+        loops: 1,
+        pin_cores: false,
+        ..Default::default()
+    };
+    let streams = Streams::start(Arc::new(handler), &config).unwrap();
+    let socket = || vec![TcpListener::bind("127.0.0.1:0").unwrap()];
+    let asked = streams.listen(socket(), PlainDns::new(None)).unwrap();
+    let weighed = streams.listen(socket(), service).unwrap();
+
+    let mut asking = connect(asked.addr());
+    let query = framed(1, "a.test", RecordType::A);
+    let mut weigh = || {
+        held.store(isize::MIN, Ordering::Relaxed);
+        while held.load(Ordering::Relaxed) == isize::MIN {
+            asking.write_all(&query).unwrap();
+            asking.read_exact(&mut vec![0; query.len()]).unwrap();
+        }
+        held.load(Ordering::Relaxed)
+    };
+    let client = |host: u8| {
+        // macOS has only the first.
+        let host = if cfg!(target_os = "macos") { 1 } else { host };
+        let source = ([127, 0, 0, host], 0).into();
+        let stream = upstream::connect(weighed.addr(), source, Duration::from_secs(10)).unwrap();
+        rest(patient(stream.try_clone().unwrap()))
+    };
+    let _first = client(1);
+    let before = weigh();
+    // Seventeen are open then, and a table that doubles has room for 32.
+    let clients: Vec<C> = (2..17).map(client).collect();
+    (weigh() - before) as usize / clients.len()
+}
+
+/// What keys for AES-256 take over those for AES-128, which these clients come to use, with
+/// secrets as long as SHA-384.
+pub(super) fn larger_keys() -> usize {
+    let key = |aead, bytes| AeadKey::new(aead, bytes).unwrap().heap_bytes();
+    let larger = key(Aead::Aes256Gcm, &[0; 32]) - key(Aead::Aes128Gcm, &[0; 16]);
+    2 * (larger + 16)
 }
 
 pub(super) fn listen_to(service: impl Service, handler: Arc<dyn Handler>) -> StreamListener {
@@ -160,7 +248,10 @@ pub(super) fn client_config() -> ClientConfig {
 }
 
 pub(super) fn connect(addr: SocketAddr) -> TcpStream {
-    let stream = TcpStream::connect(addr).unwrap();
+    patient(TcpStream::connect(addr).unwrap())
+}
+
+fn patient(stream: TcpStream) -> TcpStream {
     let timeout = Some(Duration::from_secs(10));
     stream.set_read_timeout(timeout).unwrap();
     stream.set_nodelay(true).unwrap();
@@ -179,7 +270,10 @@ impl TlsClient {
     }
 
     pub(super) fn with(addr: SocketAddr, config: ClientConfig) -> Self {
-        let mut stream = connect(addr);
+        Self::over(connect(addr), config)
+    }
+
+    pub(super) fn over(mut stream: TcpStream, config: ClientConfig) -> Self {
         let tls = client_handshake(&mut stream, config).unwrap();
         Self {
             stream,

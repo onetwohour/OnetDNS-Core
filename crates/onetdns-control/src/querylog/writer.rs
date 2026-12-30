@@ -2,7 +2,7 @@
 
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -17,10 +17,7 @@ use crate::metrics::{AnonymizePrefixes, Metrics};
 /// dropped and counted. Each queue holds a share, so one whose output stalls leaves the others
 /// their part.
 pub(crate) fn waiting() -> Arc<Budget> {
-    static BUDGET: OnceLock<Arc<Budget>> = OnceLock::new();
-    BUDGET
-        .get_or_init(|| Arc::new(Budget::new(Holder::QueryLogWrites.bytes())))
-        .clone()
+    Holder::QueryLogWrites.budget().clone()
 }
 
 /// Handle to the writer thread. Closing or dropping it flushes the queue and syncs.

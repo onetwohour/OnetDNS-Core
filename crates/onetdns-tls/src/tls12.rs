@@ -243,9 +243,13 @@ pub fn key_material(
     }
 }
 
-pub fn finished_verify_data(hash: Hash, master: &[u8], label: &str, transcript: &[u8]) -> Vec<u8> {
-    let session_hash = hash.digest(transcript);
-    prf(hash, master, label, &session_hash, VERIFY_DATA_LEN)
+pub fn finished_verify_data(
+    hash: Hash,
+    master: &[u8],
+    label: &str,
+    transcript_hash: &[u8],
+) -> Vec<u8> {
+    prf(hash, master, label, transcript_hash, VERIFY_DATA_LEN)
 }
 
 /// The nonce layout differs by cipher; see `explicit_nonce`.

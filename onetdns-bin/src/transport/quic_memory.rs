@@ -10,15 +10,10 @@
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use onetdns_core::memory::{Budget, Holder, Share};
+use onetdns_core::memory::{Budget, Share};
 
 /// The allocation behind a connection's `Arc<QuicMemoryLease>`: the lease and the two counts.
 pub(crate) const LEASE_BYTES: usize = size_of::<QuicMemoryLease>() + 2 * size_of::<usize>();
-
-/// What DoQ and DoH3 connections on every address may hold together.
-pub(crate) fn budget() -> Arc<Budget> {
-    Arc::new(Budget::new(Holder::QuicConnections.bytes()))
-}
 
 pub(crate) struct QuicRunControl {
     /// Server-wide shutdown.

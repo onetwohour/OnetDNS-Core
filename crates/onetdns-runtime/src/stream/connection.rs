@@ -16,6 +16,7 @@ use onetdns_proto::Writer;
 
 use super::fallback::{Fallbacks, Query, Task};
 use super::inbox::{Accepted, Promise, Then};
+use super::networks::Network;
 use super::{Left, Listener, Next, Place, Received, Session, MESSAGE_DEADLINE};
 use crate::{Asker, Lane, LaneDisposition, Now, RequestCtx, Tag};
 
@@ -97,6 +98,30 @@ impl InFlight {
     }
 }
 
+/// When a connection was last used.
+struct Use {
+    last: Instant,
+    /// It was used since it was last passed over for closing.
+    fresh: bool,
+}
+
+impl Use {
+    /// A connection that has yet to ask anything is of no use so far.
+    fn none(now: Instant) -> Self {
+        Self {
+            last: now,
+            fresh: false,
+        }
+    }
+
+    fn at(now: Instant) -> Self {
+        Self {
+            last: now,
+            fresh: true,
+        }
+    }
+}
+
 pub enum Asked<'a> {
     Answer(&'a [u8]),
 
@@ -114,7 +139,7 @@ pub struct Queries<'a> {
     lane: &'a mut dyn Lane,
     writer: &'a mut Writer,
     in_flight: &'a mut InFlight,
-    idle_since: &'a mut Instant,
+    used: &'a mut Use,
     connections: &'a ConnectionLimiter,
     fallbacks: &'a Arc<Fallbacks>,
     tag: Tag,
@@ -136,7 +161,7 @@ impl Queries<'_> {
 
     /// What comes ahead of the first query is over, so the wait for it begins.
     pub fn begin(&mut self) {
-        *self.idle_since = self.now.instant;
+        self.used.last = self.now.instant;
     }
 
     /// `stream` comes back with the answer.
@@ -144,7 +169,7 @@ impl Queries<'_> {
         if self.turn.queries == 0 {
             return Asked::Full;
         }
-        *self.idle_since = self.now.instant;
+        *self.used = Use::at(self.now.instant);
         let tag = Tag { stream, ..self.tag };
         let received = self.received;
         self.writer.clear();
@@ -194,7 +219,7 @@ impl Queries<'_> {
         if !in_flight.leave(self.connections, self.fallbacks, holds, make) {
             return false;
         }
-        *self.idle_since = self.now.instant;
+        *self.used = Use::at(self.now.instant);
         self.in_flight.count += 1;
         true
     }
@@ -205,7 +230,7 @@ impl Queries<'_> {
         if !self.in_flight.resize(self.connections, 0, holds) {
             return None;
         }
-        *self.idle_since = self.now.instant;
+        *self.used = Use::at(self.now.instant);
         self.in_flight.count += 1;
         let inbox = self.fallbacks.work().inbox.clone();
         let tag = Tag { stream, ..self.tag };
@@ -213,8 +238,8 @@ impl Queries<'_> {
     }
 }
 
-/// Dropped in field order: the socket closes before its place is free, and the listener goes
-/// last. Its methods return false for it to close.
+/// Dropped in field order, so the socket closes before its place is free. Its methods return false
+/// for it to close.
 pub(super) struct Connection {
     watch: Watch,
     stream: TcpStream,
@@ -229,8 +254,8 @@ pub(super) struct Connection {
     paid: usize,
     in_flight: InFlight,
     received: Instant,
-    /// Since its last query or answer. What asks nothing keeps nothing open.
-    idle_since: Instant,
+    /// By a query or an answer. What asks nothing keeps nothing open.
+    used: Use,
     /// When the client must have taken more of `out`.
     taken_by: Instant,
     /// Who waits for `out` to have left.
@@ -260,7 +285,7 @@ impl Connection {
             paid: 0,
             in_flight: InFlight::default(),
             received: now,
-            idle_since: now,
+            used: Use::none(now),
             taken_by: now,
             more: Vec::new(),
             cut: None,
@@ -283,6 +308,21 @@ impl Connection {
 
     pub(super) fn is_from(&self, listener: &Arc<Listener>) -> bool {
         Arc::ptr_eq(&self.listener, listener)
+    }
+
+    /// Whether it was used since this was last asked.
+    pub(super) fn take_use(&mut self) -> bool {
+        std::mem::take(&mut self.used.fresh)
+    }
+
+    /// Tells that it closes for a new connection.
+    pub(super) fn record_replaced(&self, network: &Network) {
+        let Network { address, count, .. } = network;
+        self.listener.record(
+            "connection_limit",
+            None,
+            format_args!("closed one of {count} connections from {address} for a new one"),
+        );
     }
 
     pub(super) fn wants_to_leave(&self) -> bool {
@@ -375,7 +415,7 @@ impl Connection {
             lane: &mut *engine.lane,
             writer: &mut engine.writer,
             in_flight: &mut self.in_flight,
-            idle_since: &mut self.idle_since,
+            used: &mut self.used,
             connections: cx.connections,
             fallbacks: cx.fallbacks,
             tag: self.tag,
@@ -416,7 +456,7 @@ impl Connection {
             }
             self.out = Vec::new();
             self.sent = 0;
-            self.idle_since = now;
+            self.used = Use::at(now);
             for more in std::mem::take(&mut self.more) {
                 let _ = more.send(());
             }
@@ -428,7 +468,7 @@ impl Connection {
         if self.out.is_empty() {
             self.taken_by = now + MESSAGE_DEADLINE;
         }
-        self.idle_since = now;
+        self.used = Use::at(now);
         let gone = wire.is_empty() && !matches!(then, Then::Done { close: false, .. });
         if !gone && !self.session.answer(stream, wire, &mut self.out) {
             self.end();
@@ -480,15 +520,16 @@ impl Connection {
         self.cut = Some(ErrorKind::TimedOut);
     }
 
-    /// The last words of the session, for the connection to be dropped after. A client that was
-    /// told to leave cut nothing short.
-    pub(super) fn close(&mut self, cx: &mut Context<'_>) {
+    /// Closes after the last words of the session. A client that was told to leave cut nothing
+    /// short. The place it returns is free once dropped.
+    pub(super) fn close(mut self, cx: &mut Context<'_>) -> ConnectionGuard {
         let cut = self.cut.filter(|_| self.listener.stopped.get().is_none());
         cx.out.clear();
         self.session.close(cut, &mut cx.out);
         if self.out.is_empty() && !cx.out.is_empty() {
             let _ = write_some(&self.stream, &cx.out);
         }
+        self.place
     }
 
     pub(super) fn hold(
@@ -549,7 +590,7 @@ impl Connection {
         } else {
             let idle = idle.unwrap_or(self.listener.idle);
             let idle = stopped.map_or(idle, |_| idle.min(DRAIN_IDLE));
-            (self.in_flight.count == 0).then(|| self.idle_since + idle)
+            (self.in_flight.count == 0).then(|| self.used.last + idle)
         };
         let last = stopped.map(|stopped| *stopped + DRAIN_LIMIT);
         at.into_iter().chain(last).min()

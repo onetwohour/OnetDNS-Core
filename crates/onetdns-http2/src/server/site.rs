@@ -10,8 +10,9 @@ use super::oblivious::{
     OHTTP_GATEWAY_PATH,
 };
 use super::target::{get_dns_param, match_doh_path};
-use super::web::Web;
+use super::web::{extend_body, relayed, serves_dns, web_request, NotRelayed, Web};
 use super::{AppResponse, Media, MAX_DNS_MESSAGE, STATUS_BAD_REQUEST};
+use crate::Fields;
 
 /// What a listener serves. A connection routes each request and frames its answer.
 pub trait Site {
@@ -76,23 +77,22 @@ pub enum Need {
 
 /// A request for the Oblivious services, which take long enough to run elsewhere.
 pub struct Errand {
-    post: bool,
     target: Vec<u8>,
+    /// Of a POST; a GET has none.
     media: Option<Media>,
     body: Vec<u8>,
 }
 
 impl Errand {
-    fn of(method: &[u8], target: &[u8], media: Option<Media>, body: &[u8]) -> Option<Self> {
-        let post = method == b"POST";
-        let theirs = if post {
-            matches!(media, Some(Media::Oblivious | Media::OhttpRequest))
-        } else {
-            let path = path_of(target);
-            path == ODOH_CONFIGS_PATH.as_bytes() || path == OHTTP_GATEWAY_PATH.as_bytes()
+    fn of(target: &[u8], media: Option<Media>, body: &[u8]) -> Option<Self> {
+        let theirs = match media {
+            Some(media) => matches!(media, Media::Oblivious | Media::OhttpRequest),
+            None => {
+                let path = path_of(target);
+                path == ODOH_CONFIGS_PATH.as_bytes() || path == OHTTP_GATEWAY_PATH.as_bytes()
+            }
         };
         theirs.then(|| Self {
-            post,
             target: target.to_vec(),
             media,
             body: body.to_vec(),
@@ -111,7 +111,7 @@ impl Errand {
         oblivious: Option<&dyn Oblivious>,
         ohttp: Option<&dyn ObliviousHttp>,
     ) -> Option<Vec<u8>> {
-        let method: &[u8] = if self.post { b"POST" } else { b"GET" };
+        let method: &[u8] = self.media.map_or(b"GET", |_| b"POST");
         let body_of = |kind| (self.media == Some(kind)).then_some(&self.body[..]);
         let route =
             route_ohttp(method, &self.target, body_of(Media::OhttpRequest), ohttp).or_else(|| {
@@ -133,27 +133,54 @@ pub(super) fn path_of(target: &[u8]) -> &[u8] {
     target.split(|&b| b == b'?').next().unwrap_or(b"")
 }
 
-/// Asks `site` for a request whose method, headers and body passed the checks of its protocol.
+/// Whether a request is for the web server of `site`.
+pub(super) fn is_for_web(
+    site: &impl Site,
+    method: &[u8],
+    target: &[u8],
+    media: Option<Media>,
+) -> bool {
+    let relays = |path: &[u8]| site.relays(path);
+    site.web().is_some() && !serves_dns(method, target, media, site.doh_path(), relays)
+}
+
+/// What `ask` needs of `target`, which is nothing for a query to the DoH path itself.
+pub(super) fn target_to_keep<'t>(
+    site: &impl Site,
+    target: &'t [u8],
+    media: Option<Media>,
+) -> &'t [u8] {
+    let plain = || match_doh_path(path_of(target), site.doh_path()) == Some(None);
+    if media == Some(Media::Dns) && plain() {
+        &[]
+    } else {
+        target
+    }
+}
+
+/// Asks `site` for a request whose headers and body passed the checks of its protocol. A POST has
+/// a media type, and a GET none. An empty `target` stands for the DoH path.
 pub(super) fn ask<'s, S: Site>(
     site: &'s mut S,
     stream: u32,
-    method: &[u8],
     target: &[u8],
     media: Option<Media>,
     body: &[u8],
 ) -> Reply<'s> {
-    if let Some(errand) = Errand::of(method, target, media, body) {
+    if let Some(errand) = Errand::of(target, media, body) {
         if site.oblivious() {
             return site.ask(stream, Request::Errand(errand));
         }
         let refused = errand.run(site.doh_path(), None, None);
         return refused.map_or(Reply::Silent, Reply::Http);
     }
-    let Some(token) = match_doh_path(path_of(target), site.doh_path()) else {
-        return Reply::Status("404");
+    let token = match match_doh_path(path_of(target), site.doh_path()) {
+        Some(token) => token,
+        None if target.is_empty() => None,
+        None => return Reply::Status("404"),
     };
     let from_target;
-    let query = if method == b"POST" {
+    let query = if media.is_some() {
         body
     } else {
         from_target = get_dns_param(target).unwrap_or_default();
@@ -163,6 +190,37 @@ pub(super) fn ask<'s, S: Site>(
         return Reply::Status(STATUS_BAD_REQUEST);
     }
     site.ask(stream, Request::Dns { query, token })
+}
+
+/// Asks the web server of `site` a request whose body ends with `last`.
+pub(super) fn ask_web<'s, S: Site>(
+    site: &'s mut S,
+    stream: u32,
+    headers: &Fields,
+    body: Option<Buffer>,
+    last: &[u8],
+) -> Reply<'s> {
+    let Some(web) = site.web() else {
+        return Reply::Status("404");
+    };
+    let request = extend_body(web, body, last)
+        .map_err(NotRelayed::Refused)
+        .and_then(|body| web_request(headers, body, web.requests().limit()));
+    match request {
+        Ok(request) => site.ask(stream, Request::Web(request)),
+        Err(NotRelayed::Refused(refusal)) => Reply::Http(web.refuse(refusal)),
+        Err(NotRelayed::Malformed) => Reply::Status(STATUS_BAD_REQUEST),
+    }
+}
+
+/// The body of a web request with `more` after it, or the answer to a request that must not go on.
+pub(super) fn extend_web(
+    site: &impl Site,
+    body: Option<Buffer>,
+    more: &[u8],
+) -> Result<Buffer, AppResponse<'static>> {
+    let web = site.web().ok_or(AppResponse::Status("404"))?;
+    extend_body(web, body, more).map_err(|refusal| relayed(&web.refuse(refusal)))
 }
 
 /// When what the client has begun must be whole.

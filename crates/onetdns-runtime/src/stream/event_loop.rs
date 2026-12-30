@@ -7,9 +7,10 @@ use std::sync::mpsc::Sender;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use onetdns_core::admission::ConnectionLimiter;
+use onetdns_core::admission::{ConnectionGuard, ConnectionLimiter};
 use onetdns_core::isolation::catch_request;
-use onetdns_core::listen::{accept_may_continue, ACCEPT_RETRY, LISTEN_BACKLOG};
+use onetdns_core::listen::{self, accept_may_continue, ACCEPT_RETRY, LISTEN_BACKLOG};
+use onetdns_core::memory::queue_room;
 use onetdns_core::poll::{Interest, Poller, Ready, Watch, WAITER};
 use onetdns_core::timers::Timers;
 use onetdns_core::workers::Pool;
@@ -18,6 +19,7 @@ use onetdns_proto::Writer;
 use super::connection::{Connection, Context, Engine, Turn};
 use super::fallback::{Fallbacks, Resolve};
 use super::inbox::{Accepted, Event, Inbox, Listen, Then};
+use super::networks::Networks;
 use super::Listener;
 use crate::{observe, Asker, Handler, LaneSink, Now, Tag};
 
@@ -127,6 +129,7 @@ struct Loop<'a> {
     acceptors: Vec<Option<Acceptor>>,
     slots: Vec<Slot>,
     free: Vec<u32>,
+    networks: Networks,
     timers: Timers,
     waiting: VecDeque<u32>,
     /// Whose handshake goes on, one a round: its public key operations take longer than anything
@@ -152,6 +155,7 @@ impl<'a> Loop<'a> {
             acceptors: Vec::new(),
             slots: Vec::new(),
             free: Vec::new(),
+            networks: Networks::default(),
             timers: Timers::default(),
             waiting: VecDeque::new(),
             shaking: VecDeque::new(),
@@ -229,6 +233,7 @@ impl<'a> Loop<'a> {
         let mut events = std::mem::take(&mut self.events);
         inbox.waker.clear();
         inbox.take(&mut events);
+        let room = queue_room(events.len(), events.capacity());
         for event in events.drain(..) {
             match event {
                 Event::Listen(listen) => self.listen(listen),
@@ -237,6 +242,9 @@ impl<'a> Loop<'a> {
                 Event::Answer { tag, wire, then } => self.answer(tag, &wire, then),
                 Event::End => self.open = false,
             }
+        }
+        if let Some(room) = room {
+            events.shrink_to(room);
         }
         self.events = events;
     }
@@ -286,7 +294,7 @@ impl<'a> Loop<'a> {
             return;
         };
         for _ in 0..LISTEN_BACKLOG {
-            let (stream, peer) = match acceptor.socket.accept() {
+            let (stream, peer) = match listen::accept(&acceptor.socket) {
                 Ok(accepted) => accepted,
                 Err(error) if error.kind() == ErrorKind::WouldBlock => break,
                 Err(error) if accept_may_continue(&error) => continue,
@@ -297,7 +305,10 @@ impl<'a> Loop<'a> {
                     break;
                 }
             };
-            let Some(place) = self.cx.connections.try_acquire() else {
+            let place = self.cx.connections.try_acquire();
+            // One that replaces another stays here, or this loop would run out of its own.
+            let deal = acceptor.deal && place.is_some();
+            let Some(place) = place.or_else(|| self.replace_one()) else {
                 let detail = "maximum concurrent connections reached";
                 acceptor
                     .listener
@@ -310,7 +321,7 @@ impl<'a> Loop<'a> {
                 place,
                 listener: acceptor.listener.clone(),
             };
-            if acceptor.deal {
+            if deal {
                 self.dealt = (self.dealt + 1) % self.setup.inboxes.len();
                 if self.dealt != self.setup.at {
                     self.setup.inboxes[self.dealt].post(Event::Connection(accepted));
@@ -320,6 +331,41 @@ impl<'a> Loop<'a> {
             self.open(accepted, engine);
         }
         self.acceptors[at] = Some(acceptor);
+    }
+
+    /// The place of a connection that closes for a new one. None when this loop has none.
+    fn replace_one(&mut self) -> Option<ConnectionGuard> {
+        let place = self.close_next()?;
+        // The memory that connections borrowed goes back a place at a time.
+        if self.cx.connections.is_over() {
+            self.close_next();
+        }
+        Some(place)
+    }
+
+    fn close_next(&mut self) -> Option<ConnectionGuard> {
+        let slots = &mut self.slots;
+        let slot = self.networks.next_to_close(|slot| {
+            let connection = slots[slot as usize].connection.as_mut();
+            connection.is_some_and(|connection| connection.take_use())
+        })?;
+        if let Some(connection) = &slots[slot as usize].connection {
+            connection.record_replaced(self.networks.network(slot));
+        }
+        self.close(slot)
+    }
+
+    fn close(&mut self, slot: u32) -> Option<ConnectionGuard> {
+        let connection = self.slots[slot as usize].connection.take()?;
+        let cx = &mut self.cx;
+        let place = catch_request(move || connection.close(cx));
+        self.vacate(slot);
+        place.ok()
+    }
+
+    fn vacate(&mut self, slot: u32) {
+        self.networks.remove(slot);
+        self.free.push(slot);
     }
 
     fn accept_again(&mut self) {
@@ -337,14 +383,7 @@ impl<'a> Loop<'a> {
 
     /// The first query usually came along with the connection, so it is read at once.
     fn open(&mut self, accepted: Accepted, engine: &mut Engine<'a>) {
-        let (stream, peer) = (&accepted.stream, accepted.peer);
-        let set = stream.set_nonblocking(true);
-        if let Err(error) = set.and_then(|()| stream.set_nodelay(true)) {
-            accepted
-                .listener
-                .record("socket_options", Some(peer), &error);
-            return;
-        }
+        let peer = accepted.peer;
         let Ok(Some(session)) = catch_request(|| accepted.listener.service.open(peer)) else {
             return;
         };
@@ -363,6 +402,7 @@ impl<'a> Loop<'a> {
             connection.stop(self.cx.now.instant);
         }
         self.slots[slot as usize].connection = Some(Box::new(connection));
+        self.networks.add(slot, peer.ip());
         self.serve(slot, engine, Connection::read);
     }
 
@@ -391,7 +431,7 @@ impl<'a> Loop<'a> {
             None
         });
         let Ok(Some(connection)) = served else {
-            self.free.push(slot);
+            self.vacate(slot);
             return;
         };
         if connection.wants_room() && !place.waits {
@@ -416,19 +456,17 @@ impl<'a> Loop<'a> {
             return;
         };
         let cx = &mut self.cx;
-        let going = catch_request(|| {
-            let going = act(connection, cx);
-            if !going {
-                connection.close(cx);
+        match catch_request(|| act(connection, cx)) {
+            Ok(true) if place.answered => {}
+            Ok(true) => {
+                place.answered = true;
+                self.answered.push(tag.slot);
             }
-            going
-        });
-        if going != Ok(true) {
-            place.connection = None;
-            self.free.push(tag.slot);
-        } else if !place.answered {
-            place.answered = true;
-            self.answered.push(tag.slot);
+            Ok(false) => drop(self.close(tag.slot)),
+            Err(_) => {
+                place.connection = None;
+                self.vacate(tag.slot);
+            }
         }
     }
 
@@ -485,19 +523,13 @@ impl<'a> Loop<'a> {
     fn close_due(&mut self) {
         let now = self.cx.now.instant;
         while let Some(slot) = self.timers.due(now) {
-            let place = &mut self.slots[slot].connection;
-            let Some(connection) = place else {
+            let Some(connection) = &mut self.slots[slot].connection else {
                 continue;
             };
             match connection.due(self.cx.idle) {
                 Some(at) if at <= now => {
-                    let cx = &mut self.cx;
-                    let _ = catch_request(|| {
-                        connection.is_overdue();
-                        connection.close(cx);
-                    });
-                    *place = None;
-                    self.free.push(slot as u32);
+                    connection.is_overdue();
+                    self.close(slot as u32);
                 }
                 Some(at) => self.timers.arm(slot, at),
                 None => {}
@@ -523,3 +555,7 @@ impl LaneSink for Sink<'_, '_> {
         });
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/stream/event_loop.rs"]
+mod tests;

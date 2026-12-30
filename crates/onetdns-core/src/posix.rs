@@ -3,7 +3,7 @@
 
 use std::io;
 use std::mem::size_of;
-use std::net::SocketAddr;
+use std::net::{SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::os::fd::AsRawFd;
 
 pub(crate) fn check(rc: libc::c_int) -> io::Result<()> {
@@ -74,6 +74,26 @@ pub(crate) fn connect(socket: &impl AsRawFd, addr: SocketAddr) -> io::Result<()>
     })
 }
 
+/// The address the OS left in `storage`. None if it is not IP.
+pub fn address(storage: &libc::sockaddr_storage) -> Option<SocketAddr> {
+    let raw: *const libc::sockaddr_storage = storage;
+    match libc::c_int::from(storage.ss_family) {
+        libc::AF_INET => {
+            // SAFETY: the family says that `storage` holds a sockaddr_in.
+            let v4 = unsafe { &*raw.cast::<libc::sockaddr_in>() };
+            let ip = u32::from_be(v4.sin_addr.s_addr).into();
+            Some(SocketAddrV4::new(ip, u16::from_be(v4.sin_port)).into())
+        }
+        libc::AF_INET6 => {
+            // SAFETY: the family says that `storage` holds a sockaddr_in6.
+            let v6 = unsafe { &*raw.cast::<libc::sockaddr_in6>() };
+            let (ip, port) = (v6.sin6_addr.s6_addr.into(), u16::from_be(v6.sin6_port));
+            Some(SocketAddrV6::new(ip, port, v6.sin6_flowinfo, v6.sin6_scope_id).into())
+        }
+        _ => None,
+    }
+}
+
 /// `addr` as the OS takes it: the storage and how many of its bytes are used.
 fn sockaddr(addr: SocketAddr) -> (libc::sockaddr_storage, libc::socklen_t) {
     // SAFETY: all-zero bytes are a valid sockaddr_storage.
@@ -130,3 +150,7 @@ fn sockaddr(addr: SocketAddr) -> (libc::sockaddr_storage, libc::socklen_t) {
     };
     (storage, len as libc::socklen_t)
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/posix.rs"]
+mod tests;

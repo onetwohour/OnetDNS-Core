@@ -49,6 +49,29 @@ fn decode_indexed_static() {
 }
 
 #[test]
+fn every_field_of_the_static_table_survives_encoding() {
+    let mut d = Decoder::new(4096);
+    for (name, _) in STATIC {
+        for (_, value) in STATIC {
+            let field = [(name, value)];
+            let block = encode_response(&field);
+            assert_eq!(decoded(&mut d, &block).unwrap(), lines(&field));
+        }
+    }
+}
+
+#[test]
+fn a_table_grows_no_larger_than_was_allowed() {
+    for (size, allowed) in [(4096, true), (4097, false)] {
+        let mut block = Vec::new();
+        encode_int(&mut block, size, 5, 0x20);
+        block.push(0x82);
+        let mut d = Decoder::new(4096);
+        assert_eq!(decoded(&mut d, &block).is_some(), allowed, "{size}바이트");
+    }
+}
+
+#[test]
 fn decoding_replaces_the_list_it_is_given() {
     let mut fields: Fields = [(b"stale".as_slice(), b"line".as_slice())]
         .into_iter()
@@ -166,7 +189,7 @@ fn the_table_matches_a_list_of_separate_entries() {
     use std::collections::VecDeque;
 
     let allowed = 256;
-    let mut d = Decoder::new(allowed);
+    let mut d = Decoder::new(allowed as u16);
     let mut model: VecDeque<(Vec<u8>, Vec<u8>)> = VecDeque::new();
     let mut max = allowed;
     let model_size = |model: &VecDeque<(Vec<u8>, Vec<u8>)>| -> usize {
