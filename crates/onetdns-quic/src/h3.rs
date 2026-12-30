@@ -12,7 +12,7 @@ mod testing;
 
 pub use client::H3Client;
 pub use frames::{encode_frame, parse_frames, FRAME_DATA, FRAME_HEADERS, FRAME_SETTINGS};
-pub use message::{answer_head, H3DnsRequest, H3Response};
+pub use message::{answer, H3DnsRequest, H3Response};
 pub use server::H3Connection;
 
 use crate::conn::{Connection, QuicError};

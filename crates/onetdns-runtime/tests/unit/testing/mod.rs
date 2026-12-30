@@ -9,9 +9,11 @@ use onetdns_proto::{Message, Name, RData, Record, RecordType, Writer};
 use crate::{Handler, Lane, LaneDisposition, Now, RequestCtx, Tag, UdpConfig, UdpServer};
 
 mod commands;
+mod letters;
 mod script;
 
 pub(crate) use commands::Commands;
+pub(crate) use letters::{Correspondent, Letters, CLOSING, KEPT};
 pub(crate) use script::{seen, Finish, Script};
 
 pub(crate) const LOOPBACK: SocketAddr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));

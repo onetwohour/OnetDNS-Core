@@ -24,7 +24,9 @@ pub struct PeerClose {
 pub struct ClosePeriod {
     /// The close datagram to resend while closing; None while draining.
     datagram: Option<Vec<u8>>,
-    pub(super) until_ms: u64,
+    /// The close datagram waits to go out.
+    owed: bool,
+    until_ms: u64,
     received: u64,
     received_bytes: u64,
     resent_bytes: u64,
@@ -36,21 +38,33 @@ impl ClosePeriod {
     /// capped at three times the bytes received in the period, the limit RFC 9000 sets for a
     /// closing state without keys; otherwise a spoofed source could use it as an amplifier.
     ///
-    /// `len` is the received datagram's size. None while draining, or when this one gets no reply.
-    pub fn answer(&mut self, len: usize) -> Option<&[u8]> {
-        let datagram = self.datagram.as_deref()?;
+    /// `len` is the received datagram's size.
+    pub fn answer(&mut self, len: usize) {
+        let Some(datagram) = &self.datagram else {
+            return;
+        };
         self.received = self.received.saturating_add(1);
         self.received_bytes = self.received_bytes.saturating_add(len as u64);
         let resent = self.resent_bytes.saturating_add(datagram.len() as u64);
-        if !self.received.is_power_of_two() || resent > self.received_bytes.saturating_mul(3) {
-            return None;
+        if self.received.is_power_of_two() && resent <= self.received_bytes.saturating_mul(3) {
+            self.resent_bytes = resent;
+            self.owed = true;
         }
-        self.resent_bytes = resent;
-        Some(datagram)
     }
 
-    pub fn is_over(&self, now_ms: u64) -> bool {
-        now_ms >= self.until_ms
+    /// Like [`Connection::next_datagram`].
+    pub fn next_datagram(&mut self, out: &mut Vec<u8>) -> bool {
+        out.clear();
+        let owed = std::mem::take(&mut self.owed);
+        if let (true, Some(datagram)) = (owed, &self.datagram) {
+            out.extend_from_slice(datagram);
+        }
+        owed
+    }
+
+    /// When it ends, on the clock of [`Connection::set_now`].
+    pub fn until_ms(&self) -> u64 {
+        self.until_ms
     }
 
     pub fn retained_bytes(&self) -> usize {
@@ -59,27 +73,6 @@ impl ClosePeriod {
 }
 
 impl Connection {
-    pub(super) fn answer_while_closing(&mut self, len: usize) {
-        if let Some(period) = &mut self.close_period {
-            self.close_owed |= period.answer(len).is_some();
-        }
-    }
-
-    /// Writes the close datagram into `out` when it is owed.
-    pub(super) fn write_owed_close(&mut self, out: &mut Vec<u8>) -> bool {
-        let owed = std::mem::take(&mut self.close_owed);
-        match &self.close_period {
-            Some(ClosePeriod {
-                datagram: Some(datagram),
-                ..
-            }) if owed => {
-                out.extend_from_slice(datagram);
-                true
-            }
-            _ => false,
-        }
-    }
-
     /// Before the handshake is confirmed, the closing side does not know which keys this side has
     /// and puts the same close in every space. RFC 9000 hides the application code and reason in
     /// the Initial and Handshake copies, so the real reason is only in the 1-RTT copy. The
@@ -136,10 +129,9 @@ impl Connection {
         self.closed && self.close_period.is_none()
     }
 
-    /// Detaches only what the closing or draining period needs: resending the close to late packets
-    /// and keeping the end time, which needs no keys or buffers. Lets a holder of many connections
-    /// drop a closed one and keep only this during the period, once next_datagram has written the
-    /// close.
+    /// Detaches only what the closing or draining period needs: the close to send and resend to
+    /// late packets, and the end time, which need no keys or buffers. Lets a holder of many
+    /// connections drop a closed one and keep only this during the period.
     ///
     /// None for an open connection or when the period has ended or was taken.
     pub fn take_close_period(&mut self) -> Option<ClosePeriod> {
@@ -223,8 +215,8 @@ impl Connection {
 
     fn enter_close_period(&mut self, datagram: Option<Vec<u8>>) {
         self.closed = true;
-        self.close_owed = datagram.is_some();
         self.close_period = Some(ClosePeriod {
+            owed: datagram.is_some(),
             datagram,
             until_ms: self.close_period_end(),
             received: 0,

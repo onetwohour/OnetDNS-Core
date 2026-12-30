@@ -80,6 +80,8 @@ pub fn udp(addr: SocketAddr) -> io::Result<UdpSocket> {
 
 #[cfg(unix)]
 pub(crate) use sys::dual_stack_udp;
+#[cfg(target_os = "linux")]
+pub use sys::{shared_tcp, shared_udp};
 
 #[cfg(unix)]
 mod sys {
@@ -87,21 +89,22 @@ mod sys {
     use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
-    use super::LISTEN_BACKLOG;
+    use super::{is_dual_stack, LISTEN_BACKLOG};
     #[cfg(any(target_os = "linux", target_os = "android"))]
     use crate::posix::address;
     use crate::posix::{bind, check, set_option as set};
 
-    /// An IPv6 socket bound to `addr` with `IPV6_V6ONLY` off. Closes on exec like std's sockets, or
-    /// the executable an update starts would inherit the listener.
-    fn bound(addr: SocketAddr, kind: libc::c_int) -> io::Result<OwnedFd> {
-        if !addr.is_ipv6() {
-            return Err(io::ErrorKind::InvalidInput.into());
-        }
+    /// A socket bound to `addr`, in the SO_REUSEPORT group there if `shared`. Closes on exec like
+    /// std's sockets, or the executable an update starts would inherit the listener.
+    fn bound(addr: SocketAddr, kind: libc::c_int, shared: bool) -> io::Result<OwnedFd> {
+        let family = match addr {
+            SocketAddr::V4(_) => libc::AF_INET,
+            SocketAddr::V6(_) => libc::AF_INET6,
+        };
         #[cfg(any(target_os = "linux", target_os = "android"))]
         let kind = kind | libc::SOCK_CLOEXEC;
         // SAFETY: every argument is a plain value.
-        let raw = unsafe { libc::socket(libc::AF_INET6, kind, 0) };
+        let raw = unsafe { libc::socket(family, kind, 0) };
         check(raw)?;
         // SAFETY: the socket was just opened and nothing else owns it; `fd` closes it.
         let fd = unsafe { OwnedFd::from_raw_fd(raw) };
@@ -110,24 +113,45 @@ mod sys {
         check(unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) })?;
         #[cfg(target_vendor = "apple")]
         set(&fd, libc::SOL_SOCKET, libc::SO_NOSIGPIPE, 1)?;
-        set(&fd, libc::IPPROTO_IPV6, libc::IPV6_V6ONLY, 0)?;
-        if kind & libc::SOCK_STREAM == libc::SOCK_STREAM {
+        if is_dual_stack(addr) {
+            set(&fd, libc::IPPROTO_IPV6, libc::IPV6_V6ONLY, 0)?;
+        }
+        if shared || kind & libc::SOCK_STREAM == libc::SOCK_STREAM {
             // std sets it on Unix listeners so a restart can rebind at once.
             set(&fd, libc::SOL_SOCKET, libc::SO_REUSEADDR, 1)?;
+        }
+        if shared {
+            set(&fd, libc::SOL_SOCKET, libc::SO_REUSEPORT, 1)?;
         }
         bind(&fd, addr)?;
         Ok(fd)
     }
 
-    pub(crate) fn dual_stack_tcp(addr: SocketAddr) -> io::Result<TcpListener> {
-        let fd = bound(addr, libc::SOCK_STREAM)?;
+    fn listening(addr: SocketAddr, shared: bool) -> io::Result<TcpListener> {
+        let fd = bound(addr, libc::SOCK_STREAM, shared)?;
         // SAFETY: a live, bound socket.
         check(unsafe { libc::listen(fd.as_raw_fd(), LISTEN_BACKLOG) })?;
         Ok(TcpListener::from(fd))
     }
 
+    pub(crate) fn dual_stack_tcp(addr: SocketAddr) -> io::Result<TcpListener> {
+        listening(addr, false)
+    }
+
     pub(crate) fn dual_stack_udp(addr: SocketAddr) -> io::Result<UdpSocket> {
-        Ok(UdpSocket::from(bound(addr, libc::SOCK_DGRAM)?))
+        Ok(bound(addr, libc::SOCK_DGRAM, false)?.into())
+    }
+
+    /// One of several listeners on `addr`, which the kernel deals the connections to.
+    #[cfg(target_os = "linux")]
+    pub fn shared_tcp(addr: SocketAddr) -> io::Result<TcpListener> {
+        listening(addr, true)
+    }
+
+    /// One of several sockets on `addr`. The kernel hands a client's datagrams to the same one.
+    #[cfg(target_os = "linux")]
+    pub fn shared_udp(addr: SocketAddr) -> io::Result<UdpSocket> {
+        Ok(bound(addr, libc::SOCK_DGRAM, true)?.into())
     }
 
     pub(super) fn set_nodelay(listener: &TcpListener) -> io::Result<()> {

@@ -18,11 +18,14 @@ pub const MAX_STREAM_BYTES: usize = 2 + u16::MAX as usize;
 /// None: RFC 9250 carries each query and its answer on a bidirectional stream the client opens.
 pub const PEER_UNI_STREAMS: u64 = 0;
 
-/// The 2-byte length a DNS message follows on its stream. None for a message no stream carries:
-/// empty, or longer than the length can say.
-pub fn length_prefix(dns: &[u8]) -> Option<[u8; 2]> {
+/// What a stream carries for `dns`: the message after its 2-byte length. None for one no stream
+/// carries: empty, or longer than the length can say.
+pub fn message(dns: &[u8]) -> Option<Vec<u8>> {
     let len = u16::try_from(dns.len()).ok().filter(|&len| len > 0)?;
-    Some(len.to_be_bytes())
+    let mut message = Vec::with_capacity(2 + dns.len());
+    message.extend_from_slice(&len.to_be_bytes());
+    message.extend_from_slice(dns);
+    Some(message)
 }
 
 /// Where the message a stream begins with ends, once its 2-byte length has come.
@@ -61,13 +64,11 @@ impl DoqClient {
     /// Returns the stream.
     pub fn send_query(&mut self, query: &[u8]) -> Result<u64, QuicError> {
         let id = self.next_bidi << 2;
-        // Room for the length prefix, so adding it does not reallocate.
-        let mut message = Vec::with_capacity(query.len() + 2);
-        message.extend_from_slice(query);
-        if let Some(header_id) = message.get_mut(..2) {
+        let mut message = message(query).ok_or(QuicError::Frame)?;
+        if let Some(header_id) = message.get_mut(2..4) {
             header_id.fill(0);
         }
-        self.conn.send_dns_message_owned(id, message)?;
+        self.conn.send_stream_owned(id, message, true)?;
         self.next_bidi += 1;
         self.in_flight.insert(id);
         self.keep_room_for_answers();

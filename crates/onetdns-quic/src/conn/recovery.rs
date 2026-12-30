@@ -1,5 +1,6 @@
 //! Loss recovery and congestion control: acknowledgments, RTT, lost packets, and timers.
 
+use super::close::ClosePeriod;
 use super::error::QuicError;
 use super::limits::MAX_DATAGRAM;
 use super::queue::{OutFrame, SentPackets};
@@ -264,7 +265,7 @@ impl Connection {
             if self
                 .close_period
                 .as_ref()
-                .is_some_and(|period| period.is_over(now_ms))
+                .is_some_and(|period| now_ms >= period.until_ms())
             {
                 self.close_period = None;
             }
@@ -315,7 +316,7 @@ impl Connection {
     /// closing or draining period. None when nothing is pending.
     pub fn next_timeout_ms(&self) -> Option<u64> {
         if self.closed {
-            return self.close_period.as_ref().map(|period| period.until_ms);
+            return self.close_period.as_ref().map(ClosePeriod::until_ms);
         }
         let loss = [INITIAL, HANDSHAKE, APP]
             .into_iter()

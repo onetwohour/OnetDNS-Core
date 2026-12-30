@@ -103,8 +103,10 @@ fn a_query_cancelled_before_it_is_sent_never_reaches_the_server() {
 
 #[test]
 fn only_a_message_two_bytes_can_measure_gets_a_length() {
-    assert_eq!(length_prefix(&[]), None);
-    assert_eq!(length_prefix(&[7]), Some([0, 1]));
-    assert_eq!(length_prefix(&[0; u16::MAX as usize]), Some([0xFF, 0xFF]));
-    assert_eq!(length_prefix(&[0; u16::MAX as usize + 1]), None);
+    assert_eq!(message(&[]), None);
+    assert_eq!(message(&[7]).as_deref(), Some(&[0, 1, 7][..]));
+    let longest = message(&[7; u16::MAX as usize]).unwrap();
+    assert_eq!(longest.len(), 2 + usize::from(u16::MAX));
+    assert_eq!(longest[..3], [0xFF, 0xFF, 7]);
+    assert_eq!(message(&[0; u16::MAX as usize + 1]), None);
 }

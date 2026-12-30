@@ -4,12 +4,13 @@
 use std::collections::hash_map::{Entry, HashMap};
 use std::net::IpAddr;
 
-use onetdns_core::admission::client_network;
+use onetdns_core::admission::{client_network, Lack, Socket};
 
-/// The connections of one loop, by the network each came from.
+/// The connections of one loop, by the network each came from. Those with a socket of their own and
+/// those without make two networks, as only the first give a descriptor back.
 #[derive(Default)]
 pub(super) struct Networks {
-    numbers: HashMap<IpAddr, u32>,
+    numbers: HashMap<(IpAddr, Socket), u32>,
     networks: Vec<Network>,
     free: Vec<u32>,
     /// The number of the network each connection came from.
@@ -18,29 +19,31 @@ pub(super) struct Networks {
     connections: Rings,
     /// The networks with as many connections as one another, in the order they may lose one.
     peers: Rings,
-    /// Whose turn it is among the networks with one connection, with two, and so on. The last has
-    /// a network.
-    ranks: Vec<Option<u32>>,
+    /// For each kind of socket, whose turn it is among the networks with one connection, with two,
+    /// and so on. The last has a network.
+    ranks: [Vec<Option<u32>>; 2],
 }
 
 pub(super) struct Network {
     pub address: IpAddr,
     pub count: u32,
+    socket: Socket,
     /// Whose turn it is among its connections.
     turn: Option<u32>,
 }
 
 impl Networks {
     /// It is the last of its network to have its turn.
-    pub(super) fn add(&mut self, connection: u32, client: IpAddr) {
+    pub(super) fn add(&mut self, connection: u32, client: IpAddr, socket: Socket) {
         let address = client_network(client);
-        let number = match self.numbers.entry(address) {
+        let number = match self.numbers.entry((address, socket)) {
             Entry::Occupied(known) => *known.get(),
             Entry::Vacant(place) => {
                 let number = self.free.pop().unwrap_or(self.networks.len() as u32);
                 let network = Network {
                     address,
                     count: 0,
+                    socket,
                     turn: None,
                 };
                 put(&mut self.networks, number, network);
@@ -58,10 +61,10 @@ impl Networks {
         let number = self.of[connection as usize];
         let network = &mut self.networks[number as usize];
         self.connections.leave(&mut network.turn, connection);
-        let (address, count) = (network.address, network.count - 1);
+        let (key, count) = ((network.address, network.socket), network.count - 1);
         self.recount(number, count);
         if count == 0 {
-            self.numbers.remove(&address);
+            self.numbers.remove(&key);
             self.free.push(number);
         }
     }
@@ -71,11 +74,19 @@ impl Networks {
         &self.networks[self.of[connection as usize] as usize]
     }
 
-    /// The connection to close next. `used` tells whether one was used since it was last asked
-    /// about, and its turn passes if so.
-    pub(super) fn next_to_close(&mut self, mut used: impl FnMut(u32) -> bool) -> Option<u32> {
+    /// The connection to close next for what is lacking. `used` tells whether one was used since it
+    /// was last asked about, and its turn passes if so.
+    pub(super) fn next_to_close(
+        &mut self,
+        lack: Lack,
+        mut used: impl FnMut(u32) -> bool,
+    ) -> Option<u32> {
+        let ranks = match lack {
+            Lack::Descriptors => &mut self.ranks[Socket::Own as usize],
+            Lack::Memory => self.ranks.iter_mut().max_by_key(|ranks| ranks.len())?,
+        };
         loop {
-            let first = self.ranks.last_mut()?;
+            let first = ranks.last_mut()?;
             let number = (*first)?;
             let network = &mut self.networks[number as usize];
             let connection = network.turn?;
@@ -90,17 +101,18 @@ impl Networks {
     fn recount(&mut self, number: u32, count: u32) {
         let network = &mut self.networks[number as usize];
         let before = std::mem::replace(&mut network.count, count);
+        let ranks = &mut self.ranks[network.socket as usize];
         if let Some(rank) = before.checked_sub(1) {
-            self.peers.leave(&mut self.ranks[rank as usize], number);
+            self.peers.leave(&mut ranks[rank as usize], number);
         }
         if let Some(rank) = count.checked_sub(1) {
-            if rank as usize == self.ranks.len() {
-                self.ranks.push(None);
+            if rank as usize == ranks.len() {
+                ranks.push(None);
             }
-            self.peers.join(&mut self.ranks[rank as usize], number);
+            self.peers.join(&mut ranks[rank as usize], number);
         }
-        while let Some(None) = self.ranks.last() {
-            self.ranks.pop();
+        while let Some(None) = ranks.last() {
+            ranks.pop();
         }
     }
 }

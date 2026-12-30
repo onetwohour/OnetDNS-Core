@@ -1,34 +1,42 @@
-//! Client connections over TCP, served by a few loops instead of a thread each.
+//! Client connections, served by a few loops instead of a thread each.
 
 use std::fmt::Display;
 use std::io::{self, ErrorKind};
-use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use onetdns_core::admission::{ConnectionGuard, ConnectionLimiter};
 use onetdns_core::tcp::DRAIN_LIMIT;
+use onetdns_core::workers::waiting_bytes;
 
 use crate::{observe, sys, Handler, Transport};
 
+mod batch;
 mod connection;
+mod datagram;
 mod event_loop;
 mod fallback;
 mod inbox;
 mod messages;
 mod networks;
 mod plain;
+mod source;
 
-#[cfg(feature = "test-session")]
-pub use connection::TestSession;
 pub use connection::{Asked, Queries};
+#[cfg(any(test, feature = "test-session"))]
+pub use connection::{TestQueries, TestSession};
+pub use datagram::{DatagramService, DatagramSession, Ending, Greeting, Route};
 use event_loop::Setup;
 pub use inbox::Promise;
-use inbox::{Event, Inbox, Listen};
-pub use messages::Messages;
+use inbox::{Event, Inbox, Listen, ListenSocket};
+pub use messages::{refusal, Messages};
 pub use plain::PlainDns;
+
+/// What a query holds besides its message while it waits for a thread.
+pub const QUERY_BYTES: usize = waiting_bytes::<fallback::Task>();
 
 /// How long a client has to send a message from its first byte, and to take the largest one.
 pub const MESSAGE_DEADLINE: Duration = Duration::from_secs(10);
@@ -134,7 +142,7 @@ pub struct StreamConfig {
 
     pub pin_cores: bool,
 
-    /// Shared with every other TCP listener of the process.
+    /// Shared with every other listener of the process that keeps connections.
     pub connections: Arc<ConnectionLimiter>,
 }
 
@@ -152,11 +160,16 @@ impl Default for StreamConfig {
 #[derive(Clone)]
 pub struct Streams(Arc<Loops>);
 
-struct Loops(Arc<[Arc<Inbox>]>);
+struct Loops {
+    inboxes: Arc<[Arc<Inbox>]>,
+    /// The loop that reads the first socket of the next UDP listener. Those with fewer sockets than
+    /// there are loops would otherwise all have theirs read by the same.
+    first: AtomicUsize,
+}
 
 impl Drop for Loops {
     fn drop(&mut self) {
-        for inbox in self.0.iter() {
+        for inbox in self.inboxes.iter() {
             inbox.post(Event::End);
         }
     }
@@ -165,7 +178,7 @@ impl Drop for Loops {
 /// Every connection and event of the listener holds one, so `_open` goes with the last.
 #[repr(align(128))]
 struct Listener {
-    service: Box<dyn Service>,
+    transport: Transport,
     idle: Duration,
     stopped: OnceLock<Instant>,
     /// What connections that left the loops watch.
@@ -176,10 +189,10 @@ struct Listener {
 }
 
 impl Listener {
-    fn new(service: Box<dyn Service>, open: Sender<()>, left: Sender<()>) -> Self {
+    fn new(transport: Transport, idle: Duration, open: Sender<()>, left: Sender<()>) -> Self {
         Self {
-            idle: service.idle_timeout(),
-            service,
+            transport,
+            idle,
             stopped: OnceLock::new(),
             stopping: Arc::default(),
             cut: Arc::default(),
@@ -189,7 +202,17 @@ impl Listener {
     }
 
     fn record(&self, stage: &'static str, peer: Option<SocketAddr>, detail: impl Display) {
-        observe::record_error(self.service.transport().name(), stage, peer, detail);
+        observe::record_error(self.transport.name(), stage, peer, detail);
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.stopped.get().is_some()
+    }
+
+    /// Whether its connections have had their time to finish.
+    fn must_close(&self, now: Instant) -> bool {
+        let stopped = self.stopped.get();
+        stopped.is_some_and(|stopped| *stopped + DRAIN_LIMIT <= now)
     }
 }
 
@@ -199,7 +222,10 @@ impl Streams {
         let inboxes = (0..loops).map(|_| Inbox::new().map(Arc::new));
         let inboxes: Arc<[_]> = inboxes.collect::<io::Result<_>>()?;
         // Dropped on an error, which ends the loops started before it.
-        let streams = Self(Arc::new(Loops(inboxes.clone())));
+        let streams = Self(Arc::new(Loops {
+            inboxes: inboxes.clone(),
+            first: AtomicUsize::new(0),
+        }));
         let (started, outcomes) = mpsc::channel();
         for at in 0..loops {
             let setup = Setup {
@@ -209,7 +235,7 @@ impl Streams {
                 connections: config.connections.clone(),
             };
             let (pin, started) = (config.pin_cores, started.clone());
-            let builder = std::thread::Builder::new().name(format!("onetdns-tcp-{at}"));
+            let builder = std::thread::Builder::new().name(format!("onetdns-loop-{at}"));
             builder.spawn(move || {
                 if pin {
                     sys::pin_to_core(at);
@@ -228,19 +254,56 @@ impl Streams {
         sockets: Vec<TcpListener>,
         service: impl Service,
     ) -> io::Result<StreamListener> {
-        let loops = &self.0 .0;
         let first = sockets.first();
         let addr = first.map(TcpListener::local_addr);
         let addr = addr.unwrap_or_else(|| Err(io::Error::other("no TCP socket to serve")))?;
         for socket in &sockets {
             onetdns_core::listen::prepare(socket)?;
         }
+        let deal = sockets.len() < self.0.inboxes.len();
+        let service: Arc<dyn Service> = Arc::new(service);
+        let of = (service.transport(), service.idle_timeout());
+        self.serve(sockets, addr, of, 0, |socket, _| ListenSocket::Tcp {
+            socket,
+            service: service.clone(),
+            deal,
+        })
+    }
+
+    /// Each socket and the connections over it stay with one loop.
+    pub fn listen_udp(
+        &self,
+        sockets: Vec<UdpSocket>,
+        service: impl DatagramService,
+    ) -> io::Result<StreamListener<UdpSocket>> {
+        let first = sockets.first();
+        let addr = first.map(UdpSocket::local_addr);
+        let addr = addr.unwrap_or_else(|| Err(io::Error::other("no UDP socket to serve")))?;
+        let service: Arc<dyn DatagramService> = Arc::new(service);
+        // Its sessions keep their own time.
+        let of = (service.transport(), Duration::MAX);
+        let from = self.0.first.fetch_add(sockets.len(), Ordering::Relaxed);
+        self.serve(sockets, addr, of, from, |socket, at| ListenSocket::Udp {
+            socket,
+            service: service.clone(),
+            at,
+        })
+    }
+
+    fn serve<S>(
+        &self,
+        sockets: Vec<S>,
+        addr: SocketAddr,
+        (transport, idle): (Transport, Duration),
+        from: usize,
+        make: impl Fn(Arc<S>, usize) -> ListenSocket,
+    ) -> io::Result<StreamListener<S>> {
+        let loops = &self.0.inboxes;
         let (open, ended) = mpsc::channel();
         let (left, gone) = mpsc::channel();
         let (reading, read) = mpsc::channel();
         let (outcome, outcomes) = mpsc::channel();
-        let listener = Arc::new(Listener::new(Box::new(service), open, left));
-        let deal = sockets.len() < loops.len();
+        let listener = Arc::new(Listener::new(transport, idle, open, left));
         let mut served = StreamListener {
             addr,
             sockets: Vec::with_capacity(sockets.len()),
@@ -254,11 +317,10 @@ impl Streams {
         for (at, socket) in sockets.into_iter().enumerate() {
             let socket = Arc::new(socket);
             served.sockets.push(Arc::downgrade(&socket));
-            loops[at % loops.len()].post(Event::Listen(Listen {
-                socket,
+            loops[from.wrapping_add(at) % loops.len()].post(Event::Listen(Listen {
+                socket: make(socket, at),
                 listener: listener.clone(),
                 reading: reading.clone(),
-                deal,
                 outcome: outcome.clone(),
             }));
         }
@@ -278,10 +340,10 @@ fn every_loop_did(count: usize, outcomes: &Receiver<io::Result<()>>) -> io::Resu
 
 /// Once it stops, the connections it accepted answer what they receive until idle, for at most
 /// DRAIN_LIMIT.
-pub struct StreamListener {
+pub struct StreamListener<S = TcpListener> {
     addr: SocketAddr,
     /// Owned by the loops, so none stays open that nobody reads.
-    sockets: Vec<Weak<TcpListener>>,
+    sockets: Vec<Weak<S>>,
     /// None once it has been told to stop.
     listener: Option<Arc<Listener>>,
     cut: Arc<AtomicBool>,
@@ -295,14 +357,27 @@ pub struct StreamListener {
 }
 
 impl StreamListener {
+    /// Duplicates, which stay open after this listener stops.
+    pub fn sockets(&self) -> io::Result<Vec<TcpListener>> {
+        self.duplicates(TcpListener::try_clone)
+    }
+}
+
+impl StreamListener<UdpSocket> {
+    /// Duplicates, which stay open after this listener stops.
+    pub fn sockets(&self) -> io::Result<Vec<UdpSocket>> {
+        self.duplicates(UdpSocket::try_clone)
+    }
+}
+
+impl<S> StreamListener<S> {
     pub fn addr(&self) -> SocketAddr {
         self.addr
     }
 
-    /// Duplicates, which stay open after this listener stops.
-    pub fn sockets(&self) -> io::Result<Vec<TcpListener>> {
+    fn duplicates(&self, duplicate: impl Fn(&S) -> io::Result<S>) -> io::Result<Vec<S>> {
         let open = self.sockets.iter().filter_map(Weak::upgrade);
-        open.map(|socket| socket.try_clone()).collect()
+        open.map(|socket| duplicate(&socket)).collect()
     }
 
     /// Does not wait, so the waits of listeners stopped together overlap.
@@ -312,12 +387,12 @@ impl StreamListener {
         };
         listener.stopped.get_or_init(Instant::now);
         listener.stopping.store(true, Ordering::Relaxed);
-        for inbox in self.streams.0 .0.iter() {
+        for inbox in self.streams.0.inboxes.iter() {
             inbox.post(Event::Stop(listener.clone()));
         }
     }
 
-    /// Returns once no loop reads the sockets.
+    /// Returns once no loop reads the sockets. Connections over UDP need theirs until they close.
     pub fn stop_reading(&mut self) {
         self.signal_stop();
         // Nothing is ever sent, so this returns when the last loop lets go.
@@ -342,7 +417,7 @@ impl StreamListener {
     }
 }
 
-impl Drop for StreamListener {
+impl<S> Drop for StreamListener<S> {
     fn drop(&mut self) {
         self.stop_reading();
     }

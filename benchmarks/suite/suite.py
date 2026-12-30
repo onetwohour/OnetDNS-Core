@@ -27,8 +27,9 @@ import measure
 import sandbox
 from scenarios import MIX, SCENARIOS, Scenario
 
-PORTS = {"udp": engines.PORT, "tcp": engines.PORT, "dot": engines.DOT_PORT, "doh": engines.DOH_PORT}
-# Where `cargo build --release --manifest-path tools/dnsload/Cargo.toml` puts the UDP generator.
+PORTS = {"udp": engines.PORT, "tcp": engines.PORT, "dot": engines.DOT_PORT, "doh": engines.DOH_PORT,
+         "doq": engines.DOT_PORT, "doh3": engines.DOH_PORT}
+# Where `cargo build --release --manifest-path tools/dnsload/Cargo.toml` puts the generator.
 DNSLOAD = Path(__file__).resolve().parents[2] / "tools/dnsload/target/release/onetdns-dnsload"
 # The delegation hierarchy each role recurses through; forwarding needs none.
 HIERARCHY = {"recurse": "plain", "validate": "dnssec"}
@@ -42,9 +43,9 @@ SAMPLES = 3_000
 # well under the 220 or so small datagrams a socket's default receive buffer holds, so an engine
 # that reads them all from one socket drops none.
 CLOSED_LOOP = 128
-# A dnsload thread sends about as fast as a core of the fastest engine answers, so two for each
-# core leave none waiting on the generator; more would only take the host's CPU time from it. A
-# dnsperf thread sends far less, so the stream transports get every generator CPU.
+# A dnsload thread sends UDP about as fast as a core of the fastest engine answers, so two for
+# each core leave none waiting on the generator; more would only take the host's CPU time from
+# it. Any other transport costs a generator thread far more, so it gets every generator CPU.
 THREADS_PER_CORE = 2
 # The generators give up on a query after this many seconds, dnsperf's default; a fixed rate
 # keeps that much in flight so it does not stall behind lost queries.
@@ -261,7 +262,7 @@ def leg(ctx: Context, engine: engines.Engine, scenario: Scenario, transport: str
         lists_url=f"{ctx.lists_url}/{blocklist.name}" if blocklist else "",
         hierarchy=(ctx.data.hierarchy(scenario.role == "validate")
                    if scenario.role != "forward" else None),
-        upstream=scenario.upstream, defaults=scenario.defaults)
+        transport=transport, upstream=scenario.upstream, defaults=scenario.defaults)
     process = None
     try:
         # Only the measured load crosses the scenario's network. Under its delay, an engine slow
@@ -280,6 +281,11 @@ def leg(ctx: Context, engine: engines.Engine, scenario: Scenario, transport: str
         wait(lambda: expected(measure.probe("127.0.0.1", name, QTYPE_A)), process, READY_SECONDS)
         record["ready_seconds"] = time.monotonic() - started
         record["start_rss_kib"] = measure.memory_kib(measure.process_tree(process.pid))[0]
+        if scenario.resting:
+            record["rest_bytes"] = measure.rest_bytes(
+                scenario.resting, process.pid, queries(ctx, scenario, setup), transport,
+                PORTS[transport], cpu_list(ctx.cpus.generator), ctx.dnsload)
+            return
         if rate == 0:
             time.sleep(IDLE_SECONDS)
             record["rss_kib"], record["peak_kib"] = measure.memory_kib(
@@ -344,7 +350,7 @@ def arguments() -> argparse.Namespace:
                         help="OnetDNS that serves the upstream zones (default: the first onetdns "
                              "engine)")
     parser.add_argument("--dnsload", type=Path, default=DNSLOAD,
-                        help=f"the UDP load generator (default: {DNSLOAD})")
+                        help=f"the load generator of tools/dnsload (default: {DNSLOAD})")
     parser.add_argument("--dnssec-fixtures", type=Path,
                         help="the dnssec_bench_fixtures example, for the validate scenario")
     parser.add_argument("--root", type=Path,
@@ -445,6 +451,8 @@ def summary(record: dict) -> str:
             f"{record['cores']}c {record['rate'] or ('idle' if record['rate'] == 0 else 'max')}")
     if "error" in record:
         return f"{what}: FAILED {record['error'][:300]}"
+    if "rest_bytes" in record:
+        return f"{what}: {record['rest_bytes']:.0f} bytes a connection"
     if record["rate"] == 0:
         return f"{what}: rss={record['rss_kib'] >> 10}MiB ready={record['ready_seconds']:.1f}s"
     p99 = record["percentiles_ms"].get("p99", 0)

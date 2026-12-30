@@ -5,12 +5,11 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use onetdns_config::Config;
-use onetdns_core::MutexExt;
 use onetdns_runtime::stream::{PlainDns, StreamListener};
-use onetdns_runtime::{bind_udp, UdpConfig, UdpServer};
+use onetdns_runtime::{UdpConfig, UdpServer};
 
 use super::ListenerSet;
-use crate::generation::handoff::{ListeningSocket, SocketPool, SocketRole};
+use crate::generation::handoff::{SocketPool, SocketRole};
 use crate::native::NativeServer;
 
 /// Dropping it stops the reading; its connections go on until idle, for at most DRAIN_LIMIT.
@@ -28,17 +27,9 @@ impl PlainListener {
         addr: SocketAddr,
         workers: usize,
     ) -> io::Result<Self> {
-        let udp = cfg.do_udp.then(|| {
-            let mut inherited = set.inherited.lock_recover();
-            let adopted = inherited.take_udp(SocketRole::Do53, addr);
-            drop(inherited);
-            // One handed over keeps the queries queued on it.
-            if adopted.is_empty() {
-                bind_udp(addr, workers)
-            } else {
-                Ok(adopted)
-            }
-        });
+        let udp = cfg
+            .do_udp
+            .then(|| set.udp_sockets(SocketRole::Do53, addr, workers));
         let tcp = cfg
             .do_tcp
             .then(|| set.tcp_sockets(SocketRole::Do53, addr, workers));
@@ -100,10 +91,7 @@ impl PlainListener {
 
     pub(super) fn export(&self, pool: &mut SocketPool) -> io::Result<()> {
         if let Some(udp) = &self.udp {
-            for socket in udp.sockets()? {
-                let addr = socket.local_addr()?;
-                pool.put(SocketRole::Do53, addr, ListeningSocket::Udp(socket));
-            }
+            pool.put_udp(SocketRole::Do53, udp.addr(), udp.sockets()?);
         }
         if let Some(tcp) = &self.tcp {
             pool.put_tcp(SocketRole::Do53, tcp)?;

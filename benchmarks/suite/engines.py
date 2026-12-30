@@ -20,6 +20,7 @@ from pathlib import Path
 from fixtures import ABSENT, UNIVERSE, ZONE
 from sandbox import NETWORK, ROOT, UPSTREAM
 
+# DoQ and DoH3 use the UDP ports of the same numbers as DoT and DoH.
 PORT, DOT_PORT, DOH_PORT = 53, 853, 443
 # Every name and type the mix can ask, so an equalized cache never evicts.
 CACHE_ENTRIES = 3 * (UNIVERSE + ABSENT)
@@ -41,6 +42,7 @@ class Setup:
     blocklist: Path | None = None  # a fixtures.blocklist directory
     lists_url: str = ""  # where the same directory is served over HTTP
     hierarchy: Path | None = None  # a fixtures.hierarchy directory, for recursion
+    transport: str = "udp"  # what the load arrives over
     upstream: str = "udp"  # how a forwarding engine asks the upstream
     defaults: bool = False
 
@@ -98,7 +100,7 @@ def root_ds(setup: Setup) -> list[str]:
 class OnetDNS(Engine):
     kind = "onetdns"
     roles = frozenset({"forward", "recurse", "validate"})
-    transports = frozenset({"udp", "tcp", "dot", "doh"})
+    transports = frozenset({"udp", "tcp", "dot", "doh", "doq", "doh3"})
     # `#` names the server the certificate was made for.
     UPSTREAM_URLS = {"udp": f"udp://{UPSTREAM}:53", "dot": f"tls://{UPSTREAM}#{ZONE}",
                      "doh": f"https://{UPSTREAM}/dns-query#{ZONE}",
@@ -120,6 +122,11 @@ class OnetDNS(Engine):
             "release_check": False,
             "log_level": "warn",
         }
+        # Only the legs that need them, so the others keep the listeners every engine has.
+        if setup.transport == "doq":
+            config["listen_doq"] = config["listen_dot"]
+        if setup.transport == "doh3":
+            config["listen_doh3"] = config["listen_doh"]
         if not setup.defaults:
             config |= {"cache_size": CACHE_ENTRIES, "querylog": False}
         if setup.role == "forward":

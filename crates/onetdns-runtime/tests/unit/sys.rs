@@ -52,6 +52,13 @@ fn fan_out_gives_every_worker_a_socket_round_robin() {
     }
 }
 
+#[test]
+fn a_port_left_to_the_system_is_a_single_one() {
+    let any = SocketAddr::from(([127, 0, 0, 1], 0));
+    let (udp, tcp) = (bind_udp(any, 4).unwrap(), bind_tcp(any, 4).unwrap());
+    assert_eq!((udp.len(), tcp.len()), (1, 1));
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn listening_sockets_close_on_exec() {
@@ -69,13 +76,17 @@ fn listening_sockets_close_on_exec() {
     let udp = onetdns_core::udp::bind(([127, 0, 0, 1], 0))
         .and_then(|socket| socket.local_addr())
         .expect("빈 UDP 포트");
-    for socket in linux::reuseport_udp(udp, 2).expect("UDP 수신 소켓") {
+    let sockets = bind_udp(udp, 2).expect("UDP 수신 소켓");
+    assert_eq!(sockets.len(), udp_socket_groups(2));
+    for socket in sockets {
         assert_ne!(flags(socket.as_raw_fd()) & O_CLOEXEC, 0, "UDP 수신 소켓");
     }
     let tcp = TcpListener::bind("127.0.0.1:0")
         .and_then(|listener| listener.local_addr())
         .expect("빈 TCP 포트");
-    for listener in linux::reuseport_tcp(tcp, 2).expect("TCP 수신 소켓") {
+    let listeners = bind_tcp(tcp, 2).expect("TCP 수신 소켓");
+    assert_eq!(listeners.len(), 2);
+    for listener in listeners {
         assert_ne!(flags(listener.as_raw_fd()) & O_CLOEXEC, 0, "TCP 수신 소켓");
     }
 }

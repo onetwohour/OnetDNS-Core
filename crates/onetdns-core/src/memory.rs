@@ -38,8 +38,6 @@ pub fn limit() -> usize {
 /// operator sizes, such as the answer cache, filters and zones.
 #[derive(Clone, Copy, Debug)]
 pub enum Holder {
-    /// DoQ and DoH3 connections.
-    QuicConnections,
     /// What recursion learns about zones and their name servers.
     RecursionCaches,
     /// DNSSEC chains validated for forwarded answers.
@@ -50,7 +48,7 @@ pub enum Holder {
     ExtraWorkers,
     /// Answers waiting to be written to the shared cache.
     SharedCacheWrites,
-    /// Client TCP connections without a thread of their own, as they are when they ask nothing.
+    /// Client connections without a thread of their own, as they are when they ask nothing.
     OpenConnections,
     /// Input, queries and output held for those connections.
     Connections,
@@ -76,14 +74,13 @@ pub enum Holder {
 }
 
 impl Holder {
-    const COUNT: usize = 17;
+    const COUNT: usize = 16;
 
     /// Bytes this holder may keep.
     pub fn bytes(self) -> usize {
         // Naming every holder makes a new one fail to compile until it is counted.
         match self {
-            Self::QuicConnections
-            | Self::RecursionCaches
+            Self::RecursionCaches
             | Self::ForwardChains
             | Self::DnscryptKeys
             | Self::ExtraWorkers

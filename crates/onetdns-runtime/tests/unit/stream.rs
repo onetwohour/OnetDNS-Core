@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::thread::ThreadId;
 
-use onetdns_core::admission::CONNECTION_BYTES;
+use onetdns_core::admission::{Socket, CONNECTION_BYTES};
 use onetdns_core::poll::Poller;
 use onetdns_core::tcp::{DRAIN_IDLE, DRAIN_LIMIT};
 use onetdns_core::IpNet;
@@ -42,18 +42,18 @@ fn serve(handler: Arc<dyn Handler>) -> StreamListener {
 }
 
 /// A connection that a loop of a stopped `listener` accepted before it heard of the stop.
-fn deal_late(streams: &Streams, listener: Arc<Listener>) -> Client {
+fn deal_late(streams: &Streams, listener: Arc<Listener>, service: impl Service) -> Client {
     let socket = TcpListener::bind(LOOPBACK).unwrap();
     let client = Client::to(socket.local_addr().unwrap());
     let (stream, peer) = socket.accept().unwrap();
     stream.set_nonblocking(true).unwrap();
-    let place = limiter(1).try_acquire().unwrap();
-    streams.0 .0[0].post(Event::Connection(Accepted {
+    let accepted = Accepted {
         stream,
         peer,
-        place,
+        place: limiter(1).try_acquire(Socket::Own).unwrap(),
         listener,
-    }));
+    };
+    streams.0.inboxes[0].post(Event::Connection(accepted, Arc::new(service)));
     client
 }
 
@@ -594,7 +594,7 @@ mod session {
         let mut stopped = listen(&streams, Commands::default());
         let listener = stopped.listener.clone().unwrap();
         stopped.stop_reading();
-        let mut client = deal_late(&streams, listener);
+        let mut client = deal_late(&streams, listener, Commands::default());
         assert_eq!(take(&mut client, 4), b"stop");
     }
 
@@ -909,6 +909,28 @@ mod sockets {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
+    fn a_socket_that_fails_is_tried_again_after_a_pause() {
+        use std::os::fd::AsRawFd;
+
+        use onetdns_core::listen::ACCEPT_RETRY;
+
+        let listener = serve(Arc::new(EchoA::default()));
+        let failures = || error_count("do53-tcp", "accept");
+        let (before, started) = (failures(), Instant::now());
+        for socket in listener.sockets().unwrap() {
+            // SAFETY: the descriptor stays open for the call.
+            let stopped = unsafe { libc::shutdown(socket.as_raw_fd(), libc::SHUT_RDWR) };
+            assert_eq!(stopped, 0);
+        }
+        wait_until("다시 받아 보지 않았습니다", || {
+            failures() >= before + 10
+        });
+        let pauses = (failures() - before - 1) as u32;
+        assert!(started.elapsed() >= ACCEPT_RETRY * pauses);
+    }
+
+    #[test]
     fn another_listener_takes_over_the_sockets() {
         let streams = start(Arc::new(EchoA::default()), 1);
         let old = listen(&streams, PlainDns::new(None));
@@ -1006,7 +1028,7 @@ mod stop {
         let mut listener = listen(&streams, PlainDns::new(None));
         let shared = listener.listener.clone().unwrap();
         listener.stop_reading();
-        let mut client = deal_late(&streams, shared);
+        let mut client = deal_late(&streams, shared, PlainDns::new(None));
         assert!(client.asked(1));
         assert!(client.closed());
         listener.drain();

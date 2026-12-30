@@ -56,7 +56,7 @@ Forward to upstream DNS hands queries to the servers you list. Resolve recursive
 workers = 0
 ```
 
-Number of threads that receive plain DNS queries. Zero matches the CPU count. Queries that wait on upstream servers get more threads as needed, so slow upstreams need no change here.
+Number of threads that receive plain DNS queries over UDP, and of threads that serve all TCP, TLS and QUIC connections. Zero matches the CPU count. Queries that wait on upstream servers get more threads as needed, so slow upstreams need no change here.
 
 **Unit:** threads.
 

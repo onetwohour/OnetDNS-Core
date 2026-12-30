@@ -1,319 +1,71 @@
 use super::*;
-use std::net::SocketAddr;
+use std::net::UdpSocket;
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use onetdns_core::test_sockets::udp_server;
-use onetdns_core::udp::RecvWait;
-use onetdns_core::BlockResponse;
-use onetdns_filter::{build_from_str, SharedFilter};
-use onetdns_forward::Forwarder;
-use onetdns_proto::{Name as ApName, RData as ApRData, RecordType};
-use onetdns_quic::params::TransportParams;
+use onetdns_proto::{Edns, Message, RData, Record};
+use onetdns_runtime::stream::StreamListener;
 use onetdns_security::IpAcl;
-use onetdns_tls::{ClientCert, ClientConfig};
+use onetdns_tls::{ClientConfig, ServerConfig};
 
-use crate::native::NativeBackend;
-use crate::testing::{answer_for, upstream_answering, CertifiedClients};
-use crate::transport::quic_listener::random_cid;
+use crate::native::NativeServer;
+use crate::testing::{answer_for, query, upstream_answering, CertifiedClients};
+use crate::transport::testing::{
+    certificate, client_config, handler, handler_with, listen_quic, quic_client, QuicClient, ANSWER,
+};
 
-fn native_handler() -> Arc<NativeServer> {
-    native_handler_with(IpAcl::allow_all())
+fn doq_tls() -> ServerConfig {
+    certificate().with_alpn(vec![b"doq".to_vec()])
 }
 
-fn native_handler_with(acl: IpAcl) -> Arc<NativeServer> {
-    native_server(acl, upstream_answering([9, 9, 9, 9].into()))
+fn listen(handler: Arc<NativeServer>) -> StreamListener<UdpSocket> {
+    listen_quic(Doq, doq_tls(), handler)
 }
 
-fn native_server(acl: IpAcl, upstream: SocketAddr) -> Arc<NativeServer> {
-    let engine = build_from_str("||blocked.test^\n", "", BlockResponse::NxDomain);
-    Arc::new(NativeServer::new(
-        Arc::new(SharedFilter::from_pointee(engine)),
-        Arc::new(acl),
-        vec![],
-        Arc::new(NativeBackend::forward(Forwarder::new(
-            vec![upstream],
-            Duration::from_secs(2),
-        ))),
-        60,
-    ))
+fn doq_client(config: ClientConfig) -> Connection {
+    quic_client(b"doq", b"CLIENTID", config)
 }
 
-fn self_signed_doq() -> Arc<ServerConfig> {
-    let (certs, key) = onetdns_transport::self_signed_material("dns.test").unwrap();
-    let cert_der = certs[0].clone();
-    let key_der = key.clone();
-    let cfg = ServerConfig::from_pkcs8(cert_der, &key_der)
-        .expect("ECDSA P-256 서명자")
-        .with_alpn(vec![b"doq".to_vec()]);
-    Arc::new(cfg)
-}
-
-fn common() -> QuicCommon {
-    QuicCommon {
-        memory: crate::transport::testing::quic_budget(),
-        reset_key: onetdns_quic::reset::ResetKey::generate(),
-        workers: 2,
-    }
-}
-
-#[test]
-fn dropping_doq_listener_joins_event_loop() {
-    let listener = serve_doq(
-        onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap(),
-        std::sync::Arc::new(onetdns_core::SnapshotCell::new(self_signed_doq())),
-        native_handler(),
-        Arc::new(AtomicBool::new(false)),
-        common(),
-    )
-    .unwrap();
-    let started = Instant::now();
-    drop(listener);
-    assert!(started.elapsed() < Duration::from_secs(1));
-}
-
-fn doq_query(
-    server: SocketAddr,
-    name: &str,
-    qtype: RecordType,
-    client_cert: Option<&ClientCert>,
-) -> Message {
-    doq_query_with_blackout(
-        server,
-        name,
-        qtype,
-        Duration::ZERO,
-        random_cid().to_vec(),
-        client_cert,
-    )
-}
-
-/// Loses packets for `blackout` after sending the query. `client_cid` may be zero-length.
-fn doq_query_with_blackout(
-    server: SocketAddr,
-    name: &str,
-    qtype: RecordType,
-    blackout: Duration,
-    client_cid: Vec<u8>,
-    client_cert: Option<&ClientCert>,
-) -> Message {
-    let sock = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
-    // The blackout test stops the client's timers, so a lost datagram is never recovered. A
-    // socket receive timeout on Windows can drop a response that arrives as it fires, failing
-    // the test whatever the server does.
-    let wait = RecvWait::new(Duration::from_millis(50));
-    wait.install(&sock).unwrap();
-    let cfg = ClientConfig {
-        server_name: "dns.test".into(),
-        verify_name: false,
-        roots: None,
-        insecure_verifier: Some(
-            onetdns_tls::InsecureVerifier::dangerously_disable_certificate_verification(),
-        ),
-        alpn: vec![b"doq".to_vec()],
-        client_cert: client_cert.cloned(),
-        ..Default::default()
-    };
-    let mut client = Connection::new_client(
-        cfg,
-        random_cid().to_vec(),
-        client_cid,
-        TransportParams::server_defaults(),
-    )
-    .unwrap();
-
-    let query = Message::query(0, ApName::from_str(name).unwrap(), qtype)
-        .try_encode()
-        .unwrap();
-    let mut asked = false;
-    let mut blackout_started = None;
-    let mut b = [0u8; 2048];
-    // A deadline, not an iteration count: each pass takes one datagram or 50 ms, and on a busy
-    // CI runner a server thread a few seconds late would outlast a count. It catches a response
-    // that never comes; it is not a latency requirement.
-    let clock = Instant::now();
-    let deadline = clock + Duration::from_secs(15);
-    while Instant::now() < deadline {
-        // The connection never reads a clock, so time is passed in and retransmission timers
-        // run; otherwise one lost client datagram would never be resent. The blackout test
-        // stops the timers after the query: client probes would let the server learn of the
-        // loss from their ACKs, and the test would no longer show that the server retransmits
-        // on its own.
-        let now_ms = clock.elapsed().as_millis() as u64;
-        client.set_now(now_ms);
-        if blackout.is_zero() || !asked {
-            client.on_timeout(now_ms);
-        }
-        let mut dg = Vec::new();
-        while client.next_datagram(&mut dg) {
-            sock.send_to(&dg, server).unwrap();
-        }
-        if client.is_handshake_complete() && !asked {
-            client.send_dns_message(0, &query).unwrap();
-            asked = true;
-            blackout_started = Some(Instant::now());
-            let mut dg = Vec::new();
-            while client.next_datagram(&mut dg) {
-                sock.send_to(&dg, server).unwrap();
-            }
-        }
-        if asked {
-            if let Some((_, resp)) = client.next_stream_request() {
-                return Message::parse(&resp).unwrap();
-            }
-        }
-        match wait.recv_from(&sock, &mut b) {
-            Ok((n, _)) => {
-                if blackout_started.is_some_and(|started| started.elapsed() < blackout) {
-                    continue;
-                }
-                client.recv_datagram(&mut b[..n]).unwrap();
-            }
-            Err(_) => {}
-        }
-    }
-    panic!("DoQ 응답 없음");
+fn ask(listener: &StreamListener<UdpSocket>, name: &str, config: ClientConfig) -> Message {
+    let mut client = QuicClient::met(listener.addr(), doq_client(config));
+    client.conn.send_dns_message(0, &query(0, name)).unwrap();
+    let (_, answer) = client.until(|conn| conn.next_stream_request());
+    Message::parse(&answer).unwrap()
 }
 
 #[test]
 fn doq_allowed_query_resolves_over_self_quic() {
-    let l = serve_doq(
-        onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap(),
-        std::sync::Arc::new(onetdns_core::SnapshotCell::new(self_signed_doq())),
-        native_handler(),
-        Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        common(),
-    )
-    .unwrap();
-    let resp = doq_query(l.addr(), "allowed.test", RecordType::A, None);
-    assert_eq!(resp.header.id, 0, "RFC 9250: QUIC 위 메시지 ID는 0");
-    assert_eq!(resp.answers.len(), 1, "A 레코드 1개");
-    match &resp.answers[0].rdata {
-        ApRData::A(ip) => assert_eq!(*ip, std::net::Ipv4Addr::new(9, 9, 9, 9)),
-        other => panic!("A 레코드를 예상했지만 실제 값은 {other:?}입니다"),
-    }
+    let answer = ask(&listen(handler()), "allowed.test", client_config());
+    assert_eq!(answer.header.id, 0, "RFC 9250: QUIC 위 메시지 ID는 0");
+    assert_eq!(answer.answers.len(), 1);
+    assert_eq!(answer.answers[0].rdata, RData::A(ANSWER));
 }
 
-/// Whether the listener sends anything at all back to a first packet within `wait`.
-fn first_packet_answered(acl: IpAcl, wait: Duration) -> bool {
-    let listener = serve_doq(
-        onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap(),
-        Arc::new(onetdns_core::SnapshotCell::new(self_signed_doq())),
-        native_handler_with(acl),
-        Arc::new(AtomicBool::new(false)),
-        common(),
-    )
-    .unwrap();
-    let cfg = ClientConfig {
-        server_name: "dns.test".into(),
-        verify_name: false,
-        roots: None,
-        insecure_verifier: Some(
-            onetdns_tls::InsecureVerifier::dangerously_disable_certificate_verification(),
-        ),
-        alpn: vec![b"doq".to_vec()],
-        ..Default::default()
-    };
-    let mut client = Connection::new_client(
-        cfg,
-        random_cid().to_vec(),
-        random_cid().to_vec(),
-        TransportParams::server_defaults(),
-    )
-    .unwrap();
-    // Connected, so a datagram another test's server sends to a port this socket took over is
-    // not taken for an answer.
-    let sock = onetdns_core::udp::connect(listener.addr()).unwrap();
-    let mut initial = Vec::new();
-    assert!(
-        client.next_datagram(&mut initial),
-        "클라이언트가 첫 패킷을 만들지 않았습니다"
-    );
-    sock.send(&initial).unwrap();
-    let wait = RecvWait::new(wait);
-    wait.install(&sock).unwrap();
-    let mut buf = [0u8; 2048];
-    wait.recv(&sock, &mut buf).is_ok()
+#[test]
+fn doq_blocked_query_returns_nxdomain_over_self_quic() {
+    let answer = ask(&listen(handler()), "blocked.test", client_config());
+    assert_eq!(answer.header.rcode, onetdns_proto::ResponseCode::NXDomain.0);
+    assert!(answer.answers.is_empty());
 }
 
 #[test]
 /// Not even a Retry. The listener asks the query handler about every datagram; without that, a
 /// dropped address would get a Retry and learn a server is there.
 fn doq_listener_sends_nothing_to_dropped_clients() {
+    let first_packet_answered = |acl: IpAcl, wait| {
+        let listener = listen(handler_with(acl, upstream_answering(ANSWER)));
+        QuicClient::new(listener.addr(), doq_client(client_config())).hears(wait)
+    };
     assert!(
         first_packet_answered(IpAcl::allow_all(), Duration::from_secs(5)),
         "대조군이 무효입니다. 허용한 주소의 첫 패킷에 답하지 않았습니다"
     );
+    let dropping = IpAcl::allow_all().with_drop(vec!["127.0.0.0/8".parse().unwrap()]);
     assert!(
-        !first_packet_answered(
-            IpAcl::allow_all().with_drop(vec!["127.0.0.0/8".parse().unwrap()]),
-            Duration::from_secs(1),
-        ),
+        !first_packet_answered(dropping, Duration::from_secs(1)),
         "버리는 주소의 첫 패킷에 답했습니다"
-    );
-}
-
-#[test]
-/// If the listener does not send the close frame the connection queued, the client waits until
-/// its idle deadline.
-fn rejected_handshake_reaches_the_client() {
-    let mut tls = (*self_signed_doq()).clone();
-    tls.client_ca = Some(onetdns_tls::TrustStore::from_ders([
-        tls.cert_chain[0].as_slice()
-    ]));
-    let listener = serve_doq(
-        onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap(),
-        Arc::new(onetdns_core::SnapshotCell::new(Arc::new(tls))),
-        native_handler(),
-        Arc::new(AtomicBool::new(false)),
-        common(),
-    )
-    .unwrap();
-
-    let sock = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
-    let wait = RecvWait::new(Duration::from_millis(50));
-    wait.install(&sock).unwrap();
-    let cfg = ClientConfig {
-        server_name: "dns.test".into(),
-        verify_name: false,
-        roots: None,
-        insecure_verifier: Some(
-            onetdns_tls::InsecureVerifier::dangerously_disable_certificate_verification(),
-        ),
-        alpn: vec![b"doq".to_vec()],
-        ..Default::default()
-    };
-    let mut client = Connection::new_client(
-        cfg,
-        random_cid().to_vec(),
-        random_cid().to_vec(),
-        TransportParams::server_defaults(),
-    )
-    .unwrap();
-
-    let mut b = [0u8; 2048];
-    let clock = Instant::now();
-    let deadline = clock + Duration::from_secs(15);
-    while !client.is_closed() && Instant::now() < deadline {
-        let now_ms = clock.elapsed().as_millis() as u64;
-        client.set_now(now_ms);
-        client.on_timeout(now_ms);
-        let mut dg = Vec::new();
-        while client.next_datagram(&mut dg) {
-            sock.send_to(&dg, listener.addr()).unwrap();
-        }
-        if let Ok((n, _)) = wait.recv_from(&sock, &mut b) {
-            client.recv_datagram(&mut b[..n]).unwrap();
-        }
-    }
-    let close = client
-        .peer_close()
-        .cloned()
-        .expect("리스너가 종료 사유를 보내지 않았습니다");
-    assert_eq!(
-        close.error_code,
-        0x100 + 116,
-        "certificate_required 경고를 담은 CRYPTO_ERROR 여야 합니다"
     );
 }
 
@@ -322,200 +74,63 @@ fn rejected_handshake_reaches_the_client() {
 /// and a close without error follows, so the client neither loses the query nor holds a dead
 /// connection until its idle deadline.
 fn stopping_the_listener_answers_queries_in_flight_then_closes() {
-    let listener = serve_doq(
-        onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap(),
-        Arc::new(onetdns_core::SnapshotCell::new(self_signed_doq())),
-        native_server(
-            IpAcl::allow_all(),
-            udp_server(([127, 0, 0, 1], 0), |request| {
-                thread::sleep(Duration::from_millis(400));
-                answer_for(request, ApRData::A([9, 9, 9, 9].into()))
-            }),
-        ),
-        Arc::new(AtomicBool::new(false)),
-        common(),
-    )
-    .unwrap();
-    let server = listener.addr();
-    let sock = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
-    let wait = RecvWait::new(Duration::from_millis(50));
-    wait.install(&sock).unwrap();
-    let cfg = ClientConfig {
-        server_name: "dns.test".into(),
-        verify_name: false,
-        roots: None,
-        insecure_verifier: Some(
-            onetdns_tls::InsecureVerifier::dangerously_disable_certificate_verification(),
-        ),
-        alpn: vec![b"doq".to_vec()],
-        ..Default::default()
-    };
-    let mut client = Connection::new_client(
-        cfg,
-        random_cid().to_vec(),
-        random_cid().to_vec(),
-        TransportParams::server_defaults(),
-    )
-    .unwrap();
-    let query = Message::query(0, ApName::from_str("allowed.test").unwrap(), RecordType::A)
-        .try_encode()
-        .unwrap();
-
-    let mut listener = Some(listener);
-    let mut stopper = None;
-    let mut asked_at = None;
-    let mut answered = false;
-    let mut b = [0u8; 2048];
-    let clock = Instant::now();
-    let deadline = clock + Duration::from_secs(15);
-    while !client.is_closed() && Instant::now() < deadline {
-        let now_ms = clock.elapsed().as_millis() as u64;
-        client.set_now(now_ms);
-        client.on_timeout(now_ms);
-        if client.is_handshake_complete() && asked_at.is_none() {
-            client.send_dns_message(0, &query).unwrap();
-            asked_at = Some(Instant::now());
-        }
-        let mut dg = Vec::new();
-        while client.next_datagram(&mut dg) {
-            let _ = sock.send_to(&dg, server);
-        }
-        // The upstream holds the query for 400 ms, so it is in flight when the listener stops.
-        if asked_at.is_some_and(|at| at.elapsed() >= Duration::from_millis(100)) {
-            if let Some(listener) = listener.take() {
-                stopper = Some(thread::spawn(move || drop(listener)));
-            }
-        }
-        answered |= client.next_stream_request().is_some();
-        if let Ok((n, _)) = wait.recv_from(&sock, &mut b) {
-            let _ = client.recv_datagram(&mut b[..n]);
-        }
-    }
-    answered |= client.next_stream_request().is_some();
-    stopper.expect("질의를 보내지 못했습니다").join().unwrap();
-    assert!(answered, "처리 중이던 질의에 답하지 않고 닫았습니다");
-    let close = client
-        .peer_close()
-        .cloned()
-        .expect("리스너가 멈추며 종료를 알리지 않았습니다");
+    let slow = udp_server(([127, 0, 0, 1], 0), |request| {
+        thread::sleep(Duration::from_millis(400));
+        answer_for(request, RData::A(ANSWER))
+    });
+    let listener = listen(handler_with(IpAcl::allow_all(), slow));
+    let mut client = QuicClient::met(listener.addr(), doq_client(client_config()));
+    let query = query(0, "allowed.test");
+    client.conn.send_dns_message(0, &query).unwrap();
+    let asked = Instant::now();
+    client.until(|_| (asked.elapsed() >= Duration::from_millis(100)).then_some(()));
+    let stopper = thread::spawn(move || drop(listener));
+    client.until(|conn| conn.next_stream_request());
+    let close = client.until(|conn| conn.peer_close().cloned());
+    stopper.join().unwrap();
     assert_eq!((close.error_code, close.frame_type), (0x0, None));
-}
-
-#[test]
-/// Both close the connection, so neither gets an answer.
-fn doq_protocol_errors_are_recognized() {
-    let ok = Message::query(0, ApName::from_str("allowed.test").unwrap(), RecordType::A);
-    assert!(doq_protocol_error(&ok).is_none(), "정상 질의는 통과한다");
-
-    let bad_id = Message::query(
-        0x4242,
-        ApName::from_str("allowed.test").unwrap(),
-        RecordType::A,
-    );
-    assert!(
-        doq_protocol_error(&bad_id).is_some(),
-        "QUIC 위 메시지 ID는 0이어야 한다"
-    );
-
-    let mut keepalive = ok.clone();
-    let mut edns = onetdns_proto::Edns::default();
-    edns.set_tcp_keepalive(100);
-    keepalive.additionals.push(edns.try_to_record().unwrap());
-    assert!(
-        doq_protocol_error(&keepalive).is_some(),
-        "edns-tcp-keepalive는 TCP 전용이라 QUIC에서는 오류다"
-    );
-}
-
-#[test]
-fn a_doq_answer_goes_out_with_id_zero() {
-    let mut answer = Message::query(
-        0x4242,
-        ApName::from_str("allowed.test").unwrap(),
-        RecordType::A,
-    )
-    .try_encode()
-    .unwrap();
-    let mut head = Vec::new();
-    assert!(Doq::frame(&mut head, &mut answer, 0));
-    assert_eq!(head, u16::try_from(answer.len()).unwrap().to_be_bytes());
-    assert_eq!(answer[..2], [0, 0], "RFC 9250: QUIC 위 메시지 ID는 0");
-}
-
-#[test]
-fn doq_blocked_query_returns_nxdomain_over_self_quic() {
-    let l = serve_doq(
-        onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap(),
-        std::sync::Arc::new(onetdns_core::SnapshotCell::new(self_signed_doq())),
-        native_handler(),
-        Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        common(),
-    )
-    .unwrap();
-    let resp = doq_query(l.addr(), "blocked.test", RecordType::A, None);
-    assert_eq!(resp.header.rcode, onetdns_proto::ResponseCode::NXDomain.0);
-    assert!(resp.answers.is_empty());
-}
-
-#[test]
-/// Otherwise a lost response is never sent.
-fn doq_server_pto_retransmits_without_new_client_packets() {
-    let l = serve_doq(
-        onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap(),
-        std::sync::Arc::new(onetdns_core::SnapshotCell::new(self_signed_doq())),
-        native_handler(),
-        Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        common(),
-    )
-    .unwrap();
-    let resp = doq_query_with_blackout(
-        l.addr(),
-        "pto.test",
-        RecordType::A,
-        Duration::from_millis(400),
-        random_cid().to_vec(),
-        None,
-    );
-    assert_eq!(resp.header.id, 0, "RFC 9250: QUIC 위 메시지 ID는 0");
-    assert_eq!(resp.answers.len(), 1);
-}
-
-#[test]
-/// msquic clients connect this way; rejecting their Initial times out the handshake.
-fn doq_answers_client_with_zero_length_connection_id() {
-    let l = serve_doq(
-        onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap(),
-        std::sync::Arc::new(onetdns_core::SnapshotCell::new(self_signed_doq())),
-        native_handler(),
-        Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        common(),
-    )
-    .unwrap();
-    let resp = doq_query_with_blackout(
-        l.addr(),
-        "allowed.test",
-        RecordType::A,
-        Duration::ZERO,
-        Vec::new(),
-        None,
-    );
-    assert_eq!(resp.answers.len(), 1);
 }
 
 #[test]
 fn a_client_certificate_identifies_the_doq_client() {
     let clients = CertifiedClients::new();
-    let tls = ServerConfig::clone(&self_signed_doq()).with_client_ca(clients.ca.clone());
-    let l = serve_doq(
-        onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap(),
-        Arc::new(onetdns_core::SnapshotCell::new(Arc::new(tls))),
-        clients.server(),
-        Arc::new(AtomicBool::new(false)),
-        common(),
-    )
-    .unwrap();
-
+    let tls = doq_tls().with_client_ca(clients.ca.clone());
+    let listener = listen_quic(Doq, tls, clients.server());
     clients.assert_told_apart(|name, client| {
-        doq_query(l.addr(), name, RecordType::A, Some(&client.cert))
+        let config = ClientConfig {
+            client_cert: Some(client.cert.clone()),
+            ..client_config()
+        };
+        ask(&listener, name, config)
     });
+}
+
+#[test]
+fn doq_protocol_errors_are_recognized() {
+    let ok = query(0, "allowed.test");
+    assert_eq!(violation(&ok), None);
+    for id in [1, 0x4200] {
+        assert!(violation(&query(id, "allowed.test")).is_some(), "ID {id}");
+    }
+
+    let mut edns = Edns::default();
+    edns.options.push((10, vec![7; 8]));
+    let mut message = Message::parse(&ok).unwrap();
+    message.additionals.push(edns.try_to_record().unwrap());
+    assert_eq!(violation(&message.try_encode().unwrap()), None);
+
+    // The data of a record that is not OPT may read as the option.
+    let owner = message.questions[0].name.clone();
+    let record = Record::new(owner, 0, RData::Unknown(65_280, vec![0, 11, 0, 0]));
+    message.authorities.push(record);
+    assert_eq!(violation(&message.try_encode().unwrap()), None);
+
+    edns.set_tcp_keepalive(100);
+    message.additionals[0] = edns.try_to_record().unwrap();
+    let keepalive = message.try_encode().unwrap();
+    assert!(violation(&keepalive).is_some());
+    // What cannot be read is for the server to answer.
+    for end in 12..keepalive.len() {
+        assert_eq!(violation(&keepalive[..end]), None, "{end}바이트");
+    }
 }

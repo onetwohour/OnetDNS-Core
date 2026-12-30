@@ -1,7 +1,5 @@
 //! The TLS handshake over CRYPTO frames, Retry, transport parameters, 0-RTT, and its results.
 
-use std::sync::Arc;
-
 use onetdns_tls::{handshake, Handshake, Level, Output, TlsError};
 
 use super::cid::PeerCid;
@@ -176,7 +174,7 @@ impl Connection {
         self.handshake_complete = true;
         self.handshake_resumed = tls.is_resumed();
         self.handshake_early_accepted = tls.early_data_accepted();
-        self.client_auth_identity = tls.client_auth_identity().map(Arc::from);
+        self.client_auth_identity = tls.client_auth_identity().map(Box::from);
         if self.role == Role::Server {
             // Under RFC 9001 a server's handshake is confirmed when it completes; the client's is
             // confirmed when it receives this HANDSHAKE_DONE.
@@ -259,7 +257,7 @@ impl Connection {
             return Err(QuicError::Tls(TlsError::UnexpectedMessage));
         }
         self.spaces[space].crypto_in.push(offset, data)?;
-        self.deliver_crypto()?;
+        self.deliver_crypto(!self.holds_hellos)?;
         if self.spaces[space].crypto_in.pay(handshake::budget()) {
             Ok(())
         } else {
@@ -269,12 +267,13 @@ impl Connection {
 
     /// When TLS moves up a level, the data buffered for that level follows. A piece with a gap
     /// before it, left at a level TLS has left, can never be processed: the PROTOCOL_VIOLATION of
-    /// RFC 9001.
-    fn deliver_crypto(&mut self) -> Result<(), QuicError> {
+    /// RFC 9001. A ClientHello stays buffered unless `hellos`.
+    fn deliver_crypto(&mut self, hellos: bool) -> Result<(), QuicError> {
         while !self.closed {
             let level = self.tls_receive_level();
             let space = level_space(level);
-            if !self.spaces[space].crypto_in.has_ready() {
+            let held = level == Level::Initial && !hellos;
+            if held || !self.spaces[space].crypto_in.has_ready() {
                 break;
             }
             let ready = self.spaces[space].crypto_in.take_ready();
@@ -287,6 +286,25 @@ impl Connection {
             }
         }
         Ok(())
+    }
+
+    /// From here on the caller chooses when to pay for each handshake: a ClientHello waits, as
+    /// [`Connection::has_hello`] tells, for [`Connection::answer_hello`].
+    pub fn hold_hellos(&mut self) {
+        self.holds_hellos = true;
+    }
+
+    pub fn has_hello(&self) -> bool {
+        !self.closed && self.spaces[INITIAL].crypto_in.has_ready()
+    }
+
+    /// An error closes the connection, as one from [`Connection::recv_datagram`] does.
+    pub fn answer_hello(&mut self) -> Result<(), QuicError> {
+        let answered = self.deliver_crypto(true);
+        if let Err(error) = &answered {
+            self.close_on_error(error.transport_code(), error);
+        }
+        answered
     }
 
     pub fn can_send_early(&self) -> bool {
@@ -310,10 +328,9 @@ impl Connection {
         self.alpn.as_deref()
     }
 
-    /// Some only when the client proved a certificate from the client CA. Shared, so each query can
-    /// hold it without a copy.
-    pub fn client_auth_identity(&self) -> Option<&Arc<str>> {
-        self.client_auth_identity.as_ref()
+    /// Some only when the client proved a certificate from the client CA.
+    pub fn client_auth_identity(&self) -> Option<&str> {
+        self.client_auth_identity.as_deref()
     }
 
     pub fn peer_transport_params(&self) -> Option<&TransportParams> {

@@ -10,9 +10,7 @@ use onetdns_core::Uptime;
 use onetdns_proto::{Message, Writer};
 
 use super::inbox::{Event, Inbox, Promise, Then};
-use crate::{
-    encode_for, observe, Asker, Handler, Now, RequestCtx, Transmit, Transport, WireDisposition,
-};
+use crate::{encode_for, observe, Asker, Handler, Now, RequestCtx, Transmit, WireDisposition};
 
 pub(super) type Fallbacks = Pool<Resolve>;
 
@@ -101,8 +99,7 @@ impl Resolve {
             }
         };
         let handler = &self.handler;
-        // An HTTP response carries one message.
-        if ctx.transport == Transport::DoH {
+        if !ctx.transport.supports_xfr() {
             let mut out = Responses {
                 request: &request,
                 writer,

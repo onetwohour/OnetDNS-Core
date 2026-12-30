@@ -1,7 +1,7 @@
 //! Oblivious DoH (RFC 9230) and Oblivious HTTP (RFC 9458) on a DoH listener: the traits an
 //! implementor fills in, and the routes that reach them.
 
-use super::site::path_of;
+use super::target::path_of;
 use super::{AppResponse, HttpReply, STATUS_BAD_REQUEST, STATUS_UNSUPPORTED_MEDIA_TYPE};
 
 pub const ODOH_MEDIA_TYPE: &str = "application/oblivious-dns-message";

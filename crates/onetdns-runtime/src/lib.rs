@@ -12,7 +12,7 @@ pub use encode::{
     encode_for, encode_limited, max_udp, Datagram, DNSCRYPT_TCP_MAX, NON_EDNS_UDP_MAX,
     SERVER_UDP_MAX,
 };
-pub use sys::{bind_tcp, bind_udp};
+pub use sys::{bind_tcp, bind_udp, worker_count};
 pub use udp::{
     fallbacks_dropped, process_datagram, recv_batch_counters, UdpConfig, UdpServer, MAX_UDP_REQUEST,
 };

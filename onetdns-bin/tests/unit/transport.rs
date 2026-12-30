@@ -8,8 +8,8 @@ use onetdns_core::test_sockets::{free_addr, tcp_udp_pair};
 use onetdns_core::IpNet;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::generation::handoff::ListeningSocket;
 use crate::testing::{ask_tcp, dnscrypt_resolver_key, handler_answering, query, QueryLoad};
 #[cfg(target_os = "linux")]
 use crate::testing::{in_child, run_alone};
@@ -18,7 +18,6 @@ use crate::CONFIG_FILE_NAME;
 struct Generation {
     set: ListenerSet,
     handler: Arc<native::NativeServer>,
-    shutdown: Arc<AtomicBool>,
 }
 
 impl Generation {
@@ -26,7 +25,6 @@ impl Generation {
         Self {
             set: ListenerSet::default(),
             handler: Arc::new(handler_answering(answer)),
-            shutdown: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -37,7 +35,6 @@ impl Generation {
             &self.set,
             &self.handler,
             &Arc::new(Mutex::new(None)),
-            &self.shutdown,
             &Arc::new(Mutex::new(Vec::new())),
             None,
             &super::odoh::TargetLookup::fixed(cfg.clone()),
@@ -47,7 +44,6 @@ impl Generation {
     }
 
     fn close(&self) {
-        self.shutdown.store(true, Ordering::Release);
         self.set.close_all();
     }
 }
@@ -217,8 +213,50 @@ fn the_connection_loops_follow_the_workers_and_end_with_tcp() {
         );
         assert_eq!(TcpStream::connect(cfg.listen[0]).is_ok(), do_tcp);
     }
+    cfg.do_tcp = false;
+    cfg.tls_self_signed_host = Some("dns.test".into());
+    let quic: [fn(&mut Config) -> &mut Vec<SocketAddr>; 2] =
+        [|cfg| &mut cfg.listen_doq, |cfg| &mut cfg.listen_doh3];
+    for addresses in quic {
+        *addresses(&mut cfg) = vec![free_addr()];
+        generation.open(&cfg, SocketPool::default());
+        assert_eq!(loops(), Some(1));
+        addresses(&mut cfg).clear();
+        generation.open(&cfg, SocketPool::default());
+        assert_eq!(loops(), None);
+    }
     generation.close();
     assert_eq!(loops(), None);
+}
+
+#[test]
+fn quic_listeners_hand_their_sockets_over_and_follow_the_doh_path() {
+    let generation = Generation::new(Ipv4Addr::new(192, 0, 2, 1));
+    let [doq, doh3] = [(); 2].map(|()| free_addr());
+    let mut cfg = Config {
+        listen: vec![],
+        listen_doq: vec![doq],
+        listen_doh3: vec![doh3],
+        tls_self_signed_host: Some("dns.test".into()),
+        ..Config::default()
+    };
+    let keys = || {
+        let sets = [&generation.set.doq, &generation.set.doh3];
+        sets.map(|listeners| listeners.lock_recover()[0].0.clone())
+    };
+    generation.open(&cfg, SocketPool::default());
+    let before = keys();
+    cfg.doh_path = "/other".into();
+    generation.open(&cfg, SocketPool::default());
+    let after = keys();
+    assert_eq!(before[0], after[0]);
+    assert_ne!(before[1], after[1], "옛 경로로 계속 답합니다");
+
+    let mut pool = generation.set.export().unwrap();
+    for (role, addr) in [(SocketRole::Doq, doq), (SocketRole::Doh3, doh3)] {
+        assert!(!pool.take_udp(role, addr).is_empty(), "{addr}");
+    }
+    generation.close();
 }
 
 #[test]
@@ -314,7 +352,7 @@ fn every_address_shares_the_connection_loops() {
         let name = thread.unwrap().path().join("comm");
         std::fs::read_to_string(name).unwrap()
     });
-    let loops = names.filter(|name| name.starts_with("onetdns-tcp-"));
+    let loops = names.filter(|name| name.starts_with("onetdns-loop-"));
     assert_eq!(loops.count(), cfg.workers);
     generation.close();
 }
@@ -524,7 +562,6 @@ fn listeners_that_fail_together_leave_no_entry() {
             &generation.set,
             &generation.handler,
             &Arc::new(Mutex::new(None)),
-            &generation.shutdown,
             &registry,
             Some(&dir.join(CONFIG_FILE_NAME)),
             &super::odoh::TargetLookup::fixed(cfg.clone()),
@@ -572,7 +609,6 @@ fn a_port_moves_between_protocols_in_one_change() {
             &generation.set,
             &generation.handler,
             &tls,
-            &generation.shutdown,
             &registry,
             Some(&config_path),
             &super::odoh::TargetLookup::fixed(cfg.clone()),
@@ -774,7 +810,6 @@ fn bad_key_on_reload_keeps_the_doh_listener(key_file: &str, enable: fn(Config) -
             &generation.set,
             &generation.handler,
             &tls,
-            &generation.shutdown,
             &Arc::new(Mutex::new(Vec::new())),
             Some(&config_path),
             &super::odoh::TargetLookup::fixed(cfg.clone()),

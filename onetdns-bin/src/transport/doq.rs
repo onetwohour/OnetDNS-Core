@@ -1,125 +1,85 @@
-//! DoQ listener: one query per QUIC stream. quic_listener accepts and keeps connections; this
-//! hands queries to workers, says how they check a query and frame its answer, and writes what
-//! they made to streams.
+//! DoQ: DNS over QUIC, one query on each stream.
 
-use std::io;
-use std::net::UdpSocket;
-use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
+use std::net::SocketAddr;
 
-use onetdns_proto::Message;
-use onetdns_quic::{doq, Connection, QuicError};
-use onetdns_runtime::Transport as RtTransport;
-use onetdns_tls::ServerConfig;
+use onetdns_proto::{RecordType, EDNS_TCP_KEEPALIVE};
+use onetdns_quic::{doq, Connection};
+use onetdns_runtime::stream::{refusal, Ending};
+use onetdns_runtime::Transport;
 
-use super::quic_listener::{self, Abandon, Intake, QuicCommon, QuicListener, QuicService};
-use super::qworker::{Codec, QueryJob, Refusal};
-use crate::native::NativeServer;
+use super::quic::{record, Protocol, Query};
+use crate::cache::wire::{record_at, skip_questions};
 
-/// Serves DoQ on `socket`, already bound.
-pub(crate) fn serve_doq(
-    socket: UdpSocket,
-    tls: Arc<onetdns_core::SnapshotCell<ServerConfig>>,
-    handler: Arc<NativeServer>,
-    shutdown: Arc<AtomicBool>,
-    common: QuicCommon,
-) -> io::Result<QuicListener> {
-    quic_listener::serve(Doq, socket, tls, handler, shutdown, common)
-}
+pub(super) struct Doq;
 
-/// The reason to close the connection with DOQ_PROTOCOL_ERROR, or None. RFC 9250 makes a non-zero
-/// message ID and the edns-tcp-keepalive option fatal: streams already pair queries with responses,
-/// and keepalive belongs to TCP and conflicts with QUIC's own connection management.
-fn doq_protocol_error(req: &Message) -> Option<&'static str> {
-    if req.header.id != 0 {
-        return Some("DNS message ID over QUIC must be zero");
-    }
-    let carries_keepalive = req
-        .opt()
-        .and_then(onetdns_proto::Edns::from_record)
-        .is_some_and(|edns| edns.has_option(onetdns_proto::EDNS_TCP_KEEPALIVE));
-    if carries_keepalive {
-        return Some("edns-tcp-keepalive is not allowed over QUIC");
-    }
-    None
-}
+impl Protocol for Doq {
+    type Conn = Connection;
 
-pub(crate) struct Doq;
+    const TRANSPORT: Transport = Transport::DoQ;
+    const UNANSWERED: u64 = doq::UNSPECIFIED_ERROR;
 
-impl Codec for Doq {
-    fn refusal(request: &Message) -> Option<Refusal> {
-        let reason = doq_protocol_error(request)?;
-        Some(Refusal {
-            stage: "doq_protocol_error",
-            reason,
+    /// RFC 9250 makes a query that breaks its rules fatal to the connection.
+    fn next_query(&self, conn: &mut Connection, client: SocketAddr) -> Option<Query> {
+        while conn.next_reset().is_some() {}
+        let (stream, wire) = conn.next_stream_request()?;
+        if let Some((stage, reason)) = refusal(&wire).or_else(|| violation(&wire)) {
+            record::<Self>(stage, client, reason);
+            conn.close(doq::PROTOCOL_ERROR, reason);
+            return None;
+        }
+        Some(Query {
+            stream,
+            wire,
+            token: None,
         })
     }
 
-    fn frame(head: &mut Vec<u8>, dns: &mut [u8], _max_age: u32) -> bool {
-        let Some(length) = doq::length_prefix(dns) else {
-            return false;
-        };
-        // Forced on every answer, so no path can send a non-zero ID.
-        if let Some(id) = dns.get_mut(..2) {
-            id.fill(0);
+    fn frame(wire: &[u8]) -> Vec<u8> {
+        // The writer that made it makes none that is longer than its length can say.
+        doq::message(wire).unwrap_or_default()
+    }
+
+    fn close(why: Ending) -> (u64, &'static str) {
+        match why {
+            Ending::Stopped => (doq::NO_ERROR, ""),
+            Ending::Overload => (doq::EXCESSIVE_LOAD, "Server resource limit exceeded"),
         }
-        head.extend_from_slice(&length);
-        true
     }
 }
 
-impl QuicService for Doq {
-    type Conn = Connection;
-    const NAME: &'static str = "doq";
+/// What RFC 9250 forbids in a query, as the stream already pairs it with its answer and QUIC keeps
+/// the connection.
+fn violation(query: &[u8]) -> Option<(&'static str, &'static str)> {
+    let detail = if query[..2] != [0, 0] {
+        "DNS message ID over QUIC must be zero"
+    } else if carries_keepalive(query) == Some(true) {
+        "edns-tcp-keepalive is not allowed over QUIC"
+    } else {
+        return None;
+    };
+    Some(("doq_protocol_error", detail))
+}
 
-    fn dispatch(&self, conn: &mut Connection, intake: &mut Intake<'_, Self>) {
-        while conn.next_reset().is_some() {}
-        while let Some((stream_id, query)) = conn.next_stream_request() {
-            let job = QueryJob {
-                conn_key: intake.key(),
-                epoch: intake.epoch(),
-                stream_id,
-                query,
-                peer: intake.peer(),
-                transport: RtTransport::DoQ,
-                auth_identity: conn.client_auth_identity().cloned(),
-                token: None,
-                charge: intake.charge(),
-            };
-            if !intake.submit(conn, job) {
-                return;
+/// None when the query cannot be read as far as its EDNS options.
+fn carries_keepalive(query: &[u8]) -> Option<bool> {
+    let count = |at| usize::from(u16::from_be_bytes([query[at], query[at + 1]]));
+    let mut pos = skip_questions(query)?;
+    for _ in 0..count(6) + count(8) + count(10) {
+        let record = record_at(query, pos)?;
+        pos = record.end;
+        if record.rtype != RecordType::OPT {
+            continue;
+        }
+        let mut options = record.rdata;
+        while !options.is_empty() {
+            let (&[c0, c1, l0, l1], rest) = options.split_first_chunk()?;
+            if u16::from_be_bytes([c0, c1]) == EDNS_TCP_KEEPALIVE {
+                return Some(true);
             }
+            options = rest.get(usize::from(u16::from_be_bytes([l0, l1]))..)?;
         }
     }
-
-    fn send_answer(
-        conn: &mut Connection,
-        stream_id: u64,
-        answer: Vec<u8>,
-    ) -> Result<(), QuicError> {
-        conn.send_stream_owned(stream_id, answer, true)
-    }
-
-    /// RFC 9250 makes a query that breaks its rules fatal to the connection.
-    fn refuse(conn: &mut Connection, _: u64, reason: &'static str) -> Result<(), QuicError> {
-        conn.close(doq::PROTOCOL_ERROR, reason);
-        Ok(())
-    }
-
-    /// A query the server chose not to answer is no internal error, so its stream ends with
-    /// DOQ_UNSPECIFIED_ERROR.
-    fn cancel(conn: &mut Connection, stream_id: u64) -> Result<(), QuicError> {
-        conn.reset_stream(stream_id, doq::UNSPECIFIED_ERROR)
-    }
-
-    fn abandon(conn: &mut Connection, why: Abandon) {
-        let (code, reason) = match why {
-            Abandon::Shutdown => (doq::NO_ERROR, ""),
-            Abandon::Internal => (doq::INTERNAL_ERROR, "Could not send a DNS response"),
-            Abandon::ExcessiveLoad => (doq::EXCESSIVE_LOAD, "Server resource limit exceeded"),
-        };
-        conn.close(code, reason);
-    }
+    Some(false)
 }
 
 #[cfg(test)]

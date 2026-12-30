@@ -9,7 +9,7 @@ use super::oblivious::{
     route_oblivious, route_ohttp, Oblivious, ObliviousHttp, Route, ODOH_CONFIGS_PATH,
     OHTTP_GATEWAY_PATH,
 };
-use super::target::{get_dns_param, match_doh_path};
+use super::target::{get_dns_param, match_doh_path, path_of};
 use super::web::{extend_body, relayed, serves_dns, web_request, NotRelayed, Web};
 use super::{AppResponse, Media, MAX_DNS_MESSAGE, STATUS_BAD_REQUEST};
 use crate::Fields;
@@ -129,10 +129,6 @@ impl Errand {
     }
 }
 
-pub(super) fn path_of(target: &[u8]) -> &[u8] {
-    target.split(|&b| b == b'?').next().unwrap_or(b"")
-}
-
 /// Whether a request is for the web server of `site`.
 pub(super) fn is_for_web(
     site: &impl Site,
@@ -150,7 +146,7 @@ pub(super) fn target_to_keep<'t>(
     target: &'t [u8],
     media: Option<Media>,
 ) -> &'t [u8] {
-    let plain = || match_doh_path(path_of(target), site.doh_path()) == Some(None);
+    let plain = || match_doh_path(target, site.doh_path()) == Some(None);
     if media == Some(Media::Dns) && plain() {
         &[]
     } else {
@@ -174,7 +170,7 @@ pub(super) fn ask<'s, S: Site>(
         let refused = errand.run(site.doh_path(), None, None);
         return refused.map_or(Reply::Silent, Reply::Http);
     }
-    let token = match match_doh_path(path_of(target), site.doh_path()) {
+    let token = match match_doh_path(target, site.doh_path()) {
         Some(token) => token,
         None if target.is_empty() => None,
         None => return Reply::Status("404"),

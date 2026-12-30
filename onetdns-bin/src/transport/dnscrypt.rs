@@ -16,11 +16,13 @@ use onetdns_dnscrypt::server::{Handler, Local};
 use onetdns_dnscrypt::Provider;
 use onetdns_proto::{Message, Writer};
 use onetdns_runtime::stream::StreamListener;
-use onetdns_runtime::{Datagram, Handler as _, Now, RequestCtx, Transport, WireDisposition};
+use onetdns_runtime::{
+    worker_count, Datagram, Handler as _, Now, RequestCtx, Transport, WireDisposition,
+};
 
 use super::{
-    forget_listener, listener_open_error, load_or_create_key_seed, open_when_free, qworker,
-    KeyFileError, ListenerSet,
+    forget_listener, listener_open_error, load_or_create_key_seed, open_when_free, KeyFileError,
+    ListenerSet,
 };
 use crate::generation::handoff::{ListeningSocket, SocketPool, SocketRole};
 use crate::native::NativeServer;
@@ -66,8 +68,8 @@ pub(crate) fn reconcile_dnscrypt(
     } else {
         String::new()
     };
-    let workers = qworker::base_workers(0);
-    let loops = qworker::base_workers(cfg.workers);
+    let workers = worker_count(0);
+    let loops = worker_count(cfg.workers);
     let wanted: Vec<(String, SocketAddr)> = cfg
         .listen_dnscrypt
         .iter()

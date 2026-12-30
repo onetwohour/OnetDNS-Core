@@ -41,7 +41,7 @@ fn impatient() -> Arc<NativeServer> {
 fn met() -> (TestSession, TlsConnection, Arc<Taking>) {
     let lane = Arc::new(Taking::default());
     let mut session = session_with(certificate(), Dot, lane.clone());
-    session.move_to(3);
+    session.queries.move_to(3);
     let client = client_handshake(&mut session, client_config()).unwrap();
     (session, client, lane)
 }
@@ -70,21 +70,21 @@ fn answered(session: &mut TestSession, client: &mut TlsConnection) -> Vec<u8> {
 #[test]
 fn a_handshake_waits_for_its_turn_and_each_flight_has_its_own_time() {
     let mut session = session_with(certificate(), Dot, handler());
-    session.turn = false;
+    session.queries.turn = false;
     assert!(client_handshake(&mut session, client_config()).is_err());
     assert_eq!((session.next, session.out.len()), (Next::Handshake, 0));
-    let by = session.at(0) + MESSAGE_DEADLINE;
+    let by = session.queries.at(0) + MESSAGE_DEADLINE;
     assert_eq!(session.session.deadline(), Some(by));
-    session.turn = true;
-    session.move_to(5);
+    session.queries.turn = true;
+    session.queries.move_to(5);
     session.receive(b"");
     assert!(!session.out.is_empty());
-    let by = session.at(5) + MESSAGE_DEADLINE;
+    let by = session.queries.at(5) + MESSAGE_DEADLINE;
     assert_eq!(session.session.deadline(), Some(by));
 
     let (session, ..) = met();
     assert_eq!(session.session.deadline(), None);
-    assert_eq!(session.idle(), (false, session.at(3)));
+    assert_eq!(session.queries.idle(), (false, session.queries.at(3)));
 }
 
 #[test]
@@ -92,11 +92,11 @@ fn a_record_has_until_its_deadline_to_be_whole() {
     let (mut session, mut client, lane) = met();
     lane.room.store(1, Ordering::Relaxed);
     let record = sealed(&mut client, &framed(1, "a.test", RecordType::A));
-    session.move_to(4);
+    session.queries.move_to(4);
     session.receive(&record[..7]);
-    let by = session.at(4) + MESSAGE_DEADLINE;
+    let by = session.queries.at(4) + MESSAGE_DEADLINE;
     assert_eq!(session.session.deadline(), Some(by));
-    session.move_to(5);
+    session.queries.move_to(5);
     session.receive(&record[7..]);
     assert_eq!(session.session.deadline(), None);
     assert_eq!(answered(&mut session, &mut client), [1]);
@@ -111,7 +111,7 @@ fn queries_without_room_wait_in_their_order() {
     records.extend_from_slice(&last[..7]);
     assert_eq!(session.receive(&records), Next::Room);
     assert!(session.session.held() > 0);
-    session.move_to(5);
+    session.queries.move_to(5);
     lane.room.store(1, Ordering::Relaxed);
     assert_eq!(session.receive(b""), Next::Room);
     assert_eq!(answered(&mut session, &mut client), [1]);
@@ -119,7 +119,7 @@ fn queries_without_room_wait_in_their_order() {
     assert_eq!(session.receive(b""), Next::Input);
     assert_eq!(answered(&mut session, &mut client), [2, 3]);
     assert_eq!(session.session.held(), 0);
-    let by = session.at(5) + MESSAGE_DEADLINE;
+    let by = session.queries.at(5) + MESSAGE_DEADLINE;
     assert_eq!(session.session.deadline(), Some(by));
     session.receive(&last[7..]);
     assert_eq!(answered(&mut session, &mut client), [4]);

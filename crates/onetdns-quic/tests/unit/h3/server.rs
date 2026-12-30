@@ -4,8 +4,9 @@ use crate::h3::testing::{
     fresh, h3_pair, h3_pair_with_server_tp, h3_params, pump_h3, request_without_path,
     send_second_control_stream,
 };
-use crate::h3::H3Response;
+use crate::h3::{H3Error, H3Response, H3_REQUEST_CANCELLED};
 use crate::params::TransportParams;
+use crate::qpack;
 
 impl H3Connection {
     /// Every request [`H3Connection::next_request`] would give, as (stream, DNS query).
@@ -79,65 +80,47 @@ fn unfinished_requests_count_against_the_window() {
 }
 
 #[test]
-/// The request it came in takes part of the room too, so a short header list on a long body may not
-/// fit either.
+/// The room holds what the list takes beyond a DNS message, and the request it came in too.
 fn a_request_whose_header_list_outgrows_the_room_is_rejected_unprocessed() {
     let (mut client, mut server) = h3_pair();
     pump_h3(&mut client, &mut server);
-    let request = |pad: &[u8], body: &[u8]| {
-        encode_message(
-            &[
-                (b":method", b"POST"),
-                (b":scheme", b"https"),
-                (b":authority", b"dns.example"),
-                (b":path", b"/dns-query"),
-                (b"content-type", b"application/dns-message"),
-                (b"x-pad", pad),
-            ],
-            body,
-        )
-    };
-    let long_head = request(&[b'a'; 4000], b"\x00\x00 query");
-    let long_body = request(b"a", &[0; 900]);
-    for (id, request, room) in [
-        (0, &long_head, 1000),
-        (4, &long_body, 1000),
-        (8, &long_head, usize::MAX),
-    ] {
-        client.conn_mut().send_stream(id, request, true).unwrap();
+    let mut section = Vec::new();
+    let head: [(&[u8], &[u8]); 5] = [
+        (b":method", b"POST"),
+        (b":scheme", b"https"),
+        (b":authority", b"dns.example"),
+        (b":path", b"/dns-query"),
+        (b"content-type", b"application/dns-message"),
+    ];
+    qpack::encode_field_section(&mut section, &head);
+    // Each byte names a line of the static table 69 bytes long.
+    section.extend([0xc0 | 58; 1000]);
+    let mut list = Fields::default();
+    qpack::decode(&section, &mut list, |_| true).unwrap();
+    let excess = list.retained_bytes() - MAX_DNS_MESSAGE;
+    let mut request = Vec::new();
+    encode_frame(&mut request, FRAME_HEADERS, &section);
+    encode_frame(&mut request, FRAME_DATA, b"\x00\x00 query");
+
+    for (sent, short, taken) in [(0, 1, false), (4, 0, true)] {
+        client.conn_mut().send_stream(sent, &request, true).unwrap();
         while let Some(dg) = client.take_datagram() {
-            server.recv_datagram(&mut dg.clone(), room).unwrap();
+            server.conn.recv_copy(&dg).unwrap();
         }
-        while let Some(dg) = server.take_datagram() {
-            client.conn_mut().recv_copy(&dg).unwrap();
-        }
+        let (id, data, fin) = server.conn.next_readable().unwrap();
+        assert_eq!((id, data.len(), fin), (sent, request.len(), true));
+        let ceiling = server.retained_payload_bytes() + data.capacity() + excess - short;
+        server.on_request(id, data, fin, ceiling).unwrap();
+        assert_eq!(server.take_requests().len(), usize::from(taken));
+    }
+    while let Some(dg) = server.take_datagram() {
+        client.conn_mut().recv_copy(&dg).unwrap();
     }
     assert_eq!(
         client.conn_mut().take_resets(),
-        vec![(0, H3_REQUEST_REJECTED), (4, H3_REQUEST_REJECTED)]
+        vec![(0, H3_REQUEST_REJECTED)]
     );
-    assert_eq!(
-        server.take_requests(),
-        vec![(8, b"\x00\x00 query".to_vec())]
-    );
-    assert!(!server.is_closed());
-}
-
-#[test]
-fn a_rejected_header_list_gives_its_buffer_back() {
-    let (mut client, mut server) = h3_pair();
-    pump_h3(&mut client, &mut server);
-    let mut request = Vec::new();
-    // Each byte names a whole line of the static table.
-    let mut section = vec![0, 0];
-    section.extend([0xc0 | 20; 2000]);
-    encode_frame(&mut request, FRAME_HEADERS, &section);
-    client.conn_mut().send_stream(0, &request, true).unwrap();
-    while let Some(dg) = client.take_datagram() {
-        server.recv_datagram(&mut dg.clone(), 1000).unwrap();
-    }
-    assert_eq!(server.head.retained_bytes(), 0);
-    assert!(server.take_requests().is_empty());
+    assert!(!server.conn().is_closed());
 }
 
 #[test]
@@ -275,7 +258,7 @@ fn malformed_request_receives_immediate_bad_request_response() {
         client.take_responses(),
         vec![(stream, H3Response::NotDns(400))]
     );
-    assert!(!server.is_closed());
+    assert!(!server.conn().is_closed());
 }
 
 #[test]
@@ -298,7 +281,7 @@ fn stopped_request_stream_fails_alone() {
         server.send_response(cancelled, b"\x00\x00 late", 60),
         Err(QuicError::StreamClosed)
     );
-    assert!(!server.is_closed());
+    assert!(!server.conn().is_closed());
 
     let next = client
         .send_request("dns.example", "/dns-query", b"\x00\x00 next")
@@ -347,7 +330,7 @@ fn go_away_names_the_first_request_not_seen() {
         client.take_responses(),
         vec![(kept, fresh(b"\x00\x00 kept"))]
     );
-    assert!(!client.conn().is_closed() && !server.is_closed());
+    assert!(!client.conn().is_closed() && !server.conn().is_closed());
 }
 
 #[test]
@@ -392,7 +375,7 @@ fn immediate_status_to_a_stopped_stream_keeps_the_connection() {
         .unwrap();
     pump_h3(&mut client, &mut server);
 
-    assert!(!server.is_closed());
+    assert!(!server.conn().is_closed());
     assert!(server.take_requests().is_empty());
 }
 
@@ -410,7 +393,7 @@ fn stopped_control_stream_is_a_connection_error() {
     }
     assert_eq!(server.go_away(), Err(H3Error::ClosedCriticalStream.into()));
     assert!(
-        server.is_closed(),
+        server.conn().is_closed(),
         "필수 스트림이 닫혔는데 연결을 닫지 않았습니다"
     );
     while let Some(dg) = server.take_datagram() {
@@ -476,7 +459,7 @@ fn http3_connection_error_reaches_the_peer() {
         Some(H3Error::StreamCreation.into()),
         "두 번째 제어 스트림을 받아들였습니다"
     );
-    assert!(server.is_closed());
+    assert!(server.conn().is_closed());
 
     while let Some(dg) = server.take_datagram() {
         client.conn_mut().recv_copy(&dg).unwrap();

@@ -7,9 +7,12 @@ publish = false
 [dependencies]
 onetdns-core = { path = "../../crates/onetdns-core" }
 onetdns-proto = { path = "../../crates/onetdns-proto" }
+onetdns-quic = { path = "../../crates/onetdns-quic" }
+onetdns-tls = { path = "../../crates/onetdns-tls" }
 
 [dev-dependencies]
 onetdns-core = { path = "../../crates/onetdns-core", features = ["test-scratch"] }
+onetdns-transport = { path = "../../crates/onetdns-transport" }
 
 [profile.release]
 opt-level = 3

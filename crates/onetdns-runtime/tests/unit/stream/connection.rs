@@ -1,15 +1,19 @@
 use std::cell::RefCell;
-use std::net::TcpListener;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 
+use onetdns_core::admission::Socket;
+use onetdns_core::tcp::DRAIN_IDLE;
 use onetdns_core::workers::Pool;
 use onetdns_core::IpNet;
+use onetdns_proto::wire::MAX_DNS_WIRE_LEN;
 
-use super::super::fallback::Resolve;
-use super::super::inbox::{Event, Inbox};
-use super::super::{PlainDns, Service};
 use super::*;
+use crate::stream::fallback::Resolve;
+use crate::stream::inbox::{Event, Inbox};
+use crate::stream::{PlainDns, Service, MESSAGE_DEADLINE};
 use crate::testing::{
     framed, query_wire, seen, v2_ipv4, wait_until, Commands, Finish, Script, LOOPBACK,
 };
@@ -28,6 +32,21 @@ struct Driven<'a, 'b> {
 }
 
 impl Driven<'_, '_> {
+    fn tcp(&mut self) -> &mut Tcp {
+        match &mut self.connection.link {
+            Link::Tcp(tcp) => tcp,
+            Link::Udp(_) => unreachable!(),
+        }
+    }
+
+    fn receive(&mut self, input: &mut [u8]) -> Option<usize> {
+        let Link::Tcp(tcp) = &mut self.connection.link else {
+            unreachable!();
+        };
+        let common = &mut self.connection.common;
+        tcp.receive(common, input, Turn::ORDINARY, self.engine, self.cx)
+    }
+
     fn at(&self, seconds: u64) -> Instant {
         self.start + Duration::from_secs(seconds)
     }
@@ -35,7 +54,7 @@ impl Driven<'_, '_> {
     fn read(&mut self, bytes: &[u8], seconds: u64) -> bool {
         self.client.write_all(bytes).unwrap();
         let mut input = vec![0; bytes.len()];
-        while self.connection.stream.peek(&mut input).unwrap() < bytes.len() {}
+        while self.tcp().stream.peek(&mut input).unwrap() < bytes.len() {}
         self.cx.now.instant = self.at(seconds);
         self.connection.read(&mut input, self.engine, self.cx) && self.connection.settle(self.cx)
     }
@@ -60,15 +79,16 @@ fn driven_by(service: impl Service, test: impl FnOnce(Driven<'_, '_>)) {
     let (stream, peer) = listener.accept().unwrap();
     let now = Now::read();
     let connections = Arc::new(ConnectionLimiter::new(1, || usize::MAX));
-    let service = Box::new(service);
     let session = service.open(peer).unwrap();
+    let [open, left] = [(); 2].map(|()| mpsc::channel().0);
+    let listener = Listener::new(service.transport(), service.idle_timeout(), open, left);
     let accepted = Accepted {
         stream,
         peer,
-        place: connections.try_acquire().unwrap(),
-        listener: Arc::new(Listener::new(service, mpsc::channel().0, mpsc::channel().0)),
+        place: connections.try_acquire(Socket::Own).unwrap(),
+        listener: Arc::new(listener),
     };
-    let connection = Connection::new(accepted, session, Tag::default(), now.instant);
+    let connection = Connection::over_tcp(accepted, session, Tag::default(), now.instant);
     let script = Arc::new(Script::new(Finish::Never));
     let resolve = Resolve {
         handler: script.clone(),
@@ -85,6 +105,7 @@ fn driven_by(service: impl Service, test: impl FnOnce(Driven<'_, '_>)) {
         fallbacks: &fallbacks,
         connections: &connections,
         out: Vec::new(),
+        outgoing: Outgoing::default(),
         now,
         idle: Some(IDLE),
     };
@@ -125,7 +146,7 @@ fn a_header_that_trickles_in_earns_no_time() {
     driven(loopback_proxies(), |mut driven| {
         let header = v2_ipv4(100);
         for (second, piece) in (1..).zip(header.chunks(30)) {
-            assert_eq!(driven.connection.session.deadline().is_some(), second > 1);
+            assert_eq!(driven.tcp().session.deadline().is_some(), second > 1);
             assert!(driven.read(piece, second));
             if 30 * second < header.len() as u64 {
                 assert_eq!(driven.due(), Some(driven.at(1) + MESSAGE_DEADLINE));
@@ -140,7 +161,7 @@ fn a_stalled_header_ends_when_the_server_stops() {
     driven(loopback_proxies(), |mut driven| {
         assert!(driven.read(b"PROXY TCP4 192.0.2.7", 1));
         assert_eq!(driven.due(), Some(driven.at(1) + MESSAGE_DEADLINE));
-        let stopped = &driven.connection.listener.stopped;
+        let stopped = &driven.connection.common.listener.stopped;
         stopped.set(driven.at(2)).unwrap();
         assert_eq!(driven.due(), Some(driven.at(2) + DRAIN_LIMIT));
     });
@@ -149,7 +170,7 @@ fn a_stalled_header_ends_when_the_server_stops() {
 #[test]
 fn an_idle_connection_closes_sooner_once_the_server_stops() {
     driven(None, |driven| {
-        let stopped = &driven.connection.listener.stopped;
+        let stopped = &driven.connection.common.listener.stopped;
         stopped.set(driven.at(2)).unwrap();
         assert_eq!(driven.due(), Some(driven.at(0) + DRAIN_IDLE));
     });
@@ -169,7 +190,7 @@ fn what_asks_nothing_does_not_keep_a_connection_open() {
             close: false,
         };
         driven.connection.answer(5, b"", answered, driven.at(7));
-        driven.connection.out.clear();
+        driven.tcp().out.clear();
         assert_eq!(driven.due(), Some(driven.at(7) + IDLE));
     });
 }
@@ -189,7 +210,7 @@ fn a_connection_that_waits_for_the_server_is_not_due() {
     driven(None, |mut driven| {
         driven.script.room.store(0, Ordering::SeqCst);
         assert!(driven.read(&framed(&query_wire(1, "miss.example")), 1));
-        assert!(driven.connection.wants_room());
+        assert!(driven.connection.waits_for(Next::Room));
         assert_eq!(driven.due(), None);
 
         driven.script.room.store(1, Ordering::SeqCst);
@@ -199,7 +220,7 @@ fn a_connection_that_waits_for_the_server_is_not_due() {
             handshake: false,
         };
         assert!(driven.connection.resume(turn, driven.engine, driven.cx));
-        assert!(!driven.connection.wants_room());
+        assert!(!driven.connection.waits_for(Next::Room));
         assert_eq!(driven.due(), None);
         let received = [(1, driven.at(1))];
         assert_eq!(
@@ -212,31 +233,27 @@ fn a_connection_that_waits_for_the_server_is_not_due() {
 
 #[test]
 fn no_more_is_asked_once_the_output_holds_the_longest_message() {
-    driven(None, |driven| {
-        driven.connection.stream.set_nonblocking(true).unwrap();
+    driven(None, |mut driven| {
+        driven.tcp().stream.set_nonblocking(true).unwrap();
         let mut packet = query_wire(1, "hit.example");
         packet.resize(MAX_DNS_WIRE_LEN, 0);
         let query = framed(&packet);
         let mut input = [&query[..], &query[..]].concat();
-        let mut connection = driven.connection;
-        let used = connection.receive(&mut input, Turn::ORDINARY, driven.engine, driven.cx);
-        assert_eq!(used, Some(query.len()));
-        assert_eq!(connection.next, Next::Output);
+        assert_eq!(driven.receive(&mut input), Some(query.len()));
+        assert_eq!(driven.connection.common.next, Next::Output);
     });
 }
 
 #[test]
 fn what_the_socket_has_no_room_for_gets_a_deadline() {
     driven(None, |mut driven| {
-        driven.connection.stream.set_nonblocking(true).unwrap();
+        driven.tcp().stream.set_nonblocking(true).unwrap();
         let mut packet = query_wire(1, "hit.example");
         packet.resize(MAX_DNS_WIRE_LEN, 0);
         let mut query = framed(&packet);
         driven.cx.now.instant = driven.at(3);
-        let connection = &mut driven.connection;
-        while connection.out.is_empty() {
-            let used = connection.receive(&mut query, Turn::ORDINARY, driven.engine, driven.cx);
-            assert_eq!(used, Some(query.len()));
+        while driven.tcp().out.is_empty() {
+            assert_eq!(driven.receive(&mut query), Some(query.len()));
         }
         assert_eq!(driven.due(), Some(driven.at(3) + MESSAGE_DEADLINE));
     });
@@ -245,26 +262,27 @@ fn what_the_socket_has_no_room_for_gets_a_deadline() {
 #[test]
 fn a_client_earns_time_with_the_answers_it_takes() {
     driven(None, |mut driven| {
-        driven.connection.stream.set_nonblocking(true).unwrap();
+        driven.tcp().stream.set_nonblocking(true).unwrap();
         let (more, _left) = mpsc::channel();
         let mut waiting = 0;
         while waiting < 10 {
             let (then, now) = (Then::More(more.clone()), driven.at(0));
             driven.connection.answer(0, &[0; 60_000], then, now);
             assert!(driven.send(0));
-            waiting += usize::from(!driven.connection.out.is_empty());
+            waiting += usize::from(!driven.tcp().out.is_empty());
         }
         let from_start = driven.at(0) + MESSAGE_DEADLINE;
         assert!(driven.send(5));
         assert_eq!(driven.due(), Some(from_start));
 
         let take_some = |driven: &mut Driven<'_, '_>, second| {
-            let sent = driven.connection.sent;
-            while driven.connection.sent == sent && !driven.connection.out.is_empty() {
+            let sent = driven.tcp().sent;
+            while driven.tcp().sent == sent && !driven.tcp().out.is_empty() {
                 driven.client.read_exact(&mut [0; 10_000]).unwrap();
                 assert!(driven.send(second));
             }
-            driven.due().filter(|_| !driven.connection.out.is_empty())
+            let left = !driven.tcp().out.is_empty();
+            driven.due().filter(|_| left)
         };
         // None on Windows, which takes the rest at once when it has room.
         let Some(due) = take_some(&mut driven, 0) else {
@@ -341,22 +359,14 @@ fn what_the_pool_cannot_take_costs_no_memory() {
 
 #[test]
 fn a_connection_goes_on_only_once_its_output_has_left() {
-    driven(None, |driven| {
-        let mut connection = driven.connection;
-        for (at, next) in [Next::Room, Next::Handshake, Next::Leave]
-            .into_iter()
-            .enumerate()
-        {
-            connection.next = next;
+    driven(None, |mut driven| {
+        let all = [Next::Room, Next::Handshake, Next::Leave];
+        for next in all {
+            driven.connection.common.next = next;
             for (out, goes_on) in [(&b"rest"[..], false), (b"", true)] {
-                connection.out = out.to_vec();
-                let mut wants = [false; 3];
-                wants[at] = goes_on;
-                let found = [
-                    connection.wants_room(),
-                    connection.wants_handshake(),
-                    connection.wants_to_leave(),
-                ];
+                driven.tcp().out = out.to_vec();
+                let wants = all.map(|other| goes_on && other == next);
+                let found = all.map(|other| driven.connection.waits_for(other));
                 assert_eq!(found, wants, "{next:?}");
             }
         }
@@ -367,8 +377,9 @@ fn a_connection_goes_on_only_once_its_output_has_left() {
 fn a_client_that_waits_for_its_handshake_keeps_its_deadline() {
     driven_by(Commands::default(), |mut driven| {
         assert!(driven.read(b"dh", 1));
-        assert!(driven.connection.wants_handshake());
-        assert_eq!(driven.due(), driven.connection.session.deadline());
+        assert!(driven.connection.waits_for(Next::Handshake));
+        let by = driven.tcp().session.deadline();
+        assert_eq!(driven.due(), by);
     });
 }
 
@@ -377,13 +388,13 @@ fn a_connection_that_has_ended_keeps_no_input_and_hears_of_no_stop() {
     driven_by(Commands::default(), |mut driven| {
         let at = driven.at(9);
         driven.connection.stop(at);
-        assert_eq!(driven.connection.out, b"stop");
+        assert_eq!(driven.tcp().out, b"stop");
         assert_eq!(driven.due(), Some(at + MESSAGE_DEADLINE));
-        driven.connection.out.clear();
+        driven.tcp().out.clear();
         assert!(driven.read(b"pxrest", 1));
-        assert!(driven.connection.unread.is_empty());
+        assert!(driven.tcp().unread.is_empty());
         driven.connection.stop(at);
-        assert!(driven.connection.out.is_empty());
+        assert!(driven.tcp().out.is_empty());
     });
 }
 
@@ -391,7 +402,7 @@ fn a_connection_that_has_ended_keeps_no_input_and_hears_of_no_stop() {
 fn the_last_word_does_not_go_into_an_unfinished_answer() {
     for (left, word) in [(&b""[..], &b"bye"[..]), (b"rest", b"")] {
         driven_by(Commands::default(), |mut driven| {
-            driven.connection.out.extend_from_slice(left);
+            driven.tcp().out.extend_from_slice(left);
             drop(driven.connection.close(driven.cx));
             let mut received = Vec::new();
             driven.client.read_to_end(&mut received).unwrap();

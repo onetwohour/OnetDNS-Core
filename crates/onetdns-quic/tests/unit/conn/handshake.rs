@@ -1,7 +1,7 @@
 use super::*;
 use std::sync::Arc;
 
-use onetdns_tls::ServerConfig;
+use onetdns_tls::{ClientConfig, ServerConfig};
 
 use crate::conn::close::PeerClose;
 use crate::conn::error::CRYPTO_BUFFER_EXCEEDED;
@@ -599,6 +599,89 @@ fn a_hello_retry_request_refuses_early_data_at_once() {
         server.take_stream_requests(),
         [(0, before.to_vec()), (4, after.to_vec())]
     );
+}
+
+#[test]
+/// The hello that answers a HelloRetryRequest costs the handshake, and waits as the first does.
+fn each_held_hello_waits_until_it_is_answered() {
+    for (send_key_share, hellos) in [(true, 1), (false, 2)] {
+        let mut server = Connection::new_server(
+            server_cfg(vec![b"doq".to_vec()]),
+            b"SERVERID".to_vec(),
+            TransportParams::server_defaults(),
+        );
+        server.hold_hellos();
+        let cfg = ClientConfig {
+            send_key_share,
+            ..client_cfg(vec![b"doq".to_vec()])
+        };
+        let mut client = Connection::new_client(
+            cfg,
+            b"INITDCID".to_vec(),
+            b"CLIENTID".to_vec(),
+            TransportParams::server_defaults(),
+        )
+        .unwrap();
+        assert!(!server.has_hello(), "오지 않은 hello 가 있다고 했습니다");
+        for _ in 0..hellos {
+            pump(&mut client, &mut server);
+            assert!(server.has_hello(), "온 hello 가 기다리지 않습니다");
+            assert!(!client.is_handshake_complete());
+            server.answer_hello().unwrap();
+            assert!(!server.has_hello(), "답한 hello 가 남았습니다");
+        }
+        pump(&mut client, &mut server);
+        assert!(client.is_handshake_complete() && server.is_handshake_complete());
+        assert!(!server.has_hello());
+    }
+}
+
+#[test]
+fn a_closed_connection_has_no_hello_to_answer() {
+    let mut server = Connection::new_server(
+        server_cfg(vec![b"doq".to_vec()]),
+        b"SERVERID".to_vec(),
+        TransportParams::server_defaults(),
+    );
+    server.hold_hellos();
+    let mut client = Connection::new_client(
+        client_cfg(vec![b"doq".to_vec()]),
+        b"INITDCID".to_vec(),
+        b"CLIENTID".to_vec(),
+        TransportParams::server_defaults(),
+    )
+    .unwrap();
+    pump(&mut client, &mut server);
+    assert!(server.has_hello());
+    server.close(0, "");
+    assert!(!server.has_hello());
+}
+
+#[test]
+fn a_held_hello_the_server_cannot_answer_closes_the_connection() {
+    let mut server = Connection::new_server(
+        server_cfg(vec![b"doq".to_vec()]),
+        b"SERVERID".to_vec(),
+        TransportParams::server_defaults(),
+    );
+    server.hold_hellos();
+    let mut client = Connection::new_client(
+        client_cfg(vec![b"other".to_vec()]),
+        b"INITDCID".to_vec(),
+        b"CLIENTID".to_vec(),
+        TransportParams::server_defaults(),
+    )
+    .unwrap();
+    pump(&mut client, &mut server);
+    assert!(!server.is_closed());
+    assert_eq!(
+        server.answer_hello(),
+        Err(QuicError::Tls(TlsError::NoApplicationProtocol))
+    );
+    assert!(server.is_closed() && !server.has_hello());
+    pump(&mut client, &mut server);
+    let close = client.peer_close().expect("종료 사유가 오지 않았습니다");
+    assert_eq!(close.error_code, 0x100 + 120);
 }
 
 #[test]

@@ -963,7 +963,6 @@ impl Generation {
     ) -> RestartHook {
         let set = listeners.clone();
         let slots = self.slots.tls.clone();
-        let sd = self.shutdown.clone();
         let registry = self.slots.listener_reg.clone();
         let path = self.config_path.clone();
         let tracker = self.service_cleanup.tracker();
@@ -978,7 +977,6 @@ impl Generation {
                 &set,
                 &handler,
                 &slots,
-                &sd,
                 &registry,
                 path.as_deref(),
                 &lookup,

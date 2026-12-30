@@ -4,25 +4,66 @@ fn ip(s: &str) -> IpAddr {
     s.parse().unwrap()
 }
 
+/// What a limiter that lets in one more connection with this socket still lacks.
+fn lack(limiter: &Arc<ConnectionLimiter>, socket: Socket) -> Option<Lack> {
+    limiter.try_acquire(socket).err()
+}
+
 #[test]
-fn a_full_limiter_refuses_until_a_connection_closes() {
+fn connections_with_sockets_of_their_own_are_as_many_as_the_descriptors() {
     let limiter = Arc::new(ConnectionLimiter::new(2, || usize::MAX));
-    let first = limiter.try_acquire().unwrap();
-    let second = limiter.try_acquire().unwrap();
-    assert!(limiter.try_acquire().is_none(), "한도를 넘겨 받았습니다");
+    let [first, _second] = [Socket::Own; 2].map(|own| limiter.try_acquire(own).unwrap());
+    assert_eq!(lack(&limiter, Socket::Own), Some(Lack::Descriptors));
+    assert_eq!(lack(&limiter, Socket::Shared), None);
 
     drop(first);
-    assert!(
-        limiter.try_acquire().is_some(),
-        "닫힌 연결의 자리를 돌려받지 못했습니다"
+    assert_eq!(
+        lack(&limiter, Socket::Own),
+        None,
+        "닫힌 연결의 디스크립터를 돌려받지 못했습니다"
     );
-    drop(second);
+}
+
+#[test]
+fn a_connection_refused_for_memory_keeps_no_descriptor() {
+    let limiter = Arc::new(ConnectionLimiter::new(2, || CONNECTION_BYTES));
+    let first = limiter.try_acquire(Socket::Own).unwrap();
+    for _ in 0..2 {
+        assert_eq!(lack(&limiter, Socket::Own), Some(Lack::Memory));
+        assert_eq!(lack(&limiter, Socket::Shared), Some(Lack::Memory));
+    }
+    drop(first);
+    assert_eq!(lack(&limiter, Socket::Own), None);
+}
+
+#[test]
+fn a_place_passed_on_takes_or_returns_a_descriptor() {
+    let limiter = Arc::new(ConnectionLimiter::new(1, || 2 * CONNECTION_BYTES));
+    let own = limiter.try_acquire(Socket::Own).unwrap();
+    let shared = limiter.try_acquire(Socket::Shared).unwrap();
+    assert!(
+        shared.pass_on(Socket::Own).is_none(),
+        "남지 않은 디스크립터를 주었습니다"
+    );
+    let shared = limiter
+        .try_acquire(Socket::Shared)
+        .expect("넘기지 못한 자리를 잃었습니다");
+
+    let own = own.pass_on(Socket::Own).unwrap();
+    let was_own = own.pass_on(Socket::Shared).unwrap();
+    let was_shared = shared.pass_on(Socket::Own).unwrap();
+    assert_eq!(lack(&limiter, Socket::Shared), Some(Lack::Memory));
+    let left = || [&limiter.open, &limiter.sockets].map(|count| count.load(Ordering::Relaxed));
+    drop(was_own);
+    assert_eq!(left(), [1, 1]);
+    drop(was_shared);
+    assert_eq!(left(), [0, 0]);
 }
 
 #[test]
 fn connections_take_half_the_descriptor_limit() {
     assert_eq!(
-        ConnectionLimiter::default().max,
+        ConnectionLimiter::default().max_sockets,
         crate::udp::descriptor_limit() / 2
     );
 }
@@ -32,22 +73,24 @@ fn connections_give_back_the_memory_that_others_come_to_need() {
     static MEMORY: AtomicUsize = AtomicUsize::new(3 * CONNECTION_BYTES);
     let memory = || MEMORY.load(Ordering::Relaxed);
     let limiter = Arc::new(ConnectionLimiter::new(usize::MAX, memory));
-    let [first, second, _third] = [(); 3].map(|()| limiter.try_acquire().unwrap());
-    assert!(limiter.try_acquire().is_none() && !limiter.is_over());
+    let three = [Socket::Own, Socket::Shared, Socket::Own];
+    let [first, second, _third] = three.map(|socket| limiter.try_acquire(socket).unwrap());
+    assert_eq!(lack(&limiter, Socket::Own), Some(Lack::Memory));
+    assert!(!limiter.is_over());
 
     MEMORY.store(2 * CONNECTION_BYTES - 1, Ordering::Relaxed);
     assert!(limiter.is_over());
     drop(first);
     assert!(limiter.is_over());
     drop(second);
-    assert!(!limiter.is_over() && limiter.try_acquire().is_none());
+    assert!(!limiter.is_over());
+    assert_eq!(lack(&limiter, Socket::Own), Some(Lack::Memory));
 }
 
 #[test]
 fn connections_borrow_what_other_holders_leave() {
     use Holder::*;
     for holder in [
-        QuicConnections,
         Connections,
         ControlRequests,
         DohRequests,
@@ -61,7 +104,7 @@ fn connections_borrow_what_other_holders_leave() {
         assert_eq!(memory(), before - CONNECTION_BYTES, "{holder:?}");
     }
     let lent = memory() - OpenConnections.bytes();
-    assert_eq!(lent, 7 * OpenConnections.bytes());
+    assert_eq!(lent, 6 * OpenConnections.bytes());
 
     let contents = ConnectionLimiter::default().share();
     assert!(contents.resize(0, CONNECTION_BYTES));

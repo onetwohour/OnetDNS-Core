@@ -6,6 +6,8 @@ use std::io;
 use std::net::{SocketAddr, TcpListener, UdpSocket};
 use std::time::Duration;
 
+use onetdns_core::listen;
+
 /// Shorter wakes up for nothing and burns CPU.
 const MIN_POLL_INTERVAL: Duration = Duration::from_millis(1);
 
@@ -77,16 +79,15 @@ pub(crate) fn fan_out_udp(groups: &[UdpSocket], n: usize) -> io::Result<Vec<UdpS
 /// otherwise one. Port 0 does not use reuseport: each socket would get a different port.
 pub fn bind_udp(addr: SocketAddr, n: usize) -> io::Result<Vec<UdpSocket>> {
     #[cfg(target_os = "linux")]
-    {
-        if addr.port() != 0 {
-            if let Ok(socks) = linux::reuseport_udp(addr, udp_socket_groups(n)) {
-                return Ok(socks);
-            }
+    if addr.port() != 0 {
+        let group = (0..udp_socket_groups(n)).map(|_| listen::shared_udp(addr));
+        if let Ok(sockets) = group.collect() {
+            return Ok(sockets);
         }
     }
     #[cfg(not(target_os = "linux"))]
     let _ = n;
-    Ok(vec![onetdns_core::listen::udp(addr)?])
+    Ok(vec![listen::udp(addr)?])
 }
 
 /// The distinct sockets `n` threads accept from: one each in one SO_REUSEPORT group on Linux,
@@ -94,16 +95,112 @@ pub fn bind_udp(addr: SocketAddr, n: usize) -> io::Result<Vec<UdpSocket>> {
 /// UDP-style pinning problem.
 pub fn bind_tcp(addr: SocketAddr, n: usize) -> io::Result<Vec<TcpListener>> {
     #[cfg(target_os = "linux")]
-    {
-        if addr.port() != 0 {
-            if let Ok(ls) = linux::reuseport_tcp(addr, n) {
-                return Ok(ls);
-            }
+    if addr.port() != 0 {
+        if let Ok(sockets) = (0..n).map(|_| listen::shared_tcp(addr)).collect() {
+            return Ok(sockets);
         }
     }
     #[cfg(not(target_os = "linux"))]
     let _ = n;
-    Ok(vec![onetdns_core::listen::tcp(addr)?])
+    Ok(vec![listen::tcp(addr)?])
+}
+
+/// Fills `headers` from the first on. Returns how many datagrams came.
+///
+/// # Safety
+///
+/// What each header points to must be valid for writes, as long as the header says.
+#[cfg(target_os = "linux")]
+pub(crate) unsafe fn recv_many(
+    socket: &UdpSocket,
+    headers: &mut [libc::mmsghdr],
+    flags: libc::c_int,
+) -> io::Result<usize> {
+    use std::os::fd::AsRawFd;
+    // SAFETY: the count is that of `headers`, and the caller answers for what they point to.
+    let received = unsafe {
+        libc::recvmmsg(
+            socket.as_raw_fd(),
+            headers.as_mut_ptr(),
+            headers.len() as libc::c_uint,
+            flags as _,
+            std::ptr::null_mut(),
+        )
+    };
+    usize::try_from(received).map_err(|_| io::Error::last_os_error())
+}
+
+/// Waits for room in a full send buffer. `failed` gets the destination and the length of each
+/// datagram that could not leave.
+///
+/// # Safety
+///
+/// Each header must name a socket address and one part, both valid for reads.
+#[cfg(target_os = "linux")]
+pub(crate) unsafe fn send_many(
+    socket: &UdpSocket,
+    mut headers: &mut [libc::mmsghdr],
+    mut failed: impl FnMut(SocketAddr, usize, &io::Error),
+) {
+    use std::os::fd::AsRawFd;
+    while !headers.is_empty() {
+        // SAFETY: the count is that of `headers`, and the caller answers for what they point to.
+        let sent = unsafe {
+            libc::sendmmsg(
+                socket.as_raw_fd(),
+                headers.as_mut_ptr(),
+                headers.len() as libc::c_uint,
+                0,
+            )
+        };
+        let sent = usize::try_from(sent).unwrap_or_else(|_| {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                return 0;
+            }
+            let header = &headers[0].msg_hdr;
+            // SAFETY: the caller answers for both pointers.
+            let (name, part) = unsafe { (&*header.msg_name.cast(), &*header.msg_iov) };
+            if let Some(client) = onetdns_core::posix::address(name) {
+                failed(client, part.iov_len, &error);
+            }
+            1
+        });
+        headers = &mut headers[sent..];
+    }
+}
+
+/// `recv_from` that fails with `WouldBlock` instead of waiting. The socket stays blocking: its mode
+/// is shared by every handle to it, including that of a process it was handed to.
+#[cfg(all(unix, not(target_os = "linux")))]
+pub(crate) fn recv_from_now(socket: &UdpSocket, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+    use std::os::fd::AsRawFd;
+    // SAFETY: all-zero bytes are a valid sockaddr_storage.
+    let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+    // SAFETY: `buf` and `storage` outlive the call and their sizes are passed with them.
+    let received = unsafe {
+        libc::recvfrom(
+            socket.as_raw_fd(),
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+            libc::MSG_DONTWAIT,
+            (&mut storage as *mut libc::sockaddr_storage).cast(),
+            &mut len,
+        )
+    };
+    let received = usize::try_from(received).map_err(|_| io::Error::last_os_error())?;
+    let from = onetdns_core::posix::address(&storage)
+        .ok_or_else(|| io::Error::other("datagram from an address that is not IP"))?;
+    Ok((received, from))
+}
+
+#[cfg(windows)]
+pub(crate) fn recv_from_now(socket: &UdpSocket, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+    if !onetdns_core::poll::readable(socket, Duration::ZERO)? {
+        return Err(io::ErrorKind::WouldBlock.into());
+    }
+    socket.recv_from(buf)
 }
 
 /// Does nothing where unsupported. Linux pins with hard affinity and Windows only states a
@@ -116,144 +213,15 @@ pub fn pin_to_core(idx: usize) {
     let _ = windows::pin_to_core(idx);
 }
 
-/// Declares only the needed system calls instead of using libc; the constants are Linux ABI values.
 #[cfg(target_os = "linux")]
 mod linux {
-    use std::io;
-    use std::net::{SocketAddr, TcpListener, UdpSocket};
-    use std::os::raw::{c_int, c_void};
-    use std::os::unix::io::FromRawFd;
-
-    const AF_INET: c_int = 2;
-    const AF_INET6: c_int = 10;
-    const SOCK_STREAM: c_int = 1;
-    const SOCK_DGRAM: c_int = 2;
-    /// Sockets close on exec. Otherwise child processes and the new executable an update execs
-    /// inherit the listening sockets; the old socket, read by no one, stays in the SO_REUSEPORT
-    /// group after the new binary binds the same address, and queries the kernel sends to it
-    /// vanish. Setting it at creation keeps it from leaking to a child another thread spawns in
-    /// between.
-    const SOCK_CLOEXEC: c_int = 0o2_000_000;
-    const SOL_SOCKET: c_int = 1;
-    const SO_REUSEADDR: c_int = 2;
-    const SO_REUSEPORT: c_int = 15;
-    const IPPROTO_IPV6: c_int = 41;
-    const IPV6_V6ONLY: c_int = 26;
-
-    extern "C" {
-        fn socket(domain: c_int, ty: c_int, protocol: c_int) -> c_int;
-        fn setsockopt(
-            fd: c_int,
-            level: c_int,
-            optname: c_int,
-            optval: *const c_void,
-            optlen: u32,
-        ) -> c_int;
-        fn bind(fd: c_int, addr: *const c_void, len: u32) -> c_int;
-        fn listen(fd: c_int, backlog: c_int) -> c_int;
-        fn close(fd: c_int) -> c_int;
-        fn sched_getaffinity(pid: c_int, cpusetsize: usize, mask: *mut u64) -> c_int;
-        fn sched_setaffinity(pid: c_int, cpusetsize: usize, mask: *const u64) -> c_int;
-    }
-
-    /// The family is in host byte order and the port in network byte order; mixing them binds the
-    /// wrong port.
-    fn sockaddr(addr: &SocketAddr) -> (Vec<u8>, c_int) {
-        match addr {
-            SocketAddr::V4(a) => {
-                let mut b = vec![0u8; 16];
-                b[0..2].copy_from_slice(&(AF_INET as u16).to_ne_bytes());
-                b[2..4].copy_from_slice(&a.port().to_be_bytes());
-                b[4..8].copy_from_slice(&a.ip().octets());
-                (b, AF_INET)
-            }
-            SocketAddr::V6(a) => {
-                let mut b = vec![0u8; 28];
-                b[0..2].copy_from_slice(&(AF_INET6 as u16).to_ne_bytes());
-                b[2..4].copy_from_slice(&a.port().to_be_bytes());
-                b[4..8].copy_from_slice(&a.flowinfo().to_ne_bytes());
-                b[8..24].copy_from_slice(&a.ip().octets());
-                b[24..28].copy_from_slice(&a.scope_id().to_ne_bytes());
-                (b, AF_INET6)
-            }
-        }
-    }
-
-    /// Closes the fd on every failure path, or repeated reloads would leak descriptors. The caller
-    /// takes ownership of the returned fd.
-    fn make_reuse_fd(addr: &SocketAddr, ty: c_int) -> io::Result<c_int> {
-        let (sa, domain) = sockaddr(addr);
-        unsafe {
-            let fd = socket(domain, ty | SOCK_CLOEXEC, 0);
-            if fd < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            let on: c_int = 1;
-            let onp = (&on as *const c_int) as *const c_void;
-            let off: c_int = 0;
-            let offp = (&off as *const c_int) as *const c_void;
-            let sz = std::mem::size_of::<c_int>() as u32;
-            // The same dual-stack rule as onetdns_core::listen.
-            let dual_stack = onetdns_core::listen::is_dual_stack(*addr);
-
-            if setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, onp, sz) < 0
-                || setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, onp, sz) < 0
-                || (dual_stack && setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, offp, sz) < 0)
-                || bind(fd, sa.as_ptr() as *const c_void, sa.len() as u32) < 0
-            {
-                let e = io::Error::last_os_error();
-                close(fd);
-                return Err(e);
-            }
-            Ok(fd)
-        }
-    }
-
-    /// Checks the bound port afterwards: if it differs from the requested one, reuseport did not
-    /// take effect and a random port was assigned, and some workers would listen on the wrong port.
-    pub fn reuseport_udp(addr: SocketAddr, n: usize) -> io::Result<Vec<UdpSocket>> {
-        let mut out = Vec::with_capacity(n);
-        for _ in 0..n {
-            let fd = make_reuse_fd(&addr, SOCK_DGRAM)?;
-            // SAFETY: make_reuse_fd just created fd and nothing else owns it.
-            let sock = unsafe { UdpSocket::from_raw_fd(fd) };
-
-            if sock.local_addr().ok().map(|la| la.port()) != Some(addr.port()) {
-                return Err(io::Error::other("reuseport port does not match"));
-            }
-            out.push(sock);
-        }
-        Ok(out)
-    }
-
-    /// On a listen failure the fd is closed before returning the error; only fds that succeeded are
-    /// owned by Rust types.
-    pub fn reuseport_tcp(addr: SocketAddr, n: usize) -> io::Result<Vec<TcpListener>> {
-        let mut out = Vec::with_capacity(n);
-        for _ in 0..n {
-            let fd = make_reuse_fd(&addr, SOCK_STREAM)?;
-            if unsafe { listen(fd, onetdns_core::listen::LISTEN_BACKLOG) } < 0 {
-                let e = io::Error::last_os_error();
-                unsafe { close(fd) };
-                return Err(e);
-            }
-            // SAFETY: make_reuse_fd just created fd and nothing else owns it.
-            let l = unsafe { TcpListener::from_raw_fd(fd) };
-            if l.local_addr().ok().map(|la| la.port()) != Some(addr.port()) {
-                return Err(io::Error::other("reuseport port does not match"));
-            }
-            out.push(l);
-        }
-        Ok(out)
-    }
-
     /// Reads the inherited affinity first and picks only within it. Failures are ignored: pinning
     /// is an optimisation and the server must work without it.
     pub fn pin_to_core(idx: usize) {
         let mut allowed = [0u64; 16];
-        let size = std::mem::size_of_val(&allowed);
+        let size = size_of_val(&allowed);
         // SAFETY: the mask is a stack array and its size is passed with it.
-        if unsafe { sched_getaffinity(0, size, allowed.as_mut_ptr()) } < 0 {
+        if unsafe { libc::sched_getaffinity(0, size, allowed.as_mut_ptr().cast()) } < 0 {
             return;
         }
         let Some(cpu) = super::allowed_cpu(&allowed, idx) else {
@@ -263,7 +231,7 @@ mod linux {
         mask[cpu / 64] = 1u64 << (cpu % 64);
         // SAFETY: the mask is a stack array and its size is passed with it.
         unsafe {
-            sched_setaffinity(0, size, mask.as_ptr());
+            libc::sched_setaffinity(0, size, mask.as_ptr().cast());
         }
     }
 }

@@ -50,7 +50,7 @@ powershell -File benchmarks/windows/run-cpu-per-resolution.ps1 `
 
 ## 부하 발생기
 
-`tools/dnsload`는 std만 쓰며 루트 워크스페이스에 들어 있지 않다
+`tools/dnsload`는 루트 워크스페이스에 들어 있지 않아 따로 빌드한다
 (`tools/tls-diff`와 같은 방식). 요약 출력은 dnsperf와 같은 모양이라 기존 파서가
 그대로 읽는다. 존과 질의 목록은 `benchmarks/dns-authority/generate-zone.sh`를
 재사용하므로 리눅스 하네스와 같은 대상을 때린다.

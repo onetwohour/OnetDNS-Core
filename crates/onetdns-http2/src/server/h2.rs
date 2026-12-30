@@ -5,7 +5,6 @@ mod requests;
 mod streams;
 
 use std::borrow::Cow;
-use std::cell::Cell;
 use std::ops::ControlFlow;
 use std::time::{Duration, Instant};
 
@@ -449,7 +448,7 @@ impl H2 {
         ended: bool,
         block: &[u8],
     ) -> Flow {
-        with_list(|list| {
+        Fields::lend(|list| {
             if id <= self.last_client_stream {
                 let valid = self.dec.decode_each(block, list, valid_trailer_field);
                 let last = valid.ok_or(H2Error::Protocol)?.then_some(&[][..]);
@@ -773,20 +772,6 @@ impl H2 {
             }
         }
     }
-}
-
-/// Lends the list this thread decodes header blocks into, so that connections keep none. The thread
-/// keeps it while it is no larger than a DNS message.
-fn with_list<T>(with: impl FnOnce(&mut Fields) -> T) -> T {
-    thread_local! {
-        static LIST: Cell<Fields> = const { Cell::new(Fields::new()) };
-    }
-    let mut list = LIST.take();
-    let result = with(&mut list);
-    if list.retained_bytes() <= MAX_DNS_MESSAGE {
-        LIST.set(list);
-    }
-    result
 }
 
 /// Counts DATA of `len` bytes, padding included, and returns its credit on stream `id`, or on the

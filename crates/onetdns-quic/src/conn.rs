@@ -124,6 +124,8 @@ pub struct Connection {
     tls: Option<Box<Handshake>>,
     /// Shared, so large certificate material is not copied per connection, even before the Initial.
     cfg_server: Option<Arc<ServerConfig>>,
+    /// Each ClientHello waits for `answer_hello`.
+    holds_hellos: bool,
     base_tp: TransportParams,
     spaces: [SpaceState; 3],
     local_cid: Vec<u8>,
@@ -154,13 +156,11 @@ pub struct Connection {
     closed: bool,
     /// None means a closed connection can be dropped at once.
     close_period: Option<ClosePeriod>,
-    /// The close datagram waits to go out once more.
-    close_owed: bool,
     diagnostic: Option<QuicDiagnostic>,
     peer_close: Option<PeerClose>,
     peer_tp: Option<TransportParams>,
     alpn: Option<Vec<u8>>,
-    client_auth_identity: Option<Arc<str>>,
+    client_auth_identity: Option<Box<str>>,
 
     out_frames_app: FrameQueue,
     /// Frames a newer value replaces: MAX_DATA, MAX_STREAMS, MAX_STREAM_DATA and PATH_RESPONSE.
@@ -349,6 +349,7 @@ impl Connection {
             role,
             tls: None,
             cfg_server: None,
+            holds_hellos: false,
             base_tp: tp,
             spaces: Default::default(),
             local_cid,
@@ -365,7 +366,6 @@ impl Connection {
             handshake_early_accepted: false,
             closed: false,
             close_period: None,
-            close_owed: false,
             diagnostic: None,
             peer_close: None,
             peer_tp: None,

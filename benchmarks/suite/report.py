@@ -26,9 +26,10 @@ NOTED = 0.001
 # query is left out.
 PRECISE_CPU_SECONDS = 0.5
 KEY = ("round", "scenario", "engine", "transport", "cores", "rate")
-TRANSPORTS = ("udp", "tcp", "dot", "doh")
+TRANSPORTS = ("udp", "tcp", "dot", "doh", "doq", "doh3")
 ORDER = {scenario.name: index for index, scenario in enumerate(SCENARIOS)}
 SECTION = {scenario.name: scenario.section for scenario in SCENARIOS}
+RESTING = {scenario.name for scenario in SCENARIOS if scenario.resting}
 OTHER = "그 밖의 구간"
 
 def ms(value: float) -> str:
@@ -45,8 +46,12 @@ COLUMNS = {
              ("rss", "RSS MiB", WHOLE)],
     "idle": [("rss", "RSS MiB", TENTHS), ("peak", "최대 RSS MiB", TENTHS),
              ("ready", "준비 s", "{:.2f}".format)],
+    "rest": [("each", "바이트/연결", WHOLE)],
 }
-KINDS = (("max", "최대 부하"), ("rate", "고정 부하"), ("idle", "부하 없음"))
+KINDS = (("max", "최대 부하"), ("rate", "고정 부하"), ("idle", "부하 없음"), ("rest", "쉬는 연결"))
+# The figure a leg of each kind is about, and whether more of it is better.
+MAIN = {"max": ("qps", True), "rate": ("p99", False), "idle": ("rss", False),
+        "rest": ("each", False)}
 LEGEND = ("- †: 엔진의 CPU가 남았다. CPU가 아닌 기다림(엔진의 upstream 대기나 부하 발생기의 한계)이 "
           "처리량을 정했다.",
           "- ‡: upstream 서버가 CPU를 거의 다 썼다. upstream이 처리량을 정했을 수 있다.",
@@ -66,6 +71,8 @@ def load(paths: list[Path]) -> list[dict]:
 
 
 def figures(record: dict) -> dict:
+    if "rest_bytes" in record:
+        return {"each": record["rest_bytes"]}
     if record["rate"] == 0:
         return {"rss": record["rss_kib"] / 1024, "peak": record["peak_kib"] / 1024,
                 "ready": record["ready_seconds"]}
@@ -91,15 +98,10 @@ def figures(record: dict) -> dict:
     return shown
 
 
-def main_figure(rate) -> tuple[str, bool]:
-    """The figure a leg is about, and whether more of it is better."""
-    if rate is None:
-        return "qps", True
-    return ("rss", False) if rate == 0 else ("p99", False)
-
-
-def kind(rate) -> str:
-    return "max" if rate is None else "idle" if rate == 0 else "rate"
+def kind(record: dict) -> str:
+    if record["scenario"] in RESTING:
+        return "rest"
+    return "max" if record["rate"] is None else "idle" if record["rate"] == 0 else "rate"
 
 
 def leg_label(leg: tuple) -> str:
@@ -165,7 +167,7 @@ def table(kind_key: str, legs: dict[tuple, dict[str, list[dict]]], base: str | N
     lines = ["| " + " | ".join(head) + " |", "|" + "---|" * len(head)]
     for leg in sorted(legs, key=leg_order):
         runs = legs[leg]
-        name, more_is_better = main_figure(leg[3])
+        name, more_is_better = MAIN[kind_key]
         summaries = {engine: summary(records, name) for engine, records in runs.items()}
         ranked = sorted((engine for engine in runs if summaries[engine]),
                         key=lambda engine: summaries[engine][0][name], reverse=more_is_better)
@@ -231,7 +233,7 @@ def main() -> None:
     for record in records:
         leg = (record["scenario"], record["transport"], record["cores"], record["rate"])
         section = SECTION.get(record["scenario"], OTHER)
-        sections[section][kind(record["rate"])][leg][record["engine"]].append(record)
+        sections[section][kind(record)][leg][record["engine"]].append(record)
     lines = header(records)
     for title in dict.fromkeys([*SECTION.values(), OTHER]):
         if title not in sections:

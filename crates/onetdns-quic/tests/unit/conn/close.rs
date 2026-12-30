@@ -337,21 +337,48 @@ fn closing_endpoint_repeats_its_close_to_late_packets() {
 }
 
 #[test]
+/// A caller that keeps only the period of a closed connection still tells the peer.
+fn a_close_period_taken_at_once_still_sends_the_close() {
+    let (mut client, mut server) = established_doq_pair();
+    server.close(0x2, "bye");
+    let mut period = server.take_close_period().unwrap();
+    assert!(server.is_terminated());
+    let mut close = Vec::new();
+    assert!(period.next_datagram(&mut close));
+    client.recv_copy(&close).unwrap();
+    assert_eq!(client.peer_close().map(|close| close.error_code), Some(0x2));
+
+    let mut again = vec![0; 100];
+    assert!(!period.next_datagram(&mut again) && again.is_empty());
+    period.answer(close.len());
+    assert!(period.next_datagram(&mut again));
+    assert_eq!(again, close);
+
+    let mut draining = client.take_close_period().unwrap();
+    draining.answer(close.len());
+    assert!(
+        !draining.next_datagram(&mut again),
+        "draining 상태에서 답했습니다"
+    );
+}
+
+#[test]
 /// Replies are sent without decryption, so without the cap small spoofed packets could use the
 /// connection as an amplifier.
 fn closing_replies_stay_within_three_times_the_received_bytes() {
     let (_client, mut server) = established_doq_pair();
     server.close(0x2, "bye");
-    let close = server.take_datagram().expect("종료 데이터그램이 없습니다");
-    for _ in 0..3 {
-        server.recv_copy(&[0x40]).unwrap();
-        assert!(
-            server.take_datagram().is_none(),
-            "받은 양의 세 배보다 많이 보냈습니다"
-        );
-    }
-    server.recv_copy(&vec![0x40; close.len()]).unwrap();
-    assert_eq!(server.take_datagram(), Some(close));
+    let mut period = server.take_close_period().unwrap();
+    let mut close = Vec::new();
+    assert!(period.next_datagram(&mut close));
+    let third = close.len().div_ceil(3);
+    // Only the first, second, fourth and eighth may draw a reply.
+    let answered = [third - 1, 1, 0, 0, third, 0, 0, 0].map(|len| {
+        period.answer(len);
+        period.next_datagram(&mut Vec::new())
+    });
+    let paid = [false, true, false, false, false, false, false, true];
+    assert_eq!(answered, paid);
 }
 
 #[test]

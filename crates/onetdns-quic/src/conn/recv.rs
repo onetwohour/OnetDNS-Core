@@ -25,7 +25,9 @@ impl Connection {
     /// Packets are decrypted where they lie, so `dg` is left changed.
     pub fn recv_datagram(&mut self, dg: &mut [u8]) -> Result<(), QuicError> {
         if self.closed {
-            self.answer_while_closing(dg.len());
+            if let Some(period) = &mut self.close_period {
+                period.answer(dg.len());
+            }
             return Ok(());
         }
         let received = self.recv_packets(dg);

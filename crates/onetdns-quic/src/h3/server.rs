@@ -1,17 +1,18 @@
 //! The server side of DoH3: requests in, DNS answers and status codes out.
 
 use std::collections::VecDeque;
-use std::sync::Arc;
 
 use onetdns_core::memory::{queue_room, CountedMap};
-use onetdns_http2::server::{ALLOWED_METHODS, STATUS_BAD_REQUEST, STATUS_METHOD_NOT_ALLOWED};
+use onetdns_http2::server::{
+    ALLOWED_METHODS, MAX_DNS_MESSAGE, STATUS_BAD_REQUEST, STATUS_METHOD_NOT_ALLOWED,
+};
 use onetdns_http2::Fields;
 
 use super::control::{send_critical, Control};
 use super::frames::{encode_frame, FRAME_GOAWAY};
-use super::message::{answer_head, encode_message, extract_dns_request, Extracted, H3DnsRequest};
-use super::{close_on_stream_error, H3Error, H3_REQUEST_CANCELLED, H3_REQUEST_REJECTED};
-use crate::conn::{ClosePeriod, Connection, QuicError, Role};
+use super::message::{answer, encode_message, extract_dns_request, Extracted, H3DnsRequest};
+use super::{close_on_stream_error, H3_REQUEST_REJECTED};
+use crate::conn::{Connection, QuicError, Role};
 use crate::varint;
 
 pub struct H3Connection {
@@ -29,8 +30,6 @@ pub struct H3Connection {
     /// What `requests` and `ready` hold in data, by capacity.
     held: usize,
     pub(super) control: Control,
-    /// The header list of the request being read, kept from request to request.
-    head: Fields,
 }
 
 impl H3Connection {
@@ -50,7 +49,6 @@ impl H3Connection {
             buffered: 0,
             held: 0,
             control: Control::new(Role::Server),
-            head: Fields::default(),
         }
     }
 
@@ -96,15 +94,15 @@ impl H3Connection {
             .saturating_add(self.held)
             .saturating_add(self.conn.retained_payload_bytes())
             .saturating_add(self.control.retained_payload_bytes())
-            .saturating_add(self.head.retained_bytes())
     }
 
-    /// Takes request `id`, whole in `buf`, if its header list fits while the connection holds no
-    /// more than `ceiling`, and rejects it unprocessed otherwise.
+    /// Takes request `id`, whole in `buf`, and rejects it unprocessed when what its header list
+    /// takes beyond the largest one the thread keeps does not fit in `ceiling` with what the
+    /// connection holds.
     fn try_extract(&mut self, id: u64, buf: &[u8], ceiling: usize) -> Result<(), QuicError> {
-        let besides = self.retained_payload_bytes() - self.head.retained_bytes();
-        let limit = ceiling.saturating_sub(besides);
-        let sent = match extract_dns_request(&mut self.head, limit, id, buf) {
+        let room = ceiling.saturating_sub(self.retained_payload_bytes());
+        let limit = MAX_DNS_MESSAGE.saturating_add(room);
+        let sent = match Fields::lend(|head| extract_dns_request(head, limit, id, buf)) {
             Extracted::Done(q) => {
                 self.buffered += q.wire().len();
                 self.held += q.held();
@@ -112,11 +110,7 @@ impl H3Connection {
                 return Ok(());
             }
             Extracted::Fatal(error) => return Err(error.into()),
-            Extracted::Unpaid => {
-                // The list grew to the room left; dropping its buffer gives that back.
-                self.head = Fields::default();
-                self.conn.reset_stream(id, H3_REQUEST_REJECTED)
-            }
+            Extracted::Unpaid => self.conn.reset_stream(id, H3_REQUEST_REJECTED),
             Extracted::Bad => self.send_status(id, STATUS_BAD_REQUEST.as_bytes()),
             Extracted::Refused(status) => self.send_status(id, status),
         };
@@ -223,24 +217,9 @@ impl H3Connection {
         Some(request)
     }
 
-    /// See [`answer_head`] for `max_age`.
+    /// See [`answer`] for `max_age`.
     pub fn send_response(&mut self, id: u64, dns: &[u8], max_age: u32) -> Result<(), QuicError> {
-        let mut response = Vec::new();
-        answer_head(&mut response, dns.len(), max_age);
-        response.extend_from_slice(dns);
-        self.send_encoded_response(id, response)
-    }
-
-    /// Sends on request stream `id` a response that is a DNS answer after what [`answer_head`]
-    /// wrote for it.
-    pub fn send_encoded_response(&mut self, id: u64, response: Vec<u8>) -> Result<(), QuicError> {
-        self.conn.send_stream_owned(id, response, true)
-    }
-
-    /// Ends request `id` without a response, as RFC 9114 has a server end a request it processed
-    /// and then abandoned.
-    pub fn cancel_request(&mut self, id: u64) -> Result<(), QuicError> {
-        self.conn.reset_stream(id, H3_REQUEST_CANCELLED)
+        self.conn.send_stream_owned(id, answer(dns, max_age), true)
     }
 
     pub fn send_status(&mut self, id: u64, status: &[u8]) -> Result<(), QuicError> {
@@ -256,53 +235,12 @@ impl H3Connection {
             .send_stream_owned(id, encode_message(lines, &[]), true)
     }
 
-    /// See [`Connection::next_datagram`].
-    pub fn next_datagram(&mut self, out: &mut Vec<u8>) -> bool {
-        self.conn.next_datagram(out)
-    }
-
-    pub fn is_handshake_complete(&self) -> bool {
-        self.conn.is_handshake_complete()
-    }
-
-    pub fn local_connection_id(&self) -> &[u8] {
-        self.conn.local_connection_id()
-    }
-
-    pub fn peer_transport_params(&self) -> Option<&crate::params::TransportParams> {
-        self.conn.peer_transport_params()
-    }
-
-    pub fn client_auth_identity(&self) -> Option<&Arc<str>> {
-        self.conn.client_auth_identity()
-    }
-
-    pub fn is_closed(&self) -> bool {
-        self.conn.is_closed()
-    }
-
-    /// Whether the closing or draining period has also ended.
-    pub fn is_terminated(&self) -> bool {
-        self.conn.is_terminated()
-    }
-
-    /// See [`Connection::take_close_period`].
-    pub fn take_close_period(&mut self) -> Option<ClosePeriod> {
-        self.conn.take_close_period()
-    }
-
-    /// An already closed connection keeps its first reason.
-    pub fn close(&mut self, error: H3Error) {
-        self.conn.close(error.code(), error.reason());
+    pub fn conn(&self) -> &Connection {
+        &self.conn
     }
 
     pub fn conn_mut(&mut self) -> &mut Connection {
         &mut self.conn
-    }
-
-    /// Responses go straight to the QUIC connection, so its delivery is theirs.
-    pub fn is_delivered(&self) -> bool {
-        self.conn.is_delivered()
     }
 
     /// Request bytes not yet taken as requests, whether the QUIC connection or HTTP/3 holds them.
@@ -315,14 +253,6 @@ impl H3Connection {
     pub fn allow_peer_data(&mut self, window: u64) {
         self.conn
             .allow_peer_data(window.saturating_sub(self.buffered as u64));
-    }
-
-    pub fn set_now(&mut self, now_ms: u64) {
-        self.conn.set_now(now_ms);
-    }
-
-    pub fn on_timeout(&mut self, now_ms: u64) {
-        self.conn.on_timeout(now_ms);
     }
 }
 

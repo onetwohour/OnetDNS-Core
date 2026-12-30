@@ -27,6 +27,12 @@ impl ResetKey {
         Self(key)
     }
 
+    /// The key for one of the sockets that share an address. A packet that the system hands to
+    /// another socket than its connection's then draws a reset the client does not accept.
+    pub fn for_socket(&self, socket: usize) -> Self {
+        Self(hmac_sha256(&self.0, &(socket as u64).to_be_bytes()))
+    }
+
     /// Announced in the transport parameters of the connection that uses `cid`.
     pub fn token(&self, cid: &[u8]) -> [u8; TOKEN_LEN] {
         let mut token = [0u8; TOKEN_LEN];

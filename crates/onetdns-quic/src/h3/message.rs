@@ -329,18 +329,16 @@ pub(super) fn encode_message(headers: &[(&[u8], &[u8])], body: &[u8]) -> Vec<u8>
     message
 }
 
-/// Appends the response head and DATA frame header for a DoH answer of `dns_len` bytes.
-/// `max_age` is at most the answer's smallest TTL (RFC 8484).
-pub fn answer_head(out: &mut Vec<u8>, dns_len: usize, max_age: u32) {
+/// What a request stream carries back for the answer `dns`. `max_age` is at most its smallest TTL
+/// (RFC 8484).
+pub fn answer(dns: &[u8], max_age: u32) -> Vec<u8> {
     let cache_control = onetdns_http2::DohCacheControl(max_age).value();
     let headers: [(&[u8], &[u8]); 3] = [
         (b":status", b"200"),
         (b"content-type", b"application/dns-message"),
         (b"cache-control", cache_control.as_str().as_bytes()),
     ];
-    push_headers_frame(out, &headers);
-    varint::write(out, FRAME_DATA);
-    varint::write(out, dns_len as u64);
+    encode_message(&headers, dns)
 }
 
 #[cfg(test)]

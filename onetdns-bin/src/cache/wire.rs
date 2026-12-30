@@ -650,6 +650,32 @@ fn walk_response(wire: &[u8]) -> Option<(Vec<(u32, u32)>, u32)> {
     Some((ttl_offsets, min_ttl))
 }
 
+/// Where the first record begins.
+pub(crate) fn skip_questions(wire: &[u8]) -> Option<usize> {
+    let count = u16::from_be_bytes([*wire.get(4)?, *wire.get(5)?]);
+    (0..count).try_fold(12, |pos, _| Some(skip_name(wire, pos)? + 4))
+}
+
+pub(crate) struct WireRecord<'a> {
+    pub rtype: RecordType,
+    pub ttl: u32,
+    pub rdata: &'a [u8],
+    /// Where the next record begins.
+    pub end: usize,
+}
+
+pub(crate) fn record_at(wire: &[u8], pos: usize) -> Option<WireRecord<'_>> {
+    let (fixed, rest) = wire.get(skip_name(wire, pos)?..)?.split_first_chunk()?;
+    let [t0, t1, _, _, ttl @ .., l0, l1]: [u8; 10] = *fixed;
+    let rdata = rest.get(..usize::from(u16::from_be_bytes([l0, l1])))?;
+    Some(WireRecord {
+        rtype: RecordType(u16::from_be_bytes([t0, t1])),
+        ttl: u32::from_be_bytes(ttl),
+        rdata,
+        end: wire.len() - rest.len() + rdata.len(),
+    })
+}
+
 /// Stops after a compression pointer.
 pub(crate) fn skip_name(wire: &[u8], mut pos: usize) -> Option<usize> {
     loop {

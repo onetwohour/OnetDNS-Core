@@ -8,8 +8,7 @@ use onetdns_core::memory::{Budget, Buffer, Share};
 
 use super::headers::request_head;
 use super::oblivious::{ODOH_CONFIGS_PATH, OHTTP_GATEWAY_PATH};
-use super::site::path_of;
-use super::target::{get_dns_param, match_doh_path};
+use super::target::{get_dns_param, match_doh_path, path_of};
 use super::{find_sub, AppResponse, HttpReply, Media, STATUS_BAD_GATEWAY};
 use crate::{token_byte, valid_header_field, Fields};
 
@@ -63,7 +62,7 @@ pub(super) fn serves_dns(
     path_only == ODOH_CONFIGS_PATH.as_bytes()
         || path_only == OHTTP_GATEWAY_PATH.as_bytes()
         || relays(path_only)
-        || match_doh_path(path_only, doh_path).is_some()
+        || match_doh_path(target, doh_path).is_some()
 }
 
 /// The body of a request for `web` with `more` after it, if the memory for web requests has room.

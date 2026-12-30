@@ -7,12 +7,16 @@ use std::net::{SocketAddr, UdpSocket};
 use std::sync::LazyLock;
 use std::time::Duration;
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 use onetdns_core::posix::address;
 use onetdns_core::Counter;
 use onetdns_proto::Writer;
 
 use super::{MAX_UDP_REQUEST, SERVER_UDP_MAX};
+#[cfg(all(unix, not(target_os = "linux")))]
+use crate::sys::recv_from_now;
+#[cfg(target_os = "linux")]
+use crate::sys::{recv_many, send_many};
 
 /// One byte more than a query may take, so a longer datagram shows that it is.
 const SLOT: usize = MAX_UDP_REQUEST + 1;
@@ -98,30 +102,20 @@ impl Batch {
     }
 
     fn receive(&mut self, sock: &UdpSocket, flags: libc::c_int) -> usize {
-        use std::os::fd::AsRawFd;
         for header in &mut self.incoming[..self.received] {
             header.msg_hdr.msg_namelen = Self::SOCKADDR_BYTES;
         }
         self.received = 0;
-        // SAFETY: the headers point into vectors of `self`, which never grow, and the count is
-        // theirs.
-        let received = unsafe {
-            libc::recvmmsg(
-                sock.as_raw_fd(),
-                self.incoming.as_mut_ptr(),
-                self.incoming.len() as libc::c_uint,
-                flags as _,
-                std::ptr::null_mut(),
-            )
-        };
-        let Ok(received) = usize::try_from(received) else {
-            recv_failed(&io::Error::last_os_error());
-            return 0;
-        };
-        RECV_BATCHES.add(1);
-        RECV_DATAGRAMS.add(received as u64);
-        self.received = received;
-        received
+        // SAFETY: the headers point into vectors of `self`, which never grow.
+        match unsafe { recv_many(sock, &mut self.incoming, flags) } {
+            Ok(received) => {
+                RECV_BATCHES.add(1);
+                RECV_DATAGRAMS.add(received as u64);
+                self.received = received;
+            }
+            Err(error) => recv_failed(&error),
+        }
+        self.received
     }
 
     /// Hands each datagram taken to `answer`, and sends its source what `answer` left in the writer
@@ -150,38 +144,8 @@ impl Batch {
             header.msg_namelen = incoming.msg_hdr.msg_namelen;
             answers += 1;
         }
-        self.send(sock, answers);
-    }
-
-    fn send(&mut self, sock: &UdpSocket, answers: usize) {
-        use std::os::fd::AsRawFd;
-        let mut sent = 0;
-        while sent < answers {
-            let rest = &mut self.outgoing[sent..answers];
-            // SAFETY: `answer` just pointed these headers at a source and a writer of `self`.
-            let count = unsafe {
-                libc::sendmmsg(
-                    sock.as_raw_fd(),
-                    rest.as_mut_ptr(),
-                    rest.len() as libc::c_uint,
-                    0,
-                )
-            };
-            if let Ok(count) = usize::try_from(count) {
-                sent += count;
-                continue;
-            }
-            let error = io::Error::last_os_error();
-            if error.kind() == ErrorKind::Interrupted {
-                continue;
-            }
-            // SAFETY: `answer` pointed the name at a source of `self`.
-            let dst = address(unsafe { &*rest[0].msg_hdr.msg_name.cast() });
-            if let Some(dst) = dst {
-                record_send_error(dst, self.outgoing_parts[sent].iov_len, &error);
-            }
-            sent += 1;
-        }
+        // SAFETY: each of these headers was just pointed at a source and a writer of `self`.
+        unsafe { send_many(sock, &mut self.outgoing[..answers], record_send_error) };
     }
 }
 
@@ -245,32 +209,6 @@ impl Batch {
             }
         }
     }
-}
-
-/// `recv_from` that fails with `WouldBlock` instead of waiting on a blocking socket.
-#[cfg(all(unix, not(target_os = "linux")))]
-fn recv_from_now(sock: &UdpSocket, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
-    use std::os::fd::AsRawFd;
-    // SAFETY: all-zero bytes are a valid sockaddr_storage.
-    let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
-    let mut len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
-    // SAFETY: `buf` and `storage` outlive the call and their sizes are passed with them.
-    let n = unsafe {
-        libc::recvfrom(
-            sock.as_raw_fd(),
-            buf.as_mut_ptr().cast(),
-            buf.len(),
-            libc::MSG_DONTWAIT,
-            (&mut storage as *mut libc::sockaddr_storage).cast(),
-            &mut len,
-        )
-    };
-    if n < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let src = address(&storage)
-        .ok_or_else(|| io::Error::other("datagram from an address that is not IP"))?;
-    Ok((n as usize, src))
 }
 
 const RECV_ERROR_PAUSE: Duration = Duration::from_millis(10);

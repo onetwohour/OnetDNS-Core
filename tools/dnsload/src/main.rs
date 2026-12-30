@@ -4,16 +4,21 @@
 //! answers, as it would to a network card. The query list and the summary match dnsperf, so
 //! existing harnesses read them.
 //!
+//! It also speaks DoQ and DoH3.
+//!
 //! Built separately, like tls-diff, outside the root workspace.
 
 use std::collections::VecDeque;
-use std::net::{SocketAddr, UdpSocket};
+use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use onetdns_proto::{Edns, Message, Name, RecordType};
+use onetdns_quic::{DoqClient, H3Client};
 
-/// Large enough that truncated responses are still counted.
-const RECV_BUF: usize = 4096;
+mod flow;
+
+use flow::quic::Quic;
+use flow::{Arrival, Flow, Udp, RECV_BUF};
 
 /// dnsperf's -e advertises this payload size, so the two generators send the same queries.
 const EDNS_PAYLOAD: u16 = 4096;
@@ -35,9 +40,9 @@ const RCODES: [&str; 11] = [
     "NXRRSET", "NOTAUTH", "NOTZONE",
 ];
 
-const USAGE: &str =
-    "사용법: dnsload -s IP:PORT -d 질의목록 [-l 초] [-T 스레드] [-c 스레드당 미회수]
-               [--sockets 스레드당 소켓] [-Q 초당 질의] [-n 회독] [-t 대기 초] [-e]
+const USAGE: &str = "사용법: dnsload -s IP:PORT -d 질의목록 [-m udp|doq|doh3] [-l 초] [-T 스레드]
+               [-c 스레드당 미회수] [--sockets 스레드당 소켓] [--queries-per-conn 연결당 질의]
+               [-Q 초당 질의] [-n 회독] [-t 대기 초] [-e]
        dnsload --serve-echo [포트] [스레드]";
 
 /// Minimal echo server for this host's UDP round-trip floor. It does no DNS work, so no DNS server
@@ -64,16 +69,39 @@ fn serve_echo(port: u16, workers: usize) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Transport {
+    Udp,
+    Doq,
+    Doh3,
+}
+
+impl std::str::FromStr for Transport {
+    type Err = ();
+
+    fn from_str(text: &str) -> Result<Self, ()> {
+        match text {
+            "udp" => Ok(Self::Udp),
+            "doq" => Ok(Self::Doq),
+            "doh3" => Ok(Self::Doh3),
+            _ => Err(()),
+        }
+    }
+}
+
 struct Plan {
     server: SocketAddr,
+    transport: Transport,
     /// One `name type` per line.
     queries: String,
     /// Sending stops after this long; none leaves the end to `passes`.
     deadline: Option<Duration>,
     threads: usize,
     /// Each socket is a source port, so a server's SO_REUSEPORT sockets share the load as they
-    /// would among many clients.
+    /// would among many clients. DoQ and DoH3 have a connection on each.
     sockets: usize,
+    /// Queries after which a new connection takes the place of one; none keeps it to the end.
+    per_connection: Option<u64>,
     /// Unanswered queries allowed per thread: the pressure on the server in a closed loop.
     outstanding: usize,
     /// Queries a second from all threads together; none sends as fast as answers return.
@@ -98,10 +126,12 @@ fn seconds(flag: &str, text: &str) -> Result<Duration, String> {
 fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Plan, String> {
     let mut plan = Plan {
         server: SocketAddr::from(([127, 0, 0, 1], 15353)),
+        transport: Transport::Udp,
         queries: String::new(),
         deadline: Some(Duration::from_secs(10)),
         threads: 4,
         sockets: 1,
+        per_connection: None,
         outstanding: 64,
         rate: None,
         passes: 0,
@@ -118,12 +148,14 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Plan, String> {
             .ok_or_else(|| format!("{flag} 뒤에 값이 없습니다"))?;
         match flag.as_str() {
             "-s" | "--server" => plan.server = parsed(&flag, &value)?,
+            "-m" | "--transport" => plan.transport = parsed(&flag, &value)?,
             "-d" | "--queries" => plan.queries = value,
             "-l" | "--seconds" => {
                 plan.deadline = Some(seconds(&flag, &value)?).filter(|limit| !limit.is_zero())
             }
             "-T" | "--threads" => plan.threads = parsed(&flag, &value)?,
             "--sockets" => plan.sockets = parsed(&flag, &value)?,
+            "--queries-per-conn" => plan.per_connection = Some(parsed(&flag, &value)?),
             "-c" | "--outstanding" => plan.outstanding = parsed(&flag, &value)?,
             "-Q" | "--rate" => plan.rate = Some(parsed(&flag, &value)?),
             "-n" | "--passes" => plan.passes = parsed(&flag, &value)?,
@@ -139,6 +171,11 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Plan, String> {
             "스레드는 1 이상, 스레드당 소켓은 1~{}이어야 합니다",
             u16::MAX
         ));
+    }
+    if plan.per_connection == Some(0)
+        || (plan.per_connection.is_some() && plan.transport == Transport::Udp)
+    {
+        return Err("연결당 질의는 1 이상이어야 하고, DoQ와 DoH3에만 있습니다".to_string());
     }
     if plan.outstanding == 0 || plan.outstanding > ID_SPACE {
         return Err(format!("스레드당 미회수는 1~{ID_SPACE}이어야 합니다"));
@@ -289,9 +326,9 @@ struct Slot {
 /// are reused oldest first: a closed loop asks again on the socket that just answered, so every
 /// source port keeps its share in flight as separate clients would, and a fixed rate rotates
 /// through all of them.
-struct Driver<'a> {
+struct Driver<'a, F> {
     queries: &'a [Vec<u8>],
-    sockets: Vec<UdpSocket>,
+    flows: Vec<F>,
     in_flight: Vec<u32>,
     slots: Vec<Slot>,
     free: VecDeque<u32>,
@@ -304,7 +341,6 @@ struct Driver<'a> {
     rate: Option<f64>,
     start: Instant,
     timeout_ns: u64,
-    scratch: Vec<u8>,
     tally: Tally,
 }
 
@@ -312,24 +348,18 @@ fn nanos(duration: Duration) -> u64 {
     u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
 }
 
-impl<'a> Driver<'a> {
-    fn new(
-        plan: &Plan,
-        queries: &'a [Vec<u8>],
-        sockets: Vec<UdpSocket>,
-        first: u64,
-        start: Instant,
-    ) -> Self {
+impl<'a, F: Flow> Driver<'a, F> {
+    fn new(plan: &Plan, queries: &'a [Vec<u8>], flows: Vec<F>, first: u64, start: Instant) -> Self {
         let slots: Vec<Slot> = (0..plan.outstanding)
             .map(|index| Slot {
-                socket: (index % sockets.len()) as u16,
+                socket: (index % flows.len()) as u16,
                 ..Slot::default()
             })
             .collect();
         Driver {
             queries,
-            in_flight: vec![0; sockets.len()],
-            sockets,
+            in_flight: vec![0; flows.len()],
+            flows,
             free: (0..slots.len() as u32).collect(),
             generations: (ID_SPACE / slots.len()) as u32,
             slots,
@@ -342,7 +372,6 @@ impl<'a> Driver<'a> {
             rate: plan.rate.map(|rate| rate / plan.threads as f64),
             start,
             timeout_ns: nanos(plan.timeout),
-            scratch: Vec::with_capacity(queries.iter().map(Vec::len).max().unwrap_or(0)),
             tally: Tally::new(),
         }
     }
@@ -358,11 +387,8 @@ impl<'a> Driver<'a> {
         let generation = (u32::from(slot.generation) + 1) % self.generations;
         let id = (generation * capacity + index) as u16;
         let query = &self.queries[(self.position % self.queries.len() as u64) as usize];
-        self.scratch.clear();
-        self.scratch.extend_from_slice(query);
-        self.scratch[..2].copy_from_slice(&id.to_be_bytes());
         let sent_ns = nanos(self.start.elapsed());
-        if self.sockets[socket].send(&self.scratch).is_err() {
+        if !self.flows[socket].send(id, query) {
             self.free.push_front(index);
             return false;
         }
@@ -383,25 +409,26 @@ impl<'a> Driver<'a> {
         self.free.push_back(index as u32);
     }
 
-    /// Reads every answer waiting on a socket that has queries in flight.
+    /// Reads every answer that waits on a flow.
     fn receive(&mut self) {
-        let mut buf = [0u8; RECV_BUF];
-        for socket in 0..self.sockets.len() {
-            while self.in_flight[socket] > 0 {
-                // WouldBlock ends the socket's turn, and so does an ICMP error an earlier send
-                // left behind; the next pass reads on.
-                let Ok(len) = self.sockets[socket].recv(&mut buf) else {
-                    break;
+        for socket in 0..self.flows.len() {
+            while F::LISTENS || self.in_flight[socket] > 0 {
+                let (id, rcode) = match self.flows[socket].receive() {
+                    Arrival::Nothing => break,
+                    Arrival::Answer { id, rcode } => (id, rcode),
+                    Arrival::Stray => {
+                        self.tally.unmatched += 1;
+                        continue;
+                    }
                 };
                 let now = nanos(self.start.elapsed());
-                let id = u16::from_be_bytes([buf[0], buf[1]]);
                 let index = usize::from(id) % self.slots.len();
                 let slot = self.slots[index];
-                if len < 4 || !slot.busy || slot.id != id || usize::from(slot.socket) != socket {
+                if !slot.busy || slot.id != id || usize::from(slot.socket) != socket {
                     self.tally.unmatched += 1;
                     continue;
                 }
-                self.tally.answer(buf[3], now.saturating_sub(slot.sent_ns));
+                self.tally.answer(rcode, now.saturating_sub(slot.sent_ns));
                 self.release(index);
             }
         }
@@ -441,6 +468,7 @@ impl<'a> Driver<'a> {
                 let allowed = self.allowed(now);
                 while self.tally.sent < allowed && self.position < self.end && self.send() {}
             }
+            self.flows.iter_mut().for_each(Flow::settle);
             self.receive();
             if now >= next_scan {
                 self.expire(nanos(now));
@@ -456,31 +484,33 @@ impl<'a> Driver<'a> {
     }
 }
 
-fn open_sockets(server: SocketAddr, count: usize) -> Result<Vec<UdpSocket>, String> {
-    (0..count)
-        .map(|_| {
-            let sock = onetdns_core::udp::connect(server)
-                .map_err(|e| format!("{server}에 연결하지 못했습니다: {e}"))?;
-            sock.set_nonblocking(true)
-                .map_err(|e| format!("소켓을 논블로킹으로 바꾸지 못했습니다: {e}"))?;
-            Ok(sock)
-        })
-        .collect()
+fn drive(plan: &Plan, queries: &[Vec<u8>]) -> Result<Tally, String> {
+    let (server, share) = (plan.server, plan.per_connection);
+    match plan.transport {
+        Transport::Udp => drive_over(plan, queries, || Udp::connect(server)),
+        Transport::Doq => drive_over(plan, queries, || Ok(Quic::<DoqClient>::new(server, share))),
+        Transport::Doh3 => drive_over(plan, queries, || Ok(Quic::<H3Client>::new(server, share))),
+    }
 }
 
 /// Runs the plan on its threads and adds up what they saw.
-fn drive(plan: &Plan, queries: &[Vec<u8>]) -> Result<Tally, String> {
+fn drive_over<F: Flow + Send>(
+    plan: &Plan,
+    queries: &[Vec<u8>],
+    open: impl Fn() -> Result<F, String>,
+) -> Result<Tally, String> {
     let mut groups = Vec::with_capacity(plan.threads);
     for _ in 0..plan.threads {
-        groups.push(open_sockets(plan.server, plan.sockets)?);
+        let flows: Result<Vec<F>, String> = (0..plan.sockets).map(|_| open()).collect();
+        groups.push(flows?);
     }
     let start = Instant::now();
     let tallies = std::thread::scope(|scope| {
         let handles: Vec<_> = groups
             .into_iter()
             .enumerate()
-            .map(|(thread, sockets)| {
-                let driver = Driver::new(plan, queries, sockets, thread as u64, start);
+            .map(|(thread, flows)| {
+                let driver = Driver::new(plan, queries, flows, thread as u64, start);
                 scope.spawn(move || driver.run(plan.deadline))
             })
             .collect();

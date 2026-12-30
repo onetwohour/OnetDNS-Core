@@ -88,6 +88,12 @@ impl SocketPool {
         self.entries.push((role, addr, socket));
     }
 
+    pub(crate) fn put_udp(&mut self, role: SocketRole, addr: SocketAddr, sockets: Vec<UdpSocket>) {
+        let sockets = sockets.into_iter().map(ListeningSocket::Udp);
+        self.entries
+            .extend(sockets.map(|socket| (role, addr, socket)));
+    }
+
     pub(crate) fn put_tcp(
         &mut self,
         role: SocketRole,

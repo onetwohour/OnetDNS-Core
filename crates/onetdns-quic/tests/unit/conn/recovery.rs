@@ -32,6 +32,58 @@ fn packets_carrying_an_answer_keep_at_least_their_sent_bytes() {
 }
 
 #[test]
+/// A caller that sleeps until each deadline would spin on one that stays due.
+fn each_timeout_leaves_a_later_deadline() {
+    let new_client = || {
+        Connection::new_client(
+            client_cfg(vec![b"doq".to_vec()]),
+            b"INITDCID".to_vec(),
+            b"CLIENTID".to_vec(),
+            TransportParams::server_defaults(),
+        )
+        .unwrap()
+    };
+    let mut waiting = new_client();
+    waiting.flush();
+    let mut answering = Connection::new_server(
+        server_cfg(vec![b"doq".to_vec()]),
+        b"SERVERID".to_vec(),
+        TransportParams::server_defaults(),
+    );
+    let mut client = new_client();
+    while let Some(dg) = client.take_datagram() {
+        answering.recv_copy(&dg).unwrap();
+    }
+    answering.flush();
+    let (mut asking, mut idle) = established_doq_pair();
+    asking.send_dns_message(0, b"\x00\x00 QUERY").unwrap();
+    asking.flush();
+    idle.set_now(1);
+    let (_, mut closing) = established_doq_pair();
+    closing.close(0x2, "bye");
+    let cases = [
+        ("첫 패킷에 답을 받지 못한 클라이언트", waiting),
+        ("답을 확인받지 못한 핸드셰이크의 서버", answering),
+        ("질의를 확인받지 못한 연결", asking),
+        ("쉬는 연결", idle),
+        ("닫힌 연결", closing),
+    ];
+    for (name, mut conn) in cases {
+        let mut now = 0;
+        while let Some(due) = conn.next_timeout_ms() {
+            assert!(
+                due > now,
+                "{name}: {now} ms 에 돌린 타이머가 그대로 남았습니다"
+            );
+            now = due;
+            conn.on_timeout(now);
+            conn.flush();
+        }
+        assert!(conn.is_terminated(), "{name}: 끝나지 않았습니다");
+    }
+}
+
+#[test]
 fn huge_ack_range_stays_compact_and_malformed_ranges_are_rejected() {
     let mut conn = Connection::new_server(
         server_cfg(vec![b"doq".to_vec()]),

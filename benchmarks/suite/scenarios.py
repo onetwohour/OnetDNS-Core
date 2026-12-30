@@ -23,11 +23,13 @@ class Scenario:
     queries: str = "hot"  # hot, unique, blocked, mix, or hierarchy
     warm: str | None = None  # hot or mix: asked once before the measured load
     transports: tuple[str, ...] = ("udp",)
-    # A new connection for every query over TCP, DoT, and DoH.
+    # A new connection for every query over anything but UDP.
     per_connection: bool = False
     cores: tuple[int, ...] = (1,)
     # Offered queries a second; None asks as fast as answers come back, 0 sends nothing.
     rates: tuple[int | None, ...] = (None,)
+    # Connections that only rest, for what each of them costs in memory.
+    resting: int = 0
     rtt_ms: float = 0.0  # round trip to the upstream servers
     loss: float = 0.0  # percent of upstream exchanges lost
     upstream: str = "udp"  # how forwarding engines ask the upstream: udp, dot, doh, doq, or doh3
@@ -37,17 +39,19 @@ class Scenario:
     expect: frozenset[str] = frozenset({"NOERROR"})
 
 
+CONNECTED = ("tcp", "dot", "doh", "doq", "doh3")
+
 HIT, MISS, BLOCK, MIXED = "캐시 적중", "포워딩 캐시 미스", "차단", "현실형 혼합"
 RECURSION, FOOTPRINT = "재귀와 DNSSEC 검증", "메모리와 시작 시간"
 
 SCENARIOS = (
     Scenario("idle", FOOTPRINT, rates=(0,), defaults=True),
     Scenario("idle-list", FOOTPRINT, rates=(0,), rules=1_000_000, defaults=True),
+    Scenario("rest", FOOTPRINT, transports=CONNECTED, rates=(0,), resting=1_000),
     Scenario("hit", HIT, warm="hot", cores=(1, 4)),
     Scenario("hit-latency", HIT, warm="hot", rates=(HOME, OFFICE, BUSY)),
-    Scenario("hit-stream", HIT, warm="hot", transports=("tcp", "dot", "doh")),
-    Scenario("hit-newconn", HIT, warm="hot", transports=("tcp", "dot", "doh"),
-             per_connection=True),
+    Scenario("hit-stream", HIT, warm="hot", transports=CONNECTED),
+    Scenario("hit-newconn", HIT, warm="hot", transports=CONNECTED, per_connection=True),
     Scenario("miss", MISS, queries="unique", cores=(1, 4)),
     Scenario("miss-rtt", MISS, queries="unique", rates=(OFFICE, BUSY), rtt_ms=20),
     Scenario("miss-loss", MISS, queries="unique", rates=(OFFICE,), rtt_ms=20, loss=1),

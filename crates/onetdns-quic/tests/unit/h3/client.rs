@@ -107,7 +107,7 @@ fn answer_without_a_dns_message_keeps_the_connection() {
         vec![(refused, H3Response::NotDns(404))]
     );
     assert!(
-        !client.conn().is_closed() && !server.is_closed(),
+        !client.conn().is_closed() && !server.conn().is_closed(),
         "DNS 가 아닌 답 하나에 연결이 닫혔습니다"
     );
 
@@ -178,7 +178,7 @@ fn a_response_without_room_fails_only_that_request() {
     assert_eq!(client.take_responses(), vec![(ended, H3Response::NoRoom)]);
 
     assert!(
-        !client.conn().is_closed() && !server.is_closed(),
+        !client.conn().is_closed() && !server.conn().is_closed(),
         "예산을 넘은 응답에 연결이 닫혔습니다"
     );
     assert!(
@@ -268,7 +268,10 @@ fn a_reset_request_says_whether_the_server_processed_it() {
     pump_h3(&mut client, &mut server);
     assert_eq!(server.take_requests().len(), 2);
 
-    server.cancel_request(cancelled).unwrap();
+    server
+        .conn_mut()
+        .reset_stream(cancelled, H3_REQUEST_CANCELLED)
+        .unwrap();
     (server
         .conn_mut()
         .reset_stream(rejected, H3_REQUEST_REJECTED))
@@ -283,7 +286,7 @@ fn a_reset_request_says_whether_the_server_processed_it() {
             (rejected, H3Response::Unprocessed)
         ]
     );
-    assert!(!client.conn().is_closed() && !server.is_closed());
+    assert!(!client.conn().is_closed() && !server.conn().is_closed());
 }
 
 #[test]
@@ -314,7 +317,7 @@ fn a_cancelled_request_asks_the_server_to_stop_and_gives_no_result() {
     );
     pump_h3(&mut client, &mut server);
     assert_eq!(client.take_responses(), []);
-    assert!(!client.conn().is_closed() && !server.is_closed());
+    assert!(!client.conn().is_closed() && !server.conn().is_closed());
 }
 
 #[test]
@@ -328,7 +331,7 @@ fn a_request_cancelled_before_it_is_sent_never_reaches_the_server() {
     client.cancel(cancelled);
     pump_h3(&mut client, &mut server);
     assert_eq!(server.take_requests(), []);
-    assert!(!client.conn().is_closed() && !server.is_closed());
+    assert!(!client.conn().is_closed() && !server.conn().is_closed());
 }
 
 /// Announces any ID; `go_away` always names the first request stream not seen.
@@ -400,14 +403,20 @@ fn a_reset_under_a_goaway_keeps_its_own_verdict() {
     assert_eq!(server.take_requests().len(), 2);
 
     send_goaway(&mut server, above);
-    server.cancel_request(above).unwrap();
+    server
+        .conn_mut()
+        .reset_stream(above, H3_REQUEST_CANCELLED)
+        .unwrap();
     pump_h3(&mut client, &mut server);
     assert_eq!(
         client.take_responses(),
         vec![(above, H3Response::Unprocessed)]
     );
 
-    server.cancel_request(below).unwrap();
+    server
+        .conn_mut()
+        .reset_stream(below, H3_REQUEST_CANCELLED)
+        .unwrap();
     pump_h3(&mut client, &mut server);
     assert_eq!(client.take_responses(), vec![(below, H3Response::Reset)]);
 }
@@ -570,7 +579,7 @@ fn one_byte_initial_stream_window_progresses_large_h3_request() {
 
     assert_eq!(server.take_requests(), vec![(stream_id, dns)]);
     assert!(!client.conn().is_closed());
-    assert!(!server.is_closed());
+    assert!(!server.conn().is_closed());
 }
 
 #[test]
@@ -612,13 +621,13 @@ fn h3_first_request_rides_zero_rtt() {
     while let Some(dg) = c2.take_datagram() {
         s2.recv_copy(&dg).unwrap();
     }
-    assert!(!s2.is_handshake_complete(), "클라 Finished 전");
+    assert!(!s2.conn().is_handshake_complete(), "클라 Finished 전");
     let reqs = s2.take_requests();
     assert_eq!(reqs.len(), 1, "0-RTT로 H3 요청 도착");
     assert_eq!(reqs[0].1, dns);
 
     pump_h3(&mut c2, &mut s2);
-    assert!(c2.conn().is_handshake_complete() && s2.is_handshake_complete());
+    assert!(c2.conn().is_handshake_complete() && s2.conn().is_handshake_complete());
     assert!(c2.conn_mut().early_data_accepted());
     s2.send_response(reqs[0].0, b"\x00\x00 zr-resp", 0).unwrap();
     pump_h3(&mut c2, &mut s2);
@@ -651,7 +660,7 @@ fn h3_zero_rtt_rejected_still_succeeds() {
     let dns = b"\x00\x00 rejected early h3";
     let sid2 = c2.send_request("dns.example", "/dns-query", dns).unwrap();
     pump_h3(&mut c2, &mut s2);
-    assert!(c2.conn().is_handshake_complete() && s2.is_handshake_complete());
+    assert!(c2.conn().is_handshake_complete() && s2.conn().is_handshake_complete());
     assert!(!c2.conn_mut().early_data_accepted(), "0-RTT 거부");
     let reqs = s2.take_requests();
     assert_eq!(reqs.len(), 1, "1-RTT 재전송으로 요청 도착");

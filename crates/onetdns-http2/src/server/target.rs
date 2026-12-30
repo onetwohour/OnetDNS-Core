@@ -1,16 +1,19 @@
 //! The request target of a DoH query (RFC 8484): the configured path with a client's token
 //! after it, and the `dns` parameter of a GET.
 
-/// Matches the configured DoH path and takes the token after it. `None` when the path does not
-/// match; `Some(None)` when it matches without a token. `/` matches too, for clients given only
-/// the server's host name.
-pub fn match_doh_path<'p>(path_only: &'p [u8], expected: &str) -> Option<Option<&'p str>> {
-    if path_only == expected.as_bytes() || path_only == b"/" {
+pub(super) fn path_of(target: &[u8]) -> &[u8] {
+    target.split(|&b| b == b'?').next().unwrap_or(b"")
+}
+
+/// Matches the path of `target` with the configured DoH path and takes the token after it. `None`
+/// when it does not match; `Some(None)` when it matches without a token. `/` matches too, for
+/// clients given only the server's host name.
+pub fn match_doh_path<'t>(target: &'t [u8], expected: &str) -> Option<Option<&'t str>> {
+    let path = path_of(target);
+    if path == expected.as_bytes() || path == b"/" {
         return Some(None);
     }
-    let rest = path_only
-        .strip_prefix(expected.as_bytes())?
-        .strip_prefix(b"/")?;
+    let rest = path.strip_prefix(expected.as_bytes())?.strip_prefix(b"/")?;
     let segment = rest.split(|&b| b == b'/').next().unwrap_or(b"");
     if segment.is_empty() {
         return None;

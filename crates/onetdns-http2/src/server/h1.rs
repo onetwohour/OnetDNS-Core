@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 use onetdns_core::memory::Holder;
 
 use super::headers::Content;
-use super::site::{ask, is_for_web, path_of, Need, Pace, Reply, Site};
-use super::target::match_doh_path;
+use super::site::{ask, is_for_web, Need, Pace, Reply, Site};
+use super::target::{match_doh_path, path_of};
 use super::{
     field_pairs, find_sub, AppResponse, DohCacheControl, Media, StackStr, ALLOWED_METHODS,
     ODOH_CONFIGS_PATH, OHTTP_GATEWAY_PATH, STATUS_BAD_REQUEST, STATUS_METHOD_NOT_ALLOWED,
@@ -109,7 +109,7 @@ impl H1 {
             return Ok(Need::Leave);
         }
         let path = path_of(target);
-        if match_doh_path(path, site.doh_path()).is_none()
+        if match_doh_path(target, site.doh_path()).is_none()
             && !(method == b"GET" && path == ODOH_CONFIGS_PATH.as_bytes())
             && path != OHTTP_GATEWAY_PATH.as_bytes()
             && !site.relays(path)

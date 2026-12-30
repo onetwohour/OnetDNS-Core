@@ -1,13 +1,15 @@
-//! One loop: a thread that accepts connections, reads what their clients ask and sends the answers.
+//! One loop: a thread that takes in connections, reads what their clients ask and sends the
+//! answers.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, ErrorKind};
-use std::net::TcpListener;
+use std::net::{IpAddr, SocketAddr};
+use std::rc::Rc;
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use onetdns_core::admission::{ConnectionGuard, ConnectionLimiter};
+use onetdns_core::admission::{ConnectionGuard, ConnectionLimiter, Lack, Socket};
 use onetdns_core::isolation::catch_request;
 use onetdns_core::listen::{self, accept_may_continue, ACCEPT_RETRY, LISTEN_BACKLOG};
 use onetdns_core::memory::queue_room;
@@ -16,20 +18,24 @@ use onetdns_core::timers::Timers;
 use onetdns_core::workers::Pool;
 use onetdns_proto::Writer;
 
-use super::connection::{Connection, Context, Engine, Turn};
+use super::batch::{Incoming, Outgoing};
+use super::connection::{Connection, Context, Engine, Turn, Udp};
+use super::datagram::{Greeting, Route};
 use super::fallback::{Fallbacks, Resolve};
 use super::inbox::{Accepted, Event, Inbox, Listen, Then};
 use super::networks::Networks;
-use super::Listener;
+use super::source::{Acceptor, Endpoint, Kind, Source};
+use super::{Listener, Next, Service};
 use crate::{observe, Asker, Handler, LaneSink, Now, Tag};
 
 const INBOX: u32 = u32::MAX;
 
-/// Set in the tags of listening sockets, next to their number. Other tags are slots.
-const ACCEPTOR: u32 = WAITER >> 1;
+/// Set in the tags of `sources`, next to their number. Other tags are slots.
+const SOURCE: u32 = WAITER >> 1;
 
-/// What one connection may bring in a round, so a client that sends much waits its turn.
-const READ_BYTES: usize = 16 << 10;
+/// What the loop reads at once, and what one TCP connection may bring in a round, so a client that
+/// sends much waits its turn.
+pub(super) const READ_BYTES: usize = 16 << 10;
 
 pub(super) struct Setup {
     pub at: usize,
@@ -58,7 +64,7 @@ pub(super) fn run(setup: &Setup, started: Sender<io::Result<()>>) {
         inbox: inbox.clone(),
     };
     // What waits there is bounded by what each connection may hold.
-    let fallbacks = Pool::taking_turns("onetdns-tcp-spare", resolve, usize::MAX);
+    let fallbacks = Pool::taking_turns("onetdns-spare", resolve, usize::MAX);
     let _ended = Ended {
         inbox,
         fallbacks: &fallbacks,
@@ -88,28 +94,12 @@ pub(super) fn run(setup: &Setup, started: Sender<io::Result<()>>) {
             fallbacks: &fallbacks,
             connections: &setup.connections,
             out: Vec::new(),
+            outgoing: Outgoing::default(),
             now: Now::read(),
             idle: None,
         },
     );
     while serving.turn(&mut engine) {}
-}
-
-/// `_reading` goes last: a stop waits until no loop holds one.
-struct Acceptor {
-    watch: Watch,
-    socket: Arc<TcpListener>,
-    listener: Arc<Listener>,
-    deal: bool,
-    _reading: Sender<()>,
-}
-
-impl Acceptor {
-    fn follow(&mut self, poller: &Poller, at: usize) -> io::Result<()> {
-        let tag = WAITER | ACCEPTOR | at as u32;
-        self.watch
-            .follow(poller, &*self.socket, Interest::Read, tag)
-    }
 }
 
 /// Its flags keep it from entering `waiting`, `shaking` or `answered` twice, also for its next
@@ -126,9 +116,12 @@ struct Loop<'a> {
     setup: &'a Setup,
     cx: Context<'a>,
     input: Box<[u8]>,
-    acceptors: Vec<Option<Acceptor>>,
+    incoming: Incoming,
+    sources: Vec<Option<Source>>,
     slots: Vec<Slot>,
     free: Vec<u32>,
+    /// The slots of the connections over UDP.
+    routes: HashMap<Route, u32>,
     networks: Networks,
     timers: Timers,
     waiting: VecDeque<u32>,
@@ -140,8 +133,10 @@ struct Loop<'a> {
     ready: Vec<Ready>,
     generation: u32,
     dealt: usize,
-    /// When to watch the listening sockets again after one failed.
+    /// When to watch the sources again after one failed.
     accept_at: Option<Instant>,
+    /// Whether some source may be over.
+    stopping: bool,
     /// Whether more listeners may come.
     open: bool,
 }
@@ -152,9 +147,11 @@ impl<'a> Loop<'a> {
             setup,
             cx,
             input: vec![0; READ_BYTES].into_boxed_slice(),
-            acceptors: Vec::new(),
+            incoming: Incoming::default(),
+            sources: Vec::new(),
             slots: Vec::new(),
             free: Vec::new(),
+            routes: HashMap::new(),
             networks: Networks::default(),
             timers: Timers::default(),
             waiting: VecDeque::new(),
@@ -165,6 +162,7 @@ impl<'a> Loop<'a> {
             generation: 0,
             dealt: setup.at,
             accept_at: None,
+            stopping: false,
             open: true,
         }
     }
@@ -174,7 +172,7 @@ impl<'a> Loop<'a> {
         let mut ready = std::mem::take(&mut self.ready);
         let patience = self.patience(engine);
         if let Err(error) = self.cx.poller.wait(&mut ready, patience) {
-            observe::record_error("tcp", "wait", None, &error);
+            observe::record_error("stream", "wait", None, &error);
             std::thread::sleep(ACCEPT_RETRY);
         }
         let handler = &self.setup.handler;
@@ -187,8 +185,8 @@ impl<'a> Loop<'a> {
             match event.tag {
                 INBOX => woken = true,
                 tag if tag & WAITER == 0 => return true,
-                tag if tag & ACCEPTOR != 0 => {
-                    self.accept((tag & !(WAITER | ACCEPTOR)) as usize, engine);
+                tag if tag & SOURCE != 0 => {
+                    self.take_in((tag & !(WAITER | SOURCE)) as usize, engine);
                 }
                 tag => self.serve(tag & !WAITER, engine, Connection::on_ready),
             }
@@ -205,10 +203,16 @@ impl<'a> Loop<'a> {
 
         self.send_answers(engine);
         self.let_in(engine);
+        self.on_due(engine);
+        // Nobody waits for the public key operations of another's handshake.
+        self.cx.outgoing.flush();
         self.shake_one(engine);
-        self.close_due();
+        self.cx.outgoing.flush();
         if self.accept_at.is_some_and(|at| at <= now) {
             self.accept_again();
+        }
+        if self.stopping {
+            self.end_sources();
         }
         handler.end_round();
         self.open || self.free.len() < self.slots.len()
@@ -238,7 +242,7 @@ impl<'a> Loop<'a> {
             match event {
                 Event::Listen(listen) => self.listen(listen),
                 Event::Stop(listener) => self.stop(&listener),
-                Event::Connection(accepted) => self.open(accepted, engine),
+                Event::Connection(accepted, service) => self.open(accepted, &*service, engine),
                 Event::Answer { tag, wire, then } => self.answer(tag, &wire, then),
                 Event::End => self.open = false,
             }
@@ -250,33 +254,34 @@ impl<'a> Loop<'a> {
     }
 
     fn listen(&mut self, listen: Listen) {
-        let mut acceptor = Acceptor {
-            watch: Watch::default(),
-            socket: listen.socket,
-            listener: listen.listener,
-            deal: listen.deal,
-            _reading: listen.reading,
-        };
-        let free = self.acceptors.iter().position(Option::is_none);
-        let at = free.unwrap_or(self.acceptors.len());
-        let watched = acceptor.follow(self.cx.poller, at);
-        if watched.is_ok() {
-            if at == self.acceptors.len() {
-                self.acceptors.push(None);
+        let free = self.sources.iter().position(Option::is_none);
+        let at = free.unwrap_or(self.sources.len());
+        let source = Source::new(listen.socket, listen.listener, listen.reading);
+        let watched = source.and_then(|mut source| {
+            source.follow(self.cx.poller, source_tag(at))?;
+            Ok(source)
+        });
+        let _ = listen.outcome.send(watched.map(|source| {
+            if at == self.sources.len() {
+                self.sources.push(None);
             }
-            self.acceptors[at] = Some(acceptor);
+            self.sources[at] = Some(source);
+        }));
+    }
+
+    fn end_sources(&mut self) {
+        self.stopping = false;
+        for place in &mut self.sources {
+            if let Some(mut source) = place.take_if(|source| source.is_over()) {
+                source.unfollow(self.cx.poller);
+            }
+            let left = place.as_ref();
+            self.stopping |= left.is_some_and(|source| source.listener().is_stopped());
         }
-        let _ = listen.outcome.send(watched);
     }
 
     fn stop(&mut self, listener: &Arc<Listener>) {
-        for place in &mut self.acceptors {
-            let stopped = |acceptor: &mut Acceptor| Arc::ptr_eq(&acceptor.listener, listener);
-            if let Some(mut acceptor) = place.take_if(stopped) {
-                // A duplicate another process or listener holds would keep it watched.
-                let _ = acceptor.watch.end(self.cx.poller, &*acceptor.socket);
-            }
-        }
+        self.stopping = true;
         for slot in 0..self.slots.len() {
             let connection = self.slots[slot].connection.as_ref();
             let stopped = connection.filter(|connection| connection.is_from(listener));
@@ -289,30 +294,31 @@ impl<'a> Loop<'a> {
         }
     }
 
-    fn accept(&mut self, at: usize, engine: &mut Engine<'a>) {
-        let Some(mut acceptor) = self.acceptors.get_mut(at).and_then(Option::take) else {
+    fn take_in(&mut self, at: usize, engine: &mut Engine<'a>) {
+        let Some(Some(source)) = self.sources.get(at) else {
             return;
         };
+        let (stage, taken) = match source.kind.clone() {
+            Kind::Tcp(acceptor) => ("accept", self.accept(&acceptor, engine)),
+            Kind::Udp(endpoint) => ("recv_datagram", self.read(&endpoint, engine)),
+        };
+        if let (Err(error), Some(source)) = (taken, &mut self.sources[at]) {
+            source.listener().record(stage, None, &error);
+            source.unfollow(self.cx.poller);
+            self.accept_at = Some(self.cx.now.instant + ACCEPT_RETRY);
+        }
+    }
+
+    fn accept(&mut self, acceptor: &Acceptor, engine: &mut Engine<'a>) -> io::Result<()> {
         for _ in 0..LISTEN_BACKLOG {
             let (stream, peer) = match listen::accept(&acceptor.socket) {
                 Ok(accepted) => accepted,
                 Err(error) if error.kind() == ErrorKind::WouldBlock => break,
                 Err(error) if accept_may_continue(&error) => continue,
-                Err(error) => {
-                    acceptor.listener.record("accept", None, &error);
-                    let _ = acceptor.watch.end(self.cx.poller, &*acceptor.socket);
-                    self.accept_at = Some(self.cx.now.instant + ACCEPT_RETRY);
-                    break;
-                }
+                Err(error) => return Err(error),
             };
-            let place = self.cx.connections.try_acquire();
-            // One that replaces another stays here, or this loop would run out of its own.
-            let deal = acceptor.deal && place.is_some();
-            let Some(place) = place.or_else(|| self.replace_one()) else {
-                let detail = "maximum concurrent connections reached";
-                acceptor
-                    .listener
-                    .record("connection_limit", Some(peer), detail);
+            let found = self.find_place(&acceptor.listener, peer, Socket::Own);
+            let Some((place, replaced)) = found else {
                 continue;
             };
             let accepted = Accepted {
@@ -321,31 +327,158 @@ impl<'a> Loop<'a> {
                 place,
                 listener: acceptor.listener.clone(),
             };
-            if deal {
+            // One that replaces another stays here, or this loop would run out of its own.
+            if acceptor.deal && !replaced {
                 self.dealt = (self.dealt + 1) % self.setup.inboxes.len();
                 if self.dealt != self.setup.at {
-                    self.setup.inboxes[self.dealt].post(Event::Connection(accepted));
+                    let event = Event::Connection(accepted, acceptor.service.clone());
+                    self.setup.inboxes[self.dealt].post(event);
                     continue;
                 }
             }
-            self.open(accepted, engine);
+            self.open(accepted, &*acceptor.service, engine);
         }
-        self.acceptors[at] = Some(acceptor);
+        Ok(())
     }
 
-    /// The place of a connection that closes for a new one. None when this loop has none.
-    fn replace_one(&mut self) -> Option<ConnectionGuard> {
-        let place = self.close_next()?;
+    /// Every client loses what the receive buffer has no room for, so it is emptied before the
+    /// handshake that ends the round. No more is read than it holds, or a flood would hold up the
+    /// rest.
+    fn read(&mut self, endpoint: &Rc<Endpoint>, engine: &mut Engine<'a>) -> io::Result<()> {
+        for _ in 0..endpoint.batches {
+            if self.read_batch(endpoint, engine)? < endpoint.batch() {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn read_batch(
+        &mut self,
+        endpoint: &Rc<Endpoint>,
+        engine: &mut Engine<'a>,
+    ) -> io::Result<usize> {
+        let mut input = std::mem::take(&mut self.input);
+        let mut incoming = std::mem::take(&mut self.incoming);
+        let received = incoming.receive(&endpoint.socket, &mut input, endpoint.longest);
+        let count = incoming.taken.len();
+        for (range, client) in incoming.taken.drain(..) {
+            self.on_datagram(endpoint, &mut input[range], client, engine);
+        }
+        (self.input, self.incoming) = (input, incoming);
+        received.map(|()| count)
+    }
+
+    fn on_datagram(
+        &mut self,
+        endpoint: &Rc<Endpoint>,
+        datagram: &mut [u8],
+        client: SocketAddr,
+        engine: &mut Engine<'a>,
+    ) {
+        let service = &endpoint.service;
+        let route = catch_request(|| service.route(datagram)).ok().flatten();
+        let slot = route.and_then(|route| self.routes.get(&route).copied());
+        let known = slot.and_then(|slot| self.slots[slot as usize].connection.as_deref());
+        let known = known.filter(|connection| connection.is_from(&endpoint.listener));
+        let known = known.map(|connection| (connection.tag(), connection.is_with(client)));
+        if service.ignores(client.ip()) {
+            if let Some((tag, true)) = known {
+                self.forget(tag.slot);
+            }
+            return;
+        }
+        let tag = match known {
+            Some((tag, true)) => tag,
+            Some((_, false)) => {
+                let detail = "datagram for a connection from another address";
+                let listener = &endpoint.listener;
+                listener.record("connection_migration", Some(client), detail);
+                return;
+            }
+            None => match self.greet(endpoint, datagram, client) {
+                Some(tag) => tag,
+                None => return,
+            },
+        };
+        self.touch(tag, |connection, cx| {
+            connection.take(datagram, engine, cx);
+            true
+        });
+    }
+
+    fn greet(
+        &mut self,
+        endpoint: &Rc<Endpoint>,
+        datagram: &[u8],
+        client: SocketAddr,
+    ) -> Option<Tag> {
+        let (service, listener) = (&endpoint.service, &endpoint.listener);
+        if listener.is_stopped() {
+            return None;
+        }
+        let reply = self.cx.outgoing.next(endpoint);
+        let greeting = catch_request(|| service.greet(endpoint.at, datagram, client, reply));
+        let (route, ticket) = match greeting {
+            Ok(Greeting::Open { route, ticket }) => (route, ticket),
+            Ok(Greeting::Reply) => {
+                self.cx.outgoing.push(client);
+                return None;
+            }
+            Ok(Greeting::Ignore) | Err(_) => return None,
+        };
+        // Another listener of this loop has it, should two ever pick the same.
+        if self.routes.contains_key(&route) {
+            return None;
+        }
+        let (place, _) = self.find_place(listener, client, Socket::Shared)?;
+        let share = self.cx.connections.share();
+        let (room, now) = (share.room(), self.cx.now.instant);
+        let session = catch_request(|| service.open(route, ticket, client, room, now)).ok()?;
+        let udp = Udp {
+            session,
+            endpoint: endpoint.clone(),
+            client,
+            route,
+        };
+        let tag = self.fill(client.ip(), Socket::Shared, |tag| {
+            Connection::over_udp(udp, place, share, tag, now)
+        });
+        self.routes.insert(route, tag.slot);
+        Some(tag)
+    }
+
+    /// A place for a connection from `client`, and whether another has closed for it.
+    fn find_place(
+        &mut self,
+        listener: &Listener,
+        client: SocketAddr,
+        socket: Socket,
+    ) -> Option<(ConnectionGuard, bool)> {
+        let found = match self.cx.connections.try_acquire(socket) {
+            Ok(place) => Some((place, false)),
+            Err(lack) => self.replace_one(lack, socket).map(|place| (place, true)),
+        };
+        if found.is_none() {
+            let detail = "maximum concurrent connections reached";
+            listener.record("connection_limit", Some(client), detail);
+        }
+        found
+    }
+
+    /// The place of a connection that closes for a new one. None when this loop has none to give.
+    fn replace_one(&mut self, lack: Lack, socket: Socket) -> Option<ConnectionGuard> {
+        let place = self.close_next(lack)?;
         // The memory that connections borrowed goes back a place at a time.
         if self.cx.connections.is_over() {
-            self.close_next();
+            self.close_next(Lack::Memory);
         }
-        Some(place)
+        place.pass_on(socket)
     }
 
-    fn close_next(&mut self) -> Option<ConnectionGuard> {
+    fn close_next(&mut self, lack: Lack) -> Option<ConnectionGuard> {
         let slots = &mut self.slots;
-        let slot = self.networks.next_to_close(|slot| {
+        let slot = self.networks.next_to_close(lack, |slot| {
             let connection = slots[slot as usize].connection.as_mut();
             connection.is_some_and(|connection| connection.take_use())
         })?;
@@ -357,36 +490,59 @@ impl<'a> Loop<'a> {
 
     fn close(&mut self, slot: u32) -> Option<ConnectionGuard> {
         let connection = self.slots[slot as usize].connection.take()?;
+        let route = connection.route();
         let cx = &mut self.cx;
         let place = catch_request(move || connection.close(cx));
-        self.vacate(slot);
+        self.vacate(slot, route);
         place.ok()
     }
 
-    fn vacate(&mut self, slot: u32) {
+    /// Closes it without a word.
+    fn forget(&mut self, slot: u32) {
+        if let Some(connection) = self.slots[slot as usize].connection.take() {
+            self.vacate(slot, connection.route());
+        }
+    }
+
+    fn vacate(&mut self, slot: u32, route: Option<Route>) {
+        if let Some(route) = route {
+            self.routes.remove(&route);
+        }
         self.networks.remove(slot);
         self.free.push(slot);
     }
 
     fn accept_again(&mut self) {
         self.accept_at = None;
-        for (at, acceptor) in self.acceptors.iter_mut().enumerate() {
-            let Some(acceptor) = acceptor else {
+        for (at, source) in self.sources.iter_mut().enumerate() {
+            let Some(source) = source else {
                 continue;
             };
-            if let Err(error) = acceptor.follow(self.cx.poller, at) {
-                acceptor.listener.record("watch", None, &error);
+            if let Err(error) = source.follow(self.cx.poller, source_tag(at)) {
+                source.listener().record("watch", None, &error);
                 self.accept_at = Some(self.cx.now.instant + ACCEPT_RETRY);
             }
         }
     }
 
     /// The first query usually came along with the connection, so it is read at once.
-    fn open(&mut self, accepted: Accepted, engine: &mut Engine<'a>) {
-        let peer = accepted.peer;
-        let Ok(Some(session)) = catch_request(|| accepted.listener.service.open(peer)) else {
+    fn open(&mut self, accepted: Accepted, service: &dyn Service, engine: &mut Engine<'a>) {
+        let (peer, now) = (accepted.peer, self.cx.now.instant);
+        let Ok(Some(session)) = catch_request(|| service.open(peer)) else {
             return;
         };
+        let tag = self.fill(peer.ip(), Socket::Own, |tag| {
+            Connection::over_tcp(accepted, session, tag, now)
+        });
+        self.serve(tag.slot, engine, Connection::read);
+    }
+
+    fn fill(
+        &mut self,
+        client: IpAddr,
+        socket: Socket,
+        make: impl FnOnce(Tag) -> Connection,
+    ) -> Tag {
         let slot = self.free.pop().unwrap_or_else(|| {
             self.slots.push(Slot::default());
             self.slots.len() as u32 - 1
@@ -397,13 +553,9 @@ impl<'a> Loop<'a> {
             generation: self.generation,
             stream: 0,
         };
-        let mut connection = Connection::new(accepted, session, tag, self.cx.now.instant);
-        if connection.is_stopped() {
-            connection.stop(self.cx.now.instant);
-        }
-        self.slots[slot as usize].connection = Some(Box::new(connection));
-        self.networks.add(slot, peer.ip());
-        self.serve(slot, engine, Connection::read);
+        self.slots[slot as usize].connection = Some(Box::new(make(tag)));
+        self.networks.add(slot, client, socket);
+        tag
     }
 
     fn serve(
@@ -416,10 +568,11 @@ impl<'a> Loop<'a> {
         let Some(mut connection) = place.connection.take() else {
             return;
         };
+        let route = connection.route();
         let (input, cx) = (&mut self.input, &mut self.cx);
         let served = catch_request(move || {
             if act(&mut connection, input, engine, cx) {
-                if connection.wants_to_leave() {
+                if connection.waits_for(Next::Leave) {
                     connection.leave(cx);
                     return None;
                 }
@@ -431,14 +584,14 @@ impl<'a> Loop<'a> {
             None
         });
         let Ok(Some(connection)) = served else {
-            self.vacate(slot);
+            self.vacate(slot, route);
             return;
         };
-        if connection.wants_room() && !place.waits {
+        if connection.waits_for(Next::Room) && !place.waits {
             place.waits = true;
             self.waiting.push_back(slot);
         }
-        if connection.wants_handshake() && !place.shakes {
+        if connection.waits_for(Next::Handshake) && !place.shakes {
             place.shakes = true;
             self.shaking.push_back(slot);
         }
@@ -463,10 +616,7 @@ impl<'a> Loop<'a> {
                 self.answered.push(tag.slot);
             }
             Ok(false) => drop(self.close(tag.slot)),
-            Err(_) => {
-                place.connection = None;
-                self.vacate(tag.slot);
-            }
+            Err(_) => self.forget(tag.slot),
         }
     }
 
@@ -501,7 +651,7 @@ impl<'a> Loop<'a> {
                 handshake: false,
             };
             self.serve(slot, engine, |connection, _, engine, cx| {
-                !connection.wants_room() || connection.resume(turn, engine, cx)
+                !connection.waits_for(Next::Room) || connection.resume(turn, engine, cx)
             });
         }
     }
@@ -516,26 +666,27 @@ impl<'a> Loop<'a> {
             handshake: true,
         };
         self.serve(slot, engine, |connection, _, engine, cx| {
-            !connection.wants_handshake() || connection.resume(turn, engine, cx)
+            !connection.waits_for(Next::Handshake) || connection.resume(turn, engine, cx)
         });
     }
 
-    fn close_due(&mut self) {
+    fn on_due(&mut self, engine: &mut Engine<'a>) {
         let now = self.cx.now.instant;
         while let Some(slot) = self.timers.due(now) {
-            let Some(connection) = &mut self.slots[slot].connection else {
+            let Some(connection) = &self.slots[slot].connection else {
                 continue;
             };
             match connection.due(self.cx.idle) {
-                Some(at) if at <= now => {
-                    connection.is_overdue();
-                    self.close(slot as u32);
-                }
+                Some(at) if at <= now => self.serve(slot as u32, engine, Connection::on_due),
                 Some(at) => self.timers.arm(slot, at),
                 None => {}
             }
         }
     }
+}
+
+fn source_tag(at: usize) -> u32 {
+    WAITER | SOURCE | at as u32
 }
 
 struct Sink<'l, 'a>(&'l mut Loop<'a>);

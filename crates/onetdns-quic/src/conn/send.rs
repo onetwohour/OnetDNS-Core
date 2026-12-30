@@ -268,7 +268,8 @@ impl Connection {
     pub fn next_datagram(&mut self, out: &mut Vec<u8>) -> bool {
         out.clear();
         if self.closed {
-            return self.write_owed_close(out);
+            let period = self.close_period.as_mut();
+            return period.is_some_and(|period| period.next_datagram(out));
         }
         self.refill_burst_credit();
         let mut dg = Datagram {

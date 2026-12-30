@@ -210,6 +210,14 @@ impl Connection {
         + CountedMap::<u64, u64>::LEAST_ENTRY_BYTES
         + CountedMap::<u64, SendStream>::LEAST_ENTRY_BYTES;
 
+    /// The latest bidirectional stream the peer opened whose number, the ID without the two bits
+    /// that tell its kind, ends in `low`.
+    pub fn recent_stream(&self, low: u32) -> u64 {
+        let last = self.peer_opened_bidi.saturating_sub(1);
+        let since = (last as u32).wrapping_sub(low);
+        last.saturating_sub(u64::from(since)) << 2
+    }
+
     /// Lets the peer have `open` bidirectional streams that are not done at once. The limit never
     /// goes down, and is raised once the peer has used half of what it may have, so a raise rarely
     /// needs a packet of its own.
@@ -395,24 +403,8 @@ impl Connection {
     }
 
     pub fn send_dns_message(&mut self, id: u64, dns: &[u8]) -> Result<(), QuicError> {
-        self.send_dns_message_owned(id, dns.to_vec())
-    }
-
-    pub fn send_dns_message_owned(&mut self, id: u64, mut dns: Vec<u8>) -> Result<(), QuicError> {
-        let prefix = crate::doq::length_prefix(&dns).ok_or(QuicError::Frame)?;
-        let length = dns.len();
-        dns.reserve_exact(2);
-        dns.resize(length + 2, 0);
-        dns.copy_within(..length, 2);
-        dns[..2].copy_from_slice(&prefix);
-        self.send_stream_owned(id, dns, true)
-    }
-
-    pub fn send_dns_messages(&mut self, id: u64, msgs: &[Vec<u8>]) -> Result<(), QuicError> {
-        if msgs.len() != 1 {
-            return Err(QuicError::Frame);
-        }
-        self.send_dns_message(id, &msgs[0])
+        let message = crate::doq::message(dns).ok_or(QuicError::Frame)?;
+        self.send_stream_owned(id, message, true)
     }
 
     /// The peer then resets its sending part with RESET_STREAM. Data it sent before that still

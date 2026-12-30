@@ -4,26 +4,44 @@ use std::sync::Arc;
 
 use crate::memory::{Budget, Holder, Share};
 
-/// What a connection that asks nothing takes: at most half of it in this process, whatever it
-/// speaks, and about as much in the kernel for its socket.
+/// What a connection that asks nothing takes. Over TCP at most half of it is in this process,
+/// whatever the connection speaks, and about as much in the kernel for its socket.
 pub const CONNECTION_BYTES: usize = 8 << 10;
 
-/// Client connections open at once over every TCP transport of a process, and the memory for what
-/// they bring. Each holds a descriptor, so by default they may take half the descriptor limit and
-/// leave the rest to upstream sockets, listeners and files.
+/// Client connections open at once over every transport of a process that keeps them, and the
+/// memory for what they bring.
 #[derive(Debug)]
 pub struct ConnectionLimiter {
-    max: usize,
+    /// How many may have a socket of their own. Each of those holds a descriptor, so by default
+    /// they may take half the descriptor limit and leave the rest to upstream sockets, listeners
+    /// and files.
+    max_sockets: usize,
     /// Bytes they may take now, `CONNECTION_BYTES` each.
     memory: fn() -> usize,
     open: AtomicUsize,
+    sockets: AtomicUsize,
     /// Pays for the input, queries and output they hold.
     contents: Arc<Budget>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Socket {
+    Own,
+    /// Its listener's, as over QUIC.
+    Shared,
+}
+
+/// What is missing for one more connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lack {
+    Descriptors,
+    Memory,
 }
 
 /// A taken slot, returned on drop however the connection ends.
 pub struct ConnectionGuard {
     limiter: Arc<ConnectionLimiter>,
+    socket: Socket,
 }
 
 impl Default for ConnectionLimiter {
@@ -41,10 +59,9 @@ impl Default for ConnectionLimiter {
 fn memory() -> usize {
     use Holder::{
         Connections, ControlRequests, DohRequests, HandshakeMessages, OpenConnections,
-        QueryLogWrites, QuicConnections, UpstreamResponses,
+        QueryLogWrites, UpstreamResponses,
     };
     let lenders = [
-        QuicConnections,
         Connections,
         ControlRequests,
         DohRequests,
@@ -56,12 +73,25 @@ fn memory() -> usize {
     OpenConnections.bytes() + lent.sum::<usize>()
 }
 
+/// False once `count` has reached `limit`.
+fn take(count: &AtomicUsize, limit: usize) -> bool {
+    let one_more = |taken| (taken < limit).then_some(taken + 1);
+    count
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, one_more)
+        .is_ok()
+}
+
+fn give_back(count: &AtomicUsize) {
+    count.fetch_sub(1, Ordering::Relaxed);
+}
+
 impl ConnectionLimiter {
-    pub fn new(max: usize, memory: fn() -> usize) -> Self {
+    pub fn new(max_sockets: usize, memory: fn() -> usize) -> Self {
         Self {
-            max,
+            max_sockets,
             memory,
             open: AtomicUsize::new(0),
+            sockets: AtomicUsize::new(0),
             contents: Arc::new(Budget::new(Holder::Connections.bytes())),
         }
     }
@@ -72,20 +102,24 @@ impl ConnectionLimiter {
     }
 
     fn room(&self) -> usize {
-        self.max.min((self.memory)() / CONNECTION_BYTES)
+        (self.memory)() / CONNECTION_BYTES
     }
 
-    /// None at the limit. A connection that closes can still give its place to another.
-    pub fn try_acquire(self: &Arc<Self>) -> Option<ConnectionGuard> {
-        let room = self.room();
-        self.open
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |open| {
-                (open < room).then_some(open + 1)
-            })
-            .ok()
-            .map(|_| ConnectionGuard {
-                limiter: self.clone(),
-            })
+    /// Refused at a limit, where a connection that closes can still pass its place on.
+    pub fn try_acquire(self: &Arc<Self>, socket: Socket) -> Result<ConnectionGuard, Lack> {
+        if socket == Socket::Own && !take(&self.sockets, self.max_sockets) {
+            return Err(Lack::Descriptors);
+        }
+        if !take(&self.open, self.room()) {
+            if socket == Socket::Own {
+                give_back(&self.sockets);
+            }
+            return Err(Lack::Memory);
+        }
+        Ok(ConnectionGuard {
+            limiter: self.clone(),
+            socket,
+        })
     }
 
     /// Whether more are open than there is room for, now that others need their memory.
@@ -94,9 +128,29 @@ impl ConnectionLimiter {
     }
 }
 
+impl ConnectionGuard {
+    /// The place of a connection that has closed, for a new one. None when that one needs a
+    /// descriptor that is not left.
+    pub fn pass_on(mut self, socket: Socket) -> Option<Self> {
+        let limiter = &self.limiter;
+        match (self.socket, socket) {
+            (Socket::Shared, Socket::Own) if !take(&limiter.sockets, limiter.max_sockets) => {
+                return None;
+            }
+            (Socket::Own, Socket::Shared) => give_back(&limiter.sockets),
+            _ => {}
+        }
+        self.socket = socket;
+        Some(self)
+    }
+}
+
 impl Drop for ConnectionGuard {
     fn drop(&mut self) {
-        self.limiter.open.fetch_sub(1, Ordering::Relaxed);
+        give_back(&self.limiter.open);
+        if self.socket == Socket::Own {
+            give_back(&self.limiter.sockets);
+        }
     }
 }
 

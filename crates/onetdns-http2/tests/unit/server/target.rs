@@ -15,6 +15,11 @@ fn doh_path_takes_the_token() {
         Some(Some("0123abcd"))
     );
 
+    let token = Some(Some("0123abcd"));
+    assert_eq!(match_doh_path(b"/q/0123abcd?dns=AAAB", "/q"), token);
+    assert_eq!(match_doh_path(b"/q?token=0123abcd", "/q"), Some(None));
+    assert_eq!(match_doh_path(b"/?token=0123abcd", "/q"), Some(None));
+
     assert_eq!(match_doh_path(b"/other", "/dns-query"), None);
     assert_eq!(match_doh_path(b"/dns-querX/x", "/dns-query"), None);
 

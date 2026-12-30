@@ -104,15 +104,15 @@ fn a_packet_waits_for_its_turn_and_its_query_for_room_in_the_lane() {
     let mut message = Vec::new();
     push(&packet, &mut message);
 
-    let by = session.at(1) + MESSAGE_DEADLINE;
-    session.turn = false;
+    let by = session.queries.at(1) + MESSAGE_DEADLINE;
+    session.queries.turn = false;
     for (second, piece) in [(1, &message[..1]), (2, &message[1..9])] {
-        session.move_to(second);
+        session.queries.move_to(second);
         assert_eq!(session.receive(piece), Next::Input);
         assert_eq!(session.session.deadline(), Some(by));
     }
     assert_eq!(session.receive(&message[9..]), Next::Handshake);
-    session.turn = true;
+    session.queries.turn = true;
     assert_eq!(session.receive(b""), Next::Room);
     assert_eq!(session.session.held(), query.len());
     assert_eq!(session.session.deadline(), None);

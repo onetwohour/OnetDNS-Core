@@ -1,17 +1,20 @@
-//! A listener for one TLS protocol, and clients for it.
+//! A listener for one encrypted protocol, and clients for it.
 
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use onetdns_core::memory::{Budget, Holder};
 use onetdns_core::poll::Poller;
-use onetdns_core::{test_alloc, upstream, BlockResponse, MutexExt, SnapshotCell};
+use onetdns_core::udp::RecvWait;
+use onetdns_core::{test_alloc, udp, upstream, BlockResponse, MutexExt, SnapshotCell};
 use onetdns_filter::{build_from_str, SharedFilter};
 use onetdns_forward::Forwarder;
 use onetdns_proto::{Message, Name, RecordType, Writer};
+use onetdns_quic::params::TransportParams;
+use onetdns_quic::reset::ResetKey;
+use onetdns_quic::{h3, qpack, Connection};
 use onetdns_runtime::stream::{
     PlainDns, Service, StreamConfig, StreamListener, Streams, TestSession,
 };
@@ -22,16 +25,12 @@ use onetdns_tls::{
     client_handshake, ClientConfig, InsecureVerifier, ServerConfig, TlsConnection, TlsError,
 };
 
+use super::quic::{self, QuicService};
 use super::tls::{Protocol, TlsService};
 use crate::native::{NativeBackend, NativeServer};
-use crate::testing::upstream_answering;
+use crate::testing::{upstream_answering, WAIT};
 
 pub(super) const ANSWER: std::net::Ipv4Addr = std::net::Ipv4Addr::new(9, 9, 9, 9);
-
-/// As large as the listeners share, for one test alone.
-pub(super) fn quic_budget() -> Arc<Budget> {
-    Arc::new(Budget::new(Holder::QuicConnections.bytes()))
-}
 
 /// Held by each test that causes or counts errors of an open connection: every listener of the
 /// process counts them together.
@@ -171,12 +170,7 @@ pub(super) fn memory_per_connection<C>(
         lane,
         held: held.clone(),
     };
-    let config = StreamConfig {
-        loops: 1,
-        pin_cores: false,
-        ..Default::default()
-    };
-    let streams = Streams::start(Arc::new(handler), &config).unwrap();
+    let streams = one_loop(Arc::new(handler));
     let socket = || vec![TcpListener::bind("127.0.0.1:0").unwrap()];
     let asked = streams.listen(socket(), PlainDns::new(None)).unwrap();
     let weighed = streams.listen(socket(), service).unwrap();
@@ -217,18 +211,153 @@ pub(super) fn listen_to(service: impl Service, handler: Arc<dyn Handler>) -> Str
     listen_on(TcpListener::bind("127.0.0.1:0").unwrap(), service, handler)
 }
 
-pub(super) fn listen_on(
-    socket: TcpListener,
-    service: impl Service,
-    handler: Arc<dyn Handler>,
-) -> StreamListener {
+fn one_loop(handler: Arc<dyn Handler>) -> Streams {
     let config = StreamConfig {
         loops: 1,
         pin_cores: false,
         ..Default::default()
     };
-    let streams = Streams::start(handler, &config).unwrap();
-    streams.listen(vec![socket], service).unwrap()
+    Streams::start(handler, &config).unwrap()
+}
+
+pub(super) fn listen_on(
+    socket: TcpListener,
+    service: impl Service,
+    handler: Arc<dyn Handler>,
+) -> StreamListener {
+    one_loop(handler).listen(vec![socket], service).unwrap()
+}
+
+pub(super) fn quic_service<P: quic::Protocol>(
+    protocol: P,
+    tls: ServerConfig,
+    handler: Arc<NativeServer>,
+    reset: &ResetKey,
+    sockets: usize,
+) -> QuicService<P> {
+    let tls = Arc::new(SnapshotCell::new(Arc::new(tls)));
+    QuicService::new(protocol, tls, handler, reset, sockets)
+}
+
+pub(super) fn listen_quic(
+    protocol: impl quic::Protocol,
+    tls: ServerConfig,
+    handler: Arc<NativeServer>,
+) -> StreamListener<UdpSocket> {
+    let socket = udp::bind(([127, 0, 0, 1], 0)).unwrap();
+    let service = quic_service(protocol, tls, handler.clone(), &ResetKey::generate(), 1);
+    one_loop(handler).listen_udp(vec![socket], service).unwrap()
+}
+
+/// Has sent nothing yet.
+pub(super) fn quic_client(alpn: &[u8], cid: &[u8], config: ClientConfig) -> Connection {
+    let config = ClientConfig {
+        alpn: vec![alpn.to_vec()],
+        ..config
+    };
+    let transport = TransportParams {
+        initial_max_streams_uni: h3::PEER_UNI_STREAMS,
+        ..TransportParams::server_defaults()
+    };
+    Connection::new_client(config, b"SERVERID".to_vec(), cid.to_vec(), transport).unwrap()
+}
+
+/// What a stream carries to POST `query` to `path`.
+pub(super) fn h3_post(path: &str, query: &[u8]) -> Vec<u8> {
+    let length = query.len().to_string();
+    let headers: [(&[u8], &[u8]); 6] = [
+        (b":method", b"POST"),
+        (b":scheme", b"https"),
+        (b":authority", b"dns.test"),
+        (b":path", path.as_bytes()),
+        (b"content-type", b"application/dns-message"),
+        (b"content-length", length.as_bytes()),
+    ];
+    let mut section = Vec::new();
+    qpack::encode_field_section(&mut section, &headers);
+    let mut request = Vec::new();
+    h3::encode_frame(&mut request, h3::FRAME_HEADERS, &section);
+    h3::encode_frame(&mut request, h3::FRAME_DATA, query);
+    request
+}
+
+/// The `:status` and the DNS answer of a whole response stream.
+pub(super) fn h3_response(stream: &[u8]) -> (String, Option<Message>) {
+    let mut status = String::new();
+    let mut answer = None;
+    let frames = h3::parse_frames(stream).expect("응답이 온전한 HTTP/3 프레임이 아닙니다");
+    for (kind, payload) in frames {
+        match kind {
+            h3::FRAME_HEADERS => {
+                let mut fields = onetdns_http2::Fields::default();
+                qpack::decode(payload, &mut fields, |_| true).expect("응답 헤더를 읽지 못했습니다");
+                if let Some(value) = fields.get(b":status") {
+                    status = String::from_utf8_lossy(value).into_owned();
+                }
+            }
+            h3::FRAME_DATA if !payload.is_empty() => {
+                answer = Some(Message::parse(payload).unwrap())
+            }
+            _ => {}
+        }
+    }
+    (status, answer)
+}
+
+/// A connection and its socket.
+pub(super) struct QuicClient {
+    pub conn: Connection,
+    socket: UdpSocket,
+    start: Instant,
+}
+
+impl QuicClient {
+    pub(super) fn new(server: SocketAddr, conn: Connection) -> Self {
+        Self {
+            conn,
+            socket: udp::connect(server).unwrap(),
+            start: Instant::now(),
+        }
+    }
+
+    /// Sends what there is to send, and takes the next datagram that comes within `wait`.
+    pub(super) fn hears(&mut self, wait: Duration) -> bool {
+        let now = self.start.elapsed().as_millis() as u64;
+        self.conn.set_now(now);
+        self.conn.on_timeout(now);
+        let mut datagram = Vec::new();
+        while self.conn.next_datagram(&mut datagram) {
+            // A server that has stopped may have closed its socket.
+            let _ = self.socket.send(&datagram);
+        }
+        // A socket receive timeout on Windows can drop a datagram that arrives as it fires.
+        let wait = RecvWait::new(wait);
+        wait.install(&self.socket).unwrap();
+        let mut datagram = [0; 2048];
+        let received = wait.recv(&self.socket, &mut datagram);
+        if let Ok(len) = received {
+            self.conn.recv_datagram(&mut datagram[..len]).unwrap();
+        }
+        received.is_ok()
+    }
+
+    /// Goes on until `find` finds something.
+    pub(super) fn until<T>(&mut self, mut find: impl FnMut(&mut Connection) -> Option<T>) -> T {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            if let Some(found) = find(&mut self.conn) {
+                return found;
+            }
+            assert!(Instant::now() < deadline, "기다린 것이 오지 않았습니다");
+            self.hears(Duration::from_millis(50));
+        }
+    }
+
+    pub(super) fn met(server: SocketAddr, conn: Connection) -> Self {
+        let mut client = Self::new(server, conn);
+        client.until(|conn| conn.is_handshake_complete().then_some(()));
+        client
+    }
 }
 
 pub(super) fn listen(protocol: impl Protocol, handler: Arc<NativeServer>) -> StreamListener {

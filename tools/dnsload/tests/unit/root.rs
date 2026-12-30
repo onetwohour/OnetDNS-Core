@@ -45,6 +45,10 @@ fn arguments_keep_their_defaults_and_read_every_flag() {
     assert_eq!(plan.deadline, Some(Duration::from_secs(10)));
     assert_eq!((plan.threads, plan.sockets, plan.outstanding), (4, 1, 64));
     assert_eq!((plan.rate, plan.passes, plan.edns), (None, 0, false));
+    assert_eq!(
+        (plan.transport, plan.per_connection),
+        (Transport::Udp, None)
+    );
     let plan = args("-s 127.0.0.2:53 -d q.txt -l 0 -n 1 -T 3 --sockets 8 -c 16 -Q 2500 -t 0.5 -e")
         .unwrap();
     assert_eq!(plan.server, SocketAddr::from(([127, 0, 0, 2], 53)));
@@ -52,6 +56,11 @@ fn arguments_keep_their_defaults_and_read_every_flag() {
     assert_eq!((plan.threads, plan.sockets, plan.outstanding), (3, 8, 16));
     assert_eq!((plan.rate, plan.passes, plan.edns), (Some(2500.0), 1, true));
     assert_eq!(plan.timeout, Duration::from_millis(500));
+    let plan = args("-d q.txt -m doh3 --queries-per-conn 5").unwrap();
+    assert_eq!(
+        (plan.transport, plan.per_connection),
+        (Transport::Doh3, Some(5))
+    );
 }
 
 #[test]
@@ -68,6 +77,9 @@ fn arguments_outside_their_range_are_refused() {
         "-d q.txt -t nan",
         "-d q.txt -Q 0",
         "-d q.txt -Q inf",
+        "-d q.txt -m tcp",
+        "-d q.txt -m doq --queries-per-conn 0",
+        "-d q.txt --queries-per-conn 1",
         "-d q.txt -x 1",
         "-d",
     ] {

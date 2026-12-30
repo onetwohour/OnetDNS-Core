@@ -95,7 +95,7 @@ pub fn address(storage: &libc::sockaddr_storage) -> Option<SocketAddr> {
 }
 
 /// `addr` as the OS takes it: the storage and how many of its bytes are used.
-fn sockaddr(addr: SocketAddr) -> (libc::sockaddr_storage, libc::socklen_t) {
+pub fn sockaddr(addr: SocketAddr) -> (libc::sockaddr_storage, libc::socklen_t) {
     // SAFETY: all-zero bytes are a valid sockaddr_storage.
     let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
     // BSD systems have an extra length field, so the fields are set one by one on zeroed storage

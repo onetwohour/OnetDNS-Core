@@ -1,8 +1,10 @@
 //! Field sections (RFC 9110) as HPACK and QPACK decode them.
 
+use std::cell::Cell;
 use std::fmt;
 
 use crate::huffman;
+use crate::server::MAX_DNS_MESSAGE;
 use crate::table::ENTRY_OVERHEAD;
 
 /// Field lines in order. Names and values sit back to back in one buffer, so decoding into a
@@ -41,6 +43,20 @@ impl Fields {
             bytes: Vec::new(),
             ends: Vec::new(),
         }
+    }
+
+    /// Lends the list this thread decodes into, so that connections keep none. The thread keeps it
+    /// while it is no larger than a DNS message.
+    pub fn lend<T>(with: impl FnOnce(&mut Self) -> T) -> T {
+        thread_local! {
+            static LIST: Cell<Fields> = const { Cell::new(Fields::new()) };
+        }
+        let mut list = LIST.take();
+        let result = with(&mut list);
+        if list.retained_bytes() <= MAX_DNS_MESSAGE {
+            LIST.set(list);
+        }
+        result
     }
 
     /// Empties the list and keeps its capacity.

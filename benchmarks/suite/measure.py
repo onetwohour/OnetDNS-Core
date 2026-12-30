@@ -3,10 +3,12 @@ processes and the upstream's spent in CPU time and memory meanwhile."""
 
 from __future__ import annotations
 
+import contextlib
 import math
 import os
 import random
 import re
+import signal
 import socket
 import struct
 import subprocess
@@ -20,6 +22,10 @@ RCODES = ("NOERROR", "FORMERR", "SERVFAIL", "NXDOMAIN", "NOTIMP", "REFUSED")
 # Source ports the load comes from, as many clients would: with 64, the chance that one of four
 # SO_REUSEPORT sockets gets none is 4 * (3/4)^64, below one in ten million.
 FLOWS = 64
+# dnsperf opens no more than this many connections from a thread.
+DNSPERF_FLOWS = 256
+# Connections that are to rest open over this many seconds.
+OPENING_SECONDS = 2
 
 
 def process_tree(root: int) -> list[int]:
@@ -71,6 +77,12 @@ def memory_kib(pids: list[int]) -> tuple[int, int]:
     return rss, peak
 
 
+def own_bytes(pids: list[int]) -> int:
+    """Resident memory that comes from no file, summed over the processes."""
+    lines = [line for pid in pids for line in Path(f"/proc/{pid}/status").read_text().splitlines()]
+    return sum(int(line.split()[1]) << 10 for line in lines if line.startswith("RssAnon:"))
+
+
 def probe(server: str, name: str, qtype: int, timeout: float = 1.0):
     """Asks once over UDP; returns the rcode and the first answer's RDATA (None without one), or
     None when no answer came."""
@@ -113,8 +125,9 @@ class Load:
     outstanding: int
     # One pass over `queries`, ending early if they run out, so no name repeats.
     once: bool = False
-    # A new connection for every query over TCP, DoT, and DoH.
+    # A new connection for every query over anything but UDP.
     per_connection: bool = False
+    flows: int = FLOWS
 
 
 @dataclass
@@ -178,16 +191,22 @@ def parse(output: str) -> Result:
 
 
 def command(load: Load, port: int, threads: int, dnsload: Path) -> list[str]:
-    """dnsload sends UDP: its threads poll their sockets, so the server never pays to wake them.
-    dnsperf, whose threads sleep, sends the stream transports, which dnsload does not speak. Both
-    print the same summary."""
-    if load.transport == "udp":
-        argv = [str(dnsload), "-s", f"127.0.0.1:{port}", "-d", str(load.queries),
-                "-T", str(threads), "--sockets", str(math.ceil(FLOWS / threads)),
-                "-c", str(math.ceil(load.outstanding / threads)), "-l", f"{load.seconds:g}", "-e"]
+    """dnsload sends UDP, DoQ, and DoH3: its threads poll their sockets, so the server never pays
+    to wake them. dnsperf, whose threads sleep, sends TCP, DoT, and DoH, which dnsload does not
+    speak. Both print the same summary."""
+    if load.transport in ("udp", "doq", "doh3"):
+        sockets = math.ceil(load.flows / threads)
+        # A connection that carries one query has no room for another while it waits.
+        outstanding = sockets if load.per_connection else math.ceil(load.outstanding / threads)
+        argv = [str(dnsload), "-s", f"127.0.0.1:{port}", "-m", load.transport,
+                "-d", str(load.queries), "-T", str(threads), "--sockets", str(sockets),
+                "-c", str(outstanding), "-l", f"{load.seconds:g}", "-e"]
+        if load.per_connection:
+            argv += ["--queries-per-conn", "1"]
     else:
+        threads = max(threads, math.ceil(load.flows / DNSPERF_FLOWS))
         argv = ["dnsperf", "-s", "127.0.0.1", "-p", str(port), "-m", load.transport,
-                "-d", str(load.queries), "-T", str(threads), "-c", str(max(threads, FLOWS)),
+                "-d", str(load.queries), "-T", str(threads), "-c", str(max(threads, load.flows)),
                 "-q", str(load.outstanding), "-l", f"{load.seconds:g}", "-e",
                 "-O", "latency-histogram", "-O", "suppress=timeout,unexpected"]
         if load.transport == "doh":
@@ -199,6 +218,35 @@ def command(load: Load, port: int, threads: int, dnsload: Path) -> list[str]:
     if load.once:
         argv += ["-n", "1"]
     return argv
+
+
+@contextlib.contextmanager
+def resting(flows: int, queries: Path, transport: str, port: int, cpus: str, dnsload: Path):
+    """Inside, `flows` connections have each asked and rest: their client is stopped."""
+    load = Load(queries, transport, rate=flows // OPENING_SECONDS, seconds=3 * OPENING_SECONDS,
+                outstanding=flows, flows=flows)
+    argv = ["taskset", "-c", cpus, *command(load, port, 1, dnsload)]
+    with subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                          text=True) as process:
+        time.sleep(2 * OPENING_SECONDS)
+        process.send_signal(signal.SIGSTOP)
+        try:
+            yield
+        finally:
+            process.send_signal(signal.SIGCONT)
+        output = process.stdout.read()
+    if parse(output).completed < flows:
+        raise RuntimeError(f"not every connection was answered: {output.strip()[-500:]}")
+
+
+def rest_bytes(flows: int, server: int, *client) -> float:
+    """What each of `flows` connections that rest adds to the memory of the processes under
+    `server` when as many rest already: those fill what the server had freed as it started.
+    `client` goes to `resting`."""
+    with resting(flows, *client):
+        before = own_bytes(process_tree(server))
+        with resting(flows, *client):
+            return (own_bytes(process_tree(server)) - before) / flows
 
 
 def run(load: Load, port: int, cpus: str, threads: int, dnsload: Path, server: int,

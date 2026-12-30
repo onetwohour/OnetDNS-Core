@@ -725,9 +725,7 @@ fn trailer_and_interim_violations_are_rejected() {
 }
 
 #[test]
-/// A worker writes the head and the answer behind it, so the two must make the response the
-/// message encoder makes, and read back as the same answer with the freshness it was given.
-fn an_answer_after_its_head_is_the_whole_response() {
+fn an_answer_says_what_it_is_and_how_long_it_stays_fresh() {
     let headers: [(&[u8], &[u8]); 3] = [
         (b":status", b"200"),
         (b"content-type", b"application/dns-message"),
@@ -735,15 +733,8 @@ fn an_answer_after_its_head_is_the_whole_response() {
     ];
     // The DATA frame's length takes one, two and four bytes.
     for dns in [&b"\x12\x34"[..], &[0x5a; 300], &[0xa5; 20_000]] {
-        let mut response = Vec::new();
-        answer_head(&mut response, dns.len(), 60);
-        response.extend_from_slice(dns);
-        assert_eq!(
-            response,
-            encode_message(&headers, dns),
-            "본문 {} 바이트",
-            dns.len()
-        );
+        let response = answer(dns, 60);
+        assert_eq!(response, encode_message(&headers, dns));
         let Extracted::Done(H3Response::Dns { body, age }) =
             extract_dns_response(&mut Fields::default(), response)
         else {

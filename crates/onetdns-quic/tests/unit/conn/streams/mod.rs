@@ -1184,3 +1184,15 @@ fn a_client_lets_the_server_open_no_bidirectional_stream() {
         "클라이언트가 서버의 양방향 스트림을 받았습니다"
     );
 }
+
+#[test]
+fn a_stream_is_told_apart_by_the_low_bits_of_its_number() {
+    let (_, mut server) = established_doq_pair();
+    for opened in [1, 7, 1 << 32, (1 << 32) + 3] {
+        server.peer_opened_bidi = opened;
+        let oldest = opened.checked_sub(1 << 32);
+        for number in (opened.saturating_sub(7)..opened).chain(oldest) {
+            assert_eq!(server.recent_stream(number as u32), number * 4, "{opened}");
+        }
+    }
+}

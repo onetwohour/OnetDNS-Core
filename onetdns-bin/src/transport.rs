@@ -11,12 +11,7 @@ mod dot;
 pub(crate) mod odoh;
 mod ohttp;
 mod plain;
-/// Connection table and receive loop shared by DoQ and DoH3.
-mod quic_listener;
-/// Global connection memory budget for DoQ and DoH3.
-mod quic_memory;
-/// Query worker pool.
-mod qworker;
+mod quic;
 #[cfg(test)]
 #[path = "../tests/unit/transport/testing.rs"]
 mod testing;
@@ -29,20 +24,20 @@ use std::time::Duration;
 use onetdns_config::Config;
 use onetdns_core::admission::ConnectionLimiter;
 use onetdns_core::fs::{read_regular, read_regular_text};
-use onetdns_core::memory::Holder;
 use onetdns_core::MutexExt;
 use onetdns_forward::ohttp::GatewayKey;
-use onetdns_runtime::bind_tcp;
 use onetdns_runtime::stream::{StreamConfig, StreamListener, Streams};
+use onetdns_runtime::{bind_tcp, bind_udp, worker_count};
 use zeroize::Zeroizing;
 
 use crate::atomic_file::atomic_write_private;
-use crate::generation::handoff::{ListeningSocket, SocketPool, SocketRole};
+use crate::generation::handoff::{SocketPool, SocketRole};
 use crate::tls_material::{control_tls_config, native_tls_config, native_tls_material};
 use crate::{native, threads};
 use odoh::{ObliviousDoh, OdohProxy, OdohTarget};
 use ohttp::OhttpRelays;
 use plain::PlainListener;
+use quic::QuicService;
 use tls::TlsService;
 
 /// The HPKE key a DoH listener's oblivious `role` decrypts with, kept in `file_name` next to the
@@ -465,14 +460,14 @@ pub(crate) fn tls_configs_from(
 #[derive(Default)]
 pub(crate) struct ListenerSet {
     plain: Mutex<Vec<(String, PlainListener)>>,
-    /// The loops that serve TCP connections, with their number, while a listener needs them.
+    /// The loops that serve connections, with their number, while a listener needs them.
     streams: Mutex<Option<(usize, Streams)>>,
     dot: Mutex<Vec<(String, StreamListener)>>,
     doh: Mutex<Vec<(String, StreamListener)>>,
-    doq: Mutex<Vec<(String, quic_listener::QuicListener)>>,
-    doh3: Mutex<Vec<(String, quic_listener::QuicListener)>>,
-    /// Admission shared by Do53 TCP, DoH, DoT, and DNSCrypt TCP connections on every address.
-    tcp_connections: Arc<ConnectionLimiter>,
+    doq: Mutex<Vec<(String, StreamListener<UdpSocket>)>>,
+    doh3: Mutex<Vec<(String, StreamListener<UdpSocket>)>>,
+    /// Admission shared by the connections of every transport and address.
+    connections: Arc<ConnectionLimiter>,
     dnscrypt: Mutex<Vec<dnscrypt::Listener>>,
     /// Open sockets that listeners take before binding their address.
     inherited: Mutex<SocketPool>,
@@ -487,8 +482,8 @@ pub(crate) struct Closed {
     dot: Vec<(String, StreamListener)>,
     doh: Vec<(String, StreamListener)>,
     dnscrypt: Vec<dnscrypt::Listener>,
-    _doq: Vec<(String, quic_listener::QuicListener)>,
-    _doh3: Vec<(String, quic_listener::QuicListener)>,
+    _doq: Vec<(String, StreamListener<UdpSocket>)>,
+    _doh3: Vec<(String, StreamListener<UdpSocket>)>,
 }
 
 impl Drop for Closed {
@@ -564,7 +559,7 @@ impl ListenerSet {
     /// this returns. Every QUIC listener drains at the same time.
     pub(crate) fn stop_reading_quic(&self) {
         for listeners in [&self.doq, &self.doh3] {
-            for (_, listener) in listeners.lock_recover().iter() {
+            for (_, listener) in listeners.lock_recover().iter_mut() {
                 listener.signal_stop();
             }
         }
@@ -627,11 +622,7 @@ impl ListenerSet {
         }
         for (role, listeners) in [(SocketRole::Doq, &self.doq), (SocketRole::Doh3, &self.doh3)] {
             for (_, listener) in listeners.lock_recover().iter() {
-                pool.put(
-                    role,
-                    listener.addr(),
-                    ListeningSocket::Udp(listener.socket()?),
-                );
+                pool.put_udp(role, listener.addr(), listener.sockets()?);
             }
         }
         for listener in self.dnscrypt.lock_recover().iter() {
@@ -651,7 +642,7 @@ impl ListenerSet {
         }
         let config = StreamConfig {
             loops,
-            connections: self.tcp_connections.clone(),
+            connections: self.connections.clone(),
             ..Default::default()
         };
         let started = Streams::start(handler.clone(), &config)?;
@@ -665,13 +656,15 @@ impl ListenerSet {
         let needed = self.plain.lock_recover().iter().any(plain)
             || !self.dot.lock_recover().is_empty()
             || !self.doh.lock_recover().is_empty()
+            || !self.doq.lock_recover().is_empty()
+            || !self.doh3.lock_recover().is_empty()
             || !self.dnscrypt.lock_recover().is_empty();
         if !needed {
             self.streams.lock_recover().take();
         }
     }
 
-    /// One socket for each loop, or those handed over, which keep the connections queued on them.
+    /// One socket for each loop, or those handed over, which keep what is queued on them.
     fn tcp_sockets(
         &self,
         role: SocketRole,
@@ -681,6 +674,21 @@ impl ListenerSet {
         let adopted = self.inherited.lock_recover().take_tcp(role, addr);
         if adopted.is_empty() {
             bind_tcp(addr, loops)
+        } else {
+            Ok(adopted)
+        }
+    }
+
+    /// See [`ListenerSet::tcp_sockets`].
+    fn udp_sockets(
+        &self,
+        role: SocketRole,
+        addr: SocketAddr,
+        loops: usize,
+    ) -> std::io::Result<Vec<UdpSocket>> {
+        let adopted = self.inherited.lock_recover().take_udp(role, addr);
+        if adopted.is_empty() {
+            bind_udp(addr, loops)
         } else {
             Ok(adopted)
         }
@@ -839,18 +847,16 @@ fn free_taken_ports(
 /// another protocol takes, which closes first.
 ///
 /// Fails when an address cannot be opened; the other old listeners then stay up and keep answering.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn reconcile_listeners(
     cfg: &Config,
     set: &ListenerSet,
     handler: &Arc<native::NativeServer>,
     tls: &Arc<Mutex<Option<Arc<TlsSlots>>>>,
-    shutdown: &Arc<std::sync::atomic::AtomicBool>,
     registry: &Arc<Mutex<Vec<(&'static str, String, String)>>>,
     config_path: Option<&std::path::Path>,
     lookup: &odoh::TargetLookup,
 ) -> Result<(), String> {
-    let workers = qworker::base_workers(cfg.workers);
+    let workers = worker_count(cfg.workers);
     free_taken_ports(cfg, set, registry);
 
     let mut plain = set.plain.lock_recover();
@@ -909,40 +915,18 @@ pub(crate) fn reconcile_listeners(
     drop(entries);
     drop(plain);
 
-    reconcile_encrypted(
-        cfg,
-        set,
-        handler,
-        tls,
-        shutdown,
-        registry,
-        config_path,
-        lookup,
-    )?;
+    reconcile_encrypted(cfg, set, handler, tls, registry, config_path, lookup)?;
     set.release_streams();
     Ok(())
 }
 
-fn quic_socket(
-    set: &ListenerSet,
-    role: SocketRole,
-    addr: SocketAddr,
-) -> std::io::Result<UdpSocket> {
-    match set.take_udp(role, addr) {
-        Some(socket) => Ok(socket),
-        None => onetdns_core::listen::udp(addr),
-    }
-}
-
 /// Plain DNS is left alone.
-#[allow(clippy::too_many_arguments)]
 #[expect(clippy::too_many_lines)]
 fn reconcile_encrypted(
     cfg: &Config,
     set: &ListenerSet,
     handler: &Arc<native::NativeServer>,
     tls: &Arc<Mutex<Option<Arc<TlsSlots>>>>,
-    shutdown: &Arc<std::sync::atomic::AtomicBool>,
     registry: &Arc<Mutex<Vec<(&'static str, String, String)>>>,
     config_path: Option<&std::path::Path>,
     lookup: &odoh::TargetLookup,
@@ -950,23 +934,16 @@ fn reconcile_encrypted(
     const NEED_TLS: &str = "Encrypted DNS needs queries to be forwarded to upstream servers or resolved recursively, plus an ECDSA P-256 or ML-DSA certificate and private key";
     let self_signed_file = crate::tls_material::self_signed_file(config_path);
     let self_signed_file = self_signed_file.as_deref();
-    let loops = qworker::base_workers(cfg.workers);
-    let quic_workers = qworker::base_workers(0);
-    let quic_common = |reset_key: &onetdns_quic::reset::ResetKey| quic_listener::QuicCommon {
-        memory: Holder::QuicConnections.budget().clone(),
-        reset_key: reset_key.clone(),
-        workers: quic_workers,
-    };
+    let loops = worker_count(cfg.workers);
 
-    // The DoH path, Oblivious DoH, and the worker counts are fixed when the listener opens, so they
-    // are part of its key. The same address reopens only after the old listener is taken down.
+    // The DoH path, Oblivious DoH, and the number of loops are fixed when the listener opens, so
+    // they are part of its key. The same address reopens only after the old listener is taken down.
     macro_rules! sync_one {
         ($field:ident, $addrs:expr, $kind:literal, $open:expr) => {{
             let mut live = set.$field.lock_recover();
             let path_part = match $kind {
                 "doh" => format!("{}|{loops}", doh_listener_variant(cfg)),
-                "doh3" => format!("{}|{quic_workers}", cfg.doh_path),
-                "doq" => quic_workers.to_string(),
+                "doh3" => format!("{}|{loops}", cfg.doh_path),
                 _ => loops.to_string(),
             };
             let wanted: Vec<(String, SocketAddr)> = $addrs
@@ -1068,37 +1045,30 @@ fn reconcile_encrypted(
     if !cfg.listen_doq.is_empty() || !set.doq.lock_recover().is_empty() {
         let quic = slots()?;
         let (tls_cfg, reset) = (quic.doq.clone(), &quic.quic_reset);
-        sync_one!(doq, cfg.listen_doq, "doq", |addr| quic_socket(
-            set,
-            SocketRole::Doq,
-            addr
-        )
-        .and_then(|socket| doq::serve_doq(
-            socket,
-            tls_cfg.clone(),
-            handler.clone(),
-            shutdown.clone(),
-            quic_common(reset)
-        ))
-        .map_err(|error| listener_open_error("DoQ", addr, &error)));
+        sync_one!(doq, cfg.listen_doq, "doq", |addr| set
+            .udp_sockets(SocketRole::Doq, addr, loops)
+            .and_then(|sockets| {
+                let (tls, count) = (tls_cfg.clone(), sockets.len());
+                let service = QuicService::new(doq::Doq, tls, handler.clone(), reset, count);
+                set.streams(handler, loops)?.listen_udp(sockets, service)
+            })
+            .map_err(|error| listener_open_error("DoQ", addr, &error)));
     }
     if !cfg.listen_doh3.is_empty() || !set.doh3.lock_recover().is_empty() {
         let quic = slots()?;
         let (tls_cfg, reset) = (quic.doh3.clone(), &quic.quic_reset);
-        sync_one!(doh3, cfg.listen_doh3, "doh3", |addr| quic_socket(
-            set,
-            SocketRole::Doh3,
-            addr
-        )
-        .and_then(|socket| doh3::serve_doh3(
-            socket,
-            tls_cfg.clone(),
-            handler.clone(),
-            cfg.doh_path.clone(),
-            shutdown.clone(),
-            quic_common(reset)
-        ))
-        .map_err(|error| listener_open_error("DoH3", addr, &error)));
+        sync_one!(doh3, cfg.listen_doh3, "doh3", |addr| set
+            .udp_sockets(SocketRole::Doh3, addr, loops)
+            .and_then(|sockets| {
+                let protocol = doh3::Doh3 {
+                    path: cfg.doh_path.clone(),
+                    handler: handler.clone(),
+                };
+                let (tls, count) = (tls_cfg.clone(), sockets.len());
+                let service = QuicService::new(protocol, tls, handler.clone(), reset, count);
+                set.streams(handler, loops)?.listen_udp(sockets, service)
+            })
+            .map_err(|error| listener_open_error("DoH3", addr, &error)));
     }
     Ok(())
 }

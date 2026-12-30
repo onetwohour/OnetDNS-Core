@@ -8,6 +8,16 @@ use onetdns_proto::wire::MAX_DNS_WIRE_LEN;
 use super::{Asked, Next, Queries, Received, Session, MESSAGE_DEADLINE};
 use crate::{observe, RequestCtx, Transport};
 
+/// Why `packet` is no query: the stage to count it under, and what to say of it.
+pub fn refusal(packet: &[u8]) -> Option<(&'static str, &'static str)> {
+    if packet.len() < 12 {
+        return Some(("dns_short_message", "DNS message shorter than its header"));
+    }
+    // Answering an answer could go on forever.
+    let answer = packet[2] & 0x80 != 0;
+    answer.then_some(("dns_response_as_query", "unsolicited DNS response"))
+}
+
 pub struct Messages {
     pub(super) client: SocketAddr,
     transport: Transport,
@@ -45,14 +55,9 @@ impl Messages {
     ) -> Result<usize, Next> {
         let (len, rest) = input.split_first_chunk().ok_or(Next::Input)?;
         let len = usize::from(u16::from_be_bytes(*len));
-        if len < 12 {
-            self.record("dns_short_message", "DNS message shorter than its header");
-            return Err(Next::End);
-        }
         let packet = rest.get(..len).ok_or(Next::Input)?;
-        // Answering an answer could go on forever.
-        if packet[2] & 0x80 != 0 {
-            self.record("dns_response_as_query", "unsolicited DNS response");
+        if let Some((stage, detail)) = refusal(packet) {
+            self.record(stage, detail);
             return Err(Next::End);
         }
         if out.len() >= MAX_DNS_WIRE_LEN {
@@ -114,3 +119,7 @@ fn push_message(out: &mut Vec<u8>, wire: &[u8]) {
     out.extend_from_slice(&(wire.len() as u16).to_be_bytes());
     out.extend_from_slice(wire);
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/stream/messages.rs"]
+mod tests;

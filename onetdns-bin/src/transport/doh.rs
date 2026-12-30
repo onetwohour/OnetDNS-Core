@@ -11,14 +11,16 @@ use onetdns_http2::{
     DohAnswer, Errand, Need, Oblivious, ObliviousHttp, Refusal, Reply, Request, Site, Web, H1, H2,
 };
 use onetdns_proto::{Message, RecordType};
-use onetdns_runtime::stream::{Asked, Left, Next, Queries, Received, Session, MESSAGE_DEADLINE};
+use onetdns_runtime::stream::{
+    refusal, Asked, Left, Next, Queries, Received, Session, MESSAGE_DEADLINE,
+};
 use onetdns_runtime::{observe, Handler, RequestCtx, Transmit, Transport};
 use onetdns_tls::TlsConnection;
 
 use super::odoh::{ObliviousConn, ObliviousDoh};
 use super::ohttp::OhttpConn;
 use super::tls::Protocol;
-use crate::cache::wire::skip_name;
+use crate::cache::wire::{record_at, skip_questions};
 use crate::native::NativeServer;
 
 /// The management server, set while `control_listen_https` equals a `listen_doh` address. The DoH
@@ -96,28 +98,22 @@ pub(crate) fn http_freshness_secs(wire: &[u8]) -> u32 {
 }
 
 fn shortest_life(wire: &[u8]) -> Option<u32> {
-    let [_, _, _, _, q0, q1, a0, a1, n0, n1, ..] = *wire else {
+    let [_, _, _, _, _, _, a0, a1, n0, n1, ..] = *wire else {
         return None;
     };
-    let questions = u16::from_be_bytes([q0, q1]);
     let answers = u32::from(u16::from_be_bytes([a0, a1]));
     let authorities = u32::from(u16::from_be_bytes([n0, n1]));
-    let mut pos = 12;
-    for _ in 0..questions {
-        pos = skip_name(wire, pos)? + 4;
-    }
+    let mut pos = skip_questions(wire)?;
     let mut shortest = None;
     for at in 0..answers + authorities {
-        let (fixed, rest) = wire.get(skip_name(wire, pos)?..)?.split_first_chunk()?;
-        let [t0, t1, _, _, ttl @ .., l0, l1]: [u8; 10] = *fixed;
-        let rdata = rest.get(..usize::from(u16::from_be_bytes([l0, l1])))?;
-        pos = wire.len() - rest.len() + rdata.len();
-        let mut life = u32::from_be_bytes(ttl);
+        let record = record_at(wire, pos)?;
+        pos = record.end;
+        let mut life = record.ttl;
         if at >= answers {
-            if u16::from_be_bytes([t0, t1]) != RecordType::SOA.0 {
+            if record.rtype != RecordType::SOA {
                 continue;
             }
-            life = life.min(u32::from_be_bytes(*rdata.last_chunk()?));
+            life = life.min(u32::from_be_bytes(*record.rdata.last_chunk()?));
         }
         shortest = Some(shortest.map_or(life, |shortest: u32| shortest.min(life)));
     }
@@ -140,7 +136,7 @@ impl Transmit for Body {
 
 /// The identity of a client's path token, if a client entry lists it: anyone can make one up. A
 /// refused token is logged by its identity, never by the token.
-pub(crate) fn path_token(
+fn path_token(
     handler: &NativeServer,
     transport: &'static str,
     peer: SocketAddr,
@@ -165,6 +161,27 @@ pub(crate) fn path_token(
         identity.as_str(),
     );
     None
+}
+
+/// The identity of a request's path token, if it has one, or the status that refuses the request.
+/// What has no answer in DNS is the request's fault, so it gets a 4xx; a 5xx means a server fault,
+/// and clients would resend to the same server.
+pub(crate) fn admit(
+    handler: &NativeServer,
+    transport: &'static str,
+    client: SocketAddr,
+    query: &[u8],
+    token: Option<&str>,
+) -> Result<Option<TokenIdentity>, &'static str> {
+    if let Some((stage, detail)) = refusal(query) {
+        observe::record_error(transport, stage, Some(client), detail);
+        return Err("400");
+    }
+    let Some(token) = token else {
+        return Ok(None);
+    };
+    let identity = path_token(handler, transport, client, token);
+    identity.map(Some).ok_or("403")
 }
 
 /// What names the client: its certificate, which proves a private key, over a bearer token.
@@ -330,22 +347,16 @@ impl Client {
         }
     }
 
-    /// Refuses what has no answer in DNS. It is the request's fault, so it gets a 4xx; a 5xx means
-    /// a server fault, and clients would resend to the same server.
-    fn check(&self, query: &[u8]) -> Result<(), &'static str> {
-        if query.len() < 12 {
-            self.record("dns_short_message", "DNS message shorter than its header");
-            return Err("400");
-        }
-        if query[2] & 0x80 != 0 {
-            self.record("dns_response_as_query", "unsolicited DNS response");
-            return Err("400");
-        }
-        Ok(())
+    fn admit(
+        &self,
+        query: &[u8],
+        token: Option<&str>,
+    ) -> Result<Option<TokenIdentity>, &'static str> {
+        admit(&self.doh.handler, "doh", self.peer, query, token)
     }
 
     fn resolve(&self, query: &[u8]) -> Result<Option<DohAnswer>, &'static str> {
-        self.check(query)?;
+        self.admit(query, None)?;
         let request = Message::parse(query).map_err(|error| {
             self.record("dns_parse", error);
             "400"
@@ -443,12 +454,9 @@ impl Site for Visit<'_, '_> {
 impl Visit<'_, '_> {
     fn resolve(&mut self, stream: u32, query: &[u8], token: Option<&str>) -> Reply<'_> {
         let client = self.client;
-        if let Err(status) = client.check(query) {
-            return Reply::Status(status);
-        }
-        let named = token.map(|token| path_token(&client.doh.handler, "doh", client.peer, token));
-        let Ok(token) = named.map_or(Ok(None), |named| named.map(Some).ok_or(())) else {
-            return Reply::Status("403");
+        let token = match client.admit(query, token) {
+            Ok(token) => token,
+            Err(status) => return Reply::Status(status),
         };
         let ctx = client.ctx(Some(query), token.as_ref());
         match self.queries.ask(stream, query, &ctx) {

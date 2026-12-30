@@ -45,7 +45,7 @@ fn dot_dns_framing_error_closes_with_close_notify() {
     let mut response = framed(1, "allowed.test", RecordType::A);
     response[4] |= 0x80;
     let faults = [
-        ("dns_short_message", &[0, 5][..]),
+        ("dns_short_message", &[0, 1, 0][..]),
         ("dns_response_as_query", &response),
     ];
     for (stage, sent) in faults {

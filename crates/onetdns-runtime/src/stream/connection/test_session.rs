@@ -1,53 +1,47 @@
-//! For tests: one session without a socket, whose clock and turns the test sets.
+//! For tests: sessions without a socket, whose clock and turns the test sets.
 
-use super::super::fallback::Resolve;
-use super::super::inbox::Inbox;
-use super::super::Service;
-use super::*;
-use crate::Handler;
+use std::io::{self, Read, Write};
+
 use onetdns_core::workers::Pool;
 
-/// Writes arrive as the client's input, and reads take the session's output.
-pub struct TestSession {
-    pub session: Box<dyn Session>,
-    /// What the session needed last.
-    pub next: Next,
-    pub out: Vec<u8>,
+use super::*;
+use crate::stream::fallback::Resolve;
+use crate::stream::inbox::Inbox;
+use crate::stream::Service;
+use crate::Handler;
+
+/// What one session asks, answered by a lane of its own.
+pub struct TestQueries {
     /// Whether it is its turn for the work of a handshake.
     pub turn: bool,
     used: Use,
     start: Instant,
     now: Now,
-    unread: Vec<u8>,
     handler: Arc<dyn Handler>,
     connections: Arc<ConnectionLimiter>,
     fallbacks: Arc<Fallbacks>,
     in_flight: InFlight,
+    writer: Writer,
 }
 
-impl TestSession {
-    /// None when the service refuses the client, which comes from loopback.
-    pub fn open(service: &impl Service, handler: Arc<dyn Handler>) -> Option<Self> {
-        let session = service.open(([127, 0, 0, 1], 1).into())?;
+impl TestQueries {
+    pub fn new(handler: Arc<dyn Handler>) -> Self {
         let now = Now::read();
         let resolve = Resolve {
             handler: handler.clone(),
             inbox: Arc::new(Inbox::new().unwrap()),
         };
-        Some(Self {
-            session,
-            next: Next::Input,
-            out: Vec::new(),
+        Self {
             turn: true,
             used: Use::none(now.instant),
             start: now.instant,
             now,
-            unread: Vec::new(),
             handler,
             connections: Arc::default(),
             fallbacks: Pool::taking_turns("test-spare", resolve, usize::MAX),
             in_flight: InFlight::default(),
-        })
+            writer: Writer::new(),
+        }
     }
 
     pub fn at(&self, seconds: u64) -> Instant {
@@ -58,18 +52,25 @@ impl TestSession {
         self.now.instant = self.at(seconds);
     }
 
+    pub fn now(&self) -> Instant {
+        self.now.instant
+    }
+
+    pub fn wait(&mut self, time: Duration) {
+        self.now.instant += time;
+    }
+
     /// Whether it was used at all, and since when it is idle.
     pub fn idle(&self) -> (bool, Instant) {
         (self.used.fresh, self.used.last)
     }
 
-    pub fn receive(&mut self, bytes: &[u8]) -> Next {
-        self.unread.extend_from_slice(bytes);
+    pub fn with<T>(&mut self, ask: impl FnOnce(&mut Queries<'_>) -> T) -> T {
         let poller = Poller::new().unwrap();
         let mut lane = self.handler.lane(&poller);
-        let mut queries = Queries {
+        ask(&mut Queries {
             lane: &mut *lane,
-            writer: &mut Writer::new(),
+            writer: &mut self.writer,
             in_flight: &mut self.in_flight,
             used: &mut self.used,
             connections: &self.connections,
@@ -81,10 +82,38 @@ impl TestSession {
                 queries: u32::MAX,
                 handshake: self.turn,
             },
-        };
+        })
+    }
+}
+
+/// Writes arrive as the client's input, and reads take the session's output.
+pub struct TestSession {
+    pub session: Box<dyn Session>,
+    pub queries: TestQueries,
+    /// What the session needed last.
+    pub next: Next,
+    pub out: Vec<u8>,
+    unread: Vec<u8>,
+}
+
+impl TestSession {
+    /// None when the service refuses the client, which comes from loopback.
+    pub fn open(service: &impl Service, handler: Arc<dyn Handler>) -> Option<Self> {
+        Some(Self {
+            session: service.open(([127, 0, 0, 1], 1).into())?,
+            queries: TestQueries::new(handler),
+            next: Next::Input,
+            out: Vec::new(),
+            unread: Vec::new(),
+        })
+    }
+
+    pub fn receive(&mut self, bytes: &[u8]) -> Next {
+        self.unread.extend_from_slice(bytes);
+        let (session, out) = (&mut self.session, &mut self.out);
         let received = self
-            .session
-            .receive(&mut self.unread, &mut queries, &mut self.out);
+            .queries
+            .with(|queries| session.receive(&mut self.unread, queries, out));
         self.unread.drain(..received.used);
         self.next = received.next;
         self.next

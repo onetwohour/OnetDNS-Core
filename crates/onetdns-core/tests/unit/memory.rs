@@ -324,7 +324,6 @@ fn the_limit_is_known_and_no_more_than_physical_memory() {
 fn the_holders_together_keep_at_most_half() {
     use super::Holder::*;
     let holders = [
-        QuicConnections,
         RecursionCaches,
         ForwardChains,
         DnscryptKeys,

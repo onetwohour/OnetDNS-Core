@@ -1,21 +1,21 @@
 //! What the rest of the process leaves for a loop.
 
 use std::io;
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use onetdns_core::admission::ConnectionGuard;
 use onetdns_core::poll::Waker;
 
-use super::Listener;
+use super::{DatagramService, Listener, Service};
 use crate::Tag;
 
 pub(super) enum Event {
     Listen(Listen),
     Stop(Arc<Listener>),
     /// A connection another loop accepted.
-    Connection(Accepted),
+    Connection(Accepted, Arc<dyn Service>),
     /// An empty `wire` is no answer.
     Answer {
         tag: Tag,
@@ -27,12 +27,24 @@ pub(super) enum Event {
 }
 
 pub(super) struct Listen {
-    pub socket: Arc<TcpListener>,
+    pub socket: ListenSocket,
     pub listener: Arc<Listener>,
     pub reading: Sender<()>,
-    /// The connections go to every loop in turn.
-    pub deal: bool,
     pub outcome: Sender<io::Result<()>>,
+}
+
+/// See `Acceptor` and `Endpoint`, which it becomes.
+pub(super) enum ListenSocket {
+    Tcp {
+        socket: Arc<TcpListener>,
+        service: Arc<dyn Service>,
+        deal: bool,
+    },
+    Udp {
+        socket: Arc<UdpSocket>,
+        service: Arc<dyn DatagramService>,
+        at: usize,
+    },
 }
 
 /// Dropped in field order, as `Connection` is.
