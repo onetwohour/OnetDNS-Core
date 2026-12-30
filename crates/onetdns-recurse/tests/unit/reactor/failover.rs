@@ -5,9 +5,7 @@ use std::sync::Mutex;
 
 use super::*;
 use crate::exchange::UNKNOWN_SERVER_PATIENCE;
-use crate::testing::{asking_order, referral};
-
-const TIMEOUT: Duration = Duration::from_secs(4);
+use crate::testing::{asking_order, referral, spawn_tcp_server};
 
 fn loopback(last: u8) -> Ipv4Addr {
     Ipv4Addr::new(127, 0, 0, last)
@@ -57,6 +55,24 @@ fn finds_target(recursor: &Recursor, qname: &str) -> bool {
         .is_ok_and(|msg| answers_target(&msg))
 }
 
+/// Looks up with the clock standing still, so no step may wait for time to pass.
+fn finds_target_at_once(recursor: &Recursor, qname: &str) -> bool {
+    let poller = Poller::new().unwrap();
+    let mut reactor = Reactor::new(&poller);
+    start(&mut reactor, recursor, qname);
+    let now = Instant::now();
+    let mut ready = Vec::new();
+    while reactor.done.is_empty() {
+        poller.wait(&mut ready, Some(AMPLE)).unwrap();
+        if ready.is_empty() {
+            return false;
+        }
+        reactor.advance(recursor, &ready, now);
+    }
+    let found = reactor.done[0].result.as_ref();
+    found.is_ok_and(|found| answers_target(&found.message))
+}
+
 #[test]
 /// Dropping such a reply would wait out the server's share of the time and count it as silent.
 fn a_reply_of_no_use_has_the_next_server_asked_at_once() {
@@ -80,11 +96,9 @@ fn a_reply_of_no_use_has_the_next_server_asked_at_once() {
             }),
         ),
     ] {
-        let recursor = recursor(vec![bad, good], TIMEOUT);
-        let started = Instant::now();
-        assert!(finds_target(&recursor, "example"), "{reply}");
+        let recursor = recursor(vec![bad, good], AMPLE);
         assert!(
-            started.elapsed() < UNKNOWN_SERVER_PATIENCE,
+            finds_target_at_once(&recursor, "example"),
             "{reply}: 답한 서버를 기다렸습니다"
         );
         let unknown = SocketAddr::new(loopback(250).into(), PORT);
@@ -105,16 +119,35 @@ fn a_reply_of_no_use_has_the_next_server_asked_at_once() {
 }
 
 #[test]
+/// The flag turns on when the startup check ends, mid-resolution for anything started earlier.
+/// Choosing the transport once per server list would keep asking the remaining servers over the
+/// intercepted UDP.
+fn authority_tcp_switch_applies_to_servers_asked_after_it_turns_on() {
+    const PORT: u16 = 5422;
+    let switch = Arc::new(AtomicBool::new(false));
+    let flip = switch.clone();
+    let refuse = answering(ResponseCode::Refused);
+    let first = serve(88, PORT, move |req| {
+        flip.store(true, Ordering::Relaxed);
+        refuse(req)
+    });
+    let second = serve(89, PORT, |req| a_answer(req, Ipv4Addr::new(10, 9, 9, 88)));
+    spawn_tcp_server(second, |req| a_answer(req, TARGET));
+    let recursor = recursor(vec![first, second], AMPLE).with_authority_tcp(switch);
+    assert!(
+        finds_target_at_once(&recursor, "host"),
+        "판정이 켜진 뒤에도 UDP로 물어 가로챈 답을 받았습니다"
+    );
+}
+
+#[test]
 fn a_server_that_refuses_minimized_names_is_asked_for_the_whole_one() {
     const PORT: u16 = 5447;
     let root = serve(194, PORT, |req| match req.questions[0].qtype {
         RecordType::A => a_answer(req, TARGET),
         _ => answering(ResponseCode::Refused)(req),
     });
-    assert!(finds_target(
-        &recursor(vec![root], TIMEOUT),
-        "www.zone.test"
-    ));
+    assert!(finds_target(&recursor(vec![root], AMPLE), "www.zone.test"));
 }
 
 #[test]
@@ -127,7 +160,7 @@ fn a_walk_that_fails_from_a_cached_delegation_starts_over_at_the_root() {
     let old = serve(196, PORT, answering(ResponseCode::Refused));
     serve(197, PORT, |req| a_answer(req, TARGET));
     for down in [false, true] {
-        let recursor = recursor(vec![root], TIMEOUT);
+        let recursor = recursor(vec![root], AMPLE);
         recursor.deleg_store(&zone, &[old], 3600);
         if down {
             take_down(&recursor, old, &zone);
@@ -149,7 +182,7 @@ fn a_walk_that_starts_over_leaves_from_another_port() {
             server.set_read_timeout(limit).unwrap();
             server
         });
-        let recursor = recursor(vec![root.local_addr().unwrap()], TIMEOUT);
+        let recursor = recursor(vec![root.local_addr().unwrap()], AMPLE);
         let zone = name("moved.test");
         recursor.deleg_store(&zone, &[old.local_addr().unwrap()], 3600);
         let poller = Poller::new().unwrap();
@@ -186,10 +219,7 @@ fn the_names_left_are_looked_up_when_the_servers_known_cannot_answer() {
     });
     serve(199, PORT, answering(ResponseCode::Refused));
     serve(200, PORT, |req| a_answer(req, TARGET));
-    assert!(finds_target(
-        &recursor(vec![root], TIMEOUT),
-        "host.lame.test"
-    ));
+    assert!(finds_target(&recursor(vec![root], AMPLE), "host.lame.test"));
 }
 
 #[test]
@@ -215,7 +245,7 @@ fn a_server_that_failed_is_not_asked_again_beside_those_found_since() {
         });
         count
     });
-    let result = recursor(vec![root], TIMEOUT).resolve(&name("www.lame.test"), RecordType::A);
+    let result = recursor(vec![root], AMPLE).resolve(&name("www.lame.test"), RecordType::A);
     assert_eq!(result.err(), Some(RecurseError::NoReachableNs));
     assert_eq!(asks.map(|count| count.load(Ordering::SeqCst)), [1, 1]);
 }
@@ -236,11 +266,9 @@ fn the_names_left_are_looked_up_when_nothing_can_be_sent() {
     });
     serve(185, PORT, |req| a_answer(req, TARGET));
     let reachable = ["127.0.0.0/8", "255.255.255.255/32"].map(|net| net.parse().unwrap());
-    let recursor = recursor(vec![root], TIMEOUT).with_server_acl(vec![], reachable.into());
-    let started = Instant::now();
-    assert!(finds_target(&recursor, "www.bcast.test"));
+    let recursor = recursor(vec![root], AMPLE).with_server_acl(vec![], reachable.into());
     assert!(
-        started.elapsed() < UNKNOWN_SERVER_PATIENCE,
+        finds_target_at_once(&recursor, "www.bcast.test"),
         "보내지 못한 서버를 기다렸습니다"
     );
 }
@@ -255,7 +283,7 @@ fn a_name_server_lookup_that_cannot_start_moves_on_to_the_next_name() {
     });
     let b = serve(205, PORT, |req| a_answer(req, loopback(206)));
     serve(206, PORT, |req| a_answer(req, TARGET));
-    let recursor = recursor(vec![root], TIMEOUT);
+    let recursor = recursor(vec![root], AMPLE);
     for (zone, server) in [("known.test", known), ("b.test", b)] {
         recursor.deleg_store(&name(zone), &[server], 3600);
     }
@@ -294,7 +322,7 @@ fn only_the_addresses_of_the_name_server_itself_are_asked() {
         }
         _ => nodata(req),
     });
-    let recursor = recursor(vec![root], TIMEOUT);
+    let recursor = recursor(vec![root], AMPLE);
     for qname in ["www.zone.test", "www.aliased.test"] {
         assert!(finds_target(&recursor, qname), "{qname}");
     }
@@ -326,7 +354,7 @@ fn a_name_server_behind_endless_aliases_is_passed_over() {
         _ => nodata(req),
     });
     serve(234, PORT, |req| a_answer(req, TARGET));
-    let recursor = recursor(vec![root], TIMEOUT).with_cname_limit(LIMIT);
+    let recursor = recursor(vec![root], AMPLE).with_cname_limit(LIMIT);
     assert!(finds_target(&recursor, "www.zone.test"));
     assert_eq!(count.load(Ordering::SeqCst), 1 + usize::from(LIMIT));
 }
@@ -347,7 +375,7 @@ fn a_name_server_lookup_starts_at_a_cached_delegation_whose_keys_are_unknown() {
     });
     let b = serve(211, PORT, |req| a_answer(req, loopback(211)));
     let zones = SignedZones::new("127.0.0.1", SignAlgorithm::default(), &[], &[]);
-    let recursor = recursor(vec![root], TIMEOUT).with_trust_anchors(vec![zones.anchor]);
+    let recursor = recursor(vec![root], AMPLE).with_trust_anchors(vec![zones.anchor]);
     recursor.deleg_store(&name("b.test"), &[b], 3600);
     let _ = recursor.resolve(&name("www.zone.test"), RecordType::A);
     let seen = seen.lock().unwrap();
@@ -387,7 +415,7 @@ fn datagrams_that_do_not_answer_the_query_are_dropped() {
             send(&server, &a_answer(&req, TARGET));
         }
     });
-    assert!(finds_target(&recursor(vec![root], TIMEOUT), "example"));
+    assert!(finds_target(&recursor(vec![root], AMPLE), "example"));
 }
 
 #[test]
@@ -403,7 +431,7 @@ fn a_resolution_out_of_queries_fails_as_such_and_keeps_the_cached_path() {
     });
     let cached = name("b.test");
     for (slots, when) in [(1, "찾기 전"), (2, "찾는 동안")] {
-        let recursor = recursor(vec![root], TIMEOUT);
+        let recursor = recursor(vec![root], AMPLE);
         recursor.deleg_store(&cached, &[b], 3600);
         let poller = Poller::new().unwrap();
         let mut reactor = Reactor::new(&poller);
@@ -446,7 +474,7 @@ fn a_resolution_waiting_on_a_lookup_asks_nothing() {
         })
     });
     serve(219, PORT, |req| a_answer(req, TARGET));
-    let recursor = recursor(roots.into(), TIMEOUT);
+    let recursor = recursor(roots.into(), AMPLE);
     let poller = Poller::new().unwrap();
     let mut reactor = Reactor::new(&poller);
     start(&mut reactor, &recursor, "www.zone.test");
@@ -473,8 +501,8 @@ fn a_silent_server_is_blamed_only_past_its_patience() {
     let poller = Poller::new().unwrap();
     let mut udp = UdpSockets::new(&poller);
     let place = &mut place(&mut udp);
-    for (given, blamed) in [(Duration::from_millis(50), false), (TIMEOUT, true)] {
-        let recursor = recursor(vec![server], TIMEOUT);
+    for (given, blamed) in [(Duration::from_millis(50), false), (AMPLE, true)] {
+        let recursor = recursor(vec![server], AMPLE);
         for _ in 0..3 {
             let now = Instant::now();
             let end = now + given;
@@ -501,12 +529,12 @@ fn the_next_server_is_not_asked_past_the_deadline() {
         server
     });
     let roots = servers.iter().map(|server| server.local_addr().unwrap());
-    let recursor = recursor(roots.collect(), TIMEOUT);
+    let recursor = recursor(roots.collect(), AMPLE);
     let poller = Poller::new().unwrap();
     let mut udp = UdpSockets::new(&poller);
     let place = &mut place(&mut udp);
     let now = Instant::now();
-    let end = now + TIMEOUT;
+    let end = now + AMPLE;
     let mut session = session(&recursor, end);
     assert!(session.ask(&recursor, place, now).is_none());
     assert!(matches!(
@@ -521,7 +549,7 @@ fn the_next_server_is_not_asked_past_the_deadline() {
 /// Until that probe's time was over, no other query would ask the server.
 fn a_query_out_of_time_does_not_take_the_probe_of_a_server() {
     let root = SocketAddr::new(loopback(250).into(), 53);
-    let recursor = recursor(vec![root], TIMEOUT);
+    let recursor = recursor(vec![root], AMPLE);
     take_down(&recursor, root, &Name::root());
     let backed_off = Instant::now() + Duration::from_secs(600);
     let poller = Poller::new().unwrap();
@@ -543,7 +571,7 @@ fn a_referral_read_past_the_deadline_is_not_followed() {
     });
     let child = onetdns_core::udp::bind((loopback(213), PORT)).unwrap();
     child.set_nonblocking(true).unwrap();
-    let recursor = recursor(vec![root], TIMEOUT);
+    let recursor = recursor(vec![root], AMPLE);
     let poller = Poller::new().unwrap();
     let mut reactor = Reactor::new(&poller);
     start(&mut reactor, &recursor, "www.zone.test");
@@ -552,7 +580,7 @@ fn a_referral_read_past_the_deadline_is_not_followed() {
         .wait(&mut ready, Some(Duration::from_secs(10)))
         .unwrap();
     assert!(!ready.is_empty(), "루트의 답이 오지 않았습니다");
-    reactor.advance(&recursor, &ready, Instant::now() + TIMEOUT);
+    reactor.advance(&recursor, &ready, Instant::now() + AMPLE);
     assert!(matches!(
         reactor.done.as_slice(),
         [Completion {

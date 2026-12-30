@@ -1,12 +1,11 @@
 use super::*;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use onetdns_proto::RData;
 
 use crate::testing::{
-    a_answer, base, referral, spawn_cohosted_zones, spawn_server, COHOSTED_TARGET,
+    a_answer, base, referral, spawn_cohosted_zones, spawn_server, AMPLE, COHOSTED_TARGET,
 };
 
 #[test]
@@ -66,7 +65,7 @@ fn a_referral_with_partial_glue_uses_what_it_has() {
     });
 
     let root_server = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 38)), PORT);
-    let rec = Recursor::new(vec![root_server], Duration::from_secs(2))
+    let rec = Recursor::new(vec![root_server], AMPLE)
         .with_port(PORT)
         .with_test_loopback();
     let resp = rec
@@ -117,7 +116,7 @@ fn harden_referral_path_allows_empty_non_terminals() {
     });
 
     let root_server = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 83)), PORT);
-    let recursor = Recursor::new(vec![root_server], Duration::from_secs(2))
+    let recursor = Recursor::new(vec![root_server], AMPLE)
         .with_port(PORT)
         .with_test_loopback()
         .with_harden_referral_path(true);
@@ -152,7 +151,7 @@ fn recursion_limit_bounds_followed_delegations() {
     });
 
     let recursor = |limit| {
-        Recursor::new(vec![root_server], Duration::from_secs(2))
+        Recursor::new(vec![root_server], AMPLE)
             .with_port(PORT)
             .with_test_loopback()
             .with_recursion_limit(limit)
@@ -183,7 +182,7 @@ fn an_authoritative_ns_answer_is_followed_as_a_zone_cut() {
         PORT,
     );
 
-    let rec = Recursor::new(vec![root], Duration::from_secs(3))
+    let rec = Recursor::new(vec![root], AMPLE)
         .with_port(PORT)
         .with_test_loopback();
     let resp = rec
@@ -218,7 +217,7 @@ fn nodata_at_a_hidden_child_apex_is_accepted_with_its_soa() {
         Ipv4Addr::new(127, 0, 0, 80),
         PORT,
     );
-    let rec = Recursor::new(vec![root], Duration::from_secs(3))
+    let rec = Recursor::new(vec![root], AMPLE)
         .with_port(PORT)
         .with_test_loopback();
     let resp = rec
@@ -265,7 +264,7 @@ fn qname_minimization_hides_full_name() {
             IpAddr::V4(Ipv4Addr::new(127, 0, 0, 20)),
             PORT,
         )],
-        Duration::from_secs(2),
+        AMPLE,
     )
     .with_port(PORT)
     .with_test_loopback();
@@ -320,7 +319,7 @@ fn a_name_missing_above_the_one_asked_ends_only_a_strict_walk() {
         (true, &["test"][..]),
         (false, &["test", "www.gone.test"][..]),
     ] {
-        let rec = Recursor::new(vec![root], Duration::from_secs(2))
+        let rec = Recursor::new(vec![root], AMPLE)
             .with_port(PORT)
             .with_test_loopback()
             .with_qname_min_strict(strict);
@@ -352,12 +351,9 @@ fn parent_bailiwick_accepts_valid_sibling_glue() {
         referral(req, "com", "a.gtld.test", com_ip)
     });
 
-    let rec = Recursor::new(
-        vec![SocketAddr::new(IpAddr::V4(root_ip), PORT)],
-        Duration::from_secs(2),
-    )
-    .with_port(PORT)
-    .with_test_loopback();
+    let rec = Recursor::new(vec![SocketAddr::new(IpAddr::V4(root_ip), PORT)], AMPLE)
+        .with_port(PORT)
+        .with_test_loopback();
     let response = rec
         .resolve(&Name::from_str("www.example.com").unwrap(), RecordType::A)
         .expect("sibling glue를 사용해 해석 성공");
@@ -395,7 +391,7 @@ fn bailiwick_rejects_out_of_zone_glue() {
             IpAddr::V4(Ipv4Addr::new(127, 0, 0, 10)),
             PORT,
         )],
-        Duration::from_millis(500),
+        AMPLE,
     )
     .with_port(PORT)
     .with_test_loopback();
@@ -430,7 +426,7 @@ fn malformed_authority_response_fails_over_to_next_server() {
         a_answer(req, Ipv4Addr::new(1, 2, 3, 4))
     });
 
-    let rec = Recursor::new(vec![bad, good], Duration::from_millis(600))
+    let rec = Recursor::new(vec![bad, good], AMPLE)
         .with_port(PORT)
         .with_test_loopback();
     let response = rec
@@ -460,12 +456,9 @@ fn servfail_authority_ns_cannot_seed_delegation_cache() {
         response
     });
 
-    let rec = Recursor::new(
-        vec![SocketAddr::new(IpAddr::V4(root_ip), PORT)],
-        Duration::from_millis(300),
-    )
-    .with_port(PORT)
-    .with_test_loopback();
+    let rec = Recursor::new(vec![SocketAddr::new(IpAddr::V4(root_ip), PORT)], AMPLE)
+        .with_port(PORT)
+        .with_test_loopback();
     let result = rec.resolve(&Name::from_str("victim.test").unwrap(), RecordType::A);
     assert!(
         matches!(result, Err(RecurseError::NoReachableNs)),

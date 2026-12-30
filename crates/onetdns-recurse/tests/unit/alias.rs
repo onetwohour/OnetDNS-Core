@@ -1,9 +1,8 @@
 use super::*;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::time::Duration;
 
 use crate::response::{is_relevant_positive, response_usable_for_iteration};
-use crate::testing::{base, referral, spawn_server};
+use crate::testing::{base, referral, spawn_server, AMPLE};
 use crate::Recursor;
 
 #[test]
@@ -129,7 +128,7 @@ fn follows_cname_chain() {
             IpAddr::V4(Ipv4Addr::new(127, 0, 0, 4)),
             PORT,
         )],
-        Duration::from_secs(2),
+        AMPLE,
     )
     .with_port(PORT)
     .with_test_loopback();

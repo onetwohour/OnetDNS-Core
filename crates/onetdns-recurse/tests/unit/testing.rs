@@ -1,12 +1,15 @@
 //! Test fixtures: fake authoritative servers, signed zone hierarchies, and their records.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use onetdns_proto::{Header, Message, Name, RData, Record, RecordType, ResponseCode};
 
 use crate::walk::ZoneStep;
 use crate::Recursor;
+
+/// More time than a query takes on a busy machine, so only a wrong outcome uses it up.
+pub(crate) const AMPLE: Duration = Duration::from_secs(30);
 
 thread_local! {
     /// The bogus answers of this thread, which tests running beside it leave alone.

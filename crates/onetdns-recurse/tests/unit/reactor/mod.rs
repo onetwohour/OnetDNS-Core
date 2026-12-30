@@ -10,7 +10,7 @@ use std::time::Duration;
 use onetdns_dnssec::sign::SignAlgorithm;
 use onetdns_proto::{RData, ResponseCode};
 
-use crate::testing::{a_answer, base, referral, spawn_authority, spawn_server, SignedZones};
+use crate::testing::{a_answer, base, referral, spawn_authority, spawn_server, SignedZones, AMPLE};
 
 mod failover;
 
@@ -123,7 +123,7 @@ fn queries_for_one_question_share_a_resolution() {
         }
         _ => a_answer(req, TARGET),
     });
-    let recursor = recursor(vec![root], Duration::from_secs(2));
+    let recursor = recursor(vec![root], AMPLE);
     let poller = Poller::new().unwrap();
     let mut reactor = Reactor::new(&poller);
     start(&mut reactor, &recursor, "alias");
@@ -160,7 +160,7 @@ fn a_reply_sent_twice_ends_one_wait_after_its_query() {
     let root = onetdns_core::udp::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     root.set_read_timeout(limit).unwrap();
     let server = root.local_addr().unwrap();
-    let recursor = recursor(vec![server], Duration::from_secs(2));
+    let recursor = recursor(vec![server], AMPLE);
     let poller = Poller::new().unwrap();
     for slot_reused in [false, true] {
         let mut reactor = Reactor::new(&poller);
@@ -193,8 +193,7 @@ fn a_reply_sent_twice_ends_one_wait_after_its_query() {
 fn a_query_to_validate_does_not_join_one_that_is_not() {
     let root = spawn_server("127.0.0.1", 0, |req| a_answer(req, TARGET));
     let zones = SignedZones::new("127.0.0.1", SignAlgorithm::default(), &[], &[]);
-    let recursor =
-        recursor(vec![root], Duration::from_secs(2)).with_trust_anchors(vec![zones.anchor]);
+    let recursor = recursor(vec![root], AMPLE).with_trust_anchors(vec![zones.anchor]);
     let poller = Poller::new().unwrap();
     let mut reactor = Reactor::new(&poller);
     let mut submit = |validate| {
@@ -210,7 +209,7 @@ fn a_query_to_validate_does_not_join_one_that_is_not() {
 #[test]
 fn as_many_resolutions_start_as_sockets_are_left_for_them() {
     let silent = onetdns_core::udp::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let recursor = recursor(vec![silent.local_addr().unwrap()], Duration::from_secs(2));
+    let recursor = recursor(vec![silent.local_addr().unwrap()], AMPLE);
     let poller = Poller::new().unwrap();
     // A share of none still resolves one query at a time.
     for (sockets, taken) in [(0, 1), (1, 1), (3, 3)] {
@@ -326,7 +325,7 @@ fn nested_name_server_lookups_need_one_socket() {
         "ns.b.test" => a_answer(req, Ipv4Addr::new(127, 0, 0, 202)),
         _ => a_answer(req, TARGET),
     });
-    let recursor = recursor(vec![root], Duration::from_secs(2));
+    let recursor = recursor(vec![root], AMPLE);
     let poller = Poller::new().unwrap();
     let mut reactor = Reactor::new(&poller);
     reactor.set_sockets(1);
@@ -350,7 +349,7 @@ fn name_server_lookups_nest_no_deeper_than_the_limit() {
         let serial = serial.fetch_add(1, Ordering::SeqCst);
         glueless(req, "chain", &[format!("ns{serial}.chain")])
     });
-    let recursor = recursor(vec![root], Duration::from_secs(2))
+    let recursor = recursor(vec![root], AMPLE)
         .with_ns_lookup_depth(DEPTH)
         .with_test_ipv6_route(false);
     let poller = Poller::new().unwrap();
@@ -462,32 +461,37 @@ fn name_servers_are_looked_up_until_one_has_an_address() {
         }
     });
     spawn_server("127.0.0.2", root.port(), |req| a_answer(req, TARGET));
-    let recursor = recursor(vec![root], Duration::from_secs(2));
+    let recursor = recursor(vec![root], AMPLE);
     let found = recursor.resolve(&name("www.example"), RecordType::A);
     assert!(found.is_ok_and(|msg| answers_target(&msg)));
 }
 
 #[test]
-/// A second link takes the query past its time, so a third is asked only if each got a time of
-/// its own.
+/// Each link takes three quarters of the time, so the second ends the query unless each got a time
+/// of its own.
 fn aliases_share_the_time_of_the_query() {
-    const TIMEOUT: Duration = Duration::from_millis(300);
-    let count = Arc::new(AtomicUsize::new(0));
-    let asks = count.clone();
-    let root = spawn_server("127.0.0.1", 0, move |req| {
-        let serial = asks.fetch_add(1, Ordering::SeqCst);
-        std::thread::sleep(TIMEOUT * 3 / 4);
+    const TIMEOUT: Duration = Duration::from_secs(10);
+    let root = spawn_server("127.0.0.1", 0, |req| {
+        let qname = asked(req);
         let mut m = nodata(req);
-        m.answers.push(alias(&asked(req), &format!("hop{serial}")));
+        m.answers.push(alias(&qname, &format!("{qname}-next")));
         m
     });
     let recursor = recursor(vec![root], TIMEOUT);
-    assert_eq!(
-        recursor.resolve(&name("victim"), RecordType::A).err(),
-        Some(RecurseError::NoResponse)
-    );
-    std::thread::sleep(TIMEOUT);
-    assert_eq!(count.load(Ordering::SeqCst), 2);
+    let poller = Poller::new().unwrap();
+    let mut reactor = Reactor::new(&poller);
+    start(&mut reactor, &recursor, "victim");
+    let started = Instant::now();
+    let mut ready = Vec::new();
+    for link in 1..=2 {
+        assert!(reactor.done.is_empty(), "시한 전에 끝냈습니다");
+        poller.wait(&mut ready, Some(TIMEOUT)).unwrap();
+        reactor.advance(&recursor, &ready, started + TIMEOUT * 3 / 4 * link);
+    }
+    let [Completion { result, .. }] = reactor.done.as_slice() else {
+        panic!("별칭마다 시한을 새로 셉니다");
+    };
+    assert_eq!(result.as_ref().err(), Some(&RecurseError::NoResponse));
 }
 
 #[test]
@@ -512,7 +516,7 @@ fn dname_links_count_against_a_limit_of_their_own() {
         (LINKS, None),
         (LINKS - 1, Some(RecurseError::TooManyDnames)),
     ] {
-        let recursor = recursor(vec![root], Duration::from_secs(2))
+        let recursor = recursor(vec![root], AMPLE)
             .with_cname_limit(1)
             .with_dname_limit(limit);
         let found = recursor.resolve(&name("www.d0"), RecordType::A);

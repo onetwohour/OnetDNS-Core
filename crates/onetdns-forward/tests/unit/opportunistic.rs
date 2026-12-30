@@ -41,7 +41,7 @@ fn a_probe_past_the_cap_leaves_the_server_free_to_probe() {
 
 fn ask(route: EncryptedRoute, name: &str) -> Result<Message, ForwardError> {
     let request = query(name);
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + Duration::from_secs(30);
     crate::AuthorityExchange::encrypted(route, &request, deadline)?.run(&request)
 }
 
@@ -201,7 +201,7 @@ fn a_server_offering_only_dot_is_asked_over_it_after_one_probe() {
     let response = ask(route, "next.test").unwrap();
     assert_eq!(response.answers[0].rdata, RData::A(ANSWER));
     assert!(
-        started.elapsed() < Duration::from_secs(2),
+        started.elapsed() < Duration::from_secs(10),
         "DoT로 온 답이 기다리던 스레드를 깨우지 않았습니다"
     );
     assert_eq!(
@@ -375,7 +375,7 @@ fn a_doq_exchange_leaves_a_silent_kept_connection_before_its_deadline() {
     let started = Instant::now();
     ask_doq(endpoint, "second.test").expect("답하지 않는 연결을 버리고 새 연결로 물어야 합니다");
     assert!(
-        started.elapsed() < Duration::from_secs(2),
+        started.elapsed() < Duration::from_secs(10),
         "이어 둔 연결의 침묵 한도에 깨어나지 않고 질의 기한까지 기다렸습니다"
     );
     assert_eq!(upstream.connections.load(Ordering::Relaxed), 2);

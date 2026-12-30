@@ -7,7 +7,7 @@ use onetdns_proto::Record;
 
 use crate::infra::InfraKey;
 use crate::keys::ZoneTrust;
-use crate::testing::{a_answer, base, name_key, ns_addr_key, referral, spawn_server};
+use crate::testing::{a_answer, base, name_key, ns_addr_key, referral, spawn_server, AMPLE};
 
 /// The IPv4 addresses kept for the name server `name`.
 fn addrs_cached(rec: &Recursor, name: &Name) -> Option<Vec<IpAddr>> {
@@ -489,7 +489,7 @@ fn glueless_nameserver_lookup_stops_at_the_first_usable_address() {
         PORT,
         false,
     );
-    let rec = Recursor::new(vec![root], Duration::from_secs(3))
+    let rec = Recursor::new(vec![root], AMPLE)
         .with_port(PORT)
         .with_test_loopback();
     let resp = rec
@@ -598,7 +598,7 @@ fn a_name_server_with_only_an_ipv6_address_is_found() {
         m
     });
     spawn_server("[::1]", PORT, |req| a_answer(req, GLUELESS_TARGET));
-    let rec = Recursor::new(vec![root], Duration::from_secs(2))
+    let rec = Recursor::new(vec![root], AMPLE)
         .with_port(PORT)
         .with_test_loopback()
         .with_test_ipv6_route(true);
@@ -637,7 +637,7 @@ fn the_names_of_one_referral_share_one_lookup_depth() {
     spawn_server(&server.to_string(), PORT, |req| {
         a_answer(req, GLUELESS_TARGET)
     });
-    let rec = Recursor::new(vec![root], Duration::from_secs(3))
+    let rec = Recursor::new(vec![root], AMPLE)
         .with_port(PORT)
         .with_test_loopback()
         .with_ns_lookup_depth(1);
@@ -668,7 +668,7 @@ fn glueless_nameserver_lookup_does_not_validate() {
         digest_type: 2,
         digest: vec![1; 32],
     };
-    let rec = Recursor::new(vec![root], Duration::from_secs(3))
+    let rec = Recursor::new(vec![root], AMPLE)
         .with_port(PORT)
         .with_test_loopback()
         .with_trust_anchors(vec![anchor])
@@ -749,12 +749,9 @@ fn ns_side_query_caches_only_reachable_answer_chain_addresses() {
         }
     });
 
-    let rec = Recursor::new(
-        vec![SocketAddr::new(IpAddr::V4(root_ip), PORT)],
-        Duration::from_secs(1),
-    )
-    .with_port(PORT)
-    .with_test_loopback();
+    let rec = Recursor::new(vec![SocketAddr::new(IpAddr::V4(root_ip), PORT)], AMPLE)
+        .with_port(PORT)
+        .with_test_loopback();
     let response = rec
         .resolve(&Name::from_str("victim.test").unwrap(), RecordType::A)
         .expect("glue 없는 NS를 안전하게 side-resolve");

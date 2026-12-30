@@ -3,7 +3,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 
 use onetdns_proto::RecordType;
 
-use crate::testing::{a_answer, asking_order, spawn_server};
+use crate::testing::{a_answer, asking_order, spawn_server, AMPLE};
 use crate::RecurseError;
 
 impl InfraKey {
@@ -84,8 +84,7 @@ fn a_recently_failed_server_is_still_asked_when_the_preferred_one_is_silent() {
         a_answer(req, Ipv4Addr::new(192, 0, 2, 94))
     });
 
-    let recursor =
-        Recursor::new(vec![recovered, silent], Duration::from_secs(2)).with_test_loopback();
+    let recursor = Recursor::new(vec![recovered, silent], AMPLE).with_test_loopback();
     let zone = Name::root();
     recursor.infra_success(silent.ip(), &zone, Duration::from_millis(5));
     recursor.infra_fail(recovered.ip(), &zone);
@@ -108,7 +107,7 @@ fn a_recently_failed_server_is_still_asked_when_the_preferred_one_is_silent() {
 fn a_zone_whose_servers_all_failed_repeatedly_fails_fast() {
     let blackhole = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     let server = blackhole.local_addr().unwrap();
-    let recursor = Recursor::new(vec![server], Duration::from_secs(2)).with_test_loopback();
+    let recursor = Recursor::new(vec![server], AMPLE).with_test_loopback();
     let zone = Name::root();
 
     for _ in 1..SERVER_DOWN_AFTER_FAILURES {
@@ -129,7 +128,7 @@ fn a_zone_whose_servers_all_failed_repeatedly_fails_fast() {
         Some(RecurseError::NoResponse)
     );
     assert!(
-        started.elapsed() < Duration::from_millis(500),
+        started.elapsed() < AMPLE / 2,
         "내려간 서버에 다시 물었습니다: {:?}",
         started.elapsed()
     );

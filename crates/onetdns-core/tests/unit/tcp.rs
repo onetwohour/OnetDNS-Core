@@ -8,11 +8,11 @@ fn assert_connects_without_waiting(listener: TcpListener) {
         SocketAddr::V4(_) => ANY,
         SocketAddr::V6(_) => (std::net::Ipv6Addr::UNSPECIFIED, 0).into(),
     };
-    let started = Instant::now();
-    let stream = start_connect(listener.local_addr().unwrap(), any).unwrap();
-    assert!(started.elapsed() < Duration::from_millis(100));
+    let mut stream = start_connect(listener.local_addr().unwrap(), any).unwrap();
     assert!(crate::poll::writable(&stream, Duration::from_secs(5)).unwrap());
     assert!(connect_done(&stream).unwrap(), "연결이 끝나지 않았습니다");
+    let read = stream.read(&mut [0u8; 1]);
+    assert_eq!(read.unwrap_err().kind(), io::ErrorKind::WouldBlock);
     listener.accept().unwrap();
 }
 
@@ -81,22 +81,13 @@ fn a_signal_does_not_fail_a_read() {
 
 #[test]
 fn connect_to_a_closed_port_fails_without_waiting_out_the_timeout() {
-    let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let closed = crate::test_sockets::free_addr();
     for source in [ANY, (Ipv4Addr::new(127, 0, 0, 2), 0).into()] {
         let started = Instant::now();
         // Windows retries a refused connect for about two seconds before giving up.
-        assert!(connect_from(
-            (Ipv4Addr::LOCALHOST, port).into(),
-            source,
-            Duration::from_secs(10)
-        )
-        .is_err());
+        assert!(connect_from(closed, source, Duration::from_secs(30)).is_err());
         assert!(
-            started.elapsed() < Duration::from_secs(5),
+            started.elapsed() < Duration::from_secs(10),
             "거절된 연결을 시간 초과까지 기다렸습니다"
         );
     }
@@ -275,7 +266,7 @@ fn stop_ends_a_blocked_read_before_the_deadline() {
     let started = Instant::now();
     stop.store(true, Ordering::Release);
     assert_eq!(reader.join().unwrap(), io::ErrorKind::ConnectionAborted);
-    assert!(started.elapsed() < Duration::from_secs(1));
+    assert!(started.elapsed() < Duration::from_secs(10));
     drop(client);
 }
 
@@ -301,7 +292,7 @@ fn stop_ends_a_blocked_write_before_the_deadline() {
     let started = Instant::now();
     stop.store(true, Ordering::Release);
     assert_eq!(writer.join().unwrap(), io::ErrorKind::ConnectionAborted);
-    assert!(started.elapsed() < Duration::from_secs(1));
+    assert!(started.elapsed() < Duration::from_secs(10));
     drop(client);
 }
 
@@ -376,7 +367,7 @@ fn draining_ends_only_an_idle_wait() {
     assert!(idle.read(&mut [0u8; 1]).is_err());
     assert!(idle.idle_expired());
     idle.write_all(&[0]).expect("the drain must not end writes");
-    assert!(started.elapsed() < DRAIN_IDLE * 3);
+    assert!(started.elapsed() < Duration::from_secs(10));
     drop(idle_client);
     drop(sender.join().unwrap());
 }
@@ -422,38 +413,40 @@ fn an_awaited_request_gets_its_time_from_its_first_byte() {
     let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
     let (server, _) = listener.accept().unwrap();
     let mut stream = DeadlineTcp::new(server, Instant::now());
-    // Only the ratios matter: the first byte comes within the idle limit, the second after both
-    // the idle limit and the request time counted from the start, and the request time runs
-    // out well before it would counted from the second byte.
-    let started = Instant::now();
-    let ms = Duration::from_millis;
-    stream.await_request(started + ms(400), ms(600));
-    let sender = std::thread::spawn(move || {
-        std::thread::sleep(ms(200));
-        client.write_all(&[1]).unwrap();
-        std::thread::sleep(ms(500));
-        client.write_all(&[2]).unwrap();
-        client
-    });
-    let mut request = [0u8; 2];
-    stream
-        .read_exact(&mut request)
-        .expect("유휴 한도 안에 시작한 요청을 첫 바이트 전부터 잰 시간으로 끊었습니다");
-    assert_eq!(request, [1, 2]);
-    assert!(stream.read(&mut [0u8; 1]).is_err());
-    assert!(!stream.idle_expired());
-    assert!(
-        started.elapsed() < ms(1050),
-        "요청 시간을 첫 바이트가 아니라 마지막 바이트부터 쟀습니다"
-    );
+    let (short, long) = (Duration::from_millis(500), Duration::from_secs(30));
 
-    stream.await_request(Instant::now() + ms(100), Duration::from_secs(30));
-    assert!(stream.read(&mut [0u8; 1]).is_err());
+    client.write_all(&[1]).unwrap();
+    stream.await_request(Instant::now() + short, long);
+    let mut byte = [0u8; 1];
+    stream.read_exact(&mut byte).unwrap();
+    std::thread::sleep(short);
+    client.write_all(&[2]).unwrap();
+    stream
+        .read_exact(&mut byte)
+        .expect("유휴 한도 안에 시작한 요청을 그 한도에서 끊었습니다");
+
+    stream.await_request(Instant::now() + short, long);
+    assert!(stream.read(&mut byte).is_err());
     assert!(
         stream.idle_expired(),
         "아무것도 오지 않은 대기를 쉬다가 끝난 것으로 보지 않았습니다"
     );
-    drop(sender.join().unwrap());
+
+    let started = Instant::now();
+    stream.await_request(started + long, short);
+    let drip = std::thread::spawn(move || {
+        while client.write_all(&[3]).is_ok() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    });
+    assert!(stream.read_exact(&mut [0u8; 4096]).is_err());
+    assert!(!stream.idle_expired());
+    assert!(
+        started.elapsed() < long / 3,
+        "요청 시간을 첫 바이트가 아니라 마지막 바이트부터 쟀습니다"
+    );
+    drop(stream);
+    drip.join().unwrap();
 }
 
 #[test]

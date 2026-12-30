@@ -7,7 +7,7 @@ use onetdns_proto::{Edns, RData, ResponseCode};
 
 use crate::testing::{
     a_answer, bare_step, base, dnskey_rec, ecdsa_key, name_key, nsec_rec, rrsig_rec,
-    spawn_cohosted_zones, spawn_server, BOGUS_ANSWERS, COHOSTED_TARGET,
+    spawn_cohosted_zones, spawn_server, AMPLE, BOGUS_ANSWERS, COHOSTED_TARGET,
 };
 use crate::RecurseError;
 
@@ -539,7 +539,7 @@ fn a_signed_answer_zone_cut_validates_through_the_fetched_ds() {
         PORT,
         Some(73),
     );
-    let rec = Recursor::new(vec![root], Duration::from_secs(3))
+    let rec = Recursor::new(vec![root], AMPLE)
         .with_port(PORT)
         .with_test_loopback()
         .with_trust_anchors(vec![anchor]);
@@ -573,7 +573,7 @@ fn a_signed_answer_zone_cut_with_a_mismatched_ds_is_bogus() {
         PORT,
         Some(74),
     );
-    let rec = Recursor::new(vec![root], Duration::from_secs(3))
+    let rec = Recursor::new(vec![root], AMPLE)
         .with_port(PORT)
         .with_test_loopback()
         .with_trust_anchors(vec![anchor]);
@@ -623,7 +623,7 @@ fn a_signed_answer_at_a_hidden_child_apex_validates_through_its_ds() {
             port,
             Some(child_ds_seed),
         );
-        let rec = Recursor::new(vec![root], Duration::from_secs(3))
+        let rec = Recursor::new(vec![root], AMPLE)
             .with_port(port)
             .with_test_loopback()
             .with_trust_anchors(vec![anchor]);
@@ -786,7 +786,7 @@ fn spawn_three_level_signed_hierarchy(
 
 /// Resolves `host.test`, so `test` is a cached delegation with validated keys.
 fn warmed_recursor(root: SocketAddr, port: u16, anchor: onetdns_dnssec::Ds) -> Recursor {
-    let rec = Recursor::new(vec![root], Duration::from_secs(2))
+    let rec = Recursor::new(vec![root], AMPLE)
         .with_port(port)
         .with_test_loopback()
         .with_trust_anchors(vec![anchor]);
@@ -960,7 +960,7 @@ fn spawn_signed_zone_holding_its_answer(
 }
 
 fn validating_recursor(root: SocketAddr, port: u16, anchor: onetdns_dnssec::Ds) -> Recursor {
-    Recursor::new(vec![root], Duration::from_secs(2))
+    Recursor::new(vec![root], AMPLE)
         .with_port(port)
         .with_test_loopback()
         .with_trust_anchors(vec![anchor])

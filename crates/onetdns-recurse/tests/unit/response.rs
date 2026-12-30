@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use onetdns_proto::Record;
 
-use crate::testing::{base, spawn_server};
+use crate::testing::{base, spawn_server, AMPLE};
 use crate::{RecurseError, Recursor};
 
 #[test]
@@ -238,12 +238,9 @@ fn unrelated_positive_answer_is_not_terminal() {
         response
     });
 
-    let rec = Recursor::new(
-        vec![SocketAddr::new(IpAddr::V4(root_ip), PORT)],
-        Duration::from_millis(300),
-    )
-    .with_port(PORT)
-    .with_test_loopback();
+    let rec = Recursor::new(vec![SocketAddr::new(IpAddr::V4(root_ip), PORT)], AMPLE)
+        .with_port(PORT)
+        .with_test_loopback();
     let result = rec.resolve(&Name::from_str("victim.test").unwrap(), RecordType::A);
     assert!(
         matches!(result, Err(RecurseError::NoReachableNs)),
@@ -281,12 +278,9 @@ fn terminal_response_strips_unrelated_sections() {
         response
     });
 
-    let rec = Recursor::new(
-        vec![SocketAddr::new(IpAddr::V4(root_ip), PORT)],
-        Duration::from_millis(300),
-    )
-    .with_port(PORT)
-    .with_test_loopback();
+    let rec = Recursor::new(vec![SocketAddr::new(IpAddr::V4(root_ip), PORT)], AMPLE)
+        .with_port(PORT)
+        .with_test_loopback();
     let response = rec
         .resolve(&Name::from_str("victim").unwrap(), RecordType::A)
         .expect("관련 A는 반환되어야 함");
@@ -322,12 +316,9 @@ fn unrelated_soa_cannot_prove_nxdomain() {
         response
     });
 
-    let rec = Recursor::new(
-        vec![SocketAddr::new(IpAddr::V4(root_ip), PORT)],
-        Duration::from_millis(300),
-    )
-    .with_port(PORT)
-    .with_test_loopback();
+    let rec = Recursor::new(vec![SocketAddr::new(IpAddr::V4(root_ip), PORT)], AMPLE)
+        .with_port(PORT)
+        .with_test_loopback();
     let result = rec.resolve(&Name::from_str("victim.test").unwrap(), RecordType::A);
     assert!(
         matches!(result, Err(RecurseError::NoReachableNs)),

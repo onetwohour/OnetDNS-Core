@@ -9,7 +9,7 @@ use onetdns_proto::{Edns, RData, ResponseCode};
 
 use crate::testing::{
     a_answer, base, dnskey_rec, ecdsa_key, referral, rrsig_rec, spawn_server,
-    spawn_signed_test_zone, SignedZones,
+    spawn_signed_test_zone, SignedZones, AMPLE,
 };
 
 #[test]
@@ -142,7 +142,7 @@ fn a_non_validating_recursor_still_carries_signatures_for_do_clients() {
     }
 
     let root_server = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 34)), PORT);
-    let rec = Recursor::new(vec![root_server], Duration::from_secs(2))
+    let rec = Recursor::new(vec![root_server], AMPLE)
         .with_port(PORT)
         .with_test_loopback();
     assert!(
@@ -202,12 +202,9 @@ fn iterative_walk_root_tld_auth() {
         referral(req, "com", "ns.com", com_ip)
     });
 
-    let rec = Recursor::new(
-        vec![SocketAddr::new(IpAddr::V4(root_ip), PORT)],
-        Duration::from_secs(2),
-    )
-    .with_port(PORT)
-    .with_test_loopback();
+    let rec = Recursor::new(vec![SocketAddr::new(IpAddr::V4(root_ip), PORT)], AMPLE)
+        .with_port(PORT)
+        .with_test_loopback();
 
     let resp = rec
         .resolve(&Name::from_str("www.example.com").unwrap(), RecordType::A)
@@ -234,7 +231,7 @@ fn an_answer_carries_only_the_records_asked_for() {
         m.additionals.push(address);
         m
     });
-    let rec = Recursor::new(vec![root], Duration::from_secs(2)).with_test_loopback();
+    let rec = Recursor::new(vec![root], AMPLE).with_test_loopback();
     let answer = answer(&rec, "example", RecordType::A);
     assert_eq!(owners_of(&answer.answers, RecordType::A), ["example"]);
     assert!(answer.authorities.is_empty(), "{answer:?}");
@@ -261,7 +258,7 @@ fn an_answer_comes_with_the_name_servers_it_was_found_through() {
         referral(req, "com", "ns.com", com_ip)
     });
 
-    let rec = Recursor::new(vec![root], Duration::from_secs(2))
+    let rec = Recursor::new(vec![root], AMPLE)
         .with_port(PORT)
         .with_test_loopback();
     let qname = Name::from_str("www.example.com").unwrap();
@@ -335,7 +332,7 @@ fn a_cname_to_a_missing_name_keeps_the_chain() {
             IpAddr::V4(Ipv4Addr::new(127, 0, 0, 160)),
             PORT,
         )],
-        Duration::from_secs(2),
+        AMPLE,
     )
     .with_port(PORT)
     .with_test_loopback();
@@ -413,7 +410,7 @@ fn a_cname_question_under_a_dname_stops_at_the_dname() {
             IpAddr::V4(Ipv4Addr::new(127, 0, 0, 166)),
             PORT,
         )],
-        Duration::from_secs(2),
+        AMPLE,
     )
     .with_port(PORT)
     .with_test_loopback();
@@ -468,7 +465,7 @@ fn a_signed_chain_keeps_its_proofs() {
         &[a("stripped.test")],
     );
     let tag = anchor.key_tag;
-    let rec = Recursor::new(vec![root], Duration::from_secs(2))
+    let rec = Recursor::new(vec![root], AMPLE)
         .with_port(5441)
         .with_test_loopback()
         .with_trust_anchors(vec![anchor]);
@@ -548,7 +545,7 @@ fn an_insecure_alias_of_a_secure_name_is_not_answered_as_validated() {
         ],
         &[],
     );
-    let rec = Recursor::new(vec![root], Duration::from_secs(2))
+    let rec = Recursor::new(vec![root], AMPLE)
         .with_port(PORT)
         .with_test_loopback()
         .with_trust_anchors(vec![anchor])
@@ -580,7 +577,7 @@ fn the_target_of_a_bogus_alias_is_not_asked() {
         above.root_answer(req)
     });
     spawn_server("127.0.0.228", PORT, move |req| zones.test_answer(req));
-    let rec = Recursor::new(vec![root], Duration::from_secs(2))
+    let rec = Recursor::new(vec![root], AMPLE)
         .with_port(PORT)
         .with_test_loopback()
         .with_trust_anchors(vec![anchor]);
@@ -609,7 +606,7 @@ fn a_post_quantum_zone_validates_over_tcp() {
         std::slice::from_ref(&host),
         &[],
     );
-    let rec = Recursor::new(vec![root], Duration::from_secs(2))
+    let rec = Recursor::new(vec![root], AMPLE)
         .with_port(5442)
         .with_test_loopback()
         .with_trust_anchors(vec![anchor]);

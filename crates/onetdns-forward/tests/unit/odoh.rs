@@ -351,12 +351,9 @@ mod client {
 
 #[test]
 fn relay_reports_a_target_it_cannot_reach() {
-    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = closed.local_addr().unwrap();
-    drop(closed);
     assert_eq!(
         Relay::default().send(
-            addr,
+            onetdns_core::test_sockets::free_addr(),
             "odoh.test",
             "/q",
             b"sealed",

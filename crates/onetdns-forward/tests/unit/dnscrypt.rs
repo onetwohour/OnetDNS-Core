@@ -119,7 +119,7 @@ fn spawn_server(answers: usize) -> TestServer {
 }
 
 fn forwarder(upstream: Upstream) -> Forwarder {
-    Forwarder::with_upstreams(vec![upstream], Duration::from_secs(2))
+    Forwarder::with_upstreams(vec![upstream], Duration::from_secs(10))
 }
 
 fn ask(forwarder: &Forwarder) -> Result<Message, ForwardError> {

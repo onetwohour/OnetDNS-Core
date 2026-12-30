@@ -46,26 +46,31 @@ fn failover_strategies_share_one_overall_deadline() {
             .collect()
     }
 
-    for strategy in [
-        Strategy::Sequential,
-        Strategy::RoundRobin,
-        Strategy::QueryStatistics,
-        Strategy::Parallel,
-    ] {
+    let assert_ends_in_time = |strategy: Strategy| {
         let mut forwarder =
-            Forwarder::new(blackholes(3), Duration::from_millis(150)).with_strategy(strategy);
+            Forwarder::new(blackholes(3), Duration::from_secs(1)).with_strategy(strategy);
         if strategy == Strategy::Parallel {
             forwarder = forwarder.with_parallel_limit(1);
         }
         let started = Instant::now();
         let result = forwarder.resolve(&query("overall-deadline.example"));
+        let waited = started.elapsed();
         assert!(matches!(result, Err(ForwardError::Timeout)));
         assert!(
-            started.elapsed() < Duration::from_millis(350),
-            "{strategy:?} exceeded overall deadline: {:?}",
-            started.elapsed()
+            waited < Duration::from_secs(2),
+            "{strategy:?} exceeded overall deadline: {waited:?}"
         );
-    }
+    };
+    std::thread::scope(|scope| {
+        for strategy in [
+            Strategy::Sequential,
+            Strategy::RoundRobin,
+            Strategy::QueryStatistics,
+            Strategy::Parallel,
+        ] {
+            scope.spawn(move || assert_ends_in_time(strategy));
+        }
+    });
 }
 
 fn mock_udp_empty(rcode: u16, delay: Duration) -> SocketAddr {

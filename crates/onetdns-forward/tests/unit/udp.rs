@@ -78,7 +78,7 @@ fn udp_query_ignores_valid_looking_response_from_wrong_source() {
         std::thread::sleep(Duration::from_millis(50));
     });
 
-    let response = ask(server, &query("source.example"), Duration::from_secs(1)).unwrap();
+    let response = ask(server, &query("source.example"), Duration::from_secs(10)).unwrap();
     assert!(matches!(
         &response.answers[0].rdata,
         RData::A(ip) if *ip == Ipv4Addr::new(203, 0, 113, 67)

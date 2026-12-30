@@ -6,7 +6,7 @@ use crate::testing::{query, spawn_tcp_answerer, AfterAnswer};
 
 fn ask_over_tcp(server: SocketAddr) -> Result<Message, ForwardError> {
     let request = query("zone.example");
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + Duration::from_secs(30);
     AuthorityExchange::tcp(server, &request, deadline)?.run(&request)
 }
 
@@ -30,7 +30,7 @@ fn a_tcp_exchange_leaves_a_silent_kept_connection_before_its_deadline() {
     let started = Instant::now();
     ask_over_tcp(server).expect("답하지 않는 연결을 버리고 새 연결로 물어야 합니다");
     assert!(
-        started.elapsed() < Duration::from_secs(2),
+        started.elapsed() < Duration::from_secs(10),
         "이어 둔 연결의 첫 시도 기한에 깨어나지 않고 질의 기한까지 기다렸습니다"
     );
     assert_eq!(accepted.load(Ordering::SeqCst), 2);

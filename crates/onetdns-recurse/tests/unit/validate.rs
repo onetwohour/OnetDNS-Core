@@ -11,7 +11,7 @@ use crate::keys::ZoneTrust;
 use crate::response::{is_authoritative_negative, sanitize_terminal_response, Terminal};
 use crate::testing::{
     bare_step, base, dnskey_rec, ecdsa_key, nsec_rec, rrsig_rec, spawn_server,
-    spawn_signed_test_zone, BOGUS_ANSWERS,
+    spawn_signed_test_zone, AMPLE, BOGUS_ANSWERS,
 };
 
 #[test]
@@ -567,7 +567,7 @@ fn an_any_answer_carries_its_first_rrset_and_the_signature() {
         &records,
         &[],
     );
-    let rec = Recursor::new(vec![root], Duration::from_secs(2))
+    let rec = Recursor::new(vec![root], AMPLE)
         .with_port(PORT)
         .with_test_loopback()
         .with_trust_anchors(vec![anchor]);
@@ -612,7 +612,7 @@ fn an_answer_with_a_forged_signature_becomes_servfail() {
         &[],
         &[address, forged],
     );
-    let rec = Recursor::new(vec![root], Duration::from_secs(2))
+    let rec = Recursor::new(vec![root], AMPLE)
         .with_port(PORT)
         .with_test_loopback()
         .with_trust_anchors(vec![anchor]);
@@ -722,7 +722,7 @@ fn dnssec_secure_chain_sets_ad_and_bogus_servfails() {
 
     let root_server = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 30)), PORT);
 
-    let rec = Recursor::new(vec![root_server], Duration::from_secs(2))
+    let rec = Recursor::new(vec![root_server], AMPLE)
         .with_port(PORT)
         .with_test_loopback()
         .with_trust_anchors(vec![root_anchor.clone()]);
@@ -785,7 +785,7 @@ fn dnssec_secure_chain_sets_ad_and_bogus_servfails() {
 
     let wrong_anchor =
         onetdns_dnssec::Ds::from_dnskey(&k_test, &Name::from_str(".").unwrap(), 2).unwrap();
-    let rec_bad = Recursor::new(vec![root_server], Duration::from_secs(2))
+    let rec_bad = Recursor::new(vec![root_server], AMPLE)
         .with_port(PORT)
         .with_test_loopback()
         .with_trust_anchors(vec![wrong_anchor]);
@@ -815,7 +815,7 @@ fn dnssec_secure_chain_sets_ad_and_bogus_servfails() {
 
     let bad_anchor2 =
         onetdns_dnssec::Ds::from_dnskey(&k_test, &Name::from_str(".").unwrap(), 2).unwrap();
-    let rec_perm = Recursor::new(vec![root_server], Duration::from_secs(2))
+    let rec_perm = Recursor::new(vec![root_server], AMPLE)
         .with_port(PORT)
         .with_test_loopback()
         .with_trust_anchors(vec![bad_anchor2])
@@ -843,7 +843,7 @@ fn dnssec_secure_chain_sets_ad_and_bogus_servfails() {
     assert!(!permissive_nodata.header.authentic_data);
 
     let bad3 = onetdns_dnssec::Ds::from_dnskey(&k_test, &Name::from_str(".").unwrap(), 2).unwrap();
-    let rec_cd = Recursor::new(vec![root_server], Duration::from_secs(2))
+    let rec_cd = Recursor::new(vec![root_server], AMPLE)
         .with_port(PORT)
         .with_test_loopback()
         .with_trust_anchors(vec![bad3])
@@ -872,7 +872,7 @@ fn dnssec_secure_chain_sets_ad_and_bogus_servfails() {
     );
 
     let bad4 = onetdns_dnssec::Ds::from_dnskey(&k_test, &Name::from_str(".").unwrap(), 2).unwrap();
-    let rec_ign = Recursor::new(vec![root_server], Duration::from_secs(2))
+    let rec_ign = Recursor::new(vec![root_server], AMPLE)
         .with_port(PORT)
         .with_test_loopback()
         .with_trust_anchors(vec![bad4]);
@@ -961,7 +961,7 @@ fn unsigned_delegation_is_insecure_not_servfail() {
     });
 
     let root_server = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 40)), PORT);
-    let rec = Recursor::new(vec![root_server], Duration::from_secs(2))
+    let rec = Recursor::new(vec![root_server], AMPLE)
         .with_port(PORT)
         .with_test_loopback()
         .with_trust_anchors(vec![root_anchor.clone()]);
@@ -1021,7 +1021,7 @@ fn unsigned_delegation_is_insecure_not_servfail() {
         "같은 비서명 영역의 다음 질의는 루트로 다시 가지 않아야 함"
     );
 
-    let strict = Recursor::new(vec![root_server], Duration::from_secs(2))
+    let strict = Recursor::new(vec![root_server], AMPLE)
         .with_port(PORT)
         .with_test_loopback()
         .with_trust_anchors(vec![root_anchor])

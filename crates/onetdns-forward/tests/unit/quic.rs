@@ -12,9 +12,9 @@ use crate::upstream::Upstream;
 
 const PROTOCOLS: [Protocol; 2] = [Protocol::Doq, Protocol::Doh3];
 const ADDRESS: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 44);
-const TIMEOUT: Duration = Duration::from_secs(5);
+const TIMEOUT: Duration = Duration::from_secs(30);
 /// Well before `TIMEOUT`.
-const EARLY: Duration = Duration::from_secs(2);
+const EARLY: Duration = Duration::from_secs(10);
 
 fn serve(
     protocol: Protocol,
@@ -165,7 +165,7 @@ fn a_handshake_is_tried_until_it_gets_through() {
         let started = Instant::now();
         let asked = send(&mut conn, started);
         let mut now = started;
-        while now < started + TIMEOUT {
+        while now < started + Duration::from_secs(5) {
             now = conn.wake_by().unwrap();
             conn.drive(now, |_, _| {}).unwrap();
         }
