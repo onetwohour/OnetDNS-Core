@@ -1,13 +1,12 @@
 //! Saves upstream stats to a file and loads them on restart.
 
-use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 use onetdns_core::fs::read_regular_text;
+use onetdns_core::signal::Signal;
 use onetdns_core::MutexExt;
 
 use crate::atomic_file::atomic_write;
-use crate::threads::sleep_or_shutdown;
 
 const UPSTREAM_STATS_FILE: &str = "upstream-stats.json";
 
@@ -206,13 +205,13 @@ pub(crate) fn spawn_flush(
     path: std::path::PathBuf,
     stats: Arc<Mutex<Option<onetdns_forward::ForwardStats>>>,
     runtime_cfg: Arc<onetdns_core::SnapshotCell<onetdns_config::Config>>,
-    shutdown: Arc<AtomicBool>,
+    shutdown: Arc<Signal>,
 ) -> std::io::Result<std::thread::JoinHandle<()>> {
     std::thread::Builder::new()
         .name("upstream-stats-flush".into())
         .spawn(move || loop {
             let flush_secs = runtime_cfg.load().persist_flush_secs.max(1);
-            let stop = sleep_or_shutdown(flush_secs, &shutdown);
+            let stop = shutdown.sleep(std::time::Duration::from_secs(flush_secs));
             let snapshot = stats.lock_recover().as_ref().map(|h| h.snapshot());
             if let Some(reports) = snapshot {
                 save_upstream_stats(&path, &reports);

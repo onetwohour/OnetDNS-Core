@@ -1,19 +1,18 @@
 //! DoH listener: DNS over HTTP/2 over TLS, with HTTP/1.1 for clients that do not negotiate h2.
 
 use std::io::ErrorKind;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Instant;
 
+use onetdns_control::{ControlConnection, ControlServer};
 use onetdns_core::memory::Budget;
 use onetdns_core::token::TokenIdentity;
 use onetdns_http2::{
     DohAnswer, Errand, Need, Oblivious, ObliviousHttp, Refusal, Reply, Request, Site, Web, H1, H2,
 };
 use onetdns_proto::{Message, RecordType};
-use onetdns_runtime::stream::{
-    refusal, Asked, Left, Next, Queries, Received, Session, MESSAGE_DEADLINE,
-};
+use onetdns_runtime::stream::{refusal, Asked, Next, Queries, Received, Session};
 use onetdns_runtime::{observe, Handler, RequestCtx, Transmit, Transport};
 use onetdns_tls::TlsConnection;
 
@@ -27,7 +26,7 @@ use crate::native::NativeServer;
 /// listener there forwards non-DNS requests to it.
 #[derive(Clone)]
 pub(crate) struct DashboardSlot(
-    Arc<onetdns_core::SnapshotCell<Option<(SocketAddr, Arc<onetdns_control::SharedWeb>)>>>,
+    Arc<onetdns_core::SnapshotCell<Option<(SocketAddr, Arc<ControlServer>)>>>,
 );
 
 impl Default for DashboardSlot {
@@ -37,7 +36,7 @@ impl Default for DashboardSlot {
 }
 
 impl DashboardSlot {
-    pub(crate) fn publish(&self, shared: Option<(SocketAddr, Arc<onetdns_control::SharedWeb>)>) {
+    pub(crate) fn publish(&self, shared: Option<(SocketAddr, Arc<ControlServer>)>) {
         self.0.store(Arc::new(shared));
     }
 
@@ -72,7 +71,7 @@ impl DashboardAt {
 /// The management server as the web server of one connection.
 #[derive(Clone)]
 struct Dashboard {
-    web: Arc<onetdns_control::SharedWeb>,
+    web: Arc<ControlServer>,
     peer: SocketAddr,
     local: SocketAddr,
 }
@@ -84,8 +83,8 @@ impl Web for Dashboard {
 
     fn refuse(&self, refusal: Refusal) -> Vec<u8> {
         match refusal {
-            Refusal::TooLarge(bytes) => self.web.too_large(bytes, self.peer, self.local),
-            Refusal::Overloaded => self.web.overloaded(self.peer, self.local),
+            Refusal::TooLarge(bytes) => self.web.too_large(bytes, self.peer),
+            Refusal::Overloaded => self.web.overloaded(self.peer),
         }
     }
 }
@@ -204,13 +203,17 @@ pub(super) struct Doh {
 impl Protocol for Doh {
     type Session = Http;
 
-    const TRANSPORT: Transport = Transport::DoH;
+    const NAME: &'static str = onetdns_core::Transport::DoH.name();
+
+    fn ignores(&self, source: IpAddr) -> bool {
+        self.handler.drops_source(source)
+    }
 
     fn start(self: &Arc<Self>, peer: SocketAddr, tls: &TlsConnection) -> Http {
         let version = if tls.alpn() == Some(b"h2") {
-            Version::H2(Box::new(H2::new(MESSAGE_DEADLINE)))
+            Version::H2(Box::default())
         } else {
-            Version::H1(H1::new(MESSAGE_DEADLINE))
+            Version::H1(H1::default())
         };
         let dashboard = self.dashboard.as_ref();
         let client = Client {
@@ -220,24 +223,6 @@ impl Protocol for Doh {
             dashboard: dashboard.and_then(|dashboard| dashboard.for_client(peer)),
         };
         Http { client, version }
-    }
-
-    fn leave(session: Http, tls: TlsConnection, data: Vec<u8>, left: Left) {
-        let Client {
-            peer, dashboard, ..
-        } = session.client;
-        if let Some(dashboard) = dashboard {
-            dashboard.web.take_over(onetdns_control::HandedOver {
-                peer,
-                socket: left.stream,
-                tls,
-                ciphertext: left.unread,
-                plaintext: data,
-                drain: left.place.stopping.clone(),
-                stop: left.place.cut.clone(),
-                place: left.place,
-            });
-        }
     }
 }
 
@@ -249,6 +234,27 @@ pub(super) struct Http {
 enum Version {
     H1(H1),
     H2(Box<H2>),
+    /// An HTTP/1.1 connection whose one request is for the management server.
+    Web(Box<ControlConnection>),
+}
+
+impl Http {
+    /// Goes on as a connection of the management server, with the input that is for it.
+    fn turn_to_web(
+        &mut self,
+        input: &mut [u8],
+        queries: &mut Queries<'_>,
+        out: &mut Vec<u8>,
+    ) -> Received {
+        let Some(Dashboard { web, peer, local }) = self.client.dashboard.take() else {
+            let (used, next) = (input.len(), Next::End);
+            return Received { used, next };
+        };
+        let mut web = Box::new(web.connect(peer, local.port(), true));
+        let received = web.receive(input, queries, out);
+        self.version = Version::Web(web);
+        received
+    }
 }
 
 impl Session for Http {
@@ -268,6 +274,7 @@ impl Session for Http {
                 Ok((used, need))
             }
             Version::H2(h2) => h2.receive(input, &mut visit, now, out),
+            Version::Web(web) => return web.receive(input, queries, out),
         };
         let (used, need) = received.unwrap_or_else(|error| {
             client.record("http2_connection", format_args!("{error:?}"));
@@ -277,20 +284,25 @@ impl Session for Http {
             Need::Input => Next::Input,
             Need::Room => Next::Room,
             Need::Output => Next::Output,
-            Need::Leave => Next::Leave,
+            Need::Web => return self.turn_to_web(input, queries, out),
             Need::End => Next::End,
         };
         Received { used, next }
     }
 
-    fn answer(&mut self, stream: u32, wire: &[u8], out: &mut Vec<u8>) -> bool {
+    fn answer(&mut self, stream: u32, wire: &[u8], out: &mut Vec<u8>) -> Option<Next> {
         match &mut self.version {
-            Version::H1(_) if wire.is_empty() => false,
             Version::H1(h1) => {
-                h1.answer(wire, http_freshness_secs, out);
-                true
+                if !wire.is_empty() {
+                    h1.answer(wire, http_freshness_secs, out);
+                }
+                None
             }
-            Version::H2(h2) => h2.answer(stream, wire, http_freshness_secs, out),
+            Version::H2(h2) => {
+                let goes_on = h2.answer(stream, wire, http_freshness_secs, out);
+                (!goes_on).then_some(Next::End)
+            }
+            Version::Web(web) => web.answer(stream, wire, out),
         }
     }
 
@@ -298,6 +310,7 @@ impl Session for Http {
         match &self.version {
             Version::H1(h1) => h1.deadline(),
             Version::H2(h2) => h2.deadline(),
+            Version::Web(web) => web.deadline(),
         }
     }
 
@@ -305,18 +318,23 @@ impl Session for Http {
         match &self.version {
             Version::H1(_) => 0,
             Version::H2(h2) => h2.held(),
+            Version::Web(web) => web.held(),
         }
     }
 
     fn stop(&mut self, out: &mut Vec<u8>) {
-        if let Version::H2(h2) = &mut self.version {
-            h2.stop(out);
+        match &mut self.version {
+            Version::H1(_) => {}
+            Version::H2(h2) => h2.stop(out),
+            Version::Web(web) => web.stop(out),
         }
     }
 
-    fn close(&mut self, _: Option<ErrorKind>, out: &mut Vec<u8>) {
-        if let Version::H2(h2) = &mut self.version {
-            h2.close(out);
+    fn close(&mut self, cut: Option<ErrorKind>, out: &mut Vec<u8>) {
+        match &mut self.version {
+            Version::H1(_) => {}
+            Version::H2(h2) => h2.close(out),
+            Version::Web(web) => web.close(cut, out),
         }
     }
 }
@@ -341,7 +359,7 @@ impl Client {
     ) -> RequestCtx<'a> {
         RequestCtx {
             src: self.peer,
-            transport: Doh::TRANSPORT,
+            transport: Transport::DoH,
             raw,
             auth_identity: auth_identity(self.certificate.as_deref(), token),
         }
@@ -431,15 +449,19 @@ impl Site for Visit<'_, '_> {
             Request::Errand(errand) => {
                 let client = self.client.clone();
                 let held = errand.held();
-                self.queries.run(stream, held, move || client.run(&errand))
+                self.queries.run(stream, held, move |promise| {
+                    if let Some(response) = client.run(&errand) {
+                        promise.keep(response);
+                    }
+                })
             }
             Request::Web(request) => {
                 let Some(dashboard) = self.client.dashboard.clone() else {
                     return Reply::Status("404");
                 };
-                self.queries.run(stream, 0, move || {
+                self.queries.run(stream, 0, move |promise| {
                     let Dashboard { web, peer, local } = dashboard;
-                    Some(web.answer(request, peer, local))
+                    promise.keep(web.answer(request, peer, local.port()));
                 })
             }
         };

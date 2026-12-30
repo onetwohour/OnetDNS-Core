@@ -86,7 +86,7 @@ pub fn catch_request<T>(f: impl FnOnce() -> T) -> Result<T, RequestPanicked> {
                 crate::error!(
                     event = "request.panic_isolated",
                     count,
-                    "Contained an unexpected error while handling a query; the worker thread keeps running"
+                    "Contained an unexpected error while handling a request; the worker thread keeps running"
                 );
             }
             Err(RequestPanicked)

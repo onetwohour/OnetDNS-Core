@@ -5,8 +5,6 @@ use std::time::Duration;
 use onetdns_core::test_sockets::woken;
 use onetdns_core::MutexExt;
 
-use crate::threads::SHUTDOWN_POLL;
-
 impl NotifySender {
     /// Queues for one target and sends nothing, so a test can read what was queued.
     pub(crate) fn queue_only() -> Self {
@@ -47,7 +45,7 @@ fn notify_dispatcher_retries_until_a_matching_ack_arrives() {
         address: receiver.local_addr().unwrap(),
         tsig_key: None,
     };
-    let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let shutdown = Arc::<Signal>::default();
     let (sender, worker) = spawn_notify_worker(
         vec![target],
         NotifyRetryPolicy {
@@ -125,7 +123,7 @@ fn notify_dispatcher_requires_a_valid_tsig_ack_when_configured() {
         b"0123456789abcdef0123456789abcdef".to_vec(),
     )
     .unwrap();
-    let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let shutdown = Arc::<Signal>::default();
     let (sender, worker) = spawn_notify_worker(
         vec![NotifyRuntimeTarget {
             address: receiver.local_addr().unwrap(),
@@ -205,7 +203,7 @@ fn a_signed_badtime_refusal_ends_the_notification() {
         vec![5; 32],
     )
     .unwrap();
-    let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let shutdown = Arc::<Signal>::default();
     let (sender, worker) = spawn_notify_worker(
         vec![NotifyRuntimeTarget {
             address: receiver.local_addr().unwrap(),
@@ -622,7 +620,7 @@ fn notify_dispatcher_uses_an_ipv6_socket_for_ipv6_targets() {
     receiver
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
-    let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let shutdown = Arc::<Signal>::default();
     let (sender, worker) = spawn_notify_worker(
         vec![NotifyRuntimeTarget {
             address: receiver.local_addr().unwrap(),
@@ -644,23 +642,17 @@ fn notify_dispatcher_uses_an_ipv6_socket_for_ipv6_targets() {
 }
 
 #[test]
-fn a_stop_wakes_an_idle_worker_at_once() {
-    let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+fn a_stop_wakes_an_idle_worker() {
+    let shutdown = Arc::<Signal>::default();
     let (_sender, worker) =
         spawn_notify_worker(Vec::new(), NotifyRetryPolicy::default(), shutdown.clone()).unwrap();
     std::thread::sleep(Duration::from_millis(100));
-    let stopped = Instant::now();
     stop_worker(&shutdown, worker);
-    assert!(
-        stopped.elapsed() < SHUTDOWN_POLL / 2,
-        "멈추라는 신호로 깨우면 기다리지 않고 바로 멈춰야 합니다: {:?}",
-        stopped.elapsed()
-    );
 }
 
 /// Stops the worker the way a generation does, failing instead of hanging if it never wakes.
-fn stop_worker(shutdown: &std::sync::atomic::AtomicBool, worker: std::thread::JoinHandle<()>) {
-    crate::threads::raise(shutdown);
+fn stop_worker(shutdown: &Signal, worker: std::thread::JoinHandle<()>) {
+    shutdown.raise();
     crate::testing::wait_until(
         "작업자가 멈추라는 신호에 깨지 않았습니다",
         || worker.is_finished(),

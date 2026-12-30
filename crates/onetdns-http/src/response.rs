@@ -1,15 +1,15 @@
 //! Reading a response: its head into memory, then its body as it is asked for.
 
 use std::io::{self, BufRead, Read};
-use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use onetdns_core::json::{self, Json};
 #[cfg(any(test, feature = "resp-test-parse"))]
 use onetdns_core::memory::Holder;
 use onetdns_core::memory::{Buffer, Paid, Share};
+use onetdns_core::signal::Signal;
 
-use super::{is_set, valid_header_name, HttpError};
+use super::{is_raised, valid_header_name, HttpError};
 
 pub struct Resp {
     pub status: u16,
@@ -23,7 +23,7 @@ impl Resp {
     /// response takes in memory.
     pub(super) fn read(
         mut stream: Box<dyn BufRead>,
-        stop: Option<Arc<AtomicBool>>,
+        stop: Option<Arc<Signal>>,
         share: Share,
     ) -> Result<Self, HttpError> {
         let mut head = Buffer::new(share);
@@ -142,7 +142,7 @@ impl Resp {
 pub struct Body {
     stream: Box<dyn BufRead>,
     left: Left,
-    stop: Option<Arc<AtomicBool>>,
+    stop: Option<Arc<Signal>>,
 }
 
 enum Left {
@@ -159,7 +159,7 @@ impl Body {
     fn receive(&mut self) -> io::Result<&[u8]> {
         let stop = &self.stop;
         self.stream.fill_buf().map_err(|error| {
-            if is_set(stop) {
+            if is_raised(stop) {
                 HttpError::Stopped.into()
             } else {
                 error

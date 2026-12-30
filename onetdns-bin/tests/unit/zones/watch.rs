@@ -2,6 +2,7 @@ use super::*;
 use crate::zones::testing::{started, tiny_zone_text};
 use onetdns_core::test_scratch::ScratchDir;
 use onetdns_proto::Name;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 /// Serves `origins` from one file each in a directory of their own.
@@ -47,7 +48,7 @@ fn look_again(files: &mut FileWatch, zones: &ZoneState, cfg: &Config) -> bool {
             reload(held)
         })
     };
-    files.refresh(zones, cfg, &reload, &AtomicBool::new(false));
+    files.refresh(zones, cfg, &reload, &Signal::default());
     called.load(Ordering::SeqCst)
 }
 

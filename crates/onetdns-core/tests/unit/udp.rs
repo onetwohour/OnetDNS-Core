@@ -176,65 +176,16 @@ fn a_connected_socket_hears_only_its_target() {
     let socket_addr = socket.local_addr().unwrap();
     stranger.send_to(b"stranger", socket_addr).unwrap();
     target.send_to(b"target", socket_addr).unwrap();
-    let wait = RecvWait::new(Duration::from_secs(2));
-    wait.install(&socket).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
     let mut buf = [0u8; 16];
-    let n = wait
-        .recv(&socket, &mut buf)
+    let n = socket
+        .recv(&mut buf)
         .expect("대상이 보낸 데이터그램을 받아야 합니다");
     assert_eq!(
         &buf[..n],
         b"target",
         "대상이 아닌 곳에서 온 데이터그램을 받았습니다"
     );
-}
-
-/// The datagram loss only shows under CPU load, so this checks what was installed.
-#[test]
-fn recv_wait_keeps_windows_sockets_free_of_receive_timeouts() {
-    let socket = bind(([127, 0, 0, 1], 0)).expect("bind");
-    socket
-        .set_read_timeout(Some(Duration::from_secs(9)))
-        .unwrap();
-    RecvWait::new(Duration::from_millis(40))
-        .install(&socket)
-        .unwrap();
-    let expected = if cfg!(windows) {
-        None
-    } else {
-        Some(Duration::from_millis(40))
-    };
-    assert_eq!(socket.read_timeout().unwrap(), expected);
-}
-
-#[test]
-fn recv_wait_returns_datagram_or_times_out() {
-    let socket = bind(([127, 0, 0, 1], 0)).expect("bind");
-    let wait = RecvWait::new(Duration::from_millis(50));
-    wait.install(&socket).unwrap();
-    let mut buf = [0u8; 16];
-
-    let started = std::time::Instant::now();
-    let error = wait
-        .recv_from(&socket, &mut buf)
-        .expect_err("보낸 것이 없으면 한도 뒤에 끝나야 합니다");
-    assert!(matches!(
-        error.kind(),
-        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-    ));
-    assert!(started.elapsed() >= Duration::from_millis(40));
-
-    let target = socket.local_addr().unwrap();
-    let sender = bind(([127, 0, 0, 1], 0)).unwrap();
-    let late = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(20));
-        sender.send_to(b"late", target).unwrap();
-    });
-    let wait = RecvWait::new(Duration::from_secs(5));
-    wait.install(&socket).unwrap();
-    let (n, _) = wait
-        .recv_from(&socket, &mut buf)
-        .expect("기다리는 동안 온 데이터그램을 받아야 합니다");
-    assert_eq!(&buf[..n], b"late");
-    late.join().unwrap();
 }

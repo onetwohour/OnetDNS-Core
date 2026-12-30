@@ -1,17 +1,17 @@
 //! Catalog zones (RFC 9432): the one this server publishes, and the members of one it follows.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use onetdns_config::Config;
+use onetdns_core::signal::Signal;
 use onetdns_core::{from_hex_array, to_hex, MutexExt};
 use onetdns_proto::{Name, RData, Record};
 use sha2::{Digest, Sha256};
 
 use super::edit::{swap_zone_journaled, zone_records_without_closing_soa, Replaced};
 use super::{serial_gt, ZoneState};
-use crate::threads::sleep_or_shutdown;
 
 /// The zones the catalog lists, as the PTR targets at its member nodes `<id>.zones.<catalog>`:
 /// lowercase, sorted, without duplicates. A PTR further down is a member property such as `coo`,
@@ -146,18 +146,18 @@ pub(super) fn build_catalog(
 
 /// Catalog serials follow Unix seconds, so republishing at most once a second keeps them on the
 /// clock, and changes within that second share one rebuild.
-const PUBLISH_CHECK_SECS: u64 = 1;
+const PUBLISH_CHECK: Duration = Duration::from_secs(1);
 
 /// Keeps the published catalog listing the zones the store holds while it serves: source watchers,
 /// secondary transfers and catalogs this server follows add and remove zones without rebuilding the
 /// store from the config.
-pub(super) fn keep_catalog_current(zones: ZoneState, origin: Name, stop: &AtomicBool) {
+pub(super) fn keep_catalog_current(zones: ZoneState, origin: Name, stop: &Signal) {
     let mut publisher = CatalogPublisher {
         zones,
         origin,
         seen: None,
     };
-    while !sleep_or_shutdown(PUBLISH_CHECK_SECS, stop) {
+    while !stop.sleep(PUBLISH_CHECK) {
         publisher.check();
     }
 }

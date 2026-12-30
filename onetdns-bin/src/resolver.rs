@@ -22,6 +22,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use onetdns_config::{BackendKind, Config, EcsMode, SplitTarget, UpstreamStrategy};
+use onetdns_core::signal::{self, Signal};
 use onetdns_core::{MutexExt, SnapshotCell};
 use onetdns_filter::SharedFilter;
 
@@ -840,7 +841,7 @@ impl PendingJobs {
         let signals = self.0.take();
         jobs.replace_all(signals.as_ref().map(|signals| signals.stop.clone()));
         if let Some(signals) = signals {
-            crate::threads::raise(&signals.go);
+            signals.go.raise();
         }
     }
 }
@@ -848,7 +849,7 @@ impl PendingJobs {
 impl Drop for PendingJobs {
     fn drop(&mut self) {
         if let Some(signals) = self.0.take() {
-            crate::threads::raise(&signals.stop);
+            signals.stop.raise();
         }
     }
 }
@@ -856,25 +857,25 @@ impl Drop for PendingJobs {
 /// What a side task of a recursive resolver waits on.
 #[derive(Clone, Default)]
 pub(crate) struct JobSignals {
-    go: Arc<std::sync::atomic::AtomicBool>,
-    stop: Arc<std::sync::atomic::AtomicBool>,
+    go: Arc<Signal>,
+    stop: Arc<Signal>,
 }
 
 impl JobSignals {
     /// Waits until the resolver is adopted; false when it was dropped or replaced first.
     pub(crate) fn installed(&self) -> bool {
-        crate::threads::wait_for_any(&[&self.go, &self.stop]);
+        signal::wait_any(&[&self.go, &self.stop]);
         !self.stopped()
     }
 
     /// The resolver was dropped or replaced.
     pub(crate) fn stopped(&self) -> bool {
-        self.stop.load(std::sync::atomic::Ordering::Acquire)
+        self.stop.is_raised()
     }
 
     /// True when stopped before `secs` passed.
     pub(crate) fn sleep(&self, secs: u64) -> bool {
-        crate::threads::sleep_or(Duration::from_secs(secs), &[&self.stop])
+        self.stop.sleep(Duration::from_secs(secs))
     }
 }
 
@@ -898,7 +899,7 @@ pub(crate) struct RecursiveBase {
     /// passing a clone would kill the service when the base is dropped, so only the tracking list
     /// is passed.
     pub(crate) thread_tracker: Arc<Mutex<Vec<std::thread::JoinHandle<()>>>>,
-    pub(crate) shutdown: Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) shutdown: Arc<Signal>,
 }
 
 impl RecursiveBase {
@@ -1148,7 +1149,7 @@ pub(crate) struct ChainLayers {
     pub(crate) local_only_names: Arc<layers::LocalOnlyNames>,
     /// Logs cache hits; None logs nothing.
     pub(crate) recorder: Option<onetdns_control::Recorder>,
-    pub(crate) shutdown: Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) shutdown: Arc<Signal>,
     pub(crate) zone_store: Arc<SnapshotCell<onetdns_authority::ZoneStore>>,
 }
 

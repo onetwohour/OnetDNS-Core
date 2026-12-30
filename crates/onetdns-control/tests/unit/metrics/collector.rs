@@ -9,7 +9,8 @@ use onetdns_proto::{Name, RecordType};
 use crate::metrics::testing::{ask, log, logged_names, replayed, stored, with_store};
 use crate::metrics::totals::Tally;
 use crate::metrics::{
-    channel, Action, GraphRange, PersistOpts, QueryEvent, QueryName, Recorder, RecorderOpts,
+    channel, Action, CopiedRecords, GraphRange, PersistOpts, QueryEvent, QueryName, Recorder,
+    RecorderOpts,
 };
 use crate::querylog::record::{self, Entry, EventDiag, Rcode};
 
@@ -318,8 +319,11 @@ fn bench_record_path() {
         std::thread::scope(|scope| {
             if live {
                 scope.spawn(|| {
+                    let (mut seen, mut copied) = (0, CopiedRecords::default());
                     while !stop.load(Ordering::Relaxed) {
-                        let Some(events) = subscriber.read(Duration::from_millis(10)) else {
+                        let by = Instant::now() + Duration::from_millis(10);
+                        stats.arrived.wait(&mut seen, by);
+                        let Some(events) = subscriber.read(&mut copied) else {
                             read_to.store(0, Ordering::Release);
                             return;
                         };

@@ -7,7 +7,6 @@ use std::time::{Duration, Instant};
 use onetdns_core::admission::{ConnectionGuard, ConnectionLimiter};
 use onetdns_core::memory::Share;
 use onetdns_core::poll::Poller;
-use onetdns_core::tcp::DRAIN_LIMIT;
 use onetdns_proto::Writer;
 
 use super::batch::Outgoing;
@@ -132,7 +131,7 @@ impl Connection {
         now: Instant,
     ) -> Self {
         let mut connection = Self {
-            link: Link::Tcp(Tcp::new(accepted.stream, session, now)),
+            link: Link::Tcp(Tcp::new(accepted.stream, session)),
             common: Common::new(tag, accepted.place, accepted.listener, now),
         };
         if connection.common.listener.is_stopped() {
@@ -278,13 +277,6 @@ impl Connection {
         }
     }
 
-    /// Only a session over TCP can ask for this.
-    pub(super) fn leave(self, cx: &Context<'_>) {
-        if let Link::Tcp(tcp) = self.link {
-            tcp.leave(self.common, cx);
-        }
-    }
-
     pub(super) fn on_due(
         &mut self,
         _: &mut [u8],
@@ -292,14 +284,23 @@ impl Connection {
         cx: &mut Context<'_>,
     ) -> bool {
         let now = cx.now.instant;
+        let drained = self.drained_by().is_some_and(|by| by <= now);
         match &mut self.link {
-            Link::Tcp(tcp) => tcp.on_due(),
-            Link::Udp(_) if self.common.listener.must_close(now) => false,
+            Link::Tcp(tcp) => tcp.on_due(&mut self.common, drained),
+            Link::Udp(_) if drained => false,
             Link::Udp(udp) => {
                 udp.session.on_timeout(now);
                 true
             }
         }
+    }
+
+    /// Until when it takes input from the client, once its listener has stopped.
+    fn drained_by(&self) -> Option<Instant> {
+        let answers = matches!(self.link, Link::Tcp(_))
+            && matches!(self.common.next, Next::Output | Next::End);
+        let by = self.common.listener.drained_by();
+        by.filter(|_| !answers)
     }
 
     /// The place it returns is free once dropped.
@@ -358,9 +359,7 @@ impl Connection {
             Link::Tcp(tcp) => tcp.due(&self.common, idle),
             Link::Udp(udp) => udp.due(&self.common),
         };
-        let stopped = self.common.listener.stopped.get();
-        let last = stopped.map(|stopped| *stopped + DRAIN_LIMIT);
-        at.into_iter().chain(last).min()
+        at.into_iter().chain(self.drained_by()).min()
     }
 }
 

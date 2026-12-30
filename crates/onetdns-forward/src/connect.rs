@@ -144,12 +144,11 @@ pub(crate) fn connect_upstream(
     addr: SocketAddr,
     deadline: Instant,
 ) -> std::io::Result<UpstreamTcp> {
-    let left = onetdns_core::tcp::time_left(deadline)?;
-    let stream = upstream::connect(addr, outgoing_bind(addr), left)?;
+    let stream = upstream::start_connect(addr, outgoing_bind(addr))?;
     // With Nagle on, a query written while the previous one is unacknowledged waits for the
     // server's delayed ACK.
     let _ = stream.set_nodelay(true);
-    Ok(DeadlineTcp::new(stream, deadline))
+    DeadlineTcp::connecting(stream, deadline)
 }
 
 /// TCP to `endpoint`, then the TLS handshake under `cfg`, then the revocation check in force on the

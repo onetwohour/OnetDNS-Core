@@ -6,12 +6,13 @@
 mod room;
 mod sockets;
 
-use std::io::{self, IoSlice, Read, Write};
+use std::borrow::Borrow;
+use std::io;
 use std::net::{IpAddr, SocketAddr, TcpStream, UdpSocket};
 use std::ops::{Deref, DerefMut};
 use std::sync::OnceLock;
-use std::time::{Duration, Instant};
 
+use crate::admission;
 use crate::places::{Place, Places};
 
 pub(crate) use room::bytes;
@@ -22,11 +23,11 @@ static OPEN: Places = Places::new();
 
 static CLOSE_IDLE: OnceLock<fn() -> bool> = OnceLock::new();
 
-/// How many the process may hold now: one for each port the system can give them, taking no more
-/// descriptors than they and client connections leave for the rest.
+/// How many the process may hold now: one for each port the system can give them, within what
+/// connections to its listeners leave of the descriptors.
 pub fn limit() -> usize {
-    let free = crate::udp::descriptor_limit().saturating_sub(crate::admission::client_sockets());
-    crate::udp::ephemeral_ports().min(free / 2)
+    let descriptors = admission::descriptors_beside(admission::sockets());
+    crate::udp::ephemeral_ports().min(descriptors)
 }
 
 /// How many more may open now. An owner that holds no more than this always leaves some for the
@@ -63,15 +64,6 @@ pub fn udp_to(target: SocketAddr) -> io::Result<Socket<UdpSocket>> {
 /// Starts connecting to `addr`, as `crate::tcp::start_connect` does.
 pub fn start_connect(addr: SocketAddr, source: SocketAddr) -> io::Result<Socket<TcpStream>> {
     Socket::open(|| crate::tcp::start_connect(addr, source))
-}
-
-/// Connects to `addr` within `timeout`; the stream it returns blocks.
-pub fn connect(
-    addr: SocketAddr,
-    source: SocketAddr,
-    timeout: Duration,
-) -> io::Result<Socket<TcpStream>> {
-    Socket::open(|| crate::tcp::connect_from(addr, source, timeout))
 }
 
 /// A socket toward an upstream server, holding its place until it closes.
@@ -174,29 +166,9 @@ impl<S> DerefMut for Socket<S> {
     }
 }
 
-impl<S: Read> Read for Socket<S> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.socket.read(buf)
-    }
-}
-
-impl<S: Write> Write for Socket<S> {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.socket.write(buf)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.socket.flush()
-    }
-}
-
-impl<S: crate::tcp::SocketTimeouts> crate::tcp::SocketTimeouts for Socket<S> {
-    fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
-        self.socket.set_read_timeout(timeout)
-    }
-
-    fn send_by(&self, bufs: &[IoSlice<'_>], deadline: Instant) -> io::Result<usize> {
-        self.socket.send_by(bufs, deadline)
+impl Borrow<TcpStream> for Socket<TcpStream> {
+    fn borrow(&self) -> &TcpStream {
+        &self.socket
     }
 }
 

@@ -2,11 +2,11 @@
 //! release. A fetched catalog is saved in the blocklist cache and read again at startup.
 
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use onetdns_config::Config;
+use onetdns_core::signal::Signal;
 use onetdns_core::Uptime;
 use onetdns_filter::services::{self, Catalog};
 use onetdns_http::{HostResolver, HttpError};
@@ -48,7 +48,7 @@ impl CatalogRefresh {
         &mut self,
         resolver: &HostResolver,
         cache_dir: Option<&Path>,
-        stop: &Arc<AtomicBool>,
+        stop: &Arc<Signal>,
     ) -> bool {
         if !self.due(Uptime::now()) {
             return false;
@@ -59,7 +59,7 @@ impl CatalogRefresh {
                 self.failure = None;
                 newer
             }
-            Err(_) if stop.load(Ordering::Relaxed) => false,
+            Err(_) if stop.is_raised() => false,
             Err(error) => {
                 onetdns_core::warn!(
                     event = "filter.services_fetch_failed",
@@ -100,7 +100,7 @@ pub(crate) fn load_cache(cache_dir: Option<&Path>) {
 fn fetch(
     resolver: &HostResolver,
     cache_dir: Option<&Path>,
-    stop: &Arc<AtomicBool>,
+    stop: &Arc<Signal>,
 ) -> Result<bool, String> {
     let failed = |error: HttpError| format!("Could not download the service catalog: {error}");
     let response = onetdns_http::get(CATALOG_URL, Some(FETCH_TIMEOUT))

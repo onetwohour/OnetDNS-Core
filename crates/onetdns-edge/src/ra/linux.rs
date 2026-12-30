@@ -2,10 +2,10 @@ use super::{valid_router_solicitation_context, RaConfig};
 use std::net::Ipv6Addr;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::raw::{c_int, c_void};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use crate::dhcp::SHUTDOWN_POLL;
+use onetdns_core::signal::{wait_any, Signal, RESUME_LAG};
 use onetdns_core::Uptime;
 
 /// Anyone on the link can trigger solicited advertisements, so failures can be just as
@@ -261,57 +261,32 @@ pub(super) fn send(socket: &Socket, pkt: &[u8], interface_index: u32) {
     }
 }
 
-/// Once `announce` is set, advertises every interval and answers solicitations in between.
+/// Once `announce` is raised, advertises every interval and answers solicitations in between.
 pub(super) fn run(
     socket: &Socket,
     cfg: &RaConfig,
-    shutdown: &AtomicBool,
-    announce: &AtomicBool,
+    shutdown: &Signal,
+    announce: &Signal,
     send: impl Fn(),
 ) {
-    while !announce.load(Ordering::Acquire) {
-        if shutdown.load(Ordering::Relaxed) {
-            return;
-        }
-        std::thread::sleep(SHUTDOWN_POLL);
-    }
-    send();
-    let interval = Duration::from_secs(cfg.interval);
-    // Hosts age the advertised lifetimes in real time, so time spent suspended counts.
-    let mut last = Uptime::now();
+    wait_any(&[shutdown, announce]);
     let mut buf = [0u8; 1500];
-    while !shutdown.load(Ordering::Relaxed) {
-        let wait = next_wait(interval, last.elapsed());
-        if !socket.solicited {
-            std::thread::sleep(wait);
-        } else if readable(socket.fd.as_raw_fd(), wait)
-            && recv_rs(socket.fd.as_raw_fd(), cfg, &mut buf)
-        {
+    // Hosts age the advertised lifetimes in real time, so time spent suspended counts.
+    let mut due = Uptime::now();
+    while !shutdown.is_raised() {
+        let left = due.saturating_duration_since(Uptime::now());
+        if left.is_zero() {
             send();
-        }
-        if last.elapsed() >= interval {
-            send();
-            last = Uptime::now();
+            due = Uptime::now() + Duration::from_secs(cfg.interval);
+        } else if socket.solicited {
+            shutdown.wait_readable(&socket.fd, left.min(RESUME_LAG));
+            if recv_rs(socket.fd.as_raw_fd(), cfg, &mut buf) {
+                send();
+            }
+        } else {
+            shutdown.sleep(left);
         }
     }
-}
-
-/// Never past the next periodic advertisement: the router lifetime may be no longer than the
-/// interval.
-fn next_wait(interval: Duration, elapsed: Duration) -> Duration {
-    interval.saturating_sub(elapsed).min(SHUTDOWN_POLL)
-}
-
-/// Whether a message waits to be read, after at most `wait`.
-fn readable(fd: c_int, wait: Duration) -> bool {
-    let mut pending = libc::pollfd {
-        fd,
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    let millis = c_int::try_from(wait.as_micros().div_ceil(1000)).unwrap_or(c_int::MAX);
-    // SAFETY: `pending` is one live pollfd for the length of the call.
-    unsafe { libc::poll(&mut pending, 1, millis) > 0 }
 }
 
 #[cfg(test)]

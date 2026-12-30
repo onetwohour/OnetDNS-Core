@@ -42,7 +42,7 @@ fn supervisor() -> Supervisor {
     Supervisor {
         config_path: None,
         no_web: true,
-        stop: Arc::new(AtomicBool::new(false)),
+        stop: Arc::default(),
         program: PathBuf::new(),
         console: None,
         ready: None,
@@ -124,12 +124,12 @@ fn a_ready_from_a_successor_that_is_gone_does_not_end_the_running_version() {
 
 #[test]
 fn the_start_is_reported_until_a_worker_is_ready() {
-    let stop = Arc::new(AtomicBool::new(false));
+    let stop = Arc::<Signal>::default();
     std::thread::spawn({
         let stop = stop.clone();
         move || {
             std::thread::sleep(Duration::from_secs(10));
-            stop.store(true, Ordering::Release);
+            stop.raise();
         }
     });
     let mut supervisor = Supervisor {
@@ -142,7 +142,7 @@ fn the_start_is_reported_until_a_worker_is_ready() {
     let watched = supervisor.watch(child, &mut || {
         reports += 1;
         stdin.take();
-        stop.store(true, Ordering::Release);
+        stop.raise();
     });
     assert!(matches!(watched.unwrap(), Watched::Stopped));
     assert_eq!(

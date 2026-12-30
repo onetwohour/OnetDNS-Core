@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use onetdns_config::Config;
+use onetdns_core::signal::Signal;
 use onetdns_core::{AccessControl, MutexExt, RateLimiter};
 
 use crate::config::ChainRebuild;
@@ -39,7 +40,7 @@ pub(super) struct NativeDeps<'a> {
     pub(super) policy_engine: Arc<native::GatedSwap<onetdns_policy::PolicyEngine>>,
     /// Incoming NOTIFY wakes secondary refresh.
     pub(super) notify_kick: Arc<native::NotifyKick>,
-    pub(super) shutdown: Arc<std::sync::atomic::AtomicBool>,
+    pub(super) shutdown: Arc<Signal>,
     /// Threads to wait for when the generation ends.
     pub(super) threads: Arc<Mutex<Vec<std::thread::JoinHandle<()>>>>,
 }

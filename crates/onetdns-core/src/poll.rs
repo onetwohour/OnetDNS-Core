@@ -1,14 +1,22 @@
-use std::io::{self, Read, Write};
+use std::io;
 use std::time::{Duration, Instant};
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod event;
 #[cfg(windows)]
 mod list;
 #[cfg(unix)]
 mod queue;
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+mod stream;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub use event::Waker;
 #[cfg(windows)]
 pub use list::{Poller, Watch};
 #[cfg(unix)]
 pub use queue::{Poller, Watch};
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+pub use stream::Waker;
 
 #[cfg(unix)]
 type Entry = libc::pollfd;
@@ -67,7 +75,8 @@ pub struct Ready {
 /// Set in the tags of whoever waits on a poller, and clear in those of a reactor that shares it.
 pub const WAITER: u32 = 1 << (u32::BITS - 1);
 
-/// What a wait watches a socket for. An error state ends the wait either way.
+/// What a wait watches a socket for. An error state ends the wait either way, and so does the end
+/// of a connect one for room to write.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Interest {
     Read,
@@ -149,11 +158,6 @@ pub fn readable(
         timeout,
     )
     .map(|ready| ready > 0)
-}
-
-/// Like `readable`, for room to write; a connect in progress ends with this.
-pub(crate) fn writable(socket: &impl AsSocket, timeout: Duration) -> io::Result<bool> {
-    poll(&mut [watch(socket, Interest::Write)], timeout).map(|ready| ready > 0)
 }
 
 /// Sockets `any_ready` watches at most.
@@ -284,40 +288,6 @@ pub fn pipe() -> io::Result<(Pipe, Pipe)> {
         if peer == from {
             return Ok((reader, writer));
         }
-    }
-}
-
-/// Ends the wait of a thread that watches its socket. No wake is lost: a stream delivers it, and
-/// one too full to take it has others to deliver.
-pub struct Waker {
-    reader: Pipe,
-    writer: Pipe,
-}
-
-impl Waker {
-    pub fn new() -> io::Result<Self> {
-        let (reader, writer) = pipe()?;
-        reader.set_nonblocking(true)?;
-        writer.set_nonblocking(true)?;
-        Ok(Self { reader, writer })
-    }
-
-    /// Readable once woken, until `clear`.
-    pub fn socket(&self) -> &impl AsSocket {
-        &self.reader
-    }
-
-    /// Only writes, so a signal handler may call it.
-    pub fn wake(&self) {
-        let _ = (&self.writer).write(&[0]);
-    }
-
-    pub fn clear(&self) {
-        let mut wakes = [0; 64];
-        while (&self.reader)
-            .read(&mut wakes)
-            .is_ok_and(|read| read == wakes.len())
-        {}
     }
 }
 

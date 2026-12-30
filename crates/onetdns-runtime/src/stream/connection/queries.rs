@@ -189,13 +189,13 @@ impl Queries<'_> {
         Asked::Later
     }
 
-    /// Runs `job` where it may wait, and answers with what it returns; None closes the connection.
-    /// False when there is no memory for the bytes it `holds`, or no thread.
+    /// Runs `job`, which is to keep the promise, where it may wait. False when there is no memory
+    /// for the bytes it `holds`, or no thread.
     pub fn run(
         &mut self,
         stream: u32,
         holds: usize,
-        job: impl FnOnce() -> Option<Vec<u8>> + Send + 'static,
+        job: impl FnOnce(Promise) + Send + 'static,
     ) -> bool {
         let inbox = self.fallbacks.work().inbox.clone();
         let tag = Tag { stream, ..self.tag };

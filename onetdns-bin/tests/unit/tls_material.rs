@@ -148,7 +148,7 @@ fn an_uploaded_certificate_without_tls_cert_goes_next_to_the_config() {
         onetdns_core::json::escape(&cert),
         onetdns_core::json::escape(&key)
     );
-    let reload = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let reload = Signal::default();
 
     tls_configure(
         &body,

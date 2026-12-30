@@ -1,5 +1,4 @@
-//! What a round starts, and what ends the wait after it: what the task waits on, a stop, and the
-//! poll interval.
+//! What a round starts, and what ends the wait after it: what the task waits on, and a stop.
 
 use super::*;
 
@@ -51,12 +50,12 @@ fn a_round_gives_waiting_transfers_the_places_its_parsers_free() {
     );
 }
 
-/// Well under the poll interval, so a wait this short was ended by a wake.
+/// Well under the longest wait, so a wait this short was ended by a wake.
 const PROMPT: Duration = Duration::from_millis(250);
 
 fn waited(refresh: &mut Refresh) -> Duration {
     let started = std::time::Instant::now();
-    refresh.wait();
+    refresh.wait(&Signal::default());
     started.elapsed()
 }
 
@@ -70,23 +69,19 @@ fn an_idle_task_sleeps_until_notify_a_query_deadline_or_a_due_zone() {
         Duration::from_millis(100),
     );
     let job = take(&mut refresh, "idle.test");
-    assert!(
-        waited(&mut refresh) >= SHUTDOWN_POLL / 2,
-        "할 일이 없으면 시계를 다시 보는 간격까지 잠들어야 합니다"
-    );
-
     let kick = Arc::new(native::NotifyKick::default());
     assert!(kick.take(&refresh.waker).is_empty());
     let pusher = {
         let kick = kick.clone();
         std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(50));
+            std::thread::sleep(PROMPT);
             kick.push(&zone_name("idle.test"));
         })
     };
+    let slept = waited(&mut refresh);
     assert!(
-        waited(&mut refresh) < PROMPT,
-        "NOTIFY 가 들어오면 작업을 바로 깨워야 합니다"
+        slept >= PROMPT / 2 && slept < PROMPT * 2,
+        "할 일이 없으면 NOTIFY 가 깨울 때까지 잠들어야 합니다: {slept:?}"
     );
     pusher.join().unwrap();
 
@@ -97,7 +92,7 @@ fn an_idle_task_sleeps_until_notify_a_query_deadline_or_a_due_zone() {
     // again; one more wait for each still catches a task that wakes early over and over.
     let started = std::time::Instant::now();
     for _ in 0..3 {
-        refresh.wait();
+        refresh.wait(&Signal::default());
         refresh.collect_probes(&mut done);
         if !done.is_empty() {
             break;
@@ -200,7 +195,7 @@ fn a_stop_wakes_the_running_task_at_once() {
         1,
         [86_400, 3_600, 604_800],
     ))]);
-    let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let shutdown = Arc::<Signal>::default();
     let task = spawn_secondary_refresh_with_timeout(
         &config,
         Default::default(),
@@ -212,11 +207,11 @@ fn a_stop_wakes_the_running_task_at_once() {
     .unwrap()
     .unwrap();
     server.join().unwrap();
-    // The answer is in, so the task waits out its poll interval with nothing due for a day.
+    // The answer is in, so the task sleeps with nothing due for a day.
     std::thread::sleep(Duration::from_millis(100));
 
     let stopping = std::time::Instant::now();
-    crate::threads::raise(&shutdown);
+    shutdown.raise();
     crate::testing::wait_until(
         "작업이 멈추라는 신호에 깨지 않았습니다",
         || task.is_finished(),

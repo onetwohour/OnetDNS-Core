@@ -1,4 +1,5 @@
 use super::*;
+use std::io::Read;
 use std::net::TcpListener;
 use std::thread;
 
@@ -33,8 +34,24 @@ fn an_unreachable_address_leaves_time_for_the_next() {
     let unreachable = SocketAddr::from(([192, 0, 2, 1], listener.local_addr().unwrap().port()));
     let addrs = [unreachable, listener.local_addr().unwrap()];
     let deadline = Instant::now() + Duration::from_secs(1);
-    assert!(connect_first(&addrs, Some(deadline)).is_ok());
+    assert!(connect_first(&addrs, Some(deadline), &None).is_ok());
     deadline_accept(&listener);
+}
+
+#[test]
+fn an_exchange_has_all_the_time_connecting_left() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addrs = [listener.local_addr().unwrap(); 4];
+    let wait = Duration::from_millis(600);
+    let started = Instant::now();
+    let mut stream = connect_first(&addrs, Some(started + wait), &None).unwrap();
+    let error = stream.read(&mut [0]).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    assert!(
+        started.elapsed() > wait / 2,
+        "주소 하나의 몫만 받았습니다: {:?}",
+        started.elapsed()
+    );
 }
 
 fn redirect_chain(hops: usize) -> String {
@@ -109,7 +126,7 @@ fn slow_drip_response_cannot_reset_request_deadline() {
 }
 
 #[test]
-fn a_stalled_download_ends_soon_after_the_stop_flag_is_set() {
+fn a_stalled_download_ends_once_the_stop_is_raised() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
@@ -120,12 +137,12 @@ fn a_stalled_download_ends_soon_after_the_stop_flag_is_set() {
         let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nh");
         let _ = done_rx.recv();
     });
-    let stop = Arc::new(AtomicBool::new(false));
+    let stop = Arc::new(Signal::default());
     let setter = {
         let stop = stop.clone();
         thread::spawn(move || {
             thread::sleep(Duration::from_millis(200));
-            stop.store(true, Ordering::Relaxed);
+            stop.raise();
         })
     };
 
@@ -141,7 +158,7 @@ fn a_stalled_download_ends_soon_after_the_stop_flag_is_set() {
     }
     assert!(
         started.elapsed() < Duration::from_secs(5),
-        "중단 플래그를 보고도 기한까지 기다렸습니다"
+        "멈추라는 신호가 온 뒤에도 기한까지 기다렸습니다"
     );
     let _ = done_tx.send(());
     setter.join().unwrap();

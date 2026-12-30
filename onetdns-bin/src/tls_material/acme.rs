@@ -3,7 +3,6 @@
 //! DNS answers, http-01 through the control plane.
 
 use std::collections::HashMap;
-use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -13,6 +12,7 @@ use zeroize::Zeroizing;
 
 use onetdns_core::json::{self, Json};
 use onetdns_core::memory::Paid;
+use onetdns_core::signal::Signal;
 use onetdns_core::MutexExt;
 use onetdns_http::Resp;
 
@@ -377,8 +377,8 @@ pub struct AcmeClient {
     account_url: Option<String>,
     timeout: Duration,
     resolver: onetdns_http::HostResolver,
-    /// Ends every request soon after it is set; see `onetdns_http::Req::stop_on`.
-    stop: Arc<AtomicBool>,
+    /// Ends every request once raised; see `onetdns_http::Req::stop_on`.
+    stop: Arc<Signal>,
 }
 
 impl AcmeClient {
@@ -387,7 +387,7 @@ impl AcmeClient {
         directory_url: &str,
         timeout: Duration,
         resolver: onetdns_http::HostResolver,
-        stop: Arc<AtomicBool>,
+        stop: Arc<Signal>,
     ) -> Result<Self, String> {
         let directory = onetdns_http::get(directory_url, Some(timeout))
             .resolver(resolver.clone())
@@ -481,7 +481,7 @@ impl AcmeClient {
                 return result;
             }
             let wait = retry_after.unwrap_or_default().max(started.elapsed());
-            if crate::threads::sleep_or(wait, &[&self.stop]) {
+            if self.stop.sleep(wait) {
                 return Err("Stopped while waiting for the ACME server".to_string());
             }
         }
@@ -722,13 +722,13 @@ pub struct IssueResult {
 }
 
 /// With `account_only` it stops after registration, to obtain the account key ahead of issuance.
-/// `stop` is the generation's shutdown flag: an issuance in progress when it ends is abandoned
+/// `stop` is the generation's shutdown signal: an issuance in progress when it ends is abandoned
 /// rather than holding up the shutdown.
 pub fn run_issue(
     p: IssueParams,
     timeout: Duration,
     resolver: onetdns_http::HostResolver,
-    stop: Arc<AtomicBool>,
+    stop: Arc<Signal>,
 ) -> Result<IssueResult, String> {
     let account_key = match &p.account_key_pem {
         Some(pem) => {

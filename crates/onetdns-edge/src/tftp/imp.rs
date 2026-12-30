@@ -5,12 +5,13 @@
 use std::fs::{File, OpenOptions};
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use onetdns_core::log::sampled;
 use onetdns_core::poll::{AsSocket, Interest, PacedPoll, Waker};
+use onetdns_core::signal::Signal;
 use onetdns_core::{upstream, IpNet};
 
 mod disk;
@@ -406,6 +407,7 @@ pub struct Server {
     /// Creates, writes and puts in place the files received; present when uploads are allowed.
     /// Apart from `reads`, so an upload held up by the disk holds up no boot.
     uploads: Option<Disk>,
+    /// Woken by the disk threads.
     waker: Arc<Waker>,
 }
 
@@ -439,17 +441,15 @@ impl Server {
         })
     }
 
-    /// Whoever sets the flag `run` ends on wakes this.
-    pub fn waker(&self) -> &Arc<Waker> {
-        &self.waker
-    }
-
-    pub fn run(&self, shutdown: &AtomicBool) {
+    pub fn run(&self, shutdown: &Signal) {
         let mut transfers: Vec<Transfer<'_>> = Vec::new();
         let mut poll = PacedPoll::default();
         // Holds a request, which RFC 2347 keeps within 512 bytes, and a DATA packet.
         let mut buf = [0u8; 4 + BLOCK];
-        while !shutdown.load(Ordering::Relaxed) {
+        while !shutdown.is_raised() {
+            let Ok(stopped) = shutdown.socket() else {
+                continue;
+            };
             let now = Instant::now();
             let wait = transfers
                 .iter()
@@ -457,7 +457,7 @@ impl Server {
                 .map(|due| due.saturating_duration_since(now))
                 .min()
                 .unwrap_or(Duration::MAX);
-            let watched: [&dyn AsSocket; 2] = [&self.sock, self.waker.socket()];
+            let watched: [&dyn AsSocket; 3] = [&self.sock, self.waker.socket(), stopped];
             let transfer_sockets = transfers
                 .iter()
                 .map(|transfer| &*transfer.sock as &dyn AsSocket);
@@ -475,10 +475,11 @@ impl Server {
                 self.waker.clear();
             }
             let now = Instant::now();
-            let mut index = 1;
+            let mut index = watched.len();
             transfers.retain_mut(|transfer| {
+                let ready = poll.ready(index);
                 index += 1;
-                transfer.step(poll.ready(index), &mut buf, now)
+                transfer.step(ready, &mut buf, now)
             });
             if poll.ready(0) {
                 self.accept(&mut transfers, &mut buf);

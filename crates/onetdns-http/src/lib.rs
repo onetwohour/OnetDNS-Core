@@ -6,14 +6,14 @@
 mod response;
 mod url;
 
-use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::io::{self, BufRead, BufReader, Write};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use onetdns_core::memory::{Budget, Holder, Share};
-use onetdns_core::tcp::DeadlineTcp;
+use onetdns_core::signal::Signal;
+use onetdns_core::tcp::{time_left, DeadlineTcp};
 use onetdns_tls::{client_handshake, ClientConfig, TlsStream, TrustStore};
 
 pub use response::{Body, Resp};
@@ -36,7 +36,7 @@ pub enum HttpError {
     Protocol(String),
     /// The share that pays for the response was refused more memory.
     NoRoom,
-    /// The stop flag passed to `Req::stop_on` was set.
+    /// The signal passed to `Req::stop_on` was raised.
     Stopped,
 }
 
@@ -89,7 +89,7 @@ pub struct Req {
     deny_private_targets: bool,
     /// Without one, only IP-literal and localhost URLs work.
     resolver: Option<HostResolver>,
-    stop: Option<Arc<AtomicBool>>,
+    stop: Option<Arc<Signal>>,
     /// `None` trusts the system's roots.
     roots: Option<Arc<TrustStore>>,
     follow_redirects: bool,
@@ -129,9 +129,9 @@ impl Req {
         self
     }
 
-    /// With a timeout, ends the call with `HttpError::Stopped` soon after `flag` is set.
-    pub fn stop_on(mut self, flag: Arc<AtomicBool>) -> Self {
-        self.stop = Some(flag);
+    /// Ends the call, or reading the body, with `HttpError::Stopped` once `stop` is raised.
+    pub fn stop_on(mut self, stop: Arc<Signal>) -> Self {
+        self.stop = Some(stop);
         self
     }
 
@@ -168,11 +168,11 @@ impl Req {
     pub fn call(mut self) -> Result<Resp, HttpError> {
         let deadline = self.timeout.map(|timeout| Instant::now() + timeout);
         loop {
-            if is_set(&self.stop) {
+            if is_raised(&self.stop) {
                 return Err(HttpError::Stopped);
             }
             let resp = send_one(&self, deadline).map_err(|error| {
-                if is_set(&self.stop) {
+                if is_raised(&self.stop) {
                     HttpError::Stopped
                 } else {
                     error
@@ -213,35 +213,17 @@ impl Req {
     }
 }
 
-fn is_set(stop: &Option<Arc<AtomicBool>>) -> bool {
-    stop.as_ref()
-        .is_some_and(|flag| flag.load(Ordering::Relaxed))
+fn is_raised(stop: &Option<Arc<Signal>>) -> bool {
+    stop.as_ref().is_some_and(|stop| stop.is_raised())
 }
 
 fn send_one(req: &Req, deadline: Option<Instant>) -> Result<Resp, HttpError> {
     let url = parse_url(&req.url)?;
-    let stream = connect(
-        &url.host,
-        url.port,
-        deadline,
-        req.deny_private_targets,
-        req.resolver.as_ref(),
-    )?;
-    let Some(deadline) = deadline else {
-        return exchange(req, &url, stream);
-    };
-    let mut tcp = DeadlineTcp::new(stream, deadline);
-    if let Some(flag) = &req.stop {
-        tcp = tcp.stop_on(flag.clone());
-    }
+    let tcp = connect(&url, req, deadline)?;
     exchange(req, &url, tcp)
 }
 
-fn exchange<S: Read + Write + 'static>(
-    req: &Req,
-    url: &Url,
-    mut tcp: S,
-) -> Result<Resp, HttpError> {
+fn exchange(req: &Req, url: &Url, mut tcp: DeadlineTcp) -> Result<Resp, HttpError> {
     let request = build_request(req, url)?;
     let stream: Box<dyn BufRead> = match url.scheme {
         Scheme::Http => {
@@ -267,25 +249,17 @@ fn exchange<S: Read + Write + 'static>(
     Resp::read(stream, req.stop.clone(), Share::new(req.budget.clone()))
 }
 
-fn connect(
-    host: &str,
-    port: u16,
-    deadline: Option<Instant>,
-    deny_private_targets: bool,
-    resolver: Option<&HostResolver>,
-) -> Result<TcpStream, HttpError> {
-    let remaining = match deadline {
-        Some(deadline) => onetdns_core::tcp::time_left(deadline).map_err(|_| {
-            HttpError::Connect(format!("{host}: the request took longer than allowed"))
-        })?,
-        None => Duration::MAX,
-    };
+fn connect(url: &Url, req: &Req, deadline: Option<Instant>) -> Result<DeadlineTcp, HttpError> {
+    let (host, port) = (&url.host, url.port);
+    let remaining = deadline
+        .map_or(Ok(Duration::MAX), time_left)
+        .map_err(|_| HttpError::Connect(format!("{host}: the request took longer than allowed")))?;
     let lookup_host = host.trim_start_matches('[').trim_end_matches(']');
     let addrs: Vec<SocketAddr> = if let Ok(ip) = lookup_host.parse::<IpAddr>() {
         vec![SocketAddr::new(ip, port)]
     } else if lookup_host.eq_ignore_ascii_case("localhost") {
         vec![SocketAddr::new(Ipv4Addr::LOCALHOST.into(), port)]
-    } else if let Some(resolve) = resolver {
+    } else if let Some(resolve) = &req.resolver {
         resolve(lookup_host, remaining)
             .map_err(|error| HttpError::Connect(format!("{host}: {error}")))?
             .into_iter()
@@ -299,12 +273,12 @@ fn connect(
     if addrs.is_empty() {
         return Err(HttpError::Connect(format!("Could not resolve {host}")));
     }
-    if deny_private_targets && addrs.iter().any(|addr| blocked_target(addr.ip())) {
+    if req.deny_private_targets && addrs.iter().any(|addr| blocked_target(addr.ip())) {
         return Err(HttpError::Connect(format!(
             "Refusing a private, loopback, or special-purpose address: {host}"
         )));
     }
-    connect_first(&addrs, deadline).map_err(|last| {
+    connect_first(&addrs, deadline, &req.stop).map_err(|last| {
         HttpError::Connect(
             last.map(|e| e.to_string())
                 .unwrap_or_else(|| format!("Could not connect to {host}")),
@@ -318,22 +292,24 @@ fn connect(
 fn connect_first(
     addrs: &[SocketAddr],
     deadline: Option<Instant>,
-) -> Result<TcpStream, Option<std::io::Error>> {
+    stop: &Option<Arc<Signal>>,
+) -> Result<DeadlineTcp, Option<io::Error>> {
     let mut last = None;
     for (index, addr) in addrs.iter().enumerate() {
-        let attempt = match deadline {
-            Some(deadline) => {
-                let Ok(left) = onetdns_core::tcp::time_left(deadline) else {
-                    break;
-                };
-                let tries_left = u32::try_from(addrs.len() - index).unwrap_or(u32::MAX);
-                TcpStream::connect_timeout(addr, left / tries_left)
+        let mut attempt = None;
+        if let Some(deadline) = deadline {
+            let Ok(left) = time_left(deadline) else {
+                break;
+            };
+            let tries_left = u32::try_from(addrs.len() - index).unwrap_or(u32::MAX);
+            attempt = Some(Instant::now() + left / tries_left);
+        }
+        match DeadlineTcp::connect(*addr, attempt, stop.clone()) {
+            Ok(mut tcp) => {
+                tcp.set_deadline(deadline);
+                return Ok(tcp);
             }
-            None => TcpStream::connect(addr),
-        };
-        match attempt {
-            Ok(stream) => return Ok(stream),
-            Err(e) => last = Some(e),
+            Err(error) => last = Some(error),
         }
     }
     Err(last)

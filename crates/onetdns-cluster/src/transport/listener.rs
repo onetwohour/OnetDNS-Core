@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use onetdns_core::listen::ACCEPT_RETRY;
 use onetdns_core::tcp::DeadlineTcp;
 use onetdns_core::MutexExt;
 
@@ -45,14 +46,15 @@ impl Inbound {
     }
 
     pub(super) fn run(self: &Arc<Self>, listener: &TcpListener) {
-        while !self.shared.stopped() {
+        let stopped = &self.shared.stopped;
+        while !stopped.is_raised() {
             match listener.accept() {
                 // An IPv4 peer reaches an IPv6 listener under a mapped address.
                 Ok((stream, remote)) => self.admit(stream, remote.ip().to_canonical()),
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(20));
+                    stopped.wait_readable(listener, Duration::MAX);
                 }
-                Err(_) => std::thread::sleep(Duration::from_millis(50)),
+                Err(_) => std::thread::sleep(ACCEPT_RETRY),
             }
         }
     }
@@ -102,8 +104,10 @@ impl Slot {
             replay,
             ..
         } = &*self.inbound;
-        let _ = stream.set_nonblocking(false);
-        let mut stream = DeadlineTcp::new(stream, Instant::now()).stop_on(shared.stopped.clone());
+        let Ok(stream) = DeadlineTcp::new(stream, None) else {
+            return;
+        };
+        let mut stream = stream.stop_on(shared.stopped.clone());
         loop {
             stream.set_deadline(Instant::now() + FRAME_TIMEOUT);
             let mut buffer = Vec::new();

@@ -1,8 +1,9 @@
 //! The DHCPv4 socket: reading requests and sending each reply where RFC 2131 says.
 
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::time::Duration;
 
+use onetdns_core::signal::Signal;
 use onetdns_core::to_hex;
 
 use super::message::{
@@ -74,13 +75,11 @@ pub fn spawn_dhcp(
     cfg: DhcpConfig,
     port: u16,
     pool: std::sync::Arc<std::sync::Mutex<LeasePool>>,
-    shutdown: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    shutdown: std::sync::Arc<Signal>,
 ) -> std::io::Result<std::thread::JoinHandle<()>> {
     use onetdns_core::MutexExt;
     let sock = super::l2::bind_server_socket(cfg.server_ip, port)?;
     sock.set_broadcast(true)?;
-    let wait = onetdns_core::udp::RecvWait::new(SHUTDOWN_POLL);
-    wait.install(&sock)?;
     std::thread::Builder::new().name("dhcp".into()).spawn(move || {
         let mut buf = vec![0u8; DHCP4_RECV_CAPACITY];
         let mut served = super::l2::served_interface(cfg.server_ip);
@@ -99,34 +98,28 @@ pub fn spawn_dhcp(
             Some((req, reply))
         };
         let mut replies = Vec::new();
-        while !shutdown.load(std::sync::atomic::Ordering::Relaxed) {
+        let mut saved = false;
+        while !shutdown.is_raised() {
             // With the port ours, no other process still answers from the lease file.
             if !pool.lock_recover().take_lease_file() {
-                std::thread::sleep(SHUTDOWN_POLL);
+                shutdown.sleep(LEASE_FILE_RETRY);
                 continue;
             }
-            match super::l2::recv_request(&sock, wait, &mut buf) {
-                Ok((n, arrival)) => {
-                    replies.extend(answer(&buf[..n], arrival));
-                    // Requests that arrived meanwhile share one lease file write.
-                    for _ in 1..MAX_REQUEST_BATCH {
-                        let Ok((n, arrival)) = super::l2::try_recv_request(&sock, &mut buf) else {
-                            break;
-                        };
-                        replies.extend(answer(&buf[..n], arrival));
-                    }
-                }
-                Err(error) => {
-                    if !matches!(
-                        error.kind(),
-                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                    ) {
-                        onetdns_core::warn!(event = "dhcp4.recv_failed", %error, "Failed to receive a DHCP request");
+            shutdown.wait_readable(&sock, if saved { Duration::MAX } else { LEASE_FILE_RETRY });
+            // Requests that arrived together share one lease file write.
+            for _ in 0..MAX_REQUEST_BATCH {
+                match super::l2::recv_request(&sock, &mut buf) {
+                    Ok((n, arrival)) => replies.extend(answer(&buf[..n], arrival)),
+                    Err(error) => {
+                        if error.kind() != std::io::ErrorKind::WouldBlock {
+                            onetdns_core::warn!(event = "dhcp4.recv_failed", %error, "Failed to receive a DHCP request");
+                        }
+                        break;
                     }
                 }
             }
             // Also writes changes made elsewhere, such as HA sync, if their caller has not.
-            let saved = save_unlocked(&pool);
+            saved = save_unlocked(&pool);
             for (req, reply) in replies.drain(..) {
                 if !sendable(&reply, saved) {
                     continue;
@@ -154,8 +147,20 @@ fn gives_lease(reply: &DhcpMessage) -> bool {
 /// which takes microseconds per request.
 pub(crate) const MAX_REQUEST_BATCH: usize = 256;
 
-/// How long a receive loop waits at most before it checks for shutdown again.
-pub(crate) const SHUTDOWN_POLL: Duration = Duration::from_millis(500);
+/// How soon a lease file that could not be read or written is tried again.
+pub(crate) const LEASE_FILE_RETRY: Duration = Duration::from_millis(500);
+
+/// Fails with `WouldBlock` when no datagram has arrived. The socket itself blocks, so a send waits
+/// for room.
+pub(crate) fn recv_queued(
+    socket: &UdpSocket,
+    buf: &mut [u8],
+) -> std::io::Result<(usize, SocketAddr)> {
+    if !onetdns_core::poll::readable(socket, Duration::ZERO)? {
+        return Err(std::io::ErrorKind::WouldBlock.into());
+    }
+    socket.recv_from(buf)
+}
 
 fn send_reply(
     sock: &std::net::UdpSocket,

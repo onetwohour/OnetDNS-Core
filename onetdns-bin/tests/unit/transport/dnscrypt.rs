@@ -4,8 +4,6 @@ use onetdns_core::test_scratch::ScratchDir;
 use onetdns_core::test_sockets::{tcp_udp_pair, udp_server};
 use onetdns_dnscrypt::relay;
 use std::net::TcpListener;
-use std::sync::atomic::Ordering;
-use std::time::Duration;
 
 fn listen_tcp(
     socket: TcpListener,
@@ -116,7 +114,7 @@ fn many_answers_upstream(answers: u8) -> SocketAddr {
 /// not fit the first UDP query, so the client asks the relay again over TCP and the relay still
 /// passes it on over UDP.
 fn a_query_through_a_relay_is_answered_by_the_listener() {
-    let stop = Arc::new(AtomicBool::new(false));
+    let stop = Arc::<Signal>::default();
     let handler = native_handler(
         onetdns_security::IpAcl::allow_all(),
         many_answers_upstream(40),
@@ -176,7 +174,7 @@ fn a_query_through_a_relay_is_answered_by_the_listener() {
         onetdns_proto::RecordType::A,
     );
     let response = client.resolve(&query);
-    stop.store(true, Ordering::Release);
+    stop.raise();
     let response = response.expect("릴레이를 거친 응답");
     assert_eq!(response.header.id, 0x5151);
     assert!(!response.header.truncated);
@@ -202,7 +200,7 @@ fn dnstap_tells_dnscrypt_over_tcp_from_udp() {
     let (tcp, udp, addr) = tcp_udp_pair();
     let provider = Provider::generate("2.dnscrypt-cert.onetdns", 86_400);
     let _tcp = listen_tcp(tcp, &handler, &provider, None);
-    let stop = Arc::new(AtomicBool::new(false));
+    let stop = Arc::<Signal>::default();
     let (udp_handler, udp_provider, udp_stop) = (handler.clone(), provider.clone(), stop.clone());
     std::thread::spawn(move || serve(udp_handler, udp, udp_provider, None, 2, udp_stop, || {}));
 
@@ -221,7 +219,7 @@ fn dnstap_tells_dnscrypt_over_tcp_from_udp() {
         onetdns_proto::RecordType::A,
     );
     let response = client.resolve(&query);
-    stop.store(true, Ordering::Release);
+    stop.raise();
     assert_eq!(response.expect("TCP 로 다시 물은 응답").answers.len(), 40);
 
     // A message opens with its type, the client's address family, then the protocol.
@@ -274,7 +272,7 @@ fn slow_upstream(delay: Duration) -> SocketAddr {
 fn a_slow_upstream_answer_does_not_hold_up_other_queries() {
     const DELAY: Duration = Duration::from_millis(200);
     const CLIENTS: u16 = 8;
-    let stop = Arc::new(AtomicBool::new(false));
+    let stop = Arc::<Signal>::default();
     let handler = native_handler(onetdns_security::IpAcl::allow_all(), slow_upstream(DELAY));
     let provider = Provider::generate("2.dnscrypt-cert.onetdns", 86_400);
     let server = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
@@ -323,7 +321,7 @@ fn a_slow_upstream_answer_does_not_hold_up_other_queries() {
         .filter_map(|client| client.join().unwrap())
         .collect();
     let elapsed = started.elapsed();
-    stop.store(true, Ordering::Release);
+    stop.raise();
     assert!(
         failed.is_empty(),
         "답을 받지 못한 질의가 있습니다: {failed:?}"

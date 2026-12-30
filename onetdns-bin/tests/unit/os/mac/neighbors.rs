@@ -24,6 +24,22 @@ fn texts(neighbors: Neighbors) -> Vec<String> {
     texts
 }
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn a_stop_ends_the_wait_for_changes() {
+    let stop = std::sync::Arc::<onetdns_core::signal::Signal>::default();
+    let waiter = std::thread::spawn({
+        let (changes, stop) = (Changes::subscribe().unwrap(), stop.clone());
+        // This machine's own neighbors may change meanwhile.
+        move || while !changes.wait(&Neighbors::new(), &stop).unwrap() {}
+    });
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    stop.raise();
+    let ended = || waiter.is_finished();
+    crate::testing::wait_until("멈춤이 대기를 끝내지 않았습니다", ended);
+    waiter.join().unwrap();
+}
+
 #[test]
 fn only_unicast_six_byte_addresses_name_a_device() {
     let mut table = Table::default();
@@ -198,7 +214,8 @@ fn on_lo(kind: u16, state: u16, hardware: &[u8]) {
 fn the_kernel_reports_what_changes_the_reading() {
     const PERMANENT: u16 = 0x80;
     // Raised from the start, so each wait reads what is queued and returns.
-    let stop = std::sync::atomic::AtomicBool::new(true);
+    let stop = onetdns_core::signal::Signal::default();
+    stop.raise();
     let changes = Changes::subscribe().unwrap();
     let known = read().unwrap();
     on_lo(RTM_NEWNEIGH, PERMANENT, &A);

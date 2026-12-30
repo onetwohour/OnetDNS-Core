@@ -2,10 +2,8 @@
 
 use std::net::SocketAddr;
 use std::path::Path;
-use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
 
-use onetdns_core::poll::Waker;
+use onetdns_core::signal::Signal;
 use onetdns_core::IpNet;
 
 pub enum Server {}
@@ -25,11 +23,7 @@ impl Server {
         ))
     }
 
-    pub fn waker(&self) -> &Arc<Waker> {
-        match *self {}
-    }
-
-    pub fn run(&self, _shutdown: &AtomicBool) {
+    pub fn run(&self, _shutdown: &Signal) {
         match *self {}
     }
 }

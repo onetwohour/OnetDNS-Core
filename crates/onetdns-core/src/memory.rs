@@ -48,14 +48,15 @@ pub enum Holder {
     ExtraWorkers,
     /// Answers waiting to be written to the shared cache.
     SharedCacheWrites,
-    /// Client connections without a thread of their own, as they are when they ask nothing.
+    /// DNS clients' connections, as they are when they ask nothing.
     OpenConnections,
     /// Queries that wait on upstream servers, relayed DNSCrypt queries and TFTP transfers, each
     /// with its socket.
     Exchanges,
     /// Input, queries and output held for those connections.
     Connections,
-    /// Management API requests, from their first byte until they are answered.
+    /// Connections to the management API, and its requests from their first byte until they are
+    /// answered.
     ControlRequests,
     /// DoH requests over TCP, from their first byte until their answers are sent.
     DohRequests,
@@ -283,11 +284,26 @@ pub fn extend_within(buf: &mut Vec<u8>, data: &[u8], end: usize) {
 pub struct Budget {
     used: AtomicUsize,
     shares: AtomicUsize,
-    limit: usize,
+    limit: Limit,
+}
+
+#[derive(Debug)]
+enum Limit {
+    Fixed(usize),
+    Now(fn() -> usize),
 }
 
 impl Budget {
     pub fn new(limit: usize) -> Self {
+        Self::limited(Limit::Fixed(limit))
+    }
+
+    /// Its limit is what `limit` returns at the time.
+    pub fn following(limit: fn() -> usize) -> Self {
+        Self::limited(Limit::Now(limit))
+    }
+
+    fn limited(limit: Limit) -> Self {
         Self {
             used: AtomicUsize::new(0),
             shares: AtomicUsize::new(0),
@@ -300,21 +316,25 @@ impl Budget {
     }
 
     pub fn limit(&self) -> usize {
-        self.limit
+        match self.limit {
+            Limit::Fixed(limit) => limit,
+            Limit::Now(limit) => limit(),
+        }
     }
 
     pub fn unused(&self) -> usize {
-        self.limit.saturating_sub(self.used())
+        self.limit().saturating_sub(self.used())
     }
 
     /// What a share holding `held` may keep however full the budget is, with `used` spent. A share
     /// holding nothing has none while the budget is overspent, or each share that joins then would
     /// add its part to what the others still hold above theirs.
     fn part(&self, held: usize, used: usize) -> usize {
-        if held == 0 && used > self.limit {
+        let limit = self.limit();
+        if held == 0 && used > limit {
             return 0;
         }
-        self.limit / self.shares.load(Ordering::Relaxed).max(1)
+        limit / self.shares.load(Ordering::Relaxed).max(1)
     }
 }
 
@@ -344,17 +364,19 @@ impl Share {
         let budget = &self.budget;
         if target > current {
             let more = target - current;
+            let limit = budget.limit();
             let room = budget
                 .used
                 .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
-                    used.checked_add(more).filter(|next| *next <= budget.limit)
+                    used.checked_add(more).filter(|next| *next <= limit)
                 });
             if let Err(used) = room {
                 let held = self.held();
-                if held.saturating_add(more) > budget.part(held, used) {
-                    return false;
+                let fits = held.saturating_add(more) <= budget.part(held, used);
+                if fits {
+                    self.overdraw(more);
                 }
-                budget.used.fetch_add(more, Ordering::Relaxed);
+                return fits;
             }
             self.held.fetch_add(more, Ordering::Relaxed);
         } else if target < current {
@@ -364,6 +386,12 @@ impl Share {
             budget.used.fetch_sub(less, Ordering::Relaxed);
         }
         true
+    }
+
+    /// Keeps `more` bytes, whether the budget has them or not.
+    pub(crate) fn overdraw(&self, more: usize) {
+        self.budget.used.fetch_add(more, Ordering::Relaxed);
+        self.held.fetch_add(more, Ordering::Relaxed);
     }
 
     /// Grows `bytes` to fit `more`, doubling up to `limit`, paid first. False if refused.
@@ -397,7 +425,7 @@ impl Share {
         let budget = &self.budget;
         let changed = |bytes: usize| bytes.saturating_sub(current).saturating_add(target);
         let (used, held) = (changed(budget.used()), changed(self.held()));
-        let left = budget.limit.saturating_sub(used);
+        let left = budget.limit().saturating_sub(used);
         left.max(budget.part(held, used).saturating_sub(held))
     }
 
@@ -405,7 +433,7 @@ impl Share {
     /// lets it go. Shares within their part fit the limit together, so they never have to.
     pub fn fits(&self) -> bool {
         let (used, held) = (self.budget.used(), self.held());
-        used <= self.budget.limit || held <= self.budget.part(held, used)
+        used <= self.budget.limit() || held <= self.budget.part(held, used)
     }
 }
 
@@ -503,41 +531,6 @@ impl<T> Deref for Paid<T> {
 
     fn deref(&self) -> &T {
         &self.value
-    }
-}
-
-/// Bytes read ahead of a reader, handed to it first. They and the share that pays for them go once
-/// they are read.
-#[derive(Debug, Default)]
-pub struct Replay {
-    bytes: Vec<u8>,
-    offset: usize,
-    _share: Option<Share>,
-}
-
-impl Replay {
-    pub fn new(bytes: Vec<u8>, share: Option<Share>) -> Self {
-        Self {
-            bytes,
-            offset: 0,
-            _share: share,
-        }
-    }
-
-    /// Copies what is left into `output` and says how much; zero once all of it is read.
-    pub fn read(&mut self, output: &mut [u8]) -> usize {
-        let left = &self.bytes[self.offset..];
-        let count = left.len().min(output.len());
-        output[..count].copy_from_slice(&left[..count]);
-        self.offset += count;
-        if self.offset == self.bytes.len() {
-            *self = Self::default();
-        }
-        count
-    }
-
-    pub fn unread(&self) -> &[u8] {
-        &self.bytes[self.offset..]
     }
 }
 

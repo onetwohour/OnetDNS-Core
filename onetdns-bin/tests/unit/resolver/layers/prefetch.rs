@@ -4,13 +4,13 @@ use crate::resolver::layers::testing::*;
 use crate::resolver::layers::{answer_message, ServeStaleLayer};
 
 use std::net::Ipv4Addr;
-use std::sync::atomic::AtomicU32;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::MutexGuard;
 use std::time::Instant;
 
 use onetdns_proto::{Name, RData, Record, RecordType, Soa};
 
-/// For tests that wake the worker themselves.
+/// For tests that run the passes themselves.
 const NEVER: Duration = Duration::from_secs(3600);
 
 /// A prefetch layer over a cache that asks `backend`.
@@ -62,8 +62,17 @@ fn put(tracked: &Tracked, name: &str, refresh_at: Uptime, hits: u32) {
     );
 }
 
-fn wake(layer: &PrefetchLayer) {
-    layer.worker.as_ref().unwrap().thread().unpark();
+/// One pass of the worker.
+fn pass(layer: &PrefetchLayer, min_hits: u32) {
+    let (inner, cache) = (&*layer.inner, &layer.cache);
+    refresh_due(
+        &layer.tracked,
+        inner,
+        cache,
+        layer.ttl_pct,
+        min_hits,
+        &layer.stop,
+    );
 }
 
 /// Answers with an address and a TTL that the test can change.
@@ -160,11 +169,22 @@ fn prefetch_refresh_drops_entry_when_ttl_becomes_zero() {
     let layer = prefetching(Settable::new(0), NEVER, 1, 1, 50);
     put(&layer.tracked, "expires-now.example", Uptime::now(), 1);
 
-    wake(&layer);
-    crate::testing::wait_until(
-        "TTL=0으로 바뀐 prefetch 항목이 제거되지 않았습니다",
-        || tracked_len(&layer) == 0,
+    pass(&layer, 1);
+    assert_eq!(
+        tracked_len(&layer),
+        0,
+        "TTL=0으로 바뀐 prefetch 항목이 제거되지 않았습니다"
     );
+}
+
+#[test]
+fn a_stop_cuts_a_pass_short() {
+    let backend = Settable::new(60);
+    let layer = prefetching(backend.clone(), NEVER, 16, 1, 50);
+    put(&layer.tracked, "due.example", Uptime::now(), 1);
+    layer.stop.raise();
+    pass(&layer, 1);
+    assert_eq!(backend.calls.load(Ordering::SeqCst), 0);
 }
 
 #[test]
@@ -310,16 +330,12 @@ fn prefetch_refresh_does_not_keep_an_unasked_name() {
     put(&layer.tracked, "unasked.test", Uptime::now(), 0);
     layer.resolve(&query("asked.test", RecordType::A));
 
-    // Moves on only after the refresh and reschedule are seen; otherwise a refresh that bumps the
-    // eviction order would pass too.
-    wake(&layer);
-    crate::testing::wait_until(
-        "대조군이 무효입니다: 만기가 된 이름을 미리 묻지 않았습니다",
-        || {
-            whole(&layer)
-                .peek(&key("unasked.test"))
-                .is_some_and(|entry| entry.refresh_at > Uptime::now())
-        },
+    pass(&layer, 0);
+    assert!(
+        whole(&layer)
+            .peek(&key("unasked.test"))
+            .is_some_and(|entry| entry.refresh_at > Uptime::now()),
+        "대조군이 무효입니다: 만기가 된 이름을 미리 묻지 않았습니다"
     );
 
     layer.resolve(&query("new.test", RecordType::A));

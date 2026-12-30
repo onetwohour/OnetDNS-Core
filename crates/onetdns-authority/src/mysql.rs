@@ -123,7 +123,7 @@ impl MyConn {
     fn connect(host: &str, port: u16, timeout: Duration) -> Result<MyConn, String> {
         let deadline = Instant::now() + timeout;
         let addr = crate::endpoint::loopback_socket_addr(host, port, "MySQL")?;
-        let stream = DeadlineTcp::connect(addr, deadline).map_err(|e| e.to_string())?;
+        let stream = DeadlineTcp::connect(addr, deadline, None).map_err(|e| e.to_string())?;
         Ok(MyConn {
             stream,
             seq: 0,

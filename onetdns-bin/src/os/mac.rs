@@ -11,10 +11,12 @@ use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use onetdns_config::Config;
 use onetdns_core::client::ClientId;
 use onetdns_core::mac::MacText;
+use onetdns_core::signal::Signal;
 use onetdns_core::{MutexExt, NetIndex, SnapshotCell};
 use onetdns_edge::dhcp::LeaseHolders;
 
@@ -40,7 +42,7 @@ pub struct MacCache {
     wanted: AtomicBool,
     refresh: Mutex<Refresh>,
     /// Ends the refresh thread when the cache is dropped.
-    stop: Arc<AtomicBool>,
+    stop: Arc<Signal>,
 }
 
 impl Default for MacCache {
@@ -123,7 +125,7 @@ impl MacCache {
 
 /// Reads the table again on each reported change that may matter, or every `REFRESH_SECS` where
 /// the system reports none and after a read that failed.
-fn refresh(map: &SnapshotCell<Neighbors>, stop: &AtomicBool) {
+fn refresh(map: &SnapshotCell<Neighbors>, stop: &Signal) {
     // Subscribed before the first read, so no change falls between the two.
     let mut changes = neighbors::Changes::subscribe().inspect_err(unfollowed).ok();
     let mut healthy = true;
@@ -131,7 +133,7 @@ fn refresh(map: &SnapshotCell<Neighbors>, stop: &AtomicBool) {
         store(map, &mut healthy, neighbors::read());
         let waited = match &changes {
             Some(changes) if healthy => changes.wait(&map.load_full(), stop),
-            _ => Ok(crate::threads::sleep_or_shutdown(REFRESH_SECS, stop)),
+            _ => Ok(stop.sleep(Duration::from_secs(REFRESH_SECS))),
         };
         match waited {
             Ok(true) => break,
@@ -182,7 +184,7 @@ impl Drop for MacCache {
             .get_mut()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Refresh::Running(thread) = std::mem::take(refresh) {
-            crate::threads::raise(&self.stop);
+            self.stop.raise();
             let _ = thread.join();
         }
     }

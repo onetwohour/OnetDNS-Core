@@ -1,6 +1,7 @@
 use super::*;
 use crate::forwarder::Forwarder;
 use crate::upstream::{Transport, Upstream};
+use onetdns_core::signal::Signal;
 use onetdns_dnscrypt::server::{open, Handler, Local, Packet};
 use onetdns_dnscrypt::Provider;
 use onetdns_proto::Record;
@@ -15,12 +16,12 @@ struct TestServer {
     cert_lookups: Arc<AtomicUsize>,
     tcp_queries: Arc<AtomicUsize>,
     refuse_certificates: Arc<AtomicBool>,
-    stop: Arc<AtomicBool>,
+    stop: Arc<Signal>,
 }
 
 impl Drop for TestServer {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
+        self.stop.raise();
     }
 }
 
@@ -78,7 +79,7 @@ fn spawn_server(answers: usize) -> TestServer {
         cert_lookups: Arc::new(AtomicUsize::new(0)),
         tcp_queries: Arc::new(AtomicUsize::new(0)),
         refuse_certificates: Arc::new(AtomicBool::new(false)),
-        stop: Arc::new(AtomicBool::new(false)),
+        stop: Arc::default(),
     };
     let handler = Arc::new(Answers {
         answers,
@@ -93,7 +94,7 @@ fn spawn_server(answers: usize) -> TestServer {
     });
     let (tcp_queries, stop) = (server.tcp_queries.clone(), server.stop.clone());
     std::thread::spawn(move || {
-        while !stop.load(Ordering::Acquire) {
+        while !stop.is_raised() {
             let Ok((mut stream, peer)) = tcp.accept() else {
                 std::thread::sleep(Duration::from_millis(5));
                 continue;

@@ -1,18 +1,20 @@
 //! HTTP/1.1 connections: the fallback for clients without h2, and the first request on a shared
 //! listener. Each connection takes one request.
 
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use onetdns_core::memory::Holder;
+use onetdns_core::pace::Pace;
 
 use super::headers::Content;
-use super::site::{ask, is_for_web, Need, Pace, Reply, Site};
+use super::site::{ask, is_for_web, Need, Reply, Site};
 use super::target::{match_doh_path, path_of};
 use super::{
     field_pairs, find_sub, AppResponse, DohCacheControl, Media, StackStr, ALLOWED_METHODS,
     ODOH_CONFIGS_PATH, OHTTP_GATEWAY_PATH, STATUS_BAD_REQUEST, STATUS_METHOD_NOT_ALLOWED,
 };
 
+#[derive(Default)]
 pub struct H1 {
     pace: Pace,
     /// How much input has been counted, and how much of it cannot hold the end of the head.
@@ -25,17 +27,6 @@ pub struct H1 {
 }
 
 impl H1 {
-    /// `patience` is the time to send the largest DNS message in.
-    pub fn new(patience: Duration) -> Self {
-        Self {
-            pace: Pace::new(patience),
-            seen: 0,
-            searched: 0,
-            whole: 0,
-            dns: false,
-        }
-    }
-
     /// When the request that has begun to arrive must be whole.
     pub fn deadline(&self) -> Option<Instant> {
         self.pace.by()
@@ -106,7 +97,7 @@ impl H1 {
         let head = H1Head::parse(head).ok_or(STATUS_BAD_REQUEST)?;
         let (method, target, media) = (head.method, head.target, head.content_type);
         if is_for_web(site, method, target, media) {
-            return Ok(Need::Leave);
+            return Ok(Need::Web);
         }
         let path = path_of(target);
         if match_doh_path(target, site.doh_path()).is_none()

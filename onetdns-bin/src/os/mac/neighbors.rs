@@ -59,11 +59,7 @@ impl Changes {
         Err(io::ErrorKind::Unsupported.into())
     }
 
-    pub(super) fn wait(
-        &self,
-        _: &Neighbors,
-        _: &std::sync::atomic::AtomicBool,
-    ) -> io::Result<bool> {
+    pub(super) fn wait(&self, _: &Neighbors, _: &onetdns_core::signal::Signal) -> io::Result<bool> {
         match *self {}
     }
 }
@@ -72,14 +68,12 @@ impl Changes {
 mod system {
     use std::io;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::Arc;
     use std::time::Duration;
 
-    use onetdns_core::poll::{self, AsSocket, Interest, Waker};
+    use onetdns_core::poll::{self, AsSocket, Interest};
+    use onetdns_core::signal::Signal;
 
     use super::{netlink, Neighbors, Table};
-    use crate::threads::Sleeper;
 
     /// A netlink header and an ndmsg.
     const REQUEST_LEN: usize = 28;
@@ -92,10 +86,7 @@ mod system {
     const RTMGRP_NEIGH: u32 = 1 << 2;
 
     /// The kernel's reports of changes to the table.
-    pub(in super::super) struct Changes {
-        socket: OwnedFd,
-        waker: Arc<Waker>,
-    }
+    pub(in super::super) struct Changes(OwnedFd);
 
     impl Changes {
         pub(in super::super) fn subscribe() -> io::Result<Self> {
@@ -115,33 +106,22 @@ mod system {
             if bound != 0 {
                 return Err(io::Error::last_os_error());
             }
-            Ok(Self {
-                socket,
-                waker: Arc::new(Waker::new()?),
-            })
+            Ok(Self(socket))
         }
 
         /// Returns false once a report may change what a read of the table gives, against
         /// `known`; true once `stop` is raised. Reports already queued are read first.
-        pub(in super::super) fn wait(
-            &self,
-            known: &Neighbors,
-            stop: &AtomicBool,
-        ) -> io::Result<bool> {
-            let _sleeper = Sleeper::polling(&self.waker, &[stop]);
+        pub(in super::super) fn wait(&self, known: &Neighbors, stop: &Signal) -> io::Result<bool> {
             loop {
                 if self.changed(known)? {
                     return Ok(false);
                 }
-                if stop.load(Ordering::Acquire) {
+                if stop.is_raised() {
                     return Ok(true);
                 }
-                let watched: [(&dyn AsSocket, Interest); 2] = [
-                    (self.waker.socket(), Interest::Read),
-                    (&self.socket, Interest::Read),
-                ];
+                let watched: [&dyn AsSocket; 2] = [stop.socket()?, &self.0];
+                let watched = watched.map(|socket| (socket, Interest::Read));
                 poll::any_ready(watched, Duration::MAX)?;
-                self.waker.clear();
             }
         }
 
@@ -150,7 +130,7 @@ mod system {
         fn changed(&self, known: &Neighbors) -> io::Result<bool> {
             let mut report = [0u8; REPLY_BYTES];
             loop {
-                match receive(&self.socket, &mut report, libc::MSG_DONTWAIT) {
+                match receive(&self.0, &mut report, libc::MSG_DONTWAIT) {
                     Ok((len, 0)) => {
                         if netlink::changes(&report[..len], known) {
                             return Ok(true);

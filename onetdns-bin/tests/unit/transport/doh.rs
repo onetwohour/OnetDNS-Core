@@ -4,7 +4,7 @@ use std::net::TcpStream;
 use std::time::Duration;
 
 use onetdns_core::admission::CONNECTION_BYTES;
-use onetdns_runtime::stream::{StreamListener, TestSession};
+use onetdns_runtime::stream::{StreamListener, TestSession, MESSAGE_DEADLINE};
 use onetdns_tls::ServerConfig;
 
 use super::super::testing::{
@@ -17,11 +17,9 @@ fn serve(
     handler: Arc<NativeServer>,
     oblivious: Option<Arc<ObliviousDoh>>,
 ) -> StreamListener {
-    let doh = Doh {
-        handler: handler.clone(),
-        path: "/dns-query".to_string(),
+    let doh = |handler| Doh {
         oblivious,
-        dashboard: None,
+        ..doh(handler)
     };
     listen_with(tls, doh, handler)
 }
@@ -114,6 +112,7 @@ use onetdns_proto::{Name as ApName, RData as ApRData, RecordType};
 use onetdns_security::IpAcl;
 use onetdns_tls::{client_handshake, ClientCert, ClientConfig, TlsStream, TrustStore};
 
+use crate::generation::testing::QueryHandler;
 use crate::native::NativeBackend;
 use crate::testing::{upstream_answering, CertifiedClient, CertifiedClients, PathTokens};
 
@@ -1015,13 +1014,43 @@ fn what_has_no_answer_in_dns_is_a_bad_request_and_the_rest_a_dns_error() {
     }
 }
 
-fn doh() -> Doh {
+fn doh(handler: Arc<NativeServer>) -> Doh {
     Doh {
-        handler: native_handler(),
+        handler,
         path: "/dns-query".to_string(),
         oblivious: None,
         dashboard: None,
     }
+}
+
+#[test]
+fn a_dashboard_request_that_stalls_on_a_doh_connection_is_told_so() {
+    let addr = ([127, 0, 0, 1], 443).into();
+    let origin = "https://admin.example.com";
+    let mut generation = QueryHandler::build(onetdns_config::Config {
+        control_listen_https: Some(addr),
+        control_public_origins: vec![onetdns_core::HttpsOrigin::parse(origin).unwrap()],
+        listen_doh: vec![addr],
+        tls_self_signed_host: Some("admin.example.com".to_string()),
+        ..Default::default()
+    });
+    let dashboard = Some(generation.dashboard_at(addr));
+    let shared = |handler| Doh {
+        dashboard,
+        ..doh(handler)
+    };
+    let (tls, config) = agreed(b"http/1.1");
+    let mut session = session_with(tls, shared, Arc::new(Taking::default()));
+    let mut client = client_handshake(&mut session, config).unwrap();
+    let head =
+        b"POST /v1/auth/login HTTP/1.1\r\nHost: admin.example.com\r\nContent-Length: 2\r\n\r\n";
+    client.write_app(&mut session, head).unwrap();
+    let by = session.queries.now() + MESSAGE_DEADLINE;
+    assert_eq!(session.session.deadline(), Some(by));
+    let cut = Some(ErrorKind::TimedOut);
+    session.session.close(cut, &mut session.out);
+    let told = client.read_app(&mut session).unwrap();
+    assert!(told.starts_with(b"HTTP/1.1 408 "));
 }
 
 /// The configurations of a server and a client that agree on `alpn`.
@@ -1036,7 +1065,7 @@ fn agreed(alpn: &[u8]) -> (ServerConfig, ClientConfig) {
 /// A session that `lane` answers, and what its client offers.
 fn doh_session(alpn: &[u8], lane: Taking) -> (TestSession, ClientConfig) {
     let (tls, config) = agreed(alpn);
-    (session_with(tls, doh(), Arc::new(lane)), config)
+    (session_with(tls, doh, Arc::new(lane)), config)
 }
 
 #[test]
@@ -1058,7 +1087,7 @@ fn a_connection_fits_its_place_over_either_http() {
     // HTTP/1.1 rests only ahead of its one query.
     for (alpn, request, answer) in [(&b"http/1.1"[..], vec![], &[][..]), (b"h2", h2, &query)] {
         let (tls, config) = agreed(alpn);
-        let service = tls_service(tls, doh(), native_handler());
+        let service = tls_service(tls, doh, native_handler());
         let bytes = memory_per_connection(service, |mut stream| {
             let tls = client_handshake(&mut stream, config.clone()).unwrap();
             let mut client = TlsStream::new(tls, stream);
@@ -1126,7 +1155,7 @@ fn an_http1_query_without_an_answer_ends_its_connection() {
     let request = [head.as_bytes(), &query].concat();
     client.write_app(&mut session, &request).unwrap();
     assert_eq!((session.next, session.out.len()), (Next::End, 0));
-    assert!(!session.session.answer(0, b"", &mut session.out));
+    assert_eq!(session.session.answer(0, b"", &mut session.out), None);
     assert!(session.out.is_empty());
 }
 

@@ -49,7 +49,10 @@ fn a_place_passed_on_takes_or_returns_a_descriptor() {
         .try_acquire(Socket::Shared)
         .expect("넘기지 못한 자리를 잃었습니다");
 
-    let left = || [&limiter.taken, &limiter.sockets].map(|count| count.load(Ordering::Relaxed));
+    let left = || {
+        let sockets = limiter.sockets.load(Ordering::Relaxed);
+        [limiter.places.held() / CONNECTION_BYTES, sockets]
+    };
     let own = own.pass_on(Socket::Own).unwrap();
     assert_eq!(left(), [3, 1]);
     let was_own = own.pass_on(Socket::Shared).unwrap();
@@ -114,6 +117,32 @@ fn connections_borrow_what_other_holders_leave() {
     let contents = ConnectionLimiter::of_process().share();
     assert!(contents.resize(0, CONNECTION_BYTES));
     assert_eq!(memory() - OpenConnections.bytes(), lent - CONNECTION_BYTES);
+
+    let managers = ConnectionLimiter::of_management();
+    let before = memory();
+    let _place = managers.try_acquire(Socket::Own).unwrap();
+    assert_eq!(memory(), before - 2 * CONNECTION_BYTES);
+    assert!(Arc::ptr_eq(&managers.contents, ControlRequests.budget()));
+}
+
+#[test]
+fn management_connections_are_paid_with_the_requests_they_bring() {
+    let budget = Arc::new(Budget::new(6 * CONNECTION_BYTES));
+    let limiter = ConnectionLimiter::paid_by(|| usize::MAX, budget.clone(), budget.clone());
+    let limiter = Arc::new(limiter);
+    let first = limiter.try_acquire(Socket::Own).unwrap();
+    let request = limiter.share();
+    assert!(request.resize(0, 3 * CONNECTION_BYTES));
+    assert_eq!(budget.unused(), CONNECTION_BYTES);
+    assert_eq!(lack(&limiter, Socket::Own), Some(Lack::Memory));
+    assert!(!limiter.is_over());
+
+    let second = first.pass_on(Socket::Own).unwrap();
+    assert_eq!(budget.unused(), CONNECTION_BYTES);
+    drop(request);
+    assert_eq!(lack(&limiter, Socket::Own), None);
+    drop(second);
+    assert_eq!(budget.used(), 0);
 }
 
 #[test]

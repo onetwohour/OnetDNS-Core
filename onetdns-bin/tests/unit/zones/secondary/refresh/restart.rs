@@ -329,7 +329,8 @@ fn a_task_that_stops_leaves_its_schedule_for_the_next() {
         tsig_key: None,
     });
     let zones = serving(ZoneStore::default());
-    let stopped = Arc::new(AtomicBool::new(true));
+    let stopped = Arc::<Signal>::default();
+    stopped.raise();
     spawn_secondary_refresh_with_timeout(
         &config,
         Default::default(),

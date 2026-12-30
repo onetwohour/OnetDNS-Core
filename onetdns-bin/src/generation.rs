@@ -8,17 +8,16 @@ pub(crate) mod handoff;
 pub(crate) mod hot_apply;
 mod jobs;
 
-pub(crate) use control::{build_user_creds, control_proxy_policy};
+pub(crate) use control::{build_user_creds, control_proxy_policy, ControlListeners};
 pub(crate) use jobs::GenerationJobs;
 
-use std::net::TcpListener;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use onetdns_config::{AclUnlisted, Config};
-use onetdns_core::poll::{AsSocket, Interest, PollSet, Waker};
+use onetdns_core::signal::{self, Signal};
 use onetdns_core::{AccessControl, MutexExt, RateLimiter, SnapshotCell};
 use onetdns_edge::{dhcp, dhcp6};
 
@@ -38,7 +37,7 @@ use crate::os::shutdown::install_shutdown_handler;
 use crate::resolver::host::{blocklist_host_resolver, revocation_host_resolver};
 use crate::resolver::upstream::stats::{load_upstream_stats, upstream_stats_path};
 use crate::resolver::upstream::{build_forward_backend, ensure_resolution_sources_not_self};
-use crate::threads::{JobGroup, ServiceCleanup, Sleeper};
+use crate::threads::ServiceCleanup;
 use crate::tls_material::install_upstream_tls_policy;
 use crate::transport::dnscrypt::{reconcile_dnscrypt, DnscryptIdentitySlot};
 use crate::transport::{reconcile_listeners, spawn_tls_cert_watch, ListenerSet, TlsSlots};
@@ -85,7 +84,7 @@ pub(crate) fn run(config_path: Option<PathBuf>, no_web: bool) -> BoxResult<()> {
     if !update::install::supervised_child() {
         config_path = start_config(config_path, no_web)?;
     }
-    let stop = install_shutdown_handler()?;
+    let stop = install_shutdown_handler();
     update::launch::register(stop.clone());
 
     let shared = ServeShared::default();
@@ -101,7 +100,7 @@ pub(crate) fn run(config_path: Option<PathBuf>, no_web: bool) -> BoxResult<()> {
         config_path.as_deref(),
         &shared.applied_config_text,
         &shared.start_failure,
-        &shared.control_jobs,
+        &shared.control,
         |mut cfg, start_file| {
             apply_web_defaults(&mut cfg, config_path.as_deref());
             let session_checkpoint = shared.sessions.checkpoint();
@@ -141,13 +140,13 @@ pub(crate) struct StartFile {
 /// Runs generations until one exits. When the config file cannot start, the next generation runs
 /// the last text that started, and the file stays as it is: it holds what was asked for, including
 /// what the cluster agreed on, and a restarted process reads only the file. `failed` then says why.
-/// A generation that reloads leaves `dashboard` running for the next one, so the loop stops it once
+/// A generation that reloads leaves `dashboard` open for the next one, so the loop closes it once
 /// none follows.
 fn run_generations(
     path: Option<&std::path::Path>,
     applied: &ConfigTextSlot,
     failed: &StartFailureSlot,
-    dashboard: &JobGroup,
+    dashboard: &ControlListeners,
     mut serve: impl FnMut(Config, Option<StartFile>) -> BoxResult<bool>,
 ) -> BoxResult<()> {
     // The error the file failed with, and the text running in its place.
@@ -195,7 +194,7 @@ fn run_generations(
             }
         }
     };
-    dashboard.retire_all();
+    dashboard.close();
     result
 }
 
@@ -240,14 +239,7 @@ fn fallback_text(
 pub(crate) struct ServeShared {
     sessions: onetdns_control::SessionStore,
     password_guesses: onetdns_control::PasswordGuesses,
-    /// Taken over by the next generation when the bind address is unchanged.
-    control_listener: Arc<Mutex<Option<TcpListener>>>,
-    /// The same for `control_listen_https`.
-    control_https_listener: Arc<Mutex<Option<TcpListener>>>,
-    /// Dashboard threads that span generations; recreating them per generation would leave nobody
-    /// accepting connections while lists load. The old thread stops after the next generation
-    /// starts its own.
-    control_jobs: Arc<JobGroup>,
+    control: ControlListeners,
     /// Long-running job progress across generations. Update jobs run to the end regardless of
     /// generation; a per-generation registry would strand their results and restart job numbers at
     /// 1, so the dashboard would read another job's result.
@@ -362,7 +354,7 @@ pub(crate) fn serve(
     start_file: Option<StartFile>,
     config_path: Option<PathBuf>,
     shared: ServeShared,
-    external_stop: Option<Arc<AtomicBool>>,
+    external_stop: Option<Arc<Signal>>,
     on_ready: Option<Box<dyn FnOnce() + Send>>,
 ) -> BoxResult<bool> {
     prepare_process(&cfg)?;
@@ -417,9 +409,9 @@ struct Generation {
     slots: Slots,
     readiness: Arc<AtomicBool>,
     service_cleanup: ServiceCleanup,
-    shutdown: Arc<AtomicBool>,
-    reload: Arc<AtomicBool>,
-    external_stop: Option<Arc<AtomicBool>>,
+    shutdown: Arc<Signal>,
+    reload: Arc<Signal>,
+    external_stop: Option<Arc<Signal>>,
     exclusive: handoff::Exclusive,
     /// Set when this generation takes over from another process.
     predecessor: Option<handoff::PredecessorLink>,
@@ -489,13 +481,13 @@ impl Generation {
         start_file: Option<StartFile>,
         config_path: Option<PathBuf>,
         shared: &ServeShared,
-        external_stop: Option<Arc<AtomicBool>>,
+        external_stop: Option<Arc<Signal>>,
     ) -> Self {
-        let jobs = GenerationJobs::new(shared.control_jobs.clone());
+        let jobs = GenerationJobs::new(shared.control.clone());
         let predecessor = shared.links.predecessor.lock_recover().take();
         let exclusive = handoff::Exclusive::new(jobs.clone(), predecessor.is_some());
         onetdns_core::info!(event = "serve.starting", mode = ?cfg.mode, backend = ?cfg.backend, "Starting DNS server");
-        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown = Arc::<Signal>::default();
         let slots = Slots::default();
         let runtime_cfg = Arc::new(SnapshotCell::from_pointee(cfg.clone()));
         let readiness = Arc::<AtomicBool>::default();
@@ -897,15 +889,12 @@ impl Generation {
             dashboard,
             hot_apply,
         } = control;
-        let waker = crate::os::shutdown::waker(self.external_stop.as_deref())?;
         let listeners = Arc::new(ListenerSet::with_dashboard(dashboard));
         let listeners_restart = self.listeners_restart(&listeners, native_handler, parts);
         let handover = handoff::Handoff {
             listeners: listeners.clone(),
             listeners_slot: self.restarts.listeners.clone(),
             registry: self.slots.listener_reg.clone(),
-            control_listener: shared.control_listener.clone(),
-            control_https_listener: shared.control_https_listener.clone(),
             exclusive: self.exclusive,
             recorder: parts.recorder.clone(),
             stats: parts.stats.clone(),
@@ -926,7 +915,7 @@ impl Generation {
                 if let Err(error) =
                     handover.take_over(link, listeners_restart, &self.cfg, &stopping)
                 {
-                    crate::threads::raise(&self.shutdown);
+                    self.shutdown.raise();
                     listeners.close_all();
                     return Err(crate::anyhow!(error));
                 }
@@ -934,7 +923,7 @@ impl Generation {
                 // A change written while the previous process still served is applied by a reload.
                 let text = self.start_file.as_ref().map(|file| &file.text);
                 if config_changed_since(self.config_path.as_deref(), text) {
-                    crate::threads::raise(&self.reload);
+                    self.reload.raise();
                 }
             }
         }
@@ -948,7 +937,6 @@ impl Generation {
             shutdown: self.shutdown,
             reload: self.reload,
             external_stop: self.external_stop,
-            waker,
             predecessor: self.predecessor,
             _hot_apply: hot_apply,
         })
@@ -994,10 +982,9 @@ struct Running {
     start_file: Option<StartFile>,
     readiness: Arc<AtomicBool>,
     service_cleanup: ServiceCleanup,
-    shutdown: Arc<AtomicBool>,
-    reload: Arc<AtomicBool>,
-    external_stop: Option<Arc<AtomicBool>>,
-    waker: Arc<Waker>,
+    shutdown: Arc<Signal>,
+    reload: Arc<Signal>,
+    external_stop: Option<Arc<Signal>>,
     predecessor: Option<handoff::PredecessorLink>,
     /// What hot apply swaps lives as long as the generation; see [`hot_apply::HotAppliers`].
     _hot_apply: Arc<hot_apply::HotApplyDeps>,
@@ -1017,7 +1004,7 @@ impl Running {
     ) {
         onetdns_core::info!(event = "server.ready", "Now answering queries");
 
-        let reloading = self.reload.load(Ordering::Acquire);
+        let reloading = self.reload.is_raised();
         if !reloading {
             if let Some(file) = self.start_file.as_ref().filter(|file| file.runs) {
                 *shared.applied_config_text.lock_recover() = Some(file.text.clone());
@@ -1057,7 +1044,7 @@ impl Running {
         let retry = || self.handover.exclusive.retry(&self.runtime_cfg);
         let stop = self.external_stop.as_deref();
         let (reloaded, stopped) = loop {
-            match wait_for_wake(&self.reload, stop, links, &self.waker, &retry) {
+            match wait_for_wake(&self.reload, stop, links, &retry) {
                 Wake::Stop => break (false, true),
                 Wake::Reload => break (true, false),
                 Wake::Successor(link) => {
@@ -1074,7 +1061,7 @@ impl Running {
         };
 
         self.readiness.store(false, Ordering::Release);
-        crate::threads::raise(&self.shutdown);
+        self.shutdown.raise();
         self.listeners.close_all();
 
         self.service_cleanup.shutdown_and_join();
@@ -1093,8 +1080,8 @@ impl Running {
     }
 }
 
-fn stop_requested(external_stop: Option<&AtomicBool>) -> bool {
-    external_stop.is_some_and(|stop| stop.load(Ordering::Relaxed))
+fn stop_requested(external_stop: Option<&Signal>) -> bool {
+    external_stop.is_some_and(Signal::is_raised)
 }
 
 enum Wake {
@@ -1104,23 +1091,15 @@ enum Wake {
     Successor(handoff::SuccessorLink),
 }
 
-/// Whoever sets a stop or a reload, or offers a successor, ends the wait at once. `between` runs
-/// before each wait, and names the time to run it again.
+/// `between` runs before each wait, and names the time to run it again.
 fn wait_for_wake(
-    reload: &AtomicBool,
-    external_stop: Option<&AtomicBool>,
+    reload: &Signal,
+    external_stop: Option<&Signal>,
     links: &handoff::Links,
-    waker: &Arc<Waker>,
     between: &dyn Fn() -> Option<Instant>,
 ) -> Wake {
-    let signals: Vec<_> = [Some(reload), Some(links.offered()), external_stop]
-        .into_iter()
-        .flatten()
-        .collect();
-    let _sleeper = Sleeper::polling(waker, &signals);
-    let mut waiting = PollSet::default();
     loop {
-        if external_stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+        if stop_requested(external_stop) {
             onetdns_core::info!(
                 event = "server.shutdown_requested",
                 reason = "external_signal",
@@ -1128,7 +1107,7 @@ fn wait_for_wake(
             );
             return Wake::Stop;
         }
-        if reload.load(Ordering::Relaxed) {
+        if reload.is_raised() {
             onetdns_core::info!(
                 event = "server.restart_requested",
                 reason = "config_change",
@@ -1143,12 +1122,17 @@ fn wait_for_wake(
             );
             return Wake::Successor(link);
         }
-        let timeout = between().map_or(Duration::MAX, |at| {
-            at.saturating_duration_since(Instant::now())
-        });
-        // A wait the OS refuses pauses, and the loop looks at the flags again either way.
-        let _ = waiting.wait([(waker.socket() as &dyn AsSocket, Interest::Read)], timeout);
-        waker.clear();
+        let offered = links.offered();
+        let signals: Vec<_> = [Some(reload), Some(&*offered), external_stop]
+            .into_iter()
+            .flatten()
+            .collect();
+        match between() {
+            Some(at) => {
+                signal::sleep(at.saturating_duration_since(Instant::now()), &signals);
+            }
+            None => signal::wait_any(&signals),
+        }
     }
 }
 

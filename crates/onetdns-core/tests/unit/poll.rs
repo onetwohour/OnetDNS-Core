@@ -4,12 +4,19 @@ use std::net::{TcpListener, TcpStream, UdpSocket};
 use std::sync::{mpsc, Arc};
 use std::time::Instant;
 
+const QUIET: Duration = Duration::from_millis(100);
+
+/// Windows ends a wait on a tick of its clock, which may come before the time is up.
+fn assert_waited(started: Instant) {
+    assert!(started.elapsed() >= QUIET / 2);
+}
+
 #[test]
 fn waits_for_a_datagram_and_times_out_without_one() {
     let socket = crate::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     let started = Instant::now();
-    assert!(!readable(&socket, Duration::from_millis(30)).unwrap());
-    assert!(started.elapsed() >= Duration::from_millis(25));
+    assert!(!readable(&socket, QUIET).unwrap());
+    assert_waited(started);
 
     let sender = crate::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     sender.send_to(b"x", socket.local_addr().unwrap()).unwrap();
@@ -29,8 +36,8 @@ fn any_ready_wakes_for_any_watched_socket() {
         )
     };
     let started = Instant::now();
-    assert!(!reading(&[&quiet, &busy], Duration::from_millis(30)).unwrap());
-    assert!(started.elapsed() >= Duration::from_millis(25));
+    assert!(!reading(&[&quiet, &busy], QUIET).unwrap());
+    assert_waited(started);
 
     let sender = crate::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     sender.send_to(b"x", busy.local_addr().unwrap()).unwrap();
@@ -47,19 +54,10 @@ fn a_write_interest_wakes_for_room_to_write_and_a_read_one_does_not() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let stream = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
     let _accepted = listener.accept().unwrap();
-    assert!(writable(&stream, Duration::from_secs(5)).unwrap());
+    assert!(any_ready([(&stream as &dyn AsSocket, Interest::Write)], SOON).unwrap());
     let started = Instant::now();
-    assert!(!any_ready(
-        [(&stream as &dyn AsSocket, Interest::Read)],
-        Duration::from_millis(30)
-    )
-    .unwrap());
-    assert!(started.elapsed() >= Duration::from_millis(25));
-    assert!(any_ready(
-        [(&stream as &dyn AsSocket, Interest::Write)],
-        Duration::from_secs(5)
-    )
-    .unwrap());
+    assert!(!any_ready([(&stream as &dyn AsSocket, Interest::Read)], QUIET).unwrap());
+    assert_waited(started);
 }
 
 fn reading(socket: &impl AsSocket) -> (&dyn AsSocket, Interest) {
@@ -73,9 +71,8 @@ fn a_poll_set_tells_which_socket_woke_it() {
         .collect();
     let mut set = PollSet::default();
     let started = Instant::now();
-    set.wait(sockets.iter().map(reading), Duration::from_millis(30))
-        .unwrap();
-    assert!(started.elapsed() >= Duration::from_millis(25));
+    set.wait(sockets.iter().map(reading), QUIET).unwrap();
+    assert_waited(started);
     assert!((0..sockets.len()).all(|i| !set.ready(i)));
 
     let sender = crate::udp::bind(([127, 0, 0, 1], 0)).unwrap();
@@ -149,8 +146,8 @@ fn a_poller_reports_the_ready_sockets_until_they_are_read() {
         watch.follow(&poller, socket, Interest::Read, tag).unwrap();
     }
     let started = Instant::now();
-    assert_eq!(waited(&poller, Duration::from_millis(30)), []);
-    assert!(started.elapsed() >= Duration::from_millis(25));
+    assert_eq!(waited(&poller, QUIET), []);
+    assert_waited(started);
 
     let sender = crate::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     sender

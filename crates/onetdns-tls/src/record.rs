@@ -2,7 +2,6 @@
 //!
 //! Lengths are capped; otherwise one length field could hold this side's memory.
 
-use crate::handshake::HandshakeType;
 use crate::TlsError;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,9 +33,13 @@ pub(crate) fn header(content_type: ContentType, len: usize) -> [u8; HEADER_LEN] 
     [content_type.0, version_high, version_low, len_high, len_low]
 }
 
-/// How long the fragment behind `header` is.
+/// How long the fragment behind `header` is. What is no TLS, such as a plain HTTP request, fails
+/// here rather than hold its connection until a fragment comes.
 pub(crate) fn fragment_len(header: [u8; HEADER_LEN]) -> Result<usize, TlsError> {
-    let [.., high, low] = header;
+    let [content_type, _, _, high, low] = header;
+    if !(ContentType::ChangeCipherSpec.0..=ContentType::ApplicationData.0).contains(&content_type) {
+        return Err(TlsError::UnexpectedMessage);
+    }
     let len = usize::from(u16::from_be_bytes([high, low]));
     if len > MAX_CIPHERTEXT {
         return Err(TlsError::RecordOverflow);
@@ -73,89 +76,6 @@ impl<'a> TlsRecord<'a> {
             return Ok(None);
         };
         Ok(Some((Self::new(header, fragment), HEADER_LEN + len)))
-    }
-}
-
-/// The most bytes a first ClientHello can fill: the longest the protocol allows, sent one byte a
-/// record. [`ClientHelloScan`] refuses a record that carries none of it or anything past it.
-pub const MAX_CLIENT_HELLO_PREFIX: usize =
-    (HEADER_LEN + 1) * (4 + HandshakeType::ClientHello.max_len());
-
-/// Follows the first ClientHello as it arrives, so a server can hold a new connection without a
-/// thread until the handshake can run without waiting. Checks lengths and types only; the handshake
-/// still parses the message. Each record is checked once however its bytes arrive, so a ClientHello
-/// cut into one-byte records costs time linear in its length.
-#[derive(Default)]
-pub struct ClientHelloScan {
-    /// Where the first record not yet checked starts.
-    next_record: usize,
-    /// The header of the handshake message, which may span records.
-    handshake_header: [u8; 4],
-    /// Handshake bytes in the records checked.
-    handshake_bytes: usize,
-    /// The whole message with its header, known once the header is in.
-    total: Option<usize>,
-}
-
-impl ClientHelloScan {
-    /// Whether `prefix` holds the whole ClientHello. Each call passes the prefix of the last one
-    /// with any new bytes after it. The error says what is wrong with the prefix. A ClientHello
-    /// longer than the protocol allows, or a record running past its end, fails on its header, so
-    /// one not refused ends within [`MAX_CLIENT_HELLO_PREFIX`].
-    pub fn complete(&mut self, prefix: &[u8]) -> Result<bool, &'static str> {
-        const PAST_THE_END: &str = "A TLS record runs past the end of the ClientHello";
-        loop {
-            if self
-                .total
-                .is_some_and(|total| self.handshake_bytes >= total)
-            {
-                return Ok(true);
-            }
-            let start = self.next_record;
-            let Some(record_header) = prefix.get(start..start + HEADER_LEN) else {
-                return Ok(false);
-            };
-            if record_header[0] != 22 || record_header[1] != 3 {
-                return Err("The first TLS message must be a handshake record");
-            }
-            let record_len = usize::from(u16::from_be_bytes([record_header[3], record_header[4]]));
-            if record_len == 0 || record_len > MAX_FRAGMENT {
-                return Err("TLS record length is out of range");
-            }
-            if self
-                .total
-                .is_some_and(|total| self.handshake_bytes + record_len > total)
-            {
-                return Err(PAST_THE_END);
-            }
-            let end = start + HEADER_LEN + record_len;
-            let Some(payload) = prefix.get(start + HEADER_LEN..end) else {
-                return Ok(false);
-            };
-            #[cfg(test)]
-            tests::RECORDS_CHECKED.with(|checked| checked.set(checked.get() + 1));
-            self.next_record = end;
-
-            let have = self.handshake_bytes.min(self.handshake_header.len());
-            let copy = (self.handshake_header.len() - have).min(payload.len());
-            self.handshake_header[have..have + copy].copy_from_slice(&payload[..copy]);
-            self.handshake_bytes += payload.len();
-            if self.total.is_none() && self.handshake_bytes >= self.handshake_header.len() {
-                let [kind, high, middle, low] = self.handshake_header.map(usize::from);
-                if kind != 1 {
-                    return Err("The first TLS handshake message must be a ClientHello");
-                }
-                let len = (high << 16) | (middle << 8) | low;
-                if len > HandshakeType::ClientHello.max_len() {
-                    return Err("TLS ClientHello is longer than the protocol allows");
-                }
-                let total = self.handshake_header.len() + len;
-                if self.handshake_bytes > total {
-                    return Err(PAST_THE_END);
-                }
-                self.total = Some(total);
-            }
-        }
     }
 }
 

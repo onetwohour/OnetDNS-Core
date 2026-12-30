@@ -121,7 +121,7 @@ impl RaftHandle {
             }
             // A stop sets the flag under this lock, so a check that outlasted the shutdown drain
             // adds nothing to the log of a stopped node.
-            if shared.stopped() {
+            if shared.stopped.is_raised() {
                 return Err(ProposalError::Rejected(STOPPED.into()));
             }
             let failed_before = node.fatal_error().is_some();
@@ -166,7 +166,7 @@ impl RaftHandle {
         let shared = &*self.shared;
         loop {
             let seen = shared.progress.count();
-            if shared.stopped() {
+            if shared.stopped.is_raised() {
                 return Err(ProposalError::Rejected(STOPPED.into()));
             }
             {

@@ -6,16 +6,17 @@ mod streams;
 
 use std::borrow::Cow;
 use std::ops::ControlFlow;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use onetdns_core::memory::{Holder, Share};
+use onetdns_core::pace::Pace;
 
 use self::requests::Arriving;
 use self::streams::{
     Awaited, Outgoing, ResetStreams, Stage, Stream, Streams, INITIAL_WINDOW, MAX_H2_STREAMS,
 };
 use super::headers::request_head;
-use super::site::{ask, ask_web, is_for_web, target_to_keep, Need, Pace, Reply, Site};
+use super::site::{ask, ask_web, is_for_web, target_to_keep, Need, Reply, Site};
 use super::web::relayed;
 use super::{
     field_pairs, AppResponse, Content, DohCacheControl, StackStr, ALLOWED_METHODS, MAX_DNS_MESSAGE,
@@ -81,15 +82,16 @@ struct Continued {
     block: Vec<u8>,
 }
 
-impl H2 {
-    /// `patience` is the time to send or take the largest DNS message in.
-    pub fn new(patience: Duration) -> Self {
-        Self::paid_by(Share::new(Holder::DohRequests.budget().clone()), patience)
+impl Default for H2 {
+    fn default() -> Self {
+        Self::paid_by(Share::new(Holder::DohRequests.budget().clone()))
     }
+}
 
-    fn paid_by(paid: Share, patience: Duration) -> Self {
+impl H2 {
+    fn paid_by(paid: Share) -> Self {
         Self {
-            pace: Pace::new(patience),
+            pace: Pace::default(),
             moved: 0,
             ended: false,
             greeted: false,

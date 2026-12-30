@@ -24,6 +24,16 @@ fn takes_only_the_matching_role_address_and_kind() {
 }
 
 #[test]
+fn an_offer_stands_until_it_is_taken() {
+    let links = Links::default();
+    assert!(!links.offered().is_raised());
+    links.offer(link().0);
+    assert!(links.offered().is_raised());
+    assert!(links.take_successor().is_some());
+    assert!(!links.offered().is_raised());
+}
+
+#[test]
 fn a_wait_ends_with_the_message_the_deadline_the_abort_or_the_other_side_leaving() {
     let never = || false;
     let (successor, predecessor) = link();
@@ -710,7 +720,7 @@ fn due_now(exclusive: &Exclusive) -> Duration {
 
 #[test]
 fn a_failed_handoff_restarts_every_exclusive_part_and_retries_the_failed_ones() {
-    let mut exclusive = Exclusive::new(GenerationJobs::new(Arc::default()), true);
+    let mut exclusive = Exclusive::new(GenerationJobs::new(Default::default()), true);
     let (failing, hook, failing_starts) = part(2);
     assert!(!exclusive.install_restart_only(&failing, hook));
     let (later, hook, later_starts) = part(0);
@@ -727,7 +737,7 @@ fn a_failed_handoff_restarts_every_exclusive_part_and_retries_the_failed_ones() 
     if let Some(waiting) = exclusive.stalled.lock_recover().as_mut() {
         waiting.due = Instant::now() + Duration::from_secs(3_600);
     }
-    let wait = crate::threads::SHUTDOWN_POLL;
+    let wait = FIRST_RETRY;
     let next = exclusive.retry(&runtime).unwrap();
     assert!(next > Instant::now() + wait);
     assert_eq!(starts(), 1, "기다리는 시간이 지나기 전에 다시 시도했습니다");
@@ -747,7 +757,7 @@ fn a_failed_handoff_restarts_every_exclusive_part_and_retries_the_failed_ones() 
     );
     assert_eq!(
         due_now(&exclusive),
-        crate::threads::SHUTDOWN_POLL * 2,
+        FIRST_RETRY * 2,
         "다시 실패한 기능의 기다림이 늘지 않았습니다"
     );
     wait_until(

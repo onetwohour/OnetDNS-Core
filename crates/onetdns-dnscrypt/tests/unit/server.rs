@@ -1,5 +1,6 @@
 use super::*;
 use crate::testing::Answering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Mutex;
 
@@ -198,7 +199,7 @@ fn ask_for_cert(allow: bool, drop: bool) -> bool {
     let provider = Provider::generate("2.dnscrypt-cert.test", 86_400);
     let server = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     let addr = server.local_addr().unwrap();
-    let stop = Arc::new(AtomicBool::new(false));
+    let stop = Arc::new(Signal::default());
     let worker_stop = stop.clone();
     let handler = Arc::new(Answering {
         answer: echo,
@@ -220,11 +221,12 @@ fn ask_for_cert(allow: bool, drop: bool) -> bool {
     // not taken for an answer.
     let client = onetdns_core::udp::connect(addr).unwrap();
     client.send(&query).unwrap();
-    let wait = onetdns_core::udp::RecvWait::new(Duration::from_millis(700));
-    wait.install(&client).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_millis(700)))
+        .unwrap();
     let mut buf = [0u8; 4096];
-    let answered = wait.recv(&client, &mut buf).is_ok();
-    stop.store(true, Ordering::Release);
+    let answered = client.recv(&mut buf).is_ok();
+    stop.raise();
     let _ = thread.join();
     answered
 }
@@ -310,10 +312,10 @@ fn spawn_listener(
     provider: Provider,
     allow: Arc<AtomicBool>,
     relay: Option<Arc<Relay>>,
-) -> (SocketAddr, Arc<AtomicBool>) {
+) -> (SocketAddr, Arc<Signal>) {
     let socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     let addr = socket.local_addr().unwrap();
-    let stop = Arc::new(AtomicBool::new(false));
+    let stop = Arc::new(Signal::default());
     let worker_stop = stop.clone();
     let handler = Arc::new(Answering {
         answer: echo,
@@ -375,8 +377,8 @@ fn the_listener_relays_anonymized_queries_to_allowed_targets() {
     gate_open.store(false, Ordering::Relaxed);
     assert!(ask(server_addr).is_none(), "막힌 클라이언트를 중계했습니다");
 
-    server_stop.store(true, Ordering::Release);
-    relay_stop.store(true, Ordering::Release);
+    server_stop.raise();
+    relay_stop.raise();
 }
 
 #[test]
@@ -432,7 +434,7 @@ fn an_answer_over_udp_is_sent_whole_and_alone_or_not_at_all() {
     .unwrap();
     let socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     let client = onetdns_core::udp::connect(socket.local_addr().unwrap()).unwrap();
-    let stop = Arc::new(AtomicBool::new(false));
+    let stop = Arc::new(Signal::default());
     let serving = {
         let stop = stop.clone();
         std::thread::spawn(move || serve(provider, socket, Arc::new(Inline), None, 1, &stop, || {}))
@@ -447,16 +449,17 @@ fn an_answer_over_udp_is_sent_whole_and_alone_or_not_at_all() {
     };
     send(1);
     let nonces = [2, 3].map(|first| (first, send(first)));
-    let wait = onetdns_core::udp::RecvWait::new(Duration::from_secs(5));
-    wait.install(&client).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
     for (first, nonce) in nonces {
         let mut buf = [0u8; 4096];
-        let len = wait.recv(&client, &mut buf).unwrap();
+        let len = client.recv(&mut buf).unwrap();
         assert!(len <= 256);
         let answer = session.open(&buf[..len], &nonce).expect("봉인한 답");
         assert_eq!(answer[0], first);
     }
-    stop.store(true, Ordering::Release);
+    stop.raise();
     client.send(&[0]).unwrap();
     serving.join().unwrap().unwrap();
 }
@@ -506,7 +509,7 @@ fn a_query_read_before_shutdown_is_answered_before_serve_returns() {
     });
     let socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     let addr = socket.local_addr().unwrap();
-    let stop = Arc::new(AtomicBool::new(false));
+    let stop = Arc::new(Signal::default());
     let serving = {
         let stop = stop.clone();
         std::thread::spawn(move || serve(provider, socket, handler, None, 1, &stop, || {}))
@@ -520,7 +523,7 @@ fn a_query_read_before_shutdown_is_answered_before_serve_returns() {
         .recv_timeout(Duration::from_secs(5))
         .expect("예비 워커가 질의를 받지 않았습니다");
 
-    stop.store(true, Ordering::Release);
+    stop.raise();
     // Wakes the reader at once; it answers nothing to this and then ends.
     client.send(&[0]).unwrap();
     std::thread::sleep(SHUTDOWN_POLL * 2);
@@ -530,11 +533,12 @@ fn a_query_read_before_shutdown_is_answered_before_serve_returns() {
     );
 
     release.send(()).unwrap();
-    let wait = onetdns_core::udp::RecvWait::new(Duration::from_secs(5));
-    wait.install(&client).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
     let mut buf = [0u8; 4096];
-    let len = wait
-        .recv(&client, &mut buf)
+    let len = client
+        .recv(&mut buf)
         .expect("멈춘 뒤에도 읽은 질의의 답이 와야 합니다");
     let answer = session.open(&buf[..len], &nonce).expect("봉인한 답");
     assert_eq!(&answer[..3], &[0x00, 0x09, 0x81]);

@@ -1,6 +1,6 @@
 use super::*;
-use std::sync::atomic::AtomicUsize;
-use std::sync::Arc;
+use onetdns_core::signal::RESUME_LAG;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// Builds only when asked to.
 const ON_REQUEST: Pace = Pace {
@@ -14,7 +14,7 @@ const EAGER: Pace = Pace {
 
 /// The worker on its own thread. A failing test leaves it behind rather than waiting on it.
 struct Worker {
-    shutdown: Arc<AtomicBool>,
+    shutdown: Arc<Signal>,
     thread: std::thread::JoinHandle<()>,
 }
 
@@ -34,7 +34,7 @@ impl Worker {
         stale: impl Fn() -> bool + Send + 'static,
         rebuild: impl Fn() -> Result<(usize, usize), String> + Send + 'static,
     ) -> Self {
-        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown = Arc::<Signal>::default();
         let thread = {
             let (deferred, shutdown) = (deferred.clone(), shutdown.clone());
             std::thread::spawn(move || deferred.run(&rebuild, &stale, &shutdown, &pace))
@@ -52,7 +52,7 @@ impl Worker {
     /// How long the worker takes to end once stopped.
     fn stop(self) -> Duration {
         let stopping = std::time::Instant::now();
-        crate::threads::raise(&self.shutdown);
+        self.shutdown.raise();
         crate::testing::wait_until(
             "멈추라는 신호가 작업자를 깨우지 않았습니다",
             || self.thread.is_finished(),
@@ -217,7 +217,7 @@ fn a_request_or_a_stop_wakes_the_idle_worker_at_once() {
     std::thread::sleep(Duration::from_millis(100));
     let stopped = worker.stop();
     assert!(
-        built.max(stopped) < crate::threads::SHUTDOWN_POLL / 2,
+        built.max(stopped) < RESUME_LAG / 2,
         "요청과 멈추라는 신호는 쉬던 작업자를 바로 깨워야 합니다: {built:?}, {stopped:?}"
     );
 }
@@ -239,7 +239,7 @@ fn a_stop_drops_the_request_the_worker_is_waiting_out() {
     );
     let stopped = worker.stop();
     assert!(
-        stopped < crate::threads::SHUTDOWN_POLL / 2,
+        stopped < RESUME_LAG / 2,
         "더 올 요청을 기다리던 작업자도 멈추라는 신호에 바로 깨야 합니다: {stopped:?}"
     );
     assert_eq!(

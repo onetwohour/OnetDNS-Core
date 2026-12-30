@@ -1,6 +1,7 @@
 //! Requests the site answers after the frames that brought them, and the time a client has.
 
 use super::*;
+use std::time::Duration;
 
 /// Takes queries while it has `room`, and answers none itself.
 struct Lane {
@@ -54,7 +55,7 @@ impl Client {
     }
 
     fn greeted_with(settings: &[u8]) -> Self {
-        Self::on(H2::new(PATIENCE), settings)
+        Self::on(H2::default(), settings)
     }
 
     fn on(conn: H2, settings: &[u8]) -> Self {
@@ -311,7 +312,7 @@ fn an_idle_connection_closes_with_a_goaway() {
     let mut broken = Client::greeted();
     assert_eq!(broken.frame(frame_type::PING, 0, 0, &[1]).1, Need::End);
     let mut new = Client::greeted();
-    new.conn = H2::new(PATIENCE);
+    new.conn = H2::default();
     for (client, last) in [(idle, vec![1]), (broken, vec![]), (new, vec![])] {
         let (mut conn, mut out) = (client.conn, Vec::new());
         conn.close(&mut out);
@@ -330,7 +331,7 @@ fn frames_split_anywhere_are_read_alike() {
     write_frame(&mut script, frame_type::CONTINUATION, end, 1, rest);
     write_frame(&mut script, frame_type::DATA, flags::END_STREAM, 1, QUERY);
     let serve = |piece: usize| {
-        let mut conn = H2::new(PATIENCE);
+        let mut conn = H2::default();
         let (mut unread, mut out) = (Vec::new(), Vec::new());
         for bytes in script.chunks(piece) {
             unread.extend_from_slice(bytes);
@@ -383,19 +384,19 @@ fn a_client_has_time_only_for_what_it_has_begun() {
     client.frame(frame_type::PING, 0, 0, &[1; 8]);
     assert_eq!(client.time_left(), None, "PING 이 기한을 만들었습니다");
     client.send(&[0, 0, 8]);
-    assert_eq!(client.time_left(), Some(PATIENCE), "프레임 머리");
+    assert_eq!(client.time_left(), Some(MESSAGE_DEADLINE), "프레임 머리");
     client.unread.clear();
 
     client.open(1);
-    client.now += PATIENCE / 2;
+    client.now += MESSAGE_DEADLINE / 2;
     client.frame(frame_type::DATA, 0, 1, &[0; 1024 - FRAME_HEADER_LEN]);
-    let earned = PATIENCE * 1024 / MAX_DNS_MESSAGE as u32;
-    assert_eq!(client.time_left(), Some(PATIENCE / 2 + earned));
+    let earned = MESSAGE_DEADLINE * 1024 / MAX_DNS_MESSAGE as u32;
+    assert_eq!(client.time_left(), Some(MESSAGE_DEADLINE / 2 + earned));
     client.frame(frame_type::DATA, flags::END_STREAM, 1, b"");
     assert_eq!(client.time_left(), None, "답은 서버를 기다립니다");
 
     client.open(3);
-    client.now += PATIENCE / 2;
+    client.now += MESSAGE_DEADLINE / 2;
     let mut last_and_next = Vec::new();
     write_frame(
         &mut last_and_next,
@@ -406,7 +407,11 @@ fn a_client_has_time_only_for_what_it_has_begun() {
     );
     last_and_next.extend_from_slice(&[0, 0, 8]);
     client.send(&last_and_next);
-    assert_eq!(client.time_left(), Some(PATIENCE), "다음 요청의 시간입니다");
+    assert_eq!(
+        client.time_left(),
+        Some(MESSAGE_DEADLINE),
+        "다음 요청의 시간입니다"
+    );
 }
 
 #[test]
@@ -419,14 +424,17 @@ fn a_client_has_time_to_open_its_window() {
     let left = client
         .time_left()
         .expect("창을 기다리는 답에 기한이 없습니다");
-    assert!(left > PATIENCE / 2 && left <= PATIENCE, "{left:?}");
-    client.now += PATIENCE / 2;
+    assert!(
+        left > MESSAGE_DEADLINE / 2 && left <= MESSAGE_DEADLINE,
+        "{left:?}"
+    );
+    client.now += MESSAGE_DEADLINE / 2;
     let before = client.time_left().unwrap();
     let window = 1024u32.to_be_bytes();
     let (frames, _) = client.frame(frame_type::WINDOW_UPDATE, 0, 1, &window);
     assert_eq!(data_on(&frames, 1).len(), 1024);
     let moved = 1024 + FRAME_HEADER_LEN + FRAME_HEADER_LEN + window.len();
-    let earned = PATIENCE * moved as u32 / MAX_DNS_MESSAGE as u32;
+    let earned = MESSAGE_DEADLINE * moved as u32 / MAX_DNS_MESSAGE as u32;
     assert_eq!(client.time_left(), Some(before + earned));
     client.frame(frame_type::WINDOW_UPDATE, 0, 1, &4096u32.to_be_bytes());
     assert_eq!(client.time_left(), None);
@@ -434,7 +442,7 @@ fn a_client_has_time_to_open_its_window() {
 
 #[test]
 fn a_connection_stopped_before_its_preface_is_told_after_the_settings() {
-    let mut conn = H2::new(PATIENCE);
+    let mut conn = H2::default();
     let mut out = Vec::new();
     conn.stop(&mut out);
     assert!(out.is_empty(), "SETTINGS 보다 먼저 보냈습니다");
@@ -454,7 +462,7 @@ fn nothing_comes_between_the_frames_of_a_header_block() {
     let begun = || {
         let mut client = Client::greeted();
         client.frame(frame_type::HEADERS, 0, 1, first);
-        assert_eq!(client.time_left(), Some(PATIENCE));
+        assert_eq!(client.time_left(), Some(MESSAGE_DEADLINE));
         client
     };
     assert_eq!(begun().frame(more, whole, 1, rest).1, Need::Input);
@@ -483,11 +491,11 @@ fn an_answer_gives_a_client_no_new_time_for_what_it_had_begun() {
     client.post(1, QUERY);
     client.answer(1, QUERY);
     assert_eq!(client.time_left(), None);
-    client.now -= PATIENCE / 2;
+    client.now -= MESSAGE_DEADLINE / 2;
     client.post(3, QUERY);
     client.open(5);
     client.answer(3, QUERY);
-    assert_eq!(client.time_left(), Some(PATIENCE));
+    assert_eq!(client.time_left(), Some(MESSAGE_DEADLINE));
 }
 
 #[test]

@@ -9,18 +9,13 @@ use crate::{udp, upstream};
 /// takes about as much for a socket of its own.
 pub const CONNECTION_BYTES: usize = 4 << 10;
 
-type Limit = Box<dyn Fn() -> usize + Send + Sync>;
-
-/// Client connections open at once over every transport of a process that keeps them, and the
-/// memory for what they bring.
+/// Connections open at once over every listener that shares it, and the memory for what they bring.
 pub struct ConnectionLimiter {
     /// How many may have a socket of their own now.
-    max_sockets: Limit,
-    /// Bytes they may take now.
-    memory: Limit,
-    /// Bytes they take, in units of `CONNECTION_BYTES`.
-    taken: AtomicUsize,
+    max_sockets: Box<dyn Fn() -> usize + Send + Sync>,
     sockets: AtomicUsize,
+    /// Pays for the connections.
+    places: Share,
     /// Pays for the input, queries and output they hold.
     contents: Arc<Budget>,
 }
@@ -33,11 +28,11 @@ pub enum Socket {
 }
 
 impl Socket {
-    /// What a connection with it takes, in units of `CONNECTION_BYTES`.
-    fn units(self) -> usize {
+    /// What a connection with it takes.
+    fn bytes(self) -> usize {
         match self {
-            Socket::Own => 2,
-            Socket::Shared => 1,
+            Socket::Own => 2 * CONNECTION_BYTES,
+            Socket::Shared => CONNECTION_BYTES,
         }
     }
 }
@@ -55,59 +50,81 @@ pub struct ConnectionGuard {
     socket: Socket,
 }
 
-/// The connections of every listener in this process.
-static CLIENTS: OnceLock<Arc<ConnectionLimiter>> = OnceLock::new();
+type Process = OnceLock<Arc<ConnectionLimiter>>;
 
-/// Descriptors the clients' connections hold.
-pub(crate) fn client_sockets() -> usize {
-    let sockets = |clients: &Arc<ConnectionLimiter>| clients.sockets.load(Ordering::Relaxed);
-    CLIENTS.get().map_or(0, sockets)
+static CLIENTS: Process = OnceLock::new();
+
+static MANAGERS: Process = OnceLock::new();
+
+fn sockets_of(limiter: &Process) -> usize {
+    let sockets = |limiter: &Arc<ConnectionLimiter>| limiter.sockets.load(Ordering::Relaxed);
+    limiter.get().map_or(0, sockets)
+}
+
+/// Descriptors the connections of clients and to the management API hold.
+pub(crate) fn sockets() -> usize {
+    sockets_of(&CLIENTS) + sockets_of(&MANAGERS)
+}
+
+/// What a holder of sockets may take, with the others holding `taken`: half of what they leave, so
+/// some descriptors are always left for listeners and files.
+pub(crate) fn descriptors_beside(taken: usize) -> usize {
+    udp::descriptor_limit().saturating_sub(taken) / 2
 }
 
 /// Bytes the clients' connections take.
 pub(crate) fn client_bytes() -> usize {
-    let taken = |clients: &Arc<ConnectionLimiter>| clients.taken.load(Ordering::Relaxed);
-    CLIENTS.get().map_or(0, taken) * CONNECTION_BYTES
-}
-
-/// As many as they leave for upstream sockets, listeners and files.
-fn sockets() -> usize {
-    udp::descriptor_limit().saturating_sub(upstream::open()) / 2
+    CLIENTS.get().map_or(0, |clients| clients.places.held())
 }
 
 fn memory() -> usize {
     Holder::OpenConnections.with_lent(Holder::Exchanges, upstream::bytes())
 }
 
-/// Adds `more` to `count`, unless that takes it past `limit`.
-fn take(count: &AtomicUsize, more: usize, limit: usize) -> bool {
-    let taken = |count: usize| Some(count + more).filter(|taken| *taken <= limit);
-    count
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, taken)
-        .is_ok()
-}
-
 impl ConnectionLimiter {
-    /// The limiter every listener of this process shares.
+    /// The limiter that every listener for DNS clients in this process shares.
     pub fn of_process() -> &'static Arc<Self> {
         CLIENTS.get_or_init(|| {
-            Arc::new(Self {
-                contents: Holder::Connections.budget().clone(),
-                ..Self::new(sockets, memory)
-            })
+            Arc::new(Self::paid_by(
+                || descriptors_beside(upstream::open() + sockets_of(&MANAGERS)),
+                Arc::new(Budget::following(memory)),
+                Holder::Connections.budget().clone(),
+            ))
+        })
+    }
+
+    /// The limiter that the listeners of the management API share, so that DNS clients cannot keep
+    /// its users out.
+    pub fn of_management() -> &'static Arc<Self> {
+        MANAGERS.get_or_init(|| {
+            let requests = Holder::ControlRequests.budget();
+            Arc::new(Self::paid_by(
+                || descriptors_beside(upstream::open() + sockets_of(&CLIENTS)),
+                requests.clone(),
+                requests.clone(),
+            ))
         })
     }
 
     pub fn new(
         max_sockets: impl Fn() -> usize + Send + Sync + 'static,
-        memory: impl Fn() -> usize + Send + Sync + 'static,
+        memory: fn() -> usize,
+    ) -> Self {
+        let contents = Budget::new(Holder::Connections.bytes());
+        let places = Budget::following(memory);
+        Self::paid_by(max_sockets, Arc::new(places), Arc::new(contents))
+    }
+
+    fn paid_by(
+        max_sockets: impl Fn() -> usize + Send + Sync + 'static,
+        places: Arc<Budget>,
+        contents: Arc<Budget>,
     ) -> Self {
         Self {
             max_sockets: Box::new(max_sockets),
-            memory: Box::new(memory),
-            taken: AtomicUsize::new(0),
             sockets: AtomicUsize::new(0),
-            contents: Arc::new(Budget::new(Holder::Connections.bytes())),
+            places: Share::new(places),
+            contents,
         }
     }
 
@@ -116,16 +133,12 @@ impl ConnectionLimiter {
         Share::new(self.contents.clone())
     }
 
-    fn room(&self) -> usize {
-        (self.memory)() / CONNECTION_BYTES
-    }
-
     /// Refused at a limit, where a connection that closes can still pass its place on.
     pub fn try_acquire(self: &Arc<Self>, socket: Socket) -> Result<ConnectionGuard, Lack> {
-        if socket == Socket::Own && !take(&self.sockets, 1, (self.max_sockets)()) {
+        if socket == Socket::Own && !self.take_socket() {
             return Err(Lack::Descriptors);
         }
-        if !take(&self.taken, socket.units(), self.room()) {
+        if !self.places.resize(0, socket.bytes()) {
             if socket == Socket::Own {
                 self.sockets.fetch_sub(1, Ordering::Relaxed);
             }
@@ -137,9 +150,17 @@ impl ConnectionLimiter {
         })
     }
 
+    fn take_socket(&self) -> bool {
+        let limit = (self.max_sockets)();
+        let one_more = |open: usize| (open < limit).then_some(open + 1);
+        self.sockets
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, one_more)
+            .is_ok()
+    }
+
     /// Whether they take more than there is room for, as when others come to need their memory.
     pub fn is_over(&self) -> bool {
-        self.taken.load(Ordering::Relaxed) > self.room()
+        !self.places.fits()
     }
 }
 
@@ -150,20 +171,14 @@ impl ConnectionGuard {
     pub fn pass_on(mut self, socket: Socket) -> Option<Self> {
         let limiter = &self.limiter;
         match (self.socket, socket) {
-            (Socket::Shared, Socket::Own)
-                if !take(&limiter.sockets, 1, (limiter.max_sockets)()) =>
-            {
-                return None;
-            }
+            (Socket::Shared, Socket::Own) if !limiter.take_socket() => return None,
             (Socket::Own, Socket::Shared) => {
                 limiter.sockets.fetch_sub(1, Ordering::Relaxed);
             }
             _ => {}
         }
-        limiter.taken.fetch_add(socket.units(), Ordering::Relaxed);
-        limiter
-            .taken
-            .fetch_sub(self.socket.units(), Ordering::Relaxed);
+        limiter.places.overdraw(socket.bytes());
+        limiter.places.resize(self.socket.bytes(), 0);
         self.socket = socket;
         Some(self)
     }
@@ -172,9 +187,7 @@ impl ConnectionGuard {
 impl Drop for ConnectionGuard {
     fn drop(&mut self) {
         let limiter = &self.limiter;
-        limiter
-            .taken
-            .fetch_sub(self.socket.units(), Ordering::Relaxed);
+        limiter.places.resize(self.socket.bytes(), 0);
         if self.socket == Socket::Own {
             limiter.sockets.fetch_sub(1, Ordering::Relaxed);
         }

@@ -1,11 +1,11 @@
 use super::*;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 /// Uses a forward base; a recursive base would send probes to the roots.
 fn default_chain() -> DefaultChain {
     let block_ttl = Arc::new(AtomicU32::new(10));
     let local_ttl = Arc::new(AtomicU32::new(10));
-    let shutdown = Arc::new(AtomicBool::new(false));
+    let shutdown = Arc::<Signal>::default();
     DefaultChain {
         base: ResolverBase {
             forward_slot: native::ForwardSlot::default(),
@@ -67,13 +67,13 @@ fn preparing_a_chain_leaves_the_running_one_alone() {
 
     let slot = chain.cache_slot.get().unwrap();
     assert!(slot.ptr_eq(&running.cache));
-    assert!(!old_jobs.load(Ordering::Acquire));
+    assert!(!old_jobs.is_raised());
 
     let installed = chain.install(chain.prepare(&ChainPlan::new(&cfg)).unwrap());
     let slot = chain.cache_slot.get().unwrap();
     assert!(slot.ptr_eq(&installed.cache));
     assert!(!slot.ptr_eq(&running.cache));
-    assert!(old_jobs.load(Ordering::Acquire));
+    assert!(old_jobs.is_raised());
 }
 
 fn shared_context(cfg: &Config, kind: &ChainBase) -> String {

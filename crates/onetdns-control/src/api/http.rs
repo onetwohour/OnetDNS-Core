@@ -1,25 +1,22 @@
-//! HTTP/1.1 on a control connection: requests, cookies, and responses.
+//! HTTP/1.1 requests to the control plane, their cookies, and the responses.
 
 use std::borrow::Cow;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::net::SocketAddr;
-use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 use onetdns_core::json;
 use onetdns_core::memory::{Buffer, Share};
-use onetdns_core::tcp::DeadlineTcp;
+use onetdns_proto::wire::MAX_DNS_WIRE_LEN;
 
-use super::admission::{RequestScan, SharedTcp, CONTROL_ADMISSION_READ_BYTES};
 use super::auth::Auth;
 use super::caller::{control_caller, Caller, HostRejection};
 use super::controls::FilterApply;
 use super::failures::record_control_error;
+use super::live::{subscribe, Subscriber};
 use super::login::{handle_auth, handle_login, handle_logout, handle_setup};
 use super::precondition::IfMatch;
 use super::route::{is_state_changing_request, refuse_unlisted_field, route};
-use super::serve::{ConnectionEnd, CONTROL_WRITE_TIMEOUT_SECS};
-use super::websocket::{handle_dashboard_websocket, Handshake};
+use super::websocket::Handshake;
 use super::AppState;
 
 /// The methods the API knows. Any other gets 501 before it reaches a handler, as RFC 9110 asks.
@@ -52,18 +49,19 @@ fn http_field_value(value: &str) -> bool {
         .all(|byte| byte == b'\t' || (byte >= b' ' && byte != 0x7f))
 }
 
-pub(super) fn handle_conn_until_shutdown(
-    stream: SharedTcp,
-    st: &AppState,
-    shutdown: Arc<std::sync::atomic::AtomicBool>,
-    request_deadline: Instant,
-    received: Buffer,
-) -> std::io::Result<()> {
-    let end = ConnectionEnd {
-        drain: Some(shutdown),
-        stop: Vec::new(),
-    };
-    handle_conn_inner(stream, st, &end, request_deadline, received)
+/// The connection a request came on.
+#[derive(Clone, Copy)]
+pub(super) struct ConnInfo {
+    pub(super) peer: SocketAddr,
+    pub(super) local_port: u16,
+    pub(super) https: bool,
+}
+
+/// What a request leads to.
+pub(super) enum Outcome {
+    Response(Response),
+    /// The connection goes on as a dashboard's.
+    Dashboard(Subscriber),
 }
 
 /// Whether a `Prefer` header value contains `respond-async` (RFC 7240).
@@ -76,151 +74,66 @@ fn prefers_respond_async(value: &str) -> bool {
     })
 }
 
-/// Reads the rest of the request into `received`, the bytes read so far in memory a share of
-/// `st.requests` pays for, then parses it there. Checks the request line and headers within limits,
-/// Host and Origin, takes the body, authenticates, then routes. State-changing requests take the
-/// mutation lock, or concurrent config applies overwrite each other.
-pub(super) fn handle_conn_inner(
-    stream: SharedTcp,
-    st: &AppState,
-    end: &ConnectionEnd,
-    request_deadline: Instant,
-    mut received: Buffer,
-) -> std::io::Result<()> {
-    let peer = stream.peer_addr().ok();
-    let local_port = stream.local_addr()?.port();
-    let mut reader = DeadlineTcp::new(stream.clone(), request_deadline);
-    if let Some(drain) = &end.drain {
-        reader = reader.drain_on(drain.clone());
-    }
-    for stop in &end.stop {
-        reader = reader.stop_on(stop.clone());
-    }
-    let limit = st.requests.limit();
-    if let Err(halt) = read_request(&mut reader, &mut received, limit, peer) {
-        return halt.end(stream);
-    }
-    let (head, head_len) = match read_head(&received, limit, peer) {
-        Ok(read) => read,
-        Err(halt) => return halt.end(stream),
-    };
+/// `received` holds the whole request, in memory a share of `st.requests` pays for. Checks the
+/// request line and headers within limits, Host and Origin, takes the body, authenticates, then
+/// routes. State-changing requests take the mutation lock, or concurrent config applies overwrite
+/// each other.
+pub(super) fn answer(received: Buffer, conn: ConnInfo, st: &AppState) -> Outcome {
+    parse_and_serve(received, conn, st).unwrap_or_else(|halt| Outcome::Response(halt.response()))
+}
+
+fn parse_and_serve(received: Buffer, conn: ConnInfo, st: &AppState) -> Result<Outcome, Halt> {
+    let peer = Some(conn.peer);
+    let (head, head_len) = read_head(&received, st.requests.limit(), peer)?;
     // The CA sends the domain being issued as Host. This read-only GET returns only values meant
     // to be public, so rebinding gains nothing and the Host check is skipped.
     if head.method == "GET" && head.path().starts_with("/.well-known/acme-challenge/") {
-        let answer = route(
-            &head.method,
-            head.path(),
-            "",
-            "",
-            "",
-            &Caller::direct(peer),
-            st,
-        );
-        return write_simple(stream, answer.status, answer.ctype, "", &answer.body);
+        let caller = Caller::direct(peer);
+        let answer = route(&head.method, head.path(), "", "", "", &caller, st);
+        let response = Response::new(answer.status, answer.ctype, "", answer.body);
+        return Ok(Outcome::Response(response));
     }
-    match accept(
-        &head,
-        received,
-        head_len,
-        peer,
-        local_port,
-        stream.is_tls(),
-        st,
-    ) {
-        Ok(request) => request.serve(stream, st, end),
-        Err(halt) => halt.end(stream),
-    }
+    accept(&head, received, head_len, conn, st)?.serve(st)
 }
 
-/// Reads into `received` until it holds every byte the parser will read, as admission does for a
-/// plain connection; a request already whole reads nothing more. A peer that stops early leaves the
-/// parser to find what is missing.
-fn read_request<R: Read>(
-    reader: &mut R,
-    received: &mut Buffer,
-    limit: usize,
-    peer: Option<SocketAddr>,
-) -> Result<(), Halt> {
-    let mut scan = RequestScan::Head { searched: 0 };
-    let mut scratch = [0u8; CONTROL_ADMISSION_READ_BYTES];
-    loop {
-        let required = scan.required(received, limit);
-        if received.len() >= required {
-            return Ok(());
-        }
-        let wanted = (required - received.len()).min(scratch.len());
-        let read = reader.read(&mut scratch[..wanted])?;
-        if read == 0 {
-            return Ok(());
-        }
-        if !received.extend(&scratch[..read], required) {
-            record_overloaded(peer);
-            return Err(Halt::Overloaded);
-        }
-    }
-}
-
-/// How a connection ends before a handler answers it.
-enum Halt {
-    /// The client closed it without sending a request.
-    Closed,
-    /// The request is refused with this status and reason.
+/// Why a request gets no further than its checks.
+pub(super) enum Halt {
+    /// The status and the reason to refuse it with.
     Refused(&'static str, &'static str),
-    /// The memory for requests cannot hold this one now.
+    /// The memory for requests cannot hold this one now. It fits once others are answered.
     Overloaded,
-    Failed(std::io::Error),
-}
-
-impl From<std::io::Error> for Halt {
-    fn from(error: std::io::Error) -> Self {
-        Self::Failed(error)
-    }
 }
 
 impl Halt {
-    fn end(self, stream: SharedTcp) -> std::io::Result<()> {
+    pub(super) fn response(self) -> Response {
         match self {
-            Self::Closed => Ok(()),
-            Self::Refused(status, reason) => write_simple(stream, status, "text/plain", "", reason),
-            Self::Overloaded => write_overloaded(stream),
-            Self::Failed(error) => Err(error),
+            Self::Refused(status, reason) => {
+                Response::new(status, "text/plain", "", reason.as_bytes())
+            }
+            Self::Overloaded => Response::new(
+                "503 Service Unavailable",
+                "text/plain",
+                "Retry-After: 1\r\n",
+                b"Management request buffer limit reached".as_slice(),
+            ),
         }
     }
 }
 
-/// Turns away a request while the memory for requests is spent; it fits once others are answered.
-pub(super) fn write_overloaded(stream: SharedTcp) -> std::io::Result<()> {
-    write_simple(
-        stream,
-        "503 Service Unavailable",
-        "text/plain",
-        "Retry-After: 1\r\n",
-        "Management request buffer limit reached",
-    )
-}
-
-/// Recorded each time a request is turned away for want of memory.
-pub(super) fn record_overloaded(peer: Option<SocketAddr>) {
+/// Turns a request away for want of memory.
+pub(super) fn overloaded(peer: Option<SocketAddr>) -> Halt {
     record_control_error(
         "request_budget",
         peer,
         "Management requests hold all the memory they may use",
     );
+    Halt::Overloaded
 }
 
 /// Refuses a request too large for the memory requests may hold even when no other holds any.
-fn too_large(peer: Option<SocketAddr>, bytes: usize) -> Halt {
+pub(super) fn too_large(peer: Option<SocketAddr>, bytes: usize) -> Halt {
     record_control_error("body_too_large", peer, bytes);
     Halt::Refused("413 Payload Too Large", "Request body is too large")
-}
-
-/// Records a request as `too_large` does and writes its refusal to `stream`.
-pub(super) fn write_too_large(
-    stream: SharedTcp,
-    peer: Option<SocketAddr>,
-    bytes: usize,
-) -> std::io::Result<()> {
-    too_large(peer, bytes).end(stream)
 }
 
 fn bad_request<T>(reason: &'static str) -> Result<T, Halt> {
@@ -363,11 +276,11 @@ fn read_head(
         .map_or(received.len(), |at| at + 4);
     let paid = received.share();
     if !paid.resize(0, head_fields(len)) {
-        if paid.held().saturating_add(head_fields(len)) > limit {
-            return Err(head_too_large(peer, len));
-        }
-        record_overloaded(peer);
-        return Err(Halt::Overloaded);
+        return Err(if paid.held().saturating_add(head_fields(len)) > limit {
+            head_too_large(peer, len)
+        } else {
+            overloaded(peer)
+        });
     }
     let Ok(text) = std::str::from_utf8(&received[..len]) else {
         return bad_request("HTTP head is not UTF-8");
@@ -391,10 +304,7 @@ fn head_too_large(peer: Option<SocketAddr>, bytes: usize) -> Halt {
 /// The request line and header fields in `text`, refusing what breaks HTTP/1.1 framing.
 fn parse_head(text: &str) -> Result<Head, Halt> {
     let mut lines = text.split_inclusive('\n');
-    let Some(line) = lines.next() else {
-        return Err(Halt::Closed);
-    };
-    let Some(request_line) = http_line(line) else {
+    let Some(request_line) = lines.next().and_then(http_line) else {
         return bad_request("HTTP request line must end with CRLF");
     };
     let mut parts = request_line.split(' ');
@@ -463,19 +373,18 @@ fn accept<'a>(
     head: &'a Head,
     received: Buffer,
     head_len: usize,
-    peer: Option<SocketAddr>,
-    local_port: u16,
-    https: bool,
+    conn: ConnInfo,
     st: &AppState,
 ) -> Result<Request<'a>, Halt> {
+    let peer = Some(conn.peer);
     let mut caller = control_caller(
         &st.proxy.load(),
         peer,
-        local_port,
+        conn.local_port,
         head.host.as_deref().unwrap_or_default(),
         head.origin.as_deref(),
         &head.forwarded_for,
-        https,
+        conn.https,
     )
     .map_err(|rejection| host_refusal(rejection, peer))?;
     if head.respond_async {
@@ -584,7 +493,7 @@ fn take_body(
     }
     let (mut bytes, paid) = received.into_parts();
     if bytes.len() < head_len + length {
-        return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+        return bad_request("HTTP request body was not fully received");
     }
     bytes.truncate(head_len + length);
     bytes.drain(..head_len);
@@ -596,18 +505,18 @@ fn take_body(
         _ => 0,
     };
     if !paid.resize(0, parse) {
-        if paid.held().saturating_add(parse) > st.requests.limit() {
-            return Err(too_large(peer, length));
-        }
-        record_overloaded(peer);
-        return Err(Halt::Overloaded);
+        return Err(if paid.held().saturating_add(parse) > st.requests.limit() {
+            too_large(peer, length)
+        } else {
+            overloaded(peer)
+        });
     }
     Ok((text, paid))
 }
 
 impl Request<'_> {
     /// Hands the request to the handler for its path.
-    fn serve(self, stream: SharedTcp, st: &AppState, end: &ConnectionEnd) -> std::io::Result<()> {
+    fn serve(self, st: &AppState) -> Result<Outcome, Halt> {
         let Self {
             head,
             caller,
@@ -621,19 +530,21 @@ impl Request<'_> {
         // Setup and sign-in come before any session, so `route` never sees their bodies.
         if matches!((method, path), ("POST", "/v1/setup" | "/v1/login")) {
             if let Some((status, ctype, text)) = refuse_unlisted_field(method, path, &body) {
-                return write_simple(stream, status, ctype, "", text.as_bytes());
+                let response = Response::new(status, ctype, "", text.into_bytes());
+                return Ok(Outcome::Response(response));
             }
         }
-        match (method, path) {
-            ("POST", "/v1/setup") => handle_setup(stream, &body, &caller, st),
-            ("POST", "/v1/login") => handle_login(stream, &body, &caller, st),
+        let response = match (method, path) {
+            ("POST", "/v1/setup") => handle_setup(&body, &caller, st),
+            ("POST", "/v1/login") => handle_login(&body, &caller, st),
             ("POST", "/v1/logout") => {
                 let sessions = session_cookies(&head.cookie, caller.session_cookie());
-                handle_logout(stream, sessions, &caller, st)
+                handle_logout(sessions, &caller, st)
             }
-            ("GET", "/v1/auth") => handle_auth(stream, auth, session, &caller, st),
+            ("GET", "/v1/auth") => handle_auth(auth, session, &caller, st),
             ("GET", "/v1/dashboard/ws") => {
-                handle_dashboard_websocket(stream, auth, session, &head.websocket, &caller, st, end)
+                paid.resize(paid.held(), head_fields(head_len));
+                return Ok(subscribe(auth, session, &head.websocket, &caller, paid, st));
             }
             _ => {
                 let answer = route(
@@ -653,22 +564,12 @@ impl Request<'_> {
                     .as_ref()
                     .map(|tag| format!("ETag: \"{tag}\"\r\n"))
                     .unwrap_or_default();
-                let response = Response::new(answer.status, answer.ctype, &etag, &answer.body);
-                let owned = match &answer.body {
-                    Cow::Owned(body) => body.capacity(),
-                    Cow::Borrowed(_) => 0,
-                };
-                let bytes = owned + response.held();
-                match pay_for_response(st, method, path, bytes, caller.peer) {
-                    Ok(_paid) => response.send(stream),
-                    Err(halt) => {
-                        drop(response);
-                        drop(answer);
-                        halt.end(stream)
-                    }
-                }
+                let mut response = Response::new(answer.status, answer.ctype, &etag, answer.body);
+                response.paid = pay_for_response(st, method, path, response.held(), caller.peer)?;
+                response
             }
-        }
+        };
+        Ok(Outcome::Response(response))
     }
 }
 
@@ -694,8 +595,7 @@ fn pay_for_response(
             "Response is too large to send",
         ));
     }
-    record_overloaded(peer);
-    Err(Halt::Overloaded)
+    Err(overloaded(peer))
 }
 
 /// A Content-Type value without its parameters; empty when there is none.
@@ -796,26 +696,25 @@ fn charset(ctype: &str) -> &'static str {
     }
 }
 
-pub(super) fn write_simple(
-    stream: SharedTcp,
-    status: &str,
-    ctype: &str,
-    extra: &str,
-    body: impl AsRef<[u8]>,
-) -> std::io::Result<()> {
-    Response::new(status, ctype, extra, body.as_ref()).send(stream)
+/// A response, which goes out in pieces as the client takes them.
+pub(super) struct Response {
+    head: Vec<u8>,
+    body: Cow<'static, [u8]>,
+    /// How much of the two has been written.
+    written: usize,
+    paid: Option<Share>,
 }
 
-/// The head and the body's first TLS record in one buffer, then the rest of the body in place.
-pub(super) struct Response<'a> {
-    first: Vec<u8>,
-    rest: &'a [u8],
-}
-
-impl<'a> Response<'a> {
+impl Response {
     /// Sizes the head before writing it, so the buffer is allocated once and holds nothing more.
-    pub(super) fn new(status: &str, ctype: &str, extra: &str, body: &'a [u8]) -> Self {
-        let head = [
+    pub(super) fn new(
+        status: &str,
+        ctype: &str,
+        extra: &str,
+        body: impl Into<Cow<'static, [u8]>>,
+    ) -> Self {
+        let body = body.into();
+        let parts = [
             "HTTP/1.1 ",
             status,
             "\r\nContent-Type: ",
@@ -831,29 +730,51 @@ impl<'a> Response<'a> {
             .len()
             .checked_ilog10()
             .map_or(1, |log| log as usize + 1);
-        let head_len = head.iter().map(|part| part.len()).sum::<usize>() + digits + end.len();
-        let room = onetdns_tls::MAX_FRAGMENT.saturating_sub(head_len);
-        let (start, rest) = body.split_at(room.min(body.len()));
-        let mut first = Vec::with_capacity(head_len + start.len());
-        for part in head {
-            first.extend_from_slice(part.as_bytes());
+        let len = parts.iter().map(|part| part.len()).sum::<usize>() + digits + end.len();
+        let mut head = Vec::with_capacity(len);
+        for part in parts {
+            head.extend_from_slice(part.as_bytes());
         }
-        let _ = write!(first, "{}{end}", body.len());
-        debug_assert_eq!(first.len(), head_len);
-        first.extend_from_slice(start);
-        Self { first, rest }
+        let _ = write!(head, "{}{end}", body.len());
+        debug_assert_eq!(head.len(), len);
+        Self {
+            head,
+            body,
+            written: 0,
+            paid: None,
+        }
     }
 
-    /// What it holds besides the body it borrows.
-    pub(super) fn held(&self) -> usize {
-        self.first.capacity()
+    /// A body built into the binary takes no memory of its own.
+    fn held(&self) -> usize {
+        let body = match &self.body {
+            Cow::Owned(body) => body.capacity(),
+            Cow::Borrowed(_) => 0,
+        };
+        self.head.capacity() + body
     }
 
-    pub(super) fn send(self, mut stream: SharedTcp) -> std::io::Result<()> {
-        stream.set_write_deadline(Instant::now() + Duration::from_secs(CONTROL_WRITE_TIMEOUT_SECS));
-        stream.write_all(&self.first)?;
-        stream.write_all(self.rest)?;
-        stream.flush()
+    /// Appends to `out` as much as a client has the time of one message to take. False once that
+    /// was the last of it.
+    pub(super) fn write(&mut self, out: &mut Vec<u8>) -> bool {
+        let len = self.head.len() + self.body.len();
+        let end = len.min(self.written + MAX_DNS_WIRE_LEN);
+        out.reserve(end - self.written);
+        if let Some(head) = self.head.get(self.written..) {
+            let count = head.len().min(end - self.written);
+            out.extend_from_slice(&head[..count]);
+            self.written += count;
+        }
+        let body = self.written.saturating_sub(self.head.len());
+        out.extend_from_slice(&self.body[body..body + (end - self.written)]);
+        self.written = end;
+        end < len
+    }
+
+    pub(super) fn into_bytes(mut self) -> Vec<u8> {
+        self.head.reserve_exact(self.body.len());
+        self.head.extend_from_slice(&self.body);
+        self.head
     }
 }
 

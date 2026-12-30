@@ -1,6 +1,6 @@
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex, PoisonError};
 
+use onetdns_core::signal::Signal;
 use onetdns_core::MutexExt;
 
 /// Serializes config file edits. A waiter can give its wait up: the Raft apply thread waits for
@@ -38,12 +38,12 @@ impl ConfigWriteLock {
         ConfigWriteGuard(self)
     }
 
-    /// Like [`Self::lock`], but gives the wait up once `stop` is set; whoever sets it calls
+    /// Like [`Self::lock`], but gives the wait up once `stop` is raised; whoever raises it calls
     /// [`Self::wake`]. A free lock is taken even then.
-    pub(crate) fn lock_unless(&self, stop: &AtomicBool) -> Option<ConfigWriteGuard<'_>> {
+    pub(crate) fn lock_unless(&self, stop: &Signal) -> Option<ConfigWriteGuard<'_>> {
         let mut held = self.held.lock_recover();
         while *held {
-            if stop.load(Ordering::Acquire) {
+            if stop.is_raised() {
                 return None;
             }
             held = self

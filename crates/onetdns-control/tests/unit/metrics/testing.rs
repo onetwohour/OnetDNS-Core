@@ -8,7 +8,7 @@ use onetdns_core::{MutexExt, Transport};
 use onetdns_proto::{Name, RecordType};
 
 use crate::metrics::{
-    Action, PersistOpts, QueryEvent, QuerySubscription, Recorder, Stats, StoreOpts,
+    Action, CopiedRecords, PersistOpts, QueryEvent, QuerySubscription, Recorder, Stats, StoreOpts,
 };
 use crate::querylog::recent::RecentLog;
 use crate::querylog::record::{self, Entry, EventDiag};
@@ -70,13 +70,9 @@ pub(super) fn stored(stats: &Stats) -> Vec<(u64, String)> {
 
 /// Everything a new subscription replays.
 pub(super) fn replayed(subscription: &mut QuerySubscription) -> Vec<QueryEvent> {
-    let mut events = Vec::new();
+    let (mut events, mut copied) = (Vec::new(), CopiedRecords::default());
     while subscription.replaying() {
-        events.extend(
-            subscription
-                .read(Duration::ZERO)
-                .expect("재생하다 뒤처졌다"),
-        );
+        events.extend(subscription.read(&mut copied).expect("재생하다 뒤처졌다"));
     }
     events
 }

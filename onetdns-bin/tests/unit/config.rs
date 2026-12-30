@@ -17,7 +17,7 @@ fn a_save_that_fails_after_the_rename_puts_the_previous_file_back() {
     std::fs::write(&file_path, "cache_size = 4096\n").unwrap();
     let path = Some(file_path.clone());
     let prev: ConfigTextSlot = Arc::new(Mutex::new(None));
-    let reload = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let reload = Signal::default();
 
     onetdns_core::fs::FAIL_DIRECTORY_SYNC.with(|fail| fail.set(true));
     let result = apply_config_edit(&path, &prev, &reload, |_| {
@@ -28,7 +28,7 @@ fn a_save_that_fails_after_the_rename_puts_the_previous_file_back() {
     let on_disk = std::fs::read_to_string(&file_path).unwrap();
     assert!(result.is_err());
     assert!(prev.lock_recover().is_none());
-    assert!(!reload.load(std::sync::atomic::Ordering::Acquire));
+    assert!(!reload.is_raised());
     assert_eq!(
         on_disk, "cache_size = 4096\n",
         "실패를 알렸으면 다음 시작에 새 설정이 적용되면 안 됩니다"
@@ -42,7 +42,7 @@ fn failed_config_edit_leaves_file_snapshot_and_reload_untouched() {
     std::fs::write(&file_path, "cache_size = 4096\n").unwrap();
     let path = Some(file_path.clone());
     let prev: ConfigTextSlot = Arc::new(Mutex::new(None));
-    let reload = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let reload = Signal::default();
 
     let result = apply_config_edit(&path, &prev, &reload, |_| {
         Err("일치하는 항목이 없습니다".to_string())
@@ -50,7 +50,7 @@ fn failed_config_edit_leaves_file_snapshot_and_reload_untouched() {
 
     assert!(result.is_err());
     assert!(prev.lock_recover().is_none());
-    assert!(!reload.load(std::sync::atomic::Ordering::Acquire));
+    assert!(!reload.is_raised());
     assert_eq!(
         std::fs::read_to_string(&file_path).unwrap(),
         "cache_size = 4096\n"
@@ -200,7 +200,7 @@ fn config_edit_runs_runtime_preflight_before_writing() {
         &Some(path.clone()),
         &Arc::new(Mutex::new(None)),
         &Arc::new(Mutex::new(None)),
-        &Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        &Signal::default(),
         &hot_apply,
         |text| {
             Ok(format!(
@@ -237,7 +237,7 @@ fn a_request_this_node_cannot_take_is_refused() {
             &Some(path.clone()),
             &Arc::new(Mutex::new(None)),
             &Arc::new(Mutex::new(None)),
-            &Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            &Signal::default(),
             &hot_apply,
             |text| Ok(format!("{text}{added}")),
         );

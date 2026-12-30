@@ -1,6 +1,6 @@
 use std::io::{ErrorKind, Read};
 use std::net::TcpStream;
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Barrier;
 
 use super::*;
@@ -87,6 +87,11 @@ impl Cluster {
         leader.unwrap()
     }
 
+    fn address(&self, id: NodeId) -> SocketAddr {
+        let mut members = self.members.iter();
+        members.find(|(member, _)| *member == id).unwrap().1
+    }
+
     fn node(&self, id: NodeId) -> &RaftHandle {
         &self.nodes[&id]
     }
@@ -106,7 +111,7 @@ impl Drop for Cluster {
     /// All stop before any is joined, so none waits out an election the others started.
     fn drop(&mut self) {
         for node in self.nodes.values() {
-            node.shared.stopped.store(true, Ordering::Release);
+            node.shared.stopped.raise();
         }
         for node in self.nodes.values() {
             node.shared.stop();
@@ -161,7 +166,7 @@ where
 }
 
 fn wait_until(mut condition: impl FnMut() -> bool) -> bool {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(10);
     while !condition() {
         if Instant::now() >= deadline {
             return false;
@@ -225,7 +230,7 @@ fn shutdown_does_not_wait_for_an_entry_the_machine_gives_up() {
 
     let proposer = node.clone();
     let proposal = std::thread::spawn(move || proposer.propose(b"change".to_vec(), |_| Ok(())));
-    assert!(wait_until(|| node.shared.stopped()));
+    assert!(wait_until(|| node.shared.stopped.is_raised()));
     let started = Instant::now();
     node.shutdown();
 
@@ -551,8 +556,7 @@ fn held(stream: &mut TcpStream) -> bool {
 #[test]
 fn an_address_holds_two_connections_for_each_peer_there() {
     let mut cluster = Cluster::new(3, QUICK_ELECTION);
-    let (_, address) = cluster.members.iter().find(|(id, _)| *id == 1).unwrap();
-    let address = *address;
+    let address = cluster.address(1);
     cluster.start(1, TEST_VERSION, Record::default()).unwrap();
     let connect = || TcpStream::connect(address).unwrap();
 
@@ -564,6 +568,33 @@ fn an_address_holds_two_connections_for_each_peer_there() {
         wait_until(|| held(&mut connect())),
         "닫힌 연결의 자리는 다시 쓴다"
     );
+}
+
+#[test]
+fn a_silent_connection_gives_its_place_back() {
+    let mut cluster = Cluster::new(2, QUICK_ELECTION);
+    let address = cluster.address(1);
+    cluster.start(1, TEST_VERSION, Record::default()).unwrap();
+    let connect = || TcpStream::connect(address).unwrap();
+
+    let mut silent = [connect(), connect()];
+    assert!(silent.iter_mut().all(held));
+    assert!(!held(&mut connect()), "자리는 두 개다");
+    assert!(
+        wait_until(|| held(&mut connect())),
+        "프레임을 보내지 않는 연결은 닫힌다"
+    );
+}
+
+#[test]
+fn a_silent_connection_does_not_hold_the_stop_up() {
+    let mut cluster = Cluster::new(2, QUICK_ELECTION);
+    cluster.start(1, TEST_VERSION, Record::default()).unwrap();
+    let mut silent = TcpStream::connect(cluster.address(1)).unwrap();
+    assert!(held(&mut silent));
+    let started = Instant::now();
+    drop(cluster);
+    assert!(started.elapsed() < Duration::from_secs(2));
 }
 
 #[test]

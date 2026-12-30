@@ -60,6 +60,11 @@ impl TestQueries {
         self.now.instant += time;
     }
 
+    /// No thread takes a job from now on.
+    pub fn lose_threads(&self) {
+        self.fallbacks.close(None);
+    }
+
     /// Whether it was used at all, and since when it is idle.
     pub fn idle(&self) -> (bool, Instant) {
         (self.used.fresh, self.used.last)

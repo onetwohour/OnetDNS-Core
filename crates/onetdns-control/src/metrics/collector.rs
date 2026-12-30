@@ -236,7 +236,7 @@ impl Collector {
             self.spare.1.clear();
         }
         if logged {
-            self.stats.arrived.notify_all();
+            self.stats.arrived.advance();
         }
         self.dirty |= seen;
         seen

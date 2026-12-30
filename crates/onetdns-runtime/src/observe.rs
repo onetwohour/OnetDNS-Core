@@ -59,7 +59,7 @@ pub fn record_error(
             peer = %peer,
             count = count,
             error = %detail,
-            "Error during DNS transport"
+            "Error on a client connection"
         );
     }
 }

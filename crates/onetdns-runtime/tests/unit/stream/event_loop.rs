@@ -4,7 +4,6 @@ use std::sync::mpsc;
 use super::*;
 use crate::stream::inbox::ListenSocket;
 use crate::testing::{Correspondent, EchoA, Letters, LOOPBACK};
-use crate::Transport;
 
 /// A loop that moves only when `test` tells it to.
 fn by_hand(test: impl for<'a> FnOnce(&mut Loop<'a>, &mut Engine<'a>, &Inbox)) {
@@ -63,9 +62,8 @@ fn try_to_listen(
     socket: Arc<UdpSocket>,
 ) -> (Arc<Listener>, io::Result<()>) {
     socket.set_nonblocking(true).unwrap();
-    let (open, left) = (mpsc::channel().0, mpsc::channel().0);
     let (outcome, told) = mpsc::channel();
-    let listener = Arc::new(Listener::new(Transport::DoQ, Duration::MAX, open, left));
+    let listener = Arc::new(Listener::new("letters", Duration::MAX, mpsc::channel().0));
     serving.listen(Listen {
         socket: ListenSocket::Udp {
             socket,

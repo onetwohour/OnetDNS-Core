@@ -3,7 +3,7 @@ use super::*;
 #[test]
 fn the_catalog_is_fetched_once_a_day_and_after_a_failure_sooner() {
     let resolver: HostResolver = Arc::new(|_, _| Ok(Vec::new()));
-    let stop = Arc::new(AtomicBool::new(false));
+    let stop = Arc::<Signal>::default();
     let mut refresh = CatalogRefresh::default();
     assert!(refresh.due(Uptime::now()));
     assert!(!refresh.run_if_due(&resolver, None, &stop));
@@ -15,7 +15,7 @@ fn the_catalog_is_fetched_once_a_day_and_after_a_failure_sooner() {
     assert!(!refresh.due(now));
     assert!(refresh.due(now.checked_add(CHECK_INTERVAL).unwrap()));
 
-    stop.store(true, Ordering::Relaxed);
+    stop.raise();
     refresh.fetched_at = None;
     assert!(!refresh.run_if_due(&resolver, None, &stop));
     assert!(

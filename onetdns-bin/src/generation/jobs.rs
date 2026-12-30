@@ -5,7 +5,9 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use onetdns_config::Config;
+use onetdns_core::signal::Signal;
 
+use super::ControlListeners;
 use crate::config::RestartHook;
 use crate::threads::JobGroup;
 use crate::zones::signing::spawn_resign_timer;
@@ -64,9 +66,7 @@ pub(crate) struct GenerationJobs {
     pub(crate) edge: Arc<JobGroup>,
     /// Jobs attached to the recursive resolver; rebuilding it stops the old ones.
     pub(super) recursor: Arc<JobGroup>,
-    /// Dashboard listener; restarted when its address changes. It spans generations, so the old
-    /// thread keeps accepting connections during a restart.
-    pub(crate) control: Arc<JobGroup>,
+    pub(super) control: ControlListeners,
     /// Secondary zone refresh and upkeep of the published catalog.
     pub(crate) zone_transfer: Arc<JobGroup>,
     pub(crate) lease_sync: Arc<JobGroup>,
@@ -78,8 +78,8 @@ pub(crate) struct GenerationJobs {
 }
 
 impl GenerationJobs {
-    /// Only the control listener jobs carry over from the previous generation.
-    pub(super) fn new(control: Arc<JobGroup>) -> Self {
+    /// Only the management listeners carry over from the previous generation.
+    pub(super) fn new(control: ControlListeners) -> Self {
         Self {
             edge: Arc::default(),
             recursor: Arc::default(),
@@ -95,22 +95,19 @@ impl GenerationJobs {
     /// those threads hold their ports into the next generation.
     pub(super) fn spawn_retire(
         &self,
-        shutdown: Arc<std::sync::atomic::AtomicBool>,
-        reload: Arc<std::sync::atomic::AtomicBool>,
+        shutdown: Arc<Signal>,
+        reload: Arc<Signal>,
     ) -> std::io::Result<std::thread::JoinHandle<()>> {
-        use std::sync::atomic::Ordering;
         let jobs = self.clone();
         std::thread::Builder::new()
             .name("generation-retire".into())
             .spawn(move || {
-                crate::threads::wait_for_any(&[&shutdown]);
+                onetdns_core::signal::wait_any(&[&shutdown]);
                 jobs.edge.retire_all();
                 jobs.recursor.retire_all();
-                // During a reload the control listener keeps running; stopping it here would leave
-                // no way to reach the dashboard until the new generation starts its own. The new
-                // generation's restart function stops the old thread after starting its own.
-                if !reload.load(Ordering::Relaxed) {
-                    jobs.control.retire_all();
+                // The next generation closes them once it has opened its own.
+                if !reload.is_raised() {
+                    jobs.control.close();
                 }
                 jobs.zone_transfer.retire_all();
                 jobs.lease_sync.retire_all();

@@ -2,17 +2,16 @@
 
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::TcpStream;
-use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
+use onetdns_core::pace::Pace;
 use onetdns_core::poll::{Interest, Watch, WAITER};
 use onetdns_core::tcp::DRAIN_IDLE;
-use onetdns_proto::wire::MAX_DNS_WIRE_LEN;
 
 use super::queries::{Turn, Use};
 use super::{Common, Context, Engine};
-use crate::stream::inbox::Then;
-use crate::stream::{Left, Next, Place, Received, Session, MESSAGE_DEADLINE};
+use crate::stream::inbox::{Left, Then};
+use crate::stream::{Next, Received, Session};
 
 /// Its methods return false for the connection to close.
 pub(super) struct Tcp {
@@ -23,16 +22,18 @@ pub(super) struct Tcp {
     /// Output the socket had no room for, sent up to `sent`.
     pub(super) out: Vec<u8>,
     pub(super) sent: usize,
-    /// When the client must have taken more of `out`.
-    taken_by: Instant,
-    /// Who waits for `out` to have left.
-    more: Vec<Sender<()>>,
+    /// When the client must have taken more of the output.
+    taking: Pace,
+    /// What runs once `out` has left.
+    left: Vec<Left>,
     /// Why the client's input ended.
     cut: Option<ErrorKind>,
+    /// The listener stopped while the session needed nothing.
+    missed_stop: bool,
 }
 
 impl Tcp {
-    pub(super) fn new(stream: TcpStream, session: Box<dyn Session>, now: Instant) -> Self {
+    pub(super) fn new(stream: TcpStream, session: Box<dyn Session>) -> Self {
         Self {
             watch: Watch::default(),
             stream,
@@ -40,9 +41,10 @@ impl Tcp {
             unread: Vec::new(),
             out: Vec::new(),
             sent: 0,
-            taken_by: now,
-            more: Vec::new(),
+            taking: Pace::default(),
+            left: Vec::new(),
             cut: None,
+            missed_stop: false,
         }
     }
 
@@ -128,12 +130,10 @@ impl Tcp {
         let mut queries = common.queries(turn, engine, cx);
         let Received { used, next } = self.session.receive(input, &mut queries, &mut cx.out);
         common.next = next;
+        self.taking.begin(cx.now.instant);
         if !cx.out.is_empty() {
             let sent = write_some(&self.stream, &cx.out).ok()?;
-            if sent < cx.out.len() {
-                self.out.extend_from_slice(&cx.out[sent..]);
-                self.taken_by = cx.now.instant + MESSAGE_DEADLINE;
-            }
+            self.out.extend_from_slice(&cx.out[sent..]);
         }
         Some(if next == Next::End { input.len() } else { used })
     }
@@ -144,25 +144,25 @@ impl Tcp {
         engine: &mut Engine<'_>,
         cx: &mut Context<'_>,
     ) -> bool {
+        let now = cx.now.instant;
         if !self.out.is_empty() {
             let Ok(count) = write_some(&self.stream, &self.out[self.sent..]) else {
                 return false;
             };
             self.sent += count;
-            let now = cx.now.instant;
             if self.sent < self.out.len() {
-                // What it took earns the client the time the largest message gives for as much.
-                let earned = MESSAGE_DEADLINE * count as u32 / MAX_DNS_WIRE_LEN as u32;
-                self.taken_by = (self.taken_by + earned).min(now + MESSAGE_DEADLINE);
+                self.taking.moved(count, now);
                 return true;
             }
             self.out = Vec::new();
             self.sent = 0;
-            common.used = Use::at(now);
-            for more in std::mem::take(&mut self.more) {
-                let _ = more.send(());
+            for left in std::mem::take(&mut self.left) {
+                left();
             }
+        } else if common.next != Next::Output {
+            return true;
         }
+        common.used = Use::at(now);
         common.next != Next::Output || self.resume(common, Turn::ORDINARY, engine, cx)
     }
 
@@ -175,14 +175,26 @@ impl Tcp {
         now: Instant,
     ) {
         if self.out.is_empty() {
-            self.taken_by = now + MESSAGE_DEADLINE;
+            self.taking.begin(now);
         }
         let gone = wire.is_empty() && !matches!(then, Then::Done { close: false, .. });
-        if !gone && !self.session.answer(stream, wire, &mut self.out) {
-            self.end(common);
+        let next = if gone {
+            None
+        } else {
+            self.session.answer(stream, wire, &mut self.out)
+        };
+        match next {
+            None => {}
+            Some(Next::End) => self.end(common),
+            Some(next) => {
+                common.next = next;
+                if std::mem::take(&mut self.missed_stop) {
+                    self.session.stop(&mut self.out);
+                }
+            }
         }
         match then {
-            Then::More(more) => self.more.push(more),
+            Then::More(left) => self.left.push(left),
             Then::Done { paid, close } => {
                 common.in_flight.end(paid);
                 if close {
@@ -195,24 +207,13 @@ impl Tcp {
     /// The listener has stopped.
     pub(super) fn stop(&mut self, common: &Common, now: Instant) {
         if self.out.is_empty() {
-            self.taken_by = now + MESSAGE_DEADLINE;
+            self.taking.begin(now);
         }
-        if common.next != Next::End {
+        if common.next == Next::End {
+            self.missed_stop = true;
+        } else {
             self.session.stop(&mut self.out);
         }
-    }
-
-    pub(super) fn leave(mut self, common: Common, cx: &Context<'_>) {
-        // The poller may watch the socket for as long as whoever takes it holds it.
-        if let Err(error) = self.watch.end(cx.poller, &self.stream) {
-            common.listener.record("watch", None, &error);
-            return;
-        }
-        self.session.leave(Left {
-            stream: self.stream,
-            unread: self.unread,
-            place: Place::new(common.place, &common.listener),
-        });
     }
 
     /// The connection closes once the queries asked on it have ended.
@@ -221,9 +222,13 @@ impl Tcp {
         self.unread = Vec::new();
     }
 
-    pub(super) fn on_due(&mut self) -> bool {
-        self.cut = Some(ErrorKind::TimedOut);
-        false
+    pub(super) fn on_due(&mut self, common: &mut Common, drained: bool) -> bool {
+        if drained {
+            self.end(common);
+        } else {
+            self.cut = Some(ErrorKind::TimedOut);
+        }
+        drained
     }
 
     /// Lets the session have the last word. A client that was told to leave cut nothing short.
@@ -242,7 +247,7 @@ impl Tcp {
             Next::Output => Some(Interest::Write),
             Next::Input => Some(Interest::Read),
             Next::End if common.in_flight.count == 0 => return false,
-            Next::Room | Next::Handshake | Next::Leave | Next::End => None,
+            Next::Room | Next::Handshake | Next::End => None,
         };
         let held = self.unread.capacity() + self.out.capacity() + self.session.held();
         if !common.pay(held, cx) {
@@ -263,8 +268,8 @@ impl Tcp {
 
     /// When the connection closes should nothing happen on it. None while it waits for the server.
     pub(super) fn due(&self, common: &Common, idle: Option<Duration>) -> Option<Instant> {
-        if !self.out.is_empty() {
-            return Some(self.taken_by);
+        if !self.out.is_empty() || common.next == Next::Output {
+            return self.taking.by();
         }
         if !matches!(common.next, Next::Input | Next::Handshake) {
             return None;

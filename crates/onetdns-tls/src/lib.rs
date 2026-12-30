@@ -19,7 +19,6 @@ pub mod negotiate;
 pub mod record;
 pub mod revoke;
 pub mod session;
-pub mod shared;
 pub mod sys;
 #[cfg(test)]
 #[path = "../tests/unit/testing.rs"]
@@ -48,7 +47,6 @@ pub use negotiate::KeyExchangePolicy;
 pub use record::{ContentType, RecordReader, TlsRecord, MAX_FRAGMENT};
 pub use revoke::{build_ocsp_request, check_ocsp_response, Crl, RevocationStatus};
 pub use session::{ResumptionState, Ticketer, TlsSession};
-pub use shared::SharedTlsStream;
 pub use trust::{verify_chain, verify_client_chain, TrustStore};
 pub use wire::{Reader, Writer};
 pub use x509::X509;

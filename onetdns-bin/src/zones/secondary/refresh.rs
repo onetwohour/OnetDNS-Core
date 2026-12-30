@@ -3,7 +3,6 @@
 mod schedule;
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -12,6 +11,7 @@ use onetdns_authority::budget::SOURCE_BYTES;
 use onetdns_authority::{Zone, ZoneStore};
 use onetdns_config::Config;
 use onetdns_core::poll::{AsSocket, Interest, PollSet, Waker};
+use onetdns_core::signal::{Signal, RESUME_LAG};
 use onetdns_core::{unix_now, uptime, Clocks, MutexExt, SnapshotCell};
 use onetdns_proto::{Name, RData, Soa};
 
@@ -29,7 +29,7 @@ use super::{
     XferRole, SOA_TIMEOUT,
 };
 use crate::native;
-use crate::threads::{ReadyThread, Sleeper, SHUTDOWN_POLL};
+use crate::threads::ReadyThread;
 use crate::zones::notify::NotifySender;
 use crate::zones::tsig::TsigKeys;
 use crate::zones::{
@@ -362,7 +362,7 @@ impl StagedRefresh {
         self,
         zones: &ZoneState,
         kick: Arc<native::NotifyKick>,
-        stop: Arc<AtomicBool>,
+        stop: Arc<Signal>,
     ) -> Option<std::thread::JoinHandle<()>> {
         let (refresh, thread) = self.take_over(zones);
         (refresh.schedule.len() > 0).then(|| thread.start(move || refresh.run(&kick, &stop)))
@@ -443,7 +443,7 @@ fn configured_entries(cfg: &Config) -> Vec<XferEntry> {
 }
 
 impl Refresh {
-    fn run(mut self, kick: &native::NotifyKick, shutdown: &AtomicBool) {
+    fn run(mut self, kick: &native::NotifyKick, shutdown: &Signal) {
         onetdns_core::info!(
             event = "authority.secondary_refresh_started",
             zones = self.schedule.len(),
@@ -451,11 +451,10 @@ impl Refresh {
             admission_max_in_flight = SECONDARY_XFR_ADMISSION_MAX_IN_FLIGHT,
             "Started secondary zone refresh with bounded parallelism"
         );
-        let _sleeper = Sleeper::polling(&self.waker, &[shutdown]);
         self.save_relocated();
-        while !shutdown.load(Ordering::Relaxed) {
+        while !shutdown.is_raised() {
             self.round(kick);
-            self.wait();
+            self.wait(shutdown);
         }
         for transfer in std::mem::take(&mut self.active) {
             let _ = transfer.handle.join();
@@ -740,7 +739,10 @@ impl Refresh {
 
     /// Sleeps until an answer, transfer bytes, NOTIFY, or a parser ending wakes it, or until the
     /// next timer: a zone comes due or expires, or a query or connection runs out of time.
-    fn wait(&mut self) {
+    fn wait(&mut self, shutdown: &Signal) {
+        let Ok(stop) = shutdown.socket() else {
+            return;
+        };
         let now = Instant::now();
         let since_boot = uptime();
         let timers = [self.prober.wake_at(), self.admission.wake_at()]
@@ -751,11 +753,10 @@ impl Refresh {
             .schedule
             .wake_at()
             .map(|at| Duration::from_secs(at).saturating_sub(since_boot));
-        // The schedule counts time suspended and a wait does not, and each round follows the wall
-        // clock, so no wait outlasts the poll interval.
-        let timeout = timers.chain(schedule).fold(SHUTDOWN_POLL, Duration::min);
+        let timeout = timers.chain(schedule).fold(RESUME_LAG, Duration::min);
         let probes = self.prober.sockets().map(|socket| socket as &dyn AsSocket);
-        let watched = std::iter::once(self.waker.socket() as &dyn AsSocket)
+        let watched = [self.waker.socket() as &dyn AsSocket, stop]
+            .into_iter()
             .chain(probes)
             .map(|socket| (socket, Interest::Read))
             .chain(self.admission.watched());

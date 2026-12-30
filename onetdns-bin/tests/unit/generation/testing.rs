@@ -1,24 +1,52 @@
 //! A generation serving in its own thread, and the query handler a generation builds, for tests.
 
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use onetdns_config::Config;
+use onetdns_core::signal::Signal;
 use onetdns_core::{MutexExt, SnapshotCell};
 
 use super::{control_proxy_policy, hot_apply, serve, Generation, Parts, ServeShared, StartFile};
 use crate::error::BoxResult;
+use crate::transport::doh::DashboardAt;
 use crate::zones::ZoneState;
+
+pub(super) fn control_request(addr: SocketAddr, method: &str, path: &str, body: &str) -> String {
+    use std::io::{Read, Write};
+    let content_type = match path {
+        "/v1/config/apply" | "/v1/config/diff" | "/v1/config/validate" => "application/toml",
+        _ => "application/json",
+    };
+    let mut stream = std::net::TcpStream::connect(addr).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .unwrap();
+    write!(
+        stream,
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\n\
+             Authorization: Bearer hot-apply-test-token-0123456789\r\n\
+             Content-Type: {content_type}\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    response
+}
 
 /// Dropping it stops the generation and waits for it, so its files are closed even when an
 /// assertion failed. A generation that reloads leaves its dashboard to the next one; with none
-/// following, dropping retires it, as the generation loop does.
+/// following, dropping closes it, as the generation loop does.
 pub(super) struct Running {
     shared: ServeShared,
     ready: Arc<AtomicBool>,
-    stop: Arc<AtomicBool>,
+    stop: Arc<Signal>,
     thread: Option<JoinHandle<BoxResult<bool>>>,
 }
 
@@ -31,7 +59,7 @@ impl Running {
         shared: ServeShared,
     ) -> Self {
         let ready = Arc::new(AtomicBool::new(false));
-        let stop = Arc::new(AtomicBool::new(false));
+        let stop = Arc::<Signal>::default();
         let thread = {
             let (shared, ready, stop) = (shared.clone(), ready.clone(), stop.clone());
             std::thread::spawn(move || {
@@ -83,7 +111,7 @@ impl Running {
 
     /// Asks the generation to stop without waiting for it.
     pub(super) fn ask_to_stop(&self) {
-        crate::threads::raise(&self.stop);
+        self.stop.raise();
     }
 
     /// Stops the generation and returns what `serve` returned.
@@ -105,7 +133,7 @@ impl Drop for Running {
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
-        self.shared.control_jobs.retire_all();
+        self.shared.control.close();
     }
 }
 
@@ -115,7 +143,7 @@ pub(crate) struct QueryHandler {
     server: Arc<crate::native::NativeServer>,
     parts: Parts,
     generation: Generation,
-    _shared: ServeShared,
+    shared: ServeShared,
 }
 
 impl QueryHandler {
@@ -132,8 +160,17 @@ impl QueryHandler {
             server,
             parts,
             generation,
-            _shared: shared,
+            shared,
         }
+    }
+
+    /// Starts the management API too. What the DoH listener on `addr` serves of it.
+    pub(crate) fn dashboard_at(&mut self, addr: SocketAddr) -> DashboardAt {
+        let control = self.generation.start_control(&self.shared, &self.parts);
+        control
+            .expect("the management API starts")
+            .dashboard
+            .at(addr)
     }
 
     pub(crate) fn server(&self) -> &crate::native::NativeServer {

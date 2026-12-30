@@ -1,7 +1,6 @@
 //! Builds DHCP, RA and PXE services from config, and syncs leases with the control API and the
 //! cluster.
 
-use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
@@ -9,12 +8,13 @@ use onetdns_config::Config;
 use onetdns_control::ChangeError;
 use onetdns_core::fs::read_text_limited;
 use onetdns_core::mac::MacText;
+use onetdns_core::signal::Signal;
 use onetdns_core::{from_hex, MutexExt};
 use onetdns_edge::dnr::Instance;
 use onetdns_edge::{dhcp, dhcp6, ra, tftp};
 
 use crate::atomic_file::atomic_write;
-use crate::threads::{JobGroup, JobGroupLock, Sleeper};
+use crate::threads::{JobGroup, JobGroupLock};
 use crate::{os::mac, transport::dnr};
 
 mod lease_sync;
@@ -667,7 +667,8 @@ pub(crate) fn start_edge_services(
     if let Some(pool) = kept.filter(|_| dhcp6_stopped) {
         pool.lock_recover().lend_lease_file();
     }
-    let announce = Arc::new(AtomicBool::new(true));
+    let announce = Arc::<Signal>::default();
+    announce.raise();
     reconcile_edge_services(cfg, services, dhcp_slot, dhcp6_slot, mac_cache, &announce)
 }
 
@@ -675,14 +676,14 @@ pub(crate) fn start_edge_services(
 /// the others to start, and the call fails naming each; the caller undoes it with an
 /// [`EdgeRollback`] kept before. A port is never reopened before the previous thread ends, and a
 /// pool that stays enabled is kept, so the control API and the DNS layer see the same pool. Router
-/// advertisements it starts send nothing before `announce` is set.
+/// advertisements it starts send nothing before `announce` is raised.
 pub(crate) fn reconcile_edge_services(
     cfg: &Config,
     services: &JobGroup,
     dhcp_slot: &Arc<Mutex<Option<Arc<Mutex<dhcp::LeasePool>>>>>,
     dhcp6_slot: &Arc<Mutex<Option<Arc<Mutex<dhcp6::Lease6Pool>>>>>,
     mac_cache: &crate::os::mac::MacCache,
-    announce: &Arc<AtomicBool>,
+    announce: &Arc<Signal>,
 ) -> Result<(), String> {
     let wanted = edge_service_keys(cfg);
     let mut running = services.lock();
@@ -766,7 +767,8 @@ impl EdgeRollback {
         if let Some(pool) = self.dhcp6 {
             dhcp6_slot.lock_recover().get_or_insert(pool);
         }
-        let announce = Arc::new(AtomicBool::new(true));
+        let announce = Arc::<Signal>::default();
+        announce.raise();
         reconcile_edge_services(
             previous, services, dhcp_slot, dhcp6_slot, mac_cache, &announce,
         )
@@ -778,14 +780,14 @@ impl EdgeRollback {
 fn start_missing(
     running: &mut JobGroupLock<'_>,
     wanted: Vec<String>,
-    mut start: impl FnMut(&str, &Arc<AtomicBool>) -> Result<Option<JoinHandle<()>>, String>,
+    mut start: impl FnMut(&str, &Arc<Signal>) -> Result<Option<JoinHandle<()>>, String>,
 ) -> Result<(), String> {
     let mut failed = Vec::new();
     for key in wanted {
         if running.contains(&key) {
             continue;
         }
-        let stop = Arc::new(AtomicBool::new(false));
+        let stop = Arc::<Signal>::default();
         let kind = key.split(':').next().unwrap_or("");
         match start(kind, &stop) {
             Ok(Some(thread)) => {
@@ -804,7 +806,7 @@ fn start_missing(
     }
 }
 
-fn start_tftp(cfg: &Config, root: &str, stop: Arc<AtomicBool>) -> std::io::Result<JoinHandle<()>> {
+fn start_tftp(cfg: &Config, root: &str, stop: Arc<Signal>) -> std::io::Result<JoinHandle<()>> {
     let server = tftp::Server::open(
         std::path::Path::new(root),
         cfg.tftp_listen,
@@ -814,10 +816,7 @@ fn start_tftp(cfg: &Config, root: &str, stop: Arc<AtomicBool>) -> std::io::Resul
         cfg.tftp_allow_overwrite,
     )?;
     let thread = std::thread::Builder::new().name("tftp".into());
-    thread.spawn(move || {
-        let _sleeper = Sleeper::polling(server.waker(), &[&stop]);
-        server.run(&stop);
-    })
+    thread.spawn(move || server.run(&stop))
 }
 
 /// `None` when the service has nothing to do.
@@ -827,8 +826,8 @@ fn start_edge_service(
     dhcp_slot: &Arc<Mutex<Option<Arc<Mutex<dhcp::LeasePool>>>>>,
     dhcp6_slot: &Arc<Mutex<Option<Arc<Mutex<dhcp6::Lease6Pool>>>>>,
     mac_cache: &crate::os::mac::MacCache,
-    stop: &Arc<AtomicBool>,
-    announce: &Arc<AtomicBool>,
+    stop: &Arc<Signal>,
+    announce: &Arc<Signal>,
 ) -> Result<Option<JoinHandle<()>>, String> {
     let thread = match kind {
         "dhcp4" => {

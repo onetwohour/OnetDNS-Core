@@ -38,6 +38,7 @@ pub(crate) use zonemd::{zonemd_ok, ZonemdPolicy};
 use std::sync::{Arc, Mutex};
 
 use onetdns_config::Config;
+use onetdns_core::signal::Signal;
 use onetdns_core::MutexExt;
 
 use crate::config::{ConfigWriteGuard, StagedRestart, Start};
@@ -165,7 +166,7 @@ impl ZoneState {
         cfg: &Config,
         config_path: Option<&std::path::Path>,
         tsig_keys: &tsig::TsigKeys,
-        shutdown: &Arc<std::sync::atomic::AtomicBool>,
+        shutdown: &Arc<Signal>,
         service_cleanup: &ServiceCleanup,
     ) -> BoxResult<Self> {
         let signers = cfg

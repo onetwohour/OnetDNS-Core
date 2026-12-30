@@ -7,12 +7,12 @@ use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufReader, Read, Seek};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use onetdns_config::Config;
 use onetdns_core::fs::unnamed_copy;
+use onetdns_core::signal::Signal;
 use onetdns_core::{unix_now, MutexExt, SnapshotCell, Uptime};
 use onetdns_filter::presets::{PARENTAL_LISTS, SAFE_BROWSING_LISTS};
 use onetdns_filter::MAX_LIST_BYTES;
@@ -385,7 +385,7 @@ pub(crate) struct Claim {
 
 impl Claim {
     /// Downloads the list without saving it, or learns that its copy is still current.
-    fn fetch(&self, stop: &Arc<AtomicBool>) -> Result<Download, String> {
+    fn fetch(&self, stop: &Arc<Signal>) -> Result<Download, String> {
         let sent = self.validators();
         let response = sent
             .apply(onetdns_http::get(&self.source.url, Some(DOWNLOAD_TIMEOUT)))
@@ -500,13 +500,13 @@ impl Claim {
     pub(crate) fn refresh(
         &self,
         builds: &FilterBuilds,
-        stop: &Arc<AtomicBool>,
+        stop: &Arc<Signal>,
     ) -> Result<bool, String> {
         let result = self
             .fetch(stop)
             .and_then(|download| self.commit(&builds.idle_turn(), download));
         match &result {
-            Err(error) if !stop.load(Ordering::Relaxed) => self.fail(error),
+            Err(error) if !stop.is_raised() => self.fail(error),
             _ => {}
         }
         result

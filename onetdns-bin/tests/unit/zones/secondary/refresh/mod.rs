@@ -270,7 +270,7 @@ fn eight_stalled_secondaries_do_not_block_another_zone_refresh() {
         .secondary
         .push(secondary("fast-secondary.test", fast_addr));
     let zones = serving(onetdns_authority::ZoneStore::from_iter(zones));
-    let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let shutdown = Arc::<Signal>::default();
     let kick = Arc::new(native::NotifyKick::default());
     let started = std::time::Instant::now();
     let coordinator = spawn_secondary_refresh_with_timeout(
@@ -289,7 +289,7 @@ fn eight_stalled_secondaries_do_not_block_another_zone_refresh() {
         observed.duration_since(started) < Duration::from_millis(750),
         "8개 느린 primary의 1.5초 대기가 정상 영역의 SOA 확인을 막았습니다"
     );
-    crate::threads::raise(&shutdown);
+    shutdown.raise();
     coordinator.join().unwrap();
     for server in slow_servers {
         server.join().unwrap();
@@ -318,7 +318,7 @@ fn the_running_task_checks_a_notified_zone_at_once() {
         primary_port: Some(address.port()),
         tsig_key: None,
     });
-    let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let shutdown = Arc::<Signal>::default();
     let kick = Arc::new(native::NotifyKick::default());
     let coordinator = spawn_secondary_refresh_with_timeout(
         &config,
@@ -334,7 +334,7 @@ fn the_running_task_checks_a_notified_zone_at_once() {
     observed_rx.recv_timeout(Duration::from_secs(5)).unwrap();
     kick.push(&zone_name("notified.test"));
     let asked = observed_rx.recv_timeout(Duration::from_secs(5));
-    crate::threads::raise(&shutdown);
+    shutdown.raise();
     coordinator.join().unwrap();
     assert!(
         asked.is_ok(),
@@ -566,7 +566,7 @@ fn secondary_nonblocking_xfr_preserves_multi_frame_tsig_chain() {
 
     let zones = serving(zones);
     let store = zones.store.clone();
-    let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let shutdown = Arc::<Signal>::default();
     let kick = Arc::new(native::NotifyKick::default());
     let coordinator = spawn_secondary_refresh_with_timeout(
         &config,
@@ -607,7 +607,7 @@ fn secondary_nonblocking_xfr_preserves_multi_frame_tsig_chain() {
         120
     );
 
-    crate::threads::raise(&shutdown);
+    shutdown.raise();
     coordinator.join().unwrap();
     server.join().unwrap();
 }
@@ -655,7 +655,7 @@ fn primaries_that_stall_after_the_first_frame_release_their_parser_slot() {
 
     let zones = serving(onetdns_authority::ZoneStore::from_iter(zones));
     let store = zones.store.clone();
-    let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let shutdown = Arc::<Signal>::default();
     let kick = Arc::new(native::NotifyKick::default());
     let started = std::time::Instant::now();
     let coordinator = spawn_secondary_refresh_with_timeout(
@@ -696,7 +696,7 @@ fn primaries_that_stall_after_the_first_frame_release_their_parser_slot() {
         "정상 영역은 stalled 원본의 2초 idle timeout 전에 수렴해야 합니다"
     );
 
-    crate::threads::raise(&shutdown);
+    shutdown.raise();
     coordinator.join().unwrap();
     for server in servers {
         server.join().unwrap();
@@ -726,7 +726,7 @@ fn secondary_recovers_from_an_ixfr_only_notimp_primary() {
 
     let zones = serving(zones);
     let store = zones.store.clone();
-    let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let shutdown = Arc::<Signal>::default();
     let coordinator = spawn_secondary_refresh_with_timeout(
         &config,
         Default::default(),
@@ -766,7 +766,7 @@ fn secondary_recovers_from_an_ixfr_only_notimp_primary() {
         std::thread::sleep(Duration::from_millis(5));
     }
 
-    crate::threads::raise(&shutdown);
+    shutdown.raise();
     let _ = coordinator.join();
     let _ = server.join();
 }
@@ -801,7 +801,7 @@ fn eight_tcp_stalled_secondaries_do_not_consume_xfr_workers() {
 
     let zones = serving(onetdns_authority::ZoneStore::from_iter(zones));
     let store = zones.store.clone();
-    let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let shutdown = Arc::<Signal>::default();
     let kick = Arc::new(native::NotifyKick::default());
     let started = std::time::Instant::now();
     let coordinator = spawn_secondary_refresh_with_timeout(
@@ -842,7 +842,7 @@ fn eight_tcp_stalled_secondaries_do_not_consume_xfr_workers() {
         std::thread::sleep(Duration::from_millis(5));
     }
 
-    crate::threads::raise(&shutdown);
+    shutdown.raise();
     coordinator.join().unwrap();
     for server in servers {
         server.join().unwrap();
@@ -922,7 +922,7 @@ fn spawn_secondary_refresh_with_timeout(
     tsig_keys: TsigKeys,
     zones: &ZoneState,
     kick: Arc<native::NotifyKick>,
-    shutdown: Arc<AtomicBool>,
+    shutdown: Arc<Signal>,
     timeout: Duration,
 ) -> std::io::Result<Option<std::thread::JoinHandle<()>>> {
     let zonemd = ZonemdPolicy::of(cfg);

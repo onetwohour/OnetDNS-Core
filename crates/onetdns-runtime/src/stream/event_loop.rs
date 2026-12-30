@@ -571,14 +571,8 @@ impl<'a> Loop<'a> {
         let route = connection.route();
         let (input, cx) = (&mut self.input, &mut self.cx);
         let served = catch_request(move || {
-            if act(&mut connection, input, engine, cx) {
-                if connection.waits_for(Next::Leave) {
-                    connection.leave(cx);
-                    return None;
-                }
-                if connection.settle(cx) {
-                    return Some(connection);
-                }
+            if act(&mut connection, input, engine, cx) && connection.settle(cx) {
+                return Some(connection);
             }
             connection.close(cx);
             None

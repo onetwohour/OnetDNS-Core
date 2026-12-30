@@ -4,6 +4,7 @@ use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::thread;
 
+use onetdns_core::pace::MESSAGE_DEADLINE;
 use onetdns_core::test_sockets::deadline_accept;
 
 use crate::server::testing::{answer, base64url_encode, h1_request};
@@ -503,11 +504,9 @@ impl Later {
     }
 }
 
-const PATIENCE: Duration = Duration::from_secs(10);
-
 #[test]
 fn a_query_without_room_is_asked_again_and_answered_later() {
-    let (mut h1, now) = (H1::new(PATIENCE), Instant::now());
+    let (mut h1, now) = (H1::default(), Instant::now());
     let mut site = Later::new();
     site.room = false;
     let mut out = Vec::new();
@@ -529,7 +528,7 @@ fn a_query_without_room_is_asked_again_and_answered_later() {
 
 #[test]
 fn a_head_is_read_once_while_its_body_comes() {
-    let (mut h1, mut site) = (H1::new(PATIENCE), Later::new());
+    let (mut h1, mut site) = (H1::default(), Later::new());
     let post = ANSWERED_AND_REFUSED[0];
     for (left, need, read) in [
         (2, Need::Input, true),
@@ -548,7 +547,7 @@ fn a_head_is_read_once_while_its_body_comes() {
 
 #[test]
 fn an_errand_is_answered_as_it_comes() {
-    let mut h1 = H1::new(PATIENCE);
+    let mut h1 = H1::default();
     let mut site = Later::new();
     let get = b"GET /.well-known/odohconfigs HTTP/1.1\r\nHost: dns.test\r\n\r\n";
     let mut out = Vec::new();
@@ -560,7 +559,7 @@ fn an_errand_is_answered_as_it_comes() {
     let mut plain = Later::new();
     plain.oblivious = false;
     out.clear();
-    H1::new(PATIENCE).receive(get, &mut plain, Instant::now(), &mut out);
+    H1::default().receive(get, &mut plain, Instant::now(), &mut out);
     assert!(out.starts_with(b"HTTP/1.1 404 "));
     assert_eq!(plain.asked, 0, "맡을 서비스가 없는 요청을 넘겼습니다");
 }
@@ -568,7 +567,7 @@ fn an_errand_is_answered_as_it_comes() {
 #[test]
 /// Bytes earn time, so a request that trickles in ends, and a head alone starts the clock.
 fn a_request_must_arrive_at_the_pace_of_a_dns_message() {
-    let (mut h1, start) = (H1::new(PATIENCE), Instant::now());
+    let (mut h1, start) = (H1::default(), Instant::now());
     let mut site = Later::new();
     let mut out = Vec::new();
     let mut receive = |h1: &mut H1, input: &[u8], now| {
@@ -577,8 +576,11 @@ fn a_request_must_arrive_at_the_pace_of_a_dns_message() {
     };
     assert_eq!(receive(&mut h1, b"", start), None);
     let head = b"GET / HTTP/1.1\r\nHost: ";
-    assert_eq!(receive(&mut h1, &head[..4], start), Some(PATIENCE));
-    let later = start + PATIENCE / 2;
-    let earned = PATIENCE * (head.len() - 4) as u32 / MAX_DNS_MESSAGE as u32;
-    assert_eq!(receive(&mut h1, head, later), Some(PATIENCE + earned));
+    assert_eq!(receive(&mut h1, &head[..4], start), Some(MESSAGE_DEADLINE));
+    let later = start + MESSAGE_DEADLINE / 2;
+    let earned = MESSAGE_DEADLINE * (head.len() - 4) as u32 / MAX_DNS_MESSAGE as u32;
+    assert_eq!(
+        receive(&mut h1, head, later),
+        Some(MESSAGE_DEADLINE + earned)
+    );
 }

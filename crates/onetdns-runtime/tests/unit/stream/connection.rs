@@ -5,7 +5,7 @@ use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 
 use onetdns_core::admission::Socket;
-use onetdns_core::tcp::DRAIN_IDLE;
+use onetdns_core::tcp::{DRAIN_IDLE, DRAIN_LIMIT};
 use onetdns_core::workers::Pool;
 use onetdns_core::IpNet;
 use onetdns_proto::wire::MAX_DNS_WIRE_LEN;
@@ -67,6 +67,10 @@ impl Driven<'_, '_> {
     fn due(&self) -> Option<Instant> {
         self.connection.due(Some(IDLE))
     }
+
+    fn on_due(&mut self) -> bool {
+        self.connection.on_due(&mut [], self.engine, self.cx)
+    }
 }
 
 fn driven(trusted_proxies: Option<Vec<IpNet>>, test: impl FnOnce(Driven<'_, '_>)) {
@@ -80,8 +84,8 @@ fn driven_by(service: impl Service, test: impl FnOnce(Driven<'_, '_>)) {
     let now = Now::read();
     let connections = Arc::new(ConnectionLimiter::new(|| 1, || usize::MAX));
     let session = service.open(peer).unwrap();
-    let [open, left] = [(); 2].map(|()| mpsc::channel().0);
-    let listener = Listener::new(service.transport(), service.idle_timeout(), open, left);
+    let open = mpsc::channel().0;
+    let listener = Listener::new(service.name(), service.idle_timeout(), open);
     let accepted = Accepted {
         stream,
         peer,
@@ -260,13 +264,54 @@ fn what_the_socket_has_no_room_for_gets_a_deadline() {
 }
 
 #[test]
+fn a_client_that_takes_no_more_of_an_answer_gets_a_deadline() {
+    driven_by(Commands::default(), |mut driven| {
+        assert!(driven.read(b"p", 1));
+        let then = Then::Done {
+            paid: 1_000,
+            close: false,
+        };
+        driven.connection.answer(5, b"parts", then, driven.at(2));
+        driven.tcp().out.clear();
+        assert_eq!(driven.due(), Some(driven.at(2) + MESSAGE_DEADLINE));
+        assert!(driven.send(3));
+        assert!(driven.tcp().out.is_empty());
+        assert_eq!(driven.due(), Some(driven.at(3) + MESSAGE_DEADLINE));
+        assert!(driven.send(4));
+        assert_eq!(driven.due(), Some(driven.at(4) + IDLE), "모두 보낸 뒤");
+    });
+}
+
+#[test]
+fn a_stopped_connection_takes_no_more_input_but_sends_its_answers() {
+    driven_by(Commands::default(), |mut driven| {
+        assert!(driven.read(b"pd", 1));
+        let stopped = &driven.connection.common.listener.stopped;
+        stopped.set(driven.at(1)).unwrap();
+        let last = driven.at(1) + DRAIN_LIMIT;
+        driven.cx.now.instant = last;
+        assert!(driven.on_due(), "답을 기다리는 질의가 있음");
+        assert_eq!(driven.connection.common.next, Next::End);
+        assert_eq!(driven.due(), None);
+
+        let then = Then::Done {
+            paid: 1_000,
+            close: false,
+        };
+        driven.connection.answer(5, b"parts", then, last);
+        assert_eq!(driven.connection.common.next, Next::Output);
+        assert_eq!(driven.due(), Some(last + MESSAGE_DEADLINE));
+        assert!(!driven.on_due(), "받아 가지 않는 클라이언트를 기다립니다");
+    });
+}
+
+#[test]
 fn a_client_earns_time_with_the_answers_it_takes() {
     driven(None, |mut driven| {
         driven.tcp().stream.set_nonblocking(true).unwrap();
-        let (more, _left) = mpsc::channel();
         let mut waiting = 0;
         while waiting < 10 {
-            let (then, now) = (Then::More(more.clone()), driven.at(0));
+            let (then, now) = (Then::More(Box::new(|| {})), driven.at(0));
             driven.connection.answer(0, &[0; 60_000], then, now);
             assert!(driven.send(0));
             waiting += usize::from(!driven.tcp().out.is_empty());
@@ -312,7 +357,7 @@ fn a_connection_closes_when_there_is_no_memory_for_what_it_holds() {
             assert!(shares[1].resize(0, 1));
             assert_eq!(driven.read(input, 1), stays, "{held}");
 
-            let then = Then::More(mpsc::channel().0);
+            let then = Then::More(Box::new(|| {}));
             driven.connection.answer(0, &[0; 100], then, driven.at(1));
             assert!(!driven.connection.settle(driven.cx), "보내지 못한 답");
         });
@@ -360,7 +405,7 @@ fn what_the_pool_cannot_take_costs_no_memory() {
 #[test]
 fn a_connection_goes_on_only_once_its_output_has_left() {
     driven(None, |mut driven| {
-        let all = [Next::Room, Next::Handshake, Next::Leave];
+        let all = [Next::Room, Next::Handshake];
         for next in all {
             driven.connection.common.next = next;
             for (out, goes_on) in [(&b"rest"[..], false), (b"", true)] {
@@ -396,6 +441,26 @@ fn a_connection_that_has_ended_keeps_no_input_and_hears_of_no_stop() {
         driven.connection.stop(at);
         assert!(driven.tcp().out.is_empty());
     });
+}
+
+#[test]
+fn a_session_that_goes_on_hears_of_the_stop_it_missed() {
+    for (stopped, out) in [(false, &b"part"[..]), (true, b"partstop")] {
+        driven_by(Commands::default(), |mut driven| {
+            assert!(driven.read(b"px", 1));
+            let at = driven.at(2);
+            if stopped {
+                driven.connection.stop(at);
+            }
+            assert!(driven.tcp().out.is_empty());
+            let then = Then::More(Box::new(|| {}));
+            driven.connection.answer(5, b"parts", then, at);
+            assert_eq!(driven.tcp().out, out);
+            let then = Then::More(Box::new(|| {}));
+            driven.connection.answer(5, b"parts", then, at);
+            assert_eq!(driven.tcp().out, [out, b"part"].concat());
+        });
+    }
 }
 
 #[test]

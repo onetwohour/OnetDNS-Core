@@ -1,13 +1,14 @@
 //! A listener for one encrypted protocol, and clients for it.
 
+use std::borrow::Borrow;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use onetdns_core::poll::Poller;
-use onetdns_core::udp::RecvWait;
+use onetdns_core::poll::{readable, Poller};
+use onetdns_core::tcp::DeadlineTcp;
 use onetdns_core::{test_alloc, udp, upstream, BlockResponse, MutexExt, SnapshotCell};
 use onetdns_filter::{build_from_str, SharedFilter};
 use onetdns_forward::Forwarder;
@@ -62,9 +63,9 @@ pub(super) fn certificate() -> ServerConfig {
     ServerConfig::from_pkcs8(certs[0].clone(), &key).unwrap()
 }
 
-pub(super) fn listen_with(
+pub(super) fn listen_with<P: Protocol>(
     tls: ServerConfig,
-    protocol: impl Protocol,
+    protocol: impl FnOnce(Arc<NativeServer>) -> P,
     handler: Arc<NativeServer>,
 ) -> StreamListener {
     listen_to(tls_service(tls, protocol, handler.clone()), handler)
@@ -72,14 +73,11 @@ pub(super) fn listen_with(
 
 pub(super) fn tls_service<P: Protocol>(
     tls: ServerConfig,
-    protocol: P,
+    protocol: impl FnOnce(Arc<NativeServer>) -> P,
     handler: Arc<NativeServer>,
 ) -> TlsService<P> {
-    TlsService {
-        tls: Arc::new(SnapshotCell::new(Arc::new(tls))),
-        handler,
-        protocol: Arc::new(protocol),
-    }
+    let tls = Arc::new(SnapshotCell::new(Arc::new(tls)));
+    TlsService::new(tls, protocol(handler))
 }
 
 /// Takes as many queries as it has room for, and answers each with the query itself unless the
@@ -126,9 +124,9 @@ impl Lane for TakingLane<'_> {
 }
 
 /// A session of `protocol` whose queries go to `lane`.
-pub(super) fn session_with(
+pub(super) fn session_with<P: Protocol>(
     tls: ServerConfig,
-    protocol: impl Protocol,
+    protocol: impl FnOnce(Arc<NativeServer>) -> P,
     lane: Arc<dyn Handler>,
 ) -> TestSession {
     TestSession::open(&tls_service(tls, protocol, handler()), lane).unwrap()
@@ -188,7 +186,10 @@ pub(super) fn memory_per_connection<C>(
         // macOS has only the first.
         let host = if cfg!(target_os = "macos") { 1 } else { host };
         let source = ([127, 0, 0, host], 0).into();
-        let stream = upstream::connect(weighed.addr(), source, Duration::from_secs(10)).unwrap();
+        let stream = upstream::start_connect(weighed.addr(), source).unwrap();
+        let connected = DeadlineTcp::connecting(stream, Instant::now() + WAIT).unwrap();
+        let stream: &TcpStream = connected.get_ref().borrow();
+        stream.set_nonblocking(false).unwrap();
         rest(patient(stream.try_clone().unwrap()))
     };
     let _first = client(1);
@@ -326,10 +327,11 @@ impl QuicClient {
             let _ = self.socket.send(&datagram);
         }
         // A socket receive timeout on Windows can drop a datagram that arrives as it fires.
-        let wait = RecvWait::new(wait);
-        wait.install(&self.socket).unwrap();
+        if !readable(&self.socket, wait).unwrap() {
+            return false;
+        }
         let mut datagram = [0; 2048];
-        let received = wait.recv(&self.socket, &mut datagram);
+        let received = self.socket.recv(&mut datagram);
         if let Ok(len) = received {
             self.conn.recv_datagram(&mut datagram[..len]).unwrap();
         }
@@ -355,7 +357,10 @@ impl QuicClient {
     }
 }
 
-pub(super) fn listen(protocol: impl Protocol, handler: Arc<NativeServer>) -> StreamListener {
+pub(super) fn listen<P: Protocol>(
+    protocol: impl FnOnce(Arc<NativeServer>) -> P,
+    handler: Arc<NativeServer>,
+) -> StreamListener {
     listen_with(certificate(), protocol, handler)
 }
 

@@ -1,15 +1,13 @@
-//! Threads a generation starts: sleeps that end on their stop signal, groups of jobs stopped
-//! together, and joining them when the generation ends.
+//! Threads a generation starts: groups of jobs stopped together, and joining them when the
+//! generation ends.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{sync_channel, SyncSender};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::thread::{JoinHandle, Thread};
-use std::time::Duration;
+use std::thread::JoinHandle;
 
-use onetdns_core::poll::Waker;
-use onetdns_core::{MutexExt, Uptime};
+use onetdns_core::signal::Signal;
+use onetdns_core::MutexExt;
 
 /// A thread started ahead of its job, so that starting the job cannot fail. Dropped without a job,
 /// it ends.
@@ -40,12 +38,12 @@ impl ReadyThread {
 
 /// Holds every thread a generation started, to stop them together.
 pub(crate) struct ServiceCleanup {
-    shutdown: Arc<AtomicBool>,
+    shutdown: Arc<Signal>,
     threads: Arc<Mutex<Vec<JoinHandle<()>>>>,
 }
 
 impl ServiceCleanup {
-    pub(crate) fn new(shutdown: Arc<AtomicBool>) -> Self {
+    pub(crate) fn new(shutdown: Arc<Signal>) -> Self {
         Self {
             shutdown,
             threads: Arc::new(Mutex::new(Vec::new())),
@@ -63,7 +61,7 @@ impl ServiceCleanup {
     /// Signals shutdown and waits for every thread; otherwise a listener still holding its port
     /// meets the next generation binding the same port.
     pub(crate) fn shutdown_and_join(&self) {
-        raise(&self.shutdown);
+        self.shutdown.raise();
         loop {
             let threads = std::mem::take(&mut *self.threads.lock_recover());
             if threads.is_empty() {
@@ -89,115 +87,12 @@ pub(crate) fn track_service_thread(
     threads.lock_recover().push(thread);
 }
 
-/// Longest a sleeping job waits between looks at its clock and its stop signal: a wait does not
-/// count time suspended, and a signal set without `raise` wakes nothing.
-pub(crate) const SHUTDOWN_POLL: Duration = Duration::from_millis(500);
-
-/// Jobs asleep until a signal, each under the address of a signal it watches.
-static SLEEPERS: Mutex<Vec<(usize, Asleep)>> = Mutex::new(Vec::new());
-
-#[derive(Clone)]
-enum Asleep {
-    Parked(Thread),
-    Polling(Arc<Waker>),
-}
-
-impl Asleep {
-    fn wake(&self) {
-        match self {
-            Asleep::Parked(thread) => thread.unpark(),
-            Asleep::Polling(waker) => waker.wake(),
-        }
-    }
-
-    fn is(&self, other: &Asleep) -> bool {
-        match (self, other) {
-            (Asleep::Parked(a), Asleep::Parked(b)) => a.id() == b.id(),
-            (Asleep::Polling(a), Asleep::Polling(b)) => Arc::ptr_eq(a, b),
-            _ => false,
-        }
-    }
-}
-
-fn id(signal: &AtomicBool) -> usize {
-    signal as *const AtomicBool as usize
-}
-
-/// Sets `signal` and wakes the jobs asleep on it; a signal set any other way never ends
-/// `wait_for_any`. A sleeper registers before it looks at its signals, so it either sees the signal
-/// or is woken.
-pub(crate) fn raise(signal: &AtomicBool) {
-    signal.store(true, Ordering::SeqCst);
-    let id = id(signal);
-    for (_, asleep) in SLEEPERS.lock_recover().iter().filter(|(on, _)| *on == id) {
-        asleep.wake();
-    }
-}
-
-/// A job asleep on its signals while held: `raise` on any of them wakes it.
-pub(crate) struct Sleeper(Asleep);
-
-impl Sleeper {
-    /// For a job that waits on `waker` along with its sockets.
-    pub(crate) fn polling(waker: &Arc<Waker>, signals: &[&AtomicBool]) -> Self {
-        Self::on(signals, Asleep::Polling(waker.clone()))
-    }
-
-    fn parked(signals: &[&AtomicBool]) -> Self {
-        Self::on(signals, Asleep::Parked(std::thread::current()))
-    }
-
-    fn on(signals: &[&AtomicBool], asleep: Asleep) -> Self {
-        let mut sleepers = SLEEPERS.lock_recover();
-        sleepers.extend(signals.iter().map(|signal| (id(signal), asleep.clone())));
-        Self(asleep)
-    }
-}
-
-impl Drop for Sleeper {
-    fn drop(&mut self) {
-        SLEEPERS
-            .lock_recover()
-            .retain(|(_, asleep)| !asleep.is(&self.0));
-    }
-}
-
-/// Waits until one of `signals` is set; their setters must use `raise`.
-pub(crate) fn wait_for_any(signals: &[&AtomicBool]) {
-    let _sleeper = Sleeper::parked(signals);
-    while !signals.iter().any(|signal| signal.load(Ordering::Acquire)) {
-        std::thread::park();
-    }
-}
-
-/// Returns early on shutdown.
-pub(crate) fn sleep_or_shutdown(secs: u64, shutdown: &AtomicBool) -> bool {
-    sleep_or(Duration::from_secs(secs), &[shutdown])
-}
-
-/// Sleeps `time` on the uptime clock, so time spent suspended counts. Returns true as soon as one
-/// of `signals` is set.
-pub(crate) fn sleep_or(time: Duration, signals: &[&AtomicBool]) -> bool {
-    let until = Uptime::now() + time;
-    let _sleeper = Sleeper::parked(signals);
-    loop {
-        if signals.iter().any(|signal| signal.load(Ordering::Relaxed)) {
-            return true;
-        }
-        let left = until.saturating_duration_since(Uptime::now());
-        if left.is_zero() {
-            return false;
-        }
-        std::thread::park_timeout(left.min(SHUTDOWN_POLL));
-    }
-}
-
 /// Background jobs stopped together. A job's stop signal is registered under a key, and its thread
 /// is kept under a name and joined when the job retires, so a job never overlaps the one replacing
-/// it. `retire(name)` stops the keys `name|...`.
+/// it.
 #[derive(Default)]
 pub(crate) struct JobGroup {
-    signals: Mutex<Vec<(String, Arc<AtomicBool>)>>,
+    signals: Mutex<Vec<(String, Arc<Signal>)>>,
     threads: KeptThreads,
 }
 
@@ -216,15 +111,6 @@ impl JobGroup {
         self.threads.keep(name, thread);
     }
 
-    /// Stops the jobs registered as `name|...` and waits for the thread kept as `name`. Returns
-    /// whether any was registered.
-    pub(crate) fn retire(&self, name: &str) -> bool {
-        let prefix = format!("{name}|");
-        let stopped = self.lock().stop_where(|key| key.starts_with(&prefix));
-        self.threads.join(name);
-        !stopped.is_empty()
-    }
-
     /// Stops every job and waits for every thread kept. Nothing stays registered, so starting the
     /// group again starts every job.
     pub(crate) fn retire_all(&self) {
@@ -234,7 +120,7 @@ impl JobGroup {
 
     /// Stops every job without waiting and registers `stop` as the one signal of the jobs that
     /// replace them; `None` only stops.
-    pub(crate) fn replace_all(&self, stop: Option<Arc<AtomicBool>>) {
+    pub(crate) fn replace_all(&self, stop: Option<Arc<Signal>>) {
         let mut jobs = self.lock();
         jobs.stop_where(|_| true);
         if let Some(stop) = stop {
@@ -243,9 +129,9 @@ impl JobGroup {
     }
 
     /// Retires every job, then registers and returns the stop signal for the jobs started next.
-    pub(crate) fn restart(&self) -> Arc<AtomicBool> {
+    pub(crate) fn restart(&self) -> Arc<Signal> {
         self.retire_all();
-        let stop = Arc::new(AtomicBool::new(false));
+        let stop = Arc::<Signal>::default();
         self.replace_all(Some(stop.clone()));
         stop
     }
@@ -253,7 +139,7 @@ impl JobGroup {
 
 /// A [`JobGroup`] with its stop signals locked.
 pub(crate) struct JobGroupLock<'a> {
-    signals: MutexGuard<'a, Vec<(String, Arc<AtomicBool>)>>,
+    signals: MutexGuard<'a, Vec<(String, Arc<Signal>)>>,
     threads: &'a KeptThreads,
 }
 
@@ -262,7 +148,7 @@ impl JobGroupLock<'_> {
         self.signals.iter().any(|(have, _)| have == key)
     }
 
-    pub(crate) fn register(&mut self, key: String, stop: Arc<AtomicBool>) {
+    pub(crate) fn register(&mut self, key: String, stop: Arc<Signal>) {
         self.signals.push((key, stop));
     }
 
@@ -272,7 +158,7 @@ impl JobGroupLock<'_> {
         self.signals.retain(|(key, stop)| {
             let picked = pick(key);
             if picked {
-                raise(stop);
+                stop.raise();
                 stopped.push(key.clone());
             }
             !picked

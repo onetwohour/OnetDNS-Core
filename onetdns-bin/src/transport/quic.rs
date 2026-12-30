@@ -235,8 +235,8 @@ impl<P: Protocol> QuicService<P> {
 }
 
 impl<P: Protocol> DatagramService for QuicService<P> {
-    fn transport(&self) -> Transport {
-        P::TRANSPORT
+    fn name(&self) -> &'static str {
+        P::TRANSPORT.name()
     }
 
     fn datagram_bytes(&self) -> usize {

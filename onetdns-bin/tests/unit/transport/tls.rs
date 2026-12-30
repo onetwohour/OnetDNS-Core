@@ -13,6 +13,7 @@ use onetdns_security::IpAcl;
 use onetdns_tls::{client_handshake, ClientConfig};
 
 use super::*;
+use crate::native::NativeServer;
 use crate::testing::{answer_for, error_count, upstream_answering, wait_until};
 use crate::transport::dot::Dot;
 use crate::transport::testing::{
@@ -151,6 +152,56 @@ fn a_session_that_has_ended_waits_for_nothing() {
     let mut session = session_with(certificate(), Dot, handler());
     assert_eq!(session.receive(&[23, 3, 3, 0, 1, 0]), Next::End);
     assert_eq!(session.session.deadline(), None);
+}
+
+/// Repeats each piece of input, and reads no more until it is answered.
+struct Echo;
+
+impl Session for Echo {
+    fn receive(&mut self, input: &mut [u8], _: &mut Queries<'_>, out: &mut Vec<u8>) -> Received {
+        out.extend_from_slice(input);
+        let (used, next) = (input.len(), Next::End);
+        Received { used, next }
+    }
+
+    fn answer(&mut self, _: u32, _: &[u8], _: &mut Vec<u8>) -> Option<Next> {
+        Some(Next::Input)
+    }
+
+    fn deadline(&self) -> Option<Instant> {
+        None
+    }
+}
+
+struct Echoes;
+
+impl Protocol for Echoes {
+    type Session = Echo;
+
+    const NAME: &'static str = "echo";
+
+    fn ignores(&self, _: IpAddr) -> bool {
+        false
+    }
+
+    fn start(self: &Arc<Self>, _: SocketAddr, _: &TlsConnection) -> Echo {
+        Echo
+    }
+}
+
+#[test]
+fn what_comes_while_a_session_waits_for_its_answer_has_no_deadline() {
+    let mut session = session_with(certificate(), |_| Echoes, handler());
+    let mut client = client_handshake(&mut session, client_config()).unwrap();
+    let records = [b"a", b"b"].map(|data| sealed(&mut client, data)).concat();
+    assert_eq!(session.receive(&records), Next::End);
+    assert_eq!(client.read_app(&mut session).unwrap(), b"a");
+    session.queries.move_to(60);
+    let next = session.session.answer(0, b"", &mut session.out);
+    assert_eq!(next, Some(Next::Input));
+    assert_eq!(session.session.deadline(), None);
+    session.receive(b"");
+    assert_eq!(client.read_app(&mut session).unwrap(), b"b");
 }
 
 #[test]

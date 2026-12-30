@@ -6,15 +6,16 @@ mod rollover;
 pub(crate) use rollover::rollover_restart;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use onetdns_core::fs::read_regular_text;
+use onetdns_core::signal::Signal;
 use onetdns_core::MutexExt;
 use onetdns_dnssec::sign::SignAlgorithm;
 use zeroize::Zeroizing;
 
 use super::{zone_records_without_closing_soa, ZoneState};
 use crate::atomic_file::atomic_write_private;
-use crate::threads::sleep_or_shutdown;
 
 pub(crate) fn zsk_path_for(zc: &onetdns_config::ZoneConfig) -> std::path::PathBuf {
     zc.dnssec_key.clone().unwrap_or_else(|| {
@@ -48,12 +49,12 @@ fn key_algorithm(zc: &onetdns_config::ZoneConfig) -> Result<SignAlgorithm, Strin
 /// Renews the signatures due in the signed zones once a day, before they expire.
 pub(crate) fn spawn_resign_timer(
     zones: ZoneState,
-    shutdown: Arc<std::sync::atomic::AtomicBool>,
+    shutdown: Arc<Signal>,
 ) -> std::io::Result<std::thread::JoinHandle<()>> {
     std::thread::Builder::new()
         .name("dnssec-resign".into())
         .spawn(move || {
-            while !sleep_or_shutdown(86_400, &shutdown) {
+            while !shutdown.sleep(Duration::from_secs(86_400)) {
                 resign_zones(&zones);
             }
         })

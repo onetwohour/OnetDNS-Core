@@ -1,35 +1,21 @@
 //! The management listeners of a generation: the HTTP and HTTPS dashboards, the accounts
 //! and tokens they accept, and handing a listener to the next generation.
 
-use std::net::{SocketAddr, TcpListener};
+use std::io;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use onetdns_config::Config;
-use onetdns_core::poll::Waker;
+use onetdns_control::{control_streams, AppState, ControlServer, PlainControl};
 use onetdns_core::{MutexExt, SnapshotCell};
+use onetdns_runtime::stream::{Service, StreamListener, Streams};
 
+use super::handoff::{ListeningSocket, SocketPool, SocketRole};
 use super::ServeShared;
 use crate::config::RestartHook;
 use crate::error::BoxResult;
-use crate::threads::JobGroup;
-use crate::transport::doh;
-use crate::transport::TlsSlots;
-
-/// Takes over the previous generation's control listener only for the same address; otherwise
-/// it is left in place. Taking it and then dropping it would leave nothing if the next bind
-/// failed, which can happen without SO_REUSEPORT.
-fn reuse_control_listener(
-    slot: &Arc<Mutex<Option<TcpListener>>>,
-    caddr: SocketAddr,
-) -> Option<TcpListener> {
-    let mut slot = slot.lock_recover();
-    let same = slot
-        .as_ref()
-        .and_then(|listener| listener.local_addr().ok())
-        .is_some_and(|bound| bound == caddr);
-    same.then(|| slot.take()).flatten()
-}
+use crate::transport::{self, doh, TlsSlots};
 
 /// Beside the config file, so a restart or an update keeps the entries; in memory only without
 /// one.
@@ -40,9 +26,6 @@ fn audit_log(config_path: Option<&Path>) -> onetdns_control::AuditLog {
         None => onetdns_control::AuditLog::new(ENTRIES),
     }
 }
-
-/// Bumped per generation; a different generation starts a new control listener.
-static CONTROL_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 impl ServeShared {
     /// Tokens and accounts come from this generation's config; sign-in state and the audit log
@@ -55,7 +38,7 @@ impl ServeShared {
         controls: onetdns_control::Controls,
         readiness: Arc<std::sync::atomic::AtomicBool>,
         proxy: Arc<SnapshotCell<onetdns_control::ProxyPolicy>>,
-    ) -> BoxResult<onetdns_control::AppState> {
+    ) -> BoxResult<AppState> {
         let mut admin = cfg.control_admin_tokens.clone();
         if !cfg.control_token.is_empty() {
             admin.push(cfg.control_token.clone());
@@ -69,7 +52,7 @@ impl ServeShared {
             .lock_recover()
             .get_or_insert_with(|| audit_log(config_path))
             .clone();
-        Ok(onetdns_control::AppState {
+        Ok(AppState {
             stats,
             auth: Arc::new(auth),
             audit,
@@ -80,219 +63,241 @@ impl ServeShared {
         })
     }
 
-    /// Opens or closes both management listeners. The returned function carries this generation's
-    /// tag: a new generation restarts each listener even on the same address, since the old thread
-    /// holds the previous data plane.
+    /// Opens or closes both management listeners. Those of another generation make way even on the
+    /// same address, since they answer with its state.
     pub(super) fn control_restart(
         &self,
-        state: onetdns_control::AppState,
+        state: AppState,
         tls: Arc<Mutex<Option<Arc<TlsSlots>>>>,
         self_signed_file: Option<PathBuf>,
         dashboard: doh::DashboardSlot,
     ) -> RestartHook {
-        let jobs = self.control_jobs.clone();
-        let http_slot = self.control_listener.clone();
-        let https_slot = self.control_https_listener.clone();
-        let generation = CONTROL_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let listeners = self.control.clone();
+        let state = Arc::new(state);
         Arc::new(move |next: &Config| -> Result<(), String> {
             // Before any request adds an entry, so the new ones go after the saved ones.
             state.audit.start_saving();
+            let mut listeners = listeners.0.lock_recover();
             match next.control_listen {
-                None => close_control_listener(&jobs, &http_slot, ControlListener::Http),
-                Some(addr) => {
-                    let state = state.clone();
-                    open_control_listener(
-                        &jobs,
-                        &http_slot,
-                        ControlListener::Http,
-                        addr,
-                        generation,
-                        move |listener, stop, waker| {
-                            onetdns_control::serve_listener(listener, state, stop, waker)
-                        },
-                    )?;
-                }
+                None => listeners.close(Which::Http),
+                Some(addr) => listeners.open(Which::Http, addr, &state, PlainControl::new)?,
+            }
+            let shared = next.shared_dashboard_addr();
+            if shared.is_none() {
+                dashboard.publish(None);
             }
             match next.control_listen_https {
-                None => {
-                    dashboard.publish(None);
-                    close_control_listener(&jobs, &https_slot, ControlListener::Https)
-                }
-                Some(addr) if next.shared_dashboard_addr().is_some() => share_control_listener(
-                    &jobs,
-                    &https_slot,
-                    &dashboard,
-                    addr,
-                    generation,
-                    state.clone(),
-                ),
+                None => listeners.close(Which::Https),
+                Some(addr) if shared.is_some() => listeners.share(addr, &state, &dashboard),
                 Some(addr) => {
-                    dashboard.publish(None);
                     let certificate =
                         TlsSlots::control_certificate(&tls, next, self_signed_file.as_deref())?;
-                    let state = state.clone();
-                    open_control_listener(
-                        &jobs,
-                        &https_slot,
-                        ControlListener::Https,
-                        addr,
-                        generation,
-                        move |listener, stop, waker| {
-                            onetdns_control::serve_https_listener(
-                                listener,
-                                state,
-                                stop,
-                                waker,
-                                certificate,
-                            )
-                        },
-                    )?;
+                    listeners.open(Which::Https, addr, &state, |server, port| {
+                        transport::control::https(certificate, server, port)
+                    })?;
                 }
             }
+            listeners.spare = SocketPool::default();
             Ok(())
         })
     }
 }
 
-/// A management listening address. Both share one job group, so a handoff stops them together;
-/// each has its own keys there, named `control` or `control-https` before a `|`.
+/// The management listeners. They outlive the generation that opened them, so the dashboard stays
+/// up until the next one opens its own.
+#[derive(Clone, Default)]
+pub(crate) struct ControlListeners(Arc<Mutex<Listeners>>);
+
+impl ControlListeners {
+    /// Closes both. Returns once what was asked has been answered, or after DRAIN_LIMIT.
+    pub(crate) fn close(&self) {
+        let mut listeners = std::mem::take(&mut *self.0.lock_recover());
+        let mut own: Vec<_> = listeners.own().collect();
+        for listener in &mut own {
+            listener.signal_stop();
+        }
+        for listener in own {
+            listener.drain();
+        }
+    }
+
+    /// Closes both and returns once nothing reads their sockets, which stay open for the listeners
+    /// opened next.
+    pub(super) fn release(&self) {
+        let mut listeners = self.0.lock_recover();
+        let mut spare = SocketPool::default();
+        for listener in listeners.own() {
+            if let Err(error) = spare.put_tcp(SocketRole::Control, listener) {
+                onetdns_core::warn!(event = "control.listener_share_failed", addr = %listener.addr(), %error, "Could not keep the management socket open; its port must be opened again");
+            }
+        }
+        *listeners = Listeners {
+            spare,
+            ..Listeners::default()
+        };
+    }
+
+    /// Puts duplicates of the sockets into `pool`.
+    pub(super) fn export(&self, pool: &mut SocketPool) -> io::Result<()> {
+        let mut listeners = self.0.lock_recover();
+        let mut own = listeners.own();
+        own.try_for_each(|listener| pool.put_tcp(SocketRole::Control, listener))
+    }
+
+    /// Takes from `pool` the sockets for the listeners `cfg` opens.
+    pub(super) fn adopt(&self, pool: &mut SocketPool, cfg: &Config) {
+        let mut listeners = self.0.lock_recover();
+        for (addr, _) in cfg.dashboard_addrs() {
+            for socket in pool.take_tcp(SocketRole::Control, addr) {
+                let socket = ListeningSocket::Tcp(socket);
+                listeners.spare.put(SocketRole::Control, addr, socket);
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
-enum ControlListener {
-    /// `control_listen`: plain HTTP on a loopback address.
+enum Which {
+    /// `control_listen`, on a loopback address.
     Http,
     /// `control_listen_https`.
     Https,
 }
 
-impl ControlListener {
-    fn name(self) -> &'static str {
-        match self {
-            Self::Http => "control",
-            Self::Https => "control-https",
-        }
+#[derive(Default)]
+struct Listeners {
+    serving: [Option<Serving>; 2],
+    /// The loop of both, started with the first.
+    streams: Option<Streams>,
+    /// Sockets nothing reads yet.
+    spare: SocketPool,
+}
+
+/// The server of one generation at one address. Dropping it closes its dashboards, which then
+/// connect to the one that took its place.
+struct Serving {
+    addr: SocketAddr,
+    state: Arc<AppState>,
+    server: Arc<ControlServer>,
+    /// None while the DoH listener at the address serves it.
+    listener: Option<StreamListener>,
+}
+
+impl Drop for Serving {
+    fn drop(&mut self) {
+        self.server.retire();
     }
 }
 
-/// With the address removed, only stops the listener; there is nothing to restart.
-fn close_control_listener(
-    jobs: &JobGroup,
-    slot: &Mutex<Option<TcpListener>>,
-    kind: ControlListener,
-) {
-    let had = jobs.retire(kind.name());
-    *slot.lock_recover() = None;
-    if had {
-        match kind {
-            ControlListener::Http => onetdns_core::info!(
+impl Listeners {
+    fn own(&mut self) -> impl Iterator<Item = &mut StreamListener> {
+        let serving = self.serving.iter_mut().flatten();
+        serving.filter_map(|serving| serving.listener.as_mut())
+    }
+
+    fn serves(&self, which: Which, addr: SocketAddr, state: &Arc<AppState>, shared: bool) -> bool {
+        self.serving[which as usize]
+            .as_ref()
+            .is_some_and(|serving| {
+                serving.addr == addr
+                    && Arc::ptr_eq(&serving.state, state)
+                    && serving.listener.is_none() == shared
+            })
+    }
+
+    fn close(&mut self, which: Which) {
+        if self.serving[which as usize].take().is_none() {
+            return;
+        }
+        match which {
+            Which::Http => onetdns_core::info!(
                 event = "control.stopped",
                 "control_listen was removed; closed the dashboard and API"
             ),
-            ControlListener::Https => onetdns_core::info!(
+            Which::Https => onetdns_core::info!(
                 event = "control.stopped",
                 "control_listen_https was removed; closed the HTTPS dashboard and API"
             ),
         }
     }
-}
 
-/// Serves `control_listen_https` through the DoH listener on that address: closes the dashboard's
-/// own listener and hands this generation's server to DoH. Retiring the group retires it.
-fn share_control_listener(
-    jobs: &JobGroup,
-    slot: &Mutex<Option<TcpListener>>,
-    dashboard: &doh::DashboardSlot,
-    addr: SocketAddr,
-    generation: u64,
-    state: onetdns_control::AppState,
-) {
-    let name = ControlListener::Https.name();
-    let key = format!("{name}|shared@{addr}#{generation}");
-    if jobs.lock().contains(&key) {
-        return;
-    }
-    jobs.retire(name);
-    *slot.lock_recover() = None;
-    let retired = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    dashboard.publish(Some((
-        addr,
-        Arc::new(onetdns_control::SharedWeb::new(state, retired.clone())),
-    )));
-    jobs.lock().register(key, retired);
-    onetdns_core::info!(event = "control.started", %addr, "Serving the HTTPS dashboard and API on the DoH listener at the same address");
-}
-
-/// `serve` runs on a new thread and returns once `stop` is set and it no longer accepts. Raising
-/// `stop` wakes the waker it gets.
-fn open_control_listener(
-    jobs: &JobGroup,
-    slot: &Arc<Mutex<Option<TcpListener>>>,
-    kind: ControlListener,
-    addr: SocketAddr,
-    generation: u64,
-    serve: impl FnOnce(
-            TcpListener,
-            Arc<std::sync::atomic::AtomicBool>,
-            &Waker,
-        ) -> std::io::Result<std::thread::JoinHandle<()>>
-        + Send
-        + 'static,
-) -> Result<(), String> {
-    let key = format!("{}|{addr}#{generation}", kind.name());
-    if jobs.lock().contains(&key) {
-        return Ok(());
-    }
-    let listener = match reuse_control_listener(slot, addr) {
-        Some(listener) => listener,
-        None => onetdns_core::listen::tcp(addr).map_err(|error| {
-            format!("Could not open the dashboard listening address: {addr}: {error}")
-        })?,
-    };
-    *slot.lock_recover() = match listener.try_clone() {
-        Ok(clone) => Some(clone),
-        Err(error) => {
-            onetdns_core::warn!(event = "control.listener_share_failed", %addr, %error, "Could not hand the management socket over to the next configuration; the port must be reopened on reload");
-            None
+    /// Has the DoH listener at `addr` serve `control_listen_https`, whose own listener closes first
+    /// to leave it the address.
+    fn share(&mut self, addr: SocketAddr, state: &Arc<AppState>, dashboard: &doh::DashboardSlot) {
+        if self.serves(Which::Https, addr, state, true) {
+            return;
         }
-    };
-    let bound = listener.local_addr().map_err(|error| {
-        format!("Could not read the dashboard listening address: {addr}: {error}")
-    })?;
-    // Start the new listener before stopping the old one, which finishes responses in flight.
-    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let listener_stop = stop.clone();
-    let waker = Waker::new()
-        .map(Arc::new)
-        .map_err(|error| format!("Could not start the dashboard thread: {error}"))?;
-    let thread = std::thread::Builder::new()
-        .name(format!("onetdns-{}", kind.name()))
-        .spawn(move || {
-            let _sleeper = crate::threads::Sleeper::polling(&waker, &[&*listener_stop]);
-            // Ends once it stops accepting; the connections it took finish on the thread it
-            // returns.
-            if let Err(error) = serve(listener, listener_stop.clone(), &waker) {
-                onetdns_core::error!(event = "control.stopped", %error, "Stopped the dashboard service");
+        let server = ControlServer::new(AppState::clone(state));
+        self.serving[Which::Https as usize] = None;
+        dashboard.publish(Some((addr, server.clone())));
+        self.serving[Which::Https as usize] = Some(Serving {
+            addr,
+            state: state.clone(),
+            server,
+            listener: None,
+        });
+        onetdns_core::info!(event = "control.started", %addr, "Serving the HTTPS dashboard and API on the DoH listener at the same address");
+    }
+
+    /// Opens the address, unless this generation has. The listener it replaces closes only then.
+    fn open<S: Service>(
+        &mut self,
+        which: Which,
+        addr: SocketAddr,
+        state: &Arc<AppState>,
+        service: impl FnOnce(Arc<ControlServer>, u16) -> S,
+    ) -> Result<(), String> {
+        if self.serves(which, addr, state, false) {
+            return Ok(());
+        }
+        let server = ControlServer::new(AppState::clone(state));
+        let listener = self
+            .listen(which, addr, |port| service(server.clone(), port))
+            .map_err(|error| {
+                format!("Could not open the dashboard listening address: {addr}: {error}")
+            })?;
+        let bound = listener.addr();
+        self.serving[which as usize] = Some(Serving {
+            addr,
+            state: state.clone(),
+            server,
+            listener: Some(listener),
+        });
+        match which {
+            Which::Http => {
+                onetdns_core::info!(event = "control.started", addr = %bound, "Opened the dashboard and API")
             }
-        })
-        .map_err(|error| format!("Could not start the dashboard thread: {error}"))?;
-    {
-        let prefix = format!("{}|", kind.name());
-        let mut running = jobs.lock();
-        running.stop_where(|have| have.starts_with(&prefix));
-        running.register(key, stop);
-    }
-    // The group waits for this thread when it retires, so a process handing the socket over has
-    // stopped accepting before the successor serves it. This first waits for the previous
-    // listener.
-    jobs.keep(kind.name(), thread);
-    match kind {
-        ControlListener::Http => {
-            onetdns_core::info!(event = "control.started", addr = %bound, "Opened the dashboard and API")
+            Which::Https => {
+                onetdns_core::info!(event = "control.started", addr = %bound, "Opened the HTTPS dashboard and API")
+            }
         }
-        ControlListener::Https => {
-            onetdns_core::info!(event = "control.started", addr = %bound, "Opened the HTTPS dashboard and API")
-        }
+        Ok(())
     }
-    Ok(())
+
+    /// Reads the socket of the listener it replaces, if that has the address. Closing it and
+    /// opening the address again would refuse clients in between.
+    fn listen<S: Service>(
+        &mut self,
+        which: Which,
+        addr: SocketAddr,
+        service: impl FnOnce(u16) -> S,
+    ) -> io::Result<StreamListener> {
+        let old = self.serving[which as usize].as_ref();
+        let old = old.filter(|serving| serving.addr == addr);
+        let mut sockets = match old.and_then(|serving| serving.listener.as_ref()) {
+            Some(listener) => listener.sockets()?,
+            None => self.spare.take_tcp(SocketRole::Control, addr),
+        };
+        if sockets.is_empty() {
+            sockets.push(onetdns_core::listen::tcp(addr)?);
+        }
+        let port = sockets[0].local_addr()?.port();
+        let streams = match &self.streams {
+            Some(streams) => streams,
+            None => self.streams.insert(control_streams()?),
+        };
+        streams.listen(sockets, service(port))
+    }
 }
 
 pub(crate) fn control_proxy_policy(cfg: &Config) -> onetdns_control::ProxyPolicy {

@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use onetdns_config::{Config, KeyExchange};
 use onetdns_core::fs::{read_regular, read_regular_text};
+use onetdns_core::signal::Signal;
 use onetdns_core::MutexExt;
 use zeroize::Zeroizing;
 
@@ -358,7 +359,7 @@ pub(crate) fn tls_configure(
     cfg_key: &Option<std::path::PathBuf>,
     path: &Option<std::path::PathBuf>,
     prev: &ConfigTextSlot,
-    reload: &Arc<std::sync::atomic::AtomicBool>,
+    reload: &Signal,
 ) -> Result<String, String> {
     use std::path::PathBuf;
     let j = onetdns_core::json::parse(body)
@@ -593,7 +594,7 @@ pub(crate) fn acme_issue(
     cfg: &Config,
     resolver: onetdns_http::HostResolver,
     tls_slots: Option<Arc<TlsSlots>>,
-    stop: Arc<std::sync::atomic::AtomicBool>,
+    stop: Arc<Signal>,
 ) -> Result<(String, bool), String> {
     let account_key_pem = match &files.account_key {
         Some(path) => match read_regular_text(path) {
@@ -672,16 +673,13 @@ pub(crate) struct AcmeRenewal {
 
 impl AcmeRenewal {
     /// Generations share one schedule.
-    pub(crate) fn spawn(
-        self,
-        stop: Arc<std::sync::atomic::AtomicBool>,
-    ) -> std::io::Result<std::thread::JoinHandle<()>> {
+    pub(crate) fn spawn(self, stop: Arc<Signal>) -> std::io::Result<std::thread::JoinHandle<()>> {
         static NEXT_CHECK: std::sync::Mutex<Option<onetdns_core::Uptime>> =
             std::sync::Mutex::new(None);
         std::thread::Builder::new()
             .name("acme-renew".into())
             .spawn(move || loop {
-                if crate::threads::sleep_or_shutdown(60, &stop) {
+                if stop.sleep(Duration::from_secs(60)) {
                     break;
                 }
                 let now = onetdns_core::Uptime::now();
@@ -696,7 +694,7 @@ impl AcmeRenewal {
             })
     }
 
-    fn renew_if_due(&self, stop: &Arc<std::sync::atomic::AtomicBool>) {
+    fn renew_if_due(&self, stop: &Arc<Signal>) {
         let cfg = self.runtime_cfg.load();
         let Some(request) = AcmeRequest::renewal(&cfg) else {
             return;

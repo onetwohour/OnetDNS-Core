@@ -1,23 +1,24 @@
 //! Shared test fixtures: a state with fake controls, and helpers that send requests to it.
 
-use std::io::Write;
-use std::net::{TcpListener, TcpStream};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
-use onetdns_core::memory::{Budget, Buffer, Share};
-use onetdns_core::test_sockets::{deadline_accept, deadline_connect};
+use onetdns_core::memory::Budget;
+use onetdns_core::test_sockets::deadline_connect;
 use onetdns_core::{json, HttpsOrigin, MutexExt, SnapshotCell};
+use onetdns_proto::Message;
+use onetdns_runtime::stream::{StreamListener, Streams};
+use onetdns_runtime::{Handler, RequestCtx};
 
-use crate::api::admission::SharedTcp;
 use crate::api::audit::AuditLog;
 use crate::api::auth::{Auth, Refusal, Role};
 use crate::api::caller::{Caller, ProxyPolicy};
 use crate::api::controls::{ChangeError, Controls, FilterApply, ListCounts, SavedConfig};
 use crate::api::failures::CONTROL_ERROR_COUNTS;
-use crate::api::http::handle_conn_inner;
 use crate::api::route::{result_resp, route, status_code};
-use crate::api::serve::{ConnectionEnd, CONTROL_READ_TIMEOUT_SECS};
+use crate::api::serve::{control_streams, ControlServer, PlainControl};
 use crate::api::AppState;
 use crate::metrics::{channel, PersistOpts, RecorderOpts};
 
@@ -26,23 +27,29 @@ pub(super) const ISSUED_TOKEN: &str = "000102030405060708090a0b0c0d0e0f";
 pub(super) const ISSUED_ID: &str =
     "token:be45cb2605bf36bebde684841a28f0fd43c69850a3dce5fedba69928ee3a8991";
 
-pub(super) fn handle_conn(stream: TcpStream, st: &AppState) -> std::io::Result<()> {
-    handle_conn_until(stream, st, &ConnectionEnd::default())
+pub(super) struct NoQueries;
+
+impl Handler for NoQueries {
+    fn handle(&self, _request: &Message, _ctx: &RequestCtx<'_>) -> Option<Message> {
+        None
+    }
 }
 
-/// Serves the connection as the server would until `end` says it is stopping.
-pub(super) fn handle_conn_until(
-    stream: TcpStream,
-    st: &AppState,
-    end: &ConnectionEnd,
-) -> std::io::Result<()> {
-    handle_conn_inner(
-        SharedTcp::new(stream),
-        st,
-        end,
-        Instant::now() + Duration::from_secs(CONTROL_READ_TIMEOUT_SECS),
-        Buffer::new(Share::new(st.requests.clone())),
-    )
+pub(super) struct Served {
+    pub(super) server: Arc<ControlServer>,
+    pub(super) listener: StreamListener,
+}
+
+/// Serves `st` on a port of its own.
+pub(super) fn serve(st: &AppState) -> Served {
+    static STREAMS: OnceLock<Streams> = OnceLock::new();
+    let streams = STREAMS.get_or_init(|| control_streams().unwrap());
+    let socket = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = socket.local_addr().unwrap().port();
+    let server = ControlServer::new(st.clone());
+    let service = PlainControl::new(server.clone(), port);
+    let listener = streams.listen(vec![socket], service).unwrap();
+    Served { server, listener }
 }
 
 /// The memory one test's requests may hold together. The server's comes from the machine, and every
@@ -474,19 +481,7 @@ pub(super) fn test_state(admin: &str, readonly: &str) -> AppState {
 }
 
 pub(super) fn raw_control_request(request: &[u8]) -> String {
-    let st = test_state("adm", "ro");
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    let server = std::thread::spawn(move || {
-        handle_conn(deadline_accept(&listener), &st).unwrap();
-    });
-    let mut client = deadline_connect(addr);
-    client.write_all(request).unwrap();
-    client.shutdown(std::net::Shutdown::Write).unwrap();
-    let mut response = String::new();
-    std::io::Read::read_to_string(&mut client, &mut response).unwrap();
-    server.join().unwrap();
-    response
+    String::from_utf8(exchange_bytes(&test_state("adm", "ro"), request)).expect("텍스트 응답")
 }
 
 pub(super) fn call(st: &AppState, m: &str, p: &str, tok: &str, body: &str) -> (u16, String) {
@@ -502,27 +497,14 @@ pub(super) fn call(st: &AppState, m: &str, p: &str, tok: &str, body: &str) -> (u
     )
 }
 
-pub(super) fn test_certificate() -> Arc<onetdns_tls::ServerConfig> {
-    let ck = rcgen::generate_simple_self_signed(vec!["admin.example.com".to_string()]).unwrap();
-    Arc::new(
-        onetdns_tls::ServerConfig::from_pkcs8(
-            ck.cert.der().as_ref().to_vec(),
-            &ck.key_pair.serialize_der(),
-        )
-        .unwrap(),
-    )
-}
-
-pub(super) fn https_client() -> onetdns_tls::ClientConfig {
-    onetdns_tls::ClientConfig {
-        server_name: "admin.example.com".to_string(),
-        verify_name: true,
-        roots: None,
-        insecure_verifier: Some(
-            onetdns_tls::InsecureVerifier::dangerously_disable_certificate_verification(),
-        ),
-        ..Default::default()
-    }
+/// A frame as a browser sends it.
+pub(super) fn masked_frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
+    let mask = [1, 2, 3, 4];
+    let mut frame = vec![0x80 | opcode, 0x80 | u8::try_from(payload.len()).unwrap()];
+    frame.extend_from_slice(&mask);
+    let masked = payload.iter().zip(mask.iter().cycle());
+    frame.extend(masked.map(|(byte, key)| byte ^ key));
+    frame
 }
 
 /// Trusts 127.0.0.1 as the proxy and serves https://admin.example.com.
@@ -536,21 +518,19 @@ pub(super) fn proxied_policy() -> ProxyPolicy {
 
 /// Over a real connection from 127.0.0.1.
 pub(super) fn exchange(st: &AppState, request: &str) -> String {
-    String::from_utf8(exchange_bytes(st, request)).expect("텍스트 응답")
+    String::from_utf8(exchange_bytes(st, request.as_bytes())).expect("텍스트 응답")
 }
 
-pub(super) fn exchange_bytes(st: &AppState, request: &str) -> Vec<u8> {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    std::thread::scope(|scope| {
-        scope.spawn(|| handle_conn(deadline_accept(&listener), st).unwrap());
-        let mut client = deadline_connect(addr);
-        client.write_all(request.as_bytes()).unwrap();
-        client.shutdown(std::net::Shutdown::Write).unwrap();
-        let mut response = Vec::new();
-        std::io::Read::read_to_end(&mut client, &mut response).unwrap();
-        response
-    })
+/// Returns once the connection has let go of all it held.
+pub(super) fn exchange_bytes(st: &AppState, request: &[u8]) -> Vec<u8> {
+    let mut served = serve(st);
+    let mut client = deadline_connect(served.listener.addr());
+    client.write_all(request).unwrap();
+    client.shutdown(std::net::Shutdown::Write).unwrap();
+    let mut response = Vec::new();
+    client.read_to_end(&mut response).unwrap();
+    served.listener.drain();
+    response
 }
 
 /// KDF slots are process-wide and shared with other tests that check passwords during the same

@@ -5,8 +5,9 @@ use std::io;
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
+
+use onetdns_core::signal::Signal;
 
 use crate::error::BoxResult;
 use crate::supervisor::Ended;
@@ -17,7 +18,7 @@ const SERVICE_DISPLAY: &str = "OnetDNS ad-blocking DNS";
 
 /// The service entry point takes no arguments, so the config path waits here.
 static CONFIG_PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
-static STOP_FLAG: OnceLock<Arc<AtomicBool>> = OnceLock::new();
+static STOP: OnceLock<Arc<Signal>> = OnceLock::new();
 
 /// Milliseconds before each successive restart after a failure.
 const RECOVERY_DELAYS_MS: [u32; 3] = [1_000, 5_000, 30_000];
@@ -634,8 +635,8 @@ extern "system" fn service_control_handler(
 ) -> u32 {
     match control {
         win32::SERVICE_CONTROL_STOP => {
-            if let Some(stop) = STOP_FLAG.get() {
-                crate::threads::raise(stop);
+            if let Some(stop) = STOP.get() {
+                stop.raise();
             }
             0
         }
@@ -655,10 +656,7 @@ fn service_run() -> BoxResult<()> {
             "Could not register the event log source; the event viewer will not find a description for each line"
         );
     }
-    let stop = STOP_FLAG
-        .get_or_init(|| Arc::new(AtomicBool::new(false)))
-        .clone();
-    stop.store(false, Ordering::Relaxed);
+    let stop = STOP.get_or_init(Arc::default).clone();
     let status_handle = StatusHandle::register()?;
     let start_pending = |checkpoint: u32| {
         status_handle.report(win32::SERVICE_START_PENDING, 0, None, checkpoint, 15_000)

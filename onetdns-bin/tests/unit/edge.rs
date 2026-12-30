@@ -327,10 +327,10 @@ fn a_stop_ends_the_tftp_server_waiting_for_a_request() {
         tftp_listen: ([127, 0, 0, 1], 0).into(),
         ..Config::default()
     };
-    let stop = Arc::new(AtomicBool::new(false));
+    let stop = Arc::<Signal>::default();
     let server = start_tftp(&cfg, &root.display().to_string(), stop.clone()).unwrap();
     std::thread::sleep(std::time::Duration::from_millis(50));
-    crate::threads::raise(&stop);
+    stop.raise();
     crate::testing::wait_until(
         "멈춤 신호가 TFTP 서버를 깨우지 않았습니다",
         || server.is_finished(),

@@ -302,8 +302,8 @@ mod messages {
     struct OverHttp;
 
     impl Service for OverHttp {
-        fn transport(&self) -> Transport {
-            Transport::DoH
+        fn name(&self) -> &'static str {
+            Transport::DoH.name()
         }
 
         fn idle_timeout(&self) -> Duration {
@@ -311,7 +311,7 @@ mod messages {
         }
 
         fn open(&self, client: SocketAddr) -> Option<Box<dyn Session>> {
-            Some(Box::new(Messages::new(client, self.transport(), None)))
+            Some(Box::new(Messages::new(client, Transport::DoH, None)))
         }
     }
 
@@ -501,19 +501,21 @@ mod session {
         assert_eq!(take(&mut stays, 1), b"H");
     }
 
+    fn promised(service: &Commands, client: &mut Client) -> Promise {
+        client.send(b"p");
+        let promises = &service.promises;
+        wait_until("약속을 받지 못했습니다", || {
+            !promises.lock().unwrap().is_empty()
+        });
+        let promise = promises.lock().unwrap().pop();
+        promise.unwrap()
+    }
+
     #[test]
     fn a_promise_answers_its_connection_or_closes_it() {
         let service = Commands::default();
         let listener = listen(&start(Arc::new(EchoA::default()), 1), service.clone());
-        let promised = |client: &mut Client| {
-            client.send(b"p");
-            let promises = &service.promises;
-            wait_until("약속을 받지 못했습니다", || {
-                !promises.lock().unwrap().is_empty()
-            });
-            let promise = promises.lock().unwrap().pop();
-            promise.unwrap()
-        };
+        let promised = |client: &mut Client| promised(&service, client);
         let mut client = Client::of(&listener);
         promised(&mut client).keep(b"kept".to_vec());
         assert_eq!(take(&mut client, 4), b"kept");
@@ -529,47 +531,65 @@ mod session {
     }
 
     #[test]
-    fn a_connection_that_left_its_loop_still_belongs_to_the_listener() {
+    fn a_promise_sends_what_more_follows() {
         let service = Commands::default();
-        let handler = Arc::new(Script::new(Finish::Never));
-        let mut listener = listen(&start(handler.clone(), 1), service.clone());
+        let listener = listen(&start(Arc::new(EchoA::default()), 1), service.clone());
         let mut client = Client::of(&listener);
-        client.send(b"h");
-        assert_eq!(take(&mut client, 1), b"H");
-        let rounds = handler.rounds() + 1;
-        client.send(b"lrest");
-        assert_eq!(take(&mut client, 1), b"L");
-        wait_until("연결을 넘기지 않았습니다", || {
-            handler.rounds() == rounds
+        let promise = promised(&service, &mut client);
+        let (tell, left) = mpsc::channel();
+        for wire in [b"one ", b"two "] {
+            let tell = tell.clone();
+            promise.send(wire.to_vec(), move || tell.send(()).unwrap());
+            assert_eq!(left.recv_timeout(Duration::from_secs(10)), Ok(()));
+        }
+        assert_eq!(take(&mut client, 8), b"one two ");
+        promise.keep(b"last".to_vec());
+        assert_eq!(all(&mut client), "lastbye");
+
+        let promise = promised(&service, &mut Client::of(&listener));
+        wait_until("닫힌 연결에 계속 보냅니다", || {
+            let (tell, left) = mpsc::channel();
+            promise.send(b"late".to_vec(), move || tell.send(()).unwrap());
+            left.recv_timeout(Duration::from_secs(10)).is_err()
         });
-        let left = service.left.lock().unwrap().pop();
-        let Left {
-            stream,
-            unread,
-            place,
-        } = left.unwrap();
-        assert_eq!(unread, b"rest");
-        client.send(b"more");
-        std::thread::sleep(Duration::from_millis(100));
-        assert_eq!(handler.rounds(), rounds, "넘긴 소켓이 루프를 깨웠습니다");
-        wait_until("넘긴 소켓을 읽지 못했습니다", || {
-            matches!((&stream).read(&mut [0; 8]), Ok(4))
-        });
-        let told = || [&place.stopping, &place.cut].map(|flag| flag.load(Ordering::Relaxed));
-        assert_eq!(told(), [false, false]);
-        listener.stop_reading();
-        assert_eq!(told(), [true, false]);
+    }
+
+    #[test]
+    fn an_answer_in_parts_goes_on_once_each_has_left() {
+        let service = Commands::default();
+        let listener = listen(&start(Arc::new(EchoA::default()), 1), service.clone());
+        let mut client = Client::of(&listener);
+        promised(&service, &mut client).keep(b"parts".to_vec());
+        assert_eq!(take(&mut client, 12), b"partpartpart");
+        let promise = promised(&service, &mut client);
+        client.0.shutdown(Shutdown::Write).unwrap();
+        promise.keep(b"parts".to_vec());
+        assert_eq!(all(&mut client), "partpartpartbye", "보내기만 닫음");
+    }
+
+    #[test]
+    fn a_stopped_listener_lets_its_connections_answer_what_they_were_asked() {
+        let service = Commands::default();
+        let mut listener = listen(&start(Arc::new(EchoA::default()), 1), service.clone());
+        let mut resting = Client::of(&listener);
+        resting.send(b"h");
+        assert_eq!(take(&mut resting, 1), b"H");
+        let mut asked = Client::of(&listener);
+        let promise = promised(&service, &mut asked);
         let started = Instant::now();
         listener.drain();
         assert!(
             started.elapsed() >= DRAIN_LIMIT,
             "연결을 기다리지 않았습니다"
         );
-        assert_eq!(told(), [true, true]);
         assert!(!listener.drained());
-        drop((stream, place));
-        assert!(listener.drained());
-        assert!(service.cuts.lock().unwrap().is_empty());
+        assert_eq!(all(&mut resting), "stopbye");
+        assert_eq!(take(&mut asked, 4), b"stop");
+        promise.keep(b"parts".to_vec());
+        assert_eq!(all(&mut asked), "partpartpartbye");
+        wait_until("답한 연결이 닫히지 않았습니다", || {
+            listener.drained()
+        });
     }
 
     #[test]
@@ -1055,7 +1075,7 @@ mod stop {
     }
 
     #[test]
-    fn a_stop_ends_a_transfer_the_client_stopped_reading() {
+    fn a_stop_leaves_a_transfer_to_the_client_that_takes_it() {
         let handler = Arc::new(Endless);
         let mut listener = serve(handler.clone());
         let mut client = Client::of(&listener);
@@ -1066,9 +1086,13 @@ mod stop {
         let took = started.elapsed();
         assert!(
             took < DRAIN_LIMIT + Duration::from_secs(1),
-            "멈춘 뒤에도 {took:?} 동안 보냈습니다"
+            "멈추는 데 {took:?} 걸렸습니다"
         );
         drop(listener);
+        for _ in 0..1_000 {
+            assert!(client.message().is_some(), "전송이 끊겼습니다");
+        }
+        drop(client);
         wait_until(
             "전송을 만들던 스레드가 끝나지 않았습니다",
             || Arc::strong_count(&handler) == 1,

@@ -2,17 +2,17 @@
 
 use std::fmt::Display;
 use std::io::{self, ErrorKind};
-use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::net::{SocketAddr, TcpListener, UdpSocket};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
-use onetdns_core::admission::{ConnectionGuard, ConnectionLimiter};
+use onetdns_core::admission::ConnectionLimiter;
 use onetdns_core::tcp::DRAIN_LIMIT;
 use onetdns_core::workers::waiting_bytes;
 
-use crate::{observe, sys, Handler, Transport};
+use crate::{observe, sys, Handler};
 
 mod batch;
 mod connection;
@@ -33,17 +33,15 @@ use event_loop::Setup;
 pub use inbox::Promise;
 use inbox::{Event, Inbox, Listen, ListenSocket};
 pub use messages::{refusal, Messages};
+pub use onetdns_core::pace::MESSAGE_DEADLINE;
 pub use plain::PlainDns;
 
 /// What a query holds besides its message while it waits for a thread.
 pub const QUERY_BYTES: usize = waiting_bytes::<fallback::Task>();
 
-/// How long a client has to send a message from its first byte, and to take the largest one.
-pub const MESSAGE_DEADLINE: Duration = Duration::from_secs(10);
-
 pub trait Service: Send + Sync + 'static {
-    /// What its connections are counted under.
-    fn transport(&self) -> Transport;
+    /// What the errors of its connections are counted under.
+    fn name(&self) -> &'static str;
 
     /// How long a connection waits for its next query when the handler sets no idle timeout.
     fn idle_timeout(&self) -> Duration;
@@ -61,9 +59,9 @@ pub trait Session {
         out: &mut Vec<u8>,
     ) -> Received;
 
-    /// An empty `wire` is no answer, though the connection may go on. False when it can carry no
-    /// more.
-    fn answer(&mut self, stream: u32, wire: &[u8], out: &mut Vec<u8>) -> bool;
+    /// An empty `wire` is no answer, though the connection may go on. Returns what it needs from
+    /// now on, or None when that has not changed.
+    fn answer(&mut self, stream: u32, wire: &[u8], out: &mut Vec<u8>) -> Option<Next>;
 
     /// When the message that has begun to arrive must be whole.
     fn deadline(&self) -> Option<Instant>;
@@ -74,11 +72,8 @@ pub trait Session {
     }
 
     /// The listener has stopped, so `out` may tell the client to go elsewhere. The connection
-    /// closes once it is idle.
+    /// closes once it is idle. One that needs nothing hears of it only when it goes on.
     fn stop(&mut self, _out: &mut Vec<u8>) {}
-
-    /// Takes the connection after `Next::Leave`.
-    fn leave(self: Box<Self>, _left: Left) {}
 
     /// Leaves in `out` what goes ahead of the close, sent only as far as the socket takes it at
     /// once. `cut` is why the client's input ended before this side meant it to.
@@ -100,39 +95,8 @@ pub enum Next {
     Handshake,
     /// To have its output taken.
     Output,
-    /// To leave the loop with its socket.
-    Leave,
     /// Nothing. The connection closes once the queries asked on it have ended.
     End,
-}
-
-/// A connection that has left its loop. The socket does not block.
-pub struct Left {
-    pub stream: TcpStream,
-    /// Input the session left unused.
-    pub unread: Vec<u8>,
-    pub place: Place,
-}
-
-/// Counts the connection as open. Drop it once the socket has closed.
-pub struct Place {
-    _guard: ConnectionGuard,
-    /// The listener has stopped, so the connection is to close when idle.
-    pub stopping: Arc<AtomicBool>,
-    /// The connection is to close at once.
-    pub cut: Arc<AtomicBool>,
-    _left: Sender<()>,
-}
-
-impl Place {
-    fn new(guard: ConnectionGuard, listener: &Listener) -> Self {
-        Self {
-            _guard: guard,
-            stopping: listener.stopping.clone(),
-            cut: listener.cut.clone(),
-            _left: listener.left.clone(),
-        }
-    }
 }
 
 #[derive(Clone)]
@@ -177,41 +141,33 @@ impl Drop for Loops {
 /// Every connection and event of the listener holds one, so `_open` goes with the last.
 #[repr(align(128))]
 struct Listener {
-    transport: Transport,
+    name: &'static str,
     idle: Duration,
     stopped: OnceLock<Instant>,
-    /// What connections that left the loops watch.
-    stopping: Arc<AtomicBool>,
-    cut: Arc<AtomicBool>,
-    left: Sender<()>,
     _open: Sender<()>,
 }
 
 impl Listener {
-    fn new(transport: Transport, idle: Duration, open: Sender<()>, left: Sender<()>) -> Self {
+    fn new(name: &'static str, idle: Duration, open: Sender<()>) -> Self {
         Self {
-            transport,
+            name,
             idle,
             stopped: OnceLock::new(),
-            stopping: Arc::default(),
-            cut: Arc::default(),
-            left,
             _open: open,
         }
     }
 
     fn record(&self, stage: &'static str, peer: Option<SocketAddr>, detail: impl Display) {
-        observe::record_error(self.transport.name(), stage, peer, detail);
+        observe::record_error(self.name, stage, peer, detail);
     }
 
     fn is_stopped(&self) -> bool {
         self.stopped.get().is_some()
     }
 
-    /// Whether its connections have had their time to finish.
-    fn must_close(&self, now: Instant) -> bool {
-        let stopped = self.stopped.get();
-        stopped.is_some_and(|stopped| *stopped + DRAIN_LIMIT <= now)
+    /// Until when its connections may bring more, once it has stopped.
+    fn drained_by(&self) -> Option<Instant> {
+        self.stopped.get().map(|stopped| *stopped + DRAIN_LIMIT)
     }
 }
 
@@ -261,7 +217,7 @@ impl Streams {
         }
         let deal = sockets.len() < self.0.inboxes.len();
         let service: Arc<dyn Service> = Arc::new(service);
-        let of = (service.transport(), service.idle_timeout());
+        let of = (service.name(), service.idle_timeout());
         self.serve(sockets, addr, of, 0, |socket, _| ListenSocket::Tcp {
             socket,
             service: service.clone(),
@@ -280,7 +236,7 @@ impl Streams {
         let addr = addr.unwrap_or_else(|| Err(io::Error::other("no UDP socket to serve")))?;
         let service: Arc<dyn DatagramService> = Arc::new(service);
         // Its sessions keep their own time.
-        let of = (service.transport(), Duration::MAX);
+        let of = (service.name(), Duration::MAX);
         let from = self.0.first.fetch_add(sockets.len(), Ordering::Relaxed);
         self.serve(sockets, addr, of, from, |socket, at| ListenSocket::Udp {
             socket,
@@ -293,24 +249,21 @@ impl Streams {
         &self,
         sockets: Vec<S>,
         addr: SocketAddr,
-        (transport, idle): (Transport, Duration),
+        (name, idle): (&'static str, Duration),
         from: usize,
         make: impl Fn(Arc<S>, usize) -> ListenSocket,
     ) -> io::Result<StreamListener<S>> {
         let loops = &self.0.inboxes;
         let (open, ended) = mpsc::channel();
-        let (left, gone) = mpsc::channel();
         let (reading, read) = mpsc::channel();
         let (outcome, outcomes) = mpsc::channel();
-        let listener = Arc::new(Listener::new(transport, idle, open, left));
+        let listener = Arc::new(Listener::new(name, idle, open));
         let mut served = StreamListener {
             addr,
             sockets: Vec::with_capacity(sockets.len()),
-            cut: listener.cut.clone(),
             listener: Some(listener.clone()),
             read,
             open: ended,
-            left: gone,
             streams: self.clone(),
         };
         for (at, socket) in sockets.into_iter().enumerate() {
@@ -337,21 +290,18 @@ fn every_loop_did(count: usize, outcomes: &Receiver<io::Result<()>>) -> io::Resu
     Ok(())
 }
 
-/// Once it stops, the connections it accepted answer what they receive until idle, for at most
-/// DRAIN_LIMIT.
+/// Once it stops, the connections it accepted go on until idle, and take no more input after
+/// DRAIN_LIMIT. Those over TCP still send the answers to what they had asked by then.
 pub struct StreamListener<S = TcpListener> {
     addr: SocketAddr,
     /// Owned by the loops, so none stays open that nobody reads.
     sockets: Vec<Weak<S>>,
     /// None once it has been told to stop.
     listener: Option<Arc<Listener>>,
-    cut: Arc<AtomicBool>,
     /// Disconnected once no loop reads the sockets.
     read: Receiver<()>,
-    /// Disconnected once every connection of the loops has closed.
+    /// Disconnected once every connection has closed.
     open: Receiver<()>,
-    /// Disconnected once those that left the loops have closed as well.
-    left: Receiver<()>,
     streams: Streams,
 }
 
@@ -385,7 +335,6 @@ impl<S> StreamListener<S> {
             return;
         };
         listener.stopped.get_or_init(Instant::now);
-        listener.stopping.store(true, Ordering::Relaxed);
         for inbox in self.streams.0.inboxes.iter() {
             inbox.post(Event::Stop(listener.clone()));
         }
@@ -399,20 +348,14 @@ impl<S> StreamListener<S> {
     }
 
     pub fn drained(&self) -> bool {
-        let closed = |ended: &Receiver<()>| ended.try_recv() == Err(TryRecvError::Disconnected);
-        closed(&self.open) && closed(&self.left)
+        self.open.try_recv() == Err(TryRecvError::Disconnected)
     }
 
-    /// Stops and returns once every connection has closed. One that left the loops may be what
-    /// called this, so it is not waited for past DRAIN_LIMIT.
+    /// Stops and returns once every connection has closed, or after DRAIN_LIMIT: what waits here
+    /// may be the job that answers one of them.
     pub fn drain(&mut self) {
-        let by = Instant::now() + DRAIN_LIMIT;
         self.stop_reading();
-        let _ = self.open.recv();
-        let _ = self
-            .left
-            .recv_timeout(by.saturating_duration_since(Instant::now()));
-        self.cut.store(true, Ordering::Relaxed);
+        let _ = self.open.recv_timeout(DRAIN_LIMIT);
     }
 }
 

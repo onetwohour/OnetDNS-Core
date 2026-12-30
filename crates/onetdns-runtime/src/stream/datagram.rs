@@ -4,14 +4,13 @@ use std::net::{IpAddr, SocketAddr};
 use std::time::Instant;
 
 use super::{Next, Queries};
-use crate::Transport;
 
 /// The name the server gave a connection, which every datagram for it carries.
 pub type Route = u64;
 
 pub trait DatagramService: Send + Sync + 'static {
-    /// What its connections are counted under.
-    fn transport(&self) -> Transport;
+    /// What the errors of its connections are counted under.
+    fn name(&self) -> &'static str;
 
     /// How long a datagram it takes may be. Longer ones come cut short, or not at all.
     fn datagram_bytes(&self) -> usize;

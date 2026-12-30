@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use onetdns_config::Config;
+use onetdns_core::signal::Signal;
 use onetdns_core::{MutexExt, SnapshotCell};
 use onetdns_filter::{BlockEngine, SharedFilter};
 
@@ -16,7 +17,7 @@ use super::sources::{self, Claim, SourceStore};
 use super::worker::{DeferredRebuild, PACE};
 use crate::error::{BoxResult, Context};
 use crate::native::config::map_block;
-use crate::threads::{sleep_or_shutdown, ServiceCleanup};
+use crate::threads::ServiceCleanup;
 
 /// Holds the downloaded lists and the service catalog; `None` without a config file.
 pub(crate) fn blocklist_cache_dir(config_path: Option<&Path>) -> Option<PathBuf> {
@@ -27,7 +28,7 @@ pub(crate) fn blocklist_cache_dir(config_path: Option<&Path>) -> Option<PathBuf>
 
 /// How often the refresh job looks for lists that are due: a list added to the config is fetched up
 /// to this late.
-const REFRESH_TICK_SECS: u64 = 5;
+const REFRESH_TICK: Duration = Duration::from_secs(5);
 
 /// Every field is a shared handle, so clones see one state. The lists, rules and switches
 /// themselves are read from the running config.
@@ -44,7 +45,7 @@ pub(crate) struct FilterState {
     runtime_cfg: Arc<SnapshotCell<Config>>,
     catalog: Arc<Mutex<CatalogRefresh>>,
     /// The stop signal `spawn_refresh` last got; the generation's until then.
-    refresh_stop: Arc<Mutex<Arc<AtomicBool>>>,
+    refresh_stop: Arc<Mutex<Arc<Signal>>>,
 }
 
 impl FilterState {
@@ -54,7 +55,7 @@ impl FilterState {
         runtime_cfg: &Arc<SnapshotCell<Config>>,
         config_path: Option<&Path>,
         resolver: &onetdns_http::HostResolver,
-        shutdown: &Arc<AtomicBool>,
+        shutdown: &Arc<Signal>,
         service_cleanup: &ServiceCleanup,
     ) -> BoxResult<Self> {
         let dir = blocklist_cache_dir(config_path);
@@ -145,12 +146,12 @@ impl FilterState {
         );
     }
 
-    /// Starts the job that fetches the lists and the service catalog when they are due. It ends
-    /// when `stop` is set, along with a download in progress. The caller joins the old job before
-    /// starting a new one, which goes on from where the old one left off.
+    /// Starts the job that fetches the lists and the service catalog when they are due. `stop` ends
+    /// it, along with a download in progress. The caller joins the old job before starting a new
+    /// one, which goes on from where the old one left off.
     pub(crate) fn spawn_refresh(
         &self,
-        stop: &Arc<AtomicBool>,
+        stop: &Arc<Signal>,
     ) -> BoxResult<std::thread::JoinHandle<()>> {
         *self.refresh_stop.lock_recover() = stop.clone();
         let state = self.clone();
@@ -159,14 +160,14 @@ impl FilterState {
             .name("filter-refresh".into())
             .spawn(move || loop {
                 state.refresh_due(&stop);
-                if sleep_or_shutdown(REFRESH_TICK_SECS, &stop) {
+                if stop.sleep(REFRESH_TICK) {
                     break;
                 }
             })
             .with_context(|| "Could not start the filter list refresh thread")
     }
 
-    fn refresh_due(&self, stop: &Arc<AtomicBool>) {
+    fn refresh_due(&self, stop: &Arc<Signal>) {
         self.sources
             .drop_unconfigured(&self.builds, &self.runtime_cfg);
         let cfg = self.runtime_cfg.load();
@@ -176,7 +177,7 @@ impl FilterState {
             (cfg.list_refresh_secs > 0).then(|| Duration::from_secs(cfg.list_refresh_secs));
         let mut changed = false;
         for source in self.sources.due(&active, period) {
-            if stop.load(Ordering::Relaxed) {
+            if stop.is_raised() {
                 break;
             }
             // A list that another job is fetching needs no second download.
@@ -185,7 +186,7 @@ impl FilterState {
             }
         }
         // Nodes that block no service make no request.
-        if service_catalog::in_use(&cfg) && !stop.load(Ordering::Relaxed) {
+        if service_catalog::in_use(&cfg) && !stop.is_raised() {
             changed |= self.catalog.lock_recover().run_if_due(
                 self.sources.resolver(),
                 self.sources.dir(),
@@ -223,7 +224,7 @@ impl FilterState {
     }
 
     /// The stop signal of the refresh job, for a download started outside it.
-    pub(crate) fn refresh_stop(&self) -> Arc<AtomicBool> {
+    pub(crate) fn refresh_stop(&self) -> Arc<Signal> {
         self.refresh_stop.lock_recover().clone()
     }
 }

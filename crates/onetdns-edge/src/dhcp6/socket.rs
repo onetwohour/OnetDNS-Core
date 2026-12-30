@@ -3,10 +3,13 @@
 use std::net::{Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
+use onetdns_core::signal::Signal;
+
 use super::message::{leases_in, Request, DHCP6_RECV_CAPACITY};
 use super::pool::{save_unlocked, Lease6Pool};
 use super::reply::handle;
 use super::Dhcp6Config;
+use crate::dhcp::{recv_queued, LEASE_FILE_RETRY, MAX_REQUEST_BATCH};
 
 /// Link-local group where directly attached clients find relays and servers.
 const DHCP6_CLIENT_MULTICAST: Ipv6Addr = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 1, 2);
@@ -29,10 +32,9 @@ pub fn spawn_dhcp6(
     cfg: Dhcp6Config,
     port: u16,
     pool: std::sync::Arc<std::sync::Mutex<Lease6Pool>>,
-    shutdown: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    shutdown: std::sync::Arc<Signal>,
 ) -> std::io::Result<std::thread::JoinHandle<()>> {
     use onetdns_core::MutexExt;
-    use std::sync::atomic::Ordering;
     let sock = onetdns_core::udp::bind((Ipv6Addr::UNSPECIFIED, port))?;
     join_dhcp6_multicast_with(cfg.interface_index, |group, interface| {
         sock.join_multicast_v6(group, interface)
@@ -43,8 +45,6 @@ pub fn spawn_dhcp6(
         interface = cfg.interface_index,
         "Joined the DHCPv6 client multicast group"
     );
-    let wait = onetdns_core::udp::RecvWait::new(crate::dhcp::SHUTDOWN_POLL);
-    wait.install(&sock)?;
     std::thread::Builder::new()
         .name("dhcp6".into())
         .spawn(move || {
@@ -55,36 +55,27 @@ pub fn spawn_dhcp6(
                 Some((direct_client_destination(peer), reply))
             };
             let mut replies = Vec::new();
-            while !shutdown.load(Ordering::Relaxed) {
+            let mut saved = false;
+            while !shutdown.is_raised() {
                 // With the port ours, no other process still answers from the lease file.
                 if !pool.lock_recover().take_lease_file() {
-                    std::thread::sleep(crate::dhcp::SHUTDOWN_POLL);
+                    shutdown.sleep(LEASE_FILE_RETRY);
                     continue;
                 }
-                match wait.recv_from(&sock, &mut buf) {
-                    Ok((n, peer)) => {
-                        replies.extend(answer(&buf[..n], peer));
-                        // Requests that arrived meanwhile share one lease file write.
-                        for _ in 1..crate::dhcp::MAX_REQUEST_BATCH {
-                            if !onetdns_core::poll::readable(&sock, Duration::ZERO).unwrap_or(false) {
-                                break;
+                shutdown.wait_readable(&sock, if saved { Duration::MAX } else { LEASE_FILE_RETRY });
+                // Requests that arrived together share one lease file write.
+                for _ in 0..MAX_REQUEST_BATCH {
+                    match recv_queued(&sock, &mut buf) {
+                        Ok((n, peer)) => replies.extend(answer(&buf[..n], peer)),
+                        Err(error) => {
+                            if error.kind() != std::io::ErrorKind::WouldBlock {
+                                onetdns_core::warn!(event = "dhcp6.recv_failed", %error, "Failed to receive a DHCPv6 request");
                             }
-                            let Ok((n, peer)) = sock.recv_from(&mut buf) else {
-                                break;
-                            };
-                            replies.extend(answer(&buf[..n], peer));
-                        }
-                    }
-                    Err(error) => {
-                        if !matches!(
-                            error.kind(),
-                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                        ) {
-                            onetdns_core::warn!(event = "dhcp6.recv_failed", %error, "Failed to receive a DHCPv6 request");
+                            break;
                         }
                     }
                 }
-                let saved = save_unlocked(&pool);
+                saved = save_unlocked(&pool);
                 pool.lock_recover()
                     .count_from_now(replies.iter().map(|(_, reply)| reply.as_slice()));
                 for (destination, reply) in replies.drain(..) {

@@ -2,44 +2,50 @@
 
 use onetdns_core::{json, MutexExt};
 
-use super::admission::SharedTcp;
 use super::audit::{audit_identity, bearer_actor, login_actor};
 use super::auth::{Refusal, Role, SESSION_ABSOLUTE_TTL_MS};
 use super::caller::Caller;
-use super::http::{session_cookie_header, write_simple};
+use super::http::{session_cookie_header, Response};
 use super::route::{control_mutation_lock, status_code};
 use super::AppState;
+
+fn respond(status: &str, extra: &str, body: String) -> Response {
+    Response::new(status, "application/json", extra, body.into_bytes())
+}
+
+fn refuse(status: &str, message: &str) -> Response {
+    let body = format!("{{\"ok\":false,\"error\":{}}}", json::escape(message));
+    respond(status, "", body)
+}
+
+fn refuse_second_account() -> Response {
+    refuse(
+        "409 Conflict",
+        "An account already exists. Sign in, or change the password from the account page",
+    )
+}
+
+/// Why no account may have this name.
+fn unusable_name(name: &str) -> Option<&'static str> {
+    if name.is_empty() || name.chars().count() > 64 {
+        return Some("Username must be 1 to 64 characters");
+    }
+    let unquotable = |c: char| c.is_control() || matches!(c, '"' | '\\' | '\'');
+    name.chars()
+        .any(unquotable)
+        .then_some("Username cannot contain quotes or control characters")
+}
 
 /// Creates the first admin account; open only while there is none, and closed for good after.
 /// Signs the new account in so the first screen does not ask again. Two requests interleaving
 /// between check and add would create two admins: the control-plane mutation lock guards the
 /// config write and `add_first_user` the in-memory add.
-#[expect(clippy::too_many_lines)]
-pub(super) fn handle_setup(
-    stream: SharedTcp,
-    body: &str,
-    caller: &Caller,
-    st: &AppState,
-) -> std::io::Result<()> {
+pub(super) fn handle_setup(body: &str, caller: &Caller, st: &AppState) -> Response {
     let peer_s = caller.label();
-    let refuse = |stream, status: &str, message: &str| {
-        write_simple(
-            stream,
-            status,
-            "application/json",
-            "",
-            format!("{{\"ok\":false,\"error\":{}}}", json::escape(message)),
-        )
-    };
-
     if st.auth.has_users() {
         st.audit
             .record_actor(None, "anonymous", "POST", "/v1/setup", &peer_s, 409);
-        return refuse(
-            stream,
-            "409 Conflict",
-            "An account already exists. Sign in, or change the password from the account page",
-        );
+        return refuse_second_account();
     }
 
     let parsed = json::parse(body).ok();
@@ -62,25 +68,11 @@ pub(super) fn handle_setup(
             Some(file) => format!("The setup code does not match. Copy it from {file}"),
             None => "OnetDNS has no setup code to check. Restart OnetDNS; it writes a new code next to its configuration file".to_string(),
         };
-        return refuse(stream, "403 Forbidden", &message);
+        return refuse("403 Forbidden", &message);
     }
 
-    if name.is_empty() || name.chars().count() > 64 {
-        return refuse(
-            stream,
-            "400 Bad Request",
-            "Username must be 1 to 64 characters",
-        );
-    }
-    if name
-        .chars()
-        .any(|c| c.is_control() || c == '"' || c == '\\' || c == '\'')
-    {
-        return refuse(
-            stream,
-            "400 Bad Request",
-            "Username cannot contain quotes or control characters",
-        );
+    if let Some(reason) = unusable_name(&name) {
+        return refuse("400 Bad Request", reason);
     }
     let hash = match crate::password::hash_password(&password) {
         Ok(hash) => hash,
@@ -89,7 +81,7 @@ pub(super) fn handle_setup(
                 crate::password::PasswordError::Busy => "503 Service Unavailable",
                 _ => "400 Bad Request",
             };
-            return refuse(stream, status, &error.to_string());
+            return refuse(status, &error.to_string());
         }
     };
     // Lock only the config write; holding it through the slow sign-in KDF would stall every other
@@ -97,16 +89,12 @@ pub(super) fn handle_setup(
     {
         let _guard = control_mutation_lock().lock_recover();
         if st.auth.has_users() {
-            return refuse(
-                stream,
-                "409 Conflict",
-                "An account already exists. Sign in, or change the password from the account page",
-            );
+            return refuse_second_account();
         }
         if let Err(error) = (st.controls.user_create)(&name, &hash) {
             st.audit
                 .record_actor(None, "anonymous", "POST", "/v1/setup", &peer_s, 500);
-            return refuse(stream, "500 Internal Server Error", &error);
+            return refuse("500 Internal Server Error", &error);
         }
         // The config write may already have added the account through hot apply, so a false here is
         // not a failure; opening the session below checks the account exists.
@@ -137,10 +125,9 @@ pub(super) fn handle_setup(
                 json::escape(&name),
                 json::escape(role.as_str())
             );
-            write_simple(stream, "200 OK", "application/json", &cookie, &resp)
+            respond("200 OK", &cookie, resp)
         }
         None => refuse(
-            stream,
             "500 Internal Server Error",
             "The account was created but sign-in failed. Sign in again with the new account",
         ),
@@ -148,13 +135,7 @@ pub(super) fn handle_setup(
 }
 
 /// Auth status, which decides what the sign-in screen shows.
-pub(super) fn handle_auth(
-    stream: SharedTcp,
-    auth: &str,
-    session: &str,
-    caller: &Caller,
-    st: &AppState,
-) -> std::io::Result<()> {
+pub(super) fn handle_auth(auth: &str, session: &str, caller: &Caller, st: &AppState) -> Response {
     let peer_s = caller.label();
     let bearer = auth
         .strip_prefix("Bearer ")
@@ -175,7 +156,7 @@ pub(super) fn handle_auth(
             200,
         );
         let body = auth_status_body(st, caller, true, role.as_str(), &user);
-        return write_simple(stream, "200 OK", "application/json", "", &body);
+        return respond("200 OK", "", body);
     }
 
     // Control tokens are for the API: a valid token learns its role but gets no session cookie.
@@ -186,13 +167,13 @@ pub(super) fn handle_auth(
         st.audit
             .record_actor(Some(role), &actor, "GET", "/v1/auth", &peer_s, 200);
         let body = auth_status_body(st, caller, true, role.as_str(), &actor);
-        return write_simple(stream, "200 OK", "application/json", "", &body);
+        return respond("200 OK", "", body);
     }
 
     // Unauthenticated status checks are not audited; anyone can send them, and they would push
     // real entries out of the fixed-size audit log.
     let body = auth_status_body(st, caller, false, "none", "");
-    write_simple(stream, "200 OK", "application/json", "", &body)
+    respond("200 OK", "", body)
 }
 
 /// The full path can contain an account name, so a public origin gets only the file name.
@@ -232,12 +213,7 @@ pub(super) fn auth_status_body(
 
 /// Failure reasons stay vague; telling a missing user from a wrong password would let callers
 /// enumerate account names.
-pub(super) fn handle_login(
-    stream: SharedTcp,
-    body: &str,
-    caller: &Caller,
-    st: &AppState,
-) -> std::io::Result<()> {
+pub(super) fn handle_login(body: &str, caller: &Caller, st: &AppState) -> Response {
     let peer_s = caller.label();
     let j = json::parse(body).ok();
     let field = |k: &str| {
@@ -268,7 +244,7 @@ pub(super) fn handle_login(
             );
             let headers =
                 retry_after.map_or_else(String::new, |secs| format!("Retry-After: {secs}\r\n"));
-            return write_simple(stream, status, "application/json", &headers, &body);
+            return respond(status, &headers, body);
         }
     };
     st.audit.record_actor(
@@ -285,7 +261,7 @@ pub(super) fn handle_login(
         json::escape(&name),
         json::escape(role.as_str())
     );
-    write_simple(stream, "200 OK", "application/json", &cookie, &resp)
+    respond("200 OK", &cookie, resp)
 }
 
 /// Status, seconds to wait and body for a password that was not checked, the same for sign-in and
@@ -308,22 +284,15 @@ pub(super) fn refusal_answer(refusal: &Refusal) -> Option<(&'static str, Option<
 }
 
 pub(super) fn handle_logout<'a>(
-    stream: SharedTcp,
     sessions: impl Iterator<Item = &'a str>,
     caller: &Caller,
     st: &AppState,
-) -> std::io::Result<()> {
+) -> Response {
     for session in sessions {
         st.auth.logout(session);
     }
     let clear = session_cookie_header(caller, "", 0);
-    write_simple(
-        stream,
-        "200 OK",
-        "application/json",
-        &clear,
-        "{\"ok\":true}",
-    )
+    respond("200 OK", &clear, "{\"ok\":true}".to_string())
 }
 
 #[cfg(test)]

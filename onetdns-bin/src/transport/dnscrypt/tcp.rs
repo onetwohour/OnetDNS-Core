@@ -29,8 +29,8 @@ pub(super) struct Server {
 pub(super) struct DnscryptTcp(pub Arc<Server>);
 
 impl Service for DnscryptTcp {
-    fn transport(&self) -> Transport {
-        TRANSPORT
+    fn name(&self) -> &'static str {
+        TRANSPORT.name()
     }
 
     /// No second message comes, so a client has no more time to begin than to finish.
@@ -91,16 +91,16 @@ impl Session for Exchange {
         Received { used, next }
     }
 
-    fn answer(&mut self, _: u32, wire: &[u8], out: &mut Vec<u8>) -> bool {
+    fn answer(&mut self, _: u32, wire: &[u8], out: &mut Vec<u8>) -> Option<Next> {
         match &self.stage {
-            _ if wire.is_empty() => false,
-            Stage::Asked(envelope) => seal(envelope, wire, out),
-            Stage::Relayed => {
-                push(wire, out);
-                true
+            _ if wire.is_empty() => {}
+            Stage::Asked(envelope) => {
+                let _ = seal(envelope, wire, out);
             }
-            _ => false,
+            Stage::Relayed => push(wire, out),
+            _ => {}
         }
+        None
     }
 
     fn deadline(&self) -> Option<Instant> {

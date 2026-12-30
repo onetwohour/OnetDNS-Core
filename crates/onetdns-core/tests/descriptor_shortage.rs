@@ -3,6 +3,7 @@
 #![cfg(unix)]
 
 use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use onetdns_core::admission::{ConnectionLimiter, Socket};
@@ -29,16 +30,22 @@ fn a_wait_the_os_refuses_pauses_and_every_socket_is_tried() {
 #[test]
 fn connections_and_upstream_sockets_leave_descriptors_for_the_rest() {
     let _alone = alone();
-    let clients = ConnectionLimiter::of_process();
-    let connect = || clients.try_acquire(Socket::Own).ok();
-    let connections: Vec<_> = std::iter::from_fn(connect).collect();
-    assert_eq!(connections.len(), descriptor_limit() / 2);
+    let every_place = |limiter: &Arc<ConnectionLimiter>| {
+        let connect = || limiter.try_acquire(Socket::Own).ok();
+        std::iter::from_fn(connect).collect::<Vec<_>>()
+    };
+    let clients = every_place(ConnectionLimiter::of_process());
+    assert_eq!(clients.len(), descriptor_limit() / 2);
     let sockets = every_upstream_place();
-    assert_eq!(sockets.len(), descriptor_limit() / 4);
+    assert_eq!(sockets.len(), (descriptor_limit() - clients.len()) / 2);
+    let managers = every_place(ConnectionLimiter::of_management());
+    let left = descriptor_limit() - clients.len() - sockets.len();
+    assert_eq!(managers.len(), left / 2);
 
-    drop(connections);
-    let connections = std::iter::from_fn(connect).collect::<Vec<_>>();
-    assert_eq!(connections.len(), (descriptor_limit() - sockets.len()) / 2);
+    drop(clients);
+    let clients = every_place(ConnectionLimiter::of_process());
+    let left = descriptor_limit() - sockets.len() - managers.len();
+    assert_eq!(clients.len(), left / 2);
 }
 
 #[test]

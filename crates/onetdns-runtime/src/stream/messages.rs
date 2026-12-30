@@ -102,9 +102,9 @@ impl Session for Messages {
         Received { used, next }
     }
 
-    fn answer(&mut self, _: u32, wire: &[u8], out: &mut Vec<u8>) -> bool {
+    fn answer(&mut self, _: u32, wire: &[u8], out: &mut Vec<u8>) -> Option<Next> {
         push_message(out, wire);
-        true
+        None
     }
 
     fn deadline(&self) -> Option<Instant> {

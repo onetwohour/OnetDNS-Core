@@ -1,7 +1,6 @@
 //! Shares DHCPv4 bindings with the servers in `cluster_peers`: each sends its own to the others
 //! every 30 seconds, and each takes in those newer than what it holds.
 
-use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -9,11 +8,12 @@ use onetdns_config::Config;
 use onetdns_control::ChangeError;
 use onetdns_core::json::{self, Json};
 use onetdns_core::mac::{parse_mac, MacText};
+use onetdns_core::signal::Signal;
 use onetdns_core::MutexExt;
 use onetdns_edge::dhcp;
 
 use crate::config::RestartHook;
-use crate::threads::{sleep_or_shutdown, JobGroup};
+use crate::threads::JobGroup;
 
 /// Starts the thread sending bindings to the other servers.
 fn spawn_lease_sync(
@@ -21,7 +21,7 @@ fn spawn_lease_sync(
     peers: Vec<String>,
     token: onetdns_core::SecretString,
     resolver: onetdns_http::HostResolver,
-    shutdown: Arc<AtomicBool>,
+    shutdown: Arc<Signal>,
 ) -> std::io::Result<Option<std::thread::JoinHandle<()>>> {
     if peers.is_empty() || token.is_empty() {
         return Ok(None);
@@ -29,7 +29,7 @@ fn spawn_lease_sync(
     std::thread::Builder::new()
         .name("dhcp-sync".into())
         .spawn(move || loop {
-            if sleep_or_shutdown(30, &shutdown) {
+            if shutdown.sleep(Duration::from_secs(30)) {
                 break;
             }
             let items: Vec<String> = pool

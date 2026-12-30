@@ -55,9 +55,12 @@ pub(super) struct Accepted {
     pub listener: Arc<Listener>,
 }
 
+/// Runs in the loop once a message has left, and is dropped if it cannot.
+pub(super) type Left = Box<dyn FnOnce() + Send>;
+
 pub(super) enum Then {
-    /// More messages answer the query. Told once this one has left, and dropped if it cannot.
-    More(Sender<()>),
+    /// More messages answer the query.
+    More(Left),
     /// What it `paid` goes back to the connection's share.
     Done { paid: usize, close: bool },
 }
@@ -79,6 +82,16 @@ impl Promise {
             paid,
             wire: None,
         }
+    }
+
+    /// Sends `wire`, which more is to follow. `left` runs in the loop once it has left, and is
+    /// dropped if it cannot.
+    pub fn send(&self, wire: Vec<u8>, left: impl FnOnce() + Send + 'static) {
+        self.inbox.post(Event::Answer {
+            tag: self.tag,
+            wire,
+            then: Then::More(Box::new(left)),
+        });
     }
 
     /// `wire` comes to `Session::answer`, empty or not.

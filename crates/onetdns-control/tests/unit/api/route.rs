@@ -1308,7 +1308,7 @@ fn a_signed_profile_reaches_the_client_byte_for_byte() {
              Content-Length: {}\r\n\r\n{body}",
         body.len()
     );
-    let response = exchange_bytes(&st, &request);
+    let response = exchange_bytes(&st, request.as_bytes());
     let head_end = response
         .windows(4)
         .position(|window| window == b"\r\n\r\n")

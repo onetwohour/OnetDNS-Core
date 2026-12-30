@@ -26,6 +26,7 @@ use std::time::Duration;
 
 use onetdns_config::Config;
 use onetdns_control::FilterApply;
+use onetdns_core::signal::Signal;
 use onetdns_core::{MutexExt, SnapshotCell};
 
 use crate::atomic_file::atomic_write_private;
@@ -73,7 +74,7 @@ pub(crate) struct ControlDeps {
     /// The config text read when this generation started.
     pub(crate) cfg_text: Option<onetdns_core::SecretString>,
     /// Asks for a new generation.
-    pub(crate) reload: Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) reload: Arc<Signal>,
     /// The config text before the last change, for rollback.
     pub(crate) config_prev: ConfigTextSlot,
     pub(crate) applied_config_text: ConfigTextSlot,
@@ -101,9 +102,9 @@ pub(crate) struct ControlDeps {
     pub(crate) jobs: Arc<JobRegistry>,
     /// Threads to join when this generation ends.
     pub(crate) service_threads: Arc<Mutex<Vec<std::thread::JoinHandle<()>>>>,
-    /// This generation's shutdown flag. Downloads and ACME issuance started from the API watch it,
-    /// so they do not hold up the end of the generation.
-    pub(crate) shutdown: Arc<std::sync::atomic::AtomicBool>,
+    /// This generation's shutdown signal. Downloads and ACME issuance started from the API end on
+    /// it, so they do not hold up the end of the generation.
+    pub(crate) shutdown: Arc<Signal>,
 }
 
 impl ControlDeps {

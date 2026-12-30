@@ -21,7 +21,7 @@ pub(super) fn run(shared: &Shared, machine: &mut impl StateMachine) {
                 }
             }
         }
-        if shared.stopped() {
+        if shared.stopped.is_raised() {
             return;
         }
         shared.progress.wait_past(seen);

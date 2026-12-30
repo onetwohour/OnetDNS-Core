@@ -1,15 +1,17 @@
-//! Control-plane REST API and dashboard server, a hand-written HTTP/1.1 server. Non-blocking
-//! admission hands only complete requests to connection threads. Routes before authentication
-//! stay minimal, and state-changing requests are serialized.
+//! Control-plane REST API and dashboard server, a hand-written HTTP/1.1 server. Event loops carry
+//! its connections, and only complete requests reach a thread. Routes before authentication stay
+//! minimal, and state-changing requests are serialized.
 
 mod admission;
 mod audit;
 mod auth;
 mod caller;
+mod connection;
 mod controls;
 mod failures;
 mod guesses;
 mod http;
+mod live;
 mod login;
 mod openapi;
 mod precondition;
@@ -27,6 +29,7 @@ pub use auth::{
     adopt_credential_key, credential_key, Auth, Role, SessionCheckpoint, SessionStore, UserCred,
 };
 pub use caller::ProxyPolicy;
+pub use connection::ControlConnection;
 pub use controls::{
     cluster_status_without_raft, ChangeError, ClusterWrite, Controls, FilterApply, ListCounts,
     SavedConfig,
@@ -34,7 +37,7 @@ pub use controls::{
 pub use guesses::PasswordGuesses;
 pub use precondition::config_etag;
 pub use route::{clear_acme_http01, control_mutation_lock, set_acme_http01};
-pub use serve::{serve_https_listener, serve_listener, CertificateSource, HandedOver, SharedWeb};
+pub use serve::{control_streams, ControlServer, PlainControl};
 
 use std::sync::Arc;
 
@@ -47,7 +50,7 @@ use crate::metrics::Stats;
 pub type ApiResponse = (&'static str, &'static str, String);
 
 #[derive(Clone)]
-/// Everything the control server needs to handle requests; shared by connection threads.
+/// Everything the control server needs to handle requests.
 pub struct AppState {
     pub stats: Stats,
     pub auth: Arc<Auth>,

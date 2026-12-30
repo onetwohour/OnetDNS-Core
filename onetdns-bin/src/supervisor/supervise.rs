@@ -4,9 +4,10 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+use onetdns_core::signal::Signal;
 
 use super::channel::{self, Hello};
 use super::sys::{self, Process};
@@ -414,18 +415,6 @@ fn kill_child(child: &Worker, console: Option<&ChildConsole>) -> bool {
     }
 }
 
-/// Returns false if a stop arrived first.
-fn sleep_until(delay: Duration, stop: &AtomicBool) -> bool {
-    let deadline = Instant::now() + delay;
-    while Instant::now() < deadline {
-        if stop.load(Ordering::Acquire) {
-            return false;
-        }
-        std::thread::sleep(POLL_INTERVAL.min(deadline.saturating_duration_since(Instant::now())));
-    }
-    !stop.load(Ordering::Acquire)
-}
-
 /// Puts the version an update swapped in on trial before its first worker starts, as the supervisor
 /// of the previous version: a worker that fails before it says hello is reverted too.
 fn trial_after_update() -> Option<Trial> {
@@ -444,7 +433,7 @@ pub fn run(config_path: Option<PathBuf>, no_web: bool) -> BoxResult<()> {
     match supervise(
         config_path,
         no_web,
-        crate::os::shutdown::install_shutdown_handler()?,
+        crate::os::shutdown::install_shutdown_handler(),
         &mut || {},
         None,
     )? {
@@ -459,7 +448,7 @@ pub fn run(config_path: Option<PathBuf>, no_web: bool) -> BoxResult<()> {
 #[cfg(windows)]
 pub fn run_service(
     config_path: Option<PathBuf>,
-    stop: Arc<AtomicBool>,
+    stop: Arc<Signal>,
     starting: &mut dyn FnMut(),
     ready: Box<dyn FnOnce()>,
 ) -> BoxResult<Ended> {
@@ -475,14 +464,14 @@ pub enum Ended {
     Superseded,
 }
 
-/// Supervises workers until `stop` is set. Also settles updates: a new version that exits before
+/// Supervises workers until `stop` is raised. Also settles updates: a new version that exits before
 /// ready or misses its deadline is reverted, a child's update exit starts the swapped executable,
 /// and a successor that took over is handed to the supervisor of its own version where the platform
 /// can exec one.
 fn supervise(
     config_path: Option<PathBuf>,
     no_web: bool,
-    stop: Arc<AtomicBool>,
+    stop: Arc<Signal>,
     starting: &mut dyn FnMut(),
     ready: Option<Box<dyn FnOnce()>>,
 ) -> BoxResult<Ended> {
@@ -534,7 +523,7 @@ fn put_back(
 struct Supervisor {
     config_path: Option<PathBuf>,
     no_web: bool,
-    stop: Arc<AtomicBool>,
+    stop: Arc<Signal>,
     program: PathBuf,
     console: Option<ChildConsole>,
     /// Called once, when a worker is first ready.
@@ -558,7 +547,7 @@ struct Supervisor {
 
 /// How watching one worker ended.
 enum Watched {
-    /// `stop` was set and the workers are stopped.
+    /// `stop` was raised and the workers are stopped.
     Stopped,
     /// The worker spoke another handoff protocol and was killed.
     Superseded,
@@ -579,7 +568,7 @@ impl Supervisor {
     fn new(
         config_path: Option<PathBuf>,
         no_web: bool,
-        stop: Arc<AtomicBool>,
+        stop: Arc<Signal>,
         ready: Option<Box<dyn FnOnce()>>,
         adopted: bool,
     ) -> BoxResult<Self> {
@@ -620,7 +609,7 @@ impl Supervisor {
     /// `starting` is called while no worker has been ready yet.
     fn run(&mut self, mut next: Option<Worker>, starting: &mut dyn FnMut()) -> BoxResult<Ended> {
         loop {
-            if self.stop.load(Ordering::Acquire) {
+            if self.stop.is_raised() {
                 return Ok(Ended::Stopped);
             }
             let child = match next.take() {
@@ -667,7 +656,7 @@ impl Supervisor {
         let mut ending: Option<Ending> = None;
         let mut reported: Option<Instant> = None;
         loop {
-            if self.stop.load(Ordering::Acquire) {
+            if self.stop.is_raised() {
                 if let Some(successor) = successor.take() {
                     terminate_child(&successor.worker, self.console.as_ref());
                 }
@@ -865,7 +854,7 @@ impl Supervisor {
         if let Some(console) = &self.console {
             console.child_exited(status);
         }
-        if self.stop.load(Ordering::Acquire) {
+        if self.stop.is_raised() {
             return Ok(false);
         }
         if let Some(trial) = self.trial.take() {
@@ -913,7 +902,7 @@ impl Supervisor {
                     restarts = self.restarts,
                     "DNS service process exited abnormally; restarting it"
                 );
-                Ok(sleep_until(delay, &self.stop))
+                Ok(!self.stop.sleep(delay))
             }
         }
     }

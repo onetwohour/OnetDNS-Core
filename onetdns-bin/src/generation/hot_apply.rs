@@ -1,11 +1,12 @@
 //! Applies a config change to the running generation without building a new one.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use onetdns_config::Config;
 use onetdns_control::FilterApply;
+use onetdns_core::signal::Signal;
 use onetdns_core::{MutexExt, SnapshotCell};
 
 use super::build_user_creds;
@@ -295,7 +296,7 @@ struct Effects {
     /// Zones the new store added or gave a new serial, notified once the apply stands.
     notices: Vec<(onetdns_proto::Name, u32)>,
     /// Lets the router advertisements of the new edge services go out once the apply stands.
-    announce: Arc<AtomicBool>,
+    announce: Arc<Signal>,
 }
 
 /// Lookups made while preparing a config leave from its `query_source`, as they do at startup.
@@ -695,7 +696,7 @@ impl HotApplyDeps {
         };
         undo.push(move || follow_mac(previous));
         undo.check(follow_mac(next))?;
-        let announce = Arc::new(AtomicBool::new(false));
+        let announce = Arc::<Signal>::default();
         if groups.contains(&ApplyGroup::EdgeServices) {
             let kept = EdgeRollback::keep(dhcp_slot, dhcp6_slot);
             undo.push(move || kept.undo(previous, edge_services, dhcp_slot, dhcp6_slot, mac_cache));
@@ -814,7 +815,7 @@ impl HotApplyDeps {
         for (origin, serial) in effects.notices {
             self.zones.notify.enqueue(&origin, serial);
         }
-        effects.announce.store(true, Ordering::Release);
+        effects.announce.raise();
 
         self.runtime_cfg.store(Arc::new(next.clone()));
         // The deferred build reads the stored config.

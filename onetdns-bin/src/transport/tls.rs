@@ -1,39 +1,44 @@
 //! TLS around the sessions of an encrypted stream listener.
 
 use std::io::ErrorKind;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use onetdns_core::SnapshotCell;
-use onetdns_runtime::stream::{Left, Next, Queries, Received, Service, Session, MESSAGE_DEADLINE};
-use onetdns_runtime::{observe, Transport};
+use onetdns_runtime::observe;
+use onetdns_runtime::stream::{Next, Queries, Received, Service, Session, MESSAGE_DEADLINE};
 use onetdns_tls::record::TlsRecord;
 use onetdns_tls::{ServerConfig, TlsConnection, TlsError, TlsHandshake};
-
-use crate::native::NativeServer;
 
 /// What a listener serves over TLS.
 pub(super) trait Protocol: Send + Sync + 'static {
     type Session: Session + 'static;
 
-    const TRANSPORT: Transport;
+    /// What the errors of its connections are counted under.
+    const NAME: &'static str;
+
+    /// Whether a connection from `source` closes at once.
+    fn ignores(&self, source: IpAddr) -> bool;
 
     fn start(self: &Arc<Self>, client: SocketAddr, tls: &TlsConnection) -> Self::Session;
-
-    /// Takes the connection after `Next::Leave`, with the data `session` left unused.
-    fn leave(_session: Self::Session, _tls: TlsConnection, _data: Vec<u8>, _left: Left) {}
 }
 
 pub(super) struct TlsService<P> {
-    pub tls: Arc<SnapshotCell<ServerConfig>>,
-    pub handler: Arc<NativeServer>,
-    pub protocol: Arc<P>,
+    tls: Arc<SnapshotCell<ServerConfig>>,
+    protocol: Arc<P>,
+}
+
+impl<P> TlsService<P> {
+    pub(super) fn new(tls: Arc<SnapshotCell<ServerConfig>>, protocol: P) -> Self {
+        let protocol = Arc::new(protocol);
+        Self { tls, protocol }
+    }
 }
 
 impl<P: Protocol> Service for TlsService<P> {
-    fn transport(&self) -> Transport {
-        P::TRANSPORT
+    fn name(&self) -> &'static str {
+        P::NAME
     }
 
     fn idle_timeout(&self) -> Duration {
@@ -41,7 +46,7 @@ impl<P: Protocol> Service for TlsService<P> {
     }
 
     fn open(&self, client: SocketAddr) -> Option<Box<dyn Session>> {
-        if self.handler.drops_source(client.ip()) {
+        if self.protocol.ignores(client.ip()) {
             return None;
         }
         let handshake = TlsHandshake::server(self.tls.load().as_arc().clone())
@@ -58,7 +63,7 @@ impl<P: Protocol> Service for TlsService<P> {
 }
 
 fn record<P: Protocol>(stage: &'static str, client: SocketAddr, error: &TlsError) {
-    observe::record_error(P::TRANSPORT.name(), stage, Some(client), error);
+    observe::record_error(P::NAME, stage, Some(client), error);
 }
 
 struct Tls<P: Protocol> {
@@ -120,7 +125,7 @@ impl<P: Protocol> Session for Tls<P> {
         if used > 0 || waited {
             self.by = None;
         }
-        if used < input.len() {
+        if used < input.len() && open.next != Next::End {
             self.by
                 .get_or_insert_with(|| queries.now() + MESSAGE_DEADLINE);
         }
@@ -130,13 +135,16 @@ impl<P: Protocol> Session for Tls<P> {
         }
     }
 
-    fn answer(&mut self, stream: u32, wire: &[u8], out: &mut Vec<u8>) -> bool {
+    fn answer(&mut self, stream: u32, wire: &[u8], out: &mut Vec<u8>) -> Option<Next> {
         let Stage::Open(open) = &mut self.stage else {
-            return false;
+            return Some(Next::End);
         };
         let start = open.tls.begin(2 + wire.len(), out);
-        let went = open.session.answer(stream, wire, out);
-        open.tls.finish(start, out).is_ok() && went
+        let next = open.session.answer(stream, wire, out);
+        let sealed = open.tls.finish(start, out);
+        let next = sealed.map_or(Some(Next::End), |()| next);
+        open.next = next.unwrap_or(open.next);
+        next
     }
 
     fn deadline(&self) -> Option<Instant> {
@@ -159,12 +167,6 @@ impl<P: Protocol> Session for Tls<P> {
         self.stopped = true;
         if let Stage::Open(open) = &mut self.stage {
             open.stop(out);
-        }
-    }
-
-    fn leave(self: Box<Self>, left: Left) {
-        if let Stage::Open(open) = self.stage {
-            P::leave(open.session, open.tls, open.plain, left);
         }
     }
 

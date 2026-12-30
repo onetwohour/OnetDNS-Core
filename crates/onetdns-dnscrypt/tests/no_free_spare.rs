@@ -2,10 +2,10 @@
 //! anything else in the process, so this binary holds only this test.
 
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use onetdns_core::signal::Signal;
 use onetdns_core::workers::Extra;
 use onetdns_dnscrypt::client::{Certificate, Session};
 use onetdns_dnscrypt::server::{self, Handler, Local};
@@ -43,7 +43,7 @@ fn with_no_spare_free_the_reader_resolves_the_query_itself() {
         Certificate::verify(&provider.cert_bytes(), &provider.provider_public_key(), now).unwrap();
     let socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     let addr = socket.local_addr().unwrap();
-    let stop = Arc::new(AtomicBool::new(false));
+    let stop = Arc::new(Signal::default());
     let serving = {
         let stop = stop.clone();
         std::thread::spawn(move || {
@@ -58,14 +58,15 @@ fn with_no_spare_free_the_reader_resolves_the_query_itself() {
         256,
     );
     client.send(&sealed).unwrap();
-    let wait = onetdns_core::udp::RecvWait::new(Duration::from_secs(5));
-    wait.install(&client).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
     let mut buf = [0u8; 512];
-    let answer = wait
-        .recv(&client, &mut buf)
+    let answer = client
+        .recv(&mut buf)
         .ok()
         .and_then(|len| session.open(&buf[..len], &nonce));
-    stop.store(true, Ordering::Release);
+    stop.raise();
     let answer = answer.expect("빈 예비 워커가 없을 때 리더가 직접 풀지 않았습니다");
     assert_eq!(&answer[..3], &[0x00, 0x09, 0x81]);
     // Woken so the reader sees the signal now rather than at its next receive timeout.

@@ -1,8 +1,7 @@
 //! Live delivery: replaying the query log from where a client left off, then following it.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex};
 
 use onetdns_core::MutexExt;
 
@@ -19,16 +18,15 @@ const READ_BYTES: usize = 64 * 1024;
 /// The last record a client read. A run that never stored a record's ID gives it out again, so
 /// the record's time tells it from another under the same ID.
 #[derive(Clone, Copy, Debug)]
-pub struct LastRead {
+pub(crate) struct LastRead {
     pub id: u64,
     pub ts_ms: u64,
 }
 
 /// Reads the query log from where a client left off, then follows it. Records it has not read can
 /// leave the ring; it is then closed, so the client reconnects and learns of the gap.
-pub struct QuerySubscription {
+pub(crate) struct QuerySubscription {
     recent: Arc<Mutex<RecentLog>>,
-    arrived: Arc<Condvar>,
     metrics: Arc<Metrics>,
     retention_ms: Arc<AtomicU64>,
     /// ID of the next record to read.
@@ -38,7 +36,6 @@ pub struct QuerySubscription {
     /// Events from before subscribing were already evicted, so some are missing.
     pub replay_gap: bool,
     closed: bool,
-    copied: CopiedRecords,
 }
 
 impl QuerySubscription {
@@ -65,14 +62,12 @@ impl QuerySubscription {
         drop(ring);
         QuerySubscription {
             recent: stats.recent.clone(),
-            arrived: stats.arrived.clone(),
             metrics: stats.metrics.clone(),
             retention_ms: stats.retention_ms.clone(),
             next_id,
             live_from,
             replay_gap,
             closed: false,
-            copied: CopiedRecords::default(),
         }
     }
 
@@ -81,52 +76,39 @@ impl QuerySubscription {
         self.next_id < self.live_from
     }
 
-    /// The next records, oldest first, waiting up to `timeout` for one. None once it fell behind.
-    pub fn read(&mut self, timeout: Duration) -> Option<impl Iterator<Item = QueryEvent> + '_> {
+    /// The next records there are, oldest first, by way of `copied`. None once it fell behind.
+    pub fn read<'a>(
+        &mut self,
+        copied: &'a mut CopiedRecords,
+    ) -> Option<impl Iterator<Item = QueryEvent> + 'a> {
         if self.closed {
             return None;
         }
-        let deadline = Instant::now() + timeout;
         let cutoff = retention_cutoff_us(self.retention_ms.load(Ordering::Acquire));
-        let mut recent = self.recent.lock_recover();
-        loop {
-            if recent.lost_for(self.next_id, self.live_from) {
-                drop(recent);
-                self.fall_behind();
-                return None;
-            }
-            let replaying = self.replaying();
-            self.copied.clear();
-            let from = recent.index_after(self.next_id.saturating_sub(1));
-            for (id, record) in recent.iter_from(from) {
-                let full = self.copied.bytes.len() + record.bytes().len() > READ_BYTES;
-                if (replaying && id >= self.live_from) || (full && !self.copied.ids.is_empty()) {
-                    break;
-                }
-                self.next_id = id.saturating_add(1);
-                if record.ts_us() >= cutoff {
-                    self.copied.push(id, &record);
-                }
-            }
-            if !self.copied.ids.is_empty() {
+        let recent = self.recent.lock_recover();
+        if recent.lost_for(self.next_id, self.live_from) {
+            drop(recent);
+            self.fall_behind();
+            return None;
+        }
+        let replaying = self.replaying();
+        copied.clear();
+        let from = recent.index_after(self.next_id.saturating_sub(1));
+        for (id, record) in recent.iter_from(from) {
+            let full = copied.bytes.len() + record.bytes().len() > READ_BYTES;
+            if (replaying && id >= self.live_from) || (full && !copied.ids.is_empty()) {
                 break;
             }
-            if replaying {
-                self.next_id = self.live_from;
-                break;
+            self.next_id = id.saturating_add(1);
+            if record.ts_us() >= cutoff {
+                copied.push(id, &record);
             }
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                break;
-            }
-            recent = self
-                .arrived
-                .wait_timeout(recent, left)
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .0;
         }
         drop(recent);
-        Some(self.copied.events())
+        if replaying && copied.ids.is_empty() {
+            self.next_id = self.live_from;
+        }
+        Some(copied.events())
     }
 
     fn fall_behind(&mut self) {
@@ -148,7 +130,7 @@ impl QuerySubscription {
 
 /// Records copied out of the ring so conversion runs without its lock.
 #[derive(Default)]
-pub(super) struct CopiedRecords {
+pub(crate) struct CopiedRecords {
     ids: Vec<u64>,
     bytes: Vec<u8>,
 }

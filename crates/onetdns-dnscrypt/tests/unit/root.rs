@@ -274,14 +274,13 @@ fn full_dnscrypt_roundtrip() {
 /// Runs the real listener loop: correct crypto with a wrong wire layout would still lock out
 /// every client.
 fn dnscrypt_listener_answers_over_a_real_socket() {
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
 
     let provider = Provider::generate("2.dnscrypt-cert.onetdns", 86400);
     let provider_pub = provider.provider_public_key();
     let server_socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).expect("서버 소켓");
     let server_addr = server_socket.local_addr().expect("서버 주소");
-    let shutdown = Arc::new(AtomicBool::new(false));
+    let shutdown = Arc::new(onetdns_core::signal::Signal::default());
 
     let answer: &[u8] =
         b"\x12\x34\x81\x80\x00\x01\x00\x01\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01";
@@ -365,7 +364,7 @@ fn dnscrypt_listener_answers_over_a_real_socket() {
     let plain = unsealed(&shared, &response_nonce, &buf[32..n]).expect("응답 복호화");
     assert_eq!(plain, answer, "와이어로 받은 응답 = 서버가 만든 응답");
 
-    shutdown.store(true, Ordering::Release);
+    shutdown.raise();
     listener
         .join()
         .expect("리스너 스레드")

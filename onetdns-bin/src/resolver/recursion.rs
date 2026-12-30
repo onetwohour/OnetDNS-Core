@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use onetdns_config::Config;
+use onetdns_core::signal::Signal;
 
 /// Built in, the roots of one family: IPv4 unless it is off or IPv6 is preferred, so a host whose
 /// IPv6 path is broken does not wait on IPv6 roots.
@@ -45,7 +46,7 @@ pub(crate) fn new_recursor(roots: Vec<SocketAddr>, timeout: Duration) -> onetdns
 pub(crate) fn detect_dns53_interception(
     roots: Vec<SocketAddr>,
     timeout: Duration,
-    shutdown: Arc<std::sync::atomic::AtomicBool>,
+    shutdown: Arc<Signal>,
 ) -> Option<std::thread::JoinHandle<()>> {
     use std::sync::atomic::{AtomicBool, Ordering};
     static PROBED: AtomicBool = AtomicBool::new(false);
@@ -84,31 +85,30 @@ pub(crate) fn detect_dns53_interception(
             };
             let mut silent_root = None;
             'roots: for root in roots.iter().take(3) {
-                if shutdown.load(Ordering::Relaxed) {
+                if shutdown.is_raised() {
                     return;
                 }
                 let Ok(sock) = onetdns_core::udp::connect(*root) else {
                     continue;
                 };
-                let wait = onetdns_core::udp::RecvWait::new(
-                    probe_timeout.min(Duration::from_millis(250)),
-                );
-                if wait.install(&sock).is_err() || sock.send(&wire).is_err() {
+                if sock.set_nonblocking(true).is_err() || sock.send(&wire).is_err() {
                     continue;
                 }
                 let mut buf = [0u8; 1500];
                 let deadline = std::time::Instant::now() + probe_timeout;
                 let n = loop {
-                    if shutdown.load(Ordering::Relaxed) {
+                    if shutdown.is_raised() {
                         return;
                     }
-                    match wait.recv(&sock, &mut buf) {
+                    let left = deadline.saturating_duration_since(std::time::Instant::now());
+                    match sock.recv(&mut buf) {
                         Ok(n) => break n,
                         Err(error)
-                            if matches!(
-                                error.kind(),
-                                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                            ) && std::time::Instant::now() < deadline => {}
+                            if error.kind() == std::io::ErrorKind::WouldBlock
+                                && !left.is_zero() =>
+                        {
+                            shutdown.wait_readable(&sock, left);
+                        }
                         Err(_) => {
                             silent_root.get_or_insert(*root);
                             continue 'roots;
@@ -137,7 +137,7 @@ pub(crate) fn detect_dns53_interception(
                 return;
             }
             if let Some(root) = silent_root {
-                if !shutdown.load(Ordering::Relaxed) && tcp_gives_referral(root) {
+                if !shutdown.is_raised() && tcp_gives_referral(root) {
                     authority_tcp_switch().store(true, Ordering::Relaxed);
                     onetdns_core::warn!(event = "net.port53_udp_blocked",
                         root = %root,

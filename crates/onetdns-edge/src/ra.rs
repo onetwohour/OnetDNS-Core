@@ -8,8 +8,9 @@
 mod linux;
 
 use std::net::Ipv6Addr;
-use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
+
+use onetdns_core::signal::Signal;
 
 const ICMP6_RA: u8 = 134;
 const ICMP6_RS: u8 = 133;
@@ -267,12 +268,12 @@ fn interface_mac(interface_index: u32) -> Option<[u8; 6]> {
 }
 
 /// Does not start without an interval or a prefix. The socket opens before the thread, so a start
-/// that cannot open it fails. Nothing goes out before `announce` is set: hosts keep what an
+/// that cannot open it fails. Nothing goes out before `announce` is raised: hosts keep what an
 /// advertisement told them for its lifetimes, so one from a change that is undone stays with them.
 pub fn spawn_ra(
     cfg: RaConfig,
-    shutdown: Arc<AtomicBool>,
-    announce: Arc<AtomicBool>,
+    shutdown: Arc<Signal>,
+    announce: Arc<Signal>,
 ) -> std::io::Result<Option<std::thread::JoinHandle<()>>> {
     if cfg.interval == 0 || cfg.prefix.is_unspecified() {
         return Ok(None);

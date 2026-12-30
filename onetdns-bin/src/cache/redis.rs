@@ -472,8 +472,8 @@ impl RedisClient {
         } else {
             IpAddr::from(Ipv6Addr::UNSPECIFIED)
         };
-        let stream = upstream::connect(addr, (any, 0).into(), time_left(deadline)?)?;
-        let mut tcp = DeadlineTcp::new(stream, deadline);
+        let stream = upstream::start_connect(addr, (any, 0).into())?;
+        let mut tcp = DeadlineTcp::connecting(stream, deadline)?;
         // A command is one small write followed by a wait for the reply, so Nagle delay would
         // become query delay.
         let _ = tcp.get_ref().set_nodelay(true);

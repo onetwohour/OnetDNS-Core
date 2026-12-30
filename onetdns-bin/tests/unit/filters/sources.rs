@@ -251,7 +251,7 @@ fn a_failed_download_is_shown_until_one_works() {
     let store = store(&dir);
     let source = Source::blocklist(URL);
     let claim = store.claim(&source).unwrap();
-    let stop = Arc::new(AtomicBool::new(false));
+    let stop = Arc::<Signal>::default();
     assert!(claim.refresh(&FilterBuilds::default(), &stop).is_err());
     let status = store.status(&source);
     assert!(status.error.is_some() && status.saved.is_none());
@@ -260,7 +260,7 @@ fn a_failed_download_is_shown_until_one_works() {
     let status = store.status(&source);
     assert!(status.error.is_none() && status.saved.is_some());
 
-    stop.store(true, Ordering::Relaxed);
+    stop.raise();
     assert!(claim.refresh(&FilterBuilds::default(), &stop).is_err());
     assert!(
         store.status(&source).error.is_none(),

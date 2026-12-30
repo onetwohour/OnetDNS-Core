@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use onetdns_cluster::transport::{ApplyError, Peer, RaftHandle, RaftServer, StateMachine};
 use onetdns_config::{Config, RaftPeer};
+use onetdns_core::signal::Signal;
 use onetdns_core::{to_hex, MutexExt};
 use sha2::{Digest, Sha256};
 
@@ -38,8 +39,8 @@ struct RaftRuntimeIdentity {
 
 #[derive(Clone)]
 struct RaftGenerationApply {
-    /// Set to make the config reload.
-    reload: Arc<std::sync::atomic::AtomicBool>,
+    /// Raised to make the config reload.
+    reload: Arc<Signal>,
     hot_apply: HotConfigApply,
 }
 
@@ -54,8 +55,8 @@ struct RaftApplyContext {
     generation: Mutex<RaftGenerationApply>,
     /// What the applied entries agreed on; a proposal is checked against it.
     state: Mutex<RaftConfigSnapshot>,
-    /// Set when this node's Raft stops; see [`Self::stop_waiting`].
-    stopping: std::sync::atomic::AtomicBool,
+    /// Raised when this node's Raft stops; see [`Self::stop_waiting`].
+    stopping: Signal,
 }
 
 impl RaftApplyContext {
@@ -72,15 +73,14 @@ impl RaftApplyContext {
             applied,
             generation: Mutex::new(generation),
             state: Mutex::new(state),
-            stopping: std::sync::atomic::AtomicBool::new(false),
+            stopping: Signal::default(),
         }
     }
 
     /// Makes the apply thread give up a wait for the config write lock, and so the entry it was
     /// applying: whoever stops Raft may hold that lock while it waits for the thread to end.
     fn stop_waiting(&self) {
-        self.stopping
-            .store(true, std::sync::atomic::Ordering::Release);
+        self.stopping.raise();
         config_write_lock().wake();
     }
 
@@ -117,7 +117,7 @@ impl RaftApplyContext {
         };
         *self.generation.lock_recover() = generation.clone();
         if changed_during_start {
-            crate::threads::raise(&generation.reload);
+            generation.reload.raise();
         }
         Ok(changed_during_start)
     }
@@ -464,7 +464,7 @@ pub(crate) fn raft_restart(
     path: Option<PathBuf>,
     prev: ConfigTextSlot,
     applied: ConfigTextSlot,
-    reload: Arc<std::sync::atomic::AtomicBool>,
+    reload: Arc<Signal>,
     hot_apply: HotConfigApply,
 ) -> RaftRestart {
     let generation = RaftGenerationApply { reload, hot_apply };

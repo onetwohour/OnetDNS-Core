@@ -26,11 +26,10 @@ pub(super) fn report_arrival_interface(socket: &UdpSocket) -> io::Result<()> {
     Ok(())
 }
 
-/// Ends with WouldBlock or TimedOut at the socket receive timeout.
+/// Fails with `WouldBlock` when no datagram has arrived.
 pub(super) fn recv_with_interface(
     socket: &UdpSocket,
     buf: &mut [u8],
-    flags: libc::c_int,
 ) -> io::Result<(usize, Option<u32>)> {
     let info_len = u32::try_from(std::mem::size_of::<libc::in_pktinfo>())
         .expect("The size of in_pktinfo fits in u32");
@@ -50,7 +49,8 @@ pub(super) fn recv_with_interface(
     message.msg_control = control.as_mut_ptr().cast();
     message.msg_controllen = space as _;
     // SAFETY: The buffers and control data `message` points to live for the whole call.
-    let received = unsafe { libc::recvmsg(socket.as_raw_fd(), &raw mut message, flags) };
+    let received =
+        unsafe { libc::recvmsg(socket.as_raw_fd(), &raw mut message, libc::MSG_DONTWAIT) };
     let len = usize::try_from(received).map_err(|_| io::Error::last_os_error())?;
     let mut interface = None;
     // SAFETY: Kernel-filled control data is walked only with the CMSG macros, within

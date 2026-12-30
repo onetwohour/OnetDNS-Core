@@ -65,36 +65,16 @@ pub fn bind_server_socket(server_ip: Ipv4Addr, port: u16) -> io::Result<UdpSocke
     Ok(socket)
 }
 
-/// The interface index is None where the platform cannot tell. Fails with WouldBlock or TimedOut
-/// when nothing arrives in time.
-pub fn recv_request(
-    socket: &UdpSocket,
-    wait: onetdns_core::udp::RecvWait,
-    buf: &mut [u8],
-) -> io::Result<(usize, Option<u32>)> {
+/// The interface index is None where the platform cannot tell. Fails with `WouldBlock` when no
+/// request has arrived.
+pub fn recv_request(socket: &UdpSocket, buf: &mut [u8]) -> io::Result<(usize, Option<u32>)> {
     #[cfg(target_os = "linux")]
     {
-        let _ = wait;
-        linux::recv_with_interface(socket, buf, 0)
+        linux::recv_with_interface(socket, buf)
     }
     #[cfg(not(target_os = "linux"))]
     {
-        wait.recv_from(socket, buf).map(|(n, _)| (n, None))
-    }
-}
-
-/// Like `recv_request`, but fails with `WouldBlock` at once when nothing is queued.
-pub fn try_recv_request(socket: &UdpSocket, buf: &mut [u8]) -> io::Result<(usize, Option<u32>)> {
-    #[cfg(target_os = "linux")]
-    {
-        linux::recv_with_interface(socket, buf, libc::MSG_DONTWAIT)
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        if !onetdns_core::poll::readable(socket, std::time::Duration::ZERO)? {
-            return Err(io::ErrorKind::WouldBlock.into());
-        }
-        socket.recv_from(buf).map(|(n, _)| (n, None))
+        super::recv_queued(socket, buf).map(|(n, _)| (n, None))
     }
 }
 

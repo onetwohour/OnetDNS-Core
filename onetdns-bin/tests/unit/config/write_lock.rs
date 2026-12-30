@@ -11,7 +11,7 @@ fn ends<T>(waiter: &std::thread::JoinHandle<T>) -> bool {
     waiter.is_finished()
 }
 
-fn waiter(lock: &Arc<ConfigWriteLock>, stop: &Arc<AtomicBool>) -> std::thread::JoinHandle<bool> {
+fn waiter(lock: &Arc<ConfigWriteLock>, stop: &Arc<Signal>) -> std::thread::JoinHandle<bool> {
     let (lock, stop) = (lock.clone(), stop.clone());
     std::thread::spawn(move || lock.lock_unless(&stop).is_some())
 }
@@ -21,11 +21,11 @@ fn waiter(lock: &Arc<ConfigWriteLock>, stop: &Arc<AtomicBool>) -> std::thread::J
 /// the lock.
 fn a_waiter_told_to_stop_gives_the_wait_up() {
     let lock = Arc::new(ConfigWriteLock::new());
-    let stop = Arc::new(AtomicBool::new(false));
+    let stop = Arc::<Signal>::default();
     let held = lock.lock();
     let waiter = waiter(&lock, &stop);
     std::thread::sleep(Duration::from_millis(20));
-    stop.store(true, Ordering::Release);
+    stop.raise();
     lock.wake();
     let gave_up = ends(&waiter);
     drop(held);
@@ -41,7 +41,7 @@ fn a_waiter_told_to_stop_gives_the_wait_up() {
 #[test]
 fn a_waiter_not_told_to_stop_waits_for_the_lock() {
     let lock = Arc::new(ConfigWriteLock::new());
-    let stop = Arc::new(AtomicBool::new(false));
+    let stop = Arc::<Signal>::default();
     let held = lock.lock();
     let waiter = waiter(&lock, &stop);
     std::thread::sleep(Duration::from_millis(20));

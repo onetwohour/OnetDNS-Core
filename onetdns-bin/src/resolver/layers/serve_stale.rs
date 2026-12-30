@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use onetdns_core::flight::{FlightTable, Follower};
+use onetdns_core::signal::Signal;
 use onetdns_core::workers::{Closures, Pool};
 use onetdns_core::{BoundedMap, Sharded, Uptime};
 use onetdns_proto::{ede_code, Edns, Message, Record, RecordType, ResponseCode};
@@ -93,10 +94,10 @@ pub struct ServeStaleLayer {
     stale_first: bool,
     /// The refreshes under way. Each holds a refresh thread, so those bound them.
     refreshing: Arc<FlightTable<StaleKey, ResolveOutcome>>,
-    /// Set while this layer is being dropped.
-    stop: Arc<std::sync::atomic::AtomicBool>,
-    /// Set while the whole server shuts down.
-    shutdown: Arc<std::sync::atomic::AtomicBool>,
+    /// Raised once this layer is being dropped.
+    stop: Arc<Signal>,
+    /// Raised once the generation ends.
+    shutdown: Arc<Signal>,
     /// A refresh resolves what the query that started it would have, so its thread comes out of
     /// the budget the query's would.
     refreshes: Arc<Pool<Closures>>,
@@ -138,8 +139,8 @@ impl ServeStaleLayer {
             refreshing: Arc::new(FlightTable::new(|| {
                 ResolveOutcome::Failure(ResolveFailure::Permanent(None))
             })),
-            stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            shutdown: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            stop: Arc::default(),
+            shutdown: Arc::default(),
             refreshes: Pool::new("onetdns-stale-refresh", Closures, 0),
         }
     }
@@ -150,7 +151,7 @@ impl ServeStaleLayer {
     }
 
     /// So refreshes do not hold up shutdown.
-    pub fn with_shutdown(mut self, shutdown: Arc<std::sync::atomic::AtomicBool>) -> Self {
+    pub fn with_shutdown(mut self, shutdown: Arc<Signal>) -> Self {
         self.shutdown = shutdown;
         self
     }
@@ -361,9 +362,7 @@ impl ServeStaleLayer {
     /// Joins the refresh of `key` under way, or starts one on a refresh thread. None while the
     /// layer stops, and when no thread is free.
     fn spawn_refresh(&self, request: &Message, key: &StaleKey) -> Option<Follower<ResolveOutcome>> {
-        if self.stop.load(std::sync::atomic::Ordering::Relaxed)
-            || self.shutdown.load(std::sync::atomic::Ordering::Relaxed)
-        {
+        if self.stop.is_raised() || self.shutdown.is_raised() {
             return None;
         }
         let (refresh, leader) = self.refreshing.follow(key.clone());
@@ -380,15 +379,11 @@ impl ServeStaleLayer {
         // Before the refresh is submitted, so before its resolution starts.
         let epoch = self.cache.epoch();
         let submitted = self.submit_refresh(move || {
-            if stop.load(std::sync::atomic::Ordering::Relaxed)
-                || shutdown.load(std::sync::atomic::Ordering::Relaxed)
-            {
+            if stop.is_raised() || shutdown.is_raised() {
                 return;
             }
             let outcome = inner.resolve_outcome(&request);
-            if !stop.load(std::sync::atomic::Ordering::Relaxed)
-                && !shutdown.load(std::sync::atomic::Ordering::Relaxed)
-            {
+            if !stop.is_raised() && !shutdown.is_raised() {
                 Self::settle_shared(&store, keep, epoch, &request, key, &outcome);
             }
             leader.finish(&outcome);
@@ -457,7 +452,7 @@ impl Drop for ServeStaleLayer {
     /// Waits for running refreshes; otherwise a refresh would touch what is already gone. The
     /// refresh threads leave with the layer, so their places come back at once.
     fn drop(&mut self) {
-        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.stop.raise();
         self.refreshes.close(None);
     }
 }

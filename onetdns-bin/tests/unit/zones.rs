@@ -6,8 +6,6 @@ use onetdns_core::test_scratch::ScratchDir;
 #[test]
 /// A config apply makes both restarts ready before the steps that may still fail.
 fn a_restart_stops_the_running_jobs_only_when_it_starts() {
-    use std::sync::atomic::Ordering;
-
     let zones = serving(Default::default(), CatalogSerials::beside(None));
     let reload: StoreReload = Arc::new(|_: &ConfigWriteGuard<'_>| Ok(()));
     let (transfers, rollover) = (Arc::<JobGroup>::default(), Arc::<JobGroup>::default());
@@ -19,11 +17,11 @@ fn a_restart_stops_the_running_jobs_only_when_it_starts() {
         let running = jobs.restart();
         let start = restart(&Config::default()).unwrap();
         assert!(
-            !running.load(Ordering::SeqCst),
+            !running.is_raised(),
             "아직 실패할 수 있는 적용이 돌던 작업을 멈췄습니다"
         );
         start();
-        assert!(running.load(Ordering::SeqCst));
+        assert!(running.is_raised());
         jobs.retire_all();
     }
 }

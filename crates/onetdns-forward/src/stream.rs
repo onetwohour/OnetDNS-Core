@@ -147,7 +147,7 @@ impl Stream {
             tls.seal(plain, &mut self.out).map_err(broken)?;
         } else {
             if self.out.is_empty() {
-                plain = &plain[write(&mut self.socket, plain)?..];
+                plain = &plain[write(&self.socket, plain)?..];
             }
             self.out.extend_from_slice(plain);
         }
@@ -207,7 +207,7 @@ impl Stream {
     /// Writes what waits, as far as the socket takes it.
     pub(crate) fn flush(&mut self) -> Result<(), ForwardError> {
         if !self.out.is_empty() {
-            let written = write(&mut self.socket, &self.out)?;
+            let written = write(&self.socket, &self.out)?;
             self.out.drain(..written);
         }
         Ok(())
@@ -317,7 +317,7 @@ impl Tls {
 }
 
 /// How many of `bytes` the socket took.
-fn write(socket: &mut impl Write, bytes: &[u8]) -> Result<usize, ForwardError> {
+fn write(mut socket: &TcpStream, bytes: &[u8]) -> Result<usize, ForwardError> {
     let mut written = 0;
     while written < bytes.len() {
         match socket.write(&bytes[written..]) {

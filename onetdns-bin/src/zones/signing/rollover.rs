@@ -7,11 +7,12 @@
 //! wait before it is over, so serving it early does no harm.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use onetdns_config::Config;
 use onetdns_core::fs::{read_regular_text, read_text_limited};
+use onetdns_core::signal::Signal;
 use onetdns_core::unix_now;
 use onetdns_dnssec::sign::{SignAlgorithm, ZoneSigner};
 use onetdns_proto::Name;
@@ -20,7 +21,7 @@ use zeroize::Zeroizing;
 use super::{key_algorithm, new_key_pem, zone_is_split_key, zsk_path_for, ZoneStoreHandle};
 use crate::atomic_file::{atomic_write_private, replace_file};
 use crate::config::{config_write_lock, StagedRestart, Start};
-use crate::threads::{sleep_or_shutdown, JobGroup, ReadyThread};
+use crate::threads::{JobGroup, ReadyThread};
 use crate::zones::StoreReload;
 use crate::LOCAL_STATE_MAX_BYTES;
 
@@ -362,17 +363,17 @@ fn roll_zsks(
     interval: u64,
     store: &ZoneStoreHandle,
     reload: &StoreReload,
-    stop: &AtomicBool,
+    stop: &Signal,
 ) {
-    let check = (interval / 100).clamp(1, 3600);
-    while !sleep_or_shutdown(check, stop) {
+    let check = Duration::from_secs((interval / 100).clamp(1, 3600));
+    while !stop.sleep(check) {
         // The step runs under the config write lock, since a config apply rebuilding the zones
         // reads these key files. A config apply that restarts this job holds the lock while it
         // waits for the job, so the job gives up its wait once told to stop.
         let Some(held) = config_write_lock().lock_unless(stop) else {
             break;
         };
-        if stop.load(Ordering::SeqCst) {
+        if stop.is_raised() {
             break;
         }
         roll_due(zones, interval, store, || reload(&held));

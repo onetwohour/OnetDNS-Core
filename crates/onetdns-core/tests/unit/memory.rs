@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use super::{extend_within, queue_room, Budget, Buffer, Replay, Share};
+use super::{extend_within, queue_room, Budget, Buffer, Share};
 
 #[test]
 /// Bytes appended one at a time grow a buffer by doubling, never past the end it is meant for
@@ -63,23 +63,6 @@ fn drained_queues_keep_no_more_than_counted() {
             "일마다 비는 큐가 다시 할당했습니다"
         );
     }
-}
-
-#[test]
-/// Replayed bytes come out in order across reads, and their share goes once the last is read.
-fn a_replay_lets_its_share_go_once_read() {
-    let budget = Arc::new(Budget::new(100));
-    let share = Share::new(budget.clone());
-    assert!(share.resize(0, 10));
-    let mut replay = Replay::new(b"abcdef".to_vec(), Some(share));
-    let mut output = [0; 4];
-    assert_eq!(replay.read(&mut output), 4);
-    assert_eq!(&output, b"abcd");
-    assert_eq!(replay.unread(), b"ef");
-    assert_eq!(budget.used(), 10, "다 읽기 전에 몫을 놓았습니다");
-    assert_eq!(replay.read(&mut output), 2);
-    assert_eq!(budget.used(), 0, "다 읽은 뒤에도 몫을 쥐고 있습니다");
-    assert_eq!(replay.read(&mut output), 0);
 }
 
 #[test]

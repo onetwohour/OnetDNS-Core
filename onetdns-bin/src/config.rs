@@ -21,6 +21,7 @@ pub(crate) use write_lock::{config_write_lock, ConfigWriteGuard};
 use std::sync::{Arc, Mutex};
 
 use onetdns_config::{BackendKind, Config};
+use onetdns_core::signal::Signal;
 
 use crate::atomic_file::atomic_write;
 use crate::generation::ConfigTextSlot;
@@ -279,7 +280,7 @@ pub(crate) fn apply_config_edit_smart(
     path: &Option<std::path::PathBuf>,
     prev: &ConfigTextSlot,
     applied: &ConfigTextSlot,
-    reload: &Arc<std::sync::atomic::AtomicBool>,
+    reload: &Signal,
     hot_apply: &HotConfigApply,
     edit: impl FnOnce(&str) -> Result<String, String>,
 ) -> Result<ConfigApplyResult, String> {
@@ -300,7 +301,7 @@ pub(crate) fn apply_config_edit_smart_locked(
     path: &Option<std::path::PathBuf>,
     prev: &ConfigTextSlot,
     applied: &ConfigTextSlot,
-    reload: &Arc<std::sync::atomic::AtomicBool>,
+    reload: &Signal,
     hot_apply: &HotConfigApply,
     origin: EditOrigin,
     edit: impl FnOnce(&str) -> Result<String, String>,
@@ -346,7 +347,7 @@ pub(crate) fn apply_config_edit_smart_locked(
         }
         Ok((true, effective_changed)) => (ConfigApplyMode::HotReload, effective_changed),
         Ok((false, effective_changed)) => {
-            crate::threads::raise(reload);
+            reload.raise();
             (ConfigApplyMode::ServiceRestart, effective_changed)
         }
         Err(error) if origin == EditOrigin::Cluster => {
@@ -382,7 +383,7 @@ pub(crate) fn apply_config_edit_smart_locked(
 pub(crate) fn apply_config_edit(
     path: &Option<std::path::PathBuf>,
     prev: &ConfigTextSlot,
-    reload: &Arc<std::sync::atomic::AtomicBool>,
+    reload: &Signal,
     edit: impl FnOnce(&str) -> Result<String, String>,
 ) -> Result<(), String> {
     let _write_guard = config_write_lock().lock();
@@ -393,7 +394,7 @@ pub(crate) fn apply_config_edit(
 pub(crate) fn apply_config_edit_locked(
     path: &Option<std::path::PathBuf>,
     prev: &ConfigTextSlot,
-    reload: &Arc<std::sync::atomic::AtomicBool>,
+    reload: &Signal,
     edit: impl FnOnce(&str) -> Result<String, String>,
 ) -> Result<(), String> {
     use onetdns_core::MutexExt;
@@ -410,7 +411,7 @@ pub(crate) fn apply_config_edit_locked(
         .map_err(|e| format!("The changed configuration is invalid: {e}"))?;
     write_config_text(p, &new_text, &current)?;
     *prev.lock_recover() = Some(current);
-    crate::threads::raise(reload);
+    reload.raise();
     Ok(())
 }
 

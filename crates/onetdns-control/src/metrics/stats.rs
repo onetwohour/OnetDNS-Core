@@ -3,7 +3,7 @@
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock, PoisonError, RwLock};
+use std::sync::{mpsc, Arc, Mutex, OnceLock, PoisonError, RwLock};
 use std::time::Duration;
 
 use onetdns_core::MutexExt;
@@ -11,6 +11,7 @@ use onetdns_core::MutexExt;
 use super::anonymize::AnonymizeState;
 use super::collector::CollectorEvent;
 use super::event::QueryEvent;
+use super::event_count::EventCount;
 use super::recorder::{RecorderOpts, COLLECTOR_GONE};
 use super::retention_cutoff_us;
 use super::save::{flush_stats, PersistOpts, PersistWarnings};
@@ -32,8 +33,9 @@ const SEARCH_BUDGET: u64 = 32 << 20;
 pub struct Stats {
     pub metrics: Arc<Metrics>,
     pub(crate) recent: Arc<Mutex<RecentLog>>,
-    /// Signalled when records reach `recent`; waited on with its lock.
-    pub(super) arrived: Arc<Condvar>,
+    /// Advances when records reach `recent`, and when a dashboard that follows them needs its
+    /// publisher.
+    pub(crate) arrived: Arc<EventCount>,
     pub top: Arc<Mutex<TopCounters>>,
 
     pub(super) retention_ms: Arc<AtomicU64>,
@@ -593,7 +595,7 @@ impl Stats {
     /// Replays what was missed after `last` first, or the whole ring without one. If some of that
     /// is already gone, it says so; skipping silently, the subscriber would not know anything was
     /// lost.
-    pub fn subscribe_after(&self, last: Option<LastRead>) -> QuerySubscription {
+    pub(crate) fn subscribe_after(&self, last: Option<LastRead>) -> QuerySubscription {
         QuerySubscription::after(self, last)
     }
 

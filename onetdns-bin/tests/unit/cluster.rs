@@ -119,7 +119,7 @@ fn context_holding(state: RaftConfigSnapshot) -> RaftApplyContext {
         Arc::new(Mutex::new(None)),
         Arc::new(Mutex::new(None)),
         RaftGenerationApply {
-            reload: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            reload: Arc::default(),
             hot_apply: Arc::new(|_, _| panic!("설정을 적용하면 안 됩니다")),
         },
         state,
@@ -468,7 +468,7 @@ fn raft_config_patch_uses_hot_apply_without_restart() {
     let path = Some(file_path.clone());
     let previous = Arc::new(Mutex::new(None));
     let applied = Arc::new(Mutex::new(None));
-    let reload = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let reload = Arc::<Signal>::default();
     let hot_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let called = hot_called.clone();
     let hot_apply: HotConfigApply = Arc::new(move |next, changed| {
@@ -493,7 +493,7 @@ fn raft_config_patch_uses_hot_apply_without_restart() {
         .unwrap();
 
     assert!(hot_called.load(std::sync::atomic::Ordering::Acquire));
-    assert!(!reload.load(std::sync::atomic::Ordering::Acquire));
+    assert!(!reload.is_raised());
     assert_eq!(
         applied.lock().unwrap().as_deref(),
         Some("blocked_response_ttl = 11\n")
@@ -516,7 +516,7 @@ fn a_committed_change_this_node_cannot_run_is_saved() {
     let original = format!("dnssec_anchor_file = '{}'\n", anchor.display());
     std::fs::write(&file_path, &original).unwrap();
     let applied = Arc::new(Mutex::new(None));
-    let reload = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let reload = Arc::<Signal>::default();
     let context = RaftApplyContext::new(
         Some(file_path.clone()),
         Arc::new(Mutex::new(None)),
@@ -549,7 +549,7 @@ fn a_committed_change_this_node_cannot_run_is_saved() {
         applied.lock().unwrap().is_none(),
         "실행하지 못한 설정을 실행 중인 설정으로 기록했습니다"
     );
-    assert!(!reload.load(std::sync::atomic::Ordering::Acquire));
+    assert!(!reload.is_raised());
 }
 
 #[test]
@@ -566,7 +566,7 @@ fn a_committed_change_that_does_not_fit_this_node_is_saved() {
         Arc::new(Mutex::new(None)),
         applied.clone(),
         RaftGenerationApply {
-            reload: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            reload: Arc::default(),
             hot_apply: Arc::new(|_, _| panic!("검증하지 못한 설정을 실행했습니다")),
         },
         RaftConfigSnapshot::default(),
@@ -605,7 +605,7 @@ fn a_revert_this_node_cannot_run_is_saved_and_reported() {
         Arc::new(Mutex::new(None)),
         Arc::new(Mutex::new(None)),
         RaftGenerationApply {
-            reload: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            reload: Arc::default(),
             hot_apply: Arc::new(|_, _| Err("the listener is gone".to_string())),
         },
         RaftConfigSnapshot::default(),
@@ -634,7 +634,7 @@ fn a_request_the_last_run_left_pending_is_reverted() {
         Arc::new(Mutex::new(None)),
         Arc::new(Mutex::new(None)),
         RaftGenerationApply {
-            reload: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            reload: Arc::default(),
             hot_apply: Arc::new(|_, _| panic!("a start applies nothing")),
         },
         agreed,
@@ -670,7 +670,7 @@ fn an_entry_that_would_not_apply_here_is_refused_before_it_is_proposed() {
             Arc::new(Mutex::new(None)),
             Arc::new(Mutex::new(None)),
             RaftGenerationApply {
-                reload: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                reload: Arc::default(),
                 hot_apply: hot_apply.clone(),
             },
             state,
@@ -735,8 +735,8 @@ fn raft_generation_switch_cannot_lose_a_concurrent_restart_change() {
     let file_path = dir.join("raft-generation.toml");
     const INITIAL: &str = "cache_size = 4096\n";
     std::fs::write(&file_path, INITIAL).unwrap();
-    let old_reload = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let new_reload = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let old_reload = Arc::<Signal>::default();
+    let new_reload = Arc::<Signal>::default();
     let restart_apply: HotConfigApply = Arc::new(|_, changed| Ok((false, changed.to_vec())));
     let context = Arc::new(RaftApplyContext::new(
         Some(file_path.clone()),
@@ -765,7 +765,7 @@ fn raft_generation_switch_cannot_lose_a_concurrent_restart_change() {
     applier.join().unwrap().unwrap();
 
     assert!(
-        new_reload.load(std::sync::atomic::Ordering::Acquire),
+        new_reload.is_raised(),
         "적용이 전환 전이면 파일 차이를 감지하고, 전환 후면 새 콜백을 깨워야 합니다"
     );
     assert_eq!(
@@ -794,7 +794,7 @@ fn a_revert_undoes_only_the_request() {
             previous.clone(),
             Arc::new(Mutex::new(None)),
             RaftGenerationApply {
-                reload: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                reload: Arc::default(),
                 hot_apply: hot_apply.clone(),
             },
             RaftConfigSnapshot::default(),
@@ -968,7 +968,7 @@ fn a_new_generation_keeps_the_running_node_unless_its_identity_changes() {
         .unwrap()
     };
     let slot: RaftSlot = Mutex::new(None);
-    let ensure = |cfg: &Config, reload: &Arc<std::sync::atomic::AtomicBool>| {
+    let ensure = |cfg: &Config, reload: &Arc<Signal>| {
         ensure_raft_runtime(
             &slot,
             cfg,
@@ -1088,7 +1088,7 @@ fn applying_to_file(dir: &std::path::Path, text: &str) -> (PathBuf, Arc<RaftAppl
         Arc::new(Mutex::new(None)),
         Arc::new(Mutex::new(None)),
         RaftGenerationApply {
-            reload: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            reload: Arc::default(),
             hot_apply: Arc::new(|_, changed| Ok((true, changed.to_vec()))),
         },
         RaftConfigSnapshot::default(),

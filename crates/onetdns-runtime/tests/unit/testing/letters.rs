@@ -36,8 +36,8 @@ pub(crate) struct Post {
 }
 
 impl DatagramService for Letters {
-    fn transport(&self) -> Transport {
-        Transport::DoQ
+    fn name(&self) -> &'static str {
+        "letters"
     }
 
     fn datagram_bytes(&self) -> usize {

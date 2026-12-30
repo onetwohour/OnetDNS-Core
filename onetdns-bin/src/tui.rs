@@ -13,6 +13,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
 use onetdns_config::{BackendKind, Config, Mode};
+use onetdns_core::signal::Signal;
 use onetdns_core::{MutexExt, SnapshotCell};
 
 const TICK: Duration = Duration::from_millis(200);
@@ -67,7 +68,7 @@ impl Drop for Session {
 
 /// The drawing thread, or what it needs until `start_drawing` starts it.
 enum Drawer {
-    Waiting(Feed, Arc<AtomicBool>, Option<Wait>),
+    Waiting(Feed, Arc<Signal>, Option<Wait>),
     Running(JoinHandle<()>),
 }
 
@@ -84,7 +85,7 @@ static DONE: AtomicBool = AtomicBool::new(false);
 pub(crate) fn start(
     metrics: MetricsSlot,
     generation: GenerationSlot,
-    stop: Arc<AtomicBool>,
+    stop: Arc<Signal>,
     wait: Option<Wait>,
 ) -> Option<Session> {
     if !wanted() {
@@ -301,8 +302,8 @@ fn install_panic_hook() {
 
 /// Ctrl+C reaches a supervisor parent too, which would otherwise start this process again, so
 /// quitting sends it the same way.
-fn quit(stop: &AtomicBool) {
-    crate::threads::raise(stop);
+fn quit(stop: &Signal) {
+    stop.raise();
     #[cfg(unix)]
     {
         // SAFETY: sends a signal; no memory is involved.
@@ -324,7 +325,7 @@ fn quit(stop: &AtomicBool) {
     }
 }
 
-fn draw_until(mut feed: Feed, stop: &AtomicBool) {
+fn draw_until(mut feed: Feed, stop: &Signal) {
     let mut view = view::View::default();
     let mut keyboard = term::Keyboard::default();
     let mut shown: Vec<String> = Vec::new();

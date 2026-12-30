@@ -1,4 +1,6 @@
 use super::*;
+use std::time::{Duration, Instant};
+
 use onetdns_core::{unix_now_ms, MutexExt, Transport};
 use onetdns_proto::{Name, RecordType};
 
@@ -25,8 +27,11 @@ fn subscribe_receives_broadcast_events() {
         true,
         true,
     );
+    let (mut seen, by) = (0, Instant::now() + Duration::from_secs(2));
+    stats.arrived.wait(&mut seen, by);
+    let mut copied = CopiedRecords::default();
     let ev = subscription
-        .read(Duration::from_secs(2))
+        .read(&mut copied)
         .expect("구독이 닫혔다")
         .next()
         .expect("이벤트 수신");
@@ -222,11 +227,12 @@ fn a_subscriber_that_falls_behind_is_closed() {
     let mut subscription = stats.subscribe_after(None);
     record_resolved(&rec, 300);
     wait_collected(&stats, 300);
+    let mut copied = CopiedRecords::default();
     assert!(
-        subscription.read(Duration::ZERO).is_none(),
+        subscription.read(&mut copied).is_none(),
         "뒤처진 구독이 열려 있다"
     );
-    assert!(subscription.read(Duration::ZERO).is_none());
+    assert!(subscription.read(&mut copied).is_none());
     assert_eq!(
         stats.metrics.dropped_stream_events.load(Ordering::Relaxed),
         1,
@@ -258,7 +264,7 @@ fn only_records_dropped_while_subscribed_close_it() {
 
     stats.recent.lock_recover().skip_dropped(20);
     assert!(
-        late.read(Duration::ZERO).is_none(),
+        late.read(&mut CopiedRecords::default()).is_none(),
         "구독 중에 버린 기록을 알리지 않았다"
     );
 }
@@ -278,7 +284,7 @@ fn replay_ends_where_live_records_begin() {
         .collect();
     assert_eq!(replay, [1, 2, 3], "구독 뒤에 온 기록을 재생했다");
     let live: Vec<u64> = subscription
-        .read(Duration::ZERO)
+        .read(&mut CopiedRecords::default())
         .expect("구독이 닫혔다")
         .map(|event| event.id)
         .collect();
@@ -293,7 +299,7 @@ fn a_long_replay_is_read_in_pieces() {
     wait_collected(&stats, 2_000);
     let mut subscription = stats.subscribe_after(None);
     let first = subscription
-        .read(Duration::ZERO)
+        .read(&mut CopiedRecords::default())
         .expect("구독이 닫혔다")
         .count();
     assert!(first > 0 && first < 2_000, "한 번에 {first}건을 읽었다");

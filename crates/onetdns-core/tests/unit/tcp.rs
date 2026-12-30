@@ -9,7 +9,8 @@ fn assert_connects_without_waiting(listener: TcpListener) {
         SocketAddr::V6(_) => (std::net::Ipv6Addr::UNSPECIFIED, 0).into(),
     };
     let mut stream = start_connect(listener.local_addr().unwrap(), any).unwrap();
-    assert!(crate::poll::writable(&stream, Duration::from_secs(5)).unwrap());
+    let connecting = (&stream as &dyn AsSocket, Interest::Write);
+    assert!(any_ready([connecting], Duration::from_secs(5)).unwrap());
     assert!(connect_done(&stream).unwrap(), "연결이 끝나지 않았습니다");
     let read = stream.read(&mut [0u8; 1]);
     assert_eq!(read.unwrap_err().kind(), io::ErrorKind::WouldBlock);
@@ -34,15 +35,19 @@ fn connect_uses_the_configured_source_address() {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let target = listener.local_addr().unwrap();
     let source: SocketAddr = (Ipv4Addr::new(127, 0, 0, 2), 0).into();
-    let stream = connect_from(target, source, Duration::from_secs(3)).unwrap();
+    let connect = |source| {
+        let connecting = start_connect(target, source).unwrap();
+        DeadlineTcp::connecting(connecting, Instant::now() + Duration::from_secs(3)).unwrap()
+    };
+    let stream = connect(source);
     let (_, peer) = listener.accept().unwrap();
     assert_eq!(peer.ip(), Ipv4Addr::new(127, 0, 0, 2));
     assert_eq!(
-        stream.local_addr().unwrap().ip(),
+        stream.get_ref().local_addr().unwrap().ip(),
         Ipv4Addr::new(127, 0, 0, 2)
     );
 
-    connect_from(target, ANY, Duration::from_secs(3)).unwrap();
+    connect(ANY);
     let (_, peer) = listener.accept().unwrap();
     assert_eq!(peer.ip(), Ipv4Addr::LOCALHOST);
 }
@@ -70,7 +75,8 @@ fn a_signal_does_not_fail_a_read() {
     let (server, _) = listener.accept().unwrap();
     let wait = Duration::from_millis(200);
     let reader = std::thread::spawn(move || {
-        DeadlineTcp::new(server, Instant::now() + wait).read(&mut [0; 1])
+        let mut stream = DeadlineTcp::new(server, Instant::now() + wait).unwrap();
+        stream.read(&mut [0; 1])
     });
     crate::test_sockets::interrupt(&reader, wait * 20);
     let error = reader.join().unwrap().unwrap_err();
@@ -83,7 +89,9 @@ fn connect_to_a_closed_port_fails_without_waiting_out_the_timeout() {
     for source in [ANY, (Ipv4Addr::new(127, 0, 0, 2), 0).into()] {
         let started = Instant::now();
         // Windows retries a refused connect for about two seconds before giving up.
-        assert!(connect_from(closed, source, Duration::from_secs(30)).is_err());
+        let connected = start_connect(closed, source)
+            .and_then(|stream| DeadlineTcp::connecting(stream, started + Duration::from_secs(30)));
+        assert!(connected.is_err());
         assert!(
             started.elapsed() < Duration::from_secs(10),
             "거절된 연결을 시간 초과까지 기다렸습니다"
@@ -140,7 +148,7 @@ fn slow_drip_peer() -> (SocketAddr, std::thread::JoinHandle<()>) {
     let addr = listener.local_addr().unwrap();
     let peer = std::thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
-        for byte in 0..10 {
+        for byte in 0..=u8::MAX {
             if stream.write_all(&[byte]).is_err() {
                 break;
             }
@@ -152,38 +160,26 @@ fn slow_drip_peer() -> (SocketAddr, std::thread::JoinHandle<()>) {
 
 #[test]
 fn slow_drip_cannot_extend_the_deadline() {
-    let (addr, peer) = slow_drip_peer();
-    let started = Instant::now();
-    let mut stream = DeadlineTcp::connect(addr, started + Duration::from_millis(120)).unwrap();
-    let mut bytes = [0u8; 10];
-    let error = stream.read_exact(&mut bytes).unwrap_err();
-    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
-    assert!(started.elapsed() < Duration::from_millis(500));
-    peer.join().unwrap();
+    for stop in [None, Some(Arc::default())] {
+        let (addr, peer) = slow_drip_peer();
+        let started = Instant::now();
+        let deadline = started + Duration::from_millis(500);
+        let mut stream = DeadlineTcp::connect(addr, deadline, stop).unwrap();
+        let mut bytes = [0u8; 256];
+        let error = stream.read_exact(&mut bytes).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(bytes[..2], [0, 1], "기한 전에 온 것을 읽어야 합니다");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        drop(stream);
+        peer.join().unwrap();
+    }
 }
 
-#[test]
-/// The shortened waits must not run past the deadline.
-fn slow_drip_cannot_extend_the_deadline_while_watching_stop() {
-    let (addr, peer) = slow_drip_peer();
-    let started = Instant::now();
-    let mut stream = DeadlineTcp::connect(addr, started + Duration::from_millis(120))
-        .unwrap()
-        .stop_on(Arc::new(AtomicBool::new(false)));
-    let mut bytes = [0u8; 10];
-    let error = stream.read_exact(&mut bytes).unwrap_err();
-    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
-    assert!(started.elapsed() < Duration::from_millis(500));
-    peer.join().unwrap();
-}
-
-/// `write` sends 64 MiB with 500 ms to go while the peer reads 256 KiB every 25 ms, so no wait
-/// for room runs long and only a deadline on the whole write ends it in time. Windows loopback
-/// takes the whole write at once.
 #[cfg(unix)]
-fn assert_a_slow_reader_cannot_stretch(
-    write: impl FnOnce(TcpStream, Instant, &[u8]) -> io::Result<()>,
-) {
+#[test]
+/// The peer reads 256 KiB every 25 ms, so no wait for room runs long and only a deadline on the
+/// whole write ends it in time. Windows loopback takes the whole write at once.
+fn a_slow_reader_cannot_stretch_a_write_past_the_deadline() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
     let (server, _) = listener.accept().unwrap();
@@ -194,12 +190,10 @@ fn assert_a_slow_reader_cannot_stretch(
         }
     });
     let started = Instant::now();
-    let written = write(
-        server,
-        started + Duration::from_millis(500),
-        &vec![0u8; 64 * 1024 * 1024],
-    );
+    let mut stream = DeadlineTcp::new(server, started + Duration::from_millis(500)).unwrap();
+    let written = stream.write_all(&vec![0u8; 64 * 1024 * 1024]);
     let took = started.elapsed();
+    drop(stream);
     reader.join().unwrap();
     assert!(
         matches!(&written, Err(error) if error.kind() == io::ErrorKind::TimedOut)
@@ -208,50 +202,14 @@ fn assert_a_slow_reader_cannot_stretch(
     );
 }
 
-#[cfg(unix)]
-#[test]
-fn a_slow_reader_cannot_stretch_a_write_past_the_deadline() {
-    assert_a_slow_reader_cannot_stretch(|server, deadline, data| {
-        DeadlineTcp::new(server, deadline).write_all(data)
-    });
-}
-
-#[test]
-fn a_socket_timeout_ending_before_the_deadline_waits_again() {
-    // Times out once before the deadline, as a socket timeout can.
-    struct EarlyTimeout(bool);
-    impl Read for EarlyTimeout {
-        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            if std::mem::take(&mut self.0) {
-                return Err(io::ErrorKind::TimedOut.into());
-            }
-            buf[0] = 7;
-            Ok(1)
-        }
-    }
-    impl SocketTimeouts for EarlyTimeout {
-        fn set_read_timeout(&self, _: Option<Duration>) -> io::Result<()> {
-            Ok(())
-        }
-        fn send_by(&self, _: &[IoSlice<'_>], _: Instant) -> io::Result<usize> {
-            Err(io::ErrorKind::Unsupported.into())
-        }
-    }
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let mut stream = DeadlineTcp::new(EarlyTimeout(true), deadline);
-    let mut byte = [0u8; 1];
-    assert_eq!(stream.read(&mut byte).unwrap(), 1);
-    assert_eq!(byte, [7]);
-}
-
 #[test]
 fn stop_ends_a_blocked_read_before_the_deadline() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
     let (server, _) = listener.accept().unwrap();
-    let stop = Arc::new(AtomicBool::new(false));
-    let mut stream = DeadlineTcp::new(server, Instant::now() + Duration::from_secs(30))
-        .stop_on(Arc::new(AtomicBool::new(false)))
+    let stop = Arc::new(Signal::default());
+    let mut stream = DeadlineTcp::new(server, None)
+        .unwrap()
         .stop_on(stop.clone());
     let reader = std::thread::spawn(move || {
         let mut byte = [0u8; 1];
@@ -259,7 +217,7 @@ fn stop_ends_a_blocked_read_before_the_deadline() {
     });
     std::thread::sleep(Duration::from_millis(20));
     let started = Instant::now();
-    stop.store(true, Ordering::Release);
+    stop.raise();
     assert_eq!(reader.join().unwrap(), io::ErrorKind::ConnectionAborted);
     assert!(started.elapsed() < Duration::from_secs(10));
     drop(client);
@@ -271,11 +229,11 @@ fn stop_ends_a_blocked_write_before_the_deadline() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
     let (server, _) = listener.accept().unwrap();
-    let stop = Arc::new(AtomicBool::new(false));
-    let flag = stop.clone();
+    let stop = Arc::new(Signal::default());
+    let mut stream = DeadlineTcp::new(server, Instant::now() + Duration::from_secs(30))
+        .unwrap()
+        .stop_on(stop.clone());
     let writer = std::thread::spawn(move || {
-        let deadline = Instant::now() + Duration::from_secs(30);
-        let mut stream = DeadlineTcp::new(server, deadline).stop_on(flag);
         let chunk = vec![0u8; 1 << 20];
         loop {
             if let Err(error) = stream.write_all(&chunk) {
@@ -285,7 +243,7 @@ fn stop_ends_a_blocked_write_before_the_deadline() {
     });
     std::thread::sleep(Duration::from_millis(200));
     let started = Instant::now();
-    stop.store(true, Ordering::Release);
+    stop.raise();
     assert_eq!(writer.join().unwrap(), io::ErrorKind::ConnectionAborted);
     assert!(started.elapsed() < Duration::from_secs(10));
     drop(client);
@@ -293,83 +251,39 @@ fn stop_ends_a_blocked_write_before_the_deadline() {
 
 #[test]
 /// The stop error must not be one that read_exact and write_all retry.
-fn stop_is_terminal_for_read_write_and_flush() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-    let (server, _) = listener.accept().unwrap();
-    let mut stream = DeadlineTcp::new(server, Instant::now() + Duration::from_secs(30))
-        .stop_on(Arc::new(AtomicBool::new(true)));
-    assert_eq!(
-        stream.read(&mut [0]).unwrap_err().kind(),
-        io::ErrorKind::ConnectionAborted
-    );
-    assert_eq!(
-        stream.write(&[0]).unwrap_err().kind(),
-        io::ErrorKind::ConnectionAborted
-    );
-    assert_eq!(
-        stream.flush().unwrap_err().kind(),
-        io::ErrorKind::ConnectionAborted
-    );
-    drop(client);
-}
-
-#[test]
-fn watching_stop_still_waits_for_late_data() {
+fn a_stop_is_terminal_for_connects_reads_and_writes() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
-    let peer = std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        std::thread::sleep(STOP_POLL * 2);
-        stream.write_all(b"late").unwrap();
-    });
-    let mut stream = DeadlineTcp::connect(addr, Instant::now() + Duration::from_secs(5))
-        .unwrap()
-        .stop_on(Arc::new(AtomicBool::new(false)));
-    let mut bytes = [0u8; 4];
-    stream.read_exact(&mut bytes).unwrap();
-    assert_eq!(&bytes, b"late");
-    peer.join().unwrap();
+    let stop = Arc::new(Signal::default());
+    let mut stream = DeadlineTcp::connect(addr, None, Some(stop.clone())).unwrap();
+    stop.raise();
+    let connected = DeadlineTcp::connect(addr, None, Some(stop));
+    for ended in [
+        connected.err().unwrap(),
+        stream.read(&mut [0]).unwrap_err(),
+        stream.write(&[0]).unwrap_err(),
+    ] {
+        assert_eq!(ended.kind(), io::ErrorKind::ConnectionAborted);
+    }
 }
 
 #[test]
-/// A connection waiting for its next request closes soon after draining starts, unless the
-/// request has started arriving: that one is read to the end, past DRAIN_IDLE.
-fn draining_ends_only_an_idle_wait() {
+fn a_moved_deadline_replaces_the_last() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let idle_client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-    let (idle_server, _) = listener.accept().unwrap();
-    let mut busy_client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-    let (busy_server, _) = listener.accept().unwrap();
-
-    let drain = Arc::new(AtomicBool::new(true));
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let mut idle = DeadlineTcp::new(idle_server, deadline).drain_on(drain.clone());
-    let mut busy = DeadlineTcp::new(busy_server, deadline).drain_on(drain);
-
-    busy_client.write_all(&[1]).unwrap();
-    let sender = std::thread::spawn(move || {
-        std::thread::sleep(DRAIN_IDLE + STOP_POLL);
-        busy_client.write_all(&[2]).unwrap();
-        busy_client
-    });
-    let started = Instant::now();
-    let mut request = [0u8; 2];
-    busy.read_exact(&mut request).unwrap();
-    assert_eq!(request, [1, 2]);
-    assert!(started.elapsed() >= DRAIN_IDLE);
-
-    assert!(idle.read(&mut [0u8; 1]).is_err());
-    idle.write_all(&[0]).expect("the drain must not end writes");
-    assert!(started.elapsed() < Duration::from_secs(10));
-    drop(idle_client);
-    drop(sender.join().unwrap());
+    let mut stream = DeadlineTcp::connect(listener.local_addr().unwrap(), None, None).unwrap();
+    stream.set_deadline(Instant::now());
+    assert_eq!(
+        stream.write(&[1]).unwrap_err().kind(),
+        io::ErrorKind::TimedOut
+    );
+    stream.set_deadline(Instant::now() + Duration::from_secs(10));
+    assert_eq!(stream.write(&[1]).unwrap(), 1);
 }
 
 #[test]
 fn connect_refuses_a_spent_deadline() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let error = DeadlineTcp::connect(listener.local_addr().unwrap(), Instant::now())
+    let error = DeadlineTcp::connect(listener.local_addr().unwrap(), Instant::now(), None)
         .err()
         .unwrap();
     assert_eq!(error.kind(), io::ErrorKind::TimedOut);

@@ -2,15 +2,13 @@
 
 use std::io::{ErrorKind, Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use onetdns_core::memory::Buffer;
 
 use super::{DohAnswer, Need, Oblivious, ObliviousHttp, Reply, Request, Site, Web, H1, H2};
 use crate::frame::{FrameHeader, FRAME_HEADER_LEN, PREFACE};
 use crate::H2Error;
-
-const PATIENCE: Duration = Duration::from_secs(10);
 
 pub trait TestWeb: Web {
     fn answer(&self, request: Buffer) -> Vec<u8>;
@@ -67,7 +65,7 @@ where
     }
 
     pub fn h2(mut self, stream: &mut (impl Read + Write)) -> Result<(), H2Error> {
-        let mut connection = H2::new(PATIENCE);
+        let mut connection = H2::default();
         let (mut input, mut out) = (Vec::new(), Vec::new());
         let mut stopped = false;
         loop {
@@ -84,7 +82,7 @@ where
                 Need::Output => {}
                 Need::Input if used > 0 => {}
                 Need::End => return Ok(()),
-                Need::Room | Need::Leave => unreachable!("Every request is answered in place"),
+                Need::Room | Need::Web => unreachable!("Every request is answered in place"),
                 Need::Input => match read(stream, &mut input) {
                     Ok(true) => {}
                     Ok(false) => return Ok(()),
@@ -100,13 +98,13 @@ where
 
     /// Returns the bytes of a request meant for the web server.
     pub fn h1(mut self, stream: &mut (impl Read + Write)) -> Result<Option<Vec<u8>>, H2Error> {
-        let mut connection = H1::new(PATIENCE);
+        let mut connection = H1::default();
         let (mut input, mut out) = (Vec::new(), Vec::new());
         loop {
             let need = connection.receive(&input, &mut self, Instant::now(), &mut out);
             send(stream, &mut out)?;
             match need {
-                Need::Leave => return Ok(Some(input)),
+                Need::Web => return Ok(Some(input)),
                 Need::Input if read(stream, &mut input)? => {}
                 _ => return Ok(None),
             }

@@ -1,19 +1,15 @@
-//! TCP connections that read and write only within an absolute deadline. A fixed socket timeout
-//! lets a peer sending one byte at a time get a fresh timeout on every read and hold the connection
-//! forever, so each read sets the time left until the deadline. A send timeout cannot bound a
-//! write even so: BSD restarts it on every wait inside one send, so a peer reading a little at a
-//! time keeps a large write going. Writes go through `send_by` instead. A connection watching
-//! stop flags checks them every STOP_POLL while waiting, so stopping the server does not wait for
-//! the deadline. `start_connect` opens a connection without holding the thread for the handshake.
+//! TCP connections that read and write only within an absolute deadline. A socket timeout gives a
+//! peer that moves one byte at a time a fresh timeout for each, and holds the connection forever.
+//! `start_connect` opens a connection without holding the thread for the handshake.
 
-use std::io::{self, IoSlice, Read, Write};
-use std::net::{SocketAddr, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::borrow::Borrow;
+use std::io::{self, Read, Write};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// A stopped connection closes within this. Shorter means more wakeups per waiting connection.
-pub const STOP_POLL: Duration = Duration::from_millis(250);
+use crate::poll::{any_ready, AsSocket, Interest};
+use crate::signal::Signal;
 
 /// Once its server stops, a connection still answers the requests it receives, and closes after
 /// this long without one. A client connecting just before the stop sends its query within it.
@@ -22,34 +18,12 @@ pub const DRAIN_IDLE: Duration = Duration::from_secs(1);
 /// Connections still open this long after their server stopped are closed without waiting further.
 pub const DRAIN_LIMIT: Duration = Duration::from_secs(3);
 
-pub trait SocketTimeouts {
-    fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()>;
-    /// [`send_by`] on the socket under any wrapping.
-    fn send_by(&self, bufs: &[IoSlice<'_>], deadline: Instant) -> io::Result<usize>;
-}
-
-impl SocketTimeouts for TcpStream {
-    fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
-        TcpStream::set_read_timeout(self, timeout)
-    }
-
-    fn send_by(&self, bufs: &[IoSlice<'_>], deadline: Instant) -> io::Result<usize> {
-        send_by(self, bufs, deadline)
-    }
-}
-
 /// TimedOut once the deadline has passed.
 pub fn time_left(deadline: Instant) -> io::Result<Duration> {
     deadline
         .checked_duration_since(Instant::now())
         .filter(|left| !left.is_zero())
         .ok_or_else(|| io::ErrorKind::TimedOut.into())
-}
-
-/// Sends what the socket takes of `bufs`, waiting for room until `deadline`. TimedOut once the
-/// deadline has passed, even with room to spare.
-pub fn send_by(stream: &TcpStream, bufs: &[IoSlice<'_>], deadline: Instant) -> io::Result<usize> {
-    sys::send_by(stream, bufs, deadline)
 }
 
 /// Starts connecting to `addr` and returns at once with a non-blocking socket that child processes
@@ -71,26 +45,6 @@ pub fn connect_done(stream: &TcpStream) -> io::Result<bool> {
     }
 }
 
-/// Like `start_connect`, waiting up to `timeout` for the connect; the stream it returns blocks.
-pub(crate) fn connect_from(
-    addr: SocketAddr,
-    source: SocketAddr,
-    timeout: Duration,
-) -> io::Result<TcpStream> {
-    let stream = start_connect(addr, source)?;
-    if timeout.is_zero() || !crate::poll::writable(&stream, timeout)? {
-        return Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            "TCP connect timed out",
-        ));
-    }
-    if !connect_done(&stream)? {
-        return Err(io::ErrorKind::NotConnected.into());
-    }
-    stream.set_nonblocking(false)?;
-    Ok(stream)
-}
-
 /// Makes closing `stream` send a reset instead of a FIN, so this end keeps no TIME_WAIT. Data not
 /// yet sent when it closes is dropped.
 pub fn reset_on_close(stream: &TcpStream) -> io::Result<()> {
@@ -99,10 +53,9 @@ pub fn reset_on_close(stream: &TcpStream) -> io::Result<()> {
 
 #[cfg(unix)]
 mod sys {
-    use std::io::{self, IoSlice};
+    use std::io;
     use std::net::{SocketAddr, TcpStream};
-    use std::os::fd::{AsRawFd, FromRawFd};
-    use std::time::Instant;
+    use std::os::fd::FromRawFd;
 
     use crate::posix;
 
@@ -154,52 +107,13 @@ mod sys {
     pub(super) fn reset_on_close(stream: &TcpStream) -> io::Result<()> {
         posix::reset_on_close(stream)
     }
-
-    /// macOS has no MSG_NOSIGNAL. The Rust runtime ignores SIGPIPE, so a closed peer is an EPIPE
-    /// error there too.
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    const SEND_FLAGS: libc::c_int = libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL;
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    const SEND_FLAGS: libc::c_int = libc::MSG_DONTWAIT;
-
-    /// The send never waits, so only the poll does, and only until the deadline.
-    pub(super) fn send_by(
-        stream: &TcpStream,
-        bufs: &[IoSlice<'_>],
-        deadline: Instant,
-    ) -> io::Result<usize> {
-        // SAFETY: All-zero bits are a valid initial msghdr.
-        let mut message: libc::msghdr = unsafe { std::mem::zeroed() };
-        // IoSlice has the layout of iovec, and sendmsg only reads through the pointer.
-        message.msg_iov = bufs.as_ptr().cast_mut().cast();
-        message.msg_iovlen = bufs.len() as _;
-        loop {
-            let left = super::time_left(deadline)?;
-            // SAFETY: `message` points at `bufs`, which outlive the call.
-            let sent = unsafe { libc::sendmsg(stream.as_raw_fd(), &raw const message, SEND_FLAGS) };
-            if let Ok(sent) = usize::try_from(sent) {
-                return Ok(sent);
-            }
-            let error = io::Error::last_os_error();
-            match error.kind() {
-                io::ErrorKind::Interrupted => {}
-                io::ErrorKind::WouldBlock => {
-                    if !crate::poll::writable(stream, left)? {
-                        return Err(io::ErrorKind::TimedOut.into());
-                    }
-                }
-                _ => return Err(error),
-            }
-        }
-    }
 }
 
 #[cfg(windows)]
 mod sys {
-    use std::io::{self, IoSlice, Write};
+    use std::io;
     use std::net::{SocketAddr, TcpStream};
     use std::os::windows::io::{AsRawSocket, FromRawSocket, RawSocket};
-    use std::time::Instant;
 
     use crate::winsock;
 
@@ -222,165 +136,130 @@ mod sys {
     pub(super) fn reset_on_close(stream: &TcpStream) -> io::Result<()> {
         winsock::reset_on_close(stream.as_raw_socket() as usize)
     }
-
-    /// Windows times out a blocking send as a whole, not each wait inside it.
-    pub(super) fn send_by(
-        mut stream: &TcpStream,
-        bufs: &[IoSlice<'_>],
-        deadline: Instant,
-    ) -> io::Result<usize> {
-        stream.set_write_timeout(Some(super::time_left(deadline)?))?;
-        stream.write_vectored(bufs)
-    }
 }
 
-/// The deadline covers all work on the connection, not one read, until set_deadline moves it.
-/// Past it, reads and writes fail with TimedOut; once a stop flag is set, with ConnectionAborted.
-/// With no flag to watch, the whole remaining time goes into one wait.
+/// The deadline covers all work on the connection, not one read, until `set_deadline` moves it.
+/// Past it reads and writes fail with TimedOut, and once the stop signal is raised with
+/// ConnectionAborted, which `read_exact` and `write_all` do not retry.
 pub struct DeadlineTcp<S = TcpStream> {
+    /// Does not block.
     stream: S,
-    deadline: Instant,
-    /// Any set flag ends pending reads and writes.
-    stop: Vec<Arc<AtomicBool>>,
-    drain: Option<Arc<AtomicBool>>,
-    /// Whether anything was read since the deadline was last set.
-    received: bool,
-    /// When the deadline was last set.
-    since: Instant,
+    /// Without one, waits as long as the peer takes.
+    deadline: Option<Instant>,
+    stop: Option<Arc<Signal>>,
 }
 
 impl DeadlineTcp {
-    pub fn connect(addr: SocketAddr, deadline: Instant) -> io::Result<Self> {
-        let stream = TcpStream::connect_timeout(&addr, time_left(deadline)?)?;
-        Ok(Self::new(stream, deadline))
+    pub fn connect(
+        addr: SocketAddr,
+        deadline: impl Into<Option<Instant>>,
+        stop: Option<Arc<Signal>>,
+    ) -> io::Result<Self> {
+        let source = match addr {
+            SocketAddr::V4(_) => (Ipv4Addr::UNSPECIFIED, 0).into(),
+            SocketAddr::V6(_) => (Ipv6Addr::UNSPECIFIED, 0).into(),
+        };
+        let connecting = Self {
+            stream: start_connect(addr, source)?,
+            deadline: deadline.into(),
+            stop,
+        };
+        connecting.connected()
     }
 }
 
-impl<S> DeadlineTcp<S> {
-    pub fn new(stream: S, deadline: Instant) -> Self {
-        Self {
+impl<S: Borrow<TcpStream>> DeadlineTcp<S> {
+    /// Over a connected stream.
+    pub fn new(stream: S, deadline: impl Into<Option<Instant>>) -> io::Result<Self> {
+        stream.borrow().set_nonblocking(true)?;
+        Ok(Self {
             stream,
-            deadline,
-            stop: Vec::new(),
-            drain: None,
-            received: false,
-            since: Instant::now(),
+            deadline: deadline.into(),
+            stop: None,
+        })
+    }
+
+    /// Over a stream `start_connect` opened. Returns once it has connected.
+    pub fn connecting(stream: S, deadline: impl Into<Option<Instant>>) -> io::Result<Self> {
+        let connecting = Self {
+            stream,
+            deadline: deadline.into(),
+            stop: None,
+        };
+        connecting.connected()
+    }
+
+    fn connected(self) -> io::Result<Self> {
+        self.wait(Interest::Write)?;
+        if connect_done(self.stream.borrow())? {
+            Ok(self)
+        } else {
+            Err(io::ErrorKind::NotConnected.into())
         }
     }
 
-    /// Adds another stop flag; a connection can watch several, such as the server's and its
-    /// listener's.
-    pub fn stop_on(mut self, flag: Arc<AtomicBool>) -> Self {
-        self.stop.push(flag);
-        self
-    }
-
-    /// Once `flag` is set, a read that has received nothing since the deadline was last set ends
-    /// DRAIN_IDLE after that, as if the deadline had passed there. A request that has started
-    /// arriving is read under the deadline, and writes keep it too, so a closing message still
-    /// goes out.
-    pub fn drain_on(mut self, flag: Arc<AtomicBool>) -> Self {
-        self.drain = Some(flag);
+    /// Ends reads and writes once `stop` is raised.
+    pub fn stop_on(mut self, stop: Arc<Signal>) -> Self {
+        self.stop = Some(stop);
         self
     }
 
     /// For the next exchange after finishing one.
-    pub fn set_deadline(&mut self, deadline: Instant) {
-        self.deadline = deadline;
-        self.received = false;
-        self.since = Instant::now();
+    pub fn set_deadline(&mut self, deadline: impl Into<Option<Instant>>) {
+        self.deadline = deadline.into();
     }
 
     pub fn get_ref(&self) -> &S {
         &self.stream
     }
 
-    /// Drops the deadline and stop flags.
-    pub fn into_inner(self) -> S {
-        self.stream
-    }
-
-    fn stopped(&self) -> bool {
-        self.stop.iter().any(|flag| flag.load(Ordering::Relaxed))
-    }
-
-    fn read_deadline(&self) -> Instant {
-        match &self.drain {
-            Some(flag) if !self.received && flag.load(Ordering::Relaxed) => {
-                self.deadline.min(self.since + DRAIN_IDLE)
-            }
-            _ => self.deadline,
-        }
-    }
-
-    fn watching(&self) -> bool {
-        !self.stop.is_empty() || self.drain.is_some()
-    }
-}
-
-impl<S: SocketTimeouts> DeadlineTcp<S> {
-    /// Timeout for this wait; an error if stopped or past `deadline`.
-    fn wait(&self, deadline: Instant) -> io::Result<Duration> {
-        if self.stopped() {
-            // read_exact and write_all retry Interrupted forever, so stopping reports an error that
-            // ends them.
+    /// The time left, or why there is none.
+    fn left(&self) -> io::Result<Duration> {
+        if self.stop.as_ref().is_some_and(|stop| stop.is_raised()) {
             return Err(io::ErrorKind::ConnectionAborted.into());
         }
-        let left = time_left(deadline)?;
-        Ok(if self.watching() {
-            left.min(STOP_POLL)
-        } else {
-            left
-        })
+        self.deadline.map_or(Ok(Duration::MAX), time_left)
     }
-}
 
-/// The next wait reports a passed deadline or a stop, so neither depends on how this one ended.
-fn waits_again(error: &io::Error) -> bool {
-    matches!(
-        error.kind(),
-        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-    )
-}
-
-impl<S: Read + SocketTimeouts> Read for DeadlineTcp<S> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        loop {
-            let wait = self.wait(self.read_deadline())?;
-            self.stream.set_read_timeout(Some(wait))?;
-            match self.stream.read(buf) {
-                Err(error) if waits_again(&error) => {}
-                result => {
-                    if matches!(result, Ok(n) if n > 0) {
-                        self.received = true;
-                    }
-                    return result;
-                }
-            }
-        }
+    fn wait(&self, interest: Interest) -> io::Result<()> {
+        let stream = (self.stream.borrow() as &dyn AsSocket, interest);
+        let stop = match &self.stop {
+            Some(stop) => Some((stop.socket()?, Interest::Read)),
+            None => None,
+        };
+        while !any_ready([Some(stream), stop].into_iter().flatten(), self.left()?)? {}
+        self.left().map(drop)
     }
-}
 
-impl<S: Write + SocketTimeouts> Write for DeadlineTcp<S> {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+    fn once_ready(
+        &self,
+        interest: Interest,
+        mut call: impl FnMut(&TcpStream) -> io::Result<usize>,
+    ) -> io::Result<usize> {
         loop {
-            let wait = self.wait(self.deadline)?;
-            match self
-                .stream
-                .send_by(&[IoSlice::new(buf)], Instant::now() + wait)
-            {
-                Err(error) if waits_again(&error) => {}
+            self.left()?;
+            match call(self.stream.borrow()) {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => self.wait(interest)?,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                 result => return result,
             }
         }
     }
+}
 
-    /// No timeout: TCP flush does not wait, and writes enforce the deadline.
+impl<S: Borrow<TcpStream>> Read for DeadlineTcp<S> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.once_ready(Interest::Read, |mut stream| stream.read(buf))
+    }
+}
+
+impl<S: Borrow<TcpStream>> Write for DeadlineTcp<S> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.once_ready(Interest::Write, |mut stream| stream.write(buf))
+    }
+
     fn flush(&mut self) -> io::Result<()> {
-        if self.stopped() {
-            return Err(io::ErrorKind::ConnectionAborted.into());
-        }
-        self.stream.flush()
+        Ok(())
     }
 }
 

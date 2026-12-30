@@ -79,12 +79,12 @@ fn a_datagram_longer_than_the_protocol_has_does_no_harm() {
 fn a_connection_does_not_follow_its_client_to_another_address() {
     let (_letters, listener) = serve_letters();
     let client = Correspondent::opened(listener.addr(), 1);
-    let refused = error_count("doq", "connection_migration");
+    let refused = error_count("letters", "connection_migration");
     let elsewhere = Correspondent::of(listener.addr(), 1);
     elsewhere.send(b'd', b"e");
     wait_until(
         "다른 주소의 데이터그램을 기록하지 않았습니다",
-        || error_count("doq", "connection_migration") > refused,
+        || error_count("letters", "connection_migration") > refused,
     );
     assert!(client.is_connected());
 }
@@ -340,12 +340,12 @@ mod limit {
         used.asks(&query_wire(1, "example.com"));
         used.receives();
         let unused = Correspondent::opened(listener.addr(), 2);
-        let limited = error_count("doq", "connection_limit");
+        let limited = error_count("letters", "connection_limit");
         let new = Correspondent::opened(listener.addr(), 3);
         assert_eq!(unused.hears(), "Overload");
         assert!(!unused.is_connected());
         assert!(used.is_connected() && new.is_connected());
-        assert!(error_count("doq", "connection_limit") > limited);
+        assert!(error_count("letters", "connection_limit") > limited);
     }
 
     #[test]

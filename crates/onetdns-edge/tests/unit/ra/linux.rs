@@ -3,7 +3,7 @@ use std::sync::atomic::AtomicUsize;
 use std::time::Instant;
 
 #[test]
-fn nothing_goes_out_before_the_announcement() {
+fn advertisements_begin_with_the_announcement_and_go_out_every_interval() {
     let udp = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).expect("소켓");
     let socket = Socket {
         fd: OwnedFd::from(udp),
@@ -13,36 +13,31 @@ fn nothing_goes_out_before_the_announcement() {
         interval: 1,
         ..RaConfig::default()
     };
-    let (shutdown, announce) = (AtomicBool::new(false), AtomicBool::new(false));
+    let (shutdown, announce) = (Signal::default(), Signal::default());
     let sent = AtomicUsize::new(0);
     // The scope waits for the thread, so it stops before anything is checked.
-    let (early, late) = std::thread::scope(|scope| {
+    let (early, late, took) = std::thread::scope(|scope| {
         scope.spawn(|| {
             run(&socket, &cfg, &shutdown, &announce, || {
                 sent.fetch_add(1, Ordering::Relaxed);
             });
         });
-        std::thread::sleep(SHUTDOWN_POLL);
+        std::thread::sleep(Duration::from_millis(200));
         let early = sent.load(Ordering::Relaxed);
-        announce.store(true, Ordering::Release);
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while sent.load(Ordering::Relaxed) == early && Instant::now() < deadline {
+        announce.raise();
+        let started = Instant::now();
+        let deadline = started + Duration::from_secs(10);
+        while sent.load(Ordering::Relaxed) < early + 3 && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
         }
-        shutdown.store(true, Ordering::Relaxed);
-        (early, sent.load(Ordering::Relaxed))
+        let took = started.elapsed();
+        shutdown.raise();
+        (early, sent.load(Ordering::Relaxed), took)
     });
     assert_eq!(early, 0, "확정 전에 광고했습니다");
-    assert!(late > 0, "확정 뒤에도 광고하지 않습니다");
-}
-
-#[test]
-fn no_wait_runs_past_the_next_advertisement() {
-    let interval = Duration::from_secs(4);
-    assert_eq!(
-        next_wait(interval, Duration::from_millis(3_900)),
-        Duration::from_millis(100)
+    assert!(late >= 3, "확정 뒤에 {late}번만 광고했습니다");
+    assert!(
+        took < Duration::from_millis(3500),
+        "간격 두 번에 {took:?} 걸렸습니다"
     );
-    assert_eq!(next_wait(interval, interval * 2), Duration::ZERO);
-    assert_eq!(next_wait(interval, Duration::ZERO), SHUTDOWN_POLL);
 }

@@ -1,10 +1,10 @@
 use std::convert::Infallible;
 use std::net::{SocketAddr, UdpSocket};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::{Duration, Instant};
 
+use onetdns_core::signal::{wait_any, Signal};
 use onetdns_core::udp::{shared_read_timeout, wake_readers, DRAIN_LIMIT};
 use onetdns_core::workers::{Pool, Refused, Work};
 use onetdns_core::Counter;
@@ -214,7 +214,7 @@ struct Socket {
     _closed: Sender<Infallible>,
 }
 
-/// How often a reader on Unix, or the waiting thread on Windows, looks at the shutdown signal.
+/// How often a reader on Unix looks at the shutdown signal.
 const SHUTDOWN_POLL: Duration = Duration::from_millis(500);
 
 /// `workers` threads read the socket. A reader answers what needs no upstream itself and hands the
@@ -234,7 +234,7 @@ pub fn serve<H: Handler + Send + Sync + 'static>(
     handler: Arc<H>,
     relay: Option<Arc<Relay>>,
     workers: usize,
-    shutdown: &AtomicBool,
+    shutdown: &Signal,
     ready: impl FnOnce(),
 ) -> std::io::Result<()> {
     let timeout = shared_read_timeout(SHUTDOWN_POLL);
@@ -277,9 +277,7 @@ pub fn serve<H: Handler + Send + Sync + 'static>(
         }
         ready();
         if timeout.is_none() {
-            while !shutdown.load(Ordering::Relaxed) {
-                std::thread::sleep(SHUTDOWN_POLL);
-            }
+            wait_any(&[shutdown]);
             let running = || {
                 readers
                     .iter()
@@ -316,7 +314,7 @@ fn read_and_answer<H: Handler + Send + Sync + 'static>(
     spares: &Arc<Pool<Spares<H>>>,
     provider: &Provider,
     relay: Option<&Arc<Relay>>,
-    shutdown: &AtomicBool,
+    shutdown: &Signal,
 ) {
     let Spares {
         socket, handler, ..
@@ -324,7 +322,7 @@ fn read_and_answer<H: Handler + Send + Sync + 'static>(
     let mut buf = vec![0u8; relay::MAX_ANONYMIZED];
     let mut out = Vec::new();
     // Checked before receiving, not after: a query read during a handoff must still be answered.
-    while !shutdown.load(Ordering::Relaxed) {
+    while !shutdown.is_raised() {
         let (n, src) = match socket.udp.recv_from(&mut buf) {
             Ok(x) => x,
             Err(ref e)

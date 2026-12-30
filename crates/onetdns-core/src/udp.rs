@@ -184,54 +184,6 @@ impl Wake {
     }
 }
 
-/// Waits at most `timeout` for one datagram.
-///
-/// A Windows receive that ends on the socket timeout drops the datagram arriving at that moment,
-/// so on Windows the socket gets no timeout and `WSAPoll` does the waiting. Use it only on a
-/// socket one thread reads: if another thread takes the datagram after the poll, the receive
-/// blocks without a limit.
-#[derive(Debug, Clone, Copy)]
-pub struct RecvWait {
-    timeout: Duration,
-}
-
-impl RecvWait {
-    /// Call `install` on the socket before receiving.
-    pub fn new(timeout: Duration) -> Self {
-        Self { timeout }
-    }
-
-    pub fn install(self, socket: &UdpSocket) -> io::Result<()> {
-        if cfg!(windows) {
-            socket.set_read_timeout(None)
-        } else {
-            socket.set_read_timeout(Some(self.timeout))
-        }
-    }
-
-    /// Fails with `WouldBlock` or `TimedOut` when nothing arrives in time.
-    pub fn recv_from(self, socket: &UdpSocket, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
-        self.wait(socket)?;
-        socket.recv_from(buf)
-    }
-
-    /// Fails with `WouldBlock` or `TimedOut` when nothing arrives in time.
-    pub fn recv(self, socket: &UdpSocket, buf: &mut [u8]) -> io::Result<usize> {
-        self.wait(socket)?;
-        socket.recv(buf)
-    }
-
-    fn wait(self, socket: &UdpSocket) -> io::Result<()> {
-        #[cfg(windows)]
-        if !crate::poll::readable(socket, self.timeout)? {
-            return Err(io::ErrorKind::TimedOut.into());
-        }
-        #[cfg(not(windows))]
-        let _ = socket;
-        Ok(())
-    }
-}
-
 #[cfg(windows)]
 mod windows {
     use std::io;

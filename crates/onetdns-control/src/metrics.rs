@@ -1,7 +1,7 @@
 //! Metric collection and live delivery. The data path encodes each query as a binary record into
 //! a bounded per-worker shard and returns at once; a full shard drops the record but never the
 //! totals, which stay exact under the shard locks. A collector thread swaps the shard buffers out
-//! and feeds the top lists and the query log, which subscribers read on their own threads.
+//! and feeds the top lists and the query log, which subscribers read where they are.
 //!
 //! This path must never block query handling: waiting for the collector turns metric collection
 //! into an outage.
@@ -9,6 +9,7 @@
 mod anonymize;
 mod collector;
 mod event;
+mod event_count;
 mod history;
 mod ignored;
 mod recorder;
@@ -26,13 +27,14 @@ mod totals;
 
 pub use anonymize::AnonymizePrefixes;
 pub use event::QueryEvent;
+pub(crate) use event_count::EventCount;
 pub use history::{GraphRange, MetricPoint};
 pub(crate) use history::{MetricBucket, MAX_MINUTES, MAX_SECONDS};
 pub use recorder::{PendingResponse, QueryName, Recorder, RecorderOpts, RequestTimer};
 pub use save::PersistOpts;
 pub use stats::{PersistChange, Stats};
 pub use store::StoreOpts;
-pub use subscription::{LastRead, QuerySubscription};
+pub(crate) use subscription::{CopiedRecords, LastRead, QuerySubscription};
 pub(crate) use top::{ClientNet, TOP_CAP};
 pub use top::{TopCounters, TopLists};
 pub use totals::{Metrics, Totals};

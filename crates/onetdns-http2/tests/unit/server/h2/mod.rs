@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::thread;
 
 use onetdns_core::memory::Budget;
+use onetdns_core::pace::MESSAGE_DEADLINE;
 use onetdns_core::test_sockets::{deadline_accept, deadline_connect};
 
 use crate::frame;
@@ -20,8 +21,6 @@ use crate::testing::{read_frame, send_frame};
 mod frames;
 mod later;
 mod memory;
-
-const PATIENCE: Duration = Duration::from_secs(10);
 
 fn h2_client_doh(addr: std::net::SocketAddr, dns_query: &[u8], use_get: bool) -> Vec<u8> {
     let mut c = deadline_connect(addr);
@@ -592,7 +591,7 @@ fn driven() -> H2 {
 }
 
 fn driven_within(limit: usize) -> H2 {
-    H2::paid_by(Share::new(Arc::new(Budget::new(limit))), PATIENCE)
+    H2::paid_by(Share::new(Arc::new(Budget::new(limit))))
 }
 
 fn hand(conn: &mut H2, out: &mut Vec<u8>, kind: u8, flags: u8, sid: u32, payload: &[u8]) -> Flow {

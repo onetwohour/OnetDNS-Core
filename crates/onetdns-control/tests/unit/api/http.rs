@@ -1,32 +1,40 @@
 use super::*;
-use std::net::{TcpListener, TcpStream};
+use std::sync::Arc;
 
 use onetdns_core::memory::Budget;
-use onetdns_core::test_sockets::{deadline_accept, deadline_connect};
 
 use crate::api::auth::{Role, UserCred};
 use crate::api::route::status_code;
 use crate::api::testing::{
-    control_error_count, exchange, handle_conn, hash_eventually, login_eventually,
-    raw_control_request, test_state, TEST_REQUEST_BYTES,
+    control_error_count, exchange, hash_eventually, login_eventually, raw_control_request,
+    test_state, TEST_REQUEST_BYTES,
 };
 use crate::api::Controls;
 
 #[test]
-/// However many writes a response takes, a client reading slowly cannot hold it past the limit.
-fn a_response_has_until_the_write_limit_to_go_out() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-    let (server, _) = listener.accept().unwrap();
-    let stream = SharedTcp::new(server);
-    let limit = Duration::from_secs(CONTROL_WRITE_TIMEOUT_SECS);
-    let before = Instant::now();
-    write_simple(stream.clone(), "200 OK", "text/plain", "", "x").unwrap();
-    let deadline = stream.write_deadline().expect("응답에 쓰기 기한이 없음");
-    assert!(
-        deadline >= before + limit && deadline <= Instant::now() + limit,
-        "응답 쓰기 기한이 상한과 다름"
-    );
+/// A client gets the time of one message for each piece, so none is longer than the largest.
+fn a_response_goes_out_in_pieces_and_whole() {
+    for body in [0, 1, MAX_DNS_WIRE_LEN, 3 * MAX_DNS_WIRE_LEN + 7] {
+        let body: Vec<u8> = (0..body).map(|at| at as u8).collect();
+        let whole = Response::new("200 OK", "text/plain", "", body.clone()).into_bytes();
+        assert!(whole.starts_with(b"HTTP/1.1 200 OK\r\n") && whole.ends_with(&body));
+
+        let mut response = Response::new("200 OK", "text/plain", "", body);
+        let mut sent = Vec::new();
+        let mut pieces = 0;
+        loop {
+            let mut piece = Vec::new();
+            let more = response.write(&mut piece);
+            assert!(!piece.is_empty() && piece.len() <= MAX_DNS_WIRE_LEN);
+            sent.extend_from_slice(&piece);
+            pieces += 1;
+            if !more {
+                break;
+            }
+        }
+        assert_eq!(pieces, whole.len().div_ceil(MAX_DNS_WIRE_LEN));
+        assert!(sent == whole, "조각을 이으면 응답과 다릅니다");
+    }
 }
 
 #[test]
@@ -34,7 +42,7 @@ fn a_response_has_until_the_write_limit_to_go_out() {
 fn ambiguous_http_syntax_is_rejected() {
     for request in [
         b"GET\t/v1/auth HTTP/1.1\r\nHost: localhost\r\n\r\n".as_slice(),
-        b"GET /v1/auth HTTP/1.1\nHost: localhost\n\n".as_slice(),
+        b"GET /v1/auth HTTP/1.1\nHost: localhost\r\n\r\n".as_slice(),
         b"GET /v1/auth HTTP/1.1\r\nHost: localhost\r\nX-Test\x01: ignored\r\n\r\n".as_slice(),
         b"GET /v1/auth HTTP/1.1\r\nHost: localhost\r\nContent-Length: +0\r\n\r\n".as_slice(),
     ] {
@@ -103,8 +111,8 @@ fn respond_async_is_read_as_one_preference_among_others() {
 #[test]
 fn text_responses_declare_utf8() {
     let declared = |ctype| {
-        let response = Response::new("200 OK", ctype, "", b"");
-        let head = String::from_utf8(response.first).unwrap();
+        let response = Response::new("200 OK", ctype, "", Vec::new());
+        let head = String::from_utf8(response.head).unwrap();
         let line = head.lines().find(|line| line.starts_with("Content-Type: "));
         line.unwrap()["Content-Type: ".len()..].to_string()
     };
@@ -127,37 +135,17 @@ fn text_responses_declare_utf8() {
 
 #[test]
 fn repeated_cookie_header_fields_are_accepted_by_http_parser() {
-    let st = test_state("adm", "ro");
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind test listener");
-    let addr = listener.local_addr().expect("test listener address");
-
-    std::thread::scope(|scope| {
-        let server = scope.spawn(|| {
-            handle_conn(deadline_accept(&listener), &st).expect("handle test request");
-        });
-
-        let mut client = deadline_connect(addr);
-        let request = concat!(
-            "GET /v1/auth HTTP/1.1\r\n",
-            "Host: localhost\r\n",
-            "Cookie: theme=dark\r\n",
-            "Cookie: onetdns_session=stale\r\n",
-            "Connection: close\r\n",
-            "\r\n"
-        );
-        std::io::Write::write_all(&mut client, request.as_bytes()).expect("write test request");
-        let mut response = String::new();
-        std::io::Read::read_to_string(&mut client, &mut response).expect("read test response");
-        assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
-        assert!(
-            response.contains("X-Content-Type-Options: nosniff"),
-            "{response}"
-        );
-        assert!(response.contains("Content-Security-Policy:"), "{response}");
-        assert!(response.contains("Cache-Control: no-store"), "{response}");
-
-        server.join().expect("join test server");
-    });
+    let response = raw_control_request(
+        b"GET /v1/auth HTTP/1.1\r\nHost: localhost\r\nCookie: theme=dark\r\n\
+          Cookie: onetdns_session=stale\r\nConnection: close\r\n\r\n",
+    );
+    assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
+    assert!(
+        response.contains("X-Content-Type-Options: nosniff"),
+        "{response}"
+    );
+    assert!(response.contains("Content-Security-Policy:"), "{response}");
+    assert!(response.contains("Cache-Control: no-store"), "{response}");
 }
 
 #[test]
@@ -343,50 +331,6 @@ fn only_requests_a_person_makes_restart_the_idle_time() {
     );
 }
 
-/// Gives a byte a read, as a peer sending slowly does.
-struct Trickle<'a>(&'a [u8]);
-
-impl Read for Trickle<'_> {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let Some((&first, rest)) = self.0.split_first() else {
-            return Ok(0);
-        };
-        buf[0] = first;
-        self.0 = rest;
-        Ok(1)
-    }
-}
-
-#[test]
-/// A request is read until its head and Content-Length say it is whole, and no further. One the
-/// memory for requests cannot hold beside the others is turned away, and that is recorded.
-fn a_request_is_read_whole_into_memory_its_share_pays_for() {
-    let request = b"POST /v1/login HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\n{}{}";
-    let budget = Arc::new(Budget::new(1 << 20));
-    let mut received = Buffer::new(Share::new(budget.clone()));
-    let sent = [request.as_slice(), b"next"].concat();
-    assert!(read_request(&mut Trickle(&sent), &mut received, budget.limit(), None).is_ok());
-    assert_eq!(&*received, request);
-    drop(received);
-
-    let other = Share::new(budget.clone());
-    assert!(other.resize(0, budget.limit()));
-    let mut large = format!(
-        "POST /v1/config/validate HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n",
-        budget.limit() / 2
-    )
-    .into_bytes();
-    large.resize(large.len() + budget.limit() / 2, b'x');
-    let mut received = Buffer::new(Share::new(budget.clone()));
-    let before = control_error_count("request_budget");
-    assert!(matches!(
-        read_request(&mut large.as_slice(), &mut received, budget.limit(), None),
-        Err(Halt::Overloaded)
-    ));
-    assert!(control_error_count("request_budget") > before);
-    assert!(received.share().held() <= budget.limit() / 2);
-}
-
 /// `request` in a buffer just its length, paid for by a share of `budget`.
 fn paid(budget: &Arc<Budget>, request: &[u8]) -> Buffer {
     let mut received = Buffer::new(Share::new(budget.clone()));
@@ -552,9 +496,9 @@ fn a_response_is_paid_for_like_a_request() {
 }
 
 #[test]
-/// A built-in page costs only its first record's buffer; a built body pays for itself too.
+/// A built-in page costs only its head; a built body pays for itself too.
 fn a_response_pays_for_the_memory_it_holds() {
-    let budget = 2 * onetdns_tls::MAX_FRAGMENT;
+    let budget = 32 * 1024;
     let st = AppState {
         requests: Arc::new(Budget::new(budget)),
         controls: Arc::new(Controls {
@@ -574,24 +518,24 @@ fn a_response_pays_for_the_memory_it_holds() {
     assert!(backup.starts_with("HTTP/1.1 500 "), "{}", &backup[..64]);
     assert_eq!(st.requests.used(), 0, "응답이 메모리를 놓지 않았습니다");
 
-    let response = Response::new("200 OK", "text/html", "", &[b'x'; 1 << 20]);
-    assert_eq!(response.held(), onetdns_tls::MAX_FRAGMENT);
-    for body in [&b""[..], b"ok", &[b'x'; 1000]] {
-        let response = Response::new("200 OK", "text/plain", "ETag: \"x\"\r\n", body);
-        assert_eq!(response.held(), response.first.len(), "{}", body.len());
-    }
+    let response = Response::new("200 OK", "text/html", "", [b'x'; 1000].as_slice());
+    assert_eq!(response.held(), response.head.len());
+    let response = Response::new("200 OK", "text/html", "", vec![b'x'; 1000]);
+    assert_eq!(response.held(), response.head.len() + 1000);
 }
 
 #[test]
 fn a_request_lets_go_of_its_memory_before_its_response() {
     const REQUEST: &str = "POST /v1/policies/simulate HTTP/1.1\r\nHost: localhost\r\n\
          Authorization: Bearer adm\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}";
+    const LIMIT: usize = 64 * 1024;
+    let head = Response::new("200 OK", "application/json", "", vec![b'x'; LIMIT / 2]).head;
     // Only the head's fields stay paid for while the response goes out.
-    let room = 4 * onetdns_tls::MAX_FRAGMENT - head_fields(REQUEST.len() - 2);
+    let room = LIMIT - head_fields(REQUEST.len() - 2) - head.len();
     let st = AppState {
-        requests: Arc::new(Budget::new(4 * onetdns_tls::MAX_FRAGMENT)),
+        requests: Arc::new(Budget::new(LIMIT)),
         controls: Arc::new(Controls {
-            policy_simulate: Box::new(move |_| "x".repeat(room - onetdns_tls::MAX_FRAGMENT)),
+            policy_simulate: Box::new(move |_| "x".repeat(room)),
             ..Controls::noop()
         }),
         ..test_state("adm", "ro")

@@ -5,11 +5,12 @@
 use std::io;
 use std::net::{SocketAddr, UdpSocket};
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use onetdns_config::Config;
+use onetdns_core::signal::Signal;
 use onetdns_core::MutexExt;
 use onetdns_dnscrypt::relay::Relay;
 use onetdns_dnscrypt::server::{Handler, Local};
@@ -162,7 +163,7 @@ pub(crate) fn reconcile_dnscrypt(
             .local_addr()
             .map(|value| value.to_string())
             .unwrap_or_else(|_| addr.to_string());
-        let stop = Arc::new(AtomicBool::new(false));
+        let stop = Arc::<Signal>::default();
         // The spec sends certificate lookups and truncated-response retries over TCP, and UDP alone
         // would break them, so the same address listens on both.
         let server = Server {
@@ -221,7 +222,7 @@ pub(crate) fn reconcile_dnscrypt(
         let renewal = std::thread::Builder::new()
             .name("dnscrypt-cert-refresh".into())
             .spawn(move || loop {
-                if threads::sleep_or_shutdown((CERT_VALID_SECS / 2) as u64, &stop) {
+                if stop.sleep(Duration::from_secs((CERT_VALID_SECS / 2) as u64)) {
                     break;
                 }
                 renewal_provider.reissue_cert(CERT_VALID_SECS);
@@ -251,7 +252,7 @@ pub(crate) fn reconcile_dnscrypt(
 pub(super) struct Listener {
     key: String,
     /// Ends the UDP thread and the certificate renewal.
-    stop: Arc<AtomicBool>,
+    stop: Arc<Signal>,
     udp_thread: Option<JoinHandle<()>>,
     /// Kept so `export` can hand it on; closed when the listener stops reading.
     udp: Option<UdpSocket>,
@@ -266,7 +267,7 @@ impl Listener {
     }
 
     pub(super) fn signal_stop(&mut self) {
-        threads::raise(&self.stop);
+        self.stop.raise();
         self.tcp.signal_stop();
     }
 
@@ -437,7 +438,7 @@ fn serve(
     provider: Provider,
     relay: Option<Arc<Relay>>,
     workers: usize,
-    shutdown: Arc<AtomicBool>,
+    shutdown: Arc<Signal>,
     ready: impl FnOnce(),
 ) -> io::Result<()> {
     let pipeline = Arc::new(Pipeline(handler));

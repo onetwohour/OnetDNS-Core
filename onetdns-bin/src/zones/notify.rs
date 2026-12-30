@@ -5,11 +5,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use onetdns_core::poll::{AsSocket, Interest, PollSet, Waker};
+use onetdns_core::signal::Signal;
 use onetdns_core::MutexExt;
 
 use super::tsig::TsigKeys;
 use super::window::{Window, INITIAL_TIMEOUT};
-use crate::threads::Sleeper;
 
 #[derive(Clone)]
 struct NotifyRuntimeTarget {
@@ -607,11 +607,11 @@ fn notify_round(
     sockets.close_idle(outbox);
 }
 
-/// The worker waits on its waker and its sockets until the next notification is due.
+/// The worker waits on its waker, the stop and its sockets until the next notification is due.
 fn spawn_notify_worker(
     targets: Vec<NotifyRuntimeTarget>,
     policy: NotifyRetryPolicy,
-    shutdown: Arc<std::sync::atomic::AtomicBool>,
+    shutdown: Arc<Signal>,
 ) -> std::io::Result<(NotifySender, std::thread::JoinHandle<()>)> {
     let waker = Arc::new(Waker::new()?);
     let queue = Arc::new(Mutex::new(NotifyQueue::default()));
@@ -623,12 +623,11 @@ fn spawn_notify_worker(
     let thread = std::thread::Builder::new()
         .name("dns-notify".into())
         .spawn(move || {
-            let _sleeper = Sleeper::polling(&waker, &[&shutdown]);
             let mut outbox = Outbox::default();
             let mut sockets = NotifySockets::default();
             let mut waiting = PollSet::default();
             let mut wait_failures = 0u64;
-            while !shutdown.load(std::sync::atomic::Ordering::Relaxed) {
+            while !shutdown.is_raised() {
                 let jobs = {
                     let mut queue = queue.lock_recover();
                     queue.waker = Some(waker.clone());
@@ -640,8 +639,12 @@ fn spawn_notify_worker(
                 let timeout = outbox.next_due().map_or(Duration::MAX, |due| {
                     due.saturating_duration_since(Instant::now())
                 });
+                let Ok(stop) = shutdown.socket() else {
+                    continue;
+                };
                 let open = sockets.open().map(|socket| socket as &dyn AsSocket);
-                let watched = std::iter::once(waker.socket() as &dyn AsSocket)
+                let watched = [waker.socket() as &dyn AsSocket, stop]
+                    .into_iter()
                     .chain(open)
                     .map(|socket| (socket, Interest::Read));
                 match waiting.wait(watched, timeout) {
@@ -662,7 +665,7 @@ fn spawn_notify_worker(
 pub(crate) fn start_notify_dispatcher(
     configured: &[onetdns_config::NotifyTarget],
     tsig_keys: &TsigKeys,
-    shutdown: Arc<std::sync::atomic::AtomicBool>,
+    shutdown: Arc<Signal>,
 ) -> std::io::Result<(NotifySender, std::thread::JoinHandle<()>)> {
     let targets = notify_runtime_targets(configured, tsig_keys)
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;

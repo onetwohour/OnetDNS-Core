@@ -1,8 +1,9 @@
-use super::testing::{QueryHandler, Running};
+use super::testing::{control_request, QueryHandler, Running};
 use super::*;
 use onetdns_core::test_scratch::ScratchDir;
 use onetdns_core::test_sockets::free_addr;
-use std::net::SocketAddr;
+use std::net::TcpListener;
+use std::time::Duration;
 
 use onetdns_core::MutexExt;
 
@@ -14,7 +15,7 @@ fn run_generations_over(
     asked: &str,
     last: Option<&str>,
     failed: &StartFailureSlot,
-    dashboard: &JobGroup,
+    dashboard: &ControlListeners,
     mut serve: impl FnMut(u16, Option<StartFile>) -> BoxResult<bool>,
 ) -> BoxResult<()> {
     let dir = ScratchDir::new();
@@ -46,7 +47,7 @@ fn a_config_that_cannot_start_stays_in_the_file_while_the_last_one_runs() {
         ASKED,
         Some(LAST),
         &failed,
-        &JobGroup::default(),
+        &ControlListeners::default(),
         |port, file| {
             let file = file.expect("파일 텍스트를 넘겨야 합니다");
             assert_eq!(
@@ -89,7 +90,7 @@ fn a_config_that_does_not_parse_also_falls_back() {
         broken,
         Some(LAST),
         &failed,
-        &JobGroup::default(),
+        &ControlListeners::default(),
         |port, file| {
             let file = file.expect("파일 텍스트를 넘겨야 합니다");
             started.push((port, file.text.as_str().to_string(), file.runs));
@@ -119,7 +120,7 @@ fn the_loop_gives_up_when_nothing_else_can_start() {
             ASKED,
             last,
             &StartFailureSlot::default(),
-            &JobGroup::default(),
+            &ControlListeners::default(),
             |port, _| {
                 calls += 1;
                 Err(format!("could not bind {port}").into())
@@ -132,33 +133,60 @@ fn the_loop_gives_up_when_nothing_else_can_start() {
 }
 
 #[test]
-/// A generation that reloads leaves the dashboard running for the next one. When the next cannot
-/// start, the dashboard would otherwise run with no generation behind it until the process exits.
-fn the_loop_stops_the_dashboard_when_no_generation_follows_a_reload() {
-    let dashboard = JobGroup::default();
-    let stop = Arc::new(AtomicBool::new(false));
-    dashboard
-        .lock()
-        .register("dashboard|left".to_string(), stop.clone());
+/// A generation that reloads leaves the dashboard open for the next one. When the next cannot
+/// start, the dashboard would otherwise answer with no generation behind it until the process ends.
+fn the_loop_closes_the_dashboard_when_no_generation_follows_a_reload() {
+    let control = free_addr();
+    let root = ScratchDir::new();
+    let path = root.join("OnetDNS.toml");
+    let text = format!(
+        "listen = [\"{}\"]\nworkers = 1\nbackend = \"forward\"\n\
+         upstream_urls = [\"udp://192.0.2.1:53\"]\ncontrol_listen = \"{control}\"\n\
+         control_token = \"hot-apply-test-token-0123456789\"\n\
+         [[clients]]\nname = \"office\"\nids = [\"192.0.2.0/24\"]\n\
+         upstreams = [\"192.0.2.9\"]\n",
+        free_addr()
+    );
+    std::fs::write(&path, &text).unwrap();
+    let shared = ServeShared::default();
+    let stop = Arc::<Signal>::default();
     let mut calls = 0;
-    let result = run_generations_over(
-        ASKED,
+    let result = run_generations(
         None,
+        &ConfigTextSlot::default(),
         &StartFailureSlot::default(),
-        &dashboard,
-        |port, _| {
+        &shared.control,
+        |_, _| {
             calls += 1;
-            if calls == 1 {
-                Ok(true)
-            } else {
-                Err(format!("could not bind {port}").into())
+            if calls == 2 {
+                let auth = control_request(control, "GET", "/v1/auth", "");
+                assert!(auth.starts_with("HTTP/1.1 200"), "{auth}");
+                return Err("could not bind".into());
             }
+            let stop_late = stop.clone();
+            let restart = move || {
+                std::thread::spawn(move || {
+                    std::thread::spawn(move || {
+                        control_request(control, "POST", "/v1/config/apply", "min_ttl = 120\n")
+                    });
+                    std::thread::sleep(WAIT);
+                    stop_late.raise();
+                });
+            };
+            serve(
+                Config::from_toml_str(&text).unwrap(),
+                None,
+                Some(path.clone()),
+                shared.clone(),
+                Some(stop.clone()),
+                Some(Box::new(restart)),
+            )
         },
     );
     result.expect_err("다음 세대가 시작하지 못했는데 루프가 끝나지 않음");
     assert!(
-        stop.load(Ordering::SeqCst),
-        "다음 세대 없이 끝났는데 남은 대시보드를 멈추지 않음"
+        std::net::TcpStream::connect(control).is_err(),
+        "다음 세대 없이 끝났는데 남은 대시보드를 닫지 않음"
     );
 }
 
@@ -345,7 +373,7 @@ fn every_generation_fails_when_privileges_cannot_be_dropped() {
         cfg.workers = 1;
         cfg.run_as_user = Some("onetdns-missing-test-user".into());
 
-        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop = Arc::<Signal>::default();
         let ready_stop = stop.clone();
         let result = serve(
             cfg,
@@ -353,9 +381,7 @@ fn every_generation_fails_when_privileges_cannot_be_dropped() {
             None,
             Default::default(),
             Some(stop),
-            Some(Box::new(move || {
-                ready_stop.store(true, std::sync::atomic::Ordering::SeqCst);
-            })),
+            Some(Box::new(move || ready_stop.raise())),
         );
         let error = match result {
             Ok(_) => panic!("{generation}번째 세대가 권한을 내려놓지 않은 채 준비를 마쳤다"),
@@ -379,30 +405,6 @@ fn zone_entry(dir: &ScratchDir, origin: &str) -> String {
         "[[zones]]\norigin = \"{origin}\"\nfile = \"{}\"\n",
         file.display().to_string().replace('\\', "/")
     )
-}
-
-fn control_request(addr: SocketAddr, method: &str, path: &str, body: &str) -> String {
-    use std::io::{Read, Write};
-    let content_type = match path {
-        "/v1/config/apply" | "/v1/config/diff" | "/v1/config/validate" => "application/toml",
-        _ => "application/json",
-    };
-    let mut stream = std::net::TcpStream::connect(addr).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(30)))
-        .unwrap();
-    write!(
-        stream,
-        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\n\
-             Authorization: Bearer hot-apply-test-token-0123456789\r\n\
-             Content-Type: {content_type}\r\n\
-             Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    )
-    .unwrap();
-    let mut response = String::new();
-    stream.read_to_string(&mut response).unwrap();
-    response
 }
 
 #[test]
@@ -1320,46 +1322,41 @@ fn a_view_finds_its_device_by_mac_from_the_start_and_after_a_hot_apply() {
 }
 
 #[test]
-/// The stop is set without a wake, so only a wait that ends when due finds it.
+/// The first try stops nothing, so only a wait that ends when due gets to the second.
 fn the_wait_ends_when_the_next_try_is_due() {
     let (end, ended) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let (stop, reload) = (AtomicBool::new(false), AtomicBool::new(false));
-        let waker = Arc::new(Waker::new().unwrap());
+        let (stop, reload) = (Signal::default(), Signal::default());
+        let tries = std::cell::Cell::new(0);
         let between = || {
-            stop.store(true, Ordering::Relaxed);
+            if tries.replace(tries.get() + 1) > 0 {
+                stop.raise();
+            }
             Some(Instant::now() + Duration::from_millis(10))
         };
         let links = handoff::Links::default();
-        end.send(wait_for_wake(
-            &reload,
-            Some(&stop),
-            &links,
-            &waker,
-            &between,
-        ))
+        end.send(wait_for_wake(&reload, Some(&stop), &links, &between))
     });
     assert!(matches!(ended.recv_timeout(WAIT), Ok(Wake::Stop)));
 }
 
 #[test]
 fn the_wait_ends_as_soon_as_a_stop_a_reload_or_a_successor_arrives() {
-    type Raise = fn(&AtomicBool, &AtomicBool, &handoff::Links);
+    type Raise = fn(&Signal, &Signal, &handoff::Links);
     let raises: [(&str, Raise); 3] = [
-        ("stop", |stop, _, _| crate::threads::raise(stop)),
-        ("reload", |_, reload, _| crate::threads::raise(reload)),
+        ("stop", |stop, _, _| stop.raise()),
+        ("reload", |_, reload, _| reload.raise()),
         ("successor", |_, _, links| {
             links.offer(handoff::testing::link().0)
         }),
     ];
     for (name, raise) in raises {
-        let (stop, reload) = (AtomicBool::new(false), AtomicBool::new(false));
+        let (stop, reload) = (Signal::default(), Signal::default());
         let links = handoff::Links::default();
-        let waker = Arc::new(Waker::new().unwrap());
         let (ended, waited) = std::thread::scope(|scope| {
             let waiter = scope.spawn(|| {
                 let limit = || Some(Instant::now() + WAIT);
-                let wake = wait_for_wake(&reload, Some(&stop), &links, &waker, &limit);
+                let wake = wait_for_wake(&reload, Some(&stop), &links, &limit);
                 (wake, Instant::now())
             });
             std::thread::sleep(Duration::from_millis(50));

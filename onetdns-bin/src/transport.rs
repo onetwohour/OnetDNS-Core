@@ -2,6 +2,7 @@
 
 /// DNS stamps and Apple configuration profiles for clients.
 pub(crate) mod client_setup;
+pub(crate) mod control;
 pub(crate) mod dnr;
 pub(crate) mod dnscrypt;
 pub(crate) mod doh;
@@ -23,6 +24,7 @@ use std::time::Duration;
 
 use onetdns_config::Config;
 use onetdns_core::fs::{read_regular, read_regular_text};
+use onetdns_core::signal::Signal;
 use onetdns_core::MutexExt;
 use onetdns_forward::ohttp::GatewayKey;
 use onetdns_runtime::stream::{StreamConfig, StreamListener, Streams};
@@ -31,8 +33,8 @@ use zeroize::Zeroizing;
 
 use crate::atomic_file::atomic_write_private;
 use crate::generation::handoff::{SocketPool, SocketRole};
+use crate::native;
 use crate::tls_material::{control_tls_config, native_tls_config, native_tls_material};
-use crate::{native, threads};
 use odoh::{ObliviousDoh, OdohProxy, OdohTarget};
 use ohttp::OhttpRelays;
 use plain::PlainListener;
@@ -308,9 +310,9 @@ impl TlsSlots {
         handle: &Arc<Mutex<Option<Arc<TlsSlots>>>>,
         cfg: &Config,
         self_signed_file: Option<&std::path::Path>,
-    ) -> Result<onetdns_control::CertificateSource, String> {
+    ) -> Result<Arc<onetdns_core::SnapshotCell<onetdns_tls::ServerConfig>>, String> {
         let slots = Self::get_or_build(handle, cfg, self_signed_file, TicketKeys::default)?;
-        Ok(Arc::new(move || Some(slots.control.load_full())))
+        Ok(slots.control.clone())
     }
 
     /// Reloads certificates whose contents changed under the same path. Renewal tools overwrite the
@@ -994,11 +996,7 @@ fn reconcile_encrypted(
         sync_one!(dot, cfg.listen_dot, "dot", |addr| set
             .tcp_sockets(SocketRole::Dot, addr, loops)
             .and_then(|sockets| {
-                let service = TlsService {
-                    tls: tls_cfg.clone(),
-                    handler: handler.clone(),
-                    protocol: Arc::new(dot::Dot),
-                };
+                let service = TlsService::new(tls_cfg.clone(), dot::Dot(handler.clone()));
                 set.streams(handler, loops)?.listen(sockets, service)
             })
             .map_err(|error| listener_open_error("DoT", addr, &error)));
@@ -1024,16 +1022,13 @@ fn reconcile_encrypted(
         sync_one!(doh, cfg.listen_doh, "doh", |addr| set
             .tcp_sockets(SocketRole::Doh, addr, loops)
             .and_then(|sockets| {
-                let service = TlsService {
-                    tls: tls_cfg.clone(),
+                let doh = doh::Doh {
                     handler: handler.clone(),
-                    protocol: Arc::new(doh::Doh {
-                        handler: handler.clone(),
-                        path: cfg.doh_path.clone(),
-                        oblivious: oblivious.clone(),
-                        dashboard: Some(set.dashboard.at(addr)),
-                    }),
+                    path: cfg.doh_path.clone(),
+                    oblivious: oblivious.clone(),
+                    dashboard: Some(set.dashboard.at(addr)),
                 };
+                let service = TlsService::new(tls_cfg.clone(), doh);
                 set.streams(handler, loops)?.listen(sockets, service)
             })
             .map_err(|error| listener_open_error("DoH", addr, &error)));
@@ -1078,14 +1073,14 @@ pub(crate) const TLS_CERT_WATCH_SECS: u64 = 300;
 pub(crate) fn spawn_tls_cert_watch(
     runtime_cfg: Arc<onetdns_core::SnapshotCell<Config>>,
     slots: Arc<Mutex<Option<Arc<TlsSlots>>>>,
-    shutdown: Arc<std::sync::atomic::AtomicBool>,
+    shutdown: Arc<Signal>,
 ) -> std::io::Result<std::thread::JoinHandle<()>> {
     std::thread::Builder::new()
         .name("tls-cert-watch".into())
         .spawn(move || {
             let mut last_error: Option<String> = None;
             loop {
-                if threads::sleep_or_shutdown(TLS_CERT_WATCH_SECS, &shutdown) {
+                if shutdown.sleep(Duration::from_secs(TLS_CERT_WATCH_SECS)) {
                     break;
                 }
                 let Some(current) = slots.lock_recover().clone() else {

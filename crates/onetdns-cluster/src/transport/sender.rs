@@ -3,11 +3,12 @@
 use std::collections::VecDeque;
 use std::io::Write;
 use std::mem::discriminant;
-use std::net::{SocketAddr, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Condvar, Mutex, PoisonError};
+use std::net::SocketAddr;
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use onetdns_core::signal::Signal;
+use onetdns_core::tcp::DeadlineTcp;
 use onetdns_core::MutexExt;
 
 use super::codec::encode_msg;
@@ -36,14 +37,14 @@ impl Outbox {
     }
 
     /// Waits for a message. `None` once `stopped`.
-    fn take(&self, stopped: &AtomicBool) -> Option<Msg> {
+    fn take(&self, stopped: &Signal) -> Option<Msg> {
         let mut waiting = self
             .filled
             .wait_while(self.waiting.lock_recover(), |waiting| {
-                waiting.is_empty() && !stopped.load(Ordering::Acquire)
+                waiting.is_empty() && !stopped.is_raised()
             })
             .unwrap_or_else(PoisonError::into_inner);
-        if stopped.load(Ordering::Acquire) {
+        if stopped.is_raised() {
             return None;
         }
         waiting.pop_front()
@@ -90,7 +91,7 @@ pub(super) fn run(shared: &Shared, peer: NodeId, mut sealer: FrameSealer) {
         link = link
             .filter(|link| !silent || link.opened.elapsed() <= window)
             .and_then(|link| link.write(&frame))
-            .or_else(|| Link::open(peer, address, window)?.write(&frame));
+            .or_else(|| Link::open(address, window, &shared.stopped)?.write(&frame));
         match (link.is_some(), reachable) {
             (false, true) => {
                 onetdns_core::warn!(event = "raft.peer_unreachable", peer, address = %address, "Cannot reach cluster node; it falls behind in replication");
@@ -106,28 +107,27 @@ pub(super) fn run(shared: &Shared, peer: NodeId, mut sealer: FrameSealer) {
 
 /// A connection to a peer.
 struct Link {
-    stream: TcpStream,
+    stream: DeadlineTcp,
     opened: Instant,
+    /// How long connecting or a write may take: the longest election timeout. By then the peer has
+    /// lost touch anyway.
+    window: Duration,
 }
 
 impl Link {
-    /// Waiting longer than `window`, the longest election timeout, would not help: by then the peer
-    /// has lost touch anyway.
-    fn open(peer: NodeId, address: SocketAddr, window: Duration) -> Option<Self> {
-        let stream = TcpStream::connect_timeout(&address, window).ok()?;
-        if let Err(error) = stream
-            .set_write_timeout(Some(window))
-            .and_then(|()| stream.set_nodelay(true))
-        {
-            onetdns_core::warn!(event = "raft.socket_options_failed", peer, %error, "Could not set a timeout on the cluster connection");
-        }
+    fn open(address: SocketAddr, window: Duration, stopped: &Arc<Signal>) -> Option<Self> {
+        let deadline = Instant::now() + window;
+        let stream = DeadlineTcp::connect(address, deadline, Some(stopped.clone())).ok()?;
+        let _ = stream.get_ref().set_nodelay(true);
         Some(Self {
             stream,
             opened: Instant::now(),
+            window,
         })
     }
 
     fn write(mut self, frame: &[u8]) -> Option<Self> {
+        self.stream.set_deadline(Instant::now() + self.window);
         self.stream.write_all(frame).is_ok().then_some(self)
     }
 }

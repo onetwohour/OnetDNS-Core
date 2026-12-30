@@ -9,6 +9,8 @@ use super::{Messages, Next, Queries, Received, Service, Session};
 use crate::proxy::{parse, ProxyParse};
 use crate::Transport;
 
+const TRANSPORT: Transport = Transport::Do53Tcp;
+
 pub struct PlainDns {
     trusted_proxies: Option<Vec<IpNet>>,
 }
@@ -22,8 +24,8 @@ impl PlainDns {
 }
 
 impl Service for PlainDns {
-    fn transport(&self) -> Transport {
-        Transport::Do53Tcp
+    fn name(&self) -> &'static str {
+        TRANSPORT.name()
     }
 
     fn idle_timeout(&self) -> Duration {
@@ -31,7 +33,7 @@ impl Service for PlainDns {
     }
 
     fn open(&self, peer: SocketAddr) -> Option<Box<dyn Session>> {
-        let messages = Messages::new(peer, self.transport(), None);
+        let messages = Messages::new(peer, TRANSPORT, None);
         let Some(trusted) = &self.trusted_proxies else {
             return Some(Box::new(messages));
         };
@@ -80,7 +82,7 @@ impl Session for Proxied {
         Received { used, next }
     }
 
-    fn answer(&mut self, stream: u32, wire: &[u8], out: &mut Vec<u8>) -> bool {
+    fn answer(&mut self, stream: u32, wire: &[u8], out: &mut Vec<u8>) -> Option<Next> {
         self.messages.answer(stream, wire, out)
     }
 

@@ -122,7 +122,7 @@ impl PgConn {
     fn connect(host: &str, port: u16, timeout: Duration) -> Result<PgConn, String> {
         let deadline = Instant::now() + timeout;
         let addr = crate::endpoint::loopback_socket_addr(host, port, "PostgreSQL")?;
-        let stream = DeadlineTcp::connect(addr, deadline).map_err(|e| e.to_string())?;
+        let stream = DeadlineTcp::connect(addr, deadline, None).map_err(|e| e.to_string())?;
         Ok(PgConn {
             stream,
             budget: SOURCE_BYTES,

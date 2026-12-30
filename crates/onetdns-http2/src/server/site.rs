@@ -1,7 +1,5 @@
 //! What an HTTP connection asks of the listener it came to, and what it needs before it goes on.
 
-use std::time::{Duration, Instant};
-
 use onetdns_core::memory::Buffer;
 
 use super::h1::write_app_response;
@@ -11,7 +9,7 @@ use super::oblivious::{
 };
 use super::target::{get_dns_param, match_doh_path, path_of};
 use super::web::{extend_body, relayed, serves_dns, web_request, NotRelayed, Web};
-use super::{AppResponse, Media, MAX_DNS_MESSAGE, STATUS_BAD_REQUEST};
+use super::{AppResponse, Media, STATUS_BAD_REQUEST};
 use crate::Fields;
 
 /// What a listener serves. A connection routes each request and frames its answer.
@@ -69,8 +67,8 @@ pub enum Need {
     Room,
     /// To have its output taken.
     Output,
-    /// The web server to take it over, with the input left unused. HTTP/1.1 only.
-    Leave,
+    /// The web server's connection to go on with the same input. HTTP/1.1 only.
+    Web,
     /// Nothing. It carries no more requests.
     End,
 }
@@ -217,36 +215,4 @@ pub(super) fn extend_web(
 ) -> Result<Buffer, AppResponse<'static>> {
     let web = site.web().ok_or(AppResponse::Status("404"))?;
     extend_body(web, body, more).map_err(|refusal| relayed(&web.refuse(refusal)))
-}
-
-/// When what the client has begun must be whole.
-pub(super) struct Pace {
-    patience: Duration,
-    by: Option<Instant>,
-}
-
-impl Pace {
-    /// `patience` is for the largest DNS message.
-    pub(super) fn new(patience: Duration) -> Self {
-        Self { patience, by: None }
-    }
-
-    pub(super) fn begin(&mut self, now: Instant) {
-        self.by = Some(now + self.patience);
-    }
-
-    /// `bytes` that moved earn the client the time the largest DNS message gives for as many.
-    pub(super) fn moved(&mut self, bytes: usize, now: Instant) {
-        let earned = self.patience * bytes as u32 / MAX_DNS_MESSAGE as u32;
-        let latest = now + self.patience;
-        self.by = Some(self.by.map_or(latest, |by| (by + earned).min(latest)));
-    }
-
-    pub(super) fn rest(&mut self) {
-        self.by = None;
-    }
-
-    pub(super) fn by(&self) -> Option<Instant> {
-        self.by
-    }
 }

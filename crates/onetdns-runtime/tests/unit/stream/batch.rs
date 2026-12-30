@@ -7,16 +7,15 @@ use crate::stream::inbox::ListenSocket;
 use crate::stream::source::{Kind, Source};
 use crate::stream::Listener;
 use crate::testing::{error_count, loopback_client, Letters, LOOPBACK};
-use crate::Transport;
 
 fn endpoint() -> Rc<Endpoint> {
-    let [open, left, reading] = [(); 3].map(|()| mpsc::channel().0);
+    let [open, reading] = [(); 2].map(|()| mpsc::channel().0);
     let socket = ListenSocket::Udp {
         socket: Arc::new(onetdns_core::udp::bind(LOOPBACK).unwrap()),
         service: Arc::new(Letters::default()),
         at: 0,
     };
-    let listener = Listener::new(Transport::DoQ, Duration::ZERO, open, left);
+    let listener = Listener::new("letters", Duration::ZERO, open);
     let source = Source::new(socket, Arc::new(listener), reading).unwrap();
     match source.kind {
         Kind::Udp(endpoint) => endpoint,
@@ -131,7 +130,7 @@ fn a_datagram_that_cannot_leave_holds_up_no_other() {
     let endpoint = endpoint();
     let client = loopback_client();
     let mut outgoing = Outgoing::default();
-    let failed = error_count("doq", "send_datagram");
+    let failed = error_count("letters", "send_datagram");
     let other_family = "[::1]:9".parse().unwrap();
     for to in [other_family, client.local_addr().unwrap()] {
         outgoing.next(&endpoint).push(1);
@@ -139,5 +138,5 @@ fn a_datagram_that_cannot_leave_holds_up_no_other() {
     }
     outgoing.flush();
     assert_eq!(client.recv(&mut [0; 2]).unwrap(), 1);
-    assert_eq!(error_count("doq", "send_datagram"), failed + 1);
+    assert_eq!(error_count("letters", "send_datagram"), failed + 1);
 }

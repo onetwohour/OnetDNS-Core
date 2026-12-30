@@ -1,10 +1,10 @@
 //! Refreshes popular answers in the background before they expire.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use onetdns_core::signal::{self, Signal};
 use onetdns_core::{BoundedMap, Sharded, Uptime};
 use onetdns_proto::{Message, ResponseCode};
 
@@ -73,7 +73,7 @@ pub struct PrefetchLayer {
     /// asked once hold their slots until expiry and keep out names that became popular meanwhile.
     tracked: Arc<Tracked>,
     ttl_pct: u32,
-    stop: Arc<AtomicBool>,
+    stop: Arc<Signal>,
     worker: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -86,26 +86,20 @@ impl PrefetchLayer {
         cap: usize,
         min_hits: u32,
         ttl_pct: u32,
-        shutdown: Arc<AtomicBool>,
+        shutdown: Arc<Signal>,
     ) -> Self {
         let tracked = Arc::new(Tracked::maps(cap));
-        let stop = Arc::new(AtomicBool::new(false));
+        let stop = Arc::<Signal>::default();
         let worker = std::thread::Builder::new()
             .name("onetdns-prefetch".into())
             .spawn({
                 let (inner, cache) = (inner.clone(), cache.clone());
                 let (tracked, stop) = (tracked.clone(), stop.clone());
                 move || loop {
-                    std::thread::park_timeout(tick);
-                    if shutdown.load(Ordering::Relaxed) || stop.load(Ordering::Relaxed) {
+                    if signal::sleep(tick, &[&shutdown, &stop]) {
                         break;
                     }
-                    for (due_at, key, request) in take_due(&tracked, min_hits) {
-                        if stop.load(Ordering::Relaxed) {
-                            break;
-                        }
-                        refresh(&tracked, &*inner, &cache, ttl_pct, (due_at, &key, &request));
-                    }
+                    refresh_due(&tracked, &*inner, &cache, ttl_pct, min_hits, &stop);
                 }
             });
         let worker = worker
@@ -202,6 +196,23 @@ fn take_due(
         .map(|((due_at, _), (key, request))| (due_at, key, request))
 }
 
+/// One pass over the due names, cut short by `stop`.
+fn refresh_due(
+    tracked: &Tracked,
+    inner: &dyn Resolver,
+    cache: &CacheHandle,
+    ttl_pct: u32,
+    min_hits: u32,
+    stop: &Signal,
+) {
+    for (due_at, key, request) in take_due(tracked, min_hits) {
+        if stop.is_raised() {
+            break;
+        }
+        refresh(tracked, inner, cache, ttl_pct, (due_at, &key, &request));
+    }
+}
+
 /// Refreshes one due name and sets its next refresh, or forgets the name when no answer worth
 /// refreshing is stored afterwards.
 fn refresh(
@@ -238,11 +249,9 @@ fn refresh(
 }
 
 impl Drop for PrefetchLayer {
-    /// Wakes the worker so it exits.
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.raise();
         if let Some(worker) = self.worker.take() {
-            worker.thread().unpark();
             let _ = worker.join();
         }
     }

@@ -3,6 +3,8 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
+use onetdns_core::signal::Signal;
+
 #[cfg(unix)]
 use super::install::Install;
 
@@ -32,7 +34,7 @@ impl Launch {
 }
 
 struct Server {
-    stop: Arc<AtomicBool>,
+    stop: Arc<Signal>,
 }
 
 /// Absent in processes that are not servers, such as management commands.
@@ -40,7 +42,7 @@ static SERVER: OnceLock<Server> = OnceLock::new();
 /// Set when the server stops to start the swapped-in binary.
 static RESTART: AtomicBool = AtomicBool::new(false);
 
-pub(crate) fn register(stop: Arc<AtomicBool>) {
+pub(crate) fn register(stop: Arc<Signal>) {
     let _ = SERVER.set(Server { stop });
 }
 
@@ -76,15 +78,15 @@ pub(crate) fn request_restart() -> bool {
     }
 }
 
-fn restart(stop: &AtomicBool) {
+fn restart(stop: &Signal) {
     RESTART.store(true, Ordering::SeqCst);
-    crate::threads::raise(stop);
+    stop.raise();
 }
 
 /// Asks from its own thread, so the update job that called this finishes first and its result is
 /// handed over with the job list.
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-fn hand_over_or_restart(stop: Arc<AtomicBool>) {
+fn hand_over_or_restart(stop: Arc<Signal>) {
     use crate::supervisor::Requested;
 
     let asked = std::thread::Builder::new()

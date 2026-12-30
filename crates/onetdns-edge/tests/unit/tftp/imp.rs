@@ -48,7 +48,7 @@ fn error_packets_end_with_nul() {
 struct Running {
     addr: SocketAddr,
     server: Arc<Server>,
-    stop: Arc<AtomicBool>,
+    stop: Arc<Signal>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -64,8 +64,7 @@ impl Running {
 
 impl Drop for Running {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        self.server.waker().wake();
+        self.stop.raise();
         if let Some(thread) = self.thread.take() {
             thread.join().unwrap();
         }
@@ -82,7 +81,7 @@ fn serve(root: &Path, configure: impl FnOnce(&mut Server)) -> Running {
     configure(&mut server);
     let server = Arc::new(server);
     let addr = server.sock.local_addr().unwrap();
-    let stop = Arc::new(AtomicBool::new(false));
+    let stop = Arc::new(Signal::default());
     let (serving, running) = (server.clone(), stop.clone());
     let thread = std::thread::spawn(move || serving.run(&running));
     Running {

@@ -22,10 +22,10 @@ pub use proposal::ProposalError;
 
 use std::collections::HashMap;
 use std::net::{SocketAddr, TcpListener};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use onetdns_core::signal::Signal;
 use onetdns_core::MutexExt;
 
 use crate::raft::{NodeId, Output, RaftNode};
@@ -199,7 +199,7 @@ struct Shared {
     outboxes: HashMap<NodeId, Outbox>,
     proposals: Proposals,
     progress: Progress,
-    stopped: Arc<AtomicBool>,
+    stopped: Arc<Signal>,
     threads: Threads,
 }
 
@@ -230,11 +230,7 @@ impl Shared {
     }
 
     fn run_ticks(&self, tick: Duration) {
-        loop {
-            std::thread::sleep(tick);
-            if self.stopped() {
-                return;
-            }
+        while !self.stopped.sleep(tick) {
             self.drive(RaftNode::tick);
         }
     }
@@ -247,10 +243,6 @@ impl Shared {
         self.progress.signal();
     }
 
-    fn stopped(&self) -> bool {
-        self.stopped.load(Ordering::Acquire)
-    }
-
     /// Waits until every proposal has its answer and the log is applied, or the node stops.
     fn drain(&self) {
         let deadline = Instant::now() + PROPOSAL_TIMEOUT;
@@ -259,7 +251,10 @@ impl Shared {
             let pending = self.proposals.pending();
             let node = self.node.lock_recover();
             let (id, applied, last) = (node.id(), node.last_applied(), node.last_index());
-            if self.stopped() || node.fatal_error().is_some() || (pending == 0 && applied >= last) {
+            if self.stopped.is_raised()
+                || node.fatal_error().is_some()
+                || (pending == 0 && applied >= last)
+            {
                 return;
             }
             drop(node);
@@ -278,11 +273,11 @@ impl Shared {
         }
     }
 
-    /// Tells every thread to stop, without waiting for them. The flag is set under the node lock,
-    /// so a proposal either enters the log before the stop or sees it.
+    /// Tells every thread to stop, without waiting for them. Raised under the node lock, so a
+    /// proposal either enters the log before the stop or sees it.
     fn halt(&self) {
         let node = self.node.lock_recover();
-        self.stopped.store(true, Ordering::Release);
+        self.stopped.raise();
         drop(node);
         self.progress.signal();
         for outbox in self.outboxes.values() {

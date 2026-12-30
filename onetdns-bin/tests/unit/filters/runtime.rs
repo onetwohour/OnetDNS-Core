@@ -11,7 +11,7 @@ fn started(dir: &ScratchDir, config: &str) -> (FilterState, ServiceCleanup) {
     let cfg = Config::from_toml_str(config).unwrap();
     let runtime_cfg = Arc::new(SnapshotCell::from_pointee(cfg));
     let resolver: onetdns_http::HostResolver = Arc::new(|_, _| Ok(Vec::new()));
-    let shutdown = Arc::new(AtomicBool::new(false));
+    let shutdown = Arc::<Signal>::default();
     let cleanup = ServiceCleanup::new(shutdown.clone());
     let path = dir.join("OnetDNS.toml");
     let state =
@@ -80,13 +80,13 @@ fn a_schedule_that_turned_since_the_build_is_noticed_until_a_build_follows_it() 
 fn a_refresh_started_outside_the_jobs_stops_with_them() {
     let dir = ScratchDir::new();
     let (filters, cleanup) = started(&dir, "");
-    let stop = Arc::new(AtomicBool::new(false));
+    let stop = Arc::<Signal>::default();
     let job = filters.spawn_refresh(&stop).unwrap();
     assert!(
         Arc::ptr_eq(&filters.refresh_stop(), &stop),
         "관리 API 가 시작한 목록 갱신이 지금 도는 작업과 함께 멈추지 않습니다"
     );
-    crate::threads::raise(&stop);
+    stop.raise();
     job.join().unwrap();
     cleanup.shutdown_and_join();
 }
@@ -96,7 +96,7 @@ fn the_refresh_job_fetches_a_list_added_to_the_running_config() {
     let dir = ScratchDir::new();
     let (filters, cleanup) = started(&dir, "");
     let source = Source::blocklist(URL);
-    let stop = Arc::new(AtomicBool::new(false));
+    let stop = Arc::<Signal>::default();
     let with_list = Config::from_toml_str(&format!("blocklist_urls = [\"{URL}\"]\n"));
     filters.runtime_cfg.store(Arc::new(with_list.unwrap()));
     let job = filters.spawn_refresh(&stop).unwrap();
@@ -104,7 +104,7 @@ fn the_refresh_job_fetches_a_list_added_to_the_running_config() {
         "추가한 목록을 받으려고 하지 않았습니다",
         || filters.sources.status(&source).error.is_some(),
     );
-    crate::threads::raise(&stop);
+    stop.raise();
     job.join().unwrap();
     cleanup.shutdown_and_join();
 }

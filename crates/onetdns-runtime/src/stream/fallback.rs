@@ -21,7 +21,7 @@ pub(super) struct Resolve {
 
 pub(super) enum Task {
     Query(Query),
-    Job(Promise, Box<dyn FnOnce() -> Option<Vec<u8>> + Send>),
+    Job(Promise, Box<dyn FnOnce(Promise) + Send>),
 }
 
 pub(super) struct Query {
@@ -44,12 +44,7 @@ impl Work for Resolve {
     fn run(&self, writer: &mut Writer, task: Task) {
         let query = match task {
             Task::Query(query) => query,
-            Task::Job(promise, job) => {
-                if let Some(wire) = job() {
-                    promise.keep(wire);
-                }
-                return;
-            }
+            Task::Job(promise, job) => return job(promise),
         };
         self.handler.begin_round();
         let mut reply = Reply {
@@ -150,11 +145,14 @@ impl Reply<'_> {
         if before.is_empty() {
             return true;
         }
-        let (more, left) = mpsc::channel();
+        let (tell, left) = mpsc::channel();
+        let more = move || {
+            let _ = tell.send(());
+        };
         self.inbox.post(Event::Answer {
             tag: self.asker.tag,
             wire: before,
-            then: Then::More(more),
+            then: Then::More(Box::new(more)),
         });
         let sent = left.recv().is_ok();
         if !sent {

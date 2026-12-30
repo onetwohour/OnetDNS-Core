@@ -3,7 +3,6 @@
 //! channel between the two, and the order in which the successor takes over.
 
 use std::net::{SocketAddr, TcpListener, UdpSocket};
-use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, TryLockError};
@@ -11,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use onetdns_config::Config;
 use onetdns_control::{PersistOpts, Recorder, Stats};
+use onetdns_core::signal::Signal;
 use onetdns_core::{MutexExt, SnapshotCell};
 use onetdns_runtime::stream::StreamListener;
 use zeroize::Zeroizing;
@@ -279,27 +279,34 @@ impl<Out, In> Link<Out, In> {
 pub(crate) struct Links {
     /// Set when this process starts as a successor; its first generation takes it.
     pub(crate) predecessor: Mutex<Option<PredecessorLink>>,
-    successor: Mutex<Option<SuccessorLink>>,
-    /// Whether `successor` holds a link; the running generation sleeps on it.
-    offered: AtomicBool,
+    successor: Mutex<Offer>,
+}
+
+/// A successor that asks to take over, and what its arrival raises.
+#[derive(Default)]
+struct Offer {
+    link: Option<SuccessorLink>,
+    made: Arc<Signal>,
 }
 
 impl Links {
     /// For a successor that asks to take over: the running generation wakes and takes it.
     pub(crate) fn offer(&self, link: SuccessorLink) {
-        *self.successor.lock_recover() = Some(link);
-        crate::threads::raise(&self.offered);
+        let mut offer = self.successor.lock_recover();
+        offer.link = Some(link);
+        offer.made.raise();
     }
 
     pub(crate) fn take_successor(&self) -> Option<SuccessorLink> {
-        if !self.offered.swap(false, Ordering::AcqRel) {
-            return None;
-        }
-        self.successor.lock_recover().take()
+        let mut offer = self.successor.lock_recover();
+        let link = offer.link.take()?;
+        offer.made = Arc::default();
+        Some(link)
     }
 
-    pub(crate) fn offered(&self) -> &AtomicBool {
-        &self.offered
+    /// Raised while a successor waits to be taken.
+    pub(crate) fn offered(&self) -> Arc<Signal> {
+        self.successor.lock_recover().made.clone()
     }
 }
 
@@ -316,6 +323,9 @@ pub(crate) struct Exclusive {
     /// What a take back could not start again, for [`Exclusive::retry`].
     stalled: Mutex<Option<Stalled>>,
 }
+
+/// What a take back waits before it tries what did not start again. The wait then doubles.
+const FIRST_RETRY: Duration = Duration::from_millis(500);
 
 /// Parts that did not start again, and when to try them next.
 struct Stalled {
@@ -398,7 +408,7 @@ impl Exclusive {
             .filter(|slot| !restarted(slot, cfg))
             .cloned()
             .collect();
-        let wait = crate::threads::SHUTDOWN_POLL;
+        let wait = FIRST_RETRY;
         *self.stalled.lock_recover() = (!parts.is_empty()).then(|| Stalled {
             parts,
             due: Instant::now() + wait,
@@ -447,10 +457,10 @@ impl Exclusive {
             &self.jobs.zone_transfer,
             &self.jobs.zsk_rollover,
             &self.jobs.singletons,
-            &self.jobs.control,
         ] {
             group.retire_all();
         }
+        self.jobs.control.release();
         // The successor process opens the same Raft address and state file.
         if cfg.cluster_raft {
             crate::cluster::stop_raft();
@@ -493,8 +503,6 @@ pub(crate) struct Handoff {
     pub(crate) listeners_slot: RestartSlot,
     /// The listeners the dashboard shows.
     pub(crate) registry: Arc<Mutex<Vec<(&'static str, String, String)>>>,
-    pub(crate) control_listener: Arc<Mutex<Option<TcpListener>>>,
-    pub(crate) control_https_listener: Arc<Mutex<Option<TcpListener>>>,
     pub(crate) exclusive: Exclusive,
     pub(crate) recorder: Recorder,
     pub(crate) stats: Stats,
@@ -524,16 +532,7 @@ impl Handoff {
             .and_then(|()| link.recv(step_deadline(), abort));
         match handed {
             Ok(FromPredecessor::Sockets(mut pool)) => {
-                for (addr, slot) in [
-                    (cfg.control_listen, &self.control_listener),
-                    (cfg.control_listen_https, &self.control_https_listener),
-                ] {
-                    if let Some(socket) =
-                        addr.and_then(|addr| pool.take_tcp(SocketRole::Control, addr).pop())
-                    {
-                        *slot.lock_recover() = Some(socket);
-                    }
-                }
+                self.exclusive.jobs.control.adopt(&mut pool, cfg);
                 self.listeners.adopt(pool);
             }
             Ok(FromPredecessor::Released(_)) => return Err(OUT_OF_ORDER.to_string()),
@@ -793,15 +792,7 @@ impl Handoff {
     fn export(&self) -> std::io::Result<(SocketPool, SocketPool)> {
         let kept = self.listeners.export()?;
         let mut handed = self.listeners.export()?;
-        for slot in [&self.control_listener, &self.control_https_listener] {
-            if let Some(control) = slot.lock_recover().as_ref() {
-                handed.put(
-                    SocketRole::Control,
-                    control.local_addr()?,
-                    ListeningSocket::Tcp(control.try_clone()?),
-                );
-            }
-        }
+        self.exclusive.jobs.control.export(&mut handed)?;
         if let Some(slots) = self.tls_slots.lock_recover().as_ref() {
             handed.put_ticket_keys(slots.ticket_keys());
         }

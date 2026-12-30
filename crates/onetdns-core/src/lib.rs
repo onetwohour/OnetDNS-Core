@@ -30,6 +30,7 @@ pub mod memory;
 pub mod ml_dsa;
 /// The HTTPS origin the dashboard is published under.
 pub mod origin;
+pub mod pace;
 pub mod places;
 /// What ACLs, rate limits and blocking must guarantee.
 pub mod policy;
@@ -44,6 +45,7 @@ pub mod rsa;
 /// A secret string whose clones share one buffer.
 pub mod secret;
 pub mod sharded;
+pub mod signal;
 /// A value that is replaced as a whole.
 pub mod snapshot;
 pub mod state_line;
@@ -51,7 +53,7 @@ pub mod system_log;
 #[cfg(unix)]
 /// An allocator with a small per-thread cache.
 pub mod talloc;
-/// TCP streams that honor an absolute deadline and a shutdown flag, and connects that do not block.
+/// TCP streams that honor an absolute deadline and a stop signal, and connects that do not block.
 pub mod tcp;
 #[cfg(feature = "test-alloc")]
 pub mod test_alloc;

@@ -3,21 +3,21 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use onetdns_authority::source::{read_zone_file, SourceDigest};
 use onetdns_authority::ZoneStore;
 use onetdns_config::Config;
 use onetdns_core::fs::FileStamp;
+use onetdns_core::signal::Signal;
 use onetdns_core::{MutexExt, SnapshotCell};
 
 use super::build::configured_origin;
 use super::{Keeper, StoreReload, ZoneState};
 use crate::config::config_write_lock;
-use crate::threads::sleep_or_shutdown;
 
-const WATCH_SECS: u64 = 10;
+const WATCH: Duration = Duration::from_secs(10);
 
 /// Zone files and sources are edited outside this server. Unwatched, it would keep answering the
 /// old zone after a serial bump, and secondaries would never get the change. `reload` builds the
@@ -26,17 +26,17 @@ pub(crate) fn spawn_zone_watch(
     zones: ZoneState,
     runtime_cfg: Arc<SnapshotCell<Config>>,
     reload: StoreReload,
-    shutdown: Arc<AtomicBool>,
+    shutdown: Arc<Signal>,
 ) -> std::io::Result<std::thread::JoinHandle<()>> {
     std::thread::Builder::new()
         .name("zone-watch".into())
         .spawn(move || {
             let mut files = FileWatch::default();
-            while !sleep_or_shutdown(WATCH_SECS, &shutdown) {
+            while !shutdown.sleep(WATCH) {
                 files.refresh(&zones, &runtime_cfg.load(), &reload, &shutdown);
                 let sources = zones.ledger.lock_recover().running();
                 for source in sources {
-                    if shutdown.load(Ordering::SeqCst) {
+                    if shutdown.is_raised() {
                         break;
                     }
                     source.refresh(&zones);
@@ -59,13 +59,7 @@ struct FileWatch {
 }
 
 impl FileWatch {
-    fn refresh(
-        &mut self,
-        zones: &ZoneState,
-        cfg: &Config,
-        reload: &StoreReload,
-        stop: &AtomicBool,
-    ) {
+    fn refresh(&mut self, zones: &ZoneState, cfg: &Config, reload: &StoreReload, stop: &Signal) {
         let edited = self.edited(cfg, &zones.store.load());
         if edited == 0 {
             self.failures = 0;
