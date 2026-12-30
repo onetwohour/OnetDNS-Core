@@ -40,11 +40,11 @@ fn each_answer_path_allocates_as_often_as_pinned() {
     // The Windows poller keeps its own list of sockets. On Linux the resolution keeps a socket for
     // its next walk.
     let recursion = if cfg!(windows) {
-        38
+        39
     } else if cfg!(any(target_os = "linux", target_os = "android")) {
-        36
+        37
     } else {
-        35
+        36
     };
     assert_eq!(
         counts,
@@ -70,9 +70,43 @@ fn a_miss_in_the_reactor_lane_allocates_as_often_as_pinned() {
             ("recursion", lane(Parity::Recurse)),
             ("forwarding", lane(Parity::Forward)),
         ],
-        [("recursion", 23), ("forwarding", 19)],
+        [("recursion", 24), ("forwarding", 19)],
         "늘었으면 새 할당을 없애고, 줄었으면 고정값을 낮춥니다"
     );
+}
+
+#[test]
+fn a_query_that_waits_takes_no_more_than_its_room() {
+    use onetdns_core::upstream::EXCHANGE_BYTES;
+    use onetdns_runtime::{LaneDisposition, Tag};
+
+    // What Linux keeps for the socket.
+    const KERNEL: usize = 3 << 10;
+    // As many as fill the room before it doubles.
+    const WAITING: usize = 512;
+    let silent = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
+    let name = ["a".repeat(63), "b".repeat(63), "c".repeat(63)].join(".");
+    for parity in [Parity::Recurse, Parity::Forward] {
+        let upstream = silent.local_addr().unwrap();
+        let (server, _stats) = parity_server_recording(upstream, parity, true);
+        let poller = onetdns_core::poll::Poller::new().unwrap();
+        let mut lane = server.lane(&poller);
+        let mut writer = Writer::with_limit(SERVER_UDP_MAX);
+        let kept = test_alloc::kept(|| {
+            for i in 0..WAITING {
+                let packet = crate::testing::query(7, &format!("q{i:04}.{name}"));
+                let (ctx, now) = (udp_ctx(&packet), Now::read());
+                let tag = Tag::default();
+                let submitted = lane.submit(&packet, &ctx, tag, now.instant, now, &mut writer);
+                assert_eq!(submitted, LaneDisposition::Submitted);
+            }
+        });
+        let each = kept / WAITING;
+        assert!(
+            each <= EXCHANGE_BYTES - KERNEL,
+            "질의 하나가 {each}바이트를 쥡니다"
+        );
+    }
 }
 
 fn handler(extra: &str) -> QueryHandler {

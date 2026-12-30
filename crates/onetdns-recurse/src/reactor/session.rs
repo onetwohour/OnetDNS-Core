@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use onetdns_core::poll::{handle, Handle};
 use onetdns_core::upstream::{Udp, UdpSockets};
-use onetdns_forward::{AuthorityExchange, EncryptedRoute, ForwardError, Resend};
+use onetdns_forward::{ConnectionExchange, EncryptedRoute, ForwardError, Resend};
 use onetdns_proto::{Message, Name, RecordType};
 
 use super::budget::QueryBudget;
@@ -44,7 +44,7 @@ struct Attempt {
 enum Via {
     /// The session's UDP socket.
     Udp(Resend),
-    Connection(Box<AuthorityExchange>),
+    Connection(Box<ConnectionExchange>),
 }
 
 /// An exchange that ended with a reply.
@@ -324,7 +324,8 @@ impl Session {
         sent.header.id = u16::from_le_bytes(onetdns_core::rng::ephemeral_random_array::<2>());
         r.apply_outgoing_case(&mut sent);
         let time_left = self.budget.deadline.saturating_duration_since(now);
-        let deadline = now + self.per_server.min(time_left);
+        let timeout = self.per_server.min(time_left);
+        let deadline = now + timeout;
         let usual = r.answers_within(server.ip());
         let (via, due) = match rung.over {
             Over::Plain if over_udp => {
@@ -338,7 +339,7 @@ impl Session {
                 (Via::Udp(resend), resend.at().min(deadline))
             }
             Over::Plain | Over::Tcp => {
-                let connection = AuthorityExchange::tcp(server, &sent, deadline)?;
+                let connection = ConnectionExchange::tcp(server, &sent, timeout)?;
                 (Via::Connection(Box::new(connection)), now)
             }
             Over::Encrypted(encryption) => {
@@ -346,11 +347,13 @@ impl Session {
                     endpoint: server,
                     encryption,
                 };
-                let connection = AuthorityExchange::encrypted(route, &sent, deadline)?;
+                let connection = ConnectionExchange::encrypted(route, &sent, timeout)?;
                 (Via::Connection(Box::new(connection)), now)
             }
         };
         self.ask_next_at = Some(now + rung.patience(usual));
+        // Most steps have one at a time, and `push` alone would make room for four.
+        self.attempts.reserve_exact(1);
         self.attempts.push(Attempt {
             rung,
             sent,
@@ -584,7 +587,7 @@ impl Session {
         let under_way = self.attempts.iter().map(|attempt| &attempt.rung);
         for rung in self.left.iter().rev().chain(under_way) {
             if !rung.is_encrypted() {
-                encryption.probe(rung.endpoint.ip(), request);
+                encryption.probe_unanswered(rung.endpoint.ip(), request);
             }
         }
     }

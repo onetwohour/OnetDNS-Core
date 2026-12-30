@@ -5,7 +5,7 @@ use std::io::{self, ErrorKind};
 use std::net::{SocketAddr, UdpSocket};
 use std::ops::Deref;
 
-use super::{limit, Socket, OPEN};
+use super::{left, Socket};
 use crate::memory::queue_room;
 use crate::poll::{handle, Handle, Interest, Poller, Watch};
 
@@ -95,11 +95,10 @@ impl<'a> UdpSockets<'a> {
         self.keep(queue_room(in_use, held).map_or(usize::MAX, |room| room - in_use));
     }
 
-    /// Closes the oldest spares past `most`. Nor may they outnumber the places left: one that held
-    /// the last place would keep its own thread from opening a connection.
+    /// Closes the oldest spares past `most`. Nor may they outnumber the places left.
     fn keep(&mut self, most: usize) {
         let [v4, v6] = &mut self.spares;
-        for _ in most.min(OPEN.left(limit()))..v4.len() + v6.len() {
+        for _ in most.min(left())..v4.len() + v6.len() {
             let more = if v4.len() > v6.len() {
                 &mut *v4
             } else {

@@ -8,12 +8,13 @@ use std::fs::File;
 use std::io::{self, Write};
 use std::net::{SocketAddr, UdpSocket};
 use std::os::unix::fs::FileExt;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use onetdns_core::log::sampled;
+use onetdns_core::upstream::Socket;
 
 use super::disk::Disk;
 use super::{
@@ -30,7 +31,7 @@ static READ_ABORTED: AtomicU64 = AtomicU64::new(0);
 static RECEIVE_FAILED: AtomicU64 = AtomicU64::new(0);
 
 pub(super) struct Transfer<'s> {
-    pub(super) sock: UdpSocket,
+    pub(super) sock: Socket<UdpSocket>,
     client: SocketAddr,
     name: String,
     op: Op,
@@ -81,7 +82,7 @@ enum Done {
 impl<'s> Transfer<'s> {
     /// Opens `name`, then sends it block by block.
     pub(super) fn send_file(
-        sock: UdpSocket,
+        sock: Socket<UdpSocket>,
         client: SocketAddr,
         name: String,
         root: Arc<RootHandle>,
@@ -95,7 +96,7 @@ impl<'s> Transfer<'s> {
     /// Creates the upload, then acknowledges the request as block 0 and takes the blocks that
     /// follow.
     pub(super) fn receive_file(
-        sock: UdpSocket,
+        sock: Socket<UdpSocket>,
         client: SocketAddr,
         name: String,
         root: Arc<RootHandle>,
@@ -109,14 +110,14 @@ impl<'s> Transfer<'s> {
     }
 
     fn new(
-        sock: UdpSocket,
+        sock: Socket<UdpSocket>,
         client: SocketAddr,
         name: String,
         op: Op,
         disk: &'s Disk,
         job: Receiver<Done>,
     ) -> Self {
-        disk.transfers.fetch_add(1, Ordering::Relaxed);
+        disk.enter();
         Transfer {
             sock,
             client,
@@ -438,7 +439,7 @@ impl<'s> Transfer<'s> {
 
 impl Drop for Transfer<'_> {
     fn drop(&mut self) {
-        self.disk.transfers.fetch_sub(1, Ordering::Relaxed);
+        self.disk.leave();
     }
 }
 

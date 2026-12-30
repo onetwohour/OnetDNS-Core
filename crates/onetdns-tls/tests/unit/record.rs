@@ -83,6 +83,19 @@ fn a_record_reader_keeps_only_unread_bytes() {
 }
 
 #[test]
+fn a_record_reader_gives_its_buffer_back_between_records() {
+    let record = record(ContentType::ApplicationData, &[0; 100]);
+    let mut reader = RecordReader::new();
+    assert!(reader.release());
+    reader.feed(&record);
+    assert!(!reader.release(), "읽지 않은 레코드를 버렸습니다");
+    assert!(reader.next_record().unwrap().is_some());
+    assert!(reader.release() && reader.buf.capacity() == 0);
+    reader.feed(&record);
+    assert!(reader.next_record().unwrap().is_some());
+}
+
+#[test]
 /// However its bytes arrive, the ClientHello is complete exactly when its last record is, and
 /// what follows it is left to the handshake.
 fn a_client_hello_is_complete_with_its_last_record_however_it_arrives() {

@@ -4,7 +4,7 @@
 
 use std::collections::{BinaryHeap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -20,14 +20,11 @@ pub const IDLE: Duration = Duration::from_secs(30);
 
 static RUNNING: Places = Places::new();
 
-/// Extra workers the process may run at once. Each may grow its stack to `STACK_BYTES` and waits
-/// on at least one upstream socket, so the smaller of the two shares bounds them.
+/// Extra workers the process may run now. Each may grow its stack to `STACK_BYTES` and waits on at
+/// least one upstream socket.
 pub fn limit() -> usize {
-    static LIMIT: OnceLock<usize> = OnceLock::new();
-    *LIMIT.get_or_init(|| {
-        let stacks = crate::memory::Holder::ExtraWorkers.bytes() / STACK_BYTES;
-        stacks.min(crate::upstream::limit())
-    })
+    let stacks = crate::memory::Holder::ExtraWorkers.bytes() / STACK_BYTES;
+    stacks.min(crate::upstream::left())
 }
 
 /// The place of one extra worker; dropping it gives the place back.

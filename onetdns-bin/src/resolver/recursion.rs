@@ -78,8 +78,7 @@ pub(crate) fn detect_dns53_interception(
                 return;
             };
             let tcp_gives_referral = |root: SocketAddr| {
-                let deadline = std::time::Instant::now() + probe_timeout;
-                onetdns_forward::AuthorityExchange::tcp(root, &probe, deadline)
+                onetdns_forward::ConnectionExchange::tcp(root, &probe, probe_timeout)
                     .and_then(|exchange| exchange.run(&probe))
                     .is_ok_and(|tcp| !is_forged_root_answer(&tcp))
             };

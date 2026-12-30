@@ -382,6 +382,13 @@ mod linux {
     /// RFC 8200.
     const IPV6_MIN_MTU: libc::c_int = 1280;
 
+    pub(super) fn port_range() -> Option<usize> {
+        let range = std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range").ok()?;
+        let mut ends = range.split_whitespace().map(str::parse::<usize>);
+        let (first, last) = (ends.next()?.ok()?, ends.next()?.ok()?);
+        Some(last.checked_sub(first)? + 1)
+    }
+
     fn set(
         socket: &UdpSocket,
         level: libc::c_int,
@@ -444,9 +451,21 @@ mod linux {
     }
 }
 
-/// The process's soft limit on open descriptors, which budgets for sockets are shares of. Windows
-/// has no small descriptor table; its sockets run out of the dynamic port range instead, 16384
-/// ports by default.
+/// How many ports the system picks from for a socket that asked for none. UDP sockets cannot share
+/// one, so no more than that can wait for answers at once.
+pub fn ephemeral_ports() -> usize {
+    static PORTS: OnceLock<usize> = OnceLock::new();
+    *PORTS.get_or_init(|| {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if let Some(ports) = linux::port_range() {
+            return ports;
+        }
+        // 49152 to 65535, which IANA sets aside and Windows and macOS use.
+        1 << 14
+    })
+}
+
+/// The process's soft limit on open descriptors; on Windows, the most handles a process can have.
 pub fn descriptor_limit() -> usize {
     static LIMIT: OnceLock<usize> = OnceLock::new();
     *LIMIT.get_or_init(|| {
@@ -464,7 +483,7 @@ pub fn descriptor_limit() -> usize {
         }
         #[cfg(not(unix))]
         {
-            16384
+            1 << 24
         }
     })
 }

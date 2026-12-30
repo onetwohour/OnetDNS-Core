@@ -135,14 +135,13 @@ impl Place {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct StreamConfig {
     /// Zero derives the count from the cores.
     pub loops: usize,
 
     pub pin_cores: bool,
 
-    /// Shared with every other listener of the process that keeps connections.
     pub connections: Arc<ConnectionLimiter>,
 }
 
@@ -151,7 +150,7 @@ impl Default for StreamConfig {
         Self {
             loops: 0,
             pin_cores: true,
-            connections: Arc::default(),
+            connections: ConnectionLimiter::of_process().clone(),
         }
     }
 }

@@ -1,6 +1,7 @@
 use super::*;
 use crate::client::{Certificate, Session};
 use crate::Provider;
+use onetdns_core::upstream::Pool;
 use std::net::UdpSocket;
 use std::sync::{OnceLock, Weak};
 
@@ -214,52 +215,136 @@ fn answering_target() -> (SocketAddr, UdpSocket) {
     })
 }
 
-/// Waits until the relay thread has taken every query handed to it.
-fn taken(relay: &Relay) {
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while relay.queued.load(Ordering::Relaxed) > 0 {
-        assert!(
-            Instant::now() < deadline,
-            "릴레이 스레드가 넘긴 질의를 가져가지 않았습니다"
-        );
+fn until(failure: &str, done: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !done() {
+        assert!(Instant::now() < deadline, "{failure}");
         std::thread::yield_now();
     }
 }
 
-#[test]
-/// A flood to silent targets cannot shut the relay: when the table is full, the query that has
-/// waited longest gives way to the new one.
-fn a_full_relay_lets_the_query_waiting_longest_go() {
-    let (answering, _server) = answering_target();
-    let silent = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
-    let query = [0x11; 256];
-    let relay = Relay::start(|_target| true, 2).unwrap();
-    for _ in 0..2 {
-        let forward = relay
-            .accept(&wrap(silent.local_addr().unwrap(), &query))
-            .unwrap();
-        relay.send(forward, |_| {});
+/// Waits until the relay thread has taken every query handed to it.
+fn taken(relay: &Relay) {
+    until(
+        "릴레이 스레드가 넘긴 질의를 가져가지 않았습니다",
+        || relay.shared.queued.load(Ordering::Relaxed) == 0,
+    );
+}
+
+/// A query whose target never answers.
+fn unanswered(
+    silent: &UdpSocket,
+    deadline: Instant,
+    reply: impl FnOnce(&[u8]) + Send + 'static,
+) -> Query {
+    let forward = Forward {
+        target: silent.local_addr().unwrap(),
+        packet: vec![0x11; 256],
+        kind: Kind::Query,
+    };
+    Query {
+        socket: forward.open().unwrap(),
+        forward,
+        deadline,
+        reply: Box::new(reply),
     }
-    taken(&relay);
-    let (tx, rx) = std::sync::mpsc::channel();
-    let forward = relay.accept(&wrap(answering, &query)).unwrap();
-    relay.send(forward, move |answer| {
-        let _ = tx.send(answer.len());
-    });
-    assert_eq!(
-        rx.recv_timeout(Duration::from_secs(2)),
-        Ok(query.len()),
-        "답하지 않는 대상이 릴레이를 막았습니다"
+}
+
+#[test]
+/// A slot keeps the wake-up its last query left.
+fn a_query_ends_at_its_own_deadline_in_a_slot_used_before() {
+    let silent = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
+    let relay = open_relay();
+    let mut table = Table::new(&relay.shared, Poller::new().unwrap());
+    let now = Instant::now();
+    let [sooner, later] = [1, 2].map(|secs| now + Duration::from_secs(secs));
+    table.admit(unanswered(&silent, sooner, |_| {}));
+    table.remove(0);
+    table.admit(unanswered(&silent, later, |_| {}));
+    table.expire(sooner);
+    assert_eq!(table.len(), 1, "앞 질의의 기한에 질의를 버렸습니다");
+    table.expire(later);
+    assert_eq!(table.len(), 0, "기한이 지난 질의를 계속 기다립니다");
+}
+
+#[test]
+fn unanswered_queries_give_back_what_they_took_at_their_deadline() {
+    static POOL: Pool = Pool::new(|| 64);
+    let relay = Relay::start(|_target| true, upstream::left, Room::of(&POOL)).unwrap();
+    let silent = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
+    let deadline = Instant::now() + Duration::from_millis(200);
+    let waiting = Arc::new(());
+    for _ in 0..8 {
+        let waits = waiting.clone();
+        let query = unanswered(&silent, deadline, move |_| drop(waits));
+        relay.shared.queued.fetch_add(1, Ordering::Relaxed);
+        relay.queue.send(query).map_err(drop).unwrap();
+    }
+    relay.shared.waker.wake();
+    until(
+        "답이 없는 질의를 기한이 지나도 놓지 않습니다",
+        || Arc::strong_count(&waiting) == 1,
+    );
+    // Out of reach while the relay keeps the room eight queries took.
+    until(
+        "끝난 질의의 메모리를 돌려주지 않습니다",
+        || Room::of(&POOL).fits(28),
     );
 }
 
 #[test]
-/// While the relay thread is held up, the queries handed to it hold no more sockets than its
-/// share, and the next one is dropped before its socket opens.
-fn a_stalled_relay_thread_is_handed_no_more_than_its_share() {
+fn a_query_that_cannot_be_sent_leaves_its_place_in_the_queue() {
+    let relay = open_relay();
+    let forward = Forward {
+        target: ([127, 0, 0, 1], 9).into(),
+        // Longer than a datagram may be.
+        packet: vec![0x11; 1 << 16],
+        kind: Kind::Query,
+    };
+    relay.send(forward, |_| {});
+    assert_eq!(relay.shared.queued.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+/// A flood to silent targets cannot shut the relay: when no more fit, the query that has waited
+/// longest gives way to the new one.
+fn a_full_relay_lets_the_query_waiting_longest_go() {
+    static FOR_TWO: Pool = Pool::new(|| 8);
+    let relays = [
+        Relay::start(|_target| true, || 2, Room::default()),
+        Relay::start(|_target| true, upstream::left, Room::of(&FOR_TWO)),
+    ];
+    for relay in relays.map(Result::unwrap) {
+        let (first, waiting) = (Arc::new(()), Arc::new(()));
+        let silent = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
+        for query in [&first, &waiting] {
+            let query = query.clone();
+            let target = silent.local_addr().unwrap();
+            let forward = relay.accept(&wrap(target, &[0x11; 256])).unwrap();
+            relay.send(forward, move |_| drop(query));
+            taken(&relay);
+        }
+        let (answering, _server) = answering_target();
+        assert!(
+            exchange(&relay, answering, &[0x11; 256]).is_some(),
+            "답하지 않는 대상이 릴레이를 막았습니다"
+        );
+        let waits = [first, waiting].map(|query| Arc::strong_count(&query) > 1);
+        assert_eq!(
+            waits,
+            [false, true],
+            "가장 오래 기다린 질의만 비켜야 합니다"
+        );
+    }
+}
+
+#[test]
+/// While the relay thread is held up, no more queries are handed to it than fit, and the next one
+/// is dropped before its socket opens.
+fn a_stalled_relay_thread_is_handed_no_more_than_fit() {
     let (answering, _server) = answering_target();
     let silent = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
-    let relay = Relay::start(|_target| true, 2).unwrap();
+    let relay = Relay::start(|_target| true, || 2, Room::default()).unwrap();
     let send = |target, reply: Box<dyn FnOnce(&[u8]) + Send>| {
         let forward = relay.accept(&wrap(target, &[0x11; 256])).unwrap();
         relay.send(forward, reply);
@@ -311,19 +396,12 @@ fn the_relay_thread_ends_with_its_relay() {
         }
     }
 
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let until = move |failure: &str, done: &dyn Fn() -> bool| {
-        while !done() {
-            assert!(Instant::now() < deadline, "{failure}");
-            std::thread::yield_now();
-        }
-    };
-    let queued = Arc::new(OnceLock::<Weak<AtomicUsize>>::new());
-    let shared = queued.clone();
+    let shared = Arc::new(OnceLock::<Weak<Shared>>::new());
+    let left = shared.clone();
     let ended = OnDrop(move || {
         until(
             "릴레이가 사라져도 스레드가 끝나지 않았습니다",
-            &|| shared.get().unwrap().strong_count() == 1,
+            || left.get().unwrap().strong_count() == 1,
         );
     });
     // Drops before the relay's other fields, so only what `Relay::drop` does can end the thread.
@@ -332,10 +410,10 @@ fn the_relay_thread_ends_with_its_relay() {
         true
     })
     .unwrap();
-    queued.set(Arc::downgrade(&relay.queued)).unwrap();
+    shared.set(Arc::downgrade(&relay.shared)).unwrap();
     until(
         "릴레이 스레드가 질의를 기다리지 않습니다",
-        &|| relay.parked.load(Ordering::Relaxed),
+        || relay.shared.parked.load(Ordering::Relaxed),
     );
     drop(relay);
 }

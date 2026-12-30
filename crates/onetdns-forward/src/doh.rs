@@ -10,7 +10,6 @@ use onetdns_proto::Message;
 use onetdns_tls::{ClientConfig, KeyExchangePolicy, TlsSession, TlsStream, TrustStore};
 
 use crate::connect::{connect_tls, TlsFailure, TlsKey, UpstreamTcp};
-use crate::trust::RevocationCheck;
 use crate::upstream::Endpoint;
 use crate::{age_answer, validate_response, ForwardError, Lost};
 
@@ -67,8 +66,7 @@ thread_local! {
     static SESSIONS: RefCell<HashMap<TlsKey, TlsSession>> = RefCell::new(HashMap::new());
 }
 
-/// The session this thread kept for resuming a connection to `key`.
-pub(crate) fn kept_session(key: &TlsKey) -> Option<TlsSession> {
+fn kept_session(key: &TlsKey) -> Option<TlsSession> {
     SESSIONS.with(|sessions| sessions.borrow().get(key).cloned())
 }
 
@@ -183,7 +181,7 @@ fn forward_error(endpoint: &Endpoint, server_name: &str, error: ConnectError) ->
     }
 }
 
-/// Connects and starts HTTP/2, with the revocation check in force run as [`connect_tls`] runs it.
+/// Connects as [`connect_tls`] does and starts HTTP/2.
 pub(crate) fn connect_h2(
     endpoint: &Endpoint,
     server_name: &str,
@@ -192,28 +190,19 @@ pub(crate) fn connect_h2(
     key_exchange: KeyExchangePolicy,
     session: Option<TlsSession>,
 ) -> Result<DohConn, ConnectError> {
-    let cfg = client_config(server_name, trust, key_exchange, session);
-    let (tcp, tls, rtt_hint) = connect_tls(endpoint, cfg, &RevocationCheck::current(), deadline)?;
+    let cfg = h2_config(server_name, trust, key_exchange, session);
+    let (tcp, tls, rtt_hint) = connect_tls(endpoint, cfg, deadline)?;
     let client = H2Client::connect(TlsStream::new(tls, tcp)).map_err(|_| ConnectError::Preface)?;
     Ok(DohConn { client, rtt_hint })
 }
 
-/// Connects to the DoH server `key` names as [`connect_tls`] does, for a caller that runs HTTP/2
-/// itself.
-pub(crate) fn connect(
-    key: &TlsKey,
-    trust: &Arc<TrustStore>,
-    revocation: &RevocationCheck,
-    session: Option<TlsSession>,
-    deadline: Instant,
-) -> Result<crate::connect::Connected, ForwardError> {
-    let (endpoint, server_name, scope) = key;
-    let cfg = client_config(server_name, trust, scope.key_exchange(), session);
-    connect_tls(endpoint, cfg, revocation, deadline)
-        .map_err(|failure| forward_error(endpoint, server_name, failure.into()))
+/// For a connection to the DoH server `key` names, resuming the session this thread kept for it.
+pub(crate) fn client_config(key: &TlsKey, trust: &Arc<TrustStore>) -> ClientConfig {
+    let (_, server_name, scope) = key;
+    h2_config(server_name, trust, scope.key_exchange(), kept_session(key))
 }
 
-fn client_config(
+fn h2_config(
     server_name: &str,
     trust: &Arc<TrustStore>,
     key_exchange: KeyExchangePolicy,

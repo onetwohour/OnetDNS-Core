@@ -13,15 +13,15 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use onetdns_core::poll::{handle, Handle, Poller, Ready, Watch};
+use onetdns_core::poll::{handle, Handle, Poller, Ready};
 use onetdns_core::timers::Timers;
 use onetdns_core::upstream::{self, Udp, UdpSockets};
 use onetdns_proto::Message;
 
 use crate::connect::outgoing_bind;
 use crate::deadline::Resend;
+use crate::exchange::{ConnectionExchange, Path};
 use crate::forwarder::{Forwarder, UpstreamQuery, Walk};
-use crate::tcp_query::TcpExchange;
 use crate::upstream::{Endpoint, Transport};
 use crate::{validate_response, ForwardError};
 use link::{LinkTry, Links, LINK};
@@ -34,9 +34,6 @@ pub enum Completion {
     Answer(Token, Message, usize),
 
     Fail(Token, ForwardError),
-
-    /// The reactor cannot ask the next upstream; the blocking path should take the query.
-    Retry(Token),
 }
 
 pub enum Submit {
@@ -48,15 +45,15 @@ pub enum Submit {
 
     Full,
 
-    /// Only the blocking path can ask the forwarder's upstreams now, or the query cannot be sent.
+    /// Only the blocking path can ask the forwarder's upstreams, or the query cannot be sent.
     Rejected,
 }
 
 /// One event-driven lane of forwarding, one per thread. It takes no lock per query.
 pub struct ForwardReactor<'a> {
-    /// Upstream sockets it may hold at once.
-    share: usize,
-    exchanges: Vec<Option<Exchange>>,
+    /// How many sockets it may hold now, which leaves as many for others.
+    left: fn() -> usize,
+    exchanges: Vec<Option<Box<Exchange>>>,
     free: Vec<usize>,
     /// Identical queries in flight, to the exchange that asks for all of them.
     asking: HashMap<Key, usize>,
@@ -104,8 +101,9 @@ struct Exchange {
     ask: Ask,
     walk: Walk,
     key: Key,
-    /// The query that started it, then those that joined.
-    tokens: Vec<Token>,
+    /// The query that started it, and those that joined.
+    first: Token,
+    joined: Vec<Token>,
     /// The batch being asked: one upstream, or several under the parallel strategy.
     attempts: Vec<Attempt>,
 }
@@ -131,49 +129,15 @@ struct Attempt {
 enum Io {
     Udp(Udp, Resend),
     /// Asked again after a truncated answer, or the upstream speaks only TCP.
-    Tcp(TcpExchange, Watch),
-    /// DoT, DoQ or DoH3, on a link other exchanges may share.
+    Tcp(Box<ConnectionExchange>),
+    /// DoT, DoH, DoQ or DoH3, on a link other exchanges may share.
     Link(LinkTry),
-}
-
-/// Why an upstream was not asked.
-enum NotAsked {
-    /// A failure, which only moves the walk on.
-    Failed(ForwardError),
-    /// Only the blocking path can ask it now: its QUIC connection would need the certificate
-    /// checked for revocation, and the check may wait on the network.
-    Elsewhere,
-}
-
-impl From<ForwardError> for NotAsked {
-    fn from(error: ForwardError) -> Self {
-        NotAsked::Failed(error)
-    }
-}
-
-/// Where an exchange stands after asking the next upstreams.
-enum Next {
-    Asking,
-    /// No upstream or no time is left.
-    Over,
-    /// Only the blocking path can ask the next upstream.
-    Elsewhere,
-}
-
-/// How an exchange ended.
-enum Ended {
-    /// A final answer, and the upstream that gave it.
-    Answer(Message, usize),
-    /// No upstream or no time is left: the walk's best answer or last failure goes out.
-    Over,
-    /// Handed to the blocking path.
-    Elsewhere,
 }
 
 impl<'a> ForwardReactor<'a> {
     pub fn new(poller: &'a Poller) -> Self {
         Self {
-            share: upstream::limit(),
+            left: upstream::left,
             exchanges: Vec::new(),
             free: Vec::new(),
             asking: HashMap::new(),
@@ -191,21 +155,16 @@ impl<'a> ForwardReactor<'a> {
         self.exchanges.len() - self.free.len()
     }
 
-    /// Whether another query to `forwarder` fits: an exchange holds a socket for each upstream it
-    /// asks at once. One always fits, or a share below that would never resolve anything.
+    /// Whether sockets are left for another query to `forwarder`. One always fits, or with few left
+    /// it would never resolve anything.
     pub fn has_capacity(&self, forwarder: &Forwarder) -> bool {
         let live = self.live();
-        live == 0 || (live + 1).saturating_mul(forwarder.batch()) <= self.share
-    }
-
-    /// For a caller whose share of sockets changes; queries already over it run to the end.
-    pub fn set_sockets(&mut self, sockets: usize) {
-        self.share = sockets;
+        live == 0 || (live + 1).saturating_mul(forwarder.sockets()) <= (self.left)()
     }
 
     /// To be called as each exchange starts or ends.
     fn fit_spares(&mut self, forwarder: &Forwarder) {
-        let in_use = self.live().saturating_mul(forwarder.batch());
+        let in_use = self.live().saturating_mul(forwarder.sockets());
         self.sockets.udp.fit(in_use);
     }
 
@@ -230,7 +189,7 @@ impl<'a> ForwardReactor<'a> {
             .and_then(|&slot| self.exchanges[slot].as_mut())
             .filter(|exchange| Arc::ptr_eq(&exchange.ask.forwarder, forwarder))
         {
-            exchange.tokens.push(token);
+            exchange.joined.push(token);
             return Submit::Merged;
         }
         if !self.has_capacity(forwarder) {
@@ -253,31 +212,20 @@ impl<'a> ForwardReactor<'a> {
             },
             walk: Walk::start(forwarder),
             key,
-            tokens: vec![token],
-            attempts: Vec::new(),
+            first: token,
+            joined: Vec::new(),
+            attempts: Vec::with_capacity(forwarder.batch()),
         };
-        let submitted = match exchange.ask_next(&mut self.sockets, now) {
-            Next::Asking => {
-                self.asking.insert(exchange.key.clone(), slot);
-                self.timers.arm(slot, exchange.wake_by());
-                self.exchanges[slot] = Some(exchange);
-                Submit::Accepted
-            }
-            Next::Over => {
-                self.free.push(slot);
-                self.deliver(exchange.tokens, exchange.walk.finish());
-                Submit::Accepted
-            }
-            Next::Elsewhere => {
-                self.free.push(slot);
-                for attempt in exchange.attempts {
-                    attempt.close(&Err(ForwardError::Timeout), &mut self.sockets, now);
-                }
-                Submit::Rejected
-            }
-        };
+        if exchange.ask_next(&mut self.sockets, now) {
+            self.asking.insert(exchange.key.clone(), slot);
+            self.timers.arm(slot, exchange.wake_by());
+            self.exchanges[slot] = Some(Box::new(exchange));
+        } else {
+            self.free.push(slot);
+            self.deliver(token, &[], exchange.walk.finish());
+        }
         self.sockets.settle_links();
-        submitted
+        Submit::Accepted
     }
 
     /// `ready` is what the poller found. An event may be stale, its exchange over or its descriptor
@@ -366,23 +314,19 @@ impl<'a> ForwardReactor<'a> {
                     .walk
                     .settle(&ask.forwarder, upstream, elapsed, result, &ask.request)
             {
-                self.finish(slot, Ended::Answer(answer, upstream), now);
-                return;
+                return self.finish(slot, Some((answer, upstream)), now);
             }
         }
-        if exchange.attempts.is_empty() {
-            match exchange.ask_next(&mut self.sockets, now) {
-                Next::Asking => {}
-                Next::Over => return self.finish(slot, Ended::Over, now),
-                Next::Elsewhere => return self.finish(slot, Ended::Elsewhere, now),
-            }
+        if exchange.attempts.is_empty() && !exchange.ask_next(&mut self.sockets, now) {
+            return self.finish(slot, None, now);
         }
         self.timers.arm(slot, exchange.wake_by());
     }
 
-    /// Ends exchange `slot` for every query that asked. Tries still out are given up.
-    fn finish(&mut self, slot: usize, ended: Ended, now: Instant) {
-        let Some(exchange) = self.exchanges[slot].take() else {
+    /// Ends exchange `slot` for every query that asked, with a final `answer` and the upstream that
+    /// gave it, or else the walk's best answer or last failure. Tries still out are given up.
+    fn finish(&mut self, slot: usize, answer: Option<(Message, usize)>, now: Instant) {
+        let Some(exchange) = self.exchanges[slot].take().map(|exchange| *exchange) else {
             return;
         };
         self.free.push(slot);
@@ -393,29 +337,24 @@ impl<'a> ForwardReactor<'a> {
             attempt.close(&Err(ForwardError::Timeout), &mut self.sockets, now);
         }
         self.fit_spares(&exchange.ask.forwarder);
-        let outcome = match ended {
-            Ended::Answer(answer, upstream) => Ok((answer, upstream)),
-            Ended::Over => exchange.walk.finish(),
-            Ended::Elsewhere => {
-                let tokens = exchange.tokens.into_iter();
-                return self.done.extend(tokens.map(Completion::Retry));
-            }
-        };
-        self.deliver(exchange.tokens, outcome);
+        let outcome = answer.map_or_else(|| exchange.walk.finish(), Ok);
+        self.deliver(exchange.first, &exchange.joined, outcome);
     }
 
-    /// Hands `outcome`, an answer and the upstream that gave it, to every query in `tokens`.
-    fn deliver(&mut self, tokens: Vec<Token>, outcome: Result<(Message, usize), ForwardError>) {
-        let Some((&last, others)) = tokens.split_last() else {
-            return;
-        };
-        self.done.extend(others.iter().map(|&token| match &outcome {
+    /// Hands `outcome`, an answer and the upstream that gave it, to every query that asked.
+    fn deliver(
+        &mut self,
+        first: Token,
+        joined: &[Token],
+        outcome: Result<(Message, usize), ForwardError>,
+    ) {
+        self.done.extend(joined.iter().map(|&token| match &outcome {
             Ok((answer, upstream)) => Completion::Answer(token, answer.clone(), *upstream),
             Err(error) => Completion::Fail(token, error.clone()),
         }));
         self.done.push(match outcome {
-            Ok((answer, upstream)) => Completion::Answer(last, answer, upstream),
-            Err(error) => Completion::Fail(last, error),
+            Ok((answer, upstream)) => Completion::Answer(first, answer, upstream),
+            Err(error) => Completion::Fail(first, error),
         });
     }
 }
@@ -427,8 +366,9 @@ impl Sockets<'_> {
 }
 
 impl Exchange {
-    /// Asks the walk's next batch, skipping upstreams that could not be asked.
-    fn ask_next(&mut self, sockets: &mut Sockets, now: Instant) -> Next {
+    /// Asks the walk's next batch, skipping upstreams that could not be asked. False once no
+    /// upstream or no time is left.
+    fn ask_next(&mut self, sockets: &mut Sockets, now: Instant) -> bool {
         let batch = self.ask.forwarder.batch();
         while let Some((positions, timeout)) = self.walk.take(batch, batch) {
             let deadline = now.checked_add(timeout).unwrap_or(now);
@@ -437,7 +377,7 @@ impl Exchange {
                 match Attempt::start(&self.ask, upstream, deadline, sockets, now) {
                     Ok(attempt) => self.attempts.push(attempt),
                     // A failure is never final, so it only moves the walk on.
-                    Err(NotAsked::Failed(error)) => {
+                    Err(error) => {
                         let _ = self.walk.settle(
                             &self.ask.forwarder,
                             upstream,
@@ -446,14 +386,13 @@ impl Exchange {
                             &self.ask.request,
                         );
                     }
-                    Err(NotAsked::Elsewhere) => return Next::Elsewhere,
                 }
             }
             if !self.attempts.is_empty() {
-                return Next::Asking;
+                return true;
             }
         }
-        Next::Over
+        false
     }
 
     fn wake_by(&self) -> Instant {
@@ -480,10 +419,11 @@ impl Io {
         deadline: Instant,
         poller: &Poller,
     ) -> Result<Self, ForwardError> {
-        let tcp = TcpExchange::start(to, &ask.query.wire, ask.query.id, deadline)?;
-        let mut watch = Watch::default();
-        watch.follow(poller, tcp.stream(), tcp.interest(), ask.tag())?;
-        Ok(Io::Tcp(tcp, watch))
+        let timeout = deadline.saturating_duration_since(Instant::now());
+        let path = Path::to(to, None);
+        let mut tcp = ConnectionExchange::start(path, &ask.query.wire, ask.query.id, timeout)?;
+        tcp.follow(poller, ask.tag())?;
+        Ok(Io::Tcp(Box::new(tcp)))
     }
 }
 
@@ -500,10 +440,10 @@ impl Attempt {
         deadline: Instant,
         sockets: &mut Sockets,
         now: Instant,
-    ) -> Result<Self, NotAsked> {
+    ) -> Result<Self, ForwardError> {
         let server = &ask.forwarder.upstreams()[upstream];
         let Endpoint::Direct(to) = server.endpoint else {
-            return Err(ForwardError::NoUpstream.into());
+            return Err(ForwardError::NoUpstream);
         };
         let io = match server.transport {
             Transport::Udp => Io::udp(ask, to, &mut sockets.udp, now)?,
@@ -537,7 +477,7 @@ impl Attempt {
     fn waits_on(&self, socket: Handle) -> bool {
         match &self.io {
             Io::Udp(udp, _) => handle(&**udp) == socket,
-            Io::Tcp(tcp, _) => handle(tcp.stream()) == socket,
+            Io::Tcp(tcp) => tcp.waits_on(socket),
             Io::Link(_) => false,
         }
     }
@@ -546,7 +486,7 @@ impl Attempt {
     fn wake_by(&self) -> Instant {
         match &self.io {
             Io::Udp(_, resend) => resend.at().min(self.deadline),
-            Io::Tcp(tcp, _) => tcp.wake_by(),
+            Io::Tcp(tcp) => tcp.wake_by(),
             Io::Link(link) => link.wake_by(self.deadline),
         }
     }
@@ -567,11 +507,7 @@ impl Attempt {
                 }
                 answer => answer,
             },
-            Io::Tcp(tcp, watch) => tcp.advance(&ask.request).or_else(|| {
-                let poller = sockets.udp.poller;
-                let followed = watch.follow(poller, tcp.stream(), tcp.interest(), ask.tag());
-                followed.err().map(|error| Err(ForwardError::from(error)))
-            }),
+            Io::Tcp(tcp) => tcp.advance(&ask.request, sockets.udp.poller, ask.tag()),
             Io::Link(link) => {
                 let upstream = &ask.forwarder.upstreams()[self.upstream];
                 link.advance(upstream, ask, self.deadline, &mut sockets.links, now)
@@ -589,17 +525,11 @@ impl Attempt {
         Ok(Attempt { io, ..self })
     }
 
-    /// A TCP connection is kept only after an answer read in full. A query still waiting on a link
-    /// stops waiting.
+    /// A query still waiting on a link stops waiting.
     fn close(self, result: &Result<Message, ForwardError>, sockets: &mut Sockets, now: Instant) {
         match self.io {
             Io::Udp(udp, _) => sockets.udp.close(udp),
-            Io::Tcp(tcp, mut watch) => {
-                // Another thread may take a kept connection, and its events must not come here.
-                if result.is_ok() && watch.end(sockets.udp.poller, tcp.stream()).is_ok() {
-                    tcp.keep();
-                }
-            }
+            Io::Tcp(tcp) => tcp.close(sockets.udp.poller, result),
             Io::Link(mut link) => link.leave(&mut sockets.links, now),
         }
     }

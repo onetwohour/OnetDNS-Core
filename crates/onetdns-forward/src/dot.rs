@@ -11,7 +11,8 @@ use onetdns_tls::{ClientConfig, TlsConnection, TlsSession, TrustStore};
 
 use crate::connect::{connect_tls, Connected, TlsFailure, TlsKey, UpstreamTcp};
 use crate::deadline::kept_try_until;
-use crate::trust::{tls_cache_scope, RevocationCheck};
+use crate::framing::framed;
+use crate::trust::tls_cache_scope;
 use crate::upstream::Endpoint;
 use crate::{validate_response, ForwardError};
 
@@ -27,10 +28,6 @@ pub(crate) struct DotConn {
 }
 
 impl DotConn {
-    pub(crate) fn open(&self) -> bool {
-        crate::idle::peer_open(self.tcp.get_ref())
-    }
-
     pub(crate) fn new(tcp: UpstreamTcp, tls: TlsConnection, rtt: Duration) -> Self {
         Self {
             tcp,
@@ -51,11 +48,6 @@ thread_local! {
         RefCell::new(crate::connect::SourcedPool::default());
     /// Recent sessions for resuming dropped connections with PSK-DHE.
     static SESSIONS: RefCell<HashMap<TlsKey, TlsSession>> = RefCell::new(HashMap::new());
-}
-
-/// The session this thread kept for resuming a connection to `key`.
-pub(crate) fn kept_session(key: &TlsKey) -> Option<TlsSession> {
-    SESSIONS.with(|sessions| sessions.borrow().get(key).cloned())
 }
 
 /// Keeps the newest session `tls` received, for this thread's next connection to `key`.
@@ -92,9 +84,7 @@ pub(crate) fn exchange(
         loop {
             let reused = { pool.borrow().contains_key(&key) };
             if !reused {
-                let revocation = RevocationCheck::current();
-                let (tcp, tls, rtt) =
-                    connect(&key, trust, &revocation, kept_session(&key), deadline)?;
+                let (tcp, tls, rtt) = connect(&key, trust, deadline)?;
                 pool.borrow_mut()
                     .insert(key.clone(), DotConn::new(tcp, tls, rtt));
             }
@@ -128,25 +118,28 @@ pub(crate) fn exchange(
     })
 }
 
-/// Connects to the DoT server `key` names as [`connect_tls`] does.
-pub(crate) fn connect(
-    key: &TlsKey,
-    trust: &Arc<TrustStore>,
-    revocation: &RevocationCheck,
-    session: Option<TlsSession>,
-    deadline: Instant,
-) -> Result<Connected, ForwardError> {
-    let (endpoint, server_name, scope) = key;
-    let cfg = ClientConfig {
+/// For a connection to the DoT server `key` names, resuming the session this thread kept for it.
+pub(crate) fn client_config(key: &TlsKey, trust: &Arc<TrustStore>) -> ClientConfig {
+    let (_, server_name, scope) = key;
+    ClientConfig {
         server_name: server_name.clone(),
         verify_name: true,
         roots: Some(trust.clone()),
         alpn: vec![b"dot".to_vec()],
-        session,
+        session: SESSIONS.with(|sessions| sessions.borrow().get(key).cloned()),
         key_exchange: scope.key_exchange(),
         ..Default::default()
-    };
-    connect_tls(endpoint, cfg, revocation, deadline).map_err(|failure| match failure {
+    }
+}
+
+/// Connects to the DoT server `key` names as [`connect_tls`] does.
+fn connect(
+    key: &TlsKey,
+    trust: &Arc<TrustStore>,
+    deadline: Instant,
+) -> Result<Connected, ForwardError> {
+    let (endpoint, server_name, _) = key;
+    connect_tls(endpoint, client_config(key, trust), deadline).map_err(|failure| match failure {
         TlsFailure::Handshake(e) => {
             crate::note_upstream_connect_failure("dot", endpoint, server_name, &e);
             ForwardError::Io(format!("DoT handshake failed: {e}"))
@@ -163,12 +156,7 @@ pub(crate) fn roundtrip(
     request: &Message,
     deadline: Instant,
 ) -> Result<Message, ForwardError> {
-    if wire.len() > 0xffff {
-        return Err(ForwardError::BadResponse);
-    }
-    let mut framed = Vec::with_capacity(2 + wire.len());
-    framed.extend_from_slice(&(wire.len() as u16).to_be_bytes());
-    framed.extend_from_slice(wire);
+    let framed = framed(wire)?;
     conn.tcp.set_deadline(deadline);
     conn.tls.write_app(&mut conn.tcp, &framed).map_err(tls_io)?;
 
@@ -196,7 +184,7 @@ fn read_n(conn: &mut DotConn, n: usize, deadline: Instant) -> Result<Vec<u8>, Fo
 
 /// Keeps the detailed reason inside: if which check failed showed in the response, a peer could use
 /// it as an oracle.
-pub(crate) fn tls_io(_e: onetdns_tls::TlsError) -> ForwardError {
+fn tls_io(_e: onetdns_tls::TlsError) -> ForwardError {
     ForwardError::Io("I/O error on the DoT TLS connection".into())
 }
 

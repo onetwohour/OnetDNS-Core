@@ -110,10 +110,10 @@ enum Call {
 }
 
 pub struct Reactor<'a> {
-    /// Upstream sockets it may hold at once.
-    share: usize,
+    /// How many sockets it may hold now, which leaves as many for others.
+    left: fn() -> usize,
     udp: UdpSockets<'a>,
-    slots: Vec<Option<Slot>>,
+    slots: Vec<Option<Box<Slot>>>,
     free: Vec<usize>,
     timers: Timers,
     /// The roots by `query_key`.
@@ -133,7 +133,7 @@ pub struct Reactor<'a> {
 impl<'a> Reactor<'a> {
     pub fn new(poller: &'a Poller) -> Self {
         Self {
-            share: onetdns_core::upstream::limit(),
+            left: onetdns_core::upstream::left,
             udp: UdpSockets::new(poller),
             slots: Vec::new(),
             free: Vec::new(),
@@ -148,18 +148,13 @@ impl<'a> Reactor<'a> {
     }
 
     /// Whether a socket is left once every resolution in flight has one, so none waits for another
-    /// to end. Even a share of none resolves one query at a time.
+    /// to end. Even with none left it resolves one query at a time.
     pub fn has_capacity(&self) -> bool {
-        self.in_use() < self.share.max(1)
+        self.in_use() < (self.left)().max(1)
     }
 
     fn in_use(&self) -> usize {
         self.inflight.len() + self.extra
-    }
-
-    /// For a caller whose share of sockets changes; resolutions already over it run to the end.
-    pub fn set_sockets(&mut self, sockets: usize) {
-        self.share = sockets;
     }
 
     /// `validate` is what `Recursor::validates` says of the query.
@@ -177,12 +172,8 @@ impl<'a> Reactor<'a> {
         let same = self
             .inflight
             .get(key)
-            .and_then(|&idx| self.slots.get_mut(idx));
-        if let Some(Some(Slot {
-            kind: SlotKind::Root(root),
-            ..
-        })) = same
-        {
+            .and_then(|&idx| self.slots[idx].as_deref_mut());
+        if let Some(SlotKind::Root(root)) = same.map(|slot| &mut slot.kind) {
             root.merged.push(token);
             return SubmitOutcome::Merged;
         }
@@ -220,7 +211,7 @@ impl<'a> Reactor<'a> {
     pub fn advance(&mut self, r: &Recursor, ready: &[Ready], now: Instant) {
         for event in ready {
             let idx = event.tag as usize;
-            let slot = self.slots.get(idx).and_then(Option::as_ref);
+            let slot = self.slots.get(idx).and_then(Option::as_deref);
             if slot.is_some_and(|slot| slot.session.waits_on(event.socket)) {
                 self.run(r, idx, Call::Ready(event.socket), now);
                 self.settle_all(r, now);
@@ -235,7 +226,7 @@ impl<'a> Reactor<'a> {
     }
 
     fn on_timer(&mut self, r: &Recursor, idx: usize, now: Instant) {
-        let Some(slot) = self.slots[idx].as_mut() else {
+        let Some(slot) = self.slots[idx].as_deref_mut() else {
             return;
         };
         match &slot.wait {
@@ -253,22 +244,18 @@ impl<'a> Reactor<'a> {
     }
 
     fn fill(&mut self, slot: Slot) -> usize {
-        match self.free.pop() {
-            Some(idx) => {
-                self.slots[idx] = Some(slot);
-                idx
-            }
-            None => {
-                self.slots.push(Some(slot));
-                self.slots.len() - 1
-            }
-        }
+        let idx = self.free.pop().unwrap_or_else(|| {
+            self.slots.push(None);
+            self.slots.len() - 1
+        });
+        self.slots[idx] = Some(Box::new(slot));
+        idx
     }
 
     fn run(&mut self, r: &Recursor, idx: usize, call: Call, now: Instant) {
         self.udp.fit(self.in_use());
         let crowded = !self.has_capacity();
-        let Some(Slot { session, .. }) = self.slots[idx].as_mut() else {
+        let Some(Slot { session, .. }) = self.slots[idx].as_deref_mut() else {
             return;
         };
         let place = &mut Place {

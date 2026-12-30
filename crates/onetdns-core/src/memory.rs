@@ -50,6 +50,9 @@ pub enum Holder {
     SharedCacheWrites,
     /// Client connections without a thread of their own, as they are when they ask nothing.
     OpenConnections,
+    /// Queries that wait on upstream servers, relayed DNSCrypt queries and TFTP transfers, each
+    /// with its socket.
+    Exchanges,
     /// Input, queries and output held for those connections.
     Connections,
     /// Management API requests, from their first byte until they are answered.
@@ -59,7 +62,7 @@ pub enum Holder {
     /// HTTP responses to this server's own requests, from their first byte until they are taken.
     UpstreamResponses,
     /// What is kept about authoritative servers between queries: which answer over encryption,
-    /// tickets to resume with them, and which leave reused connections unanswered.
+    /// tickets to resume with them, connections to them, and which leave reused ones unanswered.
     AuthorityServers,
     /// TLS handshake messages still arriving.
     HandshakeMessages,
@@ -73,8 +76,18 @@ pub enum Holder {
     TsigSignatures,
 }
 
+/// The holders that count what they keep, in whose parts others may keep something meanwhile.
+const LENDERS: [Holder; 6] = [
+    Holder::Connections,
+    Holder::ControlRequests,
+    Holder::DohRequests,
+    Holder::UpstreamResponses,
+    Holder::HandshakeMessages,
+    Holder::QueryLogWrites,
+];
+
 impl Holder {
-    const COUNT: usize = 16;
+    const COUNT: usize = 17;
 
     /// Bytes this holder may keep.
     pub fn bytes(self) -> usize {
@@ -86,6 +99,7 @@ impl Holder {
             | Self::ExtraWorkers
             | Self::SharedCacheWrites
             | Self::OpenConnections
+            | Self::Exchanges
             | Self::Connections
             | Self::ControlRequests
             | Self::DohRequests
@@ -97,6 +111,15 @@ impl Holder {
             | Self::DhcpLeases
             | Self::TsigSignatures => limit() / 2 / Self::COUNT,
         }
+    }
+
+    /// `bytes`, and what the lenders leave of theirs, and `other`, which borrows too and keeps
+    /// `held`. A holder that comes to need its part gets it back, so this suits only what soon ends
+    /// or can be ended at any time.
+    pub(crate) fn with_lent(self, other: Self, held: usize) -> usize {
+        let unused = LENDERS.iter().map(|lender| lender.budget().unused());
+        let lent = other.bytes() + unused.sum::<usize>();
+        self.bytes() + lent.saturating_sub(held)
     }
 
     /// What the whole process pays from for this holder.

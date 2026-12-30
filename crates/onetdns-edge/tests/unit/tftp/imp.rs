@@ -265,11 +265,12 @@ fn an_upload_lands_whole_under_its_name() {
 }
 
 #[test]
-/// A request past the limit is refused, and the transfers within it all move on the one thread.
-fn transfers_share_the_server_thread_up_to_the_limit() {
+/// A request there is no room for is refused, and the transfers under way all move on the one
+/// thread.
+fn transfers_share_the_server_thread_while_they_fit() {
     let root = ScratchDir::new();
     std::fs::write(root.join("boot.bin"), vec![9u8; BLOCK + 100]).unwrap();
-    let server = serve(&root, |server| server.limit = 3);
+    let server = serve(&root, |server| server.reads.left = || 3);
     let clients: Vec<UdpSocket> = (0..4).map(|_| peer()).collect();
     let mut ports = Vec::new();
     for client in &clients[..3] {
@@ -345,15 +346,14 @@ fn a_slow_install_holds_up_no_other_transfer() {
 }
 
 #[test]
-/// A transfer keeps its slot while its disk job is held up, even once the peer gives up, so
-/// the transfer limit also bounds the jobs queued. Once the job is done it sends nothing more,
-/// and an upload it held leaves no file behind.
+/// A transfer keeps its slot while its disk job is held up, even once the peer gives up, so no
+/// more jobs queue than transfers fit. Once the job is done it sends nothing more, and an upload it
+/// held leaves no file behind.
 fn a_transfer_holds_its_slot_until_its_disk_job_is_done() {
     let root = ScratchDir::new();
-    std::fs::write(root.join("boot.bin"), [9u8; 100]).unwrap();
     let server = serve(&root, |server| {
         writable(server);
-        server.limit = 2;
+        server.uploads.as_mut().unwrap().left = || 1;
     });
     let uploader = peer();
     uploader
@@ -365,28 +365,23 @@ fn a_transfer_holds_its_slot_until_its_disk_job_is_done() {
         .send_to(&packet(OP_DATA, 1, &[3u8; BLOCK]), from)
         .unwrap();
     uploader.send_to(&packet(OP_ERROR, 0, b"\0"), from).unwrap();
-    let reader = peer();
-    reader
-        .send_to(&request(OP_RRQ, "boot.bin"), server.addr)
-        .unwrap();
-    assert_eq!(header(&reader), Some((OP_DATA, 1)));
-    let third = peer();
-    third
-        .send_to(&request(OP_RRQ, "boot.bin"), server.addr)
+    let second = peer();
+    second
+        .send_to(&request(OP_WRQ, "two.bin"), server.addr)
         .unwrap();
     assert_eq!(
-        header(&third),
+        header(&second),
         Some((OP_ERROR, 0)),
         "디스크 일을 기다리는 전송이 자리를 내줬다"
     );
     drop(release);
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        third
-            .send_to(&request(OP_RRQ, "boot.bin"), server.addr)
+        second
+            .send_to(&request(OP_WRQ, "two.bin"), server.addr)
             .unwrap();
-        match header(&third) {
-            Some((OP_DATA, 1)) => break,
+        match header(&second) {
+            Some((OP_ACK, 0)) => break,
             Some((OP_ERROR, 0)) if Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(10));
             }
@@ -394,39 +389,20 @@ fn a_transfer_holds_its_slot_until_its_disk_job_is_done() {
         }
     }
     let left = std::fs::read_dir(&*root).unwrap().count();
-    assert_eq!(left, 1, "상대가 포기한 업로드의 임시 파일이 남았다");
+    assert_eq!(left, 1, "두 번째 업로드의 임시 파일만 있어야 한다");
     uploader.set_nonblocking(true).unwrap();
     assert_eq!(header(&uploader), None, "포기한 상대에게 ACK 를 보냈다");
 }
 
 #[test]
-/// Boots take the whole limit while nothing uploads, and uploads take at most half of it, so
-/// uploads held up by their disk leave boots the rest.
-fn held_up_uploads_leave_boots_the_rest() {
+fn held_up_uploads_take_no_room_of_boots() {
     let root = ScratchDir::new();
     std::fs::write(root.join("boot.bin"), [9u8; 100]).unwrap();
     let server = serve(&root, |server| {
         writable(server);
-        server.limit = 2;
+        server.uploads.as_mut().unwrap().left = || 1;
+        server.reads.left = || 1;
     });
-    let readers = [peer(), peer()];
-    let mut ports = Vec::new();
-    for reader in &readers {
-        reader
-            .send_to(&request(OP_RRQ, "boot.bin"), server.addr)
-            .unwrap();
-        let (op, number, _, from) = receive(reader).unwrap();
-        assert_eq!(
-            (op, number),
-            (OP_DATA, 1),
-            "업로드가 없는데 부팅이 한도를 다 쓰지 못했다"
-        );
-        ports.push(from);
-    }
-    for (reader, port) in readers.iter().zip(ports) {
-        reader.send_to(&packet(OP_ACK, 1, b""), port).unwrap();
-    }
-
     let _held = server.uploads().hold();
     let (first, second) = (peer(), peer());
     first
@@ -438,7 +414,7 @@ fn held_up_uploads_leave_boots_the_rest() {
     assert_eq!(
         header(&second),
         Some((OP_ERROR, 0)),
-        "업로드가 한도의 절반을 넘게 차지했다"
+        "자리가 없는데 업로드를 받았다"
     );
     let reader = peer();
     reader

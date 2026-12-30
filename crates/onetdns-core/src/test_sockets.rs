@@ -116,7 +116,7 @@ pub fn free_addr() -> SocketAddr {
     tcp_udp_pair().2
 }
 
-/// Lowers the soft descriptor limit to 128 at most, so that 32 sockets take every upstream place.
+/// Lowers the soft descriptor limit to 128 at most, so that 64 sockets take every upstream place.
 /// The process reads the limit once, at its first upstream socket.
 #[cfg(unix)]
 pub fn lower_descriptor_limit() {

@@ -24,6 +24,10 @@ fn start(handler: Arc<dyn Handler>, connections: Arc<ConnectionLimiter>) -> Stre
     Streams::start(handler, &config).unwrap()
 }
 
+fn of_process() -> Arc<ConnectionLimiter> {
+    ConnectionLimiter::of_process().clone()
+}
+
 fn sockets<const COUNT: usize>() -> Vec<UdpSocket> {
     [(); COUNT]
         .map(|()| onetdns_core::udp::bind(LOOPBACK).unwrap())
@@ -31,7 +35,7 @@ fn sockets<const COUNT: usize>() -> Vec<UdpSocket> {
 }
 
 fn serve(handler: Arc<dyn Handler>, letters: &Letters) -> StreamListener<UdpSocket> {
-    let streams = start(handler, Arc::default());
+    let streams = start(handler, of_process());
     streams.listen_udp(sockets::<1>(), letters.clone()).unwrap()
 }
 
@@ -87,7 +91,7 @@ fn a_connection_does_not_follow_its_client_to_another_address() {
 
 #[test]
 fn a_datagram_reaches_no_connection_of_another_listener() {
-    let streams = start(Arc::new(EchoA::default()), Arc::default());
+    let streams = start(Arc::new(EchoA::default()), of_process());
     let [mine, other] = [(); 2].map(|()| {
         let listener = streams.listen_udp(sockets::<1>(), Letters::default());
         listener.unwrap()
@@ -151,7 +155,7 @@ fn a_query_without_an_answer_ends_alone() {
 #[test]
 fn a_query_the_pool_has_no_memory_for_ends_alone() {
     let script = Arc::new(Script::new(Finish::Never));
-    let connections = Arc::new(ConnectionLimiter::new(1, || usize::MAX));
+    let connections = Arc::new(ConnectionLimiter::new(|| 1, || usize::MAX));
     let streams = start(script.clone(), connections.clone());
     let listener = streams.listen_udp(sockets::<1>(), Letters::default());
     let listener = listener.unwrap();
@@ -280,7 +284,7 @@ fn a_session_hears_of_its_timeout_and_ends_without_one() {
 #[test]
 fn a_session_knows_what_it_may_come_to_hold() {
     let letters = Letters::default();
-    let connections = Arc::new(ConnectionLimiter::new(1, || usize::MAX));
+    let connections = Arc::new(ConnectionLimiter::new(|| 1, || usize::MAX));
     let streams = start(Arc::new(EchoA::default()), connections.clone());
     let listener = streams.listen_udp(sockets::<1>(), letters.clone()).unwrap();
     let client = Correspondent::opened(listener.addr(), 1);
@@ -302,7 +306,7 @@ fn a_session_knows_what_it_may_come_to_hold() {
 
 #[test]
 fn a_connection_without_memory_for_what_it_holds_says_so_until_it_is_over() {
-    let connections = Arc::new(ConnectionLimiter::new(1, || usize::MAX));
+    let connections = Arc::new(ConnectionLimiter::new(|| 1, || usize::MAX));
     let streams = start(Arc::new(EchoA::default()), connections.clone());
     let listener = streams.listen_udp(sockets::<1>(), Letters::default());
     let listener = listener.unwrap();
@@ -323,7 +327,7 @@ mod limit {
     use super::*;
 
     fn with_room(max_sockets: usize, memory: fn() -> usize) -> Streams {
-        let connections = Arc::new(ConnectionLimiter::new(max_sockets, memory));
+        let connections = Arc::new(ConnectionLimiter::new(move || max_sockets, memory));
         start(Arc::new(EchoA::default()), connections)
     }
 
@@ -441,7 +445,7 @@ mod stop {
 
     #[test]
     fn a_connection_that_is_closing_does_not_hold_up_a_stop() {
-        let connections = Arc::new(ConnectionLimiter::new(1, || usize::MAX));
+        let connections = Arc::new(ConnectionLimiter::new(|| 1, || usize::MAX));
         let streams = start(Arc::new(EchoA::default()), connections.clone());
         let listener = streams.listen_udp(sockets::<1>(), Letters::default());
         let mut listener = listener.unwrap();
@@ -458,7 +462,7 @@ mod stop {
 
     #[test]
     fn another_listener_takes_over_the_socket() {
-        let streams = start(Arc::new(EchoA::default()), Arc::default());
+        let streams = start(Arc::new(EchoA::default()), of_process());
         let serve = |sockets| streams.listen_udp(sockets, Letters::default()).unwrap();
         let mut old = serve(sockets::<1>());
         let handed = old.sockets().unwrap();

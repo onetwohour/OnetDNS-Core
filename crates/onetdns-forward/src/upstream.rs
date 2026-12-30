@@ -8,8 +8,8 @@ use onetdns_proto::Message;
 use onetdns_tls::TrustStore;
 
 use crate::dnscrypt::DnscryptState;
+use crate::exchange::over_tcp;
 use crate::socks5::Socks5Proxy;
-use crate::tcp_query::tcp_exchange;
 use crate::udp::udp_exchange;
 use crate::{dnscrypt, doh, dot, odoh, ohttp, quic, socks5, ForwardError};
 
@@ -318,7 +318,7 @@ pub(crate) fn exchange_one(
             udp_exchange(*addr, wire, wire_id, request, timeout)
         }
         (Transport::Tcp, Endpoint::Direct(addr)) => {
-            tcp_exchange(*addr, wire, wire_id, request, timeout)
+            over_tcp(*addr, wire, wire_id, request, timeout)
         }
         (Transport::Doq { server_name }, Endpoint::Direct(addr)) => {
             let server = quic::Server::doq(*addr, server_name);

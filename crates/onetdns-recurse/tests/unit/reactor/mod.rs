@@ -1,5 +1,6 @@
 use super::*;
 
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::net::UdpSocket;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
@@ -59,6 +60,17 @@ fn recursor(roots: Vec<SocketAddr>, timeout: Duration) -> Recursor {
         .with_test_loopback()
 }
 
+thread_local! {
+    static SOCKETS: Cell<usize> = const { Cell::new(0) };
+}
+
+impl Reactor<'_> {
+    fn set_sockets(&mut self, sockets: usize) {
+        SOCKETS.set(sockets);
+        self.left = || SOCKETS.get();
+    }
+}
+
 fn submit(reactor: &mut Reactor, r: &Recursor, qname: &str, token: Token) -> SubmitOutcome {
     let validate = r.validates(false);
     let now = Instant::now();
@@ -86,7 +98,7 @@ fn drive_until(
         let slots = reactor.slots.iter().flatten();
         let held: usize = slots.map(|slot| slot.session.sockets()).sum();
         assert!(
-            held <= reactor.share.max(1),
+            held <= (reactor.left)().max(1),
             "몫보다 많은 소켓 {held}개를 열었습니다"
         );
         if over(reactor) {

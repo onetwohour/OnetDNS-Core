@@ -52,11 +52,7 @@ pub struct Forwarder {
     /// None uses the system store.
     trust: Option<Arc<TrustStore>>,
     stats: Arc<[Arc<UpstreamStat>]>,
-    /// The reactor can ask every upstream: each straight at its address, in plain DNS, over TLS or
-    /// over QUIC.
     reactor: bool,
-    /// Some upstream is asked over QUIC.
-    quic: bool,
 }
 
 impl Drop for Forwarder {
@@ -75,21 +71,20 @@ impl Forwarder {
 
     pub fn with_upstreams(upstreams: Vec<Upstream>, timeout: Duration) -> Self {
         let stats = (0..upstreams.len()).map(|_| Arc::default()).collect();
-        let quic =
-            |up: &Upstream| matches!(up.transport, Transport::Doq { .. } | Transport::Doh3 { .. });
         Self {
             labels: upstreams.iter().map(|up| up.label().into()).collect(),
             reactor: upstreams.iter().all(|up| {
                 matches!(up.endpoint, Endpoint::Direct(_))
-                    && (matches!(
+                    && matches!(
                         up.transport,
                         Transport::Udp
                             | Transport::Tcp
                             | Transport::Dot { .. }
                             | Transport::Doh { .. }
-                    ) || quic(up))
+                            | Transport::Doq { .. }
+                            | Transport::Doh3 { .. }
+                    )
             }),
-            quic: upstreams.iter().any(quic),
             upstreams,
             timeout,
             strategy: Strategy::Sequential,
@@ -155,12 +150,10 @@ impl Forwarder {
         &self.labels[upstream]
     }
 
-    /// Whether the event-driven reactor can ask every upstream now: each straight at its address,
-    /// in plain DNS, over TLS or over QUIC, and no QUIC connection needs its certificate checked
-    /// for revocation. The check may wait on the network, so the reactor runs it only for DoT and
-    /// DoH, on the thread that makes the connection.
+    /// Whether the event-driven reactor can ask every upstream: each straight at its address, in
+    /// plain DNS, over TLS or over QUIC.
     pub fn reactor_can_ask(&self) -> bool {
-        self.reactor && !(self.quic && crate::trust::checks_revocation())
+        self.reactor
     }
 
     /// How long one query may take across all its upstreams.
@@ -168,8 +161,17 @@ impl Forwarder {
         self.timeout
     }
 
+    /// Sockets the reactor holds for one query: one for each plain upstream it asks at once. Those
+    /// over TLS and QUIC share connections.
+    pub(crate) fn sockets(&self) -> usize {
+        let plain =
+            |upstream: &&Upstream| matches!(upstream.transport, Transport::Udp | Transport::Tcp);
+        self.batch()
+            .min(self.upstreams.iter().filter(plain).count())
+    }
+
     /// Upstreams asked at once: under Parallel all of them or `parallel_limit`, otherwise one.
-    pub(crate) fn batch(&self) -> usize {
+    pub fn batch(&self) -> usize {
         match self.strategy {
             Strategy::Parallel if self.parallel_limit != 0 => {
                 self.parallel_limit.min(self.upstreams.len()).max(1)

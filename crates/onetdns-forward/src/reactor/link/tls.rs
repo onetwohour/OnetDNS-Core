@@ -1,35 +1,34 @@
-//! The TLS side of a link: a DoT or DoH connection. A thread makes it as the blocking path does,
-//! with the TLS handshake and the revocation check, either of which may wait on the network; the
-//! reactor then seals and opens its records without waiting. DoT queries go out back to back and
-//! each answer is matched to its query by DNS ID, as RFC 7766 allows; each DoH query takes an
-//! HTTP/2 stream.
+//! The TLS side of a link: a DoT or DoH connection. DoT queries go out back to back and each answer
+//! is matched to its query by DNS ID, as RFC 7766 allows; each DoH query takes an HTTP/2 stream.
 
-use std::io::{ErrorKind, Read, Write};
 use std::net::TcpStream;
-use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
-use onetdns_core::poll::{pipe, AsSocket, Interest, Pipe};
+use onetdns_core::poll::{AsSocket, Interest, Pipe};
 use onetdns_http2::{H2Connection, H2Error, H2Response};
-use onetdns_tls::{RecordReader, TlsConnection, TlsSession, TrustStore, MAX_FRAGMENT};
+use onetdns_tls::{ClientConfig, TlsConnection, TrustStore};
 
 use super::{LinkServer, Protocol};
-use crate::connect::{Connected, TlsKey};
-use crate::deadline::{deadline_after, kept_try_until};
-use crate::dot::{self, tls_io};
-use crate::forwarder::Forwarder;
-use crate::quic::READS_PER_PUMP;
+use crate::connect::{outgoing_bind, TlsKey};
+use crate::deadline::kept_try_until;
+use crate::framing::{carry, messages};
 use crate::reply::Reply;
-use crate::trust::{RevocationCheck, TlsCacheScope};
+use crate::stream::Stream;
+use crate::trust::{Clearance, TlsCacheScope};
 use crate::upstream::Endpoint;
-use crate::{doh, ForwardError};
+use crate::{doh, dot, ForwardError};
 
 pub(super) struct TlsConn {
     /// Where the connection goes, and the policy it was made under.
     key: TlsKey,
     app: App,
-    state: State,
+    stream: Stream,
+    clearance: Clearance,
+    /// Plaintext not taken yet: the start of a DNS message or of an HTTP/2 frame.
+    plain: Vec<u8>,
+    /// When bytes last arrived.
+    heard: Instant,
 }
 
 /// What runs over the connection.
@@ -41,97 +40,46 @@ enum App {
         /// counting keeps the ID of a query that left from going to another before the late
         /// answer comes.
         next_id: u16,
-        /// Queries framed for the wire and not sealed yet.
+        /// Queries framed for the wire and not sent yet.
         queued: Vec<u8>,
     },
     Doh(Box<H2Connection>),
 }
 
-enum State {
-    /// A thread is making the connection. It hangs up its end of `hangup` once `opened` holds the
-    /// outcome.
-    Connecting {
-        hangup: Pipe,
-        opened: Receiver<Result<Connected, ForwardError>>,
-    },
-    Up(Box<Up>),
-}
-
-struct Up {
-    stream: onetdns_core::upstream::Socket<TcpStream>,
-    tls: TlsConnection,
-    /// About one round trip to the server: how long TCP took to connect.
-    rtt: Duration,
-    /// Sealed records the socket has not taken yet.
-    out: Vec<u8>,
-    records: RecordReader,
-    /// Plaintext not taken yet: the start of a DNS message or of an HTTP/2 frame.
-    plain: Vec<u8>,
-    /// When bytes last arrived.
-    heard: Instant,
-}
-
-/// How a thread makes the connection, as the blocking path makes one.
-type Connect = fn(
-    &TlsKey,
-    &Arc<TrustStore>,
-    &RevocationCheck,
-    Option<TlsSession>,
-    Instant,
-) -> Result<Connected, ForwardError>;
-
-impl Drop for TlsConn {
-    /// Without close_notify the server cannot tell the end from a cut.
-    fn drop(&mut self) {
-        if let State::Up(up) = &mut self.state {
-            let _ = up.tls.send_close_notify(&mut up.out);
-            let _ = up.flush();
-        }
-    }
-}
-
 impl TlsConn {
-    /// Starts the thread that makes the connection to `server`, a DoT or DoH upstream. It has as
-    /// long as a query has across all its upstreams, and goes on whether or not a query still
-    /// waits, so the next one can use the connection.
+    /// Starts a connection to `server`, a DoT or DoH upstream.
     pub(super) fn open(
-        forwarder: &Arc<Forwarder>,
         server: LinkServer<'_>,
         scope: TlsCacheScope,
+        trust: &Arc<TrustStore>,
+        now: Instant,
     ) -> Result<Self, ForwardError> {
         let key: TlsKey = (Endpoint::Direct(server.addr), server.name.into(), scope);
         let app = App::of(server.protocol);
-        let (hangup, hung) = pipe()?;
-        let (outcome, opened) = mpsc::sync_channel(1);
-        let (to, forwarder, connect) = (key.clone(), forwarder.clone(), app.connect());
-        let (revocation, session) = (RevocationCheck::current(), app.kept_session(&key));
-        let deadline = deadline_after(forwarder.timeout());
-        std::thread::Builder::new()
-            .name(format!("{}-connect", server.protocol.label()))
-            .spawn(move || {
-                let trust = forwarder.trust_store();
-                let _ = outcome.send(connect(&to, trust, &revocation, session, deadline));
-                drop(hung);
-            })
-            .map_err(|error| {
-                let name = server.protocol.name();
-                ForwardError::Io(format!(
-                    "Could not start the {name} connect thread: {error}"
-                ))
-            })?;
+        let cfg = app.client_config(&key, trust);
         Ok(TlsConn {
-            key,
             app,
-            state: State::Connecting { hangup, opened },
+            stream: Stream::connect(server.addr, outgoing_bind(server.addr), Some(cfg))?,
+            clearance: scope.clearance(),
+            key,
+            plain: Vec::new(),
+            heard: now,
         })
     }
 
-    pub(super) fn is_up(&self) -> bool {
-        matches!(self.state, State::Up(_))
+    pub(super) fn handshaking(&self) -> bool {
+        !self.stream.is_up()
     }
 
-    pub(super) fn connecting(&self) -> bool {
-        matches!(self.state, State::Connecting { .. })
+    /// The end of the running revocation check. Until then the connection stands still, its socket
+    /// unread.
+    pub(super) fn checking(&self) -> Option<&Pipe> {
+        self.clearance.checking()
+    }
+
+    /// Whether the server is verified and queries go out.
+    pub(super) fn is_up(&self) -> bool {
+        self.stream.is_up() && self.clearance.is_given()
     }
 
     /// False once its HTTP/2 server is going away.
@@ -148,39 +96,31 @@ impl TlsConn {
         }
     }
 
-    /// Whether the server has sent anything since `since`.
+    /// Whether the server has sent anything since `since`, or was not up to answer.
     pub(super) fn heard_since(&self, since: Instant) -> bool {
-        match &self.state {
-            State::Connecting { .. } => true,
-            State::Up(up) => up.heard > since,
-        }
+        !self.is_up() || self.heard > since
     }
 
-    /// Readies the check of a connection kept from before: returns when the query sent next gives
+    /// Readies the check of a connection up from before: returns when the query sent next gives
     /// the connection up unless the server has sent something since, as on the blocking path. A DoH
     /// server is sent a PING ahead of the query, which it acknowledges before it works on the
     /// query; a DoT server can only answer.
     pub(super) fn probe(&mut self, deadline: Instant) -> Instant {
-        let State::Up(up) = &self.state else {
-            return deadline;
-        };
         if let App::Doh(h2) = &mut self.app {
             // The acknowledgement of a PING still unanswered comes after the query too.
             if !h2.awaits_ping() {
                 h2.ping();
             }
         }
-        kept_try_until(up.rtt, deadline)
+        kept_try_until(self.stream.rtt(), deadline)
     }
 
-    /// The thread's end of the line while it connects, then the socket: watched for room to write
-    /// while sealed records wait, and only then for what arrives.
+    pub(super) fn socket(&self) -> &TcpStream {
+        self.stream.socket()
+    }
+
     pub(super) fn polled(&self) -> (&dyn AsSocket, Interest) {
-        match &self.state {
-            State::Connecting { hangup, .. } => (hangup, Interest::Read),
-            State::Up(up) if up.out.is_empty() => (&*up.stream, Interest::Read),
-            State::Up(up) => (&*up.stream, Interest::Write),
-        }
+        self.stream.polled()
     }
 
     /// Queues `query` for `server` and returns the stream its answer will come on: over DoT the
@@ -217,7 +157,7 @@ impl TlsConn {
         }
     }
 
-    /// Stops waiting on `stream`. A query not yet sealed never goes out. Over DoH a sent stream is
+    /// Stops waiting on `stream`. A query not yet sent never goes out. Over DoH a sent stream is
     /// reset, so the server stops on it; a sent DoT query cannot be called back, and its answer is
     /// dropped when it comes.
     pub(super) fn cancel(&mut self, stream: u64) {
@@ -235,65 +175,56 @@ impl TlsConn {
         }
     }
 
-    /// Seals what is queued and writes what the socket takes of it.
+    /// Sends what is queued, the queries only once the connection is up.
     pub(super) fn flush(&mut self) -> Result<(), ForwardError> {
-        match &mut self.state {
-            State::Connecting { .. } => Ok(()),
-            State::Up(up) => up.seal(self.app.output()).and_then(|()| up.flush()),
+        if !self.is_up() {
+            return self.stream.flush();
         }
+        let queued = self.app.output();
+        self.stream.send(queued)?;
+        queued.clear();
+        Ok(())
     }
 
-    /// Takes the thread's outcome once it hangs up, then writes and reads what the socket allows.
-    /// Hands each answer to `arrived` under the stream it came on. Nothing is read while sealed
-    /// records wait: what is read may need answering, and a server that does not read what this
-    /// side sends could otherwise have it queue answers without end.
+    /// Takes the connection as far as its socket, and the revocation check, let it. Hands each
+    /// answer to `arrived` under the stream it came on.
     pub(super) fn drive(
         &mut self,
         now: Instant,
         mut arrived: impl FnMut(u64, Reply),
     ) -> Result<(), ForwardError> {
-        if let State::Connecting { opened, .. } = &self.state {
-            match opened.try_recv() {
-                Ok(outcome) => self.connected(outcome?, now)?,
-                Err(TryRecvError::Empty) => return Ok(()),
-                Err(TryRecvError::Disconnected) => {
-                    let name = self.app.protocol().name();
-                    return Err(ForwardError::Io(format!(
-                        "The {name} connect thread stopped"
-                    )));
-                }
+        if self.checking().is_some() {
+            if !self.cleared()? {
+                return Ok(());
             }
+            // No one listened to the server meanwhile.
+            self.heard = now;
         }
-        let State::Up(up) = &mut self.state else {
-            return Ok(());
-        };
-        up.flush()?;
-        let read = if up.out.is_empty() {
-            up.read(now, &mut self.app, &mut arrived)
-        } else {
-            Ok(())
-        };
-        // Alerts, what the server's frames ask for, and the queries queued while connecting go out
-        // too.
-        let flushed = up.seal(self.app.output()).and_then(|()| up.flush());
-        self.app.keep_session(&self.key, &mut up.tls);
+        let (app, plain) = (&mut self.app, &mut self.plain);
+        let read = self
+            .stream
+            .drive(&mut |data| app.take(plain, data, &mut arrived));
+        if matches!(read, Ok(true)) {
+            self.heard = now;
+        }
+        // A connection that failed needs no check.
+        let up = self.is_up() || read.is_ok() && self.cleared()?;
+        // The handshake, what the server's frames ask for, and the queries that waited for both.
+        let flushed = self.flush();
+        if let Some(tls) = self.stream.tls_mut().filter(|_| up) {
+            self.app.keep_session(&self.key, tls);
+        }
         read.and(flushed)
     }
 
-    /// Takes over the connection the thread made.
-    fn connected(&mut self, (tcp, tls, rtt): Connected, now: Instant) -> Result<(), ForwardError> {
-        let stream = tcp.into_inner();
-        stream.set_nonblocking(true)?;
-        self.state = State::Up(Box::new(Up {
-            stream,
-            tls,
-            rtt,
-            out: Vec::new(),
-            records: RecordReader::new(),
-            plain: Vec::new(),
-            heard: now,
-        }));
-        Ok(())
+    /// Whether the server's handshake is over and it passed the revocation check, if there is one.
+    fn cleared(&mut self) -> Result<bool, ForwardError> {
+        let Some(tls) = self.stream.tls() else {
+            return Ok(false);
+        };
+        self.clearance
+            .settle(tls.is_resumed(), tls.verified_chain(), &self.key.1)
+            .inspect_err(|_| self.stream.reject_peer_certificate())
     }
 }
 
@@ -310,24 +241,10 @@ impl App {
         }
     }
 
-    fn protocol(&self) -> Protocol {
+    fn client_config(&self, key: &TlsKey, trust: &Arc<TrustStore>) -> ClientConfig {
         match self {
-            App::Dot { .. } => Protocol::Dot,
-            App::Doh(_) => Protocol::Doh,
-        }
-    }
-
-    fn connect(&self) -> Connect {
-        match self {
-            App::Dot { .. } => dot::connect,
-            App::Doh(_) => doh::connect,
-        }
-    }
-
-    fn kept_session(&self, key: &TlsKey) -> Option<TlsSession> {
-        match self {
-            App::Dot { .. } => dot::kept_session(key),
-            App::Doh(_) => doh::kept_session(key),
+            App::Dot { .. } => dot::client_config(key, trust),
+            App::Doh(_) => doh::client_config(key, trust),
         }
     }
 
@@ -338,7 +255,7 @@ impl App {
         }
     }
 
-    /// The plaintext waiting to be sealed.
+    /// The plaintext waiting to be sent.
     fn output(&mut self) -> &mut Vec<u8> {
         match self {
             App::Dot { queued, .. } => queued,
@@ -354,127 +271,23 @@ impl App {
         data: &[u8],
         arrived: &mut impl FnMut(u64, Reply),
     ) -> Result<(), ForwardError> {
-        if plain.is_empty() {
-            let taken = self.answers(data, arrived)?;
-            plain.extend_from_slice(&data[taken..]);
-        } else {
-            plain.extend_from_slice(data);
-            let taken = self.answers(plain, arrived)?;
-            plain.drain(..taken);
-        }
-        Ok(())
-    }
-
-    /// Returns how many bytes the whole answers at the front of `bytes` are.
-    fn answers(
-        &mut self,
-        bytes: &[u8],
-        arrived: &mut impl FnMut(u64, Reply),
-    ) -> Result<usize, ForwardError> {
-        match self {
-            App::Dot { .. } => {
-                let mut taken = 0;
-                while let Some(&len) = bytes[taken..].first_chunk() {
-                    let end = taken + 2 + usize::from(u16::from_be_bytes(len));
-                    let Some(message) = bytes.get(taken + 2..end) else {
-                        break;
-                    };
-                    // Too short to carry an ID, so no query can take it.
-                    let id = *message.first_chunk().ok_or(ForwardError::BadResponse)?;
-                    let message = message.to_vec();
-                    arrived(
-                        u64::from(u16::from_be_bytes(id)),
-                        Reply::Dns { message, age: 0 },
-                    );
-                    taken = end;
-                }
-                Ok(taken)
-            }
+        carry(plain, data, |bytes| match self {
+            App::Dot { .. } => messages(bytes, |message| {
+                // Too short to carry an ID, so no query can take it.
+                let id = *message.first_chunk().ok_or(ForwardError::BadResponse)?;
+                let message = message.to_vec();
+                arrived(
+                    u64::from(u16::from_be_bytes(id)),
+                    Reply::Dns { message, age: 0 },
+                );
+                Ok(())
+            }),
             App::Doh(h2) => h2
                 .receive_bytes(bytes, |stream, response| {
                     arrived(u64::from(stream), reply(response));
                 })
                 .map_err(|_| ForwardError::BadResponse),
-        }
-    }
-}
-
-impl Up {
-    /// Seals `plain` into records for the wire.
-    fn seal(&mut self, plain: &mut Vec<u8>) -> Result<(), ForwardError> {
-        if plain.is_empty() {
-            return Ok(());
-        }
-        self.tls.seal(plain, &mut self.out).map_err(tls_io)?;
-        plain.clear();
-        Ok(())
-    }
-
-    /// Writes what the socket takes now; the rest waits until the poller finds room.
-    fn flush(&mut self) -> Result<(), ForwardError> {
-        let mut written = 0;
-        let flushed = loop {
-            let Some(rest) = self.out.get(written..).filter(|rest| !rest.is_empty()) else {
-                break Ok(());
-            };
-            match self.stream.write(rest) {
-                Ok(0) => break Err(closed()),
-                Ok(n) => written += n,
-                Err(error) if error.kind() == ErrorKind::WouldBlock => break Ok(()),
-                Err(error) if error.kind() == ErrorKind::Interrupted => {}
-                Err(error) => break Err(ForwardError::from(error)),
-            }
-        };
-        self.out.drain(..written);
-        flushed
-    }
-
-    /// Reads what arrived and opens its records. Reads at most `READS_PER_PUMP` times, so a server
-    /// that floods the connection cannot keep the thread from the other sockets; the poller reports
-    /// the socket again while more waits.
-    fn read(
-        &mut self,
-        now: Instant,
-        app: &mut App,
-        arrived: &mut impl FnMut(u64, Reply),
-    ) -> Result<(), ForwardError> {
-        // A record's worth, so one read mostly brings a whole one.
-        let mut buf = [0u8; MAX_FRAGMENT];
-        for _ in 0..READS_PER_PUMP {
-            let n = match self.stream.read(&mut buf) {
-                Ok(0) => return Err(closed()),
-                Ok(n) => n,
-                Err(error) if error.kind() == ErrorKind::WouldBlock => return Ok(()),
-                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
-                Err(error) => return Err(ForwardError::from(error)),
-            };
-            self.heard = now;
-            self.records.feed(&buf[..n]);
-            self.open_records(app, arrived)?;
-        }
-        Ok(())
-    }
-
-    fn open_records(
-        &mut self,
-        app: &mut App,
-        arrived: &mut impl FnMut(u64, Reply),
-    ) -> Result<(), ForwardError> {
-        loop {
-            let opened = match self.records.next_record() {
-                Ok(Some(record)) => self.tls.open(record),
-                Ok(None) => return Ok(()),
-                Err(error) => Err(error),
-            };
-            match opened {
-                Ok(Some(data)) => app.take(&mut self.plain, data, arrived)?,
-                Ok(None) => {}
-                Err(error) => {
-                    self.tls.fail(&error, &mut self.out);
-                    return Err(tls_io(error));
-                }
-            }
-        }
+        })
     }
 }
 
@@ -495,7 +308,7 @@ fn free_id(from: u16, in_flight: impl Fn(u16) -> bool) -> Option<u16> {
         .find(|&id| !in_flight(id))
 }
 
-/// Drops the DoT query with DNS ID `id` from `queued`, the queries framed and not yet sealed.
+/// Drops the DoT query with DNS ID `id` from `queued`, the queries framed and not yet sent.
 fn unqueue(queued: &mut Vec<u8>, id: u16) {
     let mut at = 0;
     while let Some(&[len_hi, len_lo, id_hi, id_lo]) = queued.get(at..at + 4) {
@@ -506,10 +319,6 @@ fn unqueue(queued: &mut Vec<u8>, id: u16) {
         }
         at = end;
     }
-}
-
-fn closed() -> ForwardError {
-    ForwardError::Io("The server closed the TLS connection".into())
 }
 
 #[cfg(test)]

@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use onetdns_core::log::sampled;
 use onetdns_core::poll::{AsSocket, Interest, PacedPoll, Waker};
-use onetdns_core::IpNet;
+use onetdns_core::{upstream, IpNet};
 
 mod disk;
 mod transfer;
@@ -32,11 +32,6 @@ const MAX_WRITE: u64 = MAX_CLASSIC_TRANSFER;
 const MAX_READ: u64 = MAX_CLASSIC_TRANSFER;
 /// Keeps temporary file names unique.
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
-
-/// An eighth of the descriptor limit, at two a transfer: its socket and its file.
-fn transfer_limit() -> usize {
-    (onetdns_core::udp::descriptor_limit() / 16).max(1)
-}
 
 /// The served directory, held as a handle so the path cannot be swapped after the check.
 struct RootHandle {
@@ -401,8 +396,8 @@ fn source_allowed(source: IpAddr, nets: &[IpNet]) -> bool {
 pub struct Server {
     root: Arc<RootHandle>,
     sock: UdpSocket,
-    /// The listening address with port 0, so each transfer gets a port of its own.
-    transfer_bind: SocketAddr,
+    /// The listening address, where each transfer gets a port of its own.
+    ip: IpAddr,
     read_allow: Vec<IpNet>,
     write_allow: Vec<IpNet>,
     allow_overwrite: bool,
@@ -412,9 +407,6 @@ pub struct Server {
     /// Apart from `reads`, so an upload held up by the disk holds up no boot.
     uploads: Option<Disk>,
     waker: Arc<Waker>,
-    /// Transfers at once; more are refused as busy. Uploads take at most half, so uploads held up
-    /// by their disk leave boots the other half.
-    limit: usize,
 }
 
 impl Server {
@@ -436,7 +428,7 @@ impl Server {
             .transpose()?;
         Ok(Server {
             root,
-            transfer_bind: SocketAddr::new(sock.local_addr()?.ip(), 0),
+            ip: sock.local_addr()?.ip(),
             sock,
             read_allow,
             write_allow,
@@ -444,7 +436,6 @@ impl Server {
             reads,
             uploads,
             waker,
-            limit: transfer_limit(),
         })
     }
 
@@ -469,7 +460,7 @@ impl Server {
             let watched: [&dyn AsSocket; 2] = [&self.sock, self.waker.socket()];
             let transfer_sockets = transfers
                 .iter()
-                .map(|transfer| &transfer.sock as &dyn AsSocket);
+                .map(|transfer| &*transfer.sock as &dyn AsSocket);
             let sockets = watched
                 .into_iter()
                 .chain(transfer_sockets)
@@ -512,15 +503,14 @@ impl Server {
         let Some((op, name)) = self.admit(&buf[..len], client) else {
             return;
         };
-        let uploads_full = op == Op::Write
-            && self
-                .uploads
-                .as_ref()
-                .is_some_and(|uploads| uploads.transfers.load(Ordering::Relaxed) >= self.limit / 2);
-        if transfers.len() >= self.limit || uploads_full {
+        let disk = match op {
+            Op::Read => Some(&self.reads),
+            Op::Write => self.uploads.as_ref(),
+        };
+        if disk.is_some_and(|disk| !disk.has_room()) {
             static BUSY: AtomicU64 = AtomicU64::new(0);
             if let Some(count) = sampled(&BUSY) {
-                onetdns_core::warn!(event = "tftp.busy", %client, limit = self.limit, count = count, "Rejected a TFTP request because the concurrent transfer limit was reached; uploads take at most half of it");
+                onetdns_core::warn!(event = "tftp.busy", %client, transfers = transfers.len(), count = count, "Rejected a TFTP request because there is no room for another transfer");
             }
             let _ = self.sock.send_to(&error_packet(0, "Server busy"), client);
             return;
@@ -563,8 +553,8 @@ impl Server {
     /// Opens the transfer's socket, and hands opening its file to a disk thread. A refusal goes out
     /// from that socket, as the first packet of the transfer would have.
     fn start(&self, op: Op, name: String, client: SocketAddr) -> Option<Transfer<'_>> {
-        let opened = onetdns_core::listen::udp(self.transfer_bind)
-            .and_then(|sock| sock.set_nonblocking(true).map(|()| sock));
+        let opened =
+            upstream::udp_at(self.ip).and_then(|sock| sock.set_nonblocking(true).map(|()| sock));
         let sock = match opened {
             Ok(sock) => sock,
             Err(error) => {

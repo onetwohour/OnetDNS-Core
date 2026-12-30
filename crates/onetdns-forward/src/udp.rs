@@ -9,7 +9,7 @@ use onetdns_proto::Message;
 
 use crate::connect::outgoing_bind;
 use crate::deadline::{deadline_after, Resend};
-use crate::tcp_query::tcp_exchange;
+use crate::exchange::over_tcp;
 use crate::{validate_response, ForwardError};
 
 /// The EDNS UDP size advertised to upstream and authoritative servers. OPT is hop by hop (RFC
@@ -41,7 +41,7 @@ pub(crate) fn udp_exchange(
     if remaining.is_zero() {
         return Err(ForwardError::Timeout);
     }
-    tcp_exchange(upstream, wire, wire_id, request, remaining)
+    over_tcp(upstream, wire, wire_id, request, remaining)
 }
 
 /// Sends `packet` to `dest`, again each time `Resend` says so, and returns the first datagram from

@@ -1,30 +1,63 @@
-//! Sockets toward upstream servers: the servers queries are forwarded to and the authorities
-//! recursion asks. Outside input decides how many queries wait on them, so each of these sockets
-//! holds one of `limit` places, and together they cannot take the descriptors client connections,
-//! listeners and files need.
+//! Sockets that wait on another host, each on a port of its own: toward the servers queries are
+//! forwarded to, the authorities recursion asks and the targets DNSCrypt queries are relayed to,
+//! and those of TFTP transfers. Outside input decides how many there are, so each holds one of
+//! `limit` places, and whoever holds many keeps no more than it leaves for the others.
 
+mod room;
 mod sockets;
 
 use std::io::{self, IoSlice, Read, Write};
-use std::net::{SocketAddr, TcpStream, UdpSocket};
+use std::net::{IpAddr, SocketAddr, TcpStream, UdpSocket};
 use std::ops::{Deref, DerefMut};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use crate::places::{Place, Places};
 
+pub(crate) use room::bytes;
+pub use room::{Pool, Room, EXCHANGE_BYTES};
 pub use sockets::{Udp, UdpSockets};
 
 static OPEN: Places = Places::new();
 
-/// Upstream sockets the process may hold at once: a quarter of the descriptor limit, leaving the
-/// rest to client connections, listeners and files.
+static CLOSE_IDLE: OnceLock<fn() -> bool> = OnceLock::new();
+
+/// How many the process may hold now: one for each port the system can give them, taking no more
+/// descriptors than they and client connections leave for the rest.
 pub fn limit() -> usize {
-    crate::udp::descriptor_limit() / 4
+    let free = crate::udp::descriptor_limit().saturating_sub(crate::admission::client_sockets());
+    crate::udp::ephemeral_ports().min(free / 2)
+}
+
+/// How many more may open now. An owner that holds no more than this always leaves some for the
+/// others, however many owners there are.
+pub fn left() -> usize {
+    OPEN.left(limit())
+}
+
+pub(crate) fn open() -> usize {
+    OPEN.held()
+}
+
+/// Has `close_idle` called when a socket cannot open for want of a place, to close one kept only
+/// for later queries. It returns false when there is none. The first call decides.
+pub fn on_shortage(close_idle: fn() -> bool) {
+    let _ = CLOSE_IDLE.set(close_idle);
 }
 
 /// A UDP socket for queries to leave from `source`, on a random port.
 pub fn udp(source: SocketAddr) -> io::Result<Socket<UdpSocket>> {
     Socket::open(|| crate::udp::outgoing(source))
+}
+
+/// A UDP socket at a listener's `addr` for one of its peers, on a random port.
+pub fn udp_at(addr: IpAddr) -> io::Result<Socket<UdpSocket>> {
+    Socket::open(|| crate::listen::udp(SocketAddr::new(addr, 0)))
+}
+
+/// A UDP socket connected to `target`, on a random port.
+pub fn udp_to(target: SocketAddr) -> io::Result<Socket<UdpSocket>> {
+    Socket::open(|| crate::udp::connect(target))
 }
 
 /// Starts connecting to `addr`, as `crate::tcp::start_connect` does.
@@ -49,10 +82,17 @@ pub struct Socket<S> {
 }
 
 impl<S> Socket<S> {
-    /// Runs `open` in a free place. It fails with `QuotaExceeded` while no place is free, opening
-    /// nothing, and when the host has no socket to give: either way no server was asked.
-    fn open(open: impl FnOnce() -> io::Result<S>) -> io::Result<Self> {
-        Self::open_in(&OPEN, limit(), open)
+    /// Runs `open` in a free place, closing idle sockets while it takes that. It fails with
+    /// `QuotaExceeded` when no place is free, opening nothing, and when the host has no socket to
+    /// give: either way no server was asked.
+    fn open(open: impl Fn() -> io::Result<S>) -> io::Result<Self> {
+        loop {
+            match Self::open_in(&OPEN, limit(), &open) {
+                Err(error)
+                    if is_shortage(&error) && CLOSE_IDLE.get().is_some_and(|close| close()) => {}
+                opened => return opened,
+            }
+        }
     }
 
     fn open_in(
@@ -73,13 +113,26 @@ impl<S> Socket<S> {
     }
 }
 
+/// A socket that failed makes way for its replacement even when no other place is free. It closes
+/// only after the replacement opened, as [`crate::poll::Watch::follow`] needs.
 impl Socket<TcpStream> {
-    /// Starts connecting to `addr` in this socket's place and closes the socket, so a connection
-    /// that failed makes way for its replacement even when no other place is free.
+    /// Starts connecting to `addr` in this socket's place.
     pub fn reconnect(&mut self, addr: SocketAddr, source: SocketAddr) -> io::Result<()> {
         self.socket = opened(|| crate::tcp::start_connect(addr, source))?;
         Ok(())
     }
+}
+
+impl Socket<UdpSocket> {
+    /// Moves to a new socket and with it to a new port, in this one's place.
+    pub fn reopen(&mut self, source: SocketAddr) -> io::Result<()> {
+        self.socket = opened(|| crate::udp::outgoing(source))?;
+        Ok(())
+    }
+}
+
+fn is_shortage(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::QuotaExceeded
 }
 
 /// Runs `open`, telling a host out of sockets apart as `QuotaExceeded`.

@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 
 use onetdns_core::poll::Waker;
+use onetdns_core::upstream::{self, Room};
 
 type Job = Box<dyn FnOnce() + Send>;
 
@@ -16,9 +17,11 @@ pub(super) struct Disk {
     jobs: Option<Sender<Job>>,
     stopping: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
-    /// Transfers whose file work this thread does, counted by the transfers themselves. Each has
-    /// at most one job here at a time.
-    pub(super) transfers: AtomicUsize,
+    /// Transfers whose file work this thread does. Each has at most one job here at a time.
+    transfers: AtomicUsize,
+    room: Room,
+    /// How many sockets they may hold.
+    pub(super) left: fn() -> usize,
 }
 
 impl Disk {
@@ -44,7 +47,24 @@ impl Disk {
             stopping,
             thread: Some(thread),
             transfers: AtomicUsize::new(0),
+            room: Room::default(),
+            left: upstream::left,
         })
+    }
+
+    pub(super) fn has_room(&self) -> bool {
+        let transfers = self.transfers.load(Ordering::Relaxed) + 1;
+        transfers <= (self.left)() && self.room.fits(transfers)
+    }
+
+    /// Counts a transfer until it leaves.
+    pub(super) fn enter(&self) {
+        self.transfers.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn leave(&self) {
+        let transfers = self.transfers.fetch_sub(1, Ordering::Relaxed) - 1;
+        self.room.shrink(transfers);
     }
 
     /// Runs `work` on the thread. Its outcome arrives on the channel returned, which reports itself

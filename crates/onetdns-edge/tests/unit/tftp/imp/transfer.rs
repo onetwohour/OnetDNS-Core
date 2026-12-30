@@ -27,8 +27,8 @@ fn a_failed_disk_job_ends_the_transfer_with_an_error() {
             outcome.send(done).unwrap();
         }
         drop(outcome);
-        let sock = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
         let client = peer.local_addr().unwrap();
+        let sock = onetdns_core::upstream::udp_at(client.ip()).unwrap();
         let mut transfer = Transfer::new(sock, client, "boot.bin".into(), op, &disk, job);
         let going = transfer.step(false, &mut [0; 4 + BLOCK], Instant::now());
         assert!(!going, "{case}: 전송이 끝나지 않았다");

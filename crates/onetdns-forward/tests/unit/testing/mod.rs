@@ -1,18 +1,24 @@
 //! Fake upstreams over UDP, TCP, TLS and QUIC, and the queries the tests of several modules send
 //! them.
 
+use std::alloc::System;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use onetdns_core::test_alloc::Counting;
 use onetdns_core::test_sockets::udp_server;
 use onetdns_proto::{Message, Name, RData, Record, RecordType};
 
 pub(crate) mod proxy;
 pub(crate) mod quic;
+pub(crate) mod reactor;
 pub(crate) mod tls;
+
+#[global_allocator]
+static ALLOCATOR: Counting<System> = Counting(System);
 
 /// TLS-over-TCP upstream that reports its first read after the handshake, to see how the client
 /// ended the connection: PeerAlert when it sent a fatal alert, another error when it closed without

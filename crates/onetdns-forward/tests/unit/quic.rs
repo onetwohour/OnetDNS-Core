@@ -1,11 +1,13 @@
 use super::*;
 use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::channel;
 use std::thread;
 
 use onetdns_proto::RData;
 
 use crate::forwarder::Forwarder;
+use crate::opportunistic::{tickets, Encryption};
 use crate::testing::quic::{quic_upstream, slow_upstream, Act, Arrival, QuicUpstream};
 use crate::testing::{answer_for, query};
 use crate::upstream::Upstream;
@@ -90,13 +92,14 @@ fn answer_on(
     (stream, request): (u64, Message),
     clock: impl Fn() -> Instant,
 ) -> Message {
+    let limit = Instant::now() + TIMEOUT;
     loop {
         if let Some(answer) = conn.poll_answer(stream, &request, clock()) {
             return answer.map_err(|lost| lost.error).unwrap().unwrap();
         }
-        let more = poll::readable(conn.socket(), TIMEOUT).unwrap();
         let name = conn.client.protocol().name();
-        assert!(more, "{name}: 답이 오지 않았습니다");
+        assert!(Instant::now() < limit, "{name}: 답이 오지 않았습니다");
+        conn.wait(limit).unwrap();
     }
 }
 
@@ -296,10 +299,11 @@ fn a_slow_revocation_check_does_not_lengthen_the_round_trip() {
         // Driven that far behind until the check, as if the check took that long.
         conn.created -= SPENT;
         let asked = send(&mut conn, Instant::now() - SPENT);
-        while !conn.is_up() {
+        while conn.checking().is_none() {
             assert!(poll::readable(conn.socket(), TIMEOUT).unwrap());
             conn.drive(Instant::now() - SPENT, |_, _| {}).unwrap();
         }
+        assert!(!conn.is_up());
         answer_on(&mut conn, asked, Instant::now);
         let rtt = conn.rtt();
         assert!(
@@ -308,6 +312,54 @@ fn a_slow_revocation_check_does_not_lengthen_the_round_trip() {
             protocol.name()
         );
     }
+}
+
+#[test]
+fn a_connection_stands_still_while_its_server_is_checked() {
+    for protocol in PROTOCOLS {
+        let upstream = serve(protocol, answer_all);
+        let (pass, passes) = channel::<()>();
+        let passes = Mutex::new(passes);
+        crate::trust::set_revocation_hook(Box::new(move |_, _| {
+            let _ = passes.lock().unwrap().recv();
+            Ok(())
+        }));
+        let mut conn = connect(protocol, &upstream);
+        crate::trust::clear_revocation_hook();
+        let asked = send(&mut conn, Instant::now());
+        while conn.checking().is_none() {
+            assert!(poll::readable(conn.socket(), TIMEOUT).unwrap());
+            conn.drive(Instant::now(), |_, _| {}).unwrap();
+        }
+        assert_eq!(conn.wake_by(), None);
+        let elsewhere = lose(&conn);
+        conn.flush(Instant::now()).unwrap();
+        let sent = poll::readable(&elsewhere, Duration::from_millis(100)).unwrap();
+        let name = protocol.name();
+        assert!(!sent, "{name}: 확인하지 않은 서버에 패킷을 보냈습니다");
+        conn.socket().connect(upstream.addr).unwrap();
+        drop(pass);
+        answer_on(&mut conn, asked, Instant::now);
+    }
+}
+
+#[test]
+fn a_connection_starts_over_with_its_own_clock_and_pings() {
+    let upstream = serve(Protocol::Doq, answer_all);
+    let bind = outgoing_bind(upstream.addr);
+    let config = || tickets::client_config(upstream.addr, Encryption::Doq);
+    let now = Instant::now();
+    let mut conn = QuicConn::open_unauthenticated(bind, upstream.addr, config(), now).unwrap();
+    ask(&mut conn, &upstream).unwrap();
+    // As if it had been open that long, and its server silent.
+    conn.created -= Duration::from_secs(60);
+    conn.pings = (2, 1);
+    let now = Instant::now();
+    conn.reconnect(bind, upstream.addr, config(), now).unwrap();
+    assert_eq!((conn.clock(now), conn.pings), (0, (0, 0)));
+    assert_eq!(told(&upstream), (doq::NO_ERROR, None));
+    ask(&mut conn, &upstream).unwrap();
+    assert_eq!(connections(&upstream), 2);
 }
 
 #[test]

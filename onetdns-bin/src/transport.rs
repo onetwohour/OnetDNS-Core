@@ -22,7 +22,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use onetdns_config::Config;
-use onetdns_core::admission::ConnectionLimiter;
 use onetdns_core::fs::{read_regular, read_regular_text};
 use onetdns_core::MutexExt;
 use onetdns_forward::ohttp::GatewayKey;
@@ -466,8 +465,6 @@ pub(crate) struct ListenerSet {
     doh: Mutex<Vec<(String, StreamListener)>>,
     doq: Mutex<Vec<(String, StreamListener<UdpSocket>)>>,
     doh3: Mutex<Vec<(String, StreamListener<UdpSocket>)>>,
-    /// Admission shared by the connections of every transport and address.
-    connections: Arc<ConnectionLimiter>,
     dnscrypt: Mutex<Vec<dnscrypt::Listener>>,
     /// Open sockets that listeners take before binding their address.
     inherited: Mutex<SocketPool>,
@@ -642,7 +639,6 @@ impl ListenerSet {
         }
         let config = StreamConfig {
             loops,
-            connections: self.connections.clone(),
             ..Default::default()
         };
         let started = Streams::start(handler.clone(), &config)?;

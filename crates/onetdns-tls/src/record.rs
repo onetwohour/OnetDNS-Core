@@ -185,6 +185,15 @@ impl RecordReader {
         self.consumed += len;
         Ok(Some(record))
     }
+
+    /// Gives back the buffer. False when part of a record waits in it.
+    pub fn release(&mut self) -> bool {
+        let done = self.consumed == self.buf.len();
+        if done {
+            *self = Self::default();
+        }
+        done
+    }
 }
 
 #[cfg(test)]

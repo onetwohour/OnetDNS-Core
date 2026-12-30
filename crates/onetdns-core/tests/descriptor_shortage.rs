@@ -5,9 +5,10 @@
 use std::net::{Ipv4Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
+use onetdns_core::admission::{ConnectionLimiter, Socket};
 use onetdns_core::listen::ACCEPT_RETRY;
 use onetdns_core::poll::{AsSocket, Interest, PacedPoll};
-use onetdns_core::test_sockets::alone;
+use onetdns_core::test_sockets::{alone, every_upstream_place};
 use onetdns_core::udp::descriptor_limit;
 use onetdns_core::upstream;
 
@@ -23,6 +24,21 @@ fn a_wait_the_os_refuses_pauses_and_every_socket_is_tried() {
     assert!(poll.wait(too_many, Duration::from_secs(30)).is_err());
     assert!((ACCEPT_RETRY..Duration::from_secs(5)).contains(&started.elapsed()));
     assert!(poll.ready(0));
+}
+
+#[test]
+fn connections_and_upstream_sockets_leave_descriptors_for_the_rest() {
+    let _alone = alone();
+    let clients = ConnectionLimiter::of_process();
+    let connect = || clients.try_acquire(Socket::Own).ok();
+    let connections: Vec<_> = std::iter::from_fn(connect).collect();
+    assert_eq!(connections.len(), descriptor_limit() / 2);
+    let sockets = every_upstream_place();
+    assert_eq!(sockets.len(), descriptor_limit() / 4);
+
+    drop(connections);
+    let connections = std::iter::from_fn(connect).collect::<Vec<_>>();
+    assert_eq!(connections.len(), (descriptor_limit() - sockets.len()) / 2);
 }
 
 #[test]

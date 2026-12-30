@@ -58,7 +58,7 @@ fn deal_late(streams: &Streams, listener: Arc<Listener>, service: impl Service) 
 }
 
 fn limiter(max: usize) -> Arc<ConnectionLimiter> {
-    Arc::new(ConnectionLimiter::new(max, || usize::MAX))
+    Arc::new(ConnectionLimiter::new(move || max, || usize::MAX))
 }
 
 struct Client(TcpStream);
@@ -730,7 +730,7 @@ mod limit {
         const TCP: usize = 2 * CONNECTION_BYTES;
         static MEMORY: AtomicUsize = AtomicUsize::new(3 * TCP);
         let memory = || MEMORY.load(Ordering::SeqCst);
-        let connections = Arc::new(ConnectionLimiter::new(usize::MAX, memory));
+        let connections = Arc::new(ConnectionLimiter::new(|| usize::MAX, memory));
         let listener = listen(&limited(1, connections), PlainDns::new(None));
         let connect = || {
             let mut client = Client::of(&listener);

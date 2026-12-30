@@ -38,7 +38,7 @@ impl Root {
 
 impl Reactor<'_> {
     pub(super) fn settle(&mut self, r: &Recursor, idx: usize, end: SessionEnd, now: Instant) {
-        let Some(slot) = self.slots[idx].as_mut() else {
+        let Some(slot) = self.slots[idx].as_deref_mut() else {
             return;
         };
         let result = match end {
@@ -68,7 +68,7 @@ impl Reactor<'_> {
     pub(super) fn release(&mut self, idx: usize) -> Option<Slot> {
         let slot = self.slots[idx].take()?;
         self.free.push(idx);
-        Some(slot)
+        Some(*slot)
     }
 
     /// `reply` is an alias to follow or the answer. Either is validated first.
@@ -84,7 +84,7 @@ impl Reactor<'_> {
             session,
             kind: SlotKind::Root(root),
             ..
-        }) = self.slots[idx].as_mut()
+        }) = self.slots[idx].as_deref_mut()
         else {
             return;
         };
@@ -159,7 +159,7 @@ impl Reactor<'_> {
             session,
             kind: SlotKind::Root(root),
             ..
-        }) = self.slots[idx].as_mut()
+        }) = self.slots[idx].as_deref_mut()
         else {
             return;
         };

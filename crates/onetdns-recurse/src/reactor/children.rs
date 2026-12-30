@@ -44,7 +44,7 @@ impl Slot {
 
 impl Reactor<'_> {
     pub(super) fn find_address(&mut self, r: &Recursor, idx: usize, now: Instant) {
-        let Some(slot) = self.slots[idx].as_mut() else {
+        let Some(slot) = self.slots[idx].as_deref_mut() else {
             return;
         };
         if let Some(lookup) = slot.next_lookup(r, idx, now) {
@@ -60,7 +60,7 @@ impl Reactor<'_> {
             session,
             kind: SlotKind::NsAddr { aliases, ttl, .. },
             ..
-        }) = self.slots[idx].as_mut()
+        }) = self.slots[idx].as_deref_mut()
         else {
             return;
         };
@@ -93,7 +93,7 @@ impl Reactor<'_> {
                 session,
                 wait: Some(Wait::Address(wait)),
                 ..
-            }) = self.slots[parent].as_mut()
+            }) = self.slots[parent].as_deref_mut()
             {
                 wait.add(r, &session.walk, &addrs, ttl);
             }
@@ -111,7 +111,7 @@ impl Reactor<'_> {
             session,
             kind: SlotKind::Root(Root { ahead: None, .. }),
             ..
-        }) = self.slots[idx].as_mut()
+        }) = self.slots[idx].as_deref_mut()
         {
             if let Some(start) = session.next_unkeyed(r, &self.key_fetches) {
                 let fetch = self.start_key_fetch(r, idx, start, now);
@@ -131,7 +131,7 @@ impl Reactor<'_> {
         start: WalkStart,
         now: Instant,
     ) -> Option<usize> {
-        let slot = self.slots[idx].as_ref()?;
+        let slot = self.slots[idx].as_deref()?;
         let mut budget = slot.session.budget.clone();
         budget.deadline = onetdns_core::instant_after(now, r.timeout);
         let zone = start.zone.clone();
@@ -175,13 +175,13 @@ impl Reactor<'_> {
                 waiters, waiting, ..
             },
             ..
-        }) = self.slots[fetch].as_mut()
+        }) = self.slots[fetch].as_deref_mut()
         {
             self.extra -= usize::from(*waiting == 0);
             *waiting += 1;
             waiters.push(idx);
         }
-        if let Some(slot) = self.slots[idx].as_mut() {
+        if let Some(slot) = self.slots[idx].as_deref_mut() {
             self.timers.arm(idx, slot.session.budget.deadline);
             slot.wait = Some(Wait::Keys(KeyWait {
                 reply,
@@ -193,7 +193,7 @@ impl Reactor<'_> {
 
     /// The timer of a root that waits for keys. After one left from before the wait, it waits on.
     pub(super) fn end_key_wait(&mut self, r: &Recursor, idx: usize, now: Instant) {
-        let Some(slot) = self.slots[idx].as_mut() else {
+        let Some(slot) = self.slots[idx].as_deref_mut() else {
             return;
         };
         let Some(Wait::Keys(wait)) = slot.wait.take() else {
@@ -202,7 +202,7 @@ impl Reactor<'_> {
         if let Some(Slot {
             kind: SlotKind::Dnskey { waiting, .. },
             ..
-        }) = self.slots[wait.fetch].as_mut()
+        }) = self.slots[wait.fetch].as_deref_mut()
         {
             *waiting -= 1;
             self.extra += usize::from(*waiting == 0);
@@ -226,7 +226,7 @@ impl Reactor<'_> {
                     waiting,
                 },
             ..
-        }) = self.slots[idx].take()
+        }) = self.slots[idx].take().map(|slot| *slot)
         else {
             return;
         };
@@ -242,7 +242,7 @@ impl Reactor<'_> {
         let keys = keys.map(|reply| r.absorb_dnskey_response(&zone, &reply));
         let keys = Rc::new(FetchedKeys { zone, keys });
         for waiter in waiters {
-            let Some(slot) = self.slots[waiter].as_mut() else {
+            let Some(slot) = self.slots[waiter].as_deref_mut() else {
                 continue;
             };
             let waits = |wait: &mut Wait| matches!(wait, Wait::Keys(wait) if wait.fetch == idx);
@@ -265,7 +265,7 @@ impl Reactor<'_> {
     }
 
     fn root_mut(&mut self, idx: usize) -> Option<&mut Root> {
-        match &mut self.slots[idx].as_mut()?.kind {
+        match &mut self.slots[idx].as_deref_mut()?.kind {
             SlotKind::Root(root) => Some(root),
             _ => None,
         }

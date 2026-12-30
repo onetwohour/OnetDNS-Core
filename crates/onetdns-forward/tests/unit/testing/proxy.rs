@@ -137,7 +137,7 @@ fn serve(
     relay(client, upstream)
 }
 
-fn relay(client: TcpStream, upstream: TcpStream) -> io::Result<()> {
+pub(crate) fn relay(client: TcpStream, upstream: TcpStream) -> io::Result<()> {
     let mut client_read = client.try_clone()?;
     let mut upstream_write = upstream.try_clone()?;
     let forward = thread::spawn(move || {

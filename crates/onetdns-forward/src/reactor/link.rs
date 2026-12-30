@@ -3,10 +3,9 @@
 //! DoH, DoQ and DoH3 give each query a stream of its own, and DoT sends them back to back. A DoH
 //! server that takes no more streams at once gets another link.
 //!
-//! A query is queued as soon as it is asked: the link holds it until the connection has
-//! authenticated the server. No QUIC link checks certificates for revocation, so a QUIC try under a
-//! policy that does is left to the blocking path. A TLS link is made on a thread of its own, which
-//! runs the check as the blocking path does.
+//! A query is queued as soon as it is asked: the link holds it until the connection has verified
+//! the server. Checking its certificate for revocation may wait on the network, so that alone runs
+//! on a thread of its own.
 
 mod tls;
 
@@ -14,10 +13,11 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::time::Instant;
 
-use onetdns_core::poll::{AsSocket, Interest, Poller, Watch, WAITER};
+use onetdns_core::instant_after;
+use onetdns_core::poll::{AsSocket, Interest, Pipe, Poller, Watch, WAITER};
 use onetdns_proto::Message;
 
-use super::{Ask, NotAsked};
+use super::Ask;
 use crate::quic::{self, QuicConn};
 use crate::reply::Reply;
 use crate::trust::{tls_cache_scope, TlsCacheScope};
@@ -111,6 +111,21 @@ enum Conn {
 }
 
 impl Conn {
+    fn handshaking(&self) -> bool {
+        match self {
+            Conn::Quic(quic) => quic.handshaking(),
+            Conn::Tls(tls) => tls.handshaking(),
+        }
+    }
+
+    /// The end of the running revocation check. The connection's socket stays unread until then.
+    fn checking(&self) -> Option<&Pipe> {
+        match self {
+            Conn::Quic(quic) => quic.checking(),
+            Conn::Tls(tls) => tls.checking(),
+        }
+    }
+
     fn is_up(&self) -> bool {
         match self {
             Conn::Quic(quic) => quic.is_up(),
@@ -122,6 +137,13 @@ impl Conn {
         match self {
             Conn::Quic(quic) => quic.takes_queries(),
             Conn::Tls(tls) => tls.takes_queries(),
+        }
+    }
+
+    fn socket(&self) -> &dyn AsSocket {
+        match self {
+            Conn::Quic(quic) => quic.socket(),
+            Conn::Tls(tls) => tls.socket(),
         }
     }
 
@@ -138,7 +160,12 @@ struct Link {
     peer: Peer,
     /// Once it failed, why; every exchange on it was woken then to learn so.
     conn: Result<Conn, ForwardError>,
+    /// When a connection still shaking hands is given up. It has as long as a query has across all
+    /// its upstreams, whether or not one still waits, so the next can use it.
+    connect_by: Instant,
     watch: Watch,
+    /// Of the running revocation check.
+    check: Watch,
     /// The queries in flight, and the replies not yet taken, by stream: the QUIC stream, or over
     /// TLS the DNS ID the query went out with.
     streams: HashMap<u64, Stream>,
@@ -159,10 +186,9 @@ impl Link {
         ask: &Ask,
         now: Instant,
     ) -> Result<Self, ForwardError> {
+        let trust = ask.forwarder.trust_store();
         let conn = match server.protocol {
-            Protocol::Dot | Protocol::Doh => {
-                Conn::Tls(TlsConn::open(&ask.forwarder, server, scope)?)
-            }
+            Protocol::Dot | Protocol::Doh => Conn::Tls(TlsConn::open(server, scope, trust, now)?),
             Protocol::Quic(protocol) => {
                 let key = quic::Key {
                     addr: server.addr,
@@ -170,7 +196,7 @@ impl Link {
                     protocol,
                     scope,
                 };
-                Conn::Quic(QuicConn::open(key, ask.forwarder.trust_store(), now)?)
+                Conn::Quic(QuicConn::open(key, trust, now)?)
             }
         };
         Ok(Link {
@@ -181,7 +207,9 @@ impl Link {
                 scope,
             },
             conn: Ok(conn),
+            connect_by: instant_after(now, ask.forwarder.timeout()),
             watch: Watch::default(),
+            check: Watch::default(),
             streams: HashMap::new(),
             noted_connect_failure: false,
         })
@@ -215,30 +243,35 @@ impl Link {
         }
     }
 
-    /// Whether the next query could use the link: it takes queries and is up, or is a TLS link
-    /// still connecting, whose thread connects whether or not a query waits.
+    /// Whether the next query could use the link.
     fn worth_keeping(&self) -> bool {
-        self.conn.as_ref().is_ok_and(|conn| {
-            conn.takes_queries()
-                && (conn.is_up() || matches!(conn, Conn::Tls(tls) if tls.connecting()))
-        })
+        self.conn.as_ref().is_ok_and(Conn::takes_queries)
     }
 
     /// When the link has something to do though nothing arrives.
     fn wake_by(&self) -> Option<Instant> {
-        match &self.conn {
-            Ok(Conn::Quic(quic)) => quic.wake_by(),
-            // Its thread hanging up, or its socket, wakes a TLS link.
-            _ => None,
-        }
+        let conn = self.conn.as_ref().ok()?;
+        let timers = match conn {
+            Conn::Quic(quic) => quic.wake_by(),
+            Conn::Tls(_) => None,
+        };
+        let connect = conn.handshaking().then_some(self.connect_by);
+        timers.into_iter().chain(connect).min()
     }
 
     fn follow(&mut self, poller: &Poller, tag: u32, woken: &mut Vec<usize>) {
         let Ok(conn) = &self.conn else {
             return;
         };
-        let (socket, interest) = conn.polled();
-        if let Err(error) = self.watch.follow(poller, socket, interest, tag) {
+        let followed = if let Some(check) = conn.checking() {
+            let unread = self.watch.end(poller, conn.socket());
+            unread.and_then(|()| self.check.follow(poller, check, Interest::Read, tag))
+        } else {
+            self.check = Watch::default();
+            let (socket, interest) = conn.polled();
+            self.watch.follow(poller, socket, interest, tag)
+        };
+        if let Err(error) = followed {
             self.fail(ForwardError::from(error), woken);
         }
     }
@@ -301,7 +334,9 @@ impl Link {
             Conn::Quic(quic) => quic.drive(now, arrived),
             Conn::Tls(tls) => tls.drive(now, arrived),
         };
-        if let Err(error) = driven {
+        let late = conn.handshaking() && self.connect_by <= now;
+        let failed = driven.err().or(late.then_some(ForwardError::Timeout));
+        if let Some(error) = failed {
             self.fail(error, woken);
         }
     }
@@ -316,13 +351,9 @@ impl Link {
         self.conn = Err(error);
     }
 
-    /// Logs `error` as a failure to connect, if the QUIC handshake has not completed. A TLS link's
-    /// thread logs its own, as the blocking path does.
+    /// Logs `error` as a failure to connect, if the server is not verified yet.
     fn note_connect_failure(&mut self, error: &ForwardError) {
-        let Ok(Conn::Quic(quic)) = &self.conn else {
-            return;
-        };
-        if self.noted_connect_failure || quic.is_up() {
+        if self.noted_connect_failure || self.is_up() {
             return;
         }
         self.noted_connect_failure = true;
@@ -349,17 +380,17 @@ struct Sent {
 }
 
 impl Links {
-    /// Queues `ask`'s query, due by `deadline`, on a link to `server` under `scope` other than
-    /// `avoid`: one up or starting with room for it, else a new one.
+    /// Queues `ask`'s query, due by `deadline`, on a link to `server` other than `avoid`: one made
+    /// under the policy in force, up or starting, with room for it, else a new one.
     fn send(
         &mut self,
         server: LinkServer<'_>,
-        scope: TlsCacheScope,
         ask: &Ask,
         now: Instant,
         deadline: Instant,
         avoid: Option<usize>,
     ) -> Result<Sent, ForwardError> {
+        let scope = tls_cache_scope(ask.forwarder.trust_store());
         for index in (0..self.links.len()).filter(|&index| avoid != Some(index)) {
             let Some(link) = self.links[index].as_mut().filter(|link| {
                 link.peer.scope == scope && link.reaches(server) && link.takes(ask.query.wire.len())
@@ -507,8 +538,8 @@ impl Links {
     }
 
     /// Drops the links no query uses that the next one could not use either: failed, closed, going
-    /// away, idle too long, or never up and not connecting. Dropping one tells its server. The rest
-    /// stay watched, idle ones too, so those hear their server close them.
+    /// away, or idle too long. Dropping one tells its server. The rest stay watched, idle ones too,
+    /// so those hear their server close them.
     pub(super) fn settle(&mut self, poller: &Poller) {
         for (index, slot) in self.links.iter_mut().enumerate() {
             match slot {
@@ -526,9 +557,6 @@ pub(super) struct LinkTry {
     /// None once the reply is taken or the try left.
     stream: Option<u64>,
     protocol: Protocol,
-    /// The policy the try started under. It is asked again only under that one: a policy since
-    /// may check what no QUIC link does.
-    scope: TlsCacheScope,
     /// The link was up when the query joined it. A connection kept idle may have died unnoticed,
     /// so when it fails the query is asked once more on a new one.
     reused: bool,
@@ -542,26 +570,19 @@ pub(super) struct LinkTry {
 }
 
 impl LinkTry {
-    /// Elsewhere when the try would go over QUIC and the policy in force checks certificates for
-    /// revocation.
     pub(super) fn start(
         upstream: &Upstream,
         ask: &Ask,
         deadline: Instant,
         links: &mut Links,
         now: Instant,
-    ) -> Result<Self, NotAsked> {
+    ) -> Result<Self, ForwardError> {
         let server = LinkServer::of(upstream).ok_or(ForwardError::NoUpstream)?;
-        let scope = tls_cache_scope(ask.forwarder.trust_store());
-        if matches!(server.protocol, Protocol::Quic(_)) && scope.checks_revocation() {
-            return Err(NotAsked::Elsewhere);
-        }
-        let sent = links.send(server, scope, ask, now, deadline, None)?;
+        let sent = links.send(server, ask, now, deadline, None)?;
         Ok(LinkTry {
             link: sent.link,
             stream: Some(sent.stream),
             protocol: server.protocol,
-            scope,
             reused: sent.reused,
             retried: false,
             sent: now,
@@ -609,10 +630,7 @@ impl LinkTry {
             }
             Err(lost) => lost,
         };
-        let retry = lost.asks_again(self.reused)
-            && !self.retried
-            && now < deadline
-            && tls_cache_scope(ask.forwarder.trust_store()) == self.scope;
+        let retry = lost.asks_again(self.reused) && !self.retried && now < deadline;
         let Some(server) = LinkServer::of(upstream).filter(|_| retry) else {
             return Some(Err(lost.error));
         };
@@ -623,7 +641,7 @@ impl LinkTry {
             "Could not reuse the existing connection; retrying on a new one"
         );
         self.retried = true;
-        match links.send(server, self.scope, ask, now, deadline, Some(self.link)) {
+        match links.send(server, ask, now, deadline, Some(self.link)) {
             Ok(sent) => {
                 self.link = sent.link;
                 self.stream = Some(sent.stream);
@@ -643,3 +661,7 @@ impl LinkTry {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/reactor/link.rs"]
+mod tests;

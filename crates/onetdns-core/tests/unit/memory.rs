@@ -330,6 +330,7 @@ fn the_holders_together_keep_at_most_half() {
         ExtraWorkers,
         SharedCacheWrites,
         OpenConnections,
+        Exchanges,
         Connections,
         ControlRequests,
         DohRequests,

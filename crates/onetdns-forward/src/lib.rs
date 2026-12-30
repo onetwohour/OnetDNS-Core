@@ -1,12 +1,11 @@
 //! Forwarding to upstreams over plain and encrypted transports. Each transport has its own module
 //! (doh, dot, quic for DoQ and DoH3); forwarder picks upstreams and fails over, reactor does the
-//! same for many queries on one thread, and authority asks authoritative servers for the recursive
-//! resolver.
+//! same for many queries on one thread, and exchange asks one server over a connection, for the
+//! recursive resolver too.
 //!
 //! Never pass an upstream's AD bit through: that would vouch to clients for DNSSEC authenticity
 //! this server did not check.
 
-mod authority;
 mod bootstrap;
 mod classify;
 mod connect;
@@ -14,7 +13,9 @@ mod deadline;
 mod dnscrypt;
 mod doh;
 mod dot;
+mod exchange;
 mod forwarder;
+mod framing;
 mod idle;
 pub mod odoh;
 pub mod ohttp;
@@ -25,7 +26,7 @@ mod reply;
 mod socks5;
 mod source;
 mod stats;
-mod tcp_query;
+mod stream;
 #[cfg(test)]
 #[path = "../tests/unit/testing/mod.rs"]
 mod testing;
@@ -33,10 +34,10 @@ mod trust;
 mod udp;
 mod upstream;
 
-pub use authority::AuthorityExchange;
 pub use bootstrap::resolve_via_bootstrap;
 pub use connect::{outgoing_bind, set_query_source, trial_query_source, TrialSource};
 pub use deadline::Resend;
+pub use exchange::ConnectionExchange;
 pub use forwarder::{Forwarder, Strategy};
 pub use onetdns_proto::Message;
 pub use onetdns_tls::TrustStore;
@@ -53,18 +54,8 @@ pub use upstream::{Endpoint, Transport, Upstream};
 
 use std::cell::RefCell;
 use std::io::ErrorKind;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use onetdns_proto::{RecordType, Writer};
-
-/// Counts one more, unless `count` is already at `max`.
-fn reserve_within(count: &AtomicUsize, max: usize) -> bool {
-    count
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-            (n < max).then_some(n + 1)
-        })
-        .is_ok()
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ForwardError {

@@ -78,7 +78,7 @@ fn driven_by(service: impl Service, test: impl FnOnce(Driven<'_, '_>)) {
     let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
     let (stream, peer) = listener.accept().unwrap();
     let now = Now::read();
-    let connections = Arc::new(ConnectionLimiter::new(1, || usize::MAX));
+    let connections = Arc::new(ConnectionLimiter::new(|| 1, || usize::MAX));
     let session = service.open(peer).unwrap();
     let [open, left] = [(); 2].map(|()| mpsc::channel().0);
     let listener = Listener::new(service.transport(), service.idle_timeout(), open, left);

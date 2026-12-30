@@ -222,7 +222,7 @@ fn partial_listener_failure_releases_previously_bound_port() {
 /// RFC 9539 resolvers ask authoritative servers on DoT and DoQ without checking the
 /// certificate; zones served here must answer there as they do over Do53.
 fn local_zones_answer_opportunistic_dot_and_doq() {
-    use onetdns_forward::{AuthorityExchange, EncryptedRoute, Encryption};
+    use onetdns_forward::{ConnectionExchange, EncryptedRoute, Encryption};
     use onetdns_proto::{Message, Name, RData, RecordType};
 
     let dir = ScratchDir::new();
@@ -263,8 +263,7 @@ fn local_zones_answer_opportunistic_dot_and_doq() {
             endpoint,
             encryption,
         };
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let response = AuthorityExchange::encrypted(route, &query, deadline)
+        let response = ConnectionExchange::encrypted(route, &query, Duration::from_secs(5))
             .and_then(|exchange| exchange.run(&query))
             .unwrap_or_else(|error| panic!("{encryption:?}: {error:?}"));
         assert!(response.header.authoritative, "{encryption:?}");

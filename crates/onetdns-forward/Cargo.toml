@@ -19,7 +19,7 @@ libc.workspace = true
 
 [dev-dependencies]
 onetdns-http2 = { workspace = true, features = ["test-server"] }
-onetdns-core = { workspace = true, features = ["test-sockets"] }
+onetdns-core = { workspace = true, features = ["test-alloc", "test-sockets"] }
 onetdns-runtime.workspace = true
 rcgen = "0.13"
 

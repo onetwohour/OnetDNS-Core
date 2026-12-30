@@ -21,9 +21,13 @@ impl Places {
             .map(|_| Place(self))
     }
 
+    pub fn held(&self) -> usize {
+        self.0.load(Ordering::Relaxed)
+    }
+
     /// How many of `limit` places no one holds.
     pub fn left(&self, limit: usize) -> usize {
-        limit.saturating_sub(self.0.load(Ordering::Relaxed))
+        limit.saturating_sub(self.held())
     }
 }
 

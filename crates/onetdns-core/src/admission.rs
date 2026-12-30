@@ -1,23 +1,23 @@
 use std::net::{IpAddr, Ipv6Addr};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use crate::memory::{Budget, Holder, Share};
+use crate::{udp, upstream};
 
 /// The most a connection that asks nothing takes in this process, whatever it speaks. The kernel
 /// takes about as much for a socket of its own.
 pub const CONNECTION_BYTES: usize = 4 << 10;
 
+type Limit = Box<dyn Fn() -> usize + Send + Sync>;
+
 /// Client connections open at once over every transport of a process that keeps them, and the
 /// memory for what they bring.
-#[derive(Debug)]
 pub struct ConnectionLimiter {
-    /// How many may have a socket of their own. Each of those holds a descriptor, so by default
-    /// they may take half the descriptor limit and leave the rest to upstream sockets, listeners
-    /// and files.
-    max_sockets: usize,
+    /// How many may have a socket of their own now.
+    max_sockets: Limit,
     /// Bytes they may take now.
-    memory: fn() -> usize,
+    memory: Limit,
     /// Bytes they take, in units of `CONNECTION_BYTES`.
     taken: AtomicUsize,
     sockets: AtomicUsize,
@@ -55,33 +55,28 @@ pub struct ConnectionGuard {
     socket: Socket,
 }
 
-impl Default for ConnectionLimiter {
-    fn default() -> Self {
-        Self {
-            contents: Holder::Connections.budget().clone(),
-            ..Self::new(crate::udp::descriptor_limit() / 2, memory)
-        }
-    }
+/// The connections of every listener in this process.
+static CLIENTS: OnceLock<Arc<ConnectionLimiter>> = OnceLock::new();
+
+/// Descriptors the clients' connections hold.
+pub(crate) fn client_sockets() -> usize {
+    let sockets = |clients: &Arc<ConnectionLimiter>| clients.sockets.load(Ordering::Relaxed);
+    CLIENTS.get().map_or(0, sockets)
 }
 
-/// What connections may take now: their own part, and what the holders that count their bytes
-/// leave of theirs. A holder that comes to need its part gets it back, for a connection can close
-/// at any time.
+/// Bytes the clients' connections take.
+pub(crate) fn client_bytes() -> usize {
+    let taken = |clients: &Arc<ConnectionLimiter>| clients.taken.load(Ordering::Relaxed);
+    CLIENTS.get().map_or(0, taken) * CONNECTION_BYTES
+}
+
+/// As many as they leave for upstream sockets, listeners and files.
+fn sockets() -> usize {
+    udp::descriptor_limit().saturating_sub(upstream::open()) / 2
+}
+
 fn memory() -> usize {
-    use Holder::{
-        Connections, ControlRequests, DohRequests, HandshakeMessages, OpenConnections,
-        QueryLogWrites, UpstreamResponses,
-    };
-    let lenders = [
-        Connections,
-        ControlRequests,
-        DohRequests,
-        UpstreamResponses,
-        HandshakeMessages,
-        QueryLogWrites,
-    ];
-    let lent = lenders.iter().map(|holder| holder.budget().unused());
-    OpenConnections.bytes() + lent.sum::<usize>()
+    Holder::OpenConnections.with_lent(Holder::Exchanges, upstream::bytes())
 }
 
 /// Adds `more` to `count`, unless that takes it past `limit`.
@@ -93,10 +88,23 @@ fn take(count: &AtomicUsize, more: usize, limit: usize) -> bool {
 }
 
 impl ConnectionLimiter {
-    pub fn new(max_sockets: usize, memory: fn() -> usize) -> Self {
+    /// The limiter every listener of this process shares.
+    pub fn of_process() -> &'static Arc<Self> {
+        CLIENTS.get_or_init(|| {
+            Arc::new(Self {
+                contents: Holder::Connections.budget().clone(),
+                ..Self::new(sockets, memory)
+            })
+        })
+    }
+
+    pub fn new(
+        max_sockets: impl Fn() -> usize + Send + Sync + 'static,
+        memory: impl Fn() -> usize + Send + Sync + 'static,
+    ) -> Self {
         Self {
-            max_sockets,
-            memory,
+            max_sockets: Box::new(max_sockets),
+            memory: Box::new(memory),
             taken: AtomicUsize::new(0),
             sockets: AtomicUsize::new(0),
             contents: Arc::new(Budget::new(Holder::Connections.bytes())),
@@ -114,7 +122,7 @@ impl ConnectionLimiter {
 
     /// Refused at a limit, where a connection that closes can still pass its place on.
     pub fn try_acquire(self: &Arc<Self>, socket: Socket) -> Result<ConnectionGuard, Lack> {
-        if socket == Socket::Own && !take(&self.sockets, 1, self.max_sockets) {
+        if socket == Socket::Own && !take(&self.sockets, 1, (self.max_sockets)()) {
             return Err(Lack::Descriptors);
         }
         if !take(&self.taken, socket.units(), self.room()) {
@@ -142,7 +150,9 @@ impl ConnectionGuard {
     pub fn pass_on(mut self, socket: Socket) -> Option<Self> {
         let limiter = &self.limiter;
         match (self.socket, socket) {
-            (Socket::Shared, Socket::Own) if !take(&limiter.sockets, 1, limiter.max_sockets) => {
+            (Socket::Shared, Socket::Own)
+                if !take(&limiter.sockets, 1, (limiter.max_sockets)()) =>
+            {
                 return None;
             }
             (Socket::Own, Socket::Shared) => {

@@ -14,7 +14,7 @@ fn by_hand(test: impl for<'a> FnOnce(&mut Loop<'a>, &mut Engine<'a>, &Inbox)) {
         at: 0,
         inboxes: Arc::new([inbox.clone()]),
         handler: handler.clone(),
-        connections: Arc::new(ConnectionLimiter::new(1, || usize::MAX)),
+        connections: Arc::new(ConnectionLimiter::new(|| 1, || usize::MAX)),
     };
     let poller = Poller::new().unwrap();
     let resolve = Resolve {

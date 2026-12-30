@@ -578,6 +578,27 @@ mod opportunistic_encryption {
     }
 
     #[test]
+    /// A zone may name anyone's address, and the first DoQ packet is many times what made it go
+    /// out.
+    fn a_server_that_has_not_answered_gets_no_doq_packet() {
+        let named = Ipv4Addr::new(127, 0, 0, 155);
+        let (answering, _) = plain_server(Ipv4Addr::new(127, 0, 0, 156));
+        let silent = onetdns_core::udp::bind((named, 0)).unwrap();
+        let doq = onetdns_core::udp::bind((named, 0)).unwrap();
+        doq.set_nonblocking(true).unwrap();
+        let dot = DotServer::start(named);
+        let doq_port = doq.local_addr().unwrap().port();
+        let encryption = OpportunisticEncryption::with_ports(dot.port, doq_port);
+        let rec = recursor(vec![answering, silent.local_addr().unwrap()], encryption);
+        ask(&rec, "host").unwrap();
+        assert!(wait_until(PROBED, || dot.asked() > 0));
+        assert!(
+            doq.recv_from(&mut [0; 2048]).is_err(),
+            "답한 적 없는 서버에 DoQ 패킷을 보냈습니다"
+        );
+    }
+
+    #[test]
     /// Of a zone's two servers only the second offers DoT. The plaintext answer from the first
     /// starts probes of both, and from then on the zone is asked over DoT and not in plaintext.
     fn a_zone_is_asked_over_the_server_that_offers_encryption() {

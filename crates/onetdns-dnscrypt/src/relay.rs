@@ -4,7 +4,6 @@
 //! go out, only to targets the operator allows, and only a reply to that packet, no larger than it,
 //! comes back.
 
-use std::collections::VecDeque;
 use std::io::{self, ErrorKind};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::sync::atomic::{fence, AtomicBool, AtomicUsize, Ordering};
@@ -12,7 +11,11 @@ use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use onetdns_core::poll::{AsSocket, Interest, PollSet, Waker};
+use onetdns_core::isolation::catch_request;
+use onetdns_core::listen::ACCEPT_RETRY;
+use onetdns_core::poll::{Interest, Poller, Waker, Watch, WAITER};
+use onetdns_core::timers::Timers;
+use onetdns_core::upstream::{self, Room, Socket};
 
 use crate::{read_qname, CLIENT_MAGIC_LEN, RESOLVER_MAGIC};
 
@@ -60,21 +63,35 @@ pub fn wrap(target: SocketAddr, packet: &[u8]) -> Vec<u8> {
 
 pub struct Relay {
     allow_target: Box<dyn Fn(SocketAddr) -> bool + Send + Sync>,
-    queue: Sender<Waiting>,
-    /// Queries handed to the relay thread and not yet taken, counted in before their sockets open.
-    queued: Arc<AtomicUsize>,
-    /// The most sockets the queue may hold, and the relay thread may wait on.
-    limit: usize,
-    waker: Arc<Waker>,
-    /// Set while the relay thread waits, so only a query handed over then wakes it.
-    parked: Arc<AtomicBool>,
+    queue: Sender<Query>,
+    shared: Arc<Shared>,
+}
+
+/// What a relay shares with its thread.
+struct Shared {
+    waker: Waker,
+    /// Set while the thread waits, so only a query handed over then wakes it.
+    parked: AtomicBool,
+    /// Queries handed over and not yet taken, counted in before their sockets open.
+    queued: AtomicUsize,
+    /// Half of it for the queries handed over, half for those the thread waits on.
+    room: Room,
+    /// How many sockets each half may hold.
+    left: fn() -> usize,
+}
+
+impl Shared {
+    /// Whether one of the halves may hold `queries`.
+    fn fits(&self, queries: usize) -> bool {
+        queries <= (self.left)() && self.room.fits(2 * queries)
+    }
 }
 
 impl Drop for Relay {
     /// Closes the queue, and wakes the relay thread to find it closed and end.
     fn drop(&mut self) {
         self.queue = mpsc::channel().0;
-        self.waker.wake();
+        self.shared.waker.wake();
     }
 }
 
@@ -104,25 +121,11 @@ enum Heard {
 }
 
 /// A relayed UDP query whose answer the relay thread waits for.
-struct Waiting {
-    socket: UdpSocket,
+struct Query {
+    socket: Socket<UdpSocket>,
     forward: Forward,
     deadline: Instant,
-    reply: Option<Box<dyn FnOnce(&[u8]) + Send>>,
-}
-
-/// The relay thread's end of the queue.
-struct Handed {
-    queries: Receiver<Waiting>,
-    queued: Arc<AtomicUsize>,
-}
-
-impl Handed {
-    fn take(&self) -> Result<Waiting, TryRecvError> {
-        let query = self.queries.try_recv()?;
-        self.queued.fetch_sub(1, Ordering::Relaxed);
-        Ok(query)
-    }
+    reply: Box<dyn FnOnce(&[u8]) + Send>,
 }
 
 impl Relay {
@@ -130,34 +133,33 @@ impl Relay {
     pub fn new(
         allow_target: impl Fn(SocketAddr) -> bool + Send + Sync + 'static,
     ) -> io::Result<Self> {
-        Self::start(allow_target, socket_limit())
+        Self::start(allow_target, upstream::left, Room::default())
     }
 
     fn start(
         allow_target: impl Fn(SocketAddr) -> bool + Send + Sync + 'static,
-        limit: usize,
+        left: fn() -> usize,
+        room: Room,
     ) -> io::Result<Self> {
-        let waker = Arc::new(Waker::new()?);
-        // `queued` bounds it; a bounded channel would allocate all `limit` slots up front.
+        let shared = Arc::new(Shared {
+            waker: Waker::new()?,
+            parked: AtomicBool::new(false),
+            queued: AtomicUsize::new(0),
+            room,
+            left,
+        });
         let (queue, queries) = mpsc::channel();
-        let queued = Arc::new(AtomicUsize::new(0));
-        let handed = Handed {
-            queries,
-            queued: queued.clone(),
-        };
-        let parked = Arc::new(AtomicBool::new(false));
-        let (woken, thread_parked) = (waker.clone(), parked.clone());
+        let (started, start) = mpsc::channel();
+        let thread_shared = shared.clone();
         std::thread::Builder::new()
             .name("dnscrypt-relay".into())
             .stack_size(RELAY_STACK_BYTES)
-            .spawn(move || wait_for_answers(&handed, &woken, &thread_parked, limit))?;
+            .spawn(move || wait_for_answers(&queries, &thread_shared, &started))?;
+        start.recv().map_err(io::Error::other)??;
         Ok(Relay {
             allow_target: Box::new(allow_target),
             queue,
-            queued,
-            limit,
-            waker,
-            parked,
+            shared,
         })
     }
 
@@ -180,143 +182,212 @@ impl Relay {
     /// Sends the packet on and leaves the wait to the relay thread, which passes the answer to
     /// `reply`. No answer drops `reply`: at once when that thread has fallen behind.
     pub fn send(&self, forward: Forward, reply: impl FnOnce(&[u8]) + Send + 'static) {
-        let room = self
-            .queued
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |queued| {
-                (queued < self.limit).then_some(queued + 1)
-            });
-        if room.is_err() {
+        let shared = &*self.shared;
+        if !shared.fits(shared.queued.fetch_add(1, Ordering::Relaxed) + 1) {
+            shared.queued.fetch_sub(1, Ordering::Relaxed);
             onetdns_core::debug!(event = "dnscrypt.relay_busy", target = %forward.target, "The relay thread has fallen behind; dropped this relayed DNSCrypt query");
             return;
         }
-        let sent = forward.open().filter(|socket| {
-            socket.set_nonblocking(true).is_ok() && socket.send(&forward.packet).is_ok()
+        let handed = forward.open().is_ok_and(|socket| {
+            let query = Query {
+                socket,
+                forward,
+                deadline: Instant::now() + RELAY_TIMEOUT,
+                reply: Box::new(reply),
+            };
+            self.queue.send(query).is_ok()
         });
-        let Some(socket) = sent else {
-            self.queued.fetch_sub(1, Ordering::Relaxed);
-            return;
-        };
-        let query = Waiting {
-            socket,
-            forward,
-            deadline: Instant::now() + RELAY_TIMEOUT,
-            reply: Some(Box::new(reply)),
-        };
-        if self.queue.send(query).is_err() {
-            self.queued.fetch_sub(1, Ordering::Relaxed);
+        if !handed {
+            shared.queued.fetch_sub(1, Ordering::Relaxed);
             return;
         }
         // Pairs with the fence in `wait_for_answers`: this sees the thread parked, or the thread
         // sees the query.
         fence(Ordering::SeqCst);
-        if self.parked.load(Ordering::Relaxed) && self.parked.swap(false, Ordering::Relaxed) {
-            self.waker.wake();
+        if shared.parked.load(Ordering::Relaxed) && shared.parked.swap(false, Ordering::Relaxed) {
+            shared.waker.wake();
         }
     }
 }
 
-/// Each query holds a socket from before it is handed over until it is done, so the queue and the
-/// relay thread's table get half each of an eighth of the descriptor limit. The forward socket
-/// pool takes a quarter.
-fn socket_limit() -> usize {
-    (onetdns_core::udp::descriptor_limit() / 16).max(1)
+/// The relay thread.
+fn wait_for_answers(handed: &Receiver<Query>, shared: &Shared, started: &Sender<io::Result<()>>) {
+    let mut woken = Watch::default();
+    let poller = Poller::new().and_then(|poller| {
+        woken.follow(&poller, shared.waker.socket(), Interest::Read, WAITER)?;
+        Ok(poller)
+    });
+    let mut table = match poller {
+        Ok(poller) => Table::new(shared, poller),
+        Err(error) => {
+            let _ = started.send(Err(error));
+            return;
+        }
+    };
+    let _ = started.send(Ok(()));
+    let mut ready = Vec::new();
+    let mut buf = vec![0u8; MAX_PACKET + 1];
+    while table.take(handed) {
+        shared.parked.store(true, Ordering::Relaxed);
+        // Pairs with the fence in `Relay::send`.
+        fence(Ordering::SeqCst);
+        if !table.take(handed) {
+            return;
+        }
+        let due = table.timers.next_due();
+        let wait = due.map(|at| at.saturating_duration_since(Instant::now()));
+        let waited = table.poller.wait(&mut ready, wait);
+        shared.parked.store(false, Ordering::Relaxed);
+        if waited.is_err() {
+            std::thread::sleep(ACCEPT_RETRY);
+        }
+        for event in &ready {
+            if event.tag == WAITER {
+                shared.waker.clear();
+            } else {
+                let _ = catch_request(|| table.on_ready(event.tag as usize, &mut buf));
+            }
+        }
+        table.expire(Instant::now());
+        let queued = shared.queued.load(Ordering::Relaxed);
+        shared.room.shrink(2 * table.len().max(queued));
+    }
 }
 
-/// The relay thread. When the table is full, the query that has waited longest gives way.
-fn wait_for_answers(handed: &Handed, waker: &Waker, parked: &AtomicBool, limit: usize) {
-    let mut waiting = VecDeque::new();
-    let mut set = PollSet::default();
-    let mut buf = vec![0u8; MAX_PACKET + 1];
-    let admit = |waiting: &mut VecDeque<Waiting>, query| {
-        if waiting.len() >= limit && waiting.pop_front().is_some() {
+/// The queries the relay thread waits on.
+struct Table<'a> {
+    shared: &'a Shared,
+    poller: Poller,
+    /// Each query's slot tags its socket.
+    slots: Vec<Option<Box<(Watch, Query)>>>,
+    free: Vec<usize>,
+    timers: Timers,
+}
+
+impl<'a> Table<'a> {
+    fn new(shared: &'a Shared, poller: Poller) -> Self {
+        Self {
+            shared,
+            poller,
+            slots: Vec::new(),
+            free: Vec::new(),
+            timers: Timers::default(),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.slots.len() - self.free.len()
+    }
+
+    /// Takes the queries handed over; false once the relay is gone.
+    fn take(&mut self, handed: &Receiver<Query>) -> bool {
+        loop {
+            match handed.try_recv() {
+                Ok(query) => {
+                    self.shared.queued.fetch_sub(1, Ordering::Relaxed);
+                    self.admit(query);
+                }
+                Err(error) => return error == TryRecvError::Empty,
+            }
+        }
+    }
+
+    /// When no more fit, the query that has waited longest gives way.
+    fn admit(&mut self, query: Query) {
+        while !self.shared.fits(self.len() + 1) && self.give_up_one() {
             onetdns_core::debug!(
                 event = "dnscrypt.relay_full",
                 "Too many relayed DNSCrypt queries are waiting; gave up the one waiting longest"
             );
         }
-        waiting.push_back(query);
-    };
-    loop {
-        loop {
-            match handed.take() {
-                Ok(query) => admit(&mut waiting, query),
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => return,
-            }
-        }
-        let now = Instant::now();
-        waiting.retain(|query| query.deadline > now);
-        parked.store(true, Ordering::Relaxed);
-        // Pairs with the fence in `Relay::send`.
-        fence(Ordering::SeqCst);
-        match handed.take() {
-            Ok(query) => {
-                parked.store(false, Ordering::Relaxed);
-                admit(&mut waiting, query);
-                continue;
-            }
-            Err(TryRecvError::Empty) => {}
-            Err(TryRecvError::Disconnected) => return,
-        }
-        let timeout = waiting
-            .iter()
-            .map(|query| query.deadline)
-            .min()
-            .map_or(Duration::MAX, |deadline| {
-                deadline.saturating_duration_since(now)
-            });
-        let queries = waiting.iter().map(|query| &query.socket as &dyn AsSocket);
-        let sockets = std::iter::once(waker.socket() as &dyn AsSocket)
-            .chain(queries)
-            .map(|socket| (socket, Interest::Read));
-        let waited = set.wait(sockets, timeout);
-        parked.store(false, Ordering::Relaxed);
-        if waited.is_err() {
-            continue;
-        }
-        if set.ready(0) {
-            waker.clear();
-        }
-        let mut index = 0;
-        let _ = onetdns_core::isolation::catch_request(|| {
-            waiting.retain_mut(|query| {
-                index += 1;
-                !(set.ready(index) && query.read(&mut buf))
-            });
+        let slot = self.free.pop().unwrap_or_else(|| {
+            self.slots.push(None);
+            self.slots.len() - 1
         });
+        let mut watch = Watch::default();
+        let tag = slot as u32;
+        match watch.follow(&self.poller, &*query.socket, Interest::Read, tag) {
+            Ok(()) => {
+                self.timers.arm(slot, query.deadline);
+                self.slots[slot] = Some(Box::new((watch, query)));
+            }
+            Err(_) => self.free.push(slot),
+        }
+    }
+
+    fn give_up_one(&mut self) -> bool {
+        while let Some(at) = self.timers.next_due() {
+            if let Some(slot) = self.overdue(at) {
+                self.remove(slot);
+                return true;
+            }
+        }
+        false
+    }
+
+    fn expire(&mut self, now: Instant) {
+        while let Some(slot) = self.overdue(now) {
+            self.remove(slot);
+        }
+    }
+
+    fn overdue(&mut self, now: Instant) -> Option<usize> {
+        while let Some(slot) = self.timers.due(now) {
+            match self.slots[slot].as_deref() {
+                Some((_, query)) if query.deadline <= now => return Some(slot),
+                // Its last query left this wake-up.
+                Some((_, query)) => self.timers.arm(slot, query.deadline),
+                None => {}
+            }
+        }
+        None
+    }
+
+    fn remove(&mut self, slot: usize) -> Option<Query> {
+        let (_, query) = *self.slots[slot].take()?;
+        self.free.push(slot);
+        Some(query)
+    }
+
+    fn on_ready(&mut self, slot: usize, buf: &mut [u8]) {
+        let Some(Some(waiting)) = self.slots.get(slot) else {
+            return;
+        };
+        let heard = waiting.1.read(buf);
+        if matches!(heard, Heard::Nothing) {
+            return;
+        }
+        let ended = self.remove(slot);
+        if let (Heard::Answer(len), Some(query)) = (heard, ended) {
+            (query.reply)(&buf[..len]);
+        }
     }
 }
 
-impl Waiting {
-    /// True once the exchange is over: answered, or refused by the target.
-    fn read(&mut self, buf: &mut [u8]) -> bool {
+impl Query {
+    fn read(&self, buf: &mut [u8]) -> Heard {
         // One byte more than the query, so a larger answer shows as such.
         let room = self.forward.packet.len() + 1;
         for _ in 0..READS_PER_WAKE {
             let received = self.socket.recv(&mut buf[..room]);
             match self.forward.hear(received, buf) {
-                Heard::Answer(len) => {
-                    if let Some(reply) = self.reply.take() {
-                        reply(&buf[..len]);
-                    }
-                    return true;
-                }
-                Heard::Refused => return true,
-                Heard::Nothing => return false,
                 Heard::Other => {}
+                heard => return heard,
             }
         }
-        false
+        Heard::Nothing
     }
 }
 
 impl Forward {
-    /// A new socket on an ephemeral port, connected to the target so the kernel drops datagrams
-    /// from anywhere else.
-    fn open(&self) -> Option<UdpSocket> {
-        let socket = onetdns_core::udp::connect(self.target).ok()?;
+    /// Sends the packet from a socket connected to the target, so the kernel drops datagrams from
+    /// anywhere else.
+    fn open(&self) -> io::Result<Socket<UdpSocket>> {
+        let socket = upstream::udp_to(self.target)?;
         onetdns_core::udp::allow_fragmentation(&socket);
-        Some(socket)
+        socket.set_nonblocking(true)?;
+        socket.send(&self.packet)?;
+        Ok(socket)
     }
 
     fn hear(&self, received: io::Result<usize>, buf: &[u8]) -> Heard {

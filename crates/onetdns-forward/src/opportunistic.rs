@@ -1,26 +1,23 @@
 //! Opportunistic encryption to authoritative servers (RFC 9539). A server is asked over DoT or DoQ
-//! only after a probe got an answer that way; until then, and whenever encryption fails, it is asked
-//! in plaintext. The certificate is not checked, so this hides queries from passive observers but
-//! not from an attacker on the path.
+//! only after a probe got an answer that way; until then, and whenever encryption fails, it is
+//! asked in plaintext. The certificate is not checked, so this hides queries from passive observers
+//! but not from an attacker on the path.
+
+mod probe;
+pub(crate) mod tickets;
 
 use std::collections::hash_map::RandomState;
 use std::hash::{Hash, Hasher};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::{MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use onetdns_core::{BoundedMap, Sharded};
 use onetdns_proto::Message;
-use onetdns_tls::{
-    client_handshake, ClientConfig, InsecureVerifier, KeyExchangePolicy, TlsSession,
-};
 
-use crate::authority::server_table_bytes;
-use crate::dot::{self, DotConn};
-use crate::idle::SharedIdle;
-use crate::quic::QuicConn;
-use crate::{with_query_wire, ForwardError};
+use crate::idle::server_table_bytes;
+use crate::ForwardError;
+use probe::Probe;
 
 /// How long an answer over encryption keeps a server on the encrypted path (RFC 9539 default).
 const PERSISTENCE: Duration = Duration::from_secs(3 * 24 * 60 * 60);
@@ -31,12 +28,6 @@ const DAMPING: Duration = Duration::from_secs(24 * 60 * 60);
 /// The RFC 9539 default. A query's own exchange usually has less; a timeout there only drops a
 /// success, so a probe with this timeout decides.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(4);
-
-/// Each probe is a thread holding a socket for up to `PROBE_TIMEOUT` per encryption it tries.
-const MAX_PROBES: usize = 16;
-
-/// Each new connection uses one, and the pool keeps this many connections to a server.
-const TICKETS_PER_SERVER: usize = crate::idle::IDLE_PER_SERVER;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Encryption {
@@ -59,17 +50,11 @@ impl Encryption {
         }
     }
 
+    /// Also its ALPN.
     pub fn name(self) -> &'static str {
         match self {
             Encryption::Dot => "dot",
             Encryption::Doq => "doq",
-        }
-    }
-
-    fn alpn(self) -> &'static [u8] {
-        match self {
-            Encryption::Dot => b"dot",
-            Encryption::Doq => b"doq",
         }
     }
 }
@@ -101,40 +86,50 @@ impl OpportunisticEncryption {
         Self { dot_port, doq_port }
     }
 
-    fn keys(self, server: IpAddr) -> [Key; 2] {
-        Encryption::ALL.map(|encryption| {
-            let port = match encryption {
-                Encryption::Dot => self.dot_port,
-                Encryption::Doq => self.doq_port,
-            };
-            (SocketAddr::new(server, port), encryption)
-        })
+    fn endpoints(self, server: IpAddr, answered: bool) -> Endpoints {
+        Endpoints {
+            keys: Encryption::ALL.map(|encryption| {
+                let port = match encryption {
+                    Encryption::Dot => self.dot_port,
+                    Encryption::Doq => self.doq_port,
+                };
+                (SocketAddr::new(server, port), encryption)
+            }),
+            hash: memory().hash(&server),
+            answered,
+        }
     }
 
     /// Some while the server's last answer over DoT or DoQ is recent.
     pub fn route(self, server: IpAddr) -> Option<EncryptedRoute> {
-        let memory = memory();
-        let hash = memory.hash(&server);
-        memory
-            .lock_hashed(hash)
-            .route(hash, self.keys(server), Instant::now())
+        let endpoints = self.endpoints(server, true);
+        memory()
+            .lock_hashed(endpoints.hash)
+            .route(&endpoints, Instant::now())
             .map(|(endpoint, encryption)| EncryptedRoute {
                 endpoint,
                 encryption,
             })
     }
 
-    /// Asks `server` the same request in the background over each encryption not known to fail,
-    /// in order, until one answers, and returns at once. Does nothing while a route is known, a
-    /// probe runs, or both failed within `DAMPING`.
+    /// Asks a server that answered in plaintext the same request in the background over each
+    /// encryption not known to fail, in order, until one answers, and returns at once. Does nothing
+    /// while a route is known, a probe runs, or both failed within `DAMPING`.
     pub fn probe(self, server: IpAddr, request: &Message) {
-        let Some(slot) = ProbeSlot::claim(self.keys(server), &PROBES) else {
-            return;
-        };
-        let request = request.clone();
-        let _ = std::thread::Builder::new()
-            .name("adot-probe".into())
-            .spawn(move || slot.probe(&request));
+        self.probe_endpoints(server, true, request);
+    }
+
+    /// `probe` for a server a zone names that has not answered. Anyone's address may be named, so
+    /// only DoT is tried, which starts with a SYN no larger than the query a plaintext server gets.
+    /// The first packet of DoQ is many times that.
+    pub fn probe_unanswered(self, server: IpAddr, request: &Message) {
+        self.probe_endpoints(server, false, request);
+    }
+
+    fn probe_endpoints(self, server: IpAddr, answered: bool, request: &Message) {
+        if let Some(probe) = Probe::claim(self.endpoints(server, answered), request) {
+            probe.run();
+        }
     }
 
     /// Records that a query over `route` went unanswered past the time the resolver waits for it.
@@ -173,6 +168,15 @@ pub fn encrypted_servers() -> Vec<(IpAddr, Encryption)> {
 }
 
 type Key = (SocketAddr, Encryption);
+
+/// Where a server may be asked over encryption, in the order tried.
+struct Endpoints {
+    keys: [Key; 2],
+    /// The server's hash in `memory`.
+    hash: u64,
+    /// Whether the server answered in plaintext, so that packets sent to it go to a server.
+    answered: bool,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Status {
@@ -228,8 +232,8 @@ impl Hash for ByServer {
     }
 }
 
-/// Per encrypted endpoint, the RFC 9539 state reduced to what changes a decision. A `hash`
-/// argument is the hash of the server's IP by the hasher the memory was built with.
+/// Per encrypted endpoint, the RFC 9539 state reduced to what changes a decision. It hashes with
+/// the hasher the memory was built with.
 struct Memory {
     status: BoundedMap<ByServer, Status>,
 }
@@ -241,29 +245,31 @@ impl Memory {
         }
     }
 
-    fn route(&mut self, hash: u64, keys: [Key; 2], now: Instant) -> Option<Key> {
-        keys.into_iter().find(|&key| {
-            self.status
-                .get_hashed(hash, &ByServer(key))
-                .is_some_and(|status| status.state(now) == State::Encrypted)
-        })
+    fn state(&mut self, server: &Endpoints, key: Key, now: Instant) -> Option<State> {
+        let status = self.status.get_hashed(server.hash, &ByServer(key));
+        status.map(|status| status.state(now))
+    }
+
+    fn route(&mut self, server: &Endpoints, now: Instant) -> Option<Key> {
+        let mut keys = server.keys.into_iter();
+        keys.find(|&key| self.state(server, key, now) == Some(State::Encrypted))
     }
 
     /// The endpoint to probe now, marked as probing. None while one answers, one is being probed,
-    /// or all failed within `DAMPING`.
-    fn claim_probe(&mut self, hash: u64, keys: [Key; 2], now: Instant) -> Option<Key> {
-        if self.route(hash, keys, now).is_some() {
+    /// or all to be tried failed within `DAMPING`.
+    fn claim_probe(&mut self, server: &Endpoints, now: Instant) -> Option<Key> {
+        if self.route(server, now).is_some() {
             return None;
         }
-        for key in keys {
-            let status = self.status.get_hashed(hash, &ByServer(key));
-            match status.map(|status| status.state(now)) {
+        for key in server.keys {
+            match self.state(server, key, now) {
                 Some(State::Probing) => return None,
                 Some(State::Failed) => {}
-                _ => {
+                _ if server.answered || key.1 == Encryption::Dot => {
                     self.status.put(ByServer(key), Status::Probing);
                     return Some(key);
                 }
+                _ => {}
             }
         }
         None
@@ -304,216 +310,10 @@ fn memory_of(server: IpAddr) -> MutexGuard<'static, Memory> {
     memory().lock(&server)
 }
 
-/// Holds one of `MAX_PROBES`; dropping it, on any path, frees the slot and the probing mark.
-struct ProbeSlot {
-    keys: [Key; 2],
-    key: Key,
-    /// The server's hash in `memory`.
-    hash: u64,
-    probes: &'static AtomicUsize,
-}
-
-static PROBES: AtomicUsize = AtomicUsize::new(0);
-
-impl ProbeSlot {
-    /// Asks the server's shard first: after every plaintext answer each server of the zone comes
-    /// here, and nearly all have a route or failed.
-    fn claim(keys: [Key; 2], probes: &'static AtomicUsize) -> Option<Self> {
-        let memory = memory();
-        let hash = memory.hash(&keys[0].0.ip());
-        let key = memory
-            .lock_hashed(hash)
-            .claim_probe(hash, keys, Instant::now())?;
-        if !crate::reserve_within(probes, MAX_PROBES) {
-            memory.lock_hashed(hash).release(key);
-            return None;
-        }
-        Some(Self {
-            keys,
-            key,
-            hash,
-            probes,
-        })
-    }
-
-    /// Each exchange records its outcome, and a failure moves on to the next encryption; the
-    /// slot is held until the last ends. Without moving on, a server offering only DoT would
-    /// stay in plaintext until another plaintext answer started a probe.
-    fn probe(mut self, request: &Message) {
-        for _ in Encryption::ALL {
-            let (endpoint, encryption) = self.key;
-            let route = EncryptedRoute {
-                endpoint,
-                encryption,
-            };
-            let _ = exchange(route, request, PROBE_TIMEOUT);
-            let next =
-                memory()
-                    .lock_hashed(self.hash)
-                    .claim_probe(self.hash, self.keys, Instant::now());
-            match next {
-                Some(next) => self.key = next,
-                None => return,
-            }
-        }
-    }
-}
-
-impl Drop for ProbeSlot {
-    fn drop(&mut self) {
-        memory().lock_hashed(self.hash).release(self.key);
-        self.probes.fetch_sub(1, Ordering::Relaxed);
-    }
-}
-
-enum EncryptedConn {
-    Dot(Box<DotConn>),
-    Doq(Box<QuicConn>),
-}
-
-/// Keyed by bind address, endpoint, and protocol.
-type PoolKey = (SocketAddr, SocketAddr, Encryption);
-
-fn pool() -> &'static SharedIdle<PoolKey, EncryptedConn> {
-    static POOL: OnceLock<SharedIdle<PoolKey, EncryptedConn>> = OnceLock::new();
-    crate::idle::shared_idle_pool(&POOL, EncryptedConn::open)
-}
-
-fn take_idle(key: &PoolKey) -> Option<EncryptedConn> {
-    pool().take(key)
-}
-
-/// Any certificate and no SNI: there is no name to check against. DoQ resumes with the query in
-/// early data; DoT does not resume, since without early data that saves no round trip. A classical
-/// key exchange is still taken: refusing it would send the query in plaintext.
-fn unauthenticated_config(endpoint: SocketAddr, encryption: Encryption) -> ClientConfig {
-    let resumes = encryption == Encryption::Doq;
-    ClientConfig {
-        server_name: endpoint.ip().to_string(),
-        verify_name: false,
-        roots: None,
-        insecure_verifier: Some(InsecureVerifier::dangerously_disable_certificate_verification()),
-        alpn: vec![encryption.alpn().to_vec()],
-        client_cert: None,
-        session: if resumes {
-            tickets().take(endpoint, onetdns_core::unix_now_ms())
-        } else {
-            None
-        },
-        enable_early_data: resumes,
-        send_key_share: true,
-        key_exchange: KeyExchangePolicy::PreferHybrid,
-    }
-}
-
-/// Kept apart from the upstreams' tickets: resuming skips the certificate check, and these
-/// handshakes checked none.
-fn tickets() -> MutexGuard<'static, Tickets> {
-    static TICKETS: OnceLock<Mutex<Tickets>> = OnceLock::new();
-    TICKETS
-        .get_or_init(|| Mutex::new(Tickets::new(server_table_bytes())))
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-/// The tickets of each server. A server picks how big its tickets are and an attacker picks the
-/// servers, so each server is charged what its tickets hold.
-struct Tickets(BoundedMap<SocketAddr, Vec<TlsSession>>);
-
-impl Tickets {
-    /// What a server takes in the table apart from its tickets.
-    const PLACE: usize = BoundedMap::<SocketAddr, Vec<TlsSession>>::ENTRY_BYTES;
-
-    /// No server weighs less than its place and one session, so the count never binds before the
-    /// bytes do.
-    fn new(bytes: usize) -> Self {
-        let lightest = Self::PLACE + std::mem::size_of::<TlsSession>();
-        Self(BoundedMap::weighted(
-            bytes / lightest,
-            bytes,
-            RandomState::new(),
-        ))
-    }
-
-    /// Each ticket is used once (RFC 9539), newest first.
-    fn take(&mut self, endpoint: SocketAddr, now_ms: u64) -> Option<TlsSession> {
-        let stack = self.0.get_mut(&endpoint)?;
-        stack.retain(|ticket| ticket.is_fresh(now_ms));
-        let ticket = stack.pop();
-        if stack.is_empty() {
-            self.0.pop(&endpoint);
-        }
-        ticket
-    }
-
-    fn keep(&mut self, endpoint: SocketAddr, new: TlsSession) {
-        let mut stack = self
-            .0
-            .peek_mut(&endpoint)
-            .map(std::mem::take)
-            .unwrap_or_default();
-        if stack.len() == TICKETS_PER_SERVER {
-            stack.remove(0);
-        }
-        stack.push(new);
-        let bytes = Self::PLACE + stack.iter().map(TlsSession::footprint).sum::<usize>();
-        self.0.put_weighted(endpoint, stack, bytes);
-    }
-}
-
-impl EncryptedConn {
-    /// What the server did to an idle DoQ connection waits in its socket until the next query on
-    /// it.
-    fn open(&self) -> bool {
-        match self {
-            EncryptedConn::Dot(conn) => conn.open(),
-            EncryptedConn::Doq(conn) => conn.takes_queries(),
-        }
-    }
-}
-
-fn connect_dot(endpoint: SocketAddr, deadline: Instant) -> Result<Box<DotConn>, ForwardError> {
-    let cfg = unauthenticated_config(endpoint, Encryption::Dot);
-    let started = Instant::now();
-    let mut tcp = crate::connect::connect_upstream(endpoint, deadline)?;
-    let rtt = started.elapsed();
-    let tls = client_handshake(&mut tcp, cfg).map_err(|error| {
-        if Instant::now() >= deadline {
-            ForwardError::Timeout
-        } else {
-            ForwardError::Io(format!("DoT handshake failed: {error}"))
-        }
-    })?;
-    Ok(Box::new(DotConn::new(tcp, tls, rtt)))
-}
-
-/// Waits out a query over `route` on this thread, and records the outcome for `route` and the next
-/// probe. A kept connection that fails is taken as closed by the server, which is not a failure,
-/// and the query moves to a new one.
-pub(crate) fn exchange(
-    route: EncryptedRoute,
-    request: &Message,
-    timeout: Duration,
-) -> Result<Message, ForwardError> {
-    let EncryptedRoute {
-        endpoint,
-        encryption,
-    } = route;
-    let deadline = crate::deadline::deadline_after(timeout);
-    let wire = with_query_wire(request, <[u8]>::to_vec)?;
-    match encryption {
-        Encryption::Dot => {
-            let result = ask_dot(endpoint, &wire, request, deadline);
-            settle((endpoint, encryption), timeout, result.as_ref().err());
-            result
-        }
-        Encryption::Doq => DoqExchange::start(endpoint, &wire, deadline, timeout)?.run(request),
-    }
-}
-
-/// `error` None for an answer. A timeout shorter than a probe's says nothing about the server, and
-/// neither does having no socket to ask it with, which leaves the record as it is.
-fn settle(key: Key, timeout: Duration, error: Option<&ForwardError>) {
+/// Records how an exchange given `timeout` ended, `error` None for an answer. A timeout shorter
+/// than a probe's says nothing about the server, and neither does having no socket to ask it with,
+/// which leaves the record as it is.
+pub(crate) fn settle(key: Key, timeout: Duration, error: Option<&ForwardError>) {
     let outcome = match error {
         Some(ForwardError::Busy) => return,
         None => Outcome::Answered,
@@ -529,214 +329,6 @@ fn settle(key: Key, timeout: Duration, error: Option<&ForwardError>) {
         );
     }
     memory_of(key.0.ip()).record(key, outcome, Instant::now());
-}
-
-/// A kept connection left the query unanswered. One that stayed open but silent is not kept again
-/// for its server.
-fn retrying(key: &PoolKey, error: &ForwardError) {
-    if matches!(error, ForwardError::Timeout) {
-        pool().stop_reusing(key);
-    }
-    onetdns_core::debug!(event = "forward.conn_retry",
-        transport = if key.2 == Encryption::Dot { "adot" } else { "adoq" },
-        addr = %key.1,
-        reason = ?error,
-        "Could not reuse the existing connection; retrying on a new one"
-    );
-}
-
-fn ask_dot(
-    endpoint: SocketAddr,
-    wire: &[u8],
-    request: &Message,
-    deadline: Instant,
-) -> Result<Message, ForwardError> {
-    let id = request.header.id;
-    let key = (
-        crate::connect::outgoing_bind(endpoint),
-        endpoint,
-        Encryption::Dot,
-    );
-    if let Some(EncryptedConn::Dot(mut conn)) = take_idle(&key) {
-        let first_try = conn.kept_try_until(deadline);
-        match dot::roundtrip(&mut conn, wire, id, request, first_try) {
-            Ok(response) => {
-                put_idle(key, EncryptedConn::Dot(conn));
-                return Ok(response);
-            }
-            Err(error) => retrying(&key, &error),
-        }
-    }
-    let mut conn = connect_dot(endpoint, deadline)?;
-    let response = dot::roundtrip(&mut conn, wire, id, request, deadline)?;
-    put_idle(key, EncryptedConn::Dot(conn));
-    Ok(response)
-}
-
-/// Tickets arrive after the handshake, so any answered exchange may bring one.
-fn put_idle(key: PoolKey, mut conn: EncryptedConn) {
-    if let EncryptedConn::Doq(doq) = &mut conn {
-        if let Some(ticket) = doq.take_session() {
-            tickets().keep(key.1, ticket);
-        }
-    }
-    pool().put(key, conn);
-}
-
-/// One query over DoQ that never blocks: `advance` does what the socket allows, and the caller
-/// waits on `socket` until `wake_by`, so one thread can drive several. Asks over a kept connection
-/// first; a kept connection may have died, or its server may answer no second query on it while
-/// its QUIC stack still acknowledges, so it is given up unless answered within the silence limit,
-/// and a failure retries on a new one.
-///
-/// The outcome is recorded when the exchange ends, in `close` or in a failed `start`. One dropped
-/// before it ends records nothing: whether the server would have answered is unknown.
-pub(crate) struct DoqExchange {
-    key: PoolKey,
-    deadline: Instant,
-    /// The exchange's whole time, which decides what a timeout says about the server.
-    timeout: Duration,
-    asked: Asked,
-    /// While a kept connection is asked, the query, to ask again on a new one.
-    again: Option<Vec<u8>>,
-}
-
-/// A query sent over DoQ.
-struct Asked {
-    conn: Box<QuicConn>,
-    stream: u64,
-    /// When the try ends.
-    until: Instant,
-}
-
-impl Asked {
-    /// On a connection kept from before that is still open.
-    fn over_kept(key: &PoolKey, wire: &[u8], deadline: Instant) -> Option<Self> {
-        while let Some(EncryptedConn::Doq(mut conn)) = take_idle(key) {
-            if !conn.still_open(Instant::now()) {
-                continue;
-            }
-            let until = crate::deadline::kept_try_until(conn.rtt(), deadline);
-            if let Ok(asked) = Self::on(conn, wire, until) {
-                return Some(asked);
-            }
-        }
-        None
-    }
-
-    fn over_new(key: &PoolKey, wire: &[u8], deadline: Instant) -> Result<Self, ForwardError> {
-        let now = Instant::now();
-        if now >= deadline {
-            return Err(ForwardError::Timeout);
-        }
-        let cfg = unauthenticated_config(key.1, Encryption::Doq);
-        let conn = QuicConn::open_unauthenticated(key.0, key.1, cfg, now)?;
-        Self::on(Box::new(conn), wire, deadline)
-    }
-
-    fn on(mut conn: Box<QuicConn>, wire: &[u8], until: Instant) -> Result<Self, ForwardError> {
-        let stream = conn.send(wire, "", "")?;
-        conn.flush(Instant::now())?;
-        Ok(Asked {
-            conn,
-            stream,
-            until,
-        })
-    }
-}
-
-impl DoqExchange {
-    pub(crate) fn start(
-        endpoint: SocketAddr,
-        wire: &[u8],
-        deadline: Instant,
-        timeout: Duration,
-    ) -> Result<Self, ForwardError> {
-        let key = (
-            crate::connect::outgoing_bind(endpoint),
-            endpoint,
-            Encryption::Doq,
-        );
-        let (asked, again) = match Asked::over_kept(&key, wire, deadline) {
-            Some(asked) => (asked, Some(wire.to_vec())),
-            None => {
-                let asked = Asked::over_new(&key, wire, deadline).inspect_err(|error| {
-                    settle((endpoint, Encryption::Doq), timeout, Some(error));
-                })?;
-                (asked, None)
-            }
-        };
-        Ok(DoqExchange {
-            key,
-            deadline,
-            timeout,
-            asked,
-            again,
-        })
-    }
-
-    pub(crate) fn socket(&self) -> &std::net::UdpSocket {
-        self.asked.conn.socket()
-    }
-
-    /// When `advance` next has something to do even if the socket stays quiet.
-    pub(crate) fn wake_by(&self) -> Instant {
-        let until = self.asked.until;
-        self.asked.conn.wake_by().map_or(until, |at| at.min(until))
-    }
-
-    /// Does what the socket allows without waiting. Some once the exchange is over. The socket may
-    /// be another one after.
-    pub(crate) fn advance(&mut self, request: &Message) -> Option<Result<Message, ForwardError>> {
-        let Asked {
-            conn,
-            stream,
-            until,
-        } = &mut self.asked;
-        let now = Instant::now();
-        let error = match conn.poll_answer(*stream, request, now) {
-            Some(Ok(Ok(answer))) => return Some(Ok(answer)),
-            Some(Ok(Err(error))) => error,
-            Some(Err(lost)) => lost.error,
-            None if now < *until => return None,
-            None => ForwardError::Timeout,
-        };
-        let Some(wire) = self.again.take() else {
-            return Some(Err(error));
-        };
-        retrying(&self.key, &error);
-        match Asked::over_new(&self.key, &wire, self.deadline) {
-            Ok(asked) => {
-                self.asked = asked;
-                None
-            }
-            Err(error) => Some(Err(error)),
-        }
-    }
-
-    /// Keeps the connection, only once its answer was read in full, before recording the outcome:
-    /// a query the record sends this way then finds it.
-    pub(crate) fn close(self, result: &Result<Message, ForwardError>, keep: bool) {
-        if keep {
-            put_idle(self.key, EncryptedConn::Doq(self.asked.conn));
-        }
-        let server = (self.key.1, Encryption::Doq);
-        settle(server, self.timeout, result.as_ref().err());
-    }
-
-    /// Waits out the exchange on this thread.
-    pub(crate) fn run(mut self, request: &Message) -> Result<Message, ForwardError> {
-        let result = loop {
-            if let Err(error) = self.asked.conn.wait(self.asked.until) {
-                break Err(error);
-            }
-            if let Some(result) = self.advance(request) {
-                break result;
-            }
-        };
-        self.close(&result, result.is_ok());
-        result
-    }
 }
 
 #[cfg(test)]

@@ -1,8 +1,10 @@
 use super::*;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 
 use onetdns_core::test_sockets::udp_server;
+use onetdns_core::upstream::Pool;
 use onetdns_core::{BlockResponse, SnapshotCell};
 use onetdns_filter::SharedFilter;
 use onetdns_proto::{Name as ApName, RData as ApRData, Record as ApRecord, ResponseCode};
@@ -448,11 +450,11 @@ fn a_full_lane_keeps_nothing_of_the_query_and_has_room_once_one_ends() {
     assert_eq!(lane.submit(&q("first.")), LaneDisposition::Submitted);
     assert!(lane.lane.has_room());
 
-    // A share of one socket.
-    lane.lane.generations[0].share.whole = 0;
+    static ONE_LEFT: Pool = Pool::new(|| 2);
+    lane.lane.generations[0].room = Room::of(&ONE_LEFT);
     assert!(
         !lane.lane.has_room(),
-        "몫을 다 쓴 레인이 자리가 있다고 했습니다"
+        "가득 찬 레인이 자리가 있다고 했습니다"
     );
     for name in ["first.", "second."] {
         assert_eq!(lane.submit(&q(name)), LaneDisposition::Full, "{name}");
@@ -466,6 +468,26 @@ fn a_full_lane_keeps_nothing_of_the_query_and_has_room_once_one_ends() {
     assert_eq!(lane.submit(&q("second.")), LaneDisposition::Submitted);
     lane.finish();
     assert_eq!(lane.out.sent.len(), 2);
+}
+
+#[test]
+fn a_lane_gives_back_the_room_its_queries_took() {
+    static POOL: Pool = Pool::new(|| 64);
+    // Out of reach while the lane keeps the room nine queries took.
+    let left = || Room::of(&POOL).fits(28);
+    let (server, _) = lane_server(spawn_parity_authority(), no_rules());
+    let poller = Poller::new().unwrap();
+    let mut lane = TestLane::new(&server, &poller);
+    assert_eq!(lane.submit(&q("first.")), LaneDisposition::Submitted);
+    lane.finish();
+    lane.lane.generations[0].room = Room::of(&POOL);
+    for i in 0..9 {
+        let name = format!("q{i}.");
+        assert_eq!(lane.submit(&q(&name)), LaneDisposition::Submitted, "{name}");
+    }
+    assert!(!left());
+    lane.finish();
+    assert!(left(), "끝난 질의의 메모리를 돌려주지 않습니다");
 }
 
 fn parity_server(authority: SocketAddr, parity: Parity, with_lane: bool) -> NativeServer {

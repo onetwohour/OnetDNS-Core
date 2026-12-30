@@ -33,7 +33,8 @@ fn cut_short(query: &[u8]) -> Vec<u8> {
     answer.try_encode().unwrap()
 }
 
-/// An upstream over UDP that the test answers for, and over TCP one that answers one query.
+/// An upstream over UDP that the test answers for, and over TCP one that answers one query and
+/// keeps the connection.
 fn upstream() -> (UdpSocket, SocketAddr) {
     let (listener, server, address) = tcp_udp_pair();
     server.set_read_timeout(Some(PATIENCE)).unwrap();
@@ -46,6 +47,7 @@ fn upstream() -> (UdpSocket, SocketAddr) {
         let answer = answer(&query);
         let len = u16::try_from(answer.len()).unwrap().to_be_bytes();
         stream.write_all(&[&len[..], &answer].concat()).unwrap();
+        let _ = stream.read(&mut [0]);
     });
     (server, address)
 }
@@ -82,7 +84,6 @@ fn all_answered(reactor: &mut ForwardReactor, poller: &Poller, count: usize) {
         match completion {
             Completion::Answer(..) => {}
             Completion::Fail(id, error) => panic!("질의 {id}이 실패했습니다: {error}"),
-            Completion::Retry(id) => panic!("질의 {id}이 블로킹 경로로 넘어갔습니다"),
         }
     }
 }
@@ -98,6 +99,23 @@ fn an_answer_cut_short_is_asked_for_over_tcp_without_a_second_socket() {
     let (query, from) = asked(&server);
     server.send_to(&cut_short(&query), from).unwrap();
     all_answered(&mut reactor, &poller, 1);
+}
+
+#[test]
+fn a_kept_connection_gives_up_its_place() {
+    let _alone = alone();
+    let before = onetdns_core::upstream::left();
+    let (_, address) = upstream();
+    let poller = Poller::new().unwrap();
+    let mut reactor = ForwardReactor::new(&poller);
+    submit(&mut reactor, Upstream::tcp(address), 0);
+    all_answered(&mut reactor, &poller, 1);
+    assert_eq!(onetdns_core::upstream::left(), before - 1);
+    assert_eq!(
+        every_upstream_place().len(),
+        onetdns_core::upstream::limit(),
+        "질의가 없는 연결이 자리를 쥐고 있습니다"
+    );
 }
 
 /// Elsewhere a socket cannot change its port, and closes with its query.

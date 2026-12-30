@@ -1,22 +1,6 @@
 use super::*;
 
 #[test]
-fn kept_sockets_stop_at_the_limit_and_free_their_count() {
-    let count = AtomicUsize::new(0);
-    assert!((0..3).all(|_| reserve_within(&count, 3)));
-    assert!(
-        !reserve_within(&count, 3),
-        "상한을 넘어 소켓을 보관했습니다"
-    );
-    assert_eq!(count.load(Ordering::Relaxed), 3);
-    count.fetch_sub(1, Ordering::Relaxed);
-    assert!(
-        reserve_within(&count, 3),
-        "돌려받은 몫을 다시 쓰지 못했습니다"
-    );
-}
-
-#[test]
 /// The OPT TTL holds the extended rcode and flags, not a lifetime.
 fn the_age_an_http_cache_gave_comes_off_every_ttl_but_opt() {
     use onetdns_proto::{Edns, Name, RData, Record};

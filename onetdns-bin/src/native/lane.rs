@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::ops::ControlFlow;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -11,6 +11,7 @@ use onetdns_control::{PendingResponse, RequestTimer};
 use onetdns_core::isolation::{catch_request, RequestPanicked};
 use onetdns_core::memory::queue_room;
 use onetdns_core::poll::{Poller, Ready};
+use onetdns_core::upstream::Room;
 use onetdns_core::{
     AclDecision, ClientInfo, FilterVerdict, RateDecision, RateLimiter, RewriteTarget, Snapshot,
     Uptime,
@@ -37,33 +38,6 @@ use crate::native::{
     NativeBackend, NativeFeatures, NativeServer, Recursion, ResolveOutcome, MAX_LARGE_QUERY_BYTES,
 };
 
-static SHARES: AtomicUsize = AtomicUsize::new(0);
-
-/// An even share of the sockets the process may hold toward upstreams, which the generations of all
-/// lanes split between them.
-struct Share {
-    whole: usize,
-}
-
-impl Share {
-    fn new() -> Self {
-        SHARES.fetch_add(1, Ordering::Relaxed);
-        Self {
-            whole: onetdns_core::upstream::limit(),
-        }
-    }
-
-    fn sockets(&self) -> usize {
-        (self.whole / SHARES.load(Ordering::Relaxed)).max(1)
-    }
-}
-
-impl Drop for Share {
-    fn drop(&mut self) {
-        SHARES.fetch_sub(1, Ordering::Relaxed);
-    }
-}
-
 pub(crate) struct ServerLane<'a> {
     server: &'a NativeServer,
     poller: &'a Poller,
@@ -76,11 +50,10 @@ struct Generation<'a> {
     runtime: Arc<LaneRuntime>,
     /// None once it has panicked: it may have lost track of its queries.
     engine: Option<Box<Engine<'a>>>,
-    /// No more than its share of sockets: one that joined a resolution costs less than one that
-    /// started it.
     clients: HashMap<Token, Client<'a>>,
     next: Token,
-    share: Share,
+    /// For the clients. One that joined a resolution costs less than one that started it.
+    room: Room,
 }
 
 enum Engine<'a> {
@@ -150,7 +123,7 @@ impl Lane for ServerLane<'_> {
         let features = self.server.features.load();
         match &features.lane_runtime {
             Some(runtime) if features.reactor_resolves() => {
-                let mut generations = self.generations.iter_mut();
+                let mut generations = self.generations.iter();
                 let in_force = generations.find(|generation| generation.serves(runtime));
                 in_force.is_none_or(Generation::has_room)
             }
@@ -264,7 +237,7 @@ impl<'a> Generation<'a> {
             engine: Some(Box::new(engine)),
             clients: HashMap::new(),
             next: 0,
-            share: Share::new(),
+            room: Room::default(),
         })
     }
 
@@ -277,10 +250,15 @@ impl<'a> Generation<'a> {
     }
 
     /// Whether `start` would take a query unlike those in flight.
-    fn has_room(&mut self) -> bool {
-        let sockets = self.share.sockets();
-        let engine = self.engine.as_mut();
-        self.clients.len() < sockets && engine.is_some_and(|engine| engine.has_room(sockets))
+    fn has_room(&self) -> bool {
+        let engine = self.engine.as_ref();
+        engine.is_some_and(|engine| engine.has_room() && self.room.fits(self.exchanges(1)))
+    }
+
+    /// What its clients take of the room with `more` of them.
+    fn exchanges(&self, more: usize) -> usize {
+        let each = self.engine.as_ref().map_or(1, |engine| engine.exchanges());
+        (self.clients.len() + more).saturating_mul(each)
     }
 
     fn next_wake(&self) -> Option<Instant> {
@@ -298,12 +276,11 @@ impl<'a> Generation<'a> {
         permit: InflightGuard<'a>,
         now: Instant,
     ) -> Submit {
-        let sockets = self.share.sockets();
-        if self.clients.len() >= sockets {
+        if !self.room.fits(self.exchanges(1)) {
             return Submit::Full;
         }
         let token = self.next;
-        let submit = |engine: &mut Engine| engine.submit(&query.request, token, sockets, now);
+        let submit = |engine: &mut Engine| engine.submit(&query.request, token, now);
         let submitted = drive(&mut self.engine, submit).unwrap_or(Submit::Rejected);
         match submitted {
             Submit::Accepted => {}
@@ -348,6 +325,7 @@ impl<'a> Generation<'a> {
         if let Some(room) = queue_room(self.clients.len(), self.clients.capacity()) {
             self.clients.shrink_to(room);
         }
+        self.room.shrink(self.exchanges(0));
     }
 }
 
@@ -371,14 +349,14 @@ struct Waiting<'l, 'a> {
 }
 
 impl Waiting<'_, '_> {
-    /// None from `outcome` leaves the query to the synchronous path. A panic ends this query alone.
-    fn end(&mut self, token: Token, outcome: impl FnOnce(&Message) -> Option<ResolveOutcome>) {
+    /// A panic ends this query alone.
+    fn end(&mut self, token: Token, outcome: impl FnOnce(&Message) -> ResolveOutcome) {
         let Some(mut client) = self.clients.remove(&token) else {
             return;
         };
         let answered = catch_request(|| {
             onetdns_forward::clear_response_source();
-            let outcome = outcome(&client.query.request)?;
+            let outcome = outcome(&client.query.request);
             self.answer(&mut client, outcome)
         });
         match answered {
@@ -422,24 +400,25 @@ impl<'a> Engine<'a> {
         }
     }
 
-    /// Whether another query fits within `sockets`, which the reactor keeps to from now on.
-    fn has_room(&mut self, sockets: usize) -> bool {
+    /// Whether there are sockets for another query.
+    fn has_room(&self) -> bool {
         match self {
-            Engine::Recurse { reactor, .. } => {
-                reactor.set_sockets(sockets);
-                reactor.has_capacity()
-            }
-            Engine::Forward { forwarder, reactor } => {
-                reactor.set_sockets(sockets);
-                reactor.has_capacity(forwarder)
-            }
+            Engine::Recurse { reactor, .. } => reactor.has_capacity(),
+            Engine::Forward { forwarder, reactor } => reactor.has_capacity(forwarder),
         }
     }
 
-    fn submit(&mut self, request: &Message, token: Token, sockets: usize, now: Instant) -> Submit {
+    /// How many exchanges a query keeps under way.
+    fn exchanges(&self) -> usize {
+        match self {
+            Engine::Recurse { .. } => 1,
+            Engine::Forward { forwarder, .. } => forwarder.batch(),
+        }
+    }
+
+    fn submit(&mut self, request: &Message, token: Token, now: Instant) -> Submit {
         match self {
             Engine::Recurse { recursion, reactor } => {
-                reactor.set_sockets(sockets);
                 let r = &recursion.recursor;
                 let question = &request.questions[0];
                 let validate = r.validates(request.header.checking_disabled);
@@ -451,7 +430,6 @@ impl<'a> Engine<'a> {
                 }
             }
             Engine::Forward { forwarder, reactor } => {
-                reactor.set_sockets(sockets);
                 reactor.submit(forwarder, request, token, now)
             }
         }
@@ -483,9 +461,9 @@ impl<'a> Engine<'a> {
                         Err(error) => ResolveOutcome::Failure(recurse_failure(error)),
                     };
                     for token in ended.merged {
-                        waiting.end(token, |request| Some(outcome(request, false)));
+                        waiting.end(token, |request| outcome(request, false));
                     }
-                    waiting.end(ended.leader, |request| Some(outcome(request, true)));
+                    waiting.end(ended.leader, |request| outcome(request, true));
                 }
             }
             Engine::Forward { forwarder, reactor } => {
@@ -493,12 +471,11 @@ impl<'a> Engine<'a> {
                     match ended {
                         Completion::Answer(token, answer, upstream) => waiting.end(token, |_| {
                             onetdns_forward::note_response_source(forwarder.label(upstream));
-                            Some(ResolveOutcome::Response(forwarded_answer(answer)))
+                            ResolveOutcome::Response(forwarded_answer(answer))
                         }),
-                        Completion::Fail(token, error) => waiting.end(token, |_| {
-                            Some(ResolveOutcome::Failure(forward_failure(&error)))
-                        }),
-                        Completion::Retry(token) => waiting.end(token, |_| None),
+                        Completion::Fail(token, error) => {
+                            waiting.end(token, |_| ResolveOutcome::Failure(forward_failure(&error)))
+                        }
                     }
                 }
             }

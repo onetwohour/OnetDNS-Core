@@ -22,12 +22,12 @@ use onetdns_tls::{ClientConfig, TlsSession, TrustStore};
 use crate::connect::{outgoing_bind, SourcedPool};
 use crate::deadline::deadline_after;
 use crate::reply::Reply;
-use crate::trust::{tls_cache_scope, RevocationCheck, TlsCacheScope};
+use crate::trust::{tls_cache_scope, Clearance, TlsCacheScope};
 use crate::{note_upstream_connect_failure, ForwardError, Lost};
 
 /// Reads from a non-blocking socket per call, so a flood cannot hold the caller; poll reports the
 /// socket again while more waits.
-pub(crate) const READS_PER_PUMP: usize = 64;
+const READS_PER_PUMP: usize = 64;
 
 thread_local! {
     static POOL: RefCell<SourcedPool<Key, QuicConn>> = RefCell::default();
@@ -187,6 +187,19 @@ enum Client {
 }
 
 impl Client {
+    fn new(protocol: Protocol, cfg: ClientConfig) -> Result<Self, ForwardError> {
+        let transport = TransportParams {
+            initial_max_streams_uni: protocol.server_uni_streams(),
+            ..TransportParams::client_defaults()
+        };
+        let conn = Connection::new_client(cfg, &random_cid(), &random_cid(), transport)
+            .map_err(|error| ForwardError::Io(format!("Could not create QUIC client: {error}")))?;
+        Ok(match protocol {
+            Protocol::Doq => Client::Doq(Box::new(DoqClient::new(conn))),
+            Protocol::Doh3 => Client::Doh3(Box::new(H3Client::new(conn))),
+        })
+    }
+
     fn protocol(&self) -> Protocol {
         match self {
             Client::Doq(_) => Protocol::Doq,
@@ -305,18 +318,12 @@ pub(crate) struct QuicConn {
 /// Who the server must be.
 struct Identity {
     key: Key,
-    /// The revocation check its certificate has yet to pass.
-    unchecked: Option<RevocationCheck>,
+    clearance: Clearance,
 }
 
 impl Drop for QuicConn {
-    /// Tells the server the connection is going away, whichever way it is dropped; one closed
-    /// before sends the close frame it queued then. Without the notice, the server holds the
-    /// connection until its own idle deadline. The socket closes too, so nothing waits out the
-    /// closing period.
     fn drop(&mut self) {
-        self.client.close(Close::NoError);
-        let _ = self.flush(Instant::now());
+        self.end();
     }
 }
 
@@ -330,11 +337,8 @@ impl QuicConn {
     ) -> Result<Self, ForwardError> {
         let (addr, protocol) = (key.addr, key.protocol);
         let cfg = client_tls_config(&key, trust);
-        let checks = key.scope.checks_revocation();
-        let identity = Identity {
-            key,
-            unchecked: checks.then(RevocationCheck::current),
-        };
+        let clearance = key.scope.clearance();
+        let identity = Identity { key, clearance };
         let bind = outgoing_bind(addr);
         Self::start(bind, addr, protocol, cfg, Some(identity), now)
     }
@@ -350,6 +354,24 @@ impl QuicConn {
         Self::start(bind, addr, Protocol::Doq, cfg, None, now)
     }
 
+    /// Ends the connection and starts another as `open_unauthenticated` does, in the place of its
+    /// socket.
+    pub(crate) fn reconnect(
+        &mut self,
+        bind: SocketAddr,
+        addr: SocketAddr,
+        cfg: ClientConfig,
+        now: Instant,
+    ) -> Result<(), ForwardError> {
+        self.end();
+        self.sock.reopen(bind)?;
+        aim(&self.sock, addr)?;
+        self.client = Client::new(Protocol::Doq, cfg)?;
+        self.created = now;
+        self.pings = (0, 0);
+        Ok(())
+    }
+
     fn start(
         bind: SocketAddr,
         addr: SocketAddr,
@@ -359,35 +381,43 @@ impl QuicConn {
         now: Instant,
     ) -> Result<Self, ForwardError> {
         let sock = upstream::udp(bind)?;
-        sock.connect(addr)?;
-        sock.set_nonblocking(true)?;
-        let transport = TransportParams {
-            initial_max_streams_uni: protocol.server_uni_streams(),
-            ..TransportParams::client_defaults()
-        };
-        let conn = Connection::new_client(cfg, &random_cid(), &random_cid(), transport)
-            .map_err(|error| ForwardError::Io(format!("Could not create QUIC client: {error}")))?;
-        let client = match protocol {
-            Protocol::Doq => Client::Doq(Box::new(DoqClient::new(conn))),
-            Protocol::Doh3 => Client::Doh3(Box::new(H3Client::new(conn))),
-        };
+        aim(&sock, addr)?;
         Ok(QuicConn {
             sock,
             out: Vec::new(),
-            client,
+            client: Client::new(protocol, cfg)?,
             created: now,
             pings: (0, 0),
             identity,
         })
     }
 
+    /// Tells the server the connection is going away; one closed before sends the close frame it
+    /// queued then. Without the notice, the server holds the connection until its own idle
+    /// deadline. Its socket closes too, so nothing waits out the closing period.
+    fn end(&mut self) {
+        self.client.close(Close::NoError);
+        let _ = self.transmit(Instant::now());
+    }
+
     pub(crate) fn socket(&self) -> &UdpSocket {
         &self.sock
     }
 
-    /// Whether the handshake completed, which verified the server.
+    pub(crate) fn handshaking(&self) -> bool {
+        !self.client.conn().is_handshake_complete()
+    }
+
+    /// The end of the running revocation check. Until then the connection stands still, its socket
+    /// unread: the next packet out would carry the queries.
+    pub(crate) fn checking(&self) -> Option<&poll::Pipe> {
+        self.identity.as_ref()?.clearance.checking()
+    }
+
+    /// Whether the server is verified and queries go out.
     pub(crate) fn is_up(&self) -> bool {
-        self.client.conn().is_handshake_complete()
+        let identity = self.identity.as_ref();
+        !self.handshaking() && identity.is_none_or(|identity| identity.clearance.is_given())
     }
 
     pub(crate) fn takes_queries(&self) -> bool {
@@ -433,9 +463,16 @@ impl QuicConn {
         self.client.close(Close::Protocol);
     }
 
-    /// Sends what the connection has queued. A full send buffer drops the datagram, as the network
-    /// might; loss recovery sends it again.
+    /// Sends what the connection has queued, unless it waits on the revocation check.
     pub(crate) fn flush(&mut self, now: Instant) -> Result<(), ForwardError> {
+        if self.checking().is_some() {
+            return Ok(());
+        }
+        self.transmit(now)
+    }
+
+    /// A full send buffer drops the datagram, as the network might; loss recovery sends it again.
+    fn transmit(&mut self, now: Instant) -> Result<(), ForwardError> {
         let clock = self.clock(now);
         let conn = self.client.conn_mut();
         conn.set_now(clock);
@@ -455,6 +492,11 @@ impl QuicConn {
         self.read_datagrams().is_ok() && self.drive(now, |_, _| {}).is_ok() && self.takes_queries()
     }
 
+    /// Gives back the buffer datagrams are built in.
+    pub(crate) fn rest(&mut self) {
+        self.out = Vec::new();
+    }
+
     /// Reads what arrived, runs the timers that are due, checks on the server while a query waits,
     /// and sends what is queued. Hands each reply to `arrived`.
     pub(crate) fn drive(
@@ -462,14 +504,14 @@ impl QuicConn {
         now: Instant,
         arrived: impl FnMut(u64, Reply),
     ) -> Result<(), ForwardError> {
+        if self.checking().is_some() && !self.cleared()? {
+            return Ok(());
+        }
         let read = self.take_datagrams(self.clock(now));
-        // The check may wait on the network, and what goes out after it must not count that time
-        // as spent on the way.
-        let now = if self.check_revocation()? {
-            Instant::now()
-        } else {
-            now
-        };
+        // A connection that failed needs no check.
+        if !self.handshaking() && !self.is_up() && (read.is_err() || !self.cleared()?) {
+            return read;
+        }
         self.client.replies(arrived);
         read?;
         if let Some(error) = self.down(self.clock(now)) {
@@ -514,24 +556,15 @@ impl QuicConn {
         Ok(())
     }
 
-    /// Once the handshake is done, runs the revocation check the server's certificate has yet to
-    /// pass, before a query goes out or a reply is taken. True when one ran. A resumed connection
-    /// presents no certificate; the one that got the ticket was checked.
-    fn check_revocation(&mut self) -> Result<bool, ForwardError> {
-        if !self.is_up() {
-            return Ok(false);
-        }
-        let Some(identity) = &mut self.identity else {
-            return Ok(false);
+    /// Whether the server, its handshake over, passed the revocation check, if there is one.
+    fn cleared(&mut self) -> Result<bool, ForwardError> {
+        let Some(Identity { key, clearance }) = &mut self.identity else {
+            return Ok(true);
         };
         let conn = self.client.conn_mut();
-        let Some(check) = identity.unchecked.take().filter(|_| !conn.is_resumed()) else {
-            return Ok(false);
-        };
-        check
-            .run(conn.verified_chain(), &identity.key.name)
-            .inspect_err(|_| conn.reject_peer_certificate("Certificate revocation check failed"))?;
-        Ok(true)
+        clearance
+            .settle(conn.is_resumed(), conn.verified_chain(), &key.name)
+            .inspect_err(|_| conn.reject_peer_certificate("Certificate revocation check failed"))
     }
 
     /// Why the connection can carry no more queries, if it cannot: closed, or its server gone while
@@ -539,7 +572,7 @@ impl QuicConn {
     fn down(&mut self, clock: u64) -> Option<ForwardError> {
         let name = self.client.protocol().name();
         let why = match self.client.conn().close_detail() {
-            Some(detail) if self.is_up() => format!("{name} connection closed: {detail}"),
+            Some(detail) if !self.handshaking() => format!("{name} connection closed: {detail}"),
             Some(detail) => format!("QUIC handshake failed: {detail}"),
             None if self.server_gone(clock) => format!("No response on the {name} connection"),
             None => return None,
@@ -601,6 +634,9 @@ impl QuicConn {
     /// When the connection has something to do though no datagram arrives: its timers, which close
     /// an idle one at its idle deadline, and the check on the server while a query waits.
     pub(crate) fn wake_by(&self) -> Option<Instant> {
+        if self.checking().is_some() {
+            return None;
+        }
         let timer = self.client.conn().next_timeout_ms();
         let due = timer.into_iter().chain(self.check_due()).min()?;
         self.created.checked_add(Duration::from_millis(due))
@@ -609,7 +645,11 @@ impl QuicConn {
     /// Waits until the connection has something to do, or until `until`.
     pub(crate) fn wait(&self, until: Instant) -> Result<(), ForwardError> {
         let by = self.wake_by().map_or(until, |at| at.min(until));
-        poll::readable(self.socket(), by.saturating_duration_since(Instant::now()))?;
+        let left = by.saturating_duration_since(Instant::now());
+        match self.checking() {
+            Some(check) => poll::readable(check, left)?,
+            None => poll::readable(self.socket(), left)?,
+        };
         Ok(())
     }
 
@@ -659,6 +699,11 @@ impl QuicConn {
             }
         }
     }
+}
+
+fn aim(sock: &UdpSocket, addr: SocketAddr) -> std::io::Result<()> {
+    sock.connect(addr)?;
+    sock.set_nonblocking(true)
 }
 
 /// Resumes when a session ticket exists, only with PSK-DHE, so forward secrecy holds.

@@ -26,9 +26,32 @@ fn malformed_in_memory_query_is_never_sent_as_servfail_wire() {
         Err(ForwardError::BadResponse)
     ));
     assert!(matches!(
-        crate::AuthorityExchange::tcp(server, &request, Instant::now()),
+        crate::ConnectionExchange::tcp(server, &request, Duration::from_secs(1)),
         Err(ForwardError::BadResponse)
     ));
+}
+
+#[test]
+fn a_query_holds_a_socket_for_each_plain_upstream_it_asks_at_once() {
+    let at = SocketAddr::from(([192, 0, 2, 1], 53));
+    let plain = vec![Upstream::udp(at), Upstream::tcp(at)];
+    let encrypted = vec![
+        Upstream::dot(at, "dns.test"),
+        Upstream::doh(at, "dns.test", "/dns-query"),
+        Upstream::doq(at, "dns.test"),
+        Upstream::doh3(at, "dns.test", "/dns-query"),
+    ];
+    let mixed = [plain.clone(), encrypted.clone()].concat();
+    let sockets = |upstreams: &[Upstream], at_once| {
+        Forwarder::with_upstreams(upstreams.to_vec(), Duration::from_secs(1))
+            .with_strategy(Strategy::Parallel)
+            .with_parallel_limit(at_once)
+            .sockets()
+    };
+    assert_eq!(sockets(&plain, 0), 2);
+    assert_eq!(sockets(&plain, 1), 1);
+    assert_eq!(sockets(&mixed, 0), 2);
+    assert_eq!(sockets(&encrypted, 0), 0);
 }
 
 #[test]

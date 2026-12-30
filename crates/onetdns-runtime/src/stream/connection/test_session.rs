@@ -37,7 +37,7 @@ impl TestQueries {
             start: now.instant,
             now,
             handler,
-            connections: Arc::default(),
+            connections: ConnectionLimiter::of_process().clone(),
             fallbacks: Pool::taking_turns("test-spare", resolve, usize::MAX),
             in_flight: InFlight::default(),
             writer: Writer::new(),

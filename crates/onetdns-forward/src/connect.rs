@@ -152,8 +152,8 @@ pub(crate) fn connect_upstream(
     Ok(DeadlineTcp::new(stream, deadline))
 }
 
-/// TCP to `endpoint`, then the TLS handshake under `cfg`, then `revocation` on the chain it
-/// verified, before anything is sent: the other order would send a query to a server whose
+/// TCP to `endpoint`, then the TLS handshake under `cfg`, then the revocation check in force on the
+/// chain it verified, before anything is sent: the other order would send a query to a server whose
 /// certificate is revoked. A certificate the check rejects is reported to the server with a fatal
 /// alert, as when TLS rejects it. A resumed session carries no certificate; the one it came from
 /// was checked.
@@ -164,7 +164,6 @@ pub(crate) fn connect_upstream(
 pub(crate) fn connect_tls(
     endpoint: &Endpoint,
     cfg: ClientConfig,
-    revocation: &RevocationCheck,
     deadline: Instant,
 ) -> Result<Connected, TlsFailure> {
     let started = Instant::now();
@@ -177,7 +176,7 @@ pub(crate) fn connect_tls(
     let server_name = cfg.server_name.clone();
     let mut tls = client_handshake(&mut tcp, cfg).map_err(TlsFailure::Handshake)?;
     if !tls.is_resumed() {
-        revocation
+        RevocationCheck::current()
             .run(tls.verified_chain(), &server_name)
             .inspect_err(|_| tls.reject_peer_certificate(&mut tcp))
             .map_err(TlsFailure::Revoked)?;
