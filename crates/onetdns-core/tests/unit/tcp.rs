@@ -51,12 +51,10 @@ fn connect_uses_the_configured_source_address() {
 fn a_stream_that_resets_on_close_resets_its_peer() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-    let (mut server, _) = listener.accept().unwrap();
+    // Armed first: macOS lets no option be set on a socket its peer has reset.
+    let mut server = crate::test_sockets::deadline_accept(&listener);
     reset_on_close(&client).unwrap();
     drop(client);
-    server
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
     let read = server.read(&mut [0u8; 1]);
     assert!(
         matches!(&read, Err(error) if error.kind() == io::ErrorKind::ConnectionReset),
