@@ -3,8 +3,11 @@ use super::*;
 #[test]
 fn the_ranges_are_sorted_and_apart() {
     for table in [WIDE, ZERO] {
+        for range in table {
+            assert!(range.0 <= range.1, "{range:x?}");
+        }
         for pair in table.windows(2) {
-            assert!(pair[0].0 <= pair[0].1 && pair[0].1 < pair[1].0, "{pair:x?}");
+            assert!(pair[0].1 < pair[1].0, "{pair:x?}");
         }
     }
 }
