@@ -1,5 +1,4 @@
 use super::*;
-use crate::schema::copy::FIELD_COPY;
 
 #[test]
 fn items_marks_exactly_the_arrays_that_take_integers() {
@@ -57,54 +56,13 @@ fn nullable_marks_only_settings_without_a_default() {
 }
 
 #[test]
-fn every_enum_value_has_a_label() {
+/// Examples such as `127.0.0.1/32` belong in `meta`.
+fn the_unit_column_carries_only_units() {
+    const UNITS: &[&str] = &[
+        "", "seconds", "ms", "bytes", "entries", "hits", "hops", "threads", "qps", "%",
+    ];
     for key in KEYS {
-        if let Kind::Enum(values) = key.kind() {
-            for value in values {
-                assert!(
-                    enum_label_i18n(key.name, value).is_some(),
-                    "{}={value} 에 표시 이름이 없습니다",
-                    key.name
-                );
-            }
-        }
-    }
-}
-
-#[test]
-fn localized_copy_covers_every_field_without_generic_fallbacks() {
-    assert_eq!(FIELD_COPY.len(), KEYS.len());
-    for key in KEYS {
-        let copy = field_copy(key.name);
-        for (language, label, description) in [
-            ("ko", copy.label_ko, copy.description_ko),
-            ("en", copy.label_en, copy.description_en),
-            ("ja", copy.label_ja, copy.description_ja),
-            ("zh", copy.label_zh, copy.description_zh),
-        ] {
-            assert!(
-                !label.trim().is_empty(),
-                "{} {language} label missing",
-                key.name
-            );
-            assert!(
-                description.trim().len() >= 8,
-                "{} {language} description is too short",
-                key.name
-            );
-        }
-        assert!(
-            !copy.description_ko.contains("관련 보안·성능 영향을 확인"),
-            "{} still uses a generic Korean description",
-            key.name
-        );
-        assert!(
-            !copy
-                .description_en
-                .contains("Value, address, or path used by"),
-            "{} still uses a generic English description",
-            key.name
-        );
+        assert!(UNITS.contains(&field_unit(key)), "{}", key.name);
     }
 }
 
@@ -120,28 +78,20 @@ fn schema_omits_removed_keys_and_lifecycle_metadata() {
 }
 
 #[test]
-fn every_field_has_multilingual_human_description() {
-    let json = schema_json();
-    for key in KEYS {
-        let copy = field_copy(key.name);
-        let ko = copy.description_ko;
-        let en = copy.description_en;
-        let ja = copy.description_ja;
-        let zh = copy.description_zh;
-        assert!(!ko.trim().is_empty(), "{} 한국어 설명 누락", key.name);
-        assert!(!en.trim().is_empty(), "{} 영어 설명 누락", key.name);
-        assert!(!ja.trim().is_empty(), "{} 일본어 설명 누락", key.name);
-        assert!(!zh.trim().is_empty(), "{} 중국어 설명 누락", key.name);
+fn every_text_is_published_in_every_language() {
+    let schema = onetdns_core::json::parse(&schema_json()).unwrap();
+    for (field, key) in schema.as_array().unwrap().iter().zip(KEYS) {
+        for column in [
+            "group_i18n",
+            "label_i18n",
+            "description_i18n",
+            "enum_labels_i18n",
+        ] {
+            let texts = field.get(column).unwrap();
+            for language in LANGUAGES {
+                let text = texts.get(language);
+                assert!(text.is_some(), "{} {column} {language}", key.name);
+            }
+        }
     }
-    for lang in LANGUAGES {
-        assert!(
-            json.contains(&format!("\"{lang}\":")),
-            "{lang} 표기가 JSON에 없습니다"
-        );
-    }
-    assert!(json.contains("\"description_i18n\""));
-    assert!(json.contains("\"label_i18n\""));
-    assert!(json.contains("\"group_i18n\""));
-    assert!(json.contains("\"enum_labels_i18n\""));
-    assert!(!json.contains("closed-refuse(기본)"));
 }

@@ -5,7 +5,7 @@ mod copy;
 
 use crate::key::{Key, Kind};
 use crate::KEYS;
-use copy::{enum_label_i18n, field_copy, group_i18n, LANGUAGES};
+use copy::{enum_labels, field_copy, group_i18n, LANGUAGES};
 
 /// Token lists are replaced through their own screen, never edited as text.
 fn field_editable(key: &Key) -> bool {
@@ -73,18 +73,16 @@ pub fn schema_json() -> String {
             values.join("|")
         };
         let enum_values: Vec<String> = values.iter().map(|value| json::escape(value)).collect();
-        let mut enum_labels: [Vec<String>; 4] = Default::default();
+        let mut enum_columns: [Vec<String>; 4] = Default::default();
         for value in values {
-            let labels = enum_label_i18n(key.name, value).unwrap_or_else(|| {
-                panic!("enum value {}={} has no localized label", key.name, value)
-            });
-            for (column, label) in enum_labels.iter_mut().zip(labels) {
+            let labels = enum_labels(key.name, value);
+            for (column, label) in enum_columns.iter_mut().zip(labels) {
                 column.push(format!("{}:{}", json::escape(value), json::escape(label)));
             }
         }
         let enum_i18n: Vec<String> = LANGUAGES
             .iter()
-            .zip(&enum_labels)
+            .zip(&enum_columns)
             .map(|(lang, column)| format!("\"{lang}\":{{{}}}", column.join(",")))
             .collect();
         out.push_str(&format!(

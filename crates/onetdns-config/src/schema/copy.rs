@@ -3238,167 +3238,309 @@ const REQUIRE_HYBRID_LABELS: [&str; 4] = [
     "仅允许混合",
 ];
 
-/// Order: ko, en, ja, zh.
-#[expect(clippy::too_many_lines)]
-pub(super) fn enum_label_i18n(key: &str, value: &str) -> Option<[&'static str; 4]> {
-    Some(match (key, value) {
-        ("mode", "personal") => [
+/// One row per value of an enum key: the key, the value, and its labels in ko, en, ja, zh.
+pub(super) static ENUM_LABELS: &[(&str, &str, [&str; 4])] = &[
+    (
+        "mode",
+        "personal",
+        [
             "내부 네트워크",
             "Private network",
             "内部ネットワーク",
             "私有网络",
         ],
-        ("mode", "public") => [
+    ),
+    (
+        "mode",
+        "public",
+        [
             "공개 DNS 서버",
             "Public DNS server",
             "公開 DNS サーバー",
             "公共 DNS 服务器",
         ],
-        ("backend", "forward") => FORWARD_LABELS,
-        ("backend", "recurse") => RECURSE_LABELS,
-        ("split_default", "forward") => FORWARD_LABELS,
-        ("split_default", "recurse") => RECURSE_LABELS,
-        ("backend", "split") => [
+    ),
+    ("backend", "forward", FORWARD_LABELS),
+    ("backend", "recurse", RECURSE_LABELS),
+    ("split_default", "forward", FORWARD_LABELS),
+    ("split_default", "recurse", RECURSE_LABELS),
+    (
+        "backend",
+        "split",
+        [
             "도메인별 분리",
             "Split by domain",
             "ドメイン別に分岐",
             "按域名分流",
         ],
-        ("upstream_strategy", "query_statistics") => [
+    ),
+    (
+        "upstream_strategy",
+        "query_statistics",
+        [
             "응답이 빠른 서버 우선",
             "Prefer the fastest server",
             "応答の速いサーバーを優先",
             "优先使用响应最快的服务器",
         ],
-        ("upstream_strategy", "user_order") => [
+    ),
+    (
+        "upstream_strategy",
+        "user_order",
+        [
             "설정 순서대로 시도",
             "Use configured order",
             "設定順に試行",
             "按配置顺序尝试",
         ],
-        ("upstream_strategy", "round_robin") => {
-            ["순환 분배", "Round robin", "順番に振り分け", "轮询"]
-        }
-        ("upstream_strategy", "parallel") => [
+    ),
+    (
+        "upstream_strategy",
+        "round_robin",
+        ["순환 분배", "Round robin", "順番に振り分け", "轮询"],
+    ),
+    (
+        "upstream_strategy",
+        "parallel",
+        [
             "동시에 질의",
             "Query in parallel",
             "同時に問い合わせ",
             "并行查询",
         ],
-        ("ecs_mode", "off") => DISABLED_LABELS,
-        ("ecs_mode", "strip") => [
+    ),
+    ("ecs_mode", "off", DISABLED_LABELS),
+    (
+        "ecs_mode",
+        "strip",
+        [
             "클라이언트 서브넷 제거",
             "Remove client subnet",
             "クライアントサブネットを削除",
             "移除客户端子网",
         ],
-        ("ecs_mode", "send") => [
+    ),
+    (
+        "ecs_mode",
+        "send",
+        [
             "클라이언트 서브넷 전달",
             "Send client subnet",
             "クライアントサブネットを送信",
             "发送客户端子网",
         ],
-        ("block_response", "nxdomain") => [
-            "도메인 없습니다(NXDOMAIN)",
+    ),
+    (
+        "block_response",
+        "nxdomain",
+        [
+            "도메인 없음(NXDOMAIN)",
             "Domain not found (NXDOMAIN)",
             "ドメインなし (NXDOMAIN)",
             "域名不存在（NXDOMAIN）",
         ],
-        ("block_response", "zero_ip") => [
+    ),
+    (
+        "block_response",
+        "zero_ip",
+        [
             "0.0.0.0 또는 :: 반환",
             "Return 0.0.0.0 or ::",
             "0.0.0.0 または :: を返す",
             "返回 0.0.0.0 或 ::",
         ],
-        ("block_response", "refused") => [
+    ),
+    (
+        "block_response",
+        "refused",
+        [
             "질의 거부(REFUSED)",
             "Refuse the query (REFUSED)",
             "問い合わせを拒否 (REFUSED)",
             "拒绝查询（REFUSED）",
         ],
-        ("block_response", "custom") => [
+    ),
+    (
+        "block_response",
+        "custom",
+        [
             "지정 주소 반환",
             "Return configured addresses",
             "指定したアドレスを返す",
             "返回指定地址",
         ],
-        ("tls_key_exchange", "prefer_hybrid") => PREFER_HYBRID_LABELS,
-        ("tls_key_exchange", "require_hybrid") => REQUIRE_HYBRID_LABELS,
-        ("upstream_tls_key_exchange", "prefer_hybrid") => PREFER_HYBRID_LABELS,
-        ("upstream_tls_key_exchange", "require_hybrid") => REQUIRE_HYBRID_LABELS,
-        ("control_tls_key_exchange", "prefer_hybrid") => PREFER_HYBRID_LABELS,
-        ("control_tls_key_exchange", "require_hybrid") => REQUIRE_HYBRID_LABELS,
-        ("tls_revocation", "off") => DISABLED_LABELS,
-        ("tls_revocation", "crl") => ["CRL", "CRL", "CRL", "CRL"],
-        ("tls_revocation", "ocsp") => ["OCSP", "OCSP", "OCSP", "OCSP"],
-        ("tls_revocation", "both") => ["CRL과 OCSP", "CRL and OCSP", "CRL と OCSP", "CRL 和 OCSP"],
-        ("acme_challenge", "http01") => ["HTTP-01", "HTTP-01", "HTTP-01", "HTTP-01"],
-        ("acme_challenge", "dns01") => ["DNS-01", "DNS-01", "DNS-01", "DNS-01"],
-        ("update_channel", "stable") => ["정식판", "Stable", "安定版", "稳定版"],
-        ("update_channel", "alpha") => ["알파", "Alpha", "アルファ", "Alpha"],
-        ("wasm_fail_mode", "closed-refuse") => [
+    ),
+    ("tls_key_exchange", "prefer_hybrid", PREFER_HYBRID_LABELS),
+    ("tls_key_exchange", "require_hybrid", REQUIRE_HYBRID_LABELS),
+    (
+        "upstream_tls_key_exchange",
+        "prefer_hybrid",
+        PREFER_HYBRID_LABELS,
+    ),
+    (
+        "upstream_tls_key_exchange",
+        "require_hybrid",
+        REQUIRE_HYBRID_LABELS,
+    ),
+    (
+        "control_tls_key_exchange",
+        "prefer_hybrid",
+        PREFER_HYBRID_LABELS,
+    ),
+    (
+        "control_tls_key_exchange",
+        "require_hybrid",
+        REQUIRE_HYBRID_LABELS,
+    ),
+    ("tls_revocation", "off", DISABLED_LABELS),
+    ("tls_revocation", "crl", ["CRL", "CRL", "CRL", "CRL"]),
+    ("tls_revocation", "ocsp", ["OCSP", "OCSP", "OCSP", "OCSP"]),
+    (
+        "tls_revocation",
+        "both",
+        ["CRL과 OCSP", "CRL and OCSP", "CRL と OCSP", "CRL 和 OCSP"],
+    ),
+    (
+        "acme_challenge",
+        "http01",
+        ["HTTP-01", "HTTP-01", "HTTP-01", "HTTP-01"],
+    ),
+    (
+        "acme_challenge",
+        "dns01",
+        ["DNS-01", "DNS-01", "DNS-01", "DNS-01"],
+    ),
+    (
+        "update_channel",
+        "stable",
+        ["정식판", "Stable", "安定版", "稳定版"],
+    ),
+    (
+        "update_channel",
+        "alpha",
+        ["알파", "Alpha", "アルファ", "Alpha"],
+    ),
+    (
+        "wasm_fail_mode",
+        "closed-refuse",
+        [
             "정책 실행 중 오류가 나면 질의를 거부함",
             "Refuse on error",
             "エラー時は問い合わせを拒否",
             "出错时拒绝查询",
         ],
-        ("wasm_fail_mode", "closed-block") => [
+    ),
+    (
+        "wasm_fail_mode",
+        "closed-block",
+        [
             "오류 시 차단 응답",
             "Block on error",
             "エラー時はブロック応答",
             "出错时返回拦截应答",
         ],
-        ("wasm_fail_mode", "open") => [
+    ),
+    (
+        "wasm_fail_mode",
+        "open",
+        [
             "오류 시 다음 규칙 계속",
             "Continue on error",
             "エラー時も次の規則を続行",
             "出错时继续下一条规则",
         ],
-        ("log_level", "error") => ["오류만", "Errors only", "エラーのみ", "仅错误"],
-        ("log_level", "warn") => ["경고 이상", "Warnings and errors", "警告以上", "警告及以上"],
-        ("log_level", "info") => [
+    ),
+    (
+        "log_level",
+        "error",
+        ["오류만", "Errors only", "エラーのみ", "仅错误"],
+    ),
+    (
+        "log_level",
+        "warn",
+        ["경고 이상", "Warnings and errors", "警告以上", "警告及以上"],
+    ),
+    (
+        "log_level",
+        "info",
+        [
             "일반 운영 정보",
             "Operational information",
             "通常の運用情報",
             "常规运行信息",
         ],
-        ("log_level", "debug") => [
+    ),
+    (
+        "log_level",
+        "debug",
+        [
             "문제 진단 정보",
             "Debug information",
             "デバッグ情報",
             "调试信息",
         ],
-        ("log_level", "trace") => [
+    ),
+    (
+        "log_level",
+        "trace",
+        [
             "상세 처리 추적",
             "Detailed tracing",
             "詳細な処理追跡",
             "详细处理跟踪",
         ],
-        ("cookies", "off") => DISABLED_LABELS,
-        ("cookies", "lenient") => [
+    ),
+    ("cookies", "off", DISABLED_LABELS),
+    (
+        "cookies",
+        "lenient",
+        [
             "쿠키가 있으면 검증",
             "Validate when present",
             "Cookie がある場合に検証",
             "有 Cookie 时验证",
         ],
-        ("cookies", "strict") => [
+    ),
+    (
+        "cookies",
+        "strict",
+        [
             "유효한 쿠키 필수",
             "Require a valid cookie",
             "有効な Cookie を必須にする",
             "必须携带有效 Cookie",
         ],
-        ("acl_unlisted", "deny") => [
+    ),
+    (
+        "acl_unlisted",
+        "deny",
+        [
             "거부로 응답(REFUSED)",
             "Refuse (REFUSED)",
             "拒否を返す (REFUSED)",
             "返回拒绝（REFUSED）",
         ],
-        ("acl_unlisted", "drop") => [
+    ),
+    (
+        "acl_unlisted",
+        "drop",
+        [
             "응답하지 않음",
             "Drop without a response",
             "応答しない",
             "不应答",
         ],
-        _ => return None,
-    })
+    ),
+];
+
+pub(super) fn enum_labels(key: &str, value: &str) -> &'static [&'static str; 4] {
+    ENUM_LABELS
+        .iter()
+        .find(|(of, name, _)| (*of, *name) == (key, value))
+        .map(|(_, _, labels)| labels)
+        .unwrap_or_else(|| panic!("enum value {key}={value} has no localized label"))
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/schema/copy.rs"]
+mod tests;
