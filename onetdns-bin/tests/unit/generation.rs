@@ -3,9 +3,10 @@ use super::*;
 use onetdns_core::test_scratch::ScratchDir;
 use onetdns_core::test_sockets::free_addr;
 use std::net::SocketAddr;
-use std::time::{Duration, Instant};
 
 use onetdns_core::MutexExt;
+
+use crate::testing::WAIT;
 
 /// Runs the generation loop over a file holding `asked`, with `last` as the last text that started.
 /// `serve` sees each generation's listen port and file; the file must never change.
@@ -1392,8 +1393,30 @@ fn a_view_finds_its_device_by_mac_from_the_start_and_after_a_hot_apply() {
 }
 
 #[test]
+/// The stop is set without a wake, so only a wait that ends when due finds it.
+fn the_wait_ends_when_the_next_try_is_due() {
+    let (end, ended) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let (stop, reload) = (AtomicBool::new(false), AtomicBool::new(false));
+        let waker = Arc::new(Waker::new().unwrap());
+        let between = || {
+            stop.store(true, Ordering::Relaxed);
+            Some(Instant::now() + Duration::from_millis(10))
+        };
+        let links = handoff::Links::default();
+        end.send(wait_for_wake(
+            &reload,
+            Some(&stop),
+            &links,
+            &waker,
+            &between,
+        ))
+    });
+    assert!(matches!(ended.recv_timeout(WAIT), Ok(Wake::Stop)));
+}
+
+#[test]
 fn the_wait_ends_as_soon_as_a_stop_a_reload_or_a_successor_arrives() {
-    use std::sync::atomic::AtomicBool;
     type Raise = fn(&AtomicBool, &AtomicBool, &handoff::Links);
     let raises: [(&str, Raise); 3] = [
         ("stop", |stop, _, _| crate::threads::raise(stop)),
@@ -1405,13 +1428,15 @@ fn the_wait_ends_as_soon_as_a_stop_a_reload_or_a_successor_arrives() {
     for (name, raise) in raises {
         let (stop, reload) = (AtomicBool::new(false), AtomicBool::new(false));
         let links = handoff::Links::default();
+        let waker = Arc::new(Waker::new().unwrap());
         let (ended, waited) = std::thread::scope(|scope| {
             let waiter = scope.spawn(|| {
-                let wake = wait_for_wake(&reload, Some(&stop), &links, &|| {});
-                (wake, std::time::Instant::now())
+                let limit = || Some(Instant::now() + WAIT);
+                let wake = wait_for_wake(&reload, Some(&stop), &links, &waker, &limit);
+                (wake, Instant::now())
             });
             std::thread::sleep(Duration::from_millis(50));
-            let raised = std::time::Instant::now();
+            let raised = Instant::now();
             raise(&stop, &reload, &links);
             let (wake, ended) = waiter.join().unwrap();
             (wake, ended.saturating_duration_since(raised))
@@ -1422,9 +1447,6 @@ fn the_wait_ends_as_soon_as_a_stop_a_reload_or_a_successor_arrives() {
             Wake::Successor(_) => "successor",
         };
         assert_eq!(ended, name, "대기는 알린 요청으로 끝나야 합니다");
-        assert!(
-            waited < crate::threads::SHUTDOWN_POLL / 2,
-            "{name} 요청이 오면 대기는 시간 한도를 채우지 않고 바로 끝나야 합니다: {waited:?}"
-        );
+        assert!(waited < WAIT / 2, "{name} 요청이 대기를 끝내지 않았습니다");
     }
 }

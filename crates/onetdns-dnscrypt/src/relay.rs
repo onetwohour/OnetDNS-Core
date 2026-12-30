@@ -12,7 +12,7 @@ use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use onetdns_core::poll::{AsSocket, Bell, Interest, PollSet};
+use onetdns_core::poll::{AsSocket, Interest, PollSet, Waker};
 use onetdns_core::udp::RecvWait;
 
 use crate::{read_qname, CLIENT_MAGIC_LEN, RESOLVER_MAGIC};
@@ -35,12 +35,6 @@ const MIN_QUERY: usize = MIN_RESPONSE;
 
 /// Clients give up on a server after about this long: dnscrypt-proxy's default query timeout.
 const RELAY_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// How long the relay thread sleeps with nothing to wait for, in case a ring was lost.
-const IDLE_WAIT: Duration = Duration::from_secs(1);
-
-/// Keeps a lasting poll failure from spinning.
-const POLL_FAILURE_PAUSE: Duration = Duration::from_millis(10);
 
 /// Datagrams read from one target per wake, so a target flooding its socket cannot hold the thread.
 const READS_PER_WAKE: usize = 8;
@@ -72,9 +66,17 @@ pub struct Relay {
     queued: Arc<AtomicUsize>,
     /// The most sockets the queue may hold, and the relay thread may wait on.
     limit: usize,
-    bell: SocketAddr,
-    /// Set while the relay thread waits, so only a query handed over then rings it.
+    waker: Arc<Waker>,
+    /// Set while the relay thread waits, so only a query handed over then wakes it.
     parked: Arc<AtomicBool>,
+}
+
+impl Drop for Relay {
+    /// Closes the queue, and wakes the relay thread to find it closed and end.
+    fn drop(&mut self) {
+        self.queue = mpsc::channel().0;
+        self.waker.wake();
+    }
 }
 
 /// A packet accepted for relaying, with where it goes.
@@ -125,8 +127,7 @@ impl Handed {
 }
 
 impl Relay {
-    /// Starts the relay thread, which waits on every relayed UDP query at once. It ends within
-    /// `RELAY_TIMEOUT` of the relay being dropped.
+    /// Starts the relay thread, which waits on every relayed UDP query at once.
     pub fn new(
         allow_target: impl Fn(SocketAddr) -> bool + Send + Sync + 'static,
     ) -> io::Result<Self> {
@@ -137,8 +138,7 @@ impl Relay {
         allow_target: impl Fn(SocketAddr) -> bool + Send + Sync + 'static,
         limit: usize,
     ) -> io::Result<Self> {
-        let bell = Bell::new()?;
-        let addr = bell.addr();
+        let waker = Arc::new(Waker::new()?);
         // `queued` bounds it; a bounded channel would allocate all `limit` slots up front.
         let (queue, queries) = mpsc::channel();
         let queued = Arc::new(AtomicUsize::new(0));
@@ -147,17 +147,17 @@ impl Relay {
             queued: queued.clone(),
         };
         let parked = Arc::new(AtomicBool::new(false));
-        let thread_parked = parked.clone();
+        let (woken, thread_parked) = (waker.clone(), parked.clone());
         std::thread::Builder::new()
             .name("dnscrypt-relay".into())
             .stack_size(RELAY_STACK_BYTES)
-            .spawn(move || wait_for_answers(&handed, &bell, &thread_parked, limit))?;
+            .spawn(move || wait_for_answers(&handed, &woken, &thread_parked, limit))?;
         Ok(Relay {
             allow_target: Box::new(allow_target),
             queue,
             queued,
             limit,
-            bell: addr,
+            waker,
             parked,
         })
     }
@@ -211,7 +211,7 @@ impl Relay {
         // sees the query.
         fence(Ordering::SeqCst);
         if self.parked.load(Ordering::Relaxed) && self.parked.swap(false, Ordering::Relaxed) {
-            onetdns_core::poll::ring(self.bell);
+            self.waker.wake();
         }
     }
 }
@@ -224,7 +224,7 @@ fn socket_limit() -> usize {
 }
 
 /// The relay thread. When the table is full, the query that has waited longest gives way.
-fn wait_for_answers(handed: &Handed, bell: &Bell, parked: &AtomicBool, limit: usize) {
+fn wait_for_answers(handed: &Handed, waker: &Waker, parked: &AtomicBool, limit: usize) {
     let mut waiting = VecDeque::new();
     let mut set = PollSet::default();
     let mut buf = vec![0u8; MAX_PACKET + 1];
@@ -263,20 +263,20 @@ fn wait_for_answers(handed: &Handed, bell: &Bell, parked: &AtomicBool, limit: us
             .iter()
             .map(|query| query.deadline)
             .min()
-            .map_or(IDLE_WAIT, |deadline| {
+            .map_or(Duration::MAX, |deadline| {
                 deadline.saturating_duration_since(now)
             });
-        let sockets = std::iter::once(bell.socket())
-            .chain(waiting.iter().map(|query| &query.socket))
-            .map(|socket| (socket as &dyn AsSocket, Interest::Read));
+        let queries = waiting.iter().map(|query| &query.socket as &dyn AsSocket);
+        let sockets = std::iter::once(waker.socket() as &dyn AsSocket)
+            .chain(queries)
+            .map(|socket| (socket, Interest::Read));
         let waited = set.wait(sockets, timeout);
         parked.store(false, Ordering::Relaxed);
         if waited.is_err() {
-            std::thread::sleep(POLL_FAILURE_PAUSE);
             continue;
         }
         if set.ready(0) {
-            bell.drain();
+            waker.clear();
         }
         let mut index = 0;
         let _ = onetdns_core::isolation::catch_request(|| {

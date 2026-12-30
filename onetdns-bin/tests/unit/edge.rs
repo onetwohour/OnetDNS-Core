@@ -319,6 +319,24 @@ fn a_service_that_cannot_start_leaves_the_others_to_start() {
     services.retire_all();
 }
 
+#[cfg(unix)]
+#[test]
+fn a_stop_ends_the_tftp_server_waiting_for_a_request() {
+    let root = ScratchDir::new();
+    let cfg = Config {
+        tftp_listen: ([127, 0, 0, 1], 0).into(),
+        ..Config::default()
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+    let server = start_tftp(&cfg, &root.display().to_string(), stop.clone()).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    crate::threads::raise(&stop);
+    crate::testing::wait_until(
+        "멈춤 신호가 TFTP 서버를 깨우지 않았습니다",
+        || server.is_finished(),
+    );
+}
+
 #[test]
 fn dhcp6_lease_lifetime_changes_edge_service_identity() {
     let mut cfg = Config {

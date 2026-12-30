@@ -1,5 +1,5 @@
 use super::*;
-use onetdns_core::poll::Bell;
+use onetdns_core::poll::Waker;
 use onetdns_core::test_scratch::ScratchDir;
 use std::sync::mpsc;
 
@@ -9,8 +9,7 @@ use std::sync::mpsc;
 fn a_failed_disk_job_ends_the_transfer_with_an_error() {
     let root = ScratchDir::new();
     std::fs::write(root.join("boot.bin"), [1u8; 10]).unwrap();
-    let bell = Bell::new().unwrap();
-    let disk = Disk::start("tftp-test", bell.addr()).unwrap();
+    let disk = Disk::start("tftp-test", Arc::new(Waker::new().unwrap())).unwrap();
     let peer = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     let unreadable = Done::Read {

@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use onetdns_proto::Message;
 
+use crate::poll::{any_ready, AsSocket, Interest, Waker};
 use crate::upstream;
 
 /// Past it, a stalled peer fails the test instead of hanging it. It outlasts the slowest exchange
@@ -31,6 +32,14 @@ pub fn deadline_accept(listener: &TcpListener) -> TcpStream {
     let waiting = crate::poll::readable(listener, DEADLINE).expect("waiting for the test peer");
     assert!(waiting, "the test peer did not connect");
     arm(listener.accept().expect("accepting the test peer").0)
+}
+
+/// Whether `waker` is woken in time. Clears it.
+pub fn woken(waker: &Waker, within: Duration) -> bool {
+    let watched = [(waker.socket() as &dyn AsSocket, Interest::Read)];
+    let woken = any_ready(watched, within).expect("waiting on the waker");
+    waker.clear();
+    woken
 }
 
 /// A loopback peer for one connection: it sends `response` once the request starts arriving, and

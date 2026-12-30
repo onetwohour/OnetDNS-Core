@@ -76,7 +76,7 @@ fn an_idle_task_sleeps_until_notify_a_query_deadline_or_a_due_zone() {
     );
 
     let kick = Arc::new(native::NotifyKick::default());
-    assert!(kick.take(refresh.bell.addr()).is_empty());
+    assert!(kick.take(&refresh.waker).is_empty());
     let pusher = {
         let kick = kick.clone();
         std::thread::spawn(move || {

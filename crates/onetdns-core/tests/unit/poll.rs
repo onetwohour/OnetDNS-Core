@@ -1,6 +1,7 @@
 use super::*;
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{TcpListener, TcpStream, UdpSocket};
+use std::sync::{mpsc, Arc};
 use std::time::Instant;
 
 #[test]
@@ -61,12 +62,12 @@ fn a_write_interest_wakes_for_room_to_write_and_a_read_one_does_not() {
     .unwrap());
 }
 
-fn reading(socket: &UdpSocket) -> (&dyn AsSocket, Interest) {
+fn reading(socket: &impl AsSocket) -> (&dyn AsSocket, Interest) {
     (socket, Interest::Read)
 }
 
 #[test]
-fn a_poll_set_tells_which_socket_woke_it_and_a_bell_ends_its_wait() {
+fn a_poll_set_tells_which_socket_woke_it() {
     let sockets: Vec<_> = (0..MAX_WATCHED * 4)
         .map(|_| crate::udp::bind(([127, 0, 0, 1], 0)).unwrap())
         .collect();
@@ -88,27 +89,6 @@ fn a_poll_set_tells_which_socket_woke_it_and_a_bell_ends_its_wait() {
     assert!(
         (0..last).all(|i| !set.ready(i)),
         "조용한 소켓을 깨어난 것으로 보았습니다"
-    );
-
-    let bell = Bell::new().unwrap();
-    let addr = bell.addr();
-    let ringer = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(50));
-        ring(addr);
-    });
-    let started = Instant::now();
-    set.wait([reading(bell.socket())], Duration::from_secs(5))
-        .unwrap();
-    assert!(
-        set.ready(0) && started.elapsed() < Duration::from_secs(2),
-        "ring 으로 보낸 데이터그램이 기다림을 끝내야 합니다"
-    );
-    ringer.join().unwrap();
-    bell.drain();
-    set.wait([reading(bell.socket())], Duration::ZERO).unwrap();
-    assert!(
-        !set.ready(0),
-        "drain 으로 비운 Bell 은 다시 깨우지 않아야 합니다"
     );
 }
 
@@ -337,6 +317,32 @@ fn a_waker_ends_waits_until_it_is_cleared() {
     assert_eq!(waited(&poller, SOON).len(), 1);
     waker.clear();
     assert_eq!(waited(&poller, Duration::ZERO), []);
+}
+
+#[test]
+fn a_waker_ends_a_wait_without_a_limit() {
+    let poll_set = |waker: &Waker| {
+        let mut set = PollSet::default();
+        set.wait([reading(waker.socket())], Duration::MAX).unwrap();
+        set.ready(0)
+    };
+    let poller = |waker: &Waker| {
+        let (poller, mut watch) = (Poller::new().unwrap(), Watch::default());
+        let socket = waker.socket();
+        watch.follow(&poller, socket, Interest::Read, 0).unwrap();
+        let mut ready = Vec::new();
+        poller.wait(&mut ready, None).unwrap();
+        ready.len() == 1
+    };
+    let waits: [fn(&Waker) -> bool; 2] = [poll_set, poller];
+    for wait in waits {
+        let waker = Arc::new(Waker::new().unwrap());
+        let (waiting, (done, ended)) = (waker.clone(), mpsc::channel());
+        std::thread::spawn(move || done.send(wait(&waiting)));
+        std::thread::sleep(Duration::from_millis(50));
+        waker.wake();
+        assert_eq!(ended.recv_timeout(SOON), Ok(true));
+    }
 }
 
 #[test]

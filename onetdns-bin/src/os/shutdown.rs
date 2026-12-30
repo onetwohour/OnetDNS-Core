@@ -5,6 +5,10 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock};
 
+use onetdns_core::poll::Waker;
+
+use crate::error::{BoxResult, Context};
+
 #[cfg(any(target_os = "android", target_os = "netbsd", target_os = "openbsd"))]
 use libc::__errno as errno_slot;
 #[cfg(any(target_os = "linux", target_os = "dragonfly"))]
@@ -12,22 +16,36 @@ use libc::__errno_location as errno_slot;
 #[cfg(any(target_vendor = "apple", target_os = "freebsd"))]
 use libc::__error as errno_slot;
 
-/// Set by the signal handler.
-static SHUTDOWN_FLAG: OnceLock<Arc<AtomicBool>> = OnceLock::new();
+struct Shutdown {
+    flag: Arc<AtomicBool>,
+    waker: Arc<Waker>,
+}
+
+static INSTALLED: OnceLock<Shutdown> = OnceLock::new();
 
 /// Stops the server the way a shutdown signal does.
 pub(crate) fn request_shutdown() {
-    if let Some(flag) = SHUTDOWN_FLAG.get() {
-        crate::threads::raise(flag);
+    if let Some(installed) = INSTALLED.get() {
+        crate::threads::raise(&installed.flag);
     }
 }
 
-/// Port of the loopback bell the serving loop waits on, or 0. A signal handler cannot take the
-/// lock `threads::raise` takes, so it rings this bell itself.
-#[cfg(unix)]
-static SIGNAL_BELL: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+/// For a loop that ends on `stop`. A signal handler cannot take the lock `threads::raise` takes, so
+/// it wakes the loop that ends on the installed flag itself.
+pub(crate) fn waker(stop: Option<&AtomicBool>) -> BoxResult<Arc<Waker>> {
+    let is_stop = |flag: &AtomicBool| stop.is_some_and(|stop| std::ptr::eq(stop, flag));
+    match INSTALLED.get().filter(|installed| is_stop(&installed.flag)) {
+        Some(installed) => Ok(installed.waker.clone()),
+        None => open_waker(),
+    }
+}
 
-/// Only an atomic store and a `sendto`, both safe in a signal handler. `errno` is put back, since
+fn open_waker() -> BoxResult<Arc<Waker>> {
+    let waker = Waker::new().with_context(|| "Could not open the socket that wakes the server")?;
+    Ok(Arc::new(waker))
+}
+
+/// Only an atomic store and a `write`, both safe in a signal handler. `errno` is put back, since
 /// the code the signal interrupted may be about to read it.
 #[cfg(unix)]
 extern "C" fn handle_shutdown_signal(_sig: libc::c_int) {
@@ -36,37 +54,12 @@ extern "C" fn handle_shutdown_signal(_sig: libc::c_int) {
         let errno = errno_slot();
         (errno, errno.read())
     };
-    if let Some(flag) = SHUTDOWN_FLAG.get() {
-        flag.store(true, Ordering::SeqCst);
-    }
-    let port = SIGNAL_BELL.load(Ordering::Acquire);
-    if port != 0 {
-        onetdns_core::poll::ring((std::net::Ipv4Addr::LOCALHOST, port).into());
+    if let Some(installed) = INSTALLED.get() {
+        installed.flag.store(true, Ordering::SeqCst);
+        installed.waker.wake();
     }
     // SAFETY: as above.
     unsafe { errno.write(saved) };
-}
-
-/// While held, a shutdown signal also rings `bell`. Only the loop waiting on the installed flag,
-/// the one a signal sets, gets the ring.
-#[cfg(unix)]
-pub(crate) fn ring_on_signal(stop: &AtomicBool, bell: std::net::SocketAddr) -> Option<SignalBell> {
-    let installed = SHUTDOWN_FLAG.get()?;
-    if !std::ptr::eq(&**installed, stop) || bell.ip() != std::net::Ipv4Addr::LOCALHOST {
-        return None;
-    }
-    SIGNAL_BELL.store(bell.port(), Ordering::Release);
-    Some(SignalBell(bell.port()))
-}
-
-#[cfg(unix)]
-pub(crate) struct SignalBell(u16);
-
-#[cfg(unix)]
-impl Drop for SignalBell {
-    fn drop(&mut self) {
-        let _ = SIGNAL_BELL.compare_exchange(self.0, 0, Ordering::AcqRel, Ordering::Relaxed);
-    }
 }
 
 /// Ctrl+C and Ctrl+Break stop the server; other events, such as closing the console, keep their
@@ -83,9 +76,8 @@ unsafe extern "system" fn handle_console_ctrl(event: u32) -> i32 {
     }
 }
 
-pub(crate) fn install_shutdown_handler() -> Arc<AtomicBool> {
-    let flag = Arc::new(AtomicBool::new(false));
-    let _ = SHUTDOWN_FLAG.set(flag.clone());
+pub(crate) fn install_shutdown_handler() -> BoxResult<Arc<AtomicBool>> {
+    let flag = install()?.flag.clone();
     #[cfg(unix)]
     unsafe {
         let mut action: libc::sigaction = std::mem::zeroed();
@@ -109,7 +101,15 @@ pub(crate) fn install_shutdown_handler() -> Arc<AtomicBool> {
             SetConsoleCtrlHandler(Some(handle_console_ctrl), 1);
         }
     }
-    flag
+    Ok(flag)
+}
+
+fn install() -> BoxResult<&'static Shutdown> {
+    let waker = open_waker()?;
+    Ok(INSTALLED.get_or_init(|| Shutdown {
+        flag: Arc::default(),
+        waker,
+    }))
 }
 
 #[cfg(all(test, unix))]

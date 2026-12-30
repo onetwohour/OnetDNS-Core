@@ -79,14 +79,19 @@ fn a_connection_without_its_answer_is_not_kept() {
 }
 
 #[test]
-fn a_dot_thread_is_not_waited_for_past_the_deadline() {
-    let (_answered, answer) = sync_channel(1);
-    let thread = DotThread {
-        bell: Bell::new().unwrap(),
+fn a_dot_thread_is_not_waited_for_past_the_deadline_or_its_end() {
+    let (answered, answer) = sync_channel(1);
+    let mut thread = DotThread {
+        done: pipe().unwrap().0,
         answer,
-        deadline: Instant::now(),
+        deadline: Instant::now() + Duration::from_secs(60),
     };
+    assert!(thread.advance().is_none());
+    thread.deadline = Instant::now();
     assert!(matches!(thread.advance(), Some(Err(ForwardError::Timeout))));
+    drop(answered);
+    let died = thread.advance();
+    assert!(matches!(died, Some(Err(ForwardError::BadResponse))));
 }
 
 #[test]

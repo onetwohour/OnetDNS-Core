@@ -15,8 +15,10 @@ use std::net::TcpListener;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use onetdns_config::{AclUnlisted, Config};
+use onetdns_core::poll::{AsSocket, Interest, PollSet, Waker};
 use onetdns_core::{AccessControl, MutexExt, RateLimiter, SnapshotCell};
 use onetdns_edge::{dhcp, dhcp6};
 
@@ -36,7 +38,7 @@ use crate::os::shutdown::install_shutdown_handler;
 use crate::resolver::host::{blocklist_host_resolver, revocation_host_resolver};
 use crate::resolver::upstream::stats::{load_upstream_stats, upstream_stats_path};
 use crate::resolver::upstream::{build_forward_backend, ensure_resolution_sources_not_self};
-use crate::threads::{JobGroup, ServiceCleanup};
+use crate::threads::{JobGroup, ServiceCleanup, Sleeper};
 use crate::tls_material::install_upstream_tls_policy;
 use crate::transport::dnscrypt::{reconcile_dnscrypt, DnscryptIdentitySlot};
 use crate::transport::{reconcile_listeners, spawn_tls_cert_watch, ListenerSet, TlsSlots};
@@ -83,7 +85,7 @@ pub(crate) fn run(config_path: Option<PathBuf>, no_web: bool) -> BoxResult<()> {
     if !update::install::supervised_child() {
         config_path = start_config(config_path, no_web)?;
     }
-    let stop = install_shutdown_handler();
+    let stop = install_shutdown_handler()?;
     update::launch::register(stop.clone());
 
     let shared = ServeShared::default();
@@ -895,6 +897,7 @@ impl Generation {
             dashboard,
             hot_apply,
         } = control;
+        let waker = crate::os::shutdown::waker(self.external_stop.as_deref())?;
         let listeners = Arc::new(ListenerSet::with_dashboard(dashboard));
         let listeners_restart = self.listeners_restart(&listeners, native_handler, parts);
         let handover = handoff::Handoff {
@@ -945,6 +948,7 @@ impl Generation {
             shutdown: self.shutdown,
             reload: self.reload,
             external_stop: self.external_stop,
+            waker,
             predecessor: self.predecessor,
             _hot_apply: hot_apply,
         })
@@ -995,6 +999,7 @@ struct Running {
     shutdown: Arc<AtomicBool>,
     reload: Arc<AtomicBool>,
     external_stop: Option<Arc<AtomicBool>>,
+    waker: Arc<Waker>,
     predecessor: Option<handoff::PredecessorLink>,
     /// What hot apply swaps lives as long as the generation; see [`hot_apply::HotAppliers`].
     _hot_apply: Arc<hot_apply::HotApplyDeps>,
@@ -1052,8 +1057,9 @@ impl Running {
     fn wait_and_stop(self, links: &handoff::Links) -> bool {
         let stopping = || stop_requested(self.external_stop.as_deref());
         let retry = || self.handover.exclusive.retry(&self.runtime_cfg);
+        let stop = self.external_stop.as_deref();
         let (reloaded, stopped) = loop {
-            match wait_for_wake(&self.reload, self.external_stop.as_deref(), links, &retry) {
+            match wait_for_wake(&self.reload, stop, links, &self.waker, &retry) {
                 Wake::Stop => break (false, true),
                 Wake::Reload => break (true, false),
                 Wake::Successor(link) => {
@@ -1100,32 +1106,21 @@ enum Wake {
     Successor(handoff::SuccessorLink),
 }
 
-/// Whoever sets a stop or a reload, or offers a successor, ends the wait at once. `SHUTDOWN_POLL`
-/// only bounds a wake that went missing, and is all a generation without a bell has. `between`
-/// runs before each wait, so at least once a `SHUTDOWN_POLL`.
+/// Whoever sets a stop or a reload, or offers a successor, ends the wait at once. `between` runs
+/// before each wait, and names the time to run it again.
 fn wait_for_wake(
     reload: &AtomicBool,
     external_stop: Option<&AtomicBool>,
     links: &handoff::Links,
-    between: &dyn Fn(),
+    waker: &Arc<Waker>,
+    between: &dyn Fn() -> Option<Instant>,
 ) -> Wake {
-    use crate::threads::SHUTDOWN_POLL;
-    let on_timer = |error: std::io::Error| {
-        onetdns_core::warn!(event = "server.wake_bell_failed", %error, "Could not use the socket that wakes the server for a stop, reload or handoff; checking on a timer instead");
-    };
-    let mut bell = onetdns_core::poll::Bell::new().map_err(on_timer).ok();
     let signals: Vec<_> = [Some(reload), Some(links.offered()), external_stop]
         .into_iter()
         .flatten()
         .collect();
-    let _sleeper = bell
-        .as_ref()
-        .map(|bell| crate::threads::Sleeper::bell(bell.addr(), &signals));
-    #[cfg(unix)]
-    let _signal = bell
-        .as_ref()
-        .zip(external_stop)
-        .and_then(|(bell, stop)| crate::os::shutdown::ring_on_signal(stop, bell.addr()));
+    let _sleeper = Sleeper::polling(waker, &signals);
+    let mut waiting = PollSet::default();
     loop {
         if external_stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
             onetdns_core::info!(
@@ -1150,19 +1145,12 @@ fn wait_for_wake(
             );
             return Wake::Successor(link);
         }
-        between();
-        let Some(ringing) = &bell else {
-            std::thread::sleep(SHUTDOWN_POLL);
-            continue;
-        };
-        match onetdns_core::poll::readable(ringing.socket(), SHUTDOWN_POLL) {
-            Ok(true) => ringing.drain(),
-            Ok(false) => {}
-            Err(error) => {
-                on_timer(error);
-                bell = None;
-            }
-        }
+        let timeout = between().map_or(Duration::MAX, |at| {
+            at.saturating_duration_since(Instant::now())
+        });
+        // A wait the OS refuses pauses, and the loop looks at the flags again either way.
+        let _ = waiting.wait([(waker.socket() as &dyn AsSocket, Interest::Read)], timeout);
+        waker.clear();
     }
 }
 

@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use onetdns_config::Config;
+use onetdns_core::poll::Waker;
 use onetdns_core::{MutexExt, SnapshotCell};
 
 use super::ServeShared;
@@ -106,8 +107,8 @@ impl ServeShared {
                         ControlListener::Http,
                         addr,
                         generation,
-                        move |listener, stop, bell| {
-                            onetdns_control::serve_listener(listener, state, stop, bell)
+                        move |listener, stop, waker| {
+                            onetdns_control::serve_listener(listener, state, stop, waker)
                         },
                     )?;
                 }
@@ -136,12 +137,12 @@ impl ServeShared {
                         ControlListener::Https,
                         addr,
                         generation,
-                        move |listener, stop, bell| {
+                        move |listener, stop, waker| {
                             onetdns_control::serve_https_listener(
                                 listener,
                                 state,
                                 stop,
-                                bell,
+                                waker,
                                 certificate,
                             )
                         },
@@ -221,7 +222,7 @@ fn share_control_listener(
 }
 
 /// `serve` runs on a new thread and returns once `stop` is set and it no longer accepts. Raising
-/// `stop` rings the bell it gets.
+/// `stop` wakes the waker it gets.
 fn open_control_listener(
     jobs: &JobGroup,
     slot: &Arc<Mutex<Option<TcpListener>>>,
@@ -231,7 +232,7 @@ fn open_control_listener(
     serve: impl FnOnce(
             TcpListener,
             Arc<std::sync::atomic::AtomicBool>,
-            onetdns_core::poll::Bell,
+            &Waker,
         ) -> std::io::Result<std::thread::JoinHandle<()>>
         + Send
         + 'static,
@@ -259,15 +260,16 @@ fn open_control_listener(
     // Start the new listener before stopping the old one, which finishes responses in flight.
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let listener_stop = stop.clone();
-    let bell = onetdns_core::poll::Bell::new()
+    let waker = Waker::new()
+        .map(Arc::new)
         .map_err(|error| format!("Could not start the dashboard thread: {error}"))?;
     let thread = std::thread::Builder::new()
         .name(format!("onetdns-{}", kind.name()))
         .spawn(move || {
-            let _sleeper = crate::threads::Sleeper::bell(bell.addr(), &[&listener_stop]);
+            let _sleeper = crate::threads::Sleeper::polling(&waker, &[&*listener_stop]);
             // Ends once it stops accepting; the connections it took finish on the thread it
             // returns.
-            if let Err(error) = serve(listener, listener_stop, bell) {
+            if let Err(error) = serve(listener, listener_stop.clone(), &waker) {
                 onetdns_core::error!(event = "control.stopped", %error, "Stopped the dashboard service");
             }
         })

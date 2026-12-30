@@ -73,11 +73,13 @@ mod system {
     use std::io;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
     use std::time::Duration;
 
-    use onetdns_core::poll::{self, AsSocket, Bell, Interest};
+    use onetdns_core::poll::{self, AsSocket, Interest, Waker};
 
     use super::{netlink, Neighbors, Table};
+    use crate::threads::Sleeper;
 
     /// A netlink header and an ndmsg.
     const REQUEST_LEN: usize = 28;
@@ -92,8 +94,7 @@ mod system {
     /// The kernel's reports of changes to the table.
     pub(in super::super) struct Changes {
         socket: OwnedFd,
-        /// Rung when the stop signal is raised.
-        bell: Bell,
+        waker: Arc<Waker>,
     }
 
     impl Changes {
@@ -116,7 +117,7 @@ mod system {
             }
             Ok(Self {
                 socket,
-                bell: Bell::new()?,
+                waker: Arc::new(Waker::new()?),
             })
         }
 
@@ -127,7 +128,7 @@ mod system {
             known: &Neighbors,
             stop: &AtomicBool,
         ) -> io::Result<bool> {
-            let _sleeper = crate::threads::Sleeper::bell(self.bell.addr(), &[stop]);
+            let _sleeper = Sleeper::polling(&self.waker, &[stop]);
             loop {
                 if self.changed(known)? {
                     return Ok(false);
@@ -136,11 +137,11 @@ mod system {
                     return Ok(true);
                 }
                 let watched: [(&dyn AsSocket, Interest); 2] = [
-                    (self.bell.socket(), Interest::Read),
+                    (self.waker.socket(), Interest::Read),
                     (&self.socket, Interest::Read),
                 ];
                 poll::any_ready(watched, Duration::MAX)?;
-                self.bell.drain();
+                self.waker.clear();
             }
         }
 

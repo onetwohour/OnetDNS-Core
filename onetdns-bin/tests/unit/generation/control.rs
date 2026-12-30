@@ -1,4 +1,33 @@
+use std::sync::atomic::Ordering;
+
+use onetdns_core::test_sockets::woken;
+
 use super::*;
+use crate::testing::WAIT;
+
+#[test]
+fn retiring_a_dashboard_listener_wakes_it() {
+    let jobs = JobGroup::default();
+    let (waiting, started) = std::sync::mpsc::channel();
+    let (report, stopped) = std::sync::mpsc::channel();
+    open_control_listener(
+        &jobs,
+        &Arc::default(),
+        ControlListener::Http,
+        ([127, 0, 0, 1], 0).into(),
+        1,
+        move |_, stop, waker| {
+            waiting.send(()).unwrap();
+            let stopped = woken(waker, WAIT) && stop.load(Ordering::SeqCst);
+            report.send(stopped).unwrap();
+            Ok(std::thread::spawn(|| {}))
+        },
+    )
+    .unwrap();
+    started.recv().unwrap();
+    jobs.retire_all();
+    assert_eq!(stopped.recv(), Ok(true));
+}
 
 #[test]
 /// Like every other listener, and as the listen address check assumes, `[::]` takes IPv4 too.

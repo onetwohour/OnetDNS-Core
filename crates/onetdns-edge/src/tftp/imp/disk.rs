@@ -2,13 +2,12 @@
 //! thread hands that work here and goes on serving.
 
 use std::io;
-use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
-use onetdns_core::poll::ring;
+use onetdns_core::poll::Waker;
 
 type Job = Box<dyn FnOnce() + Send>;
 
@@ -23,8 +22,8 @@ pub(super) struct Disk {
 }
 
 impl Disk {
-    /// Rings `bell` after each job, so the server thread wakes to its outcome.
-    pub(super) fn start(name: &str, bell: SocketAddr) -> io::Result<Self> {
+    /// Wakes the server thread after each job, to its outcome.
+    pub(super) fn start(name: &str, waker: Arc<Waker>) -> io::Result<Self> {
         let (jobs, queue) = mpsc::channel::<Job>();
         let stopping = Arc::new(AtomicBool::new(false));
         let stop = stopping.clone();
@@ -36,7 +35,7 @@ impl Disk {
                     // file.
                     if !stop.load(Ordering::Relaxed) {
                         job();
-                        ring(bell);
+                        waker.wake();
                     }
                 }
             })?;

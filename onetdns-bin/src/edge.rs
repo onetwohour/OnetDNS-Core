@@ -14,7 +14,7 @@ use onetdns_edge::dnr::Instance;
 use onetdns_edge::{dhcp, dhcp6, ra, tftp};
 
 use crate::atomic_file::atomic_write;
-use crate::threads::{JobGroup, JobGroupLock};
+use crate::threads::{JobGroup, JobGroupLock, Sleeper};
 use crate::{os::mac, transport::dnr};
 
 mod lease_sync;
@@ -804,6 +804,22 @@ fn start_missing(
     }
 }
 
+fn start_tftp(cfg: &Config, root: &str, stop: Arc<AtomicBool>) -> std::io::Result<JoinHandle<()>> {
+    let server = tftp::Server::open(
+        std::path::Path::new(root),
+        cfg.tftp_listen,
+        cfg.tftp_read_allow.clone(),
+        cfg.tftp_writable,
+        cfg.tftp_write_allow.clone(),
+        cfg.tftp_allow_overwrite,
+    )?;
+    let thread = std::thread::Builder::new().name("tftp".into());
+    thread.spawn(move || {
+        let _sleeper = Sleeper::polling(server.waker(), &[&stop]);
+        server.run(&stop);
+    })
+}
+
 /// `None` when the service has nothing to do.
 fn start_edge_service(
     kind: &str,
@@ -841,16 +857,8 @@ fn start_edge_service(
                 .tftp_root
                 .as_deref()
                 .ok_or("tftp_enable needs tftp_root")?;
-            tftp::spawn_tftp(
-                root.into(),
-                cfg.tftp_listen,
-                cfg.tftp_read_allow.clone(),
-                cfg.tftp_writable,
-                cfg.tftp_write_allow.clone(),
-                cfg.tftp_allow_overwrite,
-                stop.clone(),
-            )
-            .map_err(|error| format!("Could not open the TFTP listening address: {error}"))?
+            start_tftp(cfg, root, stop.clone())
+                .map_err(|error| format!("Could not open the TFTP listening address: {error}"))?
         }
         "ra" => {
             return ra::spawn_ra(build_ra_config(cfg)?, stop.clone(), announce.clone())

@@ -1,38 +1,21 @@
 use super::*;
-use onetdns_core::poll::{readable, Bell};
+use onetdns_core::test_sockets::woken;
 use std::time::Duration;
 
-/// Stands in for `install_shutdown_handler` without taking over this process's signals.
-fn installed() -> &'static Arc<AtomicBool> {
-    SHUTDOWN_FLAG.get_or_init(|| Arc::new(AtomicBool::new(false)))
-}
-
-fn rung(bell: &Bell) -> bool {
-    let rung = readable(bell.socket(), Duration::from_millis(200)).unwrap();
-    bell.drain();
-    rung
-}
-
 #[test]
-fn a_shutdown_signal_rings_the_loop_waiting_on_the_installed_flag() {
-    let installed = installed();
-    let bell = Bell::new().unwrap();
-    let other = AtomicBool::new(false);
-    assert!(
-        ring_on_signal(&other, bell.addr()).is_none(),
-        "a loop that does not wait on the flag a signal sets must not be rung by one"
-    );
-
-    let registered = ring_on_signal(installed, bell.addr());
-    assert!(registered.is_some());
+fn a_shutdown_signal_wakes_the_loop_that_ends_on_the_installed_flag() {
+    // Without the handler, which would take over this process's signals.
+    let installed = install().unwrap();
+    let waiting = waker(Some(&installed.flag)).unwrap();
+    let elsewhere = waker(Some(&AtomicBool::new(false))).unwrap();
     handle_shutdown_signal(libc::SIGTERM);
-    assert!(installed.load(Ordering::SeqCst));
+    assert!(installed.flag.load(Ordering::SeqCst));
     assert!(
-        rung(&bell),
-        "the signal handler must ring the loop waiting on the flag it sets"
+        !woken(&elsewhere, Duration::ZERO),
+        "a signal must not wake a loop that ends on another flag"
     );
-
-    drop(registered);
-    handle_shutdown_signal(libc::SIGTERM);
-    assert!(!rung(&bell), "a loop done waiting must not be rung again");
+    assert!(
+        woken(&waiting, Duration::from_secs(5)),
+        "a signal must wake the loop that ends on the flag it sets"
+    );
 }

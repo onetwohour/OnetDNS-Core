@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use onetdns_core::listen::{accept_may_continue, ACCEPT_RETRY};
 use onetdns_core::memory::{Budget, Buffer, Share};
-use onetdns_core::poll::{AsSocket, Bell, Interest, PacedPoll};
+use onetdns_core::poll::{AsSocket, Interest, PacedPoll, Waker};
 use onetdns_core::tcp::{DeadlineTcp, DRAIN_IDLE};
 use onetdns_core::MutexExt;
 
@@ -32,10 +32,6 @@ pub(super) const CONTROL_WRITE_TIMEOUT_SECS: u64 = 30;
 
 /// How long a stopped listener waits for requests still arriving.
 const CONTROL_DRAIN_GRACE_SECS: u64 = 5;
-
-/// A stop rings the accept loop's bell, so this bounds its wait only for a ring that went missing:
-/// a stop then takes no longer to reach it than it takes the server's other jobs.
-const MAX_WAIT: Duration = Duration::from_millis(500);
 
 /// Flags that end a connection early. `drain`: the listener stopped accepting, and a read with
 /// nothing received yet ends after DRAIN_IDLE. `stop`: reads end now. The dashboard WebSocket
@@ -310,14 +306,14 @@ impl Intake {
 ///
 /// Returns once `shutdown` is set and it no longer accepts, so another handle on the same socket
 /// takes the connections that arrive next. The connections it took are answered on the returned
-/// thread. Whoever sets `shutdown` rings `bell`, which the loop waits on with its sockets.
+/// thread. Whoever sets `shutdown` wakes `waker`, which the loop waits on with its sockets.
 pub fn serve_listener(
     listener: TcpListener,
     state: AppState,
     shutdown: Arc<std::sync::atomic::AtomicBool>,
-    bell: Bell,
+    waker: &Waker,
 ) -> std::io::Result<std::thread::JoinHandle<()>> {
-    serve_listener_with(listener, state, shutdown, bell, None)
+    serve_listener_with(listener, state, shutdown, waker, None)
 }
 
 /// The certificate the HTTPS listener presents; read at each accept, so a renewed certificate
@@ -331,10 +327,10 @@ pub fn serve_https_listener(
     listener: TcpListener,
     state: AppState,
     shutdown: Arc<std::sync::atomic::AtomicBool>,
-    bell: Bell,
+    waker: &Waker,
     certificate: CertificateSource,
 ) -> std::io::Result<std::thread::JoinHandle<()>> {
-    serve_listener_with(listener, state, shutdown, bell, Some(certificate))
+    serve_listener_with(listener, state, shutdown, waker, Some(certificate))
 }
 
 /// The management server on a `listen_doh` address. DoH hands it whole HTTP/1.1 connections and
@@ -490,13 +486,13 @@ fn relayed_response(peer: SocketAddr, local: SocketAddr, write: impl FnOnce(Shar
     response
 }
 
-/// Waits on the listener, the bell, and every pending connection at once, so the loop runs only
-/// when a connection arrives, a request makes progress, a deadline passes, or a stop rings.
+/// Waits on the listener, the waker, and every pending connection at once, so the loop runs only
+/// when a connection arrives, a request makes progress, a deadline passes, or a stop wakes it.
 fn serve_listener_with(
     listener: TcpListener,
     state: AppState,
     shutdown: Arc<std::sync::atomic::AtomicBool>,
-    bell: Bell,
+    waker: &Waker,
     certificate: Option<CertificateSource>,
 ) -> std::io::Result<std::thread::JoinHandle<()>> {
     use std::sync::atomic::Ordering;
@@ -515,10 +511,11 @@ fn serve_listener_with(
         let timeout = pending
             .iter()
             .map(|waiting| waiting.deadline.saturating_duration_since(now))
-            .fold(MAX_WAIT, Duration::min);
+            .min()
+            .unwrap_or(Duration::MAX);
         let watched = [
             (&listener as &dyn AsSocket, Interest::Read),
-            (bell.socket() as &dyn AsSocket, Interest::Read),
+            (waker.socket() as &dyn AsSocket, Interest::Read),
         ];
         let sockets = watched
             .into_iter()
@@ -527,7 +524,7 @@ fn serve_listener_with(
             record_control_error("wait", None, error);
         }
         if poll.ready(1) {
-            bell.drain();
+            waker.clear();
         }
         reap_control_connections(&mut connections);
         promote_control_connections(

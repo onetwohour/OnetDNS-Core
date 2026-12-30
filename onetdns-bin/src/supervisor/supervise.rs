@@ -444,7 +444,7 @@ pub fn run(config_path: Option<PathBuf>, no_web: bool) -> BoxResult<()> {
     match supervise(
         config_path,
         no_web,
-        crate::os::shutdown::install_shutdown_handler(),
+        crate::os::shutdown::install_shutdown_handler()?,
         &mut || {},
         None,
     )? {

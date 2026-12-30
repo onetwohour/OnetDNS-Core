@@ -2,11 +2,11 @@
 //! so one thread can drive many. Over UDP the resolver asks from its own sockets.
 
 use std::net::SocketAddr;
-use std::sync::mpsc::{sync_channel, Receiver};
+use std::sync::mpsc::{sync_channel, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 use onetdns_core::memory::Holder;
-use onetdns_core::poll::{handle, AsSocket, Bell, Handle, Interest, Poller, Watch};
+use onetdns_core::poll::{handle, pipe, AsSocket, Handle, Interest, Pipe, Poller, Watch};
 use onetdns_core::workers::{self, Extra};
 use onetdns_proto::Message;
 
@@ -145,7 +145,7 @@ impl Connection {
         match self {
             Connection::Tcp(exchange) => (exchange.stream(), exchange.interest()),
             Connection::Doq(exchange) => (exchange.socket(), Interest::Read),
-            Connection::Dot(thread) => (thread.bell.socket(), Interest::Read),
+            Connection::Dot(thread) => (&thread.done, Interest::Read),
         }
     }
 }
@@ -153,8 +153,8 @@ impl Connection {
 /// A query over DoT, whose handshake blocks, on a thread of its own. A server that holds the
 /// connection open keeps that thread until the deadline, so it takes a place the process shares.
 struct DotThread {
-    /// Rung with the answer.
-    bell: Bell,
+    /// Readable once the thread is done with `answer`.
+    done: Pipe,
     answer: Receiver<Result<Message, ForwardError>>,
     deadline: Instant,
 }
@@ -175,37 +175,36 @@ impl DotThread {
         deadline: Instant,
     ) -> Result<Self, ForwardError> {
         let place = place.ok_or(ForwardError::Busy)?;
-        let bell = Bell::new()?;
-        let addr = bell.addr();
+        let (done, ending) = pipe()?;
         let timeout = deadline.saturating_duration_since(Instant::now());
         let (answered, answer) = sync_channel(1);
         std::thread::Builder::new()
             .name("authority-dot".into())
             .stack_size(workers::STACK_BYTES)
             .spawn(move || {
+                // Dropped last to first: with `done` ready, the answer is there or never comes.
+                let _ending = ending;
                 let _place = place;
+                let answered = answered;
                 // Fails once the query is given up.
-                if answered
-                    .send(opportunistic::exchange(route, &request, timeout))
-                    .is_ok()
-                {
-                    onetdns_core::poll::ring(addr);
-                }
+                let _ = answered.send(opportunistic::exchange(route, &request, timeout));
             })
             .map_err(|_| ForwardError::Busy)?;
         Ok(Self {
-            bell,
+            done,
             answer,
             deadline,
         })
     }
 
     fn advance(&self) -> Option<Result<Message, ForwardError>> {
-        self.bell.drain();
-        self.answer
-            .try_recv()
-            .ok()
-            .or_else(|| (Instant::now() >= self.deadline).then_some(Err(ForwardError::Timeout)))
+        match self.answer.try_recv() {
+            Ok(answer) => Some(answer),
+            Err(TryRecvError::Disconnected) => Some(Err(ForwardError::BadResponse)),
+            Err(TryRecvError::Empty) => {
+                (Instant::now() >= self.deadline).then_some(Err(ForwardError::Timeout))
+            }
+        }
     }
 }
 

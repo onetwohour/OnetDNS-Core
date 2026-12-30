@@ -1,15 +1,33 @@
-//! Opening an upstream socket with every descriptor taken. Taking them all leaves none for
-//! anything else in the process, so this binary holds only this test.
+//! What needs a low descriptor limit, or every descriptor taken: apart from the other tests, and
+//! one at a time.
 #![cfg(unix)]
 
 use std::net::{Ipv4Addr, SocketAddr};
+use std::time::{Duration, Instant};
 
-use onetdns_core::test_sockets::lower_descriptor_limit;
+use onetdns_core::listen::ACCEPT_RETRY;
+use onetdns_core::poll::{AsSocket, Interest, PacedPoll};
+use onetdns_core::test_sockets::alone;
+use onetdns_core::udp::descriptor_limit;
 use onetdns_core::upstream;
 
 #[test]
+fn a_wait_the_os_refuses_pauses_and_every_socket_is_tried() {
+    let _alone = alone();
+    let socket = onetdns_core::udp::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let watched = (&socket as &dyn AsSocket, Interest::Read);
+    // poll refuses more sockets than the process may open.
+    let too_many = std::iter::repeat_n(watched, descriptor_limit() + 1);
+    let mut poll = PacedPoll::default();
+    let started = Instant::now();
+    assert!(poll.wait(too_many, Duration::from_secs(30)).is_err());
+    assert!((ACCEPT_RETRY..Duration::from_secs(5)).contains(&started.elapsed()));
+    assert!(poll.ready(0));
+}
+
+#[test]
 fn a_host_out_of_descriptors_fails_an_upstream_socket_as_quota_exceeded() {
-    lower_descriptor_limit();
+    let _alone = alone();
     let mut held = Vec::new();
     loop {
         match std::fs::File::open("/dev/null") {

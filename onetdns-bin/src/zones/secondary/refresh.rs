@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use onetdns_authority::budget::SOURCE_BYTES;
 use onetdns_authority::{Zone, ZoneStore};
 use onetdns_config::Config;
-use onetdns_core::poll::{AsSocket, Bell, Interest, PollSet};
+use onetdns_core::poll::{AsSocket, Interest, PollSet, Waker};
 use onetdns_core::{unix_now, uptime, Clocks, MutexExt, SnapshotCell};
 use onetdns_proto::{Name, RData, Soa};
 
@@ -29,7 +29,7 @@ use super::{
     XferRole, SOA_TIMEOUT,
 };
 use crate::native;
-use crate::threads::{ReadyThread, SHUTDOWN_POLL};
+use crate::threads::{ReadyThread, Sleeper, SHUTDOWN_POLL};
 use crate::zones::notify::NotifySender;
 use crate::zones::tsig::TsigKeys;
 use crate::zones::{
@@ -74,7 +74,7 @@ enum SecondaryXferOutcome {
 struct ActiveSecondaryXfer {
     job: SecondaryRefreshJob,
     handle: std::thread::JoinHandle<()>,
-    /// Sent before the parser rings the task's bell.
+    /// Sent before the parser wakes the task.
     result: Receiver<Result<SecondaryXferOutcome, String>>,
 }
 
@@ -308,8 +308,8 @@ struct Refresh {
     prepared: VecDeque<PreparedSecondaryXfr>,
     active: Vec<ActiveSecondaryXfer>,
     parked: Arc<ParkedRefresh>,
-    /// Rung by NOTIFY and by each parser as it ends.
-    bell: Bell,
+    /// NOTIFY wakes the task, and so does each parser as it ends.
+    waker: Arc<Waker>,
     waiting: PollSet,
     wait_failures: u64,
     /// Configured zones whose file changed, each with the uptime second of its last good check:
@@ -325,7 +325,7 @@ pub(crate) struct StagedRefresh {
     tsig_keys: TsigKeys,
     timeout: Duration,
     prober: SecondarySoaProber,
-    bell: Bell,
+    waker: Arc<Waker>,
     thread: ReadyThread,
 }
 
@@ -348,7 +348,7 @@ impl StagedRefresh {
     ) -> std::io::Result<Self> {
         Ok(Self {
             prober: SecondarySoaProber::new(&entries, timeout)?,
-            bell: Bell::new()?,
+            waker: Arc::new(Waker::new()?),
             thread: ReadyThread::spawn("secondary-refresh")?,
             entries,
             zonemd,
@@ -420,7 +420,7 @@ impl StagedRefresh {
             prepared: VecDeque::new(),
             active: Vec::new(),
             parked: zones.parked_refresh.clone(),
-            bell: self.bell,
+            waker: self.waker,
             waiting: PollSet::default(),
             wait_failures: 0,
             relocated,
@@ -451,7 +451,7 @@ impl Refresh {
             admission_max_in_flight = SECONDARY_XFR_ADMISSION_MAX_IN_FLIGHT,
             "Started secondary zone refresh with bounded parallelism"
         );
-        let _sleeper = crate::threads::Sleeper::bell(self.bell.addr(), &[shutdown]);
+        let _sleeper = Sleeper::polling(&self.waker, &[shutdown]);
         self.save_relocated();
         while !shutdown.load(Ordering::Relaxed) {
             self.round(kick);
@@ -469,7 +469,7 @@ impl Refresh {
         let clocks = Clocks::now();
         self.follow_wall_clock(clocks);
         let now = clocks.uptime;
-        for origin in kick.take(self.bell.addr()) {
+        for origin in kick.take(&self.waker) {
             self.schedule.kick(&origin, now);
         }
         let mut done = Vec::new();
@@ -698,7 +698,7 @@ impl Refresh {
             }
             let task_entry = job.entry.clone();
             let task_keys = self.tsig_keys.clone();
-            let bell = self.bell.addr();
+            let waker = self.waker.clone();
             let (report, result) = mpsc::sync_channel(1);
             let handle = std::thread::Builder::new()
                 .name("secondary-xfer".into())
@@ -715,7 +715,7 @@ impl Refresh {
                         )
                     }));
                     let _ = report.send(parsed.unwrap_or_else(|_| Err(PARSER_PANICKED.into())));
-                    onetdns_core::poll::ring(bell);
+                    waker.wake();
                 });
             match handle {
                 Ok(handle) => self.active.push(ActiveSecondaryXfer {
@@ -751,22 +751,22 @@ impl Refresh {
             .schedule
             .wake_at()
             .map(|at| Duration::from_secs(at).saturating_sub(since_boot));
-        // A stop rings the bell, but the schedule counts time suspended and a wait does not, and each
-        // round follows the wall clock, so no wait outlasts the poll interval.
+        // The schedule counts time suspended and a wait does not, and each round follows the wall
+        // clock, so no wait outlasts the poll interval.
         let timeout = timers.chain(schedule).fold(SHUTDOWN_POLL, Duration::min);
-        let watched = std::iter::once(self.bell.socket())
-            .chain(self.prober.sockets())
-            .map(|socket| (socket as &dyn AsSocket, Interest::Read))
+        let probes = self.prober.sockets().map(|socket| socket as &dyn AsSocket);
+        let watched = std::iter::once(self.waker.socket() as &dyn AsSocket)
+            .chain(probes)
+            .map(|socket| (socket, Interest::Read))
             .chain(self.admission.watched());
         match self.waiting.wait(watched, timeout) {
-            Ok(()) if self.waiting.ready(0) => self.bell.drain(),
+            Ok(()) if self.waiting.ready(0) => self.waker.clear(),
             Ok(()) => {}
             Err(error) => {
                 self.wait_failures += 1;
                 if self.wait_failures.is_power_of_two() {
                     onetdns_core::warn!(event = "authority.secondary_refresh_wait_failed", %error, failures = self.wait_failures, "Could not wait on the secondary zone refresh sockets; checking them on a timer instead");
                 }
-                std::thread::sleep(timeout);
             }
         }
     }

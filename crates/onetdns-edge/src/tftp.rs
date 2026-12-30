@@ -1,12 +1,11 @@
-//! TFTP for PXE boot. Only Unix has a real implementation; other platforms get a stub that does
-//! nothing.
+//! TFTP for PXE boot. Only Unix has a real implementation; on other platforms no server opens.
 
 #[cfg(unix)]
 mod imp;
 #[cfg(unix)]
-pub use imp::spawn_tftp;
+pub use imp::Server;
 
 #[cfg(not(unix))]
 mod stub;
 #[cfg(not(unix))]
-pub use stub::spawn_tftp;
+pub use stub::Server;

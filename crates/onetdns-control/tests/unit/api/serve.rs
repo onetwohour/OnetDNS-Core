@@ -16,10 +16,9 @@ use crate::api::testing::{
 };
 use crate::metrics::{channel, PersistOpts, RecorderOpts};
 
-/// Stops a listener the way the server's job group does: sets the flag, then rings the bell.
-fn stop_serving(shutdown: &std::sync::atomic::AtomicBool, bell: SocketAddr) {
+fn stop_serving(shutdown: &std::sync::atomic::AtomicBool, waker: &Waker) {
     shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
-    onetdns_core::poll::ring(bell);
+    waker.wake();
 }
 
 #[test]
@@ -30,11 +29,11 @@ fn serve_listener_promotes_a_request_only_after_its_header_is_complete() {
     let addr = listener.local_addr().unwrap();
     let shutdown = Arc::new(AtomicBool::new(false));
     let server_shutdown = shutdown.clone();
-    let bell = Bell::new().unwrap();
-    let ring = bell.addr();
+    let waker = Arc::new(Waker::new().unwrap());
+    let waiting = waker.clone();
     let server = std::thread::spawn(move || {
         let draining =
-            serve_listener(listener, test_state("adm", "ro"), server_shutdown, bell).unwrap();
+            serve_listener(listener, test_state("adm", "ro"), server_shutdown, &waiting).unwrap();
         draining.join().unwrap();
     });
 
@@ -59,7 +58,7 @@ fn serve_listener_promotes_a_request_only_after_its_header_is_complete() {
     client.read_to_string(&mut response).unwrap();
     assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
 
-    stop_serving(&shutdown, ring);
+    stop_serving(&shutdown, &waker);
     server.join().unwrap();
 }
 
@@ -190,11 +189,11 @@ fn the_https_listener_answers_over_tls_at_a_public_origin() {
     let addr = listener.local_addr().unwrap();
     let shutdown = Arc::new(AtomicBool::new(false));
     let server_shutdown = shutdown.clone();
-    let bell = Bell::new().unwrap();
-    let ring = bell.addr();
+    let waker = Arc::new(Waker::new().unwrap());
+    let waiting = waker.clone();
     let server = std::thread::spawn(move || {
         let draining =
-            serve_https_listener(listener, state, server_shutdown, bell, certificate).unwrap();
+            serve_https_listener(listener, state, server_shutdown, &waiting, certificate).unwrap();
         draining.join().unwrap();
     });
 
@@ -261,7 +260,7 @@ fn the_https_listener_answers_over_tls_at_a_public_origin() {
         std::thread::sleep(Duration::from_millis(5));
     }
 
-    stop_serving(&shutdown, ring);
+    stop_serving(&shutdown, &waker);
     server.join().unwrap();
 }
 
@@ -456,11 +455,11 @@ fn generation_shutdown_lets_inflight_request_finish() {
     let addr = listener.local_addr().unwrap();
     let shutdown = Arc::new(AtomicBool::new(false));
     let sd = shutdown.clone();
-    let bell = Bell::new().unwrap();
-    let ring = bell.addr();
+    let waker = Arc::new(Waker::new().unwrap());
+    let waiting = waker.clone();
     let (returned, stopped_accepting) = std::sync::mpsc::channel();
     let server = std::thread::spawn(move || {
-        let draining = serve_listener(listener, state, sd, bell).unwrap();
+        let draining = serve_listener(listener, state, sd, &waiting).unwrap();
         returned.send(()).unwrap();
         draining.join().unwrap();
     });
@@ -476,7 +475,7 @@ fn generation_shutdown_lets_inflight_request_finish() {
     client.write_all(req.as_bytes()).unwrap();
 
     std::thread::sleep(Duration::from_millis(120));
-    stop_serving(&shutdown, ring);
+    stop_serving(&shutdown, &waker);
     stopped_accepting
         .recv_timeout(Duration::from_millis(500))
         .expect("the listener waited for the request in flight");
@@ -505,42 +504,32 @@ fn serve_until_stopped(
 ) {
     let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let flag = shutdown.clone();
-    let bell = Bell::new().unwrap();
-    let ring = bell.addr();
+    let waker = Arc::new(Waker::new().unwrap());
+    let waiting = waker.clone();
     let (returned, stopped_accepting) = std::sync::mpsc::channel();
     let state = test_state("adm", "ro");
     let server = std::thread::spawn(move || {
-        let draining = serve_listener(listener, state, flag, bell).unwrap();
+        let draining = serve_listener(listener, state, flag, &waiting).unwrap();
         returned.send(()).unwrap();
         draining.join().unwrap();
     });
     (
-        move || stop_serving(&shutdown, ring),
+        move || stop_serving(&shutdown, &waker),
         stopped_accepting,
         server,
     )
 }
 
 #[test]
-/// Without the ring the loop would see a stop only when its wait runs out, at a random point
-/// of `MAX_WAIT`; three stops all seen within half of it would then happen one time in eight.
 fn a_stop_ends_the_wait_at_once() {
-    for _ in 0..3 {
-        let (stop, stopped_accepting, server) =
-            serve_until_stopped(TcpListener::bind("127.0.0.1:0").unwrap());
-        std::thread::sleep(Duration::from_millis(50));
-        let stopped = Instant::now();
-        stop();
-        stopped_accepting
-            .recv_timeout(Duration::from_secs(2))
-            .expect("멈춘 뒤 수락을 그만두지 않음");
-        assert!(
-            stopped.elapsed() < MAX_WAIT / 2,
-            "벨을 울려도 대기가 끝나지 않음: {:?}",
-            stopped.elapsed()
-        );
-        server.join().unwrap();
-    }
+    let (stop, stopped_accepting, server) =
+        serve_until_stopped(TcpListener::bind("127.0.0.1:0").unwrap());
+    std::thread::sleep(Duration::from_millis(50));
+    stop();
+    stopped_accepting
+        .recv_timeout(Duration::from_secs(5))
+        .expect("멈춘 뒤 수락을 그만두지 않음");
+    server.join().unwrap();
 }
 
 #[test]
@@ -656,11 +645,11 @@ fn stopping_cuts_a_stalled_request_when_the_grace_ends() {
     let addr = listener.local_addr().unwrap();
     let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let server_shutdown = shutdown.clone();
-    let bell = Bell::new().unwrap();
-    let ring = bell.addr();
+    let waker = Arc::new(Waker::new().unwrap());
+    let waiting = waker.clone();
     let server = std::thread::spawn(move || {
         let draining =
-            serve_listener(listener, test_state("adm", "ro"), server_shutdown, bell).unwrap();
+            serve_listener(listener, test_state("adm", "ro"), server_shutdown, &waiting).unwrap();
         draining.join().unwrap();
     });
 
@@ -668,7 +657,7 @@ fn stopping_cuts_a_stalled_request_when_the_grace_ends() {
     client.write_all(b"G").unwrap();
     std::thread::sleep(Duration::from_millis(150));
     let started = Instant::now();
-    stop_serving(&shutdown, ring);
+    stop_serving(&shutdown, &waker);
     server.join().unwrap();
     assert!(
         started.elapsed() < Duration::from_secs(CONTROL_DRAIN_GRACE_SECS + 2),
@@ -688,16 +677,16 @@ fn stopping_answers_a_request_whose_work_outlasts_the_grace() {
     let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut state = test_state("adm", "ro");
     let stop = shutdown.clone();
-    let bell = Bell::new().unwrap();
-    let ring = bell.addr();
+    let waker = Arc::new(Waker::new().unwrap());
+    let waiting = waker.clone();
     Arc::get_mut(&mut state.controls).unwrap().config_reload = Box::new(move || {
-        stop_serving(&stop, ring);
+        stop_serving(&stop, &waker);
         std::thread::sleep(Duration::from_secs(CONTROL_DRAIN_GRACE_SECS + 1));
         Ok("{\"accepted\":true}".to_string())
     });
     let server_shutdown = shutdown.clone();
     let server = std::thread::spawn(move || {
-        let draining = serve_listener(listener, state, server_shutdown, bell).unwrap();
+        let draining = serve_listener(listener, state, server_shutdown, &waiting).unwrap();
         draining.join().unwrap();
     });
 

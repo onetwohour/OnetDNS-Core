@@ -1,4 +1,5 @@
 use super::*;
+use onetdns_core::test_sockets::woken;
 
 /// A job that keeps running for a while after its stop signal, then marks itself done.
 fn slow_job(stop: Arc<AtomicBool>, done: Arc<AtomicBool>) -> JoinHandle<()> {
@@ -191,27 +192,24 @@ fn a_stop_wakes_the_jobs_asleep_on_it_at_once() {
 }
 
 #[test]
-fn a_job_waiting_on_sockets_hears_only_its_own_stop_on_its_bell() {
-    let bell = onetdns_core::poll::Bell::new().unwrap();
+fn a_job_waiting_on_sockets_hears_only_its_own_stop() {
+    let waker = Arc::new(Waker::new().unwrap());
     let (mine, other) = (AtomicBool::new(false), AtomicBool::new(false));
-    // A ring that came would be readable at once; the short wait only bounds a silent one.
-    let rung = |wait| onetdns_core::poll::readable(bell.socket(), wait).unwrap();
-    let sleeper = Sleeper::bell(bell.addr(), &[&mine]);
+    let sleeper = Sleeper::polling(&waker, &[&mine]);
     raise(&other);
     assert!(
-        !rung(Duration::from_millis(100)),
+        !woken(&waker, Duration::from_millis(100)),
         "다른 작업의 신호로는 이 작업을 깨우지 않아야 합니다"
     );
     raise(&mine);
     assert!(
-        rung(Duration::from_secs(5)),
+        woken(&waker, Duration::from_secs(5)),
         "자기 신호로는 작업을 깨워야 합니다"
     );
-    bell.drain();
     drop(sleeper);
     raise(&mine);
     assert!(
-        !rung(Duration::from_millis(100)),
+        !woken(&waker, Duration::from_millis(100)),
         "등록을 푼 작업은 더 깨우지 않아야 합니다"
     );
 }

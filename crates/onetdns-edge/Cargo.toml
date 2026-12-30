@@ -12,7 +12,7 @@ onetdns-core.workspace = true
 libc.workspace = true
 
 [dev-dependencies]
-onetdns-core = { workspace = true, features = ["fuzz", "test-scratch"] }
+onetdns-core = { workspace = true, features = ["fuzz", "test-scratch", "test-sockets"] }
 
 [lints]
 workspace = true

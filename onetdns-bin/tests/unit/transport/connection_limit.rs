@@ -53,7 +53,6 @@ fn ask(addr: SocketAddr) -> Option<u8> {
 }
 
 #[test]
-/// A stop rings the accept loop's bell, so it does not wait out the loop's idle wait.
 fn stopping_an_idle_listener_returns_at_once() {
     let mut listener = tagging_listener(
         TcpListener::bind("127.0.0.1:0").unwrap(),

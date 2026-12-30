@@ -1,6 +1,4 @@
 use std::io::{self, Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
-use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 #[cfg(windows)]
@@ -189,7 +187,8 @@ pub struct PollSet {
 
 impl PollSet {
     /// Waits until one of `sockets` is ready for what it is watched for, or `timeout` passes.
-    /// `ready(i)` then tells whether the `i`th was; an error state counts as ready.
+    /// `ready(i)` then tells whether the `i`th was; an error state counts as ready. An error comes
+    /// after a pause, so a loop may go on at once.
     pub fn wait<'a>(
         &mut self,
         sockets: impl IntoIterator<Item = (&'a dyn AsSocket, Interest)>,
@@ -204,6 +203,8 @@ impl PollSet {
         let result = poll(&mut self.entries, timeout);
         if result.is_err() {
             self.entries.clear();
+            // The OS lacks what an accept fails for want of, so a loop pauses as long.
+            std::thread::sleep(timeout.min(crate::listen::ACCEPT_RETRY));
         }
         result.map(drop)
     }
@@ -223,8 +224,8 @@ const PACE_PER_SOCKET: Duration = Duration::from_micros(4);
 /// A `PollSet` for a loop that watches every connection it serves. Each byte a peer sends can wake
 /// such a loop, and each wait costs time in proportion to the sockets it watches, so a wait starts
 /// no sooner than `PACE_PER_SOCKET` a socket after the previous one began; what arrives meanwhile
-/// is handled after the next. A wait the OS refuses sleeps its timeout instead, and every socket
-/// then counts as ready, so the loop tries each without blocking.
+/// is handled after the next. Every socket counts as ready after a wait the OS refused, so the loop
+/// tries each without blocking.
 #[derive(Default)]
 pub struct PacedPoll {
     set: PollSet,
@@ -252,9 +253,6 @@ impl PacedPoll {
         let watched = u32::try_from(self.set.entries.len()).unwrap_or(u32::MAX);
         self.last = Some((began, watched));
         self.failed = result.is_err();
-        if self.failed {
-            std::thread::sleep(timeout);
-        }
         result
     }
 
@@ -276,7 +274,7 @@ pub fn pipe() -> io::Result<(Pipe, Pipe)> {
 
 #[cfg(windows)]
 pub fn pipe() -> io::Result<(Pipe, Pipe)> {
-    let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
     let writer = Pipe::connect(listener.local_addr()?)?;
     writer.set_nodelay(true)?;
     let from = writer.local_addr()?;
@@ -309,6 +307,7 @@ impl Waker {
         &self.reader
     }
 
+    /// Only writes, so a signal handler may call it.
     pub fn wake(&self) {
         let _ = (&self.writer).write(&[0]);
     }
@@ -319,54 +318,6 @@ impl Waker {
             .read(&mut wakes)
             .is_ok_and(|read| read == wakes.len())
         {}
-    }
-}
-
-/// A loopback socket a thread waits on along with its others, so that another thread can end the
-/// wait with `ring`. Only loopback reaches it, so a forged datagram can only end a wait early.
-pub struct Bell {
-    socket: UdpSocket,
-    addr: SocketAddr,
-}
-
-impl Bell {
-    /// Also opens the socket `ring` sends from, so a bell that exists can be rung.
-    pub fn new() -> io::Result<Self> {
-        if RINGER.get().is_none() {
-            let ringer = crate::udp::bind((Ipv4Addr::LOCALHOST, 0))?;
-            RINGER.get_or_init(|| ringer);
-        }
-        let socket = crate::udp::bind((Ipv4Addr::LOCALHOST, 0))?;
-        socket.set_nonblocking(true)?;
-        let addr = socket.local_addr()?;
-        Ok(Bell { socket, addr })
-    }
-
-    pub fn addr(&self) -> SocketAddr {
-        self.addr
-    }
-
-    pub fn socket(&self) -> &UdpSocket {
-        &self.socket
-    }
-
-    /// Reads the rings that ended a wait, so the next wait blocks again.
-    pub fn drain(&self) {
-        let mut buf = [0u8; 8];
-        for _ in 0..64 {
-            if self.socket.recv_from(&mut buf).is_err() {
-                break;
-            }
-        }
-    }
-}
-
-static RINGER: OnceLock<UdpSocket> = OnceLock::new();
-
-/// Ends the wait of the thread holding the `Bell` at `addr`.
-pub fn ring(addr: SocketAddr) {
-    if let Some(ringer) = RINGER.get() {
-        let _ = ringer.send_to(&[0], addr);
     }
 }
 

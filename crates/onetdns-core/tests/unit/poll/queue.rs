@@ -1,8 +1,6 @@
 use super::*;
-use crate::poll::{ring, Bell};
 use std::collections::HashSet;
 use std::net::UdpSocket;
-use std::sync::mpsc;
 use std::time::Instant;
 
 const SOON: Duration = Duration::from_secs(5);
@@ -40,23 +38,6 @@ fn ready_sockets_past_one_wait_get_their_turn_in_the_next() {
         sockets.len(),
         "읽지 않은 소켓이 다른 소켓의 차례를 막았습니다"
     );
-}
-
-#[test]
-fn a_bell_ends_a_wait_without_a_limit() {
-    let bell = Bell::new().unwrap();
-    let addr = bell.addr();
-    let (done, waiting) = mpsc::channel();
-    std::thread::spawn(move || {
-        let poller = Poller::new().unwrap();
-        poller.add(bell.socket(), Interest::Read, 0).unwrap();
-        let mut ready = Vec::new();
-        poller.wait(&mut ready, None).unwrap();
-        let _ = done.send(ready.len());
-    });
-    std::thread::sleep(Duration::from_millis(50));
-    ring(addr);
-    assert_eq!(waiting.recv_timeout(SOON), Ok(1));
 }
 
 #[test]

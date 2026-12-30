@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 pub(crate) use onetdns_core::admission::{ConnectionGuard, ConnectionLimiter};
 use onetdns_core::listen::{accept_may_continue, ACCEPT_RETRY, LISTEN_BACKLOG};
 use onetdns_core::memory::{Buffer, Replay, Share};
-use onetdns_core::poll::{AsSocket, Bell, Interest, PacedPoll};
+use onetdns_core::poll::{AsSocket, Interest, PacedPoll, Waker};
 use onetdns_core::tcp::{DeadlineTcp, DRAIN_IDLE, DRAIN_LIMIT};
 use onetdns_core::MutexExt;
 use onetdns_dnscrypt::server::MAX_TCP_QUERY;
@@ -470,7 +470,7 @@ pub(crate) struct EncryptedTcpListener {
     addr: SocketAddr,
     signals: ConnectionSignals,
     /// The accept loop waits on it along with the listening socket.
-    bell: SocketAddr,
+    waker: Arc<Waker>,
     thread: Option<thread::JoinHandle<()>>,
     /// Signalled once the accept loop no longer reads the listening socket.
     stopped_accepting: Option<mpsc::Receiver<()>>,
@@ -498,19 +498,18 @@ impl EncryptedTcpListener {
         listener.set_nonblocking(true)?;
         let addr = listener.local_addr()?;
         let socket = listener.try_clone()?;
-        let bell = Bell::new()?;
+        let waker = Arc::new(Waker::new()?);
         let signals = ConnectionSignals {
             shutdown,
             ..ConnectionSignals::default()
         };
-        let ring_at = bell.addr();
         let accept = AcceptLoop {
             transport,
             protocol,
             admission,
             drops_source,
             signals: signals.clone(),
-            bell,
+            waker: waker.clone(),
         };
         let (stopped, stopped_accepting) = mpsc::channel();
         let thread = thread::Builder::new()
@@ -519,7 +518,7 @@ impl EncryptedTcpListener {
         Ok(Self {
             addr,
             signals,
-            bell: ring_at,
+            waker,
             thread: Some(thread),
             stopped_accepting: Some(stopped_accepting),
             socket: Some(socket),
@@ -541,7 +540,7 @@ impl EncryptedTcpListener {
     /// Tells the accept loop to stop, without waiting for it.
     pub(crate) fn signal_stop(&self) {
         if !self.signals.drain.swap(true, Ordering::AcqRel) {
-            onetdns_core::poll::ring(self.bell);
+            self.waker.wake();
         }
     }
 
@@ -585,38 +584,38 @@ struct AcceptLoop<D> {
     admission: Arc<ConnectionLimiter>,
     drops_source: D,
     signals: ConnectionSignals,
-    bell: Bell,
+    waker: Arc<Waker>,
 }
 
 impl<D: Fn(IpAddr) -> bool> AcceptLoop<D> {
-    /// Waits on the listener, the bell, and every pending connection at once, so the loop runs
+    /// Waits on the listener, the waker, and every pending connection at once, so the loop runs
     /// only when a connection arrives, a first frame makes progress, a deadline passes, or a stop
-    /// rings.
+    /// wakes it.
     fn run(
         self,
         listener: TcpListener,
         stopped_accepting: mpsc::Sender<()>,
         mut serve: impl FnMut(AdmittedConnection),
     ) {
-        // A server stop rings the bell too, so the drain hears it at once.
+        // A server stop wakes the loop too, so the drain hears it at once.
         let _sleeper = self
             .signals
             .shutdown
             .as_ref()
-            .map(|shutdown| threads::Sleeper::bell(self.bell.addr(), &[shutdown]));
+            .map(|shutdown| threads::Sleeper::polling(&self.waker, &[&**shutdown]));
         let tracker = ConnectionTracker::new();
         let mut pending: Vec<PendingEncryptedConnection> = Vec::new();
         let mut poll = PacedPoll::default();
         while !self.signals.stopping() {
             let now = Instant::now();
-            // A stop rings the bell, so the wait is bounded only for a lost ring.
             let timeout = pending
                 .iter()
                 .map(|connection| connection.deadline.saturating_duration_since(now))
-                .fold(threads::SHUTDOWN_POLL, Duration::min);
+                .min()
+                .unwrap_or(Duration::MAX);
             let watched = [
                 (&listener as &dyn AsSocket, Interest::Read),
-                (self.bell.socket() as &dyn AsSocket, Interest::Read),
+                (self.waker.socket() as &dyn AsSocket, Interest::Read),
             ];
             let sockets = watched
                 .into_iter()
@@ -625,7 +624,7 @@ impl<D: Fn(IpAddr) -> bool> AcceptLoop<D> {
                 observe::record_error(self.transport, "wait", None, error);
             }
             if poll.ready(1) {
-                self.bell.drain();
+                self.waker.clear();
             }
             self.admit_ready(
                 &mut pending,
@@ -663,19 +662,15 @@ impl<D: Fn(IpAddr) -> bool> AcceptLoop<D> {
                 .iter()
                 .map(PendingEncryptedConnection::drain_due)
                 .fold(until, Instant::min);
-            let watched = [(self.bell.socket() as &dyn AsSocket, Interest::Read)];
+            let watched = [(self.waker.socket() as &dyn AsSocket, Interest::Read)];
             let sockets = watched
                 .into_iter()
                 .chain(pending.iter().map(PendingEncryptedConnection::watched));
-            // An abort rings the bell, so the wait is bounded only for a lost ring.
-            let timeout = due
-                .saturating_duration_since(now)
-                .min(threads::SHUTDOWN_POLL);
-            if let Err(error) = poll.wait(sockets, timeout) {
+            if let Err(error) = poll.wait(sockets, due.saturating_duration_since(now)) {
                 observe::record_error(self.transport, "wait", None, error);
             }
             if poll.ready(0) {
-                self.bell.drain();
+                self.waker.clear();
             }
             self.admit_ready(
                 &mut pending,

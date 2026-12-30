@@ -2,13 +2,13 @@
 //! together, and joining them when the generation ends.
 
 use std::collections::HashMap;
-use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{sync_channel, SyncSender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{JoinHandle, Thread};
 use std::time::Duration;
 
+use onetdns_core::poll::Waker;
 use onetdns_core::{MutexExt, Uptime};
 
 /// A thread started ahead of its job, so that starting the job cannot fail. Dropped without a job,
@@ -94,28 +94,26 @@ pub(crate) fn track_service_thread(
 pub(crate) const SHUTDOWN_POLL: Duration = Duration::from_millis(500);
 
 /// Jobs asleep until a signal, each under the address of a signal it watches.
-static SLEEPERS: Mutex<Vec<(usize, Waker)>> = Mutex::new(Vec::new());
+static SLEEPERS: Mutex<Vec<(usize, Asleep)>> = Mutex::new(Vec::new());
 
-/// A thread asleep in `sleep_or` or `wait_for_any` is unparked; a job that waits on sockets has
-/// its bell rung.
 #[derive(Clone)]
-enum Waker {
-    Thread(Thread),
-    Bell(SocketAddr),
+enum Asleep {
+    Parked(Thread),
+    Polling(Arc<Waker>),
 }
 
-impl Waker {
+impl Asleep {
     fn wake(&self) {
         match self {
-            Waker::Thread(thread) => thread.unpark(),
-            Waker::Bell(bell) => onetdns_core::poll::ring(*bell),
+            Asleep::Parked(thread) => thread.unpark(),
+            Asleep::Polling(waker) => waker.wake(),
         }
     }
 
-    fn is(&self, other: &Waker) -> bool {
+    fn is(&self, other: &Asleep) -> bool {
         match (self, other) {
-            (Waker::Thread(a), Waker::Thread(b)) => a.id() == b.id(),
-            (Waker::Bell(a), Waker::Bell(b)) => a == b,
+            (Asleep::Parked(a), Asleep::Parked(b)) => a.id() == b.id(),
+            (Asleep::Polling(a), Asleep::Polling(b)) => Arc::ptr_eq(a, b),
             _ => false,
         }
     }
@@ -131,28 +129,28 @@ fn id(signal: &AtomicBool) -> usize {
 pub(crate) fn raise(signal: &AtomicBool) {
     signal.store(true, Ordering::SeqCst);
     let id = id(signal);
-    for (_, waker) in SLEEPERS.lock_recover().iter().filter(|(on, _)| *on == id) {
-        waker.wake();
+    for (_, asleep) in SLEEPERS.lock_recover().iter().filter(|(on, _)| *on == id) {
+        asleep.wake();
     }
 }
 
 /// A job asleep on its signals while held: `raise` on any of them wakes it.
-pub(crate) struct Sleeper(Waker);
+pub(crate) struct Sleeper(Asleep);
 
 impl Sleeper {
-    /// For a job that waits on sockets along with `bell`.
-    pub(crate) fn bell(bell: SocketAddr, signals: &[&AtomicBool]) -> Self {
-        Self::on(signals, Waker::Bell(bell))
+    /// For a job that waits on `waker` along with its sockets.
+    pub(crate) fn polling(waker: &Arc<Waker>, signals: &[&AtomicBool]) -> Self {
+        Self::on(signals, Asleep::Polling(waker.clone()))
     }
 
-    fn thread(signals: &[&AtomicBool]) -> Self {
-        Self::on(signals, Waker::Thread(std::thread::current()))
+    fn parked(signals: &[&AtomicBool]) -> Self {
+        Self::on(signals, Asleep::Parked(std::thread::current()))
     }
 
-    fn on(signals: &[&AtomicBool], waker: Waker) -> Self {
+    fn on(signals: &[&AtomicBool], asleep: Asleep) -> Self {
         let mut sleepers = SLEEPERS.lock_recover();
-        sleepers.extend(signals.iter().map(|signal| (id(signal), waker.clone())));
-        Self(waker)
+        sleepers.extend(signals.iter().map(|signal| (id(signal), asleep.clone())));
+        Self(asleep)
     }
 }
 
@@ -160,13 +158,13 @@ impl Drop for Sleeper {
     fn drop(&mut self) {
         SLEEPERS
             .lock_recover()
-            .retain(|(_, waker)| !waker.is(&self.0));
+            .retain(|(_, asleep)| !asleep.is(&self.0));
     }
 }
 
 /// Waits until one of `signals` is set; their setters must use `raise`.
 pub(crate) fn wait_for_any(signals: &[&AtomicBool]) {
-    let _sleeper = Sleeper::thread(signals);
+    let _sleeper = Sleeper::parked(signals);
     while !signals.iter().any(|signal| signal.load(Ordering::Acquire)) {
         std::thread::park();
     }
@@ -181,7 +179,7 @@ pub(crate) fn sleep_or_shutdown(secs: u64, shutdown: &AtomicBool) -> bool {
 /// of `signals` is set.
 pub(crate) fn sleep_or(time: Duration, signals: &[&AtomicBool]) -> bool {
     let until = Uptime::now() + time;
-    let _sleeper = Sleeper::thread(signals);
+    let _sleeper = Sleeper::parked(signals);
     loop {
         if signals.iter().any(|signal| signal.load(Ordering::Relaxed)) {
             return true;

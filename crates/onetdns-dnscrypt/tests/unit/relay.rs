@@ -2,6 +2,7 @@ use super::*;
 use crate::client::{Certificate, Session};
 use crate::Provider;
 use std::net::UdpSocket;
+use std::sync::{OnceLock, Weak};
 
 fn certificate_query(name: &str) -> Vec<u8> {
     let mut query = vec![0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
@@ -298,6 +299,44 @@ fn a_stalled_relay_thread_is_handed_no_more_than_its_share() {
         Ok("자리가 난 뒤의 질의"),
         "몫을 넘어 넘긴 질의가 소켓을 쥐었습니다"
     );
+}
+
+#[test]
+fn the_relay_thread_ends_with_its_relay() {
+    struct OnDrop<F: Fn()>(F);
+    impl<F: Fn()> Drop for OnDrop<F> {
+        fn drop(&mut self) {
+            self.0();
+        }
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let until = move |failure: &str, done: &dyn Fn() -> bool| {
+        while !done() {
+            assert!(Instant::now() < deadline, "{failure}");
+            std::thread::yield_now();
+        }
+    };
+    let queued = Arc::new(OnceLock::<Weak<AtomicUsize>>::new());
+    let shared = queued.clone();
+    let ended = OnDrop(move || {
+        until(
+            "릴레이가 사라져도 스레드가 끝나지 않았습니다",
+            &|| shared.get().unwrap().strong_count() == 1,
+        );
+    });
+    // Drops before the relay's other fields, so only what `Relay::drop` does can end the thread.
+    let relay = Relay::new(move |_| {
+        let _ = &ended;
+        true
+    })
+    .unwrap();
+    queued.set(Arc::downgrade(&relay.queued)).unwrap();
+    until(
+        "릴레이 스레드가 질의를 기다리지 않습니다",
+        &|| relay.parked.load(Ordering::Relaxed),
+    );
+    drop(relay);
 }
 
 #[test]

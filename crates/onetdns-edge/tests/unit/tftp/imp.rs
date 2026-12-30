@@ -65,6 +65,7 @@ impl Running {
 impl Drop for Running {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        self.server.waker().wake();
         if let Some(thread) = self.thread.take() {
             thread.join().unwrap();
         }
@@ -72,7 +73,7 @@ impl Drop for Running {
 }
 
 fn writable(server: &mut Server) {
-    server.uploads = Some(Disk::start("tftp-upload", server.bell.addr()).unwrap());
+    server.uploads = Some(Disk::start("tftp-upload", server.waker.clone()).unwrap());
 }
 
 fn serve(root: &Path, configure: impl FnOnce(&mut Server)) -> Running {

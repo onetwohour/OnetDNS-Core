@@ -4,13 +4,13 @@
 
 use std::fs::{File, OpenOptions};
 use std::net::{IpAddr, SocketAddr, UdpSocket};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use onetdns_core::log::sampled;
-use onetdns_core::poll::{AsSocket, Bell, Interest, PacedPoll};
+use onetdns_core::poll::{AsSocket, Interest, PacedPoll, Waker};
 use onetdns_core::IpNet;
 
 mod disk;
@@ -30,8 +30,6 @@ const BLOCK: usize = 512;
 const MAX_CLASSIC_TRANSFER: u64 = (u16::MAX as u64) * (BLOCK as u64) - 1;
 const MAX_WRITE: u64 = MAX_CLASSIC_TRANSFER;
 const MAX_READ: u64 = MAX_CLASSIC_TRANSFER;
-/// How long the server waits at most before it checks for shutdown again.
-const SHUTDOWN_POLL: Duration = Duration::from_millis(500);
 /// Keeps temporary file names unique.
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -397,32 +395,10 @@ fn source_allowed(source: IpAddr, nets: &[IpNet]) -> bool {
     source.is_loopback() || nets.iter().any(|net| net.contains(&source))
 }
 
-/// Each request gets its own transfer socket, and this one thread serves every transfer. A request
-/// from outside the list for its operation is dropped without a reply before it takes a transfer
-/// slot, since the source of a UDP request can be forged.
-pub fn spawn_tftp(
-    root: PathBuf,
-    listen: SocketAddr,
-    read_allow: Vec<IpNet>,
-    writable: bool,
-    write_allow: Vec<IpNet>,
-    allow_overwrite: bool,
-    shutdown: Arc<AtomicBool>,
-) -> std::io::Result<std::thread::JoinHandle<()>> {
-    let server = Server::open(
-        &root,
-        listen,
-        read_allow,
-        writable,
-        write_allow,
-        allow_overwrite,
-    )?;
-    std::thread::Builder::new()
-        .name("tftp".into())
-        .spawn(move || server.run(&shutdown))
-}
-
-struct Server {
+/// Each request gets its own transfer socket, and one thread serves every transfer. A request from
+/// outside the list for its operation is dropped without a reply before it takes a transfer slot,
+/// since the source of a UDP request can be forged.
+pub struct Server {
     root: Arc<RootHandle>,
     sock: UdpSocket,
     /// The listening address with port 0, so each transfer gets a port of its own.
@@ -435,15 +411,14 @@ struct Server {
     /// Creates, writes and puts in place the files received; present when uploads are allowed.
     /// Apart from `reads`, so an upload held up by the disk holds up no boot.
     uploads: Option<Disk>,
-    /// Wakes the server thread when a disk job is done.
-    bell: Bell,
+    waker: Arc<Waker>,
     /// Transfers at once; more are refused as busy. Uploads take at most half, so uploads held up
     /// by their disk leave boots the other half.
     limit: usize,
 }
 
 impl Server {
-    fn open(
+    pub fn open(
         root: &Path,
         listen: SocketAddr,
         read_allow: Vec<IpNet>,
@@ -454,10 +429,10 @@ impl Server {
         let root = Arc::new(RootHandle::open(root)?);
         let sock = onetdns_core::listen::udp(listen)?;
         sock.set_nonblocking(true)?;
-        let bell = Bell::new()?;
-        let reads = Disk::start("tftp-read", bell.addr())?;
+        let waker = Arc::new(Waker::new()?);
+        let reads = Disk::start("tftp-read", waker.clone())?;
         let uploads = writable
-            .then(|| Disk::start("tftp-upload", bell.addr()))
+            .then(|| Disk::start("tftp-upload", waker.clone()))
             .transpose()?;
         Ok(Server {
             root,
@@ -468,12 +443,17 @@ impl Server {
             allow_overwrite,
             reads,
             uploads,
-            bell,
+            waker,
             limit: transfer_limit(),
         })
     }
 
-    fn run(&self, shutdown: &AtomicBool) {
+    /// Whoever sets the flag `run` ends on wakes this.
+    pub fn waker(&self) -> &Arc<Waker> {
+        &self.waker
+    }
+
+    pub fn run(&self, shutdown: &AtomicBool) {
         let mut transfers: Vec<Transfer<'_>> = Vec::new();
         let mut poll = PacedPoll::default();
         // Holds a request, which RFC 2347 keeps within 512 bytes, and a DATA packet.
@@ -484,11 +464,16 @@ impl Server {
                 .iter()
                 .filter_map(|transfer| transfer.due)
                 .map(|due| due.saturating_duration_since(now))
-                .fold(SHUTDOWN_POLL, Duration::min);
-            let sockets = [&self.sock, self.bell.socket()]
+                .min()
+                .unwrap_or(Duration::MAX);
+            let watched: [&dyn AsSocket; 2] = [&self.sock, self.waker.socket()];
+            let transfer_sockets = transfers
+                .iter()
+                .map(|transfer| &transfer.sock as &dyn AsSocket);
+            let sockets = watched
                 .into_iter()
-                .chain(transfers.iter().map(|transfer| &transfer.sock))
-                .map(|sock| (sock as &dyn AsSocket, Interest::Read));
+                .chain(transfer_sockets)
+                .map(|sock| (sock, Interest::Read));
             if let Err(error) = poll.wait(sockets, wait) {
                 static WAIT_FAILED: AtomicU64 = AtomicU64::new(0);
                 if let Some(count) = sampled(&WAIT_FAILED) {
@@ -496,7 +481,7 @@ impl Server {
                 }
             }
             if poll.ready(1) {
-                self.bell.drain();
+                self.waker.clear();
             }
             let now = Instant::now();
             let mut index = 1;

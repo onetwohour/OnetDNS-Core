@@ -2,7 +2,10 @@ use super::*;
 use std::sync::Arc;
 use std::time::Duration;
 
+use onetdns_core::test_sockets::woken;
 use onetdns_core::MutexExt;
+
+use crate::threads::SHUTDOWN_POLL;
 
 impl NotifySender {
     /// Queues for one target and sends nothing, so a test can read what was queued.
@@ -63,10 +66,10 @@ fn notify_dispatcher_retries_until_a_matching_ack_arrives() {
     assert_eq!(first.header.opcode, 4);
     assert!(!first.header.response);
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while sender.queue.lock_recover().bell.is_none() {
+    while sender.queue.lock_recover().waker.is_none() {
         assert!(
             std::time::Instant::now() < deadline,
-            "작업은 다음 일을 기다릴 때 자기를 깨울 Bell 주소를 남겨야 합니다"
+            "작업은 다음 일을 기다릴 때 자기를 깨울 Waker 를 남겨야 합니다"
         );
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -423,12 +426,11 @@ fn notify_pending_work_is_coalesced_per_zone_and_target() {
     );
 }
 
-/// The worker sleeps until a ring; a job queued without one waits out the whole sleep.
 #[test]
-fn a_queued_job_rings_the_waiting_worker_once_and_no_target_rings_nothing() {
-    let bell = onetdns_core::poll::Bell::new().unwrap();
+fn a_queued_job_wakes_the_waiting_worker_once_and_no_target_wakes_nobody() {
+    let waker = Arc::new(Waker::new().unwrap());
     let queue = Arc::new(Mutex::new(NotifyQueue {
-        bell: Some(bell.addr()),
+        waker: Some(waker.clone()),
         ..NotifyQueue::default()
     }));
     let targets = Arc::new(onetdns_core::SnapshotCell::new(Arc::new(Vec::new())));
@@ -439,10 +441,10 @@ fn a_queued_job_rings_the_waiting_worker_once_and_no_target_rings_nothing() {
     let origin = onetdns_proto::Name::from_str("ring.test").unwrap();
     sender.enqueue(&origin, 1);
     assert!(
-        !onetdns_core::poll::readable(bell.socket(), Duration::from_millis(100)).unwrap(),
+        !woken(&waker, Duration::from_millis(100)),
         "대상이 없는데 작업을 깨웠습니다"
     );
-    assert!(queue.lock_recover().bell.is_some());
+    assert!(queue.lock_recover().waker.is_some());
     assert!(sender.queued().is_empty(), "대상이 없는데 큐에 넣었습니다");
 
     targets.store(Arc::new(vec![NotifyRuntimeTarget {
@@ -450,17 +452,15 @@ fn a_queued_job_rings_the_waiting_worker_once_and_no_target_rings_nothing() {
         tsig_key: None,
     }]));
     sender.enqueue(&origin, 2);
-    sender.enqueue(&origin, 3);
     assert!(
-        onetdns_core::poll::readable(bell.socket(), Duration::from_secs(5)).unwrap(),
+        woken(&waker, Duration::from_secs(5)),
         "기다리는 작업을 깨우지 않았습니다"
     );
-    let mut rings = 0;
-    let mut buf = [0u8; 8];
-    while bell.socket().recv_from(&mut buf).is_ok() {
-        rings += 1;
-    }
-    assert_eq!(rings, 1, "한 번 깨운 작업을 다시 깨웠습니다");
+    sender.enqueue(&origin, 3);
+    assert!(
+        !woken(&waker, Duration::from_millis(100)),
+        "한 번 깨운 작업을 다시 깨웠습니다"
+    );
     assert_eq!(sender.queued(), [("ring.test".to_owned(), 3)]);
 }
 

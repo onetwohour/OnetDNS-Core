@@ -727,12 +727,15 @@ fn a_failed_handoff_restarts_every_exclusive_part_and_retries_the_failed_ones() 
     if let Some(waiting) = exclusive.stalled.lock_recover().as_mut() {
         waiting.due = Instant::now() + Duration::from_secs(3_600);
     }
-    exclusive.retry(&runtime);
+    let wait = crate::threads::SHUTDOWN_POLL;
+    let next = exclusive.retry(&runtime).unwrap();
+    assert!(next > Instant::now() + wait);
     assert_eq!(starts(), 1, "기다리는 시간이 지나기 전에 다시 시도했습니다");
 
-    assert_eq!(due_now(&exclusive), crate::threads::SHUTDOWN_POLL);
+    assert_eq!(due_now(&exclusive), wait);
     let applying = crate::config::runtime_config_update_lock().lock_recover();
-    exclusive.retry(&runtime);
+    let put_off = exclusive.retry(&runtime).unwrap();
+    assert!(Instant::now() < put_off && put_off <= Instant::now() + wait);
     assert_eq!(starts(), 1, "설정을 적용하는 중에 다시 시도했습니다");
     drop(applying);
     wait_until(

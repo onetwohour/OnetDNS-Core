@@ -1,10 +1,12 @@
 //! NOTIFY from a primary, which schedules a refresh of the zone.
 
 use std::collections::{HashMap, HashSet};
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 use std::sync::atomic::AtomicU64;
+use std::sync::Arc;
 
 use onetdns_core::log::sampled;
+use onetdns_core::poll::Waker;
 use onetdns_core::{unix_now, MutexExt};
 use onetdns_proto::{DnsClass, Message, Name, RecordType as ApRt, ResponseCode};
 use onetdns_runtime::RequestCtx;
@@ -22,13 +24,14 @@ pub struct NotifyKick(std::sync::Mutex<Kicks>);
 struct Kicks {
     /// Lowercase, as the refresh schedule keys zones.
     pending: HashSet<Name>,
-    /// The refresh task's bell, set each time it takes the zones; whoever pushes one next rings it.
-    bell: Option<SocketAddr>,
+    /// The refresh task's, set each time it takes the zones; whoever pushes one next takes and
+    /// wakes it.
+    waker: Option<Arc<Waker>>,
 }
 
 impl NotifyKick {
     pub fn push(&self, origin: &Name) {
-        let bell = {
+        let waker = {
             let mut kicks = self.0.lock_recover();
             if !kicks
                 .pending
@@ -36,17 +39,17 @@ impl NotifyKick {
             {
                 return;
             }
-            kicks.bell.take()
+            kicks.waker.take()
         };
-        if let Some(bell) = bell {
-            onetdns_core::poll::ring(bell);
+        if let Some(waker) = waker {
+            waker.wake();
         }
     }
 
-    /// Takes every pending zone; the next push rings `bell`.
-    pub fn take(&self, bell: SocketAddr) -> HashSet<Name> {
+    /// Takes every pending zone; the next push wakes `waker`.
+    pub fn take(&self, waker: &Arc<Waker>) -> HashSet<Name> {
         let mut kicks = self.0.lock_recover();
-        kicks.bell = Some(bell);
+        kicks.waker = Some(waker.clone());
         std::mem::take(&mut kicks.pending)
     }
 }

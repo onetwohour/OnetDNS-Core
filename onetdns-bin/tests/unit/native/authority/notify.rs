@@ -12,41 +12,33 @@ impl NotifyKick {
 }
 
 #[test]
-fn a_push_rings_the_bell_the_last_take_left_once() {
+fn a_push_wakes_the_task_that_took_the_zones_once() {
+    use onetdns_core::test_sockets::woken;
     use std::time::Duration;
 
-    let rang = |bell: &onetdns_core::poll::Bell, timeout| {
-        let rang = onetdns_core::poll::readable(bell.socket(), timeout).unwrap();
-        bell.drain();
-        rang
-    };
     let kick = NotifyKick::default();
-    let bell = onetdns_core::poll::Bell::new().unwrap();
+    let waker = Arc::new(Waker::new().unwrap());
     let zone = |name: &str| ApName::from_str(name).unwrap();
     kick.push(&zone("early.test"));
-    assert!(
-        !rang(&bell, Duration::ZERO),
-        "Bell 주소를 맡기기 전에 들어온 push 는 작업을 깨우지 않아야 합니다"
-    );
     assert_eq!(
-        kick.take(bell.addr()),
+        kick.take(&waker),
         HashSet::from([zone("early.test")]),
-        "Bell 주소를 맡기기 전에 들어온 영역도 가져가야 합니다"
+        "작업이 처음 가져가기 전에 들어온 영역을 놓쳤습니다"
     );
 
     kick.push(&zone("First.TEST"));
     assert!(
-        rang(&bell, Duration::from_secs(5)),
-        "Bell 주소를 맡긴 뒤의 첫 push 는 작업을 깨워야 합니다"
+        woken(&waker, Duration::from_secs(5)),
+        "가져간 뒤의 첫 push 는 작업을 깨워야 합니다"
     );
     kick.push(&zone("second.test"));
     kick.push(&zone("first.test"));
     assert!(
-        !rang(&bell, Duration::from_millis(50)),
+        !woken(&waker, Duration::from_millis(50)),
         "가져가기 전에 다시 들어온 push 는 작업을 또 깨우지 않아야 합니다"
     );
     assert_eq!(
-        kick.take(bell.addr()),
+        kick.take(&waker),
         HashSet::from([zone("first.test"), zone("second.test")]),
         "영역 이름은 소문자로 한 번씩 모아야 합니다"
     );

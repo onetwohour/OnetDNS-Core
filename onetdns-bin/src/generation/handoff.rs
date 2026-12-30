@@ -389,34 +389,35 @@ impl Exclusive {
     }
 
     /// Tries again, once their wait is over, the parts [`Exclusive::restart`] could not start.
-    /// Each try that leaves one down doubles the wait, so it stays about as long as they have been
-    /// down. A config change being applied, which restarts parts itself, puts the try off to the
-    /// next call.
-    pub(crate) fn retry(&self, runtime: &SnapshotCell<Config>) {
+    /// Returns when to try next. Each try that leaves one down doubles the wait, so it stays about
+    /// as long as they have been down. A config change being applied, which restarts parts itself,
+    /// puts the try off by the same wait.
+    pub(crate) fn retry(&self, runtime: &SnapshotCell<Config>) -> Option<Instant> {
         let mut stalled = self.stalled.lock_recover();
-        let Some(waiting) = stalled
-            .as_mut()
-            .filter(|waiting| waiting.due <= Instant::now())
-        else {
-            return;
+        let waiting = stalled.as_mut()?;
+        if waiting.due > Instant::now() {
+            return Some(waiting.due);
+        }
+        let applying = match crate::config::runtime_config_update_lock().try_lock() {
+            Ok(guard) => Some(guard),
+            Err(TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+            Err(TryLockError::WouldBlock) => None,
         };
-        let _applying = match crate::config::runtime_config_update_lock().try_lock() {
-            Ok(guard) => guard,
-            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
-            Err(TryLockError::WouldBlock) => return,
-        };
-        let cfg = runtime.load();
-        waiting.parts.retain(|slot| !restarted(slot, &cfg));
-        if !waiting.parts.is_empty() {
+        if applying.is_some() {
+            let cfg = runtime.load();
+            waiting.parts.retain(|slot| !restarted(slot, &cfg));
             waiting.wait = waiting.wait.saturating_mul(2);
+        }
+        if !waiting.parts.is_empty() {
             waiting.due = Instant::now() + waiting.wait;
-            return;
+            return Some(waiting.due);
         }
         *stalled = None;
         onetdns_core::info!(
             event = "handoff.services_restored",
             "Restarted the services the failed handoff had left stopped"
         );
+        None
     }
 
     /// Stops all of it and waits for its threads, so none still writes a file or holds a port when

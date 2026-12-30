@@ -1,7 +1,7 @@
 use super::super::{RootHandle, TempUpload};
 use super::*;
-use onetdns_core::poll::Bell;
 use onetdns_core::test_scratch::ScratchDir;
+use onetdns_core::test_sockets::woken;
 use std::time::Duration;
 
 impl Disk {
@@ -21,13 +21,13 @@ impl Disk {
 }
 
 #[test]
-fn each_job_rings_the_bell_once_done() {
-    let bell = Bell::new().unwrap();
-    let disk = Disk::start("tftp-test", bell.addr()).unwrap();
+fn each_job_wakes_the_server_once_done() {
+    let waker = Arc::new(Waker::new().unwrap());
+    let disk = Disk::start("tftp-test", waker.clone()).unwrap();
     let ran = disk.run(|| ());
-    let rung = onetdns_core::poll::readable(bell.socket(), Duration::from_secs(5));
-    assert!(rung.unwrap(), "일을 마쳤는데 벨이 울리지 않았다");
-    assert!(ran.try_recv().is_ok(), "일을 마치기 전에 벨이 울렸다");
+    let woken = woken(&waker, Duration::from_secs(5));
+    assert!(woken, "일을 마쳤는데 서버를 깨우지 않았다");
+    assert!(ran.try_recv().is_ok(), "일을 마치기 전에 서버를 깨웠다");
 }
 
 #[test]
@@ -35,8 +35,7 @@ fn each_job_rings_the_bell_once_done() {
 /// hold, such as an upload and its temporary file.
 fn stopping_drops_the_jobs_still_queued() {
     let root = ScratchDir::new();
-    let bell = Bell::new().unwrap();
-    let disk = Disk::start("tftp-test", bell.addr()).unwrap();
+    let disk = Disk::start("tftp-test", Arc::new(Waker::new().unwrap())).unwrap();
     let _held = disk.hold();
     let handle = Arc::new(RootHandle::open(&root).unwrap());
     let upload = TempUpload::create(handle, "up.bin", false).unwrap();
