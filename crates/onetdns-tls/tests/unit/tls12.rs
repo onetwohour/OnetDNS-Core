@@ -1,9 +1,16 @@
 use super::*;
-use crate::testing::{appended, library_seal};
+use crate::record::HEADER_LEN;
+use crate::testing::{appended, library_seal, record};
 
 impl Tls12RecordCrypto {
     fn seal(&mut self, content_type: ContentType, plaintext: &[u8]) -> Result<Vec<u8>, TlsError> {
         appended(|out| self.seal_into(content_type, plaintext, out))
+    }
+
+    fn unseal(&mut self, wire: &[u8]) -> Result<Vec<u8>, TlsError> {
+        let mut wire = wire.to_vec();
+        let data = self.open(TlsRecord::from_wire(&mut wire))?;
+        Ok(data.to_vec())
     }
 }
 
@@ -60,11 +67,11 @@ fn chacha20_record_follows_rfc7905() {
     let mut enc = Tls12RecordCrypto::new(Aead::ChaCha20Poly1305, key.clone(), iv.clone()).unwrap();
     let mut dec = Tls12RecordCrypto::new(Aead::ChaCha20Poly1305, key.clone(), iv.clone()).unwrap();
 
-    let first = TlsRecord::from_wire(&enc.seal(ContentType::Handshake, b"finished").unwrap());
-    let second = TlsRecord::from_wire(&enc.seal(ContentType::ApplicationData, b"query").unwrap());
+    let first = enc.seal(ContentType::Handshake, b"finished").unwrap();
+    let second = enc.seal(ContentType::ApplicationData, b"query").unwrap();
     assert_eq!(
-        first.fragment.len(),
-        8 + 16,
+        first.len(),
+        HEADER_LEN + 8 + 16,
         "명시 nonce 를 싣지 않아야 합니다"
     );
 
@@ -73,12 +80,13 @@ fn chacha20_record_follows_rfc7905() {
     let aad = Tls12RecordCrypto::aad(1, ContentType::ApplicationData, 5);
     let expected = library_seal(Aead::ChaCha20Poly1305, &key, &nonce, &aad, b"query");
     assert_eq!(
-        second.fragment, expected,
+        second[HEADER_LEN..],
+        expected,
         "nonce 는 고정 부분과 일련번호의 XOR 입니다"
     );
 
-    assert_eq!(dec.open(first).unwrap(), b"finished");
-    assert_eq!(dec.open(second).unwrap(), b"query");
+    assert_eq!(dec.unseal(&first), Ok(b"finished".to_vec()));
+    assert_eq!(dec.unseal(&second), Ok(b"query".to_vec()));
 }
 
 #[test]
@@ -89,13 +97,31 @@ fn aes_gcm_record_carries_its_explicit_nonce() {
     let salt = vec![0xAB, 0xCD, 0xEF, 0x12];
     let mut enc = Tls12RecordCrypto::new(Aead::Aes128Gcm, key.clone(), salt.clone()).unwrap();
     for seq in 0..2u64 {
-        let record = TlsRecord::from_wire(&enc.seal(ContentType::Handshake, b"dns").unwrap());
-        assert_eq!(record.content_type, ContentType::Handshake);
+        let record = enc.seal(ContentType::Handshake, b"dns").unwrap();
+        assert_eq!(record[0], ContentType::Handshake.0);
         let nonce: [u8; 12] = [&salt[..], &seq.to_be_bytes()].concat().try_into().unwrap();
         let aad = Tls12RecordCrypto::aad(seq, ContentType::Handshake, 3);
         let sealed = library_seal(Aead::Aes128Gcm, &key, &nonce, &aad, b"dns");
-        assert_eq!(record.fragment, [&seq.to_be_bytes()[..], &sealed].concat());
+        assert_eq!(
+            record[HEADER_LEN..],
+            [&seq.to_be_bytes()[..], &sealed].concat()
+        );
     }
+}
+
+#[test]
+/// RFC 5288 leaves the explicit nonce to the sender, which need not use the sequence number.
+fn aes_gcm_record_is_opened_with_the_nonce_it_carries() {
+    let (key, salt, explicit) = ([0x33; 16], [0xAB, 0xCD, 0xEF, 0x12], [7; 8]);
+    let nonce: [u8; 12] = [&salt[..], &explicit].concat().try_into().unwrap();
+    let aad = Tls12RecordCrypto::aad(0, ContentType::ApplicationData, 3);
+    let sealed = library_seal(Aead::Aes128Gcm, &key, &nonce, &aad, b"dns");
+    let fragment = [&explicit[..], &sealed].concat();
+    let mut dec = Tls12RecordCrypto::new(Aead::Aes128Gcm, key.to_vec(), salt.to_vec()).unwrap();
+    assert_eq!(
+        dec.unseal(&record(ContentType::ApplicationData, &fragment)),
+        Ok(b"dns".to_vec())
+    );
 }
 
 #[test]
@@ -114,8 +140,8 @@ fn oversized_ciphertext_is_record_overflow() {
     ] {
         let mut dec = Tls12RecordCrypto::new(aead, key, iv).unwrap();
         let fragment = vec![0; explicit + crate::record::MAX_FRAGMENT + 1 + 16];
-        let record = TlsRecord::new(ContentType::ApplicationData, fragment);
-        assert_eq!(dec.open(record), Err(TlsError::RecordOverflow));
+        let record = record(ContentType::ApplicationData, &fragment);
+        assert_eq!(dec.unseal(&record), Err(TlsError::RecordOverflow));
     }
 }
 
@@ -126,21 +152,15 @@ fn record_crypto_roundtrip() {
     let mut enc = Tls12RecordCrypto::new(Aead::Aes128Gcm, key.clone(), salt.clone()).unwrap();
     let mut dec = Tls12RecordCrypto::new(Aead::Aes128Gcm, key, salt).unwrap();
 
-    let r1 = TlsRecord::from_wire(
-        &enc.seal(ContentType::ApplicationData, b"hello dns over tls 1.2")
-            .unwrap(),
-    );
-    assert_eq!(r1.content_type, ContentType::ApplicationData);
-
-    assert_eq!(r1.fragment.len(), 8 + 22 + 16);
-    assert_eq!(dec.open(r1.clone()).unwrap(), b"hello dns over tls 1.2");
-
-    let r2 = TlsRecord::from_wire(
-        &enc.seal(ContentType::ApplicationData, b"hello dns over tls 1.2")
-            .unwrap(),
-    );
-    assert_ne!(r1.fragment, r2.fragment);
-    assert_eq!(dec.open(r2).unwrap(), b"hello dns over tls 1.2");
+    let data = [0x5a; MAX_FRAGMENT];
+    let mut seal = || enc.seal(ContentType::ApplicationData, &data).unwrap();
+    let sealed = [seal(), seal()];
+    assert_ne!(sealed[0], sealed[1]);
+    for record in sealed {
+        assert_eq!(record[0], ContentType::ApplicationData.0);
+        assert_eq!(record.len(), HEADER_LEN + 8 + MAX_FRAGMENT + 16);
+        assert_eq!(dec.unseal(&record), Ok(data.to_vec()));
+    }
 }
 
 #[test]
@@ -149,12 +169,12 @@ fn record_crypto_tamper_and_reorder_rejected() {
     let salt = vec![0u8; 4];
     let mut enc = Tls12RecordCrypto::new(Aead::Aes256Gcm, key.clone(), salt.clone()).unwrap();
     let mut dec = Tls12RecordCrypto::new(Aead::Aes256Gcm, key, salt).unwrap();
-    let mut r = TlsRecord::from_wire(&enc.seal(ContentType::ApplicationData, b"secret").unwrap());
-    r.fragment[10] ^= 0xFF;
-    assert!(dec.open(r).is_err());
+    let mut tampered = enc.seal(ContentType::ApplicationData, b"secret").unwrap();
+    tampered[HEADER_LEN + 10] ^= 0xFF;
+    assert!(dec.unseal(&tampered).is_err());
 
-    let good = TlsRecord::from_wire(&enc.seal(ContentType::ApplicationData, b"secret").unwrap());
-    assert!(dec.open(good).is_err());
+    let good = enc.seal(ContentType::ApplicationData, b"secret").unwrap();
+    assert!(dec.unseal(&good).is_err());
 }
 
 #[test]

@@ -315,7 +315,8 @@ impl Tls12RecordCrypto {
         n
     }
 
-    fn explicit_len(&self) -> usize {
+    /// How much of a fragment comes before what it protects.
+    pub(crate) fn explicit_len(&self) -> usize {
         if explicit_nonce(self.key.aead()) {
             8
         } else {
@@ -353,30 +354,23 @@ impl Tls12RecordCrypto {
         Ok(())
     }
 
-    /// Fails on a sequence mismatch. RecordOverflow when the plaintext exceeds 2^14 bytes; without
-    /// compression, the plaintext limit RFC 5246 sets applies directly.
-    pub fn open(&mut self, record: TlsRecord) -> Result<Vec<u8>, TlsError> {
+    /// Decrypts `record` where it lies. Fails on a sequence mismatch. RecordOverflow when the
+    /// plaintext exceeds 2^14 bytes; without compression, the plaintext limit RFC 5246 sets applies
+    /// directly.
+    pub fn open<'a>(&mut self, record: TlsRecord<'a>) -> Result<&'a mut [u8], TlsError> {
         let explicit_len = self.explicit_len();
-        let mut plain = record.fragment;
-        let Some(plaintext_len) = plain.len().checked_sub(explicit_len + TAG_LEN) else {
-            return Err(TlsError::Decrypt);
-        };
-        if plaintext_len > MAX_FRAGMENT {
+        let len = record.fragment.len().checked_sub(explicit_len + TAG_LEN);
+        let len = len.ok_or(TlsError::Decrypt)?;
+        if len > MAX_FRAGMENT {
             return Err(TlsError::RecordOverflow);
         }
-        let explicit: [u8; 8] = if explicit_len == 0 {
-            self.seq.to_be_bytes()
-        } else {
-            plain[..8].try_into().map_err(|_| TlsError::Decrypt)?
-        };
-        let nonce = self.nonce(&explicit);
-        let aad = Self::aad(self.seq, record.content_type, plaintext_len);
-        self.key
-            .open_in_place(&nonce, &aad, &mut plain[explicit_len..])?;
+        let (explicit, sealed) = record.fragment.split_at_mut(explicit_len);
+        let explicit = explicit.first_chunk().copied();
+        let nonce = self.nonce(&explicit.unwrap_or(self.seq.to_be_bytes()));
+        let aad = Self::aad(self.seq, record.content_type, len);
+        self.key.open_in_place(&nonce, &aad, sealed)?;
         self.seq = self.seq.checked_add(1).ok_or(TlsError::SeqExhausted)?;
-        plain.copy_within(explicit_len..explicit_len + plaintext_len, 0);
-        plain.truncate(plaintext_len);
-        Ok(plain)
+        Ok(&mut sealed[..len])
     }
 }
 

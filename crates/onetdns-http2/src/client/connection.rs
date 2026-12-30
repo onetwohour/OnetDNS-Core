@@ -364,33 +364,24 @@ impl H2Connection {
         &mut self.out
     }
 
-    /// Takes each whole frame at the front of `bytes`, as `receive` does, and leaves the part of a
-    /// frame still arriving.
+    /// Takes each whole frame at the front of `bytes` as `receive` does, and returns how long they
+    /// are together. The rest is part of a frame still arriving.
     pub fn receive_bytes(
         &mut self,
-        bytes: &mut Vec<u8>,
+        bytes: &[u8],
         mut each: impl FnMut(u32, H2Response),
-    ) -> Result<(), H2Error> {
+    ) -> Result<usize, H2Error> {
         let mut taken = 0;
-        let received = loop {
-            let Some(header) = bytes.get(taken..).and_then(FrameHeader::parse) else {
-                break Ok(());
-            };
-            let len = match payload_len(&header) {
-                Ok(len) => len,
-                Err(error) => break Err(error),
-            };
+        while let Some(header) = FrameHeader::parse(&bytes[taken..]) {
             let start = taken + FRAME_HEADER_LEN;
-            let Some(payload) = bytes.get(start..start + len) else {
-                break Ok(());
+            let end = start + payload_len(&header)?;
+            let Some(payload) = bytes.get(start..end) else {
+                break;
             };
-            if let Err(error) = self.receive(header, payload, &mut each) {
-                break Err(error);
-            }
-            taken = start + len;
-        };
-        bytes.drain(..taken);
-        received
+            self.receive(header, payload, &mut each)?;
+            taken = end;
+        }
+        Ok(taken)
     }
 
     /// Takes one frame the server sent, and hands each response it ends to `each` with its stream.

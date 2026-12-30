@@ -166,7 +166,7 @@ fn https_response_records(addr: SocketAddr, request: &str) -> usize {
     records.feed(&received);
     let mut carrying = 0;
     while let Ok(Some(record)) = records.next_record() {
-        if let Ok(Some(_)) = conn.open_app_record(record, &mut std::io::sink()) {
+        if let Ok(Some(_)) = conn.open(record) {
             carrying += 1;
         }
     }

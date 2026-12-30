@@ -12,8 +12,9 @@ use crate::engine::{Outcome, Secret};
 use crate::handshake::{HandshakeMsg, HandshakeReader, HandshakeType};
 use crate::msg::consts::*;
 use crate::msg::{ClientHello, Extension, ServerHello};
-use crate::record::{ContentType, TlsRecord};
+use crate::record::{ContentType, RecordReader, TlsRecord, HEADER_LEN};
 use crate::sys::random_32;
+use crate::testing::record;
 use crate::tls12;
 use crate::TlsError;
 
@@ -51,17 +52,40 @@ pub(super) fn encrypted_records(records: &[(ContentType, &[u8])]) -> Cursor<Vec<
     Cursor::new(wire)
 }
 
-pub(super) fn records(mut wire: &[u8]) -> Vec<TlsRecord> {
+#[derive(Debug, PartialEq)]
+pub(super) struct OwnedRecord {
+    pub(super) content_type: ContentType,
+    pub(super) fragment: Vec<u8>,
+}
+
+impl OwnedRecord {
+    pub(super) fn new(content_type: ContentType, fragment: Vec<u8>) -> Self {
+        Self {
+            content_type,
+            fragment,
+        }
+    }
+
+    pub(super) fn encode(&self) -> Vec<u8> {
+        record(self.content_type, &self.fragment)
+    }
+}
+
+/// `wire` ends with a whole record.
+pub(super) fn records(wire: &[u8]) -> Vec<OwnedRecord> {
+    let mut wire = wire.to_vec();
+    let mut rest = wire.as_mut_slice();
     let mut records = Vec::new();
-    while !wire.is_empty() {
-        let (record, used) = TlsRecord::parse(wire).unwrap().unwrap();
-        records.push(record);
-        wire = &wire[used..];
+    while !rest.is_empty() {
+        let (record, used) = TlsRecord::parse(rest).unwrap().unwrap();
+        let fragment = record.fragment.to_vec();
+        records.push(OwnedRecord::new(record.content_type, fragment));
+        rest = &mut rest[used..];
     }
     records
 }
 
-type Step = dyn FnMut(TlsRecord, &mut Vec<u8>) -> Result<Option<TlsConnection>, TlsError>;
+type Step = dyn FnMut(TlsRecord<'_>, &mut Vec<u8>) -> Result<Option<TlsConnection>, TlsError>;
 
 /// One side of a handshake in memory.
 pub(super) struct Party {
@@ -103,7 +127,7 @@ impl Party {
     pub(super) fn tls12_client(cfg: ClientConfig) -> Self {
         let hello = tls12_only_hello(&cfg);
         let sent = hello.to_handshake();
-        let wire = TlsRecord::new(ContentType::Handshake, sent.encode()).encode();
+        let wire = record(ContentType::Handshake, &sent.encode());
         let mut offer = Some((cfg, hello, sent));
         let mut handshake = None;
         let mut write = None;
@@ -113,7 +137,7 @@ impl Party {
                 if let Some((cfg, hello, sent)) = offer.take() {
                     let mut reader = HandshakeReader::new();
                     if let Some(data) = plain_data(record, false)? {
-                        reader.feed(&data)?;
+                        reader.feed(data)?;
                     }
                     let message = reader.next_message(&[HandshakeType::ServerHello])?.unwrap();
                     let reply = ServerHello::from_handshake(&message)?;
@@ -134,11 +158,13 @@ impl Party {
     /// Reads on in what the peer sent until this side is done, and tells whether any was left.
     pub(super) fn take(&mut self, peer: &[u8]) -> bool {
         let before = self.taken;
+        let mut unread = RecordReader::new();
+        unread.feed(&peer[before..]);
         while self.result.is_none() {
-            let Some((record, used)) = TlsRecord::parse(&peer[self.taken..]).unwrap() else {
+            let Some(record) = unread.next_record().unwrap() else {
                 break;
             };
-            self.taken += used;
+            self.taken += HEADER_LEN + record.fragment.len();
             self.result = (self.step)(record, &mut self.sent).transpose();
         }
         self.taken > before
@@ -215,8 +241,8 @@ pub(super) fn first_hello(client: &Party) -> ClientHello {
 /// What a server sends on `hello`, and why it stopped if it did.
 pub(super) fn answer(cfg: &ServerConfig, hello: &ClientHello) -> (Vec<u8>, Option<TlsError>) {
     let mut server = Party::server(cfg.clone());
-    let hello = TlsRecord::new(ContentType::Handshake, hello.to_handshake().encode());
-    server.take(&hello.encode());
+    let hello = hello.to_handshake().encode();
+    server.take(&record(ContentType::Handshake, &hello));
     let error = server.error();
     (server.sent, error)
 }

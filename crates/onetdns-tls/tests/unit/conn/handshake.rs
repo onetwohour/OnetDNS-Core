@@ -10,14 +10,14 @@ use crate::negotiate::KeyExchangePolicy::{PreferHybrid, RequireHybrid};
 use crate::negotiate::TLS13_SUITES;
 use crate::record::MAX_FRAGMENT;
 use crate::testing::{
-    insecure_test_client, issued_certificate, replace_extension, self_signed_server,
+    insecure_test_client, issued_certificate, record, replace_extension, self_signed_server,
 };
 use crate::tls12;
 use crate::trust::TrustStore;
 use crate::x509::X509;
 
-fn plain(message: Vec<u8>) -> Vec<u8> {
-    TlsRecord::new(ContentType::Handshake, message).encode()
+fn plain(message: &[u8]) -> Vec<u8> {
+    record(ContentType::Handshake, message)
 }
 
 #[test]
@@ -233,7 +233,7 @@ fn handshake_messages_before_a_key_change_end_at_a_record_boundary() {
             cipher_suite: TLS_AES_128_GCM_SHA256,
             extensions: vec![Extension::supported_versions_server(TLS13), key_share],
         };
-        plain([&reply.to_handshake().encode()[..], behind].concat())
+        plain(&[&reply.to_handshake().encode()[..], behind].concat())
     };
     let flight = |client: &Party, behind: &[u8]| {
         let cfg = Arc::new(self_signed_server("localhost"));
@@ -345,7 +345,7 @@ fn a_client_requiring_a_hybrid_offers_and_takes_nothing_else() {
     );
 
     let (_, _, reply) = valid_tls12_hellos();
-    let reply = plain(reply.to_handshake().encode());
+    let reply = plain(&reply.to_handshake().encode());
     for (policy, expected) in [
         (PreferHybrid, None),
         (RequireHybrid, Some(TlsError::ProtocolVersion)),
@@ -401,7 +401,7 @@ fn a_client_refuses_tls12_from_a_server_with_tls13() {
             alpn: vec![b"dot".to_vec()],
             ..insecure_test_client("localhost")
         });
-        client.take(&plain(reply.to_handshake().encode()));
+        client.take(&plain(&reply.to_handshake().encode()));
         assert_eq!(client.error(), expected, "{mark:?}");
     }
 }
@@ -454,22 +454,22 @@ fn server_reads_plaintext_handshake_records_within_rfc_8446_limits() {
     for (case, input, expected) in [
         (
             "ClientHello 앞의 ChangeCipherSpec",
-            [CHANGE_CIPHER_SPEC.to_vec(), plain(hello.clone())].concat(),
+            [&CHANGE_CIPHER_SPEC[..], &plain(&hello)].concat(),
             TlsError::UnexpectedMessage,
         ),
         (
             "빈 핸드셰이크 레코드",
-            plain(Vec::new()),
+            plain(&[]),
             TlsError::UnexpectedMessage,
         ),
         (
             "2^14 바이트를 넘는 평문",
-            plain(vec![0; MAX_FRAGMENT + 1]),
+            plain(&[0; MAX_FRAGMENT + 1]),
             TlsError::RecordOverflow,
         ),
         (
             "ClientHello 뒤에 남은 바이트",
-            plain([hello.clone(), vec![1, 0]].concat()),
+            plain(&[&hello[..], &[1, 0]].concat()),
             TlsError::UnexpectedMessage,
         ),
     ] {
@@ -480,7 +480,7 @@ fn server_reads_plaintext_handshake_records_within_rfc_8446_limits() {
         assert_eq!(server.sent, alert, "{case}");
     }
 
-    let bytes = hello.iter().map(|byte| plain(vec![*byte]));
+    let bytes = hello.iter().map(|byte| plain(&[*byte]));
     let mut server = Party::server(self_signed_server("localhost"));
     server.take(&bytes.collect::<Vec<_>>().concat());
     assert_eq!(server.error(), None, "한 바이트씩 나눈 ClientHello");
@@ -498,7 +498,7 @@ fn a_refused_header_ends_the_read_before_the_next_record() {
         ([HandshakeType::ClientHello.0, 0x10, 0, 0], TlsError::Decode),
     ] {
         let mut server = Party::server(self_signed_server("localhost"));
-        server.take(&plain(header.to_vec()));
+        server.take(&plain(&header));
         assert_eq!(server.error(), Some(expected), "{header:?}");
     }
 }
@@ -528,7 +528,7 @@ fn handshake_failure_alert_follows_the_write_protection() {
     let mut sealed = Vec::new();
     handshake.fail(&TlsError::BadCert, &mut sealed);
     assert_eq!(
-        test_peer_crypto().open(TlsRecord::from_wire(&sealed)),
+        test_peer_crypto().unseal(&sealed),
         Ok((ContentType::Alert, vec![2, 42])),
         "키를 바꾼 뒤의 경고를 평문으로 보냈습니다"
     );

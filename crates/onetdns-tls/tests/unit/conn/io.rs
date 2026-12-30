@@ -1,20 +1,24 @@
 use super::*;
-use crate::conn::testing::{encrypted_records, records, test_peer_crypto};
+use crate::conn::testing::{encrypted_records, test_peer_crypto};
 use crate::handshake::HandshakeType;
+use crate::record::RecordReader;
+use crate::testing::record;
 
 #[test]
 /// Upper layers may treat only an EOF at a record boundary as a clean close; treating a
 /// mid-record EOF the same would miss a truncation.
 fn read_record_separates_boundary_eof_from_truncation() {
-    assert_eq!(read_record(&mut &[][..]).unwrap_err(), TlsError::Eof);
     let truncated = TlsError::Io(std::io::ErrorKind::UnexpectedEof);
-    assert_eq!(read_record(&mut &[23u8, 3, 3][..]).unwrap_err(), truncated);
-    assert_eq!(
-        read_record(&mut &[23u8, 3, 3, 0, 4, 1, 2][..]).unwrap_err(),
-        truncated
-    );
-    let record = read_record(&mut &[23u8, 3, 3, 0, 2, 7, 8][..]).unwrap();
-    assert_eq!(record.fragment, vec![7, 8]);
+    let mut buf = Vec::new();
+    for (mut wire, expected) in [
+        (&[][..], TlsError::Eof),
+        (&[23, 3, 3], truncated.clone()),
+        (&[23, 3, 3, 0, 4, 1, 2], truncated),
+    ] {
+        assert_eq!(read_record(&mut wire, &mut buf), Err(expected));
+    }
+    let record = read_record(&mut &[23, 3, 3, 0, 2, 7, 8][..], &mut buf).unwrap();
+    assert_eq!(record.fragment, [7, 8]);
 }
 
 #[test]
@@ -52,17 +56,14 @@ fn close_notify_is_distinct_from_fatal_alerts() {
 /// Alerts and a ChangeCipherSpec still count in plaintext, and handshake data does not.
 fn protected_handshake_data_comes_only_in_handshake_records() {
     let sealed = |content_type, plaintext: &[u8]| {
-        TlsRecord::from_wire(encrypted_records(&[(content_type, plaintext)]).get_ref())
+        encrypted_records(&[(content_type, plaintext)]).into_inner()
     };
     let handshake_failure = TlsError::PeerAlert {
         level: 2,
         description: 40,
     };
-    for (record, expected) in [
-        (
-            sealed(ContentType::Handshake, b"x"),
-            Ok(Some(b"x".to_vec())),
-        ),
+    for (mut wire, expected) in [
+        (sealed(ContentType::Handshake, b"x"), Ok(Some(&b"x"[..]))),
         (
             sealed(ContentType::Alert, &[1, ALERT_USER_CANCELED]),
             Ok(None),
@@ -84,26 +85,22 @@ fn protected_handshake_data_comes_only_in_handshake_records() {
             Err(handshake_failure.clone()),
         ),
         (
-            TlsRecord::new(ContentType::Alert, vec![1, ALERT_USER_CANCELED]),
+            record(ContentType::Alert, &[1, ALERT_USER_CANCELED]),
             Ok(None),
         ),
+        (record(ContentType::Alert, &[2, 40]), Err(handshake_failure)),
+        (CHANGE_CIPHER_SPEC.to_vec(), Ok(None)),
         (
-            TlsRecord::new(ContentType::Alert, vec![2, 40]),
-            Err(handshake_failure),
-        ),
-        (
-            TlsRecord::new(ContentType::ChangeCipherSpec, vec![1]),
-            Ok(None),
-        ),
-        (
-            TlsRecord::new(ContentType::Handshake, vec![1]),
+            record(ContentType::Handshake, &[1]),
             Err(TlsError::UnexpectedMessage),
         ),
     ] {
+        let case = format!("{wire:?}");
+        let record = TlsRecord::from_wire(&mut wire);
         assert_eq!(
-            protected_data(record.clone(), &mut test_peer_crypto()),
+            protected_data(record, &mut test_peer_crypto()),
             expected,
-            "{record:?}"
+            "{case}"
         );
     }
 }
@@ -129,13 +126,16 @@ fn handshake_data_is_split_at_the_record_limit() {
     for (mut write, mut read) in [(None, None), (Some(protected), Some(test_peer_crypto()))] {
         let mut wire = Vec::new();
         seal(&mut write, ContentType::Handshake, &data, &mut wire).unwrap();
-        let fragments: Vec<Vec<u8>> = records(&wire)
-            .into_iter()
-            .map(|record| match &mut read {
-                Some(read) => protected_data(record, read).unwrap().unwrap(),
-                None => plain_data(record, false).unwrap().unwrap(),
-            })
-            .collect();
+        let mut received = RecordReader::new();
+        received.feed(&wire);
+        let mut fragments = Vec::new();
+        while let Some(record) = received.next_record().unwrap() {
+            let data = match &mut read {
+                Some(read) => protected_data(record, read),
+                None => plain_data(record, false),
+            };
+            fragments.push(data.unwrap().unwrap().to_vec());
+        }
         let lengths: Vec<usize> = fragments.iter().map(Vec::len).collect();
         assert_eq!(lengths, [MAX_FRAGMENT, 17]);
         assert_eq!(fragments.concat(), data);
@@ -147,13 +147,11 @@ fn full_size_tls13_plaintext_is_accepted() {
     let key = vec![0x55; 16];
     let iv = [0x66; 12];
     let mut sender = RecordCrypto::new(crate::Aead::Aes128Gcm, key.clone(), iv);
-    let record = TlsRecord::from_wire(
-        &sender
-            .seal(ContentType::ApplicationData, &vec![0x7a; MAX_FRAGMENT])
-            .unwrap(),
-    );
+    let mut wire = sender
+        .seal(ContentType::ApplicationData, &vec![0x7a; MAX_FRAGMENT])
+        .unwrap();
     let mut receiver = RecordLayer::Tls13(RecordCrypto::new(crate::Aead::Aes128Gcm, key, iv));
-    let (content_type, plaintext) = receiver.open(record).unwrap();
+    let (content_type, plaintext) = receiver.open(TlsRecord::from_wire(&mut wire)).unwrap();
     assert_eq!(content_type, ContentType::ApplicationData);
     assert_eq!(plaintext.len(), MAX_FRAGMENT);
 }
@@ -173,10 +171,10 @@ fn authenticated_oversized_tls13_plaintext_is_rejected() {
         ciphertext_len as u8,
     ];
     let fragment = crate::aead::aead_seal(crate::Aead::Aes128Gcm, &key, &iv, &aad, &inner);
-    let record = TlsRecord::new(ContentType::ApplicationData, fragment);
+    let mut wire = record(ContentType::ApplicationData, &fragment);
     let mut receiver = RecordLayer::Tls13(RecordCrypto::new(crate::Aead::Aes128Gcm, key, iv));
-    assert!(matches!(
-        receiver.open(record),
+    assert_eq!(
+        receiver.open(TlsRecord::from_wire(&mut wire)),
         Err(TlsError::RecordOverflow)
-    ));
+    );
 }

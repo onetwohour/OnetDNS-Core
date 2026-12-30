@@ -71,7 +71,7 @@ impl TlsHandshake {
     /// error, after which nothing more may be read.
     pub fn read(
         &mut self,
-        record: TlsRecord,
+        record: TlsRecord<'_>,
         out: &mut Vec<u8>,
     ) -> Result<Option<TlsConnection>, TlsError> {
         let result = self.advance(record, out);
@@ -90,7 +90,7 @@ impl TlsHandshake {
 
     fn advance(
         &mut self,
-        record: TlsRecord,
+        record: TlsRecord<'_>,
         out: &mut Vec<u8>,
     ) -> Result<Option<TlsConnection>, TlsError> {
         let done = match &mut self.stage {
@@ -113,14 +113,14 @@ impl TlsHandshake {
         }
     }
 
-    fn on_hello(&mut self, record: TlsRecord, out: &mut Vec<u8>) -> Result<(), TlsError> {
+    fn on_hello(&mut self, record: TlsRecord<'_>, out: &mut Vec<u8>) -> Result<(), TlsError> {
         let Stage::Hello(engine, mut reader) = std::mem::replace(&mut self.stage, Stage::Over)
         else {
             return Err(TlsError::Internal);
         };
         // RFC 8446 lets a ChangeCipherSpec come only once a ClientHello went by.
         if let Some(data) = plain_data(record, engine.is_client())? {
-            reader.feed(&data)?;
+            reader.feed(data)?;
         }
         self.stage = match reader.next_message(engine.accepts())? {
             Some(message) if engine.is_client() => {
@@ -218,7 +218,7 @@ impl Tls13 {
     /// Whether that was the last of the handshake.
     fn read(
         &mut self,
-        record: TlsRecord,
+        record: TlsRecord<'_>,
         write: &mut Option<RecordLayer>,
         out: &mut Vec<u8>,
     ) -> Result<bool, TlsError> {
@@ -227,7 +227,7 @@ impl Tls13 {
             None => plain_data(record, true)?,
         };
         if let Some(data) = data {
-            self.engine.provide(self.engine.receive_level(), &data)?;
+            self.engine.provide(self.engine.receive_level(), data)?;
             if self.engine.has_unconsumed_input() {
                 return Err(TlsError::UnexpectedMessage);
             }

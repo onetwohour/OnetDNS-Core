@@ -118,6 +118,9 @@ pub(crate) enum Script {
     Drops,
     /// Answers the first query, then ends the connection.
     Ends,
+    /// Answers the first query with a record that does not open, and is done with the connection
+    /// once an alert says so.
+    Forges,
 }
 
 /// A DoT upstream that answers each question with an A record of `ip`, as `script` says.
@@ -319,6 +322,15 @@ fn serve_dot(conn: &mut TlsConnection, stream: &mut TcpStream, ip: Ipv4Addr, scr
             Script::Ends => {
                 let _ = write_message(conn, stream, &answer);
                 return end_idle(stream);
+            }
+            Script::Forges => {
+                let _ = stream.write_all(&[&[23, 3, 3, 0, 32][..], &[0; 32]].concat());
+                let bad_record_mac = TlsError::PeerAlert {
+                    level: 2,
+                    description: 20,
+                };
+                assert_eq!(conn.read_app(stream), Err(bad_record_mac));
+                return;
             }
         }
         for answer in held.drain(..) {

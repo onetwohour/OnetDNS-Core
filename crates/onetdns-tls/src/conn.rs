@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use crate::config::{ClientConfig, ServerConfig};
 use crate::engine::{Outcome, Secret};
-use crate::handshake::{HandshakeMsg, HandshakeReader, HandshakeType};
+use crate::handshake::{HandshakeReader, HandshakeType};
 use crate::keyschedule::{suite_params, traffic_update};
 use crate::msg::consts::*;
 use crate::msg::NewSessionTicket;
@@ -56,10 +56,11 @@ fn run(
     mut handshake: TlsHandshake,
     mut out: Vec<u8>,
 ) -> Result<TlsConnection, TlsError> {
+    let mut received = Vec::new();
     loop {
         s.write_all(&out)?;
         out.clear();
-        let step = read_record(s)
+        let step = read_record(s, &mut received)
             .inspect_err(|error| handshake.fail(error, &mut out))
             .and_then(|record| handshake.read(record, &mut out));
         match step {
@@ -78,6 +79,11 @@ fn run(
 
 const MAX_TLS13_KEY_UPDATES: u64 = (1u64 << 48) - 1;
 
+/// The KeyUpdate that asks for none in return.
+const KEY_UPDATE: [u8; 5] = [HandshakeType::KeyUpdate.0, 0, 0, 1, 0];
+
+/// `open`, `seal` and `fail` work on buffers; `read_app`, `write_app` and `send_close_notify` on a
+/// stream, which they wait for.
 pub struct TlsConnection {
     read: RecordLayer,
     write: RecordLayer,
@@ -93,9 +99,9 @@ pub struct TlsConnection {
 
     outcome: Outcome,
 
-    /// A requested KeyUpdate was answered since the last application data. RFC 8446 lets one answer
-    /// cover every request that came while this side sent nothing.
-    answered_key_update: bool,
+    /// The peer asked for a KeyUpdate, which goes out ahead of the next application data. RFC 8446
+    /// lets one answer every request that came while this side sent nothing.
+    owes_key_update: bool,
 
     /// Set after a fatal alert was sent or received, or a record was only partly written. RFC 8446
     /// allows nothing more on such a connection, and after a partial record the peer cannot parse
@@ -136,7 +142,7 @@ impl TlsConnection {
             traffic,
             post_handshake: HandshakeReader::new(),
             outcome,
-            answered_key_update: false,
+            owes_key_update: false,
             failed: None,
         }
     }
@@ -188,57 +194,58 @@ impl TlsConnection {
             .is_some_and(|traffic| traffic.write_updates < MAX_TLS13_KEY_UPDATES)
     }
 
-    /// A failed send may have written part of the record; the peer would read the next record as
-    /// its rest and fail authentication, so the connection is marked failed.
-    fn send_record<S: Write>(&mut self, s: &mut S, record: &[u8]) -> Result<(), TlsError> {
-        s.write_all(record)
-            .map_err(TlsError::from)
-            .inspect_err(|error| self.failed = Some(error.clone()))
-    }
-
-    /// Moves to the next write key once the peer has been told.
-    fn send_key_update<S: Write>(
-        &mut self,
-        s: &mut S,
-        request_peer_update: bool,
-    ) -> Result<(), TlsError> {
+    /// Appends a KeyUpdate to `out` and moves to the next write key behind it.
+    fn update_write_key(&mut self, out: &mut Vec<u8>) -> Result<(), TlsError> {
         if !self.can_update_write_key() {
             return Err(TlsError::SeqExhausted);
         }
-        let body = vec![u8::from(request_peer_update)];
-        let message = HandshakeMsg::new(HandshakeType::KeyUpdate, body).encode();
-        let mut record = Vec::new();
         self.write
-            .seal_into(ContentType::Handshake, &message, &mut record)?;
-        self.send_record(s, &record)?;
+            .seal_into(ContentType::Handshake, &KEY_UPDATE, out)?;
         let traffic = self.traffic.as_mut().ok_or(TlsError::Internal)?;
         (traffic.write, self.write) = updated(&traffic.write)?;
         traffic.write_updates += 1;
+        self.owes_key_update = false;
         Ok(())
     }
 
     /// Keeps the last record before the AES-GCM and sequence limits for the KeyUpdate.
-    fn ensure_write_key_capacity<S: Write>(&mut self, s: &mut S) -> Result<(), TlsError> {
-        match &self.write {
-            RecordLayer::Tls13(crypto) if crypto.needs_key_update() => {
-                self.send_key_update(s, false)
-            }
-            _ => Ok(()),
-        }
+    fn needs_key_update(&self) -> bool {
+        let at_limit =
+            matches!(&self.write, RecordLayer::Tls13(crypto) if crypto.needs_key_update());
+        at_limit || (self.owes_key_update && self.can_update_write_key())
     }
 
-    /// Fragments to the plaintext limit, which the peer enforces.
-    pub fn write_app<S: Write>(&mut self, s: &mut S, data: &[u8]) -> Result<(), TlsError> {
+    /// Appends the records that carry `data` to `out`, split to the plaintext limit, which the peer
+    /// enforces.
+    pub fn seal(&mut self, data: &[u8], out: &mut Vec<u8>) -> Result<(), TlsError> {
         if let Some(error) = &self.failed {
             return Err(error.clone());
         }
-        let mut record = Vec::new();
         for chunk in data.chunks(MAX_FRAGMENT) {
-            self.ensure_write_key_capacity(s)?;
-            record.clear();
+            if self.needs_key_update() {
+                self.update_write_key(out)?;
+            }
             self.write
-                .seal_into(ContentType::ApplicationData, chunk, &mut record)?;
-            self.send_record(s, &record)?;
+                .seal_into(ContentType::ApplicationData, chunk, out)?;
+        }
+        Ok(())
+    }
+
+    /// A failed send may have written part of a record; the peer would read the next one as its
+    /// rest and fail authentication, so the connection is marked failed.
+    fn send<S: Write>(&mut self, s: &mut S, records: &[u8]) -> Result<(), TlsError> {
+        s.write_all(records)
+            .map_err(TlsError::from)
+            .inspect_err(|error| self.failed = Some(error.clone()))
+    }
+
+    /// `seal` over a stream.
+    pub fn write_app<S: Write>(&mut self, s: &mut S, data: &[u8]) -> Result<(), TlsError> {
+        let mut records = Vec::new();
+        for chunk in data.chunks(MAX_FRAGMENT) {
+            records.clear();
+            self.seal(chunk, &mut records)?;
+            self.send(s, &records)?;
         }
         Ok(())
     }
@@ -253,128 +260,99 @@ impl TlsConnection {
         let mut record = Vec::new();
         self.write
             .seal_into(ContentType::Alert, &CLOSE_NOTIFY, &mut record)?;
-        self.send_record(s, &record)
+        self.send(s, &record)
     }
 
     /// For policy outside TLS verification, such as revocation. Sends certificate_unknown as a
     /// rejection inside the handshake would; closing TCP alone looks like a truncation to the peer.
     /// Later reads and writes fail with this reason.
     pub fn reject_peer_certificate<S: Write>(&mut self, s: &mut S) {
-        if self.failed.is_none() {
-            self.note_failure(s, &TlsError::CertificateUnknown);
-        }
+        self.abort(s, &TlsError::CertificateUnknown);
     }
 
-    /// Also handles post-handshake messages. A failure caused by a received record sends a fatal
-    /// alert and marks the connection failed; a fatal alert from the peer marks it failed without a
-    /// reply.
+    /// `open` over a stream, up to the next application data, and `fail` when that fails.
     pub fn read_app<S: Read + Write>(&mut self, s: &mut S) -> Result<Vec<u8>, TlsError> {
         if let Some(error) = &self.failed {
             return Err(error.clone());
         }
-        let result = self.read_application_data(s);
-        if let Err(error) = &result {
-            self.note_failure(s, error);
+        let mut buf = Vec::new();
+        loop {
+            match read_record(s, &mut buf).and_then(|record| self.open(record)) {
+                Ok(None) => {}
+                Ok(Some(data)) => {
+                    let len = data.len();
+                    let start = self.read.explicit_len();
+                    buf.truncate(start + len);
+                    buf.drain(..start);
+                    return Ok(buf);
+                }
+                Err(error) => {
+                    self.abort(s, &error);
+                    return Err(error);
+                }
+            }
         }
-        result
     }
 
-    /// `read_app` for one record the caller already read, so reading the socket does not need this
-    /// connection while another thread writes through it. `None` when the record carried no
-    /// application data. `s` only receives alerts and KeyUpdate answers.
-    pub fn open_app_record<S: Write>(
-        &mut self,
-        rec: TlsRecord,
-        s: &mut S,
-    ) -> Result<Option<Vec<u8>>, TlsError> {
+    /// Marks the connection failed with `error`, and appends the fatal alert that tells the peer to
+    /// `out`. A fatal alert from the peer gets no reply, and a connection the peer is gone from is
+    /// left as it is.
+    pub fn fail(&mut self, error: &TlsError, out: &mut Vec<u8>) {
+        if self.failed.is_some() {
+            return;
+        }
+        if let Some(alert) = fatal_alert(error) {
+            let _ = self.write.seal_into(ContentType::Alert, &alert, out);
+        } else if !matches!(error, TlsError::PeerAlert { .. }) {
+            return;
+        }
+        self.failed = Some(error.clone());
+    }
+
+    /// `fail` over a stream. Whether the alert goes out changes nothing.
+    pub(crate) fn abort<S: Write>(&mut self, s: &mut S, error: &TlsError) {
+        let mut alert = Vec::new();
+        self.fail(error, &mut alert);
+        let _ = s.write_all(&alert);
+    }
+
+    /// Decrypts `record` where it lies and returns the application data it carries, if any. Also
+    /// handles post-handshake messages. After an error, `fail` tells the peer.
+    pub fn open<'a>(&mut self, record: TlsRecord<'a>) -> Result<Option<&'a mut [u8]>, TlsError> {
         if let Some(error) = &self.failed {
             return Err(error.clone());
         }
-        let result = self.open_record(rec, s);
-        if let Err(error) = &result {
-            self.note_failure(s, error);
-        }
-        result
-    }
-
-    /// For a received record the caller could not frame: sends the alert `read_app` would and
-    /// returns the error.
-    pub fn fail_read<S: Write>(&mut self, s: &mut S, error: TlsError) -> TlsError {
-        self.note_failure(s, &error);
-        error
-    }
-
-    /// Whether the alert goes out changes nothing: the connection has failed with `error` already.
-    fn note_failure<S: Write>(&mut self, s: &mut S, error: &TlsError) {
-        if let Some(alert) = fatal_alert(error) {
-            let mut record = Vec::new();
-            if self
-                .write
-                .seal_into(ContentType::Alert, &alert, &mut record)
-                .is_ok()
-            {
-                let _ = s.write_all(&record);
-            }
-            self.failed = Some(error.clone());
-        } else if matches!(error, TlsError::PeerAlert { .. }) {
-            self.failed = Some(error.clone());
-        }
-    }
-
-    fn read_application_data<S: Read + Write>(&mut self, s: &mut S) -> Result<Vec<u8>, TlsError> {
-        loop {
-            let rec = read_record(s)?;
-            if let Some(data) = self.open_record(rec, s)? {
-                return Ok(data);
-            }
-        }
-    }
-
-    /// `None` when the record carried no application data.
-    fn open_record<S: Write>(
-        &mut self,
-        rec: TlsRecord,
-        s: &mut S,
-    ) -> Result<Option<Vec<u8>>, TlsError> {
-        if rec.content_type == ContentType::ChangeCipherSpec {
+        if record.content_type == ContentType::ChangeCipherSpec {
             return Err(TlsError::UnexpectedMessage);
         }
-        let (ct, pt) = self.read.open(rec)?;
-        match ct {
-            ContentType::ApplicationData if pt.is_empty() => {
-                if self.post_handshake.has_pending() {
-                    return Err(TlsError::UnexpectedMessage);
-                }
+        let (content_type, data) = self.read.open(record)?;
+        let application = match content_type {
+            ContentType::ApplicationData => Some(data).filter(|data| !data.is_empty()),
+            ContentType::Handshake if !data.is_empty() => {
+                self.read_post_handshake(data)?;
+                return Ok(None);
             }
-            ContentType::ApplicationData => {
-                if self.post_handshake.has_pending() {
-                    return Err(TlsError::UnexpectedMessage);
-                }
-                self.answered_key_update = false;
-                return Ok(Some(pt));
-            }
-            ContentType::Handshake if pt.is_empty() => return Err(TlsError::UnexpectedMessage),
-            ContentType::Handshake => self.read_post_handshake(&pt, s)?,
             ContentType::Alert => {
                 let error = if self.traffic.is_some() {
-                    tls13_alert_error(&pt)
+                    tls13_alert_error(data)
                 } else {
-                    alert_error(&pt)
+                    alert_error(data)
                 };
                 if let Some(error) = error {
                     return Err(error);
                 }
-                if self.post_handshake.has_pending() {
-                    return Err(TlsError::UnexpectedMessage);
-                }
+                None
             }
             _ => return Err(TlsError::UnexpectedMessage),
+        };
+        if self.post_handshake.has_pending() {
+            return Err(TlsError::UnexpectedMessage);
         }
-        Ok(None)
+        Ok(application)
     }
 
     /// `data` is one record of handshake data, which only TLS 1.3 has after the handshake.
-    fn read_post_handshake<S: Write>(&mut self, data: &[u8], s: &mut S) -> Result<(), TlsError> {
+    fn read_post_handshake(&mut self, data: &[u8]) -> Result<(), TlsError> {
         if self.traffic.is_none() {
             return Err(TlsError::UnexpectedMessage);
         }
@@ -393,21 +371,18 @@ impl TlsConnection {
                 }
                 continue;
             }
-            let answer = match msg.body[..] {
+            let requested = match msg.body[..] {
                 [0] => false,
                 [1] => true,
                 [_] => return Err(TlsError::IllegalParameter),
                 _ => return Err(TlsError::Decode),
             };
             // The key changes behind it, so it fills its record alone.
-            if had_pending || data.len() != 5 {
+            if had_pending || data.len() != KEY_UPDATE.len() {
                 return Err(TlsError::UnexpectedMessage);
             }
             self.update_read_key()?;
-            if answer && !self.answered_key_update && self.can_update_write_key() {
-                self.send_key_update(s, false)?;
-                self.answered_key_update = true;
-            }
+            self.owes_key_update |= requested;
         }
         Ok(())
     }

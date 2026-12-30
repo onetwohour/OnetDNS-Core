@@ -7,7 +7,7 @@ use crate::aead::{aead_for_suite, RecordCrypto};
 use crate::engine::Secret;
 use crate::handshake::HandshakeMsg;
 use crate::keyschedule::{suite_params, traffic_keys};
-use crate::record::{self, ContentType, TlsRecord, LEGACY_VERSION, MAX_CIPHERTEXT, MAX_FRAGMENT};
+use crate::record::{self, ContentType, TlsRecord, HEADER_LEN, LEGACY_VERSION, MAX_FRAGMENT};
 use crate::tls12::Tls12RecordCrypto;
 use crate::TlsError;
 
@@ -71,9 +71,20 @@ impl RecordLayer {
         }
     }
 
+    /// How much of a fragment comes before what it protects.
+    pub(super) fn explicit_len(&self) -> usize {
+        match self {
+            RecordLayer::Tls13(_) => 0,
+            RecordLayer::Tls12(c) => c.explicit_len(),
+        }
+    }
+
     /// The decrypting side checks the plaintext limit. A changed record version is `Decrypt`: the
     /// version is AEAD additional data, so it fails authentication.
-    pub(super) fn open(&mut self, rec: TlsRecord) -> Result<(ContentType, Vec<u8>), TlsError> {
+    pub(super) fn open<'a>(
+        &mut self,
+        rec: TlsRecord<'a>,
+    ) -> Result<(ContentType, &'a mut [u8]), TlsError> {
         if rec.version != LEGACY_VERSION {
             return Err(TlsError::Decrypt);
         }
@@ -121,51 +132,47 @@ pub(super) fn record_crypto(secret: &Secret) -> Result<RecordCrypto, TlsError> {
     Ok(RecordCrypto::new(aead, key, iv))
 }
 
-/// `Eof` when the connection closes before the first byte.
-pub(super) fn read_record<S: Read + ?Sized>(s: &mut S) -> Result<TlsRecord, TlsError> {
-    let mut hdr = [0u8; 5];
+/// Waits for the next record and reads it into `buf`. `Eof` when the connection closes before the
+/// first byte.
+pub(super) fn read_record<'a, S: Read + ?Sized>(
+    s: &mut S,
+    buf: &'a mut Vec<u8>,
+) -> Result<TlsRecord<'a>, TlsError> {
+    let mut header = [0u8; HEADER_LEN];
     let first = loop {
-        match s.read(&mut hdr) {
+        match s.read(&mut header) {
             Ok(0) => return Err(TlsError::Eof),
             Ok(n) => break n,
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(error) => return Err(error.into()),
         }
     };
-    s.read_exact(&mut hdr[first..])?;
-    let len = u16::from_be_bytes([hdr[3], hdr[4]]) as usize;
-    if len > MAX_CIPHERTEXT {
-        return Err(TlsError::RecordOverflow);
-    }
-    let mut frag = vec![0u8; len];
-    s.read_exact(&mut frag)?;
-    Ok(TlsRecord {
-        content_type: ContentType(hdr[0]),
-        version: u16::from_be_bytes([hdr[1], hdr[2]]),
-        fragment: frag,
-    })
+    s.read_exact(&mut header[first..])?;
+    buf.resize(record::fragment_len(header)?, 0);
+    s.read_exact(buf)?;
+    Ok(TlsRecord::new(header, buf))
 }
 
 /// The handshake data a plaintext record carries, or `None` for an alert that ends nothing and for
 /// a ChangeCipherSpec a middlebox may expect, which only `drop_ccs` allows.
-pub(super) fn plain_data(record: TlsRecord, drop_ccs: bool) -> Result<Option<Vec<u8>>, TlsError> {
+pub(super) fn plain_data(record: TlsRecord<'_>, drop_ccs: bool) -> Result<Option<&[u8]>, TlsError> {
     if record.fragment.len() > MAX_FRAGMENT {
         return Err(TlsError::RecordOverflow);
     }
     match record.content_type {
         ContentType::Handshake if !record.fragment.is_empty() => Ok(Some(record.fragment)),
         ContentType::ChangeCipherSpec if drop_ccs && is_ccs(&record) => Ok(None),
-        ContentType::Alert => alert_error(&record.fragment).map_or(Ok(None), Err),
+        ContentType::Alert => alert_error(record.fragment).map_or(Ok(None), Err),
         _ => Err(TlsError::UnexpectedMessage),
     }
 }
 
 /// `plain_data` once the peer protects its records. Plaintext alerts still count: a peer failing on
 /// this side's ServerHello has no handshake keys yet.
-pub(super) fn protected_data(
-    record: TlsRecord,
+pub(super) fn protected_data<'a>(
+    record: TlsRecord<'a>,
     read: &mut RecordCrypto,
-) -> Result<Option<Vec<u8>>, TlsError> {
+) -> Result<Option<&'a [u8]>, TlsError> {
     if matches!(
         record.content_type,
         ContentType::ChangeCipherSpec | ContentType::Alert
@@ -175,13 +182,13 @@ pub(super) fn protected_data(
     let (content_type, data) = read.open(record)?;
     match content_type {
         ContentType::Handshake if !data.is_empty() => Ok(Some(data)),
-        ContentType::Alert => tls13_alert_error(&data).map_or(Ok(None), Err),
+        ContentType::Alert => tls13_alert_error(data).map_or(Ok(None), Err),
         _ => Err(TlsError::UnexpectedMessage),
     }
 }
 
 /// Accepting arbitrary bytes would open a path through.
-pub(super) fn is_ccs(record: &TlsRecord) -> bool {
+pub(super) fn is_ccs(record: &TlsRecord<'_>) -> bool {
     record.content_type == ContentType::ChangeCipherSpec
         && record.version == LEGACY_VERSION
         && record.fragment == [1]

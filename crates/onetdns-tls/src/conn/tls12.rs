@@ -181,7 +181,7 @@ impl Tls12 {
     /// Whether that was the last of the handshake.
     pub(super) fn read(
         &mut self,
-        record: TlsRecord,
+        record: TlsRecord<'_>,
         write: &mut Option<RecordLayer>,
         out: &mut Vec<u8>,
     ) -> Result<bool, TlsError> {
@@ -201,7 +201,7 @@ impl Tls12 {
             state => {
                 self.state = state;
                 if let Some(data) = plain_data(record, false)? {
-                    self.reader.feed(&data)?;
+                    self.reader.feed(data)?;
                     self.advance(write, out)?;
                 }
             }
@@ -333,7 +333,7 @@ impl Tls12 {
     /// The peer has switched keys, so every record here is protected, alerts included.
     fn on_finished(
         &mut self,
-        record: TlsRecord,
+        record: TlsRecord<'_>,
         mut keys: Keys,
         write: &mut Option<RecordLayer>,
         out: &mut Vec<u8>,
@@ -344,7 +344,7 @@ impl Tls12 {
         match record.content_type {
             ContentType::Handshake => {}
             ContentType::Alert => {
-                if let Some(error) = alert_error(&keys.read.open(record)?) {
+                if let Some(error) = alert_error(keys.read.open(record)?) {
                     return Err(error);
                 }
                 self.state = State::Finished(keys);
@@ -352,7 +352,7 @@ impl Tls12 {
             }
             _ => return Err(TlsError::UnexpectedMessage),
         }
-        let message = parse_exact_handshake(&keys.read.open(record)?)?;
+        let message = parse_exact_handshake(keys.read.open(record)?)?;
         message.verify_finished(&self.verify_data(&keys.master, !self.is_client))?;
         message.encode_into(&mut self.transcript);
         if let Some(write_key) = keys.write {

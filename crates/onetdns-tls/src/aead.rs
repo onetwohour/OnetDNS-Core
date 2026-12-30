@@ -243,32 +243,31 @@ impl RecordCrypto {
         self.seq >= self.key.aead().encryption_limit().saturating_sub(1)
     }
 
-    /// Fails when authentication fails. A different outer version changes the authenticated data so
-    /// the record would not open anyway; it is rejected before trying, with the same Decrypt
-    /// reason. If no content type is left after stripping padding, it is unexpected_message, as RFC
-    /// 8446 requires. RecordOverflow when the plaintext with content type and padding exceeds 2^14
-    /// + 1 bytes; the outer record's extra 256 bytes are for the tag and expansion, not plaintext.
-    pub fn open(&mut self, record: TlsRecord) -> Result<(ContentType, Vec<u8>), TlsError> {
+    /// Decrypts `record` where it lies. Decrypt when authentication fails, and for another outer
+    /// version, which the authenticated data covers. UnexpectedMessage when only padding is left,
+    /// as RFC 8446 requires. RecordOverflow when the plaintext with content type and padding
+    /// exceeds 2^14 + 1 bytes; the outer record's extra 256 bytes are for the tag and expansion.
+    pub fn open<'a>(
+        &mut self,
+        record: TlsRecord<'a>,
+    ) -> Result<(ContentType, &'a mut [u8]), TlsError> {
         if record.content_type != ContentType::ApplicationData {
             return Err(TlsError::UnexpectedMessage);
         }
         if record.version != LEGACY_VERSION {
             return Err(TlsError::Decrypt);
         }
-        let mut plain = record.fragment;
-        let aad = Self::aad(plain.len());
-        let len = self.key.open_in_place(&self.nonce(), &aad, &mut plain)?;
+        let sealed = record.fragment;
+        let aad = Self::aad(sealed.len());
+        let len = self.key.open_in_place(&self.nonce(), &aad, sealed)?;
         self.seq = self.seq.checked_add(1).ok_or(TlsError::SeqExhausted)?;
         if len > MAX_FRAGMENT + 1 {
             return Err(TlsError::RecordOverflow);
         }
-        plain.truncate(len);
-
-        while plain.last() == Some(&0) {
-            plain.pop();
-        }
-        let ct = plain.pop().ok_or(TlsError::UnexpectedMessage)?;
-        Ok((ContentType(ct), plain))
+        let inner = &mut sealed[..len];
+        let last = inner.iter().rposition(|&byte| byte != 0);
+        let last = last.ok_or(TlsError::UnexpectedMessage)?;
+        Ok((ContentType(inner[last]), &mut inner[..last]))
     }
 }
 

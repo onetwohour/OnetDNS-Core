@@ -1361,6 +1361,23 @@ fn a_dot_certificate_the_revocation_check_rejects_fails_the_query_and_tells_the_
 }
 
 #[test]
+fn a_dot_record_that_does_not_open_is_answered_with_an_alert() {
+    let upstream = dot_upstream(Ipv4Addr::new(10, 0, 2, 8), Script::Forges);
+    let forwarder = encrypted_forwarder(
+        Upstream::dot(upstream.addr, "dns.test"),
+        &upstream.trust,
+        Duration::from_secs(5),
+    );
+    let poller = Poller::new().unwrap();
+    let mut reactor = ForwardReactor::new(&poller);
+    reactor.submit(&forwarder, &query("forged.test"), 1, Instant::now());
+    let done = run(&mut reactor, 1, Duration::from_secs(5));
+    assert!(matches!(done.as_slice(), [Completion::Fail(1, _)]));
+    let told = upstream.over.recv_timeout(Duration::from_secs(10));
+    told.expect("서버가 경고를 받지 못했습니다");
+}
+
+#[test]
 /// TLS cannot ask a server whether it is there, so a kept connection that stays silent past its
 /// limit is taken for dead and the query goes out again on a new one, before its deadline.
 fn a_kept_dot_connection_that_went_silent_gives_way_to_a_new_one() {

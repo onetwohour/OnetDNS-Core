@@ -273,8 +273,8 @@ impl TlsConn {
         } else {
             Ok(())
         };
-        // Alerts, KeyUpdate answers, what the server's frames ask for, and the queries queued while
-        // connecting go out too.
+        // Alerts, what the server's frames ask for, and the queries queued while connecting go out
+        // too.
         let flushed = up.seal(self.app.output()).and_then(|()| up.flush());
         self.app.keep_session(&self.key, &mut up.tls);
         read.and(flushed)
@@ -346,41 +346,52 @@ impl App {
         }
     }
 
-    /// Hands each answer that is whole in `plain` to `arrived` under the stream it came on, and
-    /// drops what it took.
+    /// Hands each answer that `data` completes, behind what `plain` holds, to `arrived` under the
+    /// stream it came on. `plain` keeps the start of one still arriving.
     fn take(
         &mut self,
         plain: &mut Vec<u8>,
+        data: &[u8],
         arrived: &mut impl FnMut(u64, Reply),
     ) -> Result<(), ForwardError> {
+        if plain.is_empty() {
+            let taken = self.answers(data, arrived)?;
+            plain.extend_from_slice(&data[taken..]);
+        } else {
+            plain.extend_from_slice(data);
+            let taken = self.answers(plain, arrived)?;
+            plain.drain(..taken);
+        }
+        Ok(())
+    }
+
+    /// Returns how many bytes the whole answers at the front of `bytes` are.
+    fn answers(
+        &mut self,
+        bytes: &[u8],
+        arrived: &mut impl FnMut(u64, Reply),
+    ) -> Result<usize, ForwardError> {
         match self {
             App::Dot { .. } => {
                 let mut taken = 0;
-                let mut found = Ok(());
-                while let Some(&len) = plain.get(taken..).and_then(<[u8]>::first_chunk) {
+                while let Some(&len) = bytes[taken..].first_chunk() {
                     let end = taken + 2 + usize::from(u16::from_be_bytes(len));
-                    let Some(message) = plain.get(taken + 2..end) else {
+                    let Some(message) = bytes.get(taken + 2..end) else {
                         break;
                     };
                     // Too short to carry an ID, so no query can take it.
-                    let Some(&id) = message.first_chunk() else {
-                        found = Err(ForwardError::BadResponse);
-                        break;
-                    };
+                    let id = *message.first_chunk().ok_or(ForwardError::BadResponse)?;
+                    let message = message.to_vec();
                     arrived(
                         u64::from(u16::from_be_bytes(id)),
-                        Reply::Dns {
-                            message: message.to_vec(),
-                            age: 0,
-                        },
+                        Reply::Dns { message, age: 0 },
                     );
                     taken = end;
                 }
-                plain.drain(..taken);
-                found
+                Ok(taken)
             }
             App::Doh(h2) => h2
-                .receive_bytes(plain, |stream, response| {
+                .receive_bytes(bytes, |stream, response| {
                     arrived(u64::from(stream), reply(response));
                 })
                 .map_err(|_| ForwardError::BadResponse),
@@ -394,7 +405,7 @@ impl Up {
         if plain.is_empty() {
             return Ok(());
         }
-        self.tls.write_app(&mut self.out, plain).map_err(tls_io)?;
+        self.tls.seal(plain, &mut self.out).map_err(tls_io)?;
         plain.clear();
         Ok(())
     }
@@ -450,18 +461,19 @@ impl Up {
         arrived: &mut impl FnMut(u64, Reply),
     ) -> Result<(), ForwardError> {
         loop {
-            let record = match self.records.next_record() {
-                Ok(Some(record)) => record,
+            let opened = match self.records.next_record() {
+                Ok(Some(record)) => self.tls.open(record),
                 Ok(None) => return Ok(()),
-                Err(error) => return Err(tls_io(self.tls.fail_read(&mut self.out, error))),
+                Err(error) => Err(error),
             };
-            match self.tls.open_app_record(record, &mut self.out) {
-                Ok(Some(data)) if self.plain.is_empty() => self.plain = data,
-                Ok(Some(data)) => self.plain.extend_from_slice(&data),
+            match opened {
+                Ok(Some(data)) => app.take(&mut self.plain, data, arrived)?,
                 Ok(None) => {}
-                Err(error) => return Err(tls_io(error)),
+                Err(error) => {
+                    self.tls.fail(&error, &mut self.out);
+                    return Err(tls_io(error));
+                }
             }
-            app.take(&mut self.plain, arrived)?;
         }
     }
 }

@@ -5,10 +5,10 @@ use ed25519_dalek::Signer;
 use onetdns_core::ml_dsa::MlDsa44;
 
 use crate::conn::testing::{
-    answer, first_hello, first_server_hello, records, talk, valid_tls12_hellos, Party,
+    answer, first_hello, first_server_hello, records, talk, valid_tls12_hellos, OwnedRecord, Party,
 };
 use crate::testing::{
-    insecure_test_client, issued_certificate, ml_dsa_cert, rsa_certificate, rsa_signer,
+    insecure_test_client, issued_certificate, ml_dsa_cert, record, rsa_certificate, rsa_signer,
     self_signed_server,
 };
 use crate::trust::TrustStore;
@@ -125,7 +125,7 @@ fn tls12_hello_validation_rejects_downgrade_and_unsolicited_values() {
 
 /// The first flight of a server without TLS 1.3 in answer to `client`, each message in a record of
 /// its own. It chooses ALPN `dot`.
-fn answer_in_tls12(client: &Party, cfg: &ServerConfig, suite: u16) -> Vec<TlsRecord> {
+fn answer_in_tls12(client: &Party, cfg: &ServerConfig, suite: u16) -> Vec<OwnedRecord> {
     let (_, _, reply) = valid_tls12_hellos();
     let reply = ServerHello {
         cipher_suite: suite,
@@ -142,8 +142,8 @@ fn answer_in_tls12(client: &Party, cfg: &ServerConfig, suite: u16) -> Vec<TlsRec
         HandshakeMsg::new(HandshakeType::ServerKeyExchange, exchange),
         HandshakeMsg::new(HandshakeType::ServerHelloDone, Vec::new()),
     ]
-    .map(|message| TlsRecord::new(ContentType::Handshake, message.encode()))
-    .to_vec()
+    .map(|message| OwnedRecord::new(ContentType::Handshake, message.encode()))
+    .into()
 }
 
 fn dot_client(server_name: &str) -> Party {
@@ -153,14 +153,14 @@ fn dot_client(server_name: &str) -> Party {
     })
 }
 
-fn wire(records: &[TlsRecord]) -> Vec<u8> {
-    records.iter().flat_map(TlsRecord::encode).collect()
+fn wire(records: &[OwnedRecord]) -> Vec<u8> {
+    records.iter().flat_map(OwnedRecord::encode).collect()
 }
 
 #[test]
 fn tls12_client_takes_the_server_flight_in_order() {
     let cfg = self_signed_server("dns.example");
-    let refusal = |edit: &dyn Fn(&mut Vec<TlsRecord>)| {
+    let refusal = |edit: &dyn Fn(&mut Vec<OwnedRecord>)| {
         let mut client = dot_client("dns.example");
         let suite = tls12::suites::ECDHE_ECDSA_AES128_GCM_SHA256;
         let mut flight = answer_in_tls12(&client, &cfg, suite);
@@ -190,7 +190,7 @@ fn tls12_client_takes_the_server_flight_in_order() {
 #[test]
 /// The client's keys start behind a ChangeCipherSpec of its own.
 fn tls12_server_takes_the_client_flight_in_order() {
-    let refusal = |edit: &dyn Fn(&mut Vec<TlsRecord>)| {
+    let refusal = |edit: &dyn Fn(&mut Vec<OwnedRecord>)| {
         let mut client = Party::tls12_client(insecure_test_client("localhost"));
         let mut server = Party::server(self_signed_server("localhost"));
         server.take(&client.sent);
@@ -218,7 +218,7 @@ fn tls12_server_takes_the_client_flight_in_order() {
         "ChangeCipherSpec 이 한 바이트보다 김"
     );
     assert_eq!(
-        refusal(&|flight| flight[2] = TlsRecord::new(ContentType::Alert, vec![2, 40])),
+        refusal(&|flight| flight[2] = OwnedRecord::new(ContentType::Alert, vec![2, 40])),
         Some(TlsError::PeerAlert {
             level: 2,
             description: 40,
@@ -299,17 +299,18 @@ fn tls12_finished_must_match_the_transcript() {
     let cfg = self_signed_server("localhost");
     let mut server = Tls12::server(&cfg, &hello.to_handshake(), &hello, &mut out).unwrap();
     client.take(&out);
-    let flight = records(&client.sent);
     let mut write = None;
-    for record in &flight[1..3] {
-        let done = server.read(record.clone(), &mut write, &mut out);
-        assert_eq!(done, Ok(false));
+    for (at, record) in records(&client.sent).iter().enumerate().skip(1) {
+        let expected = if at < 3 {
+            Ok(false)
+        } else {
+            server.transcript.push(0);
+            Err(TlsError::BadSignature)
+        };
+        let mut wire = record.encode();
+        let record = TlsRecord::from_wire(&mut wire);
+        assert_eq!(server.read(record, &mut write, &mut out), expected);
     }
-    server.transcript.push(0);
-    assert_eq!(
-        server.read(flight[3].clone(), &mut write, &mut out),
-        Err(TlsError::BadSignature)
-    );
 }
 
 #[test]
@@ -321,7 +322,7 @@ fn tls12_wrong_hostname_rejected() {
     let flight = answer_in_tls12(&client, &self_signed_server("localhost"), suite);
     client.take(&wire(&flight));
     assert_eq!(client.error(), Some(TlsError::BadCert));
-    let alert = TlsRecord::new(ContentType::Alert, vec![2, 42]).encode();
+    let alert = record(ContentType::Alert, &[2, 42]);
     assert!(client.sent.ends_with(&alert));
 }
 

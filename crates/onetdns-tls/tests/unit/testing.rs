@@ -1,5 +1,5 @@
-//! Configurations, certificates, AEAD output and handshake flights the tests of several modules
-//! share.
+//! Configurations, certificates, AEAD output, records and handshake flights the tests of several
+//! modules share.
 
 use onetdns_core::ml_dsa::ParameterSet;
 use onetdns_core::rsa::RsaHash;
@@ -8,6 +8,7 @@ use crate::aead::Aead;
 use crate::config::{ClientConfig, InsecureVerifier, ServerConfig};
 use crate::handshake::HandshakeMsg;
 use crate::msg::{consts, Extension};
+use crate::record::{header, ContentType};
 use crate::TlsError;
 
 thread_local! {
@@ -31,6 +32,10 @@ pub(crate) fn replace_extension(extensions: &mut [Extension], with: Extension) {
         .iter()
         .position(|extension| extension.ext_type == with.ext_type);
     extensions[at.unwrap()] = with;
+}
+
+pub(crate) fn record(content_type: ContentType, fragment: &[u8]) -> Vec<u8> {
+    [&header(content_type, fragment.len())[..], fragment].concat()
 }
 
 /// What `seal` appends behind the bytes already in its buffer, which it leaves alone. A refusal

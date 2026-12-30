@@ -1,6 +1,7 @@
 use super::*;
 use crate::conn::{client_handshake, server_handshake};
-use crate::testing::{insecure_test_client, self_signed_server};
+use crate::record::ContentType;
+use crate::testing::{insecure_test_client, record, self_signed_server};
 use std::net::{TcpListener, TcpStream};
 
 use onetdns_core::test_sockets::{deadline_accept, deadline_connect};
@@ -86,6 +87,33 @@ fn a_read_timeout_keeps_the_part_of_a_record_that_arrived() {
     client.write_all(&sealed[7..]).unwrap();
     let n = server.read(&mut buf).unwrap();
     assert_eq!(&buf[..n], b"split record");
+}
+
+#[test]
+fn a_read_smaller_than_a_record_leaves_the_rest_for_the_next() {
+    let (mut server, mut client, mut conn) = connected();
+    conn.write_app(&mut client, b"first record").unwrap();
+    conn.write_app(&mut client, b"second").unwrap();
+    let mut read = [0; 18];
+    for part in read.chunks_mut(5) {
+        server.read_exact(part).unwrap();
+    }
+    assert_eq!(&read, b"first recordsecond");
+}
+
+#[test]
+fn a_record_that_does_not_open_is_answered_with_an_alert() {
+    let (mut server, mut client, mut conn) = connected();
+    let forged = record(ContentType::ApplicationData, &[0; 32]);
+    client.write_all(&forged).unwrap();
+    server
+        .read(&mut [0; 16])
+        .expect_err("위조한 레코드를 열었습니다");
+    let bad_record_mac = TlsError::PeerAlert {
+        level: 2,
+        description: 20,
+    };
+    assert_eq!(conn.read_app(&mut client), Err(bad_record_mac));
 }
 
 #[test]

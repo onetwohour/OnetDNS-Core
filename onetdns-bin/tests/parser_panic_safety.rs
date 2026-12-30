@@ -434,7 +434,7 @@ fn parsers_never_panic_on_malformed_input() {
             use onetdns_tls::x509::X509;
             let t = &tls;
             rec.run("tls", t, || {
-                let _ = TlsRecord::parse(t);
+                let _ = TlsRecord::parse(&mut t.clone());
                 let _ = HandshakeMsg::parse(t);
                 let _ = ClientHello::parse(t);
                 let _ = ServerHello::parse(t);

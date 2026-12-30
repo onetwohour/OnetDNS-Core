@@ -77,8 +77,8 @@ fn read_client_hello(stream: &mut std::net::TcpStream) -> Option<onetdns_tls::Cl
     let mut wire = Vec::new();
     let mut buf = [0; 4096];
     loop {
-        if let Some((record, _)) = onetdns_tls::TlsRecord::parse(&wire).ok()? {
-            let (message, _) = onetdns_tls::HandshakeMsg::parse(&record.fragment).ok()??;
+        if let Some((record, _)) = onetdns_tls::TlsRecord::parse(&mut wire).ok()? {
+            let (message, _) = onetdns_tls::HandshakeMsg::parse(record.fragment).ok()??;
             return onetdns_tls::ClientHello::from_handshake(&message).ok();
         }
         let read = stream.read(&mut buf).ok().filter(|read| *read > 0)?;

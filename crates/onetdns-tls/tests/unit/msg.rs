@@ -627,7 +627,7 @@ fn tls_parsers_no_panic_on_adversarial_input() {
     use crate::x509::X509;
 
     let feed = |b: &[u8]| {
-        let _ = TlsRecord::parse(b);
+        let _ = TlsRecord::parse(&mut b.to_vec());
         let _ = HandshakeMsg::parse(b);
         let _ = ClientHello::parse(b);
         let _ = ServerHello::parse(b);

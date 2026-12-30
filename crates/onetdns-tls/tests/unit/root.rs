@@ -1,62 +1,6 @@
 use super::*;
 
 #[test]
-fn record_roundtrip() {
-    let rec = TlsRecord::new(ContentType::Handshake, vec![1, 2, 3, 4, 5]);
-    let bytes = rec.encode();
-
-    assert_eq!(bytes.len(), 10);
-    assert_eq!(bytes[0], 22);
-    assert_eq!(&bytes[1..3], &[0x03, 0x03]);
-    assert_eq!(&bytes[3..5], &[0x00, 0x05]);
-
-    let (back, consumed) = TlsRecord::parse(&bytes).unwrap().unwrap();
-    assert_eq!(consumed, 10);
-    assert_eq!(back, rec);
-}
-
-#[test]
-fn record_incomplete_returns_none() {
-    let rec = TlsRecord::new(ContentType::ApplicationData, vec![9; 100]);
-    let bytes = rec.encode();
-
-    assert!(TlsRecord::parse(&bytes[..4]).unwrap().is_none());
-    assert!(TlsRecord::parse(&bytes[..50]).unwrap().is_none());
-    assert!(TlsRecord::parse(&bytes).unwrap().is_some());
-}
-
-#[test]
-fn record_overflow_errors() {
-    let mut bytes = vec![23u8, 0x03, 0x03];
-    bytes.extend_from_slice(&0xFFFFu16.to_be_bytes());
-    bytes.extend_from_slice(&[0u8; 10]);
-    assert_eq!(TlsRecord::parse(&bytes), Err(TlsError::RecordOverflow));
-}
-
-#[test]
-fn record_reader_streams_multiple() {
-    let r1 = TlsRecord::new(ContentType::Handshake, vec![1, 2, 3]);
-    let r2 = TlsRecord::new(ContentType::ApplicationData, vec![4, 5]);
-    let r3 = TlsRecord::new(ContentType::ApplicationData, vec![6]);
-    let mut stream = r1.encode();
-    stream.extend_from_slice(&r2.encode());
-    let r3_start = stream.len();
-    stream.extend_from_slice(&r3.encode());
-
-    let mut rr = RecordReader::new();
-
-    rr.feed(&stream[..4]);
-    assert!(rr.next_record().unwrap().is_none());
-    rr.feed(&stream[4..r3_start + 2]);
-    assert_eq!(rr.next_record().unwrap().unwrap(), r1);
-    assert_eq!(rr.next_record().unwrap().unwrap(), r2);
-    assert!(rr.next_record().unwrap().is_none());
-    rr.feed(&stream[r3_start + 2..]);
-    assert_eq!(rr.next_record().unwrap().unwrap(), r3);
-    assert!(rr.next_record().unwrap().is_none());
-}
-
-#[test]
 fn handshake_roundtrip() {
     let msg = HandshakeMsg::new(HandshakeType::ClientHello, vec![0xAA; 300]);
     let bytes = msg.encode();

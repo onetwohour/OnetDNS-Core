@@ -10,8 +10,9 @@ use crate::config::ClientCert;
 use crate::conn::io::{ALERT_USER_CANCELED, CHANGE_CIPHER_SPEC};
 use crate::conn::testing::{
     converse, encrypted_records, records, talk, test_peer_crypto, test_tls13_connection, NoIo,
-    Party,
+    OwnedRecord, Party,
 };
+use crate::handshake::HandshakeMsg;
 use crate::keyschedule::Hash;
 use crate::session::ClientResumption;
 use crate::testing::{insecure_test_client, ml_dsa_cert, self_signed_server};
@@ -262,9 +263,8 @@ fn fatal_alert_ends_the_connection() {
     let mut wire = encrypted_records(&[(ContentType(0xff), b"x")]);
     let received = wire.get_ref().len();
     assert_eq!(conn.read_app(&mut wire), Err(TlsError::UnexpectedMessage));
-    let alert = read_record(&mut &wire.get_ref()[received..]).unwrap();
     assert_eq!(
-        test_peer_crypto().open(alert),
+        test_peer_crypto().unseal(&wire.get_ref()[received..]),
         Ok((ContentType::Alert, vec![2, 10]))
     );
     assert_eq!(
@@ -307,9 +307,8 @@ fn rejected_peer_certificate_sends_certificate_unknown() {
     let mut conn = test_tls13_connection();
     let mut wire = Vec::new();
     conn.reject_peer_certificate(&mut wire);
-    let alert = read_record(&mut wire.as_slice()).unwrap();
     assert_eq!(
-        test_peer_crypto().open(alert),
+        test_peer_crypto().unseal(&wire),
         Ok((ContentType::Alert, vec![2, 46]))
     );
     assert_eq!(
@@ -319,6 +318,10 @@ fn rejected_peer_certificate_sends_certificate_unknown() {
     let mut again = Vec::new();
     conn.reject_peer_certificate(&mut again);
     assert!(again.is_empty(), "끝난 연결에 경고를 다시 보냈습니다");
+
+    let mut late = encrypted_records(&[(ContentType::ApplicationData, b"dns")]).into_inner();
+    let (record, _) = TlsRecord::parse(&mut late).unwrap().unwrap();
+    assert_eq!(conn.open(record), Err(TlsError::CertificateUnknown));
 }
 
 #[test]
@@ -363,9 +366,9 @@ fn application_writes_are_fragmented_to_tls_plaintext_limits() {
         .unwrap();
     let mut receiver = test_peer_crypto();
     let fragments: Vec<Vec<u8>> = records(&wire)
-        .into_iter()
+        .iter()
         .map(|record| {
-            let (content_type, fragment) = receiver.open(record).unwrap();
+            let (content_type, fragment) = receiver.unseal(&record.encode()).unwrap();
             assert_eq!(content_type, ContentType::ApplicationData);
             fragment
         })
@@ -492,10 +495,49 @@ fn a_failed_handshake_sends_an_alert_unless_the_peer_is_gone() {
         let sent = records(&stream.output);
         assert_eq!(sent[0].content_type, ContentType::Handshake);
         let alert =
-            alert.then(|| TlsRecord::new(ContentType::Alert, vec![2, error.alert().unwrap()]));
+            alert.then(|| OwnedRecord::new(ContentType::Alert, vec![2, error.alert().unwrap()]));
         assert_eq!(sent.get(1), alert.as_ref(), "{error:?}");
         assert_eq!(result.err(), Some(error));
     }
+}
+
+/// Moves to the next write key and asks for the peer's, which only a peer does.
+fn request_key_update(conn: &mut TlsConnection, out: &mut Vec<u8>) {
+    let request = [HandshakeType::KeyUpdate.0, 0, 0, 1, 1];
+    conn.write
+        .seal_into(ContentType::Handshake, &request, out)
+        .unwrap();
+    let traffic = conn.traffic.as_mut().unwrap();
+    (traffic.write, conn.write) = updated(&traffic.write).unwrap();
+}
+
+#[test]
+/// RFC 8446 wants the answer ahead of the next application data, and one answer covers every
+/// request that came before it.
+fn key_update_requests_are_answered_once_ahead_of_the_next_data() {
+    let (mut client, mut server) = talk(
+        Party::client(insecure_test_client("localhost")),
+        Party::server(self_signed_server("localhost")),
+    );
+    let mut to_client = Vec::new();
+    for _ in 0..3 {
+        request_key_update(&mut server, &mut to_client);
+    }
+    server.write_app(&mut to_client, b"query").unwrap();
+    let mut stream = Scripted::new(to_client);
+    assert_eq!(client.read_app(&mut stream), Ok(b"query".to_vec()));
+    assert!(stream.output.is_empty(), "읽기만 하고 답을 보냈습니다");
+
+    client.write_app(&mut stream, b"first").unwrap();
+    client.write_app(&mut stream, b"second").unwrap();
+    assert_eq!(
+        records(&stream.output).len(),
+        3,
+        "KeyUpdate 하나와 데이터 둘이어야 합니다"
+    );
+    let mut to_server = Cursor::new(stream.output);
+    assert_eq!(server.read_app(&mut to_server), Ok(b"first".to_vec()));
+    assert_eq!(server.read_app(&mut to_server), Ok(b"second".to_vec()));
 }
 
 #[test]
@@ -505,7 +547,7 @@ fn tls13_key_update_rotates_both_directions() {
         Party::server(self_signed_server("localhost")),
     );
     let mut to_client = Vec::new();
-    server.send_key_update(&mut to_client, true).unwrap();
+    request_key_update(&mut server, &mut to_client);
     server.write_app(&mut to_client, b"generation-one").unwrap();
     let mut stream = Scripted::new(to_client);
     assert_eq!(client.read_app(&mut stream), Ok(b"generation-one".to_vec()));
@@ -531,6 +573,13 @@ fn tls13_key_update_rotates_both_directions() {
     assert_eq!(
         client.read_app(&mut Cursor::new(to_client)),
         Ok(b"generation-two".to_vec())
+    );
+    let mut to_server = Vec::new();
+    client.write_app(&mut to_server, b"last").unwrap();
+    assert_eq!(
+        records(&to_server).len(),
+        1,
+        "답을 청하지 않은 KeyUpdate 에 답했습니다"
     );
 }
 

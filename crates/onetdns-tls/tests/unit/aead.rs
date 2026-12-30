@@ -1,5 +1,6 @@
 use super::*;
-use crate::testing::{appended, library_seal};
+use crate::record::HEADER_LEN;
+use crate::testing::{appended, library_seal, record};
 
 impl RecordCrypto {
     pub(crate) fn seal(
@@ -8,6 +9,12 @@ impl RecordCrypto {
         plaintext: &[u8],
     ) -> Result<Vec<u8>, TlsError> {
         appended(|out| self.seal_into(content_type, plaintext, out))
+    }
+
+    pub(crate) fn unseal(&mut self, wire: &[u8]) -> Result<(ContentType, Vec<u8>), TlsError> {
+        let mut wire = wire.to_vec();
+        let (content_type, data) = self.open(TlsRecord::from_wire(&mut wire))?;
+        Ok((content_type, data.to_vec()))
     }
 
     pub(crate) fn move_to_last_encryption_for_test(&mut self) {
@@ -63,20 +70,13 @@ fn roundtrip(aead: Aead, key: Vec<u8>) {
     let mut enc = RecordCrypto::new(aead, key.clone(), iv);
     let mut dec = RecordCrypto::new(aead, key, iv);
 
-    let rec = TlsRecord::from_wire(&enc.seal(ContentType::Handshake, b"finished-data").unwrap());
-    assert_eq!(rec.content_type, ContentType::ApplicationData);
-    let (ct, pt) = dec.open(rec.clone()).unwrap();
-    assert_eq!(ct, ContentType::Handshake);
-    assert_eq!(pt, b"finished-data");
-
-    let rec2 = TlsRecord::from_wire(
-        &enc.seal(ContentType::ApplicationData, b"finished-data")
-            .unwrap(),
-    );
-    assert_ne!(rec.fragment, rec2.fragment);
-    let (ct2, pt2) = dec.open(rec2).unwrap();
-    assert_eq!(ct2, ContentType::ApplicationData);
-    assert_eq!(pt2, b"finished-data");
+    let mut seal = || enc.seal(ContentType::Handshake, b"finished-data").unwrap();
+    let sealed = [seal(), seal()];
+    assert_ne!(sealed[0], sealed[1]);
+    for record in sealed {
+        let opened = (ContentType::Handshake, b"finished-data".to_vec());
+        assert_eq!(dec.unseal(&record), Ok(opened));
+    }
 }
 
 #[test]
@@ -98,9 +98,9 @@ fn tamper_detected() {
     let iv = [0u8; 12];
     let mut enc = RecordCrypto::new(Aead::Aes128Gcm, key.clone(), iv);
     let mut dec = RecordCrypto::new(Aead::Aes128Gcm, key, iv);
-    let mut rec = TlsRecord::from_wire(&enc.seal(ContentType::ApplicationData, b"secret").unwrap());
-    rec.fragment[0] ^= 0xFF;
-    assert_eq!(dec.open(rec), Err(TlsError::Decrypt));
+    let mut sealed = enc.seal(ContentType::ApplicationData, b"secret").unwrap();
+    sealed[HEADER_LEN] ^= 0xFF;
+    assert_eq!(dec.unseal(&sealed), Err(TlsError::Decrypt));
 }
 
 #[test]
@@ -108,8 +108,8 @@ fn wrong_key_fails() {
     let iv = [0u8; 12];
     let mut enc = RecordCrypto::new(Aead::ChaCha20Poly1305, vec![0xAA; 32], iv);
     let mut dec = RecordCrypto::new(Aead::ChaCha20Poly1305, vec![0xBB; 32], iv);
-    let rec = TlsRecord::from_wire(&enc.seal(ContentType::ApplicationData, b"secret").unwrap());
-    assert!(dec.open(rec).is_err());
+    let sealed = enc.seal(ContentType::ApplicationData, b"secret").unwrap();
+    assert!(dec.unseal(&sealed).is_err());
 }
 
 #[test]
@@ -118,21 +118,24 @@ fn protected_record_header_is_canonical() {
     let key = vec![0x11; 16];
     let iv = [0x22; 12];
     let mut sender = RecordCrypto::new(Aead::Aes128Gcm, key.clone(), iv);
-    let record = TlsRecord::from_wire(&sender.seal(ContentType::ApplicationData, b"dns").unwrap());
+    let sealed = sender.seal(ContentType::ApplicationData, b"dns").unwrap();
 
-    let mut wrong_type = record.clone();
-    wrong_type.content_type = ContentType::Handshake;
+    let mut wrong_type = sealed.clone();
+    wrong_type[0] = ContentType::Handshake.0;
     let mut receiver = RecordCrypto::new(Aead::Aes128Gcm, key.clone(), iv);
-    assert_eq!(receiver.open(wrong_type), Err(TlsError::UnexpectedMessage));
     assert_eq!(
-        receiver.open(record.clone()),
+        receiver.unseal(&wrong_type),
+        Err(TlsError::UnexpectedMessage)
+    );
+    assert_eq!(
+        receiver.unseal(&sealed),
         Ok((ContentType::ApplicationData, b"dns".to_vec()))
     );
 
-    let mut wrong_version = record;
-    wrong_version.version = 0x0302;
+    let mut wrong_version = sealed;
+    wrong_version[2] = 2;
     let mut receiver = RecordCrypto::new(Aead::Aes128Gcm, key, iv);
-    assert_eq!(receiver.open(wrong_version), Err(TlsError::Decrypt));
+    assert_eq!(receiver.unseal(&wrong_version), Err(TlsError::Decrypt));
 }
 
 #[test]
@@ -143,9 +146,9 @@ fn all_zero_inner_plaintext_is_unexpected() {
     let inner = [0u8; 4];
     let aad = RecordCrypto::aad(inner.len() + TAG_LEN);
     let fragment = aead_seal(Aead::Aes128Gcm, &key, &nonce, &aad, &inner);
-    let record = TlsRecord::new(ContentType::ApplicationData, fragment);
+    let sealed = record(ContentType::ApplicationData, &fragment);
     let mut receiver = RecordCrypto::new(Aead::Aes128Gcm, key, iv);
-    assert_eq!(receiver.open(record), Err(TlsError::UnexpectedMessage));
+    assert_eq!(receiver.unseal(&sealed), Err(TlsError::UnexpectedMessage));
 }
 
 #[test]
@@ -159,7 +162,7 @@ fn padded_inner_plaintext_over_the_limit_is_record_overflow() {
         let aad = RecordCrypto::aad(inner.len() + TAG_LEN);
         let fragment = aead_seal(Aead::Aes128Gcm, &key, &nonce, &aad, inner);
         RecordCrypto::new(Aead::Aes128Gcm, key.clone(), iv)
-            .open(TlsRecord::new(ContentType::ApplicationData, fragment))
+            .unseal(&record(ContentType::ApplicationData, &fragment))
             .map(|(_, plaintext)| plaintext.len())
     };
     let mut inner = vec![0x7a; MAX_FRAGMENT];

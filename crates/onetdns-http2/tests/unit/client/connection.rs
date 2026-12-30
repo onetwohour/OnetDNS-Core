@@ -707,20 +707,19 @@ fn frames_split_across_reads_are_taken_whole() {
     let (mut bytes, mut ended) = (Vec::new(), Vec::new());
     for byte in wire {
         bytes.push(byte);
-        conn.receive_bytes(&mut bytes, |stream, response| {
-            ended.push((stream, response))
-        })
-        .unwrap();
+        let taken = conn
+            .receive_bytes(&bytes, |stream, response| ended.push((stream, response)))
+            .unwrap();
+        bytes.drain(..taken);
     }
     assert_eq!(ended, [(stream, fresh(b"answer"))]);
     assert!(bytes.is_empty());
 
-    let mut oversized = FrameHeader::new(frame_type::DATA, 0, stream, DEFAULT_MAX_FRAME as u32 + 1)
-        .encode()
-        .to_vec();
+    let oversized =
+        FrameHeader::new(frame_type::DATA, 0, stream, DEFAULT_MAX_FRAME as u32 + 1).encode();
     assert!(
         matches!(
-            conn.receive_bytes(&mut oversized, |_, _| {}),
+            conn.receive_bytes(&oversized, |_, _| {}),
             Err(H2Error::Protocol)
         ),
         "너무 긴 프레임을 본문이 오기 전에 거부하지 않았습니다"

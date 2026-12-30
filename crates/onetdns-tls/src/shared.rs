@@ -72,35 +72,44 @@ impl<S: Read + Write> Read for SharedTlsStream<S> {
             return Ok(0);
         }
         let mut received = lock(&self.received);
+        let Received {
+            records,
+            plain,
+            pos,
+        } = &mut *received;
+        if *pos < plain.len() {
+            let n = (&plain[*pos..]).read(out)?;
+            *pos += n;
+            return Ok(n);
+        }
         loop {
-            if received.pos < received.plain.len() {
-                let start = received.pos;
-                let n = (received.plain.len() - start).min(out.len());
-                out[..n].copy_from_slice(&received.plain[start..start + n]);
-                received.pos += n;
-                return Ok(n);
-            }
-            let record = match received.records.next_record() {
-                Ok(record) => record,
-                Err(error) => return Err(lock(&self.conn).fail_read(&mut self.io, error).into()),
-            };
-            let Some(record) = record else {
-                let mut chunk = [0u8; 8192];
-                let n = self.io.read(&mut chunk)?;
-                if n == 0 {
-                    return Err(TlsError::Eof.into());
+            let opened = match records.next_record() {
+                Ok(Some(record)) => lock(&self.conn).open(record),
+                Ok(None) => {
+                    let mut chunk = [0u8; 8192];
+                    let n = self.io.read(&mut chunk)?;
+                    if n == 0 {
+                        return Err(TlsError::Eof.into());
+                    }
+                    records.feed(&chunk[..n]);
+                    continue;
                 }
-                received.records.feed(&chunk[..n]);
-                continue;
+                Err(error) => Err(error),
             };
-            match lock(&self.conn).open_app_record(record, &mut self.io) {
+            match opened {
                 Ok(Some(data)) => {
-                    received.plain = data;
-                    received.pos = 0;
+                    let n = (&*data).read(out)?;
+                    plain.clear();
+                    plain.extend_from_slice(&data[n..]);
+                    *pos = 0;
+                    return Ok(n);
                 }
                 Ok(None) => {}
                 Err(TlsError::CloseNotify) => return Ok(0),
-                Err(error) => return Err(error.into()),
+                Err(error) => {
+                    lock(&self.conn).abort(&mut self.io, &error);
+                    return Err(error.into());
+                }
             }
         }
     }

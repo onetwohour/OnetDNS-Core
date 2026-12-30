@@ -25,70 +25,61 @@ pub const MAX_CIPHERTEXT: usize = MAX_FRAGMENT + 256;
 /// TLS 1.3 uses it too, for compatibility.
 pub const LEGACY_VERSION: u16 = 0x0303;
 
+pub(crate) const HEADER_LEN: usize = 5;
+
 /// The header of a record whose fragment is `len` bytes long.
-pub(crate) fn header(content_type: ContentType, len: usize) -> [u8; 5] {
+pub(crate) fn header(content_type: ContentType, len: usize) -> [u8; HEADER_LEN] {
     let [version_high, version_low] = LEGACY_VERSION.to_be_bytes();
     let [len_high, len_low] = (len as u16).to_be_bytes();
     [content_type.0, version_high, version_low, len_high, len_low]
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TlsRecord {
-    pub content_type: ContentType,
-    pub version: u16,
-    pub fragment: Vec<u8>,
+/// How long the fragment behind `header` is.
+pub(crate) fn fragment_len(header: [u8; HEADER_LEN]) -> Result<usize, TlsError> {
+    let [.., high, low] = header;
+    let len = usize::from(u16::from_be_bytes([high, low]));
+    if len > MAX_CIPHERTEXT {
+        return Err(TlsError::RecordOverflow);
+    }
+    Ok(len)
 }
 
-impl TlsRecord {
-    pub fn new(content_type: ContentType, fragment: Vec<u8>) -> Self {
+/// A record in the buffer it arrived in, which opening it decrypts in place.
+#[derive(Debug, PartialEq, Eq)]
+pub struct TlsRecord<'a> {
+    pub content_type: ContentType,
+    pub version: u16,
+    pub fragment: &'a mut [u8],
+}
+
+impl<'a> TlsRecord<'a> {
+    pub(crate) fn new(header: [u8; HEADER_LEN], fragment: &'a mut [u8]) -> Self {
+        let [content_type, version_high, version_low, ..] = header;
         Self {
-            content_type,
-            version: LEGACY_VERSION,
+            content_type: ContentType(content_type),
+            version: u16::from_be_bytes([version_high, version_low]),
             fragment,
         }
     }
 
-    pub fn encode_into(&self, out: &mut Vec<u8>) {
-        out.push(self.content_type.0);
-        out.extend_from_slice(&self.version.to_be_bytes());
-        out.extend_from_slice(&(self.fragment.len() as u16).to_be_bytes());
-        out.extend_from_slice(&self.fragment);
-    }
-
-    pub fn encode(&self) -> Vec<u8> {
-        let mut v = Vec::with_capacity(5 + self.fragment.len());
-        self.encode_into(&mut v);
-        v
-    }
-
-    /// None when the record is incomplete; that means wait, not an error.
-    pub fn parse(buf: &[u8]) -> Result<Option<(TlsRecord, usize)>, TlsError> {
-        if buf.len() < 5 {
+    /// The record at the front of `buf`, and how many bytes it takes. None when the record is
+    /// incomplete; that means wait, not an error.
+    pub fn parse(buf: &'a mut [u8]) -> Result<Option<(Self, usize)>, TlsError> {
+        let Some((&mut header, rest)) = buf.split_first_chunk_mut() else {
             return Ok(None);
-        }
-        let content_type = ContentType(buf[0]);
-        let version = u16::from_be_bytes([buf[1], buf[2]]);
-        let len = u16::from_be_bytes([buf[3], buf[4]]) as usize;
-        if len > MAX_CIPHERTEXT {
-            return Err(TlsError::RecordOverflow);
-        }
-        if buf.len() < 5 + len {
+        };
+        let len = fragment_len(header)?;
+        let Some(fragment) = rest.get_mut(..len) else {
             return Ok(None);
-        }
-        Ok(Some((
-            TlsRecord {
-                content_type,
-                version,
-                fragment: buf[5..5 + len].to_vec(),
-            },
-            5 + len,
-        )))
+        };
+        Ok(Some((Self::new(header, fragment), HEADER_LEN + len)))
     }
 }
 
 /// The most bytes a first ClientHello can fill: the longest the protocol allows, sent one byte a
 /// record. [`ClientHelloScan`] refuses a record that carries none of it or anything past it.
-pub const MAX_CLIENT_HELLO_PREFIX: usize = (5 + 1) * (4 + HandshakeType::ClientHello.max_len());
+pub const MAX_CLIENT_HELLO_PREFIX: usize =
+    (HEADER_LEN + 1) * (4 + HandshakeType::ClientHello.max_len());
 
 /// Follows the first ClientHello as it arrives, so a server can hold a new connection without a
 /// thread until the handshake can run without waiting. Checks lengths and types only; the handshake
@@ -121,7 +112,7 @@ impl ClientHelloScan {
                 return Ok(true);
             }
             let start = self.next_record;
-            let Some(record_header) = prefix.get(start..start + 5) else {
+            let Some(record_header) = prefix.get(start..start + HEADER_LEN) else {
                 return Ok(false);
             };
             if record_header[0] != 22 || record_header[1] != 3 {
@@ -137,12 +128,13 @@ impl ClientHelloScan {
             {
                 return Err(PAST_THE_END);
             }
-            let Some(payload) = prefix.get(start + 5..start + 5 + record_len) else {
+            let end = start + HEADER_LEN + record_len;
+            let Some(payload) = prefix.get(start + HEADER_LEN..end) else {
                 return Ok(false);
             };
             #[cfg(test)]
             tests::RECORDS_CHECKED.with(|checked| checked.set(checked.get() + 1));
-            self.next_record = start + 5 + record_len;
+            self.next_record = end;
 
             let have = self.handshake_bytes.min(self.handshake_header.len());
             let copy = (self.handshake_header.len() - have).min(payload.len());
@@ -186,8 +178,8 @@ impl RecordReader {
         self.buf.extend_from_slice(data);
     }
 
-    pub fn next_record(&mut self) -> Result<Option<TlsRecord>, TlsError> {
-        let Some((record, len)) = TlsRecord::parse(&self.buf[self.consumed..])? else {
+    pub fn next_record(&mut self) -> Result<Option<TlsRecord<'_>>, TlsError> {
+        let Some((record, len)) = TlsRecord::parse(&mut self.buf[self.consumed..])? else {
             return Ok(None);
         };
         self.consumed += len;
